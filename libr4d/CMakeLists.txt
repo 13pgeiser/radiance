@@ -202,6 +202,9 @@ set(R4D_UNITS
   "r4d_pair_argmax_f32|"
   # LiLiCorr's correlator: candidates, lattice attention, factor input, walk.
   "r4d_lili|"
+  # Inkling 2's attention (attn_paged_rel): the relative-position bias and the row sinks at head_dim
+  # 128, any gqa, a plain kernel for every band.
+  "r4d_attn_rel|"
   # Gemma 4's sandwich-norm joins (norm_add_norm, norm_add_norm_route, join_add_scale) and
   # expert_scale, each one kernel for a chain of small ones.
   "r4d_norm_join_bf16|"

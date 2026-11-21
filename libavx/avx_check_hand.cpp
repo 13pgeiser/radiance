@@ -379,6 +379,29 @@ void shape_cases(std::vector<Hand>& hs) {
          .pi("window", 0).ps("q_dtype", "f32").ps("kv_dtype", "f32");
         hs.push_back(std::move(h));
     }
+    /* ---- attn_paged_rel (Inkling 2): a ragged prefill with cu_seqlens, the keys past the
+     * extent (contexts of 40 against an extent of 24), GQA 3 over 2 KV heads at head_dim 16. The
+     * window variant takes the local layers' sliding window over the same batch. ------------- */
+    for (int window : { 0, 16 }) {
+        const int64_t S = 2, T = 8, KVH = 2, G = 3, NH = KVH * G, HD = 16, BS = 16, NB = 6;
+        const int64_t DR = 4, EXT = 24, MB = 3;
+        Hand h(window ? "attn_paged_rel ragged, window 16" : "attn_paged_rel ragged, window 0",
+               "attn_paged_rel", 1e-4);
+        h.dense(RAD_F32, { T, NH, HD }, hfill(31))
+         .dense(RAD_F32, { NB, KVH, BS, 2 * HD }, hfill(32))
+         .dense(RAD_I32, { S, MB }, [](int64_t i) { return (float)((i * 5) % 6); })
+         .idx({ 40, 20 })
+         .none().none()
+         .dense(RAD_I32, { S + 1 }, [](int64_t i) { return i == 0 ? 0.0f : i == 1 ? 3.0f : 8.0f; })
+         .dense(RAD_F32, { T, NH, DR }, hfill(33))
+         .dense(RAD_F32, { DR, EXT }, hfill(34))
+         .dense(RAD_F32, { T, NH }, hfill(35))
+         .dense(RAD_F32, { T, NH, HD }, hfill(36), true)
+         .pi("q_len", 5).pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1)
+         .pi("window", window).pi("d_rel", DR).pi("extent", EXT)
+         .ps("q_dtype", "f32").ps("kv_dtype", "f32");
+        hs.push_back(std::move(h));
+    }
     /* ---- attention and the KV write over column slices of a fused [q|k|v] projection ------- */
     {
         const int64_t T = 5, NH = 2, KVH = 1, HD = 16, W = (NH + 2 * KVH) * HD, BS = 4, NB = 4;

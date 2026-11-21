@@ -1291,7 +1291,7 @@ TEST(op_vocabulary) {
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_pad", "window_order",
         "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "rope", "rope_table",
-        "attn_paged_sink",
+        "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
         /* libr4d's row-form names, served by the base op's row. */
         "rmsnorm_rows", "rope_rows",
@@ -1375,6 +1375,7 @@ TEST(op_vocabulary) {
     CHECK_EQ(kern("attn_paged")->n_constraints, 1);
     CHECK(std::strcmp(kern("attn_paged")->constraints[0].key, "block_size") == 0);
     CHECK_EQ(kern("attn_paged_tree")->n_constraints, 1);
+    CHECK_EQ(kern("attn_paged_rel")->n_constraints, 1);
     CHECK_EQ(kern("attn_paged_sink")->n_constraints, 1);
     CHECK(std::strcmp(kern("attn_paged_sink")->constraints[0].key, "block_size") == 0);
     CHECK_EQ(kern("kv_store")->n_constraints, 1);
@@ -1382,7 +1383,7 @@ TEST(op_vocabulary) {
     CHECK_EQ(kern("gdn_chunk_scan")->n_constraints, 0);
     int constrained = 0;
     for (int i = 0; i < api().kernel_count(); ++i) constrained += api().kernel_at(i)->n_constraints > 0;
-    CHECK_EQ(constrained, 5);
+    CHECK_EQ(constrained, 6);   /* the paged-block rows (attn_paged_rel among them) and kv_store */
 }
 
 /* ================================================================== the numerics
@@ -3619,6 +3620,170 @@ TEST(op_attn_paged_sink) {
           .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", "f32");
     CHECK_OK(run("attn_paged_sink", c));
     for (int i = 0; i < 8; ++i) CHECK_NEAR(o2.at(i), o1.at(i), 1e-7);
+}
+
+TEST(op_attn_paged_rel) {
+    /* Inkling 2's attention on one sequence of three keys at positions 0..2, decode at position 2,
+     * head_dim 2, one head, scale 1. K = [1,0] [0,1] [1,1], V = [1,0] [0,1] [2,2], q = [1,0].
+     * r = [1,0] against rel_proj rows [0.5, 0, 1] and [0, 0, 0] (extent 3): the bias is 0.5 at
+     * distance 0, 0 at distance 1 and 1 at distance 2. Logits 2, 0, 1.5 for keys 0, 1, 2. */
+    T q(RAD_F32, {1, 1, 2});   q.f({ 1, 0 });
+    T kv(RAD_F32, {2, 1, 2, 4});       /* two 2-slot blocks, K then V inside a slot */
+    kv.f({ 1,0,1,0,  0,1,0,1,          /* block 0: keys 0 and 1 */
+           1,1,2,2,  0,0,0,0 });       /* block 1: key 2 */
+    T bt(RAD_I32, {1, 2});   bt.n({ 0, 1 });
+    T su(RAD_I32, {1});      su.n({ 3 });
+    T r(RAD_F32, {1, 1, 2}); r.f({ 1, 0 });
+    T rp(RAD_F32, {2, 3});   rp.f({ 0.5f, 0, 1,  0, 0, 0 });
+    T sk(RAD_F32, {1, 1});   sk.f({ 0 });
+
+    /* One decode call; `rr` is r's operand so a case can pass a view of a wider buffer. */
+    auto go = [&](const RadTensor& rr, const T& proj, const T& sinks, const T& blocks, T& o,
+                  int window, int extent) {
+        A a;
+        a.t(q).t(kv).t(blocks).t(su).tnull().tnull().tnull();
+        a.ts.push_back(rr);
+        a.t(proj).t(sinks).t(o)
+         .i("q_len", 1).i("head_dim", 2).i("gqa", 1).i("block_size", 2).i("causal", 1)
+         .i("window", window).i("d_rel", 2).i("extent", extent)
+         .s("q_dtype", "f32").s("kv_dtype", "f32").d("scale", 1.0);
+        return run("attn_paged_rel", a);
+    };
+    const double e0 = 1.0, e1 = std::exp(1.0), e15 = std::exp(1.5), e2 = std::exp(2.0);
+
+    T out(RAD_F32, {1, 1, 2});
+    CHECK_OK(go(r.t, rp, sk, bt, out, 0, 3));
+    const double D = e2 + e0 + e15 + e0;                     /* keys 0..2 and the sink */
+    CHECK_NEAR(out.at(0), (e2 * 1 + e15 * 2) / D, 1e-6);
+    CHECK_NEAR(out.at(1), (e0 * 1 + e15 * 2) / D, 1e-6);
+
+    /* r as a column slice of a wider row: columns 2 and 3 of a [1, 4] buffer at q's pitch. */
+    T wide(RAD_F32, {1, 4});   wide.f({ 9, 9, 1, 0 });
+    RadTensor view = wide.t;
+    view.rank = 3; view.shape[0] = 1; view.shape[1] = 1; view.shape[2] = 2;
+    view.stride[0] = 4; view.stride[1] = 2; view.stride[2] = 1;
+    view.data = (uint8_t*)wide.t.data + 2 * sizeof(float);
+    T out2(RAD_F32, {1, 1, 2});
+    CHECK_OK(go(view, rp, sk, bt, out2, 0, 3));
+    CHECK_NEAR(out2.at(0), out.at(0), 1e-7);
+    CHECK_NEAR(out2.at(1), out.at(1), 1e-7);
+
+    /* Window 2 hides key 0 (distance 2): keys 1 and 2 remain against the sink's weight 1. */
+    T out3(RAD_F32, {1, 1, 2});
+    CHECK_OK(go(r.t, rp, sk, bt, out3, 2, 3));
+    const double D3 = 1 + e0 + e15;
+    CHECK_NEAR(out3.at(0), (e15 * 2) / D3, 1e-6);
+    CHECK_NEAR(out3.at(1), (e0 * 1 + e15 * 2) / D3, 1e-6);
+
+    /* Extent 2 zeroes the bias at distance 2 (key 0's logit is then 1), and key 2 keeps its 0.5. */
+    T rp2(RAD_F32, {2, 2});   rp2.f({ 0.5f, 0, 0, 0 });
+    T out4(RAD_F32, {1, 1, 2});
+    CHECK_OK(go(r.t, rp2, sk, bt, out4, 0, 2));
+    /* Logits 1, 0, 1.5 for keys 0, 1, 2 (key 0 at distance 2 takes no bias), and the sink. */
+    const double D4 = e1 + e0 + e15 + e0;
+    CHECK_NEAR(out4.at(0), (e1 * 1 + e15 * 2) / D4, 1e-6);
+    CHECK_NEAR(out4.at(1), (e0 * 1 + e15 * 2) / D4, 1e-6);
+
+    /* A sink far above every logit takes the row: the keys' weights are e^(logit - 40). */
+    T big(RAD_F32, {1, 1});   big.f({ 40 });
+    T out5(RAD_F32, {1, 1, 2});
+    CHECK_OK(go(r.t, rp, big, bt, out5, 0, 3));
+    CHECK_NEAR(out5.at(0), 0.0, 1e-12);
+    CHECK_NEAR(out5.at(1), 0.0, 1e-12);
+
+    /* A row whose keys are all unmapped (block -1) is a zero row, sink or not. */
+    T gone(RAD_I32, {1, 2});   gone.n({ -1, -1 });
+    T out6(RAD_F32, {1, 1, 2});  out6.f({ 7, 7 });
+    CHECK_OK(go(r.t, rp, sk, gone, out6, 0, 3));
+    CHECK_NEAR(out6.at(0), 0.0, 0.0);
+    CHECK_NEAR(out6.at(1), 0.0, 0.0);
+}
+
+TEST(op_attn_paged_rel_consistency) {
+    /* Two properties the single cases above do not reach, on a batch with real structure: a ragged
+     * batch (cu_seqlens, a verify block of 3 and a decode row) is each of its sequences run alone,
+     * and a gqa-3 call over one KV head is the three gqa-1 calls, each on its own query head. Head
+     * dim 4, extent 8 (below both contexts, so most keys take no bias), d_rel 4, window 0 or 16. */
+    const int HD = 4, BS = 16, DR = 4, E = 8, NH = 3, ROWS = 4, MB = 3;
+    const int qlen[2] = { 3, 1 }, ctx[2] = { 40, 20 }, cu[3] = { 0, 3, 4 };
+    auto fv = [](int i, float a) { return std::sin(0.37f * (float)i + a) * 1.3f; };
+    for (int window : { 0, 16 }) {
+        T q(RAD_F32, { ROWS, NH, HD });        q.f([&] { std::vector<float> v; for (int i = 0; i < ROWS * NH * HD; ++i) v.push_back(fv(i, 0.1f)); return v; }());
+        T kv(RAD_F32, { 5, 1, BS, 2 * HD });   kv.f([&] { std::vector<float> v; for (int i = 0; i < 5 * BS * 2 * HD; ++i) v.push_back(fv(i, 0.7f)); return v; }());
+        T bt(RAD_I32, { 2, MB });              bt.n({ 0, 1, 2, 3, 4, -1 });
+        T su(RAD_I32, { 2 });                  su.n({ ctx[0], ctx[1] });
+        T cus(RAD_I32, { 3 });                 cus.n({ cu[0], cu[1], cu[2] });
+        T r(RAD_F32, { ROWS, NH, DR });        r.f([&] { std::vector<float> v; for (int i = 0; i < ROWS * NH * DR; ++i) v.push_back(fv(i, 1.9f)); return v; }());
+        T rp(RAD_F32, { DR, E });              rp.f([&] { std::vector<float> v; for (int i = 0; i < DR * E; ++i) v.push_back(0.5f * fv(i, 2.3f)); return v; }());
+        T sk(RAD_F32, { ROWS, NH });           sk.f([&] { std::vector<float> v; for (int i = 0; i < ROWS * NH; ++i) v.push_back(fv(i, 3.1f)); return v; }());
+        T all(RAD_F32, { ROWS, NH, HD });
+        A a; a.t(q).t(kv).t(bt).t(su).tnull().tnull().t(cus).t(r).t(rp).t(sk).t(all)
+              .i("q_len", 3).i("head_dim", HD).i("gqa", NH).i("block_size", BS).i("causal", 1)
+              .i("window", window).i("d_rel", DR).i("extent", E).i("n_head", NH)
+              .s("q_dtype", "f32").s("kv_dtype", "f32").d("scale", 0.5);
+        CHECK_OK(run("attn_paged_rel", a));
+
+        /* Each sequence alone: no cu_seqlens, its own rows of q, r and sinks, its own block row. */
+        for (int s = 0; s < 2; ++s) {
+            const int n = qlen[s];
+            auto sub = [](const T& x, size_t elem_off, std::vector<int64_t> shape) {
+                RadTensor v = x.t;
+                v.data = (uint8_t*)x.t.data + elem_off * dt_bytes(x.t.dtype, 1);
+                v.rank = (uint32_t)shape.size();
+                int64_t st = 1;
+                for (int i = (int)shape.size() - 1; i >= 0; --i) { v.shape[i] = shape[i]; v.stride[i] = st; st *= shape[i]; }
+                return v;
+            };
+            T one(RAD_F32, { n, NH, HD });
+            A b;
+            b.ts.push_back(sub(q, (size_t)cu[s] * NH * HD, { n, NH, HD }));
+            b.t(kv);
+            b.ts.push_back(sub(bt, (size_t)s * MB, { 1, MB }));
+            b.ts.push_back(sub(su, (size_t)s, { 1 }));
+            b.tnull().tnull().tnull();
+            b.ts.push_back(sub(r, (size_t)cu[s] * NH * DR, { n, NH, DR }));
+            b.t(rp);
+            b.ts.push_back(sub(sk, (size_t)cu[s] * NH, { n, NH }));
+            b.t(one);
+            b.i("q_len", n).i("head_dim", HD).i("gqa", NH).i("block_size", BS).i("causal", 1)
+             .i("window", window).i("d_rel", DR).i("extent", E).i("n_head", NH)
+             .s("q_dtype", "f32").s("kv_dtype", "f32").d("scale", 0.5);
+            CHECK_OK(run("attn_paged_rel", b));
+            for (int k = 0; k < n * NH * HD; ++k)
+                CHECK_NEAR(one.at(k), all.at((size_t)cu[s] * NH * HD + k), 1e-7);
+        }
+
+        /* gqa 3 over one KV head against three gqa-1 calls, each with one query head's view of q,
+         * r and sinks (a view's row pitch is its head axis's, so the size-1 head axis takes the
+         * full row). */
+        T g3(RAD_F32, { ROWS, NH, HD });
+        A c; c.t(q).t(kv).t(bt).t(su).tnull().tnull().t(cus).t(r).t(rp).t(sk).t(g3)
+              .i("q_len", 3).i("head_dim", HD).i("gqa", NH).i("block_size", BS).i("causal", 1)
+              .i("window", window).i("d_rel", DR).i("extent", E).i("n_head", NH)
+              .s("q_dtype", "f32").s("kv_dtype", "f32").d("scale", 0.5);
+        CHECK_OK(run("attn_paged_rel", c));
+        for (int h = 0; h < NH; ++h) {
+            RadTensor qv = q.t; qv.data = (uint8_t*)q.t.data + h * HD * sizeof(float);
+            qv.rank = 3; qv.shape[0] = ROWS; qv.shape[1] = 1; qv.shape[2] = HD;
+            qv.stride[0] = NH * HD; qv.stride[1] = NH * HD; qv.stride[2] = 1;
+            RadTensor rv = r.t; rv.data = (uint8_t*)r.t.data + h * DR * sizeof(float);
+            rv.rank = 3; rv.shape[0] = ROWS; rv.shape[1] = 1; rv.shape[2] = DR;
+            rv.stride[0] = NH * DR; rv.stride[1] = NH * DR; rv.stride[2] = 1;
+            RadTensor sv = sk.t; sv.data = (uint8_t*)sk.t.data + h * sizeof(float);
+            sv.rank = 2; sv.shape[0] = ROWS; sv.shape[1] = 1;
+            sv.stride[0] = NH; sv.stride[1] = 1;
+            T one(RAD_F32, { ROWS, 1, HD });
+            A d; d.ts.push_back(qv); d.t(kv).t(bt).t(su).tnull().tnull().t(cus);
+            d.ts.push_back(rv); d.t(rp); d.ts.push_back(sv); d.t(one);
+            d.i("q_len", 3).i("head_dim", HD).i("gqa", 1).i("block_size", BS).i("causal", 1)
+             .i("window", window).i("d_rel", DR).i("extent", E).i("n_head", 1)
+             .s("q_dtype", "f32").s("kv_dtype", "f32").d("scale", 0.5);
+            CHECK_OK(run("attn_paged_rel", d));
+            for (int t = 0; t < ROWS; ++t)
+                for (int k = 0; k < HD; ++k)
+                    CHECK_NEAR(one.at((size_t)t * HD + k), g3.at(((size_t)t * NH + h) * HD + k), 1e-6);
+        }
+    }
 }
 
 TEST(op_attn_paged_ragged) {
@@ -10740,6 +10905,10 @@ std::vector<Geo> geometries() {
                                          .i("block_size", 4).i("causal", 0).i("window", 0)
                                          .s("q_dtype", "f32").s("kv_dtype", "f32").i("n_head", 4)
                                          .i("ctx", 9)),
+        G("attn_paged_rel", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
+                                         .i("block_size", 4).i("causal", 1).i("window", 0)
+                                         .s("q_dtype", "f32").s("kv_dtype", "f32").i("n_head", 4)
+                                         .i("ctx", 9).i("d_rel", 4).i("extent", 8)),
         G("attn_dense", "M", 6, a.i("M", R).i("head_dim", 8).i("gqa", 2).i("causal", 1)
                                 .s("dtype", "f32").i("n_head", 4)),
         /* One-row segments, so M is also the segment count (n_seq, the description's hint for
