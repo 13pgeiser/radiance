@@ -3,7 +3,7 @@
 One codebook: **mad**.
 
 The radiance kernel plugin for EXL3-V3 weights: a trellis-coded weight at any rate in 1/8 steps (K = m/16, from 0.125
-to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance 2.1.0, plugin ABI 40, interface version 5
+to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance 2.2.0, plugin ABI 43, interface version 5
 (`include/exl3i_abi.h`). Device code is gfx1201 only; the host parts build and test without a GPU.
 
 ## What it serves
@@ -43,7 +43,7 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 ## Build
 
 ```
-cmake -S plugin/exl3i -B build-exl3i -G Ninja -DCMAKE_PREFIX_PATH=<radiance 2.1.0 install>
+cmake -S plugin/exl3i -B build-exl3i -G Ninja -DCMAKE_PREFIX_PATH=<radiance 2.2.0 install>
 cmake --build build-exl3i -j
 ```
 

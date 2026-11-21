@@ -3,7 +3,7 @@
 One codebook for the exl3i weights: **mad**.
 
 The radiance architecture plugin for the dense text models of the Qwen3.5 / 3.6 / 3.8 family whose linear layers are
-EXL3-V3 weights (plugin `exl3i`). Radiance 2.1.0, plugin ABI 40. It declares the model's graph (the names map, the
+EXL3-V3 weights (plugin `exl3i`). Radiance 2.2.0, plugin ABI 43. It declares the model's graph (the names map, the
 blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` and the token table is `embed_exl3i`.
 
 ## What it serves
@@ -43,12 +43,12 @@ rank.
 - `exl3_dense_op.h`: the per-linear op (the encoding check, the act modes, the shared row buffers for AQ).
 - `exl3_fuse.h`: the step fusions and their switch.
 - `rad_block_*_exl3.h`: the attention, GDN and MLP blocks.
-- `qwen35_exl3.h`: the plugin's declarations and static structures. `RADIANCE_VERSION`: the radiance version it targets (2.1.0).
+- `qwen35_exl3.h`: the plugin's declarations and static structures. `RADIANCE_VERSION`: the radiance version it targets (2.2.0).
 
 ## Build and test
 
 ```
-cmake -S plugin/qwen35_exl3 -B build-qwen35 -G Ninja -DCMAKE_PREFIX_PATH=<radiance 2.1.0 install>
+cmake -S plugin/qwen35_exl3 -B build-qwen35 -G Ninja -DCMAKE_PREFIX_PATH=<radiance 2.2.0 install>
 cmake --build build-qwen35 -j
 ctest --test-dir build-qwen35 -R qwen35_exl3_test --output-on-failure
 ```
