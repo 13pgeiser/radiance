@@ -103,7 +103,7 @@ int         avx_par_force(int threads);
     X(embed_attn)           X(ministral_rope)        X(pixtral_rope)         X(pixtral_merge)      \
     /* ---- quantisation and rotation */                                                          \
     X(quant_act_i8)         X(quant_act_i8g)        X(had_quant_act_i8)     X(quant_act_fp8)      \
-    X(gram_accum)           X(rmsnorm_had_quant_i8) X(gated_had_quant_i8) \
+    X(gram_accum)           X(rmsnorm_had_quant_i8) X(gated_had_quant_i8) X(gated_quant_i8) \
     X(dequant)              X(quant_cols_fp8)       X(had_quant_act_i8g)    X(dequant_w4)         \
     X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      \
     /* ---- gemm and the vocabulary edges */                                                      \

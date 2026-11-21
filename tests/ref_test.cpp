@@ -1284,7 +1284,7 @@ TEST(op_vocabulary) {
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
         "rmsnorm_had_quant_i8",
-        "gated_had_quant_i8",
+        "gated_had_quant_i8", "gated_quant_i8",
         "dequant", "dequant_w4",
         "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
@@ -2998,6 +2998,17 @@ TEST(op_gated_had_quant_i8_situ) {
     CHECK_NEAR(s.at(0), v / 127.0, 1e-6);
 }
 
+TEST(op_gated_quant_i8) {
+    /* The unrotated form on the packed [1, 4] gate_up: sigmoid(0)*[5,7] = [2.5, 3.5], one group of
+     * 2, so one scale 3.5/127 and codes round(2.5*127/3.5) and 127. */
+    T gu(RAD_F32, {1, 4}); gu.f({0, 0, 5, 7});
+    T q(RAD_I8, {1, 2}), s(RAD_F32, {1, 1});
+    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 2).i("group", 2).s("act", "sigmoid");
+    CHECK_OK(run("gated_quant_i8", a));
+    CHECK_EQ(q.iat(0), (long long)std::nearbyintf(2.5f * 127.0f / 3.5f));
+    CHECK_EQ(q.iat(1), 127LL);
+    CHECK_NEAR(s.at(0), 3.5f / 127.0f, 1e-9);
+}
 
 TEST(op_dequant) {
     T q(RAD_I8, {1, 4}); q.n({1, 2, 3, 4});
@@ -10628,6 +10639,7 @@ std::vector<Geo> geometries() {
         G("rmsnorm_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).d("eps", 1e-6).i("group", 16)
                                           .s("dtype", "f32")),
         G("gated_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("gated_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("gram_accum", "M", 3, a.i("M", R).i("n", 16).i("group", 8).s("dtype", "fp8a8")),
         G("dequant", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("dequant_w4", "N", 16, a.i("N", R).i("K", 64).i("group", 64).i("twos", 1)

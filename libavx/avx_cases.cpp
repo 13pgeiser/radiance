@@ -247,6 +247,10 @@ std::vector<Case> build_cases() {
                                     HS("dtype", "bf16") });
         add("dequant",            { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16") });
+        /* The unrotated sibling, grouped at 128 and at a width of two groups, plain and SiTU. */
+    add("gated_quant_i8", { HI("M", 3), HI("n", 256), HI("group", 128), HS("dtype", "f32") });
+    add("gated_quant_i8", { HI("M", 4), HI("n", 192), HI("group", 64), HS("dtype", "f32"),
+                            HS("act", "situ"), HF("gate_cap", 4.0), HF("up_cap", 25.0) });
     add("gated_had_quant_i8", { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16"), HS("act", "silu"), HI("mode", 0) });
         add("rmsnorm_had_quant_i8", { HI("M", 5), HI("n", 256), HF("eps", 1e-6),

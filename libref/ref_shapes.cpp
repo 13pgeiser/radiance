@@ -1348,6 +1348,17 @@ int ref_gated_had_quant_i8_shape(const RadParam* p, int n_p, int operand, RadOpd
     return o.finish("gated_had_quant_i8", operand, out);
 }
 
+int ref_gated_quant_i8_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = scale_groups(n, gi(p, n_p, "group", 128));
+    Opd o;
+    o.t(D, { M, 2 * n });                   /* a -- the packed gate_up, gate first */
+    o.skip();                               /* b */
+    o.t((uint32_t)RAD_I8, { M, n });        /* q */
+    o.t((uint32_t)RAD_F32, { M, ng });      /* scale -- one per `group` of each row */
+    return o.finish("gated_quant_i8", operand, out);
+}
 
 int ref_dequant_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);

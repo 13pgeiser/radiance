@@ -297,6 +297,10 @@ static const RadOperandSpec oRmsHadQuant[] = { OPD("x"), INOUT_O("residual"), WG
 static const RadParamSpec pGatedQuant[]   = { P_INT("M"), P_INT("n"), P_INT("group"),
                                               P_STR("dtype"), P_STRO("act"), P_INTO("mode"),
                                               P_F64O("gate_cap"), P_F64O("up_cap") };
+/* gated_quant_i8: the same parameters with `group` optional (default 128); libref's table matches. */
+static const RadParamSpec pGatedQuantI8[] = { P_INT("M"), P_INT("n"), P_INTO("group"), P_STR("dtype"),
+                                              P_STRO("act"), P_INTO("mode"), P_F64O("gate_cap"),
+                                              P_F64O("up_cap") };
 static const RadOperandSpec oGatedQuant[] = { OPD("a"), OPD_O("b"), OUT("q"), OUT("scale") };
 
 /* `a_scale` is optional: a "bf16" activation has none. */
@@ -1162,6 +1166,8 @@ static const RadOpSchema kSchemas[] = {
   "RMS norm, optional residual add, rotation and int8 in one pass." },
 { "gated_had_quant_i8", ARR(pGatedQuant), ARR(oGatedQuant),
   "gated product, rotation and int8 in one pass." },
+{ "gated_quant_i8", ARR(pGatedQuantI8), ARR(oGatedQuant),
+  "gated_had_quant_i8 without the rotation: per-group int8 with one f32 scale per group." },
 { "dequant", ARR(pDequant), ARR(oDequant), "group-scaled dequantisation." },
 { "dequant_w4", ARR(pDequantW4), ARR(oDequantW4),
   "Packed int4 weight to row-major bf16. Each 32-bit word holds 8 codes; the scale is "
@@ -1847,6 +1853,9 @@ SIMPLE("avx_rmsnorm_had_quant_i8", "rmsnorm_had_quant_i8", "quant",
 SIMPLE("avx_gated_had_quant_i8", "gated_had_quant_i8", "quant",
        "gated product, rotation and int8 in one pass", "float in, i8 out, f32 scale",
        L(gated_had_quant_i8)),
+SIMPLE("avx_gated_quant_i8", "gated_quant_i8", "quant",
+       "gated product and grouped int8 in one pass", "float in, i8 out, f32 scale per group",
+       L(gated_quant_i8)),
 SIMPLE("avx_dequant", "dequant", "quant", "group-scaled dequantisation", DT_ANY, L(dequant)),
 SIMPLE("avx_dequant_w4", "dequant_w4", "quant", "packed int4 weight to row-major bf16", DT_ANY,
        L(dequant_w4)),

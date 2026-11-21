@@ -146,6 +146,7 @@ int ref_dflash_tree        (const RadArgs*, RadStream);
 int ref_gram_accum         (const RadArgs*, RadStream);
 int ref_rmsnorm_had_quant_i8(const RadArgs*, RadStream);
 int ref_gated_had_quant_i8 (const RadArgs*, RadStream);
+int ref_gated_quant_i8    (const RadArgs*, RadStream);
 int ref_dequant            (const RadArgs*, RadStream);
 int ref_dequant_w4         (const RadArgs*, RadStream);
 
@@ -443,6 +444,7 @@ REF_SHAPE_FN(ref_dflash_tree);
 REF_SHAPE_FN(ref_gram_accum);
 REF_SHAPE_FN(ref_rmsnorm_had_quant_i8);
 REF_SHAPE_FN(ref_gated_had_quant_i8);
+REF_SHAPE_FN(ref_gated_quant_i8);
 REF_SHAPE_FN(ref_dequant);
 REF_SHAPE_FN(ref_dequant_w4);
 

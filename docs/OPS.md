@@ -622,6 +622,7 @@ second of a clip apart and attends in windows of eight seconds:
 | `had_quant_act_i8` | `M`(range) `n` `group` `dtype` | `x` → `q`, `scale` |
 | `rmsnorm_had_quant_i8` | `M`(range) `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `gated_had_quant_i8` | `M`(range) `n` `group` `dtype` `act`:str/opt `mode`/opt `gate_cap`:f64/opt `up_cap`:f64/opt | `a`, `b`? → `q`, `scale` |
+| `gated_quant_i8` | `M`(range) `n` `group`(default 128) `dtype` `act`:str/opt `mode`/opt `gate_cap`:f64/opt `up_cap`:f64/opt | `a`, `b`? → `q`, `scale` (one per group) |
 | `dequant` | `M`(range) `n` `group` `dtype` | `q`, `scale` → `y` |
 | `gram_accum` | `M`(range) `n` `group` `dtype` `upper`/opt | `a`, `a_scale`?, `h`:inout |
 
@@ -692,6 +693,12 @@ and is optional.
 `act` is `silu`, `sigmoid`, or `situ`. `situ` is Inkling 2's expert activation:
 `gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / ucap)`, the sigmoid on the raw gate, with
 `gate_cap` and `up_cap` optional and 0 (or absent) meaning no softcap on that side.
+
+`gated_quant_i8` is `gated_had_quant_i8` without the rotation: the same gated product (SiTU
+included), quantised per `group` contiguous elements (default 128) against one f32 scale each,
+written as `quant_act_i8g` writes them. It exists for the NVFP4 experts' down projection, which
+reads int8 activation codes with an f32 scale per (row, 128). The rotated op and this one share
+the gate, up, and cap conventions; only the rotation and the scale granularity differ.
 
 ### The fp8 fusions
 
