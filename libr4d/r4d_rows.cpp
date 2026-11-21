@@ -1848,7 +1848,7 @@ static const RadOperandSpec oRmsNormHadQuant[] = {
     { "out_bf16", RAD_OPD_OUT,    1 },   /* layers with a bf16 consumer of the post-norm tensor */
 };
 
-/* `act` names the gate: "silu" for down_proj's input, "sigmoid" for a gated-attention o_proj's.
+/* `act` names the gate: "silu" for down_proj's input, "sigmoid" for a gated-attention o_proj's, "situ" for SiTU. The
  * `mode` is libr4d's optional integer spelling of the same choice; `act` wins if both are given. */
 static const RadParamSpec pGatedHadQuant[] = {
     P_INT("M"),
@@ -1856,8 +1856,8 @@ static const RadParamSpec pGatedHadQuant[] = {
     P_INT("group"),
     P_STR("dtype"),
     P_STRO("act"),
-    P_INTO("mode"),                         /* 0 = silu(a)*b, 1 = sigmoid(a)*b */
-    P_F64O("gate_cap"),                     /* SiTU only: the device kernel refuses act "situ" */
+    P_INTO("mode"),                         /* 0 = silu(a)*b, 1 = sigmoid(a)*b, 2 = SiTU */
+    P_F64O("gate_cap"),                     /* SiTU only: a cap with silu or sigmoid is refused */
     P_F64O("up_cap"),
 };
 static const RadOperandSpec oGatedHadQuant[] = {
@@ -1865,6 +1865,18 @@ static const RadOperandSpec oGatedHadQuant[] = {
     { "b",     RAD_OPD_IN,  1 },   /* absent = vLLM's packed gate_up layout, b = a + n */
     { "q",     RAD_OPD_OUT, 0 },
     { "scale", RAD_OPD_OUT, 0 },
+};
+
+/* gated_quant_i8 is gated_had_quant_i8's table with `group` optional (default 128), as libref's is. */
+static const RadParamSpec pGatedQuantI8[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INTO("group"),
+    P_STR("dtype"),
+    P_STRO("act"),
+    P_INTO("mode"),                         /* 0 silu, 1 sigmoid, 2 situ */
+    P_F64O("gate_cap"),
+    P_F64O("up_cap"),
 };
 
 /* Not in docs/OPS.md. Like `rmsnorm_had_quant_i8`, a fusion with no unfused equivalent: the GDN
@@ -3997,7 +4009,10 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("rmsnorm_had_quant_i8", pRmsNormHadQuant, oRmsNormHadQuant,
            "residual add, RMS norm, rotation and int8 quantisation in one pass over the row."),
     SCHEMA("gated_had_quant_i8", pGatedHadQuant, oGatedHadQuant,
-           "silu(a)*b or sigmoid(a)*b, then the rotation and the quantiser."),
+           "silu(a)*b, sigmoid(a)*b or SiTU(a, b), then the rotation and the quantiser."),
+    SCHEMA("gated_quant_i8", pGatedQuantI8, oGatedHadQuant,
+           "gated_had_quant_i8 without the rotation: act(a) * b, then per-group int8 codes with one "
+           "f32 scale each, row-major (quant_act_i8g's layout). act silu, sigmoid or situ."),
     SCHEMA("gdn_gated_norm_had_quant_i8", pGdnGatedNormHadQuant, oGdnGatedNormHadQuant,
            "the GDN gated RMS norm over 128-wide heads, then a rotation and int8 quantisation "
            "over the flattened row."),
@@ -5693,6 +5708,9 @@ static const RadConstraint cRopeTable[] = {
 };
 static const RadConstraint cGatedHadQuantI8[] = {
     C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGatedQuantI8[] = {
+    C_GE("n", 1), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cGdnGatedNormHadQuantI8[] = {
     C_DIV("n", 128), C_LE("group", 512), C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
@@ -10035,7 +10053,8 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
 
 { "gated_had_quant_i8", "gated_had_quant_i8", "quant",
   "an elementwise gated product, block Hadamard and per-row int8 quantisation in one pass; mode 0 "
-  "is silu(a)*b for down_proj's input and mode 1 is sigmoid(a)*b for o_proj's",
+  "is silu(a)*b for down_proj's input, mode 1 is sigmoid(a)*b for o_proj's, and mode 2 (act situ) "
+  "is SiTU, with gate_cap and up_cap where 0 is no cap on that side",
   "K a multiple of 128; rotation width a power of two dividing the per-rank K; K*4 bytes must fit "
   "LDS; strides in elements, 0 means tight",
   "bf16 in, int8 out with an f32 per-row scale carrying 1/sqrt(had)",
@@ -10043,6 +10062,17 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cGatedHadQuantI8), NOTUNE,
   nullptr, nullptr, r4d_rad_gated_had_quant_i8, nullptr, nullptr, nullptr,
   r4d_shape_gated_had_quant_i8 },
+
+{ "gated_quant_i8", "gated_quant_i8", "quant",
+  "act(a) * b, then per-group int8 quantisation with one f32 scale per group, in one pass: "
+  "gated_had_quant_i8 without the rotation",
+  "any n; group defaults to 128, and a group wider than n is one scale per row",
+  "bf16 in, int8 codes out row-major with an f32 scale per (row, group); act silu, sigmoid or "
+  "situ; the caps are SiTU's and are refused with silu or sigmoid",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGatedQuantI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gated_quant_i8, nullptr, nullptr, nullptr,
+  r4d_shape_gated_quant_i8 },
 
 { "gdn_gated_norm_had_quant_i8", "gdn_gated_norm_had_quant_i8", "quant",
   "the GDN gated RMS norm over 128-wide heads, then a block Hadamard and per-row int8 "
