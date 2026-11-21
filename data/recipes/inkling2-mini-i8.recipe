@@ -32,3 +32,10 @@ blk.23.e*.gu                     rtn  codes=i8 group=128 scale=bf16 transform=fw
 blk.23.e*.dn                     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
 
 output.weight                    rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The DSpark drafter (`rad-convert ... --draft-model /mnt/gostar_data/models/Inkling-2-Mini`, its
+# mtp.safetensors): bf16 as shipped. Its Markov head's rnn_proj is read as three column ranges, each
+# computed at convert and stored here; the rest of the drafter needs no rule.
+ds.mk.wsp                        cast dtype=bf16
+ds.mk.wh                         cast dtype=bf16
+ds.mk.wf                         cast dtype=bf16

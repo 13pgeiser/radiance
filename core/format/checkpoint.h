@@ -239,6 +239,7 @@ private:
      * engine reads [gate; up]. Permutes w13 and its scale rows, owned, before anything reads them. */
     int regroup_inkling_w13();
     int regroup_inkling_static_w();
+    int derive_inkling_dspark(const std::string& prefix);
     /* The Ling GGUF's layouts the plugin's names expect, rebuilt at load so the container's
      * recipe never sees the source layout: the KDA layers' ssm_a (the exporter's exp(A_log))
      * logged back to ssm_a_raw, the MLA layers' head-last k_b and v_b fused into one

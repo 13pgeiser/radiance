@@ -16,6 +16,7 @@
 #include <fstream>
 #include <sstream>
 #include <map>
+#include <thread>
 
 namespace rad {
 
@@ -1396,6 +1397,122 @@ int Checkpoint::regroup_inkling_static_w() {
     return RAD_OK;
 }
 
+/* Inkling 2's DSpark drafter reads two things the checkpoint stores only in a form that would cost
+ * the serving loop a pass it does not need, so they are derived here, once, as the reference
+ * derives them when it attaches the drafter to its target (vLLM `Inkling2DSparkModel`):
+ *
+ *   fuse_alpha     softmax over the last dimension of `fuse_weight` [layers + 1, taps], rounded
+ *                  to bf16: the weights each drafter layer (and, last row, the Markov head) mixes
+ *                  the target's tapped streams with.
+ *   markov_head.fold_weight / fold_bias
+ *                  the target's lm_head folded with the Markov head's `hidden_out`:
+ *                  head [V, H] @ hidden_out.weight [H, r] and head @ hidden_out.bias, in f64,
+ *                  rounded to bf16. Each draft position then scores the vocabulary from its
+ *                  rank-r latent with a [V, r] read instead of the [V, H] head.
+ *
+ * Only a drafter that carries these tensors is touched; the target's head is the release's
+ * `model.llm.unembed.weight` or the test model's `model.unembed.weight`. */
+int Checkpoint::derive_inkling_dspark(const std::string& prefix) {
+    auto find = [&](const std::string& n) -> const SrcTensor* {
+        auto it = index_.find(n);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    auto add = [&](const std::string& name, std::vector<int64_t> shape,
+                   std::unique_ptr<uint8_t[]> data, int64_t bytes) {
+        SrcTensor t;
+        t.name      = name;
+        t.rad_dtype = RAD_BF16;
+        t.shape     = std::move(shape);
+        t.data      = data.get();
+        t.bytes     = bytes;
+        owned_.push_back(std::move(data));
+        index_.emplace(name, tensors_.size());
+        tensors_.push_back(std::move(t));
+    };
+    auto ld = [](const SrcTensor* t, int64_t i) {
+        uint16_t h;
+        std::memcpy(&h, static_cast<const uint8_t*>(t->data) + 2 * i, 2);
+        return rad_bf16_to_f32(h);
+    };
+    auto bf16_2d = [](const SrcTensor* t) {
+        return t && t->rad_dtype == RAD_BF16 && t->shape.size() == 2 && t->data &&
+               t->bytes == 2 * t->shape[0] * t->shape[1];
+    };
+
+    if (const SrcTensor* fw = find(prefix + "fuse_weight")) {
+        if (!bf16_2d(fw)) {
+            RAD_ERR("drafter: '%s' is not a bf16 [layers + 1, taps] table", fw->name.c_str());
+            return RAD_E_FORMAT;
+        }
+        const int64_t L = fw->shape[0], T = fw->shape[1];
+        auto out = std::make_unique<uint8_t[]>((size_t)(2 * L * T));
+        uint16_t* o = reinterpret_cast<uint16_t*>(out.get());
+        for (int64_t l = 0; l < L; ++l) {
+            float mx = -INFINITY;
+            for (int64_t t = 0; t < T; ++t) mx = std::max(mx, ld(fw, l * T + t));
+            double sum = 0.0;
+            for (int64_t t = 0; t < T; ++t) sum += std::exp((double)ld(fw, l * T + t) - mx);
+            for (int64_t t = 0; t < T; ++t)
+                o[l * T + t] = rad_f32_to_bf16((float)(std::exp((double)ld(fw, l * T + t) - mx) / sum));
+        }
+        add(prefix + "fuse_alpha", { L, T }, std::move(out), 2 * L * T);
+    }
+
+    const SrcTensor* hw = find(prefix + "markov_head.hidden_out.weight");
+    const SrcTensor* hb = find(prefix + "markov_head.hidden_out.bias");
+    if (!hw) return RAD_OK;
+    const SrcTensor* head = find("model.llm.unembed.weight");
+    if (!head) head = find("model.unembed.weight");
+    if (!bf16_2d(hw) || !hb || hb->rad_dtype != RAD_BF16 || !bf16_2d(head) ||
+        head->shape[1] != hw->shape[0] || hb->bytes != 2 * hw->shape[0]) {
+        RAD_ERR("drafter: the Markov head's hidden_out and the target's unembed are not bf16 "
+                "[H, r], [H] and [V, H] with one H");
+        return RAD_E_FORMAT;
+    }
+    const int64_t V = head->shape[0], H = head->shape[1], R = hw->shape[1];
+    /* hidden_out transposed to [r, H] in f64, so each folded entry is one contiguous dot. */
+    std::vector<double> pt((size_t)(R * H)), bias((size_t)H);
+    for (int64_t h = 0; h < H; ++h) {
+        for (int64_t r = 0; r < R; ++r) pt[(size_t)(r * H + h)] = ld(hw, h * R + r);
+        bias[(size_t)h] = ld(hb, h);
+    }
+    auto fw_out = std::make_unique<uint8_t[]>((size_t)(2 * V * R));
+    auto fb_out = std::make_unique<uint8_t[]>((size_t)(2 * V));
+    uint16_t* fo = reinterpret_cast<uint16_t*>(fw_out.get());
+    uint16_t* bo = reinterpret_cast<uint16_t*>(fb_out.get());
+    const unsigned nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (unsigned w = 0; w < nt; ++w)
+        pool.emplace_back([&, w] {
+            std::vector<double> row((size_t)H);
+            for (int64_t v = w; v < V; v += nt) {
+                for (int64_t h = 0; h < H; ++h) row[(size_t)h] = ld(head, v * H + h);
+                for (int64_t r = 0; r < R; ++r) {
+                    const double* p = pt.data() + r * H;
+                    double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                    int64_t h = 0;
+                    for (; h + 4 <= H; h += 4) {
+                        a0 += row[(size_t)h] * p[h];
+                        a1 += row[(size_t)h + 1] * p[h + 1];
+                        a2 += row[(size_t)h + 2] * p[h + 2];
+                        a3 += row[(size_t)h + 3] * p[h + 3];
+                    }
+                    for (; h < H; ++h) a0 += row[(size_t)h] * p[h];
+                    fo[v * R + r] = rad_f32_to_bf16((float)((a0 + a1) + (a2 + a3)));
+                }
+                double b = 0;
+                for (int64_t h = 0; h < H; ++h) b += row[(size_t)h] * bias[(size_t)h];
+                bo[v] = rad_f32_to_bf16((float)b);
+            }
+        });
+    for (auto& t : pool) t.join();
+    add(prefix + "markov_head.fold_weight", { V, R }, std::move(fw_out), 2 * V * R);
+    add(prefix + "markov_head.fold_bias", { V }, std::move(fb_out), 2 * V);
+    RAD_INFO("drafter: folded the target's [%lld, %lld] head into the Markov head's rank-%lld "
+             "latent", (long long)V, (long long)H, (long long)R);
+    return RAD_OK;
+}
+
 void Checkpoint::detect_import() {
     /* Inkling 2 publishes its quantisation per tensor (hf_quant_config.json) and states a
      * config.json quantization_config that is not the truth of each tensor; the file governs. */
@@ -2141,13 +2258,40 @@ int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
                 path_.c_str());
         return RAD_E_UNSUPPORTED;
     }
-    RAD_TRY(meta_merge_config_json(dir, prefix.empty() || prefix.back() != '.'
-                                            ? prefix
-                                            : prefix.substr(0, prefix.size() - 1), &meta_));
-    std::vector<std::string> shards;
-    std::unordered_map<std::string, std::string> owner;
-    RAD_TRY(shard_list(dir, dir + "/model.safetensors.index.json", false, &shards, &owner));
-    for (const auto& sh : shards) RAD_TRY(add_shard(sh, prefix, owner.empty() ? nullptr : &owner));
+    const std::string mprefix = prefix.empty() || prefix.back() != '.'
+                                ? prefix : prefix.substr(0, prefix.size() - 1);
+    /* Inkling 2 ships its DSpark drafter inside the release: `mtp.safetensors` beside the model's
+     * shards, its geometry the `mtp_config` object of the model's own config.json. Reading the
+     * directory as a drafter repository would merge the target's config and shards a second time,
+     * so a directory holding both reads just those two. */
+    Json mtp;
+    if (path_exists(dir + "/mtp.safetensors")) {
+        std::ifstream f(dir + "/config.json");
+        Json j;
+        try { if (f) f >> j; }
+        catch (const std::exception& e) {
+            RAD_ERR("%s/config.json: %s", dir.c_str(), e.what());
+            return RAD_E_FORMAT;
+        }
+        if (j.is_object() && j.contains("mtp_config") && j["mtp_config"].is_object())
+            mtp = j["mtp_config"];
+    }
+    if (mtp.is_object()) {
+        flatten_json(mtp, mprefix, &meta_);
+        meta_.kv(prefix + "model_type", "inkling2_dspark");
+        meta_.kv(prefix + "architectures", "Inkling2DSparkModel");
+        RAD_TRY(add_shard(dir + "/mtp.safetensors", prefix, nullptr));
+        RAD_INFO("drafter: %s/mtp.safetensors, its geometry config.json's mtp_config",
+                 dir.c_str());
+    } else {
+        RAD_TRY(meta_merge_config_json(dir, mprefix, &meta_));
+        std::vector<std::string> shards;
+        std::unordered_map<std::string, std::string> owner;
+        RAD_TRY(shard_list(dir, dir + "/model.safetensors.index.json", false, &shards, &owner));
+        for (const auto& sh : shards)
+            RAD_TRY(add_shard(sh, prefix, owner.empty() ? nullptr : &owner));
+    }
+    if (meta_.arch == "inkling2") RAD_TRY(derive_inkling_dspark(prefix));
     /* The drafter's own quantisation. One is read: ModelOpt's NVFP4 in groups of 16 (LiLiCorr
      * ships `modelopt_fp4` / `W4A16_NVFP4`: NVFP4 weights, bf16 activations, which a recipe rule
      * decodes like the target's NVFP4). Its names take that form (imports_at); anything else
