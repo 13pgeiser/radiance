@@ -1926,6 +1926,25 @@ extern "C" int r4d_shape_gated_had_quant_i8(const RadParam* p, int n_p, int oper
     R4D_PICK(l);
 }
 
+/* gated_quant_i8: the same operands, the scale one per `group` of each row (default 128, and a group
+ * wider than the row is one scale per row, as libref clamps it). */
+extern "C" int r4d_shape_gated_quant_i8(const RadParam* p, int n_p, int operand,
+                                        RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    if (n <= 0) return RAD_E_UNSUPPORTED;
+    int64_t g = pi(p, n_p, "group", 128);
+    if (g <= 0 || g > n) g = n;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, 2 * n),
+        opd_none(),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_gdn_gated_norm_had_quant_i8(const RadParam* p, int n_p, int operand,
                                                      RadOpdDesc* out) {
 

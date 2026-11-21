@@ -700,6 +700,11 @@ written as `quant_act_i8g` writes them. It exists for the NVFP4 experts' down pr
 reads int8 activation codes with an f32 scale per (row, 128). The rotated op and this one share
 the gate, up, and cap conventions; only the rotation and the scale granularity differ.
 
+libr4d serves `gated_quant_i8` in one kernel (`r4d_gated_quant_i8.hip`), one workgroup a row at any
+row count, each group evaluated twice (once for its absmax, once for its codes) rather than staged,
+so it has no limit on `n`. Its codes are row-major, as above. The caps are refused with `silu` or
+`sigmoid`, as the rotated device op refuses them: a cap the caller asked for is never dropped.
+
 ### The fp8 fusions
 
 | op | params | operands |

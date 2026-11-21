@@ -194,6 +194,8 @@ set(R4D_UNITS
   "r4d_rmsnorm_had_quant_i8|"
   "r4d_ar_ln_had_quant_i8|"
   "r4d_gated_had_quant_i8|"
+  # gated_quant_i8: the unrotated grouped int8 sibling, one workgroup a row for any row count.
+  "r4d_gated_quant_i8|"
   "r4d_qk_norm_rope_gate|"
   "r4d_gdn_gated_norm_had_quant_i8|"
   "r4d_dequant_w4_bf16|"
