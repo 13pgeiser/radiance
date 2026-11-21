@@ -17,11 +17,14 @@
  * the stateful short convolutions (sconv_res; a full layer's K and V add input-dependent taps), the
  * L2 clips and, on full layers, the position tau. Attention is attn_paged_rel: a bias from d_rel and
  * a table of `extent` distances, and a sink per query head. The experts are SiTU over the gate and up
- * rows, which the importer regroups to [gate; up] (core/format/checkpoint.cpp).
+ * rows, which the importer regroups to [gate; up] (core/format/checkpoint.cpp). An expert is served
+ * in the form its tensors are stored in: bf16, NVFP4 (the release's layers 0..19, kept as shipped,
+ * `nvfp4a8i8`), or rotated int8 (`i8a8h`, the form the MXFP8 layers of the recipe become). The
+ * activation is SiTU in every form (`gated_quant_i8` / `gated_had_quant_i8` in place of `situ_mul`).
  *
  * ============================== WHAT IT DOES NOT SERVE ==============================
  *
- * Quantised experts and linears (NVFP4, MXFP8, IQ8R), tensor parallelism, the vision tower, the
+ * Quantised linears (NVFP4, MXFP8, IQ8R), tensor parallelism, the vision tower, the
  * DSpark draft, the release's `static_w` convolution layout (the convert flips it, and this plugin
  * reads the conv1d layout), and a loop schedule other than the release's. Each is refused by name.
  */
@@ -40,6 +43,12 @@ static const int kApps = 48;          /* layer applications: 6 + 3 * 12 + 6 */
 static const int kLayers = 24;        /* physical layers */
 static const int kWidth = 4;          /* sconv_kernel_size of the release */
 static const int kBlocks = 4;         /* block planes: the embedding and three pushes */
+static const int kExpGroup = 128;     /* a quantised expert's int8 activation: one scale per 128 */
+
+/* How a layer's routed experts are stored, read from the checkpoint's own tensors (the importer
+ * takes each tensor's form from hf_quant_config.json's parameter groups, and a recipe's rules name
+ * the form they produce). */
+enum ExpertForm { kExpBf16 = 0, kExpNvfp4 = 1, kExpI8 = 2 };
 
 struct Layer {
     bool    full = false;
@@ -76,7 +85,12 @@ struct Layer {
     rad_op op_mlp_mix = 0, op_mlp_norm = 0, op_mlp_norm_ctl = 0, op_router = 0, op_topk = 0;
     rad_op op_scatter = 0, op_egu = 0, op_situ = 0, op_edn = 0, op_gather = 0, op_mconv_out = 0;
     rad_op op_push = 0, op_resid = 0, op_attn_add = 0, op_mlp_add = 0;
-    std::vector<rad_weight> w_egu, w_edn;   /* the expert tables, consecutive handles */
+    /* the experts' stored form (ExpertForm), its codes and scale planes, and for a quantised
+     * expert the quantiser of the routed input and of the SiTU product */
+    int ex_form = 0;
+    std::vector<rad_weight> w_egu, w_edn;   /* the expert codes (or the bf16 experts), by expert */
+    std::vector<rad_weight> w_egus, w_edns; /* a quantised expert's scale plane, by expert */
+    rad_op op_q8 = 0;
 };
 
 struct Model {
@@ -102,6 +116,7 @@ struct Model {
     rad_buf b_mx = 0, b_cym = 0, b_fm = 0, b_rl = 0, b_ids = 0, b_wts = 0;
     rad_buf b_sorted = 0, b_eoff = 0, b_ecnt = 0, b_gu = 0, b_act = 0, b_dn = 0, b_mo = 0, b_zc = 0;
     rad_buf b_yo = 0, b_yn = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_q8 = 0, b_s8 = 0, b_aq = 0, b_as = 0;   /* a quantised expert's int8 input and product */
 
     rad_weight w_embed = 0, w_embed_norm = 0, w_out_norm = 0, w_out_q = 0, w_head = 0;
     rad_op op_embed = 0, op_embed_norm = 0, op_out_mix = 0, op_out_norm = 0, op_rows = 0;
@@ -144,6 +159,50 @@ static void block_counts(int ip, int* before, int* after, int* slot) {
     *after = *before + (*slot >= 0 ? 1 : 0);
 }
 
+/* The checkpoint's prefix for the model's tensors: the release's `model.llm` (the names its
+ * hf_quant_config.json and the golden reference use) or the test model's `model`. The release's
+ * embedding is the probe: only the release holds it, and a builder with no model behind it reads as
+ * the test model's names. */
+static const char* ckpt_prefix(RadBuilder* b, Names& nm) {
+    RadEncoding e{};
+    if (map_copy(b, nm.f("probe.ckpt_prefix"), "model.llm.embed.weight") == RAD_OK &&
+        weight_enc(b, nm.f("probe.ckpt_prefix"), &e))
+        return "model.llm";
+    return "model";
+}
+
+/* The form the expert tensor `src` is held in. No encoding (a builder with no model behind it) is
+ * bf16, as the tiny model's experts are. Anything else is refused by name. */
+static int expert_form(RadBuilder* b, const char* src, int* form) {
+    RadEncoding e{};
+    *form = kExpBf16;
+    if (!weight_enc(b, src, &e)) return RAD_OK;
+    if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return RAD_OK;
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    const RadEncPlane* s2 = rad_enc_plane(&e, "scale.1");
+    /* NVFP4: e2m1 codes, an e4m3 scale per (row, 16 of K) and the expert's f32 level */
+    if (rad_enc_is(&e, "affine") && e.n_planes == 3 && !e.transform[0] &&
+        e.plane[0].dtype == RAD_FP4E2M1 && sc && sc->dtype == RAD_F8E4M3 &&
+        sc->block[0] == 1 && sc->block[1] == 16 && s2 && s2->dtype == RAD_F32 &&
+        s2->block[0] == 0 && s2->block[1] == 0) {
+        *form = kExpNvfp4;
+        return RAD_OK;
+    }
+    /* rotated int8 codes at a bf16 scale per (row, 128 of K): what a recipe's i8a8h rule writes */
+    if (rad_enc_is(&e, "affine") && e.n_planes == 2 && e.plane[0].dtype == RAD_I8 && sc &&
+        sc->dtype == RAD_BF16 && sc->block[0] == 1 && sc->block[1] == kExpGroup &&
+        std::strcmp(e.transform, "fwht128") == 0) {
+        *form = kExpI8;
+        return RAD_OK;
+    }
+    char en[256];
+    rad_enc_format(&e, en, sizeof en);
+    fprintf(stderr, "radiance: inkling2: expert '%s' is %s, and the routed experts are served as bf16, "
+                    "NVFP4 (fp4_e2m1*fp8_e4m3[1x16]*f32[*x*]) or rotated int8 (i8*bf16[1x128]/fwht128); "
+                    "convert it with a recipe that makes one of them\n", src, en);
+    return RAD_E_DTYPE;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
@@ -155,6 +214,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m = Model{};
     m.nm = Names(ctx->scope);
     Names& nm = m.nm;
+    const char* pfx = ckpt_prefix(b, nm);
 
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
     Geom& g = m.g;
@@ -318,6 +378,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_ecnt = decl_b(b, nm.f("ecnt"), RAD_I32, {m.E});
     m.b_gu  = decl_b(b, nm.f("gu"), RAD_BF16, {T * m.K, 2 * m.F});
     m.b_act = decl_b(b, nm.f("act"), RAD_BF16, {T * m.K, m.F});
+    /* a quantised expert's routed input and SiTU product: int8 codes with an f32 scale per 128 */
+    m.b_q8  = decl_b(b, nm.f("q8"), RAD_I8, {T, m.H});
+    m.b_s8  = decl_b(b, nm.f("s8"), RAD_F32, {T, (m.H + kExpGroup - 1) / kExpGroup});
+    m.b_aq  = decl_b(b, nm.f("aq"), RAD_I8, {T * m.K, m.F});
+    m.b_as  = decl_b(b, nm.f("as"), RAD_F32, {T * m.K, (m.F + kExpGroup - 1) / kExpGroup});
     m.b_dn  = decl_b(b, nm.f("dn"), RAD_BF16, {T * m.K, m.H});
     m.b_mo  = decl_b(b, nm.f("mo"), RAD_BF16, {T, m.H});
     m.b_zc  = decl_b(b, nm.f("zc"), RAD_BF16, {T, m.H});
@@ -328,28 +393,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* ---- weights: the vocabulary edges */
-    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("%s.embed.weight", "model")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("%s.embed.weight", pfx)));
     m.w_embed = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, m.H}, RAD_ACCESS_VOCAB,
                        RAD_SHARD_NONE, grp_model());
-    RAD_ARCH_TRY(map_copy(b, nm.f("embed_norm.weight"), nm.ckpt("%s.embed_norm.weight", "model")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("embed_norm.weight"), nm.ckpt("%s.embed_norm.weight", pfx)));
     m.w_embed_norm = decl_w(b, nm.f("embed_norm.weight"), RAD_F32, {m.H}, RAD_ACCESS_PER_TOKEN,
                             RAD_SHARD_NONE, grp_model());
     /* the head covers the padded table: the engine samples over the vocabulary size (n_vocab), so the
      * padded rows are scored too. The unpadded count bounds what the checkpoint may claim. */
-    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("%s.unembed.weight", "model")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("%s.unembed.weight", pfx)));
     m.w_head = decl_w(b, nm.f("output.weight"), RAD_BF16, {g.n_vocab, m.H}, RAD_ACCESS_VOCAB,
                       RAD_SHARD_NONE, grp_model());
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", "model")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", pfx)));
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {m.H}, RAD_ACCESS_PER_TOKEN,
                           RAD_SHARD_NONE, grp_model());
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_query"), nm.ckpt("%s.attn_res.output_query", "model")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_query"), nm.ckpt("%s.attn_res.output_query", pfx)));
     m.w_out_q = decl_w(b, nm.f("output_query"), RAD_F32, {1, m.H}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                        grp_model());
 
     /* ---- weights: the layers, shared by the applications that name their physical layer */
     for (int l = 0; l < kLayers; ++l) {
         Layer& L = m.layers[(size_t)l];
-        const std::string pre = "model.layers." + std::to_string(l) + ".";
+        const std::string pre = std::string(pfx) + ".layers." + std::to_string(l) + ".";
         const std::string at = pre + "attn.";
         auto one = [&](rad_weight* w, const char* name, const std::string& src, uint32_t dt,
                        std::initializer_list<int64_t> shape) -> int {
@@ -386,18 +451,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(one(&L.w_vconv, "blk.%d.vconv", at + "v_sconv.weight", RAD_BF16, {KVD, kWidth}));
         RAD_ARCH_TRY(one(&L.w_aconv, "blk.%d.aconv", pre + "attn_sconv.weight", RAD_BF16, {m.H, kWidth}));
         RAD_ARCH_TRY(one(&L.w_mconv, "blk.%d.mconv", pre + "mlp_sconv.weight", RAD_BF16, {m.H, kWidth}));
-        /* the attention input queries: one row of the layer's table each, a [1, H] weight */
+        /* the attention input queries: one row of the layer's table each, a [1, H] weight. The
+         * release stores a local layer's single query as a plain [H] vector (its full layers' tables
+         * are [3, H]), so a one-query layer copies its table whole. */
         if (l > 0) {
             for (int q = 0; q < L.n_mix; ++q) {
-                RAD_ARCH_TRY(map_rows(b, nm.f("blk.%d.mixq%d", l, q),
-                                      { { nm.ckpt("%s.attn_res.attn_queries.%d", "model", l - 1), q, 1 } }));
+                const char* qsrc = nm.ckpt("%s.attn_res.attn_queries.%d", pfx, l - 1);
+                if (L.n_mix == 1)
+                    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.mixq%d", l, q), qsrc));
+                else
+                    RAD_ARCH_TRY(map_rows(b, nm.f("blk.%d.mixq%d", l, q), { { qsrc, q, 1 } }));
                 L.w_mix[q] = decl_w(b, nm.f("blk.%d.mixq%d", l, q), RAD_F32, {1, m.H},
                                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
                 if (!L.w_mix[q]) return RAD_E_INVAL;
             }
         }
         /* the feed-forward: its input query, norm and router */
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.mlpq", l), nm.ckpt("%s.attn_res.mlp_queries.%d", "model", l)));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.mlpq", l), nm.ckpt("%s.attn_res.mlp_queries.%d", pfx, l)));
         L.w_mlp_q = decl_w(b, nm.f("blk.%d.mlpq", l), RAD_F32, {1, m.H}, RAD_ACCESS_PER_TOKEN,
                            RAD_SHARD_NONE, grp_layer(l));
         RAD_ARCH_TRY(one(&L.w_mlp_norm, "blk.%d.mlp_norm", pre + "mlp_norm.weight", RAD_F32, {m.H}));
@@ -410,12 +480,63 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(map_slice(b, nm.f("blk.%d.e%lld.gu", l, (long long)e), nm.ckpt("%s.w13_weight", ex.c_str()), (int)e));
             for (int64_t e = 0; e < m.E; ++e)
                 RAD_ARCH_TRY(map_slice(b, nm.f("blk.%d.e%lld.dn", l, (long long)e), nm.ckpt("%s.w2_weight", ex.c_str()), (int)e));
-            for (int64_t e = 0; e < m.E; ++e)
-                L.w_egu.push_back(decl_w(b, nm.f("blk.%d.e%lld.gu", l, (long long)e), RAD_BF16, {2 * m.F, m.H},
-                                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e)));
-            for (int64_t e = 0; e < m.E; ++e)
-                L.w_edn.push_back(decl_w(b, nm.f("blk.%d.e%lld.dn", l, (long long)e), RAD_BF16, {m.H, m.F},
-                                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e)));
+            /* the stored form, read from the first expert's tensors: every expert of a layer is one form */
+            int dn_form = 0;
+            RAD_ARCH_TRY(expert_form(b, nm.f("blk.%d.e0.gu", l), &L.ex_form));
+            RAD_ARCH_TRY(expert_form(b, nm.f("blk.%d.e0.dn", l), &dn_form));
+            if (dn_form != L.ex_form) {
+                fprintf(stderr, "radiance: inkling2: layer %d's gate_up and down experts are stored in "
+                                "different forms\n", l);
+                return RAD_E_DTYPE;
+            }
+            if (L.ex_form == kExpBf16) {
+                for (int64_t e = 0; e < m.E; ++e)
+                    L.w_egu.push_back(decl_w(b, nm.f("blk.%d.e%lld.gu", l, (long long)e), RAD_BF16, {2 * m.F, m.H},
+                                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e)));
+                for (int64_t e = 0; e < m.E; ++e)
+                    L.w_edn.push_back(decl_w(b, nm.f("blk.%d.e%lld.dn", l, (long long)e), RAD_BF16, {m.H, m.F},
+                                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e)));
+            } else {
+                /* A quantised expert: its codes as one view and its scale plane as another, declared
+                 * by parity class (moe_gemm_q takes the even experts' table, then the odd's), so each
+                 * class's codes are consecutive handles and its scales are too. */
+                if (m.E % 2 || m.H % kExpGroup || m.F % kExpGroup) {
+                    fprintf(stderr, "radiance: inkling2: a quantised expert needs an even expert count and "
+                                    "H and F multiples of %d (E %lld, H %lld, F %lld)\n", kExpGroup,
+                            (long long)m.E, (long long)m.H, (long long)m.F);
+                    return RAD_E_INVAL;
+                }
+                const bool nv = L.ex_form == kExpNvfp4;
+                const uint32_t cdt = nv ? RAD_FP4E2M1 : RAD_I8;
+                const uint32_t sdt = nv ? RAD_F8E4M3 : RAD_BF16;
+                const char* splanes = nv ? "scale,scale.1" : "scale";
+                /* A scale view over both planes (NVFP4's e4m3 and its level) is declared at the logical
+                 * extent, as the codebook forms' are: the layout hook reads the stored [N, K/16] plane.
+                 * The i8 form's one scale plane is declared at its own [N, K/128]. */
+                const int64_t sg = nv ? 1 : kExpGroup;
+                auto decl_class = [&](const char* leg, int64_t N, int64_t K, std::vector<rad_weight>& wc,
+                                      std::vector<rad_weight>& ws) -> int {
+                    wc.assign((size_t)m.E, 0);
+                    ws.assign((size_t)m.E, 0);
+                    for (int q = 0; q < 2; ++q)
+                        for (int64_t e = q; e < m.E; e += 2) {
+                            const char* w = nm.f("blk.%d.e%lld.%s", l, (long long)e, leg);
+                            wc[(size_t)e] = decl_view(b, w, nullptr, "codes", cdt, {N, K},
+                                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e));
+                            if (!wc[(size_t)e]) return RAD_E_INVAL;
+                        }
+                    for (int q = 0; q < 2; ++q)
+                        for (int64_t e = q; e < m.E; e += 2) {
+                            const char* w = nm.f("blk.%d.e%lld.%s", l, (long long)e, leg);
+                            ws[(size_t)e] = decl_view(b, nm.f("%s.scale", w), w, splanes, sdt, {N, (K + sg - 1) / sg},
+                                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e));
+                            if (!ws[(size_t)e]) return RAD_E_INVAL;
+                        }
+                    return RAD_OK;
+                };
+                RAD_ARCH_TRY(decl_class("gu", 2 * m.F, m.H, L.w_egu, L.w_egus));
+                RAD_ARCH_TRY(decl_class("dn", m.H, m.F, L.w_edn, L.w_edns));
+            }
             for (int64_t e = 0; e < m.E; ++e)
                 if (!L.w_egu[(size_t)e] || !L.w_edn[(size_t)e]) return RAD_E_INVAL;
         }
@@ -439,7 +560,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 static const int row[4] = { 0, 0, 1, 1 };            /* the core layer's pair of rows */
                 const char* src = which[j] == 0 ? "%s.middle_cycle_cross_pass_queries" : "%s.middle_cycle_cross_pass_kv_queries";
                 RAD_ARCH_TRY(map_rows(b, nm.f("blk.%d.msgq%d", l, j),
-                                      { { nm.ckpt(src, "model"), 2 * i + row[j], 1 } }));
+                                      { { nm.ckpt(src, pfx), 2 * i + row[j], 1 } }));
                 L.w_msg[j] = decl_w(b, nm.f("blk.%d.msgq%d", l, j), RAD_F32, {1, m.H}, RAD_ACCESS_PER_TOKEN,
                                     RAD_SHARD_NONE, grp_layer(l));
                 if (!L.w_msg[j]) return RAD_E_INVAL;
@@ -619,7 +740,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             L.op_scatter = rw(b, RAD_OP(b, "moe_scatter", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_expert", m.E),
                                                                 RAD_INT("top_k", m.K)), RAD_NOWEIGHTS),
                               {m.b_ids}, {m.b_sorted, m.b_eoff, m.b_ecnt});
-            {
+            if (L.ex_form == kExpBf16) {
                 const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("N", 2 * m.F), RAD_INT("K", m.H),
                                         RAD_INT("n_expert", m.E), RAD_INT("top_k", m.K),
                                         RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") };
@@ -632,11 +753,56 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 L.op_edn = rw(b, rad_decl_op(b, "moe_gemm", pd, (int)(sizeof pd / sizeof pd[0]),
                                              L.w_edn.data(), (int)L.w_edn.size()),
                               {m.b_act, m.b_sorted, m.b_eoff}, {m.b_dn});
+                L.op_situ = rw(b, RAD_OP(b, "situ_mul", RAD_PARAMS(RAD_RANGE("M", 1, T * m.K), RAD_INT("n", m.F),
+                                                              RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", m.gcap),
+                                                              RAD_F64("up_cap", m.ucap)), RAD_NOWEIGHTS),
+                               {m.b_gu}, {m.b_act});
+            } else {
+                /* NVFP4 (kept as stored) reads int8 activations quantised without rotation; the rotated
+                 * int8 layers take the Hadamard quantisers. The SiTU product is quantised in the same
+                 * pass, so the down projection reads its codes and scales, not a bf16 plane. */
+                const bool nv = L.ex_form == kExpNvfp4;
+                const char* ex_dt = nv ? "nvfp4a8i8" : "i8a8h";
+                L.op_q8 = rw(b, RAD_OP(b, nv ? "quant_act_i8g" : "had_quant_act_i8g",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", m.H),
+                                                  RAD_INT("group", kExpGroup), RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS), {m.b_fm}, {m.b_q8, m.b_s8});
+                /* moe_gemm_q's table: the even experts' codes, their scales, then the odd experts' */
+                auto parity_table = [&](const std::vector<rad_weight>& wc, const std::vector<rad_weight>& ws) {
+                    std::vector<rad_weight> tab;
+                    for (int q = 0; q < 2; ++q) {
+                        for (int64_t e = q; e < m.E; e += 2) tab.push_back(wc[(size_t)e]);
+                        for (int64_t e = q; e < m.E; e += 2) tab.push_back(ws[(size_t)e]);
+                    }
+                    return tab;
+                };
+                {
+                    const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("N", 2 * m.F), RAD_INT("K", m.H),
+                                            RAD_INT("n_expert", m.E), RAD_INT("top_k", m.K),
+                                            RAD_INT("group", kExpGroup), RAD_STR("a_order", "token"),
+                                            RAD_STR("dtype", ex_dt), RAD_INT("a_group", kExpGroup) };
+                    const std::vector<rad_weight> tab = parity_table(L.w_egu, L.w_egus);
+                    L.op_egu = rw(b, rad_decl_op(b, "moe_gemm_q", ps, (int)(sizeof ps / sizeof ps[0]),
+                                                 tab.data(), (int)tab.size()),
+                                  {m.b_q8, m.b_s8, m.b_sorted, m.b_eoff}, {m.b_gu});
+                }
+                L.op_situ = rw(b, RAD_OP(b, nv ? "gated_quant_i8" : "gated_had_quant_i8",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, T * m.K), RAD_INT("n", m.F),
+                                                    RAD_INT("group", kExpGroup), RAD_STR("dtype", "bf16"),
+                                                    RAD_STR("act", "situ"), RAD_F64("gate_cap", m.gcap),
+                                                    RAD_F64("up_cap", m.ucap)), RAD_NOWEIGHTS),
+                               {m.b_gu}, {m.b_aq, m.b_as});
+                {
+                    const RadParam pd[] = { RAD_RANGE("M", 1, T), RAD_INT("N", m.H), RAD_INT("K", m.F),
+                                            RAD_INT("n_expert", m.E), RAD_INT("top_k", m.K),
+                                            RAD_INT("group", kExpGroup), RAD_STR("a_order", "sorted"),
+                                            RAD_STR("dtype", ex_dt), RAD_INT("a_group", kExpGroup) };
+                    const std::vector<rad_weight> tab = parity_table(L.w_edn, L.w_edns);
+                    L.op_edn = rw(b, rad_decl_op(b, "moe_gemm_q", pd, (int)(sizeof pd / sizeof pd[0]),
+                                                 tab.data(), (int)tab.size()),
+                                  {m.b_aq, m.b_as, m.b_sorted, m.b_eoff}, {m.b_dn});
+                }
             }
-            L.op_situ = rw(b, RAD_OP(b, "situ_mul", RAD_PARAMS(RAD_RANGE("M", 1, T * m.K), RAD_INT("n", m.F),
-                                                          RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", m.gcap),
-                                                          RAD_F64("up_cap", m.ucap)), RAD_NOWEIGHTS),
-                           {m.b_gu}, {m.b_act});
             L.op_gather = rw(b, RAD_OP(b, "moe_gather", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", m.H),
                                                               RAD_INT("top_k", m.K), RAD_STR("dtype", "bf16"),
                                                               RAD_STR("act", "none")), RAD_NOWEIGHTS),
@@ -821,14 +987,29 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
     } else {
         RAD_ISSUE_N(c, L.op_mlp_norm, MT, plane(m.b_mx), RAD_W(L.w_mlp_norm), brows(m.b_fm, MT));
     }
+    if (L.ex_form != kExpBf16)
+        RAD_ISSUE_N(c, L.op_q8, T, brows(m.b_fm, T), brows(m.b_q8, T), brows(m.b_s8, T));
     RAD_ISSUE_N(c, L.op_router, T, brows(m.b_fm, T), RAD_W(L.w_router), brows(m.b_rl, T));
     RAD_ISSUE_N(c, L.op_topk, T, brows(m.b_rl, T), RAD_W(L.w_bias), brows(m.b_ids, T), brows(m.b_wts, T));
     RAD_ISSUE_N(c, L.op_scatter, T, brows(m.b_ids, T), RAD_B(m.b_sorted), RAD_B(m.b_eoff), RAD_B(m.b_ecnt));
-    RAD_ISSUE_N(c, L.op_egu, T, brows(m.b_fm, T), RAD_WTAB(L.w_egu[0], m.E), RAD_B(m.b_sorted),
-                RAD_B(m.b_eoff), brows(m.b_gu, T * m.K));
-    RAD_ISSUE_N(c, L.op_situ, T * m.K, brows(m.b_gu, T * m.K), brows(m.b_act, T * m.K));
-    RAD_ISSUE_N(c, L.op_edn, T, brows(m.b_act, T * m.K), RAD_WTAB(L.w_edn[0], m.E), RAD_B(m.b_sorted),
-                RAD_B(m.b_eoff), brows(m.b_dn, T * m.K));
+    if (L.ex_form == kExpBf16) {
+        RAD_ISSUE_N(c, L.op_egu, T, brows(m.b_fm, T), RAD_WTAB(L.w_egu[0], m.E), RAD_B(m.b_sorted),
+                    RAD_B(m.b_eoff), brows(m.b_gu, T * m.K));
+        RAD_ISSUE_N(c, L.op_situ, T * m.K, brows(m.b_gu, T * m.K), brows(m.b_act, T * m.K));
+        RAD_ISSUE_N(c, L.op_edn, T, brows(m.b_act, T * m.K), RAD_WTAB(L.w_edn[0], m.E), RAD_B(m.b_sorted),
+                    RAD_B(m.b_eoff), brows(m.b_dn, T * m.K));
+    } else {
+        /* the even experts' table, then the odd's (see the declaration): codes, then scales */
+        const int64_t h = m.E / 2;
+        RAD_ISSUE_N(c, L.op_egu, T, brows(m.b_q8, T), brows(m.b_s8, T), RAD_WTAB(L.w_egu[0], h),
+                    RAD_WTAB(L.w_egus[0], h), RAD_B(m.b_sorted), RAD_B(m.b_eoff),
+                    RAD_WTAB(L.w_egu[1], h), RAD_WTAB(L.w_egus[1], h), brows(m.b_gu, T * m.K));
+        RAD_ISSUE_N(c, L.op_situ, T * m.K, brows(m.b_gu, T * m.K), brows(m.b_aq, T * m.K),
+                    brows(m.b_as, T * m.K));
+        RAD_ISSUE_N(c, L.op_edn, T, brows(m.b_aq, T * m.K), brows(m.b_as, T * m.K), RAD_WTAB(L.w_edn[0], h),
+                    RAD_WTAB(L.w_edns[0], h), RAD_B(m.b_sorted), RAD_B(m.b_eoff),
+                    RAD_WTAB(L.w_edn[1], h), RAD_WTAB(L.w_edns[1], h), brows(m.b_dn, T * m.K));
+    }
     RAD_ISSUE_N(c, L.op_gather, T, brows(m.b_dn, T * m.K), RAD_B(m.b_wts), RAD_B(m.b_sorted), RAD_NONE,
                 RAD_NONE, brows(m.b_mo, T));
     issue_sconv(c, m, batch, L.op_mconv, L.w_mconv, m.cv_m, a, m.b_mo, 0, m.b_zc);
