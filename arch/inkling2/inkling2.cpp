@@ -496,7 +496,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e)));
                 for (int64_t e = 0; e < m.E; ++e)
                     L.w_edn.push_back(decl_w(b, nm.f("blk.%d.e%lld.dn", l, (long long)e), RAD_BF16, {m.H, m.F},
-                                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e)));
+                                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert_slot(l, (int)e, 1)));
             } else {
                 /* A quantised expert: its codes as one view and its scale plane as another, declared
                  * by parity class (moe_gemm_q takes the even experts' table, then the odd's), so each
@@ -516,27 +516,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  * The i8 form's one scale plane is declared at its own [N, K/128]. */
                 const int64_t sg = nv ? 1 : kExpGroup;
                 auto decl_class = [&](const char* leg, int64_t N, int64_t K, std::vector<rad_weight>& wc,
-                                      std::vector<rad_weight>& ws) -> int {
+                                      std::vector<rad_weight>& ws, int slot) -> int {
                     wc.assign((size_t)m.E, 0);
                     ws.assign((size_t)m.E, 0);
                     for (int q = 0; q < 2; ++q)
                         for (int64_t e = q; e < m.E; e += 2) {
                             const char* w = nm.f("blk.%d.e%lld.%s", l, (long long)e, leg);
                             wc[(size_t)e] = decl_view(b, w, nullptr, "codes", cdt, {N, K},
-                                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e));
+                                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert_slot(l, (int)e, slot));
                             if (!wc[(size_t)e]) return RAD_E_INVAL;
                         }
                     for (int q = 0; q < 2; ++q)
                         for (int64_t e = q; e < m.E; e += 2) {
                             const char* w = nm.f("blk.%d.e%lld.%s", l, (long long)e, leg);
                             ws[(size_t)e] = decl_view(b, nm.f("%s.scale", w), w, splanes, sdt, {N, (K + sg - 1) / sg},
-                                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert(l, (int)e));
+                                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_expert_slot(l, (int)e, slot));
                             if (!ws[(size_t)e]) return RAD_E_INVAL;
                         }
                     return RAD_OK;
                 };
-                RAD_ARCH_TRY(decl_class("gu", 2 * m.F, m.H, L.w_egu, L.w_egus));
-                RAD_ARCH_TRY(decl_class("dn", m.H, m.F, L.w_edn, L.w_edns));
+                RAD_ARCH_TRY(decl_class("gu", 2 * m.F, m.H, L.w_egu, L.w_egus, 0));
+                RAD_ARCH_TRY(decl_class("dn", m.H, m.F, L.w_edn, L.w_edns, 1));
             }
             for (int64_t e = 0; e < m.E; ++e)
                 if (!L.w_egu[(size_t)e] || !L.w_edn[(size_t)e]) return RAD_E_INVAL;

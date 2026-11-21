@@ -1097,8 +1097,8 @@ TEST(plan_only_writes_nothing) {
 
 /* Inkling 2's routed experts as the release stores them: e2m1 codes, an e4m3 scale per 16 of K and an
  * f32 level per expert, named by hf_quant_config.json's nvfp4 parameter group. The plugin declares
- * every layer's experts in that form (`nvfp4a8i8`), so a plan-only conversion with a recipe that
- * touches none of them passes, and it declares them through the same path the release takes. */
+ * every layer's experts in that form (`nvfp4a8i8`), so a conversion with a recipe that
+ * touches none of them writes, and the writer checks each expert's slot order. */
 TEST(an_inkling2_nvfp4_expert_checkpoint_declares_in_its_stored_form) {
     tiny::TempDir d("convert_nv");
     REQUIRE(d.ok());
@@ -1155,8 +1155,9 @@ TEST(an_inkling2_nvfp4_expert_checkpoint_declares_in_its_stored_form) {
     REQUIRE(tiny::write_text(recipe, "# every routed expert is kept as stored\n"));
 
     std::string log;
-    CHECK_EQ(convert(ckpt, { "-o", d / "nv.rad", "--recipe", recipe, "--plan-only" }, &log), 0);
-    CHECK(has(log, "nothing was written"));
+    // a full write, not plan-only: the writer checks that each expert's slots run 0..n-1 in order
+    CHECK_EQ(convert(ckpt, { "-o", d / "nv.rad", "--recipe", recipe }, &log), 0);
+    CHECK(exists(d / "nv.rad"));
 }
 
 /* A recipe or flag that cannot be honoured stops the run with status 2 before any file exists:
