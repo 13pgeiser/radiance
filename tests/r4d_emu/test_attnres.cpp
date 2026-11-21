@@ -53,7 +53,8 @@ static bool close(const char* what, const std::vector<double>& ref, const std::v
 }
 
 /* One configuration: states [MB, MT, n] of which the first nS planes and M rows are read. */
-static int run_case(int64_t M, int64_t n, int64_t nS, int64_t nQ, bool with, const char* name) {
+static int run_case(int64_t M, int64_t n, int64_t nS, int64_t nQ, bool with, const char* name,
+                    int64_t m_cap = 0) {
     const int64_t MB = nS + 2, MT = M + 3;
     const double eps = 1e-6;
     std::vector<float> stf, curf, addf, qf, wf;
@@ -115,7 +116,8 @@ static int run_case(int64_t M, int64_t n, int64_t nS, int64_t nQ, bool with, con
         tens(yb.data(), RAD_BF16, { nQ, M, n }),
     };
     Params P;
-    P.i("M", M); P.i("n", n); P.i("n_state", nS); P.i("n_query", nQ); P.str("dtype", "bf16"); P.f("eps", eps);
+    P.i("M", m_cap > 0 ? m_cap : M); P.i("n", n); P.i("n_state", nS); P.i("n_query", nQ); P.str("dtype", "bf16");
+    P.f("eps", eps);
     RadArgs a{}; a.t = t; a.n_t = 6; a.p = P.p.data(); a.n_p = (int)P.p.size();
     const int rc = r4d_rad_attn_res_mix(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %s launch %d\n", name, rc); return 1; }
@@ -126,13 +128,15 @@ static int run_case(int64_t M, int64_t n, int64_t nS, int64_t nQ, bool with, con
 
 /* SiTU over a fused gate_up at pitched rows, around both caps and far past them, against the
  * formula in double. The values are sized so the tanh saturates on the up side and not the gate. */
-static int run_situ(int64_t M, int64_t n, double gcap, double ucap, double sigma, const char* name) {
+static int run_situ(int64_t M, int64_t n, double gcap, double ucap, double sigma, const char* name,
+                    int64_t m_cap = 0) {
     std::vector<float> gf;
     auto gu = bfv((size_t)((M + 2) * 2 * n), sigma, &gf);   /* two spare rows of pitch */
     std::vector<uint16_t> yb((size_t)(M * n), 0);
     RadTensor t[2] = { tens(gu.data(), RAD_BF16, { M + 2, 2 * n }), tens(yb.data(), RAD_BF16, { M, n }) };
     Params P;
-    P.i("M", M); P.i("n", n); P.str("dtype", "bf16"); P.f("gate_cap", gcap); P.f("up_cap", ucap);
+    P.i("M", m_cap > 0 ? m_cap : M); P.i("n", n); P.str("dtype", "bf16"); P.f("gate_cap", gcap);
+    P.f("up_cap", ucap);
     RadArgs a{}; a.t = t; a.n_t = 2; a.p = P.p.data(); a.n_p = (int)P.p.size();
     const int rc = r4d_rad_situ_mul(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %s launch %d\n", name, rc); return 1; }
@@ -155,6 +159,8 @@ int main() {
     fails += run_situ(4, 130, 4.0, 25.0, 60.0, "situ far past both caps");
     fails += run_situ(2, 64, 0.0, 25.0, 3.0, "situ, no gate softcap");
     fails += run_situ(2, 64, 4.0, 0.0, 60.0, "situ, no up softcap");
+    /* The engine launches with every parameter at its band's upper bound: the rows are y's. */
+    fails += run_situ(5, 1152, 4.0, 25.0, 3.0, "situ, M at its band's bound 16384, 5 rows", 16384);
     /* Depth 0 has no states: the mix is the rms-normed cur. */
     fails += run_case(1, 96, 0, 1, false, "depth 0, one query, M 1");
     fails += run_case(3, 96, 0, 4, true, "depth 0, four queries, addend and gain, M 3");
@@ -164,6 +170,8 @@ int main() {
     fails += run_case(16, 96, 8, 4, true, "depth 8, four queries, addend and gain, M 16");
     fails += run_case(37, 2304, 8, 1, true, "model width 2304, depth 8, M 37");
     fails += run_case(2, 40, 2, 3, true, "a narrow row, depth 2, M 2");
+    /* The rows are cur's when the launch sees M at its band's upper bound. */
+    fails += run_case(13, 2304, 4, 1, true, "M at its band's bound 2048, cur 13 rows", 2048);
     std::printf("attn_res: %d failure(s)\n", fails);
     return fails ? 1 : 0;
 }

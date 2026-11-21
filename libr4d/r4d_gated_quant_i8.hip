@@ -110,8 +110,12 @@ int r4d_rad_gated_quant_i8(const RadArgs* a, RadStream stream) {
     if (group <= 0 || group > n) group = n;
     const long long ngrp = (n + group - 1) / group;
 
-    /* M is the band the launch covers; the tensors may hold more rows than that. */
-    const long long M = rad_args_geti_or(a, "M", 0);
+    /* The rows are the codes': a launch sees the ranged `M` at its band's upper bound, so it is a
+     * ceiling only (docs/OPS.md), and the inputs may hold more rows than the codes take. */
+    if (q->rank != 2) return RAD_E_SHAPE;
+    const long long m_cap = rad_args_geti_or(a, "M", 0);
+    long long M = q->shape[0];
+    if (m_cap > 0 && m_cap < M) M = m_cap;
     if (M < 1) return RAD_E_SHAPE;
     if (ta->rank != 2 || ta->stride[1] != 1 || ta->shape[0] < M) return RAD_E_SHAPE;
     const long long a_rs = ta->stride[0];

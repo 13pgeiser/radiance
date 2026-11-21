@@ -155,9 +155,13 @@ int r4d_rad_attn_res_mix(const RadArgs* a, RadStream stream) {
     const RadTensor* w = rad_arg_in(a, 4);
     const RadTensor* y = rad_arg_in(a, 5);
     if (!cur || !q || !y) return RAD_E_INVAL;
-    const long long M = rad_args_geti_or(a, "M", 0), n = rad_args_geti_or(a, "n", 0);
+    const long long m_cap = rad_args_geti_or(a, "M", 0), n = rad_args_geti_or(a, "n", 0);
     const long long nS = rad_args_geti_or(a, "n_state", 0), nQ = rad_args_geti_or(a, "n_query", 0);
     const float eps = (float)rad_args_getf_or(a, "eps", 1e-6);
+    /* The rows are cur's: a launch sees the ranged `M` at its band's upper bound, so it is a
+     * ceiling only (docs/OPS.md), and the states and the output may hold more rows. */
+    long long M = cur->rank == 2 ? cur->shape[0] : 0;
+    if (m_cap > 0 && m_cap < M) M = m_cap;
     if (M < 1 || n < 1 || nS < 0 || nS > kMaxK - 1 || nQ < 1 || nQ > kMaxQ) return RAD_E_SHAPE;
     if (cur->dtype != RAD_BF16 || y->dtype != RAD_BF16 || q->dtype != RAD_F32)
         return RAD_E_DTYPE;

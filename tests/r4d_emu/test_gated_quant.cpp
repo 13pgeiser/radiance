@@ -50,6 +50,7 @@ struct Case {
     const char* act;
     double gcap, ucap;
     double sigma;        /* input scale: sets how far the tanh caps are reached */
+    int64_t m_cap = 0;   /* the ranged M as a launch sees it, its band's upper bound; 0 is M */
 };
 
 static double act_ref(const char* act, double g, double u, double gcap, double ucap) {
@@ -90,7 +91,7 @@ static int run(const Case& c) {
         view(s.data(), RAD_F32, M, ngrp, ngrp),
     };
     Params P;
-    P.i("M", M); P.i("n", n); P.str("dtype", "bf16"); P.str("act", c.act);
+    P.i("M", c.m_cap > 0 ? c.m_cap : M); P.i("n", n); P.str("dtype", "bf16"); P.str("act", c.act);
     if (c.group >= 0) P.i("group", c.group);
     if (c.gcap > 0 || c.ucap > 0) { P.f("gate_cap", c.gcap); P.f("up_cap", c.ucap); }
     RadArgs a{}; a.t = t; a.n_t = 4; a.p = P.p.data(); a.n_p = (int)P.p.size();
@@ -176,6 +177,9 @@ int main() {
     fails += run({ "situ, no caps", 2, 96, 32, true, 0, "situ", 0.0, 0.0, 3.0 });
     fails += run({ "silu over zeros: zero groups keep scale 1", 2, 128, 128, true, 0, "silu", 0, 0, 0.0 });
     fails += run({ "silu, prefill-sized, M 200", 200, 256, 128, true, 0, "silu", 0, 0, 2.0 });
+    /* The engine launches with every parameter at its band's upper bound: the rows are q's. */
+    fails += run({ "situ, M at its band's bound 16384, 5 rows", 5, 1152, 128, true, 0, "situ", 4.0, 25.0, 3.0,
+                   16384 });
     fails += refusals();
     std::printf("gated_quant_i8: %d failure(s)\n", fails);
     return fails ? 1 : 0;

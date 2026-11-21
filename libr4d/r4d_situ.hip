@@ -59,7 +59,12 @@ int r4d_rad_situ_mul(const RadArgs* a, RadStream stream) {
     if (n < 1) return RAD_E_SHAPE;
     if (!(gcap >= 0.0) || !(ucap >= 0.0) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
-    const long long M = rad_args_geti_or(a, "M", 0);
+    /* The rows are y's: a launch sees the ranged `M` at its band's upper bound, so it is a ceiling
+     * only (docs/OPS.md), and gate_up may hold more rows than y takes. */
+    if (y->rank != 2) return RAD_E_SHAPE;
+    const long long m_cap = rad_args_geti_or(a, "M", 0);
+    long long M = y->shape[0];
+    if (m_cap > 0 && m_cap < M) M = m_cap;
     if (M < 1) return RAD_E_SHAPE;
     if (gu->rank != 2 || gu->shape[1] < 2 * n || gu->stride[1] != 1 || gu->shape[0] < M)
         return RAD_E_SHAPE;
