@@ -124,6 +124,7 @@ int ref_ple_gate           (const RadArgs*, RadStream);
 int ref_ple_conv           (const RadArgs*, RadStream);
 int ref_ple_conv_bias      (const RadArgs*, RadStream);
 int ref_causal_conv1d      (const RadArgs*, RadStream);
+int ref_sconv_res          (const RadArgs*, RadStream);
 int ref_cast               (const RadArgs*, RadStream);
 int ref_softmax            (const RadArgs*, RadStream);
 
@@ -420,6 +421,7 @@ REF_SHAPE_FN(ref_ple_gate);
 REF_SHAPE_FN(ref_ple_conv);
 REF_SHAPE_FN(ref_ple_conv_bias);
 REF_SHAPE_FN(ref_causal_conv1d);
+REF_SHAPE_FN(ref_sconv_res);
 REF_SHAPE_FN(ref_cast);
 REF_SHAPE_FN(ref_softmax);
 

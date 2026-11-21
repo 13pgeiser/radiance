@@ -208,6 +208,12 @@ std::vector<Case> build_cases() {
         add("ple_conv",  { HI("M", 9), HI("n", 128), HI("width", 4), HI("dilation", 2),
                            HS("dtype", dt) });
         add("causal_conv1d", { HI("M", 9), HI("n", 128), HI("width", 3), HS("dtype", dt) });
+        /* Inkling 2's short convolution: the dynamic form at 8 heads (head width 16 here), and the
+         * plain form at the stream's own width. */
+        add("sconv_res", { HI("M", 9), HI("n", 128), HI("width", 4), HI("heads", 8),
+                           HS("dtype", dt) });
+        add("sconv_res", { HI("M", 9), HI("n", 128), HI("width", 4), HI("heads", 0),
+                           HS("dtype", dt) });
     }
     add("ngram_ids", { HI("M", 9), HI("heads", 3), HI("ngram", 4), HI("eos", 2) });
 

@@ -121,6 +121,13 @@ static const RadParamSpec pCausalConv[] = { P_INT("M"), P_INT("n"), P_INT("width
 static const RadOperandSpec oCausalConv[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
                                              OPD_O("cache_idx"), OPD_O("has_init"),
                                              OPD_O("num_accepted"), OUT("y") };
+/* Inkling 2's short convolution with its residual: causal_conv1d's operands, with the optional
+ * input-dependent taps `dyn` before the state's optionals; `heads` 0 means there is no `dyn`. */
+static const RadParamSpec pSconvRes[] = { P_INT("M"), P_INT("n"), P_INT("width"), P_INT("heads"),
+                                          P_STR("dtype") };
+static const RadOperandSpec oSconvRes[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
+                                           OPD_O("dyn"), OPD_O("cache_idx"), OPD_O("has_init"),
+                                           OPD_O("num_accepted"), OUT("y") };
 
 static const RadParamSpec pHcWrite[] = { P_INT("M"), P_INT("n"), P_INT("hc"), P_STR("dtype") };
 /* The control vector's projection (libref/ref_hc.cpp, core/cvec.h): one unit direction per layer and a
@@ -1424,6 +1431,13 @@ static const RadOpSchema kSchemas[] = {
   "`has_init`, `cache_idx` and `num_accepted` are ple_conv's at dilation one: a window of width-1 "
   "values, read at `num_accepted - 1` and rewritten shifted by one with every input of a decode "
   "step behind it, or left as the chunk's last width-1 inputs when `num_accepted` is absent." },
+{ "sconv_res", ARR(pSconvRes), ARR(oSconvRes),
+  "y[t][c] = (x[t][c] + sum_j (w[c][j] + dyn[t][c/(n/heads)][k-1-j]) * x[t-(k-1-j)][c]) / "
+  "sqrt(m*k + 1), a DEPTHWISE CAUSAL convolution (k = width) whose residual is the input itself, "
+  "m = 2 when `dyn` is present and 1 without it (heads 0). w[c][k-1] multiplies the current "
+  "input, as causal_conv1d's does. The state, `has_init`, `cache_idx` and `num_accepted` are "
+  "causal_conv1d's: a window of width-1 values per channel, so a stream of another channel count "
+  "takes its own state tensor." },
 { "ngram_ids", ARR(pNgramIds), ARR(oNgramIds),
   "ids[m][h] = remainder(hash of the n-gram ending at m, vocab_sizes[h]) + offsets[h], where "
   "hash = t0*mult[0] ^ t1*mult[1] ^ ... over as many shifted tokens as head h's block needs -- "
@@ -2487,6 +2501,9 @@ SIMPLE("ref_ple_conv_bias", "ple_conv_bias", "norm",
        ref_ple_conv_bias),
 SIMPLE("ref_causal_conv1d", "causal_conv1d", "conv", "depthwise causal conv, no activation",
        DT_FLOAT, ref_causal_conv1d),
+SIMPLE("ref_sconv_res", "sconv_res", "conv",
+       "depthwise causal conv with its residual and optional input-dependent taps", DT_FLOAT,
+       ref_sconv_res),
 SIMPLE("ref_gather_rows", "gather_rows", "elem", "y[i,:] = x[idx[i],:]", DT_ANY, ref_gather_rows),
 SIMPLE("ref_scatter_rows", "scatter_rows", "elem", "x[idx[i],:] = v[i,:]", DT_ANY, ref_scatter_rows),
 SIMPLE("ref_cast", "cast", "elem", "dtype conversion", DT_ANY, ref_cast),

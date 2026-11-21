@@ -121,6 +121,11 @@ static const RadParamSpec pCausalConv[]   = { P_INT("M"), P_INT("n"), P_INT("wid
 static const RadOperandSpec oCausalConv[] = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
                                               OPD_O("cache_idx"), OPD_O("has_init"),
                                               OPD_O("num_accepted"), OUT("y") };
+static const RadParamSpec pSconvRes[]    = { P_INT("M"), P_INT("n"), P_INT("width"), P_INT("heads"),
+                                              P_STR("dtype") };
+static const RadOperandSpec oSconvRes[]  = { OPD("x"), WGT("w"), INOUT("conv_state"), OPD("cu"),
+                                              OPD_O("dyn"), OPD_O("cache_idx"), OPD_O("has_init"),
+                                              OPD_O("num_accepted"), OUT("y") };
 
 static const RadParamSpec pHcWrite[]   = { P_INT("M"), P_INT("n"), P_INT("hc"), P_STR("dtype") };
 static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
@@ -1120,6 +1125,9 @@ static const RadOpSchema kSchemas[] = {
   "ple_conv with a per-channel bias inside the silu (Mamba-2's conv1d)." },
 { "causal_conv1d", ARR(pCausalConv), ARR(oCausalConv),
   "depthwise causal conv with ple_conv's window, no activation and no residual (LFM2)." },
+{ "sconv_res", ARR(pSconvRes), ARR(oSconvRes),
+  "depthwise causal conv with its input as the residual and optional input-dependent taps, "
+  "scaled by 1/sqrt(m*k+1) (Inkling 2's short convolution)." },
 { "ngram_ids", ARR(pNgramIds), ARR(oNgramIds), "hashed n-gram row ids for PLE." },
 { "gather_rows", ARR(pMnD), ARR(oGather), "y[i,:] = x[idx[i],:]." },
 { "scatter_rows", ARR(pMnD), ARR(oScatterRows),
@@ -1794,6 +1802,9 @@ SIMPLE("avx_ple_conv_bias", "ple_conv_bias", "norm",
        L(ple_conv_bias)),
 SIMPLE("avx_causal_conv1d", "causal_conv1d", "conv", "depthwise causal conv, no activation",
        DT_FLOAT, L(causal_conv1d)),
+SIMPLE("avx_sconv_res", "sconv_res", "conv",
+       "depthwise causal conv with its residual and optional input-dependent taps", DT_FLOAT,
+       L(sconv_res)),
 SIMPLE("avx_cast", "cast", "elem", "dtype conversion", DT_ANY, L(cast)),
 SIMPLE("avx_softmax", "softmax", "elem", "row-wise softmax", DT_FLOAT, L(softmax)),
 SIMPLE("avx_scale_rows", "scale_rows", "elem", "one scalar per row, broadcast across the row",

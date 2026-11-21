@@ -1149,6 +1149,27 @@ int ref_causal_conv1d_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
     return o.finish("causal_conv1d", operand, out);
 }
 
+/* causal_conv1d's description with `dyn` [M, heads*width] where `resid` would sit (sconv_res).
+ * Without dyn (heads 0) the operand is described at one head's width, which nothing reads. */
+int ref_sconv_res_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D  = act_dt(p, n_p);
+    const int64_t M   = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), wid = gi(p, n_p, "width", 0);
+    const int64_t heads = gi(p, n_p, "heads", 0);
+    if (M <= 0 || n <= 0 || wid <= 0 || heads < 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = 1, depth = wid - 2 + M;
+    Opd o;
+    o.t(D, { M, n });                                /* x */
+    o.t(D, { n, wid });                              /* w */
+    o.t(D, { S, n, depth });                         /* conv_state, INOUT */
+    o.t_idx({ S + 1 }, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU);           /* cu */
+    o.t(D, { M, (heads > 0 ? heads : 1) * wid });   /* dyn */
+    o.t_idx({ S }, S, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);           /* cache_idx */
+    o.t_idx({ S }, 0, 1, 0);                         /* has_init: warm */
+    o.t_idx({ S }, 0, M, 0);                         /* num_accepted: read at M - 1 */
+    o.t(D, { M, n });                                /* y */
+    return o.finish("sconv_res", operand, out);
+}
+
 /* PLE's n-gram ids. The three i64 weights are not index-like: `mult` is ~10^13, `vocab_sizes` a
  * prime near 2*10^7 and `offsets` its prefix sum. Index-range draws would give a modulo by a small
  * number, landing every id in the first rows of the table.

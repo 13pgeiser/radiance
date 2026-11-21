@@ -533,6 +533,22 @@ void shape_cases(std::vector<Hand>& hs) {
          .pi("M", BAND).pi("n", N).pi("width", CW).ps("dtype", "f32");
         hs.push_back(std::move(k));
 
+        /* Inkling 2's short convolution with its residual and dynamic taps: the same window as
+         * the causal case, with 4 heads of 8 channels each (dyn is [T, heads * k]). */
+        const int64_t SH = 4, SK = 4, SSL = SK - 1 + 2;
+        Hand sc("M = 64 over 5 rows, verifies of 3 and 2, dynamic taps", "sconv_res", 1e-5);
+        sc.dense(RAD_F32, { T, N }, hfill(64))
+          .dense(RAD_F32, { N, SK }, hfill(65, 0.5f))
+          .dense(RAD_F32, { 2, N, SSL }, hfill(66), true)
+          .idx({ 0, 3, 5 })
+          .dense(RAD_F32, { T, SH * SK }, hfill(67, 0.5f))
+          .idx({ 1, 0 })
+          .idx({ 7, 9 })
+          .idx({ 2, 3 })
+          .dense(RAD_F32, { T, N }, hfill(68), true)
+          .pi("M", BAND).pi("n", N).pi("width", SK).pi("heads", SH).ps("dtype", "f32");
+        hs.push_back(std::move(sc));
+
         /* The antialiased resample upscaling a 4 x 4 table (drawn grids never exceed the table),
          * one row downscaling it, and a 1 x 1 grid. */
         static const int32_t kAaCrd[4][6] = { { 0, 6, 3, 1, 0, 5 }, { 0, 8, 4, 2, 0, 1 },

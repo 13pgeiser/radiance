@@ -1270,7 +1270,7 @@ TEST(op_vocabulary) {
         "fill",
         "gather_rows", "scatter_rows", "ngram_ids", "ple_gate", "ple_conv", "causal_conv1d",
         /* Mamba-2's conv1d (Nemotron-3.5-Bolt): ple_conv with a bias inside the silu. */
-        "ple_conv_bias",
+        "ple_conv_bias", "sconv_res",
         "embed_lookup_q", "cast",
         "scale_rows",
         "softmax",
@@ -2195,6 +2195,130 @@ TEST(op_causal_conv1d) {
         CHECK_OK(run("causal_conv1d", d));
         CHECK_NEAR(y4.at(0), 459.0f, 1e-5);
     }
+}
+
+/* sconv_res against the formula over whole sequences: each sequence starts on zeros, so a row's
+ * taps reach back through `k - 1` earlier rows of its own sequence and no further. */
+static std::vector<float> sconv_ref(const std::vector<float>& x, int64_t L, int64_t n,
+                                    const std::vector<float>& w, const std::vector<float>& dyn,
+                                    int64_t heads, int64_t k) {
+    const bool has_dyn = !dyn.empty();
+    const double div = std::sqrt((double)((has_dyn ? 2 : 1) * k + 1));
+    std::vector<float> y((size_t)(L * n));
+    for (int64_t t = 0; t < L; ++t)
+        for (int64_t c = 0; c < n; ++c) {
+            double acc = x[t * n + c];
+            for (int64_t lag = 0; lag < k && t - lag >= 0; ++lag) {
+                double tap = w[c * k + (k - 1 - lag)];
+                if (has_dyn) tap += dyn[t * heads * k + (c / (n / heads)) * k + lag];
+                acc += tap * x[(t - lag) * n + c];
+            }
+            y[t * n + c] = (float)(acc / div);
+        }
+    return y;
+}
+
+/* The rows `idx` of a [*, width] table, in that order. */
+static std::vector<float> pick_rows(const std::vector<float>& v, const std::vector<int>& idx, int64_t width) {
+    std::vector<float> out;
+    for (int i : idx) out.insert(out.end(), v.begin() + i * width, v.begin() + (i + 1) * width);
+    return out;
+}
+
+/* sconv_res over a ragged prefill, then one sequence through a speculative verify with partial
+ * acceptance and the steps after it. `dyn` selects the input-dependent taps (heads 2); without it
+ * the op is the plain form with heads 0. The state is [slots, n, 5]: (k-1) + 3 drafts - 1. */
+static void sconv_steps(bool dyn) {
+    const int64_t n = 8, k = 4, S = 5, heads = dyn ? 2 : 0, dw = dyn ? heads * k : 0;
+    std::vector<float> w((size_t)(n * k));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 0.05f * (float)((i * 7) % 11) - 0.25f;
+    auto mk = [](size_t count, float seed) {
+        std::vector<float> v(count);
+        for (size_t i = 0; i < count; ++i) v[i] = std::sin(0.7f * (float)i + seed);
+        return v;
+    };
+    /* Token rows of one stream, and the same rows' input-dependent taps. */
+    const std::vector<float> X = mk(16 * n, 0.3f), D = dyn ? mk(16 * dw, 1.1f) : std::vector<float>();
+
+    /* Ragged prefill: sequence A (rows 0..2) in slot 1, B (rows 3..7) in slot 0, both cold. */
+    {
+        const std::vector<float> xa = pick_rows(X, { 0, 1, 2 }, n), xb = pick_rows(X, { 3, 4, 5, 6, 7 }, n);
+        const std::vector<float> da = dyn ? pick_rows(D, { 0, 1, 2 }, dw) : std::vector<float>();
+        const std::vector<float> db = dyn ? pick_rows(D, { 3, 4, 5, 6, 7 }, dw) : std::vector<float>();
+        std::vector<float> xs = xa; xs.insert(xs.end(), xb.begin(), xb.end());
+        std::vector<float> ds = da; ds.insert(ds.end(), db.begin(), db.end());
+        T x(RAD_F32, { 8, n }); x.f(xs);
+        T cu(RAD_I32, { 3 }); cu.n({ 0, 3, 8 });
+        T ci(RAD_I32, { 2 }); ci.n({ 1, 0 });
+        T hi(RAD_I32, { 2 }); hi.n({ 0, 0 });
+        T wt(RAD_F32, { n, k }); wt.f(w);
+        T cs(RAD_F32, { 2, n, S }); cs.f(std::vector<float>((size_t)(2 * n * S), 7.0f));
+        T dd(RAD_F32, { 8, dw ? dw : 1 }); if (dyn) dd.f(ds);
+        T y(RAD_F32, { 8, n });
+        A a; a.t(x).t(wt).t(cs).t(cu);
+        if (dyn) a.t(dd); else a.tnull();
+        a.t(ci).t(hi).tnull().t(y).i("M", 8).i("n", n).i("width", k).i("heads", heads).s("dtype", "f32");
+        CHECK_OK(run("sconv_res", a));
+        const std::vector<float> ya = sconv_ref(xa, 3, n, w, da, heads, k);
+        const std::vector<float> yb = sconv_ref(xb, 5, n, w, db, heads, k);
+        for (int64_t i = 0; i < 3 * n; ++i) CHECK_NEAR(y.at(i), ya[i], 1e-5);
+        for (int64_t i = 0; i < 5 * n; ++i) CHECK_NEAR(y.at(3 * n + i), yb[i], 1e-5);
+        /* The window left behind: the last k-1 inputs of each sequence, at offset zero. */
+        for (int64_t c = 0; c < n; ++c)
+            for (int64_t i = 0; i < k - 1; ++i) {
+                CHECK_NEAR(cs.at(1 * n * S + c * S + i), xa[i * n + c], 1e-6);
+                CHECK_NEAR(cs.at(0 * n * S + c * S + i), xb[(2 + i) * n + c], 1e-6);
+            }
+    }
+
+    /* One sequence in slot 0: a prefix of 3 rows (cold), a verify of drafts 3..5 with num_accepted
+     * 1, then a step after two of them were kept (num_accepted 2), then one more after one kept.
+     * Every step is checked against the formula over the sequence it has committed. */
+    const std::vector<int> prefix = { 0, 1, 2 }, drafts = { 3, 4, 5 };
+    T cs(RAD_F32, { 1, n, S }); cs.f(std::vector<float>((size_t)(n * S), 7.0f));
+    T ci(RAD_I32, { 1 }); ci.n({ 0 });
+    T wt(RAD_F32, { n, k }); wt.f(w);
+    std::vector<int> committed;
+    auto step = [&](const std::vector<int>& rows, int hinit, int nacc, const char* what) {
+        const int64_t M = (int64_t)rows.size();
+        const std::vector<float> xr = pick_rows(X, rows, n);
+        const std::vector<float> dr = dyn ? pick_rows(D, rows, dw) : std::vector<float>();
+        T x(RAD_F32, { M, n }); x.f(xr);
+        T cu(RAD_I32, { 2 }); cu.n({ 0, M });
+        T hi(RAD_I32, { 1 }); hi.n({ hinit });
+        T dd(RAD_F32, { M, dw ? dw : 1 }); if (dyn) dd.f(dr);
+        T y(RAD_F32, { M, n });
+        A a; a.t(x).t(wt).t(cs).t(cu);
+        if (dyn) a.t(dd); else a.tnull();
+        a.t(ci).t(hi);
+        T na(RAD_I32, { 1 });                      /* outlives the launch: the operand points into it */
+        if (nacc > 0) { na.n({ nacc }); a.t(na); } else a.tnull();
+        a.t(y).i("M", M).i("n", n).i("width", k).i("heads", heads).s("dtype", "f32");
+        CHECK_OK(run("sconv_res", a));
+        /* The formula over the committed history ending at this step's rows. */
+        std::vector<int> seq = committed;
+        seq.insert(seq.end(), rows.begin(), rows.end());
+        const size_t from = committed.size();
+        const std::vector<float> xs = pick_rows(X, seq, n);
+        const std::vector<float> ds = dyn ? pick_rows(D, seq, dw) : std::vector<float>();
+        const std::vector<float> ref = sconv_ref(xs, (int64_t)seq.size(), n, w, ds, heads, k);
+        for (int64_t i = 0; i < M; ++i)
+            for (int64_t c = 0; c < n; ++c) CHECK_NEAR(y.at(i * n + c), ref[(from + i) * n + c], 1e-5);
+        (void)what;
+    };
+    step(prefix, 0, 0, "prefix");                 /* cold, every token commits */
+    committed = prefix;
+    step(drafts, 1, 1, "verify");                 /* warm; the window read at offset 0 */
+    committed.push_back(drafts[0]);
+    committed.push_back(drafts[1]);               /* two of the three drafts are kept */
+    step({ 6 }, 1, 2, "after two kept");          /* read at offset 1: history ends at draft 2 */
+    committed.push_back(6);
+    step({ 7 }, 1, 1, "after one kept");          /* the row before it was kept: offset 0 */
+}
+
+TEST(op_sconv_res) {
+    sconv_steps(true);
+    sconv_steps(false);
 }
 
 /* PLE's n-gram ids, on the real checkpoint constants.
@@ -10495,6 +10619,7 @@ std::vector<Geo> geometries() {
         G("ple_conv_bias", "M", 6, a.i("M", R).i("n", 8).i("width", 4).i("dilation", 1)
                                     .s("dtype", "f32")),
         G("causal_conv1d", "M", 6, a.i("M", R).i("n", 8).i("width", 4).s("dtype", "f32")),
+        G("sconv_res", "M", 6, a.i("M", R).i("n", 8).i("width", 4).i("heads", 2).s("dtype", "f32")),
         G("ngram_ids", "M", 4, a.i("M", R).i("heads", 2).i("ngram", 3).i("eos", 1)),
         G("cast", "M", 3, a.i("M", R).i("n", 8).s("from", "f32").s("to", "bf16")),
         G("quant_act_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
