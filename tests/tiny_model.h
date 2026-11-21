@@ -499,7 +499,7 @@ struct Inkling2 {
     int64_t tau_floor = 32;
     float    qk_clip = 3.0f, rel_clip = 2.0f, tau_alpha = 0.1f, route_scale = 2.5f;
     float    gate_cap = 4.0f, up_cap = 25.0f, final_cap = 30.0f;
-    float    branch = 0.5f, head = 1.0f;        /* the residual's gain; the head's amplitude */
+    float    branch = 0.5f, head = 3.0f;        /* the residual gain; the head amplitude: logits about 3 apart */
     uint64_t seed = 71;
     bool is_full(int64_t l) const { return l == 5 || l == 11 || l == 17 || l == 23; }
 };
