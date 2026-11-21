@@ -2637,8 +2637,8 @@ two frames, through `core/mm`'s `Radio` family.
 # `inkling2`: Inkling 2 Mini
 
 `arch/inkling2` serves Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`, `model_type:
-inkling2_loop`) from its bf16 release with NVFP4 and MXFP8 experts. The plugin is not written yet;
-this section is the contract it is written to. The reference is `tests/mkinkling2golden.py`, a
+inkling2_loop`) from its bf16 release with NVFP4 and MXFP8 experts, text only, at one rank. The
+reference is `tests/mkinkling2golden.py`, a
 float32 torch forward that follows llama.cpp's graph (`src/models/inkling2-loop.cpp`) op for op.
 transformers has no class for the model, and vLLM has no loop.
 
@@ -2703,18 +2703,24 @@ Traps:
 - **SiTU's sigmoid reads the raw gate.** The cap acts on the gate's tanh and on the up projection
   only, so `4 tanh(g / 4) sigmoid(g)` is not `sigmoid(4 tanh(g / 4))`.
 
-Kernels: no plugin serves this yet. The ops the plugin is planned on are in `docs/OPS.md`:
-`attn_paged_rel` (the bias and the per-row sink, on window and full layers), `sconv_res` for the
-four streams and K and V's dynamic taps, `attn_res_mix` for the AttnRes blocks, `situ` through
-`gated_quant_i8` on the expert gate, and `moe_gemm_q` at `nvfp4a8i8` for the NVFP4 experts. The MXFP8
-experts are to be rotated int8 (PLAN step 7); the recipe that does it, `data/recipes/inkling2-mini.recipe`,
-is not on this branch.
+Kernels (`docs/OPS.md`): `attn_paged_rel` (the bias and the per-row sink, on window and full
+layers), `sconv_res` for the four streams and K and V's dynamic taps, `attn_res_mix` for the AttnRes
+blocks, an f32 router (`gemm_nt_f32`, `router_sigmoid_topk`), and the experts as
+`data/recipes/inkling2-mini.recipe` stores them: the 20 NVFP4 layers kept as stored, `moe_gemm_q` at
+`nvfp4a8i8` with the SiTU product through `gated_quant_i8`; the 4 MXFP8 layers (20 to 23) as rotated
+int8, `moe_gemm_q` at `i8a8h` with the product through `situ_mul` and `had_quant_act_i8g`.
 
 Checked against llama.cpp origin/master at 29b52d398 (the Inkling 2 Mini commit, #32694) on a
 12-token prompt (ids 371, 151451, 149879, 151194, 149884, 152717, 13, 149917, 151451, 149879,
 153067, 149884): the top-5 sets and their order are identical at all 12 positions, and the largest
 |Δlogp| over the common top-5 entries is 7.5e-4. The same prompt through the float32 torch reference
 (`tests/mkinkling2golden.py real`) gives the same top-5 at every position, with the same bound.
+
+The converted release (17.6 GiB) against that reference on the same prompt, `--kld-record`'s
+top-16 at each of the 12 positions: on one R9700 the top-1 agrees at 12 of 12, the ordered top-4 at
+10, the mean |Δlogp| over the reference's top-16 is 0.036 and the largest 0.23; on the host backend
+12, 10, 0.045 and 0.24. The stream after each of the 48 layer applications stays within 1 to 6% of
+the reference's (relative L2), the bf16 activations and the experts' int8 inputs.
 
 ---
 
