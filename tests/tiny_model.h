@@ -586,20 +586,20 @@ inline bool write_inkling2(const std::string& dir, const Inkling2& s) {
         ts.push_back(noise(a + "rel_l2_clip.scale", { nh, s.d_rel }, r, 0.1f, 1.0f));
         if (full) {
             /* a full layer's K and V convolutions take input-dependent taps too */
-            ts.push_back(noise(a + "k_sconv.static_w", { s.conv, KV }, r, 0.5f));
-            ts.push_back(noise(a + "v_sconv.static_w", { s.conv, KV }, r, 0.5f));
+            ts.push_back(noise(a + "k_sconv.weight", { KV, s.conv }, r, 0.5f));
+            ts.push_back(noise(a + "v_sconv.weight", { KV, s.conv }, r, 0.5f));
             ts.push_back(linear(a + "k_sconv.weight_proj", kv * s.conv, H, r));
             ts.push_back(linear(a + "v_sconv.weight_proj", kv * s.conv, H, r));
             ts.push_back(noise(p + "q_input_norm.weight", { H }, r, 0.1f, 1.0f));
             ts.push_back(noise(p + "k_input_norm.weight", { H }, r, 0.1f, 1.0f));
             ts.push_back(noise(p + "v_input_norm.weight", { H }, r, 0.1f, 1.0f));
         } else {
-            /* a local layer's K and V convolutions are conv1d weights, [channels, 1, width] */
-            ts.push_back(noise(a + "k_sconv.weight", { KV, 1, s.conv }, r, 0.5f));
-            ts.push_back(noise(a + "v_sconv.weight", { KV, 1, s.conv }, r, 0.5f));
+            /* the convolutions are [channels, width] weights, the conv1d layout with the current tap last */
+            ts.push_back(noise(a + "k_sconv.weight", { KV, s.conv }, r, 0.5f));
+            ts.push_back(noise(a + "v_sconv.weight", { KV, s.conv }, r, 0.5f));
             ts.push_back(noise(p + "attn_norm.weight", { H }, r, 0.1f, 1.0f));
         }
-        ts.push_back(noise(p + "attn_sconv.static_w", { s.conv, H }, r, 0.5f));
+        ts.push_back(noise(p + "attn_sconv.weight", { H, s.conv }, r, 0.5f));
 
         const std::string f = p + "mlp.";
         ts.push_back(linear(f + "gate.weight", s.experts, H, r));
@@ -609,7 +609,7 @@ inline bool write_inkling2(const std::string& dir, const Inkling2& s) {
         ts.push_back(noise(f + "experts.w2_weight", { s.experts, H, s.ffn }, r,
                            s.branch * std::sqrt(3.0f / (float)s.ffn)));
         ts.push_back(noise(p + "mlp_norm.weight", { H }, r, 0.1f, 1.0f));
-        ts.push_back(noise(p + "mlp_sconv.static_w", { s.conv, H }, r, 0.5f));
+        ts.push_back(noise(p + "mlp_sconv.weight", { H, s.conv }, r, 0.5f));
 
         if (l >= s.core_start && l < s.core_end) {
             /* the loop core's controllers: down [rank, 2H], gain and forget [H, rank] */
