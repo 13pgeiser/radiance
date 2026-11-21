@@ -334,8 +334,9 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
 # AQL backend, the driver's elastic commit, the mover's copies, libquant's trellis GPTQ) on the
 # card, one at a time: a test that commits device memory fails beside another holding it, or beside
 # a server.
+target_compile_definitions(quant_ggml_gpu_test PRIVATE
+  RAD_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 if(RAD_HIP_FOUND)
-  target_compile_definitions(quant_ggml_gpu_test PRIVATE RAD_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
   foreach(n device_test mem_test place_test runtime_test quant_tcq_gpu_test quant_ggml_gpu_test)
     add_test(NAME ${n}_card COMMAND ${n} -perf_)
     set_tests_properties(${n}_card PROPERTIES

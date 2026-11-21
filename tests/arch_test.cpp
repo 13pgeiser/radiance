@@ -3030,10 +3030,10 @@ TEST(flashnext_trellis_gate_and_codebook_down_use_separate_activation_formats) {
             const auto& m = qwen4exp_fp8::g_model[rank];
             const auto& moe = m.layers[0].mlp;
             CHECK_EQ(moe.fmt[0], 11);
-            CHECK_EQ(moe.fmt[1], down_bits == 5 ? 7 : 12);
+            CHECK_EQ(moe.fmt[1], down_bits == 5 ? 7 : 14);
             CHECK_EQ(m.layers[1].mlp.prot.size(), (size_t)2);
             CHECK_EQ(m.layers[1].mlp.fmt[0], 11);
-            CHECK_EQ(m.layers[1].mlp.fmt[1], down_bits == 5 ? 7 : 12);
+            CHECK_EQ(m.layers[1].mlp.fmt[1], down_bits == 5 ? 7 : 14);
             CHECK(m.a_eff.q && m.a_eff.s && m.a_eff.q8 && m.a_eff.s8);
             CHECK_EQ(moe.gq_exp.a.cq(), m.a_eff.q);
             CHECK_EQ(moe.gq_exp.a.cs(), m.a_eff.s);

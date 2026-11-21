@@ -538,17 +538,18 @@ struct MoeFP8 {
      * rotated w4nl codebook, 5 and 6 that codebook at E4M3 scales per 64 and 32 of K, 7 its
      * five-bit form per 64, 8 OCP MXFP4, 9 block fp8 at f32 scales, 10 rotated int8, 11 the rotated
      * computed trellis under one f32 scale a row (an IQR weight an expert), 12 llama.cpp's blocks
-     * of any GGUF type moe_gemm_ggml reads, 13 EXL3 trellis codes (radiance-exl3's encoding);
-     * RAD_E_DTYPE otherwise. */
+     * of any GGUF type moe_gemm_ggml reads, 13 EXL3 trellis codes (radiance-exl3's encoding),
+     * 14 the codebook's six-bit form per 64; RAD_E_DTYPE otherwise. */
     static int format_of(const RadEncoding& e);
     /* format_of's numbers as the grouped GEMMs' dtype strings against an E4M3 activation, and
      * against an int8 one (null: the format has no such row). Int8 experts read int8 only. */
-    static constexpr const char* kServed[14] = { "fp8a8", "w4a8", "w4a8h", "bf16", "w4nla8h",
-                                                "w4nl64a8h", "w4nl32a8h", "w5nl64a8h", "mxfp4a8",
-                                                "fp8a8f32", nullptr, nullptr, "ggml", "exl3" };
-    static constexpr const char* kServed8[14] = { nullptr, nullptr, "w4a8i8h", nullptr, nullptr,
-                                                 "w4nl64a8i8h", "w4nl32a8i8h", nullptr, nullptr,
-                                                 nullptr, "i8a8h", "i8a8h", nullptr, nullptr };
+    static constexpr const char* kServed[15] = { "fp8a8", "w4a8", "w4a8h", "bf16", "w4nla8h",
+                                                 "w4nl64a8h", "w4nl32a8h", "w5nl64a8h", "mxfp4a8",
+                                                 "fp8a8f32", nullptr, nullptr, "ggml", "exl3",
+                                                 "w6nl64a8h" };
+    static constexpr const char* kServed8[15] = { nullptr, nullptr, "w4a8i8h", nullptr, nullptr,
+                                                  "w4nl64a8i8h", "w4nl32a8i8h", nullptr, nullptr,
+                                                  nullptr, "i8a8h", "i8a8h", nullptr, nullptr, nullptr };
     /* Per projection (gate_up, down), the GGUF type and its block along K of this layer's experts
      * under expert_ggml (12 names the family; moe_gemm_ggml takes the type itself). */
     const char* ggml_ty[2] = { nullptr, nullptr };
@@ -854,7 +855,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     a8 = w.eff.q8_fed && !act_bf16();
     prot.clear();
     {
-        const int want = c.expert_exl3 ? 13 : c.expert_iqr ? 11 : c.expert_i8 ? 10 : c.expert_ggml ? 12 : c.expert_f32_scale ? 9 : c.expert_mx ? 8 : c.expert_bf16 ? 3 : c.expert_w5 ? 7 : c.expert_g64 == 4 ? 6
+        const int want = c.expert_exl3 ? 13 : c.expert_iqr ? 11 : c.expert_i8 ? 10 : c.expert_ggml ? 12 : c.expert_f32_scale ? 9 : c.expert_mx ? 8 : c.expert_bf16 ? 3 : c.expert_w6 ? 14 : c.expert_w5 ? 7 : c.expert_g64 == 4 ? 6
                        : c.expert_g64 ? 5 : c.expert_nl ? 4
                        : c.expert_w4 ? (c.expert_rot ? 2 : 1) : 0;
         auto fmt_of = [&](int64_t e, RadEncoding (&enc)[2], int (&fe)[2], const char* (&nmv)[2]) {
@@ -891,7 +892,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  * W5NL or W6NL E4M3 kernel: its gated intermediate is quantised independently
                  * below. */
                 const bool mixed_codebook_down = a8f && want == 11 && i == 1 &&
-                                                     (fe[i] == 7 || fe[i] == 12);
+                                                     (fe[i] == 7 || fe[i] == 14);
                 if (family(want) && (family(fe[i]) || mixed_codebook_down)) fmt[i] = fe[i];
                 fenc[i] = enc[i];
             }
@@ -1213,7 +1214,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         "architecture declared the routed arm's codes E4M3\n", l);
         return RAD_E_UNSUPPORTED;
     }
-    const bool down_codebook_fp8 = a8 && fmt[0] == 11 && (fmt[1] == 7 || fmt[1] == 12);
+    const bool down_codebook_fp8 = a8 && fmt[0] == 11 && (fmt[1] == 7 || fmt[1] == 14);
     if (a8) {
         const bool pair = w.eff.q8 && w.eff.s8 && w.eff.q8_rot && w.eff.g8 == RAD_FP8_BLOCK;
         const bool down_supported = down_codebook_fp8 ? (w.eff.q && w.eff.s && kServed[fmt[1]])
