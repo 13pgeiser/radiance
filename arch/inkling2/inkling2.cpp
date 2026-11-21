@@ -25,8 +25,9 @@
  * ============================== WHAT IT DOES NOT SERVE ==============================
  *
  * Quantised linears (NVFP4, MXFP8, IQ8R), tensor parallelism, the vision tower, the
- * DSpark draft, the release's `static_w` convolution layout (the convert flips it, and this plugin
- * reads the conv1d layout), and a loop schedule other than the release's. Each is refused by name.
+ * DSpark draft and a loop schedule other than the release's. Each is refused by name. The release's
+ * full-attention `static_w` convolutions are rewritten to the conv1d layout at import
+ * (core/format/checkpoint.cpp, regroup_inkling_static_w), so the plugin reads one layout.
  */
 #include <arch/rad_arch.h>
 

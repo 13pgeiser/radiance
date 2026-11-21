@@ -1204,7 +1204,10 @@ int Checkpoint::open_safetensors(const std::string& path) {
             fp8_bc_ = c;
         }
     }
-    if (meta_.arch == "inkling2") RAD_TRY(regroup_inkling_w13());
+    if (meta_.arch == "inkling2") {
+        RAD_TRY(regroup_inkling_w13());
+        RAD_TRY(regroup_inkling_static_w());
+    }
     detect_import();
     meta_.finish();
     return RAD_OK;
@@ -1345,6 +1348,44 @@ int Checkpoint::regroup_inkling_w13() {
                 std::memcpy(out.get() + (size_t)((e * N + N / 2 + i) * row),
                             src + (size_t)((e * N + 2 * i + 1) * row), (size_t)row);
             }
+        t.data = out.get();
+        owned_.push_back(std::move(out));
+    }
+    return RAD_OK;
+}
+
+/* Inkling 2's full-attention layers store their K and V short convolutions as `static_w` [k, C]:
+ * row `lag` multiplies the input `lag` steps back, so row 0 is the current tap. Every other conv
+ * weight is causal_conv1d's `[C, 1, k]` with the current tap last (what the plugin and the tiny
+ * model read). The tensor is rewritten here, once, to that layout under the `.weight` name, so the
+ * plugin maps it like the rest: w[c][j] = static_w[k - 1 - j][c]. Only `attn.{k,v}_sconv.static_w`
+ * in an Inkling 2 checkpoint is touched; the name index follows the rename. */
+int Checkpoint::regroup_inkling_static_w() {
+    for (SrcTensor& t : tensors_) {
+        const std::string sfx = ".static_w";
+        const bool conv = t.name.find(".attn.k_sconv.") != std::string::npos ||
+                          t.name.find(".attn.v_sconv.") != std::string::npos;
+        if (!conv || t.name.size() < sfx.size() ||
+            t.name.compare(t.name.size() - sfx.size(), sfx.size(), sfx) != 0)
+            continue;
+        if (t.shape.size() != 2 || t.shape[0] <= 0 || t.shape[1] <= 0 || !t.data || t.bytes <= 0)
+            return RAD_E_SHAPE;
+        const int64_t k = t.shape[0], C = t.shape[1];
+        if (t.bytes % (k * C)) return RAD_E_SHAPE;
+        const int64_t el = t.bytes / (k * C);
+        auto out = std::make_unique<uint8_t[]>((size_t)t.bytes);
+        const uint8_t* src = static_cast<const uint8_t*>(t.data);
+        for (int64_t c = 0; c < C; ++c)
+            for (int64_t j = 0; j < k; ++j)
+                std::memcpy(out.get() + (size_t)((c * k + j) * el),
+                            src + (size_t)(((k - 1 - j) * C + c) * el), (size_t)el);
+        const std::string old = t.name;
+        const std::string neu = old.substr(0, old.size() - sfx.size()) + ".weight";
+        index_.erase(old);
+        index_.emplace(neu, (size_t)(&t - tensors_.data()));
+        index_shard_.emplace(neu, index_shard_[old]);
+        t.name = neu;
+        t.shape = { C, 1, k };
         t.data = out.get();
         owned_.push_back(std::move(out));
     }

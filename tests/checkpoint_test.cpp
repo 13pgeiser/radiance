@@ -303,6 +303,36 @@ TEST(an_inkling2_loop_checkpoint_selects_the_inkling2_plugin) {
     CHECK_EQ(ck.meta().arch, std::string("inkling2"));
 }
 
+/* A full-attention layer's K convolution is stored lag-major, static_w [k, C]: row `lag` multiplies
+ * the input `lag` steps back. The importer reads it as causal_conv1d's [C, k] with the current tap
+ * last, so w[c][j] = static_w[k - 1 - j][c]. Each element here encodes its own (lag, channel). */
+TEST(an_inkling2_static_w_conv_is_its_conv1d_layout) {
+    const int64_t k = 4, C = 3;
+    T s{ "m.attn.k_sconv.static_w", "F32", { k, C }, std::vector<uint8_t>((size_t)(k * C * 4)) };
+    for (int64_t lag = 0; lag < k; ++lag)
+        for (int64_t c = 0; c < C; ++c) {
+            const float v = (float)(10 * lag + c);
+            std::memcpy(s.bytes.data() + (size_t)((lag * C + c) * 4), &v, 4);
+        }
+    const std::string dir = write_checkpoint({ s },
+        "{\"model_type\":\"inkling2_loop\",\"hidden_size\":64,\"num_hidden_layers\":24}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("kc", RAD_MAP_COPY, { "m.attn.k_sconv.weight" }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "kc", false, &w, &why), RAD_OK);
+    CHECK_EQ(w.rows, C);
+    CHECK_EQ(w.cols, k);
+    std::vector<float> f((size_t)k);
+    for (int64_t c = 0; c < C; ++c) {
+        REQUIRE_EQ(ckpt_rows_f32(w, c, 1, f.data(), &why), RAD_OK);
+        for (int64_t j = 0; j < k; ++j)
+            CHECK_EQ(f[(size_t)j], (float)(10 * (k - 1 - j) + c));
+    }
+}
+
 TEST(a_gemma4_31b_checkpoint_keeps_the_bare_descriptor) {
     const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
         "{\"model_type\":\"gemma4\",\"text_config\":{\"hidden_size\":5376,"
