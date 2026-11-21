@@ -37,6 +37,7 @@
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_inkling2_tower.h>
+#include <arch/rad_inkling2_chat.h>
 
 #include "inkling2_dspark.h"
 
@@ -1852,28 +1853,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 /* ============================================================== the reply format
- * The template writes every message as <|message_ROLE|><|content_KIND|>...<|end_message|>, and a
- * turn as the model's messages then <|content_model_end_sampling|> (the eos). A reply reads
- *   <|message_model|><|content_thinking|>REASONING<|end_message|><|message_model|><|content_text|>
- *   ANSWER<|end_message|><|content_model_end_sampling|>
- * where <|message_model|> and <|content_text|> render as nothing and the eos ends the turn. The
- * template analysis finds the reasoning block but reads the answer as plain text, so the answer's
- * own <|end_message|> stayed in it. With reasoning_anywhere a close with no block open is not part
- * of the answer, and a block opened later (the template interleaves thinking) is reasoning. No tool
- * calls: they are JSON in a tag, which the reply parser does not read. */
-static const RadChatFormat* chat_format(const RadModelMeta*) {
-    static const RadChatFormat f = [] {
-        RadChatFormat c{};
-        c.struct_size         = (uint32_t)sizeof(RadChatFormat);
-        c.name                = "plugin:inkling2";
-        c.reasoning_open      = "<|content_thinking|>";
-        c.reasoning_close     = "<|end_message|>";
-        c.reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT;
-        c.reasoning_anywhere  = 1;
-        return c;
-    }();
-    return &f;
-}
+ * The model's, as its template writes it: reasoning, the answer and tool calls, each a message
+ * opening with <|message_model|> (arch/rad_inkling2_chat.h). */
+static const RadChatFormat* chat_format(const RadModelMeta*) { return inkling2_chat_format(); }
 
 /* The tower's merge factor (4 patches per merged row) and the drafter's fixed depth (one proposal
  * per mask row). */
