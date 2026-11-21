@@ -175,7 +175,7 @@ set(RAD_TESTS_WHOLE_CORE shipped_plugins_test)
 
 file(GLOB RAD_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
 if(NOT RAD_HIP_FOUND)
-  list(FILTER RAD_TESTS EXCLUDE REGEX "/dspark_device_test\\.cpp$")
+  list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
@@ -297,6 +297,18 @@ foreach(t ${RAD_TESTS})
     if(RAD_HIP_FOUND AND TARGET libr4d)
       add_dependencies(${n} libr4d)
       add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+      set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n STREQUAL "attn_rel_device_test")
+    # attn_paged_rel's libr4d rows against libref on the card (tests/attn_rel_device_test.cpp).
+    if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
+      add_dependencies(${n} libr4d libref)
+      add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so
+                                 ${RAD_PLUGIN_OUT}/kernels/libref.so)
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77
