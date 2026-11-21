@@ -15,7 +15,27 @@
 /* The container: these weights answer exl3i encodings, every other weight the fakes' (plain bf16). */
 struct V3Weight { std::string name; int m, cb, stacked; int64_t rows, cols; };
 static std::vector<V3Weight> g_v3;
+
+/* The token table's form, answered for token_embd.weight: 0 the fakes' bf16; B > 0 tq, B-bit codes with a bf16
+ * scale per 128 columns and a 2^B table under fwht128 (a B past 8 is a u9 plane, which embed_tq does not take);
+ * -m an exl3i trellis at rate m over [g_tok_rows, g_tok_cols], stacked when g_tok_stacked. */
+static int     g_tok = 0, g_tok_stacked = 0;
+static int64_t g_tok_rows = 262144, g_tok_cols = 5376;
+static int tok_encoding(RadEncoding* out) {
+    if (g_tok < 0) return exl3i_encoding_make(-g_tok, EXL3I_CB_MAD, g_tok_stacked, g_tok_rows, g_tok_cols, out);
+    char dt[8];
+    std::snprintf(dt, sizeof dt, "u%d", g_tok);
+    rad_enc_clear(out);
+    rad_enc_copy_str(out->scheme, "affine");
+    rad_enc_copy_str(out->transform, "fwht128");
+    rad_enc_add_plane(out, "codes", rad_dtype_parse(dt), 1, 1);
+    rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+    rad_enc_add_table(out, "table", RAD_F32, 1, (int64_t)1 << (g_tok <= 8 ? g_tok : 8));
+    return RAD_OK;
+}
+
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
+    if (source && g_tok && !std::strcmp(source, "token_embd.weight")) return tok_encoding(out);
     for (const auto& w : g_v3)
         if (source && w.name == source)
             return exl3i_encoding_make(w.m, w.cb, w.stacked, w.rows, w.cols, out);
@@ -429,6 +449,248 @@ void test_two_engines_in_one_process() {
     printf("  -> OK (70 and 6 exl3i ops a step, from each engine's own slot, twice)\n");
 }
 
+
+/* ---- the token table (G4TokTable) */
+
+/* One parameter's value, integer or float. */
+long long param_i(const RecOp& op, const char* key) {
+    for (const auto& p : op.p) if (p.key == key) return p.ival;
+    return LLONG_MIN;
+}
+double param_d(const RecOp& op, const char* key) {
+    for (const auto& p : op.p) if (p.key == key) return p.dval;
+    return -1.0;
+}
+
+/* The ops of the trunk's embedding: the gather (embed_tq or embed_exl3i), the scale's fill and mul, a zero fill on a
+ * rank past 0, the all-reduce. Found by what they read and write, from the gather's or the zero fill's output. */
+struct EmbedOps { const RecOp *gather = nullptr, *sfill = nullptr, *mul = nullptr, *zero = nullptr, *ar = nullptr;
+                  rad_op h_gather = 0, h_sfill = 0, h_mul = 0, h_zero = 0, h_ar = 0; int n_gather = 0; };
+EmbedOps embed_ops(const RadBuilder& b, int64_t embd, double scale) {
+    EmbedOps e;
+    rad_buf x = 0;
+    for (size_t i = 0; i < b.ops.size(); ++i) {
+        const RecOp& o = b.ops[i];
+        if (o.op == "embed_tq" || o.op == "embed_exl3i") {
+            ++e.n_gather;
+            if (!e.gather) { e.gather = &o; e.h_gather = (rad_op)(i + 1); x = o.writes.at(0); }
+        }
+        if (o.op == "fill" && param_i(o, "n") == embd && param_d(o, "value") == 0.0 && !e.zero &&
+            (!x || o.writes.at(0) == x)) {
+            e.zero = &o; e.h_zero = (rad_op)(i + 1); x = o.writes.at(0);
+        }
+    }
+    for (size_t i = 0; i < b.ops.size(); ++i) {
+        const RecOp& o = b.ops[i];
+        if (o.op == "fill" && param_i(o, "n") == embd && param_d(o, "value") == scale && param_i(o, "M") == 1 &&
+            !e.sfill) { e.sfill = &o; e.h_sfill = (rad_op)(i + 1); }
+        if (o.op == "mul" && e.sfill && o.reads.size() == 2 && o.reads[0] == x && o.reads[1] == e.sfill->writes.at(0) &&
+            o.writes.at(0) == x) { e.mul = &o; e.h_mul = (rad_op)(i + 1); }
+        if (o.op == "all_reduce" && !o.reads.empty() && o.reads[0] == x && !e.ar) {
+            e.ar = &o; e.h_ar = (rad_op)(i + 1);
+        }
+    }
+    return e;
+}
+
+/* The position of an op's first issue in a step, or -1. */
+int issued_at(const RadCtx& c, rad_op h) {
+    for (size_t i = 0; i < c.issues.size(); ++i) if (c.issues[i].op == h) return (int)i;
+    return -1;
+}
+
+/* A quantised token table (tq at 4 and 5 bits, an exl3i trellis at rate 4) on Gemma 4 12B's geometry. Every rank
+ * gathers it whole (n_vocab 262144, every plane unsharded), and each plane is read by that gather alone: the placement
+ * finds a table by its readers in each rank's program and stops the start where a rank reads none (tp 2 with no draft
+ * head, 2026-11-22). Rank 0 scales the rows by sqrt(n_embd) rounded to bf16, 62.0 at 3840: a fill of one row and a
+ * mul, since neither gather scales. A rank past 0 writes zeros over its rows instead, and the all-reduce stays at two
+ * ranks, so the media rows rank 0 alone holds still sum in exactly. No embed_lookup reads the table. A step issues
+ * the gather, then the scale or the zeros, before the all-reduce and before the first block. */
+void test_a_quantised_token_table_is_gathered_on_every_rank_and_scaled_on_rank_0() {
+    printf("[TEST] a quantised token table: every rank gathers, rank 0 scales by bf16(sqrt(n_embd)), others zero...\n");
+    assert(gemma4::embed_scale(3840) == 62.0 && gemma4::embed_scale(5376) == 73.5);
+    fill_container(0, 12, 64, 1, k12);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    vals[2] = "1";   /* num_global_key_value_heads */
+    g_tok_rows = 262144; g_tok_cols = k12.embd; g_tok_stacked = 0;
+    for (int form : { 4, 5, -64 }) {
+        g_tok = form;
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                RadModelMeta meta = make_meta(keys, vals, k12);
+                RadBuildCtx ctx = build_ctx(rank, world);
+                assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+                assert(count_op(b, "embed_lookup") == 0);
+                const EmbedOps e = embed_ops(b, k12.embd, 62.0);
+                assert((world > 1) == (e.ar != nullptr));
+                assert(e.n_gather == 1 && e.gather);
+                {
+                    assert(e.gather->op == (form > 0 ? "embed_tq" : "embed_exl3i"));
+                    assert(param_i(*e.gather, "n_vocab") == 262144 && param_i(*e.gather, "n_embd") == k12.embd);
+                    assert(e.gather->w.size() == 3);
+                    for (rad_weight pw : e.gather->w) {   /* read by the gather alone, on this rank too */
+                        int readers = 0;
+                        for (const RecOp& o : b.ops) for (rad_weight x : o.w) readers += x == pw;
+                        assert(readers == 1);
+                    }
+                    const auto& p0 = b.weights[e.gather->w[0] - 1].d;
+                    const auto& p1 = b.weights[e.gather->w[1] - 1].d;
+                    const auto& p2 = b.weights[e.gather->w[2] - 1].d;
+                    for (const auto* d : { &p0, &p1, &p2 }) assert(d->shard == RAD_SHARD_NONE);
+                    if (form > 0) {
+                        assert(param_i(*e.gather, "bits") == form);
+                        assert(p0.shape[0] == 262144 && p0.shape[1] == k12.embd && rad_dtype_bits(p0.dtype) == form);
+                        assert(p1.shape[0] == 262144 && p1.shape[1] == k12.embd / 128 && p1.dtype == RAD_BF16);
+                        assert(p2.shape[0] == 1 && p2.shape[1] == (1 << form) && p2.dtype == RAD_F32);
+                    } else {
+                        assert(param_i(*e.gather, "m") == 64 && param_s(*e.gather, "codebook") == "mad");
+                        assert(p0.shape[0] == 262144 / 16 && p0.shape[1] == exl3i_row_words(k12.embd, 64));
+                        assert(p1.shape[0] == 1 && p1.shape[1] == k12.embd && p1.dtype == RAD_F16);
+                        assert(p2.shape[0] == 262144 && p2.shape[1] == 1 && p2.dtype == RAD_F16);
+                    }
+                }
+                if (rank == 0) {
+                    assert(e.sfill && e.mul && !e.zero);
+                    assert(param_d(*e.sfill, "value") == gemma4::embed_scale(k12.embd));
+                } else {
+                    assert(e.zero && !e.sfill && !e.mul);
+                }
+                for (RadBatch batch : { prefill_batch(), decode_batch() }) {
+                    RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
+                    gemma4_exl3::step(&c, &batch);
+                    assert(c.step_fail.empty());
+                    assert(report_lint(lint_step(b, { &c })) == 0);
+                    int first_block = -1;
+                    for (size_t i = 0; i < c.issues.size() && first_block < 0; ++i) {
+                        const RecOp* o = b.op_of(c.issues[i].op);
+                        if (o && o->op == "exl3i_dense") first_block = (int)i;
+                    }
+                    const int last = rank == 0 ? issued_at(c, e.h_mul) : issued_at(c, e.h_zero);
+                    const int g = issued_at(c, e.h_gather);
+                    assert(g >= 0 && last > g);
+                    assert(c.issues[(size_t)g].n == batch.n_tok && c.issues[(size_t)last].n == batch.n_tok);
+                    if (rank == 0) assert(issued_at(c, e.h_sfill) > g && last > issued_at(c, e.h_sfill));
+                    assert(last >= 0 && first_block > last);
+                    if (world > 1) assert(issued_at(c, e.h_ar) > last && issued_at(c, e.h_ar) < first_block);
+                }
+            }
+        }
+    }
+    g_tok = 0;
+    printf("  -> OK (tq 4 and 5 bits and exl3i K4, at tp 1 and 2, every rank, prefill and decode)\n");
+}
+
+/* The assistant head embeds through the trunk's table, scaled as the trunk scales it. With a quantised table every
+ * rank gathers whole rows into the head's entry, so there is no all-reduce there at two ranks, and the fill and the
+ * mul follow the gather. The head's own lm_head is untouched. */
+void test_the_assistant_head_embeds_through_a_quantised_table() {
+    printf("[TEST] the assistant head gathers and scales a quantised trunk table on every rank, no all-reduce...\n");
+    fill_container(0, 12, 64);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    const char* dk[] = { "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+                         "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+                         "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+                         "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size", "draft.rms_norm_eps",
+                         "draft.rope_parameters.sliding_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types" };
+    const char* dv[] = { "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
+                         "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+                         "sliding_attention sliding_attention sliding_attention full_attention" };
+    for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+    g_tok_rows = 262144; g_tok_cols = kEmbd; g_tok_stacked = 0;
+    for (int form : { 0, 4, -64 }) {
+        g_tok = form;
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadModelMeta meta = make_meta(keys, vals);
+            RadBuildCtx ctx = spec_ctx(0, world, 3);
+            const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
+            printf("  form %d tp %d: declare rc %d\n", form, world, rc);
+            assert(rc == RAD_OK);
+            const int lookups = count_op(b, "embed_lookup"), tq = count_op(b, "embed_tq"),
+                      x3 = count_op(b, "embed_exl3i");
+            /* the trunk's and the head's gather: two of one kind */
+            assert(form == 0 ? (lookups == 2 && tq == 0 && x3 == 0)
+                             : (lookups == 0 && (form > 0 ? tq : x3) == 2 && (form > 0 ? x3 : tq) == 0));
+            /* the head's gather is the one at its rows (max_seqs) */
+            const RecOp* hg = nullptr;
+            for (const auto& o : b.ops)
+                if ((o.op == "embed_lookup" || o.op == "embed_tq" || o.op == "embed_exl3i") && o.p.size() &&
+                    o.p[0].key == "M" && o.p[0].ihi == ctx.max_seqs) hg = &o;
+            assert(hg);
+            const rad_buf e = hg->writes.at(0);
+            int ar_on_e = 0, mul_on_e = 0;
+            for (const auto& o : b.ops) {
+                ar_on_e  += o.op == "all_reduce" && !o.reads.empty() && o.reads[0] == e;
+                mul_on_e += o.op == "mul" && !o.reads.empty() && o.reads[0] == e && o.writes.at(0) == e;
+            }
+            assert(ar_on_e == (form == 0 && world > 1 ? 1 : 0));
+            assert(mul_on_e == (form == 0 ? 0 : 1));
+            if (form == 0) assert(param_d(*hg, "mult") == 73.5);
+
+            /* a decode step, the head's history pass over its rows, then a drafting round: each pass embeds */
+            RadBatch tb = decode_batch(), hb = decode_batch(), rb = decode_batch();
+            hb.draft_pass = -1; hb.n_draft_out = hb.n_tok;
+            rb.draft_pass = 1;
+            RadCtx ct; ct.b = &b; ct.rank = 0; ct.world = world; ct.batch = &tb;
+            RadCtx ch; ch.b = &b; ch.rank = 0; ch.world = world; ch.batch = &hb;
+            RadCtx cr; cr.b = &b; cr.rank = 0; cr.world = world; cr.batch = &rb;
+            gemma4_exl3::step(&ct, &tb);
+            gemma4_exl3::step(&ch, &hb);
+            gemma4_exl3::step(&cr, &rb);
+            assert(ct.step_fail.empty() && ch.step_fail.empty() && cr.step_fail.empty());
+            assert(report_lint(lint_step(b, { &ct, &ch, &cr })) == 0);
+            for (const RadCtx* c : { &ch, &cr }) {
+                int g = -1, m = -1;
+                for (size_t i = 0; i < c->issues.size(); ++i) {
+                    const RecOp* o = b.op_of(c->issues[i].op);
+                    if (o == hg) g = (int)i;
+                    if (o && o->op == "mul" && o->writes.at(0) == e) m = (int)i;
+                }
+                assert(g >= 0 && (form == 0 ? m < 0 : m > g));
+            }
+        }
+    }
+    g_tok = 0;
+    printf("  -> OK (bf16, tq and exl3i at tp 1 and 2: the head's gather at its rows, scaled, no all-reduce)\n");
+}
+
+/* Token tables the gathers do not serve are refused at declare, each by name: an exl3i table that is stacked or not
+ * [n_vocab, n_embd], tq codes wider than 8 bits, and a quantised table under a DFlash drafter, which embeds through
+ * the bf16 table. The same container with a bf16 table, or without the drafter, declares. */
+void test_token_tables_the_gathers_do_not_serve_are_refused() {
+    printf("[TEST] token tables the gathers do not serve, and a quantised one under DFlash, are refused...\n");
+    fill_container(0, 12, 64);
+    auto declare_rc = [](int form, int stacked, int64_t rows, bool dflash) {
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        if (dflash) {
+            keys.push_back("draft.architectures"); vals.push_back("DFlashDraftModel");
+            keys.push_back("draft.target_layer_ids"); vals.push_back("1 5");
+        }
+        g_tok = form; g_tok_stacked = stacked; g_tok_rows = rows; g_tok_cols = kEmbd;
+        RadBuilder b;
+        RadModelMeta meta = make_meta(keys, vals);
+        RadBuildCtx ctx = spec_ctx(0, 1, dflash ? 4 : 0);
+        const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
+        g_tok = 0; g_tok_stacked = 0; g_tok_rows = 262144;
+        /* the drafter's taps were read (layers 1 and 5): the refusal is the table's, not the tap list's */
+        if (dflash) assert(gemma4_exl3::g_model[0].n_taps == 2);
+        return rc;
+    };
+    assert(declare_rc(-64, 1, 262144, false) == RAD_E_FORMAT);   /* stacked */
+    assert(declare_rc(-64, 0, 131072, false) == RAD_E_FORMAT);   /* not n_vocab rows */
+    assert(declare_rc(9, 0, 262144, false) == RAD_E_DTYPE);      /* u9 codes */
+    assert(declare_rc(4, 0, 262144, true) == RAD_E_UNSUPPORTED);
+    assert(declare_rc(-64, 0, 262144, true) == RAD_E_UNSUPPORTED);
+    assert(declare_rc(4, 0, 262144, false) == RAD_OK);
+    printf("  -> OK (four refusals by name; the served form declares)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -441,6 +703,9 @@ int main() {
     test_step_issues_the_exl3_ops();
     test_mixed_container();
     test_two_engines_in_one_process();
+    test_a_quantised_token_table_is_gathered_on_every_rank_and_scaled_on_rank_0();
+    test_the_assistant_head_embeds_through_a_quantised_table();
+    test_token_tables_the_gathers_do_not_serve_are_refused();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

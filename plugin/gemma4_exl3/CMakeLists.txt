@@ -53,3 +53,30 @@ target_include_directories(gemma4_exl3_test PRIVATE
 )
 target_link_libraries(gemma4_exl3_test PRIVATE stdc++)
 add_test(NAME gemma4_exl3_test COMMAND gemma4_exl3_test)
+
+# The token-table path in numbers (no GPU): a quantised table's gather (embed_tq, embed_exl3i: plugin/exl3i's host
+# rows, linked here) scaled as the plugin declares it, against embed_lookup with the same mult. fill, mul and
+# embed_lookup are libref's, from $RADIANCE_HOME/kernels; the test exits 77 (skipped) without it.
+set(GEMMA4_EXL3_EXL3I ${CMAKE_CURRENT_SOURCE_DIR}/../exl3i)
+add_executable(gemma4_exl3_embed_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests/gemma4_exl3_embed_test.cpp
+  ${GEMMA4_EXL3_EXL3I}/embed_tq.cpp
+  ${GEMMA4_EXL3_EXL3I}/embed_exl3i.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/common/exl3_decode.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/../exl3import/common/exl3i_decode.c
+)
+target_include_directories(gemma4_exl3_embed_test PRIVATE
+  ${GEMMA4_EXL3_EXL3I}
+  ${GEMMA4_EXL3_INCLUDES}
+  ${RADIANCE_INCLUDE_DIR}
+)
+target_compile_options(gemma4_exl3_embed_test PRIVATE -ffp-contract=off)
+target_link_libraries(gemma4_exl3_embed_test PRIVATE ${CMAKE_DL_LIBS} m)
+if(RADIANCE_HOME)   # find_package(radiance): the installed home; in the tree, the build's own
+  set(_gemma4_exl3_ref_home "${RADIANCE_HOME}")
+else()
+  set(_gemma4_exl3_ref_home "${CMAKE_BINARY_DIR}/radiance_home")
+endif()
+add_test(NAME gemma4_exl3_embed_test COMMAND gemma4_exl3_embed_test)
+set_tests_properties(gemma4_exl3_embed_test PROPERTIES SKIP_RETURN_CODE 77
+                     ENVIRONMENT "RADIANCE_HOME=${_gemma4_exl3_ref_home}")

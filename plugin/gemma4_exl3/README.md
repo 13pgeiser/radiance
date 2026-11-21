@@ -29,10 +29,26 @@ container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`se
   `ffn_down` their columns, as in `gemma4_bf16`, each plane declared at the rank's extents. A KV
   head replicated on every rank (Gemma 4 12B's one global KV head) serves whole on every rank; rows
   that are not an even share are refused at declare, by name.
+- **The token table**: the checkpoint's bf16 (`embed_lookup`, sharded by vocabulary rows), or
+  quantised in one of the two forms `qwen35_exl3` serves: codebook-quantised under fwht128
+  (`embed_tq`; recipe `token_embd.weight rtn table=w4nl group=128 scale=bf16 transform=fwht128
+  rule=search`, any 2^B values up to 8 bits) or an exl3i trellis (`embed_exl3i`; recipe
+  `token_embd.weight exl3i src=<level> codebook=mad`). Every rank holds a quantised table whole.
+  Neither gather scales its row, so rank 0 gathers and then multiplies by one row filled with
+  bf16(sqrt(n_embd)) (`fill`, `mul`): the bits `embed_lookup` gives with that `mult`. The other
+  ranks gather too and then write zeros over their rows, and the all-reduce stays, so the media
+  rows that rank 0 alone holds still sum in exactly. They gather so that every rank reads the
+  table, as every rank reads its shard of a bf16 one: the placement finds a table by its readers in
+  each rank's program. Zeros, not the rows times 0, since a table row need not be finite. The
+  assistant head embeds through the same table on every rank, with no all-reduce. A DFlash
+  drafter embeds through the bf16 table, so a quantised one is refused under it, by name. The
+  placement pins in host memory only a table that a token gather alone reads
+  (`is_embedding_table`); while that test knows `embed_lookup` only, a quantised table sits on the
+  card.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
-  three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, unchanged and bf16; a
-  step's decode rows chain as there, the EXL3 linears keeping the barrier (plugin/exl3i has no
-  chained forms).
+  three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s and bf16, but for the
+  token table above; a step's decode rows chain as there, the EXL3 linears keeping the barrier
+  (plugin/exl3i has no chained forms).
 - **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
   indexed by slot, so two engines in one process serve their own.
 
@@ -42,7 +58,7 @@ container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`se
 "radiance 2.0.0", unchanged since). A plugin compiles against the installed `abi/` headers alone
 and cannot include the engine's sources: the copy is the one way the trunk serves EXL3. The file's
 header names the location; the difference against the stock file is the G4Linear branch, the
-junction path and the registration --
+junction path, the token table (`G4TokTable`, `G4EmbedScale`) and the registration --
 
 ```
 diff -u arch/gemma4_bf16/gemma4_bf16.cpp plugin/gemma4_exl3/gemma4_exl3.cpp
@@ -57,7 +73,7 @@ file.
 ```
 cmake -S plugin/gemma4_exl3 -B build-gemma4-exl3 -G Ninja -DCMAKE_PREFIX_PATH=<radiance 2.2.0 install>
 cmake --build build-gemma4-exl3 -j
-ctest --test-dir build-gemma4-exl3 -R gemma4_exl3_test --output-on-failure
+ctest --test-dir build-gemma4-exl3 --output-on-failure
 ```
 
 The test (`tests/gemma4_exl3_test.cpp`) is host-only: it declares the architecture on fake
@@ -65,4 +81,16 @@ containers -- an EXL3-V3 container, where the fakes of `tests/arch_fakes.h` answ
 for the weights the container carries -- and checks the declared graph without a card: every trunk
 linear an `exl3i_dense` op fed by the junctions, each rank's shares at tp 2 and 4, a KV head no
 rank can hold refused, the 12B's whole global KV head, the overlap slices' bf16 row, the act modes,
-the step order, a mixed container, and two engines in one process on their own slots.
+the step order, a mixed container, two engines in one process on their own slots, and the token
+table: a quantised one gathered on every rank (each plane read by the gather alone) and scaled on
+rank 0, zeros on the others, the assistant head's gather, and the forms the gathers do not serve
+refused.
+
+The second test (`tests/gemma4_exl3_embed_test.cpp`) runs the token-table path in numbers: a tq
+table (4 and 5 bits) and an exl3i one (natural and R16 rows) are gathered by their host rows
+(`plugin/exl3i`, linked in) and scaled as the plugin declares it, and must equal `embed_lookup` with
+the same `mult` over the table the gather decodes, in every bit, for one token and a short batch
+with a padding id. A last case gathers from a table that holds inf and NaN and checks that a rank
+past 0 writes +0 over its rows, where the rows times 0 would be NaN. `fill`, `mul` and
+`embed_lookup` are libref's, loaded from
+`$RADIANCE_HOME/kernels` (CMake sets it); without libref the test is skipped (exit 77).
