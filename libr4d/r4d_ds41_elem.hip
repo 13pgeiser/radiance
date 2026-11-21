@@ -2412,20 +2412,20 @@ int pack3x3_body(const RadArgs* a, RadStream stream) {
     const int K = (int)r4d_geti_or(a, "merge", 0);
     if (m < 1 || N < 1 || K < 2 || x.rank != 2 || x.shape[0] != m || x.shape[1] != N ||
         crd.rank != 2 || crd.shape[0] != 4 || crd.shape[1] != m || y.rank != 2 ||
-        y.shape[1] != N * K * K)
+        y.shape[1] != N * K * K) {
         return R4D_NO(RAD_E_SHAPE);
+    }
     if (crd.dtype != RAD_I32 || x.dtype != y.dtype || (x.dtype != RAD_BF16 && x.dtype != RAD_F32))
         return R4D_NO(RAD_E_DTYPE);
     if (y.stride[1] != 1 || x.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
-    long rows = 0;
-    for (long p = 0; p < m;) {
-        const long h = (long)((const int32_t*)crd.data)[2 * (long)crd.stride[0] + p * (long)crd.stride[1]];
-        const long w = (long)((const int32_t*)crd.data)[3 * (long)crd.stride[0] + p * (long)crd.stride[1]];
-        if (h <= 0 || w <= 0 || h * w > m - p) return R4D_NO(RAD_E_SHAPE);
-        rows += ((h + K - 1) / K) * ((w + K - 1) / K);
-        p += h * w;
-    }
-    if (rows != y.shape[0]) return R4D_NO(RAD_E_SHAPE);
+    /* The output row count is the issue's own view row count: the engine computes `rows` from the
+     * segment grids (the same h and w values the coordinates carry) and passes it as y.shape[0].
+     * Do NOT walk crd here. In this build the host wrapper runs while the asynchronous coordinate
+     * upload is still in flight, so reading a raw device pointer returns the previous pass's
+     * bytes (or zeros), and a computed `rows` of 0 aborts a valid step and stops the engine.
+     * The device kernel walks crd at execution time, after the copy lands. */
+    const long rows = (long)y.shape[0];
+    if (rows < 1 || rows > m) return R4D_NO(RAD_E_SHAPE);
     const dim3 grid((unsigned)rows);
     if (x.dtype == RAD_BF16)
         return R4D_EMIT(stream, ds41_pack3x3_kernel<RAD_BF16>, grid, dim3(256), 0, x.data,

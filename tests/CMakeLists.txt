@@ -284,7 +284,17 @@ foreach(t ${RAD_TESTS})
   if(n STREQUAL "mem_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
   endif()
-  if(n STREQUAL "dspark_device_test")
+  if(n STREQUAL "spechub_device_test")
+    # The device verify rows against their host rows: on a card, so it carries the gpu label and
+    # the card environment (without either it would pass having checked nothing).
+    if(RAD_HIP_FOUND AND TARGET spechub)
+      add_test(NAME ${n} COMMAND ${n})
+      set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n STREQUAL "dspark_device_test")
     if(RAD_HIP_FOUND AND TARGET libr4d)
       add_dependencies(${n} libr4d)
       add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
@@ -324,8 +334,10 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
 # AQL backend, the driver's elastic commit, the mover's copies, libquant's trellis GPTQ) on the
 # card, one at a time: a test that commits device memory fails beside another holding it, or beside
 # a server.
+target_compile_definitions(quant_ggml_gpu_test PRIVATE
+  RAD_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 if(RAD_HIP_FOUND)
-  foreach(n device_test mem_test place_test runtime_test quant_tcq_gpu_test)
+  foreach(n device_test mem_test place_test runtime_test quant_tcq_gpu_test quant_ggml_gpu_test)
     add_test(NAME ${n}_card COMMAND ${n} -perf_)
     set_tests_properties(${n}_card PROPERTIES
       LABELS gpu
@@ -340,6 +352,7 @@ endif()
 # so a one-card build for another family skips those cases instead of failing strict mode.
 if(TARGET libr4d)
   target_compile_definitions(plugin_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
   add_dependencies(plugin_test libr4d)
 endif()
 

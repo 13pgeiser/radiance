@@ -22,6 +22,12 @@ static int64_t mono_us() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+/* Nanoseconds on the same clock, for the encoder's time (encodes_done). */
+static int64_t mono_ns() {
+    return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 /* Reclaiming KV from the prefix cache for a request: at most kEvictRounds rounds of
  * kEvictBlocks blocks each. Bounded, because an unbounded loop on the scheduler thread stalls the
  * server silently; batched, so a large shortfall does not walk the LRU list block by block. */
@@ -817,6 +823,17 @@ bool Scheduler::publish_prefix(SchedReq& s) {
 void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free,
                               bool publish, int status, const char* why) {
     ++step_finished_;
+    /* What a slot did, kept apart from the model's totals: the adapter a finished row ran under
+     * took the model's compute, and a view that attributes work by adapter reads these. */
+    if (st == ReqState::Finished) {
+        const int32_t sl = s.req->lora_slot;
+        if (sl >= 0 && sl < SchedMetrics::MAX_LORA_SLOTS) {
+            SchedMetrics::LoraCount& L = m_.loras[sl];
+            ++L.requests;
+            L.prompt_tokens += (int64_t)s.req->prompt.size();
+            L.output_tokens += (int64_t)s.req->output.size();
+        }
+    }
     /* Publish before freeing: this is the only moment the whole prefix is both computed and still
      * owned. insert() takes its own KV references, so the blocks survive the free below. Cancelled
      * and failed requests are published too; their prompts were computed, and a client that hangs
@@ -1110,6 +1127,7 @@ int Scheduler::requests_locked(ReqStat* out, int max) const {
         }
         o.n_draft         = s.n_draft;
         o.slot            = s.slot;
+        o.lora_slot       = r.lora_slot;
         o.age_s           = (double)(now - s.arrived_us) / 1e6;
         o.ttft_s          = s.first_tok_us ? (double)(s.first_tok_us - s.arrived_us) / 1e6 : -1.0;
         o.prefill_s       = (s.first_tok_us && s.admitted_us)
@@ -1635,6 +1653,7 @@ bool Scheduler::preempt_back() {
 int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                          int64_t mixed_target_shares) {
     idle_refuse_ = false;
+    room_wait_ = false;
     Request& r = *s.req;
 
     /* A REQUEST THAT WAS PREEMPTED WAITS FOR ROOM FOR THE WHOLE RECOMPUTE, plus one block of
@@ -1869,8 +1888,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                     idle_refuse_ = true;
                     return RAD_E_NOMEM;
                 }
-            } else
+            } else {
+                room_wait_ = true;
                 return kAdmitWait;
+            }
         }
     }
 
@@ -1907,11 +1928,23 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         /* The cache gives way to a new request as it does to a running one; with nothing
          * running, no other path would reclaim from it and the request would wait forever. */
         int rounds = 0;
-        while (kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
-            if (++rounds > kEvictRounds || !cfg_.prefix_cache || pc_->evict(kEvictBlocks) <= 0) {
-                rc = RAD_E_NOMEM;
+        bool waiting_for_fleet = false;
+        while ((rc = kv_->ensure_admission(r.id, r.n_computed + want, r.n_computed,
+                                           &waiting_for_fleet)) < 0) {
+            /* A mapping or device error is not a shortage eviction can repair. Preserve its
+             * status instead of disguising it as an indefinitely retryable allocation wait. */
+            if (rc != RAD_E_FULL) {
+                admission_failure_ = AdmissionFailure::Allocator;
                 break;
             }
+            admission_failure_ = waiting_for_fleet ? AdmissionFailure::ExternalCapacity
+                                                    : AdmissionFailure::Capacity;
+            if (rounds >= kEvictRounds) {
+                admission_reclaim_pending_ = true;
+                break;
+            }
+            if (!cfg_.prefix_cache || !pc_ || pc_->evict(kEvictBlocks) <= 0) break;
+            ++rounds;
         }
     }
     if (rc < 0) {
@@ -2047,11 +2080,12 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
 }
 
 /* Whether a FRESH prefill may start: the whole prompt plus one decode position has to fit in
- * every FULL paged group, with one block past that for every running sequence. WINDOW/RING
- * recycle; counting the whole prompt against them livelocks a long chat in Waiting.
- * The old admission only checked the first chunk; the pool could then refuse at 100% and
- * preempt_back() would hand back the entire prefill's KV, forcing the request to start again
- * at zero. */
+ * every FULL paged group, beside the whole prompt (or the next position) of every running
+ * sequence and of every request this step's admission has already taken, with one block past
+ * that for each. Admitting on the first chunk alone lets the pool reach 100% mid-prompt, and
+ * preempt_back() then hands back the whole prefill's KV, so the request starts again at zero.
+ * WINDOW/RING groups recycle; counting the whole prompt against them livelocks a long chat in
+ * Waiting. */
 bool Scheduler::fresh_prefill_can_fit(const SchedReq& s) const {
     const Request& r = *s.req;
     const int64_t target = s.seq_len() + 1;             /* prompt + one decode token */
@@ -2062,9 +2096,9 @@ bool Scheduler::fresh_prefill_can_fit(const SchedReq& s) const {
         int64_t need = (target + gg.block_size - 1) / gg.block_size -
                        (int64_t)kv_->block_table(r.id, (int32_t)g).size();
         if (need < 0) need = 0;
-        for (int32_t slot : running_) {
+        auto beside = [&](int32_t slot) {
             const SchedReq& rs = *reqs_[(size_t)slot];
-            if (!rs.req) continue;
+            if (!rs.req || &rs == &s) return;
             const Request& rr = *rs.req;
             int64_t goal = rr.n_computed + 1;
             if (rr.n_computed < (int64_t)rr.prompt.size())
@@ -2072,14 +2106,19 @@ bool Scheduler::fresh_prefill_can_fit(const SchedReq& s) const {
             const int64_t rows = (goal + gg.block_size - 1) / gg.block_size;
             const int64_t held = (int64_t)kv_->block_table(rr.id, (int32_t)g).size();
             if (rows > held) need += rows - held;
-            need += 1;                       /* one block past that for the running sequence */
-        }
+            need += 1;                       /* one block past that for the sequence */
+        };
+        for (int32_t slot : running_) beside(slot);
+        for (size_t i : took_) beside(waiting_[i]);
         if (need > kv_->available_blocks((int32_t)g)) return false;
     }
 
-    /* Stateful groups: the fresh prefill needs slots for its whole prompt plus the decode
-     * position, and every running sequence must keep the slot it already holds. */
-    if (kv_->has_sequence(r.id) && !kv_->can_grow(r.id, target)) return false;
+    /* Stateful groups: the fresh prefill needs a state slot, and every running sequence must keep
+     * the slot it already holds. Asked at the next position, not the prompt's end: the FULL
+     * groups were counted above, and a window or ring group recycles its blocks, so counting the
+     * whole prompt there refuses a prompt longer than its window that the model serves (an idle
+     * engine then fails it). */
+    if (kv_->has_sequence(r.id) && !kv_->can_grow(r.id, (int64_t)r.n_computed + 1)) return false;
     for (int32_t slot : running_) {
         const SchedReq& rs = *reqs_[(size_t)slot];
         if (rs.req && !kv_->can_grow(rs.req->id, rs.req->n_computed + 1)) return false;
@@ -2559,6 +2598,7 @@ const RadBatch* Scheduler::step() {
          * after the walk rather than cut at its front. */
         took_.clear();
         size_t at = 0;
+        bool reclaimed_idle_states = false;
         while (at < waiting_.size() &&
                (int64_t)plan_.e.size() < cfg_.max_seqs && budget > 0) {
             /* A step planned for one prefill holds that one (span_now_ above). */
@@ -2589,6 +2629,8 @@ const RadBatch* Scheduler::step() {
                     ? share_tok : 0;
             admit_full_ = 0;
             admit_next_step_ = false;
+            admission_failure_ = AdmissionFailure::None;
+            admission_reclaim_pending_ = false;
             const int64_t mixed_target_shares = mixed_target_active_
                 ? std::min<int64_t>(
                     (int64_t)waiting_.size() - (int64_t)at - 1,
@@ -2606,10 +2648,12 @@ const RadBatch* Scheduler::step() {
             if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
                 !admit_next_step_ && s.req) {
                 idle_refuse_ = false;
-                RAD_WARN("request %llu failed: could not be admitted with nothing running (%s)",
-                         (unsigned long long)s.req->id, rad_strerror(as));
+                RAD_WARN("request %llu failed: its prompt of %zu tokens does not fit the KV "
+                         "cache with nothing running (%s); a larger cache (gpu memory, "
+                         "kv-cache-dtype) or a shorter prompt serves it",
+                         (unsigned long long)s.req->id, s.req->prompt.size(), rad_strerror(as));
                 close_request(s, ReqState::Failed, "idle_admission", false, true, as,
-                              "could not be admitted with nothing running");
+                              "the prompt does not fit the KV cache with nothing running");
                 continue;
             }
             /* A preempted request waiting for its whole-recompute gate lets the next one be asked;
@@ -2620,8 +2664,34 @@ const RadBatch* Scheduler::step() {
              * waited. */
             if (as == kAdmitWait) {
                 if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) break;
+                /* A fresh prompt waiting for room holds the queue behind it: shorter requests
+                 * admitted past it would keep taking the room it waits for, and nothing ages a
+                 * waiting fresh request the way an overdue preempted one is aged. */
+                if (room_wait_) break;
                 ++at;
                 continue;
+            }
+            if (as < 0 && admission_failure_ == AdmissionFailure::Allocator) {
+                close_request(s, ReqState::Failed, "admission_allocator", false, true, as,
+                              "cache allocation failed during admission");
+                continue;
+            }
+            /* Keep FIFO while a runner can free room, or a deferred owner still needs its
+             * fence. Otherwise an idle, fresh head has no actor that can repair a shortage:
+             * reclaim idle state slots once, then fail it through normal ownership cleanup.
+             * Eviction that reached its work bound while progressing gets another pass. */
+            if (as < 0 && admission_failure_ == AdmissionFailure::Capacity &&
+                s.req && s.req->state != ReqState::Preempted && running_.empty() &&
+                took_.empty() && plan_.e.empty() && !admit_next_step_ && n_deferred_ == 0) {
+                if (!reclaimed_idle_states) {
+                    reclaimed_idle_states = true;
+                    if (kv_->release_idle_states() > 0) continue;
+                }
+                if (!admission_reclaim_pending_) {
+                    close_request(s, ReqState::Failed, "admission_capacity", false, true, as,
+                                  "cache capacity unavailable on an idle engine");
+                    continue;
+                }
             }
             /* An overdue preempted prefill on an idle engine that still cannot be admitted will
              * not become admissible by waiting: nothing is running to finish and free the pool.
@@ -2631,7 +2701,8 @@ const RadBatch* Scheduler::step() {
              * next step, and failing them lost two of ten preempted requests under KV pressure
              * once their prompts were published at the preemption (1. 11. 2026). */
             if (as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && s.req && s.req->state == ReqState::Preempted &&
+                !admit_next_step_ && admission_failure_ != AdmissionFailure::ExternalCapacity &&
+                s.req && s.req->state == ReqState::Preempted &&
                 preempt_wait_overdue(s)) {
                 RAD_WARN("request %llu failed: overdue preempted prefill could not be admitted "
                          "with nothing running (%s)",
@@ -2885,10 +2956,37 @@ bool Scheduler::encodes_pending() const {
     return !enc_want_.empty();
 }
 
+/* A pass of the encoder can run for seconds with no step, so no step publishes while it runs.
+ * Its start and end are published here instead, and the observers' copy carries the start
+ * (SchedMetrics::encode_started_ns): a reader adds the time since, and the encoder reads busy
+ * while it encodes rather than all at once when it is done. Both publications wait out a reader
+ * instead of skipping, and the end's counter update is made under pub_mu_, so no reader sees the
+ * pass ended and its time not yet added, or the time since its start larger than the pass. */
 void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    out->clear();
-    out->swap(enc_want_);
+    std::lock_guard<std::mutex> pk(pub_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        out->clear();
+        out->swap(enc_want_);
+        if (out->empty()) return;
+        enc_active_ = (int64_t)out->size();
+        enc_started_ns_ = mono_ns();
+    }
+    publish_held();
+}
+
+void Scheduler::encodes_done(int64_t items, int64_t patches) {
+    std::lock_guard<std::mutex> pk(pub_mu_);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enc_started_ns_) return;
+        m_.encode_items += items;
+        m_.encode_patches += patches;
+        m_.encode_ns += mono_ns() - enc_started_ns_;
+        enc_started_ns_ = 0;
+        enc_active_ = 0;
+    }
+    publish_held();
 }
 
 /* ------------------------------------------------------------------ the step's head depth */
@@ -4045,9 +4143,15 @@ int32_t Scheduler::conv_window() const {
 }
 
 /* ------------------------------------------------------------------ metrics */
+/* The running encoder pass's time so far, added at read (take_encodes). */
+static SchedMetrics with_encode_in_flight(SchedMetrics m) {
+    if (m.encode_started_ns) m.encode_ns += mono_ns() - m.encode_started_ns;
+    return m;
+}
+
 SchedMetrics Scheduler::metrics() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return metrics_locked();
+    return with_encode_in_flight(metrics_locked());
 }
 
 void Scheduler::publish(bool idle) {
@@ -4066,9 +4170,22 @@ void Scheduler::publish(bool idle) {
     pub_at_us_ = now;
 }
 
+/* publish() with pub_mu_ already held by the caller, so it cannot be skipped (take_encodes). */
+void Scheduler::publish_held() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        scratch_m_ = metrics_locked();
+        scratch_reqs_.resize(reqs_.size());
+        scratch_reqs_.resize((size_t)requests_locked(scratch_reqs_.data(), (int)scratch_reqs_.size()));
+    }
+    pub_m_ = scratch_m_;
+    pub_reqs_.swap(scratch_reqs_);
+    pub_at_us_ = mono_us();
+}
+
 SchedMetrics Scheduler::observed_metrics() const {
     std::lock_guard<std::mutex> lk(pub_mu_);
-    return pub_m_;
+    return with_encode_in_flight(pub_m_);
 }
 
 int Scheduler::observed_requests(ReqStat* out, int max) const {
@@ -4082,8 +4199,16 @@ SchedMetrics Scheduler::metrics_locked() const {
     SchedMetrics m = m_;
     m.step = step_;
     m.running = (int64_t)running_.size();
+    for (int32_t slot : running_)
+        if (slot >= 0 && slot < (int32_t)reqs_.size() && reqs_[(size_t)slot] && reqs_[(size_t)slot]->req) {
+            const int32_t sl = reqs_[(size_t)slot]->req->lora_slot;
+            if (sl >= 0 && sl < SchedMetrics::MAX_LORA_SLOTS) ++m.loras[sl].running;
+        }
     m.queue_depth = (int64_t)waiting_.size();
     m.preempted_waiting = 0;
+    /* Items asked for and not yet encoded, the ones being encoded now among them. */
+    m.encode_pending = (int64_t)enc_want_.size() + enc_active_;
+    m.encode_started_ns = enc_started_ns_;
     for (int32_t slot : waiting_)
         if (reqs_[(size_t)slot]->req->state == ReqState::Preempted) ++m.preempted_waiting;
 

@@ -591,6 +591,12 @@ int gpu_set_devices(const int* ids, int n) {
 
 bool gpu_enabled() { return !devices().empty(); }
 
+int gpu_device_count() { return (int)devices().size(); }
+
+int gpu_device(int index) {
+    return index >= 0 && index < (int)devices().size() ? devices()[(size_t)index] : -1;
+}
+
 /* A row window of a call's scales, so a card can quantise a chunk of a large tensor with buffers
  * that fit its free VRAM. b's row 0 is the call's row ra; the first level's block rows start at
  * ra / s.br, and s2's at ra / g.br2 (0 when the second level covers the whole call). */

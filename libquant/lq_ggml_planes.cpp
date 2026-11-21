@@ -643,6 +643,22 @@ void pack_iq2_xxs(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+void pack_iq3_xxs(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq3_xxs* b = (block_iq3_xxs*)v;
+    BitsIn s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(b[i].qs, row[0] + (QK_K / 4) * i, QK_K / 4);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            uint32_t a = 0;
+            for (int l = 0; l < 4; ++l)
+                a |= (uint32_t)(row[2][32 * i + 4 * ib32 + l] & 127u) << 7 * l;
+            a |= ((s.get(5) - 1u) / 2u) << 28;
+            std::memcpy(b[i].qs + QK_K / 4 + 4 * ib32, &a, sizeof a);
+        }
+        b[i].d = get16(row[4], i);
+    }
+}
+
 void pack_iq1_s(const uint8_t* const* row, int64_t nb, void* v) {
     block_iq1_s* b = (block_iq1_s*)v;
     BitsIn c(row[0]), s(row[2]);
@@ -669,6 +685,7 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_Q6_K,    pack_q6_K },
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
+    { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
     { GGML_TYPE_IQ1_S,   pack_iq1_s },
     { GGML_TYPE_MXFP4,   pack_mxfp4 },
 };

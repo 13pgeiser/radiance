@@ -217,14 +217,15 @@ also matches a norm leaves the norm as it is.
 | `m2xfp4` | M2XFP's weight-side Sg-EM (arXiv 2601.19213): MXFP4 plus one metadata byte a group of 32, each subgroup of 8's extra mantissa k and the exponent's bias chosen by least squared error; its own scheme `m2xfp4` (spec.md), which libref's `gemm_nt_q` reads at dtype m2xfp4 and the architecture plugins refuse at declare. `adaptive=0` pins the bias, `wide=1` widens it to {-2..2} |
 | `ggml` | `type=` one of llama.cpp's formats (q4_0, q4_1, q5_0, q5_1, q8_0, q2_K..q6_K, iq4_nl, iq4_xs, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq1_s, iq1_m, mxfp4), chosen by llama.cpp's own search, imatrix-weighted; the codes are byte for byte llama.cpp's, stored as each type's affine planes (mxfp4 as OCP MXFP4's `fp4_e2m1*e8m0[1x32]`, llama.cpp's round to nearest, no search). iq2_xxs, iq2_xs and iq1_s need `--imatrix` |
 | `cast` | a float weight in another float dtype (`dtype=` f32, bf16, f16, fp8_e4m3, fp8_e5m2), no scale |
+| `bf16x12` | a bf16 weight packed losslessly in 12 bits and a quarter a value: the sign and mantissa as they are, the exponent as a 4-bit offset below the largest of its 32-value block. A block whose exponents span more than 15 (or hold an inf or NaN) is kept whole in an escape table sized `esc=` of the weight's blocks (default 0.004; at least 64 rows, at most a row a block); a weight with more such blocks, or a value that is not a bf16, is refused by name. A scheme of its own, decoded by its hook |
 | `import` | rad-convert's own, not a plugin: the numbers a quantised release ships, in the spelling the kernels read, instead of quantising again. `codes=uN` makes a symmetric grid's signed codes unsigned under a zero point of 2^(N-1); `zero=` is the zero plane's dtype (u4, u8); `scale=` the scale's (f16, bf16, f32), each shipped scale rounded to nearest; `block=RxC` repeats an FP8 scale shipped per row or per tensor over that block grid. It reads an imported integer grid (GPTQ, CT-INT4) or an FP8 weight with a scale per row or per tensor, refuses any other quantised form by name, and keeps a plain float weight as it is. The run reports per rule how many weights it re-expressed and how many scales the new dtype rounded |
 
-Every quantiser except `m2xfp4`, `ggml`, `cast` and `import` takes the grid options:
+Every quantiser except `m2xfp4`, `ggml`, `cast`, `bf16x12` and `import` takes the grid options:
 
 | option | |
 |---|---|
 | `codes` | `i2`..`i8`, `i16`, `i32` symmetric; `u1`..`u8`, `u16` with `zero=`; `fp8_e4m3`, `fp8_e5m2`, `fp6_e2m3`, `fp6_e3m2`, `fp4_e2m1` |
-| `table` | a codebook the codes index instead: `nf4`, `iq4nl`, `w4nl`, `w5nl`, `binary` (one bit), `ternary`, or the values, `;`-separated |
+| `table` | a codebook the codes index instead: `nf4`, `iq4nl`, `w4nl`, `w5nl`, `w6nl`, `binary` (one bit), `ternary`, or the values, `;`-separated |
 | `group=N` / `block=RxC` | where the scales sit; `*` is a whole extent |
 | `scale` | f32, bf16, f16, fp8_e4m3, e8m0; under `scale2` also an integer sub-scale, u4..u8, i6, i8 |
 | `scale2`, `group2` / `block2` | a second scale level the first is relative to (default the whole tensor) |
@@ -244,7 +245,8 @@ so a grid libquant can write is usable only once a kernel library takes it. libr
 floats; fp8 rows (Flash-Next's mixing and MTP fc matrices, its n-gram table); int8 block rows (the
 W8A8 trunk and lm_head), plain or rotated (`i8*bf16[1x128]/fwht128`, IQ8R); the IQR forms
 ([IQR.md](IQR.md)); the routed experts as int4 (`i4*bf16[1x128]/fwht128`), rotated int8, IQR or
-the `w4nl`/`w5nl` codebooks under E4M3 scales ([MOE-W4.md](MOE-W4.md)); the dense w4 and w8 GEMM
+the `w4nl`/`w5nl`/`w6nl` codebooks under E4M3 scales ([MOE-W4.md](MOE-W4.md),
+[MOE-W6.md](MOE-W6.md)); the dense w4 and w8 GEMM
 rows and the MXFP4 rows a drafter's linears take; and the 2-bit draft head. Every encoding also decodes through the core, which the
 converter's error report, the oracle and the quantisers' tests use.
 

@@ -26,6 +26,7 @@
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
 
+#include <cstdio>
 #include <cstring>
 #include <vector>
 

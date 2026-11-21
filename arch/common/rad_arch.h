@@ -361,8 +361,24 @@ private:
     std::string             scope_;
 };
 
-/* Returns the first negative status from a declare step. */
-#define RAD_ARCH_TRY(expr)  do { int _s = (expr); if (_s < 0) return _s; } while (0)
+/* Returns the first negative status from a declare step, and says where the status crossed. A
+ * step can return a status with no message of its own, and a failed declare would then report
+ * the status alone. Every level the status passes prints one line, innermost first, so the lines
+ * read as the path from the step that failed up to the plugin's declare. */
+#ifdef __FILE_NAME__
+#define RAD_ARCH_FILE __FILE_NAME__
+#else
+#define RAD_ARCH_FILE __FILE__
+#endif
+#define RAD_ARCH_TRY(expr)                                                                  \
+    do {                                                                                    \
+        int _s = (expr);                                                                    \
+        if (_s < 0) {                                                                       \
+            fprintf(stderr, "radiance: declare: %s, from %s:%d\n", rad_strerror(_s),        \
+                    RAD_ARCH_FILE, __LINE__);                                               \
+            return _s;                                                                      \
+        }                                                                                   \
+    } while (0)
 
 /* ================================================================== C++-side decl helpers */
 /* C++ forms of rad_group_layer() and friends, which are C compound literals (a GNU extension in
@@ -816,6 +832,30 @@ struct Geom {
     int64_t qkv_dim() const { return q_dim() + 2 * kv_dim(); }
     int64_t gqa()     const { return n_head_kv ? n_head / n_head_kv : 0; }
 };
+
+/* A linear of the bf16 blocks (rad_block_mlp.h, rad_block_attn_gated.h, rad_block_gdn.h): its
+ * weight, declared at what the model holds, and the `gemm_nt` dtype that reads it. A `bf16x12`
+ * weight, libquant's lossless packing of a bf16 one in 12.25 bits a value (docs/TOOLS.md), is
+ * declared over every plane at its codes' dtype and read at "bf16x12" (docs/OPS.md), whose rows
+ * give bf16's bytes. Any other weight is declared bf16 and read at `g.dtype`, so a container with
+ * no bf16x12 weight declares the graph it did before. */
+struct LinearBF16 {
+    rad_weight  w     = 0;
+    const char* dtype = nullptr;   /* gemm_nt's */
+};
+
+inline LinearBF16 decl_linear_bf16(RadBuilder* b, const Geom& g, const char* name,
+                                   std::initializer_list<int64_t> shape, int shard,
+                                   RadWeightGroup group,
+                                   std::initializer_list<int64_t> row_parts = {}) {
+    RadEncoding e{};
+    const bool x12 = weight_enc(b, name, &e) && rad_enc_is(&e, "bf16x12") && e.n_planes > 0;
+    LinearBF16 l;
+    l.w     = decl_w(b, name, x12 ? e.plane[0].dtype : (uint32_t)RAD_BF16, shape,
+                     RAD_ACCESS_PER_TOKEN, shard, group, 0, row_parts);
+    l.dtype = x12 ? "bf16x12" : g.dtype;
+    return l;
+}
 
 /* The KV cache dtype: RadBuildCtx::kv_dtype (--kv-cache-dtype), or `dflt` when it is
  * RAD_DT_INVALID (not given). Every architecture in this tree passes RAD_BF16 as the default. */
@@ -1510,8 +1550,8 @@ inline void batch_split(const RadBatch* b, int64_t* n_seq_dec, int64_t* n_tok_de
  *   kQsaOnce    the attention reads a selection (the sparse row a query) on a step entirely at or
  *               below the bound: every complete block is taken whatever it scores, so the
  *               selection depends on the positions and the block table alone and is the same
- *               bytes at every layer. The first full-attention layer of the pass issues it as
- *               always; no later layer issues a query, a score or a select. */
+ *               bytes at every layer. The first full-attention layer of the pass issues it;
+ *               no later layer issues a query, a score or a select. */
 enum QsaUse : int { kQsaSelect = 0, kQsaUnread = 1, kQsaOnce = 2 };
 
 /* Ops of a chain that is independent of a block's own, for the block to issue behind its ordered
@@ -1530,8 +1570,9 @@ struct SideOps {
     void at(int stage) const { if (fn) fn(u, stage); }
 };
 
-/* RADIANCE_DEBUG_QSA_EAGER: every step is kQsaSelect, the issue sequence before the forms above
- * existed. An instrument for comparing the two (the text must not move); read once. */
+/* RADIANCE_DEBUG_QSA_EAGER: every step is kQsaSelect, each layer issuing its own selection. An
+ * instrument for comparing that sequence with the forms above (the text must not move); read
+ * once. */
 inline bool qsa_eager() {
     static const bool on = std::getenv("RADIANCE_DEBUG_QSA_EAGER") != nullptr;
     return on;

@@ -140,7 +140,7 @@ TEST(the_metadata_names_the_architecture_and_the_quantisation) {
 
 /* The index is checkpoint-supplied data like the tensors, and its weight_map values are paths:
  * a poisoned one must not lead the loader to open files outside the model dir as the serving
- * user. hfget screens the listing's names; nothing screened the index's until here. */
+ * user. */
 TEST(a_poisoned_index_cannot_lead_the_shard_list_out_of_the_model_dir) {
     auto dir_with_index = [](const char* shard) -> std::string {
         const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) }, kConfig);
@@ -162,6 +162,20 @@ TEST(a_poisoned_index_cannot_lead_the_shard_list_out_of_the_model_dir) {
         Checkpoint ck;
         CHECK(ck.open(dir_with_index(bad)) < 0);
     }
+}
+
+/* A Hugging Face cache snapshot is a directory of symbolic links into the cache's blob store,
+ * which lies outside it. The shard's name is under the model directory; where its link points is
+ * the operator's layout, and the loader follows it. */
+TEST(a_shard_that_is_a_link_out_of_the_model_dir_opens) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) }, kConfig);
+    const std::string blob = dir + ".blob";
+    REQUIRE(std::rename((dir + "/model.safetensors").c_str(), blob.c_str()) == 0);
+    REQUIRE(::symlink(blob.c_str(), (dir + "/model.safetensors").c_str()) == 0);
+    Checkpoint ck;
+    CHECK_EQ(ck.open(dir), RAD_OK);
+    std::remove((dir + "/model.safetensors").c_str());
+    std::remove(blob.c_str());
 }
 
 TEST(routed_expert_metadata_accepts_the_deepseek_and_glm_config_spellings) {
@@ -3658,7 +3672,7 @@ TEST(a_bailing_gguf_must_promise_a_walkable_layer_count) {
  * types: codes, scales and signs are copied, never interpreted). */
 TEST(ggml_pack_inverts_unpack_for_every_block) {
     const uint32_t types[] = { 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
-                               16 /* iq2_xxs */, 19 /* iq1_s */, 39 /* mxfp4 */ };
+                               16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */, 39 /* mxfp4 */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty);
@@ -3727,6 +3741,7 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 20, { offsetof(lq::ggml::block_iq4_nl, d) } },
         { 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { 19, { offsetof(lq::ggml::block_iq1_s, d) } },
+        { 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
         { 39, {}, { offsetof(lq::ggml::block_mxfp4, e) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;

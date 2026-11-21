@@ -756,13 +756,13 @@ long long r4d_hc_rcp_check(unsigned lo, unsigned hi, long long* far);
 // Test hook: pins the gated residual read's decode kernels. 0 is the launcher's rule (kernels A and
 // B as one grid at one to seven rows where the per-stream counters exist, the tiled up-mix's K
 // passes pipelined from eight rows), 1 the two-grid form (A, then the up-mix in a second launch;
-// the tiled up-mix's passes unpipelined). Bit-identical; r4d_selftest compares their bytes
-// and --perfhc times both.
+// the tiled up-mix's passes unpipelined), 2 the rule with the 64-row tile from 33 rows, 3 the
+// rule with the 48-row tile at kTNT columns a workgroup. Bit-identical; r4d_selftest compares
+// their bytes and --perfhc times them.
 void r4d_hc_read_pin_decode(int form);
 // Test hooks: the sparse attention launch's prefill form at twelve queries a KV head
-// (r4d_attn_usel.h). `form` 0 is the rule of a process started with R4D_ATTN_USEL=1 (tiles of rows
-// from 256 launch rows of q_len 1), 1 the decode kernel a row at every row count (what a process
-// starts with), 2 the tiled form at every row count; `lim` the
+// (r4d_attn_usel.h). `form` 0 the tiled form from 256 launch rows of q_len 1, 1 the decode kernel
+// a row at every row count (what a process serves), 2 the tiled form at every row count; `lim` the
 // union past which a tile is handed back to the decode kernel (0: the launcher's; 2^20 or more:
 // never, nor for sharing too little). Bits 8 and up of `form` leave launches out, for timing.
 // r4d_attn_usel_gqa12_geom picks one of the tiled kernel's built geometries and returns its rows a
@@ -899,6 +899,15 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
                                   int group = 128, int chain = 0);
+// And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
+// (required), bf16 only, the exact wire only, no post-norm. `chain`: the chained form at the decode
+// width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.
+int  r4d_ar_rmsnorm_bf16(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                         long seq_ctrs, long slot_stride16,
+                         long x, long res, long w, long y, int M, int n, float eps, float wadd,
+                         int w_f32, int r_ld, int y_ld, long stream,
+                         int nblocks, int nthreads, int drain, int acq, long stage = 0,
+                         int chain = 0);
 
 // The same IPC with the sandwich-norm junction after it (r4d_rmsnorm_quant_i8.hip): post-norm of
 // the reduced `x` (`wp`), the residual add, the [1] scalar (`sc`), the norm (`w`) and the w4a8
@@ -1088,7 +1097,7 @@ int r4d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads, 
 // that compares neighbouring probabilities. K must be a multiple of 8.
 int r4d_logits_gemm_bf16(long a, long w, long c, int M, int K, int N, int a_ld, int c_ld,
                          long stream);
-// The same bytes from a wave per four vocabulary columns; K must be 4096.
+// The same bytes from a wave per four vocabulary columns; K must be 4096 or 5120.
 int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a_ld, int c_ld,
                               long stream);
 // Scatter into kv_cache[n_blocks, kv_heads, block_size, 2*head_dim]: K at [.., d], V at

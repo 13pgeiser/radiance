@@ -14,7 +14,7 @@ int64_t ds41_ggml_block(const RadParam* p, int n_p) {
     if (!s) return 0;
     if (!std::strcmp(s, "q8_0") || !std::strcmp(s, "iq4_nl")) return 32;
     if (!std::strcmp(s, "q5_K") || !std::strcmp(s, "q6_K") || !std::strcmp(s, "iq2_xxs") ||
-        !std::strcmp(s, "iq1_s"))
+        !std::strcmp(s, "iq1_s") || !std::strcmp(s, "iq3_xxs"))
         return 256;
     return 0;
 }

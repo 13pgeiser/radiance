@@ -35,7 +35,7 @@ static const RadOperandSpec oDs41EmbedGgml[] = {
     { "tokens", RAD_OPD_IN, 0 }, { "wte", RAD_OPD_WEIGHT, 0 }, { "x", RAD_OPD_OUT, 0 },
 };
 
-#define R4D_DS41_GG_T256 "q5_K q6_K iq2_xxs iq1_s"
+#define R4D_DS41_GG_T256 "q5_K q6_K iq2_xxs iq1_s iq3_xxs"
 #define R4D_DS41_GG_T32  "q8_0 iq4_nl"
 /* The decode band: up to 16 activation rows (two passes of eight over the streamed weight). */
 static const RadConstraint cDs41GgGemv256[] = {

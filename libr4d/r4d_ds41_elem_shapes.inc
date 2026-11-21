@@ -233,9 +233,11 @@ extern "C" int r4d_shape_ds41_pack3x3(const RadParam* p, int n_p, int operand, R
      * not have, so the description only has to admit the input. */
     const uint32_t D = dt_act(p, n_p, "dtype");
     /* The output row count is the sum of padded grids, not M/merge^2: a grid of h*w patches
-     * pads to ceil(h/merge)*ceil(w/merge) rows, and the coordinates carry h and w. The kernel
-     * checks that sum against y. A shape probe has no coordinates, so it cannot name the row
-     * count; it only has to admit the input. */
+     * pads to ceil(h/merge)*ceil(w/merge) rows, and the coordinates carry h and w. The engine
+     * computes that sum from the segment grids and passes it as the issue's y.shape[0]; a body
+     * must use that view row count, not recompute it from crd (its async upload may not have
+     * landed when the host wrapper runs). A shape probe has no coordinates, so it cannot name
+     * the row count; it only has to admit the input. */
     const RadOpdDesc l[] = {
         opd(D, M, n),                    /* h: M patches of n */
         opd_idx(4, M, 80),               /* coord: origin, grid height, grid width */

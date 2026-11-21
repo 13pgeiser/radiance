@@ -1119,9 +1119,8 @@ enum { R4D_AR_WHT6_FUSED_THREADS = 512 };
  * Qwen3.8-Flash-Next's prefill sends 0.8% (the mixers) and 0.02% (the experts) of its words raw,
  * 12.16 and 12.13 bits a value.
  *
- * R4D_AR_CODED_MIN_KB moves the floor for both ranks (they are threads of one process): a size in
- * KiB, 0 for every message that fits the form, `off` for none. `coded` (0 or 1), a launch
- * parameter no declaration carries, pins one launch: r4d_selftest's arms. */
+ * `coded` (0 or 1), a launch parameter no declaration carries, pins one launch: r4d_selftest's
+ * arms. */
 enum { R4D_AR_CODED_MIN_BYTES = 512 * 1024 };
 
 /* The coded form's grid. Its blocks code and decode in waves of 32 words, so it runs 1024 threads
@@ -1132,17 +1131,7 @@ enum { R4D_AR_CODED_MIN_BYTES = 512 * 1024 };
  * plain gather at 192 rows takes 59 us at 24 blocks and 49 at 48, where coding alone gives 0.87. */
 enum { R4D_AR_CODED_NB_CAP = 48, R4D_AR_CODED_THREADS = 1024 };
 
-static long long ar_coded_min_bytes() {
-    static const long long v = [] {
-        const char* e = std::getenv("R4D_AR_CODED_MIN_KB");
-        if (!e || !*e) return (long long)R4D_AR_CODED_MIN_BYTES;
-        char* end = nullptr;
-        const long long kb = std::strtoll(e, &end, 10);
-        if (end == e || *end || kb < 0) return (long long)INT64_MAX;   /* `off`: never */
-        return kb > INT64_MAX / 1024 ? (long long)INT64_MAX : kb * 1024;
-    }();
-    return v;
-}
+static long long ar_coded_min_bytes() { return (long long)R4D_AR_CODED_MIN_BYTES; }
 
 /* Whether a fused write of `words16` 16-byte words takes the coded push: asked for (the floor, or
  * the launch's `coded`) and fitting the form (r4d_ar_coded2_ok; the gather's launcher adds its
@@ -1737,6 +1726,56 @@ extern "C" int r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_ar_rmsnorm_quant(a, s, true);
+}
+
+/* ar_rmsnorm: ar_rmsnorm_quant_fp8 without the quantiser, for a block whose linears read the bf16
+ * norm output (arch/common's bf16 blocks). Its operands are that op's minus `q` and `scale`, with
+ * `y` required; the exact wire only. The checks, the block count and the norm's width are
+ * rad_ar_rmsnorm_quant's, for the same reasons. */
+enum { AN_X = 0, AN_RESID, AN_W, AN_Y };
+
+extern "C" int r4d_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 2) return RAD_E_SHAPE;
+
+    const RadTensor* x  = r4d_opt(a, AN_X);
+    const RadTensor* rs = r4d_opt(a, AN_RESID);
+    const RadTensor* w  = r4d_opt(a, AN_W);
+    const RadTensor* y  = r4d_opt(a, AN_Y);
+    if (!x || !w || !y) return RAD_E_INVAL;
+    if (!r4d_contig(w)) return RAD_E_STRIDE;
+    if (x->rank != 2 || y->rank != 2) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1) return RAD_E_SHAPE;
+    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    if (K % 8) return RAD_E_SHAPE;
+    if (r4d_numel(w) != K) return RAD_E_SHAPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (y->shape[0] != M || y->shape[1] != K) return RAD_E_SHAPE;
+    if (rs && (rs->rank != 2 || rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+    const long long xp = r4d_row_pitch(x), yp = r4d_row_pitch(y);
+    const long long rp = rs ? r4d_row_pitch(rs) : 0;
+    if (xp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp != K) return RAD_E_STRIDE;
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (nblocks > (int)M) nblocks = (int)M;
+    constexpr int kNbCap = 256;
+    if (nblocks > kNbCap) nblocks = kNbCap;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+
+    const int e = r4d_ar_rmsnorm_bf16(
+        in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
+        in->slot16, r4d_addr(x), rs ? r4d_addr(rs) : 0, r4d_addr(w), r4d_addr(y), (int)M, (int)K,
+        (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0), w->dtype == RAD_F32,
+        (int)rp, (int)yp, (long)(uintptr_t)s, nblocks, 0, cfgv.drain, cfgv.acq, in->my_stage,
+        r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0);
+    return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then

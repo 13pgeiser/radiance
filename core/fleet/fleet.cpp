@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <chrono>
 #include <set>
 #include <condition_variable>
@@ -159,14 +160,49 @@ double card_temp_mc(const std::string& hwmon) {
     return sysfs_number(hwmon + "/temp1_input");
 }
 
-/* What the driver reports of a card right now: busy share, power and temperature, on the routes of
- * a dashboard being watched and nowhere on a request's path. A card that reports none adds none. */
+/* The hwmon sensor `<kind>N_input` whose `<kind>N_label` reads `label`, -1 when none does. amdgpu
+ * labels its clocks (freq1 sclk, freq2 mclk) and temperatures (edge, junction, mem); the label,
+ * not the index, says which is which. */
+double hwmon_labelled(const std::string& hwmon, const char* kind, const char* label) {
+    for (int i = 1; i <= 8; ++i) {
+        const std::string t = hwmon + "/" + kind + std::to_string(i);
+        std::ifstream f(t + "_label");
+        std::string l;
+        if (!(f >> l) || l != label) continue;
+        return sysfs_number(t + "_input");
+    }
+    return -1;
+}
+
+/* The current level of a pp_dpm_* clock table, in MHz: the line the driver marks with `*`
+ * ("1: 2683Mhz *"). -1 when the file cannot be read or marks no line. */
+double dpm_current_mhz(const std::string& path) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.find('*') == std::string::npos) continue;
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) return -1;
+        char* end = nullptr;
+        const double v = std::strtod(line.c_str() + colon + 1, &end);
+        return end != line.c_str() + colon + 1 ? v : -1;
+    }
+    return -1;
+}
+
+/* What the driver reports of a card right now: busy shares, power, temperatures, clocks and fan, on
+ * the routes of a dashboard being watched and nowhere on a request's path. A figure the driver does
+ * not report adds no key: mem_busy_percent is missing on some amdgpu and kernel pairs, and a card
+ * with no fan of its own (a passive one) has no pwm1. The clocks are the hwmon averages, else the
+ * current DPM level, which is coarser: a level is a ceiling the firmware may run under. */
 void card_telemetry(int card, json& o) {
     namespace fs = std::filesystem;
     const std::string bdf = dev_pci_address(card);
     if (bdf.empty()) return;
     const std::string dev = "/sys/bus/pci/devices/" + bdf;
     if (const double busy = sysfs_number(dev + "/gpu_busy_percent"); busy >= 0) o["busy"] = busy / 100.0;
+    if (const double busy = sysfs_number(dev + "/mem_busy_percent"); busy >= 0) o["mem_busy"] = busy / 100.0;
+    double sclk_hz = -1, mclk_hz = -1;
     std::error_code ec;
     for (const auto& h : fs::directory_iterator(dev + "/hwmon", ec)) {
         const std::string hp = h.path().string();
@@ -174,8 +210,18 @@ void card_telemetry(int card, json& o) {
         if (uw < 0) uw = sysfs_number(hp + "/power1_input");
         if (uw >= 0) o["power_w"] = uw / 1e6;
         if (const double mc = card_temp_mc(hp); mc >= 0) o["temp_c"] = mc / 1000.0;
+        if (const double mc = hwmon_labelled(hp, "temp", "mem"); mc >= 0) o["temp_mem_c"] = mc / 1000.0;
+        sclk_hz = hwmon_labelled(hp, "freq", "sclk");
+        mclk_hz = hwmon_labelled(hp, "freq", "mclk");
+        const double pwm = sysfs_number(hp + "/pwm1"), pwm_max = sysfs_number(hp + "/pwm1_max");
+        if (pwm >= 0 && pwm_max > 0) o["fan_pct"] = std::min(100.0, pwm / pwm_max * 100.0);
+        else if (const double rpm = sysfs_number(hp + "/fan1_input"); rpm >= 0) o["fan_rpm"] = rpm;
         break;
     }
+    const double sclk = sclk_hz >= 0 ? sclk_hz / 1e6 : dpm_current_mhz(dev + "/pp_dpm_sclk");
+    const double mclk = mclk_hz >= 0 ? mclk_hz / 1e6 : dpm_current_mhz(dev + "/pp_dpm_mclk");
+    if (sclk >= 0) o["sclk_mhz"] = sclk;
+    if (mclk >= 0) o["mclk_mhz"] = mclk;
 }
 
 /* A fleet's hardware queues are opened while their card has room, never on a full one.
@@ -279,6 +325,7 @@ public:
     int run();
 
 private:
+    friend struct FleetHostFillTestAccess;
     struct Model;
 
     /* The broker one load hands its engine: the fleet's grant, for that model. */
@@ -460,9 +507,14 @@ private:
 
     void   fail(Model& m, const std::string& why);
     bool   choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std::string* why);
+    /* The cards `m` may be placed on: its own list (models.NAME.cards), else the fleet's. */
+    const std::vector<int>& cards_of(const Model& m) const {
+        return m.entry.cards.empty() ? cards_ : m.entry.cards;
+    }
     std::vector<CardRoom> rooms();
     /* The bytes a model may still claim on `card`: free past the headroom and what is pending. */
     int64_t room_on(int card);
+    int64_t headroom_on(int card) const;
     int64_t pending_on(int card);
     /* rooms() covers `need` on every card in it, without anything leaving. */
     bool   fits_free(const std::map<int, int64_t>& need);
@@ -586,8 +638,15 @@ int64_t Fleet::pending_on(int card) {
     return n;
 }
 
+/* What a card keeps free: its own reserve where memory.card-headroom-mib names it, else the
+ * headroom every card keeps. */
+int64_t Fleet::headroom_on(int card) const {
+    const auto it = fc_.card_headroom_mib.find(card);
+    return it == fc_.card_headroom_mib.end() ? headroom_ : it->second * kMiB;
+}
+
 int64_t Fleet::room_on(int card) {
-    return std::max<int64_t>(free_on(card) - headroom_ - pending_on(card), 0);
+    return std::max<int64_t>(free_on(card) - headroom_on(card) - pending_on(card), 0);
 }
 
 std::vector<CardRoom> Fleet::rooms() {
@@ -711,27 +770,33 @@ std::vector<size_t> Fleet::exclusive_victims(const Model& m) {
 
 bool Fleet::choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std::string* why) {
     const int tp = std::max(cfg.tp, 1);
-    if (tp > (int)cards_.size()) {
+    const std::vector<int>& may = cards_of(m);
+    if (tp > (int)may.size()) {
         *why = "tp " + std::to_string(tp) + " needs " + std::to_string(tp) + " cards; " +
-               std::to_string(cards_.size()) + " are available";
+               std::to_string(may.size()) + " are available";
         return false;
     }
     if (!use_broker()) {
-        out->assign(cards_.begin(), cards_.begin() + tp);
+        out->assign(may.begin(), may.begin() + tp);
         return true;
     }
+    /* The room plan and the fallback below see only the cards this model may use, so a model
+     * with its own list is never planned onto another card, whatever room that card has. */
+    std::vector<CardRoom> open;
+    for (const CardRoom& c : rooms())
+        if (std::find(may.begin(), may.end(), c.card) != may.end()) open.push_back(c);
     const int64_t guess = first_guess(m.claim, cfg);
     std::vector<Resident> res = residents(&m);
     keep_partners(m, &res);
     RoomPlan plan;
     std::string w;
-    if (plan_room(rooms(), res, tp, guess, m.entry.priority, exclusive_victims(m), m.last_cards,
+    if (plan_room(open, res, tp, guess, m.entry.priority, exclusive_victims(m), m.last_cards,
                   nullptr, &plan, &w)) {
         *out = plan.cards;
         return true;
     }
     std::vector<std::pair<int64_t, int>> by;
-    for (const CardRoom& c : rooms()) {
+    for (const CardRoom& c : open) {
         int64_t room = c.free;
         for (const Resident& r : res)
             if (!r.pin && !r.keep && r.priority <= m.entry.priority) room += r.gives(c.card);
@@ -754,9 +819,9 @@ int64_t Fleet::flex_room(const std::vector<int>& cards) {
         for (auto& m : models_)
             if (m->waiting.load(std::memory_order_acquire)) return 0;
     }
-    const int64_t margin = headroom_ + 512 * kMiB;
     int64_t room = INT64_MAX;
-    for (int c : cards) room = std::min(room, free_on(c) - margin - pending_on(c));
+    for (int c : cards)
+        room = std::min(room, free_on(c) - (headroom_on(c) + 512 * kMiB) - pending_on(c));
     return room == INT64_MAX ? 0 : std::max<int64_t>(room, 0);
 }
 
@@ -1777,7 +1842,7 @@ void Fleet::restore_op(Model& m) {
     std::string why;
     /* A parked model comes back on its own cards. A fresh load could pick others, but needs as
      * much room; it is worth it only where other cards exist, and only after a while. */
-    const bool elsewhere = (int)cards_.size() > (int)m.cards.size();
+    const bool elsewhere = (int)cards_of(m).size() > (int)m.cards.size();
     std::unique_lock<std::recursive_mutex> room(room_mu_, std::defer_lock);
     int rrc = RAD_OK;
     bool yielded = false;
@@ -2167,7 +2232,15 @@ void Fleet::fill_tick() {
             best_used = used;
         }
     }
-    if (best) (void)start_op(*best, kFill);
+    if (best) {
+        /* Optional warming commits host mappings and submits copies. Do not start another batch
+         * while a response holds any engine: "quiet" above excludes pending lifecycle work,
+         * not active serving. A request arriving after this check may overlap the current batch;
+         * the next batch waits for it. Demand-driven restore is unaffected. */
+        for (const auto& model : models_)
+            if (front_.activity(model->entry.name).leases > 0) return;
+        (void)start_op(*best, kFill);
+    }
 }
 
 /* A live restore's rest that found no device memory (an allocation of another model's took it
@@ -2306,6 +2379,15 @@ std::string Fleet::reload() {
     if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
         a.http_threads != b.http_threads || a.cors != b.cors || nf.cards != fc_.cards)
         return "server: and cards: changes need a restart";
+    for (const ModelEntry& e : nf.models)
+        for (int c : e.cards)
+            if (std::find(cards_.begin(), cards_.end(), c) == cards_.end())
+                return "models." + e.name + ": cards lists " + std::to_string(c) +
+                       ", which is not a usable card here";
+    for (const auto& [c, mib] : nf.card_headroom_mib)
+        if (std::find(cards_.begin(), cards_.end(), c) == cards_.end())
+            return "memory.card-headroom-mib names card " + std::to_string(c) +
+                   ", which is not a card this fleet uses";
     if (nf.log_set) log_set_level(nf.log);
     /* Work in flight finishes first. */
     for (auto& m : models_) {
@@ -2338,7 +2420,7 @@ std::string Fleet::reload() {
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
-        if (m->entry.args != e.args) {
+        if (m->entry.args != e.args || m->entry.cards != e.cards) {
             unload(*m, fc_.drain_timeout_ms, "its configuration changed");
             RAD_INFO("model %s: reconfigured", e.name.c_str());
             std::lock_guard<std::mutex> lk(mu_);
@@ -2524,6 +2606,9 @@ void Fleet::history_loop() {
     using clock = std::chrono::steady_clock;
     auto next_row = clock::now();
     std::set<std::string> open;   /* the models that had a row since they last opened */
+    /* The adapter children sampled under each model's name, so that their series close with the
+     * model and a child no longer served is dropped. */
+    std::map<std::string, std::set<std::string>> kids;
     while (!g_stop.load() && !front_.stopping()) {
         const double t = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
         const bool watched = history_.watched(3.0);
@@ -2536,7 +2621,10 @@ void Fleet::history_loop() {
         for (const std::string& n : front_.names()) {
             const bool is_open = front_.activity(n).state == server::Front::State::Open;
             if (!is_open) {
-                if (open.erase(n) || row) history_.model_closed(n);
+                if (open.erase(n) || row) {
+                    history_.model_closed(n);
+                    for (const std::string& c : kids[n]) history_.model_closed(c);
+                }
                 continue;
             }
             const bool first = !open.count(n);
@@ -2549,8 +2637,12 @@ void Fleet::history_loop() {
              * the parent's stats are exactly what a request to the child runs on -- the same
              * tokens, the same queue, the same seconds. Sample the child under its own name with
              * the parent's body so the child's charts draw what its name actually drives. */
-            for (const std::string& a : adapters_of(n))
-                history_.model_sample(n + ":" + a, s, t, body);
+            std::set<std::string> now;
+            for (const std::string& a : adapters_of(n)) now.insert(n + ":" + a);
+            for (const std::string& c : kids[n])
+                if (!now.count(c)) history_.forget(c);
+            for (const std::string& c : now) history_.model_sample(c, s, t, body);
+            kids[n] = std::move(now);
             history_.model_sample(n, s, t, std::move(body));
             open.insert(n);
         }
@@ -2586,15 +2678,19 @@ json Fleet::status() {
         /* Runtime LoRA: an adapter is a model as far as choosing one goes, and /v1/models lists
          * each as a child under `base:adapter` (server.cpp). The fleet view must say the same,
          * or a view built on it is blind to what this machine answers to. A child owns nothing:
-         * no cards, no bytes, no policy of its own; its state and counters are the parent's,
-         * because the parent is what serves it. */
+         * no cards, no bytes, no policy of its own. Its state is the parent's, because the parent
+         * is what serves it; its in-flight count is its own -- the leases taken under its name
+         * (Front::adapter_leases) -- so a view can tell which adapter is running. A request for
+         * the base names no adapter and lights up no child, and one adapter's traffic never
+         * lights up another's. Its waiting is the parent's queue: while the parent is not open
+         * nothing reaches any child. */
         for (const std::string& a : adapters_of(n)) {
             json ad;
             ad["id"]        = n + ":" + a;
             ad["parent"]    = n;
             ad["adapter"]   = true;
             ad["state"]     = j["state"];
-            ad["in_flight"] = j["in_flight"];
+            ad["in_flight"] = front_.adapter_leases(n, a);
             ad["waiting"]   = j["waiting"];
             models.push_back(std::move(ad));
         }
@@ -2672,15 +2768,15 @@ void Fleet::add_routes() {
      * its finished requests and, as `live`, its latest /stats object; without it the fleet's, with
      * /admin/fleet's object as `live`. `since` (unix seconds) asks for what came after. Every byte
      * comes from the sampler's last read, so a page that polls this reads nothing of the engine:
-     * it neither brings a model back nor costs a running one anything. Both shapes are dashboard
-     * telemetry -- per-model figures name their model and its activity -- so the guard runs
-     * before EITHER answer, exactly like the routes below. */
+     * it neither brings a model back nor costs a running one anything. A model's history is as
+     * open as its /stats, whose figures it repeats, and the fleet's as guarded as /admin/fleet:
+     * a browser the fleet view is refused to still draws the server's own model from it. */
     front_.route("GET", "/history", [this, guard, ok](const server::HttpRequest& q) {
-        if (auto g = guard(q)) return *g;
         double since = 0;
         if (auto it = q.query.find("since"); it != q.query.end()) since = std::strtod(it->second.c_str(), nullptr);
         if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty())
             return server::HttpResponse::json_body(200, history_.model_body(it->second, since));
+        if (auto g = guard(q)) return *g;
         return server::HttpResponse::json_body(200, history_.fleet_body(since));
     });
     /* A command run by the scheduler thread, its answer awaited. */
@@ -2846,12 +2942,28 @@ int Fleet::run() {
             cards_.push_back(c);
         }
     }
-    for (const ModelEntry& e : fc_.models)
-        if (std::max(e.cfg.tp, 1) > (int)cards_.size()) {
-            RAD_ERR("models.%s: tp %d needs %d cards; %zu are available", e.name.c_str(), e.cfg.tp,
-                    e.cfg.tp, cards_.size());
+    for (const auto& [c, mib] : fc_.card_headroom_mib) {
+        if (std::find(cards_.begin(), cards_.end(), c) == cards_.end()) {
+            RAD_ERR("%s: memory.card-headroom-mib names card %d, which is not a card this fleet "
+                    "uses", fc_.path.c_str(), c);
             return 2;
         }
+        RAD_INFO("fleet: card %d keeps %lld MiB free (memory.card-headroom-mib)", c, (long long)mib);
+    }
+    for (const ModelEntry& e : fc_.models) {
+        for (int c : e.cards)
+            if (std::find(cards_.begin(), cards_.end(), c) == cards_.end()) {
+                RAD_ERR("models.%s: cards lists %d, which is not a usable card here",
+                        e.name.c_str(), c);
+                return 2;
+            }
+        const size_t have = e.cards.empty() ? cards_.size() : e.cards.size();
+        if (std::max(e.cfg.tp, 1) > (int)have) {
+            RAD_ERR("models.%s: tp %d needs %d cards; %zu are available", e.name.c_str(), e.cfg.tp,
+                    e.cfg.tp, have);
+            return 2;
+        }
+    }
 
     /* Park files a process that died left in the disk tier: radiance-park-PID-N.bin (pageable
      * chunks) and radiance-vmem-PID-N.bin (elastic ranges) of a PID that no longer runs. */
