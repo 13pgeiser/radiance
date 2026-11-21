@@ -37024,6 +37024,10 @@ static void device_phase(const Plugin& pl) {
         if (sel("moe_gemm_nvfp4a8i8")) {
             if (!g_case) std::printf("\nthe grouped MoE GEMM over NVFP4 experts, against a host decode\n");
             moe_nvfp4_case(pl, 24, 64, 128, 4, 2, 64);
+            moe_nvfp4_case(pl, 8, 64, 512, 8, 8, 128);
+            moe_nvfp4_case(pl, 8, 64, 640, 8, 8, 128);
+            moe_nvfp4_case(pl, 8, 64, 768, 8, 8, 128);
+            moe_nvfp4_case(pl, 32, 64, 768, 8, 8, 128);
             moe_nvfp4_case(pl, 200, 128, 256, 8, 2, 128);
             moe_nvfp4_case(pl, 600, 256, 512, 16, 2, 256);
         }

@@ -326,27 +326,53 @@ __device__ __forceinline__ void nvfp4_moe_dec_body(
             return (float)sub * r4d_fp8::e4m3((uint32_t)ws_b);
         };
         if (n256 > 0) {
-            uint4    cw  = nv_gload_u4(crow + (size_t)lk * 16);
-            int4     ca0 = nv_load_i4(arow + (size_t)lk * 32);
-            int4     ca1 = nv_load_i4(arow + (size_t)lk * 32 + 16);
-            uint16_t cs  = nv_load_u16(srow + lk * 2);
-            float    cas = sarow[as_off];
-            for (int64_t bi = 0; bi < n256; ++bi) {
-                const int64_t bn = bi + 1;
-                uint4    nw{};
-                int4     na0{}, na1{};
-                uint16_t ncs = 0;
-                float    nas = 0.0f;
-                if (bn < n256) {
-                    nw  = nv_gload_u4(crow + (size_t)bn * 128 + (size_t)lk * 16);
-                    na0 = nv_load_i4(arow + (size_t)bn * 256 + (size_t)lk * 32);
-                    na1 = nv_load_i4(arow + (size_t)bn * 256 + (size_t)lk * 32 + 16);
-                    ncs = nv_load_u16(srow + bn * 16 + lk * 2);
-                    nas = sarow[bn * 2 + as_off];
+            int64_t bi = 0;
+            if (n256 >= 2) {
+                uint4    cw0  = nv_gload_u4(crow + (size_t)lk * 16);
+                uint4    cw1  = nv_gload_u4(crow + 128 + (size_t)lk * 16);
+                int4     ca00 = nv_load_i4(arow + (size_t)lk * 32);
+                int4     ca01 = nv_load_i4(arow + (size_t)lk * 32 + 16);
+                int4     ca10 = nv_load_i4(arow + 256 + (size_t)lk * 32);
+                int4     ca11 = nv_load_i4(arow + 256 + (size_t)lk * 32 + 16);
+                uint16_t cs0  = nv_load_u16(srow + lk * 2);
+                uint16_t cs1  = nv_load_u16(srow + 16 + lk * 2);
+                float    cas0 = sarow[as_off];
+                float    cas1 = sarow[2 + as_off];
+                for (; bi + 1 < n256; bi += 2) {
+                    const int64_t bn = bi + 2;
+                    uint4    nw0{}, nw1{};
+                    int4     na00{}, na01{}, na10{}, na11{};
+                    uint16_t ncs0 = 0, ncs1 = 0;
+                    float    nas0 = 0.0f, nas1 = 0.0f;
+                    if (bn + 1 < n256) {
+                        nw0  = nv_gload_u4(crow + (size_t)bn * 128 + (size_t)lk * 16);
+                        nw1  = nv_gload_u4(crow + (size_t)(bn + 1) * 128 + (size_t)lk * 16);
+                        na00 = nv_load_i4(arow + (size_t)bn * 256 + (size_t)lk * 32);
+                        na01 = nv_load_i4(arow + (size_t)bn * 256 + (size_t)lk * 32 + 16);
+                        na10 = nv_load_i4(arow + (size_t)(bn + 1) * 256 + (size_t)lk * 32);
+                        na11 = nv_load_i4(arow + (size_t)(bn + 1) * 256 + (size_t)lk * 32 + 16);
+                        ncs0 = nv_load_u16(srow + bn * 16 + lk * 2);
+                        ncs1 = nv_load_u16(srow + (bn + 1) * 16 + lk * 2);
+                        nas0 = sarow[bn * 2 + as_off];
+                        nas1 = sarow[(bn + 1) * 2 + as_off];
+                    }
+                    acc += (eval16(cw0.x, cw0.y, ca00, (uint8_t)(cs0 & 0xffu)) +
+                            eval16(cw0.z, cw0.w, ca01, (uint8_t)(cs0 >> 8))) * cas0;
+                    acc += (eval16(cw1.x, cw1.y, ca10, (uint8_t)(cs1 & 0xffu)) +
+                            eval16(cw1.z, cw1.w, ca11, (uint8_t)(cs1 >> 8))) * cas1;
+                    cw0 = nw0; cw1 = nw1;
+                    ca00 = na00; ca01 = na01; ca10 = na10; ca11 = na11;
+                    cs0 = ncs0; cs1 = ncs1; cas0 = nas0; cas1 = nas1;
                 }
+            }
+            if (bi < n256) {
+                const uint4    cw  = nv_gload_u4(crow + (size_t)bi * 128 + (size_t)lk * 16);
+                const int4     ca0 = nv_load_i4(arow + (size_t)bi * 256 + (size_t)lk * 32);
+                const int4     ca1 = nv_load_i4(arow + (size_t)bi * 256 + (size_t)lk * 32 + 16);
+                const uint16_t cs  = nv_load_u16(srow + bi * 16 + lk * 2);
+                const float    cas = sarow[bi * 2 + as_off];
                 acc += (eval16(cw.x, cw.y, ca0, (uint8_t)(cs & 0xffu)) +
                         eval16(cw.z, cw.w, ca1, (uint8_t)(cs >> 8))) * cas;
-                cw = nw; ca0 = na0; ca1 = na1; cs = ncs; cas = nas;
             }
         }
         if ((k_q & 128) != 0) {
