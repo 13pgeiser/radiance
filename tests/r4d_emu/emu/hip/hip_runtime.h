@@ -17,7 +17,7 @@
 #define __shared__ static
 #define __constant__
 #define __forceinline__ inline
-#define __launch_bounds__(n)
+#define __launch_bounds__(...)
 /* R4D_WAVES (r4d_common.h) names a kernel attribute; on the host it becomes an empty attribute */
 #define amdgpu_waves_per_eu(lo, hi)
 #define __align__(n) __attribute__((aligned(n)))
