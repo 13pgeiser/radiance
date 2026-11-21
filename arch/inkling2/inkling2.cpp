@@ -184,7 +184,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     if (g.n_layer != kLayers || m.KVH <= 0 || m.NH <= 0 || m.NH % m.KVH != 0 || m.HD <= 0 ||
         m.E <= 0 || m.K <= 0 || m.F <= 0 || m.DR <= 0 || m.EXT <= 0 || m.WIN <= 0 || m.VR <= 0 ||
-        m.VR != g.n_vocab ||
+        m.VR > g.n_vocab ||
         m.RANK <= 0 || !(m.qclip > 0) || !(m.rclip > 0) || m.alpha < 0 || !(m.floorv > 0)) {
         fprintf(stderr, "radiance: inkling2: the checkpoint's geometry is not this loop model's "
                         "(layers %lld, heads %lld over %lld, head_dim %lld, experts %lld top-%lld, "
@@ -324,7 +324,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_yo  = decl_b(b, nm.f("yo"), RAD_BF16, {1, T, m.H});
     m.b_yn  = decl_b(b, nm.f("yn"), RAD_BF16, {T, m.H});
     m.b_hout = decl_b(b, nm.f("hout"), RAD_BF16, {g.max_logit_rows, m.H});
-    m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, m.VR});
+    m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, g.n_vocab});
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* ---- weights: the vocabulary edges */
@@ -334,9 +334,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("embed_norm.weight"), nm.ckpt("%s.embed_norm.weight", "model")));
     m.w_embed_norm = decl_w(b, nm.f("embed_norm.weight"), RAD_F32, {m.H}, RAD_ACCESS_PER_TOKEN,
                             RAD_SHARD_NONE, grp_model());
-    /* the head reads the first VR rows of the padded table */
-    RAD_ARCH_TRY(map_rows(b, nm.f("output.weight"), { { nm.ckpt("%s.unembed.weight", "model"), 0, m.VR } }));
-    m.w_head = decl_w(b, nm.f("output.weight"), RAD_BF16, {m.VR, m.H}, RAD_ACCESS_VOCAB,
+    /* the head covers the padded table: the engine samples over the vocabulary size (n_vocab), so the
+     * padded rows are scored too. The unpadded count bounds what the checkpoint may claim. */
+    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("%s.unembed.weight", "model")));
+    m.w_head = decl_w(b, nm.f("output.weight"), RAD_BF16, {g.n_vocab, m.H}, RAD_ACCESS_VOCAB,
                       RAD_SHARD_NONE, grp_model());
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", "model")));
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {m.H}, RAD_ACCESS_PER_TOKEN,
@@ -508,11 +509,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                          RAD_INT("n", m.H), RAD_STR("dtype", "bf16")),
                               RAD_NOWEIGHTS), {m.b_yn}, {m.b_hout});
         m.op_head = rw(b, RAD_OP(b, "logits_gemm", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                                         RAD_INT("n_vocab", m.VR), RAD_INT("n_embd", m.H),
+                                                         RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", m.H),
                                                          RAD_STR("dtype", "bf16")),
                               RAD_WEIGHTS(m.w_head)), {m.b_hout}, {m.b_logits});
         m.op_softcap = rw(b, RAD_OP(b, "logit_softcap", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                                              RAD_INT("n", m.VR), RAD_F64("cap", m.fcap),
+                                                              RAD_INT("n", g.n_vocab), RAD_F64("cap", m.fcap),
                                                               RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
                          {m.b_logits}, {m.b_logits});
 
