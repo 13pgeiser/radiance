@@ -205,6 +205,10 @@ set(R4D_UNITS
   # Inkling 2's attention (attn_paged_rel): the relative-position bias and the row sinks at head_dim
   # 128, any gqa, a plain kernel for every band.
   "r4d_attn_rel|"
+  # Block attention residuals (Inkling 2): a softmax over depth, one workgroup a row.
+  "r4d_attn_res|"
+  # SiTU, Inkling 2's expert activation over a fused gate_up.
+  "r4d_situ|"
   # Gemma 4's sandwich-norm joins (norm_add_norm, norm_add_norm_route, join_add_scale) and
   # expert_scale, each one kernel for a chain of small ones.
   "r4d_norm_join_bf16|"

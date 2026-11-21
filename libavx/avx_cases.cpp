@@ -267,7 +267,11 @@ std::vector<Case> build_cases() {
                                     HS("dtype", "bf16") });
         add("dequant",            { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16") });
-        add("gated_had_quant_i8", { HI("M", 5), HI("n", 256), HI("group", group),
+        /* The unrotated sibling, grouped at 128 and at a width of two groups, plain and SiTU. */
+    add("gated_quant_i8", { HI("M", 3), HI("n", 256), HI("group", 128), HS("dtype", "f32") });
+    add("gated_quant_i8", { HI("M", 4), HI("n", 192), HI("group", 64), HS("dtype", "f32"),
+                            HS("act", "situ"), HF("gate_cap", 4.0), HF("up_cap", 25.0) });
+    add("gated_had_quant_i8", { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16"), HS("act", "silu"), HI("mode", 0) });
         add("rmsnorm_had_quant_i8", { HI("M", 5), HI("n", 256), HF("eps", 1e-6),
                                       HI("group", group), HS("dtype", "bf16"), HF("wadd", 0) });
@@ -709,6 +713,33 @@ std::vector<Case> build_cases() {
         add("grid_embed_cpe", { HI("M", 40), HI("n", 72), HI("side", 4), HS("dtype", dt) });
         add("grid_embed_cpe", { HI("M", 24), HI("n", 72), HI("side", 8), HI("n_prefix", 3),
                                 HS("dtype", dt) });
+    }
+
+    /* SiTU at the model's caps, uncapped on one side, and at a width past the vector body. */
+    for (const char* dt : { "f32", "bf16" }) {
+        add("situ_mul", { HI("M", 6), HI("n", 645), HS("dtype", dt), HF("gate_cap", 4.0),
+                          HF("up_cap", 25.0) });
+        add("situ_mul", { HI("M", 5), HI("n", 96), HS("dtype", dt), HF("gate_cap", 0.0),
+                          HF("up_cap", 25.0) });
+        add("situ_mul", { HI("M", 3), HI("n", 33), HS("dtype", dt), HF("gate_cap", 4.0),
+                          HF("up_cap", 0.0) });
+    }
+
+    /* The rotated gated op with act "situ" at the caps; libavx's SiTU runs scalar, so the rotation
+     * and the quantiser see the same values the reference does. */
+    add("gated_had_quant_i8", { HI("M", 3), HI("n", 64), HI("group", 32), HS("dtype", "f32"),
+                                HS("act", "situ"), HF("gate_cap", 4.0), HF("up_cap", 25.0) });
+
+    /* Block attention residuals at the model's depths (0 to 8 states) and query counts. */
+    for (const char* dt : { "f32", "bf16" }) {
+        for (long long ns : { 0, 1, 8 }) {
+            add("attn_res_mix", { HI("M", 37), HI("n", 96), HI("n_state", ns), HI("n_query", 3),
+                                  HS("dtype", dt), HF("eps", 1e-6) });
+        }
+        add("attn_res_mix", { HI("M", 5), HI("n", 64), HI("n_state", 2), HI("n_query", 1),
+                              HS("dtype", dt), HF("eps", 1e-6) });
+        add("attn_res_mix", { HI("M", 9), HI("n", 48), HI("n_state", 3), HI("n_query", 4),
+                              HS("dtype", dt), HF("eps", 1e-6) });
     }
 
     /* LiLiCorr's lattice ops, at its geometry (7 positions of 8 candidates, 8 heads) narrowed in

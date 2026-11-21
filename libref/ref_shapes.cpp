@@ -540,6 +540,24 @@ int ref_grid_embed_cpe_shape(const RadParam* p, int n_p, int operand, RadOpdDesc
     return o.finish("grid_embed_cpe", operand, out);
 }
 
+/* attn_res_mix: the planes of `states` are the first n_state of a [max_blocks, max_tok, n] buffer,
+ * drawn dense here; a hand case builds the pitched form. */
+int ref_attn_res_mix_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t nS = gi(p, n_p, "n_state", 0), nQ = gi(p, n_p, "n_query", 0);
+    if (M <= 0 || n <= 0 || nS < 0 || nQ <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    if (nS > 0) o.t(D, { nS, M, n });              /* states */
+    else        o.skip();
+    o.t(D, { M, n });                              /* cur */
+    o.t(D, { M, n });                              /* addend */
+    o.t((uint32_t)RAD_F32, { nQ, n });             /* query */
+    o.t((uint32_t)RAD_F32, { nQ, n });             /* w */
+    o.t(D, { nQ, M, n });                          /* y */
+    return o.finish("attn_res_mix", operand, out);
+}
+
 /* LiLiCorr's ops. lili_cand declines: its stats rows (sample_logprobs' sorted pairs and positive
  * sums) are no draw; avx_check_hand.cpp builds them. The others draw freely. */
 int ref_lili_cand_shape(const RadParam*, int, int, RadOpdDesc*) { return RAD_E_UNSUPPORTED; }
@@ -988,6 +1006,15 @@ int ref_silu_mul_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     return o.finish("silu_mul", operand, out);
 }
 
+int ref_situ_mul_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    Opd o;
+    o.t(D, { M, 2 * n });      /* gate_up -- the gate is the FIRST half */
+    o.t(D, { M, n });          /* y */
+    return o.finish("situ_mul", operand, out);
+}
+
 int ref_gelu_mul_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
@@ -1340,6 +1367,18 @@ int ref_gated_had_quant_i8_shape(const RadParam* p, int n_p, int operand, RadOpd
     o.t((uint32_t)RAD_I8, { M, n });        /* q */
     o.t((uint32_t)RAD_F32, { M, 1 });       /* scale -- one per row */
     return o.finish("gated_had_quant_i8", operand, out);
+}
+
+int ref_gated_quant_i8_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = scale_groups(n, gi(p, n_p, "group", 128));
+    Opd o;
+    o.t(D, { M, 2 * n });                   /* a -- the packed gate_up, gate first */
+    o.skip();                               /* b */
+    o.t((uint32_t)RAD_I8, { M, n });        /* q */
+    o.t((uint32_t)RAD_F32, { M, ng });      /* scale -- one per `group` of each row */
+    return o.finish("gated_quant_i8", operand, out);
 }
 
 int ref_dequant_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

@@ -189,6 +189,14 @@ static const RadParamSpec pGridEmbedCpe[] = { P_INT("M"), P_INT("n"), P_INT("sid
 static const RadOperandSpec oGridEmbedCpe[] = { INOUT("x"), WGT("table"), OPD("coord"),
                                                 WGT_O("prefix") };
 
+/* SiTU's gated product over a fused gate_up (ref_elementwise.cpp). A cap of 0 is no softcap. */
+static const RadParamSpec pSituMul[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("gate_cap"),
+                                         P_F64O("up_cap") };
+/* Block attention residuals (ref_attn_res.cpp). states may be absent at n_state 0. */
+static const RadParamSpec pAttnResMix[] = { P_INT("M"), P_INT("n"), P_INT("n_state"),
+                                            P_INT("n_query"), P_STR("dtype"), P_F64("eps") };
+static const RadOperandSpec oAttnResMix[] = { OPD_O("states"), OPD("cur"), OPD_O("addend"),
+                                              WGT("query"), WGT_O("w"), OUT("y") };
 /* LiLiCorr's correlator (ref_lili.cpp). */
 static const RadParamSpec pLiliCand[] = { P_INT("M"), P_INT("k"), P_INT("world"), P_INT("steps"),
                                           P_INT("n"), P_STR("dtype"), P_F64O("eps"),
@@ -369,6 +377,14 @@ static const RadOperandSpec oRmsHadQuant[] = { OPD("x"), INOUT_O("residual"), WG
 static const RadParamSpec pGatedQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
                                             P_STRO("act"), P_INTO("mode") };
 static const RadOperandSpec oGatedQuant[] = { OPD("a"), OPD_O("b"), OUT("q"), OUT("scale") };
+/* The SiTU caps are optional: absent or 0 is no softcap on that side. */
+static const RadParamSpec pGatedQuantCap[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                               P_STRO("act"), P_INTO("mode"), P_F64O("gate_cap"),
+                                               P_F64O("up_cap") };
+/* gated_quant_i8's table: the same parameters with `group` optional (default 128). */
+static const RadParamSpec pGatedQuantI8[] = { P_INT("M"), P_INT("n"), P_INTO("group"), P_STR("dtype"),
+                                              P_STRO("act"), P_INTO("mode"), P_F64O("gate_cap"),
+                                              P_F64O("up_cap") };
 
 /* `h` is INOUT: the caller zeroes it once and each launch over the calibration corpus adds its
  * block. `a`/`a_scale` are gemm_nt_q's first two operands, the activation this op characterises;
@@ -1289,6 +1305,16 @@ static const RadOpSchema kSchemas[] = {
   "top-left part: RADIO's cropped position embedding (CPE). Per axis two taps at (i + 0.5) * side / "
   "d - 0.5, clamped at 0 and into the table, blended along the row first; f32, rounded once before "
   "the add. A row whose coordinate row is negative is the k-th of `n_prefix` learned rows ahead of its segment (RADIO's class and register tokens), k its column: it gets `prefix[k]` instead, rounded the same way." },
+{ "situ_mul", ARR(pSituMul), ARR(oGateUp),
+  "SiTU, Inkling 2's expert activation, over a fused gate_up with the gate in the first half: "
+  "y = gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / ucap), the sigmoid on the raw gate. "
+  "A cap of 0 leaves that side uncapped." },
+{ "attn_res_mix", ARR(pAttnResMix), ARR(oAttnResMix),
+  "Block attention residuals: a softmax over depth. Row t's values are the n_state planes "
+  "states[i][t] and cur[t] (+ addend[t]), each rms-normalised without a gain; query q scores each "
+  "as (v . query[q]) / sqrt(n), the softmax over the depth weights them, and y[q][t] is that mix, "
+  "rms-normalised and gained by w[q] when w is passed. y is [n_query, M, n]; f32 throughout, "
+  "rounded once." },
 { "lili_cand", ARR(pLiliCand), ARR(oLiliCand),
   "LiLiCorr's candidates. `stats` [M, world * (2 + 2k)] f32 is each rank's sample_logprobs row, "
   "row-interleaved; the ranks merge to the log-normaliser and the k largest pairs by value, ties to "
@@ -1566,11 +1592,16 @@ static const RadOpSchema kSchemas[] = {
   "int8. The fused form a w4a8 layer asks for before falling back to the unfused ops. `residual` "
   "is INOUT and receives x + residual; `out_bf16` is the post-norm tensor for a layer that has a "
   "bf16 consumer of it as well." },
-{ "gated_had_quant_i8", ARR(pGatedQuant), ARR(oGatedQuant),
+{ "gated_had_quant_i8", ARR(pGatedQuantCap), ARR(oGatedQuant),
   "act(a) * b, then the rotation and the int8 quantiser. `b` ABSENT MEANS THE PACKED FORM: `a` is "
   "[M, 2n] and b is its second half, which is what the MLP actually produces. `act` is \"silu\" "
-  "(down_proj's input) or \"sigmoid\" (a gated-attention o_proj's), and `mode` is libr4d's integer "
-  "spelling of the same choice -- 0 silu, 1 sigmoid. `act` wins where both are given." },
+  "(down_proj's input), \"sigmoid\" (a gated-attention o_proj's), or \"situ\" (Inkling 2's expert "
+  "activation, with gate_cap/up_cap; 0 is no cap). `mode` is libr4d's integer spelling of the "
+  "first two -- 0 silu, 1 sigmoid. `act` wins where both are given." },
+{ "gated_quant_i8", ARR(pGatedQuantI8), ARR(oGatedQuant),
+  "gated_had_quant_i8 without the rotation: the same act(a) * b (SiTU included), quantised per "
+  "`group` (default 128) against one f32 scale each, as quant_act_i8g writes them. The NVFP4 "
+  "experts' down projection reads this form." },
 { "dequant", ARR(pDequant), ARR(oDequant),
   "y = q * scale, the inverse of quant_act_i8g. It does NOT undo a rotation." },
 
@@ -2439,6 +2470,11 @@ SIMPLE("ref_grid_embed_aa", "grid_embed_aa", "elem",
 SIMPLE("ref_grid_embed_cpe", "grid_embed_cpe", "elem",
        "half-pixel bilinear resample of a position grid onto a square, cropped, added in", DT_FLOAT,
        ref_grid_embed_cpe),
+SIMPLE("ref_situ_mul", "situ_mul", "elem", "SiTU gated product over a fused gate_up", DT_FLOAT,
+       ref_situ_mul),
+SIMPLE("ref_attn_res_mix", "attn_res_mix", "norm",
+       "block attention residuals: a depth softmax over rms-normed states", DT_ANY,
+       ref_attn_res_mix),
 SIMPLE("ref_lili_cand", "lili_cand", "draft", "LiLiCorr candidates and their features",
        DT_FLOAT, ref_lili_cand),
 SIMPLE("ref_lili_attn", "lili_attn", "draft", "LiLiCorr lattice attention with slot biases",
@@ -2592,6 +2628,9 @@ SIMPLE("ref_rmsnorm_had_quant_i8", "rmsnorm_had_quant_i8", "quant",
 SIMPLE("ref_gated_had_quant_i8", "gated_had_quant_i8", "quant",
        "gated product, rotation and int8 in one pass", "float in, i8 out, f32 scale",
        ref_gated_had_quant_i8),
+SIMPLE("ref_gated_quant_i8", "gated_quant_i8", "quant",
+       "gated product and grouped int8 in one pass", "float in, i8 out, f32 scale per group",
+       ref_gated_quant_i8),
 SIMPLE("ref_dequant", "dequant", "quant", "group-scaled dequantisation", DT_ANY, ref_dequant),
 SIMPLE("ref_dequant_w4", "dequant_w4", "quant", "packed int4 weight to row-major bf16", DT_ANY, ref_dequant_w4),
 

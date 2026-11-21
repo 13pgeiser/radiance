@@ -220,10 +220,13 @@ int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
     if (!ga->data || !q->data || !s->data) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     const int64_t g = p_int(a, "group", 0);
-    static const char* kActs[] = { "silu", "sigmoid" };
-    const int act = p_enum(a, "act", kActs, 2, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
-    if (act != 0 && act != 1) return RAD_E_INVAL;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
     const int64_t rows = numel(q) / n;
     if (rows <= 0 || numel(s) < rows) return RAD_E_SHAPE;
@@ -238,9 +241,56 @@ int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
         auto gated = [&](int64_t i) {
             const float gate = ldt(ga, gb + i * gs);
             const float x    = up ? ldt(up, ub + i * us) : ldt(ga, gb + (n + i) * gs);
+            if (act == 2) return act_situ_gate(gate, gcap) * act_situ_up(x, ucap);
             return (act == 1 ? act_sigmoid(gate) : act_silu(gate)) * x;
         };
         stt(s, r * laststride(s), had_i8_row(gated, n, g, q, rowoff(q, r, n), laststride(q)));
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gated_quant_i8 */
+/* gated_had_quant_i8 without the rotation: the same gated product (the same `act`, SiTU included),
+ * quantised per `group` contiguous elements, default 128, against one f32 scale each as
+ * quant_act_i8g writes them. The NVFP4 experts' down projection reads this form. */
+int ref_gated_quant_i8(const RadArgs* a, RadStream) {
+    if (a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *ga = &a->t[0], *q = &a->t[2], *s = &a->t[3];
+    const RadTensor* up = t_in(a, 1);
+    if (!ga->data || !q->data || !s->data) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0);
+    int64_t g = p_int(a, "group", 128);
+    static const char* kActs[] = { "silu", "sigmoid", "situ" };
+    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
+    if (g <= 0 || g > n) g = n;
+    const int64_t ngrp = (n + g - 1) / g;
+    const int64_t rows = numel(q) / n;
+    if (rows <= 0 || numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    if (numel(ga) < rows * (up ? n : 2 * n)) return RAD_E_SHAPE;
+    if (up && numel(up) < rows * n) return RAD_E_SHAPE;
+
+    REF_PAR_FOR(rows * n * 8)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t gb = rowoff(ga, r, up ? n : 2 * n), gs = laststride(ga);
+        const int64_t ub = up ? rowoff(up, r, n) : 0, us = up ? laststride(up) : 0;
+        auto gated = [&](int64_t i) {
+            const float gate = ldt(ga, gb + i * gs);
+            const float x    = up ? ldt(up, ub + i * us) : ldt(ga, gb + (n + i) * gs);
+            if (act == 2) return act_situ_gate(gate, gcap) * act_situ_up(x, ucap);
+            return (act == 1 ? act_sigmoid(gate) : act_silu(gate)) * x;
+        };
+        const int64_t qb = rowoff(q, r, n), qs = laststride(q);
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
+            const float sc = q8_group([&](int64_t i) { return gated(k0 + i); }, k1 - k0, 127.0f, q,
+                                      qb + k0 * qs, qs);
+            stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
+        }
     }
     return RAD_OK;
 }

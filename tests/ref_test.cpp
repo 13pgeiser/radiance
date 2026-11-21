@@ -1284,7 +1284,7 @@ TEST(op_vocabulary) {
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
         "rmsnorm_had_quant_i8",
-        "gated_had_quant_i8",
+        "gated_had_quant_i8", "gated_quant_i8",
         "dequant", "dequant_w4",
         "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
@@ -1363,6 +1363,8 @@ TEST(op_vocabulary) {
         "position_scale", "embed_attn", "ministral_rope", "pixtral_rope", "pixtral_merge",
         /* LiLiCorr's candidate correlator (Nemotron-3.5-Bolt's drafter). */
         "lili_cand", "lili_attn", "lili_factor", "lili_walk",
+        /* Block attention residuals and SiTU (Inkling 2). */
+        "attn_res_mix", "situ_mul",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -1718,6 +1720,107 @@ TEST(op_silu_mul_and_unary) {
     A c; c.t(x).t(s).i("M", 1).i("n", 2).s("dtype", "f32");
     CHECK_OK(run("silu", c));
     CHECK_NEAR(s.at(1), 0.73105858f, 1e-6);
+}
+
+/* Block attention residuals against a double-precision reference of the same contract (OPS.md),
+ * over state planes pitched in a [max_blocks, max_tok, n] buffer: only the first n_state planes
+ * and the first M rows of each are read. */
+static std::vector<double> attn_res_expect(const std::vector<float>& st, int64_t MT, int64_t nS,
+                                           const std::vector<float>& cur,
+                                           const std::vector<float>* add,
+                                           const std::vector<float>& q,
+                                           const std::vector<float>* w, int64_t M, int64_t n,
+                                           int64_t nQ, double eps) {
+    std::vector<double> y((size_t)(nQ * M * n));
+    for (int64_t t = 0; t < M; ++t) {
+        std::vector<std::vector<double>> v;
+        for (int64_t i = 0; i <= nS; ++i) {
+            std::vector<double> x((size_t)n);
+            for (int64_t c = 0; c < n; ++c) {
+                if (i < nS) x[(size_t)c] = st[(size_t)(i * MT * n + t * n + c)];
+                else x[(size_t)c] = (double)cur[(size_t)(t * n + c)] +
+                                    (add ? (double)(*add)[(size_t)(t * n + c)] : 0.0);
+            }
+            double ms = 0;
+            for (double e : x) ms += e * e;
+            const double r = 1.0 / std::sqrt(ms / n + eps);
+            for (double& e : x) e *= r;
+            v.push_back(x);
+        }
+        for (int64_t qq = 0; qq < nQ; ++qq) {
+            std::vector<double> sc;
+            double mx = -1e300;
+            for (auto& x : v) {
+                double d = 0;
+                for (int64_t c = 0; c < n; ++c) d += x[(size_t)c] * q[(size_t)(qq * n + c)];
+                sc.push_back(d / std::sqrt((double)n));
+                mx = std::max(mx, sc.back());
+            }
+            double den = 0;
+            for (double& s : sc) { s = std::exp(s - mx); den += s; }
+            std::vector<double> m((size_t)n, 0.0);
+            for (size_t i = 0; i < v.size(); ++i)
+                for (int64_t c = 0; c < n; ++c) m[(size_t)c] += sc[i] / den * v[i][(size_t)c];
+            if (w) {
+                double ms = 0;
+                for (double e : m) ms += e * e;
+                const double r = 1.0 / std::sqrt(ms / n + eps);
+                for (int64_t c = 0; c < n; ++c)
+                    m[(size_t)c] = m[(size_t)c] * r * (*w)[(size_t)(qq * n + c)];
+            }
+            for (int64_t c = 0; c < n; ++c) y[(size_t)((qq * M + t) * n + c)] = m[(size_t)c];
+        }
+    }
+    return y;
+}
+
+TEST(op_attn_res_mix) {
+    const int64_t M = 3, n = 6, nS = 2, nQ = 3, MB = 4, MT = 5;
+    const double eps = 1e-6;
+    std::vector<float> st((size_t)(MB * MT * n)), cur((size_t)(M * n)), add((size_t)(M * n));
+    std::vector<float> q((size_t)(nQ * n)), w((size_t)(nQ * n));
+    for (size_t i = 0; i < st.size(); ++i) st[i] = std::sin(0.37f * (float)i) * (1.0f + (float)(i % 4));
+    for (size_t i = 0; i < cur.size(); ++i) { cur[i] = std::cos(0.91f * (float)i); add[i] = 0.1f * (float)i - 0.4f; }
+    for (size_t i = 0; i < q.size(); ++i) { q[i] = std::sin(1.3f * (float)i + 0.2f); w[i] = 1.0f + 0.05f * (float)i; }
+
+    T S(RAD_F32, { MB, MT, n }); S.f(st);
+    T C(RAD_F32, { M, n }); C.f(cur);
+    T AD(RAD_F32, { M, n }); AD.f(add);
+    T Q(RAD_F32, { nQ, n }); Q.f(q);
+    T W(RAD_F32, { nQ, n }); W.f(w);
+    T Y(RAD_F32, { nQ, M, n });
+
+    A a; a.t(S).t(C).t(AD).t(Q).t(W).t(Y).i("M", M).i("n", n).i("n_state", nS).i("n_query", nQ)
+          .s("dtype", "f32").d("eps", eps);
+    CHECK_OK(run("attn_res_mix", a));
+    auto want = attn_res_expect(st, MT, nS, cur, &add, q, &w, M, n, nQ, eps);
+    for (size_t i = 0; i < want.size(); ++i) CHECK_NEAR(Y.at((int64_t)i), want[i], 2e-5);
+
+    /* Without addend or w, and with no state planes: the depth is cur alone, so the mix is the
+     * rms-normed cur. */
+    T Y2(RAD_F32, { nQ, M, n }), Y0(RAD_F32, { nQ, M, n });
+    A b; b.t(S).t(C).tnull().t(Q).tnull().t(Y2).i("M", M).i("n", n).i("n_state", nS)
+          .i("n_query", nQ).s("dtype", "f32").d("eps", eps);
+    CHECK_OK(run("attn_res_mix", b));
+    auto want2 = attn_res_expect(st, MT, nS, cur, nullptr, q, nullptr, M, n, nQ, eps);
+    for (size_t i = 0; i < want2.size(); ++i) CHECK_NEAR(Y2.at((int64_t)i), want2[i], 2e-5);
+    A c; c.tnull().t(C).tnull().t(Q).tnull().t(Y0).i("M", M).i("n", n).i("n_state", 0)
+          .i("n_query", nQ).s("dtype", "f32").d("eps", eps);
+    CHECK_OK(run("attn_res_mix", c));
+    for (int64_t t = 0; t < M; ++t) {
+        double ms = 0;
+        for (int64_t k = 0; k < n; ++k) ms += (double)cur[(size_t)(t * n + k)] * cur[(size_t)(t * n + k)];
+        const double r = 1.0 / std::sqrt(ms / n + eps);
+        for (int64_t k = 0; k < n; ++k)
+            CHECK_NEAR(Y0.at((int64_t)(t * n + k)), cur[(size_t)(t * n + k)] * r, 2e-5);
+    }
+    /* A query row count of 0 and a state count beyond the buffer are refused. */
+    A z; z.t(S).t(C).tnull().t(Q).tnull().t(Y).i("M", M).i("n", n).i("n_state", nS).i("n_query", 0)
+          .s("dtype", "f32").d("eps", eps);
+    CHECK_EQ(run("attn_res_mix", z), RAD_E_SHAPE);
+    A z2; z2.t(S).t(C).tnull().t(Q).tnull().t(Y).i("M", M).i("n", n).i("n_state", MB + 1)
+           .i("n_query", nQ).s("dtype", "f32").d("eps", eps);
+    CHECK_EQ(run("attn_res_mix", z2), RAD_E_SHAPE);
 }
 
 /* Gemma's gated FFN, on paper: silu_mul's fused layout (gate the first half, up the second) but the
@@ -3069,6 +3172,32 @@ TEST(op_gated_had_quant_i8) {
     CHECK_EQ(q2.iat(0), 127LL);
     CHECK_EQ(q2.iat(1), (long long)std::nearbyintf(-1.0f * 127.0f / 6.0f));
     CHECK_NEAR(s2.at(0), 6.0f / 127.0f / 1.41421356f, 1e-9);
+}
+
+TEST(op_gated_had_quant_i8_situ) {
+    /* One element, so the rotation is the identity: the code is the sign and the scale is |v|/127,
+     * with v = gcap tanh(g/gcap) sigmoid(g) ucap tanh(u/ucap) at gate 1, up 2, caps 4 and 25. */
+    T gu(RAD_F32, {1, 2}); gu.f({1.0f, 2.0f});
+    T q(RAD_I8, {1, 1}), s(RAD_F32, {1});
+    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 1).i("group", 1).s("act", "situ")
+          .d("gate_cap", 4.0).d("up_cap", 25.0);
+    CHECK_OK(run("gated_had_quant_i8", a));
+    const double sig = 1.0 / (1.0 + std::exp(-1.0));
+    const double v = 4.0 * std::tanh(1.0 / 4.0) * sig * 25.0 * std::tanh(2.0 / 25.0);
+    CHECK_EQ(q.iat(0), 127LL);
+    CHECK_NEAR(s.at(0), v / 127.0, 1e-6);
+}
+
+TEST(op_gated_quant_i8) {
+    /* The unrotated form on the packed [1, 4] gate_up: sigmoid(0)*[5,7] = [2.5, 3.5], one group of
+     * 2, so one scale 3.5/127 and codes round(2.5*127/3.5) and 127. */
+    T gu(RAD_F32, {1, 4}); gu.f({0, 0, 5, 7});
+    T q(RAD_I8, {1, 2}), s(RAD_F32, {1, 1});
+    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 2).i("group", 2).s("act", "sigmoid");
+    CHECK_OK(run("gated_quant_i8", a));
+    CHECK_EQ(q.iat(0), (long long)std::nearbyintf(2.5f * 127.0f / 3.5f));
+    CHECK_EQ(q.iat(1), 127LL);
+    CHECK_NEAR(s.at(0), 3.5f / 127.0f, 1e-9);
 }
 
 TEST(op_dequant) {
@@ -10809,6 +10938,10 @@ std::vector<Geo> geometries() {
         G("lili_attn", "M", 8, a.i("M", R).i("steps", 2).i("k", 2).i("n_head", 2).i("head_dim", 4)
                                 .s("dtype", "f32")),
         G("lili_factor", "M", 8, a.i("M", R).i("L", 4).i("n", 8).s("dtype", "f32")),
+        G("situ_mul", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32").d("gate_cap", 4.0)
+                               .d("up_cap", 25.0)),
+        G("attn_res_mix", "M", 3, a.i("M", R).i("n", 8).i("n_state", 2).i("n_query", 2)
+                                   .s("dtype", "f32").d("eps", 1e-6)),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")
                                 .d("eps", 1e-4).d("scale", 8.0)),
         G("layernorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
@@ -10861,6 +10994,7 @@ std::vector<Geo> geometries() {
         G("rmsnorm_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).d("eps", 1e-6).i("group", 16)
                                           .s("dtype", "f32")),
         G("gated_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("gated_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("gram_accum", "M", 3, a.i("M", R).i("n", 16).i("group", 8).s("dtype", "fp8a8")),
         G("dequant", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("dequant_w4", "N", 16, a.i("N", R).i("K", 64).i("group", 64).i("twos", 1)

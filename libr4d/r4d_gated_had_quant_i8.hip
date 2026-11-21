@@ -129,7 +129,10 @@ extern "C" int r4d_rad_gated_had_quant_i8(const RadArgs* args, RadStream stream)
 
   // `act` names the activation ("silu" or "sigmoid"); `mode` is this kernel's integer for it.
   const int mode = r4d_act_code(args, "act", "mode", 0);
-  if (mode != 0 && mode != 1) return R4D_NO(RAD_E_INVAL);
+  if (mode != 0 && mode != 1) return R4D_NO(RAD_E_INVAL);  /* act "situ" lands here: SiTU is not on the device yet */
+  /* The caps are SiTU's; with silu or sigmoid they would be silently ignored, so refuse them. */
+  if (r4d_getf(args, "gate_cap", 0.0) != 0.0 || r4d_getf(args, "up_cap", 0.0) != 0.0)
+    return R4D_NO(RAD_E_UNSUPPORTED);
   if (r4d_numel(q) != M * K) return R4D_NO(RAD_E_SHAPE);
 
   const int thr = r4d_act_threads((int)M, (int)K);

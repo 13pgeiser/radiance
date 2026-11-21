@@ -5002,6 +5002,126 @@ void audio_cases(std::vector<Hand>& hs) {
     }
 }
 
+/* attn_res_mix's contract in double over the inputs as the buffers hold them (rounded to their
+ * dtype), so the oracle and both libraries start from the same values. */
+std::vector<float> attn_res_oracle(const std::vector<float>& st, int64_t MT, int64_t nS,
+                                   const std::vector<float>& cur, const std::vector<float>* add,
+                                   const std::vector<float>& q, const std::vector<float>* w,
+                                   int64_t M, int64_t n, int64_t nQ, double eps) {
+    std::vector<float> y((size_t)(nQ * M * n));
+    for (int64_t t = 0; t < M; ++t) {
+        std::vector<std::vector<double>> v;
+        for (int64_t i = 0; i <= nS; ++i) {
+            std::vector<double> x((size_t)n);
+            for (int64_t c = 0; c < n; ++c)
+                x[(size_t)c] = i < nS ? st[(size_t)(i * MT * n + t * n + c)]
+                                      : (double)cur[(size_t)(t * n + c)] +
+                                            (add ? (double)(*add)[(size_t)(t * n + c)] : 0.0);
+            double ms = 0;
+            for (double e : x) ms += e * e;
+            const double r = 1.0 / std::sqrt(ms / n + eps);
+            for (double& e : x) e *= r;
+            v.push_back(x);
+        }
+        for (int64_t qq = 0; qq < nQ; ++qq) {
+            std::vector<double> sc;
+            double mx = -1e300;
+            for (auto& x : v) {
+                double d = 0;
+                for (int64_t c = 0; c < n; ++c) d += x[(size_t)c] * q[(size_t)(qq * n + c)];
+                sc.push_back(d / std::sqrt((double)n));
+                mx = std::max(mx, sc.back());
+            }
+            double den = 0;
+            for (double& s : sc) { s = std::exp(s - mx); den += s; }
+            std::vector<double> m((size_t)n, 0.0);
+            for (size_t i = 0; i < v.size(); ++i)
+                for (int64_t c = 0; c < n; ++c) m[(size_t)c] += sc[i] / den * v[i][(size_t)c];
+            if (w) {
+                double ms = 0;
+                for (double e : m) ms += e * e;
+                const double r = 1.0 / std::sqrt(ms / n + eps);
+                for (int64_t c = 0; c < n; ++c)
+                    m[(size_t)c] = m[(size_t)c] * r * (*w)[(size_t)(qq * n + c)];
+            }
+            for (int64_t c = 0; c < n; ++c)
+                y[(size_t)((qq * M + t) * n + c)] = (float)m[(size_t)c];
+        }
+    }
+    return y;
+}
+
+/* attn_res_mix over pitched state planes (a [max_blocks, max_tok, n] buffer of which the first
+ * n_state planes and M rows are read), with and without the addend, the gain, and at depth 0. The
+ * oracle is the double-precision contract above; both libraries are held to it. */
+void attnres_cases(std::vector<Hand>& hs) {
+    struct Geo { int64_t M, n, nS, nQ, MB, MT; const char* dt; };
+    const Geo geos[] = {
+        { 3, 8, 2, 2, 4, 5, "f32" },
+        { 3, 8, 2, 2, 4, 5, "bf16" },
+        { 5, 16, 1, 1, 2, 9, "bf16" },
+        { 4, 8, 8, 3, 9, 6, "bf16" },
+        { 2, 8, 0, 4, 1, 2, "f32" },
+    };
+    for (const Geo& g : geos) {
+        const bool bf = std::string(g.dt) == "bf16";
+        const uint32_t dt = bf ? RAD_BF16 : RAD_F32;
+        const double tol = bf ? 8e-3 : 2e-5;
+        const double eps = 1e-6;
+        /* Values as the buffers hold them. */
+        auto fit = [&](std::vector<float> v) {
+            if (bf) for (float& e : v) e = rad_bf16_to_f32(rad_f32_to_bf16(e));
+            return v;
+        };
+        std::vector<float> st((size_t)(g.MB * g.MT * g.n)), cur((size_t)(g.M * g.n)),
+                           add((size_t)(g.M * g.n)), q((size_t)(g.nQ * g.n)), w((size_t)(g.nQ * g.n));
+        for (size_t i = 0; i < st.size(); ++i) st[i] = std::sin(0.37f * (float)i) * (1.0f + (float)(i % 4));
+        for (size_t i = 0; i < cur.size(); ++i) { cur[i] = std::cos(0.91f * (float)i); add[i] = 0.1f * (float)i - 0.4f; }
+        for (size_t i = 0; i < q.size(); ++i) { q[i] = std::sin(1.3f * (float)i + 0.2f); w[i] = 1.0f + 0.05f * (float)i; }
+        st = fit(st); cur = fit(cur); add = fit(add);
+        /* The query and gain are f32 whatever the activations are. */
+        for (int with : { 0, 1 }) {
+            const std::vector<float>* ad = with ? &add : nullptr;
+            const std::vector<float>* wp = with ? &w : nullptr;
+            const std::string nm = std::string("pitched states, n_state ") + std::to_string(g.nS) +
+                                   (with ? ", addend and gain" : ", no addend or gain") + ", " + g.dt;
+            Hand h(nm.c_str(), "attn_res_mix", tol);
+            if (g.nS > 0)
+                h.view(dt, { g.MB, g.MT, g.n }, { g.MT * g.n, g.n, 1 }, g.MB * g.MT * g.n,
+                       [&st](int64_t i) { return st[(size_t)i]; });
+            else
+                h.none();
+            h.dense(dt, { g.M, g.n }, [&cur](int64_t i) { return cur[(size_t)i]; });
+            if (with) h.dense(dt, { g.M, g.n }, [&add](int64_t i) { return add[(size_t)i]; });
+            else      h.none();
+            h.dense(RAD_F32, { g.nQ, g.n }, [&q](int64_t i) { return q[(size_t)i]; });
+            if (with) h.dense(RAD_F32, { g.nQ, g.n }, [&w](int64_t i) { return w[(size_t)i]; });
+            else      h.none();
+            h.dense(dt, { g.nQ, g.M, g.n }, [](int64_t) { return 0.0f; }, true)
+             .pi("M", g.M).pi("n", g.n).pi("n_state", g.nS).pi("n_query", g.nQ)
+             .ps("dtype", g.dt).pf("eps", eps);
+            /* The query and gain are f32, unrounded, as the oracle reads them. */
+            h.oracle_opd = 5;
+            h.oracle = attn_res_oracle(st, g.MT, g.nS, cur, ad, q, wp, g.M, g.n, g.nQ, eps);
+            h.oracle_tol = bf ? 6e-3 : 1e-5;
+            hs.push_back(std::move(h));
+        }
+    }
+
+    /* SiTU with gates and ups far past both caps (sigma 60 against caps of 4 and 25), and at the
+     * caps themselves: the softcaps saturate, the sigmoid does not, and both libraries must agree
+     * on where the saturation starts. */
+    for (const char* dt : { "f32", "bf16" }) {
+        const uint32_t d = std::string(dt) == "bf16" ? RAD_BF16 : RAD_F32;
+        Hand h(std::string(dt) == "bf16" ? "situ far past both caps, bf16" : "situ far past both caps, f32",
+               "situ_mul", 6e-3);
+        h.dense(d, { 4, 2 * 64 }, hfill(401, 60.0f))
+         .dense(d, { 4, 64 }, [](int64_t) { return 0.0f; }, true)
+         .pi("M", 4).pi("n", 64).ps("dtype", dt).pf("gate_cap", 4.0).pf("up_cap", 25.0);
+        hs.push_back(std::move(h));
+    }
+}
+
 }  // namespace
 
 bool hand_cases(const Check& ck) {
@@ -5019,6 +5139,7 @@ bool hand_cases(const Check& ck) {
     kvstream_cases(hs);
     encoder_cases(hs);
     audio_cases(hs);
+    attnres_cases(hs);
     Broken broken;
     planes_cases(ck, hs, broken);
 

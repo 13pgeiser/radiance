@@ -658,6 +658,32 @@ int ref_silu_mul(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ situ_mul */
+/* y[.., i] = situ(gate_up[.., i], gate_up[.., n + i]) with the gate first, as silu_mul. The two
+ * caps are read as f64 and used in f32; a cap of 0 is no softcap on that side. */
+int ref_situ_mul(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *gu = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", numel(y));
+    const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return RAD_E_INVAL;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || numel(gu) < rows * 2 * n) return RAD_E_SHAPE;
+
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t gb = rowoff(gu, r, 2 * n), yb = rowoff(y, r, n);
+        const int64_t gs = laststride(gu), ys = laststride(y);
+        for (int64_t i = 0; i < n; ++i) {
+            const float g = ldt(gu, gb + i * gs), u = ldt(gu, gb + (n + i) * gs);
+            stt(y, yb + i * ys, act_situ_gate(g, gcap) * act_situ_up(u, ucap));
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ act_mul */
 /* y = act(a) * b, the gated product with its halves in two operands: two column slices of a fused
  * gate_up, or a gate whose multiplier is another tensor (Gemma's per-layer-input block multiplies

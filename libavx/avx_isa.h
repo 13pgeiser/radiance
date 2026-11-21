@@ -88,6 +88,7 @@ int         avx_par_force(int threads);
     X(sconv_res)                                                                                  \
     X(grid_embed_cpe)       X(grid_embed_pad)       X(window_order)                               \
     X(lili_cand)            X(lili_attn)            X(lili_factor)          X(lili_walk)          \
+    X(attn_res_mix)         X(situ_mul)                                                           \
     X(mul)                  X(silu_mul)             X(gelu_mul)             X(gelu)               \
     X(silu)                 X(sigmoid)              X(logit_softcap)        X(gather_rows)        \
     X(scatter_rows)         X(ngram_ids)            X(ple_conv_bias)                              \
@@ -103,7 +104,7 @@ int         avx_par_force(int threads);
     X(embed_attn)           X(ministral_rope)        X(pixtral_rope)         X(pixtral_merge)      \
     /* ---- quantisation and rotation */                                                          \
     X(quant_act_i8)         X(quant_act_i8g)        X(had_quant_act_i8)     X(quant_act_fp8)      \
-    X(gram_accum)           X(rmsnorm_had_quant_i8) X(gated_had_quant_i8) \
+    X(gram_accum)           X(rmsnorm_had_quant_i8) X(gated_had_quant_i8) X(gated_quant_i8) \
     X(dequant)              X(quant_cols_fp8)       X(had_quant_act_i8g)    X(dequant_w4)         \
     X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      \
     /* ---- gemm and the vocabulary edges */                                                      \
