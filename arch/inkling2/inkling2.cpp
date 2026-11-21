@@ -393,6 +393,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_yn  = decl_b(b, nm.f("yn"), RAD_BF16, {T, m.H});
     m.b_hout = decl_b(b, nm.f("hout"), RAD_BF16, {g.max_logit_rows, m.H});
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, g.n_vocab});
+    /* The planner bounds a buffer's life by the op range its declared uses span, in declaration
+     * order, but a step runs the 24 physical layers' ops 48 times. A buffer that carries values
+     * across applications (the stream, the prelude, the banks, the block planes, the constants)
+     * would get a short life there and share bytes with a layer's buffers that run in between:
+     * the prelude written at application 6 and read at 30, overwritten by the controllers at 18.
+     * Which buffer gets clobbered depends on the arena's packing, so --max-num-seqs changed the
+     * output. These are live for the whole step. */
+    for (rad_buf h : { m.b_s, m.b_pre, m.b_bank0, m.b_bank1, m.b_blk, m.b_ones, m.b_minus1 })
+        RAD_ARCH_TRY(rad_buf_concurrent(b, h));
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* ---- weights: the vocabulary edges */
