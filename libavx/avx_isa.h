@@ -87,7 +87,7 @@ int         avx_par_force(int threads);
     X(add)                  X(grid_embed)           X(grid_embed_aa)        X(causal_conv1d)      \
     X(grid_embed_cpe)       X(grid_embed_pad)       X(window_order)                               \
     X(lili_cand)            X(lili_attn)            X(lili_factor)          X(lili_walk)          \
-    X(attn_res_mix)                                                                   \
+    X(attn_res_mix)         X(situ_mul)                                                           \
     X(mul)                  X(silu_mul)             X(gelu_mul)             X(gelu)               \
     X(silu)                 X(sigmoid)              X(logit_softcap)        X(gather_rows)        \
     X(scatter_rows)         X(ngram_ids)            X(ple_conv_bias)                              \

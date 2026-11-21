@@ -1364,7 +1364,7 @@ TEST(op_vocabulary) {
         /* LiLiCorr's candidate correlator (Nemotron-3.5-Bolt's drafter). */
         "lili_cand", "lili_attn", "lili_factor", "lili_walk",
         /* Block attention residuals and SiTU (Inkling 2). */
-        "attn_res_mix",
+        "attn_res_mix", "situ_mul",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -10560,6 +10560,8 @@ std::vector<Geo> geometries() {
         G("lili_attn", "M", 8, a.i("M", R).i("steps", 2).i("k", 2).i("n_head", 2).i("head_dim", 4)
                                 .s("dtype", "f32")),
         G("lili_factor", "M", 8, a.i("M", R).i("L", 4).i("n", 8).s("dtype", "f32")),
+        G("situ_mul", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32").d("gate_cap", 4.0)
+                               .d("up_cap", 25.0)),
         G("attn_res_mix", "M", 3, a.i("M", R).i("n", 8).i("n_state", 2).i("n_query", 2)
                                    .s("dtype", "f32").d("eps", 1e-6)),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")

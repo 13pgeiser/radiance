@@ -673,6 +673,17 @@ std::vector<Case> build_cases() {
                                 HS("dtype", dt) });
     }
 
+    /* SiTU at the model's caps, uncapped on one side, and at a width past the vector body. */
+    for (const char* dt : { "f32", "bf16" }) {
+        add("situ_mul", { HI("M", 6), HI("n", 645), HS("dtype", dt), HF("gate_cap", 4.0),
+                          HF("up_cap", 25.0) });
+        add("situ_mul", { HI("M", 5), HI("n", 96), HS("dtype", dt), HF("gate_cap", 0.0),
+                          HF("up_cap", 25.0) });
+        add("situ_mul", { HI("M", 3), HI("n", 33), HS("dtype", dt), HF("gate_cap", 4.0),
+                          HF("up_cap", 0.0) });
+    }
+
+
     /* Block attention residuals at the model's depths (0 to 8 states) and query counts. */
     for (const char* dt : { "f32", "bf16" }) {
         for (long long ns : { 0, 1, 8 }) {

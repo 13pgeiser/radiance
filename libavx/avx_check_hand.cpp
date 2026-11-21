@@ -5048,6 +5048,18 @@ void attnres_cases(std::vector<Hand>& hs) {
         }
     }
 
+    /* SiTU with gates and ups far past both caps (sigma 60 against caps of 4 and 25), and at the
+     * caps themselves: the softcaps saturate, the sigmoid does not, and both libraries must agree
+     * on where the saturation starts. */
+    for (const char* dt : { "f32", "bf16" }) {
+        const uint32_t d = std::string(dt) == "bf16" ? RAD_BF16 : RAD_F32;
+        Hand h(std::string(dt) == "bf16" ? "situ far past both caps, bf16" : "situ far past both caps, f32",
+               "situ_mul", 6e-3);
+        h.dense(d, { 4, 2 * 64 }, hfill(401, 60.0f))
+         .dense(d, { 4, 64 }, [](int64_t) { return 0.0f; }, true)
+         .pi("M", 4).pi("n", 64).ps("dtype", dt).pf("gate_cap", 4.0).pf("up_cap", 25.0);
+        hs.push_back(std::move(h));
+    }
 }
 
 }  // namespace

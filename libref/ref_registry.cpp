@@ -182,6 +182,9 @@ static const RadParamSpec pGridEmbedCpe[] = { P_INT("M"), P_INT("n"), P_INT("sid
 static const RadOperandSpec oGridEmbedCpe[] = { INOUT("x"), WGT("table"), OPD("coord"),
                                                 WGT_O("prefix") };
 
+/* SiTU's gated product over a fused gate_up (ref_elementwise.cpp). A cap of 0 is no softcap. */
+static const RadParamSpec pSituMul[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("gate_cap"),
+                                         P_F64O("up_cap") };
 /* Block attention residuals (ref_attn_res.cpp). states may be absent at n_state 0. */
 static const RadParamSpec pAttnResMix[] = { P_INT("M"), P_INT("n"), P_INT("n_state"),
                                             P_INT("n_query"), P_STR("dtype"), P_F64("eps") };
@@ -1268,6 +1271,10 @@ static const RadOpSchema kSchemas[] = {
   "top-left part: RADIO's cropped position embedding (CPE). Per axis two taps at (i + 0.5) * side / "
   "d - 0.5, clamped at 0 and into the table, blended along the row first; f32, rounded once before "
   "the add. A row whose coordinate row is negative is the k-th of `n_prefix` learned rows ahead of its segment (RADIO's class and register tokens), k its column: it gets `prefix[k]` instead, rounded the same way." },
+{ "situ_mul", ARR(pSituMul), ARR(oGateUp),
+  "SiTU, Inkling 2's expert activation, over a fused gate_up with the gate in the first half: "
+  "y = gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / ucap), the sigmoid on the raw gate. "
+  "A cap of 0 leaves that side uncapped." },
 { "attn_res_mix", ARR(pAttnResMix), ARR(oAttnResMix),
   "Block attention residuals: a softmax over depth. Row t's values are the n_state planes "
   "states[i][t] and cur[t] (+ addend[t]), each rms-normalised without a gain; query q scores each "
@@ -2407,6 +2414,8 @@ SIMPLE("ref_grid_embed_aa", "grid_embed_aa", "elem",
 SIMPLE("ref_grid_embed_cpe", "grid_embed_cpe", "elem",
        "half-pixel bilinear resample of a position grid onto a square, cropped, added in", DT_FLOAT,
        ref_grid_embed_cpe),
+SIMPLE("ref_situ_mul", "situ_mul", "elem", "SiTU gated product over a fused gate_up", DT_FLOAT,
+       ref_situ_mul),
 SIMPLE("ref_attn_res_mix", "attn_res_mix", "norm",
        "block attention residuals: a depth softmax over rms-normed states", DT_ANY,
        ref_attn_res_mix),

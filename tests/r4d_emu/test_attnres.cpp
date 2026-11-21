@@ -124,9 +124,37 @@ static int run_case(int64_t M, int64_t n, int64_t nS, int64_t nQ, bool with, con
     return close(name, ref, got, 5e-3) ? 0 : 1;
 }
 
+/* SiTU over a fused gate_up at pitched rows, around both caps and far past them, against the
+ * formula in double. The values are sized so the tanh saturates on the up side and not the gate. */
+static int run_situ(int64_t M, int64_t n, double gcap, double ucap, double sigma, const char* name) {
+    std::vector<float> gf;
+    auto gu = bfv((size_t)((M + 2) * 2 * n), sigma, &gf);   /* two spare rows of pitch */
+    std::vector<uint16_t> yb((size_t)(M * n), 0);
+    RadTensor t[2] = { tens(gu.data(), RAD_BF16, { M + 2, 2 * n }), tens(yb.data(), RAD_BF16, { M, n }) };
+    Params P;
+    P.i("M", M); P.i("n", n); P.str("dtype", "bf16"); P.f("gate_cap", gcap); P.f("up_cap", ucap);
+    RadArgs a{}; a.t = t; a.n_t = 2; a.p = P.p.data(); a.n_p = (int)P.p.size();
+    const int rc = r4d_rad_situ_mul(&a, nullptr);
+    if (rc != RAD_OK) { std::printf("  %s launch %d\n", name, rc); return 1; }
+    std::vector<double> ref((size_t)(M * n));
+    std::vector<float> got((size_t)(M * n));
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t i = 0; i < n; ++i) {
+            const double g = gf[(size_t)(r * 2 * n + i)], u = gf[(size_t)(r * 2 * n + n + i)];
+            const double ga = gcap > 0 ? gcap * std::tanh(g / gcap) : g;
+            const double ua = ucap > 0 ? ucap * std::tanh(u / ucap) : u;
+            ref[(size_t)(r * n + i)] = ga * (1.0 / (1.0 + std::exp(-g))) * ua;
+            got[(size_t)(r * n + i)] = rad_bf16_to_f32(yb[(size_t)(r * n + i)]);
+        }
+    return close(name, ref, got, 5e-3) ? 0 : 1;
+}
 
 int main() {
     int fails = 0;
+    fails += run_situ(3, 96, 4.0, 25.0, 3.0, "situ around both caps");
+    fails += run_situ(4, 130, 4.0, 25.0, 60.0, "situ far past both caps");
+    fails += run_situ(2, 64, 0.0, 25.0, 3.0, "situ, no gate softcap");
+    fails += run_situ(2, 64, 4.0, 0.0, 60.0, "situ, no up softcap");
     /* Depth 0 has no states: the mix is the rms-normed cur. */
     fails += run_case(1, 96, 0, 1, false, "depth 0, one query, M 1");
     fails += run_case(3, 96, 0, 4, true, "depth 0, four queries, addend and gain, M 3");

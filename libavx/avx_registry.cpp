@@ -150,6 +150,9 @@ static const RadOperandSpec oWindowOrder[] = { OPD("crd"), OPD_O("cu"), OUT("idx
 static const RadParamSpec pGridEmbedCpe[]   = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype"),
                                                 P_INTO("n_prefix") };
 static const RadOperandSpec oGridEmbedCpe[] = { INOUT("x"), WGT("table"), OPD("coord"), WGT_O("prefix") };
+/* SiTU over a fused gate_up (avx_elementwise.cpp). */
+static const RadParamSpec pSituMul[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("gate_cap"),
+                                         P_F64O("up_cap") };
 /* Block attention residuals (avx_attn_res.cpp; libref/ref_attn_res.cpp has the contract). */
 static const RadParamSpec pAttnResMix[] = { P_INT("M"), P_INT("n"), P_INT("n_state"),
                                             P_INT("n_query"), P_STR("dtype"), P_F64("eps") };
@@ -1034,6 +1037,9 @@ static const RadOpSchema kSchemas[] = {
   "window boundaries; window <= 0 is the identity." },
 { "grid_embed_aa", ARR(pGridEmbed), ARR(oGridEmbed),
   "x += the table resampled as torch's antialiased half-pixel bilinear, SigLIP2's." },
+{ "situ_mul", ARR(pSituMul), ARR(oGateUp),
+  "SiTU over a fused gate_up, gate first: gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / "
+  "ucap); a cap of 0 is no softcap on that side." },
 { "attn_res_mix", ARR(pAttnResMix), ARR(oAttnResMix),
   "Block attention residuals: a softmax over depth of rms-normed states, cur + addend, per query; "
   "optionally rms-normed and gained by w. states may be absent at n_state 0." },
@@ -1716,6 +1722,8 @@ SIMPLE("avx_grid_embed_aa", "grid_embed_aa", "elem",
 SIMPLE("avx_grid_embed_cpe", "grid_embed_cpe", "elem",
        "half-pixel bilinear resample of a position grid onto a square, cropped, added in", DT_FLOAT,
        L(grid_embed_cpe)),
+SIMPLE("avx_situ_mul", "situ_mul", "elem", "SiTU gated product over a fused gate_up", DT_FLOAT,
+       L(situ_mul)),
 SIMPLE("avx_attn_res_mix", "attn_res_mix", "norm",
        "block attention residuals: a depth softmax over rms-normed states", DT_FLOAT,
        L(attn_res_mix)),
