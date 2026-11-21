@@ -318,8 +318,17 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }
 
-/* as the dense GEMM's row: reads its operands and its scratch slice, keeps nothing between launches */
-int rad_kernel_concurrent(int i) { return i >= 0 && i < EXL3I_N_DENSE_ROWS; }
+/* Concurrent (the engine may start the row's dispatch before the one before it finishes): the dense rows and the
+ * two device MoE rows, whose kernels pass the same audit -- the units kernel writes its scratch and zeroes the y
+ * rows no run owns (exl3i_moe.hip.h:49-83), the decode and prefill rotations write the scratch's rotated rows
+ * (:94-149), and the GEMM's epilogue writes only its y block (exl3r4d_common.hip.h:370-547); no atomics, no
+ * __device__ state, nothing kept between launches (moe.c's head: "a prep kernel and the GEMM, no counters").
+ * NOT concurrent: the embedding gathers (rows 4-7, the file's head note) and the host reference rows -- their
+ * ordering is structural and the references are host code. */
+int rad_kernel_concurrent(int i) {
+    const int moe0 = EXL3I_N_DENSE_ROWS + 4;   /* the embed rows' end: exl3i_moe_gate_up, then _down */
+    return i >= 0 && (i < EXL3I_N_DENSE_ROWS || i == moe0 || i == moe0 + 1);
+}
 
 /* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (10 and 11) are their
  * references; every other row serves */
