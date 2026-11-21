@@ -29,7 +29,7 @@ plugin claims.
 | `arch/bailing_hybrid_gguf_q5km` | `bailinghybrid` | `gguf_ftype_17` | the same tiny family, Q5_K_M GGUF release, served whole |
 | `arch/bailing_hybrid_gguf_q6k` | `bailinghybrid` | `gguf_ftype_18` | the same tiny family, Q6_K GGUF release, served whole |
 | `arch/nemotronh` | `nemotronh` | *(empty)* | Nemotron-3.5-Bolt-74B-A9B (`nemotron_h_omni` around `nemotron_h_puzzle`), its language model from the bf16 checkpoint: 40 Mamba-2, 40 latent-MoE and 8 NoPE attention blocks in the order `layers_block_type` gives, 240 to 496 ungated relu^2 experts a layer in a 1024-wide latent with a relu^2 shared expert; linears and experts as the recipe stores them; pictures and video through its C-RADIO tower (`arch/nemotronh/radio.h`); bf16 KV |
-| `arch/inkling2` | `inkling2` | *(to be set with the plugin)* | Inkling 2 Mini (`inkling2_loop`), NVFP4 and MXFP8 experts, text only: a 24-layer loop (prelude, core run three times, coda) over 48 applications with their own KV and convolution states, sliding (1024) and full attention, block attention residuals, loop controllers, 128 sigmoid-routed SiTU experts at top-8. Not yet written: this row is the contract ([geometry](#inkling2-inkling-2-mini)) |
+| `arch/inkling2` | `inkling2` | `nvfp4` experts, `mxfp8` experts | Inkling 2 Mini (`inkling2_loop`), NVFP4 and MXFP8 experts, text only: a 24-layer loop (prelude, core run three times, coda) over 48 applications with their own KV and convolution states, sliding (1024) and full attention, block attention residuals, loop controllers, 128 sigmoid-routed SiTU experts at top-8. Not yet written: this row is the contract ([geometry](#inkling2-inkling-2-mini)) |
 | `arch/lfm2_bf16` | `lfm2` | *(empty)* | LiquidAI's LFM2 and LFM2-VL, bf16 or IQ8R, one rank |
 | `arch/lfm3_bf16` | `lfm3` | *(empty)* | LiquidAI's LFM3 (LFM3-1.7B), bf16 or IQ8R, one rank: LFM2's short convolutions with full and sliding-window (256) GQA attention, sandwich norms, a partial rotary on the full layers and a sigmoid gate per query head. Text only |
 | `arch/spark25_bf16` | `spark25` | *(empty)* | Spark X2.6, bf16 checkpoint, mixed sliding/full attention, TP1 or TP with exact collectives ([geometry](#spark25-spark-x26)). Optional DSpark drafter when the container already holds `draft.*` tensors, TP1 only. |
@@ -2636,7 +2636,7 @@ two frames, through `core/mm`'s `Radio` family.
 
 # `inkling2`: Inkling 2 Mini
 
-`arch/inkling2` will serve Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`, `model_type:
+`arch/inkling2` serves Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`, `model_type:
 inkling2_loop`) from its bf16 release with NVFP4 and MXFP8 experts. The plugin is not written yet;
 this section is the contract it is written to. The reference is `tests/mkinkling2golden.py`, a
 float32 torch forward that follows llama.cpp's graph (`src/models/inkling2-loop.cpp`) op for op.
@@ -2672,8 +2672,7 @@ MoE: 128 experts, top-8, intermediate 1152, router sigmoid over f32 logits; sele
   SiTU on the expert: a = 4 tanh(g / 4) sigmoid(g) (sigmoid of the raw gate), u = 25 tanh(u / 25),
     y = (a u) w2; w13 holds gate and up interleaved by row
   no shared expert; mlp_sconv, then the residual add
-vision (not in the text reference): a 23-layer ViT, hidden 1024, 16 heads, patch 20, temporal patch 2,
-  2x2 merge, projector 4096 to 2304 without bias
+vision: not served yet; the checkpoint's vision tower is a follow-up (text only here)
 quantisation: NVFP4 experts on physical layers 0..19 (w13, w2: u8 codes, e4m3 scale per 16 of K,
   per-expert amax over outer_scale_denominator); MXFP8 experts on 20..23 (e4m3 codes, ue8m0 scale
   per 32 of K); everything else bf16, except 74 tensors kept f32 (the AttnRes queries among them)
