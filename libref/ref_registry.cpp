@@ -363,6 +363,14 @@ static const RadOperandSpec oDflashSelect[] = { OPD("cand"), OPD("unary"), OPD_O
 static const RadOperandSpec oDflashMarkov[] = { OPD("logits"), OPD("anchor"), WGT("pred"),
                                                 WGT("succ"), OUT("tile_scores"),
                                                 OUT("tile_tokens"), OUT("tokens") };
+static const RadParamSpec pMarkovRnn[] = { P_INT("M"), P_INT("steps"), P_INT("rank"),
+                                           P_INT("n_vocab"), P_INTO("anchor_stride"),
+                                           P_F64O("cap"), P_INTO("vocab_rows"), P_STR("dtype") };
+static const RadOperandSpec oMarkovRnn[] = { OPD("logits"), OPD("ctx"), OPD("ctx_seq"),
+                                             OPD("anchor"), WGT("w1"), WGT("wsp"), WGT("bias"),
+                                             WGT("fold"), WGT("fold_b"), OUT("scratch"),
+                                             OUT("tile_scores"), OUT("tile_tokens"),
+                                             OUT("tokens") };
 static const RadParamSpec pDflashTree[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                             P_INT("rank"), P_INT("n_vocab"),
                                             P_INTO("anchor_stride"), P_INT("nodes"),
@@ -1637,6 +1645,10 @@ static const RadOpSchema kSchemas[] = {
   "ties), then use that token as the next predecessor." },
 { "dflash_markov_greedy_f32", ARR(pDflashMarkov), ARR(oDflashMarkov),
   "Full-vocabulary greedy Markov walk with F32 base logits and BF16 codebooks." },
+{ "markov_rnn_greedy", ARR(pMarkovRnn), ARR(oMarkovRnn),
+  "Inkling 2's recurrent DSpark head walked greedily: per step a gated rank-r state from "
+  "[state | w1[prev]] and the step's context, a tanh latent, and the full-vocabulary argmax of "
+  "softcap(logits + fold_b + fold . latent); the winner is the next step's predecessor." },
 { "dflash_tree", ARR(pDflashTree), ARR(oDflashTree),
   "dflash_select's lattice and edge scores grown best-first into a tree of `nodes` nodes: node 0 "
   "is the anchor, each selected node's children are the valid candidates at the next position "
@@ -2716,6 +2728,10 @@ SIMPLE("ref_dflash_markov_greedy_f32", "dflash_markov_greedy_f32", "draft",
        "Full-vocabulary greedy Markov walk with F32 base logits",
        "f32 logits, bf16 codebooks, f32/i32 tile winners, i32 tokens out",
        ref_dflash_markov_greedy_f32),
+SIMPLE("ref_markov_rnn_greedy", "markov_rnn_greedy", "draft",
+       "Inkling 2's recurrent DSpark Markov walk",
+       "f32 logits and contexts, bf16 weights, f32/i32 tile winners, i32 tokens out",
+       ref_markov_rnn_greedy),
 SIMPLE("ref_dflash_tree", "dflash_tree", "draft",
        "DFlash2's candidate lattice grown best-first into a tree",
        "i32 candidates, bf16 codebooks, i32 tokens and parents out", ref_dflash_tree),

@@ -902,6 +902,12 @@ std::vector<Case> build_cases() {
         add(op, { HI("M", 2), HI("steps", 3), HI("rank", 37), HI("n_vocab", 97),
                   HI("anchor_stride", 2), HS("dtype", "bf16") });
     }
+    /* Inkling 2's recurrent walk: a ragged last tile, an anchor stride of the block, the cap on
+     * and off. */
+    add("markov_rnn_greedy", { HI("M", 3), HI("steps", 4), HI("rank", 32), HI("n_vocab", 300),
+                               HI("anchor_stride", 5), HF("cap", 30.0), HS("dtype", "bf16") });
+    add("markov_rnn_greedy", { HI("M", 2), HI("steps", 3), HI("rank", 64), HI("n_vocab", 97),
+                               HI("anchor_stride", 1), HS("dtype", "bf16") });
     /* The same lattices grown into trees: more nodes than steps, and fewer. */
     add("dflash_tree", { HI("M", 3), HI("steps", 4), HI("top_k", 8), HI("rank", 64),
                          HI("n_vocab", 300), HI("anchor_stride", 1), HI("nodes", 6),

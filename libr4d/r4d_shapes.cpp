@@ -2370,6 +2370,34 @@ extern "C" int r4d_shape_dflash_markov(const RadParam* p, int n_p, int operand,
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_markov_rnn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t steps = pi(p, n_p, "steps");
+    const int64_t R = pi(p, n_p, "rank");
+    const int64_t V = pi(p, n_p, "n_vocab");
+    const int64_t astr = pi(p, n_p, "anchor_stride", 1);
+    const int64_t VW = pi(p, n_p, "vocab_rows", V);
+    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || astr < 1 || VW < V) return RAD_E_UNSUPPORTED;
+    const int64_t tiles = (V + 63) / 64, rows = M * steps;
+    const uint32_t F = (uint32_t)RAD_F32, B = (uint32_t)RAD_BF16;
+    const RadOpdDesc l[] = {
+        opd(F, rows, V),
+        opd(F, rows, 3 * R),
+        opd(F, M, 3 * R),
+        opd_idx((M - 1) * astr + 1, 0, V),
+        opd(B, VW, R),
+        opd(B, 3 * R, 2 * R),
+        opd(B, 3 * R),
+        opd(B, VW, R),
+        opd(B, VW),
+        opd(F, M, 3 * R),
+        opd(F, M, tiles),
+        opd_idx(M, tiles, V),
+        opd_idx(M, steps, V),
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_dflash_markov_f32(const RadParam* p, int n_p, int operand,
                                              RadOpdDesc* out) {
     const int rc = r4d_shape_dflash_markov(p, n_p, operand, out);

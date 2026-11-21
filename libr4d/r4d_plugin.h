@@ -198,7 +198,7 @@ int64_t r4d_rad_attn_window_h512_scratch(const RadArgs*);
 #define R4D_ATTN_ANCHOR_DECL(HD, G)                                                              \
     int r4d_rad_attn_anchor_window_h##HD##_gqa##G##_bf16kv(const RadArgs*, RadStream);            \
     int r4d_rad_attn_anchor_window_h##HD##_gqa##G##_i8kv(const RadArgs*, RadStream);
-R4D_ATTN_ANCHOR_DECL(128, 1)
+R4D_ATTN_ANCHOR_DECL(128, 1) R4D_ATTN_ANCHOR_DECL(128, 3)
 R4D_ATTN_ANCHOR_DECL(256, 1) R4D_ATTN_ANCHOR_DECL(256, 2) R4D_ATTN_ANCHOR_DECL(256, 4)
 R4D_ATTN_ANCHOR_DECL(256, 8)
 R4D_ATTN_ANCHOR_DECL(512, 1) R4D_ATTN_ANCHOR_DECL(512, 2) R4D_ATTN_ANCHOR_DECL(512, 4)
@@ -206,6 +206,7 @@ R4D_ATTN_ANCHOR_DECL(512, 8)
 #undef R4D_ATTN_ANCHOR_DECL
 int     r4d_rad_dflash_markov_greedy(const RadArgs*, RadStream);
 int     r4d_rad_dflash_markov_greedy_f32(const RadArgs*, RadStream);
+int     r4d_rad_markov_rnn_greedy(const RadArgs*, RadStream);
 /* attn_paged_qrow_tree (docs/OPS.md): the h256/gqa2 split-KV decode and the windowed kernels with a
  * tree verify's mask from operand 8, `spec_parent`. */
 int     r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8 (const RadArgs*, RadStream);
@@ -1107,6 +1108,7 @@ int r4d_shape_dflash_conv    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_select  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_markov  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_markov_f32(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_markov_rnn(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_loop_ctl         (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_loop_ctl_blend   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_plane_copy       (const RadParam*, int, int operand, RadOpdDesc*);

@@ -1005,6 +1005,15 @@ static const RadParamSpec pDflashMarkov[]    = { P_INT("M"), P_INT("steps"), P_I
 static const RadOperandSpec oDflashMarkov[]  = { OPD("logits"), OPD("anchor"), WGT("pred"),
                                                  WGT("succ"), OUT("tile_scores"),
                                                  OUT("tile_tokens"), OUT("tokens") };
+static const RadParamSpec pMarkovRnn[]       = { P_INT("M"), P_INT("steps"), P_INT("rank"),
+                                                 P_INT("n_vocab"), P_INTO("anchor_stride"),
+                                                 P_F64O("cap"), P_INTO("vocab_rows"),
+                                                 P_STR("dtype") };
+static const RadOperandSpec oMarkovRnn[]     = { OPD("logits"), OPD("ctx"), OPD("ctx_seq"),
+                                                 OPD("anchor"), WGT("w1"), WGT("wsp"),
+                                                 WGT("bias"), WGT("fold"), WGT("fold_b"),
+                                                 OUT("scratch"), OUT("tile_scores"),
+                                                 OUT("tile_tokens"), OUT("tokens") };
 static const RadParamSpec pDflashTree[]      = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                                  P_INT("rank"), P_INT("n_vocab"),
                                                  P_INTO("anchor_stride"), P_INT("nodes"),
@@ -1602,6 +1611,10 @@ static const RadOpSchema kSchemas[] = {
   "succ[token][r], the greatest wins (lower id on a tie) and is the next predecessor." },
 { "dflash_markov_greedy_f32", ARR(pDflashMarkov), ARR(oDflashMarkov),
   "dflash_markov_greedy with f32 draft logits and bf16 codebooks." },
+{ "markov_rnn_greedy", ARR(pMarkovRnn), ARR(oMarkovRnn),
+  "Inkling 2's recurrent DSpark head walked greedily: a gated rank-r state from [state | "
+  "w1[prev]] and the step's context, a tanh latent, and the full-vocabulary argmax of "
+  "softcap(logits + fold_b + fold . latent), the next step's predecessor." },
 { "dflash_select", ARR(pDflashSelect), ARR(oDflashSelect),
   "a greedy walk over a candidate lattice: score[l, c] = unary[l, c] + sum_r pred[pid(l)][r] * "
   "hp[l][r] * succ[cand[l, c]][r], pid(0) the anchor and pid(l) the walk's own previous pick. "
@@ -2276,6 +2289,10 @@ SIMPLE("avx_dflash_markov_greedy_f32", "dflash_markov_greedy_f32", "draft",
        "Full-vocabulary greedy Markov walk with f32 draft logits",
        "f32 logits, bf16 codebooks, f32/i32 tile winners, i32 tokens out",
        L(dflash_markov_greedy_f32)),
+SIMPLE("avx_markov_rnn_greedy", "markov_rnn_greedy", "draft",
+       "Inkling 2's recurrent DSpark Markov walk",
+       "f32 logits and contexts, bf16 weights, f32/i32 tile winners, i32 tokens out",
+       L(markov_rnn_greedy)),
 SIMPLE("avx_dflash_tree", "dflash_tree", "draft",
        "DFlash2's candidate lattice grown best-first into a tree",
        "i32 candidates, tokens and parents, float unary and codebooks", L(dflash_tree)),

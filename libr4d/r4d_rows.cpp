@@ -816,6 +816,21 @@ static const RadOperandSpec oDflashMarkov[] = {
     { "tile_scores", RAD_OPD_OUT, 0 }, { "tile_tokens", RAD_OPD_OUT, 0 },
     { "tokens", RAD_OPD_OUT, 0 },
 };
+/* Inkling 2's recurrent DSpark walk (markov_rnn_greedy): the contexts, the anchor, five weights
+ * and the scratch row (state halves and latent) beside dflash_markov_greedy's tile planes. */
+static const RadParamSpec pMarkovRnn[] = {
+    { "M", RAD_P_INT, RAD_REQUIRED }, { "steps", RAD_P_INT, RAD_REQUIRED },
+    { "rank", RAD_P_INT, RAD_REQUIRED }, { "n_vocab", RAD_P_INT, RAD_REQUIRED },
+    { "anchor_stride", RAD_P_INT, RAD_OPTIONAL }, { "cap", RAD_P_F64, RAD_OPTIONAL },
+    { "vocab_rows", RAD_P_INT, RAD_OPTIONAL }, { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oMarkovRnn[] = {
+    { "logits", RAD_OPD_IN, 0 }, { "ctx", RAD_OPD_IN, 0 }, { "ctx_seq", RAD_OPD_IN, 0 },
+    { "anchor", RAD_OPD_IN, 0 }, { "w1", RAD_OPD_WEIGHT, 0 }, { "wsp", RAD_OPD_WEIGHT, 0 },
+    { "bias", RAD_OPD_WEIGHT, 0 }, { "fold", RAD_OPD_WEIGHT, 0 }, { "fold_b", RAD_OPD_WEIGHT, 0 },
+    { "scratch", RAD_OPD_OUT, 0 }, { "tile_scores", RAD_OPD_OUT, 0 },
+    { "tile_tokens", RAD_OPD_OUT, 0 }, { "tokens", RAD_OPD_OUT, 0 },
+};
 /* dflash_tree: dflash_select's, plus the node count, the softmax temperature and the parents. */
 static const RadParamSpec pDflashTree[] = {
     { "M",       RAD_P_INT, RAD_REQUIRED },
@@ -3937,6 +3952,10 @@ static const RadOpSchema kSchemas[] = {
            "next position's predecessor."),
     SCHEMA("dflash_markov_greedy_f32", pDflashMarkov, oDflashMarkov,
            "DSpark full-vocabulary greedy walk with F32 base logits and BF16 codebooks."),
+    SCHEMA("markov_rnn_greedy", pMarkovRnn, oMarkovRnn,
+           "Inkling 2's recurrent DSpark head walked greedily: a gated rank-r state from [state | "
+           "w1[prev]] and the step's context, a tanh latent, and the full-vocabulary argmax of "
+           "softcap(logits + fold_b + fold . latent), the next step's predecessor."),
     SCHEMA("dflash_tree", pDflashTree, oDflashTree,
            "dflash_select's lattice and edge scores grown best-first into a tree of `nodes` nodes: "
            "a taken node's children are the valid candidates at the next position, each with log "
@@ -4739,6 +4758,7 @@ R4D_WIN_C(cWinH512G4Bf16, 512, 4, "bf16", 0) R4D_WIN_C(cWinH512G4I8, 512, 4, "i8
 R4D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0) R4D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
 /* DSpark uses the same geometry constraints, but requires a positive window. */
 R4D_WIN_C(cAnchorH128G1Bf16, 128, 1, "bf16", 1) R4D_WIN_C(cAnchorH128G1I8, 128, 1, "i8", 1)
+R4D_WIN_C(cAnchorH128G3Bf16, 128, 3, "bf16", 1) R4D_WIN_C(cAnchorH128G3I8, 128, 3, "i8", 1)
 R4D_WIN_C(cAnchorH256G1Bf16, 256, 1, "bf16", 1) R4D_WIN_C(cAnchorH256G1I8, 256, 1, "i8", 1)
 R4D_WIN_C(cAnchorH256G2Bf16, 256, 2, "bf16", 1) R4D_WIN_C(cAnchorH256G2I8, 256, 2, "i8", 1)
 R4D_WIN_C(cAnchorH256G4Bf16, 256, 4, "bf16", 1) R4D_WIN_C(cAnchorH256G4I8, 256, 4, "i8", 1)
@@ -5196,6 +5216,10 @@ static const RadConstraint cDflashSelect[] = {
 static const RadConstraint cDflashMarkov[] = {
     C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
     C_GE("n_vocab", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMarkovRnn[] = {
+    C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512), C_GE("n_vocab", 1),
+    C_IN("dtype", "bf16"),
 };
 /* dflash_tree's frontier (nodes x top_k children) and its node table live in LDS. */
 static const RadConstraint cDflashTree[] = {
@@ -8117,7 +8141,7 @@ R4D_REL_ROW(8, i8kv, i8kv, cRelG8I8, "int8 (an f16 scale of K and of V per token
 #define R4D_ANCHOR_PAIR(HD, GQ)                                                                   \
     R4D_ANCHOR_ROW(HD, GQ, bf16kv, bf16kv, cAnchorH##HD##G##GQ##Bf16, "bf16")                     \
     R4D_ANCHOR_ROW(HD, GQ, i8kv, i8kv, cAnchorH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
-R4D_ANCHOR_PAIR(128, 1)
+R4D_ANCHOR_PAIR(128, 1) R4D_ANCHOR_PAIR(128, 3)
 R4D_ANCHOR_PAIR(256, 1) R4D_ANCHOR_PAIR(256, 2) R4D_ANCHOR_PAIR(256, 4) R4D_ANCHOR_PAIR(256, 8)
 R4D_ANCHOR_PAIR(512, 1) R4D_ANCHOR_PAIR(512, 2) R4D_ANCHOR_PAIR(512, 4) R4D_ANCHOR_PAIR(512, 8)
 #undef R4D_ANCHOR_PAIR
@@ -10609,6 +10633,15 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cDflashMarkov), NOTUNE,
   nullptr, nullptr, r4d_rad_dflash_markov_greedy_f32, nullptr, nullptr, nullptr,
   r4d_shape_dflash_markov_f32 },
+
+{ "markov_rnn_greedy", "markov_rnn_greedy", "dflash",
+  "Inkling 2's recurrent DSpark walk: gate, vocabulary scan and reduction a step",
+  "steps >= 1, rank a multiple of 32 and <= 512, 64 vocabulary ids per scratch tile",
+  "f32 logits and contexts, bf16 weights, i32 anchor, f32 scratch, f32/i32 tile winners, i32 tokens",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMarkovRnn), NOTUNE,
+  nullptr, nullptr, r4d_rad_markov_rnn_greedy, nullptr, nullptr, nullptr,
+  r4d_shape_markov_rnn },
 
 { "dflash_select_bf16", "dflash_select", "dflash",
   "DFlash2 candidate selector: the low-rank edge scores and the greedy walk over them, one "

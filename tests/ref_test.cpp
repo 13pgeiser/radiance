@@ -1298,7 +1298,7 @@ TEST(op_vocabulary) {
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
         "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
-        "dflash_markov_greedy", "dflash_markov_greedy_f32",
+        "dflash_markov_greedy", "dflash_markov_greedy_f32", "markov_rnn_greedy",
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
         "rmsnorm_had_quant_i8",
@@ -10753,6 +10753,37 @@ TEST(dflash_markov_greedy_padded_scratch_rows) {
     for (int i : {3,4,5,6,10,11,12,13}) CHECK_EQ(tokens.iat(i), -777);
 }
 
+/* Inkling 2's recurrent Markov walk: step 0 reads anchor[m * anchor_stride] with zero state, step
+ * 1 reads step 0's winner and carries the gated state, and cap bounds the final score. */
+TEST(markov_rnn_greedy_walks_recurrent_state_and_bounds_vocab) {
+    constexpr int M = 2, S = 2, R = 32, V = 130, VR = 136, tiles = (V + 63) / 64;
+    T logits(RAD_F32, {M * S, V}), ctx(RAD_F32, {M * S, 3 * R}), ctx_seq(RAD_F32, {M, 3 * R});
+    T anchor(RAD_I32, {M * 3}); anchor.n({5, 99, 99, 9, 99, 99});
+    T w1(RAD_BF16, {VR, R}), wsp(RAD_BF16, {3 * R, 2 * R}), bias(RAD_BF16, {3 * R});
+    T fold(RAD_BF16, {VR, R}), fold_b(RAD_BF16, {VR});
+    T scr(RAD_F32, {M, 3 * R}), tsc(RAD_F32, {M, tiles}), ttk(RAD_I32, {M, tiles}), out(RAD_I32, {M, S});
+    /* predecessor 5 (seq 0) activates channel 0 of wsp's latent slice -> fold favors token 70;
+     * predecessor 9 (seq 1) activates channel 1 -> fold favors token 120; at step 1 token 70
+     * activates channel 2 -> token 12, token 120 activates channel 3 -> token 66. */
+    st_dt(RAD_BF16, w1.t.data, 5 * R + 0, 2.0f);
+    st_dt(RAD_BF16, w1.t.data, 9 * R + 1, 2.0f);
+    st_dt(RAD_BF16, w1.t.data, 70 * R + 2, 2.0f);
+    st_dt(RAD_BF16, w1.t.data, 120 * R + 3, 2.0f);
+    for (int c = 0; c < 4; ++c)
+        st_dt(RAD_BF16, wsp.t.data, (2 * R + c) * (2 * R) + (R + c), 1.0f);
+    st_dt(RAD_BF16, fold.t.data, 70 * R + 0, 8.0f);
+    st_dt(RAD_BF16, fold.t.data, 120 * R + 1, 8.0f);
+    st_dt(RAD_BF16, fold.t.data, 12 * R + 2, 8.0f);
+    st_dt(RAD_BF16, fold.t.data, 66 * R + 3, 8.0f);
+    A a; a.t(logits).t(ctx).t(ctx_seq).t(anchor).t(w1).t(wsp).t(bias).t(fold).t(fold_b)
+          .t(scr).t(tsc).t(ttk).t(out)
+          .i("M", M).i("steps", S).i("rank", R).i("n_vocab", V).i("anchor_stride", 3)
+          .d("cap", 30.0).i("vocab_rows", VR).s("dtype", "bf16");
+    CHECK_OK(run("markov_rnn_greedy", a));
+    CHECK_EQ(out.iat(0), 70);  CHECK_EQ(out.iat(1), 12);
+    CHECK_EQ(out.iat(2), 120); CHECK_EQ(out.iat(3), 66);
+}
+
 /* A one-row, one-layer DSpark oracle assembled from libref's ordinary ops. The literals check the
  * architecture-specific chain rather than only each primitive: each tap has its own RMS gain,
  * the normalized taps feed fc/h_norm then context K/V projections, context and draft K/V land in
@@ -11331,6 +11362,10 @@ std::vector<Geo> geometries() {
         G("dflash_markov_greedy_f32", "M", 2, a.i("M", R).i("steps", 3).i("rank", 32)
                                                  .i("n_vocab", 130).i("anchor_stride", 1)
                                                  .s("dtype", "bf16")),
+        G("markov_rnn_greedy", "M", 2, a.i("M", R).i("steps", 3).i("rank", 32)
+                                        .i("n_vocab", 130).i("anchor_stride", 4)
+                                        .d("cap", 30.0).i("vocab_rows", 136)
+                                        .s("dtype", "bf16")),
         G("dflash_tree", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                  .i("n_vocab", 30).i("nodes", 3).s("dtype", "bf16")),
         G("gemm_nt", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),

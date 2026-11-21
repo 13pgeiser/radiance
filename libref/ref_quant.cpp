@@ -914,6 +914,113 @@ int ref_dflash_markov_greedy_f32(const RadArgs* a, RadStream) {
     return ref_markov_greedy(a, RAD_F32);
 }
 
+/* ------------------------------------------------------- markov_rnn_greedy */
+/* `logits`, `ctx`, `ctx_seq`, `anchor`, `w1`w, `wsp`w, `bias`w, `fold`w, `fold_b`w ->
+ * `scratch`, `tile_scores`, `tile_tokens`, `tokens`.
+ *
+ * Inkling 2's recurrent (`rnn_hidden`) DSpark head, walked greedily. Per sequence m, from a zero
+ * state and prev = the anchor token, at each step l:
+ *   raw    = ctx[m steps + l] + ctx_seq[m] + bias + wsp . [state | w1[prev]]          (f32)
+ *   gate   = rb(sigmoid(rb(raw[0:r])))     cand = rb(tanh(rb(raw[r:2r])))
+ *   state  = rb(rb(gate * state) + rb(rb(1 - gate) * cand))
+ *   latent = rb(tanh(rb(raw[2r:3r])))
+ *   score[v] = sc(rb(rb(logits[row, v]) + rb(fold_b[v] + fold[v] . latent)))          v < n_vocab
+ *   prev = tokens[m, l] = the greatest score, the lower id on a tie
+ * rb is a round to bf16 and sc(x) = rb(cap tanh(x / cap)) when cap > 0, else x: the reference's
+ * bf16 torch ops in that order (vLLM's markov_gate and add_softcap kernels). The tile planes hold
+ * one winner per 64 ids, as libr4d's reduction leaves them; scratch holds step l's state in
+ * columns [(l % 2) r, (l % 2 + 1) r), so the last two steps' remain, and the last latent in
+ * [2r, 3r). */
+static inline float ref_rb(float x) { return rad_bf16_to_f32(rad_f32_to_bf16(x)); }
+
+int ref_markov_rnn_greedy(const RadArgs* a, RadStream) {
+    if (a->n_t < 13) return RAD_E_INVAL;
+    const RadTensor *logits = &a->t[0], *ctx = &a->t[1], *cseq = &a->t[2], *anchor = &a->t[3];
+    const RadTensor *w1 = &a->t[4], *wsp = &a->t[5], *bias = &a->t[6], *fold = &a->t[7];
+    const RadTensor *fb = &a->t[8], *scratch = &a->t[9], *tsc = &a->t[10], *ttk = &a->t[11];
+    const RadTensor *out = &a->t[12];
+    for (int i = 0; i < 13; ++i)
+        if (!a->t[i].data) return RAD_E_INVAL;
+    if (logits->dtype != RAD_F32 || ctx->dtype != RAD_F32 || cseq->dtype != RAD_F32 ||
+        w1->dtype != RAD_BF16 || wsp->dtype != RAD_BF16 || bias->dtype != RAD_BF16 ||
+        fold->dtype != RAD_BF16 || fb->dtype != RAD_BF16 || scratch->dtype != RAD_F32 ||
+        tsc->dtype != RAD_F32 || ttk->dtype != RAD_I32 || out->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (anchor->dtype != RAD_I32) return RAD_E_SHAPE;
+    const int64_t steps = p_int(a, "steps", 0), R = p_int(a, "rank", 0);
+    const int64_t V = p_int(a, "n_vocab", 0), astr = p_int(a, "anchor_stride", 1);
+    const float cap = p_f32(a, "cap", 0.0f);
+    const int64_t M = out->rank == 2 ? band_rows(out->shape[0], p_int(a, "M", 0)) : 0;
+    if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || astr <= 0 || out->shape[1] < steps)
+        return RAD_E_SHAPE;
+    const int64_t lw = logits->shape[logits->rank - 1];
+    const int64_t n_tiles = (V + 63) / 64;
+    if (lw < V || numel(logits) < M * steps * lw || numel(ctx) < M * steps * 3 * R ||
+        numel(cseq) < M * 3 * R || numel(anchor) < (M - 1) * astr + 1 ||
+        numel(w1) < V * R || numel(wsp) < 3 * R * 2 * R || numel(bias) < 3 * R ||
+        numel(fold) < V * R || numel(fb) < V || numel(scratch) < M * 3 * R ||
+        numel(tsc) < M * n_tiles || numel(ttk) < M * n_tiles)
+        return RAD_E_SHAPE;
+    const int64_t w1w = w1->shape[w1->rank - 1], fw = fold->shape[fold->rank - 1];
+    if (w1w != R || fw != R) return RAD_E_SHAPE;
+
+    REF_PAR_FOR(M * steps * V * R)
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<float> state((size_t)R, 0.0f), in((size_t)(2 * R)), raw((size_t)(3 * R));
+        std::vector<float> lat((size_t)R);
+        int64_t prev = ld_int(anchor->dtype, anchor->data, offlin(anchor, m * astr));
+        for (int64_t l = 0; l < steps; ++l) {
+            const int64_t row = m * steps + l;
+            const bool ok = prev >= 0 && prev < V;
+            for (int64_t r = 0; r < R; ++r) {
+                in[(size_t)r] = state[(size_t)r];
+                in[(size_t)(R + r)] = ok ? ldt(w1, offlin(w1, prev * R + r)) : 0.0f;
+            }
+            for (int64_t j = 0; j < 3 * R; ++j) {
+                float acc = ldt(ctx, offlin(ctx, row * 3 * R + j)) +
+                            ldt(cseq, offlin(cseq, m * 3 * R + j)) + ldt(bias, offlin(bias, j));
+                for (int64_t k = 0; k < 2 * R; ++k)
+                    acc += ldt(wsp, offlin(wsp, j * 2 * R + k)) * in[(size_t)k];
+                raw[(size_t)j] = acc;
+            }
+            for (int64_t r = 0; r < R; ++r) {
+                const float g = ref_rb(1.0f / (1.0f + std::exp(-ref_rb(raw[(size_t)r]))));
+                const float c = ref_rb(std::tanh(ref_rb(raw[(size_t)(R + r)])));
+                const float keep = ref_rb(g * state[(size_t)r]);
+                const float upd = ref_rb(ref_rb(1.0f - g) * c);
+                state[(size_t)r] = ref_rb(keep + upd);
+                lat[(size_t)r] = ref_rb(std::tanh(ref_rb(raw[(size_t)(2 * R + r)])));
+            }
+            for (int64_t r = 0; r < R; ++r) {
+                stt(scratch, offlin(scratch, m * 3 * R + (l % 2) * R + r), state[(size_t)r]);
+                stt(scratch, offlin(scratch, m * 3 * R + 2 * R + r), lat[(size_t)r]);
+            }
+            float gbest = -INFINITY;
+            int64_t gtok = 0;
+            const int64_t lb = rowoff(logits, row, lw);
+            for (int64_t tile = 0; tile < n_tiles; ++tile) {
+                const int64_t first = tile * 64, end = std::min<int64_t>(first + 64, V);
+                float best = -INFINITY;
+                int64_t btok = first;
+                for (int64_t v = first; v < end; ++v) {
+                    float dot = ldt(fb, offlin(fb, v));
+                    for (int64_t r = 0; r < R; ++r)
+                        dot += ldt(fold, offlin(fold, v * R + r)) * lat[(size_t)r];
+                    float x = ref_rb(ref_rb(ldt(logits, lb + v * laststride(logits))) + ref_rb(dot));
+                    if (cap > 0.0f) x = ref_rb(cap * std::tanh(x / cap));
+                    if (x > best || (x == best && v < btok)) { best = x; btok = v; }
+                }
+                stt(tsc, rowoff(tsc, m, n_tiles) + tile * laststride(tsc), best);
+                st_int(ttk->dtype, ttk->data, rowoff(ttk, m, n_tiles) + tile * laststride(ttk), btok);
+                if (best > gbest || (best == gbest && btok < gtok)) { gbest = best; gtok = btok; }
+            }
+            st_int(out->dtype, out->data, rowoff(out, m, out->shape[1]) + l * laststride(out), gtok);
+            prev = gtok;
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------- dflash_tree */
 /* `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w -> `tokens`, `parents`
  *

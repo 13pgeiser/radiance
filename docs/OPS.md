@@ -3710,6 +3710,36 @@ argmax chooses the last equal maximum; its GPU reduction uses a backend-specific
 lower-id tie rule is not a claim of reference tie equivalence. Near-tie proposal equivalence is
 therefore not established.
 
+Inkling 2's drafter has a recurrent Markov head (`markov_head_type: rnn_hidden`): its bias comes from
+a state carried across the draft positions, not from a bigram codebook.
+
+| op | params | operands |
+|---|---|---|
+| `markov_rnn_greedy` | `M`(range) `steps` `rank` `n_vocab` `anchor_stride`/opt `cap`:f64/opt `vocab_rows`/opt `dtype` | F32 `logits`, F32 `ctx`, F32 `ctx_seq`, `anchor`, `w1`w, `wsp`w, `bias`w, `fold`w, `fold_b`w → F32 `scratch`, `tile_scores`, `tile_tokens`, `tokens` |
+
+Per sequence m, from a zero state and `prev` = `anchor[m * anchor_stride]`, at each step l < `steps`
+(rb is a round to bf16, r = `rank`):
+
+    raw    = ctx[m steps + l] + ctx_seq[m] + bias + wsp . [state | w1[prev]]            f32, [3r]
+    gate   = rb(sigmoid(rb(raw[0:r])))          cand = rb(tanh(rb(raw[r:2r])))
+    state  = rb(rb(gate * state) + rb(rb(1 - gate) * cand))
+    latent = rb(tanh(rb(raw[2r:3r])))
+    x[v]   = rb(rb(logits[m steps + l, v]) + rb(fold_b[v] + fold[v] . latent))          v < n_vocab
+    s[v]   = cap > 0 ? rb(cap * tanh(x[v] / cap)) : x[v]
+    tokens[m, l] = prev = argmax_v s[v], the lower id on a tie
+
+The roundings are the reference's bf16 torch ops in their order (vLLM's `markov_gate` and
+`add_softcap`); the sums are f32 in no stated order. `wsp` is `[3r, 2r]` (rnn_proj's state and
+predecessor columns), `w1`, `fold` `[>= n_vocab, r]` and `fold_b` `[>= n_vocab]`; `vocab_rows`
+(default `n_vocab`) is their row count, for the shape hooks, so `n_vocab` can stop the scan short
+of a padded vocabulary. `ctx` and `ctx_seq` are the per-row and per-sequence parts of the rest of
+rnn_proj, which the architecture applies with ordinary GEMMs (Inkling 2: `[hidden | f_rnn]`).
+`scratch` `[M, 3r]` holds step l's state in columns `[(l % 2) r, (l % 2 + 1) r)` -- the device
+alternates halves so a step reads the whole previous state while it writes its own -- and the last
+latent in `[2r, 3r)`; the tile planes hold one winner per 64 ids, as `dflash_markov_greedy`'s do.
+rank is a multiple of 32 up to 512 on libr4d, which runs a step as three launches: the gate (32
+channels a workgroup), the vocabulary scan and the tile reduction.
+
 ### DFlash2
 
 | op | params | operands |
