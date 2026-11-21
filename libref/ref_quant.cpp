@@ -245,6 +245,7 @@ int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+
 /* ------------------------------------------------------------------ dequant */
 /* q * scale, the scale stream's extent giving the group count. The inverse of quant_act_i8g only,
  * not of the rotated forms: undoing a rotation is a separate Hadamard the caller must request. */

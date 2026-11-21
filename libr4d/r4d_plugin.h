@@ -228,6 +228,8 @@ int     r4d_rad_dflash_tree(const RadArgs*, RadStream);
 /* The top-1 of a row of all-gathered (id, value) pairs, written one id a row: the vocab-sharded
  * draft head's merge (r4d_pair_argmax_f32.hip). */
 int     r4d_rad_pair_argmax_f32(const RadArgs*, RadStream);
+/* Block attention residuals (r4d_attn_res.hip). */
+int     r4d_rad_attn_res_mix(const RadArgs*, RadStream);
 /* LiLiCorr's correlator (r4d_lili.hip). */
 int     r4d_rad_lili_cand  (const RadArgs*, RadStream);
 int     r4d_rad_lili_attn  (const RadArgs*, RadStream);
@@ -1029,6 +1031,7 @@ int r4d_shape_scale_rows     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_row_topk_merge (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_pair_argmax    (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_attn_res_mix   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_lili_cand      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_lili_attn      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_lili_factor    (const RadParam*, int, int operand, RadOpdDesc*);

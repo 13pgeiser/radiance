@@ -512,6 +512,7 @@ static inline float ref_abs(float x)   { return std::fabs(x); }
 static inline float act_sigmoid(float x) { return 1.0f / (1.0f + ref_exp(-x)); }
 static inline float act_silu(float x) { return x * act_sigmoid(x); }
 
+
 /* The exact erf-based GELU. "gelu" means this; the tanh approximation must be requested by name. */
 static inline float act_gelu(float x) {
     return 0.5f * x * (1.0f + ref_erf(x * 0.70710678118654752f));

@@ -247,7 +247,7 @@ std::vector<Case> build_cases() {
                                     HS("dtype", "bf16") });
         add("dequant",            { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16") });
-        add("gated_had_quant_i8", { HI("M", 5), HI("n", 256), HI("group", group),
+    add("gated_had_quant_i8", { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16"), HS("act", "silu"), HI("mode", 0) });
         add("rmsnorm_had_quant_i8", { HI("M", 5), HI("n", 256), HF("eps", 1e-6),
                                       HI("group", group), HS("dtype", "bf16"), HF("wadd", 0) });
@@ -671,6 +671,18 @@ std::vector<Case> build_cases() {
         add("grid_embed_cpe", { HI("M", 40), HI("n", 72), HI("side", 4), HS("dtype", dt) });
         add("grid_embed_cpe", { HI("M", 24), HI("n", 72), HI("side", 8), HI("n_prefix", 3),
                                 HS("dtype", dt) });
+    }
+
+    /* Block attention residuals at the model's depths (0 to 8 states) and query counts. */
+    for (const char* dt : { "f32", "bf16" }) {
+        for (long long ns : { 0, 1, 8 }) {
+            add("attn_res_mix", { HI("M", 37), HI("n", 96), HI("n_state", ns), HI("n_query", 3),
+                                  HS("dtype", dt), HF("eps", 1e-6) });
+        }
+        add("attn_res_mix", { HI("M", 5), HI("n", 64), HI("n_state", 2), HI("n_query", 1),
+                              HS("dtype", dt), HF("eps", 1e-6) });
+        add("attn_res_mix", { HI("M", 9), HI("n", 48), HI("n_state", 3), HI("n_query", 4),
+                              HS("dtype", dt), HF("eps", 1e-6) });
     }
 
     /* LiLiCorr's lattice ops, at its geometry (7 positions of 8 candidates, 8 heads) narrowed in

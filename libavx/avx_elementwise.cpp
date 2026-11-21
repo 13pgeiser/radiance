@@ -107,6 +107,7 @@ AVX_KERNEL(mul_weight) {
     return RAD_OK;
 }
 
+
 /* ------------------------------------------------------------------ act_mul */
 /* y = act(a) * b. As in libref, the activation is rounded to y's dtype before the product,
  * because the unfused pair stores it.

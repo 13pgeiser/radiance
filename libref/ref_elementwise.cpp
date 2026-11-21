@@ -613,6 +613,7 @@ int ref_silu_mul(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+
 /* ------------------------------------------------------------------ act_mul */
 /* y = act(a) * b, the gated product with its halves in two operands: two column slices of a fused
  * gate_up, or a gate whose multiplier is another tensor (Gemma's per-layer-input block multiplies

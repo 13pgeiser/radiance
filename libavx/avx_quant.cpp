@@ -313,6 +313,7 @@ AVX_KERNEL(gated_had_quant_i8) {
     return RAD_OK;
 }
 
+
 /* ------------------------------------------------------------------ dequant_w4 */
 /* The packed 4-bit weight back to row-major bf16 [N, K], as libref reads it (ref_quant.cpp): eight
  * nibbles a dword in fragment order [t][kb][lh][r][s], t = n / 16, r = n % 16, kb = k / 64,
