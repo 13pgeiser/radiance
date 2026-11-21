@@ -1899,6 +1899,23 @@ typedef struct RadChatFormat {
      * written. When the model does reason, its header after the block is reasoning_close's.
      * NULL or "": the reply starts with its content. */
     const char* content_open;
+
+    /* RAD_CHAT_ARGS_OBJECT: the object after the name is an envelope that names the call again
+     * and holds the arguments under this key, `{"name":NAME,"KEY":{...}}` (Inkling 2's
+     * `<|content_invoke_tool_json|>{"name":"f","args":{...}}`). The reply's arguments are KEY's
+     * value. The grammar writes the envelope compactly in that order; a reply that writes the
+     * keys the other way round, names another function or leaves the envelope out is still read,
+     * as not strict. JSON objects only: no object_string_open, no bare keys. NULL or "": the
+     * object is the arguments. */
+    const char* object_args_key;
+
+    /* A header every message of the reply starts with (Inkling 2's `<|message_model|>`): before
+     * reasoning_open it is part of the block's opener, before content_open it is the content's
+     * header, and both are dropped there; before anything else it is read as written, which
+     * makes it a call's name_prefix when the format names it so (`<|message_model|>NAME...`).
+     * Needs reasoning_open or content_open; with tool calls, name_prefix must be this literal
+     * and call_open and section_open empty. NULL or "": messages have no header of their own. */
+    const char* message_open;
 } RadChatFormat;
 
 /* Return the format, or NULL for "derive it from the chat template". Called once at startup. */
