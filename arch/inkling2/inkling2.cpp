@@ -99,7 +99,7 @@ struct Model {
     Names   nm{""};
     Geom    g{};
     int64_t H = 0, F = 0, E = 0, K = 0, HD = 0, NH = 0, KVH = 0, DR = 0, EXT = 0, WIN = 0;
-    int64_t VR = 0, RANK = 0;
+    int64_t VR = 0, VN = 0, RANK = 0;
     double  qclip = 0, rclip = 0, alpha = 0, floorv = 0, route_scale = 1;
     double  gcap = 0, ucap = 0, fcap = 0;
 
@@ -122,7 +122,7 @@ struct Model {
 
     rad_weight w_embed = 0, w_embed_norm = 0, w_out_norm = 0, w_out_q = 0, w_head = 0;
     rad_op op_embed = 0, op_embed_norm = 0, op_out_mix = 0, op_out_norm = 0, op_rows = 0;
-    rad_op op_head = 0, op_softcap = 0, op_ones = 0, op_minus = 0;
+    rad_op op_head = 0, op_softcap = 0, op_pad = 0, op_ones = 0, op_minus = 0;
     rad_op op_pre = 0, op_bank_blk = 0, op_bank_cur = 0, op_reset = 0;
 
     std::vector<Layer> layers;
@@ -232,6 +232,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.K = meta_int(meta, "num_experts_per_tok", 0);
     m.RANK = meta_int(meta, "loop_config.gate_rank", 0);
     m.VR = meta_int(meta, "unpadded_vocab_size", g.n_vocab);
+    m.VN = g.n_vocab;
     m.qclip = meta_f64(meta, "qk_l2_clip_threshold", 0);
     m.rclip = meta_f64(meta, "rel_l2_clip_threshold", 0);
     m.alpha = meta_f64(meta, "log_scaling_alpha", 0);
@@ -401,8 +402,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("embed_norm.weight"), nm.ckpt("%s.embed_norm.weight", pfx)));
     m.w_embed_norm = decl_w(b, nm.f("embed_norm.weight"), RAD_BF16, {m.H}, RAD_ACCESS_PER_TOKEN,
                             RAD_SHARD_NONE, grp_model());
-    /* the head covers the padded table: the engine samples over the vocabulary size (n_vocab), so the
-     * padded rows are scored too. The unpadded count bounds what the checkpoint may claim. */
+    /* the head covers the padded table, since the engine samples over n_vocab; op_pad fills the
+     * logits past unpadded_vocab_size so the padding is never sampled. */
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("%s.unembed.weight", pfx)));
     m.w_head = decl_w(b, nm.f("output.weight"), RAD_BF16, {g.n_vocab, m.H}, RAD_ACCESS_VOCAB,
                       RAD_SHARD_NONE, grp_model());
@@ -639,6 +640,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                               RAD_INT("n", g.n_vocab), RAD_F64("cap", m.fcap),
                                                               RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
                          {m.b_logits}, {m.b_logits});
+        /* The head's rows past unpadded_vocab_size are padding the checkpoint never trained, and
+         * the reference drops them. Scored, they take real mass after a control token
+         * (<|message_model|> puts ~40% on them) and sample as tokens that decode to nothing. */
+        if (m.VR < g.n_vocab)
+            m.op_pad = rw(b, RAD_OP(b, "fill", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                                       RAD_INT("n", g.n_vocab - m.VR),
+                                                       RAD_STR("dtype", "f32"), RAD_F64("value", -1e30)),
+                                     RAD_NOWEIGHTS),
+                          {}, {m.b_logits});
 
         for (int ip = 0; ip < kLayers; ++ip) {
             Layer& L = m.layers[(size_t)ip];
@@ -1089,6 +1099,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!batch->score_only) {
             RAD_ISSUE_N(c, m.op_head, N, brows(m.b_hout, N), RAD_W(m.w_head), brows(m.b_logits, N));
             RAD_ISSUE_N(c, m.op_softcap, N, brows(m.b_logits, N), brows(m.b_logits, N));
+            if (m.op_pad)
+                RAD_ISSUE_N(c, m.op_pad, N, bcol(m.b_logits, m.VR, m.VN - m.VR, N));
         }
     }
 }
