@@ -398,7 +398,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.w_embed = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, m.H}, RAD_ACCESS_VOCAB,
                        RAD_SHARD_NONE, grp_model());
     RAD_ARCH_TRY(map_copy(b, nm.f("embed_norm.weight"), nm.ckpt("%s.embed_norm.weight", pfx)));
-    m.w_embed_norm = decl_w(b, nm.f("embed_norm.weight"), RAD_F32, {m.H}, RAD_ACCESS_PER_TOKEN,
+    m.w_embed_norm = decl_w(b, nm.f("embed_norm.weight"), RAD_BF16, {m.H}, RAD_ACCESS_PER_TOKEN,
                             RAD_SHARD_NONE, grp_model());
     /* the head covers the padded table: the engine samples over the vocabulary size (n_vocab), so the
      * padded rows are scored too. The unpadded count bounds what the checkpoint may claim. */
@@ -406,7 +406,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.w_head = decl_w(b, nm.f("output.weight"), RAD_BF16, {g.n_vocab, m.H}, RAD_ACCESS_VOCAB,
                       RAD_SHARD_NONE, grp_model());
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("%s.norm.weight", pfx)));
-    m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {m.H}, RAD_ACCESS_PER_TOKEN,
+    m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_BF16, {m.H}, RAD_ACCESS_PER_TOKEN,
                           RAD_SHARD_NONE, grp_model());
     RAD_ARCH_TRY(map_copy(b, nm.f("output_query"), nm.ckpt("%s.attn_res.output_query", pfx)));
     m.w_out_q = decl_w(b, nm.f("output_query"), RAD_F32, {1, m.H}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
@@ -427,12 +427,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             static const char* nn[3] = { "q_input_norm", "k_input_norm", "v_input_norm" };
             for (int j = 0; j < 3; ++j) {
                 RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.norm%d", l, j), nm.ckpt("%s.weight", (pre + nn[j]).c_str())));
-                L.w_norm[j] = decl_w(b, nm.f("blk.%d.norm%d", l, j), RAD_F32, {m.H}, RAD_ACCESS_PER_TOKEN,
+                L.w_norm[j] = decl_w(b, nm.f("blk.%d.norm%d", l, j), RAD_BF16, {m.H}, RAD_ACCESS_PER_TOKEN,
                                      RAD_SHARD_NONE, grp_layer(l));
                 if (!L.w_norm[j]) return RAD_E_INVAL;
             }
         } else {
-            RAD_ARCH_TRY(one(&L.w_norm[0], "blk.%d.attn_norm", pre + "attn_norm.weight", RAD_F32, {m.H}));
+            RAD_ARCH_TRY(one(&L.w_norm[0], "blk.%d.attn_norm", pre + "attn_norm.weight", RAD_BF16, {m.H}));
         }
         RAD_ARCH_TRY(one(&L.w_q, "blk.%d.wq", at + "wq_du.weight", RAD_BF16, {NHD, m.H}));
         RAD_ARCH_TRY(one(&L.w_k, "blk.%d.wk", at + "wk_dv.weight", RAD_BF16, {KVD, m.H}));
@@ -471,7 +471,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.mlpq", l), nm.ckpt("%s.attn_res.mlp_queries.%d", pfx, l)));
         L.w_mlp_q = decl_w(b, nm.f("blk.%d.mlpq", l), RAD_F32, {1, m.H}, RAD_ACCESS_PER_TOKEN,
                            RAD_SHARD_NONE, grp_layer(l));
-        RAD_ARCH_TRY(one(&L.w_mlp_norm, "blk.%d.mlp_norm", pre + "mlp_norm.weight", RAD_F32, {m.H}));
+        RAD_ARCH_TRY(one(&L.w_mlp_norm, "blk.%d.mlp_norm", pre + "mlp_norm.weight", RAD_BF16, {m.H}));
         RAD_ARCH_TRY(one(&L.w_router, "blk.%d.router", pre + "mlp.gate.weight", RAD_BF16, {m.E, m.H}));
         RAD_ARCH_TRY(one(&L.w_bias, "blk.%d.router_bias", pre + "mlp.gate.bias", RAD_F32, {m.E}));
         /* the experts: the maps first, then the handles consecutively, as a table needs them */
