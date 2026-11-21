@@ -913,7 +913,7 @@ extern "C" int r4d_rad_ar_gather_8rank(const RadArgs* a, RadStream s) {
 /* ------------------------------------------------------------------ 2-rank one-shot */
 
 enum { R4D_AR_CODED_MIN_BYTES = 512 * 1024 };
-enum { R4D_AR_CODED_NB_CAP = 48, R4D_AR_CODED_THREADS = 1024 };
+enum { R4D_AR_CODED_NB_CAP = 48, R4D_AR_CODED_HOST_NB_CAP = 16, R4D_AR_CODED_THREADS = 1024 };
 static long long ar_coded_min_bytes() { return (long long)R4D_AR_CODED_MIN_BYTES; }
 
 extern "C" int r4d_rad_ar_oneshot_2rank_exact(const RadArgs* a, RadStream s) {
@@ -929,14 +929,24 @@ extern "C" int r4d_rad_ar_oneshot_2rank_exact(const RadArgs* a, RadStream s) {
         const long long pin = r4d_geti_or(a, "coded", -1);
         coded = (pin >= 0) ? (pin != 0 ? 1L : 0L) : (msg_b >= ar_coded_min_bytes() ? 1L : 0L);
     }
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
     if (coded) {
-        R4dArCfg cfgv;
-        r4d_cfg_ar(a, &cfgv);
         c.nthreads = R4D_AR_CODED_THREADS;
         if (cfgv.nblocks <= 0) {
-            int nb = nb_for(words16, R4D_AR_CODED_NB_CAP);
+            const int cap = c.in->host ? R4D_AR_CODED_HOST_NB_CAP : R4D_AR_CODED_NB_CAP;
+            int nb = nb_for(words16, cap);
             if (nb > c.in->max_blocks) nb = c.in->max_blocks;
             c.nblocks = nb;
+        }
+    } else if (c.in->dtype == 0 && words16 <= 512) {
+        long long v = 0;
+        if (cfgv.nblocks <= 0) {
+            c.nblocks = (words16 >= 2) ? 2 : 1;
+            if (c.nblocks > c.in->max_blocks) c.nblocks = c.in->max_blocks;
+        }
+        if (!rad_args_geti(a, "nthreads", &v) || v <= 0) {
+            c.nthreads = 256;
         }
     }
     R4D_TRY("ar_oneshot_2rank_exact",

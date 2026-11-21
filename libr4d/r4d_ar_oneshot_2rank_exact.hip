@@ -613,6 +613,39 @@ __device__ __forceinline__ int4 r4d_arc2_get(const R4dArc2& s, int k0) {
   return r4d_arc_dec(w, base);
 }
 
+// Hash and decode this lane's chunk of the wave's chunks [k0, k0 + 32) in a single pass over the
+// slot: hides lane shuffles and decode behind host-mailbox PCIe reads without mirroring coded bytes.
+__device__ __forceinline__ int4 r4d_arc2_sum_dec(const R4dArc2& s, int k0, unsigned& hh) {
+  const int lane = (int)(threadIdx.x & 31u);
+  const unsigned bw = s.bases[k0 >> 5];
+  unsigned h = lane == 0 ? r4d_archk_mix(bw, R4D_ARC2_BASES + (unsigned)(k0 >> 5)) : 0u;
+  unsigned ld[3];
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const unsigned at = 3u * (unsigned)k0 + (unsigned)(32 * j + lane);
+    const unsigned pv = s.packed[at];
+    ld[j] = pv;
+    h += r4d_archk_mix(pv, at);
+  }
+  const unsigned base = (bw >> ((lane >> 3) * 8)) & 0xffu;
+  unsigned sv = 0u;
+  if (base == 0xFFu) {
+    sv = s.spill[k0 + lane];
+    h += r4d_archk_mix(sv, R4D_ARC2_SPILL + (unsigned)(k0 + lane));
+  }
+  hh += h;
+  unsigned w[3];
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    const int q = 3 * lane + i, sl = q & 31, j = q >> 5;
+    const unsigned a0 = r4d_arc_shfl(ld[0], sl), a1 = r4d_arc_shfl(ld[1], sl);
+    const unsigned a2 = r4d_arc_shfl(ld[2], sl);
+    w[i] = j == 0 ? a0 : j == 1 ? a1 : a2;
+  }
+  if (base == 0xFFu) return make_int4((int)w[0], (int)w[1], (int)w[2], (int)sv);
+  return r4d_arc_dec(w, base);
+}
+
 // r4d_ar_hc_write_kernel and r4d_ar_gather_hc_write_kernel with the coded push. MODE 0: `y` is the
 // message (the plain write); 1: the gather in front, its slot table in LDS; 2: the gather in front
 // by the inverse table. Blocks own whole waves' chunks (the launcher: n16 and the block size are
@@ -1240,7 +1273,7 @@ static inline bool ar_exact_coded_ok(long n16, long slot_stride16) {
 
 template <typename T, int LANES, class CH>
 __global__ void r4d_ar_oneshot_2rank_exact_reg_kernel(
-    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    const int4* in4, int4* peer_base, const int4* my_base, int4* out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n16, int slot_stride16, int drain, unsigned int nbw) {
   r4d_ar_link_wake(peer_flags, nbw);
@@ -1274,9 +1307,10 @@ __global__ void r4d_ar_oneshot_2rank_exact_reg_kernel(
 
 template <bool MIRROR, class CH>
 __global__ void r4d_ar_oneshot_2rank_exact_coded_kernel(
-    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    const int4* in4, int4* peer_base, const int4* my_base, int4* out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n16, int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
+  r4d_ar_link_wake(peer_flags, nbw);
   if (CH::on) r4d_chain_wait();
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
@@ -1286,8 +1320,6 @@ __global__ void r4d_ar_oneshot_2rank_exact_coded_kernel(
   const char* ms_raw = reinterpret_cast<const char*>(my_base + (size_t)slot * slot_stride16);
   const R4dArc2 ps = r4d_arc2_at(peer_base + (size_t)slot * slot_stride16, n16);
   const R4dArc2 ms = r4d_arc2_at(ms_raw, n16);
-  const long md = MIRROR ? r4d_archk_md(stage, my_base) : 0L;
-  const R4dArc2 ms_dec = MIRROR ? r4d_arc2_at(r4d_archk_moved(ms_raw, md), n16) : ms;
 
   const int w = ((n16 + nb - 1) / nb + 31) & ~31;
   int start = b * w; if (start > n16) start = n16;
@@ -1304,30 +1336,55 @@ __global__ void r4d_ar_oneshot_2rank_exact_coded_kernel(
     hck += r4d_arc2_put(ps, k - lane, in4[k]);
   r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s, drain == 4);
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  else if (drain == 3 || drain == 4) asm volatile("s_wait_storecnt 0x0" ::: "memory");
   __syncthreads();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
     if (drain != 4) store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_SYSTEM), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
   if (acq) __threadfence_system();
-  r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& hh) {
+  if constexpr (MIRROR) {
+    int4* const stg4 = reinterpret_cast<int4*>(stage) + (size_t)slot * slot_stride16;
+    const uintptr_t in_lo = reinterpret_cast<uintptr_t>(in4);
+    const uintptr_t out_lo = reinterpret_cast<uintptr_t>(out4);
+    const size_t bytes = (size_t)n16 * sizeof(int4);
+    const bool use_stg = (in_lo < out_lo + bytes) && (out_lo < in_lo + bytes);
+    int4* const dst = use_stg ? stg4 : out4;
+    r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& hh) {
+      for (int k = start + tid; k < end; k += nt) {
+        const int4 pv = r4d_arc2_sum_dec(ms, k - lane, hh);
+        dst[k] = vadd<__hip_bfloat16, 8>(in4[k], pv);
+      }
+    });
+    if (use_stg) {
+      int k = start + tid;
+      for (; k + 3 * nt < end; k += 4 * nt) {
+        const int4 v0 = stg4[k], v1 = stg4[k + nt], v2 = stg4[k + 2 * nt], v3 = stg4[k + 3 * nt];
+        out4[k] = v0; out4[k + nt] = v1; out4[k + 2 * nt] = v2; out4[k + 3 * nt] = v3;
+      }
+      for (; k < end; k += nt) out4[k] = stg4[k];
+    }
+  } else {
+    r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& hh) {
+      for (int k = start + tid; k < end; k += nt)
+        hh += r4d_arc2_sum_keep<false>(ms, k - lane, 0L);
+    });
     for (int k = start + tid; k < end; k += nt)
-      hh += r4d_arc2_sum_keep<MIRROR>(ms, k - lane, md);
-  });
-  for (int k = start + tid; k < end; k += nt)
-    out4[k] = vadd<__hip_bfloat16, 8>(in4[k], r4d_arc2_get(ms_dec, k - lane));
+      out4[k] = vadd<__hip_bfloat16, 8>(in4[k], r4d_arc2_get(ms, k - lane));
+  }
   if (CH::on) r4d_chain_done();
 }
 
 template <bool MIRROR, class CH>
 __global__ void r4d_ar_oneshot_2rank_exact_coded_staged_kernel(
-    const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
+    const int4* in4, int4* peer_base, const int4* my_base, int4* out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n16, int slot_stride16, int drain, int acq, unsigned int nbw, long stage, int S) {
   if (CH::on) r4d_chain_wait();
@@ -1405,6 +1462,14 @@ __global__ void r4d_ar_oneshot_2rank_exact_coded_staged_kernel(
   if (CH::on) r4d_chain_done();
 }
 
+static int ar_exact_coded_stages(int n16, int nb, unsigned nbw, bool host) {
+  if (g_ar_stages_pin >= 0 || !host) return ar_coded_stages(n16, nb, nbw, false);
+  /* On a host mailbox, staging adds S*nb system-scope GL2 writebacks and stalls the early
+   * rank's TX whenever arrival skew exceeds 2/S of the push; single-phase (S=0) overlaps
+   * arrival skew with TX and runs ~240 us/call faster in prefill. */
+  return 0;
+}
+
 void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_flags,
                             long my_flags, long seq_ctrs, long slot_stride16,
                             long inp, long out, long n_elem, long dtype,
@@ -1434,7 +1499,7 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
 
   if (coded && dtype == 0 && ar_exact_coded_ok(n16, slot_stride16)) {
     if (nb > n16 / 32) nb = n16 / 32;
-    const int S = (drain == 4) ? 0 : ar_coded_stages(n16, nb, nbw, false);
+    const int S = (drain == 4) ? 0 : ar_exact_coded_stages(n16, nb, nbw, stage != 0);
     const bool mirror = stage != 0;
 #define LKC(CH_, MIR_) r4d_ar_oneshot_2rank_exact_coded_kernel<MIR_, CH_><<<nb, nt, 0, st>>>( \
     (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,              \
@@ -1456,9 +1521,9 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
     return;
   }
 
-  /* The register form, P2P instances only like the fused writes' (ar_reg_form): its
-   * handshake has no mirror, and on a host mailbox it hangs (ar_two_rank_late, ~1 run in 3). */
-  if (!acq && !stage && g_ar_form != 0 && (n16 + nb - 1) / nb <= nt) {
+  /* The register form: reads ms[k] once directly into registers, so no VRAM mirror is needed on
+   * host mailboxes either, and r4d_ar_word_handshake drains storecnt on drain == 4. */
+  if (!acq && g_ar_form != 0 && (n16 + nb - 1) / nb <= nt) {
 #define LKR(T, LN, CH_) r4d_ar_oneshot_2rank_exact_reg_kernel<T, LN, CH_><<<nb, nt, 0, st>>>( \
     (const int4*)inp, (int4*)peer_scratch, (const int4*)my_scratch, (int4*)out,               \
     (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, n16,                     \

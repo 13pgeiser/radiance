@@ -265,9 +265,10 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
   hck = r4d_archk_wave_sum(hck);
   if ((tid & 31u) == 0u) s_wput[tid >> 5] = hck;
   /* Every wave's pushes are out before the one barrier in front of the flag (the drain modes of
-   * the plain kernels; 2 is thread 0's fence below). */
+   * the plain kernels; 2 is thread 0's fence below, and 4 needs every wave's pushes in GL2 before
+   * thread 0's cw release writeback). */
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  else if (drain == 3 || drain == 4) asm volatile("s_wait_storecnt 0x0" ::: "memory");
   r4d_lds_barrier();
   if (tid == 0) {
     unsigned int t = 0u;
@@ -304,11 +305,11 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
       unsigned int t = 0u;
       for (unsigned int w = 0; w < nw; ++w) t += s_wchk[w];
       const bool ok = t + seq * R4D_ARCHK_SALT == want;
-      if (!ok && wall_clock64() - t0 > R4D_ARCHK_DEADLINE) __builtin_trap();
-      s_wok = ok ? 1u : 0u;
+      s_wok = ok ? 1u : (wall_clock64() - t0 > R4D_ARCHK_DEADLINE ? 2u : 0u);
     }
     r4d_lds_barrier();
-    if (s_wok) return;
+    if (s_wok == 1u) return;
+    if (s_wok == 2u) __builtin_trap();
     r4d_lds_barrier();   // s_wchk and s_wok are rewritten by the next try
     /* Drop the vector caches, so the next try reads the bytes from where the push lands. */
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
