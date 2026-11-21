@@ -293,6 +293,46 @@ TEST(a_gemma4_e4b_checkpoint_selects_the_bf16_plugin_on_its_own) {
 }
 
 /* The 26B-A4B/31B shape declares neither key and keeps the bare descriptor arch/gemma4 owns. */
+/* The loop checkpoint's model type is `inkling2_loop`; its architecture id is the plugin's, the
+ * same id the release's `inkling2` checkpoints select. */
+TEST(an_inkling2_loop_checkpoint_selects_the_inkling2_plugin) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"inkling2_loop\",\"hidden_size\":64,\"num_hidden_layers\":24}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("inkling2"));
+}
+
+/* A full-attention layer's K convolution is stored lag-major, static_w [k, C]: row `lag` multiplies
+ * the input `lag` steps back. The importer reads it as causal_conv1d's [C, k] with the current tap
+ * last, so w[c][j] = static_w[k - 1 - j][c]. Each element here encodes its own (lag, channel). */
+TEST(an_inkling2_static_w_conv_is_its_conv1d_layout) {
+    const int64_t k = 4, C = 3;
+    T s{ "m.attn.k_sconv.static_w", "F32", { k, C }, std::vector<uint8_t>((size_t)(k * C * 4)) };
+    for (int64_t lag = 0; lag < k; ++lag)
+        for (int64_t c = 0; c < C; ++c) {
+            const float v = (float)(10 * lag + c);
+            std::memcpy(s.bytes.data() + (size_t)((lag * C + c) * 4), &v, 4);
+        }
+    const std::string dir = write_checkpoint({ s },
+        "{\"model_type\":\"inkling2_loop\",\"hidden_size\":64,\"num_hidden_layers\":24}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("kc", RAD_MAP_COPY, { "m.attn.k_sconv.weight" }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "kc", false, &w, &why), RAD_OK);
+    CHECK_EQ(w.rows, C);
+    CHECK_EQ(w.cols, k);
+    std::vector<float> f((size_t)k);
+    for (int64_t c = 0; c < C; ++c) {
+        REQUIRE_EQ(ckpt_rows_f32(w, c, 1, f.data(), &why), RAD_OK);
+        for (int64_t j = 0; j < k; ++j)
+            CHECK_EQ(f[(size_t)j], (float)(10 * (k - 1 - j) + c));
+    }
+}
+
 TEST(a_gemma4_31b_checkpoint_keeps_the_bare_descriptor) {
     const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
         "{\"model_type\":\"gemma4\",\"text_config\":{\"hidden_size\":5376,"
@@ -3735,7 +3775,7 @@ std::string per_tensor_dir(const std::vector<T>& ts) {
 
 }  /* namespace */
 
-TEST(an_inkling_nvfp4_expert_is_its_codes_scales_and_level_as_shipped) {
+TEST(an_inkling_nvfp4_expert_is_its_regrouped_codes_scales_and_level) {
     std::vector<T> ts;
     ts.push_back(bf16("n.weight", { 4 }, 1.0f));
     add_nvfp4_stack(&ts, "m.experts.w13", 2, 4, 32, { 3.0f, 6.0f }, 2.0f);
@@ -3763,17 +3803,22 @@ TEST(an_inkling_nvfp4_expert_is_its_codes_scales_and_level_as_shipped) {
     CHECK(rad_enc_valid(&w.enc));
     REQUIRE_EQ(w.levels.size(), (size_t)1);
 
-    /* plane 0 is expert 1's codes as shipped, plane 1 its scales as shipped, plane 2 its level:
-     * amax 6 over the divisor 2 */
+    /* Plane 0 is expert 1's codes and plane 1 its scales, with the rows regrouped from the
+     * checkpoint's interleaved gate and up rows: [gate 0, up 0, gate 1, up 1] becomes
+     * [gate 0, gate 1, up 0, up 1], the source row order {0, 2, 1, 3}. Plane 2 is its level:
+     * amax 6 over the divisor 2, unchanged. */
     const T& cw = ts[1];
     const T& sw = ts[2];
     const size_t eb = 4 * 16, sb = 4 * 2;   /* one expert's codes and scales, in bytes */
+    const int perm[4] = { 0, 2, 1, 3 };
     std::vector<uint8_t> cp(eb), sp(sb), lp(4);
     REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 4, cp.data(), &why), RAD_OK);
     REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 4, sp.data(), &why), RAD_OK);
     REQUIRE_EQ(ckpt_plane_rows(w, 2, 0, 1, lp.data(), &why), RAD_OK);
-    CHECK_EQ(std::memcmp(cp.data(), cw.bytes.data() + eb, eb), 0);
-    CHECK_EQ(std::memcmp(sp.data(), sw.bytes.data() + sb, sb), 0);
+    for (int r = 0; r < 4; ++r) {
+        CHECK_EQ(std::memcmp(cp.data() + r * 16, cw.bytes.data() + eb + perm[r] * 16, 16), 0);
+        CHECK_EQ(std::memcmp(sp.data() + r * 2, sw.bytes.data() + sb + perm[r] * 2, 2), 0);
+    }
     float level;
     std::memcpy(&level, lp.data(), 4);
     CHECK_EQ(level, 3.0f);
@@ -3784,10 +3829,11 @@ TEST(an_inkling_nvfp4_expert_is_its_codes_scales_and_level_as_shipped) {
     REQUIRE_EQ(ckpt_rows_f32(w, 2, 1, f.data(), &why), RAD_OK);
     int bad = 0;
     for (int64_t k = 0; k < 32; ++k) {
-        const uint8_t byte = cw.bytes[(size_t)(eb + 2 * 16 + k / 2)];
+        /* the regrouped row 2 is the source's row 1 (up 0) */
+        const uint8_t byte = cw.bytes[(size_t)(eb + 1 * 16 + k / 2)];
         const uint8_t c = (uint8_t)(k % 2 ? byte >> 4 : byte & 15);
         const float code = c & 8 ? -kMag[c & 7] : kMag[c & 7];
-        const float sc = rad_fp8e4m3_to_f32(sw.bytes[(size_t)(sb + 2 * 2 + k / 16)]);
+        const float sc = rad_fp8e4m3_to_f32(sw.bytes[(size_t)(sb + 1 * 2 + k / 16)]);
         if (f[(size_t)k] != code * sc * level) ++bad;
     }
     CHECK_EQ(bad, 0);
@@ -3823,6 +3869,65 @@ TEST(an_inkling_mxfp8_expert_is_its_e4m3_codes_and_e8m0_exponents) {
     const size_t eb = 4 * 32;
     for (int64_t i = 0; i < 4 * 32; ++i)
         if (f[(size_t)i] != 2.0f * rad_fp8e4m3_to_f32(ts[0].bytes[eb + (size_t)i])) ++bad;
+    CHECK_EQ(bad, 0);
+}
+
+/* A bf16 stack of two experts, [E, 4, 3], whose element (e, r, c) is e * 100 + r * 10 + c. The
+ * checkpoint interleaves gate and up (row 2i gate, 2i+1 up); the importer must read
+ * [gate 0, gate 1, up 0, up 1] for every expert, so the source rows are {0, 2, 1, 3}. */
+TEST(an_inkling_bf16_expert_stack_is_regrouped_gate_then_up) {
+    T w{ "m.experts.w13_weight", "BF16", { 2, 4, 3 }, {} };
+    for (int64_t e = 0; e < 2; ++e)
+        for (int64_t r = 0; r < 4; ++r)
+            for (int64_t c = 0; c < 3; ++c) {
+                uint16_t b = 0;
+                rad_store_f32(&b, RAD_BF16, 0, (float)(e * 100 + r * 10 + c));
+                w.bytes.push_back((uint8_t)(b & 0xff));
+                w.bytes.push_back((uint8_t)(b >> 8));
+            }
+    std::vector<T> ts{ w };
+    const std::string dir = fresh_dir();
+    write_shard(dir + "/model.safetensors", ts);
+    write_file(dir + "/config.json", "{\"model_type\":\"inkling2\",\"hidden_size\":3}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    const SrcTensor* t = ck.find("m.experts.w13_weight");
+    REQUIRE(t != nullptr);
+    const int perm[4] = { 0, 2, 1, 3 };
+    int bad = 0;
+    for (int64_t e = 0; e < 2; ++e)
+        for (int64_t r = 0; r < 4; ++r)
+            for (int64_t c = 0; c < 3; ++c) {
+                const float want = (float)(e * 100 + perm[r] * 10 + c);
+                const float got = rad_load_f32(t->data, RAD_BF16, (e * 4 + r) * 3 + c);
+                if (got != want) ++bad;
+            }
+    CHECK_EQ(bad, 0);
+}
+
+/* An MXFP8 stack's e4m3 codes regroup row by row like the bf16 stack's, and the ue8m0 exponents
+ * (one row of the scale plane per code row) move with them. */
+TEST(an_inkling_mxfp8_w13_stack_is_regrouped_with_its_exponents) {
+    std::vector<T> ts;
+    add_mxfp8_stack(&ts, "m.experts.w13", 2, 4, 32);
+    const std::string dir = fresh_dir();
+    write_shard(dir + "/model.safetensors", ts);
+    write_file(dir + "/config.json", "{\"model_type\":\"inkling2\",\"hidden_size\":32}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    const T& src = ts[0];
+    const SrcTensor* codes = ck.find("m.experts.w13_weight");
+    const SrcTensor* exps = ck.find("m.experts.w13_weight_scale");
+    REQUIRE(codes != nullptr && exps != nullptr);
+    const int perm[4] = { 0, 2, 1, 3 };
+    int bad = 0;
+    for (int64_t e = 0; e < 2; ++e)
+        for (int64_t r = 0; r < 4; ++r) {
+            const uint8_t* got = static_cast<const uint8_t*>(codes->data) + (e * 4 + r) * 32;
+            if (std::memcmp(got, src.bytes.data() + (e * 4 + perm[r]) * 32, 32) != 0) ++bad;
+            const uint8_t* g = static_cast<const uint8_t*>(exps->data) + (e * 4 + r) * 1;
+            if (*g != (uint8_t)(127 + e)) ++bad;
+        }
     CHECK_EQ(bad, 0);
 }
 

@@ -257,6 +257,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         if (out->arch == "gemma4unified") out->arch = "gemma4";
         /* Nemotron-H Omni wraps a Nemotron-H Puzzle text model (`llm_config`) the same way. */
         if (out->arch == "nemotronhomni") out->arch = "nemotronh";
+        /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is
+         * read from loop_config, the schedule the rest of the family runs. */
+        if (out->arch == "inkling2loop") out->arch = "inkling2";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -1201,6 +1204,10 @@ int Checkpoint::open_safetensors(const std::string& path) {
             fp8_bc_ = c;
         }
     }
+    if (meta_.arch == "inkling2") {
+        RAD_TRY(regroup_inkling_w13());
+        RAD_TRY(regroup_inkling_static_w());
+    }
     detect_import();
     meta_.finish();
     return RAD_OK;
@@ -1309,6 +1316,80 @@ bool Checkpoint::detect_per_tensor() {
     }
     import_ = Import::PerTensor;
     return true;
+}
+
+/* Inkling 2's routed experts: w13 is [E, 2F, K] with the expert's gate and up rows interleaved
+ * (row 2i the gate's i-th row, 2i+1 the up's), and the engine reads [gate; up] (situ_mul takes the
+ * gate in the first half). The rows are permuted here, once, in an owned copy, so every reader --
+ * the bf16 expert, the NVFP4 and MXFP8 stacks and their scale planes -- sees the regrouped rows.
+ * The codes and their scale rows move together; the per-expert level (amax and denominator) is a
+ * scalar per expert and stays where it is. Only tensors named `experts.w13_weight` and
+ * `experts.w13_weight_scale` are touched, and only in an Inkling 2 checkpoint. */
+int Checkpoint::regroup_inkling_w13() {
+    for (SrcTensor& t : tensors_) {
+        const bool codes = t.name.size() >= 18 &&
+                           t.name.compare(t.name.size() - 18, 18, "experts.w13_weight") == 0;
+        const bool scale = t.name.size() >= 24 &&
+                           t.name.compare(t.name.size() - 24, 24, "experts.w13_weight_scale") == 0;
+        if (!codes && !scale) continue;
+        if (t.shape.size() != 3 || t.shape[0] <= 0 || t.shape[1] <= 0 || t.shape[1] % 2)
+            return RAD_E_SHAPE;
+        if (scale && t.rad_dtype != RAD_F8E4M3 && t.rad_dtype != RAD_U8)
+            return RAD_E_FORMAT;
+        const int64_t E = t.shape[0], N = t.shape[1];
+        const int64_t row = t.bytes / (E * N);
+        if (row <= 0 || row * E * N != t.bytes || !t.data) return RAD_E_SHAPE;
+        auto out = std::make_unique<uint8_t[]>((size_t)t.bytes);
+        const uint8_t* src = static_cast<const uint8_t*>(t.data);
+        for (int64_t e = 0; e < E; ++e)
+            for (int64_t i = 0; i < N / 2; ++i) {
+                std::memcpy(out.get() + (size_t)((e * N + i) * row),
+                            src + (size_t)((e * N + 2 * i) * row), (size_t)row);
+                std::memcpy(out.get() + (size_t)((e * N + N / 2 + i) * row),
+                            src + (size_t)((e * N + 2 * i + 1) * row), (size_t)row);
+            }
+        t.data = out.get();
+        owned_.push_back(std::move(out));
+    }
+    return RAD_OK;
+}
+
+/* Inkling 2's full-attention layers store their K and V short convolutions as `static_w` [k, C]:
+ * row `lag` multiplies the input `lag` steps back, so row 0 is the current tap. Every other conv
+ * weight is causal_conv1d's `[C, 1, k]` with the current tap last (what the plugin and the tiny
+ * model read). The tensor is rewritten here, once, to that layout under the `.weight` name, so the
+ * plugin maps it like the rest: w[c][j] = static_w[k - 1 - j][c]. Only `attn.{k,v}_sconv.static_w`
+ * in an Inkling 2 checkpoint is touched; the name index follows the rename. */
+int Checkpoint::regroup_inkling_static_w() {
+    for (SrcTensor& t : tensors_) {
+        const std::string sfx = ".static_w";
+        const bool conv = t.name.find(".attn.k_sconv.") != std::string::npos ||
+                          t.name.find(".attn.v_sconv.") != std::string::npos;
+        if (!conv || t.name.size() < sfx.size() ||
+            t.name.compare(t.name.size() - sfx.size(), sfx.size(), sfx) != 0)
+            continue;
+        if (t.shape.size() != 2 || t.shape[0] <= 0 || t.shape[1] <= 0 || !t.data || t.bytes <= 0)
+            return RAD_E_SHAPE;
+        const int64_t k = t.shape[0], C = t.shape[1];
+        if (t.bytes % (k * C)) return RAD_E_SHAPE;
+        const int64_t el = t.bytes / (k * C);
+        auto out = std::make_unique<uint8_t[]>((size_t)t.bytes);
+        const uint8_t* src = static_cast<const uint8_t*>(t.data);
+        for (int64_t c = 0; c < C; ++c)
+            for (int64_t j = 0; j < k; ++j)
+                std::memcpy(out.get() + (size_t)((c * k + j) * el),
+                            src + (size_t)(((k - 1 - j) * C + c) * el), (size_t)el);
+        const std::string old = t.name;
+        const std::string neu = old.substr(0, old.size() - sfx.size()) + ".weight";
+        index_.erase(old);
+        index_.emplace(neu, (size_t)(&t - tensors_.data()));
+        index_shard_.emplace(neu, index_shard_[old]);
+        t.name = neu;
+        t.shape = { C, 1, k };
+        t.data = out.get();
+        owned_.push_back(std::move(out));
+    }
+    return RAD_OK;
 }
 
 void Checkpoint::detect_import() {
