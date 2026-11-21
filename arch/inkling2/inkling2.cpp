@@ -1110,6 +1110,30 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 }
 
+/* ============================================================== the reply format
+ * The template writes every message as <|message_ROLE|><|content_KIND|>...<|end_message|>, and a
+ * turn as the model's messages then <|content_model_end_sampling|> (the eos). A reply reads
+ *   <|message_model|><|content_thinking|>REASONING<|end_message|><|message_model|><|content_text|>
+ *   ANSWER<|end_message|><|content_model_end_sampling|>
+ * where <|message_model|> and <|content_text|> render as nothing and the eos ends the turn. The
+ * template analysis finds the reasoning block but reads the answer as plain text, so the answer's
+ * own <|end_message|> stayed in it. With reasoning_anywhere a close with no block open is not part
+ * of the answer, and a block opened later (the template interleaves thinking) is reasoning. No tool
+ * calls: they are JSON in a tag, which the reply parser does not read. */
+static const RadChatFormat* chat_format(const RadModelMeta*) {
+    static const RadChatFormat f = [] {
+        RadChatFormat c{};
+        c.struct_size         = (uint32_t)sizeof(RadChatFormat);
+        c.name                = "plugin:inkling2";
+        c.reasoning_open      = "<|content_thinking|>";
+        c.reasoning_close     = "<|end_message|>";
+        c.reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT;
+        c.reasoning_anywhere  = 1;
+        return c;
+    }();
+    return &f;
+}
+
 }  /* namespace inkling2 */
 
 #ifndef RAD_ARCH_NO_EXPORTS
@@ -1119,4 +1143,5 @@ RAD_ARCH_PLUGIN(inkling2, "inkling2", "", "0.1.0",
                 "Inkling 2 Mini's text backbone: the loop checkpoint's 48 layer applications over 24 "
                 "physical layers, block attention residuals, relative-position attention with a sink, "
                 "stateful short convolutions, controllers and SiTU experts; bf16, one rank")
+RAD_ARCH_CHAT_FORMAT(inkling2)
 #endif
