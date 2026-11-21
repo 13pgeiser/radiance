@@ -5228,6 +5228,12 @@ static const RadConstraint cMoeGemmW4I8[] = {
     C_GE("top_k", 1), C_EQ("group", 128),
     C_IN("dtype", "w4a8i8 w4a8i8h w4nl64a8i8h w4nl32a8i8h"), C_IN("a_group", "128 256"),
 };
+/* NVFP4 experts: K in whole 64s (the scale blob's rows are whole words), the activation's scale
+ * per a whole number of 16-wide groups. Any N: the kernel is a column per thread. */
+static const RadConstraint cMoeGemmNvfp4[] = {
+    C_GE("M", 1), C_GE("N", 1), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_DIV("group", 16), C_IN("dtype", "nvfp4a8i8"),
+};
 /* The bf16 expert GEMM: 64-wide column tiles and 64-deep K passes, one table, no group. */
 static const RadConstraint cMoeGemmBf16[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 65536),
@@ -9197,6 +9203,20 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_moe_gemm_w4a8i8_mod4, r4d_rad_moe_gemm_w4a8_scratch,
   r4d_rad_layout_moe_w4_mod4, r4d_rad_relayout_moe_w4_mod4, nullptr,
   r4d_rad_unrelayout_moe_w4_mod4 },
+
+{ "moe_gemm_nvfp4a8i8", "moe_gemm_q", "moe",
+  "moe_gemm_q over NVFP4 experts against an INT8 activation: e2m1 codes times an E4M3 scale per "
+  "(row, 16 of K) times the expert's f32 level, each 16-wide group's int32 sum folded under its "
+  "scales; one thread a column, one block a sorted row, the same rows and routing as the others",
+  "any N; K a multiple of 64; group a multiple of 16",
+  "i8 activation with an f32 scale per (row, a_group of K), a_group a multiple of 16; nvfp4 "
+  "experts: the codes fp4_e2m1 [N, K] as stored and the joined scale,scale.1 (E4M3 per (row, 16 of "
+  "K) and an f32 level per expert); bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeGemmNvfp4), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_nvfp4a8i8, nullptr,
+  r4d_rad_layout_moe_nvfp4, r4d_rad_relayout_moe_nvfp4, nullptr,
+  r4d_rad_unrelayout_moe_nvfp4 },
 
 { "moe_gemm_bf16", "moe_gemm", "moe",
   "the grouped GEMM with unquantised experts: one run of expert-sorted rows a block, bf16 WMMA over "

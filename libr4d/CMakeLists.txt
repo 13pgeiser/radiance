@@ -218,6 +218,8 @@ set(R4D_UNITS
   # Routed MoE: router, scatter, the grouped block-scaled fp8 GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  # NVFP4 experts against an int8 activation: a plain per-column kernel (no WMMA).
+  "r4d_moe_nvfp4|"
   # Blocks a row keeps for an output buffer, freed with the memory they serve (r4d_keyed.h).
   "r4d_keyed|"
 )

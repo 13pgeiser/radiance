@@ -603,6 +603,15 @@ int     r4d_rad_moe_gemm_i8a8        (const RadArgs*, RadStream);
 int     r4d_rad_moe_gemm_i8a8_mod4   (const RadArgs*, RadStream);
 int     r4d_rad_moe_gemm_w4a8i8      (const RadArgs*, RadStream);
 int     r4d_rad_moe_gemm_w4a8i8_mod4 (const RadArgs*, RadStream);
+/* The grouped GEMM against NVFP4 experts (r4d_moe_nvfp4.hip): e2m1 codes served as stored, the
+ * E4M3 scales and the expert's f32 level in one blob per expert (r4d_layout.cpp, nvfp4). */
+int     r4d_rad_moe_gemm_nvfp4a8i8   (const RadArgs*, RadStream);
+int     r4d_rad_layout_moe_nvfp4     (const RadParam*, int, int, const RadEncoding*, const int*,
+                                      const RadTensor*, int, RadLayout*);
+int     r4d_rad_relayout_moe_nvfp4   (const RadParam*, int, int, const RadEncoding*, const int*,
+                                      const RadTensor*, int, void*, int64_t);
+int     r4d_rad_unrelayout_moe_nvfp4 (const RadParam*, int, int, const RadEncoding*, const int*,
+                                      const void*, int64_t, const RadTensor*, int);
 /* `moe_gemm` at bf16: one weight table of the checkpoint's row-major planes, no scales. Same
  * grouping and three forms; its scratch hook sizes the same run map. */
 int     r4d_rad_moe_gemm_bf16      (const RadArgs*, RadStream);

@@ -1227,6 +1227,27 @@ void format_cases(std::vector<Hand>& hs) {
              .ps("dtype", form == 0 ? "w4a8" : "fp8a8");
             hs.push_back(std::move(h));
         }
+        /* NVFP4 experts: every e2m1 code in turn, an E4M3-shaped scale per 16 of K (here as the
+         * product with the expert's level, the logical form), against an int8 activation at one
+         * scale per 64. The codes are one plane, two a byte, element k in the low nibble. */
+        const int64_t NV = NE / 2;
+        std::vector<uint8_t> codes((size_t)(NV * N * K / 2), 0);
+        for (int64_t i = 0; i < NV * N * K; ++i)
+            rad_store_code(codes.data(), RAD_FP4E2M1, i, (int)((i * 7 + 3) % 16));
+        Hand h("nvfp4 experts, every code, scales per 16 of K, against an int8 activation",
+               "moe_gemm_q", 8e-3);
+        h.dense(RAD_I8, { M, K }, [](int64_t i) { return (float)((i * 37) % 255) - 127.0f; })
+         .dense(RAD_F32, { M, K / 64 }, [](int64_t i) { return 0.01f + 0.003f * (float)i; })
+         .raw(RAD_FP4E2M1, { NV, N, K }, codes.data())
+         .dense(RAD_F32, { NV, N, K / 16 }, [](int64_t i) { return 0.25f + 0.25f * (float)(i % 5); })
+         .idx(sorted)
+         .idx(off)
+         .raw(RAD_FP4E2M1, { NV, N, K }, codes.data())
+         .dense(RAD_F32, { NV, N, K / 16 }, [](int64_t i) { return 0.5f + 0.125f * (float)(i % 3); })
+         .dense(RAD_BF16, { T, N }, zero, true)
+         .pi("M", M).pi("N", N).pi("K", K).pi("n_expert", NE).pi("top_k", TOPK)
+         .pi("group", 64).ps("a_order", "token").ps("dtype", "nvfp4a8i8");
+        hs.push_back(std::move(h));
     }
 }
 
