@@ -257,6 +257,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         if (out->arch == "gemma4unified") out->arch = "gemma4";
         /* Nemotron-H Omni wraps a Nemotron-H Puzzle text model (`llm_config`) the same way. */
         if (out->arch == "nemotronhomni") out->arch = "nemotronh";
+        /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is
+         * read from loop_config, the schedule the rest of the family runs. */
+        if (out->arch == "inkling2loop") out->arch = "inkling2";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 

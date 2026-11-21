@@ -293,6 +293,16 @@ TEST(a_gemma4_e4b_checkpoint_selects_the_bf16_plugin_on_its_own) {
 }
 
 /* The 26B-A4B/31B shape declares neither key and keeps the bare descriptor arch/gemma4 owns. */
+/* The loop checkpoint's model type is `inkling2_loop`; its architecture id is the plugin's, the
+ * same id the release's `inkling2` checkpoints select. */
+TEST(an_inkling2_loop_checkpoint_selects_the_inkling2_plugin) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"inkling2_loop\",\"hidden_size\":64,\"num_hidden_layers\":24}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("inkling2"));
+}
+
 TEST(a_gemma4_31b_checkpoint_keeps_the_bare_descriptor) {
     const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
         "{\"model_type\":\"gemma4\",\"text_config\":{\"hidden_size\":5376,"
