@@ -58,7 +58,7 @@ static const int kExpGroup = 128;     /* a quantised expert's int8 activation: o
 /* How a layer's routed experts are stored, read from the checkpoint's own tensors (the importer
  * takes each tensor's form from hf_quant_config.json's parameter groups, and a recipe's rules name
  * the form they produce). */
-enum ExpertForm { kExpBf16 = 0, kExpNvfp4 = 1, kExpI8 = 2 };
+enum ExpertForm { kExpBf16 = 0, kExpNvfp4 = 1, kExpI8 = 2, kExpW4 = 3, kExpW4nl64 = 4 };
 
 struct Layer {
     bool    full = false;
@@ -250,6 +250,24 @@ static int expert_form(RadBuilder* b, const char* src, int* form) {
         std::strcmp(e.transform, "fwht128") == 0) {
         *form = kExpI8;
         return RAD_OK;
+    }
+    /* rotated symmetric int4 codes at a bf16 scale per (row, 128 of K): w4a8i8h */
+    if (rad_enc_is(&e, "affine") && e.n_planes == 2 && e.plane[0].dtype == RAD_I4 && sc &&
+        sc->dtype == RAD_BF16 && sc->block[0] == 1 && sc->block[1] == kExpGroup &&
+        std::strcmp(e.transform, "fwht128") == 0) {
+        *form = kExpW4;
+        return RAD_OK;
+    }
+    /* rotated u4 w4nl codebook with e4m3 scale per (row, 64 of K) under fixed f32 level: w4nl64a8i8h */
+    if (rad_enc_is(&e, "affine") && e.n_planes == 4 && sc && sc->dtype == RAD_F8E4M3 &&
+        sc->block[0] == 1 && sc->block[1] == 64 && s2 && s2->dtype == RAD_F32 &&
+        s2->block[0] == 0 && s2->block[1] == 0 && std::strcmp(e.transform, "fwht128") == 0) {
+        const RadEncPlane* tb = rad_enc_plane(&e, "table");
+        if (tb && tb->kind == RAD_PLANE_TABLE && tb->dtype == RAD_F32 && tb->extent[0] == 1 &&
+            tb->extent[1] == 16 && e.plane[0].dtype == RAD_U4) {
+            *form = kExpW4nl64;
+            return RAD_OK;
+        }
     }
     char en[256];
     rad_enc_format(&e, en, sizeof en);
@@ -790,13 +808,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     return RAD_E_INVAL;
                 }
                 const bool nv = L.ex_form == kExpNvfp4;
-                const uint32_t cdt = nv ? RAD_FP4E2M1 : RAD_I8;
-                const uint32_t sdt = nv ? RAD_F8E4M3 : RAD_BF16;
-                const char* splanes = nv ? "scale,scale.1" : "scale";
-                /* A scale view over both planes (NVFP4's e4m3 and its level) is declared at the logical
-                 * extent, as the codebook forms' are: the layout hook reads the stored [N, K/16] plane.
-                 * The i8 form's one scale plane is declared at its own [N, K/128]. */
-                const int64_t sg = nv ? 1 : kExpGroup;
+                const bool w4nl = L.ex_form == kExpW4nl64;
+                const bool w4 = L.ex_form == kExpW4;
+                const uint32_t cdt = nv ? RAD_FP4E2M1 : w4nl ? RAD_U4 : w4 ? RAD_I4 : RAD_I8;
+                const char* cplanes = w4nl ? "codes,table" : "codes";
+                const uint32_t sdt = (nv || w4nl) ? RAD_F8E4M3 : RAD_BF16;
+                const char* splanes = (nv || w4nl) ? "scale,scale.1" : "scale";
+                /* A scale view over both planes (NVFP4/w4nl64's e4m3 and its level) is declared at
+                 * the logical extent; i8/w4's one scale plane is declared at [N, K/128]. */
+                const int64_t sg = (nv || w4nl) ? 1 : kExpGroup;
                 /* Under tensor parallelism gate_up is two stacked parts of the class's width, cut by
                  * rows, and down is cut by columns; the scale views take the same cut in their own
                  * units (the NVFP4 view is at the logical extent, the i8 plane at one column a 128). */
@@ -809,7 +829,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             const int64_t N = gu ? 2 * L.fq[q] : m.H, K = gu ? m.H : L.fq[q];
                             const int64_t parts[2] = { L.fq[q], L.fq[q] };
                             const char* w = nm.f("blk.%d.e%lld.%s", l, (long long)e, leg);
-                            wc[(size_t)e] = decl_view(b, w, nullptr, "codes", cdt, {N, K},
+                            wc[(size_t)e] = decl_view(b, w, nullptr, cplanes, cdt, {N, K},
                                                       RAD_ACCESS_PER_TOKEN, gu ? sh_row : sh_col,
                                                       grp_expert_slot(l, (int)e, slot),
                                                       gu && split ? parts : nullptr, gu && split ? 2 : 0);
@@ -1267,7 +1287,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  * int8 layers take the Hadamard quantisers. The SiTU product is quantised in the same
                  * pass, so the down projection reads its codes and scales, not a bf16 plane. */
                 const bool nv = L.ex_form == kExpNvfp4;
-                const char* ex_dt = nv ? "nvfp4a8i8" : "i8a8h";
+                const char* ex_dt = nv                     ? "nvfp4a8i8"
+                                  : L.ex_form == kExpW4nl64 ? "w4nl64a8i8h"
+                                  : L.ex_form == kExpW4     ? "w4a8i8h"
+                                                            : "i8a8h";
                 L.op_q8 = rw(b, RAD_OP(b, nv ? "quant_act_i8g" : "had_quant_act_i8g",
                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", m.H),
                                                   RAD_INT("group", kExpGroup), RAD_STR("dtype", "bf16")),
