@@ -48,6 +48,16 @@ static inline void scale_row(float* v, int64_t n, float s) {
     for (; i < n; ++i) v[i] *= s;
 }
 
+/* The rotated per-row int8 forms store their codes in the card's step order (libref's
+ * i8_step_pos): byte c of each sixteen holds column c with bits 2 and 3 swapped, so the two middle
+ * quarters of every step trade places. Permuting the values before the encode is the same
+ * permutation of the codes (each code depends only on its own value and the row's scale, and the
+ * amax is order-free), so the stored bytes are libref's. */
+static inline void i8_step_perm(float* v, int64_t n) {
+    for (int64_t k = 0; k < n; k += 16)
+        for (int64_t j = 0; j < 4; ++j) std::swap(v[k + 4 + j], v[k + 8 + j]);
+}
+
 /* ------------------------------------------------------------------ quant_act_i8 */
 /* libref's arithmetic (ref_quant.cpp): one scale per row, max(amax, 1e-8) / 127, codes rounded to
  * nearest even and stored in the step order, the middle two dwords of every 16-byte step
@@ -144,6 +154,7 @@ AVX_KERNEL(had_quant_act_i8) {
     const int64_t g = p_int(a, "group", 0);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (n % 16) return RAD_E_SHAPE;                 /* whole steps, as libref */
     const int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows) return RAD_E_SHAPE;
     const float norm = 1.0f / std::sqrt((float)g);
@@ -156,6 +167,7 @@ AVX_KERNEL(had_quant_act_i8) {
             const float* v = in_row(x, rowoff(x, r, n), n, buf);
             if (v != buf) std::memcpy(buf, v, (size_t)n * sizeof(float));
             fwht_row(buf, n, g);
+            i8_step_perm(buf, n);
             const float amax = row_amax(buf, n);
             cvt_scaled_f32_to_i8(buf, amax > 0.0f ? 127.0f / amax : 0.0f,
                                  (int8_t*)byte_at(q->data, q->dtype, rowoff(q, r, n)), n);
@@ -172,6 +184,7 @@ AVX_KERNEL(had_quant_act_i8) {
         const float* v = in_row(x, rowoff(x, r, n), n, buf);
         if (v != buf) std::memcpy(buf, v, (size_t)n * sizeof(float));
         fwht_row(buf, n, g);
+        i8_step_perm(buf, n);
         const float amax = row_amax(buf, n);
         scale_row(buf, n, amax > 0.0f ? 127.0f / amax : 0.0f);
         out_row(q, rowoff(q, r, n), n, buf);
@@ -200,6 +213,7 @@ AVX_KERNEL(rmsnorm_had_quant_i8) {
     const float wadd = p_f32(a, "wadd", 0.0f);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (n % 16) return RAD_E_SHAPE;                 /* whole steps, as libref */
     const int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows || numel(w) < n) return RAD_E_SHAPE;
     if (res && numel(res) < rows * n) return RAD_E_SHAPE;
@@ -251,6 +265,7 @@ AVX_KERNEL(rmsnorm_had_quant_i8) {
         if (ob) out_row(ob, rowoff(ob, r, n), n, buf);   /* post-norm, pre-rotation */
 
         fwht_row(buf, n, g);
+        i8_step_perm(buf, n);
         const float amax = row_amax(buf, n);
         scale_row(buf, n, amax > 0.0f ? 127.0f / amax : 0.0f);
         out_row(q, rowoff(q, r, n), n, buf);
@@ -280,6 +295,7 @@ AVX_KERNEL(gated_had_quant_i8) {
     if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
     if (g > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (n % 16) return RAD_E_SHAPE;                 /* whole steps, as libref */
     const int64_t rows = numel(q) / n;
     if (rows <= 0 || numel(s) < rows) return RAD_E_SHAPE;
     if (numel(ga) < rows * (up ? n : 2 * n)) return RAD_E_SHAPE;
@@ -316,6 +332,7 @@ AVX_KERNEL(gated_had_quant_i8) {
         }
 
         fwht_row(out, n, g);
+        i8_step_perm(out, n);
         const float amax = row_amax(out, n);
         scale_row(out, n, amax > 0.0f ? 127.0f / amax : 0.0f);
         out_row(q, rowoff(q, r, n), n, out);

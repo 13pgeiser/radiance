@@ -3105,10 +3105,12 @@ TEST(op_quant_act_i8g) {
 }
 
 TEST(op_had_quant_act_i8) {
-    /* One rotation block of two: the butterfly is [a+b, a-b]. */
-    T x(RAD_F32, {1, 2}); x.f({1, 3});
-    T q(RAD_I8, {1, 2}), s(RAD_F32, {1});
-    A a; a.t(x).t(q).t(s).i("M", 1).i("n", 2).i("group", 2);
+    /* One rotation block of two: the butterfly is [a+b, a-b]. The row is padded to a whole step of
+     * sixteen; the zeros rotate to zeros and the block's two codes stay at columns 0 and 1, which
+     * the step order leaves in place. */
+    T x(RAD_F32, {1, 16}); x.f({1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T q(RAD_I8, {1, 16}), s(RAD_F32, {1});
+    A a; a.t(x).t(q).t(s).i("M", 1).i("n", 16).i("group", 2);
     CHECK_OK(run("had_quant_act_i8", a));
     /* rotated [4, -2], amax 4, q = round(v * 127/4) = [127, -63.5 -> -64] */
     CHECK_EQ(q.iat(0), 127LL);
@@ -3117,46 +3119,72 @@ TEST(op_had_quant_act_i8) {
     CHECK_NEAR(s.at(0), 4.0f / 127.0f / 1.41421356f, 1e-9);
 }
 
+/* The card's step order, by hand. x = e_4 rotated over one block of sixteen is v_i = (-1)^bit2(i):
+ * -1 at columns 4..7 and 12..15, +1 elsewhere. amax 1, so the codes are +-127, and the step order
+ * (i8_step_pos swaps bits 2 and 3) sends column 4 to byte 8 and 12 to byte 12: bytes 0..7 hold +127
+ * and bytes 8..15 hold -127. Column order would put -127 at bytes 4..7 and 12..15. The scale is
+ * 1/127 / sqrt(16). Also: a row that is not whole steps is refused. */
+TEST(op_had_quant_act_i8_step_order) {
+    T x(RAD_F32, {1, 16}); x.f({0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T q(RAD_I8, {1, 16}), s(RAD_F32, {1});
+    A a; a.t(x).t(q).t(s).i("M", 1).i("n", 16).i("group", 16);
+    CHECK_OK(run("had_quant_act_i8", a));
+    for (int i = 0; i < 8; ++i) CHECK_EQ(q.iat(i), 127LL);
+    for (int i = 8; i < 16; ++i) CHECK_EQ(q.iat(i), -127LL);
+    CHECK_NEAR(s.at(0), 1.0f / 127.0f / 4.0f, 1e-9);
+
+    T x8(RAD_F32, {1, 8}), q8(RAD_I8, {1, 8}), s8(RAD_F32, {1});
+    A b; b.t(x8).t(q8).t(s8).i("M", 1).i("n", 8).i("group", 8);
+    CHECK_EQ(run("had_quant_act_i8", b), RAD_E_SHAPE);
+}
+
 TEST(op_rmsnorm_had_quant_i8) {
-    /* Operand 1 is the optional `residual`; absent here, exercised below. */
-    T x(RAD_F32, {1, 2}); x.f({1, 1});
-    T w(RAD_F32, {2});    w.f({1, 1});
-    T q(RAD_I8, {1, 2}), s(RAD_F32, {1});
-    A a; a.t(x).tnull().t(w).t(q).t(s).i("M", 1).i("n", 2).d("eps", 0).i("group", 2);
+    /* Operand 1 is the optional `residual`; absent here, exercised below. Padded to a step: the
+     * sum of squares is 2 over sixteen, so the rms is sqrt(1/8); normed [s, s, 0...] with s =
+     * sqrt(8); rotated [2s, 0]. */
+    T x(RAD_F32, {1, 16}); x.f({1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T w(RAD_F32, {16});    w.f({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+    T q(RAD_I8, {1, 16}), s(RAD_F32, {1});
+    A a; a.t(x).tnull().t(w).t(q).t(s).i("M", 1).i("n", 16).d("eps", 0).i("group", 2);
     CHECK_OK(run("rmsnorm_had_quant_i8", a));
-    /* rms 1, normed [1,1], rotated [2,0], amax 2 */
+    /* rotated [2*sqrt(8), 0], amax 2*sqrt(8) = 5.657 */
     CHECK_EQ(q.iat(0), 127LL);
     CHECK_EQ(q.iat(1), 0LL);
-    CHECK_NEAR(s.at(0), 2.0f / 127.0f / 1.41421356f, 1e-9);
+    CHECK_NEAR(s.at(0), 4.0f / 127.0f, 1e-6);
 }
 
 /* The fused_add_rms_norm form. The residual add happens first and is written back (which makes
  * `residual` inout and is what the next layer's shortcut reads), and `out_bf16` carries the
- * post-norm, pre-rotation tensor for a layer that also has a bf16 consumer of it. */
+ * post-norm, pre-rotation tensor for a layer that also has a bf16 consumer of it. Padded to a
+ * step as above: the residual sum is [2, 2, 0...], its sum of squares 8 over sixteen, so the
+ * norm is sqrt(2) and the normed values are 2*sqrt(2). */
 TEST(op_rmsnorm_had_quant_i8_residual) {
-    T x(RAD_F32, {1, 2});   x.f({1, 1});
-    T res(RAD_F32, {1, 2}); res.f({1, 1});
-    T w(RAD_F32, {2});      w.f({1, 1});
-    T q(RAD_I8, {1, 2}), s(RAD_F32, {1}), ob(RAD_F32, {1, 2});
-    A a; a.t(x).t(res).t(w).t(q).t(s).t(ob).i("M", 1).i("n", 2).d("eps", 0).i("group", 2);
+    T x(RAD_F32, {1, 16});   x.f({1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T res(RAD_F32, {1, 16}); res.f({1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T w(RAD_F32, {16});      w.f({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+    T q(RAD_I8, {1, 16}), s(RAD_F32, {1}), ob(RAD_F32, {1, 16});
+    A a; a.t(x).t(res).t(w).t(q).t(s).t(ob).i("M", 1).i("n", 16).d("eps", 0).i("group", 2);
     CHECK_OK(run("rmsnorm_had_quant_i8", a));
-    /* residual becomes [2, 2]; rms 2; normed [1, 1]; rotated [2, 0]. */
+    /* residual becomes [2, 2]; rms sqrt(2); normed [2 sqrt2, 2 sqrt2]; rotated [4 sqrt2, 0]. */
     CHECK_EQ(res.at(0), 2.0f);
     CHECK_EQ(res.at(1), 2.0f);
-    CHECK_NEAR(ob.at(0), 1.0f, 1e-6);
-    CHECK_NEAR(ob.at(1), 1.0f, 1e-6);
+    CHECK_NEAR(ob.at(0), 2.0f * std::sqrt(2.0f), 1e-5);
+    CHECK_NEAR(ob.at(1), 2.0f * std::sqrt(2.0f), 1e-5);
     CHECK_EQ(q.iat(0), 127LL);
     CHECK_EQ(q.iat(1), 0LL);
-    CHECK_NEAR(s.at(0), 2.0f / 127.0f / 1.41421356f, 1e-9);
+    CHECK_NEAR(s.at(0), 4.0f / 127.0f, 1e-6);
 }
 
 TEST(op_gated_had_quant_i8) {
-    /* `b` absent is the packed form: `a` is [M, 2n], gate first half, up second. */
-    T gu(RAD_F32, {1, 4}); gu.f({0, 0, 5, 7});     /* gate [0,0], up [5,7] */
-    T q(RAD_I8, {1, 2}), s(RAD_F32, {1});
-    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 2).i("group", 2).s("act", "sigmoid");
+    /* `b` absent is the packed form: `a` is [M, 2n], gate first half, up second. Padded to a step:
+     * the gate is zero, so sigmoid(0)*[5,7] = [2.5, 3.5] in columns 0 and 1 and zeros after. */
+    T gu(RAD_F32, {1, 32});
+    gu.f({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T q(RAD_I8, {1, 16}), s(RAD_F32, {1});
+    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 16).i("group", 2).s("act", "sigmoid");
     CHECK_OK(run("gated_had_quant_i8", a));
-    /* sigmoid(0)*[5,7] = [2.5, 3.5]; rotated [6, -1]; amax 6 */
+    /* rotated [6, -1]; amax 6 */
     CHECK_EQ(q.iat(0), 127LL);
     CHECK_EQ(q.iat(1), (long long)std::nearbyintf(-1.0f * 127.0f / 6.0f));
     CHECK_NEAR(s.at(0), 6.0f / 127.0f / 1.41421356f, 1e-9);
@@ -3164,10 +3192,10 @@ TEST(op_gated_had_quant_i8) {
     /* The split form: the same numbers from two operands, with `mode` as libr4d's integer spelling
      * of the same activation. The two readings must agree, or the schema's union of them would
      * mean two different ops. */
-    T ga(RAD_F32, {1, 2}); ga.f({0, 0});
-    T up(RAD_F32, {1, 2}); up.f({5, 7});
-    T q2(RAD_I8, {1, 2}), s2(RAD_F32, {1});
-    A b; b.t(ga).t(up).t(q2).t(s2).i("M", 1).i("n", 2).i("group", 2).i("mode", 1);
+    T ga(RAD_F32, {1, 16}); ga.f({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T up(RAD_F32, {1, 16}); up.f({5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T q2(RAD_I8, {1, 16}), s2(RAD_F32, {1});
+    A b; b.t(ga).t(up).t(q2).t(s2).i("M", 1).i("n", 16).i("group", 2).i("mode", 1);
     CHECK_OK(run("gated_had_quant_i8", b));
     CHECK_EQ(q2.iat(0), 127LL);
     CHECK_EQ(q2.iat(1), (long long)std::nearbyintf(-1.0f * 127.0f / 6.0f));
@@ -3175,11 +3203,14 @@ TEST(op_gated_had_quant_i8) {
 }
 
 TEST(op_gated_had_quant_i8_situ) {
-    /* One element, so the rotation is the identity: the code is the sign and the scale is |v|/127,
-     * with v = gcap tanh(g/gcap) sigmoid(g) ucap tanh(u/ucap) at gate 1, up 2, caps 4 and 25. */
-    T gu(RAD_F32, {1, 2}); gu.f({1.0f, 2.0f});
-    T q(RAD_I8, {1, 1}), s(RAD_F32, {1});
-    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 1).i("group", 1).s("act", "situ")
+    /* One live element, so the rotation is the identity: the code is the sign and the scale is
+     * |v|/127, with v = gcap tanh(g/gcap) sigmoid(g) ucap tanh(u/ucap) at gate 1, up 2, caps 4 and
+     * 25. The other fifteen are zero in gate and up, so they contribute zero to the row. */
+    T gu(RAD_F32, {1, 32});
+    gu.f({1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          2.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    T q(RAD_I8, {1, 16}), s(RAD_F32, {1});
+    A a; a.t(gu).tnull().t(q).t(s).i("M", 1).i("n", 16).i("group", 1).s("act", "situ")
           .d("gate_cap", 4.0).d("up_cap", 25.0);
     CHECK_OK(run("gated_had_quant_i8", a));
     const double sig = 1.0 / (1.0 + std::exp(-1.0));

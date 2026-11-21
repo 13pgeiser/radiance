@@ -104,9 +104,14 @@ int ref_quant_act_i8g(const RadArgs* a, RadStream) {
 
 /* ------------------------------------------------------------------ had_quant_act_i8 */
 /* The rotated int8 row of the had_*_i8 ops: `v(i)` for i < n rotated in blocks of `g`, its codes
- * stored at q[qb + i * qs] against one scale for the whole row (the amax is over the whole rotated
- * row). The rotation is computed twice, for the amax and then for the codes, rather than held.
- * Returns the row's scale, amax / 127 / sqrt(g). */
+ * against one scale for the whole row (the amax is over the whole rotated row). The rotation is
+ * computed twice, for the amax and then for the codes, rather than held. Returns the row's scale,
+ * amax / 127 / sqrt(g).
+ *
+ * The codes are stored in the step order (i8_step_pos), not column order: the card's rotated
+ * quantisers (r4d_gated_had_quant_i8, r4d_rmsnorm_had_quant_i8, r4d_had_quant_act_i8) write
+ * byte i = code of column i8_step_pos(i), and the int8 WMMA reads them so. Needs n a multiple of
+ * 16 (a whole step), which the callers check. */
 template <class V>
 static float had_i8_row(const V& v, int64_t n, int64_t g, const RadTensor* q, int64_t qb,
                         int64_t qs) {
@@ -121,7 +126,8 @@ static float had_i8_row(const V& v, int64_t n, int64_t g, const RadTensor* q, in
     for (int64_t b = 0; b < n; b += g) {
         for (int64_t i = 0; i < g; ++i) buf[i] = v(b + i);
         fwht(buf, g);
-        for (int64_t i = 0; i < g; ++i) st_dt(q->dtype, q->data, qb + (b + i) * qs, buf[i] * inv);
+        for (int64_t i = 0; i < g; ++i)
+            st_dt(q->dtype, q->data, qb + i8_step_pos(b + i) * qs, buf[i] * inv);
     }
     return amax / 127.0f * (1.0f / std::sqrt((float)g));
 }
@@ -133,6 +139,7 @@ int ref_had_quant_act_i8(const RadArgs* a, RadStream) {
     const int64_t g = p_int(a, "group", 0);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (n % 16) return RAD_E_SHAPE;                 /* whole steps, as quant_act_i8 */
     const int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows) return RAD_E_SHAPE;
 
@@ -168,6 +175,7 @@ int ref_rmsnorm_had_quant_i8(const RadArgs* a, RadStream) {
     const float wadd = p_f32(a, "wadd", 0.0f);
     if (n <= 0 || !pow2(g) || n % g != 0) return RAD_E_SHAPE;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (n % 16) return RAD_E_SHAPE;                 /* whole steps, as quant_act_i8 */
     const int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows || numel(w) < n) return RAD_E_SHAPE;
     if (res && numel(res) < rows * n) return RAD_E_SHAPE;
@@ -228,6 +236,7 @@ int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
     if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
     if (g > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (n % 16) return RAD_E_SHAPE;                 /* whole steps, as quant_act_i8 */
     const int64_t rows = numel(q) / n;
     if (rows <= 0 || numel(s) < rows) return RAD_E_SHAPE;
     if (numel(ga) < rows * (up ? n : 2 * n)) return RAD_E_SHAPE;
