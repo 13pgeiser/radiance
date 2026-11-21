@@ -441,8 +441,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(one(&L.w_gate, "blk.%d.gate", at + "gate_attn.weight", RAD_BF16, {NHD, m.H}));
         RAD_ARCH_TRY(one(&L.w_sink, "blk.%d.sink", at + "attn_sink_proj.weight", RAD_BF16, {m.NH, m.H}));
         RAD_ARCH_TRY(one(&L.w_o, "blk.%d.wo", at + "wo_ud.weight", RAD_BF16, {m.H, NHD}));
-        RAD_ARCH_TRY(one(&L.w_qscale, "blk.%d.qscale", at + "q_l2_clip.scale", RAD_F32, {NHD}));
-        RAD_ARCH_TRY(one(&L.w_rscale, "blk.%d.rscale", at + "rel_l2_clip.scale", RAD_F32, {m.NH * m.DR}));
+        RAD_ARCH_TRY(one(&L.w_qscale, "blk.%d.qscale", at + "q_l2_clip.scale", RAD_BF16, {NHD}));
+        RAD_ARCH_TRY(one(&L.w_rscale, "blk.%d.rscale", at + "rel_l2_clip.scale", RAD_BF16, {m.NH * m.DR}));
         RAD_ARCH_TRY(one(&L.w_rel, "blk.%d.rel", at + "rel_logits_proj.proj", RAD_BF16, {m.DR, m.EXT}));
         if (L.full) {
             RAD_ARCH_TRY(one(&L.w_dk, "blk.%d.dk", at + "k_sconv.weight_proj", RAD_BF16, {KVC, m.H}));
