@@ -1,20 +1,13 @@
 /* r4d_gated_quant_i8.hip -- gated_quant_i8: act(gate) * up, then per-group int8 codes against one f32
  * scale each, in one pass. libref/ref_quant.cpp's ref_gated_quant_i8 is the contract.
  *
- * gated_had_quant_i8 without the rotation. The NVFP4 experts' down projection reads these codes:
- * one scale per (row, group), row-major, the layout quant_act_i8g writes.
- *
- * One workgroup a row. Its threads take the row's groups in turn, and each group is evaluated twice,
- * once for its absmax and once for its codes, rather than staged: nothing lives in LDS and nothing
- * is held across the row, so the kernel has no size limit on n. That costs a second evaluation of
- * the gate, which is the price of the straightforward form; the rotated op stages its row because a
- * Hadamard needs the whole block at once, and this one does not.
+ * Wave-per-(row, group): 32 lanes cooperate on one group, caching up to 256 elements in registers
+ * (group <= 256) so act(gate) * up is evaluated once instead of twice, then reducing the absmax
+ * via DPP wave max and quantizing in-register before storing. Larger groups fall back cleanly to
+ * a wave-parallel two-pass loop. Supports r4dchain when requested.
  *
  * expf, not __expf: the oracle's sigmoid is exact, and an approximation moves a code that sits on a
  * rounding boundary.
- *
- * Gate and up arrive as two operands, or as one packed [M, 2n] gate_up with the gate first; the
- * kernel takes row pitches, so either form is one launch.
  */
 #include <hip/hip_runtime.h>
 
@@ -22,13 +15,15 @@
 #include <cstdint>
 #include <cstring>
 
-#include "r4d_plugin.h"
+#include "r4d_chain.h"
+#include "r4d_common.h"
 #include "r4d_launch.h"
+#include "r4d_plugin.h"
 #include "rad_plugin.h"
 
 namespace r4d_gq {
 
-constexpr int kThr = 256;
+constexpr int kWaveThr = 32;
 
 __device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float((uint32_t)v << 16); }
 
@@ -36,6 +31,7 @@ struct Args {
     const uint16_t* g; const uint16_t* u;   /* gate and up rows, bf16 */
     long long gs, us;                        /* their row pitches, in elements */
     signed char* q; float* s;               /* codes [M, n] and scales [M, ngrp], dense */
+    long long M;
     int n, group, ngrp;
     int act;                                 /* 0 silu, 1 sigmoid, 2 situ */
     float gcap, ucap;
@@ -54,28 +50,66 @@ __device__ __forceinline__ float gated(const Args& A, const uint16_t* g, const u
     return (A.act == 1 ? sg : gv * sg) * uv;
 }
 
-__global__ __launch_bounds__(kThr) void gq_kernel(Args A) {
-    const long long r = blockIdx.x;
-    const uint16_t* g = A.g + r * A.gs;
-    const uint16_t* u = A.u + r * A.us;
-    signed char* q = A.q + r * A.n;
-    float* s = A.s + r * A.ngrp;
-    for (int gi = (int)threadIdx.x; gi < A.ngrp; gi += kThr) {
-        const int k0 = gi * A.group;
-        const int k1 = k0 + A.group < A.n ? k0 + A.group : A.n;
-        float amax = 0.0f;
-        for (int i = k0; i < k1; ++i) amax = fmaxf(amax, fabsf(gated(A, g, u, i)));
-        /* A zero group keeps scale 1 so its codes (all zero) dequantise to zero, as libref does. */
-        const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
-        const float inv = 1.0f / sc;
-        for (int i = k0; i < k1; ++i) {
-            const float v = gated(A, g, u, i) * inv;
-            /* NaN stores as 0, the integer store rule of libref's st_dt; the clamp cannot see it. */
-            int t = v != v ? 0 : (int)nearbyintf(fminf(fmaxf(v, -127.0f), 127.0f));
-            q[i] = (signed char)t;
+__device__ __forceinline__ void gq_wave_body(Args A) {
+    const int gi = (int)blockIdx.x;
+    const int lane = (int)threadIdx.x;
+    const int k0 = gi * A.group;
+    const int k1 = k0 + A.group < A.n ? k0 + A.group : A.n;
+    const int glen = k1 - k0;
+
+    for (long long r = (long long)blockIdx.y; r < A.M; r += (long long)gridDim.y) {
+        const uint16_t* g = A.g + r * A.gs;
+        const uint16_t* u = A.u + r * A.us;
+        signed char* q = A.q + r * A.n;
+        float* s = A.s + r * A.ngrp;
+
+        if (A.group <= 256) {
+            float vals[8];
+            float amax = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int off = lane + p * 32;
+                if (off < glen) {
+                    const float v = gated(A, g, u, k0 + off);
+                    vals[p] = v;
+                    amax = fmaxf(amax, fabsf(v));
+                }
+            }
+            amax = r4d_wave_max(amax);
+            const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+            const float inv = 1.0f / sc;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int off = lane + p * 32;
+                if (off < glen) {
+                    const float v = vals[p] * inv;
+                    const int t = v != v ? 0 : (int)nearbyintf(fminf(fmaxf(v, -127.0f), 127.0f));
+                    q[k0 + off] = (signed char)t;
+                }
+            }
+            if (lane == 0) s[gi] = sc;
+        } else {
+            float amax = 0.0f;
+            for (int i = k0 + lane; i < k1; i += 32)
+                amax = fmaxf(amax, fabsf(gated(A, g, u, i)));
+            amax = r4d_wave_max(amax);
+            const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+            const float inv = 1.0f / sc;
+            for (int i = k0 + lane; i < k1; i += 32) {
+                const float v = gated(A, g, u, i) * inv;
+                const int t = v != v ? 0 : (int)nearbyintf(fminf(fmaxf(v, -127.0f), 127.0f));
+                q[i] = (signed char)t;
+            }
+            if (lane == 0) s[gi] = sc;
         }
-        s[gi] = sc;
     }
+}
+
+template <class CH>
+__global__ __launch_bounds__(kWaveThr) void gq_wave_kernel(Args A) {
+    if (CH::on) r4d_chain_wait();
+    gq_wave_body(A);
+    if (CH::on) r4d_chain_done();
 }
 
 /* act as libref spells it: the name, or libr4d's integer `mode` where the name is absent. */
@@ -105,13 +139,10 @@ int r4d_rad_gated_quant_i8(const RadArgs* a, RadStream stream) {
 
     const long long n = rad_args_geti_or(a, "n", 0);
     if (n < 1) return RAD_E_SHAPE;
-    /* libref's default and its clamp: a group wider than the row, or none, is one scale per row. */
     long long group = rad_args_geti_or(a, "group", 128);
     if (group <= 0 || group > n) group = n;
     const long long ngrp = (n + group - 1) / group;
 
-    /* The rows are the codes': a launch sees the ranged `M` at its band's upper bound, so it is a
-     * ceiling only (docs/OPS.md), and the inputs may hold more rows than the codes take. */
     if (q->rank != 2) return RAD_E_SHAPE;
     const long long m_cap = rad_args_geti_or(a, "M", 0);
     long long M = q->shape[0];
@@ -139,8 +170,6 @@ int r4d_rad_gated_quant_i8(const RadArgs* a, RadStream stream) {
     const double gcap = rad_args_getf_or(a, "gate_cap", 0.0), ucap = rad_args_getf_or(a, "up_cap", 0.0);
     if (!(gcap >= 0.0) || !(ucap >= 0.0) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
-    /* The caps are SiTU's. With silu or sigmoid they would be silently dropped, so they are refused:
-     * a caller that asked for a cap gets an error, not the uncapped activation. */
     if (act != 2 && (gcap != 0.0 || ucap != 0.0)) return RAD_E_UNSUPPORTED;
 
     Args A{};
@@ -150,9 +179,14 @@ int r4d_rad_gated_quant_i8(const RadArgs* a, RadStream stream) {
     A.us = tb ? b_rs : a_rs;
     A.q = (signed char*)q->data;
     A.s = (float*)sc->data;
+    A.M = M;
     A.n = (int)n; A.group = (int)group; A.ngrp = (int)ngrp;
     A.act = act;
     A.gcap = (float)gcap; A.ucap = (float)ucap;
-    R4D_KLAUNCH(R4D_KNAME(gq_kernel), dim3((unsigned)M), dim3(kThr), (hipStream_t)stream, A);
+
+    const unsigned gy = (unsigned)(M < 65535LL ? M : 65535LL);
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0;
+    if (chain) R4D_KLAUNCH(R4D_KNAME(gq_wave_kernel<r4dchain>), dim3((unsigned)ngrp, gy), dim3(kWaveThr), (hipStream_t)stream, A);
+    else       R4D_KLAUNCH(R4D_KNAME(gq_wave_kernel<R4dUnchained>), dim3((unsigned)ngrp, gy), dim3(kWaveThr), (hipStream_t)stream, A);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

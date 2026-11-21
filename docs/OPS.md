@@ -3806,6 +3806,26 @@ last axis must be dense. `cur`, `addend` and `y` take their row pitch from their
 same way. `query` and `w` are f32 whatever the activations are. The model's shapes are `n` 2304,
 `n_state` 0 to 8, `n_query` 1, 3 or 4, `eps` 1e-6, bf16 states.
 
+### Inkling 2 fusions (device-only)
+
+| op | params | operands |
+|---|---|---|
+| `loop_ctl` | `M`(range) `n` `rank` `eps`:f64 `dtype` | `x`, `msg`, `w_down`w, `w_gain`w, `w_forget`w → `y` |
+| `loop_ctl_blend` | `M`(range) `n` `dtype` | `x`, `msg`, `gp`, `fp` → `y` |
+| `plane_copy` | `M`(range) `n` `dtype` | `src`, `ref` → `dst` |
+| `sconv_res_add` | `M`(range) `n` `width` `heads` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `dyn`?, `cache_idx`?, `has_init`?, `num_accepted`? → `y`, `add_resid` |
+| `kv_clip_norm_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `threshold`:f64 `eps`:f64 `kv_dtype` | `k`, `v`, `slot_mapping`, `kv_cache`:inout |
+| `qr_l2_clip` | `M`(range) `nq` `gq` `thrq`:f64 `nr` `gr` `thrr`:f64 `dtype` `floor`:f64/opt `alpha`:f64/opt | `xq`, `wq`w, `xr`, `wr`w → `yq`, `yr`, `positions`? |
+| `attn_res_mix3` | `M`(range) `n` `n_state` `eps`:f64 `dtype` | `states`?, `cur`, `q0`w, `q1`w, `q2`w → `y0`, `y1`, `y2`, `w0`w?, `w1`w?, `w2`w? |
+| `attn_res_mix4` | `M`(range) `n` `n_state` `eps`:f64 `dtype` | `states`?, `cur`, `q0`w, `q1`w, `q2`w, `q3`w → `y0`, `y1`, `y2`, `y3` |
+
+- **`loop_ctl`** fuses Inkling 2's twelve core-controller ops for `M <= 16`: weightless RMS norm of
+  `x` and `msg`, `g = w_down [rms(x) | rms(msg)]`, `gp = w_gain g`, `fp = w_forget g`, and
+  `y = (1 - tanh(fp)) * x + tanh(gp) * msg`.
+- **`loop_ctl_blend`** is the elementwise tail of `loop_ctl` after the three GEMMs at `M > 16`.
+- **`plane_copy`** copies `ref->shape[0]` rows of width `n` from `src` to `dst` across rank-2
+  `[M, n]` and rank-3 `[1, MT, n]` planes without materialising a ones tensor.
+
 ### `mtp_enter`
 
 | op | params | operands |

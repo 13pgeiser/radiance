@@ -2461,6 +2461,18 @@ static const RadOperandSpec oSconvRes[] = {
     { "num_accepted", RAD_OPD_IN,     1 },
     { "y",            RAD_OPD_OUT,    0 },
 };
+static const RadOperandSpec oSconvResAdd[] = {
+    { "x",            RAD_OPD_IN,     0 },
+    { "w",            RAD_OPD_WEIGHT, 0 },
+    { "conv_state",   RAD_OPD_INOUT,  0 },
+    { "cu",           RAD_OPD_IN,     0 },
+    { "dyn",          RAD_OPD_IN,     1 },
+    { "cache_idx",    RAD_OPD_IN,     1 },
+    { "has_init",     RAD_OPD_IN,     1 },
+    { "num_accepted", RAD_OPD_IN,     1 },
+    { "y",            RAD_OPD_OUT,    0 },
+    { "add_resid",    RAD_OPD_IN,     0 },
+};
 
 /* PLE's hashed n-gram ids. `state` is a rolling window of committed ids (RAD_KV_CONV's shape,
  * ple_conv's contract), except that a cold window holds EOS, not zero, since zero is a real token
@@ -2692,6 +2704,62 @@ static const RadParamSpec pAttnResMix[] = {
 static const RadOperandSpec oAttnResMix[] = {
     { "states", RAD_OPD_IN, 1 },  { "cur", RAD_OPD_IN, 0 },   { "addend", RAD_OPD_IN, 1 },
     { "query", RAD_OPD_WEIGHT, 0 }, { "w", RAD_OPD_WEIGHT, 1 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pLoopCtl[] = {
+    P_INT("M"), P_INT("n"), P_INT("rank"), P_F64("eps"), P_STR("dtype"),
+};
+static const RadOperandSpec oLoopCtl[] = {
+    { "x", RAD_OPD_IN, 0 },        { "msg", RAD_OPD_IN, 0 },
+    { "w_down", RAD_OPD_WEIGHT, 0 }, { "w_gain", RAD_OPD_WEIGHT, 0 },
+    { "w_forget", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pLoopCtlBlend[] = {
+    P_INT("M"), P_INT("n"), P_STR("dtype"),
+};
+static const RadOperandSpec oLoopCtlBlend[] = {
+    { "x", RAD_OPD_IN, 0 },  { "msg", RAD_OPD_IN, 0 }, { "gp", RAD_OPD_IN, 0 },
+    { "fp", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pPlaneCopy[] = {
+    P_INT("M"), P_INT("n"), P_STR("dtype"),
+};
+static const RadOperandSpec oPlaneCopy[] = {
+    { "src", RAD_OPD_IN, 0 }, { "ref", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pKvClipNormStore[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"), P_INT("block_size"),
+    P_F64("threshold"), P_F64("eps"), P_STR("kv_dtype"),
+};
+static const RadOperandSpec oKvClipNormStore[] = {
+    { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 }, { "slot_mapping", RAD_OPD_IN, 0 },
+    { "kv_cache", RAD_OPD_INOUT, 0 },
+};
+static const RadParamSpec pQrL2Clip[] = {
+    P_INT("M"), P_INT("nq"), P_INT("gq"), P_F64("thrq"),
+    P_INT("nr"), P_INT("gr"), P_F64("thrr"), P_STR("dtype"),
+    P_F64O("floor"), P_F64O("alpha"),
+};
+static const RadOperandSpec oQrL2Clip[] = {
+    { "xq", RAD_OPD_IN, 0 }, { "wq", RAD_OPD_WEIGHT, 0 },
+    { "xr", RAD_OPD_IN, 0 }, { "wr", RAD_OPD_WEIGHT, 0 },
+    { "yq", RAD_OPD_OUT, 0 }, { "yr", RAD_OPD_OUT, 0 },
+    { "positions", RAD_OPD_IN, 1 },
+};
+static const RadParamSpec pAttnResMixMulti[] = {
+    P_INT("M"), P_INT("n"), P_INT("n_state"), P_F64("eps"), P_STR("dtype"),
+};
+static const RadOperandSpec oAttnResMix3[] = {
+    { "states", RAD_OPD_IN, 1 }, { "cur", RAD_OPD_IN, 0 },
+    { "q0", RAD_OPD_WEIGHT, 0 }, { "q1", RAD_OPD_WEIGHT, 0 }, { "q2", RAD_OPD_WEIGHT, 0 },
+    { "y0", RAD_OPD_OUT, 0 },    { "y1", RAD_OPD_OUT, 0 },    { "y2", RAD_OPD_OUT, 0 },
+    { "w0", RAD_OPD_WEIGHT, 1 }, { "w1", RAD_OPD_WEIGHT, 1 }, { "w2", RAD_OPD_WEIGHT, 1 },
+};
+static const RadOperandSpec oAttnResMix4[] = {
+    { "states", RAD_OPD_IN, 1 }, { "cur", RAD_OPD_IN, 0 },
+    { "q0", RAD_OPD_WEIGHT, 0 }, { "q1", RAD_OPD_WEIGHT, 0 },
+    { "q2", RAD_OPD_WEIGHT, 0 }, { "q3", RAD_OPD_WEIGHT, 0 },
+    { "y0", RAD_OPD_OUT, 0 },    { "y1", RAD_OPD_OUT, 0 },
+    { "y2", RAD_OPD_OUT, 0 },    { "y3", RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pLiliAttn[] = {
     P_INT("M"), P_INT("steps"), P_INT("k"), P_INT("n_head"), P_INT("head_dim"), P_STR("dtype"),
@@ -3612,6 +3680,8 @@ static const RadOpSchema kSchemas[] = {
            "x[t-lag][c]) / sqrt(m*k + 1), causal_conv1d's window with the input as the residual; "
            "m = 2 with dyn, 1 without (heads 0). The state, `has_init`, `cache_idx` and "
            "`num_accepted` are causal_conv1d's."),
+    SCHEMA("sconv_res_add", pSconvRes, oSconvResAdd,
+           "Inkling 2 device-only fusion: y = add_resid + sconv_res(x); `y` may alias `add_resid`."),
     SCHEMA("l2_clip", pL2Clip, oL2Clip,
            "y[r][i] = x[r][i] * w[i] * min(1, threshold / (||x*w over i's group|| + 1e-6)) * tau[r], "
            "tau = 1 + alpha * ln(max(1, (positions[r] + 1) / floor)) with positions, else 1. "
@@ -4162,6 +4232,21 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("attn_res_mix", pAttnResMix, oAttnResMix,
            "block attention residuals: a softmax over depth of the rms-normed states, cur + addend, "
            "per query; the mix is rms-normed and gained by w when present."),
+    SCHEMA("loop_ctl", pLoopCtl, oLoopCtl,
+           "Inkling 2 core controller fused: weightless rmsnorm of x and msg, down projection, "
+           "gain/forget projections, tanh and gated blend (1 - tanh(fp)) * x + tanh(gp) * msg."),
+    SCHEMA("loop_ctl_blend", pLoopCtlBlend, oLoopCtlBlend,
+           "Inkling 2 core controller tail: (1 - tanh(fp)) * x + tanh(gp) * msg."),
+    SCHEMA("plane_copy", pPlaneCopy, oPlaneCopy,
+           "copy ref->shape[0] rows of width n from src to dst across rank-2 [M, n] or rank-3 [1, MT, n] planes."),
+    SCHEMA("kv_clip_norm_store", pKvClipNormStore, oKvClipNormStore,
+           "Inkling 2 device-only fusion: per-head K L2 clip + V weightless rmsnorm + paged kv_store."),
+    SCHEMA("qr_l2_clip", pQrL2Clip, oQrL2Clip,
+           "Inkling 2 device-only fusion: Q and R per-group l2_clip (with optional position tau) in one launch."),
+    SCHEMA("attn_res_mix3", pAttnResMixMulti, oAttnResMix3,
+           "Inkling 2 device-only fusion: three-query attn_res_mix sharing states and cur reads, with optional gains."),
+    SCHEMA("attn_res_mix4", pAttnResMixMulti, oAttnResMix4,
+           "Inkling 2 device-only fusion: four-query attn_res_mix sharing states and cur reads."),
     SCHEMA("lili_cand", pLiliCand, oLiliCand,
            "LiLiCorr's candidates from the ranks' sample_logprobs rows, their rank features through "
            "layernorm, the up projection and silu, and the lattice rows' additive part."),
@@ -5124,6 +5209,30 @@ static const RadConstraint cLiliWalk[] = { C_GE("k", 1), C_LE("k", 64), C_IN("dt
 static const RadConstraint cAttnResMix[] = {
     C_GE("n_state", 0), C_LE("n_state", 15), C_GE("n_query", 1), C_LE("n_query", 4),
     C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLoopCtl[] = {
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 1), C_LE("n", 8192),
+    C_GE("rank", 1), C_LE("rank", 256), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLoopCtlBlend[] = {
+    C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cPlaneCopy[] = {
+    C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreBf16[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256),
+    C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cKvClipNormStoreI8[] = {
+    C_GE("block_size", 1), C_DIV("head_dim", 4), C_LE("head_dim", 256),
+    C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cQrL2Clip[] = {
+    C_GE("nq", 1), C_GE("gq", 1), C_GE("nr", 1), C_GE("gr", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnResMixMulti[] = {
+    C_GE("n_state", 0), C_LE("n_state", 15), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cExpertScale[] = {
     C_GE("top_k", 1), C_LE("top_k", 64), C_GE("n_expert", 1), C_IN("dtype", "bf16"),
@@ -6607,6 +6716,14 @@ static const RadKernelInfo kKernels[] = {
   ROW(cSconvRes), NOTUNE,
   nullptr, nullptr, r4d_rad_sconv_res },
 
+{ "sconv_res_add_bf16", "sconv_res_add", "conv",
+  "Inkling 2's short convolution with stream residual add (`y = add_resid + sconv_res(x)`)",
+  "width up to 8, undilated; heads 0 or a count dividing n",
+  "bf16 activations, weights, add_resid, dyn and conv state; i32 cu, slots, has_init and num_accepted",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cSconvRes), NOTUNE,
+  nullptr, nullptr, r4d_rad_sconv_res_add },
+
 { "l2_clip_bf16", "l2_clip", "elem",
   "Inkling 2's per-group L2 clip with an optional scale and a position tau; one thread a group",
   "any group size dividing n",
@@ -7931,7 +8048,7 @@ R4D_WINSINK_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and o
   "bf16 query, bf16 r, rel_proj and sinks, " KVDOC " kv cache, bf16 out, f32 math",               \
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
   ROW(C), NOTUNE,                                                                                  \
-  nullptr, nullptr, r4d_rad_attn_rel_h128_##KVS, nullptr, nullptr, nullptr,                       \
+  nullptr, nullptr, r4d_rad_attn_rel_h128_##KVS, r4d_rad_attn_rel_scratch, nullptr, nullptr,     \
   r4d_shape_attn_paged_rel },
 R4D_REL_ROW(1, bf16kv, bf16kv, cRelG1Bf16, "bf16")
 R4D_REL_ROW(1, i8kv, i8kv, cRelG1I8, "int8 (an f16 scale of K and of V per token and head)")
@@ -9575,7 +9692,7 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "K) and an f32 level per expert); bf16 out",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cMoeGemmNvfp4), NOTUNE,
-  nullptr, nullptr, r4d_rad_moe_gemm_nvfp4a8i8, nullptr,
+  nullptr, nullptr, r4d_rad_moe_gemm_nvfp4a8i8, r4d_rad_moe_gemm_nvfp4_scratch,
   r4d_rad_layout_moe_nvfp4, r4d_rad_relayout_moe_nvfp4, nullptr,
   r4d_rad_unrelayout_moe_nvfp4 },
 
@@ -10495,6 +10612,79 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cAttnResMix), NOTUNE,
   nullptr, nullptr, r4d_rad_attn_res_mix, nullptr, nullptr, nullptr,
   r4d_shape_attn_res_mix },
+
+{ "loop_ctl_bf16", "loop_ctl", "elem",
+  "Inkling 2 fused controller: two weightless RMS norms, down projection into f32 scratch, "
+  "gain and forget projections, tanh and gated blend",
+  "M <= 16, n <= 8192, rank <= 256; two chained launches",
+  "bf16 x, msg, w_down, w_gain, w_forget and y",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLoopCtl), NOTUNE,
+  nullptr, nullptr, r4d_rad_loop_ctl, r4d_rad_loop_ctl_scratch, nullptr, nullptr,
+  r4d_shape_loop_ctl },
+
+{ "loop_ctl_blend_bf16", "loop_ctl_blend", "elem",
+  "Inkling 2 controller elementwise tail: (1 - tanh(fp)) * x + tanh(gp) * msg",
+  "any M and n",
+  "bf16 x, msg, gp, fp and y",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cLoopCtlBlend), NOTUNE,
+  nullptr, nullptr, r4d_rad_loop_ctl_blend, nullptr, nullptr, nullptr,
+  r4d_shape_loop_ctl_blend },
+
+{ "plane_copy_bf16", "plane_copy", "elem",
+  "copy ref->shape[0] rows of width n from src to dst across [M, n] and [1, MT, n] planes",
+  "any M and n; 16-byte vectorised when n and pitches are multiples of 8",
+  "bf16 src, ref and dst",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cPlaneCopy), NOTUNE,
+  nullptr, nullptr, r4d_rad_plane_copy, nullptr, nullptr, nullptr,
+  r4d_shape_plane_copy },
+
+{ "kv_clip_norm_store_bf16", "kv_clip_norm_store", "attn",
+  "Inkling 2 fused K L2 clip + V weightless RMS norm + paged bf16 KV cache scatter, 1 wave/head",
+  "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+  "bf16 k, v and kv_cache; i32 slot_mapping",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cKvClipNormStoreBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_kv_clip_norm_store, nullptr, nullptr, nullptr,
+  r4d_shape_kv_clip_norm_store },
+
+{ "kv_clip_norm_store_i8", "kv_clip_norm_store", "attn",
+  "Inkling 2 fused K L2 clip + V weightless RMS norm + paged int8 KV cache scatter, 1 wave/head",
+  "head_dim <= 256 and a multiple of 4; negative or out-of-range slots are skipped",
+  "bf16 k and v; int8 kv_cache with per-head f16 scales; i32 slot_mapping",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cKvClipNormStoreI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_kv_clip_norm_store, nullptr, nullptr, nullptr,
+  r4d_shape_kv_clip_norm_store },
+
+{ "qr_l2_clip_bf16", "qr_l2_clip", "elem",
+  "Inkling 2 fused Q and R per-group L2 clip with optional position tau, one wave per group",
+  "gq dividing nq, gr dividing nr; optional position tau applied equally to both Q and R",
+  "bf16 xq, wq, xr, wr, yq and yr; optional i32 positions",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cQrL2Clip), NOTUNE,
+  nullptr, nullptr, r4d_rad_qr_l2_clip, nullptr, nullptr, nullptr,
+  r4d_shape_qr_l2_clip },
+
+{ "attn_res_mix3_bf16", "attn_res_mix3", "norm",
+  "Inkling 2 three-query block attention residuals sharing states and cur reads, optional gains",
+  "any M and n; n_state <= 15; register-cached fast path when n_state <= 4 and n <= 3072",
+  "bf16 states, cur and y0..y2; f32 q0..q2; optional f32 or bf16 w0..w2",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cAttnResMixMulti), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_res_mix3, nullptr, nullptr, nullptr,
+  r4d_shape_attn_res_mix3 },
+
+{ "attn_res_mix4_bf16", "attn_res_mix4", "norm",
+  "Inkling 2 four-query block attention residuals sharing states and cur reads",
+  "any M and n; n_state <= 15; register-cached fast path when n_state <= 4 and n <= 3072",
+  "bf16 states, cur and y0..y3; f32 q0..q3",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cAttnResMixMulti), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_res_mix4, nullptr, nullptr, nullptr,
+  r4d_shape_attn_res_mix4 },
 { "lili_attn_bf16", "lili_attn", "draft",
   "LiLiCorr lattice attention with learned slot biases, no mask",
   "steps * k <= 64, head_dim <= 128; one workgroup a (sequence, head)",
@@ -11708,11 +11898,23 @@ extern "C" int rad_kernel_chain(int i) {
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have
          * no chained form: tried, Qwen3.5-0.8B's step gained 1.5% and Qwen3.8-27B's as bf16
          * lost 2.5% (47.4 to 48.6 ms), its long bf16 GEMMs slowed by what launches ahead. */
-        "moe_gather_bf16", "moe_gather_inv_bf16",
+        "moe_gather_bf16", "moe_gather_inv_bf16", "moe_gemm_nvfp4a8i8",
         /* a DFlash2 drafter's block: its windowed attention and merge at head_dim 128 and four
          * query heads a KV head, and the int8 cache's store */
         "attn_decode_h128_gqa4_i8", "attn_decode_h128_gqa4_bf16kv",
         "kv_store_i8",
+        "attn_rel_h128_gqa1_bf16kv", "attn_rel_h128_gqa1_i8kv",
+        "attn_rel_h128_gqa2_bf16kv", "attn_rel_h128_gqa2_i8kv",
+        "attn_rel_h128_gqa3_bf16kv", "attn_rel_h128_gqa3_i8kv",
+        "attn_rel_h128_gqa4_bf16kv", "attn_rel_h128_gqa4_i8kv",
+        "attn_rel_h128_gqa8_bf16kv", "attn_rel_h128_gqa8_i8kv",
+        "gated_quant_i8", "l2_clip_bf16", "attn_res_mix_bf16",
+        "act_mul_bf16", "gemm_nt_f32_bf16",
+        "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
+        "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
+        "sconv_res_bf16", "sconv_res_add_bf16",
+        "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
+        "attn_res_mix3_bf16", "attn_res_mix4_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

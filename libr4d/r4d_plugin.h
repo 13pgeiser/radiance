@@ -241,6 +241,7 @@ int     r4d_rad_lili_walk  (const RadArgs*, RadStream);
  * one entry per cache dtype at head_dim 128; gqa is a runtime field. */
 int     r4d_rad_attn_rel_h128_bf16kv(const RadArgs*, RadStream);
 int     r4d_rad_attn_rel_h128_i8kv  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_rel_scratch    (const RadArgs*);
 /* Gemma 4's two sandwich-norm joins, each one kernel for a chain of rmsnorm / add / mul_weight
  * launches (r4d_norm_join_bf16.hip), and expert_scale, the embed_lookup + mul pair that scales
  * each routing weight by its expert's scale (r4d_expert_scale_bf16.hip). */
@@ -489,6 +490,15 @@ int r4d_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
 int r4d_rad_gdn_gated_rmsnorm   (const RadArgs*, RadStream);
 int r4d_rad_dflash_conv         (const RadArgs*, RadStream);
 int r4d_rad_dflash_select       (const RadArgs*, RadStream);
+int     r4d_rad_loop_ctl        (const RadArgs*, RadStream);
+int64_t r4d_rad_loop_ctl_scratch(const RadArgs*);
+int     r4d_rad_loop_ctl_blend  (const RadArgs*, RadStream);
+int     r4d_rad_plane_copy      (const RadArgs*, RadStream);
+int     r4d_rad_sconv_res_add   (const RadArgs*, RadStream);
+int     r4d_rad_kv_clip_norm_store(const RadArgs*, RadStream);
+int     r4d_rad_qr_l2_clip      (const RadArgs*, RadStream);
+int     r4d_rad_attn_res_mix3   (const RadArgs*, RadStream);
+int     r4d_rad_attn_res_mix4   (const RadArgs*, RadStream);
 
 /* -- the gated residual (r4d_hc_bf16.hip) -- */
 int     r4d_rad_hc_enter       (const RadArgs*, RadStream);
@@ -618,6 +628,7 @@ int     r4d_rad_moe_gemm_w4a8i8_mod4 (const RadArgs*, RadStream);
 /* The grouped GEMM against NVFP4 experts (r4d_moe_nvfp4.hip): e2m1 codes served as stored, the
  * E4M3 scales and the expert's f32 level in one blob per expert (r4d_layout.cpp, nvfp4). */
 int     r4d_rad_moe_gemm_nvfp4a8i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_moe_gemm_nvfp4_scratch(const RadArgs*);
 int     r4d_rad_layout_moe_nvfp4     (const RadParam*, int, int, const RadEncoding*, const int*,
                                       const RadTensor*, int, RadLayout*);
 int     r4d_rad_relayout_moe_nvfp4   (const RadParam*, int, int, const RadEncoding*, const int*,
@@ -1092,6 +1103,13 @@ int r4d_shape_dflash_conv    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_select  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_markov  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_markov_f32(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_loop_ctl         (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_loop_ctl_blend   (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_plane_copy       (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_kv_clip_norm_store(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_qr_l2_clip       (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_attn_res_mix3    (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_attn_res_mix4    (const RadParam*, int, int operand, RadOpdDesc*);
 
 /* -- declared fusions (r4d_fuse.cpp, pure host) --
  *

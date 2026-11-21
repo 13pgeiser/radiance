@@ -115,7 +115,11 @@ __device__ __forceinline__ void ple_conv_body(PLE_CONV_PARAMS) {
         }
         if (SCONV) {
             const float xr = bf16_to_f32(xc[(size_t)t * xld]);
-            yc[(size_t)t * yld] = f32_to_bf16((xr + acc) / sdiv);
+            const uint16_t zb = f32_to_bf16((xr + acc) / sdiv);
+            if (rc)
+                yc[(size_t)t * yld] = f32_to_bf16(bf16_to_f32(rc[(size_t)t * rld]) + bf16_to_f32(zb));
+            else
+                yc[(size_t)t * yld] = zb;
             continue;
         }
         const float r = rc ? bf16_to_f32(rc[(size_t)t * rld]) : 0.0f;
@@ -313,5 +317,18 @@ extern "C" int r4d_rad_sconv_res(const RadArgs* a, RadStream s) {
     if (heads > 0 && dyn == nullptr) return R4D_NO(RAD_E_INVAL);
     return conv_launch(a, s, false, r4d_opt(a, SC_X), r4d_opt(a, SC_W), r4d_opt(a, SC_CS),
                        r4d_opt(a, SC_CU), nullptr, r4d_opt(a, SC_CIDX), r4d_opt(a, SC_HINIT),
+                       r4d_opt(a, SC_NACC), r4d_opt(a, SC_Y), nullptr, dyn, heads, true);
+}
+
+/* Device-only: sconv_res with a stream residual add (`y = add_resid + sconv_res(x)`). */
+enum { SCA_ADD_RESID = 9 };
+extern "C" int r4d_rad_sconv_res_add(const RadArgs* a, RadStream s) {
+    const long long heads = r4d_geti_or(a, "heads", 0);
+    const RadTensor* dyn = heads > 0 ? r4d_opt(a, SC_DYN) : nullptr;
+    if (heads > 0 && dyn == nullptr) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* add_r = r4d_opt(a, SCA_ADD_RESID);
+    if (!add_r) return R4D_NO(RAD_E_INVAL);
+    return conv_launch(a, s, false, r4d_opt(a, SC_X), r4d_opt(a, SC_W), r4d_opt(a, SC_CS),
+                       r4d_opt(a, SC_CU), add_r, r4d_opt(a, SC_CIDX), r4d_opt(a, SC_HINIT),
                        r4d_opt(a, SC_NACC), r4d_opt(a, SC_Y), nullptr, dyn, heads, true);
 }
