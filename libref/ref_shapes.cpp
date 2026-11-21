@@ -1594,6 +1594,40 @@ int ref_attn_paged_sink_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     return RAD_OK;
 }
 
+/* attn_paged's operands, then r [M, n_head, d_rel] at q's dtype, rel_proj [d_rel, extent] f32 and
+ * sinks [M, n_head] f32 (one per query row and head), then out. A single sequence, as attn_paged. */
+int ref_attn_paged_rel_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 7) return ref_attn_paged_shape(p, n_p, operand, out);
+    if (operand == 10) return ref_attn_paged_shape(p, n_p, 7, out);
+    if (operand > 9 || !out) return RAD_E_SHAPE;
+    const int64_t M   = gi(p, n_p, "q_len", 0);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    const int64_t dr  = gi(p, n_p, "d_rel", 0);
+    const int64_t ext = gi(p, n_p, "extent", 0);
+    if (M <= 0 || nh <= 0 || dr <= 0 || ext <= 0) return RAD_E_UNSUPPORTED;
+    RadOpdDesc qd;
+    const int rc = ref_attn_paged_shape(p, n_p, 0, &qd);
+    if (rc != RAD_OK) return rc;
+    std::memset(out, 0, sizeof *out);
+    out->fill = (uint32_t)RAD_FILL_NORMAL;
+    out->idx_const = -1;
+    if (operand == 7) {
+        out->dtype = qd.dtype;
+        out->rank = 3;
+        out->shape[0] = M; out->shape[1] = nh; out->shape[2] = dr;
+    } else if (operand == 8) {
+        out->dtype = (uint32_t)RAD_F32;
+        out->rank = 2;
+        out->shape[0] = dr; out->shape[1] = ext;
+    } else {
+        out->dtype = (uint32_t)RAD_F32;
+        out->rank = 2;
+        out->shape[0] = M; out->shape[1] = nh;
+    }
+    return RAD_OK;
+}
+
 int ref_attn_dense_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M   = gi(p, n_p, "M", 0);
     const int64_t hd  = gi(p, n_p, "head_dim", 0);

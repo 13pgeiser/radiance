@@ -414,6 +414,24 @@ std::vector<Case> build_cases() {
                                          HI("window", window), HS("q_dtype", dt),
                                          HS("kv_dtype", dt), HF("scale", 0.125),
                                          HI("max_ctx", 128), HI("n_head", 8), HI("max_seqs", 2) });
+    /* attn_paged_rel (Inkling 2): a decode row, a verify block and a prefill panel over GQA 3 and
+     * 1, window 0 and 16, causal and a two-sided window. The extent of 40 is below the contexts of
+     * 128, so keys past it take no bias. */
+    for (const char* dt : { "f32", "bf16" })
+        for (int qlen : { 1, 4, 40 })
+            for (int gqa : { 1, 3 })
+                for (int window : { 0, 16 }) {
+                    add("attn_paged_rel", { HI("q_len", qlen), HI("head_dim", 64), HI("gqa", gqa),
+                                            HI("block_size", 16), HI("causal", 1),
+                                            HI("window", window), HS("q_dtype", dt),
+                                            HS("kv_dtype", dt), HF("scale", 0.125),
+                                            HI("max_ctx", 128), HI("n_head", 2 * gqa),
+                                            HI("max_seqs", 2), HI("d_rel", 4), HI("extent", 40) });
+                }
+    add("attn_paged_rel", { HI("q_len", 8), HI("head_dim", 64), HI("gqa", 3), HI("block_size", 16),
+                            HI("causal", 0), HI("window", 16), HS("q_dtype", "f32"),
+                            HS("kv_dtype", "f32"), HF("scale", 0.125), HI("max_ctx", 128),
+                            HI("n_head", 6), HI("max_seqs", 2), HI("d_rel", 4), HI("extent", 40) });
     for (const char* dt : { "f32", "bf16" })
         for (int causal : { 0, 1 })
             add("attn_dense", { HI("M", 24), HI("head_dim", 64), HI("gqa", 2),

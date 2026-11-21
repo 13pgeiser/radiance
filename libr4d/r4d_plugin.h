@@ -233,6 +233,10 @@ int     r4d_rad_lili_cand  (const RadArgs*, RadStream);
 int     r4d_rad_lili_attn  (const RadArgs*, RadStream);
 int     r4d_rad_lili_factor(const RadArgs*, RadStream);
 int     r4d_rad_lili_walk  (const RadArgs*, RadStream);
+/* Inkling 2's attn_paged_rel: a relative-position bias and a sink logit per row (r4d_attn_rel.hip),
+ * one entry per cache dtype at head_dim 128; gqa is a runtime field. */
+int     r4d_rad_attn_rel_h128_bf16kv(const RadArgs*, RadStream);
+int     r4d_rad_attn_rel_h128_i8kv  (const RadArgs*, RadStream);
 /* Gemma 4's two sandwich-norm joins, each one kernel for a chain of rmsnorm / add / mul_weight
  * launches (r4d_norm_join_bf16.hip), and expert_scale, the embed_lookup + mul pair that scales
  * each routing weight by its expert's scale (r4d_expert_scale_bf16.hip). */
@@ -1033,6 +1037,7 @@ int r4d_shape_lili_cand      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_lili_attn      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_lili_factor    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_lili_walk      (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_attn_paged_rel (const RadParam*, int, int operand, RadOpdDesc*);
 
 int r4d_shape_quant_act_i8       (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_had_quant_act_i8   (const RadParam*, int, int operand, RadOpdDesc*);
