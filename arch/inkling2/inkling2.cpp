@@ -92,6 +92,7 @@ struct Layer {
     std::vector<rad_weight> w_egu, w_edn;   /* the expert codes (or the bf16 experts), by expert */
     std::vector<rad_weight> w_egus, w_edns; /* a quantised expert's scale plane, by expert */
     rad_op op_q8 = 0;
+    rad_op op_dq = 0;   /* the rotated experts' quantiser of the bf16 SiTU product */
 };
 
 struct Model {
@@ -793,12 +794,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                  tab.data(), (int)tab.size()),
                                   {m.b_q8, m.b_s8, m.b_sorted, m.b_eoff}, {m.b_gu});
                 }
-                L.op_situ = rw(b, RAD_OP(b, nv ? "gated_quant_i8" : "gated_had_quant_i8",
-                                         RAD_PARAMS(RAD_RANGE("M", 1, T * m.K), RAD_INT("n", m.F),
-                                                    RAD_INT("group", kExpGroup), RAD_STR("dtype", "bf16"),
-                                                    RAD_STR("act", "situ"), RAD_F64("gate_cap", m.gcap),
-                                                    RAD_F64("up_cap", m.ucap)), RAD_NOWEIGHTS),
-                               {m.b_gu}, {m.b_aq, m.b_as});
+                /* The SiTU product in the down projection's activation form. NVFP4 reads
+                 * quant_act_i8g's, which gated_quant_i8 writes in the same pass. The rotated int8
+                 * experts read had_quant_act_i8g's: a rotation per 128 with nothing folded and a
+                 * scale per (row, 128). gated_had_quant_i8 is the per-row form (one scale a row
+                 * carrying 1/sqrt(128), codes in the step order), and the fused per-group form,
+                 * gated_had_quant_i8g, is a card op without SiTU, so the product is situ_mul's bf16
+                 * and then that quantiser, the pair gated_had_quant_i8g is defined as. */
+                if (nv) {
+                    L.op_situ = rw(b, RAD_OP(b, "gated_quant_i8",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, T * m.K), RAD_INT("n", m.F),
+                                                        RAD_INT("group", kExpGroup), RAD_STR("dtype", "bf16"),
+                                                        RAD_STR("act", "situ"), RAD_F64("gate_cap", m.gcap),
+                                                        RAD_F64("up_cap", m.ucap)), RAD_NOWEIGHTS),
+                                   {m.b_gu}, {m.b_aq, m.b_as});
+                } else {
+                    L.op_situ = rw(b, RAD_OP(b, "situ_mul",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, T * m.K), RAD_INT("n", m.F),
+                                                        RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", m.gcap),
+                                                        RAD_F64("up_cap", m.ucap)), RAD_NOWEIGHTS),
+                                   {m.b_gu}, {m.b_act});
+                    L.op_dq = rw(b, RAD_OP(b, "had_quant_act_i8g",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, T * m.K), RAD_INT("n", m.F),
+                                                      RAD_INT("group", kExpGroup), RAD_STR("dtype", "bf16")),
+                                           RAD_NOWEIGHTS),
+                                 {m.b_act}, {m.b_aq, m.b_as});
+                }
                 {
                     const RadParam pd[] = { RAD_RANGE("M", 1, T), RAD_INT("N", m.H), RAD_INT("K", m.F),
                                             RAD_INT("n_expert", m.E), RAD_INT("top_k", m.K),
@@ -1011,8 +1032,15 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
         RAD_ISSUE_N(c, L.op_egu, T, brows(m.b_q8, T), brows(m.b_s8, T), RAD_WTAB(L.w_egu[0], h),
                     RAD_WTAB(L.w_egus[0], h), RAD_B(m.b_sorted), RAD_B(m.b_eoff),
                     RAD_WTAB(L.w_egu[1], h), RAD_WTAB(L.w_egus[1], h), brows(m.b_gu, T * m.K));
-        RAD_ISSUE_N(c, L.op_situ, T * m.K, brows(m.b_gu, T * m.K), brows(m.b_aq, T * m.K),
-                    brows(m.b_as, T * m.K));
+        if (L.ex_form == kExpNvfp4) {
+            /* `b` absent: gate_up is the packed [gate | up] row (the quantiser's a, b?, q, scale) */
+            RAD_ISSUE_N(c, L.op_situ, T * m.K, brows(m.b_gu, T * m.K), RAD_NONE, brows(m.b_aq, T * m.K),
+                        brows(m.b_as, T * m.K));
+        } else {
+            RAD_ISSUE_N(c, L.op_situ, T * m.K, brows(m.b_gu, T * m.K), brows(m.b_act, T * m.K));
+            RAD_ISSUE_N(c, L.op_dq, T * m.K, brows(m.b_act, T * m.K), brows(m.b_aq, T * m.K),
+                        brows(m.b_as, T * m.K));
+        }
         RAD_ISSUE_N(c, L.op_edn, T, brows(m.b_aq, T * m.K), brows(m.b_as, T * m.K), RAD_WTAB(L.w_edn[0], h),
                     RAD_WTAB(L.w_edns[0], h), RAD_B(m.b_sorted), RAD_B(m.b_eoff),
                     RAD_WTAB(L.w_edn[1], h), RAD_WTAB(L.w_edns[1], h), brows(m.b_dn, T * m.K));
