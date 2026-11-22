@@ -75,6 +75,8 @@ struct Layer {
     rad_op op_mix_norm = 0, op_mix3 = 0, op_mix3_norm = 0, op_msg4 = 0;
     rad_op op_norm[3] = { 0, 0, 0 };        /* from the mixed input */
     rad_op op_norm_ctl[3] = { 0, 0, 0 };    /* from the controlled input */
+    rad_op op_norm_hq[3] = { 0, 0, 0 };     /* fused rmsnorm + had_quant_act_i8g (ip == 0) */
+    rad_op op_norm_ctl_hq[3] = { 0, 0, 0 }; /* fused rmsnorm + had_quant_act_i8g (control) */
 
     rad_weight w_q = 0, w_k = 0, w_v = 0, w_r = 0, w_gate = 0, w_sink = 0, w_o = 0;
     rad_op op_q = 0, op_k = 0, op_v = 0, op_r = 0, op_gate = 0, op_sink = 0, op_o = 0;
@@ -1080,6 +1082,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 }
             }
             if (L.lin_i8) {
+                auto try_attn_norm_hq = [&](rad_buf src, rad_weight w, int j) -> rad_op {
+                    const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("n", m.H),
+                                            RAD_F64("eps", g.eps), RAD_INT("group", kExpGroup),
+                                            RAD_STR("dtype", "bf16") };
+                    return try_op("rmsnorm_had_quant_i8g", ps, 5, &w, 1, {src},
+                                  {m.b_hq8[j], m.b_hs8[j], m.b_h[j]});
+                };
+                if (ip == 0) {
+                    L.op_norm_hq[0] = try_attn_norm_hq(m.b_s, L.w_norm[0], 0);
+                } else {
+                    for (int j = 0; j < 3; ++j)
+                        L.op_norm_ctl_hq[j] = try_attn_norm_hq(m.b_cy[j], L.w_norm[L.full ? j : 0], j);
+                }
                 for (int j = 0; j < 3; ++j)
                     L.op_hq[j] = rw(b, RAD_OP(b, "had_quant_act_i8g",
                                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", m.H),
@@ -1546,8 +1561,15 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
     /* the attention inputs: the mixes, then the norms, with the controllers in between on a core
      * application of a later pass */
     rad_buf hin[3] = { m.b_h[0], m.b_h[1], m.b_h[2] };
+    bool hq_done[3] = { false, false, false };
     if (ip == 0) {
-        RAD_ISSUE_N(c, L.op_norm[0], T, brows(m.b_s, T), RAD_W(L.w_norm[0]), brows(m.b_h[0], T));
+        if (L.lin_i8 && L.op_norm_hq[0]) {
+            RAD_ISSUE_N(c, L.op_norm_hq[0], T, brows(m.b_s, T), RAD_NONE, RAD_W(L.w_norm[0]),
+                        brows(m.b_hq8[0], T), brows(m.b_hs8[0], T), brows(m.b_h[0], T));
+            hq_done[0] = true;
+        } else {
+            RAD_ISSUE_N(c, L.op_norm[0], T, brows(m.b_s, T), RAD_W(L.w_norm[0]), brows(m.b_h[0], T));
+        }
         hin[1] = hin[2] = m.b_h[0];
     } else if (!control) {
         if (L.full && L.op_mix3_norm) {
@@ -1599,8 +1621,15 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
         for (int j = 0; j < 3; ++j) {
             const rad_buf x = m.b_y[L.full ? j : 0];
             run_control(c, m, L, j, x, m.b_msg[j], m.b_cy[j], T);
-            RAD_ISSUE_N(c, L.op_norm_ctl[j], T, brows(m.b_cy[j], T),
-                        RAD_W(L.w_norm[L.full ? j : 0]), brows(m.b_h[j], T));
+            if (L.lin_i8 && L.op_norm_ctl_hq[j]) {
+                RAD_ISSUE_N(c, L.op_norm_ctl_hq[j], T, brows(m.b_cy[j], T), RAD_NONE,
+                            RAD_W(L.w_norm[L.full ? j : 0]), brows(m.b_hq8[j], T),
+                            brows(m.b_hs8[j], T), brows(m.b_h[j], T));
+                hq_done[j] = true;
+            } else {
+                RAD_ISSUE_N(c, L.op_norm_ctl[j], T, brows(m.b_cy[j], T),
+                            RAD_W(L.w_norm[L.full ? j : 0]), brows(m.b_h[j], T));
+            }
         }
     }
 
@@ -1613,7 +1642,7 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
             hj[j] = hin[j] == m.b_h[1] ? 1 : hin[j] == m.b_h[2] ? 2 : 0;
             bool seen = false;
             for (int i = 0; i < j; ++i) seen = seen || hj[i] == hj[j];
-            if (!seen)
+            if (!seen && !hq_done[hj[j]])
                 RAD_ISSUE_N(c, L.op_hq[hj[j]], T, brows(m.b_h[hj[j]], T), brows(m.b_hq8[hj[j]], T),
                             brows(m.b_hs8[hj[j]], T));
         }

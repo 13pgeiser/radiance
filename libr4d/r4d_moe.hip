@@ -2255,9 +2255,9 @@ constexpr uint32_t kGatherWideSlots = 16;      /* top_k at most this: the slots 
 constexpr uint32_t kGatherWideCols  = 8;       /* columns a lane, one sixteen-byte load */
 static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
 
-template <uint32_t NW>
+template <uint32_t NW, bool F32 = false>
 __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
-    const uint16_t* __restrict__ ye, const uint16_t* __restrict__ ew,
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
     uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
     const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
@@ -2275,13 +2275,20 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
      * any lane. */
     const uint32_t jl = lane < top_k ? lane : 0u;
     const int32_t  il = inv[(size_t)t * top_k + jl];
-    const int32_t  wl = (int32_t)ew[(size_t)t * ew_ld + jl];
+    int32_t wl;
+    if constexpr (F32) {
+        const float wf = ((const float*)ew)[(size_t)t * ew_ld + jl];
+        wl = __float_as_int(wf);
+    } else {
+        wl = (int32_t)((const uint16_t*)ew)[(size_t)t * ew_ld + jl];
+    }
     int32_t si[kGatherWideSlots];
     float   sw[kGatherWideSlots];
 #pragma unroll
     for (uint32_t j = 0; j < kGatherWideSlots; ++j) {
         si[j] = __builtin_amdgcn_readlane(il, (int)j);
-        sw[j] = bf16_to_f32((uint16_t)__builtin_amdgcn_readlane(wl, (int)j));
+        const int32_t wj_raw = __builtin_amdgcn_readlane(wl, (int)j);
+        sw[j] = F32 ? __int_as_float(wj_raw) : bf16_to_f32((uint16_t)wj_raw);
     }
     if (c >= n) return;
     /* No break or continue in these loops: an early exit keeps the slot loop rolled and `yv` goes
@@ -2314,8 +2321,13 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
             const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
 #pragma unroll
             for (uint32_t q = 0; q < 4; ++q) {
-                acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
-                acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                if constexpr (F32) {
+                    acc[2 * q]     = fmaf(wj, bf16_to_f32((uint16_t)(d[q] & 0xFFFFu)), acc[2 * q]);
+                    acc[2 * q + 1] = fmaf(wj, bf16_to_f32((uint16_t)(d[q] >> 16)), acc[2 * q + 1]);
+                } else {
+                    acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
+                    acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                }
             }
         }
     }
@@ -3460,7 +3472,8 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     auto al16 = [](const void* p, long long ld) {
         return ((uintptr_t)p % 16) == 0 && ld % (long long)kGatherWideCols == 0;
     };
-    const bool wide_ok = ew->dtype == RAD_BF16 && !small && top_k <= (long long)kGatherWideSlots &&
+    const bool wide_ok = (ew->dtype == RAD_BF16 || ew->dtype == RAD_F32) && !small &&
+                         top_k <= (long long)kGatherWideSlots &&
                          n % (long long)kGatherWideCols == 0 && al16(ye->data, ye_ld) &&
                          al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
     const int gpin = g_moe_gather_pin;
@@ -3469,14 +3482,25 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     if ((gpin == 0 && wide_ok) || gpin >= 2) {
         constexpr uint32_t NW = 8;
         const unsigned gw = (unsigned)((n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
-        hipLaunchKernelGGL((gather_wide_kernel<NW>), dim3((unsigned)((M + NW - 1) / NW), gw),
-                           dim3(NW * kWave), 0, (hipStream_t)s,
-                           (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
-                           (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
-                           (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
-                           sh ? (const uint16_t*)sh->data : nullptr,
-                           sh ? (const uint16_t*)sg->data : nullptr,
-                           (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+        if (ew->dtype == RAD_F32) {
+            hipLaunchKernelGGL((gather_wide_kernel<NW, true>), dim3((unsigned)((M + NW - 1) / NW), gw),
+                               dim3(NW * kWave), 0, (hipStream_t)s,
+                               (const uint16_t*)ye->data, (const void*)ew->data, inv,
+                               (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
+                               (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
+                               sh ? (const uint16_t*)sh->data : nullptr,
+                               sh ? (const uint16_t*)sg->data : nullptr,
+                               (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+        } else {
+            hipLaunchKernelGGL((gather_wide_kernel<NW, false>), dim3((unsigned)((M + NW - 1) / NW), gw),
+                               dim3(NW * kWave), 0, (hipStream_t)s,
+                               (const uint16_t*)ye->data, (const void*)ew->data, inv,
+                               (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
+                               (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
+                               sh ? (const uint16_t*)sh->data : nullptr,
+                               sh ? (const uint16_t*)sg->data : nullptr,
+                               (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+        }
         R4D_MOE_CHK();
         return RAD_OK;
     }

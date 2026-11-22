@@ -511,6 +511,7 @@ constexpr int kMixWaves    = kMixThr / 32;
 constexpr int kMixFastK    = 5;
 constexpr int kMixMaxK     = 16;
 constexpr int kMixMaxElem  = 12;   /* 12 * 256 = 3072 */
+constexpr int kMixVec8Elem = 2;    /* 2 * 8 * 256 = 4096 */
 
 __device__ __forceinline__ uint16_t ink_tobf(float f) {
     uint32_t u = __float_as_uint(f);
@@ -772,6 +773,193 @@ __device__ __forceinline__ void attn_res_multi_gen_body(MultiMixArgs<NQ> A) {
     }
 }
 
+template <int NQ>
+__device__ __forceinline__ void attn_res_multi_vec8_body(MultiMixArgs<NQ> A) {
+    constexpr int kRedCols = kMixFastK + NQ * kMixFastK;
+    __shared__ float s_red[kMixWaves][kRedCols];
+    __shared__ float s_pr[NQ][kMixFastK];
+    __shared__ float s_wsm[NQ][kMixWaves];
+    __shared__ float s_rq[NQ];
+
+    const int t = (int)blockIdx.x, tid = (int)threadIdx.x;
+    if (t >= A.M) return;
+    const int lane = tid & 31, wave = tid >> 5;
+    const int K = A.nS + 1, n = A.n;
+
+    uint4 raw[kMixFastK][kMixVec8Elem];
+    float ss[kMixFastK];
+    float dot[NQ][kMixFastK];
+#pragma unroll
+    for (int i = 0; i < kMixFastK; ++i) {
+        ss[i] = 0.0f;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) dot[q][i] = 0.0f;
+    }
+
+#pragma unroll
+    for (int e = 0; e < kMixVec8Elem; ++e) {
+        const int c8 = (tid + e * kMixThr) * 8;
+        if (c8 < n) {
+            float4 q0[NQ], q1[NQ];
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                q0[q] = *(const float4*)(A.q[q] + c8);
+                q1[q] = *(const float4*)(A.q[q] + c8 + 4);
+            }
+#pragma unroll
+            for (int i = 0; i < kMixFastK; ++i) {
+                if (i < K) {
+                    const uint16_t* ptr = (i < A.nS)
+                        ? (A.st + i * A.st_ps + t * A.st_rs + c8)
+                        : (A.cur + t * A.cur_rs + c8);
+                    const uint4 v = ink_ld_u4(ptr);
+                    raw[i][e] = v;
+                    const float x0 = bf16w_lo(v.x), x1 = bf16w_hi(v.x);
+                    const float x2 = bf16w_lo(v.y), x3 = bf16w_hi(v.y);
+                    const float x4 = bf16w_lo(v.z), x5 = bf16w_hi(v.z);
+                    const float x6 = bf16w_lo(v.w), x7 = bf16w_hi(v.w);
+                    ss[i] += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
+                             x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        dot[q][i] += x0 * q0[q].x + x1 * q0[q].y + x2 * q0[q].z + x3 * q0[q].w +
+                                     x4 * q1[q].x + x5 * q1[q].y + x6 * q1[q].z + x7 * q1[q].w;
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < kMixFastK; ++i) {
+        if (i < K) {
+            const float rs = r4d_wave_sum(ss[i]);
+            if (lane == 0) s_red[wave][i] = rs;
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                const float ds = r4d_wave_sum(dot[q][i]);
+                if (lane == 0) s_red[wave][kMixFastK + q * kMixFastK + i] = ds;
+            }
+        }
+    }
+    lds_barrier();
+
+    if (tid == 0) {
+        float rstd[kMixFastK];
+        for (int i = 0; i < K; ++i) {
+            float tot = 0.0f;
+            for (int w = 0; w < kMixWaves; ++w) tot += s_red[w][i];
+            rstd[i] = 1.0f / sqrtf(tot / (float)n + A.eps);
+        }
+        const float inv_sqrt_n = 1.0f / sqrtf((float)n);
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            float sc[kMixFastK];
+            for (int i = 0; i < K; ++i) {
+                float tot = 0.0f;
+                for (int w = 0; w < kMixWaves; ++w) tot += s_red[w][kMixFastK + q * kMixFastK + i];
+                sc[i] = tot * rstd[i] * inv_sqrt_n;
+            }
+            float mx = sc[0];
+            for (int i = 1; i < K; ++i) mx = fmaxf(mx, sc[i]);
+            float den = 0.0f;
+            for (int i = 0; i < K; ++i) {
+                sc[i] = expf(sc[i] - mx);
+                den += sc[i];
+            }
+            const float inv_den = 1.0f / den;
+            for (int i = 0; i < K; ++i) s_pr[q][i] = (sc[i] * inv_den) * rstd[i];
+        }
+    }
+    lds_barrier();
+
+    auto mix8 = [&](int q, int e, float (&m)[8]) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) m[k] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kMixFastK; ++i) {
+            if (i < K) {
+                const float pr = s_pr[q][i];
+                const uint4 v  = raw[i][e];
+                m[0] += pr * bf16w_lo(v.x); m[1] += pr * bf16w_hi(v.x);
+                m[2] += pr * bf16w_lo(v.y); m[3] += pr * bf16w_hi(v.y);
+                m[4] += pr * bf16w_lo(v.z); m[5] += pr * bf16w_hi(v.z);
+                m[6] += pr * bf16w_lo(v.w); m[7] += pr * bf16w_hi(v.w);
+            }
+        }
+    };
+
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        if (A.has_w) {
+            float sm = 0.0f;
+#pragma unroll
+            for (int e = 0; e < kMixVec8Elem; ++e) {
+                const int c8 = (tid + e * kMixThr) * 8;
+                if (c8 < n) {
+                    float m[8];
+                    mix8(q, e, m);
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) sm += m[k] * m[k];
+                }
+            }
+            sm = r4d_wave_sum(sm);
+            if (lane == 0) s_wsm[q][wave] = sm;
+            lds_barrier();
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int w = 0; w < kMixWaves; ++w) tot += s_wsm[q][w];
+                s_rq[q] = 1.0f / sqrtf(tot / (float)n + A.eps);
+            }
+            lds_barrier();
+            const float rq = s_rq[q];
+#pragma unroll
+            for (int e = 0; e < kMixVec8Elem; ++e) {
+                const int c8 = (tid + e * kMixThr) * 8;
+                if (c8 < n) {
+                    float m[8];
+                    mix8(q, e, m);
+                    if (A.w_bf16) {
+                        const uint4 vw = ink_ld_u4((const uint16_t*)A.w[q] + c8);
+                        ink_st_u4(A.y[q] + t * A.y_rs[q] + c8, make_uint4(
+                            bf16x2_rne(m[0] * rq * bf16w_lo(vw.x), m[1] * rq * bf16w_hi(vw.x)),
+                            bf16x2_rne(m[2] * rq * bf16w_lo(vw.y), m[3] * rq * bf16w_hi(vw.y)),
+                            bf16x2_rne(m[4] * rq * bf16w_lo(vw.z), m[5] * rq * bf16w_hi(vw.z)),
+                            bf16x2_rne(m[6] * rq * bf16w_lo(vw.w), m[7] * rq * bf16w_hi(vw.w))));
+                    } else {
+                        const float4 w0 = *(const float4*)((const float*)A.w[q] + c8);
+                        const float4 w1 = *(const float4*)((const float*)A.w[q] + c8 + 4);
+                        ink_st_u4(A.y[q] + t * A.y_rs[q] + c8, make_uint4(
+                            bf16x2_rne(m[0] * rq * w0.x, m[1] * rq * w0.y),
+                            bf16x2_rne(m[2] * rq * w0.z, m[3] * rq * w0.w),
+                            bf16x2_rne(m[4] * rq * w1.x, m[5] * rq * w1.y),
+                            bf16x2_rne(m[6] * rq * w1.z, m[7] * rq * w1.w)));
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < kMixVec8Elem; ++e) {
+                const int c8 = (tid + e * kMixThr) * 8;
+                if (c8 < n) {
+                    float m[8];
+                    mix8(q, e, m);
+                    ink_st_u4(A.y[q] + t * A.y_rs[q] + c8, make_uint4(
+                        bf16x2_rne(m[0], m[1]), bf16x2_rne(m[2], m[3]),
+                        bf16x2_rne(m[4], m[5]), bf16x2_rne(m[6], m[7])));
+                }
+            }
+        }
+    }
+}
+
+template <int NQ, class CH>
+__global__ __launch_bounds__(kMixThr) void attn_res_multi_vec8_kernel(MultiMixArgs<NQ> A) {
+    if (CH::on) r4d_chain_wait();
+    attn_res_multi_vec8_body<NQ>(A);
+    if (CH::on) r4d_chain_done();
+}
+
 template <int NQ, class CH>
 __global__ __launch_bounds__(kMixThr) void attn_res_multi_fast_kernel(MultiMixArgs<NQ> A) {
     if (CH::on) r4d_chain_wait();
@@ -871,9 +1059,21 @@ int attn_res_multi_launch(const RadArgs* a, RadStream stream, bool allow_w) {
     }
 
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    bool vec8_ok = (nS + 1) <= kMixFastK && (n % 8) == 0 && n <= kMixVec8Elem * 8 * kMixThr &&
+                   rad_ptr_aligned(cur->data, 16) && (cur_rs % 8) == 0 &&
+                   (nS == 0 || (rad_ptr_aligned(st->data, 16) && (st_ps % 8) == 0 && (st_rs % 8) == 0));
+    for (int i = 0; i < NQ && vec8_ok; ++i) {
+        vec8_ok = rad_ptr_aligned(A.q[i], 16) && rad_ptr_aligned(A.y[i], 16) &&
+                  (A.y_rs[i] % 8) == 0 && (!A.has_w || rad_ptr_aligned(A.w[i], 16));
+    }
     const bool fast  = (nS + 1) <= kMixFastK && n <= kMixMaxElem * kMixThr;
     int emit_rc;
-    if (fast) {
+    if (vec8_ok) {
+        emit_rc = R4D_EMIT(stream,
+                           (chain ? attn_res_multi_vec8_kernel<NQ, r4dchain>
+                                  : attn_res_multi_vec8_kernel<NQ, R4dUnchained>),
+                           dim3((unsigned)M), dim3(kMixThr), 0, A);
+    } else if (fast) {
         emit_rc = R4D_EMIT(stream,
                            (chain ? attn_res_multi_fast_kernel<NQ, r4dchain>
                                   : attn_res_multi_fast_kernel<NQ, R4dUnchained>),
