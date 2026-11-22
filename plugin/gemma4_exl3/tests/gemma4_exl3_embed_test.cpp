@@ -5,6 +5,7 @@
  * bf16(sqrt(n_embd)) and a mul (gemma4_exl3_test pins the declared value, 62.0 at 3840 and 73.5 at 5376). That
  * must give, in every bit, what the bf16 path gives: embed_lookup with the same `mult` over the bf16 table that the
  * same gather decodes. One token, then a short batch with a repeated id and a padding id (-1, a zero row in both).
+ * The same gathers at E4B's per-layer width (42 x 256 = 10752, scale 16) stand for the per-layer table.
  * A rank past 0 gathers its rows too and then writes zeros over them: the last case shows why zeros and not the rows
  * times 0, with a table that holds inf and NaN.
  * fill, mul and embed_lookup are libref's (the host reference rad-kbench holds every kernel to), dlopen'd from
@@ -275,6 +276,7 @@ int main() {
     printf("[TEST] a quantised token table gathered and scaled as gemma4_exl3 does = the bf16 path, in every bit...\n");
     for (int bits : { 4, 5 }) check_tq(ref, bits, 3840, 62.0);
     check_tq(ref, 4, 5376, 73.5);
+    for (int bits : { 4, 5, 8 }) check_tq(ref, bits, 42 * 256, 16.0);   /* E4B's per-layer table, sqrt(256) */
     for (int r16 : { 0, 1 }) check_exl3i(ref, r16, 3840, 62.0);
     printf("[TEST] a rank past 0 writes +0 over its gathered rows, whatever the table holds...\n");
     check_rank_past_0_writes_zeros(ref);

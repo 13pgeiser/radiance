@@ -17,26 +17,30 @@
 struct V3Weight { std::string name; int m, cb, stacked; int64_t rows, cols; };
 static std::vector<V3Weight> g_v3;
 
-/* The token table's form, answered for token_embd.weight: 0 the fakes' bf16; B > 0 tq, B-bit codes with a bf16
- * scale per 128 columns and a 2^B table under fwht128 (a B past 8 is a u9 plane, which embed_tq does not take);
- * -m an exl3i trellis at rate m over [g_tok_rows, g_tok_cols], stacked when g_tok_stacked. */
-static int     g_tok = 0, g_tok_stacked = 0;
-static int64_t g_tok_rows = 262144, g_tok_cols = 5376;
-static int tok_encoding(RadEncoding* out) {
-    if (g_tok < 0) return exl3i_encoding_make(-g_tok, EXL3I_CB_MAD, g_tok_stacked, g_tok_rows, g_tok_cols, out);
+/* A vocabulary table's form, answered for token_embd.weight (g_tok) and for the E-series' ple_token_embd.weight
+ * (g_ple): 0 the fakes' bf16; B > 0 tq, B-bit codes with a bf16 scale per 128 columns and a 2^B table under fwht128
+ * (a B past 8 is a u9 plane, which embed_tq does not take); -m an exl3i trellis at rate m over [rows, cols], stacked
+ * when asked. */
+static int     g_tok = 0, g_tok_stacked = 0, g_ple = 0;
+static int64_t g_tok_rows = 262144, g_tok_cols = 5376, g_ple_rows = 262144, g_ple_cols = 42 * 256;
+static int table_encoding(int form, int stacked, int64_t rows, int64_t cols, RadEncoding* out) {
+    if (form < 0) return exl3i_encoding_make(-form, EXL3I_CB_MAD, stacked, rows, cols, out);
     char dt[8];
-    std::snprintf(dt, sizeof dt, "u%d", g_tok);
+    std::snprintf(dt, sizeof dt, "u%d", form);
     rad_enc_clear(out);
     rad_enc_copy_str(out->scheme, "affine");
     rad_enc_copy_str(out->transform, "fwht128");
     rad_enc_add_plane(out, "codes", rad_dtype_parse(dt), 1, 1);
     rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
-    rad_enc_add_table(out, "table", RAD_F32, 1, (int64_t)1 << (g_tok <= 8 ? g_tok : 8));
+    rad_enc_add_table(out, "table", RAD_F32, 1, (int64_t)1 << (form <= 8 ? form : 8));
     return RAD_OK;
 }
+static int tok_encoding(RadEncoding* out) { return table_encoding(g_tok, g_tok_stacked, g_tok_rows, g_tok_cols, out); }
 
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
     if (source && g_tok && !std::strcmp(source, "token_embd.weight")) return tok_encoding(out);
+    if (source && g_ple && !std::strcmp(source, "ple_token_embd.weight"))
+        return table_encoding(g_ple, 0, g_ple_rows, g_ple_cols, out);
     for (const auto& w : g_v3)
         if (source && w.name == source)
             return exl3i_encoding_make(w.m, w.cb, w.stacked, w.rows, w.cols, out);
@@ -829,6 +833,98 @@ void test_the_e4b_declares_at_two_ranks_and_is_refused_at_four() {
     printf("  -> OK (tp 2 ranks 0 and 1: %d exl3i_dense ops, each a share; tp 4 refused)\n", want);
 }
 
+/* E4B's per-layer table (262144 x 42 * 256 = 10752 wide), quantised as the token table may be (tq at 4, 5 and 8 bits,
+ * an exl3i trellis at rate 4). Every rank gathers whole rows (every plane unsharded and read by the gather alone, so
+ * the placement finds the table on each rank), the rows are scaled by sqrt(256) = 16 with a fill and a mul, and no
+ * all-reduce reads them: each rank's rows are whole already. The bf16 token table keeps its embed_lookup. A prefill
+ * and a decode step issue gather, fill and mul before the first per-layer read, at tp 1 and 2, and lint clean. */
+void test_a_quantised_per_layer_table_is_gathered_whole_on_every_rank_and_scaled_by_sqrt_n_ple() {
+    printf("[TEST] E4B's per-layer table quantised: every rank gathers whole rows, scaled by 16, no all-reduce...\n");
+    fill_e4b(40);
+    const int64_t P = (int64_t)kE4bLayers * 256;
+    g_ple_rows = 262144; g_ple_cols = P;
+    for (int form : { 4, 5, 8, -64 }) {
+        g_ple = form;
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                RadModelMeta meta = e4b_meta();
+                RadBuildCtx ctx = build_ctx(rank, world);
+                assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+                assert(count_op(b, "embed_lookup") == 1);   /* the bf16 token table only */
+                const RecOp* gather = nullptr;
+                rad_op hg = 0, hf = 0, hm = 0;
+                for (size_t i = 0; i < b.ops.size(); ++i) {
+                    const RecOp& o = b.ops[i];
+                    if ((o.op == "embed_tq" || o.op == "embed_exl3i") && param_i(o, "n_embd") == P) {
+                        assert(!gather); gather = &o; hg = (rad_op)(i + 1);
+                    }
+                }
+                assert(gather && gather->op == (form > 0 ? "embed_tq" : "embed_exl3i"));
+                assert(param_i(*gather, "n_vocab") == 262144);
+                if (form > 0) assert(param_i(*gather, "bits") == form);
+                const rad_buf x = gather->writes.at(0);
+                for (rad_weight pw : gather->w) {
+                    assert(b.weights[pw - 1].d.shard == RAD_SHARD_NONE);
+                    int readers = 0;
+                    for (const RecOp& o : b.ops) for (rad_weight y : o.w) readers += y == pw;
+                    assert(readers == 1);
+                }
+                if (form > 0) {
+                    const auto& c0 = b.weights[gather->w[0] - 1].d;
+                    assert(c0.shape[0] == 262144 && c0.shape[1] == P && rad_dtype_bits(c0.dtype) == form);
+                }
+                for (size_t i = 0; i < b.ops.size(); ++i) {
+                    const RecOp& o = b.ops[i];
+                    if (o.op == "fill" && param_i(o, "n") == P && param_d(o, "value") == 16.0) hf = (rad_op)(i + 1);
+                    if (o.op == "mul" && o.reads.size() == 2 && o.reads[0] == x && o.writes.at(0) == x) hm = (rad_op)(i + 1);
+                    assert(!(o.op == "all_reduce" && !o.reads.empty() && o.reads[0] == x));
+                }
+                assert(hf && hm);
+                for (RadBatch batch : { prefill_batch(), decode_batch() }) {
+                    RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
+                    gemma4_exl3::step(&c, &batch);
+                    assert(c.step_fail.empty());
+                    assert(report_lint(lint_step(b, { &c })) == 0);
+                    const int g = issued_at(c, hg), f = issued_at(c, hf), mu = issued_at(c, hm);
+                    assert(g >= 0 && f > g && mu > f);
+                    assert(c.issues[(size_t)g].n == batch.n_tok && c.issues[(size_t)mu].n == batch.n_tok);
+                    int first_read = -1;   /* the first op after the mul that reads the rows */
+                    for (size_t i = (size_t)mu + 1; i < c.issues.size() && first_read < 0; ++i) {
+                        const RecOp* o = b.op_of(c.issues[i].op);
+                        if (o) for (rad_buf r : o->reads) if (r == x) first_read = (int)i;
+                    }
+                    assert(first_read > mu);
+                }
+            }
+        }
+    }
+    g_ple = 0;
+    printf("  -> OK (tq 4, 5 and 8 bits and exl3i K4, at tp 1 and 2, every rank, prefill and decode)\n");
+}
+
+/* The per-layer table's refusals, by name: an exl3i one that is not [n_vocab, n_layer * n_ple], and tq codes wider
+ * than 8 bits. */
+void test_per_layer_tables_the_gathers_do_not_serve_are_refused() {
+    printf("[TEST] per-layer tables the gathers do not serve are refused...\n");
+    fill_e4b(40);
+    auto rc = [](int form, int64_t rows, int64_t cols) {
+        g_ple = form; g_ple_rows = rows; g_ple_cols = cols;
+        RadBuilder b;
+        RadModelMeta meta = e4b_meta();
+        RadBuildCtx ctx = build_ctx();
+        const int r = gemma4_exl3::declare(&b, &meta, &ctx);
+        g_ple = 0; g_ple_rows = 262144; g_ple_cols = (int64_t)kE4bLayers * 256;
+        return r;
+    };
+    const int64_t P = (int64_t)kE4bLayers * 256;
+    assert(rc(-64, 131072, P) == RAD_E_FORMAT);       /* not n_vocab rows */
+    assert(rc(-64, 262144, P - 256) == RAD_E_FORMAT); /* not n_layer x n_ple wide */
+    assert(rc(9, 262144, P) == RAD_E_DTYPE);          /* u9 codes */
+    assert(rc(4, 262144, P) == RAD_OK);
+    printf("  -> OK (three refusals by name; the served form declares)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -846,6 +942,8 @@ int main() {
     test_a_quantised_token_table_is_gathered_on_every_rank_and_scaled_on_rank_0();
     test_the_assistant_head_embeds_through_a_quantised_table();
     test_token_tables_the_gathers_do_not_serve_are_refused();
+    test_a_quantised_per_layer_table_is_gathered_whole_on_every_rank_and_scaled_by_sqrt_n_ple();
+    test_per_layer_tables_the_gathers_do_not_serve_are_refused();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

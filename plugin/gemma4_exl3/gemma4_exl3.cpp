@@ -1482,32 +1482,36 @@ struct G4Junction {
     }
 };
 
-/* ---- the token table, in one of the three forms qwen35_exl3 serves:
+/* ---- a vocabulary table: the token table (token_embd, n_embd wide) or the per-layer table of the
+ * E-series (ple_token_embd, n_layer x n_ple wide), in one of the three forms qwen35_exl3 serves:
  *   bf16   the checkpoint's, gathered by embed_lookup from this rank's vocabulary slice
- *   tq     codebook-quantised under fwht128, gathered by embed_tq. Recipe: `token_embd.weight rtn
+ *   tq     codebook-quantised under fwht128, gathered by embed_tq. Recipe: `<stem>.weight rtn
  *          table=w4nl group=128 scale=bf16 transform=fwht128 rule=search` (any 2^B values, B <= 8)
- *   exl3i  a trellis, gathered by embed_exl3i. Recipe: `token_embd.weight exl3i src=<level>
+ *   exl3i  a trellis, gathered by embed_exl3i. Recipe: `<stem>.weight exl3i src=<level>
  *          codebook=mad [rows=r16]`
  * Both quantised gathers read the whole vocabulary, so their tables are declared at n_vocab_all and
- * not sharded: every rank holds all of it. The placement pins in host memory only a table that
- * embed_lookup alone reads (is_embedding_table), so a quantised table sits on the card. The tied
- * head (output.weight) is a copy of its own and is not touched. */
+ * not sharded: every rank holds all of it. The placement pins in host memory a table that a token
+ * gather alone reads (is_embedding_table); while that test knows embed_lookup only, a quantised
+ * table sits on the card. The tied head (output.weight) is a copy of its own and is not touched. */
 struct G4TokTable {
     int        bits = 0;                 /* > 0: tq, with codes of this many bits */
     int        m = 0, cb = 0, r16 = 0;   /* m > 0: exl3i at rate m / 16; `w` is its record */
+    int64_t    width = 0;                /* a row's values */
     rad_weight w = 0, w_scale = 0, w_table = 0, w_suh = 0, w_svh = 0;
 
     bool quantised() const { return bits > 0 || m > 0; }
     const char* form() const { return bits ? "tq (embed_tq)" : m ? "exl3i (embed_exl3i)" : "bf16"; }
-    int  declare(RadBuilder* b, Names& nm, const Geom& g);
-    /* The gather of a quantised table into x [rows, n_embd], unscaled, and its issue; for bf16
+    /* `stem` names the weight (`<stem>.weight`, the planes `<stem>.codes` ...), `width` a row. */
+    int  declare(RadBuilder* b, Names& nm, const Geom& g, const char* stem, int64_t width);
+    /* The gather of a quantised table into x [rows, width], unscaled, and its issue; for bf16
      * each caller keeps its own embed_lookup, with its `mult`. */
     rad_op gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x) const;
     void   issue(RadCtx* c, rad_op op, const int32_t* ids, int64_t n, rad_buf x) const;
 };
 
-int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g) {
-    const char* src = nm.f("token_embd.weight");
+int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g, const char* stem, int64_t wd) {
+    width = wd;
+    const char* src = nm.f("%s.weight", stem);
     RadEncoding te{};
     const bool known = weight_enc(b, src, &te);
     if (known && rad_enc_is(&te, "affine") && rad_enc_find(&te, "table") >= 0 &&
@@ -1515,53 +1519,52 @@ int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g) {
         const int ic = rad_enc_find(&te, "codes");
         bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
         if (bits < 1 || bits > 8) {
-            fprintf(stderr, "radiance: gemma4_exl3: token_embd is table-quantised with %d-bit "
-                            "codes; embed_tq takes 1 to 8 bits: refused at load\n", bits);
+            fprintf(stderr, "radiance: gemma4_exl3: %s is table-quantised with %d-bit codes; "
+                            "embed_tq takes 1 to 8 bits: refused at load\n", stem, bits);
             return RAD_E_DTYPE;
         }
     } else if (known && rad_enc_is(&te, EXL3I_SCHEME)) {
         int st = 0;
         int64_t er = 0, ec = 0;
         if (exl3i_encoding_read_r16(&te, &m, &cb, &st, &er, &ec, &r16) != RAD_OK || st ||
-            er != g.n_vocab_all || ec != g.n_embd) {
-            fprintf(stderr, "radiance: gemma4_exl3: token_embd is exl3i but not a [%lld, %lld] "
-                            "unstacked table (mad, any rate in 1/8 steps): refused at load\n",
-                    (long long)g.n_vocab_all, (long long)g.n_embd);
+            er != g.n_vocab_all || ec != width) {
+            fprintf(stderr, "radiance: gemma4_exl3: %s is exl3i but not a [%lld, %lld] unstacked "
+                            "table (mad, any rate in 1/8 steps): refused at load\n", stem,
+                    (long long)g.n_vocab_all, (long long)width);
             m = 0;
             return RAD_E_FORMAT;
         }
     }
     /* Both gathers write bf16 rows, and the stream they start is the model's dtype. */
     if (quantised() && (g.act_dtype != RAD_BF16 || std::strcmp(g.dtype, "bf16") != 0)) {
-        fprintf(stderr, "radiance: gemma4_exl3: a %s token table writes bf16 rows; this "
-                        "deployment runs in %s: refused at load\n", form(), g.dtype);
+        fprintf(stderr, "radiance: gemma4_exl3: %s: a %s table writes bf16 rows; this "
+                        "deployment runs in %s: refused at load\n", stem, form(), g.dtype);
         return RAD_E_UNSUPPORTED;
     }
     if (bits) {
         char cdt[4];
         std::snprintf(cdt, sizeof cdt, "u%d", bits);
-        w = decl_view(b, nm.f("token_embd.codes"), src, "codes", rad_dtype_parse(cdt),
-                      {g.n_vocab_all, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-        w_scale = decl_view(b, nm.f("token_embd.scale"), src, "scale", RAD_BF16,
-                            {g.n_vocab_all, g.n_embd / 128}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+        w = decl_view(b, nm.f("%s.codes", stem), src, "codes", rad_dtype_parse(cdt),
+                      {g.n_vocab_all, width}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        w_scale = decl_view(b, nm.f("%s.scale", stem), src, "scale", RAD_BF16,
+                            {g.n_vocab_all, width / 128}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                             grp_model());
-        w_table = decl_view(b, nm.f("token_embd.table"), src, "table", RAD_F32,
+        w_table = decl_view(b, nm.f("%s.table", stem), src, "table", RAD_F32,
                             {1, (int64_t)1 << bits}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_model());
         return w && w_scale && w_table ? RAD_OK : RAD_E_INVAL;
     }
     if (m) {
-        w = decl_view(b, nm.f("token_embd.record"), src, "record", RAD_U32,
-                      {g.n_vocab_all / 16, exl3i_row_words(g.n_embd, m)}, RAD_ACCESS_VOCAB,
+        w = decl_view(b, nm.f("%s.record", stem), src, "record", RAD_U32,
+                      {g.n_vocab_all / 16, exl3i_row_words(width, m)}, RAD_ACCESS_VOCAB,
                       RAD_SHARD_NONE, grp_model());
-        w_suh = decl_view(b, nm.f("token_embd.suh"), src, "suh", RAD_F16, {1, g.n_embd},
+        w_suh = decl_view(b, nm.f("%s.suh", stem), src, "suh", RAD_F16, {1, width},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-        w_svh = decl_view(b, nm.f("token_embd.svh"), src, "svh", RAD_F16, {g.n_vocab_all, 1},
+        w_svh = decl_view(b, nm.f("%s.svh", stem), src, "svh", RAD_F16, {g.n_vocab_all, 1},
                           RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         return w && w_suh && w_svh ? RAD_OK : RAD_E_INVAL;
     }
-    w = decl_w(b, src, RAD_BF16, {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
-               grp_model());
+    w = decl_w(b, src, RAD_BF16, {g.n_vocab, width}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     return w ? RAD_OK : RAD_E_INVAL;
 }
 
@@ -1569,7 +1572,7 @@ rad_op G4TokTable::gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x)
     if (bits) {
         const rad_weight wt[3] = { w, w_scale, w_table };
         return rw(b, RAD_OP(b, "embed_tq",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", width),
                                  RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("bits", bits)),
                       wt, 3),
                   {}, {x});
@@ -1577,7 +1580,7 @@ rad_op G4TokTable::gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x)
     if (m) {
         const rad_weight wt[3] = { w, w_suh, w_svh };
         return rw(b, RAD_OP(b, "embed_exl3i",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", width),
                                  RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("m", m),
                                  RAD_STR("codebook", exl3i_codebook_name(cb)), RAD_INT("r16", r16)),
                       wt, 3),
@@ -1595,25 +1598,25 @@ void G4TokTable::issue(RadCtx* c, rad_op op, const int32_t* ids, int64_t n, rad_
                     brows(x, n));
 }
 
-/* x *= gemma4::embed_scale(n_embd) after a quantised gather, which does not scale its row: a `mul`
- * by one row `fill`ed with the scale. These are embed_lookup's bits under its `mult`: a bf16 value
- * times the bf16 scale is exact in f32, and both round that product once to bf16. The fill runs
- * every step (n_embd values), since the arena may lend the row to another buffer between steps. */
+/* x *= a bf16 scale after a quantised gather, which does not scale its row: a `mul` by one row
+ * `fill`ed with the scale (the token table's gemma4::embed_scale(n_embd), the per-layer table's
+ * sqrt(n_ple)). These are embed_lookup's bits under its `mult` when the scale is a bf16 value: a
+ * bf16 value times it is exact in f32, and both round that product once to bf16. The fill runs
+ * every step (one row), since the arena may lend the row to another buffer between steps. */
 struct G4EmbedScale {
-    rad_buf b_s = 0;   /* [1, n_embd] */
+    rad_buf b_s = 0;   /* [1, width] */
     rad_op  op_fill = 0, op_mul = 0;
 
     int declare(RadBuilder* b, Names& nm, const char* name, const Geom& g, int64_t rows,
-                rad_buf x) {
-        b_s = decl_b(b, nm.f("%s", name), g.act_dtype, {1, g.n_embd});
+                rad_buf x, int64_t width, double value) {
+        b_s = decl_b(b, nm.f("%s", name), g.act_dtype, {1, width});
         op_fill = rw(b, RAD_OP(b, "fill",
-                         RAD_PARAMS(RAD_INT("M", 1), RAD_INT("n", g.n_embd),
-                                    RAD_STR("dtype", g.dtype),
-                                    RAD_F64("value", gemma4::embed_scale(g.n_embd))),
+                         RAD_PARAMS(RAD_INT("M", 1), RAD_INT("n", width),
+                                    RAD_STR("dtype", g.dtype), RAD_F64("value", value)),
                          RAD_NOWEIGHTS),
                      {}, {b_s});
         op_mul = rw(b, RAD_OP(b, "mul",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", width),
                                    RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS),
                     {x, b_s}, {x});
@@ -1840,7 +1843,8 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     /* A quantised table: every rank gathers whole rows (G4TokTable), so there is nothing to sum. */
     if (tok.quantised()) {
         op_embed = tok.gather(b, g, rows, b_e);
-        RAD_ARCH_TRY(esc.declare(b, nm, "mtp_escale", g, rows, b_e));
+        RAD_ARCH_TRY(esc.declare(b, nm, "mtp_escale", g, rows, b_e, g.n_embd,
+                                 gemma4::embed_scale(g.n_embd)));
     } else {
         op_embed = rw(b, RAD_OP(b, "embed_lookup",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", n_trunk),
@@ -2176,6 +2180,10 @@ struct Model {
      * replicated, so no layer reduces it. */
     int64_t    n_ple = 0;
     rad_weight w_ple_tok = 0, w_ple_norm = 0;
+    /* The per-layer table as G4TokTable reads it (w_ple_tok is its weight, or a quantised one's
+     * first plane); a quantised one is scaled by ple_esc and needs no op_ple_ar. */
+    G4TokTable   ple{};
+    G4EmbedScale ple_esc{};
     G4Linear   ln_ple_proj{};
     rad_buf    b_ple = 0, b_ple_tok = 0, b_pg = 0;
     rad_op     op_ple_tok = 0, op_ple_ar = 0, op_ple_norm = 0, op_ple_add = 0;
@@ -2699,7 +2707,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.language_model.norm.weight")));
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"), nm.ckpt("model.language_model.embed_tokens.weight")));
-    RAD_ARCH_TRY(m.tok.declare(b, nm, g));
+    RAD_ARCH_TRY(m.tok.declare(b, nm, g, "token_embd", g.n_embd));
     m.w_tok = m.tok.w;
     /* Both DFlash drafters embed through the bf16 table, and DFlash2 copies its head from it. */
     if (m.n_taps > 0 && m.tok.quantised()) {
@@ -2746,7 +2754,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     } else {
         m.op_embed = m.tok.gather(b, g, g.max_tok, m.b_x);
         if (g.rank == 0)
-            RAD_ARCH_TRY(m.esc.declare(b, nm, "embed_scale", g, g.max_tok, m.b_x));
+            RAD_ARCH_TRY(m.esc.declare(b, nm, "embed_scale", g, g.max_tok, m.b_x, g.n_embd,
+                                       gemma4::embed_scale(g.n_embd)));
         else if (!(m.op_embed_zero = rw(b, RAD_OP(b, "fill",
                                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                        RAD_INT("n", g.n_embd),
@@ -2785,31 +2794,51 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * `e` is the scaled embedding (after any image rows are scattered in). The projection's scale
      * is folded into the norm's eps, as embgemma2 does: rmsnorm(s x, eps) = rmsnorm(x, eps / s^2),
      * so no bf16 rounding of s x. The table is read a row a token, so the placement puts it in the
-     * pinned host pool by default (--embedding-placement ram), off the card. */
+     * pinned host pool by default (--embedding-placement ram), off the card.
+     *
+     * The table may be quantised as the token table may (G4TokTable: embed_tq, embed_exl3i). Then
+     * every rank gathers whole rows, so the rows need no all-reduce, and every rank reads the table
+     * (the placement finds a table by its readers on each rank). The scale is applied as for the
+     * token table, by a fill and a mul; sqrt(n_ple) must be a bf16 value for that to give
+     * embed_lookup's bits, which it is for every E-series model (n_ple 256: 16). */
     if (m.n_ple > 0) {
         const int64_t P = g.n_layer * m.n_ple;
         RAD_ARCH_TRY(map_copy(b, nm.f("ple_token_embd.weight"),
                               nm.ckpt("model.language_model.embed_tokens_per_layer.weight")));
         RAD_ARCH_TRY(map_copy(b, nm.f("ple_proj_norm.weight"),
                               nm.ckpt("model.language_model.per_layer_projection_norm.weight")));
-        m.w_ple_tok = decl_w(b, nm.f("ple_token_embd.weight"), RAD_BF16, {g.n_vocab, P},
-                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        RAD_ARCH_TRY(m.ple.declare(b, nm, g, "ple_token_embd", P));
+        m.w_ple_tok = m.ple.w;
+        const double ple_scale = std::sqrt((double)m.n_ple);
+        if (m.ple.quantised() && gemma4::embed_scale(m.n_ple) != ple_scale) {
+            fprintf(stderr, "radiance: gemma4_exl3: ple_token_embd is %s, and its scale sqrt(%lld) "
+                            "is not a bf16 value, so the scaled rows would differ from "
+                            "embed_lookup's: refused at load\n", m.ple.form(), (long long)m.n_ple);
+            return RAD_E_UNSUPPORTED;
+        }
         m.w_ple_norm = decl_w(b, nm.f("ple_proj_norm.weight"), RAD_BF16, {m.n_ple},
                               RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
         m.b_ple     = decl_b(b, nm.f("ple_in"),  g.act_dtype, {g.max_tok, P});
         m.b_ple_tok = decl_b(b, nm.f("ple_tok"), g.act_dtype, {g.max_tok, P});
         m.b_pg      = decl_b(b, nm.f("ple_gate"), g.act_dtype, {g.max_tok, m.n_ple});
         if (!m.w_ple_tok || !m.w_ple_norm || !m.b_ple || !m.b_ple_tok || !m.b_pg) return RAD_E_INVAL;
-        m.op_ple_tok = rw(b, RAD_OP(b, "embed_lookup",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", P),
-                                     RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                     RAD_INT("vocab_offset", g.vocab_off),
-                                     RAD_F64("mult", std::sqrt((double)m.n_ple))),
-                          RAD_WEIGHTS(m.w_ple_tok)),
-                         {}, {m.b_ple_tok});
+        if (m.ple.quantised()) {
+            m.op_ple_tok = m.ple.gather(b, g, g.max_tok, m.b_ple_tok);
+            RAD_ARCH_TRY(m.ple_esc.declare(b, nm, "ple_scale", g, g.max_tok, m.b_ple_tok, P,
+                                           ple_scale));
+        } else {
+            m.op_ple_tok = rw(b, RAD_OP(b, "embed_lookup",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", P),
+                                         RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                         RAD_INT("vocab_offset", g.vocab_off),
+                                         RAD_F64("mult", ple_scale)),
+                              RAD_WEIGHTS(m.w_ple_tok)),
+                             {}, {m.b_ple_tok});
+        }
+        if (!m.op_ple_tok) return RAD_E_INVAL;
         /* A rank's lookup writes zeros for ids outside its vocabulary slice; the all-reduce makes
-         * every row whole. */
-        if (g.world > 1) {
+         * every row whole. A quantised table's gather writes whole rows on every rank. */
+        if (g.world > 1 && !m.ple.quantised()) {
             m.op_ple_ar = rw(b, RAD_OP(b, "all_reduce",
                                  RAD_PARAMS(RAD_INT("world_size", g.world),
                                             RAD_RANGE("numel", P, g.max_tok * P),
@@ -3505,8 +3534,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     const int64_t T = batch->n_tok;
     if (m.n_ple > 0) {
-        RAD_ISSUE(c, m.op_ple_tok, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_ple_tok),
-                  brows(m.b_ple_tok, T));
+        if (m.ple.quantised()) {
+            m.ple.issue(c, m.op_ple_tok, batch->token_ids, T, m.b_ple_tok);
+            m.ple_esc.step(c, m.b_ple_tok, T);
+        } else {
+            RAD_ISSUE(c, m.op_ple_tok, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_ple_tok),
+                      brows(m.b_ple_tok, T));
+        }
         /* before the pad rows of image positions go in: every rank writes those whole */
         if (m.op_ple_ar)
             RAD_ISSUE_N(c, m.op_ple_ar, T * m.g.n_layer * m.n_ple, brows(m.b_ple_tok, T), RAD_NONE);

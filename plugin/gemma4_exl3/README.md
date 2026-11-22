@@ -2,7 +2,7 @@
 
 One codebook for the exl3i weights: **mad**.
 
-The radiance architecture plugin for the dense models of the Gemma 4 family (31B, 12B) whose trunk
+The radiance architecture plugin for the dense models of the Gemma 4 family (31B, 12B, E4B) whose trunk
 linears are EXL3-V3 trellis weights (plugin `exl3i`). Radiance 2.2.0, plugin ABI 43. It declares
 the model's graph and does not run kernels itself: a container's EXL3-V3 trunk linear is the
 `exl3i_dense` op through `plugin/qwen35_exl3/exl3_dense_op.h`, and everything else is
@@ -44,7 +44,9 @@ container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`se
   drafter embeds through the bf16 table, so a quantised one is refused under it, by name. The
   placement pins in host memory only a table that a token gather alone reads
   (`is_embedding_table`); while that test knows `embed_lookup` only, a quantised table sits on the
-  card.
+  card. The E-series' per-layer table (`ple_token_embd`, n_layer x n_ple wide) may be quantised the
+  same two ways. Every rank gathers its whole rows, so they need no all-reduce, and they are scaled
+  by sqrt(n_ple) (16 at 256) with a `fill` and a `mul`, as the token table is.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
   three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s and bf16, but for the
   token table above; a step's decode rows chain as there, the EXL3 linears keeping the barrier
@@ -81,16 +83,17 @@ containers -- an EXL3-V3 container, where the fakes of `tests/arch_fakes.h` answ
 for the weights the container carries -- and checks the declared graph without a card: every trunk
 linear an `exl3i_dense` op fed by the junctions, each rank's shares at tp 2 and 4, a KV head no
 rank can hold refused, the 12B's whole global KV head, the overlap slices' bf16 row, the act modes,
-the step order, a mixed container, two engines in one process on their own slots, and the token
-table: a quantised one gathered on every rank (each plane read by the gather alone) and scaled on
-rank 0, zeros on the others, the assistant head's gather, and the forms the gathers do not serve
-refused.
+the step order, a mixed container, two engines in one process on their own slots, the token
+table (a quantised one gathered on every rank, each plane read by the gather alone, and scaled on
+rank 0, zeros on the others; the assistant head's gather; the forms the gathers do not serve
+refused), and Gemma 4 E4B: its KV-shared layers, tp 2, and its per-layer table quantised (gathered
+whole on every rank, scaled by 16, no all-reduce) or refused.
 
 The second test (`tests/gemma4_exl3_embed_test.cpp`) runs the token-table path in numbers: a tq
 table (4 and 5 bits) and an exl3i one (natural and R16 rows) are gathered by their host rows
 (`plugin/exl3i`, linked in) and scaled as the plugin declares it, and must equal `embed_lookup` with
 the same `mult` over the table the gather decodes, in every bit, for one token and a short batch
-with a padding id. A last case gathers from a table that holds inf and NaN and checks that a rank
-past 0 writes +0 over its rows, where the rows times 0 would be NaN. `fill`, `mul` and
-`embed_lookup` are libref's, loaded from
-`$RADIANCE_HOME/kernels` (CMake sets it); without libref the test is skipped (exit 77).
+with a padding id; the same at E4B's per-layer width (10752, scale 16) for 4, 5 and 8 bits. A last
+case gathers from a table that holds inf and NaN and checks that a rank past 0 writes +0 over its
+rows, where the rows times 0 would be NaN. `fill`, `mul` and `embed_lookup` are libref's, loaded
+from `$RADIANCE_HOME/kernels` (CMake sets it); without libref the test is skipped (exit 77).
