@@ -577,6 +577,9 @@ struct ReasoningSpan {
     int32_t open = -1;            /* the token a reply opens its own block with; -1 for none */
     int32_t close = -1;           /* the token that ends the block; -1: no countable block */
     bool    starts_open = false;  /* the generation prompt left the reply inside the block */
+    /* A message header the reply writes before `open` (Inkling 2's <|message_model|>): passed
+     * over, not counted, while the reply has not yet opened its block; -1 for none. */
+    int32_t frame = -1;
     bool known() const { return close >= 0; }
 };
 
@@ -595,6 +598,7 @@ struct ReasoningCount {
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
             if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
+            else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
             else st = Done;
         } else if (st == Think) {
             ++tokens;

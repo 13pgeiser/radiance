@@ -965,6 +965,7 @@ ReasoningMarkers ReplyParser::reasoning() const {
     if (!F.f.has_reasoning()) return m;
     m.open  = F.open_core;
     m.close = F.close_core;
+    m.frame = F.f.message_open;
     /* `tail` starts at the opener when the prompt holds one; a prompt that also closed the block
      * (thinking off) leaves the reply after it. With no opener the stream starts in the block
      * (after_lead). */

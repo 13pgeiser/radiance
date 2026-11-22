@@ -1843,6 +1843,11 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             span.close       = c[0];
             span.open        = (o.size() == 1 || open_first) ? o[0] : -1;
             span.starts_open = render.think_starts_open;
+            /* A one-token message header the reply opens with, ahead of the opener. */
+            if (span.open >= 0 && !render.think_frame.empty()) {
+                const std::vector<int32_t> f = d.tok->encode(render.think_frame, false, true);
+                if (f.size() == 1 && f[0] != span.open && f[0] != span.close) span.frame = f[0];
+            }
         }
     }
     sp->reasoning = span;

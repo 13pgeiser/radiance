@@ -453,6 +453,9 @@ struct ChatRender {
      * means no reasoning block. The server maps these to token ids (ReasoningSpan) to count the
      * block and enforce a budget. */
     std::string think_open, think_close;
+    /* The message header the reply may write before `think_open` (Inkling 2's
+     * <|message_model|>); empty for none. */
+    std::string think_frame;
     bool        think_starts_open = false;
 };
 

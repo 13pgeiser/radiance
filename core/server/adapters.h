@@ -721,6 +721,7 @@ public:
                 out->parser            = b.parser;
                 out->think_open        = b.think_open;
                 out->think_close       = b.think_close;
+                out->think_frame       = b.think_frame;
                 out->think_starts_open = b.think_starts_open;
                 return RAD_OK;
             }
@@ -772,6 +773,7 @@ public:
         const ReasoningMarkers rm = rp->reasoning();
         out->think_open        = rm.open;
         out->think_close       = rm.close;
+        out->think_frame       = rm.frame;
         out->think_starts_open = rm.starts_open;
         out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
         if (!built_key.empty()) {
@@ -782,6 +784,7 @@ public:
             b.parser            = out->parser;
             b.think_open        = out->think_open;
             b.think_close       = out->think_close;
+            b.think_frame       = out->think_frame;
             b.think_starts_open = out->think_starts_open;
             std::lock_guard<std::mutex> lk(built_mu_);
             if (built_.size() >= 32) built_.clear();
@@ -801,7 +804,7 @@ private:
         bool grammar_lazy = false;
         std::vector<SamplingParams::GrammarTrigger> triggers;
         std::shared_ptr<IReplyParser> parser;
-        std::string think_open, think_close;
+        std::string think_open, think_close, think_frame;
         bool think_starts_open = false;
     };
 
