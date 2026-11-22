@@ -90,7 +90,9 @@ refused), and Gemma 4 E4B: its KV-shared layers, tp 2, and its per-layer table q
 whole on every rank, scaled by 16, no all-reduce) or refused. Two DFlash cases declare a drafter
 beside the EXL3 trunk linears (the 31B shape at block 16, and Bolt-E4B's at block 8 on E4B at tp 1
 and 2): each tap is written once a decode step, and the context and query passes run the drafter
-alone, linted with the step.
+alone, linted with the step. Gemma 4 E2B's geometry (one KV head, a double-wide MLP on the
+KV-shared layers) declares at tp 1, 2, 4 and 8, every EXL3 width a multiple of 128, and tp 3 is
+refused.
 
 The second test (`tests/gemma4_exl3_embed_test.cpp`) runs the token-table path in numbers: a tq
 table (4 and 5 bits) and an exl3i one (natural and R16 rows) are gathered by their host rows

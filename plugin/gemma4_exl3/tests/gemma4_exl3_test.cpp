@@ -1039,6 +1039,119 @@ void test_bolt_e4b_s_dflash_drafter_declares_at_one_and_two_ranks_beside_the_per
     printf("  -> OK (block 8, five taps incl. the KV-shared layer 35, tp 1 and both ranks of tp 2)\n");
 }
 
+/* ---- Gemma 4 E2B */
+
+/* Gemma 4 E2B's text geometry as google/gemma-4-E2B-it's config.json states it (revision 4adf1574): 35 layers, hidden
+ * 1536, 8 q heads over 1 KV head in both classes (sliding 256, global 512, a global layer with its own v), a global
+ * layer every fifth, the last 20 layers KV-shared, per-layer embeddings 256 wide, and use_double_wide_mlp: ffn 6144,
+ * 12288 on the KV-shared layers. */
+const char* k_e2b_keys[] = {
+    "sliding_window", "global_head_dim", "num_key_value_heads",
+    "rope_parameters.sliding_attention.rope_theta", "rope_parameters.full_attention.rope_theta",
+    "rope_parameters.full_attention.partial_rotary_factor", "num_kv_shared_layers",
+    "final_logit_softcapping", "full_attention_interval", "attention_k_eq_v", "hidden_size_per_layer_input",
+    "use_double_wide_mlp",
+};
+const char* k_e2b_vals[] = { "512", "512", "1", "10000", "1000000", "0.25", "20", "30", "5", "0", "256", "true" };
+constexpr Geo kE2b{ 1536, 6144, 8, 1, 256, 512 };
+constexpr int kE2bLayers = 35, kE2bOwn = 15;   /* layers 15..34 share KV and have the double-wide MLP */
+
+RadModelMeta e2b_meta() {
+    static std::vector<const char*> keys(std::begin(k_e2b_keys), std::end(k_e2b_keys));
+    static std::vector<const char*> vals(std::begin(k_e2b_vals), std::end(k_e2b_vals));
+    RadModelMeta m = make_meta(keys, vals, kE2b);
+    m.n_layers = kE2bLayers;
+    return m;
+}
+
+/* E2B's container: a layer with a cache of its own holds q, k, v (a global layer too), o, gate_up and down; a KV-shared
+ * layer holds q, o, gate_up and down, the last two twice as wide. */
+void fill_e2b(int m) {
+    g_v3.clear();
+    for (int l = 0; l < kE2bLayers; ++l) {
+        const bool global = (l + 1) % 5 == 0;
+        const int64_t qd = kE2b.heads * (global ? kE2b.hd_g : kE2b.hd_s);
+        const int64_t kvd = kE2b.kv_s * (global ? kE2b.hd_g : kE2b.hd_s);
+        const int64_t ff = l < kE2bOwn ? kE2b.ff : 2 * kE2b.ff;
+        auto add = [&](const char* n, int stacked, int64_t rows, int64_t cols) {
+            g_v3.push_back({ "blk." + std::to_string(l) + "." + n + ".weight", m, EXL3I_CB_MAD, stacked, rows, cols });
+        };
+        add("attn_q", 0, qd, kE2b.embd);
+        if (l < kE2bOwn) {
+            add("attn_k", 0, kvd, kE2b.embd);
+            add("attn_v", 0, kvd, kE2b.embd);
+        }
+        add("attn_o", 0, kE2b.embd, qd);
+        add("ffn_gate_up", 1, 2 * ff, kE2b.embd);
+        add("ffn_down", 0, kE2b.embd, ff);
+    }
+}
+
+/* Gemma 4 E2B at tp 1, 2, 4 and 8: every container weight is an exl3i_dense op whose N and K are multiples of 128 on
+ * every rank (each width of E2B is: 1536, 2048, 4096, 256, 512, 6144, 12288, and their shares). The one KV head is held
+ * whole on every rank (unsharded); q, gate_up by rows and o, down by columns. A KV-shared layer declares no k or v and
+ * the 15 others bind a cache each; the KV-shared layers' MLP is double-wide. A prefill and a decode step at tp 1, and a
+ * decode step on each rank at tp 2, lint clean. tp 3 is refused: 8 heads do not split into three. */
+void test_e2b_declares_at_one_two_four_and_eight_ranks_and_is_refused_at_three() {
+    printf("[TEST] Gemma 4 E2B: tp 1, 2, 4 and 8 declare each rank's share, 128-multiples, tp 3 refused...\n");
+    fill_e2b(40);
+    const int want = kE2bOwn * 6 + (kE2bLayers - kE2bOwn) * 4;
+    assert((int)g_v3.size() == want);
+    for (int world : { 1, 2, 4, 8 }) {
+        for (int rank : { 0, world - 1 }) {
+            RadBuilder b;
+            RadModelMeta meta = e2b_meta();
+            RadBuildCtx ctx = build_ctx(rank, world);
+            assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(count_op(b, "exl3i_dense") == want);
+            assert((int)b.binds.size() == kE2bOwn);
+            int n_none = 0, n_wide = 0;
+            for (const auto& op : b.ops) {
+                if (op.op != "exl3i_dense") continue;
+                const auto& rec = b.weights[op.w[0] - 1];
+                const V3Weight* w = nullptr;
+                for (const auto& v : g_v3) if (rec.name == v.name + ".record") w = &v;
+                assert(w);
+                long long N = 0, K = 0;
+                for (const auto& p : op.p) { if (p.key == "N") N = p.ival; if (p.key == "K") K = p.ival; }
+                assert(N % 128 == 0 && K % 128 == 0);
+                if (w->name.find(".ffn_gate_up.") != std::string::npos && w->rows == 4 * kE2b.ff) ++n_wide;
+                if (world == 1 || rec.d.shard == RAD_SHARD_NONE) {
+                    assert(N == w->rows && K == w->cols);
+                    if (world > 1) ++n_none;
+                } else if (rec.d.shard == RAD_SHARD_COL) {
+                    assert(N == w->rows && K * world == w->cols);
+                } else {
+                    assert(rec.d.shard == RAD_SHARD_ROW && N * world == w->rows && K == w->cols);
+                }
+            }
+            assert(n_wide == kE2bLayers - kE2bOwn);
+            if (world > 1) assert(n_none == 2 * kE2bOwn);   /* k and v, whole on every rank */
+            for (const auto& wt : b.weights)
+                for (int l = kE2bOwn; l < kE2bLayers; ++l)
+                    for (const char* kv : { ".attn_k.", ".attn_v.", ".attn_k_norm." })
+                        assert(wt.name.rfind("blk." + std::to_string(l) + kv, 0) != 0);
+            if (world == 1) {
+                run_step(b, prefill_batch(), want);
+                run_step(b, decode_batch(), want);
+            } else if (world == 2) {
+                RadBatch batch = decode_batch();
+                RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
+                gemma4_exl3::step(&c, &batch);
+                assert(c.step_fail.empty());
+                assert(report_lint(lint_step(b, { &c })) == 0);
+            }
+        }
+    }
+    RadBuilder b;
+    RadModelMeta meta = e2b_meta();
+    RadBuildCtx ctx = build_ctx(0, 3);
+    const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
+    printf("  tp 3: declare rc %d\n", rc);
+    assert(rc == RAD_E_INVAL);   /* "n_head = 8 is not divisible by world_size = 3" */
+    printf("  -> OK (%d exl3i_dense ops at tp 1, 2, 4 and 8, first and last rank; k and v whole; tp 3 refused)\n", want);
+}
+
 } /* namespace */
 
 int main() {
@@ -1060,6 +1173,7 @@ int main() {
     test_per_layer_tables_the_gathers_do_not_serve_are_refused();
     test_a_dflash_drafter_declares_beside_exl3_trunk_linears_and_reads_whole_rows();
     test_bolt_e4b_s_dflash_drafter_declares_at_one_and_two_ranks_beside_the_per_layer_branch();
+    test_e2b_declares_at_one_two_four_and_eight_ranks_and_is_refused_at_three();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
