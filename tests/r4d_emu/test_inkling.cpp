@@ -412,6 +412,8 @@ int main() {
     std::printf("inkling2 fusions (r4d emulator):\n");
     int fails = 0;
     fails += test_loop_ctl(4, 128, 8, "loop_ctl VEC8 M=4 n=128 rank=8");
+    fails += test_loop_ctl(1, 2304, 64, "loop_ctl VEC8 M=1 n=2304 rank=64 (the model's)");
+    fails += test_loop_ctl(2, 1096, 12, "loop_ctl VEC8 M=2 n=1096 rank=12 (past the prefetch, ragged)");
     fails += test_loop_ctl(2, 100, 5, "loop_ctl scalar M=2 n=100 rank=5");
     fails += test_kv_cns(4, 4, 128, false, false, "kv_clip_norm_store bf16 hd=128");
     fails += test_kv_cns(5, 4, 128, true,  true,  "kv_clip_norm_store i8 hd=128 + skip + zero");

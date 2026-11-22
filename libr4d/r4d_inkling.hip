@@ -50,8 +50,9 @@ __device__ __forceinline__ void ink_st_u4(void* p, uint4 v) {
 
 /* ---- loop_ctl: Kernel 1 (RMS norms into LDS + down projection to f32 scratch) ---------------- */
 
-constexpr int kDownWaves = 4;
-constexpr int kDownThr   = kDownWaves * 32;   /* 128 threads */
+constexpr int kDownWaves = 8;
+constexpr int kDownThr   = kDownWaves * 32;   /* 256 threads */
+constexpr int kDownPre   = 4;                 /* weight chunks a lane loads ahead of the norms */
 
 template <bool VEC8>
 __device__ __forceinline__ void loop_ctl_down_body(
@@ -71,12 +72,45 @@ __device__ __forceinline__ void loop_ctl_down_body(
     const uint16_t* xr = x + (long long)m * x_ld;
     const uint16_t* mr = msg + (long long)m * msg_ld;
 
+    /* The wave's first kDownPre weight chunks load before the norms, which they do not depend on,
+     * so their latency hides behind the two passes over x and msg. */
+    const int r = (int)blockIdx.y * kDownWaves + wave;
+    const uint16_t* wx = w_dx + (long long)(r < rank ? r : 0) * wdx_ld;
+    const uint16_t* wm = wx + n;
+    uint4 pw_x[kDownPre], pw_m[kDownPre];
+    if constexpr (VEC8) {
+#pragma unroll
+        for (int p = 0; p < kDownPre; ++p) {
+            const int c = lane * 8 + p * 256;
+            if (r < rank && c < n) {
+                pw_x[p] = ink_ld_u4(wx + c);
+                pw_m[p] = ink_ld_u4(wm + c);
+            }
+        }
+    }
+
     float sx = 0.0f, sm = 0.0f;
-    for (int c = tid; c < n; c += kDownThr) {
-        const float xv = bf16_to_f32(xr[c]);
-        const float mv = bf16_to_f32(mr[c]);
-        sx += xv * xv;
-        sm += mv * mv;
+    if constexpr (VEC8) {
+        for (int c = tid * 8; c < n; c += kDownThr * 8) {
+            const uint4 vx = ink_ld_u4(xr + c);
+            const uint4 vm = ink_ld_u4(mr + c);
+            const uint32_t ax[4] = { vx.x, vx.y, vx.z, vx.w };
+            const uint32_t am[4] = { vm.x, vm.y, vm.z, vm.w };
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float x0 = bf16w_lo(ax[p]), x1 = bf16w_hi(ax[p]);
+                const float m0 = bf16w_lo(am[p]), m1 = bf16w_hi(am[p]);
+                sx += x0 * x0 + x1 * x1;
+                sm += m0 * m0 + m1 * m1;
+            }
+        }
+    } else {
+        for (int c = tid; c < n; c += kDownThr) {
+            const float xv = bf16_to_f32(xr[c]);
+            const float mv = bf16_to_f32(mr[c]);
+            sx += xv * xv;
+            sm += mv * mv;
+        }
     }
     sx = r4d_wave_sum(sx);
     sm = r4d_wave_sum(sm);
@@ -94,23 +128,37 @@ __device__ __forceinline__ void loop_ctl_down_body(
     }
     const float rx = rsqrtf(sx_tot / (float)n + eps);
     const float rm = rsqrtf(sm_tot / (float)n + eps);
-    for (int c = tid; c < n; c += kDownThr) {
-        s_nx[c] = f32_to_bf16(bf16_to_f32(xr[c]) * rx);
-        s_nm[c] = f32_to_bf16(bf16_to_f32(mr[c]) * rm);
+    if constexpr (VEC8) {
+        for (int c = tid * 8; c < n; c += kDownThr * 8) {
+            const uint4 vx = ink_ld_u4(xr + c);
+            const uint4 vm = ink_ld_u4(mr + c);
+            const uint32_t ax[4] = { vx.x, vx.y, vx.z, vx.w };
+            const uint32_t am[4] = { vm.x, vm.y, vm.z, vm.w };
+            uint32_t nx[4], nm[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                nx[p] = (uint32_t)f32_to_bf16(bf16w_lo(ax[p]) * rx) |
+                        ((uint32_t)f32_to_bf16(bf16w_hi(ax[p]) * rx) << 16);
+                nm[p] = (uint32_t)f32_to_bf16(bf16w_lo(am[p]) * rm) |
+                        ((uint32_t)f32_to_bf16(bf16w_hi(am[p]) * rm) << 16);
+            }
+            ink_st_u4(s_nx + c, make_uint4(nx[0], nx[1], nx[2], nx[3]));
+            ink_st_u4(s_nm + c, make_uint4(nm[0], nm[1], nm[2], nm[3]));
+        }
+    } else {
+        for (int c = tid; c < n; c += kDownThr) {
+            s_nx[c] = f32_to_bf16(bf16_to_f32(xr[c]) * rx);
+            s_nm[c] = f32_to_bf16(bf16_to_f32(mr[c]) * rm);
+        }
     }
     lds_barrier();
 
-    const int r = (int)blockIdx.y * kDownWaves + wave;
     if (r < rank) {
-        const uint16_t* wx = w_dx + (long long)r * wdx_ld;
-        const uint16_t* wm = wx + n;
         float dot = 0.0f;
         if constexpr (VEC8) {
-            for (int c = lane * 8; c < n; c += 256) {
-                const uint4 vw_x = ink_ld_u4(wx + c);
-                const uint4 vx   = ink_ld_u4(s_nx + c);
-                const uint4 vw_m = ink_ld_u4(wm + c);
-                const uint4 vm   = ink_ld_u4(s_nm + c);
+            auto acc = [&](int c, uint4 vw_x, uint4 vw_m) {
+                const uint4 vx = ink_ld_u4(s_nx + c);
+                const uint4 vm = ink_ld_u4(s_nm + c);
                 const uint32_t ax[4] = { vw_x.x, vw_x.y, vw_x.z, vw_x.w };
                 const uint32_t bx[4] = { vx.x, vx.y, vx.z, vx.w };
                 const uint32_t am[4] = { vw_m.x, vw_m.y, vw_m.z, vw_m.w };
@@ -122,7 +170,14 @@ __device__ __forceinline__ void loop_ctl_down_body(
                            bf16w_lo(am[p]) * bf16w_lo(bm[p]) +
                            bf16w_hi(am[p]) * bf16w_hi(bm[p]);
                 }
+            };
+#pragma unroll
+            for (int p = 0; p < kDownPre; ++p) {
+                const int c = lane * 8 + p * 256;
+                if (c < n) acc(c, pw_x[p], pw_m[p]);
             }
+            for (int c = lane * 8 + kDownPre * 256; c < n; c += 256)
+                acc(c, ink_ld_u4(wx + c), ink_ld_u4(wm + c));
         } else {
             for (int c = lane; c < n; c += 32) {
                 dot += bf16_to_f32(wx[c]) * bf16_to_f32(s_nx[c]);
@@ -1136,7 +1191,9 @@ extern "C" int r4d_rad_loop_ctl(const RadArgs* a, RadStream stream) {
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const size_t lds = (size_t)(2 * n) * sizeof(uint16_t);
     const unsigned nr_blk = (unsigned)((rank + kDownWaves - 1) / kDownWaves);
-    const bool vec8 = (n % 8) == 0 && (wdx_ld % 8) == 0 && rad_ptr_aligned(wdx->data, 16);
+    const bool vec8 = (n % 8) == 0 && (wdx_ld % 8) == 0 && rad_ptr_aligned(wdx->data, 16) &&
+                      (x_ld % 8) == 0 && (msg_ld % 8) == 0 &&
+                      rad_ptr_aligned(x->data, 16) && rad_ptr_aligned(msg->data, 16);
     int emit_rc;
     if (vec8) {
         emit_rc = R4D_EMIT(stream,
