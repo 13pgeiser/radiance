@@ -269,19 +269,24 @@ __device__ __forceinline__ void nvfp4_moe_dec_body(
     const int col_local = tid / kNvDecLanes;
     const int lk = tid & (kNvDecLanes - 1);
     const int col = (int)blockIdx.y * kNvDecCols + col_local;
-    if (col >= p.N) return;
 
+    /* Row i's expert is the last x with off[x] <= i, or 0 when there is none (off is
+     * nondecreasing), as a binary search over the offsets finds it: the one x where x is 0 or
+     * off[x] <= i, and x is the last expert or i < off[x + 1]. Every thread tests its experts at
+     * once, one load deep, where the search was log2(n_expert) dependent loads before the first
+     * weight load could start. `sorted` is read beside the offsets, not ahead of them. */
+    __shared__ int s_e;
     const int32_t flat = sorted[i];
+    for (int x = tid; x < p.n_expert; x += kNvDecBlock) {
+        if ((x == 0 || off[x] <= i) && (x + 1 == p.n_expert || i < off[x + 1])) s_e = x;
+    }
+    lds_barrier();
+    if (col >= p.N) return;
     int e = -1;
     int64_t tok = 0;
     if (flat >= 0) {
-        int lo = 0, hi = p.n_expert;
-        while (lo + 1 < hi) {
-            const int mid = (lo + hi) / 2;
-            if (off[mid] <= i) lo = mid; else hi = mid;
-        }
         tok = p.a_sorted ? (int64_t)i : (int64_t)flat / p.top_k;
-        if (tok < p.AR) e = lo;
+        if (tok < p.AR) e = s_e;
     }
     if (e < 0) {
         if (lk == 0) y[(size_t)i * y_ld + col] = 0;
