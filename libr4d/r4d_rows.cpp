@@ -996,6 +996,32 @@ static const RadOperandSpec oGemmNtQ[] = {
     { "a_sum",   RAD_OPD_IN,     1 },
     { "b_ref",   RAD_OPD_WEIGHT, 1 },
 };
+/* `gemm_nt_q_multi`: up to five gemm_nt_q at one M, K, group and dtype in one launch. Slice i is
+ * present when `N<i>` is, reads input `src<i>` (0..2: operands 2 src and 2 src + 1), weight
+ * 6 + 2 i and its scale 7 + 2 i, and writes y 16 + i. The slices present are 0 .. n-1. */
+static const RadParamSpec pGemmNtQMulti[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED }, { "K",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED }, { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "N0",    RAD_P_INT, RAD_REQUIRED }, { "N1",    RAD_P_INT, RAD_OPTIONAL },
+    { "N2",    RAD_P_INT, RAD_OPTIONAL }, { "N3",    RAD_P_INT, RAD_OPTIONAL },
+    { "N4",    RAD_P_INT, RAD_OPTIONAL },
+    { "src0",  RAD_P_INT, RAD_OPTIONAL }, { "src1",  RAD_P_INT, RAD_OPTIONAL },
+    { "src2",  RAD_P_INT, RAD_OPTIONAL }, { "src3",  RAD_P_INT, RAD_OPTIONAL },
+    { "src4",  RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oGemmNtQMulti[] = {
+    { "a0", RAD_OPD_IN, 0 },     { "a0_scale", RAD_OPD_IN, 0 },
+    { "a1", RAD_OPD_IN, 1 },     { "a1_scale", RAD_OPD_IN, 1 },
+    { "a2", RAD_OPD_IN, 1 },     { "a2_scale", RAD_OPD_IN, 1 },
+    { "b0", RAD_OPD_WEIGHT, 0 }, { "b0_scale", RAD_OPD_WEIGHT, 0 },
+    { "b1", RAD_OPD_WEIGHT, 1 }, { "b1_scale", RAD_OPD_WEIGHT, 1 },
+    { "b2", RAD_OPD_WEIGHT, 1 }, { "b2_scale", RAD_OPD_WEIGHT, 1 },
+    { "b3", RAD_OPD_WEIGHT, 1 }, { "b3_scale", RAD_OPD_WEIGHT, 1 },
+    { "b4", RAD_OPD_WEIGHT, 1 }, { "b4_scale", RAD_OPD_WEIGHT, 1 },
+    { "y0", RAD_OPD_OUT, 0 },    { "y1", RAD_OPD_OUT, 1 },
+    { "y2", RAD_OPD_OUT, 1 },    { "y3", RAD_OPD_OUT, 1 },
+    { "y4", RAD_OPD_OUT, 1 },
+};
 /* docs/OPS.md's `gemm_nt_q_bias`, ref's spelling: gemm_nt_q's first four operands, a per-column
  * bias, then `y`. No parts and no aux operands. */
 static const RadParamSpec pGemmNtQBias[] = {
@@ -3978,6 +4004,9 @@ static const RadOpSchema kSchemas[] = {
            "C[M,N] = A[M,K] @ dequant(Bq)[N,K]^T. `dtype` names the operand COMBINATION, so one "
            "op covers w4a16 through mxfp4a8 and an architecture plugin that changes quant changes "
            "one string."),
+    SCHEMA("gemm_nt_q_multi", pGemmNtQMulti, oGemmNtQMulti,
+           "up to five gemm_nt_q at one M, K, group and dtype in one launch: y<i> = a<src<i>> @ "
+           "dequant(b<i>)^T, each slice's bytes those of gemm_nt_q's row for it alone at that M."),
     SCHEMA("gemm_nt_q_bias", pGemmNtQBias, oGemmNtQBias,
            "gemm_nt_q with a per-column bias added to the f32 product before its one rounding."),
     SCHEMA("dequant_w4", pDequantW4, oDequantW4,
@@ -5666,6 +5695,12 @@ static const RadConstraint cGemmNtQBiasFp8A8M16[] = {
  * tag and its activation (had_quant_act_i8g) differ. */
 static const RadConstraint cGemmNtI8A8M16[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
+    C_IN("dtype", "i8a8 i8a8h"),
+};
+/* The slices' own N (multiples of 16, as the K-parallel tile's) and src are checked at launch: a
+ * constraint on an absent optional key does not hold. */
+static const RadConstraint cGemmNtQMultiI8[] = {
+    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_DIV("N0", 16), C_EQ("group", R4D_FP8_BLOCK),
     C_IN("dtype", "i8a8 i8a8h"),
 };
 static const RadConstraint cGemmNtI8A8Tiled[] = {
@@ -9277,6 +9312,18 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
   nullptr, r4d_rad_unrelayout_i8_block },
 
+{ "gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
+  "up to five gemm_i8a8_nt_m16 K-parallel tiles in one launch, a block a 16-row tile of one "
+  "slice's weight; each slice's output is that linear's K-parallel bytes",
+  "M <= 16; K a multiple of 128; each N a multiple of 16; every y 16-byte aligned",
+  "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW "
+  "per 128 K, bf16 C",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGemmNtQMultiI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i8a8_multi, nullptr,
+  r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi,
+  nullptr, r4d_rad_unrelayout_i8_multi },
+
 { "gemm_i8a8_tiled", "gemm_nt_q", "gemm",
   "gemm_fp8a8_tiled at INT8 codes: the same 128x128 prefill tile, the iu8 WMMA for the fp8 one and "
   "the weight's scale per row, eight a lane a tile in the fold",
@@ -11884,6 +11931,8 @@ extern "C" int rad_kernel_chain(int i) {
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
                 "gemm_i8a8_nt_m16", "quant_act_fp8", "rmsnorm_bf16", "add_rmsnorm_bf16",
+        /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
+        "gemm_i8a8_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser

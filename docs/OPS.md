@@ -835,6 +835,15 @@ may not have arrived.
 | `gemm_nt_bias` | `M`(range) `N` `K` `dtype` `act`/opt | `a`, `b`w, `bias`w, `res`? → `y` |
 | `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
 | `gemm_nt_q_bias` | `M`(range) `N` `K` `group` `dtype` | `a`, `a_scale`, `b`w, `b_scale`w, `bias`w → `y` |
+| `gemm_nt_q_multi` | `M`(range) `K` `group` `dtype` `N0` `N1`/opt `N2`/opt `N3`/opt `N4`/opt `src0`/opt `src1`/opt `src2`/opt `src3`/opt `src4`/opt | `a0`, `a0_scale`, `a1`?, `a1_scale`?, `a2`?, `a2_scale`?, `b0`w, `b0_scale`w, `b1`w?, `b1_scale`w?, `b2`w?, `b2_scale`w?, `b3`w?, `b3_scale`w?, `b4`w?, `b4_scale`w? → `y0`, `y1`?, `y2`?, `y3`?, `y4`? |
+
+`gemm_nt_q_multi` is up to five `gemm_nt_q` at one `M`, `K`, `group` and `dtype` in one launch:
+slice `i` is present when `N<i>` is (slices `0 .. n-1`), reads input `a<src<i>>` with its scale
+(`src<i>` 0, 1 or 2, default 0) and weight `b<i>`, and writes `y<i>` `[M, N<i>]`. Each weight is in
+`gemm_nt_q`'s stored form at its own `N`, so a weight both ops read is stored once, and each slice's
+bytes are those `gemm_nt_q` gives that linear alone at that `M`. For the few rows of a decode or
+verify step, where five small launches cost more than their weights take to read (Inkling 2's q, k,
+v, r and gate projections).
 
 `nt` is A row-major `[M,K]` times B transposed `[N,K]`, giving `[M,N]`: the layout every weight in
 a transformer already has. `gemm_nt_q`'s `dtype` names the operand combination, so one op covers

@@ -677,6 +677,8 @@ int r4d_rad_rope_table            (const RadArgs*, RadStream);
  * shims carry no R4D_TRY. */
 /* `gemm_nt_q_short`: the narrow row with the short-prompt split rule (narrow_ksplit). */
 int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
+/* `gemm_nt_q_multi`: up to five int8 linears at one M and K, one K-parallel launch. */
+int r4d_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
@@ -742,6 +744,7 @@ int r4d_rad_sample_chain    (const RadArgs*, RadStream);
                                   const void*, int64_t, const RadTensor*, int);
 R4D_HOOKS(fp8_block)
 R4D_HOOKS(i8_block)
+R4D_HOOKS(i8_multi)
 R4D_HOOKS(iqr)
 R4D_HOOKS(iqr_logits)
 R4D_HOOKS(iqr_vocab)
