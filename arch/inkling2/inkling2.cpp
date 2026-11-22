@@ -80,6 +80,8 @@ struct Layer {
 
     rad_weight w_q = 0, w_k = 0, w_v = 0, w_r = 0, w_gate = 0, w_sink = 0, w_o = 0;
     rad_op op_q = 0, op_k = 0, op_v = 0, op_r = 0, op_gate = 0, op_sink = 0, op_o = 0;
+    /* q, k, v, r and the gate's int8 linears in one launch, at steps of up to 16 rows */
+    rad_op op_proj = 0;
     rad_weight w_dk = 0, w_dv = 0;          /* input-dependent taps (full layers) */
     rad_op op_dk = 0, op_dv = 0;
     rad_weight w_kconv = 0, w_vconv = 0, w_aconv = 0, w_mconv = 0;
@@ -1106,6 +1108,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 L.op_r = L.r_full ? gemm_q(NR * g.world, m.H, L.w_r, L.w_rs, 0, m.b_rf)
                                   : gemm_q(NR, m.H, L.w_r, L.w_rs, 0, m.b_r);
                 L.op_gate = gemm_q(NHD, m.H, L.w_gate, L.w_gates, 0, m.b_gate);
+                {
+                    /* the five in one launch where a step is a decode or verify's few rows; q, r
+                     * and the gate read input 0, k input 1 and v input 2, as the five above */
+                    const int64_t T_proj = std::min<int64_t>(T, 16);
+                    const RadParam ps[] = {
+                        RAD_RANGE("M", 1, T_proj), RAD_INT("K", m.H), RAD_INT("group", kExpGroup),
+                        RAD_STR("dtype", "i8a8h"),
+                        RAD_INT("N0", NHD), RAD_INT("N1", KVD), RAD_INT("N2", KVD),
+                        RAD_INT("N3", L.r_full ? NR * g.world : NR), RAD_INT("N4", NHD),
+                        RAD_INT("src0", 0), RAD_INT("src1", 1), RAD_INT("src2", 2),
+                        RAD_INT("src3", 0), RAD_INT("src4", 0) };
+                    const rad_weight ws[] = { L.w_q, L.w_qs, L.w_k, L.w_ks, L.w_v, L.w_vs,
+                                              L.w_r, L.w_rs, L.w_gate, L.w_gates };
+                    L.op_proj = try_op("gemm_nt_q_multi", ps, (int)(sizeof ps / sizeof ps[0]),
+                                       ws, 10,
+                                       { m.b_hq8[0], m.b_hs8[0], m.b_hq8[1], m.b_hs8[1],
+                                         m.b_hq8[2], m.b_hs8[2] },
+                                       { m.b_q, m.b_k, m.b_v, L.r_full ? m.b_rf : m.b_r,
+                                         m.b_gate });
+                }
             } else {
                 L.op_q = gemm(NHD, m.H, L.w_q, m.b_h[0], m.b_q);
                 L.op_k = gemm(KVD, m.H, L.w_k, m.b_h[1], m.b_k);
@@ -1650,11 +1672,23 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
             RAD_ISSUE_N(c, op, T, brows(m.b_hq8[hj[j]], T), brows(m.b_hs8[hj[j]], T), RAD_W(w), RAD_W(ws),
                         brows(y, T));
         };
-        lin(L.op_q, 0, L.w_q, L.w_qs, m.b_q);
-        lin(L.op_k, 1, L.w_k, L.w_ks, m.b_k);
-        lin(L.op_v, 2, L.w_v, L.w_vs, m.b_v);
-        lin(L.op_r, 0, L.w_r, L.w_rs, L.r_full ? m.b_rf : m.b_r);
-        lin(L.op_gate, 0, L.w_gate, L.w_gates, m.b_gate);
+        if (T <= 16 && L.op_proj) {
+            RAD_ISSUE_N(c, L.op_proj, T,
+                        brows(m.b_hq8[hj[0]], T), brows(m.b_hs8[hj[0]], T),
+                        brows(m.b_hq8[hj[1]], T), brows(m.b_hs8[hj[1]], T),
+                        brows(m.b_hq8[hj[2]], T), brows(m.b_hs8[hj[2]], T),
+                        RAD_W(L.w_q), RAD_W(L.w_qs), RAD_W(L.w_k), RAD_W(L.w_ks),
+                        RAD_W(L.w_v), RAD_W(L.w_vs), RAD_W(L.w_r), RAD_W(L.w_rs),
+                        RAD_W(L.w_gate), RAD_W(L.w_gates),
+                        brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
+                        brows(L.r_full ? m.b_rf : m.b_r, T), brows(m.b_gate, T));
+        } else {
+            lin(L.op_q, 0, L.w_q, L.w_qs, m.b_q);
+            lin(L.op_k, 1, L.w_k, L.w_ks, m.b_k);
+            lin(L.op_v, 2, L.w_v, L.w_vs, m.b_v);
+            lin(L.op_r, 0, L.w_r, L.w_rs, L.r_full ? m.b_rf : m.b_r);
+            lin(L.op_gate, 0, L.w_gate, L.w_gates, m.b_gate);
+        }
     } else {
         RAD_ISSUE_N(c, L.op_q, T, brows(hin[0], T), RAD_W(L.w_q), brows(m.b_q, T));
         RAD_ISSUE_N(c, L.op_k, T, brows(hin[1], T), RAD_W(L.w_k), brows(m.b_k, T));
