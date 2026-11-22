@@ -26020,7 +26020,7 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
  * activation at one f32 scale per `ag` of K, held to an f64 host decode of the same planes: value
  * e2m1 * e4m3 * level, times the activation. Two classes, a token-order gather, and a dropped tail. */
 static void moe_nvfp4_case(const Plugin& pl, int64_t Tr, int64_t N, int64_t K, int64_t ne,
-                           int64_t top_k, int64_t ag) {
+                           int64_t top_k, int64_t ag, bool use_scratch = false) {
     const std::string what = "moe_gemm_nvfp4a8i8 vs a host decode (T=" + std::to_string(Tr) +
                              ", N " + std::to_string(N) + ", K " + std::to_string(K) + ", " +
                              std::to_string(ne) + " experts, top " + std::to_string(top_k) +
@@ -26155,6 +26155,13 @@ static void moe_nvfp4_case(const Plugin& pl, int64_t Tr, int64_t N, int64_t K, i
     a.n_t = (int)ts.size();
     a.p = ps.data();
     a.n_p = (int)ps.size();
+    if (use_scratch && r->scratch) {
+        const int64_t sb = r->scratch(&a);
+        if (sb > 0) {
+            a.scratch = dalloc((size_t)sb);
+            a.scratch_bytes = sb;
+        }
+    }
     const int rc = r->launch(&a, nullptr);
     st_stream_sync(nullptr);
     if (rc != RAD_OK) {
@@ -37029,6 +37036,9 @@ static void device_phase(const Plugin& pl) {
             moe_nvfp4_case(pl, 8, 64, 768, 8, 8, 128);
             moe_nvfp4_case(pl, 32, 64, 768, 8, 8, 128);
             moe_nvfp4_case(pl, 200, 128, 256, 8, 2, 128);
+            moe_nvfp4_case(pl, 200, 128, 256, 8, 2, 128, true);
+            moe_nvfp4_case(pl, 260, 384, 640, 8, 2, 128, true);
+            moe_nvfp4_case(pl, 600, 256, 512, 16, 2, 128, true);
             moe_nvfp4_case(pl, 600, 256, 512, 16, 2, 256);
         }
         if (sel("moe_gemm_iqr")) {
