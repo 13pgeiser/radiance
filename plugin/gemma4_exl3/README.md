@@ -48,9 +48,9 @@ container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`se
   same two ways. Every rank gathers its whole rows, so they need no all-reduce, and they are scaled
   by sqrt(n_ple) (16 at 256) with a `fill` and a `mul`, as the token table is.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
-  three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s and bf16, but for the
-  token table above; a step's decode rows chain as there, the EXL3 linears keeping the barrier
-  (plugin/exl3i has no chained forms).
+  three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
+  above; a step's decode rows chain as there, the EXL3 linears keeping the barrier (plugin/exl3i has
+  no chained forms). A DFlash drafter's taps read the rows the junctions leave whole.
 - **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
   indexed by slot, so two engines in one process serve their own.
 
@@ -87,7 +87,10 @@ the step order, a mixed container, two engines in one process on their own slots
 table (a quantised one gathered on every rank, each plane read by the gather alone, and scaled on
 rank 0, zeros on the others; the assistant head's gather; the forms the gathers do not serve
 refused), and Gemma 4 E4B: its KV-shared layers, tp 2, and its per-layer table quantised (gathered
-whole on every rank, scaled by 16, no all-reduce) or refused.
+whole on every rank, scaled by 16, no all-reduce) or refused. Two DFlash cases declare a drafter
+beside the EXL3 trunk linears (the 31B shape at block 16, and Bolt-E4B's at block 8 on E4B at tp 1
+and 2): each tap is written once a decode step, and the context and query passes run the drafter
+alone, linted with the step.
 
 The second test (`tests/gemma4_exl3_embed_test.cpp`) runs the token-table path in numbers: a tq
 table (4 and 5 bits) and an exl3i one (natural and R16 rows) are gathered by their host rows

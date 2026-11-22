@@ -925,6 +925,120 @@ void test_per_layer_tables_the_gathers_do_not_serve_are_refused() {
     printf("  -> OK (three refusals by name; the served form declares)\n");
 }
 
+/* ---- the DFlash drafters beside EXL3-V3 trunk linears */
+
+/* The drafter's linears and the table's head copy on the int8 grid (w8a8), as a recipe makes them for radiance 2. */
+void dflash_encs(RadBuilder& b) {
+    const RadEncoding q8 = rad_enc_affine(RAD_I8, RAD_F16, 1, 128);
+    b.encs = { { "dflash.fc.", q8 }, { "dflash.blk.", q8 }, { "dflash.draft_head.", q8 } };
+}
+
+int buf_named(const RadBuilder& b, const char* name) {
+    for (size_t i = 0; i < b.bufs.size(); ++i) if (b.bufs[i].name == name) return (int)i + 1;
+    return 0;
+}
+
+int writes_to(const RadBuilder& b, const RadCtx& c, int buf) {
+    int n = 0;
+    for (const auto& i : c.issues) {
+        const RecOp* o = b.op_of(i.op);
+        if (o) for (rad_buf w : o->writes) n += (int)w == buf;
+    }
+    return n;
+}
+
+/* One decode step, then the drafter's context pass and its query pass, linted together (the context pass reads the
+ * taps the step wrote). Neither pass issues a trunk linear. Returns the step's writes to the tap buffer. */
+int dflash_step_and_passes(RadBuilder& b, int rank, int world) {
+    const int src = buf_named(b, "dflash_src");
+    assert(src > 0);
+    RadBatch bd = decode_batch(), bc = decode_batch(), bq = decode_batch();
+    bc.draft_pass = -1; bq.draft_pass = 1;
+    RadCtx cd, cc, cq;
+    for (auto [c, bt] : { std::pair<RadCtx*, RadBatch*>{ &cd, &bd }, { &cc, &bc }, { &cq, &bq } }) {
+        c->b = &b; c->rank = rank; c->world = world; c->batch = bt;
+        gemma4_exl3::step(c, bt);
+        assert(c->step_fail.empty());
+    }
+    assert(report_lint(lint_step(b, { &cd, &cc, &cq })) == 0);
+    for (const RadCtx* c : { &cc, &cq }) {
+        const std::vector<std::string> ops = issued_ops(b, *c);
+        assert(!ops.empty() && count_issued(ops, "exl3i_dense") == 0);
+    }
+    assert(issued_ops(b, cq).front() == "embed_lookup");
+    return writes_to(b, cd, src);
+}
+
+/* A DFlash drafter (z-lab/gemma-4-31B-it-DFlash's shape: 5376 wide, 64 heads / 8 kv x 128, ffn 10752, five layers at
+ * block 16) merged under `draft.` on the twelve-layer 31B container, reading the trunk at layers 1, 5 and 9. It
+ * declares as gemma4_bf16 declares it, a block drafter past the trunk with its own cache, and a decode step writes each
+ * tap once: the junctions leave the tapped rows whole. The context pass and the query pass run the drafter alone, and
+ * the decode step and both passes lint clean. */
+void test_a_dflash_drafter_declares_beside_exl3_trunk_linears_and_reads_whole_rows() {
+    printf("[TEST] a DFlash drafter beside EXL3-V3 trunk linears: declared, three taps written, its passes clean...\n");
+    fill_container(0, 12, 64);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    const char* dk[] = { "draft.architectures", "draft.num_hidden_layers", "draft.head_dim", "draft.num_attention_heads",
+                         "draft.num_key_value_heads", "draft.intermediate_size", "draft.rms_norm_eps", "draft.rope_theta",
+                         "draft.hidden_size", "draft.vocab_size", "draft.block_size", "draft.dflash_config.target_layer_ids",
+                         "draft.dflash_config.mask_token_id", "draft.layer_types", "draft.sliding_window" };
+    const char* dv[] = { "[\"DFlashDraftModel\"]", "5", "128", "64", "8", "10752", "1e-06", "1000000", "5376", "262144", "16",
+                         "[1, 5, 9]", "4",
+                         "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
+                         "\"full_attention\"]", "2048" };
+    for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+    RadBuilder b;
+    dflash_encs(b);
+    RadModelMeta meta = make_meta(keys, vals);
+    RadBuildCtx ctx = spec_ctx(0, 1, 15);
+    assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+    assert(b.drafter_name == "dflash" && (int)b.drafter.kind == (int)RAD_DRAFT_BLOCK);
+    assert(b.drafter.depth == 15 && (int)b.drafter.block == 16 && b.drafter.mask_token == 4);
+    assert(gemma4_exl3::g_model[0].n_taps == 3);
+    assert(count_op(b, "exl3i_dense") == (int)g_v3.size());
+    assert(dflash_step_and_passes(b, 0, 1) == 3);
+    printf("  -> OK (block 16, depth 15, three taps written once a decode step, both passes clean)\n");
+}
+
+/* Nemotron-3.5-Bolt-E4B's DFlash drafter on Gemma 4 E4B's geometry: 2560 wide, 32 heads / 8 kv x 128, ffn 5120, five
+ * sliding layers over a 1024 window at block 8, reading the trunk at layers 5, 11, 17, 23 and 35 (the last a KV-shared
+ * layer, whose row is written all the same). It declares at tp 1 and at both ranks of tp 2 beside the per-layer branch,
+ * every rank writes the five taps a decode step, and the step and both passes lint clean. */
+void test_bolt_e4b_s_dflash_drafter_declares_at_one_and_two_ranks_beside_the_per_layer_branch() {
+    printf("[TEST] Bolt-E4B's DFlash drafter on E4B: declared at tp 1 and 2, five taps a step, its passes clean...\n");
+    fill_e4b(40);
+    static std::vector<const char*> keys(std::begin(k_e4b_keys), std::end(k_e4b_keys));
+    static std::vector<const char*> vals(std::begin(k_e4b_vals), std::end(k_e4b_vals));
+    if (keys.size() == sizeof k_e4b_keys / sizeof k_e4b_keys[0]) {
+        const char* dk[] = { "draft.architectures", "draft.num_hidden_layers", "draft.head_dim", "draft.num_attention_heads",
+                             "draft.num_key_value_heads", "draft.intermediate_size", "draft.rms_norm_eps",
+                             "draft.rope_theta", "draft.hidden_size", "draft.vocab_size", "draft.block_size",
+                             "draft.dflash_config.target_layer_ids", "draft.dflash_config.mask_token_id",
+                             "draft.dflash_config.use_swa", "draft.dflash_config.swa_window_size",
+                             "draft.dflash_config.causal", "draft.layer_types", "draft.sliding_window" };
+        const char* dv[] = { "[\"DFlashDraftModel\"]", "5", "128", "32", "8", "5120", "1e-06", "1000000.0", "2560", "262144",
+                             "8", "[5, 11, 17, 23, 35]", "4", "1", "1024", "0",
+                             "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
+                             "\"sliding_attention\"]", "1024" };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+    }
+    for (int world : { 1, 2 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            dflash_encs(b);
+            RadModelMeta meta = make_meta(keys, vals, kE4b);
+            meta.n_layers = kE4bLayers;
+            RadBuildCtx ctx = spec_ctx(rank, world, 7);
+            assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(b.drafter_name == "dflash" && (int)b.drafter.block == 8 && b.drafter.depth == 7);
+            assert(gemma4_exl3::g_model[0].n_taps == 5);
+            assert(dflash_step_and_passes(b, rank, world) == 5);
+        }
+    }
+    printf("  -> OK (block 8, five taps incl. the KV-shared layer 35, tp 1 and both ranks of tp 2)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -944,6 +1058,8 @@ int main() {
     test_token_tables_the_gathers_do_not_serve_are_refused();
     test_a_quantised_per_layer_table_is_gathered_whole_on_every_rank_and_scaled_by_sqrt_n_ple();
     test_per_layer_tables_the_gathers_do_not_serve_are_refused();
+    test_a_dflash_drafter_declares_beside_exl3_trunk_linears_and_reads_whole_rows();
+    test_bolt_e4b_s_dflash_drafter_declares_at_one_and_two_ranks_beside_the_per_layer_branch();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
