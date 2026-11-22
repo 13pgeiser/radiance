@@ -10,7 +10,9 @@
  * carries a tower and the deployment asked for media), and the DFlash2 drafter (arch/common/rad_block_dflash2.h,
  * declared as qwen35_fp8 declares it: only when the container carries a `draft.` DFlash2 and the deployment
  * speculates; its linears block fp8 / MXFP4 and its 2-bit head as the recipe made them, the trunk's residual
- * stream tapped at the layers it names). The trunk's exl3 weights are not touched by either.
+ * stream tapped at the layers it names). The trunk's exl3 weights are not touched by either. The MTP head is
+ * this plugin's own (rad_block_mtp_exl3.h): a trunk attention layer and the trunk's kind of feed-forward at the
+ * virtual layer n_layers, in both builds.
  *
  * One source builds two translation units, the engine's own way (arch/qwen35moe_fp8's; the
  * selection key is the (arch_id, quant) pair, matched exactly with no fallback, and one .so
@@ -88,6 +90,17 @@ struct MoeNorm {
 };
 #endif
 
+/* The MTP head with the trunk's own feed-forward (rad_block_mtp_exl3.h), and the build's name at the front of the
+ * refusals both builds share (a literal, so each build's message is one string). */
+#undef QWEN35_EXL3_TAG
+#if QWEN35_EXL3_MOE
+using MtpHead = MtpBlockEXL3;
+#define QWEN35_EXL3_TAG "qwen35moe_exl3"
+#else
+using MtpHead = MtpDenseEXL3;
+#define QWEN35_EXL3_TAG "qwen35_exl3"
+#endif
+
 struct Model {
     Names           nm{""};
     Geom            g{};
@@ -112,13 +125,13 @@ struct Model {
     rad_buf b_sff = 0;   /* the shared arm's activation, bf16: the exl3i build declares no code pair */
     MoeFP8::Config moecfg{};
     std::vector<MoeNorm> norms;
+#endif
     /* ---- the MTP drafter (rad_block_mtp_exl3.h): the head's block and the head's own
      * pair of embed ops -- the trunk pair writes b_x, the head's table kind is the same but its
      * e buffer is the head's. The 2-bit draft head is a later cut. */
-    MtpBlockEXL3 mtp{};
+    MtpHead      mtp{};
     bool         have_mtp = false;
     rad_op       op_embed_m = 0, op_embed_m_ar = 0;
-#endif
     /* Full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_gate = 0, b_attn = 0;
     /* exl3_fuse.h qk: the rope cos / sin table every attention layer reads ([exl3_rope_rows, n_rot] f32, PERSIST: its
@@ -397,8 +410,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 }
 
 /* The speculation depth the container's drafter supports, answered before declare (qwen35_fp8's probe): DFlash2
- * proposes its trained block in one pass, so the depth is block_size - 1 and fixed; 0 without one (this plugin
- * declares no MTP head). */
+ * proposes its trained block in one pass, so the depth is block_size - 1 and fixed. The dense build's MTP head is
+ * serial, its depth a throughput operating point and not fixed: 3, the stock's (qwen35_fp8.cpp's probe, measured on
+ * Qwen3.8-27B). 0 without a drafter. The routed build answers for DFlash2 only, as before. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
@@ -407,8 +421,44 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
     }
+#if !QWEN35_EXL3_MOE
+    else if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0) {
+        out->draft_depth = 3;
+    }
+#endif
     return RAD_OK;
 }
+
+#if !QWEN35_EXL3_MOE
+/* The dense MTP head's feed-forward width. Its leg is a trunk MlpEXL3 at the trunk's intermediate_size, over the
+ * trunk's gate_up and ffn rows, so a head of another width is refused by name rather than declared into rows too
+ * narrow for it. The width comes from the container's entries at load (blk.<l>.ffn_gate_up / ffn_down) or from the
+ * checkpoint's tensors (gate_proj / down_proj); a builder that answers neither is not checked. */
+static int mtp_ffn_width_ok(RadBuilder* b, const Geom& g, int l, const MlpEXL3::Src& s) {
+    auto dim = [&](const char* name, int d) -> int64_t {
+        RadEncoding enc{};
+        int64_t sh[RAD_MAX_RANK] = {0};
+        uint32_t rk = 0;
+        if (!name || rad_weight_encoding(b, name, &enc, sh, &rk) != RAD_OK || rk != 2) return -1;
+        return sh[d] > 0 ? sh[d] : -1;
+    };
+    char gu[96], dn[96];
+    std::snprintf(gu, sizeof gu, "blk.%d.ffn_gate_up.weight", l);
+    std::snprintf(dn, sizeof dn, "blk.%d.ffn_down.weight", l);
+    int64_t ff_g = dim(gu, 0);
+    ff_g = ff_g > 0 ? ff_g / 2 : dim(s.gate, 0);   /* the stacked entry is gate | up */
+    int64_t ff_d = dim(dn, 1);
+    if (ff_d < 0) ff_d = dim(s.down, 1);
+    if ((ff_g > 0 && ff_g != g.n_ff_all) || (ff_d > 0 && ff_d != g.n_ff_all)) {
+        fprintf(stderr, "qwen35_exl3: the MTP head's feed-forward (mtp.layers.0.mlp) is %lld wide at gate_proj and "
+                        "%lld at down_proj; the dense leg serves the trunk's intermediate_size %lld only (it runs "
+                        "over the trunk's gate_up and ffn rows)\n",
+                (long long)ff_g, (long long)ff_d, (long long)g.n_ff_all);
+        return RAD_E_SHAPE;
+    }
+    return RAD_OK;
+}
+#endif
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
@@ -566,8 +616,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!layer_types) layer_types = meta_text_gets(meta, "text_config.layer_types", nullptr);
     RAD_ARCH_TRY(check_layer_schedule("qwen35", layer_types, g.n_layer, interval, {"full_attention"}));
 
-    /* Trunk layers: the 64 text layers. The vision tower and the DFlash2 drafter are declared beside them (below,
-     * each only when the container carries it and the deployment asks for it); the MTP head is not served. */
+    /* Trunk layers: the text layers. The vision tower, the DFlash2 drafter and the MTP head are declared beside them
+     * (below, each only when the container carries it and the deployment asks for it). */
     m.n_main = g.n_layer;
 
     /* Norm eps and GEMM additions */
@@ -1110,7 +1160,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
     }
 
-#if QWEN35_EXL3_MOE
     /* ---- the MTP drafter (rad_block_mtp_exl3.h), the stock qwen35 household: declared only when
      * the container carries the head and the deployment speculates, never beside the DFlash2
      * drafter (its one-forward-a-block beats one-a-token here, the stock's exclusivity at
@@ -1118,32 +1167,38 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * buffer with one of the head's, correct output and zero acceptance -- plus the serial
      * drafter row for the engine. The virtual layer's naming is the recipe's: everything with a
      * trunk shape at the index n_main (the container rows blk.<n_main>.*, the #32/#33 contract),
-     * the head's own trees under mtp.*, its experts on the #28 split over the same moecfg. */
+     * the head's own trees under mtp.*. Its feed-forward is the trunk's kind: in the routed build
+     * its experts on the #28 split over the same moecfg, in the dense build an MlpEXL3 at the
+     * trunk's width. */
     {
         const int64_t nextn = meta_int2(meta, "qwen35.nextn_predict_layers",
                                         "mtp_num_hidden_layers", 0);
         if (nextn > 1) {
-            fprintf(stderr, "qwen35moe_exl3: nextn_predict_layers %lld: the build serves the one MTP "
+            fprintf(stderr, QWEN35_EXL3_TAG ": nextn_predict_layers %lld: the build serves the one MTP "
                             "layer (mtp.layers.0, a serial drafter); everything it reads names that scope\n",
                     (long long)nextn);
             return RAD_E_UNSUPPORTED;
         }
         if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0) {
             if (m.tok_bits) {
-                fprintf(stderr, "qwen35moe_exl3: the MTP head embeds through the bf16 or exl3i token table; "
+                fprintf(stderr, QWEN35_EXL3_TAG ": the MTP head embeds through the bf16 or exl3i token table; "
                                 "this container's token_embd is table-quantised (embed_tq, %d bits) -- "
                                 "convert it to speculate\n",
                         m.tok_bits);
                 return RAD_E_UNSUPPORTED;
             }
-            MtpBlockEXL3::Wire tw{};
+            MtpHead::Wire tw{};
             tw.src    = m.b_h;      /* the trunk's hidden, the step just run */
             tw.h      = m.b_h;      /* the head's ffn leg norms into it (the shared working normed buffer) */
             tw.logits = m.b_logits; /* the shared whole-vocab logits rows */
             tw.attn   = aw;         /* x replaced inside the block: the head's own stream */
+#if QWEN35_EXL3_MOE
             tw.mlp    = mow;        /* the routed row and shared-arm buffers stay the trunk's, dead by draft time */
+#else
+            tw.mlp    = mw;         /* the trunk's gate_up / ffn rows and AQ planes, dead by draft time */
+#endif
 
-            MtpBlockEXL3::Src ts{};
+            MtpHead::Src ts{};
             ts.fc                 = nm.ckpt("mtp.fc.weight");
             ts.norm               = nm.ckpt("mtp.norm.weight");
             ts.pre_norm_hidden    = nm.ckpt("mtp.pre_fc_norm_hidden.weight");
@@ -1156,6 +1211,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.attn.q_norm = nm.ckpt("mtp.layers.0.self_attn.q_norm.weight");
             ts.attn.k_norm = nm.ckpt("mtp.layers.0.self_attn.k_norm.weight");
             ts.attn.o      = nm.ckpt("mtp.layers.0.self_attn.o_proj.weight");
+#if QWEN35_EXL3_MOE
             ts.mlp.cfg    = m.moecfg;   /* the head's own experts under the #28 split, the width at the model's */
             ts.mlp.router = nm.ckpt("mtp.layers.0.mlp.gate.weight");
             RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("mtp.layers.0.mlp.experts"), &ts.mlp));
@@ -1163,6 +1219,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 ts.mlp.shared      = nm.ckpt("mtp.layers.0.mlp.shared_expert");
                 ts.mlp.shared_gate = nm.ckpt("mtp.layers.0.mlp.shared_expert_gate.weight");
             }
+#else
+            ts.mlp.gate = nm.ckpt("mtp.layers.0.mlp.gate_proj.weight");
+            ts.mlp.up   = nm.ckpt("mtp.layers.0.mlp.up_proj.weight");
+            ts.mlp.down = nm.ckpt("mtp.layers.0.mlp.down_proj.weight");
+            RAD_ARCH_TRY(mtp_ffn_width_ok(b, g, (int)m.n_main, ts.mlp));
+#endif
 
             /* one more layer of the trunk's full-attention group, at the absolute index n_main:
              * a draft round writes its K and V at the trunk token's slot, so a rejected draft is
@@ -1216,10 +1278,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
         }
     }
-#endif
-#if QWEN35_EXL3_MOE
     qk_any = qk_any || m.mtp.attn.op_qk_kv;
-#endif
     if (!qk_any) m.op_rope_cs = 0;
 
     return RAD_OK;
@@ -1250,7 +1309,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else                       m.df.context(c, batch);
             return;
         }
-#if QWEN35_EXL3_MOE
         if (!m.have_mtp) {
             rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the container has "
                              "neither an `mtp.` block nor a `draft.` one, or declare ran at max_spec 0");
@@ -1272,10 +1330,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.mtp.w.e, batch->n_tok), RAD_NONE);
         }
         m.mtp.step(c, batch);
-#else
-        rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the container has no "
-                         "`draft.` DFlash2, or declare ran at max_spec 0");
-#endif
         return;
     }
 

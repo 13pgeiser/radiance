@@ -20,6 +20,11 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
   drafter's candidates rescored against it by `exl3i_rerank` (on one rank only; `QWEN35_EXL3_RERANK=0` turns it off).
 - **The drafter**: DFlash2 when the container carries a `draft.` block (`arch/common/rad_block_dflash2.h`), fed by the
   trunk's taps. Its logits are rescored against the trunk's head, or against the recipe's `dflash.rerank_head`.
+  Without one, the model's own MTP head when the container carries `mtp.*` (`rad_block_mtp_exl3.h`): a serial drafter,
+  one more full-attention layer at the virtual index `n_layers` (container rows `blk.<n_layers>.*`, fc and the three
+  norms under `mtp.*`) with the trunk's kind of feed-forward -- MlpEXL3 at the trunk's width in this build, the routed
+  leg in `qwen35moe_exl3`. A head of another feed-forward width is refused by name. `probe()` answers depth 3 (not
+  fixed), the stock `qwen35_fp8`'s.
 - **The decode step**: small ops fused where a kernel serves them (`exl3_fuse.h`; `QWEN35_EXL3_FUSE=0` turns the
   fusions off, a comma list of `addnorm`, `gdn`, `qk`, `gate` selects which). The A8 activation quantiser (AQ) feeds the linears its rows directly
   (`QWEN35_EXL3_AQ=0` and `QWEN35_EXL3_AQ_XB=0` turn it off, the second for the decode band's mad GEMV).
@@ -58,7 +63,9 @@ container whose weights answer exl3i encodings) and checks the refusals (an unkn
 given two act modes, a 256-row ssm_ab) and the tensor-parallel split: the exl3i planes declared at the rank's extents
 (TP2, row and column shards), the whole container at TP2 / TP4 (sharded trunk, whole R16 head with the whole-vocab
 logits, whole ssm_ab and trellis table, one all_reduce a row-parallel output, the step lint clean at both edge
-ranks). It needs no GPU; the device rows are checked by the exl3i tests (which cover the sliced planes through the
+ranks), and the dense MTP head at Ornith-1.5-9B's geometry (declared at TP1 and TP2, the leg split as a trunk layer's,
+the verify, history and draft-round passes lint clean, a head of another width and two MTP layers refused by name).
+It needs no GPU; the device rows are checked by the exl3i tests (which cover the sliced planes through the
 layout hooks and a launch).
 
 ## Numbers and history

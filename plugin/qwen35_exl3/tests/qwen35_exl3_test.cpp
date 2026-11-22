@@ -21,6 +21,8 @@
 struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; int bad_cb = 0; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
+/* the plain a / b the wrapper answers: [48, 5120] at 27B; the 9B's MTP cases set [32, 4096] and put it back */
+static int64_t AB_ROWS = 48, AB_COLS = 5120;
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
     for (int i = 0; source && i < N_V3; ++i)
         if (!std::strcmp(source, V3_WEIGHTS[i].name)) {
@@ -37,7 +39,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
     if (source && std::strstr(source, ".ssm_ab.")) return RAD_E_NOTFOUND;
     if (source && (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))) {
         *out = rad_enc_plain(RAD_BF16);
-        if (shape) { shape[0] = 48; shape[1] = 5120; }
+        if (shape) { shape[0] = AB_ROWS; shape[1] = AB_COLS; }
         if (rank) *rank = 2;
         return RAD_OK;
     }
@@ -85,6 +87,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -2342,6 +2345,275 @@ void test_qwen35moe_refusals() {
            "cannot arrive)\n");
 }
 
+/* ============================================================ the dense build's MTP head */
+/* Ornith-1.5-9B's geometry (config.json at 489cb979): 32 layers, every fourth of full attention, n_embd 4096, ff 12288,
+ * 16 q / 4 kv heads of 256, 16 key / 32 value GDN heads of 128, one MTP layer. File-scope keys: the meta's pointers
+ * outlive the helper. */
+static const char* k_9b_kv_k[]  = { "linear_num_value_heads", "mtp_num_hidden_layers" };
+static const char* k_9b_kv_v[]  = { "32", "1" };
+static const char* k_9b_kv_v2[] = { "32", "2" };
+RadModelMeta make_qwen35_9b_meta() {
+    RadModelMeta m = make_qwen35_meta(32);
+    m.name      = "test-ornith-1.5-9b";
+    m.n_embd    = 4096;
+    m.n_ff      = 12288;
+    m.n_head    = 16;
+    m.n_head_kv = 4;
+    m.head_dim  = 256;
+    m.n_vocab   = 248320;
+    m.n_kv = 2; m.kv_key = k_9b_kv_k; m.kv_val = k_9b_kv_v;
+    return m;
+}
+
+/* The 9B container: every trunk projection and the head an exl3i trellis (K4, mad), and with `mtp` the head's rows at
+ * the virtual layer 32 (its attention, its gate | up and down `head_ff` wide -- the trunk's width unless given) and fc;
+ * the plain a / b [32, 4096]. The names sit in a deque, which keeps their c_str through later pushes. */
+static std::deque<std::string> V3_9B_NAMES;
+static void reg_9b_exl3i(const RadModelMeta& m, bool mtp = true, int64_t head_ff = 0) {
+    V3_ALL.clear(); V3_9B_NAMES.clear();
+    const int64_t ne = m.n_embd, nf = m.n_ff, hf = head_ff > 0 ? head_ff : nf;
+    const int64_t qd = m.n_head * m.head_dim, kvd = m.n_head_kv * m.head_dim;
+    const int64_t kh = 16 * 128, vh = 32 * 128;   /* the GDN's k / v dims */
+    auto add = [&](const std::string& n, int64_t rows, int64_t cols, int stacked) {
+        V3_9B_NAMES.push_back(n);
+        V3_ALL.push_back({ V3_9B_NAMES.back().c_str(), 64, EXL3I_CB_MAD, stacked, rows, cols });
+    };
+    auto blk = [](int l, const char* stem) { return "blk." + std::to_string(l) + "." + stem + ".weight"; };
+    for (int l = 0; l <= (int)m.n_layers; ++l) {
+        const bool head = l == (int)m.n_layers;
+        if (head && !mtp) break;
+        if (head || rad::arch::is_full_attention(l, 4)) {
+            add(blk(l, "attn_qg"), 2 * qd, ne, 0);
+            add(blk(l, "attn_k"), kvd, ne, 0);
+            add(blk(l, "attn_v"), kvd, ne, 0);
+            add(blk(l, "attn_output"), ne, qd, 0);
+        } else {
+            add(blk(l, "ssm_qkv"), 2 * kh + vh, ne, 0);
+            add(blk(l, "ssm_z"), vh, ne, 0);
+            add(blk(l, "ssm_out"), ne, vh, 0);
+        }
+        add(blk(l, "ffn_gate_up"), 2 * (head ? hf : nf), ne, 1);
+        add(blk(l, "ffn_down"), ne, head ? hf : nf, 0);
+    }
+    if (mtp) add("mtp.fc.weight", ne, 2 * ne, 0);
+    add("output.weight", m.n_vocab, ne, 0);
+    V3_WEIGHTS = V3_ALL.data(); N_V3 = (int)V3_ALL.size();
+    AB_ROWS = 32; AB_COLS = ne;
+}
+static void unreg_9b() { V3_WEIGHTS = nullptr; N_V3 = 0; AB_ROWS = 48; AB_COLS = 5120; }
+
+static int n_ops(const RadBuilder& b, const std::string& op, bool resolved_only = false) {
+    int n = 0;
+    for (const auto& o : b.ops) n += o.op == op && (!resolved_only || o.resolved);
+    return n;
+}
+static const RecWeight* rec_of(const RadBuilder& b, const std::string& n) {
+    for (const auto& w : b.weights) if (w.name == n) return &w;
+    return nullptr;
+}
+
+/* The dense build serves the MTP head at the 9B's geometry: at max_spec > 0 it declares at the virtual layer 32 -- the
+ * singles, fc, the head's attention and its MlpEXL3 leg at the trunk's width, eight more exl3i_dense -- and the serial
+ * drafter at the deployment's depth; at max_spec 0 nothing of it. probe() answers the serial head's depth 3, not fixed,
+ * and 0 without an MTP layer. At tp 2 the leg's gate | up rows and down's K split as a trunk layer's, fc stays whole,
+ * and the head adds three all-reduces: its attention's o, its leg's down and its embedding over the sharded table. */
+void test_qwen35_mtp_declare() {
+    printf("[TEST] Checking the dense build's MTP head at Ornith-1.5-9B's geometry (declare, probe, tp 2)...\n");
+    const RadModelMeta m = make_qwen35_9b_meta();
+    int dense0 = 0;
+    {   /* max_spec 0: the trunk alone */
+        reg_9b_exl3i(m);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144, 0);
+        RadBuilder b{};
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        unreg_9b();
+        dense0 = n_ops(b, qwen35_exl3::kExl3iDenseOp);
+        assert(dense0 == 8 * 4 + 24 * 3 + 32 * 2 + 1);   /* the trunk's 168 linears and the head */
+        assert(!rec_of(b, "mtp.fc.weight.record") && !rec_of(b, "mtp.norm.weight") &&
+               !rec_of(b, "blk.32.ffn_gate_up.weight.record") && b.drafter_name.empty());
+    }
+    {   /* max_spec 3: the head at layer 32, the serial drafter at depth 3 */
+        reg_9b_exl3i(m);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144, 3);
+        RadBuilder b{};
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        unreg_9b();
+        assert(rec_of(b, "mtp.fc.weight.record") && rec_of(b, "mtp.norm.weight") &&
+               rec_of(b, "mtp.pre_fc_norm_hidden.weight") && rec_of(b, "mtp.pre_fc_norm_embedding.weight"));
+        for (const char* s : { "attn_qg", "attn_k", "attn_v", "attn_output", "ffn_gate_up", "ffn_down" })
+            assert(rec_of(b, std::string("blk.32.") + s + ".weight.record"));
+        assert(rec_of(b, "blk.32.attn_norm.weight") && rec_of(b, "blk.32.ffn_norm.weight"));
+        const RecWeight* gu = rec_of(b, "blk.32.ffn_gate_up.weight.record");
+        assert(gu->d.shape[0] == 2 * 12288 / 16 && gu->d.shape[1] == exl3i_row_words(4096, 64) &&
+               gu->d.n_row_parts == 2);
+        /* fc, the attention's four, gate | up, down and the draft logits over the trunk's head */
+        assert(n_ops(b, qwen35_exl3::kExl3iDenseOp) == dense0 + 8);
+        for (const char* n : { "mtp_h", "mtp_e", "mtp_c", "mtp_x" }) {
+            bool f = false;
+            for (const auto& x : b.bufs) f = f || x.name == n;
+            assert(f);
+        }
+        assert(b.drafter.kind == RAD_DRAFT_SERIAL && b.drafter.depth == 3 && b.drafter.proposal == 0 &&
+               b.drafter_name == "mtp");
+    }
+    {   /* the probe, before declare */
+        RadArchProbe p{};
+        assert(qwen35_exl3::probe(&m, &p) == RAD_OK && p.draft_depth == 3 && p.draft_depth_fixed == 0);
+        RadModelMeta m0 = m;
+        m0.n_kv = 1;   /* linear_num_value_heads only: no MTP layer */
+        RadArchProbe p0{};
+        assert(qwen35_exl3::probe(&m0, &p0) == RAD_OK && p0.draft_depth == 0);
+    }
+    for (int rnk = 0; rnk < 2; ++rnk) {   /* tp 2, both ranks */
+        int ar[2] = { 0, 0 };
+        for (int spec : { 0, 3 }) {
+            reg_9b_exl3i(m);
+            RadBuildCtx ctx = make_ctx(rnk, 2, 128, 262144, spec);
+            RadBuilder b{};
+            assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+            unreg_9b();
+            ar[spec ? 1 : 0] = n_ops(b, "all_reduce", true);
+            if (!spec) continue;
+            for (const char* s : { "ffn_gate_up", "ffn_down" }) {
+                const RecWeight* h = rec_of(b, std::string("blk.32.") + s + ".weight.record");
+                const RecWeight* t = rec_of(b, std::string("blk.0.") + s + ".weight.record");
+                assert(h && t && h->d.shard == t->d.shard && h->d.shape[0] == t->d.shape[0] &&
+                       h->d.shape[1] == t->d.shape[1] && h->d.n_row_parts == t->d.n_row_parts);
+            }
+            const RecWeight* fc = rec_of(b, "mtp.fc.weight.record");
+            assert(fc && fc->d.shard == RAD_SHARD_NONE && fc->d.shape[0] == 4096 / 16 &&
+                   fc->d.shape[1] == exl3i_row_words(8192, 64));
+            assert(b.drafter_name == "mtp" && b.drafter.depth == 3);
+        }
+        assert(ar[1] == ar[0] + 3);
+    }
+    printf("  -> OK (layer 32: fc, the singles, attention and the MlpEXL3 leg, %d + 8 exl3i_dense, the serial drafter "
+           "at depth 3; max_spec 0: none of it; probe 3 / 0; tp 2: the leg split as a trunk layer's, fc whole, "
+           "3 all-reduces more)\n", dense0);
+}
+
+/* The dense head's passes lint clean: a verify step's trunk pass, the head's history pass and draft rounds 2 and 3,
+ * and a prompt's last chunk with its history pass, at tp 1 and at both ranks of tp 2. The history pass runs the
+ * gather, the head's embedding, the pre-norms and fc, the head's attention, the draft rows' move, the dense leg over
+ * them (gate | up, silu_mul, down, its add), mtp.norm and the draft logits. */
+void test_qwen35_mtp_step() {
+    printf("[TEST] Checking the dense MTP head's passes (verify + history + rounds, prefill + history; lint)...\n");
+    const RadModelMeta m = make_qwen35_9b_meta();
+    const int runs[][2] = { { 0, 1 }, { 0, 2 }, { 1, 2 } };   /* { rank, world } */
+    size_t n_hist = 0;
+    for (const auto& run : runs) {
+        const int rnk = run[0], world = run[1];
+        reg_9b_exl3i(m);
+        RadBuildCtx ctx = make_ctx(rnk, world, 256, 262144, 3);
+        ctx.max_seqs = 2;
+        RadBuilder b{};
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        unreg_9b();
+
+        const auto ver = kit(b, { 4, 4 }, {});   /* two sequences, each verifying three drafts */
+        const auto his = history_pass(b, *ver);
+        const auto r2 = round_pass(b, 2, 2), r3 = round_pass(b, 2, 3);
+        const auto v = run_passes(b, qwen35_exl3::step, { ver.get(), his.get(), r2.get(), r3.get() }, rnk, world);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+
+        const auto pre = kit(b, {}, { 64 });
+        const auto phis = history_pass(b, *pre);
+        const auto vp = run_passes(b, qwen35_exl3::step, { pre.get(), phis.get() }, rnk, world);
+        assert(steps_ok(vp) && report_lint(lint_step(b, view(vp))) == 0);
+
+        if (world != 1) continue;
+        std::vector<std::string> names;
+        for (const auto& i : v[1]->issues) {
+            const RecOp* o = b.op_of(i.op);
+            names.push_back(o ? o->op : std::string("?"));
+        }
+        auto pos = [&](const char* n, size_t from) {
+            for (size_t i = from; i < names.size(); ++i) if (names[i] == n) return i;
+            return (size_t)-1;
+        };
+        const size_t g  = pos("gather_rows", 0);
+        const size_t el = pos("embed_lookup", g + 1);
+        const size_t ns = pos("rmsnorm", el + 1);
+        const size_t fc = pos("exl3i_dense", ns + 1);
+        const size_t mv = pos("cast", fc + 1);       /* the draft rows back to the front of x */
+        const size_t su = pos("silu_mul", mv + 1);   /* the dense leg */
+        const size_t ad = pos("add", su + 1);        /* its own residual add */
+        assert(g != (size_t)-1 && el != (size_t)-1 && ns != (size_t)-1 && fc != (size_t)-1 && mv != (size_t)-1 &&
+               su != (size_t)-1 && ad != (size_t)-1);
+        assert(ad + 2 == names.size() - 1 && names[names.size() - 2] == "rmsnorm" &&
+               names[names.size() - 1] == "exl3i_dense");   /* mtp.norm, then the draft logits */
+        n_hist = names.size();
+    }
+    printf("  -> OK (tp 1 and both ranks of tp 2: verify + history + rounds 2, 3 and prefill + history lint clean; "
+           "the history pass gather -> embed -> pre-norms -> fc -> attention -> the leg -> mtp.norm -> logits, "
+           "%zu ops)\n", n_hist);
+}
+
+/* The dense head's refusals, one a class, the status and the field it names: a head whose feed-forward is not the
+ * trunk's width (the leg runs over the trunk's gate_up and ffn rows) and a container with two MTP layers. */
+void test_qwen35_mtp_refusals() {
+    printf("[TEST] Checking the dense MTP head's refusals (status and the field's name)...\n");
+    const RadModelMeta m = make_qwen35_9b_meta();
+    {
+        reg_9b_exl3i(m, true, 6144);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144, 3);
+        RadBuilder b{};
+        int s = 0;
+        std::string err;
+        {
+            CapErr ce;
+            s = qwen35_exl3::declare(&b, &m, &ctx);
+            err = ce.text();
+        }
+        unreg_9b();
+        assert(s == RAD_E_SHAPE && err.find("mtp.layers.0.mlp") != std::string::npos &&
+               err.find("6144") != std::string::npos && err.find("intermediate_size 12288") != std::string::npos);
+    }
+    {
+        RadModelMeta m2 = m;
+        m2.kv_val = k_9b_kv_v2;
+        reg_9b_exl3i(m2);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144, 3);
+        RadBuilder b{};
+        int s = 0;
+        std::string err;
+        {
+            CapErr ce;
+            s = qwen35_exl3::declare(&b, &m2, &ctx);
+            err = ce.text();
+        }
+        unreg_9b();
+        assert(s == RAD_E_UNSUPPORTED && err.find("qwen35_exl3: nextn_predict_layers 2") != std::string::npos &&
+               err.find("mtp.layers.0") != std::string::npos);
+    }
+    {
+        /* a token table the head cannot embed from: the container's token_embd rides the
+         * tq form (affine RAD_U4 codes beside an f32 lookup table under the
+         * fwht128 transform, the recipe's group 128), the deployment speculates over the
+         * one MTP layer, and the dense declare refuses the pair by name */
+        reg_9b_exl3i(m);
+        RadEncoding tq = rad_enc_affine(RAD_U4, RAD_BF16, 1, 128);
+        rad_enc_add_plane(&tq, "table", RAD_F32, 1, 16);
+        rad_enc_copy_str(tq.transform, "fwht128");
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144, 3);
+        RadBuilder b{};
+        b.encs = { { "token_embd", tq } };
+        int s = 0;
+        std::string err;
+        {
+            CapErr ce;
+            s = qwen35_exl3::declare(&b, &m, &ctx);
+            err = ce.text();
+        }
+        unreg_9b();
+        assert(s == RAD_E_UNSUPPORTED && err.find("embed_tq") != std::string::npos &&
+               err.find("table-quantised") != std::string::npos &&
+               err.find("the MTP head") != std::string::npos);
+    }
+    printf("  -> OK (a head 6144 wide against the trunk's 12288: RAD_E_SHAPE naming mtp.layers.0.mlp; two MTP layers: "
+           "RAD_E_UNSUPPORTED naming nextn_predict_layers; a table-quantised token table: RAD_E_UNSUPPORTED naming embed_tq)\n");
+}
+
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
      * them (before the trunk was all mad), so they run with QWEN35_EXL3_AQ_XB=0. test_aq's mad-consumer block turns it on. */
@@ -2360,6 +2632,9 @@ int main() {
     test_qwen35moe_tp2();
     test_qwen35moe_mtp();
     test_qwen35moe_refusals();
+    test_qwen35_mtp_declare();
+    test_qwen35_mtp_step();
+    test_qwen35_mtp_refusals();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

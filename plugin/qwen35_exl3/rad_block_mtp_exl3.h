@@ -1,11 +1,17 @@
-/* rad_block_mtp_exl3.h -- the MTP head over this plugin's routed layer (qwen35moe_exl3), after
- * arch/common/rad_block_mtp_fp8.h with the build's own attention and feed-forward: the head's
- * attention is AttnGatedEXL3 (the exl3i records on mad, the same declares a trunk full-attention
- * layer runs), its feed-forward the routed leg (the per-layer norm + MoeFP8, add_out true, the
- * head's own experts under the #28 split), fc an exl3i linear (mtp.fc.weight; decl_exl3_proj's
- * plain-gemm fallback serves a bf16 container), and the draft logits the same head lanes the
- * trunk serves (decl_exl3_proj over the trunk's whole-vocab head handle, the buffer shared).
- * The 2-bit draft head is a later cut; a round proposes through the ordinary sampler chain.
+/* rad_block_mtp_exl3.h -- the MTP head over this plugin's layers, after arch/common/rad_block_mtp_fp8.h
+ * with the build's own attention and feed-forward: the head's attention is AttnGatedEXL3 (the exl3i
+ * records on mad, the same declares a trunk full-attention layer runs), fc an exl3i linear
+ * (mtp.fc.weight; decl_exl3_proj's plain-gemm fallback serves a bf16 container), and the draft
+ * logits the same head lanes the trunk serves (decl_exl3_proj over the trunk's whole-vocab head
+ * handle, the buffer shared). The 2-bit draft head is a later cut; a round proposes through the
+ * ordinary sampler chain.
+ *
+ * The head's feed-forward is the trunk's own kind, so there are two heads, one a build:
+ * MtpBlockEXL3 (qwen35moe_exl3) runs the routed leg -- the per-layer norm + MoeFP8, add_out true,
+ * the head's own experts under the #28 split -- and MtpDenseEXL3 (qwen35_exl3) runs MlpEXL3 at
+ * the trunk's width over the trunk's gate_up / ffn buffers, dead by draft time. One template, not
+ * a macro: the test mirror includes both builds into one translation unit, where this header is
+ * read once.
  *
  * The indexing, per rad_block_mtp_fp8.h: head index i reads the trunk's hidden at i and the
  * embedding of the token at i + 1, writes its own K and V at position i (rope position i) and
@@ -25,17 +31,25 @@
 #define RAD_BLOCK_MTP_EXL3_H
 
 #include "rad_block_attn_gated_exl3.h"
+#include "rad_block_mlp_exl3.h"
 
 #include <arch/rad_block_moe_fp8.h>
 
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
 
+#include <type_traits>
+
 namespace qwen35_exl3 {
 
 using namespace rad::arch;
 
-struct MtpBlockEXL3 {
+/* Dense: the leg is MlpEXL3, which owns the head's ffn norm (blk.<l>.ffn_norm) with its own map,
+ * weight and norm / addnorm / add ops; otherwise the leg is MoeFP8 and the norm is the block's. */
+template <bool Dense>
+struct MtpHeadEXL3 {
+    using Leg = std::conditional_t<Dense, MlpEXL3, MoeFP8>;
+
     struct Wire {
         rad_buf src    = 0;   /* [max_tok, n_embd] the trunk's h, the step just run */
         rad_buf h      = 0;   /* [max_tok, n_embd] the shared working normed buffer the ffn leg writes (the trunk's b_h, dead by draft time) */
@@ -44,8 +58,8 @@ struct MtpBlockEXL3 {
         rad_buf c      = 0;   /* [max_tok, 2 * n_embd] the two normed halves, fc's input */
         rad_buf x      = 0;   /* [max_tok, n_embd] the head's own residual stream */
         rad_buf logits = 0;   /* [max_logit_rows, vocab] the trunk's, shared */
-        AttnGatedEXL3::Wire attn{};   /* the trunk's wire, x replaced: the head's own stream */
-        MoeFP8::Wire        mlp{};    /* the trunk's routed wire, x replaced; the moe row and shared-arm buffers stay the trunk's, dead by draft time */
+        AttnGatedEXL3::Wire  attn{};   /* the trunk's wire, x replaced: the head's own stream */
+        typename Leg::Wire   mlp{};    /* the trunk's feed-forward wire, x replaced; its other buffers stay the trunk's, dead by draft time */
     };
     struct Src {
         const char* fc                 = nullptr;   /* mtp.fc.weight */
@@ -54,7 +68,8 @@ struct MtpBlockEXL3 {
         const char* pre_norm_embedding = nullptr;   /* mtp.pre_fc_norm_embedding.weight */
         const char* ffn_norm            = nullptr;   /* mtp.layers.0.post_attention_layernorm.weight */
         AttnGatedEXL3::Src attn{};
-        MoeFP8::Src        mlp{};     /* cfg = the head's split over its own experts (the #28 rule) */
+        typename Leg::Src  mlp{};     /* routed: cfg = the head's split over its own experts (the #28 rule); dense: the
+                                       * head's gate / up / down (its norm is ffn_norm above) */
     };
 
     Geom         g{};
@@ -65,8 +80,8 @@ struct MtpBlockEXL3 {
     rad_weight   w_pre_h = 0, w_pre_e = 0, w_norm = 0, w_ffn_norm = 0;
     Exl3DenseWeight w_fc{};
     AttnGatedEXL3 attn{};
-    struct {   /* the head's routed leg: the plugin's per-layer norm + the routed block */
-        MoeFP8 moe;
+    struct {   /* the head's leg: routed, the plugin's per-layer norm + the routed block; dense, MlpEXL3 whole */
+        Leg leg;
         rad_op op_norm = 0, op_addnorm = 0, op_add = 0;
     } ffn{};
     rad_op op_gather = 0, op_dsel = 0, op_dback = 0, op_pre_h = 0, op_pre_e = 0;
@@ -80,10 +95,14 @@ struct MtpBlockEXL3 {
     void step(RadCtx* c, const RadBatch* batch) const;
 };
 
-inline int MtpBlockEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
-                                 rad_kvgroup kv, int64_t rotary_dim, rad_weight tok_embd,
-                                 const Exl3DenseWeight& lm_head, int64_t vocab_rows,
-                                 float out_wadd, const Wire& wire, const Src& src) {
+using MtpBlockEXL3 = MtpHeadEXL3<false>;   /* qwen35moe_exl3: the routed leg */
+using MtpDenseEXL3 = MtpHeadEXL3<true>;    /* qwen35_exl3: the dense leg */
+
+template <bool Dense>
+inline int MtpHeadEXL3<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
+                                       rad_kvgroup kv, int64_t rotary_dim, rad_weight tok_embd,
+                                       const Exl3DenseWeight& lm_head, int64_t vocab_rows,
+                                       float out_wadd, const Wire& wire, const Src& src) {
     g = geom; w = wire; layer = l; lm = &lm_head;
     rows = g.max_tok;
     if (rows <= 0 || !tok_embd || !lm || vocab_rows <= 0) return RAD_E_INVAL;
@@ -94,7 +113,11 @@ inline int MtpBlockEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     w.x    = decl_b(b, nm.f("mtp_x"), g.act_dtype, {rows, g.n_embd});
     if (!w.hout || !w.e || !w.c || !w.x) return RAD_E_INVAL;
     if (!w.src || !w.logits || !w.h) return RAD_E_INVAL;
-    if (!w.attn.x || !w.mlp.x || !w.mlp.h.x) return RAD_E_INVAL;
+    if constexpr (Dense) {
+        if (!w.attn.x || !w.mlp.x || !w.mlp.h || !w.mlp.gate_up || !w.mlp.ffn) return RAD_E_INVAL;
+    } else {
+        if (!w.attn.x || !w.mlp.x || !w.mlp.h.x) return RAD_E_INVAL;
+    }
     /* the head's own stream in the passed wires: the attn and the routed block read x, everything
      * else (the projections' working set, the shared-arm planes) stays the trunk's, dead by the
      * time a draft pass runs (the gather of `src` names the rows a history pass wants) */
@@ -105,12 +128,14 @@ inline int MtpBlockEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int
 
     /* The head's own singles, all small and replicated: the three norms f32 (the recipe casts
      * them so), fc a plain exl3i linear whole on every rank (a column shard would save a few MiB
-     * and cost an all-reduce a round). */
+     * and cost an all-reduce a round). The dense leg maps and declares the ffn norm itself. */
     RAD_ARCH_TRY(map_copy(b, nm.f("mtp.pre_fc_norm_hidden.weight"),    src.pre_norm_hidden));
     RAD_ARCH_TRY(map_copy(b, nm.f("mtp.pre_fc_norm_embedding.weight"), src.pre_norm_embedding));
     RAD_ARCH_TRY(map_copy(b, nm.f("mtp.norm.weight"),                  src.norm));
     RAD_ARCH_TRY(map_copy(b, nm.f("mtp.fc.weight"),                    src.fc));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_norm.weight", l),         src.ffn_norm));
+    if constexpr (!Dense) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_norm.weight", l),         src.ffn_norm));
+    }
 
     w_pre_h = decl_w(b, nm.f("mtp.pre_fc_norm_hidden.weight"),    RAD_F32, {g.n_embd},
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
@@ -118,8 +143,10 @@ inline int MtpBlockEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     w_norm  = decl_w(b, nm.f("mtp.norm.weight"),                RAD_F32, {g.n_embd},
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
-    w_ffn_norm = decl_w(b, nm.f("blk.%d.ffn_norm.weight", l),    RAD_F32, {g.n_embd},
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+    if constexpr (!Dense) {
+        w_ffn_norm = decl_w(b, nm.f("blk.%d.ffn_norm.weight", l),    RAD_F32, {g.n_embd},
+                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+    }
     RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("mtp.fc.weight"), g.n_embd, 2 * g.n_embd,
                                    RAD_SHARD_NONE, grp_layer(l), 0, nullptr, &w_fc, g.world));
 
@@ -163,22 +190,30 @@ inline int MtpBlockEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                   {w.hout}, {w.x});
     if (!op_dsel || !op_dback) return RAD_E_INVAL;
 
-    /* the routed leg, as every trunk layer runs it: the plugin's norm over x (ext_in, no AQ site)
-     * then the block over the normed h, its own delta's add (add_out) leaving x absolute -- the
-     * head's stream never parks a delta, so the leg is always the plain path */
-    ffn.op_norm = rw(b, RAD_OP(b, "rmsnorm",
-                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                    RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
-                                    RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(w_ffn_norm)),
-                      {w.x}, {w.h});
-    ffn.op_addnorm = decl_addnorm(b, g, g.wadd, w_ffn_norm, w.x, w.h);
-    ffn.op_add = rw(b, RAD_OP(b, "add",
-                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                  RAD_STR("dtype", g.dtype)),
-                       RAD_NOWEIGHTS),
-                     {w.x, w.h}, {w.x});
-    RAD_ARCH_TRY(ffn.moe.declare(b, nm, g, l, w.mlp, src.mlp, /*fold*/ false, /*add_out*/ true));
+    if constexpr (Dense) {
+        /* the dense leg, a trunk layer's MlpEXL3 at the virtual index: its norm over x (the head's
+         * post_attention_layernorm), gate | up stacked, down, its own add -- x absolute after it */
+        typename Leg::Src ms = src.mlp;
+        ms.norm = src.ffn_norm;
+        RAD_ARCH_TRY(ffn.leg.declare(b, nm, g, l, w.mlp, ms));
+    } else {
+        /* the routed leg, as every trunk layer runs it: the plugin's norm over x (ext_in, no AQ site)
+         * then the block over the normed h, its own delta's add (add_out) leaving x absolute -- the
+         * head's stream never parks a delta, so the leg is always the plain path */
+        ffn.op_norm = rw(b, RAD_OP(b, "rmsnorm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                        RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w_ffn_norm)),
+                          {w.x}, {w.h});
+        ffn.op_addnorm = decl_addnorm(b, g, g.wadd, w_ffn_norm, w.x, w.h);
+        ffn.op_add = rw(b, RAD_OP(b, "add",
+                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                      RAD_STR("dtype", g.dtype)),
+                           RAD_NOWEIGHTS),
+                         {w.x, w.h}, {w.x});
+        RAD_ARCH_TRY(ffn.leg.declare(b, nm, g, l, w.mlp, src.mlp, /*fold*/ false, /*add_out*/ true));
+    }
 
     /* h' = mtp.norm(x): the logits input and the next round's h, both */
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -196,14 +231,16 @@ inline int MtpBlockEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     return RAD_OK;
 }
 
-inline void MtpBlockEXL3::gather(RadCtx* c, const RadBatch* batch) const {
+template <bool Dense>
+inline void MtpHeadEXL3<Dense>::gather(RadCtx* c, const RadBatch* batch) const {
     if (batch->draft_pass < 0 && batch->n_out > 0)
         RAD_ISSUE_N(c, op_gather, batch->n_out,
                     RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(w.hout, batch->n_out));
 }
 
-inline void MtpBlockEXL3::step(RadCtx* c, const RadBatch* batch) const {
+template <bool Dense>
+inline void MtpHeadEXL3<Dense>::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     const int r = batch->draft_pass;
     if (r == 1) {
@@ -231,11 +268,14 @@ inline void MtpBlockEXL3::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_dback, L, brows(w.hout, L), brows(w.x, L));
     }
 
-    {   /* the routed leg over the draft rows: the plain norm path (the head's x is absolute) */
+    if constexpr (Dense) {
+        /* the dense leg over the draft rows: its own norm, no parked delta in (pend) or out (defer) */
+        ffn.leg.step_rows(c, L, /*pend*/ false, /*defer*/ false);
+    } else {   /* the routed leg over the draft rows: the plain norm path (the head's x is absolute) */
         const Exl3Aq no_aq{};
         issue_in_norm(c, L, /*pend*/ false, ffn.op_add, ffn.op_addnorm, ffn.op_norm,
                       no_aq, w.x, w.h, w_ffn_norm);
-        ffn.moe.step_rows(c, L);
+        ffn.leg.step_rows(c, L);
     }
 
     RAD_ISSUE(c, op_norm, brows(w.x, L), RAD_W(w_norm), brows(w.hout, L));
