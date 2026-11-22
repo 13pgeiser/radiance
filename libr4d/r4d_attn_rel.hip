@@ -358,15 +358,17 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
                 const float rp1 = (has_bias && A.d_rel > 32 && lane + 32 < A.d_rel)
                                       ? bf(rp16[(long long)(lane + 32) * A.rp_c + dist])
                                       : 0.0f;
+                /* The key's scale is the same in every lane, so each lane scales its share of
+                 * q.k before adding its share of r.rp, and one reduction gives the score. */
+                const float ks = km * qscale;
                 for (int g = 0; g < gqa; ++g) {
                     const int d0 = lane * 4;
-                    float dot = s_q[g][d0 + 0] * kf[0] + s_q[g][d0 + 1] * kf[1] +
-                                s_q[g][d0 + 2] * kf[2] + s_q[g][d0 + 3] * kf[3];
-                    dot = r4d_xor_sum<32>(dot);
-                    float pb = (lane < A.d_rel ? s_r[g][lane] * rp0 : 0.0f) +
-                               (A.d_rel > 32 && lane + 32 < A.d_rel ? s_r[g][lane + 32] * rp1 : 0.0f);
-                    pb = r4d_xor_sum<32>(pb);
-                    if (lane == 0) s_sc[g][k] = dot * km * qscale + pb;
+                    const float dot = s_q[g][d0 + 0] * kf[0] + s_q[g][d0 + 1] * kf[1] +
+                                      s_q[g][d0 + 2] * kf[2] + s_q[g][d0 + 3] * kf[3];
+                    const float pb = (lane < A.d_rel ? s_r[g][lane] * rp0 : 0.0f) +
+                                     (A.d_rel > 32 && lane + 32 < A.d_rel ? s_r[g][lane + 32] * rp1 : 0.0f);
+                    const float sc = r4d_xor_sum<32>(dot * ks + pb);
+                    if (lane == 0) s_sc[g][k] = sc;
                 }
                 if (lane == 0) {
                     s_kb[k] = kb;
