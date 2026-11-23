@@ -35,7 +35,7 @@
 #include "exl3i_rate.hip.h"
 #include "exl3i_moe_dev.h"
 
-#ifndef EXL3I_MOE_NPW     // column tiles a wave: gate_up 16 waves a workgroup (two matrices), down 4
+#ifndef EXL3I_MOE_NPW     // column tiles a wave: gate_up 16 column tiles a workgroup (two matrices), down 8
 #define EXL3I_MOE_NPW 2
 #endif
 #ifndef EXL3I_MOE_PF      // load stages of the K loop
