@@ -720,11 +720,11 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   int64_t smem = 8 * 256 * 4;   // the epilogue's tiles (one matrix, split-K 1)
   // MT: one 16-row tile a workgroup at decode, EXL3R4D_NT_MT of them past 16 rows (NPW 2, the shipped arm)
   const int mt = a->T > 16 && npw == 2 ? EXL3R4D_NT_MT : 1;
-  const int rg = mt > 1 ? EXL3R4D_NT_RG : 1;
+  const int rg = mt > 1 ? EXL3R4D_NT_RG : 1;   // EXL3R4D_NT_RG builds 1: both arms agree today; a shape that regroups sets it, and mt > 1 selects it then
   const int rows_wg = 16 * mt * rg;
   if (a->T < 1 || (a->T + rows_wg - 1) / rows_wg > 65535) return RAD_E_UNSUPPORTED;
   if (K % 128 || a->y_cols % 128) return RAD_E_SHAPE;
-  if (wv * sk * WAVE32 * (mt > 1 ? EXL3R4D_NT_RG : 1) > (int)EXL3R4D_NT_LB) return RAD_E_SHAPE;
+  if (wv * sk * WAVE32 * rg > (int)EXL3R4D_NT_LB) return RAD_E_SHAPE;
   if (!a->xr) return RAD_E_INVAL;   // the GSCR region (the row's scratch hook)
   Exl3iGemm q = *qa;
   q.g.sk = sk;
