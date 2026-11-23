@@ -406,7 +406,7 @@ void test_exl3i_mad() {
     check(exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want, "exl3i mad: decode hook = the oracle");
 }
 
-/* ------------------------------------------------------------------ exl3i, the MoE level (per expert, exllamav3's output layout) */
+/* -------------------------------- exl3i, the MoE level (per expert, exllamav3's output layout) */
 
 std::string DIRMOE;
 std::vector<char> TRM_GU[2][4][2], TRM_DN[2][4];   /* [layer][expert] gate | up / down trellises */

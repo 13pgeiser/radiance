@@ -52,14 +52,18 @@ struct MtpHeadEXL3 {
 
     struct Wire {
         rad_buf src    = 0;   /* [max_tok, n_embd] the trunk's h, the step just run */
-        rad_buf h      = 0;   /* [max_tok, n_embd] the shared working normed buffer the ffn leg writes (the trunk's b_h, dead by draft time) */
-        rad_buf hout   = 0;   /* [max_tok, n_embd] in: the hidden this pass predicts from; out: the head's own (next round's input) */
-        rad_buf e      = 0;   /* [max_tok, n_embd] the embedded token one position on (the plugin embeds here; its op's kind is the container's) */
+        rad_buf h      = 0;   /* [max_tok, n_embd] the shared working normed buffer the ffn leg
+                                * writes (the trunk's b_h, dead by draft time) */
+        rad_buf hout   = 0;   /* [max_tok, n_embd] in: the hidden this pass predicts from; out: the
+                                * head's own (next round's input) */
+        rad_buf e      = 0;   /* [max_tok, n_embd] the embedded token one position on (the plugin
+                                * embeds here; its op's kind is the container's) */
         rad_buf c      = 0;   /* [max_tok, 2 * n_embd] the two normed halves, fc's input */
         rad_buf x      = 0;   /* [max_tok, n_embd] the head's own residual stream */
         rad_buf logits = 0;   /* [max_logit_rows, vocab] the trunk's, shared */
         AttnGatedEXL3::Wire  attn{};   /* the trunk's wire, x replaced: the head's own stream */
-        typename Leg::Wire   mlp{};    /* the trunk's feed-forward wire, x replaced; its other buffers stay the trunk's, dead by draft time */
+        typename Leg::Wire   mlp{};    /* the trunk's feed-forward wire, x replaced; its other
+                                        * buffers stay the trunk's, dead by draft time */
     };
     struct Src {
         const char* fc                 = nullptr;   /* mtp.fc.weight */
