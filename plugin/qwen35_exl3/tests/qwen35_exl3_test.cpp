@@ -1169,6 +1169,22 @@ void test_media_and_dflash2() {
         RadArchProbe p0{};
         assert(qwen35_exl3::probe(&plain, &p0) == RAD_OK && p0.draft_depth == 0);
     }
+    {
+        /* draft.dflash_config.block_size 0 or 1, present in the meta: the probe refuses by name; it does
+         * not read them as the absent default's depth 7 */
+        static const char* ks[] = { "draft.architectures", "draft.dflash_config.block_size" };
+        static const char* v0[] = { "DFlash2DraftModel", "0" };
+        static const char* v1[] = { "DFlash2DraftModel", "1" };
+        static const char* v16[] = { "DFlash2DraftModel", "16" };
+        RadModelMeta b0 = *mk.meta();
+        b0.n_kv = 2; b0.kv_key = ks; b0.kv_val = v0;
+        RadArchProbe pr{};
+        assert(qwen35_exl3::probe(&b0, &pr) == RAD_E_FORMAT);
+        b0.kv_val = v1;
+        assert(qwen35_exl3::probe(&b0, &pr) == RAD_E_FORMAT);
+        b0.kv_val = v16;
+        assert(qwen35_exl3::probe(&b0, &pr) == RAD_OK && pr.draft_depth == 15 && pr.draft_depth_fixed == 1);
+    }
     /* the engine's passes, linted */
     const auto dec = kit(b, { 1, 1, 1, 1 }, {});
     const auto pre = kit(b, {}, { 32, 32 });

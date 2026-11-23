@@ -406,14 +406,28 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     return RAD_OK;
 }
 
+/* One meta value by exact key, or null when the key is absent (the rad_meta_get* reads answer a default, not presence). */
+static const char* meta_val(const RadModelMeta* m, const char* key) {
+    for (int i = 0; i < m->n_kv; ++i)
+        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) return m->kv_val[i];
+    return nullptr;
+}
+
 /* The speculation depth the container's drafter supports, answered before declare (qwen35_fp8's probe): DFlash2
  * proposes its trained block in one pass, so the depth is block_size - 1 and fixed; the MTP head runs its rounds
- * serial, the depth capped at the family's 3; 0 without a drafter. */
+ * serial, the depth capped at the family's 3; 0 without a drafter. A block_size under 2 that the meta states is
+ * refused by name. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "DFlash2")) {
+        const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
+        if (bs_val && *bs_val && bs < 2) {
+            std::fprintf(stderr, "radiance: this DFlash2 checkpoint's draft.dflash_config.block_size is %s: "
+                                 "a trained block is at least 2\n", bs_val);
+            return RAD_E_FORMAT;
+        }
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
         return RAD_OK;
