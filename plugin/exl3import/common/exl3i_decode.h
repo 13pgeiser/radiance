@@ -91,7 +91,7 @@ typedef struct Exl3iView {
  * 0, or -1 (bad arguments) / -2 (shape) / -3 (no memory). */
 int exl3i_decode_what_rows(const Exl3iView* v, int64_t row0, int64_t n, float* out);
 
-/* The weight, rows [row0, row0 + n) as f32 [n][cols] (exl3_decode_rows' arithmetic and order). rows, cols multiples
+/* The weight, rows [row0, row0 + n) as f32 [n][cols] (exl3i_decode_rows' arithmetic and order). rows, cols multiples
  * of 128 (of 256 rows with suh1). */
 int exl3i_decode_rows(const Exl3iView* v, int64_t row0, int64_t n, float* out);
 
