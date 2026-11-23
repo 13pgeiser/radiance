@@ -166,6 +166,17 @@ struct SchedMetrics {
      * and the reusable tokens they gave back to be recomputed. */
     int64_t draft_refills = 0;
     int64_t draft_refill_tokens = 0;
+    /* --draft-max-lanes: steps whose block drafter was gated off because more than K sequences
+     * decoded (Scheduler::block_begin). */
+    int64_t draft_gated_steps = 0;
+    /* --draft-min-accept: sequence-steps a block drafter did not propose for a sequence whose
+     * acceptance was below the threshold (probes excluded). */
+    int64_t draft_acc_gated_steps = 0;
+    /* Sequence-steps a block drafter did not propose because the sequence's draft cache has a hole
+     * the window has not slid past (a prefix hit that left one; Scheduler::draft_floor). */
+    int64_t draft_reach_declined_steps = 0;
+    /* Gauge: running sequences the drafter is currently stopped for under --draft-min-accept. */
+    int64_t draft_spec_off_seqs = 0;
     float   draft_acceptance = 0.0f;
     int     draft_depth = 0;          /* what the controller would choose right now */
     /* Per draft position: `reached` counts verifies where every earlier position was accepted,

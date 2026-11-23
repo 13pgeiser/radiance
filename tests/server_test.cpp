@@ -2418,6 +2418,11 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     f.sched.m.prefix_hit_rate = 0.25;
     f.sched.m.decode_tps = 180.5;
     f.sched.m.draft_acceptance = 0.61;
+    f.sched.m.draft_reach_declined_steps = 9;
+    f.sched.m.draft_gated_steps = 4;
+    f.sched.m.draft_acc_gated_steps = 6;
+    f.sched.m.draft_refill_tokens = 512;
+    f.sched.m.draft_spec_off_seqs = 2;
     f.sched.m.preemptions = 2;
 
     /* One completed request so the histograms have an observation in them. */
@@ -2468,6 +2473,14 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     CHECK_NEAR(find_one("vllm:num_requests_waiting{"), 7.0, 1e-9);
     CHECK_NEAR(find_one("vllm:gpu_cache_usage_perc{"), 0.42, 1e-9);
     CHECK_NEAR(find_one("radiance:draft_acceptance_ratio{"), 0.61, 1e-9);
+    /* Why a block drafter stayed quiet, one counter a cause. */
+    CHECK_EQ(d.type["radiance:draft_reach_declined_steps_total"], std::string("counter"));
+    CHECK_EQ(d.type["radiance:draft_spec_off_sequences"], std::string("gauge"));
+    CHECK_NEAR(find_one("radiance:draft_reach_declined_steps_total{"), 9.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:draft_gated_steps_total{"), 4.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:draft_acc_gated_steps_total{"), 6.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:draft_refill_tokens_total{"), 512.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:draft_spec_off_sequences{"), 2.0, 1e-9);
     CHECK_NEAR(find_one("vllm:generation_tokens_total{"), 5.0, 1e-9);
     /* This server streams nothing, so every streaming number is zero. */
     CHECK_NEAR(find_one("radiance:kv_resident_blocks{"), 0.0, 1e-9);

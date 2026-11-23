@@ -636,6 +636,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
+        { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
         { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },

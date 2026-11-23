@@ -196,6 +196,10 @@ void Metrics::sample(const SchedMetrics& m) {
     c_draft_accepted_.advance_to(m.draft_accepted);
     c_draft_refills_.advance_to(m.draft_refills);
     c_draft_refill_tokens_.advance_to(m.draft_refill_tokens);
+    c_draft_gated_steps_.advance_to(m.draft_gated_steps);
+    c_draft_acc_gated_steps_.advance_to(m.draft_acc_gated_steps);
+    c_draft_reach_declined_steps_.advance_to(m.draft_reach_declined_steps);
+    g_draft_spec_off_seqs_.set((double)m.draft_spec_off_seqs);
     c_lookup_proposals_.advance_to(m.lookup_proposals);
     c_lookup_held_.advance_to(m.lookup_held);
     c_lookup_held_drafts_.advance_to(m.lookup_held_drafts);
@@ -466,6 +470,18 @@ std::string Metrics::render() const {
     w.counter("radiance:draft_refill_tokens_total",
               "Cached prompt tokens those hits gave back to be recomputed.",
               L, c_draft_refill_tokens_.get());
+    w.counter("radiance:draft_gated_steps_total",
+              "Steps the block drafter did not draft because more sequences decoded than --draft-max-lanes.",
+              L, c_draft_gated_steps_.get());
+    w.counter("radiance:draft_acc_gated_steps_total",
+              "Sequence-steps the block drafter did not propose for a sequence whose acceptance fell below --draft-min-accept.",
+              L, c_draft_acc_gated_steps_.get());
+    w.counter("radiance:draft_reach_declined_steps_total",
+              "Sequence-steps the block drafter did not propose because the sequence's draft cache has a hole a prefix-cache hit left and the drafter's window has not yet slid past it.",
+              L, c_draft_reach_declined_steps_.get());
+    w.gauge("radiance:draft_spec_off_sequences",
+            "Running sequences the block drafter is stopped for under --draft-min-accept right now.",
+            L, g_draft_spec_off_seqs_.get());
     w.counter("radiance:lookup_proposals_total",
               "Prompt-lookup proposals made, with prompt lookup the only drafter.",
               L, c_lookup_proposals_.get());

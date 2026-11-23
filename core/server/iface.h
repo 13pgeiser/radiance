@@ -110,6 +110,11 @@ struct SchedMetrics {
     /* Prefix hits ended early for a windowed block drafter, and the tokens they gave back. */
     int64_t draft_refills = 0;
     int64_t draft_refill_tokens = 0;
+    /* Steps the block drafter sat out under --draft-max-lanes. */
+    int64_t draft_gated_steps = 0;
+    int64_t draft_acc_gated_steps = 0;   /* sequence-steps skipped under --draft-min-accept */
+    int64_t draft_reach_declined_steps = 0;   /* sequence-steps declined for a prefix-hit hole */
+    int64_t draft_spec_off_seqs = 0;          /* gauge: running sequences stopped by --draft-min-accept */
     /* Prompt lookup's verify gate, lookup the only drafter (sched/lookup.h): proposals made,
      * held back and their drafts, and of the held ones scored, the drafts that came true. */
     int64_t lookup_proposals = 0;

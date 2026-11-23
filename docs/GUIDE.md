@@ -1958,6 +1958,28 @@ eight or more sequences at once. The drafts are verified as any others; as with
 `num-speculative-tokens`, a different block is a different verify shape, so greedy text can differ at
 a near-tie.
 
+**Turning a block drafter off when it does not pay: `draft-max-lanes: K` and `draft-min-accept: X`.**
+A block drafter adds a wide verify step to every drafting sequence. It pays when its drafts are
+accepted often and few sequences decode at once; otherwise a step can cost more than plain decoding
+gives back. Both keys default to 0, which never gates, and both only apply to a block drafter.
+
+- `draft-max-lanes: K` drafts only while at most K sequences decode in the step. Above K every
+  sequence takes the plain target step. The drafter's context pass still runs, so its cache stays
+  whole and drafting resumes at once when the load falls back to K. Steps gated off are counted in
+  `draft_gated_steps_total`. Startup warns if no block drafter runs or K is not below `max-num-seqs`.
+- `draft-min-accept: X` (0 to 16) stops drafting for one sequence whose smoothed tokens per verify
+  step (1 plus the drafts accepted) falls below X, and resumes above X + 0.4. A plain step gives 1
+  token, so X is a value above 1 at which a draft step pays for its extra cost; that depends on the
+  model and the load, so measure it for yours. While a sequence is stopped the drafter proposes one
+  block after 128 generated tokens, then 256, doubling after each probe that fails, up to 1024, to
+  measure again; the context pass keeps running. The state is per request and survives a preemption.
+  `draft_acc_gated_steps_total` counts the sequence-steps skipped and `draft_spec_off_sequences`
+  shows how many running sequences are stopped now.
+
+Transitions are logged (the first eight, then every 64th), and the startup `draft policy` line lists
+the drafter's KV groups, both keys and the prefix-hit cap. `RADIANCE_DEBUG_DRAFT=1` adds a periodic
+count of which gate declined a draft, including `acc` for `draft-min-accept`.
+
 ### 4.7 Multiple cards
 
 ```yaml
@@ -2721,6 +2743,8 @@ switch is set with `true`. The fleet's own keys (a model's `aliases`, `priority`
 | `draft-suffix: MODE` | off | SuffixDecoding as a step selector on a serial head's chain: a step whose sequence's own history recurs (the last `draft-suffix-min-match` tokens occurred before) verifies the earlier continuation instead of the head's draft; lossless; with the fixed chain, `draft-verify: traversal` and `draft-depth: adaptive`, not `draft-verify: block` (§4.6) |
 | `draft-suffix-min-match: L`, `draft-suffix-max: N`, `draft-suffix-min-score: D` | 6, 7, 0.3 | the shortest match (1..12), the most rows of a suffix step (1..32; widens the verify window to max(`num-speculative-tokens`, N); at most 7 on Flash-Next), and the path score under which the chain is cut |
 | `draft-short-from: N` | auto | a block drafter that declares a shorter block runs it from N decoding sequences on, its own block again two below or at one sequence; 0 never; auto never for a chain and 2 for a tree drafter, which then verifies the short block's nodes (§4.6) |
+| `draft-max-lanes: K` | 0 (off) | a block drafter drafts only while at most K sequences decode in the step; above K every sequence takes the plain target step and the drafter only runs its context pass (§4.6) |
+| `draft-min-accept: X` | 0 (off) | a block drafter stops for a sequence whose smoothed tokens per verify step (1 + accepted drafts) falls below X (0 to 16), resumes above X + 0.4, and proposes one block now and then (after 128 generated tokens, doubling to 1024) to measure again (§4.6) |
 | `draft-coupling: MODE` | off | `on`: a linear MTP drafter with a 2-bit candidate head (Qwen3.8-Flash-Next) samples each proposal from its reranked top-8 and the sampler maximally couples the target's draw to it. The output distribution is unchanged and a fixed seed yields other tokens than `off`. The head's law is taken at temperature 1, so it pays at high request temperatures and costs at low ones: on Flash-Next TP2 at 2x R9700, tokens per decode step +18% at temperature 1.0 and c1, +11% at 0.7 and c4, -4% at 0.3. Greedy rows are unchanged by coupling. Qwen35's native U2 head couples its global top eight without reranking ([IQR-V4 conversion](IQR.md#keeping-the-native-mtp-head-with-a-split-target)). A DFlash2 drafter (Qwen3.5/3.8) couples its candidate walk instead: each position is sampled from the softmax of the walk's own scores over its best eight candidates, at temperature 0.6 (fixed in `qwen35_fp8`, where acceptance peaked); on Qwen3.8-27B MXFP4 TP2 at 2x R9700 and request temperature 1, tokens per verify step +8% on held-out prompts at c4 (3.53 to 3.82) and decode +2..8% per stream at c1/c4. Any other drafter is refused at startup |
 | `draft-verify: MODE` | token | how a coupled draft chain is verified: `token` decides each row on its own (maximal coupling); `block` decides the whole chain at once (Block Verification, arXiv 2403.10444) and switches `draft-coupling` on; `traversal` walks the chain bottom-up (Traversal Verification, arXiv 2505.12398) and needs `draft-coupling: on`. The output distribution is the same in all three, every draft a step accepts is one the target's own law would have produced, and `block` and `traversal` accept at least as many drafts a step as `token`. Sampled rows only: a greedy row is verified as before. The verify runs as one workgroup a request, with no scratch (§6) |
 | `draft-model: PATH` | | not implemented: merge the drafter at convert time |
@@ -4551,6 +4575,9 @@ always 1 and carries the cache's settings as labels: `cache_dtype`, `block_size`
 | `draft_tokens_total`, `draft_accepted_total`, `draft_acceptance_ratio` | |
 | `draft_position_reached_total`, `draft_position_accepted_total`, `draft_position_acceptance_ratio` | acceptance by position: the two counters over any window, the ratio since start |
 | `draft_refills_total`, `draft_refill_tokens_total` | prefix hits ended a drafter window early, and the tokens recomputed (§4.6) |
+| `draft_gated_steps_total`, `draft_acc_gated_steps_total` | steps a block drafter was gated off by `draft-max-lanes`, and sequence-steps it skipped under `draft-min-accept` (§4.6) |
+| `draft_reach_declined_steps_total` | sequence-steps a block drafter did not propose because a prefix hit left a hole in its cache that its window has not yet slid past |
+| `draft_spec_off_sequences` | gauge: running sequences the block drafter is stopped for under `draft-min-accept` |
 | `lookup_proposals_total`, `lookup_held_total`, `lookup_held_drafts_total`, `lookup_held_hits_total` | prompt lookup as the only drafter: proposals made, proposals held back as not paying for their verify rows and their drafts, and of the held ones scored against the text that followed, the drafts that came true (§4.6) |
 | `decode_rows_unspeculated_total` | rows that never drafted |
 | `draft_depth_adaptive`, `draft_verify_depth_total{depth}` | the adaptive window's mean over the running sequences, and verifies by the drafts they carried; only with `draft-window: adaptive` (§4.6) |

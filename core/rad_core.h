@@ -1087,6 +1087,16 @@ struct Config {
      * (rad_drafter_tree), whose nodes are verify rows every drafting sequence pays for. Ignored
      * without a drafter that declares a short block. */
     int64_t draft_short_from = -1;      /* --draft-short-from */
+    /* --draft-max-lanes K: a block drafter drafts only while at most K sequences decode; above K
+     * the step is the plain target step (no query pass, no drafts proposed) and drafting resumes
+     * when the load falls back. The context pass still runs, so the drafter's KV stays whole. 0
+     * (the default) never gates. Ignored without a block drafter. */
+    int64_t draft_max_lanes = 0;        /* --draft-max-lanes */
+    /* --draft-min-accept X: a block drafter stops proposing for a sequence whose smoothed tokens
+     * per verify step (1 + accepted drafts) is below X, resumes above X + 0.4, and while stopped
+     * proposes one block after 128 generated tokens to measure again (doubling after a failed
+     * probe, up to 1024). 0 (default) never gates. */
+    double  draft_min_accept = 0.0;     /* --draft-min-accept */
 
     /* --draft-coupling off|on: a linear serial drafter (or DFlash2's block walk) samples its
      * proposals and the sampler applies the maximal coupling at the verify

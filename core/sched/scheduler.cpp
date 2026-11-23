@@ -265,6 +265,75 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  "%.0f%% of drafts corrupted -- a verify-path test, not a drafter",
                  debug_oracle_.size(), f, 100.0 * kDebugMiss);
     }
+    draft_gate_off_ = false;
+    if (cfg.draft_max_lanes > 0) {
+        if (prog.drafter.kind != RAD_DRAFT_BLOCK || prog.drafter.depth <= 0 || cfg.n_spec <= 0)
+            RAD_WARN("--draft-max-lanes %lld: this deployment runs no block drafter, so there is "
+                     "nothing to gate (ignored)", (long long)cfg.draft_max_lanes);
+        else if (cfg.draft_max_lanes >= cfg.max_seqs)
+            RAD_WARN("--draft-max-lanes %lld is not below --max-num-seqs %lld, so the drafter is "
+                     "never gated", (long long)cfg.draft_max_lanes, (long long)cfg.max_seqs);
+        else
+            RAD_INFO("--draft-max-lanes %lld: the block drafter drafts while at most %lld sequences "
+                     "decode; above that every sequence takes the plain target step and the drafter "
+                     "only runs its context pass (steps gated off: radiance:draft_gated_steps_total)",
+                     (long long)cfg.draft_max_lanes, (long long)cfg.draft_max_lanes);
+    }
+    acc_flips_ = 0;
+    gate_flips_ = 0;
+    if (cfg.draft_min_accept > 0) {
+        if (prog.drafter.kind != RAD_DRAFT_BLOCK || prog.drafter.depth <= 0 || cfg.n_spec <= 0)
+            RAD_WARN("--draft-min-accept %.2f: this deployment runs no block drafter, so there is "
+                     "nothing to gate (ignored)", cfg.draft_min_accept);
+        else {
+            RAD_INFO("--draft-min-accept %.2f: the block drafter stops for a sequence whose smoothed "
+                     "tokens per verify step (after %d verifies) is below %.2f, resumes at %.2f, and "
+                     "proposes one block after %lld generated tokens while stopped (doubling after each "
+                     "failed probe, up to %lld; steps skipped: radiance:draft_acc_gated_steps_total)",
+                     cfg.draft_min_accept, (int)kAccWarm, cfg.draft_min_accept,
+                     cfg.draft_min_accept + kAccBand, (long long)kAccProbeFirst,
+                     (long long)kAccProbeMax);
+            if (cfg.draft_min_accept + kAccBand > 1.0 + (double)cfg.n_spec)
+                RAD_WARN("--draft-min-accept %.2f: a verify carries at most %d tokens, below the %.2f "
+                         "needed to resume; a stopped sequence would stay stopped",
+                         cfg.draft_min_accept, 1 + cfg.n_spec, cfg.draft_min_accept + kAccBand);
+        }
+    }
+    /* One block for an operator: a block drafter's own KV groups and the policy gating it, so a
+     * drafter that silently sits out (hit cap, lane gate, acceptance gate) is attributable. Log
+     * only; nothing here is read back. */
+    if (cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK) {
+        std::string groups;
+        for (size_t i = 0; i < prog.kv_groups.size(); ++i) {
+            const KVGroupInfo& g = prog.kv_groups[i];
+            if (!g.drafter) continue;
+            const char* kind = g.decl.kind == RAD_KV_FULL ? "full" : g.decl.kind == RAD_KV_WINDOW ? "window"
+                             : g.decl.kind == RAD_KV_LINEAR ? "linear" : g.decl.kind == RAD_KV_CONV ? "conv"
+                             : "ring";
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "\n    %s: %s, window %lld, %lld block(s), %lld byte(s)",
+                          g.name.c_str(), kind, (long long)g.decl.window,
+                          (long long)kv->total_blocks((int32_t)i), (long long)kv->pool_bytes((int32_t)i));
+            groups += buf;
+        }
+        if (!groups.empty()) {
+            std::string cap = "no hit cap for the drafter";
+            if (!cfg.prefix_cache)
+                cap = "no hit cap (prefix cache off, no hits are taken)";
+            else if (draft_refill_ > 0)
+                cap = "a prefix hit ends " + std::to_string((long long)draft_refill_) +
+                      " tokens before the prompt's end so the drafter's window is recomputed "
+                      "(radiance:draft_refill_tokens_total), " +
+                      std::string(prog.drafter.window > 0 ? "drafter window " : "local window ") +
+                      std::to_string((long long)(prog.drafter.window > 0 ? (int64_t)prog.drafter.window
+                                                                        : draft_local_window_));
+            RAD_INFO("draft policy: block drafter depth %d, draft-max-lanes %lld, draft-min-accept %.2f; "
+                     "prefix cache %s, hit_holes_draft %s: %s\ndrafter KV groups:%s",
+                     cfg.n_spec, (long long)cfg.draft_max_lanes, cfg.draft_min_accept,
+                     cfg.prefix_cache ? "on" : "off", hit_holes_draft_ ? "yes" : "no",
+                     cap.c_str(), groups.c_str());
+        }
+    }
     if (cfg.draft_window == DraftWindow::Adaptive) {
         const RadDrafterDecl& dd = prog.drafter;
         if (cfg.n_spec <= 0)
@@ -488,6 +557,12 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.card = -1;
     s.running = false;
     s.drafter_reset();
+    s.acc_ewma = 0.0;
+    s.acc_n = 0;
+    s.spec_off = false;
+    s.probe_at = 0;
+    s.probe_gap = kAccProbeFirst;
+    s.probing = false;
     /* A new request's text, so a new estimate. */
     s.adapt.depth = 0;
     s.adapt.held  = 0;
@@ -3283,6 +3358,38 @@ int Scheduler::commit(StepResult& res) {
                     m_.suffix_rows += e.n_spec;
                     m_.suffix_accepted += a;
                 }
+                /* --draft-min-accept: the block drafter's steps only; a prompt-lookup or suffix
+                 * proposal is accepted on different text by a different rule. */
+                if (cfg_.draft_min_accept > 0 && !e.ngram && !e.suffix) {
+                    const double obs = 1.0 + (double)a;
+                    /* A probe is the one block block_begin proposed while stopped; a verify that was
+                     * already in flight when the sequence stopped is an ordinary sample. */
+                    const bool probe = s.spec_off && s.probing;
+                    const double al = probe ? kAccProbeAlpha : kAccAlpha;
+                    s.acc_ewma = s.acc_n == 0 ? obs : s.acc_ewma + al * (obs - s.acc_ewma);
+                    ++s.acc_n;
+                    s.probing = false;
+                    const bool was_off = s.spec_off;
+                    if (!s.spec_off && s.acc_n >= kAccWarm && s.acc_ewma < cfg_.draft_min_accept) {
+                        s.spec_off = true;
+                        s.probe_gap = kAccProbeFirst;
+                        s.probe_at = (int64_t)r.output.size() + s.probe_gap;
+                    } else if (s.spec_off && s.acc_ewma >= cfg_.draft_min_accept + kAccBand) {
+                        s.spec_off = false;
+                        s.probe_gap = kAccProbeFirst;
+                    } else if (probe) {       /* a failed probe: wait twice as long, up to the cap */
+                        s.probe_gap = std::min<int64_t>(2 * s.probe_gap, kAccProbeMax);
+                        s.probe_at = (int64_t)r.output.size() + s.probe_gap;
+                    }
+                    if (s.spec_off != was_off) {
+                        ++acc_flips_;
+                        if (acc_flips_ <= 8 || (acc_flips_ & 63) == 0)
+                            RAD_INFO("--draft-min-accept %.2f: request %llu drafting %s (%.2f tokens "
+                                     "a verify; %lld transition(s) so far)", cfg_.draft_min_accept,
+                                     (unsigned long long)r.id, s.spec_off ? "off" : "on again",
+                                     s.acc_ewma, (long long)acc_flips_);
+                    }
+                }
                 m_.draft_tokens += e.n_spec;
                 m_.draft_accepted += a;
                 server::sink_drafts(r.sink, e.n_spec, a);
@@ -3763,7 +3870,42 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
 
     /* Not the drafter's declared `depth`: whether the draft policy wants any tokens this step
      * (0 when it has backed off). */
-    const bool may_draft = draft_.next_depth() > 0;
+    bool may_draft = draft_.next_depth() > 0;
+    /* --draft-max-lanes: above K decoding sequences the drafter sits this step out, which is the
+     * existing no-draft path (the same as a controller that has backed off): no query pass, no
+     * set_draft, no expect_draft, so the step issued ahead verifies nothing and every sequence
+     * takes the plain target step. The load is the sequences this step decodes and that may
+     * speculate (not a mid-prefill chunk, not a request that cannot speculate), so an admission
+     * still prefilling does not switch drafting off. Nothing is rolled back here: a draft already
+     * published was verified by the step just run and its rejected suffix was rolled back by that
+     * commit. The context pass below still runs for every row, so each sequence's drafter KV stays
+     * whole ([draft_lo, draft_hi) keeps growing) and drafting resumes at once, with no hole and no
+     * refill, when the load falls back to K. */
+    int64_t gate_load = 0;
+    if (cfg_.draft_max_lanes > 0) {
+        for (const StepEntry& e : plan_.e) {
+            /* a mid-prompt chunk produces no token and is not counted */
+            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+            const SchedReq& g = *reqs_[(size_t)e.slot];
+            if (g.req && g.req->id == e.seq && g.req->state == ReqState::Running && g.running &&
+                g.req->may_speculate)
+                ++gate_load;
+        }
+        const bool gated = gate_load > cfg_.draft_max_lanes;
+        if (gated && may_draft) {
+            may_draft = false;
+            ++m_.draft_gated_steps;
+        }
+        if (gated != draft_gate_off_) {
+            draft_gate_off_ = gated;
+            ++gate_flips_;
+            if (gate_flips_ <= 8 || (gate_flips_ & 63) == 0)
+                RAD_INFO("--draft-max-lanes %lld: %lld decoding sequence(s), drafting %s "
+                         "(%lld transition(s) so far)",
+                         (long long)cfg_.draft_max_lanes, (long long)gate_load,
+                         gated ? "off (plain target steps)" : "on again", (long long)gate_flips_);
+        }
+    }
     /* The query pass is `block` tokens per drafting sequence, and the builder's staging arrays
      * are sized at max_tok. Unlike a decode step it can put more rows than sequences in a batch,
      * which on a small token budget would overrun h_tok. Under --prefill-span a step of several
@@ -3827,32 +3969,40 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
 
         /* RADIANCE_DEBUG_DRAFT counts which gate declined. A drafter that silently stops
          * proposing looks like collapsed acceptance downstream (accept% is conditional on
-         * drafting), and no other counter tells the five gates apart. */
+         * drafting), and no other counter tells the gates apart. */
+        /* --draft-min-accept: a sequence the drafter has stopped for proposes only when its probe
+         * is due. The context pass above still covers it, so no hole opens. */
+        const bool probe_due = s.spec_off && (int64_t)r.output.size() >= s.probe_at;
+        const bool acc_off = cfg_.draft_min_accept > 0 && s.spec_off && !probe_due;
         const bool ok_room = n_draft_rows < max;
         /* The query block writes positions n_computed .. n_computed + block - 1, and none of them
          * may be at or past the end of the context. */
         const bool ok_ctx  = ctx_limit_ <= 0 || next_hi + block <= ctx_limit_;
-        const bool ok_kv   = ok_room && ok_ctx &&
+        const bool ok_kv   = ok_room && ok_ctx && !acc_off &&
                              kv_->ensure_from(r.id, next_hi + block, r.n_computed) >= 0;
         static const bool dbg = [] { const char* v = std::getenv("RADIANCE_DEBUG_DRAFT");
                                      return v && *v && *v != '0'; }();
         if (dbg) {
-            static int64_t n_call = 0, n_depth = 0, n_tok = 0, n_reach = 0, n_room = 0, n_kv = 0, n_ok = 0;
+            static int64_t n_call = 0, n_depth = 0, n_tok = 0, n_reach = 0, n_room = 0, n_acc = 0, n_kv = 0, n_ok = 0;
             ++n_call;
             if (!may_draft)      ++n_depth;
             else if (!have_tok)  ++n_tok;
             else if (!reach)     ++n_reach;
             else if (!ok_room)   ++n_room;
+            else if (acc_off)    ++n_acc;
             else if (!ok_kv)     ++n_kv;
             else                 ++n_ok;
             if ((n_call % 256) == 0)
                 RAD_INFO("draft gates over %lld asks: ok %lld | declined depth %lld tok %lld "
-                         "reach %lld room %lld kv %lld  (window %d, floor %lld, ctx_len %lld)",
+                         "reach %lld room %lld acc %lld kv %lld  (window %d, floor %lld, ctx_len %lld)",
                          (long long)n_call, (long long)n_ok, (long long)n_depth, (long long)n_tok,
-                         (long long)n_reach, (long long)n_room, (long long)n_kv,
+                         (long long)n_reach, (long long)n_room, (long long)n_acc, (long long)n_kv,
                          window, (long long)lo, (long long)e.ctx_len);
         }
+        if (may_draft && have_tok && reach && ok_room && ok_ctx && acc_off) ++m_.draft_acc_gated_steps;
+        if (may_draft && have_tok && !reach) ++m_.draft_reach_declined_steps;
         if (may_draft && have_tok && reach && ok_kv) {
+            if (probe_due) { s.probing = true; s.probe_at = (int64_t)r.output.size() + s.probe_gap; }
             d.can_draft = true;
             out[n_draft_rows].seq  = d.seq;
             out[n_draft_rows].slot = d.slot;
@@ -4132,6 +4282,9 @@ SchedMetrics Scheduler::metrics_locked() const {
     m.linear_hit_rate = m.prompt_tokens
         ? (float)((double)m.linear_cached_tokens / (double)m.prompt_tokens) : 0.0f;
     m.draft_acceptance = draft_.acceptance();
+    if (cfg_.draft_min_accept > 0)
+        for (int32_t slot : running_)
+            if (reqs_[(size_t)slot]->spec_off) ++m.draft_spec_off_seqs;
     m.draft_depth = draft_.next_depth();
     /* The loop bound is the array's extent, not RAD_SCHED_MAX_SPEC: the values are equal, but gcc
      * cannot prove the boundary index safe through the inlined accessors (which guard with

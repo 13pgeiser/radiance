@@ -238,6 +238,21 @@ static const Flag g_flags[] = {
                                         "from N decoding sequences on (0 never): the long block pays\n"
                                         "at one sequence, the short one at many. auto (the default):\n"
                                         "never for a chain, from 2 for a tree drafter" },
+    { "--draft-max-lanes",    "K",      "a block drafter drafts only while at most K sequences decode;\n"
+                                        "above K the scheduler runs the plain target step for all of\n"
+                                        "them (the drafter's context pass still runs, so drafting\n"
+                                        "resumes at once when load falls back to K). Steps gated off\n"
+                                        "are counted in radiance:draft_gated_steps_total. 0 (default)\n"
+                                        "never gates" },
+    { "--draft-min-accept",   "X",      "a block drafter stops drafting for a sequence whose smoothed\n"
+                                        "tokens per verify step (1 + accepted drafts) falls below X,\n"
+                                        "and resumes above X + 0.4. A plain step gives 1 token, so X\n"
+                                        "is a value above 1 at which a draft step pays for its extra\n"
+                                        "cost; that depends on the model and the load, so measure it.\n"
+                                        "While stopped, one block is proposed after 128 generated\n"
+                                        "tokens (doubling after each failed try, up to 1024) to\n"
+                                        "measure again; the context pass keeps running. Counted in\n"
+                                        "radiance:draft_acc_gated_steps_total. 0 (default) never gates" },
     { "--draft-coupling",     "MODE",   "off (default) | on -- a linear MTP drafter or DFlash2's walk\n"
     "                                    samples each proposal from its own shortlist and the sampler\n"
     "                                    couples the target's draw to it: more accepted drafts on sampled\n"
@@ -1016,6 +1031,20 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!std::strcmp(v, "auto")) c->draft_short_from = -1;
             else if (!parse_int(a.c_str(), v, 0, INT32_MAX, &c->draft_short_from)) return RAD_E_INVAL;
+        }
+        else if (S("--draft-min-accept")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            double d = 0;
+            if (!parse_num(a.c_str(), v, &d)) return RAD_E_INVAL;
+            if (!(d >= 0.0 && d <= 16.0)) {
+                RAD_ERR("--draft-min-accept must be in [0, 16] tokens per verify step, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->draft_min_accept = d;
+        }
+        else if (S("--draft-max-lanes")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!parse_int(a.c_str(), v, 0, INT32_MAX, &c->draft_max_lanes)) return RAD_E_INVAL;
         }
         else if (S("--draft-coupling")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -1828,6 +1857,10 @@ const ShowRow kShow[] = {
     { "--draft-short-from",   [](const Config& c) {
           return c.draft_short_from < 0 ? std::string("auto")
                : c.draft_short_from > 0 ? num(c.draft_short_from) : std::string("0 (never)"); } },
+    { "--draft-min-accept",   [](const Config& c) {
+          return c.draft_min_accept > 0 ? fnum(c.draft_min_accept) : std::string("0 (no gating)"); } },
+    { "--draft-max-lanes",    [](const Config& c) {
+          return c.draft_max_lanes > 0 ? num(c.draft_max_lanes) : std::string("0 (no gating)"); } },
     { "--draft-coupling",     [](const Config& c) { return onoff(c.draft_coupling); } },
     { "--draft-verify",       [](const Config& c) {
           return std::string(c.draft_verify_block ? "block" : c.draft_verify_traversal ? "traversal" : "token"); } },

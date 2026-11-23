@@ -2913,6 +2913,326 @@ TEST(a_prefix_hit_does_not_stop_a_full_attention_drafter) {
     CHECK_EQ((int)rows[0].seq, (int)a);
 }
 
+/* ================================================ --draft-max-lanes: the drafter gated by load */
+namespace {
+/* Three requests decoding; returns once all three have produced a token. */
+void gate_decode_three(Fixture& f, uint64_t ids[3]) {
+    for (int i = 0; i < 3; ++i) ids[i] = f.submit(16, 64);
+    for (int k = 0; k < 8; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        bool all = true;
+        for (int i = 0; i < 3; ++i)
+            if (f.sch.find(ids[i])->output.empty()) all = false;
+        if (all) break;
+    }
+}
+}  /* namespace */
+
+TEST(draft_max_lanes_gates_the_block_drafter_above_k_and_resumes_below) {
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 2;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    gate_decode_three(f, ids);
+    CHECK_EQ(f.sch.metrics().running, 3);
+
+    /* Three running, K = 2: no row drafts, the step is counted, but every sequence still gets its
+     * context row (the drafter's KV keeps growing) and nothing is left half-staged. */
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
+    CHECK(f.sch.block_context(1) != nullptr);
+    CHECK(f.sch.block_query(1) == nullptr);
+    f.sch.block_end();
+    for (int i = 0; i < 3; ++i) CHECK(f.sch.find(ids[i])->state == ReqState::Running);
+
+    /* One leaves: two running, at K, so the drafter drafts for both again. */
+    CHECK_OK(f.sch.cancel(ids[2]));
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_OK(f.sch.reap(ids[2]));
+    CHECK_EQ(f.sch.metrics().running, 2);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 2);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);   /* not counted while drafting */
+    f.sch.block_end();
+}
+
+/* Running is not decoding: a sequence still prefilling, or one that cannot speculate, is no load
+ * on the drafter. */
+TEST(draft_max_lanes_counts_decoding_sequences_not_running_ones) {
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 2;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    CHECK_OK(f.start());
+    uint64_t a = f.submit(16, 64), b = f.submit(16, 64);
+    for (int k = 0; k < 6; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        if (!f.sch.find(a)->output.empty() && !f.sch.find(b)->output.empty()) break;
+    }
+    REQUIRE(!f.sch.find(a)->output.empty() && !f.sch.find(b)->output.empty());
+    /* A third request whose prompt takes several chunks: running, but its first steps decode
+     * nothing for it. */
+    uint64_t c = f.submit(1500, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().running, 3);
+    CHECK(f.sch.find(c)->output.empty());          /* still mid-prefill */
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 2);      /* a and b still draft */
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)0);
+    f.sch.block_end();
+}
+
+TEST(draft_max_lanes_does_not_count_a_sequence_that_cannot_speculate) {
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 2;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    gate_decode_three(f, ids);
+    f.sch.find(ids[2])->may_speculate = false;
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    /* On the card (the engine's shape) a request that may not speculate is left out of the rows. */
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, /*on_card=*/true), 2);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)0);
+    f.sch.block_end();
+    f.commit_plain();
+}
+
+/* The pipelined shape: block_begin runs right after the step is issued, before its commit. */
+TEST(draft_max_lanes_gates_on_the_card_before_the_commit) {
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 2;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    gate_decode_three(f, ids);
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, /*on_card=*/true), 0);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
+    CHECK(f.sch.block_context(1) != nullptr);
+    f.sch.block_end();
+    f.commit_plain();
+    CHECK_OK(f.sch.cancel(ids[2]));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_OK(f.sch.reap(ids[2]));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, /*on_card=*/true), 2);
+    f.sch.block_end();
+    f.commit_plain();
+}
+
+TEST(draft_max_lanes_zero_never_gates) {
+    Fixture f;
+    f.build();
+    f.cfg.n_spec = 7;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    gate_decode_three(f, ids);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 3);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)0);
+    f.sch.block_end();
+}
+
+/* ====================================== --draft-min-accept: the acceptance-aware per-sequence gate */
+namespace {
+/* A plain commit of a fresh token each time, so prompt lookup (which the scheduler runs beside the
+ * head) finds no repeat to propose from and every draft in these tests is the head's. */
+void acc_plain(Fixture& f) {
+    static int32_t t = 5000;
+    f.commit_plain(++t);
+}
+void acc_fixture(Fixture& f, double x) {
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_min_accept = x;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    CHECK_OK(f.start());
+}
+/* The request's first token, so it decodes from here. */
+void acc_first_token(Fixture& f, uint64_t& a, int max_tokens = 600) {
+    a = f.submit(16, max_tokens);
+    for (int k = 0; k < 4 && f.sch.find(a)->output.empty(); ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        acc_plain(f);
+    }
+    REQUIRE(!f.sch.find(a)->output.empty());
+}
+/* One verify step of seven drafts, `acc` of them accepted. */
+void acc_verify(Fixture& f, uint64_t id, int acc) {
+    int32_t d[7] = { 21, 22, 23, 24, 25, 26, 27 };
+    CHECK_OK(f.sch.set_draft(id, d, 7));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_spec, 7);
+    static int32_t t = 9000;
+    CHECK_OK(f.commit(++t, 0, [acc](const StepEntry&) { return acc; }));
+}
+int acc_rows(Fixture& f, bool on_card = false) {
+    Scheduler::BlockRow rows[4];
+    const int n = f.sch.block_begin(8, 7, 0, 99, rows, 4, on_card);
+    f.sch.block_end();
+    return n;
+}
+}  /* namespace */
+
+TEST(draft_min_accept_stops_a_low_acceptance_sequence_probes_it_and_resumes) {
+    Fixture f;
+    acc_fixture(f, 2.0);
+    uint64_t a = 0;
+    acc_first_token(f, a);
+    /* Warm-up: the decision comes at the second verify, not before. */
+    acc_verify(f, a, 0); CHECK_EQ(acc_rows(f), 1);
+    acc_verify(f, a, 0);
+    CHECK_EQ(f.sch.metrics().draft_acc_gated_steps, (int64_t)0);
+    CHECK_EQ(acc_rows(f), 0);                                   /* stopped */
+    CHECK_EQ(f.sch.metrics().draft_acc_gated_steps, (int64_t)1);
+    /* Plain steps until 64 tokens have been generated; the drafter still covers it (context pass)
+     * but proposes nothing. */
+    int plain = 0;
+    while (acc_rows(f) == 0 && plain < 200) {
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e[0].n_spec, 0);
+        acc_plain(f);
+        ++plain;
+    }
+    CHECK(plain >= 124 && plain <= 132);                          /* the probe came due */
+    /* The probe block is verified and accepted in full: 8 tokens a step lifts the estimate over
+     * X + 0.4 at once (probes smooth at 0.5). */
+    acc_verify(f, a, 7);
+    CHECK_EQ(acc_rows(f), 1);
+    CHECK_EQ(acc_rows(f), 1);
+    const int64_t gated = f.sch.metrics().draft_acc_gated_steps;
+    CHECK_EQ(acc_rows(f), 1);
+    CHECK_EQ(f.sch.metrics().draft_acc_gated_steps, gated);
+}
+
+TEST(draft_min_accept_a_failed_probe_leaves_the_sequence_stopped) {
+    Fixture f;
+    acc_fixture(f, 2.0);
+    uint64_t a = 0;
+    acc_first_token(f, a);
+    for (int i = 0; i < 2; ++i) acc_verify(f, a, 0);
+    CHECK_EQ(acc_rows(f), 0);
+    while (acc_rows(f) == 0) { REQUIRE(f.sch.step() != nullptr); acc_plain(f); }
+    acc_verify(f, a, 0);                                        /* the probe accepts nothing */
+    CHECK_EQ(acc_rows(f), 0);
+}
+
+TEST(draft_min_accept_a_recycled_slot_does_not_inherit_a_stopped_drafter) {
+    Fixture f;
+    acc_fixture(f, 2.0);
+    uint64_t a = 0;
+    acc_first_token(f, a);
+    for (int i = 0; i < 2; ++i) acc_verify(f, a, 0);
+    CHECK_EQ(acc_rows(f), 0);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_OK(f.sch.reap(a));
+    uint64_t b = 0;
+    acc_first_token(f, b);
+    CHECK_EQ(acc_rows(f), 1);                                   /* b drafts from its first block */
+    (void)b;
+}
+
+TEST(draft_min_accept_the_drafts_in_flight_when_it_stops_are_verified_as_usual) {
+    Fixture f;
+    acc_fixture(f, 2.0);
+    uint64_t a = 0;
+    acc_first_token(f, a);
+    acc_verify(f, a, 0);
+    /* The second verify is issued with its draft while the sequence is still on; its commit
+     * stops the drafter. Its two accepted drafts count in the output as ever. */
+    const size_t before = f.sch.find(a)->output.size();
+    acc_verify(f, a, 2);
+    CHECK_EQ(f.sch.find(a)->output.size(), before + 3);
+    CHECK_EQ(acc_rows(f), 0);                                   /* 1+0, 1+2: 1.5 < 2 */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].n_spec, 0);                      /* nothing is carried any more */
+    acc_plain(f);
+    CHECK(f.sch.find(a)->state == ReqState::Running);
+}
+
+TEST(draft_min_accept_on_the_card_leaves_a_stopped_sequence_out_and_admits_its_probe) {
+    Fixture f;
+    acc_fixture(f, 2.0);
+    uint64_t a = 0;
+    acc_first_token(f, a);
+    for (int i = 0; i < 2; ++i) acc_verify(f, a, 0);
+    int plain = 0;
+    for (;; ++plain) {
+        REQUIRE(f.sch.step() != nullptr);
+        const int n = acc_rows(f, /*on_card=*/true);              /* before this step's commit */
+        acc_plain(f);
+        if (n > 0 || plain > 200) { CHECK_EQ(n, 1); break; }
+    }
+    CHECK(plain >= 120 && plain <= 135);
+    CHECK(f.sch.metrics().draft_acc_gated_steps >= 120);
+}
+
+
+TEST(draft_min_accept_failed_probes_double_the_wait_up_to_the_cap_and_a_good_one_resets_it) {
+    Fixture f;
+    acc_fixture(f, 2.0);
+    uint64_t a = 0;
+    acc_first_token(f, a, /*max_tokens=*/8000);
+    for (int i = 0; i < 2; ++i) acc_verify(f, a, 0);
+    CHECK_EQ(acc_rows(f), 0);
+    /* Generated tokens between a stop (or a probe) and the next probe. */
+    auto wait = [&]() -> int {
+        int n = 0;
+        while (acc_rows(f) == 0 && n < 2000) { if (!f.sch.step()) return -1; acc_plain(f); ++n; }
+        return n;
+    };
+    const int w1 = wait(); acc_verify(f, a, 0);       /* failed: 128 -> 256 */
+    const int w2 = wait(); acc_verify(f, a, 0);       /* 256 -> 512 */
+    const int w3 = wait(); acc_verify(f, a, 0);       /* 512 -> 1024 */
+    const int w4 = wait(); acc_verify(f, a, 0);       /* capped at 1024 */
+    const int w5 = wait();
+    CHECK(w1 >= 124 && w1 <= 132);
+    CHECK(w2 >= 252 && w2 <= 260);
+    CHECK(w3 >= 508 && w3 <= 516);
+    CHECK(w4 >= 1020 && w4 <= 1028);
+    CHECK(w5 >= 1020 && w5 <= 1028);
+    acc_verify(f, a, 7);                                /* a good probe: drafting resumes ... */
+    CHECK_EQ(acc_rows(f), 1);
+    for (int i = 0; i < 5; ++i) acc_verify(f, a, 0);    /* ... and a later stop starts over at 128 */
+    CHECK_EQ(acc_rows(f), 0);
+    const int w6 = wait();
+    CHECK(w6 >= 124 && w6 <= 132);
+}
+
+TEST(draft_min_accept_zero_never_gates) {
+    Fixture f;
+    acc_fixture(f, 0.0);
+    uint64_t a = 0;
+    acc_first_token(f, a);
+    for (int i = 0; i < 8; ++i) { acc_verify(f, a, 0); CHECK_EQ(acc_rows(f), 1); }
+    CHECK_EQ(f.sch.metrics().draft_acc_gated_steps, (int64_t)0);
+}
+
 /* ====================================== a prefix hit and a windowed block drafter (draft refill)
  * The drafter's own windowed KV group is not prefix-cached, so a hit leaves it without K and V for
  * the cached tokens. The scheduler ends such a hit one drafter window before the prompt's end, at
@@ -3142,6 +3462,45 @@ TEST(a_split_drafter_hit_drafts_at_once_exactly_when_the_window_clears_the_hole)
     CHECK_EQ(first_drafting_position(512, 2559, 2048, false), (int64_t)2559);
     CHECK_EQ(first_drafting_position(512, 2558, 2048, false), (int64_t)2559);   /* waits one token */
     CHECK_EQ(first_drafting_position(512, 2560, 2048, true), (int64_t)2560);
+}
+
+TEST(a_split_drafter_refill_and_the_lane_gate_together) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 1;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;
+    KVGroupInfo w;
+    w.name = "draft.kv_draft_local";
+    w.decl.kind = RAD_KV_WINDOW;
+    w.decl.window = 512;
+    w.block_size = 16;
+    w.drafter = true;
+    f.prog.kv_groups.push_back(w);
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+    f.pc.groups = { 0 };
+    CHECK_OK(f.start());
+    f.pc.seed(1024); f.pc.lin = 1024; f.pc.src = 3;
+    uint64_t a = f.submit(1100, 64), b = f.submit(1100, 64);
+    Scheduler::BlockRow rows[4];
+    int n = -1;
+    for (int st = 0; st < 40; ++st) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        n = f.sch.block_begin(8, 7, 0, 99, rows, 4);
+        f.sch.block_end();
+        if (!f.sch.find(a)->output.empty() && !f.sch.find(b)->output.empty()) break;
+    }
+    CHECK_EQ(n, 0);                                         /* two decoding > K = 1: gated */
+    CHECK(f.sch.metrics().draft_gated_steps > 0);
+    CHECK_OK(f.sch.cancel(b));
+    CHECK_OK(f.sch.reap(b));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(12);
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);   /* one left: drafts, hole already refilled */
+    f.sch.block_end();
 }
 
 TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {

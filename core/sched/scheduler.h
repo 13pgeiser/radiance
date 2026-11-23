@@ -75,6 +75,17 @@ struct SchedReq {
     int64_t  draft_lo = 0;
     int64_t  draft_hi = 0;
 
+    /* --draft-min-accept (Scheduler::block_begin, commit): this request's smoothed tokens per
+     * verify step, whether the drafter is stopped for it, and the generated-token count at which
+     * it next proposes one block to measure again. Describes the text, so it is reset at admission
+     * only (admit), not by drafter_reset(): a preemption keeps it, a recycled slot must not. */
+    double   acc_ewma = 0.0;
+    int32_t  acc_n = 0;
+    bool     spec_off = false;
+    int64_t  probe_at = 0;
+    int64_t  probe_gap = 128;    /* generated tokens to the next probe; doubles on a failed one */
+    bool     probing = false;    /* a probe block was proposed and its verify is not yet committed */
+
     /* Clears all drafter state for the sequence in this slot, on admission and on preemption.
      * Slots are recycled, so anything not reset here leaks into an unrelated sequence: a stale
      * `draft_filled`, for one, empties the next prefill's history pass (hs = max(draft_filled,
@@ -617,6 +628,15 @@ private:
      * IKVManager::window_snapshot() so prefix.cpp's and the KV manager's rules live in one
      * place. */
     bool          hit_holes_draft_ = true;
+    /* --draft-max-lanes: whether the last block_begin found the load above the gate (for the log). */
+    bool          draft_gate_off_ = false;
+    int64_t       gate_flips_ = 0;   /* --draft-max-lanes transitions so far (log rate limit) */
+    int64_t       acc_flips_ = 0;    /* --draft-min-accept transitions so far (log rate limit) */
+    /* --draft-min-accept constants: the on threshold sits this far above the off one; the smoothing
+     * of each verify and of a probe; verifies before the first decision; tokens between probes. */
+    static constexpr double  kAccBand = 0.4, kAccAlpha = 0.25, kAccProbeAlpha = 0.5;
+    static constexpr int32_t kAccWarm = 2;
+    static constexpr int64_t kAccProbeFirst = 128, kAccProbeMax = 1024;
     /* Does a hit leave a hole in the trunk: a paged group with a trunk layer (bound below
      * meta.n_layers; drafter layers bind from `base_layer` up) that the cache does not index and
      * no checkpoint slot carries? Unlike a drafter hole, recomputing the tail cannot repair it;
