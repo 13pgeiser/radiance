@@ -154,6 +154,15 @@ struct Model {
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_hout = 0, b_logits = 0;
     ActFP8  a_h{};
+    /* The norm's output as the delta net's in-projections (`a_hg`) and as gate_up (`a_hm`) read
+     * it: `a_h`'s planes, with an int8 code pair of their own where their site's activation mode
+     * is not the attention readers' (act_site). Otherwise copies of `a_h`. */
+    ActFP8  a_hg{}, a_hm{};
+    /* The int8 activation mode a site: quantization_config.act_two_<site>, default the trunk's
+     * act_two. A container that runs its large projections at fewer activation passes than its
+     * small ones names them here. */
+    enum { kSiteAq, kSiteInz, kSiteGu, kSiteDn, kSiteAo, kSiteSo, kSiteN };
+    int     act_site[kSiteN] = {0, 0, 0, 0, 0, 0};
     /* The residual stream also in f32, [max_tok, n_embd] (qwen35_w8a8 only): the trunk's norms are
      * then the `_r32` forms, which add each block's delta into it unrounded and normalise the f32
      * value, `b_x` keeping its bf16 rounding for every other reader. 0 where it is off: the
@@ -552,14 +561,45 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* rad-convert --set quantization_config.act_two=1: the two-pass int8 activation (act_group 32); 2:
      * its residual in four bits. RADIANCE_ACT_TWO=0|1|2 overrides the container's, for measuring. */
     m.g.act_two = (int)rad_meta_geti(meta, "quantization_config.act_two", 0);
+    bool env_two = false;   /* RADIANCE_ACT_TWO was given: it is every site's mode too, whatever the container names */
     if (const char* e = getenv("RADIANCE_ACT_TWO"); e && *e) {
         const int v = atoi(e);
-        fprintf(stderr, "radiance: RADIANCE_ACT_TWO=%d overrides quantization_config.act_two=%d\n", v, m.g.act_two);
+        fprintf(stderr, "radiance: RADIANCE_ACT_TWO=%d overrides quantization_config.act_two=%d and every site's\n",
+                v, m.g.act_two);
         m.g.act_two = v;
+        env_two = true;
     }
     if (m.g.act_two < 0 || m.g.act_two > 2) {
         fprintf(stderr, "radiance: quantization_config.act_two %d: 0, 1 or 2\n", m.g.act_two);
         return RAD_E_INVAL;
+    }
+    /* rad-convert --set quantization_config.act_two_<site>=0|1|2: a site's own mode, default
+     * act_two. The sites are the activations the trunk's projections read: aq (the norm, as
+     * attention's q, k and v read it), inz (the norm, as the delta net's in-projections and a|b
+     * read it), gu (the norm, as gate_up reads it), dn (the gated product, the down projection's
+     * input), ao (attn_output's input) and so (ssm_out's input). The two feed-forward GEMMs and
+     * the delta net's in-projection are five sixths of a prefill's GEMM time, so a container may
+     * run them at one pass and keep the finer codes where they cost little.
+     * For measuring: RADIANCE_ACT_TWO sets the trunk's mode and every site's (the container's site keys
+     * are then not read), and RADIANCE_ACT_TWO_<SITE> a site's after that. */
+    {
+        static const char* const kKey[Model::kSiteN] = {"aq", "inz", "gu", "dn", "ao", "so"};
+        static const char* const kEnv[Model::kSiteN] = {"AQ", "INZ", "GU", "DN", "AO", "SO"};
+        for (int s = 0; s < Model::kSiteN; ++s) {
+            char key[64], env[40];
+            snprintf(key, sizeof key, "quantization_config.act_two_%s", kKey[s]);
+            snprintf(env, sizeof env, "RADIANCE_ACT_TWO_%s", kEnv[s]);
+            m.act_site[s] = env_two ? m.g.act_two : (int)rad_meta_geti(meta, key, m.g.act_two);
+            if (const char* e = getenv(env); e && *e) {
+                const int v = atoi(e);
+                fprintf(stderr, "radiance: %s=%d overrides %s=%d\n", env, v, key, m.act_site[s]);
+                m.act_site[s] = v;
+            }
+            if (m.act_site[s] < 0 || m.act_site[s] > 2) {
+                fprintf(stderr, "radiance: %s %d: 0, 1 or 2\n", key, m.act_site[s]);
+                return RAD_E_INVAL;
+            }
+        }
     }
     /* slabckpt.py's row slabs: the linears stored as up to three weights a width, gathered back */
     if (const char* sl = rad_meta_gets(meta, "radiance_slabs", nullptr)) {
@@ -819,6 +859,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (143 MiB) beside its 285 MiB bf16 buffer. */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.a_h.x     = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
+#if QWEN35_W8A8
+    /* each int8 activation at its site's mode (quantization_config.act_two_<site>) */
+    m.a_h.two = m.act_site[Model::kSiteAq];
+    m.a_attn.two = m.act_site[Model::kSiteAo];
+    m.a_go.two = m.act_site[Model::kSiteSo];
+    m.a_ffn.two = m.act_site[Model::kSiteDn];
+#endif
     RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", g.n_embd, 0, m.trunk_i8));
 
     m.b_qg      = decl_b(b, nm.f("attn_qg"),  g.act_dtype, {g.max_tok, g.n_head, 2 * g.head_dim});
@@ -970,6 +1017,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_h.q8_fed = m.a_h.q8_rot = true;
     if (rad_op_declared(b, "gated_had_quant_i8g"))
         m.a_ffn.q8_fed = m.a_ffn.q8_rot = true;
+    /* The norm's codes as the delta net and as gate_up read them: `a_h` itself, or its planes with
+     * a code pair at their own site's mode (the E4M3 pair, which no int8 reader takes, is shared). */
+    m.a_hg = m.a_hm = m.a_h;
+    if (m.trunk_i8 && m.act_site[Model::kSiteInz] != m.act_site[Model::kSiteAq]) {
+        m.a_hg.two = m.act_site[Model::kSiteInz];
+        RAD_ARCH_TRY(m.a_hg.declare_qs(b, nm, g, "h_inz", g.n_embd, 0, true, false));
+    }
+    if (m.trunk_i8 && m.act_site[Model::kSiteGu] != m.act_site[Model::kSiteAq]) {
+        m.a_hm.two = m.act_site[Model::kSiteGu];
+        RAD_ARCH_TRY(m.a_hm.declare_qs(b, nm, g, "h_gu", g.n_embd, 0, true, false));
+    }
 
     /* ---- the residual stream in f32 (quantization_config.f32_residual), beside `x`, where the
      * norms write the rotated codes and the loaded library declares their `_r32` forms. Each fused
@@ -1222,7 +1280,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.x32 = m.b_x32;
 
     GdnFP8::Wire gw{};
-    gw.x = m.b_x; gw.h = m.a_h; gw.in = m.a_in; gw.ab = m.b_ab;
+    gw.x = m.b_x; gw.h = QWEN35_W8A8 ? m.a_hg : m.a_h; gw.in = m.a_in; gw.ab = m.b_ab;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.a_go;
     gw.x32 = m.b_x32;
@@ -1236,7 +1294,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.sgu = m.b_sgu; mw.sff = m.a_sff; mw.sout = m.b_sout; mw.sgate = m.b_sgate;
     mw.hr = m.a_hr;
 #else
-    mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
+    mw.x = m.b_x; mw.h = QWEN35_W8A8 ? m.a_hm : m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
     mw.x32 = m.b_x32;
     mw.gate_up32 = m.b_gate_up32;
 #endif

@@ -9532,6 +9532,71 @@ TEST(qwen35_w8a8_declares_a_trellis_lines_row_scales_at_the_width_they_are_store
     }
 }
 
+/* quantization_config.act_two_<site> gives a site's activation its own mode. With the trunk at the
+ * four-bit residual (act_two 2) and gate_up, the down projection and the delta net's in-projection
+ * at one pass, those 8 + 8 + 6 GEMMs read at i8a8h and the 14 others at i8a8hr4, and the norm's
+ * codes as gate_up and as the delta net read them get a pair of their own (h_gu.q8, h_inz.q8).
+ * With no site key every GEMM is at the trunk's mode and no such pair is declared. */
+TEST(qwen35_w8a8_runs_a_site_at_its_own_activation_mode) {
+    for (int mix : { 0, 1 }) {
+        MetaKV mk = q35w8a8_meta();
+        mk.set("quantization_config.act_two", "2");
+        if (mix)
+            for (const char* k : { "quantization_config.act_two_gu", "quantization_config.act_two_dn",
+                                   "quantization_config.act_two_inz" })
+                mk.set(k, "0");
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int one = 0, r4 = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "gemm_nt_q" && o.op != "gemm_nt_q_f32") continue;
+            one += pstr(&o, "dtype") == "i8a8h";
+            r4 += pstr(&o, "dtype") == "i8a8hr4";
+        }
+        CHECK_EQ(one, mix ? 8 + 8 + 6 : 0);
+        CHECK_EQ(r4, mix ? 2 * 4 + 6 : 36);
+        CHECK_EQ(find_b(b, "h_gu.q8") != nullptr, mix == 1);
+        CHECK_EQ(find_b(b, "h_inz.q8") != nullptr, mix == 1);
+    }
+    /* The keys of the Qwen3.8-27B Small entry: the residual on the down projection and ssm_out, one
+     * pass on every other projection. The norm's three readers then share a mode, and its pair. */
+    {
+        MetaKV mk = q35w8a8_meta();
+        mk.set("quantization_config.act_two", "2");
+        for (const char* k : { "quantization_config.act_two_gu", "quantization_config.act_two_inz",
+                               "quantization_config.act_two_aq", "quantization_config.act_two_ao" })
+            mk.set(k, "0");
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int fine = 0, one = 0;
+        for (const RecOp& o : b.ops) {
+            if ((o.op != "gemm_nt_q" && o.op != "gemm_nt_q_f32") || o.w.empty()) continue;
+            const std::string& wn = b.weights[o.w[0] - 1].name;
+            const bool r4 = wn.find("ffn_down") != std::string::npos || wn.find("ssm_out") != std::string::npos;
+            CHECK_EQ(pstr(&o, "dtype"), std::string(r4 ? "i8a8hr4" : "i8a8h"));
+            (r4 ? fine : one) += 1;
+        }
+        CHECK_EQ(fine, 8 + 6);
+        CHECK_EQ(one, 2 * 4 + 6 + 8);
+        CHECK(find_b(b, "h_gu.q8") == nullptr);
+        CHECK(find_b(b, "h_inz.q8") == nullptr);
+    }
+    /* Three modes on the norm's three readers (attention one pass, the delta net the residual,
+     * gate_up two passes), so each reads a pair of its own: every engine step lints clean at one
+     * and two ranks -- no reader of a pair no issue wrote, no slice past its buffer. */
+    {
+        MetaKV mk = q35w8a8_meta();
+        mk.set("quantization_config.act_two", "1");
+        mk.set("quantization_config.act_two_aq", "0");
+        mk.set("quantization_config.act_two_inz", "2");
+        lint_qwen35_fp8_family(w8a8_declare, qwen35_w8a8::step, mk.meta(), 3, false, 0);
+    }
+}
+
 /* Where they are served, the norms and the gated product write had_quant_act_i8g's codes into the
  * int8 pair, and the projections reading them declare no quantiser: had_quant_act_i8g is left only
  * before the attention and delta-net output projections (2 + 6), every norm is the rotated twin (at

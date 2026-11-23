@@ -5,11 +5,15 @@
 # Every other line is V1's, and the container keeps V1's bytes for them; the head's classes are V1's
 # (data/vhead/q38-27b-vhead-5.0.cls through tools/vhead.py). Nothing in this container is trained.
 # It converts V1's checkpoint (its row slabs and classes), against calibration with the row weights
-# (hrow.r0.<stem>.f32) beside the Grams, at quantization_config.act_group=128 and act_two=1:
+# (hrow.r0.<stem>.f32) beside the Grams, at quantization_config.act_group=128. The activations are coded a site
+# (docs/QC-QWEN38-KL.md, "What V2 adds", item 10): the int8 code with a four-bit residual (act_two=2) on ffn_down and
+# ssm_out, one pass on gate_up (gu), the delta net's in-projection (inz) and the attention projections (aq, ao):
 #
 #   CALIB=<calibration> rad-convert CHECKPOINT --recipe data/recipes/q38-27b-kl-v2-small.recipe \
 #       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
-#       --set quantization_config.act_group=128 --set quantization_config.act_two=1 -o OUT.rad
+#       --set quantization_config.act_group=128 --set quantization_config.act_two=2 \
+#       --set quantization_config.act_two_gu=0 --set quantization_config.act_two_inz=0 \
+#       --set quantization_config.act_two_aq=0 --set quantization_config.act_two_ao=0 -o OUT.rad
 
 blk.0.ffn_down.weight gptq codes=u4 tcq=20 tcq_code=mad tcq_x=3 tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.15 damp=0.01 calib=$CALIB tcq_hrow=0.25 tcq_beam=4096
 blk.0.ffn_gate_up.s0.weight gptq codes=u2 tcq=15 tcq_code=mad tcq_rows=256 tcq_x=2 block=1x* scale=f32 transform=fwht128 tcq_gain=1.06 damp=0.01 calib=$CALIB tcq_hrow=0.25

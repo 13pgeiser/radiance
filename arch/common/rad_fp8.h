@@ -72,6 +72,12 @@ struct ActFP8 {
      * producer), so only a weight stored rotated (LinearFP8 at i8a8h) reads them, and it declares
      * no quantiser of its own. Set by the model with q8_fed. */
     bool    q8_rot = false;
+    /* The int8 codes' mode where it is not the trunk's (Geom::act_two; -1 takes the trunk's): a
+     * model that runs its large projections at fewer activation passes than its small ones sets it
+     * a site, before declare_qs (qwen35_w8a8's quantization_config.act_two_<site>). The producer
+     * and every reader of this activation take their widths, ops and dtypes from act_two(g). */
+    int     two = -1;
+    int     act_two(const Geom& g) const { return two < 0 ? g.act_two : two; }
 
     /* The code pair the producer writes: int8 when the model fed it, E4M3 otherwise. */
     rad_buf cq() const { return q8_fed ? q8 : q; }
@@ -97,8 +103,9 @@ struct ActFP8 {
         if (i8) {
             /* act_two 1: the hi and the lo codes side by side, and their scales; 2: the hi codes and
              * the lo two a byte, the hi scales */
-            const int64_t w = g.act_two == 1 ? 2 : 1;
-            q8 = decl_b(b, nm.f("%s.q8", name), RAD_I8,  { m, g.act_two == 2 ? n + n / 2 : w * n });
+            const int     t = act_two(g);
+            const int64_t w = t == 1 ? 2 : 1;
+            q8 = decl_b(b, nm.f("%s.q8", name), RAD_I8,  { m, t == 2 ? n + n / 2 : w * n });
             s8 = decl_b(b, nm.f("%s.s8", name), RAD_F32, { m, w * ((n + g.act_group - 1) / g.act_group) });
             if (!q8 || !s8) return RAD_E_INVAL;
         }
@@ -455,8 +462,8 @@ inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, 
                         "norms (rmsnorm_had_quant_i8g_r32), and this norm writes other codes\n");
         return RAD_E_UNSUPPORTED;
     }
-    qw = hi8 ? (g.act_two == 1 ? 2 * n : g.act_two == 2 ? n + n / 2 : n) : n;
-    sw = hi8 ? (g.act_two == 1 ? 2 : 1) * (n / g.act_group) : n / RAD_FP8_BLOCK;
+    qw = hi8 ? (a.act_two(g) == 1 ? 2 * n : a.act_two(g) == 2 ? n + n / 2 : n) : n;
+    sw = hi8 ? (a.act_two(g) == 1 ? 2 : 1) * (n / g.act_group) : n / RAD_FP8_BLOCK;
     const int64_t m_hi = max_rows > 0 ? max_rows : g.max_tok;
     if (r32)
         op = RAD_OP(b, "rmsnorm_had_quant_i8g_r32",
@@ -714,8 +721,8 @@ inline int GateQuantFP8::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, 
      * gated_had_quant_i8g, which the model checked is declared before feeding, or with `f32_codes`
      * its form over the f32 product where a loaded library declares it (the same operands). */
     const bool hi8 = a.q8_fed && a.q8_rot;
-    qw = hi8 ? (g.act_two == 1 ? 2 * n : g.act_two == 2 ? n + n / 2 : n) : n;
-    sw = hi8 ? (g.act_two == 1 ? 2 : 1) * (n / g.act_group) : n / RAD_FP8_BLOCK;
+    qw = hi8 ? (a.act_two(g) == 1 ? 2 * n : a.act_two(g) == 2 ? n + n / 2 : n) : n;
+    sw = hi8 ? (a.act_two(g) == 1 ? 2 : 1) * (n / g.act_group) : n / RAD_FP8_BLOCK;
     const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
     const char* gq = !hi8 ? (rot ? "gated_had_quant_fp8" : "gated_quant_fp8")
                      : in_f32 ? "gated_had_quant_i8g_f32in"
@@ -1728,16 +1735,17 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
                             "or IQR weight quantising its own input\n", wn, (long long)g.act_group);
             return RAD_E_INVAL;
         }
-        if (g.act_two == 2 && (!rot8 || asym || (a.q8_fed && !a.q8_rot))) {
-            fprintf(stderr, "radiance: '%s': quantization_config.act_two=2 serves a rotated int8 or IQR weight "
-                            "quantising its own input\n", wn);
+        const int atwo = a.act_two(g);   /* this activation's mode: the trunk's, or its site's */
+        if (atwo == 2 && (!rot8 || asym || (a.q8_fed && !a.q8_rot))) {
+            fprintf(stderr, "radiance: '%s': activation mode 2 (quantization_config.act_two, or this input's "
+                            "act_two_<site>) serves a rotated int8 or IQR weight quantising its own input\n", wn);
             return RAD_E_INVAL;
         }
-        q8_pitch = g.act_two == 2 ? K + K / 2 : (g.act_two ? 2 : 1) * K;
-        s8_pitch = (g.act_two == 1 ? 2 : 1) * (K / g.act_group);
+        q8_pitch = atwo == 2 ? K + K / 2 : (atwo ? 2 : 1) * K;
+        s8_pitch = (atwo == 1 ? 2 : 1) * (K / g.act_group);
         if (!a.q8_fed)
-            op_q = rw(b, RAD_OP(b, g.act_two == 2 ? (ag32 ? "had_quant_act_i8g32r4" : "had_quant_act_i8gr4")
-                                 : g.act_two ? (ag32 ? "had_quant_act_i8g32x2" : "had_quant_act_i8gx2")
+            op_q = rw(b, RAD_OP(b, atwo == 2 ? (ag32 ? "had_quant_act_i8g32r4" : "had_quant_act_i8gr4")
+                                 : atwo ? (ag32 ? "had_quant_act_i8g32x2" : "had_quant_act_i8gx2")
                                  : ag32 ? "had_quant_act_i8g32"
                                  : rot8 ? "had_quant_act_i8g" : "quant_act_i8g",
                      RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("n", K),
@@ -1745,8 +1753,8 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
                      RAD_NOWEIGHTS),
                   { a.x }, { a.q8, a.s8 });
         const char* qdt = asym ? (enc.plane[0].dtype == RAD_U5 ? "w5a8i8" : "w4a8i8_asym")
-                               : rot8 ? (g.act_two == 2 ? (ag32 ? "i8a8h32r4" : "i8a8hr4")
-                                         : g.act_two ? (ag32 ? "i8a8h32x2" : "i8a8hx2")
+                               : rot8 ? (atwo == 2 ? (ag32 ? "i8a8h32r4" : "i8a8hr4")
+                                         : atwo ? (ag32 ? "i8a8h32x2" : "i8a8hx2")
                                          : ag32 ? "i8a8h32" : "i8a8h") : "i8a8";
         /* out_f32: the same GEMM at gemm_nt_q_f32, `y` (and the in-place map's) f32 */
         const char* gop = out_f32 ? "gemm_nt_q_f32" : "gemm_nt_q";

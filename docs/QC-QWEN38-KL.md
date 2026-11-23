@@ -34,21 +34,24 @@ Build this branch as usual for gfx1201. We scored each container with the challe
 
 At the default 256 sequences, the delta-net state (72 MiB a sequence) leaves the attention cache 163K tokens, under
 the 245K traces. The flag is not specific to these entries. Each container states what it needs (`act_group`,
-`act_two`, row slabs, the head's and the embedding's classes). Nano and Tiny also carry `gate_up_f32=0`; Small
-leaves that default on. The GEMM to time is `gemm_iqr_tiled`, at `i8a8hx2` for Tiny and Small and at `i8a8h32x2` for
-Nano. Small's `ffn_gate_up` runs its f32-output twin, `gemm_iqr_tiled_f32` (the op `gemm_nt_q_f32`).
+`act_two` and at Small its sites' `act_two_<site>`, row slabs, the head's and the embedding's classes). Nano and
+Tiny also carry `gate_up_f32=0`; Small leaves that default on. The GEMM to time is `gemm_iqr_tiled`: at `i8a8hx2`
+for Tiny and at `i8a8h32x2` for Nano. Small runs it at `i8a8h` on `ffn_gate_up` (its f32-output twin,
+`gemm_iqr_tiled_f32`, the op `gemm_nt_q_f32`), on the delta net's in-projection and on the attention projections,
+and at `i8a8hr4` on `ffn_down` and `ssm_out` (item 10 below).
 
 The branch sits on main at cfa6a668, just after 1.15.1, and has not been rebased onto 1.17.0. A stock 1.17.0 build
 will not read these containers: it has no 2^20-state forms, `tcq_x`, row slabs, `act_group` or `act_two`. The V2
 Nano and Tiny containers need the branch as it stands now: V1's build of it reads neither the gate projections as
-trellis lines, nor row scales as halves, nor the embedding's classes. V2 Small loads on V1's build too, but without
-the f32 arithmetic of item 1 below, so score it on this build. `--gpu-headroom-mib` defaults to 192 MiB here (96
-before).
+trellis lines, nor row scales as halves, nor the embedding's classes. V2 Small needs it too: an earlier build
+knows no activation mode a site and would run every projection at the container's `act_two`.
+`--gpu-headroom-mib` defaults to 192 MiB here (96 before).
 
 ## What is in the containers
 
 The trunk is radiance's IQR computed trellis with its rotation, GPTQ and tail-biting runs. The entries change how the
-bits are spent and how the codes are searched. V1's eight changes come first; all of them are in V2 as well.
+bits are spent and how the codes are searched. V1's eight changes come first. All of them are in V2 as well,
+but for Small's activation passes (item 10 of the next list).
 
 1. **KL-weighted calibration.** GPTQ's Hessians mix the challenge's Gram with a Gram weighted by the KL's gradient at
    each linear's output, both from the calibration split.
@@ -78,8 +81,9 @@ cases in `r4d_selftest`, `quant_test` or `quant_tcq_gpu_test`.
 
 ## What V2 adds
 
-Small changes least. It is V1's container with 63 lines rounded again (item 8), on an engine that keeps more of the
-arithmetic in f32 (item 1). Nano and Tiny take the other items as each one says.
+Small's weights change least. It is V1's container with 63 lines rounded again (item 8), on an engine that keeps
+more of the arithmetic in f32 (item 1), with its activation passes chosen a site (item 10). Nano and Tiny take the
+other items as each one says.
 
 1. **An f32 residual stream and an f32 `gate_up` product.** The engine adds each block's output to the stream
    unrounded and takes the norms' codes of the f32 value. V1's engine rounded the stream to bf16 at every add. The
@@ -135,6 +139,13 @@ arithmetic in f32 (item 1). Nano and Tiny take the other items as each one says.
    as IEEE halves (`scale=f16`), after one power of two a line moves into the line's 128-column factors. The
    kernels read them as stored. The head's classes keep f32 rows. It gives back 0.0023 bits a weight.
 
+10. **An activation mode a site (Small).** V1 coded every activation twice (item 8 of the first list). V2 Small
+    names a mode for each kind of projection (`quantization_config.act_two_<site>`): one pass on `ffn_gate_up`, on
+    the delta net's in-projection and on the attention projections, and the int8 code with a four-bit residual
+    (`act_two=2`) on `ffn_down` and `ssm_out`. It is a deliberate trade of accuracy for speed: a 2048-token prefill
+    chunk takes about a third less time than with two passes everywhere, and the container gives up part of what
+    the second pass bought. Nano and Tiny keep two passes on every projection.
+
 V2's kernel forms have cases in `r4d_selftest` and `arch_test`. `tcq_fit` has no test of its own yet.
 
 ## Speed
@@ -144,7 +155,8 @@ columns, the prefill tile's folds are scheduled apart from the matrix steps, the
 row slabs write their output in place at decode. None of this changes the KL beyond the f32 rounding of the sums.
 
 In V2 the gate projections as trellis lines add about 9% to the time to first token of a 1.6K-token prompt at Nano
-and Tiny (two cards). The halves cost nothing we could measure.
+and Tiny (two cards). The halves cost nothing we could measure. Small's activation modes (item 10) take about a
+third off its prefill, at the accuracy cost that item states.
 
 ## Tools
 
