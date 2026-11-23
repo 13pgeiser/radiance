@@ -200,4 +200,27 @@ TEST(h3_a_song_guide_keyframe_reads_its_own_soundtrack_slot) {
     CHECK(!ref_pack_of(&g, tab.data(), &p, false));
 }
 
+TEST(h3_audio_encoder_snake_operands_are_host_domain) {
+    // The f32 snake has only a host kernel; a host op handed a VRAM pointer faults the CPU.
+    auto meta = h3_fixture();
+    meta.set("audio_vae.encoder_rates", "[2,4,4,5,5]").set("audio_vae.latent_dim", "2048")
+        .set("audio_vae.encoder_dim", "64").set("audio_vae.num_attention_heads", "8");
+    RadBuilder builder; h3_encodings(builder);
+    builder.encs.push_back({"aenc.mp.weight", rad_enc_plain(RAD_F32)});
+    auto ctx = build_ctx(); ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    int snakes = 0;
+    for (const auto& op : builder.ops) {
+        if (op.op != "snake") continue;
+        ++snakes;
+        for (const auto* list : {&op.reads, &op.writes})
+            for (const rad_buf id : *list) {
+                REQUIRE(id >= 1 && (size_t)id <= builder.bufs.size());   // handles are 1-based
+                const auto& buf = builder.bufs[(size_t)id - 1];
+                CHECK_EQ(buf.d.domain, RAD_DOMAIN_HOST);
+            }
+    }
+    CHECK_EQ(snakes, 5 * 7 + 1);   // a block: three units of two, one closing; plus the last
+}
+
 RAD_TEST_MAIN()

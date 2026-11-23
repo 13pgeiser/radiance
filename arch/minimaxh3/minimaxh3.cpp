@@ -2611,7 +2611,12 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.ae_cinw = decl_w(b, nm.f("aenc.cin.weight"), RAD_F32, { 64, 1, 7 }, acc, RAD_SHARD_NONE,
                        grp_layer(ga));
     m.ae_cinb = wcopy(b, nm.f("aenc.cin.bias"), nm.ckpt("%s.bias", bs), RAD_F32, { 64 }, acc, ga);
-    m.b_ax[0] = decl_b(b, nm.f("aenc.x0"), RAD_F32, { nn[0], 64 });
+    /* The f32 snakes run on the host (libr4d has only a bf16 one), so every buffer a snake
+     * reads or writes must be a pinned host buffer: joining a device queue does not make its
+     * VRAM CPU-readable (see declare_venc). The device convolutions read and write them over
+     * the link. */
+    m.b_ax[0] = decl_b(b, nm.f("aenc.x0"), RAD_F32, { nn[0], 64 },
+                       RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     if (!m.ae_cinw || !m.ae_cinb || !m.b_ax[0]) return RAD_E_INVAL;
     m.op_ae_cin = rw(b, RAD_OP(b, "conv1d",
                                RAD_PARAMS(RAD_RANGE("M", 1, nn[0]), RAD_INT("cin", 1),
@@ -2625,9 +2630,12 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         Model::AEncBlk& A = m.ae_blk[blk];
         const int64_t u = uu[blk], d = u * 2, np = nn[blk], no = nn[blk + 1];
         const int64_t s = kStr[blk];
-        m.b_et1[blk] = decl_b(b, nm.f("aenc.t1_%d", blk), RAD_F32, { np, u });
-        m.b_et2[blk] = decl_b(b, nm.f("aenc.t2_%d", blk), RAD_F32, { np, u });
-        m.b_ax[blk + 1] = decl_b(b, nm.f("aenc.x%d", blk + 1), RAD_F32, { no, d });
+        m.b_et1[blk] = decl_b(b, nm.f("aenc.t1_%d", blk), RAD_F32, { np, u },
+                              RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        m.b_et2[blk] = decl_b(b, nm.f("aenc.t2_%d", blk), RAD_F32, { np, u },
+                              RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        m.b_ax[blk + 1] = decl_b(b, nm.f("aenc.x%d", blk + 1), RAD_F32, { no, d },
+                                 RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         A.bi = decl_b(b, nm.f("aenc.bf1_%d", blk), RAD_BF16, { np, u });
         A.bo = decl_b(b, nm.f("aenc.bf2_%d", blk), RAD_BF16, { no, d });
         if (!m.b_et1[blk] || !m.b_et2[blk] || !m.b_ax[blk + 1] || !A.bi || !A.bo)
@@ -2732,7 +2740,8 @@ static int declare_aenc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.ae_finw = decl_w(b, nm.f("aenc.fin.weight"), RAD_F32, { ld, ld, 3 }, acc, RAD_SHARD_NONE,
                        grp_layer(ga));
     m.ae_finb = wcopy(b, nm.f("aenc.fin.bias"), nm.ckpt("%s.bias", f7), RAD_F32, { ld }, acc, ga);
-    m.b_a6t = decl_b(b, nm.f("aenc.snk6"), RAD_F32, { T, ld });
+    m.b_a6t = decl_b(b, nm.f("aenc.snk6"), RAD_F32, { T, ld },
+                     RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_ax6 = decl_b(b, nm.f("aenc.x6"), RAD_F32, { T, ld });
     if (!m.ae_al6 || !m.ae_finw || !m.ae_finb || !m.b_a6t || !m.b_ax6) return RAD_E_INVAL;
     m.op_ae_snk6 = rw(b, RAD_OP(b, "snake",
