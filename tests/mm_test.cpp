@@ -27,6 +27,7 @@
 #include "glm5_golden.h"
 #include "radio_golden.h"
 #include "imaging_golden.h"
+#include "inkling2_proc_golden.h"
 #include "lfm2_golden.h"
 #include "mm/resample.h"
 #include "mm_golden.h"
@@ -1212,8 +1213,112 @@ TEST(muse_pictures_patchify_as_the_reference_does) {
 
 /* Inkling 2: no resize, the picture padded bottom and right to whole 40-pixel cells with the raw
  * value -1, one zero class row ahead of the patches, (y, x, channel) patches in merge-block order,
- * vLLM's normalisation (the bf16 bits below are torch's evaluation of gather_patches' formula), and
- * <|content_image|> then one placeholder a cell. */
+ * the reference's normalisation (inkling2_proc_golden.h: transformers' own Inkling2ImageProcessor,
+ * run by mkinkling2procgolden.py), and <|content_image|> then one placeholder a cell. */
+namespace {
+
+Processor ink2_processor() {
+    const char* keys[] = { "vision_config.model_type", "vision_config.native_patch_size",
+                           "vision_config.adapter_merge_size", "processor.image_token",
+                           "processor.image_processor.image_mean",
+                           "processor.image_processor.image_std" };
+    const char* vals[] = { "inkling2_vision", "20", "2", "<|unused_200054|>", "0.5 0.5 0.5",
+                           "0.5 0.5 0.5" };
+    RadModelMeta m{};
+    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
+    m.kv_key = keys;
+    m.kv_val = vals;
+    VisionConfig c;
+    Processor p;
+    if (c.from_meta(m, nullptr) < 0) return p;
+    c.max_patches = 16384;
+    p.init(c, [](const std::string&) { return std::vector<int32_t>{ 1 }; },
+           [](const std::string& t) {
+               return t == "<|unused_200054|>" ? 200054 : t == "<|content_image|>" ? 200005 : -1;
+           });
+    return p;
+}
+
+}  /* namespace */
+
+/* The reference's pixel_values, cast to bf16, bit for bit: the whole plane's FNV-1a and its first
+ * values, on pictures whose sides are and are not whole cells (a 1 x 1 one is all padding but a
+ * pixel). */
+TEST(inkling2_values_are_the_references_bit_for_bit) {
+    const Processor p = ink2_processor();
+    REQUIRE(p.config().family == Family::Inkling2);
+    for (const GoldInk2Image& g : kGoldInk2Image) {
+        std::shared_ptr<Item> it;
+        std::string why;
+        CHECK_OK(p.image_from(frame(g.f, (int)g.h, (int)g.w), &it, &why));
+        REQUIRE(it != nullptr);
+        CHECK_EQ(it->rows_h, g.rows);
+        CHECK_EQ(it->rows_w, g.cols);
+        REQUIRE_EQ(it->n_patch, (int64_t)1 + (int64_t)g.rows * g.cols * 4);
+        REQUIRE_EQ(it->pixels.size(), (size_t)it->n_patch * 1200);
+        for (int i = 0; i < 1200; ++i) CHECK_EQ(it->pixels[(size_t)i], (uint16_t)0);
+        for (int i = 0; i < 16; ++i) CHECK_EQ(it->pixels[(size_t)1200 + i], g.head[i]);
+        CHECK_EQ(fnv(it->pixels), g.fnv);
+    }
+}
+
+/* The reference's convert_to_rgb: alpha composited onto its checkerboard, in integers. */
+TEST(inkling2_alpha_is_the_references_checkerboard) {
+    FrameRGBA fa;
+    fa.w = kGoldInk2AlphaW;
+    fa.h = kGoldInk2AlphaH;
+    fa.rgba.resize((size_t)fa.w * fa.h * 4);
+    for (int y = 0; y < fa.h; ++y)
+        for (int x = 0; x < fa.w; ++x) {
+            uint8_t* q = &fa.rgba[((size_t)y * fa.w + x) * 4];
+            for (int ch = 0; ch < 3; ++ch) q[ch] = pix(0, (uint64_t)y, (uint64_t)x, (uint64_t)ch);
+            q[3] = pix(1, (uint64_t)y, (uint64_t)x, 0);
+        }
+    Frame f;
+    composite_checkerboard(fa, &f);
+    CHECK_EQ(f.w, fa.w);
+    CHECK_EQ(f.h, fa.h);
+    CHECK_EQ(fnv(f.rgb), kGoldInk2AlphaFnv);
+    /* An opaque picture is its RGB, a transparent one the board: 204 where the 8-pixel squares'
+     * row and column have the same parity, 153 elsewhere. */
+    for (size_t i = 3; i < fa.rgba.size(); i += 4) fa.rgba[i] = 255;
+    composite_checkerboard(fa, &f);
+    int64_t bad = 0;
+    for (size_t i = 0; i < (size_t)fa.w * fa.h; ++i)
+        for (int ch = 0; ch < 3; ++ch) bad += f.rgb[i * 3 + ch] != fa.rgba[i * 4 + ch];
+    CHECK_EQ(bad, (int64_t)0);
+    for (size_t i = 3; i < fa.rgba.size(); i += 4) fa.rgba[i] = 0;
+    composite_checkerboard(fa, &f);
+    bad = 0;
+    for (int y = 0; y < fa.h; ++y)
+        for (int x = 0; x < fa.w; ++x)
+            for (int ch = 0; ch < 3; ++ch)
+                bad += f.rgb[((size_t)y * fa.w + x) * 3 + ch] != ((y / 8 + x / 8) % 2 == 0 ? 204 : 153);
+    CHECK_EQ(bad, (int64_t)0);
+}
+
+/* A picture file through the whole processor: quad-alpha.png's alpha lands on the checkerboard,
+ * and an opaque file is its RGB (it takes the same decode). */
+TEST(inkling2_a_files_alpha_is_composited_before_the_patches) {
+    if (!decoder_available()) SKIP("no media decoder in this build");
+    const Processor p = ink2_processor();
+    REQUIRE(p.config().family == Family::Inkling2);
+    struct F { const char* name; uint64_t fnv; };
+    for (const F& fx : { F{ "quad-alpha.png", kGoldInk2FileAlphaFnv },
+                         F{ "quad.png", kGoldInk2FileOpaqueFnv } }) {
+        const std::vector<uint8_t> b = media_file(fx.name);
+        REQUIRE(!b.empty());
+        std::shared_ptr<Item> it;
+        std::string why;
+        CHECK_OK(p.image(b.data(), b.size(), 0, &it, &why));
+        REQUIRE(it != nullptr);
+        CHECK_EQ(it->rows_h, 1);
+        CHECK_EQ(it->rows_w, 1);
+        if (fnv(it->pixels) != fx.fnv) std::fprintf(stderr, "    %s: the plane differs\n", fx.name);
+        CHECK_EQ(fnv(it->pixels), fx.fnv);
+    }
+}
+
 TEST(inkling2_pictures_patchify_as_the_reference_does) {
     const char* keys[] = { "vision_config.model_type", "vision_config.native_patch_size",
                            "vision_config.adapter_merge_size", "processor.image_token",
@@ -1253,7 +1358,8 @@ TEST(inkling2_pictures_patchify_as_the_reference_does) {
     CHECK_EQ(it->n_patch, (int64_t)25);
     CHECK_EQ(it->n_rows(), (int64_t)6);
     REQUIRE_EQ(it->pixels.size(), (size_t)25 * 1200);
-    static const uint16_t kIn[3] = { 0xBF35, 0x3B81, 0x3F7F }, kPad[3] = { 0xBF81, 0xBF81, 0xBF81 };
+    const uint16_t* kIn = kGoldInk2FlatIn;
+    const uint16_t* kPad = kGoldInk2FlatPad;
     for (int i = 0; i < 1200; ++i) CHECK_EQ(it->pixels[(size_t)i], 0);
     int64_t bad = 0;
     for (int k = 0; k < 24; ++k) {

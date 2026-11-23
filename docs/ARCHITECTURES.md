@@ -2715,9 +2715,11 @@ int8, `moe_gemm_q` at `i8a8h` with the product through `situ_mul` and `had_quant
 a class token, the 32 x 32 learned table resampled per axis, a 2-D rotary at theta 1e4, exact GELU,
 patch 20, a 2 x 2 merge, `proj_out(gelu(proj_in))` to 2304) runs on the card from
 `arch/common/rad_block_inkling2_tower.h`; `rad-convert --add-vision inkling2-mini.rad` adds its bf16
-weights to a text container. The processor (core/mm `Family::Inkling2`) follows vLLM's: no resize,
-the picture padded to whole 40-pixel cells with the raw value -1, one `<|unused_200054|>` a cell
-after `<|content_image|>`, in a message block of its own. Traps:
+weights to a text container. The processor (core/mm `Family::Inkling2`) is transformers'
+`Inkling2ImageProcessor`: no resize, a picture's alpha composited onto an 8-pixel checkerboard of
+204 and 153, the picture padded to whole 40-pixel cells with the raw value -1, values
+`(u - 255 mean) / (255 std)` in f32 rounded to bf16, one `<|unused_200054|>` a cell after
+`<|content_image|>`, in a message block of its own. Traps:
 
 - **Image rows enter the stream raw.** `embed_norm` applies to token rows only; the encoder's rows
   replace the placeholders after it.
@@ -2730,8 +2732,12 @@ after `<|content_image|>`, in a message block of its own. Traps:
 Against the float32 reference (`tests/mkinkling2vision.py`) on the release's weights, a 630 x 410
 picture (176 cells): relative L2 3.9e-2 over the projector's output, per-row cosine at least 0.9925
 (a bf16 torch run with a bf16 residual stream is 3.2e-2 from the same reference); a 1260 x 820
-picture (672 cells): 5.6e-2 against that run's 5.1e-2. The staged pixels equal vLLM's arithmetic
-bit for bit.
+picture (672 cells): 5.6e-2 against that run's 5.1e-2 (both measured with the staged pixels at
+vLLM's `gather_patches` arithmetic, which is one bf16 step from the reference's on about a value in
+four). The staged pixels now equal the reference processor's `pixel_values`, cast to bf16, bit for
+bit (`tests/mkinkling2procgolden.py`, `mm_test`'s `inkling2_*` cases), a picture with alpha
+included. A JPEG is decoded by FFmpeg, not libjpeg-turbo, so its pixels before the processor can
+differ from PIL's (4:2:0 chroma upsampling most of all).
 
 Checked against llama.cpp origin/master at 29b52d398 (the Inkling 2 Mini commit, #32694) on a
 12-token prompt (ids 371, 151451, 149879, 151194, 149884, 152717, 13, 149917, 151451, 149879,
