@@ -8,9 +8,10 @@
  *   Backbone: the language model of Qwen3.5-35B-A3B, unchanged -- 40 layers of 2048, three gated
  *   delta-net layers to one gated attention layer (16 query heads over 2 KV heads of 256, NeoX
  *   rotary on 64 dims at theta 1e7), a routed feed-forward in every layer (256 experts of 512, 8 a
- *   token, and a gated shared expert of 512), (1 + w) norms. Only the routed experts are fp8
- *   (`quant_method: bsgemm-moe`, E4M3 with an f32 scale a 128 x 128 block); everything else is
- *   bf16. A prompt row is a token; an audio row is one frame of the codec's ten codes, embedded as
+ *   token, and a gated shared expert of 512), (1 + w) norms. Only the routed experts use fp8 in
+ *   the source checkpoint (`quant_method: bsgemm-moe`, E4M3 with one f32 scale per 128 x 128
+ *   block). The int8 recipe converts these experts and keeps the rest of the backbone in bf16.
+ *   A prompt row is a token; an audio row is one frame of the codec's ten codes, embedded as
  *   (E_lm[248099 + c0] + E_cb[4096 + c1]) / sqrt 2: the first code through its semantic token,
  *   the second through section 1 of the codebook table.
  *
@@ -424,15 +425,14 @@ static rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t
 }
 
 /* ================================================================== check_format */
-/* The container's statement of what it is. Every mismatch below would still make sound -- a
- * different template, another codebook layout, an fp8 format read as this one -- so each is a
- * refusal by name rather than a silent default. */
+/* The metadata describes Fish's source checkpoint. The converted experts' encoding is read
+ * from the weights in declare_trunk. */
 static int check_format(const RadModelMeta* meta) {
     const char* method = rad_meta_gets(meta, "quantization_config.quant_method", nullptr);
     const char* block  = rad_meta_gets(meta, "quantization_config.weight_block_size", nullptr);
     if (!method || std::strcmp(method, "bsgemm-moe") != 0) {
-        fprintf(stderr, "radiance: fishomni serves Fish Audio's released drama-3, whose routed "
-                        "experts are block-scaled fp8 (quant_method 'bsgemm-moe'); this container "
+        fprintf(stderr, "radiance: fishomni serves Fish Audio's released drama-3, whose source "
+                        "experts use quant_method 'bsgemm-moe'; this checkpoint "
                         "says '%s'\n", method ? method : "(none)");
         return RAD_E_UNSUPPORTED;
     }
@@ -440,8 +440,8 @@ static int check_format(const RadModelMeta* meta) {
         long long b0 = 0, b1 = 0;
         if (std::sscanf(block, "%lld %lld", &b0, &b1) != 2) { b0 = 0; b1 = 0; }
         if (b0 != RAD_FP8_BLOCK || b1 != RAD_FP8_BLOCK) {
-            fprintf(stderr, "radiance: fishomni refuses weight_block_size [%lld, %lld]: libr4d's "
-                            "block-scaled GEMMs are compiled at %d in both dimensions\n",
+            fprintf(stderr, "radiance: fishomni: source weight_block_size [%lld, %lld] differs from "
+                            "drama-3's %d in both dimensions\n",
                     b0, b1, RAD_FP8_BLOCK);
             return RAD_E_UNSUPPORTED;
         }
@@ -482,9 +482,8 @@ static int check_format(const RadModelMeta* meta) {
 
 /* ================================================================== the backbone */
 /* qwen35moe_fp8's trunk, written out (arch/qwen35_fp8/qwen35_fp8.cpp, QWEN35_MOE): the same
- * blocks, metadata and names, without its drafters, vision tower and int8 build. Its bf16 linears
- * (attention, delta net, shared expert) are served by LinearFP8's plain branch beside the fp8
- * experts. */
+ * blocks, metadata and names. Its bf16 linears (attention, delta net and shared expert) read
+ * the plain activations. Only the routed experts use the converted encoding. */
 static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                          Model& m) {
     Geom& g = m.g;
@@ -618,8 +617,6 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         m.b_ecnt    = decl_b(b, nm.f("moe_cnt"),    RAD_I32,     {mc.n_expert}, RAD_BUF_PERSIST);
         m.b_egu     = decl_b(b, nm.f("moe_gate_up"), g.act_dtype, {K, 2 * mc.n_ff_exp});
         m.a_eff.x   = decl_b(b, nm.f("moe_ffn"),    g.act_dtype, {K, mc.n_ff_exp});
-        m.a_eff.q   = decl_b(b, nm.f("moe_ffn.q"),  RAD_F8E4M3,  {K, mc.n_ff_exp});
-        m.a_eff.s   = decl_b(b, nm.f("moe_ffn.s"),  RAD_F32,     {K, fp8_blocks(mc.n_ff_exp)});
         m.b_edn     = decl_b(b, nm.f("moe_down"),   g.act_dtype, {K, g.n_embd});
         if (mc.n_ff_shared > 0) {
             m.b_emoe  = decl_b(b, nm.f("moe_out"),   g.act_dtype, {R, g.n_embd});
@@ -727,9 +724,19 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
             ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert",             pre, (long long)l);
             ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight", pre, (long long)l);
         }
-        /* The experts' stored format, read from the layer's first: the release's scale planes are
-         * f32 (fp8a8f32), not the bf16 Qwen3.6's are. */
         RAD_ARCH_TRY(MoeFP8::probe(b, nm, (int)l, ms, &ms.cfg));
+        /* Int8 gate/up needs a rotated copy of the bf16 norm output used by the shared expert.
+         * The down projection needs one activation row per routed slot in this pass. */
+        if (ms.cfg.expert_i8 && !mw.hr.q8) {
+            RAD_ARCH_TRY(mw.hr.declare_qs(b, nm, g, "moe_hr", g.n_embd, g.max_tok, true, false));
+            mw.hr.q8_fed = mw.hr.q8_rot = true;
+            RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "moe_ffn", ms.cfg.n_ff_exp,
+                                           ms.cfg.rows * ms.cfg.top_k, true, false));
+        } else if (!ms.cfg.expert_i8 && !ms.cfg.expert_bf16 && !mw.eff.q) {
+            RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "moe_ffn", ms.cfg.n_ff_exp,
+                                           ms.cfg.rows * ms.cfg.top_k));
+        }
+        mw.eff.q8_fed = mw.eff.q8_rot = ms.cfg.expert_i8 != 0;
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
     }
@@ -2356,7 +2363,7 @@ extern "C" int64_t rad_arch_text_prepare(int field, const char* in, char* out, i
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(fishomni, "fishomni", "bsgemm-moe", "0.1.0",
-                "Fish Audio drama-3: the Qwen3.5-35B-A3B backbone (block-scaled fp8 experts), a "
-                "13-layer codebook tower over its full-attention cache, and Fish S2's modified "
+                "Fish Audio drama-3: the Qwen3.5-35B-A3B backbone with converted routed experts, "
+                "a 13-layer codebook tower over its full-attention cache, and Fish S2's modified "
                 "DAC; 44.1 kHz mono speech")
 #endif

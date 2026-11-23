@@ -1279,12 +1279,14 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         gin_q = w.hr.cq();
         gin_s = w.hr.cs();
         gin_g = w.hr.cg();
-        if (!hr_in)
+        if (!hr_in) {
             op_hq = rw(b, RAD_OP(b, a8 ? "had_quant_act_i8g" : "had_quant_act_fp8",
                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
                                      RAD_INT("group", gin_g), RAD_STR("dtype", g.dtype)),
                           RAD_NOWEIGHTS),
                       {w.h.x}, {gin_q, gin_s});
+            if (!op_hq) return RAD_E_UNSUPPORTED;
+        }
     }
     if (!gin_q || !gin_s || g.n_embd % gin_g) return RAD_E_INVAL;
     /* A table op's weights in operand order: even experts' codes and scales, then odd experts'

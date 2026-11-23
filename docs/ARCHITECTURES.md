@@ -2844,9 +2844,10 @@ checkpoint tensors under `codec.` (a `torch.save` archive, read as data and neve
 backbone  Qwen3.5-35B-A3B's language model, unchanged: 40 layers of 2048, three gated delta-net
           layers to one gated attention layer (16 q / 2 kv heads of 256, NeoX rotary on 64 dims
           at theta 1e7), 256 experts of 512 at top-8 and a gated shared expert of 512, (1 + w)
-          norms but the delta net's output norm. Only the routed experts are fp8 (E4M3 at an f32
-          scale a 128 x 128 block, `quant_method: bsgemm-moe`); the rest is bf16. A prompt row is
-          a token; a frame's row is bf16(bf16(E_lm[248099 + c0] + E_cb[4096 + c1]) / sqrt 2):
+          norms but the delta net's output norm. The source's routed experts use E4M3 with one f32
+          scale per 128 x 128 block (`quant_method: bsgemm-moe`). The recipe stores them as rotated
+          int8 with one bf16 scale per 128 columns in each row. The rest of the backbone is bf16.
+          A prompt row is a token; a frame's row is bf16(bf16(E_lm[248099 + c0] + E_cb[4096 + c1]) / sqrt 2):
           code 0 through its semantic token, code 1 through section 1 of the codebook table
 head      the main token over 4097 candidates only, the end of speech (248046) and the 4096
           semantic tokens in id order: the lm_head's rows for them, replicated (the full head is
@@ -2895,8 +2896,8 @@ The passes, which shift the tower by a row against the reference's loop:
 
 Traps (each still speaks, wrongly):
 
-- **The experts' scale planes are f32**, not the bf16 of Qwen3.6-35B-A3B-FP8: the expert format is
-  read per layer (`MoeFP8::probe`), and a block-fp8 expert is refused at load.
+- **The checkpoint metadata describes the source experts.** `MoeFP8::probe` reads the stored
+  encoding from each layer's weights. The loader rejects experts still stored in block FP8.
 - **The tower's wqkv is blocked, `[Q | G | K | V]`**, not the backbone's per-head `[q_h | gate_h]`
   pairs; its rotary is GPT-J's adjacent pairs, not the backbone's halves; its q/k norms run with
   `(1 + w)` although its config says `attention_qk_norm: false` (the exporter never wrote it).

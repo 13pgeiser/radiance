@@ -554,9 +554,8 @@ struct GateQuantFP8 {
     int64_t n = 0;
     /* `silu_mul` into the bf16 plane alone, for a model whose linears are bf16 (Geom::w_bf16). */
     bool   bf16 = false;
-    /* The rotated form's chain, where no loaded library declares `gated_had_quant_fp8` or it does
-     * not resolve: `silu_mul` into the bf16 plane (`op`), then `had_quant_act_fp8` over it into the
-     * codes (`op_q`). */
+    /* If the fused rotated SiLU op is unavailable, `op` writes the bf16 product with `silu_mul`.
+     * `op_q` then rotates and quantises it with `had_quant_act_fp8` or `had_quant_act_i8g`. */
     rad_op op_q = 0;
     /* act "relu2" (Nemotron-H's ungated experts): `gate_up` is one part, n wide, and `op` is
      * act_mul's relu over it twice, relu(x)^2 into the bf16 plane, which `op_q` quantises (rotated
@@ -681,27 +680,26 @@ inline int GateQuantFP8::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, 
     if (!gate_up || !a.x || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
     /* Rotated codes feed a four-bit expert, which reads E4M3 only. */
     if (rot && a.q8_fed) return RAD_E_INVAL;
-    /* Rotated int8 codes (ActFP8::q8_rot) feed a down projection stored at i8a8h:
-     * gated_had_quant_i8g, which the model checked is declared before feeding. */
+    /* Rotated int8 codes (ActFP8::q8_rot) feed a down projection stored at i8a8h. */
     const bool hi8 = a.q8_fed && a.q8_rot;
     const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
     const char* gq = hi8 ? "gated_had_quant_i8g" : rot ? "gated_had_quant_fp8" : "gated_quant_fp8";
-    if (!rot || rad_op_declared(b, "gated_had_quant_fp8"))
+    if ((!rot && !hi8) || rad_op_declared(b, gq))
         op = RAD_OP(b, gq,
                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype),
                                RAD_STR("act", act_name)),
                     RAD_NOWEIGHTS);
     /* The rotated op's chain, which writes the bf16 plane whether or not a consumer asked. */
-    if (!op && rot && std::strcmp(act_name, "silu") == 0) {
+    if (!op && (rot || hi8) && std::strcmp(act_name, "silu") == 0) {
         want_x = true;
         op = rw(b, RAD_OP(b, "silu_mul",
                    RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("dtype", g.dtype)),
                    RAD_NOWEIGHTS),
                { gate_up }, { a.x });
-        op_q = rw(b, RAD_OP(b, "had_quant_act_fp8",
+        op_q = rw(b, RAD_OP(b, hi8 ? "had_quant_act_i8g" : "had_quant_act_fp8",
                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype)),
+                                RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
                      RAD_NOWEIGHTS),
                  { a.x }, { a.cq(), a.cs() });
         return op && op_q ? RAD_OK : RAD_E_INVAL;

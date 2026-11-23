@@ -3951,13 +3951,12 @@ non-commercial use only, and BreezeBlue counts hosting it as an API as commercia
 
 #### Speech: drama-3
 
-drama-3's published container is listed under README.md's "Not served by this version"; what
-follows is the route a drama-3 container answers.
+Convert the released checkpoint and its codec using the [rotated int8 recipe](../data/recipes/drama3-i8.recipe).
 
 ```yaml
 models:
   drama3:
-    model: drama3.rad
+    model: drama3-i8.rad
     tp: 2                     # two cards
 ```
 
