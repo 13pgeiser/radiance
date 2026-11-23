@@ -462,9 +462,8 @@ bool perm_agrees(const std::string& dir, int r16, int64_t rows, std::string* why
     std::vector<int64_t> p;
     std::string e2;
     if (!read_npy_i64(hp->str, &p, &e2)) {
-        std::fprintf(stderr, "exl3i: %s (the stamp's head_perm) unreadable here (%s): rows=r16 "
-                             "taken from the recipe\n", hp->str.c_str(), e2.c_str());
-        return true;
+        *why = hp->str + " (the stamp's head_perm) unreadable here (" + e2 + "): rows=r16 cannot be verified";
+        return false;
     }
     if ((int64_t)p.size() != rows) {
         *why = hp->str + " has " + std::to_string(p.size()) + " rows; the weight " +

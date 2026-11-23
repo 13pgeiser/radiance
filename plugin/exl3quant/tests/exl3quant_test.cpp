@@ -735,6 +735,9 @@ void test_exl3i_r16() {
     check(ok, "exl3i r16: decode hook row exl3i_r16_row(s) = stored row s, every s");
     check(QI->decode(&e, &w, cp.data(), 100, 40, part.data()) == RAD_OK &&
           !std::memcmp(part.data(), &logical[(size_t)100 * K], part.size() * 4), "exl3i r16: a row range of the decode hook");
+    /* the stamp's head_perm unwritten: refused, not trusted (the old path warned and read the r16 claim as agreed) */
+    std::remove((DIRR + "/R16.npy").c_str());
+    check(enc_i("output.weight", N, K, o, &e) == RAD_E_DTYPE, "exl3i r16: an unreadable head_perm is refused, not trusted");
     for (const std::string* d : {&DIRR, &DIRR_BAD}) std::remove((*d + "/R16.npy").c_str());
 }
 
