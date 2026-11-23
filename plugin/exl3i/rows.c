@@ -95,8 +95,8 @@ static const RadConstraint c_rr[] = {
 };
 #define N_RR (int)(sizeof c_rr / sizeof c_rr[0])
 
-/* embed_tq / embed_exl3i (embed_tq.h, embed_exl3i.h): the token-embedding gathers, one row a token; the same constraints
- * as the dense op's rows. */
+/* embed_tq / embed_exl3i (embed_tq.h, embed_exl3i.h): the token-embedding gathers, one row a token;
+ * embed_tq n_embd % 128 only, embed_exl3i n_embd % 128, n_vocab % 128 and codebook mad. */
 static const RadConstraint c_embed_tq[] = {
     RAD_CDIV("n_embd", 128),
 };
