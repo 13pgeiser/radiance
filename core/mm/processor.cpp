@@ -2450,8 +2450,10 @@ int inkling2_size(int64_t h, int64_t w, int32_t factor, int64_t max_tokens, int6
 }
 
 /* Inkling 2's patch rows: one zero row (the class token's), then the patches in merge-block order,
- * each (y, x, channel), the canvas padded bottom and right with the raw value -1. Every value goes
- * through vLLM's gather_patches arithmetic, which a byte table and the padding's own value hold. */
+ * each (y, x, channel), the canvas padded bottom and right with the raw value -1. Every value is
+ * transformers' Inkling2ImageProcessor's: its fused rescale and normalisation, (u - 255 mean) /
+ * (255 std) in f32 with the configuration's mean and deviation, rounded to bf16, which a byte
+ * table and the padding's own value hold. */
 int Processor::image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
     const VisionConfig& c = cfg_;
     const int32_t F = c.factor(), P = c.patch, M = c.merge;
@@ -2482,13 +2484,11 @@ int Processor::image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::s
         if (why) *why = "the image is more patches than one encoder pass holds";
         return RAD_E_INVAL;
     }
-    /* vLLM's constants: CLIP's mean, the processor's CLIP deviation, CLIP's own deviation. */
-    static const float kMean[3] = { 0.48145466f, 0.4578275f, 0.40821073f };
-    static const float kPStd[3] = { 0.26862954f, 0.2613026f, 0.2757771f };
-    static const float kStd[3]  = { 0.26862954f, 0.26130258f, 0.27577711f };
+    /* The reference folds the 1/255 rescale into the normalisation's constants: one subtraction
+     * and one division a value, in f32. vLLM's gather_patches reaches the same number through a
+     * CLIP normalisation in bf16 and back, and lands one bf16 step away on about a value in four. */
     auto value = [&](float u, int ch) {
-        const float v = rad_bf16_to_f32(rad_f32_to_bf16((u / 255.0f - kMean[ch]) / kPStd[ch]));
-        return rad_f32_to_bf16(2.0f * (v * kStd[ch] + kMean[ch]) - 1.0f);
+        return rad_f32_to_bf16((u - c.mean[ch] * 255.0f) / (c.stdv[ch] * 255.0f));
     };
     uint16_t lut[3][256], pad[3];
     for (int ch = 0; ch < 3; ++ch) {
@@ -2801,7 +2801,15 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
         }
     }
     Frame f;
-    RAD_TRY(decode_image(bytes, n, cfg_.max_source_pixels, &f, why));
+    if (cfg_.family == Family::Inkling2) {
+        /* The reference keeps a picture's alpha and composites it onto its checkerboard; an
+         * opaque picture comes out as its RGB. */
+        FrameRGBA fa;
+        RAD_TRY(decode_image_rgba(bytes, n, cfg_.max_source_pixels, &fa, why));
+        composite_checkerboard(fa, &f);
+    } else {
+        RAD_TRY(decode_image(bytes, n, cfg_.max_source_pixels, &f, why));
+    }
     if (max_pixels > 0 && (int64_t)f.w * f.h > max_pixels) {
         Frame capped;
         cap_area(f, max_pixels, &capped);

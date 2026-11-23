@@ -105,13 +105,14 @@ enum class Kind { Image, Video, Audio };
  *           and <|video|>*N rows, the groups separated by <|vid_frame_separator|> and closed by
  *           <vid_end>, T the group's first frame time (the reference stamps a group once, after
  *           repeating the last frame to a whole group). */
-/*   Inkling2  Thinking Machines' Inkling 2: no resize -- the picture is padded bottom and right to
- *           whole patch * merge (40 px) cells with the raw value -1, anchored top left (vLLM's
- *           inkling2 processing.py; a picture past the token cap is first shrunk to it, as
- *           llama.cpp's mtmd does, aspect kept). Values are vLLM's gather_patches arithmetic,
- *           2 (bf16((u / 255 - m) / s) s' + m) - 1 with CLIP's mean m, the processor's CLIP
- *           deviation s and CLIP's own s', in f32, rounded to bf16 (about 2 u / 255 - 1, the
- *           config's mean and deviation of 0.5). Patches (y, x, channel) in merge-block order
+/*   Inkling2  Thinking Machines' Inkling 2 (transformers' Inkling2ImageProcessor): no resize --
+ *           the picture, its alpha composited onto an 8-pixel checkerboard of 204 and 153
+ *           (composite_checkerboard), is padded bottom and right to whole patch * merge (40 px)
+ *           cells with the raw value -1, anchored top left (a picture past the token cap is first
+ *           shrunk to it, as llama.cpp's mtmd does, aspect kept; the reference has no cap).
+ *           Values are the reference's fused rescale and normalisation, (u - 255 mean) /
+ *           (255 std) in f32 with the config's mean and deviation (0.5), rounded to bf16: its
+ *           pixel_values bit for bit. Patches (y, x, channel) in merge-block order
  *           behind one zero row a picture, coordinate (-1, -1), that the tower fills with its class
  *           token. A picture is spelled <|content_image|> then one <|unused_200054|> a cell
  *           (the processor's image_token), no end marker: the chat layer gives the picture a
