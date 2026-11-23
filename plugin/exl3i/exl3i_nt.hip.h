@@ -29,7 +29,7 @@
 // ============================================================================= the dense linear (exl3i_gemm_nt)
 //
 // One weight [N, K], no routing: token-ordered rows in the GSCR form (each workgroup rotates its rows into the
-// rotated-rows region, the K loop reads buffer loads from it), K 1..8, mad, any M (one 16-row tile a workgroup at
+// rotated-rows region, the K loop reads buffer loads from it), K <= 8, mad, any M (one 16-row tile a workgroup at
 // M <= 16, EXL3R4D_NT_MT tiles past it -- below), split-K 1 only (the fit logic that would pick a split is not in this form).
 //
 // THE SEAM: when the weight has plane 3 (suh.1 -- the operand's RadTensor.data is null when it does not),
