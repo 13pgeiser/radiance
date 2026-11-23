@@ -616,7 +616,8 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
     for (int i = 0; i < n_part; ++i) {
         const std::string base = part_base(prefix, nm, i);
         exl3::Tensor t;
-        if (trellis_m(s, base, k, n, &t, &why) != m) { say(w->name, why); return RAD_E_FORMAT; }
+        const int tm = trellis_m(s, base, k, n, &t, &why);   /* a failed lookup keeps its own class, so the caller sees it */
+        if (tm != m) { say(w->name, why); return tm < 0 ? tm : RAD_E_FORMAT; }
         exl3::Tensor b;
         const int bf = s->find(base + ".bias", &b, &why);
         if (bf != 0) {
@@ -624,11 +625,10 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
             return RAD_E_UNSUPPORTED;
         }
         void* suh = planes[i == 0 ? EXL3I_PLANE_SUH : EXL3I_PLANE_SUH1];
-        if (fetch(s, base + ".suh", "F16", {k}, suh, &why) != RAD_OK ||
-            fetch(s, base + ".svh", "F16", {n}, svh + i * n, &why) != RAD_OK) {
-            say(w->name, why);
-            return RAD_E_SHAPE;
-        }
+        const int fs = fetch(s, base + ".suh", "F16", {k}, suh, &why);
+        if (fs != RAD_OK) { say(w->name, why); return fs; }
+        const int gs = fetch(s, base + ".svh", "F16", {n}, svh + i * n, &why);
+        if (gs != RAD_OK) { say(w->name, why); return gs; }
         /* exllamav3's [k/16][n/16][m] int16 = tile (tk, tn) at (tk nt + tn) m / 2 words ->
          * table row tn, k order */
         std::vector<uint32_t> tr((size_t)(t.bytes() / 4));

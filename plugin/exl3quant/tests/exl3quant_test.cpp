@@ -255,6 +255,11 @@ void test_exl3i() {
         check(enc_i("blk.0.ffn_down.weight", 128, 256, o, &e) == RAD_OK, "exl3i: down encodes (2)");
         std::vector<std::vector<char>> pl;
         check(quant_i(e, "blk.0.ffn_down.weight", 128, 256, o, &pl) == RAD_OK, "exl3i: down imports");
+        /* a weight the source does not hold: the trellis lookup's own class passes through (E_NOTFOUND, not the
+         * old catch-all E_FORMAT) */
+        std::vector<std::vector<char>> pl_missing;
+        check(quant_i(e, "blk.7.ffn_down.weight", 128, 256, o, &pl_missing) == RAD_E_NOTFOUND,
+              "exl3i: a weight without a trellis in the source answers E_NOTFOUND, not E_FORMAT");
         bool zero = true;
         for (char b : pl[EXL3I_PLANE_CODES]) zero = zero && !b;
         check(zero, "exl3i: the codes plane is zero");
