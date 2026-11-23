@@ -88,7 +88,14 @@ int Engine::run_encodes() {
         ++n_items;
         n_patches += ip->patch_at(ip->n_seg);
         const RadEncoderDecl& e = ip->kind == mm::Kind::Audio ? prog.audio_encoder : prog.encoder;
-        ip->embd.assign((size_t)(ip->n_rows() * e.n_embd), 0);
+        if (ip->n_rows() < 0 || e.n_embd <= 0 || e.n_aux < 0 ||
+            e.n_aux > RAD_ENCODER_MAX_AUX ||
+            ip->n_rows() > INT64_MAX / e.n_embd / (int64_t)sizeof(uint16_t) / (1 + e.n_aux))
+            return RAD_E_INVAL;
+        const size_t elements = (size_t)(ip->n_rows() * e.n_embd);
+        ip->embd.assign(elements, 0);
+        ip->aux_embd.resize((size_t)e.n_aux);
+        for (auto& plane : ip->aux_embd) plane.assign(elements, 0);
         if (dump_dir && *dump_dir) dump(*ip, ".pix.bf16", ip->pixels.data(), ip->pixels.size());
     }
 
@@ -174,6 +181,22 @@ int Engine::run_encodes() {
                 RAD_ERR("encoder pass failed: %s -- the engine cannot continue", rad_strerror(st));
                 return st;
             }
+            const char* aux[RAD_ENCODER_MAX_AUX]{};
+            for (int tap = 0; tap < enc.n_aux; ++tap) {
+                aux[tap] = static_cast<const char*>(r0.ctx.buf_ptr(enc.aux_out[tap]));
+                if (!aux[tap]) return RAD_E_STATE;
+            }
+            auto finish_copies = [&](int first_error) {
+                /* Never release a request's destinations while an earlier copy
+                 * from this pass can still write them, even after a later error. */
+                int fence_error = RAD_OK;
+                for (auto& rk : ranks_) {
+                    const int status = rad_stream_sync(rk->ctx.stream());
+                    if (status < 0 && fence_error == RAD_OK) fence_error = status;
+                }
+                if (fence_error < 0) fatal("encoder readback did not drain; request storage is still owned");
+                return first_error;
+            };
             /* The rows, in pass order: each part's segments are consecutive rows of its item. */
             int64_t row = 0;
             for (const BatchBuilder::EncoderPart& p : parts) {
@@ -181,14 +204,21 @@ int Engine::run_encodes() {
                 const int64_t first = it.row_at(p.seg0);
                 const int64_t rows = it.row_at(p.seg0 + p.n_seg) - first;
                 const int64_t bytes = rows * n_embd * (int64_t)sizeof(uint16_t);
-                RAD_TRY(rad_memcpy_async(it.embd.data() + first * n_embd,
+                const int copy_status = rad_memcpy_async(it.embd.data() + first * n_embd,
                                          static_cast<const char*>(out) +
                                              row * n_embd * (int64_t)sizeof(uint16_t),
-                                         bytes, r0.ctx.stream()));
+                                         bytes, r0.ctx.stream());
+                if (copy_status < 0) return finish_copies(copy_status);
+                for (int tap = 0; tap < enc.n_aux; ++tap) {
+                    const int aux_status = rad_memcpy_async(it.aux_embd[(size_t)tap].data() + first * n_embd,
+                                             aux[tap] + row * n_embd * (int64_t)sizeof(uint16_t),
+                                             bytes, r0.ctx.stream());
+                    if (aux_status < 0) return finish_copies(aux_status);
+                }
                 row += rows;
             }
             /* Sync every rank's stream: the next pass rewrites every rank's staging and arena. */
-            for (auto& rk : ranks_) RAD_TRY(rad_stream_sync(rk->ctx.stream()));
+            RAD_TRY(finish_copies(RAD_OK));
 
             if (dump_dir && *dump_dir && !dump_bufs.empty()) {
                 for (const DumpBuf& d : dump_bufs) {

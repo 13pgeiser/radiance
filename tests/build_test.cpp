@@ -2551,6 +2551,82 @@ TEST(a_unipc_declaration_rejects_unsupported_schedule_combinations) {
     CHECK_EQ(declare(unsupported), RAD_E_INVAL);
 }
 
+/* Only an encoder's auxiliary outputs are kept alive past their declared uses. The main output
+ * stays reusable scratch (its bytes are read back before any trunk pass), so declaring an
+ * encoder does not grow the memory plan of a model without auxiliary outputs. */
+TEST(encoder_main_output_stays_reusable_scratch_while_auxiliary_outputs_are_kept) {
+    NEED_PLUGIN(reg)
+    for (int with_aux = 0; with_aux < 2; ++with_aux) {
+        auto ctx = make_ctx(); ctx.max_enc_patches = 4;
+        Builder b(reg, make_meta(), ctx);
+        RadBufDecl bd{};
+        bd.dtype = RAD_BF16; bd.rank = 2;
+        bd.shape[0] = 4; bd.shape[1] = 8;
+        bd.kind = RAD_BUF_TRANSIENT; bd.domain = RAD_DOMAIN_DEVICE;
+        const rad_buf out = b.decl_buffer("encoded", &bd);
+        const rad_buf aux = b.decl_buffer("auxiliary", &bd);
+        const rad_buf y = b.decl_buffer("trunk", &bd);
+        const rad_weight w = decl_w(b, "w0");
+        rad_op o[3];
+        for (rad_op& h : o) h = decl_gemm(b, w);
+        CHECK_OK(b.op_writes(o[0], &out, 1));
+        CHECK_OK(b.op_writes(o[0], &aux, 1));
+        CHECK_OK(b.op_reads(o[1], &out, 1));
+        CHECK_OK(b.op_writes(o[2], &y, 1));
+        RadEncoderDecl e{};
+        e.name = "vision"; e.modalities = RAD_MM_IMAGE;
+        e.patch_dim = 12; e.merge = 1; e.max_patches = 4;
+        e.n_embd = 8; e.out = out;
+        if (with_aux) { e.n_aux = 1; e.aux_out[0] = aux; }
+        CHECK_OK(b.declare_encoder(&e));
+        CHECK_OK(b.finish());
+        const BufferInfo* bo = b.program().buffer(out);
+        const BufferInfo* ba = b.program().buffer(aux);
+        const BufferInfo* by = b.program().buffer(y);
+        /* Never extended to the end of the program, with or without auxiliary outputs. */
+        CHECK_EQ(bo->last_use, (int32_t)o[1]);
+        if (with_aux) {
+            CHECK_EQ(ba->last_use, (int32_t)o[2]);
+            CHECK(by->arena_offset >= ba->arena_offset + ba->bytes ||
+                  ba->arena_offset >= by->arena_offset + by->bytes);
+        } else {
+            CHECK_EQ(ba->last_use, (int32_t)o[0]);
+        }
+        /* The trunk buffer takes the main output's bytes. */
+        CHECK(by->arena_offset < bo->arena_offset + bo->bytes &&
+              bo->arena_offset < by->arena_offset + by->bytes);
+    }
+}
+
+/* Auxiliary features are plugin-provided handles, so reject invalid counts and storage
+ * before copying the declaration or planning media buffers. */
+TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
+    for (int variant = 0; variant < 8; ++variant) {
+        Registry registry;
+        auto ctx = make_ctx(); ctx.max_enc_patches = 4;
+        Builder builder(registry, make_meta(), ctx);
+        RadBufDecl output{};
+        output.dtype = RAD_BF16; output.rank = 2;
+        output.shape[0] = 4; output.shape[1] = 8;
+        output.kind = RAD_BUF_TRANSIENT; output.domain = RAD_DOMAIN_DEVICE;
+        const auto base = builder.decl_buffer("encoded", &output);
+        if (variant == 3) output.dtype = RAD_F32;
+        if (variant == 4) output.domain = RAD_DOMAIN_HOST;
+        if (variant == 5) output.shape[0] = 3;
+        const auto aux = builder.decl_buffer("auxiliary", &output);
+        RadEncoderDecl encoder{};
+        encoder.name = "vision"; encoder.modalities = RAD_MM_IMAGE;
+        encoder.patch_dim = 12; encoder.merge = 1; encoder.max_patches = 4;
+        encoder.n_embd = 8; encoder.out = base; encoder.n_aux = 1;
+        encoder.aux_out[0] = aux;
+        if (variant == 1) encoder.n_aux = -1;
+        if (variant == 2) encoder.n_aux = INT64_MAX;
+        if (variant == 6) encoder.aux_out[0] = RAD_NULL_HANDLE;
+        if (variant == 7) encoder.n_embd = INT64_MAX;
+        CHECK_EQ(builder.declare_encoder(&encoder), variant == 0 ? RAD_OK : RAD_E_INVAL);
+    }
+}
+
 RAD_TEST_MAIN()
 
 

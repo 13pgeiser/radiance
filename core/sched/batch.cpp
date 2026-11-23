@@ -379,6 +379,7 @@ int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeo
     if (b.layout(prog, cfg) < 0) return -1;
     b.size_set(b.set_, prog.kv_groups);
     const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
+    if (m.mm < 0) return -1;
     return b.set_.dev_bytes + m.mm + m.pix + m.crd + m.cu;
 }
 
@@ -505,16 +506,29 @@ BatchBuilder::MediaBytes BatchBuilder::media_bytes() {
     /* The larger of the two encoders' passes, field by field, since they run one at a time. */
     enc_patches_ = enc_pix_elems_ = enc_segs_ = 0;
     n_embd_ = 0;
+    mm_aux_count_ = 0;
     for (const RadEncoderDecl* e : { &prog_->encoder, &prog_->audio_encoder }) {
         if (e->modalities == 0) continue;
         n_embd_ = std::max<int64_t>(n_embd_, e->n_embd);
+        if (e->n_aux < 0 || e->n_aux > RAD_ENCODER_MAX_AUX) {
+            MediaBytes invalid;
+            invalid.mm = -1;
+            return invalid;
+        }
+        mm_aux_count_ = std::max(mm_aux_count_, static_cast<int32_t>(e->n_aux));
         enc_patches_ = std::max<int64_t>(enc_patches_, e->max_patches);
         enc_pix_elems_ = std::max<int64_t>(enc_pix_elems_, e->max_patches * e->patch_dim);
         /* Most segments one pass can hold; a segment is at least one output row. */
         enc_segs_ = std::max<int64_t>(enc_segs_, e->max_patches / (e->merge > 0 ? e->merge : 1) + 1);
     }
     MediaBytes m;
-    m.mm  = max_tok_ * n_embd_ * (int64_t)sizeof(uint16_t);
+    const int64_t planes = 1 + mm_aux_count_;
+    if (n_embd_ <= 0 || mm_aux_count_ < 0 || mm_aux_count_ > RAD_ENCODER_MAX_AUX ||
+        max_tok_ > INT64_MAX / n_embd_ / (int64_t)sizeof(uint16_t) / planes) {
+        m.mm = -1;
+        return m;
+    }
+    m.mm = max_tok_ * n_embd_ * (int64_t)sizeof(uint16_t) * planes;
     m.pix = enc_pix_elems_ * (int64_t)sizeof(uint16_t);
     m.crd = 4 * enc_patches_ * (int64_t)sizeof(int32_t);
     m.cu  = (enc_segs_ + 1) * (int64_t)sizeof(int32_t);
@@ -523,6 +537,7 @@ BatchBuilder::MediaBytes BatchBuilder::media_bytes() {
 
 int BatchBuilder::alloc_media() {
     const MediaBytes m = media_bytes();
+    if (m.mm < 0) return RAD_E_INVAL;
     const int64_t mm_bytes = m.mm, pix_bytes = m.pix, crd_bytes = m.crd, cu_bytes = m.cu;
     mm_dev_.assign(ranks_.size(), nullptr);
     enc_pix_dev_.assign(ranks_.size(), nullptr);
@@ -550,7 +565,13 @@ int BatchBuilder::alloc_media() {
                 humanb(mm_bytes + pix_bytes + crd_bytes + cu_bytes).c_str());
         return RAD_E_NOMEM;
     }
-    if (rad_event_create_as(&mm_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT) < 0) return RAD_E_DEVICE;
+    mm_ev_.assign(mm_aux_count_ ? ranks_.size() : 1, nullptr);
+    for (size_t r = 0; r < mm_ev_.size(); ++r) {
+        RAD_TRY(rad_dev_set(ranks_[r].device));
+        if (rad_event_create_as(&mm_ev_[r], RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT) < 0)
+            return RAD_E_DEVICE;
+    }
+    RAD_TRY(rad_dev_set(ranks_[0].device));
     RAD_INFO("media staging: %s a rank for a step's encoder rows and %s for an encoder pass of "
              "up to %lld patches", humanb(mm_bytes).c_str(),
              humanb(pix_bytes + crd_bytes + cu_bytes).c_str(), (long long)enc_patches_);
@@ -558,6 +579,16 @@ int BatchBuilder::alloc_media() {
 }
 
 void BatchBuilder::free_media() {
+    /* A failed upload may have submitted a prefix on several ranks. Teardown
+     * must fence those readers too before releasing pinned or device storage. */
+    if (mm_ev_live_) {
+        int status = RAD_OK;
+        for (const auto& rank : ranks_) {
+            const int st = rad_stream_sync(rank.stream);
+            if (st < 0 && status == RAD_OK) status = st;
+        }
+        if (status < 0) fatal("media upload did not drain; refusing to recycle staging");
+    }
     for (size_t r = 0; r < mm_dev_.size(); ++r) {
         if (r < ranks_.size()) rad_dev_set(ranks_[r].device);
         if (mm_dev_[r])        rad_dev_free(mm_dev_[r], RAD_MEM_DEVICE);
@@ -572,7 +603,8 @@ void BatchBuilder::free_media() {
     if (enc_coord_host_) rad_dev_free(enc_coord_host_, RAD_MEM_HOST_PINNED);
     if (enc_cu_host_)    rad_dev_free(enc_cu_host_, RAD_MEM_HOST_PINNED);
     mm_host_ = nullptr; enc_pix_host_ = nullptr; enc_coord_host_ = nullptr; enc_cu_host_ = nullptr;
-    if (mm_ev_) { rad_event_destroy(mm_ev_); mm_ev_ = nullptr; }
+    for (RadEvent event : mm_ev_) if (event) rad_event_destroy(event);
+    mm_ev_.clear();
     mm_ev_live_ = false;
 }
 
@@ -589,8 +621,11 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         if (ti >= prompt) break;                 /* media is only ever in the prompt */
         const mm::RopeLayout::Run* run = pm.rope.run_at(ti);
         if (!run) { ++j; continue; }
+        if (run->item < 0 || (size_t)run->item >= pm.items.size() ||
+            !pm.items[(size_t)run->item].item) return RAD_E_STATE;
         const mm::Item& it = *pm.items[(size_t)run->item].item;
-        if (!it.encoded || (int64_t)it.embd.size() < it.n_rows() * n_embd_) {
+        if (!it.encoded || n_embd_ <= 0 || it.n_rows() < 0 ||
+            (uint64_t)it.n_rows() > it.embd.size() / (uint64_t)n_embd_) {
             RAD_ERR("step batch: request %llu reaches a media item that has not been encoded",
                     (unsigned long long)e.seq);
             return RAD_E_STATE;
@@ -599,8 +634,23 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         int64_t take = std::min<int64_t>((int64_t)run->tok + run->n - ti, e.n_tokens - j);
         take = std::min<int64_t>(take, prompt - ti);
         const int64_t row = (int64_t)run->row0 + (ti - run->tok);
+        if (row < 0 || take <= 0 || row > it.n_rows() || take > it.n_rows() - row ||
+            n_rows < 0 || added > max_tok_ - n_rows || take > max_tok_ - n_rows - added)
+            return RAD_E_STATE;
         std::memcpy(mm_host_ + (n_rows + added) * n_embd_, it.embd.data() + row * n_embd_,
                     (size_t)(take * n_embd_) * sizeof(uint16_t));
+        const auto& encoder = it.kind == mm::Kind::Audio ? prog_->audio_encoder : prog_->encoder;
+        if ((int)it.aux_embd.size() != encoder.n_aux) return RAD_E_STATE;
+        for (int tap = 0; tap < mm_aux_count_; ++tap) {
+            auto* target = mm_host_ + ((int64_t)(tap + 1) * max_tok_ + n_rows + added) * n_embd_;
+            if (tap < encoder.n_aux) {
+                const auto& plane = it.aux_embd[(size_t)tap];
+                if (row < 0 || take < 0 || row + take > it.n_rows() ||
+                    plane.size() != it.embd.size()) return RAD_E_STATE;
+                std::memcpy(target, plane.data() + row * n_embd_,
+                            (size_t)(take * n_embd_) * sizeof(uint16_t));
+            } else std::memset(target, 0, (size_t)(take * n_embd_) * sizeof(uint16_t));
+        }
         for (int64_t q = 0; q < take; ++q) rows[n_rows + added + q] = (int32_t)(k + j + q);
         added += take;
         j += (int32_t)take;
@@ -1065,7 +1115,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             if (e.req && e.req->media && !e.req->media->items.empty()) {
                 /* Wait until the last upload from the staging has run. */
                 if (mm_ev_live_) {
-                    if (rad_event_sync(mm_ev_) < 0) return nullptr;
+                    for (RadEvent event : mm_ev_) if (rad_event_sync(event) < 0) return nullptr;
                     mm_ev_live_ = false;
                 }
                 const int64_t got = stage_mm_rows(e, k, shift, n_mm, s.h_mmrow);
@@ -1287,17 +1337,38 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * Behind the slab on every rank's stream. Rank 0 gets the staged rows, the others zeros, so the
      * vocabulary reduction counts each row once. */
     if (n_mm > 0) {
+        /* Publish ownership before the first asynchronous submission. If any
+         * submission or event record fails, drain every rank before returning;
+         * an unproven completion cannot authorize staging reuse. */
+        mm_ev_live_ = true;
+        auto fail_upload = [&]() -> const RadBatch* {
+            int status = RAD_OK;
+            for (const auto& rank : ranks_) {
+                const int st = rad_stream_sync(rank.stream);
+                if (st < 0 && status == RAD_OK) status = st;
+            }
+            if (status < 0) fatal("media upload failed without proven completion");
+            mm_ev_live_ = false;
+            return nullptr;
+        };
         const int64_t bytes = n_mm * n_embd_ * (int64_t)sizeof(uint16_t);
+        const int64_t plane_bytes = max_tok_ * n_embd_ * (int64_t)sizeof(uint16_t);
         for (size_t r = 0; r < ranks_.size(); ++r) {
             const int st = r == 0 ? rad_memcpy_async(mm_dev_[r], mm_host_, bytes, ranks_[r].stream)
                                   : rad_memset_async(mm_dev_[r], 0, bytes, ranks_[r].stream);
             if (st < 0) {
                 RAD_ERR("step batch: rank %zu's encoder rows -> %s", r, rad_strerror(st));
-                return nullptr;
+                return fail_upload();
             }
+            for (int tap = 0; tap < mm_aux_count_; ++tap) {
+                const int64_t offset = (int64_t)(tap + 1) * plane_bytes;
+                if (rad_memcpy_async(static_cast<char*>(mm_dev_[r]) + offset,
+                                     reinterpret_cast<char*>(mm_host_) + offset,
+                                     bytes, ranks_[r].stream) < 0) return fail_upload();
+            }
+            if (r < mm_ev_.size() && rad_event_record(mm_ev_[r], ranks_[r].stream) < 0)
+                return fail_upload();
         }
-        if (rad_event_record(mm_ev_, ranks_[0].stream) < 0) return nullptr;
-        mm_ev_live_ = true;
     }
 
     /* A scored step (RadBatch::score_only): every sampled row is a scored request's first row, on
@@ -1365,6 +1436,11 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.bidi_n    = n_bidi ? s.h_bidi + 2 * max_tok_ : nullptr;
         B.bidi_seq  = n_bidi ? s.h_bidi + 3 * max_tok_ : nullptr;
         B.mm_embd = n_mm ? mm_dev_[r] : nullptr;
+        B.n_mm_aux = mm_aux_count_;
+        for (int tap = 0; tap < RAD_ENCODER_MAX_AUX; ++tap)
+            B.mm_aux[tap] = n_mm && tap < mm_aux_count_
+                ? static_cast<char*>(mm_dev_[r]) + (int64_t)(tap + 1) * max_tok_ * n_embd_ * sizeof(uint16_t)
+                : nullptr;
         /* Null on a step with no adapter row: the core then issues no adapter op, and the step
          * runs the same pass as an engine serving no adapters. */
         B.lora_slot = lora_rows ? on_rank(base, b0, s.d_lora) : nullptr;

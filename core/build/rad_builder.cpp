@@ -1322,6 +1322,11 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
             (long long)want, (long long)d->merge);
         return RAD_E_INVAL;
     }
+    if (d->n_aux < 0 || d->n_aux > RAD_ENCODER_MAX_AUX ||
+        d->max_patches / d->merge > INT64_MAX / d->n_embd) {
+        err(RAD_E_INVAL, "declare_encoder '%s': invalid auxiliary count or output size", nm);
+        return RAD_E_INVAL;
+    }
     if (d->out == RAD_NULL_HANDLE || (size_t)d->out >= prog_.buffers.size()) {
         err(RAD_E_INVAL, "declare_encoder '%s': out %u is not a declared buffer", nm,
             (unsigned)d->out);
@@ -1346,6 +1351,16 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
         err(RAD_E_INVAL, "declare_encoder '%s': bidirectional %d -- 0, or 1 for a picture and video "
                          "encoder", nm, (int)d->bidirectional);
         return RAD_E_INVAL;
+    }
+    for (int i = 0; i < d->n_aux; ++i) {
+        const rad_buf handle = d->aux_out[i];
+        if (!handle || handle >= prog_.buffers.size()) return RAD_E_INVAL;
+        const auto& output = prog_.buffers[handle].decl;
+        if (output.dtype != RAD_BF16 || output.domain != RAD_DOMAIN_DEVICE ||
+            decl_numel(output.rank, output.shape) < d->max_patches / d->merge * d->n_embd) {
+            err(RAD_E_INVAL, "declare_encoder '%s': auxiliary output %d has wrong storage", nm, i);
+            return RAD_E_INVAL;
+        }
     }
     slot = *d;
     slot_name = nm;
@@ -2673,6 +2688,15 @@ void Builder::finish_buffer_liveness() {
          * sharing; the undeclared-use guard in core/runtime/issue.cpp enforces it. The pooled
          * output likewise: the engine reads it after the last op. */
         if ((rad_buf)i == prog_.logits_buf || (rad_buf)i == prog_.pooled_buf) b.last_use = last_op;
+        /* The engine reads an encoder's auxiliary outputs (DeepStack taps, written by early
+         * blocks) after the complete pass, so they cannot share later encoder scratch. The main
+         * output is not extended: its last declared use is the encoder's final op and it is read
+         * back before any trunk pass, so it stays reusable scratch as before. */
+        for (const auto* enc : {&prog_.encoder, &prog_.audio_encoder}) {
+            if (!enc->modalities) continue;
+            for (int tap = 0; tap < enc->n_aux; ++tap)
+                if ((rad_buf)i == enc->aux_out[tap]) b.last_use = last_op;
+        }
     }
 
     /* Region 1 holds what an op the second lane may issue asks for (Program::scratch_bytes_lane1):

@@ -20,6 +20,7 @@ To support the development of radiance: [Patreon](https://patreon.com/StillDeadC
 
 | model | container | get it | fleet file |
 |---|---|---|---|
+| Qwen3-VL 32B W4A8: writing and visual QA | `qwen3-vl-32b-instruct-abliterated-w4a8.rad` | [Convert](docs/QWEN3-VL.md) | [Fleet entry](docs/QWEN3-VL.md) |
 | Qwen3.8-Flash-Next: IQR-V4 experts, int8 trunk, MTP, vision | `qwen3.8-next-flash-iqr-v4.rad` (113 GiB) | [download](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | `tp1.yaml`, `tp2.yaml` |
 | GLM-5.3-Flash: IQR-V4 experts, IQ8R trunk, int8 latent cache, four cards with the experts tiered to host memory | `glm53-flash-iqr-v4.rad` (159 GiB) | [download](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) | `tp4.yaml` |
 | Qwen3.8-Flash-Next abliterated (refusals removed): IQR-V4 trunk (GPTQ), codebook experts (round to nearest), MTP, vision | `qwen3.8-flash-next-uncensored-iqr-v4.rad` (113 GiB) | [download](https://huggingface.co/davetha/qwen3.8-flash-next-uncensored-iqr-v4) | — |

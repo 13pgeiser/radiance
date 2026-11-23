@@ -376,6 +376,12 @@ typedef struct RadBatch {
      * ckpt_cut is 0. */
     int32_t        ckpt_cut;
     const int32_t* ckpt_cu;
+    /* ---- appended auxiliary encoder features (release assigns the ABI version)
+     * Same rows/order/width as mm_embd, but real data on EVERY rank: a decoder
+     * adds these after a completed residual reduction, not before embedding AR.
+     * Count is zero without such an encoder; pointers are null without media rows. */
+    int32_t n_mm_aux;
+    const void* mm_aux[RAD_ENCODER_MAX_AUX];
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

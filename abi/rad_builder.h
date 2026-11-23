@@ -915,6 +915,11 @@ typedef struct RadEncoderDecl {
      * causally. The core then ends no prefill chunk inside such a run and states each trunk pass's
      * runs (RadBatch::n_bidi). 0 for an audio encoder. */
     int32_t     bidirectional;
+    /* ---- appended auxiliary encoder features (release assigns the ABI version)
+     * n_aux extra [max_patches / merge, n_embd] device BF16 outputs. Their rows
+     * follow out exactly. The core retains them before the next encoder pass. */
+    int64_t n_aux;
+    rad_buf aux_out[RAD_ENCODER_MAX_AUX];
 } RadEncoderDecl;
 
 int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d);

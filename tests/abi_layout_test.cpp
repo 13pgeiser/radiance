@@ -232,7 +232,11 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(sizeof(RadArchProbe), (size_t)128);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
-    CHECK_EQ(sizeof(RadBatch), (size_t)496);
+    CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)496);
+    CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)504);
+    CHECK_EQ(sizeof(RadBatch), (size_t)536);
+    CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
+    CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }
 
 RAD_TEST_MAIN()

@@ -8271,6 +8271,75 @@ TEST(media_rows_are_staged_by_chunk_at_the_tokens_that_take_them) {
     }
 }
 
+/* DeepStack features belong to each request's encoded item, not to the last
+ * vision pass. Chunk A, chunk B, then A again; every TP rank receives the taps,
+ * while only rank zero contributes the base rows before vocabulary reduction. */
+TEST(deepstack_rows_survive_interleaved_items_and_chunk_reuse_on_two_ranks) {
+    Fixture f;
+    f.build(4096, 64, 64);
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE; enc.n_embd = 4; enc.patch_dim = 4;
+    enc.merge = 1; enc.max_patches = 32; enc.n_aux = 3;
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    for (size_t i = 0; i < kvg.g.size(); ++i) {
+        const int64_t width = f.kv.state_index_width((int)i);
+        if (width > 0) kvg.g[i].sidx_width = width;
+    }
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> ranks{{0, nullptr, &f.prog}, {0, nullptr, &f.prog}};
+    CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, ranks));
+    auto req = f.request(64, 4);
+    req->media = std::make_shared<mm::PromptMedia>();
+    for (int n = 0; n < 2; ++n) {
+        auto item = std::make_shared<mm::Item>();
+        item->n_seg = 1; item->seg_rows = 8; item->encoded = true;
+        item->embd.assign(32, (uint16_t)(100 + n));
+        item->aux_embd.resize(3);
+        for (int tap = 0; tap < 3; ++tap)
+            item->aux_embd[tap].assign(32, (uint16_t)(1000 + 100 * n + tap));
+        req->media->items.push_back(mm::Placed{item, 0});
+        mm::RopeLayout::Run run;
+        run.tok = n == 0 ? 4 : 20; run.n = 8; run.w = 8; run.item = n; run.flat = true;
+        req->media->rope.runs.push_back(run);
+    }
+    CHECK_OK(f.kv.add_sequence(1)); CHECK_OK(f.kv.ensure(1, 64));
+    for (int chunk : {0, 1, 0}) {
+        StepPlan plan; plan.reset();
+        StepEntry entry; entry.seq = 1; entry.card = 0; entry.n_tokens = 16;
+        entry.ctx_len = chunk * 16; entry.req = req.get();
+        plan.e.push_back(entry); plan.n_tok = 16;
+        REQUIRE(bb.build(plan, f.kv, chunk) != nullptr);
+        for (int rank = 0; rank < 2; ++rank) {
+            const auto* batch = bb.batch_for(rank);
+            REQUIRE(batch != nullptr); REQUIRE_EQ(batch->n_mm_rows, (int64_t)8);
+            REQUIRE_EQ(batch->n_mm_aux, 3);
+            const auto* base = static_cast<const uint16_t*>(batch->mm_embd);
+            for (int i = 0; i < 32; ++i) CHECK_EQ(base[i], (uint16_t)(rank ? 0 : 100 + chunk));
+            for (int tap = 0; tap < 3; ++tap) {
+                const auto* rows = static_cast<const uint16_t*>(batch->mm_aux[tap]);
+                REQUIRE(rows != nullptr);
+                for (int i = 0; i < 32; ++i) CHECK_EQ(rows[i], (uint16_t)(1000 + 100 * chunk + tap));
+            }
+        }
+    }
+    StepPlan retry; retry.reset();
+    StepEntry entry; entry.seq = 1; entry.card = 0; entry.n_tokens = 16; entry.req = req.get();
+    retry.e.push_back(entry); retry.n_tok = 16;
+    req->media->rope.runs[0].row0 = 9;
+    CHECK(bb.build(retry, f.kv, 3) == nullptr);
+    req->media->rope.runs[0].row0 = 0;
+    const int before_syncs = g_fake_stream_syncs;
+    g_fake_copy_fail_dst = bb.batch_for(0)->mm_aux[1]; /* fail after earlier tap submissions */
+    const auto* failed = bb.build(retry, f.kv, 4);
+    g_fake_copy_fail_dst = nullptr;
+    CHECK(failed == nullptr);
+    CHECK_EQ(g_fake_stream_syncs - before_syncs, 2);
+    REQUIRE(bb.build(retry, f.kv, 5) != nullptr);
+    bb.fini();
+}
+
 /* ================================================================== runs read both ways */
 /* A picture whose placeholders the model reads both ways (RadEncoderDecl::bidirectional) is never
  * cut by a chunk: the chunk ends before it on the quantum (64 here, the linear group's chunk), or,
