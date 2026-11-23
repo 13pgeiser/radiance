@@ -200,4 +200,44 @@ TEST(h3_a_song_guide_keyframe_reads_its_own_soundtrack_slot) {
     CHECK(!ref_pack_of(&g, tab.data(), &p, false));
 }
 
+/* A rotated four-bit DiT needs rotated activation producers on every TP rank;
+ * interpreting its codes in the unrotated W8A8 basis changes the denoiser. */
+TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
+    auto meta = h3_fixture();
+    auto encoding = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_copy_str(encoding.transform, "fwht128");
+    rad_enc_add_plane(&encoding, "zero", RAD_U8, 1, 128);
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank)
+        for (bool supported : {true, false}) {
+            RadBuilder builder;
+            for (const char* projection : {"attn_qkv", "attn_output", "ffn_gate_up", "ffn_down"})
+                builder.encs.push_back({std::string("dit.blk.0.") + projection + ".weight", encoding});
+            h3_encodings(builder);
+            if (!supported) builder.undeclared.insert("rms_mod_had_quant_i8g");
+            auto ctx = build_ctx(rank, world);
+            ctx.max_tok = 1000000;
+            REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx),
+                       supported ? RAD_OK : RAD_E_UNSUPPORTED);
+            if (!supported) continue;
+            const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+            CHECK(model.a_hm.q8_rot);
+            CHECK(model.a_attn.q8_rot);
+            const auto* attention_quant = builder.op_of(model.dit[0].q_attn.op);
+            REQUIRE(attention_quant);
+            CHECK_EQ(attention_quant->op, std::string("had_quant_act_i8g"));
+            // ffn_down is not fed by a producer (silu only): it quantizes its own input, and for a
+            // rotated weight that quantizer must be the rotating one, read by the rotated GEMM.
+            const auto* down_quant = builder.op_of(model.dit[0].down.op_q);
+            REQUIRE(down_quant);
+            CHECK_EQ(down_quant->op, std::string("had_quant_act_i8g"));
+            const auto* down_gemm = builder.op_of(model.dit[0].down.op);
+            REQUIRE(down_gemm);
+            CHECK_EQ(pstr(down_gemm, "dtype"), std::string("w4a8i8_asym"));
+            int producers = 0;
+            for (const auto& op : builder.ops)
+                producers += op.op == "rms_mod_had_quant_i8g";
+            CHECK(producers > 0);
+        }
+}
+
 RAD_TEST_MAIN()
