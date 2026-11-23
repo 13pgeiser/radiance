@@ -560,8 +560,11 @@ template <int CB>
 static int gemmd_cb(const Exl3iA8Args* a, unsigned* ctl, void* stream);
 extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   if (exl3i_pins[EXL3I_PIN_A8_FUSE_OFF] || !a || a->cb != EXL3I_DEV_CB_MAD) return RAD_E_UNSUPPORTED;
+  // aq's row pitch a_ld: the tile reads the rows 16 bytes at a time (exl3i_8a8.hip.h stage8_load), so a pitch
+  // outside 16 is refused here and in exl3i_a8_gemm
   if (a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 || a->c0 + a->nc > a->N ||
-      (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2)
+      (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->y_dt < 0 || a->y_dt > 2 ||
+      a->a_ld % 16)
     return RAD_E_SHAPE;
   if (a->nc / 128 > 4096) return RAD_E_UNSUPPORTED;
   // a long K at four activation tiles or fewer: each block decodes two or more long strips before its K loop and too

@@ -31,7 +31,8 @@ typedef struct Exl3iA8Args {
     int32_t      cb;        /* EXL3I_CB_*: mad (the int8 plane's index and step) */
     /* A8: where the GEMM reads the activation planes -- row pitches (int8 elements of aq, floats of sa) and the second
      * plane's offset (a stacked gate_up's suh.1). 0: the arena's own [mats][M][K] / [mats][M][K / 128] (actq's). AQ
-     * (exl3i_abi.h version 3): the producer's packed rows, aq / sa at this weight's first plane. */
+     * (exl3i_abi.h version 3): the producer's packed rows, aq / sa at this weight's first plane. a_ld set: a multiple
+     * of 16 -- the tile reads the rows 16 bytes at a time (stage8_load); other pitches are refused. */
     int64_t      a_ld, a_ms, sa_ld, sa_ms;
 } Exl3iA8Args;
 

@@ -231,7 +231,8 @@ static int a8_launch(const RadArgs* a, RadStream s) {
         const int64_t rb = exl3i_aq_row_bytes(g.K, (int)np), nkb = g.K / 128;
         if (T < a8_min_rows()) return RAD_E_SHAPE;   /* not reached: exl3i_nt_launch refuses it first */
         if (group != 128 || np < 1 || np > EXL3I_AQ_MAX_PLANES || p0 < 0 || p0 + pl.mats > np) return RAD_E_SHAPE;
-        if (aq->rank != 2 || aq->shape[0] < T || aq->stride[0] < rb || aq->stride[0] % 4 || rad_dtype_bytes(aq->dtype, 1) != 1)
+        /* aq's rows: the tile reads them 16 bytes at a time (exl3i_8a8.hip.h stage8_load), so the row pitch goes in 16s */
+        if (aq->rank != 2 || aq->shape[0] < T || aq->stride[0] < rb || aq->stride[0] % 16 || rad_dtype_bytes(aq->dtype, 1) != 1)
             return RAD_E_SHAPE;
         if (!rad_ptr_aligned(aq->data, 16)) return RAD_E_ALIGN;
         q.aq = (int8_t*)aq->data + p0 * g.K;

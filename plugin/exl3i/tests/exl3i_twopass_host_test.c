@@ -733,6 +733,10 @@ static void test_aq(void) {
         bad += (char*)gemm_log[0].aq != (char*)aq + 1 * K || (char*)gemm_log[0].sa != (char*)aq + np * K + 4 * (1 * (K / 128));
         bad += gemm_log[0].a_ld != rb || gemm_log[0].a_ms != K || gemm_log[0].sa_ld != rb / 4 || gemm_log[0].sa_ms != K / 128;
         ++n;
+        /* the rows at a pitch outside 16 (8 mod 16): the tile's 16-byte loads cannot take them, refused, nothing launched */
+        t7[6].stride[0] = rb + 8; reset_calls();
+        bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[3] != 0; ++n;
+        t7[6].stride[0] = rb;
         /* aq_planes 2 cannot hold planes 1, 2: refused */
         pp[7] = (RadParam)RAD_INT("aq_planes", 2);
         bad += ra->launch(&a, 0) == RAD_OK; ++n;

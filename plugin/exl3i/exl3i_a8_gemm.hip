@@ -17,8 +17,10 @@ void exl3i_a8_gemm_kernel(exl3i_8a8::Tile p) {
 
 extern "C" int exl3i_a8_gemm(const Exl3iA8Args* a, void* stream) {
   using namespace exl3i_8a8;
+  // aq's row pitch a_ld: the tile reads the rows 16 bytes at a time (exl3i_8a8.hip.h stage8_load), so a pitch
+  // outside 16 is refused here and in exl3i_a8_gemmd
   if (!a || a->M < 1 || a->K % 128 || a->N % 128 || a->c0 % 128 || a->nc % 128 || a->nc < 128 ||
-      a->c0 + a->nc > a->N || (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16)
+      a->c0 + a->nc > a->N || (a->mats == 2 && a->N % 256) || (a->y_pitch * (a->y_dt == 1 ? 4 : 2)) % 16 || a->a_ld % 16)
     return RAD_E_SHAPE;
   if (a->y_dt < 0 || a->y_dt > 2) return RAD_E_DTYPE;
   Tile p;
