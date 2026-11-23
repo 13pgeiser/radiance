@@ -301,6 +301,69 @@ __device__ __forceinline__ void rel_load8(const uint8_t* kv, long long base, lon
     }
 }
 
+/* f16 bits to f32. The conversion is exact, so it is f16_to_f32 on every value but a NaN's payload. */
+__device__ __forceinline__ float rel_f16_bits(uint32_t h) {
+    return (float)__builtin_bit_cast(_Float16, (uint16_t)h);
+}
+
+/* Score this wave's eight keys of a full tile, K already in registers and no key biased. Each lane
+ * forms every key's four-element partial for one head, then one butterfly sums all eight: the
+ * exchanges and adds are r4d_xor_sum<32>'s per key (offsets 16, 8, 4, 2, 1), so each score is
+ * rel_dec_score_loaded's bit for bit. At offsets 16, 8 and 4 a lane keeps the half of the keys its
+ * partner drops, so lane l ends with key l >> 2. One key at a time cost a reduction, a q reload and
+ * a masked store per key and head, and that issue bound the whole card. */
+template <bool I8>
+__device__ __forceinline__ void rel_dec_score8(int lane, int wave, int gqa, float qscale, float vds,
+                                               long long base, long long jw, long long so,
+                                               float s_q[][kHd], float s_sc[][kDecBK],
+                                               long long* s_kb, float* s_vs, const uint2 raw[8],
+                                               const uint32_t sw[8]) {
+    float kf[8][4], ks[8];
+    uint32_t my_sw = sw[0];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        if constexpr (I8) {
+            const uint32_t w = rel_shfl_half(raw[q].x, raw[q].y, lane >> 1, lane & 1);
+            kf[q][0] = (float)(int8_t)(w & 0xffu);
+            kf[q][1] = (float)(int8_t)((w >> 8) & 0xffu);
+            kf[q][2] = (float)(int8_t)((w >> 16) & 0xffu);
+            kf[q][3] = (float)(int8_t)(w >> 24);
+            ks[q] = rel_f16_bits(sw[q] & 0xffffu) * qscale;
+        } else {
+            kf[q][0] = bf((uint16_t)(raw[q].x & 0xffffu));
+            kf[q][1] = bf((uint16_t)(raw[q].x >> 16));
+            kf[q][2] = bf((uint16_t)(raw[q].y & 0xffffu));
+            kf[q][3] = bf((uint16_t)(raw[q].y >> 16));
+            ks[q] = qscale;
+        }
+        my_sw = lane == q ? sw[q] : my_sw;
+    }
+    const bool h16 = lane & 16, h8 = lane & 8, h4 = lane & 4;
+    const int d0 = lane * 4;
+    for (int g = 0; g < gqa; ++g) {
+        const float q0 = s_q[g][d0 + 0], q1 = s_q[g][d0 + 1], q2 = s_q[g][d0 + 2], q3 = s_q[g][d0 + 3];
+        float a[8], b[4], c[2];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const float dot = q0 * kf[q][0] + q1 * kf[q][1] + q2 * kf[q][2] + q3 * kf[q][3];
+            a[q] = dot * ks[q];
+            a[q] += r4d_xor_lane<16>(a[q]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) b[j] = r4d_dpp_xor_add<0x168>(r4d_pick(h16, a[4 + j], a[j]));
+#pragma unroll
+        for (int j = 0; j < 2; ++j) c[j] = r4d_dpp_xor_add<0x164>(r4d_pick(h8, b[2 + j], b[j]));
+        float d = r4d_pick(h4, c[1], c[0]);
+        d = r4d_dpp_xor_add<0x162>(d);
+        d = r4d_dpp_xor_add<0x161>(d);
+        if ((lane & 3) == 0) s_sc[g][wave * 8 + (lane >> 2)] = d;
+    }
+    if (lane < 8) {
+        s_kb[wave * 8 + lane] = base + ((jw + lane) & 15) * so;
+        s_vs[wave * 8 + lane] = I8 ? rel_f16_bits(my_sw >> 16) * vds : vds;
+    }
+}
+
 template <bool I8>
 __device__ __noinline__ void rel_dec_score_loaded(
     int lane, int gqa, int k, long long kb, long long j, long long pos, int d_rel, int extent,
@@ -457,19 +520,26 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
                     }
                 }
             }
+            /* A wave with a key inside the bias extent scores one key at a time. */
+            const bool biased = jw <= pos && jw + 7 > pos - A.extent;
+            if (!biased) {
+                rel_dec_score8<I8>(lane, wave, gqa, qscale, vds, base, jw, A.so, s_q, s_sc, s_kb,
+                                   s_vs, raw, sw);
+            } else {
 #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                uint32_t w0, w1;
-                if constexpr (I8) {
-                    w0 = rel_shfl_half(raw[q].x, raw[q].y, lane >> 1, lane & 1);
-                    w1 = 0;
-                } else {
-                    w0 = raw[q].x;
-                    w1 = raw[q].y;
+                for (int q = 0; q < 8; ++q) {
+                    uint32_t w0, w1;
+                    if constexpr (I8) {
+                        w0 = rel_shfl_half(raw[q].x, raw[q].y, lane >> 1, lane & 1);
+                        w1 = 0;
+                    } else {
+                        w0 = raw[q].x;
+                        w1 = raw[q].y;
+                    }
+                    rel_dec_score_loaded<I8>(lane, gqa, wave * 8 + q, kb8[q], jw + q, pos,
+                                             (int)A.d_rel, (int)A.extent, A.rp_c, rp16, qscale,
+                                             vds, s_q, s_r, s_sc, s_kb, s_vs, w0, w1, sw[q], true);
                 }
-                rel_dec_score_loaded<I8>(lane, gqa, wave * 8 + q, kb8[q], jw + q, pos, (int)A.d_rel,
-                                         (int)A.extent, A.rp_c, rp16, qscale, vds, s_q, s_r, s_sc,
-                                         s_kb, s_vs, w0, w1, sw[q], true);
             }
         } else {
             pend_j = -1;
@@ -537,32 +607,33 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
                                    "+v"(vraw[4].x), "+v"(vraw[4].y), "+v"(vraw[5].x), "+v"(vraw[5].y),
                                    "+v"(vraw[6].x), "+v"(vraw[6].y), "+v"(vraw[7].x), "+v"(vraw[7].y) ::);
             }
+            /* The scaled values do not depend on the head: decode them once a tile. */
+            float vf[8][4];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const float vs = s_vs[wave * 8 + q];
+                if constexpr (I8) {
+                    const uint32_t vw = rel_shfl_half(raw[q].x, raw[q].y, 16 + (lane >> 1), lane & 1);
+                    vf[q][0] = (float)(int8_t)(vw & 0xffu) * vs;
+                    vf[q][1] = (float)(int8_t)((vw >> 8) & 0xffu) * vs;
+                    vf[q][2] = (float)(int8_t)((vw >> 16) & 0xffu) * vs;
+                    vf[q][3] = (float)(int8_t)(vw >> 24) * vs;
+                } else {
+                    vf[q][0] = bf((uint16_t)(vraw[q].x & 0xffffu)) * vs;
+                    vf[q][1] = bf((uint16_t)(vraw[q].x >> 16)) * vs;
+                    vf[q][2] = bf((uint16_t)(vraw[q].y & 0xffffu)) * vs;
+                    vf[q][3] = bf((uint16_t)(vraw[q].y >> 16)) * vs;
+                }
+            }
             for (int g = 0; g < gqa; ++g) {
                 float tv0 = 0.f, tv1 = 0.f, tv2 = 0.f, tv3 = 0.f;
 #pragma unroll
                 for (int q = 0; q < 8; ++q) {
-                    const int k = wave * 8 + q;
-                    const float vs = s_vs[k];
-                    const float w = s_sc[g][k];
-                    uint32_t vw0, vw1;
-                    if constexpr (I8) {
-                        vw0 = rel_shfl_half(raw[q].x, raw[q].y, 16 + (lane >> 1), lane & 1);
-                        vw1 = 0;
-                    } else {
-                        vw0 = vraw[q].x;
-                        vw1 = vraw[q].y;
-                    }
-                    if constexpr (I8) {
-                        tv0 = fmaf(w, (float)(int8_t)(vw0 & 0xffu) * vs, tv0);
-                        tv1 = fmaf(w, (float)(int8_t)((vw0 >> 8) & 0xffu) * vs, tv1);
-                        tv2 = fmaf(w, (float)(int8_t)((vw0 >> 16) & 0xffu) * vs, tv2);
-                        tv3 = fmaf(w, (float)(int8_t)(vw0 >> 24) * vs, tv3);
-                    } else {
-                        tv0 = fmaf(w, bf((uint16_t)(vw0 & 0xffffu)) * vs, tv0);
-                        tv1 = fmaf(w, bf((uint16_t)(vw0 >> 16)) * vs, tv1);
-                        tv2 = fmaf(w, bf((uint16_t)(vw1 & 0xffffu)) * vs, tv2);
-                        tv3 = fmaf(w, bf((uint16_t)(vw1 >> 16)) * vs, tv3);
-                    }
+                    const float w = s_sc[g][wave * 8 + q];
+                    tv0 = fmaf(w, vf[q][0], tv0);
+                    tv1 = fmaf(w, vf[q][1], tv1);
+                    tv2 = fmaf(w, vf[q][2], tv2);
+                    tv3 = fmaf(w, vf[q][3], tv3);
                 }
                 s_part[wave][lane * 4 + 0] = tv0;
                 s_part[wave][lane * 4 + 1] = tv1;
