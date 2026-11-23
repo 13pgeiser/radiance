@@ -21,6 +21,16 @@
 // r4d_rmsnorm_had_quant_i8 (which normalises the f32 sum), the sum is rounded to bf16 and stored
 // first, matching `add` writing a bf16 residual that `rmsnorm` reads back; the re-read is L1-hot.
 //
+// The `_r32` forms (rmsnorm_had_quant_i8g_r32, ar_rmsnorm_had_quant_i8g_r32) are the exception, and
+// are not the pair's bytes by design: the residual stream also lives in an f32 copy (`res32`, the
+// kernels' `sh`), the sum accumulates there unrounded, `res` receives its bf16 rounding for every
+// other reader, and the norm is taken of the f32 value. A norm without a residual (a model's first
+// block) seeds the copy from its input.
+//
+// So is gated_had_quant_i8g_f32, the rotated gated product with its int8 codes taken of the f32
+// product instead of its bf16 rounding (`out_bf16` still receives the rounding), and
+// gated_had_quant_i8g_f32in, the same over an f32 gate_up (an f32 GEMM output, gemm_nt_q_f32).
+//
 // The residual may alias `out_bf16`, and every caller here does so: a block reads the previous
 // block's delta from the shared `h` buffer and writes its norm output back into it. Pass one reads
 // every `x` element before the block_sum barrier and pass two writes `y` after it, so they never
@@ -39,6 +49,8 @@
 #include "r4d_common.h"   // r4d_act_threads: the workgroup width, shared with the int8 path
 #include "r4d_fwht.h"     // the in-register rotation the `_had_` forms put before the absmax
 #include "r4d_q8.h"       // the 8-bit codes: E4M3, or int8 for an int8 trunk linear
+
+#include <stdlib.h>       // getenv: RADIANCE_QF32 (qf32_env)
 
 namespace {
 
@@ -83,6 +95,9 @@ __device__ __forceinline__ float block_sum(float v, float* lds) {
 // caller issues the barrier first, as add_rmsnorm does.
 __device__ __forceinline__ float lanes_sumsq(const uint16_t* row, uint32_t n) {
     return r4d_lanes_sumsq(row, n, [](uint16_t h) { return bf2f(h); });
+}
+__device__ __forceinline__ float lanes_sumsq(const float* row, uint32_t n) {   // the `_r32` forms'
+    return r4d_lanes_sumsq(row, n, [](float f) { return f; });
 }
 
 // Quantise one 128-column group from the four bf16-rounded values a lane owns. The clamp in
@@ -159,11 +174,17 @@ __device__ __forceinline__ void quant_group(const float v[4], float* __restrict_
 // together. r4d_quant_act_fp8's kernel has the same mapping, rotation and rounding, so the codes
 // are the norm + had_quant_act_i8g pair's bytes. `y` still receives the unrotated norm output.
 // The launchers require n % 128 == 0, so no rotated group contains padding.
+//
+// `qf32 & 1` (the `_r32` ops' `f32 & 1`, or RADIANCE_QF32=1 on the plain ones, an experiment):
+// the codes are taken of the f32 norm output instead of its bf16 rounding; `y` still receives the
+// bf16. Not the unfused pair's bytes, so off by default.
+//
+// `shr` (the `_r32` forms): the row is read from the residual stream's f32 copy instead of `nr`.
 template <bool WF32, uint32_t THR, bool HI8 = false, bool AG32 = false, int LO = 0>
 __device__ __forceinline__ void norm_quant_row(
     const uint16_t* __restrict__ nr, const void* __restrict__ w, uint16_t* __restrict__ yr,
     uint8_t* __restrict__ qr, float* __restrict__ s, size_t s_row, uint32_t n, uint32_t nkb,
-    float rs, float wadd) {
+    float rs, float wadd, uint32_t qf32, const float* __restrict__ shr = nullptr) {
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     for (uint32_t kb = wave; kb < nkb; kb += THR / kWave) {
         const uint32_t c0 = kb * kGroup + lane * 4u;
@@ -172,18 +193,19 @@ __device__ __forceinline__ void norm_quant_row(
         // are all in or all out. Per-column guards would serialise the loads.
         if (c0 < n) {
             float g[4];
-            uint16_t x[4];
+            float x[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 g[j] = WF32 ? ((const float*)w)[c0 + j] : bf2f(((const uint16_t*)w)[c0 + j]);
-                x[j] = nr[c0 + j];
+                x[j] = shr ? shr[c0 + j] : bf2f(nr[c0 + j]);
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 // The bf16 round trip is deliberate: the unfused quantiser reads these bytes.
-                const uint16_t h = f2bf(bf2f(x[j]) * rs * (g[j] + wadd));
+                const float f = x[j] * rs * (g[j] + wadd);
+                const uint16_t h = f2bf(f);
                 if (yr) yr[c0 + j] = h;
-                v[j] = bf2f(h);
+                v[j] = (qf32 & 1u) ? f : bf2f(h);
             }
         }
         if constexpr (HI8) r4d_fwht_wave<(int)kGroup>(v, (int)lane);
@@ -198,13 +220,17 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n,
     uint32_t nkb, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld,
-    uint32_t q_ld, uint32_t s_ld) {
+    uint32_t q_ld, uint32_t s_ld, uint32_t qf32, float* __restrict__ sh) {
     __shared__ float lds[THR / kWave];
     const uint32_t row = blockIdx.x;
     const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
     uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
     // The norm is taken of the residual when there is one, else of the input.
     const uint16_t* __restrict__ nr = RES ? rr : xr;
+    // The `_r32` forms: the residual stream's f32 copy, [rows][n]. With a residual the sum is kept
+    // there unrounded (the bf16 `res` still gets its rounding, for every other reader); without one
+    // (the first block's norm) the input seeds it.
+    float* __restrict__ shr = sh ? sh + (size_t)row * n : nullptr;
 
     // Four strides are loaded before any is used, avoiding one round trip per stride. A stride past
     // the row reloads this thread's first column and is skipped below. At 256 threads the sum is
@@ -226,11 +252,19 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(
             if (i < n) {
                 float v;
                 if (RES) {
-                    const uint16_t h = f2bf(bf2f(ra[u]) + bf2f(xa[u]));
-                    rr[i] = h;
-                    v = bf2f(h);
+                    if (shr) {
+                        const float f = shr[i] + bf2f(xa[u]);
+                        shr[i] = f;
+                        rr[i] = f2bf(f);
+                        v = f;
+                    } else {
+                        const uint16_t h = f2bf(bf2f(ra[u]) + bf2f(xa[u]));
+                        rr[i] = h;
+                        v = bf2f(h);
+                    }
                 } else {
                     v = bf2f(xa[u]);
+                    if (shr) shr[i] = v;
                 }
                 if constexpr (THR == kR4dSumLanes) ss += v * v;
                 else (void)v;
@@ -238,13 +272,14 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(
         }
     }
     if constexpr (THR != kR4dSumLanes) {
-        if (RES) __syncthreads();   // the residual row, stored across the block's threads
-        ss = lanes_sumsq(nr, n);
+        if (RES || shr) __syncthreads();   // the residual row, stored across the block's threads
+        ss = shr ? lanes_sumsq((const float*)shr, n) : lanes_sumsq(nr, n);
     }
     const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
 
     norm_quant_row<WF32, THR, HI8, AG32, LO>(nr, w, y ? y + (size_t)row * y_ld : nullptr,
-                                             q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb, rs, wadd);
+                                             q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb, rs, wadd,
+                                             qf32, shr);
 }
 
 // ---------------------------------------------------------------------------- gate -> quant
@@ -258,14 +293,24 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(
 //
 // The launcher sizes the workgroup to the row's groups (capped at r4d_act_threads' width) and the
 // kernel reads the width from blockDim, so a narrow row does not leave most waves idle.
-template <int ACT, bool ROT = false, bool I8 = false, bool AG32 = false, int LO = 0>
+//
+// `qf32 & 1` (gated_had_quant_i8g_f32, or RADIANCE_QF32=1 on the other entry points): the codes are
+// taken of the f32 product instead of its bf16 rounding, as norm_quant_row's; `y` still receives
+// the bf16.
+//
+// GT float (gated_had_quant_i8g_f32in, always with `qf32` 1): the gate and up halves are f32, an
+// f32 gate_up GEMM's output (gemm_nt_q_f32), read as they are where the bf16 form widens its bf16
+// values; the rest is the bf16 form's. On bf16-representable inputs, its bytes.
+__device__ __forceinline__ float gu_val(uint16_t h) { return bf2f(h); }
+__device__ __forceinline__ float gu_val(float f) { return f; }
+template <int ACT, bool ROT = false, bool I8 = false, bool AG32 = false, int LO = 0, class GT = uint16_t>
 __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
-    const uint16_t* __restrict__ gu, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
+    const GT* __restrict__ gu, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
     float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t gu_ld, uint32_t y_ld,
-    uint32_t q_ld, uint32_t s_ld) {
+    uint32_t q_ld, uint32_t s_ld, uint32_t qf32) {
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
-    const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
+    const GT* __restrict__ gr = gu + (size_t)row * gu_ld;
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
 
@@ -274,7 +319,7 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         // One branch for all four columns; see norm_quant_row.
         if (c0 < n) {
-            uint16_t gb[4], ub[4];
+            GT gb[4], ub[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 gb[j] = gr[c0 + j];
@@ -282,11 +327,12 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float g = bf2f(gb[j]);
+                const float g = gu_val(gb[j]);
                 const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
-                const uint16_t h = f2bf(a * bf2f(ub[j]));
+                const float f = a * gu_val(ub[j]);
+                const uint16_t h = f2bf(f);
                 if (yr) yr[c0 + j] = h;
-                v[j] = bf2f(h);
+                v[j] = (qf32 & 1u) ? f : bf2f(h);   // qf32: see norm_quant_row
             }
         }
         // The rotated launcher requires n % 128 == 0, so no rotated group contains padding.
@@ -447,6 +493,11 @@ __device__ __forceinline__ unsigned int arq_load_acq(const unsigned int* p) {
 //
 // HI8: ar_rmsnorm_had_quant_i8g, pass two in norm_quant_row's rotated int8 form. The reduction and
 // the norm are untouched, so `x`, the residual and `y` are ar_rmsnorm_quant_fp8's bytes.
+// `sh` (ar_rmsnorm_had_quant_i8g_r32, not with POST): the residual stream's f32 copy, as in
+// rmsnorm_quant_fp8_kernel. `qf32 & 2` adds the pair's f32 sum into it rather than the sum's
+// bf16 rounding (`x` still receives the rounding); on the compressed wire the reduced sum exists
+// only as stored to `x`, so that rounding is what is added. Without a residual the copy is seeded
+// with `x`'s bytes (the embedding's reduction sums disjoint rows, so they are the f32 sum).
 // PAD (wire 6 only): the row is whole 64-element groups but not whole chunks, so its last chunk is
 // padded and a chunk's elements are found by (row, chunk in row). Without it, for a row of whole
 // chunks, the flat chunk index gives the element offset.
@@ -459,7 +510,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     int4* peer_base, const int4* my_base, unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, char* loc_pack, long loc_scale_off, int M, uint32_t n, uint32_t nkb,
     float eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
-    int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
+    int slot_stride16, int drain, int acq, unsigned int nbw, long stage, uint32_t qf32, float* sh) {
     __shared__ float lds[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
@@ -711,6 +762,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
         const uint16_t* __restrict__ pr = P + (size_t)row * n;
         uint16_t* __restrict__ rr = RES ? res + (size_t)row * r_ld : nullptr;
         const uint16_t* __restrict__ nr = RES ? rr : xr;
+        // The stream's f32 copy, as in rmsnorm_quant_fp8_kernel (not with POST)
+        float* __restrict__ shr = (!POST && sh) ? sh + (size_t)row * n : nullptr;
 
         (void)pr;
         float ss = 0.0f;
@@ -739,20 +792,32 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
             /* The exact wire reduces here, in the norm's first pass; the compressed one already
              * reduced into `x`. */
             uint16_t a;
-            if constexpr (WIRE == 0) { a = f2bf(bf2f(xr[i]) + bf2f(pr[i])); xr[i] = a; }
-            else                     { a = xr[i]; }
+            float af;   // the pair's sum before its bf16 rounding (WIRE 0), for `qf32 & 2`
+            if constexpr (WIRE == 0) { af = bf2f(xr[i]) + bf2f(pr[i]); a = f2bf(af); xr[i] = a; }
+            else                     { a = xr[i]; af = bf2f(a); }
             float v;
-            if (RES) { const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(a)); rr[i] = h; v = bf2f(h); }
-            else     { v = bf2f(a); }
+            if (RES) {
+                if (shr) {
+                    const float f = shr[i] + ((qf32 & 2u) ? af : bf2f(a));
+                    shr[i] = f; rr[i] = f2bf(f); v = f;
+                }
+                else     { const uint16_t h = f2bf(bf2f(rr[i]) + bf2f(a)); rr[i] = h; v = bf2f(h); }
+            } else {
+                v = bf2f(a);
+                if (shr) shr[i] = v;
+            }
             if constexpr (THR == kR4dSumLanes) ss += v * v;
             else (void)v;
         }
-        if constexpr (THR != kR4dSumLanes) { __syncthreads(); ss = lanes_sumsq(nr, n); }
+        if constexpr (THR != kR4dSumLanes) {
+            __syncthreads();
+            ss = shr ? lanes_sumsq((const float*)shr, n) : lanes_sumsq(nr, n);
+        }
         /* block_sum's barrier is also what publishes pass one's stores to pass two's reads. */
         const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
         norm_quant_row<WF32, THR, HI8, AG32, LO>(nr, w, y ? y + (size_t)row * y_ld : nullptr,
                                                  q + (size_t)row * q_ld, s, (size_t)row * s_ld, n, nkb, rs,
-                                                 wadd);
+                                                 wadd, qf32, shr);
         /* lds is reused by this block's next row; without the barrier a thread still reading it
          * would race the next row's write. */
         __syncthreads();
@@ -760,6 +825,18 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
 }
 
 }  // namespace
+
+// RADIANCE_QF32=1 (an experiment on the scorer's numerics floor): the plain norm and gate
+// quantisers take their codes from the f32 value (norm_quant_row's `qf32 & 1`). Read once per
+// process. The `_r32` ops carry that bit, and the all-reduce's `qf32 & 2`, in their own `f32`
+// parameter, gated_had_quant_i8g_f32 always sets it, and none of them reads it.
+static uint32_t qf32_env() {
+    static const uint32_t v = [] {
+        const char* e = getenv("RADIANCE_QF32");
+        return (uint32_t)(e && e[0] == '1');
+    }();
+    return v;
+}
 
 // `w` is the norm gain, f32 when `w_f32` and bf16 otherwise (see r4d_model_bf16's rmsnorm). `y`
 // may be null when nothing reads the bf16 post-norm tensor; every current caller has a reader (the
@@ -776,14 +853,20 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
 //   q    [M][n]              E4M3 (rotated int8 when `hi8`), `q_ld` bytes a row (0 = n), rounded
 //                            up to 4
 //   s    [M][ceil(n/128)]    f32,  `s_ld` elements a row (0 = ceil(n/128))
+//   sh   [M][n]              f32, tight, optional, read and written (the `_r32` forms)
 //
-// `hi8` additionally requires n % 128 == 0, as gated_quant_fp8_launch's `rot`.
+// `hi8` additionally requires n % 128 == 0, as gated_quant_fp8_launch's `rot`. `sh` is the
+// residual stream's f32 copy (see the note at the top of the file); with `res` the sum
+// accumulates there and `res` receives its bf16 rounding, without one `x` seeds it. `qf` is the
+// kernel's `qf32`.
 static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s, int M, int n,
                                 float eps, float wadd, int w_f32, int x_ld, int r_ld, int y_ld,
-                                int q_ld, int s_ld, long stream, bool hi8, int var = 0) {
+                                int q_ld, int s_ld, long stream, bool hi8, int var, long sh,
+                                uint32_t qf) {
     const bool ag32 = var & 4;
     const int lo = var & 3;
     if (var && !hi8) return -6;   // the variants are the rotated int8 form's (r4d_q8_variant)
+    if (qf & ~3u) return -7;
     if (!x || !w || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;              // a lane owns four columns; see the kernel
@@ -799,12 +882,12 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
     // the workgroup width is the parallelism knob (crossover table in r4d_act_threads). The sum of
     // squares is folded in kR4dSumLanes' partition at every width, as rmsnorm_bf16 folds it.
     const int thr = r4d_act_threads(M, n);
-#define R4D_RQ_V(wf, rs, T, H, AG, L)                                                           \
+#define R4D_RQ_V(wf, rs, T, H, AG, L)                                                         \
     hipLaunchKernelGGL((rmsnorm_quant_fp8_kernel<wf, rs, T, H, AG, L>), dim3((uint32_t)M), dim3(T), 0, \
                        (hipStream_t)stream, (const uint16_t*)x, (uint16_t*)res, (const void*)w,  \
                        (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)nkb, eps,    \
                        wadd, (uint32_t)x_ld, (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld,     \
-                       (uint32_t)s_ld)
+                       (uint32_t)s_ld, qf, (float*)sh)
 #define R4D_RQ_H(wf, rs, T, H) R4D_RQ_V(wf, rs, T, H, false, 0)
 #define R4D_RQ_T(wf, rs, T)                                                                     \
     do { if (!hi8) R4D_RQ_H(wf, rs, T, false);                                                  \
@@ -831,7 +914,7 @@ extern "C" int r4d_rmsnorm_quant_fp8(long x, long res, long w, long y, long q, l
                                      float eps, float wadd, int w_f32, int x_ld, int r_ld,
                                      int y_ld, int q_ld, int s_ld, long stream) {
     return rmsnorm_quant_launch(x, res, w, y, q, s, M, n, eps, wadd, w_f32, x_ld, r_ld, y_ld,
-                                q_ld, s_ld, stream, false);
+                                q_ld, s_ld, stream, false, 0, 0, qf32_env());
 }
 
 // The same norm with had_quant_act_i8g's quantiser on its pass: the width-128 Hadamard, then int8
@@ -840,7 +923,20 @@ extern "C" int r4d_rmsnorm_had_quant_i8g(long x, long res, long w, long y, long 
                                          int n, float eps, float wadd, int w_f32, int x_ld,
                                          int r_ld, int y_ld, int q_ld, int s_ld, long stream) {
     return rmsnorm_quant_launch(x, res, w, y, q, s, M, n, eps, wadd, w_f32, x_ld, r_ld, y_ld,
-                                q_ld, s_ld, stream, true);
+                                q_ld, s_ld, stream, true, 0, 0, qf32_env());
+}
+
+// ... with the residual stream in f32 (rmsnorm_had_quant_i8g_r32): `sh` is its copy, [M][n] f32
+// with tight rows, read and written; `var` the int8 variant (r4d_q8_variant); `flags & 1` takes the
+// codes from the f32 norm output (`flags & 2` is the all-reduce twin's and changes nothing here).
+extern "C" int r4d_rmsnorm_had_quant_i8g_r32(long x, long res, long w, long y, long q, long s,
+                                             int M, int n, float eps, float wadd, int w_f32,
+                                             int x_ld, int r_ld, int y_ld, int q_ld, int s_ld,
+                                             long stream, int var, long sh, int flags) {
+    if (!sh) return -1;
+    if (flags & ~3) return -7;
+    return rmsnorm_quant_launch(x, res, w, y, q, s, M, n, eps, wadd, w_f32, x_ld, r_ld, y_ld,
+                                q_ld, s_ld, stream, true, var, sh, (uint32_t)flags);
 }
 
 // `mode` is 0 for silu (down_proj's input) and 1 for sigmoid (a gated attention o_proj's), as in
@@ -854,14 +950,20 @@ extern "C" int r4d_rmsnorm_had_quant_i8g(long x, long res, long w, long y, long 
 // `rot` additionally requires n % 128 == 0: a ragged last group is fine unrotated (zero-padded,
 // masked by the GEMM) but a butterfly mixing real values with padding has no matching weight block.
 // `rot` with `i8` is had_quant_act_i8g's form (gated_had_quant_i8g), for a rotated int8 down
-// projection; `rot` alone pairs with a rotated four-bit expert, which reads E4M3.
+// projection; `rot` alone pairs with a rotated four-bit expert, which reads E4M3. `var` is the int8
+// variant (r4d_q8_variant), and `qf` the kernel's `qf32`: 1 takes the codes from the f32 product
+// (gated_had_quant_i8g_f32 passes it; the other entry points RADIANCE_QF32's, qf32_env).
+// `f32in` (gated_had_quant_i8g_f32in, with `rot`, `i8` and `qf` 1): gu is f32, `gu_ld` in its
+// elements, the kernel's GT float.
 static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n, int mode,
                                   int gu_ld, int y_ld, int q_ld, int s_ld, RadStream stream,
-                                  bool rot, bool i8 = false, int var = 0) {
+                                  bool rot, bool i8, int var, uint32_t qf, bool f32in = false) {
     int emit_rc = RAD_OK;
     const bool ag32 = var & 4;
     const int lo = var & 3;
     if (var && !(rot && i8)) return -6;   // the variants are the rotated int8 form's
+    if (qf & ~1u) return -7;
+    if (f32in && !(rot && i8 && qf == 1u)) return -7;   // the f32 input is the f32-codes form's
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;
@@ -879,7 +981,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     emit_rc = R4D_EMIT(stream, (gated_quant_fp8_kernel<a, R, I, AG, L>), dim3((uint32_t)M), dim3(thr), \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
                        (float*)s, (uint32_t)n, (uint32_t)nkb, (uint32_t)gu_ld, (uint32_t)y_ld,  \
-                       (uint32_t)q_ld, (uint32_t)s_ld)
+                       (uint32_t)q_ld, (uint32_t)s_ld, qf)
 #define R4D_GQ_R(a, R, I) R4D_GQ_V(a, R, I, false, 0)
 #define R4D_GQ(a)                                                                               \
     do { if (rot && i8 && var == 1) R4D_GQ_V(a, true, true, false, 1);                          \
@@ -891,8 +993,28 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else if (rot) R4D_GQ_R(a, true, false);                                                \
          else if (i8) R4D_GQ_R(a, false, true);                                                 \
          else R4D_GQ_R(a, false, false); } while (0)
-    if (mode == 0) R4D_GQ(0);
-    else           R4D_GQ(1);
+    /* f32in: the rotated int8 variants only, over the f32 gate_up */
+#define R4D_GQF_V(a, AG, L)                                                                     \
+    emit_rc = R4D_EMIT(stream, (gated_quant_fp8_kernel<a, true, true, AG, L, float>), dim3((uint32_t)M), \
+                       dim3(thr), 0, (const float*)gu, (uint16_t*)y, (uint8_t*)q,              \
+                       (float*)s, (uint32_t)n, (uint32_t)nkb, (uint32_t)gu_ld, (uint32_t)y_ld,  \
+                       (uint32_t)q_ld, (uint32_t)s_ld, qf)
+#define R4D_GQF(a)                                                                              \
+    do { if (var == 1) R4D_GQF_V(a, false, 1);                                                  \
+         else if (var == 2) R4D_GQF_V(a, false, 2);                                             \
+         else if (var == 4) R4D_GQF_V(a, true, 0);                                              \
+         else if (var == 5) R4D_GQF_V(a, true, 1);                                              \
+         else if (var == 6) R4D_GQF_V(a, true, 2);                                              \
+         else R4D_GQF_V(a, false, 0); } while (0)
+    if (f32in) {
+        if (mode == 0) R4D_GQF(0);
+        else           R4D_GQF(1);
+    } else {
+        if (mode == 0) R4D_GQ(0);
+        else           R4D_GQ(1);
+    }
+#undef R4D_GQF
+#undef R4D_GQF_V
 #undef R4D_GQ
 #undef R4D_GQ_R
 #undef R4D_GQ_V
@@ -903,20 +1025,39 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
 extern "C" int r4d_gated_quant_fp8(long gu, long y, long q, long s, int M, int n, int mode,
                                    int gu_ld, int y_ld, int q_ld, int s_ld, long stream) {
     return gated_quant_fp8_launch(gu, y, q, s, M, n, mode, gu_ld, y_ld, q_ld, s_ld,
-                                  (RadStream)(uintptr_t)stream, false);
+                                  (RadStream)(uintptr_t)stream, false, false, 0, qf32_env());
 }
 
 extern "C" int r4d_gated_had_quant_fp8(long gu, long y, long q, long s, int M, int n, int mode,
                                        int gu_ld, int y_ld, int q_ld, int s_ld, long stream) {
     return gated_quant_fp8_launch(gu, y, q, s, M, n, mode, gu_ld, y_ld, q_ld, s_ld,
-                                  (RadStream)(uintptr_t)stream, true);
+                                  (RadStream)(uintptr_t)stream, true, false, 0, qf32_env());
 }
 
 // The same product with had_quant_act_i8g's quantiser: `q` is int8.
 extern "C" int r4d_gated_had_quant_i8g(long gu, long y, long q, long s, int M, int n, int mode,
                                        int gu_ld, int y_ld, int q_ld, int s_ld, long stream) {
     return gated_quant_fp8_launch(gu, y, q, s, M, n, mode, gu_ld, y_ld, q_ld, s_ld,
-                                  (RadStream)(uintptr_t)stream, true, true);
+                                  (RadStream)(uintptr_t)stream, true, true, 0, qf32_env());
+}
+
+// ... with the codes taken of the f32 product (gated_had_quant_i8g_f32), whatever RADIANCE_QF32
+// says: `y` still receives its bf16 rounding. `var` is the int8 variant (r4d_q8_variant).
+extern "C" int r4d_gated_had_quant_i8g_f32(long gu, long y, long q, long s, int M, int n,
+                                           int mode, int gu_ld, int y_ld, int q_ld, int s_ld,
+                                           long stream, int var) {
+    return gated_quant_fp8_launch(gu, y, q, s, M, n, mode, gu_ld, y_ld, q_ld, s_ld,
+                                  (RadStream)(uintptr_t)stream, true, true, var, 1u);
+}
+
+// ... over an f32 gate_up (gated_had_quant_i8g_f32in): `gu` [M][2n] f32, `gu_ld` in f32 elements;
+// the codes, scales and `y` as r4d_gated_had_quant_i8g_f32's, of the product formed from the f32
+// values (on bf16-representable inputs, that entry's bytes).
+extern "C" int r4d_gated_had_quant_i8g_f32in(long gu, long y, long q, long s, int M, int n,
+                                             int mode, int gu_ld, int y_ld, int q_ld, int s_ld,
+                                             long stream, int var) {
+    return gated_quant_fp8_launch(gu, y, q, s, M, n, mode, gu_ld, y_ld, q_ld, s_ld,
+                                  (RadStream)(uintptr_t)stream, true, true, var, 1u, true);
 }
 
 // act . x with the gate and x in separate buffers; see the kernel for why a row is a (token, head)
@@ -979,7 +1120,9 @@ extern "C" int r4d_gate_quant_fp8(long g, long x, long y, long q, long s, int M,
 extern "C" int r4d_ar_rmsnorm_quant_fp8_chunk_elems(void) { return ARQ_CE; }
 
 // `hi8` is the rotated int8 form (ar_rmsnorm_had_quant_i8g): `q` is int8, n % 128 == 0, and there
-// is no post-norm.
+// is no post-norm. `sh` and `qf` are rmsnorm_quant_launch's (ar_rmsnorm_had_quant_i8g_r32),
+// `qf & 2` adding the pair's unrounded sum into `sh`; the kernel keeps no f32 copy behind a
+// post-norm.
 static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer_flags,
                                    long my_flags, long seq_ctrs, long slot_stride16,
                                    long x, long res, long w, long y, long q, long s,
@@ -987,13 +1130,15 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                                    int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                    int nblocks, int nthreads, int drain, int acq, int wire,
                                    long loc_pack, long loc_scale_off, long wp, bool hi8,
-                                   long stage, int var = 0) {
+                                   long stage, int var, long sh, uint32_t qf) {
     if (!x || !w || !q || !s) return -1;
     const bool ag32 = var & 4;
     const int lo = var & 3;
     if (var && !hi8) return -13;   // the variants are the rotated int8 form's
     if (wp && !res) return -10;                  // a post-norm needs the stream
     if (hi8 && wp) return -11;
+    if (sh && wp) return -11;
+    if (qf & ~3u) return -14;
     if (hi8 && (n % (int)kGroup)) return -12;
     if (!peer_scratch || !my_scratch || !peer_flags || !my_flags || !seq_ctrs) return -1;
     if (M <= 0 || n <= 0) return -2;
@@ -1029,7 +1174,8 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                        (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (char*)loc_pack,        \
                        (long)loc_scale_off, M, (uint32_t)n,                                      \
                        (uint32_t)nkb, eps, wadd, (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld, \
-                       (uint32_t)s_ld, (int)slot_stride16, drain, acq, (unsigned)nbw, stage)
+                       (uint32_t)s_ld, (int)slot_stride16, drain, acq, (unsigned)nbw, stage, qf, \
+                       (float*)sh)
 #define R4D_ARQ_HV(wf, rs, T, W, PO, H, AG, L)                                                   \
     do { if (pad) R4D_ARQ_HPV(wf, rs, T, W, PO, H, (W == 6), AG, L);                             \
          else R4D_ARQ_HPV(wf, rs, T, W, PO, H, false, AG, L); } while (0)
@@ -1075,7 +1221,8 @@ extern "C" int r4d_ar_rmsnorm_quant_fp8(long peer_scratch, long my_scratch, long
     return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
                                    slot_stride16, x, res, w, y, q, s, M, n, eps, wadd, w_f32,
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
-                                   wire, loc_pack, loc_scale_off, wp, false, stage);
+                                   wire, loc_pack, loc_scale_off, wp, false, stage, 0, 0,
+                                   qf32_env());
 }
 
 // The same with had_quant_act_i8g's quantiser on the norm's pass (no post-norm).
@@ -1090,7 +1237,8 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, 
     return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
                                    slot_stride16, x, res, w, y, q, s, M, n, eps, wadd, w_f32,
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
-                                   wire, loc_pack, loc_scale_off, 0, true, stage);
+                                   wire, loc_pack, loc_scale_off, 0, true, stage, 0, 0,
+                                   qf32_env());
 }
 
 /* ... with the int8 variant (r4d_q8_variant), from the entry's operand widths. */
@@ -1105,7 +1253,29 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_v(long peer_scratch, long my_scratch
     return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
                                    slot_stride16, x, res, w, y, q, s, M, n, eps, wadd, w_f32,
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
-                                   wire, loc_pack, loc_scale_off, 0, true, stage, var);
+                                   wire, loc_pack, loc_scale_off, 0, true, stage, var, 0,
+                                   qf32_env());
+}
+
+/* ... with the residual stream in f32 (ar_rmsnorm_had_quant_i8g_r32): `sh` and `flags` as in
+ * r4d_rmsnorm_had_quant_i8g_r32, `flags & 2` adding the pair's unrounded sum into `sh` (the exact
+ * wire's; the compressed wire's sum exists only rounded, in `x`). */
+extern "C" int r4d_ar_rmsnorm_had_quant_i8g_r32(long peer_scratch, long my_scratch,
+                                                long peer_flags, long my_flags, long seq_ctrs,
+                                                long slot_stride16, long x, long res, long w,
+                                                long y, long q, long s, int M, int n, float eps,
+                                                float wadd, int w_f32, int r_ld, int y_ld,
+                                                int q_ld, int s_ld, long stream, int nblocks,
+                                                int nthreads, int drain, int acq, int wire,
+                                                long loc_pack, long loc_scale_off, long stage,
+                                                int var, long sh, int flags) {
+    if (!sh) return -1;
+    if (flags & ~3) return -14;
+    return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
+                                   slot_stride16, x, res, w, y, q, s, M, n, eps, wadd, w_f32,
+                                   r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
+                                   wire, loc_pack, loc_scale_off, 0, true, stage, var, sh,
+                                   (uint32_t)flags);
 }
 
 // ============================================================== the plugin ABI entry points
@@ -1131,14 +1301,18 @@ extern "C" int r4d_q8_variant(long long K, long long qw, long long sw) {
     return -1;
 }
 
-static int rad_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
+/* `r32` (with `hi8`): rmsnorm_had_quant_i8g_r32, the same with the residual stream's f32 copy as a
+ * seventh operand, read and written, and its `f32` bits (r4d_rmsnorm_had_quant_i8g_r32). The plain
+ * ops take RADIANCE_QF32's (qf32_env). */
+static int rad_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8, bool r32 = false) {
     const RadTensor* x  = r4d_opt(a, RQ_X);
     const RadTensor* rs = r4d_opt(a, RQ_RES);
     const RadTensor* w  = r4d_opt(a, RQ_W);
     const RadTensor* q  = r4d_opt(a, RQ_Q);
     const RadTensor* sc = r4d_opt(a, RQ_S);
     const RadTensor* y  = r4d_opt(a, RQ_Y);
-    if (!x || !w || !q || !sc) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* sh = r32 ? r4d_opt(a, RQ_R32) : nullptr;
+    if (!x || !w || !q || !sc || (r32 && !sh)) return R4D_NO(RAD_E_INVAL);
     if (q->dtype != (hi8 ? RAD_I8 : RAD_F8E4M3)) return R4D_NO(RAD_E_DTYPE);
     /* Rank 2 on the input too, unlike the standalone quantiser: a norm has one gain per channel,
      * and folding trailing dims would spread a gain across heads. */
@@ -1162,12 +1336,26 @@ static int rad_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
     const long long yp = y ? r4d_row_pitch(y) : 0, rp = rs ? r4d_row_pitch(rs) : 0;
     if (xp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return R4D_NO(RAD_E_STRIDE);
+    /* r32: the stream's copy is f32 at the input's extent, rows tight (the kernel steps it by K),
+     * and the planes it mirrors are bf16. `f32` & 1 takes the codes from the f32 norm output; & 2
+     * is the all-reduce twin's, accepted so both ops take one value. */
+    long long fl = 0;
+    if (r32) {
+        if (sh->dtype != RAD_F32 || x->dtype != RAD_BF16 || (rs && rs->dtype != RAD_BF16) ||
+            (y && y->dtype != RAD_BF16))
+            return R4D_NO(RAD_E_DTYPE);
+        if (sh->rank != 2 || sh->shape[0] != M || sh->shape[1] != K) return R4D_NO(RAD_E_SHAPE);
+        if (r4d_row_pitch(sh) != K) return R4D_NO(RAD_E_STRIDE);
+        fl = r4d_geti_or(a, "f32", 3);
+        if (fl & ~3LL) return R4D_NO(RAD_E_INVAL);
+    }
     const int e = rmsnorm_quant_launch(r4d_addr(x), rs ? r4d_addr(rs) : 0, r4d_addr(w),
                                        y ? r4d_addr(y) : 0, r4d_addr(q), r4d_addr(sc),
                                        (int)M, (int)K,
                                        (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0),
                                        w->dtype == RAD_F32, (int)xp, (int)rp, (int)yp, (int)qp,
-                                       (int)sp, (long)(uintptr_t)s, hi8, var);
+                                       (int)sp, (long)(uintptr_t)s, hi8, var,
+                                       r32 ? r4d_addr(sh) : 0, r32 ? (uint32_t)fl : qf32_env());
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1177,6 +1365,12 @@ extern "C" int r4d_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_rmsnorm_quant(a, s, true);
+}
+
+/* Its own op rather than a seventh operand on rmsnorm_had_quant_i8g, whose schema is
+ * rmsnorm_quant_fp8's: every caller of that op issues six. */
+extern "C" int r4d_rad_rmsnorm_had_quant_i8g_r32(const RadArgs* a, RadStream s) {
+    return rad_rmsnorm_quant(a, s, true, true);
 }
 
 /* The gate's activation: `act` by name overrides `mode` (libr4d's integer: 0 silu, 1 sigmoid) when
@@ -1190,13 +1384,18 @@ static int act_mode(const RadArgs* a, int dflt) {
     return -1;
 }
 
-/* `hi8` (with `rot`): gated_had_quant_i8g, int8 codes only. */
-static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, bool hi8 = false) {
+/* `hi8` (with `rot`): gated_had_quant_i8g, int8 codes only. `f32` (with `hi8`):
+ * gated_had_quant_i8g_f32, the same with the codes taken of the f32 product. The other ops take
+ * RADIANCE_QF32's (qf32_env). `f32in` (with `f32`): gated_had_quant_i8g_f32in, `gate_up` f32. */
+static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, bool hi8 = false,
+                               bool f32 = false, bool f32in = false) {
     const RadTensor* gu = r4d_opt(a, GQ_GU);
     const RadTensor* q  = r4d_opt(a, GQ_Q);
     const RadTensor* sc = r4d_opt(a, GQ_S);
     const RadTensor* y  = r4d_opt(a, GQ_Y);
     if (!gu || !q || !sc) return R4D_NO(RAD_E_INVAL);
+    /* the f32 input's op reads f32 and writes a bf16 `out_bf16`; the others' input is not checked */
+    if (f32in && (gu->dtype != RAD_F32 || (y && y->dtype != RAD_BF16))) return R4D_NO(RAD_E_DTYPE);
     /* The codes' dtype picks the quantiser: E4M3, or int8 for an int8 down projection. The two
      * rotated ops each take one: E4M3 for a four-bit expert, int8 for a rotated int8 weight. */
     if (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
@@ -1222,7 +1421,8 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     if (mode < 0) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r4d_addr(gu), y ? r4d_addr(y) : 0, r4d_addr(q),
                                          r4d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
-                                         (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, var);
+                                         (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, var,
+                                         f32 ? 1u : qf32_env(), f32in);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1239,6 +1439,19 @@ extern "C" int r4d_rad_gated_had_quant_fp8(const RadArgs* a, RadStream stream) {
 /* Its int8 twin, had_quant_act_i8g's codes: pairs only with a weight stored at dtype i8a8h. */
 extern "C" int r4d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     return rad_gated_quant_fp8(a, stream, true, true);
+}
+
+/* ... with the codes taken of the f32 product rather than its bf16 rounding. Its own op, as
+ * rmsnorm_had_quant_i8g_r32 is: not the pair's bytes, and gated_had_quant_i8g's schema is
+ * gated_quant_fp8's, which has no parameter for it. */
+extern "C" int r4d_rad_gated_had_quant_i8g_f32(const RadArgs* a, RadStream stream) {
+    return rad_gated_quant_fp8(a, stream, true, true, true);
+}
+
+/* ... over an f32 gate_up, an f32 gate_up GEMM's output (gemm_nt_q_f32): its own op because the
+ * input's element is the schema's, and gated_had_quant_i8g_f32's callers declare bf16. */
+extern "C" int r4d_rad_gated_had_quant_i8g_f32in(const RadArgs* a, RadStream stream) {
+    return rad_gated_quant_fp8(a, stream, true, true, true, true);
 }
 
 /* Elements between consecutive `width`-wide rows, as r4d_gdn.cpp's gn_row_pitch: a

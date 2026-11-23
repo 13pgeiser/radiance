@@ -59,19 +59,25 @@ int signed_bits(uint32_t dt) {
 }
 
 /* The scale plane a form reads: one bf16 per [1 x 128], or E4M3 per [1 x 128] under an f32 or bf16
- * second level for the tensor or the row. */
-bool scale_form(const RadEncoding* enc, int want_planes, uint32_t* out) {
+ * second level for the tensor or the row. `rs16` (a trellis's caller) takes whether a row-scaled
+ * form's rows are halves; without it such a plane is no form. */
+bool scale_form(const RadEncoding* enc, int want_planes, uint32_t* out, uint32_t* rs16 = nullptr) {
     const RadEncPlane* sc = rad_enc_plane(enc, "scale");
     const RadEncPlane* s2 = rad_enc_plane(enc, "scale.1");
-    /* one f32 a row (block [1 x whole]), with a "scale.col" f32 a [whole x 128] or none */
+    if (rs16) *rs16 = 0;
+    /* one f32 a row (block [1 x whole]), with a "scale.col" f32 a [whole x 128] or none; or one
+     * half a row beside its "scale.col", which holds the power of two a writer took out of the
+     * rows' scales to keep them where a half is exact to eleven bits */
     if (sc && sc->kind == RAD_PLANE_TILED && sc->block[0] == 1 && sc->block[1] == 0 &&
-        sc->dtype == RAD_F32 && !s2) {
+        (sc->dtype == RAD_F32 || sc->dtype == RAD_F16) && !s2) {
         const RadEncPlane* cf = rad_enc_plane(enc, "scale.col");
         if (cf && (cf->kind != RAD_PLANE_TILED || cf->dtype != RAD_F32 || cf->block[0] != 0 ||
                    cf->block[1] != 128))
             return false;
+        if (sc->dtype == RAD_F16 && (!rs16 || !cf)) return false;
         if (enc->n_planes != want_planes + (cf ? 1 : 0)) return false;
         *out = kRowF32;
+        if (rs16) *rs16 = sc->dtype == RAD_F16 ? 1u : 0u;
         return true;
     }
     if (!sc || sc->kind != RAD_PLANE_TILED || sc->block[0] != 1 || sc->block[1] != 128) return false;
@@ -106,9 +112,9 @@ bool classify(const RadEncoding* enc, const char* tr, Form* f, int64_t* entries)
         if (xp && (X < 1 || X > 3 || xp->kind != RAD_PLANE_TILED || xp->block[0] != 4 ||
                    xp->block[1] != 1 || b + 1 > 8))
             return false;
-        uint32_t sc = 0;
+        uint32_t sc = 0, rs16 = 0;
         if (!tp || !b || cp.block[0] != 1 || cp.block[1] != 1 ||
-            !scale_form(enc, (mp ? 4 : 3) + (xp ? 1 : 0), &sc))
+            !scale_form(enc, (mp ? 4 : 3) + (xp ? 1 : 0), &sc, &rs16))
             return false;
         if (mp && (mp->kind != RAD_PLANE_TABLE || mp->dtype != RAD_U32 || mp->extent[0] != 2 ||
                    mp->extent[1] != 1))
@@ -125,7 +131,7 @@ bool classify(const RadEncoding* enc, const char* tr, Form* f, int64_t* entries)
             L > (mp ? 20 : 14) || lrun < 4 || lrb < 0 || lrb > lrun)
             return false;
         f->kind = mp ? kTrellisMad : kTrellis; f->bits = (uint32_t)b; f->L = (uint32_t)L; f->lrun = (uint32_t)lrun;
-        f->lrb = (uint32_t)lrb; f->scale = sc; f->lv = (uint32_t)X;
+        f->lrb = (uint32_t)lrb; f->scale = sc; f->lv = (uint32_t)X; f->rs16 = rs16;
         *entries = marker ? 0 : tp->extent[0];      /* the table's values a plane holds: none for the marker */
         return span(*f) <= 16;
     }
@@ -486,9 +492,15 @@ int scale_relayout(const Form& f, const Geom& g, const Planes& v, uint8_t* d, in
     if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data) return RAD_E_SHAPE;
     std::memset(d, 0, (size_t)bytes);
     if (f.scale == kRowF32) {
-        float* rs = (float*)d;
         float* cf = (float*)(d + cf_off(f, g.N, g.K));
-        for (long long r = 0; r < g.N; ++r) rs[r] = *(const float*)r4d_enc::row(*v.scale, r);
+        if (f.rs16) {   /* halves, kept as they are stored */
+            if (v.scale->dtype != RAD_F16) return RAD_E_DTYPE;
+            uint16_t* rh = (uint16_t*)d;
+            for (long long r = 0; r < g.N; ++r) rh[r] = *(const uint16_t*)r4d_enc::row(*v.scale, r);
+        } else {
+            float* rs = (float*)d;
+            for (long long r = 0; r < g.N; ++r) rs[r] = *(const float*)r4d_enc::row(*v.scale, r);
+        }
         for (long long kb = 0; kb < g.nkb; ++kb)
             cf[kb] = v.colf ? ((const float*)v.colf->data)[kb] : 1.0f;
         return RAD_OK;
@@ -524,6 +536,10 @@ int scale_unrelayout(const Form& f, const Geom& g, const Planes& v, const uint8_
     if (f.scale == kRowF32) {
         const float* rs = (const float*)s;
         const float* cf = (const float*)(s + cf_off(f, g.N, g.K));
+        if (f.rs16) {
+            const uint16_t* rh = (const uint16_t*)s;
+            for (long long r = 0; r < g.N; ++r) *(uint16_t*)((uint8_t*)v.scale->data + r * 2) = rh[r];
+        } else
         for (long long r = 0; r < g.N; ++r) *(float*)((uint8_t*)v.scale->data + r * 4) = rs[r];
         if (v.colf)
             for (long long kb = 0; kb < g.nkb; ++kb) ((float*)v.colf->data)[kb] = cf[kb];
@@ -746,6 +762,49 @@ extern "C" int r4d_rad_relayout_iqr_embed(const RadParam* p, int n_p, int operan
     return RAD_OK;
 }
 
+/* ==================================================================== embed_lookup_vocab's classes
+ *
+ * Each width class of the table (operand 1 + i) is an embed_lookup_iqr table of its own rows,
+ * `rows<i>` with n_embd, stored as that row stores it. The map `vrow` is read as stored: plain
+ * i32, refused in any other form. */
+namespace {
+enum { EV_W0 = 1, EV_MAP = 5 };
+
+void embed_vocab_geom(const RadParam* p, int n_p, int operand, RadParam (&q)[2]) {
+    static const char* kRows[] = { "rows0", "rows1", "rows2", "rows3" };
+    std::memset(q, 0, sizeof q);
+    q[0].key = "n_vocab";
+    q[0].kind = RAD_P_INT;
+    q[0].ival = r4d_pgeti_or(p, n_p, kRows[operand - EV_W0], 0);
+    q[1].key = "n_embd";
+    q[1].kind = RAD_P_INT;
+    q[1].ival = r4d_pgeti_or(p, n_p, "n_embd", 0);
+}
+}  /* namespace */
+
+extern "C" int r4d_rad_layout_iqr_embed_vocab(const RadParam* p, int n_p, int operand,
+                                              const RadEncoding* enc, const int* sel,
+                                              const RadTensor* pl, int n, RadLayout* out) {
+    if (operand == EV_MAP)
+        return rad_enc_is(enc, "plain") && enc->n_planes == 1 && enc->plane[0].dtype == RAD_I32
+                   ? RAD_E_UNSUPPORTED
+                   : RAD_E_DTYPE;
+    if (operand < EV_W0 || operand >= EV_MAP) return RAD_E_UNSUPPORTED;
+    RadParam q[2];
+    embed_vocab_geom(p, n_p, operand, q);
+    return r4d_rad_layout_iqr_embed(q, 2, EL_WTE, enc, sel, pl, n, out);
+}
+
+extern "C" int r4d_rad_relayout_iqr_embed_vocab(const RadParam* p, int n_p, int operand,
+                                                const RadEncoding* enc, const int* sel,
+                                                const RadTensor* pl, int n, void* dst,
+                                                int64_t dst_bytes) {
+    if (operand < EV_W0 || operand >= EV_MAP) return RAD_E_UNSUPPORTED;
+    RadParam q[2];
+    embed_vocab_geom(p, n_p, operand, q);
+    return r4d_rad_relayout_iqr_embed(q, 2, EL_WTE, enc, sel, pl, n, dst, dst_bytes);
+}
+
 /* ==================================================================== logits_gemm's head
  *
  * The rows of r4d_iqr.h's lm form: the container's packed codes and the row's scales, the table
@@ -870,7 +929,7 @@ extern "C" int r4d_rad_layout_iqr_vocab(const RadParam* p, int n_p, int operand,
     Form f;
     int64_t entries = 0;
     if (!classify(enc, "fwht128", &f, &entries) || f.kind != kTrellisMad || f.scale != kRowF32 ||
-        f.lrb != 0 || f.lrun != 8)
+        f.rs16 || f.lrb != 0 || f.lrun != 8)
         return RAD_E_DTYPE;
     return r4d_rad_layout_iqr(q, 4, il, enc, sel, pl, n, out);
 }

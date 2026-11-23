@@ -242,6 +242,7 @@ int     r4d_rad_gate_add              (const RadArgs*, RadStream);
 int     r4d_rad_timestep_embed        (const RadArgs*, RadStream);
 int     r4d_rad_gather_rows2          (const RadArgs*, RadStream);
 int     r4d_rad_gather_cols3          (const RadArgs*, RadStream);
+int     r4d_rad_gather_cols3_f32      (const RadArgs*, RadStream);
 int     r4d_rad_lane_gather           (const RadArgs*, RadStream);
 int     r4d_rad_lane_store            (const RadArgs*, RadStream);
 int     r4d_rad_randn_lanes           (const RadArgs*, RadStream);
@@ -472,6 +473,7 @@ int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int  r4d_rad_ar_rmsnorm_had_quant_i8g_r32(const RadArgs*, RadStream);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own
  * M bound. */
@@ -615,6 +617,14 @@ int r4d_rad_gemm_iqr_m64(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_iqr_m64_scratch(const RadArgs*);
 int r4d_rad_gemm_iqr_tiled(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs*);
+/* gemm_nt_q_f32: the int8 and IQR rows above with an f32 `y`, the value their bf16 store rounds.
+ * Their scratch hooks are the bf16 rows'. */
+int r4d_rad_gemm_i8a8_m16_f32(const RadArgs*, RadStream);
+int r4d_rad_gemm_i8a8_tiled_f32(const RadArgs*, RadStream);
+int r4d_rad_gemm_i8a8_rb8_tiled_f32(const RadArgs*, RadStream);
+int r4d_rad_gemm_i8a8_rb32_tiled_f32(const RadArgs*, RadStream);
+int r4d_rad_gemm_iqr_m64_f32(const RadArgs*, RadStream);
+int r4d_rad_gemm_iqr_tiled_f32(const RadArgs*, RadStream);
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g32(const RadArgs*, RadStream);
@@ -627,9 +637,12 @@ int r4d_rad_had_quant_act_fp8 (const RadArgs*, RadStream);
 int r4d_rad_givens_rotate (const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_rmsnorm_had_quant_i8g_r32(const RadArgs*, RadStream);
 int r4d_rad_gated_quant_fp8 (const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_gated_had_quant_i8g_f32(const RadArgs*, RadStream);
+int r4d_rad_gated_had_quant_i8g_f32in(const RadArgs*, RadStream);
 int r4d_rad_gate_quant_fp8  (const RadArgs*, RadStream);
 int r4d_rad_gram_accum      (const RadArgs*, RadStream);
 /* The same accumulator over a plain bf16 activation, no scale operand. */
@@ -685,6 +698,13 @@ int r4d_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, cons
 int r4d_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*,
                                const RadTensor*, int, void*, int64_t);
 int r4d_rad_embed_lookup_iqr(const RadArgs*, RadStream);
+/* embed_lookup_vocab's: the table as width classes of the vocabulary's rows, each class an IQR
+ * table laid out as embed_lookup_iqr's, found through the head's row map (the same two files). */
+int r4d_rad_layout_iqr_embed_vocab(const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, RadLayout*);
+int r4d_rad_relayout_iqr_embed_vocab(const RadParam*, int, int, const RadEncoding*, const int*,
+                                     const RadTensor*, int, void*, int64_t);
+int r4d_rad_embed_lookup_vocab_iqr(const RadArgs*, RadStream);
 int r4d_rad_layout_embed_q(const RadParam*, int, int, const RadEncoding*, const int*,
                            const RadTensor*, int, RadLayout*);
 int r4d_rad_layout_moe_fp8(const RadParam*, int, int, const RadEncoding*, const int*,
@@ -961,6 +981,7 @@ int r4d_shape_all_gather           (const RadParam*, int, int operand, RadOpdDes
 int r4d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ar_rmsnorm_had_quant_i8g_r32 (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_gather_hc_write   (const RadParam*, int, int operand, RadOpdDesc*);
 
@@ -992,7 +1013,9 @@ int r4d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*
 int r4d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_rmsnorm_had_quant_i8g_r32 (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gated_had_quant_i8g   (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_gated_had_quant_i8g_f32in(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gate_quant_fp8     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_gram_accum         (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_qsa_block_key      (const RadParam*, int, int operand, RadOpdDesc*);

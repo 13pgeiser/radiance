@@ -96,7 +96,8 @@ struct PrefillPlain {
 
 /* ROWF (RB 32): the weight's scale is one f32 a row times one f32 a 128-K block for all rows (an
  * IQR weight under kRowF32): the block's factor `Cf[kb]` is the fold's wave-uniform scale, as RB
- * 32's, and each row's `Rs[n]` scales its outputs at the store. */
+ * 32's, and each row's `Rs[n]` scales its outputs at the store. With `rs16` the rows' scales are
+ * halves at `Rs` (r4d_iqr.h's Form::rs16), widened as they are multiplied in. */
 /* AG32 (dtype i8a8h32): the activation's scale is one per (row, 32 K), four a 128-column block. Each
  * 32-column group's int32 sums fold into `out` as its two k steps end -- inside the staged tile, the
  * weight's scale for the block read before its tiles as without AG32 -- from a zero accumulator, so
@@ -114,21 +115,28 @@ struct PrefillPlain {
  * product, lo * 16 w4 at the scale s / 16, is lo * w4 at the hi scale, so its int4 WMMA (one a
  * group, the int8 rate's double) runs onto the group's hi sums before their one fold: one int8 pass
  * and a half, one fold. The weight's nibbles stand for it to 8 of 127 in the residual's term only. */
+/* CT, the output's element (deduced from C): uint16_t, bf16 as every row stores it, or float (the
+ * gemm_nt_q_f32 rows), the f32 value the bf16 store rounds -- the same arithmetic up to the store,
+ * so the bf16 rounding of each f32 output is the bf16 tile's byte. */
 template <bool I8, int RB, class Pre, bool ROWF = false, bool AG32 = false, bool WG32 = false,
-          bool TWO = false, bool R4 = false>
+          bool TWO = false, bool R4 = false, class CT = uint16_t>
 __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint8_t* __restrict__ A, const float* __restrict__ Sa, const uint8_t* __restrict__ W,
-    const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
+    const uint16_t* __restrict__ Sw, CT* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
     uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
     const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr,
-    const uint8_t* __restrict__ W4 = nullptr) {
+    const uint8_t* __restrict__ W4 = nullptr, uint32_t rs16 = 0) {
     static_assert(!ROWF || RB == 32, "a row's scale and a block's factor fold as RB 32's one scale");
     static_assert(!TWO || AG32 || I8, "the two-pass activation is the int8 tile's");
+    constexpr bool O32 = sizeof(CT) == 4;   /* an f32 output (CT float) */
+    static_assert(sizeof(CT) == 2 || sizeof(CT) == 4, "C is bf16 or f32");
     static_assert(!R4 || (I8 && !TWO && !WG32), "the four-bit residual is the int8 tile's, one pass");
-    /* TWO without AG32 (i8a8hx2): the one-pass loop below over the 2K activation columns, hi blocks then lo
-     * blocks, each folded once at its own scale (the lo's a 254th of the hi's), the weight block re-read for
-     * the lo half (`kw`) */
+    /* TWO without AG32 (i8a8hx2, X2I): the one-pass loop below over the 2K activation columns, each block
+     * folded once at its own scale (the lo's a 254th of the hi's). The blocks run interleaved, hi block kb
+     * then lo block kb (`ab`), so the lo block's two weight tiles are the ones the hi block just used, still
+     * in the double buffer: their loads are skipped, and each weight tile is fetched once, not twice. */
     constexpr bool TWO32 = TWO && AG32;
+    constexpr bool X2I = TWO && !AG32;
     static_assert(!TWO || ROWF || RB == 32 || (I8 && RB == 0),
                   "the two-pass loop reads a row factor, a 32-row block scale or the int8 tile's scales");
     constexpr uint32_t P = lds_pitch<kPFK>();
@@ -166,6 +174,12 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     const uint32_t ksuper = K / kSuperK, nkb = K / kBlock;
     // The activation's blocks and columns: the weight's, twice over with TWO.
     const uint32_t nka = TWO ? 2u * nkb : nkb, KA = TWO ? 2u * K : K;
+    /* The activation block staged q-th: q itself, or with X2I hi block q / 2 (even q) and lo block q / 2 (odd q)
+     * in turn. Past the end it repeats the last block (the last tile's prefetches re-read it). */
+    auto ab = [&](uint32_t q) -> uint32_t {
+        q = min(q, nka - 1u);
+        return X2I ? q / 2u + (q % 2u) * nkb : q;
+    };
     pre.begin(bm, bn, &s_a[0][0]);
 
     // Staging: two threads a row, 32 bytes each. Rows past M re-read row M-1, and every load is
@@ -219,7 +233,12 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
             for (uint32_t j = 0; j < kPTA; ++j) corr[i][j] = 0.0f;
     };
 
+    /* PA2 (X2I): the activation is loaded two staged tiles ahead, a register set a half (pa the first halves',
+     * pb the second's), so each load has two tiles' time to arrive; the weight stays one tile ahead. */
+    constexpr bool PA2 = X2I;
     Stage8 pa = stage8_load(asrc, true);
+    [[maybe_unused]] Stage8 pb;
+    if constexpr (PA2) pb = stage8_load(asrc + kPFK, true);
     Stage8 w0[kPTW], w1[kPTW];
 #pragma unroll
     for (uint32_t i = 0; i < kPTW; ++i)
@@ -241,7 +260,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         }
     } else {
         s_as[0][tid % kPBM] = ssrc[0];
-        scn[0] = ssrc[min(1u, nka - 1u)];
+        scn[0] = ssrc[ab(1u)];
     }
 
     /* R4: half h of block kb has the hi tile in s_a[h] and the residual's in s_l[h]; the weight's
@@ -275,13 +294,15 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         }
     };
 
-    /* One staged K tile, the first or second half of scale block `kb`: publish the activation
-     * tile (and in the second half the next block's scales), issue the next tile's loads, then four
-     * k steps from `cur`. The first k step of a block starts from a zero accumulator, so `raw` needs
-     * no clearing after the fold. */
+    /* One staged K tile, the first or second half of the block staged `kb`-th (`ab`): publish the
+     * activation tile (and in the second half the next block's scales), issue the next tile's loads
+     * (its weight only with `wld`: X2I skips the two that would re-load what the buffer still holds),
+     * then four k steps from `cur`. The first k step of a block starts from a zero accumulator, so
+     * `raw` needs no clearing after the fold. */
     auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW], float ws,
-                    const uint4* w8p, const float* wbp, uint4 (&qc)[kPTW], uint4 (&qn)[kPTW]) {
-        stage8_store<kPFK>(s_a[half], sr, sc, pa);
+                    const uint4* w8p, const float* wbp, uint4 (&qc)[kPTW], uint4 (&qn)[kPTW], bool wld) {
+        if (PA2 && half == 1u) stage8_store<kPFK>(s_a[half], sr, sc, pb);
+        else stage8_store<kPFK>(s_a[half], sr, sc, pa);
         if constexpr (R4) {   /* one pass at a scale per 128 columns (R4 without AG32): the residual's tile */
             uint8_t* const d = &s_l[half][sr * kPL4 + (sc / 32u) * 16u];
             *(uint2*)d = make_uint2(pq.x, pq.y);
@@ -296,12 +317,22 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
             }
         }
         lds_barrier();
-        const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, KA - kPFK);
-        const uint32_t cw = TWO && c1 >= K ? c1 - K : c1;   // the weight's column: the lo half rereads it
-        pa = stage8_load(asrc + c1, true);
+        /* the next tile's activation column: this block's second half, or the next staged block's first */
+        const uint32_t c1 = X2I ? (half == 0u ? ab(kb) * kBlock + kPFK : ab(kb + 1u) * kBlock)
+                                : min(kb * kBlock + (half + 1u) * kPFK, KA - kPFK);
+        const uint32_t cw = TWO && c1 >= K ? c1 - K : c1;   // the weight's column: a lo block's is its hi block's
+        if constexpr (PA2) {   /* the tile two ahead: the same half of the next staged block */
+            const uint32_t c2 = ab(kb + 1u) * kBlock + half * kPFK;
+            if (half == 1u) pb = stage8_load(asrc + c2, true);
+            else pa = stage8_load(asrc + c2, true);
+        } else {
+            pa = stage8_load(asrc + c1, true);
+        }
+        if (wld) {
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i)
-            nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + cw / kSuperK) * kTileBytes, true);
+            for (uint32_t i = 0; i < kPTW; ++i)
+                nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + cw / kSuperK) * kTileBytes, true);
+        }
         if constexpr (R4) {
             pq = *(const uint4*)(lsrc + c1 / 2u);
 #pragma unroll
@@ -312,7 +343,7 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 #pragma unroll
                 for (uint32_t u = 0; u < 4u; ++u) scn[u] = ssrc[min(kb + 2u, nka - 1u) * 4u + u];
             } else {
-                scn[0] = ssrc[min(kb + 2u, nka - 1u)];
+                scn[0] = ssrc[ab(kb + 2u)];
             }
         }
 #pragma unroll
@@ -551,8 +582,10 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
             if constexpr (BIAS) flush();
         }
     }
-    for (uint32_t kb = 0; kb < (TWO32 || (R4 && AG32) ? 0u : nka); ++kb) {
-        const uint32_t kw = TWO && kb >= nkb ? kb - nkb : kb;   /* the weight's block: the lo half re-reads it */
+    /* One staged block: its weight scales, its two tiles (each loading the next tile's weight with ld0 / ld1), its
+     * fold. kb: the block's place in the staging order (`ab`); kw: its weight block. */
+    auto block = [&](uint32_t kb, bool ld0, bool ld1) {
+        const uint32_t kw = X2I ? kb / 2u : kb;
         // The weight's scales for this block, read ahead of the two tiles that hide them: one bf16
         // for the block's 128 rows, or with I8 one per row, a lane's eight rows of a tile adjacent
         // in the tile-major [N/16][K/128][16] plane.
@@ -583,11 +616,11 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         } else {
             ws = bscale(Sw[(size_t)(n0 / kBlock) * sw_ld + kw]);
         }
-        tile(kb, 0u, w0, w1, ws, w8, wb, q0, q1);
-        tile(kb, 1u, w1, w0, ws, w8, wb, q1, q0);
+        tile(kb, 0u, w0, w1, ws, w8, wb, q0, q1, ld0);
+        tile(kb, 1u, w1, w0, ws, w8, wb, q1, q0, ld1);
         if constexpr (AG32) {   /* folded in the tiles */
             if constexpr (BIAS) flush();
-            continue;
+            return;
         }
         if constexpr (RB != 0) {
             if (kb % kRbFlush == 0u && kb) {   // the last kRbFlush blocks' bias, before this fold
@@ -634,6 +667,18 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
                     out[i][j][t] = __builtin_fmaf(acc_val<I8>(raw[i][j][t]), s[t], out[i][j][t]);
             }
         }
+    };
+    if constexpr (X2I) {
+        /* A weight block's hi block, then its lo block, in one iteration, so the double buffer has the same roles
+         * at every iteration's start: the hi block's second tile skips the weight load (the lo block's first is
+         * still in w0), the lo block's first skips it (its second is still in w1). A branch on the block's
+         * parity instead made the compiler reconcile the two copies' registers, ~0.23 moves a WMMA. */
+        for (uint32_t kw = 0; kw < nkb; ++kw) {
+            block(2u * kw, true, false);
+            block(2u * kw + 1u, false, true);
+        }
+    } else {
+        for (uint32_t kb = 0; kb < (TWO32 || (R4 && AG32) ? 0u : nka); ++kb) block(kb, true, true);
     }
 
     // D is [weight row][activation row]: eight consecutive columns of one C row a lane a tile.
@@ -649,17 +694,34 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t)
                         v[t] = __builtin_fmaf(-kRbBiasF, corr[RB == 8 ? i : 0][j], v[t]);
-                if constexpr (ROWF)
+                if constexpr (ROWF) {
+                    if (rs16) {
+                        const __half* const Rh = (const __half*)Rs;
 #pragma unroll
-                    for (uint32_t t = 0; t < 8; ++t) v[t] *= Rs[n + t];
+                        for (uint32_t t = 0; t < 8; ++t) v[t] *= __half2float(Rh[n + t]);
+                    } else {
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t) v[t] *= Rs[n + t];
+                    }
+                }
                 if (const int32_t* const om = pre.omap()) {   /* a row slab: each row to its column */
                     const size_t mr = (size_t)m * pre.ldy();
+                    if constexpr (O32) {
 #pragma unroll
-                    for (uint32_t t = 0; t < 8; t += 2) {
-                        const uint32_t p = bf16x2_rne(v[t], v[t + 1]);
-                        C[mr + (uint32_t)om[n + t]] = (uint16_t)(p & 0xFFFFu);
-                        C[mr + (uint32_t)om[n + t + 1]] = (uint16_t)(p >> 16);
+                        for (uint32_t t = 0; t < 8; ++t) C[mr + (uint32_t)om[n + t]] = v[t];
+                    } else {
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; t += 2) {
+                            const uint32_t p = bf16x2_rne(v[t], v[t + 1]);
+                            C[mr + (uint32_t)om[n + t]] = (uint16_t)(p & 0xFFFFu);
+                            C[mr + (uint32_t)om[n + t + 1]] = (uint16_t)(p >> 16);
+                        }
                     }
+                } else if constexpr (O32) {
+                    /* the eight f32 values, two 16-byte stores (n a multiple of 8, N of 128) */
+                    float* const cr = C + (size_t)m * N + n;
+                    *(float4*)cr = make_float4(v[0], v[1], v[2], v[3]);
+                    *(float4*)(cr + 4) = make_float4(v[4], v[5], v[6], v[7]);
                 } else {
                     /* Packed in whole registers (bf16x2_rne, f32_to_bf16's bits). */
                     *(uint4*)(C + (size_t)m * N + n) =

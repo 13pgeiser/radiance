@@ -134,12 +134,21 @@ int gptq_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
 int64_t whole_weight(const RadParam*, int, const RadQuantWeight*) { return 0; }
 
 /* tcq_hrow's factors: sqrt((h_r / mean h over the run of `run` rows holding r)^p), h from
- * dir/hrow.r0.<stem>.f32 (N f32). A run with no weight at all keeps every factor 1. */
+ * dir/hrow.r0.<stem>.f32 (N f32). A run with no weight at all keeps every factor 1. The weight's
+ * own stem is tried first, then calib_stem's: a vocabulary-weighted head's width classes
+ * (output.k<B>) read one Gram, "output", but each holds its own rows, so each needs its own file
+ * (hrow.r0.output.k<B>.f32, the class's rows in its tensor's order). */
 int gptq_hrow(const char* dir, const char* name, int64_t N, int64_t run, double p,
               std::vector<float>* sw) {
     if (!dir || !*dir || !name || N <= 0 || run <= 0) return RAD_E_INVAL;
-    const std::string path = std::string(dir) + "/hrow.r0." + calib_stem(name) + ".f32";
+    std::string own = name;
+    if (own.size() > 7 && own.compare(own.size() - 7, 7, ".weight") == 0) own.resize(own.size() - 7);
+    std::string path = std::string(dir) + "/hrow.r0." + own + ".f32";
     FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        path = std::string(dir) + "/hrow.r0." + calib_stem(name) + ".f32";
+        f = std::fopen(path.c_str(), "rb");
+    }
     if (!f) return RAD_E_INVAL;
     std::vector<float> h((size_t)N);
     const bool ok = std::fread(h.data(), 4, h.size(), f) == h.size() && std::fgetc(f) == EOF;

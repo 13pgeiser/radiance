@@ -1502,6 +1502,54 @@ static const RadOperandSpec oArRmsNormPostQuantFp8[] = {
     { "w_post",   RAD_OPD_WEIGHT, 0 },
 };
 
+/* rmsnorm_had_quant_i8g_r32 and ar_rmsnorm_had_quant_i8g_r32: the rotated int8 norms with the
+ * residual stream also kept in f32. `res32` is that copy, [M][n] f32, read and written: the add
+ * accumulates there unrounded, `residual` receives its bf16 rounding for every other reader, and
+ * the norm is taken of the f32 value; without `residual` (a model's first block) `x` seeds it.
+ * Their own ops, as ar_rmsnorm_post_quant_fp8 is: the `_i8g` ops share rmsnorm_quant_fp8's
+ * schemas, and a seventh operand there would break every caller that issues six.
+ *
+ * `f32` holds two bits, default 3: 1 takes the codes from the f32 norm output instead of its bf16
+ * rounding, 2 (the all-reduce form, exact wire) adds the pair's unrounded sum into `res32`. */
+static const RadParamSpec pRmsNormHadQuantI8gR32[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    P_F64("eps"),
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    P_F64O("wadd"),
+    { "f32",   RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oRmsNormHadQuantI8gR32[] = {
+    { "x",        RAD_OPD_IN,     0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "res32",    RAD_OPD_INOUT,  0 },   /* the residual stream in f32 */
+};
+static const RadParamSpec pArRmsNormHadQuantI8gR32[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "n",          RAD_P_INT, RAD_REQUIRED },
+    P_F64("eps"),
+    { "group",      RAD_P_INT, RAD_REQUIRED },
+    { "world_size", RAD_P_INT, RAD_REQUIRED },
+    { "dtype",      RAD_P_STR, RAD_REQUIRED },
+    P_F64O("wadd"),
+    { "wire",       RAD_P_INT, RAD_OPTIONAL },   /* 0 = exact bf16, 6 = rotated 6-bit */
+    { "f32",        RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oArRmsNormHadQuantI8gR32[] = {
+    { "x",        RAD_OPD_INOUT,  0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "res32",    RAD_OPD_INOUT,  0 },
+};
+
 /* `rmsnorm_quant_i8` is the norm with r4d_gemm_w4a8_nt_m64's activation producer on its pass:
  * int8 codes in the GEMM's fragment order and one f32 scale per row (quant_act_i8's grid, not
  * quant_act_i8g's per-group one nor the rotated rmsnorm_had_quant_i8's). Its first six operands are
@@ -2216,6 +2264,30 @@ static const RadOperandSpec oEmbedQ[] = {
     { "scale",  RAD_OPD_WEIGHT, 1 },
     { "x",      RAD_OPD_OUT,    0 },
     { "ahead",  RAD_OPD_IN,     1 },
+};
+/* The table as width classes of the vocabulary's rows, logits_gemm_vocab's idea on the input side:
+ * up to four class tables, a class's rows on this rank in `rows<i>`, and `vrow`, each of the rank's
+ * ids' class width and row (the head's map). `mult` is embed_lookup's. */
+static const RadParamSpec pEmbedVocab[] = {
+    { "M",            RAD_P_INT, RAD_REQUIRED },
+    { "n_embd",       RAD_P_INT, RAD_REQUIRED },
+    { "n_vocab",      RAD_P_INT, RAD_REQUIRED },
+    { "dtype",        RAD_P_STR, RAD_REQUIRED },
+    { "vocab_offset", RAD_P_INT, RAD_OPTIONAL },
+    { "rows0",        RAD_P_INT, RAD_REQUIRED },
+    { "rows1",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows2",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows3",        RAD_P_INT, RAD_OPTIONAL },
+    { "mult",         RAD_P_F64, RAD_OPTIONAL },
+};
+static const RadOperandSpec oEmbedVocab[] = {
+    { "tokens", RAD_OPD_IN,     0 },
+    { "w0",     RAD_OPD_WEIGHT, 0 },
+    { "w1",     RAD_OPD_WEIGHT, 1 },
+    { "w2",     RAD_OPD_WEIGHT, 1 },
+    { "w3",     RAD_OPD_WEIGHT, 1 },
+    { "vrow",   RAD_OPD_WEIGHT, 0 },
+    { "x",      RAD_OPD_OUT,    0 },
 };
 static const RadParamSpec pPleGate[] = {
     { "M",        RAD_P_INT, RAD_REQUIRED },
@@ -3187,6 +3259,14 @@ static const RadOpSchema kSchemas[] = {
            "wte[id] * scale[0], an absent scale being one. Padding and bounds behave exactly as "
            "embed_lookup's. `ahead` is the next prompt's ids, for a reader that fetches rows ahead "
            "of the step; a kernel that reads its table in place ignores it."),
+    SCHEMA("embed_lookup_vocab", pEmbedVocab, oEmbedVocab,
+           "embed_lookup over a table stored as width classes of the vocabulary's rows: class i is "
+           "a table of rows<i> rows on this rank (w<i>), and vrow[n_vocab] maps each of the rank's "
+           "ids to its class's code width in the top four bits and its row in the class's whole "
+           "tensor below, of which this rank holds rows [rank * rows<i>, (rank + 1) * rows<i>) "
+           "(vocab_offset / n_vocab is the rank), logits_gemm_vocab's map. x[m] is that row times "
+           "`mult`; a negative id, one outside [vocab_offset, vocab_offset + n_vocab), a width no "
+           "class has and a row off this rank write a zero row. The classes have distinct widths."),
     SCHEMA("ple_gate", pPleGate, oPleGate,
            "PLE's gate. K = grouped_rmsnorm(k) * (w_key + wadd) and Q likewise over `q`, one rsqrt "
            "per n-wide stream and one gain across all hc*n; s[c] = sum_d K[c][d]*Q[c][d] / sqrt(n); "
@@ -3428,6 +3508,13 @@ static const RadOpSchema kSchemas[] = {
            "The split COUNT changes, so a row here is not bit-identical to the same row split; "
            "both are exact. An op name of its own so every other caller keeps the split and "
            "its bits."),
+    /* gemm_nt_q's params and operands under a name of its own: `y` is F32, and a caller of
+     * gemm_nt_q declares a bf16 buffer the f32 rows would misread. */
+    SCHEMA("gemm_nt_q_f32", pGemmNtQ, oGemmNtQ,
+           "gemm_nt_q with an F32 `y`: each output the f32 value the gemm_nt_q row it twins rounds "
+           "to bf16 (the same split, staging, accumulation order and fold; only the store differs), "
+           "so bf16(y) is that row's bytes. For a reader of the unrounded product, such as the "
+           "down projection's gated quantiser after a gate_up GEMM."),
     SCHEMA("gemm_nt_q_bias", pGemmNtQBias, oGemmNtQBias,
            "gemm_nt_q with a per-column bias added to the f32 product before its one rounding."),
     SCHEMA("dequant_w4", pDequantW4, oDequantW4,
@@ -3535,6 +3622,12 @@ static const RadOpSchema kSchemas[] = {
            "Hadamard of the bf16 norm output, then int8 codes per (row, `group`). `out_bf16` "
            "receives the UNROTATED norm output. Pairs only with an i8 weight stored rotated "
            "(dtype i8a8h); byte-identical to the norm and had_quant_act_i8g."),
+    SCHEMA("rmsnorm_had_quant_i8g_r32", pRmsNormHadQuantI8gR32, oRmsNormHadQuantI8gR32,
+           "rmsnorm_had_quant_i8g with the residual stream also kept in f32: `res32` [M, n] f32 "
+           "is read and written, `res32 += x` stays unrounded, `residual` receives its bf16 "
+           "rounding and the norm is taken of the f32 value; without `residual`, x seeds "
+           "`res32`. `f32` & 1 (default 3) takes the codes from the f32 norm output. Not the "
+           "unfused chain's bytes, by design."),
     SCHEMA("rmsnorm_quant_i8", pRmsNormQuantI8, oRmsNormQuantI8,
            "RMS norm and the per-row int8 quantiser the w4a8 skinny GEMM reads, in one pass; with "
            "a residual the norm is of residual + x (+ a post-norm of x, x a scalar), stored back."),
@@ -3583,6 +3676,21 @@ static const RadOpSchema kSchemas[] = {
            "and had_quant_act_i8g's quantiser, in one pass. `out_bf16` receives the UNROTATED "
            "product. Pairs only with an i8 weight stored rotated (dtype i8a8h); byte-identical "
            "to the product and had_quant_act_i8g."),
+    /* gated_had_quant_i8g's params and operands, under its own name: the codes are not the
+     * pair's bytes, and that schema (gated_quant_fp8's) has no parameter to say so. */
+    SCHEMA("gated_had_quant_i8g_f32", pGatedQuantFp8, oGatedQuantFp8,
+           "gated_had_quant_i8g with the int8 codes taken of the f32 product instead of its bf16 "
+           "rounding: the same rotation and quantiser over the unrounded silu(a)*b or "
+           "sigmoid(a)*b. `out_bf16` still receives the UNROTATED product's bf16 rounding. Pairs "
+           "only with an i8 weight stored rotated (dtype i8a8h). Not the unfused chain's bytes, "
+           "by design."),
+    /* The same params and operands again: `gate_up` F32 (dtype f32), which no caller of the two
+     * above declares. */
+    SCHEMA("gated_had_quant_i8g_f32in", pGatedQuantFp8, oGatedQuantFp8,
+           "gated_had_quant_i8g_f32 over an F32 gate_up (an f32 gate_up GEMM's output, "
+           "gemm_nt_q_f32): silu(a)*b or sigmoid(a)*b of the f32 values, the codes and scales "
+           "had_quant_act_i8g's rule over that product, `out_bf16` its bf16 rounding. `dtype` is "
+           "the gate_up's (f32). On bf16-representable inputs, gated_had_quant_i8g_f32's bytes."),
     SCHEMA("gemm_nt_q_gated", pGemmNtQGated, oGemmNtQGated,
            "gemm_nt_q over a [2n, K] gate_up plane with gated_quant_fp8's pass folded into the "
            "epilogue: the outputs are the quantiser's E4M3 codes, its scale per (row, `group` "
@@ -3745,6 +3853,11 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("ar_rmsnorm_had_quant_i8g", pArRmsNormQuantFp8, oArRmsNormQuantFp8,
            "the two-rank all-reduce of x and rmsnorm_had_quant_i8g after it, in one kernel; "
            "either wire, as ar_rmsnorm_quant_fp8."),
+    SCHEMA("ar_rmsnorm_had_quant_i8g_r32", pArRmsNormHadQuantI8gR32, oArRmsNormHadQuantI8gR32,
+           "the two-rank all-reduce of x and rmsnorm_had_quant_i8g_r32 after it, in one kernel; "
+           "either wire. `f32` & 2 adds the exact wire's pair sum into `res32` before its bf16 "
+           "rounding (x still receives the rounding); the compressed wire's sum is added as "
+           "stored."),
     SCHEMA("ar_hc_write", pArHcWrite, oArHcWrite,
            "the all-reduce and the gated residual's write that follows it, in one kernel. Both "
            "wires at two ranks, the exact one at four."),
@@ -5141,6 +5254,10 @@ static const RadConstraint cSwigluClampedQuant[] = {
 static const RadConstraint cGatedHadQuantFp8[] = {
     C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
+/* gated_had_quant_i8g_f32in: the same over an f32 gate_up (`dtype` is its element) */
+static const RadConstraint cGatedHadQuantI8gF32in[] = {
+    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "f32"),
+};
 /* The narrow GEMM's row plus the fold's own constraints. `N DIV 256` is `nout DIV 128` on the
  * weight's extent: a block emits exactly one 128-column scale group. `act IN silu` because only
  * that arm is compiled (a sigmoid gate reaches `gate_quant_fp8`).
@@ -5681,6 +5798,8 @@ static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dty
  * stored row to 16 bytes instead (under 0.3% at K = 2560), so every multiple of 128 is served. */
 static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsVocab[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
+/* The class tables' gather: a workgroup a token and 128 columns, as embed_lookup_iqr's. */
+static const RadConstraint cEmbedVocab[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
 
 /* No tunable axes. */
 #define NOTUNE nullptr, 0, nullptr
@@ -5838,6 +5957,21 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r4d_rad_embed_lookup_iqr, nullptr, r4d_rad_layout_iqr_embed,
   r4d_rad_relayout_iqr_embed, r4d_shape_embed_lookup },
+
+{ "embed_lookup_vocab_iqr", "embed_lookup_vocab", "vocab",
+  "embed_lookup_iqr's gather over a table stored as width classes of the vocabulary's rows: one "
+  "launch a class, each workgroup (a token and 128 columns) finding its token's class and row "
+  "through vrow and decoding it as embed_lookup_iqr does where the class is its own; class 0's "
+  "launch writes the zero rows",
+  "n_embd a multiple of 128; up to four classes of distinct widths, a trellis class a multiple of "
+  "256 rows; a negative or out-of-range id, or one whose vrow names no class or a row off this "
+  "rank, writes a zero row",
+  "i32 tokens, each class an IQR table of embed_lookup_iqr's forms (its own form a class), i32 "
+  "vrow, bf16 output; each value as embed_lookup_iqr computes it from the class's table",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cEmbedVocab), NOTUNE,
+  nullptr, nullptr, r4d_rad_embed_lookup_vocab_iqr, nullptr, r4d_rad_layout_iqr_embed_vocab,
+  r4d_rad_relayout_iqr_embed_vocab, nullptr },
 
 { "embed_lookup_q_bf16", "embed_lookup_q", "vocab",
   "quantised embedding gather, four entries a thread",
@@ -8381,6 +8515,87 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_rad_layout_iqr, r4d_rad_relayout_iqr,
   nullptr, r4d_rad_unrelayout_iqr },
 
+/* gemm_nt_q_f32: the seven int8 and IQR rows above with an f32 `y`. Each is its parent's launch
+ * with the f32 store (the same kernels' arithmetic up to it), under the parent's constraints,
+ * priority, scratch and layout hooks, so a weight stored for one is the other's, and bf16 of each
+ * output is the parent's byte. Not chained: the narrow row is not in rad_kernel_chain's list. */
+{ "gemm_i8a8_nt_m16_f32", "gemm_nt_q_f32", "gemm",
+  "gemm_i8a8_nt_m16 with an f32 C: its narrow tile, staging, split and finisher, the f32 value "
+  "stored where it stores the bf16 one",
+  "gemm_i8a8_nt_m16's: M <= 64; K a multiple of 128; N a multiple of 16",
+  "as gemm_i8a8_nt_m16, F32 C: bf16(C) is gemm_i8a8_nt_m16's bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_M16,
+  ROW(cGemmNtI8A8M16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i8a8_m16_f32, r4d_rad_gemm_i8a8_m16_scratch,
+  r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
+  nullptr, r4d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8_tiled_f32", "gemm_nt_q_f32", "gemm",
+  "gemm_i8a8_tiled with an f32 C: the int8 prefill tile, the f32 value stored where it stores "
+  "the bf16 one",
+  "gemm_i8a8_tiled's: any M; K and N multiples of 128",
+  "as gemm_i8a8_tiled (dtypes i8a8, i8a8h, i8a8h32, i8a8h32x2), F32 C: bf16(C) is its bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtI8A8Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i8a8_tiled_f32, nullptr,
+  r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
+  nullptr, r4d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8_g32_tiled_f32", "gemm_nt_q_f32", "gemm",
+  "gemm_i8a8_g32_tiled with an f32 C",
+  "gemm_i8a8_g32_tiled's: group 32, dtype i8a8h32 and i8a8h32x2",
+  "as gemm_i8a8_g32_tiled, F32 C: bf16(C) is its bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtI8A8G32Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i8a8_tiled_f32, nullptr,
+  r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
+  nullptr, r4d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8_rb8_tiled_f32", "gemm_nt_q_f32", "gemm",
+  "gemm_i8a8_rb8_tiled with an f32 C",
+  "gemm_i8a8_rb8_tiled's: w_rb a multiple of 8",
+  "as gemm_i8a8_rb8_tiled, F32 C: bf16(C) is its bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED + 1,
+  ROW(cGemmNtI8A8Rb8Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i8a8_rb8_tiled_f32, nullptr,
+  r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
+  nullptr, r4d_rad_unrelayout_i8_block },
+
+{ "gemm_i8a8_rb32_tiled_f32", "gemm_nt_q_f32", "gemm",
+  "gemm_i8a8_rb32_tiled with an f32 C",
+  "gemm_i8a8_rb32_tiled's: w_rb a multiple of 32",
+  "as gemm_i8a8_rb32_tiled, F32 C: bf16(C) is its bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED + 2,
+  ROW(cGemmNtI8A8Rb32Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_i8a8_rb32_tiled_f32, nullptr,
+  r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block,
+  nullptr, r4d_rad_unrelayout_i8_block },
+
+{ "gemm_iqr_nt_m64_f32", "gemm_nt_q_f32", "gemm",
+  "gemm_iqr_nt_m64 with an f32 C: its GEMV, narrow tile (or the prefill tile it hands a form "
+  "without small-M kernels to), split and in-place slab map, the f32 value stored where it stores "
+  "the bf16 one",
+  "gemm_iqr_nt_m64's: M <= 64; K a multiple of 256; N a multiple of 16, and of a trellis's run",
+  "as gemm_iqr_nt_m64 (every form and activation dtype it serves; `b_ref` + `slab_off` writes the "
+  "rows into the linear's f32 output), F32 C: bf16(C) is its bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_M16,
+  ROW(cGemmNtIqrM64), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_iqr_m64_f32, r4d_rad_gemm_iqr_m64_scratch,
+  r4d_rad_layout_iqr, r4d_rad_relayout_iqr,
+  nullptr, r4d_rad_unrelayout_iqr },
+
+{ "gemm_iqr_tiled_f32", "gemm_nt_q_f32", "gemm",
+  "gemm_iqr_tiled with an f32 C: the weight decoded into the int8 fragment plane and the int8 "
+  "prefill tile (its rb8 / rb32 / row-f32 folds) over it, the f32 value stored where it stores "
+  "the bf16 one",
+  "gemm_iqr_tiled's: any M; K a multiple of 256 and N of 128",
+  "as gemm_iqr_tiled, F32 C: bf16(C) is its bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtIqrTiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_iqr_tiled_f32, r4d_rad_gemm_iqr_tiled_scratch,
+  r4d_rad_layout_iqr, r4d_rad_relayout_iqr,
+  nullptr, r4d_rad_unrelayout_iqr },
+
 /* Band read off the entry point's own rejection tests, not a kernel-side row. */
 { "gemm_w8a8_nt_m64", "gemm_nt_q", "gemm",
   "skinny GEMM with an 8-bit weight and an 8-bit activation: the promoted linears of the INT4 "
@@ -9092,6 +9307,24 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_rmsnorm_had_quant_i8g },
 
+/* The same kernel with the residual stream also kept in f32 (`res32`, the kernel's `sh`). No
+ * fusion hook: no chain of conventional ops keeps an f32 stream, so there is nothing exact to
+ * declare. */
+{ "rmsnorm_had_quant_i8g_r32", "rmsnorm_had_quant_i8g_r32", "quant",
+  "rmsnorm_had_quant_i8g with the residual stream also kept in f32: the add accumulates in res32 "
+  "unrounded, the residual receives its bf16 rounding and the norm is taken of the f32 value; "
+  "without a residual the input seeds res32",
+  "n a multiple of 128 -- a rotation block cannot straddle the end of a row; one workgroup per row "
+  "and two passes over it, as rmsnorm_quant_fp8; the gain is f32 or bf16; group 128; res32 [M, n] "
+  "with tight rows; an optional residual may ALIAS out_bf16",
+  "bf16 in, int8 out with an f32 scale per (row, 128 columns), an optional bf16 out of the "
+  "UNROTATED norm output and the f32 stream in and out; with `f32` & 1 the codes are taken over "
+  "the rotated F32 norm output, else over its bf16 rounding",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cRmsNormHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r4d_rad_rmsnorm_had_quant_i8g_r32, nullptr, nullptr, nullptr,
+  r4d_shape_rmsnorm_had_quant_i8g_r32 },
+
 { "gated_quant_fp8", "gated_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass; `act` silu is "
   "down_proj's input and sigmoid is a gated o_proj's",
@@ -9136,6 +9369,37 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cGatedHadQuantFp8), NOTUNE,
   nullptr, nullptr, r4d_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_gated_had_quant_i8g },
+
+/* The same kernel with the codes taken of the f32 product (the kernel's `qf32` & 1). The operands
+ * are its parent's, so is the shape. No fusion hook: no chain of conventional ops quantises an
+ * unrounded product, so there is nothing exact to declare. */
+{ "gated_had_quant_i8g_f32", "gated_had_quant_i8g_f32", "quant",
+  "gated_had_quant_i8g with the int8 codes taken of the f32 product instead of its bf16 rounding",
+  "n a multiple of 128 -- a rotation block cannot straddle the end of a row; the gated operand is "
+  "[M][2n], gate then up; no reduction across the row, so no barrier; group 128, both the "
+  "rotation width and the scale's block width; strides in elements",
+  "bf16 in, int8 out with an f32 scale per (row, 128 columns) and an optional bf16 out that "
+  "receives the UNROTATED product's bf16 rounding; the codes are taken over the rotated F32 "
+  "product",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGatedHadQuantFp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_gated_had_quant_i8g_f32, nullptr, nullptr, nullptr,
+  r4d_shape_gated_had_quant_i8g },
+
+/* The same kernel over an f32 gate_up (its GT float, `qf32` 1), at every variant the f32 row
+ * serves. No fusion hook, as above. */
+{ "gated_had_quant_i8g_f32in", "gated_had_quant_i8g_f32in", "quant",
+  "gated_had_quant_i8g_f32 over an f32 gate_up: the gated product of the f32 values, the 128-wide "
+  "Hadamard and the int8 quantiser over it, in one pass",
+  "gated_had_quant_i8g_f32's: n a multiple of 128; the gated operand is [M][2n], gate then up; "
+  "group 128; strides in elements",
+  "f32 in, int8 out with an f32 scale per (row, 128 columns) (or the variant's, as the f32 row), "
+  "an optional bf16 out that receives the UNROTATED product's bf16 rounding; the codes are taken "
+  "over the rotated F32 product",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGatedHadQuantI8gF32in), NOTUNE,
+  nullptr, nullptr, r4d_rad_gated_had_quant_i8g_f32in, nullptr, nullptr, nullptr,
+  r4d_shape_gated_had_quant_i8g_f32in },
 
 { "gate_quant_fp8", "gate_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass, with the gate in "
@@ -9423,6 +9687,23 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cArRmsNormHadQuantI8g), ROW(tAr), nullptr,
   r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_ar_rmsnorm_had_quant_i8g },
+
+/* The same kernel with the residual stream also kept in f32, as rmsnorm_had_quant_i8g_r32. */
+{ "ar_rmsnorm_had_quant_i8g_r32", "ar_rmsnorm_had_quant_i8g_r32", "quant",
+  "the two-rank all-reduce and rmsnorm_had_quant_i8g_r32 after it in one kernel: the residual "
+  "stream also kept in f32, the exact wire's pair sum added into it before its bf16 rounding "
+  "(`f32` & 2)",
+  "exactly 2 ranks; n a multiple of 128 (a rotation block cannot straddle a row) and x unpitched; "
+  "group 128; a block owns whole ROWS, so the block count is clamped to M; either wire, chosen by "
+  "`wire` -- the rotated 6-bit payload pads a row's partial last 512-element chunk, and its sum "
+  "reaches res32 as stored to x; res32 [M, n] with tight rows; residual and out_bf16 may be null",
+  "bf16 in, int8 out with an f32 scale per (row, 128 columns), an optional bf16 out of the "
+  "UNROTATED norm output and the f32 stream in and out; x receives the reduced sum rounded to "
+  "bf16 as ar_rmsnorm_had_quant_i8g's does",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArRmsNormHadQuantI8g), ROW(tAr), nullptr,
+  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g_r32, nullptr, nullptr,
+  nullptr, r4d_shape_ar_rmsnorm_had_quant_i8g_r32 },
 
 { "ar_rmsnorm_post_quant_fp8", "ar_rmsnorm_post_quant_fp8", "quant",
   "the two-rank all-reduce, a post-norm of the reduced sum, the residual add, RMS norm and "
@@ -9921,6 +10202,16 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGenBf16), NOTUNE,
   nullptr, nullptr, r4d_rad_gather_cols3 },
+
+/* The same at f32 (four-byte elements moved as bits): the slab planes of a linear whose slabs run
+ * gemm_nt_q_f32. */
+{ "gather_cols3_f32", "gather_cols3", "elem",
+  "a row's columns from up to three f32 sources by a 16-bit index into their concatenation",
+  "any M and n, row pitches honoured",
+  "f32",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenF32), NOTUNE,
+  nullptr, nullptr, r4d_rad_gather_cols3_f32 },
 
 { "lane_gather_w32", "lane_gather", "elem",
   "each entry's rows out of its lane",

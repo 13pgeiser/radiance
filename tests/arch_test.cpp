@@ -9421,9 +9421,12 @@ int w8a8_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx
 
 }  /* namespace */
 
-/* The `_had_quant_i8g` producers, which libr4d serves and libref does not. */
+/* The `_had_quant_i8g` producers, which libr4d serves and libref does not, the norms' `_r32`
+ * forms (the f32 residual stream) and the gated product's `_f32` one (its codes of the f32
+ * product, beside that stream). */
 const char* const kW8a8Fused[] = { "rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g",
-                                   "gated_had_quant_i8g" };
+                                   "gated_had_quant_i8g", "rmsnorm_had_quant_i8g_r32",
+                                   "ar_rmsnorm_had_quant_i8g_r32", "gated_had_quant_i8g_f32" };
 
 /* Where the `_had_quant_i8g` producers are not served, every trunk linear of a rotated int8
  * container is an i8a8h GEMM right behind its own had_quant_act_i8g, at one rank and two: 2
@@ -9458,13 +9461,87 @@ TEST(qwen35_w8a8_serves_every_trunk_linear_rotated_int8) {
     }
 }
 
+/* A container may store the delta net's decay and beta projections (blk.N.ssm_ab.weight, 96 x
+ * 5120, bf16 in the checkpoint) as a rotated int8 grid too: the block then reads the pair at i8a8h
+ * over the norm's codes, one more gemm_nt_q a delta-net layer, and declares no bf16 gemm_nt for
+ * it. The quantised pair is whole on every rank (a trellis line's 16-row tiles are not cut at a
+ * rank's heads), declared over 1..64 rows and issued a slice at a time; with the pair bf16 the
+ * gemm_nt stays, as every container before had it. */
+TEST(qwen35_w8a8_reads_the_delta_nets_a_b_projection_at_int8_where_the_container_stores_it_so) {
+    MetaKV mk = q35w8a8_meta();
+    for (int world : { 1, 2 }) {
+        int nt[2] = { 0, 0 }, rot[2] = { 0, 0 };
+        for (int i8ab : { 0, 1 }) {
+            RadBuilder b;
+            w8a8_encs(&b);
+            if (i8ab) {
+                RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+                rad_enc_copy_str(e.transform, "fwht128");
+                b.encs.push_back({ "ssm_ab.weight", e });
+            }
+            RadBuildCtx ctx = build_ctx(0, world);
+            REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+            nt[i8ab] = count_op(b, "gemm_nt");
+            /* whole on every rank: at two ranks its rows go to a buffer of every head's */
+            CHECK_EQ(find_b(b, "blk.0.gdn_ab_all") != nullptr, i8ab == 1 && world == 2);
+            for (const RecOp& o : b.ops) rot[i8ab] += o.op == "gemm_nt_q" && pstr(&o, "dtype") == "i8a8h";
+        }
+        CHECK(nt[0] >= 6);
+        CHECK_EQ(rot[1], rot[0] + 6);
+        CHECK_EQ(nt[1], nt[0] - 6);
+    }
+}
+
+/* A trellis line under one scale a row (libquant's block=1x*) may hold those scales as halves, two
+ * bytes a row where f32 takes four (`scale=f16`: rad-convert's narrowing of a converted line). The
+ * plugin declares the line's scale view at the plane's own dtype either way, so the loader hands
+ * libr4d the rows as they are stored and its kernels widen a row's scale where they multiply it
+ * in (r4d_iqr.h's Form::rs16). */
+TEST(qwen35_w8a8_declares_a_trellis_lines_row_scales_at_the_width_they_are_stored_in) {
+    MetaKV mk = q35w8a8_meta();
+    for (uint32_t sdt : { (uint32_t)RAD_F32, (uint32_t)RAD_F16 }) {
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadEncoding e;
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", RAD_U3, 1, 1);
+        rad_enc_add_plane(&e, "scale", sdt, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1, 20);
+        REQUIRE(t >= 0);
+        e.plane[t].block[0] = 1024;
+        e.plane[t].block[1] = 1;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        REQUIRE(rad::arch::linear_w8h_rowf(e));
+        REQUIRE(rad::arch::linear_w8h_form(e) == rad::arch::W8hForm::Trellis);
+        bool put = false;
+        for (auto& en : b.encs)
+            if (std::string(en.first) == "ffn_down.weight") { en.second = e; put = true; }
+        REQUIRE(put);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int n = 0;
+        for (const RecWeight& w : b.weights)
+            if (w.name.size() > 14 && w.name.compare(w.name.size() - 14, 14, "ffn_down.scale") == 0) {
+                CHECK_EQ(w.d.dtype, sdt);
+                ++n;
+            }
+        CHECK(n >= 8);
+    }
+}
+
 /* Where they are served, the norms and the gated product write had_quant_act_i8g's codes into the
  * int8 pair, and the projections reading them declare no quantiser: had_quant_act_i8g is left only
  * before the attention and delta-net output projections (2 + 6), every norm is the rotated twin (at
  * two ranks with its fused all-reduce form beside it), and every feed-forward's product is
- * gated_had_quant_i8g. No E4M3 norm or gated quantiser is left, and the 36 GEMMs are unchanged. */
+ * gated_had_quant_i8g. No E4M3 norm or gated quantiser is left, and the 36 GEMMs are unchanged.
+ * With the residual stream in bf16 (quantization_config.f32_residual 0), so the norms are the
+ * plain twins; the f32 stream's forms are the next test's. */
 TEST(qwen35_w8a8_feeds_its_rotated_codes_from_the_producers_where_libr4d_serves_them) {
     MetaKV mk = q35w8a8_meta();
+    mk.set("quantization_config.f32_residual", "0");
     for (int world : { 1, 2 }) {
         RadBuilder b;
         w8a8_encs(&b);
@@ -9481,6 +9558,159 @@ TEST(qwen35_w8a8_feeds_its_rotated_codes_from_the_producers_where_libr4d_serves_
             CHECK_EQ(count_op(b, op), 0);
         CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g") > 0, world == 2);
     }
+}
+
+/* By default (quantization_config.f32_residual 1), where the loaded library declares the norms'
+ * `_r32` forms, the trunk keeps its residual stream in f32 too: one [max_tok, n_embd] f32 buffer
+ * `x32`, and every trunk norm the `_r32` twin at `f32` 3 (at two ranks its fused all-reduce forms
+ * too), each writing `x32` and reading it exactly where it folds a delta in; layer 0's mixer, with
+ * nothing to fold, only seeds it. Every trunk feed-forward's gate_up GEMM writes its product in f32
+ * (gemm_nt_q_f32 into one [max_tok, 2 n_ff] f32 buffer `gate_up32`) and its gated quantiser reads
+ * it (gated_had_quant_i8g_f32in, dtype f32), so the down projection's codes are of the f32 product
+ * of unrounded halves. The MTP head keeps its own bf16 stream: its norms are the plain twins and
+ * touch no `x32`, and its gated product is the plain op. Off when the container says 0, or a
+ * library lacks either norm form (at two ranks the all-reduce one too): the plain twins and gated
+ * products, no buffers, and no undeclared op asked for. A library without gemm_nt_q_f32 or
+ * gated_had_quant_i8g_f32in, or RADIANCE_GATE_UP_BF16=1, keeps the f32 stream with the bf16
+ * gate_up and gated_had_quant_i8g_f32; one without that either, the plain gated product. */
+TEST(qwen35_w8a8_keeps_its_residual_stream_in_f32_where_libr4d_serves_the_r32_norms) {
+    auto has = [](const std::vector<rad_buf>& v, rad_buf h) {
+        return std::find(v.begin(), v.end(), h) != v.end();
+    };
+    auto handle = [](const RadBuilder& b, const char* name) {
+        for (size_t i = 0; i < b.bufs.size(); ++i)
+            if (b.bufs[i].name == name) return (rad_buf)(i + 1);
+        return (rad_buf)0;
+    };
+    MetaKV mk = q35w8a8_meta();
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadBuildCtx ctx = build_ctx(0, world);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const rad_buf x32 = handle(b, "x32");
+        REQUIRE(x32 != 0);
+        const RadBufDecl& d = b.bufs[x32 - 1].d;
+        CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(d.rank, 2u);
+        CHECK_EQ(d.shape[0], (int64_t)ctx.max_tok);
+        CHECK_EQ(d.shape[1], (int64_t)5120);
+        CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g_r32"), 8 + 8);
+        CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 0);
+        CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g"), 0);
+        CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g_r32") > 0, world == 2);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g_f32in"), 8);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g_f32"), 0);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 0);
+        const rad_buf gu32 = handle(b, "gate_up32");
+        REQUIRE(gu32 != 0);
+        const RadBufDecl& gd = b.bufs[gu32 - 1].d;
+        CHECK_EQ(gd.dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(gd.rank, 2u);
+        CHECK_EQ(gd.shape[0], (int64_t)ctx.max_tok);
+        int gemm32 = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op == "gemm_nt_q_f32") {
+                ++gemm32;
+                CHECK(has(o.writes, gu32));
+                CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+            } else if (o.op == "gated_had_quant_i8g_f32in") {
+                CHECK(has(o.reads, gu32));
+                CHECK_EQ(pstr(&o, "dtype"), std::string("f32"));
+            }
+        }
+        CHECK_EQ(gemm32, 8);
+        int seeds = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "rmsnorm_had_quant_i8g_r32" && o.op != "ar_rmsnorm_had_quant_i8g_r32")
+                continue;
+            CHECK_EQ(pint(&o, "f32"), 3);
+            CHECK(has(o.writes, x32));
+            /* the input alone, or the input, the stream and the copy */
+            const bool seed = o.reads.size() == 1;
+            CHECK(seed || o.reads.size() == 3);
+            CHECK_EQ(has(o.reads, x32), !seed);
+            seeds += seed && o.op == "rmsnorm_had_quant_i8g_r32";
+        }
+        CHECK_EQ(seeds, 1);
+    }
+    {
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen35_w8a8::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+        const rad_buf x32 = handle(b, "x32");
+        REQUIRE(x32 != 0);
+        CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g_r32"), 8 + 8);
+        int head = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "rmsnorm_had_quant_i8g") continue;
+            ++head;
+            CHECK(!has(o.reads, x32) && !has(o.writes, x32));
+        }
+        CHECK(head > 0);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g_f32in"), 8);
+        CHECK_EQ(count_op(b, "gemm_nt_q_f32"), 8);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g_f32"), 0);
+        CHECK(count_op(b, "gated_had_quant_i8g") > 0);
+    }
+    struct Off { const char* undeclared; bool meta_off; int world; };
+    for (const Off& f : { Off{ nullptr, true, 1 }, Off{ nullptr, true, 2 },
+                          Off{ "rmsnorm_had_quant_i8g_r32", false, 1 },
+                          Off{ "ar_rmsnorm_had_quant_i8g_r32", false, 2 } }) {
+        MetaKV mo = q35w8a8_meta();
+        if (f.meta_off) mo.set("quantization_config.f32_residual", "0");
+        RadBuilder b;
+        if (f.undeclared) b.undeclared.insert(f.undeclared);
+        w8a8_encs(&b);
+        RadBuildCtx ctx = build_ctx(0, f.world);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen35_w8a8::declare(&b, mo.meta(), &ctx); }), RAD_OK);
+        CHECK(find_b(b, "x32") == nullptr);
+        CHECK(find_b(b, "gate_up32") == nullptr);
+        CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 8 + 8);
+        CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g_r32"), 0);
+        CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g_r32"), 0);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 8);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g_f32"), 0);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g_f32in"), 0);
+        CHECK_EQ(count_op(b, "gemm_nt_q_f32"), 0);
+        CHECK(b.asked_undeclared.empty());
+    }
+    /* the f32 stream with the bf16 gate_up product: a library without either f32 gate_up op, the
+     * container's quantization_config.gate_up_f32 0, or the environment's switch (either name);
+     * then without the f32 gated form too, the plain gated product */
+    struct Gu { std::vector<const char*> undeclared; const char* env; const char* gated; bool meta_off; };
+    for (const Gu& u : { Gu{ { "gemm_nt_q_f32" }, nullptr, "gated_had_quant_i8g_f32", false },
+                         Gu{ { "gated_had_quant_i8g_f32in" }, nullptr, "gated_had_quant_i8g_f32", false },
+                         Gu{ {}, "RADIANCE_GATE_UP_BF16=1", "gated_had_quant_i8g_f32", false },
+                         Gu{ {}, "RADIANCE_GATE_UP_F32=0", "gated_had_quant_i8g_f32", false },
+                         Gu{ {}, nullptr, "gated_had_quant_i8g_f32", true },
+                         Gu{ { "gated_had_quant_i8g_f32in", "gated_had_quant_i8g_f32" }, nullptr,
+                             "gated_had_quant_i8g", false } })
+        for (int world : { 1, 2 }) {
+            MetaKV mg = q35w8a8_meta();
+            if (u.meta_off) mg.set("quantization_config.gate_up_f32", "0");
+            RadBuilder b;
+            for (const char* op : u.undeclared) b.undeclared.insert(op);
+            w8a8_encs(&b);
+            RadBuildCtx ctx = build_ctx(0, world);
+            std::string ek, ev;
+            if (u.env) {
+                ek.assign(u.env, std::strchr(u.env, '='));
+                ev = std::strchr(u.env, '=') + 1;
+                setenv(ek.c_str(), ev.c_str(), 1);
+            }
+            const int rc = stderr_of_rc([&] { return qwen35_w8a8::declare(&b, mg.meta(), &ctx); });
+            if (u.env) unsetenv(ek.c_str());
+            REQUIRE_EQ(rc, RAD_OK);
+            CHECK(find_b(b, "x32") != nullptr);
+            CHECK(find_b(b, "gate_up32") == nullptr);
+            CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g_r32"), 8 + 8);
+            CHECK_EQ(count_op(b, u.gated), 8);
+            CHECK_EQ(count_op(b, "gemm_nt_q_f32"), 0);
+            CHECK_EQ(count_op(b, "gated_had_quant_i8g_f32in"), 0);
+            CHECK(b.asked_undeclared.empty());
+        }
 }
 
 /* What the int8 build refuses: a trunk that is not int8 (no stated encoding, which a block-fp8
@@ -11012,22 +11242,22 @@ struct ArchCases {
             qwen35_bf16::step, 0, {}, 0xf82117051023e608ull);
         add("qwen35_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            qwen35_fp8::step, 3, {}, 0x958b83102809266bull);
+            qwen35_fp8::step, 3, {}, 0x4898ef9cc8e0b893ull);
         add("qwen35_fp8 + MTP, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
+            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0xf21d1c6a371d511cull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x60d33ded99aa451eull);
+            qwen35_fp8::step, 7, {}, 0x2992d636ff582cf6ull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0xb87d6eb81afb0cafull);
+            qwen35_w8a8::step, 7, {}, 0x767d23279cd90e68ull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x85fc45d0f2501639ull);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xc2b702ea31b3e42aull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
-            qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
+            qwen35moe_fp8::step, 3, {}, 0x1cfac6e9a3f75ed0ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
             qwen4exp_fp8::step, 3, {}, 0x9454e9dff6db286bull);
@@ -11770,10 +12000,10 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
         { "qwen4exp_fp8", 2, 1, 0x4bc19e44d0743e49ull, 0x959ef6b7c6f57d8bull },
         { "qwen4exp_fp8", 4, 0, 0xea29df78a9297c5cull, 0xfbe74f2b9d7020bfull },
         { "qwen4exp_fp8", 4, 3, 0x1e4ba87a0d9619f4ull, 0x36df57cac613c6cfull },
-        { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
-        { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
-        { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
-        { "qwen35moe_fp8", 2, 0, 0x46d061a0de9a8933ull, 0x4a597c66b5868eeeull },
+        { "qwen35_fp8", 1, 0, 0xa360654a89e3ded2ull, 0xa7ec3cf6252cd441ull },
+        { "qwen35_fp8", 2, 1, 0x476bbaa8f0d4b903ull, 0xdd5d65ef158c4136ull },
+        { "qwen35moe_fp8", 1, 0, 0x43ed5aed10827a22ull, 0x2b5989b2a6dbc7dfull },
+        { "qwen35moe_fp8", 2, 0, 0xdd2365721655cd7bull, 0x4a597c66b5868eeeull },
     };
     for (const Case& cs : cases) {
         RadBuilder b;

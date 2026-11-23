@@ -154,6 +154,16 @@ struct Model {
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_hout = 0, b_logits = 0;
     ActFP8  a_h{};
+    /* The residual stream also in f32, [max_tok, n_embd] (qwen35_w8a8 only): the trunk's norms are
+     * then the `_r32` forms, which add each block's delta into it unrounded and normalise the f32
+     * value, `b_x` keeping its bf16 rounding for every other reader. 0 where it is off: the
+     * container's quantization_config.f32_residual (`f32_res`, default 1) said 0, or the norms do
+     * not write rotated int8 codes, or no loaded library declares the `_r32` forms. */
+    rad_buf b_x32 = 0;
+    int     f32_res = 0;
+    /* The container's quantization_config.gate_up_f32 (default 1): 0 keeps the feed-forwards'
+     * gate_up product bf16 beside the f32 stream (b_gate_up32 never declared). */
+    int     gu_f32 = 1;
     /* full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0;
     /* [rope_table_rows, n_rot] f32, the rope cos/sin every attention layer reads: one fill per
@@ -166,6 +176,10 @@ struct Model {
     rad_buf b_gdec = 0, b_beta = 0, b_kkt = 0;
     /* feed-forward */
     rad_buf b_gate_up = 0;
+    /* [max_tok, 2 * n_ff] f32, gate_up's unrounded product beside the f32 stream (MlpFP8::gu32);
+     * 0 where it is off (no b_x32, no loaded library declaring gemm_nt_q_f32 and
+     * gated_had_quant_i8g_f32in, or RADIANCE_GATE_UP_BF16=1). */
+    rad_buf b_gate_up32 = 0;
     ActFP8  a_ffn{};
 #if QWEN35_MOE
     /* The routed expert path's intermediates. `moe_rows` tall, not max_tok, because expert planes
@@ -214,6 +228,12 @@ struct Model {
     int        n_vcls = 0;
     rad_weight w_vw[MAX_VCLS] = {}, w_vs[MAX_VCLS] = {}, w_vi[MAX_VCLS] = {}, w_vrow = 0;
     int64_t    vcls_rows[MAX_VCLS] = {};
+    /* A vocabulary-weighted embedding (embed_lookup_vocab): its width classes and this rank's rows
+     * of each, and the map from each id of this rank's slice to its class width and row. */
+    enum { MAX_ECLS = 4 };
+    int        n_ecls = 0;
+    rad_weight w_ew[MAX_ECLS] = {}, w_erow = 0;
+    int64_t    ecls_rows[MAX_ECLS] = {};
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
     /* Set by a plugin built over this one whose head answers a request from its words
      * (RadBatch::plugin_words): a `fill` of the logits rows that plugin declared. A step every
@@ -557,6 +577,39 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: quantization_config.act_group %lld: 128 or 32\n",
                 (long long)m.g.act_group);
         return RAD_E_UNSUPPORTED;
+    }
+    /* rad-convert --set quantization_config.f32_residual=0 turns off the trunk's f32 residual
+     * stream (on by default; see b_x32). RADIANCE_F32_RESIDUAL=0|1 overrides the container's, for
+     * measuring. */
+    m.f32_res = (int)rad_meta_geti(meta, "quantization_config.f32_residual", 1);
+    if (const char* e = getenv("RADIANCE_F32_RESIDUAL"); e && *e) {
+        const int v = atoi(e);
+        fprintf(stderr, "radiance: RADIANCE_F32_RESIDUAL=%d overrides "
+                        "quantization_config.f32_residual=%d\n", v, m.f32_res);
+        m.f32_res = v;
+    }
+    if (m.f32_res != 0 && m.f32_res != 1) {
+        fprintf(stderr, "radiance: quantization_config.f32_residual %d: 0 or 1\n", m.f32_res);
+        return RAD_E_INVAL;
+    }
+    /* rad-convert --set quantization_config.gate_up_f32=0 keeps the feed-forwards' gate_up product
+     * bf16 beside the f32 stream (on by default; see b_gate_up32). It pays where the trunk's
+     * weights are close to the reference (Qwen3.8-27B at the Small size) and costs about 3% of a
+     * long prompt's prefill, so a coarser entry turns it off. RADIANCE_GATE_UP_F32=0|1 overrides
+     * the container's, for measuring; RADIANCE_GATE_UP_BF16=1 means RADIANCE_GATE_UP_F32=0. */
+    m.gu_f32 = (int)rad_meta_geti(meta, "quantization_config.gate_up_f32", 1);
+    if (const char* e = getenv("RADIANCE_GATE_UP_F32"); e && *e) {
+        const int v = atoi(e);
+        fprintf(stderr, "radiance: RADIANCE_GATE_UP_F32=%d overrides quantization_config.gate_up_f32=%d\n",
+                v, m.gu_f32);
+        m.gu_f32 = v;
+    } else if (const char* g = getenv("RADIANCE_GATE_UP_BF16"); g && *g && atoi(g)) {
+        fprintf(stderr, "radiance: RADIANCE_GATE_UP_BF16=%s keeps gate_up's product bf16\n", g);
+        m.gu_f32 = 0;
+    }
+    if (m.gu_f32 != 0 && m.gu_f32 != 1) {
+        fprintf(stderr, "radiance: quantization_config.gate_up_f32 %d: 0 or 1\n", m.gu_f32);
+        return RAD_E_INVAL;
     }
 #endif
 
@@ -917,6 +970,42 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_h.q8_fed = m.a_h.q8_rot = true;
     if (rad_op_declared(b, "gated_had_quant_i8g"))
         m.a_ffn.q8_fed = m.a_ffn.q8_rot = true;
+
+    /* ---- the residual stream in f32 (quantization_config.f32_residual), beside `x`, where the
+     * norms write the rotated codes and the loaded library declares their `_r32` forms. Each fused
+     * norm then adds its block's delta into the copy unrounded (at two ranks the exact wire's pair
+     * sum before its rounding; the six-bit wire's sum arrives rounded), stores the sum's bf16
+     * rounding into `x`, normalises the f32 value and takes the codes of the f32 norm output
+     * (NormQuantFP8::f32, 3), so the stream the norms read is not rounded to bf16 at every block.
+     * `x` keeps the bf16 stream for its other readers (a drafter's tap, the last layer's add, the
+     * final norm), which stay bf16; the norm after a tap, unfolded, seeds the copy again from `x`.
+     * The same blocks' gated products take the down projection's codes of the f32 product where
+     * the library also declares gated_had_quant_i8g_f32 (GateQuantFP8::f32_codes, set from the
+     * Wire's x32), else of its bf16 rounding as before. Elsewhere the stream stays bf16, with one
+     * note. */
+    if (m.f32_res) {
+        if (m.a_h.q8_fed && m.a_h.q8_rot && rad_op_declared(b, "rmsnorm_had_quant_i8g_r32") &&
+            (g.world != 2 || rad_op_declared(b, "ar_rmsnorm_had_quant_i8g_r32"))) {
+            m.b_x32 = decl_b(b, nm.f("x32"), RAD_F32, {g.max_tok, g.n_embd});
+            if (!m.b_x32) return RAD_E_INVAL;
+#if !QWEN35_MOE
+            /* With the f32 stream, the feed-forwards' gate_up product in f32 too (MlpFP8::gu32):
+             * the GEMM's output and the SwiGLU product unrounded before the down projection's
+             * codes, where a loaded library declares gemm_nt_q_f32 and gated_had_quant_i8g_f32in
+             * and the container's gate_up_f32 (m.gu_f32) is on. */
+            if (m.gu_f32 && rad_op_declared(b, "gemm_nt_q_f32") &&
+                rad_op_declared(b, "gated_had_quant_i8g_f32in")) {
+                m.b_gate_up32 = decl_b(b, nm.f("gate_up32"), RAD_F32, {g.max_tok, 2 * g.n_ff});
+                if (!m.b_gate_up32) return RAD_E_INVAL;
+            }
+#endif
+        } else if (ctx->rank == 0) {
+            fprintf(stderr, "radiance: " QWEN35_STR(QWEN35_NS) ": the residual stream stays bf16, "
+                            "though quantization_config.f32_residual asks for f32: %s\n",
+                    m.a_h.q8_fed ? "no loaded kernel library declares the norms' _r32 forms"
+                                 : "the trunk's norms do not write rotated int8 codes here");
+        }
+    }
 #endif
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
@@ -962,10 +1051,42 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                               nm.ckpt("model.language_model.embed_tokens.weight")));
 
+    /* A vocabulary-weighted embedding, where the model holds one in place of token_embd.weight:
+     * the rows in classes of one width each by how often their token occurs,
+     * `token_embd.k<B>.weight` in any form embed_lookup_iqr reads, and `token_embd.vrow`
+     * [n_vocab, 1] each id's class width (top four bits) and row in its class's whole tensor
+     * (libr4d's embed_lookup_vocab; the head's convention). Each class is row-sharded like the
+     * table, the converter keeping an id's row among its own rank's rows, so a rank gathers the
+     * ids of its slice from its rows and the reduction below sums the ranks as before. */
+    for (int B = 5; B >= 2; --B) {
+        const char* wn = nm.f("token_embd.k%d.weight", B);
+        RAD_ARCH_TRY(map_copy(b, wn, nm.ckpt("model.language_model.embed_tokens.k%d.weight", B)));
+        RadEncoding e{};
+        int64_t shp[RAD_MAX_RANK] = {};
+        if (rad_weight_encoding(b, wn, &e, shp, nullptr) != RAD_OK) continue;
+        if (m.n_ecls == Model::MAX_ECLS || shp[0] % (256 * g.world) || shp[1] != g.n_embd ||
+            rad_enc_is(&e, "plain")) {
+            fprintf(stderr, "radiance: '%s' is not an embedding class this build reads (at most %d "
+                            "quantised classes, rows a multiple of 256 a rank)\n", wn,
+                    (int)Model::MAX_ECLS);
+            return RAD_E_SHAPE;
+        }
+        const int64_t n = shp[0] / g.world;
+        const int k = m.n_ecls++;
+        m.w_ew[k] = decl_view(b, wn, nullptr, nullptr, e.plane[0].dtype, {n, g.n_embd},
+                              RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.ecls_rows[k] = n;
+    }
+    if (m.n_ecls) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.vrow"),
+                              nm.ckpt("model.language_model.embed_tokens.vrow")));
+        m.w_erow = decl_w(b, nm.f("token_embd.vrow"), RAD_I32, {g.n_vocab, 1}, RAD_ACCESS_VOCAB,
+                          RAD_SHARD_ROW, grp_model());
+    }
     /* A table stored on the int8 grid (int8 or narrower codes and a bf16 scale per row and 128
-     * columns) is declared over all its planes at the codes' dtype; the gather's layout widens it
-     * to bf16 at load. */
-    {
+     * columns) is declared over all its planes at the codes' dtype; the gather reads them as
+     * they are (embed_lookup_iqr). */
+    if (!m.n_ecls) {
         RadEncoding te{};
         const bool q = weight_enc(b, nm.f("token_embd.weight"), &te) && !rad_enc_is(&te, "plain");
         m.w_tok = q ? decl_view(b, nm.f("token_embd.weight"), nullptr, nullptr, te.plane[0].dtype,
@@ -1015,12 +1136,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     }
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.w_tok)),
-                    {}, {m.b_x});
+    m.op_embed = m.n_ecls
+        ? rw(b, RAD_OP(b, "embed_lookup_vocab",
+                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
+                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                            RAD_INT("vocab_offset", g.vocab_off),
+                            RAD_INT("rows0", m.ecls_rows[0]), RAD_INT("rows1", m.ecls_rows[1]),
+                            RAD_INT("rows2", m.ecls_rows[2]), RAD_INT("rows3", m.ecls_rows[3])),
+                 RAD_WEIGHTS(m.w_ew[0], m.w_ew[1], m.w_ew[2], m.w_ew[3], m.w_erow)),
+             {}, {m.b_x})
+        : rw(b, RAD_OP(b, "embed_lookup",
+                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
+                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                            RAD_INT("vocab_offset", g.vocab_off)),
+                 RAD_WEIGHTS(m.w_tok)),
+             {}, {m.b_x});
     /* The encoder's rows overwrite the lookup before its reduction, which layer 0's norm folds
      * in at two ranks, so this is the only place for them (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
@@ -1052,8 +1182,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      *
      * Not on a trunk whose norms write rotated int8 codes (qwen35_w8a8 where libr4d serves the
      * `_had_quant_i8g` forms, a_h.q8_fed): the boundary norms on the second lane
-     * (NormQuantFP8::step_plain) issue the E4M3 pair only, so such a trunk prefills serially. */
-    if (m.a_h.q8_fed) {
+     * (NormQuantFP8::step_plain) issue the E4M3 pair only, so such a trunk prefills serially.
+     * Nor on one with an f32 stream (b_x32, which needs those codes anyway): the pipeline reduces
+     * every piece by a standalone all-reduce, whose sum reaches the stream rounded to bf16. */
+    if (m.a_h.q8_fed || m.b_x32) {
         if (g.world == 2 && g.max_tok >= kPipeMinRows && ctx->rank == 0)
             fprintf(stderr, "radiance: qwen35: the pipelined prefill stays off on this trunk: its norms "
                             "write rotated int8 codes, which the pipeline's boundary norms do not\n");
@@ -1086,11 +1218,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     aw.x = m.b_x; aw.h = m.a_h; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
     aw.q = m.b_q; aw.attn = m.a_attn;
     aw.cos_sin = m.op_rope_cs ? m.b_rope_cs : 0;
+    /* The trunk's f32 stream, where there is one: every block-input norm of the trunk keeps it. */
+    aw.x32 = m.b_x32;
 
     GdnFP8::Wire gw{};
     gw.x = m.b_x; gw.h = m.a_h; gw.in = m.a_in; gw.ab = m.b_ab;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.a_go;
+    gw.x32 = m.b_x32;
 
     Ffn::Wire mw{};
 #if QWEN35_MOE
@@ -1102,6 +1237,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.hr = m.a_hr;
 #else
     mw.x = m.b_x; mw.h = m.a_h; mw.gate_up = m.b_gate_up; mw.ffn = m.a_ffn;
+    mw.x32 = m.b_x32;
+    mw.gate_up32 = m.b_gate_up32;
 #endif
 
     /* ---- where the residual add happens (rad_fp8.h, layer_fold): each block folds its
@@ -1242,8 +1379,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      *
      * Also only when there is no DFlash2 drafter (`n_taps` == 0): a deployment drafts with one,
      * and DFlash2 (one forward per block rather than one per token) is the better one here. */
-    /* (A vocabulary-weighted head has no output.weight for the draft head to read.) */
-    if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0 && !m.n_vcls) {
+    /* (A vocabulary-weighted head has no output.weight for the draft head to read, nor a
+     * vocabulary-weighted embedding one table for its lookup.) */
+    if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0 && !m.n_vcls && !m.n_ecls) {
         /* Sized at max_tok, not max_logit_rows: a draft round is one row per sequence, but the
          * history pass that fills the head's own K and V is one row per token over a whole prefill
          * chunk (26 MiB at a 512-token chunk, beside 477 MiB of head weights). */
@@ -1270,9 +1408,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The head reuses the trunk's working buffers (`attn_qg`, `attn_k`, the ffn planes, `h`),
          * all dead by the time a draft round runs; a second set would be 150 MiB. Only the
          * residual stream is its own, because the trunk's `x` is still needed by the next step's
-         * prefill. */
-        AttnGatedFP8::Wire tw_attn = aw; tw_attn.x = m.b_mtp_x;
+         * prefill. That stream is bf16 only: the trunk's f32 copy is not the head's stream, and the
+         * head's norms keep none. */
+        AttnGatedFP8::Wire tw_attn = aw; tw_attn.x = m.b_mtp_x; tw_attn.x32 = 0;
         Ffn::Wire          tw_mlp  = mw; tw_mlp.x  = m.b_mtp_x;
+#if !QWEN35_MOE
+        tw_mlp.x32 = 0;
+#endif
 
         MtpHead::Wire tw{};
         tw.src = m.a_h.x;   tw.hout = m.b_mtp_h; tw.logits = m.b_logits;
@@ -1341,6 +1483,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * group. `n_taps` is non-zero only when `draft.architectures` names a DFlash model and
      * max_spec is positive. */
     if (m.n_taps > 0) {
+        if (m.n_ecls) {     /* the drafter gathers its block's tokens from the one table */
+            fprintf(stderr, "radiance: a DFlash2 drafter reads token_embd.weight, which a "
+                            "vocabulary-weighted embedding replaces; serve without the drafter\n");
+            return RAD_E_UNSUPPORTED;
+        }
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
         if (nextn > 0)
             rad_note(b, "the DFlash2 drafter replaces the %lld-layer MTP head, which is not "
@@ -1389,6 +1536,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * and a drafter's. */
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     return RAD_OK;
+}
+
+/* The embedding of a step's tokens: the one table, or a vocabulary-weighted embedding's classes. */
+static void issue_embed(RadCtx* c, const Model& m, const int32_t* tokens, int64_t n) {
+    if (!m.n_ecls) {
+        RAD_ISSUE(c, m.op_embed, praw(tokens, RAD_I32, n), RAD_W(m.w_tok), brows(m.b_x, n));
+        return;
+    }
+    auto w = [](rad_weight h) { return h ? RAD_W(h) : RAD_NONE; };
+    RAD_ISSUE(c, m.op_embed, praw(tokens, RAD_I32, n), w(m.w_ew[0]), w(m.w_ew[1]), w(m.w_ew[2]),
+              w(m.w_ew[3]), RAD_W(m.w_erow), brows(m.b_x, n));
 }
 
 /* The lm_head over the gathered rows: the one weight, or a vocabulary-weighted head's classes. */
@@ -1584,8 +1742,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     (long long)kPipeMinRows);
     }
 
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T));
+    issue_embed(c, m, batch->token_ids, T);
     /* The embedding's reduction and layer 0's norm over the whole step, on lane 1 with every
      * other collective (the norm takes the reduction where the wire is exact). */
     pipe_on1(c, [&] {
@@ -1682,9 +1839,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (pipe_failed) return;
 #endif
 
-    RAD_ISSUE(c, m.op_embed,
-              praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
-              brows(m.b_x, batch->n_tok));
+    issue_embed(c, m, batch->token_ids, batch->n_tok);
     m.mrows.step(c, batch, m.b_x, batch->n_tok);
     /* The vocab shard's reduction, only where layer 0's norm does not fold it. At tp1 there is no
      * op; at tp2 the fused norm normally takes it (every step for n_embd 5120). The standalone op

@@ -682,7 +682,7 @@ Hugging Face's, so a model of a shipped architecture is converted from its safet
 radiance --model /srv/models/rad/flashnext-w4.rad
 ```
 
-It claims the card less `--gpu-headroom-mib` (default 96 MiB), splits it between weights and KV
+It claims the card less `--gpu-headroom-mib` (default 192 MiB), splits it between weights and KV
 cache, loads, and serves on `http://0.0.0.0:8000`. The startup log states every budget before
 anything is allocated.
 
@@ -783,7 +783,7 @@ prints what each size lends (`activation arena: lends ...`). A plugin opts in wi
 Related flags:
 
 ```sh
---gpu-headroom-mib 96         # VRAM left unclaimed on every card
+--gpu-headroom-mib 192        # VRAM left unclaimed on every card
 --kv-cache-dtype fp8          # halve what a token of context costs (a real quantisation)
 --host-pool-mib 8192          # pinned host tier for weights
 --embedding-placement vram    # keep the token embedding on the card (below)
@@ -2056,7 +2056,7 @@ by 0.002-0.003 nats.
 
 | flag | default | |
 |---|---|---|
-| `--gpu-headroom-mib N` | 96 | VRAM left unclaimed on every card |
+| `--gpu-headroom-mib N` | 192 | VRAM left unclaimed on every card |
 | `--kv-cache-dtype T` | bf16 | `bf16`, `fp8`, or on Qwen3.8-27B and Qwen3.8-Flash-Next `fp8_v4` or `k6_v4` (§4.4) |
 | `--state-cache-dtype T` | f32 | `f32` or `f16`: the recurrent (delta-net) state cache; f16 halves the state memory and is lossy, `qwen35` plugins only (§4.4) |
 | `--attn-prefill-fp8 MODE` | off | `off`, `qk`, `pv` or `both`: the prefill attention's Q·Kᵀ, P·V or both in E4M3 over an `fp8`, `fp8_v4` or `k6_v4` cache; lossy, Qwen3.8-27B (§4.4) |

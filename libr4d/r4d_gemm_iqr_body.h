@@ -1,6 +1,7 @@
 // r4d_gemm_iqr_body.h -- the IQR GEMMs' kernels and launchers, included by the family units
-// (r4d_gemm_iqr.hip and r4d_gemm_iqr_f1..f6.hip), each with R4D_IQR_FAM set: a unit builds the forms of
-// its family (iqr_family_rule) only. Every form times every kernel variant is several thousand
+// (r4d_gemm_iqr.hip and r4d_gemm_iqr_f1..f6.hip, and their f32-output twins r4d_gemm_iqr_o32.hip and
+// r4d_gemm_iqr_o32_f1..f6.hip), each with R4D_IQR_FAM set: a unit builds the forms of its family
+// (iqr_family_rule) only. Every form times every kernel variant is several thousand
 // kernels, and a unit's device code is generated at its link on one thread (41-44 min as one unit);
 // split by family the links run side by side. -flto-partitions is no substitute: the linked code
 // object keeps one partition's kernel metadata.
@@ -22,6 +23,15 @@
 // split, staging, accumulation order and fold), so a weight decoded here and the same weight's int8
 // values in the int8 kernels give the same output bytes. The GEMV folds per lane and then sums
 // across lanes: the product within f32 rounding.
+//
+// Every kernel takes its output's element as `OT`: uint16_t, bf16 as gemm_nt_q stores it, or float
+// for gemm_nt_q_f32's twins (gemm_iqr_nt_m64_f32, gemm_iqr_tiled_f32), the f32 value the bf16 store
+// rounds. Only the stores differ, so bf16 of an f32 output is the bf16 row's byte. A unit builds one
+// of the two: R4D_IQR_O32 1 (r4d_gemm_iqr_o32*.hip) the f32 forms, else the bf16 ones, so the f32
+// kernels' links run beside the bf16 units' rather than doubling theirs.
+#ifndef R4D_IQR_O32
+#define R4D_IQR_O32 0
+#endif
 
 #include "r4d.h"
 #include "r4d_args.h"
@@ -79,10 +89,22 @@ constexpr uint32_t kIqrSplitWaves = 512;
  * decoded value is dotted with both, so the weight is decoded once for the two passes. R4 (dtype i8a8h32r4): the lo codes
  * four bits a value K bytes on (r4_byte's order), at a 16th of the hi scale, dotted as TWO's. */
 constexpr uint32_t kGW = 8;   /* waves a block */
-template <class F, uint32_t MT, bool AG32 = false, bool TWO = false, bool R4 = false>
+/* This unit's output element, the kernels' OT (R4D_IQR_O32). */
+#if R4D_IQR_O32
+typedef float IqrOut;
+#else
+typedef uint16_t IqrOut;
+#endif
+/* An output, as the bf16 store rounds it or (OT float) the f32 value itself. */
+template <class OT>
+__device__ __forceinline__ void out_store(OT* __restrict__ p, size_t i, float v) {
+    if constexpr (sizeof(OT) == 4) p[i] = v;
+    else p[i] = f32_to_bf16(v);
+}
+template <class F, uint32_t MT, bool AG32 = false, bool TWO = false, bool R4 = false, class OT = uint16_t>
 __global__ __launch_bounds__(kGW * kWave) R4D_WAVES(6)
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
-                     float* __restrict__ part, uint16_t* __restrict__ Y,
+                     float* __restrict__ part, OT* __restrict__ Y,
                      unsigned int* __restrict__ Ctr, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
                      uint32_t kbs) {
     static_assert(!R4 || !TWO, "the four-bit residual is one pass's");
@@ -219,7 +241,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                 for (uint32_t m = 0; m < MT; ++m) {
                     const size_t o = (size_t)m * N + rt * 16u + q;
                     if (gridDim.z > 1u) part[(size_t)blockIdx.z * MT * N + o] = acc[q][m];
-                    else Y[out_at(c, m, rt * 16u + q, N)] = f32_to_bf16(acc[q][m]);
+                    else out_store(Y, out_at(c, m, rt * 16u + q, N), acc[q][m]);
                 }
             }
     }
@@ -240,7 +262,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                 const size_t o = (size_t)(i / nr) * N + r0 + i % nr;
                 float v = 0.0f;
                 for (uint32_t z = 0; z < gridDim.z; ++z) v += part[(size_t)z * MT * N + o];
-                Y[out_at(c, i / nr, r0 + i % nr, N)] = f32_to_bf16(v);
+                out_store(Y, out_at(c, i / nr, r0 + i % nr, N), v);
             }
         }
     }
@@ -260,10 +282,11 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
  * tile's order (hi then lo of the first 64 columns, then of the second), so without a split the
  * output is that tile's bytes. R4 (dtype i8a8h32r4): the lo codes four bits a value, widened to
  * bytes as they are staged and folded at a 16th of the hi scale: TWO's loop over the exact weight. */
-template <class F, uint32_t NT, uint32_t MW, bool AG32 = false, bool TWO = false, bool R4 = false>
+template <class F, uint32_t NT, uint32_t MW, bool AG32 = false, bool TWO = false, bool R4 = false,
+          class OT = uint16_t>
 __global__ __launch_bounds__(MW * kWave) R4D_WAVES(MW >= 8u ? 4u : 6u)
 void iqr_m64_kernel(Ctx c0, const uint8_t* __restrict__ Bp, const float* __restrict__ Sb,
-                    void* __restrict__ Y, uint16_t* __restrict__ C, unsigned int* __restrict__ Ctr,
+                    void* __restrict__ Y, OT* __restrict__ C, unsigned int* __restrict__ Ctr,
                     uint32_t rows, uint32_t cols, uint32_t nb, uint32_t b_ld, uint32_t sb_ld,
                     uint32_t ck) {
     static_assert(!R4 || !TWO, "the four-bit residual is one pass's");
@@ -481,12 +504,20 @@ void iqr_m64_kernel(Ctx c0, const uint8_t* __restrict__ Bp, const float* __restr
             *(uint4*)(part + o) = *(const uint4*)pv;
             *(uint4*)(part + o + 4) = *(const uint4*)(pv + 4);
         } else if (c.omap) {   /* a row slab: each row to its column */
+            if constexpr (sizeof(OT) == 4) {
 #pragma unroll
-            for (uint32_t t = 0; t < 8; t += 2) {
-                const uint32_t p = bf16x2_rne(ov[t], ov[t + 1]);
-                C[out_at(c, col, r0 + t, rows)] = (uint16_t)(p & 0xFFFFu);
-                C[out_at(c, col, r0 + t + 1, rows)] = (uint16_t)(p >> 16);
+                for (uint32_t t = 0; t < 8; ++t) C[out_at(c, col, r0 + t, rows)] = ov[t];
+            } else {
+#pragma unroll
+                for (uint32_t t = 0; t < 8; t += 2) {
+                    const uint32_t p = bf16x2_rne(ov[t], ov[t + 1]);
+                    C[out_at(c, col, r0 + t, rows)] = (uint16_t)(p & 0xFFFFu);
+                    C[out_at(c, col, r0 + t + 1, rows)] = (uint16_t)(p >> 16);
+                }
             }
+        } else if constexpr (sizeof(OT) == 4) {   /* the eight f32 values, two 16-byte stores */
+            *(float4*)(C + o) = make_float4(ov[0], ov[1], ov[2], ov[3]);
+            *(float4*)(C + o + 4) = make_float4(ov[4], ov[5], ov[6], ov[7]);
         } else {
             *(uint4*)(C + o) = make_uint4(bf16x2_rne(ov[0], ov[1]), bf16x2_rne(ov[2], ov[3]),
                                           bf16x2_rne(ov[4], ov[5]), bf16x2_rne(ov[6], ov[7]));
@@ -514,20 +545,21 @@ void iqr_m64_kernel(Ctx c0, const uint8_t* __restrict__ Bp, const float* __restr
                 const size_t o = (size_t)col * rows + r;
                 float acc = 0.0f;
                 for (uint32_t z = 0; z < gridDim.z; ++z) acc += w0[(size_t)z * rows * nb + o];
-                C[out_at(c, col, r, rows)] = f32_to_bf16(acc);
+                out_store(C, out_at(c, col, r, rows), acc);
             }
         }
     }
 }
 
 /* The split's separate reduce, for a split with no counter block (r4d_gemm_fp8a8.hip's). */
-__global__ void iqr_splitk_reduce(const float* __restrict__ ws, uint16_t* __restrict__ y,
+template <class OT = uint16_t>
+__global__ void iqr_splitk_reduce(const float* __restrict__ ws, OT* __restrict__ y,
                                   uint32_t n_out, uint32_t ksplit, Ctx c, uint32_t rows) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_out) return;
     float acc = 0.0f;
     for (uint32_t z = 0; z < ksplit; ++z) acc += ws[(size_t)z * n_out + i];
-    y[out_at(c, (uint32_t)(i / rows), (uint32_t)(i % rows), rows)] = f32_to_bf16(acc);
+    out_store(y, out_at(c, (uint32_t)(i / rows), (uint32_t)(i % rows), rows), acc);
 }
 
 /* ---- the prefill: 64 < M ---------------------------------------------------------------------
@@ -650,18 +682,18 @@ struct IqrPre {
     }
 };
 
-template <class F, int RB, bool AG32 = false, bool TWO = false, bool R4 = false>
+template <class F, int RB, bool AG32 = false, bool TWO = false, bool R4 = false, class OT = uint16_t>
 __global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
 void iqr_prefill_kernel(IqrPre<F> pre, const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
-                        uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N, uint32_t a_ld,
+                        OT* __restrict__ C, uint32_t M, uint32_t K, uint32_t N, uint32_t a_ld,
                         uint32_t sa_ld, uint32_t sw_ld) {
     if constexpr (F::SC == kRowF32) {
-        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        /* the rows' scales as the buffer holds them (f32, or halves under rs16), then the blocks' factors */
         const uint8_t* const sb = pre.c.S;
         gemm_8a8_prefill_body<true, 32, IqrPre<F>, true, AG32, false, TWO, R4>(
             A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, pre, (const float*)sb,
-            (const float*)(sb + cf_off(f, N, K)), pre.w4p);
+            row_cf(sb, N, pre.c.rs16), pre.w4p, pre.c.rs16);
     } else {
         gemm_8a8_prefill_body<true, RB, IqrPre<F>, false, AG32, false, TWO, R4>(A, Sa, W, Sw, C, M, K, N, a_ld,
                                                                            sa_ld, sw_ld, pre, nullptr, nullptr, pre.w4p);
@@ -696,7 +728,8 @@ int operands(const RadArgs* a, Operands* g) {
     if (!is_weight_dtype(g->b->dtype) || !is_scale_dtype(g->bs->dtype)) return R4D_NO(RAD_E_DTYPE);
     g->word = g->b->dtype & kWordMask;
     if ((g->bs->dtype & kWordMask) != g->word) return R4D_NO(RAD_E_DTYPE);
-    if (g->a->dtype != RAD_I8 || g->as->dtype != RAD_F32 || g->y->dtype != RAD_BF16)
+    /* `y` bf16, or f32 in an R4D_IQR_O32 unit (the gemm_nt_q_f32 rows) */
+    if (g->a->dtype != RAD_I8 || g->as->dtype != RAD_F32 || g->y->dtype != (R4D_IQR_O32 ? RAD_F32 : RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
     if (g->b->rank != 2 || g->y->rank < 2 || g->a->rank < 2 || g->as->rank != 2)
         return R4D_NO(RAD_E_SHAPE);
@@ -732,6 +765,8 @@ int operands(const RadArgs* a, Operands* g) {
     if (g->a_ld < 0 || g->sa_ld < 0 || r4d_row_pitch(g->y) != (g->omap ? g->ldy : g->N))
         return R4D_NO(RAD_E_STRIDE);
     if (!r4d_aligned(g->a->data, 16) || !r4d_aligned(g->b->data, 256)) return R4D_NO(RAD_E_ALIGN);
+    /* an f32 `y` takes eight outputs as two 16-byte stores */
+    if (R4D_IQR_O32 && !r4d_aligned(g->y->data, 16)) return R4D_NO(RAD_E_ALIGN);
     const Form f = form(g->word);
     if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R4D_NO(RAD_E_SHAPE);
     return RAD_OK;
@@ -747,6 +782,7 @@ Ctx ctx_of(const Operands& g) {
     c.run_tiles = is_trellis(f.kind) ? (1u << f.lrun) / 16u : 1u;
     c.omap = g.omap;
     c.ldy = (uint32_t)g.ldy;
+    c.rs16 = f.rs16;
     return c;
 }
 
@@ -774,7 +810,7 @@ int gemv_launch(const Operands& g, void* scratch, long long scratch_bytes, RadSt
     const Ctx c = ctx_of(g);
     const dim3 grid(gx, 1, ks);
     int rc = RAD_E_SHAPE;
-#define R4D_IQR_GV(mt_)                                                                              rc = R4D_EMIT(stream, (iqr_gemv_kernel<F, mt_, AG32, TWO, R4>), grid, dim3(kGW * kWave), 0, c,                                (const int8_t*)g.a->data, (const float*)g.as->data, (float*)scratch,                              (uint16_t*)g.y->data, ctr, N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, kbs)
+#define R4D_IQR_GV(mt_)                                                                              rc = R4D_EMIT(stream, (iqr_gemv_kernel<F, mt_, AG32, TWO, R4, IqrOut>), grid, dim3(kGW * kWave), 0, c,                                (const int8_t*)g.a->data, (const float*)g.as->data, (float*)scratch,                              (IqrOut*)g.y->data, ctr, N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, kbs)
     /* only the token counts m64_launch sends here: four on a computed trellis (half the kernels) */
     constexpr uint32_t gmax = F::KIND == kTrellisMad ? 4u : kGemvMaxM;
     switch (M) {
@@ -820,8 +856,8 @@ int m64_launch(const Operands& g, void* scratch, long long scratch_bytes, int sp
     const dim3 grid(gx, 1, ksplit);
     int rc = RAD_E_SHAPE;
 #define R4D_IQR_M64(mw_, nt_)                                                                    \
-    rc = R4D_EMIT(stream, (iqr_m64_kernel<F, nt_, mw_, AG32, TWO, R4>), grid, dim3(mw_ * kWave), 0, c,          \
-                  (const uint8_t*)g.a->data, (const float*)g.as->data, dst, (uint16_t*)g.y->data, \
+    rc = R4D_EMIT(stream, (iqr_m64_kernel<F, nt_, mw_, AG32, TWO, R4, IqrOut>), grid, dim3(mw_ * kWave), 0, c,  \
+                  (const uint8_t*)g.a->data, (const float*)g.as->data, dst, (IqrOut*)g.y->data,   \
                   ctr, N, K, M, (uint32_t)g.a_ld, (uint32_t)g.sa_ld, ck)
 #define R4D_IQR_M64_NT(mw_)                                                                      \
     do { if (nt == 4u) R4D_IQR_M64(mw_, 4u); else if (nt == 3u) R4D_IQR_M64(mw_, 3u);           \
@@ -838,8 +874,8 @@ int m64_launch(const Operands& g, void* scratch, long long scratch_bytes, int sp
     if (rc != RAD_OK || hipGetLastError() != hipSuccess) return R4D_NO(RAD_E_DEVICE);
     if (ksplit > 1 && !ctr) {
         const uint32_t n = M * N;
-        if (R4D_EMIT(stream, iqr_splitk_reduce, dim3((n + 255) / 256), dim3(256), 0,
-                     (const float*)scratch, (uint16_t*)g.y->data, n, ksplit, c, N) != RAD_OK)
+        if (R4D_EMIT(stream, iqr_splitk_reduce<IqrOut>, dim3((n + 255) / 256), dim3(256), 0,
+                     (const float*)scratch, (IqrOut*)g.y->data, n, ksplit, c, N) != RAD_OK)
             return R4D_NO(RAD_E_DEVICE);
     }
     return RAD_OK;
@@ -901,44 +937,45 @@ int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadS
     const uint16_t* const ws = pre.sc ? pre.sc : (const uint16_t*)g.bs->data;
     int rc;
 #define R4D_IQR_PF(rb_)                                                                          \
-    rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, rb_>), grid, dim3(kPWaves * kWave), 0, pre,     \
+    rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, rb_, false, false, false, IqrOut>), grid,       \
+                  dim3(kPWaves * kWave), 0, pre,                                                 \
                   (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, \
-                  ws, (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N,          \
+                  ws, (IqrOut*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N,            \
                   (uint32_t)g.a_ld, (uint32_t)g.sa_ld, (uint32_t)g.nkb)
     if (g.ag32) {
         /* i8a8h32: built for the row-scaled forms (kRowF32, the trunk's) and a bf16 scale a (row, 128) */
         if constexpr (F::SC == kRowF32) {
-            rc = g.r4 ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true, false, true>), grid, dim3(kPWaves * kWave), 0,
+            rc = g.r4 ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true, false, true, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
-                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (const uint8_t*)pre.fragp, ws, (IqrOut*)g.y->data, (uint32_t)g.M,
                           (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
                           (uint32_t)g.nkb)
-               : g.two ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true, true>), grid, dim3(kPWaves * kWave), 0,
+               : g.two ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true, true, false, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
-                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (const uint8_t*)pre.fragp, ws, (IqrOut*)g.y->data, (uint32_t)g.M,
                           (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
                           (uint32_t)g.nkb)
-               : R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true>), grid, dim3(kPWaves * kWave), 0,
+               : R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, true, false, false, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
-                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (const uint8_t*)pre.fragp, ws, (IqrOut*)g.y->data, (uint32_t)g.M,
                           (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
                           (uint32_t)g.nkb);
         } else if constexpr (F::SC == kBf16 && F::LRB == 0) {
             /* a bf16 scale a (row, 128) (the head-fed projections): the int8 grid's fold, each row's own
              * scale a block with the activation's per 32 columns, as an int8 weight's */
-            rc = g.r4 ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true, false, true>), grid, dim3(kPWaves * kWave), 0,
+            rc = g.r4 ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true, false, true, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
-                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (const uint8_t*)pre.fragp, ws, (IqrOut*)g.y->data, (uint32_t)g.M,
                           (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
                           (uint32_t)g.nkb)
-               : g.two ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true, true>), grid, dim3(kPWaves * kWave), 0,
+               : g.two ? R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true, true, false, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
-                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (const uint8_t*)pre.fragp, ws, (IqrOut*)g.y->data, (uint32_t)g.M,
                           (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
                           (uint32_t)g.nkb)
-               : R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true>), grid, dim3(kPWaves * kWave), 0,
+               : R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, true, false, false, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data,
-                          (const uint8_t*)pre.fragp, ws, (uint16_t*)g.y->data, (uint32_t)g.M,
+                          (const uint8_t*)pre.fragp, ws, (IqrOut*)g.y->data, (uint32_t)g.M,
                           (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld, (uint32_t)g.sa_ld,
                           (uint32_t)g.nkb);
         } else {
@@ -947,14 +984,14 @@ int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadS
     } else if (g.two) {
         /* i8a8hx2: the two passes at a scale per 128, the one-pass loop over the 2K activation columns */
         if constexpr (F::SC == kRowF32) {
-            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, false, true>), grid, dim3(kPWaves * kWave), 0,
+            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, false, true, false, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, ws,
-                          (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
+                          (IqrOut*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
                           (uint32_t)g.sa_ld, (uint32_t)g.nkb);
         } else if constexpr (F::SC == kBf16 && F::LRB == 0) {
-            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, false, true>), grid, dim3(kPWaves * kWave), 0,
+            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, false, true, false, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, ws,
-                          (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
+                          (IqrOut*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
                           (uint32_t)g.sa_ld, (uint32_t)g.nkb);
         } else {
             return R4D_NO(RAD_E_UNSUPPORTED);
@@ -962,14 +999,14 @@ int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadS
     } else if (g.r4) {
         /* i8a8hr4: one pass at a scale per 128 with the residual's int4 step, the row-scaled and bf16 forms */
         if constexpr (F::SC == kRowF32) {
-            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, false, false, true>), grid, dim3(kPWaves * kWave), 0,
+            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 32, false, false, true, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, ws,
-                          (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
+                          (IqrOut*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
                           (uint32_t)g.sa_ld, (uint32_t)g.nkb);
         } else if constexpr (F::SC == kBf16 && F::LRB == 0) {
-            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, false, false, true>), grid, dim3(kPWaves * kWave), 0,
+            rc = R4D_EMIT(stream, (iqr_prefill_kernel<F, 0, false, false, true, IqrOut>), grid, dim3(kPWaves * kWave), 0,
                           pre, (const uint8_t*)g.a->data, (const float*)g.as->data, (const uint8_t*)pre.fragp, ws,
-                          (uint16_t*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
+                          (IqrOut*)g.y->data, (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
                           (uint32_t)g.sa_ld, (uint32_t)g.nkb);
         } else {
             return R4D_NO(RAD_E_UNSUPPORTED);
@@ -1024,10 +1061,18 @@ int tiled_fam(const Operands& g, void* scratch, long long scratch_bytes, RadStre
 
 #define R4D_IQR_CAT2(a, b) a##b
 #define R4D_IQR_CAT(a, b) R4D_IQR_CAT2(a, b)
+/* An f32 unit's entry points are r4d_iqr_m64_o32_f<fam> and r4d_iqr_tiled_o32_f<fam>. */
+#if R4D_IQR_O32
+#define R4D_IQR_M64_ENTRY R4D_IQR_CAT(r4d_iqr_m64_o32_f, R4D_IQR_FAM)
+#define R4D_IQR_TILED_ENTRY R4D_IQR_CAT(r4d_iqr_tiled_o32_f, R4D_IQR_FAM)
+#else
+#define R4D_IQR_M64_ENTRY R4D_IQR_CAT(r4d_iqr_m64_f, R4D_IQR_FAM)
+#define R4D_IQR_TILED_ENTRY R4D_IQR_CAT(r4d_iqr_tiled_f, R4D_IQR_FAM)
+#endif
 
-/* gemm_iqr_nt_m64 and gemm_iqr_tiled over this unit's family; r4d_gemm_iqr.hip's entry points pick
- * the family from the weight's form word. */
-int R4D_IQR_CAT(r4d_iqr_m64_f, R4D_IQR_FAM)(const RadArgs* a, RadStream s) {
+/* gemm_iqr_nt_m64 and gemm_iqr_tiled over this unit's family (their _f32 twins in an f32 unit);
+ * r4d_gemm_iqr.hip's entry points pick the family from the weight's form word. */
+int R4D_IQR_M64_ENTRY(const RadArgs* a, RadStream s) {
     Operands g;
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
@@ -1042,7 +1087,7 @@ int R4D_IQR_CAT(r4d_iqr_m64_f, R4D_IQR_FAM)(const RadArgs* a, RadStream s) {
     return R4D_NO(RAD_E_UNSUPPORTED);
 }
 
-int R4D_IQR_CAT(r4d_iqr_tiled_f, R4D_IQR_FAM)(const RadArgs* a, RadStream s) {
+int R4D_IQR_TILED_ENTRY(const RadArgs* a, RadStream s) {
     Operands g;
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;

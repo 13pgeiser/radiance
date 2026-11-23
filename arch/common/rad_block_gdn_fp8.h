@@ -20,6 +20,22 @@
  * fused row there, of their own buffer here); libref sizes its `x` read as
  * `conv_dim + (a present ? 0 : 2*H)` for this case.
  *
+ * A container may store the pair quantised instead: `blk.N.ssm_ab.weight` on a rotated int8 grid
+ * like the trunk's linears, a trellis line among them (libquant `codes=u6 tcq=20
+ * transform=fwht128`), so 16 bits a weight become 6 or 7, 0.008 bits a weight of a 27B model, and
+ * the multiply reads the norm's int8 codes like the in-projection beside it. The block then runs
+ * it as a LinearFP8 (`ab`, `ab_q`); a bf16 pair keeps the `gemm_nt` above, op for op.
+ *
+ * libr4d serves so short a weight on its narrow tile alone: the tiled bands take rows in whole
+ * 128s, the narrow one in 16s at up to 64 tokens. So the quantised pair is declared over 1..64
+ * rows (`kAbRows`) and a taller step issues it a 64-row slice at a time (brow_slice, rad_arch.h):
+ * one launch a decode or verify step as before, 32 a 2048-token prefill chunk.
+ *
+ * The quantised pair is not sharded. A trellis line is stored in 16-row tiles, and a rank's heads
+ * (24 of each of a and b at two ranks) cut one; the weight is 0.4 MB. So every rank holds all of
+ * it, runs all 2 x n_head_v_all rows into a buffer of its own (`ab_y`), and the convolution and
+ * the recurrent update read this rank's heads as column views of that buffer (`ab_a`, `ab_b`).
+ *
  * The output gate is fused instead, into `ssm_inz`: in_proj_z is E4M3 with whole scale blocks and
  * reads the same normed activation, so [q|k|v|z] is one weight and one launch. `w.in.x` is then
  * conv_dim + v_dim wide, and the convolution input and the gate are column views of it; the
@@ -85,6 +101,9 @@ struct GdnFP8 {
         rad_buf beta = 0;   /* [max_tok, n_head_v] */
         rad_buf kkt  = 0;   /* [max_tok, n_head_v, chunk] */
         ActFP8  o{};        /* [max_tok, n_head_v, head_v] rank 3, see the header */
+        /* [max_tok, n_embd] f32, the residual stream's f32 copy, which the block's norm keeps
+         * (NormQuantFP8::x32); 0 for none. */
+        rad_buf x32  = 0;
     };
 
     struct Src {
@@ -116,6 +135,20 @@ struct GdnFP8 {
     bool       ab_lane = false;
     rad_weight w_a_log = 0, w_dt_bias = 0, w_out_norm = 0;
     LinearFP8  in{}, out{};
+    /* The a|b projection where the container stores it quantised (see the header): a LinearFP8 over
+     * the norm's codes, on lane 0 after the in-projection. `w_ab` and `op_ab` are then 0. */
+    bool       ab_q = false;
+    LinearFP8  ab{};
+    static constexpr int64_t kAbRows = 64;
+    /* Where the a|b rows are and where this rank's are in them: `w.ab` with a at column 0 and b at
+     * n_head_v (the bf16 pair, a rank's own rows), or the quantised pair's buffer of every head's,
+     * [max_tok, 2 * n_head_v_all], with this rank's a at its first head and b a whole a further. */
+    rad_buf    ab_y = 0;
+    int64_t    ab_a = 0, ab_b = 0;
+    void       ab_step(RadCtx* c, int64_t T, int64_t r0, int64_t n) const {
+        for (int64_t o = 0; o < n; o += kAbRows)
+            ab.step(c, w.h, ab_y, T, r0 + o, n - o < kAbRows ? n - o : kAbRows);
+    }
     NormQuantFP8 nq_h{};
     QuantFP8   q_o{};
 
@@ -216,8 +249,18 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm.weight", l),   s.out_norm));
     /* The decay and beta projections, bf16 as in the checkpoint. Row-sharded with their value
      * heads: the two-part split gives rank r rows [r*n_head_v, (r+1)*n_head_v) of each of a and
-     * b, which a contiguous slice of the concatenation would not. */
-    w_ab       = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_BF16, {ab_dim, g.n_embd},
+     * b, which a contiguous slice of the concatenation would not.
+     *
+     * Or an int8 grid in the container (plain or rotated, the forms LinearFP8 reads at i8a8 /
+     * i8a8h, a trellis line among them): declared below as a LinearFP8, whole on every rank. Any
+     * other encoding is read as the bf16 pair it always was. */
+    {
+        RadEncoding e{};
+        ab_q = weight_enc(b, nm.f("blk.%d.ssm_ab.weight", l), &e) &&
+               (linear_is_w8(e) || linear_is_w8h(e));
+    }
+    if (!ab_q)
+        w_ab   = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_BF16, {ab_dim, g.n_embd},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
                         {cfg.n_head_v, cfg.n_head_v});
     /* The depthwise convolution shards with its channels, [q|k|v] (three parts). */
@@ -233,10 +276,13 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     /* Norm and quantise in one op (rad_fp8.h: NormQuantFP8); the qkv|z and a|b projections read
-     * it. */
-    if (!ext_in)
+     * it. Its input is the residual stream, so it keeps the stream's f32 copy where the model has
+     * one. */
+    if (!ext_in) {
+        nq_h.x32 = w.x32;
         RAD_ARCH_TRY(nq_h.declare(b, g, w_norm, fold ? w.h.x : w.x, w.h, g.n_embd,
                                   fold ? w.x : 0, 0, ar_in));
+    }
     /* Two checkpoint tensors (in_proj_qkv = [q|k|v], in_proj_z = the gate), four projections, one
      * GEMM. At decode two calls at 5120 and 3072 rows cost more than one at 8192, since each pays
      * its own ramp and tail. Bit-identical: row arithmetic is unchanged and both extents are past
@@ -249,6 +295,27 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                             { cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.v_dim() }, 0, 0,
                             /* a rotated weight was rotated per checkpoint tensor: q|k|v, then z */
                             { 2 * cfg.k_dim() + cfg.v_dim(), cfg.v_dim() }));
+    /* The quantised a|b (the header says why it is whole on every rank and declared to 64 rows):
+     * the name map is the one made above. */
+    ab_y = w.ab; ab_a = 0; ab_b = cfg.n_head_v;
+    if (ab_q) {
+        const int64_t hall = cfg.uneven() ? cfg.n_head_v_all : cfg.n_head_v * (int64_t)g.world;
+        ab_a = cfg.uneven() ? cfg.v_first : (int64_t)g.rank * cfg.n_head_v;
+        ab_b = hall + ab_a;
+        if (g.world > 1) {
+            ab_y = decl_b(b, nm.f("blk.%d.gdn_ab_all", l), g.act_dtype, { g.max_tok, 2 * hall });
+            if (!ab_y) return RAD_E_INVAL;
+        }
+        ab.mapped = true;
+        RAD_ARCH_TRY(ab.declare(b, nm, g, nm.f("blk.%d.ssm_ab", l), 2 * hall, g.n_embd,
+                                RAD_SHARD_NONE, grp_layer(l), { s.in_a, s.in_b }, w.h, ab_y,
+                                kAbRows));
+        if (ab.bf16 || !ab.slabs.empty()) {
+            fprintf(stderr, "radiance: 'blk.%d.ssm_ab' is neither bf16 nor a quantised form this "
+                            "block serves\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     if (cfg.uneven()) {
         /* This rank's heads of each part, in container rows: q and k by K head, v and z by V head.
          * The scale plane of a row shard has the same rows (its blocks run along K). */
@@ -264,7 +331,7 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         const int64_t alo[2] = { cfg.v_first, cfg.v_first };
         const int64_t ahi[2] = { cfg.v_first + cfg.n_head_v, cfg.v_first + cfg.n_head_v };
         const int64_t atot[2] = { cfg.n_head_v_all, cfg.n_head_v_all };
-        RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_ab, alo, ahi, atot, 2));
+        if (!ab_q) RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_ab, alo, ahi, atot, 2));
         RAD_ARCH_TRY(rad_weight_shard_span(b, w_a_log,   cfg.v_first, cfg.v_first + cfg.n_head_v));
         RAD_ARCH_TRY(rad_weight_shard_span(b, w_dt_bias, cfg.v_first, cfg.v_first + cfg.n_head_v));
     }
@@ -277,13 +344,21 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
      * router, the shared expert's gate on rank 0 only, and this a|b). Merging them would need
      * contiguous weights (a re-convert) or a grouped gemm_nt over a weight-pointer table, as
      * moe_gemm_q does. */
-    op_ab = rw(b, RAD_OP(b, "gemm_nt",
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
-                              RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                   RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
-    if (ab_lane) {
+    if (!ab_q)
+        op_ab = rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                       RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
+    /* On lane 1 the quantised pair reads the codes the in-projection reads on lane 0, and writes
+     * its own buffer. */
+    if (ab_lane && !ab_q) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.ab));
+    }
+    if (ab_lane && ab_q && !ab.op_q) {      /* not where it quantises the input itself */
+        RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.q8));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.s8));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, ab_y));
     }
 
     /* ---- the chunked path. As in the bf16 block, except `a` and `b_gate` are views of `ab`. */
@@ -292,7 +367,7 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                      RAD_INT("head_v", cfg.head_v), RAD_INT("chunk", cfg.chunk),
                                      RAD_INT("conv_width", cfg.conv_width)),
                           RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
-                      {w.in.x, w.ab}, {w.q, w.k, w.v, w.gdec, w.beta});
+                      {w.in.x, ab_y}, {w.q, w.k, w.v, w.gdec, w.beta});
     op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
                      RAD_NOWEIGHTS),
@@ -326,7 +401,7 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                  RAD_STR("state_form",
                                          g.max_spec > 0 ? "anchor" : "per_candidate")),
                       RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)),
-                  {w.q, w.k, w.v, w.ab, w.in.x}, {w.o.x});
+                  {w.q, w.k, w.v, ab_y, w.in.x}, {w.o.x});
     /* The epilogue's codes for an fp8 or int8 out-projection (int8 when ActFP8::q8_fed; the codes
      * dtype picks the quantiser). A bf16 out-projection reads only `o.x` and these stay absent. */
     if (op_recur && w.o.cq()) {
@@ -346,7 +421,7 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                   RAD_STR("state_form",
                                           g.max_spec > 0 ? "anchor" : "per_candidate")),
                        RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm)),
-                   {w.in.x, w.ab}, {w.o.x});
+                   {w.in.x, ab_y}, {w.o.x});
         if (op_cr && w.o.cq()) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
             RAD_ARCH_TRY(rad_op_writes(b, op_cr, oq, 2));
@@ -420,12 +495,15 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
             const int32_t* cu = pieces->cu + p;
             in.step(c, w.h, w.in.x, T, r0, n);
-            RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                        brow_slice(w.ab, r0, n, 2 * H));
+            if (ab_q)
+                ab_step(c, T, r0, n);
+            else
+                RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                            brow_slice(w.ab, r0, n, 2 * H));
             RAD_ISSUE_N(c, op_conv_prep, n,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                        bcol(ab_y, ab_a, H, T), bcol(ab_y, ab_b, H, T),
                         praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
                         brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         brows(w.gdec, T), brows(w.beta, T));
@@ -454,7 +532,19 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * norm's output, as the in-projection does, so it runs beside it on lane 1 and is joined before
      * the convolution reads `ab`. A prefill chunk keeps one lane, where the two would share
      * bandwidth. */
-    if (ab_lane && T <= 64 && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+    if (ab_q) {
+        /* The quantised pair's slices are launch cost at any height (a narrow launch a 64 rows), so
+         * they take lane 1 beside the in-projection in a prefill chunk too. */
+        if (ab_lane && !ab.op_q && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+            ab_step(c, T, 0, T);
+            rad_lane(c, 0);
+            in.step(c, w.h, w.in.x, T);
+            rad_lane_join(c, 1, 0);
+        } else {
+            in.step(c, w.h, w.in.x, T);
+            ab_step(c, T, 0, T);
+        }
+    } else if (ab_lane && T <= 64 && rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
         rad_lane(c, 0);
         in.step(c, w.h, w.in.x, T);
@@ -498,7 +588,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE_N(c, op_cr, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(ab_y, ab_a, H, DT), bcol(ab_y, ab_b, H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -513,7 +603,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT));
         RAD_ISSUE_N(c, op_recur, qd,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(ab_y, ab_a, H, DT), bcol(ab_y, ab_b, H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -530,7 +620,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_conv_prep,
                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                  bcol(ab_y, ab_a, H, T), bcol(ab_y, ab_b, H, T),
                   praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
                   praw(batch->ctx_lens + D, RAD_I32, P),
                   brows(w.q, T), brows(w.k, T), brows(w.v, T),

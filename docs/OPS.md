@@ -709,7 +709,10 @@ the wrong copy.
 | `had_quant_act_i8gr4` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `gated_had_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `gated_had_quant_i8g` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
+| `gated_had_quant_i8g_f32` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
+| `gated_had_quant_i8g_f32in` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `rmsnorm_had_quant_i8g` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
+| `rmsnorm_had_quant_i8g_r32` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt `f32`/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `res32`:inout |
 | `gate_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate`, `x` → `q`, `scale`, `out_bf16`? |
 | `rmsnorm_quant_i8` | `M` `n` `eps`:f64 `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `rmsnorm_quant_i8g` | `M` `n` `eps`:f64 `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
@@ -727,6 +730,31 @@ one launch for a norm read by three projections (q, k and v), and none between t
 the down projection. `out_bf16` receives the unrotated value, for a bf16 consumer. `n` is a
 multiple of `group`. A rotated code read as a plain one, or the reverse, gives a model that runs
 and is wrong, so these are separate ops, as `gated_had_quant_fp8` is.
+
+`rmsnorm_had_quant_i8g_r32` is `rmsnorm_had_quant_i8g` with the residual stream also kept in f32:
+`res32` (`[M, n]` f32, rows tight) is read and written, the add `res32 += x` stays unrounded,
+`residual` receives its bf16 rounding (for every other reader of the stream: an `add`, the final
+norm, a drafter's tap), and the norm is taken of the f32 value. Without `residual`, `x` seeds
+`res32`, as a model's first block does. `f32` (default 3) holds two bits: 1 takes the codes from
+the f32 norm output instead of its bf16 rounding, and 2 is `ar_rmsnorm_had_quant_i8g_r32`'s (no
+effect here). Not the unfused chain's bytes, by design, so it declares no chain; a separate op
+because `rmsnorm_had_quant_i8g` shares `rmsnorm_quant_fp8`'s six operands with every caller.
+
+`gated_had_quant_i8g_f32` is `gated_had_quant_i8g` with the codes taken of the f32 product: the
+same rotation and quantiser (at every int8 variant the codes' and scales' widths ask for) over the
+unrounded `silu(gate) * up` (or `sigmoid`), where the parent takes them of its bf16 rounding.
+`out_bf16` is the parent's bytes. For a model that keeps its residual stream in f32 too
+(`rmsnorm_had_quant_i8g_r32`), whose down projection then reads codes no bf16 rounding has moved.
+Not the unfused chain's bytes, by design, so it declares no chain; a separate op because
+`gated_had_quant_i8g`'s schema is `gated_quant_fp8`'s, which has no parameter for it.
+
+`gated_had_quant_i8g_f32in` is `gated_had_quant_i8g_f32` over an f32 `gate_up` (`dtype` `f32`, the
+input's element): the output of a `gemm_nt_q_f32` gate_up GEMM, so the product is formed from
+gate and up values no bf16 rounding has moved. The codes and scales are `had_quant_act_i8g`'s rule
+over `act(gate) * up` of the f32 values, at every int8 variant; `out_bf16` is still bf16, the
+product's rounding. On bf16-representable inputs its bytes are `gated_had_quant_i8g_f32`'s on their
+bf16 copy. Its own op because the input's element is fixed by the schema's callers, which declare
+bf16 for the other two.
 
 `rmsnorm_quant_i8` is `rmsnorm` with `quant_act_i8`'s quantiser on its pass: step-order int8 codes
 and one f32 scale per row, what `gemm_nt_q` reads at `dtype=w4a8` and `w8a8`. With `residual` the
@@ -768,6 +796,7 @@ may not have arrived.
 | `gemm_nt_bias` | `M`(range) `N` `K` `dtype` `act`/opt | `a`, `b`w, `bias`w, `res`? → `y` |
 | `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt `slab_off`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
 | `gemm_nt_q_short` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt `slab_off`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? (the narrow fp8 row with the short-prompt split rule: N <= 512, K <= 5120 and 41..64 rows run unsplit) |
+| `gemm_nt_q_f32` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt `slab_off`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? (`y` f32) |
 | `gemm_nt_q_bias` | `M`(range) `N` `K` `group` `dtype` | `a`, `a_scale`, `b`w, `b_scale`w, `bias`w → `y` |
 
 `nt` is A row-major `[M,K]` times B transposed `[N,K]`, giving `[M,N]`: the layout every weight in
@@ -828,6 +857,17 @@ int16, the column of the concatenation each output column takes), which libr4d's
 inverted -- the output column of each concatenated row -- and read from `slab_off`. The gather keeps
 its own view of the index as it is. The arch plugins do this at decode heights (M <= 64) only: at a
 prefill height the scattered 2-byte stores cost more than the gather.
+
+`gemm_nt_q_f32` is `gemm_nt_q` with an f32 `y`: the same params and operands, each output the f32
+value a `gemm_nt_q` row rounds to bf16, so `bf16(y)` is that row's bytes. For a reader of the
+unrounded product (the down projection's gated quantiser after a gate_up GEMM). libr4d's rows are
+twins of its int8 and IQR rows, the parent's launch with only the store changed (the same split,
+staging, accumulation order and fold), under the parent's constraints, priority, scratch and layout
+hooks, so a weight stored for one serves the other: `gemm_i8a8_nt_m16_f32`, `gemm_i8a8_tiled_f32`,
+`gemm_i8a8_g32_tiled_f32`, `gemm_i8a8_rb8_tiled_f32`, `gemm_i8a8_rb32_tiled_f32`,
+`gemm_iqr_nt_m64_f32` (every form and activation dtype `gemm_iqr_nt_m64` serves, its slab map
+included: `y` is then the linear's f32 output) and `gemm_iqr_tiled_f32`. A slab linear's prefill
+gathers its f32 planes with `gather_cols3` at `dtype` `f32`. No other `dtype` has an f32 row.
 
 `split_n` is the output width whose K split the call takes, when it is a row slice of a wider
 linear (a rank's share of a weight whose rows do not divide among the ranks, issued as two slices).
@@ -1310,7 +1350,8 @@ source into every listed lane (a repainted picture's latent into each of its ima
 - `gather_rows2`: `y[i] = idx[i] >= 0 ? a[idx[i]] : b[-1 - idx[i]]`, zeros past either source.
 - `gather_cols3`: `y[m, j] = [a | b | c][m, idx[j]]`, `idx` int16 read as uint16 over the sources' concatenation (each at
   its own width): a linear stored as row slabs (each slab its own weight and GEMM), its outputs back in the weight's row
-  order.
+  order. `dtype` `bf16` or `f32` (the slab planes of a `gemm_nt_q_f32` linear; libr4d's `gather_cols3_f32` moves the
+  four-byte elements as bits), every operand but `idx` of that element.
 - `table_add`: `y[r, l n + c] = x[r, c] + t[l, c]` for each of `L` rows of the weight `t` `[L, n]`,
   the sum f32 and rounded once: a modulation shared by every block plus each block's own learned
   table (Krea 2, LTX-2), every block's rows in one launch, read at `l n` of each `y` row.
@@ -2480,6 +2521,7 @@ device code.
 | `ar_rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `ar_rmsnorm_post_quant_fp8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w |
 | `ar_rmsnorm_had_quant_i8g` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
+| `ar_rmsnorm_had_quant_i8g_r32` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt `f32`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `res32`:inout |
 | `ar_rmsnorm_quant_i8` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt `sp`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `ar_rmsnorm_quant_i8g` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `ar_hc_write` | `M`(range) `n` `hc` `world_size` `dtype` `wire`/opt | `y`:inout, `inj`, `h`:inout |
@@ -2492,6 +2534,10 @@ parameter for the same reason as `min_bytes`. `x` is inout on `ar_rmsnorm_quant_
 the message and the input, and the reduced sum lands in it.
 `ar_rmsnorm_had_quant_i8g` is `ar_rmsnorm_quant_fp8` with `rmsnorm_had_quant_i8g`'s quantiser:
 `x` and the residual are the same bytes, and the codes are int8 for a weight at `i8a8h`.
+`ar_rmsnorm_had_quant_i8g_r32` is the same all-reduce in front of `rmsnorm_had_quant_i8g_r32`:
+`x` still receives the reduced sum rounded to bf16, and with `f32` & 2 (the default 3 has it) the
+exact wire's pair sum goes into `res32` before that rounding. On the six-bit wire the sum exists
+only as stored to `x`, and that is what is added.
 `ar_rmsnorm_quant_i8g` is `ar_rmsnorm_quant_i8` with `rmsnorm_quant_i8g`'s quantiser, at two
 ranks, with no `sp`; `out_bf16` may be `x`'s buffer, which then ends holding the norm output.
 
@@ -2543,6 +2589,7 @@ whole form elsewhere (the host mailbox included), which keeps every promise `sp`
 |---|---|---|
 | `embed_lookup` | `M`(range) `n_embd` `n_vocab` `dtype` `vocab_offset`/opt `wscale`:f64/opt `mult`:f64/opt | `tokens`, `wte`w → `x` |
 | `embed_lookup_q` | `M`(range) `n_embd` `n_vocab` `dtype` `vocab_offset`/opt `wscale`:f64/opt | `tokens`, `wte`w, `scale`w? → `x`, `ahead`? |
+| `embed_lookup_vocab` | `M`(range) `n_embd` `n_vocab` `dtype` `vocab_offset`/opt `rows0` `rows1`/opt `rows2`/opt `rows3`/opt `mult`:f64/opt | `tokens`, `w0`w, `w1`w?, `w2`w?, `w3`w?, `vrow`w → `x` |
 | `logits_gemm` | `M`(range) `n_vocab` `n_embd` `dtype` | `x`, `lm_head`w → `logits` |
 | `logits_gemm_vocab` | `M`(range) `n_vocab` `n_embd` `dtype` `vocab_offset` `rows0` `rows1`/opt `rows2`/opt `rows3`/opt | `x`, `w0`w, `s0`w, `ids0`w, `w1`w?, `s1`w?, `ids1`w?, `w2`w?, `s2`w?, `ids2`w?, `w3`w?, `s3`w?, `ids3`w?, `vrow`w → `logits` |
 | `ngram_ids` | `M`(range) `heads` `ngram` `eos` | `tok`, `state`:inout, `cu`, `mult`w, `vocab_sizes`w, `offsets`w, `cache_idx`?, `has_init`?, `num_accepted`? → `ids`, `ahead_ids`? |
@@ -2668,6 +2715,22 @@ declares them for the host gather, so the step has no host op left in it.
 The table must be a weight operand for the host site to be reachable at all: `gather_rows` takes a
 plain input and would never be placed there. The host kernel lives in a production plugin (libavx)
 because `rad_gate_reference_kernels` refuses to serve on libref.
+
+### `embed_lookup_vocab`, the table as width classes
+
+`embed_lookup` over a table stored as `logits_gemm_vocab` stores the head: the vocabulary's rows
+sorted into up to four classes of one code width each, class i a table `w<i>` of `rows<i>` rows on
+this rank. `vrow[n_vocab]` is the head's map: each of the rank's ids' class code width in the top
+four bits and its row in the class's whole tensor in bits 0 to 27, of which this rank holds rows
+`[rank * rows<i>, (rank + 1) * rows<i>)`, `rank = vocab_offset / n_vocab`. The classes have distinct
+widths, and the classes present are `w0` up to the first absent one (`rows<i>` 0 with `w<i>` absent).
+
+`x[m]` is the row `vrow` names for `tokens[m] - vocab_offset` times `mult`, rounded once, as
+`embed_lookup` gives it from a table holding that row. A zero row is written for a negative id, one
+outside `[vocab_offset, vocab_offset + n_vocab)`, an id whose width no class has, and one whose row
+is not among this rank's, so the ranks sum to `x` as `embed_lookup`'s do. libr4d's
+`embed_lookup_vocab_iqr` reads each class in a form of `embed_lookup_iqr`'s, a class's own, laid out
+as that row lays out its table; a trellis class is whole 256-row runs.
 
 ### `ngram_ids`
 

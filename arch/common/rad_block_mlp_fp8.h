@@ -30,6 +30,12 @@ struct MlpFP8 {
         ActFP8  h{};           /* [max_tok, n_embd]  normed input, then the down-projection output */
         rad_buf gate_up = 0;   /* [max_tok, 2 * n_ff] */
         ActFP8  ffn{};         /* [max_tok, n_ff] */
+        /* [max_tok, n_embd] f32, the residual stream's f32 copy, which the block's norm keeps
+         * (NormQuantFP8::x32); 0 for none. */
+        rad_buf x32     = 0;
+        /* [max_tok, 2 * n_ff] f32: gate_up's output unrounded, where the model declares it (beside
+         * x32); 0 for none. A block that can (see `gu32`) writes it instead of `gate_up`. */
+        rad_buf gate_up32 = 0;
     };
 
     /* Checkpoint names. `gate`, `up` and `down` name the `.weight` tensors; the checkpoint reader
@@ -63,6 +69,13 @@ struct MlpFP8 {
     /* Set before declare: a clamped product (`swiglu_limit`) and its quantiser as one launch
      * (GateQuantFP8::fuse_clamped). */
     bool swiglu_quant = false;
+    /* The gate_up product in f32 (Wire::gate_up32): its GEMM at gemm_nt_q_f32 (LinearFP8::out_f32)
+     * and the down projection's codes from gated_had_quant_i8g_f32in, so neither the GEMM's output
+     * nor the SwiGLU product is rounded to bf16 before the codes. Where the model gave the buffer,
+     * the block keeps the f32 stream (x32), its codes are rotated int8, the gate_up weight is int8 or
+     * IQR, the product is not clamped and a loaded library declares both ops. Set by declare. */
+    bool gu32 = false;
+    rad_buf gu_buf() const { return gu32 ? w.gate_up32 : w.gate_up; }
 
     /* `fold`: a predecessor's delta is still in `w.h.x` and this norm does its residual add
      * (false for the first block of a chain). `add_out`: issue the trailing add here. See
@@ -106,12 +119,25 @@ inline int MlpFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     /* Norm, quantise and residual add in one op (rad_fp8.h: NormQuantFP8). Folded, it adds the
-     * previous block's delta from `h` into the stream; unfolded it reads the stream directly. */
+     * previous block's delta from `h` into the stream; unfolded it reads the stream directly.
+     * Either way it keeps the stream's f32 copy where the model has one. The trailing `add`
+     * (add_out) is bf16 only: the stream it writes is read by a tap or the final norm, and the next
+     * norm, unfolded, seeds the copy again from it. */
+    nq_h.x32 = w.x32;
     RAD_ARCH_TRY(nq_h.declare(b, g, w_norm, fold ? w.h.x : w.x, w.h, g.n_embd, fold ? w.x : 0,
                               0, ar_in));
-    RAD_ARCH_TRY(gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
+    /* The f32 product (gu32): probe the gate_up weight first, for its encoding. */
+    const char* gu_base = nm.f("blk.%d.ffn_gate_up", l);
+    gu32 = false;
+    if (w.gate_up32 && w.x32 && w.h.q8_fed && w.h.q8_rot && swiglu_limit <= 0 &&
+        rad_op_declared(b, "gemm_nt_q_f32") && rad_op_declared(b, "gated_had_quant_i8g_f32in")) {
+        RAD_ARCH_TRY(gate_up.probe(b, nm, g, gu_base, { src.gate, src.up }));
+        gu32 = gate_up.probed_f32;
+    }
+    gate_up.out_f32 = gu32;
+    RAD_ARCH_TRY(gate_up.declare(b, nm, g, gu_base,
                                  2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
-                                 { src.gate, src.up }, w.h, w.gate_up, 0, { g.n_ff, g.n_ff }));
+                                 { src.gate, src.up }, w.h, gu_buf(), 0, { g.n_ff, g.n_ff }));
 
     /* The bf16 silu product is written only if the down projection reads the bf16 plane
      * (LinearFP8::reads_x); a block-fp8 down_proj reads only codes and scales, and so does an
@@ -119,7 +145,12 @@ inline int MlpFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
     const char* down_base = nm.f("blk.%d.ffn_down", l);
     RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src.down }));
     gq_ffn.fuse_clamped = swiglu_quant;
-    RAD_ARCH_TRY(gq_ffn.declare(b, g, w.gate_up, w.ffn, g.n_ff, "silu", 0,
+    /* Where the norm keeps the stream's f32 copy, the down projection's rotated int8 codes are
+     * taken of the f32 product too (GateQuantFP8::f32_codes); a head without the copy keeps the
+     * bf16 rounding's. */
+    gq_ffn.f32_codes = w.x32 != 0;
+    gq_ffn.in_f32 = gu32;
+    RAD_ARCH_TRY(gq_ffn.declare(b, g, gu_buf(), w.ffn, g.n_ff, "silu", 0,
                                down.reads_x && !(w.ffn.q8_fed && down.probed_i8), false,
                                swiglu_limit));
 
@@ -205,8 +236,8 @@ inline void MlpFP8::body(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
                     brow_slice(w.ffn.s, r0, rows, g.n_ff / RAD_FP8_BLOCK),
                     gq_ffn.want_x ? brow_slice(w.ffn.x, r0, rows, g.n_ff) : RAD_NONE);
     } else {
-        gate_up.step(c, w.h, w.gate_up, T, r0, rows);
-        gq_ffn.step(c, w.gate_up, T, r0, rows);
+        gate_up.step(c, w.h, gu_buf(), T, r0, rows);
+        gq_ffn.step(c, gu_buf(), T, r0, rows);
     }
     down.step(c, w.ffn, w.h.x, T, r0, rows);
 }

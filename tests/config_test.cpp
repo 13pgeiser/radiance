@@ -1384,7 +1384,7 @@ TEST(gpu_headroom_parses_under_both_spellings) {
     CHECK_EQ(a.gpu_headroom_mib, 256ll);
     CHECK_EQ(b.gpu_headroom_mib, 256ll);
     CHECK_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.gpu_headroom_mib, 96ll);
+    CHECK_EQ(d.gpu_headroom_mib, 192ll);
 }
 
 TEST(the_kernel_hierarchy_is_separated_by_commas_or_colons_and_ordered) {

@@ -1232,7 +1232,9 @@ extern "C" int r4d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
 
 /* ------------------------------------------------------------------ the fused all-reduce + norm */
 
-enum { AL_X = 0, AL_RESID, AL_W, AL_Q, AL_SCALE, AL_OUTBF16, AL_WPOST };
+/* The seventh is ar_rmsnorm_post_quant_fp8's post-norm gain, or ar_rmsnorm_had_quant_i8g_r32's
+ * residual stream in f32 (that op has no post-norm). */
+enum { AL_X = 0, AL_RESID, AL_W, AL_Q, AL_SCALE, AL_OUTBF16, AL_WPOST, AL_RES32 = AL_WPOST };
 
 extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
@@ -1316,8 +1318,10 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
  * size above --tp-wire-min-kb), and both ranks decide on the same T. A wire-6 chunk that would
  * straddle a row is refused as a shape. */
 /* `hi8`: ar_rmsnorm_had_quant_i8g, the same with had_quant_act_i8g's quantiser on the norm's pass
- * (int8 codes, K whole 128s, no post-norm). */
-static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
+ * (int8 codes, K whole 128s, no post-norm). `r32` (with `hi8`): ar_rmsnorm_had_quant_i8g_r32, which
+ * also keeps the residual stream in f32 (its seventh operand, read and written) and takes its `f32`
+ * bits, as rmsnorm_had_quant_i8g_r32 (r4d_ar_rmsnorm_had_quant_i8g_r32). */
+static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8, bool r32 = false) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
     if (in->world != 2) return RAD_E_SHAPE;
@@ -1329,9 +1333,11 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     const RadTensor* sc = r4d_opt(a, AL_SCALE);
     const RadTensor* ob = r4d_opt(a, AL_OUTBF16);
     /* ar_rmsnorm_quant_fp8's optional post-norm (Gemma 3's sandwich); ar_ln_had_quant_i8 has no
-     * seventh operand, and this function serves only the fp8 op and its rotated int8 twin. */
-    const RadTensor* wpo = r4d_opt(a, AL_WPOST);
-    if (!x || !w || !q || !sc) return RAD_E_INVAL;
+     * seventh operand, and this function serves only the fp8 op and its rotated int8 twins. The
+     * `_r32` twin's seventh is its f32 stream instead. */
+    const RadTensor* wpo = r32 ? nullptr : r4d_opt(a, AL_WPOST);
+    const RadTensor* sh  = r32 ? r4d_opt(a, AL_RES32) : nullptr;
+    if (!x || !w || !q || !sc || (r32 && !sh)) return RAD_E_INVAL;
     if (hi8 && q->dtype != RAD_I8) return RAD_E_DTYPE;
     if (hi8 && wpo) return RAD_E_UNSUPPORTED;
     if (!r4d_contig(w)) return RAD_E_STRIDE;
@@ -1365,6 +1371,18 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     const long long yp = ob ? r4d_row_pitch(ob) : 0, rp = rs ? r4d_row_pitch(rs) : 0;
     if (xp < 0 || qp < 0 || sp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
     if (xp != K) return RAD_E_STRIDE;
+    /* r32: the stream's copy as rmsnorm_had_quant_i8g_r32's shim holds it, f32 [M][K] with tight
+     * rows beside bf16 planes; `f32` & 2 adds the exact wire's unrounded pair sum into it. */
+    long long fl = 0;
+    if (r32) {
+        if (sh->dtype != RAD_F32 || x->dtype != RAD_BF16 || (rs && rs->dtype != RAD_BF16) ||
+            (ob && ob->dtype != RAD_BF16))
+            return RAD_E_DTYPE;
+        if (sh->rank != 2 || sh->shape[0] != M || sh->shape[1] != K) return RAD_E_SHAPE;
+        if (r4d_row_pitch(sh) != K) return RAD_E_STRIDE;
+        fl = r4d_geti_or(a, "f32", 3);
+        if (fl & ~3LL) return RAD_E_INVAL;
+    }
 
     const float eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
@@ -1415,7 +1433,16 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
 
-    const int e = hi8
+    const int e = r32
+        ? r4d_ar_rmsnorm_had_quant_i8g_r32(
+              in->peer_scratch[0], in->my_scratch,
+              in->peer_flags[0], in->my_flags, in->my_seq,
+              in->slot16, r4d_addr(x), r4d_addr(rs), r4d_addr(w), r4d_addr(ob), r4d_addr(q),
+              r4d_addr(sc), (int)M, (int)K, eps, wadd, w_f32,
+              (int)rp, (int)yp, (int)qp, (int)sp,
+              (long)(uintptr_t)s, nblocks, nthreads, cfgv.drain, cfgv.acq, wire,
+              in->locpack, in->slot_bytes / 2, in->my_stage, var, r4d_addr(sh), (int)fl)
+        : hi8
         ? r4d_ar_rmsnorm_had_quant_i8g_v(
               in->peer_scratch[0], in->my_scratch,
               in->peer_flags[0], in->my_flags, in->my_seq,
@@ -1441,6 +1468,10 @@ extern "C" int r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_ar_rmsnorm_quant(a, s, true);
+}
+
+extern "C" int r4d_rad_ar_rmsnorm_had_quant_i8g_r32(const RadArgs* a, RadStream s) {
+    return rad_ar_rmsnorm_quant(a, s, true, true);
 }
 
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then

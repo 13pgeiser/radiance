@@ -12,7 +12,7 @@
  *   code objects         the kernel plugins' code objects not loaded yet, at their loadable size
  *                        (DeviceBackend::code_unloaded): the loader brings each onto the card at
  *                        its kernel's first launch, after this split, so it is kept free.
- *   --gpu-headroom-mib   what the operator leaves alone (default 96 MiB).
+ *   --gpu-headroom-mib   what the operator leaves alone (default 192 MiB).
  *   arena                activation arena plus scratch, from arena_plan_bytes() on the buffer
  *                        plan, the same call that later allocates it.
  *

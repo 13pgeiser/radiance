@@ -50,6 +50,9 @@ struct AttnGatedFP8 {
          * (Geom::w_bf16), where the gate is `sigmoid` then `mul`; the fused gate quantiser always
          * writes codes. */
         rad_buf gate = 0;
+        /* [max_tok, n_embd] f32, the residual stream's f32 copy, which the block's norm keeps
+         * (NormQuantFP8::x32); 0 for none. */
+        rad_buf x32 = 0;
     };
 
     struct Src {
@@ -260,10 +263,13 @@ inline int AttnGatedFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     w_k_norm = decl_w(b, nm.f("blk.%d.attn_k_norm.weight", l), RAD_F32, {g.head_dim},
                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
-    /* One norm+quantise op feeds all three input projections (rad_fp8.h: NormQuantFP8). */
-    if (!ext_in)
+    /* One norm+quantise op feeds all three input projections (rad_fp8.h: NormQuantFP8). Its
+     * input is the residual stream, so it keeps the stream's f32 copy where the model has one. */
+    if (!ext_in) {
+        nq_h.x32 = w.x32;
         RAD_ARCH_TRY(nq_h.declare(b, g, w_norm, fold ? w.h.x : w.x, w.h, g.n_embd,
                                   fold ? w.x : 0, 0, ar_in));
+    }
 
     /* An attention-zero rank holds no heads, so its output projection contributes zero to the
      * reduce. Its output wire is zeroed by one `fill` instead of running projections on zero

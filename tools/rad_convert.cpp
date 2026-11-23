@@ -1134,10 +1134,44 @@ int main(int argc, char** argv) {
         const RadFileEntry* re = nullptr;   /* copied from a --reuse container */
         RadFile*            rf = nullptr;   /* that container */
         int64_t             bytes = 0;      /* its planes */
+        bool                narrow = false; /* copied with its f32 row scales rounded to halves */
     };
     std::vector<Job> jobs;
     jobs.reserve(plan.size());
     int64_t reused_inplace = 0, n_inplace = 0, n_changed = 0;
+
+    /* A trellis line under one scale a row whose recipe asks halves (`scale=f16`: two bytes a row
+     * where f32 takes four). That is a NARROWING of the same line converted at `scale=f32`, which
+     * --reuse holds: its codes and every other plane as they are, each row's scale times a power of
+     * two rounded to a half, the power's inverse multiplied into the blocks' factors ("scale.col")
+     * -- a half is exact to eleven bits only from 2^-14 up, and a row's scale is far below that.
+     * No rounding of a weight is redone, so the line's values move by the half's rounding alone. */
+    auto half_rows = [](const RadEncoding& e) {
+        const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+        return rad_enc_is(&e, "trellis") && sc && sc->kind == RAD_PLANE_TILED && sc->dtype == RAD_F16 &&
+               sc->block[0] == 1 && sc->block[1] == 0 && rad_enc_plane(&e, "scale.col") != nullptr;
+    };
+    auto narrows = [&](RadFile& Rf, const RadFileEntry& e, const RadWriter::Weight& ww) {
+        if (!half_rows(ww.enc)) return false;
+        RadEncoding t = Rf.encoding(e);
+        bool had = false;
+        for (int k = 0; k < t.n_planes; ++k)
+            if (!std::strncmp(t.plane[k].role, "scale", RAD_ENC_STR) && t.plane[k].dtype == RAD_F32) {
+                t.plane[k].dtype = RAD_F16;
+                had = true;
+            }
+        if (!had || !rad_enc_equal(&t, &ww.enc)) return false;
+        std::string o = Rf.str(e.options);
+        const size_t p = o.find("scale=f32");
+        if (p == std::string::npos || (p > 0 && o[p - 1] != ',' && o[p - 1] != ' ')) return false;
+        o.replace(p, 9, "scale=f16");
+        if (o != ww.options || ww.quantizer != Rf.str(e.quantizer) || e.rank != ww.rank) return false;
+        const bool expert = ww.expert >= 0 || e.expert >= 0;
+        if (expert && (e.layer != ww.layer || e.expert != ww.expert || e.slot != ww.slot)) return false;
+        for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+            if (e.shape[i] != ww.shape[i]) return false;
+        return true;
+    };
 
     for (Logical* Lp : plan) {
         Logical& L = *Lp;
@@ -1160,6 +1194,7 @@ int main(int argc, char** argv) {
          * the same planes, assuming the same checkpoint (the operator's responsibility; neither
          * container records e.g. a Hessian's contents). */
         const RadFileEntry* re = reuse.is_open() ? reuse.find(ww.name) : nullptr;
+        bool narrow = false;
         const bool reads_changed =
             !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
         if (re && reads_changed) {
@@ -1194,7 +1229,8 @@ int main(int argc, char** argv) {
                 ++n_inplace;
                 continue;
             }
-            if (!same) re = nullptr;
+            if (!same && !in_place && narrows(reuse, *re, ww)) narrow = true;
+            else if (!same) re = nullptr;
         }
         RadFile* rf = re ? &reuse : nullptr;
         for (size_t x = 0; !re && !reads_changed && x < reuse_extra.size(); ++x) {
@@ -1209,10 +1245,19 @@ int main(int argc, char** argv) {
             for (uint32_t i = 0; same && i < RAD_MAX_RANK; ++i)
                 if (e->shape[i] != ww.shape[i]) same = false;
             if (same) { re = e; rf = &R; }
+            else if (narrows(R, *e, ww)) { re = e; rf = &R; narrow = true; }
+        }
+        if (!re && half_rows(ww.enc)) {
+            RAD_ERR("'%s': half row scales (scale=f16 on a trellis line with one scale a row) are a "
+                    "narrowing of the line converted at scale=f32, and no --reuse container holds "
+                    "it so. Convert it at scale=f32, then run again with scale=f16 and --reuse.",
+                    ww.name.c_str());
+            w.abort();
+            return 1;
         }
         const int64_t idx = w.add_weight(ww);
         if (idx < 0) { w.abort(); return 1; }
-        jobs.push_back(Job{ Lp, idx, re, rf, plane_total });
+        jobs.push_back(Job{ Lp, idx, re, rf, plane_total, narrow });
     }
     /* A --changed name no weight reads is a typo or an unconverted tensor; refuse it. */
     if (!changed.empty()) {
@@ -1323,7 +1368,7 @@ int main(int argc, char** argv) {
      * place. */
     if (!in_place && w.seal() < 0) { w.abort(); return 1; }
 
-    std::atomic<int64_t> written{0}, reused{reused_inplace}, n_reused{n_inplace};
+    std::atomic<int64_t> written{0}, reused{reused_inplace}, n_reused{n_inplace}, n_narrowed{0};
 
     /* Read `n` rows from `r0` of a checkpoint weight as f32, the rows split across threads. */
     auto rows_f32 = [](const CkptWeight& src, int64_t r0, int64_t n, float* out,
@@ -1340,8 +1385,58 @@ int main(int argc, char** argv) {
         const int64_t idx = j.idx;
         std::vector<uint8_t> stage;
 
+        /* A narrowing (above): the rows' f32 scales to halves, the power of two that keeps them
+         * exact out through the blocks' factors; the planes after these two copied as they are. */
+        int np2 = 0;            /* the power of two the rows' scales take */
+        int ks = -1, kc = -1;   /* the planes "scale" and "scale.col" */
+        if (j.re && j.narrow) {
+            for (int k = 0; k < L.enc.n_planes; ++k) {
+                if (!std::strncmp(L.enc.plane[k].role, "scale", RAD_ENC_STR)) ks = k;
+                else if (!std::strncmp(L.enc.plane[k].role, "scale.col", RAD_ENC_STR)) kc = k;
+            }
+            const RadFilePlane& sp = j.rf->plane(*j.re, ks);
+            const RadFilePlane& cp = j.rf->plane(*j.re, kc);
+            const int64_t nr = (int64_t)sp.bytes / 4, nc = (int64_t)cp.bytes / 4;
+            if (ks < 0 || kc < 0 || nr < 1 || w.plane_bytes(idx, ks) != nr * 2 ||
+                w.plane_bytes(idx, kc) != nc * 4) {
+                RAD_ERR("'%s': its row scales in %s are not one f32 a row beside a factor a 128 "
+                        "columns", name.c_str(), j.rf->path());
+                return RAD_E_SHAPE;
+            }
+            std::vector<float> rs((size_t)nr), cf((size_t)nc);
+            if (j.rf->read_at(rs.data(), nr * 4, (int64_t)sp.offset) != RAD_OK ||
+                j.rf->read_at(cf.data(), nc * 4, (int64_t)cp.offset) != RAD_OK)
+                return RAD_E_IO;
+            float mx = 0.0f;
+            for (int64_t r = 0; r < nr; ++r) {
+                if (!(rs[(size_t)r] >= 0.0f) || !std::isfinite(rs[(size_t)r])) {
+                    RAD_ERR("'%s': row %lld's scale is %g; a half row scale is a finite value "
+                            "from 0 up", name.c_str(), (long long)r, (double)rs[(size_t)r]);
+                    return RAD_E_FORMAT;
+                }
+                mx = std::max(mx, rs[(size_t)r]);
+            }
+            if (mx > 0.0f) {
+                int e = 0;
+                (void)std::frexp(mx, &e);   /* mx in [2^(e-1), 2^e): the largest row lands in [512, 1024) */
+                np2 = 10 - e;
+            }
+            std::vector<uint16_t> rh((size_t)nr);
+            for (int64_t r = 0; r < nr; ++r) {
+                const float x = rs[(size_t)r];
+                uint16_t h = rad_f32_to_f16(std::ldexp(x, np2));
+                if (x > 0.0f && h == 0) h = 1;   /* a row 2^-24 of the largest keeps a scale */
+                rh[(size_t)r] = h;
+            }
+            for (int64_t c = 0; c < nc; ++c) cf[(size_t)c] = std::ldexp(cf[(size_t)c], -np2);
+            if (w.write_plane(idx, ks, 0, rh.data(), nr * 2) != RAD_OK ||
+                w.write_plane(idx, kc, 0, cf.data(), nc * 4) != RAD_OK)
+                return RAD_E_IO;
+            ++n_narrowed;
+        }
         if (j.re) {
             for (int k = 0; k < L.enc.n_planes; ++k) {
+                if (k == ks || k == kc) continue;   /* a narrowing's two planes, written above */
                 const RadFilePlane& fp = j.rf->plane(*j.re, k);
                 for (int64_t off = 0; off < (int64_t)fp.bytes; off += kChunk) {
                     const int64_t n = std::min<int64_t>(kChunk, (int64_t)fp.bytes - off);
@@ -1356,8 +1451,8 @@ int main(int argc, char** argv) {
             reused += j.bytes;
             ++n_reused;
             if (verbose)
-                RAD_DEBUG("  %-52s %-30s %10s reused", name.c_str(), enc_name(L.enc).c_str(),
-                          humanb(j.bytes).c_str());
+                RAD_DEBUG("  %-52s %-30s %10s %s", name.c_str(), enc_name(L.enc).c_str(),
+                          humanb(j.bytes).c_str(), j.narrow ? "reused, its row scales narrowed to halves" : "reused");
             return RAD_OK;
         }
 
@@ -1551,6 +1646,9 @@ int main(int argc, char** argv) {
         RAD_INFO("--reuse: %lld weight(s), %s, copied from %s; the other %lld were written",
                  (long long)n_reused.load(), humanb(reused.load()).c_str(), reuse_path.c_str(),
                  (long long)(w.weight_count() - n_reused.load()));
+    if (n_narrowed.load())
+        RAD_INFO("--reuse: %lld of the copied line(s) took half row scales (scale=f16) in place of "
+                 "f32: their codes as they were", (long long)n_narrowed.load());
 
     std::vector<const Logical*> measured;
     for (const Logical* L : plan) if (L->err >= 0) measured.push_back(L);

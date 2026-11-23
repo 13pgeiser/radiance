@@ -1318,6 +1318,26 @@ extern "C" int r4d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
     R4D_PICK(l);
 }
 
+/* ... with the residual stream's f32 copy as a seventh operand, read and written. */
+extern "C" int r4d_shape_ar_rmsnorm_had_quant_i8g_r32(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R4D_FP8_BLOCK);
+    if (g != R4D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, n),      /* inout: the message and the input */
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),         /* f32 or bf16; the shim reads the operand's own */
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32, M, n),       /* res32: the stream in f32, tight rows */
+    };
+    R4D_PICK(l);
+}
+
 /* ==========================================================================================
  * GEMM, dequant and the row top-R (shims in the r4d_gemm_*.hip units, r4d_dequant_w4_bf16.hip and
  * r4d_rowtopk_bf16.hip).
@@ -2074,6 +2094,28 @@ extern "C" int r4d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int o
     R4D_PICK(l);
 }
 
+/* ... and its `_r32` form: the same six, then the residual stream's f32 copy, [M, n], read and
+ * written. */
+extern "C" int r4d_shape_rmsnorm_had_quant_i8g_r32(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R4D_FP8_BLOCK);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (g != R4D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, M, n),       /* res32: the stream in f32, tight rows */
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                              RadOpdDesc* out) {
 
@@ -2087,6 +2129,23 @@ extern "C" int r4d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int ope
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd(D, M, n),
+    };
+    R4D_PICK(l);
+}
+
+/* gated_had_quant_i8g_f32in: `dtype` (f32) is the gate_up's; `out_bf16` stays bf16. */
+extern "C" int r4d_shape_gated_had_quant_i8g_f32in(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R4D_FP8_BLOCK);
+    if (g != R4D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, 2 * n),   /* gate then up in one buffer, f32 */
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
+        opd((uint32_t)RAD_BF16, M, n),
     };
     R4D_PICK(l);
 }

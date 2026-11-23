@@ -1,5 +1,6 @@
 // r4d_gemm_iqr.hip -- gemm_nt_q over the IQR weights: family 0's kernels (r4d_gemm_iqr_body.h) and
-// the rows' entry points and scratch hooks, which hand a call to its form's family unit.
+// the rows' entry points and scratch hooks, which hand a call to its form's family unit (the
+// gemm_nt_q_f32 twins' to its f32 unit, r4d_gemm_iqr_o32*.hip).
 #define R4D_IQR_FAM 0
 #include "r4d_gemm_iqr_body.h"
 
@@ -40,6 +41,23 @@ static int (*const kIqrTiled[])(const RadArgs*, RadStream) = {
     r4d_iqr_tiled_f0, r4d_iqr_tiled_f1, r4d_iqr_tiled_f2, r4d_iqr_tiled_f3, r4d_iqr_tiled_f4, r4d_iqr_tiled_f5,
     r4d_iqr_tiled_f6 };
 
+/* ... and the f32-output units' (r4d_gemm_iqr_o32*.hip), gemm_nt_q_f32's twins of the two rows */
+int r4d_iqr_m64_o32_f0(const RadArgs*, RadStream);   int r4d_iqr_tiled_o32_f0(const RadArgs*, RadStream);
+int r4d_iqr_m64_o32_f1(const RadArgs*, RadStream);   int r4d_iqr_tiled_o32_f1(const RadArgs*, RadStream);
+int r4d_iqr_m64_o32_f2(const RadArgs*, RadStream);   int r4d_iqr_tiled_o32_f2(const RadArgs*, RadStream);
+int r4d_iqr_m64_o32_f3(const RadArgs*, RadStream);   int r4d_iqr_tiled_o32_f3(const RadArgs*, RadStream);
+int r4d_iqr_m64_o32_f4(const RadArgs*, RadStream);   int r4d_iqr_tiled_o32_f4(const RadArgs*, RadStream);
+int r4d_iqr_m64_o32_f5(const RadArgs*, RadStream);   int r4d_iqr_tiled_o32_f5(const RadArgs*, RadStream);
+int r4d_iqr_m64_o32_f6(const RadArgs*, RadStream);   int r4d_iqr_tiled_o32_f6(const RadArgs*, RadStream);
+static int (*const kIqrM64O32[])(const RadArgs*, RadStream) = {
+    r4d_iqr_m64_o32_f0, r4d_iqr_m64_o32_f1, r4d_iqr_m64_o32_f2, r4d_iqr_m64_o32_f3, r4d_iqr_m64_o32_f4,
+    r4d_iqr_m64_o32_f5, r4d_iqr_m64_o32_f6 };
+static int (*const kIqrTiledO32[])(const RadArgs*, RadStream) = {
+    r4d_iqr_tiled_o32_f0, r4d_iqr_tiled_o32_f1, r4d_iqr_tiled_o32_f2, r4d_iqr_tiled_o32_f3,
+    r4d_iqr_tiled_o32_f4, r4d_iqr_tiled_o32_f5, r4d_iqr_tiled_o32_f6 };
+static_assert(sizeof(kIqrM64O32) == sizeof(kIqrM64) && sizeof(kIqrTiledO32) == sizeof(kIqrTiled),
+              "a family's f32 unit beside its bf16 one");
+
 /* The weight's family, from its form word (the dtype check is the family unit's). */
 static int iqr_entry_family(const RadArgs* a) {
     const RadTensor* b = r4d_opt(a, 2);
@@ -69,5 +87,22 @@ extern "C" int r4d_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) {
     const int f = iqr_entry_family(a);
     if (f < 0) return R4D_NO(RAD_E_DTYPE);
     const int rc = kIqrTiled[f](a, s);
+    return rc == kIqrNotMine ? R4D_NO(RAD_E_UNSUPPORTED) : rc;
+}
+
+/* gemm_nt_q_f32's twins: the same rows into an f32 `y`, each output the value the bf16 row rounds.
+ * The scratch hooks above serve them too (the partials and the fragment plane do not depend on the
+ * output's element). */
+extern "C" int r4d_rad_gemm_iqr_m64_f32(const RadArgs* a, RadStream s) {
+    const int f = iqr_entry_family(a);
+    if (f < 0) return R4D_NO(RAD_E_DTYPE);
+    const int rc = kIqrM64O32[f](a, s);
+    return rc == kIqrNotMine ? R4D_NO(RAD_E_UNSUPPORTED) : rc;
+}
+
+extern "C" int r4d_rad_gemm_iqr_tiled_f32(const RadArgs* a, RadStream s) {
+    const int f = iqr_entry_family(a);
+    if (f < 0) return R4D_NO(RAD_E_DTYPE);
+    const int rc = kIqrTiledO32[f](a, s);
     return rc == kIqrNotMine ? R4D_NO(RAD_E_UNSUPPORTED) : rc;
 }

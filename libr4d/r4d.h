@@ -800,6 +800,21 @@ int  r4d_gemm_i8a8_rb8_tiled(long a, long ascale, long wq, long ws, long c,
 int  r4d_gemm_i8a8_rb32_tiled(long a, long ascale, long wq, long ws, long c,
                               int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
                               long stream);
+// The four int8 entry points above with an f32 c ([M][N], gemm_nt_q_f32's rows): each output the
+// f32 value the bf16 launch rounds -- the same split, partials and fold -- so its bf16 rounding is
+// that launch's byte. The narrow one is never chained.
+int  r4d_gemm_i8a8_nt_m16_f32(long a, long ascale, long wq, long ws, long c,
+                              int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
+                              long scratch, long scratch_bytes, long stream);
+int  r4d_gemm_i8a8_tiled_f32(long a, long ascale, long wq, long ws, long c,
+                             int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
+                             long stream);
+int  r4d_gemm_i8a8_rb8_tiled_f32(long a, long ascale, long wq, long ws, long c,
+                                 int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
+                                 long stream);
+int  r4d_gemm_i8a8_rb32_tiled_f32(long a, long ascale, long wq, long ws, long c,
+                                  int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
+                                  long stream);
 int  r4d_gemm_fp8a8_block(void);
 
 // Per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation, read by the fp8a8 GEMMs.
@@ -830,6 +845,25 @@ int  r4d_rmsnorm_had_quant_i8g(long x, long res, long w, long y, long q, long s,
                                int q_ld, int s_ld, long stream);
 int  r4d_gated_had_quant_i8g(long gu, long y, long q, long s, int M, int n, int mode,
                              int gu_ld, int y_ld, int q_ld, int s_ld, long stream);
+// The rotated norm with the residual stream also kept in f32 (rmsnorm_had_quant_i8g_r32): `sh` is
+// its copy, [M][n] f32 with tight rows, read and written. With `res` the sum `sh += x` stays in
+// f32, `res` receives its bf16 rounding and the norm is taken of the f32 value; without, `x` seeds
+// `sh`. `var` is the int8 variant (r4d_q8_variant) and `flags & 1` takes the codes from the f32
+// norm output instead of its bf16 rounding. Not the unfused pair's bytes, by design.
+int  r4d_rmsnorm_had_quant_i8g_r32(long x, long res, long w, long y, long q, long s, int M, int n,
+                                   float eps, float wadd, int w_f32, int x_ld, int r_ld, int y_ld,
+                                   int q_ld, int s_ld, long stream, int var, long sh, int flags);
+// The rotated gated product with its codes taken of the f32 product (gated_had_quant_i8g_f32):
+// r4d_gated_had_quant_i8g's operands, `y` still the product's bf16 rounding, the int8 codes and
+// scales had_quant_act_i8g's rule over the unrounded value. `var` is the int8 variant
+// (r4d_q8_variant). Not the pair's bytes, by design.
+int  r4d_gated_had_quant_i8g_f32(long gu, long y, long q, long s, int M, int n, int mode,
+                                 int gu_ld, int y_ld, int q_ld, int s_ld, long stream, int var);
+// The same over an f32 gate_up (gated_had_quant_i8g_f32in): `gu` [M][2n] f32, `gu_ld` in f32
+// elements, the product formed from the f32 values. On bf16-representable inputs, the bytes of
+// r4d_gated_had_quant_i8g_f32 on their bf16 copy.
+int  r4d_gated_had_quant_i8g_f32in(long gu, long y, long q, long s, int M, int n, int mode,
+                                   int gu_ld, int y_ld, int q_ld, int s_ld, long stream, int var);
 // The activation is rounded to bf16 before the product, matching the unfused `sigmoid` then `mul`
 // pair with a bf16 buffer between them; `mode` 2 is the plain product (`mul` + quantiser).
 // The same epilogue with the gate in a different buffer from what it scales, as in gated
@@ -873,6 +907,17 @@ int  r4d_ar_rmsnorm_had_quant_i8g_v(long peer_scratch, long my_scratch, long pee
                                     int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                     int nblocks, int nthreads, int drain, int acq, int wire,
                                     long loc_pack, long loc_scale_off, long stage, int var);
+// ... with the residual stream also kept in f32, as r4d_rmsnorm_had_quant_i8g_r32
+// (ar_rmsnorm_had_quant_i8g_r32): `flags & 2` adds the pair's unrounded f32 sum into `sh` on the
+// exact wire (`x` still receives its bf16 rounding); the compressed wire's sum is added as stored.
+int  r4d_ar_rmsnorm_had_quant_i8g_r32(long peer_scratch, long my_scratch, long peer_flags,
+                                      long my_flags, long seq_ctrs, long slot_stride16,
+                                      long x, long res, long w, long y, long q, long s,
+                                      int M, int n, float eps, float wadd, int w_f32,
+                                      int r_ld, int y_ld, int q_ld, int s_ld, long stream,
+                                      int nblocks, int nthreads, int drain, int acq, int wire,
+                                      long loc_pack, long loc_scale_off, long stage, int var,
+                                      long sh, int flags);
 // The variant a rotated int8 producer's operands ask for, from their widths: codes K, 2K or
 // K + K/2 and scales K/128, K/32 or 2K/32 give 0, 2, 4, 5 or 6 (bit 2 a scale per 32, bits 0-1 the
 // second code: 1 two-pass, 2 the residual), -1 for none.

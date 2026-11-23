@@ -32,6 +32,8 @@
     { "tcq_gain", RAD_P_F64, "1", "a trellis block's rms over the table's, its scale's divisor" }, \
     { "tcq_peak", RAD_P_INT, "0",                                                              \
       "1: a trellis block's scale never puts its largest value past the table's" },              \
+    { "tcq_fit", RAD_P_F64, "0",                                                               \
+      "F > 0: a trellis row reaching past the table takes its least-estimated-error scale (F weighs the code's error)" }, \
     { "tcq_rb", RAD_P_INT, "0",                                                                \
       "R: a trellis's values on the int8 grid of one scale per R rows (the block's largest)" },  \
     { "tcq_code", RAD_P_STR, nullptr,                                                          \

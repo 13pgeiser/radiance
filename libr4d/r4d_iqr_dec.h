@@ -20,6 +20,7 @@
 #include "r4d_iqr.h"
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <cstdint>
 
 namespace r4d_iqr_dev {
@@ -47,6 +48,7 @@ struct Ctx {
      * wide, the linear's own output written in place; null for an output N wide. */
     const int32_t* omap;
     uint32_t ldy;
+    uint32_t rs16;          /* kRowF32: the rows' scales are halves (Form::rs16), else f32 */
 };
 /* Where weight row `n`'s output for token `m` goes: column omap[n] of an ldy-wide row under a slab
  * map, else column n of an N-wide one. */
@@ -129,12 +131,19 @@ __device__ __forceinline__ uint32_t fold_scale(const Ctx& c, uint32_t r, uint32_
 /* The f32 a GEMM folds row r's block kb at (with the activation's per-128 scale): the bf16 fold
  * scale, or under one scale a row (kRowF32) the block's shared factor, the row's own then taken
  * in the epilogue (row_scale). */
+/* kRowF32's block factors: after the rows' scales, four bytes a row or two (rs16), as cf_off(). */
+__device__ __forceinline__ const float* row_cf(const uint8_t* S, uint32_t N, uint32_t rs16) {
+    return (const float*)(S + align256((int64_t)N * (rs16 ? 2 : 4)));
+}
+/* A kRowF32 row's scale as the buffer holds it: an f32, or a half widened here (rs16). */
+__device__ __forceinline__ float row_scale_at(const uint8_t* S, uint32_t rs16, uint32_t r) {
+    return rs16 ? __half2float(((const __half*)S)[r]) : ((const float*)S)[r];
+}
 template <class F>
 __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb) {
     if constexpr (F::SC == kRowF32) {
-        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         (void)r;
-        return ((const float*)(c.S + cf_off(f, c.N, (int64_t)c.nkb * 128)))[kb];
+        return row_cf(c.S, c.N, c.rs16)[kb];
     } else {
         return bscale(fold_scale<F>(c, r, kb));
     }
@@ -142,7 +151,7 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
 /* The factor row r's sums take in the epilogue: its kRowF32 scale, else 1. */
 template <class F>
 __device__ __forceinline__ float row_scale(const Ctx& c, uint32_t r) {
-    if constexpr (F::SC == kRowF32) return ((const float*)c.S)[r];
+    if constexpr (F::SC == kRowF32) return row_scale_at(c.S, c.rs16, r);
     else { (void)c; (void)r; return 1.0f; }
 }
 

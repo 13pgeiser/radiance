@@ -6385,6 +6385,105 @@ static void bias_gemm_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K,
     dfree_all();
 }
 
+/* ---- gemm_nt_q_f32: an f32 row against its bf16 parent and the exact product ------------------
+ *
+ * The f32 rows run their parent's arithmetic and store the f32 value the parent rounds, so:
+ *
+ *   bytes   bf16(y32) is the parent's y, bit for bit, at every output;
+ *   exact   y32 is the host's f64 product to f32 accuracy: within (2 nf + 40) 2^-24 of the
+ *           output's term scale `l1` (the sum of its 32-column folds' |contributions|; `nf` the
+ *           folds, every pass's), which bounds every rounding the folds, the splits and the
+ *           cross-lane sums make; plus, on a fold that carries the tcq_rb bias (`bias`: the rb8 /
+ *           rb32 tiles, an IQR weight's prefill at a row-f32 or tcq_rb scale), (48 nkb + 128) f32
+ *           ulps of the bias at the output's largest fold scale `sbmax` (r4d_gemm_8a8_prefill.h:
+ *           the bias leaves its sum within a few terms of its value). The detail prints the worst
+ *           error over l1, which on the exact folds sits near 1e-7;
+ *   f32     at least 90% of the outputs carry bits below bf16's, so the row stores the f32 value
+ *           and not its rounding.
+ *
+ * The host product is taken at every row and a sample of columns (`cols`). */
+struct F32Ref {
+    std::vector<int64_t> cols;
+    std::vector<double> ref, l1, sbmax;   /* [M][cols] */
+};
+
+/* `npass` activation passes against int8 weights: act(pass, m, k) the code and its scale, wgt(pass,
+ * n, k) the weight value and its scale, each scale constant over the 32-column fold it is read at. */
+template <class A, class W>
+static F32Ref f32_ref(int64_t M, int64_t N, int64_t K, int npass, A act, W wgt) {
+    F32Ref h;
+    const int64_t step = N > 96 ? N / 96 : 1;
+    for (int64_t n = 0; n < N; n += step) h.cols.push_back(n);
+    if (h.cols.back() != N - 1) h.cols.push_back(N - 1);
+    const size_t nc = h.cols.size();
+    h.ref.assign((size_t)M * nc, 0.0);
+    h.l1.assign((size_t)M * nc, 0.0);
+    h.sbmax.assign((size_t)M * nc, 0.0);
+    for (int64_t m = 0; m < M; ++m)
+        for (size_t c = 0; c < nc; ++c) {
+            const int64_t n = h.cols[c];
+            double r = 0.0, l = 0.0, sb = 0.0;
+            for (int p = 0; p < npass; ++p)
+                for (int64_t k0 = 0; k0 < K; k0 += 32) {
+                    int64_t s = 0;
+                    float as = 0.0f, ws = 0.0f;
+                    for (int64_t k = k0; k < k0 + 32; ++k) {
+                        int a = 0, w = 0;
+                        act(p, m, k, &a, &as);
+                        wgt(p, n, k, &w, &ws);
+                        s += (int64_t)a * w;
+                    }
+                    const double sc = (double)as * (double)ws, t = (double)s * sc;
+                    r += t;
+                    l += std::fabs(t);
+                    sb = std::max(sb, std::fabs(sc));
+                }
+            h.ref[(size_t)m * nc + c] = r;
+            h.l1[(size_t)m * nc + c] = l;
+            h.sbmax[(size_t)m * nc + c] = sb;
+        }
+    return h;
+}
+
+static void f32_twin_check(const std::string& nm, int64_t M, int64_t N, int64_t K, int npass,
+                           const std::vector<uint16_t>& y, const std::vector<float>& y32,
+                           const F32Ref& h, bool bias) {
+    int64_t dbyte = 0, first = -1, low = 0, far = 0;
+    for (size_t i = 0; i < y.size(); ++i) {
+        if (h_to_bf16(y32[i]) != y[i]) { if (first < 0) first = (int64_t)i; ++dbyte; }
+        uint32_t u;
+        std::memcpy(&u, &y32[i], 4);
+        low += (u & 0xFFFFu) != 0;
+    }
+    const double nf = (double)(npass * (K / 32)), nkb = (double)(K / 128);
+    double worst = 0.0;
+    const size_t nc = h.cols.size();
+    for (int64_t m = 0; m < M; ++m)
+        for (size_t c = 0; c < nc; ++c) {
+            const size_t i = (size_t)m * nc + c;
+            const double e = std::fabs((double)y32[(size_t)(m * N + h.cols[c])] - h.ref[i]);
+            const double tol = std::ldexp((2.0 * nf + 40.0) * h.l1[i], -24) +
+                               (bias ? std::ldexp((48.0 * nkb + 128.0) * 12582912.0 * h.sbmax[i], -24) : 0.0);
+            far += !(e <= tol);
+            if (h.l1[i] > 0) worst = std::max(worst, e / h.l1[i]);
+        }
+    char wd[48];
+    std::snprintf(wd, sizeof wd, "%.2e", worst);
+    ok((nm + ": bf16 of each output is the bf16 row's byte").c_str(), dbyte == 0,
+       dbyte ? std::to_string(dbyte) + " of " + std::to_string(y.size()) + " differ, first [" +
+                   std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
+                   std::to_string(y32[(size_t)first]) + " vs " + std::to_string(h_bf16(y[(size_t)first]))
+             : std::to_string(y.size()) + " outputs");
+    /* Bits below bf16's in most outputs: a row storing its bf16 rounding as a float holds none. On a
+     * bias fold the sum is carried on 12582912's integer grid, which leaves fewer of them (an rb=32
+     * E4M3 trellis held them in 86%), so half suffices there. */
+    ok((nm + ": the f32 outputs are the exact product to f32 accuracy").c_str(),
+       far == 0 && low * 10 >= (int64_t)y32.size() * (bias ? 5 : 9),
+       std::to_string(far) + " of " + std::to_string((size_t)M * nc) + " sampled outputs past the bound" +
+           (bias ? " (with the tcq_rb bias's)" : "") + ", worst error / l1 " + wd + "; " +
+           std::to_string(low) + " of " + std::to_string(y32.size()) + " hold bits below bf16's");
+}
+
 /* The int8 trunk chain: quant_act_i8g on a bf16 activation, then an i8a8 GEMM on its output,
  * against the planes' meaning. The weight is i8 with a bf16 scale per row per 128 K (libquant's
  * `codes=i8 group=128 scale=bf16 clamp=sym`), stored through the row's hooks. The reference uses
@@ -6396,10 +6495,14 @@ static void bias_gemm_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K,
  * i8a8h32; the reference reads the codes and scales it wrote, so the rotation does not enter it. */
 /* `two` (with ag32): had_quant_act_i8g32x2's hi and lo codes, [M][2K] and [M][2 K/32], and the GEMM at
  * i8a8h32x2, whose reference sums both halves' codes against the one weight. */
+/* `o32`: the row's gemm_nt_q_f32 twin (`row`_f32) beside it on the same operands, held to
+ * f32_twin_check; selected by the twin's name or gemm_nt_q_f32's. */
 static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N, int64_t K,
-                         int64_t rb = 1, bool ag32 = false, bool wg32 = false, bool two = false) {
+                         int64_t rb = 1, bool ag32 = false, bool wg32 = false, bool two = false,
+                         bool o32 = false) {
     const char* qname = two ? "had_quant_act_i8g32x2" : ag32 ? "had_quant_act_i8g32" : "quant_act_i8g";
-    if (!sel(row) && !sel(qname)) return;
+    const std::string row32 = std::string(row) + "_f32";
+    if (o32 ? !sel(row32.c_str()) && !sel("gemm_nt_q_f32") : !sel(row) && !sel(qname)) return;
     char nm[160];
     std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld%s%s%s", row, (long long)M,
                   (long long)N, (long long)K,
@@ -6602,45 +6705,84 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
     char d[64];
     std::snprintf(d, sizeof d, "rel_l2 %.3e", rel);
     ok(nm, rel < 5e-3, d);
+    if (!o32) return;
+
+    /* the f32 twin on the same operands: its parent's bytes, and the codes' exact product */
+    const std::string nm32 = row32 + std::string(nm + std::strlen(row));
+    const RadKernelInfo* r32 = find(pl, row32.c_str());
+    void* d_y32 = dalloc((size_t)(M * N) * 4);
+    if (!r32 || !d_y32) { ok(nm32.c_str(), false, r32 ? "hipMalloc failed" : "row absent"); return; }
+    std::vector<RadTensor> t32 = ts;
+    t32[4] = T(d_y32, RAD_F32, { M, N });
+    rc = launch(r32, t32, gp);
+    if (rc != RAD_OK) { ok(nm32.c_str(), false, "rc=" + std::to_string(rc)); return; }
+    std::vector<float> hy32((size_t)(M * N));
+    st_memcpy(hy32.data(), d_y32, hy32.size() * 4, hipMemcpyDeviceToHost);
+    const F32Ref h = f32_ref(
+        M, N, K, (int)P,
+        [&](int pass, int64_t m, int64_t k, int* a, float* s) {
+            *a = hq[(size_t)(m * qr + pass * K + k)];
+            *s = hqs[(size_t)(m * sr + pass * na + k / ag)];
+        },
+        [&](int, int64_t n, int64_t k, int* w, float* s) {
+            *w = (int8_t)p.data[0][(size_t)(n * K + k)];
+            *s = rad_load_f32(p.data[1].data(), RAD_BF16, n * nw + k / wgs);
+        });
+    /* the rb8 / rb32 tiles fold with the tcq_rb bias */
+    f32_twin_check(nm32, M, N, K, (int)P, hy, hy32, h, rb > 1);
+    /* and a bf16 `y` is refused */
+    t32[4] = T(d_y, RAD_BF16, { M, N });
+    const int rbf = launch(r32, t32, gp);
+    ok((row32 + " refuses a bf16 y").c_str(), rbf != RAD_OK, "rc=" + std::to_string(rbf));
 }
 
 /* gather_cols3: a linear stored as row slabs reads its slabs' planes back in its row order. Three sources at
  * their own pitches (or two, `c` absent), an index naming each, the output against the host's gather byte for
- * byte. */
+ * byte. E uint32_t: gather_cols3_f32 (selected by its name or the op's) over random 32-bit patterns, NaNs
+ * and denormals among them, which it must move as bits; a bf16 output refused. */
+template <class E = uint16_t>
 static void gather_cols3_case(const Plugin& pl, int64_t M, bool three) {
-    if (!sel("gather_cols3")) return;
+    constexpr bool W32 = sizeof(E) == 4;
+    const char* rn = W32 ? "gather_cols3_f32" : "gather_cols3_bf16";
+    if (W32 ? !sel(rn) && !sel("gather_cols3") : !sel("gather_cols3")) return;
+    const uint32_t dt = W32 ? RAD_F32 : RAD_BF16;
     char nm[96];
-    std::snprintf(nm, sizeof nm, "gather_cols3 M=%lld, %s sources", (long long)M, three ? "three" : "two");
-    const RadKernelInfo* r = find(pl, "gather_cols3_bf16");
+    std::snprintf(nm, sizeof nm, "%s M=%lld, %s sources", W32 ? rn : "gather_cols3", (long long)M,
+                  three ? "three" : "two");
+    const RadKernelInfo* r = find(pl, rn);
     if (!r) { ok(nm, false, "row absent"); return; }
     const int64_t na = 136, nb = 520, nc = three ? 72 : 0, la = 144, lb = 520, lc = 80, n = na + nb + nc;
-    std::vector<uint16_t> ha((size_t)(M * la)), hb((size_t)(M * lb)), hc((size_t)(M * lc));
+    std::vector<E> ha((size_t)(M * la)), hb((size_t)(M * lb)), hc((size_t)(M * lc));
     uint32_t st = 12345;
-    auto rnd16 = [&]() { st = st * 1664525u + 1013904223u; return (uint16_t)(st >> 16); };
-    for (auto& v : ha) v = rnd16();
-    for (auto& v : hb) v = rnd16();
-    for (auto& v : hc) v = rnd16();
+    auto rnd = [&]() {
+        st = st * 1664525u + 1013904223u;
+        if constexpr (W32) return (E)(st ^ (st << 13));
+        else return (E)(st >> 16);
+    };
+    for (auto& v : ha) v = rnd();
+    for (auto& v : hb) v = rnd();
+    for (auto& v : hc) v = rnd();
     std::vector<uint16_t> idx((size_t)n);             /* columns of [a | b | c], every one once, interleaved */
     for (int64_t j = 0; j < n; ++j) idx[(size_t)j] = (uint16_t)((j * 7919) % n);
-    void* d_a = dalloc(ha.size() * 2);
-    void* d_b = dalloc(hb.size() * 2);
-    void* d_c = dalloc(hc.size() * 2);
+    void* d_a = dalloc(ha.size() * sizeof(E));
+    void* d_b = dalloc(hb.size() * sizeof(E));
+    void* d_c = dalloc(hc.size() * sizeof(E));
     void* d_i = dalloc(idx.size() * 2);
-    void* d_y = dalloc((size_t)(M * n) * 2);
+    void* d_y = dalloc((size_t)(M * n) * sizeof(E));
     if (!d_a || !d_b || !d_c || !d_i || !d_y) { ok(nm, false, "hipMalloc failed"); return; }
-    st_memcpy(d_a, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
-    st_memcpy(d_b, hb.data(), hb.size() * 2, hipMemcpyHostToDevice);
-    st_memcpy(d_c, hc.data(), hc.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_a, ha.data(), ha.size() * sizeof(E), hipMemcpyHostToDevice);
+    st_memcpy(d_b, hb.data(), hb.size() * sizeof(E), hipMemcpyHostToDevice);
+    st_memcpy(d_c, hc.data(), hc.size() * sizeof(E), hipMemcpyHostToDevice);
     st_memcpy(d_i, idx.data(), idx.size() * 2, hipMemcpyHostToDevice);
     auto pitched = [&](void* d, int64_t w, int64_t ld) {
-        RadTensor t = T(d, RAD_BF16, { M, w });
+        RadTensor t = T(d, dt, { M, w });
         t.stride[0] = ld;
         return t;
     };
     std::vector<RadTensor> ts = { pitched(d_a, na, la), pitched(d_b, nb, lb), pitched(d_c, three ? nc : 1, lc),
-                                  T(d_i, RAD_I16, { n }), T(d_y, RAD_BF16, { M, n }) };
+                                  T(d_i, RAD_I16, { n }), T(d_y, dt, { M, n }) };
     if (!three) absent(ts[2]);
-    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PS("dtype", "bf16") };
+    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PS("dtype", W32 ? "f32" : "bf16") };
     RadArgs a;
     std::memset(&a, 0, sizeof(a));
     a.t = ts.data(); a.n_t = (int)ts.size();
@@ -6648,17 +6790,22 @@ static void gather_cols3_case(const Plugin& pl, int64_t M, bool three) {
     a.world_size = 1;
     const int rc = r->launch(&a, (RadStream) nullptr);
     if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { ok(nm, false, "rc " + std::to_string(rc)); return; }
-    std::vector<uint16_t> hy((size_t)(M * n));
-    st_memcpy(hy.data(), d_y, hy.size() * 2, hipMemcpyDeviceToHost);
+    std::vector<E> hy((size_t)(M * n));
+    st_memcpy(hy.data(), d_y, hy.size() * sizeof(E), hipMemcpyDeviceToHost);
     int64_t bad = 0;
     for (int64_t m = 0; m < M; ++m)
         for (int64_t j = 0; j < n; ++j) {
             const int64_t v = idx[(size_t)j];
-            const uint16_t want = v < na ? ha[(size_t)(m * la + v)] : v < na + nb ? hb[(size_t)(m * lb + v - na)]
-                                                                               : hc[(size_t)(m * lc + v - na - nb)];
+            const E want = v < na ? ha[(size_t)(m * la + v)] : v < na + nb ? hb[(size_t)(m * lb + v - na)]
+                                                                        : hc[(size_t)(m * lc + v - na - nb)];
             bad += hy[(size_t)(m * n + j)] != want;
         }
     ok(nm, bad == 0, std::to_string(bad) + " of " + std::to_string(M * n) + " elements differ");
+    if constexpr (W32) {
+        ts[4] = T(d_y, RAD_BF16, { M, n });
+        const int rb = r->launch(&a, (RadStream) nullptr);
+        ok((std::string(rn) + " refuses a bf16 output").c_str(), rb != RAD_OK, "rc " + std::to_string(rb));
+    }
     dfree_all();
 }
 
@@ -6671,7 +6818,8 @@ static void gather_cols3_case(const Plugin& pl, int64_t M, bool three) {
  * scale on libquant's tcq_rb grid), `two` E4M3 scales under one f32, `rot` the fwht128 forms. */
 struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; int x = 0; bool ag32 = false;
                  bool act2 = false; /* the activation's hi and lo codes: dtype i8a8h32x2 with ag32, i8a8hx2 without */
-                 bool r4 = false;   /* with ag32: dtype i8a8h32r4, the hi codes and a four-bit residual */ };
+                 bool r4 = false;   /* with ag32: dtype i8a8h32r4, the hi codes and a four-bit residual */
+                 bool rs16 = false; /* with rowf: the rows' scales stored as halves (scale=f16, Form::rs16) */ };
 
 /* r4d_fp8_wmma.h's r4_byte: a column's byte in its 32-column group's 16 (columns 0-7, 16-23, 8-15,
  * 24-31, two a byte, low nibble first) */
@@ -6834,17 +6982,22 @@ static void r4_quant_case(const Plugin& pl, int64_t M, int64_t K, bool g128 = fa
     dfree_all();
 }
 
-static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K) {
+/* `o32`: the row's gemm_nt_q_f32 twin (gemm_iqr_nt_m64_f32 / gemm_iqr_tiled_f32) on the same
+ * operands too, held to f32_twin_check against this row's bytes, and its slab map into an f32
+ * output; selected by the twin's name or gemm_nt_q_f32's. */
+static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K,
+                          bool o32 = false) {
     /* i8a8h32 alone runs the prefill tile at every M; its two-pass and residual forms the small-M rows */
     const char* row = M <= 64 && (!f.ag32 || f.act2 || f.r4) ? "gemm_iqr_nt_m64" : "gemm_iqr_tiled";
     const char* ref = f.ag32 ? "gemm_i8a8_tiled" : M <= 64 ? "gemm_i8a8_nt_m16"
                     : f.rb >= 32 ? "gemm_i8a8_rb32_tiled"
                     : f.rb >= 8 ? "gemm_i8a8_rb8_tiled" : "gemm_i8a8_tiled";
-    if (!sel(row) && !sel("gemm_iqr")) return;
+    const std::string row32 = std::string(row) + "_f32";
+    if (o32 ? !sel(row32.c_str()) && !sel("gemm_nt_q_f32") : !sel(row) && !sel("gemm_iqr")) return;
     static const char* kKind[] = { "", "signed", "zero", "table", "grid", "trellis", "trellis-mad" };
     const bool tr = f.kind == 5 || f.kind == 6;   /* 6: the computed trellis (tcq_code=mad) */
     char nm[200];
-    std::snprintf(nm, sizeof nm, "%s %s B=%d%s%s%s%s M=%lld N=%lld K=%lld", row,
+    std::snprintf(nm, sizeof nm, "%s %s B=%d%s%s%s%s%s M=%lld N=%lld K=%lld", row,
                   kKind[f.kind], f.B, f.x ? ("+" + std::to_string(f.x) + "/4").c_str() : "",
                   f.kind == 4 ? (" V=" + std::to_string(f.V)).c_str()
                   : tr ? (" L=" + std::to_string(f.L)).c_str() : "",
@@ -6856,6 +7009,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
                          : tr ? (f.r4 ? (f.ag32 ? " bf16 i8a8h32r4" : " bf16 i8a8hr4")
                                  : f.act2 ? (f.ag32 ? " bf16 i8a8h32x2" : " bf16 i8a8hx2")
                                 : f.ag32 ? " bf16 i8a8h32" : " bf16") : "",
+                  f.rs16 ? " half rows" : "",
                   (long long)M, (long long)N, (long long)K);
     const RadKernelInfo* r = find(pl, row);
     const RadKernelInfo* ri = find(pl, ref);
@@ -6879,7 +7033,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         rad_enc_clear(&p.enc);
         rad_enc_copy_str(p.enc.scheme, "trellis");
         rad_enc_add_plane(&p.enc, "codes", kU[f.B], 1, 1);
-        if (f.rowf) rad_enc_add_plane(&p.enc, "scale", RAD_F32, 1, 0);
+        if (f.rowf) rad_enc_add_plane(&p.enc, "scale", f.rs16 ? RAD_F16 : RAD_F32, 1, 0);
         else rad_enc_add_plane(&p.enc, "scale", f.two ? RAD_F8E4M3 : RAD_BF16, 1, 128);
         if (f.two && !f.rowf) rad_enc_add_plane(&p.enc, "scale.1", RAD_F32, 0, 0);
         const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << f.L, 1);
@@ -6933,13 +7087,17 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         }
     }
     /* kRowF32: a row's scale of 7 significant bits times a block's power of two, whose product a
-     * bf16 holds exactly, so the int8 row reads the same scales */
+     * bf16 holds exactly, so the int8 row reads the same scales. A half holds such a row's scale
+     * exactly too (rs16), so the same bytes must come out of the two-byte rows. */
     std::vector<float> rsv((size_t)N), cfv((size_t)nkb);
     if (f.rowf) {
         for (int64_t n = 0; n < N; ++n)
             rsv[(size_t)n] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
         for (int64_t g = 0; g < nkb; ++g) cfv[(size_t)g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
-        for (int64_t n = 0; n < N; ++n) ((float*)p.data[(size_t)is].data())[n] = rsv[(size_t)n];
+        for (int64_t n = 0; n < N; ++n) {
+            if (f.rs16) rad_store_f32(p.data[(size_t)is].data(), RAD_F16, n, rsv[(size_t)n]);
+            else ((float*)p.data[(size_t)is].data())[n] = rsv[(size_t)n];
+        }
         float* cfp = (float*)p.data[(size_t)p.find("scale.col")].data();
         for (int64_t g = 0; g < nkb; ++g) cfp[g] = cfv[(size_t)g];
     }
@@ -7254,11 +7412,57 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         if (off) { if (first < 0) first = (int64_t)i; ++bad; }
     }
     const double rel = std::sqrt(e2 / (r2 > 0 ? r2 : 1.0));
+    /* The f32 twin (o32) on the same operands: this row's bytes once rounded, and the codes' exact
+     * product to f32 accuracy (f32_twin_check); a bf16 `y` refused. The host product reads what
+     * the int8 reference reads: the decoded values with their (block) bf16 scales, the activation's
+     * codes and scales by pass (the lo codes at their own scales, or the residual's nibbles at a
+     * 16th of the hi scale, against the weight's own nibbles on the prefill tile). */
+    const RadKernelInfo* r32 = o32 ? find(pl, row32.c_str()) : nullptr;
+    const std::string nm32 = row32 + std::string(nm + std::strlen(row));
+    std::vector<float> y32;
+    if (o32) {
+        void* d_y32 = r32 ? dalloc((size_t)(M * N) * 4) : nullptr;
+        std::vector<RadTensor> t32 = tq;
+        t32[4] = T(d_y32, RAD_F32, { M, N });
+        const int r3 = r32 && d_y32 ? launch(r32, t32, gp) : -1;
+        if (r3 != RAD_OK) {
+            ok(nm32.c_str(), false, r32 ? "rc " + std::to_string(r3) : std::string("row absent"));
+        } else {
+            y32.resize((size_t)(M * N));
+            st_memcpy(y32.data(), d_y32, y32.size() * 4, hipMemcpyDeviceToHost);
+            const int64_t sw = AP * nkb * (f.ag32 ? 4 : 1), ga = f.ag32 ? 32 : 128;
+            const int np = f.act2 || f.r4 ? 2 : 1;
+            const F32Ref h = f32_ref(
+                M, N, K, np,
+                [&](int pass, int64_t m, int64_t k, int* a, float* s) {
+                    const float s0 = has[(size_t)(m * sw + k / ga)];
+                    if (pass == 0) { *a = ha[(size_t)(m * AB + k)]; *s = s0; return; }
+                    if (f.act2) { *a = ha[(size_t)(m * AB + K + k)]; *s = has[(size_t)(m * sw + (K + k) / ga)]; return; }
+                    const uint8_t b = (uint8_t)ha[(size_t)(m * AB + K + (k / 32) * 16 + r4_byte_h((uint32_t)(k % 32)))];
+                    const int nib = (k % 2) ? (b >> 4) : (b & 0xF);
+                    *a = nib >= 8 ? nib - 16 : nib;
+                    *s = s0 * 0.0625f;
+                },
+                [&](int pass, int64_t n, int64_t k, int* w, float* s) {
+                    const int v = (int8_t)pi.data[0][(size_t)(n * K + k)];
+                    *w = pass == 1 && f.r4 && M > 64
+                             ? 16 * std::max(-8, std::min(7, (int)std::nearbyint((float)v / 16.0f))) : v;
+                    *s = h_bf16(blk(n, k / 128));
+                });
+            /* the prefill tile folds a row-f32 or tcq_rb weight with the bias (RB 32 / 8) */
+            const bool tiled = std::strcmp(row, "gemm_iqr_tiled") == 0;
+            f32_twin_check(nm32, M, N, K, np, y, y32, h, tiled && (f.rowf || f.rb >= 8));
+            t32[4] = T(d_y, RAD_BF16, { M, N });
+            const int rbf = launch(r32, t32, gp);
+            ok((nm32 + ": a bf16 y is refused").c_str(), rbf != RAD_OK, "rc " + std::to_string(rbf));
+        }
+    }
     /* The row-slab map (`b_ref` + `slab_off`): the same weight as one slab of a wider linear, its
      * rows written into the linear's output at the columns its gather index's inverse names. The
      * index is a random permutation of the NF columns of [pad | slab | pad] (gather_cols3's int16),
      * stored through the row's layout hook (inverted, int32); each slab row must be the plain run's
-     * bytes at its column, and every other column keep its sentinel. */
+     * bytes at its column, and every other column keep its sentinel. With o32 the f32 twin too, into
+     * an f32 output: the plain f32 run's bits. */
     if (!std::getenv("R4D_IQR_BENCH")) {
         const int64_t off = 48, NF = N + 80;
         std::vector<int16_t> gx((size_t)NF);
@@ -7313,6 +7517,36 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
                 ok(mn.c_str(), moved == 0 && touched == 0,
                    std::to_string(moved) + " outputs differ from the plain run's, " + std::to_string(touched) +
                        " columns outside the slab written");
+            }
+            if (o32 && r32 && !y32.empty()) {
+                const std::string mn32 = nm32 + ": the slab map";
+                const uint32_t kSent = 0x7FC00001u;   /* an f32 NaN no kernel writes */
+                void* d_yf32 = dalloc((size_t)(M * NF) * 4);
+                std::vector<uint32_t> yf32((size_t)(M * NF), kSent);
+                st_memcpy(d_yf32, yf32.data(), yf32.size() * 4, hipMemcpyHostToDevice);
+                std::vector<RadTensor> tm32 = tm;
+                tm32[4] = T(d_yf32, RAD_F32, { M, NF });
+                const int rm32 = launch(r32, tm32, gm);
+                if (rm32 != RAD_OK) {
+                    ok(mn32.c_str(), false, "rc " + std::to_string(rm32));
+                } else {
+                    st_memcpy(yf32.data(), d_yf32, yf32.size() * 4, hipMemcpyDeviceToHost);
+                    std::vector<char> mine((size_t)NF, 0);
+                    for (int64_t i = 0; i < N; ++i) mine[(size_t)inv[(size_t)(off + i)]] = 1;
+                    int64_t moved = 0, touched = 0;
+                    for (int64_t m = 0; m < M; ++m)
+                        for (int64_t j = 0; j < NF; ++j)
+                            if (!mine[(size_t)j]) touched += yf32[(size_t)(m * NF + j)] != kSent;
+                    for (int64_t m = 0; m < M; ++m)
+                        for (int64_t i = 0; i < N; ++i) {
+                            uint32_t u;
+                            std::memcpy(&u, &y32[(size_t)(m * N + i)], 4);
+                            moved += yf32[(size_t)(m * NF + inv[(size_t)(off + i)])] != u;
+                        }
+                    ok(mn32.c_str(), moved == 0 && touched == 0,
+                       std::to_string(moved) + " outputs differ from the plain f32 run's, " +
+                           std::to_string(touched) + " columns outside the slab written");
+                }
             }
         }
     }
@@ -14763,6 +14997,624 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
     }
 }
 
+/* ---- rmsnorm_had_quant_i8g_r32: the rotated norm with the residual stream in f32 ------------
+ *
+ * Not the unfused chain's bytes, by design, so it is held to its own contract:
+ *
+ *   with a residual  res32 out = res32 in + x, one f32 add, bit for bit; the residual out is the
+ *                    bf16 RNE of that; out_bf16 within one bf16 ulp of a host f32 norm of it (the
+ *                    host sums the squares in another order); at `f32` 3 the codes and scales are
+ *                    had_quant_act_i8g's rule over the host's f32 norm output (codes within one,
+ *                    scales within 1e-5), at `f32` 0 had_quant_act_i8g's over the op's own
+ *                    out_bf16, byte for byte, with the stream and out_bf16 unmoved;
+ *   without one      res32 out = x widened to f32, and at `f32` 0 the op is rmsnorm_had_quant_i8g
+ *                    byte for byte (the copy holds x's values, so nothing else can move).
+ *
+ * The bf16 residual goes in as zeros: the sum must come from res32, and a kernel adding the bf16
+ * residual instead leaves a visibly different stream. res32 goes in off the bf16 grid. */
+static void rmsnorm_r32_numeric(const Plugin& pl) {
+    const RadKernelInfo* rr = find(pl, "rmsnorm_had_quant_i8g_r32");
+    const RadKernelInfo* rh = find(pl, "rmsnorm_had_quant_i8g");
+    const RadKernelInfo* qh = find(pl, "had_quant_act_i8g");
+    if (!rr || !rh || !qh) { ok("rmsnorm_had_quant_i8g_r32 checks", false, "rows absent"); return; }
+    /* fused_quant_fp8_numeric's geometry and input: five 128-column groups an octave apart and
+     * one outlier channel a row. */
+    const int64_t M = 8, K = 640, nkb = K / 128;
+    const size_t MK = (size_t)(M * K), MS = (size_t)(M * nkb);
+    std::vector<uint16_t> hx(MK);
+    std::vector<float> hw((size_t)K), h32(MK);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < K; ++c) {
+            const float m = std::ldexp(1.0f, (int)(c / 128) - 2);
+            const float v = m * (0.037f * (float)((r * 29 + c * 13) % 71) - 1.3f);
+            hx[(size_t)(r * K + c)]  = h_to_bf16(c == (r * 37) % K ? v * 19.0f : v);
+            h32[(size_t)(r * K + c)] = 0.019f * (float)((r * 13 + c * 29) % 67) - 0.6f +
+                                       1e-4f * (float)((r * 7 + c * 3) % 11);
+        }
+    for (int64_t c = 0; c < K; ++c) hw[(size_t)c] = 0.004f * (float)((c * 19) % 51) - 0.1f;
+    const double eps = 1e-6, wadd = 1.0;
+
+    void* d_x  = dalloc(MK * 2);
+    void* d_w  = dalloc((size_t)K * 4);
+    void* d_r  = dalloc(MK * 2);
+    void* d_32 = dalloc(MK * 4);
+    void* d_y[2] = { dalloc(MK * 2), dalloc(MK * 2) };
+    void* d_q[2] = { dalloc(MK), dalloc(MK) };
+    void* d_s[2] = { dalloc(MS * 4), dalloc(MS * 4) };
+    if (!d_x || !d_w || !d_r || !d_32 || !d_y[1] || !d_q[1] || !d_s[1]) {
+        ok("rmsnorm_had_quant_i8g_r32 alloc", false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_x, hx.data(), MK * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, hw.data(), (size_t)K * 4, hipMemcpyHostToDevice);
+    const std::vector<uint16_t> zeros(MK, 0);
+
+    /* One launch of the op into the [1] planes; `res` false passes no residual. */
+    auto run = [&](bool res, int64_t f32) {
+        RadTensor rt = T(d_r, RAD_BF16, { M, K });
+        if (!res) absent(rt);
+        return launch_row(rr, { T(d_x, RAD_BF16, { M, K }), rt, T(d_w, RAD_F32, { K }),
+                                T(d_q[1], RAD_I8, { M, K }), T(d_s[1], RAD_F32, { M, nkb }),
+                                T(d_y[1], RAD_BF16, { M, K }), T(d_32, RAD_F32, { M, K }) },
+                          { PI("M", M), PI("n", K), PF("eps", eps), PI("group", 128),
+                            PS("dtype", "bf16"), PF("wadd", wadd), PI("f32", f32) });
+    };
+    struct Out {
+        std::vector<float> s32, sc;
+        std::vector<uint16_t> res, y;
+        std::vector<uint8_t> q;
+    };
+    auto fetch = [&](int i) {
+        Out o;
+        o.s32.resize(MK); o.sc.resize(MS); o.res.resize(MK); o.y.resize(MK); o.q.resize(MK);
+        st_memcpy(o.s32.data(), d_32, MK * 4, hipMemcpyDeviceToHost);
+        st_memcpy(o.res.data(), d_r, MK * 2, hipMemcpyDeviceToHost);
+        st_memcpy(o.y.data(), d_y[i], MK * 2, hipMemcpyDeviceToHost);
+        st_memcpy(o.q.data(), d_q[i], MK, hipMemcpyDeviceToHost);
+        st_memcpy(o.sc.data(), d_s[i], MS * 4, hipMemcpyDeviceToHost);
+        return o;
+    };
+    auto reset = [&] {
+        st_memcpy(d_32, h32.data(), MK * 4, hipMemcpyHostToDevice);
+        st_memcpy(d_r, zeros.data(), MK * 2, hipMemcpyHostToDevice);
+    };
+    /* How many bf16 steps apart two values are, across zero (-0 and +0 are one point). */
+    auto ulps = [](uint16_t a, uint16_t b) {
+        auto ord = [](uint16_t h) { return (h & 0x8000u) ? -(int)(h & 0x7fffu) : (int)h; };
+        return std::abs(ord(a) - ord(b));
+    };
+
+    /* --- with a residual, f32 3 --- */
+    reset();
+    int rc = run(true, 3);
+    if (rc != RAD_OK) {
+        ok("rmsnorm_had_quant_i8g_r32 with a residual", false, "rc=" + std::to_string(rc));
+        return;
+    }
+    const Out a = fetch(1);
+    /* The stream: one f32 add, as the kernel makes it. */
+    std::vector<float> sum(MK);
+    for (size_t i = 0; i < MK; ++i) sum[i] = h32[i] + h_bf16(hx[i]);
+    size_t n32 = 0, nres = 0;
+    for (size_t i = 0; i < MK; ++i) {
+        n32 += std::memcmp(&a.s32[i], &sum[i], 4) != 0;
+        nres += a.res[i] != h_to_bf16(a.s32[i]);
+    }
+    ok("rmsnorm_had_quant_i8g_r32: res32 out is res32 in + x, in f32", n32 == 0,
+       std::to_string(n32) + " of " + std::to_string(MK) + " differ");
+    ok("rmsnorm_had_quant_i8g_r32: the residual out is res32's bf16 rounding", nres == 0,
+       std::to_string(nres) + " differ");
+    /* The host's f32 norm of the sum, x * rs * (w + wadd) in the kernel's order. */
+    std::vector<float> fn(MK);
+    for (int64_t r = 0; r < M; ++r) {
+        double ss = 0.0;
+        for (int64_t c = 0; c < K; ++c) {
+            const double t = sum[(size_t)(r * K + c)];
+            ss += t * t;
+        }
+        const float rs = (float)(1.0 / std::sqrt(ss / (double)K + eps));
+        for (int64_t c = 0; c < K; ++c)
+            fn[(size_t)(r * K + c)] = sum[(size_t)(r * K + c)] * rs * (hw[(size_t)c] + (float)wadd);
+    }
+    size_t ny = 0;
+    int ymax = 0;
+    for (size_t i = 0; i < MK; ++i) {
+        const int u = ulps(a.y[i], h_to_bf16(fn[i]));
+        ny += u > 1;
+        ymax = std::max(ymax, u);
+    }
+    ok("rmsnorm_had_quant_i8g_r32: out_bf16 is the f32 norm's rounding, within one ulp", ny == 0,
+       std::to_string(ny) + " past one ulp, max " + std::to_string(ymax));
+    /* had_quant_act_i8g's rule over the f32 norm output: the 128-wide Hadamard (h_fwht is
+     * r4d_fwht_wave's butterflies), amax / 127, rint of the clamped quotient. */
+    size_t nq = 0, nq1 = 0, ns = 0, nz = 0;
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t g = 0; g < nkb; ++g) {
+            float v[128];
+            for (int j = 0; j < 128; ++j) v[j] = fn[(size_t)(r * K + g * 128 + j)];
+            h_fwht(v, 128);
+            float am = 0.0f;
+            for (int j = 0; j < 128; ++j) am = std::max(am, std::fabs(v[j]));
+            const float sc = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+            const float sd = a.sc[(size_t)(r * nkb + g)];
+            ns += !(std::fabs(sd - sc) <= 1e-5f * sc);
+            for (int j = 0; j < 128; ++j) {
+                const int want = (int)rintf(std::fmin(std::fmax(v[j] * inv, -127.0f), 127.0f));
+                const int got = (int)(int8_t)a.q[(size_t)(r * K + g * 128 + j)];
+                nq += std::abs(got - want) > 1;
+                nq1 += got != want;
+                nz += got != 0;
+            }
+        }
+    ok("rmsnorm_had_quant_i8g_r32 at f32 3: codes are had_quant_act_i8g's over the f32 norm output",
+       nq == 0 && ns == 0 && nz > MK / 2,
+       std::to_string(nq) + " codes past one (" + std::to_string(nq1) + " off by one), " +
+           std::to_string(ns) + " scales past 1e-5, nonzero codes " + std::to_string(nz));
+
+    /* --- the same at f32 0: the codes over the op's own out_bf16 --- */
+    reset();
+    rc = run(true, 0);
+    if (rc == RAD_OK)
+        rc = launch_row(qh, { T(d_y[1], RAD_BF16, { M, K }), T(d_q[0], RAD_I8, { M, K }),
+                              T(d_s[0], RAD_F32, { M, nkb }) },
+                        { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16") });
+    if (rc != RAD_OK) {
+        ok("rmsnorm_had_quant_i8g_r32 at f32 0", false, "rc=" + std::to_string(rc));
+        return;
+    }
+    {
+        const Out b = fetch(1), p = fetch(0);
+        size_t dq = 0, ds = 0, dy = 0, d32 = 0, dqa = 0;
+        for (size_t i = 0; i < MK; ++i) {
+            dq += b.q[i] != p.q[i];
+            dy += b.y[i] != a.y[i];
+            d32 += std::memcmp(&b.s32[i], &a.s32[i], 4) != 0;
+            dqa += b.q[i] != a.q[i];
+        }
+        for (size_t i = 0; i < MS; ++i) ds += std::memcmp(&b.sc[i], &p.sc[i], 4) != 0;
+        ok("rmsnorm_had_quant_i8g_r32 at f32 0: codes are had_quant_act_i8g's over its out_bf16",
+           dq == 0 && ds == 0,
+           std::to_string(dq) + " codes and " + std::to_string(ds) + " scales differ");
+        ok("rmsnorm_had_quant_i8g_r32: f32 leaves the stream and out_bf16 alone",
+           dy == 0 && d32 == 0,
+           "out_bf16 " + std::to_string(dy) + ", res32 " + std::to_string(d32));
+        ok("rmsnorm_had_quant_i8g_r32: f32 & 1 moves codes", dqa > 0,
+           std::to_string(dqa) + " codes differ between f32 3 and 0");
+    }
+
+    /* --- without a residual: x seeds res32, and the op is rmsnorm_had_quant_i8g --- */
+    {
+        std::vector<uint8_t> nan(MK * 4, 0xFF);
+        st_memcpy(d_32, nan.data(), nan.size(), hipMemcpyHostToDevice);
+    }
+    rc = run(false, 0);
+    if (rc == RAD_OK)
+        rc = launch_row(rh, { T(d_x, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}),
+                              T(d_w, RAD_F32, { K }),
+                              T(d_q[0], RAD_I8, { M, K }), T(d_s[0], RAD_F32, { M, nkb }),
+                              T(d_y[0], RAD_BF16, { M, K }) },
+                        { PI("M", M), PI("n", K), PF("eps", eps), PI("group", 128),
+                          PS("dtype", "bf16"), PF("wadd", wadd) });
+    if (rc != RAD_OK) {
+        ok("rmsnorm_had_quant_i8g_r32 without a residual", false, "rc=" + std::to_string(rc));
+        return;
+    }
+    {
+        const Out c = fetch(1), p = fetch(0);
+        size_t n32s = 0, dq = 0, ds = 0, dy = 0;
+        for (size_t i = 0; i < MK; ++i) {
+            const float want = h_bf16(hx[i]);
+            n32s += std::memcmp(&c.s32[i], &want, 4) != 0;
+            dq += c.q[i] != p.q[i];
+            dy += c.y[i] != p.y[i];
+        }
+        for (size_t i = 0; i < MS; ++i) ds += std::memcmp(&c.sc[i], &p.sc[i], 4) != 0;
+        ok("rmsnorm_had_quant_i8g_r32 without a residual: x seeds res32", n32s == 0,
+           std::to_string(n32s) + " differ");
+        ok("rmsnorm_had_quant_i8g_r32 without a residual at f32 0 is rmsnorm_had_quant_i8g's bytes",
+           dq == 0 && ds == 0 && dy == 0,
+           "out_bf16 " + std::to_string(dy) + ", codes " + std::to_string(dq) + ", scales " +
+               std::to_string(ds));
+    }
+
+    /* --- what it refuses: no res32, a bf16 one, a bit `f32` does not have --- */
+    {
+        std::vector<RadParam> ps = { PI("M", M), PI("n", K), PF("eps", eps), PI("group", 128),
+                                     PS("dtype", "bf16"), PF("wadd", wadd) };
+        auto opds = [&](RadTensor s32) {
+            return std::vector<RadTensor>{ T(d_x, RAD_BF16, { M, K }), T(d_r, RAD_BF16, { M, K }),
+                                           T(d_w, RAD_F32, { K }), T(d_q[1], RAD_I8, { M, K }),
+                                           T(d_s[1], RAD_F32, { M, nkb }),
+                                           T(d_y[1], RAD_BF16, { M, K }), s32 };
+        };
+        RadTensor none = T(nullptr, RAD_F32, {});
+        int r = launch_row(rr, opds(none), ps);
+        ok("rmsnorm_had_quant_i8g_r32 refuses a missing res32", r != RAD_OK,
+           "rc=" + std::to_string(r));
+        r = launch_row(rr, opds(T(d_32, RAD_BF16, { M, K })), ps);
+        ok("rmsnorm_had_quant_i8g_r32 refuses a bf16 res32", r != RAD_OK,
+           "rc=" + std::to_string(r));
+        std::vector<RadParam> p4 = ps;
+        p4.push_back(PI("f32", 4));
+        r = launch_row(rr, opds(T(d_32, RAD_F32, { M, K })), p4);
+        ok("rmsnorm_had_quant_i8g_r32 refuses f32 4", r != RAD_OK, "rc=" + std::to_string(r));
+    }
+}
+
+/* ---- gated_had_quant_i8g_f32: the rotated gated product, its codes of the f32 product --------
+ *
+ * Not the unfused chain's bytes, by design, so it is held to its own contract, at the base widths
+ * and at each other int8 variant's (r4d_q8_variant), beside gated_had_quant_i8g at the same widths:
+ *
+ *   codes     had_quant_act_i8g's rule over the host's f32 silu(g) * u, formed as the kernel forms
+ *             it: the 128-wide Hadamard, a scale of amax / 127 per 128 (or 32) columns within
+ *             1e-5, codes within one; with a second code (x2 at s / 254, r4 at s / 16) the pair's
+ *             value within one of its steps of the rotated f32 value (half a step, plus the
+ *             host's expf and butterfly order; r4's clamp at 7 can cost the whole step);
+ *   out_bf16  gated_had_quant_i8g's bytes: the product's bf16 rounding does not move;
+ *   switch    the codes differ from gated_had_quant_i8g's, and fewer of them are off the host's
+ *             f32 rule than of its (whose codes are the bf16 rounding's).
+ *
+ * The switch is skipped under RADIANCE_QF32=1, which gives the parent the f32 codes too. */
+static void gated_f32_numeric(const Plugin& pl) {
+    const RadKernelInfo* gf = find(pl, "gated_had_quant_i8g_f32");
+    const RadKernelInfo* gh = find(pl, "gated_had_quant_i8g");
+    if (!gf || !gh) { ok("gated_had_quant_i8g_f32 checks", false, "rows absent"); return; }
+    const char* qe = std::getenv("RADIANCE_QF32");
+    const bool env_qf32 = qe && qe[0] == '1';
+    /* fused_quant_fp8_numeric's geometry: five 128-column groups, the up half an octave apart per
+     * group with one outlier channel a row; the gate spans silu's bend. */
+    const int64_t M = 8, K = 640, nkb = K / 128;
+    const size_t MK = (size_t)(M * K);
+    std::vector<uint16_t> hgu(2 * MK);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < K; ++c) {
+            const float m = std::ldexp(1.0f, (int)(c / 128) - 2);
+            const float g = 0.11f * (float)((r * 29 + c * 13) % 71) - 3.9f;
+            const float u = m * (0.037f * (float)((r * 17 + c * 31) % 67) - 1.2f);
+            hgu[(size_t)(r * 2 * K + c)]     = h_to_bf16(g);
+            hgu[(size_t)(r * 2 * K + K + c)] = h_to_bf16(c == (r * 37) % K ? u * 19.0f : u);
+        }
+    /* The host's f32 product, g / (1 + e^-g) * u in the kernel's order, rotated per 128 columns. */
+    std::vector<float> fr(MK);
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = 0; c < K; ++c) {
+            const float g = h_bf16(hgu[(size_t)(r * 2 * K + c)]);
+            const float a = g / (1.0f + std::exp(-g));
+            fr[(size_t)(r * K + c)] = a * h_bf16(hgu[(size_t)(r * 2 * K + K + c)]);
+        }
+        for (int64_t kb = 0; kb < nkb; ++kb) h_fwht(&fr[(size_t)(r * K + kb * 128)], 128);
+    }
+
+    void* d_gu = dalloc(2 * MK * 2);
+    void* d_y[2] = { dalloc(MK * 2), dalloc(MK * 2) };
+    void* d_q[2] = { dalloc(2 * MK), dalloc(2 * MK) };                   /* the widest codes, 2K */
+    void* d_s[2] = { dalloc((size_t)(M * 8 * nkb) * 4), dalloc((size_t)(M * 8 * nkb) * 4) };
+    if (!d_gu || !d_y[1] || !d_q[1] || !d_s[1]) {
+        ok("gated_had_quant_i8g_f32 alloc", false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_gu, hgu.data(), hgu.size() * 2, hipMemcpyHostToDevice);
+    const std::vector<RadParam> ps = { PI("M", M), PI("n", K), PI("group", 128),
+                                       PS("dtype", "bf16"), PS("act", "silu") };
+
+    /* `ag` the columns a scale covers, `lo` the second code (1 x2, 2 r4), as quant_group. */
+    struct Var { const char* name; int64_t ag; int lo; int64_t qw, sw; };
+    const Var vars[] = {
+        { "i8g",     128, 0, K,         K / 128 },
+        { "i8gr4",   128, 2, K + K / 2, K / 128 },
+        { "i8gx2",   128, 1, 2 * K,     2 * (K / 128) },
+        { "i8g32",    32, 0, K,         K / 32 },
+        { "i8g32x2",  32, 1, 2 * K,     2 * (K / 32) },
+        { "i8g32r4",  32, 2, K + K / 2, K / 32 },
+    };
+    /* r4d_q8.h's q8_r4_byte: where a lane's four nibbles sit in its 32 columns' 16 bytes. */
+    auto r4_byte = [](int64_t c) { return (((c / 8) & 1) * 2 + c / 16) * 4 + (c % 8) / 2; };
+    for (const Var& v : vars) {
+        const std::string at = std::string("gated_had_quant_i8g_f32 at ") + v.name + "'s widths";
+        int rc = launch_row(gh, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[0], RAD_I8, { M, v.qw }),
+                                  T(d_s[0], RAD_F32, { M, v.sw }), T(d_y[0], RAD_BF16, { M, K }) },
+                            ps);
+        if (rc == RAD_OK)
+            rc = launch_row(gf, { T(d_gu, RAD_BF16, { M, 2 * K }),
+                                  T(d_q[1], RAD_I8, { M, v.qw }), T(d_s[1], RAD_F32, { M, v.sw }),
+                                  T(d_y[1], RAD_BF16, { M, K }) },
+                            ps);
+        if (rc != RAD_OK) { ok(at.c_str(), false, "rc=" + std::to_string(rc)); continue; }
+        std::vector<uint16_t> y0(MK), y1(MK);
+        std::vector<uint8_t> q0((size_t)(M * v.qw)), q1(q0.size());
+        std::vector<float> s1((size_t)(M * v.sw));
+        st_memcpy(y0.data(), d_y[0], MK * 2, hipMemcpyDeviceToHost);
+        st_memcpy(y1.data(), d_y[1], MK * 2, hipMemcpyDeviceToHost);
+        st_memcpy(q0.data(), d_q[0], q0.size(), hipMemcpyDeviceToHost);
+        st_memcpy(q1.data(), d_q[1], q1.size(), hipMemcpyDeviceToHost);
+        st_memcpy(s1.data(), d_s[1], s1.size() * 4, hipMemcpyDeviceToHost);
+
+        /* nq codes past one of the host's rule (n1 off at all, p1 the parent's off), ns scales
+         * past 1e-5 (or a second scale not s / 254), nlo pairs past the step, nz nonzero codes */
+        size_t nq = 0, n1 = 0, p1 = 0, ns = 0, nlo = 0, nz = 0, dq = 0, dy = 0;
+        const int64_t per = 128 / v.ag;   /* scales per 128 columns */
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t kb = 0; kb < nkb; ++kb)
+                for (int64_t u = 0; u < per; ++u) {
+                    const float* f = &fr[(size_t)(r * K + kb * 128 + u * v.ag)];
+                    float am = 0.0f;
+                    for (int64_t j = 0; j < v.ag; ++j) am = std::max(am, std::fabs(f[j]));
+                    const float sc = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+                    const size_t si = (size_t)(r * v.sw + kb * per + u);
+                    const float sd = s1[si];
+                    ns += !(std::fabs(sd - sc) <= 1e-5f * sc);
+                    if (v.lo == 1) ns += s1[si + (size_t)(nkb * per)] != sd * (1.0f / 254.0f);
+                    for (int64_t j = 0; j < v.ag; ++j) {
+                        const int64_t col = kb * 128 + u * v.ag + j;
+                        const int want =
+                            (int)rintf(std::fmin(std::fmax(f[j] * inv, -127.0f), 127.0f));
+                        const int got = (int)(int8_t)q1[(size_t)(r * v.qw + col)];
+                        const int par = (int)(int8_t)q0[(size_t)(r * v.qw + col)];
+                        nq += std::abs(got - want) > 1;
+                        n1 += got != want;
+                        p1 += par != want;
+                        nz += got != 0;
+                        if (!v.lo) continue;
+                        int lo;
+                        double step;
+                        if (v.lo == 1) {
+                            lo = (int)(int8_t)q1[(size_t)(r * v.qw + K + col)];
+                            step = (double)sd / 254.0;
+                        } else {
+                            const int64_t w = col % 128, lane = w / 4;
+                            const size_t b = (size_t)(r * v.qw + K +
+                                                      (kb * 128 + (lane / 8) * 32) / 2 +
+                                                      r4_byte((lane % 8) * 4));
+                            const unsigned h = (unsigned)q1[b] | ((unsigned)q1[b + 1] << 8);
+                            const int nib = (int)((h >> (4 * (w % 4))) & 0xFu);
+                            lo = (nib ^ 8) - 8;
+                            step = (double)sd / 16.0;
+                        }
+                        const double e =
+                            std::fabs((double)sd * got + step * lo - (double)f[j]) / step;
+                        nlo += e > (v.lo == 1 ? 1.0 : 1.25);
+                    }
+                }
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t c = 0; c < K; ++c)
+                dq += q0[(size_t)(r * v.qw + c)] != q1[(size_t)(r * v.qw + c)];
+        for (size_t i = 0; i < MK; ++i) dy += y0[i] != y1[i];
+
+        ok((at + ": codes and scales are had_quant_act_i8g's rule over the f32 product").c_str(),
+           nq == 0 && ns == 0 && nlo == 0 && nz > MK / 2,
+           std::to_string(nq) + " codes past one (" + std::to_string(n1) + " off by one), " +
+               std::to_string(ns) + " scales, " + std::to_string(nlo) + " second codes past " +
+               "the step, nonzero codes " + std::to_string(nz));
+        ok((at + ": out_bf16 is gated_had_quant_i8g's bytes").c_str(), dy == 0,
+           std::to_string(dy) + " of " + std::to_string(MK) + " differ");
+        if (env_qf32)
+            skip((at + ": the codes move off gated_had_quant_i8g's").c_str(),
+                 "RADIANCE_QF32=1 gives the parent the f32 codes too");
+        else
+            ok((at + ": the codes move off gated_had_quant_i8g's, toward the f32 rule").c_str(),
+               dq > 0 && n1 < p1,
+               std::to_string(dq) + " codes differ; off the f32 rule: this op " +
+                   std::to_string(n1) + ", the parent " + std::to_string(p1));
+    }
+
+    /* --- what it refuses: E4M3 codes, and codes' and scales' widths that are no variant --- */
+    int r = launch_row(gf, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_F8E4M3, { M, K }),
+                             T(d_s[1], RAD_F32, { M, nkb }) },
+                       ps);
+    ok("gated_had_quant_i8g_f32 refuses E4M3 codes", r != RAD_OK, "rc=" + std::to_string(r));
+    r = launch_row(gf, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_I8, { M, 2 * K }),
+                         T(d_s[1], RAD_F32, { M, K / 32 }) },
+                   ps);
+    ok("gated_had_quant_i8g_f32 refuses two-pass codes with one-pass scales", r != RAD_OK,
+       "rc=" + std::to_string(r));
+}
+
+/* ---- gated_had_quant_i8g_f32in: gated_had_quant_i8g_f32 over an f32 gate_up -----------------
+ *
+ * The f32 gate_up a gemm_nt_q_f32 GEMM writes: gate and up values with full f32 mantissas. At
+ * every int8 variant width (gated_f32_numeric's six) and both activations (silu, sigmoid):
+ *
+ *   codes     had_quant_act_i8g's rule over the host's f32 act(g) * u formed FROM THE F32 INPUTS:
+ *             scales within 1e-5, codes within one, a second code (x2, r4) within one of its steps
+ *             of the rotated value (r4's clamp at 7 can cost the whole step), as gated_f32_numeric;
+ *   out_bf16  within one bf16 step of the host product's rounding (the card's expf against the
+ *             host's);
+ *   input     fewer codes off the f32-input rule than gated_had_quant_i8g_f32's on the inputs'
+ *             bf16 rounding, so the f32 input is read, not rounded first;
+ *   bf16 in   on the inputs' bf16 rounding, widened to f32, its codes, scales and out_bf16 are
+ *             gated_had_quant_i8g_f32's bytes on the bf16 copy.
+ *
+ * Refusals: a bf16 gate_up, E4M3 codes, widths that are no variant. */
+static void gated_f32in_numeric(const Plugin& pl) {
+    const RadKernelInfo* gi = find(pl, "gated_had_quant_i8g_f32in");
+    const RadKernelInfo* gf = find(pl, "gated_had_quant_i8g_f32");
+    if (!gi || !gf) { ok("gated_had_quant_i8g_f32in checks", false, "rows absent"); return; }
+    /* gated_f32_numeric's geometry, the values at full f32 precision: the up half an octave apart
+     * per 128-column group, one outlier channel a row, the gate across silu's bend */
+    const int64_t M = 8, K = 640, nkb = K / 128;
+    const size_t MK = (size_t)(M * K);
+    std::vector<float> fgu(2 * MK), rgu(2 * MK);   /* f32, and its bf16 rounding widened */
+    std::vector<uint16_t> bgu(2 * MK);             /* that rounding as bf16 */
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < K; ++c) {
+            const float m = std::ldexp(1.0f, (int)(c / 128) - 2);
+            const float jit = 1.0f + 0.0037f * (float)((r * 41 + c * 7) % 23);
+            const float g = (0.11f * (float)((r * 29 + c * 13) % 71) - 3.9f) * jit;
+            const float u = m * (0.037f * (float)((r * 17 + c * 31) % 67) - 1.2f) * jit;
+            fgu[(size_t)(r * 2 * K + c)] = g;
+            fgu[(size_t)(r * 2 * K + K + c)] = c == (r * 37) % K ? u * 19.0f : u;
+        }
+    for (size_t i = 0; i < fgu.size(); ++i) {
+        bgu[i] = h_to_bf16(fgu[i]);
+        rgu[i] = h_bf16(bgu[i]);
+    }
+    /* the host's f32 product of `src` in the kernel's order, rotated per 128 columns */
+    auto product = [&](const std::vector<float>& src, bool sig, std::vector<float>* rot, std::vector<float>* raw) {
+        rot->assign(MK, 0.0f);
+        raw->assign(MK, 0.0f);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < K; ++c) {
+                const float g = src[(size_t)(r * 2 * K + c)];
+                const float a = sig ? 1.0f / (1.0f + std::exp(-g)) : g / (1.0f + std::exp(-g));
+                (*raw)[(size_t)(r * K + c)] = a * src[(size_t)(r * 2 * K + K + c)];
+            }
+            for (int64_t c = 0; c < K; ++c) (*rot)[(size_t)(r * K + c)] = (*raw)[(size_t)(r * K + c)];
+            for (int64_t kb = 0; kb < nkb; ++kb) h_fwht(&(*rot)[(size_t)(r * K + kb * 128)], 128);
+        }
+    };
+
+    void* d_fgu = dalloc(2 * MK * 4);
+    void* d_rgu = dalloc(2 * MK * 4);
+    void* d_bgu = dalloc(2 * MK * 2);
+    void* d_y[3] = { dalloc(MK * 2), dalloc(MK * 2), dalloc(MK * 2) };
+    void* d_q[3] = { dalloc(2 * MK), dalloc(2 * MK), dalloc(2 * MK) };   /* the widest codes, 2K */
+    void* d_s[3] = { dalloc((size_t)(M * 8 * nkb) * 4), dalloc((size_t)(M * 8 * nkb) * 4),
+                     dalloc((size_t)(M * 8 * nkb) * 4) };
+    if (!d_fgu || !d_rgu || !d_bgu || !d_y[2] || !d_q[2] || !d_s[2]) {
+        ok("gated_had_quant_i8g_f32in alloc", false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_fgu, fgu.data(), fgu.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_rgu, rgu.data(), rgu.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_bgu, bgu.data(), bgu.size() * 2, hipMemcpyHostToDevice);
+
+    struct Var { const char* name; int64_t ag; int lo; int64_t qw, sw; };
+    const Var vars[] = {
+        { "i8g",     128, 0, K,         K / 128 },
+        { "i8gr4",   128, 2, K + K / 2, K / 128 },
+        { "i8gx2",   128, 1, 2 * K,     2 * (K / 128) },
+        { "i8g32",    32, 0, K,         K / 32 },
+        { "i8g32x2",  32, 1, 2 * K,     2 * (K / 32) },
+        { "i8g32r4",  32, 2, K + K / 2, K / 32 },
+    };
+    auto r4_byte = [](int64_t c) { return (((c / 8) & 1) * 2 + c / 16) * 4 + (c % 8) / 2; };
+    for (const bool sig : { false, true }) {
+        const std::vector<RadParam> ps = { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "f32"),
+                                           PS("act", sig ? "sigmoid" : "silu") };
+        const std::vector<RadParam> pb = { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16"),
+                                           PS("act", sig ? "sigmoid" : "silu") };
+        std::vector<float> fr, fraw;
+        product(fgu, sig, &fr, &fraw);
+        for (const Var& v : vars) {
+            const std::string at = std::string("gated_had_quant_i8g_f32in ") + (sig ? "sigmoid" : "silu") +
+                                   " at " + v.name + "'s widths";
+            /* 0: this op on the f32 input; 1: the f32-codes op on its bf16 rounding; 2: this op on
+             * that rounding widened */
+            int rc = launch_row(gi, { T(d_fgu, RAD_F32, { M, 2 * K }), T(d_q[0], RAD_I8, { M, v.qw }),
+                                      T(d_s[0], RAD_F32, { M, v.sw }), T(d_y[0], RAD_BF16, { M, K }) },
+                                ps);
+            if (rc == RAD_OK)
+                rc = launch_row(gf, { T(d_bgu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_I8, { M, v.qw }),
+                                      T(d_s[1], RAD_F32, { M, v.sw }), T(d_y[1], RAD_BF16, { M, K }) },
+                                pb);
+            if (rc == RAD_OK)
+                rc = launch_row(gi, { T(d_rgu, RAD_F32, { M, 2 * K }), T(d_q[2], RAD_I8, { M, v.qw }),
+                                      T(d_s[2], RAD_F32, { M, v.sw }), T(d_y[2], RAD_BF16, { M, K }) },
+                                ps);
+            if (rc != RAD_OK) { ok(at.c_str(), false, "rc=" + std::to_string(rc)); continue; }
+            std::vector<uint16_t> y[3];
+            std::vector<uint8_t> q[3];
+            std::vector<float> s[3];
+            for (int i = 0; i < 3; ++i) {
+                y[i].resize(MK);
+                q[i].resize((size_t)(M * v.qw));
+                s[i].resize((size_t)(M * v.sw));
+                st_memcpy(y[i].data(), d_y[i], MK * 2, hipMemcpyDeviceToHost);
+                st_memcpy(q[i].data(), d_q[i], q[i].size(), hipMemcpyDeviceToHost);
+                st_memcpy(s[i].data(), d_s[i], s[i].size() * 4, hipMemcpyDeviceToHost);
+            }
+
+            /* nq codes past one of the f32-input rule (n1 off at all, p1 the bf16-input op's off),
+             * ns scales past 1e-5 (or a second scale not s / 254), nlo pairs past the step, nz nonzero
+             * codes, dy out_bf16 past one bf16 step of the host's */
+            size_t nq = 0, n1 = 0, p1 = 0, ns = 0, nlo = 0, nz = 0, dy = 0;
+            const int64_t per = 128 / v.ag;
+            for (int64_t r = 0; r < M; ++r)
+                for (int64_t kb = 0; kb < nkb; ++kb)
+                    for (int64_t u = 0; u < per; ++u) {
+                        const float* f = &fr[(size_t)(r * K + kb * 128 + u * v.ag)];
+                        float am = 0.0f;
+                        for (int64_t j = 0; j < v.ag; ++j) am = std::max(am, std::fabs(f[j]));
+                        const float sc = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f, inv = 1.0f / sc;
+                        const size_t si = (size_t)(r * v.sw + kb * per + u);
+                        const float sd = s[0][si];
+                        ns += !(std::fabs(sd - sc) <= 1e-5f * sc);
+                        if (v.lo == 1) ns += s[0][si + (size_t)(nkb * per)] != sd * (1.0f / 254.0f);
+                        for (int64_t j = 0; j < v.ag; ++j) {
+                            const int64_t col = kb * 128 + u * v.ag + j;
+                            const int want = (int)rintf(std::fmin(std::fmax(f[j] * inv, -127.0f), 127.0f));
+                            const int got = (int)(int8_t)q[0][(size_t)(r * v.qw + col)];
+                            const int par = (int)(int8_t)q[1][(size_t)(r * v.qw + col)];
+                            nq += std::abs(got - want) > 1;
+                            n1 += got != want;
+                            p1 += par != want;
+                            nz += got != 0;
+                            if (!v.lo) continue;
+                            int lo;
+                            double step;
+                            if (v.lo == 1) {
+                                lo = (int)(int8_t)q[0][(size_t)(r * v.qw + K + col)];
+                                step = (double)sd / 254.0;
+                            } else {
+                                const int64_t w = col % 128, lane = w / 4;
+                                const size_t b = (size_t)(r * v.qw + K + (kb * 128 + (lane / 8) * 32) / 2 +
+                                                          r4_byte((lane % 8) * 4));
+                                const unsigned hh = (unsigned)q[0][b] | ((unsigned)q[0][b + 1] << 8);
+                                const int nib = (int)((hh >> (4 * (w % 4))) & 0xFu);
+                                lo = (nib ^ 8) - 8;
+                                step = (double)sd / 16.0;
+                            }
+                            const double e = std::fabs((double)sd * got + step * lo - (double)f[j]) / step;
+                            nlo += e > (v.lo == 1 ? 1.0 : 1.25);
+                        }
+                    }
+            for (size_t i = 0; i < MK; ++i) {
+                const int d = (int)y[0][i] - (int)h_to_bf16(fraw[i]);
+                dy += d > 1 || d < -1;
+            }
+            /* the bf16-representable input: every byte gated_had_quant_i8g_f32's */
+            size_t bq = 0, bs = 0, by = 0;
+            for (size_t i = 0; i < q[1].size(); ++i) bq += q[1][i] != q[2][i];
+            for (size_t i = 0; i < s[1].size(); ++i) bs += std::memcmp(&s[1][i], &s[2][i], 4) != 0;
+            for (size_t i = 0; i < MK; ++i) by += y[1][i] != y[2][i];
+
+            ok((at + ": codes and scales are had_quant_act_i8g's rule over the f32-input product").c_str(),
+               nq == 0 && ns == 0 && nlo == 0 && nz > MK / 2,
+               std::to_string(nq) + " codes past one (" + std::to_string(n1) + " off by one), " +
+                   std::to_string(ns) + " scales, " + std::to_string(nlo) + " second codes past the step, " +
+                   "nonzero codes " + std::to_string(nz));
+            ok((at + ": out_bf16 is the product's bf16 rounding").c_str(), dy == 0,
+               std::to_string(dy) + " of " + std::to_string(MK) + " past one bf16 step of the host's");
+            ok((at + ": the codes follow the f32 input, not its bf16 rounding").c_str(), n1 < p1,
+               "off the f32-input rule: this op " + std::to_string(n1) +
+                   ", gated_had_quant_i8g_f32 on the bf16 copy " + std::to_string(p1));
+            ok((at + ": on bf16-representable input, gated_had_quant_i8g_f32's bytes").c_str(),
+               bq == 0 && bs == 0 && by == 0,
+               std::to_string(bq) + " codes, " + std::to_string(bs) + " scales, " + std::to_string(by) +
+                   " out_bf16 values differ");
+        }
+    }
+
+    /* --- what it refuses: a bf16 gate_up, E4M3 codes, widths that are no variant --- */
+    const std::vector<RadParam> ps = { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "f32"),
+                                       PS("act", "silu") };
+    int r = launch_row(gi, { T(d_bgu, RAD_BF16, { M, 2 * K }), T(d_q[0], RAD_I8, { M, K }),
+                             T(d_s[0], RAD_F32, { M, nkb }) },
+                       ps);
+    ok("gated_had_quant_i8g_f32in refuses a bf16 gate_up", r != RAD_OK, "rc=" + std::to_string(r));
+    r = launch_row(gi, { T(d_fgu, RAD_F32, { M, 2 * K }), T(d_q[0], RAD_F8E4M3, { M, K }),
+                         T(d_s[0], RAD_F32, { M, nkb }) },
+                   ps);
+    ok("gated_had_quant_i8g_f32in refuses E4M3 codes", r != RAD_OK, "rc=" + std::to_string(r));
+    r = launch_row(gi, { T(d_fgu, RAD_F32, { M, 2 * K }), T(d_q[0], RAD_I8, { M, 2 * K }),
+                         T(d_s[0], RAD_F32, { M, K / 32 }) },
+                   ps);
+    ok("gated_had_quant_i8g_f32in refuses two-pass codes with one-pass scales", r != RAD_OK,
+       "rc=" + std::to_string(r));
+    dfree_all();
+}
+
 /* ---- gelu_mul_quant_i8, against gelu_mul + quant_act_i8 -------------------------------------
  * Gemma 4 31B's per-rank feed-forward width (10752 of 21504 at two ranks), both batch widths.
  * `grp`: gelu_mul_quant_i8g against gelu_mul + quant_act_i8g, a scale per (row, 128), and a
@@ -15545,74 +16397,89 @@ static void vocab_head_case(const Plugin& pl, const std::vector<VocabClass>& cls
  * in libquant's butterfly order, rounded to bf16 to nearest even, then times `mult` with one
  * rounding. Ids outside the shard (negative, past it) give zero rows. */
 struct IqrEmbedCase { int kind, B, L; bool two, rot; };
-static void iqr_embed_case(const Plugin& pl, const IqrEmbedCase& f, int64_t rows, int64_t dim,
-                           float mult) {
-    static const char* kKind[] = { "", "signed", "zero", "table", "grid", "trellis" };
-    char nm[160];
-    std::snprintf(nm, sizeof nm, "embed_lookup_iqr %s B=%d%s%s mult=%g", kKind[f.kind], f.B,
-                  f.kind == 5 ? (" L=" + std::to_string(f.L)).c_str() : "", f.rot ? " rotated" : "",
-                  (double)mult);
-    const RadKernelInfo* r = find(pl, "embed_lookup_iqr");
-    if (!r || !r->layout || !r->relayout) { ok(nm, false, "row or hooks absent"); return; }
-    static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6 };
-    const int64_t nkb = dim / 128;
-    uint64_t z = 0xABCDEFull * (uint64_t)(f.kind * 31 + f.B + f.rot);
-    auto rnd = [&]() {
-        z += 0x9E3779B97F4A7C15ull;
-        uint64_t x = z;
-        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-        return x ^ (x >> 31);
-    };
-    Planes p;
-    if (f.kind == 5) {
-        rad_enc_clear(&p.enc);
-        rad_enc_copy_str(p.enc.scheme, "trellis");
-        rad_enc_add_plane(&p.enc, "codes", kU[f.B], 1, 1);
-        rad_enc_add_plane(&p.enc, "scale", f.two ? RAD_F8E4M3 : RAD_BF16, 1, 128);
-        if (f.two) rad_enc_add_plane(&p.enc, "scale.1", RAD_F32, 0, 0);
-        const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << f.L, 1);
-        p.enc.plane[t].block[0] = 256;
-    } else {
-        p.enc = rad_enc_affine(kU[f.B], RAD_BF16, 1, 128);
-        if (f.kind == 3) rad_enc_add_table(&p.enc, "table", RAD_I8, 1, (int64_t)1 << f.B);
-        else rad_enc_add_plane(&p.enc, "zero", RAD_U6, 1, 128);
-    }
-    if (f.rot) rad_enc_copy_str(p.enc.transform, "fwht128");
-    p.size(rows, dim);
-    const int ic = p.find("codes"), is = p.find("scale"), is2 = p.find("scale.1");
-    const int ia = f.kind == 5 ? p.find("trellis") : f.kind == 3 ? p.find("table") : p.find("zero");
-    for (int64_t n = 0; n < rows; ++n)
-        for (int64_t c = 0; c < dim; ++c)
-            rad_store_bits(p.data[(size_t)ic].data() + n * p.row_bytes(ic), f.B, c,
-                           (uint32_t)(rnd() & ((1u << f.B) - 1)));
-    if (f.kind == 2)
-        for (int64_t n = 0; n < rows; ++n)
-            for (int64_t g = 0; g < nkb; ++g)
-                rad_store_bits(p.data[(size_t)ia].data() + n * p.row_bytes(ia), 6, g, (uint32_t)(24 + rnd() % 17));
-    else
-        for (auto& v : p.data[(size_t)ia]) v = (uint8_t)(int8_t)((int)(rnd() % 255) - 127);
-    for (int64_t i = 0; i < rows * nkb; ++i) {
-        if (f.two) p.data[(size_t)is][(size_t)i] = (uint8_t)(0x30 + rnd() % 0x28);
-        else rad_store_f32(p.data[(size_t)is].data(), RAD_BF16, i, std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -6));
-    }
-    if (f.two) rad_store_f32(p.data[(size_t)is2].data(), RAD_F32, 0, 0.0123f);
 
-    /* The host reference. */
-    auto code = [&](int64_t n, int64_t c) {
-        return rad_load_bits(p.data[(size_t)ic].data() + n * p.row_bytes(ic), f.B, c);
-    };
-    auto own = [&](int64_t n, int64_t g) -> uint16_t {
-        if (!f.two) return ((const uint16_t*)p.data[(size_t)is].data())[n * nkb + g];
-        const float x = rad_load_f32(p.data[(size_t)is2].data(), RAD_F32, 0) *
-                        rad_fp8e4m3_to_f32(p.data[(size_t)is][(size_t)(n * nkb + g)]);
-        uint32_t u;
-        std::memcpy(&u, &x, 4);
-        u += 0x7FFFu + ((u >> 16) & 1u);
-        return (uint16_t)(u >> 16);
-    };
-    const int C = f.kind == 5 ? (f.L + f.B - 1) / f.B : 1;
-    auto row_ref = [&](int64_t n, std::vector<uint16_t>* out) {
+/* One IQR table's planes of random codes, scales and table, its stored bytes through a row's hooks,
+ * and the host's decode of a row: iqr_embed_case's table, and each class of embed_vocab_case's. */
+struct IqrEmbedTable {
+    IqrEmbedCase f{};
+    int64_t rows = 0, dim = 0;
+    Planes p;
+    int ic = -1, is = -1, is2 = -1, ia = -1;
+
+    void build(const IqrEmbedCase& fc, int64_t n_rows, int64_t n_dim, uint64_t z) {
+        f = fc;
+        rows = n_rows;
+        dim = n_dim;
+        static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6 };
+        const int64_t nkb = dim / 128;
+        auto rnd = [&]() {
+            z += 0x9E3779B97F4A7C15ull;
+            uint64_t x = z;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            return x ^ (x >> 31);
+        };
+        if (f.kind == 5) {
+            rad_enc_clear(&p.enc);
+            rad_enc_copy_str(p.enc.scheme, "trellis");
+            rad_enc_add_plane(&p.enc, "codes", kU[f.B], 1, 1);
+            rad_enc_add_plane(&p.enc, "scale", f.two ? RAD_F8E4M3 : RAD_BF16, 1, 128);
+            if (f.two) rad_enc_add_plane(&p.enc, "scale.1", RAD_F32, 0, 0);
+            const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << f.L, 1);
+            p.enc.plane[t].block[0] = 256;
+        } else {
+            p.enc = rad_enc_affine(kU[f.B], RAD_BF16, 1, 128);
+            if (f.kind == 3) rad_enc_add_table(&p.enc, "table", RAD_I8, 1, (int64_t)1 << f.B);
+            else rad_enc_add_plane(&p.enc, "zero", RAD_U6, 1, 128);
+        }
+        if (f.rot) rad_enc_copy_str(p.enc.transform, "fwht128");
+        p.size(rows, dim);
+        ic = p.find("codes");
+        is = p.find("scale");
+        is2 = p.find("scale.1");
+        ia = f.kind == 5 ? p.find("trellis") : f.kind == 3 ? p.find("table") : p.find("zero");
+        for (int64_t n = 0; n < rows; ++n)
+            for (int64_t c = 0; c < dim; ++c)
+                rad_store_bits(p.data[(size_t)ic].data() + n * p.row_bytes(ic), f.B, c,
+                               (uint32_t)(rnd() & ((1u << f.B) - 1)));
+        if (f.kind == 2)
+            for (int64_t n = 0; n < rows; ++n)
+                for (int64_t g = 0; g < nkb; ++g)
+                    rad_store_bits(p.data[(size_t)ia].data() + n * p.row_bytes(ia), 6, g, (uint32_t)(24 + rnd() % 17));
+        else
+            for (auto& v : p.data[(size_t)ia]) v = (uint8_t)(int8_t)((int)(rnd() % 255) - 127);
+        for (int64_t i = 0; i < rows * nkb; ++i) {
+            if (f.two) p.data[(size_t)is][(size_t)i] = (uint8_t)(0x30 + rnd() % 0x28);
+            else rad_store_f32(p.data[(size_t)is].data(), RAD_BF16, i, std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -6));
+        }
+        if (f.two) rad_store_f32(p.data[(size_t)is2].data(), RAD_F32, 0, 0.0123f);
+    }
+
+    /* The bytes row `r` stores for `operand` from these planes, as `stored` gives them. */
+    int store(const RadKernelInfo* r, const std::vector<RadParam>& lp, int operand,
+              std::vector<uint8_t>* wq, RadLayout* lay) const {
+        return f.kind == 5 ? (f.two ? stored(r, lp, operand, p, { "codes", "scale", "scale.1", "trellis" }, wq, lay)
+                                    : stored(r, lp, operand, p, { "codes", "scale", "trellis" }, wq, lay))
+             : f.kind == 3 ? stored(r, lp, operand, p, { "codes", "scale", "table" }, wq, lay)
+                           : stored(r, lp, operand, p, { "codes", "scale", "zero" }, wq, lay);
+    }
+
+    /* Row n as the widened table holds it, times `mult` with one rounding. */
+    void row_ref(int64_t n, float mult, std::vector<uint16_t>* out) const {
+        const int64_t nkb = dim / 128;
+        auto code = [&](int64_t rr, int64_t c) {
+            return rad_load_bits(p.data[(size_t)ic].data() + rr * p.row_bytes(ic), f.B, c);
+        };
+        auto own = [&](int64_t rr, int64_t g) -> uint16_t {
+            if (!f.two) return ((const uint16_t*)p.data[(size_t)is].data())[rr * nkb + g];
+            const float x = rad_load_f32(p.data[(size_t)is2].data(), RAD_F32, 0) *
+                            rad_fp8e4m3_to_f32(p.data[(size_t)is][(size_t)(rr * nkb + g)]);
+            uint32_t u;
+            std::memcpy(&u, &x, 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return (uint16_t)(u >> 16);
+        };
+        const int C = f.kind == 5 ? (f.L + f.B - 1) / f.B : 1;
         std::vector<float> v((size_t)dim);
         for (int64_t k = 0; k < dim; ++k) {
             int q;
@@ -15645,15 +16512,25 @@ static void iqr_embed_case(const Plugin& pl, const IqrEmbedCase& f, int64_t rows
             if (mult != 1.0f) bb = h_to_bf16(h_bf16(bb) * mult);
             (*out)[(size_t)k] = bb;
         }
-    };
+    }
+};
+
+static void iqr_embed_case(const Plugin& pl, const IqrEmbedCase& f, int64_t rows, int64_t dim,
+                           float mult) {
+    static const char* kKind[] = { "", "signed", "zero", "table", "grid", "trellis" };
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "embed_lookup_iqr %s B=%d%s%s mult=%g", kKind[f.kind], f.B,
+                  f.kind == 5 ? (" L=" + std::to_string(f.L)).c_str() : "", f.rot ? " rotated" : "",
+                  (double)mult);
+    const RadKernelInfo* r = find(pl, "embed_lookup_iqr");
+    if (!r || !r->layout || !r->relayout) { ok(nm, false, "row or hooks absent"); return; }
+    const int64_t nkb = dim / 128;
+    IqrEmbedTable tb;
+    tb.build(f, rows, dim, 0xABCDEFull * (uint64_t)(f.kind * 31 + f.B + f.rot));
     std::vector<RadParam> lp = { PI("n_vocab", rows), PI("n_embd", dim) };
     std::vector<uint8_t> wq;
     RadLayout lay;
-    std::vector<const char*> roles;
-    const int rc = f.kind == 5 ? (f.two ? stored(r, lp, 1, p, { "codes", "scale", "scale.1", "trellis" }, &wq, &lay)
-                                        : stored(r, lp, 1, p, { "codes", "scale", "trellis" }, &wq, &lay))
-                 : f.kind == 3 ? stored(r, lp, 1, p, { "codes", "scale", "table" }, &wq, &lay)
-                               : stored(r, lp, 1, p, { "codes", "scale", "zero" }, &wq, &lay);
+    const int rc = tb.store(r, lp, 1, &wq, &lay);
     if (rc != RAD_OK) { ok(nm, false, "relayout rc " + std::to_string(rc)); return; }
     ok((std::string(nm) + ": VRAM holds the codes' bits").c_str(),
        (int64_t)wq.size() < rows * dim * f.B / 8 + rows * nkb * 3 + ((int64_t)1 << f.L) + 4096,
@@ -15680,10 +16557,156 @@ static void iqr_embed_case(const Plugin& pl, const IqrEmbedCase& f, int64_t rows
     int64_t bad = 0;
     for (int64_t m = 0; m < M; ++m) {
         if (tok[(size_t)m] < 0 || tok[(size_t)m] >= rows) std::fill(want.begin(), want.end(), 0);
-        else row_ref(tok[(size_t)m], &want);
+        else tb.row_ref(tok[(size_t)m], mult, &want);
         for (int64_t k = 0; k < dim; ++k) bad += got[(size_t)(m * dim + k)] != want[(size_t)k];
     }
     ok(nm, bad == 0, bad ? std::to_string(bad) + " values differ from the widened table's" : "the widened table's bf16");
+    dfree_all();
+}
+
+/* embed_lookup_vocab_iqr: a vocabulary of V ids as width classes, each class a table of
+ * iqr_embed_case's forms whose rows are a random set of the ids, and `vrow` each id's
+ * (B << 28) | its row in the class's whole tensor. With `rank1` this is the second rank of two: ids
+ * [V, 2V), each class's whole tensor twice its rows, this rank's the second half. Two map entries are
+ * spoiled, one to a width no class has and one to a row of the other half. The tokens hold padding,
+ * other ranks' ids, both spoiled ids, a repeat and a few ids of each class: each row must be the
+ * class table's own row by iqr_embed_case's reference, or zero, and written (the output starts as
+ * NaN). The map must be stored as it is. */
+struct EmbedVocabClass { IqrEmbedCase f; int64_t rows; };
+
+static void embed_vocab_case(const Plugin& pl, const std::vector<EmbedVocabClass>& cls, int64_t dim,
+                             bool rank1, float mult) {
+    const char* row = "embed_lookup_vocab_iqr";
+    int64_t V = 0;
+    std::string ws;
+    for (const auto& c : cls) {
+        V += c.rows;
+        ws += (ws.empty() ? "" : ",") + std::string(c.f.kind == 5 ? "trellis" : "table") +
+              std::to_string(c.f.B) + "x" + std::to_string(c.rows);
+    }
+    char nm[240];
+    std::snprintf(nm, sizeof nm, "%s classes %s dim=%lld%s mult=%g", row, ws.c_str(),
+                  (long long)dim, rank1 ? " rank 1 of 2" : "", (double)mult);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r || !r->layout || !r->relayout) { ok(nm, false, "row or hooks absent"); return; }
+    const int64_t rank = rank1 ? 1 : 0, off = rank * V;
+    uint64_t z = 0x5DEECE66Dull * (uint64_t)(V + dim + 7 * rank + (int64_t)cls.size());
+    auto rnd = [&]() {
+        z += 0x9E3779B97F4A7C15ull;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    std::vector<int32_t> perm((size_t)V);
+    for (int64_t i = 0; i < V; ++i) perm[(size_t)i] = (int32_t)i;
+    for (int64_t i = V - 1; i > 0; --i) std::swap(perm[(size_t)i], perm[(size_t)(rnd() % (uint64_t)(i + 1))]);
+
+    /* the tokens: padding, the ids either side of this rank's, the two spoiled ids (class 0's first
+     * two rows), a few ids of each class, and a repeat */
+    std::vector<int32_t> tok = { -1, (int32_t)(off - 1), (int32_t)(off + V), (int32_t)(off + perm[0]),
+                                 (int32_t)(off + perm[1]) };
+    {
+        int64_t base = 0;
+        for (const auto& c : cls) {
+            const int64_t N = c.rows;
+            for (const int64_t i : { (int64_t)2, N - 1, N / 2 + 3, (int64_t)(rnd() % (uint64_t)(N - 2)) + 2 })
+                tok.push_back((int32_t)(off + perm[(size_t)(base + i)]));
+            base += N;
+        }
+        const int32_t rep = tok[6];
+        tok.push_back(rep);
+    }
+    const int64_t M = (int64_t)tok.size();
+    std::vector<RadParam> gp = { PI("M", M), PI("n_embd", dim), PI("n_vocab", V), PS("dtype", "bf16"),
+                                 PI("vocab_offset", off) };
+    static const char* kRows[] = { "rows0", "rows1", "rows2", "rows3" };
+    for (size_t i = 0; i < 4; ++i) gp.push_back(PI(kRows[i], i < cls.size() ? cls[i].rows : 0));
+    if (mult != 1.0f) gp.push_back(PF("mult", mult));
+
+    std::vector<IqrEmbedTable> tb(cls.size());
+    std::vector<RadTensor> ts(7);
+    std::vector<int32_t> vrow((size_t)V, -1);
+    int64_t base = 0;
+    for (size_t ci = 0; ci < cls.size(); ++ci) {
+        const int64_t N = cls[ci].rows;
+        tb[ci].build(cls[ci].f, N, dim, rnd());
+        std::vector<uint8_t> wq;
+        RadLayout lay;
+        const int rc = tb[ci].store(r, gp, 1 + (int)ci, &wq, &lay);
+        if (rc != RAD_OK) {
+            ok(nm, false, "class " + std::to_string(ci) + " relayout rc " + std::to_string(rc));
+            dfree_all();
+            return;
+        }
+        void* d_w = dalloc(wq.size());
+        if (!d_w) { ok(nm, false, "hipMalloc failed"); dfree_all(); return; }
+        st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+        ts[1 + ci] = T(d_w, lay.dtype, { N, dim });
+        for (int64_t n = 0; n < N; ++n)
+            vrow[(size_t)perm[(size_t)(base + n)]] =
+                (int32_t)(((uint32_t)cls[ci].f.B << 28) | (uint32_t)(rank * N + n));
+        base += N;
+    }
+    for (size_t ci = cls.size(); ci < 4; ++ci) {
+        ts[1 + ci] = T(nullptr, RAD_U8, { 1 });
+        absent(ts[1 + ci]);
+    }
+    /* the spoiled entries: a width no class has, and class 0's row of the other half */
+    vrow[(size_t)perm[0]] = (int32_t)((7u << 28) | (uint32_t)(rank * cls[0].rows));
+    vrow[(size_t)perm[1]] = (int32_t)(((uint32_t)cls[0].f.B << 28) | (uint32_t)((1 - rank) * cls[0].rows + 1));
+    {
+        Planes vp;
+        vp.enc = rad_enc_plain(RAD_I32);
+        vp.size(V, 1);
+        std::memcpy(vp.data[0].data(), vrow.data(), vrow.size() * 4);
+        std::vector<uint8_t> vb;
+        const int vr = stored(r, gp, 5, vp, { "codes" }, &vb);
+        ok((std::string(nm) + ": vrow stored as it is").c_str(),
+           vr == RAD_E_UNSUPPORTED && vb == vp.data[0], "rc " + std::to_string(vr));
+    }
+
+    void* d_t = dalloc(tok.size() * 4);
+    void* d_m = dalloc(vrow.size() * 4);
+    void* d_x = dalloc((size_t)(M * dim) * 2);
+    if (!d_t || !d_m || !d_x) { ok(nm, false, "hipMalloc failed"); dfree_all(); return; }
+    st_memcpy(d_t, tok.data(), tok.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_m, vrow.data(), vrow.size() * 4, hipMemcpyHostToDevice);
+    std::vector<uint16_t> nan((size_t)(M * dim), 0x7FC1);
+    st_memcpy(d_x, nan.data(), nan.size() * 2, hipMemcpyHostToDevice);
+    ts[0] = T(d_t, RAD_I32, { M });
+    ts[5] = T(d_m, RAD_I32, { V, 1 });
+    ts[6] = T(d_x, RAD_BF16, { M, dim });
+    const int lr = launch_row(r, ts, gp);
+    if (lr != RAD_OK) { ok(nm, false, "rc " + std::to_string(lr)); dfree_all(); return; }
+    std::vector<uint16_t> got((size_t)(M * dim)), want((size_t)dim);
+    st_memcpy(got.data(), d_x, got.size() * 2, hipMemcpyDeviceToHost);
+    int64_t bad = 0, first = -1, zeros = 0, found = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        /* the map read as the schema states it */
+        const int64_t local = (int64_t)tok[(size_t)m] - off;
+        int c = -1;
+        int64_t j = -1;
+        if (local >= 0 && local < V) {
+            const uint32_t w = (uint32_t)vrow[(size_t)local];
+            for (size_t ci = 0; ci < cls.size(); ++ci)
+                if ((uint32_t)cls[ci].f.B == w >> 28) {
+                    const int64_t rr = (int64_t)(w & 0x0FFFFFFFu) - rank * cls[ci].rows;
+                    if (rr >= 0 && rr < cls[ci].rows) { c = (int)ci; j = rr; }
+                }
+        }
+        if (c < 0) { std::fill(want.begin(), want.end(), 0); ++zeros; }
+        else { tb[(size_t)c].row_ref(j, mult, &want); ++found; }
+        for (int64_t k = 0; k < dim; ++k)
+            if (got[(size_t)(m * dim + k)] != want[(size_t)k]) {
+                if (first < 0) first = m;
+                ++bad;
+            }
+    }
+    ok(nm, bad == 0 && zeros == 5 && found == M - 5,
+       bad ? std::to_string(bad) + " values differ, first in token " + std::to_string(first) + " (id " +
+                 std::to_string(tok[(size_t)first]) + ")"
+           : std::to_string(found) + " class rows and " + std::to_string(zeros) + " zero rows");
     dfree_all();
 }
 
@@ -32102,6 +33125,9 @@ static void device_phase(const Plugin& pl) {
         gather_cols3_case(pl, 1, true);
         gather_cols3_case(pl, 300, true);
         gather_cols3_case(pl, 300, false);
+        gather_cols3_case<uint32_t>(pl, 1, true);
+        gather_cols3_case<uint32_t>(pl, 300, true);
+        gather_cols3_case<uint32_t>(pl, 300, false);
         i8a8_numeric(pl, "gemm_i8a8_nt_m16", 64, 512, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 200, 256, 640);
         i8a8_numeric(pl, "gemm_i8a8_tiled", 2048, 512, 2560);
@@ -32177,6 +33203,14 @@ static void device_phase(const Plugin& pl) {
                 /* and at a scale per 128 columns (i8a8hr4) */
                 { 6, 4, 0, 16, 1, false, true, true, 0, false, false, true }, { 6, 5, 0, 20, 1, false, true, true, 1, false, false, true },
                 { 6, 6, 0, 20, 1, false, true, false, 1, false, false, true },
+                /* half row scales (scale=f16, two bytes a row): the same kernels read them -- the one-pass
+                 * rows, the two-pass ones at a scale per 32 (a 27B trunk's) and per 128, the four-bit residual */
+                { 6, 3, 0, 16, 1, false, true, true, 0, false, false, false, true },
+                { 6, 4, 0, 20, 1, false, true, true, 2, false, false, false, true },
+                { 6, 3, 0, 20, 1, false, true, true, 1, true, true, false, true },
+                { 6, 6, 0, 20, 1, false, true, true, 0, true, true, false, true },
+                { 6, 4, 0, 16, 1, false, true, true, 0, false, true, false, true },
+                { 6, 5, 0, 20, 1, false, true, true, 1, true, false, true, true },
             };
             long long bm = 0, bn = 0, bk = 0;
             const char* be = std::getenv("R4D_IQR_BENCH");
@@ -32193,6 +33227,41 @@ static void device_phase(const Plugin& pl) {
                 iqr_gemm_case(pl, f, 9, 512, 1024);
                 iqr_gemm_case(pl, f, 64, 512, 2560);
                 iqr_gemm_case(pl, f, 300, 512, 1024);
+            }
+        }
+        /* gemm_nt_q_f32's twins beside their rows (gemm_iqr_nt_m64_f32, gemm_iqr_tiled_f32, the
+         * gemm_i8a8_*_f32 rows): the decode heights 1 (the GEMV), 7 (a computed trellis's narrow tile,
+         * a table's GEMV), 16 and 64 (K split), the prefill 65, 300 and 2048; the computed trellis at
+         * 2, 4 and 6 bits (2^16 and 2^20 states) under a row-f32 scale and its scale.col, its quarter
+         * steps, a bf16 scale, a tcq_rb=32 grid (the bias fold), a table; the activation one-pass,
+         * per 32 columns, two-pass (x2) at both scale widths and with its four-bit residual; each
+         * with the in-place slab map. */
+        {
+            const IqrCase fs[] = {
+                { 6, 2, 0, 16, 1, false, true, true }, { 6, 4, 0, 16, 1, false, true, true },
+                { 6, 6, 0, 16, 1, false, true, true }, { 6, 6, 0, 20, 1, false, true, true },
+                { 6, 4, 0, 16, 1, false, true, true, 2 }, { 6, 5, 0, 20, 1, false, true, true, 3 },
+                { 6, 4, 0, 16, 1, false, true, true, 0, true },
+                { 6, 4, 0, 16, 1, false, true, true, 0, true, true }, { 6, 4, 0, 16, 1, false, true, true, 0, false, true },
+                { 6, 4, 0, 16, 1, false, true, true, 0, true, false, true },
+                { 6, 4, 0, 16, 1, false, true, true, 0, false, false, true },
+                { 6, 6, 0, 20, 1, false, true }, { 6, 5, 0, 20, 1, false, true, false, 3, true, true },
+                { 6, 4, 0, 16, 32, true, true }, { 3, 4, 0, 0, 1, false, true },
+            };
+            for (const IqrCase& f : fs)
+                for (const int64_t m : { 1, 7, 16, 64, 65, 300, 2048 }) iqr_gemm_case(pl, f, m, 512, 1024, true);
+            for (const int64_t m : { 1, 7, 16, 64 })
+                i8a8_numeric(pl, "gemm_i8a8_nt_m16", m, 512, 2560, 1, false, false, false, true);
+            for (const int64_t m : { 65, 300, 2048 }) {
+                i8a8_numeric(pl, "gemm_i8a8_tiled", m, 256, 1024, 1, false, false, false, true);
+                i8a8_numeric(pl, "gemm_i8a8_rb8_tiled", m, 256, 1024, 8, false, false, false, true);
+                i8a8_numeric(pl, "gemm_i8a8_rb32_tiled", m, 256, 1024, 32, false, false, false, true);
+            }
+            for (const int64_t m : { 1, 300 }) {
+                i8a8_numeric(pl, "gemm_i8a8_tiled", m, 256, 640, 1, true, false, false, true);
+                i8a8_numeric(pl, "gemm_i8a8_tiled", m, 256, 640, 1, true, false, true, true);
+                i8a8_numeric(pl, "gemm_i8a8_g32_tiled", m, 256, 640, 1, true, true, false, true);
+                i8a8_numeric(pl, "gemm_i8a8_g32_tiled", m, 256, 640, 1, true, true, true, true);
             }
         }
         /* The bias GEMM: three shapes on the 128 x 128 kernel (ragged N with an unaligned pitch;
@@ -33443,6 +34512,23 @@ static void device_phase(const Plugin& pl) {
             iqr_embed_case(pl, f, 512, 640, 3.25f);
         }
     }
+    /* The table as width classes: 2, 3 and 4 trellis classes, and table classes beside a trellis
+     * one, each at one rank and as the second of two. */
+    if (sel("embed_lookup_vocab_iqr")) {
+        const IqrEmbedCase t2{ 5, 2, 12, true, true }, t3{ 5, 3, 12, true, true },
+            t4{ 5, 4, 12, true, true }, t5{ 5, 5, 12, true, true }, s2{ 3, 2, 0, false, true },
+            s3{ 3, 3, 0, false, true };
+        const std::vector<std::vector<EmbedVocabClass>> sets = {
+            { { t2, 1536 }, { t4, 512 } },
+            { { t3, 1024 }, { t2, 1280 }, { t5, 256 } },
+            { { t2, 1280 }, { t3, 768 }, { t4, 512 }, { t5, 256 } },
+            { { t4, 1024 }, { s2, 768 }, { s3, 512 } },
+        };
+        for (const auto& s : sets)
+            for (const bool rank1 : { false, true })
+                for (const float mult : { 1.0f, 3.25f })
+                    embed_vocab_case(pl, s, 640, rank1, mult);
+    }
     /* The int8 head over the same stored row: both forms, and the padded K = 2560 row. */
     if (sel("logits_gemm_i8") || sel("logit_rerank_i8")) {
         for (const int64_t M : { (int64_t)1, (int64_t)8, (int64_t)33, (int64_t)64, (int64_t)100 })
@@ -33457,6 +34543,21 @@ static void device_phase(const Plugin& pl) {
         sel("rmsnorm_had_quant_i8g") || sel("gated_had_quant_i8g")) {
         if (!g_case) std::printf("\nthe fp8 fusions, against the pair each one replaces\n");
         fused_quant_fp8_numeric(pl);
+    }
+    /* Its f32-stream form is no pair's bytes, so it is held to its own contract on the host. */
+    if (sel("rmsnorm_had_quant_i8g_r32")) {
+        if (!g_case) std::printf("\nrmsnorm_had_quant_i8g_r32, the residual stream in f32\n");
+        rmsnorm_r32_numeric(pl);
+    }
+    /* So is the gated product's form with its codes of the f32 product. */
+    if (sel("gated_had_quant_i8g_f32")) {
+        if (!g_case) std::printf("\ngated_had_quant_i8g_f32, the codes of the f32 product\n");
+        gated_f32_numeric(pl);
+    }
+    /* ... and its form over an f32 gate_up (a gemm_nt_q_f32 GEMM's output). */
+    if (sel("gated_had_quant_i8g_f32in")) {
+        if (!g_case) std::printf("\ngated_had_quant_i8g_f32in, the codes of an f32 gate_up's product\n");
+        gated_f32in_numeric(pl);
     }
     if (sel("gelu_mul_quant_i8")) {
         if (!g_case) std::printf("\ngelu_mul_quant_i8, against the pair it replaces\n");
@@ -33610,8 +34711,10 @@ static void device_phase(const Plugin& pl) {
     /* Also skipped: the norm half is rmsnorm_quant_fp8's device function, checked there, and the
      * handshake and reduced sum need a peer rank. */
     skip_pair("ar_rmsnorm_quant_fp8", "two-rank fusion: needs a peer rank");
-    /* The same for its rotated int8 twin, whose norm half is rmsnorm_had_quant_i8g's. */
+    /* The same for its rotated int8 twin, whose norm half is rmsnorm_had_quant_i8g's, and that
+     * twin's f32-stream form, whose norm half is rmsnorm_had_quant_i8g_r32's. */
     skip_pair("ar_rmsnorm_had_quant_i8g", "two-rank fusion: needs a peer rank");
+    skip_pair("ar_rmsnorm_had_quant_i8g_r32", "two-rank fusion: needs a peer rank");
 
     dfree_all();
 }

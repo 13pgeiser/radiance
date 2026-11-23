@@ -848,9 +848,12 @@ struct Config {
     int64_t vram_weights_mib = 0;
     int64_t vram_kv_mib = 0;
     /* --gpu-headroom-mib, left unclaimed on every card for what a first launch still takes (scratch,
-     * driver growth). Code objects loaded at first launch do not land here: the budget keeps
-     * their size free (DeviceBackend::code_unloaded). */
-    int64_t gpu_headroom_mib = 96;
+     * driver growth). Code objects loaded at first launch no longer land here: the budget keeps
+     * their size free (DeviceBackend::code_unloaded). Before that, 96 MiB held the units first
+     * reached at serve time until gemm_nt_q_f32's IQR units doubled the trellis kernels (a
+     * Qwen3.8-27B Small entry's first f32 prefill failed to load at 96, 2026-11-13); the 192 stays
+     * as margin. */
+    int64_t gpu_headroom_mib = 192;
     /* --kv-cache-dtype bf16|fp8|fp8_v4|k6_v4. fp8 is an E4M3 cache with per-(sequence, head)
      * descales; it halves the per-token cost, most of the KV pool at production context. fp8_v4
      * keeps K as E4M3 and V as int4 in groups of 32, k6_v4 also K as int6 (RadBuildCtx::kv_quant),

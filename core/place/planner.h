@@ -431,13 +431,18 @@ int64_t expert_vram_floor_draft_hosted(const WeightFootprint& wf, int64_t host_r
 int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
 
 /* The tables the placement flags move, identified by their readers rather than by name: a
- * model-level weight read by at least one op, and only by `embed_lookup`, is a token embedding;
- * only by `embed_lookup_q`, an n-gram table. A lookup reads M rows a step, so a tier below the
- * card is usable; a weight a GEMM also reads (an output head tied to the embedding) would stream
- * whole every step and is neither. Shared by the budget resolver and the planner. */
+ * model-level weight read by at least one op, and only by `embed_lookup` (or only by
+ * `embed_lookup_vocab`: a vocabulary-weighted embedding's width classes and its row map), is a
+ * token embedding; only by `embed_lookup_q`, an n-gram table. A lookup reads M rows a step, so a
+ * tier below the card is usable; a weight a GEMM also reads (an output head tied to the embedding)
+ * would stream whole every step and is neither. Shared by the budget resolver and the planner.
+ *
+ * The classes follow the one table to the pinned host pool: left on the card they measured +2%
+ * a decode step and +5..10% gapped time to first token on Qwen3.8-27B at TP2, the same as the one
+ * table placed there with --embedding-placement vram. */
 bool read_only_by(const Program& prog, rad_weight w, const char* op);
 inline bool is_embedding_table(const Program& prog, rad_weight w) {
-    return read_only_by(prog, w, "embed_lookup");
+    return read_only_by(prog, w, "embed_lookup") || read_only_by(prog, w, "embed_lookup_vocab");
 }
 inline bool is_ngram_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup_q");

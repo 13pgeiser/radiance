@@ -142,6 +142,16 @@ K loop, with the codes searched at a gain over the row's absmax that rises with 
 projections the attention heads feed (`attn_output`, `ssm_out`: 1.36, 1.5 and 1.6 at five, six and
 seven bits). GPTQ's damping is 0.01.
 
+A row's scale may be stored as a half instead (`scale=f16`: two bytes a row where f32 takes four,
+0.002 bpw of a 27B trunk). It is a narrowing of a converted line, not a conversion of its own:
+convert the line at `scale=f32`, then run `rad-convert` again with `scale=f16` on it and `--reuse`
+of that container. The codes and every other plane are copied; each row's scale is multiplied by
+one power of two for the line and rounded to a half, and the power's inverse goes into the line's
+128-column factors (`scale.col`) -- a half holds eleven significant bits only from 2^-14 up, and a
+row's scale sits far below that. The GEMMs read the halves as stored and widen each where they
+multiply it in; a line's values move by the half's rounding alone (2^-11 relative). Do it last:
+a tool that rewrites row scales in place writes f32. The head's classes keep f32 rows.
+
 The GEMM decodes in the tile (`gemm_iqr`). At one token the GEMV dots each value's hash with its
 activation byte repeated in all four bytes, so a 4-bit `ffn_gate_up` takes 0.58 of FP8's time
 (V2 0.80), and a decoder layer's trunk GEMMs at 2048 tokens take 1.00-1.06x FP8's (V2

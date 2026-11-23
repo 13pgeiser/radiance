@@ -67,7 +67,11 @@ namespace r4d_iqr {
 enum Kind : uint32_t { kSigned = 1, kZero = 2, kTable = 3, kGrid = 4, kTrellis = 5, kTrellisMad = 6 };
 /* Scale forms. kRowF32: one f32 a row over the whole K times one f32 a 128-K block shared by every
  * row (libquant's tcq_colf; 1 without it): a GEMM folds the block's factor with the activation's
- * per-128 scale and the row's in its epilogue, so its K loop reads no weight scale a row. */
+ * per-128 scale and the row's in its epilogue, so its K loop reads no weight scale a row. Under
+ * Form::rs16 the rows' scales are IEEE halves, as the container stores them (`scale=f16`), kept
+ * at two bytes a row and widened where they are multiplied in: the same kernels read both. A
+ * half holds its eleven significant bits only from 2^-14 up, so a writer keeps the rows' scales
+ * there and puts the power of two it took out into the blocks' factors (rad-convert does). */
 enum Scale : uint32_t { kBf16 = 0, kE4m3Tensor = 1, kE4m3Row = 2, kRowF32 = 3 };
 
 /* The private dtype bases (rad_types.h's RAD_DT_PLUGIN_BASE and up are the plugin's). */
@@ -83,11 +87,13 @@ struct Form {
     uint32_t scale = 0;   /* Scale */
     uint32_t lrun = 0;    /* Trellis: log2 rows a run */
     uint32_t rot = 0;     /* the embedding's forms: each 128 of a row rotated (fwht128) */
+    uint32_t rs16 = 0;    /* kRowF32: the rows' scales are halves (no kernel's own form: Ctx::rs16) */
 };
 
 R4D_IQR_HD constexpr uint32_t word(const Form& f) {
     return (f.kind & 15u) | (f.bits & 31u) << 4 | (f.lv & 7u) << 9 | (f.L & 31u) << 12 |
-           (f.lrb & 7u) << 17 | (f.scale & 3u) << 20 | (f.lrun & 15u) << 22 | (f.rot & 1u) << 26;
+           (f.lrb & 7u) << 17 | (f.scale & 3u) << 20 | (f.lrun & 15u) << 22 | (f.rot & 1u) << 26 |
+           (f.rs16 & 1u) << 27;
 }
 R4D_IQR_HD constexpr Form form(uint32_t w) {
     Form f;
@@ -99,6 +105,7 @@ R4D_IQR_HD constexpr Form form(uint32_t w) {
     f.scale = (w >> 20) & 3u;
     f.lrun = (w >> 22) & 15u;
     f.rot = (w >> 26) & 1u;
+    f.rs16 = (w >> 27) & 1u;
     return f;
 }
 inline bool is_weight_dtype(uint32_t dt) { return (dt & ~kWordMask) == R4D_DT_IQR_W; }
@@ -140,9 +147,10 @@ R4D_IQR_HD constexpr int64_t weight_bytes(const Form& f, int64_t N, int64_t K) {
     return aux_off(f, N, K) + align256(aux_bytes(f, N, K) + 16);
 }
 
-/* The scale buffer. kRowF32: the rows' f32 scales, then at cf_off() the blocks' f32 factors. */
+/* The scale buffer. kRowF32: the rows' scales (f32, or halves under rs16), then at cf_off() the
+ * blocks' f32 factors. */
 R4D_IQR_HD constexpr int64_t s1_bytes(const Form& f, int64_t N, int64_t K) {
-    return f.scale == kRowF32 ? N * 4 : N * (K / 128) * (f.scale == kBf16 ? 2 : 1);
+    return f.scale == kRowF32 ? N * (f.rs16 ? 2 : 4) : N * (K / 128) * (f.scale == kBf16 ? 2 : 1);
 }
 R4D_IQR_HD constexpr int64_t cf_off(const Form& f, int64_t N, int64_t K) {
     return align256(s1_bytes(f, N, K));
@@ -230,7 +238,8 @@ R4D_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 6, 2, 20, 0, kBf16) X(kTrellisMad, 6, 3, 20, 0, kBf16)                         \
     X(kTrellisMad, 7, 0, 20, 0, kBf16)
 
-/* The form word without its run, which the kernels take as an argument. */
+/* The form word without its run, which the kernels take as an argument, and without rs16, which
+ * they take from the launch (Ctx::rs16): one kernel reads a form's f32 and half row scales. */
 R4D_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {
     return word(Form{ form(w).kind, form(w).bits, form(w).lv, form(w).L, form(w).lrb,
                       form(w).scale, 0, form(w).rot });

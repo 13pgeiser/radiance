@@ -122,6 +122,11 @@ struct Grid {
     std::vector<float> tcq_lut;           /* 2^L integer values in -127..127 */
     float    tcq_peak = 0.0f;             /* tcq_peak=1: the table's largest magnitude, which no
                                              block's largest value may pass; else 0 */
+    /* tcq_fit=F (F > 0): a row whose values reach past the table (a few of its 128-column blocks far over the
+     * row's rms: one huge weight, spread over its block by the rotation) takes the scale that makes its estimated
+     * error least, never below the rms rule's -- grid_block_scale. tcq_top is the table's largest magnitude.
+     * F weighs the code's own error in the estimate (1: the model's). */
+    float    tcq_fit = 0.0f, tcq_top = 0.0f;
     /* tcq_rb=R: the values on the int8 grid an int8 GEMM reads with one scale per R rows (and the
      * block's 128 columns), the largest of the R rows' scales: row r's value is
      * B * rint(lut[state] * (s_r / B)), B that largest. The row holding it keeps its values; the

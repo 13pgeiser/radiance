@@ -425,7 +425,7 @@ int operands(const RadArgs* a, Operands* g) {
         const uint32_t word = w->dtype & kWordMask;
         const Form f = form(word);
         if ((s->dtype & kWordMask) != word || f.kind != kTrellisMad || f.L != 16 || f.lrb != 0 ||
-            f.scale != kRowF32 || f.lrun != 8 || f.bits < 2 || f.bits > 7)
+            f.scale != kRowF32 || f.rs16 || f.lrun != 8 || f.bits < 2 || f.bits > 7)
             return R4D_NO(RAD_E_DTYPE);
         if (w->shape[0] != n || w->shape[1] != g->K || r4d_numel(r) != n) return R4D_NO(RAD_E_SHAPE);
         if (!r4d_aligned(w->data, 256) || !r4d_aligned(s->data, 16) || !r4d_aligned(r->data, 16))

@@ -325,6 +325,22 @@ __global__ __launch_bounds__(kT) void gather_cols3_kernel(
         ry[j] = v < na ? ra[v] : v < na + nb ? rb[v - na] : rc[v - na - nb];
     }
 }
+// The same over four-byte elements (gather_cols3_f32), moved as bits. A kernel of its own rather than a
+// template of the one above: inlined through a template body the bf16 kernel's register allocation moved.
+__global__ __launch_bounds__(kT) void gather_cols3_w32_kernel(
+    const uint32_t* __restrict__ a, const uint32_t* __restrict__ b, const uint32_t* __restrict__ c,
+    const uint16_t* __restrict__ idx, uint32_t* __restrict__ y, int n, int na, int nb, int a_ld, int b_ld,
+    int c_ld, int y_ld) {
+    const int r = blockIdx.x;
+    const uint32_t* const ra = a + (size_t)r * a_ld;
+    const uint32_t* const rb = b ? b + (size_t)r * b_ld : nullptr;
+    const uint32_t* const rc = c ? c + (size_t)r * c_ld : nullptr;
+    uint32_t* const ry = y + (size_t)r * y_ld;
+    for (int j = threadIdx.x; j < n; j += kT) {
+        const int v = idx[j];
+        ry[j] = v < na ? ra[v] : v < na + nb ? rb[v - na] : rc[v - na - nb];
+    }
+}
 
 // The lane copies move 32-bit words: a row is `words` words (64 bf16 latent channels are 32, an
 // f32 mask value is one), so one kernel serves every dtype the lanes hold.
@@ -1226,12 +1242,14 @@ extern "C" int r4d_rad_gather_rows2(const RadArgs* a, RadStream s) {
 }
 
 /* gather_cols3: a, b?, c?, idx (int16 [n] read as uint16: the column in [a | b | c]), y [M, n]; the sources'
- * widths are their own (the slabs'), so only y's is n. */
-extern "C" int r4d_rad_gather_cols3(const RadArgs* a, RadStream s) {
+ * widths are their own (the slabs'), so only y's is n. `dt` the element every operand but idx holds: RAD_BF16
+ * (gather_cols3_bf16) or RAD_F32 (gather_cols3_f32, four-byte elements moved as bits). */
+static int rad_gather_cols3(const RadArgs* a, RadStream s, uint32_t dt) {
     const RadTensor *A = r4d_opt(a, 0), *B = r4d_opt(a, 1), *C = r4d_opt(a, 2), *idx = r4d_opt(a, 3),
                     *y = r4d_opt(a, 4);
     if (!A || !idx || !y) return R4D_NO(RAD_E_INVAL);
-    if (!is_bf16(A) || !is_bf16(y) || (B && !is_bf16(B)) || (C && !is_bf16(C)) || idx->dtype != RAD_I16)
+    if (A->dtype != dt || y->dtype != dt || (B && B->dtype != dt) || (C && C->dtype != dt) ||
+        idx->dtype != RAD_I16)
         return R4D_NO(RAD_E_DTYPE);
     const long long n = r4d_geti_or(a, "n", 0);
     if (n <= 0 || !r4d_contig(idx) || r4d_numel(idx) < n) return R4D_NO(RAD_E_SHAPE);
@@ -1245,11 +1263,26 @@ extern "C" int r4d_rad_gather_cols3(const RadArgs* a, RadStream s) {
     const long long na = A->shape[A->rank - 1], nb = B ? B->shape[B->rank - 1] : 0,
                     nc = C ? C->shape[C->rank - 1] : 0;
     if (na + nb + nc > 65536) return R4D_NO(RAD_E_SHAPE);
-    hipLaunchKernelGGL(gather_cols3_kernel, dim3((unsigned)ry), dim3(kT), 0, (hipStream_t)s,
-                       (const uint16_t*)A->data, B ? (const uint16_t*)B->data : nullptr,
-                       C ? (const uint16_t*)C->data : nullptr, (const uint16_t*)idx->data, (uint16_t*)y->data,
-                       (int)n, (int)na, (int)nb, (int)al, (int)bl, (int)cl, (int)yl);
+    if (dt == RAD_F32)
+        hipLaunchKernelGGL(gather_cols3_w32_kernel, dim3((unsigned)ry), dim3(kT), 0, (hipStream_t)s,
+                           (const uint32_t*)A->data, B ? (const uint32_t*)B->data : nullptr,
+                           C ? (const uint32_t*)C->data : nullptr, (const uint16_t*)idx->data, (uint32_t*)y->data,
+                           (int)n, (int)na, (int)nb, (int)al, (int)bl, (int)cl, (int)yl);
+    else
+        hipLaunchKernelGGL(gather_cols3_kernel, dim3((unsigned)ry), dim3(kT), 0, (hipStream_t)s,
+                           (const uint16_t*)A->data, B ? (const uint16_t*)B->data : nullptr,
+                           C ? (const uint16_t*)C->data : nullptr, (const uint16_t*)idx->data, (uint16_t*)y->data,
+                           (int)n, (int)na, (int)nb, (int)al, (int)bl, (int)cl, (int)yl);
     return st_of(hipGetLastError());
+}
+
+extern "C" int r4d_rad_gather_cols3(const RadArgs* a, RadStream s) {
+    return rad_gather_cols3(a, s, RAD_BF16);
+}
+
+/* The same gather of f32 planes (the slabs of a gemm_nt_q_f32 linear). */
+extern "C" int r4d_rad_gather_cols3_f32(const RadArgs* a, RadStream s) {
+    return rad_gather_cols3(a, s, RAD_F32);
 }
 
 // A lane operand's row in 32-bit words, and its pitch in words.

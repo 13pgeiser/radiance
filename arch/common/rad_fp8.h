@@ -176,7 +176,13 @@ inline void QuantFP8::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const
  * all-reduce, `x += h`, and begins with a norm of `x`, so the add moves to the next block's norm,
  * which already reads both buffers; `fold` says a block has a predecessor to add. The kernel rounds
  * the sum to bf16 and stores it before normalising (unlike the int8 sibling, which keeps the more
- * accurate f32 sum), reproducing the unfused pair byte for byte. */
+ * accurate f32 sum), reproducing the unfused pair byte for byte.
+ *
+ * Except where a model keeps its residual stream in f32 too (NormQuantFP8::x32, the rotated int8
+ * norms' `_r32` forms): there the sum accumulates in the f32 copy, `x` receives its bf16 rounding
+ * for every other reader, and the norm is taken of the f32 value, deliberately not the pair's
+ * bytes. The same block's gated product then takes its rotated int8 codes of the f32 product
+ * (GateQuantFP8::f32_codes, gated_had_quant_i8g_f32), likewise not the pair's. */
 /* Whether the two-rank all-reduce at `T` rows uses the exact wire. Must match the plugin's
  * `all_reduce` row, which decides from the same three facts: lossy wire not accepted, a message
  * the rotation's group of 64 does not tile, or a message under the byte floor. Every rank
@@ -391,6 +397,17 @@ struct NormQuantFP8 {
     /* The codes' and scales' widths: with hi8, the trunk's int8 variant (act_group, act_two:
      * libr4d's r4d_q8_variant reads it off them), else n and n / 128. */
     int64_t    qw = 0, sw = 0;
+    /* Set before declare: the residual stream's f32 copy, [max_tok, n] (0 for none), and the
+     * `f32` bits its ops take (1 the codes from the f32 norm output, 2 the exact wire's unrounded
+     * pair sum into the copy). With hi8 the ops are the `_r32` forms: with a residual they add into
+     * the copy unrounded, write its bf16 rounding to `res` and normalise the f32 value; without one
+     * they seed the copy from `src`. Only for a norm of the residual stream; a model sets it on
+     * every such norm of a chain or on none, since a folded norm without it leaves the copy
+     * stale. */
+    rad_buf    x32 = 0;
+    int        f32 = 3;
+    /* The ops are the `_r32` forms (x32 with hi8). */
+    bool       r32 = false;
 
     int  declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf x, const ActFP8& act,
                  int64_t n, rad_buf residual = 0, int64_t max_rows = 0, int fuse_ar = kArNone);
@@ -406,6 +423,8 @@ struct NormQuantFP8 {
     /* The plain op whatever the wire, for a caller that issued the preceding all-reduce itself
      * (qwen35_fp8's pipelined prefill, which runs it narrow beside compute). */
     void step_plain(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
+    /* One issue of `o`, any of the three, over rows [r0, r0 + rows). */
+    void issue(RadCtx* c, rad_op o, int64_t r0, int64_t rows) const;
 };
 
 inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf x,
@@ -425,26 +444,49 @@ inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, 
         return RAD_E_UNSUPPORTED;
     }
     /* Rotated int8 codes (ActFP8::q8_rot) come from the `_had_quant_i8g` twins, into the int8
-     * pair; the model checked they are declared before feeding. Otherwise E4M3, as always. */
+     * pair; the model checked they are declared before feeding. Otherwise E4M3, as always. The f32
+     * stream (`x32`) comes from their `_r32` forms, which the model checked likewise. */
     hi8 = a.q8_fed && a.q8_rot;
+    r32 = hi8 && x32;
     const rad_buf cq = hi8 ? a.q8 : a.q, cs = hi8 ? a.s8 : a.s;
     if (!src || !a.x || !cq || !cs || !w || n <= 0) return RAD_E_INVAL;
+    if (x32 && !hi8) {
+        fprintf(stderr, "radiance: the residual stream's f32 copy is kept only by the rotated int8 "
+                        "norms (rmsnorm_had_quant_i8g_r32), and this norm writes other codes\n");
+        return RAD_E_UNSUPPORTED;
+    }
     qw = hi8 ? (g.act_two == 1 ? 2 * n : g.act_two == 2 ? n + n / 2 : n) : n;
     sw = hi8 ? (g.act_two == 1 ? 2 : 1) * (n / g.act_group) : n / RAD_FP8_BLOCK;
-    op = RAD_OP(b, hi8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
-                RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
-                           RAD_INT("n", n), RAD_F64("eps", g.eps),
-                           RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype),
-                           RAD_F64("wadd", g.wadd)),
-                RAD_WEIGHTS(w));
+    const int64_t m_hi = max_rows > 0 ? max_rows : g.max_tok;
+    if (r32)
+        op = RAD_OP(b, "rmsnorm_had_quant_i8g_r32",
+                    RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("n", n), RAD_F64("eps", g.eps),
+                               RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype),
+                               RAD_F64("wadd", g.wadd), RAD_INT("f32", f32)),
+                    RAD_WEIGHTS(w));
+    else
+        op = RAD_OP(b, hi8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
+                    RAD_PARAMS(RAD_RANGE("M", 1, m_hi),
+                               RAD_INT("n", n), RAD_F64("eps", g.eps),
+                               RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype),
+                               RAD_F64("wadd", g.wadd)),
+                    RAD_WEIGHTS(w));
     if (!op) return RAD_E_INVAL;
     /* Arrays rather than rw(): the sets are conditional, and a braced list in a ternary is not
      * lifetime-extended. `residual` is INOUT, so it is in both sets; otherwise the planner could
-     * reorder a reader around it. */
-    rad_buf rd[2] = { src, res };
-    rad_buf wr[4] = { cq, cs, a.x, res };
-    rad_op_reads (b, op, rd, res ? 2 : 1);
-    rad_op_writes(b, op, wr, res ? 4 : 3);
+     * reorder a reader around it. So is `x32` where there is a residual to add into it; without
+     * one the op only seeds it, and a chain's first norm reads none of it. Every norm of a chain
+     * declares it, so it is live from the first to the last. */
+    rad_buf rd[3], wr[5];
+    int n_rd = 0, n_wr = 0;
+    rd[n_rd++] = src;
+    if (res) rd[n_rd++] = res;
+    if (r32 && res) rd[n_rd++] = x32;
+    wr[n_wr++] = cq; wr[n_wr++] = cs; wr[n_wr++] = a.x;
+    if (res) wr[n_wr++] = res;
+    if (r32) wr[n_wr++] = x32;
+    rad_op_reads (b, op, rd, n_rd);
+    rad_op_writes(b, op, wr, n_wr);
 
     /* The fused form also writes the reduced message into `src`. With a fold, `src` is `a.x`,
      * already in the write set; without one it is the residual stream, so it is added (as `res`'s
@@ -452,47 +494,82 @@ inline int NormQuantFP8::declare(RadBuilder* b, const Geom& g, rad_weight gain, 
      *
      * `res` is optional: the embedding's partial (vocab-sharded) lookup also needs this reduction,
      * with `x` the stream and no residual. The kernel supports it (r4d_fused_quant_fp8.hip) and the
-     * schema marks `residual` optional. */
+     * schema marks `residual` optional.
+     *
+     * With `x32` both wires take the `_r32` form. On the exact one its `f32` & 2 adds the pair's
+     * unrounded sum into the copy; the six-bit wire's sum exists only rounded to bf16 in `src`, and
+     * that is what is added, a rounding far under the wire's own. */
     if (fuse_ar && g.world == 2) {
-        op_arn = RAD_OP(b, hi8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
-                        RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
-                                   RAD_INT("n", n), RAD_F64("eps", g.eps),
-                                   RAD_INT("group", RAD_FP8_BLOCK),
-                                   RAD_INT("world_size", g.world),
-                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
-                        RAD_WEIGHTS(w));
+        if (r32)
+            op_arn = RAD_OP(b, "ar_rmsnorm_had_quant_i8g_r32",
+                            RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("n", n),
+                                       RAD_F64("eps", g.eps), RAD_INT("group", RAD_FP8_BLOCK),
+                                       RAD_INT("world_size", g.world),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                       RAD_INT("f32", f32)),
+                            RAD_WEIGHTS(w));
+        else
+            op_arn = RAD_OP(b, hi8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
+                            RAD_PARAMS(RAD_RANGE("M", 1, m_hi),
+                                       RAD_INT("n", n), RAD_F64("eps", g.eps),
+                                       RAD_INT("group", RAD_FP8_BLOCK),
+                                       RAD_INT("world_size", g.world),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                            RAD_WEIGHTS(w));
         if (!op_arn) return RAD_E_INVAL;
-        rad_buf wr_ar[4] = { cq, cs, a.x, res ? res : src };
-        rad_op_reads (b, op_arn, rd, res ? 2 : 1);
-        rad_op_writes(b, op_arn, wr_ar, 4);
+        rad_buf wr_ar[5] = { cq, cs, a.x, res ? res : src, x32 };
+        rad_op_reads (b, op_arn, rd, n_rd);
+        rad_op_writes(b, op_arn, wr_ar, r32 ? 5 : 4);
 
         /* Only where the compressed wire is reachable and servable: a lossy payload accepted, and
          * the width tiled by the chunk (otherwise a fatal step-time shape refusal). */
         if (fuse_ar != kArExact && !g.wire_exact && (n % kArWire6Chunk) == 0) {
-            op_arn6 = RAD_OP(b, hi8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
-                             RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
-                                        RAD_INT("n", n), RAD_F64("eps", g.eps),
-                                        RAD_INT("group", RAD_FP8_BLOCK),
-                                        RAD_INT("world_size", g.world),
-                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
-                                        RAD_INT("wire", 6)),
-                             RAD_WEIGHTS(w));
+            if (r32)
+                op_arn6 = RAD_OP(b, "ar_rmsnorm_had_quant_i8g_r32",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("n", n),
+                                            RAD_F64("eps", g.eps),
+                                            RAD_INT("group", RAD_FP8_BLOCK),
+                                            RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                            RAD_INT("wire", 6), RAD_INT("f32", f32)),
+                                 RAD_WEIGHTS(w));
+            else
+                op_arn6 = RAD_OP(b, hi8 ? "ar_rmsnorm_had_quant_i8g" : "ar_rmsnorm_quant_fp8",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, m_hi),
+                                            RAD_INT("n", n), RAD_F64("eps", g.eps),
+                                            RAD_INT("group", RAD_FP8_BLOCK),
+                                            RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                            RAD_INT("wire", 6)),
+                                 RAD_WEIGHTS(w));
             if (!op_arn6) return RAD_E_INVAL;
-            rad_op_reads (b, op_arn6, rd, res ? 2 : 1);
-            rad_op_writes(b, op_arn6, wr_ar, 4);
+            rad_op_reads (b, op_arn6, rd, n_rd);
+            rad_op_writes(b, op_arn6, wr_ar, r32 ? 5 : 4);
         }
     }
     return RAD_OK;
 }
 
-/* step() below with the plain op, whatever the wire. */
-inline void NormQuantFP8::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
-    if (rows <= 0) rows = T - r0;
-    RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n),
+/* The `_r32` forms take the f32 copy as a seventh operand; the others take six. */
+inline void NormQuantFP8::issue(RadCtx* c, rad_op o, int64_t r0, int64_t rows) const {
+    if (r32) {
+        RAD_ISSUE_N(c, o, rows, brow_slice(src, r0, rows, n),
+                    res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
+                    brow_slice(a.q8, r0, rows, qw), brow_slice(a.s8, r0, rows, sw),
+                    brow_slice(a.x, r0, rows, n), brow_slice(x32, r0, rows, n));
+        return;
+    }
+    RAD_ISSUE_N(c, o, rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(hi8 ? a.q8 : a.q, r0, rows, qw),
                 brow_slice(hi8 ? a.s8 : a.s, r0, rows, sw),
                 brow_slice(a.x, r0, rows, n));
+}
+
+/* step() below with the plain op, whatever the wire. */
+inline void NormQuantFP8::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
+    if (rows <= 0) rows = T - r0;
+    issue(c, op, r0, rows);
 }
 
 /* `r0`/`rows` select a row slice, defaulting to the whole step (`brow_slice` at offset 0 equals
@@ -501,11 +578,7 @@ inline void NormQuantFP8::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t r
  * different summation order would run. */
 inline void NormQuantFP8::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
-    RAD_ISSUE_N(c, pick(rows), rows, brow_slice(src, r0, rows, n),
-                res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
-                brow_slice(hi8 ? a.q8 : a.q, r0, rows, qw),
-                brow_slice(hi8 ? a.s8 : a.s, r0, rows, sw),
-                brow_slice(a.x, r0, rows, n));
+    issue(c, pick(rows), r0, rows);
 }
 
 /* Gate activation then quantise, over a [gate|up] input. `act` names the gate: "silu" for
@@ -543,6 +616,16 @@ struct GateQuantFP8 {
     /* Set before declare: the product in bf16 alone, as for bf16 linears, for a consumer that
      * quantises its input itself (an int8 linear's op_q). */
     bool silu_only = false;
+    /* Set before declare: with rotated int8 codes (hi8), take them of the f32 product
+     * (gated_had_quant_i8g_f32) where a loaded library declares that op, else of its bf16 rounding
+     * as always; the bf16 plane is the rounding either way. For a block whose norm keeps the
+     * residual stream's f32 copy (NormQuantFP8::x32), so its down projection, too, reads codes no
+     * bf16 rounding has moved. */
+    bool f32_codes = false;
+    /* Set before declare: `gate_up` is f32 (its GEMM's LinearFP8::out_f32), read by
+     * gated_had_quant_i8g_f32in: the product of the unrounded halves, its rotated int8 codes taken of
+     * the f32 product as `f32_codes` does, the bf16 plane its rounding. Rotated int8 codes only. */
+    bool in_f32 = false;
 
     int  declare(RadBuilder* b, const Geom& g, rad_buf gate_up, const ActFP8& act, int64_t n,
                  const char* act_name = "silu", int64_t max_rows = 0, bool bf16_out = true,
@@ -566,6 +649,8 @@ inline int GateQuantFP8::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, 
     clipped = limit > 0;
     clamped_fused = false;
     if (!std::isfinite(limit) || limit < 0) return RAD_E_INVAL;
+    /* An f32 gate_up feeds only the rotated int8 quantiser's f32 form. */
+    if (in_f32 && (clipped || bf16 || rot || !(act.q8_fed && act.q8_rot))) return RAD_E_INVAL;
     if (clipped) {
         /* No rotated int8 form: its quantiser would be quant_act_i8g, unrotated; and no clamp
          * with `silu_only`. */
@@ -626,16 +711,21 @@ inline int GateQuantFP8::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, 
     /* Rotated codes feed a four-bit expert, which reads E4M3 only. */
     if (rot && a.q8_fed) return RAD_E_INVAL;
     /* Rotated int8 codes (ActFP8::q8_rot) feed a down projection stored at i8a8h:
-     * gated_had_quant_i8g, which the model checked is declared before feeding. */
+     * gated_had_quant_i8g, which the model checked is declared before feeding, or with `f32_codes`
+     * its form over the f32 product where a loaded library declares it (the same operands). */
     const bool hi8 = a.q8_fed && a.q8_rot;
     qw = hi8 ? (g.act_two == 1 ? 2 * n : g.act_two == 2 ? n + n / 2 : n) : n;
     sw = hi8 ? (g.act_two == 1 ? 2 : 1) * (n / g.act_group) : n / RAD_FP8_BLOCK;
     const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
-    const char* gq = hi8 ? "gated_had_quant_i8g" : rot ? "gated_had_quant_fp8" : "gated_quant_fp8";
+    const char* gq = !hi8 ? (rot ? "gated_had_quant_fp8" : "gated_quant_fp8")
+                     : in_f32 ? "gated_had_quant_i8g_f32in"
+                     : (f32_codes && rad_op_declared(b, "gated_had_quant_i8g_f32"))
+                         ? "gated_had_quant_i8g_f32" : "gated_had_quant_i8g";
     if (!rot || rad_op_declared(b, "gated_had_quant_fp8"))
         op = RAD_OP(b, gq,
                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                               RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", g.dtype),
+                               RAD_INT("group", RAD_FP8_BLOCK),
+                               RAD_STR("dtype", in_f32 ? "f32" : g.dtype),   /* the gate_up input's */
                                RAD_STR("act", act_name)),
                     RAD_NOWEIGHTS);
     /* The rotated op's chain, which writes the bf16 plane whether or not a consumer asked. */
@@ -789,6 +879,11 @@ struct LinearFP8 {
      * writes E4M3. Read from the weight's encoding. */
     bool       i8 = false;
     rad_op     op_q = 0;
+    /* Set before declare: `y` (and a slabbed weight's planes) is f32, written by gemm_nt_q_f32 --
+     * the f32 value the bf16 rows round, so a consumer that reads f32 (GateQuantFP8::in_f32) sees
+     * no rounding of the GEMM's output. An int8 or IQR weight only (the i8 branch); the caller
+     * checks the loaded library declares the op. */
+    bool       out_f32 = false;
     /* Row slabs (SlabLayout): the slabs' linears, each over its rows of the weight at its own width, their outputs'
      * planes, the gather back to the weight's row order and its stored index. Empty: one weight, as everywhere. */
     std::vector<LinearFP8> slabs;
@@ -856,6 +951,8 @@ struct LinearFP8 {
     /* probe() found an int8 weight; lets a model learn its trunk's format from one linear before
      * declaring activation buffers (ActFP8::declare_qs's `i8`). */
     bool       probed_i8 = false;
+    /* probe() found a form gemm_nt_q_f32 serves (int8 or IQR, not w4a8i8_asym / w5a8i8): out_f32 may be set. */
+    bool       probed_f32 = false;
     /* Whether this linear's block-fp8 GEMM takes the short-prompt split rule
      * (`gemm_nt_q_short`, narrow_ksplit's `short_unsplit`): at N <= 512, K <= 5120 and 41..64 rows
      * the split's per-slice floors dominate, so the row runs unsplit. Opt-in, so every other
@@ -995,12 +1092,13 @@ enum class W8hForm { None, I8, Signed, Zero, Table, Grid, Trellis };
  * "trellis.mad", which the GEMM reads instead of the table. */
 inline int linear_w8h_mad(const RadEncoding& e) { return rad_enc_plane(&e, "trellis.mad") ? 1 : 0; }
 /* A trellis under one f32 scale a row times one f32 a 128-K block for all rows (libquant's
- * tcq_colf): "scale" [1 x whole] and "scale.col" [whole x 128], one view. */
+ * tcq_colf): "scale" [1 x whole] and "scale.col" [whole x 128], one view. The rows' scales may be
+ * halves (`scale=f16`, two bytes a row: libr4d reads them as stored, r4d_iqr.h's Form::rs16). */
 inline bool linear_w8h_rowf(const RadEncoding& e) {
     const RadEncPlane* sc = rad_enc_plane(&e, "scale");
     const RadEncPlane* cf = rad_enc_plane(&e, "scale.col");
     return rad_enc_is(&e, "trellis") && sc && cf && sc->kind == RAD_PLANE_TILED &&
-           sc->dtype == RAD_F32 && sc->block[0] == 1 && sc->block[1] == 0 &&
+           (sc->dtype == RAD_F32 || sc->dtype == RAD_F16) && sc->block[0] == 1 && sc->block[1] == 0 &&
            cf->kind == RAD_PLANE_TILED && cf->dtype == RAD_F32 && cf->block[0] == 0 &&
            cf->block[1] == RAD_FP8_BLOCK && !rad_enc_plane(&e, "scale.1");
 }
@@ -1278,7 +1376,8 @@ inline int LinearFP8::declare_slabs(RadBuilder* b, Names& nm, const Geom& g, con
             L.omap_y = y;
             off += n_local;
         }
-        slab_y[s] = decl_b(b, nm.f("%s.s%d.y", base, s), RAD_BF16, { hi, n_local });
+        slab_y[s] = decl_b(b, nm.f("%s.s%d.y", base, s), out_f32 ? RAD_F32 : RAD_BF16, { hi, n_local });
+        L.out_f32 = out_f32;                /* each slab's GEMM writes its plane (and `y` in place) at f32 too */
         if (!slab_y[s]) {
             fprintf(stderr, "radiance: '%s' slab %d: its [%lld, %lld] plane was refused\n", base, s, (long long)hi, (long long)n_local);
             return RAD_E_INVAL;
@@ -1309,7 +1408,8 @@ inline int LinearFP8::declare_slabs(RadBuilder* b, Names& nm, const Geom& g, con
     if (slab_fused)
         fprintf(stderr, "radiance: '%s': its slabs write the output in place at decode (no gather there)\n", base);
     op_gather = rw(b, RAD_OP(b, "gather_cols3",
-                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("n", N), RAD_STR("dtype", "bf16")),
+                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("n", N),
+                                        RAD_STR("dtype", out_f32 ? "f32" : "bf16")),
                              RAD_WEIGHTS(slab_gidx)),
                    { slab_y[0], slab_y[1], slab_y[2] }, { y });
     if (!op_gather) fprintf(stderr, "radiance: '%s': its gather_cols3 op was refused\n", base);
@@ -1335,6 +1435,8 @@ inline int LinearFP8::probe(RadBuilder* b, Names& nm, const Geom& g, const char*
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                        enc.plane[0].dtype == RAD_BF16;
     probed_i8 = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
+    /* The forms gemm_nt_q_f32 serves (out_f32): int8 and IQR, not the asymmetric 4/5-bit ones. */
+    probed_f32 = known && (linear_is_w8(enc) || linear_is_w8h(enc)) && !linear_is_wnh(enc);
     /* A rotated weight rotates and quantises the bf16 plane itself; a 4-bit one casts or
      * quantises it. */
     const bool rotated = known && (linear_is_paro_mxfp4(enc) || linear_is_paro_w5(enc) ||
@@ -1473,6 +1575,11 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
      * hard choice; 20 MB to keep exact). Row parts and uneven slices apply without block
      * constraints. */
     bf16 = g.w_bf16 || plain;
+    if (out_f32 && bf16) {
+        fprintf(stderr, "radiance: '%s' is bf16; an f32 output (gemm_nt_q_f32) is served for int8 and IQR "
+                        "weights only\n", wn);
+        return RAD_E_UNSUPPORTED;
+    }
     if (bf16) {
         if (stored) {
             fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
@@ -1520,6 +1627,11 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
     const bool asym = known && linear_is_wnh(enc);
     const bool rot8 = known && (linear_is_w8h(enc) || asym);
     i8 = known && (linear_is_w8(enc) || rot8);
+    if (out_f32 && !i8) {
+        fprintf(stderr, "radiance: '%s': an f32 output (gemm_nt_q_f32) is served for int8 and IQR "
+                        "weights only\n", wn);
+        return RAD_E_UNSUPPORTED;
+    }
     if (i8) {
         /* the weight's scale columns: 128, or 32 for an int8 weight served at act_group 32 */
         const RadEncPlane* scp = rad_enc_plane(&enc, "scale");
@@ -1578,8 +1690,9 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
         const bool two = linear_w8h_scale2(enc) || linear_w8h_rowf(enc);
         ws = asym ? decl_view(b, sn, wn, "scale,zero", RAD_F16, { N, K }, access, shard, grp,
                               rp.w, rp.n)
-             : linear_w8h_rowf(enc) ? decl_view(b, sn, wn, "scale,scale.col", RAD_F32, { N, K },
-                                                access, shard, grp, rp.w, rp.n)
+             : linear_w8h_rowf(enc) ? decl_view(b, sn, wn, "scale,scale.col",
+                                                rad_enc_plane(&enc, "scale")->dtype,   /* f32 or halves */
+                                                { N, K }, access, shard, grp, rp.w, rp.n)
              : two ? decl_view(b, sn, wn, "scale,scale.1", RAD_F8E4M3, { N, K }, access, shard,
                                grp, rp.w, rp.n)
                    : decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / wg }, access,
@@ -1635,15 +1748,17 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
                                : rot8 ? (g.act_two == 2 ? (ag32 ? "i8a8h32r4" : "i8a8hr4")
                                          : g.act_two ? (ag32 ? "i8a8h32x2" : "i8a8hx2")
                                          : ag32 ? "i8a8h32" : "i8a8h") : "i8a8";
+        /* out_f32: the same GEMM at gemm_nt_q_f32, `y` (and the in-place map's) f32 */
+        const char* gop = out_f32 ? "gemm_nt_q_f32" : "gemm_nt_q";
         if (omap_w && omap_y) {   /* a slab's in-place GEMM, decode's: its rows into the linear's `y` */
             const int64_t mh = hi < 64 ? hi : 64;
-            op_map = trb ? rw(b, RAD_OP(b, "gemm_nt_q",
+            op_map = trb ? rw(b, RAD_OP(b, gop,
                                   RAD_PARAMS(RAD_RANGE("M", 1, mh), RAD_INT("N", N), RAD_INT("K", K),
                                              RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", qdt),
                                              RAD_INT("w_rb", tpl->block[1]), RAD_INT("slab_off", omap_off)),
                                   RAD_WEIGHTS(w, ws, omap_w)),
                               { a.q8, a.s8 }, { omap_y })
-                         : rw(b, RAD_OP(b, "gemm_nt_q",
+                         : rw(b, RAD_OP(b, gop,
                                   RAD_PARAMS(RAD_RANGE("M", 1, mh), RAD_INT("N", N), RAD_INT("K", K),
                                              RAD_INT("group", wg), RAD_STR("dtype", qdt),
                                              RAD_INT("slab_off", omap_off)),
@@ -1652,13 +1767,13 @@ inline int LinearFP8::declare(RadBuilder* b, Names& nm, const Geom& g, const cha
         }
         /* A trellis on an int8 grid of several rows a scale (libquant's tcq_rb) says how many
          * (`w_rb`), which a GEMM's fold may read as one scale a block of rows. */
-        op = trb ? rw(b, RAD_OP(b, "gemm_nt_q",
+        op = trb ? rw(b, RAD_OP(b, gop,
                           RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
                                      RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", qdt),
                                      RAD_INT("w_rb", tpl->block[1])),
                           RAD_WEIGHTS(w, ws)),
                       { a.q8, a.s8 }, { y })
-                 : rw(b, RAD_OP(b, "gemm_nt_q",
+                 : rw(b, RAD_OP(b, gop,
                           RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
                                      RAD_INT("group", wg), RAD_STR("dtype", qdt)),
                           RAD_WEIGHTS(w, ws)),

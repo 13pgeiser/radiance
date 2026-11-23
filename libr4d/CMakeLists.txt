@@ -165,6 +165,15 @@ set(R4D_UNITS
   "r4d_gemm_iqr_f4|"
   "r4d_gemm_iqr_f5|"
   "r4d_gemm_iqr_f6|"
+  # The same families with an f32 output (gemm_nt_q_f32's IQR rows), a unit each so their device
+  # links run beside the bf16 units' instead of doubling them.
+  "r4d_gemm_iqr_o32|"
+  "r4d_gemm_iqr_o32_f1|"
+  "r4d_gemm_iqr_o32_f2|"
+  "r4d_gemm_iqr_o32_f3|"
+  "r4d_gemm_iqr_o32_f4|"
+  "r4d_gemm_iqr_o32_f5|"
+  "r4d_gemm_iqr_o32_f6|"
   "r4d_iqr_embed|"
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"

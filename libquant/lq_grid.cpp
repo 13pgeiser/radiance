@@ -477,6 +477,13 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
                      rad_param_getf(o, n_o, "tcq_gain", 1.0);
         if (rad_param_geti(o, n_o, "tcq_peak", 0))
             for (float v2 : g->tcq_lut) g->tcq_peak = std::max(g->tcq_peak, std::fabs(v2));
+        g->tcq_fit = (float)rad_param_getf(o, n_o, "tcq_fit", 0.0);
+        if (g->tcq_fit < 0.0f) {
+            if (why) *why = "tcq_fit=F weighs the code's error in a row's scale estimate: F >= 0 (0: off)";
+            return RAD_E_INVAL;
+        }
+        if (g->tcq_fit > 0.0f)
+            for (float v2 : g->tcq_lut) g->tcq_top = std::max(g->tcq_top, std::fabs(v2));
         g->tcq_rb = rad_param_geti(o, n_o, "tcq_rb", 0);
         g->tcq_colf = rad_param_geti(o, n_o, "tcq_colf", 0) != 0;
         if (g->tcq_rb < 0 || (g->tcq_rb && g->tcq_rows % g->tcq_rb)) {
@@ -796,6 +803,40 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
             for (int64_t r = r0; r < r1; ++r)
                 for (int64_t c = c0; c < c1; ++c) amax = std::max(amax, (double)std::fabs(w[r * cols + c]));
             s0 = std::max(s0, amax / g.tcq_peak);
+        }
+        if (g.tcq_fit > 0.0f && g.tcq_top > 0.0f && n > 0 && ss > 0.0) {
+            /* tcq_fit: the scale of least estimated error between the rms rule's and the one that reaches the
+             * block's largest value. The estimate at scale s: the code's own error, which grows as s^2 from
+             * d * (the block's energy) at the rms rule's scale (d = F * 1.1 * 4^-bits, the rows' mean rate), plus
+             * what stays past the table's reach, sum (|w| - s * top)^2. A block inside the reach keeps the rms
+             * rule's scale: every wider scale estimates higher. */
+            double amax = 0.0;
+            for (int64_t r = r0; r < r1; ++r)
+                for (int64_t c = c0; c < c1; ++c) amax = std::max(amax, (double)std::fabs(w[r * cols + c]));
+            const double s_top = amax / g.tcq_top;
+            if (s_top > s0) {
+                double bits = 0.0;
+                for (int64_t r = r0; r < r1; ++r) bits += (double)g.tcq_kr(r);
+                bits /= (double)(r1 - r0);
+                const double d = (double)g.tcq_fit * 1.1 * std::pow(4.0, -bits);
+                auto est = [&](double s) {
+                    const double top = s * g.tcq_top, q = s / s0;
+                    double over = 0.0;
+                    for (int64_t r = r0; r < r1; ++r)
+                        for (int64_t c = c0; c < c1; ++c) {
+                            const double a = std::fabs((double)w[r * cols + c]) - top;
+                            if (a > 0.0) over += a * a;
+                        }
+                    return d * q * q * ss + over;
+                };
+                const int kSteps = 32;
+                double best = est(s0), sb = s0;
+                for (int i = 1; i <= kSteps; ++i) {
+                    const double s = s0 * std::pow(s_top / s0, (double)i / kSteps), e = est(s);
+                    if (e < best) best = e, sb = s;
+                }
+                s0 = sb;
+            }
         }
         if (g.lv2) {
             /* The first level's ideal scale, which the second level's pass rounds. */

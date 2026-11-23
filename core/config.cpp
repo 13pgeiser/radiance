@@ -87,7 +87,7 @@ static const Flag g_flags[] = {
     { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"
                                         "keys, no reconvert (docs/YARN.md); none: off" },
 
-    { "--gpu-headroom-mib",   "N",      "VRAM left unclaimed on every card (default 96)" },
+    { "--gpu-headroom-mib",   "N",      "VRAM left unclaimed on every card (default 192)" },
     { "--kv-cache-dtype",     "T",      "bf16 | fp8 | fp8_v4 | k6_v4 -- fp8 halves what a token of\n"
                                         "context costs; fp8_v4 keeps V in 4 bits (0.78 of fp8), k6_v4\n"
                                         "also K in 6 (0.69); both Qwen3.8-27B and -Flash-Next" },

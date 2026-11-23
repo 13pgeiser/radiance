@@ -375,6 +375,23 @@ a plain int8 trunk is refused.
   take `had_quant_act_i8g` from the bf16 plane, and so does every linear where the ops are not
   declared (libref and libavx). The MLP's gated fold is an fp8a8 tile over E4M3 codes, so an int8
   gate_up runs the pair.
+- **The residual stream is also kept in f32** where libr4d also declares the norms' `_r32` forms
+  (`rmsnorm_had_quant_i8g_r32`, at two ranks `ar_rmsnorm_had_quant_i8g_r32`): one more
+  `[max_tok, n_embd]` f32 buffer, `x32`, into which every trunk norm adds its block's delta
+  unrounded (at two ranks the exact wire's pair sum before its bf16 rounding), normalising the
+  f32 value and taking the codes of the f32 norm output. `x` still receives the stream's bf16
+  rounding for its other readers (a drafter tap, the last layer's add, the final norm), and the
+  norm after a tap seeds `x32` again from it; the MTP head keeps its own bf16 stream. Where libr4d
+  also declares `gated_had_quant_i8g_f32`, the trunk's feed-forwards take the down projection's
+  codes of the f32 product too, not of its bf16 rounding (the MTP head's keep the rounding's). On by
+  default; `quantization_config.f32_residual=0` in the container (or `RADIANCE_F32_RESIDUAL=0`,
+  which overrides it) keeps the stream bf16, as does a library without the forms, with one note.
+  Beside the f32 stream, where libr4d declares `gemm_nt_q_f32` and `gated_had_quant_i8g_f32in`,
+  the gate_up GEMM writes its product in f32 too (`gate_up32`) and the gated quantiser reads it
+  unrounded. It pays where the trunk is close to the reference (Qwen3.8-27B at 5.5 bpw) and
+  costs about 3% of a long prompt's prefill, so `quantization_config.gate_up_f32=0` (or
+  `RADIANCE_GATE_UP_F32=0`, which overrides it) keeps the product bf16.
+  The pipelined prefill stays off, as it does for any trunk fed rotated codes.
 - **Narrower codes on the same grid.** A trunk linear stored as uN with a zero point, uN indexing
   an int8 scalar codebook or a vector codebook of int8 codewords, or a bitshift trellis's codes,
   each under a scale per (row, 128) and fwht128, or a computed trellis (libquant's `tcq_code=mad`,
