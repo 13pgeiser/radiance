@@ -340,11 +340,13 @@ static const Flag g_flags[] = {
     "                                    The value goes to the model's chat template verbatim, so the legal\n"
     "                                    set is the template's: Qwen3.8 takes xhigh|medium|low and defaults\n"
     "                                    to xhigh, which on a short task can spend the whole token budget\n"
-    "                                    inside <think> and answer nothing. \"none\" turns thinking off" },
+    "                                    inside <think> and answer nothing. \"none\" turns thinking off, or is\n"
+    "                                    passed as the level where the template has one by that name" },
     { "--reasoning-effort-map", "MAP",  "FROM=TO[,FROM=TO...]: a `reasoning_effort` a request sends, replaced before\n"
     "                                    the chat template sees it -- high=xhigh lets a client that always sends\n"
     "                                    OpenAI's top level reach Qwen3.8's. TO is checked against the template at\n"
-    "                                    startup; none and minimal turn thinking off. Repeatable" },
+    "                                    startup; none and minimal turn thinking off, or are passed where the\n"
+    "                                    template has levels by those names. Repeatable" },
     { "--thinking-token-budget", "N",   "default `thinking_token_budget` for chat requests that do not set one: at\n"
     "                                    N reasoning tokens the reasoning block is closed and the answer follows,\n"
     "                                    so a client's max_tokens is not spent on reasoning alone. Unset is no\n"
@@ -1600,8 +1602,9 @@ int config_parse(int argc, char** argv, Config* c) {
         }
     }
 
-    /* --reasoning-effort is a template variable ("none" also sets enable_thinking false), so
-     * either key in --chat-template-kwargs as well would give two defaults for one setting. */
+    /* --reasoning-effort is a template variable ("none" sets enable_thinking false instead,
+     * unless the template takes the word), so either key in --chat-template-kwargs as well
+     * would give two defaults for one setting. */
     if (!c->reasoning_effort.empty() &&
         (c->chat_template_kwargs.count("reasoning_effort") ||
          c->chat_template_kwargs.count("enable_thinking"))) {

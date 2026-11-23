@@ -1133,6 +1133,182 @@ TEST(a_template_that_takes_any_effort_publishes_no_set) {
     CHECK(has(e.message, "does not take custom"));
 }
 
+/* ------------------------------------------------------------------ "none" as a level
+ *
+ * OpenAI's "none" and "minimal" are enable_thinking = false for a template that reads the switch.
+ * Inkling 2's does not: its ladder runs none/minimal/low/medium/high/xhigh/max and a render
+ * naming no effort is written at "high". Turned into the switch, a request's "none" rendered
+ * that default. The probe tells the two kinds apart by rendering, and no model is named. */
+
+/* A template shaped like Inkling 2's: the whole ladder, a default level, no enable_thinking. */
+static void ladder_template(FakeChatTemplate* t) {
+    t->efforts = { "\"none\"", "\"minimal\"", "\"low\"", "\"medium\"", "\"high\"",
+                   "\"xhigh\"", "\"max\"" };
+    t->default_effort = "\"high\"";
+    t->reads_enable_thinking = false;
+}
+
+TEST(none_reaches_a_template_that_has_it_as_a_level) {
+    Fixture f;
+    ladder_template(&f.tmpl);
+    const std::vector<std::string> set = f.srv->probe_reasoning_efforts();
+    CHECK_EQ(set.size(), 5u);   /* the published levels are still low..max */
+    CHECK_EQ(f.srv->template_default_effort(), std::string("high"));
+    const std::vector<std::string>& off = f.srv->template_off_efforts();
+    REQUIRE_EQ(off.size(), 2u);
+    CHECK_EQ(off[0], std::string("none"));
+    CHECK_EQ(off[1], std::string("minimal"));
+
+    OaiLimits lim = f.limits();
+    lim.reasoning_efforts = set;
+    lim.template_off_efforts = off;
+    /* Every spelling of the effort; enable_thinking stays as it was, since "minimal" may still
+     * reason and the reply is parsed by that field. */
+    for (const char* extra : { R"("reasoning_effort":"none")", R"("reasoning":{"effort":"none"})" }) {
+        const OaiRequest r = chat_with(f, lim, extra);
+        CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
+        CHECK(f.tmpl.last_opt.enable_thinking);
+        REQUIRE(!r.prompts.empty());
+        CHECK(has(r.prompts[0].text, "[reasoning_effort=\"none\"]"));
+        CHECK(!has(r.prompts[0].text, "high"));
+    }
+    chat_with(f, lim, R"("reasoning_effort":"minimal")");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"minimal\""));
+    CHECK(f.tmpl.last_opt.enable_thinking);
+    /* A request naming none still gets the template's own default. */
+    chat_with(f, lim, "");
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+
+    /* An explicit chat_template_kwargs entry wins over the top-level word. */
+    chat_with(f, lim, R"("reasoning_effort":"none","chat_template_kwargs":{"reasoning_effort":"low"})");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"low\""));
+    /* And the kwargs spelling of "none" is the template's, as it always was. */
+    chat_with(f, lim, R"("chat_template_kwargs":{"reasoning_effort":"none"})");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
+
+    /* The map can name the word, in either spelling of the request. */
+    lim.reasoning_effort_map = { { "low", "none" }, { "none", "medium" } };
+    for (const char* extra : { R"("reasoning_effort":"low")",
+                               R"("chat_template_kwargs":{"reasoning_effort":"low"})" }) {
+        chat_with(f, lim, extra);
+        CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
+        CHECK(f.tmpl.last_opt.enable_thinking);
+    }
+    chat_with(f, lim, R"("reasoning_effort":"none")");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"medium\""));
+    lim.reasoning_effort_map.clear();
+
+    /* The 400 for a word outside the set no longer says the two words turn thinking off. */
+    OaiRequest r;
+    ApiError e;
+    CHECK(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}],
+                                 "reasoning_effort":"ultra"})", f.odeps(), lim, &r, &e) < 0);
+    CHECK_EQ(e.code, std::string("unsupported_value"));
+    CHECK(has(e.message, "levels of its own"));
+    CHECK(!has(e.message, "turn thinking off"));
+
+    /* A render refused for another reason is not blamed on a passed "none". */
+    f.tmpl.refuse_kwarg = "custom";
+    CHECK(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}],
+                                 "reasoning_effort":"none","chat_template_kwargs":{"custom":1}})",
+                             f.odeps(), lim, &r, &e) < 0);
+    CHECK_EQ(e.param, std::string("messages"));
+    CHECK(has(e.message, "does not take custom"));
+    f.tmpl.refuse_kwarg.clear();
+
+    /* /server_info lists the same words either way: a client may send all seven. */
+    const json j = json::parse(f.srv->router().call("GET", "/server_info").body);
+    CHECK_EQ(j["capabilities"]["reasoning_efforts"].size(), 7u);
+}
+
+/* The deployment's default, --reasoning-effort none: the level on a ladder template, the switch
+ * on the other kind, and in both dropped by a request that says anything about thinking. */
+TEST(a_default_of_none_is_the_templates_level_or_the_switch) {
+    {
+        Fixture f;
+        ladder_template(&f.tmpl);
+        f.srv->probe_reasoning_efforts();
+        OaiLimits lim = f.limits();
+        lim.template_off_efforts = f.srv->template_off_efforts();
+        lim.default_reasoning_effort = "none";
+        chat_with(f, lim, "");
+        CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
+        CHECK(f.tmpl.last_opt.enable_thinking);
+        chat_with(f, lim, R"("reasoning_effort":"low")");
+        CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"low\""));
+        chat_with(f, lim, R"("chat_template_kwargs":{"reasoning_effort":"max"})");
+        CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"max\""));
+        /* A caller asking for thinking is not answered with the deployment's none. */
+        chat_with(f, lim, R"("enable_thinking":true)");
+        CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    }
+    {
+        Fixture f;
+        f.tmpl.efforts = { "\"xhigh\"", "\"medium\"", "\"low\"" };
+        f.srv->probe_reasoning_efforts();
+        CHECK(f.srv->template_off_efforts().empty());
+        OaiLimits lim = f.limits();
+        lim.default_reasoning_effort = "none";
+        chat_with(f, lim, "");
+        CHECK(!f.tmpl.last_opt.enable_thinking);
+        CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+        chat_with(f, lim, R"("enable_thinking":true)");
+        CHECK(f.tmpl.last_opt.enable_thinking);
+    }
+}
+
+/* A template that reads enable_thinking renders "none" and "minimal" exactly as before, whatever
+ * its effort set: its own (Qwen3.8's), any word, or even a ladder that has the two words. And a
+ * word that the template takes but renders as no word is not shown to be a level. */
+TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
+    Fixture f;
+    f.tmpl.efforts = { "\"xhigh\"", "\"medium\"", "\"low\"" };
+    f.tmpl.default_effort = "\"xhigh\"";
+    f.srv->probe_reasoning_efforts();
+    CHECK(f.srv->template_off_efforts().empty());
+    OaiLimits lim = f.limits();
+    lim.template_off_efforts = f.srv->template_off_efforts();
+    for (const char* w : { "none", "minimal" }) {
+        const OaiRequest r = chat_with(f, lim, std::string(R"("reasoning_effort":")") + w + "\"");
+        CHECK(!f.tmpl.last_opt.enable_thinking);
+        CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+        REQUIRE(!r.prompts.empty());
+        CHECK_EQ(r.prompts[0].text,
+                 std::string("[nothink][reasoning_effort=\"xhigh\"]<user>hi<assistant>"));
+    }
+    const json j = json::parse(f.srv->router().call("GET", "/server_info").body);
+    CHECK_EQ(j["capabilities"]["reasoning_efforts"].size(), 5u);
+
+    /* Any word, switch read: the default fake. */
+    Fixture any;
+    any.srv->probe_reasoning_efforts();
+    CHECK(any.srv->template_off_efforts().empty());
+
+    /* The whole ladder and the switch too: the switch is what the server has always sent. */
+    Fixture both;
+    ladder_template(&both.tmpl);
+    both.tmpl.reads_enable_thinking = true;
+    both.srv->probe_reasoning_efforts();
+    CHECK(both.srv->template_off_efforts().empty());
+
+    /* No switch, and only "none" on the ladder: "minimal" is refused, so it is not passed. */
+    Fixture one;
+    one.tmpl.efforts = { "\"none\"", "\"low\"", "\"high\"" };
+    one.tmpl.reads_enable_thinking = false;
+    one.srv->probe_reasoning_efforts();
+    REQUIRE_EQ(one.srv->template_off_efforts().size(), 1u);
+    CHECK_EQ(one.srv->template_off_efforts()[0], std::string("none"));
+    CHECK(has(off_efforts_note(one.srv->template_off_efforts()), "does not read"));
+
+    /* No switch, and "none" is the level a silent request already gets: nothing to pass. */
+    Fixture dflt;
+    dflt.tmpl.efforts = { "\"none\"", "\"low\"" };
+    dflt.tmpl.default_effort = "\"none\"";
+    dflt.tmpl.reads_enable_thinking = false;
+    dflt.srv->probe_reasoning_efforts();
+    CHECK(dflt.srv->template_off_efforts().empty());
+}
+
 /* --reasoning-effort-map: the deployment's word replaces the request's before the template sees
  * it, in either spelling; a word mapped to "none" turns thinking off; a target the template
  * refuses is found at startup. */

@@ -4518,17 +4518,22 @@ int Engine::run_server() {
         if (!efforts.empty()) {
             std::string list;
             for (const std::string& e : efforts) list += (list.empty() ? "" : ", ") + e;
-            RAD_INFO("chat: the template takes reasoning_effort %s, and none or minimal turn "
-                     "thinking off%s%s", list.c_str(), mapped.empty() ? "" : "; mapped: ",
-                     mapped.c_str());
+            RAD_INFO("chat: the template takes reasoning_effort %s; %s%s%s", list.c_str(),
+                     server::off_efforts_note(srv.template_off_efforts()).c_str(),
+                     mapped.empty() ? "" : "; mapped: ", mapped.c_str());
             /* What a request naming no effort gets, which a client cannot see: a template may
              * render a level into a system prompt (Qwen3.8's renders xhigh). */
             const std::string& dflt = srv.template_default_effort();
             if (cfg_.reasoning_effort.empty() && !dflt.empty())
                 RAD_INFO("chat: a request naming no reasoning_effort renders as '%s', the "
                          "template's own default (--reasoning-effort sets another)", dflt.c_str());
-        } else if (!mapped.empty()) {
-            RAD_INFO("chat: reasoning_effort mapped: %s", mapped.c_str());
+        } else {
+            /* A template that takes any word publishes no set, but an operator still needs to
+             * know when "none" is a level and not the thinking switch. */
+            if (!srv.template_off_efforts().empty())
+                RAD_INFO("chat: the template takes any reasoning_effort; %s",
+                         server::off_efforts_note(srv.template_off_efforts()).c_str());
+            if (!mapped.empty()) RAD_INFO("chat: reasoning_effort mapped: %s", mapped.c_str());
         }
         if (const std::string why = srv.check_reasoning_effort_map(); !why.empty()) {
             RAD_ERR("--reasoning-effort-map %s", why.c_str());

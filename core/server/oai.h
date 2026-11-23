@@ -206,6 +206,15 @@ struct OaiLimits {
      * template's traceback (template_refusal). */
     std::vector<std::string> reasoning_efforts;
 
+    /* Which of "none" and "minimal" the template takes as `reasoning_effort` levels of its own
+     * (probe_off_efforts). The server reads the two words as enable_thinking = false, which is how
+     * most templates turn thinking off; a template that never reads enable_thinking and has the
+     * words on its own ladder (Inkling 2's maps none to 0 and minimal to 0.1) would otherwise
+     * render its default level for a caller who asked for none. A word listed here goes to the
+     * template as the effort and leaves enable_thinking alone. Empty for every template that
+     * reads enable_thinking, which renders as it always has. */
+    std::vector<std::string> template_off_efforts;
+
     /* --reasoning-effort-map: a request's effort word replaced by the deployment's before the
      * template sees it, e.g. OpenAI's "high" to a template's "xhigh". */
     std::map<std::string, std::string> reasoning_effort_map;
@@ -258,10 +267,31 @@ RequestThinking request_thinking(const json& b);
 void apply_template_defaults(const json& b, const OaiLimits& lim, ChatRenderOptions* opt);
 
 /* --reasoning-effort-map, applied to the effort chat_template_kwargs put in `opt`: a mapped word
- * replaces it, and one mapped to "none" or "minimal" turns thinking off instead. The chat endpoint
- * maps the top-level `reasoning_effort` itself; this handles the kwargs spelling for it and for
+ * replaces it, and one mapped to "none" or "minimal" turns thinking off instead, unless the
+ * template takes that word itself (OaiLimits::template_off_efforts). The chat endpoint maps the
+ * top-level `reasoning_effort` itself; this handles the kwargs spelling for it and for
  * /tokenize. */
 void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt);
+
+/* Which of "none" and "minimal" this template wants as `reasoning_effort` rather than as
+ * enable_thinking = false, found by rendering a one-message chat: a template whose render
+ * enable_thinking = false leaves untouched does not read it, and a word it then accepts with a
+ * different render is a level on its own ladder. Anything else (the switch changes the render,
+ * the word is refused, or it changes nothing) leaves the word to enable_thinking, so a template
+ * that reads the switch is never probed into another behaviour. No model is named: the template
+ * answers. */
+std::vector<std::string> probe_off_efforts(const IChatTemplate& chat);
+
+/* An off word ("none" or "minimal") onto a render: the template's own level when it takes the
+ * word, enable_thinking = false otherwise. A `reasoning_effort` already in the kwargs is kept
+ * unless `replace`. Shared with `radiance diagnose`, which renders the deployment's default
+ * without a server. */
+void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
+                      bool replace, ChatRenderOptions* opt);
+
+/* What "none" and "minimal" do on this deployment, as a clause for the startup log and for the
+ * 400 that lists the levels: they turn thinking off, or are the template's own levels. */
+std::string off_efforts_note(const std::vector<std::string>& template_off);
 
 /* The 400 for a template that refused a render. An effort outside OaiLimits::reasoning_efforts is
  * reported against `reasoning_effort` with the set in `supported`, as OpenAI reports an

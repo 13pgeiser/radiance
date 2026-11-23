@@ -255,11 +255,17 @@ public:
     /* The reasoning efforts the chat template takes, found by parsing a one-message chat with each
      * known word (low, medium, high, xhigh, max), with no deployment defaults. If the template
      * also takes a nonsense word it takes any word, and the result is empty. Used to refuse words
-     * outside the set and for /server_info; called once, before run(). */
+     * outside the set and for /server_info; called once, before run(). Also settles how "none"
+     * and "minimal" reach this template (probe_off_efforts). */
     std::vector<std::string> probe_reasoning_efforts();
     /* The effort the template applies to a request that names none, found by the probe above as
      * the one whose render is the same; "" when none matches or the probe found no set. */
     const std::string& template_default_effort() const { return template_default_effort_; }
+    /* Which of "none" and "minimal" the probe above found the template takes as levels of its
+     * own (OaiLimits::template_off_efforts); empty when they turn thinking off. */
+    const std::vector<std::string>& template_off_efforts() const {
+        return lim_.template_off_efforts;
+    }
     /* Renders each --reasoning-effort-map target as a request's effort. Empty when the template
      * takes all of them; otherwise the first refusal, naming the target. */
     std::string check_reasoning_effort_map() const;

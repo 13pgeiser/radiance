@@ -304,7 +304,12 @@ void Server::check_template_defaults(std::string* kwargs_why, std::string* effor
 
 std::vector<std::string> Server::probe_reasoning_efforts() {
     lim_.reasoning_efforts.clear();
+    lim_.template_off_efforts.clear();
     if (!deps_.chat) return {};
+    /* Before the levels, and whatever they turn out to be: a template that takes any word can
+     * still be one that reads "none" as a level and never reads enable_thinking. The renders
+     * below send neither word, so they do not depend on this. */
+    lim_.template_off_efforts = probe_off_efforts(*deps_.chat);
     OaiLimits l = lim_;
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();

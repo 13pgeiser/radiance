@@ -18,6 +18,7 @@
  */
 #include "rad_test.h"
 
+#include "server/oai.h"
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
@@ -756,6 +757,104 @@ TEST(a_refused_effort_comes_back_in_the_templates_own_words) {
     CHECK(!p.error.empty());
     CHECK(p.error.find("reasoning effort") != std::string::npos);
     CHECK(p.error.find("xhigh") != std::string::npos);
+}
+
+/* ------------------------------------------------------------- "none" as a level or a switch
+ *
+ * The server reads OpenAI's "none" and "minimal" as enable_thinking = false unless the template
+ * has the words on its own ladder and never reads the switch (server::probe_off_efforts). The
+ * probe is three renders, so it is run here on real Jinja: a ladder template shaped like
+ * Inkling 2's, and every template the tree ships, none of which may change behaviour.
+ */
+
+/* A ChatTemplate as the probe sees one. Only the prompt matters to these cases. */
+struct ProbedTemplate final : server::IChatTemplate {
+    const ChatTemplate* t;
+    explicit ProbedTemplate(const ChatTemplate* t_) : t(t_) {}
+    int apply(const json& messages, const json& tools, const server::ChatRenderOptions& opt,
+              server::ChatRender* out, std::string* why) const override {
+        ChatOptions o;
+        o.enable_thinking = opt.enable_thinking;
+        o.template_kwargs = opt.template_kwargs;
+        o.quiet = opt.quiet;
+        ChatPrompt p;
+        const int st = t->apply(messages, tools, o, &p);
+        if (st < 0) {
+            if (why) *why = p.error;
+            return st;
+        }
+        out->prompt = p.prompt;
+        return RAD_OK;
+    }
+    bool supports_tools() const override { return false; }
+    bool supports_reasoning() const override { return false; }
+};
+
+/* The effort ladder of a template that has no thinking switch: every level is a number in a
+ * system line, "none" is 0, an unknown word raises, and a render naming no effort is written at
+ * "high". RAD_TEST_LADDER_JINJA names a checkpoint's own template (Inkling 2's) to run instead. */
+static const char* kLadderJinja =
+    "{%- set ladder = {'none': 0.0, 'minimal': 0.1, 'low': 0.2, 'medium': 0.7, 'high': 0.9} -%}"
+    "{%- set e = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none"
+    " else 'high' -%}"
+    "{%- if e not in ladder -%}{{- raise_exception('Unknown reasoning_effort: ' ~ e) -}}"
+    "{%- endif -%}"
+    "{{- '<system>Thinking effort level: ' -}}"
+    "{%- if ladder[e] == 0.0 -%}0{%- else -%}{{ ladder[e] }}{%- endif -%}"
+    "{%- for m in messages -%}{{- '<' ~ m.role ~ '>' ~ m.content -}}{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '<model>' -}}{%- endif -%}";
+
+TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
+    const char* path = std::getenv("RAD_TEST_LADDER_JINJA");
+    const std::string src = path ? read_file(path) : std::string(kLadderJinja);
+    if (src.empty()) {
+        ::radtest::skip("no chat template at %s (named by RAD_TEST_LADDER_JINJA)", path);
+        return;
+    }
+    ChatTemplate t;
+    REQUIRE(t.load(src, "", "") >= 0);
+    const ProbedTemplate pt(&t);
+    const std::vector<std::string> off = server::probe_off_efforts(pt);
+    REQUIRE_EQ(off.size(), 2u);
+    CHECK_EQ(off[0], std::string("none"));
+    CHECK_EQ(off[1], std::string("minimal"));
+
+    /* What the server then sends: the word as the effort, the switch untouched. */
+    auto render = [&](const char* word) {
+        server::ChatRenderOptions opt;
+        if (word) server::apply_off_effort(off, word, /*replace=*/false, &opt);
+        CHECK(opt.enable_thinking);
+        server::ChatRender r;
+        std::string why;
+        CHECK_OK(pt.apply(json::array({ { { "role", "user" }, { "content", "Hello" } } }),
+                          json::array(), opt, &r, &why));
+        return r.prompt;
+    };
+    CHECK(render(nullptr).find("Thinking effort level: 0.9") != std::string::npos);
+    CHECK(render("none").find("Thinking effort level: 0<") != std::string::npos);
+    CHECK(render("minimal").find("Thinking effort level: 0.1") != std::string::npos);
+}
+
+TEST(no_shipped_template_takes_none_as_a_level) {
+    for (const char* rel : { "qwen3.8/chat_template.jinja", "qwen3.6/chat_template.jinja",
+                             "glm53/chat_template.jinja", "gemma4/chat_template.jinja",
+                             "hyv3/chat_template.jinja", "ling3/chat_template.jinja",
+                             "minicpm5/chat_template.jinja", "nemotron35/template.jinja" }) {
+        const std::string src = read_file(std::string(RAD_CHAT_FIXTURES) + "/" + rel);
+        if (src.empty()) {
+            ::radtest::artifact_missing(__FILE__, __LINE__, std::string("the chat template ") + rel);
+            continue;
+        }
+        ChatTemplate t;
+        if (t.load(src, "", "") < 0) {
+            ::radtest::fail(__FILE__, __LINE__, std::string(rel) + " does not load");
+            continue;
+        }
+        const std::vector<std::string> off = server::probe_off_efforts(ProbedTemplate(&t));
+        if (!off.empty())
+            ::radtest::fail(__FILE__, __LINE__, std::string(rel) + " takes '" + off[0] +
+                                                    "' as a level");
+    }
 }
 
 /* ================================================================== MiniCPM5: the tagged format

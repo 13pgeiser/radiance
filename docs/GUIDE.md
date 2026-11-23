@@ -2362,7 +2362,10 @@ models:
 
 At startup the template is probed with `low`, `medium`, `high`, `xhigh` and `max`, and the ones it
 takes are logged and published on `/server_info` as `capabilities.reasoning_efforts` (with the
-server's own `none` and `minimal`; `null` when the template takes any word). A request outside the set
+server's own `none` and `minimal`; `null` when the template takes any word). `none` and `minimal` set
+`enable_thinking` false, which is how most templates turn thinking off. A template that does not read
+`enable_thinking` and has the two words on its own ladder (found by rendering it at startup, and said
+in the log) gets the word as its `reasoning_effort` instead. A request outside the set
 gets a 400 with `param: "reasoning_effort"`, `code: "unsupported_value"` and the set in
 `error.supported`.
 
@@ -2377,7 +2380,8 @@ models:
 ```
 
 It applies to `reasoning_effort` and `chat_template_kwargs.reasoning_effort`, before `none` and
-`minimal` are read, so `minimal=low` keeps thinking on. A `TO` the template refuses stops startup.
+`minimal` are read, so `minimal=low` keeps thinking on, and a `TO` of `none` or `minimal` is handled as
+a request's would be. A `TO` the template refuses stops startup.
 
 **`thinking-token-budget: N`** caps the reasoning length: at N tokens inside the reasoning block the
 next position is masked to the block's end token (`</think>`) and the answer follows. It is the
@@ -3300,7 +3304,7 @@ passes but not launches (the UNet runs once per image and branch), so two take t
 | `add_generation_prompt`, `chat_template_kwargs` | chat only |
 | `continue_final_message` | chat only. A conversation ending in an assistant message is continued rather than answered, as llama-server and the Anthropic API do; the reply carries that message's text and what follows it. `true`, `"content"` or `"reasoning_content"` names it explicitly; `add_generation_prompt: true` opens a new turn instead |
 | `reasoning_format` | chat only, llama-server's: `none` keeps the reasoning in `content`; `auto` and `deepseek` split it into `reasoning_content` (and its alias `reasoning`), the default |
-| `reasoning_effort`, `enable_thinking`, `reasoning`, `thinking` | chat only. The levels are the template's (`capabilities.reasoning_efforts` on `/server_info`); `none` and `minimal` turn thinking off. `reasoning` is OpenRouter's object (`effort`, `enabled`, `max_tokens`; `exclude` is refused, never dropped) and `thinking` Anthropic's (`type`, `budget_tokens`) |
+| `reasoning_effort`, `enable_thinking`, `reasoning`, `thinking` | chat only. The levels are the template's (`capabilities.reasoning_efforts` on `/server_info`); `none` and `minimal` turn thinking off, or are passed where the template has levels by those names. `reasoning` is OpenRouter's object (`effort`, `enabled`, `max_tokens`; `exclude` is refused, never dropped) and `thinking` Anthropic's (`type`, `budget_tokens`) |
 | `thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`, `reasoning_budget_tokens`, `reasoning.max_tokens`, `thinking.budget_tokens` | chat only. ≥ 0: the reasoning tokens after which the block is closed (§5.2); -1 is none. Default `thinking-token-budget`, else none |
 | `preserve_thinking` | chat only. The chat template variable of that name, as llama.cpp maps it; Qwen3.6 and later keep earlier turns' reasoning in the prompt with it |
 | `response_format`, `json_schema` | chat only. `json_schema` is llama-server's shorthand: the schema itself. Mutually exclusive with `grammar` |
