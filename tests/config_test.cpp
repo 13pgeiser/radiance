@@ -411,12 +411,14 @@ TEST(the_boolean_flags_are_off_until_they_are_given) {
     CHECK(!d.proceed_incompatible);
     CHECK(!d.profile_ops);
     CHECK(!d.live_view);
+    CHECK(!d.draft_window_ckpt);
 
     Config c;
-    CHECK_EQ(parse({ "--deterministic", "--no-prefix-cache", "--debug-placement",
+    CHECK_EQ(parse({ "--deterministic", "--no-prefix-cache", "--debug-placement", "--draft-window-ckpt",
                      "--debug-accept-reference-kernels", "--profile-ops", "--live",
                      "--proceed-with-incompatible-configuration" }, &c), RAD_OK);
     CHECK(c.deterministic);
+    CHECK(c.draft_window_ckpt);
     CHECK(!c.prefix_cache);
     CHECK(c.debug_placement);
     CHECK(c.accept_reference_kernels);

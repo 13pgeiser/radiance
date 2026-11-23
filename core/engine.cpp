@@ -2173,13 +2173,27 @@ int Engine::save_checkpoints() {
         const int ss = sched_.locked([&]() -> int {
             for (const StepEntry& e : plan.e) {
                 if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
+                if (ckpt_save_skip_) continue;     /* marked by the caller; nothing copied */
                 if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
                 /* The window behind the checkpoint position. This step's chunk reaches it, and
                  * a window slides only from a step's first query, so a miss is a broken
                  * invariant; skipping would commit a slot holding another sequence's pages. */
+                bool bad_drafter = false;
                 if (ranks_[0]->kv.has_window_snapshot() &&
                     !ranks_[0]->kv.window_rows(e.seq, e.ctx_len + e.ckpt_tok + 1,
-                                               &ckpt_win_)) {
+                                               &ckpt_win_, &bad_drafter)) {
+                    /* Only the drafter's window missing: the drafter is an optimisation, so skip
+                     * this checkpoint (not committed, counted) instead of failing the engine. */
+                    if (bad_drafter) {
+                        const int n_bad = ++ckpt_win_missing_;
+                        if (n_bad <= 4 || n_bad % 64 == 0)
+                            RAD_WARN("sequence %llu: the drafter's window behind checkpoint %d is "
+                                     "not held; checkpoint not committed (occurrence %d; first 4, "
+                                     "then every 64th)", (unsigned long long)e.seq,
+                                     (int)(e.ctx_len + e.ckpt_tok + 1), n_bad);
+                        sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                        continue;
+                    }
                     RAD_ERR("sequence %llu: the window behind checkpoint %d is not held",
                             (unsigned long long)e.seq, (int)(e.ctx_len + e.ckpt_tok + 1));
                     return RAD_E_STATE;

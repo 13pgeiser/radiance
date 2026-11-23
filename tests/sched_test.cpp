@@ -1709,6 +1709,69 @@ TEST(a_prefix_hit_starts_the_request_at_the_last_usable_checkpoint) {
     CHECK_EQ(f.pc.committed[0], 512);        /* ctx_len 256 + ckpt_tok 255 + 1 */
 }
 
+/* --draft-window-ckpt: the step after a hit saves a checkpoint, but the engine ran no drafter
+ * context pass behind it, so the slot's drafter window would be stale. The engine reports it
+ * (Scheduler::skip_ckpt_commit): the checkpoint is not committed (no later hit resumes there),
+ * and it is counted. A checkpoint the engine does not report is committed as before. */
+TEST(a_checkpoint_saved_without_a_drafter_context_pass_is_not_committed_and_is_counted) {
+    for (int stale = 0; stale < 2; ++stale) {
+        Fixture f;
+        f.build();
+        CHECK_OK(f.start());
+        f.pc.seed(304);
+        f.pc.lin = 256;
+        f.pc.src = 3;
+        const uint64_t a = f.submit(1000, 8);
+        const RadBatch* b = f.sch.step();
+        CHECK(b != nullptr);
+        CHECK_EQ(f.sch.find(a)->n_computed, 256);
+        CHECK_EQ(b->n_checkpoints, 1);
+        bool saved = false;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == a && e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
+                saved = true;
+                if (stale) f.sch.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+            }
+        CHECK(saved);
+        f.commit_plain();
+        if (stale) {
+            CHECK(f.pc.committed.empty());
+            CHECK_EQ(f.sch.metrics().draft_window_stale_ckpts, (int64_t)1);
+        } else {
+            CHECK_EQ((int)f.pc.committed.size(), 1);
+            CHECK_EQ(f.sch.metrics().draft_window_stale_ckpts, (int64_t)0);
+        }
+    }
+}
+
+/* The mark is per step: a row cancelled between step and commit retires its mark without
+ * counting (nothing was committed to suppress), and a mark made twice is one entry and one count. */
+TEST(a_checkpoint_skip_mark_does_not_outlive_its_step_or_count_a_cancelled_row) {
+    for (int cancel = 0; cancel < 2; ++cancel) {
+        Fixture f;
+        f.build();
+        CHECK_OK(f.start());
+        f.pc.seed(304);
+        f.pc.lin = 256;
+        f.pc.src = 3;
+        const uint64_t a = f.submit(1000, 8);
+        CHECK(f.sch.step() != nullptr);
+        int64_t pos = -1;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == a && e.ckpt_slot >= 0 && e.ckpt_tok >= 0)
+                pos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
+        CHECK(pos > 0);
+        f.sch.skip_ckpt_commit(a, pos);
+        f.sch.skip_ckpt_commit(a, pos);         /* deduplicated */
+        if (cancel) CHECK_OK(f.sch.cancel(a));
+        f.commit_plain();
+        CHECK(f.pc.committed.empty());
+        CHECK_EQ(f.sch.metrics().draft_window_stale_ckpts, (int64_t)(cancel ? 0 : 1));
+        /* No entry left behind for a later step to find. */
+        CHECK(!f.sch.take_ckpt_skip(a, pos));
+    }
+}
+
 /* A hit that resumes more than an interval below the attention blocks is counted with its own
  * reason: the snapshots in between are gone, or a restore brought back only part of the chain,
  * and hit_cut_tokens alone would not say how many admissions it was. */
@@ -3554,6 +3617,67 @@ TEST(a_prefix_hit_whose_window_snapshot_carries_the_drafters_window_drafts_at_on
         }
         CHECK_EQ(f.sch.metrics().draft_refills, (int64_t)0);
         CHECK_EQ(n_rows, with_drafter ? 1 : 0);
+    }
+}
+
+/* Inkling: linear state, a windowed trunk group, and a split drafter (RadDrafterDecl::window 0)
+ * whose own window group is not prefix-cached. With the drafter's window in the checkpoint slot
+ * (--draft-window-ckpt: KVManager::window_snapshot of the drafter's group) a hit resumes at the
+ * snapshot whole, there is no refill, and the drafter drafts from the first decode. Without it the
+ * hit is capped a drafter window before the prompt's end and the tail is recomputed. */
+TEST(a_linear_and_windowed_trunk_hit_whose_slot_carries_the_drafters_window_drafts_at_once) {
+    for (int ckpt = 0; ckpt < 2; ++ckpt) {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192,
+                /*windowed=*/true, /*linear=*/true);
+        f.cfg.n_spec = 7;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        f.prog.drafter.window = 0;
+        KVGroupInfo w;
+        w.name = "draft.kv_draft_local";
+        w.decl.kind = RAD_KV_WINDOW;
+        w.decl.window = 512;
+        w.block_size = 16;
+        w.drafter = true;
+        f.prog.kv_groups.push_back(w);
+        KVGroupInfo df;                        /* the drafter's full group: prefix-cached */
+        df.name = "draft.kv_draft";
+        df.decl.kind = RAD_KV_FULL;
+        df.block_size = 16;
+        df.drafter = true;
+        f.prog.kv_groups.push_back(df);
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+        const int32_t swa = 3, draft = 4, dfull = 5;   /* attn 0, gdn 1, conv 2, then the rest */
+        f.kv.snap = ckpt ? std::vector<int32_t>{ swa, draft } : std::vector<int32_t>{ swa };
+        f.pc.groups = { 0, dfull };
+        CHECK_OK(f.start());
+        f.pc.seed(1024); f.pc.lin = 1024; f.pc.src = 3;
+        const uint64_t a = f.submit(1100, 64);
+        Scheduler::BlockRow rows[4];
+        int n_rows = -1;
+        int64_t n_first = -1;
+        for (int st = 0; st < 40; ++st) {
+            CHECK(f.sch.step() != nullptr);
+            if (st == 0) n_first = f.sch.find(a)->n_computed;
+            f.commit_plain(11);
+            const int n = f.sch.block_begin(8, 7, 0, 99, rows, 4);
+            f.sch.block_end();
+            if (!f.sch.find(a)->output.empty()) { n_rows = n; break; }
+        }
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(n_rows, 1);                                   /* drafts from the first decode */
+        if (ckpt) {
+            CHECK_EQ(n_first, 1024);                           /* the whole hit */
+            CHECK_EQ(m.draft_refills, (int64_t)0);
+            CHECK_EQ(m.draft_refill_tokens, (int64_t)0);
+            CHECK_EQ(m.linear_cached_tokens, (int64_t)1024);
+        } else {
+            CHECK_EQ(n_first, 512);                            /* capped a window back */
+            CHECK_EQ(m.draft_refills, (int64_t)1);
+            CHECK_EQ(m.draft_refill_tokens, (int64_t)512);
+            CHECK_EQ(m.linear_cached_tokens, (int64_t)512);
+        }
     }
 }
 

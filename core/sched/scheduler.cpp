@@ -281,6 +281,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     acc_flips_ = 0;
     gate_flips_ = 0;
+    ckpt_skip_.clear();
     if (cfg.draft_min_accept > 0) {
         if (prog.drafter.kind != RAD_DRAFT_BLOCK || prog.drafter.depth <= 0 || cfg.n_spec <= 0)
             RAD_WARN("--draft-min-accept %.2f: this deployment runs no block drafter, so there is "
@@ -1781,8 +1782,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          *
          * A drafter's own group (bound at base_layer and above) is not this clamp's business: it
          * rides in the window snapshot where the engine puts it there
-         * (IKVManager::window_snapshot), and otherwise draft refill caps the hit so the recompute
-         * covers the drafter's window. */
+         * (IKVManager::window_snapshot; on a model with linear state only under
+         * --draft-window-ckpt), and otherwise draft refill caps the hit so the recompute covers
+         * the drafter's window. */
         if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) {
             reuse = 0;
             s.hit_cut = SchedReq::HitCut::Window;
@@ -1812,7 +1814,18 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             }
             /* The windowed groups start at the floor of the window behind the hit, in fresh
              * blocks the entry's restore fills from the snapshot. */
-            if (reuse > 0 && win_hit && kv_->seed_window(r.id, reuse) < 0) {
+            const int seeded = (reuse > 0 && win_hit) ? kv_->seed_window(r.id, reuse) : RAD_OK;
+            if (seeded < 0) {
+                /* With a drafter's window in the slot (--draft-window-ckpt) the seed needs its
+                 * blocks too, so a full pool drops the whole hit, not only the drafter's part. */
+                const int64_t nf = ++m_.draft_window_seed_failures;
+                /* Rate-limited: the 1st, 2nd, 4th, 8th ... */
+                if ((nf & (nf - 1)) == 0)
+                    RAD_INFO("admit %llu: the window behind the prefix hit at %lld could not be "
+                             "seeded (%s); the hit is dropped and the prompt re-prefilled "
+                             "(%lld such so far; radiance:draft_window_seed_failures_total)",
+                             (unsigned long long)r.id, (long long)reuse, rad_strerror(seeded),
+                             (long long)nf);
                 kv_->preempt(r.id);
                 reuse = 0;
                 s.hit_cut = SchedReq::HitCut::Adopt;
@@ -3198,6 +3211,10 @@ int Scheduler::commit(StepResult& res) {
              * with them. If the server also reaped it, the sweep at the end of this function
              * returns the slot once every entry is retired. */
             s.entry = -1;
+            /* A mark for this step's checkpoint is retired with the entry, not counted: nothing
+             * was committed to suppress. */
+            if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0)
+                (void)take_ckpt_skip(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
             /* Unless the drafter's snapshot still names it, or the next step carries it: the
              * sweep below, or that step's commit, releases it once nothing does. */
             if (s.pending_free && !block_holds(r.id) && !(next_open_ && s.entry_next >= 0)) {
@@ -3222,8 +3239,12 @@ int Scheduler::commit(StepResult& res) {
          * (which happens at planning), so a lookup in between cannot adopt a slot still holding
          * the previous tenant's state. A later restore is enqueued on the same stream behind this
          * save, so issuing the copy is enough. */
-        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_)
-            pc_->commit_checkpoint(r, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_) {
+            const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
+            /* Counted here, when a commit is actually suppressed. */
+            if (take_ckpt_skip(r.id, cpos)) ++m_.draft_window_stale_ckpts;
+            else pc_->commit_checkpoint(r, cpos);
+        }
 
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;
@@ -4027,6 +4048,26 @@ int Scheduler::decoded_seqs() const {
 
 const Request* Scheduler::block_req(const BlockSeq& d) const { return live_req(d.slot, d.seq); }
 const Request* Scheduler::serial_req(const SerialSeq& m) const { return live_req(m.slot, m.seq); }
+
+void Scheduler::skip_ckpt_commit_locked(uint64_t seq, int64_t pos) {
+    for (const auto& k : ckpt_skip_)
+        if (k.first == seq && k.second == pos) return;      /* marked already: one entry */
+    ckpt_skip_.emplace_back(seq, pos);
+}
+
+bool Scheduler::take_ckpt_skip(uint64_t seq, int64_t pos) {
+    for (size_t k = 0; k < ckpt_skip_.size(); ++k)
+        if (ckpt_skip_[k].first == seq && ckpt_skip_[k].second == pos) {
+            ckpt_skip_.erase(ckpt_skip_.begin() + (std::ptrdiff_t)k);
+            return true;
+        }
+    return false;
+}
+
+void Scheduler::skip_ckpt_commit(uint64_t seq, int64_t pos) {
+    std::lock_guard<std::mutex> lk(mu_);
+    skip_ckpt_commit_locked(seq, pos);
+}
 
 const RadBatch* Scheduler::block_context(int step) {
     std::lock_guard<std::mutex> lk(mu_);

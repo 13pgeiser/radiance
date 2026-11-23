@@ -166,6 +166,13 @@ struct SchedMetrics {
      * and the reusable tokens they gave back to be recomputed. */
     int64_t draft_refills = 0;
     int64_t draft_refill_tokens = 0;
+    /* Window snapshots a prefix hit could not seed blocks for (KVManager::seed_window): the whole
+     * hit was dropped and the prompt re-prefilled. */
+    int64_t draft_window_seed_failures = 0;
+    /* Checkpoints whose drafter window could not be saved right (no drafter context pass behind
+     * the step, or the drafter group's window rows were not held): not committed, so no hit
+     * resumes from them. */
+    int64_t draft_window_stale_ckpts = 0;
     /* --draft-max-lanes: steps whose block drafter was gated off because more than K sequences
      * decoded (Scheduler::block_begin). */
     int64_t draft_gated_steps = 0;

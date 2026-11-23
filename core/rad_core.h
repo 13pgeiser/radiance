@@ -1033,6 +1033,12 @@ struct Config {
      *   at its last quantum boundary. Up to a chunk less is re-prefilled a turn, and a hit can
      *   differ from a cold run in the last bits (a near-tie in greedy text). */
     bool    prefix_exact = true;
+    /* --draft-window-ckpt: a block drafter's window KV group (for Inkling 2,
+     * RADIANCE_INKLING_DRAFT_SPLIT_KV=1) also rides in the checkpoint slots of a model WITH linear
+     * state, so a prefix hit restores it instead of capping the hit for draft refill. Costs one
+     * drafter window of pinned host memory per slot (auto sizing then holds fewer slots). Off by
+     * default. Needs the prefix cache and --checkpoint-interval > 0. */
+    bool    draft_window_ckpt = false;
     /* geometric-backoff | tip-only | keep-all. §19.1 records the default as unmeasured;
      * core/mem/prefix.h ships the two extremes so they can be compared. */
     std::string checkpoint_policy = "geometric-backoff";

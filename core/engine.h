@@ -817,14 +817,32 @@ private:
     /* A program's block drafter rides its window in the window snapshot: it stores its context
      * in the context pass right behind the trunk step, and the snapshot is saved after that. Only
      * where the trunk's window is snapshotted at all (window_snapshots): a full-attention trunk
-     * takes no snapshot for a drafter's window alone. */
+     * takes no snapshot for a drafter's window alone. A model with linear state takes snapshots
+     * anyway, and its drafter's window rides in them only when asked (--draft-window-ckpt): the
+     * slot then grows by a drafter window, in return for a hit that needs no draft refill. */
     bool drafter_window_snap(const Program& p) const {
-        return cfg_.n_spec > 0 && p.drafter.kind == RAD_DRAFT_BLOCK && p.drafter.depth > 0 &&
-               window_snapshots(p, cfg_);
+        if (!(cfg_.n_spec > 0 && p.drafter.kind == RAD_DRAFT_BLOCK && p.drafter.depth > 0))
+            return false;
+        if (window_snapshots(p, cfg_)) return true;
+        /* The flag adds the drafter's window to the slots a model with linear state already has;
+         * with none (no linear state, no trunk window) there are no slots to carry it. */
+        bool linear = false;
+        for (const KVGroupInfo& kg : p.kv_groups)
+            if (kg.decl.kind != RAD_KV_FULL && kg.decl.kind != RAD_KV_WINDOW &&
+                kg.decl.kind != RAD_KV_RING)
+                linear = true;
+        return cfg_.draft_window_ckpt && linear && cfg_.prefix_cache && cfg_.checkpoint_interval > 0;
     }
     /* The drafter's window rides in the window snapshot (KVManager::drafter_window_snapshot), so
      * the checkpoint save waits for its context pass (save_checkpoints). */
     bool drafter_snap_ = false;
+    /* Set around one save_checkpoints() whose step ran no drafter context pass: the slot's
+     * drafter window would be stale, so the copy is skipped (the slot may be shared with a
+     * committed checkpoint) and the checkpoint is not committed. */
+    bool ckpt_save_skip_ = false;
+    /* Rate-limit state for the two skip warnings (per engine, not per process). */
+    int  ckpt_win_missing_ = 0;
+    bool ckpt_stale_warned_ = false;
     int  save_checkpoints();
     /* Checkpoints through the stage (KVManager::ckpt_stage).
      *

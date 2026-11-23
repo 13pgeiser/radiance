@@ -196,6 +196,8 @@ void Metrics::sample(const SchedMetrics& m) {
     c_draft_accepted_.advance_to(m.draft_accepted);
     c_draft_refills_.advance_to(m.draft_refills);
     c_draft_refill_tokens_.advance_to(m.draft_refill_tokens);
+    c_draft_window_seed_failures_.advance_to(m.draft_window_seed_failures);
+    c_draft_window_stale_ckpts_.advance_to(m.draft_window_stale_ckpts);
     c_draft_gated_steps_.advance_to(m.draft_gated_steps);
     c_draft_acc_gated_steps_.advance_to(m.draft_acc_gated_steps);
     c_draft_reach_declined_steps_.advance_to(m.draft_reach_declined_steps);
@@ -470,6 +472,12 @@ std::string Metrics::render() const {
     w.counter("radiance:draft_refill_tokens_total",
               "Cached prompt tokens those hits gave back to be recomputed.",
               L, c_draft_refill_tokens_.get());
+    w.counter("radiance:draft_window_seed_failures_total",
+              "Prefix hits dropped because the window blocks a checkpoint restore needs were not free.",
+              L, c_draft_window_seed_failures_.get());
+    w.counter("radiance:draft_window_stale_ckpt_total",
+              "Checkpoints not committed because the drafter's window could not be saved in them (no drafter context pass behind the step, or its window rows were not held); a later request recomputes instead of resuming there.",
+              L, c_draft_window_stale_ckpts_.get());
     w.counter("radiance:draft_gated_steps_total",
               "Steps the block drafter did not draft because more sequences decoded than --draft-max-lanes.",
               L, c_draft_gated_steps_.get());

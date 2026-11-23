@@ -125,6 +125,8 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.prefill_tokens = m.prefill_tokens;   o.decode_tokens = m.decode_tokens;
     o.draft_tokens = m.draft_tokens;       o.draft_accepted = m.draft_accepted;
     o.draft_refills = m.draft_refills;     o.draft_refill_tokens = m.draft_refill_tokens;
+    o.draft_window_seed_failures = m.draft_window_seed_failures;
+    o.draft_window_stale_ckpts = m.draft_window_stale_ckpts;
     o.draft_gated_steps = m.draft_gated_steps;
     o.draft_acc_gated_steps = m.draft_acc_gated_steps;
     o.draft_reach_declined_steps = m.draft_reach_declined_steps;

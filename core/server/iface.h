@@ -110,6 +110,8 @@ struct SchedMetrics {
     /* Prefix hits ended early for a windowed block drafter, and the tokens they gave back. */
     int64_t draft_refills = 0;
     int64_t draft_refill_tokens = 0;
+    int64_t draft_window_seed_failures = 0;   /* hits dropped for want of window blocks */
+    int64_t draft_window_stale_ckpts = 0;     /* checkpoints not committed for a stale/unsaved drafter window */
     /* Steps the block drafter sat out under --draft-max-lanes. */
     int64_t draft_gated_steps = 0;
     int64_t draft_acc_gated_steps = 0;   /* sequence-steps skipped under --draft-min-accept */

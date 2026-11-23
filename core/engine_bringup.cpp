@@ -4633,6 +4633,27 @@ int Engine::configure_kv() {
         for (const KVGroupPlan& p : ranks_[0]->kv.plans()) linear = linear || p.stateful();
         const char* what = !ranks_[0]->kv.has_window_snapshot() ? "linear-state"
                            : linear ? "linear-state + sliding-window" : "sliding-window";
+        /* The drafter's window in the slot (--draft-window-ckpt, or a model with no linear
+         * state): say what it costs, and when the flag asked for it and nothing carries it. */
+        {
+            int64_t dwin = 0;
+            for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+                if (p.win_snap && p.drafter && !p.zero && p.n_layers > 0)
+                    dwin += p.window_blocks * p.bytes_per_block;
+            /* The flag changed something only where the model has no window snapshot of its own
+             * to carry the drafter's window. */
+            const bool flag_changed = cfg_.draft_window_ckpt && !window_snapshots(ranks_[0]->program, cfg_);
+            if (drafter_snap_)
+                RAD_INFO("checkpoint slots: the drafter's sliding window rides in each slot "
+                         "(%s of the %s a slot, per rank 0)%s; a prefix hit restores it and needs "
+                         "no draft refill", humanb(dwin).c_str(),
+                         humanb(ranks_[0]->kv.checkpoint_bytes()).c_str(),
+                         flag_changed ? " (--draft-window-ckpt)" : "");
+            else if (cfg_.draft_window_ckpt)
+                RAD_WARN("--draft-window-ckpt has no effect here: it needs a block drafter with a "
+                         "window KV group of its own, speculation on, the prefix cache on and "
+                         "--checkpoint-interval above 0");
+        }
         const bool sized_auto = cfg_.checkpoint_slots < 0;
         if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what));
         const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;

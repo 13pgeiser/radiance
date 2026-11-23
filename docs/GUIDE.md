@@ -1656,6 +1656,25 @@ and the reply is the same. The two groups must resolve to the same block size, o
 refused at startup. The same refill cap now also applies when the scheduler decides whether a
 preempted request can be re-admitted, for any windowed block drafter with the prefix cache on.
 
+**Carrying the drafter's window in the checkpoint slot: `draft-window-ckpt`.** On a model with linear
+state (as Inkling 2) a prefix hit resumes from a checkpoint slot that holds the trunk's state but not
+the drafter's own window, which is why such a hit is ended early and the window recomputed.
+`draft-window-ckpt: true` (`--draft-window-ckpt`) puts the drafter's window group in the slot too, so a
+hit restores it and the drafter proposes from the first decoded token, with no refill. The cost is
+one drafter window of pinned host memory per slot, so automatic slot sizing then holds fewer slots (the
+init line `checkpoint slots` says what a slot weighs). It needs a block drafter with a window KV group
+of its own (for Inkling 2, `RADIANCE_INKLING_DRAFT_SPLIT_KV=1`), speculation, the prefix cache and
+`checkpoint-interval` above 0; where it cannot apply, startup warns. Off by default. Two cases fall
+back to a recompute and are counted: a checkpoint saved with no drafter context pass behind its step
+(every row reaped or cancelled) holds another sequence's window and is not committed, and a hit whose
+window blocks cannot be allocated is dropped and the prompt prefilled again.
+`draft_window_stale_ckpt_total` counts the checkpoints not committed, whether for that reason or
+because the drafter's window rows were not held when the checkpoint was saved (that case skips the
+checkpoint with a warning; it was an engine error before, and applies with or without the flag).
+`draft_window_seed_failures_total` counts the dropped hits, and the drop is logged on the 1st, 2nd, 4th,
+8th... occurrence; both the counter and the log also apply on a model that restores a trunk window
+without the flag.
+
 **Prompt lookup.** The engine also drafts with no model at all: for each sequence it finds the
 latest earlier occurrence of the sequence's last n tokens (prompt and output alike, n from
 `spec-ngram-max` down to `spec-ngram-min`, 4 and 2 by default, the longest first) and proposes
@@ -2742,6 +2761,7 @@ switch is set with `true`. The fleet's own keys (a model's `aliases`, `priority`
 | `draft-depth-load-jump-ms: LIST` | built in | `draft-depth-load: on`: what a verify of more than 16, 32, 48, 64 query rows costs on top, in milliseconds (up to four numbers) |
 | `draft-suffix: MODE` | off | SuffixDecoding as a step selector on a serial head's chain: a step whose sequence's own history recurs (the last `draft-suffix-min-match` tokens occurred before) verifies the earlier continuation instead of the head's draft; lossless; with the fixed chain, `draft-verify: traversal` and `draft-depth: adaptive`, not `draft-verify: block` (§4.6) |
 | `draft-suffix-min-match: L`, `draft-suffix-max: N`, `draft-suffix-min-score: D` | 6, 7, 0.3 | the shortest match (1..12), the most rows of a suffix step (1..32; widens the verify window to max(`num-speculative-tokens`, N); at most 7 on Flash-Next), and the path score under which the chain is cut |
+| `draft-window-ckpt: true` | off | a block drafter's own window KV group also rides in the checkpoint slots of a model with linear state, so a prefix hit restores it instead of ending early for a refill; one drafter window more pinned host memory per slot. Needs the prefix cache, `checkpoint-interval` above 0 and a drafter with a window group of its own; warns where it has no effect (§4.6) |
 | `draft-short-from: N` | auto | a block drafter that declares a shorter block runs it from N decoding sequences on, its own block again two below or at one sequence; 0 never; auto never for a chain and 2 for a tree drafter, which then verifies the short block's nodes (§4.6) |
 | `draft-max-lanes: K` | 0 (off) | a block drafter drafts only while at most K sequences decode in the step; above K every sequence takes the plain target step and the drafter only runs its context pass (§4.6) |
 | `draft-min-accept: X` | 0 (off) | a block drafter stops for a sequence whose smoothed tokens per verify step (1 + accepted drafts) falls below X (0 to 16), resumes above X + 0.4, and proposes one block now and then (after 128 generated tokens, doubling to 1024) to measure again (§4.6) |
@@ -4578,6 +4598,8 @@ always 1 and carries the cache's settings as labels: `cache_dtype`, `block_size`
 | `draft_gated_steps_total`, `draft_acc_gated_steps_total` | steps a block drafter was gated off by `draft-max-lanes`, and sequence-steps it skipped under `draft-min-accept` (§4.6) |
 | `draft_reach_declined_steps_total` | sequence-steps a block drafter did not propose because a prefix hit left a hole in its cache that its window has not yet slid past |
 | `draft_spec_off_sequences` | gauge: running sequences the block drafter is stopped for under `draft-min-accept` |
+| `draft_window_stale_ckpt_total` | checkpoints not committed because the drafter's window could not be saved in them (§4.6) |
+| `draft_window_seed_failures_total` | prefix hits dropped because the window blocks a restore needs could not be allocated (§4.6) |
 | `lookup_proposals_total`, `lookup_held_total`, `lookup_held_drafts_total`, `lookup_held_hits_total` | prompt lookup as the only drafter: proposals made, proposals held back as not paying for their verify rows and their drafts, and of the held ones scored against the text that followed, the drafts that came true (§4.6) |
 | `decode_rows_unspeculated_total` | rows that never drafted |
 | `draft_depth_adaptive`, `draft_verify_depth_total{depth}` | the adaptive window's mean over the running sequences, and verifies by the drafts they carried; only with `draft-window: adaptive` (§4.6) |

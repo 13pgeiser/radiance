@@ -1882,9 +1882,10 @@ TEST(kv_window_snapshot_rows_and_seed) {
     kv.free_sequence(2);
 }
 
-/* A window is snapshotted only where a hit resumes from it: the trunk's window, with or without
- * linear state beside it. A drafter's window is recomputed by draft refill, so a window section
- * there would be copied and never read. */
+/* A window is snapshotted where a hit resumes from it: the trunk's window, with or without linear
+ * state beside it. A drafter's window rides along only where the engine says so
+ * (set_drafter_window_snapshot); otherwise draft refill recomputes it and a window section there
+ * would be copied and never read. */
 TEST(kv_window_snapshot_only_where_a_hit_resumes_from_it) {
     KVGroupInfo w = paged_group("swa", RAD_KV_WINDOW, 2, 16, { 6 }, 64);
     const Config cfg = small_config();
@@ -1929,7 +1930,32 @@ TEST(kv_window_snapshot_only_where_a_hit_resumes_from_it) {
         REQUIRE(d && d->win_snap && d->drafter);
         CHECK_EQ(kv.checkpoint_bytes(), d->window_blocks * d->bytes_per_block);
     }
-    {   /* beside linear state the flag changes nothing: a hit there re-prefills the window */
+    /* Linear state + a trunk window + a drafter window (Inkling with the split drafter KV). The
+     * drafter's window rides in the slot only where the engine asks for it
+     * (--draft-window-ckpt); KVManager no longer second-guesses it on a stateful model. */
+    for (const bool on : { false, true }) {
+        std::vector<KVGroupInfo> g = hybrid_groups();
+        g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 6 }, 64));   /* the trunk's window */
+        KVGroupInfo dw = paged_group("dswa", RAD_KV_WINDOW, 2, 16, { 7 }, 64);
+        dw.drafter = true;
+        g.push_back(dw);
+        Pools p;
+        CHECK_OK(configure_pools(p, cfg));
+        KVManager kv;
+        kv.set_drafter_window_snapshot(on);
+        CHECK_OK(kv.configure(g, cfg, p.kv()));
+        CHECK(kv.has_window_snapshot());
+        CHECK_EQ(kv.drafter_window_snapshot(), on);
+        const KVGroupPlan* tp = kv.plan(3);
+        const KVGroupPlan* dp = kv.plan(4);
+        REQUIRE(tp && tp->win_snap && !tp->drafter);
+        REQUIRE(dp && dp->drafter);
+        CHECK_EQ(dp->win_snap, on);
+        CHECK_EQ(kv.checkpoint_bytes(),
+                 16384ll + tp->window_blocks * tp->bytes_per_block +
+                     (on ? dp->window_blocks * dp->bytes_per_block : 0ll));
+    }
+    {   /* beside linear state and no trunk window, the flag alone gives a drafter-only snapshot */
         std::vector<KVGroupInfo> g = hybrid_groups();
         w.drafter = true;
         g.push_back(w);
@@ -1938,8 +1964,8 @@ TEST(kv_window_snapshot_only_where_a_hit_resumes_from_it) {
         KVManager kv;
         kv.set_drafter_window_snapshot(true);
         CHECK_OK(kv.configure(g, cfg, p.kv()));
-        CHECK(!kv.has_window_snapshot());
-        CHECK(!kv.drafter_window_snapshot());
+        CHECK(kv.has_window_snapshot());
+        CHECK(kv.drafter_window_snapshot());
     }
 }
 

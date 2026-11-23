@@ -498,6 +498,15 @@ public:
         return was_on;
     }
     const RadBatch* block_context(int step);
+    /* The engine saved the checkpoint of `seq` at `pos` without a valid drafter window (no
+     * context pass behind its step, or the drafter group's window rows were not held): do not
+     * commit it, and count it. The slot is released when the next step begins. */
+    void skip_ckpt_commit(uint64_t seq, int64_t pos);
+    /* The same, from inside locked(). */
+    void skip_ckpt_commit_locked(uint64_t seq, int64_t pos);
+    /* Consumes the mark for (seq, pos), if any. Every entry of a step's checkpoint consumes its
+     * mark in commit (running or not), so none outlives the step that made it. */
+    bool take_ckpt_skip(uint64_t seq, int64_t pos);
     const RadBatch* block_query(int step);
     void block_end();
 
@@ -630,6 +639,9 @@ private:
     bool          hit_holes_draft_ = true;
     /* --draft-max-lanes: whether the last block_begin found the load above the gate (for the log). */
     bool          draft_gate_off_ = false;
+    /* (sequence, position) checkpoints this step saved without a valid drafter window
+     * (skip_ckpt_commit): collect does not commit them. */
+    std::vector<std::pair<uint64_t, int64_t>> ckpt_skip_;
     int64_t       gate_flips_ = 0;   /* --draft-max-lanes transitions so far (log rate limit) */
     int64_t       acc_flips_ = 0;    /* --draft-min-accept transitions so far (log rate limit) */
     /* --draft-min-accept constants: the on threshold sits this far above the off one; the smoothing

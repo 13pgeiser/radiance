@@ -1068,13 +1068,36 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
      * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
      * context rows store only the accepted path, at its committed positions (ADV_CTXTREE). */
-    if (const RadBatch* cb = sched_.block_context(step)) {
+    const RadBatch* const cb = sched_.block_context(step);
+    if (cb) {
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
         RAD_TRY(block_pass(cb, "context", step));
     }
     /* A snapshot carrying the drafter's window is saved now, with the step's context rows stored
      * and before the query pass and the step issued ahead (save_checkpoints). */
-    if (drafter_snap_) RAD_TRY(save_checkpoints());
+    if (drafter_snap_) {
+        /* This skip applies only under --draft-window-ckpt. No context pass behind a step that
+         * saves a snapshot (every row reaped or cancelled, say) would leave the drafter's window
+         * in the slot as the previous tenant's pages. Such a checkpoint is not committed
+         * (Scheduler::skip_ckpt_commit), so no hit resumes from it, and is counted; warned once. */
+        if (cfg_.draft_window_ckpt && !cb) {
+            for (const StepEntry& e : sched_.plan().e)
+                if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
+                    sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                    if (!ckpt_stale_warned_) {
+                        ckpt_stale_warned_ = true;
+                        RAD_WARN("step %d saves a checkpoint (slot %d) with no drafter context pass "
+                                 "behind it, so the drafter's window in that slot would be stale: "
+                                 "not committed (radiance:draft_window_stale_ckpt_total; "
+                                 "--draft-window-ckpt; warned once)", step, (int)e.ckpt_slot);
+                    }
+                }
+        }
+        ckpt_save_skip_ = cfg_.draft_window_ckpt && !cb;
+        const int ss = save_checkpoints();
+        ckpt_save_skip_ = false;
+        RAD_TRY(ss);
+    }
     if (n <= 0) return RAD_OK;
     const RadBatch* qb = sched_.block_query(step);
     if (!qb) return RAD_OK;

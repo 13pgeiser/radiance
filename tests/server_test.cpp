@@ -2422,6 +2422,8 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     f.sched.m.draft_gated_steps = 4;
     f.sched.m.draft_acc_gated_steps = 6;
     f.sched.m.draft_refill_tokens = 512;
+    f.sched.m.draft_window_seed_failures = 3;
+    f.sched.m.draft_window_stale_ckpts = 5;
     f.sched.m.draft_spec_off_seqs = 2;
     f.sched.m.preemptions = 2;
 
@@ -2479,6 +2481,10 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
     CHECK_NEAR(find_one("radiance:draft_reach_declined_steps_total{"), 9.0, 1e-9);
     CHECK_NEAR(find_one("radiance:draft_gated_steps_total{"), 4.0, 1e-9);
     CHECK_NEAR(find_one("radiance:draft_acc_gated_steps_total{"), 6.0, 1e-9);
+    CHECK_EQ(d.type["radiance:draft_window_seed_failures_total"], std::string("counter"));
+    CHECK_EQ(d.type["radiance:draft_window_stale_ckpt_total"], std::string("counter"));
+    CHECK_NEAR(find_one("radiance:draft_window_seed_failures_total{"), 3.0, 1e-9);
+    CHECK_NEAR(find_one("radiance:draft_window_stale_ckpt_total{"), 5.0, 1e-9);
     CHECK_NEAR(find_one("radiance:draft_refill_tokens_total{"), 512.0, 1e-9);
     CHECK_NEAR(find_one("radiance:draft_spec_off_sequences{"), 2.0, 1e-9);
     CHECK_NEAR(find_one("vllm:generation_tokens_total{"), 5.0, 1e-9);

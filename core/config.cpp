@@ -213,6 +213,11 @@ static const Flag g_flags[] = {
     "                                    one, for each of --max-num-seqs, within an eighth of host\n"
     "                                    memory. N fixes the total; 0 keeps none" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
+    { "--draft-window-ckpt",  nullptr,  "keep a block drafter's own sliding-window KV in the checkpoint\n"
+    "                                    slots of a model with linear state (no effect elsewhere), so\n"
+    "                                    a prefix hit restores it rather than re-prefilling for it.\n"
+    "                                    One drafter window more pinned host memory per slot (fewer\n"
+    "                                    auto slots). Needs the prefix cache" },
     { "--prefix-resume",      "MODE",   "where a prefix hit resumes: exact (default) only where\n"
     "                                    an idle server's cold prefill of the prompt starts a\n"
     "                                    chunk, so the hit answers bit-identically to a cold run;\n"
@@ -984,6 +989,7 @@ int config_parse(int argc, char** argv, Config* c) {
             }
         }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
+        else if (S("--draft-window-ckpt"))     c->draft_window_ckpt = true;
         else if (S("--prefix-resume")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!std::strcmp(v, "exact"))        c->prefix_exact = true;
@@ -1845,6 +1851,7 @@ const ShowRow kShow[] = {
           return c.checkpoint_slots < 0 ? std::string("auto") : num(c.checkpoint_slots); } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
+    { "--draft-window-ckpt",  [](const Config& c) { return onoff(c.draft_window_ckpt); } },
     { "--prefix-resume",      [](const Config& c) {
           return std::string(c.prefix_exact ? "exact" : "nearest"); } },
     { "--checkpoint-policy",  [](const Config& c) { return c.checkpoint_policy; } },
