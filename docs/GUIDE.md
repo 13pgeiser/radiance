@@ -1646,6 +1646,16 @@ more than two windows is kept whole. The startup line `draft floor` says which a
 `radiance:draft_refills_total` counts the hits ended early and `radiance:draft_refill_tokens_total`
 the tokens recomputed.
 
+**Inkling 2's split drafter cache: `RADIANCE_INKLING_DRAFT_SPLIT_KV=1`.** The Inkling 2 DSpark drafter
+keeps one full-context KV cache for its three layers, although two of them read only a bounded
+window. With this environment variable set (off by default, read when the model is declared) those two
+layers get a window KV group of their own and only the full layer keeps full-context storage. The
+window group is not prefix-cached, so a hit leaves a hole in it: the scheduler takes the refill span
+from the widest drafter-owned window group, ends the hit that far before the prompt's end as above,
+and the reply is the same. The two groups must resolve to the same block size, or the model is
+refused at startup. The same refill cap now also applies when the scheduler decides whether a
+preempted request can be re-admitted, for any windowed block drafter with the prefix cache on.
+
 **Prompt lookup.** The engine also drafts with no model at all: for each sequence it finds the
 latest earlier occurrence of the sequence's last n tokens (prompt and output alike, n from
 `spec-ngram-max` down to `spec-ngram-min`, 4 and 2 by default, the longest first) and proposes

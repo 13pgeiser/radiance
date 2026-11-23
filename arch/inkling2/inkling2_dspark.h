@@ -48,6 +48,7 @@
 
 #include <arch/rad_arch.h>
 
+#include <cstdlib>
 #include <cstring>
 
 namespace inkling2 {
@@ -65,7 +66,9 @@ struct Dspark {
     int     tap_app[kTaps] = {};         /* the applications whose input stream is tapped; -1: the
                                           * final norm's output */
     bool    local[kMaxLayers] = {};
-    rad_kvgroup kv = 0;
+    rad_kvgroup kv = 0;                  /* the full-context group (every layer when unsplit) */
+    rad_kvgroup kv_loc = 0;              /* the window group of the local layers, 0 when unsplit */
+    rad_kvgroup kvg(int i) const { return kv_loc && local[i] ? kv_loc : kv; }
 
     /* ---- buffers */
     rad_buf b_taps = 0;                  /* [max_tok, 4 E] bf16, written by the trunk */
@@ -190,8 +193,37 @@ inline int Dspark::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta,
     b_taps = tap_src;
 
     /* One cache for the three layers, kept whole: the local layers bound their keys in the
-     * attention, so the scheduler stages no window of its own (RadDrafterDecl::window 0). */
-    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, g, 0, base, &kv));
+     * attention, so the scheduler stages no window of its own (RadDrafterDecl::window 0).
+     *
+     * Optional, off by default (RADIANCE_INKLING_DRAFT_SPLIT_KV=1): the local layers get a window group
+     * of their own and only the full layer keeps full-context storage. RadDrafterDecl::window stays 0
+     * (the full layer reads every position, so the scheduler still stages the whole context). A
+     * window group is not prefix-cached, so a prefix hit leaves a hole in it. The scheduler
+     * derives the refill span from this group (Scheduler::draft_local_window_, since window is 0
+     * here): a hit is capped so the prompt's last window (1025 tokens) is recomputed, which costs
+     * 1025-2050 prefill tokens per capped hit; with no checkpoint within two windows the hit is
+     * kept whole and the drafter waits about 1025 decode tokens until its window has slid past the
+     * hole. Output is unaffected. */
+    {
+        const char* sp = std::getenv("RADIANCE_INKLING_DRAFT_SPLIT_KV");
+        bool any_local = false, any_full = false;
+        for (int l = 0; l < (int)g.n_layer; ++l) (local[l] ? any_local : any_full) = true;
+        if (sp && *sp && std::strcmp(sp, "0") != 0 && any_local && any_full) {
+            RadKVGroupDecl d{};
+            d.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+            d.n_head_kv = g.n_head_kv;
+            d.head_dim  = g.head_dim;
+            d.kind = RAD_KV_FULL;   d.window = 0;
+            kv = rad_decl_kv_group(b, nm.f("kv_draft"), &d);
+            d.kind = RAD_KV_WINDOW; d.window = win + 1;
+            kv_loc = rad_decl_kv_group(b, nm.f("kv_draft_local"), &d);
+            for (int l = 0; l < (int)g.n_layer; ++l)
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, base + l, local[l] ? kv_loc : kv));
+            g.kv_dtype = rad_dtype_name(d.dtype);
+        } else {
+            RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, g, 0, base, &kv));
+        }
+    }
 
     const int64_t T = g.max_tok, HD = g.head_dim;
     int64_t qr = g.max_seqs * block;
@@ -370,6 +402,11 @@ inline int Dspark::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta,
      * sees every committed position, which a window past max_ctx says. */
     op_attn_local = attn(win + 1);
     op_attn_full = attn(g.max_ctx + 1);
+    if (kv_loc && rad_kv_block_size(b, kv) != rad_kv_block_size(b, kv_loc)) {
+        fprintf(stderr, "radiance: inkling2: the drafter's full and local KV groups resolve "
+                        "different block sizes; the shared kv_store cannot serve both\n");
+        return RAD_E_UNSUPPORTED;
+    }
 
     for (int i = 0; i < (int)g.n_layer; ++i) {
         op_cmix[i] = mixr(T, w_alpha[i], b_taps, b_cm);
@@ -538,8 +575,8 @@ inline void Dspark::tap(RadCtx* c, rad_buf src, int64_t T, int a) const {
 inline void Dspark::context(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
-    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
-    const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
+    const RadKVGroupBatch* kvb_full = kv_batch(batch, kv);
+    const RadKVGroupBatch* kvb_loc = kv_loc ? kv_batch(batch, kv_loc) : nullptr;
     const RadOperand taps = RAD_P_T2(rad_buf_ptr(c, b_taps), RAD_BF16, T * kTaps, E);
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     for (int i = 0; i < (int)g.n_layer; ++i) {
@@ -549,8 +586,10 @@ inline void Dspark::context(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_cv[i], T, brows(b_cn, T), RAD_W(w_vc[i]), brows(b_cv, T));
         RAD_ISSUE_N(c, op_ckn[i], T * g.n_head_kv, brows(b_ck, T), RAD_W(w_kcn[i]), brows(b_ckn, T));
         RAD_ISSUE_N(c, op_crope, T, brows(b_ckn, T), pos);
+        const RadKVGroupBatch* kvb = kv_loc && local[i] ? kvb_loc : kvb_full;
+        const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
         RAD_ISSUE_N(c, op_cstore, T, brows(b_ckn, T), brows(b_cv, T), praw(slot, RAD_I32, T),
-                    kv_cache(kv, base + i));
+                    kv_cache(kvg(i), base + i));
     }
 }
 
@@ -565,8 +604,8 @@ inline void Dspark::query(RadCtx* c, const RadBatch* batch) const {
                          "anchor rows");
         return;
     }
-    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
-    const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
+    const RadKVGroupBatch* kvb_full = kv_batch(batch, kv);
+    const RadKVGroupBatch* kvb_loc = kv_loc ? kv_batch(batch, kv_loc) : nullptr;
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S);
 
@@ -590,10 +629,12 @@ inline void Dspark::query(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_krope, T, brows(b_kn, T), pos);
         /* The block's own K and V past the committed end, where every row of the block sees them;
          * the next context pass overwrites them with the committed tokens'. */
+        const RadKVGroupBatch* kvb = kv_loc && local[i] ? kvb_loc : kvb_full;
+        const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
         RAD_ISSUE_N(c, op_store, T, brows(b_kn, T), brows(b_v, T), praw(slot, RAD_I32, T),
-                    kv_cache(kv, base + i));
+                    kv_cache(kvg(i), base + i));
         RAD_ISSUE_N(c, local[i] ? op_attn_local : op_attn_full, batch->max_q_len, brows(b_qn, T),
-                    kv_cache(kv, base + i),
+                    kv_cache(kvg(i), base + i),
                     praw2(kvb ? kvb->block_table : nullptr, RAD_I32, S, kvb ? kvb->block_table_pitch : 0),
                     praw(kvb ? kvb->seqused : nullptr, RAD_I32, S), RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, S + 1), brows(b_att, T));
