@@ -8,8 +8,9 @@
  *
  * Three kernels serve the shape cleanly across every regime:
  *   1. GQA-shared split-KV decode/verify (`rel_dec_kernel` + `rel_merge_kernel`, 128 threads,
- *      BK=32): serves one (tok, kh, split) per block across all gqa<=8 query heads together so K
- *      and V load once per kv head, with 32-lane parallel relative bias and DPP online softmax.
+ *      BK=32): one (tok, kh, split) block covers every gqa<=8 query head, so K and V load once.
+ *      Splits follow the live key bound, at least eight tiles each, up to the scratch budget.
+ *      The merge walks those partials 32 a wave.
  *   2. WMMA prefill (`rel_wmma_kernel`, 256 threads / 8 waves, BQ=128): stages 16-key paged tiles
  *      and touched rel_proj columns into bank-conflict-free LDS and executes S^T = K*Q^T,
  *      relative bias, and O^T = V^T*P^T via RDNA4 16x16x16 WMMA.
@@ -35,8 +36,10 @@ constexpr int kMaxDRel      = 64;
 constexpr int kMaxGqa       = 8;
 
 constexpr int kDecBK        = 32;    /* two 16-key paged blocks per tile in decode kernel */
-constexpr int kRelMaxSplit  = 32;
+constexpr int kRelTilesMin  = 8;     /* keys a split keeps, in tiles: rad_prefill_splits_law's floor */
+constexpr int kRelMaxSplit  = 128;   /* merge width; scratch holds this at four (tok, kv-head) pairs */
 constexpr int kRelPartBudget = 512;  /* max (tok, kv_head, split) partial slots in scratch */
+constexpr int kRelBlocksPerWgp = 16; /* 128-thread blocks wanted on a WGP before the scratch cuts it */
 
 constexpr int kWThreads     = 256;   /* WMMA prefill: 8 waves x 16 qrows = 128 qrows per block */
 constexpr int kWBQ          = 128;
@@ -463,24 +466,40 @@ __device__ __forceinline__ void rel_merge_body(RelArgs A) {
 
     for (int g = 0; g < gqa; ++g) {
         if (wave == 0) {
-            float ms = -__builtin_inff(), ls = 0.0f;
-            if (lane < ns) {
-                const long long slot = (((long long)tok * A.kv_heads + kh) * ns + lane) * gqa + g;
-                const float* p = A.part + slot * (kHd + 4);
-                ms = p[kHd];
-                ls = p[kHd + 1];
+            /* One wave holds 32 partials. A long context launches more, so the max and the
+             * weighted sum walk the splits in waves. The sink is added once, not once a wave. */
+            float mt = -__builtin_inff();
+            for (int base = 0; base < ns; base += 32) {
+                float ms = -__builtin_inff();
+                const int i = base + lane;
+                if (i < ns) {
+                    const long long slot = (((long long)tok * A.kv_heads + kh) * ns + i) * gqa + g;
+                    ms = A.part[slot * (kHd + 4) + kHd];
+                }
+                mt = fmaxf(mt, r4d_wave_max(ms));
             }
-            const float mt = r4d_wave_max(ms);
             if (mt == -__builtin_inff()) {
                 if (lane == 0) { s_mt = mt; s_den = 1.0f; }
-                s_w[lane] = 0.0f;
+                for (int base = 0; base < ns; base += 32)
+                    if (base + lane < ns) s_w[base + lane] = 0.0f;
             } else {
                 const float sv = ld_bf_or_f(A.sk, A.s_f32,
                                             (long long)tok * A.s_rs + (kh * gqa + g) * A.s_hs);
                 const float mnew = fmaxf(mt, sv);
-                const float wsp = (ms == -__builtin_inff()) ? 0.0f : expf(ms - mnew);
-                s_w[lane] = wsp;
-                const float ltot = r4d_wave_sum(ls * wsp) + expf(sv - mnew);
+                float ltot = expf(sv - mnew);
+                for (int base = 0; base < ns; base += 32) {
+                    float ms = -__builtin_inff(), ls = 0.0f;
+                    const int i = base + lane;
+                    if (i < ns) {
+                        const long long slot = (((long long)tok * A.kv_heads + kh) * ns + i) * gqa + g;
+                        const float* p = A.part + slot * (kHd + 4);
+                        ms = p[kHd];
+                        ls = p[kHd + 1];
+                    }
+                    const float wsp = (ms == -__builtin_inff()) ? 0.0f : expf(ms - mnew);
+                    if (i < ns) s_w[i] = wsp;
+                    ltot += r4d_wave_sum(ls * wsp);
+                }
                 if (lane == 0) { s_mt = mnew; s_den = ltot; }
             }
         }
@@ -1016,8 +1035,31 @@ static inline int64_t rel_scratch_bytes() {
     return (int64_t)kRelPartBudget * kMaxGqa * (kHd + 4) * (int64_t)sizeof(float);
 }
 
+/* Last decode launch's split count, for the device test. 0 if that launch did not take this path. */
+int g_rel_last_splits = 0;
+
+/* Decode split count. `span` is the keys this launch can read. A split keeps kRelTilesMin tiles, so
+ * a short decode is not a wide reduction of empty partials (the same floor as rad_prefill_splits_law,
+ * and for the same reason: fewer tiles changes the reduction order and does not hide the walk).
+ * Sixteen 128-thread blocks a WGP is the fill; scratch holds 128 splits at four KV heads, which is
+ * a 32-WGP card's fill at one query row. */
+static int rel_decode_splits(int pairs, int span, int wgps) {
+    if (pairs <= 0 || span <= 1) return 1;
+    const int nkt = (span + kDecBK - 1) / kDecBK;
+    if (nkt <= 1) return 1;
+    int ns = kRelPartBudget / pairs;
+    if (ns > kRelMaxSplit) ns = kRelMaxSplit;
+    const int by_work = nkt / kRelTilesMin;
+    if (ns > by_work) ns = by_work;
+    const int cards = wgps > 0 ? wgps : 32;
+    const int by_fill = (cards * kRelBlocksPerWgp + pairs - 1) / pairs;
+    if (ns > by_fill) ns = by_fill;
+    return ns < 1 ? 1 : ns;
+}
+
 /* Shared host side: validate geometry, dispatch WMMA prefill, split-KV decode, or fallback. */
 static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
+    g_rel_last_splits = 0;
     if (!a || a->n_t < 11) return RAD_E_INVAL;
     const RadTensor *q = rad_arg_in(a, 0), *kv = rad_arg_in(a, 1), *bt = rad_arg_in(a, 2);
     const RadTensor *su = rad_arg_in(a, 3), *kd = rad_arg_in(a, 4), *vd = rad_arg_in(a, 5);
@@ -1146,24 +1188,24 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
             ? (rad_ptr_aligned(kv->data, 4) && ((A.sb | A.sh | A.so) % 4) == 0)
             : (rad_ptr_aligned(kv->data, 8) && ((A.sb | A.sh | A.so) % 4) == 0);
         if (kv_dec_aligned) {
-            const long long span = window > 0 ? window
-                                              : rad_args_geti_or(a, "max_ctx", A.max_blocks * 16);
-            const long long nkt_est = (span + kDecBK - 1) / kDecBK;
+            /* The window is the kernel's own bound. Past that, the runtime's host maximum
+             * (kv_used_max_h: the decode pass's keyed context bucket, or the exact prefill span)
+             * cuts the model max_ctx. max_ctx alone would launch the full split budget for an 8k
+             * decode on a 262144 context, and the wider reduction would not hide a walk. */
+            long long span = window > 0 ? window
+                                        : rad_args_geti_or(a, "max_ctx", A.max_blocks * 16);
+            if (a->kv_used_max_h > 0 && a->kv_used_max_h < span) span = a->kv_used_max_h;
             const long long pairs = rows * kv_heads;
             long long ns = 1;
-            if (rows <= 32 && pairs > 0 && pairs < 128 && nkt_est > 1) {
-                ns = kRelPartBudget / pairs;
-                if (ns > kRelMaxSplit) ns = kRelMaxSplit;
-                const long long half_kt = (nkt_est + 1) / 2;
-                if (ns > half_kt) ns = half_kt;
-                if (ns < 1) ns = 1;
-            }
+            if (rows <= 32 && pairs > 0 && pairs < 128)
+                ns = rel_decode_splits((int)pairs, (int)span, a->wgp_count);
             if (ns > 1 && (!a->scratch || a->scratch_bytes < rel_scratch_bytes() ||
                            !rad_ptr_aligned(a->scratch, 16)))
                 ns = 1;
 
             A.n_split = (int)ns;
             A.part = ns > 1 ? (float*)a->scratch : nullptr;
+            g_rel_last_splits = (int)ns;
 
             const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && rows <= 16;
             hipStream_t hs = (hipStream_t)stream;
@@ -1219,6 +1261,10 @@ int r4d_rad_attn_rel_h128_i8kv(const RadArgs* a, RadStream stream) {
 
 int64_t r4d_rad_attn_rel_scratch(const RadArgs*) {
     return r4d_rel::rel_scratch_bytes();
+}
+
+int r4d_attn_rel_last_splits(void) {
+    return r4d_rel::g_rel_last_splits;
 }
 
 }  /* extern "C" */
