@@ -13,7 +13,7 @@
  * (The int4 modes are not served: any other spelling is refused like any unknown value.)
  *
  * The architecture plugin reads the key per weight (exl3_act_of) and hands the mode to the op as its parameter
- * "act" (include/exl3_abi.h), every declaration, f16 included: a kernel row constrains "act" to the modes it
+ * "act" (include/exl3i_abi.h), every declaration, f16 included: a kernel row constrains "act" to the modes it
  * computes, so a weight is never served in a mode it was not chosen for -- with no row for its mode the load fails
  * by name. A value this header does not parse is refused (RAD_E_FORMAT), never read as f16. */
 #ifndef EXL3_ACT_H
