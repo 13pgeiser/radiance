@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <cstdlib>
 #include <mutex>
+#include <atomic>
 
 #include "exl3r4d_common.hip.h"
 #include "exl3i_rate.hip.h"
@@ -634,20 +635,51 @@ static const void* wdec_fn() { return (const void*)exl3i_wdec_kernel<R>; }
 #define EXL3I_KCTR_SLOTS 64
 #define EXL3I_KCTR_N 4096
 static __device__ unsigned exl3i_kctr[EXL3I_KCTR_SLOTS * EXL3I_KCTR_N];
+// The lookup runs inside every step launch (exl3i_mad.hip.h, the nt launch), so it reads without the mutex: an entry is
+// published once, its tag last with release, and never changes afterwards. An add still takes the mutex: it probes the
+// table again (a duplicate raced in), appends at its probe path's first empty slot, and keeps the old bounds (1024
+// entries, 64 slots a device, the same hand-out order). A tag's low bit is 1: 0 marks an empty slot.
 static unsigned* exl3i_kctr_for(void* stream, const void* key) {
+  struct Ent { std::atomic<uintptr_t> tag; int dev; void* s; const void* k; unsigned* p; };
+  enum { TAB = 2048, MAX = 1024 };
   static std::mutex mu;
-  static struct { int dev; void* s; const void* k; unsigned* p; } tab[1024];
+  static Ent tab[TAB];
   static int n = 0, used[64];   // used[dev]: slots handed out on that device
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
-  std::lock_guard<std::mutex> g(mu);
-  for (int i = 0; i < n; i++)
-    if (tab[i].dev == dev && tab[i].s == stream && tab[i].k == key) return tab[i].p;
-  if (n == 1024 || used[dev] == EXL3I_KCTR_SLOTS) return nullptr;
+  const uintptr_t h = (uintptr_t)dev * 0x9E3779B97F4A7C15ull ^ (uintptr_t)stream ^ (uintptr_t)key * 0xFF51AFD7ED558CCDull;
+  uintptr_t tg = h * 0xC2B2AE3D27D4EB4Full;   // a mix of dev / stream / key: the tag probes on
+  tg ^= tg >> 29;
+  tg |= 1;
+  int j = (int)(tg & (TAB - 1));
+  for (;;) {   // the read path: a probe of published entries, no lock
+    const Ent& e = tab[j];
+    const uintptr_t t = e.tag.load(std::memory_order_acquire);   // the fields are visible once the tag is
+    if (!t) break;
+    if (t == tg && e.dev == dev && e.s == stream && e.k == key) return e.p;
+    j = (j + 1) & (TAB - 1);
+    if (j == (int)(tg & (TAB - 1))) return nullptr;   // the probe came round: no empty slot, so not in the table
+  }
+  std::lock_guard<std::mutex> g(mu);   // an add: probe again under the lock, then append
+  int i = (int)(tg & (TAB - 1));
+  for (;;) {
+    const Ent& e = tab[i];
+    const uintptr_t t = e.tag.load(std::memory_order_relaxed);
+    if (!t) break;
+    if (t == tg && e.dev == dev && e.s == stream && e.k == key) return e.p;
+    i = (i + 1) & (TAB - 1);
+    if (i == (int)(tg & (TAB - 1))) return nullptr;
+  }
+  if (n == MAX || used[dev] == EXL3I_KCTR_SLOTS) return nullptr;
   void* base = nullptr;
   if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_kctr)) != hipSuccess || !base) return nullptr;
-  tab[n] = {dev, stream, key, (unsigned*)base + (size_t)used[dev]++ * EXL3I_KCTR_N};
-  return tab[n++].p;
+  tab[i].dev = dev;
+  tab[i].s = stream;
+  tab[i].k = key;
+  tab[i].p = (unsigned*)base + (size_t)used[dev]++ * EXL3I_KCTR_N;
+  tab[i].tag.store(tg, std::memory_order_release);   // published: a reader of this tag sees the fields
+  ++n;
+  return tab[i].p;
 }
 
 template <class R>
