@@ -144,7 +144,11 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * 128 rows of GEMM, and the ops read the rank's gate and beta as column views of the full output (step). */
         RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.ssm_ab.weight", l), cfg.ab_rows, g.n_embd,
                                       RAD_SHARD_NONE, grp_layer(l), 0, nullptr, &wt_ab, g.world));
-        if (!wt_ab.is_exl3) return RAD_E_FORMAT;
+        if (!wt_ab.is_exl3) {
+            fprintf(stderr, "radiance: blk.%d.ssm_ab.weight is not an exl3i weight (the fused a | b is one jointly "
+                             "quantized record)\n", l);
+            return RAD_E_FORMAT;
+        }
     } else {
         w_a = decl_w(b, nm.f("blk.%d.ssm_a.weight", l), RAD_BF16, {cfg.a_rows, g.n_embd},
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));

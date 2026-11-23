@@ -22,9 +22,18 @@ struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int 
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
 static int EXPERTS_PLAIN = 0;   /* the routed build's refusal class: the experts' encoding answers plain bf16 */
+static int PLAIN_AB = 0;   /* test_ab's refusal case: with it set, an ssm_ab's second encoding read answers plain */
+static int AB_READS = 0;   /* ssm_ab reads since PLAIN_AB was set: the first is the geometry pre-pass, the second the block's */
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
     for (int i = 0; source && i < N_V3; ++i)
         if (!std::strcmp(source, V3_WEIGHTS[i].name)) {
+            if (PLAIN_AB && std::strstr(source, ".ssm_ab.") && ++AB_READS > 1) {
+                /* the pre-pass mapped the layer from an exl3i answer, this read (the block's) is not one */
+                *out = rad_enc_plain(RAD_BF16);
+                if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
+                if (rank) *rank = 2;
+                return RAD_OK;
+            }
             if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
             if (rank) *rank = 2;
             const int s = V3_WEIGHTS[i].r16 ? exl3i_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
@@ -1040,7 +1049,22 @@ void test_ab() {
         RadBuilder b2{};
         assert(qwen35_exl3::declare(&b2, &m, &ctx) == RAD_E_SHAPE);
         for (auto& w : v3) if (std::strstr(w.name, "ssm_ab")) w.rows = 128;
-        printf("  -> OK (refused: an act mode other than qkv / z's, a 256-row ssm_ab)\n");
+        /* the plan read ssm_ab as exl3i (the layer fuses) but the block's read answers plain: the GDN's guard
+         * refuses by name, RAD_E_FORMAT, and the captured stderr carries the name and the reason */
+        AB_READS = 0; PLAIN_AB = 1;
+        RadBuilder b3{};
+        int s_ab = 0;
+        std::string err_ab;
+        {
+            AbStderr ce;
+            s_ab = qwen35_exl3::declare(&b3, &m, &ctx);
+            err_ab = ce.text();
+        }
+        PLAIN_AB = 0;
+        assert(s_ab == RAD_E_FORMAT);
+        assert(err_ab.find("blk.0.ssm_ab.weight") != std::string::npos);
+        assert(err_ab.find("not an exl3i weight") != std::string::npos);
+        printf("  -> OK (refused: an act mode other than qkv / z's, a 256-row ssm_ab, a plain ssm_ab naming blk.0.ssm_ab.weight)\n");
     }
 
     /* TP2: ssm_ab serves whole on every rank (its a / b rows are not a slice of the trellis record); the rank's gate and
