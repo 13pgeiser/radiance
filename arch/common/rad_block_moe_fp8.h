@@ -536,7 +536,7 @@ struct MoeFP8 {
                                                  nullptr };
     /* Per projection (gate_up, down) under expert_exl3i: the rate (m / 16, and its canonical text for the op) and
      * the codebook's name, and the runs: one run a plane, each the even experts then the odd ones, declared in
-     * that order so a (plane, parity) table is RAD_WTAB(first, ne / 2). */
+     * that order so a (plane, class) table is RAD_WTAB(first, ne / 2). */
     int         x3_m[2]  = { 0, 0 };
     char        x3_rate[2][16] = { "", "" };
     const char* x3_cb[2] = { nullptr, nullptr };
