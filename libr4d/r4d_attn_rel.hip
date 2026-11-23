@@ -6,11 +6,14 @@
  *   logit_j = scale * q . k_j + bias_j  (the bias is not scaled)
  *   out     = sum_j exp(logit_j) v_j / (exp(sink) + sum_j exp(logit_j))
  *
- * Three kernels serve the shape cleanly across every regime:
+ * Four kernels serve the shape across every regime:
  *   1. GQA-shared split-KV decode/verify (`rel_dec_kernel` + `rel_merge_kernel`, 128 threads,
  *      BK=32): one (tok, kh, split) block covers every gqa<=8 query head, so K and V load once.
  *      Splits follow the live key bound, at least eight tiles each, up to the scratch budget.
  *      The merge walks those partials 32 a wave.
+ *   1b. Packed verify (`rel_vfy_kernel` + the same merge): a verify of two or more rows a sequence
+ *      makes each (row, group head) a WMMA column of one (sequence, kh, split) block, so the rows
+ *      share every K and V tile instead of each walking the cache on its own.
  *   2. WMMA prefill (`rel_wmma_kernel`, 256 threads / 8 waves, BQ=128): stages 16-key paged tiles
  *      and touched rel_proj columns into bank-conflict-free LDS and executes S^T = K*Q^T,
  *      relative bias, and O^T = V^T*P^T via RDNA4 16x16x16 WMMA.
@@ -1267,6 +1270,437 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
     }
 }
 
+/* Packed verify: rel_wmma_kernel's tile walk for a verify's few rows. The decode kernel gives each
+ * verify row its own blocks, and each scores the group's heads one key at a time, so eight rows
+ * cost eight times one. Here a block is one sequence's verify rows for one KV head, and a WMMA
+ * column is a (row, head of the group) pair, qrow = row * gqa + head: every row and head shares each
+ * staged K and V tile. blockIdx.z takes a contiguous run of the key tiles and, when there is more
+ * than one split, leaves rel_dec_body's partial for rel_merge_kernel. A column's position, masks and
+ * bias distance follow its row (prow). Kept apart from rel_wmma_kernel: sharing one body moved the
+ * prefill's code and cost it 3-5%. */
+template <bool I8, bool DR16>
+__device__ __forceinline__ void rel_vfy_body(RelArgs A) {
+    constexpr int ESZ = I8 ? 1 : 2;
+    constexpr int SLOT = 2 * kHd * ESZ + (I8 ? 4 : 0);
+    constexpr int CW = 16 / ESZ;
+    constexpr int NCH = kHd / CW;
+    constexpr int NKI = 16 * NCH;
+    constexpr int NVI = 8 * NCH;
+    constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
+    constexpr int VPT = (NVI + kWThreads - 1) / kWThreads;
+
+    __shared__ uint4    s_k[16 * kWKS / 16];
+    __shared__ uint4    s_vt[kHd * kWVS / 16];
+    alignas(16) __shared__ uint16_t s_rp[kWBQ + 16][DR16 ? 24 : 66]; /* 24 shorts: 16B aligned + zero bank conflicts */
+    __shared__ uint16_t s_r[DR16 ? 1 : kWBQ][DR16 ? 1 : 66];
+    __shared__ float    s_bias[DR16 ? (kWThreads / 32) : 1][DR16 ? 16 : 1][DR16 ? 33 : 1];
+    __shared__ unsigned s_sc[I8 ? 16 : 1];
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int gqa = (int)A.gqa;
+    const int s = (int)blockIdx.x, kh = (int)blockIdx.y, sp = (int)blockIdx.z;
+    if (s >= A.n_seq) return;
+    int tokb, qlen;
+    if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
+    else      { tokb = s * (int)A.q_len; qlen = (int)A.q_len; }
+    const int ctx = A.seqused[s];
+    /* The launch keeps qlen * gqa within the block's 128 columns. */
+    const int npos = imin(kWBQ, imax(0, qlen) * gqa);
+    if (npos <= 0) return;
+
+    const int tok0 = tokb;
+    const int qbase = ctx - qlen;
+    const int plast = qbase + qlen - 1;
+    const int causal = A.causal, window = (int)A.window;
+    int hi = causal ? plast + 1 : ctx;
+    if (!causal && window > 0) hi = imin(hi, plast + window);
+    hi = imin(imin(hi, ctx), (int)A.max_blocks * 16);
+    const int lo = window > 0 ? imax(0, qbase - window + 1) : 0;
+    const int lo_a = lo & ~15;
+    const int nkt = hi > lo_a ? (hi - lo_a + 15) / 16 : 0;
+    /* This split's key tiles [kt0, kt1). */
+    const int per = (nkt + A.n_split - 1) / A.n_split;
+    const int kt0 = imin(nkt, sp * per), kt1 = imin(nkt, kt0 + per);
+
+    const float kds = (!I8 && A.kdes) ? A.kdes[(long long)s * A.kv_heads + kh] : 1.0f;
+    const float vds = (!I8 && A.vdes) ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
+    const float sscale = A.scale * kds;
+    constexpr float kLog2e = 1.4426950408889634f;
+
+    /* This lane's column, its row and head, and its Q^T fragment (all 128 dims). pw is the first
+     * row of this wave's columns, where its 32-distance bias window starts. A wave with no columns
+     * (wact false) only stages. */
+    const int n = lane & 15, h = lane >> 4;
+    const int qrow = wave * 16 + n;
+    const bool rval = qrow < npos;
+    const int prow = (rval ? qrow : 0) / gqa;
+    const int head = kh * gqa + (rval ? qrow : 0) % gqa;
+    const int pw = (wave * 16) / gqa;
+    const int pos = qbase + prow;
+    const bool wact = wave * 16 < npos;
+
+    rel_v8s rf{};
+    if constexpr (DR16) {
+        const uint16_t* rp_q = (const uint16_t*)A.r + (long long)(tok0 + prow) * A.r_rs +
+                               (long long)head * A.r_hs + 8 * h;
+        rf = __builtin_bit_cast(rel_v8s, rval ? ld_u4(rp_q) : make_uint4(0u, 0u, 0u, 0u));
+    } else {
+        for (int qr = wave; qr < npos; qr += kWThreads / 32) {
+            const uint16_t* rq = (const uint16_t*)A.r + (long long)(tok0 + qr / gqa) * A.r_rs +
+                                 (long long)(kh * gqa + qr % gqa) * A.r_hs;
+            if (lane < A.d_rel) s_r[qr][lane] = rq[lane];
+            if (A.d_rel > 32 && lane + 32 < A.d_rel) s_r[qr][lane + 32] = rq[lane + 32];
+        }
+        __syncthreads();
+    }
+
+    rel_v8s qf[kHd / 16];
+    {
+        const uint16_t* qp = (const uint16_t*)A.q + (long long)(tok0 + prow) * A.q_rs +
+                             (long long)head * A.q_hs + 8 * h;
+#pragma unroll
+        for (int kc = 0; kc < kHd / 16; ++kc) {
+            const uint4 w = rval ? ld_u4(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
+            qf[kc] = __builtin_bit_cast(rel_v8s, w);
+        }
+    }
+    rel_v8f oacc[kHd / 16];
+#pragma unroll
+    for (int mc = 0; mc < kHd / 16; ++mc)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) oacc[mc][e] = 0.0f;
+
+    /* Start m = -inf, l = 0 to match zero-visible-keys == 0.0f contract; fold sink after loop. */
+    float m = -__builtin_inff(), l = 0.0f;
+
+    uint4 pk[KPT], pv[VPT][2];
+    unsigned psc = 0u;
+    bool pre_ok = false;
+    auto fetch = [&](int kt) __attribute__((always_inline)) {
+        const int k0 = lo_a + kt * 16, lb = k0 >> 4;
+        int blk = -1;
+        if (lb < A.max_blocks && k0 < hi) blk = A.bt[(long long)s * A.bt_rs + lb];
+        pre_ok = blk >= 0;
+        const uint8_t* base = A.kv + ((long long)(blk >= 0 ? blk : 0) * A.sb + (long long)kh * A.sh) * ESZ;
+#pragma unroll
+        for (int j = 0; j < KPT; ++j) {
+            const int idx = tid + j * kWThreads;
+            pk[j] = make_uint4(0u, 0u, 0u, 0u);
+            if (pre_ok && idx < NKI) {
+                const int key = idx / NCH, ch = idx - key * NCH;
+                pk[j] = ld_u4(base + key * SLOT + ch * 16);
+            }
+        }
+        if constexpr (I8) {
+            psc = 0u;
+            if (pre_ok && tid < 16) psc = ld_u32(base + tid * SLOT + 2 * kHd);
+        }
+#pragma unroll
+        for (int j = 0; j < VPT; ++j) {
+            const int idx = tid + j * kWThreads;
+            pv[j][0] = pv[j][1] = make_uint4(0u, 0u, 0u, 0u);
+            if (pre_ok && idx < NVI) {
+                const int kp = idx & 7, ch = idx >> 3;
+                const uint8_t* v0 = base + (2 * kp) * SLOT + kHd * ESZ + ch * 16;
+                pv[j][0] = ld_u4(v0);
+                pv[j][1] = ld_u4(v0 + SLOT);
+            }
+        }
+    };
+
+    const uint16_t* rp16 = (const uint16_t*)A.rp;
+    uint8_t* kb = (uint8_t*)s_k;
+    uint8_t* vb = (uint8_t*)s_vt;
+    if (kt0 < kt1) fetch(kt0);
+    for (int kt = kt0; kt < kt1; ++kt) {
+        const int k0 = lo_a + kt * 16;
+        const bool tok = pre_ok;
+        lds_barrier();
+
+        /* Stage K: [key][dim] as bf16 */
+#pragma unroll
+        for (int j = 0; j < KPT; ++j) {
+            const int idx = tid + j * kWThreads;
+            if (idx < NKI) {
+                const int key = idx / NCH, ch = idx - key * NCH;
+                const int kk = k0 + key;
+                const bool keep = tok && kk >= lo && kk < hi;
+                const uint4 w = keep ? pk[j] : make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (I8) {
+                    unsigned hb[16];
+                    i8x16_bf16(w, hb);
+                    uint4* dst = (uint4*)(kb + key * kWKS + ch * 32);
+                    dst[0] = make_uint4(hb[0] | (hb[1] << 16), hb[2] | (hb[3] << 16),
+                                        hb[4] | (hb[5] << 16), hb[6] | (hb[7] << 16));
+                    dst[1] = make_uint4(hb[8] | (hb[9] << 16), hb[10] | (hb[11] << 16),
+                                        hb[12] | (hb[13] << 16), hb[14] | (hb[15] << 16));
+                } else {
+                    *(uint4*)(kb + key * kWKS + ch * 16) = w;
+                }
+            }
+        }
+        if constexpr (I8) {
+            if (tid < 16) s_sc[tid] = psc;
+        }
+        /* Stage V: [dim][key] as f16 */
+#pragma unroll
+        for (int j = 0; j < VPT; ++j) {
+            const int idx = tid + j * kWThreads;
+            if (idx < NVI) {
+                const int kp = idx & 7, ch = idx >> 3;
+                const int ka = k0 + 2 * kp, kb1 = ka + 1;
+                const uint4 wa = (tok && ka >= lo && ka < hi) ? pv[j][0] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 wb = (tok && kb1 >= lo && kb1 < hi) ? pv[j][1] : make_uint4(0u, 0u, 0u, 0u);
+                unsigned d[CW];
+                if constexpr (I8) {
+                    const unsigned ia[4] = { wa.x, wa.y, wa.z, wa.w };
+                    const unsigned ib[4] = { wb.x, wb.y, wb.z, wb.w };
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float fa[4], fb[4];
+                        kv8x4<true>(ia[q], fa);
+                        kv8x4<true>(ib[q], fb);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) d[q * 4 + e] = f16x2_exact(fa[e], fb[e]);
+                    }
+                } else {
+                    unsigned ha[8], hb2[8];
+                    bf16x8_f16(wa, ha);
+                    bf16x8_f16(wb, hb2);
+#pragma unroll
+                    for (int e = 0; e < CW; ++e) d[e] = ha[e] | (hb2[e] << 16);
+                }
+                const int rot = 2 * ((lane >> 3) & 3);
+                unsigned* col = (unsigned*)(vb + (ch * CW) * kWVS) + kp;
+#pragma unroll
+                for (int t = 0; t < CW; ++t) {
+                    const unsigned v0 = d[t], v2 = d[(t + 2) % CW], v4 = d[(t + 4) % CW],
+                                   v6 = d[(t + 6) % CW];
+                    const unsigned v = rot == 0 ? v0 : rot == 2 ? v2 : rot == 4 ? v4 : v6;
+                    const int e = (t + rot) % CW;
+                    col[e * (kWVS / 4)] = v;
+                }
+            }
+        }
+        /* Stage rel_proj columns [d_min .. d_min + kWBQ + 14] (plus zero tail row for DR16 WMMA). */
+        const int d_min = qbase - (k0 + 15);
+        const int d_max = plast - k0;
+        const bool need_rp = tok && d_max >= 0 && d_min < (int)A.extent;
+        if constexpr (DR16) {
+            if (need_rp && tid < kWBQ + 16) {
+                const int dist = d_min + tid;
+                const bool dv = tid < kWBQ + 15 && dist >= 0 && dist < (int)A.extent;
+                uint32_t w0[4], w1[4];
+                if (dv) {
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const uint32_t lo0 = rp16[(long long)(2 * p) * A.rp_c + dist];
+                        const uint32_t hi0 = rp16[(long long)(2 * p + 1) * A.rp_c + dist];
+                        w0[p] = lo0 | (hi0 << 16);
+                        const uint32_t lo1 = rp16[(long long)(8 + 2 * p) * A.rp_c + dist];
+                        const uint32_t hi1 = rp16[(long long)(9 + 2 * p) * A.rp_c + dist];
+                        w1[p] = lo1 | (hi1 << 16);
+                    }
+                } else {
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) w0[p] = w1[p] = 0u;
+                }
+                *(uint4*)(&s_rp[tid][0]) = make_uint4(w0[0], w0[1], w0[2], w0[3]);
+                *(uint4*)(&s_rp[tid][8]) = make_uint4(w1[0], w1[1], w1[2], w1[3]);
+            }
+        } else {
+            if (need_rp && tid < kWBQ + 15) {
+                const int dist = d_min + tid;
+                const bool dv = dist >= 0 && dist < (int)A.extent;
+                for (int c = 0; c < (int)A.d_rel; ++c)
+                    s_rp[tid][c] = dv ? rp16[(long long)c * A.rp_c + dist] : 0;
+            }
+        }
+        lds_barrier();
+        if (kt + 1 < kt1) fetch(kt + 1);
+        if constexpr (DR16) {
+            if (need_rp) {
+                if (wact) {
+                    rel_v8f b0 = {}, b1 = {};
+                    const uint4 a0 = ld_u4(&s_rp[pw + n][8 * h]);
+                    const uint4 a1 = ld_u4(&s_rp[pw + 16 + n][8 * h]);
+                    b0 = wmma_bf16(__builtin_bit_cast(rel_v8s, a0), rf, b0);
+                    b1 = wmma_bf16(__builtin_bit_cast(rel_v8s, a1), rf, b1);
+                    float* sb = &s_bias[wave][n][0];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        sb[8 * h + e]      = b0[e];
+                        sb[16 + 8 * h + e] = b1[e];
+                    }
+                }
+                lds_barrier();
+            }
+        }
+        /* A wave with no columns only stages: its scores would all be masked. No barrier below. */
+        if (!wact) continue;
+
+        /* S^T = K * Q^T over all 128 dims (8 WMMAs, NS=1). */
+        rel_v8f sacc;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
+        {
+            const uint8_t* ka = kb + n * kWKS + (8 * h) * 2;
+#pragma unroll
+            for (int kc = 0; kc < kHd / 16; ++kc)
+                sacc = wmma_bf16(__builtin_bit_cast(rel_v8s, *(const uint4*)(ka + kc * 32)),
+                                 qf[kc], sacc);
+        }
+
+        if constexpr (I8) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                sacc[e] *= (float)__builtin_bit_cast(
+                    _Float16, (unsigned short)(s_sc[8 * h + e] & 0xffffu));
+        }
+
+        /* Add relative bias r[qrow] . rp[:, dist] and convert score to log2 domain. */
+        float sv[8], mx = -__builtin_inff();
+        const int u0 = prow + 15 - 8 * h;
+        const int d_rel = (int)A.d_rel;
+        const bool interior = rval && tok && k0 >= lo && (k0 + 15) < hi &&
+                              (!causal || (k0 + 15) <= pos) &&
+                              (window <= 0 || (pos - k0 < window && (causal || (k0 + 15) - pos < window)));
+        bool fast = false;
+        if (interior && !need_rp) {
+            const float sscale_l2 = sscale * kLog2e;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                sv[e] = sacc[e] * sscale_l2;
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+            fast = true;
+        } else if constexpr (DR16) {
+            if (interior && need_rp && (pos - (k0 + 15)) >= 0 && (pos - k0) < (int)A.extent) {
+                const float* sb = &s_bias[wave][n][0];
+                const int m0 = 15 + (prow - pw) - 8 * h;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    sv[e] = (sacc[e] * sscale + sb[m0 - e]) * kLog2e;
+                    mx = __builtin_fmaxf(mx, sv[e]);
+                }
+                fast = true;
+            }
+        }
+        if (!fast) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int kk = k0 + 8 * h + e;
+                bool vis = rval && tok && kk >= lo && kk < hi;
+                if (causal) vis = vis && kk <= pos;
+                if (window > 0) vis = vis && (pos - kk < window) && (causal || kk - pos < window);
+                if (vis) {
+                    float bias = 0.0f;
+                    const int dist = pos - kk;
+                    if (need_rp && dist >= 0 && dist < (int)A.extent) {
+                        const int u = u0 - e;
+                        if constexpr (DR16) {
+                            bias = s_bias[wave][n][15 + (prow - pw) - 8 * h - e];
+                        } else {
+                            for (int c = 0; c < d_rel; ++c)
+                                bias += bf(s_r[qrow][c]) * bf(s_rp[u][c]);
+                        }
+                    }
+                    sv[e] = (sacc[e] * sscale + bias) * kLog2e;
+                } else {
+                    sv[e] = -__builtin_inff();
+                }
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+        }
+        mx = __builtin_fmaxf(mx, wshfl_xor(mx, 16));
+        const float mn = __builtin_fmaxf(m, mx);
+        const float corr = mn == -__builtin_inff() ? 1.0f : (m == -__builtin_inff() ? 0.0f : ex2(m - mn));
+        float ps = 0.0f;
+        rel_v8h pf;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float pe = (sv[e] == -__builtin_inff() || mn == -__builtin_inff())
+                                 ? 0.0f
+                                 : ex2(sv[e] - mn);
+            pf[e] = (_Float16)pe;
+            ps += (float)pf[e];
+        }
+        l = l * corr + ps;
+        m = mn;
+        if constexpr (I8) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float pe = (float)pf[e];
+                const float vs = (float)__builtin_bit_cast(
+                    _Float16, (unsigned short)(s_sc[8 * h + e] >> 16));
+                pf[e] = pe != 0.0f ? (_Float16)(pe * vs) : (_Float16)0.0f;
+            }
+        }
+        const uint8_t* va = vb + n * kWVS + h * 16;
+        if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
+#pragma unroll
+            for (int mc = 0; mc < kHd / 16; ++mc) oacc[mc] *= corr;
+        }
+#pragma unroll
+        for (int mc = 0; mc < kHd / 16; ++mc)
+            oacc[mc] = wmma_f16(__builtin_bit_cast(rel_v8h, *(const uint4*)(va + mc * 16 * kWVS)),
+                                pf, oacc[mc]);
+    }
+
+    const float lt2 = l + wshfl_xor(l, 16);
+    if (A.n_split > 1) {
+        /* rel_dec_body's partial: the unnormalised sum with the value descale, m in natural
+         * units, the denominator. An empty split leaves -inf, 0 and zeros. */
+        if (rval) {
+            const long long slot =
+                (((long long)(tok0 + prow) * A.kv_heads + kh) * A.n_split + sp) * gqa + qrow % gqa;
+            float* dst = A.part + slot * (kHd + 4);
+#pragma unroll
+            for (int mc = 0; mc < kHd / 16; ++mc)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) dst[mc * 16 + 8 * h + e] = oacc[mc][e] * vds;
+            if (h == 0) {
+                dst[kHd]     = m == -__builtin_inff() ? m : m * 0.69314718055994531f;
+                dst[kHd + 1] = lt2;
+            }
+        }
+        return;
+    }
+    if (rval) {
+        uint16_t* op = (uint16_t*)A.out + (long long)(tok0 + prow) * A.o_rs +
+                       (long long)head * A.o_hs + 8 * h;
+        if (m == -__builtin_inff()) {
+#pragma unroll
+            for (int mc = 0; mc < kHd / 16; ++mc)
+                *(uint4*)(op + mc * 16) = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            const float sk_log2 = ld_bf_or_f(A.sk, A.s_f32,
+                                             (long long)(tok0 + prow) * A.s_rs +
+                                             (long long)head * A.s_hs) *
+                                  kLog2e;
+            const float mfinal = __builtin_fmaxf(m, sk_log2);
+            const float alpha = ex2(m - mfinal);
+            const float den = lt2 * alpha + ex2(sk_log2 - mfinal);
+            const float inv = den > 0.0f ? (vds * alpha) / den : 0.0f;
+#pragma unroll
+            for (int mc = 0; mc < kHd / 16; ++mc)
+                *(uint4*)(op + mc * 16) = make_uint4(
+                    pack2(oacc[mc][0] * inv, oacc[mc][1] * inv),
+                    pack2(oacc[mc][2] * inv, oacc[mc][3] * inv),
+                    pack2(oacc[mc][4] * inv, oacc[mc][5] * inv),
+                    pack2(oacc[mc][6] * inv, oacc[mc][7] * inv));
+        }
+    }
+}
+
+/* Grid (sequences, KV heads, splits); see rel_vfy_body. */
+template <bool I8, bool DR16, class CH>
+__global__ __launch_bounds__(kWThreads, 1) void rel_vfy_kernel(RelArgs A) {
+    if (CH::on) r4d_chain_wait();
+    rel_vfy_body<I8, DR16>(A);
+    if (CH::on) r4d_chain_done();
+}
+
 static inline int64_t rel_scratch_bytes() {
     return (int64_t)kRelPartBudget * kMaxGqa * (kHd + 4) * (int64_t)sizeof(float);
 }
@@ -1291,6 +1725,30 @@ static int rel_decode_splits(int pairs, int span, int wgps) {
     const int by_fill = (cards * kRelBlocksPerWgp + pairs - 1) / pairs;
     if (ns > by_fill) ns = by_fill;
     return ns < 1 ? 1 : ns;
+}
+
+/* Packed verify split count. Its partials are (row, KV head, split, head) slots, so the scratch
+ * that holds kRelPartBudget slots of kMaxGqa heads bounds the splits at rows * kv_heads * gqa. A
+ * split keeps sixteen 16-key tiles, and eight 256-thread blocks a WGP is the fill. */
+static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads, long long gqa,
+                             long long span, int wgps) {
+    const long long slots = rows * kv_heads * gqa, blocks = n_seq * kv_heads;
+    if (slots <= 0 || blocks <= 0 || span <= 1) return 1;
+    long long ns = (long long)kRelPartBudget * kMaxGqa / slots;
+    if (ns > kRelMaxSplit) ns = kRelMaxSplit;
+    const long long by_work = ((span + 15) / 16) / 16;
+    if (ns > by_work) ns = by_work;
+    const long long by_fill = ((wgps > 0 ? wgps : 32) * 8LL + blocks - 1) / blocks;
+    if (ns > by_fill) ns = by_fill;
+    return ns < 1 ? 1 : (int)ns;
+}
+
+template <bool I8, bool DR16>
+static void launch_vfy(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) {
+    if (chain)
+        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, r4dchain>), grid, dim3(kWThreads), hs, A);
+    else
+        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, R4dUnchained>), grid, dim3(kWThreads), hs, A);
 }
 
 /* Shared host side: validate geometry, dispatch WMMA prefill, split-KV decode, or fallback. */
@@ -1432,8 +1890,18 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
                                         : rad_args_geti_or(a, "max_ctx", A.max_blocks * 16);
             if (a->kv_used_max_h > 0 && a->kv_used_max_h < span) span = a->kv_used_max_h;
             const long long pairs = rows * kv_heads;
+            /* A verify (two or more rows a sequence) whose rows and group heads fit one WMMA
+             * block shares each K and V tile across them; one row stays on the decode kernel. Its
+             * 16-key tile pays a fixed staging cost the decode kernel does not, so a narrow verify
+             * (under 12 columns) takes it only over a short span: on an R9700 at gqa 3, 8 rows
+             * run 1.8-2.2x faster from 1k to 131k keys and 4 rows 1.0-1.7x, while 2 rows win
+             * 1.7x at 1k keys and lose 0.6x from 32k. */
+            const bool packed = wmma_aligned && qmax >= 2 && qmax * gqa <= kWBQ &&
+                                (qmax * gqa >= 12 || span <= 8192);
             long long ns = 1;
-            if (rows <= 32 && pairs > 0 && pairs < 128)
+            if (packed)
+                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count);
+            else if (rows <= 32 && pairs > 0 && pairs < 128)
                 ns = rel_decode_splits((int)pairs, (int)span, a->wgp_count);
             if (ns > 1 && (!a->scratch || a->scratch_bytes < rel_scratch_bytes() ||
                            !rad_ptr_aligned(a->scratch, 16)))
@@ -1445,7 +1913,17 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
 
             const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && rows <= 16;
             hipStream_t hs = (hipStream_t)stream;
-            if (i8) {
+            if (packed) {
+                const dim3 g((unsigned)n_seq, (unsigned)kv_heads, (unsigned)ns);
+                const bool dr16 = d_rel == 16;
+                if (i8) {
+                    if (dr16) launch_vfy<true, true>(chain, g, hs, A);
+                    else      launch_vfy<true, false>(chain, g, hs, A);
+                } else {
+                    if (dr16) launch_vfy<false, true>(chain, g, hs, A);
+                    else      launch_vfy<false, false>(chain, g, hs, A);
+                }
+            } else if (i8) {
                 if (chain)
                     R4D_KLAUNCH(R4D_KNAME(rel_dec_kernel<true, r4dchain>),
                                 dim3((unsigned)rows, (unsigned)kv_heads, (unsigned)ns),

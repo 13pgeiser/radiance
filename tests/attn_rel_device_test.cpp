@@ -248,6 +248,15 @@ int main(int argc, char** argv) {
           false, true, 0, 0, 250000, 262144, 32, 4, true },
         { "split 1500 keys, one kv head, five pieces", { 1 }, { 1500 }, 1, 3, 0, E,
           false, true, 0, 0, 1500, 262144, 32, 5, true },
+        /* A verify packs its rows and group heads into one WMMA block a KV head; its partials
+         * are rows * kv heads * gqa slots, which bounds the splits (21 here), and the last keys
+         * carry the bias. */
+        { "packed verify 8 rows, 10000 keys, 8 kv heads, gqa 3, split", { 8 }, { 10000 }, 8, 3, 0, E,
+          false, true, 0, 0, 10000, 262144, 32, 21, true },
+        { "packed verify int8, 4 and 7 rows, window 1024, split", { 4, 7 }, { 3000, 2500 }, 2, 3,
+          1024, E, true, true, 0, 0, 3000, 262144, 32, 4, true },
+        { "packed verify 5 rows, gqa 8 (three waves), split", { 5 }, { 4000 }, 1, 8, 0, E,
+          false, true, 0, 0, 4000, 262144, 32, 15, true },
     };
 
     int fails = 0;
