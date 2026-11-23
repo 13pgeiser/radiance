@@ -6,7 +6,7 @@
 //   A  A8 planes, every rate m = 2..128 (even), mad, [256, 256], M 512: the int8 weight plane (wdec8), the int8
 //      activations and their f32 scales (actq) byte for byte; y byte for byte against the device arithmetic's emulation
 //      (exl3i_ref_a8_gemm_dev), against the quantised operands' exact GEMM (rel rms) and x . W^T (loose)
-//   B  T2's planes (the f16 path), rates x both codebooks, M 512: the rotated rows (the region) against rotate128's
+//   B  T2's planes (the f16 path), rates x mad, M 512: the rotated rows (the region) against rotate128's
 //      transcription and the f16 weight plane against the reference, byte for byte
 //   C  the selftest matrix on the A8 row: real rows 1 / 15 / 511 / 512 / 513 / 952 / 1500 / 2048
 //      in a band declared at 2048, y bf16 / f16 / f32, a f16 / bf16 with a padded pitch, the GDN ssm_out input
