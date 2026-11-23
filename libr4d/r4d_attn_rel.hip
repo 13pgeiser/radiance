@@ -268,12 +268,45 @@ __global__ __launch_bounds__(kThr) void rel_kernel(RelArgs A) {
 /* Score a key whose K word is already in registers. A hole (have == false) writes an empty partial.
  * noinline: the caller's loads must not sink into these reductions, or each key waits on its own
  * HBM round trip. */
+/* Four bytes of an 8-byte lane word. `high` selects the upper half. All lanes call it. */
+__device__ __forceinline__ uint32_t rel_shfl_half(uint32_t lo, uint32_t hi, int src, int high) {
+    const uint32_t x = __shfl(lo, src, 32);
+    const uint32_t y = __shfl(hi, src, 32);
+    return high ? y : x;
+}
+
+/* Keep these loads issued and finished before the score, without a later wait catching the next tile. */
+__device__ __forceinline__ void rel_keep8(uint2 raw[8], uint32_t sw[8]) {
+    asm volatile("" : "+v"(raw[0].x), "+v"(raw[0].y), "+v"(raw[1].x), "+v"(raw[1].y),
+                       "+v"(raw[2].x), "+v"(raw[2].y), "+v"(raw[3].x), "+v"(raw[3].y),
+                       "+v"(raw[4].x), "+v"(raw[4].y), "+v"(raw[5].x), "+v"(raw[5].y),
+                       "+v"(raw[6].x), "+v"(raw[6].y), "+v"(raw[7].x), "+v"(raw[7].y),
+                       "+v"(sw[0]), "+v"(sw[1]), "+v"(sw[2]), "+v"(sw[3]),
+                       "+v"(sw[4]), "+v"(sw[5]), "+v"(sw[6]), "+v"(sw[7]) ::);
+}
+
+template <bool I8>
+__device__ __forceinline__ void rel_load8(const uint8_t* kv, long long base, long long jw, long long so,
+                                          int lane, uint2 raw[8], uint32_t sw[8], long long kb[8]) {
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        kb[q] = base + ((jw + q) & 15) * so;
+        if constexpr (I8) {
+            raw[q] = ld_u2(kv + kb[q] + lane * 8);
+            sw[q] = ld_u32(kv + kb[q] + 2 * kHd);
+        } else {
+            raw[q] = ld_u2(((const uint16_t*)kv) + kb[q] + lane * 4);
+            sw[q] = 0;
+        }
+    }
+}
+
 template <bool I8>
 __device__ __noinline__ void rel_dec_score_loaded(
     int lane, int gqa, int k, long long kb, long long j, long long pos, int d_rel, int extent,
-    long long rp_c, const uint16_t* rp16, float qscale, float vds, const uint8_t* kv,
+    long long rp_c, const uint16_t* rp16, float qscale, float vds,
     float s_q[][kHd], float s_r[][kMaxDRel], float s_sc[][kDecBK], long long* s_kb, float* s_vs,
-    uint32_t w0, uint32_t w1, bool have) {
+    uint32_t w0, uint32_t w1, uint32_t scale_w, bool have) {
     if (!have) {
         if (lane == 0) {
             for (int g = 0; g < gqa; ++g) s_sc[g][k] = -__builtin_inff();
@@ -294,7 +327,9 @@ __device__ __noinline__ void rel_dec_score_loaded(
         kf[2] = bf((uint16_t)(w1 & 0xffffu));
         kf[3] = bf((uint16_t)(w1 >> 16));
     }
-    const float ks = key_scale<I8>(kv, kb, 1.0f, 0) * qscale;
+    /* scale_w is the two f16 scales, already loaded. A load here would wait out the caller's burst. */
+    const float ks = (I8 ? f16_to_f32((uint16_t)(scale_w & 0xffffu)) : 1.0f) * qscale;
+    const float vs = I8 ? f16_to_f32((uint16_t)(scale_w >> 16)) * vds : vds;
     const long long dist = pos - j;
     const bool has_bias = dist >= 0 && dist < extent;
     const float rp0 = (has_bias && lane < d_rel) ? bf(rp16[(long long)lane * rp_c + dist]) : 0.0f;
@@ -312,7 +347,7 @@ __device__ __noinline__ void rel_dec_score_loaded(
     }
     if (lane == 0) {
         s_kb[k] = kb;
-        s_vs[k] = key_scale<I8>(kv, kb, vds, 1);
+        s_vs[k] = vs;
     }
 }
 
@@ -326,6 +361,7 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
     __shared__ float     s_alpha[kMaxGqa];
     __shared__ long long s_kb[kDecBK];
     __shared__ float     s_vs[kDecBK];
+    __shared__ float     s_part[4][kHd];
     __shared__ int       s_hole;
 
     const int tok = (int)blockIdx.x, kh = (int)blockIdx.y, sp = (int)blockIdx.z;
@@ -377,43 +413,66 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
     for (int g = 0; g < kMaxGqa; ++g) acc[g] = 0.0f;
 
     const uint16_t* rp16 = (const uint16_t*)A.rp;
+    uint2 pend_raw[8] = {};
+    uint32_t pend_sw[8] = {};
+    long long pend_kb[8] = {};
+    long long pend_j = -1;
 
     for (long long kt = sp; kt < nkt; kt += A.n_split) {
         const long long j0 = lo + kt * kDecBK;
 
-        /* A full 32-key tile is page-aligned, so each wave's eight keys are one page. Load four
-         * K words, then score them in a call the loads cannot sink into. A holed or partial tile
-         * keeps the one-key loop. */
+        /* A full 32-key tile is page-aligned, so each wave's eight keys are one page. A wave
+         * pulls 8 bytes a lane: int8 is the key and the value together (bytes 0-255), bf16 is the
+         * key. A holed or partial tile keeps the one-key loop. */
         const bool tile_full = ((j0 & 31) == 0) && (j0 + kDecBK <= hi);
         const long long jw = j0 + (long long)wave * 8;
         const long long blk = (tile_full && jw < hi) ? A.bt[s * A.bt_rs + (jw >> 4)] : -1;
+        uint2 raw[8];
+        uint32_t sw[8];
+        long long kb8[8];
         if (tile_full && blk >= 0) {
             const long long base = blk * A.sb + (long long)kh * A.sh;
-            for (int group = 0; group < 2; ++group) {
-                uint32_t w0[4], w1[4];
+            if (pend_j == j0) {
+                rel_keep8(pend_raw, pend_sw);
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const long long kb = base + ((jw + group * 4 + q) & 15) * A.so;
-                    if constexpr (I8) {
-                        w0[q] = ld_u32(A.kv + kb + lane * 4);
-                        w1[q] = 0;
-                    } else {
-                        const uint2 w = ld_u2(((const uint16_t*)A.kv) + kb + lane * 4);
-                        w0[q] = w.x;
-                        w1[q] = w.y;
+                for (int q = 0; q < 8; ++q) {
+                    raw[q] = pend_raw[q];
+                    sw[q] = pend_sw[q];
+                    kb8[q] = pend_kb[q];
+                }
+            } else {
+                rel_load8<I8>(A.kv, base, jw, A.so, lane, raw, sw, kb8);
+                rel_keep8(raw, sw);
+            }
+            pend_j = -1;
+            {
+                const long long jn = j0 + A.n_split * kDecBK;
+                if ((jn & 31) == 0 && jn + kDecBK <= hi && kt + A.n_split < nkt) {
+                    const long long jnw = jn + (long long)wave * 8;
+                    const long long nblk = jnw < hi ? A.bt[s * A.bt_rs + (jnw >> 4)] : -1;
+                    if (nblk >= 0) {
+                        rel_load8<I8>(A.kv, nblk * A.sb + (long long)kh * A.sh, jnw, A.so, lane,
+                                      pend_raw, pend_sw, pend_kb);
+                        pend_j = jn;
                     }
                 }
+            }
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const int k = wave * 8 + group * 4 + q;
-                    const long long j = jw + group * 4 + q;
-                    const long long kb = base + (j & 15) * A.so;
-                    rel_dec_score_loaded<I8>(lane, gqa, k, kb, j, pos, (int)A.d_rel, (int)A.extent,
-                                             A.rp_c, rp16, qscale, vds, A.kv, s_q, s_r, s_sc, s_kb,
-                                             s_vs, w0[q], w1[q], true);
+            for (int q = 0; q < 8; ++q) {
+                uint32_t w0, w1;
+                if constexpr (I8) {
+                    w0 = rel_shfl_half(raw[q].x, raw[q].y, lane >> 1, lane & 1);
+                    w1 = 0;
+                } else {
+                    w0 = raw[q].x;
+                    w1 = raw[q].y;
                 }
+                rel_dec_score_loaded<I8>(lane, gqa, wave * 8 + q, kb8[q], jw + q, pos, (int)A.d_rel,
+                                         (int)A.extent, A.rp_c, rp16, qscale, vds, s_q, s_r, s_sc,
+                                         s_kb, s_vs, w0, w1, sw[q], true);
             }
         } else {
+            pend_j = -1;
             if (tile_full && lane == 0) s_hole = 1;
             for (int q = 0; q < 8; ++q) {
                 const int k = wave * 8 + q;
@@ -423,18 +482,20 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
                     const long long pb = A.bt[s * A.bt_rs + (j >> 4)];
                     if (pb >= 0) kb = pb * A.sb + (long long)kh * A.sh + (j & 15) * A.so;
                 }
-                uint32_t w0 = 0, w1 = 0;
+                uint32_t w0 = 0, w1 = 0, sw = 0;
                 if (kb >= 0) {
-                    if constexpr (I8) w0 = ld_u32(A.kv + kb + lane * 4);
-                    else {
+                    if constexpr (I8) {
+                        w0 = ld_u32(A.kv + kb + lane * 4);
+                        sw = ld_u32(A.kv + kb + 2 * kHd);
+                    } else {
                         const uint2 w = ld_u2(((const uint16_t*)A.kv) + kb + lane * 4);
                         w0 = w.x;
                         w1 = w.y;
                     }
                 }
                 rel_dec_score_loaded<I8>(lane, gqa, k, kb, j, pos, (int)A.d_rel, (int)A.extent,
-                                         A.rp_c, rp16, qscale, vds, A.kv, s_q, s_r, s_sc, s_kb,
-                                         s_vs, w0, w1, kb >= 0);
+                                         A.rp_c, rp16, qscale, vds, s_q, s_r, s_sc, s_kb,
+                                         s_vs, w0, w1, sw, kb >= 0);
             }
         }
         lds_barrier();
@@ -461,33 +522,55 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
         }
         lds_barrier();
 
-        /* Stage 3. A full tile has no holes, so four V loads have nothing to branch on. */
+        /* Stage 3. Previous partials take the new max. A full tile's value was loaded 8 bytes
+         * a lane; each lane holds four elements of its wave's keys and hands them to the thread
+         * that owns the element. */
         for (int g = 0; g < gqa; ++g) acc[g] *= s_alpha[g];
         if (tile_full && s_hole == 0) {
-            for (int k0 = 0; k0 < kDecBK; k0 += 4) {
-                long long kb4[4];
-                float vs4[4];
+            uint2 vraw[8];
+            if constexpr (!I8) {
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    kb4[q] = s_kb[k0 + q];
-                    vs4[q] = s_vs[k0 + q];
-                }
-                uint32_t raw[4];
+                for (int q = 0; q < 8; ++q)
+                    vraw[q] = ld_u2(((const uint16_t*)A.kv) + s_kb[wave * 8 + q] + kHd + lane * 4);
+                asm volatile("" : "+v"(vraw[0].x), "+v"(vraw[0].y), "+v"(vraw[1].x), "+v"(vraw[1].y),
+                                   "+v"(vraw[2].x), "+v"(vraw[2].y), "+v"(vraw[3].x), "+v"(vraw[3].y),
+                                   "+v"(vraw[4].x), "+v"(vraw[4].y), "+v"(vraw[5].x), "+v"(vraw[5].y),
+                                   "+v"(vraw[6].x), "+v"(vraw[6].y), "+v"(vraw[7].x), "+v"(vraw[7].y) ::);
+            }
+            for (int g = 0; g < gqa; ++g) {
+                float tv0 = 0.f, tv1 = 0.f, tv2 = 0.f, tv3 = 0.f;
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    if constexpr (I8)
-                        raw[q] = (uint32_t)(uint8_t)A.kv[kb4[q] + kHd + t];
-                    else
-                        raw[q] = ((const uint16_t*)A.kv)[kb4[q] + kHd + t];
+                for (int q = 0; q < 8; ++q) {
+                    const int k = wave * 8 + q;
+                    const float vs = s_vs[k];
+                    const float w = s_sc[g][k];
+                    uint32_t vw0, vw1;
+                    if constexpr (I8) {
+                        vw0 = rel_shfl_half(raw[q].x, raw[q].y, 16 + (lane >> 1), lane & 1);
+                        vw1 = 0;
+                    } else {
+                        vw0 = vraw[q].x;
+                        vw1 = vraw[q].y;
+                    }
+                    if constexpr (I8) {
+                        tv0 = fmaf(w, (float)(int8_t)(vw0 & 0xffu) * vs, tv0);
+                        tv1 = fmaf(w, (float)(int8_t)((vw0 >> 8) & 0xffu) * vs, tv1);
+                        tv2 = fmaf(w, (float)(int8_t)((vw0 >> 16) & 0xffu) * vs, tv2);
+                        tv3 = fmaf(w, (float)(int8_t)(vw0 >> 24) * vs, tv3);
+                    } else {
+                        tv0 = fmaf(w, bf((uint16_t)(vw0 & 0xffffu)) * vs, tv0);
+                        tv1 = fmaf(w, bf((uint16_t)(vw0 >> 16)) * vs, tv1);
+                        tv2 = fmaf(w, bf((uint16_t)(vw1 & 0xffffu)) * vs, tv2);
+                        tv3 = fmaf(w, bf((uint16_t)(vw1 >> 16)) * vs, tv3);
+                    }
                 }
-                /* One consume of all four, so the loads stay ahead of the FMAs. */
-                asm volatile("" : "+v"(raw[0]), "+v"(raw[1]), "+v"(raw[2]), "+v"(raw[3]) ::);
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const float v = (I8 ? (float)(int8_t)raw[q] : bf((uint16_t)raw[q])) * vs4[q];
-                    for (int g = 0; g < gqa; ++g)
-                        acc[g] = fmaf(s_sc[g][k0 + q], v, acc[g]);
-                }
+                s_part[wave][lane * 4 + 0] = tv0;
+                s_part[wave][lane * 4 + 1] = tv1;
+                s_part[wave][lane * 4 + 2] = tv2;
+                s_part[wave][lane * 4 + 3] = tv3;
+                lds_barrier();
+                acc[g] += s_part[0][t] + s_part[1][t] + s_part[2][t] + s_part[3][t];
+                lds_barrier();
             }
         } else {
             for (int k = 0; k < kDecBK; ++k) {
