@@ -14,7 +14,7 @@
  * value fp16(q 4 K_INV) with K_INV = fp16 0x1EEE (the int8 grid, step 4 K_INV; the constants A 0xD0474B, B 0x2545F491,
  * no output map). A transform that names any other codebook is refused at load (exl3i_encoding_read).
  *
- * The weight is W = diag(suh) . Hb . W_hat . Hb . diag(svh) as for "exl3" (exl3_decode.h), in radiance's [rows = n,
+ * The weight is W = diag(svh) . Hb . W_hat . Hb . diag(suh) as for "exl3" (exl3_decode.h), in radiance's [rows = n,
  * cols = k] view. Build with -ffp-contract=off. Reentrant. */
 #ifndef EXL3I_DECODE_H
 #define EXL3I_DECODE_H
