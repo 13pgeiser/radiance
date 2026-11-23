@@ -642,6 +642,9 @@ private:
      * A hit whose nearest checkpoint below that point gives back more than two windows is kept
      * whole. */
     int64_t       draft_refill_ = 0;
+    /* The widest window group only a block drafter's layers read, when the drafter stages no window
+     * itself (RadDrafterDecl::window 0); else 0. It is the refill span and the reach guard's window. */
+    int64_t       draft_local_window_ = 0;
     /* A serial head with no cache of its own (rad_drafter_shared_kv). It owes no history, so
      * serial_begin gives it one row per drafting sequence and none otherwise, and its rounds stay
      * at the committed position (advance.h). False and 0 for every other drafter. */
@@ -943,6 +946,7 @@ private:
      * preempted request: after --preempt-wait-ms the scheduler reclaims cache blocks and preempts
      * a decoding runner until one of them can prefill. A runner still prefilling is not a victim. */
     bool preempted_can_prefill(const SchedReq& s) const;
+    bool refill_cap(const Request& r, HitCap* cap) const;
     /* A fresh prefill: the whole prompt plus one decode position fits in every FULL paged group,
      * with one block past that for every running sequence. WINDOW/RING recycle. */
     bool fresh_prefill_can_fit(const SchedReq& s) const;

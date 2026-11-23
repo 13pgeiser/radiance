@@ -456,6 +456,9 @@ struct FakePC : IPrefixCache {
     }
 
     mutable int64_t lookups = 0;
+    /* Lookups that only probe (no blocks asked for) and carried a cap: the preempted-prefill gate's
+     * credit under a drafter refill. */
+    mutable int64_t capped_probes = 0;
     /* A cap (HitCap) as prefix.cpp applies one: attention ends at a block at or below it, the
      * linear state at the deepest checkpoint under that (checkpoints at multiples of `interval`,
      * none below `ckpt_lo`), and the whole hit stands if that gives back too much. */
@@ -463,6 +466,7 @@ struct FakePC : IPrefixCache {
     CacheHit lookup(const Request&, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
         ++lookups;
+        if (!out && cap) ++capped_probes;
         if (out) {
             out->resize(groups.size());
             for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)

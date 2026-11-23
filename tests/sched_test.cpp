@@ -2923,20 +2923,23 @@ struct RefillRun {
     int rows = -1;                 /* drafting rows block_begin offers at the first decode step */
     SchedMetrics m;
 };
-RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
+/* `split`: the drafter stages no window (RadDrafterDecl::window 0, its full layer reads all) and
+ * keeps its local layers in a window group of their own, marked as the drafter's. */
+RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0, bool split = false) {
     Fixture f;
     f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
     f.cfg.n_spec = 7;
     f.prog.drafter.kind = RAD_DRAFT_BLOCK;
-    f.prog.drafter.window = 512;
+    f.prog.drafter.window = split ? 0 : 512;
     KVGroupInfo w;                 /* the drafter's own group: paged, windowed, not prefix-cached,
                                     * unbound. The trunk clamp reads bound trunk layers only
                                     * (scheduler.h, hit_holes_trunk_), so it leaves this hole to
                                     * the refill. */
-    w.name = "draft";
+    w.name = split ? "draft.kv_draft_local" : "draft";
     w.decl.kind = RAD_KV_WINDOW;
     w.decl.window = 512;
     w.block_size = 16;
+    w.drafter = split;
     f.prog.kv_groups.push_back(w);
     f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
     f.pc.groups = { 0 };
@@ -2950,7 +2953,7 @@ RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
         CHECK(f.sch.step() != nullptr);
         if (st == 0) r.n_after_first = f.sch.find(a)->n_computed;
         f.commit_plain(11);
-        const int n = f.sch.block_begin(8, 7, 512, 99, rows, 4);
+        const int n = f.sch.block_begin(8, 7, split ? 0 : 512, 99, rows, 4);
         f.sch.block_end();
         if (!f.sch.find(a)->output.empty()) { r.rows = n; break; }
     }
@@ -2997,6 +3000,148 @@ TEST(a_prefix_hit_already_a_window_back_is_kept_whole) {
     CHECK_EQ(r.n_after_first, 1024);
     CHECK_EQ(r.m.draft_refills, (int64_t)0);
     CHECK_EQ(r.rows, 1);
+}
+
+/* The split drafter cache (a full group that is prefix-cached, a window group of the drafter's own
+ * that is not; RadDrafterDecl::window 0): the refill spans the window group's window, and the
+ * reach guard reads it. */
+TEST(a_split_drafter_cache_refills_its_local_window_after_a_prefix_hit_and_drafts_at_once) {
+    const RefillRun r = refill_run(1100, 1024, 0, /*split=*/true);
+    CHECK_EQ(r.n_after_first, 512);                       /* ended one window before the end */
+    CHECK_EQ(r.rows, 1);
+    CHECK_EQ(r.m.draft_refills, (int64_t)1);
+    CHECK_EQ(r.m.draft_refill_tokens, (int64_t)512);
+}
+
+TEST(a_split_drafter_refill_edges_unaligned_prompt_whole_hit_and_no_checkpoint) {
+    /* A prompt that is not a block multiple: the cap 1101 - 512 = 589 ends on attention 576 and the
+     * checkpoint under it, 512, as for a windowed drafter. */
+    const RefillRun u = refill_run(1101, 1024, 0, true);
+    CHECK_EQ(u.n_after_first, 512);
+    CHECK_EQ(u.rows, 1);
+    /* A hit already a window back is kept whole and drafts at once (the hole is behind the window). */
+    const RefillRun w = refill_run(5000, 1024, 0, true);
+    CHECK_EQ(w.m.draft_refills, (int64_t)0);
+    CHECK_EQ(w.n_after_first, 1024);
+    CHECK_EQ(w.rows, 1);
+    /* No checkpoint near the cap: the whole hit stands and the drafter waits for the window. */
+    const RefillRun n = refill_run(2200, 2048, 2048, true);
+    CHECK_EQ(n.m.draft_refills, (int64_t)0);
+    CHECK_EQ(n.rows, 0);
+    /* No hit, no hole: drafts at once. */
+    const RefillRun z = refill_run(1100, 0, 0, true);
+    CHECK_EQ(z.rows, 1);
+}
+
+/* The preempted-prefill gate credits the hit the recompute will adopt, which under a drafter refill
+ * is the capped one (the same HitCap admit_one passes); crediting the uncapped hit would admit a
+ * preempted request against blocks it must still compute. */
+/* `split`: the drafter stages no window and keeps it in a group of its own; otherwise the drafter
+ * stages a window of 512 (the existing windowed block drafter) and its group is not marked. */
+static void preempted_gate_credits_capped_hit(bool split) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);   /* 26 x 16 = 416 tokens */
+    f.cfg.preempt_wait_ms = 60000;
+    f.cfg.n_spec = 7;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = split ? 0 : 512;
+    KVGroupInfo w;
+    w.name = split ? "draft.kv_draft_local" : "draft";
+    w.decl.kind = RAD_KV_WINDOW;
+    w.decl.window = 512;
+    w.block_size = 16;
+    w.drafter = split;
+    f.prog.kv_groups.push_back(w);
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 26, 64);
+    f.pc.groups = { 0 };
+    CHECK_OK(f.start());
+    uint64_t a = f.submit(287, 64, /*priority=*/5);
+    uint64_t b = f.submit(128, 64, /*priority=*/0);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);                 /* B is the victim */
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    f.commit_plain();
+    f.pc.capped_probes = 0;
+    uint64_t q[8];
+    CHECK_EQ(f.sch.queue_snapshot(q, 8), 1);
+    CHECK(f.sch.step() != nullptr);                 /* the gate is consulted for B */
+    CHECK(f.pc.capped_probes > 0);
+    (void)a;
+}
+
+TEST(a_preempted_prefill_gate_credits_the_refill_capped_hit_with_a_split_drafter) {
+    preempted_gate_credits_capped_hit(true);
+}
+
+/* Not split: a block drafter that stages its own window (draft_refill_ from drafter.window) has the
+ * gate apply the same cap, which it did not before the cap helper was shared. */
+TEST(a_preempted_prefill_gate_credits_the_refill_capped_hit_with_a_windowed_drafter) {
+    preempted_gate_credits_capped_hit(false);
+}
+
+namespace {
+/* A split drafter whose window group has `win` tokens, a hit that is kept whole (no checkpoint to cap
+ * it on), and a prompt just past it: the n_computed at which the drafter first proposes, which is
+ * where the window has slid past the hole (hit + win - 1). -1 if it never did within the run. */
+int64_t first_drafting_position(int64_t win, int n_prompt, int32_t seeded, bool on_card) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;
+    KVGroupInfo w;
+    w.name = "draft.kv_draft_local";
+    w.decl.kind = RAD_KV_WINDOW;
+    w.decl.window = (int32_t)win;
+    w.block_size = 16;
+    w.drafter = true;
+    f.prog.kv_groups.push_back(w);
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+    f.pc.groups = { 0 };
+    f.pc.ckpt_lo = seeded;              /* no checkpoint below the hit: the cap cannot end on one */
+    CHECK_OK(f.start());
+    f.pc.seed(seeded); f.pc.lin = seeded; f.pc.src = 3;
+    const uint64_t a = f.submit(n_prompt, 4000);
+    Scheduler::BlockRow rows[4];
+    static int32_t t = 20000;
+    for (int st = 0; st < 3000; ++st) {
+        if (!f.sch.step()) return -1;
+        int n = 0;
+        if (on_card) { n = f.sch.block_begin(8, 7, 0, 99, rows, 4, true); f.sch.block_end(); }
+        f.commit_plain(++t);
+        if (!on_card) { n = f.sch.block_begin(8, 7, 0, 99, rows, 4); f.sch.block_end(); }
+        if (n > 0 && !f.sch.find(a)->output.empty()) return f.sch.find(a)->n_computed;
+    }
+    return -1;
+}
+}  /* namespace */
+
+TEST(a_split_drafter_resumes_exactly_when_the_window_has_slid_past_a_whole_hit) {
+    /* A hit of 2048 kept whole, window 512: the first block's reads reach back to n_computed - 511,
+     * so drafting starts at 2048 + 511 = 2559 and not a token before, host-side and on the card. */
+    for (bool on_card : { false, true }) {
+        const int64_t at = first_drafting_position(512, 2200, 2048, on_card);
+        CHECK_EQ(at, (int64_t)2559);
+    }
+    /* A window that is not a block multiple (the real 1025 = 1024 + 1): a hit of 4096 is more than
+     * two windows (2050) from any checkpoint, so it stays whole; drafting starts at 4096 + 1024. */
+    for (bool on_card : { false, true }) {
+        const int64_t at = first_drafting_position(1025, 4200, 4096, on_card);
+        CHECK_EQ(at, (int64_t)5120);
+    }
+}
+
+/* The refill's boundary: a hit kept whole drafts at once only when the window already clears the hole,
+ * prompt - hit >= W - 1 (the last position read, prompt - W + 1, is the first the hole may not touch). */
+TEST(a_split_drafter_hit_drafts_at_once_exactly_when_the_window_clears_the_hole) {
+    /* window 512, hit 2048 kept whole (no checkpoint to cap on): drafts at the first decode iff
+     * prompt >= 2048 + 511 = 2559. */
+    CHECK_EQ(first_drafting_position(512, 2559, 2048, false), (int64_t)2559);
+    CHECK_EQ(first_drafting_position(512, 2558, 2048, false), (int64_t)2559);   /* waits one token */
+    CHECK_EQ(first_drafting_position(512, 2560, 2048, true), (int64_t)2560);
 }
 
 TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {

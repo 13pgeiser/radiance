@@ -201,9 +201,19 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     mixed_target_prefill_planned_ = 0;
     mixed_target_prefill_continues_ = false;
     draft_refill_ = 0;
-    if (cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter.window > 0 &&
-        hit_holes_draft_) {
-        draft_refill_ = prog.drafter.window;
+    draft_local_window_ = 0;
+    if (cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter.window == 0) {
+        /* A drafter whose scheduler-staged window is 0 (its full layer reads every position) can
+         * still keep some layers in a window group of its own (the split cache): that group is not
+         * prefix-cached, so a hit leaves a hole there and only there. The span that must be
+         * recomputed is the widest such group's window. */
+        for (const KVGroupInfo& g : prog.kv_groups)
+            if (g.drafter && g.decl.kind == RAD_KV_WINDOW && g.decl.window > draft_local_window_)
+                draft_local_window_ = g.decl.window;
+    }
+    if (cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK &&
+        (prog.drafter.window > 0 || draft_local_window_ > 0) && hit_holes_draft_) {
+        draft_refill_ = prog.drafter.window > 0 ? (int64_t)prog.drafter.window : draft_local_window_;
         RAD_INFO("draft refill: a prefix hit ends %lld tokens before the prompt's end, so the "
                  "drafter's window is recomputed", (long long)draft_refill_);
     }
@@ -1626,11 +1636,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         }
         s.restore_cut = rr == RestoreResult::Cut;
         HitCap cap;
-        if (draft_refill_ > 0) {
-            cap.tokens = std::max<int64_t>(0, (int64_t)r.prompt.size() - draft_refill_);
-            cap.max_give_back = 2 * draft_refill_;
-        }
-        const CacheHit h = pc_->lookup(r, &hit_blocks_, draft_refill_ > 0 ? &cap : nullptr);
+        const bool capped = refill_cap(r, &cap);
+        const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
         if (h.given_back > 0) {
             m_.draft_refill_tokens += h.given_back;
             ++m_.draft_refills;
@@ -1901,6 +1908,16 @@ void Scheduler::undo_hit(SchedReq& s) {
  * past that. Counting only the next token admits this recompute against the loan those remaining
  * chunks still need; the next ensure then fails and preempt_back() resets that prefill to zero,
  * which is the loop. */
+/* The cap a drafter refill puts on a prefix hit (draft_refill_): the hit ends one window before the
+ * prompt's end, giving back at most two windows. False when no refill is armed. admit_one and
+ * preempted_can_prefill both use it, so the gate credits what admission adopts. */
+bool Scheduler::refill_cap(const Request& r, HitCap* cap) const {
+    if (draft_refill_ <= 0) return false;
+    cap->tokens = std::max<int64_t>(0, (int64_t)r.prompt.size() - draft_refill_);
+    cap->max_give_back = 2 * draft_refill_;
+    return true;
+}
+
 bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
     const Request& r = *s.req;
     const int64_t target = s.seq_len();
@@ -1948,7 +1965,10 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
          * loop this gate exists to stop. The exact-mode grid floor is folded in as a bound too
          * -- crediting less than admission adopts only delays a re-admission by one round,
          * crediting more reopens the loop. */
-        const CacheHit h = pc_->lookup(r, nullptr, nullptr);
+        /* The same drafter-refill cap admit_one applies, so the credit is what admission adopts. */
+        HitCap cap;
+        const bool capped = refill_cap(r, &cap);
+        const CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr);
         int64_t hit = h.n_attn_tokens;
         if (geo_.checkpoints() && h.n_linear_tokens < hit) hit = h.n_linear_tokens;
         if (geo_.exact && hit > 0) hit = geo_.grid_floor(hit);
@@ -3799,8 +3819,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
          * the hit length after a prefix-cache hit). The binding query row is the lowest, at
          * n_computed, and it reads back to n_computed - window + 1. */
         const int64_t lo = draft_floor(s, (int64_t)d.ctx_len);
+        /* A drafter with no staged window of its own but a window group (draft_local_window_)
+         * reads only that far back through it; the rest of its cache is whole. */
+        const int64_t reach_win = window > 0 ? (int64_t)window : draft_local_window_;
         const bool reach = lo <= 0 ? true
-                                   : (window > 0 && next_lo - window + 1 >= lo);
+                                   : (reach_win > 0 && next_lo - reach_win + 1 >= lo);
 
         /* RADIANCE_DEBUG_DRAFT counts which gate declined. A drafter that silently stops
          * proposing looks like collapsed acceptance downstream (accept% is conditional on
