@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
     void* href = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
     if (!hr4d || !href) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
 
-    const std::vector<Case> cases = {
+    std::vector<Case> cases = {
         { "decode 1500 keys, gqa 3, full (extent 1024)", { 1 }, { 1500 }, 1, 3, 0, E },
         { "decode 1500 keys, gqa 3, window 1024", { 1 }, { 1500 }, 1, 3, 1024, E },
         { "decode 1500 keys, gqa 8, window 1024", { 1 }, { 1500 }, 1, 8, 1024, E },
@@ -265,7 +265,21 @@ int main(int argc, char** argv) {
         { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
           true, true, 0, 0, 45000, 262144, 32, 8, true, 8 },
+        /* The compact band at realistic lengths (a span over 8192, 8 sequences x 8 KV heads, gqa 3),
+         * for every RADIANCE_REL_VARIANT: contexts well past the bias extent, one- and two-wave
+         * rows, a ragged tail and a context ending inside a tile. Run once a variant; the split count
+         * is not pinned because variants 2 and 3 change it. */
+        { "compact band, 8 x Q2 over 12000-14000 keys, i8", std::vector<int>(8, 2),
+          { 12000, 12500, 13000, 13500, 14000, 12100, 12700, 13300 }, 8, 3, 0, E,
+          true, true, 0, 0, 14000, 262144, 32, -1, true, 8 },
+        { "compact band, ragged Q1..Q8 over 9000-16400 keys, i8", { 1, 2, 3, 4, 5, 6, 7, 8 },
+          { 9000, 11111, 16400, 10001, 15999, 12345, 9999, 14321 }, 8, 3, 0, E,
+          true, true, 0, 0, 16400, 262144, 32, -1, true, 8 },
     };
+    /* Variants 2 and 3 of the compact band take more splits than the pinned 8. */
+    if (const char* ve = std::getenv("RADIANCE_REL_VARIANT"); ve && std::atoi(ve) >= 2)
+        for (Case& c : cases)
+            if (std::string(c.name).rfind("long adaptive verify", 0) == 0) c.want_splits = -1;
 
     int fails = 0;
     double worst = 0;

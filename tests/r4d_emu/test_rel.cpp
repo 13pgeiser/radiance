@@ -12,12 +12,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
 extern "C" int r4d_attn_rel_last_splits(void);
+extern "C" int r4d_attn_rel_last_variant(void);
 
 static std::mt19937 rng(91);
 static float nrm() { static std::normal_distribution<float> d(0.f, 1.f); return d(rng); }
@@ -48,6 +50,7 @@ struct Case {
     int live_span = 0;            /* host upper bound, as on a recorded decode pass */
     int want_splits = 0;
     int q_bound = 0;              /* frozen band ceiling for ragged Q, if different from live */
+    bool direct = false;          /* a compact-band case: RADIANCE_REL_VARIANT >= 1 must take rel_dir_kernel */
 };
 
 static bool close(const char* what, const std::vector<double>& ref, const std::vector<float>& got, double tol) {
@@ -236,12 +239,19 @@ static int run(const Case& c) {
     const int rc = c.i8 ? r4d_rad_attn_rel_h128_i8kv(&a, nullptr) : r4d_rad_attn_rel_h128_bf16kv(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %-44s launch returned %d\n", c.name, rc); return 1; }
     const int splits = r4d_attn_rel_last_splits();
-    const bool splits_ok = c.want_splits == 0 || splits == c.want_splits;
+    /* RADIANCE_REL_VARIANT picks the compact band's kernel (and, for 2 and 3, its split count), so the
+     * pinned count is the variant 0 / 1 one; require the direct kernel where the variant asks for it. */
+    const char* ve = std::getenv("RADIANCE_REL_VARIANT");
+    const int want_var = ve ? std::atoi(ve) : 0;
+    const int var = r4d_attn_rel_last_variant();
+    const bool var_ok = !c.direct || want_var == 0 || var == want_var;
+    if (c.direct) std::printf("  %s: variant %d (asked %d)\n", c.name, var, want_var);
+    const bool splits_ok = c.want_splits == 0 || (want_var >= 2 && c.direct) || splits == c.want_splits;
     if (c.want_splits) std::printf("  %s: %d splits (expected %d)\n", c.name, splits, c.want_splits);
 
     std::vector<float> got((size_t)rows * nh * HD);
     for (size_t i = 0; i < got.size(); ++i) got[i] = rad_bf16_to_f32(ob[i]);
-    return close(c.name, ref, got, 4e-3) && splits_ok ? 0 : 1;
+    return close(c.name, ref, got, 4e-3) && splits_ok && var_ok ? 0 : 1;
 }
 
 int main() {
@@ -264,10 +274,22 @@ int main() {
         /* Use the long launch bound and short, unequal tables to check the four-way merge on CPU. */
         { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, 1, 1024,
-          true, true, 0, 0.f, 0, true, 45000, 4 },
+          true, true, 0, 0.f, 0, true, 45000, 4, 0, true },
         { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, 1, 1024,
-          true, true, 0, 0.f, 0, true, 45000, 8, 8 },
+          true, true, 0, 0.f, 0, true, 45000, 8, 8, true },
+        /* The compact band over contexts long enough for tiles past the bias extent (the no-bias
+         * path), a tile edge, one-wave (<= 5 rows) and two-wave (6-8 rows) bands, and tiny contexts. */
+        { "direct: 4 x Q2, 1500-3000 keys", { 2, 2, 2, 2 }, { 3000, 2100, 1500, 2600 }, 8, 3, 0, 1, 1024,
+          true, true, 0, 0.f, 0, true, 45000, 0, 8, true },
+        { "direct: ragged Q1..Q5, edges 1040 / 70", { 1, 5, 3, 4 }, { 1100, 4100, 70, 1040 }, 8, 3, 0, 1, 1024,
+          true, true, 0, 0.f, 0, true, 45000, 0, 8, true },
+        { "direct: Q8 / Q6 / Q7 / Q2 (two waves)", { 8, 6, 7, 2 }, { 2200, 1300, 3100, 1050 }, 8, 3, 0, 1, 1024,
+          true, true, 0, 0.f, 0, true, 45000, 0, 8, true },
+        { "direct: tiny contexts, sink far above", { 1, 2, 1, 8 }, { 5, 20, 1, 9 }, 8, 3, 0, 1, 1024,
+          true, true, 0, 0.f, 1, true, 45000, 0, 8, true },
+        { "direct: extent 40, the bias ends early", { 2, 2, 2, 2 }, { 900, 150, 1700, 60 }, 8, 3, 0, 1, 40,
+          true, true, 0, 0.f, 0, true, 45000, 0, 8, true },
     };
     int fails = 0;
     for (const Case& c : cases) fails += run(c);
