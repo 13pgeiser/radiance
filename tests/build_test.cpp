@@ -873,6 +873,49 @@ TEST(glm_index_cache_pages_are_sized_by_the_real_pool_consumer) {
     CHECK_EQ(b.program().kv_groups[group].bytes_per_block, (int64_t)(2 * 136));
 }
 
+/* The rotated int4 cache (kv-cache-dtype i4r): a token's row in a head is head_dim + 4 bytes, so
+ * Qwen3.8-Flash-Next's page at four ranks (4 tokens, one KV head of 256, 13 layers) is 13 520
+ * bytes, against the int8 cache's 26 832. The host tier and the streamed mirror copy these pages
+ * as bytes, so their entry follows from this figure. */
+TEST(an_i4r_group_pages_at_head_dim_plus_four_bytes_a_token) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+    for (int i4r = 0; i4r < 2; ++i4r) {
+        Builder b(reg, make_meta(), make_ctx());
+        RadKVGroupDecl kd{};
+        kd.kind = RAD_KV_FULL;
+        kd.dtype = i4r ? RAD_I4R : RAD_I8;
+        kd.n_head_kv = 1;
+        kd.head_dim = 256;
+        const auto group = b.decl_kv_group("kv_attn", &kd);
+        const RadParam params[] = { RAD_RANGE("q_len", 1, 64), RAD_INT("head_dim", 256),
+                                    RAD_INT("gqa", 6), RAD_INT("block_size", 4),
+                                    RAD_INT("causal", 1), RAD_INT("window", 0),
+                                    RAD_STR("q_dtype", "bf16"),
+                                    RAD_STR("kv_dtype", i4r ? "i4r" : "i8") };
+        REQUIRE(b.decl_op("attn_paged", params, 8, nullptr, 0));
+        CHECK_EQ(b.kv_block_size(group), 4);
+        CHECK_EQ(b.kv_layer_bytes(group), (int64_t)(i4r ? 4 * 260 : 4 * 516));
+        for (int l = 0; l < 13; ++l) CHECK_OK(b.bind_layer_kv(l, group));
+        REQUIRE_EQ(b.finish(), RAD_OK);
+        CHECK_EQ(b.program().kv_groups[group].bytes_per_block, (int64_t)(i4r ? 13520 : 26832));
+    }
+}
+
+/* A group with no dtype is refused at declare: that is how a plugin's refusal of a
+ * --kv-cache-dtype it does not serve (rad_kv_cache_dtype) arrives. */
+TEST(a_kv_group_with_no_dtype_is_refused) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+    Builder b(reg, make_meta(), make_ctx());
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.n_head_kv = 1;
+    kd.head_dim = 256;
+    CHECK(b.decl_kv_group("kv_attn", &kd) == RAD_NULL_HANDLE);
+    CHECK(has(b.errors().back(), "no dtype"));
+}
+
 TEST(a_kv_group_with_no_layers_is_an_error) {
     NEED_PLUGIN(reg)
     Builder b(reg, make_meta(), make_ctx());

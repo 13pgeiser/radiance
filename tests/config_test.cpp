@@ -964,15 +964,25 @@ TEST(the_state_cache_dtype_is_f32_or_f16) {
     CHECK_EQ(parse({ "--state-cache-dtype" }, &c), RAD_E_INVAL);
 }
 
-TEST(the_kv_cache_dtype_is_one_of_three_names) {
+TEST(the_kv_cache_dtype_is_one_of_four_names) {
     Config c;
     CHECK_EQ(parse({ "--kv-cache-dtype", "bf16" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
     CHECK_EQ(parse({ "--kv-cache-dtype", "fp8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("fp8"));
+    /* The rotated int4 cache parses everywhere; a plugin that does not serve it refuses it at
+     * declare (arch/common/rad_arch.h, rad_kv_cache_dtype; tests/arch_test.cpp). */
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i4r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
+    {
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", "i4" }, &c); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("bf16, i8, i4r or fp8") != std::string::npos);
+    }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
-    /* Three values only: an "auto" resolving to bf16 would be a second name for the default, and
+    /* Four values only: an "auto" resolving to bf16 would be a second name for the default, and
      * each value should be unambiguous in a log. The packed caches are refused by name, with the
      * cache that serves in their place. */
     CHECK_EQ(parse({ "--kv-cache-dtype", "auto" }, &c), RAD_E_INVAL);

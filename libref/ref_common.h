@@ -132,6 +132,7 @@ static inline float ld_dt(uint32_t dt, const void* p, int64_t i) {
         case RAD_F8E5M2: return fp8e5m2_to_f32(((const uint8_t*)p)[i]);
         case RAD_I8:     return (float)((const int8_t*)p)[i];
         case RAD_U8:     return (float)((const uint8_t*)p)[i];
+        case RAD_I4R:    return (float)((const uint8_t*)p)[i];   /* a cache row's bytes */
         case RAD_BOOL:   return ((const uint8_t*)p)[i] ? 1.0f : 0.0f;
         case RAD_I16:    return (float)((const int16_t*)p)[i];
         case RAD_U16:    return (float)((const uint16_t*)p)[i];
@@ -193,6 +194,7 @@ static inline void st_dt(uint32_t dt, void* p, int64_t i, float v) {
          * of failure this plugin must catch. */
         case RAD_I8:     ((int8_t*)p)[i]   = (int8_t)sat_round(v, -128.0f, 127.0f); break;
         case RAD_U8:     ((uint8_t*)p)[i]  = (uint8_t)sat_round(v, 0.0f, 255.0f); break;
+        case RAD_I4R:    ((uint8_t*)p)[i]  = (uint8_t)sat_round(v, 0.0f, 255.0f); break;
         case RAD_BOOL:   ((uint8_t*)p)[i] = v != 0.0f ? 1u : 0u; break;
         case RAD_I16:    ((int16_t*)p)[i]  = (int16_t)sat_round(v, -32768.0f, 32767.0f); break;
         case RAD_U16:    ((uint16_t*)p)[i] = (uint16_t)sat_round(v, 0.0f, 65535.0f); break;

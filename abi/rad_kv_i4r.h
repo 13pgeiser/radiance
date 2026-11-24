@@ -35,12 +35,20 @@
  * HD/32 contiguous elements, then over lanes by an xor butterfly 1, 2, 4, 8, 16. A store kernel
  * that follows this writes the same bytes as rad_kv_i4r_quant.
  *
+ * The rotation is switchable for an ablation, process-wide: RADIANCE_KV_I4R_ROTATE=kv (the default)
+ * rotates K and V, =k K only (the query is still rotated, the output is not un-rotated), =none
+ * neither (plain per-head int4, the same layout and the same scale search). Every library in the
+ * process reads the one variable (rad_kv_i4r_rot_mask), so the store and every reader agree; a cache
+ * written under one setting is meaningless under another, so it is a test switch, not a deployment
+ * knob, and the host tier must not outlive a change (a restart drops it).
+ *
  * Header-only C, no allocation: libref, libavx, the tests and the libr4d selftest share it. */
 #ifndef RAD_KV_I4R_H
 #define RAD_KV_I4R_H
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "rad_plugin.h"   /* rad_f32_to_f16, rad_f16_to_f32 */
@@ -96,6 +104,25 @@ static inline void rad_kv_i4r_inv(float* v, int n) {
         v[i] = v[i] * s;
         if (rad_kv_i4r_flip(i)) v[i] = -v[i];
     }
+}
+
+/* Which halves are rotated: bit 0 K, bit 1 V (RAD_KV_I4R_ROT_K / _V). From RADIANCE_KV_I4R_ROTATE,
+ * read once: "kv" or unset 3, "k" 1, "none" or "0" 0, anything else 3. */
+enum { RAD_KV_I4R_ROT_K = 1, RAD_KV_I4R_ROT_V = 2 };
+static inline int rad_kv_i4r_rot_parse(const char* e) {
+    if (!e || !*e) return 3;
+    if (!strcmp(e, "k")) return 1;
+    if (!strcmp(e, "none") || !strcmp(e, "0")) return 0;
+    return 3;
+}
+static inline int rad_kv_i4r_rot_mask(void) {
+    static int m = -1;
+    if (m < 0) m = rad_kv_i4r_rot_parse(getenv("RADIANCE_KV_I4R_ROTATE"));
+    return m;
+}
+static inline const char* rad_kv_i4r_rot_name(int m) {
+    return m == 3 ? "K and V rotated" : m == 1 ? "K rotated, V plain" : m == 0 ? "plain (unrotated)"
+                                                                            : "V rotated, K plain";
 }
 
 /* Candidate j's multiplier on the absmax: (32 - j) / 240 as f32. */
@@ -159,13 +186,17 @@ static inline int rad_kv_i4r_code(const uint8_t* codes, int d) {
 }
 
 /* One head of K (half 0) or V (half 1) into its token's row `row` (head_dim + 4 bytes): x is the
- * head in the model's basis. */
-static inline void rad_kv_i4r_put(uint8_t* row, int n, int half, const float* x) {
+ * head in the model's basis, rotated first when `rot` is set. */
+static inline void rad_kv_i4r_put_rot(uint8_t* row, int n, int half, const float* x, int rot) {
     float y[RAD_KV_I4R_MAX_HD];
     memcpy(y, x, (size_t)n * sizeof(float));
-    rad_kv_i4r_fwd(y, n);
+    if (rot) rad_kv_i4r_fwd(y, n);
     const uint16_t sh = rad_kv_i4r_quant(y, n, row + (size_t)half * (n / 2));
     memcpy(row + n + 2 * half, &sh, 2);
+}
+/* ... rotated as the process's setting says (rad_kv_i4r_rot_mask). */
+static inline void rad_kv_i4r_put(uint8_t* row, int n, int half, const float* x) {
+    rad_kv_i4r_put_rot(row, n, half, x, (rad_kv_i4r_rot_mask() >> half) & 1);
 }
 /* The scale of K (half 0) or V (half 1) in a row. */
 static inline float rad_kv_i4r_scale(const uint8_t* row, int n, int half) {
@@ -179,10 +210,13 @@ static inline void rad_kv_i4r_get_rot(const uint8_t* row, int n, int half, float
     const uint8_t* c = row + (size_t)half * (n / 2);
     for (int d = 0; d < n; ++d) y[d] = rad_kv_i4r_level(rad_kv_i4r_code(c, d), s);
 }
-/* ... and in the model's basis. */
-static inline void rad_kv_i4r_get(const uint8_t* row, int n, int half, float* x) {
+/* ... and in the model's basis (un-rotated where `rot` says it was stored rotated). */
+static inline void rad_kv_i4r_get_mode(const uint8_t* row, int n, int half, float* x, int rot) {
     rad_kv_i4r_get_rot(row, n, half, x);
-    rad_kv_i4r_inv(x, n);
+    if (rot) rad_kv_i4r_inv(x, n);
+}
+static inline void rad_kv_i4r_get(const uint8_t* row, int n, int half, float* x) {
+    rad_kv_i4r_get_mode(row, n, half, x, (rad_kv_i4r_rot_mask() >> half) & 1);
 }
 
 #ifdef __cplusplus
