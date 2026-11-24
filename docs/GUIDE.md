@@ -1132,6 +1132,24 @@ agreement 87.14%, fp8 0.151 and 87.10%. These compare whole containers, not cach
 Single-stream decode was 61.8 / 62.0 tok/s for i8 / fp8; the i8 GPU reader was within 0.23% of
 libref. The matched BetterBench results and test paths are in [plugin/glm/README.md](../plugin/glm/README.md).
 
+`kv-cache-dtype: i4r` is the rotated int4 cache, Qwen3.8-Flash-Next's alone (`qwen4exp_fp8`; every
+other plugin refuses it at startup, naming `i8`): K and V each rotated by a fixed signed Hadamard
+transform of the head (`H D / sqrt(head_dim)`, after RoPE) and stored as 4-bit codes with one f16
+scale per token and head, `head_dim + 4` bytes a token and head, half of `i8`'s. A code `c` stands
+for `(c + 0.5) * scale`, and the scale is the least-error of sixteen clipping candidates. The
+rotation spreads the keys' few large channels over the whole head, which is what makes one scale a
+head enough at four bits. An attention over the cache rotates its query once and un-rotates its
+output once a row (the transform is orthogonal), so nothing is inverted per token; the store,
+the folded prologue store, the streamed store, the prefill, decode, verify and sparse (QSA)
+attention all read it, in libr4d (head_dim 256, 4-token pages), libref and libavx. The QSA
+indexer's keys and the delta-net state keep their widths. At four ranks a Flash-Next token costs
+4.11 KiB a card against `i8`'s 7.36 (the attention cache's 6.55 KiB becomes 3.30; the indexer's
+0.81 stays), 1.79x the tokens in VRAM and in the host tier; the startup `kv:` line states the cost.
+It is a real quantisation, coarser than `i8`; measure it on your traffic before serving it.
+`RADIANCE_KV_I4R_ROTATE=k` (keys only) or `=none` (plain int4, the same layout) is an ablation
+switch for measurements, read by every library in the process; a cache written under one setting is
+meaningless under another, so it is never changed on a running engine.
+
 **Many sequences.** Every model here serves `max-num-seqs` up to 32. A sequence holds only the
 blocks its tokens occupy, but two costs exist per sequence regardless:
 

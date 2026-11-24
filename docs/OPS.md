@@ -1277,6 +1277,18 @@ clamped to +-127, so a value is `code * scale`. `kv_store` writes that row and e
 reads it, in libr4d, libavx and libref alike. An E4M3 group (GLM-5.3's latent cache) holds one code
 an element at `kv_store`'s `k_scale` / `v_scale`, 1 when absent.
 
+A rotated int4 group (`RAD_I4R`, `kv_dtype` `i4r`, `kv-cache-dtype: i4r`, abi/rad_kv_i4r.h) holds
+`head_dim + 4` bytes a token and head: K's 4-bit codes (element `2j` in the low nibble of byte `j`),
+V's, then K's f16 scale and V's. What is coded is `y = H D x / sqrt(head_dim)`, D the fixed sign
+table `RAD_KV_I4R_SIGNS`, H the Sylvester Hadamard matrix; a code `c` (-8..7) is the level
+`(c + 0.5) * scale`, `floor(y / scale)` clamped, and the scale is the least squared error of the
+sixteen f16 candidates `absmax * (32 - j) / 240`. abi/rad_kv_i4r.h fixes every rounding and the
+order of every sum, so `kv_store` writes the same bytes in libr4d (`kv_store_i4r`, one wave a head),
+libref and libavx. `attn_paged` and `attn_paged_gate_(had_)quant` over such a group take `q` and give
+`out` in the model's basis: the kernel rotates the query at load and un-rotates the output row once
+(in the split-KV merge, before a folded gate). `RADIANCE_KV_I4R_ROTATE` (`kv` default, `k`, `none`)
+leaves V, or both, unrotated for an ablation; every library reads it.
+
 **A streamed group's cache operand is its ring.** Its pool holds `slots` blocks while the block
 table names up to `blocks` ids, so the sparse path resolves the selected ids to ring slots first
 (`kv_resolve`, under "Sparse attention (QSA)"), and every other op reads the cache as before.
