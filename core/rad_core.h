@@ -900,11 +900,13 @@ struct Config {
     /* --gpu-memory-mib: claim this much of every card; 0 uses gpu_headroom_mib. Inverse of
      * headroom: N + headroom = the card, in MiB. Not with --gpu-headroom-mib. */
     int64_t gpu_memory_mib = 0;
-    /* --kv-cache-dtype bf16|i8|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each per
+    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each per
      * (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
      * production context. i4r keeps them rotated (a signed Hadamard) as int4 codes with one f16
-     * scale each (abi/rad_kv_i4r.h), head_dim + 4 bytes a token and head; only a plugin that asks
-     * for it serves it (rad_kv_cache_dtype_i4r: qwen4exp_fp8), every other refuses it at declare. fp8 is an E4M3 cache, served only where the plugin's probe says so
+     * scale each (abi/rad_kv_i4r.h), head_dim + 4 bytes a token and head; i6r the same at int6,
+     * 1.5 head_dim + 4 bytes; only a plugin that asks for them serves them
+     * (rad_kv_cache_dtype_i4r: qwen4exp_fp8), every other refuses them at declare. fp8 is an E4M3
+     * cache, served only where the plugin's probe says so
      * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention). Each changes the model's output
      * slightly, so it is explicit and bf16 is the default. No "auto": it would always resolve to
      * bf16 and only add another name. */

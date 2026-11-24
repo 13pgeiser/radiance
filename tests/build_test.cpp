@@ -873,32 +873,34 @@ TEST(glm_index_cache_pages_are_sized_by_the_real_pool_consumer) {
     CHECK_EQ(b.program().kv_groups[group].bytes_per_block, (int64_t)(2 * 136));
 }
 
-/* The rotated int4 cache (kv-cache-dtype i4r): a token's row in a head is head_dim + 4 bytes, so
- * Qwen3.8-Flash-Next's page at four ranks (4 tokens, one KV head of 256, 13 layers) is 13 520
- * bytes, against the int8 cache's 26 832. The host tier and the streamed mirror copy these pages
- * as bytes, so their entry follows from this figure. */
-TEST(an_i4r_group_pages_at_head_dim_plus_four_bytes_a_token) {
+/* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r): a token's row in a head is
+ * head_dim + 4 and 1.5 head_dim + 4 bytes, so Qwen3.8-Flash-Next's page at four ranks (4 tokens, one
+ * KV head of 256, 13 layers) is 13 520 and 20 176 bytes, against the int8 cache's 26 832. The host
+ * tier and the streamed mirror copy these pages as bytes, so their entry follows from this figure. */
+TEST(the_rotated_groups_page_at_their_row_bytes_a_token) {
     Registry reg;
     REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
-    for (int i4r = 0; i4r < 2; ++i4r) {
+    const struct { uint32_t dt; const char* name; int64_t row, page; } cases[] = {
+        { RAD_I8, "i8", 516, 26832 }, { RAD_I4R, "i4r", 260, 13520 }, { RAD_I6R, "i6r", 388, 20176 },
+    };
+    for (const auto& c : cases) {
         Builder b(reg, make_meta(), make_ctx());
         RadKVGroupDecl kd{};
         kd.kind = RAD_KV_FULL;
-        kd.dtype = i4r ? RAD_I4R : RAD_I8;
+        kd.dtype = c.dt;
         kd.n_head_kv = 1;
         kd.head_dim = 256;
         const auto group = b.decl_kv_group("kv_attn", &kd);
         const RadParam params[] = { RAD_RANGE("q_len", 1, 64), RAD_INT("head_dim", 256),
                                     RAD_INT("gqa", 6), RAD_INT("block_size", 4),
                                     RAD_INT("causal", 1), RAD_INT("window", 0),
-                                    RAD_STR("q_dtype", "bf16"),
-                                    RAD_STR("kv_dtype", i4r ? "i4r" : "i8") };
+                                    RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", c.name) };
         REQUIRE(b.decl_op("attn_paged", params, 8, nullptr, 0));
         CHECK_EQ(b.kv_block_size(group), 4);
-        CHECK_EQ(b.kv_layer_bytes(group), (int64_t)(i4r ? 4 * 260 : 4 * 516));
+        CHECK_EQ(b.kv_layer_bytes(group), (int64_t)(4 * c.row));
         for (int l = 0; l < 13; ++l) CHECK_OK(b.bind_layer_kv(l, group));
         REQUIRE_EQ(b.finish(), RAD_OK);
-        CHECK_EQ(b.program().kv_groups[group].bytes_per_block, (int64_t)(i4r ? 13520 : 26832));
+        CHECK_EQ(b.program().kv_groups[group].bytes_per_block, c.page);
     }
 }
 

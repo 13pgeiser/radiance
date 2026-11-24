@@ -134,9 +134,11 @@ enum {
     RAD_FP6E3M2 = 36,   /* OCP FP6: 1-3-2, bias 3, no inf or nan, max 28 */
     RAD_U16     = 37,
 
-    /* A cache row, not an element type: the rotated int4 KV cache (abi/rad_kv_i4r.h), whose row in
-     * a head is head_dim + 4 bytes (rad_kv_row_elems). Its elements are those bytes. */
+    /* Cache rows, not element types: the rotated int4 and int6 KV caches (abi/rad_kv_i4r.h), whose
+     * row in a head is head_dim + 4 and 1.5 head_dim + 4 bytes (rad_kv_row_elems). Their elements
+     * are those bytes. */
     RAD_I4R     = 38,
+    RAD_I6R     = 39,
 
     RAD_DT_PLUGIN_BASE = 256
 };
@@ -182,6 +184,7 @@ static const RadDtRow rad_dt_table[] = {
     { RAD_FP6E3M2, "fp6_e3m2",  6 },
     { RAD_U16,     "u16",      16 },
     { RAD_I4R,     "i4r",       8 },
+    { RAD_I6R,     "i6r",       8 },
 };
 enum { RAD_DT_TABLE_N = (int)(sizeof(rad_dt_table) / sizeof(rad_dt_table[0])) };
 

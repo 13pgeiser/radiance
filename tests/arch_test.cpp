@@ -14805,50 +14805,53 @@ TEST(a_scoped_vae_preserves_checkpoint_names_and_spatial_attention_weights) {
     }
 }
 
-/* --kv-cache-dtype i4r (abi/rad_kv_i4r.h): Qwen3.8-Flash-Next's attention group is the rotated
- * int4 cache and every op that reads or writes it bands on "i4r" (the dense and sparse attention,
- * the store, the folded prologue's store, the streamed store); the QSA indexer's keys and the
- * delta-net state keep their own widths. Any plugin that does not ask for the cache by name
- * (rad_kv_cache_dtype_i4r) refuses it: qwen35_fp8 declares no dtype for its group, which the
- * builder refuses, and says why. */
-TEST(qwen4exp_serves_the_rotated_int4_cache_and_others_refuse_it) {
-    RadModelMeta meta = qwen4exp_meta();
-    RadBuildCtx c = build_ctx(0, 1);
-    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
-    c.kv_dtype = RAD_I4R;
-    RadBuilder b;
-    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
-    int attn = 0;
-    for (const RecKV& g : b.kv_groups) {
-        if (g.name.find("kv_attn") != std::string::npos) {
-            ++attn;
-            CHECK_EQ(g.d.dtype, (uint32_t)RAD_I4R);
-            CHECK_EQ(g.d.head_dim, (int64_t)256);
-        } else {
-            CHECK(g.d.dtype != (uint32_t)RAD_I4R);
-        }
-    }
-    CHECK_EQ(attn, 1);
-    int banded = 0;
-    for (const RecOp& o : b.ops)
-        for (const RecParam& p : o.p)
-            if (p.key == "kv_dtype") {
-                CHECK_EQ(p.sval, std::string("i4r"));
-                ++banded;
+/* --kv-cache-dtype i4r and i6r (abi/rad_kv_i4r.h): Qwen3.8-Flash-Next's attention group is the
+ * rotated int4 (int6) cache and every op that reads or writes it bands on "i4r" ("i6r") (the dense
+ * and sparse attention, the store, the folded prologue's store, the streamed store); the QSA
+ * indexer's keys and the delta-net state keep their own widths. Any plugin that does not ask for
+ * the caches by name (rad_kv_cache_dtype_i4r) refuses them: qwen35_fp8 declares no dtype for its
+ * group, which the builder refuses, and says why. */
+TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
+    for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+        const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 1);
+        c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
+        c.kv_dtype = (int)dt;
+        RadBuilder b;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        int attn = 0;
+        for (const RecKV& g : b.kv_groups) {
+            if (g.name.find("kv_attn") != std::string::npos) {
+                ++attn;
+                CHECK_EQ(g.d.dtype, dt);
+                CHECK_EQ(g.d.head_dim, (int64_t)256);
+            } else {
+                CHECK(g.d.dtype != (uint32_t)RAD_I4R && g.d.dtype != (uint32_t)RAD_I6R);
             }
-    CHECK(banded >= 3);
+        }
+        CHECK_EQ(attn, 1);
+        int banded = 0;
+        for (const RecOp& o : b.ops)
+            for (const RecParam& p : o.p)
+                if (p.key == "kv_dtype") {
+                    CHECK_EQ(p.sval, name);
+                    ++banded;
+                }
+        CHECK(banded >= 3);
 
-    MetaKV mk = q35fp8_meta();
-    RadBuilder b2;
-    RadBuildCtx ctx = build_ctx();
-    ctx.kv_dtype = RAD_I4R;
-    const std::string err = stderr_of([&] { (void)qwen35_fp8::declare(&b2, mk.meta(), &ctx); });
-    CHECK(err.find("i4r") != std::string::npos);
-    for (const RecKV& g : b2.kv_groups) CHECK(g.d.dtype != (uint32_t)RAD_I4R);
-    CHECK_EQ(rad::arch::rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID);
-    CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I4R);
-    ctx.kv_dtype = RAD_I8;
-    CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I8);
+        MetaKV mk = q35fp8_meta();
+        RadBuilder b2;
+        RadBuildCtx ctx = build_ctx();
+        ctx.kv_dtype = (int)dt;
+        const std::string err = stderr_of([&] { (void)qwen35_fp8::declare(&b2, mk.meta(), &ctx); });
+        CHECK(err.find(name) != std::string::npos);
+        for (const RecKV& g : b2.kv_groups) CHECK(g.d.dtype != dt);
+        CHECK_EQ(rad::arch::rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID);
+        CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), dt);
+        ctx.kv_dtype = RAD_I8;
+        CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I8);
+    }
 }
 
 RAD_TEST_MAIN()

@@ -96,11 +96,12 @@ static const Flag g_flags[] = {
                                         "Not with --gpu-headroom-mib" },
     { "--gpu-headroom-mib",   "N",      "VRAM left unclaimed on every card (default 96).\n"
                                         "Not with --gpu-memory-mib" },
-    { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | i4r | fp8 -- i8 halves what a token of\n"
-                                        "context costs: K and V as int8 with one scale each per token\n"
-                                        "and head. i4r halves i8's: K and V rotated (Hadamard) to int4,\n"
-                                        "one scale each; Qwen3.8-Flash-Next only. fp8 (E4M3) is\n"
-                                        "GLM-5.3's latent cache only" },
+    { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
+                                        "token of context costs: K and V as int8 with one scale each per\n"
+                                        "token and head. i4r halves i8's: K and V rotated (Hadamard) to\n"
+                                        "int4, one scale each; i6r the same at int6 (3/4 of i8's);\n"
+                                        "Qwen3.8-Flash-Next only. fp8 (E4M3) is GLM-5.3's latent\n"
+                                        "cache only" },
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
                                         "f16 halves the state pool, its checkpoints and its traffic,\n"
                                         "and is lossy; the qwen35 plugins serve it" },
@@ -780,9 +781,9 @@ int config_parse(int argc, char** argv, Config* c) {
                         "8-bit cache (int8 K and V, a scale each per token and head)", v);
                 return RAD_E_INVAL;
             }
-            if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i4r") &&
-                std::strcmp(v, "fp8")) {
-                RAD_ERR("--kv-cache-dtype takes bf16, i8, i4r or fp8, not '%s'", v);
+            if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
+                std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
+                RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r or fp8, not '%s'", v);
                 return RAD_E_INVAL;
             }
             c->kv_cache_dtype = v;

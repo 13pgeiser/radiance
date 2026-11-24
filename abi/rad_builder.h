@@ -72,13 +72,16 @@ const char* rad_meta_gets(const RadModelMeta* m, const char* key, const char* df
  *     [HD/2, HD)         V's codes
  *     [HD, HD + 2)       K's scale
  *     [HD + 2, HD + 4)   V's scale
- *   An attention over it takes its query and returns its output in the model's basis. */
+ *   RAD_I6R, 3HD/2 + 4 bytes: the same rotation and scales with 6-bit codes, their low nibbles where
+ *   i4r's codes are, their high pairs after them (K's HD/4 bytes, V's), then the two scales.
+ *   An attention over either takes its query and returns its output in the model's basis. */
 
 /* Elements of a token's row in one head of a paged group declared at `dtype` and `head_dim`: K
- * then V, and under the int8 cache the two f16 scales after them; under the rotated int4 cache
- * its head_dim + 4 bytes. */
+ * then V, and under the int8 cache the two f16 scales after them; under the rotated int4 and int6
+ * caches their head_dim + 4 and 1.5 head_dim + 4 bytes. */
 static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
     if (dtype == RAD_I4R) return head_dim + 4;
+    if (dtype == RAD_I6R) return head_dim * 3 / 2 + 4;
     return 2 * head_dim + (dtype == RAD_I8 ? 4 : 0);
 }
 
@@ -123,7 +126,7 @@ typedef struct RadBuildCtx {
      * An ABI field rather than an environment variable because it changes what the model
      * computes, so it must have one visible answer: --kv-cache-dtype. */
     int      kv_dtype;        /* RAD_DT_INVALID = the plugin's default (bf16); RAD_I8; RAD_F8E4M3;
-                               * RAD_I4R, served only by a plugin that asks for it by name
+                               * RAD_I4R / RAD_I6R, served only by a plugin that asks for them by name
                                * (arch/common/rad_arch.h, rad_kv_cache_dtype_i4r) */
     int      is_draft;        /* this builder scope is a drafter (spec §10) */
     const char* scope;        /* "", "draft", "vision", "audio" -- prefixes declared names */
