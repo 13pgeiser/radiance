@@ -1034,8 +1034,10 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
     const int v4 = kvq == 1 || kvq == 2;
     /* kvq 4, i4r (abi/rad_kv_i4r.h): head_dim + 4 bytes, K and V read back through the codec into
      * the model's basis, a whole row at a time (the rotation mixes the row), so the oracle attends
-     * exactly as for any other cache and never rotates the query. */
-    const int64_t so = kvq == 4 ? head_dim + 4 : kvq == 3 ? 2 * head_dim + 4
+     * exactly as for any other cache and never rotates the query. kvq 5, i6r: the same at 6 bits,
+     * 1.5 head_dim + 4 bytes. */
+    const int rbits = kvq == 5 ? 6 : 4;
+    const int64_t so = kvq >= 4 ? rad_kvr_row_bytes(head_dim, rbits) : kvq == 3 ? 2 * head_dim + 4
                      : kvq == 2 ? 22 * head_dim / 16 : v4 ? 25 * head_dim / 16 : 2 * head_dim;
     thread_local const uint8_t* i4_at = nullptr;
     thread_local int i4_half = -1;
@@ -1043,7 +1045,7 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
     i4_at = nullptr;
     const auto i4el = [&](const uint8_t* row, int half, int64_t d) {
         if (row != i4_at || half != i4_half) {
-            rad_kv_i4r_get(row, (int)head_dim, half, i4_buf);
+            rad_kvr_get(row, (int)head_dim, rbits, half, i4_buf);
             i4_at = row;
             i4_half = half;
         }
@@ -1073,7 +1075,7 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
             const uint8_t* row = kv + blk * sb + kh * sh + slot * so;
             return (float)(int8_t)row[d] * f16at(row + 2 * head_dim);
         }
-        if (kvq == 4) return i4el(kv + blk * sb + kh * sh + slot * so, 0, d);
+        if (kvq >= 4) return i4el(kv + blk * sb + kh * sh + slot * so, 0, d);
         const uint8_t* p = kv + (blk * sb + kh * sh + slot * so + d) * ew;
         return kv_is_fp8 ? h_e4m3(p[0]) : h_bf16(*(const uint16_t*)p);
     };
@@ -1082,7 +1084,7 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
             const uint8_t* row = kv + blk * sb + kh * sh + slot * so;
             return (float)(int8_t)row[head_dim + d] * f16at(row + 2 * head_dim + 2);
         }
-        if (kvq == 4) return i4el(kv + blk * sb + kh * sh + slot * so, 1, d);
+        if (kvq >= 4) return i4el(kv + blk * sb + kh * sh + slot * so, 1, d);
         if (v4) {
             const uint8_t* row = kv + blk * sb + kh * sh + slot * so;
             const int nib = (row[voff + d / 2] >> (4 * (d & 1))) & 0xF;
@@ -1289,13 +1291,14 @@ static void attn_slice_case(const Plugin& pl, const char* name, int64_t head_dim
 /* A token's bytes in a (block, head) page of an 8-bit cache: kvq 0 fp8 (K then V), 1 fp8_v4, 2
  * k6_v4 (attn_oracle_one has the layouts). */
 static int64_t kvq_row_bytes(int64_t head_dim, int kvq) {
-    return kvq == 4 ? head_dim + 4 : kvq == 3 ? 2 * head_dim + 4
+    return kvq == 5 ? head_dim * 3 / 2 + 4 : kvq == 4 ? head_dim + 4 : kvq == 3 ? 2 * head_dim + 4
          : kvq == 2 ? 22 * head_dim / 16 : kvq == 1 ? 25 * head_dim / 16 : 2 * head_dim;
 }
 /* The layout a kv_dtype names: 0 fp8 (and bf16), 1 fp8_v4, 2 k6_v4, 3 i8. */
 static int kvq_of(const char* kv_dtype) {
     return !std::strcmp(kv_dtype, "fp8_v4") ? 1 : !std::strcmp(kv_dtype, "k6_v4") ? 2
-         : !std::strcmp(kv_dtype, "i8") ? 3 : !std::strcmp(kv_dtype, "i4r") ? 4 : 0;
+         : !std::strcmp(kv_dtype, "i8") ? 3 : !std::strcmp(kv_dtype, "i4r") ? 4
+         : !std::strcmp(kv_dtype, "i6r") ? 5 : 0;
 }
 
 /* Over random E4M3 bytes in every row of an fp8_v4 (kvq 1) or k6_v4 (kvq 2) cache: V's int4 codes
@@ -1307,15 +1310,18 @@ static void kvq_fill_rows(std::vector<uint8_t>& kv, int64_t nelem, int64_t rowe,
     const int64_t vsoff = kvq == 2 ? head_dim * 21 / 16 : head_dim * 3 / 2;
     for (int64_t r0 = 0; r0 < nelem; r0 += rowe) {
         uint8_t* row = &kv[(size_t)r0];
-        if (kvq == 4) {
+        if (kvq == 4 || kvq == 5) {
             /* i4r: every code byte random (K's nibbles, then V's), K's scale 1/64 to 1/4 and V's
-             * 1/32 to 1/2, so the levels span about +-2 and +-4 in the stored basis. */
-            for (int64_t b = 0; b < head_dim; ++b)
+             * 1/32 to 1/2, so the levels span about +-2 and +-4 in the stored basis. i6r: the
+             * nibbles and the high pairs random, scales a quarter of those (codes to +-31.5). */
+            const int64_t cb = kvq == 5 ? head_dim * 3 / 2 : head_dim;
+            const float k4 = kvq == 5 ? 0.25f : 1.0f;
+            for (int64_t b = 0; b < cb; ++b)
                 row[b] = (uint8_t)(st_rand_e4m3(r0 * 5 + b + 11) * 29u + (uint32_t)(3 * b));
-            const _Float16 ks = (_Float16)(0.015625f * (float)(1 + (st_rand_e4m3(r0 + 7) & 15)));
-            const _Float16 vs = (_Float16)(0.03125f * (float)(1 + (st_rand_e4m3(r0) & 15)));
-            std::memcpy(row + head_dim, &ks, 2);
-            std::memcpy(row + head_dim + 2, &vs, 2);
+            const _Float16 ks = (_Float16)(k4 * 0.015625f * (float)(1 + (st_rand_e4m3(r0 + 7) & 15)));
+            const _Float16 vs = (_Float16)(k4 * 0.03125f * (float)(1 + (st_rand_e4m3(r0) & 15)));
+            std::memcpy(row + cb, &ks, 2);
+            std::memcpy(row + cb + 2, &vs, 2);
             continue;
         }
         if (kvq == 3) {
@@ -1364,7 +1370,8 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
     const int v4 = kvq != 0;
-    const uint32_t kvdt = kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
+                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
@@ -1478,7 +1485,8 @@ static bool attn_verify_bits_case(const Plugin& pl, const char* name, int64_t gq
     const int64_t max_blocks = max_ctx / bs, blocks = (ctx + bs - 1) / bs;
     const int kvq = kvq_of(kv_dtype);
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
-    const uint32_t kvdt = kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
+                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);   /* a token's elements in a page */
     const int64_t nelem = blocks * bs * rowe;
@@ -1615,7 +1623,8 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
     const int v4 = kvq != 0;
-    const uint32_t kvdt = kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8 : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
+                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
@@ -2001,7 +2010,7 @@ static void attn_mixed_step_case(const Plugin& pl, const SplitGeo& g, const char
         const std::vector<int32_t> ch(cu.begin() + s0, cu.begin() + s0 + n + 1);
         std::vector<RadTensor> ts = {
             T(d_q,  RAD_BF16, { rows, q_heads, head_dim }),
-            T(d_kv, kvq == 4 ? RAD_I4R : RAD_I8, { ns * mb, kv_heads, bs, rowe }),
+            T(d_kv, kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : RAD_I8, { ns * mb, kv_heads, bs, rowe }),
             TI32({ n, mb }, bth), TI32({ n }, uh),
             TF32({ n, kv_heads }, 1.0f), TF32({ n, kv_heads }, 1.0f),
             TI32({ n + 1 }, ch),
@@ -2775,19 +2784,22 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0) {
                     : kvq == 1 ? "qk_norm_rope_gate_kv_store_fp8v4"
                     : kvq == 2 ? "qk_norm_rope_gate_kv_store_k6v4"
                     : kvq == 3 ? "qk_norm_rope_gate_kv_store_i8"
-                    : kvq == 4 ? "qk_norm_rope_gate_kv_store_i4r" : "qk_norm_rope_gate_kv_store_fp8";
+                    : kvq == 4 ? "qk_norm_rope_gate_kv_store_i4r"
+                    : kvq == 5 ? "qk_norm_rope_gate_kv_store_i6r" : "qk_norm_rope_gate_kv_store_fp8";
     if (!sel(row)) return;
     const std::string nm_s = std::string(row) + " is byte-identical to the prologue + kv_store";
     const char* name = nm_s.c_str();
-    const uint32_t cdt = bf16 ? RAD_BF16 : kvq == 3 ? RAD_I8 : kvq == 4 ? RAD_I4R : RAD_F8E4M3;
+    const uint32_t cdt = bf16 ? RAD_BF16 : kvq == 3 ? RAD_I8 : kvq == 4 ? RAD_I4R
+                       : kvq == 5 ? RAD_I6R : RAD_F8E4M3;
     const char* cname = bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4"
-                      : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : "fp8_e4m3";
+                      : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : kvq == 5 ? "i6r" : "fp8_e4m3";
     const RadKernelInfo* rk = find(pl, row);
     const RadKernelInfo* rf = find(pl, "qk_norm_rope_gate");
     const RadKernelInfo* rs = find(pl, bf16 ? "kv_store_bf16" : kvq == 1 ? "kv_store_fp8v4"
                                        : kvq == 2 ? "kv_store_k6v4"
                                        : kvq == 3 ? "kv_store_i8"
-                                       : kvq == 4 ? "kv_store_i4r" : "kv_store_fp8");
+                                       : kvq == 4 ? "kv_store_i4r"
+                                       : kvq == 5 ? "kv_store_i6r" : "kv_store_fp8");
     const RadKernelInfo* rt = find(pl, "rope_table_f32");
     if (!rk || !rf || !rs || !rt) { ok(name, false, "row absent"); return; }
 
@@ -4901,20 +4913,23 @@ static void kv_store_i8_case(const Plugin& pl) {
        bad ? first : fmt("every live row decodes exactly; %d bytes of other rows touched", touched));
 }
 
-/* The rotated int4 store (kv_store_i4r, and kv_store_streamed_i4r into both planes) against the
- * host codec (abi/rad_kv_i4r.h): every byte of every written row equal to rad_kv_i4r_put's on the
- * same bf16 inputs, which pins the sign table, the transform's order, the scale search and the
- * nibble packing; every other byte untouched. Heads of 64, 128 and 256 with a few large channels
+/* The rotated int4 / int6 stores (kv_store_i4r / _i6r, and kv_store_streamed_* into both planes)
+ * against the host codec (abi/rad_kv_i4r.h): every byte of every written row equal to rad_kvr_put's
+ * on the same bf16 inputs, which pins the sign table, the transform's order, the scale search and
+ * the nibble (and high-pair) packing; every other byte untouched. Heads of 64, 128 and 256 with a few large channels
  * in K (the case the rotation is for) and V spanning +-2000 (the scale's clamp is not reached), a
  * pad row and a slot past the cache. Honours RADIANCE_KV_I4R_ROTATE, as the codec does. */
 static void kv_store_i4r_case(const Plugin& pl) {
+    for (int bits : { 4, 6 })
     for (int streamed = 0; streamed < 2; ++streamed) {
-        const char* name = streamed ? "kv_store_streamed_i4r" : "kv_store_i4r";
+        const char* name = bits == 6 ? (streamed ? "kv_store_streamed_i6r" : "kv_store_i6r")
+                                     : (streamed ? "kv_store_streamed_i4r" : "kv_store_i4r");
         if (!sel(name)) continue;
         const RadKernelInfo* r = find(pl, name);
         if (!r) { ok(name, false, "row absent"); continue; }
+        const uint32_t cdt = bits == 6 ? RAD_I6R : RAD_I4R;
         for (int64_t hd : { 64, 128, 256 }) {
-            const int64_t kvh = 2, bs = 4, nb = 4, rowb = hd + 4, lane = kvh * hd;
+            const int64_t kvh = 2, bs = 4, nb = 4, rowb = rad_kvr_row_bytes(hd, bits), lane = kvh * hd;
             const std::vector<int32_t> slots = { 0, 7, 13, -1, (int32_t)(nb * bs), 9 };
             const int64_t T_tok = (int64_t)slots.size();
             uint32_t st = 0x2545f491u + (uint32_t)hd;
@@ -4952,7 +4967,7 @@ static void kv_store_i4r_case(const Plugin& pl) {
             }
             std::vector<RadTensor> ts = {
                 T(d_k, RAD_BF16, { T_tok, lane }), T(d_v, RAD_BF16, { T_tok, lane }),
-                T(d_sm, RAD_I32, { T_tok }), T(d_c, RAD_I4R, { nb, kvh, bs, rowb }),
+                T(d_sm, RAD_I32, { T_tok }), T(d_c, cdt, { nb, kvh, bs, rowb }),
             };
             if (streamed) {
                 ts.push_back(T(d_r, RAD_I32, { nb }));
@@ -4960,7 +4975,7 @@ static void kv_store_i4r_case(const Plugin& pl) {
             }
             std::vector<RadParam> ps = {
                 PI("M", T_tok), PI("head_dim", hd), PI("n_head_kv", kvh), PI("block_size", bs),
-                PS("kv_dtype", "i4r"),
+                PS("kv_dtype", rad_dtype_name(cdt)),
             };
             run_case(r, ts, ps);
             std::vector<uint8_t> ring(cbytes), mirror(streamed ? cbytes : 0);
@@ -4972,12 +4987,12 @@ static void kv_store_i4r_case(const Plugin& pl) {
                 const int32_t sl = slots[(size_t)t];
                 if (sl < 0 || sl / bs >= nb) continue;
                 for (int64_t h = 0; h < kvh; ++h) {
-                    uint8_t row[RAD_KV_I4R_MAX_HD + 4];
+                    uint8_t row[RAD_KV_I4R_MAX_HD * 3 / 2 + 4];
                     float x[RAD_KV_I4R_MAX_HD];
                     for (int64_t d = 0; d < hd; ++d) x[d] = h_bf16(hk[(size_t)(t * lane + h * hd + d)]);
-                    rad_kv_i4r_put(row, (int)hd, 0, x);
+                    rad_kvr_put(row, (int)hd, bits, 0, x);
                     for (int64_t d = 0; d < hd; ++d) x[d] = h_bf16(hv[(size_t)(t * lane + h * hd + d)]);
-                    rad_kv_i4r_put(row, (int)hd, 1, x);
+                    rad_kvr_put(row, (int)hd, bits, 1, x);
                     const int64_t blk = sl / bs, off = sl % bs;
                     const size_t o = (size_t)((h * bs + off) * rowb);
                     const size_t brow = (size_t)(kvh * bs * rowb);
@@ -34605,6 +34620,17 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i4r",  256, 6,  1,   "i4r", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i4r",  256, 6,  4,   "i4r", 0, 4096, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i4r",  256, 6,  10,  "i4r", 0, 2048, 4);
+    /* ...and the rotated int6 cache, the same cases: the nibbles where i4r's are and each chunk's
+     * high-pair word, read by the K fragments and the V staging alike. */
+    attn_numeric_case(pl, "attn_prefill_h256_gqa12_i6r",    256, 12, 100, "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa12_i6r",    256, 12, 64,  "i6r", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa12_i6r",     256, 12, 1,   "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa12_i6r",     256, 12, 5,   "i6r", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa6_bs4_i6r", 256, 6,  100, "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa6_bs4_i6r", 256, 6,  64,  "i6r", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i6r",  256, 6,  1,   "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i6r",  256, 6,  4,   "i6r", 0, 4096, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i6r",  256, 6,  10,  "i6r", 0, 2048, 4);
     attn_numeric_case(pl, "attn_prefill_h256_gqa8_i8",      256, 8,  100, "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8",       256, 8,  1,   "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8",       256, 8,  8,   "i8", 0, 2048);
@@ -34677,6 +34703,7 @@ static void device_phase(const Plugin& pl) {
         { &kSplitG12, "attn_prefill_h256_gqa12_i8", "attn_decode_h256_gqa12_i8", "i8" },
         { &kSplitG6Bs4, "attn_prefill_h256_gqa6_bs4_i8", "attn_decode_h256_gqa6_bs4_i8", "i8" },
         { &kSplitG6Bs4, "attn_prefill_h256_gqa6_bs4_i4r", "attn_decode_h256_gqa6_bs4_i4r", "i4r" },
+        { &kSplitG6Bs4, "attn_prefill_h256_gqa6_bs4_i6r", "attn_decode_h256_gqa6_bs4_i6r", "i6r" },
         { &kSplitG8, "attn_prefill_h256_gqa8_i8", "attn_decode_h256_gqa8_i8", "i8" },
         { &kSplitG4, "attn_prefill_h256_gqa4_i8", "attn_decode_h256_gqa4_i8", "i8" },
         { &kSplitG2Kv2, "attn_prefill_h256_gqa2_i8", "attn_decode_h256_gqa2_i8", "i8" },
@@ -36787,6 +36814,7 @@ static void device_phase(const Plugin& pl) {
         qk_kv_fold_case(pl, true);
         qk_kv_fold_case(pl, false, 3);
         qk_kv_fold_case(pl, false, 4);
+        qk_kv_fold_case(pl, false, 5);
         qsa_qprep_case(pl);
         topk_scatter_case(pl);
         router_gemm_fused_case(pl);
@@ -36887,6 +36915,12 @@ static void device_phase(const Plugin& pl) {
             std::printf("\nthe folded streamed store, the rotated int4 cache, against the prologue "
                         "and libref's store\n");
         qk_kv_fold_streamed_case(pl, "qk_norm_rope_gate_kv_store_streamed_i4r", "i4r", RAD_I4R, 1);
+    }
+    if (sel("qk_norm_rope_gate_kv_store_streamed_i6r")) {
+        if (!g_case)
+            std::printf("\nthe folded streamed store, the rotated int6 cache, against the prologue "
+                        "and libref's store\n");
+        qk_kv_fold_streamed_case(pl, "qk_norm_rope_gate_kv_store_streamed_i6r", "i6r", RAD_I6R, 1);
     }
     if (sel("qk_norm_rope_gate_kv_store_streamed_bf16")) {
         if (!g_case)

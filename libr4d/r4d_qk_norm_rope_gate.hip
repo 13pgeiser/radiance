@@ -57,8 +57,8 @@ struct QkKvStore {
   const int32_t*        res;
   void*                 host;
   int                   blocks;
-  /* The rotated int4 forms only: the host's 1 / sqrtf(head_dim) (r4d_kv_i4r.h) and which halves
-   * are rotated (bit 0 K, bit 1 V; abi/rad_kv_i4r.h's ablation switch). */
+  /* The rotated int4 / int6 forms only: the host's 1 / sqrtf(head_dim) (r4d_kv_i4r.h) and which
+   * halves are rotated (bit 0 K, bit 1 V; abi/rad_kv_i4r.h's ablation switch). */
   float                 nrm;
   int                   rot;
 };
@@ -66,7 +66,8 @@ struct QkKvStore {
 /* The cache forms KV selects: bf16 or the int8 cache, each resident or streamed (the same store
  * into the host mirror and, where the block is resident, the ring). */
 enum { QK_KV_NONE = 0, QK_KV_BF16 = 2, QK_KV_STREAMED_BF16 = 6, QK_KV_I8 = 7,
-       QK_KV_STREAMED_I8 = 8, QK_KV_I4R = 9, QK_KV_STREAMED_I4R = 10 };
+       QK_KV_STREAMED_I8 = 8, QK_KV_I4R = 9, QK_KV_STREAMED_I4R = 10, QK_KV_I6R = 11,
+       QK_KV_STREAMED_I6R = 12 };
 
 /* KV folds kv_store in: a k head's block, holding the token's rotated k one element per lane, also
  * writes that element and the head's v element into the cache at the token's slot, as bf16 like
@@ -164,11 +165,12 @@ __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE
   // resident, exactly as kv_store_streamed writes it (libref/ref_attn.cpp states why the test
   // belongs in the writer). The block id bounds the mirror, the map bounds the ring, and a slot
   // names a ring block only through `res`.
-  if constexpr (KV == QK_KV_I4R || KV == QK_KV_STREAMED_I4R) {
-    // The rotated int4 cache (kv_store_i4r's bytes): the head's k as stored and its v staged in
-    // LDS, then wave 0 rotates and quantises K and wave 1 V, each holding the whole head HD / 32
-    // values a lane (r4d_kv_i4r.h). `isk` is uniform over the block, so every thread of a k head's
-    // block meets the barrier.
+  if constexpr (KV == QK_KV_I4R || KV == QK_KV_STREAMED_I4R || KV == QK_KV_I6R ||
+                KV == QK_KV_STREAMED_I6R) {
+    // The rotated int4 / int6 caches (kv_store_i4r's bytes): the head's k as stored and its v staged
+    // in LDS, then wave 0 rotates and quantises K and wave 1 V, each holding the whole head HD / 32
+    // values a lane (r4d_kv_i4r.h, store_head). `isk` is uniform over the block, so every thread of
+    // a k head's block meets the barrier.
     if (isk) {
       __shared__ float s_y[2][HD];
       if (t < HD) {
@@ -177,7 +179,8 @@ __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE
       }
       __syncthreads();
       const int wv = t >> 5, lane = t & 31;
-      constexpr bool STREAMED = KV == QK_KV_STREAMED_I4R;
+      constexpr bool STREAMED = KV == QK_KV_STREAMED_I4R || KV == QK_KV_STREAMED_I6R;
+      constexpr int BITS = (KV == QK_KV_I6R || KV == QK_KV_STREAMED_I6R) ? 6 : 4;
       const int32_t sl = kvs.slot[tok];
       const uint32_t id_space = (uint32_t)(STREAMED ? kvs.blocks : kvs.n_blocks);
       if (wv < 2 && sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < id_space) {
@@ -185,24 +188,23 @@ __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE
         float x[VPL];
 #pragma unroll
         for (int j = 0; j < VPL; ++j) x[j] = s_y[wv][lane * VPL + j];
-        uint32_t w = 0;
-        const uint16_t sc = r4d_i4r::quant<HD>(x, lane, kvs.nrm, (kvs.rot >> wv) & 1, &w);
         const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
         const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
-        const size_t rowb = (size_t)(HD + 4);
-        auto put = [&](unsigned char* c) {
-          r4d_i4r::put_codes<VPL>(c + (size_t)wv * (HD / 2) + (size_t)lane * (VPL / 2), w);
-          if (lane == 0) *(uint16_t*)(c + HD + 2 * wv) = sc;
-        };
+        const size_t rowb = (size_t)HD * BITS / 4 + 4;
+        const int rot = (kvs.rot >> wv) & 1;
         if constexpr (STREAMED) {
           const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
           const size_t brow = (size_t)nkv * kvs.block_size * rowb;
-          put((unsigned char*)kvs.host + (size_t)blk * brow + o);
           const int32_t rs = kvs.res[blk];
-          if (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
-            put((unsigned char*)kvs.cache + (size_t)rs * brow + o);
+          r4d_i4r::store_head<HD, BITS>(
+              x, lane, wv, kvs.nrm, rot, (unsigned char*)kvs.host + (size_t)blk * brow + o,
+              (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
+                  ? (unsigned char*)kvs.cache + (size_t)rs * brow + o : nullptr);
         } else {
-          put((unsigned char*)kvs.cache + (((size_t)blk * nkv + lh) * kvs.block_size + off) * rowb);
+          r4d_i4r::store_head<HD, BITS>(
+              x, lane, wv, kvs.nrm, rot,
+              (unsigned char*)kvs.cache + (((size_t)blk * nkv + lh) * kvs.block_size + off) * rowb,
+              nullptr);
         }
       }
     }
@@ -462,20 +464,21 @@ static int qk_kv_store(const RadArgs* args, RadStream stream, bool streamed) {
   const char* kvd = r4d_gets(args, "kv_dtype");
   const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
   if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
-      (kv->dtype != RAD_I8 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I4R))
+      (kv->dtype != RAD_I8 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I4R &&
+       kv->dtype != RAD_I6R))
     return R4D_NO(RAD_E_DTYPE);
   if (streamed && (res->dtype != RAD_I32 || ho->dtype != RAD_U8)) return R4D_NO(RAD_E_DTYPE);
   if (!r4d_contig(sm) || !r4d_contig(kv)) return R4D_NO(RAD_E_STRIDE);
   if (streamed && (!r4d_contig(res) || !r4d_contig(ho) || ho->rank != 2))
     return R4D_NO(RAD_E_STRIDE);
-  const bool i8 = kv->dtype == RAD_I8, i4r = kv->dtype == RAD_I4R;
+  const bool i8 = kv->dtype == RAD_I8, i4r = kv->dtype == RAD_I4R, i6r = kv->dtype == RAD_I6R;
 
   const long long hd  = r4d_geti_or(args, "head_dim", 0);
   const long long nkv = r4d_geti_or(args, "n_head_kv", 0);
   const long long bs  = r4d_geti_or(args, "block_size", 0);
   if (hd <= 0 || nkv <= 0 || bs <= 0) return R4D_NO(RAD_E_SHAPE);
   /* a token's row in a head, in elements */
-  const long long rowe = i8 ? 2 * hd + 4 : i4r ? hd + 4 : 2 * hd;
+  const long long rowe = i8 ? 2 * hd + 4 : i4r ? hd + 4 : i6r ? hd * 3 / 2 + 4 : 2 * hd;
   if (kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs || kv->shape[3] != rowe)
     return R4D_NO(RAD_E_SHAPE);
   const long long M = qg ? qg->shape[0] : k->shape[0];
@@ -495,11 +498,12 @@ static int qk_kv_store(const RadArgs* args, RadStream stream, bool streamed) {
   kvs.rot        = rad_kv_i4r_rot_mask();
   if (!streamed)
     return i4r ? qk_body<QK_KV_I4R>(args, stream, kvs)
+         : i6r ? qk_body<QK_KV_I6R>(args, stream, kvs)
          : i8  ? qk_body<QK_KV_I8>(args, stream, kvs) : qk_body<QK_KV_BF16>(args, stream, kvs);
 
   /* One block of one layer: the mirror's row pitch and the ring's slot pitch are the same bytes,
    * so the store addresses both with one row arithmetic. */
-  const long long row    = nkv * bs * rowe * ((i8 || i4r) ? 1 : 2);
+  const long long row    = nkv * bs * rowe * ((i8 || i4r || i6r) ? 1 : 2);
   const long long blocks = ho->shape[0];
   if (blocks <= 0 || kvs.n_blocks <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
   if (ho->shape[1] != row || ho->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
@@ -508,6 +512,7 @@ static int qk_kv_store(const RadArgs* args, RadStream stream, bool streamed) {
   kvs.host   = r4d_wp(ho);
   kvs.blocks = (int)blocks;
   return i4r ? qk_body<QK_KV_STREAMED_I4R>(args, stream, kvs)
+       : i6r ? qk_body<QK_KV_STREAMED_I6R>(args, stream, kvs)
        : i8  ? qk_body<QK_KV_STREAMED_I8>(args, stream, kvs)
              : qk_body<QK_KV_STREAMED_BF16>(args, stream, kvs);
 }

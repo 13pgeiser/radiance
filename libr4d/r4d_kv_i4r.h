@@ -32,8 +32,17 @@ constexpr uint32_t kSigns[8] = {
     0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu
 };
 constexpr int kCands = 16;
-// Candidate j's multiplier on the absmax, (32 - j) / 240 in f32 as the host computes it.
-__device__ __forceinline__ float cand(int j) { return (float)(32 - j) / 240.0f; }
+// Candidate j's multiplier on the absmax at code width BITS, as the host computes it
+// (rad_kvr_cand): (32 - j) / 240 at 4 bits, (128 - j) / 4032 at 6.
+template <int BITS>
+__device__ __forceinline__ float cand(int j) {
+    if constexpr (BITS == 6) return (float)(128 - j) / 4032.0f;
+    else                     return (float)(32 - j) / 240.0f;
+}
+// The scale's ceiling (rad_kvr_smax) and the code range.
+template <int BITS> constexpr float kSmax = BITS == 6 ? 2048.0f : 8192.0f;
+template <int BITS> constexpr float kCmin = BITS == 6 ? -32.0f : -8.0f;
+template <int BITS> constexpr float kCmax = BITS == 6 ? 31.0f : 7.0f;
 
 // The sign bits of elements [e0, e0 + n), n <= 32 and e0 a multiple of n.
 __host__ __device__ __forceinline__ uint32_t sign_bits(int e0, int n) {
@@ -49,15 +58,24 @@ __device__ __forceinline__ void flip(float* v, uint32_t bits) {
         v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((bits >> j) & 1u) << 31));
 }
 
+// Element e's (0..15 within its sixteen-element chunk) bit in the chunk's high-pair word
+// (abi/rad_kv_i4r.h, rad_kvr_hi_byte / _shift).
+__device__ __forceinline__ constexpr int hi_bit(int e) {
+    return 8 * ((e & 7) >> 1) + 4 * ((e >> 3) & 1) + 2 * (e & 1);
+}
+
 // One head, in the wave's lanes VPL a lane, in the model's basis: rotated in place (y = R x) and
-// quantised. Returns the f16 scale; `codes` gets the lane's VPL nibbles, element l*VPL + j at bits
-// 4j..4j+3. Every lane of the wave must call it.
+// quantised at BITS (4 or 6). Returns the f16 scale; `lo` gets the lane's VPL low nibbles, element
+// l*VPL + j at bits 4j..4j+3; at 6 bits `hi` gets the lane's high pairs at their places in their
+// chunk's word (hi_bit), zeros elsewhere (put_hi ORs the lanes of a chunk). Every lane of the wave
+// must call it.
 // `rot` 0 skips the rotation (the ablation switch, abi/rad_kv_i4r.h): the head is quantised as it is.
-template <int HD>
+template <int HD, int BITS = 4>
 __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float nrm, int rot,
-                                          uint32_t* codes) {
+                                          uint32_t* lo, uint32_t* hi = nullptr) {
     constexpr int VPL = HD / 32;
     static_assert(HD >= 32 && HD <= 256 && (HD & (HD - 1)) == 0, "a head the format defines");
+    static_assert(BITS == 4 || BITS == 6, "the rotated caches' code widths");
     if (rot) {
         flip<VPL>(v, sign_bits(lane * VPL, VPL));
         r4d_fwht_wave<HD>(v, lane);
@@ -72,7 +90,7 @@ __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float n
     uint16_t best_h = 0;
 #pragma unroll 1
     for (int c = 0; c < kCands; ++c) {
-        const float sf = fminf(am * cand(c), 8192.0f);
+        const float sf = fminf(am * cand<BITS>(c), kSmax<BITS>);
         const __fp16 sh = (__fp16)sf;
         const float s = (float)sh, inv = s > 0.0f ? 1.0f / s : 0.0f;
         float e = 0.0f;
@@ -80,7 +98,7 @@ __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float n
         for (int j = 0; j < VPL; ++j) {
             float d = -v[j];
             if (s > 0.0f) {
-                const float q = fminf(fmaxf(floorf(v[j] * inv), -8.0f), 7.0f);
+                const float q = fminf(fmaxf(floorf(v[j] * inv), kCmin<BITS>), kCmax<BITS>);
                 d = fmaf(q + 0.5f, s, -v[j]);
             }
             e = fmaf(d, d, e);
@@ -93,13 +111,16 @@ __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float n
         if (c == 0 || e < best_e) { best_e = e; best_s = s; best_h = __builtin_bit_cast(uint16_t, sh); }
     }
     const float inv = best_s > 0.0f ? 1.0f / best_s : 0.0f;
-    uint32_t w = 0;
+    uint32_t w = 0, wh = 0;
 #pragma unroll
     for (int j = 0; j < VPL; ++j) {
-        const int q = best_s > 0.0f ? (int)fminf(fmaxf(floorf(v[j] * inv), -8.0f), 7.0f) : 0;
+        const int q = best_s > 0.0f
+                    ? (int)fminf(fmaxf(floorf(v[j] * inv), kCmin<BITS>), kCmax<BITS>) : 0;
         w |= ((uint32_t)q & 15u) << (4 * j);
+        if constexpr (BITS == 6) wh |= (((uint32_t)q >> 4) & 3u) << hi_bit((lane * VPL + j) & 15);
     }
-    *codes = w;
+    *lo = w;
+    if constexpr (BITS == 6) *hi = wh;
     return best_h;
 }
 
@@ -110,6 +131,44 @@ __device__ __forceinline__ void put_codes(uint8_t* dst, uint32_t w) {
     if constexpr (VPL == 8)      *(uint32_t*)dst = w;
     else if constexpr (VPL == 4) *(uint16_t*)dst = (uint16_t)w;
     else                         *dst = (uint8_t)w;
+}
+// The wave's high pairs (quant's `hi`) to a half's high-pair plane at `plane` (HD / 4 bytes, 4-byte
+// aligned): the 16 / VPL lanes of a chunk OR their words by an xor butterfly, and the chunk's first
+// lane stores the dword. Every lane of the wave must call it.
+template <int VPL>
+__device__ __forceinline__ void put_hi(uint8_t* plane, uint32_t w, int lane) {
+    constexpr int G = 16 / VPL;
+    if constexpr (G >= 2)  w |= r4d_xor_lane_u32<1>(w);
+    if constexpr (G >= 4)  w |= r4d_xor_lane_u32<2>(w);
+    if constexpr (G >= 8)  w |= r4d_xor_lane_u32<4>(w);
+    if constexpr (G >= 16) w |= r4d_xor_lane_u32<8>(w);
+    if ((lane & (G - 1)) == 0) *(uint32_t*)(plane + 4 * (lane / G)) = w;
+}
+
+// One head's K (half 0) or V (half 1), held VPL = HD / 32 a lane in the model's basis, rotated
+// (`rot`), quantised at BITS and written into each of the token rows at `r0` and `r1` (null: none;
+// a streamed store's mirror and ring), at the format's offsets (rad_kvr_lo_off, _hi_off,
+// _scale_off). The two store kernels and the folded prologue stores share it, so their bytes are
+// the codec's by one path. Every lane of the wave must call it (the row pointers may differ only
+// uniformly).
+template <int HD, int BITS>
+__device__ __forceinline__ void store_head(float (&x)[HD / 32], int lane, int half, float nrm,
+                                           int rot, uint8_t* r0, uint8_t* r1) {
+    constexpr int VPL = HD / 32;
+    uint32_t w = 0, wh = 0;
+    const uint16_t sc = quant<HD, BITS>(x, lane, nrm, rot, &w, &wh);
+    constexpr size_t SOFF = (size_t)HD * BITS / 4;
+    const size_t lo = (size_t)half * (HD / 2) + (size_t)lane * (VPL / 2);
+    const size_t hp = (size_t)HD + (size_t)half * (HD / 4);
+    uint8_t* rows[2] = { r0, r1 };
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        uint8_t* r = rows[i];
+        if (!r) continue;
+        put_codes<VPL>(r + lo, w);
+        if constexpr (BITS == 6) put_hi<VPL>(r + hp, wh, lane);
+        if (lane == 0) *(uint16_t*)(r + SOFF + 2 * half) = sc;
+    }
 }
 
 // ---- the attention side --------------------------------------------------------------------

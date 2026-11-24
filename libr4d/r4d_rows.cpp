@@ -4773,33 +4773,38 @@ static const RadConstraint cAttnDecodeGqH256G6Bs4I8[] = {
     C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
-/* The rotated int4 cache (kv-cache-dtype i4r) at the QSA layers' two ratios, 4-token pages. */
-static const RadConstraint cAttnPrefillH256G12I4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+/* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r) at the QSA layers' two ratios, 4-token
+ * pages. */
+#define R4D_ROT_CONSTRAINTS(Tag, DT)                                                              \
+static const RadConstraint cAttnPrefillH256G12##Tag[] = {                                         \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),            \
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),                           \
+};                                                                                                \
+static const RadConstraint cAttnDecodeH256G12##Tag[] = {                                          \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),            \
+    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),         \
+};                                                                                                \
+static const RadConstraint cAttnDecodeGqH256G12##Tag[] = {                                        \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),            \
+    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),         \
+    C_EQ("group", 128), C_IN("act", "sigmoid"),                                                  \
+};                                                                                                \
+static const RadConstraint cAttnPrefillH256G6Bs4##Tag[] = {                                       \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),             \
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),                           \
+};                                                                                                \
+static const RadConstraint cAttnDecodeH256G6Bs4##Tag[] = {                                        \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),             \
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),        \
+};                                                                                                \
+static const RadConstraint cAttnDecodeGqH256G6Bs4##Tag[] = {                                      \
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),             \
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", DT),        \
+    C_EQ("group", 128), C_IN("act", "sigmoid"),                                                  \
 };
-static const RadConstraint cAttnDecodeH256G12I4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
-};
-static const RadConstraint cAttnDecodeGqH256G12I4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
-    C_EQ("group", 128), C_IN("act", "sigmoid"),
-};
-static const RadConstraint cAttnPrefillH256G6Bs4I4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
-};
-static const RadConstraint cAttnDecodeH256G6Bs4I4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
-};
-static const RadConstraint cAttnDecodeGqH256G6Bs4I4r[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
-    C_EQ("group", 128), C_IN("act", "sigmoid"),
-};
+R4D_ROT_CONSTRAINTS(I4r, "i4r")
+R4D_ROT_CONSTRAINTS(I6r, "i6r")
+#undef R4D_ROT_CONSTRAINTS
 static const RadConstraint cAttnPrefillH256G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -5911,10 +5916,14 @@ static const RadConstraint cQkNormRopeGateKvI8[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
     C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
 };
-/* The rotated int4 cache: a head is one wave's, so head_dim 64, 128 or 256. */
+/* The rotated int4 and int6 caches: a head is one wave's, so head_dim 64, 128 or 256. */
 static const RadConstraint cQkNormRopeGateKvI4r[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 64),
     C_GE("block_size", 1), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cQkNormRopeGateKvI6r[] = {
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 64),
+    C_GE("block_size", 1), C_IN("kv_dtype", "i6r"),
 };
 static const RadConstraint cQkNormRopeGateKvBf16[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
@@ -6336,6 +6345,8 @@ static const RadConstraint cKvStoreStreamedBf16[] = { C_GE("block_size", 1),
  * 64, 128 or 256 (the kernel refuses 192). */
 static const RadConstraint cKvStoreI4r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
                                              C_LE("head_dim", 256), C_IN("kv_dtype", "i4r") };
+static const RadConstraint cKvStoreI6r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
+                                             C_LE("head_dim", 256), C_IN("kv_dtype", "i6r") };
 /* The int8 cache: a workgroup is one head's dims, one a lane. */
 static const RadConstraint cKvStoreI8[] = { C_GE("block_size", 1), C_DIV("head_dim", 4),
                                             C_LE("head_dim", 1024), C_IN("kv_dtype", "i8") };
@@ -7378,6 +7389,17 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_kv_store_i4r, nullptr, nullptr, nullptr,
   nullptr },
 
+{ "kv_store_i6r", "kv_store", "attn",
+  "rotate and quantise k and v into a paged rotated-int6 cache, two waves a token and head",
+  "cache exactly [n_blocks, kv_heads, block_size, 1.5*head_dim+4]; head_dim 64, 128 or 256; a "
+  "negative or out-of-range slot stores nothing",
+  "bf16 k / v, K and V rotated (signed Hadamard) to 6-bit midrise codes with one f16 scale each "
+  "per token and head (abi/rad_kv_i4r.h, rad_kvr_quant's bytes), i32 slot mapping",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cKvStoreI6r), NOTUNE,
+  nullptr, nullptr, r4d_rad_kv_store_i4r, nullptr, nullptr, nullptr,
+  nullptr },
+
 /* The store of a streamed KV group: the host mirror always, the ring slot when resident. One
  * workgroup a token, two destinations; the mirror's row pitch is the block's, so a token's bytes
  * land at the same offsets in both planes. */
@@ -7409,6 +7431,17 @@ static const RadKernelInfo kKernels[] = {
   "map",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cKvStoreI4r), NOTUNE,
+  nullptr, nullptr, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "kv_store_streamed_i6r", "kv_store_streamed", "attn",
+  "scatter k and v into the host mirror always and into the ring slot the residency map names",
+  "cache exactly [slots, kv_heads, block_size, 1.5*head_dim+4], mirror [blocks, the same row "
+  "pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
+  "bf16 k / v, rotated-int6 mirror and ring (kv_store_i6r's bytes), i32 slot mapping and residency "
+  "map",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cKvStoreI6r), NOTUNE,
   nullptr, nullptr, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr,
   nullptr },
 
@@ -8319,98 +8352,116 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr,
   nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
 
-/* The rotated int4 cache (kv-cache-dtype i4r, abi/rad_kv_i4r.h) on Flash-Next's QSA layers: a token's
- * row is 260 bytes. The query is rotated once at load and the merge (or the prefill's store)
- * un-rotates each output row once, so q and out stay in the model's basis. */
-{ "attn_prefill_h256_gqa12_i4r", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 12 queries per kv head, paged block 4, varlen",
-  "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token "
-  "and head), bf16 out (un-rotated at the store)",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G12I4r), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa12_i4r, r4d_rad_attn_prefill_h256_gqa12_i4r_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
-
-{ "attn_decode_h256_gqa12_i4r", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 12 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
-  "bf16 query (rotated at load), i4r kv cache, bf16 out (the merge un-rotates), f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G12I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa12_i4r, r4d_rad_attn_decode_h256_gqa12_i4r_scratch,
-  nullptr, nullptr,
-  nullptr },
-
-{ "attn_decode_gq_h256_gqa12_i4r", "attn_paged_gate_quant", "attn",
-  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
-  "attn_decode_h256_gqa12_i4r's geometry; gate_quant_fp8 over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i4r kv cache, the merged row un-rotated before the gate, bf16 gated out, E4M3 codes "
-  "with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G12I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa12_i4r, r4d_rad_attn_decode_h256_gqa12_i4r_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },
-
-{ "attn_decode_ghq_h256_gqa12_i4r", "attn_paged_gate_had_quant", "attn",
-  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
-  "attn_decode_gq_h256_gqa12_i4r's geometry; gate_had_quant_i8g over the merged (token, head) "
-  "rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i4r kv cache, the merged row un-rotated before the gate, bf16 gated out, int8 codes "
-  "of its width-128 Hadamard with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G12I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa12_i4r, r4d_rad_attn_decode_h256_gqa12_i4r_scratch,
-  nullptr, nullptr,
+/* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h) on Flash-Next's QSA
+ * layers: a token's row is 260 and 388 bytes. The query is rotated once at load and the merge (or the
+ * prefill's store) un-rotates each output row once, so q and out stay in the model's basis. */
+#define R4D_ROT_ATTN_ROWS(tag, Tag, W)                                                            \
+{ "attn_prefill_h256_gqa12_" #tag, "attn_paged", "attn",                                         \
+  "paged causal attention, query-tiled (prefill / chunked prefill)",                             \
+  "head_dim 256, 12 queries per kv head, paged block 4, varlen",                                 \
+  "bf16 query (rotated at load), " #tag " kv cache (" W "-bit K and V rotated, one f16 scale "    \
+  "each per token and head), bf16 out (un-rotated at the store)",                                \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,                                                      \
+  ROW(cAttnPrefillH256G12##Tag), NOTUNE,                                                         \
+  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa12_##tag,                                       \
+  r4d_rad_attn_prefill_h256_gqa12_##tag##_scratch,                                               \
+  nullptr, nullptr,                                                                              \
+  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },                             \
+                                                                                                 \
+{ "attn_decode_h256_gqa12_" #tag, "attn_paged", "attn",                                          \
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",        \
+  "head_dim 256, 12 queries per kv head, paged block 4, q_len*gqa <= 64, no window",             \
+  "bf16 query (rotated at load), " #tag " kv cache, bf16 out (the merge un-rotates), f16 partials", \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                       \
+  ROW(cAttnDecodeH256G12##Tag), ROW(tAttnSplit), nullptr,                                        \
+  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa12_##tag,                                        \
+  r4d_rad_attn_decode_h256_gqa12_##tag##_scratch,                                                \
+  nullptr, nullptr,                                                                              \
+  nullptr },                                                                                     \
+                                                                                                 \
+{ "attn_decode_gq_h256_gqa12_" #tag, "attn_paged_gate_quant", "attn",                            \
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",     \
+  "attn_decode_h256_gqa12_" #tag "'s geometry; gate_quant_fp8 over the merged (token, head) "    \
+  "rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte "  \
+  "aligned",                                                                                     \
+  "bf16 query, " #tag " kv cache, the merged row un-rotated before the gate, bf16 gated out, "   \
+  "E4M3 codes with an f32 scale per 128 columns",                                                \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                       \
+  ROW(cAttnDecodeGqH256G12##Tag), ROW(tAttnSplit), nullptr,                                      \
+  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa12_##tag,                                     \
+  r4d_rad_attn_decode_h256_gqa12_##tag##_scratch,                                                \
+  nullptr, nullptr,                                                                              \
+  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },                                            \
+                                                                                                 \
+{ "attn_decode_ghq_h256_gqa12_" #tag, "attn_paged_gate_had_quant", "attn",                       \
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the "  \
+  "merge",                                                                                       \
+  "attn_decode_gq_h256_gqa12_" #tag "'s geometry; gate_had_quant_i8g over the merged (token, "   \
+  "head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes "   \
+  "8-byte aligned",                                                                              \
+  "bf16 query, " #tag " kv cache, the merged row un-rotated before the gate, bf16 gated out, "   \
+  "int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",                      \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                       \
+  ROW(cAttnDecodeGqH256G12##Tag), ROW(tAttnSplit), nullptr,                                      \
+  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa12_##tag,                                    \
+  r4d_rad_attn_decode_h256_gqa12_##tag##_scratch,                                                \
+  nullptr, nullptr,                                                                              \
+  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },                                        \
+                                                                                                 \
+{ "attn_prefill_h256_gqa6_bs4_" #tag, "attn_paged", "attn",                                      \
+  "paged causal attention, query-tiled (prefill / chunked prefill)",                             \
+  "head_dim 256, 6 queries per kv head, paged block 4, varlen",                                  \
+  "bf16 query (rotated at load), " #tag " kv cache (" W "-bit K and V rotated, one f16 scale "    \
+  "each per token and head), bf16 out (un-rotated at the store)",                                \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,                                                      \
+  ROW(cAttnPrefillH256G6Bs4##Tag), NOTUNE,                                                       \
+  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa6_##tag,                                        \
+  r4d_rad_attn_prefill_h256_gqa6_##tag##_scratch,                                                \
+  nullptr, nullptr,                                                                              \
+  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },                             \
+                                                                                                 \
+{ "attn_decode_h256_gqa6_bs4_" #tag, "attn_paged", "attn",                                       \
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",        \
+  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64, no window",              \
+  "bf16 query (rotated at load), " #tag " kv cache, bf16 out (the merge un-rotates), f16 partials", \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                       \
+  ROW(cAttnDecodeH256G6Bs4##Tag), ROW(tAttnSplit), nullptr,                                      \
+  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa6_##tag,                                         \
+  r4d_rad_attn_decode_h256_gqa6_##tag##_scratch,                                                 \
+  nullptr, nullptr,                                                                              \
+  nullptr },                                                                                     \
+                                                                                                 \
+{ "attn_decode_gq_h256_gqa6_bs4_" #tag, "attn_paged_gate_quant", "attn",                         \
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",     \
+  "attn_decode_h256_gqa6_bs4_" #tag "'s geometry; gate_quant_fp8 over the merged (token, head) " \
+  "rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte "  \
+  "aligned",                                                                                     \
+  "bf16 query, " #tag " kv cache, the merged row un-rotated before the gate, bf16 gated out, "   \
+  "E4M3 codes with an f32 scale per 128 columns",                                                \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                       \
+  ROW(cAttnDecodeGqH256G6Bs4##Tag), ROW(tAttnSplit), nullptr,                                    \
+  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa6_##tag,                                      \
+  r4d_rad_attn_decode_h256_gqa6_##tag##_scratch,                                                 \
+  nullptr, nullptr,                                                                              \
+  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },                                            \
+                                                                                                 \
+{ "attn_decode_ghq_h256_gqa6_bs4_" #tag, "attn_paged_gate_had_quant", "attn",                    \
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the "  \
+  "merge",                                                                                       \
+  "attn_decode_gq_h256_gqa6_bs4_" #tag "'s geometry; gate_had_quant_i8g over the merged (token, " \
+  "head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes "   \
+  "8-byte aligned",                                                                              \
+  "bf16 query, " #tag " kv cache, the merged row un-rotated before the gate, bf16 gated out, "   \
+  "int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",                      \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                       \
+  ROW(cAttnDecodeGqH256G6Bs4##Tag), ROW(tAttnSplit), nullptr,                                    \
+  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa6_##tag,                                     \
+  r4d_rad_attn_decode_h256_gqa6_##tag##_scratch,                                                 \
+  nullptr, nullptr,                                                                              \
   nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
-
-{ "attn_prefill_h256_gqa6_bs4_i4r", "attn_paged", "attn",
-  "paged causal attention, query-tiled (prefill / chunked prefill)",
-  "head_dim 256, 6 queries per kv head, paged block 4, varlen",
-  "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token "
-  "and head), bf16 out (un-rotated at the store)",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
-  ROW(cAttnPrefillH256G6Bs4I4r), NOTUNE,
-  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa6_i4r, r4d_rad_attn_prefill_h256_gqa6_i4r_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
-
-{ "attn_decode_h256_gqa6_bs4_i4r", "attn_paged", "attn",
-  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
-  "bf16 query (rotated at load), i4r kv cache, bf16 out (the merge un-rotates), f16 partials",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeH256G6Bs4I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_h256_gqa6_i4r, r4d_rad_attn_decode_h256_gqa6_i4r_scratch,
-  nullptr, nullptr,
-  nullptr },
-
-{ "attn_decode_gq_h256_gqa6_bs4_i4r", "attn_paged_gate_quant", "attn",
-  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
-  "attn_decode_h256_gqa6_bs4_i4r's geometry; gate_quant_fp8 over the merged (token, head) rows: "
-  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i4r kv cache, the merged row un-rotated before the gate, bf16 gated out, E4M3 codes "
-  "with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G6Bs4I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_gq_h256_gqa6_i4r, r4d_rad_attn_decode_h256_gqa6_i4r_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_quant },
-
-{ "attn_decode_ghq_h256_gqa6_bs4_i4r", "attn_paged_gate_had_quant", "attn",
-  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
-  "attn_decode_gq_h256_gqa6_bs4_i4r's geometry; gate_had_quant_i8g over the merged (token, head) "
-  "rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
-  "bf16 query, i4r kv cache, the merged row un-rotated before the gate, bf16 gated out, int8 codes "
-  "of its width-128 Hadamard with an f32 scale per 128 columns",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
-  ROW(cAttnDecodeGqH256G6Bs4I4r), ROW(tAttnSplit), nullptr,
-  nullptr, nullptr, r4d_rad_attn_decode_ghq_h256_gqa6_i4r, r4d_rad_attn_decode_h256_gqa6_i4r_scratch,
-  nullptr, nullptr,
-  nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant },
+R4D_ROT_ATTN_ROWS(i4r, I4r, "4")
+R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
+#undef R4D_ROT_ATTN_ROWS
 
 { "attn_prefill_h256_gqa8_i8", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",
@@ -10581,28 +10632,34 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store, nullptr, nullptr, nullptr,
   nullptr },
 
-/* Into the rotated int4 cache: the rotated k and the v staged in LDS, two waves rotating and
- * quantising them; kv_store_i4r's bytes. */
-{ "qk_norm_rope_gate_kv_store_i4r", "qk_norm_rope_gate_kv_store", "attn",
-  "qk_norm_rope_gate, and kv_store into a rotated-int4 paged cache from the same launch",
-  "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [n_blocks, kv_heads, "
-  "block_size, head_dim+4], one slot a row; a negative or out-of-range slot stores nothing",
-  "bf16 in and out, 4-bit K and V rotated with f16 scales, i32 slot mapping; kv_store_i4r's bytes",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkNormRopeGateKvI4r), NOTUNE,
-  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store, nullptr, nullptr, nullptr,
+/* Into the rotated int4 / int6 caches: the rotated k and the v staged in LDS, two waves rotating
+ * and quantising them; kv_store_i4r's (kv_store_i6r's) bytes. */
+#define R4D_ROT_QK_ROWS(tag, Tag, W)                                                              \
+{ "qk_norm_rope_gate_kv_store_" #tag, "qk_norm_rope_gate_kv_store", "attn",                      \
+  "qk_norm_rope_gate, and kv_store into a rotated-int" W " paged cache from the same launch",     \
+  "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [n_blocks, kv_heads, "      \
+  "block_size, the " #tag " row], one slot a row; a negative or out-of-range slot stores nothing", \
+  "bf16 in and out, " W "-bit K and V rotated with f16 scales, i32 slot mapping; kv_store_" #tag  \
+  "'s bytes",                                                                                    \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                              \
+  ROW(cQkNormRopeGateKv##Tag), NOTUNE,                                                           \
+  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store, nullptr, nullptr, nullptr,              \
+  nullptr },                                                                                     \
+{ "qk_norm_rope_gate_kv_store_streamed_" #tag, "qk_norm_rope_gate_kv_store_streamed", "attn",    \
+  "qk_norm_rope_gate, and kv_store_streamed (host mirror always, resident ring slot too) from "   \
+  "the same launch",                                                                             \
+  "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [slots, kv_heads, "         \
+  "block_size, the " #tag " row], mirror [blocks, the same row pitch], one slot a row; a "        \
+  "negative slot stores nothing",                                                                \
+  "bf16 in and out, rotated-int" W " mirror and ring (kv_store_" #tag "'s bytes), i32 slot "      \
+  "mapping and residency map",                                                                   \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                              \
+  ROW(cQkNormRopeGateKv##Tag), NOTUNE,                                                           \
+  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store_streamed, nullptr, nullptr, nullptr,     \
   nullptr },
-{ "qk_norm_rope_gate_kv_store_streamed_i4r", "qk_norm_rope_gate_kv_store_streamed", "attn",
-  "qk_norm_rope_gate, and kv_store_streamed (host mirror always, resident ring slot too) from the "
-  "same launch",
-  "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [slots, kv_heads, block_size, "
-  "head_dim+4], mirror [blocks, the same row pitch], one slot a row; a negative slot stores nothing",
-  "bf16 in and out, rotated-int4 mirror and ring (kv_store_i4r's bytes), i32 slot mapping and "
-  "residency map",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-  ROW(cQkNormRopeGateKvI4r), NOTUNE,
-  nullptr, nullptr, r4d_rad_qk_norm_rope_gate_kv_store_streamed, nullptr, nullptr, nullptr,
-  nullptr },
+R4D_ROT_QK_ROWS(i4r, I4r, "4")
+R4D_ROT_QK_ROWS(i6r, I6r, "6")
+#undef R4D_ROT_QK_ROWS
 
 /* The same fold into a bf16 cache: the store is the two values the pair's kv_store_bf16 copies. */
 { "qk_norm_rope_gate_kv_store_bf16", "qk_norm_rope_gate_kv_store", "attn",
@@ -11914,12 +11971,13 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_work_bf16", "qsa_tail_store_bf16", "qsa_block_key_bf16", "qsa_score_bf16",
         "qsa_select_i32", "qk_norm_rope_gate",
         "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store_bf16",
-        "qk_norm_rope_gate_kv_store_i4r",
+        "qk_norm_rope_gate_kv_store_i4r", "qk_norm_rope_gate_kv_store_i6r",
         /* ...and those layers' decode attention and its merge at Flash-Next's two geometries,
          * every cache layout (the forms with a gate folded into the merge stay plain) */
         "attn_decode_h256_gqa12_bf16kv", "attn_decode_h256_gqa12_i8",
         "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
         "attn_decode_h256_gqa12_i4r", "attn_decode_h256_gqa6_bs4_i4r",
+        "attn_decode_h256_gqa12_i6r", "attn_decode_h256_gqa6_bs4_i6r",
         /* ...and the dense layout's decode attention and merge at six query heads a KV head
          * (Qwen3.8-27B), the int8 and bf16 caches */
         "attn_decode_h256_gqa6_i8", "attn_decode_h256_gqa6_bf16kv",

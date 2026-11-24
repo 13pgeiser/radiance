@@ -409,7 +409,7 @@ extern "C" int G8_HOOK(R4D_ATTN_GQA, G8_BLOCK_SIZE, _last_splits)(void) {
 #undef G8_HOOK_
 
 /* The split's f32 partials at declare, by the cache's token row (r4d_prefill_scratch). `one`: the
- * rotated int4 cache's launches always take the split form (g8_prefill_launch), so the region also
+ * rotated caches' launches always take the split form (g8_prefill_launch), so the region also
  * holds one segment of every row of the band: 2048 rows of six heads, 12.7 MB. */
 static int64_t g8_prefill_scratch(const RadArgs* a, long long row, bool one = false) {
     int64_t need = r4d_prefill_scratch(a, 256, row, G8_P_BQ, G8_P_TILE);
@@ -704,10 +704,12 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a
     return g8_decode_launch<256, 0, (XOPT)>(&r, stream, &gq);                                  \
 }
 G8_I8_ENTRIES(i8, 516, O_KVI8)
-/* The rotated int4 cache (kv-cache-dtype i4r): a token's row 256 + 4 = 260 bytes. Only at the
- * 4-token page, Qwen3.8-Flash-Next's (gqa 6 at four ranks, 12 at one or two). */
+/* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r): a token's row 256 + 4 = 260 bytes and
+ * 384 + 4 = 388. Only at the 4-token page, Qwen3.8-Flash-Next's (gqa 6 at four ranks, 12 at one or
+ * two). */
 #if G8_BLOCK_SIZE == 4
 G8_I8_ENTRIES(i4r, 260, O_KVI4R)
+G8_I8_ENTRIES(i6r, 388, O_KVI6R)
 #endif
 #undef G8_I8_ENTRIES
 #endif

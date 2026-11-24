@@ -494,6 +494,19 @@ int     r4d_rad_attn_decode_h256_gqa6_i4r(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_gq_h256_gqa6_i4r(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa6_i4r(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa6_i4r_scratch(const RadArgs*);
+/* ...and the rotated int6 cache (kv-cache-dtype i6r), the same rows. */
+int     r4d_rad_attn_prefill_h256_gqa12_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa12_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa12_i6r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa12_i6r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa12_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa12_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa6_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa6_i6r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa6_i6r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa6_i6r(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa6_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa6_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h256_gqa8_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h256_gqa8_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa8_i8(const RadArgs*, RadStream);
@@ -962,7 +975,7 @@ int r4d_rad_gemm_f32_nt_bias(const RadArgs*, RadStream);
 int r4d_rad_kv_store        (const RadArgs*, RadStream);
 int r4d_rad_kv_store_fp8    (const RadArgs*, RadStream);
 int r4d_rad_kv_store_i8     (const RadArgs*, RadStream);
-int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);
+int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);   /* i4r and i6r */
 int r4d_rad_logits_gemm     (const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_cols(const RadArgs*, RadStream);
 

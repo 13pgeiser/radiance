@@ -133,6 +133,37 @@ __device__ __forceinline__ void i4x8_to_f16x4w_mr(uint32_t c, uint32_t s2, uint3
     }
 }
 
+// Eight 6-bit codes of the rotated int6 cache (kv-cache-dtype i6r, abi/rad_kv_i4r.h) as four f16
+// dwords, dims (2i, 2i+1) in dword i: `lo` holds their low nibbles as i4x8_to_f16x4w_mr's `c` does
+// and `hb` their sixteen-element chunk's high-pair word (k6x8_to_f16x4w's layout, `half` which eight
+// of the sixteen these are). As k6x8_to_f16x4w, one mask and shift put each high pair beside its
+// nibble, a byte a dim, and ^ 32 makes the code offset binary u = c + 32; as the int4 form, the f16
+// with bits 0x6000 | (2u + 1) is 512 + u + 0.5, so (x - 544) is c + 0.5 exactly and times the scale
+// `s2` (the f16 in both halves) is the level, rounded once.
+__device__ __forceinline__ void i6x8_to_f16x4w_mr(uint32_t lo, uint32_t hb, int half, uint32_t s2,
+                                                  uint32_t* w4) {
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+    const uint32_t ev = ((lo & 0x0F0F0F0Fu) | ((half ? hb : hb << 4) & 0x30303030u)) ^ 0x20202020u;
+    const uint32_t od = (((lo >> 4) & 0x0F0F0F0Fu) | ((half ? hb >> 2 : hb << 2) & 0x30303030u))
+                      ^ 0x20202020u;
+    const h2 s = __builtin_bit_cast(h2, s2);
+    const h2 bias = { (_Float16)544.0f, (_Float16)544.0f };
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
+        const uint32_t x = (__builtin_amdgcn_perm(od, ev, sel) << 1) | 0x60016001u;
+        w4[b] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, x) - bias) * s);
+    }
+}
+// A lane's eight dims of a rotated cache's code plane at either width (BITS 4: `hb` and `half`
+// unused).
+template <int BITS>
+__device__ __forceinline__ void rq_x8_to_f16x4w_mr(uint32_t lo, uint32_t hb, int half, uint32_t s2,
+                                                   uint32_t* w4) {
+    if constexpr (BITS == 6) i6x8_to_f16x4w_mr(lo, hb, half, s2, w4);
+    else                     i4x8_to_f16x4w_mr(lo, s2, w4);
+}
+
 template<class D>
 __device__ __forceinline__ void fp8x8_to_16x4w(uint2 raw, uint32_t* w4) {
     #pragma unroll

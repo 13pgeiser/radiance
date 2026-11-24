@@ -87,6 +87,10 @@
 // the output un-rotated at the store (the split form's merge un-rotates instead).
 #define O_I4R   128
 #define O_KVI4R (O_V4 | O_K6 | O_I4R)
+// O_R6 (with O_KVI4R): the rotated int6 cache (kv-cache-dtype i6r; see r4d_attn_decode_h256_gqa6.hip):
+// K staged from its nibbles and its chunk's high-pair word, V's octets the same.
+#define O_R6    256
+#define O_KVI6R (O_KVI4R | O_R6)
 // O_PSPLIT: a KV split for launches with too few workgroups to fill the card (r4d_prefill_splits
 // in r4d_attn_prefill_split.h). blockIdx.x is qtile * a.splits + split, and the workgroup walks
 // only its segment of the sequence's tiles, cut as r4d_attn_tps cuts them (the partition the
@@ -162,13 +166,16 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
     static_assert(!I4R || !(OPT & (O_QK8 | O_PV8)), "the i4r cache has no e4m3 legs");
     static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
-    // A token's row in a page, and where in it V's codes, V's scales and K's scales start.
-    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM + 4
+    constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
+    // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
+    // i6r, K's and V's high-pair planes).
+    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
     constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
-    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? HEAD_DIM + 2
+    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
+    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
                         : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
-    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM : HEAD_DIM * 5 / 4;
+    constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
     constexpr int GPREV = ((OPT & O_GPREV) && !V4) ? 1 : 0;
     constexpr int LDSB  = (OPT & O_LDSB)  ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
@@ -340,7 +347,8 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     // ahead would be waited on right after it is issued (fp8_v4 packs here, see KLATE).
     // i8: V's codes are bytes, two words a key's 8 dims, and a key has one scale; the rest is the
     // same with u = code ^ 0x80 and (x - 1152) * s.
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2];
+    // i6r: each key's chunk word of high pairs too.
+    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
     auto fetchV4 = [&](int k0, const int* blks) {
         #pragma unroll
         for (int r = 0; r < U4; ++r) {
@@ -363,12 +371,21 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
                         sc[j]     = *(const uint16_t*)(base + VSOFF + (I4R ? 0 : (o >> 2) * 2));
+                        // i6r: the octet's chunk word of high pairs (dims 16 (o / 2) ..).
+                        if constexpr (R6) v4h[r][j] = *(const uint32_t*)(base + VHOFF + (o >> 1) * 4);
                     }
                 }
                 if constexpr (OLDV4) { v4s[r][0] = sc[0] | (sc[1] << 16); v4s[r][1] = 0; }
                 else                 { v4s[r][0] = sc[0]; v4s[r][1] = sc[1]; }
             }
         }
+    };
+    // i6r: a key's nibble word `c` and chunk word `hb` as offset-binary bytes, even dims of the
+    // octet (`od` 0) or odd (1): the high pair beside the nibble as k6x8_to_f16x4w puts it, ^ 32.
+    auto r6b = [](uint32_t c, uint32_t hb, int half, int od) -> uint32_t {
+        const uint32_t n = od ? (c >> 4) & 0x0F0F0F0Fu : c & 0x0F0F0F0Fu;
+        const uint32_t p = od ? (half ? hb >> 2 : hb << 2) : (half ? hb : hb << 4);
+        return (n | (p & 0x30303030u)) ^ 0x20202020u;
     };
     auto storeV4 = [&]() {
         typedef _Float16 h2 __attribute__((ext_vector_type(2)));
@@ -380,16 +397,21 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 // Codes are two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8:
                 // bytes, ^ 0x80; `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][0], v4h[R6 ? r : 0][0], o & 1, 0)
                                        : (v4c[r][0] & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t m0 = I8 ? v4c[r][1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][0], v4h[R6 ? r : 0][0], o & 1, 1)
                                        : ((v4c[r][0] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t n1 = I8 ? v4c[r][I8 ? 2 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][1], v4h[R6 ? r : 0][1], o & 1, 0)
                                        : (v4c[r][1] & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t m1 = I8 ? v4c[r][I8 ? 3 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][1], v4h[R6 ? r : 0][1], o & 1, 1)
                                        : ((v4c[r][1] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const h2 s2 = __builtin_bit_cast(h2, OLDV4 ? v4s[r][0] : (v4s[r][0] | (v4s[r][1] << 16)));
-                // i4r's midrise codes: 0x6000 | (2u + 1) is 512 + u + 0.5, less 520 is c + 0.5.
-                constexpr float VB = I8 ? 1152.0f : I4R ? 520.0f : 1032.0f;
+                // i4r's midrise codes: 0x6000 | (2u + 1) is 512 + u + 0.5, less 520 is c + 0.5;
+                // i6r's u runs to 63, less 544.
+                constexpr float VB = I8 ? 1152.0f : R6 ? 544.0f : I4R ? 520.0f : 1032.0f;
                 const h2 bias = { (_Float16)VB, (_Float16)VB };
                 uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
                 uint8_t* dst8 = &sV8[(o * 8) * VSTR8 + 2 * kp];
@@ -438,11 +460,13 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         kreg[p * (KEL / 8) + q] = *(const uint4*)(g + 8 * q);
                 } else if (I4R) {
                     // i4r: the chunk's nibbles (sixteen dims in 8 bytes, or eight in 4) and the
-                    // key's scale.
+                    // key's scale; i6r: and the chunk's high-pair word (the wide fetch only).
+                    static_assert(!R6 || KWIDE, "i6r K is staged sixteen dims a thread");
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
                     if constexpr (KWIDE) {
                         const uint2 r = *(const uint2*)(rp + ch * 8);
-                        kreg[p] = make_uint4(r.x, r.y, 0, 0);
+                        kreg[p] = make_uint4(r.x, r.y, R6 ? *(const uint32_t*)(rp + KHOFF + ch * 4) : 0u,
+                                             0);
                     } else {
                         kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, 0, 0);
                     }
@@ -528,7 +552,8 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     } else {
                         const uint4 r = kreg[p];
                         if constexpr (I4R)
-                            i4x8_to_f16x4w_mr(q ? r.y : r.x, ksc8[p] | (ksc8[p] << 16), w4);
+                            rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z, q,
+                                                           ksc8[p] | (ksc8[p] << 16), w4);
                         else if constexpr (I8)
                             i8x8_to_f16x4w(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y),
                                            ksc8[p] | (ksc8[p] << 16), w4);
