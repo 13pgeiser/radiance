@@ -294,4 +294,96 @@ TEST(score_error_is_isotropic_under_outlier_keys) {
     CHECK(r > 0.6 && r < 1.6);
 }
 
+/* The ablation (RADIANCE_KV_I4R_ROTATE): attention through the cache stored plain, with K rotated
+ * only, and with K and V rotated, against exact attention, on random K/V and on K/V with a few large
+ * channels (keys carry them per channel; values here get two). 2048 keys of head_dim 256, 32 queries
+ * a case leaning on random keys so the softmax is peaked; the score scale 1/16. Reported: K and V
+ * relative mean square error, the output's relative error, and KL(exact || cache) of the attention
+ * weights. Rotating K must win on the outlier keys; the i8 cache is printed for scale. */
+namespace {
+struct Ablation { double k, v, out, kl; };
+Ablation ablate(int rotk, int rotv, int i8, bool outliers, uint32_t seed) {
+    const int n = 256, N = 2048, Q = 32;
+    std::mt19937 g(seed);
+    std::normal_distribution<float> Nd(0.0f, 1.0f);
+    std::vector<float> K((size_t)N * n), V((size_t)N * n), Kq(K.size()), Vq(V.size());
+    for (int t = 0; t < N; ++t)
+        for (int d = 0; d < n; ++d) {
+            float k = Nd(g), v = Nd(g);
+            if (outliers && (d == 3 || d == 131 || d == 70 || d == 198)) k = k * 12.0f + 8.0f;
+            if (outliers && (d == 5 || d == 9)) v *= 8.0f;
+            K[(size_t)t * n + d] = k;
+            V[(size_t)t * n + d] = v;
+        }
+    double ek = 0, nk = 0, ev = 0, nv = 0;
+    for (int t = 0; t < N; ++t) {
+        std::vector<float> k(K.begin() + (size_t)t * n, K.begin() + (size_t)(t + 1) * n);
+        std::vector<float> v(V.begin() + (size_t)t * n, V.begin() + (size_t)(t + 1) * n);
+        std::vector<float> kq, vq;
+        if (i8) { kq = i8_roundtrip(k); vq = i8_roundtrip(v); }
+        else {
+            std::vector<uint8_t> row(260);
+            rad_kv_i4r_put_rot(row.data(), n, 0, k.data(), rotk);
+            rad_kv_i4r_put_rot(row.data(), n, 1, v.data(), rotv);
+            kq.resize(n); vq.resize(n);
+            rad_kv_i4r_get_mode(row.data(), n, 0, kq.data(), rotk);
+            rad_kv_i4r_get_mode(row.data(), n, 1, vq.data(), rotv);
+        }
+        std::copy(kq.begin(), kq.end(), Kq.begin() + (size_t)t * n);
+        std::copy(vq.begin(), vq.end(), Vq.begin() + (size_t)t * n);
+        ek += sqerr(k, kq); nk += sq(k); ev += sqerr(v, vq); nv += sq(v);
+    }
+    double eo = 0, no = 0, kl = 0;
+    std::vector<double> p(N), pq(N);
+    for (int q = 0; q < Q; ++q) {
+        std::vector<float> qv(n);
+        const int tk = (int)(g() % N);
+        for (int d = 0; d < n; ++d)
+            qv[d] = 0.5f * K[(size_t)tk * n + d] / ((outliers && (d == 3 || d == 131 || d == 70 || d == 198)) ? 12.0f : 1.0f) + Nd(g);
+        double m = -1e300, mq = -1e300;
+        for (int t = 0; t < N; ++t) {
+            double a = 0, b = 0;
+            for (int d = 0; d < n; ++d) { a += (double)qv[d] * K[(size_t)t * n + d]; b += (double)qv[d] * Kq[(size_t)t * n + d]; }
+            p[t] = a / 16; pq[t] = b / 16; m = std::max(m, p[t]); mq = std::max(mq, pq[t]);
+        }
+        double z = 0, zq = 0;
+        for (int t = 0; t < N; ++t) { p[t] = std::exp(p[t] - m); pq[t] = std::exp(pq[t] - mq); z += p[t]; zq += pq[t]; }
+        for (int t = 0; t < N; ++t) { p[t] /= z; pq[t] /= zq; if (p[t] > 0) kl += p[t] * std::log(p[t] / std::max(pq[t], 1e-300)); }
+        for (int d = 0; d < n; ++d) {
+            double o = 0, oq = 0;
+            for (int t = 0; t < N; ++t) { o += p[t] * V[(size_t)t * n + d]; oq += pq[t] * Vq[(size_t)t * n + d]; }
+            eo += (o - oq) * (o - oq); no += o * o;
+        }
+    }
+    return { ek / nk, ev / nv, std::sqrt(eo / no), kl / Q };
+}
+}  /* namespace */
+
+TEST(ablation_plain_keys_only_and_full_rotation) {
+    const bool print = std::getenv("RAD_I4R_STATS") != nullptr;
+    for (int outl = 0; outl < 2; ++outl) {
+        const Ablation i8 = ablate(0, 0, 1, outl, 11), plain = ablate(0, 0, 0, outl, 11),
+                       konly = ablate(1, 0, 0, outl, 11), full = ablate(1, 1, 0, outl, 11);
+        if (print) {
+            std::printf("  %s K/V (2048 keys, head 256, 32 peaked queries):\n", outl ? "outlier" : "random");
+            const struct { const char* n; Ablation a; } rows[] = {
+                { "i8", i8 }, { "i4 plain", plain }, { "i4r keys only", konly }, { "i4r K and V", full } };
+            for (const auto& r : rows)
+                std::printf("    %-14s K relMSE %.3e  V relMSE %.3e  out rel err %.3e  KL(attn) %.3e\n",
+                            r.n, r.a.k, r.a.v, r.a.out, r.a.kl);
+        }
+        CHECK(i8.out < full.out);
+        CHECK(full.out < 0.25);
+        if (!outl) CHECK(konly.out < 0.25 && plain.out < 0.25);
+        if (outl) {
+            /* Keys: the rotation takes the error from 14% to under 1% and the attention's KL by an
+             * order of magnitude; values with large channels need their own rotation too. */
+            CHECK(full.k < 0.1 * plain.k);
+            CHECK(full.kl < 0.2 * plain.kl);
+            CHECK(konly.kl < 0.2 * plain.kl);
+            CHECK(full.out < konly.out && konly.out < plain.out);
+        }
+    }
+}
+
 RAD_TEST_MAIN()
