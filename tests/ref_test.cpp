@@ -3884,8 +3884,8 @@ TEST(op_attn_paged) {
     CHECK_NEAR(out2.at(5), 1.0f, 1e-6);
 }
 
-/* ================================================================== the rotated int4 cache
- * kv-cache-dtype i4r (abi/rad_kv_i4r.h). The store must write exactly the codec's bytes; the
+/* ================================================================== the rotated int4 / int6 caches
+ * kv-cache-dtype i4r and i6r (abi/rad_kv_i4r.h). The store must write exactly the codec's bytes; the
  * attention must equal, to float rounding, attention over the cache's values read back in the
  * model's basis (which proves the query's rotation and the output's un-rotation), and be within the
  * quantisation's reach of attention over the exact K and V, on random keys and on keys with a few
@@ -3929,18 +3929,21 @@ std::vector<double> i4r_attend(const float* q, const std::vector<float>& K,
 
 }  /* namespace */
 
-TEST(op_kv_store_i4r_writes_the_codecs_bytes) {
-    const int64_t HD = 64, KVH = 2, BS = 4, NB = 3, M = 3, ROW = HD + 4;
+TEST(op_kv_store_i4r_and_i6r_write_the_codecs_bytes) {
+    for (int bits : { 4, 6 }) {
+    const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
+    const char* dts = bits == 6 ? "i6r" : "i4r";
+    const int64_t HD = 64, KVH = 2, BS = 4, NB = 3, M = 3, ROW = rad_kvr_row_bytes(HD, bits);
     const std::vector<float> kf = i4r_draw(1, M * KVH, HD, 3, 15.0f);
     const std::vector<float> vf = i4r_draw(2, M * KVH, HD, 0, 1.0f);
     T k(RAD_BF16, {M, KVH, HD}); k.f(kf);
     T v(RAD_BF16, {M, KVH, HD}); v.f(vf);
     T sm(RAD_I32, {M}); sm.n({ 0, 5, -1 });
-    T kv(RAD_I4R, {NB, KVH, BS, ROW});
+    T kv(DT, {NB, KVH, BS, ROW});
     for (size_t i = 0; i < (size_t)(NB * KVH * BS * ROW); ++i) kv.mem[i] = 0xA5;
     A a; a.t(k).t(v).t(sm).t(kv)
           .i("M", M).i("head_dim", HD).i("n_head_kv", KVH).i("block_size", BS)
-          .s("kv_dtype", "i4r");
+          .s("kv_dtype", dts);
     CHECK_OK(run("kv_store", a));
     std::vector<uint8_t> want((size_t)(NB * KVH * BS * ROW), 0xA5);
     const int64_t slots[2] = { 0, 5 };
@@ -3949,37 +3952,41 @@ TEST(op_kv_store_i4r_writes_the_codecs_bytes) {
             uint8_t* row = &want[(size_t)((((slots[t] / BS) * KVH + h) * BS + slots[t] % BS) * ROW)];
             float x[64];
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)((t * KVH + h) * HD + d)]));
-            rad_kv_i4r_put(row, (int)HD, 0, x);
+            rad_kvr_put(row, (int)HD, bits, 0, x);
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)((t * KVH + h) * HD + d)]));
-            rad_kv_i4r_put(row, (int)HD, 1, x);
+            rad_kvr_put(row, (int)HD, bits, 1, x);
         }
     CHECK(std::memcmp(kv.mem.data(), want.data(), want.size()) == 0);
 
-    /* A row that is not head_dim + 4 bytes, or a width the format does not define, is refused. */
-    T bad(RAD_I4R, {NB, KVH, BS, 2 * HD + 4});
+    /* A row that is not the width's bytes, or a width the format does not define, is refused. */
+    T bad(DT, {NB, KVH, BS, 2 * HD + 4});
     A b; b.t(k).t(v).t(sm).t(bad)
           .i("M", M).i("head_dim", HD).i("n_head_kv", KVH).i("block_size", BS)
-          .s("kv_dtype", "i4r");
+          .s("kv_dtype", dts);
     CHECK_EQ(run("kv_store", b), RAD_E_SHAPE);
+    }
 }
 
-TEST(op_attn_paged_i4r_rotates_the_query_and_unrotates_the_output) {
+TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
     /* One sequence, two query heads on one kv head, head_dim 64, pages of 4, 11 keys in 3 pages
      * placed out of order, a verify of 3 rows (causal). */
-    const int64_t HD = 64, G = 2, BS = 4, NB = 4, CTX = 11, QL = 3, ROW = HD + 4;
+    for (int bits : { 4, 6 })
     for (int outl = 0; outl < 2; ++outl) {
+        const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
+        const int64_t HD = 64, G = 2, BS = 4, NB = 4, CTX = 11, QL = 3;
+        const int64_t ROW = rad_kvr_row_bytes(HD, bits);
         const std::vector<float> K = i4r_draw(10 + outl, CTX, HD, outl ? 4 : 0, 12.0f);
         const std::vector<float> V = i4r_draw(20 + outl, CTX, HD, outl ? 2 : 0, 6.0f);
         const std::vector<float> Q = i4r_draw(30 + outl, QL * G, HD, 0, 1.0f);
         const int32_t table[3] = { 2, 0, 3 };
-        T kv(RAD_I4R, {NB, 1, BS, ROW});
+        T kv(DT, {NB, 1, BS, ROW});
         std::vector<float> Kh((size_t)(CTX * HD)), Vh((size_t)(CTX * HD));
         for (int64_t j = 0; j < CTX; ++j) {
             uint8_t* row = &kv.mem[(size_t)((table[j / BS] * BS + j % BS) * ROW)];
-            rad_kv_i4r_put(row, (int)HD, 0, &K[(size_t)(j * HD)]);
-            rad_kv_i4r_put(row, (int)HD, 1, &V[(size_t)(j * HD)]);
-            rad_kv_i4r_get(row, (int)HD, 0, &Kh[(size_t)(j * HD)]);
-            rad_kv_i4r_get(row, (int)HD, 1, &Vh[(size_t)(j * HD)]);
+            rad_kvr_put(row, (int)HD, bits, 0, &K[(size_t)(j * HD)]);
+            rad_kvr_put(row, (int)HD, bits, 1, &V[(size_t)(j * HD)]);
+            rad_kvr_get(row, (int)HD, bits, 0, &Kh[(size_t)(j * HD)]);
+            rad_kvr_get(row, (int)HD, bits, 1, &Vh[(size_t)(j * HD)]);
         }
         T q(RAD_F32, {QL, G, HD}); q.f(Q);
         T bt(RAD_I32, {1, 3}); bt.n({ table[0], table[1], table[2] });
@@ -3987,7 +3994,8 @@ TEST(op_attn_paged_i4r_rotates_the_query_and_unrotates_the_output) {
         T out(RAD_F32, {QL, G, HD});
         A a; a.t(q).t(kv).t(bt).t(su).tnull().tnull().tnull().t(out)
               .i("q_len", QL).i("head_dim", HD).i("gqa", G).i("block_size", BS)
-              .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", "i4r");
+              .i("causal", 1).i("window", 0).s("q_dtype", "f32")
+              .s("kv_dtype", bits == 6 ? "i6r" : "i4r");
         CHECK_OK(run("attn_paged", a));
         const double scale = 1.0 / 8.0;
         double e_read = 0, e_exact = 0, nrm = 0;
@@ -4007,40 +4015,44 @@ TEST(op_attn_paged_i4r_rotates_the_query_and_unrotates_the_output) {
         /* The same values, rotated or not: float rounding only. */
         CHECK(std::sqrt(e_read / nrm) < 2e-5);
         /* Within the quantisation's reach of the exact attention, when both halves are rotated
-         * (the default; RADIANCE_KV_I4R_ROTATE's ablations are meant to be worse on outliers). */
-        if (rad_kv_i4r_rot_mask() == 3) CHECK(std::sqrt(e_exact / nrm) < 0.2);
+         * (the default; RADIANCE_KV_I4R_ROTATE's ablations are meant to be worse on outliers):
+         * 64 levels are about four times finer than 16. */
+        if (rad_kv_i4r_rot_mask() == 3) CHECK(std::sqrt(e_exact / nrm) < (bits == 6 ? 0.05 : 0.2));
         if (std::getenv("RAD_I4R_STATS"))
-            std::printf("  attn_paged i4r, %s: rel err vs read-back %.2e, vs exact K/V %.3e\n",
-                        outl ? "outlier K/V" : "random K/V", std::sqrt(e_read / nrm),
-                        std::sqrt(e_exact / nrm));
+            std::printf("  attn_paged %s, %s: rel err vs read-back %.2e, vs exact K/V %.3e\n",
+                        bits == 6 ? "i6r" : "i4r", outl ? "outlier K/V" : "random K/V",
+                        std::sqrt(e_read / nrm), std::sqrt(e_exact / nrm));
     }
 }
 
-TEST(op_kv_store_streamed_i4r_writes_both_planes_alike) {
-    const int64_t HD = 64, KVH = 1, BS = 2, ROW = HD + 4, BROW = KVH * BS * ROW;
+TEST(op_kv_store_streamed_i4r_and_i6r_write_both_planes_alike) {
+    for (int bits : { 4, 6 }) {
+    const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
+    const int64_t HD = 64, KVH = 1, BS = 2, ROW = rad_kvr_row_bytes(HD, bits), BROW = KVH * BS * ROW;
     const std::vector<float> kf = i4r_draw(40, 2, HD, 2, 20.0f), vf = i4r_draw(41, 2, HD, 0, 1.0f);
     T k(RAD_BF16, {2, KVH, HD}); k.f(kf);
     T v(RAD_BF16, {2, KVH, HD}); v.f(vf);
     T sm(RAD_I32, {2});  sm.n({ 0, 3 });       /* block 0 offset 0 (absent), block 1 offset 1 */
     T res(RAD_I32, {2}); res.n({ -1, 0 });
     T host(RAD_U8, {2, BROW});
-    T kv(RAD_I4R, {1, KVH, BS, ROW});
+    T kv(DT, {1, KVH, BS, ROW});
     A a; a.t(k).t(v).t(sm).t(kv).t(res).t(host)
           .i("M", 2).i("head_dim", HD).i("n_head_kv", KVH).i("block_size", BS)
-          .s("kv_dtype", "i4r");
+          .s("kv_dtype", bits == 6 ? "i6r" : "i4r");
     CHECK_OK(run("kv_store_streamed", a));
-    uint8_t want[2][68];
+    uint8_t want[2][100];
     for (int t = 0; t < 2; ++t) {
         float x[64];
         for (int d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)(t * HD + d)]));
-        rad_kv_i4r_put(want[t], (int)HD, 0, x);
+        rad_kvr_put(want[t], (int)HD, bits, 0, x);
         for (int d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)(t * HD + d)]));
-        rad_kv_i4r_put(want[t], (int)HD, 1, x);
+        rad_kvr_put(want[t], (int)HD, bits, 1, x);
     }
-    CHECK(std::memcmp(host.mem.data(), want[0], 68) == 0);                    /* block 0 pos 0 */
-    CHECK(std::memcmp(host.mem.data() + BROW + ROW, want[1], 68) == 0);       /* block 1 pos 1 */
-    CHECK(std::memcmp(kv.mem.data() + ROW, want[1], 68) == 0);                /* its ring slot */
-    for (int64_t i = 0; i < ROW; ++i) CHECK_EQ((int)kv.mem[(size_t)i], 0);    /* not resident */
+    CHECK(std::memcmp(host.mem.data(), want[0], (size_t)ROW) == 0);                  /* block 0 pos 0 */
+    CHECK(std::memcmp(host.mem.data() + BROW + ROW, want[1], (size_t)ROW) == 0);     /* block 1 pos 1 */
+    CHECK(std::memcmp(kv.mem.data() + ROW, want[1], (size_t)ROW) == 0);              /* its ring slot */
+    for (int64_t i = 0; i < ROW; ++i) CHECK_EQ((int)kv.mem[(size_t)i], 0);           /* not resident */
+    }
 }
 
 /* An image span split by a step cannot give its first rows keys not staged yet.

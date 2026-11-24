@@ -1,4 +1,4 @@
-/* kv_i4r_test.cpp -- the rotated int4 KV cache's format (abi/rad_kv_i4r.h), on the host.
+/* kv_i4r_test.cpp -- the rotated int4 and int6 KV caches' format (abi/rad_kv_i4r.h), on the host.
  *
  * The codec is header-only and shared by libref, libavx and the libr4d selftest, so it is tested
  * here once: the rotation is orthogonal and its own inverse's transpose, a code means
@@ -36,13 +36,13 @@ std::vector<float> head(std::mt19937& g, int n, int nout = 0, float big = 1.0f, 
     return x;
 }
 
-/* One head through a row and back, in the model's basis. */
-std::vector<float> roundtrip(const std::vector<float>& x, int half = 0) {
+/* One head through a row and back, in the model's basis, at 4 or 6 bits. */
+std::vector<float> roundtrip(const std::vector<float>& x, int half = 0, int bits = 4) {
     const int n = (int)x.size();
-    std::vector<uint8_t> row((size_t)rad_kv_i4r_row_bytes(n), 0xAB);
-    rad_kv_i4r_put(row.data(), n, half, x.data());
+    std::vector<uint8_t> row((size_t)rad_kvr_row_bytes(n, bits), 0xAB);
+    rad_kvr_put(row.data(), n, bits, half, x.data());
     std::vector<float> y((size_t)n);
-    rad_kv_i4r_get(row.data(), n, half, y.data());
+    rad_kvr_get(row.data(), n, bits, half, y.data());
     return y;
 }
 
@@ -302,7 +302,7 @@ TEST(score_error_is_isotropic_under_outlier_keys) {
  * weights. Rotating K must win on the outlier keys; the i8 cache is printed for scale. */
 namespace {
 struct Ablation { double k, v, out, kl; };
-Ablation ablate(int rotk, int rotv, int i8, bool outliers, uint32_t seed) {
+Ablation ablate(int rotk, int rotv, int i8, bool outliers, uint32_t seed, int bits = 4) {
     const int n = 256, N = 2048, Q = 32;
     std::mt19937 g(seed);
     std::normal_distribution<float> Nd(0.0f, 1.0f);
@@ -322,12 +322,12 @@ Ablation ablate(int rotk, int rotv, int i8, bool outliers, uint32_t seed) {
         std::vector<float> kq, vq;
         if (i8) { kq = i8_roundtrip(k); vq = i8_roundtrip(v); }
         else {
-            std::vector<uint8_t> row(260);
-            rad_kv_i4r_put_rot(row.data(), n, 0, k.data(), rotk);
-            rad_kv_i4r_put_rot(row.data(), n, 1, v.data(), rotv);
+            std::vector<uint8_t> row((size_t)rad_kvr_row_bytes(n, bits));
+            rad_kvr_put_rot(row.data(), n, bits, 0, k.data(), rotk);
+            rad_kvr_put_rot(row.data(), n, bits, 1, v.data(), rotv);
             kq.resize(n); vq.resize(n);
-            rad_kv_i4r_get_mode(row.data(), n, 0, kq.data(), rotk);
-            rad_kv_i4r_get_mode(row.data(), n, 1, vq.data(), rotv);
+            rad_kvr_get_mode(row.data(), n, bits, 0, kq.data(), rotk);
+            rad_kvr_get_mode(row.data(), n, bits, 1, vq.data(), rotv);
         }
         std::copy(kq.begin(), kq.end(), Kq.begin() + (size_t)t * n);
         std::copy(vq.begin(), vq.end(), Vq.begin() + (size_t)t * n);
@@ -363,17 +363,24 @@ TEST(ablation_plain_keys_only_and_full_rotation) {
     const bool print = std::getenv("RAD_I4R_STATS") != nullptr;
     for (int outl = 0; outl < 2; ++outl) {
         const Ablation i8 = ablate(0, 0, 1, outl, 11), plain = ablate(0, 0, 0, outl, 11),
-                       konly = ablate(1, 0, 0, outl, 11), full = ablate(1, 1, 0, outl, 11);
+                       konly = ablate(1, 0, 0, outl, 11), full = ablate(1, 1, 0, outl, 11),
+                       plain6 = ablate(0, 0, 0, outl, 11, 6), full6 = ablate(1, 1, 0, outl, 11, 6);
         if (print) {
             std::printf("  %s K/V (2048 keys, head 256, 32 peaked queries):\n", outl ? "outlier" : "random");
             const struct { const char* n; Ablation a; } rows[] = {
-                { "i8", i8 }, { "i4 plain", plain }, { "i4r keys only", konly }, { "i4r K and V", full } };
+                { "i8", i8 }, { "i6 plain", plain6 }, { "i6r K and V", full6 }, { "i4 plain", plain },
+                { "i4r keys only", konly }, { "i4r K and V", full } };
             for (const auto& r : rows)
                 std::printf("    %-14s K relMSE %.3e  V relMSE %.3e  out rel err %.3e  KL(attn) %.3e\n",
                             r.n, r.a.k, r.a.v, r.a.out, r.a.kl);
         }
         CHECK(i8.out < full.out);
         CHECK(full.out < 0.25);
+        /* i6r sits between: 64 levels, about a sixteenth of i4r's mean square error, still above
+         * the int8 cache's. */
+        CHECK(i8.out < full6.out && full6.out < 0.5 * full.out);
+        CHECK(full6.k < 0.12 * full.k && full6.v < 0.12 * full.v);
+        CHECK(full6.kl < 0.25 * full.kl);
         if (!outl) CHECK(konly.out < 0.25 && plain.out < 0.25);
         if (outl) {
             /* Keys: the rotation takes the error from 14% to under 1% and the attention's KL by an
@@ -382,7 +389,158 @@ TEST(ablation_plain_keys_only_and_full_rotation) {
             CHECK(full.kl < 0.2 * plain.kl);
             CHECK(konly.kl < 0.2 * plain.kl);
             CHECK(full.out < konly.out && konly.out < plain.out);
+            CHECK(full6.k < 0.1 * plain6.k && full6.out < plain6.out);
         }
+    }
+}
+
+/* ---- the 6-bit width (i6r) ------------------------------------------------------------------ */
+
+TEST(i6r_row_is_one_and_a_half_head_dims_plus_four_bytes) {
+    CHECK_EQ(rad_kv_row_elems(RAD_I6R, 256), (int64_t)388);
+    CHECK_EQ(rad_kv_row_elems(RAD_I6R, 64), (int64_t)100);
+    CHECK_EQ(rad_kvr_row_bytes(256, 6), (int64_t)388);
+    CHECK_EQ(rad_kvr_row_bytes(256, 4), (int64_t)260);
+    CHECK_EQ(rad_dtype_bytes(RAD_I6R, 388), (int64_t)388);
+    CHECK(std::strcmp(rad_dtype_name(RAD_I6R), "i6r") == 0);
+    CHECK_EQ(rad_dtype_parse("i6r"), (uint32_t)RAD_I6R);
+    CHECK_EQ(rad_kvr_bits(RAD_I6R), 6);
+    CHECK_EQ(rad_kvr_bits(RAD_I4R), 4);
+    CHECK_EQ(rad_kvr_bits(RAD_I8), 0);
+    /* The row: nibbles of K and V where i4r's codes are, then the high pairs, then the scales. */
+    CHECK_EQ(rad_kvr_lo_off(256, 1), (int64_t)128);
+    CHECK_EQ(rad_kvr_hi_off(256, 0), (int64_t)256);
+    CHECK_EQ(rad_kvr_hi_off(256, 1), (int64_t)320);
+    CHECK_EQ(rad_kvr_scale_off(256, 6, 0), (int64_t)384);
+    CHECK_EQ(rad_kvr_scale_off(256, 6, 1), (int64_t)386);
+    CHECK_EQ(rad_kvr_scale_off(256, 4, 1), (int64_t)258);
+    /* Flash-Next at four ranks (13 attention layers of one KV head at 256, the indexer's bf16 keys
+     * 0.81 KiB a token): 7.36 KiB a token at i8, 5.74 at i6r, 4.11 at i4r: i6r holds 1.28x i8's
+     * tokens, i4r 1.79x. */
+    const double idx = 0.8125 * 1024, i8_tok = 13.0 * 516 + idx, i6r_tok = 13.0 * 388 + idx;
+    CHECK_NEAR(i8_tok / i6r_tok, 1.28, 0.01);
+    CHECK_NEAR(i6r_tok / 1024.0, 5.74, 0.01);
+}
+
+/* A 6-bit code is its nibble in the low plane and its top two bits in its chunk's high-pair word:
+ * element d of a chunk at byte (d % 8) / 2, bit 4 ((d / 8) % 2) + 2 (d % 2). */
+TEST(i6r_codes_pack_nibbles_then_high_pairs_and_read_back) {
+    const int n = 64;
+    /* Every code of -32..31 at some element, twice over, through the quantiser at scale 1. */
+    std::vector<float> y((size_t)n);
+    for (int d = 0; d < n; ++d) y[(size_t)d] = (float)((d * 17) % 64 - 32) + 0.5f;
+    uint8_t lo[32], hi[16];
+    std::memset(lo, 0xEE, sizeof lo);
+    std::memset(hi, 0xEE, sizeof hi);
+    const uint16_t sh = rad_kvr_quant(y.data(), n, 6, lo, hi);
+    const float s = rad_f16_to_f32(sh);
+    CHECK_EQ(s, 1.0f);   /* the absmax 31.5 over 31.5: the first candidate, exact */
+    for (int d = 0; d < n; ++d) {
+        const int c = (d * 17) % 64 - 32;
+        CHECK_EQ(rad_kvr_code_at(lo, hi, 6, d), c);
+        CHECK_EQ((lo[d / 2] >> (4 * (d % 2))) & 15, c & 15);
+        CHECK_EQ((hi[4 * (d / 16) + (d % 8) / 2] >> (4 * ((d / 8) % 2) + 2 * (d % 2))) & 3,
+                 (c >> 4) & 3);
+    }
+    /* The range: -32 and 31 at the ends, clamped beyond. */
+    CHECK_EQ(rad_kvr_code_of(-31.5f, 1.0f, 1.0f, 6), -32);
+    CHECK_EQ(rad_kvr_code_of(31.5f, 1.0f, 1.0f, 6), 31);
+    CHECK_EQ(rad_kvr_code_of(1000.0f, 1.0f, 1.0f, 6), 31);
+    CHECK_EQ(rad_kvr_code_of(-1000.0f, 1.0f, 1.0f, 6), -32);
+    CHECK_EQ(rad_kvr_code_of(1000.0f, 1.0f, 1.0f, 4), 7);
+}
+
+TEST(i6r_halves_and_scales_keep_to_their_bytes) {
+    std::mt19937 g(12);
+    const int n = 128;
+    std::vector<float> k = head(g, n, 2, 10.0f), v = head(g, n);
+    std::vector<uint8_t> row((size_t)rad_kvr_row_bytes(n, 6), 0);
+    rad_kvr_put(row.data(), n, 6, 0, k.data());
+    const std::vector<uint8_t> after_k = row;
+    rad_kvr_put(row.data(), n, 6, 1, v.data());
+    /* V's put leaves K's nibbles, K's high pairs and K's scale alone. */
+    CHECK(std::memcmp(row.data(), after_k.data(), (size_t)n / 2) == 0);
+    CHECK(std::memcmp(row.data() + n, after_k.data() + n, (size_t)n / 4) == 0);
+    CHECK(std::memcmp(row.data() + n * 3 / 2, after_k.data() + n * 3 / 2, 2) == 0);
+    /* The same bytes whatever the row held. */
+    std::vector<uint8_t> other(row.size(), 0xFF);
+    rad_kvr_put(other.data(), n, 6, 0, k.data());
+    rad_kvr_put(other.data(), n, 6, 1, v.data());
+    CHECK(other == row);
+    /* An all-zero head: zero scale, zero codes. */
+    std::vector<float> z((size_t)n, 0.0f), back((size_t)n);
+    rad_kvr_put(row.data(), n, 6, 1, z.data());
+    CHECK_EQ(rad_kvr_scale(row.data(), n, 6, 1), 0.0f);
+    rad_kvr_get(row.data(), n, 6, 1, back.data());
+    CHECK_EQ(sq(back), 0.0);
+}
+
+TEST(i6r_huge_heads_clamp_the_scale_and_stay_finite_in_f16) {
+    std::mt19937 g(13);
+    std::vector<float> x = head(g, 256);
+    for (float& v : x) v *= 30000.0f;
+    std::vector<uint8_t> row(388, 0);
+    rad_kvr_put(row.data(), 256, 6, 0, x.data());
+    const float s = rad_kvr_scale(row.data(), 256, 6, 0);
+    CHECK(s <= 2048.0f);
+    CHECK(std::isfinite(31.5f * s) && 31.5f * s < 65504.0f);
+}
+
+/* As at 4 bits, the first candidate is the absmax's scale, so the search never loses to it. */
+TEST(i6r_scale_search_never_loses_to_absmax) {
+    std::mt19937 g(14);
+    for (int t = 0; t < 200; ++t) {
+        std::vector<float> y = head(g, 256, t % 5, 1.0f + (float)(t % 7) * 4.0f);
+        rad_kv_i4r_fwd(y.data(), 256);
+        uint8_t lo[128], hi[64];
+        const float s = rad_f16_to_f32(rad_kvr_quant(y.data(), 256, 6, lo, hi));
+        float am = 0;
+        for (float v : y) am = std::fmax(am, std::fabs(v));
+        const float s0 = rad_f16_to_f32(rad_kvr_scale_of(am, 6, 0));
+        double e = 0, e0 = 0;
+        for (int i = 0; i < 256; ++i) {
+            const double d = rad_kvr_level(rad_kvr_code_at(lo, hi, 6, i), s) - y[(size_t)i];
+            const double d0 = rad_kvr_level(rad_kvr_code_of(y[(size_t)i], s0, 1.0f / s0, 6), s0) - y[(size_t)i];
+            e += d * d;
+            e0 += d0 * d0;
+        }
+        CHECK(e <= e0 * (1.0 + 1e-6));
+    }
+}
+
+/* The error bounds at 6 bits: a 64-level midrise code of a Gaussian at its best step has about
+ * 0.075%; keys' outlier channels leave the rotated head's error where it was (the rotation makes
+ * every head near-Gaussian), and it stays between i8's and i4r's on every kind of head. */
+TEST(i6r_error_bounds_random_and_outlier_heads) {
+    std::mt19937 g(15);
+    struct Kind { const char* name; int nout; float big; float bias; };
+    const Kind kinds[] = {
+        { "gaussian",                          0,  1.0f, 0.0f },
+        { "4 channels x12 (keys' outliers)",   4, 12.0f, 0.0f },
+        { "4 channels x12 + offset 8",         4, 12.0f, 8.0f },
+        { "1 channel x40",                     1, 40.0f, 0.0f },
+        { "16 channels x6",                   16,  6.0f, 0.0f },
+    };
+    const bool print = std::getenv("RAD_I4R_STATS") != nullptr;
+    for (const Kind& k : kinds) {
+        double e6 = 0, e4 = 0, e8 = 0, en = 0, worst = 0;
+        for (int t = 0; t < 400; ++t) {
+            const std::vector<float> x = head(g, 256, k.nout, k.big, k.bias);
+            const double nx = sq(x);
+            const double a = sqerr(x, roundtrip(x, 0, 6));
+            e6 += a;
+            e4 += sqerr(x, roundtrip(x, 0, 4));
+            e8 += sqerr(x, i8_roundtrip(x));
+            en += nx;
+            worst = std::fmax(worst, a / nx);
+        }
+        const double r6 = e6 / en, r4 = e4 / en, r8 = e8 / en;
+        if (print)
+            std::printf("  %-34s relMSE i6r %.3e (worst head %.3e)  i4r %.3e  i8 %.3e\n",
+                        k.name, r6, worst, r4, r8);
+        CHECK(r6 < 1.0e-3);
+        CHECK(worst < 2.0e-3);
+        CHECK(r6 < 0.1 * r4);
     }
 }
 

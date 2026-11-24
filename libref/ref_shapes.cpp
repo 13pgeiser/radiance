@@ -1599,12 +1599,13 @@ static int ref_attn_paged_shape_impl(const RadParam* p, int n_p, int operand, Ra
     const int64_t max_blocks = (ctx + bs - 1) / bs;
 
     /* `q_dtype` and `kv_dtype` are read separately: the engine issues int8 caches beside bf16
-     * queries. An int8 or rotated int4 cache is not described: a row's two f16 scales cannot be
+     * queries. An int8 or rotated int4 / int6 cache is not described: a row's two f16 scales cannot be
      * drawn at random (the hand cases build one). */
     const uint32_t Q  = act_dt(p, n_p);
     const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
-    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R) return RAD_E_UNSUPPORTED;
+    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
+        return RAD_E_UNSUPPORTED;
 
     Opd o;
     o.t(Q,  { S * M, nh, hd });                      /* q */
