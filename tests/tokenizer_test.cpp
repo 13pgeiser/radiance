@@ -16,6 +16,7 @@
 #include "tokref.h"
 
 #include "rad_internal.h"
+#include "rad_format.h"
 #include "text/tokenizer_bpe.h"
 #include "text/tokenizer_nfc.h"
 #include "text/token_view.h"
@@ -1049,6 +1050,157 @@ TEST(an_added_whitespace_run_decodes_to_spaces_as_huggingface_does) {
     TokenView tv;
     CHECK_OK(tv.init(v));
     CHECK_EQ(tv.token_piece(3), std::string("  "));
+}
+
+/* ERNIE-5.5's digit-grouping pre-tokenizer translates its three `\G`/`\A`/`\z` Split patterns into
+ * RAD_PRE_DIGITS flags 2..4 while keeping general `\G` refused; roundtrips through
+ * vocab_serialize/vocab_deserialize cleanly. */
+TEST(ernie55_digit_grouping_splits_and_roundtrips_through_vocab_serialize) {
+    /* Arbitrary \G Split patterns outside ERNIE-5.5's known patterns are still refused. */
+    VocabBuild rej;
+    const char* bad_js = R"JSON({
+      "pre_tokenizer": { "type": "Split", "pattern": { "Regex": "\\G\\d{3}" },
+                         "behavior": "Isolated", "invert": false },
+      "model": { "type": "BPE", "vocab": { "0": 0 }, "merges": [] }
+    })JSON";
+    CHECK_EQ(parse_tokenizer_json_buf(bad_js, "bad_g.json", rej), RAD_E_UNSUPPORTED);
+
+    /* Construct a BPE+ByteLevel vocab whose rank-0 cross-boundary merges only fire if a digit
+     * split boundary is missed, while lower-rank merges assemble 1..3-digit tokens. Non-ASCII
+     * Arabic-Indic digits (0xD9 0xA1..0xA4 -> ByteLevel U+00D9 U+00A1..A4) and superscript '²'
+     * (0xC2 0xB2 -> U+00C2 U+00B2) use GPT-2 byte-level token spellings in vocab/merges. */
+    const std::string base_js = R"JSON({
+      "pre_tokenizer": {
+        "type": "Sequence",
+        "pretokenizers": [
+          { "type": "Digits", "individual_digits": false },
+          { "type": "Split", "pattern": { "Regex": "\\p{Nd}{1,510}(?=(?>\\p{Nd}{510})*(?:\\P{Nd}|$))|\\G\\p{Nd}{510}" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "Split", "pattern": { "Regex": "\\A\\p{Nd}{1,2}(?=\\p{Nd}{3}+\\z)" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "Split", "pattern": { "Regex": "\\A\\p{Nd}{3}|\\G\\p{Nd}{3}" },
+            "behavior": "Isolated", "invert": false },
+          { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false }
+        ]
+      },
+      "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false },
+      "model": { "type": "BPE", "vocab": {
+        "0":0,"1":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9,"a":10,
+        "12":11,"34":12,"23":13,"45":14,"56":15,"67":16,"78":17,"89":18,"90":19,"09":20,
+        "123":21,"234":22,"345":23,"456":24,"567":25,"678":26,"789":27,"11":28,"111":29,
+        "\u00c2":30,"\u00b2":31,"\u00c2\u00b2":32,
+        "\u00d9":33,"\u00a1":34,"\u00a2":35,"\u00a3":36,"\u00a4":37,
+        "\u00d9\u00a1":38,"\u00d9\u00a2":39,"\u00d9\u00a3":40,"\u00d9\u00a4":41,
+        "\u00d9\u00a2\u00d9\u00a3":42,"\u00d9\u00a2\u00d9\u00a3\u00d9\u00a4":43,
+        "\u00c2\u00b21":44
+      }, "merges": [
+        "\u00c2 \u00b2", "\u00d9 \u00a1", "\u00d9 \u00a2", "\u00d9 \u00a3", "\u00d9 \u00a4",
+        "\u00c2\u00b2 1",
+        "1 2", "2 3", "12 3", "23 4", "3 4", "34 5", "4 5", "45 6", "5 6", "56 7", "6 7", "67 8",
+        "7 8", "78 9", "8 9", "9 0", "0 9", "1 1", "11 1",
+        "\u00d9\u00a2 \u00d9\u00a3", "\u00d9\u00a2\u00d9\u00a3 \u00d9\u00a4"
+      ] }
+    })JSON";
+    VocabBuild raw_vb;
+    REQUIRE_EQ(parse_tokenizer_json_buf(base_js.c_str(), "ernie_test.json", raw_vb), RAD_OK);
+    /* Verify the translated step flags in VocabBuild. */
+    REQUIRE_EQ(raw_vb.steps.size(), (size_t)6);
+    CHECK_EQ(raw_vb.steps[0].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[0].flags, (uint32_t)0);
+    CHECK_EQ(raw_vb.steps[1].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[1].flags, (uint32_t)2);
+    CHECK_EQ(raw_vb.steps[1].iarg, (int64_t)510);
+    CHECK_EQ(raw_vb.steps[2].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[2].flags, (uint32_t)3);
+    CHECK_EQ(raw_vb.steps[2].iarg, (int64_t)3);
+    CHECK_EQ(raw_vb.steps[3].kind, (uint32_t)RAD_PRE_DIGITS);
+    CHECK_EQ(raw_vb.steps[3].flags, (uint32_t)4);
+    CHECK_EQ(raw_vb.steps[3].iarg, (int64_t)3);
+
+    /* Roundtrip VocabBuild through vocab_serialize / vocab_deserialize before running tests. */
+    struct MemSink : StringSink {
+        std::string blob{ '\0' };
+        rad_stroff intern(std::string_view s) override {
+            if (s.empty()) return 0;
+            const rad_stroff at = blob.size();
+            blob.append(s);
+            blob.push_back('\0');
+            return at;
+        }
+    };
+    MemSink sink1, sink2;
+    std::vector<uint8_t> sec;
+    const uint64_t str_off = sizeof(RadFileHeader);
+    REQUIRE_EQ(vocab_serialize(raw_vb, sink1, 0, sec), RAD_OK);
+    const uint64_t sec_off = (str_off + sink1.blob.size() + 7) & ~(uint64_t)7;
+    sec.clear();
+    REQUIRE_EQ(vocab_serialize(raw_vb, sink2, sec_off, sec), RAD_OK);
+    std::vector<uint8_t> file(sec_off + sec.size(), 0);
+    auto* fh = reinterpret_cast<RadFileHeader*>(file.data());
+    fh->magic = RAD_MAGIC;
+    fh->version = RAD_FORMAT_VER;
+    fh->str_off = str_off;
+    fh->str_bytes = sink2.blob.size();
+    fh->vocab_off = sec_off;
+    fh->vocab_bytes = sec.size();
+    std::memcpy(file.data() + str_off, sink2.blob.data(), sink2.blob.size());
+    std::memcpy(file.data() + sec_off, sec.data(), sec.size());
+    VocabBuild rt_vb;
+    REQUIRE_EQ(vocab_deserialize(file.data(), file.size(),
+                                 reinterpret_cast<const RadVocabHeader*>(file.data() + sec_off),
+                                 rt_vb),
+               RAD_OK);
+
+    auto v = load(std::move(rt_vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    t.set_segment_cache(false);
+
+    auto enc = [&](const std::string& s) {
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode(s, ids, false, false));
+        std::vector<std::string> pieces;
+        for (int32_t id : ids) pieces.push_back(t.piece(id, false));
+        return pieces;
+    };
+    CHECK(enc("7") == std::vector<std::string>({ "7" }));
+    CHECK(enc("12") == std::vector<std::string>({ "12" }));
+    CHECK(enc("123") == std::vector<std::string>({ "123" }));
+    CHECK(enc("1234") == std::vector<std::string>({ "1", "234" }));
+    CHECK(enc("12345") == std::vector<std::string>({ "12", "345" }));
+    CHECK(enc("123456") == std::vector<std::string>({ "123", "456" }));
+    CHECK(enc("1234567") == std::vector<std::string>({ "1", "234", "567" }));
+    CHECK(enc("12345678") == std::vector<std::string>({ "12", "345", "678" }));
+    CHECK(enc("123456789") == std::vector<std::string>({ "123", "456", "789" }));
+    /* Non-Nd number '²' (gc No) stays separate from \p{Nd} digits. */
+    CHECK(enc("\xc2\xb2" "1234a") == std::vector<std::string>({ "\xc2\xb2", "1", "234", "a" }));
+    /* Non-ASCII \p{Nd} Arabic-Indic digits ١٢٣٤ (U+0661..0664) split as ["١", "٢٣٤"]. */
+    CHECK(enc("\xd9\xa1\xd9\xa2\xd9\xa3\xd9\xa4") ==
+          std::vector<std::string>({ "\xd9\xa1", "\xd9\xa2\xd9\xa3\xd9\xa4" }));
+
+    /* > 510 digits: 511 digits = "9" + 510 * '1' -> "9" + 170 * "111". */
+    std::string d511 = "9" + std::string(510, '1');
+    std::vector<std::string> exp511 = { "9" };
+    for (int i = 0; i < 170; ++i) exp511.push_back("111");
+    CHECK(enc(d511) == exp511);
+
+    /* Directly exercise RAD_PRE_DIGITS flags=2 alone with a smaller chunk size (group=4) to ensure
+     * 510-style grouping splits inside long digit runs regardless of step 3..4. */
+    VocabBuild vb_grp4;
+    vb_grp4.kind = RAD_TOK_BPE;
+    vb_grp4.tokens = { "0", "1", "2", "3", "4", "01", "12", "23", "34" };
+    vb_grp4.merges = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 4 } };
+    VocabStep g4; g4.kind = RAD_PRE_DIGITS; g4.flags = 2; g4.iarg = 4;
+    vb_grp4.steps.push_back(g4);
+    auto vg4 = load(std::move(vb_grp4));
+    REQUIRE(vg4 != nullptr);
+    Tokenizer tg4;
+    CHECK_OK(tg4.init(vg4));
+    std::vector<int32_t> g4_ids;
+    /* "01234": remainder 1 ("0") + chunk 4 ("1234"), so "0 1" cannot merge -> [0, 6 ("12"), 8 ("34")]. */
+    CHECK_OK(tg4.encode("01234", g4_ids, false, false));
+    CHECK(g4_ids == std::vector<int32_t>({ 0, 6, 8 }));
 }
 
 RAD_TEST_MAIN()

@@ -262,6 +262,8 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is
          * read from loop_config, the schedule the rest of the family runs. */
         if (out->arch == "inkling2loop") out->arch = "inkling2";
+        /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
+        if (out->arch == "ernie55moe") out->arch = "ernie55";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -1673,6 +1675,16 @@ void Checkpoint::detect_import() {
             import_why_ = "ParoQuant's M2XFP4 here is not format m2xfp4 with 32-element groups, "
                           "8-element subgroups and rotation groups of 128, which is the one this "
                           "reads";
+    } else if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
+        /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
+         * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
+         * F32 `_scale_inv` (exact pow2 in BF16). */
+        if (qc("fmt") == "e4m3" && qc("scale_fmt") == "ue8m0" &&
+            fp8_br_ == 128 && fp8_bc_ == 128)
+            import_ = Import::ErnieMx;
+        else
+            import_why_ = "fp8+mxfp4 checkpoint is not fmt=e4m3, scale_fmt=ue8m0 with "
+                          "128x128 weight_block_size, which ErnieMx reads";
     }
     /* Rename the tool's quantization_config: plugins read that key as the served format
      * (qwen35_fp8 checks quant_method is "fp8"), while an imported checkpoint states each weight's
@@ -1877,6 +1889,71 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         imported_[name] = { *codes, *scale };
         if (mt) imported_meta_[name] = mt;
         return RAD_OK;
+    }
+
+    if (im == Import::ErnieMx) {
+        const SrcTensor* w = find(name);
+        if (!w) return RAD_E_NOTFOUND;
+        if (w->rad_dtype == RAD_I8) {
+            const SrcTensor* e = find(name + "_scale_inv");
+            if (!e) return RAD_E_NOTFOUND;
+            if (e->rad_dtype != RAD_E8M0 || w->shape.size() != 2 || e->shape.size() != 2 ||
+                w->shape[0] <= 0 || w->shape[1] <= 0 ||
+                e->shape[0] != w->shape[0] || e->shape[1] * 32 != w->shape[1] * 2)
+                return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [N, K/32] e8m0 scale "
+                                           "plane of '" + w->name + "'");
+            SrcTensor c = *w;
+            c.rad_dtype = RAD_FP4E2M1;
+            c.shape = { w->shape[0], w->shape[1] * 2 };
+            sliced_.push_back(std::move(c));
+            *codes = &sliced_.back();
+            *scale = e;
+            imported_[name] = { *codes, *scale };
+            return RAD_OK;
+        }
+        if (w->rad_dtype == RAD_F8E4M3) {
+            const SrcTensor* e = find(name + "_scale_inv");
+            if (!e) return RAD_E_NOTFOUND;
+            if (e->rad_dtype == RAD_BF16) return RAD_E_NOTFOUND; /* stock bf16 block scales */
+            if (e->rad_dtype != RAD_F32)
+                return refuse(RAD_E_FORMAT, "'" + e->name + "' is neither f32 nor bf16 block "
+                                            "scales of '" + w->name + "'");
+            if (w->shape.size() != 2 || e->shape.size() != 2 ||
+                w->shape[0] <= 0 || w->shape[1] <= 0)
+                return refuse(RAD_E_SHAPE, "'" + e->name + "' or '" + w->name +
+                                           "' is not a non-empty 2D matrix");
+            const int64_t want_r = (w->shape[0] + fp8_br_ - 1) / fp8_br_;
+            const int64_t want_c = (w->shape[1] + fp8_bc_ - 1) / fp8_bc_;
+            if (e->shape[0] != want_r || e->shape[1] != want_c)
+                return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [" +
+                                           std::to_string(want_r) + ", " + std::to_string(want_c) +
+                                           "] block scale plane of '" + w->name + "'");
+            const int64_t nsc = want_r * want_c;
+            auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 2);
+            for (int64_t i = 0; i < nsc; ++i) {
+                float v;
+                std::memcpy(&v, (const uint8_t*)e->data + (size_t)i * 4, 4);
+                if (!std::isfinite(v))
+                    return refuse(RAD_E_FORMAT, "'" + e->name + "' holds a non-finite scale at "
+                                                "element " + std::to_string(i));
+                rad_store_f32(raw.get(), RAD_BF16, i, v);
+                if (rad_load_f32(raw.get(), RAD_BF16, i) != v)
+                    return refuse(RAD_E_FORMAT, "'" + e->name + "' holds F32 scale " +
+                                                std::to_string(v) + " at element " +
+                                                std::to_string(i) + ", which is not exact in bf16");
+            }
+            owned_.push_back(std::move(raw));
+            SrcTensor sv = *e;
+            sv.rad_dtype = RAD_BF16;
+            sv.data      = owned_.back().get();
+            sv.bytes     = nsc * 2;
+            *codes = w;
+            sliced_.push_back(std::move(sv));
+            *scale = &sliced_.back();
+            imported_[name] = { *codes, *scale };
+            return RAD_OK;
+        }
+        return RAD_E_NOTFOUND;
     }
 
     if (im == Import::CtInt4) {
@@ -3142,7 +3219,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         }
         /* A row piece (RAD_MAP_ROWS): rows [first, first + rows) of the codes, and of the
          * scale plane they cover. A block plane's rows are [K/br]-wide blocks, so a cut of
-         * the codes must fall on a block boundary there. */
+         * the codes must fall on a block boundary there (the last piece may end on a ragged
+         * tail at whole_rows, e.g. ERNIE-5.5's [512, 576) DSA kv_a_rope). */
         if (st && row_pieces && !imported_rows) {
             const SrcTensor* whole = st;
             const int64_t r0 = s1.index, nrows = s1.rows;
@@ -3156,12 +3234,13 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                 const int64_t srows = sc->shape.empty() ? 1 : sc->shape[0];
                 const int64_t blocks = br > 0 ? (whole_rows + br - 1) / br : 0;
                 if (srows == blocks && blocks != whole_rows) {
-                    if (r0 % br || nrows % br)
+                    if (r0 < 0 || nrows <= 0 || r0 + nrows > whole_rows ||
+                        r0 % br || (nrows % br && r0 + nrows != whole_rows))
                         return refuse(RAD_E_SHAPE, "rows [" + std::to_string(r0) + ", " +
                                                    std::to_string(r0 + nrows) + ") of '" +
                                                    std::string(s1.name) + "' do not fall on "
                                                    + std::to_string(br) + "-row scale blocks");
-                    sc = ck.rows(*sc, r0 / br, nrows / br, name.c_str());
+                    sc = ck.rows(*sc, r0 / br, (nrows + br - 1) / br, name.c_str());
                 } else if (srows == whole_rows) {
                     sc = ck.rows(*sc, r0, nrows, name.c_str());
                 } else {

@@ -4244,6 +4244,132 @@ TEST(a_product_map_multiplies_its_two_factors) {
     CHECK(why.find("not the same shape") != std::string::npos);
 }
 
+TEST(ernie55_mxfp4_fp8_import_and_aligned_row_slicing) {
+    /* Valid ERNIE-5.5 config: ernie5_5_moe -> ernie55, quant fp8_e4m3, Import::ErnieMx. */
+    const std::string cfg =
+        "{\"model_type\":\"ernie5_5_moe\",\"hidden_size\":256,\"num_hidden_layers\":2,"
+        "\"quantization_config\":{\"quant_method\":\"fp8\",\"fmt\":\"e4m3\","
+        "\"expert_dtype\":\"mxfp4\",\"scale_fmt\":\"ue8m0\",\"weight_block_size\":[128,128]}}";
+
+    /* MXFP4 routed expert packed as I8 [4, 32] (logical [4, 64]) + F8_E8M0 [4, 2] _scale_inv. */
+    T mx_w{ "expert.weight", "I8", { 4, 32 }, std::vector<uint8_t>(4 * 32, 0x97u) };
+    T mx_s{ "expert.weight_scale_inv", "F8_E8M0", { 4, 2 }, {} };
+    for (int i = 0; i < 8; ++i) mx_s.bytes.push_back((uint8_t)(126 + (i % 3)));
+
+    /* Block-FP8 trunk weights with exact-power-of-two F32 _scale_inv (converted to BF16). */
+    T oproj = fp8("oproj.weight", { 384, 256 });
+    T oproj_s{ "oproj.weight_scale_inv", "F32", { 3, 2 }, std::vector<uint8_t>(3 * 2 * 4) };
+    const float oscales[6] = { 0.0078125f, 0.015625f, 0.03125f, 0.0625f, 0.125f, 0.25f };
+    for (int i = 0; i < 6; ++i) std::memcpy(oproj_s.bytes.data() + i * 4, &oscales[i], 4);
+
+    /* Non-multiple-of-128 height (376) to verify aligned tail slicing [256, 376). */
+    T tail_w = fp8("tail.weight", { 376, 256 });
+    T tail_s{ "tail.weight_scale_inv", "F32", { 3, 2 }, oproj_s.bytes };
+
+    /* Lossy F32 _scale_inv must be refused cleanly rather than rounded silently. */
+    T bad_w = fp8("bad.weight", { 128, 128 });
+    T bad_s{ "bad.weight_scale_inv", "F32", { 1, 1 }, std::vector<uint8_t>(4) };
+    const float lossy = 0.123456f;
+    std::memcpy(bad_s.bytes.data(), &lossy, 4);
+
+    const std::string dir = write_checkpoint(
+        { mx_w, mx_s, oproj, oproj_s, tail_w, tail_s, bad_w, bad_s, bf16("norm.weight", { 4 }, 1.0f) },
+        cfg);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("ernie55"));
+    CHECK_EQ(ck.meta().quant, std::string("fp8_e4m3"));
+    CHECK(ck.imports() == Checkpoint::Import::ErnieMx);
+    CHECK_EQ(std::string(ck.meta().get("imported_quantization_config.expert_dtype")),
+             std::string("mxfp4"));
+
+    Program prog;
+    prog.name_map.push_back(map("e.weight", RAD_MAP_COPY, { "expert.weight" }));
+    prog.name_map.push_back(ranged("o.top", RAD_MAP_ROWS, { "oproj.weight" }, { 0 }, { 128 }));
+    prog.name_map.push_back(ranged("o.bot", RAD_MAP_ROWS, { "oproj.weight" }, { 128 }, { 256 }));
+    prog.name_map.push_back(ranged("o.tail", RAD_MAP_ROWS, { "tail.weight" }, { 256 }, { 120 }));
+    prog.name_map.push_back(ranged("o.mid", RAD_MAP_ROWS, { "oproj.weight" }, { 64 }, { 128 }));
+    prog.name_map.push_back(ranged("o.short", RAD_MAP_ROWS, { "oproj.weight" }, { 0 }, { 120 }));
+    prog.name_map.push_back(map("b.weight", RAD_MAP_COPY, { "bad.weight" }));
+    prog.name_map.push_back(map("n.weight", RAD_MAP_COPY, { "norm.weight" }));
+
+    CkptWeight w;
+    std::string why;
+
+    /* 1. MXFP4 weight reads directly as fp4_e2m1*e8m0[1x32] byte-for-byte. */
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "e.weight", false, &w, &why), RAD_OK);
+    REQUIRE(w.trivial);
+    CHECK_EQ(w.rows, (int64_t)4);
+    CHECK_EQ(w.cols, (int64_t)64);
+    REQUIRE_EQ(w.enc.n_planes, 2);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_FP4E2M1);
+    CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_E8M0);
+    std::vector<uint8_t> e_codes(4 * 32), e_sc(4 * 2);
+    REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 4, e_codes.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 4, e_sc.data(), &why), RAD_OK);
+    CHECK_EQ(std::memcmp(e_codes.data(), mx_w.bytes.data(), mx_w.bytes.size()), 0);
+    CHECK_EQ(std::memcmp(e_sc.data(), mx_s.bytes.data(), mx_s.bytes.size()), 0);
+    std::vector<float> e_f32(4 * 64);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 4, e_f32.data(), &why), RAD_OK);
+    /* byte 0x97: low nibble 7 -> +6.0, high nibble 9 -> -0.5; row 0 block 0 exponent 126 -> 0.5x */
+    CHECK_EQ(e_f32[0], 3.0f);
+    CHECK_EQ(e_f32[1], -0.25f);
+
+    /* 2. Aligned RAD_MAP_ROWS on block-FP8 slices both codes and BF16 block scales. */
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "o.top", false, &w, &why), RAD_OK);
+    REQUIRE(w.trivial);
+    CHECK_EQ(w.rows, (int64_t)128);
+    CHECK_EQ(w.cols, (int64_t)256);
+    CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(w.enc.plane[1].block[0], (int64_t)128);
+    CHECK_EQ(w.enc.plane[1].block[1], (int64_t)128);
+    std::vector<uint8_t> top_sc(1 * 2 * 2);
+    REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 1, top_sc.data(), &why), RAD_OK);
+    CHECK_EQ(rad_load_f32(top_sc.data(), RAD_BF16, 0), oscales[0]);
+    CHECK_EQ(rad_load_f32(top_sc.data(), RAD_BF16, 1), oscales[1]);
+    std::vector<float> o_f32(128 * 256);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 128, o_f32.data(), &why), RAD_OK);
+    CHECK_EQ(o_f32[0], rad_load_f32(oproj.bytes.data(), RAD_F8E4M3, 0) * oscales[0]);
+    CHECK_EQ(o_f32[128], rad_load_f32(oproj.bytes.data(), RAD_F8E4M3, 128) * oscales[1]);
+
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "o.bot", false, &w, &why), RAD_OK);
+    REQUIRE(w.trivial);
+    CHECK_EQ(w.rows, (int64_t)256);
+    std::vector<uint8_t> bot_sc(2 * 2 * 2);
+    REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 2, bot_sc.data(), &why), RAD_OK);
+    CHECK_EQ(rad_load_f32(bot_sc.data(), RAD_BF16, 0), oscales[2]);
+    CHECK_EQ(rad_load_f32(bot_sc.data(), RAD_BF16, 3), oscales[5]);
+
+    /* 3. Aligned tail slice ending inside a 128-row block at end of tensor succeeds. */
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "o.tail", false, &w, &why), RAD_OK);
+    REQUIRE(w.trivial);
+    CHECK_EQ(w.rows, (int64_t)120);
+    std::vector<uint8_t> tail_sc(1 * 2 * 2);
+    REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 1, tail_sc.data(), &why), RAD_OK);
+    CHECK_EQ(rad_load_f32(tail_sc.data(), RAD_BF16, 0), oscales[4]);
+
+    /* 4. Unaligned RAD_MAP_ROWS on block-FP8, and lossy F32 scales, are refused. */
+    CHECK_EQ(ckpt_resolve(ck, prog, "o.mid", false, &w, &why), RAD_E_SHAPE);
+    CHECK_EQ(ckpt_resolve(ck, prog, "o.short", false, &w, &why), RAD_E_SHAPE);
+    CHECK_EQ(ckpt_resolve(ck, prog, "b.weight", false, &w, &why), RAD_E_FORMAT);
+
+    /* 5. Plain BF16 tensor reads stock under ErnieMx. */
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "n.weight", false, &w, &why), RAD_OK);
+    CHECK(w.trivial);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_BF16);
+
+    /* 6. Mismatched fp8+mxfp4 config does not claim ErnieMx and records why. */
+    const std::string bad_dir = write_checkpoint(
+        { bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"ernie5_5_moe\",\"quantization_config\":{\"quant_method\":\"fp8\","
+        "\"fmt\":\"e4m3\",\"expert_dtype\":\"mxfp4\",\"scale_fmt\":\"e8m0\","
+        "\"weight_block_size\":[128,128]}}");
+    Checkpoint ck_bad;
+    REQUIRE_EQ(ck_bad.open(bad_dir), RAD_OK);
+    CHECK(ck_bad.imports() == Checkpoint::Import::None);
+    CHECK(!ck_bad.import_refusal().empty());
+}
+
 RAD_TEST_MAIN()
 
 /* Inkling 2's per-tensor release: hf_quant_config.json's parameter groups name each stacked expert

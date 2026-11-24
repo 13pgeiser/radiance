@@ -244,6 +244,34 @@ int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) 
         const std::string bh = str_or(n, "behavior", "Isolated");
         s.iarg  = behavior_from_name(bh);
         if (s.iarg < 0) return refuse_value(origin, "Split behavior", bh);
+        /* ERNIE-5.5 digit-grouping Split patterns use `\G` or `\A`/`\z` anchors not in TokRegex;
+         * translate them to dedicated RAD_PRE_DIGITS variants rather than relaxing `\G` refusal. */
+        if (is_regex && s.iarg == TOK_SPLIT_ISOLATED && s.flags == 0) {
+            if (s.arg0 == R"(\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510})") {
+                s.kind = RAD_PRE_DIGITS;
+                s.flags = 2;
+                s.iarg = 510;
+                s.arg0.clear();
+                out.push_back(s);
+                return RAD_OK;
+            }
+            if (s.arg0 == R"(\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z))") {
+                s.kind = RAD_PRE_DIGITS;
+                s.flags = 3;
+                s.iarg = 3;
+                s.arg0.clear();
+                out.push_back(s);
+                return RAD_OK;
+            }
+            if (s.arg0 == R"(\A\p{Nd}{3}|\G\p{Nd}{3})") {
+                s.kind = RAD_PRE_DIGITS;
+                s.flags = 4;
+                s.iarg = 3;
+                s.arg0.clear();
+                out.push_back(s);
+                return RAD_OK;
+            }
+        }
         RAD_TRY(check_regex(s.arg0, "Split", origin));
         out.push_back(s);
         return RAD_OK;
