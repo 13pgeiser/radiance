@@ -52,6 +52,9 @@ constexpr int kWThreads     = 256;   /* WMMA prefill: 8 waves x 16 qrows = 128 q
 constexpr int kWBQ          = 128;
 constexpr int kWKS          = kHd * 2 + 16;   /* 272 bytes per key row of K tile (bank-free) */
 constexpr int kWVS          = 48;             /* 48 bytes per dim row of V^T tile: 16 f16 + pad */
+constexpr int kVfyCompactCols = 32;
+template <int Cols>
+constexpr int kVfyThreads = Cols == kVfyCompactCols ? 128 : kWThreads;
 
 typedef short    rel_v8s __attribute__((ext_vector_type(8)));
 typedef float    rel_v8f __attribute__((ext_vector_type(8)));
@@ -1287,22 +1290,23 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
  * than one split, leaves rel_dec_body's partial for rel_merge_kernel. A column's position, masks and
  * bias distance follow its row (prow). Kept apart from rel_wmma_kernel: sharing one body moved the
  * prefill's code and cost it 3-5%. */
-template <bool I8, bool DR16>
+template <bool I8, bool DR16, int Cols>
 __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
+    constexpr int Threads = kVfyThreads<Cols>;
     constexpr int ESZ = I8 ? 1 : 2;
     constexpr int SLOT = 2 * kHd * ESZ + (I8 ? 4 : 0);
     constexpr int CW = 16 / ESZ;
     constexpr int NCH = kHd / CW;
     constexpr int NKI = 16 * NCH;
     constexpr int NVI = 8 * NCH;
-    constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
-    constexpr int VPT = (NVI + kWThreads - 1) / kWThreads;
+    constexpr int KPT = (NKI + Threads - 1) / Threads;
+    constexpr int VPT = (NVI + Threads - 1) / Threads;
 
     __shared__ uint4    s_k[16 * kWKS / 16];
     __shared__ uint4    s_vt[kHd * kWVS / 16];
-    alignas(16) __shared__ uint16_t s_rp[kWBQ + 16][DR16 ? 24 : 66]; /* 24 shorts: 16B aligned + zero bank conflicts */
-    __shared__ uint16_t s_r[DR16 ? 1 : kWBQ][DR16 ? 1 : 66];
-    __shared__ float    s_bias[DR16 ? (kWThreads / 32) : 1][DR16 ? 16 : 1][DR16 ? 33 : 1];
+    alignas(16) __shared__ uint16_t s_rp[Cols + 16][DR16 ? 24 : 66]; /* 24 shorts: 16B aligned + zero bank conflicts */
+    __shared__ uint16_t s_r[DR16 ? 1 : Cols][DR16 ? 1 : 66];
+    __shared__ float    s_bias[DR16 ? (Cols / 16) : 1][DR16 ? 16 : 1][DR16 ? 33 : 1];
     __shared__ unsigned s_sc[I8 ? 16 : 1];
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -1313,8 +1317,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
     if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
     else      { tokb = s * (int)A.q_len; qlen = (int)A.q_len; }
     const int ctx = A.seqused[s];
-    /* The launch keeps qlen * gqa within the block's 128 columns. */
-    const int npos = imin(kWBQ, imax(0, qlen) * gqa);
+    const int npos = imin(Cols, imax(0, qlen) * gqa);
     if (npos <= 0) return;
 
     const int tok0 = tokb;
@@ -1354,7 +1357,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                                (long long)head * A.r_hs + 8 * h;
         rf = __builtin_bit_cast(rel_v8s, rval ? ld_u4(rp_q) : make_uint4(0u, 0u, 0u, 0u));
     } else {
-        for (int qr = wave; qr < npos; qr += kWThreads / 32) {
+        for (int qr = wave; qr < npos; qr += Threads / 32) {
             const uint16_t* rq = (const uint16_t*)A.r + (long long)(tok0 + qr / gqa) * A.r_rs +
                                  (long long)(kh * gqa + qr % gqa) * A.r_hs;
             if (lane < A.d_rel) s_r[qr][lane] = rq[lane];
@@ -1393,7 +1396,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         const uint8_t* base = A.kv + ((long long)(blk >= 0 ? blk : 0) * A.sb + (long long)kh * A.sh) * ESZ;
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             pk[j] = make_uint4(0u, 0u, 0u, 0u);
             if (pre_ok && idx < NKI) {
                 const int key = idx / NCH, ch = idx - key * NCH;
@@ -1406,7 +1409,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         }
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             pv[j][0] = pv[j][1] = make_uint4(0u, 0u, 0u, 0u);
             if (pre_ok && idx < NVI) {
                 const int kp = idx & 7, ch = idx >> 3;
@@ -1429,7 +1432,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         /* Stage K: [key][dim] as bf16 */
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             if (idx < NKI) {
                 const int key = idx / NCH, ch = idx - key * NCH;
                 const int kk = k0 + key;
@@ -1454,7 +1457,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         /* Stage V: [dim][key] as f16 */
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             if (idx < NVI) {
                 const int kp = idx & 7, ch = idx >> 3;
                 const int ka = k0 + 2 * kp, kb1 = ka + 1;
@@ -1491,14 +1494,14 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                 }
             }
         }
-        /* Stage rel_proj columns [d_min .. d_min + kWBQ + 14] (plus zero tail row for DR16 WMMA). */
+        /* Stage rel_proj columns [d_min .. d_min + Cols + 14] (plus zero tail for DR16 WMMA). */
         const int d_min = qbase - (k0 + 15);
         const int d_max = plast - k0;
         const bool need_rp = tok && d_max >= 0 && d_min < (int)A.extent;
         if constexpr (DR16) {
-            if (need_rp && tid < kWBQ + 16) {
+            if (need_rp && tid < Cols + 16) {
                 const int dist = d_min + tid;
-                const bool dv = tid < kWBQ + 15 && dist >= 0 && dist < (int)A.extent;
+                const bool dv = tid < Cols + 15 && dist >= 0 && dist < (int)A.extent;
                 uint32_t w0[4], w1[4];
                 if (dv) {
 #pragma unroll
@@ -1518,7 +1521,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                 *(uint4*)(&s_rp[tid][8]) = make_uint4(w1[0], w1[1], w1[2], w1[3]);
             }
         } else {
-            if (need_rp && tid < kWBQ + 15) {
+            if (need_rp && tid < Cols + 15) {
                 const int dist = d_min + tid;
                 const bool dv = dist >= 0 && dist < (int)A.extent;
                 for (int c = 0; c < (int)A.d_rel; ++c)
@@ -1703,10 +1706,10 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
 }
 
 /* Grid (sequences, KV heads, splits); see rel_vfy_body. */
-template <bool I8, bool DR16, class CH>
-__global__ __launch_bounds__(kWThreads, 1) void rel_vfy_kernel(RelArgs A) {
+template <bool I8, bool DR16, int Cols, class CH>
+__global__ __launch_bounds__(kVfyThreads<Cols>, 1) void rel_vfy_kernel(RelArgs A) {
     if (CH::on) r4d_chain_wait();
-    rel_vfy_body<I8, DR16>(A);
+    rel_vfy_body<I8, DR16, Cols>(A);
     if (CH::on) r4d_chain_done();
 }
 
@@ -1740,7 +1743,7 @@ static int rel_decode_splits(int pairs, int span, int wgps) {
  * one block per WGP before splitting, let the extra scratch fill the card and shorten the longest
  * tile walks. Keep the original budget for short spans and lightly batched verifies. */
 static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads, long long gqa,
-                             long long span, int wgps, int64_t scratch_bytes) {
+                             long long span, int wgps, int64_t scratch_bytes, bool compact) {
     const long long slots = rows * kv_heads * gqa, blocks = n_seq * kv_heads;
     if (slots <= 0 || blocks <= 0 || span <= 1) return 1;
     const int cards = wgps > 0 ? wgps : 32;
@@ -1750,17 +1753,18 @@ static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads
     if (ns > kRelMaxSplit) ns = kRelMaxSplit;
     const long long by_work = ((span + 15) / 16) / 16;
     if (ns > by_work) ns = by_work;
-    const long long by_fill = (cards * 8LL + blocks - 1) / blocks;
+    const int blocks_per_wgp = compact ? kRelBlocksPerWgp : kRelBlocksPerWgp / 2;
+    const long long by_fill = ((long long)cards * blocks_per_wgp + blocks - 1) / blocks;
     if (ns > by_fill) ns = by_fill;
     return ns < 1 ? 1 : (int)ns;
 }
 
-template <bool I8, bool DR16>
+template <bool I8, bool DR16, int Cols = kWBQ>
 static void launch_vfy(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) {
     if (chain)
-        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, r4dchain>), grid, dim3(kWThreads), hs, A);
+        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, Cols, r4dchain>), grid, dim3(kVfyThreads<Cols>), hs, A);
     else
-        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, R4dUnchained>), grid, dim3(kWThreads), hs, A);
+        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, Cols, R4dUnchained>), grid, dim3(kVfyThreads<Cols>), hs, A);
 }
 
 /* Shared host side: validate geometry, dispatch WMMA prefill, split-KV decode, or fallback. */
@@ -1910,9 +1914,14 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
              * 1.7x at 1k keys and lose 0.6x from 32k. */
             const bool packed = wmma_aligned && qmax >= 2 && qmax * gqa <= kWBQ &&
                                 (qmax * gqa >= 12 || span <= kRelShortVerifySpan);
+            /* A short query band needs at most two score waves. Four waves still stage the
+             * whole i8 tile in one pass, with less LDS and room for more splits. */
+            const bool compact = packed && i8 && d_rel == 16 && window == 0 &&
+                                 qmax * gqa <= kVfyCompactCols && span > kRelShortVerifySpan &&
+                                 n_seq * kv_heads >= (a->wgp_count > 0 ? a->wgp_count : 32);
             long long ns = 1;
             if (packed)
-                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count, a->scratch_bytes);
+                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count, a->scratch_bytes, compact);
             else if (rows <= 32 && pairs > 0 && pairs < 128)
                 ns = rel_decode_splits((int)pairs, (int)span, a->wgp_count);
             if (ns > 1 && (!a->scratch || a->scratch_bytes < kRelPartSlots * kRelPartBytes ||
@@ -1929,7 +1938,8 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
                 const dim3 g((unsigned)n_seq, (unsigned)kv_heads, (unsigned)ns);
                 const bool dr16 = d_rel == 16;
                 if (i8) {
-                    if (dr16) launch_vfy<true, true>(chain, g, hs, A);
+                    if (compact) launch_vfy<true, true, kVfyCompactCols>(chain, g, hs, A);
+                    else if (dr16) launch_vfy<true, true>(chain, g, hs, A);
                     else      launch_vfy<true, false>(chain, g, hs, A);
                 } else {
                     if (dr16) launch_vfy<false, true>(chain, g, hs, A);

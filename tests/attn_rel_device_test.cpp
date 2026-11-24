@@ -59,6 +59,7 @@ struct Case {
     int wgps = 0;
     int want_splits = -1; /* decode split count the card must report; -1 skips the check */
     bool scratch = false;
+    int q_bound = 0;      /* frozen band ceiling for ragged Q, if different from live */
 };
 
 /* Every operand of one case on the host: the same values feed both plugins. */
@@ -174,7 +175,7 @@ int launch(const Case& c, const Data& d, const Bufs& b, int (*fn)(const RadArgs*
 
     Params P;
     const int qmax = *std::max_element(c.qlen.begin(), c.qlen.end());
-    P.i("q_len", c.cu ? qmax : c.qlen[0]);
+    P.i("q_len", c.q_bound ? c.q_bound : qmax);
     P.i("head_dim", HD); P.i("gqa", c.gqa); P.i("block_size", BS); P.i("causal", 1);
     P.i("window", c.window); P.s("q_dtype", "bf16"); P.s("kv_dtype", c.i8 ? "i8" : "bf16");
     P.i("n_head", d.nh); P.i("max_seqs", d.n_seq); P.i("d_rel", DR); P.i("extent", E);
@@ -261,6 +262,9 @@ int main(int argc, char** argv) {
         { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
           true, true, 0, 0, 45000, 262144, 32, 4, true },
+        { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, 8, true, 8 },
     };
 
     int fails = 0;

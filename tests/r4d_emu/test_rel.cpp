@@ -47,6 +47,7 @@ struct Case {
     bool use_scratch = true;      /* bind scratch buffer when requested by scratch hook */
     int live_span = 0;            /* host upper bound, as on a recorded decode pass */
     int want_splits = 0;
+    int q_bound = 0;              /* frozen band ceiling for ragged Q, if different from live */
 };
 
 static bool close(const char* what, const std::vector<double>& ref, const std::vector<float>& got, double tol) {
@@ -213,7 +214,7 @@ static int run(const Case& c) {
     auto pf_ = [&](const char* k, double v) { RadParam x{}; x.key = k; x.kind = RAD_P_F64; x.dval = v; p.push_back(x); };
     auto ps = [&](const char* k, const char* v) { RadParam x{}; x.key = k; x.kind = RAD_P_STR; x.sval = v; p.push_back(x); };
     const int qmax = *std::max_element(c.qlen.begin(), c.qlen.end());
-    pi("q_len", c.cu ? qmax : c.qlen[0]); pi("head_dim", HD); pi("gqa", c.gqa); pi("block_size", BS);
+    pi("q_len", c.q_bound ? c.q_bound : qmax); pi("head_dim", HD); pi("gqa", c.gqa); pi("block_size", BS);
     pi("causal", c.causal); pi("window", c.window); ps("q_dtype", "bf16"); ps("kv_dtype", c.i8 ? "i8" : "bf16");
     pi("n_head", nh); pi("max_seqs", n_seq); pi("d_rel", DR); pi("extent", E);
     pf_("scale", scale);
@@ -264,6 +265,9 @@ int main() {
         { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, 1, 1024,
           true, true, 0, 0.f, 0, true, 45000, 4 },
+        { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, 1, 1024,
+          true, true, 0, 0.f, 0, true, 45000, 8, 8 },
     };
     int fails = 0;
     for (const Case& c : cases) fails += run(c);
