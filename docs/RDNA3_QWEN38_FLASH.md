@@ -1,7 +1,7 @@
 # Qwen3.8 Flash Next on RDNA3 (gfx1100)
 
-libr3d runs the Qwen3.8 Flash Next IQR-V4 container (`qwen4exp_fp8`) on gfx1100 GPUs: Radeon
-RX 7900 XTX / XT / GRE and Radeon PRO W7900 / W7800. Kernels are built for gfx1100 only. The
+libr3d runs the Qwen3.8 Flash Next IQR-V4 container (`qwen4exp_fp8`) on one or two Radeon PRO
+W7900D cards (gfx1100, 48 GiB per card). Other gfx1100 cards were not tested here. The
 `r3dh_ple_host` plugin keeps the FP8 PLE table (47.7 GiB) in host memory and gathers the rows
 each step needs.
 
@@ -36,11 +36,18 @@ models:
 48 GiB card the weights take 45.1 GiB of VRAM plus 16.6 GiB of host pool. Cards with less VRAM
 need a larger `host-pool-mib`; that setup has not been measured.
 
+For the tested two-card configuration, set `tp: 2` and `tp-wire: exact` in the model section,
+expose both peer-accessible cards to the server, and leave the other settings above unchanged.
+`tp-wire` selects communication, independently of the arithmetic policy below.
+
 ## Fast paths
 
 Kernel variants that give bit-identical output to the reference kernels are on by default;
 setting one of the variables in `libr3d/r3d_flags.h` to `0` selects the reference kernel.
-Variants that reorder floating-point sums are off unless set to `1`:
+`RAD_PRECISION=exact` disables floating-point reorderings even when an individual tolerance flag
+is set to `1`. The default is tolerance: eligible `RAD_LOGITS_WAVE`, `RAD_HC_FUSED`,
+`RAD_HC_DOWN_SPLIT`, `RAD_HC_UP_SPLIT`, and `RAD_ROUTER_REDUCE` paths are enabled unless set
+to `0`. Other optional tolerance paths remain opt-in. See `libr3d/r3d_flags.h` for the policy.
 
 | variable | effect |
 |---|---|
@@ -49,7 +56,7 @@ Variants that reorder floating-point sums are off unless set to `1`:
 | `RAD_HC_NORM_INJECT_FUSED`, `RAD_HC_MATRIX_DOWN`, `RAD_HC_WMMA` | hyper-connection inject and down projection on WMMA |
 | `RAD_ATTN_SPLIT` | split-KV attention |
 
-## Measured (Radeon PRO W7900, TP1, 128 decoded tokens)
+## Historical TP1 measurements (original PR, not the current defaults)
 
 | configuration | tok/s |
 |---|---|
@@ -57,8 +64,22 @@ Variants that reorder floating-point sums are off unless set to `1`:
 | default | 24.3 |
 | default + `RAD_LOGITS_WAVE=1` | 31.2 |
 
+## Rebased measurements (2026-11-24)
+
+Tested source `26c1a1d`, base `f1113ee`, Qwen3.8 Flash Next IQR-V4, one sequence and no
+drafting. TP1 default: 35.01 tok/s (one smoke run). TP2 numbers are median session medians;
+each precision mode used six counterbalanced dev/candidate pairs, two warm-up and five measured
+128-token requests per fresh server. The percentage is the median of within-pair changes.
+
+| TP2 mode | `0405f35` (tok/s) | `26c1a1d` (tok/s) | Paired change |
+|---|---:|---:|---:|
+| Tolerance default | 61.51 | 61.54 | -0.012% |
+| Exact | 45.28 | 45.32 | +0.101% |
+
+Strata's earlier zero-draft TP2 result on these cards was 65.75 tok/s; its weights use a different
+format, so it is not a same-code comparison. These are whole-model numbers, not component gains.
+
 ## Limits
 
-- One GPU (`tp: 1`) without speculative decoding. `num-speculative-tokens` above 0 is not
-  supported yet.
-- Two-GPU serving needs a gfx1100 `ar_hc_write` kernel, which 2.2.0 graphs declare; not included.
+- Serving qualification covers TP1 and TP2 without speculative decoding. Declaration tests for
+  larger batches and MTP do not establish serving correctness or throughput for those modes.
