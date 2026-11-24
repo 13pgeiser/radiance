@@ -257,6 +257,10 @@ int main(int argc, char** argv) {
           1024, E, true, true, 0, 0, 3000, 262144, 32, 4, true },
         { "packed verify 5 rows, gqa 8 (three waves), split", { 5 }, { 4000 }, 1, 8, 0, E,
           false, true, 0, 0, 4000, 262144, 32, 15, true },
+        /* Use a decode context bucket with unequal live spans to exercise the four-way merge. */
+        { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, 4, true },
     };
 
     int fails = 0;

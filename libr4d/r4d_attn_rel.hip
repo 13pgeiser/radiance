@@ -41,7 +41,11 @@ constexpr int kMaxGqa       = 8;
 constexpr int kDecBK        = 32;    /* two 16-key paged blocks per tile in decode kernel */
 constexpr int kRelTilesMin  = 8;     /* keys a split keeps, in tiles: rad_prefill_splits_law's floor */
 constexpr int kRelMaxSplit  = 128;   /* merge width; scratch holds this at four (tok, kv-head) pairs */
-constexpr int kRelPartBudget = 512;  /* max (tok, kv_head, split) partial slots in scratch */
+constexpr int kRelPartBudget = 512; /* max decode (tok, kv_head, split) groups */
+constexpr int kRelPartSlots = kRelPartBudget * kMaxGqa;
+constexpr int kRelVerifyPartSlots = 6144; /* four splits at 64 rows x 24 heads */
+constexpr int64_t kRelPartBytes = (kHd + 4) * (int64_t)sizeof(float);
+constexpr int kRelShortVerifySpan = 8192;
 constexpr int kRelBlocksPerWgp = 16; /* 128-thread blocks wanted on a WGP before the scratch cuts it */
 
 constexpr int kWThreads     = 256;   /* WMMA prefill: 8 waves x 16 qrows = 128 qrows per block */
@@ -1707,7 +1711,7 @@ __global__ __launch_bounds__(kWThreads, 1) void rel_vfy_kernel(RelArgs A) {
 }
 
 static inline int64_t rel_scratch_bytes() {
-    return (int64_t)kRelPartBudget * kMaxGqa * (kHd + 4) * (int64_t)sizeof(float);
+    return kRelVerifyPartSlots * kRelPartBytes;
 }
 
 /* Last decode launch's split count, for the device test. 0 if that launch did not take this path. */
@@ -1732,18 +1736,21 @@ static int rel_decode_splits(int pairs, int span, int wgps) {
     return ns < 1 ? 1 : ns;
 }
 
-/* Packed verify split count. Its partials are (row, KV head, split, head) slots, so the scratch
- * that holds kRelPartBudget slots of kMaxGqa heads bounds the splits at rows * kv_heads * gqa. A
- * split keeps sixteen 16-key tiles, and eight 256-thread blocks a WGP is the fill. */
+/* Packed verify partials are (row, KV head, split, head) slots. On a long batch with at least
+ * one block per WGP before splitting, let the extra scratch fill the card and shorten the longest
+ * tile walks. Keep the original budget for short spans and lightly batched verifies. */
 static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads, long long gqa,
-                             long long span, int wgps) {
+                             long long span, int wgps, int64_t scratch_bytes) {
     const long long slots = rows * kv_heads * gqa, blocks = n_seq * kv_heads;
     if (slots <= 0 || blocks <= 0 || span <= 1) return 1;
-    long long ns = (long long)kRelPartBudget * kMaxGqa / slots;
+    const int cards = wgps > 0 ? wgps : 32;
+    const int64_t available = scratch_bytes / kRelPartBytes;
+    const int limit = span > kRelShortVerifySpan && blocks >= cards ? kRelVerifyPartSlots : kRelPartSlots;
+    long long ns = (available < limit ? available : limit) / slots;
     if (ns > kRelMaxSplit) ns = kRelMaxSplit;
     const long long by_work = ((span + 15) / 16) / 16;
     if (ns > by_work) ns = by_work;
-    const long long by_fill = ((wgps > 0 ? wgps : 32) * 8LL + blocks - 1) / blocks;
+    const long long by_fill = (cards * 8LL + blocks - 1) / blocks;
     if (ns > by_fill) ns = by_fill;
     return ns < 1 ? 1 : (int)ns;
 }
@@ -1902,13 +1909,13 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
              * run 1.8-2.2x faster from 1k to 131k keys and 4 rows 1.0-1.7x, while 2 rows win
              * 1.7x at 1k keys and lose 0.6x from 32k. */
             const bool packed = wmma_aligned && qmax >= 2 && qmax * gqa <= kWBQ &&
-                                (qmax * gqa >= 12 || span <= 8192);
+                                (qmax * gqa >= 12 || span <= kRelShortVerifySpan);
             long long ns = 1;
             if (packed)
-                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count);
+                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count, a->scratch_bytes);
             else if (rows <= 32 && pairs > 0 && pairs < 128)
                 ns = rel_decode_splits((int)pairs, (int)span, a->wgp_count);
-            if (ns > 1 && (!a->scratch || a->scratch_bytes < rel_scratch_bytes() ||
+            if (ns > 1 && (!a->scratch || a->scratch_bytes < kRelPartSlots * kRelPartBytes ||
                            !rad_ptr_aligned(a->scratch, 16)))
                 ns = 1;
 

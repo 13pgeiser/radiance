@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+extern "C" int r4d_attn_rel_last_splits(void);
+
 static std::mt19937 rng(91);
 static float nrm() { static std::normal_distribution<float> d(0.f, 1.f); return d(rng); }
 
@@ -43,6 +45,8 @@ struct Case {
     float sink_shift = 0.f;       /* added to every sink logit */
     int sink_every = 0;           /* a sink this far above the scores in every such row */
     bool use_scratch = true;      /* bind scratch buffer when requested by scratch hook */
+    int live_span = 0;            /* host upper bound, as on a recorded decode pass */
+    int want_splits = 0;
 };
 
 static bool close(const char* what, const std::vector<double>& ref, const std::vector<float>& got, double tol) {
@@ -214,7 +218,9 @@ static int run(const Case& c) {
     pi("n_head", nh); pi("max_seqs", n_seq); pi("d_rel", DR); pi("extent", E);
     pf_("scale", scale);
 
+    if (c.live_span) pi("max_ctx", c.live_span);
     RadArgs a{}; a.t = t; a.n_t = 11; a.p = p.data(); a.n_p = (int)p.size();
+    a.kv_used_max_h = c.live_span;
     std::vector<uint8_t> scratch;
     if (c.use_scratch) {
         const int64_t sb = r4d_rad_attn_rel_scratch(&a);
@@ -228,10 +234,13 @@ static int run(const Case& c) {
     }
     const int rc = c.i8 ? r4d_rad_attn_rel_h128_i8kv(&a, nullptr) : r4d_rad_attn_rel_h128_bf16kv(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %-44s launch returned %d\n", c.name, rc); return 1; }
+    const int splits = r4d_attn_rel_last_splits();
+    const bool splits_ok = c.want_splits == 0 || splits == c.want_splits;
+    if (c.want_splits) std::printf("  %s: %d splits (expected %d)\n", c.name, splits, c.want_splits);
 
     std::vector<float> got((size_t)rows * nh * HD);
     for (size_t i = 0; i < got.size(); ++i) got[i] = rad_bf16_to_f32(ob[i]);
-    return close(c.name, ref, got, 4e-3) ? 0 : 1;
+    return close(c.name, ref, got, 4e-3) && splits_ok ? 0 : 1;
 }
 
 int main() {
@@ -251,6 +260,10 @@ int main() {
         { "wmma prefill 70 rows, gqa 3, bf16", { 70 }, { 200 }, 1, 3, 0, 1, 1024, false, false },
         { "wmma prefill 70 rows, gqa 3, i8, w1024", { 70 }, { 200 }, 1, 3, 1024, 1, 1024, true, true },
         { "wmma prefill 70 rows, sink far above", { 70 }, { 120 }, 1, 3, 0, 1, 64, false, false, 0, 0.f, 3 },
+        /* Use the long launch bound and short, unequal tables to check the four-way merge on CPU. */
+        { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, 1, 1024,
+          true, true, 0, 0.f, 0, true, 45000, 4 },
     };
     int fails = 0;
     for (const Case& c : cases) fails += run(c);
