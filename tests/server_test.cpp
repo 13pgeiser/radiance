@@ -3945,6 +3945,20 @@ TEST(messages_carry_the_penalties_and_min_p_to_the_sampler) {
     CHECK(g.sched.submitted.empty());
 }
 
+/* The chat path's scheduling priority, under its name and checks: a client on this format ranks
+ * its requests as one on the chat path does. */
+TEST(messages_carry_the_priority_to_the_scheduler) {
+    Fixture f;
+    f.sched.reply = "fine";
+    const HttpResponse r = post_messages(f, R"("priority":5)");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ((int)f.sched.seen.size(), 1);
+    CHECK_EQ(f.sched.seen[0].priority, 5);
+    Fixture g;
+    CHECK(anthropic_refusal(post_messages(g, R"("priority":"high")"), "priority"));
+    CHECK(g.sched.submitted.empty());
+}
+
 /* What cannot change the answer here is taken and not acted on: capacity and placement,
  * prompt-cache control, and the inputs of Anthropic's own classifiers and fallbacks. */
 TEST(messages_take_the_fields_that_change_nothing_here) {
