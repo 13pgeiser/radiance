@@ -29,6 +29,8 @@
 #include "rad_yarn.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_chain.h"
+#include "r4d_kv_i4r.h"
+#include "rad_kv_i4r.h"   /* rad_kv_i4r_rot_mask: the rotated int4 cache's ablation switch */
 
 #include <algorithm>
 #include <cmath>
@@ -990,6 +992,71 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     const int32_t sl = res[blk];
     if (sl >= 0 && (uint32_t)sl < slots) kv_i8_put(kv + (size_t)sl * brow + o, head_dim, q);
 }
+
+// The rotated int4 store (abi/rad_kv_i4r.h, r4d_kv_i4r.h): a workgroup of two waves a (token,
+// head), wave 0 rotating and quantising the head's K, wave 1 its V, each into its half of the
+// token's row (head_dim + 4 bytes: K's nibbles, V's, K's f16 scale, V's). No LDS and no barrier:
+// a wave holds its whole head, HD / 32 values a lane. A padding row's waves return before any
+// exchange, uniformly. The bytes are rad_kv_i4r_quant's.
+//
+// STREAMED: the row goes to the host mirror's block always and to the ring slot `res[block]` names
+// when that is in [0, slots), as kv_store_streamed_i8_kernel writes it; a slot past the id space
+// stores nothing.
+template <int HD, int STREAMED>
+__device__ __forceinline__ void kv_store_i4r_body(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
+    uint32_t k_ld, uint32_t v_ld, float nrm, int rot) {
+    constexpr int VPL = HD / 32;
+    const uint32_t t = blockIdx.x, h = blockIdx.y;
+    const int lane = (int)(threadIdx.x & 31u), half = (int)(threadIdx.x >> 5);
+    const int32_t s = slot[t];
+    if (s < 0 || (uint32_t)s / block_size >= blocks) return;
+    const uint32_t blk = (uint32_t)s / block_size, off = (uint32_t)s % block_size;
+    const uint16_t* src = half ? v + (size_t)t * v_ld : k + (size_t)t * k_ld;
+    src += (size_t)h * HD + (size_t)lane * VPL;
+    float x[VPL];
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) x[j] = bf16_to_f32(src[j]);
+    uint32_t w = 0;
+    const uint16_t sc = r4d_i4r::quant<HD>(x, lane, nrm, (rot >> half) & 1, &w);
+    constexpr size_t row = (size_t)HD + 4;
+    auto put = [&](uint8_t* r) {
+        r4d_i4r::put_codes<VPL>(r + (size_t)half * (HD / 2) + (size_t)lane * (VPL / 2), w);
+        if (lane == 0) *(uint16_t*)(r + HD + 2 * half) = sc;
+    };
+    if constexpr (STREAMED) {
+        const size_t brow = (size_t)kv_heads * block_size * row;
+        const size_t o = ((size_t)h * block_size + off) * row;
+        put(host + (size_t)blk * brow + o);
+        const int32_t sl = res[blk];
+        if (sl >= 0 && (uint32_t)sl < slots) put(kv + (size_t)sl * brow + o);
+    } else {
+        put(kv + (((size_t)blk * kv_heads + h) * block_size + off) * row);
+    }
+}
+#define R4D_KVR_PARAMS                                                                           \
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,                              \
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,                                  \
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host,                                 \
+    uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,                     \
+    uint32_t k_ld, uint32_t v_ld, float nrm, int rot
+#define R4D_KVR_ARGS k, v, slot, kv, res, host, kv_heads, block_size, blocks, slots, k_ld, v_ld, nrm, \
+                     rot
+template <int HD, int STREAMED>
+__global__ __launch_bounds__(64) void kv_store_i4r_kernel(R4D_KVR_PARAMS) {
+    kv_store_i4r_body<HD, STREAMED>(R4D_KVR_ARGS);
+}
+template <int HD, int STREAMED>
+__global__ __launch_bounds__(64) void r4dchain_kv_store_i4r(R4D_KVR_PARAMS) {
+    r4d_chain_wait();
+    kv_store_i4r_body<HD, STREAMED>(R4D_KVR_ARGS);
+    r4d_chain_done();
+}
+#undef R4D_KVR_ARGS
+#undef R4D_KVR_PARAMS
 
 }  // namespace
 
@@ -2851,9 +2918,11 @@ extern "C" int r4d_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
  * host mirror `host`. Both are one block a row of the same byte pitch. State faults are guarded,
  * not refused (see kv_store_streamed_kernel). */
 static int kv_store_streamed_i8(const RadArgs* a, RadStream stream);
+static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed);
 extern "C" int r4d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
     const RadTensor* kvt = r4d_opt(a, 3);
     if (kvt && kvt->dtype == RAD_I8) return kv_store_streamed_i8(a, stream);
+    if (kvt && kvt->dtype == RAD_I4R) return kv_store_i4r_launch(a, stream, true);
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g);
     if (rc != RAD_OK) return rc;
@@ -2932,6 +3001,55 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
                     (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                     (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld,
                     (uint32_t)v_ld) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* The rotated int4 store, plain and streamed (abi/rad_kv_i4r.h): the cache's last extent is a
+ * token's row of head_dim + 4 bytes; head_dim 64, 128 or 256. Two waves a (token, head). The
+ * streamed form takes the residency map and the host mirror as kv_store_streamed_i8 does. */
+static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed) {
+    KvStoreGeom g{};
+    const int rc = kv_store_geom(a, &g, 16, 4);
+    if (rc != RAD_OK) return rc;
+    if (g.kv->dtype != RAD_I4R) return R4D_NO(RAD_E_DTYPE);
+    if (g.head_dim != 64 && g.head_dim != 128 && g.head_dim != 256) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* res  = streamed ? r4d_opt(a, 4) : nullptr;
+    const RadTensor* host = streamed ? r4d_opt(a, 5) : nullptr;
+    long long blocks = g.n_blocks;
+    const long long slots = g.kv->shape[0];
+    if (streamed) {
+        if (!res || !host) return R4D_NO(RAD_E_INVAL);
+        if (res->dtype != RAD_I32 || !r4d_contig(res)) return R4D_NO(RAD_E_STRIDE);
+        if (host->dtype != RAD_U8 || !r4d_contig(host) || host->rank != 2)
+            return R4D_NO(RAD_E_STRIDE);
+        const long long row = g.kv_heads * g.block_size * (g.head_dim + 4);
+        blocks = host->shape[0];
+        if (blocks <= 0 || slots <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
+        if (host->shape[1] != row || host->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
+        if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
+    }
+    const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
+    const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
+    /* The host's 1 / sqrtf(head_dim), so the device multiplies by the same f32 (rad_kv_i4r_norm). */
+    const float nrm = 1.0f / sqrtf((float)g.head_dim);
+    const bool chain = !streamed && r4d_geti_or(a, "chain", 0) != 0 && g.T <= 64;
+#define R4D_KVR_E(KER, HD, ST)                                                                   \
+    R4D_EMIT(stream, (KER<HD, ST>), dim3((uint32_t)g.T, (uint32_t)g.kv_heads), dim3(64), 0,      \
+             (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),                     \
+             (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),                           \
+             (const int32_t*)(res ? r4d_addr(res) : 0), (uint8_t*)(host ? r4d_addr(host) : 0),   \
+             (uint32_t)g.kv_heads, (uint32_t)g.block_size, (uint32_t)blocks, (uint32_t)slots,    \
+             (uint32_t)k_ld, (uint32_t)v_ld, nrm, rad_kv_i4r_rot_mask())
+#define R4D_KVR_HD(HD)                                                                           \
+    (streamed ? R4D_KVR_E(kv_store_i4r_kernel, HD, 1)                                            \
+              : chain ? R4D_KVR_E(r4dchain_kv_store_i4r, HD, 0) : R4D_KVR_E(kv_store_i4r_kernel, HD, 0))
+    const int erc = g.head_dim == 64 ? R4D_KVR_HD(64) : g.head_dim == 128 ? R4D_KVR_HD(128)
+                                                                         : R4D_KVR_HD(256);
+#undef R4D_KVR_HD
+#undef R4D_KVR_E
+    return erc == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+}
+extern "C" int r4d_rad_kv_store_i4r(const RadArgs* a, RadStream stream) {
+    return kv_store_i4r_launch(a, stream, false);
 }
 
 /* ------------------------------------------------------------------ logits_gemm

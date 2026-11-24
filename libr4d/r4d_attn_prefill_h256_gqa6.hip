@@ -37,6 +37,7 @@
 #include "r4d.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
+#include "r4d_kv_i4r.h"   // the rotated int4 cache: the query's rotation, the output's un-rotation
 
 #define O_F16     1
 #define O_MSKIP   2
@@ -81,6 +82,11 @@
 #define O_I8    1073741824
 // The int8 cache's bits together, for a launcher's option set.
 #define O_KVI8  (O_V4 | O_K6 | O_I8)
+// O_I4R (with O_V4 | O_K6): the rotated int4 cache (see r4d_attn_decode_h256_gqa6.hip). K staged
+// widened to its levels, V as fp8_v4's nibbles with one scale a key; the query rotated at load and
+// the output un-rotated at the store (the split form's merge un-rotates instead).
+#define O_I4R   128
+#define O_KVI4R (O_V4 | O_K6 | O_I4R)
 // O_PSPLIT: a KV split for launches with too few workgroups to fill the card (r4d_prefill_splits
 // in r4d_attn_prefill_split.h). blockIdx.x is qtile * a.splits + split, and the workgroup walks
 // only its segment of the sequence's tiles, cut as r4d_attn_tps cuts them (the partition the
@@ -153,12 +159,16 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
     static_assert(!I8 || !(OPT & (O_QK8 | O_PV8)), "the i8 cache has no e4m3 legs");
+    constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
+    static_assert(!I4R || !(OPT & (O_QK8 | O_PV8)), "the i4r cache has no e4m3 legs");
+    static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start.
-    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4
+    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM + 4
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
-    constexpr int VOFF  = I8 ? HEAD_DIM : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
-    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
-    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : HEAD_DIM * 5 / 4;
+    constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
+    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? HEAD_DIM + 2
+                        : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
+    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM : HEAD_DIM * 5 / 4;
     constexpr int GPREV = ((OPT & O_GPREV) && !V4) ? 1 : 0;
     constexpr int LDSB  = (OPT & O_LDSB)  ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
@@ -251,6 +261,17 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     {
         const uint16_t* qp = (const uint16_t*)a.q
                            + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
+        if (I4R && (a.i4r_rot & 1)) {
+            // The query rotated as the cache's keys are (r4d_kv_i4r.h): lane (c, h) holds dims
+            // 16 t + 8 h + e, rot256_frag's map; then folded and narrowed as below.
+            static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
+            static_assert(!I4R || F16, "the rotated query is packed f16");
+            uint32_t qw[16][4];
+            r4d_i4r::rot256_frag_pk(qp, lane, FOLDQ ? mul : 1.0f, qw);
+            #pragma unroll
+            for (int t = 0; t < NKS; ++t)
+                qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
+        } else {
         #pragma unroll
         for (int t = 0; t < NKS; ++t) {
             // CONTIG reads the 8 dims as one run; the split map takes them 4+4.
@@ -269,6 +290,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                               make_uint2(r4d_qcvt<D, FOLDQ, F16>(h0.x, mul),
                                          r4d_qcvt<D, FOLDQ, F16>(h0.y, mul)));
             }
+        }
         }
     }
 
@@ -302,7 +324,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     const int vg = lane >> 3, vj = lane & 7;
     uint4 kreg[KREGS], vreg[VREGS];
     // i8: the K scale of the key a pass stages.
-    uint32_t ksc8[I8 ? KPASS : 1];
+    uint32_t ksc8[(I8 || I4R) ? KPASS : 1];
 
     // ---- fp8_v4 / k6_v4: V is int4 in groups of 32 with an f16 scale (absmax / 7): 16 bytes of
     // codes a group at VOFF (dim d at bits 4*(d%8) of word d/8), the group scales at VSOFF. A thread stages one key pair's 8 dims: two code words and the pair's scale,
@@ -338,8 +360,9 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         v4c[r][2 * j + 1] = cw.y;
                         sc[j]             = *(const uint16_t*)(base + VSOFF);
                     } else {
+                        // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
-                        sc[j]     = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
+                        sc[j]     = *(const uint16_t*)(base + VSOFF + (I4R ? 0 : (o >> 2) * 2));
                     }
                 }
                 if constexpr (OLDV4) { v4s[r][0] = sc[0] | (sc[1] << 16); v4s[r][1] = 0; }
@@ -365,7 +388,9 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 const uint32_t m1 = I8 ? v4c[r][I8 ? 3 : 1] ^ 0x80808080u
                                        : ((v4c[r][1] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const h2 s2 = __builtin_bit_cast(h2, OLDV4 ? v4s[r][0] : (v4s[r][0] | (v4s[r][1] << 16)));
-                const h2 bias = { (_Float16)(I8 ? 1152.0f : 1032.0f), (_Float16)(I8 ? 1152.0f : 1032.0f) };
+                // i4r's midrise codes: 0x6000 | (2u + 1) is 512 + u + 0.5, less 520 is c + 0.5.
+                constexpr float VB = I8 ? 1152.0f : I4R ? 520.0f : 1032.0f;
+                const h2 bias = { (_Float16)VB, (_Float16)VB };
                 uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
                 uint8_t* dst8 = &sV8[(o * 8) * VSTR8 + 2 * kp];
                 #pragma unroll
@@ -374,8 +399,10 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     // perm selects source bytes 0-3 from its second operand, 4-7 from its first,
                     // and 0x0c is a zero byte.
                     const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
-                    const uint32_t lo = __builtin_amdgcn_perm(n1, n0, sel) | 0x64006400u;   // dim 2b
-                    const uint32_t hi = __builtin_amdgcn_perm(m1, m0, sel) | 0x64006400u;   // dim 2b+1
+                    const uint32_t lo = I4R ? (__builtin_amdgcn_perm(n1, n0, sel) << 1) | 0x60016001u
+                                            : __builtin_amdgcn_perm(n1, n0, sel) | 0x64006400u;   // dim 2b
+                    const uint32_t hi = I4R ? (__builtin_amdgcn_perm(m1, m0, sel) << 1) | 0x60016001u
+                                            : __builtin_amdgcn_perm(m1, m0, sel) | 0x64006400u;   // dim 2b+1
                     const h2 vl = (__builtin_bit_cast(h2, lo) - bias) * s2;
                     const h2 vh = (__builtin_bit_cast(h2, hi) - bias) * s2;
                     if constexpr (PV8) {
@@ -409,6 +436,17 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     #pragma unroll
                     for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q)
                         kreg[p * (KEL / 8) + q] = *(const uint4*)(g + 8 * q);
+                } else if (I4R) {
+                    // i4r: the chunk's nibbles (sixteen dims in 8 bytes, or eight in 4) and the
+                    // key's scale.
+                    const uint8_t* rp = (const uint8_t*)a.kv + o;
+                    if constexpr (KWIDE) {
+                        const uint2 r = *(const uint2*)(rp + ch * 8);
+                        kreg[p] = make_uint4(r.x, r.y, 0, 0);
+                    } else {
+                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, 0, 0);
+                    }
+                    ksc8[p] = *(const uint16_t*)(rp + KSOFF);
                 } else if (I8) {
                     // i8: the chunk's codes (sixteen, or eight without the wide fetch) and the
                     // key's scale.
@@ -489,7 +527,9 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                         w4[2] = D::from_bf16w(r.z); w4[3] = D::from_bf16w(r.w);
                     } else {
                         const uint4 r = kreg[p];
-                        if constexpr (I8)
+                        if constexpr (I4R)
+                            i4x8_to_f16x4w_mr(q ? r.y : r.x, ksc8[p] | (ksc8[p] << 16), w4);
+                        else if constexpr (I8)
                             i8x8_to_f16x4w(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y),
                                            ksc8[p] | (ksc8[p] << 16), w4);
                         else if constexpr (K6) k6x8_to_f16x4w(q ? r.y : r.x, r.z, q, r.w | (r.w << 16), w4);
@@ -732,6 +772,28 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     const float inv = (l_i > 0.0f) ? (vdesc / l_i) : 0.0f;
     uint16_t* op = (uint16_t*)a.out
                  + ((size_t)(qoff + qpos) * a.q_heads + qhead) * HEAD_DIM;
+    if (I4R && (a.i4r_rot & 2)) {
+        // The rotated int4 cache: the row normalised, un-rotated once (r4d_kv_i4r.h, the query's
+        // map), then rounded. The partner lane (h ^ 1) holds the same row, so it is live too.
+        // In place over the accumulator (NKS = 16 fragments of eight f32, lane-contiguous): a
+        // second 128-float array beside it spilled the epilogue.
+        #pragma unroll
+        for (int dt = 0; dt < NKS; ++dt)
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) acc[dt][e] = acc[dt][e] * inv;
+        float (&ov)[128] = *reinterpret_cast<float (*)[128]>(&acc[0]);
+        r4d_i4r::unrot256_frag(ov, lane);
+        #pragma unroll
+        for (int dt = 0; dt < NKS; ++dt) {
+            uint32_t tw[4];
+            #pragma unroll
+            for (int e = 0; e < 8; e += 2)
+                tw[e >> 1] = (uint32_t)f32_to_bf16(ov[8 * dt + e])
+                           | ((uint32_t)f32_to_bf16(ov[8 * dt + e + 1]) << 16);
+            *(uint4*)(op + dt * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
+        }
+        return;
+    }
     #pragma unroll
     for (int dt = 0; dt < NKS; ++dt) {
         uint32_t tw[4];
