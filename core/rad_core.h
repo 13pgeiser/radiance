@@ -857,6 +857,10 @@ struct Config {
      * prefill stager arms for. 0 = off: the chunk takes every token the step has left. N > 0: cap
      * the chunk at N tokens on such a step. See Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
+    /* Run a request that asks for token logprobs (or scores a KL document) alone, without
+     * changing the model's max-num-seqs allocation. Its GEMM and prefill shapes then cannot
+     * depend on the requests arriving beside it. Ordinary requests still batch normally. */
+    bool    logprobs_exclusive = false;
     double  prefill_interleave_share = 0.25;   /* --prefill-interleave auto[:SHARE] */
     /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:1 (decode-only
      * steps for as long as a chunk step took) except under --deterministic, in KL mode and for a

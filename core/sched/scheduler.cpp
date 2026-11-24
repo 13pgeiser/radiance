@@ -716,7 +716,9 @@ void Scheduler::trim_prefix_cache() {
  * and at a preemption, whose recompute then adopts its prompt instead of computing it again.
  * True when published. */
 bool Scheduler::publish_prefix(SchedReq& s) {
-    if (cfg_.prefix_cache && pc_ && kv_->has_sequence(s.req->id) &&
+    if (cfg_.prefix_cache && pc_ &&
+        !(cfg_.logprobs_exclusive && (s.req->score || s.req->sp.n_probs >= 0)) &&
+        kv_->has_sequence(s.req->id) &&
         s.req->n_computed > 0 && !kv_->has_runtime_window(s.req->id)) {
         /* R-SWA: a sequence with a runtime window is not published (KVManager::set_window). Its
          * table is a reference plus a ring rather than a prefix from position 0, and the window
@@ -1606,7 +1608,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (budget < std::max<int64_t>(geo_.quantum, 1) && budget < s.seq_len() - r.n_computed)
         return RAD_E_FULL;
 
-    if (r.n_computed == 0 && cfg_.prefix_cache) {
+    /* A cached state may have been produced in a different batch shape. An exclusive scorer
+     * starts cold so its logits depend on this request alone, even when the ordinary prefix
+     * cache is enabled for the rest of the server. */
+    if (r.n_computed == 0 && cfg_.prefix_cache &&
+        !(cfg_.logprobs_exclusive && (r.score || r.sp.n_probs >= 0))) {
         /* Restore before the lookup, which stops at the first block the tiers hold. This is
          * where a cold session gets its context back for the cost of a copy instead of a
          * prefill.
@@ -2149,6 +2155,13 @@ const RadBatch* Scheduler::step() {
     }
     mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
 
+    const auto scored = [&](int32_t slot) {
+        const Request* r = reqs_[(size_t)slot]->req.get();
+        return r && (r->score || r->sp.n_probs >= 0);
+    };
+    const bool scoring_runner = cfg_.logprobs_exclusive &&
+        std::any_of(running_.begin(), running_.end(), scored);
+
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as
      * long as the intervals it carries, so a decode row riding along would wait that long for its
      * token. The span is taken only when the step can hold nothing but one prefill: a single
@@ -2171,9 +2184,9 @@ const RadBatch* Scheduler::step() {
      * whatever the geometry turned out to be. */
     if (cfg_.prefill_span > 1) {
         bool lone = false;
-        const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
+        const bool admit_possible = !scoring_runner && !waiting_.empty() && !free_cards_.empty() &&
                                     (int64_t)running_.size() < cfg_.max_seqs;
-        const bool after_finish = finished_beside_;
+        const bool after_finish = finished_beside_ && !scoring_runner;
         finished_beside_ = false;
         if (!running_.empty() && !admit_possible && !after_finish) {
             int64_t fewest = INT64_MAX;
@@ -2195,7 +2208,8 @@ const RadBatch* Scheduler::step() {
                 lone = std::max<int64_t>((int64_t)s0.req->prompt.size(), s0.seq_len()) >= span_min_;
             }
             if (!lone) span_slot = -1;
-        } else if (running_.empty() && waiting_.size() == 1) {
+        } else if (running_.empty() && !waiting_.empty() &&
+                   (waiting_.size() == 1 || (cfg_.logprobs_exclusive && scored(waiting_[0])))) {
             const SchedReq& w = *reqs_[(size_t)waiting_[0]];
             lone = span_min_ == 0 || (w.req && (int64_t)w.req->prompt.size() >= span_min_);
         }
@@ -2213,7 +2227,8 @@ const RadBatch* Scheduler::step() {
      * to be walked needs 1 + the deepest window it can take, each prefill row a share, plus one
      * share when a request waits and a slot is free. Counted down as the loop walks, so a row's
      * reserve is what is behind it. */
-    const bool share_step = cfg_.busy_prefill_chunk != 0 || mixed_target_active_;
+    const bool share_step = (cfg_.busy_prefill_chunk != 0 || mixed_target_active_) &&
+                            !scoring_runner;
     const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
     /* An eighth of this step's budget, which under a span is shared_tok for a shared step. */
     const int64_t share_tok = std::max<int64_t>(Q, budget / 8 / Q * Q);
@@ -2468,7 +2483,11 @@ const RadBatch* Scheduler::step() {
     /* ---------------------------------------------------------- admission */
     /* Skipped in a step that preempted: the pool just refused a request that already had blocks,
      * so it would refuse a new one, and the queue's front is now the preempted request. */
-    if (!preempted_here && !hold_prefill) {
+    /* A scored request must never acquire a batch neighbour, including at admission. This is
+     * opt-in because it trades the throughput of logprob callers for a shape stable across
+     * different arrivals. The scorer is admitted only after earlier runners have finished;
+     * while it runs, later requests stay queued. */
+    if (!preempted_here && !hold_prefill && !scoring_runner) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
@@ -2481,6 +2500,8 @@ const RadBatch* Scheduler::step() {
             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
+            const bool exclusive = cfg_.logprobs_exclusive && scored(slot);
+            if (exclusive && (!running_.empty() || !plan_.e.empty())) break;
             /* Generation reserves one position after the prompt. An embedding consumes just
              * the prompt, so its exact context boundary fits without a generation slot.
              * close_request removes a refused input from waiting_, so `at` names the next one. */
@@ -2500,7 +2521,7 @@ const RadBatch* Scheduler::step() {
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
             const int64_t areserve =
-                share_step && !s.req->embed && at + 1 < waiting_.size() &&
+                share_step && !exclusive && !s.req->embed && at + 1 < waiting_.size() &&
                 (int64_t)plan_.e.size() + 1 < cfg_.max_seqs && free_cards_.size() > 1
                     ? share_tok : 0;
             admit_full_ = 0;
@@ -2628,6 +2649,7 @@ const RadBatch* Scheduler::step() {
             budget -= s.sched_tokens;
             took_.push_back(at);
             ++at;
+            if (exclusive) break;
         }
         if (!took_.empty()) {
             for (size_t i : took_) queue_insert(running_, waiting_[i]);

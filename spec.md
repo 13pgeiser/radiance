@@ -1773,5 +1773,8 @@ points to its answer.
    count, which is chosen from `M` (§17). Whether that should become a pinned kernel axis (§15's
    mechanism could express one) or remain an accepted property of a batched engine is open.
    Pinning it costs the narrow shapes their tuning, since the count varies with `M` for speed.
+   `logprobs-exclusive` provides a separate accuracy-measurement path: a request asking for
+   logprobs, or a KL corpus document, runs alone without changing the model's allocated
+   `max-num-seqs`. It does not make ordinary batched requests bit-exact.
 8. Closed: `relayout` receives every plane the declared weight takes (§4.3), so a stored layout can
    be derived from a quantised weight and its scale grid together.

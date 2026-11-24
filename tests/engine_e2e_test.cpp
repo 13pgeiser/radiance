@@ -723,6 +723,21 @@ TEST(qwen35_batching_documents_together_changes_no_logit) {
                             { "--max-num-batched-tokens", "512", "--max-num-seqs", "4" });
 }
 
+/* The scorer's model capacity stays at four, but each KL document is admitted only after its
+ * predecessor finishes. This checks the scheduler gate, which GPU scoring uses to keep each
+ * document's prefill and GEMM shapes independent of batch neighbours. */
+TEST(kld_logprobs_exclusive_runs_one_document_per_step) {
+    std::string log;
+    check_recording_matches(world().qwen35, world().corpus,
+                            { "--max-num-batched-tokens", "512", "--max-num-seqs", "4",
+                              "--logprobs-exclusive" },
+                            { "RADIANCE_LOG_STEPS=1" }, &log);
+    CHECK(log.find("prefill n_seq=1") != std::string::npos);
+    CHECK(log.find("prefill n_seq=2") == std::string::npos);
+    CHECK(log.find("prefill n_seq=3") == std::string::npos);
+    CHECK(log.find("prefill n_seq=4") == std::string::npos);
+}
+
 /* A KV pool smaller than the documents running at once forces preemption by recompute: the victim's
  * blocks and state slots go back and it is prefilled again from its first token. The recomputed
  * rows must equal the first computation, and the run must actually have preempted. The pool holds
@@ -1987,6 +2002,41 @@ TEST(concurrent_requests_return_what_each_returns_alone) {
         }
         CHECK_EQ(s.stop(), 0);
     }
+}
+
+/* The native HTTP logprobs path uses SampleParams::n_probs, unlike KL mode's Request::score.
+ * Four connections arrive before their replies are read, yet every scored step is alone. */
+TEST(logprobs_exclusive_keeps_http_score_requests_apart) {
+    REQUIRE(world().ok);
+    Server s;
+    REQUIRE(s.start(world().qwen35,
+                    { "--max-num-seqs", "4", "--max-num-batched-tokens", "128",
+                      "--logprobs-exclusive", "--checkpoint-interval", "64" },
+                    { "RADIANCE_LOG_STEPS=1" }));
+    Call calls[4];
+    for (int i = 0; i < 4; ++i)
+        REQUIRE(calls[i].send(s.port, "POST", "/completion",
+                              completion(prompt_ids(200 + i, 180), 32, 0.0, 0, 3).dump()));
+    for (Call& c : calls) {
+        std::string body;
+        CHECK_EQ(c.read(&body), 200);
+        CHECK_EQ(tokens_of(json::parse(body, nullptr, false)).size(), (size_t)32);
+    }
+    const auto prompt = prompt_ids(700, 200);
+    const json plain = post(s.port, "/completion", completion(prompt, 24));
+    const json scored = post(s.port, "/completion", completion(prompt, 24, 0.0, 0, 3));
+    const json warm = post(s.port, "/completion", completion(prompt, 24));
+    CHECK_EQ(tokens_of(plain).size(), (size_t)24);
+    CHECK_EQ(tokens_of(scored).size(), (size_t)24);
+    CHECK(timing(warm, "cache_n") > 0);
+    CHECK_EQ(timing(scored, "cache_n"), 0);
+    CHECK_EQ(s.stop(), 0);
+    const std::string log = s.output();
+    CHECK(log.find("prefill n_seq=1") != std::string::npos);
+    CHECK(log.find("decode n_seq=1") != std::string::npos);
+    CHECK(log.find(" n_seq=2") == std::string::npos);
+    CHECK(log.find(" n_seq=3") == std::string::npos);
+    CHECK(log.find(" n_seq=4") == std::string::npos);
 }
 
 /* A prompt that shares a head with an earlier one resumes from the prefix cache: attention from

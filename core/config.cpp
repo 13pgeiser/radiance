@@ -69,6 +69,8 @@ static const Flag g_flags[] = {
                                         "asks the driver, on requires peer access and stops without\n"
                                         "it, off exchanges through pinned host memory" },
     { "--max-num-batched-tokens", "N",  "the largest token count one step may carry" },
+    { "--logprobs-exclusive", nullptr, "run requests asking for logprobs, and KL corpus documents,\n"
+                                        "                                    one at a time; all others wait while a scorer runs" },
     { "--busy-prefill-chunk", "MODE",   "a prefill chunk's share of a step that has other work: auto\n"
                                         "(default) leaves decode rows and new requests their room,\n"
                                         "off takes the whole step, N holds the chunk to N tokens" },
@@ -1365,6 +1367,7 @@ int config_parse(int argc, char** argv, Config* c) {
                                        : c->video_max_frame_tokens) = (int32_t)n;
         }
         else if (S("--kld-record"))            { if (!(v = need(i))) return RAD_E_INVAL; c->kld_record = v; }
+        else if (S("--logprobs-exclusive"))    c->logprobs_exclusive = true;
         else if (S("--kld-ref"))               { if (!(v = need(i))) return RAD_E_INVAL; c->kld_ref = v; }
         else if (S("--kld-corpus"))            { if (!(v = need(i))) return RAD_E_INVAL; c->kld_corpus = v; }
         else if (S("--kld-top"))               { if (!num(0, kKldTopMax, &c->kld_top)) return RAD_E_INVAL; }
@@ -1932,6 +1935,7 @@ const ShowRow kShow[] = {
     { "--image-tokens",       [](const Config& c) { return opt(c.image_tokens, "the container's"); } },
     { "--max-source-pixels",  [](const Config& c) { return opt(c.max_source_pixels, "67108864"); } },
     { "--kld-record",         [](const Config& c) { return or_none(c.kld_record, "none"); } },
+    { "--logprobs-exclusive", [](const Config& c) { return onoff(c.logprobs_exclusive); } },
     { "--kld-ref",            [](const Config& c) { return or_none(c.kld_ref, "none"); } },
     { "--kld-corpus",         [](const Config& c) { return or_none(c.kld_corpus, "none"); } },
     { "--kld-top",            [](const Config& c) { return c.kld_top ? num(c.kld_top) : std::string("0 (the whole vocabulary)"); } },

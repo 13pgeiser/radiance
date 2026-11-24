@@ -2635,6 +2635,7 @@ purpose:
 | key | default | |
 |---|---|---|
 | `max-num-batched-tokens: N` | 2048 | largest token count one step may carry |
+| `logprobs-exclusive: true` | off | admit a request asking for token logprobs only when earlier requests have finished, then run it alone until it finishes; KL corpus documents take the same path. All other requests wait while a scorer runs; otherwise ordinary requests batch as before. Use for accuracy comparisons whose logits must not depend on batch neighbours (§5.12) |
 | `prefill-room-gate: MODE` | off | `on`: a fresh prompt is admitted only when the whole prompt and one decode position fit the KV cache beside every running sequence and every prompt admitted ahead of it, and the requests behind it wait with it; a prompt that cannot fit even with nothing running fails (`idle_admission`) instead of waiting; long prompts then run one after another. `off`: a prompt is admitted when its first chunk fits, so a long one may fill the cache mid-prompt and be preempted, recomputing from its start |
 | `prefill-interleave: N` | auto:1 (0 under `deterministic: true`, KL mode, generators) | decode-only steps after each prefill chunk while other sequences decode (§4.5), at most 64; `auto` fits them in a quarter of the chunk step's measured time, `auto:SHARE` in SHARE of it (0 < SHARE <= 4); `0` lets every step carry a chunk |
 | `mixed-step-target-ms: N` | 0 (off) | soft completed-service-time target for mixed prefill/decode steps; learns one aggregate prefill cap while decoders are active and leaves uncontended prefill unchanged (§4.5) |
@@ -3582,6 +3583,14 @@ token the model drew there. The cost is an on-card top-k for each row that asks 
 docs/OPS.md), about 0.12 ms a step on an R9700 at a 248K vocabulary. The chosen token's
 logprob is exact when it is among the raw top 20; otherwise it is recovered from the value it was
 drawn at by undoing temperature, DRY and the penalties, which agrees to float rounding.
+
+On a GPU, a row can round differently when another request changes the step's GEMM or prefill
+shape. `logprobs-exclusive: true` keeps a scored request alone for its full lifetime and skips
+prefix-cache lookup and publication for that request, so its logprobs can be compared against
+another isolated run under the same model configuration. Requests without logprobs wait while a
+scorer runs, and otherwise keep their usual batching and numerical behaviour. This option trades
+throughput and latency for a stable measurement shape.
+`deterministic: true` pins weight placement, not these step shapes.
 
 Differences from llama-server: `logprobs: true` without `top_logprobs` returns 20 alternatives there
 and none here, which is OpenAI's default. The values agree with llama-server's to bf16 rounding
