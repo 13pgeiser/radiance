@@ -1101,6 +1101,18 @@ TEST(libr4d_keeps_ragged_relative_attention_in_short_bands) {
     }
 }
 
+TEST(libr4d_declares_relative_attention_live_prefill_splits) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    const auto* rows = r.rows_for("attn_paged_rel");
+    CHECK(rows && !rows->empty());
+    if (rows)
+        for (const KernelRow* row : *rows)
+            CHECK(row->info->capabilities & RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT);
+}
+
 /* GLM-5.3-Flash's MLA at eight heads a rank: the matrix row ranks above the wave row and serves
  * every M up to its bound, a decode step's rows and a prefill chunk alike. At 64 heads the rows
  * row ranks above both. */

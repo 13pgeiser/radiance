@@ -8221,7 +8221,7 @@ R4D_WINSINK_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and o
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                                \
   ROW(C), NOTUNE,                                                                                  \
   nullptr, nullptr, r4d_rad_attn_rel_h128_##KVS, r4d_rad_attn_rel_scratch, nullptr, nullptr,     \
-  r4d_shape_attn_paged_rel },
+  r4d_shape_attn_paged_rel, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 #define R4D_REL_PAIR(G, C, SUFFIX)                                                                 \
     R4D_REL_ROW(G, bf16kv, bf16kv, C##Bf16, "bf16", SUFFIX)                                        \
     R4D_REL_ROW(G, i8kv, i8kv, C##I8, "int8 (an f16 scale of K and of V per token and head)", SUFFIX)
