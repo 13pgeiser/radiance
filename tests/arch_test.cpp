@@ -14845,10 +14845,10 @@ TEST(qwen4exp_serves_the_rotated_int4_cache_and_others_refuse_it) {
     const std::string err = stderr_of([&] { (void)qwen35_fp8::declare(&b2, mk.meta(), &ctx); });
     CHECK(err.find("i4r") != std::string::npos);
     for (const RecKV& g : b2.kv_groups) CHECK(g.d.dtype != (uint32_t)RAD_I4R);
-    CHECK_EQ(rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID);
-    CHECK_EQ(rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I4R);
+    CHECK_EQ(rad::arch::rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID);
+    CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I4R);
     ctx.kv_dtype = RAD_I8;
-    CHECK_EQ(rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I8);
+    CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I8);
 }
 
 RAD_TEST_MAIN()
