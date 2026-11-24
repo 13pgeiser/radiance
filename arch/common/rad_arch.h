@@ -868,9 +868,25 @@ inline LinearBF16 decl_linear_bf16(RadBuilder* b, const Geom& g, const char* nam
 }
 
 /* The KV cache dtype: RadBuildCtx::kv_dtype (--kv-cache-dtype), or `dflt` when it is
- * RAD_DT_INVALID (not given). Every architecture in this tree passes RAD_BF16 as the default. */
+ * RAD_DT_INVALID (not given). Every architecture in this tree passes RAD_BF16 as the default.
+ *
+ * The rotated int4 cache (RAD_I4R, abi/rad_kv_i4r.h) has attention kernels at one geometry only, so
+ * it is refused here, by name, unless the plugin asks for it through rad_kv_cache_dtype_i4r: a
+ * group declared i4r that no attention row reads would fail at declare with no word of why. The
+ * refusal returns RAD_DT_INVALID, which rad_decl_kv_group refuses in turn. */
 static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
+    if (c && c->kv_dtype == RAD_I4R) {
+        fprintf(stderr, "radiance: --kv-cache-dtype i4r: this model's attention has no rotated "
+                        "int4 cache (it is Qwen3.8-Flash-Next's, qwen4exp_fp8); i8 is the 8-bit cache "
+                        "every paged attention serves\n");
+        return RAD_DT_INVALID;
+    }
     return (c && c->kv_dtype != RAD_DT_INVALID) ? (uint32_t)c->kv_dtype : dflt;
+}
+/* rad_kv_cache_dtype for a plugin whose attention rows serve the rotated int4 cache. */
+static inline uint32_t rad_kv_cache_dtype_i4r(const RadBuildCtx* c, uint32_t dflt) {
+    if (c && c->kv_dtype == RAD_I4R) return RAD_I4R;
+    return rad_kv_cache_dtype(c, dflt);
 }
 /* Divide, refusing (with a message naming `what`) rather than rounding, before any weight is
  * mapped. */

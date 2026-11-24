@@ -346,6 +346,10 @@ rad_kvgroup Builder::decl_kv_group(const char* name, const RadKVGroupDecl* d) {
     if (!name || !*name || !d) return err(RAD_E_INVAL, "decl_kv_group: null name or declaration");
     if (d->kind < RAD_KV_FULL || d->kind > RAD_KV_RING)
         return err(RAD_E_INVAL, "kv group '%s': unknown kind %d", name, d->kind);
+    /* rad_kv_cache_dtype's refusal (arch/common/rad_arch.h) arrives here as RAD_DT_INVALID. */
+    if (d->dtype == RAD_DT_INVALID)
+        return err(RAD_E_DTYPE, "kv group '%s': no dtype (a --kv-cache-dtype the plugin refused?)",
+                   name);
 
     std::string n = scoped(name);
     for (size_t i = 1; i < prog_.kv_groups.size(); ++i)

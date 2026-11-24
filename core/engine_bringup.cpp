@@ -994,6 +994,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
+                : cfg_.kv_cache_dtype == "i4r" ? RAD_I4R
                 : cfg_.kv_cache_dtype == "fp8" ? RAD_F8E4M3 : RAD_BF16;
     bc.tp_attn_rows = cfg_.tp_attn_rows;
     bc.weight_prefetch_off = cfg_.weight_prefetch ? 0 : 1;
@@ -5284,11 +5285,15 @@ int Engine::start() {
     {
         const KVManager& kv = ranks_[0]->kv;
         int64_t bytes = 0, state = 0, tokens = 0;
+        /* What a token of context costs a card over every paged group (the attention cache at
+         * --kv-cache-dtype plus any other paged group, such as an indexer's keys). */
+        double per_tok = 0.0;
         for (const KVGroupPlan& p : kv.plans()) {
             bytes += kv.pool_bytes_carved(p.index);
             if (p.stateful()) state += kv.pool_bytes_carved(p.index);
             if (!p.paged() || (p.kind == RAD_KV_WINDOW && !p.runtime_win) || p.block_size <= 0)
                 continue;
+            per_tok += (double)p.bytes_per_block / (double)p.block_size;
             const int64_t t = p.n_blocks * p.block_size;
             if (tokens == 0 || t < tokens) tokens = t;
         }
@@ -5305,10 +5310,11 @@ int Engine::start() {
                                 : "nothing is lent: it is all the cache's"));
         if (bytes > 0)
             RAD_INFO("kv: the cache can grow to %s a card -- %lld tokens of context, %.1f sessions at "
-                     "%lld -- with every block it lends the experts taken back; %s of that is "
-                     "per-sequence state, and %s",
+                     "%lld, %.2f KiB a token at kv-cache-dtype %s -- with every block it lends the "
+                     "experts taken back; %s of that is per-sequence state, and %s",
                      humanb(bytes).c_str(), (long long)tokens,
                      mlen > 0 ? (double)tokens / (double)mlen : 0.0, (long long)mlen,
+                     per_tok / 1024.0, cfg_.kv_cache_dtype.c_str(),
                      humanb(state).c_str(),
                      lent > 0 ? fmt("up to %s is lent to the experts while no request holds it",
                                     humanb(lent).c_str()).c_str()

@@ -736,7 +736,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         RadKVGroupDecl fd{};
         fd.kind      = RAD_KV_FULL;
-        fd.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+        /* The rotated int4 cache (abi/rad_kv_i4r.h) is served here: libr4d's head_dim 256, 4-token
+         * page rows at six and twelve queries a KV head read it, and so do libref and libavx. */
+        fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+        if (fd.dtype == RAD_I4R && g.head_dim != 256) {
+            fprintf(stderr, "radiance: --kv-cache-dtype i4r: the rotated int4 cache's attention rows "
+                            "are at head_dim 256, this model's is %lld; i8 is the 8-bit cache\n",
+                    (long long)g.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
         fd.n_head_kv = g.n_head_kv;
         fd.head_dim  = g.head_dim;
         /* The MTP head's layer shares this group. */
