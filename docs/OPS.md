@@ -1289,6 +1289,14 @@ libref and libavx. `attn_paged` and `attn_paged_gate_(had_)quant` over such a gr
 (in the split-KV merge, before a folded gate). `RADIANCE_KV_I4R_ROTATE` (`kv` default, `k`, `none`)
 leaves V, or both, unrotated for an ablation; every library reads it.
 
+A rotated int6 group (`RAD_I6R`, `kv_dtype` `i6r`) is the same at 6-bit codes (-32..31): `1.5 *
+head_dim + 4` bytes, the codes' low nibbles in i4r's place (K's, then V's), then their high two bits,
+K's `head_dim / 4` bytes and V's, a dword a sixteen-element chunk (byte `j` of chunk `t` holds element
+`16t+2j` in bits 0-1, `16t+2j+1` in 2-3, `16t+8+2j` in 4-5, `16t+9+2j` in 6-7), then the two scales.
+Its candidates are `absmax * (128 - j) / 4032` and its scale is clamped at 2048 (so `31.5 * scale`
+is an f16). libr4d serves it with the same rows under `_i6r` names (`kv_store_i6r`,
+`attn_decode_h256_gqa6_bs4_i6r`, ...), one kernel source at either width.
+
 **A streamed group's cache operand is its ring.** Its pool holds `slots` blocks while the block
 table names up to `blocks` ids, so the sparse path resolves the selected ids to ring slots first
 (`kv_resolve`, under "Sparse attention (QSA)"), and every other op reads the cache as before.

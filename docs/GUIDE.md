@@ -1146,6 +1146,14 @@ indexer's keys and the delta-net state keep their widths. At four ranks a Flash-
 4.11 KiB a card against `i8`'s 7.36 (the attention cache's 6.55 KiB becomes 3.30; the indexer's
 0.81 stays), 1.79x the tokens in VRAM and in the host tier; the startup `kv:` line states the cost.
 It is a real quantisation, coarser than `i8`; measure it on your traffic before serving it.
+
+`kv-cache-dtype: i6r` is the same cache at 6 bits, between the two: the same rotation, scales and
+readers, 64 levels a code (`-32..31`), `1.5 * head_dim + 4` bytes a token and head (388 at 256,
+three quarters of `i8`'s 516). At four ranks a Flash-Next token costs 5.74 KiB a card, 1.28x `i8`'s
+tokens; on Gaussian heads its error is about a sixteenth of `i4r`'s (relative mean square error
+0.075% against 1.07%), still above `i8`'s 0.005%. A code's low four bits sit where `i4r`'s codes
+do and its top two in a plane after them (a dword a sixteen-element chunk), so the kernels read
+the same aligned words as at `i4r` plus one dword a chunk.
 `RADIANCE_KV_I4R_ROTATE=k` (keys only) or `=none` (plain int4, the same layout) is an ablation
 switch for measurements, read by every library in the process; a cache written under one setting is
 meaningless under another, so it is never changed on a running engine.
