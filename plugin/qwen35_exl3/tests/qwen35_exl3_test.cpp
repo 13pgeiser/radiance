@@ -2323,17 +2323,10 @@ void test_qwen35moe_refusals() {
                 if (w.name == std::string("blk.0.ffn_down_exps.0.weight")) w.stacked = 1;
         }, RAD_E_DTYPE, "plain down");
     }
-    /* a vision tower or a drafter on the routed build, by the container's own keys */
     {
-        static const char* vk[] = { "vision_config.depth", "shared_expert_intermediate_size" };
-        static const char* vv[] = { "3", "512" };
-        RadModelMeta m = make_qwen35moe_meta();
-        m.n_kv = 2; m.kv_key = vk; m.kv_val = vv;
-        refuse(m, make_ctx(0, 1, 128), noop, RAD_E_UNSUPPORTED, "vision");
-    }
-    {
-        /* the drafter half of the class above: the container's own draft key names a
-         * DFlash2 drafter and the routed build answers with its class (trunk only) */
+        /* a drafter on the routed build by the container's own draft key. The other half of the
+         * old vision-or-drafter class left with the refusal: a tower-carrying container rides the
+         * shared media declare now (test_qwen35moe_media below). */
         static const char* dk[] = { "draft.architectures", "shared_expert_intermediate_size" };
         static const char* dv[] = { "DFlash2DraftModel", "512" };
         RadModelMeta m = make_qwen35moe_meta();
@@ -2341,7 +2334,7 @@ void test_qwen35moe_refusals() {
         refuse(m, make_ctx(0, 1, 128), noop, RAD_E_UNSUPPORTED, "serves the trunk only");
     }
     printf("  -> OK (the expert classes: plain bf16, the codebook, the rate mismatch, the "
-           "stacked down -- and the vision and drafter refusals; the R16 rows the exl3quant rule declines "
+           "stacked down -- and the drafter refusal; the R16 rows the exl3quant rule declines "
            "cannot arrive)\n");
 }
 
@@ -2401,6 +2394,91 @@ static void reg_9b_exl3i(const RadModelMeta& m, bool mtp = true, int64_t head_ff
     AB_ROWS = 32; AB_COLS = ne;
 }
 static void unreg_9b() { V3_WEIGHTS = nullptr; N_V3 = 0; AB_ROWS = 48; AB_COLS = 5120; }
+
+
+/* The routed build's media: the same stock tower over the routed fixture. The tower refusal is gone, so a
+ * tower-carrying container declares the encoder "vision", maps every v.* weight once and spreads its rows
+ * with one scatter_rows beside the experts; each of the three ways a container stays text-only -- a config
+ * with depth 0, a recipe without the tower's rows, a deployment at mm-max-patches 0 -- declares none of it.
+ * An encoder pass through the routed step runs the tower alone, after the declare cases: it clears the
+ * fixture's own weight fakes (the routed step test's way), so nothing after it may build again. */
+void test_qwen35moe_media() {
+    printf("[TEST] Checking the vision tower on the routed build (the stock tower beside the experts)...\n");
+    MetaKV mk(make_qwen35moe_meta());
+    mk.set("vision_config.depth", "2").set("vision_config.hidden_size", "1152").set("vision_config.num_heads", "16")
+       .set("vision_config.intermediate_size", "4304").set("vision_config.patch_size", "16")
+       .set("vision_config.temporal_patch_size", "2").set("vision_config.in_channels", "3")
+       .set("vision_config.spatial_merge_size", "2").set("vision_config.out_hidden_size", "5120")
+       .set("vision_config.num_position_embeddings", "2304").set("vision_config.deepstack_visual_indexes", "")
+       .set("vision_config.hidden_act", "gelu_pytorch_tanh");
+    reg_moe_exl3i(*mk.meta());
+    auto n_op = [](const RadBuilder& bb, const char* what) {
+        int n = 0;
+        for (const auto& o : bb.ops) n += o.op == what;
+        return n;
+    };
+    auto n_v = [](const RadBuilder& bb) {
+        int n = 0;
+        for (const auto& w : bb.weights) n += w.name.rfind("v.", 0) == 0;
+        return n;
+    };
+    auto build = [&](RadBuilder& b, int64_t patches, bool tower_rows) -> int {
+        if (tower_rows) b.encs = { { "v.", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4;
+        ctx.max_enc_patches = patches;
+        return qwen35moe_exl3::declare(&b, mk.meta(), &ctx);
+    };
+    {   /* the tower registered: the encoder "vision", every name mapped once, the scatter declared */
+        RadBuilder b;
+        assert(build(b, 1024, true) == RAD_OK);
+        assert(b.encoder_name == "vision" && b.encoder.max_patches == 1024);
+        std::map<std::string, int> nmap;
+        for (const auto& mp : b.maps) ++nmap[mp.declared];
+        for (const auto& [k, n] : nmap) { if (n != 1) fprintf(stderr, "    '%s' mapped %d times\n", k.c_str(), n); assert(n == 1); }
+        assert(nmap.count("v.patch.weight") == 1);
+        assert(n_v(b) > 0 && n_op(b, "scatter_rows") == 1);
+        printf("  -> OK (the tower beside the experts: encoder 'vision' at 1024 patches, v.* mapped once, one scatter_rows)\n");
+    }
+    {   /* a recipe without the tower's rows: vision_config kept, the container packed text-only -> text only */
+        RadBuilder b;
+        assert(build(b, 1024, false) == RAD_OK);
+        assert(b.encoder_name.empty() && n_v(b) == 0 && n_op(b, "scatter_rows") == 0);
+        printf("  -> OK (no v.* rows: text only, the tower's own gate keeps it)\n");
+    }
+    {   /* vision_config.depth 0: the container names no tower at all */
+        RadBuilder b;
+        mk.set("vision_config.depth", "0");
+        assert(build(b, 1024, true) == RAD_OK);
+        assert(b.encoder_name.empty() && n_v(b) == 0 && n_op(b, "scatter_rows") == 0);
+        mk.set("vision_config.depth", "2");
+        printf("  -> OK (vision_config.depth 0: no tower, no scatter)\n");
+    }
+    {   /* mm-max-patches 0: the deployment never asked for media */
+        RadBuilder b;
+        assert(build(b, 0, true) == RAD_OK);
+        assert(b.encoder_name.empty() && n_v(b) == 0 && n_op(b, "scatter_rows") == 0);
+        printf("  -> OK (mm-max-patches 0: the tower stays out of the graph)\n");
+    }
+    {   /* the tower itself runs: an encoder pass through the routed step, the blocks' attention counted */
+        RadBuilder b;
+        assert(build(b, 1024, true) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        const auto en = enc_pass(RAD_MM_IMAGE, 256, 3 * 2 * 16 * 16);
+        RadCtx c{}; c.rank = 0;
+        qwen35moe_exl3::step(&c, &en->b);
+        assert(c.issues.size() > 0);
+        int grid = 0, dense = 0, unknown = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) { ++unknown; continue; }
+            grid += o->op == "grid_embed";
+            dense += o->op == "attn_dense";
+        }
+        assert(unknown == 0 && grid == 1 && dense == 2);   /* one position map, one attention a block */
+        printf("  -> OK (an encoder pass through the routed step runs the tower: grid_embed once, 2 block attentions)\n");
+    }
+}
 
 static int n_ops(const RadBuilder& b, const std::string& op, bool resolved_only = false) {
     int n = 0;
@@ -2632,6 +2710,7 @@ int main() {
     test_qwen35moe_tp2();
     test_qwen35moe_mtp();
     test_qwen35moe_refusals();
+    test_qwen35moe_media();
     test_qwen35_mtp_declare();
     test_qwen35_mtp_step();
     test_qwen35_mtp_refusals();

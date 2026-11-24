@@ -7,8 +7,9 @@
  * Ornith-1.5-35B-A3B and the family: arch qwen35moe, the routed feed-forward the installed
  * stock block (MoeFP8) reads at expert_exl3i, format 14 -- the two ops
  * moe_exl3_gate_up / moe_exl3_down, the routed experts whole on their rank, the shared expert
- * the stock's own dense arm over plain bf16 weights. Slice 1: one rank, a
- * text-only container without a drafter, the plain softmax router. */
+ * the stock's own dense arm over plain bf16 weights. Slice 1: one rank, the plain
+ * softmax router, the stock vision tower when the container carries one (the media path is
+ * the shared declare's), and no drafter. */
 #define QWEN35_EXL3_MOE 1
 #define QWEN35_EXL3_NS qwen35moe_exl3
 #define QWEN35_EXL3_PLUGIN_NAME "qwen35moe_exl3"

@@ -7,7 +7,8 @@
  *
  * Media and speculation are stock radiance's, unchanged: the vision tower and the scatter
  * of its rows (arch/common/rad_block_vit.h, bf16, as qwen35_bf16 declares them: only when the container
- * carries a tower and the deployment asked for media), and the DFlash2 drafter (arch/common/rad_block_dflash2.h,
+ * carries a tower and the deployment asked for media -- in both builds, so the routed build serves a
+ * tower-carrying container the same way), and the DFlash2 drafter (arch/common/rad_block_dflash2.h,
  * declared as qwen35_fp8 declares it: only when the container carries a `draft.` DFlash2 and the deployment
  * speculates; its linears block fp8 / MXFP4 and its 2-bit head as the recipe made them, the trunk's residual
  * stream tapped at the layers it names). The trunk's exl3 weights are not touched by either. The MTP head is
@@ -24,12 +25,14 @@
  * and the block runs them whole on their rank through its two ops moe_exl3_gate_up /
  * moe_exl3_down (90c435b1:plugin/exl3i, the ABI of exl3import/include/exl3i_moe_abi.h). The
  * derived header and the exl3im plugin of the first slice do not come over. The routed build
- * serves one rank, a text-only container without a drafter, the plain softmax router over the
- * model's experts, and a shared expert of plain bf16 weights, the stock block's own arm --
+ * serves one rank, the plain softmax router over the model's experts, and a shared expert of
+ * plain bf16 weights, the stock block's own arm --
  * every linear of that build is an exl3i expert or a plain bf16 weight, so its Geom reads
  * w_bf16 (the stock's bf16 rails: no fused norm-and-quantiser, no activation code pair), the
  * plugin declares the routed norm itself (ext_in: Src::norm null, the block reads h already
- * normed). Slice 1.
+ * normed). The routed build's media is this same stock path (a container's tower rides the
+ * shared declare; a recipe without the tower's rows, or a deployment at mm-max-patches 0, still
+ * serves text-only through the tower's own gate), and a drafter stays outside. Slice 1.
  */
 
 #include "qwen35_exl3.h"
@@ -480,11 +483,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (meta->n_expert <= 0) {
         fprintf(stderr, "qwen35moe_exl3: needs a routed checkpoint and this one declares no "
                         "experts (num_experts %lld); that is qwen35\n", (long long)meta->n_expert);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (VisionTower::present(meta)) {
-        fprintf(stderr, "qwen35moe_exl3: this container carries a vision tower; the routed "
-                        "build serves text only\n");
         return RAD_E_UNSUPPORTED;
     }
     if (std::strstr(rad_meta_gets(meta, "draft.architectures", ""), "DFlash2")) {
