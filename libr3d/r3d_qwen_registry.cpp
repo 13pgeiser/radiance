@@ -98,9 +98,9 @@ const RadConstraint quant_constraints[]{GE("M", 1), LE("M", 2048), DIV("n", 128)
 template<int Width>
 const RadConstraint flash_quant[]{GE("M", 1), LE("M", 64), EQ("n", Width), EQ("group", 128), IN("dtype", "bf16")};
 
-const RadConstraint flash_i8[]{GE("M", 1), LE("M", 64), EQ("N", 2560), DIV("K", 128),
+const RadConstraint flash_i8[]{GE("M", 1), LE("M", 2048), EQ("N", 2560), DIV("K", 128),
     GE("K", 256), LE("K", 3072), EQ("group", 128), IN("dtype", "i8a8h")};
-const RadConstraint flash_i8_input[]{GE("M", 1), LE("M", 64), EQ("K", 2560), DIV("N", 128),
+const RadConstraint flash_i8_input[]{GE("M", 1), LE("M", 2048), EQ("K", 2560), DIV("N", 128),
     GE("N", 256), LE("N", 10240), EQ("group", 128), IN("dtype", "i8a8h")};
 
 int ar_shape(const RadParam* params, int count, int operand, RadOpdDesc* output) {

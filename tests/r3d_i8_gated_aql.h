@@ -32,6 +32,8 @@ TEST(r3d_flash_grouped_dispatch) {
     check("had_quant_act_i8g", geometry, "had_quant_act_i8g_bf16");
     geometry.set_s("dtype", "i8a8h"); geometry.set_i("N", 2560); geometry.set_i("K", 3072);
     check("gemm_nt_q", geometry, "qwen_flash_i8_output");
+    geometry.set_i("M", 2048);
+    check("gemm_nt_q", geometry, "qwen_flash_i8_output");
     geometry.set_i("N", 768); geometry.set_i("K", 2560);
     check("gemm_nt_q", geometry, "qwen_flash_i8_input");
     geometry.set_s("dtype", "i8a8");
