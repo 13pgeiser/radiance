@@ -17,7 +17,8 @@ Which file a line reads and by which name:
   rad_block_moe_fp8.h:780, :922, :1593-1619, :1656, rad_block_gdn_exl3.h:119-132), and the head's root
   singles on their own mtp.* names.
 
-Expected to be taken by nothing: the vision tower's tensors (out by name), the checkpoint's bf16 originals
+Expected to be taken by nothing under the text-only recipe: the vision tower's tensors (the k4v variant's
+v.* rows take them; the names the stock block reads, rad_block_vit.h:194-226), the checkpoint's bf16 originals
 of every weight the level serves, and the level's own tensors the recipe takes from the checkpoint instead
 (its shared expert, router, embeddings, and the MTP head's bf16 / f16 singles).
 """
@@ -85,6 +86,34 @@ CKPT_MAP_MTP = {
     "mtp.norm.weight":           ["mtp.norm.weight"],
     "mtp.pre_fc_norm_hidden.weight":    ["mtp.pre_fc_norm_hidden.weight"],
     "mtp.pre_fc_norm_embedding.weight": ["mtp.pre_fc_norm_embedding.weight"],
+}
+
+# the vision tower's own names (the k4v recipe's v.* rows, #30): container name -> the checkpoint names the
+# stock block's maps read (arch/common/rad_block_vit.h:194-226; the per-block stems, then the roots).
+CKPT_MAP_V = {
+    "v.patch.weight":          ["model.visual.patch_embed.proj.weight"],
+    "v.patch.bias":            ["model.visual.patch_embed.proj.bias"],
+    "v.pos.weight":            ["model.visual.pos_embed.weight"],
+    "v.merger.norm.weight":    ["model.visual.merger.norm.weight"],
+    "v.merger.norm.bias":      ["model.visual.merger.norm.bias"],
+    "v.merger.fc1.weight":     ["model.visual.merger.linear_fc1.weight"],
+    "v.merger.fc1.bias":       ["model.visual.merger.linear_fc1.bias"],
+    "v.merger.fc2.weight":     ["model.visual.merger.linear_fc2.weight"],
+    "v.merger.fc2.bias":       ["model.visual.merger.linear_fc2.bias"],
+}
+CKPT_MAP_V_BLK = {
+    "norm1.weight":    ["model.visual.blocks.*.norm1.weight"],
+    "norm1.bias":      ["model.visual.blocks.*.norm1.bias"],
+    "qkv.weight":      ["model.visual.blocks.*.attn.qkv.weight"],
+    "qkv.bias":        ["model.visual.blocks.*.attn.qkv.bias"],
+    "proj.weight":     ["model.visual.blocks.*.attn.proj.weight"],
+    "proj.bias":       ["model.visual.blocks.*.attn.proj.bias"],
+    "norm2.weight":    ["model.visual.blocks.*.norm2.weight"],
+    "norm2.bias":      ["model.visual.blocks.*.norm2.bias"],
+    "fc1.weight":      ["model.visual.blocks.*.mlp.linear_fc1.weight"],
+    "fc1.bias":        ["model.visual.blocks.*.mlp.linear_fc1.bias"],
+    "fc2.weight":      ["model.visual.blocks.*.mlp.linear_fc2.weight"],
+    "fc2.bias":        ["model.visual.blocks.*.mlp.linear_fc2.bias"],
 }
 
 ROLES = (".trellis", ".suh", ".svh")
@@ -171,6 +200,11 @@ def ckpt_globs(pattern):
     m = re.fullmatch(r"blk\.\*\.([a-z_0-9.]+)", pattern)
     if m and m.group(1) in CKPT_MAP:
         return both(m.group(1))
+    m = re.fullmatch(r"v\.blk\.\*\.([a-z_0-9.]+)", pattern)
+    if m and m.group(1) in CKPT_MAP_V_BLK:
+        return list(CKPT_MAP_V_BLK[m.group(1)])
+    if pattern in CKPT_MAP_V:
+        return list(CKPT_MAP_V[pattern])
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
