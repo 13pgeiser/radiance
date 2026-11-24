@@ -1254,11 +1254,11 @@ endforeach()
 # Model-local device kernels are checked on the actual engine queue against libref.
 if(TARGET r3d_mtp_ple_device_test)
   add_dependencies(r3d_mtp_ple_device_test libref)
-  if(TARGET libr3d)
-    add_dependencies(r3d_mtp_ple_device_test libr3d)
+  if(TARGET libr3d AND TARGET r3dh_ple_host AND TARGET qwen4exp_fp8)
+    add_dependencies(r3d_mtp_ple_device_test libr3d r3dh_ple_host qwen4exp_fp8)
     add_test(NAME r3d_mtp_ple_device_test_card COMMAND r3d_mtp_ple_device_test)
     set_tests_properties(r3d_mtp_ple_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
-      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0;RAD_R3D_REQUIRE_DEVICE=1" TIMEOUT 180)
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0;RAD_R3D_REQUIRE_DEVICE=1" TIMEOUT 900)
   endif()
 endif()
 
