@@ -4006,8 +4006,9 @@ TEST(op_attn_paged_i4r_rotates_the_query_and_unrotates_the_output) {
             }
         /* The same values, rotated or not: float rounding only. */
         CHECK(std::sqrt(e_read / nrm) < 2e-5);
-        /* Within the quantisation's reach of the exact attention. */
-        CHECK(std::sqrt(e_exact / nrm) < 0.2);
+        /* Within the quantisation's reach of the exact attention, when both halves are rotated
+         * (the default; RADIANCE_KV_I4R_ROTATE's ablations are meant to be worse on outliers). */
+        if (rad_kv_i4r_rot_mask() == 3) CHECK(std::sqrt(e_exact / nrm) < 0.2);
         if (std::getenv("RAD_I4R_STATS"))
             std::printf("  attn_paged i4r, %s: rel err vs read-back %.2e, vs exact K/V %.3e\n",
                         outl ? "outlier K/V" : "random K/V", std::sqrt(e_read / nrm),
