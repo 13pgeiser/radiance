@@ -1045,12 +1045,87 @@ int ref_mla_project_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const char* mode = gs(p, n_p, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
-    if (M < 1 || h < 1 || d < 1 || l < 1 || (!absorb && !expand)) return RAD_E_UNSUPPORTED;
+    const int64_t ws = gi(p, n_p, "w_stride", 2 * d);
+    const int64_t wo = gi(p, n_p, "w_offset", expand ? d : 0);
+    if (M < 1 || h < 1 || d < 1 || l < 1 || ws < d || wo < 0 || wo + d > ws ||
+        (!absorb && !expand))
+        return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(RAD_BF16, { M, h, absorb ? d : l });
-    o.t(RAD_BF16, { h * 2 * d, l });
+    o.t(RAD_BF16, { h * ws, l });
     o.t(RAD_BF16, { M, h, absorb ? l : d });
     return o.finish("mla_project", operand, out);
+}
+int ref_dsa_index_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), bs = gi(p, n_p, "block_size", 0);
+    if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    Opd o;
+    o.t(RAD_F8E4M3, { M, n });
+    o.t(RAD_F32, { M });
+    o.t_idx({ M }, pages * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);
+    o.t(RAD_U8, { pages, 1, bs, n + 4 });
+    return o.finish("dsa_index_store", operand, out);
+}
+int ref_dsa_token_score_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), H = gi(p, n_p, "heads", 0);
+    const int64_t win = gi(p, n_p, "window", 0), bs = gi(p, n_p, "block_size", 0),
+                  S = gi(p, n_p, "seqs", 0);
+    if (M < 1 || n < 4 || (n % 4) != 0 || H < 1 || H > 64 || win < 0 || bs < 1 || S < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, win + bs + 16);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    Opd o;
+    o.t(RAD_F8E4M3, { M, H, n });
+    o.t_fill(RAD_F32, { M, H }, RAD_FILL_SIGMOID, 0);
+    o.t(RAD_F32, { M, H });
+    o.t(RAD_U8, { pages, 1, bs, n + 4 });
+    o.t_idx({ S, blocks }, pages, -1, 0);
+    o.t_idx({ M }, cols, -1, 0);
+    o.t_idx({ S + 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
+    o.t(RAD_F32, { M, cols });
+    o.skip();
+    return o.finish("dsa_token_score", operand, out);
+}
+int ref_dsa_token_select_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), topk = gi(p, n_p, "topk", 0);
+    const int64_t win = gi(p, n_p, "window", 0), bs = gi(p, n_p, "block_size", 0),
+                  S = gi(p, n_p, "seqs", 0);
+    if (M < 1 || topk < 1 || win < 0 || bs < 1 || S < 1) return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, topk + win + bs);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    Opd o;
+    o.t(RAD_F32, { M, cols });
+    o.t_idx({ S, blocks }, pages, -1, 0);
+    o.t_idx({ M }, cols, -1, 0);
+    o.t_idx({ S + 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
+    o.t(RAD_I32, { M, topk + win });
+    o.t(RAD_I32, { M });
+    return o.finish("dsa_token_select", operand, out);
+}
+int ref_mla_attn_sparse_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t DT = act_dt(p, n_p);
+    const char* kv_s  = gs(p, n_p, "kv_dtype");
+    const uint32_t KV = (kv_s && *kv_s) ? dt_parse(kv_s) : DT;
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0),
+                  L = gi(p, n_p, "latent_dim", 0), R = gi(p, n_p, "rope_dim", 0),
+                  bs = gi(p, n_p, "block_size", 0);
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t max_sel = std::max<int64_t>(16, bs * 2);
+    const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
+    Opd o;
+    o.t(DT, { M, h, L });
+    if (R > 0) o.t(DT, { M, h, R });
+    else o.skip();
+    o.t(KV, { pages, 1, bs, L + R });
+    o.t_idx({ M, max_sel }, pages * bs, -1, 0);
+    o.t_idx({ M }, 0, max_sel, 0);
+    o.t(RAD_F32, { h });
+    o.t(DT, { M, h, L });
+    return o.finish("mla_attn_sparse", operand, out);
 }
 int ref_dsa_query_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);

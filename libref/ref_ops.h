@@ -729,11 +729,19 @@ int ref_multimax(const RadArgs*, RadStream);
 int ref_vha_postmix(const RadArgs*, RadStream);
 int ref_hca_compress(const RadArgs*, RadStream);
 int ref_hca_attn(const RadArgs*, RadStream);
+int ref_dsa_index_store(const RadArgs*, RadStream);
+int ref_dsa_token_score(const RadArgs*, RadStream);
+int ref_dsa_token_select(const RadArgs*, RadStream);
+int ref_mla_attn_sparse(const RadArgs*, RadStream);
 REF_SHAPE_FN(ref_mhc_head);
 REF_SHAPE_FN(ref_multimax);
 REF_SHAPE_FN(ref_vha_postmix);
 REF_SHAPE_FN(ref_hca_compress);
 REF_SHAPE_FN(ref_hca_attn);
+REF_SHAPE_FN(ref_dsa_index_store);
+REF_SHAPE_FN(ref_dsa_token_score);
+REF_SHAPE_FN(ref_dsa_token_select);
+REF_SHAPE_FN(ref_mla_attn_sparse);
 
 }  /* extern "C" */
 #endif /* RAD_REF_OPS_H */

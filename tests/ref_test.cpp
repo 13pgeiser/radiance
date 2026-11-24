@@ -2431,6 +2431,8 @@ TEST(op_vocabulary) {
         "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
         "vha_postmix", "hca_compress", "hca_attn",
+        /* ERNIE-5.5 DSA & Sparse MLA ops. */
+        "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -2698,6 +2700,229 @@ TEST(hca_attn_combines_compressed_and_window_with_sink) {
     raw_bt.n({-1, -1, -1, -1, -1, -1, -1, -1});
     REQUIRE_EQ(run("hca_attn", ahi), RAD_OK);
     for (int64_t i = 0; i < M * H * D; ++i) CHECK_EQ(out_hi.at(i), 0.0f);
+}
+
+TEST(mla_project_asymmetric_w_stride_and_offset) {
+    const int64_t M = 2, H = 3, L = 6, dk = 3, dv = 4, ws = dk + dv;
+    T w(RAD_BF16, {H * ws, L});
+    for (int64_t h = 0; h < H; ++h)
+        for (int64_t r = 0; r < ws; ++r)
+            for (int64_t k = 0; k < L; ++k)
+                st_dt(RAD_BF16, w.t.data, (h * ws + r) * L + k, 0.05f * (float)((h + 1) * (r + 1) - (k + 2)));
+
+    T xk(RAD_BF16, {M, H, dk}), ok(RAD_BF16, {M, H, L});
+    for (int64_t i = 0; i < M * H * dk; ++i) st_dt(RAD_BF16, xk.t.data, i, 0.1f * (float)((i % 7) - 3));
+    A ak;
+    ak.t(xk).t(w).t(ok).i("M", M).i("heads", H).i("head_dim", dk).i("latent_dim", L)
+      .i("w_stride", ws).i("w_offset", 0).s("mode", "absorb").s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_project", ak), RAD_OK);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < H; ++h)
+            for (int64_t k = 0; k < L; ++k) {
+                float acc = 0.0f;
+                for (int64_t d = 0; d < dk; ++d)
+                    acc += xk.at((r * H + h) * dk + d) * w.at((h * ws + d) * L + k);
+                CHECK_EQ(ok.at((r * H + h) * L + k), round_dt(RAD_BF16, acc));
+            }
+
+    T xv(RAD_BF16, {M, H, L}), ov(RAD_BF16, {M, H, dv});
+    for (int64_t i = 0; i < M * H * L; ++i) st_dt(RAD_BF16, xv.t.data, i, 0.1f * (float)((i % 5) - 2));
+    A av;
+    av.t(xv).t(w).t(ov).i("M", M).i("heads", H).i("head_dim", dv).i("latent_dim", L)
+      .i("w_stride", ws).i("w_offset", dk).s("mode", "expand").s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_project", av), RAD_OK);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < H; ++h)
+            for (int64_t d = 0; d < dv; ++d) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < L; ++k)
+                    acc += xv.at((r * H + h) * L + k) * w.at((h * ws + dk + d) * L + k);
+                CHECK_EQ(ov.at((r * H + h) * dv + d), round_dt(RAD_BF16, acc));
+            }
+
+    A bad;
+    bad.t(xv).t(w).t(ov).i("M", M).i("heads", H).i("head_dim", dv).i("latent_dim", L)
+       .i("w_stride", ws).i("w_offset", dk + 1).s("mode", "expand").s("dtype", "bf16");
+    CHECK_EQ(run("mla_project", bad), RAD_E_SHAPE);
+}
+
+TEST(dsa_index_store_and_token_score_end_to_end) {
+    const int64_t n = 8, H = 4, bs = 4, win = 2, seqs = 2, pages = 3;
+    const int64_t M_tok = 6; /* 5 keys for seq 0 (slots in pages 2,0) + 1 key + 1 invalid slot */
+    T k(RAD_F8E4M3, {M_tok + 1, n}), ks(RAD_F32, {M_tok + 1, 1}), sm(RAD_I32, {M_tok + 1});
+    T cache(RAD_U8, {pages, 1, bs, n + 8});
+    std::memset(cache.mem.data(), 0, cache.mem.size());
+    for (int64_t i = 0; i < (M_tok + 1) * n; ++i)
+        st_dt(RAD_F8E4M3, k.t.data, i, 0.25f * (float)((i % 9) - 4));
+    for (int64_t m = 0; m <= M_tok; ++m) st_dt(RAD_F32, ks.t.data, m, 0.5f + 0.125f * (float)m);
+    /* Page 2 slots 0..3 -> t=0..3 of seq 0; page 0 slot 0 -> t=4 of seq 0; page 1 slot 0 -> t=0 of seq 1. */
+    sm.n({8, 9, 10, 11, 0, 4, -1});
+    A ast;
+    ast.t(k).t(ks).t(sm).t(cache).i("M", M_tok + 1).i("n", n).i("block_size", bs);
+    REQUIRE_EQ(run("dsa_index_store", ast), RAD_OK);
+
+    /* Verify F32 scale was written into cache[page, 0, off, n..n+4). */
+    for (int64_t m = 0; m < M_tok; ++m) {
+        const int64_t sl = sm.iat(m), pg = sl / bs, off = sl % bs;
+        const size_t boff = (size_t)((pg * bs + off) * (n + 8));
+        float sc = 0.0f;
+        std::memcpy(&sc, cache.mem.data() + boff + n, 4);
+        CHECK_EQ(sc, ks.at(m));
+    }
+
+    const int64_t M = 3, cols = 8;
+    T q(RAD_F8E4M3, {M, H, n}), qs(RAD_F32, {M, H}), gate(RAD_F32, {M, H});
+    T bt(RAD_I32, {seqs, 2}), pos(RAD_I32, {M}), cu(RAD_I32, {seqs + 1}), out(RAD_F32, {M, cols});
+    for (int64_t i = 0; i < M * H * n; ++i) st_dt(RAD_F8E4M3, q.t.data, i, 0.25f * (float)((i % 7) - 2));
+    for (int64_t i = 0; i < M * H; ++i) {
+        st_dt(RAD_F32, qs.t.data, i, 0.5f + 0.1f * (float)(i % 3));
+        st_dt(RAD_F32, gate.t.data, i, (i % 2 == 0 ? 1.0f : -0.5f) * (1.0f + 0.2f * (float)(i / H)));
+    }
+    bt.n({2, 0, 1, -1});
+    pos.n({5, 3, 1});
+    cu.n({0, 2, 3});
+    A asc;
+    asc.t(q).t(qs).t(gate).t(cache).t(bt).t(pos).t(cu).t(out)
+       .i("M", M).i("n", n).i("heads", H).i("window", win).i("block_size", bs)
+       .i("seqs", seqs).s("dtype", "fp8_e4m3");
+    REQUIRE_EQ(run("dsa_token_score", asc), RAD_OK);
+
+    const float norm = 1.0f / std::sqrt((float)(H * n));
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t seq = (r < 2) ? 0 : 1;
+        const int64_t rem_end = std::max<int64_t>(0, pos.iat(r) - win + 1);
+        for (int64_t t = 0; t < cols; ++t) {
+            if (t >= rem_end) { CHECK(out.at(r * cols + t) == -INFINITY); continue; }
+            const int64_t pg = bt.iat(seq * 2 + t / bs);
+            if (pg < 0) { CHECK(out.at(r * cols + t) == -INFINITY); continue; }
+            const uint8_t* kp = cache.mem.data() + (pg * bs + t % bs) * (n + 8);
+            float ksc = 0.0f;
+            std::memcpy(&ksc, kp + n, 4);
+            float sum = 0.0f;
+            for (int64_t h = 0; h < H; ++h) {
+                float dot = 0.0f;
+                for (int64_t d = 0; d < n; ++d)
+                    dot += q.at((r * H + h) * n + d) * rad_fp8e4m3_to_f32(kp[d]);
+                sum += std::max(dot, 0.0f) * qs.at(r * H + h) * gate.at(r * H + h);
+            }
+            CHECK_NEAR(out.at(r * cols + t), sum * ksc * norm, 1e-6f);
+        }
+    }
+
+    /* row_part=1 slice with cu_part + flattened 2D q[M*H, n], qs[M*H, 1]. */
+    T q2(RAD_F8E4M3, {M * H, n}), qs2(RAD_F32, {M * H, 1});
+    std::memcpy(q2.mem.data(), q.mem.data(), q.mem.size());
+    std::memcpy(qs2.mem.data(), qs.mem.data(), qs.mem.size());
+    T out_p(RAD_F32, {1, cols}), cu_p(RAD_I32, {seqs + 1});
+    A ap;
+    ap.t(q2).t(qs2).t(gate).t(cache).t(bt).t(pos).t(cu).t(out_p).t(cu_p)
+      .i("M", 1).i("n", n).i("heads", H).i("window", win).i("block_size", bs)
+      .i("seqs", seqs).i("row_part", 1).s("dtype", "fp8_e4m3");
+    REQUIRE_EQ(run("dsa_token_score", ap), RAD_OK);
+    CHECK_EQ(cu_p.iat(0), -1); CHECK_EQ(cu_p.iat(1), 1); CHECK_EQ(cu_p.iat(2), 2);
+    for (int64_t t = 0; t < cols; ++t) CHECK_EQ(out_p.at(t), out.at(1 * cols + t));
+}
+
+TEST(dsa_token_select_ranks_ties_low_and_appends_window) {
+    const int64_t M = 3, topk = 3, win = 2, bs = 4, seqs = 2, cols = 8;
+    T sc(RAD_F32, {M, cols}), bt(RAD_I32, {seqs, 2}), pos(RAD_I32, {M}), cu(RAD_I32, {seqs + 1});
+    T slots(RAD_I32, {M, topk + win}), len(RAD_I32, {M});
+    bt.n({2, 0, 1, -1});
+    cu.n({0, 2, 3});
+    /* Row 0: pos=6 -> win=[5, 7), rem=[0, 5): ties at 0.5f and -0.0f vs +0.0f. */
+    /* Row 1: pos=3 -> win=[2, 4), rem=[0, 2) (fewer than topk, plus unmapped skip). */
+    /* Row 2: pos=3 on seq 1 -> block 0=page 1, valid window only for short ctx without scores. */
+    pos.n({6, 3, 3});
+    sc.f({
+        0.5f, -0.0f, 1.5f, 0.5f, 0.5f, -9.0f, -9.0f, -9.0f,
+        -INFINITY, 2.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+    });
+    A a;
+    a.t(sc).t(bt).t(pos).t(cu).t(slots).t(len)
+     .i("M", M).i("topk", topk).i("window", win).i("block_size", bs).i("seqs", seqs);
+    REQUIRE_EQ(run("dsa_token_select", a), RAD_OK);
+
+    /* Row 0: strictly above thr(0.5)=t2(10), then ties in index order t0(8), t3(11); window t5(1), t6(2). */
+    CHECK_EQ(len.iat(0), 5);
+    CHECK_EQ(slots.iat(0), 10); CHECK_EQ(slots.iat(1), 8); CHECK_EQ(slots.iat(2), 11);
+    CHECK_EQ(slots.iat(3), 1);  CHECK_EQ(slots.iat(4), 2);
+    /* Row 1: t0 has -inf (dropped), only t1(9) remote live + window t2(10), t3(11), padded -1. */
+    CHECK_EQ(len.iat(1), 3);
+    CHECK_EQ(slots.iat(5), 9); CHECK_EQ(slots.iat(6), 10); CHECK_EQ(slots.iat(7), 11);
+    CHECK_EQ(slots.iat(8), -1); CHECK_EQ(slots.iat(9), -1);
+
+    /* Short-context omit scores (null operand 0) selects up to topk remote + window. */
+    T slots2(RAD_I32, {M, topk + win}), len2(RAD_I32, {M});
+    A a2;
+    a2.tnull().t(bt).t(pos).t(cu).t(slots2).t(len2)
+      .i("M", M).i("topk", topk).i("window", win).i("block_size", bs).i("seqs", seqs);
+    REQUIRE_EQ(run("dsa_token_select", a2), RAD_OK);
+    CHECK_EQ(len2.iat(2), 4); /* rem=[0,2) -> slots 4,5; win=[2,4) -> slots 6,7 */
+    CHECK_EQ(slots2.iat(2 * 5 + 0), 4); CHECK_EQ(slots2.iat(2 * 5 + 1), 5);
+    CHECK_EQ(slots2.iat(2 * 5 + 2), 6); CHECK_EQ(slots2.iat(2 * 5 + 3), 7);
+    CHECK_EQ(slots2.iat(2 * 5 + 4), -1);
+}
+
+TEST(mla_attn_sparse_combines_latent_rope_and_sink) {
+    const int64_t M = 2, H = 2, L = 6, R = 4, bs = 4, pages = 2, max_sel = 4;
+    const float scale = 0.25f;
+    T q(RAD_BF16, {M, H, L}), qr(RAD_BF16, {M, H, R}), kv(RAD_BF16, {pages, 1, bs, L + R});
+    T slots(RAD_I32, {M, max_sel}), len(RAD_I32, {M}), sinks(RAD_F32, {H}), out(RAD_BF16, {M, H, L});
+    for (int64_t i = 0; i < M * H * L; ++i) st_dt(RAD_BF16, q.t.data, i, 0.1f * (float)((i % 7) - 3));
+    for (int64_t i = 0; i < M * H * R; ++i) st_dt(RAD_BF16, qr.t.data, i, 0.15f * (float)((i % 5) - 2));
+    for (int64_t i = 0; i < pages * bs * (L + R); ++i) st_dt(RAD_BF16, kv.t.data, i, 0.08f * (float)((i % 11) - 5));
+    slots.n({5, -1, 1, 7,  2, 0, 99, 3});
+    len.n({4, 0}); /* row 1 has length 0 -> exact zero output without NaN */
+    sinks.f({0.5f, 1.2f});
+
+    A a;
+    a.t(q).t(qr).t(kv).t(slots).t(len).t(sinks).t(out)
+     .i("M", M).i("heads", H).i("latent_dim", L).i("rope_dim", R)
+     .i("block_size", bs).d("scale", scale).s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_attn_sparse", a), RAD_OK);
+
+    for (int64_t h = 0; h < H; ++h) {
+        std::vector<float> scs;
+        std::vector<int64_t> bases;
+        float mx = sinks.at(h);
+        for (int64_t k = 0; k < 4; ++k) {
+            const int64_t sl = slots.iat(k);
+            if (sl < 0 || sl >= pages * bs) continue;
+            const int64_t kb = sl * (L + R);
+            float dot = 0.0f;
+            for (int64_t d = 0; d < L; ++d) dot += q.at(h * L + d) * kv.at(kb + d);
+            for (int64_t d = 0; d < R; ++d) dot += qr.at(h * R + d) * kv.at(kb + L + d);
+            const float sc = dot * scale;
+            mx = std::max(mx, sc);
+            scs.push_back(sc);
+            bases.push_back(kb);
+        }
+        float den = ref_exp(sinks.at(h) - mx);
+        std::vector<float> acc((size_t)L, 0.0f);
+        for (size_t i = 0; i < scs.size(); ++i) {
+            const float w = ref_exp(scs[i] - mx);
+            den += w;
+            for (int64_t d = 0; d < L; ++d) acc[(size_t)d] += w * kv.at(bases[i] + d);
+        }
+        for (int64_t d = 0; d < L; ++d)
+            CHECK_NEAR(out.at(h * L + d), round_dt(RAD_BF16, acc[(size_t)d] / den), 1e-2f);
+        CHECK_EQ(out.at((1 * H + h) * L + 0), 0.0f);
+    }
+
+    /* Omit both optional operands (q_rope for R=0 and sinks). */
+    len.n({2, 2});
+    T sinks_b(RAD_BF16, {H});
+    sinks_b.f({0.5f, 1.2f});
+    A a0;
+    a0.t(q).tnull().t(kv).t(slots).t(len).tnull().t(out)
+      .i("M", M).i("heads", H).i("latent_dim", L).i("rope_dim", 0)
+      .i("block_size", bs).d("scale", scale).s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_attn_sparse", a0), RAD_OK);
+    a0.t(q).t(qr).t(kv).t(slots).t(len).t(sinks_b).t(out)
+      .i("M", M).i("heads", H).i("latent_dim", L).i("rope_dim", R)
+      .i("block_size", bs).d("scale", scale).s("dtype", "bf16");
+    REQUIRE_EQ(run("mla_attn_sparse", a0), RAD_OK);
 }
 
 /* ================================================================== the numerics
@@ -12704,6 +12929,13 @@ std::vector<Geo> geometries() {
         G("hca_attn", "M", 3, a.i("M", R).i("heads", 4).i("latent_dim", 512).i("ratio", 4)
                                .i("window", 8).i("block_size", 4).d("scale", 0.0625)
                                .s("dtype", "bf16")),
+        G("dsa_index_store", "M", 4, a.i("M", R).i("n", 8).i("block_size", 4)),
+        G("dsa_token_score", "M", 4, a.i("M", R).i("n", 8).i("heads", 4).i("window", 2)
+                                      .i("block_size", 4).i("seqs", 2).s("dtype", "fp8_e4m3")),
+        G("dsa_token_select", "M", 4, a.i("M", R).i("topk", 3).i("window", 2)
+                                       .i("block_size", 4).i("seqs", 2)),
+        G("mla_attn_sparse", "M", 3, a.i("M", R).i("heads", 4).i("latent_dim", 16).i("rope_dim", 8)
+                                      .i("block_size", 4).d("scale", 0.25).s("dtype", "bf16")),
         G("pool_rows", "M", 6, a.i("M", R).i("n", 8).i("k", 2).s("dtype", "f32")),
         G("pool_cols", "M", 6, a.i("M", R).i("n", 8).i("k", 2).s("dtype", "f32")),
         G("point_fourier", "M", 3, a.i("M", R).i("n", 3).i("freqs", 2).s("dtype", "f32")),

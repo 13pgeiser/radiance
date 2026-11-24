@@ -719,10 +719,88 @@ extern "C" int r4d_shape_mla_project(const RadParam* p, int n_p, int operand, Ra
     const char* mode = r4d_pgets(p, n_p, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
+    const int64_t ws = pi(p, n_p, "w_stride", 2 * d);
+    const int64_t wo = pi(p, n_p, "w_offset", expand ? d : 0);
     if (!absorb && !expand) return RAD_E_UNSUPPORTED;
+    if (M < 1 || h < 1 || d < 1 || l < 1 || ws < d || wo < 0 || wo + d > ws)
+        return RAD_E_UNSUPPORTED;
     const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h, absorb ? d : l),
-                                opd((uint32_t)RAD_BF16, h * 2 * d, l),
+                                opd((uint32_t)RAD_BF16, h * ws, l),
                                 opd((uint32_t)RAD_BF16, M, h, absorb ? l : d) };
+    R4D_PICK(list);
+}
+extern "C" int r4d_shape_dsa_index_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), bs = pi(p, n_p, "block_size");
+    if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F8E4M3, M, n),
+        opd((uint32_t)RAD_F32, M),
+        opd_idx(M, 0, pages * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+    };
+    R4D_PICK(list);
+}
+extern "C" int r4d_shape_dsa_token_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), H = pi(p, n_p, "heads");
+    const int64_t win = pi(p, n_p, "window"), bs = pi(p, n_p, "block_size"),
+                  S = pi(p, n_p, "seqs");
+    if (M < 1 || n < 4 || (n % 4) != 0 || H < 1 || H > 64 || win < 0 || bs < 1 || S < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, win + bs + 16);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F8E4M3, M, H, n),
+        in_unit(opd((uint32_t)RAD_F32, M, H)),
+        opd((uint32_t)RAD_F32, M, H),
+        opd((uint32_t)RAD_U8, pages, 1, bs, n + 4),
+        opd_idx(S, blocks, pages),
+        opd_idx(M, 0, cols),
+        opd_idx(S + 1, 0, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_F32, M, cols),
+        opd_none(),
+    };
+    R4D_PICK(list);
+}
+extern "C" int r4d_shape_dsa_token_select(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), topk = pi(p, n_p, "topk");
+    const int64_t win = pi(p, n_p, "window"), bs = pi(p, n_p, "block_size"),
+                  S = pi(p, n_p, "seqs");
+    if (M < 1 || topk < 1 || win < 0 || bs < 1 || S < 1) return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, topk + win + bs);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs,
+                  pages = std::max<int64_t>(1, S * blocks);
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_F32, M, cols),
+        opd_idx(S, blocks, pages),
+        opd_idx(M, 0, cols),
+        opd_idx(S + 1, 0, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_I32, M, topk + win),
+        opd((uint32_t)RAD_I32, M),
+    };
+    R4D_PICK(list);
+}
+extern "C" int r4d_shape_mla_attn_sparse(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t DT = dt_act(p, n_p, "dtype");
+    const char* kv_s  = r4d_pgets(p, n_p, "kv_dtype");
+    const uint32_t KV = (kv_s && *kv_s) ? dt_of(kv_s) : DT;
+    const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), L = pi(p, n_p, "latent_dim"),
+                  R = pi(p, n_p, "rope_dim"), bs = pi(p, n_p, "block_size");
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t max_sel = std::max<int64_t>(16, bs * 2);
+    const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
+    const RadOpdDesc list[] = {
+        opd(DT, M, h, L),
+        R > 0 ? opd(DT, M, h, R) : opd_none(),
+        opd(KV, pages, 1, bs, L + R),
+        opd_idx(M, max_sel, pages * bs),
+        opd_idx(M, 0, 0, max_sel),
+        opd((uint32_t)RAD_F32, h),
+        opd(DT, M, h, L),
+    };
     R4D_PICK(list);
 }
 /* One sequence whose context is its query, as libref describes the op; a harness passes `ctx`. */

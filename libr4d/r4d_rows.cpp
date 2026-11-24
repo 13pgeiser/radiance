@@ -2063,7 +2063,36 @@ static const RadParamSpec pMlaAttn[] = { P_INT("M"),      P_INT("latent_dim"), P
                                          P_INT("blocks"), P_INT("block_size"), P_F64("scale"),
                                          P_STR("dtype"),  P_STRO("kv_dtype") };
 static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
-                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype") };
+                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
+                                            P_INTO("w_stride"),  P_INTO("w_offset") };
+static const RadParamSpec pDsaIndexStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size") };
+static const RadOperandSpec oDsaIndexStore[] = {
+    { "k", RAD_OPD_IN, 0 }, { "k_scale", RAD_OPD_IN, 0 }, { "slot_mapping", RAD_OPD_IN, 0 },
+    { "cache", RAD_OPD_INOUT, 0 }
+};
+static const RadParamSpec pDsaTokenScore[] = { P_INT("M"),      P_INT("n"),         P_INT("heads"),
+                                               P_INT("window"), P_INT("block_size"), P_INT("seqs"),
+                                               P_STR("dtype"),  P_INTO("row_part") };
+static const RadOperandSpec oDsaTokenScore[] = {
+    { "q", RAD_OPD_IN, 0 },     { "q_scale", RAD_OPD_IN, 0 },  { "gate", RAD_OPD_IN, 0 },
+    { "cache", RAD_OPD_IN, 0 }, { "bt", RAD_OPD_IN, 0 },       { "positions", RAD_OPD_IN, 0 },
+    { "cu", RAD_OPD_IN, 0 },    { "score", RAD_OPD_OUT, 0 },   { "cu_part", RAD_OPD_OUT, 1 }
+};
+static const RadParamSpec pDsaTokenSelect[] = { P_INT("M"), P_INT("topk"), P_INT("window"),
+                                                P_INT("block_size"), P_INT("seqs") };
+static const RadOperandSpec oDsaTokenSelect[] = {
+    { "scores", RAD_OPD_IN, 1 },     { "kv_bt", RAD_OPD_IN, 0 },  { "positions", RAD_OPD_IN, 0 },
+    { "cu_seqlens", RAD_OPD_IN, 0 }, { "slots", RAD_OPD_OUT, 0 }, { "length", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pMlaAttnSparse[] = { P_INT("M"),          P_INT("heads"),
+                                               P_INT("latent_dim"), P_INT("rope_dim"),
+                                               P_INT("block_size"), P_F64("scale"),
+                                               P_STR("dtype"),      P_STRO("kv_dtype") };
+static const RadOperandSpec oMlaAttnSparse[] = {
+    { "q", RAD_OPD_IN, 0 },      { "q_rope", RAD_OPD_IN, 1 }, { "kv", RAD_OPD_IN, 0 },
+    { "slots", RAD_OPD_IN, 0 },  { "length", RAD_OPD_IN, 0 }, { "sinks", RAD_OPD_WEIGHT, 1 },
+    { "out", RAD_OPD_OUT, 0 }
+};
 static const RadParamSpec pMlaAttnPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
                                               P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"),
                                               P_STR("dtype") };
@@ -3632,6 +3661,14 @@ static const RadOpSchema kSchemas[] = {
            "per-head softmax denominator sink."),
     SCHEMA("mla_project", pMlaProject, oGemmNt,
            "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix."),
+    SCHEMA("dsa_index_store", pDsaIndexStore, oDsaIndexStore,
+           "Scatter per-token FP8 indexer keys and F32 scales into paged U8 cache blocks."),
+    SCHEMA("dsa_token_score", pDsaTokenScore, oDsaTokenScore,
+           "Score causal remote indexer tokens via multi-head FP8 WMMA with ReLU and per-head gates."),
+    SCHEMA("dsa_token_select", pDsaTokenSelect, oDsaTokenSelect,
+           "Deterministic top-topk remote token selection union local sliding window to physical slots."),
+    SCHEMA("mla_attn_sparse", pMlaAttnSparse, oMlaAttnSparse,
+           "Sparse causal absorbed MLA MQA over physical KV slots with optional RoPE and sink offset."),
     SCHEMA("dsa_score", pDsaScore, oDsaScore,
            "Per-head ReLU of FP8 dot products, then signed head gates and scales; invalid history is -inf."),
     SCHEMA("dsa_pool", pDsaPool, oDsaPool,
@@ -5571,10 +5608,34 @@ static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_LE("M", 65535),
                                              C_GE("heads", 1),
                                              C_LE("heads", 64),
-                                             C_IN("head_dim", "128 256"),
+                                             C_IN("head_dim", "128 192 256"),
                                              C_EQ("latent_dim", 512),
                                              C_IN("mode", "absorb expand"),
                                              C_IN("dtype", "bf16") };
+static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
+static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
+                                                C_LE("M", 65535),
+                                                C_EQ("n", 128),
+                                                C_IN("heads", "16 32 48 64"),
+                                                C_GE("window", 0),
+                                                C_GE("block_size", 1),
+                                                C_GE("seqs", 1),
+                                                C_IN("dtype", "fp8_e4m3") };
+static const RadConstraint cDsaTokenSelect[] = { C_GE("M", 1),
+                                                 C_LE("M", 65535),
+                                                 C_GE("topk", 1),
+                                                 C_GE("window", 0),
+                                                 C_GE("block_size", 1),
+                                                 C_GE("seqs", 1) };
+static const RadConstraint cMlaAttnSparse[] = { C_GE("M", 1),
+                                                C_LE("M", 65535),
+                                                C_EQ("latent_dim", 512),
+                                                C_GE("heads", 1),
+                                                C_LE("heads", 64),
+                                                C_IN("rope_dim", "0 64"),
+                                                C_GE("block_size", 1),
+                                                C_LE("block_size", 256),
+                                                C_IN("dtype", "bf16") };
 /* The matrix row outranks the wave row (mla_attn_bf16) at every M, the pairing walking the union
  * of both rows' pages: measured cold on gfx1201 (r4d_selftest --perfmla), a 2048-row chunk
  * with DSA tables (fill topk:16) takes 7.1 ms against 12.4 ms on the wave row and 13.0 ms on the
@@ -7534,10 +7595,35 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_hca_attn, r4d_rad_hca_attn_scratch, nullptr, nullptr,
   r4d_shape_hca_attn },
 { "mla_project_bf16", "mla_project", "attn", "per-head absorbed MLA projections",
-  "head_dim 128 or 256, latent_dim=512; pitched tensors", "bf16 input, weights and output; fp32 arithmetic",
+  "head_dim 128, 192 or 256, latent_dim=512; pitched tensors",
+  "bf16 input, weights and output; fp32 arithmetic",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaProject), NOTUNE,
   nullptr, nullptr, r4d_rad_mla_project, nullptr, nullptr, nullptr,
   r4d_shape_mla_project },
+{ "dsa_index_store_fp8", "dsa_index_store", "attn", "scatter indexer keys and scales",
+  "n=128, block_size>=1; paged U8 cache >=132B/slot",
+  "fp8_e4m3 k, f32 k_scale, i32 slot_mapping, u8 cache",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaIndexStore), NOTUNE,
+  nullptr, nullptr, r4d_rad_dsa_index_store, nullptr, nullptr, nullptr,
+  r4d_shape_dsa_index_store },
+{ "dsa_token_score_fp8", "dsa_token_score", "attn", "weighted FP8 token indexer scoring",
+  "heads in {16,32,48,64}, n=128; causal remote range before window",
+  "fp8_e4m3 q & paged u8 cache, f32/bf16 scales & gates, f32 score",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaTokenScore), NOTUNE,
+  nullptr, nullptr, r4d_rad_dsa_token_score, nullptr, nullptr, nullptr,
+  r4d_shape_dsa_token_score },
+{ "dsa_token_select_i32", "dsa_token_select", "attn", "deterministic top-topk token selection",
+  "topk>=1, window>=0, block_size>=1; causal remote union window",
+  "f32 scores, i32 tables & positions, i32 slots & length",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaTokenSelect), NOTUNE,
+  nullptr, nullptr, r4d_rad_dsa_token_select, nullptr, nullptr, nullptr,
+  r4d_shape_dsa_token_select },
+{ "mla_attn_sparse_bf16", "mla_attn_sparse", "attn", "sparse causal absorbed MLA attention",
+  "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256",
+  "bf16 q, kv & out, optional f32/bf16 sinks, fp32 online softmax",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnSparse), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_attn_sparse, r4d_rad_mla_attn_sparse_scratch, nullptr, nullptr,
+  r4d_shape_mla_attn_sparse },
 { "dsa_query_fp8", "dsa_query", "attn", "normalized index queries in wave-local registers",
   "n=128; flattened heads and pitched rows", "bf16 input, E4M3 codes and power-of-two f32 scale",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaQuery), NOTUNE,

@@ -236,10 +236,33 @@ static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"),
 /* `kv_dtype`: the latent cache's dtype when it is not the query's (fp8_e4m3, at descale 1). */
 static const RadParamSpec pMlaAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("heads"),
     P_INT("blocks"), P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_STRO("kv_dtype") };
-static const RadParamSpec pMlaProject[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
-    P_INT("latent_dim"), P_STR("mode"), P_STR("dtype") };
-static const RadOperandSpec oMlaAttn[] = { OPD("q"), OPD("kv"), OPD("bt"), OPD("length"),
-    OUT("out") };
+static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
+    P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
+    P_INTO("w_stride"),  P_INTO("w_offset") };
+static const RadParamSpec pDsaIndexStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size") };
+static const RadOperandSpec oDsaIndexStore[] = {
+    OPD("k"), OPD("k_scale"), OPD("slot_mapping"), INOUT("cache")
+};
+static const RadParamSpec pDsaTokenScore[] = { P_INT("M"),      P_INT("n"),          P_INT("heads"),
+                                               P_INT("window"), P_INT("block_size"), P_INT("seqs"),
+                                               P_STR("dtype"),  P_INTO("row_part") };
+static const RadOperandSpec oDsaTokenScore[] = {
+    OPD("q"), OPD("q_scale"), OPD("gate"), OPD("cache"), OPD("bt"), OPD("positions"), OPD("cu"),
+    OUT("score"), OUT_O("cu_part")
+};
+static const RadParamSpec pDsaTokenSelect[] = { P_INT("M"), P_INT("topk"), P_INT("window"),
+                                                P_INT("block_size"), P_INT("seqs") };
+static const RadOperandSpec oDsaTokenSelect[] = {
+    OPD_O("scores"), OPD("kv_bt"), OPD("positions"), OPD("cu_seqlens"), OUT("slots"), OUT("length")
+};
+static const RadParamSpec pMlaAttnSparse[] = { P_INT("M"),          P_INT("heads"),
+                                               P_INT("latent_dim"), P_INT("rope_dim"),
+                                               P_INT("block_size"), P_F64("scale"),
+                                               P_STR("dtype"),      P_STRO("kv_dtype") };
+static const RadOperandSpec oMlaAttnSparse[] = {
+    OPD("q"), OPD_O("q_rope"), OPD("kv"), OPD("slots"), OPD("length"), WGT_O("sinks"), OUT("out")
+};
+static const RadOperandSpec oMlaAttn[] = { OPD("q"), OPD("kv"), OPD("bt"), OPD("length"), OUT("out") };
 static const RadParamSpec pMlaAttnPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
     P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"), P_STR("dtype") };
 static const RadOperandSpec oMlaAttnPaged[] = { OPD("q"), OPD_O("q_rope"), OPD("kv"),
@@ -1702,8 +1725,15 @@ static const RadOpSchema kSchemas[] = {
   "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a "
   "per-head softmax denominator sink." },
 { "mla_project", ARR(pMlaProject), ARR(oGemm),
-  "Per-head query absorption or value expansion through the shared "
-  "[head,(K|V),latent] BF16 matrix." },
+  "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
+{ "dsa_index_store", ARR(pDsaIndexStore), ARR(oDsaIndexStore),
+  "Scatter per-token FP8 indexer keys and F32 scales into paged U8 cache blocks." },
+{ "dsa_token_score", ARR(pDsaTokenScore), ARR(oDsaTokenScore),
+  "Score causal remote indexer tokens via multi-head FP8 WMMA with ReLU and per-head gates." },
+{ "dsa_token_select", ARR(pDsaTokenSelect), ARR(oDsaTokenSelect),
+  "Deterministic top-topk remote token selection union local sliding window to physical slots." },
+{ "mla_attn_sparse", ARR(pMlaAttnSparse), ARR(oMlaAttnSparse),
+  "Sparse causal absorbed MLA MQA over physical KV slots with optional RoPE and sink offset." },
 { "dsa_score", ARR(pDsaScore), ARR(oDsaScore),
   "Per-head ReLU of FP8 dot products, then signed head gates and scales; invalid "
   "history is -inf." },
@@ -2996,6 +3026,18 @@ SIMPLE("ref_swiglu_step", "swiglu_step", "elem", "SwiGLU clipped after the SiLU"
        ref_swiglu_step),
 SIMPLE("ref_mla_project", "mla_project", "attn", "absorbed MLA projections", DT_FLOAT,
        ref_mla_project),
+SIMPLE("ref_dsa_index_store", "dsa_index_store", "attn",
+       "scatter FP8 indexer keys and F32 scales into paged U8 cache", DT_ANY,
+       ref_dsa_index_store),
+SIMPLE("ref_dsa_token_score", "dsa_token_score", "attn",
+       "multi-head FP8 causal remote indexer scoring", DT_ANY,
+       ref_dsa_token_score),
+SIMPLE("ref_dsa_token_select", "dsa_token_select", "attn",
+       "deterministic top-topk remote token selection union window", DT_ANY,
+       ref_dsa_token_select),
+SIMPLE("ref_mla_attn_sparse", "mla_attn_sparse", "attn",
+       "sparse causal absorbed MLA attention over physical KV slots", DT_FLOAT,
+       ref_mla_attn_sparse),
 SIMPLE("ref_swiglu_clamped", "swiglu_clamped", "elem", "asymmetrically clipped SwiGLU", DT_FLOAT,
        ref_swiglu_clamped),
 SIMPLE("ref_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,
