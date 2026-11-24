@@ -645,6 +645,59 @@ int ref_lili_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     return o.finish("lili_attn", operand, out);
 }
 
+int ref_vha_postmix_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), heads = gi(p, n_p, "heads", 0);
+    const int64_t hd = gi(p, n_p, "head_dim", 0), rk = gi(p, n_p, "rank", 0);
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, heads, hd });
+    o.t(D, { heads, rk });
+    o.t(D, { heads, rk });
+    o.t(D, { M, heads, hd });
+    return o.finish("vha_postmix", operand, out);
+}
+
+int ref_hca_compress_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), ratio = gi(p, n_p, "ratio", 0);
+    const int64_t bs = gi(p, n_p, "block_size", ratio);
+    const int64_t rot = gi(p, n_p, "rotary_dim", 0), roff = gi(p, n_p, "rotary_offset", 0);
+    if (M <= 0 || n <= 0 || ratio <= 0 || bs != ratio) return RAD_E_UNSUPPORTED;
+    if (rot < 0 || (rot & 1) || roff < 0 || roff + rot > n) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M * ratio, 2 * n });
+    o.t((uint32_t)RAD_F32, { ratio, n });
+    o.t((uint32_t)RAD_F32, { n });
+    o.skip();
+    o.t_idx({ M }, M * ratio, -1, 0);
+    o.t(D, { M, n });
+    return o.finish("hca_compress", operand, out);
+}
+
+int ref_hca_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t DT = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), heads = gi(p, n_p, "heads", 0);
+    const int64_t D = gi(p, n_p, "latent_dim", 0), ratio = gi(p, n_p, "ratio", 0);
+    const int64_t win = gi(p, n_p, "window", 0), bs = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || heads <= 0 || D <= 0 || ratio <= 0 || win <= 0 || bs <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max<int64_t>(M, ratio + bs);
+    const int64_t comp_blocks = std::max<int64_t>(1, ctx / ratio);
+    const int64_t raw_blocks  = (ctx + bs - 1) / bs;
+    Opd o;
+    o.t(DT, { M, heads, D });
+    o.t(DT, { comp_blocks, D });
+    o.t_idx({ 1, comp_blocks }, comp_blocks, -1, 0);
+    o.t(DT, { raw_blocks, 1, bs, D });
+    o.t_idx({ 1, raw_blocks }, raw_blocks, -1, 0);
+    o.t_idx({ M }, ctx, -1, 0);
+    o.t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
+    o.t((uint32_t)RAD_F32, { heads });
+    o.t(DT, { M, heads, D });
+    return o.finish("hca_attn", operand, out);
+}
+
 int ref_lili_factor_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), L = gi(p, n_p, "L", 0), n = gi(p, n_p, "n", 0);

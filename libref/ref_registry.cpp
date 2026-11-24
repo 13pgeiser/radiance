@@ -566,7 +566,33 @@ static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_he
                                       P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
                                       P_STRO("ladder"), P_F64O("llama3_factor"),
                                       P_F64O("llama3_low"), P_F64O("llama3_high"),
-                                      P_F64O("llama3_orig") };
+                                      P_F64O("llama3_orig"), P_INTO("rotary_offset"),
+                                      P_INTO("inverse") };
+
+static const RadParamSpec pVhaPostmix[] = {
+    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("rank"), P_STR("dtype"),
+};
+static const RadOperandSpec oVhaPostmix[] = {
+    OPD("x"), WGT("u"), WGT("v"), OUT("out"),
+};
+
+static const RadParamSpec pHcaCompress[] = {
+    P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("rotary_dim"), P_INTO("rotary_offset"),
+    P_INTO("block_size"), P_F64("eps"), P_F64("theta"), P_F64O("scale"), P_STR("dtype"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+};
+static const RadOperandSpec oHcaCompress[] = {
+    OPD("kg"), WGT("ape"), WGT("w"), OPD_O("page"), OPD("pos"), OUT("out"),
+};
+
+static const RadParamSpec pHcaAttn[] = {
+    P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("ratio"), P_INT("window"),
+    P_INT("block_size"), P_F64("scale"), P_STR("dtype"),
+};
+static const RadOperandSpec oHcaAttn[] = {
+    OPD("q"), OPD("comp_kv"), OPD("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD("positions"),
+    OPD("cu_seqlens"), WGT("sinks"), OUT("out"),
+};
 static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 
 static const RadParamSpec pPositionScale[] = { P_INT("M"), P_INT("n"), P_INT("original"),
@@ -1665,6 +1691,16 @@ static const RadOpSchema kSchemas[] = {
   "Dense causal latent attention over a paged cache whose token row is the latent then the rotated "
   "key part: score = scale * (q . latent + q_rope . rope), value = the latent; sequences as in "
   "attn_paged. With `gate`, out = bf16(bf16(out) * bf16(sigmoid(gate[head])))." },
+{ "vha_postmix", ARR(pVhaPostmix), ARR(oVhaPostmix),
+  "ERNIE-5.5 low-rank value-head post-attention mixing: out[m, i, d] = sum_j bf16(I[i, j] + "
+  "v[i] . u[j]) * x[m, j, d] accumulated in f32." },
+{ "hca_compress", ARR(pHcaCompress), ARR(oHcaCompress),
+  "ERNIE-5.5 HCA KV block compressor: per-block channel softmax pooling over `ratio` keys with "
+  "position bias `ape`, bf16 RMSNorm with gain `w`, and GPT-J YaRN RoPE on [rotary_offset, "
+  "rotary_offset + rotary_dim) at block position `pos`." },
+{ "hca_attn", ARR(pHcaAttn), ARR(oHcaAttn),
+  "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a "
+  "per-head softmax denominator sink." },
 { "mla_project", ARR(pMlaProject), ARR(oGemm),
   "Per-head query absorption or value expansion through the shared "
   "[head,(K|V),latent] BF16 matrix." },
@@ -2950,6 +2986,12 @@ SIMPLE("ref_gemm_nt_f32", "gemm_nt_f32", "gemm", "F32 routing projection", DT_FL
 SIMPLE("ref_mla_attn_paged", "mla_attn_paged", "attn",
        "dense paged latent attention with a rotary part",
        DT_FLOAT, ref_mla_attn_paged),
+SIMPLE("ref_vha_postmix", "vha_postmix", "attn", "low-rank value-head post-attention mix",
+       DT_FLOAT, ref_vha_postmix),
+SIMPLE("ref_hca_compress", "hca_compress", "attn", "HCA KV block compressor",
+       DT_FLOAT, ref_hca_compress),
+SIMPLE("ref_hca_attn", "hca_attn", "attn", "HCA causal latent MQA over compressed blocks and raw window",
+       DT_FLOAT, ref_hca_attn),
 SIMPLE("ref_swiglu_step", "swiglu_step", "elem", "SwiGLU clipped after the SiLU", DT_FLOAT,
        ref_swiglu_step),
 SIMPLE("ref_mla_project", "mla_project", "attn", "absorbed MLA projections", DT_FLOAT,

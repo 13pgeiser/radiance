@@ -676,14 +676,64 @@ REF_SHAPE_FN(ref_sample_pick);
 REF_SHAPE_FN(ref_sample_argmax);
 REF_SHAPE_FN(ref_sample_logprobs);
 
+int ref_attn_umt5(const RadArgs*, RadStream);
+int ref_gelu_umt5(const RadArgs*, RadStream);
+REF_SHAPE_FN(ref_attn_umt5);
+REF_SHAPE_FN(ref_gelu_umt5);
+
+int ref_wan_rope_table(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_rope_table);
+
+int ref_wan_rope(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_rope);
+
+int ref_wan_mod_norm(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_mod_norm);
+
+int ref_wan_gated_add(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_gated_add);
+
+int ref_wan_unpatch(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_unpatch);
+
+int ref_wan_vae_frame_cu(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_vae_frame_cu);
+
+int ref_wan_vae_history(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_vae_history);
+
+int ref_wan_vae_expand(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_vae_expand);
+
+int ref_timestep_embed_f64(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_timestep_embed_f64);
+
+int ref_flow_unipc_step(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_flow_unipc_step);
 int ref_attn_dense_ref(const RadArgs*, RadStream);
 REF_SHAPE_FN(ref_attn_dense_ref);
 
 /* ERNIE-5.5 ops */
 int ref_mhc_head(const RadArgs*, RadStream);
 int ref_multimax(const RadArgs*, RadStream);
+int ref_vha_postmix(const RadArgs*, RadStream);
+int ref_hca_compress(const RadArgs*, RadStream);
+int ref_hca_attn(const RadArgs*, RadStream);
 REF_SHAPE_FN(ref_mhc_head);
 REF_SHAPE_FN(ref_multimax);
+REF_SHAPE_FN(ref_vha_postmix);
+REF_SHAPE_FN(ref_hca_compress);
+REF_SHAPE_FN(ref_hca_attn);
 
 }  /* extern "C" */
 #endif /* RAD_REF_OPS_H */

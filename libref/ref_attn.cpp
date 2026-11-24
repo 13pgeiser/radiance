@@ -1069,11 +1069,14 @@ static int rope_freqs(int mode, int64_t rot, int64_t den, float theta, const int
 }
 
 static void rope_head(const RadTensor* t, int64_t base, int64_t ds, int64_t rot, int mode,
-                      const RopeFreq& f, const float* pos, float magnitude = 1.0f) {
+                      const RopeFreq& f, const float* pos, float magnitude = 1.0f,
+                      int inverse = 0) {
     const int64_t half = rot / 2;
     for (int64_t i = 0; i < half; ++i) {
         const float ang = pos[f.comp[i]] * f.inv[i];
-        const float c = ref_cos(ang) * magnitude, s = ref_sin(ang) * magnitude;
+        const float c = ref_cos(ang) * magnitude;
+        float s = ref_sin(ang) * magnitude;
+        if (inverse) s = -s;
         const int64_t i0 = (mode == ROPE_GPTJ) ? 2 * i : i;
         const int64_t i1 = (mode == ROPE_GPTJ) ? 2 * i + 1 : i + half;
         const float x0 = ldt(t, base + i0 * ds), x1 = ldt(t, base + i1 * ds);
@@ -1184,6 +1187,11 @@ int ref_rope(const RadArgs* a, RadStream) {
      * (i, i + head_dim/2), and frequencies past rotary_dim/2 are zero so those pairs do not turn.
      * A rotary of rotary_dim's own width, pairing (i, i + rot/2), would turn other channels. */
     const int64_t nfreq = rot / 2;
+    const int64_t rot_off = p_int(a, "rotary_offset", 0);
+    const int64_t inverse = p_int(a, "inverse", 0);
+    if (inverse != 0 && inverse != 1) return RAD_E_INVAL;
+    if (rot_off < 0 || rot_off + rot > head_dim) return RAD_E_SHAPE;
+    if (den == head_dim && rot < head_dim && rot_off != 0) return RAD_E_SHAPE;
     if (den == head_dim && rot < head_dim && !multi && mode == ROPE_NEOX) rot = head_dim;
     RopeFreq f;
     RAD_REF_TRY(rope_freqs(mode, rot, den, theta, sec, multi ? n_sec : 0, &f));
@@ -1220,7 +1228,8 @@ int ref_rope(const RadArgs* a, RadStream) {
         const int64_t row = m * rs;
         /* Q heads then K heads; the V heads after them are left alone. */
         for (int64_t h = 0; h < n_head + n_head_kv; ++h)
-            rope_head(qkv, row + h * head_dim * ds, ds, rot, mode, f, p, yarn.magnitude);
+            rope_head(qkv, row + (h * head_dim + rot_off) * ds, ds, rot, mode, f, p,
+                      yarn.magnitude, (int)inverse);
     }
     return RAD_OK;
 }

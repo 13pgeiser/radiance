@@ -24,6 +24,7 @@
 #include "../libquant/lq_ggml_planes.h"
 #include "../libquant/lq_ggml_port.h"
 #include "rad_kv_fp8.h"
+#include "rad_yarn.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2428,6 +2429,8 @@ TEST(op_vocabulary) {
         "attn_res_mix", "situ_mul", "l2_clip",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
         "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
+        /* ERNIE-5.5 HCA & VHA ops. */
+        "vha_postmix", "hca_compress", "hca_attn",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -2449,6 +2452,252 @@ TEST(op_vocabulary) {
     int constrained = 0;
     for (int i = 0; i < api().kernel_count(); ++i) constrained += api().kernel_at(i)->n_constraints > 0;
     CHECK_EQ(constrained, 6);   /* the paged-block rows (attn_paged_rel among them) and kv_store */
+}
+
+TEST(rope_offset_and_inverse_rotate_subband_and_recover_input) {
+    const int64_t M = 2, nh = 2, nkv = 1, hd = 8, rot = 4, roff = 4;
+    const int64_t width = (nh + 2 * nkv) * hd;
+    std::vector<float> orig((size_t)(M * width));
+    for (size_t i = 0; i < orig.size(); ++i) orig[i] = 0.125f * (float)((int)(i % 13) - 6) + 0.05f;
+    T qkv(RAD_F32, {M, width}); qkv.f(orig);
+    T pos(RAD_I32, {M}); pos.n({5, 17});
+
+    A fwd; fwd.t(qkv).t(pos).i("M", M).i("head_dim", hd).i("n_head", nh).i("n_head_kv", nkv)
+              .d("theta", 10000.0).d("scale", 1.0).s("mode", "gptj").i("rotary_dim", rot)
+              .d("yarn_factor", 16.0).d("yarn_low", 1.0).d("yarn_high", 3.0)
+              .d("yarn_magnitude", 1.0).i("rotary_offset", roff).i("inverse", 0);
+    REQUIRE_EQ(run("rope", fwd), RAD_OK);
+
+    int moved = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t h = 0; h < nh + nkv; ++h) {
+            for (int64_t d = 0; d < roff; ++d)
+                CHECK_EQ(qkv.at(m * width + h * hd + d), orig[(size_t)(m * width + h * hd + d)]);
+            for (int64_t d = roff; d < hd; ++d)
+                moved += std::fabs(qkv.at(m * width + h * hd + d) - orig[(size_t)(m * width + h * hd + d)]) > 1e-4f;
+        }
+        for (int64_t h = nh + nkv; h < nh + 2 * nkv; ++h)
+            for (int64_t d = 0; d < hd; ++d)
+                CHECK_EQ(qkv.at(m * width + h * hd + d), orig[(size_t)(m * width + h * hd + d)]);
+    }
+    CHECK(moved > 0);
+
+    A inv; inv.t(qkv).t(pos).i("M", M).i("head_dim", hd).i("n_head", nh).i("n_head_kv", nkv)
+              .d("theta", 10000.0).d("scale", 1.0).s("mode", "gptj").i("rotary_dim", rot)
+              .d("yarn_factor", 16.0).d("yarn_low", 1.0).d("yarn_high", 3.0)
+              .d("yarn_magnitude", 1.0).i("rotary_offset", roff).i("inverse", 1);
+    REQUIRE_EQ(run("rope", inv), RAD_OK);
+    for (size_t i = 0; i < orig.size(); ++i) CHECK_NEAR(qkv.at((int64_t)i), orig[i], 1e-5f);
+
+    A bad_inv = fwd; bad_inv.ps.back().ival = 2;
+    CHECK_EQ(run("rope", bad_inv), RAD_E_INVAL);
+    A bad_off = fwd; bad_off.ps[bad_off.ps.size() - 2].ival = 6;
+    CHECK_EQ(run("rope", bad_off), RAD_E_SHAPE);
+    A neg_off = fwd; neg_off.ps[neg_off.ps.size() - 2].ival = -2;
+    CHECK_EQ(run("rope", neg_off), RAD_E_SHAPE);
+    A bad_lad; bad_lad.t(qkv).t(pos).i("M", M).i("head_dim", hd).i("n_head", nh)
+                     .i("n_head_kv", nkv).d("theta", 10000.0).d("scale", 1.0).s("mode", "neox")
+                     .s("ladder", "head").i("rotary_dim", rot).i("rotary_offset", 2);
+    CHECK_EQ(run("rope", bad_lad), RAD_E_SHAPE);
+}
+
+TEST(vha_postmix_mixes_heads_and_refuses_aliasing) {
+    const int64_t M = 2, H = 3, D = 4, R = 2;
+    std::vector<float> xv((size_t)(M * H * D)), uv((size_t)(H * R)), vv((size_t)(H * R));
+    for (size_t i = 0; i < xv.size(); ++i) xv[i] = round_dt(RAD_BF16, 0.25f * (float)((int)(i % 9) - 4));
+    for (size_t i = 0; i < uv.size(); ++i) uv[i] = round_dt(RAD_BF16, 0.1f * (float)((int)i + 1));
+    for (size_t i = 0; i < vv.size(); ++i) vv[i] = round_dt(RAD_BF16, -0.1f * (float)((int)i - 2));
+
+    T x3(RAD_BF16, {M, H, D}), u0(RAD_BF16, {H, R}), u(RAD_BF16, {H, R}), v(RAD_BF16, {H, R});
+    x3.f(xv); u.f(uv); v.f(vv);
+    T out_id(RAD_BF16, {M, H, D}), out3(RAD_BF16, {M, H, D}), out2(RAD_BF16, {M, H * D});
+
+    A aid; aid.t(x3).t(u0).t(v).t(out_id).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
+              .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix", aid), RAD_OK);
+    for (size_t i = 0; i < xv.size(); ++i) CHECK_EQ(out_id.at((int64_t)i), xv[i]);
+
+    A a3; a3.t(x3).t(u).t(v).t(out3).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix", a3), RAD_OK);
+
+    T x2(RAD_BF16, {M, H * D}); x2.f(xv);
+    A a2; a2.t(x2).t(u).t(v).t(out2).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix", a2), RAD_OK);
+
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < H; ++i)
+            for (int64_t d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int64_t j = 0; j < H; ++j) {
+                    float m_ij = (i == j) ? 1.0f : 0.0f;
+                    for (int64_t k = 0; k < R; ++k) m_ij += vv[i * R + k] * uv[j * R + k];
+                    acc += round_dt(RAD_BF16, m_ij) * xv[m * H * D + j * D + d];
+                }
+                const float want = round_dt(RAD_BF16, acc);
+                const int64_t idx = (m * H + i) * D + d;
+                CHECK_EQ(out3.at(idx), want);
+                CHECK_EQ(out2.at(idx), want);
+            }
+
+    A alias; alias.t(x3).t(u).t(v).t(x3).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
+                  .s("dtype", "bf16");
+    CHECK_EQ(run("vha_postmix", alias), RAD_E_INVAL);
+}
+
+TEST(hca_compress_pools_norms_rotates_and_scatters_pages) {
+    const int64_t M = 3, n = 8, ratio = 4, rot = 4, roff = 4;
+    const float eps = 1e-6f, theta = 160000.0f;
+    RadYarn yarn{ 16.0f, 1.0f, 3.0f, 1.0f };
+    std::vector<float> kgv((size_t)(M * ratio * 2 * n)), apev((size_t)(ratio * n)), wv((size_t)n);
+    for (size_t i = 0; i < kgv.size(); ++i) kgv[i] = round_dt(RAD_BF16, 0.2f * std::sin((float)i * 0.37f));
+    for (size_t i = 0; i < apev.size(); ++i) apev[i] = 0.1f * std::cos((float)i * 0.23f);
+    for (size_t i = 0; i < wv.size(); ++i) wv[i] = 0.8f + 0.1f * (float)i;
+
+    T kg(RAD_BF16, {M * ratio, 2 * n}); kg.f(kgv);
+    T ape(RAD_F32, {ratio, n}); ape.f(apev);
+    T w(RAD_F32, {n}); w.f(wv);
+    T pos1(RAD_I32, {2}); pos1.n({0, 128});
+    T out_flat(RAD_BF16, {2, n});
+
+    A flat; flat.t(kg).t(ape).t(w).tnull().t(pos1).t(out_flat)
+                .i("M", 2).i("n", n).i("ratio", ratio).i("rotary_dim", rot).i("rotary_offset", roff)
+                .i("block_size", ratio).d("eps", eps).d("theta", theta).s("dtype", "bf16")
+                .d("yarn_factor", 16.0).d("yarn_low", 1.0).d("yarn_high", 3.0).d("yarn_magnitude", 1.0);
+    REQUIRE_EQ(run("hca_compress", flat), RAD_OK);
+
+    auto ref_block = [&](int64_t b, int64_t pv) {
+        std::vector<float> buf((size_t)n);
+        double ss = 0.0;
+        for (int64_t c = 0; c < n; ++c) {
+            float mx = -1e30f;
+            for (int64_t j = 0; j < ratio; ++j)
+                mx = std::max(mx, kgv[(b * ratio + j) * 2 * n + n + c] + apev[j * n + c]);
+            float num = 0.0f, den = 0.0f;
+            for (int64_t j = 0; j < ratio; ++j) {
+                const float ew = ref_exp(kgv[(b * ratio + j) * 2 * n + n + c] + apev[j * n + c] - mx);
+                den += ew; num += ew * kgv[(b * ratio + j) * 2 * n + c];
+            }
+            buf[(size_t)c] = round_dt(RAD_BF16, num / den);
+            ss += (double)buf[(size_t)c] * (double)buf[(size_t)c];
+        }
+        const float inv = 1.0f / std::sqrt((float)(ss / (double)n) + eps);
+        for (int64_t c = 0; c < n; ++c) buf[(size_t)c] = round_dt(RAD_BF16, buf[(size_t)c] * inv * wv[c]);
+        for (int64_t i = 0; i < rot / 2; ++i) {
+            const float iv = yarn.frequency(1.0f / ref_pow(theta, (float)(2 * i) / (float)rot), (int)i);
+            const float cs = ref_cos((float)pv * iv), sn = ref_sin((float)pv * iv);
+            const float x0 = buf[(size_t)(roff + 2 * i)], x1 = buf[(size_t)(roff + 2 * i + 1)];
+            buf[(size_t)(roff + 2 * i)] = round_dt(RAD_BF16, x0 * cs - x1 * sn);
+            buf[(size_t)(roff + 2 * i + 1)] = round_dt(RAD_BF16, x0 * sn + x1 * cs);
+        }
+        return buf;
+    };
+
+    const int64_t p1[2] = { 0, 128 };
+    for (int64_t b = 0; b < 2; ++b) {
+        auto want = ref_block(b, p1[b]);
+        for (int64_t c = 0; c < n; ++c) CHECK_NEAR(out_flat.at(b * n + c), want[(size_t)c], 1e-6f);
+    }
+
+    T page(RAD_I32, {M}); page.n({-1, 2, 0});
+    T pos2(RAD_I32, {M, 2}); pos2.n({999, -1, 256, -1, 0, -1});
+    T out_cache(RAD_BF16, {4, 1, 4, 2});
+    out_cache.f(std::vector<float>((size_t)(4 * n), 7.5f));
+    A paged; paged.t(kg).t(ape).t(w).t(page).t(pos2).t(out_cache)
+                  .i("M", M).i("n", n).i("ratio", ratio).i("rotary_dim", rot).i("rotary_offset", roff)
+                  .i("block_size", ratio).d("eps", eps).d("theta", theta).s("dtype", "bf16")
+                  .d("yarn_factor", 16.0).d("yarn_low", 1.0).d("yarn_high", 3.0).d("yarn_magnitude", 1.0);
+    REQUIRE_EQ(run("hca_compress", paged), RAD_OK);
+    for (int64_t p_idx : { 1, 3 })
+        for (int64_t c = 0; c < n; ++c) CHECK_EQ(out_cache.at(p_idx * n + c), 7.5f);
+    for (auto [b, slot, pv] : std::vector<std::tuple<int64_t, int64_t, int64_t>>{{1, 2, 256}, {2, 0, 0}}) {
+        auto want = ref_block(b, pv);
+        for (int64_t c = 0; c < n; ++c) CHECK_NEAR(out_cache.at(slot * n + c), want[(size_t)c], 1e-6f);
+    }
+}
+
+TEST(hca_attn_combines_compressed_and_window_with_sink) {
+    const int64_t M = 4, H = 2, D = 4, ratio = 4, win = 3, bs = 2;
+    const float scale = 0.5f;
+    std::vector<float> qv((size_t)(M * H * D)), ckv((size_t)(3 * D)), rkv((size_t)(5 * bs * D));
+    for (size_t i = 0; i < qv.size(); ++i) qv[i] = 0.25f * std::sin((float)i * 0.41f);
+    for (size_t i = 0; i < ckv.size(); ++i) ckv[i] = 0.3f * std::cos((float)i * 0.29f);
+    for (size_t i = 0; i < rkv.size(); ++i) rkv[i] = 0.2f * std::sin((float)i * 0.17f + 0.5f);
+
+    T q(RAD_F32, {M, H, D}); q.f(qv);
+    T comp_kv(RAD_F32, {3, D}); comp_kv.f(ckv);
+    T comp_bt(RAD_I32, {2, 2}); comp_bt.n({1, -1, 0, 2});
+    T raw_kv(RAD_F32, {5, 1, bs, D}); raw_kv.f(rkv);
+    T raw_bt(RAD_I32, {2, 4}); raw_bt.n({2, 0, 4, -1, 1, 3, 2, 0});
+    T pos(RAD_I32, {M}); pos.n({1, 5, 0, 7});
+    T cu(RAD_I32, {3}); cu.n({0, 2, 4});
+    T sinks(RAD_F32, {H}); sinks.f({-1.0f, 0.5f});
+    T out(RAD_F32, {M, H, D});
+
+    A a; a.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).t(pos).t(cu).t(sinks).t(out)
+          .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", ratio).i("window", win)
+          .i("block_size", bs).d("scale", scale).s("dtype", "f32");
+    REQUIRE_EQ(run("hca_attn", a), RAD_OK);
+
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t seq = (r < 2) ? 0 : 1;
+        const int64_t p   = pos.iat(r);
+        const int64_t nc  = (p + 1) / ratio;
+        const int64_t wlo = std::max<int64_t>(0, p - win + 1), whi = p + 1;
+        for (int64_t h = 0; h < H; ++h) {
+            std::vector<const float*> ptrs;
+            std::vector<float> scs;
+            for (int64_t j = 0; j < nc; ++j) {
+                const int64_t pg = comp_bt.iat(seq * 2 + j);
+                if (pg < 0) continue;
+                const float* kp = &ckv[(size_t)(pg * D)];
+                float dot = 0.0f;
+                for (int64_t d = 0; d < D; ++d) dot += qv[(r * H + h) * D + d] * kp[d];
+                ptrs.push_back(kp); scs.push_back(dot * scale);
+            }
+            for (int64_t t = wlo; t < whi; ++t) {
+                const int64_t pg = raw_bt.iat(seq * 4 + t / bs);
+                if (pg < 0) continue;
+                const float* kp = &rkv[(size_t)((pg * bs + t % bs) * D)];
+                float dot = 0.0f;
+                for (int64_t d = 0; d < D; ++d) dot += qv[(r * H + h) * D + d] * kp[d];
+                ptrs.push_back(kp); scs.push_back(dot * scale);
+            }
+            float mx = sinks.at(h);
+            for (float s : scs) mx = std::max(mx, s);
+            float den = ref_exp(sinks.at(h) - mx);
+            std::vector<float> acc((size_t)D, 0.0f);
+            for (size_t i = 0; i < scs.size(); ++i) {
+                const float w = ref_exp(scs[i] - mx);
+                den += w;
+                for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * ptrs[i][d];
+            }
+            for (int64_t d = 0; d < D; ++d)
+                CHECK_NEAR(out.at((r * H + h) * D + d), acc[(size_t)d] / den, 1e-6f);
+        }
+    }
+
+    /* Stronger sink shrinks output magnitude; all -1 pages produce exact zeros (no NaN). */
+    T out_hi(RAD_F32, {M, H, D});
+    sinks.f({4.0f, 5.5f});
+    A ahi; ahi.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).t(pos).t(cu).t(sinks).t(out_hi)
+              .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", ratio).i("window", win)
+              .i("block_size", bs).d("scale", scale).s("dtype", "f32");
+    REQUIRE_EQ(run("hca_attn", ahi), RAD_OK);
+    for (int64_t rh = 0; rh < M * H; ++rh) {
+        double n0 = 0.0, n1 = 0.0;
+        for (int64_t d = 0; d < D; ++d) {
+            n0 += out.at(rh * D + d) * out.at(rh * D + d);
+            n1 += out_hi.at(rh * D + d) * out_hi.at(rh * D + d);
+        }
+        if (n0 > 1e-12) CHECK(n1 < n0);
+    }
+
+    comp_bt.n({-1, -1, -1, -1});
+    raw_bt.n({-1, -1, -1, -1, -1, -1, -1, -1});
+    REQUIRE_EQ(run("hca_attn", ahi), RAD_OK);
+    for (int64_t i = 0; i < M * H * D; ++i) CHECK_EQ(out_hi.at(i), 0.0f);
 }
 
 /* ================================================================== the numerics
@@ -12445,6 +12694,16 @@ std::vector<Geo> geometries() {
         G("seg_mean", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
         G("seg_softmax_pool", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
         G("seg_mean_bf16_sum", "M", 6, a.i("M", R).i("n", 8).s("dtype", "bf16").i("n_seq", 2)),
+        G("vha_postmix", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2)
+                                  .s("dtype", "bf16")),
+        G("hca_compress", "M", 2, a.i("M", R).i("n", 32).i("ratio", 4).i("rotary_dim", 16)
+                                   .i("rotary_offset", 16).i("block_size", 4).d("eps", 1e-6)
+                                   .d("theta", 160000.0).s("dtype", "bf16")
+                                   .d("yarn_factor", 16.0).d("yarn_low", 6.0).d("yarn_high", 18.0)
+                                   .d("yarn_magnitude", 1.0)),
+        G("hca_attn", "M", 3, a.i("M", R).i("heads", 4).i("latent_dim", 512).i("ratio", 4)
+                               .i("window", 8).i("block_size", 4).d("scale", 0.0625)
+                               .s("dtype", "bf16")),
         G("pool_rows", "M", 6, a.i("M", R).i("n", 8).i("k", 2).s("dtype", "f32")),
         G("pool_cols", "M", 6, a.i("M", R).i("n", 8).i("k", 2).s("dtype", "f32")),
         G("point_fourier", "M", 3, a.i("M", R).i("n", 3).i("freqs", 2).s("dtype", "f32")),

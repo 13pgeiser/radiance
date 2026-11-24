@@ -2316,6 +2316,36 @@ static const RadParamSpec pRope[] = {
     { "llama3_low",    RAD_P_F64, RAD_OPTIONAL },
     { "llama3_high",   RAD_P_F64, RAD_OPTIONAL },
     { "llama3_orig",   RAD_P_F64, RAD_OPTIONAL },
+    { "rotary_offset", RAD_P_INT, RAD_OPTIONAL },
+    { "inverse",       RAD_P_INT, RAD_OPTIONAL },
+};
+
+static const RadParamSpec pVhaPostmix[] = {
+    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("rank"), P_STR("dtype"),
+};
+static const RadOperandSpec oVhaPostmix[] = {
+    { "x", RAD_OPD_IN, 0 }, { "u", RAD_OPD_WEIGHT, 0 }, { "v", RAD_OPD_WEIGHT, 0 },
+    { "out", RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pHcaCompress[] = {
+    P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("rotary_dim"), P_INTO("rotary_offset"),
+    P_INTO("block_size"), P_F64("eps"), P_F64("theta"), P_F64O("scale"), P_STR("dtype"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+};
+static const RadOperandSpec oHcaCompress[] = {
+    { "kg", RAD_OPD_IN, 0 }, { "ape", RAD_OPD_WEIGHT, 0 }, { "w", RAD_OPD_WEIGHT, 0 },
+    { "page", RAD_OPD_IN, 1 }, { "pos", RAD_OPD_IN, 0 }, { "out", RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pHcaAttn[] = {
+    P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("ratio"), P_INT("window"),
+    P_INT("block_size"), P_F64("scale"), P_STR("dtype"),
+};
+static const RadOperandSpec oHcaAttn[] = {
+    { "q", RAD_OPD_IN, 0 }, { "comp_kv", RAD_OPD_IN, 0 }, { "comp_bt", RAD_OPD_IN, 0 },
+    { "raw_kv", RAD_OPD_IN, 0 }, { "raw_bt", RAD_OPD_IN, 0 }, { "positions", RAD_OPD_IN, 0 },
+    { "cu_seqlens", RAD_OPD_IN, 0 }, { "sinks", RAD_OPD_WEIGHT, 0 }, { "out", RAD_OPD_OUT, 0 },
 };
 
 /* ---------------------------------------------------------------------- the vision tower */
@@ -3590,6 +3620,16 @@ static const RadOpSchema kSchemas[] = {
            "Dense causal latent attention over a paged cache whose token row is the latent then the "
            "rotated key part: score = scale * (q . latent + q_rope . rope), value = the latent; "
            "sequences as in attn_paged. With `gate`, out = bf16(bf16(out) * bf16(sigmoid(gate[head])))."),
+    SCHEMA("vha_postmix", pVhaPostmix, oVhaPostmix,
+           "ERNIE-5.5 low-rank value-head post-attention mixing: out[m, i, d] = sum_j bf16(I[i, j] + "
+           "v[i] . u[j]) * x[m, j, d] accumulated in f32."),
+    SCHEMA("hca_compress", pHcaCompress, oHcaCompress,
+           "ERNIE-5.5 HCA KV block compressor: per-block channel softmax pooling over `ratio` keys with "
+           "position bias `ape`, bf16 RMSNorm with gain `w`, and GPT-J YaRN RoPE on [rotary_offset, "
+           "rotary_offset + rotary_dim) at block position `pos`."),
+    SCHEMA("hca_attn", pHcaAttn, oHcaAttn,
+           "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a "
+           "per-head softmax denominator sink."),
     SCHEMA("mla_project", pMlaProject, oGemmNt,
            "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix."),
     SCHEMA("dsa_score", pDsaScore, oDsaScore,
@@ -5513,6 +5553,19 @@ static const RadConstraint cMlaAttnPaged[] = {
     C_GE("M", 1),       C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
     C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
     C_IN("dtype", "bf16")
+};
+static const RadConstraint cVhaPostmix[] = {
+    C_GE("M", 1),       C_LE("M", 65535),     C_GE("heads", 1),      C_LE("heads", 64),
+    C_GE("head_dim", 1), C_GE("rank", 1),     C_LE("rank", 64),      C_IN("dtype", "bf16")
+};
+static const RadConstraint cHcaCompress[] = {
+    C_GE("M", 1),       C_GE("n", 32),        C_LE("n", 1024),       C_GE("ratio", 1),
+    C_GE("rotary_dim", 0), C_IN("dtype", "bf16")
+};
+static const RadConstraint cHcaAttn[] = {
+    C_GE("M", 1),       C_LE("M", 65535),     C_EQ("latent_dim", 512), C_GE("heads", 1),
+    C_LE("heads", 64),  C_GE("ratio", 1),     C_GE("window", 1),     C_GE("block_size", 1),
+    C_LE("block_size", 256), C_IN("dtype", "bf16")
 };
 static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_LE("M", 65535),
@@ -7459,6 +7512,27 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnPaged), NOTUNE,
   nullptr, nullptr, r4d_rad_mla_attn_paged, r4d_rad_mla_attn_paged_scratch, nullptr, nullptr,
   r4d_shape_mla_attn_paged },
+{ "vha_postmix_bf16", "vha_postmix", "attn",
+  "low-rank value-head post-attention mix, mix matrix in LDS then head reduction per column tile",
+  "M<=65535, heads<=64, rank<=64, bf16",
+  "bf16 inputs/outputs, f32 mix build with bf16 round before f32 reduction",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cVhaPostmix), NOTUNE,
+  nullptr, nullptr, r4d_rad_vha_postmix, nullptr, nullptr, nullptr,
+  r4d_shape_vha_postmix },
+{ "hca_compress_bf16", "hca_compress", "attn",
+  "HCA KV block compressor: per-block channel softmax pooling, RMSNorm, and GPT-J YaRN RoPE",
+  "n in [32, 1024], rot<=n even, bf16 kg/out, f32 ape, f32 or bf16 gain",
+  "f32 softmax and variance, bf16 boundaries between pool, norm, and rotary",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cHcaCompress), NOTUNE,
+  nullptr, nullptr, r4d_rad_hca_compress, nullptr, nullptr, nullptr,
+  r4d_shape_hca_compress },
+{ "hca_attn_bf16", "hca_attn", "attn",
+  "HCA causal latent MQA over compressed block pages union raw window, wave a (row, head), split",
+  "latent_dim=512, heads<=64, block_size<=256, bf16",
+  "bf16 Q/cache/out, f32 or bf16 sinks, f32 online softmax and split merge",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cHcaAttn), NOTUNE,
+  nullptr, nullptr, r4d_rad_hca_attn, r4d_rad_hca_attn_scratch, nullptr, nullptr,
+  r4d_shape_hca_attn },
 { "mla_project_bf16", "mla_project", "attn", "per-head absorbed MLA projections",
   "head_dim 128 or 256, latent_dim=512; pitched tensors", "bf16 input, weights and output; fp32 arithmetic",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaProject), NOTUNE,

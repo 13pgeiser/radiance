@@ -862,6 +862,73 @@ extern "C" int r4d_shape_kv_store_streamed(const RadParam* p, int n_p, int opera
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_vha_postmix(const RadParam* p, int n_p, int operand,
+                                     RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M");
+    const int64_t heads = pi(p, n_p, "heads");
+    const int64_t hd    = pi(p, n_p, "head_dim");
+    const int64_t rk    = pi(p, n_p, "rank");
+    const uint32_t D    = dt_act(p, n_p, "dtype");
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, heads, hd),
+        opd(D, heads, rk),
+        opd(D, heads, rk),
+        opd(D, M, heads, hd),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_hca_compress(const RadParam* p, int n_p, int operand,
+                                      RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M");
+    const int64_t n     = pi(p, n_p, "n");
+    const int64_t ratio = pi(p, n_p, "ratio");
+    const int64_t bs    = pi(p, n_p, "block_size", ratio);
+    const int64_t rot   = pi(p, n_p, "rotary_dim", 0);
+    const int64_t roff  = pi(p, n_p, "rotary_offset", 0);
+    const uint32_t D    = dt_act(p, n_p, "dtype");
+    if (M <= 0 || n <= 0 || ratio <= 0 || bs != ratio) return RAD_E_UNSUPPORTED;
+    if (rot < 0 || (rot & 1) || roff < 0 || roff + rot > n) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M * ratio, 2 * n),
+        opd((uint32_t)RAD_F32, ratio, n),
+        opd((uint32_t)RAD_F32, n),
+        opd_none(),
+        opd_idx(M, 0, M * ratio),
+        opd(D, M, n),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_hca_attn(const RadParam* p, int n_p, int operand,
+                                  RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M");
+    const int64_t heads = pi(p, n_p, "heads");
+    const int64_t D     = pi(p, n_p, "latent_dim");
+    const int64_t ratio = pi(p, n_p, "ratio");
+    const int64_t win   = pi(p, n_p, "window");
+    const int64_t bs    = pi(p, n_p, "block_size");
+    const uint32_t DT   = dt_act(p, n_p, "dtype");
+    if (M <= 0 || heads <= 0 || D <= 0 || ratio <= 0 || win <= 0 || bs <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx         = std::max<int64_t>(M, ratio + bs);
+    const int64_t comp_blocks = std::max<int64_t>(1, ctx / ratio);
+    const int64_t raw_blocks  = (ctx + bs - 1) / bs;
+    const RadOpdDesc l[] = {
+        opd(DT, M, heads, D),
+        opd(DT, comp_blocks, D),
+        opd_idx(1, comp_blocks, comp_blocks),
+        opd(DT, raw_blocks, 1, bs, D),
+        opd_idx(1, raw_blocks, raw_blocks),
+        opd_idx(M, 0, ctx),
+        opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
+        opd((uint32_t)RAD_F32, heads),
+        opd(DT, M, heads, D),
+    };
+    R4D_PICK(l);
+}
+
 /* logits_gemm at bf16. The fp8 row is not described; see the file header. */
 extern "C" int r4d_shape_logits_gemm(const RadParam* p, int n_p, int operand,
                                      RadOpdDesc* out) {

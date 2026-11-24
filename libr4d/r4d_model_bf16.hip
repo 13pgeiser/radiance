@@ -695,10 +695,10 @@ __device__ __forceinline__ int rope_comp(int mode, uint32_t i, const int* sec, i
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t head_dim,              \
     uint32_t n_rope_heads, uint32_t rot, uint32_t nfreq, int den, int gptj, float theta,         \
     float rscale, uint32_t row_pitch, int mode, int s0, int s1, int s2, int n_sec,               \
-    uint32_t plane, RadYarn yarn, RadLlama3 l3
+    uint32_t plane, RadYarn yarn, RadLlama3 l3, uint32_t rot_off, int inverse
 #define R4D_ROPE_ARGS                                                                            \
     qkv, pos, head_dim, n_rope_heads, rot, nfreq, den, gptj, theta, rscale, row_pitch, mode, s0, \
-    s1, s2, n_sec, plane, yarn, l3
+    s1, s2, n_sec, plane, yarn, l3, rot_off, inverse
 __device__ __forceinline__ void rope_body(R4D_ROPE_PARAMS) {
     const uint32_t m = blockIdx.x;
     const uint32_t half = rot / 2;
@@ -709,7 +709,7 @@ __device__ __forceinline__ void rope_body(R4D_ROPE_PARAMS) {
     for (uint32_t t = threadIdx.x + blockIdx.y * kThreads; t < n_rope_heads * half;
          t += kThreads * gridDim.y) {
         const uint32_t h = t / half, i = t % half;
-        uint16_t* __restrict__ hd = qkv + (size_t)m * row_pitch + (size_t)h * head_dim;
+        uint16_t* __restrict__ hd = qkv + (size_t)m * row_pitch + (size_t)h * head_dim + rot_off;
         float inv = 1.0f / powf(theta, (float)(2 * i) / (float)den);
         float p = p0;
         if (plane) {
@@ -729,6 +729,7 @@ __device__ __forceinline__ void rope_body(R4D_ROPE_PARAMS) {
         float c, s;
         sincosf(ang, &s, &c);
         if (yarn.factor != 0.0f) { c *= yarn.magnitude; s *= yarn.magnitude; }
+        if (inverse) s = -s;
         const uint32_t i0 = gptj ? 2 * i : i;
         const uint32_t i1 = gptj ? 2 * i + 1 : i + half;
         const float x0 = bf16_to_f32(hd[i0]), x1 = bf16_to_f32(hd[i1]);
@@ -757,7 +758,8 @@ __global__ __launch_bounds__(kThreads) void rope_rows_kernel(
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t M,
     uint32_t head_dim, uint32_t n_rope_heads, uint32_t rot, uint32_t nfreq, int den, int gptj,
     float theta, float rscale, uint32_t row_pitch,
-    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane, RadYarn yarn, RadLlama3 l3) {
+    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane, RadYarn yarn, RadLlama3 l3,
+    uint32_t rot_off, int inverse) {
     const uint32_t half = rot / 2;
     const uint32_t rpb = kThreads / half;                 // rows a block; half <= kThreads
     const uint32_t m = blockIdx.x * rpb + threadIdx.x / half, i = threadIdx.x % half;
@@ -782,11 +784,12 @@ __global__ __launch_bounds__(kThreads) void rope_rows_kernel(
     float c, s;
     sincosf(ang, &s, &c);
     if (yarn.factor != 0.0f) { c *= yarn.magnitude; s *= yarn.magnitude; }
+    if (inverse) s = -s;
     const uint32_t i0 = gptj ? 2 * i : i;
     const uint32_t i1 = gptj ? 2 * i + 1 : i + half;
     uint16_t* __restrict__ row = qkv + (size_t)m * row_pitch;
     for (uint32_t h = 0; h < n_rope_heads; ++h) {
-        uint16_t* __restrict__ hd = row + (size_t)h * head_dim;
+        uint16_t* __restrict__ hd = row + (size_t)h * head_dim + rot_off;
         const float x0 = bf16_to_f32(hd[i0]), x1 = bf16_to_f32(hd[i1]);
         hd[i0] = f32_to_bf16(x0 * c - x1 * s);
         hd[i1] = f32_to_bf16(x0 * s + x1 * c);
@@ -1417,10 +1420,11 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
                        int gptj, float theta, float rscale, int row_pitch, int mode,
                        const int* sec, int n_sec, int plane, RadYarn yarn, long stream,
                        int nfreq = -1, RadLlama3 l3 = RadLlama3{}, bool rows_form = false,
-                       bool chain = false) {
+                       bool chain = false, int rot_off = 0, int inverse = 0) {
     if (!qkv || !pos) return -1;
     if (M <= 0 || head_dim <= 0 || n_rope_heads <= 0) return -2;
     if (rot <= 0 || rot > head_dim || (rot & 1)) return -3;
+    if (rot_off < 0 || rot_off + rot > head_dim) return -3;
     if (n_sec < 0 || n_sec > 3 || (n_sec && !sec)) return -3;
     if (!row_pitch) row_pitch = n_rope_heads * head_dim;
     const uint32_t pairs = (uint32_t)n_rope_heads * (uint32_t)(rot / 2);
@@ -1437,7 +1441,8 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
                            (hipStream_t)stream, (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)M,
                            (uint32_t)head_dim, (uint32_t)n_rope_heads, (uint32_t)rot,
                            (uint32_t)nfreq, (int)den, gptj, theta, rscale, (uint32_t)row_pitch, mode,
-                           s0, s1, s2, n_sec, (uint32_t)plane, yarn, l3);
+                           s0, s1, s2, n_sec, (uint32_t)plane, yarn, l3, (uint32_t)rot_off,
+                           inverse);
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
 #define R4D_ROPE(K_)                                                                             \
@@ -1445,7 +1450,7 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
                        (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)head_dim,                  \
                        (uint32_t)n_rope_heads, (uint32_t)rot, (uint32_t)nfreq, (int)den, gptj,   \
                        theta, rscale, (uint32_t)row_pitch, mode, s0, s1, s2, n_sec,              \
-                       (uint32_t)plane, yarn, l3)
+                       (uint32_t)plane, yarn, l3, (uint32_t)rot_off, inverse)
     if (chain) R4D_ROPE(r4dchain_rope);
     else       R4D_ROPE(rope_kernel);
 #undef R4D_ROPE
@@ -2739,13 +2744,19 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
     if (!rad_llama3_valid(l3) || (l3.factor != 0.0f && yarn.factor != 0.0f))
         return R4D_NO(RAD_E_INVAL);
     if (l3.factor != 0.0f && (mc == 4 || multi)) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long rot_off = r4d_geti_or(a, "rotary_offset", 0);
+    const long long inverse = r4d_geti_or(a, "inverse", 0);
+    if (inverse != 0 && inverse != 1) return R4D_NO(RAD_E_INVAL);
+    if (rot_off < 0 || rot_off + rot > head_dim) return R4D_NO(RAD_E_SHAPE);
+    if (den == head_dim && rot < head_dim && rot_off != 0) return R4D_NO(RAD_E_SHAPE);
     /* The Q and K heads rotate; the trailing V heads do not. */
     long long rot_l = rot, nfreq = rot / 2;
     if (den == head_dim && rot < head_dim && !multi && !gptj && mc == 0) rot_l = head_dim;
     return rope_launch(r4d_addr(qkv), r4d_addr(pos), (int)Mp, (int)head_dim,
                        (int)(n_head + n_head_kv), (int)rot_l, (int)den, gptj, theta, rscale,
                        (int)pitch, mc, sec, n_sec, plane, yarn, (long)(uintptr_t)s,
-                       (int)nfreq, l3, rows_form, r4d_geti_or(a, "chain", 0) != 0 && Mp <= 64) == 0
+                       (int)nfreq, l3, rows_form, r4d_geti_or(a, "chain", 0) != 0 && Mp <= 64,
+                       (int)rot_off, (int)inverse) == 0
         ? RAD_OK
         : RAD_E_DEVICE;
 }
