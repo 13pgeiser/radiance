@@ -10246,6 +10246,51 @@ TEST(kv_resolve_places_2052_claims_exactly_as_it_places_2048) {
 }
 
 
+/* A block id handed to a new sequence while the ring still holds its old owner's bytes. Under
+ * --kv-host-tokens ids come back from the free list all the time, and nothing invalidates the ring
+ * when one does: correctness rests on the writer (docs/KV-STREAMING.md §3.3). The new owner's
+ * store finds the block resident and writes the ring as well as the mirror, so the resolve's hit,
+ * which copies nothing, reads the new owner's token at every position it has written; the old
+ * owner's bytes survive only at positions the new owner has not reached, which its attention
+ * never reads. */
+TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring) {
+    /* int8 at head_dim 2, one kv head, block_size 2: 8 bytes a position, 16 a block. Block 1 is
+     * resident in ring slot 0, and both copies hold the old owner's bytes (0x55). */
+    T k(RAD_BF16, {1, 1, 2}); k.f({ 127, 64 });
+    T v(RAD_BF16, {1, 1, 2}); v.f({ -127, 2 });
+    T sm(RAD_I32, {1});       sm.n({ 2 });           /* the new owner's first token: block 1, pos 0 */
+    T res(RAD_I32, {2});      res.n({ -1, 0 });
+    T host(RAD_U8, {2, 16});
+    T kv(RAD_I8, {1, 1, 2, 8});
+    for (int i = 0; i < 16; ++i) { host.mem[(size_t)(16 + i)] = 0x55; kv.mem[(size_t)i] = 0x55; }
+    A a; a.t(k).t(v).t(sm).t(kv).t(res).t(host)
+          .i("M", 1).i("head_dim", 2).i("n_head_kv", 1).i("block_size", 2)
+          .s("kv_dtype", "i8");
+    CHECK_OK(run("kv_store_streamed", a));
+    const int t0[8] = { 127, 64, 129 /* -127 */, 2, 0x00, 0x3C, 0x00, 0x3C };
+
+    /* The attention's selection names block 1: a hit, no copy, rewritten to slot 0. */
+    KVF f(1, 2, 1, 1, 16);
+    for (int64_t i = 0; i < 32; ++i) f.host.mem[(size_t)i] = host.mem[(size_t)i];
+    for (int64_t i = 0; i < 16; ++i) f.pool.mem[(size_t)i] = kv.mem[(size_t)i];
+    f.res.n({ -1, 0 });
+    f.sblk.n({ 1 });
+    f.sst.n({ 0, 1 });
+    f.ctl.n({ 0, 0, 0, 0 });
+    f.sel.n({ 1 });
+    f.nsel.n({ 1 });
+    REQUIRE_EQ(f.call(), RAD_OK);
+    CHECK_ENTRIES(f.sel, 0);
+    CHECK_EQ(f.ctl.iat(4), 0);             /* no miss: nothing was copied over the slot */
+    /* Position 0, the one the new owner wrote and its attention reads, is its token in both
+     * copies; position 1 is still the old owner's, unread until the new owner writes it. */
+    for (int i = 0; i < 8; ++i) {
+        CHECK_EQ((int)f.slot(0, i), t0[i]);
+        CHECK_EQ((int)f.host.mem[(size_t)(16 + i)], t0[i]);
+        CHECK_EQ((int)f.slot(0, 8 + i), 0x55);
+    }
+}
+
 TEST(kv_resolve_refuses_a_selection_that_does_not_fit_the_maps) {
     KVF f(1, 8, 4, 2, 4);
     f.fill_host();

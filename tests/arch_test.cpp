@@ -2292,6 +2292,50 @@ TEST(the_declared_slot_ceiling_covers_a_ring_raised_to_one_decode_step) {
     CHECK_EQ(resolve_slots(b2), blocks);
 }
 
+/* --kv-host-tokens: the id space the engine sizes the residency map and the mirror row for is the
+ * budget in whole blocks (kvstream_id_blocks), and the resolve refuses a map shorter than the
+ * `blocks` it was declared with, so the declaration follows the budget. A budget at or above every
+ * sequence's context is the context; the ring's ceiling is clamped to the smaller id space. */
+TEST(the_declared_id_space_is_the_host_token_budget) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuildCtx c = build_ctx(0, 1);
+    c.max_tok = 64; c.max_seqs = 4; c.max_spec = 3; c.max_ctx = 200000;
+    c.kv_resident_blocks = 32768;
+    RadBuilder full;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&full, &meta, &c), RAD_OK);
+    int64_t blocks = 0, bbytes = 0, pitch = 0;
+    resolve_geom(full, &blocks, &bbytes, &pitch);
+    REQUIRE(blocks > 0);
+    /* The group's page, from the context the declaration states: max_seqs x max_ctx / page. */
+    const int64_t bs = c.max_seqs * c.max_ctx / blocks;
+    REQUIRE(bs > 0);
+    REQUIRE_EQ(blocks * bs, c.max_seqs * c.max_ctx);
+
+    c.kv_host_tokens = 300000 + 1;                    /* rounded up to a whole block */
+    RadBuilder b;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+    int64_t got = 0, gb = 0, gp = 0;
+    resolve_geom(b, &got, &gb, &gp);
+    CHECK_EQ(got, (300000 + 1 + bs - 1) / bs);
+    CHECK_EQ(gb, bbytes);
+    CHECK_EQ(resolve_slots(b), std::min(got, c.max_seqs * (1 + c.max_spec) * gp));
+
+    /* At or above the context the budget is the context. */
+    c.kv_host_tokens = c.max_seqs * c.max_ctx;
+    RadBuilder b2;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b2, &meta, &c), RAD_OK);
+    resolve_geom(b2, &got, &gb, &gp);
+    CHECK_EQ(got, blocks);
+
+    /* A budget smaller than one step's selection clamps the ring's ceiling to it. */
+    c.kv_host_tokens = 100 * bs;
+    RadBuilder b3;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b3, &meta, &c), RAD_OK);
+    resolve_geom(b3, &got, &gb, &gp);
+    CHECK_EQ(got, (int64_t)100);
+    CHECK_EQ(resolve_slots(b3), (int64_t)100);
+}
+
 /* A streamed group's prefill stage: every layer's mirror row is copied into the one-layer stage
  * view after that layer's store and before its attention, in layer order. The stage is the whole
  * context at identity addressing, so the attention reads block ids straight out of it and issues

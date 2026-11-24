@@ -8368,6 +8368,296 @@ TEST(an_entry_with_a_streamed_group_is_never_demoted) {
     f.pc.set_tiers(nullptr);
 }
 
+/* ------------------------------------------------------------------ --kv-host-tokens
+ * A streamed group's id space is max_seqs full contexts by default: 32 sequences of 409 600 tokens
+ * of Flash-Next is 13.1M tokens, about 335 GiB of pinned mirror over four ranks, which no host
+ * has. --kv-host-tokens sizes it for the tokens every sequence shares instead (kvstream_id_blocks);
+ * the allocator, the mirror, the maps, the stage, the ceiling and the dense-read floor beside it
+ * all read that one number. */
+TEST(a_host_token_budget_sizes_the_streamed_id_space_mirror_maps_and_stage) {
+    /* The one helper: the context, or the budget in whole blocks when that is smaller. */
+    CHECK_EQ(kvstream_id_blocks(16, 1024, 8, 0), (int64_t)512);
+    CHECK_EQ(kvstream_id_blocks(16, 1024, 8, 2048), (int64_t)128);
+    CHECK_EQ(kvstream_id_blocks(16, 1024, 8, 2049), (int64_t)129);     /* whole blocks, up */
+    CHECK_EQ(kvstream_id_blocks(16, 1024, 8, 1 << 30), (int64_t)512);  /* above: the context */
+
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    f.cfg.max_ctx = 1024;                       /* 8 x 1024 tokens = 512 blocks of context */
+    f.cfg.kv_host_tokens = 2048;                /* 128 blocks, shared by all eight */
+    CHECK_OK(configure_pools(f.pools, f.cfg));
+    f.kv.cap_resident_tokens(G_FULL, 64);       /* a ring of four blocks */
+    CHECK_OK(f.kv.plan_groups(hybrid_groups(false), f.cfg));
+    const KVGroupPlan* p0 = f.kv.plan(G_FULL);
+    REQUIRE(p0 != nullptr);
+    const int64_t page = p0->bytes_per_block;
+
+    /* What bring-up gates and pins, and what the budget probe prices: the budget, not the context. */
+    const KVManager::StreamCost cost = f.kv.stream_cost();
+    CHECK_EQ(cost.groups, (int64_t)1);
+    CHECK_EQ(cost.host_bytes, 128 * page);
+    CHECK_EQ(cost.map_bytes, kvstream_map_bytes(128, 4, 2));
+    CHECK_EQ(f.kv.ceiling(1024),
+             f.kv.fixed_bytes() + kv_ceiling_bytes(*p0, 128, 4) + kvstream_map_bytes(128, 4, 2));
+
+    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
+    CHECK_OK(f.kv.carve(f.pools.kv()));
+    const KVGroupPlan* p = f.kv.plan(G_FULL);
+    CHECK(p->streamed());
+    CHECK_EQ(p->n_blocks, (int64_t)128);         /* the allocator's ids, refcounts, free list */
+    CHECK_EQ(p->n_slots, (int64_t)4);
+    CHECK_EQ(p->depth, (int64_t)1);
+    CHECK_EQ(f.kv.total_blocks(G_FULL), (int64_t)128);
+    CHECK_EQ(f.kv.pool_bytes_carved(G_FULL), std::max(4 * page, 128 * p->layer_bytes_per_block()));
+    const KVManager::StreamMap* m = f.kv.stream_map(G_FULL);
+    REQUIRE(m != nullptr);
+    CHECK_EQ(m->host_bytes, 128 * page);
+    CHECK_EQ(m->host_layer_stride, 128 * m->block_bytes);
+    CHECK_EQ(m->slots, (int64_t)4);
+    /* The stage view is one layer of the budget, addressed by block id like the mirror's row. */
+    KVPoolBinding b;
+    kv_bind_views(*p, &b);
+    CHECK(b.has_stage);
+    CHECK_EQ(b.stage.shape0, (int64_t)128);
+    CHECK_EQ(b.stage.bytes, 128 * p->layer_bytes_per_block());
+
+    /* Two full-length sequences spend the budget; a third gets RAD_E_FULL, not an id past the
+     * mirror, and an id one of them gives back is handed out again. */
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 1024));
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.ensure(2, 1024));
+    CHECK_EQ(f.kv.held_blocks(G_FULL), (int64_t)128);
+    for (uint64_t id : { 1ull, 2ull })
+        for (int32_t blk : f.kv.block_table(id, G_FULL)) CHECK(blk >= 0 && blk < 128);
+    const int32_t first_of_1 = f.kv.block_table(1, G_FULL)[0];
+    CHECK_OK(f.kv.add_sequence(3));
+    CHECK_EQ(f.kv.ensure(3, 16), RAD_E_FULL);
+    CHECK(f.kv.block_table(3, G_FULL).empty());  /* a refusal leaves the sequence as it was */
+    f.kv.free_sequence(1);
+    CHECK_OK(f.kv.ensure(3, 16));
+    REQUIRE_EQ(f.kv.block_table(3, G_FULL).size(), 1u);
+    CHECK_EQ(f.kv.block_table(3, G_FULL)[0], first_of_1);   /* the lowest free id goes out first */
+    f.kv.free_stream(rad_malloc_allocator());
+
+    /* A budget above the context is the context: nothing is gained by asking for more. */
+    {
+        Fixture g;
+        g.cfg.checkpoint_slots = 0;
+        g.cfg.max_ctx = 1024;
+        g.cfg.kv_host_tokens = 1 << 30;
+        g.kv.cap_resident_tokens(G_FULL, 64);
+        CHECK_OK(g.kv.plan_groups(hybrid_groups(false), g.cfg));
+        CHECK_EQ(g.kv.stream_cost().host_bytes, 512 * g.kv.plan(G_FULL)->bytes_per_block);
+    }
+    /* And a budget is inert where nothing streams: no ring, no mirror, the ordinary carve. */
+    {
+        Fixture g;
+        g.cfg.checkpoint_slots = 0;
+        g.cfg.max_ctx = 1024;
+        g.cfg.kv_host_tokens = 2048;
+        CHECK_OK(g.build(false));
+        CHECK(!g.kv.plan(G_FULL)->streamed());
+        CHECK_EQ(g.kv.stream_cost().groups, (int64_t)0);
+        CHECK(g.kv.plan(G_FULL)->n_blocks > 128);    /* the card's split, not the budget */
+    }
+}
+
+/* The indexer's block keys are read over every live block each step, so they stay resident; while
+ * their sibling streams, their floor is the sibling's id space, so the two groups run out at the
+ * same token count. Under --kv-host-tokens that is the budget: funding every sequence at full
+ * length would spend VRAM on keys for blocks the mirror can never hold, and a pool sized for the
+ * budget would be refused. */
+TEST(the_dense_read_floor_runs_out_at_the_host_token_budget) {
+    std::vector<KVGroupInfo> groups = hybrid_groups();
+    groups.push_back(paged_group("bkey", RAD_KV_FULL, 2, 4, { 6, 7 }));
+    groups.back().dense_read = true;
+    auto planned = [&](Fixture& f, int64_t budget) {
+        f.cfg.checkpoint_slots = 0;
+        f.cfg.max_seqs = 4;
+        f.cfg.max_ctx = 65536;                     /* 262 144 tokens at full length */
+        f.cfg.kv_host_tokens = budget;
+        CHECK_OK(f.kv.plan_groups(groups, f.cfg));
+        f.kv.cap_resident_tokens(G_FULL, 64);
+    };
+    Fixture f;
+    planned(f, 100000);
+    Fixture full;
+    planned(full, 0);
+    const int64_t need = f.kv.pool_mib_for_tokens(f.cfg.max_ctx, 512);
+    const int64_t need_full = full.kv.pool_mib_for_tokens(full.cfg.max_ctx, 512);
+    REQUIRE(need > 0);
+    REQUIRE(need_full > 0);
+    CHECK(need < need_full);
+    /* What the pool pages is the budget: the report's and the rank cap's token count. */
+    CHECK_EQ(f.kv.paged_tokens(need << 20), (int64_t)100000);
+    CHECK_EQ(full.kv.paged_tokens(need_full << 20), (int64_t)65536);
+
+    f.cfg.vram_kv_mib = need;
+    CHECK_OK(configure_pools(f.pools, f.cfg));
+    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
+    CHECK_OK(f.kv.carve(f.pools.kv()));
+    const KVGroupPlan* bkey = f.kv.plan(3);
+    const KVGroupPlan* attn = f.kv.plan(G_FULL);
+    REQUIRE(bkey != nullptr);
+    CHECK(!bkey->streamed());
+    CHECK(attn->streamed());
+    CHECK_EQ(bkey->n_blocks, (int64_t)(100000 / 4));
+    CHECK_EQ(attn->n_blocks, (int64_t)(100000 / 16));
+    CHECK_EQ(bkey->n_blocks * bkey->block_size, attn->n_blocks * attn->block_size);
+    /* The ceiling the budget probe sizes the card from: both groups at the budget, the maps for
+     * its ids. */
+    CHECK_EQ(f.kv.ceiling(f.cfg.max_ctx),
+             f.kv.fixed_bytes() + kv_ceiling_bytes(*attn, 6250, 4) +
+                 25000 * bkey->bytes_per_block + kvstream_map_bytes(6250, 4, 2));
+    CHECK(f.kv.ceiling(f.cfg.max_ctx) < full.kv.ceiling(full.cfg.max_ctx));
+    f.kv.free_stream(rad_malloc_allocator());
+
+    /* The pool sized for the budget does not hold every sequence's floor: without the budget the
+     * same card is refused by the window check, which names the flag that would have fit it. */
+    full.cfg.vram_kv_mib = need;
+    CHECK_OK(configure_pools(full.pools, full.cfg));
+    CHECK_OK(full.kv.alloc_stream(rad_malloc_allocator(), full.pools.kv()));
+    int rc = RAD_OK;
+    const std::string log = stderr_of([&] { rc = full.kv.carve(full.pools.kv()); });
+    CHECK_EQ(rc, RAD_E_NOMEM);
+    CHECK(has(log, "4 sequences x 65536 tokens"));
+    CHECK(has(log, "--kv-host-tokens"));
+    full.kv.free_stream(rad_malloc_allocator());
+}
+
+/* What bring-up makes of --kv-host-tokens: refused under one full-length conversation plus a step
+ * (the longest prompt the server advertises would never be admitted beside anything), and ignored
+ * with one warning where nothing streams (no --kv-resident, or a ring that covers the budget). */
+TEST(a_host_token_budget_is_refused_below_one_conversation_and_ignored_where_nothing_streams) {
+    std::vector<KVGroupInfo> groups = hybrid_groups();
+    groups[G_FULL].bytes_per_block = 2048;
+    const Program prog = stream_program(groups[G_FULL], 8);   /* one step selects 4 x 8 blocks */
+    Config c = small_config();
+    c.checkpoint_slots = 0;
+    c.max_seqs = 4;
+    c.max_ctx = 65536;
+    c.max_tok = 2048;
+    c.n_spec = 0;
+    c.kv_resident = 32768;
+    KVStreamSetup s;
+    int rc = RAD_OK;
+
+    c.kv_host_tokens = 65536 + 2047;
+    std::string log = stderr_of([&] { rc = kvstream_configure(c, 65536, groups, prog, &s); });
+    CHECK_EQ(rc, RAD_E_INVAL);
+    CHECK(has(log, "--kv-host-tokens 67583 is below one --max-model-len 65536 conversation plus "
+                   "one step of --max-num-batched-tokens 2048 (67584 tokens)"));
+    CHECK_EQ(s.group, (int32_t)-1);
+    {
+        /* The budget probe refuses it first, before a pool is sized from it. */
+        KVManager probe;
+        CHECK_OK(probe.plan_groups(groups, c));
+        log = stderr_of([&] { rc = kvstream_cap_probe(probe, c, prog, 65536); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(has(log, "--kv-host-tokens 67583 is below"));
+    }
+
+    /* One conversation plus a step streams, over an id space of the budget. */
+    c.kv_host_tokens = 65536 + 2048;
+    log = stderr_of([&] { rc = kvstream_configure(c, 65536, groups, prog, &s); });
+    CHECK_OK(rc);
+    CHECK(!has(log, "kv-host-tokens"));
+    CHECK_EQ(s.group, (int32_t)G_FULL);
+    CHECK_EQ(s.ctx_blocks, (int64_t)(67584 / 16));
+    CHECK_EQ(s.stage_blocks, (int64_t)(67584 / 16));
+    CHECK_EQ(s.host_tokens, (int64_t)67584);
+    CHECK_EQ(s.context_tokens, (int64_t)(4 * 65536));
+    CHECK_EQ(s.ring_blocks, (int64_t)(32768 / 16));
+    {
+        KVManager probe;
+        CHECK_OK(probe.plan_groups(groups, c));
+        CHECK_OK(kvstream_cap_probe(probe, c, prog, 65536));
+        CHECK(c.kv_streams);
+        CHECK_EQ(probe.stream_cost().host_bytes, (int64_t)(67584 / 16) * 2048);
+        KVStreamHostUse use;
+        kvstream_host_add(&use, probe);
+        const std::string rep = stderr_of([&] { kvstream_report(s, use, 1); });
+        CHECK(has(rep, "67584 tokens shared by every sequence (--kv-host-tokens) of the 262144"));
+    }
+
+    /* A ring that covers the budget: nothing streams, and the budget says it sized nothing. */
+    c.kv_resident = 131072;
+    c.kv_host_tokens = 100000;
+    CHECK(!kvstream_ring_shape(c, 65536, 16).streams());
+    log = stderr_of([&] { rc = kvstream_configure(c, 65536, groups, prog, &s); });
+    CHECK_OK(rc);
+    CHECK_EQ(s.group, (int32_t)-1);
+    CHECK_EQ(s.stage_blocks, (int64_t)0);
+    CHECK(has(log, "--kv-host-tokens 100000 ignored: the ring (--kv-resident 131072) covers it"));
+    {
+        KVManager probe;
+        CHECK_OK(probe.plan_groups(groups, c));
+        CHECK_OK(kvstream_cap_probe(probe, c, prog, 65536));
+        CHECK(!c.kv_streams);
+        CHECK_EQ(probe.stream_cost().groups, (int64_t)0);
+    }
+
+    /* No ring asked for: ignored, by name. */
+    c.kv_resident = 0;
+    log = stderr_of([&] { rc = kvstream_configure(c, 65536, groups, prog, &s); });
+    CHECK_OK(rc);
+    CHECK_EQ(s.group, (int32_t)-1);
+    CHECK(has(log, "--kv-host-tokens 100000 ignored: --kv-resident is off"));
+
+    /* Above the context it is the context, and nothing reports a budget. */
+    c.kv_resident = 32768;
+    c.kv_host_tokens = (int64_t)1 << 30;
+    log = stderr_of([&] { rc = kvstream_configure(c, 65536, groups, prog, &s); });
+    CHECK_OK(rc);
+    CHECK_EQ(s.group, (int32_t)G_FULL);
+    CHECK_EQ(s.ctx_blocks, (int64_t)(4 * 65536 / 16));
+    CHECK_EQ(s.host_tokens, (int64_t)0);
+    /* One sequence: a budget of its whole context is the context, not a budget short of a step. */
+    c.max_seqs = 1;
+    c.kv_host_tokens = 65536;
+    CHECK_OK(kvstream_host_tokens_check(c, 65536));
+}
+
+/* Under a budget the prefix cache fills the streamed pool, and a new sequence takes its ids back:
+ * the oldest conversation goes first, tail first, so the head that later turns hit stays
+ * reachable and no unreachable tail keeps ids; the freed id is handed straight out again. */
+TEST(a_full_host_budget_gives_back_the_oldest_conversations_tail_first) {
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    f.cfg.max_ctx = 1024;
+    f.cfg.kv_host_tokens = 2048;                /* 128 blocks of 16 */
+    CHECK_OK(configure_pools(f.pools, f.cfg));
+    f.kv.cap_resident_tokens(G_FULL, 64);
+    CHECK_OK(f.kv.plan_groups(hybrid_groups(false), f.cfg));
+    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
+    CHECK_OK(f.kv.carve(f.pools.kv()));
+    REQUIRE_EQ(f.pc.configure(f.cfg, &f.kv, f.cfg.checkpoint_interval), RAD_OK);
+    REQUIRE(f.kv.plan(G_FULL)->streamed());
+
+    const auto one = tok_run(1000, 1024), two = tok_run(50000, 1024);
+    publish(f, 1, one, 1024);
+    const int32_t tail_of_one = f.kv.block_table(1, G_FULL).back();
+    f.kv.free_sequence(1);
+    publish(f, 2, two, 1024);
+    f.kv.free_sequence(2);
+    CHECK_EQ(f.kv.held_blocks(G_FULL), (int64_t)128);          /* the cache holds the budget */
+
+    CHECK_OK(f.kv.add_sequence(3));
+    CHECK_EQ(f.kv.ensure(3, 16), RAD_E_FULL);
+    CHECK_EQ(f.pc.evict_lru(1), (int64_t)1);
+    CHECK_OK(f.kv.ensure(3, 16));
+    CHECK_EQ(f.kv.block_table(3, G_FULL)[0], tail_of_one);
+
+    /* Conversation one lost its last block, not its head: a longer prompt still hits 63 blocks. */
+    std::vector<int32_t> again = tok_run(1000, 1040);
+    CHECK_EQ(f.pc.lookup(again, {}).n_attn_tokens, (int32_t)(63 * 16));
+    std::vector<int32_t> again2 = tok_run(50000, 1024);
+    again2.resize(1040, 7);
+    CHECK_EQ(f.pc.lookup(again2, {}).n_attn_tokens, (int32_t)1024);
+    f.kv.free_stream(rad_malloc_allocator());
+}
+
 RAD_TEST_MAIN()
 
 /* A streamed-only op exists only when the architecture's capability table says it can stream AND

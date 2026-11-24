@@ -1770,12 +1770,24 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
             else if (running_.empty() && took_.empty()) {
-                /* Nothing is running, so the next step will not free a block or a slot. A hit
-                 * kept from the previous bounce (n_computed > 0) can be what can_grow refuses;
-                 * drop it once. Still short: refuse, and the step loop fails this request
-                 * instead of parking every waiter behind kAdmitWait. */
-                if (r.n_computed > 0) undo_hit(s);
-                (void)kv_->release_idle_states();
+                /* Nothing is running, so the next step will not free a block or a slot. The
+                 * rounds above reclaim at most kEvictRounds x kEvictBlocks entries, less than a
+                 * long prompt needs from a cache that fills a large pool (a 370K-token prompt is
+                 * 92K four-token entries); with nothing running nothing waits on this thread, so
+                 * the cache gives way until the prompt fits or it holds nothing more to give.
+                 * A hit kept from the previous bounce (n_computed > 0) can be what can_grow
+                 * refuses; drop it once and reclaim again. Still short: refuse, and the step
+                 * loop fails this request instead of parking every waiter behind kAdmitWait. */
+                const auto drain = [&] {
+                    while (!fresh_prefill_can_fit(s) && cfg_.prefix_cache && pc_ &&
+                           pc_->evict(kEvictBlocks) > 0) {}
+                };
+                drain();
+                if (!fresh_prefill_can_fit(s) && r.n_computed > 0) {
+                    undo_hit(s);
+                    drain();
+                }
+                if (!fresh_prefill_can_fit(s)) (void)kv_->release_idle_states();
                 if (!fresh_prefill_can_fit(s)) {
                     idle_refuse_ = true;
                     return RAD_E_NOMEM;

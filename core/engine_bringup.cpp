@@ -1026,6 +1026,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.kv_resident_blocks = cfg_.kv_resident > 0 && cfg_.kv_resident < kStreamFloorTokens
                                 ? kStreamFloorTokens
                                 : cfg_.kv_resident;
+    /* --kv-host-tokens, only under a ring: the id space kv_resolve declares as `blocks`, which must
+     * be the residency map's length (KVStreamStore::context_blocks, kvstream_id_blocks). */
+    bc.kv_host_tokens = cfg_.kv_resident > 0 ? cfg_.kv_host_tokens : 0;
     /* A streamed-only op is declared only when the architecture streams and the flag asks
      * (kvstream_op_gated). */
     bc.kv_stream_ok = arch_probe_.kv_stream_ok;

@@ -914,6 +914,11 @@ struct Config {
      * (docs/KV-STREAMING.md). 0 is off; a ring that covers `max_seqs x max_ctx` streams nothing; a
      * ring below kStreamFloorTokens or one decode step's selection is raised to it. */
     int64_t kv_resident = 0;
+    /* --kv-host-tokens N: with --kv-resident, the tokens every sequence together keeps in the
+     * streamed group's host mirror; its block ids, mirror, maps and stage, and the dense-read
+     * floor beside it, are sized for N instead of max_seqs x max_ctx (kvstream_id_blocks). 0 is
+     * that product. Refused below max_ctx plus one step; ignored without --kv-resident. */
+    int64_t kv_host_tokens = 0;
     /* Derived: whether a group streams, set by kvstream_cap_probe before the pool is sized (a
      * streamed group's ceiling is its ring and stage, not its cache); the KV MiB rounding reads it. */
     bool kv_streams = false;

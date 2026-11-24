@@ -782,6 +782,9 @@ struct Geom {
     /* --kv-resident in tokens (RadBuildCtx::kv_resident_blocks), 0 when nothing streams: what
      * kv_resolve_declare states as the ring's depth. */
     int64_t kv_resident = 0;
+    /* --kv-host-tokens (RadBuildCtx::kv_host_tokens), 0 when not set: the streamed group's id
+     * space is this in whole blocks when that is under max_seqs x max_ctx (kv_resolve_declare). */
+    int64_t kv_host_tokens = 0;
     int     max_spec   = 0;
     /* Most rows the sampler can want in one step: one per sequence, or one per draft position per
      * sequence at a speculative verify. Bounds the logits buffer (at a 248K vocab, 63 MiB rather
@@ -1102,6 +1105,7 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.max_seqs  = c->max_seqs;
     g.max_ctx   = c->max_ctx;
     g.kv_resident = c->kv_resident_blocks;
+    g.kv_host_tokens = c->kv_host_tokens;
     g.max_spec  = c->max_spec;
     g.max_logit_rows = c->max_seqs * (c->max_spec > 0 ? c->max_spec + 1 : 1);
     if (g.max_logit_rows > c->max_tok) g.max_logit_rows = c->max_tok;
@@ -1274,7 +1278,10 @@ inline void kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {
 
 /* The `kv_resolve` a streamed group's block declares. None of its geometry is free:
  *
- *   blocks      the block-id space a selection can name: max_seqs sequences of the context;
+ *   blocks      the block-id space a selection can name: max_seqs sequences of the context, or
+ *               --kv-host-tokens in whole blocks when that is fewer (core/kvstream/plan.h,
+ *               kvstream_id_blocks): the residency map and the mirror row are that long, and the
+ *               resolve refuses a map shorter than its declaration;
  *   slots       the ring --kv-resident carves, in whole blocks, raised to one decode step's
  *               selection (max_seqs x (1 + n_spec) x sel_pitch) as kvstream_ring raises it, and
  *               at most `blocks`; the resolve is issued with the pool's depth, so declaring the
@@ -1292,7 +1299,9 @@ inline rad_op kv_resolve_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, r
     if (!rad_op_declared(b, "kv_resolve") || !sel || !nsel || sel_pitch <= 0) return 0;
     const int64_t bs     = rad_kv_block_size(b, kv);
     const int64_t bbytes = rad_kv_layer_bytes(b, kv);
-    const int64_t blocks = bs > 0 ? g.max_seqs * ((g.max_ctx + bs - 1) / bs) : 0;
+    int64_t blocks = bs > 0 ? g.max_seqs * ((g.max_ctx + bs - 1) / bs) : 0;
+    if (bs > 0 && g.kv_host_tokens > 0 && (g.kv_host_tokens + bs - 1) / bs < blocks)
+        blocks = (g.kv_host_tokens + bs - 1) / bs;
     if (bs <= 0 || bbytes <= 0 || blocks <= 0) return 0;
     const int64_t ring  = g.kv_resident > 0 ? (g.kv_resident + bs - 1) / bs : 0;
     const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;

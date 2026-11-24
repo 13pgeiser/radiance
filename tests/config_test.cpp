@@ -620,6 +620,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-cache-dtype", { "i8" } },
         { "--state-cache-dtype", { "f16" } },
         { "--kv-resident", { "65536" } },
+        { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
@@ -1003,6 +1004,21 @@ TEST(kv_resident_is_the_whole_switch_and_its_ring_is_whole_tokens) {
     CHECK_EQ(parse({ "--kv-resident", "0" }, &c), RAD_OK);
     CHECK_EQ(c.kv_resident, 0ll);
     CHECK_EQ(parse({ "--kv-resident", "-1" }, &c), RAD_E_INVAL);
+}
+
+/* --kv-host-tokens is whole tokens, 0 (every sequence at full length) by default; what it may be
+ * against --max-model-len is decided at startup, with the group in hand (kvstream_configure). */
+TEST(kv_host_tokens_is_whole_tokens_and_off_by_default) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.kv_host_tokens, 0ll);
+    Config c;
+    CHECK_EQ(parse({ "--kv-resident", "65536", "--kv-host-tokens", "1200000" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_host_tokens, 1200000ll);
+    CHECK_EQ(parse({ "--kv-host-tokens", "0" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_host_tokens, 0ll);
+    CHECK_EQ(parse({ "--kv-host-tokens", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--kv-host-tokens", "lots" }, &c), RAD_E_INVAL);
 }
 
 /* The embedding takes ram (default) or vram; the n-gram table takes auto (default), vram, ram or

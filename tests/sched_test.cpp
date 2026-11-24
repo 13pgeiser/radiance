@@ -6777,6 +6777,67 @@ TEST(an_admission_short_of_blocks_takes_them_from_the_cache) {
     CHECK(f.pc.holds.empty());
 }
 
+/* A long prompt into a pool the cache fills, with nothing running: the admission rounds reclaim
+ * at most kEvictRounds x kEvictBlocks entries, fewer than such a prompt needs from a large pool of
+ * small entries (a 370K-token prompt under --kv-host-tokens is 92K four-token entries). Nothing
+ * runs to free the rest, so the idle engine must keep reclaiming rather than fail a request the
+ * pool holds once the cache gives way. */
+TEST(an_idle_admission_reclaims_the_cache_past_the_round_bound) {
+    Fixture f;
+    f.build(/*blocks=*/600, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/16384);
+    f.prog.meta.n_ctx_train = 16384;
+    f.cfg.prefill_room_gate = true;
+    CHECK_OK(f.start());
+    f.pc.seed(590 * 16);                             /* 590 of 600 blocks held by the cache */
+    f.pc.attn = 0;                                   /* none of them is this prompt */
+    f.pc.evict_frees = true;
+    f.pc.evict_grant = 1 << 20;
+    f.pc.evict_per_call = 1;                         /* 256 rounds free 256 blocks */
+    const uint64_t a = f.submit(8000, 8);            /* 501 blocks with its first token */
+    REQUIRE(a != 0);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK(f.pc.evict_calls > 256);
+}
+
+/* A full KV budget is shared like a full pool: the cache gives its blocks back before a running
+ * request is preempted, and only then does the lowest-priority request go. */
+TEST(a_full_kv_budget_gives_back_the_cache_before_it_preempts_the_lowest_priority) {
+    Fixture f;
+    f.build(/*blocks=*/22, /*states=*/64);
+    CHECK_OK(f.start());
+    f.pc.seed(32);                                   /* two blocks held by a finished conversation */
+    f.pc.attn = 0;
+    f.pc.evict_frees = true;
+    f.pc.evict_grant = 1 << 20;
+
+    const uint64_t a = f.submit(160, 64, /*priority=*/0);
+    const uint64_t b = f.submit(160, 64, /*priority=*/5);
+    REQUIRE(a && b);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), (size_t)2);
+    f.commit_plain();
+    CHECK_EQ(f.kv.available_blocks(0), (int64_t)0);
+
+    /* Both reach a block boundary with the pool full: the cache's two blocks go, nobody is
+     * preempted. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), (size_t)2);
+    CHECK(f.pc.evict_calls >= 1);
+    CHECK(f.pc.seeded[0].empty());
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+    f.commit_plain();
+
+    /* At the next boundary the cache has nothing left: the lowest priority gives way. */
+    for (int i = 0; i < 32 && f.sch.metrics().preemptions == 0; ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ(f.sch.metrics().preemptions, 1);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+}
+
 /* A refused admission holds what its restore brought back and lets go once the request is gone,
  * so the next attempt finds the chain on the card instead of copying it again. */
 TEST(a_refused_admission_holds_its_chain_until_the_request_goes) {

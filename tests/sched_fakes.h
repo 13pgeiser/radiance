@@ -508,6 +508,7 @@ struct FakePC : IPrefixCache {
         ++evict_calls;
         if (evict_grant <= 0) return 0;
         int64_t took = n < evict_grant ? n : evict_grant;
+        if (evict_per_call > 0 && took > evict_per_call) took = evict_per_call;
         if (evict_frees) {
             /* An entry is one block in every cached group: give that many back to the pool. */
             int64_t have = seeded.empty() ? 0 : (int64_t)seeded[0].size();
@@ -523,6 +524,9 @@ struct FakePC : IPrefixCache {
         return took;
     }
     bool evict_frees = false;    /* evict() returns the seeded blocks to the pool */
+    /* Nonzero: at most this many entries a call, as a cache whose entries are smaller than the
+     * scheduler's batch gives back (a four-token entry against kEvictBlocks). */
+    int64_t evict_per_call = 0;
     std::vector<uint64_t> holds, releases;
     void hold(const Request& r) override { holds.push_back(r.id); }
     void release(const Request& r) override { releases.push_back(r.id); }

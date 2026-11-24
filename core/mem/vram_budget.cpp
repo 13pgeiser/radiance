@@ -58,6 +58,24 @@ int64_t vram_budget_rank_spare_mib(const Config& cfg, const std::vector<VramFact
     return std::max<int64_t>((rank_room(cfg, per_rank[rank], rank) - least) / kMiB, 0);
 }
 
+/* The full-length sessions the ceiling prices: --max-num-seqs, or under a streamed
+ * --kv-host-tokens the sessions that budget holds (kvstream_id_blocks sizes the streamed group and
+ * its dense-read sibling for it, so the ceiling is the budget, not every sequence). */
+static bool ceiling_budgeted(const Config& cfg) {
+    return cfg.kv_streams && cfg.kv_host_tokens > 0 && cfg.max_ctx > 0 &&
+           cfg.kv_host_tokens < cfg.max_seqs * cfg.max_ctx;
+}
+static std::string ceiling_case(const Config& cfg) {
+    if (ceiling_budgeted(cfg))
+        return fmt("--kv-host-tokens %lld shared by %lld sequences of up to %lld tokens",
+                   (long long)cfg.kv_host_tokens, (long long)cfg.max_seqs, (long long)cfg.max_ctx);
+    return fmt("%lld sequences all at %lld tokens", (long long)cfg.max_seqs, (long long)cfg.max_ctx);
+}
+static double ceiling_sessions(const Config& cfg) {
+    if (ceiling_budgeted(cfg)) return (double)cfg.kv_host_tokens / (double)cfg.max_ctx;
+    return (double)cfg.max_seqs;
+}
+
 /* The resolver. `log` is false for vram_budget_trial, whose split may never be used, so its
  * refusals must not print as startup failures. */
 static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudget* out, bool log) {
@@ -327,11 +345,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * The real limit, that one max-length sequence fits, is checked in configure_kv
      * (core/engine_bringup.cpp). */
     if (log && b.kv_ceiling > 0 && cfg.max_ctx > 0)
-        RAD_INFO("kv: the pool backs %.0f%% of the worst case (%lld sequences all at %lld tokens), "
-                 "%.1f full-length sessions; a larger --host-pool-mib gives the cache more",
-                 100.0 * paged_share(b),
-                 (long long)cfg.max_seqs, (long long)cfg.max_ctx,
-                 (double)cfg.max_seqs * paged_share(b));
+        RAD_INFO("kv: the pool backs %.0f%% of the worst case (%s), %.1f full-length sessions; a "
+                 "larger --host-pool-mib gives the cache more",
+                 100.0 * paged_share(b), ceiling_case(cfg).c_str(),
+                 ceiling_sessions(cfg) * paged_share(b));
     /* Rounding the weights up claims up to a MiB the split did not hand out; take it back from
      * the cache so the headroom stays whole. */
     cfg.vram_weights_mib = to_mib_up(b.weights);
@@ -403,23 +420,22 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             ? " -- the whole expert plane is resident, so more would do nothing" : "",
         humanb(b.kv).c_str(), 100.0 * (double)b.kv / ela,
         (b.kv_ceiling > 0 && b.kv >= b.kv_ceiling)
-            ? fmt(" -- backs %lld sequences all at %lld tokens at once, which is the worst case and\n"
+            ? fmt(" -- backs %s at once, which is the worst case and\n"
                   "                                  more would be unusable",
-                  (long long)cfg.max_seqs, (long long)cfg.max_ctx).c_str()
+                  ceiling_case(cfg).c_str()).c_str()
             : (b.kv_ceiling > 0
                    /* Given as a session count, comparable with --max-num-seqs. Sessions, not
                     * running requests: prefix caching holds a finished sequence's blocks for the
                     * next turn, so multi-turn demand is live sessions. When they do not fit, the
                     * cache evicts prefixes and the next turn re-prefills its whole context
                     * (radiance:prefix_cache_evictions_total). */
-                   ? fmt(" -- %.0f%% backing of the %lld x %lld worst case: %.1f full-length\n"
+                   ? fmt(" -- %.0f%% backing of the worst case (%s): %.1f full-length\n"
                          "                                  sessions. With prefix caching a "
                          "finished sequence's blocks stay held\n"
                          "                                  for reuse, so the demand is live "
                          "sessions, not running requests",
-                         100.0 * paged_share(b),
-                         (long long)cfg.max_seqs, (long long)cfg.max_ctx,
-                         (double)cfg.max_seqs * paged_share(b)).c_str()
+                         100.0 * paged_share(b), ceiling_case(cfg).c_str(),
+                         ceiling_sessions(cfg) * paged_share(b)).c_str()
                    : ""),
         b.unusable > 0
             ? fmt("    unusable         %10s   neither side could take it: both are at their "

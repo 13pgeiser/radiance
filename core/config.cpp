@@ -109,6 +109,11 @@ static const Flag g_flags[] = {
     "                                    off). Raised to 32768 and to what one decode step selects;\n"
     "                                    a ring that covers the context (sequences x\n"
     "                                    --max-model-len) streams nothing" },
+    { "--kv-host-tokens",     "N",      "with --kv-resident: the tokens all sequences together keep in\n"
+    "                                    the streamed group's host mirror (0, the default, is\n"
+    "                                    --max-num-seqs x --max-model-len). At least --max-model-len\n"
+    "                                    plus one step; a full mirror evicts the prefix cache, then\n"
+    "                                    preempts" },
     { "--host-pool-mib",      "N",      "pinned host tier for weights, in all: the ranks of a model\n"
     "                                    pin equal shares of it (N / --tp each)" },
     { "--host-headroom-mib",  "N",      "host RAM to leave free for the system when radiance\n"
@@ -791,6 +796,7 @@ int config_parse(int argc, char** argv, Config* c) {
             c->state_cache_dtype = v;
         }
         else if (S("--kv-resident"))           { if (!num(0, INT64_MAX, &c->kv_resident)) return RAD_E_INVAL; }
+        else if (S("--kv-host-tokens"))        { if (!num(0, INT64_MAX, &c->kv_host_tokens)) return RAD_E_INVAL; }
         else if (S("--host-pool-mib"))         { if (!num(0, INT64_MAX, &c->host_pool_mib)) return RAD_E_INVAL; pool_all = true; }
         else if (S("--embedding-placement") || S("--ngram-placement")) {
             const bool emb = S("--embedding-placement");
@@ -1776,6 +1782,9 @@ const ShowRow kShow[] = {
     { "--state-cache-dtype",  [](const Config& c) { return c.state_cache_dtype; } },
     { "--kv-resident",        [](const Config& c) {
           return c.kv_resident > 0 ? num(c.kv_resident) : std::string("0 (off)"); } },
+    { "--kv-host-tokens",     [](const Config& c) {
+          return c.kv_host_tokens > 0 ? num(c.kv_host_tokens)
+                                      : std::string("0 (--max-num-seqs x --max-model-len)"); } },
     { "--host-pool-mib",      [](const Config& c) { return num(c.host_pool_mib * std::max(c.tp, 1)); } },
     { "--host-headroom-mib",  [](const Config& c) { return num(c.host_headroom_mib); } },
     { "--embedding-placement", [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); } },

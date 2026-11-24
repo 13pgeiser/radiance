@@ -303,6 +303,16 @@ typedef struct RadBuildCtx {
      * max_tok rows. 0, the zero-initialised default, keeps the interval-tall passes. A plugin
      * without such a pass ignores it. */
     int      span_pass_step;
+
+    /* ---- appended in ABI 44 (a host token budget for a streamed group) */
+    /* --kv-host-tokens, 0 when not set or when nothing streams: the tokens every sequence together
+     * keeps in a streamed group's host mirror. The group's block-id space is then this many tokens
+     * in whole blocks when that is fewer than max_seqs x max_ctx, and a plugin states that as its
+     * `kv_resolve`'s `blocks` (the engine sizes the residency map and the mirror row from it; a
+     * larger declaration is refused at the first resolve, or walks past the map on an overflow).
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    int64_t  kv_host_tokens;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */

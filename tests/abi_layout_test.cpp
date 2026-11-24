@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 43 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 43, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 44 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 44, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -222,7 +222,13 @@ TEST(rad_yarn_is_the_same_function_in_c_and_cpp) {
  * built against these headers reads it from. */
 TEST(the_span_pass_field_is_appended_past_the_build_contexts_end) {
     CHECK_EQ(offsetof(RadBuildCtx, span_pass_step), (size_t)200);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)208);
+}
+
+/* ABI 44: --kv-host-tokens sits past the build context's old end (208), where a plugin built
+ * against these headers reads it and one built against the older struct reads nothing. */
+TEST(the_host_token_budget_is_appended_past_the_build_contexts_end) {
+    CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)208);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)216);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape

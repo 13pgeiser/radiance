@@ -1206,11 +1206,27 @@ RAM, and the VRAM it gave up went to the expert slab.
   At or above `max-num-seqs` x `max-model-len` the ring covers the context and nothing streams.
 - Cost: the ring at the cache's per-token bytes for every layer (6.05 KiB a token a rank at i8 on
   two ranks: 194 MiB at 32 768), the prefill stage, one layer of the retained context (516 B a token
-  a rank), and the host copy of `max-num-seqs` x `max-model-len` tokens per rank. The VRAM pool
-  is the larger of ring and stage, not their sum.
+  a rank), and the host copy of `max-num-seqs` x `max-model-len` tokens per rank (or
+  `kv-host-tokens`, below). The VRAM pool is the larger of ring and stage, not their sum.
 - Models: Qwen3.8-Flash-Next (`qwen4exp_fp8`) with a bf16 or i8 cache and GLM-5.3-Flash
   (`glm5next`) with a bf16 or fp8 one. Anywhere else the key is ignored with one warning and
   every block stays on the card.
+- `kv-host-tokens: N` sizes the host copy for N tokens shared by every sequence instead of
+  `max-num-seqs` x `max-model-len`: many sequences with a long `max-model-len` would otherwise ask
+  for more pinned RAM than the host has (32 x 409 600 tokens of Flash-Next is about 335 GiB over
+  four ranks). The indexer's block keys, which stay on the card, are sized for the same N, as is the
+  prefill stage (together about 1.3 KiB of VRAM a token a rank at `tp: 2`). When the N tokens are in
+  use, a request that needs more takes them back from the prefix cache, oldest first, and then
+  preempts the lowest-priority running request, as a full VRAM pool does. N must be at least
+  `max-model-len` plus one step of `max-num-batched-tokens`, or startup refuses it; without
+  `kv-resident`, or at or under the ring (nothing streams), it is ignored with one warning.
+
+  ```yaml
+      max-model-len: 409600
+      max-num-seqs: 32
+      kv-resident: 32768
+      kv-host-tokens: 1200000   # ~30 GiB of host copy over four ranks instead of ~335
+  ```
 - The prefix cache's host tier (`prefix-cache-mib`) is turned off while a group streams; prefix
   hits still work from VRAM (§4.8).
 - The startup receipt's `kv streaming:` lines name the ring, the stage and the host copy;
@@ -2655,6 +2671,7 @@ purpose:
 | `state-cache-dtype: T` | f32 | `f32` or `f16`: the recurrent (delta-net) state cache; f16 halves the state memory and is lossy, `qwen35` plugins only (§4.4) |
 | `host-pool-mib: N` | 0 | pinned host tier for weights, in all: the ranks of a model pin equal shares of it (N / `tp` each) |
 | `kv-resident: N` | 0 (off) | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing. Ignored with a warning on an architecture that cannot stream (§4.4.1, [KV-STREAMING.md](KV-STREAMING.md)) |
+| `kv-host-tokens: N` | 0 (`max-num-seqs` x `max-model-len`) | with `kv-resident`: the tokens every sequence together keeps in the streamed group's host copy (and in the indexer beside it). At least `max-model-len` plus one step of `max-num-batched-tokens`; when they are in use the prefix cache gives way, then the lowest-priority request is preempted. Ignored with a warning without `kv-resident` or under a ring that covers it (§4.4.1) |
 | `memory.host-headroom-mib: N` | 4096 | host RAM left free for the system when startup pins host memory, kept for the unpooled allocations, staging and page cache (§4.3). A snapshot store's floor takes back the shortfall from it, down to 1 GiB, rather than come up with none (`checkpoint-slots`, §4.8) |
 | `embedding-placement: WHERE` | ram | `ram` or `vram`: the token embedding pinned in host memory beside `host-pool-mib` and read in place, or on the card (§4.3) |
 | `ngram-placement: WHERE` | auto | `auto`, `vram`, `ram` or `disk`: an n-gram table on the card, as a copy in RAM made at load and read by the card, or read from the container (§4.3); `ram=DIR` shares the RAM copy between engines, `disk=DIR` reads the table from its own file in `DIR` |
