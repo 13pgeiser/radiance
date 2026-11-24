@@ -10463,6 +10463,88 @@ TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring) {
     }
 }
 
+/* The same reuse under the rotated caches (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h), whose
+ * streamed rows are whole codec rows (the nibbles, at i6r the high pairs, the two scales) rather
+ * than codes a dim: the new owner's token at block 1 position 0 lands as the codec's bytes in the
+ * mirror and in the ring slot the block is resident in; the resolve's hit copies nothing; position
+ * 1 keeps the old owner's bytes; and an attention over the resolved slot (one key) returns the new
+ * owner's V read back through the codec, in the model's basis. A host token budget changes which
+ * ids come back, not how a row is written, so this is the rotated caches' whole streamed path at
+ * the reference level. */
+TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring_rotated) {
+    for (int bits : { 4, 6 }) {
+        const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
+        const char* dts = bits == 6 ? "i6r" : "i4r";
+        const int64_t HD = 64, BS = 2, ROW = rad_kvr_row_bytes(HD, bits), BB = BS * ROW;
+        std::vector<float> kf((size_t)HD), vf((size_t)HD);
+        for (int64_t d = 0; d < HD; ++d) {
+            kf[(size_t)d] = (float)((d * 7) % 13 - 6) * (d == 9 ? 12.0f : 0.5f);
+            vf[(size_t)d] = (float)((d * 5) % 11 - 5) * 0.25f;
+        }
+        T k(RAD_BF16, {1, 1, HD}); k.f(kf);
+        T v(RAD_BF16, {1, 1, HD}); v.f(vf);
+        T sm(RAD_I32, {1});  sm.n({ 2 });             /* the new owner's first token: block 1, pos 0 */
+        T res(RAD_I32, {2}); res.n({ -1, 0 });
+        T host(RAD_U8, {2, BB});
+        T kv(DT, {1, 1, BS, ROW});
+        for (int64_t i = 0; i < BB; ++i) { host.mem[(size_t)(BB + i)] = 0x55; kv.mem[(size_t)i] = 0x55; }
+        A a; a.t(k).t(v).t(sm).t(kv).t(res).t(host)
+              .i("M", 1).i("head_dim", HD).i("n_head_kv", 1).i("block_size", BS)
+              .s("kv_dtype", dts);
+        CHECK_OK(run("kv_store_streamed", a));
+        std::vector<uint8_t> want((size_t)ROW);
+        {
+            float x[64];
+            for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)d]));
+            rad_kvr_put(want.data(), (int)HD, bits, 0, x);
+            for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)d]));
+            rad_kvr_put(want.data(), (int)HD, bits, 1, x);
+        }
+
+        KVF f(1, 2, 1, 1, BB);
+        for (int64_t i = 0; i < 2 * BB; ++i) f.host.mem[(size_t)i] = host.mem[(size_t)i];
+        for (int64_t i = 0; i < BB; ++i) f.pool.mem[(size_t)i] = kv.mem[(size_t)i];
+        f.res.n({ -1, 0 });
+        f.sblk.n({ 1 });
+        f.sst.n({ 0, 1 });
+        f.ctl.n({ 0, 0, 0, 0 });
+        f.sel.n({ 1 });
+        f.nsel.n({ 1 });
+        REQUIRE_EQ(f.call(), RAD_OK);
+        CHECK_ENTRIES(f.sel, 0);
+        CHECK_EQ(f.ctl.iat(4), 0);             /* a hit: nothing copied over the slot */
+        int bad = 0;
+        for (int64_t i = 0; i < ROW; ++i) {
+            bad += f.slot(0, i) != (int64_t)want[(size_t)i];
+            bad += (int64_t)f.host.mem[(size_t)(BB + i)] != (int64_t)want[(size_t)i];
+            bad += f.slot(0, ROW + i) != 0x55;
+        }
+        CHECK_EQ(bad, 0);
+
+        /* One query over the resolved slot, one key: the output is that key's V as the codec reads
+         * it back. */
+        T ring(DT, {1, 1, BS, ROW});
+        for (int64_t i = 0; i < BB; ++i) ring.mem[(size_t)i] = (uint8_t)f.slot(0, i);
+        std::vector<float> qv((size_t)HD, 0.25f);
+        T q(RAD_F32, {1, 1, HD}); q.f(qv);
+        T bt(RAD_I32, {1, 1}); bt.n({ (int32_t)f.sel.iat(0) });
+        T su(RAD_I32, {1}); su.n({ 1 });
+        T out(RAD_F32, {1, 1, HD});
+        A b; b.t(q).t(ring).t(bt).t(su).tnull().tnull().tnull().t(out)
+              .i("q_len", 1).i("head_dim", HD).i("gqa", 1).i("block_size", BS)
+              .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", dts);
+        CHECK_OK(run("attn_paged", b));
+        std::vector<float> vb((size_t)HD);
+        rad_kvr_get(want.data(), (int)HD, bits, 1, vb.data());
+        double e = 0, n = 0;
+        for (int64_t d = 0; d < HD; ++d) {
+            e += ((double)out.at(d) - vb[(size_t)d]) * ((double)out.at(d) - vb[(size_t)d]);
+            n += (double)vb[(size_t)d] * vb[(size_t)d];
+        }
+        CHECK(std::sqrt(e / n) < 1e-5);
+    }
+}
+
 TEST(kv_resolve_refuses_a_selection_that_does_not_fit_the_maps) {
     KVF f(1, 8, 4, 2, 4);
     f.fill_host();

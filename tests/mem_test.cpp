@@ -8526,6 +8526,61 @@ TEST(the_dense_read_floor_runs_out_at_the_host_token_budget) {
     full.kv.free_stream(rad_malloc_allocator());
 }
 
+/* The rotated caches (kv-cache-dtype i4r, i6r) stream under a host token budget as the int8 cache
+ * does: their rows are bytes the store writes into the mirror and the resident slot alike, so the
+ * group's page (rad_kv_row_elems at its dtype) is all the budget prices. A dtype the streamed
+ * store has no row for is still refused, by name. */
+TEST(the_rotated_caches_stream_under_a_host_token_budget) {
+    for (const uint32_t dt : { (uint32_t)RAD_I8, (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+        std::vector<KVGroupInfo> groups = hybrid_groups();
+        groups[G_FULL].decl.dtype = dt;
+        groups[G_FULL].decl.head_dim = 256;
+        /* 16 tokens of one KV head at head_dim 256: the page declare would set */
+        groups[G_FULL].bytes_per_block = 16 * rad_kv_row_elems(dt, 256);
+        const Program prog = stream_program(groups[G_FULL], 8);
+        Config c = small_config();
+        c.checkpoint_slots = 0;
+        c.max_seqs = 4;
+        c.max_ctx = 65536;
+        c.max_tok = 2048;
+        c.n_spec = 0;
+        c.kv_resident = 32768;
+        c.kv_host_tokens = 65536 + 2048;
+        KVStreamSetup s;
+        int rc = RAD_OK;
+        (void)stderr_of([&] { rc = kvstream_configure(c, 65536, groups, prog, &s); });
+        CHECK_OK(rc);
+        CHECK_EQ(s.group, (int32_t)G_FULL);
+        CHECK_EQ(s.ctx_blocks, (int64_t)(67584 / 16));
+        CHECK_EQ(s.host_tokens, (int64_t)67584);
+        KVManager probe;
+        CHECK_OK(probe.plan_groups(groups, c));
+        CHECK_OK(kvstream_cap_probe(probe, c, prog, 65536));
+        CHECK(c.kv_streams);
+        /* The mirror is the budget's blocks at the dtype's page: 388 bytes a token at i6r, 260 at
+         * i4r, 516 at i8. */
+        CHECK_EQ(probe.stream_cost().host_bytes,
+                 (int64_t)(67584 / 16) * 16 * rad_kv_row_elems(dt, 256));
+    }
+    std::vector<KVGroupInfo> groups = hybrid_groups();
+    groups[G_FULL].decl.dtype = RAD_F32;
+    groups[G_FULL].bytes_per_block = 2048;
+    Config c = small_config();
+    c.checkpoint_slots = 0;
+    c.max_seqs = 4;
+    c.max_ctx = 65536;
+    c.max_tok = 2048;
+    c.kv_resident = 32768;
+    c.kv_host_tokens = 65536 + 2048;
+    KVStreamSetup s;
+    int rc = RAD_OK;
+    const std::string log = stderr_of([&] {
+        rc = kvstream_configure(c, 65536, groups, stream_program(groups[G_FULL], 8), &s);
+    });
+    CHECK_EQ(rc, RAD_E_INVAL);
+    CHECK(has(log, "rotated int4 / int6"));
+}
+
 /* What bring-up makes of --kv-host-tokens: refused under one full-length conversation plus a step
  * (the longest prompt the server advertises would never be admitted beside anything), and ignored
  * with one warning where nothing streams (no --kv-resident, or a ring that covers the budget). */
