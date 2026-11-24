@@ -1,4 +1,5 @@
 #include "rad_plugin.h"
+#include "r3d_plugin.h"
 #include "r3dh_hc_api.h"
 #include "r3dh_i8.h"
 
@@ -94,6 +95,14 @@ const RadConstraint i8_constraints[]{GE("M", 1), LE("M", 2048), DIV("N", 128), D
 const RadConstraint quant_constraints[]{GE("M", 1), LE("M", 2048), DIV("n", 128),
     EQ("group", 128), IN("dtype", "bf16")};
 
+template<int Width>
+const RadConstraint flash_quant[]{GE("M", 1), LE("M", 64), EQ("n", Width), EQ("group", 128), IN("dtype", "bf16")};
+
+const RadConstraint flash_i8[]{GE("M", 1), LE("M", 64), EQ("N", 2560), DIV("K", 128),
+    GE("K", 256), LE("K", 3072), EQ("group", 128), IN("dtype", "i8a8h")};
+const RadConstraint flash_i8_input[]{GE("M", 1), LE("M", 64), EQ("K", 2560), DIV("N", 128),
+    GE("N", 256), LE("N", 10240), EQ("group", 128), IN("dtype", "i8a8h")};
+
 int ar_shape(const RadParam* params, int count, int operand, RadOpdDesc* output) {
     if (!output || operand < 0 || operand > 1) return RAD_E_INVAL;
     const int64_t elements = rad_param_geti(params, count, "numel", 0);
@@ -140,6 +149,30 @@ const RadKernelInfo kernels[]{
       RAD_DOMAIN_DEVICE, 0, RANGE(quant_constraints), nullptr, 0, nullptr,
       nullptr, nullptr, r3dh_i8_rad_had_quant_act_i8g, nullptr, nullptr, nullptr, r3dh_i8_shape_quant_act_i8g}
 };
+
+const RadKernelInfo flash_rows[]{
+        {"qwen_flash_had_i8_2560", "had_quant_act_i8g", "quant", "FWHT128 int8 groups", "Flash hidden width", "RNE",
+            RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY + 1, RANGE(flash_quant<2560>), nullptr, 0, nullptr,
+            nullptr, nullptr, r3dh_i8_rad_had_quant_act_i8g, nullptr, nullptr, nullptr, r3dh_i8_shape_quant_act_i8g},
+        {"qwen_flash_had_i8_3072", "had_quant_act_i8g", "quant", "FWHT128 int8 groups", "Flash TP2 output width", "RNE",
+            RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY + 1, RANGE(flash_quant<3072>), nullptr, 0, nullptr,
+            nullptr, nullptr, r3dh_i8_rad_had_quant_act_i8g, nullptr, nullptr, nullptr, r3dh_i8_shape_quant_act_i8g},
+        {"qwen_flash_i8_output", "gemm_nt_q", "gemm", "Integer group product", "Flash TP2 output projection", "bf16 group weight scale",
+            RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 1, RANGE(flash_i8), nullptr, 0, nullptr,
+            nullptr, nullptr, r3dh_i8_rad_gemm_nt_q, nullptr, r3dh_i8_rad_layout, r3dh_i8_rad_relayout,
+            r3dh_i8_shape_gemm_nt_q, r3dh_i8_rad_unrelayout},
+        {"qwen_flash_i8_input", "gemm_nt_q", "gemm", "Integer group product", "Flash input projection", "bf16 group weight scale",
+            RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 1, RANGE(flash_i8_input), nullptr, 0, nullptr,
+            nullptr, nullptr, r3dh_i8_rad_gemm_nt_q, nullptr, r3dh_i8_rad_layout, r3dh_i8_rad_relayout,
+            r3dh_i8_shape_gemm_nt_q, r3dh_i8_rad_unrelayout}
+};
+
+int flash_row_count() {
+#ifdef R3D_BUILD_TARGET
+        if (!std::strcmp(R3D_BUILD_TARGET, "gfx1100")) return COUNT(flash_rows);
+#endif
+        return 0;
+}
 }
 
 extern "C" int r3d_qwen_schema_count() { return COUNT(schemas) + r3d_mtp_schema_count() + r3d_sparse_schema_count() + r3d_runtime_schema_count() + 1; }
@@ -154,11 +187,13 @@ extern "C" const RadOpSchema* r3d_qwen_schema_at(int index) {
     if (index < r3d_runtime_schema_count()) return r3d_runtime_schema_at(index);
     return index == r3d_runtime_schema_count() ? r3d_vision_schema_at(1) : nullptr;
 }
-extern "C" int r3d_qwen_kernel_count() { return COUNT(kernels) + r3d_mtp_kernel_count() + r3d_sparse_kernel_count() + r3d_runtime_kernel_count() + r3d_vision_kernel_count(); }
+extern "C" int r3d_qwen_kernel_count() { return COUNT(kernels) + flash_row_count() + r3d_mtp_kernel_count() + r3d_sparse_kernel_count() + r3d_runtime_kernel_count() + r3d_vision_kernel_count(); }
 extern "C" const RadKernelInfo* r3d_qwen_kernel_at(int index) {
     if (index < 0) return nullptr;
     if (index < COUNT(kernels)) return &kernels[index];
     index -= COUNT(kernels);
+    if (index < flash_row_count()) return &flash_rows[index];
+    index -= flash_row_count();
     if (index < r3d_mtp_kernel_count()) return r3d_mtp_kernel_at(index);
     index -= r3d_mtp_kernel_count();
     if (index < r3d_sparse_kernel_count()) return r3d_sparse_kernel_at(index);

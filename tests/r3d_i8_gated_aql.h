@@ -3,6 +3,41 @@
 #include "build/startup.h"
 #include "sample/sampler.h"
 
+TEST(r3d_flash_grouped_dispatch) {
+    using namespace rad;
+    Registry registry;
+    REQUIRE_EQ(registry.load_dir(home() + "/kernels", {"libr3d"}), RAD_OK);
+    auto check = [&](const char* operation, const Geometry& geometry, const char* expected) {
+        const auto* selected = registry.select(operation, geometry, RAD_DOMAIN_DEVICE);
+        REQUIRE(selected != nullptr);
+        CHECK_EQ(std::string(selected->info->name), std::string(expected));
+    };
+    Geometry geometry;
+    geometry.set_i("M", 1); geometry.set_i("group", 128); geometry.set_s("dtype", "bf16");
+    geometry.set_i("n", 2560);
+    const auto* first = registry.select("had_quant_act_i8g", geometry, RAD_DOMAIN_DEVICE);
+    REQUIRE(first != nullptr);
+    const auto* plugin = registry.plugin("libr3d");
+    REQUIRE(plugin != nullptr);
+    if (plugin->build_target != "gfx1100") {
+        check("had_quant_act_i8g", geometry, "had_quant_act_i8g_bf16");
+        return;
+    }
+    check("had_quant_act_i8g", geometry, "qwen_flash_had_i8_2560");
+    geometry.set_i("n", 3072);
+    check("had_quant_act_i8g", geometry, "qwen_flash_had_i8_3072");
+    geometry.set_i("M", 65);
+    check("had_quant_act_i8g", geometry, "had_quant_act_i8g_bf16");
+    geometry.set_i("M", 1); geometry.set_i("n", 128);
+    check("had_quant_act_i8g", geometry, "had_quant_act_i8g_bf16");
+    geometry.set_s("dtype", "i8a8h"); geometry.set_i("N", 2560); geometry.set_i("K", 3072);
+    check("gemm_nt_q", geometry, "qwen_flash_i8_output");
+    geometry.set_i("N", 768); geometry.set_i("K", 2560);
+    check("gemm_nt_q", geometry, "qwen_flash_i8_input");
+    geometry.set_s("dtype", "i8a8");
+    check("gemm_nt_q", geometry, "gemm_nt_q_i8a8");
+}
+
 TEST(r3d_i8_gated_normal_device_coverage) {
     using namespace rad;
     if (!joined_head_test::device_available()) SKIP("explicit gfx1100 card run required");
