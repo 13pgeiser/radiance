@@ -301,10 +301,11 @@ AVX_KERNEL(vha_postmix) {
     if (!is_fdt(x->dtype) || out->dtype != x->dtype || u->dtype != x->dtype ||
         v->dtype != x->dtype)
         return RAD_E_DTYPE;
-    const int64_t M = p_int(a, "M", x->shape[0]);
+    const int64_t M_t = x->rank >= 2 ? x->shape[0] : 0, M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p);
     const int64_t heads = p_int(a, "heads", 0), hd = p_int(a, "head_dim", 0),
                   rk = p_int(a, "rank", 0);
-    if (M <= 0) return RAD_E_SHAPE;
+    if (M_t <= 0 || M_p <= 0 || M <= 0) return RAD_E_SHAPE;
     if (heads < 1 || hd < 1 || rk < 1) return RAD_E_SHAPE;
     int64_t x_rs = 0, x_hs = 0, o_rs = 0, o_hs = 0;
     if (!parse_head_mat(x, M, heads, hd, &x_rs, &x_hs)) return RAD_E_SHAPE;
@@ -370,8 +371,9 @@ AVX_KERNEL(hca_compress) {
 
     int64_t out_ps = 0;
     if (!parse_inner_contig(out, 1, n, &out_ps)) return RAD_E_SHAPE;
-    const int64_t M = p_int(a, "M", page ? numel(page) : out->shape[0]);
-    if (M <= 0) return RAD_E_SHAPE;
+    const int64_t M_t = page ? numel(page) : out->shape[0], M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p);
+    if (M_t <= 0 || M_p <= 0 || M <= 0) return RAD_E_SHAPE;
     if (page && numel(page) < M) return RAD_E_SHAPE;
     if (!page && out->shape[0] < M) return RAD_E_SHAPE;
     if (kg->rank != 2 || kg->shape[0] < M * ratio || kg->shape[1] != 2 * n || kg->stride[1] != 1 ||
@@ -478,11 +480,12 @@ AVX_KERNEL(hca_attn) {
         !is_idt(cu->dtype) || (raw_used && !is_idt(raw_used->dtype)))
         return RAD_E_DTYPE;
 
-    const int64_t M = p_int(a, "M", q->shape[0]), heads = p_int(a, "heads", 0),
+    const int64_t M_t = q->rank >= 2 ? q->shape[0] : 0, M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p), heads = p_int(a, "heads", 0),
                   D = p_int(a, "latent_dim", 0), ratio = p_int(a, "ratio", 0),
                   win = p_int(a, "window", 0), bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0.0f);
-    if (M < 1) return RAD_E_SHAPE;
+    if (M_t < 1 || M_p < 1 || M < 1) return RAD_E_SHAPE;
     if (heads < 1 || D < 1 || ratio < 1 || win < 1 || bs < 1) return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 
@@ -605,9 +608,10 @@ AVX_KERNEL(dsa_index_store) {
     if (k->dtype != RAD_F8E4M3 || ks->dtype != RAD_F32 || sm->dtype != RAD_I32 ||
         cache->dtype != RAD_U8)
         return RAD_E_DTYPE;
-    const int64_t M = p_int(a, "M", sm->shape[0]), n = p_int(a, "n", 0),
+    const int64_t M_t = sm->rank >= 1 ? sm->shape[0] : 0, M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p), n = p_int(a, "n", 0),
                   bs = p_int(a, "block_size", 0);
-    if (M < 1 || n < 4 || n % 4 != 0 || bs < 1) return RAD_E_SHAPE;
+    if (M_t < 1 || M_p < 1 || M < 1 || n < 4 || n % 4 != 0 || bs < 1) return RAD_E_SHAPE;
     if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
         k->stride[0] < n)
         return RAD_E_SHAPE;
@@ -642,7 +646,8 @@ AVX_KERNEL(dsa_token_score) {
     const RadTensor* cu_part = rad_arg_in(a, 8);
     const int64_t n = p_int(a, "n", 0), h = p_int(a, "heads", 0), win = p_int(a, "window", -1),
                   bs = p_int(a, "block_size", 0), seqs_p = p_int(a, "seqs", 0),
-                  part = p_int(a, "row_part", -1), M = p_int(a, "M", out.shape[0]);
+                  part = p_int(a, "row_part", -1), M_t = out.rank >= 2 ? out.shape[0] : 0,
+                  M_b = p_int(a, "M", M_t), M = std::min(M_t, M_b);
     /* A [M*h, n] query with [M*h, 1] scales reads as [M, h, n] and [M, h]. */
     if (h > 0 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
         q.shape[0] == gate.shape[0] * h && qs.shape[0] == q.shape[0]) {
@@ -658,7 +663,8 @@ AVX_KERNEL(dsa_token_score) {
         qs.stride[1] = qs.stride[0];
         qs.stride[0] *= h;
     }
-    if (M < 1 || n < 4 || n % 4 != 0 || h < 1 || h > 64 || win < 0 || bs < 1 || seqs_p < 1)
+    if (M_t < 1 || M_b < 1 || M < 1 || n < 4 || n % 4 != 0 || h < 1 || h > 64 || win < 0 ||
+        bs < 1 || seqs_p < 1)
         return RAD_E_SHAPE;
     if (q.dtype != RAD_F8E4M3 || qs.dtype != RAD_F32 || gate.dtype != RAD_F32 ||
         cache.dtype != RAD_U8 || bt.dtype != RAD_I32 || pos.dtype != RAD_I32 ||
@@ -756,10 +762,12 @@ AVX_KERNEL(dsa_token_select) {
     if ((scores && scores->dtype != RAD_F32) || bt->dtype != RAD_I32 || pos->dtype != RAD_I32 ||
         cu->dtype != RAD_I32 || slots->dtype != RAD_I32 || len->dtype != RAD_I32)
         return RAD_E_DTYPE;
-    const int64_t M = p_int(a, "M", pos->shape[0]), topk = p_int(a, "topk", 0),
+    const int64_t M_t = pos->rank >= 1 ? pos->shape[0] : 0, M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p), topk = p_int(a, "topk", 0),
                   win = p_int(a, "window", -1), bs = p_int(a, "block_size", 0),
                   seqs_p = p_int(a, "seqs", 0);
-    if (M < 1 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1) return RAD_E_SHAPE;
+    if (M_t < 1 || M_p < 1 || M < 1 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1)
+        return RAD_E_SHAPE;
     if (bt->rank != 2 || bt->shape[0] < 1 || bt->shape[1] < 1 || bt->stride[1] < 1 ||
         bt->stride[0] < bt->shape[1] * bt->stride[1])
         return RAD_E_SHAPE;
@@ -852,7 +860,8 @@ AVX_KERNEL(mla_attn_sparse) {
     const RadTensor* sinks = rad_arg_in(a, 5);
     const RadTensor* out = rad_arg_in(a, 6);
     if (!q || !kv || !slots || !len || !out) return RAD_E_INVAL;
-    const int64_t M = p_int(a, "M", q->shape[0]), heads = p_int(a, "heads", 0),
+    const int64_t M_t = q->rank >= 2 ? q->shape[0] : 0, M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p), heads = p_int(a, "heads", 0),
                   L = p_int(a, "latent_dim", 0), R = p_int(a, "rope_dim", 0),
                   bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0.0f);
@@ -877,7 +886,7 @@ AVX_KERNEL(mla_attn_sparse) {
     } else if (kv->dtype != q->dtype) {
         return RAD_E_DTYPE;
     }
-    if (M < 1 || heads < 1 || L < 1 || R < 0 || bs < 1) return RAD_E_SHAPE;
+    if (M_t < 1 || M_p < 1 || M < 1 || heads < 1 || L < 1 || R < 0 || bs < 1) return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
     int64_t q_rs = 0, q_hs = 0, qr_rs = 0, qr_hs = 0, o_rs = 0, o_hs = 0;
     if (!parse_head_mat(q, M, heads, L, &q_rs, &q_hs)) return RAD_E_SHAPE;

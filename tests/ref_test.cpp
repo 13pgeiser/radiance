@@ -2739,6 +2739,18 @@ TEST(hca_compress_pools_norms_rotates_and_scatters_pages) {
         auto want = ref_block(b, pv);
         for (int64_t c = 0; c < n; ++c) CHECK_NEAR(out_cache.at(slot * n + c), want[(size_t)c], 1e-6f);
     }
+
+    /* Band ceiling M=5 above 1-row live tensors must succeed using the operand's row count. */
+    T kg1(RAD_BF16, {ratio, 2 * n}); kg1.f(std::vector<float>(kgv.begin(), kgv.begin() + ratio * 2 * n));
+    T pg1(RAD_I32, {1}); pg1.n({1});
+    T pos1_b(RAD_I32, {1}); pos1_b.n({0});
+    A band; band.t(kg1).t(ape).t(w).t(pg1).t(pos1_b).t(out_cache)
+                .i("M", 5).i("n", n).i("ratio", ratio).i("rotary_dim", rot).i("rotary_offset", roff)
+                .i("block_size", ratio).d("eps", eps).d("theta", theta).s("dtype", "bf16")
+                .d("yarn_factor", 16.0).d("yarn_low", 1.0).d("yarn_high", 3.0).d("yarn_magnitude", 1.0);
+    REQUIRE_EQ(run("hca_compress", band), RAD_OK);
+    auto want0 = ref_block(0, 0);
+    for (int64_t c = 0; c < n; ++c) CHECK_NEAR(out_cache.at(1 * n + c), want0[(size_t)c], 1e-6f);
 }
 
 TEST(hca_attn_combines_compressed_and_window_with_sink) {

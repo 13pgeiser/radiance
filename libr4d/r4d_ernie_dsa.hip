@@ -606,10 +606,13 @@ extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
     if (!is_f8e4m3(k) || !is_f32(ks) || !is_i32(sm) || !is_u8(cache))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M  = (long)r4d_geti_or(a, "M", sm->shape[0]);
-    const long n  = (long)r4d_geti_or(a, "n", 0);
-    const long bs = (long)r4d_geti_or(a, "block_size", 0);
-    if (M < 1 || M > INT_MAX - 3 || n != 128 || bs < 1) return R4D_NO(RAD_E_SHAPE);
+    const long M_t = sm->rank >= 1 ? (long)sm->shape[0] : 0;
+    const long M_p = (long)r4d_geti_or(a, "M", M_t);
+    const long M   = std::min(M_t, M_p);
+    const long n   = (long)r4d_geti_or(a, "n", 0);
+    const long bs  = (long)r4d_geti_or(a, "block_size", 0);
+    if (M_t < 1 || M_p < 1 || M < 1 || M > INT_MAX - 3 || n != 128 || bs < 1)
+        return R4D_NO(RAD_E_SHAPE);
 
     if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
         k->stride[0] < n)
@@ -653,7 +656,9 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
     const long bs     = (long)r4d_geti_or(a, "block_size", 0);
     const long seqs_p = (long)r4d_geti_or(a, "seqs", 0);
     const long part   = (long)r4d_geti_or(a, "row_part", -1);
-    const long M_p    = (long)r4d_geti_or(a, "M", out.shape[0]);
+    const long M_t    = out.rank >= 2 ? (long)out.shape[0] : 0;
+    const long M_b    = (long)r4d_geti_or(a, "M", M_t);
+    const long M_p    = std::min(M_t, M_b);
 
     if (h > 0 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
         q.shape[0] == gate.shape[0] * h && qs.shape[0] == q.shape[0]) {
@@ -670,8 +675,8 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         qs.stride[0] *= h;
     }
 
-    if (M_p < 1 || M_p > 65535 || n != 128 || (h != 16 && h != 32 && h != 48 && h != 64) ||
-        win < 0 || bs < 1 || seqs_p < 1)
+    if (M_t < 1 || M_b < 1 || M_p < 1 || M_p > 65535 || n != 128 ||
+        (h != 16 && h != 32 && h != 48 && h != 64) || win < 0 || bs < 1 || seqs_p < 1)
         return R4D_NO(RAD_E_SHAPE);
     if (!is_f8e4m3(&q) || !is_f32(&qs) || !is_f32(&gate) || !is_u8(&cache) ||
         !is_i32(&bt) || !is_i32(&pos) || !is_i32(&cu) || !is_f32(&out))
@@ -769,12 +774,14 @@ extern "C" int r4d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
         !is_i32(slots) || !is_i32(length))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M      = (long)r4d_geti_or(a, "M", pos->shape[0]);
+    const long M_t    = pos->rank >= 1 ? (long)pos->shape[0] : 0;
+    const long M_p    = (long)r4d_geti_or(a, "M", M_t);
+    const long M      = std::min(M_t, M_p);
     const long topk   = (long)r4d_geti_or(a, "topk", 0);
     const long win    = (long)r4d_geti_or(a, "window", -1);
     const long bs     = (long)r4d_geti_or(a, "block_size", 0);
     const long seqs_p = (long)r4d_geti_or(a, "seqs", 0);
-    if (M < 1 || M > 65535 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1)
+    if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1)
         return R4D_NO(RAD_E_SHAPE);
 
     if (bt->rank != 2 || bt->shape[0] < 1 || bt->shape[0] > INT_MAX || bt->shape[1] < 1 ||
@@ -828,7 +835,9 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const RadTensor* out   = r4d_opt(a, 6);
     if (!q || !kv || !slots || !len || !out) return R4D_NO(RAD_E_INVAL);
 
-    const long M     = (long)r4d_geti_or(a, "M", q->shape[0]);
+    const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
+    const long M_p   = (long)r4d_geti_or(a, "M", M_t);
+    const long M     = std::min(M_t, M_p);
     const long heads = (long)r4d_geti_or(a, "heads", 0);
     const long L     = (long)r4d_geti_or(a, "latent_dim", 0);
     const long R     = (long)r4d_geti_or(a, "rope_dim", 0);
@@ -842,7 +851,7 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
         !is_i32(slots) || !is_i32(len) || (sinks && !is_f32(sinks) && !is_bf16(sinks)))
         return R4D_NO(RAD_E_DTYPE);
 
-    if (M < 1 || M > 65535 || heads < 1 || heads > 64 || L != kMlaD ||
+    if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || L != kMlaD ||
         (R != 0 && R != kMlaRD) || bs < 1 || bs > 256)
         return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);

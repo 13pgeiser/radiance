@@ -59,10 +59,12 @@ int ref_dsa_index_store(const RadArgs* a, RadStream) {
         sm->dtype != (uint32_t)RAD_I32 || cache->dtype != (uint32_t)RAD_U8)
         return RAD_E_DTYPE;
 
-    const int64_t M  = p_int(a, "M", sm->shape[0]);
-    const int64_t n  = p_int(a, "n", 0);
-    const int64_t bs = p_int(a, "block_size", 0);
-    if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_SHAPE;
+    const int64_t M_t = sm->rank >= 1 ? sm->shape[0] : 0;
+    const int64_t M_b = p_int(a, "M", M_t);
+    const int64_t M   = std::min(M_t, M_b);
+    const int64_t n   = p_int(a, "n", 0);
+    const int64_t bs  = p_int(a, "block_size", 0);
+    if (M_t < 1 || M_b < 1 || M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_SHAPE;
 
     if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
         k->stride[0] < n)
@@ -116,7 +118,9 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
     const int64_t bs     = p_int(a, "block_size", 0);
     const int64_t seqs_p = p_int(a, "seqs", 0);
     const int64_t part   = p_int(a, "row_part", -1);
-    const int64_t M_p    = p_int(a, "M", out.shape[0]);
+    const int64_t M_t    = out.rank >= 2 ? out.shape[0] : 0;
+    const int64_t M_b    = p_int(a, "M", M_t);
+    const int64_t M_p    = std::min(M_t, M_b);
 
     if (h > 0 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
         q.shape[0] == gate.shape[0] * h && qs.shape[0] == q.shape[0]) {
@@ -133,7 +137,8 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
         qs.stride[0] *= h;
     }
 
-    if (M_p < 1 || n < 4 || (n % 4) != 0 || h < 1 || h > 64 || win < 0 || bs < 1 || seqs_p < 1)
+    if (M_t < 1 || M_b < 1 || M_p < 1 || n < 4 || (n % 4) != 0 || h < 1 || h > 64 || win < 0 ||
+        bs < 1 || seqs_p < 1)
         return RAD_E_SHAPE;
     if (q.dtype != (uint32_t)RAD_F8E4M3 || qs.dtype != (uint32_t)RAD_F32 ||
         gate.dtype != (uint32_t)RAD_F32 || cache.dtype != (uint32_t)RAD_U8 ||
@@ -245,12 +250,15 @@ int ref_dsa_token_select(const RadArgs* a, RadStream) {
         slots->dtype != (uint32_t)RAD_I32 || len->dtype != (uint32_t)RAD_I32)
         return RAD_E_DTYPE;
 
-    const int64_t M      = p_int(a, "M", pos->shape[0]);
+    const int64_t M_t    = pos->rank >= 1 ? pos->shape[0] : 0;
+    const int64_t M_b    = p_int(a, "M", M_t);
+    const int64_t M      = std::min(M_t, M_b);
     const int64_t topk   = p_int(a, "topk", 0);
     const int64_t win    = p_int(a, "window", -1);
     const int64_t bs     = p_int(a, "block_size", 0);
     const int64_t seqs_p = p_int(a, "seqs", 0);
-    if (M < 1 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1) return RAD_E_SHAPE;
+    if (M_t < 1 || M_b < 1 || M < 1 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1)
+        return RAD_E_SHAPE;
 
     if (bt->rank != 2 || bt->shape[0] < 1 || bt->shape[1] < 1 || bt->stride[1] < 1 ||
         bt->stride[0] < bt->shape[1] * bt->stride[1])
@@ -354,7 +362,9 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
     const RadTensor* out   = t_in(a, 6);
     if (!q || !kv || !slots || !len || !out) return RAD_E_INVAL;
 
-    const int64_t M     = p_int(a, "M", q->shape[0]);
+    const int64_t M_t   = q->rank >= 2 ? q->shape[0] : 0;
+    const int64_t M_b   = p_int(a, "M", M_t);
+    const int64_t M     = std::min(M_t, M_b);
     const int64_t heads = p_int(a, "heads", 0);
     const int64_t L     = p_int(a, "latent_dim", 0);
     const int64_t R     = p_int(a, "rope_dim", 0);
@@ -383,7 +393,7 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
         return RAD_E_DTYPE;
     }
 
-    if (M < 1 || heads < 1 || L < 1 || R < 0 || bs < 1) return RAD_E_SHAPE;
+    if (M_t < 1 || M_b < 1 || M < 1 || heads < 1 || L < 1 || R < 0 || bs < 1) return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 
     int64_t q_rs = 0, q_hs = 0, qr_rs = 0, qr_hs = 0, o_rs = 0, o_hs = 0;

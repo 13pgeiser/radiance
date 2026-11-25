@@ -74,11 +74,13 @@ int ref_vha_postmix(const RadArgs* a, RadStream) {
         v->dtype != x->dtype)
         return RAD_E_DTYPE;
 
-    const int64_t M_p   = p_int(a, "M", x->shape[0]);
+    const int64_t M_t   = x->rank >= 2 ? x->shape[0] : 0;
+    const int64_t M_b   = p_int(a, "M", M_t);
+    const int64_t M_p   = std::min(M_t, M_b);
     const int64_t heads = p_int(a, "heads", 0);
     const int64_t hd    = p_int(a, "head_dim", 0);
     const int64_t rk    = p_int(a, "rank", 0);
-    if (M_p <= 0) return RAD_E_SHAPE;
+    if (M_t <= 0 || M_b <= 0 || M_p <= 0) return RAD_E_SHAPE;
     if (heads < 1 || hd < 1 || rk < 1) return RAD_E_SHAPE;
 
     int64_t x_rs = 0, x_hs = 0, o_rs = 0, o_hs = 0;
@@ -158,9 +160,10 @@ int ref_hca_compress(const RadArgs* a, RadStream) {
 
     int64_t out_ps = 0;
     if (!parse_inner_contig(out, 1, n, &out_ps)) return RAD_E_SHAPE;
-    const int64_t M_dflt = page ? numel(page) : out->shape[0];
-    const int64_t M      = p_int(a, "M", M_dflt);
-    if (M <= 0) return RAD_E_SHAPE;
+    const int64_t M_t = page ? numel(page) : out->shape[0];
+    const int64_t M_b = p_int(a, "M", M_t);
+    const int64_t M   = std::min(M_t, M_b);
+    if (M_t <= 0 || M_b <= 0 || M <= 0) return RAD_E_SHAPE;
     if (page && numel(page) < M) return RAD_E_SHAPE;
     if (!page && out->shape[0] < M) return RAD_E_SHAPE;
 
@@ -269,14 +272,16 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
         (raw_used && !is_idt(raw_used->dtype)))
         return RAD_E_DTYPE;
 
-    const int64_t M     = p_int(a, "M", q->shape[0]);
+    const int64_t M_t   = q->rank >= 2 ? q->shape[0] : 0;
+    const int64_t M_b   = p_int(a, "M", M_t);
+    const int64_t M     = std::min(M_t, M_b);
     const int64_t heads = p_int(a, "heads", 0);
     const int64_t D     = p_int(a, "latent_dim", 0);
     const int64_t ratio = p_int(a, "ratio", 0);
     const int64_t win   = p_int(a, "window", 0);
     const int64_t bs    = p_int(a, "block_size", 0);
     const float   scale = p_f32(a, "scale", 0.0f);
-    if (M < 1) return RAD_E_SHAPE;
+    if (M_t < 1 || M_b < 1 || M < 1) return RAD_E_SHAPE;
     if (heads < 1 || D < 1 || ratio < 1 || win < 1 || bs < 1) return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 

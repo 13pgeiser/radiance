@@ -401,11 +401,14 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
     if (!is_bf16(x) || !is_bf16(u) || !is_bf16(v) || !is_bf16(out))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M     = (long)r4d_geti_or(a, "M", x->shape[0]);
+    const long M_t   = x->rank >= 2 ? (long)x->shape[0] : 0;
+    const long M_p   = (long)r4d_geti_or(a, "M", M_t);
+    const long M     = std::min(M_t, M_p);
     const long heads = (long)r4d_geti_or(a, "heads", 0);
     const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
     const long rank  = (long)r4d_geti_or(a, "rank", 0);
-    if (M < 1 || M > 65535 || heads < 1 || heads > 64 || hd < 1 || rank < 1 || rank > 64)
+    if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || hd < 1 ||
+        rank < 1 || rank > 64)
         return R4D_NO(RAD_E_SHAPE);
 
     long x_rs = 0, x_hs = 0, o_rs = 0, o_hs = 0;
@@ -463,9 +466,10 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
 
     long out_ps = 0;
     if (!parse_inner_contig_bf16(out, 1, n, &out_ps)) return R4D_NO(RAD_E_SHAPE);
-    const long M_dflt = page ? (long)r4d_numel(page) : (long)out->shape[0];
-    const long M      = (long)r4d_geti_or(a, "M", M_dflt);
-    if (M < 1) return R4D_NO(RAD_E_SHAPE);
+    const long M_t = page ? (long)r4d_numel(page) : (long)out->shape[0];
+    const long M_p = (long)r4d_geti_or(a, "M", M_t);
+    const long M   = std::min(M_t, M_p);
+    if (M_t < 1 || M_p < 1 || M < 1) return R4D_NO(RAD_E_SHAPE);
     if (page && (long)r4d_numel(page) < M) return R4D_NO(RAD_E_SHAPE);
     if (page && !r4d_contig(page)) return R4D_NO(RAD_E_STRIDE);
     if (!page && out->shape[0] < M) return R4D_NO(RAD_E_SHAPE);
@@ -541,14 +545,16 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         (!is_f32(sinks) && !is_bf16(sinks)) || !is_bf16(out) || (raw_used && !is_i32(raw_used)))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M     = (long)r4d_geti_or(a, "M", q->shape[0]);
+    const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
+    const long M_p   = (long)r4d_geti_or(a, "M", M_t);
+    const long M     = std::min(M_t, M_p);
     const long heads = (long)r4d_geti_or(a, "heads", 0);
     const long D     = (long)r4d_geti_or(a, "latent_dim", 0);
     const long ratio = (long)r4d_geti_or(a, "ratio", 0);
     const long win   = (long)r4d_geti_or(a, "window", 0);
     const long bs    = (long)r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0.0);
-    if (M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kHcaD ||
+    if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kHcaD ||
         ratio < 1 || win < 1 || bs < 1 || bs > 256)
         return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
