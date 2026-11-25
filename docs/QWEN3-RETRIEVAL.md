@@ -1,7 +1,7 @@
 # Qwen3 embeddings and reranking
 
-These examples use Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B at BF16 and TP1.
-Radiance can serve the original SafeTensors checkpoint directories or converted `.rad` files.
+Radiance serves Qwen3-Embedding and Qwen3-Reranker at BF16 and TP1 in 0.6B, 4B and 8B.
+Use the original SafeTensors checkpoint directories or converted `.rad` files.
 See the [architecture notes](ARCHITECTURES.md)
 for the model graph and scoring details.
 
@@ -63,9 +63,9 @@ curl http://localhost:8000/v1/rerank -H 'Content-Type: application/json' \
   -d '{"model":"qwen3-reranker","query":"Where can I borrow books?","documents":["A library lends books.","A football match."],"top_n":2}'
 ```
 
-Embeddings return a normalised 1024-dimensional vector by default. `dimensions`
-truncates and renormalises it. For text inputs, pooling uses the tokenizer's
-final post-processor token, `<|endoftext|>`.
+Embeddings return a normalised vector with 1024, 2560 or 4096 dimensions for the
+0.6B, 4B and 8B checkpoints respectively. `dimensions` truncates and renormalises it.
+For text inputs, the last pooled token follows the checkpoint's tokenizer post-processor.
 `prompt_name: query` uses the checkpoint's instruction prefix; `document` adds
 nothing. Raw token arrays are already formatted and receive no prefix.
 
@@ -98,16 +98,17 @@ RAD_QWEN3_GPU_KERNELS=libr4d build/tests/engine_e2e_test qwen3_retrieval_gpu_mat
 
 With PyTorch and Transformers installed in your Python environment,
 `tests/qwen3_retrieval_reference.py` generates a BF16 SDPA reference from the
-local 0.6B checkpoints and compares it with a running server. It checks exact
+local checkpoints and compares it with a running server. It checks exact
 prompt token counts, absolute rerank score error below 0.015, and embedding
 cosine similarity above 0.999.
 
 ```bash
 CHECKPOINT_ROOT=/srv/models/Qwen
+SIZE=0.6B  # Also accepts 4B or 8B. Serve the matching pair before running this loop.
 for task in Embedding Reranker; do
   name="${task,,}"
-  checkpoint="$CHECKPOINT_ROOT/Qwen3-$task-0.6B"
-  reference="/tmp/qwen3-$name-reference.json"
+  checkpoint="$CHECKPOINT_ROOT/Qwen3-$task-$SIZE"
+  reference="/tmp/qwen3-$name-$SIZE-reference.json"
   python3 tests/qwen3_retrieval_reference.py "$checkpoint" "$reference" &&
     python3 tests/qwen3_retrieval_reference.py "$checkpoint" "$reference" \
       --url http://127.0.0.1:8000 --model "qwen3-$name" || break

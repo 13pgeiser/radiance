@@ -1,5 +1,5 @@
 /* Qwen3 retrieval: a causal BF16 backbone, last-token pooling, and an optional
- * two-row tied vocabulary head. Whole sequences share one prefill, without KV.
+ * two-row vocabulary head. Whole sequences share one prefill, without KV.
  * The endpoint normalises embeddings; rerank scores are already probabilities. */
 #include <arch/rad_arch.h>
 #include <cmath>
@@ -147,11 +147,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t yes = rad_meta_geti(meta, "logit_score.true_token_id", -1);
         const int64_t no = rad_meta_geti(meta, "logit_score.false_token_id", -1);
         if (yes < 0 || no < 0 || yes >= g.n_vocab || no >= g.n_vocab || yes == no) return RAD_E_INVAL;
-        // The supported 0.6B release ties its head. Reject untied checkpoints rather than
-        // silently taking vocabulary rows from the wrong matrix.
-        if (!rad_meta_geti(meta, "tie_word_embeddings", 0)) return RAD_E_UNSUPPORTED;
+        const char* head = rad_meta_geti(meta, "tie_word_embeddings", 0)
+            ? src.f("embed_tokens.weight") : "lm_head.weight";
         RAD_ARCH_TRY(map_rows(b, nm.f("score.weight"),
-            {{src.f("embed_tokens.weight"), int(no), 1}, {src.f("embed_tokens.weight"), int(yes), 1}}));
+            {{head, int(no), 1}, {head, int(yes), 1}}));
         m.head = decl_w(b, nm.f("score.weight"), RAD_BF16, {2, E}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
         m.logits = decl_b(b, nm.f("scores"), RAD_F32, {S, 2});
         m.probs = decl_b(b, nm.f("probabilities"), RAD_F32, {S, 2});
@@ -234,5 +233,5 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(qwen3_embed, "qwen3", "", "0.1.0", "Qwen3 BF16 text embeddings and tied-head reranking, TP1")
+RAD_ARCH_PLUGIN(qwen3_embed, "qwen3", "", "0.1.0", "Qwen3 BF16 text embeddings and reranking, TP1")
 #endif

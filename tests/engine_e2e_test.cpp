@@ -3228,16 +3228,20 @@ namespace {
 json qwen3_fixture() {
     return json::parse(tiny::read_text(std::string(RAD_GOLDEN_FIXTURES) + "/qwen3_retrieval.json"));
 }
-bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometry = false) {
+bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometry = false,
+                           bool untied_head = false) {
     const auto fixture = qwen3_fixture();
     auto config = fixture["config"];
     config["model_type"] = "qwen3";
     config["architectures"] = {"Qwen3ForCausalLM"};
     config["rope_theta"] = 1000000;
+    config["tie_word_embeddings"] = !untied_head;
     constexpr int widen = 16;
     if (gpu_geometry) {
         for (const char* key : {"hidden_size", "intermediate_size", "head_dim"})
             config[key] = config[key].get<int64_t>() * widen;
+        // The 4B and 8B checkpoints have four query heads per KV head.
+        config["num_attention_heads"] = 2 * config["num_attention_heads"].get<int64_t>();
     }
     const int64_t vocab = config["vocab_size"].get<int64_t>();
     tiny::Rng rng(1701);
@@ -3248,6 +3252,8 @@ bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometr
         if (gpu_geometry) {
             for (auto& dim : t.shape)
                 if (dim != vocab) dim *= widen;
+            if (t.name.ends_with(".q_proj.weight")) t.shape[0] *= 2;
+            if (t.name.ends_with(".o_proj.weight")) t.shape[1] *= 2;
             ts.push_back(t.shape.size() == 1
                 ? tiny::noise(t.name, std::move(t.shape), rng, 0.3f, 1.0f)
                 : tiny::linear(t.name, t.shape[0], t.shape[1], rng, 0.5f));
@@ -3257,6 +3263,19 @@ bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometr
         t.bytes.resize(bits.size() * 2);
         std::memcpy(t.bytes.data(), bits.data(), t.bytes.size());
         ts.push_back(std::move(t));
+    }
+    if (untied_head) {
+        const auto embedding = std::find_if(ts.begin(), ts.end(), [](const tiny::Tensor& t) {
+            return t.name == "model.embed_tokens.weight";
+        });
+        if (embedding == ts.end()) return false;
+        auto head = *embedding;
+        head.name = "lm_head.weight";
+        const size_t row_bytes = head.bytes.size() / vocab;
+        // Swapping the two scoring rows makes the expected probability 1 - the tied score.
+        std::swap_ranges(head.bytes.begin() + 2 * row_bytes, head.bytes.begin() + 3 * row_bytes,
+                         head.bytes.begin() + 7 * row_bytes);
+        ts.push_back(std::move(head));
     }
     const std::string module = dir + (rerank ? "/1_LogitScore" : "/1_Pooling");
     std::filesystem::create_directory(module);
@@ -3421,6 +3440,32 @@ TEST(qwen3_reranker_conversion_and_native_prompt_scores_match_transformers) {
     }
 }
 
+TEST(qwen3_reranker_uses_untied_head_before_and_after_conversion) {
+    tiny::TempDir d("qwen3_untied");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, true, false, true));
+    const std::string converted = d / "reranker.rad";
+    std::string log;
+    const int rc = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (rc) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+
+    const auto fixture = qwen3_fixture();
+    for (const auto& model : {d.path, converted}) {
+        Server s;
+        REQUIRE(s.start(model, qwen3_args));
+        for (const auto& c : fixture["reranks"]) {
+            int status = 0;
+            const auto reply = post(s.port, "/v1/rerank", {{"query", c["query"]},
+                {"documents", {c["document"]}}, {"instruction", c["instruction"]}}, &status);
+            REQUIRE_EQ(status, 200);
+            CHECK_NEAR(reply["results"][0]["relevance_score"].get<double>(),
+                       1.0 - c["score"].get<double>(), .004);
+        }
+        REQUIRE_EQ(s.stop(), 0);
+    }
+}
+
 TEST(qwen3_retrieval_gpu_matches_host) {
     const char* kernels = std::getenv("RAD_QWEN3_GPU_KERNELS");
     if (!kernels || !*kernels) SKIP("set RAD_QWEN3_GPU_KERNELS to the device kernel libraries");
@@ -3431,7 +3476,7 @@ TEST(qwen3_retrieval_gpu_matches_host) {
     for (bool rerank : {false, true}) {
         tiny::TempDir d("qwen3_gpu");
         REQUIRE(d.ok());
-        REQUIRE(write_qwen3_retrieval(d.path, rerank, true));
+        REQUIRE(write_qwen3_retrieval(d.path, rerank, true, rerank));
         const std::string converted = d / "model.rad";
         std::string log;
         const int status = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);

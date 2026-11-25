@@ -1,4 +1,4 @@
-"""Offline validation of the two local 0.6B checkpoints and a running server.
+"""Offline validation of a local Qwen3 retrieval checkpoint and a running server.
 
 No network model downloads or remote code. Produce reference.json, then optionally
 compare a Radiance deployment with --url and --model. Not run by CMake/CTest.
@@ -85,7 +85,9 @@ else:
         else:
             actual = answer["data"][0]["embedding"]
             expected = case["embedding"]
-            assert len(actual) == len(expected) == 1024
+            if len(actual) != len(expected):
+                failures.append(f"Case {index}: embedding width {len(actual)}, expected {len(expected)}")
+                continue
             cosine = sum(x*y for x,y in zip(actual,expected)) / math.sqrt(
                 sum(x*x for x in actual) * sum(x*x for x in expected))
             if not cosine > .999:
