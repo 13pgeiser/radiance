@@ -1631,6 +1631,14 @@ AVX_KERNEL(rope) {
     /* The proportional ladder (`head`) is HF's: the rotation spans the whole head (pair i is
      * (i, i + head_dim/2)) and every frequency past rotary_dim/2 is zero (libref: ref_rope). */
     const int64_t nfreq = rot / 2;
+    /* `rotary_offset`: the rotated span starts this many channels into each head; `inverse` 1
+     * rotates by -angle (libref: ref_rope). An offset beside the proportional ladder's whole-head
+     * span is refused, as there. */
+    const int64_t rot_off = p_int(a, "rotary_offset", 0);
+    const int64_t inverse = p_int(a, "inverse", 0);
+    if (inverse != 0 && inverse != 1) return RAD_E_INVAL;
+    if (rot_off < 0 || rot_off + rot > head_dim) return RAD_E_SHAPE;
+    if (den == head_dim && rot < head_dim && rot_off != 0) return RAD_E_SHAPE;
     if (den == head_dim && rot < head_dim && !multi && mode == ROPE_NEOX) rot = head_dim;
     const int64_t half = rot / 2;
     if (half > AVX_HD_MAX / 2) return RAD_E_UNSUPPORTED;
@@ -1687,9 +1695,11 @@ AVX_KERNEL(rope) {
         }
         if (yarn.factor != 0.0f)
             for (int64_t i = 0; i < rot; ++i) cs[i] *= yarn.magnitude;
+        if (inverse)
+            for (int64_t i = half; i < rot; ++i) cs[i] = -cs[i];
         /* Q heads, then K heads; the V heads that follow in the fused qkv are left alone. */
         for (int64_t h = 0; h < n_head + n_head_kv; ++h)
-            rope_head(qkv, row + h * head_dim * ds, ds, rot, pair_mode, cs, half, buf);
+            rope_head(qkv, row + (h * head_dim + rot_off) * ds, ds, rot, pair_mode, cs, half, buf);
     }
     return RAD_OK;
 }
