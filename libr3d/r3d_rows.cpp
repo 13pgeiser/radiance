@@ -206,8 +206,12 @@ static const RadOperandSpec oQsaTailStore[] = { { "k", RAD_OPD_IN, 0 },
                                                 { "cu", RAD_OPD_IN, 0 },
                                                 { "state", RAD_OPD_INOUT, 0 },
                                                 { "sidx", RAD_OPD_IN, 0 } };
+/* The two caps are SiTU's, and this row serves neither of them (see the shape hook): the parameter
+ * list is the op's vocabulary, which the loader makes every plugin agree on, so it is declared here
+ * and declined, not left out. */
 static const RadParamSpec pGatedHadQuantI8[] = { P_INT("M"), P_INT("n"), P_INT("group"),
-                                                 P_STR("dtype"), P_STRO("act"), P_INTO("mode") };
+                                                 P_STR("dtype"), P_STRO("act"), P_INTO("mode"),
+                                                 P_F64O("gate_cap"), P_F64O("up_cap") };
 static const RadOperandSpec oGatedHadQuantI8[] = { { "a", RAD_OPD_IN, 0 },
                                                    { "b", RAD_OPD_IN, 1 },
                                                    { "q", RAD_OPD_OUT, 0 },
@@ -722,7 +726,9 @@ static const RadOpSchema kSchemas[] = {
            "ring tokens of a sequence's chunk write."),
     SCHEMA("gated_had_quant_i8", pGatedHadQuantI8, oGatedHadQuantI8,
            "A gated product (mode 0 silu(a)*b, mode 1 sigmoid(a)*b), a block Hadamard along n, "
-           "then per-row symmetric int8: the rotation shrinks the row maximum, so int8 beats e4m3."),
+           "then per-row symmetric int8: the rotation shrinks the row maximum, so int8 beats e4m3. "
+           "The SiTU caps (`gate_cap`, `up_cap`) and mode 2 are declined here: libref, libavx and "
+           "libr4d implement them, this row does not."),
     SCHEMA("had_quant_act_fp8", pQuant, oQuantFp8,
            "A 128-wide block Hadamard, then per-group E4M3: the rotation shrinks the group maximum "
            "so e4m3's exponent bits carry the outliers better. A separate op, not a parameter."),

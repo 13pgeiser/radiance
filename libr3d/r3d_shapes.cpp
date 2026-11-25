@@ -408,6 +408,14 @@ int r3d_shape_qsa_tail_store(const RadParam* p, int n_p, int operand, RadOpdDesc
 /* The gated Hadamard int8: a [M, n], b [M, n] (optional, fused gate_up when absent), q [M, n] i8,
  * scale [M]. */
 int r3d_shape_gated_had_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    /* SiTU (mode 2, and the two caps) is libref, libavx and libr4d's. The parameters are the op's
+     * shared vocabulary, so they are declared above and declined here: a row that took the call and
+     * ignored the caps would answer for a capped one with an uncapped silu. */
+    const int64_t mode = gi(p, n_p, "mode", 0);
+    if (mode != 0 && mode != 1) return RAD_E_UNSUPPORTED;
+    if (rad_param_getf(p, n_p, "gate_cap", 0.0) != 0.0 ||
+        rad_param_getf(p, n_p, "up_cap", 0.0) != 0.0)
+        return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
     const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_I8, M, n),

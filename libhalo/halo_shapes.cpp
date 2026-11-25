@@ -1959,6 +1959,16 @@ extern "C" int halo_shape_rmsnorm_had_quant_i8(const RadParam* p, int n_p, int o
 extern "C" int halo_shape_gated_had_quant_i8(const RadParam* p, int n_p, int operand,
                                             RadOpdDesc* out) {
 
+    /* SiTU is libref, libavx and libr4d's: `act`="situ", `mode` 2, or either cap. Declining is the
+     * honest answer; a row that took the call and dropped the caps would silently serve an uncapped
+     * product where the model asked for a capped one. */
+    const char* act = halo_pgets(p, n_p, "act");
+    if (act && !std::strcmp(act, "situ")) return RAD_E_UNSUPPORTED;
+    if (pi(p, n_p, "mode") != 0 && pi(p, n_p, "mode") != 1) return RAD_E_UNSUPPORTED;
+    if (rad_param_getf(p, n_p, "gate_cap", 0.0) != 0.0 ||
+        rad_param_getf(p, n_p, "up_cap", 0.0) != 0.0)
+        return RAD_E_UNSUPPORTED;
+
     const int64_t M = pi(p, n_p, "M");
     const int64_t n = pi(p, n_p, "n");
     const uint32_t D = dt_act(p, n_p, "dtype");

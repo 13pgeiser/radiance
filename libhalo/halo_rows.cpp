@@ -1864,7 +1864,10 @@ static const RadOperandSpec oRmsNormHadQuant[] = {
 };
 
 /* `act` names the gate: "silu" for down_proj's input, "sigmoid" for a gated-attention o_proj's.
- * `mode` is libhalo's optional integer spelling of the same choice; `act` wins if both are given. */
+ * `mode` is libhalo's optional integer spelling of the same choice; `act` wins if both are given.
+ * The two caps are SiTU's, which this row does not implement: they are declared because the
+ * parameter list is the op's shared vocabulary (the loader refuses a plugin whose schema for an op
+ * differs) and declined in the shape hook, not left out. */
 static const RadParamSpec pGatedHadQuant[] = {
     P_INT("M"),
     P_INT("n"),
@@ -1872,6 +1875,8 @@ static const RadParamSpec pGatedHadQuant[] = {
     P_STR("dtype"),
     P_STRO("act"),
     P_INTO("mode"),                         /* 0 = silu(a)*b, 1 = sigmoid(a)*b */
+    P_F64O("gate_cap"),                     /* SiTU only: refused here, libref/libavx/libr4d serve it */
+    P_F64O("up_cap"),
 };
 static const RadOperandSpec oGatedHadQuant[] = {
     { "a",     RAD_OPD_IN,  0 },
@@ -3973,7 +3978,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("rmsnorm_had_quant_i8", pRmsNormHadQuant, oRmsNormHadQuant,
            "residual add, RMS norm, rotation and int8 quantisation in one pass over the row."),
     SCHEMA("gated_had_quant_i8", pGatedHadQuant, oGatedHadQuant,
-           "silu(a)*b or sigmoid(a)*b, then the rotation and the quantiser."),
+           "silu(a)*b or sigmoid(a)*b, then the rotation and the quantiser. SiTU's `gate_cap` and "
+           "`up_cap` (and the mode that asks for them) are declined: libref, libavx and libr4d "
+           "implement them, this row does not."),
     SCHEMA("gdn_gated_norm_had_quant_i8", pGdnGatedNormHadQuant, oGdnGatedNormHadQuant,
            "the GDN gated RMS norm over 128-wide heads, then a rotation and int8 quantisation "
            "over the flattened row."),

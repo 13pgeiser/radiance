@@ -140,6 +140,11 @@ int r3d_rad_gated_had_quant_i8(const RadArgs* a, RadStream s)
 
     const long long mode = r3d_geti_or(a, "mode", 0);
     if (mode != 0 && mode != 1) return R3D_NO(RAD_E_SHAPE);
+    // SiTU's caps are declared for the shared schema (the loader makes every plugin agree) and
+    // refused here: this kernel has no capped form. The shape hook declines the geometry first, so
+    // this is the guard for a caller that names this row directly.
+    if (r3d_getf(a, "gate_cap", 0.0) != 0.0 || r3d_getf(a, "up_cap", 0.0) != 0.0)
+        return R3D_NO(RAD_E_UNSUPPORTED);
     const float rnorm = 1.0f / sqrtf((float)had);
     dim3 grid((unsigned)M), blk(kThreads);
     const uint32_t nn = (uint32_t)n;
