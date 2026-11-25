@@ -18,9 +18,6 @@ To support the development of radiance: [Patreon](https://patreon.com/StillDeadC
 
 ## Models
 
-Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B can be converted and served at BF16,
-TP1; see [Qwen3 retrieval](docs/QWEN3-RETRIEVAL.md) for commands and API examples.
-
 | model | container | get it | fleet file |
 |---|---|---|---|
 | Qwen3.8-Flash-Next: IQR-V4 experts, int8 trunk, MTP, vision | `qwen3.8-next-flash-iqr-v4.rad` (113 GiB) | [download](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | `tp1.yaml`, `tp2.yaml` |
@@ -66,6 +63,8 @@ TP1; see [Qwen3 retrieval](docs/QWEN3-RETRIEVAL.md) for commands and API example
 | Nemotron 3.5 Embed 8B BF16: text and image embeddings, one card | the checkpoint as it ships | [NVIDIA checkpoint](https://huggingface.co/nvidia/Nemotron-3.5-Embed-8B-BF16) | — |
 | Nemotron 3.5 Rerank 8B BF16: text/image document relevance, one card | the checkpoint as it ships | [NVIDIA checkpoint](https://huggingface.co/nvidia/Nemotron-3.5-Rerank-8B-BF16) | `tp1.yaml`, `tp2.yaml` |
 | Qwen3-ASR 1.7B bf16: speech to text, `/v1/audio/transcriptions` and live over `/v1/realtime`, 30 languages, one card | the checkpoint as it ships (4.1 GiB) | [Qwen/Qwen3-ASR-1.7B-hf](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) | `tp1.yaml`, `tp2.yaml` |
+| Qwen3-Embedding (0.6B, 4B, 8B) bf16: text embeddings, one card | the checkpoint as it ships | [Qwen checkpoint](https://huggingface.co/collections/Qwen/qwen3-embedding) | `tp1.yaml` |
+| Qwen3-Reranker (0.6B, 4B, 8B) bf16: text document relevance, one card | the checkpoint as it ships | [Qwen checkpoint](https://huggingface.co/collections/Qwen/qwen3-reranker) | `tp1.yaml` |
 
 **Not served by this version.** A container whose weights are block FP8, MXFP4, M2XFP4 or
 ParoQuant, or whose experts read E4M3 activations, is refused at startup by the name of the first
