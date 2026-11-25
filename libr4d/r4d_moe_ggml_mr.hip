@@ -399,12 +399,12 @@ int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMr
 
 #ifndef R4D_GG_MR_W64
 /* ------------------------------------------------------------------ the switch, the pin, the rule */
-/* RADIANCE_DS41_GG_GEMV, read once at plugin load (this tree has no runtime switch table; the source repo's
- * rad_fn4_switch / POST /admin/fn4 are not ported): unset or empty 2, the multi-row form at the measured table's
- * shapes (r4d_ds41_gg_mr_forms.h) and the stock kernel elsewhere; 0 the stock kernel everywhere; 1 the source's
- * lever D1 per-shape stock-form table, which this tree does not have: the stock kernel, said on stderr. Another
- * value is the stock kernel, said on stderr. Every form has the stock kernel's per-output arithmetic, so the
- * bytes are the same whichever runs. */
+/* RADIANCE_DS41_GG_GEMV is the dev fallback, read once at plugin load. The shipped path is
+ * r4d_gg_mr_set, called from rad_plugin_open (0 stock, 1 the measured table). Unset means the
+ * table. 0 is stock everywhere. 2 is the table, the old spelling of the default. 1 is the source
+ * repo's lever D1 table, which this tree does not have: stock, said on stderr. Any other value is
+ * stock, said on stderr. Every form has the stock kernel's per-output arithmetic, so the bytes
+ * are the same whichever runs. */
 int mr_env() {
     const char* v = std::getenv("RADIANCE_DS41_GG_GEMV");
     if (!v || !*v) return 1;

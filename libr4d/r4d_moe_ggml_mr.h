@@ -35,7 +35,9 @@ constexpr int R4D_GG_MR_DECLINE = 1;
 int r4d_gg_mr_on();
 /* Launches the form on `s`: RAD_OK, a RAD_E_* launch failure, or R4D_GG_MR_DECLINE. */
 int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c);
-/* The on/off state (0 the stock kernel, 1 the table's forms; RADIANCE_DS41_GG_GEMV at load); a pin overrides it. */
+/* The on/off state (0 the stock kernel, 1 the table's forms). A pin overrides it.
+ * `RADIANCE_DS41_GG_GEMV` at plugin load is the dev fallback; the shipped path is r4d_gg_mr_set,
+ * called once from rad_plugin_open. */
 void r4d_gg_mr_set(int on);
 
 #endif

@@ -11515,6 +11515,13 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
  * the library rad-convert lays containers out for, and the host-only tests open it, on machines
  * with no card. It declines only where KFD lists a card and none is gfx12. */
 extern "C" int rad_plugin_open(void) {
+    /* Shipped default: the measured multi-row table. RADIANCE_DS41_GG_GEMV is the dev fallback
+     * and, when set, already decided the switch at load. Declared here so this host file does not
+     * include the kernel header. */
+    if (!std::getenv("RADIANCE_DS41_GG_GEMV")) {
+        extern void r4d_gg_mr_set(int);
+        r4d_gg_mr_set(1);
+    }
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_OK;
