@@ -535,6 +535,44 @@ static uint32_t softcap_blocks_per_row(int n) {
     return b < 1 ? 1 : (b > 64 ? 64 : b);
 }
 
+// ---------------------------------------------------------------------------- multimax
+// ERNIE-5.5 piecewise polynomial logit activation evaluated in f32:
+//   y = x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2
+// Safe when y aliases x (in-place).
+static __device__ __forceinline__ float multimax_ld(const float* p, uint32_t i) { return p[i]; }
+static __device__ __forceinline__ float multimax_ld(const uint16_t* p, uint32_t i) {
+    return bf16_to_f32(p[i]);
+}
+static __device__ __forceinline__ void multimax_st(float* p, uint32_t i, float v) { p[i] = v; }
+static __device__ __forceinline__ void multimax_st(uint16_t* p, uint32_t i, float v) {
+    p[i] = f32_to_bf16(v);
+}
+
+template <class T>
+__global__ __launch_bounds__(kThreads) void multimax_kernel(
+    const T* x, const void* __restrict__ r_ptr, uint32_t r_dt,
+    const void* __restrict__ t_ptr, uint32_t t_dt,
+    T* y, uint32_t n, uint32_t x_ld, uint32_t y_ld) {
+    auto ld4 = [](const void* p, uint32_t dt, int i) -> float {
+        return dt == RAD_F32 ? ((const float*)p)[i] : bf16_to_f32(((const uint16_t*)p)[i]);
+    };
+    const float r0 = ld4(r_ptr, r_dt, 0), r1 = ld4(r_ptr, r_dt, 1);
+    const float r2 = ld4(r_ptr, r_dt, 2), r3 = ld4(r_ptr, r_dt, 3);
+    const float t0 = ld4(t_ptr, t_dt, 0), t1 = ld4(t_ptr, t_dt, 1);
+    const float t2 = ld4(t_ptr, t_dt, 2), t3 = ld4(t_ptr, t_dt, 3);
+    const uint32_t m = blockIdx.x;
+    const T* xr = x + (size_t)m * x_ld;
+    T* yr = y + (size_t)m * y_ld;
+    for (uint32_t i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads) {
+        const float v = multimax_ld(xr, i);
+        const float d0 = fmaxf(0.0f, r0 - v);
+        const float d1 = fmaxf(0.0f, v - r1);
+        const float d2 = fmaxf(0.0f, r2 - v);
+        const float d3 = fmaxf(0.0f, v - r3);
+        multimax_st(yr, i, v + t0 * d0 + t1 * d1 + t2 * d2 * d2 + t3 * d3 * d3);
+    }
+}
+
 // ---------------------------------------------------------------------------- scale
 // ref_scale: y = x * s, s a [1] weight broadcast over every element (Gemma's per-layer scalar on
 // the residual stream). Row-wise with a pitch like sigmoid. The scalar is loaded once per block;
@@ -2497,6 +2535,44 @@ extern "C" int r4d_rad_logit_softcap(const RadArgs* a, RadStream s) {
         : logit_softcap_f32_emit(r4d_addr(x), r4d_addr(y), (int)M, (int)n, cap,
                                  (int)x_ld, (int)y_ld, (long)(uintptr_t)s, ch);
     return rc == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ------------------------------------------------------------------ multimax */
+
+extern "C" int r4d_rad_multimax(const RadArgs* a, RadStream s) {
+    const RadTensor* x = r4d_opt(a, 0);
+    const RadTensor* r = r4d_opt(a, 1);
+    const RadTensor* t = r4d_opt(a, 2);
+    const RadTensor* y = r4d_opt(a, 3);
+    if (!x || !r || !t || !y) return R4D_NO(RAD_E_INVAL);
+    const bool leg_bf16 = (x->dtype == RAD_BF16) && (y->dtype == RAD_BF16);
+    const bool leg_f32  = (x->dtype == RAD_F32)  && (y->dtype == RAD_F32);
+    if (!leg_bf16 && !leg_f32) return R4D_NO(RAD_E_DTYPE);
+    if ((r->dtype != RAD_F32 && r->dtype != RAD_BF16) ||
+        (t->dtype != RAD_F32 && t->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(r) != 4 || r4d_numel(t) != 4 || !r4d_contig(r) || !r4d_contig(t))
+        return R4D_NO(RAD_E_SHAPE);
+
+    const long long n = r4d_geti_or(a, "n", r4d_dim(y, (int)y->rank - 1));
+    if (n <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0, My = 0;
+    const long long x_ld = r4d_rows_pitch(x, n, &M);
+    const long long y_ld = r4d_rows_pitch(y, n, &My);
+    if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+
+    const dim3 grid((uint32_t)M, softcap_blocks_per_row((int)n));
+    if (leg_f32) {
+        hipLaunchKernelGGL(multimax_kernel<float>, grid, dim3(kThreads), 0, (hipStream_t)s,
+                           (const float*)x->data, r->data, r->dtype, t->data, t->dtype,
+                           (float*)y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
+    } else {
+        hipLaunchKernelGGL(multimax_kernel<uint16_t>, grid, dim3(kThreads), 0, (hipStream_t)s,
+                           (const uint16_t*)x->data, r->data, r->dtype, t->data, t->dtype,
+                           (uint16_t*)y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ scale */

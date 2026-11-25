@@ -476,6 +476,19 @@ int ref_mhc_collapse_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     return o.finish("mhc_collapse", operand, out);
 }
 
+int ref_mhc_head_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, {M, hc * n});
+    o.t((uint32_t)RAD_F32, {hc, hc * n});
+    o.t((uint32_t)RAD_F32, {hc});
+    o.t((uint32_t)RAD_F32, {hc});
+    o.t(D, {M, n});
+    return o.finish("mhc_head", operand, out);
+}
+
 int ref_hc_write_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
@@ -1122,6 +1135,17 @@ int ref_fill_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 
 int ref_logit_softcap_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return unary_shape(p, n_p, operand, "logit_softcap", out);
+}
+int ref_multimax_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, n });
+    o.t((uint32_t)RAD_F32, { 4 });
+    o.t((uint32_t)RAD_F32, { 4 });
+    o.t(D, { M, n });
+    return o.finish("multimax", operand, out);
 }
 int ref_scale_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);

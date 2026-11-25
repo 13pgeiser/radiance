@@ -498,6 +498,15 @@ extern "C" int r4d_shape_mhc_contract(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_mhc_head(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    if (M <= 0 || n <= 0 || hc < 2 || hc > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, hc * n), opd(RAD_F32, hc, hc * n),
+                             opd(RAD_F32, hc), opd(RAD_F32, hc), opd(D, M, n) };
+    R4D_PICK(l);
+}
+
 /* ---- the gated residual (r4d_hc_bf16.hip's three shims). `inject` and `group` default on, so a
  * query naming neither describes what every trunk connection runs; 0 for either describes one of
  * the two exceptions: the final mixer, and a read whose consumer wants bf16. */
@@ -1510,6 +1519,14 @@ extern "C" int r4d_shape_scale(const RadParam* p, int n_p, int operand, RadOpdDe
     if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, M, n), opd(D, 1), opd(D, M, n) };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_multimax(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd(RAD_F32, 4), opd(RAD_F32, 4), opd(D, M, n) };
     R4D_PICK(l);
 }
 

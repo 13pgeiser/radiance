@@ -140,14 +140,15 @@ static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
 static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec pMhcPre[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
-    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_STR("dtype") };
+    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
 static const RadOperandSpec oMhcPre[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
     OUT("x"), OUT("post"), OUT("comb") };
 static const RadParamSpec pMhcPrePartial[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
     P_INT("chunk"), P_INT("first"), P_INT("chunks"), P_STR("dtype") };
 static const RadOperandSpec oMhcPrePartial[] = { OPD("h"), WGT("fn"), OUT("part") };
 static const RadParamSpec pMhcPreFinish[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
-    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INT("chunk"), P_STR("dtype") };
+    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INT("chunk"),
+    P_INTO("eps_outside"), P_STR("dtype") };
 static const RadOperandSpec oMhcPreFinish[] = { OPD("part"), OPD("h"), WGT("scale"), WGT("base"),
     OUT("x"), OUT("post"), OUT("comb") };
 static const RadOperandSpec oMhcPost[] = { OPD("x"), OPD("h"), OPD("post"), OPD("comb"),
@@ -156,6 +157,10 @@ static const RadOperandSpec oMhcContract[] = { OPD("h"), OUT("x") };
 static const RadOperandSpec oMhcMix[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
     OUT("pre"), OUT("post"), OUT("comb") };
 static const RadOperandSpec oMhcCollapse[] = { OPD("h"), OPD("pre"), OUT("x") };
+static const RadParamSpec pMhcHead[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
+    P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
+static const RadOperandSpec oMhcHead[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
+    OUT("x") };
 static const RadParamSpec pKdaUpdate[] = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
     P_INT("head_v"), P_F64("lower_bound"), P_F64("scale"), P_F64("l2_eps"),
     P_STR("mode"), P_STR("dtype"), P_STRO("state_form") };
@@ -270,6 +275,7 @@ static const RadParamSpec pMulWeight[] = { P_INT("M"), P_INT("n"), P_STR("dtype"
 static const RadParamSpec pMnCap[] = { P_INT("M"), P_INT("n"), P_F64("cap"), P_STR("dtype") };
 static const RadOperandSpec oBinary[]  = { OPD("a"), OPD("b"), OUT("y") };
 static const RadOperandSpec oGateUp[]  = { OPD("gate_up"), OUT("y") };
+static const RadOperandSpec oMultimax[] = { OPD("x"), WGT("r"), WGT("t"), OUT("y") };
 static const RadOperandSpec oMulWeight[] = { OPD("x"), WGT("w"), OUT("y") };
 static const RadParamSpec pActMul[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
 /* `M` is the step's token count and bands the op; the segment count is cu_seqlens' length. */
@@ -1447,6 +1453,9 @@ static const RadOpSchema kSchemas[] = {
 { "mhc_collapse", ARR(pHcWrite), ARR(oMhcCollapse),
   "x[i] = sum over hc streams of pre[stream] * h[stream, i], accumulated in f32 and rounded once "
   "to dtype. pre is f32 [M, hc]; with every pre 1/hc it is mhc_contract." },
+{ "mhc_head", ARR(pMhcHead), ARR(oMhcHead),
+  "Learned mHC stream contraction: RMS-scaled projection of hc*n residual (`eps_outside` 1 puts "
+  "eps outside sqrt by default), sigmoid gate + hc_eps, weighted sum over hc streams." },
 { "kda_update", ARR(pKdaUpdate), ARR(oKdaUpdate),
   "L2-normalized KDA: per-channel decay exp(lower_bound*sigmoid(exp(A_log)*(a+dt_bias))), "
   "beta=sigmoid(b), S*=decay; S+=beta*(v-S*k)*k; o=scale*S*q. State is f32 [slot,heads,V,K]. "
@@ -1688,6 +1697,9 @@ static const RadOpSchema kSchemas[] = {
   "rank issues where it computes nothing and a reader downstream -- an all-reduce, a residual -- "
   "still expects a defined buffer." },
 { "logit_softcap", ARR(pMnCap), ARR(oUnary), "y = cap * tanh(x / cap); the final-logit softcap." },
+{ "multimax", ARR(pMnD), ARR(oMultimax),
+  "ERNIE-5.5 piecewise polynomial logit activation: "
+  "x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2." },
 { "scale", ARR(pMnD), ARR(oScale),
   "y = x * s, s a [1] weight broadcast over every element; the per-tensor scalar "
   "(per-layer scalar, "
@@ -2867,6 +2879,8 @@ SIMPLE("ref_mhc_mix", "mhc_mix", "norm",
 SIMPLE("ref_mhc_collapse", "mhc_collapse", "norm",
        "manifold residual streams collapsed by given gates", DT_FLOAT,
        ref_mhc_collapse),
+SIMPLE("ref_mhc_head", "mhc_head", "norm", "learned mHC contraction of manifold residual streams",
+       DT_FLOAT, ref_mhc_head),
 SIMPLE("ref_kda_update", "kda_update", "gdn",
        "bounded per-channel delta recurrence and candidate rollback", DT_FLOAT,
        ref_kda_update),
@@ -2992,6 +3006,8 @@ SIMPLE("ref_gelu_mul", "gelu_mul", "elem",
        ref_gelu_mul),
 SIMPLE("ref_logit_softcap", "logit_softcap", "elem", "final-logit softcap: cap * tanh(x / cap)",
        DT_FLOAT, ref_logit_softcap),
+SIMPLE("ref_multimax", "multimax", "elem", "ERNIE-5.5 piecewise polynomial logit activation",
+       DT_FLOAT, ref_multimax),
 SIMPLE("ref_scale", "scale", "elem", "per-tensor scalar scale: y = x * s (s a [1] weight)",
        DT_FLOAT, ref_scale),
 SIMPLE("ref_ngram_ids", "ngram_ids", "vocab", "hashed n-gram row ids for PLE", DT_ANY,

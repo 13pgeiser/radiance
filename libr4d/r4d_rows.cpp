@@ -683,7 +683,7 @@ static const RadOperandSpec oHcEnter[] = {
 };
 static const RadParamSpec pMhcPre[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_STR("dtype"),
+    P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype"),
 };
 static const RadOperandSpec oMhcPre[] = {
     {"h", RAD_OPD_IN, 0}, {"fn", RAD_OPD_WEIGHT, 0}, {"scale", RAD_OPD_WEIGHT, 0},
@@ -699,7 +699,7 @@ static const RadOperandSpec oMhcPrePartial[] = {
 };
 static const RadParamSpec pMhcPreFinish[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_INT("chunk"), P_STR("dtype"),
+    P_F64("hc_eps"), P_INT("chunk"), P_INTO("eps_outside"), P_STR("dtype"),
 };
 static const RadOperandSpec oMhcPreFinish[] = {
     {"part", RAD_OPD_IN, 0}, {"h", RAD_OPD_IN, 0}, {"scale", RAD_OPD_WEIGHT, 0},
@@ -712,6 +712,14 @@ static const RadOperandSpec oMhcPost[] = {
 };
 static const RadOperandSpec oMhcContract[] = {
     {"h", RAD_OPD_IN, 0}, {"x", RAD_OPD_OUT, 0},
+};
+static const RadParamSpec pMhcHead[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"), P_F64("hc_eps"),
+    P_INTO("eps_outside"), P_STR("dtype"),
+};
+static const RadOperandSpec oMhcHead[] = {
+    {"h", RAD_OPD_IN, 0}, {"fn", RAD_OPD_WEIGHT, 0}, {"scale", RAD_OPD_WEIGHT, 0},
+    {"base", RAD_OPD_WEIGHT, 0}, {"x", RAD_OPD_OUT, 0},
 };
 static const RadParamSpec pKdaUpdate[] = {
     P_INT("M"), P_INT("heads"), P_INT("head_k"), P_INT("head_v"), P_F64("lower_bound"),
@@ -2251,6 +2259,12 @@ static const RadOperandSpec oUnary[] = {
     { "x", RAD_OPD_IN,  0 },
     { "y", RAD_OPD_OUT, 0 },
 };
+static const RadOperandSpec oMultimax[] = {
+    { "x", RAD_OPD_IN,     0 },
+    { "r", RAD_OPD_WEIGHT, 0 },
+    { "t", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
 /* `fill` has no input: `value` is the whole of what it writes. */
 static const RadParamSpec pFill[] = {
     P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("value"),
@@ -3669,6 +3683,9 @@ static const RadOpSchema kSchemas[] = {
            "expects a defined buffer: a wire shared across layers cannot be zeroed once a step."),
     SCHEMA("logit_softcap", pMnCap, oUnary,
            "y = cap * tanh(x / cap); the final-logit softcap. `cap` is required and > 0."),
+    SCHEMA("multimax", pMnDtype, oMultimax,
+           "ERNIE-5.5 piecewise polynomial logit activation evaluated in f32: "
+           "x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2."),
     SCHEMA("scale", pMnDtype, oScale,
            "y = x * s, s a [1] weight broadcast over every element; the per-tensor scalar "
            "(per-layer scalar). `mul` broadcasts a row, `scale_rows` a column-per-row."),
@@ -4011,6 +4028,9 @@ static const RadOpSchema kSchemas[] = {
            "out[dst,i] = post[dst]*x[i] + sum_src comb[src,dst]*h[src,i]; separate output."),
     SCHEMA("mhc_contract", pHcPlain, oMhcContract,
            "Mean over the hc residual streams, rounded once to dtype."),
+    SCHEMA("mhc_head", pMhcHead, oMhcHead,
+           "Learned mHC stream contraction: RMS-scaled projection of hc*n residual (`eps_outside` "
+           "1 puts eps outside sqrt by default), sigmoid gate + hc_eps, weighted sum over streams."),
     SCHEMA("kda_update", pKdaUpdate, oKdaUpdate,
            "Bounded per-channel KDA recurrence. verify stores candidate states; prefill commits final state. "
            "Absolute cu offsets, accepted-prefix read slot, optional cold initialization, no output norm."),
@@ -7362,6 +7382,24 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, r4d_rad_logit_softcap, nullptr, nullptr, nullptr,
    r4d_shape_unary },
 
+{ "multimax_f32", "multimax", "elem",
+   "ERNIE-5.5 piecewise polynomial logit activation, a row spread over up to 64 blocks",
+   "any extent; pitched rows, in-place safe",
+   "f32 in and out, r/t f32 or bf16 [4]",
+   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+   ROW(cF32Row), NOTUNE,
+   nullptr, nullptr, r4d_rad_multimax, nullptr, nullptr, nullptr,
+   r4d_shape_multimax },
+
+{ "multimax_bf16", "multimax", "elem",
+   "ERNIE-5.5 piecewise polynomial logit activation, a row spread over up to 64 blocks",
+   "any extent; pitched rows, in-place safe",
+   "bf16 in and out, fp32 arithmetic, r/t f32 or bf16 [4]",
+   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+   ROW(cBf16Row), NOTUNE,
+   nullptr, nullptr, r4d_rad_multimax, nullptr, nullptr, nullptr,
+   r4d_shape_multimax },
+
 { "scale_bf16", "scale", "elem",
    "x * s, s a [1] weight broadcast over the whole extent, grid-strided",
    "any extent; contiguous in and out",
@@ -8926,6 +8964,11 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPlain), NOTUNE,
   nullptr, nullptr, r4d_rad_mhc_contract, nullptr, nullptr, nullptr,
   r4d_shape_mhc_contract },
+{ "mhc_head_bf16", "mhc_head", "norm", "learned mHC contraction over manifold residual streams",
+  "M 1..65535, n 1..16384, hc 2..8", "bf16 activation, f32 weights",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPlain), NOTUNE,
+  nullptr, nullptr, r4d_rad_mhc_head, nullptr, nullptr, nullptr,
+  r4d_shape_mhc_head },
 
 /* ---------------------------------------------------------------- the gated residual --------
  * r4d_hc_bf16.hip. Three rows; the read is two launches behind one entry point, because `x`
