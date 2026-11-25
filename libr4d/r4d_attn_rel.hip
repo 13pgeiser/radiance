@@ -2121,6 +2121,8 @@ static int rel_decode_splits(int pairs, int span, int wgps) {
     return ns < 1 ? 1 : ns;
 }
 
+static int rel_compact_min(int wgps);
+
 /* Packed verify partials are (row, KV head, split, head) slots. On a long batch with at least
  * one block per WGP before splitting, let the extra scratch fill the card and shorten the longest
  * tile walks. Keep the original budget for short spans and lightly batched verifies. */
@@ -2131,7 +2133,8 @@ static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads
     if (slots <= 0 || blocks <= 0 || span <= 1) return 1;
     const int cards = wgps > 0 ? wgps : 32;
     const int64_t available = scratch_bytes / kRelPartBytes;
-    const int limit = span > kRelShortVerifySpan && blocks >= cards ? kRelVerifyPartSlots : kRelPartSlots;
+    const int limit = span > kRelShortVerifySpan && (blocks >= cards || (compact && blocks >= rel_compact_min(wgps)))
+                      ? kRelVerifyPartSlots : kRelPartSlots;
     long long ns = (available < limit ? available : limit) / slots;
     if (ns > kRelMaxSplit) ns = kRelMaxSplit;
     const long long by_work = ((span + 15) / 16) / 16;
@@ -2158,6 +2161,19 @@ static void launch_vfy(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) 
  *   2  rel_dir_kernel, 10 splits at C8: 640 one-wave blocks, the 5 waves a SIMD the chained form's 242 VGPRs allow
  *   3  rel_dir_kernel, 16 splits at C8 (the scratch budget caps it at 16 for 16 rows, 4 for 64)
  * Variants 2 and 3 raise the grid-fill target to 20 / 32 blocks a WGP (compact's is 16). */
+/* RADIANCE_REL_COMPACT_MIN, read once: the block count (sequences x KV heads) from which a long i8 verify
+ * takes the compact band and its split budget. Unset or 0 keeps the rule of one block a WGP (four sequences at
+ * 8 KV heads on a 32-WGP card); 1 lets a single sequence take it. Opt-in: timed on gfx1201 only, where one
+ * sequence's 8-row verify over 46K-95K keys then runs 9-18% faster a step with RADIANCE_REL_VARIANT=2. */
+static int rel_compact_min(int wgps) {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_REL_COMPACT_MIN");
+        const int x = e ? std::atoi(e) : 0;
+        return x > 0 ? x : 0;
+    }();
+    return v > 0 ? v : (wgps > 0 ? wgps : 32);
+}
+
 static int rel_variant() {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_REL_VARIANT");
@@ -2324,7 +2340,7 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
              * whole i8 tile in one pass, with less LDS and room for more splits. */
             const bool compact = packed && i8 && d_rel == 16 && window == 0 &&
                                  qmax * gqa <= kVfyCompactCols && span > kRelShortVerifySpan &&
-                                 n_seq * kv_heads >= (a->wgp_count > 0 ? a->wgp_count : 32);
+                                 n_seq * kv_heads >= rel_compact_min(a->wgp_count);
             long long ns = 1;
             const int variant = compact ? rel_variant() : 0;
             if (packed)

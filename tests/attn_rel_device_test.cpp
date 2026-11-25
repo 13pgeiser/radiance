@@ -275,6 +275,21 @@ int main(int argc, char** argv) {
         { "compact band, ragged Q1..Q8 over 9000-16400 keys, i8", { 1, 2, 3, 4, 5, 6, 7, 8 },
           { 9000, 11111, 16400, 10001, 15999, 12345, 9999, 14321 }, 8, 3, 0, E,
           true, true, 0, 0, 16400, 262144, 32, -1, true, 8 },
+        /* One and two sequences over long spans: the rows RADIANCE_REL_COMPACT_MIN=1 moves onto the compact
+         * band (and, with RADIANCE_REL_VARIANT, onto the direct kernel). Unset, they take the paths they always
+         * did; Q2 and Q3 stay on the decode kernel either way. */
+        { "one conversation, Q8 over 60000 keys, i8", { 8 }, { 60000 }, 8, 3, 0, E,
+          true, true, 0, 0, 60000, 262144, 32, -1, true, 8 },
+        { "one conversation, Q5 over 95003 keys, i8", { 5 }, { 95003 }, 8, 3, 0, E,
+          true, true, 0, 0, 95003, 262144, 32, -1, true, 8 },
+        { "one conversation, Q2 over 30000 keys, i8", { 2 }, { 30000 }, 8, 3, 0, E,
+          true, true, 0, 0, 30000, 262144, 32, -1, true, 8 },
+        { "one conversation, Q3 over 47111 keys, i8", { 3 }, { 47111 }, 8, 3, 0, E,
+          true, true, 0, 0, 47111, 262144, 32, -1, true, 8 },
+        { "one conversation, Q8 over 40001 keys, i8, even rows", { 8 }, { 40001 }, 8, 3, 0, E,
+          true, false, 0, 0, 40001, 262144, 32, -1, true },
+        { "two conversations, Q3 and Q8 over 50000 and 20011 keys, i8", { 3, 8 }, { 50000, 20011 }, 8, 3, 0, E,
+          true, true, 0, 0, 50000, 262144, 32, -1, true, 8 },
     };
     /* Variants 2 and 3 of the compact band take more splits than the pinned 8. */
     if (const char* ve = std::getenv("RADIANCE_REL_VARIANT"); ve && std::atoi(ve) >= 2)
@@ -321,10 +336,10 @@ int main(int argc, char** argv) {
         hipcheck(hipDeviceSynchronize(), "sync");
         int splits = -1;
         bool splits_ok = true;
-        if (c.want_splits >= 0) {
+        {
             auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_splits"));
             splits = last ? last() : -1;
-            splits_ok = splits == c.want_splits;
+            splits_ok = c.want_splits < 0 || splits == c.want_splits;
         }
         if (scratch) (void)hipFree(scratch);
         const double e = rel_l2(ref_out, dout.get());
@@ -333,8 +348,9 @@ int main(int argc, char** argv) {
         for (uint16_t v : ref_out) ref_norm += (double)rad_bf16_to_f32(v) * rad_bf16_to_f32(v);
         const bool ok = e < 2e-3 && ref_norm > 0 && splits_ok;
         worst = std::max(worst, e);
-        std::printf("  %-64s rel_l2 %.2e  rows %d  splits %d  %s\n", c.name, e, d.rows, splits,
-                    ok ? "PASS" : "FAIL");
+        auto lastv = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_variant"));
+        std::printf("  %-64s rel_l2 %.2e  rows %d  splits %d  direct %d  %s\n", c.name, e, d.rows, splits,
+                    lastv ? lastv() : -1, ok ? "PASS" : "FAIL");
         fails += ok ? 0 : 1;
     }
     std::printf("attn_paged_rel on the card: %zu case(s), %d failure(s), max rel_l2 %.3e\n",
