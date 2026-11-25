@@ -506,4 +506,87 @@ TEST(level_keys_are_options) {
     }
 }
 
+/* ------------------------------------------------------------------ virtual ids (§8.5) */
+
+namespace {
+const char* const kPair =
+    "models:\n"
+    "  flashnext: {model: /m/a.rad}\n"
+    "  qwen: {model: /m/b.rad}\n"
+    "  coding: {pool: [flashnext, qwen], aliases: [assist]}\n"
+    "groups:\n"
+    "  pair: {exclusive: [flashnext, qwen]}\n";
+}
+
+TEST(a_pooled_entry_is_a_virtual_id_not_a_model) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload(kPair, &fc), RAD_OK);
+    CHECK_EQ(fc.models.size(), 2u);
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (fc.virtuals.size() != 1) return;
+    const fleet::VirtualEntry& v = fc.virtuals[0];
+    CHECK_EQ(v.name, "coding");
+    CHECK(v.members == std::vector<std::string>({"flashnext", "qwen"}));   /* preference order */
+    CHECK(v.aliases == std::vector<std::string>({"assist"}));
+    CHECK(fc.find("coding") == nullptr);                         /* not a model to the fleet */
+    /* A pool needs no group at all: routing and residency coupling are separate keys, and the
+     * members may sit in any groups, or none. */
+    fleet::FleetConfig p;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                   "  g: {model: /m/g.rad}\n  coding: {pool: [g, b, a]}\n"
+                   "groups:\n  pair: {exclusive: [a, b]}\n", &p),
+             RAD_OK);
+    CHECK_EQ(p.virtuals.size(), 1u);
+    if (!p.virtuals.empty())
+        CHECK(p.virtuals[0].members == std::vector<std::string>({"g", "b", "a"}));
+    /* A virtual id may be listed before the models it pools: the file is checked after the
+     * last entry, and routing reads names only when a request routes. */
+    fleet::FleetConfig f;
+    CHECK_EQ(yload("models:\n  coding: {pool: [m]}\n  m: {model: /m/m.rad}\n", &f), RAD_OK);
+    CHECK_EQ(f.virtuals.size(), 1u);
+    CHECK_EQ(f.models.size(), 1u);
+    /* Two virtual ids may pool the same models, in any order each. */
+    fleet::FleetConfig o;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                   "  one: {pool: [a, b]}\n  two: {pool: [b, a]}\n", &o), RAD_OK);
+    CHECK_EQ(o.virtuals.size(), 2u);
+}
+
+TEST(virtual_ids_that_could_never_route_are_refused) {
+    /* A pool is a non-empty list of ids. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: []}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: a}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a, a]}\n"));
+    /* Members are model ids: not unknown names, not aliases, not other virtual ids. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [nope]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, aliases: [x]}\n  v: {pool: [x]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n  w: {pool: [v]}\n"));
+    /* The entry configures no engine of its own. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {model: /m/v.rad, pool: [a]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], tp: 2}\n"));
+    /* An alias may not collide; a pool cannot be a default; group: names residency coupling
+     * now, not routing -- it is no key of a models: entry. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], aliases: [a]}\n"));
+    CHECK(refused("defaults: {pool: [a]}\nmodels:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n  v: {group: [a, b]}\n"
+                  "groups:\n  pair: {exclusive: [a, b]}\n"));
+    /* The aliases of a virtual id hold no ':' and no whitespace, as a model's aliases do; and
+     * a pool on an entry that names a model belongs to a virtual id, not to it. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], aliases: [\"x y\"]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pool: [a]}\n"));
+    /* A pool is a list of ids: not a map, not a nested list, not an empty string. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: {a: 1}}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [[a]]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [\"\"]}\n"));
+    /* A file of only virtual ids routes among nothing: there is no model in it to boot. */
+    CHECK(refused("models:\n  v: {pool: [w]}\n  w: {pool: [v]}\n"));
+    /* A group couples the residency of models; a virtual id has no residency of its own. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n"
+                  "groups:\n  g: {together: [v, a]}\n"));
+    /* Names collide across the kinds in both directions: a virtual id cannot take a model's
+     * alias for its name, and a model cannot take a virtual id's name for an alias. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad, aliases: [x]}\n  x: {pool: [a]}\n"));
+    CHECK(refused("models:\n  x: {pool: [a]}\n  a: {model: /m/a.rad, aliases: [x]}\n"));
+}
+
 RAD_TEST_MAIN()

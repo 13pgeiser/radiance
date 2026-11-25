@@ -2525,7 +2525,9 @@ std::string Fleet::reload() {
                 std::lock_guard<std::mutex> lk(mu_);
                 models_.push_back(std::move(nm));
             }
-            front_.add(e.name, e.aliases, nf.load_timeout_ms, required);
+            /* Empty members: a name a reload turned back into a model loses its routing in the
+             * same lock hold that registers it -- no request can see it registered but unrouted. */
+            front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {});
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
@@ -2542,6 +2544,20 @@ std::string Fleet::reload() {
         }
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required);
     }
+    /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
+    for (const VirtualEntry& v : nf.virtuals)
+        front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members);
+    for (const VirtualEntry& v : fc_.virtuals)
+        if (!std::any_of(nf.virtuals.begin(), nf.virtuals.end(),
+                         [&](const VirtualEntry& w) { return w.name == v.name; }) &&
+            /* A name the new file turned back into a model keeps its entry: the model loop
+             * above re-registered it and cleared its routing. Removing it here would 404 the
+             * model the file just described. */
+            !std::any_of(nf.models.begin(), nf.models.end(),
+                         [&](const ModelEntry& m) { return m.name == v.name; })) {
+            front_.remove(v.name);
+            RAD_INFO("virtual id %s: removed", v.name.c_str());
+        }
     fc_ = std::move(nf);
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
@@ -2730,6 +2746,9 @@ void Fleet::history_loop() {
             history_.fleet_sample(f, t, f.dump());
         }
         for (const std::string& n : front_.names()) {
+            /* A virtual id owns no engine and no stats: its member is sampled under its own
+             * name already, and a second copy of those numbers would only double the charts. */
+            if (front_.is_virtual(n)) continue;
             const bool is_open = front_.activity(n).state == server::Front::State::Open;
             if (!is_open) {
                 if (open.erase(n) || row) {
@@ -2906,6 +2925,14 @@ void Fleet::add_routes() {
         bool known = false;
         for (const std::string& n : front_.names()) known |= n == name;
         if (!known) return bad(q, 404, "no model '" + name + "' is configured");
+        if (front_.is_virtual(name)) {
+            std::string members;
+            for (const std::string& m : front_.virtual_members(name))
+                members += (members.empty() ? "" : ", ") + m;
+            return bad(q, 409, "'" + name + "' is a virtual id: load, park, unload, pin or unpin "
+                                          "one of its members" +
+                                          (members.empty() ? "" : " (" + members + ")"));
+        }
         if (action == "load") {
             demand(name);
             /* Waits for the load unless ?wait=0. */
@@ -3115,6 +3142,10 @@ int Fleet::run() {
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required);
         if (required) preload.push_back(e.name);
     }
+    /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
+     * too, and a virtual name of its own loads nothing until a request routes through it. */
+    for (const VirtualEntry& v : fc_.virtuals)
+        front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members);
     front_.set_demand([this](const std::string& n) { demand(n); });
     /* The guarded routes wake models only for callers their own handlers would admit: the same
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */
