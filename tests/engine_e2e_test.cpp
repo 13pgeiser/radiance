@@ -3228,17 +3228,32 @@ namespace {
 json qwen3_fixture() {
     return json::parse(tiny::read_text(std::string(RAD_GOLDEN_FIXTURES) + "/qwen3_retrieval.json"));
 }
-bool write_qwen3_retrieval(const std::string& dir, bool rerank) {
+bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometry = false) {
     const auto fixture = qwen3_fixture();
     auto config = fixture["config"];
     config["model_type"] = "qwen3";
     config["architectures"] = {"Qwen3ForCausalLM"};
     config["rope_theta"] = 1000000;
+    constexpr int widen = 16;
+    if (gpu_geometry) {
+        for (const char* key : {"hidden_size", "intermediate_size", "head_dim"})
+            config[key] = config[key].get<int64_t>() * widen;
+    }
+    const int64_t vocab = config["vocab_size"].get<int64_t>();
+    tiny::Rng rng(1701);
     std::vector<tiny::Tensor> ts;
     for (auto it = fixture["weights"].begin(); it != fixture["weights"].end(); ++it) {
-        auto bits = it.value()["bf16"].get<std::vector<uint16_t>>();
         tiny::Tensor t{(rerank ? "model." : "") + it.key(), "BF16",
                         it.value()["shape"].get<std::vector<int64_t>>(), {}};
+        if (gpu_geometry) {
+            for (auto& dim : t.shape)
+                if (dim != vocab) dim *= widen;
+            ts.push_back(t.shape.size() == 1
+                ? tiny::noise(t.name, t.shape, rng, 0.3f, 1.0f)
+                : tiny::linear(t.name, t.shape[0], t.shape[1], rng, 0.5f));
+            continue;
+        }
+        auto bits = it.value()["bf16"].get<std::vector<uint16_t>>();
         t.bytes.resize(bits.size() * 2);
         std::memcpy(t.bytes.data(), bits.data(), t.bytes.size());
         ts.push_back(std::move(t));
@@ -3248,7 +3263,7 @@ bool write_qwen3_retrieval(const std::string& dir, bool rerank) {
     return tiny::write_checkpoint(dir, config, ts) &&
            tiny::write_text(module + "/config.json", rerank
                ? R"({"true_token_id":7,"false_token_id":2})"
-               : R"({"pooling_mode_lasttoken":true,"word_embedding_dimension":16})") &&
+               : R"({"pooling_mode_lasttoken":true})") &&
            tiny::write_text(dir + "/config_sentence_transformers.json",
                R"({"prompts":{"query":"Instruct: find\nQuery: ","document":""}})");
 }
@@ -3368,6 +3383,67 @@ TEST(qwen3_reranker_conversion_and_native_prompt_scores_match_transformers) {
             CHECK_EQ(status, 400);
             REQUIRE_EQ(s.stop(), 0);
         }
+    }
+}
+
+TEST(qwen3_retrieval_gpu_matches_host) {
+    const char* kernels = std::getenv("RAD_QWEN3_GPU_KERNELS");
+    if (!kernels || !*kernels) SKIP("set RAD_QWEN3_GPU_KERNELS to the device kernel libraries");
+    const char* visible = std::getenv("ROCR_VISIBLE_DEVICES");
+    const std::vector<std::string> gpu_env = {
+        std::string("ROCR_VISIBLE_DEVICES=") + (visible ? visible : "0")};
+
+    for (bool rerank : {false, true}) {
+        tiny::TempDir d("qwen3_gpu");
+        REQUIRE(d.ok());
+        REQUIRE(write_qwen3_retrieval(d.path, rerank, true));
+        const std::string converted = d / "model.rad";
+        std::string log;
+        const int status = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+        if (status) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+        REQUIRE_EQ(status, 0);
+
+        Server host, gpu;
+        REQUIRE(host.start(d.path, qwen3_args));
+        auto gpu_args = qwen3_args;
+        gpu_args.insert(gpu_args.end(), {"--kernels", kernels});
+        REQUIRE(gpu.start(converted, gpu_args, gpu_env));
+
+        const json inputs = {"A", "ABCD", std::string(63, 'Z')};
+        int host_status = 0, gpu_status = 0;
+        if (rerank) {
+            const json request = {{"query", "QA"}, {"documents", inputs}};
+            const auto expected = post(host.port, "/rerank", request, &host_status);
+            const auto actual = post(gpu.port, "/rerank", request, &gpu_status);
+            REQUIRE_EQ(host_status, 200);
+            REQUIRE_EQ(gpu_status, 200);
+            REQUIRE_EQ(actual["results"].size(), inputs.size());
+            REQUIRE_EQ(expected["results"].size(), inputs.size());
+            std::vector<double> scores(inputs.size());
+            for (const auto& row : expected["results"])
+                scores.at(row["index"].get<size_t>()) = row["relevance_score"].get<double>();
+            for (const auto& row : actual["results"])
+                CHECK_NEAR(row["relevance_score"].get<double>(),
+                           scores.at(row["index"].get<size_t>()), 0.015);
+        } else {
+            const auto expected = post(host.port, "/v1/embeddings", {{"input", inputs}}, &host_status);
+            const auto actual = post(gpu.port, "/v1/embeddings", {{"input", inputs}}, &gpu_status);
+            REQUIRE_EQ(host_status, 200);
+            REQUIRE_EQ(gpu_status, 200);
+            REQUIRE_EQ(actual["data"].size(), inputs.size());
+            REQUIRE_EQ(expected["data"].size(), inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                const auto x = actual["data"][i]["embedding"].get<std::vector<double>>();
+                const auto y = expected["data"][i]["embedding"].get<std::vector<double>>();
+                REQUIRE_EQ(x.size(), size_t(256));
+                REQUIRE_EQ(x.size(), y.size());
+                double dot = 0;
+                for (size_t j = 0; j < x.size(); ++j) dot += x[j] * y[j];
+                CHECK_NEAR(dot, 1.0, 0.002);
+            }
+        }
+        REQUIRE_EQ(gpu.stop(), 0);
+        REQUIRE_EQ(host.stop(), 0);
     }
 }
 

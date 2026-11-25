@@ -51,8 +51,16 @@ models:
 ```
 
 Run `build/bin/radiance --config radiance.yaml`. For AMD devices, select the
-installed device kernel library described in GUIDE.md. GPU execution needs
-separate validation on the target device.
+installed kernel libraries listed below, or let Radiance select them.
+
+| GPU | `server.kernels` |
+| --- | --- |
+| RDNA4 | `libr4d` |
+| RDNA3 | `libr3d` |
+| Strix Halo (`gfx1151`) | `libhalo,libr3d` |
+
+On Strix Halo, `libr3d` supplies the BF16 rotary operation. The default Docker
+build includes both libraries.
 
 Each input must fit wholly in a step. Configure `max-num-batched-tokens` at least
 as high as the longest permitted input. Native context limits are 32768 for
@@ -146,6 +154,14 @@ dimension truncation, scores, sorting, token usage and context rejection on
 ```sh
 ctest --test-dir build -R checkpoint_test --output-on-failure
 RADIANCE_HOME="$PWD/build/radiance_home" build/tests/engine_e2e_test qwen3
+```
+
+On a GPU build, run the mixed-length parity test with the kernel list for that
+card. It compares native host inference with converted weights on the GPU.
+Set `ROCR_VISIBLE_DEVICES` to select a card when needed.
+
+```sh
+RAD_QWEN3_GPU_KERNELS=libr4d build/tests/engine_e2e_test qwen3_retrieval_gpu_matches_host
 ```
 
 Against the released checkpoints, `tests/qwen3_retrieval_reference.py` generates

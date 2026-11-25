@@ -649,7 +649,56 @@ static const RadOperandSpec oMoeGemmQMod4[] = { { "a", RAD_OPD_IN, 0 }, { "a_sca
                                                 { "w_3", RAD_OPD_WTAB, 0 }, { "w_3_scale", RAD_OPD_WTAB, 0 },
                                                 { "y", RAD_OPD_OUT, 0 } };
 
+static const RadParamSpec pQkNormRope[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"), P_F64("theta"),
+    P_F64("eps"), P_F64O("scale"), P_STRO("mode"), P_INTO("rotary_dim"), P_F64O("wadd"),
+    P_INTO("v_norm"), P_STRO("sections"), P_STRO("comps"),
+};
+static const RadOperandSpec oQkNormRope[] = {
+    { "qkv",       RAD_OPD_INOUT,  0 },
+    { "positions", RAD_OPD_IN,     1 },
+    { "q_w",       RAD_OPD_WEIGHT, 1 },
+    { "k_w",       RAD_OPD_WEIGHT, 1 },
+};
+static const RadParamSpec pAttnDense[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("gqa"),
+    P_INT("causal"),
+    P_STR("dtype"),
+    P_F64O("scale"),
+    /* Selects the query-block height; a host-side bound on the cu_seqlens segments. Absent, the
+     * shim passes the total token count, a valid bound that picks the tall arm (speed only). */
+    P_INTO("max_seqlen"),
+    /* attn_paged's window over a segment's own positions (docs/OPS.md); 0 is none. */
+    P_INTO("window"),
+    /* cu_seqlens read in units that many rows apart, and blocks of `block` rows from a segment's
+     * start that attend only within themselves (a chunked encoder's windows). */
+    P_INTO("cu_div"),
+    P_INTO("block"),
+    /* Non-causal only: the window's right side, key j visible when j - i < window_right; 0 is
+     * `window`'s (docs/OPS.md). */
+    P_INTO("window_right"),
+};
+static const RadOperandSpec oAttnDense[] = {
+    { "q",          RAD_OPD_IN,  0 },
+    { "k",          RAD_OPD_IN,  0 },
+    { "v",          RAD_OPD_IN,  0 },
+    { "cu_seqlens", RAD_OPD_IN,  0 },
+    { "out",        RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pMinistralRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
+    P_INT("n_head_kv"), P_F64("theta"), P_STR("dtype"), P_F64O("yarn_factor"),
+    P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude") };
+static const RadOperandSpec oMinistralRope[] = { { "qkv", RAD_OPD_INOUT, 0 }, { "pos", RAD_OPD_IN, 0 } };
+
 static const RadOpSchema kSchemas[] = {
+    SCHEMA("ministral_rope", pMinistralRope, oMinistralRope,
+           "NeoX rotary on a fused QKV row with BF16-rounded sine, cosine and products."),
+    SCHEMA("qk_norm_rope", pQkNormRope, oQkNormRope,
+           "Per-head RMS norm of Q and K in place, with optional rotary."),
+    SCHEMA("attn_dense", pAttnDense, oAttnDense,
+           "Dense attention over sequences bounded by cu_seqlens."),
     SCHEMA("rmsnorm", pRmsNorm, oRmsNorm,
            "y = x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult. `wadd` is GemmaRMSNorm's `1 +`, "
            "added to the gain in f32; `mult` scales the normed row before its one rounding. No "
@@ -1250,7 +1299,7 @@ static const RadConstraint cCastF32Bf16[] = { C_IN("from", "f32"), C_IN("to", "b
 static const RadConstraint cCastBf16[]    = { C_IN("from", "bf16"), C_IN("to", "bf16"),
                                               C_DIV("n", 2) };
 static const RadConstraint cCastF32[]     = { C_IN("from", "f32"), C_IN("to", "f32"),
-                                              C_DIV("n", 2) };
+                                              C_GE("n", 1) };
 static const RadConstraint cCastI64F32[]  = { C_IN("from", "i64"), C_IN("to", "f32"),
                                               C_DIV("n", 2) };
 static const RadConstraint cCastI32I64[]  = { C_IN("from", "i32"), C_IN("to", "i64"),
@@ -1455,10 +1504,8 @@ static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_GE("n_exp
  * constraint on a key the band lacks does not hold, which would leave only the host kernel and the
  * engine would refuse to start, so the shim refuses an unsupported dtype instead.
  * `n_embd % 32` is the entry's chunk rule, stated so a band outside it is refused at declare rather
- * at launch. `n_vocab >= 4` is the store's granularity (16-byte runs); a narrower band (a
- * shard's padding, a 1-id test vocabulary) is refused here. Above that floor the grid spans the
- * vocabulary at every M, so every vocabulary width runs the same kernel. */
-static const RadConstraint cLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 4),
+ * at launch. A narrow head (e.g. two rerank scores) writes scalar stores from the same kernel. */
+static const RadConstraint cLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1),
                                              C_DIV("n_embd", 32) };
 /* The quantised GEMM above decode heights. Here `dtype` is the operand scheme (gemm_q_shape
  * switches on it), so C_IN filters rows, unlike logits_gemm, where the band's dtype names the
@@ -1601,7 +1648,39 @@ static const RadConstraint cDflashSelect[] = { C_IN("dtype", "bf16"), C_GE("M", 
                                                C_LE("top_k", 256), C_GE("rank", 1),
                                                C_GE("n_vocab", 1) };
 
+static const RadConstraint cMinistralRope64[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16") };
+static const RadConstraint cMinistralRope128[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16") };
+static const RadConstraint cQkNormRope[] = {
+    C_LE("head_dim", 1024), C_DIV("head_dim", 2),
+};
+static const RadConstraint cAttnDenseH128[] = {
+    C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
+};
+
 static const RadKernelInfo kKernels[] = {
+
+{ "ministral_rope_h64_bf16", "ministral_rope", "attn",
+  "NeoX rotary with separately rounded products", "head_dim 64, pitched rows", "bf16",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cMinistralRope64), NOTUNE,
+  r3d_ministral_init, r3d_ministral_fini, r3d_rad_ministral_rope, r3d_ministral_scratch },
+
+{ "ministral_rope_h128_bf16", "ministral_rope", "attn",
+  "NeoX rotary with separately rounded products", "head_dim 128, pitched rows", "bf16",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cMinistralRope128), NOTUNE,
+  r3d_ministral_init, r3d_ministral_fini, r3d_rad_ministral_rope, r3d_ministral_scratch },
+
+{ "qk_norm_rope_bf16", "qk_norm_rope", "attn",
+  "Per-head RMS norm of Q and K, optionally followed by rotary", "even head_dim up to 1024",
+  "bf16 QKV, bf16 or f32 gains",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cQkNormRope), NOTUNE,
+  nullptr, nullptr, halo_rad_qk_norm_rope },
+
+{ "attn_dense_h128_bf16", "attn_dense", "attn",
+  "Dense attention over cu_seqlens, causal or bidirectional",
+  "head_dim 128, 1/2/4/8 query heads per KV head", "bf16 operands, f32 accumulation",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cAttnDenseH128), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_dense_h128 },
+
 /* ------------------------------------------------------------------ r3d_model_bf16.hip
  *
  * One workgroup a row. The `shape` column states the geometry the grid is built for; the
