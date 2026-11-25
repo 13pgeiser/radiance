@@ -433,6 +433,34 @@ TEST(without_a_lender_the_experts_come_first_and_the_cache_keeps_one_sequence) {
     CHECK_EQ(b.experts, b.elastic - f.kv_one);
 }
 
+/* The floor is a whole MiB count (the least that pages one sequence), and the weights' MiB is
+ * rounded up out of the cache's share. A cache held at the floor must not lose that MiB: its pool
+ * would page fewer tokens than --max-model-len in every group. An arena off the MiB grid makes the
+ * weights' share end off it too. */
+TEST(a_cache_at_its_one_sequence_floor_keeps_every_mib_of_it) {
+    const int64_t MiB = 1024 * 1024;
+    VramFacts f = big_moe_facts();
+    f.lends     = false;
+    f.arena    += 12345;
+    Config c = derive_config();
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    CHECK_EQ(b.kv, f.kv_one);
+    CHECK(c.vram_weights_mib * MiB > b.weights);   /* the weights did round up */
+    CHECK_EQ(c.vram_kv_mib * MiB, f.kv_one);
+
+    /* The same with a lender whose experts want the whole card. */
+    VramFacts g = big_moe_facts();
+    g.lends        = true;
+    g.expert_floor = g.experts;
+    g.arena       += 12345;
+    Config c2 = derive_config();
+    VramBudget b2;
+    CHECK_OK(vram_budget_resolve(c2, { g }, &b2));
+    CHECK_EQ(b2.kv, g.kv_one);
+    CHECK_EQ(c2.vram_kv_mib * MiB, g.kv_one);
+}
+
 /* The cache always gets at least one full-length sequence: an accepted context no pool can hold
  * would be a configuration error, and any expert shortfall is the planner's to report. */
 TEST(the_cache_keeps_one_full_length_sequence_even_against_the_expert_floor) {
