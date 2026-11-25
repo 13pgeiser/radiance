@@ -1229,6 +1229,77 @@ TEST(manifold_sinkhorn_first_pass_and_epsilon_are_distinct) {
     for (int i = 0; i < 4; ++i) CHECK_NEAR(comb.at(i), 3.0f / 7, 1e-6);
 }
 
+/* ERNIE-5.5's learned output contraction (hc_head), on paper. The residual row has unit RMS, so
+ * the two eps placements part by a whole factor at eps 1: 1 / (sqrt(1) + 1) = 1/2 with eps
+ * outside the root (the default: SGLang ernie55.py's fused_hc_head(eps_outside_sqrt=True), the
+ * Megatron-Bridge training contract's mhc_norm_eps_inside_sqrt=False), 1 / sqrt(1 + 1) inside it
+ * (upstream vLLM's DeepSeek-V4 hc_head). Stream 0's gate comes from its base alone (sigmoid(ln 3)
+ * = 3/4), stream 1's from its projection, the RMS factor and its scale: sigmoid(2 ln 3 * inv * 2),
+ * 9/10 at inv 1/2. hc_eps is added to both gates. */
+TEST(manifold_head_contracts_streams_with_eps_outside_the_root) {
+    const float l3 = std::log(3.0f);
+    T h(RAD_F32, {1, 4}); h.f({1, 1, -1, 1});
+    T fn(RAD_F32, {2, 4}); fn.f({0, 0, 0, 0, 0, 0, -2 * l3, 0});
+    T scale(RAD_F32, {2}); scale.f({1, 2});
+    T base(RAD_F32, {2}); base.f({l3, 0});
+    T x(RAD_F32, {1, 2});
+    A a; a.t(h).t(fn).t(scale).t(base).t(x)
+        .i("M", 1).i("n", 2).i("hc", 2).d("eps", 1).d("hc_eps", 0).s("dtype", "f32");
+    /* Without the key: eps outside. */
+    REQUIRE_EQ(run("mhc_head", a), RAD_OK);
+    CHECK_NEAR(x.at(0), 0.75f - 0.9f, 1e-6);
+    CHECK_NEAR(x.at(1), 0.75f + 0.9f, 1e-6);
+    const float out0 = x.at(0);
+    A o; o.t(h).t(fn).t(scale).t(base).t(x)
+        .i("M", 1).i("n", 2).i("hc", 2).d("eps", 1).d("hc_eps", 0).i("eps_outside", 1)
+        .s("dtype", "f32");
+    REQUIRE_EQ(run("mhc_head", o), RAD_OK);
+    CHECK_EQ(x.at(0), out0);
+    /* eps_outside 0: rsqrt(mean + eps). */
+    o.ps[5].ival = 0;
+    REQUIRE_EQ(run("mhc_head", o), RAD_OK);
+    const float p1 = 1.0f / (1.0f + std::exp(-2.0f * l3 * 2.0f / std::sqrt(2.0f)));
+    CHECK_NEAR(x.at(0), 0.75f - p1, 1e-6);
+    CHECK_NEAR(x.at(1), 0.75f + p1, 1e-6);
+    CHECK(std::fabs(x.at(0) - out0) > 1e-2f);
+    /* hc_eps lifts both gates: x1 = (3/4 + 1/4) + (9/10 + 1/4). */
+    o.ps[5].ival = 1;
+    o.ps[4].dval = 0.25;
+    REQUIRE_EQ(run("mhc_head", o), RAD_OK);
+    CHECK_NEAR(x.at(0), 1.0f - 1.15f, 1e-6);
+    CHECK_NEAR(x.at(1), 1.0f + 1.15f, 1e-6);
+    /* A non-positive eps, or a scale that is not one per stream, is refused. */
+    o.ps[3].dval = 0;
+    CHECK_EQ(run("mhc_head", o), RAD_E_SHAPE);
+    o.ps[3].dval = 1;
+    T scale1(RAD_F32, {1}); scale1.f({1});
+    o.ts[2] = scale1.t;
+    CHECK_EQ(run("mhc_head", o), RAD_E_SHAPE);
+}
+
+/* ERNIE-5.5's multimax logit activation, on paper:
+ *   y = x + t0 ReLU(r0 - x) + t1 ReLU(x - r1) + t2 ReLU(r2 - x)^2 + t3 ReLU(x - r3)^2
+ * with r = (-1, 1, -2, 2) and t = (1/2, 1/4, 1/8, 2), at points below, between and above every
+ * knee. Every term is exact in f32. In place (y aliasing x) is the plugin's form. */
+TEST(op_multimax) {
+    T x(RAD_F32, {1, 5}); x.f({-3.0f, -1.5f, 0.0f, 1.5f, 3.0f});
+    T r(RAD_F32, {4}); r.f({-1, 1, -2, 2});
+    T t(RAD_F32, {4}); t.f({0.5f, 0.25f, 0.125f, 2.0f});
+    T y(RAD_F32, {1, 5});
+    A a; a.t(x).t(r).t(t).t(y).i("M", 1).i("n", 5).s("dtype", "f32");
+    REQUIRE_EQ(run("multimax", a), RAD_OK);
+    /* -3: -3 + 1/2*2 + 1/8*1;  -1.5: -1.5 + 1/2*0.5;  1.5: 1.5 + 1/4*0.5;  3: 3 + 1/4*2 + 2*1. */
+    const float want[] = {-1.875f, -1.25f, 0.0f, 1.625f, 5.5f};
+    for (int i = 0; i < 5; ++i) CHECK_EQ(y.at(i), want[i]);
+    A in_place; in_place.t(x).t(r).t(t).t(x).i("M", 1).i("n", 5).s("dtype", "f32");
+    REQUIRE_EQ(run("multimax", in_place), RAD_OK);
+    for (int i = 0; i < 5; ++i) CHECK_EQ(x.at(i), want[i]);
+    /* The knees and slopes are four values each. */
+    T r3(RAD_F32, {3}); r3.f({-1, 1, -2});
+    A bad; bad.t(y).t(r3).t(t).t(y).i("M", 1).i("n", 5).s("dtype", "f32");
+    CHECK_EQ(run("multimax", bad), RAD_E_SHAPE);
+}
+
 TEST(kda_candidate_states_restore_the_accepted_prefix) {
     T q(RAD_F32, {2, 1, 2}); q.f({1, 0, 1, 0});
     T k(RAD_F32, {2, 1, 2}); k.f({1, 0, 1, 0});
