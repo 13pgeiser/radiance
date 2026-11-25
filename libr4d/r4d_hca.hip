@@ -3,17 +3,23 @@
  *   - r4d_rad_hca_compress: per-block channel softmax pooling + RMSNorm + GPT-J YaRN RoPE
  *   - r4d_rad_hca_attn (+ scratch): causal latent MQA over compressed blocks union raw window + sink
  *     (ratio 0: the window alone; anchor 1: a block drafter's shared anchor window)
+ *   A prefill chunk at 64 heads takes WMMA forms: vha_postmix_wmma below, hca_attn through
+ *   r4d_latent_mqa_wmma.h (anchor 0).
  */
 #include "r4d_common.h"
 #include "r4d_args.h"
 #include "r4d_plugin.h"
 #include "rad_yarn.h"
+#include "r4d_emit.h"
+#include "r4d_latent_mqa_wmma.h"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -126,6 +132,120 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
         }
 
         __syncthreads();
+    }
+}
+
+/* The prefill form (M >= kVhaWmmaMinRows, 64 heads, head_dim a multiple of 64): out^T = x^T mix^T
+ * a row on v_wmma_f32_16x16x16_bf16, the same bf16 mix (formed as above) and f32 sums, in the
+ * WMMA's order instead of j order, so not bit-identical to the kernel above (which keeps decode
+ * and verify steps). A block: 64 columns of 16 rows, a wave 16 columns; the mix^T fragments stay in
+ * registers, each row's x tile goes through LDS transposed ([column][head], two heads a dword). */
+constexpr int kVhaWmmaMinRows = 64;
+constexpr int kVhaWRows = 16;
+constexpr int kVhaWCols = 64;
+constexpr int kVhaWPitch = 72;   /* bf16 an LDS row: 64 heads + pad, rows 16-byte aligned */
+
+typedef short vha_v8s __attribute__((ext_vector_type(8)));
+typedef float vha_v8f __attribute__((ext_vector_type(8)));
+
+__global__ __launch_bounds__(128) void vha_postmix_wmma(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
+    const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
+    int M, int hd, int rank, long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
+    long o_rs, long o_hs) {
+    constexpr int H = 64;
+    const int m0   = (int)blockIdx.y * kVhaWRows;
+    const int col0 = (int)blockIdx.x * kVhaWCols;
+    const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int n = lane & 15, hh = lane >> 4;
+
+    __shared__ uint16_t sm_u[64 * 64], sm_v[64 * 64];
+    __shared__ __align__(16) uint16_t s_mix[H * kVhaWPitch];
+    __shared__ __align__(16) uint16_t s_xt[kVhaWCols * kVhaWPitch];
+
+    const int n_uv = H * rank;
+    for (int idx = tid; idx < n_uv; idx += 128) {
+        const int h = idx / rank;
+        const int k = idx % rank;
+        sm_u[idx] = u[(long)h * u_rs + (long)k * u_ds];
+        sm_v[idx] = v[(long)h * v_rs + (long)k * v_ds];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < H * H; idx += 128) {
+        const int i = idx / H;
+        const int j = idx % H;
+        float acc = (i == j) ? 1.0f : 0.0f;
+        const uint16_t* vp = sm_v + i * rank;
+        const uint16_t* up = sm_u + j * rank;
+        for (int k = 0; k < rank; ++k)
+            acc += bf16_to_f32(vp[k]) * bf16_to_f32(up[k]);
+        s_mix[i * kVhaWPitch + j] = f32_to_bf16(acc);
+    }
+    __syncthreads();
+
+    /* B = mix^T [j][i]: lane L column i = 16 ic + L % 16, heads j = 16 kc + 8 (L / 16) .. + 7 */
+    vha_v8s mf[4][4];
+#pragma unroll
+    for (int ic = 0; ic < 4; ++ic)
+#pragma unroll
+        for (int kc = 0; kc < 4; ++kc)
+            mf[ic][kc] = __builtin_bit_cast(
+                vha_v8s, *(const uint4*)(s_mix + (ic * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
+
+    /* x items: (head pair jp, 8-column chunk q), q fastest so 8 lanes read a head's 128 bytes */
+    const int m_end = min(M, m0 + kVhaWRows);
+    uint4 pa[2], pb[2];
+    auto fetch = [&](int m) __attribute__((always_inline)) {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * 128;
+            const int q = idx & 7, jp = idx >> 3;
+            const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
+            pa[it] = *(const uint4*)xp;
+            pb[it] = *(const uint4*)(xp + x_hs);
+        }
+    };
+    if (m0 < m_end) fetch(m0);
+    for (int m = m0; m < m_end; ++m) {
+        __syncthreads();                     /* the previous row's tile is consumed */
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * 128;
+            const int q = idx & 7, jp = idx >> 3;
+            const unsigned a4[4] = {pa[it].x, pa[it].y, pa[it].z, pa[it].w};
+            const unsigned b4[4] = {pb[it].x, pb[it].y, pb[it].z, pb[it].w};
+            unsigned* col = (unsigned*)s_xt + (8 * q) * (kVhaWPitch / 2) + jp;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                col[(2 * w) * (kVhaWPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
+                col[(2 * w + 1) * (kVhaWPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+            }
+        }
+        __syncthreads();
+        if (m + 1 < m_end) fetch(m + 1);
+
+        /* A = x^T [column][head]: lane L column 16 wave + L % 16, heads 16 kc + 8 (L / 16) .. */
+        vha_v8s xf[4];
+#pragma unroll
+        for (int kc = 0; kc < 4; ++kc)
+            xf[kc] = __builtin_bit_cast(
+                vha_v8s, *(const uint4*)(s_xt + (wave * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
+#pragma unroll
+        for (int ic = 0; ic < 4; ++ic) {
+            vha_v8f acc;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+#pragma unroll
+            for (int kc = 0; kc < 4; ++kc)
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xf[kc], mf[ic][kc], acc);
+            /* lane L: head 16 ic + L % 16, columns 16 wave + 8 (L / 16) .. + 7 */
+            uint16_t* op = out + (long)m * o_rs + (long)(ic * 16 + n) * o_hs + col0 + wave * 16 + 8 * hh;
+            *(uint4*)op = make_uint4(
+                (unsigned)f32_to_bf16(acc[0]) | (unsigned)f32_to_bf16(acc[1]) << 16,
+                (unsigned)f32_to_bf16(acc[2]) | (unsigned)f32_to_bf16(acc[3]) << 16,
+                (unsigned)f32_to_bf16(acc[4]) | (unsigned)f32_to_bf16(acc[5]) << 16,
+                (unsigned)f32_to_bf16(acc[6]) | (unsigned)f32_to_bf16(acc[7]) << 16);
+        }
     }
 }
 
@@ -417,6 +537,47 @@ __global__ __launch_bounds__(128) void merge_hca(HcaAttnMeta m) {
         op[j] = f32_to_bf16(acc[j] * inv);
 }
 
+/* The prefill form's key list (r4d_latent_mqa_wmma.h): the scalar kernel's compressed blocks
+ * then window tokens, `anchor` 0. */
+struct HcaSrc {
+    struct Meta {
+        r4d_lmqa::Common c;
+        const uint16_t*  comp_kv;
+        const int32_t*   comp_bt;
+        const uint16_t*  raw_kv;
+        const int32_t*   raw_bt;
+        const int32_t*   raw_used;
+        const int32_t*   pos;
+        const int32_t*   cu;
+        int  rows, ratio, window, bs, seqs, comp_blocks, raw_blocks;
+        long comp_pages, raw_pages, comp_p, raw_p, raw_t, cbt_r, cbt_c, rbt_r, rbt_c, pos_s, used_s;
+    };
+    int s = 0, n_c = 0, w_lo = 0, first = 0;
+    __device__ int init(const Meta& m, int r) {
+        while (s + 1 < m.seqs && m.cu[s + 1] <= r) ++s;
+        const bool valid_seq = (r >= m.cu[s] && r < m.cu[s + 1]);
+        const int pos = valid_seq ? m.pos[(long)r * m.pos_s] : -1;
+        first = (valid_seq && m.raw_used)
+            ? m.pos[(long)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(long)s * m.used_s]
+            : 0;
+        n_c = pos >= 0 && m.ratio > 0 ? min((pos + 1) / m.ratio, m.comp_blocks) : 0;
+        w_lo = pos >= 0 ? max(max(0, pos - m.window + 1), first) : 0;
+        const int w_hi = pos >= 0 ? min(pos + 1, first + m.raw_blocks * m.bs) : 0;
+        return n_c + max(0, w_hi - w_lo);
+    }
+    __device__ const uint16_t* key(const Meta& m, int k) const {
+        if (k < n_c) {
+            const long p = (long)m.comp_bt[(long)s * m.cbt_r + (long)k * m.cbt_c];
+            if (p < 0 || p >= m.comp_pages) return nullptr;
+            return m.comp_kv + p * m.comp_p;
+        }
+        const int tok = w_lo + (k - n_c) - first;
+        const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)(tok / m.bs) * m.rbt_c];
+        if (p < 0 || p >= m.raw_pages) return nullptr;
+        return m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t;
+    }
+};
+
 } /* namespace */
 
 extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
@@ -449,6 +610,15 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
     if (v->rank != 2 || v->shape[0] != heads || v->shape[1] != rank || v->stride[1] < 1 ||
         v->stride[0] < rank * v->stride[1])
         return R4D_NO(RAD_E_SHAPE);
+
+    if (M >= kVhaWmmaMinRows && heads == 64 && hd % kVhaWCols == 0 &&
+        r4d_lmqa::aligned16(x->data, x_rs, x_hs) && r4d_lmqa::aligned16(out->data, o_rs, o_hs))
+        return R4D_EMIT(s, vha_postmix_wmma,
+                        dim3((unsigned)(hd / kVhaWCols), (unsigned)((M + kVhaWRows - 1) / kVhaWRows)),
+                        dim3(128), 0, (const uint16_t*)x->data, (const uint16_t*)u->data,
+                        (const uint16_t*)v->data, (uint16_t*)out->data, (int)M, (int)hd, (int)rank,
+                        x_rs, x_hs, (long)u->stride[0], (long)u->stride[1], (long)v->stride[0],
+                        (long)v->stride[1], o_rs, o_hs);
 
     const int rows_per_block = M <= 16 ? kVhaRowsSmall : kVhaRows;
     const dim3 grid((unsigned)((hd + kVhaTile - 1) / kVhaTile),
@@ -666,6 +836,34 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.scale          = scale;
 
     const bool sink_bf16 = is_bf16(sinks);
+
+    /* A prefill chunk: one 64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
+    if (M >= r4d_lmqa::kMinRows && heads == r4d_lmqa::kHeads && anchor == 0 &&
+        r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
+        r4d_lmqa::aligned16(raw_kv->data, m.raw_p, m.raw_t) &&
+        (!comp || r4d_lmqa::aligned16(comp_kv->data, comp_p))) {
+        HcaSrc::Meta w{};
+        w.c.q     = m.q;
+        w.c.out   = m.out;
+        w.c.sinks = m.sinks;
+        w.c.q_r   = q_r; w.c.q_h = q_h;
+        w.c.o_r   = o_r; w.c.o_h = o_h;
+        w.c.sk_s  = m.sink_s;
+        w.c.scale = scale;
+        w.comp_kv = m.comp_kv; w.comp_bt = m.comp_bt; w.raw_kv = m.raw_kv; w.raw_bt = m.raw_bt;
+        w.raw_used = m.raw_used; w.pos = m.pos; w.cu = m.cu;
+        w.rows = m.rows; w.ratio = m.ratio; w.window = m.window; w.bs = m.bs; w.seqs = m.seqs;
+        w.comp_blocks = m.comp_blocks; w.raw_blocks = m.raw_blocks;
+        w.comp_pages = m.comp_pages; w.raw_pages = m.raw_pages; w.comp_p = m.comp_p;
+        w.raw_p = m.raw_p; w.raw_t = m.raw_t; w.cbt_r = m.cbt_r; w.cbt_c = m.cbt_c;
+        w.rbt_r = m.rbt_r; w.rbt_c = m.rbt_c; w.pos_s = m.pos_s; w.used_s = m.used_s;
+        if (sink_bf16)
+            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, 0, 2>), dim3((unsigned)M),
+                            dim3(r4d_lmqa::kThreads), 0, w);
+        return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, 0, 1>), dim3((unsigned)M),
+                        dim3(r4d_lmqa::kThreads), 0, w);
+    }
+
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
     if (sink_bf16) {
         hipLaunchKernelGGL(attend_hca<true>, agrid, dim3(128), 0, (hipStream_t)s, m);

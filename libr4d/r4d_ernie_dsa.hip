@@ -3,12 +3,14 @@
  *   - r4d_rad_dsa_token_score: 16/32/48/64-head FP8 WMMA scoring over causal remote tokens
  *   - r4d_rad_dsa_token_select: deterministic 4-pass radix top-k union local window -> slots
  *   - r4d_rad_mla_attn_sparse (+ scratch): sparse latent MQA over physical slots + optional rope/sink
+ *     (a prefill chunk at 64 heads: the WMMA form of r4d_latent_mqa_wmma.h)
  */
 #include "r4d_common.h"
 #include "r4d_args.h"
 #include "r4d_plugin.h"
 #include "r4d_emit.h"
 #include "r4d_fp8_wmma.h"
+#include "r4d_latent_mqa_wmma.h"
 
 #include <hip/hip_runtime.h>
 
@@ -17,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -79,6 +82,7 @@ struct TokenScoreMeta {
     long qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int  rows, cols, seqs, pages, bs, window, row0;
     float norm;
+    int  kiter;   /* key tiles a block */
 };
 
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(const int32_t* __restrict__ cu,
@@ -88,6 +92,9 @@ __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(const int32_t* __rest
         out[(long)i * os] = cu[(long)i * cs] - row0;
 }
 
+/* A block takes `kiter` consecutive tiles of 16 * TILES keys of one row (1 at decode, so a short
+ * row still spreads over the device); the row's queries are staged once. Each key's score is
+ * computed exactly as with one tile a block. */
 template <int HEADS, int TILES>
 __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
@@ -107,7 +114,7 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
     const int lane = tid & 31;
     const int wave = tid >> 5;
     const int r    = (int)blockIdx.y;
-    const int t0   = (int)blockIdx.x * kScoreKeys;
+    const int tb   = (int)blockIdx.x * m.kiter * kScoreKeys;
 
     if (tid == 0) {
         int s = -1;
@@ -126,22 +133,10 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
 
     const int seq = sh_seq;
     const int rem = sh_rem;
-    if (t0 >= rem) {
-        for (int i = tid; i < kScoreKeys; i += kThreads)
-            if (t0 + i < m.cols) out[(long)r * m.op + t0 + i] = -INFINITY;
+    const int tend = min(m.cols, tb + m.kiter * kScoreKeys);
+    if (tb >= rem) {
+        for (int i = tb + tid; i < tend; i += kThreads) out[(long)r * m.op + i] = -INFINITY;
         return;
-    }
-
-    for (int i = tid; i < kScoreKeys; i += kThreads) {
-        const int tok = t0 + i;
-        int p = (seq >= 0 && tok < rem && tok < m.cols)
-            ? bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc]
-            : -1;
-        if (p < 0 || p >= m.pages) p = -1;
-        pages[i]  = p;
-        scales[i] = (p >= 0)
-            ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
-            : 0.0f;
     }
 
     if (tid < HEADS)
@@ -153,49 +148,68 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
         const int d = (j & 31) * 4;
         *(uint32_t*)(qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
     }
-    __syncthreads();
 
-    for (int j = tid; j < kScoreKeys * 32; j += kThreads) {
-        const int b = j >> 5;
-        const int d = (j & 31) * 4;
-        const int p = pages[b];
-        const int tok = t0 + b;
-        *(uint32_t*)(kb + b * 136 + d) = (p >= 0)
-            ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d)
-            : 0u;
-    }
-    __syncthreads();
+    for (int t0 = tb; t0 < tend; t0 += kScoreKeys) {
+        if (t0 >= rem) {
+            for (int i = t0 + tid; i < tend; i += kThreads) out[(long)r * m.op + i] = -INFINITY;
+            break;
+        }
+        if (t0 != tb) __syncthreads();               /* the previous tile is consumed */
+        for (int i = tid; i < kScoreKeys; i += kThreads) {
+            const int tok = t0 + i;
+            int p = (seq >= 0 && tok < rem && tok < m.cols)
+                ? bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc]
+                : -1;
+            if (p < 0 || p >= m.pages) p = -1;
+            pages[i]  = p;
+            scales[i] = (p >= 0)
+                ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
+                : 0.0f;
+        }
+        __syncthreads();
 
-    r4d_fp8::f8v acc[TILES];
+        for (int j = tid; j < kScoreKeys * 32; j += kThreads) {
+            const int b = j >> 5;
+            const int d = (j & 31) * 4;
+            const int p = pages[b];
+            const int tok = t0 + b;
+            *(uint32_t*)(kb + b * 136 + d) = (p >= 0)
+                ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d)
+                : 0u;
+        }
+        __syncthreads();
+
+        r4d_fp8::f8v acc[TILES];
 #pragma unroll
-    for (int tile = 0; tile < TILES; ++tile) acc[tile] = r4d_fp8::acc_zero();
+        for (int tile = 0; tile < TILES; ++tile) acc[tile] = r4d_fp8::acc_zero();
 
 #pragma unroll
-    for (int d = 0; d < 128; d += 16) {
-        const auto a = r4d_fp8::frag<128>(qa, wave * 16, d, lane);
+        for (int d = 0; d < 128; d += 16) {
+            const auto a = r4d_fp8::frag<128>(qa, wave * 16, d, lane);
 #pragma unroll
-        for (int tile = 0; tile < TILES; ++tile)
-            acc[tile] = r4d_fp8::mma(a, r4d_fp8::frag<128>(kb, tile * 16, d, lane), acc[tile]);
-    }
+            for (int tile = 0; tile < TILES; ++tile)
+                acc[tile] = r4d_fp8::mma(a, r4d_fp8::frag<128>(kb, tile * 16, d, lane), acc[tile]);
+        }
 
 #pragma unroll
-    for (int tile = 0; tile < TILES; ++tile) {
-        float val = 0.0f;
+        for (int tile = 0; tile < TILES; ++tile) {
+            float val = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j)
-            val += fmaxf(acc[tile][j], 0.0f) * coeffs[wave * 16 + (lane >> 4) * 8 + j];
-        val += __shfl_xor(val, 16, 32);
-        if (lane < 16) partial[wave][tile * 16 + lane] = val;
-    }
-    __syncthreads();
+            for (int j = 0; j < 8; ++j)
+                val += fmaxf(acc[tile][j], 0.0f) * coeffs[wave * 16 + (lane >> 4) * 8 + j];
+            val += __shfl_xor(val, 16, 32);
+            if (lane < 16) partial[wave][tile * 16 + lane] = val;
+        }
+        __syncthreads();
 
-    for (int i = tid; i < kScoreKeys; i += kThreads) {
-        if (t0 + i < m.cols) {
-            float total = 0.0f;
+        for (int i = tid; i < kScoreKeys; i += kThreads) {
+            if (t0 + i < m.cols) {
+                float total = 0.0f;
 #pragma unroll
-            for (int w = 0; w < kWaves; ++w) total += partial[w][i];
-            out[(long)r * m.op + t0 + i] =
-                (pages[i] >= 0) ? total * scales[i] * m.norm : -INFINITY;
+                for (int w = 0; w < kWaves; ++w) total += partial[w][i];
+                out[(long)r * m.op + t0 + i] =
+                    (pages[i] >= 0) ? total * scales[i] * m.norm : -INFINITY;
+            }
         }
     }
 }
@@ -595,6 +609,28 @@ __global__ __launch_bounds__(128) void merge_mla_sparse(MlaSparseMeta m) {
     for (int j = 0; j < 16; ++j) op[j] = f32_to_bf16(acc[j] * inv);
 }
 
+/* The prefill form's key list (r4d_latent_mqa_wmma.h): the row's first `length` slots. */
+struct MlaSparseSrc {
+    struct Meta {
+        r4d_lmqa::Common c;
+        const uint16_t*  kv;
+        const int32_t*   slots;
+        const int32_t*   len;
+        int  bs, max_sel, max_slots;
+        long kv_p, kv_t, sl_r, sl_c, ln_s;
+    };
+    const int32_t* row = nullptr;
+    __device__ int init(const Meta& M, int r) {
+        row = M.slots + (long)r * M.sl_r;
+        return min(max(M.len[(long)r * M.ln_s], 0), M.max_sel);
+    }
+    __device__ const uint16_t* key(const Meta& M, int k) const {
+        const int sl = row[(long)k * M.sl_c];
+        if (sl < 0 || sl >= M.max_slots) return nullptr;
+        return M.kv + (long)(sl / M.bs) * M.kv_p + (long)(sl % M.bs) * M.kv_t;
+    }
+};
+
 } /* namespace */
 
 extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
@@ -729,8 +765,10 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         (long)gate.stride[0], (long)gate.stride[1], (long)cache.stride[0], (long)cache.stride[2],
         (long)bt.stride[0], (long)bt.stride[1], (long)cu.stride[0], (long)pos.stride[0],
         (long)out.stride[0], (int)rows, (int)out.shape[1], (int)bt.shape[0], (int)cache.shape[0],
-        (int)bs, (int)win, (int)row0, norm
+        (int)bs, (int)win, (int)row0, norm, 1
     };
+    /* A prefill chunk: 16 tiles a block, so the row's queries are staged once a 512 keys. */
+    if (rows >= 64) m.kiter = 16;
 
     if (cu_part) {
         const int rc = R4D_EMIT(s, dsa_rebase_cu_kernel, dim3(1), dim3(64), 0,
@@ -742,7 +780,8 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
 
 #define TOKEN_SCORE_LAUNCH(HH, TT)                                                               \
     R4D_EMIT(s, (dsa_token_score_kernel<HH, TT>),                                                \
-             dim3((unsigned)((m.cols + 16 * TT - 1) / (16 * TT)), (unsigned)m.rows),             \
+             dim3((unsigned)((m.cols + 16 * TT * m.kiter - 1) / (16 * TT * m.kiter)),             \
+                  (unsigned)m.rows),                                                             \
              dim3((unsigned)(HH * 2)), 0, (const uint8_t*)q.data, (const float*)qs.data,         \
              (const float*)gate.data, (const uint8_t*)cache.data, (const int32_t*)bt.data,       \
              (const int32_t*)pos.data, (const int32_t*)cu.data, (float*)out.data, m)
@@ -908,6 +947,44 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const bool has_rope  = R > 0;
     const bool has_sink  = sinks != nullptr;
     const bool sink_bf16 = sinks && is_bf16(sinks);
+
+    /* A prefill chunk: one 64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
+    if (M >= r4d_lmqa::kMinRows && heads == r4d_lmqa::kHeads &&
+        (long)kv->shape[0] * bs <= INT_MAX &&
+        r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
+        r4d_lmqa::aligned16(kv->data, (long)kv->stride[0], (long)kv->stride[2]) &&
+        (!has_rope || r4d_lmqa::aligned16(qr->data, qr_r, qr_h))) {
+        MlaSparseSrc::Meta w{};
+        w.c.q      = m.q;
+        w.c.q_rope = m.q_rope;
+        w.c.out    = m.out;
+        w.c.sinks  = m.sinks;
+        w.c.q_r    = q_r;  w.c.q_h  = q_h;
+        w.c.qr_r   = qr_r; w.c.qr_h = qr_h;
+        w.c.o_r    = o_r;  w.c.o_h  = o_h;
+        w.c.sk_s   = m.sk_s;
+        w.c.scale  = scale;
+        w.kv        = m.kv;
+        w.slots     = m.slots;
+        w.len       = m.len;
+        w.bs        = (int)bs;
+        w.max_sel   = m.max_sel;
+        w.max_slots = (int)m.max_slots;
+        w.kv_p = m.kv_p; w.kv_t = m.kv_t; w.sl_r = m.sl_r; w.sl_c = m.sl_c; w.ln_s = m.ln_s;
+        auto wl = [&](auto rp, auto sk) -> int {
+            constexpr int RP = decltype(rp)::value, SK = decltype(sk)::value;
+            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<MlaSparseSrc, RP, SK>), dim3((unsigned)M),
+                            dim3(r4d_lmqa::kThreads), 0, w);
+        };
+        using R0 = std::integral_constant<int, 0>;
+        using R64 = std::integral_constant<int, 64>;
+        using S0 = std::integral_constant<int, 0>;
+        using S1 = std::integral_constant<int, 1>;
+        using S2 = std::integral_constant<int, 2>;
+        if (has_rope) return !has_sink ? wl(R64{}, S0{}) : sink_bf16 ? wl(R64{}, S2{}) : wl(R64{}, S1{});
+        return !has_sink ? wl(R0{}, S0{}) : sink_bf16 ? wl(R0{}, S2{}) : wl(R0{}, S1{});
+    }
+
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
     const dim3 mgrid((unsigned)M, (unsigned)((heads + 3) / 4));
 
