@@ -618,7 +618,7 @@ TEST(a_sequence_wrapped_template_processor_states_the_appended_token) {
                    { "SpecialToken": { "id": "</turn>", "type_id": 0 } } ] } ] }
 })JSON";
     VocabBuild vb;
-    REQUIRE(parse_tokenizer_json_buf(k_seq, "test.json", vb) >= 0);
+    REQUIRE(parse_tokenizer_json_buf(k_seq, "test.json", vb, true) >= 0);
     CHECK(vb.add_eos);
     CHECK(!vb.add_bos);
     CHECK_EQ(vb.eos, 5);
@@ -637,7 +637,7 @@ TEST(a_sequence_wrapped_template_processor_states_the_appended_token) {
  * a different eos (Qwen3's post-processor ends on <|endoftext|>; tokenizer_config.json names
  * <|im_end|> as eos_token) the post-processor's id stays. The config supplies the token only where
  * the post-processor said nothing. */
-TEST(the_post_processor_eos_beats_the_config_name) {
+TEST(the_post_processor_eos_can_override_the_config_name_for_qwen3_embeddings) {
     std::string tmpl = radtest::tmpdir() + "/tok_pp_cfg.XXXXXX";
     REQUIRE(mkdtemp(tmpl.data()) != nullptr);
     const std::string dir = tmpl;
@@ -666,6 +666,10 @@ TEST(the_post_processor_eos_beats_the_config_name) {
     w("tokenizer_config.json", k_cfg);
     VocabBuild vb;
     REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb) >= 0);
+    CHECK_EQ(vb.eos, 6);
+    CHECK_EQ(vb.eot, 6);
+    CHECK(!vb.add_eos);
+    REQUIRE(parse_tokenizer_json((dir + "/tokenizer.json").c_str(), vb, true) >= 0);
     CHECK(vb.add_eos);
     CHECK(!vb.add_bos);
     CHECK_EQ(vb.eos, 5);   /* <|endoftext|>, not the config's <|im_end|> (id 6) */

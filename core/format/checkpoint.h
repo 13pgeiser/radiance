@@ -30,6 +30,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -102,6 +103,12 @@ struct MetaOwn {
      * last of them and before reading `m`. */
     void finish();
 };
+
+/* Qwen3 embeddings pool over the token appended by the Hugging Face post-processor. */
+inline bool uses_qwen3_embedding_tokenizer(const RadModelMeta& meta) {
+    return meta.arch_id && std::string_view(meta.arch_id) == "qwen3" &&
+           std::string_view(rad_meta_gets(&meta, "retrieval.type", "")) == "embedding";
+}
 
 int meta_from_config_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */

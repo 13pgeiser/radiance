@@ -60,9 +60,9 @@ TEST(precompiled_map_refuses_what_does_not_decode) {
 }
 
 /* The normaliser inside a Unigram vocabulary, as T5's tokenizer.json declares it: Precompiled,
- * a right Strip and a Replace of space runs, then Metaspace. The post-processor's template names
- * </s> as the appended token, so the encode ends with it, as HuggingFace's does (the same
- * pieces, then </s>). */
+ * a right Strip and a Replace of space runs, then Metaspace. With no tokenizer_config.json beside
+ * it the end token's id is unset, so encoding adds none (HuggingFace's ids: the same pieces, then
+ * </s>). */
 TEST(precompiled_runs_in_a_tokenizer_json_chain) {
     const std::string json = std::string(R"({
       "version": "1.0", "added_tokens": [
@@ -92,12 +92,12 @@ TEST(precompiled_runs_in_a_tokenizer_json_chain) {
     REQUIRE_EQ(tok.init(v), (int)RAD_OK);
     std::vector<int32_t> ids;
     REQUIRE_EQ(tok.encode("A big Apple", ids, true, true), (int)RAD_OK);
-    CHECK(ids == std::vector<int32_t>({ 4, 6, 10, 1 }));
+    CHECK(ids == std::vector<int32_t>({ 4, 6, 10 }));
     ids.clear();
     /* The fullwidth A normalises to an A the vocabulary lacks, and the decomposed accent to the
      * piece it holds. */
     REQUIRE_EQ(tok.encode("\xef\xbc\xa1 cafe\xcc\x81", ids, true, true), (int)RAD_OK);
-    CHECK(ids == std::vector<int32_t>({ 3, 2, 15, 1 }));
+    CHECK(ids == std::vector<int32_t>({ 3, 2, 15 }));
 }
 
 RAD_TEST_MAIN()

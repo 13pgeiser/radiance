@@ -568,7 +568,7 @@ int read_added(const json& arr, VocabBuild& out, const char* origin, uint64_t id
 /* tokenizer_config.json names the special tokens; tokenizer.json does not say which is BOS.
  * The sibling is optional: when it is absent the ids stay -1 and rad-convert can fill them from
  * elsewhere. */
-void read_config_json(const std::string& dir, VocabBuild& out) {
+void read_config_json(const std::string& dir, VocabBuild& out, bool use_post_processor_ids) {
     const std::string path = dir + "tokenizer_config.json";
     /* Container bytes: size-screened and parsed with the container's bounds, like every other
      * file a checkpoint carries. (Streaming with operator>> meant an unbounded DOM.) */
@@ -603,17 +603,14 @@ void read_config_json(const std::string& dir, VocabBuild& out) {
         auto it = id_of.find(text);
         return it == id_of.end() ? -1 : it->second;
     };
-    /* The id the post-processor already gave (interpret_tokenizer_json) is the token HuggingFace's
-     * encode actually appends, so it stays even when the config names a different token. Qwen3's
-     * post-processor appends <|endoftext|>, while tokenizer_config.json names <|im_end|> as EOS.
-     * The config names the token only where the post-processor said nothing. */
+    /* Qwen3 embeddings pool over the post-processor's final token. Other models' chat
+     * templates use the configured BOS/EOS spellings, so keep their existing precedence. */
     const int32_t bos = token_id("bos_token"), eos = token_id("eos_token");
-    if (out.bos < 0) out.bos = bos;
-    if (out.eos < 0) out.eos = eos;
+    if (out.bos < 0 || (!use_post_processor_ids && bos >= 0)) out.bos = bos;
+    if (out.eos < 0 || (!use_post_processor_ids && eos >= 0)) out.eos = eos;
     out.pad = token_id("pad_token");
     out.unk = out.unk >= 0 ? out.unk : token_id("unk_token");
     out.sep = token_id("sep_token");
-    /* Keep the configured generation terminator even when encoding appends a different token. */
     out.eot = eos >= 0 ? eos : out.eos;
     /* The default is what tokenizer.json's post-processor already said (interpret_tokenizer_json). */
     out.add_bos = bool_or(c, "add_bos_token", out.add_bos);
@@ -653,8 +650,8 @@ void read_chat_template_file(const std::string& dir, VocabBuild& out) {
     out.chat_template = std::move(t);
 }
 
-void read_config(const std::string& dir, VocabBuild& out) {
-    read_config_json(dir, out);
+void read_config(const std::string& dir, VocabBuild& out, bool use_post_processor_ids) {
+    read_config_json(dir, out, use_post_processor_ids);
     read_chat_template_file(dir, out);
 }
 
@@ -686,7 +683,7 @@ int read_chat_template_path(const char* path, VocabBuild& out) {
 namespace {
 
 int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origin,
-                             VocabBuild& out) {
+                             VocabBuild& out, bool use_post_processor_ids) {
     const json* model = get(j, "model");
     if (!model) {
         RAD_ERR("%s: no \"model\" section", origin);
@@ -745,7 +742,7 @@ int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origi
      * and/or after the sequence is read. The config's add_bos_token / add_eos_token, read later,
      * win over the flags where present; read_config_json keeps the ids. */
     const json* pp = get(j, "post_processor");
-    if (pp && str_or(*pp, "type", "") == "Sequence") {
+    if (use_post_processor_ids && pp && str_or(*pp, "type", "") == "Sequence") {
         /* Newer transformers dumps wrap the real processor in a Sequence ([ByteLevel, ...,
          * TemplateProcessing]); unwrap it so the rules below see the same form as an unwrapped
          * dump, where they were written. */
@@ -801,12 +798,12 @@ int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origi
                 };
                 if (special(single->front()) && seq_in_middle) {
                     out.add_bos = true;
-                    const int32_t id = id_of(single->front());
+                    const int32_t id = use_post_processor_ids ? id_of(single->front()) : -1;
                     if (id >= 0) out.bos = id;
                 }
                 if (special(single->back()) && seq_in_middle) {
                     out.add_eos = true;
-                    const int32_t id = id_of(single->back());
+                    const int32_t id = use_post_processor_ids ? id_of(single->back()) : -1;
                     if (id >= 0) out.eos = id;
                 }
             }
@@ -823,7 +820,8 @@ int interpret_tokenizer_json(const json& j, uint64_t id_limit, const char* origi
 
 }  /* namespace */
 
-int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBuild& out) {
+int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBuild& out,
+                             bool use_post_processor_ids) {
     /* A container-supplied file. It legitimately carries hundreds of thousands of FLAT values
      * (a vocabulary, the merges), so it reads under the container's generous bounds rather than
      * the wire's: a hostile one is refused during the read instead of becoming a tree whose
@@ -852,7 +850,7 @@ int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBui
      * the shapes that decide where things are written; this turns any other mismatch into a
      * format error instead of std::terminate. */
     try {
-        return interpret_tokenizer_json(j, id_limit, origin, out);
+        return interpret_tokenizer_json(j, id_limit, origin, out, use_post_processor_ids);
     } catch (const json::exception& e) {
         RAD_ERR("%s: a value has the wrong type: %s", origin, e.what());
         return RAD_E_FORMAT;
@@ -862,7 +860,7 @@ int parse_tokenizer_json_buf(std::string_view text, const char* origin, VocabBui
     }
 }
 
-int parse_tokenizer_json(const char* path, VocabBuild& out) {
+int parse_tokenizer_json(const char* path, VocabBuild& out, bool use_post_processor_ids) {
     if (!path) return RAD_E_INVAL;
     std::string text;
     const int rst = read_text_file(path, text, kMaxContainerFile);
@@ -875,12 +873,13 @@ int parse_tokenizer_json(const char* path, VocabBuild& out) {
         return RAD_E_FORMAT;
     }
 
-    RAD_TRY(parse_tokenizer_json_buf(text, path, out));
+    RAD_TRY(parse_tokenizer_json_buf(text, path, out, use_post_processor_ids));
 
     /* The sibling config carries the ids and the chat template. */
     const std::string p(path);
     const size_t slash = p.find_last_of('/');
-    read_config(slash == std::string::npos ? std::string() : p.substr(0, slash + 1), out);
+    read_config(slash == std::string::npos ? std::string() : p.substr(0, slash + 1),
+                out, use_post_processor_ids);
 
     RAD_INFO("tokenizer: %s -> %zu tokens, %zu merges, %zu chain steps",
              path, out.tokens.size(), out.merges.size(), out.steps.size());

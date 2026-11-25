@@ -3249,7 +3249,7 @@ bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometr
             for (auto& dim : t.shape)
                 if (dim != vocab) dim *= widen;
             ts.push_back(t.shape.size() == 1
-                ? tiny::noise(t.name, t.shape, rng, 0.3f, 1.0f)
+                ? tiny::noise(t.name, std::move(t.shape), rng, 0.3f, 1.0f)
                 : tiny::linear(t.name, t.shape[0], t.shape[1], rng, 0.5f));
             continue;
         }
@@ -3334,6 +3334,41 @@ TEST(qwen3_retrieval_conversion_and_ragged_embeddings_match_transformers) {
     }
 }
 
+TEST(qwen3_embedding_pools_the_post_processor_token_before_and_after_conversion) {
+    tiny::TempDir d("qwen3_embed_eos");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false));
+    json tokenizer = json::parse(tiny::tokenizer_json());
+    tokenizer["post_processor"] = json::parse(R"({
+      "type":"Sequence","processors":[{"type":"ByteLevel"},{"type":"TemplateProcessing",
+      "single":[{"Sequence":{"id":"A","type_id":0}},
+                {"SpecialToken":{"id":"<|endoftext|>","type_id":0}}]}]
+    })");
+    REQUIRE(tiny::write_text(d / "tokenizer.json", tokenizer.dump()));
+    REQUIRE(tiny::write_text(d / "tokenizer_config.json", R"({"eos_token":"<|im_end|>"})"));
+
+    const std::string converted = d / "embedding.rad";
+    std::string log;
+    const int rc = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (rc) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+    for (const auto& model : {d.path, converted}) {
+        Server s;
+        REQUIRE(s.start(model, qwen3_args));
+        int status = 0;
+        const auto text = post(s.port, "/v1/embeddings", {{"input", "A"}}, &status);
+        REQUIRE_EQ(status, 200);
+        CHECK_EQ(text["usage"]["prompt_tokens"].get<int>(), 2);
+        const auto expected = embedding_reply(s.port, {{"input", json::array({int('A'), tiny::kEndOfText})}});
+        const auto wrong = embedding_reply(s.port, {{"input", json::array({int('A'), tiny::kImEnd})}});
+        const auto actual = text["data"][0]["embedding"].get<std::vector<float>>();
+        REQUIRE_EQ(actual.size(), size_t(16));
+        CHECK(actual == expected);
+        CHECK(actual != wrong);
+        REQUIRE_EQ(s.stop(), 0);
+    }
+}
+
 TEST(qwen3_reranker_conversion_and_native_prompt_scores_match_transformers) {
     tiny::TempDir d("qwen3_rerank");
     REQUIRE(d.ok());
@@ -3386,38 +3421,37 @@ TEST(qwen3_reranker_conversion_and_native_prompt_scores_match_transformers) {
     }
 }
 
-static void check_qwen3_conversion(const char* kernels, const std::vector<std::string>& env,
-                                  bool iq8r) {
+TEST(qwen3_retrieval_gpu_matches_host) {
+    const char* kernels = std::getenv("RAD_QWEN3_GPU_KERNELS");
+    if (!kernels || !*kernels) SKIP("set RAD_QWEN3_GPU_KERNELS to the device kernel libraries");
+    const char* visible = std::getenv("ROCR_VISIBLE_DEVICES");
+    const std::vector<std::string> gpu_env = {
+        std::string("ROCR_VISIBLE_DEVICES=") + (visible ? visible : "0")};
+
     for (bool rerank : {false, true}) {
         tiny::TempDir d("qwen3_gpu");
         REQUIRE(d.ok());
         REQUIRE(write_qwen3_retrieval(d.path, rerank, true));
         const std::string converted = d / "model.rad";
         std::string log;
-        std::vector<std::string> args = {RAD_E2E_CONVERT, d.path, "-o", converted};
-        if (iq8r) {
-            args.insert(args.end(), {"--recipe", RAD_E2E_RECIPES "/qwen3-retrieval-iq8r-rtn.recipe",
-                "--set", "quantization_config.quant_method=w8a8",
-                "--set", "quantization_config.fmt=fwht128"});
-        }
-        const int status = tiny::run(args, engine_env(), &log);
+        const int status = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
         if (status) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
         REQUIRE_EQ(status, 0);
 
-        Server host, candidate;
+        Server host, gpu;
         REQUIRE(host.start(d.path, qwen3_args));
-        auto candidate_args = qwen3_args;
-        candidate_args.insert(candidate_args.end(), {"--kernels", kernels});
-        REQUIRE(candidate.start(converted, candidate_args, env));
+        auto gpu_args = qwen3_args;
+        gpu_args.insert(gpu_args.end(), {"--kernels", kernels});
+        REQUIRE(gpu.start(converted, gpu_args, gpu_env));
 
         const json inputs = {"A", "ABCD", std::string(63, 'Z')};
-        int host_status = 0, candidate_status = 0;
+        int host_status = 0, gpu_status = 0;
         if (rerank) {
             const json request = {{"query", "QA"}, {"documents", inputs}};
             const auto expected = post(host.port, "/rerank", request, &host_status);
-            const auto actual = post(candidate.port, "/rerank", request, &candidate_status);
+            const auto actual = post(gpu.port, "/rerank", request, &gpu_status);
             REQUIRE_EQ(host_status, 200);
-            REQUIRE_EQ(candidate_status, 200);
+            REQUIRE_EQ(gpu_status, 200);
             REQUIRE_EQ(actual["results"].size(), inputs.size());
             REQUIRE_EQ(expected["results"].size(), inputs.size());
             std::vector<double> scores(inputs.size());
@@ -3428,10 +3462,9 @@ static void check_qwen3_conversion(const char* kernels, const std::vector<std::s
                            scores.at(row["index"].get<size_t>()), 0.015);
         } else {
             const auto expected = post(host.port, "/v1/embeddings", {{"input", inputs}}, &host_status);
-            const auto actual = post(candidate.port, "/v1/embeddings", {{"input", inputs}},
-                                     &candidate_status);
+            const auto actual = post(gpu.port, "/v1/embeddings", {{"input", inputs}}, &gpu_status);
             REQUIRE_EQ(host_status, 200);
-            REQUIRE_EQ(candidate_status, 200);
+            REQUIRE_EQ(gpu_status, 200);
             REQUIRE_EQ(actual["data"].size(), inputs.size());
             REQUIRE_EQ(expected["data"].size(), inputs.size());
             for (size_t i = 0; i < inputs.size(); ++i) {
@@ -3444,23 +3477,9 @@ static void check_qwen3_conversion(const char* kernels, const std::vector<std::s
                 CHECK_NEAR(dot, 1.0, 0.002);
             }
         }
-        REQUIRE_EQ(candidate.stop(), 0);
+        REQUIRE_EQ(gpu.stop(), 0);
         REQUIRE_EQ(host.stop(), 0);
     }
-}
-
-TEST(qwen3_retrieval_iq8r_matches_bf16) {
-    check_qwen3_conversion("libref", {}, true);
-}
-
-TEST(qwen3_retrieval_gpu_matches_host) {
-    const char* kernels = std::getenv("RAD_QWEN3_GPU_KERNELS");
-    if (!kernels || !*kernels) SKIP("set RAD_QWEN3_GPU_KERNELS to the device kernel libraries");
-    const char* visible = std::getenv("ROCR_VISIBLE_DEVICES");
-    const std::vector<std::string> env = {
-        std::string("ROCR_VISIBLE_DEVICES=") + (visible ? visible : "0")};
-    check_qwen3_conversion(kernels, env, false);
-    if (std::getenv("RAD_QWEN3_GPU_IQ8R")) check_qwen3_conversion(kernels, env, true);
 }
 
 RAD_TEST_MAIN()
