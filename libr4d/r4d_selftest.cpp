@@ -4936,6 +4936,124 @@ static void usel_perf(const Plugin& pl, int64_t NR, int64_t ctx, int iters) {
     dfree_all();
 }
 
+/* --perfernie T CTX [iters]: ERNIE-5.5's prefill attention ops at one chunk of T rows ending a
+ * CTX-token context, as the engine lays them out: mla_attn_sparse (64 heads, 2176 slots a row,
+ * rope 64, bf16 sink), hca_attn (64 heads, the compressed blocks then the 128-token window, f32
+ * sink) and vha_postmix (head_dim 512 and 256). Whichever form the loaded library picks: point it
+ * at another build's libr4d.so to compare. */
+static void ernie_attn_perf(const Plugin& pl, int64_t T_, int64_t ctx, int iters) {
+    if (iters <= 0) iters = 10;
+    const int64_t H = 64, L = 512, R = 64, bs = 16, sel = std::min<int64_t>(ctx, 2176);
+    const int64_t pages = (ctx + bs - 1) / bs + 1;
+    std::printf("ERNIE-5.5 prefill attention: %lld rows ending a %lld-token context, %d launches each\n",
+                (long long)T_, (long long)ctx, iters);
+    auto rnd = [](std::vector<uint16_t>& v, uint32_t salt, float amp) {
+        for (size_t i = 0; i < v.size(); ++i) v[i] = h_to_bf16(h_bf16(st_rand_bf16((uint32_t)i ^ salt)) * amp);
+    };
+    /* ---- mla_attn_sparse */
+    if (const RadKernelInfo* r = find(pl, "mla_attn_sparse_bf16")) {
+        std::vector<uint16_t> hq((size_t)(T_ * H * L)), hqr((size_t)(T_ * H * R)), hkv((size_t)(pages * bs * (L + R)));
+        rnd(hq, 0x1111u, 0.5f); rnd(hqr, 0x2222u, 0.5f); rnd(hkv, 0x3333u, 1.0f);
+        std::vector<int32_t> slots((size_t)(T_ * 2176), -1), len((size_t)T_);
+        for (int64_t m = 0; m < T_; ++m) {
+            const int64_t p = ctx - T_ + m, live = std::min<int64_t>(p + 1, sel);
+            len[(size_t)m] = (int32_t)live;
+            for (int64_t k = 0; k < live; ++k)
+                slots[(size_t)(m * 2176 + k)] = (int32_t)(k < live - 128 ? (st_mix32((uint32_t)(m * 2176 + k)) % (uint32_t)std::max<int64_t>(1, p - 127))
+                                                                      : p - (live - 1 - k));
+        }
+        std::vector<uint16_t> hs((size_t)H);
+        for (int64_t h = 0; h < H; ++h) hs[(size_t)h] = h_to_bf16(-1.0f + 0.05f * (float)(h % 7));
+        void* dq = dalloc(hq.size() * 2); void* dqr = dalloc(hqr.size() * 2); void* dkv = dalloc(hkv.size() * 2);
+        void* do_ = dalloc(hq.size() * 2); void* dsk = dalloc(hs.size() * 2);
+        st_memcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dqr, hqr.data(), hqr.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dkv, hkv.data(), hkv.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dsk, hs.data(), hs.size() * 2, hipMemcpyHostToDevice);
+        std::vector<RadTensor> ts = { T(dq, RAD_BF16, { T_, H, L }), T(dqr, RAD_BF16, { T_, H, R }),
+                                      T(dkv, RAD_BF16, { pages, 1, bs, L + R }), TI32({ T_, 2176 }, slots),
+                                      TI32({ T_ }, len), T(dsk, RAD_BF16, { H }), T(do_, RAD_BF16, { T_, H, L }) };
+        std::vector<RadParam> ps = { PI("M", T_), PI("heads", H), PI("latent_dim", L), PI("rope_dim", R),
+                                     PI("block_size", bs), PF("scale", 0.0625), PS("dtype", "bf16"),
+                                     PS("kv_dtype", "bf16") };
+        RadArgs a{ ts.data(), (int)ts.size(), ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        if (r->scratch) { const int64_t sb = r->scratch(&a); if (sb > 0) { a.scratch = dalloc((size_t)sb); a.scratch_bytes = sb; } }
+        double keys = 0; for (int32_t v : len) keys += v;
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) std::printf("  mla_attn_sparse rc %d\n", rc);
+        else {
+            const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+            std::printf("  mla_attn_sparse  %9.3f ms  %6.1f TFLOP/s  (%.0f slots a row)\n", us / 1000.0,
+                        2.0 * (double)H * (double)(L + R + L) * keys / (us * 1e6), keys / (double)T_);
+        }
+        dfree_all();
+    }
+    /* ---- hca_attn: absolute raw table, one sequence */
+    if (const RadKernelInfo* r = find(pl, "hca_attn_bf16")) {
+        const int64_t ratio = 128, win = 128;
+        const int64_t cblocks = ctx / ratio + 1, rblocks = (ctx + bs - 1) / bs;
+        std::vector<uint16_t> hq((size_t)(T_ * H * L)), hck((size_t)(cblocks * L)), hrk((size_t)(rblocks * bs * L));
+        rnd(hq, 0x4444u, 0.05f); rnd(hck, 0x5555u, 1.0f); rnd(hrk, 0x6666u, 1.0f);
+        std::vector<int32_t> cbt((size_t)cblocks), rbt((size_t)rblocks), pos((size_t)T_), cu = { 0, (int32_t)T_ };
+        for (int64_t b = 0; b < cblocks; ++b) cbt[(size_t)b] = (int32_t)b;
+        for (int64_t b = 0; b < rblocks; ++b) rbt[(size_t)b] = (int32_t)b;
+        for (int64_t m = 0; m < T_; ++m) pos[(size_t)m] = (int32_t)(ctx - T_ + m);
+        std::vector<float> sk((size_t)H);
+        for (int64_t h = 0; h < H; ++h) sk[(size_t)h] = -1.0f + 0.05f * (float)(h % 7);
+        void* dq = dalloc(hq.size() * 2); void* dck = dalloc(hck.size() * 2); void* drk = dalloc(hrk.size() * 2);
+        void* do_ = dalloc(hq.size() * 2); void* dsk = dalloc(sk.size() * 4);
+        st_memcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dck, hck.data(), hck.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(drk, hrk.data(), hrk.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dsk, sk.data(), sk.size() * 4, hipMemcpyHostToDevice);
+        std::vector<RadTensor> ts = { T(dq, RAD_BF16, { T_, H, L }), T(dck, RAD_BF16, { cblocks, L }),
+                                      TI32({ 1, cblocks }, cbt), T(drk, RAD_BF16, { rblocks, 1, bs, L }),
+                                      TI32({ 1, rblocks }, rbt), RadTensor{}, TI32({ T_ }, pos), TI32({ 2 }, cu),
+                                      T(dsk, RAD_F32, { H }), T(do_, RAD_BF16, { T_, H, L }) };
+        std::vector<RadParam> ps = { PI("M", T_), PI("heads", H), PI("latent_dim", L), PI("ratio", ratio),
+                                     PI("window", win), PI("block_size", bs), PF("scale", 1.0 / std::sqrt(512.0)),
+                                     PS("dtype", "bf16") };
+        RadArgs a{ ts.data(), (int)ts.size(), ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        if (r->scratch) { const int64_t sb = r->scratch(&a); if (sb > 0) { a.scratch = dalloc((size_t)sb); a.scratch_bytes = sb; } }
+        double keys = 0;
+        for (int32_t p : pos) keys += (double)((p + 1) / ratio + std::min<int64_t>(p + 1, win));
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) std::printf("  hca_attn rc %d\n", rc);
+        else {
+            const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+            std::printf("  hca_attn         %9.3f ms  %6.1f TFLOP/s  (%.0f keys a row)\n", us / 1000.0,
+                        4.0 * (double)H * (double)L * keys / (us * 1e6), keys / (double)T_);
+        }
+        dfree_all();
+    }
+    /* ---- vha_postmix */
+    if (const RadKernelInfo* r = find(pl, "vha_postmix_bf16")) {
+        for (int64_t hd : { 512, 256 }) {
+            std::vector<uint16_t> hx((size_t)(T_ * H * hd)), hu((size_t)(H * 16)), hv((size_t)(H * 16));
+            rnd(hx, 0x7777u, 1.0f); rnd(hu, 0x8888u, 0.3f); rnd(hv, 0x9999u, 0.3f);
+            void* dx = dalloc(hx.size() * 2); void* du = dalloc(hu.size() * 2); void* dv = dalloc(hv.size() * 2);
+            void* do_ = dalloc(hx.size() * 2);
+            st_memcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(du, hu.data(), hu.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(dv, hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+            std::vector<RadTensor> ts = { T(dx, RAD_BF16, { T_, H, hd }), T(du, RAD_BF16, { H, 16 }),
+                                          T(dv, RAD_BF16, { H, 16 }), T(do_, RAD_BF16, { T_, H, hd }) };
+            std::vector<RadParam> ps = { PI("M", T_), PI("heads", H), PI("head_dim", hd), PI("rank", 16),
+                                         PS("dtype", "bf16") };
+            RadArgs a{ ts.data(), (int)ts.size(), ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+            const int rc = r->launch(&a, nullptr);
+            if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) std::printf("  vha_postmix rc %d\n", rc);
+            else {
+                const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+                std::printf("  vha_postmix %3lld  %9.3f ms  %6.1f GB/s\n", (long long)hd, us / 1000.0,
+                            4.0 * (double)(T_ * H * hd) / (us * 1e3));
+            }
+            dfree_all();
+        }
+    }
+}
+
+
 /* kv_store into the i8 cache (int8 K and V, one f16 scale each per token and head, absmax / 127),
  * against values the format holds exactly: each an integer from -127 to 127 times a per-(token,
  * head) step that is a power of two, with a 127 and a -127 in every head, so the scale is the step
@@ -35237,20 +35355,24 @@ static void vha_postmix_case(const Plugin& pl) {
     const RadKernelInfo* oracle = open_ref_op(&ref, "vha_postmix");
     if (!r || !oracle) { ok("vha_postmix_bf16", false, "kernel or oracle missing"); if (ref) dlclose(ref); return; }
 
-    struct Shape { int64_t M, H, D, R; bool flat; };
+    /* `al`: 16-byte aligned pitches, so a prefill-sized M (>= 64) at 64 heads takes the WMMA form */
+    struct Shape { int64_t M, H, D, R; bool flat, al = false; };
     const Shape shapes[] = {
         { 1,  64, 512, 16, false },
         { 7,  64, 512, 16, true  },
         { 64, 64, 256, 16, false },
         { 5,  13,  37,  5, false },
         { 5,  13,  37,  5, true  },
+        { 100, 64, 512, 16, false, true },
+        { 70,  64, 256, 16, true,  true },
+        { 64,  64, 512, 16, true,  true },
     };
 
     for (const Shape& sh : shapes) {
-        const int64_t x_hs = sh.D + (sh.flat ? 0 : 3);
-        const int64_t x_rs = sh.H * x_hs + 5;
-        const int64_t o_hs = sh.D + (sh.flat ? 0 : 2);
-        const int64_t o_rs = sh.H * o_hs + 7;
+        const int64_t x_hs = sh.D + (sh.flat ? 0 : sh.al ? 8 : 3);
+        const int64_t x_rs = sh.H * x_hs + (sh.al ? 8 : 5);
+        const int64_t o_hs = sh.D + (sh.flat ? 0 : sh.al ? 16 : 2);
+        const int64_t o_rs = sh.H * o_hs + (sh.al ? 24 : 7);
         const int64_t u_rs = sh.R + 3, v_rs = sh.R + 4;
 
         std::vector<uint8_t> hx((size_t)(sh.M * x_rs) * 2 + 256, 0xa5);
@@ -35993,6 +36115,9 @@ static void dsa_token_score_case(const Plugin& pl) {
         { 3, 3, 32, 128, 64, 1, 192, -1, { 0, 3 },    { 185, 130, 127 }, false },
         { 2, 2, 48, 2,   4,  2, 80,  -1, { 0, 1, 2 }, { 67, 50 },         true  },
         { 2, 6, 64, 128, 64, 2, 384, 1,  { 0, 3, 6 }, { 120, 200, 350, 380, 10, 310 }, false },
+        /* a prefill chunk: several key tiles a block (r4d_ernie_dsa.hip), each row's scores
+         * bit-identical to its own one-row launch */
+        { 70, 70, 64, 128, 16, 1, 1904, -1, { 0, 70 }, { 0, 97, 194, 291, 388, 485, 582, 679, 776, 873, 970, 1067, 1164, 1261, 1358, 1455, 1552, 1649, 1746, 1843, 40, 137, 234, 331, 428, 525, 622, 719, 816, 913, 1010, 1107, 1204, 1301, 1398, 1495, 1592, 1689, 1786, 1883, 80, 177, 274, 371, 468, 565, 662, 759, 856, 953, 1050, 1147, 1244, 1341, 1438, 1535, 1632, 1729, 1826, 23, 120, 217, 314, 411, 508, 605, 702, 799, 896, 993 }, false },
     };
     const int64_t n = 128;
     for (const auto& c : cases) {
@@ -36132,6 +36257,36 @@ static void dsa_token_score_case(const Plugin& pl) {
         ok(fmt("dsa_token_score_fp8 H=%lld M=%lld part=%lld flat=%d max_err=%.4g",
                (long long)c.H, (long long)c.M, (long long)c.part, (int)c.flat_q, max_err).c_str(),
            match && guards, fmt("orc=%d drc=%d sy=%d guards=%d", orc, drc, sy, (int)guards));
+
+        if (c.M >= 64 && c.seqs == 1 && c.part < 0) {
+            int64_t bit_diff = 0;
+            void* dso = dalloc((size_t)o_rs * 4);
+            void* dsp = dalloc(4);
+            void* dsc = dalloc(8);
+            const std::vector<int32_t> scu = { 0, 1 };
+            st_memcpy(dsc, scu.data(), 8, hipMemcpyHostToDevice);
+            std::vector<RadParam> sps = ps; sps[0] = PI("M", 1);
+            for (int64_t m = 0; m < c.M; ++m) {
+                st_memcpy(dsp, &c.pos[(size_t)m], 4, hipMemcpyHostToDevice);
+                std::vector<RadTensor> sda = da;
+                sda[0].shape[0] = 1; sda[0].data = (char*)dq + 128 + m * q_rs;
+                sda[1].shape[0] = 1; sda[1].data = (char*)dqs + 128 + m * qs_rs * 4;
+                sda[2].shape[0] = 1; sda[2].data = (char*)dg + 128 + m * g_rs * 4;
+                sda[5] = T(dsp, RAD_I32, { 1 });
+                sda[6] = T(dsc, RAD_I32, { 2 });
+                sda[7].shape[0] = 1; sda[7].data = dso;
+                RadArgs sargs{ sda.data(), 9, sps.data(), (int)sps.size(), nullptr, 0, nullptr };
+                const int src = r->launch(&sargs, nullptr);
+                const int ssy = st_stream_sync(nullptr);
+                std::vector<uint32_t> sgot((size_t)c.cols);
+                st_memcpy(sgot.data(), dso, sgot.size() * 4, hipMemcpyDeviceToHost);
+                if (src != RAD_OK || ssy != 0) bit_diff += 1;
+                for (int64_t t = 0; t < c.cols; ++t)
+                    bit_diff += sgot[(size_t)t] != ((const uint32_t*)(got.data() + 128))[m * o_rs + t];
+            }
+            ok("dsa_token_score_fp8 prefill rows bit-identical to one-row launches", bit_diff == 0,
+               fmt("%lld f32 diffs", (long long)bit_diff));
+        }
 
         if (c.part < 0 && c.H == 16) {
             std::vector<RadParam> bps = ps;
@@ -36282,20 +36437,27 @@ static void mla_attn_sparse_case(const Plugin& pl) {
         int sink_mode; /* 0 absent, 1 f32, 2 bf16 */
         bool flat, use_scratch, bit_id;
         std::vector<int32_t> live;
+        /* 16-byte aligned pitches: at M >= 64 and 64 heads, the prefill (WMMA) form */
+        bool al = false;
     };
     const std::vector<Case> cases = {
         { "ernie_tp2_splitk", 5,  32, 64, 64, 2176, 1, false, true,  true,  { 2176, 129, 1, 0, 513 } },
         { "ernie_tp1_bf16sk", 1,  64, 64, 64, 128,  2, true,  true,  false, { 128 } },
         { "direct_norope",    33, 16, 0,  4,  96,   0, false, false, false, {} },
         { "decode_noscratch", 7,  8,  64, 4,  64,   1, false, false, false, { 64, 17, 0, 5, 31, 64, 9 } },
+        { "prefill_wmma",     80, 64, 64, 16, 2176, 2, false, false, false,
+          { 2176, 2176, 1, 0, 17, 15, 16, 2175, 300, 33 }, true },
+        { "prefill_wmma_f32", 64, 64, 64, 16, 200,  1, true,  false, false, { 0, 1, 199, 200 }, true },
+        { "prefill_wmma_nr",  96, 64, 0,  16, 160,  0, false, false, false, {}, true },
     };
     const int64_t L = 512;
     const double scale = 0.0625;
     for (const auto& c : cases) {
         const int64_t pages = std::max<int64_t>(4, (c.max_sel + c.bs - 1) / c.bs + 6);
         const int64_t max_slots = pages * c.bs;
-        const int64_t q_hs = L + (c.flat ? 0 : 6), q_rs = c.heads * q_hs + 9;
-        const int64_t qr_hs = (c.R > 0 ? c.R : 64) + (c.flat ? 0 : 4), qr_rs = c.heads * qr_hs + 7;
+        const int64_t q_hs = L + (c.flat ? 0 : c.al ? 8 : 6), q_rs = c.heads * q_hs + (c.al ? 8 : 9);
+        const int64_t qr_hs = (c.R > 0 ? c.R : 64) + (c.flat ? 0 : c.al ? 8 : 4);
+        const int64_t qr_rs = c.heads * qr_hs + (c.al ? 8 : 7);
         const int64_t kv_ts = L + c.R + 8, kv_ps = c.bs * kv_ts + 16;
         const int64_t sl_rs = c.max_sel + 7;
         const int64_t o_rs = q_rs, o_hs = q_hs;
@@ -40236,6 +40398,8 @@ static void usage(void) {
                 "                       q_len 1 ending a CTX-token context, the gated merge): the\n"
                 "                       decode kernel a row against the tiled form. R4D_USEL_SEL and\n"
                 "                       R4D_USEL_SEQU name dumps of a real chunk's qsa_sel / qsa_sequ.\n"
+                "  --perfernie T CTX [iters]:  ERNIE-5.5's prefill attention ops (mla_attn_sparse,\n"
+                "                       hca_attn, vha_postmix) at a T-row chunk ending a CTX context.\n"
                 "  --perfattn M HEADS [iters]:  the head-128 dense attention over one M-row\n"
                 "                       sequence: attn_dense and attn_prefix_self without a prefix at\n"
                 "                       bf16 and int8 scores, bf16 and fp8 P.V, and quant_cols_fp8\n"
@@ -40342,6 +40506,8 @@ int main(int argc, char** argv) {
     int attn_it = 5;
     long long pg_q = 0, pg_ctx = 0;
     long long us_t = 0, us_ctx = 0;
+    long long ea_t = 0, ea_ctx = 0;
+    int ea_it = 0;
     int us_it = 0;
     int pg_it = 10;
     int vsa_it = 0;
@@ -40618,6 +40784,11 @@ int main(int argc, char** argv) {
             pg_q = std::strtoll(argv[++i], nullptr, 0);
             pg_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != '-') pg_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfernie")) {
+            if (i + 2 >= argc) { usage(); return 2; }
+            ea_t = std::strtoll(argv[++i], nullptr, 0);
+            ea_ctx = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != '-') ea_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfusel")) {
             if (i + 2 >= argc) { usage(); return 2; }
             us_t = std::strtoll(argv[++i], nullptr, 0);
@@ -40697,6 +40868,15 @@ int main(int argc, char** argv) {
     Plugin pl;
 
     /* Timing modes run alone, without the catalogue. */
+    if (ea_t > 0 && ea_ctx > 0) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        ernie_attn_perf(pl, ea_t, ea_ctx, ea_it);
+#else
+        skip("ERNIE attention timing", "built without HIP");
+#endif
+        return 0;
+    }
     if (us_t > 0 && us_ctx > 0) {
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
