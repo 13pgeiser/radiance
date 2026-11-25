@@ -65,18 +65,22 @@ else:
     import math
     data = json.loads(a.output.read_text())
     results = []
-    for case in data["cases"]:
+    failures = []
+    for index, case in enumerate(data["cases"], start=1):
         body = {"model": a.model, **case["request"]}
         endpoint = "/v1/rerank" if data["rerank"] else "/v1/embeddings"
         req = urllib.request.Request(a.url.rstrip("/") + endpoint,
               data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=180) as response:
             answer = json.load(response)
-        assert answer["usage"]["prompt_tokens"] == len(case["tokens"]), answer["usage"]
+        count = answer["usage"]["prompt_tokens"]
+        if count != len(case["tokens"]):
+            failures.append(f"Case {index}: {count} prompt tokens, expected {len(case['tokens'])}")
         if data["rerank"]:
             actual = answer["results"][0]["relevance_score"]
             error = abs(actual - case["score"])
-            assert error < 0.015, (actual, case["score"])
+            if not error < 0.015:
+                failures.append(f"Case {index}: rerank score error {error:.6f} must be below 0.015")
             results.append({"score": actual, "reference": case["score"], "absolute_error": error})
         else:
             actual = answer["data"][0]["embedding"]
@@ -84,6 +88,9 @@ else:
             assert len(actual) == len(expected) == 1024
             cosine = sum(x*y for x,y in zip(actual,expected)) / math.sqrt(
                 sum(x*x for x in actual) * sum(x*x for x in expected))
-            assert cosine > .999, cosine
+            if not cosine > .999:
+                failures.append(f"Case {index}: embedding cosine {cosine:.6f} must exceed 0.999")
             results.append({"cosine": cosine, "max_absolute_error": max(abs(x-y) for x,y in zip(actual,expected))})
     print(json.dumps(results, indent=2))
+    if failures:
+        raise SystemExit("\n".join(failures))

@@ -28,7 +28,7 @@ If module configs are missing, conversion accepts `--set retrieval.type=embeddin
 or `--set retrieval.type=rerank --set logit_score.true_token_id=9693
 --set logit_score.false_token_id=2152`. These IDs apply to the named release.
 Embedding tensors use unprefixed names; reranker tensors use `model.*`.
-Untied reranking heads and quantised weights are not supported.
+The reranker requires tied weights. The default conversion keeps the linears in BF16.
 
 ## Serve
 
@@ -175,4 +175,52 @@ python3 tests/qwen3_retrieval_reference.py "$CHECKPOINT" /tmp/emb-reference.json
 python3 tests/qwen3_retrieval_reference.py \
   "$CHECKPOINT" /tmp/emb-reference.json \
   --url http://127.0.0.1:8000 --model qwen3-embedding
+```
+
+## Experimental IQ8R comparison
+
+The IQ8R recipe rounds the four fused or individual linear projections in each
+layer to INT8 after a 128-wide Hadamard transform. It uses one BF16 scale per
+128 input columns and requires no calibration data. The token table and rerank
+head stay BF16, and the norms keep the same precision as the BF16 variant.
+Use `libr4d` for the GPU comparison.
+
+```bash
+cmake --build build-gpu --parallel 4 --target qwen3_embed qwen3_embed_iq8r rad-convert engine_e2e_test
+export RADIANCE_HOME="$PWD/build-gpu/radiance_home"
+CKPT=/home/models/Qwen
+OUT="$PWD/build-gpu/qwen3-models"
+mkdir -p "$OUT"
+for task in Embedding Reranker; do
+  build-gpu/bin/rad-convert "$CKPT/Qwen3-${task}-0.6B" \
+    --recipe data/recipes/qwen3-retrieval-iq8r-rtn.recipe \
+    --set quantization_config.quant_method=w8a8 \
+    --set quantization_config.fmt=fwht128 \
+    --max-ctx 4096 -o "$OUT/${task,,}-iq8r.rad" || break
+done
+```
+
+In a copy of the BF16 server config, point the two models at the new IQ8R
+files. Keep the same model names, context and batch limits, GPU and kernel
+list. Run one server at a time and use the same saved Transformers reference
+JSON for both runs. The script prints all scores and returns a failure status
+if any case exceeds the BF16 parity thresholds.
+
+```bash
+for task in Embedding Reranker; do
+  name="${task,,}"
+  python tests/qwen3_retrieval_reference.py "$CKPT/Qwen3-${task}-0.6B" \
+    "/tmp/qwen3-${name}-reference.json" \
+    --url http://127.0.0.1:8001 --model "qwen3-$name"
+done
+```
+
+For performance, compare file size and startup load time separately from warm
+request latency and input throughput. Warm input tokens per second is the sum
+of `usage.prompt_tokens` divided by the total elapsed request time. Use the same
+requests, batch sizes and warm-up for both runs.
+
+```sh
+ROCR_VISIBLE_DEVICES=0 RAD_QWEN3_GPU_KERNELS=libr4d RAD_QWEN3_GPU_IQ8R=1 \
+  build-gpu/tests/engine_e2e_test qwen3_retrieval_gpu_matches_host
 ```
