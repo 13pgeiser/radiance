@@ -999,6 +999,7 @@ extern "C" int r4d_shape_hca_attn(const RadParam* p, int n_p, int operand,
         opd_idx(1, comp_blocks, comp_blocks),
         opd(DT, raw_blocks, 1, bs, D),
         opd_idx(1, raw_blocks, raw_blocks),
+        opd_none(),                              /* raw_used: absent, an absolute table */
         opd_idx(M, 0, ctx),
         opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
         opd((uint32_t)RAD_F32, heads),

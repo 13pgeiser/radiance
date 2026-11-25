@@ -35053,10 +35053,16 @@ static void hca_attn_case(const Plugin& pl) {
         std::vector<int32_t> pos;
         int64_t heads;
         bool sink_bf16, flat, comp_4d, use_scratch, all_neg_bt, verify_bit_id;
+        /* The raw table rebased at each sequence's first held block, with `raw_used` (a
+         * RAD_KV_WINDOW group's table and seqused); the same keys absolutely indexed must give
+         * the same bits. */
+        bool rebase = false;
     };
     std::vector<int32_t> pos32(32), pos65(65);
     for (int i = 0; i < 32; ++i) pos32[i] = i < 16 ? i * 64 : 120 + (i - 16) * 58;
     for (int i = 0; i < 65; ++i) pos65[i] = i < 33 ? i * 15 : (i - 33) * 16;
+    std::vector<int32_t> pos65r(65);   /* a prefill chunk continuing 3000 tokens, then a decode */
+    for (int i = 0; i < 65; ++i) pos65r[i] = i < 33 ? 3000 + i : 4000 + (i - 33);
 
     const Case cases[] = {
         { "M1_split",     { 0, 1 },     { 300 },                 64, false, false, false, true,  false, false },
@@ -35067,6 +35073,9 @@ static void hca_attn_case(const Plugin& pl) {
         { "M65_prefill",  { 0, 33, 65 }, pos65,                  64, false, false, false, true,  false, false },
         { "empty_split",  { 0, 2 },     { 200, 300 },            64, false, false, false, true,  true,  false },
         { "empty_nospl",  { 0, 2 },     { 200, 300 },            64, true,  false, false, false, true,  false },
+        { "M5_rebased",   { 0, 3, 5 },  { 700, 705, 833, 1000, 1200 }, 64, false, false, true, true, false, true, true },
+        { "M5_rebased_ns",{ 0, 3, 5 },  { 700, 701, 702, 1000, 1001 }, 16, true, true,  false, false, false, false, true },
+        { "M65_rebased",  { 0, 33, 65 }, pos65r,                 64, false, false, false, true,  false, false, true },
     };
 
     const int64_t D = 512, ratio = 128, win = 128, bs = 16;
@@ -35143,6 +35152,37 @@ static void hca_attn_case(const Plugin& pl) {
             for (int64_t b = 0; b < raw_blocks; ++b)
                 ((int32_t*)trbt.data)[s * rbt_rs + b] = c.all_neg_bt ? -1 : (int32_t)((s * 7 + b * 3 + 1) % raw_pages);
         }
+        /* The rebased table: sequence s holds blocks from first[s] (block aligned, at or below every
+         * row's window), and raw_used[s] is what the core's seqused would be. Its width covers
+         * only the held span, so a kernel that ignored raw_used would drop the newest keys. */
+        std::vector<int64_t> first((size_t)seqs, 0);
+        int64_t rb_blocks = raw_blocks;
+        std::vector<uint8_t> hrb((size_t)(seqs * rbt_rs) * 4 + 256, 0xa5);
+        std::vector<uint8_t> hused((size_t)seqs * 4 + 256, 0xa5);
+        if (c.rebase) {
+            rb_blocks = 1;
+            for (int64_t s = 0; s < seqs; ++s) {
+                int32_t lo = INT32_MAX, hi = 0;
+                for (int64_t m = c.cu[(size_t)s]; m < c.cu[(size_t)(s + 1)]; ++m) {
+                    lo = std::min(lo, c.pos[(size_t)m]);
+                    hi = std::max(hi, c.pos[(size_t)m]);
+                }
+                first[(size_t)s] = std::max<int64_t>(0, lo - win + 1) / bs * bs;
+                rb_blocks = std::max<int64_t>(rb_blocks, (hi + 1 - first[(size_t)s] + bs - 1) / bs);
+            }
+        }
+        RadTensor trb = T(hrb.data() + 128, RAD_I32, { seqs, rb_blocks }); trb.stride[0] = rbt_rs;
+        RadTensor tused = T(hused.data() + 128, RAD_I32, { seqs });
+        if (c.rebase)
+            for (int64_t s = 0; s < seqs; ++s) {
+                for (int64_t j = 0; j < rb_blocks; ++j) {
+                    const int64_t b = first[(size_t)s] / bs + j;
+                    ((int32_t*)trb.data)[s * rbt_rs + j] =
+                        b < raw_blocks ? ((const int32_t*)trbt.data)[s * rbt_rs + b] : -1;
+                }
+                const int64_t t0 = c.cu[(size_t)s], n = c.cu[(size_t)(s + 1)] - t0;
+                ((int32_t*)tused.data)[s] = (int32_t)(c.pos[(size_t)t0] + n - first[(size_t)s]);
+            }
         for (int64_t h = 0; h < c.heads; ++h) {
             const float v = -1.5f + 0.1f * (float)(h % 11);
             if (c.sink_bf16) ((uint16_t*)tsk.data)[h] = h_to_bf16(v);
@@ -35152,7 +35192,9 @@ static void hca_attn_case(const Plugin& pl) {
         void* dq = dalloc(hq.size()); void* dckv = dalloc(hckv.size()); void* dcbt = dalloc(hcbt.size());
         void* drkv = dalloc(hrkv.size()); void* drbt = dalloc(hrbt.size()); void* dpos = dalloc(hpos.size());
         void* dcu = dalloc(hcu.size()); void* dsk = dalloc(hsk.size()); void* do_ = dalloc(ho.size());
-        if (!dq || !dckv || !dcbt || !drkv || !drbt || !dpos || !dcu || !dsk || !do_) {
+        void* drb = dalloc(hrb.size()); void* dused = dalloc(hused.size()); void* do2 = dalloc(ho.size());
+        if (!dq || !dckv || !dcbt || !drkv || !drbt || !dpos || !dcu || !dsk || !do_ || !drb ||
+            !dused || !do2) {
             ok("hca_attn alloc", false, "hipMalloc failed"); dfree_all(); dlclose(ref); return;
         }
         st_memcpy(dq, hq.data(), hq.size(), hipMemcpyHostToDevice);
@@ -35164,22 +35206,29 @@ static void hca_attn_case(const Plugin& pl) {
         st_memcpy(dcu, hcu.data(), hcu.size(), hipMemcpyHostToDevice);
         st_memcpy(dsk, hsk.data(), hsk.size(), hipMemcpyHostToDevice);
         st_memcpy(do_, ho.data(), ho.size(), hipMemcpyHostToDevice);
+        st_memcpy(drb, hrb.data(), hrb.size(), hipMemcpyHostToDevice);
+        st_memcpy(dused, hused.data(), hused.size(), hipMemcpyHostToDevice);
+        st_memcpy(do2, ho.data(), ho.size(), hipMemcpyHostToDevice);
 
         std::vector<RadParam> ps = {
             PI("M", M), PI("heads", c.heads), PI("latent_dim", D), PI("ratio", ratio),
             PI("window", win), PI("block_size", bs), PF("scale", scale), PS("dtype", "bf16"),
         };
-        std::vector<RadTensor> hargs = { tq, tckv, tcbt, trkv, trbt, tpos, tcu, tsk, to };
-        RadArgs oa{}; oa.t = hargs.data(); oa.n_t = 9; oa.p = ps.data(); oa.n_p = (int)ps.size();
+        /* raw_used (operand 5) absent: a null RadTensor (rad_abi.h). */
+        std::vector<RadTensor> hargs = { tq, tckv, tcbt, trkv, c.rebase ? trb : trbt,
+                                         c.rebase ? tused : RadTensor{}, tpos, tcu, tsk, to };
+        RadArgs oa{}; oa.t = hargs.data(); oa.n_t = 10; oa.p = ps.data(); oa.n_p = (int)ps.size();
         const int orc = oracle->launch(&oa, nullptr);
 
         std::vector<RadTensor> dargs = hargs;
         dargs[0].data = (char*)dq + 128;   dargs[1].data = (char*)dckv + 128;
         dargs[2].data = (char*)dcbt + 128; dargs[3].data = (char*)drkv + 128;
-        dargs[4].data = (char*)drbt + 128; dargs[5].data = (char*)dpos + 128;
-        dargs[6].data = (char*)dcu + 128;  dargs[7].data = (char*)dsk + 128;
-        dargs[8].data = (char*)do_ + 128;
-        RadArgs da{}; da.t = dargs.data(); da.n_t = 9; da.p = ps.data(); da.n_p = (int)ps.size();
+        dargs[4].data = (char*)(c.rebase ? drb : drbt) + 128;
+        if (c.rebase) dargs[5].data = (char*)dused + 128;
+        dargs[6].data = (char*)dpos + 128;
+        dargs[7].data = (char*)dcu + 128;  dargs[8].data = (char*)dsk + 128;
+        dargs[9].data = (char*)do_ + 128;
+        RadArgs da{}; da.t = dargs.data(); da.n_t = 10; da.p = ps.data(); da.n_p = (int)ps.size();
         if (c.use_scratch && r->scratch) {
             const int64_t sb = r->scratch(&da);
             if (sb > 0) { da.scratch = dalloc((size_t)sb); da.scratch_bytes = sb; }
@@ -35213,6 +35262,30 @@ static void hca_attn_case(const Plugin& pl) {
            match && guards,
            fmt("orc=%d drc=%d sy=%d guards=%d", orc, drc, sy, (int)guards));
 
+        if (c.rebase) {
+            /* The same keys through the absolute table and no raw_used: the same bits. */
+            std::vector<RadTensor> aargs = dargs;
+            aargs[4] = trbt; aargs[4].data = (char*)drbt + 128;
+            aargs[5] = RadTensor{};
+            aargs[9].data = (char*)do2 + 128;
+            RadArgs aa = da; aa.t = aargs.data();
+            const int arc = r->launch(&aa, nullptr);
+            const int asy = st_stream_sync(nullptr);
+            std::vector<uint8_t> got2(ho.size());
+            st_memcpy(got2.data(), do2, got2.size(), hipMemcpyDeviceToHost);
+            int64_t diffs = 0;
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t h = 0; h < c.heads; ++h)
+                    for (int64_t d = 0; d < D; ++d) {
+                        const int64_t off = m * o_rs + h * o_hs + d;
+                        diffs += ((const uint16_t*)(got.data() + 128))[off] !=
+                                 ((const uint16_t*)(got2.data() + 128))[off];
+                    }
+            ok(fmt("hca_attn_bf16 %s rebased == absolute", c.tag).c_str(),
+               arc == RAD_OK && asy == 0 && diffs == 0,
+               fmt("arc=%d sy=%d %lld bf16 diffs", arc, asy, (long long)diffs));
+        }
+
         if (c.verify_bit_id) {
             int64_t bit_diff = 0;
             for (int64_t m = 0; m < M; ++m) {
@@ -35220,19 +35293,26 @@ static void hca_attn_case(const Plugin& pl) {
                 while (s + 1 < seqs && c.cu[(size_t)(s + 1)] <= m) ++s;
                 RadTensor sq = tq; sq.shape[0] = 1; sq.data = (char*)dq + 128 + (m * q_rs) * 2;
                 RadTensor scbt = tcbt; scbt.shape[0] = 1; scbt.data = (char*)dcbt + 128 + (s * cbt_rs) * 4;
-                RadTensor srbt = trbt; srbt.shape[0] = 1; srbt.data = (char*)drbt + 128 + (s * rbt_rs) * 4;
+                RadTensor srbt = c.rebase ? trb : trbt; srbt.shape[0] = 1;
+                srbt.data = (char*)(c.rebase ? drb : drbt) + 128 + (s * rbt_rs) * 4;
                 std::vector<int32_t> spv = { c.pos[(size_t)m] }, scv = { 0, 1 };
+                /* A one-row step of the same sequence holds the same table: its seqused is the
+                 * row's own end less the table's first position. */
+                const std::vector<int32_t> suv = { (int32_t)(c.pos[(size_t)m] + 1 - first[(size_t)s]) };
                 void* dsp = dalloc(4); void* dsc = dalloc(8); void* dso = dalloc((size_t)o_rs * 2);
+                void* dsu = dalloc(4);
                 st_memcpy(dsp, spv.data(), 4, hipMemcpyHostToDevice);
                 st_memcpy(dsc, scv.data(), 8, hipMemcpyHostToDevice);
+                st_memcpy(dsu, suv.data(), 4, hipMemcpyHostToDevice);
                 RadTensor spt = T(dsp, RAD_I32, { 1 }), sct = T(dsc, RAD_I32, { 2 });
+                RadTensor sut = c.rebase ? T(dsu, RAD_I32, { 1 }) : RadTensor{};
                 RadTensor sot = to; sot.shape[0] = 1; sot.data = dso;
                 std::vector<RadParam> sps = {
                     PI("M", 1), PI("heads", c.heads), PI("latent_dim", D), PI("ratio", ratio),
                     PI("window", win), PI("block_size", bs), PF("scale", scale), PS("dtype", "bf16"),
                 };
-                std::vector<RadTensor> sdargs = { sq, dargs[1], scbt, dargs[3], srbt, spt, sct, dargs[7], sot };
-                RadArgs sda{}; sda.t = sdargs.data(); sda.n_t = 9; sda.p = sps.data(); sda.n_p = (int)sps.size();
+                std::vector<RadTensor> sdargs = { sq, dargs[1], scbt, dargs[3], srbt, sut, spt, sct, dargs[8], sot };
+                RadArgs sda{}; sda.t = sdargs.data(); sda.n_t = 10; sda.p = sps.data(); sda.n_p = (int)sps.size();
                 if (r->scratch) {
                     const int64_t sb = r->scratch(&sda);
                     if (sb > 0) { sda.scratch = dalloc((size_t)sb); sda.scratch_bytes = sb; }

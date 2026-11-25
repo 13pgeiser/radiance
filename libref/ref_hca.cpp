@@ -241,23 +241,32 @@ int ref_hca_compress(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* `raw_used` (optional, the raw window group's seqused) says where the raw table starts: a
+ * RAD_KV_WINDOW group's table is rebased at its first held block, and seqused counts the tokens
+ * from there to the step's end (core/sched/batch.cpp), so sequence s's table starts at
+ *     first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s]
+ * and raw token t sits at column (t - first) / block_size. Without it the table starts at 0. */
 int ref_hca_attn(const RadArgs* a, RadStream) {
-    if (!have(a, 9)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;   /* raw_used (5) may be absent */
     const RadTensor* q         = t_in(a, 0);
     const RadTensor* comp_kv   = t_in(a, 1);
     const RadTensor* comp_bt   = t_in(a, 2);
     const RadTensor* raw_kv    = t_in(a, 3);
     const RadTensor* raw_bt    = t_in(a, 4);
-    const RadTensor* positions = t_in(a, 5);
-    const RadTensor* cu        = t_in(a, 6);
-    const RadTensor* sinks     = t_in(a, 7);
-    const RadTensor* out       = t_in(a, 8);
+    const RadTensor* raw_used  = t_in(a, 5);
+    const RadTensor* positions = t_in(a, 6);
+    const RadTensor* cu        = t_in(a, 7);
+    const RadTensor* sinks     = t_in(a, 8);
+    const RadTensor* out       = t_in(a, 9);
+    if (!q || !comp_kv || !comp_bt || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
+        return RAD_E_INVAL;
 
     if (!is_fdt(q->dtype) || comp_kv->dtype != q->dtype || raw_kv->dtype != q->dtype ||
         out->dtype != q->dtype || !is_fdt(sinks->dtype))
         return RAD_E_DTYPE;
     if (!is_idt(comp_bt->dtype) || !is_idt(raw_bt->dtype) ||
-        !is_idt(positions->dtype) || !is_idt(cu->dtype))
+        !is_idt(positions->dtype) || !is_idt(cu->dtype) ||
+        (raw_used && !is_idt(raw_used->dtype)))
         return RAD_E_DTYPE;
 
     const int64_t M     = p_int(a, "M", q->shape[0]);
@@ -305,7 +314,19 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
 
     if (positions->rank != 1 || numel(positions) < M) return RAD_E_SHAPE;
     if (numel(sinks) < heads) return RAD_E_SHAPE;
+    if (raw_used && (raw_used->rank != 1 || numel(raw_used) < seqs)) return RAD_E_SHAPE;
     const int64_t sink_ds = laststride(sinks);
+
+    /* Each sequence's first raw table position (0 without raw_used). */
+    std::vector<int64_t> raw_first((size_t)seqs, 0);
+    if (raw_used)
+        for (int64_t s = 0; s < seqs; ++s) {
+            const int64_t t0 = cu_at(cu, s), t1 = cu_at(cu, s + 1);
+            if (t1 <= t0 || t0 >= M) continue;
+            const int64_t p0 = ld_int(positions->dtype, positions->data, offlin(positions, t0));
+            raw_first[(size_t)s] =
+                p0 + (t1 - t0) - ld_int(raw_used->dtype, raw_used->data, offlin(raw_used, s));
+        }
 
     REF_PAR_FOR(M * heads * D * 64)
     for (int64_t rh = 0; rh < M * heads; ++rh) {
@@ -318,10 +339,11 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
             continue;
         }
 
-        const int64_t pos  = ld_int(positions->dtype, positions->data, offlin(positions, r));
-        const int64_t n_c  = pos >= 0 ? std::min<int64_t>((pos + 1) / ratio, comp_blocks) : 0;
-        const int64_t w_lo = pos >= 0 ? std::max<int64_t>(0, pos - win + 1) : 0;
-        const int64_t w_hi = pos >= 0 ? std::min<int64_t>(pos + 1, raw_blocks * bs) : 0;
+        const int64_t pos   = ld_int(positions->dtype, positions->data, offlin(positions, r));
+        const int64_t first = raw_first[(size_t)s];
+        const int64_t n_c   = pos >= 0 ? std::min<int64_t>((pos + 1) / ratio, comp_blocks) : 0;
+        const int64_t w_lo  = pos >= 0 ? std::max<int64_t>({ 0, pos - win + 1, first }) : 0;
+        const int64_t w_hi  = pos >= 0 ? std::min<int64_t>(pos + 1, first + raw_blocks * bs) : 0;
         const int64_t qbase = r * q_rs + h * q_hs;
 
         std::vector<float> qv((size_t)D);
@@ -347,9 +369,10 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
         const size_t n_comp_vis = kv_off.size();
 
         for (int64_t t = w_lo; t < w_hi; ++t) {
-            const int64_t p = ld_int(raw_bt->dtype, raw_bt->data, s * rbt_rs + (t / bs) * rbt_cs);
+            const int64_t j = t - first;
+            const int64_t p = ld_int(raw_bt->dtype, raw_bt->data, s * rbt_rs + (j / bs) * rbt_cs);
             if (p < 0 || p >= raw_pages) continue;
-            const int64_t kb = p * raw_ps + (t % bs) * raw_ts;
+            const int64_t kb = p * raw_ps + (j % bs) * raw_ts;
             float dot = 0.0f;
             for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)d] * ldt(raw_kv, kb + d);
             const float sc = dot * scale;

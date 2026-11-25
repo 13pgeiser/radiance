@@ -215,6 +215,8 @@ struct HcaAttnMeta {
     const int32_t*  comp_bt;
     const uint16_t* raw_kv;
     const int32_t*  raw_bt;
+    /* The raw window group's seqused, or null for a table that starts at position 0. */
+    const int32_t*  raw_used;
     const int32_t*  pos;
     const int32_t*  cu;
     const void*     sinks;
@@ -224,7 +226,7 @@ struct HcaAttnMeta {
     int comp_blocks, raw_blocks;
     long comp_pages, raw_pages;
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
-    long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s;
+    long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
     float scale;
 };
 
@@ -256,10 +258,16 @@ __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
     while (s + 1 < m.seqs && m.cu[s + 1] <= r) ++s;
     const bool valid_seq = (r >= m.cu[s] && r < m.cu[s + 1]);
     const int pos = valid_seq ? m.pos[(long)r * m.pos_s] : -1;
+    /* A window group's table starts at its first held block: the core's seqused counts from
+     * there to the step's end, so first = (the sequence's first row's position + its rows) -
+     * seqused (libref/ref_hca.cpp). */
+    const int first = (valid_seq && m.raw_used)
+        ? m.pos[(long)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(long)s * m.used_s]
+        : 0;
 
     const int n_c   = pos >= 0 ? min((pos + 1) / m.ratio, m.comp_blocks) : 0;
-    const int w_lo  = pos >= 0 ? max(0, pos - m.window + 1) : 0;
-    const int w_hi  = pos >= 0 ? min(pos + 1, m.raw_blocks * m.bs) : 0;
+    const int w_lo  = pos >= 0 ? max(max(0, pos - m.window + 1), first) : 0;
+    const int w_hi  = pos >= 0 ? min(pos + 1, first + m.raw_blocks * m.bs) : 0;
     const int n_w   = max(0, w_hi - w_lo);
     const int total = n_c + n_w;
 
@@ -280,7 +288,7 @@ __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
             if (p < 0 || p >= m.comp_pages) continue;
             kptr = m.comp_kv + p * m.comp_p + lane * 16;
         } else {
-            const int tok = w_lo + (k - n_c);
+            const int tok = w_lo + (k - n_c) - first;
             const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)(tok / m.bs) * m.rbt_c];
             if (p < 0 || p >= m.raw_pages) continue;
             kptr = m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t + lane * 16;
@@ -520,16 +528,17 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     const RadTensor* comp_bt   = r4d_opt(a, 2);
     const RadTensor* raw_kv    = r4d_opt(a, 3);
     const RadTensor* raw_bt    = r4d_opt(a, 4);
-    const RadTensor* positions = r4d_opt(a, 5);
-    const RadTensor* cu        = r4d_opt(a, 6);
-    const RadTensor* sinks     = r4d_opt(a, 7);
-    const RadTensor* out       = r4d_opt(a, 8);
+    const RadTensor* raw_used  = r4d_opt(a, 5);   /* optional: the window group's seqused */
+    const RadTensor* positions = r4d_opt(a, 6);
+    const RadTensor* cu        = r4d_opt(a, 7);
+    const RadTensor* sinks     = r4d_opt(a, 8);
+    const RadTensor* out       = r4d_opt(a, 9);
     if (!q || !comp_kv || !comp_bt || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
         return R4D_NO(RAD_E_INVAL);
 
     if (!is_bf16(q) || !is_bf16(comp_kv) || !is_i32(comp_bt) || !is_bf16(raw_kv) ||
         !is_i32(raw_bt) || !is_i32(positions) || !is_i32(cu) ||
-        (!is_f32(sinks) && !is_bf16(sinks)) || !is_bf16(out))
+        (!is_f32(sinks) && !is_bf16(sinks)) || !is_bf16(out) || (raw_used && !is_i32(raw_used)))
         return R4D_NO(RAD_E_DTYPE);
 
     const long M     = (long)r4d_geti_or(a, "M", q->shape[0]);
@@ -569,6 +578,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
 
     if (positions->rank != 1 || positions->shape[0] < M) return R4D_NO(RAD_E_SHAPE);
     if (sinks->rank != 1 || sinks->shape[0] < heads) return R4D_NO(RAD_E_SHAPE);
+    if (raw_used && (raw_used->rank != 1 || raw_used->shape[0] < seqs)) return R4D_NO(RAD_E_SHAPE);
 
     const long slots = (a && a->scratch) ? (long)(a->scratch_bytes / (kHcaPart * 4)) : 0;
     int splits = hca_splits(heads);
@@ -580,6 +590,8 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.comp_bt        = (const int32_t*)comp_bt->data;
     m.raw_kv         = (const uint16_t*)raw_kv->data;
     m.raw_bt         = (const int32_t*)raw_bt->data;
+    m.raw_used       = raw_used ? (const int32_t*)raw_used->data : nullptr;
+    m.used_s         = raw_used ? (long)raw_used->stride[0] : 0;
     m.pos            = (const int32_t*)positions->data;
     m.cu             = (const int32_t*)cu->data;
     m.sinks          = sinks->data;

@@ -2637,7 +2637,7 @@ TEST(hca_attn_combines_compressed_and_window_with_sink) {
     T sinks(RAD_F32, {H}); sinks.f({-1.0f, 0.5f});
     T out(RAD_F32, {M, H, D});
 
-    A a; a.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).t(pos).t(cu).t(sinks).t(out)
+    A a; a.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out)
           .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", ratio).i("window", win)
           .i("block_size", bs).d("scale", scale).s("dtype", "f32");
     REQUIRE_EQ(run("hca_attn", a), RAD_OK);
@@ -2683,7 +2683,7 @@ TEST(hca_attn_combines_compressed_and_window_with_sink) {
     /* Stronger sink shrinks output magnitude; all -1 pages produce exact zeros (no NaN). */
     T out_hi(RAD_F32, {M, H, D});
     sinks.f({4.0f, 5.5f});
-    A ahi; ahi.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).t(pos).t(cu).t(sinks).t(out_hi)
+    A ahi; ahi.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out_hi)
               .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", ratio).i("window", win)
               .i("block_size", bs).d("scale", scale).s("dtype", "f32");
     REQUIRE_EQ(run("hca_attn", ahi), RAD_OK);
@@ -2700,6 +2700,105 @@ TEST(hca_attn_combines_compressed_and_window_with_sink) {
     raw_bt.n({-1, -1, -1, -1, -1, -1, -1, -1});
     REQUIRE_EQ(run("hca_attn", ahi), RAD_OK);
     for (int64_t i = 0; i < M * H * D; ++i) CHECK_EQ(out_hi.at(i), 0.0f);
+}
+
+/* A RAD_KV_WINDOW group's table starts at the sequence's first held block and its seqused counts
+ * from there (core/sched/batch.cpp), so with `raw_used` raw token t of sequence s is at column
+ * (t - first) / block_size, first = positions[cu[s]] + rows - raw_used[s]. The same keys through
+ * the rebased table and through an absolute one (no raw_used) give the same output, and a table
+ * only as wide as the held span still reaches the newest keys. */
+TEST(hca_attn_raw_used_indexes_a_rebased_window_table) {
+    const int64_t H = 2, D = 4, ratio = 4, win = 3, bs = 2;
+    const float scale = 0.5f;
+    /* Sequence 0: a 3-row chunk at positions 9..11 whose table starts at 8 (blocks 4, 5);
+     * sequence 1: one decode row at 6, its table starting at 4 (blocks 2, 3). */
+    const std::vector<int32_t> posv = { 9, 10, 11, 6 };
+    const std::vector<int64_t> first = { 8, 4 };
+    const int64_t M = 4, pages = 9;
+    std::vector<float> qv((size_t)(M * H * D)), ckv((size_t)(4 * D)), rkv((size_t)(pages * bs * D));
+    for (size_t i = 0; i < qv.size(); ++i) qv[i] = 0.25f * std::sin((float)i * 0.37f);
+    for (size_t i = 0; i < ckv.size(); ++i) ckv[i] = 0.3f * std::cos((float)i * 0.23f);
+    for (size_t i = 0; i < rkv.size(); ++i) rkv[i] = 0.2f * std::sin((float)i * 0.19f + 0.3f);
+    T q(RAD_F32, {M, H, D}); q.f(qv);
+    T comp_kv(RAD_F32, {4, D}); comp_kv.f(ckv);
+    T comp_bt(RAD_I32, {2, 3}); comp_bt.n({3, 1, 0, 2, -1, -1});
+    T raw_kv(RAD_F32, {pages, 1, bs, D}); raw_kv.f(rkv);
+    /* Absolute tables (6 blocks each): sequence 0 holds blocks 4, 5 at pages 7, 2; sequence 1
+     * blocks 2, 3 at pages 5, 8. The rebased tables hold the same pages from their first block. */
+    T abs_bt(RAD_I32, {2, 6}); abs_bt.n({-1, -1, -1, -1, 7, 2, -1, -1, 5, 8, -1, -1});
+    T reb_bt(RAD_I32, {2, 2}); reb_bt.n({7, 2, 5, 8});
+    T used(RAD_I32, {2});
+    used.n({ (int32_t)(posv[0] + 3 - first[0]), (int32_t)(posv[3] + 1 - first[1]) });
+    T pos(RAD_I32, {M}); pos.n(std::vector<int64_t>(posv.begin(), posv.end()));
+    T cu(RAD_I32, {3}); cu.n({0, 3, 4});
+    T sinks(RAD_F32, {H}); sinks.f({-0.5f, 0.25f});
+    T out_abs(RAD_F32, {M, H, D}), out_reb(RAD_F32, {M, H, D}), out_bad(RAD_F32, {M, H, D});
+    auto args = [&](A& a, const T& bt, bool with_used, T& out) {
+        a.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(bt);
+        if (with_used) a.t(used); else a.tnull();
+        a.t(pos).t(cu).t(sinks).t(out).i("M", M).i("heads", H).i("latent_dim", D)
+         .i("ratio", ratio).i("window", win).i("block_size", bs).d("scale", scale)
+         .s("dtype", "f32");
+    };
+    A aa; args(aa, abs_bt, false, out_abs);
+    REQUIRE_EQ(run("hca_attn", aa), RAD_OK);
+    A ar; args(ar, reb_bt, true, out_reb);
+    REQUIRE_EQ(run("hca_attn", ar), RAD_OK);
+    for (int64_t i = 0; i < M * H * D; ++i) CHECK_EQ(out_reb.at(i), out_abs.at(i));
+
+    /* The expected value, from the absolute table: compressed entries then window keys. */
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t seq = r < 3 ? 0 : 1, p = posv[(size_t)r];
+        for (int64_t h = 0; h < H; ++h) {
+            std::vector<const float*> keys;
+            for (int64_t j = 0; j < std::min<int64_t>((p + 1) / ratio, 3); ++j) {
+                const int64_t pg = comp_bt.iat(seq * 3 + j);
+                if (pg >= 0) keys.push_back(&ckv[(size_t)(pg * D)]);
+            }
+            for (int64_t t = std::max<int64_t>(0, p - win + 1); t <= p; ++t) {
+                const int64_t pg = abs_bt.iat(seq * 6 + t / bs);
+                if (pg >= 0) keys.push_back(&rkv[(size_t)((pg * bs + t % bs) * D)]);
+            }
+            CHECK(!keys.empty());
+            std::vector<float> sc;
+            float mx = sinks.at(h);
+            for (const float* k : keys) {
+                float dot = 0.0f;
+                for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)((r * H + h) * D + d)] * k[d];
+                sc.push_back(dot * scale);
+                mx = std::max(mx, sc.back());
+            }
+            float den = ref_exp(sinks.at(h) - mx);
+            std::vector<float> acc((size_t)D, 0.0f);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const float w = ref_exp(sc[i] - mx);
+                den += w;
+                for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * keys[i][d];
+            }
+            for (int64_t d = 0; d < D; ++d)
+                CHECK_NEAR(out_reb.at((r * H + h) * D + d), acc[(size_t)d] / den, 1e-6f);
+        }
+    }
+
+    /* The rebased table read without raw_used (today's absolute indexing) is a different set of
+     * keys: the fix is what makes a window group's table readable. */
+    A ab; args(ab, reb_bt, false, out_bad);
+    REQUIRE_EQ(run("hca_attn", ab), RAD_OK);
+    bool differs = false;
+    for (int64_t i = 0; i < M * H * D; ++i) differs |= out_bad.at(i) != out_abs.at(i);
+    CHECK(differs);
+
+    /* A raw_used of the wrong dtype or too few sequences is refused. */
+    T used_short(RAD_I32, {1}); used_short.n({3});
+    A as; as.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(reb_bt).t(used_short).t(pos).t(cu).t(sinks)
+              .t(out_reb).i("M", M).i("heads", H).i("latent_dim", D).i("ratio", ratio)
+              .i("window", win).i("block_size", bs).d("scale", scale).s("dtype", "f32");
+    CHECK_EQ(run("hca_attn", as), RAD_E_SHAPE);
+    T used_f(RAD_F32, {2}); used_f.f({3.0f, 3.0f});
+    A ad; ad.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(reb_bt).t(used_f).t(pos).t(cu).t(sinks)
+              .t(out_reb).i("M", M).i("heads", H).i("latent_dim", D).i("ratio", ratio)
+              .i("window", win).i("block_size", bs).d("scale", scale).s("dtype", "f32");
+    CHECK_EQ(run("hca_attn", ad), RAD_E_DTYPE);
 }
 
 TEST(mla_project_asymmetric_w_stride_and_offset) {

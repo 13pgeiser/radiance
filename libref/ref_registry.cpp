@@ -613,8 +613,8 @@ static const RadParamSpec pHcaAttn[] = {
     P_INT("block_size"), P_F64("scale"), P_STR("dtype"),
 };
 static const RadOperandSpec oHcaAttn[] = {
-    OPD("q"), OPD("comp_kv"), OPD("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD("positions"),
-    OPD("cu_seqlens"), WGT("sinks"), OUT("out"),
+    OPD("q"), OPD("comp_kv"), OPD("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD_O("raw_used"),
+    OPD("positions"), OPD("cu_seqlens"), WGT("sinks"), OUT("out"),
 };
 static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 
@@ -1723,7 +1723,11 @@ static const RadOpSchema kSchemas[] = {
   "rotary_offset + rotary_dim) at block position `pos`." },
 { "hca_attn", ARR(pHcaAttn), ARR(oHcaAttn),
   "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a "
-  "per-head softmax denominator sink." },
+  "per-head softmax denominator sink. Without `raw_used`, raw token t of sequence s is at "
+  "raw_bt[s][t / block_size]; with it (the window group's seqused, i32 [S]) the table starts at "
+  "first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s], token t is at "
+  "raw_bt[s][(t - first) / block_size], and the window is clamped to [first, first + "
+  "cols * block_size)." },
 { "mla_project", ARR(pMlaProject), ARR(oGemm),
   "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
 { "dsa_index_store", ARR(pDsaIndexStore), ARR(oDsaIndexStore),

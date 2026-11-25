@@ -691,6 +691,7 @@ int ref_hca_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     o.t_idx({ 1, comp_blocks }, comp_blocks, -1, 0);
     o.t(DT, { raw_blocks, 1, bs, D });
     o.t_idx({ 1, raw_blocks }, raw_blocks, -1, 0);
+    o.skip();                                   /* raw_used: absent, an absolute table */
     o.t_idx({ M }, ctx, -1, 0);
     o.t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     o.t((uint32_t)RAD_F32, { heads });
