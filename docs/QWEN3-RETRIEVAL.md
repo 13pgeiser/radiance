@@ -114,3 +114,36 @@ for task in Embedding Reranker; do
       --url http://127.0.0.1:8000 --model "qwen3-$name" || break
 done
 ```
+
+## Experimental FFN-only IQ8R for 8B
+
+This variant quantizes `gate_up` and `ffn_down` by round-to-nearest after a
+128-column Hadamard rotation. It stores INT8 codes with one BF16 scale per
+128 columns. Attention, the token table, norms and reranking score rows keep
+their existing precision. The converter writes a separate descriptor for the
+`qwen3_embed_ffn_iq8r` plugin.
+
+```bash
+cmake --build build-gpu --parallel 4 --target qwen3_embed_ffn_iq8r rad-convert engine_e2e_test
+export RADIANCE_HOME="$PWD/build-gpu/radiance_home"
+CHECKPOINT_ROOT=/srv/models/Qwen
+for task in Embedding Reranker; do
+  build-gpu/bin/rad-convert "$CHECKPOINT_ROOT/Qwen3-$task-8B" \
+    --recipe data/recipes/qwen3-retrieval-ffn-iq8r-rtn.recipe \
+    --set quantization_config.quant_method=w8a8 \
+    --set quantization_config.fmt=ffn_fwht128 \
+    --max-ctx 8192 -o "qwen3-${task,,}-8b-ffn-iq8r.rad" || break
+done
+```
+
+For RDNA4, serve the converted files with `server.kernels: libr4d`. Use the same
+GPU, request mix, batch limits and warm-up as the BF16 `.rad` run. Set `SIZE=8B`
+in the validation loop above and use the same reference JSON for both server
+runs. Check score and ranking agreement before comparing input tokens/s.
+
+The synthetic parity test also exercises the FFN-only path when enabled.
+
+```sh
+ROCR_VISIBLE_DEVICES=0 RAD_QWEN3_GPU_KERNELS=libr4d RAD_QWEN3_GPU_FFN_IQ8R=1 \
+  build-gpu/tests/engine_e2e_test qwen3_retrieval_gpu_matches_host
+```
