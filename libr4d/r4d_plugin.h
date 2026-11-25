@@ -845,6 +845,7 @@ int r4d_rad_conv1d_dw       (const RadArgs*, RadStream);
 int r4d_rad_rel_sinusoid    (const RadArgs*, RadStream);
 int r4d_rad_conv2d_unfold   (const RadArgs*, RadStream);
 int r4d_rad_attn_local_rel  (const RadArgs*, RadStream);
+int r4d_rad_softmax2(const RadArgs*, RadStream);
 int r4d_rad_sigmoid         (const RadArgs*, RadStream);
 int r4d_rad_fill            (const RadArgs*, RadStream);
 int r4d_rad_logit_softcap   (const RadArgs*, RadStream);

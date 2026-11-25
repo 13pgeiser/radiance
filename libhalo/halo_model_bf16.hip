@@ -29,6 +29,7 @@
 #include "halo_emit.h"
 #include "halo_common.h"
 #include "rad_yarn.h"
+#include "../libr4d/r4d_softmax2.h"
 #include "halo_fp8_wmma.h"
 #include "halo_chain.h"
 
@@ -1641,6 +1642,10 @@ extern "C" int halo_rad_scatter_rows_bf16(const RadArgs* a, RadStream stream) {
     return scatter_rows_u8_emit(halo_addr(v), halo_addr(idx), halo_addr(x),
                                 (int)M, (int)(2 * n), (int)dst, (int)(2 * v_ld), (int)(2 * x_ld),
                                 stream) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int halo_rad_softmax2(const RadArgs* a, RadStream stream) {
+    return launch_softmax2_f32(a, stream);
 }
 
 /* ------------------------------------------------------------------ cast (bf16 -> bf16) */

@@ -2950,6 +2950,7 @@ static const RadOpSchema kSchemas[] = {
            "for j < freqs (times pi with `pi` 1), sines then cosines each i-major then j; y is "
            "[M, n (2 freqs + 1)]."),
     SCHEMA("sigmoid", pMnDtype, oUnary, "y = 1 / (1 + exp(-x))."),
+    SCHEMA("softmax", pMnDtype, oUnary, "Row-wise softmax with the maximum subtracted."),
     SCHEMA("relu", pMnDtype, oUnary, "y = max(x, 0)."),
     SCHEMA("silu", pMnDtype, oUnary, "y = x * sigmoid(x)."),
     SCHEMA("gelu", pMnDtype, oUnary,
@@ -5309,6 +5310,7 @@ static const RadTunable tRmsQ8[] = {
  * cSampleChain). n_cand is bounded because the top-k's bitonic sort runs in LDS over a
  * power-of-two padding. */
 static const RadConstraint cBf16Row[]   = { C_IN("dtype", "bf16") };
+static const RadConstraint cSoftmax2[] = { C_IN("dtype", "f32"), C_EQ("n", 2) };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 /* bf16 rows over the byte copy, which moves four bytes a thread: an even width. */
 static const RadConstraint cBf16Row2[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
@@ -5890,6 +5892,13 @@ static const RadKernelInfo kKernels[] = {
   ROW(cF32Row), NOTUNE,
   nullptr, nullptr, halo_rad_fill, nullptr, nullptr, nullptr,
   halo_shape_fill },
+
+{ "softmax2_f32", "softmax", "elem",
+  "Max-subtracted softmax over two scores", "One thread per pitched row", "f32 in and out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cSoftmax2), NOTUNE,
+  nullptr, nullptr, halo_rad_softmax2, nullptr, nullptr, nullptr,
+  halo_shape_unary },
 
 { "sigmoid_bf16", "sigmoid", "elem",
   "logistic sigmoid, grid-strided over the whole extent",
