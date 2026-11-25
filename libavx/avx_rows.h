@@ -49,8 +49,8 @@ int row_gather(const RowGather& g, RowDecode decode);
 extern "C" int avx_layout_ngram(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);
 
-/* Refuses, with the reason on stderr, when this process may not create an io_uring ring and so
- * cannot read the table's rows (avx_ngram.cpp). */
+/* Warns, with the reason and the Docker option named, when this process may not create an io_uring
+ * ring: the table's rows are then read by synchronous pread instead (avx_ngram.cpp). */
 extern "C" int avx_init_ngram(const RadParam*, int, int, int, void**);
 
 #endif /* RAD_AVX_ROWS_H */

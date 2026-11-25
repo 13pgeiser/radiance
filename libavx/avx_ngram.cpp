@@ -1346,8 +1346,10 @@ extern "C" int avx_layout_ngram(const RadParam* p, int n_p, int operand, const R
 /* ============================== the instance: can this process read the table ==============================
  *
  * A bf16 gather reads misses through io_uring, so a process that cannot create a ring would fail
- * its first request after the whole model loaded. The instance checks at declare and refuses with
- * the reason. Gathers into other dtypes read the table as memory and need no ring. rad-convert
+ * its first request after the whole model loaded. The instance checks at declare and, where the ring
+ * is refused, says so once on stderr and lets the row through: the reads then fall back to
+ * synchronous pread, the model starts and serves, and only the n-gram reads are slower
+ * (docs/DOCKER.md). Gathers into other dtypes read the table as memory and need no ring. rad-convert
  * declares without instances, so a sandbox without io_uring can still convert models. */
 extern "C" int avx_init_ngram(const RadParam* p, int n_p, int rank, int world_size, void** out) {
     (void)rank;

@@ -58,11 +58,13 @@ static int ring_probe() {
 static const char* const kRingMemory = "io_uring ring memory refused (ENOMEM); the locked-memory "
                                        "limit is shared with this user's other processes";
 
-/* embed_lookup_q's init must refuse a process that cannot create an io_uring ring, and say why
- * (Docker's default seccomp profile returns EPERM for io_uring_setup). A child installs that
- * refusal as a seccomp filter; init must then refuse a bf16 gather (read through the ring), name
- * the Docker option on stderr, and accept an f32 gather (read as memory). This process must then be
- * accepted where a ring can be created and refused where it cannot, as in a build sandbox. */
+/* embed_lookup_q's init must tell a process that cannot create an io_uring ring why, and what it
+ * gets instead (Docker's default seccomp profile returns EPERM for io_uring_setup, and
+ * kernel.io_uring_disabled does the same outside a container). A child installs that refusal as a
+ * seccomp filter; init must then ACCEPT both gathers, name the Docker option on stderr for the bf16
+ * one, and read the table by synchronous pread instead (avx_ngram.cpp, docs/DOCKER.md): a model
+ * starts and serves with the ring gone, only the n-gram reads are slower. Before that fallback
+ * landed, init refused the bf16 gather outright, which is what this case used to assert. */
 bool ngram_init_case(const Lib& lib) {
     const char* what = "embed_lookup_q's init";
     const RadKernelInfo* r = lib.row("embed_lookup_q");
@@ -103,7 +105,7 @@ bool ngram_init_case(const Lib& lib) {
         const int a = r->init(bf16, 2, 0, 1, &inst);
         const int b = r->init(f32, 2, 0, 1, &inst);
         std::fflush(nullptr);
-        ::_exit(a == RAD_E_UNSUPPORTED && b == RAD_OK ? 0 : 1);
+        ::_exit(a == RAD_OK && b == RAD_OK ? 0 : 1);
     }
     ::close(out[1]);
     std::string said;
@@ -134,14 +136,17 @@ bool ngram_init_case(const Lib& lib) {
     void* inst = nullptr;
     const int st = r->init(bf16, 2, 0, 1, &inst);
     const int after = ring_probe();
-    if (st == RAD_E_UNSUPPORTED && (before == ENOMEM || after == ENOMEM)) {
+    if (st != RAD_OK && (before == ENOMEM || after == ENOMEM)) {
         std::printf("  %s, in this process: SKIPPED -- %s\n", what, kRingMemory);
         return ok;
     }
+    /* The ring is a fast path, not a requirement: the init is accepted either way, and the stderr
+     * warning the child checked is what separates the two. */
     const bool here = before == 0;
-    const bool right = here ? st == RAD_OK : st == RAD_E_UNSUPPORTED;
+    const bool right = st == RAD_OK;
     std::printf("  %s, in this process (io_uring %s): %s\n", what, here ? "available" : "refused",
-                right ? (here ? "accepted" : "refused") : "FAIL");
+                right ? (here ? "accepted, reads through the ring" : "accepted, pread fallback")
+                      : "FAIL");
     return ok && right;
 }
 
