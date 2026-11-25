@@ -3843,7 +3843,7 @@ bytes do not depend on the batch.
 |---|---|---|
 | `vha_postmix` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `u`w, `v`w → `out` |
 | `hca_compress` | `M`(range) `n` `ratio` `rotary_dim` `rotary_offset`/opt `block_size`/opt `eps`:f64 `theta`:f64 `scale`:f64/opt `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `kg`, `ape`w, `w`w, `page`?, `pos` → `out` |
-| `hca_attn` | `M`(range) `heads` `latent_dim` `ratio` `window` `block_size` `scale`:f64 `dtype` | `q`, `comp_kv`, `comp_bt`, `raw_kv`, `raw_bt`, `raw_used`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
+| `hca_attn` | `M`(range) `heads` `latent_dim` `ratio` `window` `block_size` `scale`:f64 `dtype` `anchor`/opt | `q`, `comp_kv`?, `comp_bt`?, `raw_kv`, `raw_bt`, `raw_used`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
 
 `vha_postmix` mixes the heads of an attention output through a low-rank-plus-identity matrix:
 `out[m, i, d] = sum_j bf16(I[i, j] + v[i] . u[j]) * x[m, j, d]`, with `x`, `out` `[M, heads,
@@ -3873,7 +3873,16 @@ missing or out-of-range page contributes nothing. The softmax and sum are f32 an
 `q` and `out` are `[M, heads, latent_dim]` or flattened. `raw_used`, i32 `[seqs]` and optional, is
 the raw group's own `seqused`, which lets `raw_bt` be a rebased `RAD_KV_WINDOW` block table (its
 columns counted from the window's start, not from position 0). Absent, `raw_bt` is indexed by
-absolute position. libref reads the absolute form only until the operand lands in its schema.
+absolute position.
+
+`ratio` 0 is the window alone: no compressed entries, and `comp_kv` and `comp_bt` may be absent
+(at a positive `ratio` they are required). `anchor` 1 (optional; absent is 0) is a block
+drafter's attention, ERNIE-5.5's bundled DSpark: every row of sequence `s` sees the same keys,
+bounded below by its first row's position `a` (the anchor) and above by its last row's `e`, the
+compressed blocks `j < (a + 1) / ratio` and the raw tokens `a - window < t <= e`. So a block of
+rows written past the context sees the window behind its anchor and the whole block, with no
+causal mask inside it; `raw_used` rebases the table as above. The rows of a sequence are the
+block in position order. libref, libavx and libr4d serve both forms.
 
 `dsa_index_store`, `dsa_token_score`, `dsa_token_select` and `mla_attn_sparse` are the D layers'
 token-level counterparts of GLM-5.3's block ones, for an indexer whose unit is a token and whose

@@ -2389,10 +2389,11 @@ static const RadOperandSpec oHcaCompress[] = {
 
 static const RadParamSpec pHcaAttn[] = {
     P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("ratio"), P_INT("window"),
-    P_INT("block_size"), P_F64("scale"), P_STR("dtype"),
+    P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_INTO("anchor"),
 };
+/* comp_kv and comp_bt are absent at ratio 0 (a window with no compressed entries). */
 static const RadOperandSpec oHcaAttn[] = {
-    { "q", RAD_OPD_IN, 0 }, { "comp_kv", RAD_OPD_IN, 0 }, { "comp_bt", RAD_OPD_IN, 0 },
+    { "q", RAD_OPD_IN, 0 }, { "comp_kv", RAD_OPD_IN, 1 }, { "comp_bt", RAD_OPD_IN, 1 },
     { "raw_kv", RAD_OPD_IN, 0 }, { "raw_bt", RAD_OPD_IN, 0 }, { "raw_used", RAD_OPD_IN, 1 },
     { "positions", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
     { "sinks", RAD_OPD_WEIGHT, 0 }, { "out", RAD_OPD_OUT, 0 },
@@ -3683,7 +3684,11 @@ static const RadOpSchema kSchemas[] = {
            "raw_bt[s][t / block_size]; with it (the window group's seqused, i32 [S]) the table starts at "
            "first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s], token t is at "
            "raw_bt[s][(t - first) / block_size], and the window is clamped to [first, first + "
-           "cols * block_size)."),
+           "cols * block_size). `ratio` 0 has no compressed entries (comp_kv and comp_bt may then be "
+           "absent). With `anchor` 1 every row of a sequence sees its first row's window and the keys "
+           "up to its last row: compressed blocks j < (a + 1) / ratio and raw tokens a - window < t "
+           "<= e, a and e the positions of its first and last rows (a block drafter's non-causal "
+           "block)."),
     SCHEMA("mla_project", pMlaProject, oGemmNt,
            "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix."),
     SCHEMA("dsa_index_store", pDsaIndexStore, oDsaIndexStore,
@@ -5628,7 +5633,7 @@ static const RadConstraint cHcaCompress[] = {
 };
 static const RadConstraint cHcaAttn[] = {
     C_GE("M", 1),       C_LE("M", 65535),     C_EQ("latent_dim", 512), C_GE("heads", 1),
-    C_LE("heads", 64),  C_GE("ratio", 1),     C_GE("window", 1),     C_GE("block_size", 1),
+    C_LE("heads", 64),  C_GE("ratio", 0),     C_GE("window", 1),     C_GE("block_size", 1),
     C_LE("block_size", 256), C_IN("dtype", "bf16")
 };
 static const RadConstraint cMlaProject[] = { C_GE("M", 1),
@@ -7628,7 +7633,7 @@ static const RadKernelInfo kKernels[] = {
   r4d_shape_hca_compress },
 { "hca_attn_bf16", "hca_attn", "attn",
   "HCA causal latent MQA over compressed block pages union raw window, wave a (row, head), split",
-  "latent_dim=512, heads<=64, block_size<=256, bf16",
+  "latent_dim=512, heads<=64, block_size<=256, bf16; ratio 0 (window only) and the anchor block form",
   "bf16 Q/cache/out, f32 or bf16 sinks, f32 online softmax and split merge",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cHcaAttn), NOTUNE,
   nullptr, nullptr, r4d_rad_hca_attn, r4d_rad_hca_attn_scratch, nullptr, nullptr,

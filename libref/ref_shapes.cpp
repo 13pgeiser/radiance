@@ -680,15 +680,20 @@ int ref_hca_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     const int64_t M = gi(p, n_p, "M", 0), heads = gi(p, n_p, "heads", 0);
     const int64_t D = gi(p, n_p, "latent_dim", 0), ratio = gi(p, n_p, "ratio", 0);
     const int64_t win = gi(p, n_p, "window", 0), bs = gi(p, n_p, "block_size", 0);
-    if (M <= 0 || heads <= 0 || D <= 0 || ratio <= 0 || win <= 0 || bs <= 0)
+    if (M <= 0 || heads <= 0 || D <= 0 || ratio < 0 || win <= 0 || bs <= 0)
         return RAD_E_UNSUPPORTED;
     const int64_t ctx = std::max<int64_t>(M, ratio + bs);
-    const int64_t comp_blocks = std::max<int64_t>(1, ctx / ratio);
+    const int64_t comp_blocks = ratio > 0 ? std::max<int64_t>(1, ctx / ratio) : 0;
     const int64_t raw_blocks  = (ctx + bs - 1) / bs;
     Opd o;
     o.t(DT, { M, heads, D });
-    o.t(DT, { comp_blocks, D });
-    o.t_idx({ 1, comp_blocks }, comp_blocks, -1, 0);
+    if (ratio > 0) {
+        o.t(DT, { comp_blocks, D });
+        o.t_idx({ 1, comp_blocks }, comp_blocks, -1, 0);
+    } else {
+        o.skip();                               /* ratio 0: no compressed entries */
+        o.skip();
+    }
     o.t(DT, { raw_blocks, 1, bs, D });
     o.t_idx({ 1, raw_blocks }, raw_blocks, -1, 0);
     o.skip();                                   /* raw_used: absent, an absolute table */

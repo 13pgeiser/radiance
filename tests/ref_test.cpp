@@ -2935,6 +2935,116 @@ TEST(hca_attn_raw_used_indexes_a_rebased_window_table) {
     CHECK_EQ(run("hca_attn", ad), RAD_E_DTYPE);
 }
 
+/* A block drafter's form (ERNIE-5.5's DSpark, `anchor` 1): every row of a sequence sees the same
+ * keys, the window behind its first row (the anchor) and every row of the block, its own later
+ * rows included. At `ratio` 0 there are no compressed entries and comp_kv / comp_bt are absent.
+ * Each row's result equals an ordinary causal row at the block's last position whose window is
+ * widened to reach back to the anchor's: the same keys in the same order. */
+TEST(hca_attn_anchor_block_shares_the_anchor_window_and_sees_the_whole_block) {
+    const int64_t H = 2, D = 4, win = 4, bs = 2;
+    const float scale = 0.5f;
+    /* Sequence 0: a 3-row block at 6..8 (anchor 6, keys 3..8); sequence 1: 2 rows at 1..2. */
+    const std::vector<int32_t> posv = { 6, 7, 8, 1, 2 };
+    const int64_t M = 5, pages = 8, blocks = 5;
+    std::vector<float> qv((size_t)(M * H * D)), rkv((size_t)(pages * bs * D));
+    for (size_t i = 0; i < qv.size(); ++i) qv[i] = 0.25f * std::sin((float)i * 0.43f);
+    for (size_t i = 0; i < rkv.size(); ++i) rkv[i] = 0.2f * std::sin((float)i * 0.21f + 0.7f);
+    T q(RAD_F32, {M, H, D}); q.f(qv);
+    T raw_kv(RAD_F32, {pages, 1, bs, D}); raw_kv.f(rkv);
+    T raw_bt(RAD_I32, {2, blocks}); raw_bt.n({3, 6, 0, 5, 7, 1, 4, -1, -1, -1});
+    T pos(RAD_I32, {M}); pos.n(std::vector<int64_t>(posv.begin(), posv.end()));
+    T cu(RAD_I32, {3}); cu.n({0, 3, 5});
+    T sinks(RAD_F32, {H}); sinks.f({-0.75f, 0.4f});
+    T out(RAD_F32, {M, H, D});
+    A a; a.t(q).tnull().tnull().t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out)
+          .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", 0).i("window", win)
+          .i("block_size", bs).d("scale", scale).s("dtype", "f32").i("anchor", 1);
+    REQUIRE_EQ(run("hca_attn", a), RAD_OK);
+
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t seq = r < 3 ? 0 : 1;
+        const int64_t anc = seq == 0 ? 6 : 1, end = seq == 0 ? 8 : 2;
+        for (int64_t h = 0; h < H; ++h) {
+            std::vector<const float*> keys;
+            for (int64_t t = std::max<int64_t>(0, anc - win + 1); t <= end; ++t) {
+                const int64_t pg = raw_bt.iat(seq * blocks + t / bs);
+                if (pg >= 0) keys.push_back(&rkv[(size_t)((pg * bs + t % bs) * D)]);
+            }
+            REQUIRE(!keys.empty());
+            std::vector<float> sc;
+            float mx = sinks.at(h);
+            for (const float* k : keys) {
+                float dot = 0.0f;
+                for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)((r * H + h) * D + d)] * k[d];
+                sc.push_back(dot * scale);
+                mx = std::max(mx, sc.back());
+            }
+            float den = ref_exp(sinks.at(h) - mx);
+            std::vector<float> acc((size_t)D, 0.0f);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const float w = ref_exp(sc[i] - mx);
+                den += w;
+                for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * keys[i][d];
+            }
+            for (int64_t d = 0; d < D; ++d)
+                CHECK_NEAR(out.at((r * H + h) * D + d), acc[(size_t)d] / den, 1e-6f);
+        }
+    }
+
+    /* The causal form at the same keys: the block's first row sees only itself and its window,
+     * so it differs from the anchor form, while the block's last row with the window widened to
+     * the anchor's reach is the same computation, bit for bit. */
+    T out_c(RAD_F32, {M, H, D});
+    A c; c.t(q).tnull().tnull().t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out_c)
+          .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", 0).i("window", win)
+          .i("block_size", bs).d("scale", scale).s("dtype", "f32");
+    REQUIRE_EQ(run("hca_attn", c), RAD_OK);
+    bool first_differs = false;
+    for (int64_t i = 0; i < H * D; ++i) first_differs |= out_c.at(i) != out.at(i);
+    CHECK(first_differs);
+    T out_w(RAD_F32, {M, H, D});
+    A w; w.t(q).tnull().tnull().t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out_w)
+          .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", 0).i("window", win + 2)
+          .i("block_size", bs).d("scale", scale).s("dtype", "f32");
+    REQUIRE_EQ(run("hca_attn", w), RAD_OK);
+    for (int64_t i = 0; i < H * D; ++i) CHECK_EQ(out_w.at(2 * H * D + i), out.at(2 * H * D + i));
+
+    /* With compressed entries, the anchor bounds them too: (anchor + 1) / ratio blocks. Anchor 6
+     * at ratio 4 sees one block, while the causal row at 8 would see two. */
+    std::vector<float> ckv((size_t)(3 * D));
+    for (size_t i = 0; i < ckv.size(); ++i) ckv[i] = 0.3f * std::cos((float)i * 0.31f);
+    T comp_kv(RAD_F32, {3, D}); comp_kv.f(ckv);
+    T comp_bt(RAD_I32, {2, 3}); comp_bt.n({2, 0, -1, 1, -1, -1});
+    T out_r(RAD_F32, {M, H, D}), out_r2(RAD_F32, {M, H, D});
+    A ar; ar.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out_r)
+            .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", 4).i("window", win)
+            .i("block_size", bs).d("scale", scale).s("dtype", "f32").i("anchor", 1);
+    REQUIRE_EQ(run("hca_attn", ar), RAD_OK);
+    /* Block 1 (page 0) is past the anchor's reach: removing it changes nothing. */
+    comp_bt.n({2, -1, -1, 1, -1, -1});
+    A ar2; ar2.t(q).t(comp_kv).t(comp_bt).t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks)
+              .t(out_r2).i("M", M).i("heads", H).i("latent_dim", D).i("ratio", 4)
+              .i("window", win).i("block_size", bs).d("scale", scale).s("dtype", "f32")
+              .i("anchor", 1);
+    REQUIRE_EQ(run("hca_attn", ar2), RAD_OK);
+    bool any_comp = false;
+    for (int64_t i = 0; i < M * H * D; ++i) {
+        CHECK_EQ(out_r2.at(i), out_r.at(i));
+        any_comp |= out_r.at(i) != out.at(i);
+    }
+    CHECK(any_comp);   /* the one visible block (page 2) does enter */
+
+    /* ratio > 0 with comp operands absent, and an anchor other than 0 or 1, are refused. */
+    A bad; bad.t(q).tnull().tnull().t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out)
+              .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", 4).i("window", win)
+              .i("block_size", bs).d("scale", scale).s("dtype", "f32").i("anchor", 1);
+    CHECK_EQ(run("hca_attn", bad), RAD_E_INVAL);
+    A bad2; bad2.t(q).tnull().tnull().t(raw_kv).t(raw_bt).tnull().t(pos).t(cu).t(sinks).t(out)
+               .i("M", M).i("heads", H).i("latent_dim", D).i("ratio", 0).i("window", win)
+               .i("block_size", bs).d("scale", scale).s("dtype", "f32").i("anchor", 2);
+    CHECK_EQ(run("hca_attn", bad2), RAD_E_INVAL);
+}
+
 TEST(mla_project_asymmetric_w_stride_and_offset) {
     const int64_t M = 2, H = 3, L = 6, dk = 3, dv = 4, ws = dk + dv;
     T w(RAD_BF16, {H * ws, L});

@@ -2,6 +2,7 @@
  *   - r4d_rad_vha_postmix: low-rank per-head post-attention mix (I + bf16(V @ U^T))
  *   - r4d_rad_hca_compress: per-block channel softmax pooling + RMSNorm + GPT-J YaRN RoPE
  *   - r4d_rad_hca_attn (+ scratch): causal latent MQA over compressed blocks union raw window + sink
+ *     (ratio 0: the window alone; anchor 1: a block drafter's shared anchor window)
  */
 #include "r4d_common.h"
 #include "r4d_args.h"
@@ -222,7 +223,9 @@ struct HcaAttnMeta {
     const void*     sinks;
     void*           out_or_scratch;
     uint16_t*       out;
-    int rows, heads, ratio, window, bs, seqs, splits;
+    /* ratio 0: no compressed entries. anchor 1: a sequence's rows share its first row's window
+     * and see up to its last row (a block drafter's non-causal block). */
+    int rows, heads, ratio, window, bs, seqs, splits, anchor;
     int comp_blocks, raw_blocks;
     long comp_pages, raw_pages;
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
@@ -265,9 +268,13 @@ __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
         ? m.pos[(long)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(long)s * m.used_s]
         : 0;
 
-    const int n_c   = pos >= 0 ? min((pos + 1) / m.ratio, m.comp_blocks) : 0;
-    const int w_lo  = pos >= 0 ? max(max(0, pos - m.window + 1), first) : 0;
-    const int w_hi  = pos >= 0 ? min(pos + 1, first + m.raw_blocks * m.bs) : 0;
+    /* The lower bound's position (the anchor in block form) and the upper bound's. */
+    const int lo_pos = (valid_seq && m.anchor) ? m.pos[(long)m.cu[s] * m.pos_s] : pos;
+    const int hi_pos = (valid_seq && m.anchor)
+        ? m.pos[(long)(min(m.cu[s + 1], m.rows) - 1) * m.pos_s] : pos;
+    const int n_c   = lo_pos >= 0 && m.ratio > 0 ? min((lo_pos + 1) / m.ratio, m.comp_blocks) : 0;
+    const int w_lo  = lo_pos >= 0 ? max(max(0, lo_pos - m.window + 1), first) : 0;
+    const int w_hi  = lo_pos >= 0 ? min(hi_pos + 1, first + m.raw_blocks * m.bs) : 0;
     const int n_w   = max(0, w_hi - w_lo);
     const int total = n_c + n_w;
 
@@ -537,10 +544,14 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     const RadTensor* cu        = r4d_opt(a, 7);
     const RadTensor* sinks     = r4d_opt(a, 8);
     const RadTensor* out       = r4d_opt(a, 9);
-    if (!q || !comp_kv || !comp_bt || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
+    const long ratio  = (long)r4d_geti_or(a, "ratio", 0);
+    const long anchor = (long)r4d_geti_or(a, "anchor", 0);
+    const bool comp   = ratio > 0;
+    if (!q || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
         return R4D_NO(RAD_E_INVAL);
+    if (comp && (!comp_kv || !comp_bt)) return R4D_NO(RAD_E_INVAL);
 
-    if (!is_bf16(q) || !is_bf16(comp_kv) || !is_i32(comp_bt) || !is_bf16(raw_kv) ||
+    if (!is_bf16(q) || (comp && (!is_bf16(comp_kv) || !is_i32(comp_bt))) || !is_bf16(raw_kv) ||
         !is_i32(raw_bt) || !is_i32(positions) || !is_i32(cu) ||
         (!is_f32(sinks) && !is_bf16(sinks)) || !is_bf16(out) || (raw_used && !is_i32(raw_used)))
         return R4D_NO(RAD_E_DTYPE);
@@ -550,13 +561,13 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     const long M     = std::min(M_t, M_p);
     const long heads = (long)r4d_geti_or(a, "heads", 0);
     const long D     = (long)r4d_geti_or(a, "latent_dim", 0);
-    const long ratio = (long)r4d_geti_or(a, "ratio", 0);
     const long win   = (long)r4d_geti_or(a, "window", 0);
     const long bs    = (long)r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0.0);
     if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kHcaD ||
-        ratio < 1 || win < 1 || bs < 1 || bs > 256)
+        ratio < 0 || win < 1 || bs < 1 || bs > 256)
         return R4D_NO(RAD_E_SHAPE);
+    if (anchor != 0 && anchor != 1) return R4D_NO(RAD_E_INVAL);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
 
     long q_r = 0, q_h = 0, o_r = 0, o_h = 0;
@@ -564,7 +575,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     if (!parse_head_mat_bf16(out, M, heads, D, &o_r, &o_h)) return R4D_NO(RAD_E_SHAPE);
 
     long comp_p = 0;
-    if (!parse_inner_contig_bf16(comp_kv, 1, D, &comp_p)) return R4D_NO(RAD_E_SHAPE);
+    if (comp && !parse_inner_contig_bf16(comp_kv, 1, D, &comp_p)) return R4D_NO(RAD_E_SHAPE);
 
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
         raw_kv->shape[2] != bs || raw_kv->shape[3] < D ||
@@ -575,8 +586,9 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     if (cu->rank != 1 || !r4d_contig(cu) || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
     const long seqs = (long)cu->shape[0] - 1;
 
-    if (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
-        comp_bt->stride[1] < 1 || comp_bt->stride[0] < comp_bt->shape[1] * comp_bt->stride[1])
+    if (comp && (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
+                 comp_bt->stride[1] < 1 ||
+                 comp_bt->stride[0] < comp_bt->shape[1] * comp_bt->stride[1]))
         return R4D_NO(RAD_E_SHAPE);
     if (raw_bt->rank != 2 || raw_bt->shape[0] < seqs || raw_bt->shape[1] < 1 ||
         raw_bt->stride[1] < 1 || raw_bt->stride[0] < raw_bt->shape[1] * raw_bt->stride[1])
@@ -592,8 +604,8 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
 
     HcaAttnMeta m{};
     m.q              = (const uint16_t*)q->data;
-    m.comp_kv        = (const uint16_t*)comp_kv->data;
-    m.comp_bt        = (const int32_t*)comp_bt->data;
+    m.comp_kv        = comp ? (const uint16_t*)comp_kv->data : nullptr;
+    m.comp_bt        = comp ? (const int32_t*)comp_bt->data : nullptr;
     m.raw_kv         = (const uint16_t*)raw_kv->data;
     m.raw_bt         = (const int32_t*)raw_bt->data;
     m.raw_used       = raw_used ? (const int32_t*)raw_used->data : nullptr;
@@ -610,9 +622,10 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.bs             = (int)bs;
     m.seqs           = (int)seqs;
     m.splits         = splits;
-    m.comp_blocks    = (int)comp_bt->shape[1];
+    m.anchor         = (int)anchor;
+    m.comp_blocks    = comp ? (int)comp_bt->shape[1] : 0;
     m.raw_blocks     = (int)raw_bt->shape[1];
-    m.comp_pages     = (long)comp_kv->shape[0];
+    m.comp_pages     = comp ? (long)comp_kv->shape[0] : 0;
     m.raw_pages      = (long)raw_kv->shape[0];
     m.q_r            = q_r;
     m.q_h            = q_h;
@@ -621,8 +634,8 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.comp_p         = comp_p;
     m.raw_p          = (long)raw_kv->stride[0];
     m.raw_t          = (long)raw_kv->stride[2];
-    m.cbt_r          = (long)comp_bt->stride[0];
-    m.cbt_c          = (long)comp_bt->stride[1];
+    m.cbt_r          = comp ? (long)comp_bt->stride[0] : 0;
+    m.cbt_c          = comp ? (long)comp_bt->stride[1] : 0;
     m.rbt_r          = (long)raw_bt->stride[0];
     m.rbt_c          = (long)raw_bt->stride[1];
     m.pos_s          = (long)positions->stride[0];

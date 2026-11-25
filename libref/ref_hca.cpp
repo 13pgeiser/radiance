@@ -1,7 +1,9 @@
 /* ref_hca.cpp -- ERNIE-5.5 Hierarchical Context Attention (HCA) & Value-Head Attention (VHA):
  *   - vha_postmix: low-rank per-head post-attention mix (I + bf16(V @ U^T))
  *   - hca_compress: per-block channel softmax pooling + RMSNorm + GPT-J YaRN RoPE
- *   - hca_attn: causal latent MQA over compressed blocks union raw sliding window + denominator sink
+ *   - hca_attn: causal latent MQA over compressed blocks union raw sliding window + denominator sink;
+ *     `anchor` 1 is a block drafter's form (every row of a sequence sees its first row's window and
+ *     the whole block), `ratio` 0 a window with no compressed entries
  */
 #include "ref_common.h"
 #include "rad_yarn.h"
@@ -248,7 +250,13 @@ int ref_hca_compress(const RadArgs* a, RadStream) {
  * RAD_KV_WINDOW group's table is rebased at its first held block, and seqused counts the tokens
  * from there to the step's end (core/sched/batch.cpp), so sequence s's table starts at
  *     first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s]
- * and raw token t sits at column (t - first) / block_size. Without it the table starts at 0. */
+ * and raw token t sits at column (t - first) / block_size. Without it the table starts at 0.
+ *
+ * `anchor` (optional, 0 or 1): with 1 every row of sequence s sees the same keys, bounded by its
+ * first row's position a (the anchor) below and its last row's position e above: the compressed
+ * blocks j < (a + 1) / ratio and the raw tokens t with a - window < t <= e. A DSpark block reads
+ * the window behind its anchor and the whole block, non-causal. `ratio` 0 has no compressed
+ * entries, and then `comp_kv` and `comp_bt` (1, 2) may be absent. */
 int ref_hca_attn(const RadArgs* a, RadStream) {
     if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;   /* raw_used (5) may be absent */
     const RadTensor* q         = t_in(a, 0);
@@ -261,13 +269,16 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     const RadTensor* cu        = t_in(a, 7);
     const RadTensor* sinks     = t_in(a, 8);
     const RadTensor* out       = t_in(a, 9);
-    if (!q || !comp_kv || !comp_bt || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
-        return RAD_E_INVAL;
+    const int64_t ratio = p_int(a, "ratio", 0);
+    const int64_t anchor = p_int(a, "anchor", 0);
+    if (!q || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out) return RAD_E_INVAL;
+    if (ratio > 0 && (!comp_kv || !comp_bt)) return RAD_E_INVAL;
+    const bool comp = ratio > 0;
 
-    if (!is_fdt(q->dtype) || comp_kv->dtype != q->dtype || raw_kv->dtype != q->dtype ||
+    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) || raw_kv->dtype != q->dtype ||
         out->dtype != q->dtype || !is_fdt(sinks->dtype))
         return RAD_E_DTYPE;
-    if (!is_idt(comp_bt->dtype) || !is_idt(raw_bt->dtype) ||
+    if ((comp && !is_idt(comp_bt->dtype)) || !is_idt(raw_bt->dtype) ||
         !is_idt(positions->dtype) || !is_idt(cu->dtype) ||
         (raw_used && !is_idt(raw_used->dtype)))
         return RAD_E_DTYPE;
@@ -277,12 +288,12 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     const int64_t M     = std::min(M_t, M_b);
     const int64_t heads = p_int(a, "heads", 0);
     const int64_t D     = p_int(a, "latent_dim", 0);
-    const int64_t ratio = p_int(a, "ratio", 0);
     const int64_t win   = p_int(a, "window", 0);
     const int64_t bs    = p_int(a, "block_size", 0);
     const float   scale = p_f32(a, "scale", 0.0f);
     if (M_t < 1 || M_b < 1 || M < 1) return RAD_E_SHAPE;
-    if (heads < 1 || D < 1 || ratio < 1 || win < 1 || bs < 1) return RAD_E_SHAPE;
+    if (heads < 1 || D < 1 || ratio < 0 || win < 1 || bs < 1) return RAD_E_SHAPE;
+    if (anchor != 0 && anchor != 1) return RAD_E_INVAL;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 
     int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0;
@@ -290,8 +301,8 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     if (!parse_head_mat(out, M, heads, D, &o_rs, &o_hs)) return RAD_E_SHAPE;
 
     int64_t comp_ps = 0;
-    if (!parse_inner_contig(comp_kv, 1, D, &comp_ps)) return RAD_E_SHAPE;
-    const int64_t comp_pages = comp_kv->shape[0];
+    if (comp && !parse_inner_contig(comp_kv, 1, D, &comp_ps)) return RAD_E_SHAPE;
+    const int64_t comp_pages = comp ? comp_kv->shape[0] : 0;
 
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
         raw_kv->shape[2] != bs || raw_kv->shape[3] < D ||
@@ -308,13 +319,15 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
         if (cu_at(cu, s) > cu_at(cu, s + 1)) return RAD_E_SHAPE;
     if (cu_at(cu, 0) != 0 || cu_at(cu, seqs) < M) return RAD_E_SHAPE;
 
-    if (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
-        comp_bt->stride[1] < 1 || comp_bt->stride[0] < comp_bt->shape[1] * comp_bt->stride[1])
+    if (comp && (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
+                 comp_bt->stride[1] < 1 ||
+                 comp_bt->stride[0] < comp_bt->shape[1] * comp_bt->stride[1]))
         return RAD_E_SHAPE;
     if (raw_bt->rank != 2 || raw_bt->shape[0] < seqs || raw_bt->shape[1] < 1 ||
         raw_bt->stride[1] < 1 || raw_bt->stride[0] < raw_bt->shape[1] * raw_bt->stride[1])
         return RAD_E_SHAPE;
-    const int64_t comp_blocks = comp_bt->shape[1], cbt_rs = comp_bt->stride[0], cbt_cs = comp_bt->stride[1];
+    const int64_t comp_blocks = comp ? comp_bt->shape[1] : 0;
+    const int64_t cbt_rs = comp ? comp_bt->stride[0] : 0, cbt_cs = comp ? comp_bt->stride[1] : 0;
     const int64_t raw_blocks  = raw_bt->shape[1],  rbt_rs = raw_bt->stride[0],  rbt_cs = raw_bt->stride[1];
 
     if (positions->rank != 1 || numel(positions) < M) return RAD_E_SHAPE;
@@ -344,11 +357,16 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
             continue;
         }
 
-        const int64_t pos   = ld_int(positions->dtype, positions->data, offlin(positions, r));
+        auto pos_at = [&](int64_t row) {
+            return ld_int(positions->dtype, positions->data, offlin(positions, row));
+        };
+        /* The lower bound's position (the anchor in block form) and the upper one's. */
+        const int64_t pos   = anchor ? pos_at(cu_at(cu, s)) : pos_at(r);
+        const int64_t end   = anchor ? pos_at(std::min<int64_t>(cu_at(cu, s + 1), M) - 1) : pos;
         const int64_t first = raw_first[(size_t)s];
-        const int64_t n_c   = pos >= 0 ? std::min<int64_t>((pos + 1) / ratio, comp_blocks) : 0;
+        const int64_t n_c   = pos >= 0 && comp ? std::min<int64_t>((pos + 1) / ratio, comp_blocks) : 0;
         const int64_t w_lo  = pos >= 0 ? std::max<int64_t>({ 0, pos - win + 1, first }) : 0;
-        const int64_t w_hi  = pos >= 0 ? std::min<int64_t>(pos + 1, first + raw_blocks * bs) : 0;
+        const int64_t w_hi  = pos >= 0 ? std::min<int64_t>(end + 1, first + raw_blocks * bs) : 0;
         const int64_t qbase = r * q_rs + h * q_hs;
 
         std::vector<float> qv((size_t)D);

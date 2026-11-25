@@ -185,6 +185,12 @@ std::vector<Case> build_cases() {
             add("hca_attn", { HI("M", 5), HI("heads", 4), HI("latent_dim", 64), HI("ratio", 4),
                               HI("window", 8), HI("block_size", 4), HF("scale", 0.125),
                               HS("dtype", "bf16") });
+            /* A block drafter's form: the shared anchor window, with and without compressed
+             * entries (ratio 0 passes no comp_kv / comp_bt). */
+            for (int ratio : { 4, 0 })
+                add("hca_attn", { HI("M", 7), HI("heads", 4), HI("latent_dim", 64),
+                                  HI("ratio", ratio), HI("window", 8), HI("block_size", 4),
+                                  HF("scale", 0.125), HS("dtype", "bf16"), HI("anchor", 1) });
             add("dsa_index_store", { HI("M", 5), HI("n", 64), HI("block_size", 4) });
             add("dsa_token_score", { HI("M", 4), HI("n", 64), HI("heads", 8), HI("window", 4),
                                      HI("block_size", 4), HI("seqs", 1), HS("dtype", "fp8_e4m3") });

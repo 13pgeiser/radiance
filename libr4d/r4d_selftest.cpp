@@ -35477,8 +35477,14 @@ static void hca_attn_case(const Plugin& pl) {
          * RAD_KV_WINDOW group's table and seqused); the same keys absolutely indexed must give
          * the same bits. */
         bool rebase = false;
+        /* A block drafter's form (ERNIE's DSpark): every row of a sequence sees its first row's
+         * window and the whole block; `no_comp` is ratio 0, with comp_kv and comp_bt absent. */
+        bool anchor = false, no_comp = false;
     };
     std::vector<int32_t> pos32(32), pos65(65);
+    std::vector<int32_t> blk7 = { 500, 501, 502, 503, 504, 505, 506 };
+    std::vector<int32_t> blk14 = { 500, 501, 502, 503, 504, 505, 506, 90, 91, 92, 93, 94, 95, 96 };
+    std::vector<int32_t> blk7c = { 700, 701, 702, 703, 704, 705, 706 };
     for (int i = 0; i < 32; ++i) pos32[i] = i < 16 ? i * 64 : 120 + (i - 16) * 58;
     for (int i = 0; i < 65; ++i) pos65[i] = i < 33 ? i * 15 : (i - 33) * 16;
     std::vector<int32_t> pos65r(65);   /* a prefill chunk continuing 3000 tokens, then a decode */
@@ -35496,6 +35502,10 @@ static void hca_attn_case(const Plugin& pl) {
         { "M5_rebased",   { 0, 3, 5 },  { 700, 705, 833, 1000, 1200 }, 64, false, false, true, true, false, true, true },
         { "M5_rebased_ns",{ 0, 3, 5 },  { 700, 701, 702, 1000, 1001 }, 16, true, true,  false, false, false, false, true },
         { "M65_rebased",  { 0, 33, 65 }, pos65r,                 64, false, false, false, true,  false, false, true },
+        { "M7_anchor_r0", { 0, 7 },     blk7,                    64, false, false, false, true,  false, false, true, true, true },
+        { "M14_anchor_r0",{ 0, 7, 14 }, blk14,                   64, false, true,  false, false, false, false, true, true, true },
+        { "M7_anchor_abs",{ 0, 7 },     blk7,                    64, true,  false, false, true,  false, false, false, true, true },
+        { "M7_anchor_cmp",{ 0, 7 },     blk7c,                   64, false, false, false, true,  false, false, true, true, false },
     };
 
     const int64_t D = 512, ratio = 128, win = 128, bs = 16;
@@ -35631,18 +35641,24 @@ static void hca_attn_case(const Plugin& pl) {
         st_memcpy(do2, ho.data(), ho.size(), hipMemcpyHostToDevice);
 
         std::vector<RadParam> ps = {
-            PI("M", M), PI("heads", c.heads), PI("latent_dim", D), PI("ratio", ratio),
-            PI("window", win), PI("block_size", bs), PF("scale", scale), PS("dtype", "bf16"),
+            PI("M", M), PI("heads", c.heads), PI("latent_dim", D),
+            PI("ratio", c.no_comp ? 0 : ratio), PI("window", win), PI("block_size", bs),
+            PF("scale", scale), PS("dtype", "bf16"),
         };
-        /* raw_used (operand 5) absent: a null RadTensor (rad_abi.h). */
-        std::vector<RadTensor> hargs = { tq, tckv, tcbt, trkv, c.rebase ? trb : trbt,
-                                         c.rebase ? tused : RadTensor{}, tpos, tcu, tsk, to };
+        if (c.anchor) ps.push_back(PI("anchor", 1));
+        /* raw_used (operand 5) absent: a null RadTensor (rad_abi.h); at ratio 0 comp_kv and
+         * comp_bt (1, 2) too. */
+        std::vector<RadTensor> hargs = { tq, c.no_comp ? RadTensor{} : tckv,
+                                         c.no_comp ? RadTensor{} : tcbt, trkv,
+                                         c.rebase ? trb : trbt, c.rebase ? tused : RadTensor{},
+                                         tpos, tcu, tsk, to };
         RadArgs oa{}; oa.t = hargs.data(); oa.n_t = 10; oa.p = ps.data(); oa.n_p = (int)ps.size();
         const int orc = oracle->launch(&oa, nullptr);
 
         std::vector<RadTensor> dargs = hargs;
-        dargs[0].data = (char*)dq + 128;   dargs[1].data = (char*)dckv + 128;
-        dargs[2].data = (char*)dcbt + 128; dargs[3].data = (char*)drkv + 128;
+        dargs[0].data = (char*)dq + 128;
+        if (!c.no_comp) { dargs[1].data = (char*)dckv + 128; dargs[2].data = (char*)dcbt + 128; }
+        dargs[3].data = (char*)drkv + 128;
         dargs[4].data = (char*)(c.rebase ? drb : drbt) + 128;
         if (c.rebase) dargs[5].data = (char*)dused + 128;
         dargs[6].data = (char*)dpos + 128;

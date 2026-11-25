@@ -620,10 +620,10 @@ static const RadOperandSpec oHcaCompress[] = {
 
 static const RadParamSpec pHcaAttn[] = {
     P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("ratio"), P_INT("window"),
-    P_INT("block_size"), P_F64("scale"), P_STR("dtype"),
+    P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_INTO("anchor"),
 };
 static const RadOperandSpec oHcaAttn[] = {
-    OPD("q"), OPD("comp_kv"), OPD("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD_O("raw_used"),
+    OPD("q"), OPD_O("comp_kv"), OPD_O("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD_O("raw_used"),
     OPD("positions"), OPD("cu_seqlens"), WGT("sinks"), OUT("out"),
 };
 static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
@@ -1737,7 +1737,10 @@ static const RadOpSchema kSchemas[] = {
   "raw_bt[s][t / block_size]; with it (the window group's seqused, i32 [S]) the table starts at "
   "first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s], token t is at "
   "raw_bt[s][(t - first) / block_size], and the window is clamped to [first, first + "
-  "cols * block_size)." },
+  "cols * block_size). `ratio` 0 has no compressed entries (comp_kv and comp_bt may then be "
+  "absent). With `anchor` 1 every row of a sequence sees its first row's window and the keys up to "
+  "its last row: compressed blocks j < (a + 1) / ratio and raw tokens a - window < t <= e, a and e "
+  "the positions of its first and last rows (a block drafter's non-causal block)." },
 { "mla_project", ARR(pMlaProject), ARR(oGemm),
   "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
 { "dsa_index_store", ARR(pDsaIndexStore), ARR(oDsaIndexStore),

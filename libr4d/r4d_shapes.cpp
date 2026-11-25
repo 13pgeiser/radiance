@@ -1022,15 +1022,16 @@ extern "C" int r4d_shape_hca_attn(const RadParam* p, int n_p, int operand,
     const int64_t win   = pi(p, n_p, "window");
     const int64_t bs    = pi(p, n_p, "block_size");
     const uint32_t DT   = dt_act(p, n_p, "dtype");
-    if (M <= 0 || heads <= 0 || D <= 0 || ratio <= 0 || win <= 0 || bs <= 0)
+    if (M <= 0 || heads <= 0 || D <= 0 || ratio < 0 || win <= 0 || bs <= 0)
         return RAD_E_UNSUPPORTED;
     const int64_t ctx         = std::max<int64_t>(M, ratio + bs);
-    const int64_t comp_blocks = std::max<int64_t>(1, ctx / ratio);
+    const int64_t comp_blocks = ratio > 0 ? std::max<int64_t>(1, ctx / ratio) : 1;
     const int64_t raw_blocks  = (ctx + bs - 1) / bs;
+    /* ratio 0 has no compressed entries and passes neither comp operand. */
     const RadOpdDesc l[] = {
         opd(DT, M, heads, D),
-        opd(DT, comp_blocks, D),
-        opd_idx(1, comp_blocks, comp_blocks),
+        ratio > 0 ? opd(DT, comp_blocks, D) : opd_none(),
+        ratio > 0 ? opd_idx(1, comp_blocks, comp_blocks) : opd_none(),
         opd(DT, raw_blocks, 1, bs, D),
         opd_idx(1, raw_blocks, raw_blocks),
         opd_none(),                              /* raw_used: absent, an absolute table */

@@ -427,7 +427,9 @@ AVX_KERNEL(hca_compress) {
 
 /* ------------------------------------------------------------------ hca_attn
  * `raw_used` (optional): the raw window group's seqused; sequence s's raw table then starts at
- * first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s] (libref's ref_hca_attn). */
+ * first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s] (libref's ref_hca_attn). `anchor` 1:
+ * a sequence's rows share its first row's window and see up to its last row; `ratio` 0: no
+ * compressed entries, `comp_kv` and `comp_bt` then optional. */
 AVX_KERNEL(hca_attn) {
     if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
     const RadTensor* q = rad_arg_in(a, 0);
@@ -440,30 +442,33 @@ AVX_KERNEL(hca_attn) {
     const RadTensor* cu = rad_arg_in(a, 7);
     const RadTensor* sinks = rad_arg_in(a, 8);
     const RadTensor* out = rad_arg_in(a, 9);
-    if (!q || !comp_kv || !comp_bt || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
-        return RAD_E_INVAL;
-    if (!is_fdt(q->dtype) || comp_kv->dtype != q->dtype || raw_kv->dtype != q->dtype ||
+    const int64_t ratio = p_int(a, "ratio", 0), anchor = p_int(a, "anchor", 0);
+    const bool comp = ratio > 0;
+    if (!q || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out) return RAD_E_INVAL;
+    if (comp && (!comp_kv || !comp_bt)) return RAD_E_INVAL;
+    if (!is_fdt(q->dtype) || (comp && comp_kv->dtype != q->dtype) || raw_kv->dtype != q->dtype ||
         out->dtype != q->dtype || !is_fdt(sinks->dtype))
         return RAD_E_DTYPE;
-    if (!is_idt(comp_bt->dtype) || !is_idt(raw_bt->dtype) || !is_idt(positions->dtype) ||
+    if ((comp && !is_idt(comp_bt->dtype)) || !is_idt(raw_bt->dtype) || !is_idt(positions->dtype) ||
         !is_idt(cu->dtype) || (raw_used && !is_idt(raw_used->dtype)))
         return RAD_E_DTYPE;
 
     const int64_t M_t = q->rank >= 2 ? q->shape[0] : 0, M_p = p_int(a, "M", M_t),
                   M = std::min(M_t, M_p), heads = p_int(a, "heads", 0),
-                  D = p_int(a, "latent_dim", 0), ratio = p_int(a, "ratio", 0),
-                  win = p_int(a, "window", 0), bs = p_int(a, "block_size", 0);
+                  D = p_int(a, "latent_dim", 0), win = p_int(a, "window", 0),
+                  bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0.0f);
     if (M_t < 1 || M_p < 1 || M < 1) return RAD_E_SHAPE;
-    if (heads < 1 || D < 1 || ratio < 1 || win < 1 || bs < 1) return RAD_E_SHAPE;
+    if (heads < 1 || D < 1 || ratio < 0 || win < 1 || bs < 1) return RAD_E_SHAPE;
+    if (anchor != 0 && anchor != 1) return RAD_E_INVAL;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 
     int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0;
     if (!parse_head_mat(q, M, heads, D, &q_rs, &q_hs)) return RAD_E_SHAPE;
     if (!parse_head_mat(out, M, heads, D, &o_rs, &o_hs)) return RAD_E_SHAPE;
     int64_t comp_ps = 0;
-    if (!parse_inner_contig(comp_kv, 1, D, &comp_ps)) return RAD_E_SHAPE;
-    const int64_t comp_pages = comp_kv->shape[0];
+    if (comp && !parse_inner_contig(comp_kv, 1, D, &comp_ps)) return RAD_E_SHAPE;
+    const int64_t comp_pages = comp ? comp_kv->shape[0] : 0;
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
         raw_kv->shape[2] != bs || raw_kv->shape[3] < D || raw_kv->stride[3] != 1 ||
         raw_kv->stride[2] < D || raw_kv->stride[0] < bs * raw_kv->stride[2])
@@ -475,14 +480,15 @@ AVX_KERNEL(hca_attn) {
     for (int64_t s = 0; s < seqs; ++s)
         if (cu_at(cu, s) > cu_at(cu, s + 1)) return RAD_E_SHAPE;
     if (cu_at(cu, 0) != 0 || cu_at(cu, seqs) < M) return RAD_E_SHAPE;
-    if (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
-        comp_bt->stride[1] < 1 || comp_bt->stride[0] < comp_bt->shape[1] * comp_bt->stride[1])
+    if (comp && (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
+                 comp_bt->stride[1] < 1 ||
+                 comp_bt->stride[0] < comp_bt->shape[1] * comp_bt->stride[1]))
         return RAD_E_SHAPE;
     if (raw_bt->rank != 2 || raw_bt->shape[0] < seqs || raw_bt->shape[1] < 1 ||
         raw_bt->stride[1] < 1 || raw_bt->stride[0] < raw_bt->shape[1] * raw_bt->stride[1])
         return RAD_E_SHAPE;
-    const int64_t comp_blocks = comp_bt->shape[1], cbt_rs = comp_bt->stride[0],
-                  cbt_cs = comp_bt->stride[1];
+    const int64_t comp_blocks = comp ? comp_bt->shape[1] : 0,
+                  cbt_rs = comp ? comp_bt->stride[0] : 0, cbt_cs = comp ? comp_bt->stride[1] : 0;
     const int64_t raw_blocks = raw_bt->shape[1], rbt_rs = raw_bt->stride[0],
                   rbt_cs = raw_bt->stride[1];
     if (positions->rank != 1 || numel(positions) < M) return RAD_E_SHAPE;
@@ -512,11 +518,16 @@ AVX_KERNEL(hca_attn) {
             row_from_f32(out->dtype, acc, (void*)byte_at(out->data, out->dtype, obase), D);
             continue;
         }
-        const int64_t pos = ldi(positions, offlin(positions, r));
+        /* The lower bound's position (a block's anchor) and the upper bound's. */
+        const int64_t pos = ldi(positions, offlin(positions, anchor ? cu_at(cu, s) : r));
+        const int64_t end = anchor ? ldi(positions, offlin(positions, std::min<int64_t>(
+                                                                    cu_at(cu, s + 1), M) - 1))
+                                   : pos;
         const int64_t first = raw_first[(size_t)s];
-        const int64_t n_c = pos >= 0 ? std::min<int64_t>((pos + 1) / ratio, comp_blocks) : 0;
+        const int64_t n_c = pos >= 0 && comp ? std::min<int64_t>((pos + 1) / ratio, comp_blocks)
+                                             : 0;
         const int64_t w_lo = pos >= 0 ? std::max<int64_t>({ 0, pos - win + 1, first }) : 0;
-        const int64_t w_hi = pos >= 0 ? std::min<int64_t>(pos + 1, first + raw_blocks * bs) : 0;
+        const int64_t w_hi = pos >= 0 ? std::min<int64_t>(end + 1, first + raw_blocks * bs) : 0;
         row_to_f32(q->dtype, byte_at(q->data, q->dtype, r * q_rs + h * q_hs), qv, D);
 
         /* Visible keys: compressed blocks first, then the raw window (libref's order). */

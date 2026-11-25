@@ -529,10 +529,10 @@ static const RadOperandSpec oHcaCompress[] = {
 
 static const RadParamSpec pHcaAttn[] = {
     P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("ratio"), P_INT("window"),
-    P_INT("block_size"), P_F64("scale"), P_STR("dtype"),
+    P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_INTO("anchor"),
 };
 static const RadOperandSpec oHcaAttn[] = {
-    OPD("q"), OPD("comp_kv"), OPD("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD_O("raw_used"),
+    OPD("q"), OPD_O("comp_kv"), OPD_O("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD_O("raw_used"),
     OPD("positions"), OPD("cu_seqlens"), WGT("sinks"), OUT("out"),
 };
 static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
@@ -1401,7 +1401,8 @@ static const RadOpSchema kSchemas[] = {
 { "hca_compress", ARR(pHcaCompress), ARR(oHcaCompress),
   "HCA KV block compressor: per-block channel softmax pool with ape, RMSNorm, GPT-J YaRN RoPE." },
 { "hca_attn", ARR(pHcaAttn), ARR(oHcaAttn),
-  "HCA causal latent MQA over compressed blocks and raw sliding window with learned per-head sink." },
+  "HCA causal latent MQA over compressed blocks and raw sliding window with learned per-head sink; "
+  "ratio 0 has no compressed entries, anchor 1 is a block drafter's shared anchor window." },
 { "mla_project", ARR(pMlaProject), ARR(oGemm),
   "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
 { "dsa_index_store", ARR(pDsaIndexStore), ARR(oDsaIndexStore),
