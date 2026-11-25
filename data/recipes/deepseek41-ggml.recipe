@@ -1,0 +1,14 @@
+# deepseek41-ggml.recipe -- the GGUF block-quant family's per-role template for
+# DeepSeek-V4.1-Flash's routed experts. The checkpoint's other tensors keep their own encoding;
+# add rules (or an existing recipe) for them.
+#
+# The `ggml` quantiser writes llama.cpp's native blocks. The engine serves q8_0, q5_K, q6_K,
+# iq4_nl, iq2_xxs, iq1_s and iq3_xxs (see docs/GGUF-BLOCKS.md). `--ggtypes` prints the table.
+# iq2_xxs and iq1_s need --imatrix; iq3_xxs uses it when supplied.
+#
+#   rad-convert <checkpoint> -o ds41.rad --recipe data/recipes/deepseek41-ggml.recipe \
+#     --imatrix imatrix.gguf
+#
+# PATTERN                          QUANTISER  OPTIONS
+blk.*.ffn_gate_up_exps.*.weight    ggml       type=iq2_xxs
+blk.*.ffn_down_exps.*.weight       ggml       type=iq3_xxs

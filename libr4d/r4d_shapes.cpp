@@ -2398,3 +2398,6 @@ extern "C" int r4d_shape_dspark_rnn_markov(const RadParam* p, int n_p, int opera
     };
     R4D_PICK(l);
 }
+
+/* The GGUF block-quant family's operand descriptions (r4d_moe_ggml_shapes.inc), libref's. */
+#include "r4d_moe_ggml_shapes.inc"

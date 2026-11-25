@@ -232,6 +232,12 @@ set(R4D_UNITS
   "r4d_moe|"
   # NVFP4 experts against an int8 activation: a plain per-column kernel (no WMMA).
   "r4d_moe_nvfp4|"
+  # The GGUF block-quant family (r4d_moe_ggml.hip): gemm_nt_ggml, moe_gemm_ggml,
+  # logits_gemm_ggml and embed_lookup_ggml over llama.cpp's native blocks. The multi-row form is
+  # the same source compiled -mwavefrontsize64, reached only through its bench pin.
+  "r4d_moe_ggml|"
+  "r4d_moe_ggml_mr|"
+  "r4d_moe_ggml_mr64|-mwavefrontsize64"
   # Blocks a row keeps for an output buffer, freed with the memory they serve (r4d_keyed.h).
   "r4d_keyed|"
 )
@@ -266,11 +272,24 @@ rad_simd_level_objects(r4d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd_kernels.c
                        DEFINE R4D_HSIMD_LEVEL INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND R4D_DECLARATION ${R4D_HSIMD_OBJS})
 
+# The GGUF block-quant family's layout (planes -> llama.cpp's blocks) uses libquant's one
+# definition of the blocks, compiled in when libquant's sources are beside libr4d.
+set(R4D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+if(EXISTS ${R4D_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND R4D_DECLARATION r4d_moe_ggml_layout.cpp ${R4D_GGML_DIR}/lq_ggml_planes.cpp
+       ${R4D_GGML_DIR}/lq_ggml_dequant.cpp ${R4D_GGML_DIR}/lq_ggml_tables.cpp)
+  set(R4D_HAVE_GGML 1)
+endif()
+
 rad_add_plugin(libr4d kernels
   SOURCES     ${R4D_DECLARATION}
   HIP_SOURCES ${R4D_SRC}
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+if(R4D_HAVE_GGML)
+  target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
+  target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})
+endif()
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol
@@ -279,6 +298,12 @@ add_executable(r4d_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r4d_selftest.cpp)
 # Links the HIP runtime to allocate the device buffers it feeds the kernels.
 target_link_libraries(r4d_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
 target_include_directories(r4d_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+if(EXISTS ${R4D_GGML_DIR}/lq_ggml_dequant.cpp)
+  target_sources(r4d_selftest PRIVATE ${R4D_GGML_DIR}/lq_ggml_dequant.cpp
+                                      ${R4D_GGML_DIR}/lq_ggml_tables.cpp)
+  target_include_directories(r4d_selftest PRIVATE ${R4D_GGML_DIR})
+  target_compile_definitions(r4d_selftest PRIVATE R4D_HAVE_GGML=1)
+endif()
 set_target_properties(r4d_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Installed beside the tools, so the image can run the rows' own card checks without a build tree:
 #   r4d_selftest /opt/radiance/share/radiance/kernels/libr4d.so [--case <row>]

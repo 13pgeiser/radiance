@@ -46,6 +46,8 @@
 #include "r4d_fp8_frag.h"
 #include "r4d_fp8_lm.h"
 #include "r4d_iqr.h"
+#include "lq_ggml_dequant.h"
+#include "lq_ggml_port.h"
 #include "rad_encoding.h"
 #include "rad_philox.h"
 #include "rad_sample.h"
@@ -38166,7 +38168,14 @@ static void usage(void) {
                 "             proposes, so its output bits change acceptance, not text.\n");
 }
 
+#include "r4d_ggmoe_selftest.inc"
+
 int main(int argc, char** argv) {
+    bool mxc = false, mxp = false; const char* mxk_l = nullptr; int mxk_it = 0;   /* --mxcheck / --perfmx */
+    bool ggt = false;   /* --ggtypes */
+    bool ggmc = false, ggmp = false;   /* --ggmoecheck / --ggmperf */
+    int ggmp_it = 50;
+    bool mrc = false, mrp = false; const char* mr_m = nullptr; int mr_it = 0; const char* mr_t = nullptr;   /* --mrcheck / --perfmr */
     /* Before the runtime starts: eight ranks on one card need a hardware queue each. */
     if (st_one_card() && !std::getenv("GPU_MAX_HW_QUEUES")) setenv("GPU_MAX_HW_QUEUES", "16", 0);
     const char* path = nullptr;
@@ -38337,6 +38346,35 @@ int main(int argc, char** argv) {
             auto digits = [](const char* t) { return *t && std::strspn(t, "0123456789") == std::strlen(t); };
             if (i + 1 < argc && digits(argv[i + 1])) mla_it = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d && !digits(argv[i + 1])) mla_fill = argv[++i];
+        } else if (!std::strcmp(argv[i], "--ggtypes")) {
+            ggt = true;   /* the GGUF block types this build serves, from the kernels' table */
+        } else if (!std::strcmp(argv[i], "--ggmoecheck")) {
+            ggmc = true;  /* the GGUF MoE paths against a host double oracle */
+        } else if (!std::strcmp(argv[i], "--ggmperf")) {
+            ggmp = true;  /* timing for the GGUF MoE paths */
+            if (i + 1 < argc && argv[i + 1][0] != '-' &&
+                std::strspn(argv[i + 1], "0123456789") == std::strlen(argv[i + 1]))
+                (void)std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != '-' &&
+                std::strspn(argv[i + 1], "0123456789") == std::strlen(argv[i + 1]))
+                ggmp_it = (int)std::strtol(argv[++i], nullptr, 0);
+            if (ggmp_it < 1) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--mxcheck")) {
+            mxc = true;   /* drafter_mx's forms vs the stock MXFP4 grouped GEMM (ds_mx_check) */
+        } else if (!std::strcmp(argv[i], "--perfmx")) {
+            mxp = true;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) mxk_l = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) mxk_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--mrcheck")) {
+            /* lever D2: the multi-row decode-band form vs the stock path, byte for byte (ds_mr_check). */
+            mrc = true;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) mr_t = argv[++i];
+        } else if (!std::strcmp(argv[i], "--perfmr")) {
+            /* lever D2: the multi-row form's timing vs the stock rule (ds_mr_perf). */
+            mrp = true;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) mr_m = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) mr_it = (int)std::strtol(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) mr_t = argv[++i];
         } else if (!std::strcmp(argv[i], "--cold")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_cold = std::strtoll(argv[++i], nullptr, 0) << 20;
@@ -38819,6 +38857,97 @@ int main(int argc, char** argv) {
     if (!load(&pl, path)) {
         std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
         return g_fail ? g_fail : 1;
+    }
+    if (ggt) {
+        auto count = (int (*)())dlsym(pl.h, "r4d_ggml_type_count");
+        auto caps = (int (*)(int, const char**, int*, int*, int*, int*, const char**, int*))
+                        dlsym(pl.h, "r4d_ggml_type_caps");
+        auto info = (int (*)(int, const char**, int*, int*, int*))dlsym(pl.h, "r4d_ggml_type_info");
+        if (!count || (!caps && !info)) {
+            std::printf("--ggtypes: this plugin has no type report\n");
+            return 1;
+        }
+        const int n = count();
+        std::printf("GGUF block types this build serves (block values, block bytes, shared table, K units, roles):\n");
+        const char* const rows[] = {
+            "gemm_nt_ggml_%s_gemv", "gemm_nt_ggml_%s_tiled",
+            "moe_gemm_ggml_%s_gemv", "moe_gemm_ggml_%s_tiled",
+            "logits_gemm_ggml_%s_gemv", "logits_gemm_ggml_%s_tiled",
+            "embed_lookup_ggml_%s",
+        };
+        const auto has_word = [](const char* list, const char* w) {
+            if (!list || !w) return false;
+            const size_t nw = std::strlen(w);
+            for (const char* p = list; *p;) {
+                while (*p == ' ') ++p;
+                const char* q = p;
+                while (*q && *q != ' ') ++q;
+                if ((size_t)(q - p) == nw && !std::strncmp(p, w, nw)) return true;
+                p = q;
+            }
+            return false;
+        };
+        int fails = 0;
+        for (int i = 0; i < n; ++i) {
+            const char* nm = nullptr;
+            int qk = 0, bb = 0, tb = 0, kblocks = 0, roles = 0;
+            const char* row = nullptr;
+            if (caps && caps(i, &nm, &qk, &bb, &tb, &kblocks, &row, &roles) == RAD_OK) {
+                const char* rtxt = roles == 3 ? "gate_up+down" : roles == 1 ? "gate_up" :
+                                   roles == 2 ? "down" : "none";
+                std::printf("  %-8s %4d values, %3d bytes, table %5d bytes, %d K units, roles %s\n",
+                            nm, qk, bb, tb, kblocks, rtxt);
+                if (!row) {
+                    std::printf("  FAIL  %s has no row family\n", nm);
+                    ++fails;
+                    continue;
+                }
+                std::printf("          rows %s:", row);
+                for (const char* pat : rows) {
+                    char name[128];
+                    std::snprintf(name, sizeof name, pat, row);
+                    std::printf(" %s", name);
+                    const RadKernelInfo* r = find(pl, name);
+                    if (!r) {
+                        std::printf("(missing)");
+                        ++fails;
+                        continue;
+                    }
+                    bool has_type = false;
+                    for (int c = 0; c < r->n_constraints; ++c) {
+                        const RadConstraint& k = r->constraints[c];
+                        if (k.key && !std::strcmp(k.key, "type") && k.op == RAD_C_IN &&
+                            has_word(k.sval, nm)) {
+                            has_type = true;
+                            break;
+                        }
+                    }
+                    if (!has_type) {
+                        std::printf("(type missing)");
+                        ++fails;
+                    }
+                }
+                std::printf("\n");
+            } else if (info && info(i, &nm, &qk, &bb, &tb) == RAD_OK) {
+                std::printf("  %-8s %4d values, %3d bytes, table %5d bytes\n", nm, qk, bb, tb);
+            }
+        }
+        if (fails) {
+            std::printf("\n%d registry/row mismatch(es)\n", fails);
+            return 1;
+        }
+        return 0;
+    }
+    if (ggmc || ggmp) {
+#ifdef RAD_HAVE_HIP
+        if (ggmc) ggm_check(pl);
+        if (ggmp) ggm_perf(pl, ggmp_it);
+        dfree_all();
+#else
+        skip("GGUF MoE check/perf", "built without HIP");
+#endif
+        std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
+        return g_fail ? 1 : 0;
     }
     dump(pl);
     cross_check(pl);

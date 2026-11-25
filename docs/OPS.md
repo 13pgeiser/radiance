@@ -2791,6 +2791,10 @@ whole form elsewhere (the host mailbox included), which keeps every promise `sp`
 | `sconv_res` | `M`(range) `n` `width` `heads` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `dyn`?, `cache_idx`?, `has_init`?, `num_accepted`? → `y` |
 | `l2_clip` | `M` `n` `group` `threshold` `dtype` `floor`? `alpha`? | `x`, `w`w?, `positions`?, → `y` |
 
+The four `*_ggml` rows (`gemm_nt_ggml`, `moe_gemm_ggml`, `logits_gemm_ggml`,
+`embed_lookup_ggml`) are the GGUF block family; see [GGUF-BLOCKS.md](GGUF-BLOCKS.md) for the types,
+row families and `--ggtypes` report.
+
 `logits_gemm` is separate from `gemm_nt` because `lm_head` is its own access class
 (`RAD_ACCESS_VOCAB`) and because the sampler fuses against it: under the distributed top-k a rank
 never materialises a full logits row (`spec.md` §9, §13). `M` is one row per sampled position,

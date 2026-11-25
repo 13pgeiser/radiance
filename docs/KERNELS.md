@@ -39,6 +39,14 @@ Rows declaring an optional hook (tuning, fusion, weight layout):
 | `spechub` | 0 | 0 | 0 |
 | `libref` | 0 | 0 | 8 |
 
+## GGUF block-quant family
+
+`libr4d` serves llama.cpp's GGUF block encodings natively: `gemm_nt_ggml`, `moe_gemm_ggml`,
+`logits_gemm_ggml` and `embed_lookup_ggml`. The seven types this build serves are `q8_0`, `q5_K`,
+`q6_K`, `iq4_nl`, `iq2_xxs`, `iq1_s` and `iq3_xxs`, in the qk32 and qk256 row families. The
+decode band's `md`/`mdd` forms are internal, not registered rows; see
+[GGUF-BLOCKS.md](GGUF-BLOCKS.md) for the type table, row names and the `--ggtypes` report.
+
 ## Rows nothing ran
 
 188 of 1039 declared row(s) were reached by a case in this pass.

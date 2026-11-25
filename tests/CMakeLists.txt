@@ -49,7 +49,7 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test chatparse_gemma4_test)
 # r4d_ar_links_test checks libr4d's header-only link reader, so it needs only the include path.
 # relayout_iqr_test holds the IQR relayout to the stored form r4d_iqr.h describes, so it also
 # compiles r4d_iqr_layout.cpp.
-set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_test)
+set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_test gg_blocks_test)
 add_executable(r3d_moe_iqr_host r3d_moe_iqr_host.cpp ../libr3d/r3dh_moe_iqr_layout.cpp)
 target_link_libraries(r3d_moe_iqr_host PRIVATE radiance::abi)
 add_test(NAME r3d_moe_iqr_host COMMAND r3d_moe_iqr_host)
@@ -283,6 +283,15 @@ foreach(t ${RAD_TESTS})
     endif()
     if(n STREQUAL relayout_iqr_test)
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp)
+    endif()
+    if(n STREQUAL gg_blocks_test)
+      target_sources(${n} PRIVATE
+        ${CMAKE_SOURCE_DIR}/libr4d/r4d_moe_ggml_layout.cpp
+        ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
+        ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_dequant.cpp
+        ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_tables.cpp)
+      target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+      target_compile_definitions(${n} PRIVATE R4D_HAVE_GGML=1)
     endif()
   elseif(n IN_LIST RAD_TESTS_WITH_PACK)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/arch/minimaxh3/rad_ref2va_pack.cpp)

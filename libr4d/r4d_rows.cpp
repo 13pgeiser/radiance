@@ -3355,7 +3355,15 @@ static const RadOperandSpec oAttnDenseRef[] = {
     { "ref_log_bias", RAD_OPD_IN, 0 },
 };
 
+/* The GGUF block-quant family's parameter and operand specs and constraints (r4d_moe_ggml.inc). */
+#define R4D_GGML_SPECS
+#include "r4d_moe_ggml.inc"
+#undef R4D_GGML_SPECS
+
 static const RadOpSchema kSchemas[] = {
+#define R4D_GGML_SCHEMAS
+#include "r4d_moe_ggml.inc"
+#undef R4D_GGML_SCHEMAS
     SCHEMA("flow_unipc_step", pGenMn, oFlowUniPC,
            "Flow-prediction UniPC BH2 corrector and predictor. F32 history per row is "
            "[last corrected sample | last clean estimate | older clean estimate]."),
@@ -6450,6 +6458,9 @@ static const RadConstraint cAttnDenseH1024[] = {
 };
 
 static const RadKernelInfo kKernels[] = {
+#define R4D_GGML_ROWS
+#include "r4d_moe_ggml.inc"
+#undef R4D_GGML_ROWS
 { "flow_unipc_step_f32", "flow_unipc_step", "elem",
   "flow-prediction UniPC BH2 corrector and predictor", "any M, row pitches honoured",
   "f32 state, history and coefficients, f32 or bf16 velocity",

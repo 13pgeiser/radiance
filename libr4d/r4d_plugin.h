@@ -1107,6 +1107,9 @@ int r4d_shape_dflash_markov  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dflash_markov_f32(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_dspark_rnn_markov(const RadParam*, int, int operand, RadOpdDesc*);
 
+/* -- the GGUF block-quant family (r4d_moe_ggml.hip, libr4d/r4d_moe_ggml.h) -- */
+#include "r4d_moe_ggml.h"
+
 /* -- declared fusions (r4d_fuse.cpp, pure host) --
  *
  * `RadKernelInfo::replaces`: the chain of conventional ops this kernel computes in one launch, so a
