@@ -35,6 +35,7 @@ struct StatsScheduler : FakeScheduler {
         r.kv_tokens = 960;
         r.n_draft = 3;
         r.slot = 2;
+        r.lora = "story-shot";      /* the page reads requests.lora; a route omits it when empty */
         r.age_s = 4.5;
         r.ttft_s = 0.25;
         r.prefill_s = 0.20;
@@ -47,6 +48,7 @@ struct StatsScheduler : FakeScheduler {
         s.id = 7;
         s.model = "m";
         s.label = "conv-7";
+        s.lora = "story-shot";      /* the page reads session.lora; a route omits it when empty */
         s.n_tokens = 5000;
         s.bytes = 1 << 20;
         s.idle_s = 12.0;
@@ -197,6 +199,7 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK_EQ(r.value("kv_tokens", (int64_t)0), (int64_t)960);
     CHECK_NEAR(r.value("ttft_s", -1.0), 0.25, 1e-12);
     CHECK_NEAR(r.value("prefill_s", -1.0), 0.20, 1e-12);
+    CHECK_EQ(r.value("lora", ""), std::string("story-shot"));
     REQUIRE(s["cards"].size() == 1);
     CHECK_EQ(s["cards"][0].value("name", ""), std::string("R9700"));
     REQUIRE(s["experts"]["tiers"].size() == (size_t)kTierCount);
@@ -231,6 +234,7 @@ TEST(sessions_lists_each_conversation_and_what_the_tiers_did) {
     REQUIRE(s["sessions"].size() == 1);
     const json& e = s["sessions"][0];
     CHECK_EQ(e.value("label", ""), std::string("conv-7"));
+    CHECK_EQ(e.value("lora", ""), std::string("story-shot"));
     CHECK_EQ(e.value("on_device", (int64_t)0), (int64_t)40);
     CHECK_EQ(e.value("resume_tokens", (int64_t)0), (int64_t)4096);
     CHECK_EQ(s["blocks_sum_overlapping"].value("host", (int64_t)0), (int64_t)10);
