@@ -609,9 +609,11 @@ static const RadParamSpec pHcPlain[] = {
 static const RadOperandSpec oHcEnter[] = {
     { "x", RAD_OPD_IN, 0 }, { "h", RAD_OPD_OUT, 0 },
 };
+/* `eps_outside` (ERNIE-5.5's 1 / (sqrt(mean) + eps)), libr4d's positionally: only 0, the default
+ * rsqrt(mean + eps), is served here. */
 static const RadParamSpec pMhcPre[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_STR("dtype"),
+    P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype"),
 };
 static const RadOperandSpec oMhcPre[] = {
     {"h", RAD_OPD_IN, 0}, {"fn", RAD_OPD_WEIGHT, 0}, {"scale", RAD_OPD_WEIGHT, 0},
@@ -627,7 +629,7 @@ static const RadOperandSpec oMhcPrePartial[] = {
 };
 static const RadParamSpec pMhcPreFinish[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_INT("chunk"), P_STR("dtype"),
+    P_F64("hc_eps"), P_INT("chunk"), P_INTO("eps_outside"), P_STR("dtype"),
 };
 static const RadOperandSpec oMhcPreFinish[] = {
     {"part", RAD_OPD_IN, 0}, {"h", RAD_OPD_IN, 0}, {"scale", RAD_OPD_WEIGHT, 0},
@@ -877,6 +879,15 @@ static const RadParamSpec pGemmNt[] = {
     { "N",     RAD_P_INT, RAD_REQUIRED },
     { "K",     RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+/* gemm_nt_f32's, libr4d's positionally: `w_dtype` bf16 is refused here; f32, the default, is
+ * served. */
+static const RadParamSpec pGemmNtF32[] = {
+    { "M",       RAD_P_INT, RAD_REQUIRED },
+    { "N",       RAD_P_INT, RAD_REQUIRED },
+    { "K",       RAD_P_INT, RAD_REQUIRED },
+    { "dtype",   RAD_P_STR, RAD_REQUIRED },
+    { "w_dtype", RAD_P_STR, RAD_OPTIONAL },
 };
 static const RadOperandSpec oGemmNt[] = {
     { "a", RAD_OPD_IN,     0 },
@@ -1277,6 +1288,15 @@ static const RadParamSpec pQuantActFp8[] = {
     { "n",     RAD_P_INT, RAD_REQUIRED },
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+/* quant_act_fp8's, libr4d's positionally: `ue8m0` (power-of-two scales) is refused here; 0, the
+ * default, is served. */
+static const RadParamSpec pQuantActFp8Schema[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "ue8m0", RAD_P_INT, RAD_OPTIONAL },
 };
 static const RadOperandSpec oQuantActFp8[] = {
     { "x",     RAD_OPD_IN,  0 },
@@ -1965,8 +1985,11 @@ static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"),
 static const RadParamSpec pMlaAttn[] = { P_INT("M"),      P_INT("latent_dim"), P_INT("heads"),
                                          P_INT("blocks"), P_INT("block_size"), P_F64("scale"),
                                          P_STR("dtype"),  P_STRO("kv_dtype") };
+/* w_stride and w_offset (ERNIE-5.5's asymmetric K|V rows), libr4d's positionally: only their
+ * defaults, 2 * head_dim and 0 (absorb) or head_dim (expand), are served here. */
 static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
-                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype") };
+                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
+                                            P_INTO("w_stride"),  P_INTO("w_offset") };
 static const RadParamSpec pMlaAttnPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
                                               P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"),
                                               P_STR("dtype") };
@@ -2213,6 +2236,10 @@ static const RadParamSpec pRope[] = {
     { "llama3_low",    RAD_P_F64, RAD_OPTIONAL },
     { "llama3_high",   RAD_P_F64, RAD_OPTIONAL },
     { "llama3_orig",   RAD_P_F64, RAD_OPTIONAL },
+    /* ERNIE-5.5's rotated tail and inverse rotation, libr4d's positionally: only 0 and 0 are
+     * served here. */
+    { "rotary_offset", RAD_P_INT, RAD_OPTIONAL },
+    { "inverse",       RAD_P_INT, RAD_OPTIONAL },
 };
 
 /* ---------------------------------------------------------------------- the vision tower */
@@ -3239,7 +3266,7 @@ static const RadOpSchema kSchemas[] = {
            "Channel-wise softmax pooling with learned position bias, BF16, normalized Hadamard, BF16, power-of-two FP8."),
     SCHEMA("dsa_query", pMnDtype, oQuantActFp8,
            "Normalized Hadamard, BF16 boundary and power-of-two E4M3 quantization per query head."),
-    SCHEMA("gemm_nt_f32", pGemmNt, oGemmNt,
+    SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNt,
            "BF16 activations times F32 weights, F32 accumulation and output; preserves routing and index gate precision."),
     SCHEMA("swiglu_step", pSwigluClamped, oGateUp,
            "min(silu(gate),limit)*clamp(up,-limit,limit); gate is the first half."),
@@ -3867,7 +3894,7 @@ static const RadOpSchema kSchemas[] = {
            "had_quant_act_i8g's codes of the bf16 product (`out_bf16` the unrotated product), for "
            "an out projection stored rotated (dtype i8a8h). Byte-identical to gate_quant_fp8's "
            "product and had_quant_act_i8g over it."),
-    SCHEMA("quant_act_fp8", pQuantActFp8, oQuantActFp8,
+    SCHEMA("quant_act_fp8", pQuantActFp8Schema, oQuantActFp8,
            "per-(row, `group`-column) symmetric E4M3 quantisation of a token-major activation, in "
            "PLAIN ROW-MAJOR order rather than quant_act_i8's fragment order. The scale is "
            "amax/448 -- a DEQUANT multiplier, the same sense as the checkpoint's "

@@ -134,7 +134,10 @@ static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_he
                                       P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
                                       P_STRO("ladder"), P_F64O("llama3_factor"),
                                       P_F64O("llama3_low"), P_F64O("llama3_high"),
-                                      P_F64O("llama3_orig") };
+                                      P_F64O("llama3_orig"), P_INTO("rotary_offset"),
+                                      P_INTO("inverse") };
+/* rotary_offset and inverse (ERNIE-5.5's rotated tail and its inverse rotation) are mirrored
+ * positionally; this library serves only their defaults, 0 and 0, and refuses others. */
 static const RadOperandSpec oRope[] = { { "qkv", RAD_OPD_INOUT, 0 },
                                         { "positions", RAD_OPD_IN, 0 } };
 
@@ -159,6 +162,9 @@ static const RadOperandSpec oScatter[] = { { "v", RAD_OPD_IN, 0 }, { "idx", RAD_
 
 /* --- quantisation --- */
 static const RadParamSpec pQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype") };
+/* quant_act_fp8's: `ue8m0` (power-of-two scales) mirrored positionally; only 0 is served here. */
+static const RadParamSpec pQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                          P_INTO("ue8m0") };
 static const RadOperandSpec oQuantFp8[] = { { "x", RAD_OPD_IN, 0 }, { "q", RAD_OPD_OUT, 0 },
                                             { "scale", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oQuant[] = { { "x", RAD_OPD_IN, 0 }, { "q", RAD_OPD_OUT, 0 },
@@ -235,9 +241,13 @@ static const RadOperandSpec oDequant[] = { { "q", RAD_OPD_IN, 0 }, { "scale", RA
 
 /* --- gemm --- */
 static const RadParamSpec pGemm[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype") };
+/* gemm_nt_f32's: `w_dtype` (bf16 weights) mirrored positionally; only f32, the default, is
+ * served here. */
+static const RadParamSpec pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
+                                           P_STRO("w_dtype") };
 
-/* pGemmNt/oGemmNt (gemm_nt_f32) reuse pGemm/oGemm above: the pair is byte-identical to
- * libr4d's, and the loader compares positionally. */
+/* gemm_nt_f32 reuses oGemm: its operands are byte-identical to libr4d's, and the loader compares
+ * positionally. */
 static const RadOperandSpec oGemm[] = { { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
                                         { "y", RAD_OPD_OUT, 0 } };
 
@@ -528,8 +538,11 @@ static const RadOperandSpec oAttnPaged[] = {
     { "cu_seqlens", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 }
 };
 
+/* w_stride and w_offset (ERNIE-5.5's asymmetric K|V rows) mirrored positionally; only their
+ * defaults, 2 * head_dim and 0 (absorb) or head_dim (expand), are served here. */
 static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
-                                             P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype") };
+                                             P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
+                                             P_INTO("w_stride"),  P_INTO("w_offset") };
 
 static const RadParamSpec pMlaAttnPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
                                               P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"),
@@ -705,7 +718,7 @@ static const RadOpSchema kSchemas[] = {
            "sharded by `vocab_offset`. An id outside the shard's range yields a zero row."),
     SCHEMA("gather_rows", pMnDtype, oGather, "y[r] = x[idx[r]], rows of n elements."),
     SCHEMA("scatter_rows", pMnDtype, oScatter, "x[idx[r]] = v[r], rows of n elements."),
-    SCHEMA("quant_act_fp8", pQuant, oQuantFp8,
+    SCHEMA("quant_act_fp8", pQuantFp8, oQuantFp8,
            "Symmetric per-(row, group) E4M3: scale = amax * (1/448) with the reciprocal "
            "multiplied, not divided; an all-zero group gets scale 1 and the codes 0."),
     SCHEMA("quant_act_i8", pQuant, oQuant,
@@ -757,7 +770,7 @@ static const RadOpSchema kSchemas[] = {
            "y = code * scale, the read of a container's own quantised weight: `group`-wide f32 "
            "scales against E4M3, E5M2 or int8 codes."),
     SCHEMA("gemm_nt", pGemm, oGemm, "y[M,N] = a[M,K] @ b[N,K]^T, f32 accumulate."),
-    SCHEMA("gemm_nt_f32", pGemm, oGemm,
+    SCHEMA("gemm_nt_f32", pGemmNtF32, oGemm,
            "BF16 activations times F32 weights, F32 accumulation and output; preserves routing "
            "and index gate precision."),
     SCHEMA("gemm_nt_q", r3d_i8_gemm::params, r3d_i8_gemm::operands,

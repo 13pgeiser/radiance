@@ -2232,6 +2232,9 @@ extern "C" int halo_rad_rope(const RadArgs* a, RadStream s) {
     const RadTensor* qkv = halo_opt(a, RP_QKV);
     const RadTensor* pos = halo_opt(a, RP_POS);
     if (!qkv || !pos) return HALO_NO(RAD_E_INVAL);
+    // ERNIE-5.5's rotated tail (rotary_offset) and inverse rotation: only 0 and 0 are here.
+    if (halo_geti_or(a, "rotary_offset", 0) != 0 || halo_geti_or(a, "inverse", 0) != 0)
+        return HALO_NO(RAD_E_UNSUPPORTED);
     if (qkv->dtype == RAD_F32) return halo_rad_encoder_rope(a, s);
     HALO_NEED(dt_bf16(qkv));
     HALO_NEED(dt_i32(pos));
