@@ -3640,6 +3640,21 @@ shared all-reduce per layer; rank 2 is attention-zero (no attention weights, zer
 decode/verify rows (`M <= 16`) their own blocks (`69.5` -> `18.9 us` a call at one row,
 bit-identical), and the MXFP4 MoE prefill/small kernels read per-32 activation scales (`ag32`).
 
+**Prefill attention:** at a chunk of `>= 64` rows the 64-head attention ops take WMMA forms (decode
+and verify rows keep the scalar kernels, bit for bit). `mla_attn_sparse` and `hca_attn` share
+`libr4d/r4d_latent_mqa_wmma.h`: one 512-thread workgroup a row, its 64 heads a `64 x 16 x 576` WMMA
+per 16-key tile read once into LDS, where the scalar kernels gave each head a wave and read and
+reduced every key 64 times. `vha_postmix` multiplies `x^T mix^T` on WMMA, and `dsa_token_score`
+stages a row's queries once for 16 key tiles (bit-identical). On one R9700 (`r4d_selftest
+--perfernie`), a 4096-row chunk at 8K context: `mla_attn_sparse` `335` -> `38.9 ms`, `hca_attn`
+`24.9` -> `2.5 ms`, `vha_postmix` `13.5` -> `1.8 ms`; a 1024-row chunk at 64K context: `87.7` ->
+`10.8 ms` and `22.9` -> `2.2 ms`. On the IQ8R container (`ernie55-iq8r-dspark.rad`, TP3,
+`--expert-split 204,204,104`, host pool `76000` MiB, `max-num-batched-tokens: 4096`), prefill
+rises from `697 / 567 / 565 tok/s` to `737 / 697 / 729 tok/s` on `2K / 8K / 15K` fresh prompts and
+from `264` to `335 tok/s` on a `584`-token increment over `14K` cached context; KLD against BF16
+matches the scalar baseline (`mean 0.0801 / 0.0813`, top-1 `92.8% / 93.2%`), and golden greedy
+`spec0` / `spec7` match `8/8`.
+
 **Hot-first expert split:** with `--expert-profile` and an attention-free rank (TP3), `ernie55`
 deals each layer's experts by heat instead of by index (`ep_order`): rank 2 holds the profile's
 hottest (its `expert-split` count), and ranks 0 and 1 are dealt the rest in heat
@@ -3651,7 +3666,9 @@ the planner's profile map back through the container's directory. The engine han
 profile (`rad_expert_profile`) and the split (`rad_expert_split`). `rad_weight_row_order` and
 `rad_expert_profile` are additive exports. The planner also renumbers profile
 entries into each rank's own expert indices now; before, ranks 1 and 2 ranked their warm start by
-other experts' shares.
+other experts' shares. Measured on 8 held-out chat prompts (`204,204,104`, cold / warm pass, same
+session): greedy moves from `27.55 / 28.50` (`#635`) to `31.86 / 32.30 tok/s`, and DSpark (`spec7`)
+from `29.40 / 33.57` to `36.32 / 36.91 tok/s`.
 
 Traps:
 
