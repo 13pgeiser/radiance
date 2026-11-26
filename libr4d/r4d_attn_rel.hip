@@ -2126,7 +2126,8 @@ static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads
     const long long slots = rows * kv_heads * gqa, blocks = n_seq * kv_heads;
     if (slots <= 0 || blocks <= 0 || span <= 1) return 1;
     const int cards = wgps > 0 ? wgps : 32;
-    const bool wide = compact || (span > kRelShortVerifySpan && blocks >= cards);
+    /* rows == n_seq is a plain decode step: it keeps the default budget. */
+    const bool wide = compact || (rows > n_seq && span > kRelShortVerifySpan && blocks >= cards);
     long long ns = (wide ? (long long)kRelVerifyPartSlots : (long long)kRelPartBudget * kMaxGqa) / slots;
     if (ns > kRelMaxSplit) ns = kRelMaxSplit;
     const long long by_work = ((span + 15) / 16) / 16;
@@ -2329,7 +2330,9 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
                                 (qmax * gqa >= 12 || span <= kRelShortVerifySpan);
             /* A short query band needs at most two score waves. Four waves still stage the
              * whole i8 tile in one pass, with less LDS and room for more splits. */
-            const bool compact = packed && i8 && d_rel == 16 && window == 0 &&
+            /* Only a verify (more rows than sequences): qmax is the band's bound, so a plain
+             * decode step reaches here too and keeps the default kernel. */
+            const bool compact = packed && i8 && d_rel == 16 && window == 0 && rows > n_seq &&
                                  qmax * gqa <= kVfyCompactCols && span > kRelShortVerifySpan &&
                                  n_seq * kv_heads >= rel_compact_min(a->wgp_count);
             long long ns = 1;
