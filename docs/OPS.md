@@ -1103,7 +1103,8 @@ adds), so no `[M, n_head, extent]` table exists. The model's shape is `d_rel` 16
 head_dim 128, gqa 3 over 8 KV heads, with `window` 1024 on the local layers and 0 on the full ones.
 Kernels: libref (the oracle), libavx (online softmax over each row's keys) and libr4d's
 `attn_rel_h128_gqa{1,2,3,4,8}_{bf16kv,i8kv}`, each one plain kernel for every q_len; the int8 cache
-is the attn_paged layout with its per-slot f16 scales.
+is the attn_paged layout with its per-slot f16 scales. gqa 3 also has `_short` rows, a band edge at
+q_len 8 so a block drafter's verify keeps the packed kernel.
 
 **`attn_paged`**'s band is `q_len`, not `M`: one query row at decode, `1 + n_spec` at a speculative
 verify, thousands in a prefill chunk, and libr4d has a different kernel for each band.

@@ -1087,16 +1087,17 @@ TEST(libr4d_keeps_ragged_relative_attention_in_short_bands) {
     for (const char* kv : { "bf16", "i8" }) {
         g.set_s("kv_dtype", kv);
         const auto bands = r.build_bands("attn_paged_rel", "q_len", 1, 2048, g);
-        const std::vector<int64_t> expected{ 8, 2048 };
-        CHECK_EQ(bands.size(), expected.size());
-        if (bands.size() != expected.size()) continue;
-        for (size_t i = 0; i < expected.size(); ++i) {
-            const Resolved& resolved = bands[i].dom[RAD_DOMAIN_DEVICE];
+        const std::string kvn = std::string(kv) + "kv";
+        CHECK_EQ(band_names(bands),
+                 "8:attn_rel_h128_gqa3_" + kvn + "_short 2048:attn_rel_h128_gqa3_" + kvn + " ");
+        for (const Band& b : bands) {
+            const Resolved& dev = b.dom[RAD_DOMAIN_DEVICE];
             long long q_len = 0;
-            CHECK(resolved.row != nullptr);
-            CHECK_EQ(bands[i].hi, expected[i]);
-            CHECK(resolved.geom.get_i("q_len", &q_len));
-            CHECK_EQ(q_len, expected[i]);
+            CHECK(dev.geom.get_i("q_len", &q_len));
+            CHECK_EQ(q_len, b.hi);
+            /* Inkling chains its decode and verify launches; a row missing from rad_kernel_chain
+             * would run them all unchained. */
+            CHECK(dev.row && dev.row->chain);
         }
     }
 }

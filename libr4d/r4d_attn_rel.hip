@@ -42,10 +42,8 @@ constexpr int kMaxGqa       = 8;
 constexpr int kDecBK        = 32;    /* two 16-key paged blocks per tile in decode kernel */
 constexpr int kRelTilesMin  = 8;     /* keys a split keeps, in tiles: rad_prefill_splits_law's floor */
 constexpr int kRelMaxSplit  = 128;   /* merge width; scratch holds this at four (tok, kv-head) pairs */
-constexpr int kRelPartBudget = 512; /* max decode (tok, kv_head, split) groups */
-constexpr int kRelPartSlots = kRelPartBudget * kMaxGqa;
-constexpr int kRelVerifyPartSlots = 6144; /* four splits at 64 rows x 24 heads */
-constexpr int64_t kRelPartBytes = (kHd + 4) * (int64_t)sizeof(float);
+constexpr int kRelPartBudget = 512;  /* max (tok, kv_head, split) partial slots in scratch */
+constexpr int kRelVerifyPartSlots = 6144; /* a long verify's partial slots: four splits at 64 rows x 24 heads */
 constexpr int kRelShortVerifySpan = 8192;
 constexpr int kRelBlocksPerWgp = 16; /* 128-thread blocks wanted on a WGP before the scratch cuts it */
 
@@ -1318,6 +1316,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
     if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
     else      { tokb = s * (int)A.q_len; qlen = (int)A.q_len; }
     const int ctx = A.seqused[s];
+    /* The launch keeps qlen * gqa within the block's Cols columns. */
     const int npos = imin(Cols, imax(0, qlen) * gqa);
     if (npos <= 0) return;
 
@@ -1495,7 +1494,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                 }
             }
         }
-        /* Stage rel_proj columns [d_min .. d_min + Cols + 14] (plus zero tail for DR16 WMMA). */
+        /* Stage rel_proj columns [d_min .. d_min + Cols + 14] (plus zero tail row for DR16 WMMA). */
         const int d_min = qbase - (k0 + 15);
         const int d_max = plast - k0;
         const bool need_rp = tok && d_max >= 0 && d_min < (int)A.extent;
@@ -1788,15 +1787,14 @@ struct RelDirStage {
     bool     ok;
 };
 
-template <int Threads = kDirThreads>
 __device__ __forceinline__ void rel_dir_body(RelArgs A) {
     constexpr int SLOT = 2 * kHd + 4;
-    constexpr int Cols = 2 * 16;
+    constexpr int Cols = kVfyCompactCols;
     /* A wave's rel_proj columns (32 rows of 24 shorts) and then its bias window (16 x 33 floats) in one
      * region: the columns are dead once the bias WMMAs have read them. Little LDS keeps many one-wave
      * blocks resident on a WGP. */
     union RelDirLds { uint16_t rp[32][24]; float bias[16][33]; };
-    alignas(16) __shared__ RelDirLds s_lds[Threads / 32];
+    alignas(16) __shared__ RelDirLds s_lds[kDirThreads / 32];
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int gqa = (int)A.gqa;
@@ -1865,10 +1863,7 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
         const int b = (kt < kt1 && lb < A.max_blocks && k0 < hi) ? A.bt[(long long)s * A.bt_rs + lb] : -1;
         return __builtin_amdgcn_readfirstlane(b);   /* one table entry for the whole wave: keep it in an SGPR */
     };
-    auto need_rp_of = [&](int k0) __attribute__((always_inline)) {
-        return (plast - k0) >= 0 && (qbase - (k0 + 15)) < (int)A.extent;
-    };
-    auto fetch = [&](RelDirStage& st, int kt, int blk) __attribute__((always_inline)) {
+    auto fetch = [&](RelDirStage& st, int blk) __attribute__((always_inline)) {
         st.ok = blk >= 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) st.k[j] = make_uint4(0u, 0u, 0u, 0u);
@@ -1889,9 +1884,8 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
 
     auto compute = [&](const RelDirStage& st, int kt) __attribute__((always_inline)) {
         const int k0 = lo_a + kt * 16;
-        const bool tok = st.ok;
-        const bool need_rp = tok && need_rp_of(k0);
         const int d_min = qbase - (k0 + 15);
+        const bool need_rp = st.ok && (plast - k0) >= 0 && d_min < (int)A.extent;
 
         rel_v8f b0 = {}, b1 = {};
         if (need_rp) {
@@ -1945,10 +1939,10 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e)
-            sacc[e] *= (float)__builtin_bit_cast(_Float16, (unsigned short)(scw[e] & 0xffffu));
+            sacc[e] *= rel_f16_bits(scw[e]);
 
         float sv[8], mx = -__builtin_inff();
-        const bool interior = rval && tok && k0 >= lo && (k0 + 15) < hi &&
+        const bool interior = rval && st.ok && k0 >= lo && (k0 + 15) < hi &&
                               (!causal || (k0 + 15) <= pos) &&
                               (window <= 0 || (pos - k0 < window && (causal || (k0 + 15) - pos < window)));
         bool fast = false;
@@ -1974,7 +1968,7 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int kk = k0 + 8 * h + e;
-                bool vis = rval && tok && kk >= lo && kk < hi;
+                bool vis = rval && st.ok && kk >= lo && kk < hi;
                 if (causal) vis = vis && kk <= pos;
                 if (window > 0) vis = vis && (pos - kk < window) && (causal || kk - pos < window);
                 if (vis) {
@@ -2007,7 +2001,7 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const float pe = (float)pf[e];
-            const float vs = (float)__builtin_bit_cast(_Float16, (unsigned short)(scw[e] >> 16));
+            const float vs = rel_f16_bits(scw[e] >> 16);
             pf[e] = pe != 0.0f ? (_Float16)(pe * vs) : (_Float16)0.0f;
         }
         if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
@@ -2029,14 +2023,14 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
     {
         RelDirStage sa, sb_;
         int bA = block_of(kt0), bB = block_of(kt0 + 1);
-        if (kt0 < kt1) fetch(sa, kt0, bA);
+        if (kt0 < kt1) fetch(sa, bA);
         for (int kt = kt0; kt < kt1; kt += 2) {
             bA = block_of(kt + 2);
-            if (kt + 1 < kt1) fetch(sb_, kt + 1, bB);
+            if (kt + 1 < kt1) fetch(sb_, bB);
             compute(sa, kt);
             if (kt + 1 < kt1) {
                 bB = block_of(kt + 3);
-                if (kt + 2 < kt1) fetch(sa, kt + 2, bA);
+                if (kt + 2 < kt1) fetch(sa, bA);
                 compute(sb_, kt + 1);
             }
         }
@@ -2089,12 +2083,12 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
 template <class CH>
 __global__ __launch_bounds__(kDirThreads) void rel_dir_kernel(RelArgs A) {
     if (CH::on) r4d_chain_wait();
-    rel_dir_body<>(A);
+    rel_dir_body(A);
     if (CH::on) r4d_chain_done();
 }
 
 static inline int64_t rel_scratch_bytes() {
-    return kRelVerifyPartSlots * kRelPartBytes;
+    return (int64_t)kRelVerifyPartSlots * (kHd + 4) * (int64_t)sizeof(float);
 }
 
 /* Last decode launch's split count, for the device test. 0 if that launch did not take this path. */
@@ -2121,26 +2115,22 @@ static int rel_decode_splits(int pairs, int span, int wgps) {
     return ns < 1 ? 1 : ns;
 }
 
-static int rel_compact_min(int wgps);
-
-/* Packed verify partials are (row, KV head, split, head) slots. On a long batch with at least
- * one block per WGP before splitting, let the extra scratch fill the card and shorten the longest
- * tile walks. Keep the original budget for short spans and lightly batched verifies. */
+/* Packed verify split count. Its partials are (row, KV head, split, head) slots, so the scratch
+ * that holds kRelPartBudget slots of kMaxGqa heads bounds the splits at rows * kv_heads * gqa. A
+ * long verify (the compact band, or past kRelShortVerifySpan keys with a block a WGP before
+ * splitting) may use kRelVerifyPartSlots instead, so the splits fill the card and shorten the
+ * longest tile walks. A split keeps sixteen 16-key tiles, and `blocks_per_wgp` blocks a WGP is the
+ * fill (eight 256-thread blocks, more for the compact band's 128-thread ones). */
 static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads, long long gqa,
-                             long long span, int wgps, int64_t scratch_bytes, bool compact,
-                             int blocks_per_wgp_override = 0) {
+                             long long span, int wgps, bool compact, int blocks_per_wgp) {
     const long long slots = rows * kv_heads * gqa, blocks = n_seq * kv_heads;
     if (slots <= 0 || blocks <= 0 || span <= 1) return 1;
     const int cards = wgps > 0 ? wgps : 32;
-    const int64_t available = scratch_bytes / kRelPartBytes;
-    const int limit = span > kRelShortVerifySpan && (blocks >= cards || (compact && blocks >= rel_compact_min(wgps)))
-                      ? kRelVerifyPartSlots : kRelPartSlots;
-    long long ns = (available < limit ? available : limit) / slots;
+    const bool wide = compact || (span > kRelShortVerifySpan && blocks >= cards);
+    long long ns = (wide ? (long long)kRelVerifyPartSlots : (long long)kRelPartBudget * kMaxGqa) / slots;
     if (ns > kRelMaxSplit) ns = kRelMaxSplit;
     const long long by_work = ((span + 15) / 16) / 16;
     if (ns > by_work) ns = by_work;
-    const int blocks_per_wgp = blocks_per_wgp_override > 0 ? blocks_per_wgp_override
-                             : compact ? kRelBlocksPerWgp : kRelBlocksPerWgp / 2;
     const long long by_fill = ((long long)cards * blocks_per_wgp + blocks - 1) / blocks;
     if (ns > by_fill) ns = by_fill;
     return ns < 1 ? 1 : (int)ns;
@@ -2154,13 +2144,6 @@ static void launch_vfy(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) 
         R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, Cols, R4dUnchained>), grid, dim3(kVfyThreads<Cols>), hs, A);
 }
 
-/* RADIANCE_REL_VARIANT, read once: which kernel serves the compact band (full-attention i8 verify
- * of at most 32 columns over a long span).
- *   0  the LDS-staged compact kernel (default; the code path of the previous round, unchanged)
- *   1  rel_dir_kernel, no LDS staging, the compact kernel's split count (8 at C8 / 64 blocks)
- *   2  rel_dir_kernel, 10 splits at C8: 640 one-wave blocks, the 5 waves a SIMD the chained form's 242 VGPRs allow
- *   3  rel_dir_kernel, 16 splits at C8 (the scratch budget caps it at 16 for 16 rows, 4 for 64)
- * Variants 2 and 3 raise the grid-fill target to 20 / 32 blocks a WGP (compact's is 16). */
 /* RADIANCE_REL_COMPACT_MIN, read once: the block count (sequences x KV heads) from which a long i8 verify
  * takes the compact band and its split budget. Unset or 0 keeps the rule of one block a WGP (four sequences at
  * 8 KV heads on a 32-WGP card); 1 lets a single sequence take it. Opt-in: timed on gfx1201 only, where one
@@ -2168,12 +2151,20 @@ static void launch_vfy(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) 
 static int rel_compact_min(int wgps) {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_REL_COMPACT_MIN");
-        const int x = e ? std::atoi(e) : 0;
-        return x > 0 ? x : 0;
+        return e ? std::atoi(e) : 0;
     }();
     return v > 0 ? v : (wgps > 0 ? wgps : 32);
 }
 
+/* RADIANCE_REL_VARIANT, read once: which kernel serves the compact band (full-attention i8 verify
+ * of at most 32 columns over a long span). Split counts are for 8 sequences of 2 rows (64 blocks,
+ * 16 rows), the shape adaptive depth 1 gives:
+ *   0  the LDS-staged compact kernel (default)
+ *   1  rel_dir_kernel, no LDS staging, the compact kernel's split count (8)
+ *   2  rel_dir_kernel, 10 splits: 640 one-wave blocks, the 5 waves a SIMD the chained form's 242 VGPRs allow
+ *   3  rel_dir_kernel, 16 splits
+ * Variants 2 and 3 raise the grid-fill target to 20 / 32 blocks a WGP (compact's is 16); the
+ * scratch budget caps every variant, at 16 splits for 16 rows and 4 for 64. */
 static int rel_variant() {
     static const int v = [] {
         const char* e = std::getenv("RADIANCE_REL_VARIANT");
@@ -2344,11 +2335,12 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
             long long ns = 1;
             const int variant = compact ? rel_variant() : 0;
             if (packed)
-                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count, a->scratch_bytes, compact,
-                                       variant == 2 ? 20 : variant == 3 ? 32 : 0);
+                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count, compact,
+                                       !compact ? kRelBlocksPerWgp / 2 : variant == 2 ? 20
+                                       : variant == 3 ? 32 : kRelBlocksPerWgp);
             else if (rows <= 32 && pairs > 0 && pairs < 128)
                 ns = rel_decode_splits((int)pairs, (int)span, a->wgp_count);
-            if (ns > 1 && (!a->scratch || a->scratch_bytes < kRelPartSlots * kRelPartBytes ||
+            if (ns > 1 && (!a->scratch || a->scratch_bytes < rel_scratch_bytes() ||
                            !rad_ptr_aligned(a->scratch, 16)))
                 ns = 1;
 

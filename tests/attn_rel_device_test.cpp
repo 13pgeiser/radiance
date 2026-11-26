@@ -175,7 +175,7 @@ int launch(const Case& c, const Data& d, const Bufs& b, int (*fn)(const RadArgs*
 
     Params P;
     const int qmax = *std::max_element(c.qlen.begin(), c.qlen.end());
-    P.i("q_len", c.q_bound ? c.q_bound : qmax);
+    P.i("q_len", c.q_bound ? c.q_bound : c.cu ? qmax : c.qlen[0]);
     P.i("head_dim", HD); P.i("gqa", c.gqa); P.i("block_size", BS); P.i("causal", 1);
     P.i("window", c.window); P.s("q_dtype", "bf16"); P.s("kv_dtype", c.i8 ? "i8" : "bf16");
     P.i("n_head", d.nh); P.i("max_seqs", d.n_seq); P.i("d_rel", DR); P.i("extent", E);
@@ -334,13 +334,9 @@ int main(int argc, char** argv) {
             continue;
         }
         hipcheck(hipDeviceSynchronize(), "sync");
-        int splits = -1;
-        bool splits_ok = true;
-        {
-            auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_splits"));
-            splits = last ? last() : -1;
-            splits_ok = c.want_splits < 0 || splits == c.want_splits;
-        }
+        auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_splits"));
+        const int splits = last ? last() : -1;
+        const bool splits_ok = c.want_splits < 0 || splits == c.want_splits;
         if (scratch) (void)hipFree(scratch);
         const double e = rel_l2(ref_out, dout.get());
         /* A zero reference would match a zero card output for free: it must be a real answer. */

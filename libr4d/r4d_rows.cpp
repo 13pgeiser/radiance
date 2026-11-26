@@ -8211,9 +8211,10 @@ R4D_WINSINK_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and o
 #undef R4D_WINSINK_ROW
 
 /* attn_paged_rel (Inkling 2's attention, r4d_attn_rel.hip): head_dim 128 at gqa 1, 2, 3, 4 and 8,
- * bf16 or int8 cache, any window (0 is full) and causal or not. The rows share one dispatcher. */
-#define R4D_REL_ROW(G, KVN, KVS, C, KVDOC, SUFFIX)                                                 \
-{ "attn_rel_h128_gqa" #G "_" #KVN SUFFIX, "attn_paged_rel", "attn",                                \
+ * bf16 or int8 cache, any window (0 is full) and causal or not. One plain kernel serves every
+ * q_len and gqa, so each geometry's row shares its launch and differs only in its constraints. */
+#define R4D_REL_ROW(G, KVN, KVS, C, KVDOC)                                                         \
+{ "attn_rel_h128_gqa" #G "_" #KVN, "attn_paged_rel", "attn",                                       \
   "paged attention with a relative-position bias and a sink logit per row; a workgroup a (row, "  \
   "head) pair, one thread a dimension",                                                            \
   "head_dim 128, " #G " queries per kv head, paged block 16, any q_len, varlen, any window",       \
@@ -8222,16 +8223,18 @@ R4D_WINSINK_ROW(128, 16, i8kv, i8, cWinH128G16I8, "int8 (an f16 scale of K and o
   ROW(C), NOTUNE,                                                                                  \
   nullptr, nullptr, r4d_rad_attn_rel_h128_##KVS, r4d_rad_attn_rel_scratch, nullptr, nullptr,     \
   r4d_shape_attn_paged_rel, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
-#define R4D_REL_PAIR(G, C, SUFFIX)                                                                 \
-    R4D_REL_ROW(G, bf16kv, bf16kv, C##Bf16, "bf16", SUFFIX)                                        \
-    R4D_REL_ROW(G, i8kv, i8kv, C##I8, "int8 (an f16 scale of K and of V per token and head)", SUFFIX)
-R4D_REL_PAIR(1, cRelG1, "")
-R4D_REL_PAIR(2, cRelG2, "")
-R4D_REL_PAIR(3, cRelG3Short, "_short")
-R4D_REL_PAIR(3, cRelG3, "")
-R4D_REL_PAIR(4, cRelG4, "")
-R4D_REL_PAIR(8, cRelG8, "")
-#undef R4D_REL_PAIR
+R4D_REL_ROW(1, bf16kv, bf16kv, cRelG1Bf16, "bf16")
+R4D_REL_ROW(1, i8kv, i8kv, cRelG1I8, "int8 (an f16 scale of K and of V per token and head)")
+R4D_REL_ROW(2, bf16kv, bf16kv, cRelG2Bf16, "bf16")
+R4D_REL_ROW(2, i8kv, i8kv, cRelG2I8, "int8 (an f16 scale of K and of V per token and head)")
+R4D_REL_ROW(3, bf16kv_short, bf16kv, cRelG3ShortBf16, "bf16")
+R4D_REL_ROW(3, i8kv_short, i8kv, cRelG3ShortI8, "int8 (an f16 scale of K and of V per token and head)")
+R4D_REL_ROW(3, bf16kv, bf16kv, cRelG3Bf16, "bf16")
+R4D_REL_ROW(3, i8kv, i8kv, cRelG3I8, "int8 (an f16 scale of K and of V per token and head)")
+R4D_REL_ROW(4, bf16kv, bf16kv, cRelG4Bf16, "bf16")
+R4D_REL_ROW(4, i8kv, i8kv, cRelG4I8, "int8 (an f16 scale of K and of V per token and head)")
+R4D_REL_ROW(8, bf16kv, bf16kv, cRelG8Bf16, "bf16")
+R4D_REL_ROW(8, i8kv, i8kv, cRelG8I8, "int8 (an f16 scale of K and of V per token and head)")
 #undef R4D_REL_ROW
 
 /* DSpark's shared-anchor mask is intentionally a distinct op/kernel family, not an accepted
