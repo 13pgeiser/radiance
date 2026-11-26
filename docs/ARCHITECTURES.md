@@ -23,6 +23,7 @@ plugin claims.
 | `arch/clef_fp8` | `clef` | `fp8_e4m3` | the same over `qwen35_fp8`'s trunk |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert (`data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe`) or an AutoRound int4 release (`qwen4exp-autoround-i8-hc8m.recipe`) |
 | `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash: four mHC streams, 34 KDA and 11 sparse MLA layers, 288 experts at top-8; IQR-V4 experts and IQ8R trunk via `data/recipes/glm53-iqr-v4.recipe`, KDA kept bf16. IQ8R serves head form without MTP; bf16/fp8 KV, or i8 through `plugin/glm`. Pictures through `arch/common/rad_block_glm_vision.h` |
+| `arch/ernie55` | `ernie55` | *(empty)* | ERNIE-5.5-Flash-Preview: four mHC residual streams (`eps` outside sqrt, learned `hc_head`) over 37 hyper-compressed attention (HCA, 128-token non-overlapping blocks + 128 window + VHA + grouped `wo_a` + gate) and 6 sparse MLA layers with a token-level NeoX-then-Hadamard DSA indexer (`{7,14,21,28,35,42}`), layer 0 dense SiTU-GLU then 42 latent MoE layers (512 byte-exact MXFP4 experts at top-10 in 2048 latent, split-feature sigmoid router, shared expert), `multimax` logits epilogue; IQ8R trunk (`data/recipes/ernie55-iq8r.recipe`), `bf16` KV |
 | `arch/deepseek41` | `deepseek41` | *(empty)* | DeepSeek-V4.1-Flash: four hyper-connection streams over latent attention with a sliding window and a two-level sparse top-k of compressed keys, sqrt(softplus)-routed experts with a shared one, Engram n-gram lookups, a DSpark drafter and a vision tower; GGUF blocks of any type the `*_ggml` ops read (a GGUF import, or the release converted with `data/recipes/deepseek41-ud-iq1s.recipe`); bf16 or exact block-scaled fp8 KV; TP1 to TP4 |
 | `arch/bailing_hybrid` | `bailinghybrid` | *(empty)* | Ling-3.0-flash and its fine-tunes (Ling-3.0-flash-Sante) from the bf16 checkpoint: 35 KDA and 7 dense latent-attention (MLA) layers with a rotary part and a head-wise gate, 512 experts at top-8 under group-limited sigmoid routing with an ungated shared expert, the routed experts as the recipe stores them (`data/recipes/ling3-w4a8-rtn.recipe`); its MTP layer is a serial drafter; Ling-3.0-tiny from its bf16 checkpoint with an IQ8R trunk and rotated int8 experts (`data/recipes/ling-3.0-tiny-iq8r.recipe`, TP1/2), and flash on the same trunk with rotated four-bit experts (`data/recipes/ling-3.0-flash-iq8r-w4nl64.recipe`; its clamped layers clamp, then quantise); bf16 KV |
 | `arch/bailing_hybrid_gguf` | `bailinghybrid` | `gguf_ftype_25` | Ling-3.0-tiny (24 layers, MLA every fourth with a 256-wide query LoRA, 128 experts of 512 at top-8) as the IQ4_NL GGUF release, its experts re-quantised by `data/recipes/ling-3.0-tiny-iq4.recipe`; no MTP; bf16 KV |
@@ -3552,3 +3553,70 @@ VAE       latent / scale_factor, post_kl 64 -> 1024, 16 self-attention blocks (q
 geometry  a point's [x | sin | cos] at 8 octaves (51 values, f32, point_fourier), query_proj, one
           cross-attention block over the latent rows (its own MLP), ln_post (eps 1e-5), a logit
 ```
+
+---
+
+# `ernie55`: ERNIE-5.5-Flash-Preview
+
+`arch/ernie55` serves Baidu's `ERNIE-5.5-Flash-Preview` (`model_type: ernie5_5_moe`), claiming the
+empty descriptor. Trunk linears are stored as **IQ8R** (`data/recipes/ernie55-iq8r.recipe`: rotated
+int8 codes under a 128-wide Walsh-Hadamard transform with a u8 scale per 256 of K under a bf16 row
+scale, served at `i8a8h` group 256), while the 512 routed experts per MoE layer stay byte-exact OCP
+MXFP4 (`fp4_e2m1*e8m0[1x32]`, served W4A8 against per-32 `ue8m0` E4M3 activations as Baidu trained
+them). Block-FP8 trunk containers are refused at load with a message pointing to
+`data/recipes/ernie55-iq8r.recipe`.
+
+```
+43 layers, hidden 4096, vocab 201216 (untied bf16 embed_tokens and lm_head), rms_norm_eps 1e-6
+mHC       4 residual streams (16384 wide), 20 Sinkhorn iterations, hc_eps 1e-6 OUTSIDE sqrt;
+          initial embed replicated 4x along stream dim; final learned hc_head contraction -> norm
+layers    37 HCA layers (0..42 \ {7, 14, 21, 28, 35, 42}) + 6 DSA MLA layers ({7, 14, 21, 28, 35, 42})
+  HCA     64 query heads x 512 over 1 MQA KV head of 512 (q_lora 1024 with q_layernorm, kv 512 with
+            kv_layernorm); weightless per-head Q RMSNorm; interleaved GPT-J YaRN RoPE on trailing
+            [448:512] (theta 160000, factor 16, orig 65536, beta 32/1, mscale 1.0); softmax scale
+            512^-0.5 with F32 attn_sink[64]; KV = complete 128-token compressed blocks (OVERLAP=0:
+            softmax(wgate(x) + ape[128,512]) pooling of wkv(x), compressor norm, YaRN GPT-J RoPE at
+            pos = 128 * j, visible iff j < floor((p+1)/128)) U trailing 128 raw window [max(0,p-127), p];
+            inverse YaRN RoPE -> VHA postmix (rank 16) -> 8-group wo_a (4096->1024) * sigmoid(gate_proj(c_q)) -> o_proj
+  DSA     64 query heads x (192 nope + 64 rope) over 512 latent + 64 rope MQA KV (q_lora 1024,
+            plain GPT-J RoPE theta 8e6); token-level indexer (wq_b 64x128 + wk bf16 -> LayerNorm(bias)
+            -> NeoX RoPE [0:64] -> WHT128 -> pow2 E4M3; top-2048 remote + 128 window); absorbed MLA
+            (w_stride 448: 192 absorb, 256 expand) with BF16 softmax_offset, scale 1/16 -> VHA -> sigmoid gate -> o_proj
+  FFN     layer 0 dense SiTU-GLU (hidden 14336, gate_cap 4.0, up_cap 25.0);
+          layers 1..42 latent MoE: split-feature bf16 router [gate | gate_1] -> top-10 of 512
+            (sum of sigmoids + correction bias, unbiased renormalised * per-expert scale),
+            ungated 2048-wide SiTU shared expert on raw 4096 input, fc1 (4096->2048) -> MXFP8 (32/ue8m0)
+            -> 512 MXFP4 SiTU experts -> all_reduce(2048) -> latent_norm -> fc2 (2048->4096) + shared
+logits    multimax over f32 logits (piecewise rational compression, 4 ranges/ts)
+```
+
+**KV groups.** Five replicated BF16/U8 groups: HCA raw window (`RAD_KV_WINDOW`, 128 tokens, block 16),
+HCA compressor ring (`RAD_KV_LINEAR`, 128 rows x 1024 bf16), HCA compressed entries (`RAD_KV_FULL`,
+block 128, dense read), DSA latent (`RAD_KV_FULL`, 576 bf16, block 16), DSA index (`RAD_KV_FULL`,
+132 U8 bytes = 128 E4M3 + f32 scale, block 16, dense read).
+
+**Calibration (`--calib-dir`).** Records full `f32` upper-triangle input Hessians for every trunk
+linear across layers (`o_mix` columns for `wo_a` staged through a `[max_tok, 4096]` buffer),
+allowing GPTQ IQ8R conversion directly from a bootstrapped RTN IQ8R container (see header of
+`data/recipes/ernie55-iq8r.recipe`, `scripts/calib_st2gram.py`, `scripts/ernie55_iq8r_hybrid.py`).
+
+Traps:
+
+1. **mHC & `hc_head` use `eps` OUTSIDE sqrt:** `1 / (sqrt(mean(x^2)) + 1e-6)`, NOT `rsqrt(mean(x^2) + eps)`.
+2. **Transposed HF weights:** `mapping_proj.weight` (`[16384, 24]`) and `hc_head_fn` (`[16384, 4]`)
+   are stored transposed relative to `[out, in]`.
+3. **Key without `.weight`:** `self_attn.linear_o_group_proj` omits `.weight`.
+4. **H vs D attention asymmetry:** HCA has weightless per-head Q RMSNorm, YaRN RoPE `160k` on
+   `[448:512]`, inverse RoPE on output, 8-group `wo_a`, and F32 `attn_sink`; DSA has no per-head Q
+   norm, plain RoPE `8e6` on `[192:256]`, no inverse RoPE, no `wo_a`, and BF16 `softmax_offset`.
+5. **DSA indexer NeoX RoPE BEFORE Hadamard:** Leading `[0:64]` partial NeoX RoPE runs before the
+   orthonormal 128-pt Sylvester WHT, `k_norm` is `LayerNorm` with bias, and window `[max(0, p-127), p]`
+   always attends directly outside top-2048 remote selection.
+6. **HCA compressor boundary (`OVERLAP = 0`):** `ape [128, 512]` pools complete 128-token blocks
+   only when `(p + 1) >= 128 * (j + 1)`, rotating block `j` at `pos = 128 * j`.
+7. **MoE shared expert & routing order:** `shared_experts` and dual `gate`/`gate_1` take the raw
+   4096-wide normed input (not the 2048-wide latent); `norm_topk_prob` divides by `sum + 1e-20`
+   before multiplying by `routed_scaling_factor_param[512]`.
+8. **Non-128-aligned `kv_a_proj_with_mqa`:** `[0, 512)` is IQ8R `attn_kv_a_lat` and `[512, 576)` is
+   cast to BF16 `attn_kv_a_rope`.
+

@@ -222,7 +222,6 @@ at once. Run it before adding a kernel plugin; the loader names only the first c
 | `silu_mul` | `M`(range) `n` `dtype` | `gate_up` → `y` (splits `[M,2n]` into gate·up) |
 | `situ_mul` | `M`(range) `n` `dtype` `gate_cap`:f64/opt `up_cap`:f64/opt | `gate_up` → `y` (splits `[M,2n]` into SiTU(gate, up): `capped(gate)·sigmoid(gate)·capped(up)`, a cap of 0 none) |
 | `swiglu_clamped` | `M`(range) `n` `limit`:f64 `dtype` | `gate_up` → `y` |
-| `situ_mul` | `M`(range) `n` `dtype` `gate_cap`:f64/opt `up_cap`:f64/opt | `gate_up` → `y` |
 | `swiglu_step` | `M`(range) `n` `limit`:f64 `dtype` | `gate_up` → `y` |
 | `mul_weight` | `M`(range) `n` `dtype` `scalar`/opt | `x`, `w`w → `y` (w one element or one row) |
 | `act_mul` | `M`(range) `n` `act` `dtype` | `a`, `b` → `y` (act(a)·b, two operands) |

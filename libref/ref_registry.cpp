@@ -141,6 +141,8 @@ static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec pMhcPre[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
     P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
+static const RadParamSpec pMhcMix[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
+    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_STR("dtype") };
 static const RadOperandSpec oMhcPre[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
     OUT("x"), OUT("post"), OUT("comb") };
 static const RadParamSpec pMhcPrePartial[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
@@ -1502,7 +1504,7 @@ static const RadOpSchema kSchemas[] = {
   "out must not alias h. No normalization of the residual stream." },
 { "mhc_contract", ARR(pHcWrite), ARR(oMhcContract),
   "x[i] = mean over hc streams h[stream,i], rounded once to dtype." },
-{ "mhc_mix", ARR(pMhcPre), ARR(oMhcMix),
+{ "mhc_mix", ARR(pMhcMix), ARR(oMhcMix),
   "mhc_pre without the collapse: the same RMS-scaled projection, gates and Sinkhorn mixing, with "
   "the pre gates written to `pre` (f32 [M, hc]) instead of collapsing h. For models that collapse "
   "a sublayer's input with gates an earlier sublayer computed (DeepSeek-V4.1); mhc_collapse "

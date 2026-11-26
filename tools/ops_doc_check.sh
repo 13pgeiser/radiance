@@ -37,8 +37,7 @@ function t_opd(t,   q,w,io) {
     if (sub(/:inout$/, "", t)) io = ":inout"
     sub(/:(in|out)$/, "", t); return t w io q }
 # ---- doc notation: `name` followed by its annotations -------------------------------------
-# POSIX awk only: mawk, the default awk of Debian and Ubuntu, has no gensub. (No apostrophe
-# may appear anywhere in this program: it is single-quoted, and one would end it early.)
+# POSIX awk only: mawk, Debian's and Ubuntu's default awk, has no gensub.
 function trim(t) { sub(/^ +/, "", t); sub(/ +$/, "", t); return t }
 function d_name(t,   a) { a = index(substr(t, 2), "`"); return substr(t, 2, a - 1) }
 function d_rest(t,   a) { a = index(substr(t, 2), "`"); return substr(t, a + 2) }

@@ -73,7 +73,7 @@ struct RecMap {
     std::vector<int>         src_index;   /* RadNameMap::src_index, one per source */
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
-                  bool dense = false; };
+                  bool dense = false; size_t decl_op = 0; };
 struct RecIssue {
     rad_op                  op = 0;
     std::vector<RadOperand> opd;
@@ -283,11 +283,27 @@ extern "C" int rad_op_declared(RadBuilder* b, const char* op) {
 
 extern "C" rad_kvgroup rad_decl_kv_group(RadBuilder* b, const char* name,
                                          const RadKVGroupDecl* d) {
-    b->kv_groups.push_back({name, *d, false});
+    RecKV k{name, *d, false, false, false, b->ops.size()};
+    b->kv_groups.push_back(k);
     return (rad_kvgroup)b->kv_groups.size();
 }
 
-extern "C" int64_t rad_kv_block_size(RadBuilder* b, rad_kvgroup g) { (void)g; return b->kv_block; }
+extern "C" int64_t rad_kv_block_size(RadBuilder* b, rad_kvgroup g) {
+    if (b && g > 0 && g <= b->kv_groups.size()) {
+        const size_t begin = b->kv_groups[g - 1].decl_op;
+        const size_t end = g < b->kv_groups.size() ? b->kv_groups[g].decl_op : b->ops.size();
+        for (size_t i = begin; i < end; ++i) {
+            if (b->ops[i].op == "attn_paged" || b->ops[i].op == "attn_paged_sink" ||
+                b->ops[i].op == "attn_paged_tree")
+                return b->kv_block;
+            for (const auto& p : b->ops[i].p) {
+                if (p.key == "block_size" && p.kind == RAD_P_INT && p.ival > 0)
+                    return p.ival;
+            }
+        }
+    }
+    return b ? b->kv_block : 0;
+}
 
 extern "C" int64_t rad_kv_layer_bytes(RadBuilder* b, rad_kvgroup g) {
     if (!b || !g || g > b->kv_groups.size()) return 0;

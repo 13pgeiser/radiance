@@ -1,0 +1,551 @@
+/* ernie55 -- ERNIE-5.5-Flash (`model_type: ernie5_5_moe`) served with an IQ8R trunk (rotated int8
+ * codes at group 256) and byte-exact OCP MXFP4 routed experts (data/recipes/ernie55-iq8r.recipe):
+ * four mHC residual streams over 37 HCA layers (heavily compressed attention: one entry per 128
+ * tokens plus a 128-token window) and 6 DSA layers (absorbed MLA over a token-level indexer's top
+ * 2048 plus the window), a dense SiTU layer 0 and 42 latent MoE layers (512 MXFP4 experts at top 10
+ * in a 2048-wide latent, W4A8 as Baidu trained them), and a multimax logit head.
+ * docs/ARCHITECTURES.md describes the model and its traps; the bundled DSpark drafter is not
+ * declared yet.
+ *
+ * The blocks live in arch/common (installed as <arch/...>), one a file:
+ *
+ *   rad_block_glm_mhc.h      ManifoldConn  the four-stream residual read and write (eps outside)
+ *   rad_block_ernie_hca.h    ErnieHca      the 37 HCA layers, their window, entries and compressor
+ *   rad_block_ernie_dsa.h    ErnieDsa      the 6 DSA layers, their latent and index caches
+ *   rad_block_ernie_moe.h    ErnieDense    layer 0's SiTU feed-forward
+ *                            ErnieMoe      the latent MoE of layers 1-42
+ *
+ * Tensor parallelism: the trunk is replicated on every rank and the routed experts are expert
+ * parallel, whole experts, 512 / world of them a rank. The only collective of a layer is the
+ * all-reduce of the routed experts' 2048-wide latent sum, before its norm; the vocabulary is
+ * row-sharded with one all-reduce after the lookup. On cards without peer access every collective
+ * goes through host memory, so this layout trades replicated attention reads for no attention
+ * collective (docs/ARCHITECTURES.md).
+ *
+ * This file declares the buffers the blocks share, places the blocks and issues the step's order.
+ * Declaration order is liveness, and the issue order is the recorded pass, so both are kept as they
+ * read here. This plugin uses only the public ABI and the installed common headers. */
+#include <arch/rad_block_glm_mhc.h>
+#include <arch/rad_block_ernie_hca.h>
+#include <arch/rad_block_ernie_dsa.h>
+#include <arch/rad_block_ernie_moe.h>
+#include <arch/rad_calib_full.h>
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+
+namespace ernie55 {
+using namespace rad::arch;
+
+constexpr int64_t kLayers = 43, kEmbd = 4096, kStreams = 4, kVocab = 201216, kExperts = 512;
+/* Layers 7, 14, 21, 28, 35 and 42 are DSA (`compress_ratios` -2); the rest HCA (128). */
+inline bool is_dsa(int l) { return l > 0 && l % 7 == 0; }
+
+struct Layer {
+    bool dsa = false;
+    ManifoldConn attn_hc{}, ffn_hc{};
+    rad_weight attn_gain = 0, ffn_gain = 0;
+    rad_op attn_norm = 0, attn_quant = 0, ffn_norm = 0, ffn_quant = 0;
+    ErnieHca hca{};
+    ErnieDsa sparse{};
+    ErnieDense dense{};
+    ErnieMoe moe{};
+    /* The layer's calibration inputs (CalibFull sites), -1 where this run records none here: the
+     * attention block's input, the query latent, wo_a's eight group inputs, the gated product
+     * (o_proj's input), the feed-forward's input, the shared expert's and latent_out's inputs, and
+     * layer 0's dense down input. */
+    int cs_in = -1, cs_cq = -1, cs_wo[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }, cs_gated = -1,
+        cs_ffn = -1, cs_sff = -1, cs_ln = -1, cs_dff = -1;
+};
+struct Model {
+    Names nm{};
+    Geom g{};
+    std::vector<Layer> layers;
+    /* The streams and the step's stream-wide buffers. */
+    rad_buf h0 = 0, h1 = 0, x = 0, y = 0, post = 0, comb = 0, final_hidden = 0, logit_input = 0,
+            logits = 0;
+    /* The normalised layer input and its rotated int8 codes (group 256), read by every block. */
+    ActQ act{};
+    ErnieHca::Config hca_cfg{};
+    ErnieHca::Wire hw{};
+    ErnieHca::Caches hca_caches{};
+    ErnieDsa::Wire dw{};
+    ErnieDsa::Caches dsa_caches{};
+    ErnieDense::Wire fw{};
+    ErnieMoe::Config moe_cfg{};
+    ErnieMoe::Wire mw{};
+    rad_weight token = 0, head = 0, final_gain = 0, hc_fn = 0, hc_scale = 0, hc_base = 0,
+               mm_r = 0, mm_t = 0;
+    rad_op embed = 0, embed_ar = 0, expand = 0, contract = 0, norm = 0, gather = 0, head_op = 0,
+           multimax = 0;
+    /* --calib-dir: the whole Hessian of every trunk linear's input over a --calib-corpus run. The
+     * routed experts' inputs (512 a layer) are not recorded. */
+    CalibFull calib;
+    /* wo_a's group inputs are columns of o_mix, which gram_accum reads whole rows of: each is
+     * copied into this [max_tok, 4096] stage first. */
+    rad_buf calib_stage = 0;
+    rad_op  calib_copy = 0;
+};
+static std::unique_ptr<Model> models[MAX_SLOTS];
+static thread_local std::unique_ptr<Model> probe_model;
+
+static int64_t cfg(const RadModelMeta* m, const char* key, int64_t fallback) {
+    return rad_meta_geti(m, key, fallback);
+}
+static rad_op copy(RadBuilder* b, const Geom& g, rad_buf x, rad_buf y) {
+    return rw(b,
+              RAD_OP(b, "cast",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", kEmbd),
+                                RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
+                     RAD_NOWEIGHTS),
+              { x }, { y });
+}
+static rad_op rmsnorm(RadBuilder* b, const Geom& g, rad_weight w, rad_buf x, rad_buf y) {
+    return rw(b,
+              RAD_OP(b, "rmsnorm",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", kEmbd),
+                                RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                     RAD_WEIGHTS(w)),
+              { x }, { y });
+}
+static rad_op quant(RadBuilder* b, const Geom& g, const ActQ& a) {
+    return decl_trunk_quant(b, g.max_tok, kEmbd, a);
+}
+
+/* ------------------------------------------------------------------ the shared activations */
+static int stream_buffers(RadBuilder* b, Model& m) {
+    auto& g = m.g;
+    auto& nm = m.nm;
+    const int64_t T = g.max_tok;
+    m.h0 = decl_b(b, nm.f("manifold"), RAD_BF16, { T, kStreams * kEmbd });
+    m.h1 = decl_b(b, nm.f("manifold_mid"), RAD_BF16, { T, kStreams * kEmbd });
+    m.x = decl_b(b, nm.f("collapsed"), RAD_BF16, { T, kEmbd });
+    m.y = decl_b(b, nm.f("block_out"), RAD_BF16, { T, kEmbd });
+    m.post = decl_b(b, nm.f("post"), RAD_F32, { T, kStreams });
+    m.comb = decl_b(b, nm.f("mix"), RAD_F32, { T, kStreams * kStreams });
+    m.act.x = decl_b(b, nm.f("normalized"), RAD_BF16, { T, kEmbd });
+    RAD_ARCH_TRY(m.act.declare_trunk(b, nm, g, "normalized", kEmbd));
+    m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, kEmbd }, RAD_BUF_PERSIST);
+    m.logit_input = decl_b(b, nm.f("logit_input"), RAD_BF16, { g.max_logit_rows, kEmbd });
+    m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
+    if (!m.h0 || !m.h1 || !m.x || !m.y || !m.post || !m.comb || !m.act.x || !m.final_hidden ||
+        !m.logit_input || !m.logits)
+        return RAD_E_INVAL;
+    return rad_declare_logits(b, m.logits);
+}
+static int block_wires(RadBuilder* b, Model& m) {
+    auto& g = m.g;
+    auto& nm = m.nm;
+    m.hw.in = m.act;
+    m.hw.out = m.y;
+    RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, m.hca_cfg, &m.hw));
+    m.dw.in = m.act;
+    m.dw.out = m.y;
+    RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &m.dw));
+    m.fw.in = m.act;
+    m.fw.out = m.y;
+    RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &m.fw));
+    m.mw.in = m.act;
+    m.mw.out = m.y;
+    return ErnieMoe::declare_wire(b, nm, g, m.moe_cfg, &m.mw);
+}
+
+/* ------------------------------------------------------------------ calibration (--calib-dir)
+ * The Hessian of each trunk linear's input over a --calib-corpus run, from the bf16 inputs the
+ * served container's own GEMMs read. Every trunk input is replicated across ranks, so rank
+ * l % world records layer l directly without collectives. */
+static int calib_begin(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
+    auto& g = m.g;
+    if (!ctx->calib_dir || !*ctx->calib_dir) return RAD_OK;
+    const int64_t lo = ctx->calib_layer_hi ? ctx->calib_layer_lo : 0;
+    const int64_t hi = ctx->calib_layer_hi ? std::min<int64_t>(ctx->calib_layer_hi, kLayers) : kLayers;
+    int64_t widest = 4096;
+    for (int64_t l = lo; l < hi; ++l) {
+        widest = std::max<int64_t>(widest, is_dsa((int)l) ? 16384 : 8192);
+        if (l == 0) widest = std::max<int64_t>(widest, 14336);
+    }
+    RAD_ARCH_TRY(m.calib.begin(b, m.nm, g, ctx, kLayers, 128, widest));
+    if (m.calib.on) {
+        m.calib_stage = decl_b(b, m.nm.f("calib.stage"), RAD_BF16, { g.max_tok, kEmbd });
+        if (!m.calib_stage) return RAD_E_INVAL;
+        m.calib_copy = copy(b, g, m.hw.o_mix, m.calib_stage);
+        if (!m.calib_copy) return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+static int calib_sites(RadBuilder* b, Model& m, Layer& lay, int l) {
+    auto& cf = m.calib;
+    auto& g = m.g;
+    if (!cf.records(l)) return RAD_OK;
+    char stem[96], lins[256];
+    auto add = [&](int* slot, const char* st, const char* li, rad_buf local, int64_t K) {
+        *slot = (int)cf.sites.size();
+        return cf.site(b, g, l, st, li, local, K, K);
+    };
+    const int64_t gated_k = is_dsa(l) ? 16384 : 8192;
+    const ActQ& gated = lay.dsa ? m.dw.gated : m.hw.gated;
+    std::snprintf(stem, sizeof stem, "blk.%d.attn_in.input", l);
+    if (lay.dsa)
+        std::snprintf(lins, sizeof lins, "blk.%d.attn_q_a,blk.%d.attn_kv_a_lat", l, l);
+    else
+        std::snprintf(lins, sizeof lins, "blk.%d.attn_q_a,blk.%d.attn_kv", l, l);
+    RAD_ARCH_TRY(add(&lay.cs_in, stem, lins, m.act.x, kEmbd));
+    std::snprintf(stem, sizeof stem, "blk.%d.attn_cq.input", l);
+    if (lay.dsa)
+        std::snprintf(lins, sizeof lins, "blk.%d.attn_q_b,blk.%d.attn_idx_wq_b,blk.%d.attn_gate",
+                      l, l, l);
+    else
+        std::snprintf(lins, sizeof lins, "blk.%d.attn_q_up,blk.%d.attn_gate", l, l);
+    RAD_ARCH_TRY(add(&lay.cs_cq, stem, lins, lay.dsa ? m.dw.c_q.x : m.hw.c_q.x, 1024));
+    if (!lay.dsa)
+        for (int gi = 0; gi < 8; ++gi) {
+            std::snprintf(stem, sizeof stem, "blk.%d.attn_wo_a.%d.input", l, gi);
+            std::snprintf(lins, sizeof lins, "blk.%d.attn_wo_a.%d", l, gi);
+            RAD_ARCH_TRY(add(&lay.cs_wo[gi], stem, lins, m.calib_stage, 4096));
+        }
+    std::snprintf(stem, sizeof stem, "blk.%d.attn_output.input", l);
+    std::snprintf(lins, sizeof lins, "blk.%d.attn_output", l);
+    RAD_ARCH_TRY(add(&lay.cs_gated, stem, lins, gated.x, gated_k));
+    if (l == 0) {
+        RAD_ARCH_TRY(add(&lay.cs_dff, "blk.0.ffn_down.input", "blk.0.ffn_down", m.fw.ff.x, 14336));
+        return add(&lay.cs_ffn, "blk.0.ffn_in.input", "blk.0.ffn_gate_up", m.act.x, kEmbd);
+    }
+    std::snprintf(stem, sizeof stem, "blk.%d.ffn_in.input", l);
+    std::snprintf(lins, sizeof lins, "blk.%d.ffn_gate_up_shexp,blk.%d.ffn_latent_in", l, l);
+    RAD_ARCH_TRY(add(&lay.cs_ffn, stem, lins, m.act.x, kEmbd));
+    std::snprintf(stem, sizeof stem, "blk.%d.ffn_shexp.input", l);
+    std::snprintf(lins, sizeof lins, "blk.%d.ffn_down_shexp", l);
+    RAD_ARCH_TRY(add(&lay.cs_sff, stem, lins, m.mw.sff.x, 2048));
+    std::snprintf(stem, sizeof stem, "blk.%d.ffn_latent_out.input", l);
+    std::snprintf(lins, sizeof lins, "blk.%d.ffn_latent_out", l);
+    return add(&lay.cs_ln, stem, lins, m.mw.ln.x, 2048);
+}
+
+/* ------------------------------------------------------------------ one layer */
+static int connection(RadBuilder* b, Model& m, ManifoldConn& hc, const char* pre, const char* kind,
+                      int l, const ManifoldConn::Wire& w) {
+    ManifoldConn::Config c;
+    c.hc = kStreams;
+    c.iterations = 20;
+    c.eps = m.g.eps;
+    c.hc_eps = 1e-6;
+    c.eps_outside = true;
+    c.split = false;
+    ManifoldConn::Src s;
+    s.fn = m.nm.ckpt("%s.%s_hyper_connection.mapping_proj.weight", pre, kind);
+    s.fn_transposed = true;
+    s.scale_parts[0] = m.nm.ckpt("%s.%s_hyper_connection.alpha_pre", pre, kind);
+    s.scale_parts[1] = m.nm.ckpt("%s.%s_hyper_connection.alpha_post", pre, kind);
+    s.scale_parts[2] = m.nm.ckpt("%s.%s_hyper_connection.alpha_res", pre, kind);
+    s.base = m.nm.ckpt("%s.%s_hyper_connection.bias", pre, kind);
+    const char* name = m.nm.f("blk.%d.hc_%s", l, kind[0] == 's' ? "attn" : "ffn");
+    return hc.declare(b, m.nm, m.g, l, name, c, w, s, true);
+}
+static int norm_quant(RadBuilder* b, Model& m, const char* declared, const char* src, int l,
+                      rad_weight* gain, rad_op* norm, rad_op* q) {
+    RAD_ARCH_TRY(map_copy(b, declared, src));
+    *gain = decl_w(b, declared, RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                   grp_layer(l));
+    if (!*gain) return RAD_E_INVAL;
+    *norm = rmsnorm(b, m.g, *gain, m.x, m.act.x);
+    *q = quant(b, m.g, m.act);
+    return *norm && *q ? RAD_OK : RAD_E_INVAL;
+}
+static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
+    auto& nm = m.nm;
+    const auto& g = m.g;
+    lay.dsa = is_dsa(l);
+    const char* pre = nm.ckpt("model.layers.%d", l);
+    RAD_ARCH_TRY(connection(b, m, lay.attn_hc, pre, "self_attention", l,
+                            { m.h0, m.x, m.y, m.h1, m.post, m.comb }));
+    RAD_ARCH_TRY(norm_quant(b, m, nm.f("blk.%d.attn_norm.weight", l),
+                            nm.ckpt("%s.input_layernorm.weight", pre), l, &lay.attn_gain,
+                            &lay.attn_norm, &lay.attn_quant));
+    const char* ap = nm.ckpt("%s.self_attn", pre);
+    if (lay.dsa)
+        RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches));
+    else
+        RAD_ARCH_TRY(lay.hca.declare(b, nm, g, l, m.hca_cfg, m.hw, ap, &m.hca_caches));
+    // The ffn connection is declared after the attention's post: declaration order is liveness.
+    RAD_ARCH_TRY(lay.attn_hc.declare_post(b));
+    RAD_ARCH_TRY(connection(b, m, lay.ffn_hc, pre, "mlp", l,
+                            { m.h1, m.x, m.y, m.h0, m.post, m.comb }));
+    RAD_ARCH_TRY(norm_quant(b, m, nm.f("blk.%d.ffn_norm.weight", l),
+                            nm.ckpt("%s.post_attention_layernorm.weight", pre), l, &lay.ffn_gain,
+                            &lay.ffn_norm, &lay.ffn_quant));
+    if (l == 0)
+        RAD_ARCH_TRY(lay.dense.declare(b, nm, g, l, m.fw, nm.ckpt("%s.mlp", pre)));
+    else
+        RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.moe_cfg, m.mw,
+                                     nm.ckpt("%s.block_sparse_moe", pre)));
+    RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
+    return calib_sites(b, m, lay, l);
+}
+
+/* ------------------------------------------------------------------ the head */
+/* The learned contraction of the four streams (mhc_head, eps outside the root), the final norm,
+ * the logits in f32 and multimax over them in place. */
+static int head(RadBuilder* b, Model& m) {
+    auto& g = m.g;
+    auto& nm = m.nm;
+    RAD_ARCH_TRY(map_transpose(b, nm.f("output_hc.fn"), nm.ckpt("model.mhc_contract.hc_head_fn")));
+    const char* hc_sc = nm.ckpt("model.mhc_contract.hc_head_scale");
+    RAD_ARCH_TRY(map_concat(b, nm.f("output_hc.scale"), { hc_sc, hc_sc, hc_sc, hc_sc }));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_hc.base"), nm.ckpt("model.mhc_contract.hc_head_base")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output.multimax_r"), nm.ckpt("model.lm_head.multimax_ranges")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output.multimax_t"), nm.ckpt("model.lm_head.multimax_ts")));
+    m.hc_fn = decl_w(b, nm.f("output_hc.fn"), RAD_F32, { kStreams, kStreams * kEmbd },
+                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    m.hc_scale = decl_w(b, nm.f("output_hc.scale"), RAD_F32, { kStreams }, RAD_ACCESS_PER_TOKEN,
+                        RAD_SHARD_NONE, grp_model());
+    m.hc_base = decl_w(b, nm.f("output_hc.base"), RAD_F32, { kStreams }, RAD_ACCESS_PER_TOKEN,
+                       RAD_SHARD_NONE, grp_model());
+    m.mm_r = decl_w(b, nm.f("output.multimax_r"), RAD_F32, { 4 }, RAD_ACCESS_PER_TOKEN,
+                    RAD_SHARD_NONE, grp_model());
+    m.mm_t = decl_w(b, nm.f("output.multimax_t"), RAD_F32, { 4 }, RAD_ACCESS_PER_TOKEN,
+                    RAD_SHARD_NONE, grp_model());
+    if (!m.hc_fn || !m.hc_scale || !m.hc_base || !m.mm_r || !m.mm_t) return RAD_E_INVAL;
+    m.contract = rw(b,
+                    RAD_OP(b, "mhc_head",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", kEmbd),
+                                      RAD_INT("hc", kStreams), RAD_F64("eps", g.eps),
+                                      RAD_F64("hc_eps", 1e-6), RAD_INT("eps_outside", 1),
+                                      RAD_STR("dtype", "bf16")),
+                           RAD_WEIGHTS(m.hc_fn, m.hc_scale, m.hc_base)),
+                    { m.h0 }, { m.x });
+    m.norm = rmsnorm(b, g, m.final_gain, m.x, m.final_hidden);
+    m.gather = rw(b,
+                  RAD_OP(b, "gather_rows",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", kEmbd),
+                                    RAD_STR("dtype", "bf16")),
+                         RAD_NOWEIGHTS),
+                  { m.final_hidden }, { m.logit_input });
+    m.head_op =
+        rw(b,
+           RAD_OP(b, "logits_gemm",
+                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                             RAD_INT("n_embd", kEmbd), RAD_STR("dtype", "bf16")),
+                  RAD_WEIGHTS(m.head)),
+           { m.logit_input }, { m.logits });
+    m.multimax = rw(b,
+                    RAD_OP(b, "multimax",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_vocab),
+                                      RAD_STR("dtype", "f32")),
+                           RAD_WEIGHTS(m.mm_r, m.mm_t)),
+                    { m.logits }, { m.logits });
+    return m.contract && m.norm && m.gather && m.head_op && m.multimax ? RAD_OK : RAD_E_INVAL;
+}
+
+/* ------------------------------------------------------------------ declare */
+static bool world_ok(int world) { return world == 1 || world == 2 || world == 4 || world == 8; }
+static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, int world) {
+    g.n_layer = kLayers;
+    g.n_embd = kEmbd;
+    g.head_dim = 512;
+    g.n_head_all = g.n_head = 64;
+    g.n_head_kv_all = g.n_head_kv = 1;
+    g.n_ff_all = g.n_ff = 14336;
+    g.n_vocab_all = kVocab;
+    g.n_vocab = shard_extent(kVocab, world, ctx->rank);
+    g.vocab_off = shard_begin(kVocab, world, ctx->rank);
+    g.rank = ctx->rank;
+    g.world = world;
+    g.attn_world = world;
+    g.attn_rank = ctx->rank;
+    g.max_tok = ctx->max_tok;
+    g.max_ctx = ctx->max_ctx;
+    g.max_seqs = ctx->max_seqs;
+    g.max_spec = ctx->max_spec;
+    g.kv_resident = ctx->kv_resident_blocks;
+    g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
+    if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
+    g.eps = meta->rms_eps;
+    g.kv_dtype = "bf16";
+    g.wire_exact = !ctx->tp_wire_lossy;
+    g.wire_min_bytes = ctx->tp_wire_min_bytes;
+    g.i8_group = RAD_I8_GROUP_WIDE;
+    return g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 || g.eps <= 0 ? RAD_E_INVAL : RAD_OK;
+}
+static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
+    if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
+        rad_build_slot(ctx) >= MAX_SLOTS)
+        return RAD_E_INVAL;
+    const int world = ctx->world_size ? ctx->world_size : 1;
+    if (!world_ok(world)) {
+        fprintf(stderr, "radiance: ernie55: --tp %d; the expert split of this plugin is built for "
+                        "1, 2, 4 or 8 ranks\n", world);
+        return RAD_E_UNSUPPORTED;
+    }
+    /* The graph is written for the released ERNIE-5.5-Flash and reads none of these from the
+     * checkpoint, so a checkpoint that differs in any of them is refused by name. */
+    const struct {
+        const char* what;
+        int64_t     got, want;
+    } shape[] = { { "hidden_size", meta->n_embd, kEmbd },
+                  { "num_hidden_layers", meta->n_layers, kLayers },
+                  { "vocab_size", meta->n_vocab, kVocab },
+                  { "hc_mult", cfg(meta, "hc_mult", 0), kStreams },
+                  { "n_routed_experts", cfg(meta, "n_routed_experts", 0), kExperts },
+                  { "num_experts_per_tok", cfg(meta, "num_experts_per_tok", 0), 10 },
+                  { "moe_latent_size", cfg(meta, "moe_latent_size", 0), 2048 },
+                  { "first_k_dense_replace", cfg(meta, "first_k_dense_replace", 0), 1 },
+                  { "index_topk", cfg(meta, "index_topk", 0), 2048 },
+                  { "sliding_window", cfg(meta, "sliding_window", 0), 128 } };
+    for (const auto& s : shape)
+        if (s.got != s.want) {
+            fprintf(stderr, "radiance: ernie55: the checkpoint's %s is %lld; this plugin serves the "
+                            "ERNIE-5.5-Flash geometry, where it is %lld\n",
+                    s.what, (long long)s.got, (long long)s.want);
+            return RAD_E_UNSUPPORTED;
+        }
+    if (ctx->max_spec > 0) {
+        fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; the bundled DSpark drafter "
+                        "is not declared yet, so this plugin serves without speculation\n",
+                ctx->max_spec);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) {
+        fprintf(stderr, "radiance: ernie55: --kv-cache-dtype %s; this plugin serves its caches in "
+                        "bf16 only\n",
+                rad_dtype_name(ctx->kv_dtype));
+        return RAD_E_UNSUPPORTED;
+    }
+    auto& slot = ctx->shape_probe ? probe_model : models[rad_build_slot(ctx)];
+    slot = std::make_unique<Model>();
+    auto& m = *slot;
+    auto& g = m.g;
+    m.nm = Names(ctx->scope);
+    auto& nm = m.nm;
+    RAD_ARCH_TRY(geometry(g, meta, ctx, world));
+    /* A shape probe may pass rank >= world; it then declares rank 0's window. */
+    const int ep_rank = g.rank < g.world ? g.rank : 0;
+    m.moe_cfg.n_expert = kExperts / world;
+    m.moe_cfg.expert_base = ep_rank * (kExperts / world);
+    m.moe_cfg.reduce = world > 1;
+    /* Probe the trunk's encoding from layer 1's latent-in projection. Block-FP8 and other non-IQ8R
+     * trunks are refused by name with the IQ8R recipe. */
+    m.layers.resize(kLayers);
+    {
+        const char* pn = nm.f("blk.1.ffn_latent_in.weight");
+        RAD_ARCH_TRY(map_linear(
+            b, pn, { nm.ckpt("model.layers.1.block_sparse_moe.fc1_latent_proj.weight") }));
+        m.layers[1].moe.fc1.mapped = true;
+        RadEncoding enc{};
+        const bool known = weight_enc(b, pn, &enc);
+        if (known && !linear_is_iq8r(enc)) {
+            char en[256];
+            rad_enc_format(&enc, en, sizeof en);
+            const char* retired = linear_retired(enc);
+            fprintf(stderr, "radiance: ernie55: '%s' is stored as %s (%s); this build serves "
+                            "ERNIE-5.5 with an IQ8R trunk (rotated int8, group 256) and MXFP4 "
+                            "experts. Convert the checkpoint with "
+                            "data/recipes/ernie55-iq8r.recipe\n",
+                    pn, retired ? retired : "an unsupported format", en);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    RAD_ARCH_TRY(stream_buffers(b, m));
+    RAD_ARCH_TRY(block_wires(b, m));
+    RAD_ARCH_TRY(calib_begin(b, m, ctx));
+    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.embed_tokens.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
+    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.norm.weight")));
+    m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, kEmbd }, RAD_ACCESS_VOCAB,
+                     RAD_SHARD_ROW, grp_model());
+    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, kEmbd }, RAD_ACCESS_VOCAB,
+                    RAD_SHARD_ROW, grp_model());
+    m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN,
+                          RAD_SHARD_NONE, grp_model());
+    if (!m.token || !m.head || !m.final_gain) return RAD_E_INVAL;
+    m.embed = rw(b,
+                 RAD_OP(b, "embed_lookup",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", kEmbd),
+                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
+                                   RAD_INT("vocab_offset", g.vocab_off)),
+                        RAD_WEIGHTS(m.token)),
+                 {}, { m.x });
+    m.embed_ar = GlmTp::reduce(b, g, m.x, true);
+    m.expand = copy(b, g, m.x, m.h0);
+    for (int l = 0; l < kLayers; ++l) RAD_ARCH_TRY(layer(b, m, m.layers[l], l));
+    /* Every rank keeps every paged cache whole (the trunk is replicated), so the host tier keeps each
+     * once a slot. */
+    for (rad_kvgroup k : { m.hca_caches.raw, m.hca_caches.comp,
+                           m.dsa_caches.latent, m.dsa_caches.index })
+        if (k) RAD_ARCH_TRY(rad_kv_group_replicated(b, k));
+    RAD_ARCH_TRY(head(b, m));
+    rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, MXFP4 experts (%lld a rank) "
+                "under an IQ8R trunk, no drafter",
+             world, (long long)m.moe_cfg.n_expert);
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ step */
+static void step(RadCtx* c, const RadBatch* batch) {
+    auto& m = *models[rad_slot(c)];
+    const int64_t T = batch->n_tok;
+    RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
+    if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * kEmbd, brows(m.x, T), RAD_NONE);
+    for (int i = 0; i < kStreams; ++i)
+        RAD_ISSUE_N(c, m.expand, T, brows(m.x, T), bcol(m.h0, i * kEmbd, kEmbd, T));
+    for (int i = 0; i < kLayers; ++i) {
+        auto& l = m.layers[i];
+        l.attn_hc.read(c, T);
+        RAD_ISSUE_N(c, l.attn_norm, T, brows(m.x, T), RAD_W(l.attn_gain), brows(m.act.x, T));
+        RAD_ISSUE_N(c, l.attn_quant, T, brows(m.act.x, T), brows(m.act.cq(), T),
+                    brows(m.act.cs(), T));
+        if (l.dsa)
+            l.sparse.step(c, batch);
+        else
+            l.hca.step(c, batch);
+        if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
+        if (l.cs_cq >= 0) m.calib.tap(c, (size_t)l.cs_cq, T);
+        for (int gi = 0; gi < 8; ++gi)
+            if (l.cs_wo[gi] >= 0) {
+                RAD_ISSUE_N(c, m.calib_copy, T, bcol(m.hw.o_mix, (int64_t)gi * 4096, 4096, T),
+                            brows(m.calib_stage, T));
+                m.calib.tap(c, (size_t)l.cs_wo[gi], T);
+            }
+        if (l.cs_gated >= 0) m.calib.tap(c, (size_t)l.cs_gated, T);
+        l.attn_hc.write(c, T);
+        l.ffn_hc.read(c, T);
+        RAD_ISSUE_N(c, l.ffn_norm, T, brows(m.x, T), RAD_W(l.ffn_gain), brows(m.act.x, T));
+        RAD_ISSUE_N(c, l.ffn_quant, T, brows(m.act.x, T), brows(m.act.cq(), T),
+                    brows(m.act.cs(), T));
+        if (i == 0) {
+            l.dense.step(c, batch);
+            if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
+            if (l.cs_dff >= 0) m.calib.tap(c, (size_t)l.cs_dff, T);
+        } else {
+            l.moe.step(c, batch);
+            if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
+            if (l.cs_sff >= 0) m.calib.tap(c, (size_t)l.cs_sff, T);
+            if (l.cs_ln >= 0) m.calib.tap(c, (size_t)l.cs_ln, T);
+        }
+        l.ffn_hc.write(c, T);
+    }
+    RAD_ISSUE_N(c, m.contract, T, brows(m.h0, T), RAD_W(m.hc_fn), RAD_W(m.hc_scale),
+                RAD_W(m.hc_base), brows(m.x, T));
+    RAD_ISSUE_N(c, m.norm, T, brows(m.x, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
+    if (batch->n_out > 0) {
+        const int64_t R = batch->n_out;
+        RAD_ISSUE_N(c, m.gather, R, brows(m.final_hidden, T), praw(batch->out_ids, RAD_I32, R),
+                    brows(m.logit_input, R));
+        RAD_ISSUE_N(c, m.head_op, R, brows(m.logit_input, R), RAD_W(m.head), brows(m.logits, R));
+        RAD_ISSUE_N(c, m.multimax, R, brows(m.logits, R), RAD_W(m.mm_r), RAD_W(m.mm_t),
+                    brows(m.logits, R));
+    }
+    m.calib.after_step(c, T);
+}
+static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+    if (!meta || !out) return RAD_E_INVAL;
+    out->shape_probe_ok = 1;
+    return RAD_OK;
+}
+} // namespace ernie55
+#ifndef RAD_ARCH_NO_EXPORTS
+RAD_ARCH_PROBE(ernie55)
+/* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
+RAD_ARCH_MULTI_INSTANCE()
+RAD_ARCH_PLUGIN(ernie55, "ernie55", "", "0.1.0",
+                "ERNIE-5.5-Flash IQ8R trunk + MXFP4 experts, mHC/HCA/DSA, latent MoE")
+#endif

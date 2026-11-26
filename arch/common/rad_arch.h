@@ -930,6 +930,10 @@ struct Geom {
      * w_bf16 is. */
     bool    w_i8h = false;
     int64_t w_i8_group = 128;
+    /* ERNIE-5.5's int8 trunk: the scale group (256) of the IQ8R linears its container stores. The
+     * plugin reads it from one linear's encoding before declaring the shared activations, which
+     * carry rotated int8 codes (ActQ::declare_trunk). */
+    int64_t i8_group = 0;
 
     int64_t q_dim()   const { return n_head * head_dim; }
     int64_t kv_dim()  const { return n_head_kv * head_dim; }

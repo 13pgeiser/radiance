@@ -307,6 +307,18 @@ struct MoeQ {
          * `expert_rot` that is rotated, the same basis the packer quantises in. */
         int     calib        = 0;
         int64_t rows         = 0;   /* tokens per pass; 0 means the whole step */
+        /* The caller routes (ERNIE-5.5's split-feature router, rad_block_ernie_moe.h): it writes
+         * Wire::ids (i32) and Wire::ew (f32) for the whole step before step(), and this block
+         * declares no router, no selection and none of their fused forms; the scatter starts the
+         * routed arm. Not with `sigmoid_router`. */
+        int     ext_router   = 0;
+        /* SiTU experts (ERNIE-5.5's SituAndMul, beta 4 and linear_beta 25): situ_mul then
+         * quant_act_fp8 between the GEMMs (GateQuant's "situ"), for the routed arm and a shared
+         * one. Unclamped and gated. */
+        int     situ         = 0;
+        /* Serve OCP MXFP4 experts as stored rather than refusing them by name (ERNIE-5.5's W4A8
+         * QAT routed experts). Set by the plugin before probe(). */
+        int     allow_mxfp4  = 0;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -754,7 +766,7 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
                     guw, en);
             return RAD_E_DTYPE;
         }
-        if (known && (f == 0 || f == 8 || f == 9))
+        if (known && (f == 0 || f == 9 || (f == 8 && !cfg->allow_mxfp4)))
             return linear_refuse_retired(guw, f == 8 ? "MXFP4" : "block fp8");
         if (f != 3) break;
     }
@@ -805,7 +817,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The first GEMM's rows per intermediate column (gate and up, or up alone) and the activation
      * between the GEMMs. */
     const int64_t gu = c.ungated ? 1 : 2;
-    const char* const gact = c.ungated ? "relu2" : "silu";
+    const char* const gact = c.ungated ? "relu2" : c.situ ? "situ" : "silu";
+    if (c.situ && (c.ungated || c.swiglu_limit > 0 || sh_limit > 0)) {
+        fprintf(stderr, "radiance: SiTU experts are gated and unclamped\n");
+        return RAD_E_INVAL;
+    }
+    if (c.ext_router && (c.sigmoid_router || !w.ids || !w.ew)) {
+        fprintf(stderr, "radiance: a routed feed-forward routed by its caller reads Wire::ids and "
+                        "Wire::ew and declares no router of its own\n");
+        return RAD_E_INVAL;
+    }
     if (c.ungated && (shared || src.experts_gate_up || src.experts_gate ||
                       c.swiglu_limit > 0)) {
         fprintf(stderr, "radiance: ungated experts are served one by one (`up_proj`), unclamped and "
@@ -1000,7 +1021,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The router is replicated (see Config::n_expert_all): every rank computes the same routing
      * from the full residual stream, so `sorted_tok` and `expert_offset` agree across ranks
      * without a collective. The sigmoid router (GlmRouter) declares its own projection. */
-    if (!c.sigmoid_router) {
+    if (!c.sigmoid_router && !c.ext_router) {
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_gate_inp.weight", l), src.router));
     w_router = decl_w(b, nm.f("blk.%d.ffn_gate_inp.weight", l), RAD_BF16,
                       {c.n_expert_all, g.n_embd},
@@ -1030,7 +1051,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         w_router = glm_router.projection;
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
-    } else {
+    } else if (!c.ext_router) {
     op_router = rw(b, RAD_OP(b, "gemm_nt",
                       RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.n_expert_all),
                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
@@ -1072,7 +1093,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * depend on it. The sigmoid router selects in its own op and takes no fused pair. */
     topk_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeSortRows ? c.rows
                                                                    : kMoeSortRows / c.top_k;
-    if (c.sigmoid_router || scatter_inv) topk_scatter_rows = 0;
+    if (c.sigmoid_router || c.ext_router || scatter_inv) topk_scatter_rows = 0;
     /* Asked for only where a loaded library declares it: a CPU-only engine would refuse the
      * declare, and the two separate ops serve without it. */
     if (topk_scatter_rows > 0 && rad_op_declared(b, "router_topk_scatter")) {
@@ -1408,7 +1429,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * consumer so graph and issue order agree. */
     gin_q = w.h.q;
     gin_s = w.h.s;
-    gin_g = RAD_SCALE_GROUP;
+    gin_g = w.h.group;
     if (a8 && w.h.q8_fed && w.h.q8_rot) {
         /* The trunk's own rotated int8 codes, at its group: no second quantiser. */
         gin_q = w.h.q8;
@@ -1434,6 +1455,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
     if (!gin_q || !gin_s || g.n_embd % gin_g) return RAD_E_INVAL;
+    /* An E4M3 activation at another group than 128 (MXFP8's 32) is read by the MXFP4 GEMM alone,
+     * which takes `a_group` 32 (libr4d's moe_gemm_mxfp4a8); the down projection's input likewise. */
+    const int64_t dn_g = (a8 && !down_codebook_fp8) ? (int64_t)RAD_SCALE_GROUP : w.eff.group;
+    if ((!a8 && gin_g != RAD_SCALE_GROUP && fmt[0] != 8) || (dn_g != RAD_SCALE_GROUP && fmt[1] != 8) ||
+        (c.calib && (gin_g != RAD_SCALE_GROUP || dn_g != RAD_SCALE_GROUP))) {
+        fprintf(stderr, "radiance: layer %d's routed activations are quantised at one scale a %lld "
+                        "(gate_up) and %lld (down) of K, which only MXFP4 experts read, outside "
+                        "calibration\n", l, (long long)gin_g, (long long)dn_g);
+        return RAD_E_UNSUPPORTED;
+    }
     /* A table op's weights in operand order: even experts' codes and scales, then odd experts'
      * (`w`, `w_scale`, `w_odd`, `w_odd_scale`), or at four classes classes 0 to 3. */
     auto tables = [&](const std::vector<rad_weight>& wc, const std::vector<rad_weight>& ws) {
@@ -1466,7 +1497,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_STR("a_order", "token"), RAD_STR("dtype", edtype[0]),
                                 RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
                                 RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
-        const int cut = a8 ? 0 : 1;
+        const int cut = a8 || gin_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = ncls == 4
             ? rad_decl_op(b, "moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut,
                           tab.data(), (int)tab.size())
@@ -1494,14 +1525,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("N_1", g.n_embd), RAD_INT("K_1", wq[1]),
                                 RAD_INT("N_2", g.n_embd), RAD_INT("K_2", wq[2]),
                                 RAD_INT("N_3", g.n_embd), RAD_INT("K_3", wq[3]),
-                                RAD_INT("parts", 1), RAD_INT("a_group", RAD_SCALE_GROUP) };
+                                RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
         const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
                                 RAD_INT("K", wq[0]), RAD_INT("n_expert", n_reg),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                 RAD_STR("a_order", "sorted"), RAD_STR("dtype", edtype[1]),
                                 RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", wq[1]),
-                                RAD_INT("parts", 1), RAD_INT("a_group", RAD_SCALE_GROUP) };
-        const int cut = a8 && !down_codebook_fp8 ? 0 : 1;
+                                RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
+        const int cut = (a8 && !down_codebook_fp8) || dn_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = ncls == 4
             ? rad_decl_op(b, "moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut,
                           tab.data(), (int)tab.size())
@@ -1750,13 +1781,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                         c.shared_lo, c.shared_hi));
         /* An int8 down projection fed the int8 pair reads no bf16 plane, so none is written. */
         gq_sh.fuse_clamped = c.swiglu_quant != 0;
-        RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, "silu", c.rows,
-                                   sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8), false,
-                                   sh_limit, c.swiglu_step != 0));
+        RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, c.situ ? "situ" : "silu",
+                                   c.rows, sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
+                                   false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
          * stays declared for longer steps, other encodings and a clamped product. */
-        if (sh_limit <= 0 && sh_gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.sff.q8_fed &&
+        if (sh_limit <= 0 && !c.situ && sh_gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.sff.q8_fed &&
             w.sff.q8_rot)
             op_sh_gated = decl_gated_fold_iqr(
                 b, c.rows, sh_gate_up.N, sh_gate_up.K, sh_gate_up.w, sh_gate_up.ws,
@@ -1913,7 +1944,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     {w.x, w.h.x}, {w.x});
 
     /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
-    if (!c.sigmoid_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
+    if (!c.sigmoid_router && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
@@ -2135,6 +2166,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask_ + r0, RAD_I32, rows));
         else
             glm_router.step(c_, r0, rows, r0);
+    } else if (c.ext_router) {
+        /* the caller wrote ids and ew for the whole step */
     } else if (rfused)
         RAD_ISSUE_N(c_, op_router_fused, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_W(w_router), router_fused_gate ? RAD_W(w_sgate) : RAD_NONE,
@@ -2153,7 +2186,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     } else {
-        if (!c.sigmoid_router)
+        if (!c.sigmoid_router && !c.ext_router)
         RAD_ISSUE_N(c_, op_topk, rows, brow_slice(w.logits, r0, rows, ne_all),
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k));
         if (scatter_inv)
@@ -2458,7 +2491,7 @@ inline void MoeQ::route_report(RadCtx* c_) const {
      * Copying w.ecnt into the row (the pointers now differ) also feeds the heat engine real
      * histograms instead of the zeros it saw before. With a routing table (Wire::ecnt_pitch) the
      * router did write the core's row, as a declared operand, and the report copies nothing. */
-    moe_debug_weights(c_, layer, c.top_k, w.ids, w.ew, c.sigmoid_router != 0);
+    moe_debug_weights(c_, layer, c.top_k, w.ids, w.ew, c.sigmoid_router != 0 || c.ext_router != 0);
     RadRouting r{};
     r.expert_ids    = (const int32_t*)rad_buf_ptr(c_, w.ids);
     r.expert_w      = nullptr;

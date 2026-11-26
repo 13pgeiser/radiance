@@ -1433,7 +1433,17 @@ void Checkpoint::detect_import() {
         return false;
     };
     const std::string qm = qc("quant_method");
-    if (qm == "fp8") {
+    if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
+        /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
+         * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
+         * F32 `_scale_inv` (exact pow2 in BF16). */
+        if (qc("fmt") == "e4m3" && qc("scale_fmt") == "ue8m0" &&
+            fp8_br_ == 128 && fp8_bc_ == 128)
+            import_ = Import::ErnieMx;
+        else
+            import_why_ = "fp8+mxfp4 checkpoint is not fmt=e4m3, scale_fmt=ue8m0 with "
+                          "128x128 weight_block_size, which ErnieMx reads";
+    } else if (qm == "fp8") {
         /* DeepSeek-V4's release: block-FP8 linears under `X.scale` e8m0 planes, and routed
          * experts packed two e2m1 codes a byte under an e8m0 scale per 32 of K. */
         if (qc("scale_fmt") == "ue8m0" && qc("expert_dtype") == "fp4" && fp8_br_ == 32 &&
@@ -1675,16 +1685,6 @@ void Checkpoint::detect_import() {
             import_why_ = "ParoQuant's M2XFP4 here is not format m2xfp4 with 32-element groups, "
                           "8-element subgroups and rotation groups of 128, which is the one this "
                           "reads";
-    } else if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
-        /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
-         * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
-         * F32 `_scale_inv` (exact pow2 in BF16). */
-        if (qc("fmt") == "e4m3" && qc("scale_fmt") == "ue8m0" &&
-            fp8_br_ == 128 && fp8_bc_ == 128)
-            import_ = Import::ErnieMx;
-        else
-            import_why_ = "fp8+mxfp4 checkpoint is not fmt=e4m3, scale_fmt=ue8m0 with "
-                          "128x128 weight_block_size, which ErnieMx reads";
     }
     /* Rename the tool's quantization_config: plugins read that key as the served format
      * (qwen35_fp8 checks quant_method is "fp8"), while an imported checkpoint states each weight's

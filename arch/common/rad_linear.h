@@ -48,7 +48,14 @@ inline int64_t scale_groups(int64_t n) { return (n + RAD_SCALE_GROUP - 1) / RAD_
 struct ActQ {
     rad_buf x = 0;   /* [max_tok, n]                bf16 */
     rad_buf q = 0;   /* [max_tok, n]                e4m3 */
-    rad_buf s = 0;   /* [max_tok, ceil(n/block)]    f32 */
+    rad_buf s = 0;   /* [max_tok, ceil(n/group)]    f32 */
+    /* The E4M3 pair's scale group: RAD_SCALE_GROUP (128), or 32 for an MXFP8 activation
+     * (ERNIE-5.5's routed experts, whose grouped MXFP4 GEMM reads `a_group` 32). Set before
+     * declare_qs; every producer and consumer of the pair takes it from cg(). */
+    int64_t group = RAD_SCALE_GROUP;
+    /* Power-of-two scales, ceil(log2(amax / 448)) (`quant_act_fp8`'s `ue8m0`), for MXFP8
+     * per-32 expert activations. */
+    bool    ue8m0 = false;
     /* Int8 codes of the same activation, for an int8 linear (LinearQ::i8): [max_tok, n] i8 and
      * an f32 scale per (row, block). Declared only for an int8 trunk (declare_qs's `i8`); written
      * by the linear's own quant_act_i8g from `x`, or by the producer when `q8_fed`. */
@@ -71,7 +78,7 @@ struct ActQ {
     rad_buf cq() const { return q8_fed ? q8 : q; }
     rad_buf cs() const { return q8_fed ? s8 : s; }
     /* The scale group of cs(). */
-    int64_t cg() const { return q8_fed ? g8 : (int64_t)RAD_SCALE_GROUP; }
+    int64_t cg() const { return q8_fed ? g8 : group; }
 
     /* Declares the codes: the E4M3 pair with `fp8_pair`, the int8 pair with `i8` (an int8 model's
      * activations need no E4M3 plane taking arena); `x` is set by the caller.
@@ -88,8 +95,9 @@ struct ActQ {
         if (g.w_bf16) { q = s = q8 = s8 = 0; return RAD_OK; }
         const int64_t m = rows > 0 ? rows : g.max_tok;
         if (fp8_pair) {
+            if (group <= 0) return RAD_E_INVAL;
             q = decl_b(b, nm.f("%s.q", name), RAD_F8E4M3, { m, n });
-            s = decl_b(b, nm.f("%s.s", name), RAD_F32,    { m, scale_groups(n) });
+            s = decl_b(b, nm.f("%s.s", name), RAD_F32,    { m, (n + group - 1) / group });
             if (!q || !s) return RAD_E_INVAL;
         }
         if (i8) {
@@ -119,7 +127,53 @@ struct ActQ {
         return declare_qs(b, nm, g, name, n, rows, i8, !q8_fed,
                           i8 ? i8_group : (int64_t)RAD_SCALE_GROUP);
     }
+
+    /* ERNIE-5.5's IQ8R trunk inputs: rotated int8 pair a had_quant_act_i8g producer writes
+     * (declare_pair), which IQ8R linears read at g.i8_group (256). */
+    int declare_trunk(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
+                      int64_t rows = 0) {
+        if (!g.i8_group) {
+            fprintf(stderr, "radiance: ernie55 requires an IQ8R trunk (Geom::i8_group unset for "
+                            "'%s')\n", name);
+            return RAD_E_UNSUPPORTED;
+        }
+        ue8m0 = false;
+        if (!rad_op_declared(b, "had_quant_act_i8g")) {
+            fprintf(stderr, "radiance: this container's trunk is IQ8R, which needs the int8 "
+                            "activation quantiser had_quant_act_i8g, and no loaded library "
+                            "declares it\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        return declare_pair(b, nm, g, name, n, rows, true, g.i8_group, "had_quant_act_i8g");
+    }
+    /* A trunk input a linear quantises itself from its bf16 plane (the product of a SiTU gate). */
+    int declare_trunk_self(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
+                           int64_t rows = 0) {
+        if (!g.i8_group) return RAD_E_UNSUPPORTED;
+        ue8m0 = false;
+        return declare_qs(b, nm, g, name, n, rows, true, false, g.i8_group);
+    }
 };
+
+/* Standalone activation quantiser with optional ue8m0 power-of-two scaling (for MXFP8 per-32
+ * expert inputs). */
+inline rad_op decl_quant_act_ex(RadBuilder* b, const char* op, int64_t rows, int64_t n,
+                                int64_t group, const char* dtype, bool ue8m0, rad_buf x,
+                                rad_buf q, rad_buf s) {
+    if (ue8m0 && std::strcmp(op, "quant_act_fp8") != 0) {
+        fprintf(stderr, "radiance: '%s' has no ue8m0 form\n", op);
+        return 0;
+    }
+    const RadParam ps[5] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("group", group),
+                             RAD_STR("dtype", dtype), RAD_INT("ue8m0", 1) };
+    return rw(b, rad_decl_op(b, op, ps, ue8m0 ? 5 : 4, RAD_NOWEIGHTS), { x }, { q, s });
+}
+
+/* ERNIE-5.5's standalone IQ8R trunk quantiser over `a.x` into its rotated int8 codes. */
+inline rad_op decl_trunk_quant(RadBuilder* b, int64_t rows, int64_t n, const ActQ& a) {
+    return decl_quant_act_ex(b, "had_quant_act_i8g", rows, n, a.cg(), "bf16", false, a.x,
+                             a.cq(), a.cs());
+}
 
 /* The fused attention prologue's row band, shared by the block issuing it, the rope table fill,
  * the QSA indexer reading that table, and the step deciding whether to fill it.
@@ -158,15 +212,13 @@ inline int QuantAct::declare(RadBuilder* b, const Geom& g, const ActQ& act, int6
     /* Nothing to quantise for a bf16 model: no op, and step() issues nothing. */
     if (g.w_bf16) { op = 0; return a.x ? RAD_OK : RAD_E_INVAL; }
     if (!a.x || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
+    if (a.ue8m0 && a.q8_fed) return RAD_E_UNSUPPORTED;
     /* `dtype` is the input's (bf16); the op name gives the output format. An input fed at int8
      * codes is quantised by quant_act_i8g into its int8 pair, or by had_quant_act_i8g where they
      * are rotated (ActQ::q8_rot). */
-    op = rw(b, RAD_OP(b, a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g") : "quant_act_fp8",
-               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
-                          RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
-               RAD_NOWEIGHTS),
-           { a.x }, { a.cq(), a.cs() });
-    return RAD_OK;
+    const char* qop = a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g") : "quant_act_fp8";
+    op = decl_quant_act_ex(b, qop, g.max_tok, n, a.cg(), g.dtype, a.ue8m0, a.x, a.cq(), a.cs());
+    return op ? RAD_OK : RAD_E_INVAL;
 }
 
 inline void QuantAct::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
@@ -437,6 +489,10 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
                         "linears are bf16; its blocks take a prepared input instead\n");
         return RAD_E_UNSUPPORTED;
     }
+    if (a.ue8m0) {
+        fprintf(stderr, "radiance: rmsnorm_quant_fp8 has no ue8m0 form\n");
+        return RAD_E_UNSUPPORTED;
+    }
     /* Rotated int8 codes (ActQ::q8_rot) come from the `_had_quant_i8g` twins, into the int8
      * pair; the model checked they are declared before feeding. Otherwise E4M3, as always. */
     hi8 = a.q8_fed && a.q8_rot;
@@ -556,6 +612,12 @@ struct GateQuant {
      * quantises its input itself (an int8 linear's op_q). */
     bool silu_only = false;
 
+    /* act "situ" (ERNIE-5.5's SituAndMul): `op` is situ_mul over [gate|up] into the bf16 plane,
+     * and when not bf16/silu_only, `op_q` is quant_act_fp8 over it at the pair's group (and ue8m0
+     * for MXFP8 per-32 expert inputs). The constants are set before declare. */
+    bool   situ = false;
+    double situ_beta = 4.0, situ_linear_beta = 25.0;
+
     /* `step`: with `limit`, clip after the SiLU (`swiglu_step`, Ling-3.0) rather than before it
      * (`swiglu_clamped`, GLM-5.3). It has no fused quantiser, so the pair runs. */
     int  declare(RadBuilder* b, const Geom& g, rad_buf gate_up, const ActQ& act, int64_t n,
@@ -581,6 +643,30 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     clamped_fused = false;
     if (!std::isfinite(limit) || limit < 0) return RAD_E_INVAL;
     ungated = std::strcmp(act_name, "relu2") == 0;
+    situ = std::strcmp(act_name, "situ") == 0;
+    if (situ) {
+        if (!gate_up || !a.x || n <= 0 || clipped || rot || a.q8_fed ||
+            !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.q || !a.s))) {
+            fprintf(stderr, "radiance: a SiTU gate is situ_mul over [gate|up] into the bf16 plane, "
+                            "then quant_act_fp8 into an E4M3 pair; unclamped, unrotated, positive "
+                            "betas\n");
+            return RAD_E_INVAL;
+        }
+        const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
+        want_x = true;
+        op = rw(b, RAD_OP(b, "situ_mul",
+                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                              RAD_F64("gate_cap", situ_beta), RAD_F64("up_cap", situ_linear_beta),
+                              RAD_STR("dtype", g.dtype)),
+                   RAD_NOWEIGHTS),
+               { gate_up }, { a.x });
+        op_q = 0;
+        if (!op) return RAD_E_INVAL;
+        if (bf16) return RAD_OK;
+        op_q = decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), g.dtype, a.ue8m0, a.x,
+                                 a.q, a.s);
+        return op_q ? RAD_OK : RAD_E_INVAL;
+    }
     if (ungated) {
         if (!gate_up || !a.x || n <= 0 || clipped || (!bf16 && (!a.cq() || !a.cs())) ||
             (rot && a.q8_fed))
@@ -684,6 +770,10 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                    RAD_NOWEIGHTS),
                { gate_up }, { a.x });
         return op ? RAD_OK : RAD_E_INVAL;
+    }
+    if (a.ue8m0) {
+        fprintf(stderr, "radiance: fused gated quantisers have no ue8m0 form\n");
+        return RAD_E_UNSUPPORTED;
     }
     if (!gate_up || !a.x || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
     /* Rotated codes feed a four-bit expert, which reads E4M3 only. */

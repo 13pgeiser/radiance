@@ -73,6 +73,8 @@ static const RadOperandSpec oHcRead[]  = { OPD("h"), WGT("w"), WGT("mix_down"), 
 
 static const RadParamSpec pMhcPre[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
     P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
+static const RadParamSpec pMhcMix[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
+    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_STR("dtype") };
 static const RadOperandSpec oMhcPre[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
     OUT("x"), OUT("post"), OUT("comb") };
 static const RadParamSpec pMhcPrePartial[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
@@ -1284,7 +1286,7 @@ static const RadOpSchema kSchemas[] = {
   "mhc_pre from every chunk's partials: chunk sums, gates, Sinkhorn mixing, collapse." },
 { "mhc_post", ARR(pHcWrite), ARR(oMhcPost), "Source-to-destination manifold residual update." },
 { "mhc_contract", ARR(pHcWrite), ARR(oMhcContract), "Mean over manifold residual streams." },
-{ "mhc_mix", ARR(pMhcPre), ARR(oMhcMix),
+{ "mhc_mix", ARR(pMhcMix), ARR(oMhcMix),
   "mhc_pre without the collapse: the gates and Sinkhorn mixing, the pre gates written to `pre` "
   "(f32 [M, hc]) for a later mhc_collapse." },
 { "mhc_collapse", ARR(pHcWrite), ARR(oMhcCollapse),

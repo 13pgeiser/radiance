@@ -31,7 +31,8 @@ __device__ const uint8_t* entry(const void* base, long step, int e) {
  * instructions. */
 __device__ __forceinline__ uint2 mx_codes8(uint32_t packed) {
     uint32_t lo, hi;
-    r4d_mxfp4_unpack8_exact(packed, &lo, &hi);
+    /* Row 0 of kMxfp4Mag as immediates: exact e2m1 bytes, E8M0 scale folded in F32. */
+    r4d_mxfp4_unpack8_t(packed, 0x3c383000u, 0x4c484440u, &lo, &hi);
     return uint2{ lo, hi };
 }
 /* The row-group form: a one-wave block per (16 columns, 16 sorted rows), the rows split at each
