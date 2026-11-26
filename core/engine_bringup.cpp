@@ -2367,6 +2367,30 @@ int Engine::plan() {
                          ranks_[i]->device, (long long)add);
             }
         }
+        /* Overflow-proportional host-pool re-split: when ranks hold unequal expert counts or
+         * per-card VRAM, move host-pool room from ranks whose weights fit in VRAM to peers that
+         * overflow. */
+        if (ranks_.size() > 1 && cfg_.host_pool_mib > 0 && cfg_.placement == "expert_tiered") {
+            std::vector<int64_t> over(ranks_.size(), 0);
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
+                int64_t diff = std::max<int64_t>(0, cap - rank_cfg_[i].vram_weights_mib * kMiB);
+                if (diff > 0 && cfg_.weights_disk_tier)
+                    diff += file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
+                over[i] = (diff + kMiB - 1) / kMiB;
+            }
+            std::vector<int64_t> split;
+            if (vram_budget_host_pool_split(over, cfg_.host_pool_mib * (int64_t)ranks_.size(),
+                                            &split)) {
+                std::string msg;
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    rank_cfg_[i].host_pool_mib = split[i];
+                    if (split[i] == 0 && over[i] == 0) rank_cfg_[i].weights_disk_tier = false;
+                    msg += fmt("%srank %zu %lld MiB", i ? ", " : "", i, (long long)split[i]);
+                }
+                RAD_INFO("host pool: re-split by per-rank overflow (%s)", msg.c_str());
+            }
+        }
     }
 
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
@@ -2450,11 +2474,11 @@ int Engine::plan() {
         }
         /* Every rank allocates its share of --host-pool-mib whole, so a re-split rank whose
          * weights all fit its grown pool still holds an empty host pool; log it. */
-        if (rc.vram_kv_mib < cfg_.vram_kv_mib && cfg_.host_pool_mib > 0 &&
+        if (rc.vram_kv_mib < cfg_.vram_kv_mib && rc.host_pool_mib > 0 &&
             r->plan.totals.bytes[(int)Tier::HostPinned] == 0)
             RAD_INFO("kv: rank %d's weights all fit its grown weights pool, so its pinned host pool "
-                     "holds no weights; its %lld MiB (its share of --host-pool-mib) stay allocated, as on "
-                     "every rank", r->index, (long long)cfg_.host_pool_mib);
+                     "holds no weights; its %lld MiB stay allocated, as configured", r->index,
+                     (long long)rc.host_pool_mib);
     }
     return RAD_OK;
 }

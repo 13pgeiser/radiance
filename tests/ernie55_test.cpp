@@ -132,7 +132,7 @@ const LoadedSchemas& loaded_schemas() {
 
 TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_contract) {
     MetaKV mk = ernie55_meta();
-    for (int world : { 1, 2, 4, 8 }) {
+    for (int world : { 1, 2, 3, 4, 8 }) {
         const int rank = world > 1 ? 1 : 0;
         RadBuilder b;
         ernie55_encs(b);
@@ -176,15 +176,18 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
             }
         }
 
-        /* P1 TP collectives: 0 at TP1; at TP>1, 1 embed all_reduce + 42 MoE latent all_reduce. */
-        CHECK_EQ(count_op(b, "all_reduce"), world > 1 ? 43 : 0);
+        /* P1 TP collectives: 0 at TP1; at TP>1, 1 embed all_reduce + 42 MoE latent all_reduce,
+         * and at TP3 (attention on ranks 0 and 1) the attention output's shared all_reduce. */
+        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 44 : world > 1 ? 43 : 0);
         CHECK_EQ(count_op(b, "all_gather"), 0);
 
         /* Check routed expert EP slice and base in layer 1. */
         const RecOp* moe = find_op(b, "moe_scatter");
         REQUIRE(moe);
-        CHECK_EQ(pint(moe, "n_expert"), 512 / world);
-        CHECK_EQ(pint(moe, "expert_base"), rank * (512 / world));
+        int64_t want_base = 0, want_count = 0;
+        REQUIRE_EQ(ernie55::ep_split(rank, world, nullptr, &want_base, &want_count), RAD_OK);
+        CHECK_EQ(pint(moe, "n_expert"), want_count);
+        CHECK_EQ(pint(moe, "expert_base"), want_base);
 
         /* Check output_hc.scale 4-element concat + {kStreams}. */
         const RecWeight* hc_sc = find_w(b, "output_hc.scale");
@@ -199,8 +202,10 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         REQUIRE_EQ(b.kv_groups.size(), (size_t)5);
         for (int g = 0; g < 5; ++g) {
             const RecKV& kv = b.kv_groups[(size_t)g];
+            /* Replicated over the attention ranks; at TP3 each attention rank holds its own
+             * (rank 2 a zero group). */
             if (kv.d.kind == RAD_KV_FULL || kv.d.kind == RAD_KV_WINDOW)
-                CHECK(kv.replicated);
+                CHECK_EQ(kv.replicated, world != 3);
         }
         int binds[6] = { 0 };
         for (const auto& bd : b.binds) {
@@ -284,7 +289,7 @@ TEST(ernie55_calib_dir_declares_trunk_gram_accum_sites) {
 
 TEST(ernie55_refuses_unsupported_tp_worlds_draft_mode_and_geometry_mismatches) {
     MetaKV base = ernie55_meta();
-    for (int bad_world : { 3, 5, 6, 16 }) {
+    for (int bad_world : { 5, 6, 7, 16 }) {
         RadBuilder b;
         ernie55_encs(b);
         RadBuildCtx ctx = ernie55_ctx(0, bad_world);
@@ -323,14 +328,14 @@ TEST(ernie55_refuses_unsupported_tp_worlds_draft_mode_and_geometry_mismatches) {
     CHECK_EQ(p.shape_probe_ok, 1);
 }
 
-TEST(ernie55_chunks_moe_passes_at_256_rows_when_max_tok_is_larger) {
+TEST(ernie55_chunks_moe_passes_at_1024_rows_when_max_tok_is_larger) {
     MetaKV mk = ernie55_meta();
     RadBuilder b;
     ernie55_encs(b);
-    RadBuildCtx ctx = ernie55_ctx(0, 2, 1024, 4096);
+    RadBuildCtx ctx = ernie55_ctx(0, 2, 2048, 4096);
     REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
 
-    auto pre = kit(b, {}, { 600 });
+    auto pre = kit(b, {}, { 1500 });
     auto ctxs = run_passes(b, ernie55::step, { pre.get() }, 0, 2);
     CHECK_PASSES(b, ctxs);
 
@@ -340,11 +345,162 @@ TEST(ernie55_chunks_moe_passes_at_256_rows_when_max_tok_is_larger) {
         REQUIRE(op);
         if (op->op == "moe_scatter") {
             ++scatters;
-            CHECK(is.opd[0].rows <= 256);
+            CHECK(is.opd[0].rows <= 1024);
         }
     }
-    /* 42 MoE layers * ceil(600 / 256) = 42 * 3 = 126 scatter passes. */
-    CHECK_EQ(scatters, 42 * 3);
+    /* 42 MoE layers * ceil(1500 / 1024) = 42 * 2 = 84 scatter passes. */
+    CHECK_EQ(scatters, 42 * 2);
+}
+
+TEST(ernie55_tp3_and_tp4_partition_experts_and_vocab_disjointly_with_stable_hashes) {
+    MetaKV mk = ernie55_meta();
+    for (int world : { 3, 4 }) {
+        int64_t next_expert = 0;
+        int64_t next_vocab = 0;
+        std::vector<uint64_t> hashes;
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            ernie55_encs(b);
+            RadBuildCtx ctx = ernie55_ctx(rank, world);
+            REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+            const RecOp* moe = find_op(b, "moe_scatter");
+            REQUIRE(moe);
+            const int64_t eb = pint(moe, "expert_base");
+            const int64_t ne = pint(moe, "n_expert");
+            CHECK_EQ(eb, next_expert);
+            CHECK(ne >= 2 && ne % 2 == 0);
+            if (world == 3) CHECK_EQ(ne, rank == 0 ? 172 : 170);
+            else            CHECK_EQ(ne, 128);
+            next_expert += ne;
+
+            const RecOp* emb = find_op(b, "embed_lookup");
+            REQUIRE(emb);
+            const int64_t vo = pint(emb, "vocab_offset");
+            const int64_t nv = pint(emb, "n_vocab");
+            CHECK_EQ(vo, next_vocab);
+            CHECK_EQ(nv, 201216 / world);
+            next_vocab += nv;
+
+            auto dec = kit(b, { 1 }, {});
+            auto pre = kit(b, {}, { 32 });
+            auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, world);
+            CHECK_PASSES(b, ctxs);
+
+            const uint64_t h = graph_hash(b);
+            for (uint64_t prev : hashes) CHECK(h != prev);
+            hashes.push_back(h);
+
+            RadBuilder b2;
+            ernie55_encs(b2);
+            RadBuildCtx ctx2 = ernie55_ctx(rank, world);
+            REQUIRE_EQ(ernie55::declare(&b2, mk.meta(), &ctx2), RAD_OK);
+            CHECK_EQ(graph_hash(b2), h);
+        }
+        CHECK_EQ(next_expert, 512);
+        CHECK_EQ(next_vocab, 201216);
+    }
+}
+
+TEST(ernie55_expert_split_splits_tp3_and_rejects_invalid_lists) {
+    MetaKV mk = ernie55_meta();
+    int64_t next_expert = 0;
+    const int64_t want_n[3] = { 218, 218, 76 };
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(rank, 3);
+        ctx.expert_split = "218,218,76";
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const RecOp* moe = find_op(b, "moe_scatter");
+        REQUIRE(moe);
+        CHECK_EQ(pint(moe, "expert_base"), next_expert);
+        CHECK_EQ(pint(moe, "n_expert"), want_n[rank]);
+        next_expert += want_n[rank];
+        auto dec = kit(b, { 1 }, {});
+        auto ctxs = run_passes(b, ernie55::step, { dec.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+    }
+    CHECK_EQ(next_expert, 512);
+
+    for (const char* bad : { "217,219,76", "200,200,100", "256,256", "218,,218,76" }) {
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(0, 3);
+        ctx.expert_split = bad;
+        CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_INVAL);
+    }
+}
+
+TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
+    /* TP3 is always an attention world of 2: rank 2 is attention-zero. */
+    MetaKV mk = ernie55_meta();
+
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(rank, 3);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        if (rank == 2) {
+            CHECK_EQ(count_op(b, "hca_attn"), 0);
+            CHECK_EQ(count_op(b, "hca_compress"), 0);
+            CHECK_EQ(count_op(b, "mla_attn_sparse"), 0);
+            CHECK_EQ(count_op(b, "dsa_token_score"), 0);
+            CHECK_EQ(count_op(b, "fill"), 1);
+            CHECK(find_w(b, "blk.1.attn_q_a.weight") == nullptr);
+            CHECK(find_w(b, "blk.0.ffn_gate_up.weight") == nullptr);
+            CHECK(find_w(b, "blk.1.ffn_gate_up_exps.342.weight") != nullptr);
+            for (const RecKV& kv : b.kv_groups) {
+                CHECK(!kv.replicated);
+                if (kv.d.kind == RAD_KV_FULL || kv.d.kind == RAD_KV_WINDOW) CHECK(kv.zero);
+                else                                                        CHECK(!kv.zero);
+            }
+        } else {
+            CHECK_EQ(count_op(b, "hca_attn"), 37);
+            CHECK_EQ(count_op(b, "mla_attn_sparse"), 6);
+            CHECK_EQ(count_op(b, "fill"), 0);
+            for (const RecKV& kv : b.kv_groups) {
+                CHECK(!kv.replicated);
+                CHECK(!kv.zero);
+            }
+            const RecWeight* wo0 = find_w(b, "blk.1.attn_wo_a.0.weight");
+            const RecWeight* wo3 = find_w(b, "blk.1.attn_wo_a.3.weight");
+            const RecWeight* wo4 = find_w(b, "blk.1.attn_wo_a.4.weight");
+            const RecWeight* wo7 = find_w(b, "blk.1.attn_wo_a.7.weight");
+            if (rank == 0) {
+                REQUIRE(wo0 && wo3);
+                CHECK(wo4 == nullptr);
+                CHECK(wo7 == nullptr);
+            } else {
+                REQUIRE(wo4 && wo7);
+                CHECK(wo0 == nullptr);
+                CHECK(wo3 == nullptr);
+            }
+            const RecWeight* o1 = find_w(b, "blk.1.attn_output.weight");
+            const RecWeight* o7 = find_w(b, "blk.7.attn_output.weight");
+            const RecWeight* d0 = find_w(b, "blk.0.ffn_down.weight");
+            REQUIRE(o1 && o7 && d0);
+            CHECK_EQ(o1->d.shape[1], 4096);
+            CHECK_EQ(o1->d.shard, (int)RAD_SHARD_COL);
+            CHECK_EQ(o7->d.shape[1], 8192);
+            CHECK_EQ(o7->d.shard, (int)RAD_SHARD_COL);
+            CHECK_EQ(d0->d.shape[1], 7168);
+            CHECK_EQ(d0->d.shard, (int)RAD_SHARD_COL);
+        }
+        /* 1 embed_ar + 1 shared m.attn_ar + 42 MoE latent all_reduces = 44 declared; 87 issued/step. */
+        CHECK_EQ(count_op(b, "all_reduce"), 44);
+
+        auto dec = kit(b, { 1, 1 }, {});
+        auto pre = kit(b, {}, { 32 });
+        auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+        int ar_issued = 0;
+        for (const RecIssue& is : ctxs[0]->issues)
+            if (b.op_of(is.op)->op == "all_reduce") ++ar_issued;
+        CHECK_EQ(ar_issued, 87);
+    }
 }
 
 RAD_TEST_MAIN()

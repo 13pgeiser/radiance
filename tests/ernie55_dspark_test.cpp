@@ -194,7 +194,7 @@ const RecKV* find_kv(const RadBuilder& b, const std::string& name, rad_kvgroup* 
 
 TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
     MetaKV mk = dspark_meta();
-    for (int world : { 1, 2, 4, 8 }) {
+    for (int world : { 1, 2, 3, 4, 8 }) {
         const int rank = world > 1 ? 1 : 0;
         RadBuilder b;
         dspark_encs(b);
@@ -247,7 +247,7 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         CHECK_EQ(kv->d.kind, (int)RAD_KV_WINDOW);
         CHECK_EQ(kv->d.window, (int64_t)128);
         CHECK_EQ(kv->d.head_dim, (int64_t)256);
-        CHECK(kv->replicated);
+        CHECK_EQ(kv->replicated, world != 3); /* TP3: attention-zero rank 2 holds a zero group */
         std::vector<int> bound;
         for (const auto& bd : b.binds)
             if (bd.second == kvh) bound.push_back(bd.first);
@@ -255,12 +255,15 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         for (int l : { 43, 44, 45 }) CHECK(std::count(bound.begin(), bound.end(), l) == 1);
 
         /* Collectives: the trunk's 43, the query embedding's and the stages' three latent
-         * all-reduces; the walk's one gather. */
-        CHECK_EQ(count_op(b, "all_reduce"), world > 1 ? 47 : 0);
+         * all-reduces; the walk's one gather. At TP3 the trunk's and the stages' attention
+         * outputs add one shared all-reduce each. */
+        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 49 : world > 1 ? 47 : 0);
         CHECK_EQ(count_op(b, "all_gather"), world > 1 ? 1 : 0);
 
         /* The stages' experts are this rank's expert-parallel window. */
-        const std::string ex = "blk.43.ffn_gate_up_exps." + std::to_string(rank * (512 / world)) +
+        int64_t eb = 0, ne = 0;
+        REQUIRE_EQ(ernie55::ep_split(rank, world, nullptr, &eb, &ne), RAD_OK);
+        const std::string ex = "blk.43.ffn_gate_up_exps." + std::to_string(eb) +
                                ".weight";
         CHECK(find_w(b, ex) != nullptr);
         /* markov_w1 replicated whole, markov_w2 row-sharded with the vocabulary. */
@@ -380,7 +383,7 @@ TEST(ernie55_dspark_context_pass_projects_the_taps_into_every_stage_window) {
  * order, the drafter's contraction and norm, the target's head over every row, then the walk. */
 TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
     MetaKV mk = dspark_meta();
-    for (int world : { 1, 2 }) {
+    for (int world : { 1, 2, 3, 4 }) {
         const int rank = world > 1 ? 1 : 0;
         RadBuilder b;
         dspark_encs(b);
@@ -428,6 +431,10 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
             const long fpost = find_issue(b, c, "mhc_post", (size_t)topk);
             REQUIRE(fpost >= 0);
             CHECK_EQ(c.issues[(size_t)fpost].op, st.ffn_hc.op_post);
+            int64_t want_eb = 0, want_ne = 0;
+            REQUIRE_EQ(ernie55::ep_split(rank, world, nullptr, &want_eb, &want_ne), RAD_OK);
+            CHECK_EQ(st.moe.cfg.expert_base, want_eb);
+            CHECK_EQ(st.moe.cfg.n_expert, want_ne);
             p = (size_t)fpost + 1;
         }
         CHECK_EQ(v[p++], std::string("mhc_head"));
@@ -497,8 +504,9 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         CHECK_EQ(count_issued(v, "row_topk"), 7);
         CHECK_EQ(count_issued(v, "all_gather"), world > 1 ? 7 : 0);
         CHECK_EQ(count_issued(v, "pair_argmax"), world > 1 ? 13 : 7);
-        /* The stages' three latent all-reduces and the embedding's. */
-        CHECK_EQ(count_issued(v, "all_reduce"), world > 1 ? 4 : 0);
+        /* The stages' three latent all-reduces and the embedding's; at TP3 each stage's
+         * attention output is reduced as well. */
+        CHECK_EQ(count_issued(v, "all_reduce"), world == 3 ? 7 : world > 1 ? 4 : 0);
 
         CHECK_PASSES(b, ctxs);
         check_schemas(b, ctxs);
@@ -509,7 +517,7 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
  * every world. */
 TEST(ernie55_dspark_lint_is_clean_over_trunk_context_and_query_passes) {
     MetaKV mk = dspark_meta();
-    for (int world : { 1, 2, 4, 8 }) {
+    for (int world : { 1, 2, 3, 4, 8 }) {
         const int rank = world > 1 ? world - 1 : 0;
         RadBuilder b;
         dspark_encs(b);
@@ -623,6 +631,42 @@ TEST(ernie55_dspark_refuses_other_depths_configs_and_a_short_step) {
         auto qp = query_pass(b, 2, 8, 8);
         auto ctxs = run_passes(b, ernie55::step, { qp.get() });
         CHECK(!ctxs[0]->step_fail.empty());
+    }
+}
+
+TEST(ernie55_dspark_tp3_attn_zero_skips_rank2_context_and_reduces_stage_attn) {
+    /* TP3 is always an attention world of 2: rank 2 is attention-zero. */
+    MetaKV mk = dspark_meta();
+
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        dspark_encs(b);
+        RadBuildCtx ctx = dspark_ctx(rank, 3);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        const RecKV* dk = find_kv(b, "kv_dspark");
+        REQUIRE(dk);
+        CHECK(!dk->replicated);
+        CHECK_EQ(dk->zero, rank == 2);
+
+        auto trunk = kit(b, { 8, 8 }, {});
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 2, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+        check_schemas(b, ctxs);
+
+        if (rank == 2) {
+            CHECK_EQ(ctxs[1]->issues.size(), (size_t)0); /* context pass is a no-op on rank 2 */
+            const std::vector<std::string> qv = names_from(b, *ctxs[2]);
+            CHECK_EQ(count_issued(qv, "fill"), 3);
+            CHECK_EQ(count_issued(qv, "all_reduce"), 7); /* 1 embed + 3 stage attn + 3 stage moe */
+        } else {
+            CHECK(ctxs[1]->issues.size() > 0);
+            const std::vector<std::string> qv = names_from(b, *ctxs[2]);
+            CHECK_EQ(count_issued(qv, "fill"), 0);
+            CHECK_EQ(count_issued(qv, "all_reduce"), 7);
+        }
     }
 }
 

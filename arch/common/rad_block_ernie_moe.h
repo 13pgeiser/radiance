@@ -69,7 +69,8 @@ struct ErnieGlu {
     int declare(RadBuilder* b, Names& nm, const Geom& g, int layer, const char* gate_up_base,
                 const char* down_base, const char* src_gate, const char* src_up,
                 const char* src_down, int64_t width, const ActQ& input, rad_buf gate_up_out,
-                const ActQ& inter, rad_buf output) {
+                const ActQ& inter, rad_buf output, int shard_row = RAD_SHARD_NONE,
+                int shard_col = RAD_SHARD_NONE, int64_t span_off = 0, int64_t full_width = 0) {
         in = input;
         ff = inter;
         gu = gate_up_out;
@@ -78,14 +79,24 @@ struct ErnieGlu {
         if (!in.x || !in.cq() || !in.cs() || !gu || !ff.x || !ff.q8 || !ff.s8 || !out || n_ff <= 0)
             return RAD_E_INVAL;
         const RadWeightGroup grp = grp_layer(layer);
-        RAD_ARCH_TRY(gate_up.declare(b, nm, g, gate_up_base, 2 * n_ff, g.n_embd, RAD_SHARD_NONE,
-                                     grp, { src_gate, src_up }, in, gu, 0, { n_ff, n_ff }));
+        if (shard_row != RAD_SHARD_NONE) {
+            RAD_ARCH_TRY(gate_up.declare(b, nm, g, gate_up_base, 2 * n_ff, g.n_embd, shard_row,
+                                         grp, { src_gate, src_up }, in, gu, 0, { n_ff, n_ff }));
+            const int64_t lo[2] = { span_off, span_off };
+            const int64_t hi[2] = { span_off + n_ff, span_off + n_ff };
+            const int64_t tot[2] = { full_width, full_width };
+            RAD_ARCH_TRY(gate_up.span_parts(b, lo, hi, tot, 2));
+        } else {
+            RAD_ARCH_TRY(gate_up.declare(b, nm, g, gate_up_base, 2 * n_ff, g.n_embd, RAD_SHARD_NONE,
+                                         grp, { src_gate, src_up }, in, gu, 0, { n_ff, n_ff }));
+        }
         act.silu_only = true;
         act.situ_beta = ErnieFfnShape::kSituBeta;
         act.situ_linear_beta = ErnieFfnShape::kSituLinearBeta;
         RAD_ARCH_TRY(act.declare(b, g, gu, ff, n_ff, "situ"));
-        return down.declare(b, nm, g, down_base, g.n_embd, n_ff, RAD_SHARD_NONE, grp, { src_down },
-                            ff, out);
+        const int64_t d_hi = shard_col != RAD_SHARD_NONE ? span_off + n_ff : 0;
+        return down.declare(b, nm, g, down_base, g.n_embd, n_ff, shard_col, grp, { src_down },
+                            ff, out, 0, {}, span_off, d_hi);
     }
     void step(RadCtx* c, int64_t T) const {
         gate_up.step(c, in, gu, T);
@@ -132,7 +143,10 @@ struct ErnieDense {
     /* Declares the scratch (gu, ff) once; `in` and `out` are the caller's and left as they are. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w) {
         if (!b || !w) return RAD_E_INVAL;
-        const int64_t T = g.max_tok, F = ErnieFfnShape::kDenseFF;
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        const bool sharded = !g.attn_zero && aw > 1 && aw < g.world;
+        const int64_t T = g.max_tok;
+        const int64_t F = sharded ? ErnieFfnShape::kDenseFF / aw : ErnieFfnShape::kDenseFF;
         w->gu = decl_b(b, nm.f("ernie_dense.gate_up"), RAD_BF16, { T, 2 * F });
         w->ff.x = decl_b(b, nm.f("ernie_dense.ff"), RAD_BF16, { T, F });
         if (!w->gu || !w->ff.x) return RAD_E_INVAL;
@@ -146,16 +160,27 @@ struct ErnieDense {
         w = wire;
         layer = l;
         if (!b || !ckpt_mlp) return RAD_E_INVAL;
+        if (g.attn_zero) return RAD_OK;
         RAD_ARCH_TRY(ernie_check_input(g, w.in, w.out, "the dense SiTU MLP"));
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        const bool sharded = aw > 1 && aw < g.world;
+        if (sharded && ErnieFfnShape::kDenseFF % aw != 0) return RAD_E_UNSUPPORTED;
+        const int64_t F = sharded ? ErnieFfnShape::kDenseFF / aw : ErnieFfnShape::kDenseFF;
+        const int64_t off = sharded ? (int64_t)g.attn_rank * F : 0;
         return glu.declare(b, nm, g, l, nm.f("blk.%d.ffn_gate_up", l), nm.f("blk.%d.ffn_down", l),
                            nm.ckpt("%s.gate_proj.weight", ckpt_mlp),
                            nm.ckpt("%s.up_proj.weight", ckpt_mlp),
-                           nm.ckpt("%s.down_proj.weight", ckpt_mlp), ErnieFfnShape::kDenseFF,
-                           w.in, w.gu, w.ff, w.out);
+                           nm.ckpt("%s.down_proj.weight", ckpt_mlp), F,
+                           w.in, w.gu, w.ff, w.out,
+                           sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                           sharded ? RAD_SHARD_COL : RAD_SHARD_NONE,
+                           off, ErnieFfnShape::kDenseFF);
     }
 
     /* act.in -> out, overwriting out. */
-    void step(RadCtx* c, const RadBatch* batch) const { glu.step(c, batch->n_tok); }
+    void step(RadCtx* c, const RadBatch* batch) const {
+        if (!g.attn_zero) glu.step(c, batch->n_tok);
+    }
 };
 
 /* ================================================================== layers 1..42: the latent MoE */

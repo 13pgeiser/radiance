@@ -146,17 +146,19 @@ __device__ __forceinline__ uint32_t mx_ldg4(const uint8_t* p) {
  * One stage ahead only: a deeper prefetch measured slower on the expert-major forms. The barriers
  * order LDS only (lds_barrier), so the prefetch stays in flight across them and L0 keeps the
  * activation rows the next column block reads. */
+template <bool AG32 = false>
 __global__ __launch_bounds__(256)
     R4D_WAVES(16) void moe_mxfp4_prefill_kernel(const uint8_t* a, const float* as, const void* w0,
                                                 const void* s0, const void* w1, const void* s1,
                                                 const int* sorted, const int* offset, uint16_t* y,
                                                 MxMeta m) {
     constexpr int BN = 64, BM = 32, Threads = 256, P = 136;
-    static_assert(BM * 128 / 16 == Threads && BN * 64 / 16 == Threads,
+    constexpr int SA_N = AG32 ? 4 * BM : BM;
+    static_assert(BM * 128 / 16 == Threads && BN * 64 / 16 == Threads && BN + SA_N <= Threads,
                   "one 16-byte chunk a thread and operand");
     __shared__ __align__(16) uint8_t aa[BM * P], bb[BN * P];
     __shared__ __align__(16) float ss[4 * BN];
-    __shared__ float sa[BM];
+    __shared__ float sa[SA_N];
     __shared__ int src[BM];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col0 = blockIdx.x * BN;
     const int wave_col = wave & 3, wave_row = wave >> 2;
@@ -196,7 +198,10 @@ __global__ __launch_bounds__(256)
     lds_barrier();
     const int arow = tid >> 3, ad = (tid & 7) * 16, a_src = src[arow];
     const uint8_t* ap = a + (long)max(a_src, 0) * m.ar + ad;
-    const int sa_row = tid - BN, sa_src = sa_row >= 0 && sa_row < BM ? src[sa_row] : -1;
+    const int sa_idx = tid - BN;
+    const int sa_row = AG32 ? (sa_idx >> 2) : sa_idx;
+    const int sa_g = AG32 ? (sa_idx & 3) : 0;
+    const int sa_src = sa_idx >= 0 && sa_idx < SA_N ? src[sa_row] : -1;
     const float* asp = as + (long)max(sa_src, 0) * m.asr;
     const int rowbase = wave_row * 16 + (lane >> 4) * 8, mycol = wave_col * 16 + (lane & 15);
     const bool live = first + wave_row * 16 < end;
@@ -212,7 +217,7 @@ __global__ __launch_bounds__(256)
         rw = r4d_u32x4{ 0, 0, 0, 0 };
         if (wvalid) rw = mx_ldg16(wp + k0 / 2);
         if (evalid) rs = mx_ldg4(ep + k0 / 32);
-        if (sa_src >= 0) rsa = asp[k0 / 128];
+        if (sa_src >= 0) rsa = asp[AG32 ? (k0 / 32 + sa_g) : (k0 / 128)];
     };
     auto store = [&]() {
         *reinterpret_cast<r4d_u32x4*>(aa + arow * P + ad) = ra;
@@ -230,7 +235,7 @@ __global__ __launch_bounds__(256)
             }
             *reinterpret_cast<float4*>(ss + 4 * tid) = make_float4(sc[0], sc[1], sc[2], sc[3]);
         }
-        if (sa_row >= 0 && sa_row < BM) sa[sa_row] = rsa;
+        if (sa_idx >= 0 && sa_idx < SA_N) sa[sa_idx] = rsa;
     };
     auto total = r4d_fp8::acc_zero();
     load(0);
@@ -242,8 +247,10 @@ __global__ __launch_bounds__(256)
             const float4 sc4 = *reinterpret_cast<const float4*>(ss + 4 * mycol);
             const float scales[4] = { sc4.x, sc4.y, sc4.z, sc4.w };
             float activation[8];
+            if constexpr (!AG32) {
 #pragma unroll
-            for (int row = 0; row < 8; ++row) activation[row] = sa[rowbase + row];
+                for (int row = 0; row < 8; ++row) activation[row] = sa[rowbase + row];
+            }
 #pragma unroll
             for (int group = 0; group < 4; ++group) {
                 auto raw = r4d_fp8::acc_zero();
@@ -253,8 +260,10 @@ __global__ __launch_bounds__(256)
                                        r4d_fp8::frag<128>(bb, wave_col * 16, k, lane), raw);
 // A dropped row folds zeros (or NaN under a code-255 scale) and is written as 0.
 #pragma unroll
-                for (int row = 0; row < 8; ++row)
-                    total[row] += raw[row] * activation[row] * scales[group];
+                for (int row = 0; row < 8; ++row) {
+                    const float act_s = AG32 ? sa[(rowbase + row) * 4 + group] : activation[row];
+                    total[row] += raw[row] * act_s * scales[group];
+                }
                 // Two groups' WMMA chains at a time: with all four in flight the kernel takes 104
                 // VGPRs, 12 waves a SIMD at gfx1201's 24-register granule instead of 16.
                 if (group == 1) sched_barrier();
@@ -856,29 +865,32 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_staged_kernel(
  *    its own stage and not the prefetch; weight rows load through global pointers, the barriers
  *    order LDS only, and a 128 of K reads its activation scales and eight fragment pairs before its
  *    WMMA chains. */
-template <int StageK>
+template <int StageK, bool AG32 = false>
 struct MxSmall {
     static constexpr int Threads = 128, BN = 64, KB = StageK / 128, PA = StageK + 8,
                          PB = StageK / 2 + 8;
+    static constexpr int KS = KB * (AG32 ? 4 : 1), SStep = AG32 ? 32 : 128;
     static constexpr int AChunks = StageK / Threads, WChunks = BN * StageK / 32 / Threads,
-                         SChunks = (BN * KB + Threads - 1) / Threads;
+                         SChunks = (BN * KB + Threads - 1) / Threads,
+                         SAChunks = (16 * KS + Threads - 1) / Threads;
     mx_u4 a[AChunks], w[WChunks];
     uint32_t s[SChunks];
-    float sa;
-    uint32_t ok;
+    float sa[SAChunks];
+    uint32_t ok, sa_ok;
 };
-template <int StageK, int ColTiles>
+template <int StageK, int ColTiles, bool AG32 = false>
 __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    using St = MxSmall<StageK>;
-    constexpr int BN = St::BN, Threads = St::Threads, KB = St::KB, PA = St::PA, PB = St::PB;
+    using St = MxSmall<StageK, AG32>;
+    constexpr int BN = St::BN, Threads = St::Threads, KB = St::KB, KS = St::KS,
+                  SStep = St::SStep, PA = St::PA, PB = St::PB;
     static_assert(St::AChunks <= 8 && St::WChunks <= 16 && St::SChunks <= 4 &&
-                      16 * KB <= Threads && BN * PB >= 4 * 513,
+                      (AG32 || 16 * KB <= Threads) && St::SAChunks <= 32 && BN * PB >= 4 * 513,
                   "stage chunks must fit the load mask and the offsets the weight tile");
     __shared__ __align__(16) uint8_t aa[16 * PA], bb[BN * PB];
     __shared__ uint32_t ss[BN * KB];
-    __shared__ float sa[16 * KB];
+    __shared__ float sa[16 * KS];
     __shared__ int src[16];
     __shared__ int pick;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -975,13 +987,17 @@ __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
                 L.s[i] = mx_ldg4(ws + (v ? (long)wn * m.srow[cls] + kb / 32 : 0));
                 ok |= (uint32_t)v << (24 + i);
             }
-            {
-                const int ar = src[(tid / KB) & 15], kb = k0 + (tid % KB) * 128;
-                const bool v = tid < 16 * KB && ar >= 0 && kb < kc;
-                L.sa = as[v ? (long)ar * m.asr + kb / 128 : 0];
-                ok |= (uint32_t)v << 28;
+            uint32_t sa_ok = 0;
+#pragma unroll
+            for (int i = 0; i < St::SAChunks; ++i) {
+                const int j = tid + i * Threads, r = (j / KS) & 15, g = j % KS;
+                const int ar = src[r], k_off = k0 + g * SStep;
+                const bool v = j < 16 * KS && ar >= 0 && k_off < kc;
+                L.sa[i] = as[v ? (long)ar * m.asr + k_off / SStep : 0];
+                sa_ok |= (uint32_t)v << i;
             }
             L.ok = ok;
+            L.sa_ok = sa_ok;
         };
         auto store = [&](const St& L) {
 #pragma unroll
@@ -1004,7 +1020,12 @@ __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
                 const int j = tid + i * Threads;
                 if (j < BN * KB) ss[j] = (L.ok >> (24 + i)) & 1u ? L.s[i] : 0x7f7f7f7fu;
             }
-            if (tid < 16 * KB) sa[(tid % KB) * 16 + tid / KB] = (L.ok >> 28) & 1u ? L.sa : 0.f;
+#pragma unroll
+            for (int i = 0; i < St::SAChunks; ++i) {
+                const int j = tid + i * Threads;
+                if (j < 16 * KS)
+                    sa[(j % KS) * 16 + j / KS] = (L.sa_ok >> i) & 1u ? L.sa[i] : 0.f;
+            }
         };
         auto total = r4d_fp8::acc_zero();
         auto compute = [&](int s) {
@@ -1014,8 +1035,10 @@ __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
                 if (k0 + kb * 128 >= kc) break;
                 const uint32_t exps = ss[mycol * KB + kb];
                 float act[8];
+                if constexpr (!AG32) {
 #pragma unroll
-                for (int row = 0; row < 8; ++row) act[row] = sa[kb * 16 + rowbase + row];
+                    for (int row = 0; row < 8; ++row) act[row] = sa[kb * 16 + rowbase + row];
+                }
                 r4d_fp8::i2v fa[8], fb[8];
 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
@@ -1037,9 +1060,10 @@ __global__ __launch_bounds__(128) void moe_mxfp4_small_kernel(
                     const float scale = __uint_as_float(exp == 255 ? 0x7fc00000u
                                                         : exp      ? (exp << 23)
                                                                    : 0x00400000u);
+                    const float* act_g = sa + (kb * 4 + g) * 16 + rowbase;
 #pragma unroll
                     for (int row = 0; row < 8; ++row)
-                        if (rv[row]) total[row] += raw[g][row] * act[row] * scale;
+                        if (rv[row]) total[row] += raw[g][row] * (AG32 ? act_g[row] : act[row]) * scale;
                 }
             }
             if (s % ksn == ksn - 1) {
@@ -1181,6 +1205,18 @@ int body(const RadArgs* a, RadStream stream) {
         return m.K <= 256 ? MX_SMALL(256, 4) : MX_SMALL(512, 1);
 #undef MX_SMALL
     }
+    /* ERNIE-5.5 per-32 MXFP8 fast paths (ag32=1, uniform expert geometry): ballot-compacted
+     * small_kernel for decode/verify (K divisible by 512) and pipelined 32x64 prefill_kernel for
+     * M>=52 tokens. */
+    const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
+    if (ag32_fast && m.T <= 511 && kk[0] % 512 == 0) {
+        const long rows = std::min<long>(m.experts, m.T) + 1;
+        return R4D_EMIT(stream, (moe_mxfp4_small_kernel<512, 1, true>),
+                        dim3(((long)m.N + 63) / 64, rows), dim3(128), 0,
+                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,
+                        w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,
+                        (uint16_t*)y->data, m);
+    }
     /* The expert-major form up to a routed-row bound per projection (token rows: gate_up, sorted
      * rows: down), measured at GLM's TP8 slices: gate_up up to 768 rows, where the prefill form
      * overtakes it, down up to 6143 rows (at 8192 the pipelined prefill form reads the slice
@@ -1199,20 +1235,28 @@ int body(const RadArgs* a, RadStream stream) {
                       : MX_EXPERTS((moe_mxfp4_expert_kernel<4, 256, false>), 1);
 #undef MX_EXPERTS
     }
-    /* From 512 routed rows (past the expert-major band) the GLM prefill form at GLM's slices, in
-     * jobs of 32 rows of one expert; elsewhere the row groups, 16 sorted rows a block. */
-    const bool pipe = glm_prefill && m.T >= 512;
+    /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at GLM's
+     * slices or ERNIE's ag32=1 shapes; elsewhere the 16-row group form. */
+    const bool pipe = (glm_prefill || ag32_fast) && m.T >= 512;
     const int jobs = pipe ? (m.T + 31) / 32 + m.experts : (m.T + 15) / 16;
-    if (jobs > 65535) return RAD_E_SHAPE;
-    if (pipe)
-        return R4D_EMIT(stream, moe_mxfp4_prefill_kernel, dim3(((long)m.N + 63) / 64, jobs),
-                        dim3(256), 0, (const uint8_t*)aq->data, (const float*)as->data,
-                        w[0]->data, s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                        (const int*)off->data, (uint16_t*)y->data, m);
-    return R4D_EMIT(stream, moe_mxfp4_fp8_kernel, dim3(((long)m.N + 15) / 16, jobs), dim3(32), 0,
-                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data, s[0]->data,
-                    w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,
-                    (uint16_t*)y->data, m);
+    if (pipe && jobs <= 65535) {
+        if (ag32_fast)
+            return R4D_EMIT(stream, (moe_mxfp4_prefill_kernel<true>),
+                            dim3(((long)m.N + 63) / 64, jobs), dim3(256), 0,
+                            (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+                            s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
+                            (const int*)off->data, (uint16_t*)y->data, m);
+        return R4D_EMIT(stream, (moe_mxfp4_prefill_kernel<false>),
+                        dim3(((long)m.N + 63) / 64, jobs), dim3(256), 0, (const uint8_t*)aq->data,
+                        (const float*)as->data, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                        (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+    }
+    const int fallback_jobs = (m.T + 15) / 16;
+    if (fallback_jobs > 65535) return RAD_E_SHAPE;
+    return R4D_EMIT(stream, moe_mxfp4_fp8_kernel, dim3(((long)m.N + 15) / 16, fallback_jobs),
+                    dim3(32), 0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
+                    (const int*)off->data, (uint16_t*)y->data, m);
 }
 }
 extern "C" int r4d_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return body(a, stream); }

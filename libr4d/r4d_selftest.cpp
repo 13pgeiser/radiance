@@ -22709,8 +22709,8 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
         dlclose(ref);
         return;
     }
-    static const int MN[6] = { 0, 1024, 4096, 512, 4096, 256 };
-    static const int MK[6] = { 0, 4096, 512, 4096, 256, 2048 };
+    static const int MN[7] = { 0, 1024, 4096, 512, 4096, 256, 2048 };
+    static const int MK[7] = { 0, 4096, 512, 4096, 256, 2048, 2048 };
     const int N[2] = { model_shape ? MN[model_shape] : 64,
                        model_shape ? MN[model_shape] : (parts == 2 ? 32 : 64) };
     const int K[2] = { custom_k ? custom_k : (model_shape ? MK[model_shape] : 128),
@@ -39482,13 +39482,19 @@ static void device_phase(const Plugin& pl) {
                         mx_experts_check(pl, m, parts, pooled, order);
         mx_experts_check(pl, 1, 1, false, "token", 0, true);
         mx_experts_check(pl, 257, 2, false, "token", 0, true, 3, 2, true);
-        /* ERNIE-5.5 per-32 MXFP8 activation scales (a_group=32): K=2048 expert kernel,
-         * T>=512 row-group kernel, K=256 staged kernel, and 512 experts / top-10. */
+        /* ERNIE-5.5 per-32 MXFP8 activation scales (a_group=32): K=2048 small/expert kernel,
+         * T>=512 prefill kernel, K=256 staged kernel, and 512 experts / top-10. */
         mx_experts_check(pl, 32, 1, false, "token", 5, false, 16, 4, true, 32);
         mx_experts_check(pl, 32, 1, true, "sorted", 5, false, 16, 4, true, 32);
         mx_experts_check(pl, 160, 1, false, "token", 5, false, 16, 4, true, 32);
         mx_experts_check(pl, 2, 1, false, "token", 0, false, 512, 10, false, 32, 256);
         mx_experts_check(pl, 20, 2, false, "sorted", 0, false, 16, 4, true, 32, 256);
+        /* ERNIE-5.5 EP=220 & EP=72 exact N=4096/2048, K=2048 at decode (M=1,8 -> small) and
+         * prefill (M=64 -> T=640 -> prefill). */
+        mx_experts_check(pl, 1, 1, false, "token", 2, false, 72, 10, false, 32, 2048);
+        mx_experts_check(pl, 8, 1, true, "sorted", 6, false, 220, 10, true, 32, 2048);
+        mx_experts_check(pl, 64, 1, false, "token", 2, false, 72, 10, false, 32, 2048);
+        mx_experts_check(pl, 64, 1, true, "sorted", 6, false, 220, 10, true, 32, 2048);
     }
     if (sel("mtp_enter")) {
         if (!g_case) std::printf("\nthe draft head's entry against its formula\n");

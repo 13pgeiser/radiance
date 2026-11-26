@@ -8453,3 +8453,28 @@ TEST(a_streamed_op_exists_only_for_a_capable_architecture_and_a_ring) {
     CHECK(!kvstream_op_gated(ctx, "kv_store"));
     CHECK(!kvstream_op_gated(ctx, "attn_paged"));
 }
+
+TEST(host_pool_split_distributes_by_overflow_and_skips_uniform_worlds) {
+    std::vector<int64_t> out;
+    /* Uniform overflow leaves the equal split alone. */
+    CHECK(!vram_budget_host_pool_split({ 30000, 30000 }, 60000, &out));
+    CHECK(!vram_budget_host_pool_split({ 0, 0, 0 }, 60000, &out));
+    CHECK(!vram_budget_host_pool_split({ 30000 }, 30000, &out));
+    /* Zero-overflow rank gets 0 MiB when total budget is tighter than sum of overflows. */
+    CHECK(vram_budget_host_pool_split({ 40300, 40300, 0 }, 76800, &out));
+    REQUIRE_EQ(out.size(), 3u);
+    CHECK_EQ(out[0], 38400ll);
+    CHECK_EQ(out[1], 38400ll);
+    CHECK_EQ(out[2], 0ll);
+    /* Excess total budget caps each rank at its actual overflow. */
+    CHECK(vram_budget_host_pool_split({ 20000, 20000, 0 }, 60000, &out));
+    REQUIRE_EQ(out.size(), 3u);
+    CHECK_EQ(out[0], 20000ll);
+    CHECK_EQ(out[1], 20000ll);
+    CHECK_EQ(out[2], 0ll);
+    /* Remainder distribution preserves exact total budget. */
+    CHECK(vram_budget_host_pool_split({ 100, 100, 1 }, 100, &out));
+    REQUIRE_EQ(out.size(), 3u);
+    CHECK_EQ(out[0] + out[1] + out[2], 100ll);
+    CHECK(out[0] >= 49 && out[1] >= 49);
+}

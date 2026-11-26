@@ -520,4 +520,43 @@ void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int
     *want = fixed + experts + std::max(kv_ceiling, kv_one) + 2 * kMiB;
 }
 
+bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,
+                                 std::vector<int64_t>* out_mib) {
+    if (!out_mib || overflow_mib.size() <= 1 || total_host_mib <= 0) return false;
+    const size_t n = overflow_mib.size();
+    std::vector<int64_t> over(n, 0);
+    int64_t sum = 0;
+    bool same = true;
+    for (size_t i = 0; i < n; ++i) {
+        over[i] = std::max<int64_t>(0, overflow_mib[i]);
+        sum += over[i];
+        if (over[i] != over[0]) same = false;
+    }
+    if (same || sum == 0) return false;
+    if (sum <= total_host_mib) {
+        *out_mib = std::move(over);
+        return true;
+    }
+    out_mib->assign(n, 0);
+    int64_t used = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t share = (int64_t)(((__int128)total_host_mib * over[i]) / sum);
+        (*out_mib)[i] = std::min(over[i], share);
+        used += (*out_mib)[i];
+    }
+    int64_t rem = total_host_mib - used;
+    while (rem > 0) {
+        bool progressed = false;
+        for (size_t i = 0; i < n && rem > 0; ++i) {
+            if ((*out_mib)[i] < over[i]) {
+                ++(*out_mib)[i];
+                --rem;
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+    return true;
+}
+
 }  /* namespace rad */

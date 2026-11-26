@@ -3627,6 +3627,19 @@ greedy tokens each, ~196 blocks a form), both are lossless and accept alike: 3.7
 step plain, 3.78 YaRN, plain ahead only at the two deepest positions (0.69 / 0.81 against 0.61 /
 0.52 on 52 and 36 blocks).
 
+**TP3 & heterogeneous PCIe EP (`--expert-split`):** `ernie55` accepts `--tp 3` (`172 + 170 + 170`
+even-pair default expert split, `67072`-row vocab shard) alongside TP1/2/4/8, and accepts
+`--expert-split` (`RadBuildCtx::expert_split`, comma-separated even counts summing to `512`) so
+slower-linked cards can hold their full expert slice statically in VRAM while
+`vram_budget_host_pool_split` redirects `--host-pool-mib` to the overflowing ranks (disabling
+per-rank disk tier staging when a rank has zero VRAM overflow). At `--tp 3`, attention runs on
+ranks 0 and 1 (`Geom::attn_world`, the largest world dividing the `8` `wo_a` output groups): they
+split the output path (`4` groups, `attn_output` columns, and the layer-0 dense FFN each) into one
+shared all-reduce per layer; rank 2 is attention-zero (no attention weights, zero KV groups, a
+`fill` into the reduce, spending its card on experts). `vha_postmix` stages `u`/`v` in LDS and gives
+decode/verify rows (`M <= 16`) their own blocks (`69.5` -> `18.9 us` a call at one row,
+bit-identical), and the MXFP4 MoE prefill/small kernels read per-32 activation scales (`ag32`).
+
 Traps:
 
 1. **mHC & `hc_head` use `eps` OUTSIDE sqrt:** `1 / (sqrt(mean(x^2)) + 1e-6)`, NOT `rsqrt(mean(x^2) + eps)`.

@@ -81,6 +81,11 @@ struct ErnieHca {
     int     layer = 0;
     int64_t max_work = 0;
     int64_t ring_cap = 0;
+    bool    attn_zero = false;
+    int     og_base = 0;
+    int     og_count = (int)kOGroups;
+    int64_t local_qdim = kQDim;
+    int64_t local_odim = kODim;
 
     LinearQ    q_down{}, q_up{}, kv_proj{}, comp_proj{}, gate_proj{}, o_proj{};
     LinearQ    wo_a[kOGroups]{};
@@ -151,16 +156,22 @@ struct ErnieHca {
             if (!w->comp_kg || !w->stage || !w->page || !w->bpos || !w->nc) return RAD_E_INVAL;
         }
 
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        const bool out_sharded = !g.attn_zero && aw > 1 && aw < g.world;
+        const int64_t w_qdim = out_sharded ? kQDim / aw : kQDim;
+        const int64_t w_odim = out_sharded ? kODim / aw : kODim;
+
         w->attn_out = decl_b(b, nm.f("hca.attn_out"), RAD_BF16, { T, kQDim });
         w->o_mix = decl_b(b, nm.f("hca.o_mix"), RAD_BF16, { T, kQDim });
-        w->gate = decl_b(b, nm.f("hca.gate"), RAD_BF16, { T, kODim });
+        w->gate = decl_b(b, nm.f("hca.gate"), RAD_BF16, { T, w_odim });
         /* Each wo_a group's rotated int8 codes live in their own rows (a GEMM reads whole rows of
          * its input), group i at row i * (the step's rows). */
         w->o_mix_act.x = w->o_mix;
-        RAD_ARCH_TRY(w->o_mix_act.declare_trunk(b, nm, g, "hca.o_mix", kOGroupIn, T * kOGroups));
+        RAD_ARCH_TRY(w->o_mix_act.declare_trunk(b, nm, g, "hca.o_mix", kOGroupIn,
+                                                T * (w_qdim / kOGroupIn)));
         w->wo_tmp = decl_b(b, nm.f("hca.wo_tmp"), RAD_BF16, { T, kOGroupOut });
-        w->gated.x = decl_b(b, nm.f("hca.gated"), RAD_BF16, { T, kODim });
-        RAD_ARCH_TRY(w->gated.declare_trunk(b, nm, g, "hca.gated", kODim));
+        w->gated.x = decl_b(b, nm.f("hca.gated"), RAD_BF16, { T, w_odim });
+        RAD_ARCH_TRY(w->gated.declare_trunk(b, nm, g, "hca.gated", w_odim));
 
         if (!w->q_a_raw || !w->c_q.x || !w->q_raw || !w->q || !w->kv_tmp || !w->k_raw ||
             !w->attn_out || !w->o_mix || !w->gate || !w->o_mix_act.x || !w->wo_tmp || !w->gated.x)
@@ -174,11 +185,8 @@ struct ErnieHca {
         c = cfg;
         w = wire;
         layer = l;
-        if (!b || !ckpt_attn || !out_caches || !w.in.x || !w.out || !w.q_a_raw || !w.c_q.x ||
-            !w.q_raw || !w.q || !w.kv_tmp || !w.k_raw || !w.attn_out || !w.o_mix || !w.gate ||
-            !w.o_mix_act.x || !w.o_mix_act.q8_fed || !w.wo_tmp || !w.gated.x ||
-            w.attn_out == w.o_mix || g.n_embd != kEmbd || g.n_head != kHeads || g.max_tok < 1 ||
-            g.max_seqs < 1 || c.window < 1 || c.theta <= 0.0)
+        if (!b || !ckpt_attn || !out_caches || g.n_embd != kEmbd || g.n_head != kHeads ||
+            g.max_tok < 1 || g.max_seqs < 1 || c.window < 1 || c.theta <= 0.0)
             return RAD_E_INVAL;
         if (c.ratio != 128 && c.ratio != 0) return RAD_E_UNSUPPORTED;
         if (c.block && c.ratio != 0) {
@@ -186,11 +194,73 @@ struct ErnieHca {
                             "compressor (ratio 0); asked for ratio %lld\n", l, (long long)c.ratio);
             return RAD_E_INVAL;
         }
-        if (c.ratio > 0 && (!w.comp_kg || !w.stage || !w.page || !w.bpos || !w.nc))
-            return RAD_E_INVAL;
 
         const auto wg = grp_layer(l);
         const int64_t T = g.max_tok;
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        const bool rep_kv = aw == g.world;
+        attn_zero = g.attn_zero;
+        if (attn_zero) {
+            ring_cap = c.ratio > 0 ? (c.ratio + g.max_spec) : 0;
+            auto decl_bs = [&](int64_t bs, int64_t hd) {
+                return rw(b, RAD_OP(b, "kv_store",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
+                                               RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                                               RAD_STR("kv_dtype", "bf16")),
+                                    RAD_NOWEIGHTS),
+                          {}, {});
+            };
+            if (!out_caches->raw) {
+                RadKVGroupDecl d{};
+                d.kind = RAD_KV_WINDOW;
+                d.dtype = RAD_BF16;
+                d.n_head_kv = 1;
+                d.head_dim = kHeadDim / 2;
+                d.window = c.window;
+                out_caches->raw = rad_decl_kv_group(b, nm.f("kv_hca_raw"), &d);
+                if (!out_caches->raw) return RAD_E_INVAL;
+                if (!decl_bs(kRawBlock, kHeadDim / 2)) return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->raw));
+            if (c.ratio > 0) {
+                if (!out_caches->state) {
+                    RadKVGroupDecl d{};
+                    d.kind = RAD_KV_LINEAR;
+                    d.dtype = RAD_BF16;
+                    d.n_head_kv = 1;
+                    d.state_dim[0] = ring_cap;
+                    d.state_dim[1] = 2 * kHeadDim;
+                    out_caches->state = rad_decl_kv_group(b, nm.f("kv_hca_state"), &d);
+                    if (!out_caches->state) return RAD_E_INVAL;
+                }
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->state));
+                if (!out_caches->comp) {
+                    RadKVGroupDecl d{};
+                    d.kind = RAD_KV_FULL;
+                    d.dtype = RAD_BF16;
+                    d.n_head_kv = 1;
+                    d.head_dim = 2;
+                    out_caches->comp = rad_decl_kv_group(b, nm.f("kv_hca_comp"), &d);
+                    if (!out_caches->comp) return RAD_E_INVAL;
+                    RAD_ARCH_TRY(rad_kv_group_dense_read(b, out_caches->comp));
+                    if (!decl_bs(c.ratio, 2)) return RAD_E_INVAL;
+                }
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->comp));
+            }
+            caches = *out_caches;
+            return RAD_OK;
+        }
+        if (!w.in.x || !w.out || !w.q_a_raw || !w.c_q.x || !w.q_raw || !w.q || !w.kv_tmp ||
+            !w.k_raw || !w.attn_out || !w.o_mix || !w.gate || !w.o_mix_act.x ||
+            !w.o_mix_act.q8_fed || !w.wo_tmp || !w.gated.x || w.attn_out == w.o_mix ||
+            (c.ratio > 0 && (!w.comp_kg || !w.stage || !w.page || !w.bpos || !w.nc)))
+            return RAD_E_INVAL;
+        const bool out_sharded = aw > 1 && aw < g.world;
+        if (out_sharded && (kOGroups % aw != 0)) return RAD_E_UNSUPPORTED;
+        og_count = out_sharded ? (int)(kOGroups / aw) : (int)kOGroups;
+        og_base = out_sharded ? g.attn_rank * og_count : 0;
+        local_qdim = (int64_t)og_count * kOGroupIn;
+        local_odim = (int64_t)og_count * kOGroupOut;
         max_work = c.ratio > 0 ? (T / c.ratio + g.max_seqs) : 0;
         ring_cap = c.ratio > 0 ? (c.ratio + g.max_spec) : 0;
 
@@ -252,7 +322,7 @@ struct ErnieHca {
             d.window = c.window;
             out_caches->raw = rad_decl_kv_group(b, nm.f("kv_hca_raw"), &d);
             if (!out_caches->raw) return RAD_E_INVAL;
-            RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->raw));
+            if (rep_kv) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->raw));
         }
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->raw));
         op_kv_store = rw(b,
@@ -325,7 +395,7 @@ struct ErnieHca {
                 out_caches->comp = rad_decl_kv_group(b, nm.f("kv_hca_comp"), &d);
                 if (!out_caches->comp) return RAD_E_INVAL;
                 RAD_ARCH_TRY(rad_kv_group_dense_read(b, out_caches->comp));
-                RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->comp));
+                if (rep_kv) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->comp));
             }
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->comp));
 
@@ -419,14 +489,19 @@ struct ErnieHca {
                     { w.attn_out }, { w.o_mix });
         if (!op_attn || !op_o_rope || !op_vha) return RAD_E_INVAL;
 
-        /* 5. Output gate + 8-group wo_a (IQ8R) * sigmoid + o_proj. */
-        RAD_ARCH_TRY(gate_proj.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), kODim, kQLora,
-                                       RAD_SHARD_NONE, wg,
+        /* 5. Output gate + 8-group wo_a (IQ8R, or 4-group per rank when attn_world < world) * sigmoid + o_proj. */
+        const int out_shard_row = out_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        const int out_shard_col = out_sharded ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        const int64_t odim_lo = out_sharded ? (int64_t)g.attn_rank * local_odim : 0;
+        const int64_t odim_hi = out_sharded ? odim_lo + local_odim : 0;
+        RAD_ARCH_TRY(gate_proj.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), local_odim, kQLora,
+                                       out_shard_row, wg,
                                        { nm.ckpt("%s.gate_proj.weight", ckpt_attn) },
-                                       w.c_q, w.gate));
+                                       w.c_q, w.gate, 0, {}, odim_lo, odim_hi));
 
         const char* wo_src = nm.ckpt("%s.linear_o_group_proj", ckpt_attn); /* no .weight */
-        for (int i = 0; i < (int)kOGroups; ++i) {
+        for (int i = 0; i < og_count; ++i) {
+            const int gi = og_base + i;
             op_wo_q[i] = rw(b,
                             RAD_OP(b, "had_quant_act_i8g",
                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
@@ -434,10 +509,10 @@ struct ErnieHca {
                                               RAD_STR("dtype", "bf16")),
                                    RAD_NOWEIGHTS),
                             { w.o_mix }, { w.o_mix_act.q8, w.o_mix_act.s8 });
-            const char* wnm = nm.f("blk.%d.attn_wo_a.%d.weight", l, i);
-            RAD_ARCH_TRY(map_rows(b, wnm, { { wo_src, (int)(i * kOGroupOut), (int)kOGroupOut } }));
+            const char* wnm = nm.f("blk.%d.attn_wo_a.%d.weight", l, gi);
+            RAD_ARCH_TRY(map_rows(b, wnm, { { wo_src, (int)(gi * kOGroupOut), (int)kOGroupOut } }));
             wo_a[i].mapped = true;
-            RAD_ARCH_TRY(wo_a[i].declare(b, nm, g, nm.f("blk.%d.attn_wo_a.%d", l, i),
+            RAD_ARCH_TRY(wo_a[i].declare(b, nm, g, nm.f("blk.%d.attn_wo_a.%d", l, gi),
                                          kOGroupOut, kOGroupIn, RAD_SHARD_NONE, wg, { wo_src },
                                          w.o_mix_act, w.wo_tmp));
             /* A bf16 wo_a is declared (rad-convert plans a conversion from bf16 weights through
@@ -454,11 +529,11 @@ struct ErnieHca {
                                { w.gate, w.wo_tmp }, { w.gated.x });
             if (!op_wo_q[i] || !op_act_mul[i]) return RAD_E_INVAL;
         }
-        RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, kODim));
-        RAD_ARCH_TRY(o_proj.declare(b, nm, g, nm.f("blk.%d.attn_output", l), kEmbd, kODim,
-                                    RAD_SHARD_NONE, wg,
+        RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, local_odim));
+        RAD_ARCH_TRY(o_proj.declare(b, nm, g, nm.f("blk.%d.attn_output", l), kEmbd, local_odim,
+                                    out_shard_col, wg,
                                     { nm.ckpt("%s.o_proj.weight", ckpt_attn) },
-                                    w.gated, w.out));
+                                    w.gated, w.out, 0, {}, odim_lo, odim_hi));
 
         caches = *out_caches;
         return RAD_OK;
@@ -469,7 +544,7 @@ struct ErnieHca {
      * attention; a block drafter's context pass runs it over the features it projected into
      * Wire::in. */
     void store_kv(RadCtx* ctx, const RadBatch* batch) const {
-        if (!ctx || !batch || batch->n_tok < 1) return;
+        if (attn_zero || !ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
         const auto* rawb = kv_batch(batch, caches.raw);
         if (!rawb || !rawb->slot_mapping || !batch->positions) {
@@ -487,7 +562,7 @@ struct ErnieHca {
     }
 
     void step(RadCtx* ctx, const RadBatch* batch) const {
-        if (!ctx || !batch || batch->n_tok < 1) return;
+        if (attn_zero || !ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
         const int64_t S = batch->n_seq;
         const auto* rawb = kv_batch(batch, caches.raw);
@@ -622,9 +697,9 @@ struct ErnieHca {
         /* Group i's rows start at i * T: the buffer holds groups * (the arena level's max_tok)
          * rows, so the offset follows this step's rows, never the declared max_tok. */
         const int64_t T0 = T;
-        for (int i = 0; i < (int)kOGroups; ++i) {
+        for (int i = 0; i < og_count; ++i) {
             RAD_ISSUE_N(ctx, op_wo_q[i], T,
-                        bcol(w.o_mix, (int64_t)i * kOGroupIn, kOGroupIn, T),
+                        bcol(w.o_mix, (int64_t)(og_base + i) * kOGroupIn, kOGroupIn, T),
                         brow_slice(w.o_mix_act.q8, i * T0, T, kOGroupIn),
                         brow_slice(w.o_mix_act.s8, i * T0, T, kOGroupIn / wg));
             RAD_ISSUE_N(ctx, wo_a[i].op, T,

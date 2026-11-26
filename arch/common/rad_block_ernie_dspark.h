@@ -127,7 +127,7 @@ struct ErnieDspark {
     rad_buf    dh = 0, hs = 0, dlog = 0;
     rad_weight w_hc_fn = 0, w_hc_scale = 0, w_hc_base = 0, w_norm = 0;
     rad_op     op_embed = 0, op_embed_ar = 0, op_expand = 0, op_contract = 0, op_norm = 0;
-    rad_op     op_gather = 0, op_logits = 0;
+    rad_op     op_gather = 0, op_logits = 0, op_attn_ar = 0, op_zero_y = 0;
 
     /* ---- the walk */
     rad_buf    memb = 0, e = 0, bias = 0, lg = 0, lgb = 0, tidx = 0, tval = 0, pairs = 0,
@@ -214,9 +214,10 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
     const char* pre = nm.ckpt("model.mtp.%d", i);
     RAD_ARCH_TRY(connection(b, nm, s.attn_hc, pre, "self_attention", l,
                             { t.h0, t.x, t.y, t.h1, t.post, t.comb }));
-    RAD_ARCH_TRY(norm_quant(b, nm, nm.f("blk.%d.attn_norm.weight", l),
-                            nm.ckpt("%s.input_layernorm.weight", pre), l, &s.attn_gain,
-                            &s.attn_norm, &s.attn_quant));
+    if (!g.attn_zero)
+        RAD_ARCH_TRY(norm_quant(b, nm, nm.f("blk.%d.attn_norm.weight", l),
+                                nm.ckpt("%s.input_layernorm.weight", pre), l, &s.attn_gain,
+                                &s.attn_norm, &s.attn_quant));
     ErnieHca::Config hc{};
     hc.ratio = 0;
     hc.window = kWindow;
@@ -248,7 +249,8 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                                 const Trunk& trunk) {
     g = geom; cfg = c; t = trunk;
     if (!b || !t.h0 || !t.h1 || !t.x || !t.y || !t.post || !t.comb || !t.act.x || !t.act.cq() ||
-        !t.act.cs() || !t.token || !t.head || !t.mm_r || !t.mm_t || !t.taps || g.n_embd != kEmbd)
+        !t.act.cs() || !t.token || !t.head || !t.mm_r || !t.mm_t ||
+        (!g.attn_zero && !t.taps) || g.n_embd != kEmbd)
         return RAD_E_INVAL;
     /* A step carries at most max_tok rows, so at most max_tok / 7 sequences draft at once (the
      * scheduler's block_begin caps them the same way). */
@@ -263,10 +265,11 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     walk_r = g.world > 1 ? 2 : 1;   /* a gathered pair row is whole 16-byte words (OPS.md) */
     const int64_t T = g.max_tok, Vs = g.n_vocab, S = smax;
     const auto mg = grp_model();
+    const bool rep_kv = !(g.attn_world > 0 && g.attn_world < g.world);
 
     /* ---------------------------------------------------------------- the drafter's window
      * One RAD_KV_WINDOW group for the three stages, the trunk HCA window's layout (a 512-wide
-     * latent as K | V halves of 256, block 16), replicated like every trunk cache. */
+     * latent as K | V halves of 256, block 16). */
     {
         RadKVGroupDecl d{};
         d.kind = RAD_KV_WINDOW;
@@ -276,13 +279,28 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         d.window = kWindow;
         kv.raw = rad_decl_kv_group(b, nm.f("kv_dspark"), &d);
         if (!kv.raw) return RAD_E_INVAL;
-        RAD_ARCH_TRY(rad_kv_group_replicated(b, kv.raw));
+        if (rep_kv) RAD_ARCH_TRY(rad_kv_group_replicated(b, kv.raw));
+        if (g.attn_zero) {
+            RAD_ARCH_TRY(rad_kv_group_zero(b, kv.raw));
+            if (!rw(b, RAD_OP(b, "kv_store",
+                              RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                         RAD_INT("head_dim", ErnieHca::kHeadDim / 2),
+                                         RAD_INT("n_head_kv", 1),
+                                         RAD_INT("block_size", ErnieHca::kRawBlock),
+                                         RAD_STR("kv_dtype", "bf16")),
+                              RAD_NOWEIGHTS),
+                    {}, {}))
+                return RAD_E_INVAL;
+        }
     }
 
     /* ---------------------------------------------------------------- model-scope weights */
-    const char* fn_nm = nm.f("dspark.feature_norm.weight");
-    RAD_ARCH_TRY(map_copy(b, fn_nm, nm.ckpt("model.mtp.feature_norm.weight")));
-    w_fnorm = decl_w(b, fn_nm, RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, mg);
+    if (!g.attn_zero) {
+        const char* fn_nm = nm.f("dspark.feature_norm.weight");
+        RAD_ARCH_TRY(map_copy(b, fn_nm, nm.ckpt("model.mtp.feature_norm.weight")));
+        w_fnorm = decl_w(b, fn_nm, RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, mg);
+        if (!w_fnorm) return RAD_E_INVAL;
+    }
     RAD_ARCH_TRY(map_transpose(b, nm.f("dspark.output_hc.fn"),
                                nm.ckpt("model.mtp.mhc_contract.hc_head_fn")));
     const char* hc_sc = nm.ckpt("model.mtp.mhc_contract.hc_head_scale");
@@ -308,12 +326,15 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                    RAD_ACCESS_VOCAB, RAD_SHARD_NONE, mg);
     w_mk2 = decl_w(b, nm.f("dspark.markov_w2"), RAD_BF16, { Vs, kRank }, RAD_ACCESS_VOCAB,
                    RAD_SHARD_ROW, mg);
-    if (!w_fnorm || !w_hc_fn || !w_hc_scale || !w_hc_base || !w_norm || !w_mk1 || !w_mk2)
+    if (!w_hc_fn || !w_hc_scale || !w_hc_base || !w_norm || !w_mk1 || !w_mk2)
         return RAD_E_INVAL;
 
     /* ---------------------------------------------------------------- buffers */
-    feat.x = t.taps;
-    RAD_ARCH_TRY(feat.declare_trunk(b, nm, g, "dspark.feat", kTaps * kEmbd));
+    if (!g.attn_zero) {
+        feat.x = t.taps;
+        RAD_ARCH_TRY(feat.declare_trunk(b, nm, g, "dspark.feat", kTaps * kEmbd));
+        if (!feat.cq() || !feat.cs()) return RAD_E_INVAL;
+    }
     dh     = decl_b(b, nm.f("dspark.hidden"), RAD_BF16, { qrows, kEmbd });
     hs     = decl_b(b, nm.f("dspark.head_in"), RAD_BF16, { qrows, kEmbd });
     /* The block's logits, a sequence's seven rows side by side: the head writes them as
@@ -336,21 +357,23 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     }
     /* The proposal the engine reads (RadDrafterDecl::proposal), one row a sequence. */
     tokens = decl_b(b, nm.f("dspark.tokens"), RAD_I32, { S, kBlock });
-    if (!feat.cq() || !feat.cs() || !dh || !hs || !dlog || !memb || !e || !bias || !lg || !lgb ||
+    if (!dh || !hs || !dlog || !memb || !e || !bias || !lg || !lgb ||
         !tidx || !tval || !pairs || !tokens)
         return RAD_E_INVAL;
 
     /* ---------------------------------------------------------------- the context pass
      * taps -> IQ8R rotated int8 codes -> feature_projection -> feature_norm -> the layer input's
      * codes; each stage's raw KV path then reads them (ErnieHca::store_kv). */
-    RAD_ARCH_TRY(feat_q.declare(b, g, feat, kTaps * kEmbd));
-    RAD_ARCH_TRY(feat_proj.declare(b, nm, g, nm.f("dspark.feature_proj"), kEmbd, kTaps * kEmbd,
-                                   RAD_SHARD_NONE, mg,
-                                   { nm.ckpt("model.mtp.feature_projection.weight") }, feat,
-                                   t.x));
-    op_fnorm = rmsnorm(b, T, w_fnorm, t.x, t.act.x);
-    RAD_ARCH_TRY(act_q.declare(b, g, t.act, kEmbd));
-    if (!op_fnorm || !feat_q.op || !act_q.op) return RAD_E_INVAL;
+    if (!g.attn_zero) {
+        RAD_ARCH_TRY(feat_q.declare(b, g, feat, kTaps * kEmbd));
+        RAD_ARCH_TRY(feat_proj.declare(b, nm, g, nm.f("dspark.feature_proj"), kEmbd, kTaps * kEmbd,
+                                       RAD_SHARD_NONE, mg,
+                                       { nm.ckpt("model.mtp.feature_projection.weight") }, feat,
+                                       t.x));
+        op_fnorm = rmsnorm(b, T, w_fnorm, t.x, t.act.x);
+        RAD_ARCH_TRY(act_q.declare(b, g, t.act, kEmbd));
+        if (!op_fnorm || !feat_q.op || !act_q.op) return RAD_E_INVAL;
+    }
 
     /* ---------------------------------------------------------------- the query pass */
     op_embed = rw(b,
@@ -368,9 +391,21 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                           RAD_NOWEIGHTS),
                    { t.x }, { t.h0 });
     if (!op_embed || (g.world > 1 && !op_embed_ar) || !op_expand) return RAD_E_INVAL;
+    if (g.attn_world > 0 && g.attn_world < g.world) {
+        op_attn_ar = GlmTp::reduce(b, g, t.y, true);
+        if (!op_attn_ar) return RAD_E_INVAL;
+        if (g.attn_zero) {
+            op_zero_y = rw(b, RAD_OP(b, "fill",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kEmbd),
+                                                RAD_STR("dtype", "bf16")),
+                                     RAD_NOWEIGHTS),
+                           {}, { t.y });
+            if (!op_zero_y) return RAD_E_INVAL;
+        }
+    }
     for (int i = 0; i < kStages; ++i) RAD_ARCH_TRY(declare_stage(b, nm, i));
     /* The kv_stores read the window group's block size back once its first op resolved it. */
-    if (rad_kv_block_size(b, kv.raw) != ErnieHca::kRawBlock) return RAD_E_INVAL;
+    if (!g.attn_zero && rad_kv_block_size(b, kv.raw) != ErnieHca::kRawBlock) return RAD_E_INVAL;
 
     /* ---------------------------------------------------------------- the head */
     op_contract = rw(b,
@@ -494,6 +529,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
 /* ------------------------------------------------------------------------------ the context pass */
 
 inline void ErnieDspark::context(RadCtx* c, const RadBatch* batch) const {
+    if (g.attn_zero) return;
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
     feat_q.step(c, T);
@@ -521,10 +557,15 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
     for (int i = 0; i < kStages; ++i) {
         const Stage& s = st[i];
         s.attn_hc.read(c, T);
-        RAD_ISSUE_N(c, s.attn_norm, T, brows(t.x, T), RAD_W(s.attn_gain), brows(t.act.x, T));
-        RAD_ISSUE_N(c, s.attn_quant, T, brows(t.act.x, T), brows(t.act.cq(), T),
-                    brows(t.act.cs(), T));
-        s.hca.step(c, batch);
+        if (op_zero_y) {
+            RAD_ISSUE_N(c, op_zero_y, T, brows(t.y, T));
+        } else {
+            RAD_ISSUE_N(c, s.attn_norm, T, brows(t.x, T), RAD_W(s.attn_gain), brows(t.act.x, T));
+            RAD_ISSUE_N(c, s.attn_quant, T, brows(t.act.x, T), brows(t.act.cq(), T),
+                        brows(t.act.cs(), T));
+            s.hca.step(c, batch);
+        }
+        if (op_attn_ar) RAD_ISSUE_N(c, op_attn_ar, T * kEmbd, brows(t.y, T), RAD_NONE);
         s.attn_hc.write(c, T);
         s.ffn_hc.read(c, T);
         RAD_ISSUE_N(c, s.ffn_norm, T, brows(t.x, T), RAD_W(s.ffn_gain), brows(t.act.x, T));

@@ -69,6 +69,9 @@ struct ErnieDsa {
     int     layer = 0;
     int64_t score_cols = 0;
     int64_t score_rows = 0;
+    bool    attn_zero = false;
+    int64_t v_dim = kHeads * kVHead;
+    int64_t v_off = 0;
 
     LinearQ    q_a{}, q_b{}, kv_a_lat{}, kv_a_rope{}, idx_wq_b{}, idx_wk{}, gate_proj{}, o_proj{};
     QuantAct   q_quant{}, gated_quant{};
@@ -138,12 +141,16 @@ struct ErnieDsa {
         w->slots = decl_b(b, nm.f("dsa.slots"), RAD_I32, { T, kMaxSel });
         w->length = decl_b(b, nm.f("dsa.length"), RAD_I32, { T });
 
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        const bool out_sharded = !g.attn_zero && aw > 1 && aw < g.world;
+        const int64_t w_vdim = out_sharded ? (kHeads * kVHead) / aw : (kHeads * kVHead);
+
         w->lat_out = decl_b(b, nm.f("dsa.lat_out"), RAD_BF16, { T, kHeads * kLatent });
         w->v_out = decl_b(b, nm.f("dsa.v_out"), RAD_BF16, { T, kHeads * kVHead });
         w->o_mix = decl_b(b, nm.f("dsa.o_mix"), RAD_BF16, { T, kHeads * kVHead });
-        w->gate = decl_b(b, nm.f("dsa.gate"), RAD_BF16, { T, kHeads * kVHead });
-        w->gated.x = decl_b(b, nm.f("dsa.gated"), RAD_BF16, { T, kHeads * kVHead });
-        RAD_ARCH_TRY(w->gated.declare_trunk(b, nm, g, "dsa.gated", kHeads * kVHead));
+        w->gate = decl_b(b, nm.f("dsa.gate"), RAD_BF16, { T, w_vdim });
+        w->gated.x = decl_b(b, nm.f("dsa.gated"), RAD_BF16, { T, w_vdim });
+        RAD_ARCH_TRY(w->gated.declare_trunk(b, nm, g, "dsa.gated", w_vdim));
 
         if (!w->q_a_raw || !w->c_q.x || !w->q_b || !w->q_nope || !w->q_pe || !w->q_abs ||
             !w->kv_lat_raw || !w->kv_lat || !w->kv_rope || !w->kv_mqa ||
@@ -160,18 +167,65 @@ struct ErnieDsa {
         g = geom;
         w = wire;
         layer = l;
-        if (!b || !ckpt_attn || !out_caches || !w.in.x || !w.out || !w.q_a_raw || !w.c_q.x ||
-            !w.q_b || !w.q_nope || !w.q_pe || !w.q_abs || !w.kv_lat_raw || !w.kv_lat ||
-            !w.kv_rope || !w.kv_mqa || !w.idx_q_raw || !w.idx_q_flat || !w.idx_qq || !w.idx_qs ||
-            !w.idx_k_raw || !w.idx_k || !w.idx_kq || !w.idx_ks || !w.idx_gate || !w.scores ||
-            !w.slots || !w.length || !w.lat_out || !w.v_out || !w.o_mix || !w.gate || !w.gated.x ||
-            w.v_out == w.o_mix || g.n_embd != kEmbd || g.n_head != kHeads || g.max_tok < 1 ||
-            g.max_ctx < 1 || g.max_seqs < 1)
+        if (!b || !ckpt_attn || !out_caches || g.n_embd != kEmbd || g.n_head != kHeads ||
+            g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1)
             return RAD_E_INVAL;
 
         score_bounds(g, &score_cols, &score_rows);
         const auto wg = grp_layer(l);
         const int64_t T = g.max_tok;
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        const bool rep_kv = aw == g.world;
+        attn_zero = g.attn_zero;
+        if (attn_zero) {
+            if (!out_caches->latent) {
+                RadKVGroupDecl d{};
+                d.kind = RAD_KV_FULL;
+                d.dtype = RAD_BF16;
+                d.n_head_kv = 1;
+                d.head_dim = (kLatent + kRope) / 2;
+                out_caches->latent = rad_decl_kv_group(b, nm.f("kv_dsa_latent"), &d);
+                if (!out_caches->latent) return RAD_E_INVAL;
+                if (!rw(b, RAD_OP(b, "kv_store",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                             RAD_INT("head_dim", (kLatent + kRope) / 2),
+                                             RAD_INT("n_head_kv", 1), RAD_INT("block_size", kKvBlock),
+                                             RAD_STR("kv_dtype", "bf16")),
+                                  RAD_NOWEIGHTS),
+                        {}, {}))
+                    return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->latent));
+            if (!out_caches->index) {
+                RadKVGroupDecl d{};
+                d.kind = RAD_KV_FULL;
+                d.dtype = RAD_U8;
+                d.n_head_kv = 1;
+                d.head_dim = kIdxBytes / 2;
+                out_caches->index = rad_decl_kv_group(b, nm.f("kv_dsa_index"), &d);
+                if (!out_caches->index) return RAD_E_INVAL;
+                RAD_ARCH_TRY(rad_kv_group_dense_read(b, out_caches->index));
+                if (!rw(b, RAD_OP(b, "dsa_index_store",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kIdxDim),
+                                             RAD_INT("block_size", kKvBlock)),
+                                  RAD_NOWEIGHTS),
+                        {}, {}))
+                    return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->index));
+            caches = *out_caches;
+            return RAD_OK;
+        }
+        if (!w.in.x || !w.out || !w.q_a_raw || !w.c_q.x || !w.q_b || !w.q_nope || !w.q_pe ||
+            !w.q_abs || !w.kv_lat_raw || !w.kv_lat || !w.kv_rope || !w.kv_mqa || !w.idx_q_raw ||
+            !w.idx_q_flat || !w.idx_qq || !w.idx_qs || !w.idx_k_raw || !w.idx_k || !w.idx_kq ||
+            !w.idx_ks || !w.idx_gate || !w.scores || !w.slots || !w.length || !w.lat_out ||
+            !w.v_out || !w.o_mix || !w.gate || !w.gated.x || w.v_out == w.o_mix)
+            return RAD_E_INVAL;
+        const bool out_sharded = aw > 1 && aw < g.world;
+        if (out_sharded && ((kHeads * kVHead) % aw != 0)) return RAD_E_UNSUPPORTED;
+        v_dim = out_sharded ? (kHeads * kVHead) / aw : (kHeads * kVHead);
+        v_off = out_sharded ? (int64_t)g.attn_rank * v_dim : 0;
 
         /* 1. Query path: q_a -> q_a_layernorm -> quant -> q_b -> GPT-J plain RoPE [192,256). */
         RAD_ARCH_TRY(q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), kQLora, kEmbd,
@@ -258,7 +312,7 @@ struct ErnieDsa {
             d.head_dim = (kLatent + kRope) / 2; /* row 576 = 2 * 288 */
             out_caches->latent = rad_decl_kv_group(b, nm.f("kv_dsa_latent"), &d);
             if (!out_caches->latent) return RAD_E_INVAL;
-            RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->latent));
+            if (rep_kv) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->latent));
         }
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->latent));
         op_kv_store = rw(b,
@@ -327,7 +381,7 @@ struct ErnieDsa {
             out_caches->index = rad_decl_kv_group(b, nm.f("kv_dsa_index"), &d);
             if (!out_caches->index) return RAD_E_INVAL;
             RAD_ARCH_TRY(rad_kv_group_dense_read(b, out_caches->index));
-            RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->index));
+            if (rep_kv) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->index));
         }
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->index));
         op_idx_store = rw(b,
@@ -426,21 +480,25 @@ struct ErnieDsa {
                            RAD_WEIGHTS(w_u, w_v)),
                     { w.v_out }, { w.o_mix });
 
-        /* 5. Output gate + act_mul sigmoid + had_quant_act_i8g + o_proj. */
-        RAD_ARCH_TRY(gate_proj.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), kHeads * kVHead,
-                                       kQLora, RAD_SHARD_NONE, wg,
+        /* 5. Output gate + act_mul sigmoid + had_quant_act_i8g + o_proj (half heads/rank when attn_world < world). */
+        const int out_shard_row = out_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        const int out_shard_col = out_sharded ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        const int64_t v_hi = out_sharded ? v_off + v_dim : 0;
+        RAD_ARCH_TRY(gate_proj.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), v_dim,
+                                       kQLora, out_shard_row, wg,
                                        { nm.ckpt("%s.gate_proj.weight", ckpt_attn) },
-                                       w.c_q, w.gate));
+                                       w.c_q, w.gate, 0, {}, v_off, v_hi));
         op_act_mul = rw(b,
                         RAD_OP(b, "act_mul",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kHeads * kVHead),
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", v_dim),
                                           RAD_STR("act", "sigmoid"), RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
                         { w.gate, w.o_mix }, { w.gated.x });
-        RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, kHeads * kVHead));
+        RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, v_dim));
         RAD_ARCH_TRY(o_proj.declare(b, nm, g, nm.f("blk.%d.attn_output", l), kEmbd,
-                                    kHeads * kVHead, RAD_SHARD_NONE, wg,
-                                    { nm.ckpt("%s.o_proj.weight", ckpt_attn) }, w.gated, w.out));
+                                    v_dim, out_shard_col, wg,
+                                    { nm.ckpt("%s.o_proj.weight", ckpt_attn) }, w.gated, w.out,
+                                    0, {}, v_off, v_hi));
         if (!op_absorb || !op_attn || !op_expand || !op_vha || !op_act_mul) return RAD_E_INVAL;
 
         caches = *out_caches;
@@ -448,7 +506,7 @@ struct ErnieDsa {
     }
 
     void step(RadCtx* ctx, const RadBatch* batch) const {
-        if (!ctx || !batch || batch->n_tok < 1) return;
+        if (attn_zero || !ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
         const int64_t S = batch->n_seq;
         const auto* lb = kv_batch(batch, caches.latent);
@@ -562,7 +620,8 @@ struct ErnieDsa {
         RAD_ISSUE_N(ctx, op_expand, T, brows(w.lat_out, T), RAD_W(w_kv_b), brows(w.v_out, T));
         RAD_ISSUE_N(ctx, op_vha, T, brows(w.v_out, T), RAD_W(w_u), RAD_W(w_v), brows(w.o_mix, T));
         gate_proj.step(ctx, w.c_q, w.gate, T);
-        RAD_ISSUE_N(ctx, op_act_mul, T, brows(w.gate, T), brows(w.o_mix, T), brows(w.gated.x, T));
+        RAD_ISSUE_N(ctx, op_act_mul, T, brows(w.gate, T),
+                    bcol(w.o_mix, v_off, v_dim, T), brows(w.gated.x, T));
         gated_quant.step(ctx, T);
         o_proj.step(ctx, w.gated, w.out, T);
     }

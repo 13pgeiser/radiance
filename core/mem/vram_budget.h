@@ -169,4 +169,12 @@ struct RankSplit {
 RankSplit vram_budget_rank_split(int64_t common_weights_mib, int64_t common_kv_mib,
                                  int64_t need_kv_mib, int64_t weights_cap_bytes);
 
+/* Split the model's total pinned host pool across ranks in proportion to each rank's VRAM weight
+ * overflow (`overflow_mib`). Returns false (leaving `out_mib` untouched) when ranks have equal
+ * overflow, total overflow is 0, fewer than two ranks exist, or `total_host_mib <= 0`. When total
+ * overflow fits inside `total_host_mib`, each rank gets its overflow (0 for ranks that fit in
+ * VRAM); otherwise `total_host_mib` is divided proportionally with exact sum. */
+bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,
+                                 std::vector<int64_t>* out_mib);
+
 }  /* namespace rad */

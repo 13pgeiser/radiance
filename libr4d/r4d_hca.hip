@@ -58,53 +58,74 @@ static bool parse_inner_contig_bf16(const RadTensor* t, long min_rows, long widt
 
 /* ============================================================================ vha_postmix */
 
-constexpr int kVhaTile = 32;
+/* 16 columns a block over 256 threads: a decode row (M = 1) at head_dim 512 spreads over 32 blocks.
+ * u and v are staged in LDS before the mix is formed; the mix and the output keep the reference's
+ * operation order (mix = I + V U^T rounded to bf16, then a j-ordered f32 sum), so the bits match. */
+constexpr int kVhaTile = 16;
+constexpr int kVhaRows = 8;      /* rows a block at prefill: the mix is formed once for them */
+constexpr int kVhaRowsSmall = 1; /* a verify or decode step (M <= 16): a block a row */
+constexpr int kVhaThreads = 256;
 
-__global__ __launch_bounds__(128) void vha_postmix_kernel(
+__global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
-    int heads, int hd, int rank,
+    int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
     long o_rs, long o_hs) {
-    const int m    = (int)blockIdx.y;
+    const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
     const int tid  = (int)threadIdx.x;
 
+    __shared__ uint16_t sm_u[64 * 64], sm_v[64 * 64];
     __shared__ uint16_t sm_mix[64 * 64];
     __shared__ uint16_t sm_x[64 * kVhaTile];
 
+    const int n_uv = heads * rank;
+    for (int idx = tid; idx < n_uv; idx += kVhaThreads) {
+        const int h = idx / rank;
+        const int k = idx % rank;
+        sm_u[idx] = u[(long)h * u_rs + (long)k * u_ds];
+        sm_v[idx] = v[(long)h * v_rs + (long)k * v_ds];
+    }
+    __syncthreads();
+
     const int n_mix = heads * heads;
-    for (int idx = tid; idx < n_mix; idx += 128) {
+    for (int idx = tid; idx < n_mix; idx += kVhaThreads) {
         const int i = idx / heads;
         const int j = idx % heads;
         float acc = (i == j) ? 1.0f : 0.0f;
-        const uint16_t* vp = v + (long)i * v_rs;
-        const uint16_t* up = u + (long)j * u_rs;
+        const uint16_t* vp = sm_v + i * rank;
+        const uint16_t* up = sm_u + j * rank;
         for (int k = 0; k < rank; ++k)
-            acc += bf16_to_f32(vp[(long)k * v_ds]) * bf16_to_f32(up[(long)k * u_ds]);
+            acc += bf16_to_f32(vp[k]) * bf16_to_f32(up[k]);
         sm_mix[idx] = f32_to_bf16(acc);
     }
 
     const int n_x = heads * kVhaTile;
-    for (int idx = tid; idx < n_x; idx += 128) {
-        const int j = idx / kVhaTile;
-        const int c = idx % kVhaTile;
-        sm_x[idx] = (col0 + c < hd)
-            ? x[(long)m * x_rs + (long)j * x_hs + col0 + c]
-            : 0;
-    }
+    const int m_end = min(M, m0 + rows_per_block);
+    for (int m = m0; m < m_end; ++m) {
+        for (int idx = tid; idx < n_x; idx += kVhaThreads) {
+            const int j = idx / kVhaTile;
+            const int c = idx % kVhaTile;
+            sm_x[idx] = (col0 + c < hd)
+                ? x[(long)m * x_rs + (long)j * x_hs + col0 + c]
+                : 0;
+        }
 
-    __syncthreads();
+        __syncthreads();
 
-    for (int idx = tid; idx < n_x; idx += 128) {
-        const int i = idx / kVhaTile;
-        const int c = idx % kVhaTile;
-        if (col0 + c >= hd) continue;
-        float acc = 0.0f;
-        const int mbase = i * heads;
-        for (int j = 0; j < heads; ++j)
-            acc += bf16_to_f32(sm_mix[mbase + j]) * bf16_to_f32(sm_x[j * kVhaTile + c]);
-        out[(long)m * o_rs + (long)i * o_hs + col0 + c] = f32_to_bf16(acc);
+        for (int idx = tid; idx < n_x; idx += kVhaThreads) {
+            const int i = idx / kVhaTile;
+            const int c = idx % kVhaTile;
+            if (col0 + c >= hd) continue;
+            float acc = 0.0f;
+            const int mbase = i * heads;
+            for (int j = 0; j < heads; ++j)
+                acc += bf16_to_f32(sm_mix[mbase + j]) * bf16_to_f32(sm_x[j * kVhaTile + c]);
+            out[(long)m * o_rs + (long)i * o_hs + col0 + c] = f32_to_bf16(acc);
+        }
+
+        __syncthreads();
     }
 }
 
@@ -429,11 +450,13 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
         v->stride[0] < rank * v->stride[1])
         return R4D_NO(RAD_E_SHAPE);
 
-    const dim3 grid((unsigned)((hd + kVhaTile - 1) / kVhaTile), (unsigned)M);
-    hipLaunchKernelGGL(vha_postmix_kernel, grid, dim3(128), 0, (hipStream_t)s,
+    const int rows_per_block = M <= 16 ? kVhaRowsSmall : kVhaRows;
+    const dim3 grid((unsigned)((hd + kVhaTile - 1) / kVhaTile),
+                    (unsigned)((M + rows_per_block - 1) / rows_per_block));
+    hipLaunchKernelGGL(vha_postmix_kernel, grid, dim3(kVhaThreads), 0, (hipStream_t)s,
                        (const uint16_t*)x->data, (const uint16_t*)u->data,
                        (const uint16_t*)v->data, (uint16_t*)out->data,
-                       (int)heads, (int)hd, (int)rank,
+                       (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,
                        x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],
                        (long)v->stride[0], (long)v->stride[1], o_rs, o_hs);
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
@@ -599,7 +622,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     if (raw_used && (raw_used->rank != 1 || raw_used->shape[0] < seqs)) return R4D_NO(RAD_E_SHAPE);
 
     const long slots = (a && a->scratch) ? (long)(a->scratch_bytes / (kHcaPart * 4)) : 0;
-    int splits = hca_splits(heads);
+    int splits = (M >= 16) ? 1 : hca_splits(heads);
     if (M * heads * splits > slots) splits = (int)std::max(1l, slots / (M * heads));
 
     HcaAttnMeta m{};
