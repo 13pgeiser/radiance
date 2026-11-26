@@ -43,6 +43,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_inkling2_tower.h>
 #include <arch/rad_inkling2_chat.h>
+#include <rad_prefill_split.h>
 
 #include "inkling2_dflash2.h"
 
@@ -2220,6 +2221,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * opening with <|message_model|> (arch/rad_inkling2_chat.h). */
 static const RadChatFormat* chat_format(const RadModelMeta*) { return inkling2_chat_format(); }
 
+/* rad_arch_pass_key. attn_paged_rel's rows declare RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT: off its
+ * WMMA prefill path the split count follows the live KV maximum, which the core's key does not hold,
+ * so without a key here no prefill or mixed pass is recorded. A decode, verify or draft pass issues
+ * every launch at the keyed context bound (rad_builder.h). A mixed pass is keyed when every attention
+ * launch takes the WMMA path, whose grid has no split (rad_rel_wmma_prefill): one launch a layer over
+ * all n_tok rows and n_seq sequences, and the launch's longest query is at least max_q_len. Its key
+ * repeats while a decoding sequence holds the longest context. A prefill pass is not keyed: the
+ * core's key holds the context bucket, which moves with nearly every chunk below 128K, so its
+ * recordings would rarely play and would push the decode tapes out. */
+static uint64_t pass_key(const RadBatch* b) {
+    if (!b || b->phase == RAD_PHASE_PREFILL) return 0;
+    if (b->phase != RAD_PHASE_MIXED) return 1;
+    return rad_rel_wmma_prefill(b->max_q_len, b->n_tok, b->n_seq);
+}
+
 /* The tower's merge factor (4 patches per merged row) and the DFlash2 drafter's fixed depth (one
  * proposal per mask row). */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
@@ -2252,4 +2268,7 @@ RAD_ARCH_PLUGIN(inkling2, "inkling2", "", "0.1.0",
                 "calibration), a DFlash2 drafter; tensor parallel")
 RAD_ARCH_CHAT_FORMAT(inkling2)
 RAD_ARCH_PROBE(inkling2)
+extern "C" uint64_t rad_arch_pass_key(RadCtx*, const RadBatch* batch, const int32_t*) {
+    return inkling2::pass_key(batch);
+}
 #endif

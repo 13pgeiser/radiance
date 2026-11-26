@@ -30,6 +30,7 @@
 #include "r4d_launch.h"
 #include "r4d_plugin.h"
 #include "rad_plugin.h"
+#include "rad_prefill_split.h"
 
 namespace r4d_rel {
 
@@ -2276,7 +2277,7 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
             rad_ptr_aligned(kv->data, 16) && ((A.q_rs | A.q_hs | A.o_rs | A.o_hs) % 8) == 0 &&
             (A.sb * esz) % 16 == 0 && (A.sh * esz) % 16 == 0 &&
             kv->stride[2] == (i8 ? (2 * kHd + 4) : (2 * kHd));
-        if (wmma_aligned && qmax >= 32 && rows >= n_seq * 16) {
+        if (wmma_aligned && rad_rel_wmma_prefill(qmax, rows, n_seq)) {
             long long ntw = 0, tps = 0;
             if (!cu) {
                 tps = (q_len + kWBQ - 1) / kWBQ;

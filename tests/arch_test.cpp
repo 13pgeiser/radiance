@@ -16053,3 +16053,25 @@ TEST(inkling2_refuses_int8_experts_and_the_dspark_drafter_by_name) {
         CHECK(b.drafter_name.empty());
     }
 }
+
+/* Inkling's pass key: a decode, verify or draft pass is always keyed (its launches read the keyed
+ * context bound); a mixed pass only when attn_paged_rel takes the WMMA prefill path, whose grid does
+ * not follow the live KV maximum; a prefill pass never (its context bucket rarely repeats). */
+TEST(inkling2_keys_mixed_passes_only_on_the_wmma_attention_path) {
+    auto key = [](int phase, int64_t n_tok, int64_t n_seq, int32_t max_q) {
+        RadBatch b{};
+        b.phase = phase;
+        b.n_tok = n_tok;
+        b.n_seq = n_seq;
+        b.max_q_len = max_q;
+        return inkling2::pass_key(&b);
+    };
+    CHECK_EQ(key(RAD_PHASE_DECODE, 8, 8, 1), 1u);
+    CHECK_EQ(key(RAD_PHASE_DECODE, 64, 8, 8), 1u);                /* a verify */
+    CHECK_EQ(key(RAD_PHASE_PREFILL, 2048, 1, 2048), 0u);          /* a chunk: not keyed */
+    CHECK_EQ(key(RAD_PHASE_MIXED, 2046, 8, 1990), 1u);            /* a chunk beside 7 decodes */
+    CHECK_EQ(key(RAD_PHASE_MIXED, 256, 8, 32), 1u);
+    CHECK_EQ(key(RAD_PHASE_MIXED, 256, 8, 31), 0u);               /* the longest query under 32 */
+    CHECK_EQ(key(RAD_PHASE_MIXED, 100, 8, 44), 0u);               /* under 16 rows a sequence */
+    CHECK_EQ(inkling2::pass_key(nullptr), 0u);
+}
