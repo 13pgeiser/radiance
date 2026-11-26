@@ -228,7 +228,10 @@ int main(int argc, char** argv) {
     void* href = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
     if (!hr4d || !href) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
 
-    std::vector<Case> cases = {
+    /* Variants 2 and 3 of the compact band take more splits than the pinned 8. */
+    const char* ve = std::getenv("RADIANCE_REL_VARIANT");
+    const int adaptive_splits = ve && std::atoi(ve) >= 2 ? -1 : 8;
+    const std::vector<Case> cases = {
         { "decode 1500 keys, gqa 3, full (extent 1024)", { 1 }, { 1500 }, 1, 3, 0, E },
         { "decode 1500 keys, gqa 3, window 1024", { 1 }, { 1500 }, 1, 3, 1024, E },
         { "decode 1500 keys, gqa 8, window 1024", { 1 }, { 1500 }, 1, 8, 1024, E },
@@ -264,7 +267,7 @@ int main(int argc, char** argv) {
           true, true, 0, 0, 45000, 262144, 32, 4, true },
         { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
           { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
-          true, true, 0, 0, 45000, 262144, 32, 8, true, 8 },
+          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 8 },
         /* The compact band at realistic lengths (a span over 8192, 8 sequences x 8 KV heads, gqa 3),
          * for every RADIANCE_REL_VARIANT: contexts well past the bias extent, one- and two-wave
          * rows, a ragged tail and a context ending inside a tile. Run once a variant; the split count
@@ -291,10 +294,6 @@ int main(int argc, char** argv) {
         { "two conversations, Q3 and Q8 over 50000 and 20011 keys, i8", { 3, 8 }, { 50000, 20011 }, 8, 3, 0, E,
           true, true, 0, 0, 50000, 262144, 32, -1, true, 8 },
     };
-    /* Variants 2 and 3 of the compact band take more splits than the pinned 8. */
-    if (const char* ve = std::getenv("RADIANCE_REL_VARIANT"); ve && std::atoi(ve) >= 2)
-        for (Case& c : cases)
-            if (std::string(c.name).rfind("long adaptive verify", 0) == 0) c.want_splits = -1;
 
     int fails = 0;
     double worst = 0;
@@ -334,9 +333,13 @@ int main(int argc, char** argv) {
             continue;
         }
         hipcheck(hipDeviceSynchronize(), "sync");
-        auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_splits"));
-        const int splits = last ? last() : -1;
-        const bool splits_ok = c.want_splits < 0 || splits == c.want_splits;
+        int splits = -1;
+        bool splits_ok = true;
+        if (c.want_splits >= 0) {
+            auto last = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_splits"));
+            splits = last ? last() : -1;
+            splits_ok = splits == c.want_splits;
+        }
         if (scratch) (void)hipFree(scratch);
         const double e = rel_l2(ref_out, dout.get());
         /* A zero reference would match a zero card output for free: it must be a real answer. */
@@ -344,9 +347,8 @@ int main(int argc, char** argv) {
         for (uint16_t v : ref_out) ref_norm += (double)rad_bf16_to_f32(v) * rad_bf16_to_f32(v);
         const bool ok = e < 2e-3 && ref_norm > 0 && splits_ok;
         worst = std::max(worst, e);
-        auto lastv = reinterpret_cast<int (*)()>(dlsym(hr4d, "r4d_attn_rel_last_variant"));
-        std::printf("  %-64s rel_l2 %.2e  rows %d  splits %d  direct %d  %s\n", c.name, e, d.rows, splits,
-                    lastv ? lastv() : -1, ok ? "PASS" : "FAIL");
+        std::printf("  %-64s rel_l2 %.2e  rows %d  splits %d  %s\n", c.name, e, d.rows, splits,
+                    ok ? "PASS" : "FAIL");
         fails += ok ? 0 : 1;
     }
     std::printf("attn_paged_rel on the card: %zu case(s), %d failure(s), max rel_l2 %.3e\n",

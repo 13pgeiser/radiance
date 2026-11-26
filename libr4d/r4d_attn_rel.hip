@@ -1910,7 +1910,7 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
             const uint4 a0 = ld_u4(&s_lds[wave].rp[n][8 * h]);
             const uint4 a1 = ld_u4(&s_lds[wave].rp[16 + n][8 * h]);
             /* r is re-read here, not held across the walk: its four registers are the margin that
-             * keeps the chained form under 240 VGPRs (six waves a SIMD) without a spill. */
+             * keeps the unchained form under 240 VGPRs (six waves a SIMD) without a spill. */
             const rel_v8s rf = __builtin_bit_cast(rel_v8s, rval ? ld_u4(rp_q) : make_uint4(0u, 0u, 0u, 0u));
             b0 = wmma_bf16(__builtin_bit_cast(rel_v8s, a0), rf, b0);
             b1 = wmma_bf16(__builtin_bit_cast(rel_v8s, a1), rf, b1);
@@ -2121,7 +2121,7 @@ static int rel_decode_splits(int pairs, int span, int wgps) {
  * long verify (the compact band, or past kRelShortVerifySpan keys with a block a WGP before
  * splitting) may use kRelVerifyPartSlots instead, so the splits fill the card and shorten the
  * longest tile walks. A split keeps sixteen 16-key tiles, and `blocks_per_wgp` blocks a WGP is the
- * fill (eight 256-thread blocks, more for the compact band's 128-thread ones). */
+ * fill (eight 256-thread blocks, more for the compact band). */
 static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads, long long gqa,
                              long long span, int wgps, bool compact, int blocks_per_wgp) {
     const long long slots = rows * kv_heads * gqa, blocks = n_seq * kv_heads;
@@ -2176,9 +2176,11 @@ static int rel_variant() {
     return v;
 }
 
-template <class CH>
-static void launch_dir(dim3 grid, hipStream_t hs, const RelArgs& A) {
-    R4D_KLAUNCH(R4D_KNAME(rel_dir_kernel<CH>), grid, dim3(kDirThreads), hs, A);
+static void launch_dir(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) {
+    if (chain)
+        R4D_KLAUNCH(R4D_KNAME(rel_dir_kernel<r4dchain>), grid, dim3(kDirThreads), hs, A);
+    else
+        R4D_KLAUNCH(R4D_KNAME(rel_dir_kernel<R4dUnchained>), grid, dim3(kDirThreads), hs, A);
 }
 
 /* Shared host side: validate geometry, dispatch WMMA prefill, split-KV decode, or fallback. */
@@ -2330,9 +2332,9 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
             const bool packed = wmma_aligned && qmax >= 2 && qmax * gqa <= kWBQ &&
                                 (qmax * gqa >= 12 || span <= kRelShortVerifySpan);
             /* A short query band needs at most two score waves. Four waves still stage the
-             * whole i8 tile in one pass, with less LDS and room for more splits. */
-            /* Only a verify (more rows than sequences): qmax is the band's bound, so a plain
-             * decode step reaches here too and keeps the default kernel. */
+             * whole i8 tile in one pass, with less LDS and room for more splits. Only a verify
+             * (more rows than sequences): qmax is the band's bound, so a plain decode step
+             * reaches here too and keeps the default kernel. */
             const bool compact = packed && i8 && d_rel == 16 && window == 0 && rows > n_seq &&
                                  qmax * gqa <= kVfyCompactCols && span > kRelShortVerifySpan &&
                                  n_seq * kv_heads >= rel_compact_min(a->wgp_count);
@@ -2358,10 +2360,9 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
                 const dim3 g((unsigned)n_seq, (unsigned)kv_heads, (unsigned)ns);
                 const bool dr16 = d_rel == 16;
                 if (i8) {
-                    if (compact && variant >= 1) {
+                    if (variant) {
                         g_rel_last_variant = variant;
-                        if (chain) launch_dir<r4dchain>(g, hs, A);
-                        else       launch_dir<R4dUnchained>(g, hs, A);
+                        launch_dir(chain, g, hs, A);
                     } else if (compact) launch_vfy<true, true, kVfyCompactCols>(chain, g, hs, A);
                     else if (dr16) launch_vfy<true, true>(chain, g, hs, A);
                     else      launch_vfy<true, false>(chain, g, hs, A);

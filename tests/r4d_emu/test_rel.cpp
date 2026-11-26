@@ -224,7 +224,6 @@ static int run(const Case& c) {
 
     if (c.live_span) pi("max_ctx", c.live_span);
     RadArgs a{}; a.t = t; a.n_t = 11; a.p = p.data(); a.n_p = (int)p.size();
-    a.kv_used_max_h = c.live_span;
     std::vector<uint8_t> scratch;
     if (c.use_scratch) {
         const int64_t sb = r4d_rad_attn_rel_scratch(&a);
