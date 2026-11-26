@@ -934,6 +934,9 @@ struct Geom {
      * plugin reads it from one linear's encoding before declaring the shared activations, which
      * carry rotated int8 codes (ActQ::declare_trunk). */
     int64_t i8_group = 0;
+    /* True when serving a block-FP8 trunk container (e.g. ERNIE-5.5 native FP8+MXFP4 release)
+     * rather than IQ8R. */
+    bool    native_fp = false;
 
     int64_t q_dim()   const { return n_head * head_dim; }
     int64_t kv_dim()  const { return n_head_kv * head_dim; }

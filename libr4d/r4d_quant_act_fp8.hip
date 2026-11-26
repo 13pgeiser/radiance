@@ -225,11 +225,19 @@ static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
         : R4D_EMIT(stream, (quant_act_fp8_g32_kernel<UE_>), dim3((uint32_t)M),                 \
                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
-    if (g32)       emit_rc = ue8m0 ? R4D_QA32(true) : R4D_QA32(false);
-    else if (ue8m0) return -5;
-    else if (wide) emit_rc = rot ? R4D_QA(true, true, 2u, false) : R4D_QA(false, true, 2u, false);
-    else if (i8)   emit_rc = rot ? R4D_QA(true, true, 1u, false) : R4D_QA(false, true, 1u, false);
-    else           emit_rc = rot ? R4D_QA(true, false, 1u, false) : R4D_QA(false, false, 1u, false);
+    if (g32)        emit_rc = ue8m0 ? R4D_QA32(true) : R4D_QA32(false);
+    else if (wide) {
+        if (ue8m0) return -5;
+        emit_rc = rot ? R4D_QA(true, true, 2u, false) : R4D_QA(false, true, 2u, false);
+    } else if (i8) {
+        if (ue8m0) return -5;
+        emit_rc = rot ? R4D_QA(true, true, 1u, false) : R4D_QA(false, true, 1u, false);
+    } else if (rot) {
+        if (ue8m0) return -5;
+        emit_rc = R4D_QA(true, false, 1u, false);
+    } else {
+        emit_rc = ue8m0 ? R4D_QA(false, false, 1u, true) : R4D_QA(false, false, 1u, false);
+    }
 #undef R4D_QA32
 #undef R4D_QA
     if (emit_rc != RAD_OK) return -4;

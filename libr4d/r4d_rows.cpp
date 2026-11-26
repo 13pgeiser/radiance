@@ -5906,6 +5906,15 @@ static const RadConstraint cGemmNtW4A8[] = {
 static const RadConstraint cGemmNtMxfp4A8[] = {
     C_LE("M", 64), C_DIV("K", 32), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
 };
+/* Block-scaled E4M3 fragment-order GEMMs, dtype fp8a8. */
+static const RadConstraint cGemmNtFp8A8M16[] = {
+    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "fp8a8"),
+};
+static const RadConstraint cGemmNtFp8A8Tiled[] = {
+    C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "fp8a8"),
+};
 /* The int8 fragment-order GEMMs, dtype i8a8. `i8a8h` is the same launch over a weight rotated by a
  * 128-wide Hadamard, the 1/128 in its scale, as `w4a8h` is beside `w4a8`; only its layout tag and
  * its activation (had_quant_act_i8g) differ. */
@@ -9631,6 +9640,27 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
  * prefill GEMM's. An op name of its own, which the model declares when it wants the whole prompt
  * in the fold. */
 
+{ "gemm_fp8a8_nt_m16", "gemm_nt_q", "gemm",
+  "the narrow block-scaled E4M3 GEMM: a wave's 16 weight rows against up to four 16-token tiles "
+  "with the fp8 WMMA, split-K over the call's scratch",
+  "M <= 64; K a multiple of 128; N a multiple of 16",
+  "E4M3 A with an f32 scale per (row, 128 K), E4M3 W with a bf16 scale per 128x128 block, bf16 C",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_M16,
+  ROW(cGemmNtFp8A8M16), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_fp8a8_m16, r4d_rad_gemm_fp8a8_m16_scratch,
+  r4d_rad_layout_fp8_block, r4d_rad_relayout_fp8_block,
+  nullptr, r4d_rad_unrelayout_fp8_block },
+
+{ "gemm_fp8a8_tiled", "gemm_nt_q", "gemm",
+  "the block-scaled E4M3 prefill GEMM: a 128x128 tile with the fp8 WMMA and the weight's block scale",
+  "any M; K and N multiples of 128",
+  "E4M3 A with an f32 scale per (row, 128 K), E4M3 W with a bf16 scale per 128x128 block, bf16 C",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_FP8_TILED,
+  ROW(cGemmNtFp8A8Tiled), NOTUNE,
+  nullptr, nullptr, r4d_rad_gemm_fp8a8_tiled, nullptr,
+  r4d_rad_layout_fp8_block, r4d_rad_relayout_fp8_block,
+  nullptr, r4d_rad_unrelayout_fp8_block },
+
 { "gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
   "the narrow int8 GEMM: a wave's 16 weight rows against up to four 16-token tiles with the iu8 "
   "WMMA, split-K over the call's scratch, the weight's scale per row; an unchained launch "
@@ -12326,7 +12356,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
-                "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
+                "gemm_fp8a8_nt_m16", "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
                 "add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
         "gemm_i8a8_multi_m16",

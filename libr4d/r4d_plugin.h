@@ -81,8 +81,10 @@ enum {
     /* The int8 fragment-order family: the narrow row's M <= 64 is a subset of the tiled row's
      * unbounded M, so it must outrank. No dtype string reaches both these and the skinny int8
      * GEMMs. */
-    R4D_PRIO_GEMM_I8_M16   = 60,
-    R4D_PRIO_GEMM_I8_TILED = 40,
+    R4D_PRIO_GEMM_FP8_M16   = 60,
+    R4D_PRIO_GEMM_FP8_TILED = 40,
+    R4D_PRIO_GEMM_I8_M16    = 60,
+    R4D_PRIO_GEMM_I8_TILED  = 40,
     /* The 8-bit lm_head (int8, and the IQR table form), above the bf16 projection, which reads
      * twice the bytes.
      * The head's encoding, fixed at conversion, decides which rows are candidates (spec §4.3):
@@ -684,6 +686,9 @@ int r4d_rad_rope_table            (const RadArgs*, RadStream);
  * These return a negative code instead of throwing, unlike the rest of libr4d's GEMMs, so their
  * shims carry no R4D_TRY. */
 /* `gemm_nt_q`: the narrow row, M <= 64. */
+int r4d_rad_gemm_fp8a8_m16 (const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_fp8a8_m16_scratch(const RadArgs*);
+int r4d_rad_gemm_fp8a8_tiled(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_m16  (const RadArgs*, RadStream);
 /* `gemm_nt_q_multi`: up to five int8 linears at one M and K, one K-parallel launch. */
 int r4d_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
@@ -749,6 +754,7 @@ int r4d_rad_sample_chain    (const RadArgs*, RadStream);
                                 const RadTensor*, int, void*, int64_t);                        \
     int r4d_rad_unrelayout_##name(const RadParam*, int, int, const RadEncoding*, const int*,   \
                                   const void*, int64_t, const RadTensor*, int);
+R4D_HOOKS(fp8_block)
 R4D_HOOKS(i8_block)
 R4D_HOOKS(i8_multi)
 R4D_HOOKS(iqr)

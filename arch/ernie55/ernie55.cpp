@@ -712,8 +712,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 g.attn_world, world - 1, g.attn_world - 1);
     m.moe_cfg.rows = std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;
-    /* Probe the trunk's encoding from layer 1's latent-in projection. Block-FP8 and other non-IQ8R
-     * trunks are refused by name with the IQ8R recipe. */
+    /* Probe the trunk's encoding from layer 1's latent-in projection. Supports IQ8R (group 256)
+     * and the release's block-FP8 trunk (fp8_e4m3*bf16[128x128]); other formats are refused. */
     m.layers.resize(kLayers);
     {
         const char* pn = nm.f("blk.1.ffn_latent_in.weight");
@@ -722,14 +722,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.layers[1].moe.fc1.mapped = true;
         RadEncoding enc{};
         const bool known = weight_enc(b, pn, &enc);
-        if (known && !linear_is_iq8r(enc)) {
+        const char* retired = known ? linear_retired(enc) : nullptr;
+        if (!known || linear_is_iq8r(enc)) {
+            g.i8_group = RAD_I8_GROUP_WIDE;
+            g.native_fp = false;
+        } else if (retired && std::strcmp(retired, "block fp8") == 0) {
+            g.i8_group = 0;
+            g.native_fp = true;
+        } else {
             char en[256];
             rad_enc_format(&enc, en, sizeof en);
-            const char* retired = linear_retired(enc);
             fprintf(stderr, "radiance: ernie55: '%s' is stored as %s (%s); this build serves "
-                            "ERNIE-5.5 with an IQ8R trunk (rotated int8, group 256) and MXFP4 "
-                            "experts. Convert the checkpoint with "
-                            "data/recipes/ernie55-iq8r.recipe\n",
+                            "ERNIE-5.5 with an IQ8R trunk (data/recipes/ernie55-iq8r.recipe) or a "
+                            "block-FP8 trunk (data/recipes/ernie55-native.recipe)\n",
                     pn, retired ? retired : "an unsupported format", en);
             return RAD_E_UNSUPPORTED;
         }
@@ -783,8 +788,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(head(b, m));
     if (m.draft) RAD_ARCH_TRY(drafter(b, m));
     rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, MXFP4 experts (%lld a rank) "
-                "under an IQ8R trunk, %s",
+                "under %s, %s",
              world, (long long)m.moe_cfg.n_expert,
+             g.i8_group ? "an IQ8R trunk" : "a block-FP8 trunk",
              m.draft ? "the bundled DSpark drafter (block 7)" : "no drafter");
     return RAD_OK;
 }

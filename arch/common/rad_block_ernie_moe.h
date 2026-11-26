@@ -83,7 +83,8 @@ struct ErnieGlu {
         gu = gate_up_out;
         out = output;
         n_ff = width;
-        if (!in.x || !in.cq() || !in.cs() || !gu || !ff.x || !ff.q8 || !ff.s8 || !out || n_ff <= 0)
+        if (!in.x || !in.cq() || !in.cs() || !gu || !ff.x ||
+            (g.i8_group ? !(ff.q8 && ff.s8) : !(ff.q && ff.s)) || !out || n_ff <= 0)
             return RAD_E_INVAL;
         const RadWeightGroup grp = grp_layer(layer);
         if (shard_row != RAD_SHARD_NONE) {
@@ -97,7 +98,7 @@ struct ErnieGlu {
             RAD_ARCH_TRY(gate_up.declare(b, nm, g, gate_up_base, 2 * n_ff, g.n_embd, RAD_SHARD_NONE,
                                          grp, { src_gate, src_up }, in, gu, 0, { n_ff, n_ff }));
         }
-        act.silu_only = true;
+        act.silu_only = g.i8_group != 0;
         act.situ_beta = ErnieFfnShape::kSituBeta;
         act.situ_linear_beta = ErnieFfnShape::kSituLinearBeta;
         RAD_ARCH_TRY(act.declare(b, g, gu, ff, n_ff, "situ"));
@@ -115,19 +116,23 @@ struct ErnieGlu {
 /* The block input every ERNIE feed-forward reads: the post-attention norm's bf16 row and its
  * rotated int8 codes at group 256, written by the plugin. */
 inline int ernie_check_input(const Geom& g, const ActQ& in, rad_buf out, const char* what) {
-    if (g.n_embd != ErnieFfnShape::kEmbd || g.w_bf16 || g.i8_group != ErnieFfnShape::kTrunkGroup) {
-        fprintf(stderr, "radiance: %s is ERNIE-5.5-Flash's (n_embd %lld, IQ8R group-%lld linears); "
-                        "this geometry has n_embd %lld, i8_group %lld%s\n",
+    const bool iq8r_ok = g.i8_group == ErnieFfnShape::kTrunkGroup;
+    const bool fp8_ok = !g.i8_group && g.native_fp;
+    if (g.n_embd != ErnieFfnShape::kEmbd || g.w_bf16 || (!iq8r_ok && !fp8_ok)) {
+        fprintf(stderr, "radiance: %s is ERNIE-5.5-Flash's (n_embd %lld, IQ8R group-%lld or "
+                        "block-FP8 linears); this geometry has n_embd %lld, i8_group %lld%s\n",
                 what, (long long)ErnieFfnShape::kEmbd, (long long)ErnieFfnShape::kTrunkGroup,
                 (long long)g.n_embd, (long long)g.i8_group,
                 g.w_bf16 ? " and bf16 linears" : "");
         return RAD_E_UNSUPPORTED;
     }
-    if (!in.x || !in.q8 || !in.s8 || !in.q8_fed || !in.q8_rot ||
-        in.g8 != ErnieFfnShape::kTrunkGroup || !out) {
-        fprintf(stderr, "radiance: %s reads the normed input's bf16 row and its rotated int8 codes "
-                        "at one scale a 256 (Wire::in), and writes Wire::out; the wire lacks them\n",
-                what);
+    const bool pair_ok = iq8r_ok
+        ? (in.q8 && in.s8 && in.q8_fed && in.q8_rot && in.g8 == ErnieFfnShape::kTrunkGroup)
+        : (in.q && in.s && !in.q8_fed && in.group == RAD_SCALE_GROUP);
+    if (!in.x || !pair_ok || !out) {
+        fprintf(stderr, "radiance: %s reads the normed input's bf16 row and its %s codes (Wire::in), "
+                        "and writes Wire::out; the wire lacks them\n",
+                what, iq8r_ok ? "rotated int8 group-256" : "ue8m0 E4M3 group-128");
         return RAD_E_INVAL;
     }
     return RAD_OK;
@@ -305,7 +310,8 @@ struct ErnieMoe {
         RAD_ARCH_TRY(check_config(cfg));
         if (!w.logits || !w.sgu || !w.sout || !w.lat.x || !w.lat.q || !w.lat.s ||
             w.lat.group != S::kExpertGroup || !w.ln.x || !w.ln.cq() || !w.ln.cs() ||
-            w.ln.g8 != S::kTrunkGroup || !w.moe.ids || !w.moe.ew) {
+            w.ln.cg() != (g.i8_group ? S::kTrunkGroup : (int64_t)RAD_SCALE_GROUP) ||
+            !w.moe.ids || !w.moe.ew) {
             fprintf(stderr, "radiance: layer %d: the latent MoE's scratch is ErnieMoe::declare_wire's; "
                             "declare it before the layers\n", l);
             return RAD_E_INVAL;

@@ -168,6 +168,7 @@ set(R4D_UNITS
   # The int8 fragment-order GEMMs and the 8-bit lm_head. The scale group is fixed at 128 (256 at
   # IQ8R), and the entry points reject a mismatch.
   "r4d_logits_gemm_i8|"
+  "r4d_gemm_fp8a8|"
   "r4d_gemm_i8a8|"
   "r4d_gemm_iqr|"
   "r4d_gemm_iqr_p1|"

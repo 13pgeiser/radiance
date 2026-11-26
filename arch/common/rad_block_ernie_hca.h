@@ -252,7 +252,7 @@ struct ErnieHca {
         }
         if (!w.in.x || !w.out || !w.q_a_raw || !w.c_q.x || !w.q_raw || !w.q || !w.kv_tmp ||
             !w.k_raw || !w.attn_out || !w.o_mix || !w.gate || !w.o_mix_act.x ||
-            !w.o_mix_act.q8_fed || !w.wo_tmp || !w.gated.x || w.attn_out == w.o_mix ||
+            !w.o_mix_act.cq() || !w.o_mix_act.cs() || !w.wo_tmp || !w.gated.x || w.attn_out == w.o_mix ||
             (c.ratio > 0 && (!w.comp_kg || !w.stage || !w.page || !w.bpos || !w.nc)))
             return RAD_E_INVAL;
         const bool out_sharded = aw > 1 && aw < g.world;
@@ -500,15 +500,22 @@ struct ErnieHca {
                                        w.c_q, w.gate, 0, {}, odim_lo, odim_hi));
 
         const char* wo_src = nm.ckpt("%s.linear_o_group_proj", ckpt_attn); /* no .weight */
+        const bool wo_i8 = w.o_mix_act.q8_fed;
         for (int i = 0; i < og_count; ++i) {
             const int gi = og_base + i;
             op_wo_q[i] = rw(b,
-                            RAD_OP(b, "had_quant_act_i8g",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
-                                              RAD_INT("group", w.o_mix_act.g8),
-                                              RAD_STR("dtype", "bf16")),
-                                   RAD_NOWEIGHTS),
-                            { w.o_mix }, { w.o_mix_act.q8, w.o_mix_act.s8 });
+                            wo_i8 ? RAD_OP(b, "had_quant_act_i8g",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
+                                                      RAD_INT("group", w.o_mix_act.g8),
+                                                      RAD_STR("dtype", "bf16")),
+                                           RAD_NOWEIGHTS)
+                                  : RAD_OP(b, "quant_act_fp8",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
+                                                      RAD_INT("group", w.o_mix_act.group),
+                                                      RAD_STR("dtype", "bf16"),
+                                                      RAD_INT("ue8m0", 1)),
+                                           RAD_NOWEIGHTS),
+                            { w.o_mix }, { w.o_mix_act.cq(), w.o_mix_act.cs() });
             const char* wnm = nm.f("blk.%d.attn_wo_a.%d.weight", l, gi);
             RAD_ARCH_TRY(map_rows(b, wnm, { { wo_src, (int)(gi * kOGroupOut), (int)kOGroupOut } }));
             wo_a[i].mapped = true;
@@ -518,7 +525,7 @@ struct ErnieHca {
             /* A bf16 wo_a is declared (rad-convert plans a conversion from bf16 weights through
              * this declare) but not served: its group slices are not a bf16 GEMM's input. */
             wo_bf16 = wo_a[i].bf16;
-            if ((!wo_a[i].bf16 && !wo_a[i].i8) || wo_a[i].w4)
+            if ((!wo_a[i].bf16 && wo_a[i].i8 != wo_i8) || wo_a[i].w4 || wo_a[i].iqr || wo_a[i].ggml)
                 return RAD_E_DTYPE;
             op_act_mul[i] = rw(b,
                                RAD_OP(b, "act_mul",
@@ -690,7 +697,7 @@ struct ErnieHca {
                     brows(w.o_mix, T));
         gate_proj.step(ctx, w.c_q, w.gate, T);
         if (wo_bf16) {
-            rad_step_fail(ctx, "ernie_hca: wo_a is stored bf16; this plugin serves it IQ8R");
+            rad_step_fail(ctx, "ernie_hca: wo_a is stored bf16; this plugin serves it block fp8 or IQ8R");
             return;
         }
         const int64_t wg = w.o_mix_act.cg();
@@ -700,11 +707,11 @@ struct ErnieHca {
         for (int i = 0; i < og_count; ++i) {
             RAD_ISSUE_N(ctx, op_wo_q[i], T,
                         bcol(w.o_mix, (int64_t)(og_base + i) * kOGroupIn, kOGroupIn, T),
-                        brow_slice(w.o_mix_act.q8, i * T0, T, kOGroupIn),
-                        brow_slice(w.o_mix_act.s8, i * T0, T, kOGroupIn / wg));
+                        brow_slice(w.o_mix_act.cq(), i * T0, T, kOGroupIn),
+                        brow_slice(w.o_mix_act.cs(), i * T0, T, kOGroupIn / wg));
             RAD_ISSUE_N(ctx, wo_a[i].op, T,
-                        brow_slice(w.o_mix_act.q8, i * T0, T, kOGroupIn),
-                        brow_slice(w.o_mix_act.s8, i * T0, T, kOGroupIn / wg),
+                        brow_slice(w.o_mix_act.cq(), i * T0, T, kOGroupIn),
+                        brow_slice(w.o_mix_act.cs(), i * T0, T, kOGroupIn / wg),
                         RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws), brows(w.wo_tmp, T),
                         RAD_NONE, RAD_NONE);
             RAD_ISSUE_N(ctx, op_act_mul[i], T,

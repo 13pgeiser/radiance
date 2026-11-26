@@ -128,14 +128,18 @@ struct ActQ {
                           i8 ? i8_group : (int64_t)RAD_SCALE_GROUP);
     }
 
-    /* ERNIE-5.5's IQ8R trunk inputs: rotated int8 pair a had_quant_act_i8g producer writes
-     * (declare_pair), which IQ8R linears read at g.i8_group (256). */
+    /* ERNIE-5.5 trunk inputs: rotated int8 pair for IQ8R (g.i8_group), or ue8m0 E4M3 pair for a
+     * block-FP8 trunk (g.native_fp). */
     int declare_trunk(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
                       int64_t rows = 0) {
         if (!g.i8_group) {
-            fprintf(stderr, "radiance: ernie55 requires an IQ8R trunk (Geom::i8_group unset for "
-                            "'%s')\n", name);
-            return RAD_E_UNSUPPORTED;
+            if (!g.native_fp) {
+                fprintf(stderr, "radiance: ernie55 requires an IQ8R or block-FP8 trunk "
+                                "(Geom::i8_group and native_fp both unset for '%s')\n", name);
+                return RAD_E_UNSUPPORTED;
+            }
+            ue8m0 = true;
+            return declare_qs(b, nm, g, name, n, rows);
         }
         ue8m0 = false;
         if (!rad_op_declared(b, "had_quant_act_i8g")) {
@@ -149,7 +153,11 @@ struct ActQ {
     /* A trunk input a linear quantises itself from its bf16 plane (the product of a SiTU gate). */
     int declare_trunk_self(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
                            int64_t rows = 0) {
-        if (!g.i8_group) return RAD_E_UNSUPPORTED;
+        if (!g.i8_group) {
+            if (!g.native_fp) return RAD_E_UNSUPPORTED;
+            ue8m0 = true;
+            return declare_qs(b, nm, g, name, n, rows);
+        }
         ue8m0 = false;
         return declare_qs(b, nm, g, name, n, rows, true, false, g.i8_group);
     }
@@ -169,10 +177,13 @@ inline rad_op decl_quant_act_ex(RadBuilder* b, const char* op, int64_t rows, int
     return rw(b, rad_decl_op(b, op, ps, ue8m0 ? 5 : 4, RAD_NOWEIGHTS), { x }, { q, s });
 }
 
-/* ERNIE-5.5's standalone IQ8R trunk quantiser over `a.x` into its rotated int8 codes. */
+/* ERNIE-5.5 standalone trunk quantiser over `a.x` (rotated int8 or ue8m0 E4M3). */
 inline rad_op decl_trunk_quant(RadBuilder* b, int64_t rows, int64_t n, const ActQ& a) {
-    return decl_quant_act_ex(b, "had_quant_act_i8g", rows, n, a.cg(), "bf16", false, a.x,
-                             a.cq(), a.cs());
+    return a.q8_fed
+        ? decl_quant_act_ex(b, "had_quant_act_i8g", rows, n, a.cg(), "bf16", false, a.x,
+                            a.cq(), a.cs())
+        : decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), "bf16", a.ue8m0, a.x,
+                            a.cq(), a.cs());
 }
 
 /* The fused attention prologue's row band, shared by the block issuing it, the rope table fill,
@@ -1416,7 +1427,9 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     }
 
     if (known && !plain)
-        if (const char* gone = linear_retired(enc)) return linear_refuse_retired(sw, gone);
+        if (const char* gone = linear_retired(enc);
+            gone && !(g.native_fp && std::strcmp(gone, "block fp8") == 0))
+            return linear_refuse_retired(sw, gone);
 
     /* ---- bf16 weight, `gemm_nt` over `a.x`: every linear of a bf16 model, or one a quantised
      * container keeps at checkpoint precision (e.g. the QSA indexer's projection, whose top-k is a

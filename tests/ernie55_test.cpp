@@ -259,16 +259,69 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
     }
 }
 
-TEST(ernie55_refuses_block_fp8_trunk_naming_iq8r_recipe) {
+TEST(ernie55_declares_and_runs_block_fp8_trunk) {
+    MetaKV base = ernie55_meta();
+    const LoadedSchemas& lib = loaded_schemas();
+    for (int world : { 1, 3 }) {
+        for (int rank : (world == 3 ? std::vector<int>{ 0, 2 } : std::vector<int>{ 0 })) {
+            RadBuilder b;
+            ernie55_encs(b, /*block_fp8_trunk=*/true);
+            RadBuildCtx ctx = ernie55_ctx(rank, world);
+            REQUIRE_EQ(ernie55::declare(&b, base.meta(), &ctx), RAD_OK);
+
+            int n_fp8a8 = 0, n_i8a8h = 0, n_q128 = 0, n_q32 = 0;
+            for (const RecOp& o : b.ops) {
+                if (o.op == "gemm_nt_q") {
+                    const std::string dt = pstr(&o, "dtype");
+                    if (dt == "fp8a8") {
+                        CHECK_EQ(pint(&o, "group"), 128);
+                        ++n_fp8a8;
+                    } else if (dt == "i8a8h") {
+                        ++n_i8a8h;
+                    }
+                } else if (o.op == "quant_act_fp8") {
+                    CHECK_EQ(pint(&o, "ue8m0"), 1);
+                    const int64_t grp = pint(&o, "group");
+                    if (grp == 128) ++n_q128;
+                    else if (grp == 32) ++n_q32;
+                }
+            }
+            CHECK_EQ(n_i8a8h, 0);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+            CHECK(n_fp8a8 >= (rank == 2 ? 42 : 500));
+            CHECK(n_q128 > (rank == 2 ? 40 : 200));
+            CHECK_EQ(n_q32, 84);
+
+            auto dec = kit(b, { 1, 1 }, {});
+            auto pre = kit(b, {}, { 32, 32 });
+            auto mix = kit(b, { 1 }, { 17 });
+            auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get(), mix.get() }, rank, world);
+            CHECK_PASSES(b, ctxs);
+            if (!lib.ops.empty()) {
+                for (const RecOp& r : b.ops) {
+                    auto it = lib.ops.find(r.op);
+                    if (lib.r4d) REQUIRE(it != lib.ops.end());
+                    if (it == lib.ops.end()) continue;
+                    const int nw = (int)r.w.size();
+                    if (it->second.n_tab > 0) CHECK(nw - it->second.w_max >= it->second.n_tab);
+                    else { CHECK(nw >= it->second.w_req); CHECK(nw <= it->second.w_max); }
+                }
+            }
+        }
+    }
+}
+
+TEST(ernie55_refuses_unsupported_trunk_format_naming_recipes) {
     MetaKV base = ernie55_meta();
     RadBuilder b;
-    ernie55_encs(b, /*block_fp8_trunk=*/true);
+    ernie55_encs(b);
+    for (auto& p : b.encs)
+        if (p.first == "ffn_") p.second = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
     RadBuildCtx ctx = ernie55_ctx(0, 1);
     int rc = RAD_OK;
     const std::string err = stderr_of([&] { rc = ernie55::declare(&b, base.meta(), &ctx); });
     CHECK_EQ(rc, RAD_E_UNSUPPORTED);
     CHECK(err.find("ernie55-iq8r.recipe") != std::string::npos);
-    CHECK(err.find("block fp8") != std::string::npos);
 }
 
 TEST(ernie55_calib_dir_declares_trunk_gram_accum_sites) {

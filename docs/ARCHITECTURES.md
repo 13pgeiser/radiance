@@ -23,7 +23,7 @@ plugin claims.
 | `arch/clef_fp8` | `clef` | `fp8_e4m3` | the same over `qwen35_fp8`'s trunk |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert (`data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe`) or an AutoRound int4 release (`qwen4exp-autoround-i8-hc8m.recipe`) |
 | `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash: four mHC streams, 34 KDA and 11 sparse MLA layers, 288 experts at top-8; IQR-V4 experts and IQ8R trunk via `data/recipes/glm53-iqr-v4.recipe`, KDA kept bf16. IQ8R serves head form without MTP; bf16/fp8 KV, or i8 through `plugin/glm`. Pictures through `arch/common/rad_block_glm_vision.h` |
-| `arch/ernie55` | `ernie55` | *(empty)* | ERNIE-5.5-Flash-Preview: four mHC residual streams (`eps` outside sqrt, learned `hc_head`) over 37 hyper-compressed attention (HCA, 128-token non-overlapping blocks + 128 window + VHA + grouped `wo_a` + gate) and 6 sparse MLA layers with a token-level NeoX-then-Hadamard DSA indexer (`{7,14,21,28,35,42}`), layer 0 dense SiTU-GLU then 42 latent MoE layers (512 byte-exact MXFP4 experts at top-10 in 2048 latent, split-feature sigmoid router, shared expert), `multimax` logits epilogue; IQ8R trunk (`data/recipes/ernie55-iq8r.recipe`), `bf16` KV |
+| `arch/ernie55` | `ernie55` | *(empty)* | ERNIE-5.5-Flash-Preview: four mHC residual streams (`eps` outside sqrt, learned `hc_head`) over 37 hyper-compressed attention (HCA, 128-token non-overlapping blocks + 128 window + VHA + grouped `wo_a` + gate) and 6 sparse MLA layers with a token-level NeoX-then-Hadamard DSA indexer (`{7,14,21,28,35,42}`), layer 0 dense SiTU-GLU then 42 latent MoE layers (512 byte-exact MXFP4 experts at top-10 in 2048 latent, split-feature sigmoid router, shared expert), `multimax` logits epilogue; IQ8R trunk (`data/recipes/ernie55-iq8r.recipe`) or block-FP8 trunk (`data/recipes/ernie55-native.recipe`), `bf16` KV |
 | `arch/deepseek41` | `deepseek41` | *(empty)* | DeepSeek-V4.1-Flash: four hyper-connection streams over latent attention with a sliding window and a two-level sparse top-k of compressed keys, sqrt(softplus)-routed experts with a shared one, Engram n-gram lookups, a DSpark drafter and a vision tower; GGUF blocks of any type the `*_ggml` ops read (a GGUF import, or the release converted with `data/recipes/deepseek41-ud-iq1s.recipe`); bf16 or exact block-scaled fp8 KV; TP1 to TP4 |
 | `arch/bailing_hybrid` | `bailinghybrid` | *(empty)* | Ling-3.0-flash and its fine-tunes (Ling-3.0-flash-Sante) from the bf16 checkpoint: 35 KDA and 7 dense latent-attention (MLA) layers with a rotary part and a head-wise gate, 512 experts at top-8 under group-limited sigmoid routing with an ungated shared expert, the routed experts as the recipe stores them (`data/recipes/ling3-w4a8-rtn.recipe`); its MTP layer is a serial drafter; Ling-3.0-tiny from its bf16 checkpoint with an IQ8R trunk and rotated int8 experts (`data/recipes/ling-3.0-tiny-iq8r.recipe`, TP1/2), and flash on the same trunk with rotated four-bit experts (`data/recipes/ling-3.0-flash-iq8r-w4nl64.recipe`; its clamped layers clamp, then quantise); bf16 KV |
 | `arch/bailing_hybrid_gguf` | `bailinghybrid` | `gguf_ftype_25` | Ling-3.0-tiny (24 layers, MLA every fourth with a 256-wide query LoRA, 128 experts of 512 at top-8) as the IQ4_NL GGUF release, its experts re-quantised by `data/recipes/ling-3.0-tiny-iq4.recipe`; no MTP; bf16 KV |
@@ -3561,10 +3561,10 @@ geometry  a point's [x | sin | cos] at 8 octaves (51 values, f32, point_fourier)
 `arch/ernie55` serves Baidu's `ERNIE-5.5-Flash-Preview` (`model_type: ernie5_5_moe`), claiming the
 empty descriptor. Trunk linears are stored as **IQ8R** (`data/recipes/ernie55-iq8r.recipe`: rotated
 int8 codes under a 128-wide Walsh-Hadamard transform with a u8 scale per 256 of K under a bf16 row
-scale, served at `i8a8h` group 256), while the 512 routed experts per MoE layer stay byte-exact OCP
+scale, served at `i8a8h` group 256) or block-FP8 (`data/recipes/ernie55-native.recipe`: `fp8_e4m3*bf16[128x128]`
+under per-128 `ue8m0` E4M3 activations, served at `fp8a8`), while the 512 routed experts per MoE layer stay byte-exact OCP
 MXFP4 (`fp4_e2m1*e8m0[1x32]`, served W4A8 against per-32 `ue8m0` E4M3 activations as Baidu trained
-them). Block-FP8 trunk containers are refused at load with a message pointing to
-`data/recipes/ernie55-iq8r.recipe`.
+them).
 
 ```
 43 layers, hidden 4096, vocab 201216 (untied bf16 embed_tokens and lm_head), rms_norm_eps 1e-6
