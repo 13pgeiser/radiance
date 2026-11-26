@@ -323,4 +323,28 @@ TEST(ernie55_refuses_unsupported_tp_worlds_draft_mode_and_geometry_mismatches) {
     CHECK_EQ(p.shape_probe_ok, 1);
 }
 
+TEST(ernie55_chunks_moe_passes_at_256_rows_when_max_tok_is_larger) {
+    MetaKV mk = ernie55_meta();
+    RadBuilder b;
+    ernie55_encs(b);
+    RadBuildCtx ctx = ernie55_ctx(0, 2, 1024, 4096);
+    REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+    auto pre = kit(b, {}, { 600 });
+    auto ctxs = run_passes(b, ernie55::step, { pre.get() }, 0, 2);
+    CHECK_PASSES(b, ctxs);
+
+    int scatters = 0;
+    for (const RecIssue& is : ctxs[0]->issues) {
+        const RecOp* op = b.op_of(is.op);
+        REQUIRE(op);
+        if (op->op == "moe_scatter") {
+            ++scatters;
+            CHECK(is.opd[0].rows <= 256);
+        }
+    }
+    /* 42 MoE layers * ceil(600 / 256) = 42 * 3 = 126 scatter passes. */
+    CHECK_EQ(scatters, 42 * 3);
+}
+
 RAD_TEST_MAIN()

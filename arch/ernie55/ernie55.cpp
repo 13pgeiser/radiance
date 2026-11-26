@@ -33,6 +33,7 @@
 #include <arch/rad_block_ernie_moe.h>
 #include <arch/rad_block_ernie_dspark.h>
 #include <arch/rad_calib_full.h>
+#include "chat.h"
 #include <algorithm>
 #include <cstdio>
 #include <memory>
@@ -552,6 +553,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int ep_rank = g.rank < g.world ? g.rank : 0;
     m.moe_cfg.n_expert = kExperts / world;
     m.moe_cfg.expert_base = ep_rank * (kExperts / world);
+    m.moe_cfg.rows = 256;
     m.moe_cfg.reduce = world > 1;
     /* Probe the trunk's encoding from layer 1's latent-in projection. Block-FP8 and other non-IQ8R
      * trunks are refused by name with the IQ8R recipe. */
@@ -695,9 +697,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     }
     return RAD_OK;
 }
+inline const RadChatFormat* chat_format(const RadModelMeta*) { return ernie55_chat_format(); }
 } // namespace ernie55
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(ernie55)
+RAD_ARCH_CHAT_FORMAT(ernie55)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(ernie55, "ernie55", "", "0.1.0",
