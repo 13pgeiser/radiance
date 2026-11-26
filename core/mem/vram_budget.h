@@ -65,6 +65,7 @@ struct VramFacts {
      * per queue on an R9700, 8x the ring). */
     int     n_queues    = 0;
     int64_t queue_bytes = 0;
+    int64_t queue_scratch = 0;   /* resident queue scratch (rad_dev_resident_scratch_bytes), once a card */
     /* The next-layer expert prefetch's ring and buffers (xprefetch.h), when enabled; its stream is
      * one of `n_queues`. */
     int64_t prefetch    = 0;
@@ -127,6 +128,15 @@ struct VramBudget {
     int64_t host_pinned = 0;          /* pinned host pools charged to that ledger */
     std::string report;       /* the block the engine prints at startup */
 };
+
+/* The reserve for a rank's actual card, falling back to the model-wide flag. A fleet card
+ * override replaces the flag rather than adding to it. */
+int64_t vram_budget_headroom_mib(const Config& cfg, size_t rank);
+
+/* Extra MiB a rank can safely give its expert weights while preserving every card's own reserve
+ * and the common KV split. Zero for a fleet broker claim. */
+int64_t vram_budget_rank_spare_mib(const Config& cfg, const std::vector<VramFacts>& per_rank,
+                                   size_t rank);
 
 /* Writes cfg.vram_weights_mib / cfg.vram_kv_mib, the one number every downstream consumer reads
  * (an uneven world's cheaper rank re-splits it with vram_budget_rank_split). Takes the smallest

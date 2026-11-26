@@ -42,8 +42,8 @@ here is such a choice.
   an activation format share one key: `bf16`, `f16`/`fp16`, `f32`/`fp32`, `u8`, `fp8_e4m3`,
   `fp8a8`, `fp8a8f32`, `fp8a16`, `i8a8`, `i8a8h`, `w4`, `w4a8`, `w4a8_asym`, `w4a8h`, `w8a8`,
   `w4a16`, `w8a16`, `w2a8`, `mxfp4a8`, `m2xfp4`, `w5a16`, `w4a16_asym`, `w5a8i8`, `w4a8i8_asym`,
-  and the codebook expert forms `w4nla8h`, `w4nl64a8h`, `w4nl32a8h`, `w5nl64a8h`
-  (`docs/MOE-W4.md`).
+  and the codebook expert forms `w4nla8h`, `w4nl64a8h`, `w4nl32a8h`, `w5nl64a8h`, `w6nl64a8h`
+  (`docs/MOE-W4.md`, `docs/MOE-W6.md`).
   - `w4a8h` is `w4a8` with a `group`-wide Walsh–Hadamard along K baked into the stored weight
     (`docs/MOE-W4.md`).
   - `i8a8` is an i8 weight with a bf16 scale per (row, 128 of K) against an int8 activation on
@@ -621,7 +621,8 @@ second of a clip apart and attends in windows of eight seconds:
 | `quant_act_i8g` | `M`(range) `n` `group` `dtype` | `x` → `q`, `scale` |
 | `had_quant_act_i8` | `M`(range) `n` `group` `dtype` | `x` → `q`, `scale` |
 | `rmsnorm_had_quant_i8` | `M`(range) `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
-| `gated_had_quant_i8` | `M`(range) `n` `group` `dtype` `act`:str/opt `mode`/opt | `a`, `b`? → `q`, `scale` |
+| `gated_had_quant_i8` | `M`(range) `n` `group` `dtype` `act`:str/opt `mode`/opt `gate_cap`:f64/opt `up_cap`:f64/opt | `a`, `b`? → `q`, `scale` |
+| `gated_quant_i8` | `M`(range) `n` `group`(default 128) `dtype` `act`:str/opt `mode`/opt `gate_cap`:f64/opt `up_cap`:f64/opt | `a`, `b`? → `q`, `scale` (one per group) |
 | `dequant` | `M`(range) `n` `group` `dtype` | `q`, `scale` → `y` |
 | `gram_accum` | `M`(range) `n` `group` `dtype` `upper`/opt | `a`, `a_scale`?, `h`:inout |
 
@@ -658,9 +659,13 @@ not slow. `libref/ref_quant.cpp` is the definition.
   swapped), so `n` is a multiple of 16. `group` sizes `asum`, each row's code sums per `group`
   columns, group-major `[n/group][ceil(M/16)*16]`, which an asymmetric weight grid needs to remove
   its zero point. Rows past `M` are not written.
-- **The `had_*` int8 forms**: `group` is the Walsh–Hadamard rotation width (libr4d's `had`), and
-  the int8 scale is per row, carrying the `1/sqrt(group)` normalisation. The rotation is what makes
-  one scale per row viable, so its width and the scale granularity cannot be the same number.
+- **The `had_*` int8 forms** (`had_quant_act_i8`, `rmsnorm_had_quant_i8`, `gated_had_quant_i8`):
+  `group` is the Walsh–Hadamard rotation width (libr4d's `had`), and the int8 scale is per row,
+  carrying the `1/sqrt(group)` normalisation. The rotation is what makes one scale per row viable,
+  so its width and the scale granularity cannot be the same number. The codes are stored in the
+  step order `quant_act_i8` uses (column `c` at byte `i8_step_pos(c)`, bits 2 and 3 of `c`
+  swapped), which is the order every card kernel of these ops writes; `n` is a multiple of 16.
+  The `_i8g` forms are row-major and are not affected.
 - **The rotated E4M3 form** (`hc_read`'s `rq`, `rscale`): `group` is both. It
   serves a four-bit MoE expert whose scale grid is already one bf16 per (row, 128 of K); a rotation
   of the same 128 lines the two up, so the scale is per group, `[M, n/group]` as for
@@ -688,6 +693,21 @@ per-rank `n`.
 `gated_had_quant_i8` takes the gate and up as two operands (libr4d's form), or one fused `gate_up`
 `[M, 2n]` with the gate first as `a` and `b` absent. `mode` is libr4d's integer spelling of `act`
 and is optional.
+
+`act` is `silu`, `sigmoid`, or `situ`. `situ` is Inkling 2's expert activation:
+`gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / ucap)`, the sigmoid on the raw gate, with
+`gate_cap` and `up_cap` optional and 0 (or absent) meaning no softcap on that side.
+
+`gated_quant_i8` is `gated_had_quant_i8` without the rotation: the same gated product (SiTU
+included), quantised per `group` contiguous elements (default 128) against one f32 scale each,
+written as `quant_act_i8g` writes them. It exists for the NVFP4 experts' down projection, which
+reads int8 activation codes with an f32 scale per (row, 128). The rotated op and this one share
+the gate, up, and cap conventions; only the rotation and the scale granularity differ.
+
+libr4d serves `gated_quant_i8` in one kernel (`r4d_gated_quant_i8.hip`), one workgroup a row at any
+row count, each group evaluated twice (once for its absmax, once for its codes) rather than staged,
+so it has no limit on `n`. Its codes are row-major, as above. The caps are refused with `silu` or
+`sigmoid`, as the rotated device op refuses them: a cap the caller asked for is never dropped.
 
 ### The fp8 fusions
 
@@ -723,6 +743,7 @@ for it. `residual` present is the `fused_add_rms_norm` form.
 |---|---|---|
 | `had_quant_act_i8g` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `gated_had_quant_i8g` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
+| `swiglu_clamped_had_quant_i8g` | `M` `n` `limit`:f64 `group` `dtype` | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `rmsnorm_had_quant_i8g` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `gate_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate`, `x` → `q`, `scale`, `out_bf16`? |
 | `gate_had_quant_i8g` | `M` `n` `group` `dtype` `act`:str/opt | `gate`, `x` → `q`, `scale`, `out_bf16`? |
@@ -742,6 +763,13 @@ one launch for a norm read by three projections (q, k and v), and none between t
 the down projection. `out_bf16` receives the unrotated value, for a bf16 consumer. `n` is a
 multiple of `group`. A rotated code read as a plain one, or the reverse, gives a model that runs
 and is wrong, so these are separate ops.
+
+`swiglu_clamped_had_quant_i8g` is `swiglu_clamped` with `had_quant_act_i8g`'s quantiser on its
+pass: each element is `swiglu_clamped`'s value at `limit`, rounded to bf16, then the `group`-wide
+rotation and int8 codes per (row, `group`), byte-identical to the pair. `group` is 128 or 256 and
+`n` a multiple of it. plugin/glm serves it (device and host rows); GateQuantFP8 issues it for a
+clamped gate feeding a rotated int8 pair only where a loaded library declares it, and otherwise
+runs the pair.
 
 `gate_had_quant_i8g` is `gate_quant_fp8`'s product (the gate in its own operand: a gated
 attention's gate is a column slice of the `[q|gate]` projection) with `had_quant_act_i8g`'s
@@ -796,6 +824,12 @@ may not have arrived.
 a transformer already has. `gemm_nt_q`'s `dtype` names the operand combination, so one op covers
 every quantised format and an architecture plugin that changes quantisation changes one string, not
 its op names.
+
+`gemm_nt` at `dtype` `bf16x12` takes as `b` every plane of a `bf16x12` weight, libquant's lossless
+packing of a bf16 weight in 12.25 bits a value (`docs/TOOLS.md`), and its `y` is `bf16`'s over the
+decoded weight. libr4d's rows rebuild each value bit for bit (the prefill row into its scratch, for
+`gemm_bf16_nt_tiled`) and run the bf16 rows' arithmetic, so at the same split their bytes are
+`gemm_bf16_nt_m64`'s. No host library serves it.
 
 `gemm_nt_q` takes the activation scales as an operand because the quantiser produced them; a kernel
 that folds dequantisation into its epilogue still receives them. Being a quantiser's amax over its
@@ -945,10 +979,13 @@ the count from `tail`, as a GEMM takes its M from its operands.
 
 | op | params | operands |
 |---|---|---|
-| `prefetch` | `bytes` | `w`w |
+| `prefetch` | `bytes` `blocks`/opt | `w`w |
 
 Reads the first `bytes` of a weight's stored form and writes nothing, so a kernel that streams the
-weight next finds those bytes in the on-die cache (64 MB on gfx1201). It is issued beside a
+weight next finds those bytes in the on-die cache (64 MB on gfx1201). `blocks` is the number of
+workgroups reading where the architecture measured its own (the read holds wave slots and queues
+its loads in front of the kernels it runs beside, so the best count depends on them); absent or 0
+it is the kernel's `nb` axis. It is issued beside a
 collective that leaves the card's memory idle: on the second lane (`rad_lane`), or, where launches
 chain (`rad_chain_on`), as its chained form on the same lane right behind the GEMM before the
 collective, which waits for that GEMM only and does not hold the collective. A plain read on the
@@ -962,6 +999,7 @@ as the weight's GEMM stored them and claims no form. It changes no value.
 | `attn_paged` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out` |
 | `attn_paged_anchor_window` | same parameters as `attn_paged` | same operands as `attn_paged` → `out` |
 | `attn_paged_sink` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`?, `sinks`w → `out` |
+| `attn_paged_rel` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt `d_rel` `extent` | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`?, `r`, `rel_proj`w, `sink` → `out` |
 | `attn_dense` | `M`(range) `head_dim` `gqa` `causal` `dtype` `scale`:f64/opt `max_seqlen`/opt `window`/opt `cu_div`/opt `block`/opt `window_right`/opt | `q`, `k`, `v`, `cu_seqlens` → `out` |
 | `attn_cross` | `M`(range) `head_dim` `gqa` `causal` `dtype` `scale`:f64/opt | `q`, `k`, `v`, `cu_seqlens`, `cu_k` → `out` |
 | `attn_na3d` | `M`(range) `head_dim` `kt` `kh` `kw` `dtype` `scale`:f64/opt | `q`, `k`, `v`, `geom` → `out` |
@@ -986,9 +1024,31 @@ carries no value, so `out = Σ_j p_j v_j` with `p_j = exp(s_j) / (Σ_k exp(s_k) 
 with no visible key stays zero. It has its own name so that no `attn_paged` kernel which does not
 know the operand can be chosen for it (LiLiCorr's drafter, and gpt-oss's sinks have the same form).
 
+**`attn_paged_rel`** is Inkling 2's attention: `attn_paged` with a relative-position bias on each
+score, and a sink logit that belongs to each query row and head rather than to the head. Its
+operands are `r` `[M, n_head, d_rel]` (bf16 or f32, read at q's row layout, so a column slice of a
+wider row is read at its own pitch) and `rel_proj` `[d_rel, extent]` (a weight, bf16 or f32), then
+`sink` `[M, n_head]` (f32 or bf16). With p_i the position of query row i and p_j the position of
+key j, as attn_paged numbers them (`seqused[s] - q_len + i`), and d = p_i - p_j:
+
+    bias      = Σ_c r[i,h,c] · rel_proj[c, d]      for 0 <= d < extent, else 0
+    logit_j   = scale · (q_i,h · k_j) + bias       the bias is not scaled
+    out_i,h   = Σ_j exp(logit_j) v_j / (exp(sink_i,h) + Σ_j exp(logit_j))
+
+Visibility is attn_paged's (causal, and `window`, measured as there); a non-causal key with d < 0
+takes no bias. The maximum is taken over the logits and the sink, the arithmetic is f32, and the
+output rounds once to its dtype. A row with no visible key is zero, sink or not. The bias is a
+function of the distance alone and is computed from `r` and `rel_proj` per key (`d_rel` multiply-
+adds), so no `[M, n_head, extent]` table exists. The model's shape is `d_rel` 16, `extent` 1024,
+head_dim 128, gqa 3 over 8 KV heads, with `window` 1024 on the local layers and 0 on the full ones.
+Kernels: libref (the oracle), libavx (online softmax over each row's keys) and libr4d's
+`attn_rel_h128_gqa{1,2,3,4,8}_{bf16kv,i8kv}`, each one plain kernel for every q_len; the int8 cache
+is the attn_paged layout with its per-slot f16 scales.
+
 **`attn_paged`**'s band is `q_len`, not `M`: one query row at decode, `1 + n_spec` at a speculative
 verify, thousands in a prefill chunk, and libr4d has a different kernel for each band.
-`attn_paged_anchor_window` has the same layout but different visibility: the first query position
+`attn_paged_anchor_window` (libr4d: head_dim 128 at gqa 1 and 3, 256 and 512 at gqa 1/2/4/8) has the
+same layout but different visibility: the first query position
 in each sequence is the shared anchor for every query row, with the lower-bound predicate
 `anchor - key < window`; causal mode additionally masks keys after the anchor. It is a distinct op
 name so an older plugin cannot silently interpret this as per-query `attn_paged`.
@@ -2289,7 +2349,11 @@ one or two rows, which is nearly every run of a decode step, dots each decoded v
 activation byte and uses no WMMA tile; a longer run transposes each decoded unit once and
 multiplies it against every 16-row token tile it reaches. Inside the decode band the grid is
 (tile, run) over at most sixteen rows a block; above it a run map in the op's scratch gives a
-block up to 64 rows of one expert, so a prefill chunk decodes each expert's tiles about once. A
+block up to 64 rows of one expert, so a prefill chunk decodes each expert's tiles about once. From
+a mean of 32 routed rows an expert (a pass of 1639 tokens at 512 experts and top 10) the 4-bit
+form's map is packed at 128 rows an entry and a block multiplies eight token tiles a decode; a
+run's remainder of one or two rows past whole 64s keeps its own entry, so the bytes are the run
+map's. A
 class's rows are whole trellis runs in each part, so a gate_up split in 128-row blocks between
 ranks takes `tcq_rows=128`. The output is the product within f32 rounding.
 
@@ -2344,6 +2408,35 @@ E8M0 exponent per (row, 32 of K), typed `e8m0` or raw `u8`; either way a byte is
 an integer multiplier. `a` and `a_scale` are `quant_act_fp8`'s pair, and `group` is that
 activation's scale group, independent of the weight's 32-wide grid.
 
+**`moe_gemm_q` at `dtype=nvfp4a8i8`** is the NVFP4 expert (the ModelOpt and Inkling 2 form) against an
+int8 activation. `a` and `a_scale` are the int8 pair above, one f32 scale per (row, `a_group` of K)
+with `a_group` a multiple of 16 (`group` is its default). Each expert is three things, held in the
+planes the encoding `fp4_e2m1*fp8_e4m3[1x16]*f32[*x*]` names (abi/rad_encoding.h, `affine`):
+`codes` (`fp4_e2m1`, [N, K]: e2m1 nibbles, two a byte, element k in the low nibble of byte k / 2),
+`scale` (`fp8_e4m3`, one per (row, 16 of K)) and `scale.1` (`f32`, one per expert). `w` and `w_odd`
+take the codes as their plane alone (one plane is stored as it is); `w_scale` and `w_odd_scale` take
+the joined `scale,scale.1` form (abi/rad_planes.h). Element (n, k) of an expert is
+`e2m1(code) * e4m3(scale[n, k / 16]) * level`, where the level is the checkpoint's amax over its
+divisor (for Inkling 2, `amax[e] / denominator`). The e2m1 magnitudes are {0, 0.5, 1, 1.5, 2, 3, 4, 6},
+so twice them are the integers {0, 1, 2, 3, 4, 6, 8, 12}, exact in int8, and the output is
+
+    y[i, n] = bf16( sum over 16-wide groups g of
+                    (sum over k in g of L(code[n, k]) * a[k]) * sa[k / a_group] * (e4m3[n, g] * level) / 2 )
+
+with L the doubled e2m1 level (sign from bit 3; code 8 is negative zero). The 16-wide sums are exact
+integers; libref folds them in the order `(sub * sa) * sb` with `sb` the scale times its level, and
+libr4d folds the same products in f32 per group (no WMMA: the kernel is a column per thread, one
+block a sorted row, and takes no run map, so it serves every band). No rotation: the checkpoints are
+unrotated, and the `h` forms' fwht128 lives in the stored weight and the activation's producer, neither
+of which this dtype uses, so the GEMM applies none.
+
+libref and libavx read the codes through the codebook path (u4 codes into the sixteen e2m1 levels,
+`kE2m1Table`, `kCbE2m1`) and the scale view as any codebook scale view, so one tile serves the
+codebook forms and this one. libr4d stores the codes as they are and the scale view as a blob per
+expert: N rows of K / 16 E4M3 bytes, then one row whose first four bytes are the level (rank-2
+`[N + 1, K / 16]` U8; `r4d_layout.cpp`, `nvfp4`). K is a multiple of 64 so the level is four-aligned.
+A scale or level that is NaN is refused at import (`import_expert`), not read.
+
 **`moe_gemm_q_mod4`** is the same GEMM over four classes by the expert's number mod 4. `w`/`w_scale`
 hold class 0 at `[N, K]` and `w_q`/`w_q_scale` class `q` at `[N_q, K_q]` (defaulting to `N`, `K`);
 expert `e` is entry `e / 4` of class `e % 4`, so class `q` holds `ceil((n_expert - q) / 4)` of them.
@@ -2354,8 +2447,9 @@ divides a table op's weights over its table operands by count alone, so the oper
 class count. Everything else (`parts`, the zero fill, `a_order`) is `moe_gemm_q`'s, and the weight
 list is class 0's codes and scales, then class 1's, 2's and 3's.
 
-**The codebook forms** (`w4nla8h`, `w4nl64a8h`, `w4nl32a8h`, `w5nl64a8h`; `docs/MOE-W4.md`) hold
-u4 or u5 codes into an f32 table of 16 or 32 levels, declared as one view over the planes
+**The codebook forms** (`w4nla8h`, `w4nl64a8h`, `w4nl32a8h`, `w5nl64a8h`, `w6nl64a8h`;
+`docs/MOE-W4.md`, `docs/MOE-W6.md`) hold u4, u5 or u6 codes into an f32 table of 16, 32 or 64
+levels, declared as one view over the planes
 `codes,table`, and a scale per (row, group of K): bf16 per 128, or E4M3 per 64 or 32 declared with
 its fixed f32 level as `scale,scale.1`. Element (n, k) of an expert is `table[code] * scale`, times
 `scale.1` where there is one. The encoding's `fwht128` is in the stored weight and in the
@@ -2363,7 +2457,8 @@ activation its producer writes rotated (`hc_read`'s `rq`, or `had_quant_act_i8g`
 `a8i8h` names), so the GEMM applies none. On the host, a view of several
 planes is stored in the joined form of `abi/rad_planes.h`; libref's and libavx's hooks accept
 exactly the planes `dtype` names (code width and table length, scale dtype and group, `fwht128`)
-and refuse any other selection at declare with `RAD_E_DTYPE`. libref computes the form as
+and refuse any other selection at declare with `RAD_E_DTYPE`; libavx has no `w6nl64a8h` form.
+libref computes the form as
 `gemm_nt_q` does: per weight group the sub-sum of table values times activation codes, then
 `(sub * sa) * sb` with `sb` the scale times its level. The logical form the oracle and rad-kbench
 pass (table entries for codes, scale products for scales) goes through the same chain, bit for
@@ -2611,6 +2706,7 @@ device code.
 | op | params | operands |
 |---|---|---|
 | `ar_rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
+| `ar_rmsnorm` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `y` |
 | `ar_rmsnorm_had_quant_i8g` | `M` `n` `eps`:f64 `group` `world_size` `dtype` `wadd`:f64/opt `wire`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `ar_rmsnorm_quant_i8` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt `sp`/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
 | `ar_rmsnorm_quant_i8g` | `M` `n` `eps`:f64 `world_size` `dtype` `wadd`:f64/opt | `x`:inout, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`?; `w_post`w?, `scalar`w? |
@@ -2626,6 +2722,9 @@ the message and the input, and the reduced sum lands in it.
 `x` and the residual are the same bytes, and the codes are int8 for a weight at `i8a8h`.
 `ar_rmsnorm_quant_i8g` is `ar_rmsnorm_quant_i8` with `rmsnorm_quant_i8g`'s quantiser, at two
 ranks, with no `sp`; `out_bf16` may be `x`'s buffer, which then ends holding the norm output.
+`ar_rmsnorm` is `ar_rmsnorm_quant_fp8` with no quantiser, for blocks whose linears read the bf16
+norm output: `x` and the residual are the same bytes, `y` is `out_bf16`, and the whole is
+`all_reduce` + `add` + `rmsnorm`. Exact wire only, so it has no `wire`.
 
 `sp` on `ar_rmsnorm_quant_i8` (0 when absent) lets a row split the all-reduce around the
 junction: reduce-scatter, the junction on the rows this rank owns (`M` split evenly over the
@@ -2644,7 +2743,13 @@ output feeds a gated residual rather than a norm; `y` is inout as `x` is above. 
 wires, one op per wire: a caller declares the rotated form beside the exact one and issues whichever
 the step's message goes out on, and `wire` 6 is 6 at every size. A caller states `wire` 0 on the
 exact form rather than omitting it: a row that serves one wire says so with a constraint on `wire`,
-and a constraint on an absent key does not hold.
+and a constraint on an absent key does not hold. The two-rank exact row (and `ar_gather_hc_write`'s)
+over P2P carries a message of 512 KiB or more with its push coded at about 12.1 bits a value,
+losslessly: the peer decodes the bf16 words the plain push would have carried, so `y` and `h` are
+the same bytes (docs/GUIDE.md §4.7). The form needs a message
+of whole 256-value waves and leaves the others, and the host-mailbox twins, plain. From 4 MiB (the
+gather form from 6 MiB) the coded push runs staged: each block's range in parts with their own
+handshake, the fold of one part beside the push of the next, the same bytes.
 
 `ar_gather_hc_write` is `moe_gather` followed by `ar_hc_write`: the gather's output is the message,
 so the gather half writes `y` before it is reduced in place, and the five gather operands and `act`
@@ -2683,6 +2788,8 @@ whole form elsewhere (the host mailbox included), which keeps every promise `sp`
 | `ple_conv` | `M`(range) `n` `width` `dilation` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `resid`?, `cache_idx`?, `has_init`?, `num_accepted`? → `y` |
 | `ple_conv_bias` | `M`(range) `n` `width` `dilation` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `resid`?, `cache_idx`?, `has_init`?, `num_accepted`?, `b`w → `y` |
 | `causal_conv1d` | `M`(range) `n` `width` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `cache_idx`?, `has_init`?, `num_accepted`? → `y` |
+| `sconv_res` | `M`(range) `n` `width` `heads` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `dyn`?, `cache_idx`?, `has_init`?, `num_accepted`? → `y` |
+| `l2_clip` | `M` `n` `group` `threshold` `dtype` `floor`? `alpha`? | `x`, `w`w?, `positions`?, → `y` |
 
 `logits_gemm` is separate from `gemm_nt` because `lm_head` is its own access class
 (`RAD_ACCESS_VOCAB`) and because the sampler fuses against it: under the distributed top-k a rank
@@ -2969,6 +3076,36 @@ are `ple_conv`'s at dilation one, so an architecture issues it the same way, onc
 rows with `num_accepted` and once over its prefill rows without. libr4d, libref and libavx each
 serve both ops from one implementation.
 
+### `sconv_res`
+
+    y[t][c] = ( x[t][c] + sum_{lag=0}^{k-1} (w[c][k-1-lag] + dyn[t][c / (n/heads)][lag]) * x[t-lag][c] )
+              / sqrt(m*k + 1),        k = width, m = 2 with dyn, else 1
+
+Inkling 2's short convolution with its residual. It is `causal_conv1d`'s depthwise causal window with
+two changes: the input is the residual, so there is no `resid` operand, and the sum is scaled. `w`
+is causal_conv1d's layout, `[n, k]`, with `w[c][k-1]` multiplying the current input. A sequence
+starts on zeros, as `causal_conv1d`'s does, and the window, `has_init`, `cache_idx` and
+`num_accepted` are its contract unchanged: one issue over a sequence's decode rows with
+`num_accepted`, one over its prefill rows without.
+
+- `dyn` is the optional input-dependent part, `[M, heads*k]`, row `t` holding `heads` blocks of `k`
+  taps (column `head*k + lag`). Channel `c` takes head `c / (n/heads)`, so `n` must be a multiple of
+  `heads`. `heads` is a parameter and 0 means there is no `dyn` operand; the two must agree, and the
+  op refuses a mismatch (`RAD_E_INVAL`). Inkling 2 issues the dynamic form at `n` 1024 with 8 heads
+  of 128 (the K and V streams of a full-attention layer) and the plain form at `n` 2304 and 1024.
+- `m` counts the tap sources: 2 with `dyn`, 1 without, so the scale is `sqrt(2k+1)` with `dyn`
+  (3 at k = 4) and `sqrt(k+1)` without (`sqrt(5)` at k = 4).
+- Rounding: f32 inside, one rounding to the output dtype, the sum divided by the scale in f32.
+
+**One state per stream.** A layer keeps four of these convolutions (K, V, the attention output and
+the MLP output), each with its own history, and their channel counts differ. The state is
+`[n_slots, n, state_len]` with the stream's own `n`, so an architecture gives each stream its own
+state tensor and issues the op once per stream over the same `cu`, `cache_idx`, `has_init` and
+`num_accepted`. A channel offset into a shared tensor is also valid: libref and libr4d read the
+state's strides, so a view `[n_slots, n_stream, state_len]` whose slot and channel strides are the
+parent's serves it. libavx reads the state dense, as `ple_conv` does, so it takes one tensor per
+stream and no view.
+
 ## Sampling
 
 Every sampler is a kernel, not a host lift. `rad-kbench` checks the device samplers against a host
@@ -2995,10 +3132,11 @@ resolutions of one op. The one exception is `sample_chain` (below).
 | `sample_logprobs` | `M`(range) `n_vocab` `k` `vocab_off`/opt | `logits`, `params`? → `stats` |
 | `mtp_couple_propose` | `M`(range) `n_vocab` `round` `max_rounds` | `idx`:inout, `val`, `seq_ids`, `draw` → `state`:inout |
 | `mtp_couple_verify` | `M`(range) `n_cand` `n_vocab` | `cand_idx`, `cand_val`, `params`, `state` → `token`:inout |
+| `mtp_trav_verify` | `M`(range) `n_cand` `n_vocab` | `cand_idx`, `cand_val`, `params`, `state` → `token`:inout, `topo` |
 | `dflash_couple_propose` | `M`(range) `steps` `top_k` `rank` `n_vocab` `anchor_stride` `max_rounds` `q_temp`:f64/opt | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w, `seq_ids`, `draw`, `tokens`:inout → `state`:inout |
 
-`mtp_couple_propose`, `dflash_couple_propose` and `mtp_couple_verify` are the speculative coupling
-(`draft-coupling: on`), and nothing else in the engine knows about coupling. Turning coupling on
+`mtp_couple_propose`, `dflash_couple_propose`, `mtp_couple_verify` and `mtp_trav_verify` are the
+speculative coupling (`draft-coupling: on`), and nothing else in the engine knows about coupling. Turning coupling on
 requires a linear chain of drafts: a serial head's rounds, or a block drafter whose architecture
 declares the coupled walk (DFlash2); no drafter, or a block drafter without the walk, is refused at
 bringup, because neither has a per-round draw to couple. The `spechub` plugin ships every row and
@@ -3017,7 +3155,20 @@ token the target itself drew at that position, and otherwise the token is a draw
 residual `(P - Q)+`. Both use 53-bit uniforms at `params.pos`; a row whose state is not bound to
 that seed and position keeps the ordinary token. `P` is FP64-normalised where `sample_pick` is
 FP32/24-bit, so a coupled row realizes the ideal filtered target law and is **not** seed-identical
-to the ordinary pick.
+to the ordinary pick. A state whose `blk` is at least 1 is the first row of a block, which the same
+op decides together with the rows after it (`draft-verify: block`, Block Verification, arXiv
+2403.10444, abi/rad_mtp_block.h): the workgroup of its round-1 row writes the tokens of rows 0 ..
+tau and the block's other rows return.
+
+`mtp_trav_verify` replaces `mtp_couple_verify` under `draft-verify: traversal` (Traversal
+Verification, arXiv 2505.12398, abi/rad_mtp_traversal.h). Its sixth operand `topo` is `[M, 2]` int32
+per sampled row: the parent's row in the step (-1 for a request's first row, the root of its tree)
+and the row's own draft token; the rows of a request are contiguous, root first, parents before
+children. One workgroup a request, on its root row, decides the whole request: the target's law of
+each row as integer masses of a fixed-point exponential, the walk from the last draft back to the
+first in FP64, and the tokens of the accepted path and the final token written into `token`. Rows
+whose state is not eligible are leaves and keep the ordinary token. Any `n_cand`. The kernel has no
+scratch segment. It emits the same law as the row-wise verify and accepts at least as many drafts.
 
 `dflash_couple_propose` is DFlash2's block walk sampled (abi/rad_spechub.h,
 `rad_dflash_couple_step`). It runs right after `dflash_select` over the same lattice, one workgroup a
@@ -3452,6 +3603,16 @@ not the latent width (GLM: `1/sqrt(256)` against a latent of 512). `kv_dtype`, w
 cache's dtype and may differ from `dtype`: `fp8_e4m3` is a cache `kv_store` wrote at its default
 descale of 1, so each code is read as the value itself.
 
+The host implementations also read `kv_dtype=i8`: `latent_dim` D must be even and the cache is
+`[pages, 1, block_size, D+4]` bytes per row. The first D bytes are signed int8 codes; the next two
+bytes are an f16 scale for channels `[0,D/2)`, followed by an f16 scale for `[D/2,D)`. This is
+`kv_store`'s ordinary int8 layout at `head_dim=D/2`, with the two halves of the latent supplied as
+its K and V inputs. Each latent value is its signed code times its half's scale in f32; **both**
+scales participate in QK and PV, and the softmax denominator is the sum of unscaled probabilities.
+Queries and outputs keep `dtype` and width D. The i8 row's channels are contiguous, but token/page
+pitches may contain padding. No BF16 rounding is inserted after dequantization. The device rows
+at `kv_dtype` `i8` are plugin/glm's (`plugin/glm/README.md`), not libr4d's.
+
 libr4d has three `mla_attn` rows, all at `latent_dim` 512, `block_size` 4 and up to 64 heads. The
 matrix row, `mla_attn_matrix_bf16`, ranks above the wave row and takes heads in multiples of 8: the
 heads are the WMMA tile's rows, so all of them share each latent load, and the probabilities enter
@@ -3531,6 +3692,7 @@ candidates, and what enters the head from the trunk.
 |---|---|---|
 | `dflash_markov_greedy` | `M` `steps` `rank` `n_vocab` `anchor_stride`/opt `dtype` | BF16 `logits`, `anchor`, `pred`w, `succ`w → `tile_scores`, `tile_tokens`, `tokens` |
 | `dflash_markov_greedy_f32` | `M` `steps` `rank` `n_vocab` `anchor_stride`/opt `dtype` | F32 `logits`, `anchor`, `pred`w, `succ`w → `tile_scores`, `tile_tokens`, `tokens` |
+| `dspark_rnn_markov_greedy` | `M` `steps` `rank` `n_embd` `n_vocab` `softcap` `anchor_stride`/opt `dtype` | F32 `logits`, BF16 `hidden`, BF16 `frnn`, `anchor`, `w1`w, `rnn_w`w, `rnn_b`w, `fold_w`w, `fold_b`w → `scratch`, `tile_scores`, `tile_tokens`, `tokens` |
 
 `dflash_markov_greedy` implements the DSpark full-vocabulary greedy walk, not DFlash2's
 candidate-lattice selector. For every position it adds `sum_r pred[previous,r] * succ[token,r]`
@@ -3543,6 +3705,27 @@ pinned llama.cpp reference also uses F32 base logits, but reduction orders may d
 argmax chooses the last equal maximum; its GPU reduction uses a backend-specific order. This op's
 lower-id tie rule is not a claim of reference tie equivalence. Near-tie proposal equivalence is
 therefore not established.
+
+`dspark_rnn_markov_greedy` is Inkling 2's recurrent Markov head (`markov_head_type: rnn_hidden`,
+`arch/common/rad_block_dspark_inkling.h`). Per sequence a rank-R state starts at zero and the
+predecessor at the anchor (`anchor[m * anchor_stride]`); at draft position l, with `rnn_w` the
+[3R, 2R + 2E] projection whose columns are [state, w1[previous], hidden, frnn]:
+
+```
+ctx[l]  = rnn_b + rnn_w[:, 2R:] @ [hidden[m*steps + l], frnn[m]]       f32, once per position
+raw     = ctx[l] + rnn_w[:, :2R] @ [state, w1[prev]]                     f32
+gate    = bf(sigmoid(bf(raw[0:R]))),  cand = bf(tanh(bf(raw[R:2R]))),  out = bf(raw[2R:3R])
+state   = bf(bf(gate * state) + bf(bf(1 - gate) * cand)),  latent = bf(tanh(out))
+score_v = bf(softcap * tanh(bf(bf(logits[l, v]) + bf(fold_b[v] + latent . fold_w[v])) / softcap))
+prev    = argmax_v score_v over [0, n_vocab), NaN as -inf, ties to the lower id
+```
+
+`bf` rounds to bf16 where each torch op of the reference does (vLLM `models/inkling2`), and the f32
+`logits` are rounded once as the reference's bf16 GEMM output is. `fold_w`/`fold_b` are the lm_head
+times `hidden_out` (and its bias), derived at convert (`RAD_MAP_MATMUL`). `scratch` is
+[M, steps * 3R + 2R] f32: each sequence's contexts, then its final state and latent; the tile planes
+are the device's vocabulary reduction, as for `dflash_markov_greedy`. Steps 1..16, rank a multiple
+of 32 up to 512.
 
 ### DFlash2
 
@@ -3636,6 +3819,33 @@ the anchor's outgoing one (`aout`) as `v / max(|v|, eps)`, scores `start[j] = sc
 and `pair[s][i][j] = scale * out[s][i] · in[s + 1][j]`, and walks greedily from the start, the first
 index winning a tie: `tokens[m][s] = cand[m * steps + s][p_s]`. `scores` `[M, steps, k, k]` is the
 score tensor vLLM builds (row 0 the start for every `i`), for checking.
+
+### Block attention residuals (Inkling 2)
+
+| op | params | operands |
+|---|---|---|
+| `attn_res_mix` | `M`(range) `n` `n_state` `n_query` `dtype` `eps`:f64 | `states`?, `cur`, `addend`?, `query`w, `w`w? → `y` |
+
+Inkling 2's AttnRes is a softmax over depth: a token's residual stream is not the last block's
+output but a learned mixture of every block's, so each layer reads its input through a query.
+`states` `[n_state, M, n]` holds the earlier blocks' outputs, `cur` `[M, n]` the current stream,
+and `addend`, when present, is added to `cur` before anything else. `n_state` may be 0, in which
+case `states` is absent and the depth is `cur` alone.
+
+The values of row `t` are `V = [states[0][t], .., states[n_state-1][t], cur[t] + addend[t]]`, each
+rms-normalised without a gain: `v_hat = v * rsqrt(mean(v^2) + eps)`. For each query `q` (`query` is
+`[n_query, n]`), with `p = softmax_i((v_hat_i . query[q]) / sqrt(n))` over the depth,
+`m = sum_i p_i v_hat_i`, and `y[q][t] = m` when `w` is absent, or `rms(m) * w[q]` when it is present
+(`w` is `[n_query, n]` as well, the caller's post-norm gain). `y` is `[n_query, M, n]`, or `[M, n]`
+when `n_query` is 1, which a caller trims to the step's rows. Rows are `cur`'s, `M` a ceiling. Everything is
+f32 and `y` is rounded once to its dtype. The scores and the mixed values both read the normalised
+form, as the Inkling 2 reference does; the unnormalised states are never mixed.
+
+`states` is the first `n_state` planes of a caller's `[max_blocks, max_tok, n]` buffer, so a plane is
+`states.stride[0]` from the next, and a row `states.stride[1]` from the next row in a plane; only the
+last axis must be dense. `cur`, `addend` and `y` take their row pitch from their own strides in the
+same way. `query` and `w` are f32 whatever the activations are. The model's shapes are `n` 2304,
+`n_state` 0 to 8, `n_query` 1, 3 or 4, `eps` 1e-6, bf16 states.
 
 ### `mtp_enter`
 

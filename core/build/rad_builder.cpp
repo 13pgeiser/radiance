@@ -1046,21 +1046,28 @@ int Builder::decl_name_map(const RadNameMap* m) {
     }
     if (m->mode != RAD_MAP_COPY && m->mode != RAD_MAP_CONCAT && m->mode != RAD_MAP_WNORM &&
         m->mode != RAD_MAP_ROWS && m->mode != RAD_MAP_TRANSPOSE && m->mode != RAD_MAP_EMA &&
-        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS) {
+        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MATMUL &&
+        m->mode != RAD_MAP_SOFTMAX) {
         err(RAD_E_INVAL, "name map for '%s': unknown mode %d", m->declared, m->mode);
         return RAD_E_INVAL;
     }
-    if ((m->mode == RAD_MAP_WNORM || m->mode == RAD_MAP_EMA) && m->n_src != 2) {
+    if ((m->mode == RAD_MAP_WNORM || m->mode == RAD_MAP_EMA || m->mode == RAD_MAP_MATMUL) &&
+        m->n_src != 2) {
         err(RAD_E_INVAL, "name map for '%s': a %s map names two sources (%s), not %d",
-            m->declared, m->mode == RAD_MAP_EMA ? "codebook" : "weight-norm",
-            m->mode == RAD_MAP_EMA ? "the embedding sums and the cluster usage"
-                                   : "the magnitude and the direction", m->n_src);
+            m->declared,
+            m->mode == RAD_MAP_EMA ? "codebook" : m->mode == RAD_MAP_MATMUL ? "product"
+                                                                            : "weight-norm",
+            m->mode == RAD_MAP_EMA      ? "the embedding sums and the cluster usage"
+            : m->mode == RAD_MAP_MATMUL ? "the left and the right factor"
+                                        : "the magnitude and the direction", m->n_src);
         return RAD_E_INVAL;
     }
-    if ((m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_TAP || m->mode == RAD_MAP_COLS) &&
+    if ((m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_TAP || m->mode == RAD_MAP_COLS ||
+         m->mode == RAD_MAP_SOFTMAX) &&
         m->n_src != 1) {
         err(RAD_E_INVAL, "name map for '%s': a %s map names one source, not %d", m->declared,
-            m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column" : "transpose",
+            m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column"
+            : m->mode == RAD_MAP_SOFTMAX ? "softmax" : "transpose",
             m->n_src);
         return RAD_E_INVAL;
     }
@@ -1741,7 +1748,8 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
                          "length (%lld)", nm, (long long)d->max_text);
         return RAD_E_INVAL;
     }
-    if (d->fps_num <= 0 || d->fps_den <= 0 || d->frames_per_chunk <= 0 || d->frames_tail < 0 ||
+    if (d->fps_num <= 0 || d->fps_den <= 0 || d->frames_per_chunk <= 0 ||
+        d->frames_tail <= -d->frames_per_chunk ||
         d->latents_per_chunk <= 0 || d->latents_tail < 0 || d->dec_latents < d->latents_per_chunk ||
         d->min_chunks <= 0 || d->max_chunks < d->min_chunks || d->default_chunks < d->min_chunks ||
         d->default_chunks > d->max_chunks ||
@@ -1771,8 +1779,12 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
             (long long)d->max_aspect, (long long)d->default_width, (long long)d->default_height);
         return RAD_E_INVAL;
     }
-    if (d->sample_rate <= 0 || d->audio_rate <= 0 || d->sample_rate % d->audio_rate != 0 ||
-        d->audio_channels <= 0 || d->audio_latent_channels <= 0) {
+    const bool has_audio = d->audio_channels > 0;
+    if (has_audio ? (d->sample_rate <= 0 || d->audio_rate <= 0 ||
+                     d->sample_rate % d->audio_rate != 0 || d->audio_latent_channels <= 0)
+                  : (d->sample_rate != 0 || d->audio_rate != 0 || d->audio_channels != 0 ||
+                     d->audio_latent_channels != 0 || d->audio_out != RAD_NULL_HANDLE ||
+                     d->audio_streams != 0 || d->max_ref_audios != 0 || d->max_enc_samples != 0)) {
         err(RAD_E_INVAL, "declare_video_generator '%s': the soundtrack is out of range (%lld Hz "
                          "at %lld latents a second, %lld channels of %lld)", nm,
             (long long)d->sample_rate, (long long)d->audio_rate, (long long)d->audio_channels,
@@ -1781,7 +1793,8 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
     }
     /* Form 1 (LTX-2's FlowMatchEulerDiscrete) steps both modalities the same sigmas and reads
      * no per-modality shift. */
-    const bool shifts = d->sched_kind == 1 || (d->shift_video > 0.0 && d->shift_audio > 0.0);
+    const bool shifts = d->sched_kind == 1 ||
+                        (d->shift_video > 0.0 && (!has_audio || d->shift_audio > 0.0));
     if (d->default_steps <= 0 || d->max_steps < d->default_steps || !shifts || d->max_lanes <= 0) {
         err(RAD_E_INVAL, "declare_video_generator '%s': the sampler is incomplete (%lld steps by "
                          "default, %lld at most, shifts %g and %g, %lld lanes)", nm,
@@ -1789,9 +1802,19 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
             (long long)d->max_lanes);
         return RAD_E_INVAL;
     }
-    /* Form 0 counts grid points, form 1 evaluations. */
+    if (d->sched_kind == RAD_VIDEO_SCHEDULE_UNIPC &&
+        (has_audio || d->n_rungs != 0 || d->dyn_shift != 0 || d->shift_terminal != 0.0 ||
+         d->upscale_max != 0.0 || d->max_steps > 1000 || !std::isfinite(d->shift_video) ||
+         d->shift_video > 100.0)) {
+        err(RAD_E_INVAL, "declare_video_generator '%s': UniPC needs video only, a shift in "
+                         "(0, 100] and up to 1000 evaluations, with no rungs, dynamic shifting "
+                         "or upscaler", nm);
+        return RAD_E_INVAL;
+    }
+    /* Form 0 counts grid points. Form 1 can declare trained evaluations. */
     const int64_t rung_steps = d->sched_kind == 1 ? d->n_rungs : d->n_rungs + 1;
-    if (d->sched_kind < 0 || d->sched_kind > 1 || d->n_rungs < 0 || (d->n_rungs > 0 && !d->rungs) ||
+    if (d->sched_kind < 0 || d->sched_kind > RAD_VIDEO_SCHEDULE_UNIPC ||
+        d->n_rungs < 0 || (d->n_rungs > 0 && !d->rungs) ||
         (d->n_rungs > 0 && (d->default_steps != rung_steps || d->max_steps != rung_steps))) {
         err(RAD_E_INVAL, "declare_video_generator '%s': a trained schedule of %d rungs runs %lld "
                          "steps, which default_steps and max_steps must both be (%lld, %lld)", nm,
@@ -1827,7 +1850,8 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
         }
     if (d->step_text_rows < 0 || d->step_text_rows > d->max_text * 64 || d->image_crf < 0 ||
         d->image_crf > 51 || (d->image_cond != 0 && d->image_cond != 1) ||
-        (d->guidance != 0 && d->guidance != 1)) {
+        (d->guidance != 0 && d->guidance != RAD_VIDEO_GUIDANCE_FULL &&
+         d->guidance != RAD_VIDEO_GUIDANCE_CFG)) {
         err(RAD_E_INVAL, "declare_video_generator '%s': step_text_rows %lld, image_cond %d, "
                          "image_crf %d (0..51) or guidance %d is out of range", nm,
             (long long)d->step_text_rows, (int)d->image_cond, (int)d->image_crf, (int)d->guidance);
@@ -1889,16 +1913,17 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
         }
         return true;
     };
-    /* frames_out holds the last chunk, the largest, at the largest area; audio_out the longest
-     * soundtrack. */
-    const int64_t chunk_px = (d->frames_per_chunk + d->frames_tail) * d->max_area * 3;
-    const int64_t max_frames = d->frames_per_chunk * d->max_chunks + d->frames_tail;
-    const int64_t max_lat = (max_frames * d->fps_den * d->audio_rate * 2 + d->fps_num) /
-                            (2 * d->fps_num) + 1;
-    const int64_t max_samples = max_lat * (d->sample_rate / d->audio_rate);
-    if (!buf_ok(d->frames_out, RAD_U8, chunk_px, "frames_out") ||
-        !buf_ok(d->audio_out, RAD_F32, max_samples * d->audio_channels, "audio_out"))
-        return RAD_E_INVAL;
+    /* frames_out holds the largest chunk at the largest area; audio_out the longest soundtrack. */
+    const int64_t chunk_px = (d->frames_per_chunk + (d->max_chunks == 1 ? d->frames_tail : std::max<int64_t>(0, d->frames_tail))) * d->max_area * 3;
+    if (!buf_ok(d->frames_out, RAD_U8, chunk_px, "frames_out")) return RAD_E_INVAL;
+    if (has_audio) {
+        const int64_t max_frames = d->frames_per_chunk * d->max_chunks + d->frames_tail;
+        const int64_t max_lat = (max_frames * d->fps_den * d->audio_rate * 2 + d->fps_num) /
+                                (2 * d->fps_num) + 1;
+        const int64_t max_samples = max_lat * (d->sample_rate / d->audio_rate);
+        if (!buf_ok(d->audio_out, RAD_F32, max_samples * d->audio_channels, "audio_out"))
+            return RAD_E_INVAL;
+    }
     if (d->duration_out != RAD_NULL_HANDLE) {
         if (!buf_ok(d->duration_out, RAD_F32, 1, "duration_out")) return RAD_E_INVAL;
         if (!(d->duration_min > 0.0 && d->duration_max > d->duration_min) ||
@@ -2062,9 +2087,9 @@ int Builder::declare_drafter(const RadDrafterDecl* d) {
     if (d->kind == RAD_DRAFT_NONE) return RAD_OK;   /* declaring nothing is declaring nothing */
 
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (d->kind != RAD_DRAFT_SERIAL && d->kind != RAD_DRAFT_BLOCK) {
-        err(RAD_E_INVAL, "declare_drafter '%s': kind %d is neither RAD_DRAFT_SERIAL nor "
-                         "RAD_DRAFT_BLOCK", nm, d->kind);
+    const bool history = d->kind == RAD_DRAFT_HISTORY;
+    if (d->kind != RAD_DRAFT_SERIAL && d->kind != RAD_DRAFT_BLOCK && !history) {
+        err(RAD_E_INVAL, "declare_drafter '%s': unknown kind %d", nm, d->kind);
         return RAD_E_INVAL;
     }
     if (prog_.drafter.kind != RAD_DRAFT_NONE) {
@@ -2074,9 +2099,16 @@ int Builder::declare_drafter(const RadDrafterDecl* d) {
             prog_.drafter_name.c_str(), nm);
         return RAD_E_STATE;
     }
-    if (d->depth <= 0) {
-        err(RAD_E_INVAL, "declare_drafter '%s': depth %d. A drafter that proposes nothing is not "
-                         "declared at all -- leave the call out.", nm, d->depth);
+    if (history && (d->depth != 0 || prog_.ctx.max_spec != 0 || d->proposal ||
+                    d->proposal_pitch || d->block || d->window || !prog_.ctx.calib_dir ||
+                    !*prog_.ctx.calib_dir || prog_.ctx.calib_tokens <= 0)) {
+        err(RAD_E_INVAL, "declare_drafter '%s': HISTORY requires calibration, max_spec 0 and "
+                         "no proposal or block", nm);
+        return RAD_E_INVAL;
+    }
+    if (!history && d->depth <= 0) {
+        err(RAD_E_INVAL, "declare_drafter '%s': depth %d. A speculative drafter must propose "
+                         "at least one token.", nm, d->depth);
         return RAD_E_INVAL;
     }
     if (prog_.ctx.max_spec > 0 && d->depth != prog_.ctx.max_spec) {
@@ -2152,7 +2184,7 @@ int Builder::declare_drafter(const RadDrafterDecl* d) {
     /* A block drafter's proposal row holds its whole block's tokens, and the engine reads row s
      * at s * pitch (a short block fills only its front), so its pitch defaults to depth; a serial
      * one writes a token a pass, at pitch 1 by default. */
-    if (prog_.drafter.proposal_pitch == 0)
+    if (!history && prog_.drafter.proposal_pitch == 0)
         prog_.drafter.proposal_pitch = prog_.drafter.kind == RAD_DRAFT_BLOCK ? prog_.drafter.depth : 1;
     return RAD_OK;
 }
@@ -2208,6 +2240,11 @@ int Builder::lora_root(const char* native, const char* spellings) {
     }
     prog_.lora_roots.push_back(std::move(r));
     return RAD_OK;
+}
+
+int Builder::lora_source_targeted(const char* src) const {
+    if (!lora_targets_ || !src || !*src) return 0;
+    return lora::source_targeted(prog_, *lora_targets_, src) ? 1 : 0;
 }
 
 int Builder::lora_alias(const char* native, const char* from, const char* to, int64_t from_lo,
@@ -2891,6 +2928,11 @@ int rad_lora_alias(RadBuilder* b, const char* native, const char* from, const ch
                    int64_t from_lo, int64_t from_hi, int64_t to_lo) {
     if (!b) return RAD_E_INVAL;
     return B(b)->lora_alias(native, from, to, from_lo, from_hi, to_lo);
+}
+
+int rad_lora_source_targeted(RadBuilder* b, const char* src) {
+    if (!b || !src) return 0;
+    return B(b)->lora_source_targeted(src);
 }
 
 int rad_drafter_tree(RadBuilder* b, rad_buf parents) {

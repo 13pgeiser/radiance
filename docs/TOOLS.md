@@ -132,13 +132,16 @@ rad-convert [options] <input> -o <model.rad>
       --max-tok N      the max_tok declare is run at (default 8192)
       --max-ctx N      the context bound declare is run at. Default: the checkpoint's
                        training context
-      --draft-model DIR  a drafter that ships as its own repository, merged under `draft.`
+      --draft-model DIR  a drafter that ships as its own repository, merged under `draft.`;
+                       or one .safetensors file whose config is the target's `mtp_config`
+                       (Inkling 2's mtp.safetensors), its keys published as `draft.<key>`
       --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the first of
                        bf16, i8 at which every op resolves; the container is the same at either
       --max-spec N     the max_spec declare is run at (default 4, or the block a drafter
                        states; a number given here is used as given). 0 leaves the draft
                        head out
       --reuse FILE     copy every weight an earlier container holds identically
+      --reuse-only     with --reuse, refuse any selected weight without a matching source
       --changed FILE   with --reuse: checkpoint tensors (one name a line) that differ from
                        the --reuse container's source; every weight that reads one is converted
       --lora FILE|DIR  a PEFT adapter merged into the checkpoint tensors it names before they
@@ -151,6 +154,8 @@ rad-convert [options] <input> -o <model.rad>
       --defer GLOB     leave the matching weights out, for a later --in-place run to add
       --gpus LIST      the cards (HIP device numbers, comma separated) quantisers may run on;
                        large weights then run two at a time. The bytes are the host's
+      --gpu-workers N  with --gpus, prefer N OpenMP workers for small trellis GPTQ jobs;
+                       N must leave at least one worker for other jobs and cannot exceed the cards in --gpus
       --plan-only      declare, plan every weight's encoding, print the plan, and stop
       --report N       the worst N quantisation errors to print (default 20)
   -v, --verbose
@@ -217,14 +222,15 @@ also matches a norm leaves the norm as it is.
 | `m2xfp4` | M2XFP's weight-side Sg-EM (arXiv 2601.19213): MXFP4 plus one metadata byte a group of 32, each subgroup of 8's extra mantissa k and the exponent's bias chosen by least squared error; its own scheme `m2xfp4` (spec.md), which libref's `gemm_nt_q` reads at dtype m2xfp4 and the architecture plugins refuse at declare. `adaptive=0` pins the bias, `wide=1` widens it to {-2..2} |
 | `ggml` | `type=` one of llama.cpp's formats (q4_0, q4_1, q5_0, q5_1, q8_0, q2_K..q6_K, iq4_nl, iq4_xs, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq1_s, iq1_m), chosen by llama.cpp's own search, imatrix-weighted; the codes are byte for byte llama.cpp's, stored as each type's affine planes. iq2_xxs, iq2_xs and iq1_s need `--imatrix` |
 | `cast` | a float weight in another float dtype (`dtype=` f32, bf16, f16, fp8_e4m3, fp8_e5m2), no scale |
+| `bf16x12` | a bf16 weight packed losslessly in 12 bits and a quarter a value: the sign and mantissa as they are, the exponent as a 4-bit offset below the largest of its 32-value block. A block whose exponents span more than 15 (or hold an inf or NaN) is kept whole in an escape table sized `esc=` of the weight's blocks (default 0.004; at least 64 rows, at most a row a block); a weight with more such blocks, or a value that is not a bf16, is refused by name. A scheme of its own, decoded by its hook |
 | `import` | rad-convert's own, not a plugin: the numbers a quantised release ships, in the spelling the kernels read, instead of quantising again. `codes=uN` makes a symmetric grid's signed codes unsigned under a zero point of 2^(N-1); `zero=` is the zero plane's dtype (u4, u8); `scale=` the scale's (f16, bf16, f32), each shipped scale rounded to nearest; `block=RxC` repeats an FP8 scale shipped per row or per tensor over that block grid. It reads an imported integer grid (GPTQ, CT-INT4) or an FP8 weight with a scale per row or per tensor, refuses any other quantised form by name, and keeps a plain float weight as it is. The run reports per rule how many weights it re-expressed and how many scales the new dtype rounded |
 
-Every quantiser except `m2xfp4`, `ggml`, `cast` and `import` takes the grid options:
+Every quantiser except `m2xfp4`, `ggml`, `cast`, `bf16x12` and `import` takes the grid options:
 
 | option | |
 |---|---|
 | `codes` | `i2`..`i8`, `i16`, `i32` symmetric; `u1`..`u8`, `u16` with `zero=`; `fp8_e4m3`, `fp8_e5m2`, `fp6_e2m3`, `fp6_e3m2`, `fp4_e2m1` |
-| `table` | a codebook the codes index instead: `nf4`, `iq4nl`, `w4nl`, `w5nl`, `binary` (one bit), `ternary`, or the values, `;`-separated |
+| `table` | a codebook the codes index instead: `nf4`, `iq4nl`, `w4nl`, `w5nl`, `w6nl`, `binary` (one bit), `ternary`, or the values, `;`-separated |
 | `group=N` / `block=RxC` | where the scales sit; `*` is a whole extent |
 | `scale` | f32, bf16, f16, fp8_e4m3, e8m0; under `scale2` also an integer sub-scale, u4..u8, i6, i8 |
 | `scale2`, `group2` / `block2` | a second scale level the first is relative to (default the whole tensor) |
@@ -244,7 +250,8 @@ so a grid libquant can write is usable only once a kernel library takes it. libr
 floats; fp8 rows (Flash-Next's mixing and MTP fc matrices, its n-gram table); int8 block rows (the
 W8A8 trunk and lm_head), plain or rotated (`i8*bf16[1x128]/fwht128`, IQ8R); the IQR forms
 ([IQR.md](IQR.md)); the routed experts as int4 (`i4*bf16[1x128]/fwht128`), rotated int8, IQR or
-the `w4nl`/`w5nl` codebooks under E4M3 scales ([MOE-W4.md](MOE-W4.md)); the dense w4 and w8 GEMM
+the `w4nl`/`w5nl`/`w6nl` codebooks under E4M3 scales ([MOE-W4.md](MOE-W4.md),
+[MOE-W6.md](MOE-W6.md)); the dense w4 and w8 GEMM
 rows and the MXFP4 rows a drafter's linears take; and the 2-bit draft head. Every encoding also decodes through the core, which the
 converter's error report, the oracle and the quantisers' tests use.
 
@@ -334,6 +341,17 @@ rad-convert $SRC -o new.rad --recipe new.recipe --reuse old.rad
 - `autoround` and `paroquant` are slow. AutoRound's 200 default steps each cost N·K² multiply-adds;
   on a 16-core Zen 5 at about 2.5 TFLOP/s that is minutes for a 17408-wide down projection and
   most of a working day for a 27B dense model. `iters=50` takes a quarter of the time.
+- `--gpu-workers N` separates small trellis GPTQ jobs from other converter jobs: N OpenMP
+  workers prefer the trellis queue and the rest prefer the host/copy queue; workers steal from the
+  other queue once their own is empty. It requires `--gpus`, at most one worker per listed card, and at least one remaining host worker,
+  e.g. `OMP_NUM_THREADS=8 rad-convert ... --gpus 0 --gpu-workers 4`. Large jobs retain their
+  existing scheduling. The option can reduce starvation but cannot guarantee card utilization:
+  Hessian preparation, storage, CPU work and the last few jobs may still leave cards idle.
+- `--reuse-only` requires `--reuse` without `--in-place` and refuses a selected, non-deferred
+  weight unless one of the supplied containers matches its encoding, quantiser, options, shape and
+  expert slot. It is useful for assembling verified partial containers without silently
+  quantising a missing weight. `--plan-only` stops before matching reusable weights; it is not a
+  reuse-only completeness check.
 - `--reuse` / `--in-place` match a weight on its encoding, quantiser, options and shape, not on its
   source bytes, and carry whatever calibration made the old planes. Use `--reuse` only when the
   source and the calibration are the same, or name the changed source tensors with `--changed`.

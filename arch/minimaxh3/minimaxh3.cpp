@@ -37,6 +37,8 @@
  * Vencode or Aencode pass a media into the lane before the prompt pass. Their rows take a
  * near-clean timestep, so the modulation table has a cell for every run of segments that share
  * one. A reference picture is also shown to the text encoder, through Qwen3-VL's vision tower.
+ * A song guide (ComfyUI's MiniMaxH3AddGuide) is a keyframe of the soundtrack alone: its latents
+ * pinned from its frame on, after any first and last frame, beside references or keyframes.
  *
  * ============================== A DISTILLED RELEASE ==============================
  *
@@ -151,6 +153,8 @@ enum { kC = 24, kPatchVals = kC * kPatch * kPatch };
 /* Video sparse attention's tiles, in patches (time, row, column), for a checkpoint distilled with
  * it: 64 rows a tile, the dense segments cut into 64-row chunks of their own. */
 enum { kVsaT = 4, kVsaH = 4, kVsaW = 4, kVsaRows = kVsaT * kVsaH * kVsaW };
+/* The device selector's tile limit and the video driver's segment boundary capacity. */
+enum { kVsaTileLimit = 3072, kVsaPrefixSegments = 64 };
 
 /* ImageNet's normalisation, which the video decoder's pixels are in. */
 static const char* kPixMean = "0.485 0.456 0.406";
@@ -187,28 +191,35 @@ static int64_t tiles_of(int64_t lat_h, int64_t lat_w) {
 }
 
 /* Whether a frame of w x h pixels is one this model makes. */
-static bool size_ok(int64_t w, int64_t h) {
+static int64_t video_area(int64_t requested) {
+    return requested > 0 ? std::min<int64_t>(requested, kMaxArea) : kMaxArea;
+}
+
+static bool size_ok(int64_t w, int64_t h, int64_t area) {
     return w % kMult == 0 && h % kMult == 0 && w >= kMinSide && h >= kMinSide &&
-           w * h <= kMaxArea && std::max(w, h) <= kMaxAspect * std::min(w, h);
+           w * h <= area && std::max(w, h) <= kMaxAspect * std::min(w, h);
 }
 
 /* The most tiles a decode pass carries, over every size. */
-static int64_t max_tiles() {
+static int64_t max_tiles(int64_t area) {
     int64_t best = 0;
-    for (int64_t w = kMinSide; w <= (int64_t)kMaxArea / kMinSide; w += kMult)
-        for (int64_t h = kMinSide; h * w <= kMaxArea; h += kMult)
-            if (size_ok(w, h)) best = std::max(best, tiles_of(h / kScale, w / kScale));
+    for (int64_t w = kMinSide; w <= area / kMinSide; w += kMult)
+        for (int64_t h = kMinSide; h * w <= area; h += kMult)
+            if (size_ok(w, h, area)) best = std::max(best, tiles_of(h / kScale, w / kScale));
     return best;
 }
 
-static int64_t max_lat_frames() { return (int64_t)kLpc * kMaxChunks + kLtail; }
-static int64_t max_patches() { return (int64_t)kMaxArea / (kScale * kPatch * kScale * kPatch); }
-static int64_t max_video_rows() { return max_lat_frames() * max_patches(); }
-static int64_t max_audio() {
-    const int64_t frames = (int64_t)kFpc * kMaxChunks + kFtail;
+static int64_t max_lat_frames(int64_t chunks = kMaxChunks) { return kLpc * chunks + kLtail; }
+static int64_t max_video_rows(int64_t area, int64_t chunks = kMaxChunks) {
+    return max_lat_frames(chunks) * (area / (kMult * kMult));
+}
+static int64_t max_audio(int64_t chunks = kMaxChunks) {
+    const int64_t frames = (int64_t)kFpc * chunks + kFtail;
     return (frames * kAudioRate + kFps / 2) / kFps + 1;
 }
-static int64_t max_step_rows() { return kMaxText + kAudioCh * max_audio() + max_video_rows(); }
+static int64_t max_step_rows(int64_t area, int64_t chunks = kMaxChunks) {
+    return kMaxText + kAudioCh * max_audio(chunks) + max_video_rows(area, chunks);
+}
 
 /* Video sparse attention's video tiles over a grid of F x ph x pw patches, and the ones a video
  * query keeps at `sparsity`: ceil((1 - sparsity) V) in f64, at least one. */
@@ -219,19 +230,29 @@ static int64_t vsa_keep(double sparsity, int64_t V) {
     const double keep = std::ceil((1.0 - sparsity) * (double)V);
     return std::max<int64_t>(1, std::min<int64_t>((int64_t)keep, V));
 }
-/* The most tiles a step has (the prompt's and the soundtrack's chunks, then the video's boxes) and
- * the most a video query keeps, over every size at the longest length. */
-static void vsa_bounds(double sparsity, int64_t* tiles, int64_t* keep) {
-    int64_t best = 0;
-    for (int64_t w = kMinSide; w <= (int64_t)kMaxArea / kMinSide; w += kMult)
-        for (int64_t h = kMinSide; h * w <= kMaxArea; h += kMult)
-            if (size_ok(w, h))
-                best = std::max(best, vsa_video_tiles(max_lat_frames(), h / (kScale * kPatch),
-                                                      w / (kScale * kPatch)));
-    const int64_t prefix = ((int64_t)kMaxText + kVsaRows - 1) / kVsaRows +
-                           (kAudioCh * max_audio() + kVsaRows - 1) / kVsaRows;
-    *tiles = prefix + best;
-    *keep = vsa_keep(sparsity, best);
+static int64_t vsa_prefix_tiles(int64_t rows) { return rows / kVsaRows + (rows % kVsaRows != 0); }
+
+/* A packed step has at most max_rows. Each conditioning segment can add a padding tile, and
+ * the video can add more when a grid edge is not a multiple of four. */
+static void vsa_bounds(double sparsity, int64_t area, int64_t max_rows, int64_t* tiles,
+                       int64_t* keep) {
+    int64_t most_video_tiles = 0, most_video_padding = 0;
+    // An upscale pass can start below the output's minimum side or round its aspect ratio.
+    for (int64_t w = kMult; w * w <= kMaxAspect * area; w += kMult)
+        for (int64_t h = kMult; h * h <= kMaxAspect * area && h * w <= area; h += kMult) {
+            const int64_t ph = h / kMult, pw = w / kMult;
+            for (int64_t chunks = kMinChunks; chunks <= kMaxChunks; ++chunks) {
+                const int64_t frames = max_lat_frames(chunks);
+                const int64_t rows = frames * ph * pw;
+                if (rows >= max_rows) break;
+                const int64_t video_tiles = vsa_video_tiles(frames, ph, pw);
+                most_video_tiles = std::max(most_video_tiles, video_tiles);
+                most_video_padding = std::max(most_video_padding, video_tiles - rows / kVsaRows);
+            }
+        }
+    *tiles = std::min<int64_t>(kVsaTileLimit, vsa_prefix_tiles(max_rows) + kVsaPrefixSegments +
+                                           most_video_padding);
+    *keep = vsa_keep(sparsity, std::min(*tiles, most_video_tiles));
 }
 
 /* The packed sequence's rotary positions (diffusers' MiniMaxH3PrepareLayoutStep), the pack's
@@ -284,7 +305,7 @@ struct DitBlock {
     QuantFP8   q_attn{};
     GateQuantFP8 gq{};
     rad_op     op_mq1 = 0, op_mq2 = 0, op_qkr = 0, op_attn = 0, op_ar1 = 0, op_ar2 = 0;
-    rad_op     op_sel = 0;         /* video sparse attention's tile selection */
+    rad_op     op_sel = 0, op_vsa = 0;
     rad_op     op_kq = 0;          /* the keys to int8 codes for the attention's scores */
     rad_op     op_vq = 0;          /* the values to E4M3 codes for the attention's P.V */
     /* The three modulation projections, one a modality, this rank's share of their rows; a
@@ -373,7 +394,7 @@ enum { kEncMaxSide = 256, kEncMaxFrames = 289, kEncMaxSamples = 500000 };
  * the canvas's area. */
 enum { kEncOneFrames = ((int64_t)kDefW * kDefH + (int64_t)kEncMaxSide * kEncMaxSide - 1) /
                        ((int64_t)kEncMaxSide * kEncMaxSide) };
-enum { kEncSlotsV = 12, kEncSlotsA = 6 };
+enum { kEncSlotsV = 12, kEncSlotsA = 7 };
 enum { kEncSlotRowsV = 82 * (kEncMaxSide / 32) * (kEncMaxSide / 32),
        kEncSlotRowsA = kAudioCh * (kEncMaxSamples / kAudioHop) };
 
@@ -387,7 +408,9 @@ struct Model {
     int64_t D = 0, S = kMaxSteps;
     int64_t W = 1, Ws = 0;       /* ranks, and a rank's share of a modality's six vectors */
     int64_t maxV = 0, maxA = 0;  /* a lane's video and soundtrack latent rows */
+    int64_t max_area = kMaxArea;
     int64_t tiles = 0, tpr = 0;  /* the most tiles a decode carries, and a rank's share of them */
+    int64_t enc_tiles = 0;      /* reference images have their own bounds */
 
     /* ---- the text encoder */
     rad_weight w_tok = 0;
@@ -440,8 +463,10 @@ struct Model {
      * query's video tiles, the most tiles a step has and the most a query keeps, and the per-layer
      * selection and pooled-tile attention, [heads, tiles, k] i32 and [heads, tiles, head_dim]. */
     bool    vsa = false;
+    bool    vsa_gated = false;
     double  vsa_sparsity = 0.0;
     int64_t vsa_tiles = 0, vsa_k = 0;
+    int64_t vsa_min_rows = 0, vsa_dense_layers = 0;
     rad_buf b_sel = 0, b_coarse = 0;
     rad_buf b_k8 = 0, b_ks = 0;  /* the attention's keys at int8 codes and their scales */
     rad_buf b_v8 = 0, b_vs = 0;  /* its values at E4M3 codes and their column scales */
@@ -1282,11 +1307,14 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.a_hm.q8_fed = m.dit_i8;
     /* With video sparse attention a fourth projection beside q, k and v gates the pooled-tile
      * attention into each row's output. */
-    const int64_t nparts = m.vsa ? 4 : 3;
+    const int64_t nparts = m.vsa_gated ? 4 : 3;
     m.b_qkv = decl_b(b, nm.f("dit.qkv"), RAD_BF16, { T, nparts * qd });
     if (m.vsa) {
         m.b_sel = decl_b(b, nm.f("dit.vsa_sel"), RAD_I32, { g.n_head, m.vsa_tiles, m.vsa_k });
-        m.b_coarse = decl_b(b, nm.f("dit.vsa_coarse"), RAD_BF16, { g.n_head, m.vsa_tiles, hd });
+        if (m.vsa_gated)
+            m.b_coarse = decl_b(b, nm.f("dit.vsa_coarse"), RAD_BF16,
+                                { g.n_head, m.vsa_tiles, hd });
+        if (!m.b_sel || (m.vsa_gated && !m.b_coarse)) return RAD_E_INVAL;
     }
     m.b_k8 = decl_b(b, nm.f("dit.k8"), RAD_I8, { T, qd });
     m.b_ks = decl_b(b, nm.f("dit.ks"), RAD_F32, { T, qd / hd });
@@ -1338,7 +1366,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                        RAD_BF16, { hd }, acc, grp);
         if (!B.w_n1 || !B.w_n2 || !B.w_qn || !B.w_kn) return RAD_E_INVAL;
         B.op_mq1 = mod_q(B.w_n1, l > 0);
-        if (m.vsa)
+        if (m.vsa_gated)
             RAD_ARCH_TRY(B.qkv.declare(b, nm, g, nm.f("%s.attn_qkv", dn), 4 * qd, D, RAD_SHARD_ROW,
                                        grp_layer(grp),
                                        { nm.ckpt("%s.attn.to_q.weight", pre),
@@ -1374,31 +1402,39 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
                      { m.b_qkv }, { m.b_v8, m.b_vs });
-        if (m.vsa) {
+        if (m.vsa && l >= m.vsa_dense_layers) {
             /* Tiles of the packed sequence: each query tile's best video tiles by pooled score
              * and the softmax over every tile's pooled keys, then attention over the kept tiles
              * with that pooled term gated in. */
-            B.op_sel = rw(b, RAD_OP(b, "vsa_select",
+            B.op_sel = RAD_OP(b, "vsa_select",
                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
                                                RAD_INT("tile_t", kVsaT), RAD_INT("tile_h", kVsaH),
                                                RAD_INT("tile_w", kVsaW), RAD_INT("patch", kPatch),
                                                RAD_F64("sparsity", m.vsa_sparsity),
                                                RAD_F64("scale", 1.0 / std::sqrt((double)hd))),
-                                    RAD_NOWEIGHTS),
-                          { m.b_qkv }, { m.b_sel, m.b_coarse });
+                                    RAD_NOWEIGHTS);
             /* The kept tiles' scores in int8, as the dense form below takes them. */
-            B.op_attn = rw(b, RAD_OP(b, "attn_vsa",
+            B.op_vsa = RAD_OP(b, "attn_vsa",
                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
                                                 RAD_INT("tile_t", kVsaT), RAD_INT("tile_h", kVsaH),
                                                 RAD_INT("tile_w", kVsaW), RAD_INT("patch", kPatch),
                                                 RAD_F64("sparsity", m.vsa_sparsity),
                                                 RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
                                                 RAD_STR("qk", "i8"), RAD_STR("pv", "fp8")),
-                                     RAD_NOWEIGHTS),
-                           { m.b_qkv, m.b_sel, m.b_coarse, m.b_k8, m.b_ks, m.b_v8, m.b_vs },
-                           { m.a_attn.x });
-            if (!B.op_sel) return RAD_E_INVAL;
-        } else {
+                                     RAD_NOWEIGHTS);
+            if (!B.op_sel || !B.op_vsa) return RAD_E_INVAL;
+            if (m.vsa_gated) {
+                rw(b, B.op_sel, { m.b_qkv }, { m.b_sel, m.b_coarse });
+                rw(b, B.op_vsa,
+                   { m.b_qkv, m.b_sel, m.b_coarse, m.b_k8, m.b_ks, m.b_v8, m.b_vs },
+                   { m.a_attn.x });
+            } else {
+                rw(b, B.op_sel, { m.b_qkv }, { m.b_sel });
+                rw(b, B.op_vsa, { m.b_qkv, m.b_sel, m.b_k8, m.b_ks, m.b_v8, m.b_vs },
+                   { m.a_attn.x });
+            }
+        }
+        if (!m.vsa_gated) {
             /* Dense attention with int8 scores: the keys quantised per (row, head) by
              * quant_act_i8g, the query inside the op, the score an exact integer product times
              * both scales, P.V in bf16. The prefix-free form of attn_prefix_self, the op that
@@ -1415,7 +1451,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                      RAD_NOWEIGHTS),
                            { m.b_qkv, m.b_k8, m.b_ks, m.b_v8, m.b_vs }, { m.a_attn.x });
         }
-        if (!B.op_kq || !B.op_vq) return RAD_E_INVAL;
+        if (!B.op_kq || !B.op_vq || (!m.vsa_gated && !B.op_attn)) return RAD_E_INVAL;
         RAD_ARCH_TRY(B.q_attn.declare(b, g, m.a_attn, qd));
         RAD_ARCH_TRY(B.o.declare(b, nm, g, nm.f("%s.attn_output", dn), D, qd, RAD_SHARD_COL,
                                  grp_layer(grp), { nm.ckpt("%s.attn.to_out.0.weight", pre) },
@@ -1440,7 +1476,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                     grp_layer(grp), { nm.ckpt("%s.ff.net.2.weight", pre) },
                                     m.a_ffn, m.b_ao));
         B.op_ar2 = all_reduce(b, g, m.b_ao, std::min<int64_t>(T, kArRows), D, "bf16", true);
-        if (!B.op_mq1 || !B.op_mq2 || !B.op_qkr || !B.op_attn) return RAD_E_INVAL;
+        if (!B.op_mq1 || !B.op_mq2 || !B.op_qkr) return RAD_E_INVAL;
     }
 
     /* ---- the output: norm_out's modulated norm (the last block's branch gated in), the heads in
@@ -1708,7 +1744,7 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     }
     m.v_mean = join_list(mean);
     m.v_std = join_list(sd);
-    const int64_t maxhw = (int64_t)kMaxArea / (kScale * kScale);
+    const int64_t maxhw = m.max_area / (kScale * kScale);
     const int64_t vox = (int64_t)kDecLat * maxhw;
     const int64_t R = m.tpr * kPeriod;               /* this rank's tile rows */
     const int64_t RA = (int64_t)m.W * R;             /* every rank's, gathered */
@@ -1891,11 +1927,11 @@ static int declare_video(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         if (!m.op_vgather) return RAD_E_INVAL;
     }
     const int64_t fmax = (int64_t)kFpc + kFtail;
-    m.b_prev = decl_b(b, nm.f("lane.prev"), RAD_BF16, { (int64_t)kMaxLanes * kFtail * kMaxArea, 3 },
+    m.b_prev = decl_b(b, nm.f("lane.prev"), RAD_BF16, { (int64_t)kMaxLanes * kFtail * m.max_area, 3 },
                       RAD_BUF_PERSIST);
-    m.b_frames = decl_b(b, nm.f("frames_out"), RAD_U8, { fmax * kMaxArea, 3 }, RAD_BUF_PERSIST);
+    m.b_frames = decl_b(b, nm.f("frames_out"), RAD_U8, { fmax * m.max_area, 3 }, RAD_BUF_PERSIST);
     m.op_stitch = rw(b, RAD_OP(b, "vtile_stitch",
-                               RAD_PARAMS(RAD_RANGE("M", 1, fmax * kMaxArea), RAD_INT("tile", kTile),
+                               RAD_PARAMS(RAD_RANGE("M", 1, fmax * m.max_area), RAD_INT("tile", kTile),
                                           RAD_INT("overlap", kOverlap), RAD_INT("scale", kScale),
                                           RAD_INT("pt", 4), RAD_INT("skip", 3), RAD_INT("keep", kFpc),
                                           RAD_INT("blend", kFtail), RAD_INT("period", kPeriod),
@@ -1955,7 +1991,7 @@ static int declare_ups(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     /* The most voxels a frame of latents and a video hold, before or after: the small size is
      * never larger than the full one. */
-    const int64_t V = max_lat_frames() * ((int64_t)kMaxArea / (kScale * kScale));
+    const int64_t V = max_lat_frames() * (m.max_area / (kScale * kScale));
     const int64_t P = m.maxV;
     const int acc = RAD_ACCESS_PER_TOKEN;
     auto wt = [&](const char* name, uint32_t dt, std::initializer_list<int64_t> shape) {
@@ -2222,8 +2258,9 @@ static bool aenc_geom(int64_t samples, int64_t ch, int32_t* out) {
 }
 
 /* A media's first row in b_evc / b_enca: nine pictures then three videos, three videos'
- * soundtracks then three standalone ones. A request with keyframes carries no references, so
- * its two keyframes take the first two pictures' rows. -1 for no slot. */
+ * soundtracks then three standalone ones and the song guide. A request with picture keyframes
+ * carries no references, so its two keyframes take the first two pictures' rows. -1 for no
+ * slot. */
 static int64_t venc_slot_row(int32_t kind, int32_t slot) {
     int64_t idx = -1;
     if (kind == RAD_ENC_IMAGE && slot >= 1 && slot <= 9) idx = slot - 1;
@@ -2235,6 +2272,7 @@ static int64_t aenc_slot_row(int32_t kind, int32_t slot) {
     int64_t idx = -1;
     if (kind == RAD_ENC_VAUDIO && slot >= 1 && slot <= 3) idx = slot - 1;
     else if (kind == RAD_ENC_AUDIO && slot >= 1 && slot <= 3) idx = 3 + slot - 1;
+    else if (kind == RAD_ENC_GUIDE && slot == 1) idx = 6;
     return idx < 0 ? -1 : idx * (int64_t)kEncSlotRowsA;
 }
 
@@ -2346,7 +2384,11 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.ve_fold_mul = join_list(fm);
     m.ve_fold_add = join_list(fa);
     m.b_epix32 = decl_b(b, nm.f("venc.pix32"), RAD_F32, { Rmax, 3 });
-    m.b_epix = decl_b(b, nm.f("venc.pix"), RAD_BF16, { Rmax, 3 });
+    /* conv_in and the k=1 projections run on the host. Their activation operands must be
+     * pinned host buffers too: joining a device queue does not make its VRAM CPU-readable.
+     * Device convolutions can read/write these boundary buffers over the link in place. */
+    m.b_epix = decl_b(b, nm.f("venc.pix"), RAD_BF16, { Rmax, 3 },
+                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.b_egn = decl_b(b, nm.f("venc.gn"), RAD_F32, { G * (2 + 3 * 1024) });
     const rad_buf st = m.b_egn;
     /* The tiled encode's two planes and the quant_conv are declared ahead of the trunk, and the
@@ -2354,12 +2396,17 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * tiled pass reruns the whole trunk once a tile while `b_vtile` holds every tile's pixels and
      * `b_eqt` the finished tiles' moments, so both lifetimes must span the trunk's ops (from
      * op_ve_pix's and op_ve_q's use to op_vt_crop and op_vt_join). */
-    m.b_tplan = decl_b(b, nm.f("venc.tplan"), RAD_I32, { m.tiles, 22 }, RAD_BUF_PERSIST);
+    m.enc_tiles = max_tiles(kMaxArea);
+    m.b_tplan = decl_b(b, nm.f("venc.tplan"), RAD_I32, { m.enc_tiles, 22 },
+                       RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
     m.b_vtile = decl_b(b, nm.f("venc.vtile"), RAD_F32,
-                       { m.tiles * (int64_t)kEncMaxSide * kEncMaxSide, 3 });
-    m.b_eq48 = decl_b(b, nm.f("venc.q48"), RAD_BF16, { R[5], 48 });
-    m.b_eq2 = decl_b(b, nm.f("venc.q"), RAD_BF16, { R[5], 48 });
-    m.b_eqt = decl_b(b, nm.f("venc.qt"), RAD_BF16, { m.tiles * (int64_t)kTile * kTile, 48 });
+                       { m.enc_tiles * (int64_t)kEncMaxSide * kEncMaxSide, 3 });
+    m.b_eq48 = decl_b(b, nm.f("venc.q48"), RAD_BF16, { R[5], 48 },
+                      RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+    m.b_eq2 = decl_b(b, nm.f("venc.q"), RAD_BF16, { R[5], 48 },
+                     RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+    m.b_eqt = decl_b(b, nm.f("venc.qt"), RAD_BF16, { m.enc_tiles * (int64_t)kTile * kTile, 48 },
+                     RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
     m.ve_qw = wh(nm.f("venc.q.weight"), nm.ckpt("vae.quant_conv.weight"), { 48, 48, 1, 1, 1 });
     m.ve_qb = wh(nm.f("venc.q.bias"), nm.ckpt("vae.quant_conv.bias"), { 48 });
     /* The whole-canvas pass writes b_eq2; the tiled pass writes a tile's slice of b_eqt, which
@@ -2396,7 +2443,8 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         const int64_t cout = (int64_t)dims[L], cin = L == 0 ? cout : (int64_t)dims[L - 1];
         const bool sc = L > 0 && cout != cin;
         E.cin = cin, E.cout = cout, E.rows = R[L], E.pf = PF[L], E.frames = tf[L];
-        E.a = decl_b(b, nm.f("venc.l%d.a", L), RAD_BF16, { R[L], cout });
+        E.a = decl_b(b, nm.f("venc.l%d.a", L), RAD_BF16, { R[L], cout },
+                     RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         E.b = decl_b(b, nm.f("venc.l%d.b", L), RAD_BF16, { R[L], cout });
         E.c = decl_b(b, nm.f("venc.l%d.c", L), RAD_BF16, { R[L], cout });
         /* A level that changes the width takes its input in a buffer of that width, which the
@@ -2404,7 +2452,8 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
          * none. */
         if (sc) {
             const bool dn_in = (int64_t)sds[L - 1] == 2 || (int64_t)tds[L - 1] == 2;
-            E.in = dn_in ? decl_b(b, nm.f("venc.l%d.in", L), RAD_BF16, { R[L], cin })
+            E.in = dn_in ? decl_b(b, nm.f("venc.l%d.in", L), RAD_BF16, { R[L], cin },
+                                 RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST)
                          : m.v_lv[(size_t)L - 1].a;
             const char* sc_src = nm.ckpt("vae.encoder.down_blocks.%d.resnets.0.conv_shortcut", L);
             E.scw = wh(nm.f("venc.l%d.sc.weight", L), nm.ckpt("%s.weight", sc_src),
@@ -2508,13 +2557,13 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     /* The tiled encode's ops, declared last: b_vtile and b_eqt then live across the whole trunk,
      * which the tiled pass runs once a tile, so no trunk buffer shares their bytes. */
     m.op_vt_plan = rw(b, RAD_OP(b, "vtile_plan",
-                                RAD_PARAMS(RAD_RANGE("M", 1, m.tiles), RAD_INT("tile", kTile),
+                                RAD_PARAMS(RAD_RANGE("M", 1, m.enc_tiles), RAD_INT("tile", kTile),
                                            RAD_INT("overlap", kOverlap),
                                            RAD_INT("ratio", kVaeRatio)),
                                 RAD_NOWEIGHTS),
                      {}, { m.b_tplan });
     m.op_vt_crop = rw(b, RAD_OP(b, "vtile_crop",
-                                RAD_PARAMS(RAD_RANGE("M", 1, m.tiles * (int64_t)kEncMaxSide * kEncMaxSide),
+                                RAD_PARAMS(RAD_RANGE("M", 1, m.enc_tiles * (int64_t)kEncMaxSide * kEncMaxSide),
                                            RAD_INT("tile", kTile), RAD_INT("overlap", kOverlap),
                                            RAD_INT("ratio", kVaeRatio), RAD_STR("dtype", "f32")),
                                 RAD_NOWEIGHTS),
@@ -2885,6 +2934,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_INVAL;
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
+    m.max_area = video_area(ctx->gen_max_pixels);
+    if (m.max_area < kMinSide * kMinSide) {
+        fprintf(stderr, "radiance: minimaxh3: the video pixel limit must allow a %dx%d frame\n",
+                kMinSide, kMinSide);
+        return RAD_E_INVAL;
+    }
     m.nm = Names(ctx->scope);
     Names& nm = m.nm;
     RAD_ARCH_TRY(check_format(meta));
@@ -2931,6 +2986,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* backend = rad_meta_gets(meta, "fastvideo_inference.attention_backend", "");
     if (!std::strcmp(backend, "VIDEO_SPARSE_ATTN_H3")) {
         m.vsa = true;
+        m.vsa_gated = rad_meta_geti(meta, "fastvideo_inference.vsa_gate_compress", 1) != 0;
+        m.vsa_min_rows = rad_meta_geti(meta, "fastvideo_inference.vsa_min_tokens", 0);
+        m.vsa_dense_layers = rad_meta_geti(meta, "fastvideo_inference.vsa_dense_prefix_layers", 0);
+        if (m.vsa_min_rows < 0 || m.vsa_dense_layers < 0 || m.vsa_dense_layers >= gd.n_layer ||
+            (m.vsa_gated && (m.vsa_min_rows || m.vsa_dense_layers))) {
+            fprintf(stderr, "radiance: minimaxh3: invalid video sparse attention cutoffs\n");
+            return RAD_E_UNSUPPORTED;
+        }
         m.vsa_sparsity = rad_meta_getf(meta, "fastvideo_inference.vsa_sparsity", -1.0);
         const long long tile = rad_meta_geti(meta, "fastvideo_inference.vsa_tile_size", 0);
         if (tile != kVsaRows || !(m.vsa_sparsity >= 0.0 && m.vsa_sparsity < 1.0)) {
@@ -2939,7 +3002,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "in [0, 1)\n", tile, m.vsa_sparsity, (int)kVsaRows);
             return RAD_E_UNSUPPORTED;
         }
-        vsa_bounds(m.vsa_sparsity, &m.vsa_tiles, &m.vsa_k);
+        vsa_bounds(m.vsa_sparsity, m.max_area, gd.max_tok, &m.vsa_tiles, &m.vsa_k);
     } else if (*backend && std::strcmp(backend, "FLASH_ATTN")) {
         fprintf(stderr, "radiance: minimaxh3: the checkpoint was made for the attention '%s'; this "
                         "plugin runs dense attention and VIDEO_SPARSE_ATTN_H3\n", backend);
@@ -2972,21 +3035,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.gr = gd;
     m.gr.max_tok = kMaxText;
-    m.maxV = max_video_rows();
+    m.maxV = max_video_rows(m.max_area);
     m.maxA = kAudioCh * max_audio();
-    m.tiles = max_tiles();
+    m.tiles = max_tiles(m.max_area);
     m.tpr = (m.tiles + m.W - 1) / m.W;
     if (gd.n_layer >= kGrpAda - kGrpDit - 1 || gd.n_layer > kGrpVae - kGrpAda ||
         m.gt.n_layer >= kGrpRefiner) {
         fprintf(stderr, "radiance: minimaxh3: the networks are too deep for the weight groups\n");
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->max_tok < max_step_rows() || ctx->max_tok < m.tpr * kPeriod) {
-        fprintf(stderr, "radiance: minimaxh3: a pass carries %lld rows; the longest video's step "
-                        "needs %lld and its decode %lld\n", (long long)ctx->max_tok,
-                (long long)max_step_rows(), (long long)(m.tpr * kPeriod));
+    /* The driver checks the full decode row count, even though each rank issues only its share. */
+    const int64_t decode_max_rows = m.tiles * kPeriod;
+    const int64_t min_step_rows = max_step_rows(m.max_area, kMinChunks);
+    if (ctx->max_tok < min_step_rows || ctx->max_tok < decode_max_rows) {
+        fprintf(stderr, "radiance: minimaxh3: a pass carries %lld rows; the shortest video's step "
+                        "needs up to %lld and a decode up to %lld\n", (long long)ctx->max_tok,
+                (long long)min_step_rows, (long long)decode_max_rows);
         return RAD_E_INVAL;
     }
+    /* An explicit row cap can shorten the video while keeping enough room for every canvas.
+     * Keep the original bounds for codecs and reference buffers. References consume the
+     * remaining step rows and the driver checks the complete packed sequence per request. */
+    int64_t max_chunks = kMaxChunks;
+    while (max_step_rows(m.max_area, max_chunks) > ctx->max_tok) --max_chunks;
 
     /* The vision tower, when the checkpoint or container has its weights: every MiniMax-H3 config
      * names one. */
@@ -3036,16 +3107,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.latents_tail = kLtail;
         d.dec_latents = kDecLat;
         d.min_chunks = kMinChunks;
-        d.max_chunks = kMaxChunks;
+        d.max_chunks = max_chunks;
         d.latent_scale = kScale;
         d.latent_channels = kC;
         d.patch = kPatch;
         d.size_multiple = kMult;
         d.min_side = kMinSide;
-        d.max_area = kMaxArea;
+        d.max_area = m.max_area;
         d.max_aspect = kMaxAspect;
-        d.default_width = kDefW;
-        d.default_height = kDefH;
+        const double shrink = std::sqrt(static_cast<double>(m.max_area) / static_cast<double>(kMaxArea));
+        const int64_t scaled_h = static_cast<int64_t>(static_cast<double>(kDefH) * shrink);
+        const int64_t scaled_w = static_cast<int64_t>(static_cast<double>(kDefW) * shrink);
+        d.default_height = std::max<int64_t>(kMinSide, (scaled_h / kMult) * kMult);
+        const int64_t fit_w = std::min(scaled_w, m.max_area / d.default_height);
+        d.default_width = std::max<int64_t>(kMinSide, (fit_w / kMult) * kMult);
         d.default_chunks = kDefChunks;
         d.sample_rate = kRate;
         d.audio_rate = kAudioRate;
@@ -3108,7 +3183,7 @@ static_assert((int)RAD_VREF_PICTURE == (int)kR2VRefImage &&
 static bool ref_pack_of(const RadVideoGeom* g, const int32_t* ref_tab, Ref2VAPack* p,
                         bool positions) {
     const int32_t nr = ref_tab[0], nk = ref_tab[1];
-    if (nr < 0 || nk < 0 || nr > 64 || nk > 2) return false;
+    if (nr < 0 || nk < 0 || nr > 64 || nk > 3) return false;
     std::vector<Ref2VARef> refs;
     std::vector<Ref2VAKeyframe> keys;
     const int32_t* w = ref_tab + 2;
@@ -3116,9 +3191,13 @@ static bool ref_pack_of(const RadVideoGeom* g, const int32_t* ref_tab, Ref2VAPac
         if (w[0] < RAD_VREF_PICTURE || w[0] > RAD_VREF_VIDEO || w[1] < 1) return false;
         refs.push_back(Ref2VARef{ w[0], w[2], w[3], w[4], w[5] });
     }
-    /* A keyframe is a picture: its soundtrack has no slot to be encoded into. */
+    /* The keyframes' slots: two pictures, the first and last frames', and one soundtrack, the
+     * song guide's. */
+    int32_t pics = 0, songs = 0;
     for (int32_t i = 0; i < nk; ++i, w += 3) {
-        if (w[2] != 0) return false;
+        pics += w[1] > 0;
+        songs += w[2] > 0;
+        if (pics > 2 || songs > 1) return false;
         keys.push_back(Ref2VAKeyframe{ w[0], w[1], w[2] });
     }
     const Ref2VAGeom pg{ (int)g->lat_frames, (int)g->lat_h, (int)g->lat_w, (int)g->n_audio };
@@ -3141,7 +3220,11 @@ static std::vector<Ref2VATagRun> ref_pads_of(const int32_t* ref_tab) {
 struct RefPart { int audio; int64_t row; };
 static void ref_parts(const int32_t* ref_tab, std::vector<RefPart>* out) {
     const int32_t nr = ref_tab[0], nk = ref_tab[1];
-    for (int32_t i = 0; i < nk; ++i) out->push_back({ 0, venc_slot_row(RAD_ENC_KEYFRAME, i + 1) });
+    const int32_t* k = ref_tab + 2 + 6 * (int64_t)nr;
+    for (int32_t i = 0, pic = 0; i < nk; ++i, k += 3) {
+        if (k[1] > 0) out->push_back({ 0, venc_slot_row(RAD_ENC_KEYFRAME, ++pic) });
+        if (k[2] > 0) out->push_back({ 1, aenc_slot_row(RAD_ENC_GUIDE, 1) });
+    }
     const int32_t* w = ref_tab + 2;
     for (int32_t i = 0; i < nr; ++i, w += 6) {
         const int32_t kind = w[0], slot = w[1];
@@ -3341,6 +3424,22 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
         aseg = pk.segs[pk.segs.size() - 2].start;
         vseg = vid.start;
     }
+    const bool use_vsa = m.vsa && R >= m.vsa_min_rows;
+    if (use_vsa) {
+        int64_t prefix = 0;
+        if (V->ref_tab) {
+            for (const Ref2VASeg& s : pk.segs)
+                if (s.start < vseg) prefix += vsa_prefix_tiles(s.end - s.start);
+        } else {
+            prefix = vsa_prefix_tiles(nt) + vsa_prefix_tiles(arows);
+        }
+        const int64_t video = vsa_video_tiles(V->geom.lat_frames, V->geom.lat_h / kPatch,
+                                              V->geom.lat_w / kPatch);
+        if (prefix + video > m.vsa_tiles || vsa_keep(m.vsa_sparsity, video) > m.vsa_k) {
+            rad_step_fail(c, "minimaxh3: packed sequence exceeds sparse attention tile capacity");
+            return;
+        }
+    }
 
     if (V->step == 0) {
         RAD_ISSUE_N(c, m.op_rnd_v, vrows, praw(V->first_d, RAD_I32, 1), praw(V->seed, RAD_U32, 2),
@@ -3381,9 +3480,16 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
                 return;
             }
             const int64_t row = parts[pi++].row;
+            /* A soundtrack's slot holds a channel every kEncSlotRowsA / kAudioCh rows (step_aenc)
+             * and its segment the channels one after the other, n / 2 latents each: a song
+             * guide's are the encoded song's first, cut where the video ends. */
             if (aud)
-                RAD_ISSUE_N(c, m.op_ain, n, brow_slice(m.b_enca, row, n, kAudioC), RAD_W(m.w_ain),
-                            RAD_W(m.b_ain), RAD_NONE, brow_slice(m.b_h, s.start, n, D));
+                for (int64_t ch = 0, t = n / kAudioCh; ch < kAudioCh; ++ch)
+                    RAD_ISSUE_N(c, m.op_ain, t,
+                                brow_slice(m.b_enca, row + ch * (kEncSlotRowsA / kAudioCh), t,
+                                           kAudioC),
+                                RAD_W(m.w_ain), RAD_W(m.b_ain), RAD_NONE,
+                                brow_slice(m.b_h, s.start + ch * t, t, D));
             else
                 RAD_ISSUE_N(c, m.op_vin, n, brow_slice(m.b_evc, row, n, kPatchVals),
                             RAD_W(m.w_vin), RAD_W(m.b_vin), RAD_NONE,
@@ -3457,13 +3563,15 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
                     RAD_W(B.w_kn));
         RAD_ISSUE_N(c, B.op_kq, R, bcol(m.b_qkv, qd, qd, R), brows(m.b_k8, R), brows(m.b_ks, R));
         RAD_ISSUE_N(c, B.op_vq, R, bcol(m.b_qkv, 2 * qd, qd, R), brows(m.b_v8, R), RAD_B(m.b_vs));
-        if (m.vsa) {
+        if (use_vsa && B.op_vsa) {
+            const RadOperand pooled_values = m.vsa_gated ? bcol(m.b_qkv, 2 * qd, qd, R) : RAD_NONE;
+            const RadOperand coarse = m.vsa_gated ? RAD_B(m.b_coarse) : RAD_NONE;
+            const RadOperand gate = m.vsa_gated ? bcol(m.b_qkv, 3 * qd, qd, R) : RAD_NONE;
             RAD_ISSUE_N(c, B.op_sel, R, bcol(m.b_qkv, 0, qd, R), bcol(m.b_qkv, qd, qd, R),
-                        bcol(m.b_qkv, 2 * qd, qd, R), segs, geom, RAD_B(m.b_sel),
-                        RAD_B(m.b_coarse));
-            RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_qkv, 0, qd, R), bcol(m.b_qkv, qd, qd, R),
-                        brows(m.b_v8, R), segs, geom, RAD_B(m.b_sel), RAD_B(m.b_coarse),
-                        bcol(m.b_qkv, 3 * qd, qd, R), brows(m.a_attn.x, R), brows(m.b_k8, R),
+                        pooled_values, segs, geom, RAD_B(m.b_sel), coarse);
+            RAD_ISSUE_N(c, B.op_vsa, R, bcol(m.b_qkv, 0, qd, R), bcol(m.b_qkv, qd, qd, R),
+                        brows(m.b_v8, R), segs, geom, RAD_B(m.b_sel), coarse,
+                        gate, brows(m.a_attn.x, R), brows(m.b_k8, R),
                         brows(m.b_ks, R), RAD_B(m.b_vs));
         } else {
             RAD_ISSUE_N(c, B.op_attn, R, bcol(m.b_qkv, 0, qd, R), bcol(m.b_qkv, qd, qd, R),
@@ -3645,7 +3753,7 @@ static void step_video(RadCtx* c, const RadBatch* batch, const Model& m) {
     const int64_t hp = lh * kScale, wp = lw * kScale, n = (int64_t)V->n_frames_out * hp * wp;
     RAD_ISSUE_N(c, m.op_stitch, n, brows(pix, nt * kPeriod),
                 praw(V->geom_d + RAD_VGEOM_CHUNK_FRAMES, RAD_I32, 5),
-                brow_slice(m.b_prev, lane * kFtail * (int64_t)kMaxArea, (int64_t)kFtail * hp * wp, 3),
+                brow_slice(m.b_prev, lane * kFtail * m.max_area, (int64_t)kFtail * hp * wp, 3),
                 brows(m.b_frames, n));
 }
 
@@ -3728,7 +3836,7 @@ static int64_t step_venc_tiled(RadCtx* c, const RadVideoGenBatch* V, const Model
     const int64_t lat_h = H / kVaeRatio, lat_w = W / kVaeRatio;
     const std::vector<int64_t> ty = tile_starts(lat_h), tx = tile_starts(lat_w);
     const int64_t nh = (int64_t)ty.size(), nw = (int64_t)tx.size(), nt = nh * nw;
-    if (nt > m.tiles) {
+    if (nt > m.enc_tiles) {
         rad_step_fail(c, "minimaxh3: a Vencode pass whose picture splits into more tiles than "
                          "the encoder declares room for");
         return row0;
@@ -4066,7 +4174,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * the most tiles. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
-    out->gen_rows = std::max<int64_t>(max_step_rows(), max_tiles() * kPeriod);
+    const int64_t area = video_area(out->gen_max_pixels);
+    if (area < kMinSide * kMinSide) return RAD_E_INVAL;
+    out->gen_rows = std::max<int64_t>(max_step_rows(area), max_tiles(area) * kPeriod);
     out->gen_video = 1;
     return RAD_OK;
 }

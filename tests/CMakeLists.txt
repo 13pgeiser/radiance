@@ -15,7 +15,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE arch_test bailing_hybrid_arch_test breeze_arch_test flint_arch_test glm5next_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test)
+set(RAD_TESTS_NO_CORE minimaxh3_limits_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test flint_arch_test glm5next_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test)
 
 # fixture_test tests tools/kfixture.cpp and tools/opshapes.cpp (the seeded draw, the reduction and
 # the on-disk recording) directly, kbench_test tools/kbench_core.cpp (rad-kbench's rules), and
@@ -50,6 +50,23 @@ set(RAD_TESTS_WITH_LEGACY chatparse_test chatparse_gemma4_test)
 # relayout_iqr_test holds the IQR relayout to the stored form r4d_iqr.h describes, so it also
 # compiles r4d_iqr_layout.cpp.
 set(RAD_TESTS_WITH_R4D_HOST relayout_parity_test r4d_ar_links_test relayout_iqr_test)
+add_executable(r3d_moe_iqr_host r3d_moe_iqr_host.cpp ../libr3d/r3dh_moe_iqr_layout.cpp)
+target_link_libraries(r3d_moe_iqr_host PRIVATE radiance::abi)
+add_test(NAME r3d_moe_iqr_host COMMAND r3d_moe_iqr_host)
+set_tests_properties(r3d_moe_iqr_host PROPERTIES LABELS unit)
+if(TARGET libr3d)
+  get_target_property(r3d_targets libr3d HIP_ARCHITECTURES)
+  if(r3d_targets STREQUAL "gfx1100")
+    add_executable(r3d_moe_iqr_gpu r3d_moe_iqr_gpu.cpp ../core/util/rad_util.cpp)
+    target_link_libraries(r3d_moe_iqr_gpu PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+    target_compile_options(r3d_moe_iqr_gpu PRIVATE -ffp-contract=off)
+    add_dependencies(r3d_moe_iqr_gpu libr3d)
+    add_test(NAME r3d_moe_iqr_catalogue COMMAND r3d_moe_iqr_gpu $<TARGET_FILE:libr3d> --catalogue-only)
+    set_tests_properties(r3d_moe_iqr_catalogue PROPERTIES LABELS unit)
+    add_test(NAME r3d_moe_iqr_gpu COMMAND r3d_moe_iqr_gpu $<TARGET_FILE:libr3d>)
+    set_tests_properties(r3d_moe_iqr_gpu PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
+  endif()
+endif()
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
 include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
@@ -89,6 +106,7 @@ set_target_properties(harness_fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAK
 # Binaries registered as several entries, <bin>_shard<k> running `<bin> --shard k/n`, so their
 # cases run in parallel and no entry is the fast tier's long pole.
 set(RAD_TEST_SHARDS_gbnf_test 4)
+set(RAD_TEST_SHARDS_mtp_rrs_test 14)  # chi-square statistics: ~5 CPU minutes in all (the adaptive depth's rules and their controls are ~2 of them); fourteen ctest entries of under a minute and a half each
 
 # ------------------------------------------------------------------ the environment of every test
 #
@@ -132,6 +150,8 @@ set(RAD_TEST_ENV ${RAD_TEST_CARD_ENV} "ROCR_VISIBLE_DEVICES=99")
 
 # Binaries that need more CPU than the default budget, and what costs it. Lower an entry when its
 # cost comes down, so the tripwire stays tight.
+set(RAD_TEST_CPU_BUDGET_mtp_rrs_test 100)  # chi-square over 2e5..4e5 seeds a case
+set(RAD_TEST_CPU_BUDGET_mtp_block_test 40)  # exact enumeration (g up to 4) plus ~1.6e6 chi-square steps over the real shared verify code
 set(RAD_TEST_CPU_BUDGET_quant_ggml_test 25)  # llama.cpp's iq1_s and iq2_* grid searches, ~13 s
 set(RAD_TEST_CPU_BUDGET_tokenizer_test 20)  # the reference encoder over every corpus: ~3 s built by GCC 16, ~10.5 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s with the batched-tower case
@@ -168,12 +188,16 @@ string(APPEND RAD_PERF_SCRIPT "include([==[${CMAKE_CURRENT_SOURCE_DIR}/perf_entr
 
 # shipped_plugins_test loads the shipped architecture plugins, which bind the plugin-facing C ABI
 # back to the host at dlopen, so like the engine it carries all of rad_core and exports it.
-set(RAD_TESTS_WHOLE_CORE shipped_plugins_test)
+set(RAD_TESTS_WHOLE_CORE shipped_plugins_test generator_lora_engine_test)
 
 file(GLOB RAD_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
 if(NOT RAD_HIP_FOUND)
-  list(FILTER RAD_TESTS EXCLUDE REGEX "/dspark_device_test\\.cpp$")
+  list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
+# A card test takes a plugin's path and is registered below, on the card only.
+list(FILTER RAD_TESTS EXCLUDE REGEX "/sconv_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/l2clip_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/r3d_iqr_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_TESTS_NO_CORE)
@@ -203,6 +227,30 @@ foreach(t ${RAD_TESTS})
         target_compile_definitions(${n} PRIVATE RAD_NEMOTRON_TEST_AVX=1)
       endif()
     endif()
+  elseif(n STREQUAL "r3d_iqr_test")
+    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp)
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
+  elseif(n STREQUAL "r3d_iqr_selection_test")
+    add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
+    target_link_libraries(r3d_iqr_fixture PRIVATE radiance::abi)
+    if(TARGET libr3d)
+      get_target_property(r3d_targets libr3d HIP_ARCHITECTURES)
+    endif()
+    if(r3d_targets STREQUAL "gfx1100")
+      target_compile_definitions(r3d_iqr_fixture PRIVATE R3D_IQR_SHIPPED_CATALOGUE)
+      target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
+      add_dependencies(r3d_iqr_fixture libr3d)
+    else()
+      target_sources(r3d_iqr_fixture PRIVATE ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
+                                              ${CMAKE_SOURCE_DIR}/libr3d/r3d_shapes.cpp)
+      target_include_directories(r3d_iqr_fixture PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
+      target_compile_definitions(r3d_iqr_fixture PRIVATE R3D_DENSE_IQR)
+    endif()
+    add_executable(${n} ${t})
+    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
+    target_compile_definitions(${n} PRIVATE R3D_IQR_FIXTURE="$<TARGET_FILE:r3d_iqr_fixture>")
+    add_dependencies(${n} r3d_iqr_fixture)
   elseif(n IN_LIST RAD_TESTS_HARNESS)
     add_executable(${n} ${t})
     add_dependencies(${n} harness_fixture)
@@ -280,10 +328,32 @@ foreach(t ${RAD_TESTS})
   if(n STREQUAL "mem_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
   endif()
-  if(n STREQUAL "dspark_device_test")
+  if(n STREQUAL "spechub_device_test")
+    # The device verify rows against their host rows: on a card, so it carries the gpu label and
+    # the card environment (without either it would pass having checked nothing).
+    if(RAD_HIP_FOUND AND TARGET spechub)
+      add_test(NAME ${n} COMMAND ${n})
+      set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n STREQUAL "dspark_device_test")
     if(RAD_HIP_FOUND AND TARGET libr4d)
       add_dependencies(${n} libr4d)
       add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+      set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n STREQUAL "attn_rel_device_test")
+    # attn_paged_rel's libr4d rows against libref on the card (tests/attn_rel_device_test.cpp).
+    if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
+      add_dependencies(${n} libr4d libref)
+      add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so
+                                 ${RAD_PLUGIN_OUT}/kernels/libref.so)
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77
@@ -314,6 +384,50 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/rad_perf_tests.cmake "${RAD_PERF_SCRIPT}"
 set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
              ${CMAKE_CURRENT_BINARY_DIR}/rad_perf_tests.cmake)
 
+if(TARGET libr3d)
+  get_target_property(r3d_targets libr3d HIP_ARCHITECTURES)
+  if(r3d_targets STREQUAL "gfx1100")
+    add_executable(r3d_iqr_device_test r3d_iqr_device_test.cpp)
+    target_link_libraries(r3d_iqr_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+    target_compile_options(r3d_iqr_device_test PRIVATE -ffp-contract=off)
+    set_target_properties(r3d_iqr_device_test PROPERTIES ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    add_dependencies(r3d_iqr_device_test libr3d)
+    add_test(NAME r3d_iqr_catalogue_test COMMAND r3d_iqr_device_test $<TARGET_FILE:libr3d> --catalogue-only)
+    set_tests_properties(r3d_iqr_catalogue_test PROPERTIES LABELS unit ENVIRONMENT "${RAD_TEST_ENV}")
+    add_test(NAME r3d_iqr_device_test_card COMMAND r3d_iqr_device_test $<TARGET_FILE:libr3d>)
+    set_tests_properties(r3d_iqr_device_test_card PROPERTIES LABELS gpu RESOURCE_LOCK card
+      SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+  endif()
+endif()
+
+# sconv_res on the card: libr4d's exported launcher against the formula, over the model's shapes.
+if(RAD_HIP_FOUND AND TARGET libr4d)
+  add_executable(sconv_device_test ${CMAKE_CURRENT_SOURCE_DIR}/sconv_device_test.cpp)
+  set_target_properties(sconv_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(sconv_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(sconv_device_test libr4d)
+  add_test(NAME sconv_device_test_card COMMAND sconv_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+  set_tests_properties(sconv_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+# l2_clip on the card: libr4d's exported launcher against the formula, at the model's shapes.
+if(RAD_HIP_FOUND AND TARGET libr4d)
+  add_executable(l2clip_device_test ${CMAKE_CURRENT_SOURCE_DIR}/l2clip_device_test.cpp)
+  set_target_properties(l2clip_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(l2clip_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(l2clip_device_test libr4d)
+  add_test(NAME l2clip_device_test_card COMMAND l2clip_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+  set_tests_properties(l2clip_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
 # ================================================================== the device tests on a card
 #
 # The unit entries run on the host backend. These run the tests whose code differs on a card (the
@@ -321,7 +435,7 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
 # card, one at a time: a test that commits device memory fails beside another holding it, or beside
 # a server.
 if(RAD_HIP_FOUND)
-  foreach(n device_test mem_test place_test runtime_test quant_tcq_gpu_test)
+  foreach(n device_test mem_test place_test runtime_test quant_tcq_gpu_test glm_device_test)
     add_test(NAME ${n}_card COMMAND ${n} -perf_)
     set_tests_properties(${n}_card PROPERTIES
       LABELS gpu
@@ -331,11 +445,29 @@ if(RAD_HIP_FOUND)
   endforeach()
 endif()
 
+# glm_device_test holds the GLM plugin's fused device rows to libr4d's chains byte for byte on a
+# card (skips without one, or without the device rows); it needs both libraries' paths.
+if(TARGET glm AND TARGET glm_device_test)
+  target_link_libraries(glm_device_test PRIVATE ${CMAKE_DL_LIBS})
+  target_compile_definitions(glm_device_test PRIVATE
+    RAD_GLM_LIB="${RAD_PLUGIN_OUT}/kernels/glm.so"
+    RAD_R4D_LIB="${RAD_PLUGIN_OUT}/kernels/libr4d.so"
+    RAD_REF_LIB="${RAD_PLUGIN_OUT}/kernels/libref.so")
+  add_dependencies(glm_device_test glm)
+  if(TARGET libref)
+    add_dependencies(glm_device_test libref)
+  endif()
+  if(TARGET libr4d)
+    add_dependencies(glm_device_test libr4d)
+  endif()
+endif()
+
 # plugin_test's libr4d cases run against the shipped RDNA4 library. Only a build whose GPU
 # targets name an RDNA4 card makes one; the define tells the test which kind of build it is in,
 # so a one-card build for another family skips those cases instead of failing strict mode.
 if(TARGET libr4d)
   target_compile_definitions(plugin_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
   add_dependencies(plugin_test libr4d)
 endif()
 
@@ -350,6 +482,12 @@ if(TARGET spechub)
     target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
   endif()
   add_dependencies(spechub_wiring_test spechub)
+  # spechub_device_test runs the plugin's device verify rows against their host rows on a card
+  # (skips without one); it needs the same library path.
+  target_link_libraries(spechub_device_test PRIVATE ${CMAKE_DL_LIBS})
+  target_compile_definitions(spechub_device_test PRIVATE
+    RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
+  add_dependencies(spechub_device_test spechub)
   # sample_test's coupling case declares a Sampler with draft_coupling set and needs the verify
   # op the spechub plugin carries (its host row); it skips when the library is absent.
   add_dependencies(sample_test spechub)
@@ -368,6 +506,7 @@ endif()
 # (llama_fp8 for convert_test's --set of an fp8 quantization_config).
 set(RAD_E2E_DEPS radiance rad-convert libref libquant nemotron35_embed qwen3_embed qwen3_embed_ffn_iq8r
                  qwen35_bf16 lfm2_bf16 gemma4 gemma4_bf16 llama_dense_fp8 llama_fp8 qwenimage21)
+list(APPEND RAD_E2E_DEPS lfm3_bf16)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
@@ -393,6 +532,14 @@ foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test spa
     endif()
   endif()
 endforeach()
+# This test loads a tiny generator in process and holds real adapter slots through replacement
+# and unload. Export its core callbacks and build only the model/plugin it exercises.
+if(TARGET generator_lora_engine_test)
+  target_compile_definitions(generator_lora_engine_test PRIVATE
+    RAD_E2E_CONVERT="$<TARGET_FILE:rad-convert>" RAD_E2E_HOME="${RAD_PLUGIN_OUT}")
+  add_dependencies(generator_lora_engine_test rad-convert libref libquant qwenimage21)
+  set_tests_properties(generator_lora_engine_test PROPERTIES LABELS "e2e" TIMEOUT 90)
+endif()
 # 6 to 17 s by build type and load, mostly libref's GEMMs and decode steps and the engine's own
 # startups, so labelled `e2e` and kept out of the fast tier; the host and full tiers run it.
 if(TARGET engine_e2e_test)
@@ -421,6 +568,11 @@ foreach(t arch_test breeze_arch_test glm5next_test nemotronh_test)
     add_dependencies(${t} libref)
   endif()
 endforeach()
+# glm5next_test also loads plugin/glm's glm.so when it is configured, for its schemas and its
+# machine check.
+if(TARGET glm AND TARGET glm5next_test)
+  add_dependencies(glm5next_test glm)
+endif()
 
 # kbench_mutant_test runs rad-kbench against the deliberately defective kernel libraries
 # (core/plugin/testplugin/kbmutant.cc) on the host backend, so it needs the tool, libref and the
@@ -453,6 +605,20 @@ if(RAD_HIP_FOUND AND TARGET r4d_selftest)
     LABELS "slow;gpu"
     TIMEOUT 2400
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
+endif()
+
+# ================================================================== the chained waits' scalar-cache flush
+#
+# A chained kernel whose wait is r4d_chain_wait_vec skips `s_dcache_inv` (libr4d/r4d_chain.h). This
+# compiles every unit with a chained kernel to gfx1201 assembly with the build's own flags and fails
+# on a kernel that skips it and has a scalar load, from anything but its argument segment, behind
+# its acquire. No card needed; it recompiles the kernels (minutes), hence `slow`.
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(RAD_HIP_FOUND AND Python3_FOUND AND CMAKE_EXPORT_COMPILE_COMMANDS)
+  add_test(NAME chain_scalar_audit
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/chain_scalar_audit.py
+                   ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/chain_scalar_audit --check)
+  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800)
 endif()
 
 # ================================================================== libhalo's interface parity
@@ -567,9 +733,11 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
                 ${R4D_DIR}/r4d_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
                 ${R4D_DIR}/r4d_keyed.hip ${R4D_DIR}/r4d_lili.hip
-                ${R4D_DIR}/r4d_vit_muse.hip)
-set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit)
+                ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_ple_conv_bf16.hip
+                ${R4D_DIR}/r4d_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${R4D_DIR}/r4d_moe_nvfp4.hip ${R4D_DIR}/r4d_attn_res.hip ${R4D_DIR}/r4d_situ.hip
+                ${R4D_DIR}/r4d_gated_quant_i8.hip)
+set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres gated_quant
+                  dsa lili vit sconv l2clip rel nvfp4 attnres)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -611,7 +779,9 @@ else()
                 ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_mla.cpp
                 ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
                 ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_lili.cpp
-                ${R4D_EMU}/test_vit.cpp)
+                ${R4D_EMU}/test_vit.cpp ${R4D_EMU}/test_sconv.cpp
+                ${R4D_EMU}/test_l2clip.cpp ${R4D_EMU}/test_rel.cpp ${R4D_EMU}/test_nvfp4.cpp ${R4D_EMU}/test_attnres.cpp
+                ${R4D_EMU}/test_gated_quant.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -648,7 +818,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel nvfp4 attnres gated_quant)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -659,7 +829,8 @@ if(R4D_EMU_BUILT)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
-                       r4d_emu_dsa r4d_emu_lili
+                       r4d_emu_dsa r4d_emu_lili r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_nvfp4 r4d_emu_attnres
+                       r4d_emu_gated_quant
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
   # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
@@ -807,14 +978,17 @@ endif()
 #
 # docs/OPS.md is the authoritative op table, so this test checks it against what the plugins dump
 # (dropped optional operands, a missing `:inout`, parameters moved into `params`, undeclared
-# parameters). Cheap, so in the fast tier. libr4d.so is added when built; the script reports
-# "  SKIP " rather than passing when a plugin will not dump.
+# parameters). Cheap, so in the fast tier. libr4d.so and glm.so are added when built; the script
+# reports "  SKIP " rather than passing when a plugin will not dump.
 set(RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/libref.so)
 if(TARGET spechub)
   list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/spechub.so)
 endif()
 if(RAD_HIP_FOUND AND TARGET libr4d)
   list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+endif()
+if(TARGET glm)
+  list(APPEND RAD_OPSDOC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/glm.so)
 endif()
 add_test(NAME ops_doc
          COMMAND ${CMAKE_SOURCE_DIR}/tools/ops_doc_check.sh
@@ -857,7 +1031,15 @@ endif()
 add_test(NAME artifact_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/artifact_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(artifact_sums PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+# The page rules that were each broken in production and are not visible to any C++ test: a tile
+# figure that goes stale, a drift clause that fires on a prefill sample, a tile that clips its own
+# figures. Cheap, and it needs neither Node nor a browser.
+add_test(NAME page_rules
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/page_rules.sh ${CMAKE_SOURCE_DIR})
+set_tests_properties(page_rules PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 if(RAD_PYTHON3)
+  add_test(NAME vhead_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/vhead_test.py)
+  set_tests_properties(vhead_test PROPERTIES LABELS "unit;fast" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME rad_export_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/rad_export_test.py)
   set_tests_properties(rad_export_test PROPERTIES LABELS "unit;fast" TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME spark25_validation_test

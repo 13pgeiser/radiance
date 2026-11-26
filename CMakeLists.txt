@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.1.0 LANGUAGES C CXX)
+project(radiance VERSION 2.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -325,6 +325,8 @@ add_subdirectory(arch)
 # spechub: the linear-MTP coupling kernels (--draft-coupling). Built by default; without the flag
 # no op resolves to its rows.
 add_subdirectory(plugin/spechub)
+# glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
+add_subdirectory(plugin/glm)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()

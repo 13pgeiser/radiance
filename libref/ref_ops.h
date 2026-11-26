@@ -76,6 +76,8 @@ int ref_grid_embed_pad     (const RadArgs*, RadStream);
 int ref_grid_embed_aa      (const RadArgs*, RadStream);
 int ref_grid_embed_cpe     (const RadArgs*, RadStream);
 int ref_window_order       (const RadArgs*, RadStream);
+int ref_attn_res_mix      (const RadArgs*, RadStream);
+int ref_situ_mul          (const RadArgs*, RadStream);
 int ref_lili_cand          (const RadArgs*, RadStream);
 int ref_lili_attn          (const RadArgs*, RadStream);
 int ref_lili_factor        (const RadArgs*, RadStream);
@@ -124,6 +126,7 @@ int ref_ple_gate           (const RadArgs*, RadStream);
 int ref_ple_conv           (const RadArgs*, RadStream);
 int ref_ple_conv_bias      (const RadArgs*, RadStream);
 int ref_causal_conv1d      (const RadArgs*, RadStream);
+int ref_sconv_res          (const RadArgs*, RadStream);
 int ref_cast               (const RadArgs*, RadStream);
 int ref_softmax            (const RadArgs*, RadStream);
 
@@ -140,10 +143,12 @@ int ref_gemm_nt_q_gated    (const RadArgs*, RadStream);
 int ref_dflash_select      (const RadArgs*, RadStream);
 int ref_dflash_markov_greedy(const RadArgs*, RadStream);
 int ref_dflash_markov_greedy_f32(const RadArgs*, RadStream);
+int ref_dspark_rnn_markov_greedy(const RadArgs*, RadStream);
 int ref_dflash_tree        (const RadArgs*, RadStream);
 int ref_gram_accum         (const RadArgs*, RadStream);
 int ref_rmsnorm_had_quant_i8(const RadArgs*, RadStream);
 int ref_gated_had_quant_i8 (const RadArgs*, RadStream);
+int ref_gated_quant_i8    (const RadArgs*, RadStream);
 int ref_dequant            (const RadArgs*, RadStream);
 int ref_dequant_w4         (const RadArgs*, RadStream);
 
@@ -165,6 +170,7 @@ int ref_attn_paged         (const RadArgs*, RadStream);
 int ref_attn_paged_anchor_window(const RadArgs*, RadStream);
 int ref_attn_paged_tree    (const RadArgs*, RadStream);
 int ref_attn_paged_sink    (const RadArgs*, RadStream);
+int ref_attn_paged_rel     (const RadArgs*, RadStream);
 int ref_attn_dense         (const RadArgs*, RadStream);
 int ref_attn_cross         (const RadArgs*, RadStream);
 int ref_table_add          (const RadArgs*, RadStream);
@@ -299,6 +305,7 @@ int ref_moe_cb_relayout    (const RadParam*, int, int, const RadEncoding*, const
 int ref_moe_cb_unrelayout  (const RadParam*, int, int, const RadEncoding*, const int*,
                             const void*, int64_t, const RadTensor*, int);
 int ref_scale_rows         (const RadArgs*, RadStream);
+int ref_l2_clip            (const RadArgs*, RadStream);
 int ref_moe_gather         (const RadArgs*, RadStream);
 int ref_row_topk           (const RadArgs*, RadStream);
 int ref_row_topk_merge     (const RadArgs*, RadStream);
@@ -372,6 +379,8 @@ REF_SHAPE_FN(ref_grid_embed_pad);
 REF_SHAPE_FN(ref_grid_embed_aa);
 REF_SHAPE_FN(ref_grid_embed_cpe);
 REF_SHAPE_FN(ref_window_order);
+REF_SHAPE_FN(ref_attn_res_mix);
+REF_SHAPE_FN(ref_situ_mul);
 REF_SHAPE_FN(ref_lili_cand);
 REF_SHAPE_FN(ref_lili_attn);
 REF_SHAPE_FN(ref_lili_factor);
@@ -420,6 +429,7 @@ REF_SHAPE_FN(ref_ple_gate);
 REF_SHAPE_FN(ref_ple_conv);
 REF_SHAPE_FN(ref_ple_conv_bias);
 REF_SHAPE_FN(ref_causal_conv1d);
+REF_SHAPE_FN(ref_sconv_res);
 REF_SHAPE_FN(ref_cast);
 REF_SHAPE_FN(ref_softmax);
 
@@ -435,10 +445,12 @@ REF_SHAPE_FN(ref_gemm_nt_q_gated);
 REF_SHAPE_FN(ref_dflash_select);
 REF_SHAPE_FN(ref_dflash_markov_greedy);
 REF_SHAPE_FN(ref_dflash_markov_greedy_f32);
+REF_SHAPE_FN(ref_dspark_rnn_markov_greedy);
 REF_SHAPE_FN(ref_dflash_tree);
 REF_SHAPE_FN(ref_gram_accum);
 REF_SHAPE_FN(ref_rmsnorm_had_quant_i8);
 REF_SHAPE_FN(ref_gated_had_quant_i8);
+REF_SHAPE_FN(ref_gated_quant_i8);
 REF_SHAPE_FN(ref_dequant);
 REF_SHAPE_FN(ref_dequant_w4);
 
@@ -457,6 +469,7 @@ REF_SHAPE_FN(ref_attn_paged);
 REF_SHAPE_FN(ref_attn_paged_anchor_window);
 REF_SHAPE_FN(ref_attn_paged_tree);
 REF_SHAPE_FN(ref_attn_paged_sink);
+REF_SHAPE_FN(ref_attn_paged_rel);
 REF_SHAPE_FN(ref_attn_dense);
 REF_SHAPE_FN(ref_attn_cross);
 REF_SHAPE_FN(ref_table_add);
@@ -567,6 +580,7 @@ REF_SHAPE_FN(ref_moe_gemm_q_mod4);
 REF_SHAPE_FN(ref_moe_gemm_w4a8);
 REF_SHAPE_FN(ref_moe_gemm_w4a4);
 REF_SHAPE_FN(ref_scale_rows);
+REF_SHAPE_FN(ref_l2_clip);
 REF_SHAPE_FN(ref_moe_gather);
 REF_SHAPE_FN(ref_row_topk);
 REF_SHAPE_FN(ref_row_topk_merge);
@@ -598,6 +612,53 @@ REF_SHAPE_FN(ref_sample_mask);
 REF_SHAPE_FN(ref_sample_pick);
 REF_SHAPE_FN(ref_sample_argmax);
 REF_SHAPE_FN(ref_sample_logprobs);
+
+int ref_attn_umt5(const RadArgs*, RadStream);
+int ref_gelu_umt5(const RadArgs*, RadStream);
+REF_SHAPE_FN(ref_attn_umt5);
+REF_SHAPE_FN(ref_gelu_umt5);
+
+int ref_wan_rope_table(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_rope_table);
+
+int ref_wan_rope(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_rope);
+
+int ref_wan_mod_norm(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_mod_norm);
+
+int ref_wan_gated_add(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_gated_add);
+
+int ref_wan_unpatch(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_unpatch);
+
+int ref_wan_vae_frame_cu(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_vae_frame_cu);
+
+int ref_wan_vae_history(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_vae_history);
+
+int ref_wan_vae_expand(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_wan_vae_expand);
+
+int ref_timestep_embed_f64(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_timestep_embed_f64);
+
+int ref_flow_unipc_step(const RadArgs*, RadStream);
+
+REF_SHAPE_FN(ref_flow_unipc_step);
+int ref_attn_dense_ref(const RadArgs*, RadStream);
+REF_SHAPE_FN(ref_attn_dense_ref);
 
 }  /* extern "C" */
 #endif /* RAD_REF_OPS_H */

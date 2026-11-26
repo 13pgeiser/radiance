@@ -29,6 +29,7 @@
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
+#include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
 #include "text/tokenizer.h"
@@ -38,13 +39,16 @@
 #include "lora/adapter.h"
 #include "lora/slots.h"
 #include "fleet/broker.h"
+#include "place/expert_restore.h"
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace rad {
@@ -62,12 +66,16 @@ struct TierJob;
 struct StepSlot;
 class ExpertStats;   /* place/xstats.h */
 class XsTally;
+class ExpertMemoryOps;
 
 struct VramFacts;   /* mem/vram_budget.h */
 struct WeightFootprint;   /* place/planner.h */
 
+struct EngineMemoryTestAccess;
+
 class Engine {
 public:
+    friend struct EngineMemoryTestAccess;
     explicit Engine(Config cfg);
     ~Engine();
 
@@ -132,6 +140,12 @@ public:
      * Set at bring-up. */
     bool one_step() const { return embedding_; }
     bool parked() const { return parked_.load(std::memory_order_acquire); }
+    /* A failed fence forbids paging and fallback unload until a later complete drain succeeds. */
+    int memory_fence_status() const { return memory_fence_status_.load(std::memory_order_acquire); }
+    int prepare_unload(); // only after all producer threads have joined
+    int retry_memory_fence();
+    bool producers_stopped() const { return producers_stopped_.load(std::memory_order_acquire); }
+    bool stopping() const { return stopping_.load(std::memory_order_acquire); }
     /* While parked, the linear-state snapshot store's pinned host memory goes back to the host:
      * the park emptied the prefix cache, so the store holds no snapshot, and the next unpark pins
      * it again before paging in (4 GiB pins in about 0.3 s, far less than the host copies of
@@ -144,9 +158,9 @@ public:
      * container, whole weights at a time. The bytes filled, or a negative status. From the fleet's
      * thread, with the model idle. */
     int64_t fill_host(int64_t max_bytes);
-    /* Host memory a refill (a restore's or a host fill's) holds while it runs, at most: the
-     * relayout pool's staged inputs (kRefillStaging), its workers' output buffers and the sweep's
-     * pinned windows. The fleet keeps this much room for it. */
+    /* Host-room allowance for a refill's staged inputs, output scratch and read windows. CPU
+     * container warming preflights its aggregate inputs and partial output against this allowance;
+     * ordinary loading may still need a complete unusually large weight. */
     static constexpr int64_t kRefillStaging = (int64_t)2 << 30;
     static constexpr int64_t kRefillHost = (int64_t)4 << 30;
     /* What release_host_spare gave back and unpark will pin again. */
@@ -222,6 +236,8 @@ public:
     uint64_t cvec_salt_for(bool on) const { return on ? cvec_salt_ : 0; }
 
 private:
+    friend struct EngineBaseWeightsTestAccess;
+    friend struct EngineQuietTestAccess;
     /* One thread per tensor-parallel rank, each owning one device. Ranks share the address
      * space, so there is no IPC or serialisation and the step batch is shared by pointer rather
      * than broadcast (spec §1). */
@@ -272,7 +288,7 @@ private:
     /* The first of this engine's instance slots (RadBuildCtx::slot_base), held from load_plugins
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
-    bool cards_claimed_ = false;    /* rad_dev_cards_claim, for an engine of more than one rank */
+    bool cards_claimed_ = false;    /* rad_dev_cards_claim, balanced during teardown */
 
     /* RadModelMeta holds bare char*, so the strings behind its key/value table must outlive
      * every declare. */
@@ -317,18 +333,35 @@ public:
     /* The adapter files a generator request may name: --lora's and those under --lora-dir. */
     std::vector<std::string> gen_lora_names() const;
 private:
-    /* A generator's adapter files by name (--lora, POST /v1/load_lora_adapter, --lora-dir), opened
-     * once and kept mapped; compositions read them when a combination is put in a slot. */
-    int gen_lora_open(const std::string& name, std::shared_ptr<const lora::AdapterFile>* out,
-                      std::string* err);
+    /* A generator keeps explicitly loaded files and snapshots discovered files on a cache miss. */
     int gen_lora_start();
+    struct LoraReplacement {
+        rad_buf buffer;
+        std::vector<uint16_t> values;
+    };
+    using LoraReplacements = std::vector<std::vector<LoraReplacement>>;
+    int gen_lora_prepare_replacements(const std::map<std::string, lora::Composite>& modules,
+                                      const std::map<std::string, std::vector<float>>& deltas,
+                                      LoraReplacements* replacements, std::string* err) const;
     /* Every rank's packed bytes into `slot` of its pools, each rank on a stream of its own. */
     int lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>& packed,
-                  std::string* err);
+                  std::string* err, const LoraReplacements* replacements = nullptr);
     bool                        lora_gen_ = false;
     std::unique_ptr<lora::KeyMap> lora_keys_;
     mutable std::mutex          lora_lib_mu_;
-    std::map<std::string, std::pair<std::string, std::shared_ptr<const lora::AdapterFile>>> lora_lib_;
+    struct AdapterEntry {
+        std::string path;
+        std::optional<FileRevision> revision; // Empty for an explicitly loaded adapter.
+        std::shared_ptr<const lora::AdapterFile> file;
+        uint64_t version;
+    };
+    int resolve_gen_adapter(const std::string& name, AdapterEntry* entry, std::string* err);
+    int snapshot_gen_adapter(const std::string& path, std::shared_ptr<const lora::AdapterFile>* file,
+                             std::string* err, const FileRevision* expected = nullptr) const;
+    std::map<std::string, AdapterEntry> lora_lib_;
+    std::set<std::string> unloaded_gen_adapters_;
+    std::set<std::string> gen_bias_modules_; // Bias operands supported on every tensor-parallel rank.
+    uint64_t next_adapter_version_ = 1;
 private:
     std::atomic<uint64_t>      lora_epoch_{0};   /* step-loop iterations, for slot reuse */
     lora::SlotTable            lora_table_;      /* reads lora_epoch_, so declared after it */
@@ -380,12 +413,15 @@ private:
      * rank's planner in place of the container's activation profile. */
     std::vector<RadFileProfile> expert_profile_;
     int load_weights();
+    void seal_base_weights();
     /* After a page-in: every weight with a byte in `spans` (memory the page-in mapped back empty,
      * dev_page_refilled) is read from the container and laid out again at its current address,
      * through the load's sweep and relayout pool. */
     /* `before_writes`, when set, runs once before the refill's first write into the spans. */
+    enum class RefillDestination { Device, Host };
     int refill_weights(const std::vector<PageSpan>& spans, const char* what = "restore",
-                       const std::function<int()>& before_writes = {});
+                       const std::function<int()>& before_writes = {},
+                       RefillDestination destination = RefillDestination::Device);
     /* dev_page_in (or the live form with `left`) and the refill of what it mapped back empty. */
     int page_back_in(int64_t* left);
     int configure_kv();
@@ -419,15 +455,9 @@ private:
     /* The text frontend, loaded from the container. The sampler's grammars walk `vocab_view_`,
      * which references `vocab_` and must not outlive it. */
     std::shared_ptr<const Vocab> vocab_;
-    /* End-of-generation ids the chat format also writes as a call delimiter: a call boundary is
-     * not a turn's, so the decoder does not stop on them (run_server demotes them). */
-    std::vector<int32_t> eog_demoted_;
-    /* End-of-generation as the decoder sees it: the vocabulary's set, minus the demoted ids. */
-    bool is_eog(int32_t id) const {
-        if (!vocab_ || !vocab_->is_eog(id)) return false;
-        for (int32_t d : eog_demoted_) if (d == id) return false;
-        return true;
-    }
+    /* `vocab_` itself, writable: bring-up takes call delimiters out of its end-of-generation set
+     * (demote_call_delimiters) before anything is built from the set. Not written after that. */
+    std::shared_ptr<Vocab> vocab_own_;
     std::unique_ptr<VocabView>   vocab_view_;
     /* The container's second vocabulary (rad-convert --tokenizer2), which an image generator that
      * declares `aux_tokens` reads its prompt through; null without one. */
@@ -470,6 +500,10 @@ private:
      * once it is idle with nothing in flight and waits there until hold_req_ clears. */
     std::atomic<bool>             hold_req_{false};
     std::atomic<bool>             hold_ack_{false};
+    std::atomic<int>              hold_status_{RAD_OK};
+    std::atomic<int>              memory_fence_status_{RAD_OK};
+    std::atomic<bool>             producers_stopped_{true};
+    std::atomic<bool>             map_fence_pending_{false};
     /* hold_point's wait: woken when the hold clears (hold_release) or the engine stops
      * (wake_hold). */
     std::mutex                    hold_mu_;
@@ -478,7 +512,11 @@ private:
     void                          hold_release();
     void                          wake_hold();
     int                           unpark_with(std::string* why, int64_t* left);
-    void                          drain_streams();
+    int                           drain_streams();
+    int                           drain_tier_streams();
+    int                           report_tier_jobs(std::vector<TierJob>& jobs,
+                                                   const std::vector<char>& ok, uint64_t now);
+    int                           release_deferred_quietly();
     std::vector<int>              rank_devices() const;   /* each rank's card, in rank order */
     server::Server*               srv_ = nullptr;   /* run_server's, while it runs */
     std::atomic<int64_t>          background_jobs_{0};  /* server::Deps::background */
@@ -490,23 +528,29 @@ private:
     int64_t                       flex_want_ = 0;
     bool                          flex_preempt_ = false;
     bool                          flex_kv_ = true;          /* the cache's flex may go too */
-    int64_t                       flex_got_ = -1;
+    int64_t                       flex_got_ = 0;
+    bool                          flex_done_ = false;
+    int                           flex_status_ = RAD_OK;
     uint64_t                      flex_room_ns_ = 0;
     void                          flex_service();
     void                          flex_room_tick(uint64_t now_ns);
     /* Expert flex (§6.7). Each rank's slab borrows from its own reserved range (Rank::xflex), the
      * top `xflex_bytes_` of it backed; the ceiling is the loan that covers every slot carved there.
-     * xflex_tick grows it on the step loop while the engine is busy, a GiB at a time once the
+     * xflex_tick grows it while busy, or restores surrendered backing while idle, a GiB
+     * at a time once the
      * slab has filled what it holds; xflex_give recalls and unbacks it, between steps. */
     std::atomic<int64_t>          xflex_bytes_{0};
     std::atomic<int64_t>          xflex_want_{0};
+    ExpertFlexRestore             xflex_restore_;  /* step-loop state, reset on park */
     int64_t                       xflex_cap_ = 0;
     int64_t                       xflex_claimed_ = 0;       /* the claim's expert bytes a card */
     uint64_t                      xflex_ns_ = 0, xflex_busy_ns_ = 0, xflex_retry_ns_ = 0;
     void                          xflex_tick(bool busy);
     int64_t                       xflex_give(int64_t bytes);
     int64_t                       xflex_settle();
+    int                           xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory);
     /* run_quiet's handoff to the step loop (quiet_service). */
+    std::mutex quiet_call_mu_;  /* one caller owns the pending callback through completion */
     std::mutex                    quiet_mu_;
     std::condition_variable       quiet_cv_;
     std::atomic<bool>             quiet_pending_{false};
@@ -549,6 +593,8 @@ private:
     bool state_slots_of(uint64_t seq, std::vector<int32_t>* out) const;
 
     int  load_vocab();
+    int  build_vocab_view();
+    int  demote_call_delimiters();
     int  declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool sizing = false);
     /* The build context for every declare of rank `rank` at `max_tok`; the real declare and the
      * arena's sizing declares differ only in max_tok. */
@@ -677,6 +723,70 @@ private:
     bool couple_evidence_ = false;   /* the completed-verify line was written (once a process) */
     bool couple_host_note_ = false;  /* the host-domain counterpart was written (once) */
     bool couple_malformed_note_ = false;   /* a status -1 round was reported (once) */
+    int64_t couple_planes_ = 0;            /* the rounds the state plane holds */
+    /* --draft-depth adaptive (sched/draft_depth.h, engine_draft.cpp): the chain of a step stops by
+     * the head's own laws, so its rounds are issued one decision at a time. After the pass of
+     * round r the engine copies that round's state rows to depth_rb_ and records depth_ev_[r - 1];
+     * the driver waits for the event of the round a decision needs, reads the statistic and issues
+     * the next round or ends the chain. depth_of_[i] is drafting row i's final depth, which
+     * expect_draft, set_draft and the coupling's bind all take in place of the rounds that ran. */
+    DraftDepthCfg depth_cfg_;
+    RadEvent      depth_ev_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    bool          depth_issued_[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
+    std::vector<DraftDepthRow> depth_row_;
+    std::vector<int32_t>       depth_of_;
+    int           depth_seen_ = 0;                      /* rounds observed this step */
+    static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
+    struct DepthStats {
+        uint64_t steps = 0, rows = 0, rounds = 0, drafts = 0, lawless = 0, waits = 0, blocked = 0;
+        uint64_t hist[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+        double   wait_us = 0;
+        uint64_t late = 0;
+        /* By the drafts a step made (d): the card's cycle from that step's first statistic to the
+         * next step's (its later rounds, the verify of d + 1 rows, the sampler, the next history
+         * pass), and what the verify of d drafts accepted. */
+        double   cyc_us[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+        uint64_t cyc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+        uint64_t acc[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {}, acc_n[RAD_MTP_COUPLE_MAX_ROUNDS + 1] = {};
+    } depth_stats_;
+    std::chrono::steady_clock::time_point depth_e1_{};   /* the last step's first statistic */
+    uint64_t      depth_logged_ = 0;                     /* depth_stats_.rows at the last line */
+    int           depth_last_ = 0;                       /* and the deepest chain that step made */
+    /* --draft-depth-load (sched/draft_depth.h): the load-aware rule and the late choice of the
+     * verify's rows, for a step that drafts for depth_cfg_.load_from sequences or more, and the
+     * online calibration of the tables they read. */
+    DraftDepthOnline depth_online_;
+    bool          depth_online_on_ = false;              /* --draft-depth-load-calib online */
+    int           depth_other_rows_ = 0;                 /* the next verify's token rows that draft nothing */
+    bool          depth_load_step_ = false;              /* this step's chains were decided by the load-aware rule */
+    bool          depth_load_on_ = false;                /* --draft-depth-load on: the tables exist */
+    /* A chain between the step that drafted it and the verify that settles it, by card slot: what
+     * the online calibration counts once the accepted count is known. */
+    struct DepthPend {
+        uint64_t seq = 0;
+        int32_t  depth = 0, rule = 0, n_s = 0;           /* depth 0: nothing pending */
+        float    s[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    };
+    std::vector<DepthPend> depth_pend_;
+    /* The step before this one, for the rule's rate and prices: when its passes ended, and whether
+     * it was a pure decode step of how many drafting rows. */
+    std::chrono::steady_clock::time_point depth_note_t_{};
+    int           depth_note_step_ = -2, depth_note_rows_ = 0;
+    uint64_t      depth_note_n_ = 0;
+    void          depth_step_note(const RadBatch* b, const StepOut& so);
+    void          depth_load_log(const char* when) const;
+    /* RADIANCE_DEBUG_CONC_LOG=<file>, diagnostics of the load-aware rule: one line a decode step (rows,
+     * rounds, each chain's depth and statistics, what the verify accepted) and one a refresh of
+     * the tables. */
+    std::FILE*    depth_log_ = nullptr;
+    void          depth_log_step(const RadBatch* b, const StepOut& so);
+    /* Drafting row i's depth after issue_serial_drafter: its own under the adaptive rule, else the
+     * rounds every row ran. */
+    int  depth_row_nodes(int i) const;
+    int  depth_readback_issue(int round, int n);
+    int  depth_observe_upto(int round, int n, const StepOut& so);
+    void depth_log_stats(const char* when);
     /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow). */
     template <class Row> int stage_couple_draws(const Row* rows, int n);
     int  bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t card);
@@ -716,6 +826,20 @@ private:
      * the checkpoint save waits for its context pass (save_checkpoints). */
     bool drafter_snap_ = false;
     int  save_checkpoints();
+    /* Checkpoints through the stage (KVManager::ckpt_stage).
+     *
+     * ckpt_snap_ok_: the plugin snapshots inside a step (RadArchProbe::ckpt_snap_ok); with a
+     * stage on every rank the scheduler then takes a prompt's tail snapshot inside its last chunk
+     * (Scheduler::set_ckpt_inside). Such a
+     * snapshot is the stage's one contiguous copy to the host slot rather than a pitched copy a
+     * group. */
+    bool ckpt_snap_ok_ = false;
+    bool ckpt_inside_ = false;
+    std::vector<int64_t>   ck_stage_off_, ck_stage_lb_;
+    int  ckpt_stage_open();
+    /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
+     * (Ctx::set_ckpt_snap); every other step disarms them. */
+    int  ckpt_stage_arm(const RadBatch* b);
     /* A tree drafter (rad_drafter_tree), driven on the card only: ADV_BTAKE takes its parents,
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
      * the context pass by that path. */

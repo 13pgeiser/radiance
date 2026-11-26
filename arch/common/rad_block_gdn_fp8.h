@@ -134,6 +134,11 @@ struct GdnFP8 {
      * pf_out_rows rows and pf_out_seqs sequences. 0 where none is declared. */
     rad_op  op_pf_out = 0;
     int64_t pf_out_rows = 0, pf_out_seqs = 0;
+    /* The same read as a second op for steps of at least pf_out_v_rows rows, where the
+     * architecture measured another workgroup count for them (decl_prefetch's `blocks`); 0 where
+     * every step takes op_pf_out. */
+    rad_op  op_pf_out_v = 0;
+    int64_t pf_out_v_rows = 0;
     rad_op op_ar = 0, op_add = 0;
     /* The next block absorbs this block's closing all-reduce (see rad_block_attn_gated_fp8.h). */
     bool ar_out = false;
@@ -367,6 +372,9 @@ inline int GdnFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
     }
 
     RAD_ARCH_TRY(q_o.declare(b, g, w.o, v_dim));
+    /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
+     * taken only when a runtime adapter targets this source (see the gated attn block). */
+    out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
     RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
                              RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
@@ -508,11 +516,12 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * holds nothing behind it), else on the second lane behind a join from lane 0 (as
      * prefetch_beside). */
     if (op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
+        const rad_op pf = op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
         if (prefetch_lane0()) {
-            RAD_ISSUE(c, op_pf_out, RAD_W(out.w));
+            RAD_ISSUE(c, pf, RAD_W(out.w));
         } else {
             if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
-                RAD_ISSUE(c, op_pf_out, RAD_W(out.w));
+                RAD_ISSUE(c, pf, RAD_W(out.w));
             rad_lane(c, 0);
         }
     }
@@ -551,7 +560,43 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * gated norm, quantiser and out projection are per row, so a pure prefill step can finish them
      * a piece at a time and hand off each piece's reduction behind it. */
     const bool cut = !own_ar && pieces && pieces->cuts(T) && D == 0 && P > 0 && !op_add;
+    /* A checkpoint inside the step (RadBatch::ckpt_cut): the convolution, solve and scan run over
+     * [0, cut) and [cut, T) as two pieces, each the chunk of those rows (the state handed on
+     * through the cache, the second piece's context its first row's position, as ArPieces' pieces
+     * do), and the state and convolution slots go to the checkpoint stage between them. The first
+     * piece is issued at the band a chunk of its rows takes, so the snapshot holds the bytes a
+     * step ending at the checkpoint leaves. */
+    const int64_t ck = batch->ckpt_cut;
+    const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+    if (ck_split) {
+        for (int64_t p = 0; p < 2; ++p) {
+            const int64_t n = p == 0 ? ck : T - ck;
+            const int32_t* cu = batch->ckpt_cu + p;
+            RAD_ISSUE_N(c, op_conv_prep, n,
+                        bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
+                        RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                        praw(cv_idx, RAD_I32, 1),
+                        praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                        brows(w.gdec, T), brows(w.beta, T));
+            RAD_ISSUE_N(c, op_kkt, n,
+                        brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                        praw(cu, RAD_I32, 2), brows(w.kkt, T));
+            RAD_ISSUE_N(c, op_scan, n,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                        brows(w.gdec, T), brows(w.beta, T),
+                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                        brows(w.o.x, T), kv_cache(kv_state, layer),
+                        praw2(st_idx, RAD_I32, 1, st_w));
+            if (p == 0) {
+                rad_ckpt_snap(c, kv_state, layer);
+                rad_ckpt_snap(c, kv_conv, layer);
+            }
+        }
+    }
     if (P > 0) {
+        if (!ck_split) {
         RAD_ISSUE(c, op_conv_prep,
                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
@@ -569,6 +614,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                   kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                   brows(w.o.x, T), kv_cache(kv_state, layer),
                   praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
+        }
         if (cut) {
             for (int64_t r0 = 0; r0 < T; r0 += pieces->rows) {
                 const int64_t n = T - r0 < pieces->rows ? T - r0 : pieces->rows;

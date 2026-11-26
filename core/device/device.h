@@ -43,8 +43,18 @@ extern "C" void rad_dev_host_wrote(void);
  * lets a chained kernel (named r4dchain*) wait in its prologue instead of behind the barrier bit.
  * Only on the AQL backend, whose queues keep the completion counter, and only where the model's
  * plugin measured a gain (RadArchProbe::chain_pays): with its drafter decoding speculatively, or
- * with and without one (rad_dev_chain_infer, from the engine before any row resolves). */
+ * with and without one (rad_dev_chain_infer, from the engine before any row resolves).
+ *
+ * rad_dev_chain_infer(2) says more: every chained form this engine can launch fences itself
+ * (RadKernelChainFn saying 2, abi/rad_abi.h). rad_dev_chain_unfenced then answers 1, and the
+ * backend issues a chained launch that has lost its barrier bit without the packet processor's
+ * acquire as well (aql.cpp, "the acquire of a chained launch"). */
 extern "C" int  rad_dev_chain_enabled(void);
+/* VRAM the runtime keeps resident as queue scratch on `props`' card once a kernel with a private
+ * segment has run (0 on the host backend and on unified memory). Charged to the VRAM budget with
+ * the hardware queues. */
+extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* props);
+extern "C" int  rad_dev_chain_unfenced(void);
 extern "C" void rad_dev_chain_infer(int pays);
 
 /* One range of a ranged copy: `bytes` from source offset `src` to destination offset `dst`, all
@@ -97,8 +107,8 @@ extern "C" int rad_link_hold(RadStream s, int on);
 /* The launches this thread issues between `on` 1 and `on` 0 are a collective's: their blocks wait
  * for the other ranks' blocks of the same launch on another card. A recorded pass keeps the mark.
  *
- * rad_dev_cards_claim tells the backend which cards an engine's collectives run on (`on` 1, once
- * per engine with more than one rank) and that the engine is gone (`on` 0). On a card more than one
+ * rad_dev_cards_claim tells the backend which cards an engine uses (`on` 1, once per engine)
+ * and that the engine is gone (`on` 0). On a card more than one
  * engine has claimed, nothing may wait on the card behind a collective except the collective's own
  * blocks (aql.cpp, "collectives on a shared card"). A claim that makes a card shared returns once
  * everything issued before it on that card's streams has finished. */
@@ -461,6 +471,11 @@ extern std::atomic<int64_t> dev_stuck_exit_ms;
  * disarms: the phase the flag exempts is only the engine's first. */
 extern std::atomic<bool> dev_engine_ready;
 
+/* The NUMA node GPU-accessible pinned host memory prefers, -1 for the node nearest each card.
+ * Set from `memory.pinned-numa-node` before serving (the fleet validates the number); the AQL
+ * backend reads it wherever it pins. A reload moves only what it pins after. */
+extern std::atomic<int> dev_pinned_numa_node;
+
 /* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
  * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves
  * that everything more than that many packets earlier has completed. Argument slots and tape
@@ -587,6 +602,10 @@ public:
     /* Whether every byte of [off, off+bytes) is backed; check before handing a range to a
      * kernel. */
     bool is_committed(int64_t off, int64_t bytes) const;
+    /* Actual backing inside a range, and the contiguous backed suffix. A sum alone cannot
+     * prove that every address a top-down expert loan exposes is mapped. */
+    int64_t committed_bytes(int64_t off, int64_t bytes) const;
+    int64_t committed_suffix() const;
 
     /* Parking (dev_page_out): every backed extent copied to pinned host memory on `s`, then
      * unbacked; the bytes held on the host, or an error. page_in backs the same extents again and

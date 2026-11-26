@@ -7,10 +7,10 @@ plugin claims.
 
 | plugin | id | quantisation | what it serves |
 |---|---|---|---|
-| `arch/qwen3_embed` | `qwen3` | *(empty)* | Qwen3-Embedding and Qwen3-Reranker (0.6B, 4B and 8B): causal BF16 text retrieval at TP1, last-token pooling and two-row scoring ([details](QWEN3-RETRIEVAL.md)) |
+| `arch/qwen3_embed`, `arch/qwen3_embed_ffn_iq8r` | `qwen3` | *(empty)*, `w8a8_ffn_fwht128` | Qwen3-Embedding and Qwen3-Reranker (0.6B, 4B and 8B): BF16 text retrieval at TP1; experimental FFN-only IQ8R variant ([details](QWEN3-RETRIEVAL.md)) |
 | `arch/llama_fp8` | `llama` | `fp8_e4m3` | the plain LLaMA decoder under the `fp8_e4m3` descriptor; its linears go through `LinearFP8` (`arch/common/rad_fp8.h`), which refuses a block-fp8 weight at load |
 | `arch/llama_dense_fp8` | `llama` | *(empty)* | the same graph from a bf16 checkpoint, linears made IQ8R by a recipe (`data/recipes/minicpm5-2b-iq8r.recipe`) or kept bf16. MiniCPM5-2B |
-| `arch/qwen35_bf16` | `qwen35` | *(empty)* | the Qwen3.5/3.6/3.8 dense hybrid, served bf16 |
+| `arch/qwen35_bf16` | `qwen35` | *(empty)* | the Qwen3.5/3.6/3.8 dense hybrid, served bf16. A trunk linear packed losslessly as `bf16x12` (`data/recipes/q38-27b-bf16x12-df2.recipe`) is read by `gemm_nt` at `bf16x12`, with the same bytes. Optional DFlash2 drafter (`rad-convert --draft-model`). At more than one rank a decode step reads the next GEMM's leading weight bytes into the on-die cache beside each all-reduce, and where launches do not chain beside the delta net's recurrent update, as `qwen35_fp8` does (`weight-prefetch: off` declares none) |
 | `arch/qwen35_fp8` | `qwen35` | `fp8_e4m3` | the same under the `fp8_e4m3` descriptor, and the imported quantisations (an int4 W4A16 release, `data/recipes/q38-27b-w4a16.recipe`); a block-fp8 weight is refused at load |
 | `arch/hyv3_bf16` | `hyv3` | *(empty)* | Tencent Hy-Memory-30B-A3B BF16 safetensors; BF16, W4 or W8A8 weights by recipe; TP1/2, BF16 KV |
 | `arch/hyv3_fp8` | `hyv3` | `fp8` | Tencent Hy-Memory-30B-A3B-FP8's descriptor: the same graph, one dense layer then sigmoid-routed MoE; its per-tensor E4M3 linears are a form this build does not serve; TP1/2, bf16 or int8 KV |
@@ -22,15 +22,17 @@ plugin claims.
 | `arch/clef_bf16` | `clef` | *(empty)* | Cloudflare's clef and clef-flash decision models: `qwen35_bf16`'s trunk with the joint schema head on the card (`arch/common/rad_block_clef.h`), served on `/v1/systemone`; a container selects it with `rad-convert --arch clef` |
 | `arch/clef_fp8` | `clef` | `fp8_e4m3` | the same over `qwen35_fp8`'s trunk |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert (`data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe`) or an AutoRound int4 release (`qwen4exp-autoround-i8-hc8m.recipe`) |
-| `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash: four mHC residual streams over 34 KDA and 11 sparse latent-attention (MLA) layers with a DSA indexer, 288 experts at top-8 under sigmoid routing, attention and dense layers as the container stores them; its MTP layer is a serial drafter. Pictures through its vision tower (`arch/common/rad_block_glm_vision.h`); bf16 KV |
-| `arch/bailing_hybrid` | `bailinghybrid` | *(empty)* | Ling-3.0-flash and its fine-tunes (Ling-3.0-flash-Sante) from the bf16 checkpoint: 35 KDA and 7 dense latent-attention (MLA) layers with a rotary part and a head-wise gate, 512 experts at top-8 under group-limited sigmoid routing with an ungated shared expert, the routed experts as the recipe stores them (`data/recipes/ling3-w4a8-rtn.recipe`); its MTP layer is a serial drafter; Ling-3.0-tiny from its bf16 checkpoint with an IQ8R trunk and rotated int8 experts (`data/recipes/ling-3.0-tiny-iq8r.recipe`, TP1/2; flash's clamped SwiGLU layers have no int8 form); bf16 KV |
+| `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash: four mHC streams, 34 KDA and 11 sparse MLA layers, 288 experts at top-8; IQR-V4 experts and IQ8R trunk via `data/recipes/glm53-iqr-v4.recipe`, KDA kept bf16. IQ8R serves head form without MTP; bf16/fp8 KV, or i8 through `plugin/glm`. Pictures through `arch/common/rad_block_glm_vision.h` |
+| `arch/bailing_hybrid` | `bailinghybrid` | *(empty)* | Ling-3.0-flash and its fine-tunes (Ling-3.0-flash-Sante) from the bf16 checkpoint: 35 KDA and 7 dense latent-attention (MLA) layers with a rotary part and a head-wise gate, 512 experts at top-8 under group-limited sigmoid routing with an ungated shared expert, the routed experts as the recipe stores them (`data/recipes/ling3-w4a8-rtn.recipe`); its MTP layer is a serial drafter; Ling-3.0-tiny from its bf16 checkpoint with an IQ8R trunk and rotated int8 experts (`data/recipes/ling-3.0-tiny-iq8r.recipe`, TP1/2), and flash on the same trunk with rotated four-bit experts (`data/recipes/ling-3.0-flash-iq8r-w4nl64.recipe`; its clamped layers clamp, then quantise); bf16 KV |
 | `arch/bailing_hybrid_gguf` | `bailinghybrid` | `gguf_ftype_25` | Ling-3.0-tiny (24 layers, MLA every fourth with a 256-wide query LoRA, 128 experts of 512 at top-8) as the IQ4_NL GGUF release, its experts re-quantised by `data/recipes/ling-3.0-tiny-iq4.recipe`; no MTP; bf16 KV |
 | `arch/bailing_hybrid_gguf_q80` | `bailinghybrid` | `gguf_ftype_7` | the same tiny family, Q8_0 GGUF release, served whole |
 | `arch/bailing_hybrid_gguf_q4km` | `bailinghybrid` | `gguf_ftype_15` | the same tiny family, Q4_K_M GGUF release, served whole |
 | `arch/bailing_hybrid_gguf_q5km` | `bailinghybrid` | `gguf_ftype_17` | the same tiny family, Q5_K_M GGUF release, served whole |
 | `arch/bailing_hybrid_gguf_q6k` | `bailinghybrid` | `gguf_ftype_18` | the same tiny family, Q6_K GGUF release, served whole |
 | `arch/nemotronh` | `nemotronh` | *(empty)* | Nemotron-3.5-Bolt-74B-A9B (`nemotron_h_omni` around `nemotron_h_puzzle`), its language model from the bf16 checkpoint: 40 Mamba-2, 40 latent-MoE and 8 NoPE attention blocks in the order `layers_block_type` gives, 240 to 496 ungated relu^2 experts a layer in a 1024-wide latent with a relu^2 shared expert; linears and experts as the recipe stores them; pictures and video through its C-RADIO tower (`arch/nemotronh/radio.h`); bf16 KV |
+| `arch/inkling2` | `inkling2` | `nvfp4` experts, `mxfp8` experts | Inkling 2 Mini (`inkling2_loop`), NVFP4 and MXFP8 experts, text only: a 24-layer loop (prelude, core run three times, coda) over 48 applications with their own KV and convolution states, sliding (1024) and full attention, block attention residuals, loop controllers, 128 sigmoid-routed SiTU experts at top-8 ([geometry](#inkling2-inkling-2-mini)). Optional DSpark drafter from the release's `mtp.safetensors` (`rad-convert --draft-model <release>/mtp.safetensors`, `arch/common/rad_block_dspark_inkling.h`), seven tokens a block |
 | `arch/lfm2_bf16` | `lfm2` | *(empty)* | LiquidAI's LFM2 and LFM2-VL, bf16 or IQ8R, one rank |
+| `arch/lfm3_bf16` | `lfm3` | *(empty)* | LiquidAI's LFM3 (LFM3-1.7B), bf16 or IQ8R, one rank: LFM2's short convolutions with full and sliding-window (256) GQA attention, sandwich norms, a partial rotary on the full layers and a sigmoid gate per query head. Text only |
 | `arch/spark25_bf16` | `spark25` | *(empty)* | Spark X2.6, bf16 checkpoint, mixed sliding/full attention, TP1 or TP with exact collectives ([geometry](#spark25-spark-x26)). Optional DSpark drafter when the container already holds `draft.*` tensors, TP1 only. |
 | `arch/spark25_w8a8` | `spark25` | `w8a8_fwht128` | the same with rotated int8 weights and activations (`data/recipes/spark-x26-4b-iq8r.recipe`); an optional DSpark drafter stays bf16 |
 | `arch/embgemma2` | `embeddinggemma2` | *(empty)* | EmbeddingGemma 2: a bidirectional encoder with Gemma 4's vision tower and audio conformer, pooled to one vector |
@@ -40,7 +42,7 @@ plugin claims.
 | `arch/nemotron35_embed` | `mistral3` | *(empty)* | Nemotron 3.5 Embed 1B/8B and Rerank 8B: native BF16 bidirectional text/image retrieval with a Pixtral tower, TP1 ([geometry and contracts](#nemotron35_embed-embedding-models)) |
 | `arch/gemma4_bf16` | `gemma4` | `compressed-tensors` | Gemma 4 31B dense, the E2B/E4B form at one rank, and the 12B (`gemma4_unified`, its image and audio embedders in place of a tower), with its vision tower: sliding-window and proportional-RoPE global (`attention_k_eq_v`) attention, GELU ffn, softcapped logits; int4 codes with an f16 scale per 128 from Google's CT-INT4 (QAT) release or from bf16, served w4a8, or int8 codes on the same grid from bf16 (w8a8, the Q8 container). Optional draft model (`rad-convert --draft-model`): Google's assistant, with no cache of its own (`rad_drafter_shared_kv`), or z-lab's DFlash drafter, the block `arch/gemma4` serves (`arch/common/rad_gemma4_dflash.h`), or RedHatAI's DFlash2 speculator (`arch/common/rad_block_dflash2.h`) |
 | `arch/gemma3` | `gemma3` | *(empty)* | Gemma 3 dense text (TranslateGemma 27B) from the bf16 checkpoint: sliding-window and global attention at one head geometry, GemmaRMSNorm, GELU ffn; linears bf16, or int8, MXFP4 or asymmetric int4 over an activation scaled per (row, 128), as the recipe stores them. Optional DFlash2 drafter (`rad-convert --draft-model`) |
-| `arch/gemma4` | `gemma4` | *(empty)* | Gemma 4 text from Google's bf16 checkpoint (the 26B-A4B MoE and the dense sizes without per-layer embeddings) with z-lab's DFlash drafter; routed experts bf16, or their gate_up rotated int8 (`data/recipes/gemma4-26b-a4b-df-i8.recipe`) |
+| `arch/gemma4` | `gemma4` | *(empty)* | Gemma 4 from Google's bf16 checkpoint (the 26B-A4B MoE and the dense sizes without per-layer embeddings) with the shared BF16 vision tower and z-lab's DFlash drafter; routed experts bf16, or their gate_up rotated int8 (`data/recipes/gemma4-26b-a4b-df-i8.recipe`) |
 | `arch/qwenimage21` | `qwenimage21` | *(empty)* | Qwen-Image 2.1 and 2.1-Turbo, an image generator, from the diffusers pipeline directory; DiT and text encoder bf16 or IQ8R |
 | `arch/krea2` | `krea2` | *(empty)* | Krea 2 Raw and Turbo, an image generator: Qwen3-VL-4B's tapped layers through a text-fusion transformer, a 12.9B single-stream DiT and Wan 2.1's VAE, from the diffusers pipeline directory; bf16 or IQ8R |
 | `arch/sdxl` | `sdxl` | *(empty)* | Stable Diffusion XL and its finetunes (Illustrious, NoobAI, Pony), an image generator: CLIP ViT-L and OpenCLIP bigG text encoders, the 2.6B UNet sampled by k-diffusion's Euler, Euler ancestral or DPM++ 2M on ComfyUI's schedules, the SDXL VAE; from the single-file checkpoint, bf16, one card |
@@ -308,6 +310,7 @@ vision: 27 blocks, hidden 1152, 16 heads -> head_dim 72, patch 16, out_hidden_si
 | recurrent state fp32 | `gdn_recurrent_update_k128_v128_bf16_fp32state` |
 | gated attention, interleaved q/gate | `qk_norm_rope_gate` (reads the q/gate interleave off the operand's row pitch) |
 | GDN gated norm over an interleaved z | `gdn_gated_norm_had_quant_i8` (`zgrp`/`zblk`) |
+| a bf16 head at hidden 5120 | `logits_gemm_bf16_cols` (a wave per four vocabulary columns, the bytes of `logits_gemm_bf16`; at the TP2 slice and eight rows 2157 us against 4289 on an R9700) |
 | vision head_dim 72 | `attn_vit_h72_bf16` |
 
 ## Tensor names: the FP8 safetensors checkpoint
@@ -739,17 +742,48 @@ that equality. `docs/QSA.md` is the decomposition.
 The vision tower is declared when the container carries one and `mm-max-patches` is not 0
 (`arch/common/rad_block_vit.h`, `spec.md` §11).
 
+**A decode step is its launches.** A verify pass at depth 3 is ~900 launches a rank in ~10 ms on two
+R9700, against 4.1 GB of weights read a rank (6.4 ms at the cards' 640 GB/s): the connections' reads,
+the delta net's update, the routers and the reductions are bound by their own chains of loads, not
+by bytes, and every launch behind another costs the step ~1.6 us where it waits for it and ~0.5 us
+where it does not (measured by adding launches; `scripts/stampseq.py`). So where a recorded pass
+lets a launch start beside the last ordered one (`Ctx::haz_mark`), the plugin issues the small
+launches of a decode step where they ride, the same kernels on the same operands in another order
+(`qwen4exp_fp8.cpp`, `kVerifyRows`): k and v in front of the q|gate projection; the indexer's
+keys behind the attention's own launches where nothing of the layer reads them (within the
+exactness bound); the router's weight read beside the mixer's reduction; and from two rows the
+shared expert's down projection in front of the routed one and the weight reads at 32 workgroups
+instead of 64. Chain 3 with coupling, one server, interleaved rounds: 12.11 -> 11.82 ms a step
+(-2.5%) with the chained kernels' wait polling by grid size (`libr4d/r4d_chain.h`); a plain decode
+step takes the order that helps at one row (router read, k and v, the indexer's keys). What did not
+help is in the comments beside each: a read of the mixer's first projection or of the connections'
+matrices in front of their reads, the shared arm beside the router, more workgroups for the reads
+(128: +2.0%, 256: +7.4%), and a connection read that asks for its own matrices before its wait
+(+2.3%).
+
 ---
 
 # `glm5next`: GLM-5.3-Flash
 
-`arch/glm5next` is the language model of GLM-5.3-Flash (`model_type: glm5_next`) as AMD's
-Quark export, `amd/GLM-5.3-Flash-Quark-MXFP4`, lays it out. Quark is an import path, not an execution format:
-the plugin claims the empty descriptor and reads each weight's encoding from the container
-(`data/recipes/glm53-mxfp4.recipe` changes one weight a layer, below). Its vision tower is
-declared beside it when the container carries the tower and the deployment asks for an encoder
-(below). The reference is SGLang's `glm5_next.py` and `glm5_next_nextn.py` at AMD's pinned commit
-654df43; for the tower and its processor, transformers' `glm5_next`.
+`arch/glm5next` serves GLM-5.3-Flash (`model_type: glm5_next`). On 2.x, convert the official
+block-FP8 release, `zai-org/GLM-5.3-Flash`, with `data/recipes/glm53-iqr-v4.recipe`: routed experts
+become IQR-V4, dense/shared feed-forward and MLA q_a, kv_a, q_b and o become IQ8R (group 256,
+fwht128). KDA, the indexer, router, norms, mHC and MLA kv_b stay at their declared wide precision.
+The plugin claims the empty descriptor and reads each weight's encoding from the container.
+
+```sh
+build/bin/rad-convert /srv/models/GLM-5.3-Flash \
+    --recipe data/recipes/glm53-iqr-v4.recipe --max-spec 0 --kv-cache-dtype bf16 \
+    -o /srv/models/glm53-flash-iqr-v4.rad
+```
+
+Serve with `num-speculative-tokens: 0`: IQ8R's MTP wiring is not served. The IQ8R trunk also
+refuses `tp-attn-split: rows`; use the default head form. Block-FP8 and MXFP4 weights are not 2.x
+execution formats. The earlier Quark container is not a substitute for this conversion.
+
+The vision tower is declared when the container carries it and the deployment asks for an encoder
+(below). The architectural references are SGLang's `glm5_next.py` and `glm5_next_nextn.py` at AMD's
+pinned commit 654df43, and transformers' `glm5_next` for the tower and processor.
 
 The plugin is one file over blocks in `arch/common`, one block a file; it declares the buffers
 the blocks share, places them and issues the step's order.
@@ -809,57 +843,53 @@ Traps:
 - **The SwiGLU is clamped, asymmetrically.** The gate is clipped above at 10 before the SiLU and
   not below; the up projection on both sides. The unclamped FP8 epilogue of the dense
   feed-forward does not apply, and `MlpFP8` turns it off when a limit is given.
-- **Quark's excluded layers are block FP8, not bf16.** The export is MXFP4 globally and names
-  the attention and MTP layers in `layer_quant_config` as E4M3 with an f32 `weight_scale` per
-  128 x 128, multiplicative. Read as bf16-scaled `fp8a8`, a scale bf16 cannot hold would round;
-  the plugin declares them at `fp8a8f32`. The importer accepts an override only if it is MXFP4 or this
-  block FP8 and refuses any other, a null or empty one included, by name.
+- **The source's FP8 label does not cover every weight.** The 2.x recipe quantises selected
+  linears and leaves KDA, MLA kv_b and the other wide weights as stored. In particular, it names
+  each MLA `attn_output` layer: a wildcard would also quantise KDA's output. INT8 KDA was rejected
+  by measurement because its KL grew with position; the served KDA stays bf16.
 - **`head_dim` is 0 in the config.** The KDA and MLA widths come from their own keys; the
   plugin fixes 128 and 256 and refuses a checkpoint whose hidden size, layer, vocabulary,
   stream, expert, `index_topk` or MTP layer counts are not these.
 - **MTP concatenates the normalized embedding first,** the normalized previous hidden second.
 - **No RoPE anywhere** (`qk_rope_head_dim` 0); the indexer's only rotation is the Hadamard.
 
-**KV groups.** Five. `kv-cache-dtype: fp8` narrows `kv_latent` alone to E4M3, stored at
-`kv_store`'s default descale of 1 and read by the `mla_attn` fp8kv rows (docs/OPS.md); the other
-four keep the dtypes below whatever the key, and a cache dtype other than bf16 or fp8 is refused
-at declare.
+**KV groups.** Five. `kv-cache-dtype: fp8` narrows `kv_latent` alone to E4M3 at a descale of 1.
+`i8` stores 512 codes and two f16 half scales a token (516 bytes), read in QK and PV by
+`glm_mla_attn_i8kv`. It requires `server.kernels: glm,libr4d,libavx,libref`, in that order;
+otherwise libr4d's bf16 MLA rows can win selection. The other four groups keep their own dtypes.
+See `plugin/glm/README.md` for the measured KL, speed and reader tests; `docs/OPS.md` for layouts.
 
 | group | kind | per layer | layers |
 |---|---|---|---|
-| `kv_latent` | `RAD_KV_FULL`, bf16 (E4M3 under fp8), 1 head of 256, block 4 | the 512-wide normed latent, its two halves in the K and V slots | 11 MLA + MTP |
+| `kv_latent` | `RAD_KV_FULL`, bf16, fp8 or i8, 1 head of 256, block 4 | the 512-wide normed latent, its two halves in the K and V slots | 11 MLA + MTP |
 | `kv_dsa_index` | `RAD_KV_FULL`, u8, block 4 | one page a pooled key: 128 E4M3 codes and their f32 scale (`dsa_pool`'s cache form) | 11 MLA + MTP |
 | `kv_index_tail` | `RAD_KV_LINEAR`, bf16, `[4 + spec, 256]` | the key and gate rows not yet pooled; the ring is wider by the draft depth so a rejected draft rolls back | 11 MLA + MTP |
 | `kv_kda` | `RAD_KV_LINEAR`, f32, 128 x 128 a head | the recurrent state, 64 / tp heads a rank | 34 KDA |
 | `kv_kda_conv` | `RAD_KV_CONV`, bf16, width 4 | the convolution history, 3 x 8192 / tp channels a rank | 34 KDA |
 
-The latent and the index are replicated: every rank keeps the whole latent cache, and the plugin
-declares both so (`rad_kv_group_replicated`), which lets the host tier (`prefix-cache-mib`) hold
-each once a slot: 49.59 KiB a 4-token block at any rank count (`kv_latent` 48.00 KiB over its 12
-layers, `kv_dsa_index` 1.59 KiB), 12.4 KiB a token, where a copy per rank would make a slot
-396.75 KiB at eight. Under fp8 `kv_latent` is 24.00 KiB a block, 6.4 KiB a token in all. The model is a hybrid, so a prefix-cache hit is usable only from a state
-checkpoint at or below it, and `checkpoint-interval` decides how much of a shared system prompt
-is reused.
+The latent and the index are replicated: every rank keeps the whole cache, and
+`rad_kv_group_replicated` lets the host tier (`prefix-cache-mib`) hold each once per slot.
+The IQ8R container has 11 MLA cache layers; a container with MTP has 12. Prefix reuse in this hybrid
+requires a state checkpoint at or below the hit; `checkpoint-interval` sets those boundaries.
 
-**Linears.** The plugin declares each weight at the form the export stores; libr4d has no
-`mxfp4a8` or `fp8a8f32` row for `moe_gemm_q` or `gemm_nt_q` in this build:
+**2.x linears.** `data/recipes/glm53-iqr-v4.recipe` leaves unmatched weights as stored:
 
-| weights | stored | declared |
+| weights | served form | path |
 |---|---|---|
-| routed and shared experts, layers 3-44 | MXFP4: E2M1, an E8M0 scale per 32 | `moe_gemm_q` mxfp4a8, an E4M3 activation scaled per (row, 128) |
-| MLA q_a, kv_a, q_b, o (trunk and MTP); dense feed-forward, layers 0-2 | E4M3, an f32 scale per 128 x 128 | `gemm_nt_q` fp8a8f32 |
-| MTP layer's experts | E4M3, an f32 scale per 128 x 128 | `moe_gemm_q` fp8a8f32 |
-| MLA kv_b | quantised | decoded to bf16 by the recipe; `mla_project` absorbs and expands with it |
-| KDA's seven projections; indexer wq_b, wk with the pool gate | bf16 | `gemm_nt` |
+| routed experts, layers 3-44 | IQR-V4, four-bit computed trellis, fwht128 | `moe_gemm_q` over rotated int8 activations (`libr4d/r4d_moe_iqr.hip`) |
+| dense layers 0-2; shared experts; MLA q_a, kv_a, q_b, o | IQ8R, group 256, fwht128 | `gemm_nt_q`, IQ8R kernels |
+| MLA kv_b | bf16 | `mla_project` |
+| KDA projections; indexer wq_b, wk and pool gate | bf16 | `gemm_nt` |
 | router, index head gates, mHC projections | f32 | `gemm_nt_f32`, `mhc_pre` |
-| embedding, lm_head, MTP eh_proj | bf16 | `embed_lookup`, `logits_gemm`, `gemm_nt` |
+| norms, embedding, lm_head; vision weights | kept wide | their existing norm, embedding, logits and vision ops |
 
-The text container holds 25845 weights, 171.32 GiB, the one with the tower 26143 and 172.37 GiB;
-at eight ranks each card holds 22.06 GiB of them, 19.67 GiB the routed experts.
+The clamped SwiGLU and rotated-int8 quantiser can fuse through `plugin/glm`'s
+`swiglu_clamped_had_quant_i8g`; `docs/IQR.md` describes the weight formats. These are weight
+formats, separate from the independently selected latent-cache dtype.
 
-**MTP.** The plugin declares checkpoint layer 45 as a serial drafter (`RAD_DRAFT_SERIAL`), depth
-3 unless `num-speculative-tokens` says otherwise (at most 31). Its history pass writes the draft
-layer's latent, index and tail for every row and runs its MoE on the proposal rows only.
+**MTP.** `GlmMtp` implements a serial drafter around layer 45. The IQ8R container above excludes
+it (`rad-convert --max-spec 0`); requesting speculation on that trunk is refused. The legacy draft
+path and its tail rollback do not imply IQ8R MTP support.
 
 **Tensor parallelism.** At 1, 2, 4 or 8 ranks; declare refuses any other. `tests/glm5next_test.cpp`
 declares and steps the whole plugin at 1 and 8 against pinned graph and step hashes (the head form,
@@ -878,11 +908,14 @@ written (`GlmTp::run_of`). The indexer alone also splits a smaller step, from 16
 live blocks reach 2^18 (`GlmTp::kSplitWork`). Below the thresholds, as in decode, the collective
 costs more than it saves and every rank runs the replicated or head-split form.
 
-- The routed and the shared experts split their 2048 width into equal contiguous slices, 256 a
-  rank at eight; each rank computes its slice of every expert, and the block's all-reduce sums
-  them. The dense feed-forward splits its 12288 the same way.
+- At four and eight ranks, routed experts split their 2048 width when every gate/up and down
+  pair is MXFP4 or computed-trellis IQR (format 11): 512 or 256 channels a rank. Recognizing MXFP4
+  here is a layout rule, not a 2.x execution path. At two ranks, with `expert_file_tier`, or with
+  another routed encoding, the plugin keeps whole experts on disjoint ranks. Shared experts stay
+  width-sharded; the block's all-reduce sums partials. Dense feed-forward splits its 12288 width.
 - MLA splits by whole heads: the rows of q_b and kv_b (8 heads a rank at eight) and the columns
-  of o. q_a, kv_a and the latent are replicated. Under `tp-attn-split: rows`
+  of o. q_a, kv_a and the latent are replicated. IQ8R refuses the row form; the row-form results
+  below predate its support. On other trunks, under `tp-attn-split: rows`
   (RadBuildCtx::tp_attn_rows, docs/GUIDE.md §4.7), from the threshold, it splits by rows instead
   (`GlmMla::Form::rows`): each rank takes its run under the row rule, the last run shorter,
   through q_b, absorption, attention with all 64 heads (`mla_attn_rows_bf16`, docs/OPS.md),
@@ -1090,6 +1123,12 @@ IQ8R (tiny, `data/recipes/ling-3.0-tiny-iq8r.recipe`): the KDA q|k|v, forget, ga
   the embedding and the head stay bf16. TP1 and TP2 (at TP4 the dense 1152-column slice cuts a
   256-column group and is refused).
 
+IQ8R with four-bit experts (flash, `data/recipes/ling-3.0-flash-iq8r-w4nl64.recipe`): the trunk
+  as above; the routed experts rotated four-bit codes into the w4nl codebook at an E4M3 scale a
+  (row, 64) (`moe_gemm_q` at `w4nl64a8i8h`), read against the trunk's rotated int8 codes.
+  The clamped layers write `swiglu_step`'s bf16 product and quantise it with `had_quant_act_i8g`.
+  Declared at one, two and four ranks; served on two and four cards.
+
 GGUF releases (tiny): IQ4_NL, Q8_0, Q4_K_M, Q5_K_M, Q6_K -- the file's `general.file_type` is
   the claim (`gguf_ftype_25`, `_7`, `_15`, `_17`, `_18`); the release files carry their
   producer's renumbered ftable (IQ4_NL 25, Q4_K_M 15, Q5_K_M 17, Q6_K 18, Q8_0 7), not the
@@ -1149,8 +1188,10 @@ shards the same way; its norms take no collective (each block's all-reduce stays
 `all_reduce` before the residual add), so no `ar_` norm is declared at two ranks.
 
 **The trunk's form** is read from layer 0's fused q|k|v. A rotated int8 trunk needs rotated
-experts (int8 or a rotated four-bit form) and no SwiGLU clamp: the int8 gated products have no
-clamped form, so flash's clamped layers (routed 35-41, shared 34-41) are refused on it by name.
+experts (int8 or a rotated four-bit form). Flash's clamped layers (routed 35-41, shared 34-41)
+write the clamped bf16 product (`swiglu_step`) and quantise it with `had_quant_act_i8g` at the
+group of the down projection that reads it: one launch more than the unclamped
+`gated_had_quant_i8g`, in those layers only.
 Rotated int8 experts under an unrotated trunk are refused too. Where no loaded library serves
 `rmsnorm_had_quant_i8g` (a CPU-only engine), each int8 linear quantises the norm's bf16 output
 itself and the routed experts read a rotated int8 copy written once a layer.
@@ -1420,7 +1461,7 @@ parallel (the model is served on one card).
 
 ---
 
-# `gemma4`: Gemma 4 text and its DFlash drafter
+# `gemma4`: Gemma 4 vision, text and DFlash
 
 `arch/gemma4` serves a container converted from Google's bf16 checkpoint
 (`Gemma4ForConditionalGeneration` or `Gemma4ForCausalLM`), the recipe choosing what is int8:
@@ -1724,8 +1765,10 @@ tower and no audio encoder; `rad_block_gemma4_unified.h` holds what replaces the
   31B) a picture's or video frame's placeholders attend to each other both ways on the sliding
   layers; the global layers stay causal. That is transformers' Gemma 4 mask
   (`create_masks_for_vision_model`), KerasHub's and vLLM's; transformers' `gemma4_unified` forward
-  overlays every layer, which differs little on most pictures. The scheduler ends no prefill chunk
-  inside such a run (`Scheduler::bidi_fit`), the trunk pass names its runs (`RadBatch::n_bidi`), and
+  overlays every layer, which differs little on most pictures. The scheduler avoids splitting a
+  run that fits an admitted step, including alignment (`Scheduler::bidi_fit`). An over-budget run
+  is clipped to the staged chunk and does not have equivalent full-image attention. The trunk
+  pass names its runs (`RadBatch::n_bidi`), and
   each sliding layer attends a run's rows a second time with `attn_paged` at `causal` 0 over the
   cache up to the run's end, written over their causal result. The window stays, as in
   transformers' mask (the window AND (causal OR the same picture)): it bounds the keys behind a row.
@@ -1774,9 +1817,27 @@ is declared at the end of the layer it taps, where it is issued. Declared after 
 let the planner share `dflash_src` with `moe_edn`, which every MoE layer writes, and acceptance
 would collapse silently. arch_test holds the two live ranges to overlap.
 
-**Not declared.** The vision tower (`arch/gemma4_bf16` and `arch/embgemma2` declare Gemma 4's): a
-container that carries one is served with `mm-max-patches: 0`. An fp8 attention or dense arm:
-under a tenth of the weight bytes, and the dense arm's 2112 is not whole 128-blocks either.
+**Vision.** The 26B-A4B uses the same BF16 tower implementation as the 31B, with its own
+2816 × 1152 projector. Each rank runs the tower, and the decoder scatters the projected rows
+before the embedding all-reduce. With `use_bidirectional_attention: "vision"`, only the sliding
+layers read image spans in both directions. Without a paged attention kernel with unrestricted
+lookahead, the processor limits each image or video frame to the sliding window. Containers
+converted without the tower default to text-only serving. Set `mm-max-patches: 0` to disable
+vision explicitly.
+
+The shared BF16 tower does not depend on the experts' encoding. This integration retains the
+current BF16 and rotated-int8 expert paths; it does not re-enable retired block-FP8 linears.
+A split image run only sees keys staged in its chunk; correct row insertion does not establish
+full-image bidirectional numerical equivalence when a run cannot fit a step.
+
+**Adding a tower to an existing RAD.** `rad-convert VISION.safetensors --add-vision BASE.rad
+--config SOURCE_CONFIG -o NEW.rad` copies the compatible text/MoE/DFlash container's original
+weight planes, scales and vocabularies and adds BF16 Vision weights. `NEW.rad` must not exist;
+`--plan-only` validates without writing. Use a tower/config from the same checkpoint/tokenizer
+family: matching dimensions and token bounds alone do not establish checkpoint identity.
+
+**Not declared.** An fp8 attention or dense arm: under a tenth of the weight bytes, and the dense
+arm's 2112 is not whole 128-blocks either.
 
 ---
 
@@ -1884,6 +1945,102 @@ embedding scale through `embed_lookup`'s `mult` (only when it is not 1, so other
 unchanged). On 64 held-out translation pieces it accepts 3.3 tokens a verify step: 152 tok/s a
 stream and 364 at four, against 56 and 175 without it on the same pieces (the table's 205 at four
 is one 800-token translation run four times).
+
+---
+
+# `lfm3`: LiquidAI's LFM3
+
+`arch/lfm3_bf16` serves `Lfm3ForCausalLM`, text only, one rank, from a bf16 container or an IQ8R
+one (`data/recipes/lfm3-1.7b-iq8r.recipe`). It is `lfm2_bf16`'s
+graph (short gated convolutions between attention layers, SwiGLU, a tied head) with LFM3's
+differences. transformers has no LFM3 class; the reference is the modelling code LiquidAI ships
+with the checkpoint (`modeling_lfm3.py`, `lfm3_conv.py`).
+
+```
+LFM3-1.7B (LiquidAI/LFM3-1.7B)
+  24 layers, hidden 2048, vocab 128000 tied to the embedding, norm_eps 1e-5
+  layer_types: conv at 0, 1 and every odd layer; full_attention at 2, 6, .., 22;
+    sliding_attention at 4, 8, .., 20
+    conv     causal, 7 taps (conv_L_cache), no bias: in_proj -> B, C, x; C * conv(B * x) -> out_proj
+    full     16 heads / 4 kv x 128, rope theta 1e6 over the first 64 dimensions of each head
+             (partial_rotary_factor 0.5), the other 64 unrotated
+    sliding  16 heads / 4 kv x 128, rope theta 1e4 over the whole head, window 256 (q - k < 256)
+  q and k RMS-normed per head; after attention each query head is scaled by sigmoid(gate_proj(h))
+    before out_proj
+  sandwich norms: operator_norm -> mixer -> post_operator_norm -> add;
+    ffn_norm -> feed-forward -> post_ffn_norm -> add. RMSNorm, plain gain
+  feed-forward w1|w3 2 x 7680 (silu) -> w2
+  final norm; tied head; no embedding scale
+```
+
+Traps:
+
+- **The gate is sigmoid, not 2 x sigmoid.** `head_gate` computes `2 * sigmoid(g)` (the families it
+  was written for train the gate around 1), so it is not used here. The plugin maps each of
+  `gate_proj`'s 16 rows `head_dim` times (`RAD_MAP_ROWS`), which makes the gate a `gemm_nt` to the
+  hidden width, then `sigmoid` and `mul`: 91.6 MB more in the container (2.6%) and no new kernel.
+- **Two rotaries.** The full-attention layers rotate half of each head at theta 1e6
+  (`rope_rows` with `rotary_dim` 64 and the `head` ladder); the sliding layers rotate all of it at
+  1e4. Swapping the thetas, or rotating the whole head on the full layers, each still produces
+  fluent text on short prompts.
+- **The window is on the sliding layers only**, and is a mask over a full-length cache in the
+  reference; here those layers keep a `RAD_KV_WINDOW` group of their own and the full layers a
+  `RAD_KV_FULL` one. A document shorter than 256 tokens does not exercise the difference.
+- **Four norms a layer.** The post norms sit on the branch, before the residual add, not on the
+  stream. Leaving them out changes every logit; putting them after the add does too.
+- **Three states roll back under speculation**: the convolution's last six inputs and both KV
+  groups.
+- **A raw prompt gets no BOS unless the container says so.** The checkpoint's tokenizer states no
+  `add_bos_token` and its post-processor adds none, so `/v1/completions` runs a raw prompt as
+  written (the chat template writes `<|startoftext|>` itself). Without it some first tokens (`//`
+  is one) start the forward in a regime of small activations where bf16 arithmetic, the
+  reference's own code in bf16 included, departs from float32 by far more than it does behind
+  BOS. Start a raw prompt with `<|startoftext|>`, or set `"add_bos_token": true` in
+  `tokenizer_config.json` before `rad-convert`: the server then puts exactly one BOS in front.
+
+8-bit linears. The trunk's format is read off layer 0's first linear, as `lfm2_bf16` reads it, and
+every trunk linear must have it: `in_proj` and `out_proj` of a convolution, `q_proj`, `k_proj`,
+`v_proj` and `out_proj` of an attention layer, `w1|w3` and `w2`. An int8 trunk (codes at a bf16
+scale a 128 of K, plain or rotated by `fwht128`; or IQ8R's u8 scale a 256 of K under a bf16 scale
+a row) is `gemm_nt_q` at `i8a8` or `i8a8h` behind the matching activation quantiser; a bf16 trunk
+declares no code plane and is the graph above, byte for byte. The recipe is the rotated form at
+group 128, the one libr4d, libhalo and the host libraries all serve; libhalo has no row for the
+rotated quantiser at 256, so a container at IQ8R's group runs on libr4d and the host libraries
+only. Three things stay bf16 in an 8-bit
+container: the gate (`gate_proj` is 16 rows; its sigmoid scales a whole head, so the recipe
+leaves it out and the plugin refuses it quantised), the convolution kernel, and the tied head
+with the embedding (libavx and libref carry no `logits_gemm_i8`, and this container is meant to
+run on every library). The recipe is round to nearest, without calibration data:
+`lfm3-1.7b-iq8r.rad` is 2.6 GB for bf16's 4.1 GB. LFM3's widths (2048, 7680) divide both groups;
+a model whose widths do not is refused, as are a trunk that mixes bf16 and int8 linears or the two
+scale groups, and block fp8.
+
+Refused at declare, not ignored: `conv_bias`, `use_sandwich_norm: false`, a `rope_type` other than
+`default`, a layer kind other than the three, a `conv_L_cache` outside 2..8, sliding layers
+without a `sliding_window`, and more than one rank. A step that asks for an encoder or media rows
+fails. `partial_rotary_factor` is read per attention class, so either class may carry one.
+
+Kernels: libref and libavx serve every op, and so does libr4d: attention at (128, 4 queries a
+kv head) takes `attn_decode_h128_gqa4` up to 16 query rows and `attn_window_h128_gqa4` past
+that, for the full layers (window 0) as for the sliding ones. libhalo carries the same pair of
+attention rows, and `rope_rows` and `rmsnorm_rows` under their row-form names (launched as
+`rope` and `rmsnorm`).
+
+The sandwich joins are `norm_add_norm` where a library serves it (libr4d and libhalo; Gemma's
+join): a layer's post norm, add and feed-forward norm are one launch, and so are its
+feed-forward's post norm, add and the next layer's input norm. At 24 layers that is 50 launches
+for the chain's 144. The last layer's feed-forward keeps the chain (the final norm is on the
+gathered rows), and so does every layer on libref and libavx, which do not carry the op. The
+fused kernel rounds where the chain rounds. On libr4d a step gives the chain's bytes. On libhalo
+it does at prefill row counts and not at decode ones: libhalo's `rmsnorm` folds a row's sum of
+squares over the workgroup width `halo_act_threads` picks for the row count, the join over 256
+lanes whatever the count, so below 73 rows (at a hidden width under 4096) the two sum in
+different orders.
+
+Checked against the reference's float32 forward on a tiny random LFM3 (conv, full, conv, sliding;
+window 8) at every position of the golden prompt (`tests/lfm3_golden.h`, made by
+`tests/mklfm3golden.py`), and in the family tests for chunking, batching, decode against prefill,
+concurrent requests and speculation.
 
 ---
 
@@ -2055,7 +2212,13 @@ kernels), its plain op runs instead (`rmsnorm`, `silu_mul`) and the first linear
 quantises it with `had_quant_act_i8g`: q for the four, gate/up, down. The head is plain int8
 (`codes=i8 group=128 scale=bf16`, `logits_gemm_i8`), which the drafter reads as its own head.
 
-The tower's weights are never quantised: a container that quantises them is refused by name.
+A vision linear is BF16, or int8 codes with a bf16 scale per (row, 128 of K)
+(`codes=i8 group=128 scale=bf16`, `museglimmer-30b-iq4r-s-v4-i8vision.recipe`). The int8 form
+quantises the BF16 activation with `quant_act_i8g` and reads it with `gemm_nt_q` at `i8a8` and
+`w_rb` 1 (`gemm_i8a8_row`): the weight stays the container's row-major bytes, so
+`vision-tower-placement ram` can read it in place. Bias, exact-erf GELU and the residual are
+separate BF16 ops. The patch stem (K 1176), position table, norms and biases stay BF16. Block
+FP8 is retired and refused by name, as is any other vision encoding.
 
 **Context extension.** The architecture takes it by mechanical means, and takes it well: 13 of
 the 52 layers are full-attention **NoPE** (`layer_rope_theta` 0 -- no positions at all) and the 39
@@ -2506,6 +2669,169 @@ greedy text, as `ident.sh` allows ([TOOLS](TOOLS.md)).
 **Vision.** `arch/nemotronh/radio.h` serves the C-RADIO (v4-H) tower and its `mlp1` projector when
 the container holds them (`vision_config.model_type` `radio`): pictures, and video in tubelets of
 two frames, through `core/mm`'s `Radio` family.
+
+---
+
+# `inkling2`: Inkling 2 Mini
+
+`arch/inkling2` serves Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`, `model_type:
+inkling2_loop`) from its bf16 release with NVFP4 and MXFP8 experts, text only, at one rank. The
+reference is `tests/mkinkling2golden.py`, a
+float32 torch forward that follows llama.cpp's graph (`src/models/inkling2-loop.cpp`) op for op.
+transformers has no class for the model, and vLLM has no loop.
+
+```
+Inkling 2 Mini (text_config inkling2_loop_text; eos 200006)
+  24 physical layers, hidden 2304; a loop: prelude 0..5, core 6..17 run three passes with one set
+    of weights, coda 18..23. 48 layer applications, each with its own KV and convolution state
+  kinds: full attention at physical layers 5, 11, 17 and 23 (8 applications); sliding window of
+    1024 on the other 20 physical layers (40 applications)
+  embed -> rms(embed_norm); final: the AttnRes mix with output_query, rms with `norm`, then the
+    unembed (untied, 201024 rows, 200058 real); logits softcap 30
+attention: 24 query heads, 8 KV heads, head_dim 128 on both kinds (swa_head_dim 128)
+  q = wq_du x ; k, v = conv(wk_dv x), conv(wv_dv x) ; r = wr_du x, d_rel 16 a head
+  q = clip(q * q_l2_clip, 22.627) ; k = clip(k, 22.627) ; v = rms(v), no gain
+  r = clip(r * rel_l2_clip, 8.0)
+  full layers: q and r times tau = 1 + 0.1 ln(max(1, (pos + 1) / 8192))
+  relative bias: r . rel_logits_proj[16, extent] at distance d = i - j, extent 1024 on full layers,
+    the window (1024) on sliding ones
+  sink: one logit per (query, head) from attn_sink_proj; it joins the denominator and has no value
+  out = softmax-weighted v, times sigmoid(gate_attn x), then wo_ud and attn_sconv
+short convolutions: kernel 4, four streams a layer (attn_sconv, k_sconv, v_sconv, mlp_sconv);
+  each is (x + sum of taps) / sqrt(5). K and V of full layers add input-dependent taps
+  (weight_proj of their input), with the divisor sqrt(9)
+attention residuals: a new block starts at every 6th layer (ip % 6 == 0). A layer's attention inputs are
+  a softmax over depth of the block states and the current one: three queries on full layers
+  (q, k, v), one on sliding layers; the MLP input has its own query (mlp_queries[ip])
+loop controllers, core layers 6..17 on passes after the first:
+  control(x, msg) = (1 - tanh(F g)) x + tanh(G g) msg, g = D [rms x | rms msg], gate rank 64
+MoE: 128 experts, top-8, intermediate 1152, router sigmoid over f32 logits; selection adds
+  gate.bias, the weights do not; weights normalised over the eight, times route_scale 8.0
+  SiTU on the expert: a = 4 tanh(g / 4) sigmoid(g) (sigmoid of the raw gate), u = 25 tanh(u / 25),
+    y = (a u) w2; w13 holds gate and up interleaved by row
+  no shared expert; mlp_sconv, then the residual add
+vision: not served yet; the checkpoint's vision tower is a follow-up (text only here)
+quantisation: NVFP4 experts on physical layers 0..19 (w13, w2: u8 codes, e4m3 scale per 16 of K,
+  per-expert amax over outer_scale_denominator); MXFP8 experts on 20..23 (e4m3 codes, ue8m0 scale
+  per 32 of K); everything else bf16, except 74 tensors kept f32 (the AttnRes queries among them)
+```
+
+Traps:
+
+- **The relative bias is read at the clipped distance, and it is zero past the extent.** The table
+  has `extent` columns: distance d reads column `clamp(d, 0, extent - 1)`, and the bias is zero
+  where d >= extent (llama.cpp's zero padded column; vLLM's `masked_fill`). Reading the last column
+  past the extent, or not clipping d, still produces fluent text.
+- **There is no RoPE in the text model.** Position enters through the relative bias and tau; a
+  rotary on either kind of layer is a different model.
+- **A controller's message comes from the previous pass's bank, not the current pass.** Pass p > 0
+  takes its messages from the bank of pass p - 1 (that pass's blocks after its first core block,
+  and its output), and restarts from the prelude's output and the prelude's blocks.
+- **Each application has its own KV and convolution state.** The same weights run at three
+  applications of each core layer, so the cache has 48 slots over two KV groups, and a convolution
+  history shared across passes reads the wrong inputs from the second pass on.
+- **Log-scaled tau multiplies q and r, on full layers only.** Sliding layers get neither; scaling q
+  alone, or both on every layer, is fluent and wrong.
+- **The convolution's divisor counts the residual.** It is sqrt(k + 1) for a static convolution and
+  sqrt(2k + 1) for K and V on full layers, where the input-dependent taps add a second term per tap.
+- **The clips come after the gains.** q is multiplied by `q_l2_clip` and r by `rel_l2_clip`
+  before their L2 clips (22.627 and 8.0); the k clip has no gain.
+- **The AttnRes softmax reads the normed states for both scores and values**, and the caller's
+  norm applies its gain afterwards. Mixing the raw states into the values is a different model.
+- **SiTU's sigmoid reads the raw gate.** The cap acts on the gate's tanh and on the up projection
+  only, so `4 tanh(g / 4) sigmoid(g)` is not `sigmoid(4 tanh(g / 4))`.
+
+Kernels (`docs/OPS.md`): `attn_paged_rel` (the bias and the per-row sink, on window and full
+layers), `sconv_res` for the four streams and K and V's dynamic taps, `attn_res_mix` for the AttnRes
+blocks, an f32 router (`gemm_nt_f32`, `router_sigmoid_topk`), and the experts as
+`data/recipes/inkling2-mini.recipe` stores them: the 20 NVFP4 layers kept as stored, `moe_gemm_q` at
+`nvfp4a8i8` with the SiTU product through `gated_quant_i8`; the 4 MXFP8 layers (20 to 23) as rotated
+int8, `moe_gemm_q` at `i8a8h` with the product through `situ_mul` and `had_quant_act_i8g`.
+
+Checked against llama.cpp origin/master at 29b52d398 (the Inkling 2 Mini commit, #32694) on a
+12-token prompt (ids 371, 151451, 149879, 151194, 149884, 152717, 13, 149917, 151451, 149879,
+153067, 149884): the top-5 sets and their order are identical at all 12 positions, and the largest
+|Δlogp| over the common top-5 entries is 7.5e-4. The same prompt through the float32 torch reference
+(`tests/mkinkling2golden.py real`) gives the same top-5 at every position, with the same bound.
+
+The converted release (17.6 GiB) against that reference on the same prompt, `--kld-record`'s
+top-16 at each of the 12 positions: on one R9700 the top-1 agrees at 12 of 12, the ordered top-4 at
+10, the mean |Δlogp| over the reference's top-16 is 0.036 and the largest 0.23; on the host backend
+12, 10, 0.045 and 0.24. The stream after each of the 48 layer applications stays within 1 to 6% of
+the reference's (relative L2), the bf16 activations and the experts' int8 inputs.
+
+`data/recipes/inkling2-mini-i8.recipe` re-quantises the NVFP4 experts of layers 0..19 to the same
+rotated int8 as layers 20..23, so every expert runs `moe_gemm_q` at `i8a8h`, which has a WMMA path
+where `nvfp4a8i8` does not. On one R9700: decode 35.9 t/s instead of 28.6, a 3220-token prompt
+prefilled at 1355 t/s (the NVFP4 container: 195 t/s at 2820), for 23.4 GiB of experts instead of
+about 15. Against the NVFP4 container in rad's KL mode (full vocabulary, 25218 positions of German,
+English and code): mean KL 0.0065, median 0.0015, p99 0.064, top-1 agreement 97.2 %, perplexity
+4.737 against 4.744. The DSpark drafter below pays only on this form (see its measurements).
+
+## The DSpark drafter (`mtp.safetensors`)
+
+The release ships a drafter beside the target, configured by config.json's `mtp_config`, and the
+plugin serves it through the core's block drive (`RAD_DRAFT_BLOCK`) at the one depth it was trained
+for: seven tokens, `--num-speculative-tokens 7`, which `probe()` states as fixed. The reference is
+vLLM's `models/inkling2` (`nvidia/dspark.py`, `ops/dspark.py`).
+
+```
+rad-convert Inkling-2-Mini -o inkling2-mini.rad --recipe data/recipes/inkling2-mini.recipe \
+    --draft-model Inkling-2-Mini/mtp.safetensors
+```
+
+```
+DSpark drafter (mtp_config: 3 layers, hidden 2304, 24 heads / 8 kv x 128, ffn 9216, block 8)
+  taps: the stream entering applications 5, 23 and 41, and the normed output (48); bf16, 4 x 2304
+  context, per committed token and layer i:
+    c = rms(sum_t softmax(fuse_weight[i])_t tap_t) * dflare_norm_i
+    k = rope(rms_head(c @ k_proj_ctx_i) * k_norm_ctx_i) ;  v = c @ v_proj_ctx_i     into the layer's cache
+  query, [anchor, MASK x 7] at positions p .. p + 7:
+    x = [embed_norm(embed(anchor)), mask_embed x 7]       the target's embedding and embed_norm
+    layers 0 and 2 see the 1024 positions before the anchor and the block, layer 1 everything;
+    no causal mask inside the block; q/k per-head norms, neox RoPE theta 1e6, SiLU MLP
+    the residual is bf16, each norm after the first reads (residual += sublayer) first
+  head, the 7 mask rows: base = bf16(rms(x) @ lm_head^T), then dspark_rnn_markov_greedy
+    f_rnn = rms(sum_t softmax(fuse_weight[3])_t tap_t of the last committed token) * markov dflare_norm
+    fold = lm_head @ hidden_out (and its bias), derived at convert
+```
+
+Traps:
+
+- **The anchor predicts nothing** (`sample_from_anchor` false): mask row j sits at the anchor's
+  position + j and proposes the token there, so the block is depth + 1 rows and the head reads rows
+  1..7. Reading rows 0..6 drafts every token one position early, and acceptance drops to chance.
+- **The mask rows are `mask_embed` itself, not the embedding of a mask id.** The core stages a mask
+  id in every block row past the anchor (`n_vocab - 1`, a padding row of the table that is never
+  sampled); the graph overwrites those rows with `mask_embed` through a one-row table placed at that
+  id, and puts the anchors' normed embeddings over them through the sequences' first rows.
+- **f_rnn is read at the last committed token, not at the anchor's position**
+  (`RadBatch::anchor_rows`, in the context pass's rows).
+- **The tap at 48 is after the final norm;** 5, 23 and 41 are the stream entering that
+  application, not leaving it.
+
+Kernels: the drafter's attention is `attn_paged_anchor_window` (local layers, window 1025) and
+`attn_paged` (layer 1) at head_dim 128, gqa 3, scalar only (the WMMA tile has no gqa-3 form);
+`mix_rows` for the tap mixes; the walk is `dspark_rnn_markov_greedy`. Two KV groups,
+`kv_draft_local` (windowed) and `kv_draft_full`. Two roundings differ from the reference: each norm
+after a residual add reads the bf16 sum (fused_add_rmsnorm takes the variance of the unrounded
+one), and the tap mix is rounded to bf16 before its norm.
+
+Measured on one R9700, greedy, 256 tokens a prompt, `--num-speculative-tokens 7`; acceptance is the
+share of drafted tokens the target kept, and a step emits that many plus one:
+
+| prompt | NVFP4 experts, without / with | int8 experts (`inkling2-mini-i8.recipe`), without / with | acceptance | tokens a step |
+|---|---|---|---|---|
+| code (a Python class) | 28.6 / 19.7 t/s | 35.9 / 57.7 t/s | 24-27 % | 2.7-2.8 |
+| prose (German) | 28.6 / 12.6 t/s | 35.9 / 35.8 t/s | 11 % | 1.7-1.8 |
+| reasoning (arithmetic) | 28.1 / 29.6 t/s | 35.9 / 78.6 t/s | 39-40 % | 3.8 |
+
+By draft position, given the earlier ones held: 60, 58, 64, 58, 60, 83, 65 %. The greedy outputs with
+and without the drafter are identical on all three prompts. A verify runs eight rows through the
+experts, up to 64 distinct experts a step, and the NVFP4 experts' kernel has no WMMA path: there
+the verify costs more than the accepted tokens save, so serve the drafter with the int8 recipe.
+
+---
 
 # `minimaxmusic3`: MiniMax-Music3, songs
 

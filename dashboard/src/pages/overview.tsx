@@ -23,8 +23,11 @@ const held = (m: FleetModel) =>
 export function Overview() {
   const scope = useScope(fleetScope)
   const range = useRange()
-  const f = scope.live
-  if (!f) return <Empty className="m-6">{scope.error ?? "Waiting for data…"}</Empty>
+  const live = scope.live
+  if (!live) return <Empty className="m-6">{scope.error ?? "Waiting for data…"}</Empty>
+  // A served adapter is listed as a child of its model, with the model's state and counters: the
+  // overview counts and draws the models themselves.
+  const f = { ...live, models: live.models.filter((m) => m.adapter !== true) }
   const hueOf = new Map(f.models.map((m, i) => [m.id, hue(i)]))
   const resident = f.models.filter((m) => m.state === "resident")
   const parked = f.models.filter((m) => m.state === "parked")
@@ -36,8 +39,10 @@ export function Overview() {
   // the copies of parked ones. A server that does not say counts the copies alone.
   const copies = f.models.reduce((a, m) => a + (m.host_bytes ?? 0), 0)
   const hostBytes = f.host?.held_bytes ?? copies
-  const flight = f.models.reduce((a, m) => a + (m.in_flight ?? 0), 0)
-  const waiting = f.models.reduce((a, m) => a + (m.waiting ?? 0), 0)
+  // LoRA children are rows too, and a child's in-flight is part of its parent's: counting both
+  // twice would make one request look like two active ones. The KPI counts the work, in parents.
+  const flight = f.models.filter((m) => !m.parent).reduce((a, m) => a + (m.in_flight ?? 0), 0)
+  const waiting = f.models.filter((m) => !m.parent).reduce((a, m) => a + (m.waiting ?? 0), 0)
   const returns = f.models.reduce((a, m) => a + (m.restores ?? 0), 0)
   const power = f.cards.reduce((a, c) => a + (fin(c.power_w) ? c.power_w : 0), 0)
   const [cv, cu] = bytesParts(onCards)

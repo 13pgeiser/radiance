@@ -82,7 +82,7 @@ json form_value(const std::string& key, const std::string& v) {
             if (e && *e == 0 && !v.empty()) return json(x);
             return json(v);
         }
-    if (key == "true_cfg_scale" || key == "guidance_scale") {
+    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost") {
         char* e = nullptr;
         const double x = std::strtod(v.c_str(), &e);
         if (e && *e == 0 && !v.empty()) return json(x);
@@ -95,7 +95,7 @@ json form_value(const std::string& key, const std::string& v) {
     /* `loras` as JSON text, or one adapter's name. Bounded like a request body: a form field
      * under the body cap can be brackets alone, and the deep tree's teardown would take the
      * process with it. Over-deep or over-budget reads as plain text, as a discarded parse did. */
-    if ((key == "loras" || key == "lora") && !v.empty() && (v[0] == '[' || v[0] == '{')) {
+    if ((key == "loras" || key == "lora" || key == "outfill") && !v.empty() && (v[0] == '[' || v[0] == '{')) {
         bool over = false, deep = false;
         json j = parse_json_bounded(v, 0, &over, &deep);
         if (!j.is_discarded() && !over && !deep) return j;
@@ -247,7 +247,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
         "guidance_scale",
         "num_inference_steps", "width", "height", "loras", "lora", "sampler", "scheduler",
-        "rebalance",
+        "rebalance", "ref_boost", "outfill",
     };
     for (auto it = body.begin(); it != body.end(); ++it) {
         bool known = false;
@@ -477,6 +477,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             r.images.push_back(std::move(f));
         }
         if (have_mask) {
+            if (info.refs_fit_output)
+                return error_response(err_unsupported("mask", "masks are not supported for instruction edits"), req.peer);
             std::string why;
             if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
                                       &r.mask, &why) < 0)
@@ -528,6 +530,14 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         const mm::FrameRGBA& last = r.images.back();
         dims_for((double)info.default_width * info.default_height,
                  (double)last.w / (double)last.h, mult, &r.w, &r.h);
+        /* Rounding the aspect-preserving size to the nearest grid can cross a tight
+         * deployment limit. Trim the longer side by grid units so auto remains usable. */
+        const int64_t max_pixels = info.max_tokens * info.latent_scale * info.latent_scale;
+        if ((int64_t)r.w * r.h > max_pixels) {
+            int32_t& longer = r.w >= r.h ? r.w : r.h;
+            const int32_t shorter = std::min(r.w, r.h);
+            longer = (int32_t)(max_pixels / shorter / mult * mult);
+        }
     } else {
         r.w = (int32_t)info.default_width;
         r.h = (int32_t)info.default_height;
@@ -561,6 +571,15 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->seed = r.seed;
     g->previews = r.previews;
     g->cond_opts = r.rebalance;
+    if (body.contains("ref_boost")) {
+        if (!edit || !info.refs_fit_output)
+            return error_response(err_unsupported("ref_boost", "this model has no reference boost"),
+                                  req.peer);
+        const double boost = body["ref_boost"].is_number() ? body["ref_boost"].get<double>() : 0.0;
+        if (!(boost >= 0.0001 && boost <= 16.0))
+            return error_response(err_bad("ref_boost", "expected a number in 0.0001..16"), req.peer);
+        g->ref_log_bias = (float)std::log(boost);
+    }
     /* The driver guides as uncond + cfg (cond - uncond); a card's cond + s (cond - uncond) is
      * that at s + 1. */
     g->cfg = (float)(info.cfg_original ? r.cfg + 1.0 : r.cfg);
@@ -569,10 +588,74 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
 
     std::vector<std::shared_ptr<mm::Item>> items;
     const int pch = (int)info.pixel_channels;
+    mm::Frame outfill_source;
+    if (body.contains("outfill")) {
+        if (!edit || !info.refs_fit_output)
+            return error_response(err_unsupported("outfill", "this model has no registered outfill"), req.peer);
+        if (r.images.size() != 1 || r.has_mask || body.contains("ref_boost"))
+            return error_response(err_bad("outfill", "expected one reference and no mask or ref_boost"),
+                                  req.peer);
+        if (r.w != 1024 || r.h != 1024 || (size == "auto" && !bw))
+            return error_response(err_bad("size", "registered outfill requires an explicit 1024x1024 canvas"),
+                                  req.peer);
+        const json& options = body["outfill"];
+        if (!options.is_object())
+            return error_response(err_bad("outfill", "expected an object"), req.peer);
+        for (auto it = options.begin(); it != options.end(); ++it)
+            if (it.key() != "horizontal" && it.key() != "vertical")
+                return error_response(err_bad("outfill", "expected horizontal and vertical placement"), req.peer);
+        const auto& f = r.images.front();
+        auto& box = g->outfill;
+        const double scale = 1024.0 / std::max(f.w, f.h);
+        box.w = std::max(1, (int32_t)std::lround(f.w * scale));
+        box.h = std::max(1, (int32_t)std::lround(f.h * scale));
+        if (box.w == r.w && box.h == r.h)
+            return error_response(err_bad("image", "the scaled source already fills the canvas"), req.peer);
+        auto place = [&](const char* key, const char* first, const char* last, int32_t free, int32_t& offset) {
+            if (!options.contains(key)) return true;
+            const json& mode = options[key];
+            if (mode == first) offset = 0;
+            else if (mode == "center") offset = free / 2;
+            else if (mode == last) offset = free;
+            else return false;
+            return true;
+        };
+        if (!place("horizontal", "left", "right", r.w - box.w, box.x) ||
+            !place("vertical", "top", "bottom", r.h - box.h, box.y))
+            return error_response(err_bad("outfill", "horizontal is left/center/right and vertical is top/center/bottom"),
+                                  req.peer);
+        mm::Frame source;
+        mm::composite_white(f, &source);
+        mm::resize_lanczos_rgb(source, box.w, box.h, &outfill_source);
+    }
+    const auto outfill = g->outfill;
     for (const mm::FrameRGBA& f : r.images) {
         int32_t rw = 0, rh = 0;
         mm::FrameRGBA rs;
-        if (info.ref_shrink_only) {
+        if (outfill.w) {
+            constexpr double reference_area = 384.0 * 384.0;
+            const double scale = std::min(1.0, std::sqrt(reference_area / (outfill.w * outfill.h)));
+            rw = std::max(mult, (int32_t)std::lround(outfill.w * scale / mult) * mult);
+            rh = std::max(mult, (int32_t)std::lround(outfill.h * scale / mult) * mult);
+            mm::FrameRGBA placed{outfill.w, outfill.h,
+                                 std::vector<uint8_t>((size_t)outfill.w * outfill.h * 4, 255)};
+            for (size_t i = 0; i < (size_t)outfill.w * outfill.h; ++i)
+                std::memcpy(placed.rgba.data() + 4 * i, outfill_source.rgb.data() + 3 * i, 3);
+            mm::resize_bilinear_rgba(placed, rw, rh, &rs);
+        } else if (info.refs_fit_output) {
+            const double sx = (double)r.w / f.w, sy = (double)r.h / f.h;
+            const double fit = std::min(sx, sy);
+            const bool near_match = f.w * fit >= r.w * 0.92 && f.h * fit >= r.h * 0.92;
+            const double scale = near_match ? std::max(sx, sy) : fit;
+            rw = near_match ? r.w : std::clamp((int32_t)(f.w * fit) / mult * mult, (int32_t)mult, r.w);
+            rh = near_match ? r.h : std::clamp((int32_t)(f.h * fit) / mult * mult, (int32_t)mult, r.h);
+            /* Crop the small remainder before resizing so snapping to the grid does not
+             * stretch reference content. Near-matched aspects fill the target grid. */
+            const int32_t cw = std::clamp((int32_t)std::lround(rw / scale), 1, f.w);
+            const int32_t ch = std::clamp((int32_t)std::lround(rh / scale), 1, f.h);
+            if (cw == f.w && ch == f.h) mm::resize_lanczos_rgba(f, rw, rh, &rs);
+            else mm::resize_lanczos_rgba(crop_centre(f, cw, ch), rw, rh, &rs);
+        } else if (info.ref_shrink_only) {
             /* Shrunk to the reference area only when larger, then cut to the size multiple. */
             const double area = (double)f.w * f.h;
             if (area > (double)info.ref_area) {
@@ -594,9 +677,17 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             mm::resize_lanczos_rgba(f, rw, rh, &rs);
         }
         g->refs.push_back(to_pixels(rs, pch));
-        if (info.refs_encoder_only) continue;
+        if (info.refs_encoder_only || outfill.w) continue;
         mm::Frame rgb;
-        mm::composite_white(rs, &rgb);
+        if (info.refs_fit_output && std::max(f.w, f.h) > 768) {
+            const double scale = 768.0 / std::max(f.w, f.h);
+            mm::FrameRGBA ground;
+            mm::resize_bilinear_rgba(f, std::max(1, (int32_t)std::lround(f.w * scale)),
+                                    std::max(1, (int32_t)std::lround(f.h * scale)), &ground);
+            mm::composite_white(ground, &rgb);
+        } else {
+            mm::composite_white(info.refs_fit_output ? f : rs, &rgb);
+        }
         std::shared_ptr<mm::Item> it;
         std::string why;
         if (deps_.images->picture(rgb, &it, &why) < 0 || !it)
@@ -639,7 +730,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         std::string text = r.background == "transparent" && !info.tmpl_transparent.empty()
                                ? replace_all(info.tmpl_transparent, "{prompt}", prompt)
                                : prompt;
-        std::string tmpl = edit ? info.tmpl_edit : info.tmpl_text;
+        std::string tmpl = edit && !outfill.w ? info.tmpl_edit : info.tmpl_text;
         if (edit) {
             std::string imgs;
             for (size_t i = 0; i < items.size(); ++i) {
@@ -741,11 +832,35 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             return error_response(err, req.peer);
     }
 
+    if (auto no = admit(1, req.peer)) return *no;
+    auto release_admission = [this](Server*) { release(1); };
+    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+
     /* ---- the adapters' slot, held until the request is done */
     std::string lora_note;
     if (!loras.empty()) {
         std::string why;
-        const int s = opt_.gen_lora_acquire(loras, &g->lora_slot, &g->lora_hold, &lora_note, &why);
+        std::unique_lock lock(image_adapter_mutex_);
+        const auto turn = image_adapter_waiters_.insert(image_adapter_waiters_.end(), 0);
+        auto finish_turn = [&](Server*) {
+            if (!lock.owns_lock()) lock.lock();
+            image_adapter_waiters_.erase(turn);
+            image_adapter_turn_.notify_all();
+        };
+        std::unique_ptr<Server, decltype(finish_turn)> waiting(this, finish_turn);
+        int s;
+        for (;;) {
+            if (req.peer_gone()) return HttpResponse::text(499, "client closed request\n");
+            if (stopping_.load()) return error_response(err_overloaded("server stopping"), req.peer);
+            if (turn == image_adapter_waiters_.begin()) {
+                lock.unlock();
+                s = opt_.gen_lora_acquire(loras, &g->lora_slot, &g->lora_hold, &lora_note, &why);
+                lock.lock();
+                if (s != RAD_E_FULL) break;
+            }
+            // Slot retirement happens in the generator, independently of the HTTP response.
+            image_adapter_turn_.wait_for(lock, std::chrono::milliseconds(50));
+        }
         if (s < 0) {
             ApiError e = err_bad("loras", why);
             if (s == RAD_E_NOTFOUND) { e.status = 404; e.type = "not_found_error"; }
@@ -754,19 +869,18 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
     }
 
-    /* ---- admitted and queued */
-    if (auto no = admit(1, req.peer)) return *no;
+    /* ---- queued */
     std::shared_ptr<gen::Ticket> ticket = g->ticket;
     {
         std::string why;
         const int s = deps_.images->submit(std::move(g), &why);
         if (s < 0) {
-            release(1);
             ApiError e = err_bad("", why.empty() ? std::string(rad_strerror(s)) : why);
             if (s != RAD_E_INVAL) { e.status = 503; e.type = "server_error"; }
             return error_response(e, req.peer);
         }
     }
+    admission.release(); // The response now owns the admission count.
     std::string lora_s;
     for (const auto& [n, w] : loras) lora_s += (lora_s.empty() ? " loras=" : ",") + n + fmt(":%g", w);
     RAD_INFO("images: %s %dx%d n=%d steps=%d seed=%llu%s%s%s%s", edit ? "edit" : "generation", r.w,
@@ -778,13 +892,32 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     const bool flatten = r.format == "jpeg" || r.background == "opaque";
     const std::string fmt = r.format;
     const int32_t comp = r.compression;
-    auto encode = [fmt, comp, keep_px, src_px, flatten](gen::Image& im, std::string* b64,
+    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill,
+                   outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
                                                         std::string* why) -> int {
         std::vector<uint8_t>& px = im.px;
         const size_t ch = (size_t)im.ch;
         if (!keep_px.empty() && !im.preview)
             for (size_t i = 0; i < keep_px.size(); ++i)
                 if (keep_px[i]) std::memcpy(&px[i * ch], &src_px[i * 4], ch);
+        if (outfill.w && !im.preview) {
+            /* Fade only across sides that border generated area; a side on the canvas boundary
+             * keeps the source pixels as they are. */
+            const bool gl = outfill.x > 0, gt = outfill.y > 0;
+            const bool gr = outfill.x + outfill.w < im.w, gb = outfill.y + outfill.h < im.h;
+            for (int32_t y = 0; y < outfill.h; ++y)
+                for (int32_t x = 0; x < outfill.w; ++x) {
+                    int32_t edge = 32;
+                    if (gl) edge = std::min(edge, x);
+                    if (gt) edge = std::min(edge, y);
+                    if (gr) edge = std::min(edge, outfill.w - 1 - x);
+                    if (gb) edge = std::min(edge, outfill.h - 1 - y);
+                    uint8_t* dst = px.data() + ((size_t)(outfill.y + y) * im.w + outfill.x + x) * ch;
+                    const uint8_t* src = outfill_source.rgb.data() + ((size_t)y * outfill.w + x) * 3;
+                    for (int c = 0; c < 3; ++c)
+                        dst[c] = (uint8_t)((dst[c] * (32 - edge) + src[c] * edge + 16) / 32);
+                }
+        }
         std::vector<uint8_t> file;
         int s;
         if (ch == 3) {

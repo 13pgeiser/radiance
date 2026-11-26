@@ -300,6 +300,14 @@ typedef struct RadBuildCtx {
      * rank: one engine in a process, or a test driving a plugin alone. Two engines may serve the
      * same plugin at once only when it says so (rad_arch_multi_instance). */
     int      slot_base;
+
+    /* ---- appended in ABI 42 (--prefill-span-pass step) */
+    /* Nonzero: where the plugin runs a step wider than max_mixed_tok serially (it pipelines no
+     * part of it), its routed block may take the whole step in one pass rather than one pass a
+     * checkpoint interval, and size the planes that hold a row per (token, expert slot) for
+     * max_tok rows. 0, the zero-initialised default, keeps the interval-tall passes. A plugin
+     * without such a pass ignores it. */
+    int      span_pass_step;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -622,7 +630,8 @@ int rad_op_declared(RadBuilder* b, const char* op);
  * convert-time fusions (q/k/v into one qkv, gate and up into gate_up). It is the only component
  * that knows both sides, and rad-convert reads the map from it (spec §2.4). */
 enum { RAD_MAP_COPY = 0, RAD_MAP_CONCAT = 1, RAD_MAP_WNORM = 2, RAD_MAP_ROWS = 3,
-       RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7 };
+       RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7,
+       RAD_MAP_MATMUL = 8, RAD_MAP_SOFTMAX = 9 };
 
 typedef struct RadNameMap {
     const char* declared;        /* the name given to rad_decl_weight */
@@ -683,8 +692,18 @@ typedef struct RadNameMap {
  * run on a single frame reads only its last temporal tap, so [cout, cin, kt, kh, kw] read at tap -1
  * of dimension 2 is the 2-D convolution it then is.
  *
- * TRANSPOSE, EMA, TAP and COLS are computed at convert in f32, like WNORM, and stored as the recipe
- * says. */
+ * RAD_MAP_MATMUL is the product of two sources, src[0] [n, k] times src[1] [k, m] (or [k], giving
+ * [n]): a linear folded into the one after it. A DSpark Markov head whose rank-r latent goes
+ * through `hidden_out` and then the target's lm_head reads `lm_head @ hidden_out` instead, a
+ * [vocab, r] table, so each draft position scores the vocabulary at the rank's width rather than
+ * the hidden width (Inkling 2's drafter: 256 against 2304).
+ *
+ * RAD_MAP_SOFTMAX is the softmax of src[0] along its last dimension, row by row; src_index[0] >= 0
+ * keeps that one row (a vector). A learned mixture a reference normalises once at load (Inkling 2's
+ * drafter mixes its four trunk taps with softmax(fuse_weight[layer])) is stored normalised.
+ *
+ * TRANSPOSE, EMA, TAP, COLS, MATMUL and SOFTMAX are computed at convert in f32 (MATMUL and SOFTMAX
+ * summed in f64), like WNORM, and stored as the recipe says. */
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m);
 
@@ -745,16 +764,19 @@ int rad_declare_plugin_words(RadBuilder* b, int64_t max_words);
  * The kind is a drive shape, not a model. SERIAL runs `depth` dependent passes, each embedding the
  * last one's proposal, so tokens arrive one at a time and a pass that declines ends the chain
  * (MTP, EAGLE, Medusa-serial). BLOCK runs a context pass, then one pass that fills every drafted
- * position at once (DFlash2 and other block-diffusion drafters).
+ * position at once (DFlash2 and other block-diffusion drafters). HISTORY runs just the serial
+ * history pass (draft_pass < 0, every hidden row, n_draft_out = 0) to collect calibration
+ * inputs. It is for --calib-corpus with max_spec = 0; it declares and produces no proposals.
  *
  * `proposal` is the buffer a pass writes its token ids into; 0 means the sampler's token buffer,
  * which suits a head whose logits go through the ordinary sampler chain.
  *
  * Declaring no drafter is the normal case; the scheduler's prompt-lookup drafter still runs. */
 typedef enum {
-    RAD_DRAFT_NONE   = 0,
-    RAD_DRAFT_SERIAL = 1,   /* `depth` dependent passes, one proposal each */
-    RAD_DRAFT_BLOCK  = 2,   /* a context pass, then one pass that fills the whole block */
+    RAD_DRAFT_NONE    = 0,
+    RAD_DRAFT_SERIAL  = 1,   /* `depth` dependent passes, one proposal each */
+    RAD_DRAFT_BLOCK   = 2,   /* a context pass, then one pass that fills the whole block */
+    RAD_DRAFT_HISTORY = 3,   /* calibration-only serial history pass, depth zero */
 } RadDraftKind;
 
 typedef struct RadDrafterDecl {
@@ -1151,6 +1173,14 @@ int rad_lora_root(RadBuilder* b, const char* native, const char* spellings);
 int rad_lora_alias(RadBuilder* b, const char* native, const char* from, const char* to,
                    int64_t from_lo, int64_t from_hi, int64_t to_lo);
 
+/* Is checkpoint tensor `src` a runtime-LoRA target of this build? 1 when an adapter configured
+ * for this startup targets it, 0 otherwise (no adapter, a different module, a tower, the drafter,
+ * or a generator source outside a declared root). The same predicate as lora::source_targeted:
+ * the leaf of a `.weight` name. A plugin asks before the weight exists, and sets a LoRA-only
+ * declaration (the plain bf16 view of a rotated int8 trunk weight) only on 1. Null or an empty
+ * name is 0. Additive export; RAD_ABI_VERSION does not move. */
+int rad_lora_source_targeted(RadBuilder* b, const char* src);
+
 /* ================================================================== the audio generator */
 /* A program that makes audio from text: an autoregressive language model writes the piece frame by
  * frame, with classifier-free guidance (each request runs a conditional and an unconditional
@@ -1323,8 +1353,9 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
  * Geometry. A video of n chunks has `frames_per_chunk n + frames_tail` frames at
  * `fps_num / fps_den` a second and `latents_per_chunk n + latents_tail` latent frames, each of
  * (height / latent_scale) x (width / latent_scale) latents of `latent_channels`; the denoiser
- * reads them in `patch` x `patch` patches. Chunk c of n is `frames_per_chunk` frames, the last
- * `frames_per_chunk + frames_tail`. A side is a multiple of `size_multiple` pixels, at least
+ * reads them in `patch` x `patch` patches. A positive `frames_tail` adds frames to the last
+ * chunk. A negative `frames_tail` trims the first chunk, which must still emit at least one
+ * frame. Every other chunk has `frames_per_chunk` frames. A side is a multiple of `size_multiple` pixels, at least
  * `min_side`, the area at most `max_area`, and the long side over the short at most `max_aspect`.
  * The soundtrack has round(frames / fps * audio_rate) latents a channel, each
  * `sample_rate / audio_rate` samples.
@@ -1378,6 +1409,9 @@ enum { RAD_GEN_PASS_VCOND = 8, RAD_GEN_PASS_VSTEP = 9, RAD_GEN_PASS_ADECODE = 10
        RAD_GEN_PASS_VDECODE = 11, RAD_GEN_PASS_VUPSCALE = 12,
        RAD_GEN_PASS_VENCODE = 13, RAD_GEN_PASS_AENCODE = 14 };
 
+enum { RAD_VIDEO_SCHEDULE_UNIPC = 2 };
+enum { RAD_VIDEO_GUIDANCE_FULL = 1, RAD_VIDEO_GUIDANCE_CFG = 2 };
+
 typedef struct RadVideoGenDecl {
     const char* name;             /* "minimax-h3" -- the served model id and messages */
 
@@ -1396,7 +1430,7 @@ typedef struct RadVideoGenDecl {
     /* The size and length a request that names none is made at. */
     int64_t     default_width, default_height, default_chunks;
 
-    /* The soundtrack. */
+    /* The soundtrack. All four fields are zero for a video-only model. */
     int64_t     sample_rate, audio_rate, audio_channels, audio_latent_channels;
 
     /* The sampler (above). */
@@ -1406,7 +1440,7 @@ typedef struct RadVideoGenDecl {
     /* `max_lanes` requests may hold state at once. `frames_out` is [>= the frames of the largest
      * chunk, height, width, 3] u8 on the device, the frames a VDECODE pass made, row-major RGB;
      * `audio_out` is [>= the samples of the longest soundtrack, audio_channels] f32, interleaved,
-     * what an ADECODE pass made. */
+     * what an ADECODE pass made. Set audio_out to RAD_NULL_HANDLE for video-only models. */
     int64_t     max_lanes;
     rad_buf     frames_out;
     rad_buf     audio_out;
@@ -1432,7 +1466,11 @@ typedef struct RadVideoGenDecl {
      * `base_seq` (`base_shift`) to `max_seq` (`max_shift`); then, with `shift_terminal` > 0,
      * stretched so the last is shift_terminal; and a closing 0. A trained schedule (n_rungs > 0)
      * is the rungs taken to f32 and a closing 0, with default_steps and max_steps both n_rungs.
-     * Both modalities step the same sigmas; shift_video and shift_audio are unused. */
+     * Both modalities step the same sigmas; shift_video and shift_audio are unused.
+     * RAD_VIDEO_SCHEDULE_UNIPC: Wan's shifted 1000-step flow training grid and
+     * order-two UniPC BH2 update, with integer model timesteps. The request
+     * names the number of evaluations. Only video, with no trained rungs or
+     * latent upscaler. shift_video supplies the default shift. */
     int32_t       sched_kind;
     int32_t       dyn_shift;
     double        base_shift, max_shift;
@@ -1447,11 +1485,12 @@ typedef struct RadVideoGenDecl {
     /* The text rows of every VSTEP pass, whatever the prompt's length (0: the prompt's tokens):
      * a model whose text encoder writes a fixed number of rows. */
     int64_t       step_text_rows;
-    /* Guidance terms (RadVideoGenBatch::guidance_h) when `guidance` is 1: the defaults a request
+    /* Guidance terms (RadVideoGenBatch::guidance_h) when `guidance` is nonzero: the defaults a request
      * that names none gets, the video's scale, spatio-temporal scale, modality scale and rescale,
      * then the soundtrack's four. A request whose video or soundtrack scale is not 1 is guided
      * against a negative prompt: its own, else `default_negative` (null: ""). The VCOND pass then
-     * carries both prompts, the positive first (two cu_seqlens entries). */
+     * carries both prompts, the positive first (two cu_seqlens entries).
+     * RAD_VIDEO_GUIDANCE_CFG accepts only the video and soundtrack CFG scales and negative prompt. */
     int32_t       guidance;
     double        guidance_default[8];
     const char*   default_negative;
@@ -1741,6 +1780,14 @@ typedef struct RadArchProbe {
      * `gen_rows` (its largest pass: a step's two branches, or a query pass's points). It keeps no
      * KV. */
     int32_t gen_shape;
+
+    /* ---- appended in ABI 43 (a checkpoint inside the step), in the tail padding behind gen_shape */
+    /* Nonzero when the plugin serves RadBatch::ckpt_cut: a step of one prefill sequence whose
+     * checkpoint lies inside it runs its recurrence in two pieces and snapshots between them
+     * (rad_ckpt_snap). The scheduler then takes a prompt's tail snapshot inside its last chunk
+     * rather than ending the chunk there and running the rows past it as a step of their own.
+     * Zero keeps that step. */
+    int32_t ckpt_snap_ok;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

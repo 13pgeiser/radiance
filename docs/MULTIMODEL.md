@@ -138,8 +138,11 @@ server:
 cards: all                 # or a list of card indices; models never leave this set
 memory:
   gpu-headroom-mib: 160    # per card, as before
+  card-headroom-mib: {0: 4096}        # card 0 (the desktop's) keeps 4 GiB free instead
   host-mib: 40960          # pinned host RAM the fleet may hold: parked weights, KV host tier, pools
+  queue-reserve: 8         # hardware queues each card keeps ready; each costs ~41 MiB of the card
   disk-tier: /var/cache/radiance      # prefix-cache disk tier and park files
+  # pinned-numa-node: 1    # prefer this node for pinned host memory (default: each card's own)
 
 defaults:                  # merged under every model; a model's own keys win
   kv-cache-dtype: i8
@@ -177,6 +180,7 @@ models:
     tp: 1
     priority: 60
     max-num-seqs: 64
+    cards: [1]             # only ever on card 1, e.g. to keep it off the card that drives a display
 
 groups:
   rag: { together: [qwen, embed] }          # load embed whenever qwen loads, and the reverse
@@ -196,19 +200,25 @@ scheduler:
 |---|---|
 | `server:` | `host`, `port`, `api-key`, `api-key-env`, `allow-host`, `trusted-proxy`, `http-threads`, `read-timeout`, `write-timeout`, `keep-alive-timeout`, `max-body-mib`, `retry-after`, `no-cors`, `live`, `log` (`info`/`debug`/`trace`), `radiance-home`, `kernels`, `download-dir`, `proceed-with-incompatible-configuration`, `debug-accept-reference-kernels` |
 | `cards:` | `all` or a list of card indices |
-| `memory:` | `gpu-headroom-mib`, `gpu-memory-mib` (per card), `host-mib`, `host-headroom-mib`, `disk-tier` |
+| `memory:` | `gpu-headroom-mib`, `gpu-memory-mib` (per card), `card-headroom-mib` (`{CARD: MiB}`, a card's own reserve), `host-mib`, `host-headroom-mib`, `disk-tier`, `pinned-numa-node`, `queue-reserve` (1-24, default 8: the HW queues a card keeps ready, §7.1) |
 | `scheduler:` | `load-timeout`, `drain-timeout`, `keepalive`, `stuck-exit`, `warm-up` |
-| `defaults:` / `models.<name>:` | every per-model flag: model source, TP, placement, KV, scheduler, spec decode, LoRA, request defaults and limits, media limits, offline modes, debug; plus the fleet keys `aliases`, `priority`, `pin`, `ttl`, `flex`, `park` |
+| `defaults:` / `models.<name>:` | every per-model flag: model source, TP, placement, KV, scheduler, spec decode, LoRA, request defaults and limits, media limits, offline modes, debug; plus the fleet keys `aliases`, `priority`, `pin`, `ttl`, `flex`, `park`, `cards` |
 | `groups:` | `together` / `exclusive` lists |
 
 A key at the wrong level is refused with the level it belongs to. An unknown key is refused with
 the closest known key. `served-model-name` is gone: the entry's name is the model id, and `aliases`
 adds more.
 
+With one TP model, `memory.card-headroom-mib` also applies to the model's VRAM split. The card
+with least room after its own reserve sets the common KV pool; under `expert_tiered`, a card with
+more room uses it for resident experts. Changing the per-card reserves requires a restart, since
+the loaded model's pools were sized against them.
+
 ### 4.4 Single-model use
 
 A one-model YAML is the only way to run one model too. `radiance --model X ...` is refused with a
-message that prints the equivalent YAML, so a migration is copy and paste. Offline modes (KL
+message that prints the equivalent YAML, so a migration is copy and paste
+([`GUIDE.md`](GUIDE.md) §7.3 covers what else a 1.x deployment changes). Offline modes (KL
 recording, calibration, the diagnose workload) run from a one-model YAML with the `kld-*` /
 `calib-*` / `diagnose` keys on that model;
 the process does that job and exits, as today.
@@ -359,7 +369,10 @@ first and stay restorable from their host copies.
 ### 6.5 Host RAM ledger
 
 One pinned host budget (`memory.host-mib`) covers: parked weight copies (§7), the KV host tier, the
-expert host pools of tiered models, and the transit buffers. Unset, it is three quarters of the
+expert host pools of tiered models, and the transit buffers. Where that memory prefers to sit is
+`memory.pinned-numa-node`: a node number, where unset leaves every pinned range on the node nearest
+the card. A placement preference only (`MPOL_PREFERRED`), so a node with no memory places nothing
+and pages land on the first-touching node as they would unplaced. Unset, it is three quarters of the
 host's memory, or of the tightest memory cgroup the process sits in (a container's `--memory`),
 whichever is less. The room a load or park may take at a moment is the host's available memory, or
 less where such a cgroup leaves less, and a park never leaves less than 8 GiB of it. The KV host tier is shared between
@@ -427,17 +440,30 @@ the slab's gain (§13.2) is a few percent at one client, more under load.
 | Non-expert weights | VRAM | unmapped; read again from the container | disk |
 | Experts | slab + host pool | slab unmapped, read again from the container; host pool kept | disk |
 | KV pool | committed | decommitted, and the prefix cache reset: a conversation's next turn prefills again | released |
-| Arena, staging, queues | committed | decommitted; queues kept | released |
+| Arena, staging, queues | committed | decommitted; kept queues trimmed to four | released |
 
 Queues are kept across a park and an unload: destroying a HW queue next to a busy card is the risky
 path (§3.1), so a closed stream's queue stays open for the card's next stream. An open queue holds
 about 41 MiB of its card (the context save area), and opening one on a full card can stall the
 process for minutes, so the fleet opens queues only while a card has room: eight to a card at the
 start, and before each load as many as bring the kept ones back to eight, up to 24 open on a card.
-Kept queues are closed in two places, both where no other model has anything on the card: down to
-eight when an unload leaves the card empty, and down to four for a model that is short of exactly
-their memory after every other model has left (MiniMax-H3 on a 32 GB card). `/admin/fleet` gives
-each card's `queues` and `queues_idle`.
+`memory.queue-reserve` sets that eight (1 to 24, default 8): a fleet whose entries claim whole
+cards (`gpu-memory-mib`, §4.3) is short of exactly the reserve's bytes on a handover, so 2 or 4 is
+the number for it, and the default is the number for a fleet that parks and restores, where a
+restore needs several queues at once on a card its neighbour has filled.
+That is not a rounding trade. On a two-card box with four entries in one exclusive group and the chat
+seat claiming all of a card, the claim that failed on every handover back at the default eight -
+`the models that may leave did not free enough`, printed after the fleet had closed all eight queues
+under that demand - passes every leg at two, and ends a full tour with 266 MiB free on a card where it
+used to be left with about 51.
+Kept queues are closed in three places, all where the card has nothing that a queue destroy could
+disturb: down to the reserve, or four whichever is smaller, when an unload leaves the card, the same
+when a model parks (a parked model holds no streams, and that is more than its restore's streams
+take), and down to that number again for a model that is short of exactly their memory after every
+other model has left (MiniMax-H3 on a 32 GB card). Eight of them is 328 MiB of a card held by an
+otherwise idle card. The next bring-up reopens what its own reservation leaves room for, and a card
+just left is the emptiest and safest moment to have needed none. `/admin/fleet` gives each card's
+`queues` and `queues_idle`, and the fleet says the reserve on one line at the start.
 
 ### 7.2 Park
 
@@ -640,6 +666,13 @@ resident on before (its RAM copy is per rank and per card's shard; a different c
 same shards). TP groups that need peer links prefer card sets with P2P. Within an engine's life its
 card set is fixed; moving it is an unload and reload.
 
+A model with its own `cards: [N, ...]` is placed on those cards only: the choice above runs over
+its list instead of the fleet's, so it waits for room there rather than load elsewhere. The list is
+among the top-level `cards:` and has at least `tp` entries. It is not an engine setting, but a
+reload that changes it unloads the model, which then loads again on the new list. Without the key,
+or with `cards: all`, a model may use any card of the fleet. On a machine whose cards differ, or
+where one card also drives a display, this keeps a model off the card it should not take.
+
 ### 8.5 Groups
 
 - `together: [a, b]`: loading one loads the others; parking one parks the others. A request for any
@@ -680,6 +713,15 @@ from them in place). The highest priority goes first, then the most recently use
 engine (`Engine::fill_host`): host memory is mapped at the chunks (`dev_page_fill_begin`) and the
 weights in them are read from the container and laid out into it, as a restore's refill does, with
 every write clipped to the batch's chunks (a weight running into the next batch is read for each).
+New host-fill batches also wait while any model has an active response or retained background-job
+lease. Continuous traffic can postpone warming; demand-driven restores still proceed. A request
+arriving during an already-started batch can overlap that batch. The GiB limit bounds its bytes,
+not its duration, and brief dashboard leases can also defer the next batch.
+Container-backed weights are filled with CPU copies and CPU relayouts, using ordinary read
+windows rather than GPU upload streams or pinned staging. Every output write stays inside the
+selected chunks. A background batch exceeding the reconstruction staging limits is skipped for
+the rest of that park; its missing chunks remain available for demand restore. The separate disk
+spill readback and foreground restore paths still use device transfers where needed.
 Such a copy is exact until the mover writes the chunk, so a park after the restore keeps it and
 leaves by the swap; once written, or dropped for room, the chunk is refilled from the container
 again. Nothing of it ever comes from the card.
@@ -732,12 +774,13 @@ beside A's, because a prefill junction launches more blocks than a card runs at 
 advances from there. Qwen3.8-27B (IQ4R-S-V4) prefilling beside Gemma 4 12B decoding, both TP 2 on
 the same two R9700, stopped within 12 s of load, and the process then ignored its stop signal.
 
-So every engine of more than one rank claims its cards when it starts, and on a card with more than
+So every engine claims its cards when it starts, including a single-rank engine that can occupy
+wave slots beside another engine's collective. On a card with more than
 one claim a chained launch keeps its barrier bit while a collective may still run on its queue.
 Only the collectives' own blocks then wait on a card for another card, and those are few enough at
 decode to leave the other engine its slots. The claim that makes a card shared returns once
 everything issued on that card before it has finished, so nothing launched under the old rule is
-left. A model alone on its cards, or beside single-card models only, launches as before. A claim
+left. A model alone on its cards keeps every chained launch. A claim
 lasts as long as the engine does: a parked model still holds its own.
 
 With the rule the same load ran 200 s without a stop (335 requests), as did both models prefilling
@@ -796,7 +839,11 @@ Everything §3-§11 describe is built and measured on the test host of §13 (two
   The disk tier keeps a parked engine (its copies written to `memory.disk-tier` in the background,
   its host memory let go under pressure); a model unloaded outright still loads from its container.
 - A tiered-MoE cache that lends to its expert slab does not run as flex: it keeps its claim (the
-  slab grows through the fleet's loan instead, §6.7).
+  slab grows through the fleet's loan instead, §6.7). Its claim is still sized by `flex.kv.min-tokens`
+  (§6.3), and since the cache never grows past it, set it to the tokens the model must serve at
+  once: unset, the floor is one sequence at the context bound. Qwen3.8-Flash-Next at 4 x 262144 in
+  a fleet of four on two R9700: 2.27 GiB a card, one full-length session; with `min-tokens:
+  1048576`, 7.30 GiB, 3.7 sessions (a model alone in its file claims the card and gets 4.0).
 - Unified memory (gfx1151) parks nothing useful: host RAM is the card's memory. Not tested there.
 
 ---

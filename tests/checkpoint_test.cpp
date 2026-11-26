@@ -138,7 +138,7 @@ TEST(the_metadata_names_the_architecture_and_the_quantisation) {
 
 /* The index is checkpoint-supplied data like the tensors, and its weight_map values are paths:
  * a poisoned one must not lead the loader to open files outside the model dir as the serving
- * user. hfget screens the listing's names; nothing screened the index's until here. */
+ * user. */
 TEST(a_poisoned_index_cannot_lead_the_shard_list_out_of_the_model_dir) {
     auto dir_with_index = [](const char* shard) -> std::string {
         const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) }, kConfig);
@@ -160,6 +160,20 @@ TEST(a_poisoned_index_cannot_lead_the_shard_list_out_of_the_model_dir) {
         Checkpoint ck;
         CHECK(ck.open(dir_with_index(bad)) < 0);
     }
+}
+
+/* A Hugging Face cache snapshot is a directory of symbolic links into the cache's blob store,
+ * which lies outside it. The shard's name is under the model directory; where its link points is
+ * the operator's layout, and the loader follows it. */
+TEST(a_shard_that_is_a_link_out_of_the_model_dir_opens) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) }, kConfig);
+    const std::string blob = dir + ".blob";
+    REQUIRE(std::rename((dir + "/model.safetensors").c_str(), blob.c_str()) == 0);
+    REQUIRE(::symlink(blob.c_str(), (dir + "/model.safetensors").c_str()) == 0);
+    Checkpoint ck;
+    CHECK_EQ(ck.open(dir), RAD_OK);
+    std::remove((dir + "/model.safetensors").c_str());
+    std::remove(blob.c_str());
 }
 
 TEST(routed_expert_metadata_accepts_the_deepseek_and_glm_config_spellings) {
@@ -279,6 +293,46 @@ TEST(a_gemma4_e4b_checkpoint_selects_the_bf16_plugin_on_its_own) {
 }
 
 /* The 26B-A4B/31B shape declares neither key and keeps the bare descriptor arch/gemma4 owns. */
+/* The loop checkpoint's model type is `inkling2_loop`; its architecture id is the plugin's, the
+ * same id the release's `inkling2` checkpoints select. */
+TEST(an_inkling2_loop_checkpoint_selects_the_inkling2_plugin) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"inkling2_loop\",\"hidden_size\":64,\"num_hidden_layers\":24}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("inkling2"));
+}
+
+/* A full-attention layer's K convolution is stored lag-major, static_w [k, C]: row `lag` multiplies
+ * the input `lag` steps back. The importer reads it as causal_conv1d's [C, k] with the current tap
+ * last, so w[c][j] = static_w[k - 1 - j][c]. Each element here encodes its own (lag, channel). */
+TEST(an_inkling2_static_w_conv_is_its_conv1d_layout) {
+    const int64_t k = 4, C = 3;
+    T s{ "m.attn.k_sconv.static_w", "F32", { k, C }, std::vector<uint8_t>((size_t)(k * C * 4)) };
+    for (int64_t lag = 0; lag < k; ++lag)
+        for (int64_t c = 0; c < C; ++c) {
+            const float v = (float)(10 * lag + c);
+            std::memcpy(s.bytes.data() + (size_t)((lag * C + c) * 4), &v, 4);
+        }
+    const std::string dir = write_checkpoint({ s },
+        "{\"model_type\":\"inkling2_loop\",\"hidden_size\":64,\"num_hidden_layers\":24}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("kc", RAD_MAP_COPY, { "m.attn.k_sconv.weight" }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "kc", false, &w, &why), RAD_OK);
+    CHECK_EQ(w.rows, C);
+    CHECK_EQ(w.cols, k);
+    std::vector<float> f((size_t)k);
+    for (int64_t c = 0; c < C; ++c) {
+        REQUIRE_EQ(ckpt_rows_f32(w, c, 1, f.data(), &why), RAD_OK);
+        for (int64_t j = 0; j < k; ++j)
+            CHECK_EQ(f[(size_t)j], (float)(10 * (k - 1 - j) + c));
+    }
+}
+
 TEST(a_gemma4_31b_checkpoint_keeps_the_bare_descriptor) {
     const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
         "{\"model_type\":\"gemma4\",\"text_config\":{\"hidden_size\":5376,"
@@ -2026,6 +2080,26 @@ TEST(config_json_fills_the_model_meta_as_each_family_spells_it) {
           "lfm2", 0, 1024, 16, 8, 64, 0, 0, 0, 0, 0, 0, 1e-5, 1e4,
           { { "layer_types", "conv full_attention conv" }, { "hidden_size", "7" },
             { "vision_config.hidden_size", "768" } } },
+        { "LFM3: the rotary per attention class with its partial factor, the window, booleans; the "
+          "typed theta is the default, which the plugin does not read",
+          R"({"model_type":"lfm3","hidden_size":2048,"num_attention_heads":16,
+              "num_key_value_heads":4,"head_dim":128,"num_hidden_layers":4,
+              "intermediate_size":7680,"norm_eps":1e-05,"vocab_size":128000,
+              "max_position_embeddings":262144,"conv_L_cache":7,"conv_bias":false,
+              "use_sandwich_norm":true,"tie_word_embeddings":true,"sliding_window":256,
+              "layer_types":["conv","full_attention","sliding_attention","conv"],
+              "rope_parameters":{"full_attention":{"partial_rotary_factor":0.5,
+                                                   "rope_theta":1000000.0,"rope_type":"default"},
+                                 "sliding_attention":{"rope_theta":10000,"rope_type":"default"}}})",
+          "lfm3", 4, 2048, 16, 4, 128, 7680, 128000, 262144, 0, 0, 0, 1e-5, 1e4,
+          { { "layer_types", "conv full_attention sliding_attention conv" },
+            { "rope_parameters.full_attention.rope_theta", "1000000" },
+            { "rope_parameters.full_attention.partial_rotary_factor", "0.5" },
+            { "rope_parameters.full_attention.rope_type", "default" },
+            { "rope_parameters.sliding_attention.rope_theta", "10000" },
+            { "rope_parameters.sliding_attention.partial_rotary_factor", nullptr },
+            { "sliding_window", "256" }, { "conv_L_cache", "7" }, { "conv_bias", "0" },
+            { "use_sandwich_norm", "1" }, { "tie_word_embeddings", "1" } } },
         { "Gemma 4 12B: the unified wrapper maps to gemma4, its model_type stays, null experts",
           R"({"model_type":"gemma4_unified","eos_token_id":[1,106],
               "text_config":{"model_type":"gemma4_unified_text","hidden_size":3840,
@@ -2712,6 +2786,29 @@ TEST(a_diffusers_pipeline_reads_as_one_checkpoint) {
     }
 }
 
+TEST(a_wan_pipeline_normalizes_its_umt5_encoder_dimensions) {
+    const std::string dir = fresh_dir();
+    ::mkdir((dir + "/text_encoder").c_str(), 0755);
+    write_file(dir + "/model_index.json", R"({"_class_name":"WanPipeline"})");
+    write_file(dir + "/text_encoder/config.json",
+               R"({"model_type":"umt5","num_layers":24,"d_model":4096,"num_heads":64,
+                   "d_kv":32,"d_ff":10240,"vocab_size":256384})");
+    write_shard(dir + "/text_encoder/model.safetensors", {bf16("shared.weight", {4, 4}, 1.0f)});
+
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("wan"));
+    const auto& m = ck.meta().m;
+    CHECK_EQ(m.n_layers, 24);
+    CHECK_EQ(m.n_embd, 4096);
+    CHECK_EQ(m.n_head, 64);
+    CHECK_EQ(m.n_head_kv, 64);
+    CHECK_EQ(m.head_dim, 32);
+    CHECK_EQ(m.n_ff, 10240);
+    CHECK_EQ(m.n_vocab, 256384);
+    CHECK(ck.find("shared.weight") != nullptr);
+}
+
 /* ================================================================== a drafter of its own
  *
  * A drafter that ships as its own repository (DFlash2) merges under `draft.`: its tensors, and its
@@ -2749,6 +2846,83 @@ TEST(a_drafter_merges_under_its_prefix_without_resizing_the_trunk) {
         REQUIRE_EQ(ck.open(dir), RAD_OK);
         CHECK_EQ(ck.add_draft(draft, "draft."), (int)RAD_E_NOTFOUND);
     }
+}
+
+/* Inkling 2 ships its drafter as one file beside the target (mtp.safetensors), configured by the
+ * target's own `mtp_config`: the file's tensors merge under the prefix and the config is published
+ * as `draft.<key>`. A file that is not a .safetensors, or a target with no mtp_config, is refused. */
+TEST(a_single_file_drafter_takes_its_config_from_mtp_config) {
+    const std::string dir = write_checkpoint(
+        { bf16("embed.weight", { 4, 4 }, 1.0f) },
+        R"({"model_type":"qwen3_5","hidden_size":256,"num_hidden_layers":2,
+            "mtp_config":{"block_size":8,"num_hidden_layers":3,"target_layer_ids":[5,23]}})");
+    write_shard(dir + "/mtp.safetensors", { bf16("fuse_weight", { 2, 2 }, 7.0f) });
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        REQUIRE_EQ(ck.add_draft(dir + "/mtp.safetensors", "draft."), RAD_OK);
+        const SrcTensor* fw = ck.find("draft.fuse_weight");
+        REQUIRE(fw != nullptr);
+        CHECK_EQ(rad_load_f32(fw->data, RAD_BF16, 1), 8.0f);
+        const MetaOwn& m = ck.meta();
+        CHECK(m.get("draft.block_size") && std::string(m.get("draft.block_size")) == "8");
+        CHECK(m.get("draft.num_hidden_layers") &&
+              std::string(m.get("draft.num_hidden_layers")) == "3");
+        CHECK_EQ(m.m.n_layers, (int64_t)2);                  /* the trunk keeps its own */
+        CHECK_EQ(m.m.n_kv, (int)m.keys.size());
+    }
+    write_file(dir + "/notes.txt", "x");
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.add_draft(dir + "/notes.txt", "draft."), (int)RAD_E_UNSUPPORTED);
+    }
+    const std::string bare = write_checkpoint({ bf16("embed.weight", { 4, 4 }, 1.0f) }, kConfig);
+    write_shard(bare + "/mtp.safetensors", { bf16("fuse_weight", { 2, 2 }, 7.0f) });
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(bare), RAD_OK);
+        CHECK_EQ(ck.add_draft(bare + "/mtp.safetensors", "draft."), (int)RAD_E_FORMAT);
+    }
+}
+
+/* RAD_MAP_MATMUL folds a projection into the one before it at convert, as Inkling 2's drafter folds
+ * its Markov head's hidden_out into the lm_head; a vector right factor gives a vector.
+ * RAD_MAP_SOFTMAX takes one row's softmax (the drafter's tap weights). Neither is stored as the
+ * checkpoint holds it. */
+TEST(derived_matmul_and_softmax_weights) {
+    const std::string dir = write_checkpoint(
+        { bf16("l", { 3, 2 }, 0.0f), bf16("r", { 2, 4 }, 1.0f), bf16("b", { 2 }, 10.0f),
+          bf16("f", { 2, 3 }, 0.0f), bf16("odd", { 3, 3 }, 0.0f) }, "{}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("lr", RAD_MAP_MATMUL, { "l", "r" }));
+    prog.name_map.push_back(map("lb", RAD_MAP_MATMUL, { "l", "b" }));
+    prog.name_map.push_back(map("bad", RAD_MAP_MATMUL, { "l", "odd" }));
+    prog.name_map.push_back(map("sm", RAD_MAP_SOFTMAX, { "f" }, { 1 }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "lr", false, &w, &why), RAD_OK);
+    CHECK(!w.trivial);
+    REQUIRE_EQ(w.rank, 2u);
+    CHECK_EQ(w.shape[0], (int64_t)3);
+    CHECK_EQ(w.shape[1], (int64_t)4);
+    std::vector<float> f(4);
+    REQUIRE_EQ(ckpt_rows_f32(w, 1, 1, f.data(), &why), RAD_OK);   /* [2, 3] @ r */
+    for (int j = 0; j < 4; ++j) CHECK_EQ(f[(size_t)j], 2.0f * (1 + j) + 3.0f * (5 + j));
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "lb", false, &w, &why), RAD_OK);
+    REQUIRE_EQ(w.rank, 1u);
+    CHECK_EQ(w.shape[0], (int64_t)3);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_OK);   /* a vector is one row */
+    CHECK_EQ(f[2], 4.0f * 10 + 5.0f * 11);
+    CHECK(ckpt_resolve(ck, prog, "bad", false, &w, &why) != RAD_OK);
+    CHECK(why.find("columns") != std::string::npos);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "sm", false, &w, &why), RAD_OK);   /* row [3, 4, 5] */
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_OK);
+    const double z = 1.0 + std::exp(1.0) + std::exp(2.0);
+    CHECK(std::fabs(f[0] - (float)(1.0 / z)) < 1e-7f);
+    CHECK(std::fabs(f[2] - (float)(std::exp(2.0) / z)) < 1e-7f);
 }
 
 /* ================================================================== NVFP4 and per-row FP8 */
@@ -3655,3 +3829,310 @@ TEST(a_bailing_gguf_must_promise_a_walkable_layer_count) {
 }
 
 RAD_TEST_MAIN()
+
+/* Inkling 2's per-tensor release: hf_quant_config.json's parameter groups name each stacked expert
+ * tensor's form, and take precedence over config.json (which here names ModelOpt's NVFP4, the wrong
+ * truth). An NVFP4 expert is its e2m1 codes, its e4m3 scales and its f32 level (amax over the
+ * file's one divisor), each as shipped; an MXFP8 expert is its e4m3 codes and its e8m0 exponents. */
+namespace {
+
+const char* kPerTensorConfig =
+    "{\"model_type\":\"inkling2\",\"quantization_config\":{\"quant_method\":\"modelopt\","
+    "\"quant_algo\":\"NVFP4\",\"group_size\":16}}";
+
+const char* kPerTensorGroups =
+    "{\"model\":{\"parameter_groups\":["
+    "{\"compute_dtype\":\"bfloat16\",\"tensors\":[\"n.weight\"]},"
+    "{\"compute_dtype\":\"nvfp4\",\"tensors\":[\"m.experts.w13_weight\"]},"
+    "{\"compute_dtype\":\"mxfp8\",\"tensors\":[\"m.experts.w2_weight\"]}]}}";
+
+/* A stack of E NVFP4 experts [E, N, K]: code byte (e, n, j) = (e * 37 + n * 11 + j * 5) & 0xff,
+ * scale (e, n, g) the e4m3 value 2^((n + g) % 5 - 2), and the amax per expert over a divisor. */
+void add_nvfp4_stack(std::vector<T>* ts, const std::string& base, int64_t E, int64_t N, int64_t K,
+                     const std::vector<float>& amax, float denom) {
+    T w{ base + "_weight", "U8", { E, N, K / 2 }, {} };
+    for (int64_t e = 0; e < E; ++e)
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t j = 0; j < K / 2; ++j)
+                w.bytes.push_back((uint8_t)((e * 37 + n * 11 + j * 5) & 0xff));
+    ts->push_back(w);
+    T s{ base + "_weight_scale", "F8_E4M3", { E, N, K / 16 }, {} };
+    for (int64_t e = 0; e < E; ++e)
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t g = 0; g < K / 16; ++g) {
+                uint8_t b;
+                rad_store_f32(&b, RAD_F8E4M3, 0, std::ldexp(1.0f, (int)((n + g) % 5) - 2));
+                s.bytes.push_back(b);
+            }
+    ts->push_back(s);
+    T a{ base + "_weight_amax", "F32", { E }, std::vector<uint8_t>((size_t)E * 4) };
+    std::memcpy(a.bytes.data(), amax.data(), (size_t)E * 4);
+    ts->push_back(a);
+    T d{ base + "_weight_outer_scale_denominator", "F32", { 1 }, std::vector<uint8_t>(4) };
+    std::memcpy(d.bytes.data(), &denom, 4);
+    ts->push_back(d);
+}
+
+/* A stack of E MXFP8 experts [E, N, K]: e4m3 codes (i % 7 - 3) and ue8m0 exponents (127 + e). */
+void add_mxfp8_stack(std::vector<T>* ts, const std::string& base, int64_t E, int64_t N, int64_t K) {
+    T w{ base + "_weight", "F8_E4M3", { E, N, K }, {} };
+    for (int64_t i = 0; i < E * N * K; ++i) {
+        uint8_t b;
+        rad_store_f32(&b, RAD_F8E4M3, 0, (float)(i % 7) - 3.0f);
+        w.bytes.push_back(b);
+    }
+    ts->push_back(w);
+    T s{ base + "_weight_scale", "U8", { E, N, K / 32 }, {} };
+    for (int64_t e = 0; e < E; ++e)
+        for (int64_t i = 0; i < N * (K / 32); ++i) s.bytes.push_back((uint8_t)(127 + e));
+    ts->push_back(s);
+}
+
+/* The per-tensor checkpoint of `ts`: the groups file, and the config that must lose to it. */
+std::string per_tensor_dir(const std::vector<T>& ts) {
+    const std::string dir = fresh_dir();
+    write_shard(dir + "/model.safetensors", ts);
+    write_file(dir + "/config.json", kPerTensorConfig);
+    write_file(dir + "/hf_quant_config.json", kPerTensorGroups);
+    return dir;
+}
+
+}  /* namespace */
+
+TEST(an_inkling_nvfp4_expert_is_its_regrouped_codes_scales_and_level) {
+    std::vector<T> ts;
+    ts.push_back(bf16("n.weight", { 4 }, 1.0f));
+    add_nvfp4_stack(&ts, "m.experts.w13", 2, 4, 32, { 3.0f, 6.0f }, 2.0f);
+    const std::string dir = per_tensor_dir(ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK(ck.imports() == Checkpoint::Import::PerTensor);
+    CHECK(ck.import_refusal().empty());
+    Program prog;
+    prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "m.experts.w13_weight" }, { 1 }));
+    prog.name_map.push_back(map("n", RAD_MAP_COPY, { "n.weight" }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "e1", false, &w, &why), RAD_OK);
+    CHECK(w.imported);
+    CHECK(!w.trivial);
+    CHECK_EQ(w.rows, (int64_t)4);
+    CHECK_EQ(w.cols, (int64_t)32);
+    REQUIRE_EQ(w.enc.n_planes, 3);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_FP4E2M1);
+    CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_F8E4M3);
+    CHECK_EQ(w.enc.plane[1].block[0], (int64_t)1);
+    CHECK_EQ(w.enc.plane[1].block[1], (int64_t)16);
+    CHECK_EQ(w.enc.plane[2].dtype, (uint32_t)RAD_F32);
+    CHECK(rad_enc_valid(&w.enc));
+    REQUIRE_EQ(w.levels.size(), (size_t)1);
+
+    /* Plane 0 is expert 1's codes and plane 1 its scales, with the rows regrouped from the
+     * checkpoint's interleaved gate and up rows: [gate 0, up 0, gate 1, up 1] becomes
+     * [gate 0, gate 1, up 0, up 1], the source row order {0, 2, 1, 3}. Plane 2 is its level:
+     * amax 6 over the divisor 2, unchanged. */
+    const T& cw = ts[1];
+    const T& sw = ts[2];
+    const size_t eb = 4 * 16, sb = 4 * 2;   /* one expert's codes and scales, in bytes */
+    const int perm[4] = { 0, 2, 1, 3 };
+    std::vector<uint8_t> cp(eb), sp(sb), lp(4);
+    REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 4, cp.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 4, sp.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_plane_rows(w, 2, 0, 1, lp.data(), &why), RAD_OK);
+    for (int r = 0; r < 4; ++r) {
+        CHECK_EQ(std::memcmp(cp.data() + r * 16, cw.bytes.data() + eb + perm[r] * 16, 16), 0);
+        CHECK_EQ(std::memcmp(sp.data() + r * 2, sw.bytes.data() + sb + perm[r] * 2, 2), 0);
+    }
+    float level;
+    std::memcpy(&level, lp.data(), 4);
+    CHECK_EQ(level, 3.0f);
+
+    /* logical row 2 of the expert, code by code: e2m1 * e4m3 * level */
+    static const float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    std::vector<float> f((size_t)32);
+    REQUIRE_EQ(ckpt_rows_f32(w, 2, 1, f.data(), &why), RAD_OK);
+    int bad = 0;
+    for (int64_t k = 0; k < 32; ++k) {
+        /* the regrouped row 2 is the source's row 1 (up 0) */
+        const uint8_t byte = cw.bytes[(size_t)(eb + 1 * 16 + k / 2)];
+        const uint8_t c = (uint8_t)(k % 2 ? byte >> 4 : byte & 15);
+        const float code = c & 8 ? -kMag[c & 7] : kMag[c & 7];
+        const float sc = rad_fp8e4m3_to_f32(sw.bytes[(size_t)(sb + 1 * 2 + k / 16)]);
+        if (f[(size_t)k] != code * sc * level) ++bad;
+    }
+    CHECK_EQ(bad, 0);
+
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "n", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+}
+
+TEST(an_inkling_mxfp8_expert_is_its_e4m3_codes_and_e8m0_exponents) {
+    std::vector<T> ts;
+    add_mxfp8_stack(&ts, "m.experts.w2", 2, 4, 32);
+    const std::string dir = per_tensor_dir(ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK(ck.imports() == Checkpoint::Import::PerTensor);
+    Program prog;
+    prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "m.experts.w2_weight" }, { 1 }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "e1", false, &w, &why), RAD_OK);
+    CHECK(w.imported);
+    CHECK_EQ(w.rows, (int64_t)4);
+    CHECK_EQ(w.cols, (int64_t)32);
+    REQUIRE_EQ(w.enc.n_planes, 2);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_F8E4M3);
+    CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_E8M0);
+    CHECK_EQ(w.enc.plane[1].block[1], (int64_t)32);
+    CHECK(w.levels.empty() || w.levels[0] == nullptr);
+    /* expert 1's exponent is 128: every value times 2 */
+    std::vector<float> f((size_t)4 * 32);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 4, f.data(), &why), RAD_OK);
+    int bad = 0;
+    const size_t eb = 4 * 32;
+    for (int64_t i = 0; i < 4 * 32; ++i)
+        if (f[(size_t)i] != 2.0f * rad_fp8e4m3_to_f32(ts[0].bytes[eb + (size_t)i])) ++bad;
+    CHECK_EQ(bad, 0);
+}
+
+/* A bf16 stack of two experts, [E, 4, 3], whose element (e, r, c) is e * 100 + r * 10 + c. The
+ * checkpoint interleaves gate and up (row 2i gate, 2i+1 up); the importer must read
+ * [gate 0, gate 1, up 0, up 1] for every expert, so the source rows are {0, 2, 1, 3}. */
+TEST(an_inkling_bf16_expert_stack_is_regrouped_gate_then_up) {
+    T w{ "m.experts.w13_weight", "BF16", { 2, 4, 3 }, {} };
+    for (int64_t e = 0; e < 2; ++e)
+        for (int64_t r = 0; r < 4; ++r)
+            for (int64_t c = 0; c < 3; ++c) {
+                uint16_t b = 0;
+                rad_store_f32(&b, RAD_BF16, 0, (float)(e * 100 + r * 10 + c));
+                w.bytes.push_back((uint8_t)(b & 0xff));
+                w.bytes.push_back((uint8_t)(b >> 8));
+            }
+    std::vector<T> ts{ w };
+    const std::string dir = fresh_dir();
+    write_shard(dir + "/model.safetensors", ts);
+    write_file(dir + "/config.json", "{\"model_type\":\"inkling2\",\"hidden_size\":3}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    const SrcTensor* t = ck.find("m.experts.w13_weight");
+    REQUIRE(t != nullptr);
+    const int perm[4] = { 0, 2, 1, 3 };
+    int bad = 0;
+    for (int64_t e = 0; e < 2; ++e)
+        for (int64_t r = 0; r < 4; ++r)
+            for (int64_t c = 0; c < 3; ++c) {
+                const float want = (float)(e * 100 + perm[r] * 10 + c);
+                const float got = rad_load_f32(t->data, RAD_BF16, (e * 4 + r) * 3 + c);
+                if (got != want) ++bad;
+            }
+    CHECK_EQ(bad, 0);
+}
+
+/* An MXFP8 stack's e4m3 codes regroup row by row like the bf16 stack's, and the ue8m0 exponents
+ * (one row of the scale plane per code row) move with them. */
+TEST(an_inkling_mxfp8_w13_stack_is_regrouped_with_its_exponents) {
+    std::vector<T> ts;
+    add_mxfp8_stack(&ts, "m.experts.w13", 2, 4, 32);
+    const std::string dir = fresh_dir();
+    write_shard(dir + "/model.safetensors", ts);
+    write_file(dir + "/config.json", "{\"model_type\":\"inkling2\",\"hidden_size\":32}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    const T& src = ts[0];
+    const SrcTensor* codes = ck.find("m.experts.w13_weight");
+    const SrcTensor* exps = ck.find("m.experts.w13_weight_scale");
+    REQUIRE(codes != nullptr && exps != nullptr);
+    const int perm[4] = { 0, 2, 1, 3 };
+    int bad = 0;
+    for (int64_t e = 0; e < 2; ++e)
+        for (int64_t r = 0; r < 4; ++r) {
+            const uint8_t* got = static_cast<const uint8_t*>(codes->data) + (e * 4 + r) * 32;
+            if (std::memcmp(got, src.bytes.data() + (e * 4 + perm[r]) * 32, 32) != 0) ++bad;
+            const uint8_t* g = static_cast<const uint8_t*>(exps->data) + (e * 4 + r) * 1;
+            if (*g != (uint8_t)(127 + e)) ++bad;
+        }
+    CHECK_EQ(bad, 0);
+}
+
+TEST(an_inkling_expert_that_cannot_be_read_is_refused_by_name) {
+    /* a missing companion: no amax beside the codes */
+    {
+        std::vector<T> ts;
+        add_nvfp4_stack(&ts, "m.experts.w13", 2, 4, 32, { 3.0f, 6.0f }, 2.0f);
+        ts.erase(ts.begin() + 2);   /* the _amax */
+        const std::string dir = per_tensor_dir(ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        Program prog;
+        prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "m.experts.w13_weight" }, { 1 }));
+        CkptWeight w;
+        std::string why;
+        CHECK(ckpt_resolve(ck, prog, "e1", false, &w, &why) != RAD_OK);
+        CHECK(why.find("_amax") != std::string::npos);
+    }
+    /* a scale shape that does not divide: K = 24 is not whole 16-wide groups */
+    {
+        std::vector<T> ts;
+        add_nvfp4_stack(&ts, "m.experts.w13", 2, 4, 32, { 3.0f, 6.0f }, 2.0f);
+        ts[0].shape = { 2, 4, 12 };
+        ts[0].bytes.resize(2 * 4 * 12);
+        ts[1].shape = { 2, 4, 1 };
+        ts[1].bytes.resize(2 * 4);
+        const std::string dir = per_tensor_dir(ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        Program prog;
+        prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "m.experts.w13_weight" }, { 1 }));
+        CkptWeight w;
+        std::string why;
+        CHECK(ckpt_resolve(ck, prog, "e1", false, &w, &why) != RAD_OK);
+        CHECK(why.find("divide") != std::string::npos || why.find("scale") != std::string::npos);
+    }
+    /* a NaN scale in expert 1: refused at that expert, not read */
+    {
+        std::vector<T> ts;
+        add_nvfp4_stack(&ts, "m.experts.w13", 2, 4, 32, { 3.0f, 6.0f }, 2.0f);
+        ts[1].bytes[(size_t)(8 + 3 * 2 + 1)] = 0x7f;   /* expert 1, row 3, group 1 */
+        const std::string dir = per_tensor_dir(ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        Program prog;
+        prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "m.experts.w13_weight" }, { 1 }));
+        CkptWeight w;
+        std::string why;
+        CHECK(ckpt_resolve(ck, prog, "e1", false, &w, &why) != RAD_OK);
+        CHECK(why.find("NaN") != std::string::npos);
+        /* expert 0 holds no NaN and reads */
+        prog.name_map.push_back(map("e0", RAD_MAP_COPY, { "m.experts.w13_weight" }, { 0 }));
+        CHECK_OK(ckpt_resolve(ck, prog, "e0", false, &w, &why));
+    }
+    /* a zero divisor, the file's one multiplier */
+    {
+        std::vector<T> ts;
+        add_nvfp4_stack(&ts, "m.experts.w13", 2, 4, 32, { 3.0f, 6.0f }, 0.0f);
+        const std::string dir = per_tensor_dir(ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        Program prog;
+        prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "m.experts.w13_weight" }, { 1 }));
+        CkptWeight w;
+        std::string why;
+        CHECK(ckpt_resolve(ck, prog, "e1", false, &w, &why) != RAD_OK);
+        CHECK(why.find("divisor") != std::string::npos);
+    }
+    /* the stack named without its expert index */
+    {
+        std::vector<T> ts;
+        add_mxfp8_stack(&ts, "m.experts.w2", 2, 4, 32);
+        const std::string dir = per_tensor_dir(ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        Program prog;
+        prog.name_map.push_back(map("all", RAD_MAP_COPY, { "m.experts.w2_weight" }));
+        CkptWeight w;
+        std::string why;
+        CHECK(ckpt_resolve(ck, prog, "all", false, &w, &why) != RAD_OK);
+        CHECK(why.find("one expert") != std::string::npos);
+    }
+}
