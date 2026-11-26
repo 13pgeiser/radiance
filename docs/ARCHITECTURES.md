@@ -3600,6 +3600,33 @@ linear across layers (`o_mix` columns for `wo_a` staged through a `[max_tok, 409
 allowing GPTQ IQ8R conversion directly from a bootstrapped RTN IQ8R container (see header of
 `data/recipes/ernie55-iq8r.recipe`, `scripts/calib_st2gram.py`, `scripts/ernie55_iq8r_hybrid.py`).
 
+**The bundled DSpark drafter** (`arch/common/rad_block_ernie_dspark.h`, declared at
+`--num-speculative-tokens 7`, the only depth it serves; the probe reports 7, fixed, from
+`dspark_block_size`). *Taps:* the outputs of trunk layers 40, 41 and 42, the mean of the four
+streams after each layer's ffn write (`mhc_contract`; vLLM's `(idx + 1)` capture and SGLang's
+`layer_id` name the same rows), written by the trunk step into a PERSIST `[T, 12288]` buffer.
+*Context pass,* one row per trunk row (the rejected suffix included, which the next block
+overwrites): `feature_norm(feature_projection(taps))` (IQ8R `[4096, 12288]`), then each stage's
+own `linear_kv_proj` -> `kv_layernorm` -> rope at the row's position into the drafter's
+`RAD_KV_WINDOW` group (window 128, the trunk HCA window's layout, layers 43-45). *Query pass:*
+`[anchor, 1024 x 6]` at the anchor's position onward, every row predicting the next token
+(`sample_from_anchor`: block = depth = 7): the target's `embed_tokens` as four streams, the three
+`model.mtp.i` H+MoE layers exactly as the trunk's (mHC, HCA without the compressor, latent MoE
+with expert-parallel experts and the latent all-reduce), each attending with `hca_attn`'s
+`anchor` form (`ratio` 0): every block row sees the 128 keys behind the anchor and the whole block,
+non-causal, with the sink. Then `model.mtp.mhc_contract` (`mhc_head`) -> `model.mtp.norm` -> the
+target's `lm_head` (f32, vocab-sharded). *Walk:* per step i, `logits[i] + markov_w2 .
+markov_w1[prev]` (prev the anchor, then step i-1's pick; `markov_w1` transposed at convert),
+**multimax before the argmax at every step** (it is not monotonic for this checkpoint above about
+21.6), then the global argmax, ties to the lower id (`row_topk` and, under TP, `all_gather` +
+`pair_argmax`). Composed from existing ops for now; the argmax reads the f32 score rounded to bf16
+(libr4d's `row_topk` is bf16 only). The confidence head is not declared. **The draft rope** is
+plain RoPE at `rope_theta` 8e6, as vLLM-ERNIE rotates the stages; SGLang uses the HCA YaRN rope
+(`compress_rope_theta` 160000, factor 16) instead. Measured at TP2 over the 8 golden prompts (128
+greedy tokens each, ~196 blocks a form), both are lossless and accept alike: 3.79 tokens a verify
+step plain, 3.78 YaRN, plain ahead only at the two deepest positions (0.69 / 0.81 against 0.61 /
+0.52 on 52 and 36 blocks).
+
 Traps:
 
 1. **mHC & `hc_head` use `eps` OUTSIDE sqrt:** `1 / (sqrt(mean(x^2)) + 1e-6)`, NOT `rsqrt(mean(x^2) + eps)`.

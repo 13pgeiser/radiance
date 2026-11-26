@@ -28,8 +28,9 @@
 #
 #   - IQ8R: every trunk linear (attention q_a, q_up, kv, the DSA q_b / kv_a_lat / idx_wq_b, the
 #     eight wo_a groups, attn_gate, attn_output, layer 0's dense FFN, the shared expert, latent_in
-#     and latent_out) fitted by GPTQ against the calibration Hessians of each linear's input.
-#     gemm_nt_q reads them at i8a8h, group 256, against had_quant_act_i8g codes.
+#     and latent_out, and the drafter's) fitted by GPTQ against the calibration Hessians of each
+#     linear's input. gemm_nt_q reads them at i8a8h, group 256, against had_quant_act_i8g codes.
+#     The drafter's linears have no Hessians here and are rounded to nearest on the same grid.
 #   - Unchanged: the MXFP4 routed experts (W4A8, as Baidu trained them), the bf16 router, kv_b,
 #     the compressor and indexer bf16 parts, the norms, hyper-connections, embedding and lm_head.
 #   - Exact BF16 casts: DSA kv_a_rope ([512, 576) rows) and kv_b_proj (read by mla_project in bf16).
@@ -47,6 +48,12 @@
 *.hc_attn.fn                        cast dtype=f32
 *.hc_ffn.fn                         cast dtype=f32
 output_hc.fn                        cast dtype=f32
+#
+# The bundled DSpark drafter (model.mtp.*, declared when the serve drafts): its stages' hc fns
+# match the rules above; markov_w1, stored [256, V], is transposed at convert (a derived weight is
+# stored by a rule), as is the drafter's own hc_head fn.
+dspark.output_hc.fn                 cast dtype=f32
+dspark.markov_w1                    cast dtype=bf16
 
 blk.*.attn_q_a.weight                gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
 blk.*.attn_q_up.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
@@ -63,3 +70,4 @@ blk.*.ffn_gate_up_shexp.weight       gptq  codes=i8 group=256 scale=u8 scale2=bf
 blk.*.ffn_down_shexp.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
 blk.*.ffn_latent_in.weight           gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
 blk.*.ffn_latent_out.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+dspark.feature_proj.weight           gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB

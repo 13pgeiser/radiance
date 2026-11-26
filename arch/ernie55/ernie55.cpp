@@ -4,8 +4,9 @@
  * tokens plus a 128-token window) and 6 DSA layers (absorbed MLA over a token-level indexer's top
  * 2048 plus the window), a dense SiTU layer 0 and 42 latent MoE layers (512 MXFP4 experts at top 10
  * in a 2048-wide latent, W4A8 as Baidu trained them), and a multimax logit head.
- * docs/ARCHITECTURES.md describes the model and its traps; the bundled DSpark drafter is not
- * declared yet.
+ * With --num-speculative-tokens 7 the bundled DSpark drafter (model.mtp.*) proposes a block of
+ * seven: three more H+MoE layers over the outputs of trunk layers 40, 41 and 42.
+ * docs/ARCHITECTURES.md describes the model, its drafter and their traps.
  *
  * The blocks live in arch/common (installed as <arch/...>), one a file:
  *
@@ -14,6 +15,7 @@
  *   rad_block_ernie_dsa.h    ErnieDsa      the 6 DSA layers, their latent and index caches
  *   rad_block_ernie_moe.h    ErnieDense    layer 0's SiTU feed-forward
  *                            ErnieMoe      the latent MoE of layers 1-42
+ *   rad_block_ernie_dspark.h ErnieDspark   the bundled drafter: taps, context, stages, walk
  *
  * Tensor parallelism: the trunk is replicated on every rank and the routed experts are expert
  * parallel, whole experts, 512 / world of them a rank. The only collective of a layer is the
@@ -29,6 +31,7 @@
 #include <arch/rad_block_ernie_hca.h>
 #include <arch/rad_block_ernie_dsa.h>
 #include <arch/rad_block_ernie_moe.h>
+#include <arch/rad_block_ernie_dspark.h>
 #include <arch/rad_calib_full.h>
 #include <algorithm>
 #include <cstdio>
@@ -85,6 +88,13 @@ struct Model {
      * copied into this [max_tok, 4096] stage first. */
     rad_buf calib_stage = 0;
     rad_op  calib_copy = 0;
+    /* The bundled DSpark drafter, declared when the serve drafts: the trunk writes the mean of
+     * the streams after each tapped layer (dspark_target_layer_ids) into `taps`. */
+    bool draft = false;
+    int tap_at[ErnieDspark::kTaps] = {};
+    rad_buf taps = 0;
+    rad_op op_tap[ErnieDspark::kTaps] = {};
+    ErnieDspark ds{};
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
@@ -131,6 +141,12 @@ static int stream_buffers(RadBuilder* b, Model& m) {
     if (!m.h0 || !m.h1 || !m.x || !m.y || !m.post || !m.comb || !m.act.x || !m.final_hidden ||
         !m.logit_input || !m.logits)
         return RAD_E_INVAL;
+    /* Written by the trunk step and read by the drafter's passes after it, row for row. */
+    if (m.draft) {
+        m.taps = decl_b(b, nm.f("draft_taps"), RAD_BF16, { T, ErnieDspark::kTaps * kEmbd },
+                        RAD_BUF_PERSIST);
+        if (!m.taps) return RAD_E_INVAL;
+    }
     return rad_declare_logits(b, m.logits);
 }
 static int block_wires(RadBuilder* b, Model& m) {
@@ -279,6 +295,12 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
         RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m.moe_cfg, m.mw,
                                      nm.ckpt("%s.block_sparse_moe", pre)));
     RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
+    /* A drafter tap reads the layer's output: the mean of the streams after its ffn write. */
+    for (int t = 0; m.draft && t < ErnieDspark::kTaps; ++t)
+        if (m.tap_at[t] == l) {
+            m.op_tap[t] = ErnieDspark::decl_tap(b, g, m.h0, m.taps);
+            if (!m.op_tap[t]) return RAD_E_INVAL;
+        }
     return calib_sites(b, m, lay, l);
 }
 
@@ -334,6 +356,106 @@ static int head(RadBuilder* b, Model& m) {
                            RAD_WEIGHTS(m.mm_r, m.mm_t)),
                     { m.logits }, { m.logits });
     return m.contract && m.norm && m.gather && m.head_op && m.multimax ? RAD_OK : RAD_E_INVAL;
+}
+
+/* ------------------------------------------------------------------ the drafter */
+/* Whether the model has the bundled drafter's planes. A container converted with --max-spec 0
+ * holds the trunk's tensors and none of model.mtp.*, while its config.json still names the
+ * drafter (dspark_block_size), so the metadata cannot tell; the container's own names can. Asked
+ * before any name map is declared: a container answers by its logical names, while a checkpoint
+ * served as it stands, or a builder with no model behind it, answers neither and is taken to have
+ * the drafter (the release ships model.mtp.*, and drafter() refuses a checkpoint without it). */
+static bool drafter_planes(RadBuilder* b, const char* scope) {
+    Names nm(scope);
+    RadEncoding e{};
+    return !weight_enc(b, nm.f("token_embd.weight"), &e) ||
+           weight_enc(b, nm.f("dspark.feature_proj.weight"), &e);
+}
+
+/* The bundled drafter's config.json keys, each refused by name where the graph assumes the
+ * release's value; `tap_at` gets the tapped trunk layers. */
+static int draft_config(const RadModelMeta* meta, const RadBuildCtx* ctx, int* tap_at) {
+    const long long block = cfg(meta, "dspark_block_size", 0);
+    if (block <= 0) {
+        fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; this checkpoint's config "
+                        "names no bundled DSpark drafter (dspark_block_size), so it serves without "
+                        "speculation\n", ctx->max_spec);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (ctx->max_spec != ErnieDspark::kBlock) {
+        fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; the bundled DSpark drafter "
+                        "proposes a block of exactly %lld tokens (dspark_block_size); run it at "
+                        "%lld\n", ctx->max_spec, (long long)ErnieDspark::kBlock,
+                (long long)ErnieDspark::kBlock);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (ctx->max_tok < ErnieDspark::kBlock) {
+        fprintf(stderr, "radiance: ernie55: a step here carries %lld tokens and one DSpark block is "
+                        "%lld rows; raise --max-num-batched-tokens to draft\n",
+                (long long)ctx->max_tok, (long long)ErnieDspark::kBlock);
+        return RAD_E_UNSUPPORTED;
+    }
+    const struct {
+        const char* what;
+        long long   got, want;
+    } keys[] = { { "dspark_block_size", block, ErnieDspark::kBlock },
+                 { "dspark_markov_rank", cfg(meta, "dspark_markov_rank", 0), ErnieDspark::kRank },
+                 { "dspark_noise_token_id", cfg(meta, "dspark_noise_token_id", -1),
+                   ErnieDspark::kNoise } };
+    for (const auto& k : keys)
+        if (k.got != k.want) {
+            fprintf(stderr, "radiance: ernie55: the drafter's %s is %lld; this plugin's DSpark graph "
+                            "is the release's, where it is %lld\n", k.what, k.got, k.want);
+            return RAD_E_UNSUPPORTED;
+        }
+    int ids[ErnieDspark::kTaps + 1] = {};
+    const int n = parse_layer_ids(rad_meta_gets(meta, "dspark_target_layer_ids", nullptr), kLayers,
+                                  ids, ErnieDspark::kTaps + 1);
+    for (int t = 0; t < ErnieDspark::kTaps; ++t) tap_at[t] = ids[t];
+    if (n != ErnieDspark::kTaps || ids[0] != 40 || ids[1] != 41 || ids[2] != 42) {
+        fprintf(stderr, "radiance: ernie55: the drafter's dspark_target_layer_ids are not [40, 41, "
+                        "42]; its feature projection reads the outputs of those three layers\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
+}
+
+/* The drafter's graph over the trunk's wires, and its declaration to the core: a block of seven
+ * rows, every one predicting (block = depth), the noise id in every row after the anchor, and its
+ * attention's 128-key window behind the anchor. */
+static int drafter(RadBuilder* b, Model& m) {
+    auto& nm = m.nm;
+    ErnieDspark::Trunk t{};
+    t.h0 = m.h0; t.h1 = m.h1; t.x = m.x; t.y = m.y; t.post = m.post; t.comb = m.comb;
+    t.act = m.act;
+    t.hw = m.hw;
+    t.mw = m.mw;
+    t.moe_cfg = m.moe_cfg;
+    t.token = m.token; t.head = m.head; t.mm_r = m.mm_r; t.mm_t = m.mm_t;
+    t.taps = m.taps;
+    ErnieDspark::Config c{};
+    c.base_layer = (int)kLayers;
+    RAD_ARCH_TRY(m.ds.declare(b, nm, m.g, c, t));
+    /* A checkpoint without model.mtp.* (a container without it was refused in declare, before
+     * anything was declared). */
+    RadEncoding e{};
+    if (weight_enc(b, nm.f("token_embd.weight"), &e) &&
+        !weight_enc(b, nm.f("dspark.feature_proj.weight"), &e)) {
+        fprintf(stderr, "radiance: ernie55: the model holds no model.mtp.feature_projection; "
+                        "serve it with --num-speculative-tokens 0, or convert the checkpoint with "
+                        "its bundled drafter to speculate\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    RadDrafterDecl d{};
+    d.name = "dspark-ernie55";
+    d.kind = RAD_DRAFT_BLOCK;
+    d.depth = (int)ErnieDspark::kBlock;
+    d.block = ErnieDspark::kBlock;
+    d.proposal = m.ds.proposal();
+    d.proposal_pitch = ErnieDspark::kBlock;
+    d.window = ErnieDspark::kWindow;
+    d.mask_token = ErnieDspark::kNoise;
+    return rad_declare_drafter(b, &d);
 }
 
 /* ------------------------------------------------------------------ declare */
@@ -398,12 +520,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     s.what, (long long)s.got, (long long)s.want);
             return RAD_E_UNSUPPORTED;
         }
-    if (ctx->max_spec > 0) {
-        fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; the bundled DSpark drafter "
-                        "is not declared yet, so this plugin serves without speculation\n",
-                ctx->max_spec);
+    int tap_at[ErnieDspark::kTaps] = {};
+    /* Speculation off declares nothing of the drafter: none of its ~9.6 GiB is placed or loaded.
+     * On, the container must carry it; that is checked before its depth, since a container
+     * without it serves no depth but 0. */
+    if (ctx->max_spec > 0 && !drafter_planes(b, ctx->scope)) {
+        fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; this container was "
+                        "converted without the bundled DSpark drafter (it holds no dspark.* "
+                        "weights: rad-convert --max-spec 0), so it serves with speculation off only "
+                        "-- --num-speculative-tokens 0. Convert the checkpoint with its drafter to "
+                        "speculate\n", ctx->max_spec);
         return RAD_E_UNSUPPORTED;
     }
+    if (ctx->max_spec > 0) RAD_ARCH_TRY(draft_config(meta, ctx, tap_at));
     if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) {
         fprintf(stderr, "radiance: ernie55: --kv-cache-dtype %s; this plugin serves its caches in "
                         "bf16 only\n",
@@ -416,6 +545,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& g = m.g;
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
+    m.draft = ctx->max_spec > 0;
+    for (int t = 0; t < ErnieDspark::kTaps; ++t) m.tap_at[t] = tap_at[t];
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));
     /* A shape probe may pass rank >= world; it then declares rank 0's window. */
     const int ep_rank = g.rank < g.world ? g.rank : 0;
@@ -473,15 +604,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            m.dsa_caches.latent, m.dsa_caches.index })
         if (k) RAD_ARCH_TRY(rad_kv_group_replicated(b, k));
     RAD_ARCH_TRY(head(b, m));
+    if (m.draft) RAD_ARCH_TRY(drafter(b, m));
     rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, MXFP4 experts (%lld a rank) "
-                "under an IQ8R trunk, no drafter",
-             world, (long long)m.moe_cfg.n_expert);
+                "under an IQ8R trunk, %s",
+             world, (long long)m.moe_cfg.n_expert,
+             m.draft ? "the bundled DSpark drafter (block 7)" : "no drafter");
     return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ step */
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
+    /* A drafter pass: negative is the context pass over the rows the trunk step just ran,
+     * positive the query pass over [anchor, noise x 6]. */
+    if (batch->draft_pass != 0) {
+        if (!m.draft) {
+            rad_step_fail(c, "ernie55: a draft pass, and this program declares no drafter");
+            return;
+        }
+        if (batch->draft_pass < 0) m.ds.context(c, batch);
+        else                       m.ds.step(c, batch);
+        return;
+    }
     const int64_t T = batch->n_tok;
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * kEmbd, brows(m.x, T), RAD_NONE);
@@ -522,6 +666,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             if (l.cs_ln >= 0) m.calib.tap(c, (size_t)l.cs_ln, T);
         }
         l.ffn_hc.write(c, T);
+        for (int t = 0; m.draft && t < ErnieDspark::kTaps; ++t)
+            if (m.tap_at[t] == i) ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T);
     }
     RAD_ISSUE_N(c, m.contract, T, brows(m.h0, T), RAD_W(m.hc_fn), RAD_W(m.hc_scale),
                 RAD_W(m.hc_base), brows(m.x, T));
@@ -536,9 +682,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     m.calib.after_step(c, T);
 }
+/* The bundled drafter's depth: its block, and only that (it denoises exactly seven rows). */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->draft_depth = 0;
+    out->draft_depth_fixed = 0;
+    const long long block = cfg(meta, "dspark_block_size", 0);
+    if (block > 0) {
+        out->draft_depth = (int)block;
+        out->draft_depth_fixed = 1;
+    }
     return RAD_OK;
 }
 } // namespace ernie55

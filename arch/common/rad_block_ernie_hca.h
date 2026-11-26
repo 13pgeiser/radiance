@@ -7,6 +7,12 @@
  *   compressor bf16 [wkv | wgate] -> qsa_work -> hca_compress -> comp RAD_KV_FULL -> qsa_tail_store
  *   -> hca_attn (raw_used rebased window + sink) -> inverse GPT-J YaRN RoPE -> vha_postmix
  *   -> 8-group had_quant_act_i8g + wo_a IQ8R * sigmoid(gate_proj(c_q)) -> had_quant_act_i8g -> o_proj IQ8R
+ *
+ * Config::block is the bundled DSpark drafter's stage attention (rad_block_ernie_dspark.h): no
+ * compressor (ratio 0), and `hca_attn`'s anchor form, in which every row of a block sees the
+ * window behind the block's first row and the whole block, over a RAD_KV_WINDOW group the caller
+ * declares. store_kv() is the raw KV path alone, which the drafter's context pass runs over its
+ * projected trunk features.
  */
 #ifndef RAD_BLOCK_ERNIE_HCA_H
 #define RAD_BLOCK_ERNIE_HCA_H
@@ -42,6 +48,9 @@ struct ErnieHca {
         int64_t window = 128;
         double  theta = 160000.0;
         bool    yarn = true;
+        /* A block drafter's stage (ratio 0 only): hca_attn's `anchor` form over the window group,
+         * read through its own seqused. Off, ratio 0 is the attn_paged_sink window. */
+        bool    block = false;
     };
 
     struct Wire {
@@ -172,6 +181,11 @@ struct ErnieHca {
             g.max_seqs < 1 || c.window < 1 || c.theta <= 0.0)
             return RAD_E_INVAL;
         if (c.ratio != 128 && c.ratio != 0) return RAD_E_UNSUPPORTED;
+        if (c.block && c.ratio != 0) {
+            fprintf(stderr, "radiance: ernie_hca: layer %d: a drafter block stage has no "
+                            "compressor (ratio 0); asked for ratio %lld\n", l, (long long)c.ratio);
+            return RAD_E_INVAL;
+        }
         if (c.ratio > 0 && (!w.comp_kg || !w.stage || !w.page || !w.bpos || !w.nc))
             return RAD_E_INVAL;
 
@@ -371,6 +385,19 @@ struct ErnieHca {
                                            RAD_STR("dtype", "bf16")),
                                 RAD_WEIGHTS(w_sink)),
                          { w.q }, { w.attn_out });
+        } else if (c.block) {
+            /* Every row of a block sees the window behind the block's first row and the whole
+             * block (`anchor`), with no compressed entries (`ratio` 0). */
+            op_attn = rw(b,
+                         RAD_OP(b, "hca_attn",
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", kHeads),
+                                           RAD_INT("latent_dim", kHeadDim), RAD_INT("ratio", 0),
+                                           RAD_INT("window", c.window),
+                                           RAD_INT("block_size", kRawBlock),
+                                           RAD_F64("scale", 1.0 / std::sqrt((double)kHeadDim)),
+                                           RAD_STR("dtype", "bf16"), RAD_INT("anchor", 1)),
+                                RAD_WEIGHTS(w_sink)),
+                         { w.q }, { w.attn_out });
         } else {
             op_attn = rw(b,
                          RAD_OP(b, "attn_paged_sink",
@@ -437,6 +464,28 @@ struct ErnieHca {
         return RAD_OK;
     }
 
+    /* The raw KV path alone over Wire::in's rows: kv_proj -> kv_layernorm -> RoPE at the batch's
+     * positions -> the raw group's store. step() runs it between the query path and the
+     * attention; a block drafter's context pass runs it over the features it projected into
+     * Wire::in. */
+    void store_kv(RadCtx* ctx, const RadBatch* batch) const {
+        if (!ctx || !batch || batch->n_tok < 1) return;
+        const int64_t T = batch->n_tok;
+        const auto* rawb = kv_batch(batch, caches.raw);
+        if (!rawb || !rawb->slot_mapping || !batch->positions) {
+            rad_step_fail(ctx, "ernie_hca: missing raw KV batch or positions");
+            return;
+        }
+        kv_proj.step(ctx, w.in, w.kv_tmp, T);
+        RAD_ISSUE_N(ctx, op_kv_norm, T, brows(w.kv_tmp, T), RAD_W(w_kv_norm), brows(w.k_raw, T));
+        RAD_ISSUE_N(ctx, op_k_rope, T, brows(w.k_raw, T), rope_pos1(batch, T));
+        RAD_ISSUE_N(ctx, op_kv_store, T,
+                    bcol(w.k_raw, 0, kHeadDim / 2, T),
+                    bcol(w.k_raw, kHeadDim / 2, kHeadDim / 2, T),
+                    praw(rawb->slot_mapping, RAD_I32, T),
+                    kv_cache(caches.raw, layer));
+    }
+
     void step(RadCtx* ctx, const RadBatch* batch) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
@@ -461,14 +510,7 @@ struct ErnieHca {
         RAD_ISSUE_N(ctx, op_q_rope, T, brows(w.q, T), rope_pos1(batch, T));
 
         /* Raw KV projection + norm + RoPE + raw window store */
-        kv_proj.step(ctx, w.in, w.kv_tmp, T);
-        RAD_ISSUE_N(ctx, op_kv_norm, T, brows(w.kv_tmp, T), RAD_W(w_kv_norm), brows(w.k_raw, T));
-        RAD_ISSUE_N(ctx, op_k_rope, T, brows(w.k_raw, T), rope_pos1(batch, T));
-        RAD_ISSUE_N(ctx, op_kv_store, T,
-                    bcol(w.k_raw, 0, kHeadDim / 2, T),
-                    bcol(w.k_raw, kHeadDim / 2, kHeadDim / 2, T),
-                    praw(rawb->slot_mapping, RAD_I32, T),
-                    kv_cache(caches.raw, layer));
+        store_kv(ctx, batch);
 
         /* Compressor + HCA attention */
         if (c.ratio > 0) {
@@ -530,6 +572,23 @@ struct ErnieHca {
                         kv_cache(caches.raw, layer),
                         praw2(rawb->block_table, RAD_I32, S, rawb->block_table_pitch),
                         rawb->seqused ? praw(rawb->seqused, RAD_I32, S) : RAD_NONE,
+                        praw(batch->positions, RAD_I32, T),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1),
+                        RAD_W(w_sink),
+                        brows(w.attn_out, T));
+        } else if (c.block) {
+            /* The block's own K and V are stored past the context; the window group's seqused
+             * rebases its table (hca_attn's raw_used). */
+            if (!rawb->seqused) {
+                rad_step_fail(ctx, "ernie_hca: a drafter block stage requires the window's seqused");
+                return;
+            }
+            RAD_ISSUE_N(ctx, op_attn, T,
+                        brows(w.q, T),
+                        RAD_NONE, RAD_NONE,
+                        kv_cache(caches.raw, layer),
+                        praw2(rawb->block_table, RAD_I32, S, rawb->block_table_pitch),
+                        praw(rawb->seqused, RAD_I32, S),
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         RAD_W(w_sink),
