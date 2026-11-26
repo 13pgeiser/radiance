@@ -284,6 +284,10 @@ static const RadParamSpec pRouterScored[] = { P_INT("M"), P_INT("n_expert"), P_I
  * don't. */
 static const RadOperandSpec oRouterScoredVL[] = { OPD("logits"), WGT("bias"), WGT("bias_vl"),
                                                   OPD("mask"), OUT("ids"), OUT("weights") };
+static const RadParamSpec pRouterErnie[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
+    P_INT("norm"), P_STR("dtype") };
+static const RadOperandSpec oRouterErnie[] = { OPD("logits"), WGT("bias"), WGT("scale"),
+    OUT("ids"), OUT("weights") };
 static const RadParamSpec pRouterSigmoidGroup[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
     P_INT("n_group"), P_INT("topk_group"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadParamSpec pMnD[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
@@ -359,6 +363,8 @@ static const RadParamSpec pCast[] = { P_INT("M"), P_INT("n"), P_STR("from"), P_S
 
 /* ---- quantisation and rotation ------------------------------------------------------------ */
 static const RadParamSpec pQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype") };
+static const RadParamSpec pQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                          P_INTO("ue8m0") };
 /* gram_accum's: `upper` 1 accumulates only k2 >= k1, the half a reader of a symmetric H needs. */
 static const RadParamSpec pGram[]  = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
                                       P_INTO("upper") };
@@ -446,6 +452,8 @@ static const RadOperandSpec oDequant[] = { OPD("q"), OPD("scale"), OUT("y") };
 
 /* ---- gemm --------------------------------------------------------------------------------- */
 static const RadParamSpec pGemm[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype") };
+static const RadParamSpec pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
+                                           P_STRO("w_dtype") };
 static const RadOperandSpec oGemm[]     = { OPD("a"), WGT("b"), OUT("y") };
 /* The bias form carries an optional epilogue: an activation of the biased product, then a residual
  * add, each rounded to the output dtype as separate tensors would be. */
@@ -1850,7 +1858,7 @@ static const RadOpSchema kSchemas[] = {
   "activation of the i8a8 GEMMs." },
 /* Not one of docs/OPS.md's original ops: ref adopts the schema libr4d/r4d_rows.cpp fixed, and
  * implements it so the production fp8 activation format has an oracle. */
-{ "quant_act_fp8", ARR(pQuant), ARR(oQuantFp8),
+{ "quant_act_fp8", ARR(pQuantFp8), ARR(oQuantFp8),
   "Symmetric E4M3 per group of `group` contiguous elements: scale = amax / 448 (a DEQUANT "
   "multiplier, the same sense as a checkpoint's weight_scale_inv), q = clamp(x / scale, +-448), "
   "scale shaped [M, ceil(n/group)] in f32. An all-zero group gets scale 1, not scale 0: the GEMM "
@@ -1931,9 +1939,8 @@ static const RadOpSchema kSchemas[] = {
   "y = q * scale, the inverse of quant_act_i8g. It does NOT undo a rotation." },
 
 { "gemm_nt", ARR(pGemm), ARR(oGemm), "y[M,N] = a[M,K] @ b[N,K]^T, f32 accumulate." },
-{ "gemm_nt_f32", ARR(pGemm), ARR(oGemm),
-  "BF16 activations times F32 weights, F32 accumulation and output; preserves routing and index "
-  "gate precision." },
+{ "gemm_nt_f32", ARR(pGemmNtF32), ARR(oGemm),
+  "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision." },
 { "gemm_nt_bias", ARR(pGemmBias), ARR(oGemmBias),
   "gemm_nt with a per-column bias added in f32, rounded to y's dtype; then, optionally, `act` of "
   "that (\"gelu\" exact, \"gelu_tanh\" the tanh approximation, \"none\"), rounded; then `res` "
@@ -2174,6 +2181,8 @@ static const RadOpSchema kSchemas[] = {
 { "router_scored_topk_vl", ARR(pRouterScored), ARR(oRouterScoredVL),
   "router_scored_topk with two correction biases: rows with mask 1 (an image span) select by "
   "score + bias_vl, other rows by score + bias; weights are the unbiased scores either way." },
+{ "router_ernie_topk", ARR(pRouterErnie), ARR(oRouterErnie),
+  "ERNIE-5.5 dual-sigmoid split-feature routing with correction bias, normalization, and per-expert F32 scales." },
 { "router_topk", ARR(pRouter), ARR(oRouter),
   "Softmax over ALL n_expert logits, then the top_k by probability with ties to the lower expert "
   "id, then -- if `norm` -- renormalise the kept weights to sum to one." },
@@ -3278,6 +3287,8 @@ SIMPLE("ref_router_scored_topk", "router_scored_topk", "moe",
 SIMPLE("ref_router_scored_topk_vl", "router_scored_topk_vl", "moe",
        "correction-bias routing with a second bias for image-span rows", DT_FLOAT,
        ref_router_scored_topk_vl),
+SIMPLE("ref_router_ernie_topk", "router_ernie_topk", "moe",
+       "ERNIE-5.5 dual-sigmoid split-feature routing", DT_FLOAT, ref_router_ernie_topk),
 SIMPLE("ref_router_topk", "router_topk", "moe", "softmax then exact top-k routing", DT_FLOAT,
        ref_router_topk),
 SIMPLE("ref_moe_scatter", "moe_scatter", "moe", "stable counting sort of routing slots by expert",

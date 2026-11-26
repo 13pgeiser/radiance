@@ -416,6 +416,31 @@ extern "C" int r4d_shape_gemm_nt_bias(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_moe_mxfp4(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N), K1 = rad_param_geti(p, n_p, "K_odd", K);
+    const int64_t ne = pi(p, n_p, "n_expert"), top = pi(p, n_p, "top_k");
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    if (ag != 128 && ag != 32) return RAD_E_UNSUPPORTED;
+    const char* order = rad_param_gets(p, n_p, "a_order", "");
+    const int64_t ar = !std::strcmp(order, "sorted") ? M * top : M;
+    const int64_t nk = std::max(K, K1), nn = std::max(N, N1);
+    RadOpdDesc s0 = opd((uint32_t)RAD_U8, (ne + 1) / 2, N, K / 32);
+    RadOpdDesc s1 = opd((uint32_t)RAD_U8, ne / 2, N1, K1 / 32);
+    s0.fill = s1.fill = RAD_FILL_INDEX;
+    s0.idx_const = s1.idx_const = 127;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_F8E4M3, ar, nk),
+                             opd((uint32_t)RAD_F32, ar, nk / ag),
+                             opd((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K),
+                             s0,
+                             opd_idx(M * top, 0, M * top),
+                             opd_idx(ne + 1, 0, M * top + 1),
+                             opd((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1),
+                             s1,
+                             opd((uint32_t)RAD_BF16, M * top, nn) };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_kda_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const char* form = rad_param_gets(p, n_p, "state_form", "");
     if (!std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
@@ -665,6 +690,15 @@ extern "C" int r4d_shape_router_sigmoid_topk(const RadParam* p, int n_p, int ope
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, M, ne), opd((uint32_t)RAD_F32, ne), opd_idx(M, k, ne),
                              opd(D, M, k) };
+    R4D_PICK(l);
+}
+extern "C" int r4d_shape_router_ernie_topk(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    if (ne <= 0 || ne > 512 || k <= 0 || k > 32 || k > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, 2 * ne), opd((uint32_t)RAD_F32, ne),
+                             opd((uint32_t)RAD_F32, ne), opd_idx(M, k, ne), opd(D, M, k) };
     R4D_PICK(l);
 }
 extern "C" int r4d_shape_router_sigmoid_group_topk(const RadParam* p, int n_p, int operand,
@@ -1602,7 +1636,11 @@ extern "C" int r4d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
 
 extern "C" int r4d_shape_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
-    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, K), opd((uint32_t)RAD_F32, N, K),
+    const char* wd = rad_param_gets(p, n_p, "w_dtype", "f32");
+    uint32_t wdt = (uint32_t)RAD_F32;
+    if (!std::strcmp(wd, "bf16")) wdt = (uint32_t)RAD_BF16;
+    else if (std::strcmp(wd, "f32")) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, K), opd(wdt, N, K),
                              opd((uint32_t)RAD_F32, M, N) };
     R4D_PICK(l);
 }
@@ -2119,7 +2157,7 @@ extern "C" int r4d_shape_quant_act_fp8(const RadParam* p, int n_p, int operand,
     const int64_t n = pi(p, n_p, "n");
     const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP);
     const uint32_t D = dt_act(p, n_p, "dtype");   /* the input's width; the output is E4M3 */
-    if (g != R4D_I8_GROUP) return RAD_E_UNSUPPORTED;
+    if (g != R4D_I8_GROUP && g != 32) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         opd(D, M, n),
         opd((uint32_t)RAD_F8E4M3, M, n),

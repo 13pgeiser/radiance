@@ -174,6 +174,7 @@ set(R4D_UNITS
   "r4d_gemm_iqr_p2|"
   "r4d_gemm_iqr_p3|"
   "r4d_moe_iqr|"
+  "r4d_moe_mxfp4|"
   "r4d_iqr_embed|"
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"

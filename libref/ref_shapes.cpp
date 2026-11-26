@@ -1010,6 +1010,20 @@ int ref_router_sigmoid_topk_shape(const RadParam* p, int n_p, int operand, RadOp
     o.t(D, { M, k });
     return o.finish("router_sigmoid_topk", operand, out);
 }
+
+int ref_router_ernie_topk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_expert", 0),
+                  k = gi(p, n_p, "top_k", 0);
+    if (M < 1 || ne < 1 || ne > 512 || k < 1 || k > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, 2 * ne });
+    o.t(RAD_F32, { ne });
+    o.t(RAD_F32, { ne });
+    o.t_idx({ M, k }, ne, -1, 0);
+    o.t(D, { M, k });
+    return o.finish("router_ernie_topk", operand, out);
+}
 int ref_swiglu_step_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return ref_silu_mul_shape(p, n_p, operand, out);
 }
@@ -1619,9 +1633,15 @@ int ref_dequant_w4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 int ref_gemm_nt_f32_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
     if (M < 1 || N < 1 || K < 1) return RAD_E_UNSUPPORTED;
+    const char* wd = gs(p, n_p, "w_dtype");
+    uint32_t wdt = RAD_F32;
+    if (wd) {
+        if (!std::strcmp(wd, "bf16")) wdt = RAD_BF16;
+        else if (std::strcmp(wd, "f32")) return RAD_E_UNSUPPORTED;
+    }
     Opd o;
     o.t(RAD_BF16, { M, K });
-    o.t(RAD_F32, { N, K });
+    o.t(wdt, { N, K });
     o.t(RAD_F32, { M, N });
     return o.finish("gemm_nt_f32", operand, out);
 }

@@ -958,6 +958,13 @@ static const RadParamSpec pGemmNt[] = {
     { "K",     RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
 };
+static const RadParamSpec pGemmNtF32[] = {
+    { "M",       RAD_P_INT, RAD_REQUIRED },
+    { "N",       RAD_P_INT, RAD_REQUIRED },
+    { "K",       RAD_P_INT, RAD_REQUIRED },
+    { "dtype",   RAD_P_STR, RAD_REQUIRED },
+    { "w_dtype", RAD_P_STR, RAD_OPTIONAL },
+};
 static const RadOperandSpec oGemmNt[] = {
     { "a", RAD_OPD_IN,     0 },
     { "b", RAD_OPD_WEIGHT, 0 },
@@ -1383,6 +1390,13 @@ static const RadParamSpec pQuantActFp8[] = {
     { "n",     RAD_P_INT, RAD_REQUIRED },
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadParamSpec pQuantActFp8Schema[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "ue8m0", RAD_P_INT, RAD_OPTIONAL },
 };
 static const RadOperandSpec oQuantActFp8[] = {
     { "x",     RAD_OPD_IN,  0 },
@@ -2129,6 +2143,12 @@ static const RadParamSpec pRouterSigmoidGroup[] = { P_INT("M"), P_INT("n_expert"
 static const RadOperandSpec oRouterSigmoid[] = {
     { "logits", RAD_OPD_IN, 0 }, { "bias", RAD_OPD_WEIGHT, 0 },
     { "ids", RAD_OPD_OUT, 0 }, { "weights", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pRouterErnie[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
+    P_INT("norm"), P_STR("dtype") };
+static const RadOperandSpec oRouterErnie[] = {
+    { "logits", RAD_OPD_IN, 0 }, { "bias", RAD_OPD_WEIGHT, 0 },
+    { "scale", RAD_OPD_WEIGHT, 0 }, { "ids", RAD_OPD_OUT, 0 }, { "weights", RAD_OPD_OUT, 0 }
 };
 /* router_sigmoid_topk and moe_scatter as one op, with `ids` named once, and the `fill` of an
  * ungated shared arm's gate with 1 as an optional output. */
@@ -3680,8 +3700,8 @@ static const RadOpSchema kSchemas[] = {
            "Channel-wise softmax pooling with learned position bias, BF16, normalized Hadamard, BF16, power-of-two FP8."),
     SCHEMA("dsa_query", pMnDtype, oQuantActFp8,
            "Normalized Hadamard, BF16 boundary and power-of-two E4M3 quantization per query head."),
-    SCHEMA("gemm_nt_f32", pGemmNt, oGemmNt,
-           "BF16 activations times F32 weights, F32 accumulation and output; preserves routing and index gate precision."),
+    SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNt,
+           "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision."),
     SCHEMA("swiglu_step", pSwigluClamped, oGateUp,
            "min(silu(gate),limit)*clamp(up,-limit,limit); gate is the first half."),
     SCHEMA("swiglu_clamped", pSwigluClamped, oGateUp,
@@ -4197,6 +4217,8 @@ static const RadOpSchema kSchemas[] = {
            "scores weight."),
     SCHEMA("router_sigmoid_topk", pRouterSigmoid, oRouterSigmoid,
            "Single-group sigmoid routing; correction bias selects experts, original scores weight them."),
+    SCHEMA("router_ernie_topk", pRouterErnie, oRouterErnie,
+           "ERNIE-5.5 dual-sigmoid split-feature routing with correction bias, normalization, and per-expert F32 scales."),
     SCHEMA("router_sigmoid_topk_scatter", pRouterSigmoidScatter, oRouterSigmoidScatter,
            "`router_sigmoid_topk` then `moe_scatter` over its ids, in one launch, and with `gate` "
            "present the ungated shared arm's `fill` of its gate with 1; with `inverse` the sort is "
@@ -4353,7 +4375,7 @@ static const RadOpSchema kSchemas[] = {
            "had_quant_act_i8g's codes of the bf16 product (`out_bf16` the unrotated product), for "
            "an out projection stored rotated (dtype i8a8h). Byte-identical to gate_quant_fp8's "
            "product and had_quant_act_i8g over it."),
-    SCHEMA("quant_act_fp8", pQuantActFp8, oQuantActFp8,
+    SCHEMA("quant_act_fp8", pQuantActFp8Schema, oQuantActFp8,
            "per-(row, `group`-column) symmetric E4M3 quantisation of a token-major activation, in "
            "PLAIN ROW-MAJOR order rather than quant_act_i8's fragment order. The scale is "
            "amax/448 -- a DEQUANT multiplier, so a GEMM multiplies both scales and never divides."),
@@ -5710,6 +5732,10 @@ static const RadConstraint cRouterSigmoid[] = { C_GE("M", 1),        C_LE("M", 6
                                                 C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                 C_GE("top_k", 1),    C_LE("top_k", 32),
                                                 C_IN("dtype", "f32") };
+static const RadConstraint cRouterErnie[] = { C_GE("M", 1),        C_LE("M", 65535),
+                                              C_GE("n_expert", 1), C_LE("n_expert", 512),
+                                              C_GE("top_k", 1),    C_LE("top_k", 32),
+                                              C_IN("dtype", "f32") };
 static const RadConstraint cRouterSigmoidGroup[] = { C_GE("M", 1),        C_LE("M", 65535),
                                                      C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                      C_GE("top_k", 1),    C_LE("top_k", 32),
@@ -5933,6 +5959,9 @@ static const RadConstraint cGemmNtIqrTiled[] = {
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQuantActFp8G32[] = {
+    C_DIV("n", 32), C_EQ("group", 32), C_IN("dtype", "bf16"),
 };
 /* The rotated form needs n divisible by the group, not just by 4: a rotation block cannot
  * straddle the end of a row (a zero-padded ragged tail would mix real values and padding in one
@@ -7635,7 +7664,7 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_dsa_query, nullptr, nullptr, nullptr,
   r4d_shape_dsa_query },
 { "gemm_nt_f32_bf16", "gemm_nt_f32", "gemm", "F32 routing and index gate projection",
-  "N<=65536, K<=16384; pitched rows", "bf16 input, f32 weights and output",
+  "N<=65536, K<=16384; pitched rows", "bf16 input, f32 or bf16 weights, f32 output",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cGemmNtF32), NOTUNE,
   nullptr, nullptr, r4d_rad_gemm_nt_f32, nullptr, nullptr, nullptr,
   r4d_shape_gemm_nt_f32 },
@@ -9902,6 +9931,13 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cRouterSigmoid), NOTUNE,
   nullptr, nullptr, r4d_rad_router_sigmoid_topk, nullptr, nullptr, nullptr,
   r4d_shape_router_sigmoid_topk },
+{ "router_ernie_topk_f32", "router_ernie_topk", "moe",
+  "ERNIE-5.5 dual-sigmoid split-feature routing with per-expert F32 scales",
+  "experts <=512, top_k<=32",
+  "f32 logits [M, 2*n_expert], f32 bias/scale [n_expert] and weights [M, k]; i32 ids",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cRouterErnie), NOTUNE,
+  nullptr, nullptr, r4d_rad_router_ernie_topk, nullptr, nullptr, nullptr,
+  r4d_shape_router_ernie_topk },
 { "router_sigmoid_topk_scatter_f32", "router_sigmoid_topk_scatter", "moe",
   "sigmoid correction-bias routing, the stable counting sort and the ungated shared gate in one "
   "launch", "single group, experts <=512, top_k<=32, M*top_k<=1024",
@@ -9962,6 +9998,14 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cMoeScatter), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_scatter_inv, r4d_rad_moe_scatter_scratch, nullptr, nullptr,
   r4d_shape_moe_scatter_inv },
+
+{ "moe_gemm_mxfp4a8", "moe_gemm_q", "moe",
+  "canonical MXFP4 experts decoded in packed words into exact FP8 WMMA tiles, scales folded per 32 values",
+  "K multiple 128, parity tables, token and sorted order, parts and narrower odd experts, a_group 128 or 32",
+  "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMoeMx), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_mxfp4, nullptr, r4d_rad_layout_moe_mxfp4, nullptr,
+  r4d_shape_moe_mxfp4 },
 
 { "moe_gemm_w4a8", "moe_gemm_q", "moe",
   "grouped FOUR-BIT GEMM: signed I4 in 16-column/64-K fragment tiles, loaded directly into "
@@ -10188,6 +10232,15 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 128 columns)",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cQuantActFp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr,
+  r4d_shape_quant_act_fp8 },
+
+{ "quant_act_fp8_g32", "quant_act_fp8", "quant",
+  "per-(row, 32-column) symmetric E4M3 quantisation (mxfp8) of a bf16 activation",
+  "n a multiple of 32, group 32; supports ue8m0=1 for power-of-two ceil E8M0 scaling",
+  "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale per (row, 32 columns)",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cQuantActFp8G32), NOTUNE,
   nullptr, nullptr, r4d_rad_quant_act_fp8, nullptr, nullptr, nullptr,
   r4d_shape_quant_act_fp8 },
 
@@ -12263,7 +12316,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening
          * convolution and the verify-height reductions */
-                "gemm_i8a8_nt_m16", "quant_act_fp8", "rmsnorm_bf16", "add_rmsnorm_bf16",
+                "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
+                "add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
         "gemm_i8a8_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,

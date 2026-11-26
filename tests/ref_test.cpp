@@ -2277,6 +2277,57 @@ TEST(sigmoid_router_uses_correction_only_for_selection_and_stable_ties) {
     CHECK_EQ(w.at(1), 1.25f);
 }
 
+TEST(ernie_router_dual_sigmoid_and_per_expert_scale) {
+    T lg(RAD_F32, { 1, 8 }), bias(RAD_F32, { 4 }), sc(RAD_F32, { 4 }),
+      ids(RAD_I32, { 1, 2 }), w(RAD_F32, { 1, 2 });
+    // scores[e] = sigmoid(l0[e]) + sigmoid(l1[e]):
+    // e0: sig(-ln3)+sig(-ln3) = 0.25 + 0.25 = 0.5, + bias 1.0 = 1.5
+    // e1: sig(ln3)+sig(ln3) = 0.75 + 0.75 = 1.5, + bias -1.0 = 0.5
+    // e2: sig(0)+sig(0) = 0.5 + 0.5 = 1.0, + bias 0.0 = 1.0
+    // e3: sig(0)+sig(0) = 1.0, + bias -0.5 = 0.5
+    lg.f({ -std::log(3.0f), std::log(3.0f), 0, 0, -std::log(3.0f), std::log(3.0f), 0, 0 });
+    bias.f({ 1.0f, -1.0f, 0.0f, -0.5f });
+    sc.f({ 2.0f, 3.0f, 4.0f, 5.0f });
+    for (int norm : { 0, 1 }) {
+        A a;
+        a.t(lg).t(bias).t(sc).t(ids).t(w)
+            .i("M", 1).i("n_expert", 4).i("top_k", 2).i("norm", norm).s("dtype", "f32");
+        REQUIRE_EQ(run("router_ernie_topk", a), RAD_OK);
+        CHECK_EQ(ids.at(0), 0);
+        CHECK_EQ(ids.at(1), 2);
+        // chosen scores: e0=0.5, e2=1.0; sum=1.5
+        CHECK_NEAR(w.at(0), norm ? (0.5f / 1.5f) * 2.0f : 0.5f * 2.0f, 1e-6);
+        CHECK_NEAR(w.at(1), norm ? (1.0f / 1.5f) * 4.0f : 1.0f * 4.0f, 1e-6);
+    }
+    // Tie break to lower index
+    lg.f({ 0, 0, 0, 0, 0, 0, 0, 0 });
+    bias.f({ 0, 0, 0, 0 });
+    sc.f({ 1.5f, -0.5f, 2.0f, 3.0f });
+    A tie;
+    tie.t(lg).t(bias).t(sc).t(ids).t(w)
+        .i("M", 1).i("n_expert", 4).i("top_k", 2).i("norm", 1).s("dtype", "f32");
+    REQUIRE_EQ(run("router_ernie_topk", tie), RAD_OK);
+    CHECK_EQ(ids.at(0), 0);
+    CHECK_EQ(ids.at(1), 1);
+    CHECK_NEAR(w.at(0), 0.75f, 1e-6);
+    CHECK_NEAR(w.at(1), -0.25f, 1e-6);
+}
+
+TEST(gemm_nt_f32_supports_bf16_weights) {
+    T x(RAD_BF16, { 2, 4 }), w(RAD_BF16, { 3, 4 }), y(RAD_F32, { 2, 3 });
+    x.f({ 1, 2, -1, 0.5f, -2, 0, 3, 1 });
+    w.f({ 1, 1, 1, 1, 2, -1, 0, 4, 0.5f, 0.5f, 0.5f, 0.5f });
+    A a;
+    a.t(x).t(w).t(y).i("M", 2).i("N", 3).i("K", 4).s("dtype", "bf16").s("w_dtype", "bf16");
+    REQUIRE_EQ(run("gemm_nt_f32", a), RAD_OK);
+    CHECK_NEAR(y.at(0), 2.5f, 1e-5);
+    CHECK_NEAR(y.at(1), 2.0f, 1e-5);
+    CHECK_NEAR(y.at(2), 1.25f, 1e-5);
+    CHECK_NEAR(y.at(3), 2.0f, 1e-5);
+    CHECK_NEAR(y.at(4), 0.0f, 1e-5);
+    CHECK_NEAR(y.at(5), 1.0f, 1e-5);
+}
+
 TEST(grouped_mxfp4_preserves_e2m1_codes_and_e8m0_scales) {
     T input(RAD_F8E4M3, { 2, 64 });
     std::vector<float> values(128, 1.0f);
@@ -2388,7 +2439,7 @@ TEST(op_vocabulary) {
         "mtp_enter",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
-        "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
+        "swiglu_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
         "kda_update", "ssd_update",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
@@ -13404,6 +13455,8 @@ std::vector<Geo> geometries() {
         G("router_scored_topk", "M", 3, a.i("M", R).i("n_expert", 6).i("top_k", 2).i("norm", 1)
                                         .d("route_scale", 1.5).s("score", "sqrtsoftplus")
                                         .s("dtype", "f32")),
+        G("router_ernie_topk", "M", 3, a.i("M", R).i("n_expert", 6).i("top_k", 2).i("norm", 1)
+                                       .s("dtype", "f32")),
         G("conv1d", "M", 8, a.i("M", R).i("cin", 2).i("cout", 3).i("k", 3).i("dil", 1)
                             .s("dtype", "f32")),
         G("conv_t1d", "M", 8, a.i("M", R).i("cin", 2).i("cout", 3).i("stride", 2).s("dtype", "f32")),

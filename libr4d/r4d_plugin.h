@@ -633,6 +633,7 @@ int64_t r4d_rad_moe_gemm_w4a8_scratch(const RadArgs*);
 /* The same grouped GEMM with a 4-bit expert weight: same operands, schema and inner loop; only the
  * LDS staging and scale grid differ. See r4d_layout.cpp's moe w4 section for the stored plane. */
 int     r4d_rad_moe_gemm_w4a8      (const RadArgs*, RadStream);
+int     r4d_rad_moe_mxfp4          (const RadArgs*, RadStream);
 /* `moe_gemm_q_mod4`: the same two kernels over four classes of experts, by the expert's number
  * mod 4. The scratch hooks are the two-class ones. */
 int     r4d_rad_moe_gemm_w4a8_mod4 (const RadArgs*, RadStream);
@@ -843,6 +844,8 @@ int r4d_rad_unrelayout_convt_phase_f32(const RadParam*, int, int, const RadEncod
                                        const void*, int64_t, const RadTensor*, int);
 int r4d_rad_layout_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                          const RadTensor*, int, RadLayout*);
+int r4d_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
+                             const RadTensor*, int, RadLayout*);
 int r4d_rad_relayout_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                            const RadTensor*, int, void*, int64_t);
 
@@ -941,9 +944,11 @@ int r4d_shape_dsa_token_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_select(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mla_attn_sparse(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_router_sigmoid_topk(const RadArgs*, RadStream);
+int r4d_rad_router_ernie_topk(const RadArgs*, RadStream);
 int r4d_rad_router_sigmoid_group_topk(const RadArgs*, RadStream);
 int r4d_shape_router_sigmoid_group_topk(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_sigmoid_topk(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_router_ernie_topk(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_router_sigmoid_topk_scatter(const RadArgs*, RadStream);
 int r4d_rad_moe_scatter_inv(const RadArgs*, RadStream);
 int r4d_shape_moe_scatter_inv(const RadParam*, int, int, RadOpdDesc*);
@@ -1014,6 +1019,7 @@ int r4d_shape_scatter_rows_u8(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_cast           (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_rmsnorm        (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_enter       (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_moe_mxfp4      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_mhc_pre(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mhc_pre_partial(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mhc_pre_finish(const RadParam*, int, int, RadOpdDesc*);

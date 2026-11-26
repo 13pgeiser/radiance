@@ -605,13 +605,27 @@ static inline bool pow2(int64_t v) { return v > 0 && (v & (v - 1)) == 0; }
  * One group of the block-scaled 8-bit quantisers (constants explained at ref_quant.cpp's
  * quant_act_fp8): `v(i)` for i < n is the group's values and `top` the largest code, 448 for E4M3
  * and 127 for int8. The codes clamp(v(i) / scale, +-top) go to q[qb + i * qs] in q's dtype (int8
- * rounded to nearest even), and the scale amax / top (1 for an all-zero group) is returned. */
+ * rounded to nearest even), and the scale amax / top (or power-of-two ceil when `ue8m0`, 1 for
+ * an all-zero group) is returned. */
+static inline float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f; /* FLT_MIN -> normal exponent >= 1 */
+    uint32_t bits = 0;
+    std::memcpy(&bits, &raw, 4);
+    uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+    if (e > 0x7f000000u) e = 0x7f000000u; /* max finite E8M0 exponent 254 (2^127) */
+    float sc = 1.0f;
+    std::memcpy(&sc, &e, 4);
+    return sc;
+}
+
 template <class V>
 static inline float q8_group(const V& v, int64_t n, float top, const RadTensor* q, int64_t qb,
-                             int64_t qs) {
+                             int64_t qs, bool ue8m0 = false) {
     float amax = 0.0f;
     for (int64_t i = 0; i < n; ++i) { const float m = std::fabs(v(i)); if (m > amax) amax = m; }
-    const float sc  = amax > 0.0f ? amax * (1.0f / top) : 1.0f;
+    const float sc = amax > 0.0f
+        ? (ue8m0 ? ue8m0_ceil(amax * (1.0f / top)) : amax * (1.0f / top))
+        : 1.0f;
     const float inv = 1.0f / sc;
     for (int64_t i = 0; i < n; ++i) {
         float c = v(i) * inv;
