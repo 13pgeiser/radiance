@@ -66,6 +66,7 @@
 #include <cerrno>
 #include <cstdarg>
 #include <cstdlib>
+#include <fstream>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -9068,6 +9069,160 @@ static void i8a8h_rot(const Plugin& pl, const char* row, int64_t M, int64_t N, i
        ", crossed " + std::to_string(e_cross));
 }
 
+/* The trunk's one quantised linear over real data: the pack's own codes and scale planes, read
+ * straight off the .rad containers, and a gated activation sampled from the stored calibration
+ * gram. Two references split the questions: `pack` is the exact product of the device's own
+ * bytes (does the launched pair honour them), `true` is the model's unrotated product (do the
+ * bytes and conventions say what the HF side means). Runs only when R4D_REALDIR names a
+ * directory with codes.bin scale.bin realW.bin realX.bin (u8, bf16-u16, bf16-u16 N*K, N*K/128,
+ * bf16-u16 M*K, all row-major; N=2816 K=2176, M read from the file). */
+static void i8a8h_realdata(const Plugin& pl, const char* row) {
+    const char* dir = std::getenv("R4D_REALDIR");
+    if (!dir || !sel(row)) return;
+    const int64_t N = 2816, K = 2176, nkb = K / 128;
+    auto load = [&](const char* what, size_t bytes) -> std::vector<uint8_t> {
+        std::string pth = std::string(dir) + "/" + what;
+        std::ifstream in(pth, std::ios::binary);
+        std::vector<uint8_t> v;
+        for (int c = in.get(); c != EOF; c = in.get()) v.push_back((uint8_t)c);
+        if (bytes && v.size() != bytes) { ok("realdata load", false, pth + ": want " +
+                             std::to_string(bytes) + " bytes, got " + std::to_string(v.size())); }
+        return v;
+    };
+    std::vector<uint8_t> cbytes = load("codes.bin", (size_t)(N * K)),
+                       sbytes = load("scale.bin", (size_t)(N * nkb * 2)),
+                       wbytes = load("realW.bin", (size_t)(N * K * 2)),
+                       xbytes = load("realX.bin", 0);
+    if (cbytes.size() != (size_t)(N * K) || sbytes.size() != (size_t)(N * nkb * 2) ||
+        wbytes.size() != (size_t)(N * K * 2) || xbytes.empty() || xbytes.size() % (K * 2)) return;
+    const int64_t M = (int64_t)xbytes.size() / (K * 2);
+    char nm[200];
+    std::snprintf(nm, sizeof nm, "%s i8a8h real pack planes + gram-sampled act, M=%lld N=%lld "
+                  "K=%lld", row, (long long)M, (long long)N, (long long)K);
+    const RadKernelInfo* r  = find(pl, row);
+    const RadKernelInfo* qh = find(pl, "had_quant_act_i8g");
+    if (!r || !qh || !r->layout || !r->relayout) { ok(nm, false, "rows or hooks absent"); return; }
+    auto u16 = [](const std::vector<uint8_t>& b, size_t i) {
+        return (uint16_t)b[2 * i] | ((uint16_t)b[2 * i + 1] << 8); };
+    auto bfr = [&](const std::vector<uint8_t>& b, size_t i) {
+        return h_bf16(u16(b, i)); };
+    /* The pack's planes: the stored bytes verbatim, under the fwht128 encoding the engine sees. */
+    Planes p;
+    p.enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(p.enc.transform, "fwht128");
+    p.size(N, K);
+    p.data[0] = cbytes;
+    p.data[1] = sbytes;
+    /* Reference 1: the exact product of the device's own values. The producer's act quantiser is
+     * replayed on the host in f32 (rotate the bf16 plane, amax over 128, codes against it); the
+     * weight is the pack's codes against the stored scale, which already carries the /128. */
+    std::vector<double> want((size_t)(M * N), 0.0), want_true((size_t)(M * N), 0.0);
+    std::vector<float> wd((size_t)(N * K)), whf((size_t)(N * K)), grp((size_t)K), act((size_t)K);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t g = 0; g < nkb; ++g) {
+            const float s = bfr(sbytes, (size_t)n * nkb + g);
+            for (int64_t j = 0; j < 128; ++j) wd[(size_t)(n * K + g * 128 + j)] =
+                (float)(int8_t)cbytes[(size_t)(n * K + g * 128 + j)] * s;
+        }
+    /* whf: the unrotated meaning of the stored (rotated) weight, read off realW.bin. */
+    {
+        std::vector<float> tmp(128);
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t g = 0; g < nkb; ++g) {
+                for (int64_t j = 0; j < 128; ++j) tmp[(size_t)j] = bfr(wbytes, (size_t)n * K + g * 128 + j);
+                h_fwht(tmp.data(), 128);   /* H^2 = 128 I, so this unrotates with the /128 below */
+                for (int64_t j = 0; j < 128; ++j)
+                    whf[(size_t)(n * K + g * 128 + j)] = tmp[(size_t)j] / 128.0f;
+            }
+    }
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t k = 0; k < K; ++k) act[(size_t)k] = bfr(xbytes, (size_t)m * K + k);
+        std::vector<float> adev(act);
+        for (int64_t g = 0; g < nkb; ++g) {
+            for (int64_t j = 0; j < 128; ++j) grp[(size_t)j] = act[(size_t)(g * 128 + j)];
+            h_fwht(grp.data(), 128);
+            float amax = 0.0f;
+            for (int64_t j = 0; j < 128; ++j) amax = std::max(amax, std::fabs(grp[(size_t)j]));
+            const float s = amax > 0 ? amax / 127.0f : 1.0f;
+            for (int64_t j = 0; j < 128; ++j) adev[(size_t)(g * 128 + j)] =
+                std::max(-127.0f, std::min(127.0f, std::nearbyint(grp[(size_t)j] / s))) * s;
+        }
+        for (int64_t n = 0; n < N; ++n) {
+            double a = 0.0, t = 0.0;
+            for (int64_t k = 0; k < K; ++k) {
+                a += (double)adev[(size_t)k] * (double)wd[(size_t)(n * K + k)];
+                t += (double)act[(size_t)k] * (double)whf[(size_t)(n * K + k)];
+            }
+            want[(size_t)(m * N + n)] = a;
+            want_true[(size_t)(m * N + n)] = t;
+        }
+    }
+    /* The device: the real producer over the real plane, then the real gemm over the pack's
+     * relaid planes. */
+    auto dalloc = [&](size_t bytes) { void* d = nullptr; hipMalloc(&d, bytes); return d; };
+    auto st_memcpy = [&](void* d, const void* h, size_t n, hipMemcpyKind k) {
+        return hipMemcpy(d, const_cast<void*>(h), n, k); };
+    void* d_x = dalloc((size_t)(M * K) * 2);
+    void* d_q = dalloc((size_t)(M * K));
+    void* d_qs = dalloc((size_t)(M * nkb) * 4);
+    void* d_y = dalloc((size_t)(M * N) * 2);
+    if (!d_x || !d_q || !d_qs || !d_y) { ok(nm, false, "hipMalloc failed"); return; }
+    st_memcpy(d_x, xbytes.data(), xbytes.size(), hipMemcpyHostToDevice);
+    const std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+    auto launch = [&](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        return k->launch(&a, (RadStream) nullptr) == RAD_OK && st_stream_sync(nullptr) == hipSuccess
+                   ? RAD_OK : -1;
+    };
+    std::vector<uint8_t> wq, wsc;
+    const bool laid = stored(r, lp, 2, p, { "codes" }, &wq) == RAD_OK &&
+                      stored(r, lp, 3, p, { "scale" }, &wsc) == RAD_OK;
+    bool ran = laid && launch(qh, { T(d_x, RAD_BF16, { M, K }), T(d_q, RAD_I8, { M, K }),
+                       T(d_qs, RAD_F32, { M, nkb }) },
+                       { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16") }) == RAD_OK;
+    void* d_w = nullptr; void* d_s = nullptr;
+    if (ran) {
+        d_w = dalloc(wq.size()); d_s = dalloc(wsc.size());
+        if (!d_w || !d_s) { ok(nm, false, "hipMalloc failed (weights)"); } else {
+            st_memcpy(d_w, wq.data(), wq.size(), hipMemcpyHostToDevice);
+            st_memcpy(d_s, wsc.data(), wsc.size(), hipMemcpyHostToDevice);
+            std::vector<RadTensor> ts = {
+                T(d_q, RAD_I8, { M, K }), T(d_qs, RAD_F32, { M, nkb }), T(d_w, RAD_I8, { N, K }),
+                T(d_s, RAD_BF16, { N, nkb }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
+                T(nullptr, RAD_U8, { 1 }),
+            };
+            absent(ts[5]); absent(ts[6]);
+            ran = launch(r, ts, { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                      PS("dtype", "i8a8h") }) == RAD_OK;
+        }
+    }
+    if (!ran) { ok(nm, false, "producer or row refused the real launch"); return; }
+    std::vector<uint16_t> got((size_t)(M * N));
+    st_memcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost);
+    if (std::getenv("R4D_REALDUMP")) {
+        std::string outp = std::string(dir) + "/realY.bin";
+        std::ofstream os(outp, std::ios::binary);
+        os.write((const char*)got.data(), (std::streamsize)(got.size() * 2));
+    }
+    double n1 = 0.0, n2 = 0.0, den = 0.0;
+    for (int64_t i = 0; i < M * N; ++i) {
+        const double y = h_bf16(got[(size_t)i]);
+        n1 += (y - want[(size_t)i]) * (y - want[(size_t)i]);
+        n2 += (y - want_true[(size_t)i]) * (y - want_true[(size_t)i]);
+        den += want_true[(size_t)i] * want_true[(size_t)i];
+    }
+    const double e_pack = den > 0.0 ? std::sqrt(n1 / den) : -1.0;
+    const double e_true = den > 0.0 ? std::sqrt(n2 / den) : -1.0;
+    std::printf("        real-data rel_l2: vs pack semantics %.5f, vs true math %.5f\n",
+                e_pack, e_true);
+    ok(nm, e_pack >= 0.0 && e_pack < 0.01 && e_true >= 0.0 && e_true < 0.03,
+       "rel_l2 pack " + std::to_string(e_pack) + ", true " + std::to_string(e_true));
+}
+
 /* IQ8R: int8 codes rotated 128 wide under a u8 scale per (row, 256 of K) and a bf16 scale a row,
  * which the layout multiplies into one bf16 per (row, 256), against an int8
  * activation with one f32 scale per (token, 256). Four checks, each against an independent host
@@ -9276,7 +9431,13 @@ static void iq8r_numeric(const Plugin& pl) {
     const RadKernelInfo* gh  = find(pl, "gated_had_quant_iq8r");
     const RadKernelInfo* th  = find(pl, "gate_had_quant_iq8r");
     if (!nrm || !smu || !sg || !ml || !rh || !gh || !th) { ok("iq8r producers", false, "rows absent"); return; }
-    const int64_t M = 8, K = 1280, nkb = K / G;
+    /* The decode grid (a speculative step, five whole 256-groups) plus the prefill grid an
+     * iq8r trunk's norms actually run at: a 512-token band at eleven 256-column groups — an
+     * odd group count, which the five-group case cannot distinguish from a stride that
+     * assumes evenness. */
+    for (const std::pair<int64_t, int64_t> mk : {std::pair<int64_t, int64_t>{8, 1280},
+                                                 std::pair<int64_t, int64_t>{512, 2816}}) {
+    const int64_t M = mk.first, K = mk.second, nkb = K / G;
     std::vector<uint16_t> hx((size_t)M * K), hgu((size_t)M * 2 * K);
     std::vector<float> hw((size_t)K);
     for (int64_t r = 0; r < M; ++r)
@@ -9353,6 +9514,7 @@ static void iq8r_numeric(const Plugin& pl) {
                           T(d_s[1], RAD_F32, { R, 1 }), T(d_y[1], RAD_BF16, { R, H }) },
                     { PI("M", R), PI("n", H), PI("group", G), PS("dtype", "bf16"), PS("act", "sigmoid") });
     same("gate_had_quant_i8g group 256 is byte-identical to sigmoid + mul + had_quant_act_i8g", rc, R, H);
+    }  /* producer shapes */
 }
 
 
@@ -16658,7 +16820,7 @@ void attn_cases(const Plugin& pl) {
 
 }  /* namespace vsa */
 
-static void fused_quant_fp8_numeric(const Plugin& pl) {
+static void fused_quant_fp8_numeric(const Plugin& pl, int64_t Mset, int64_t Kset) {
     const RadKernelInfo* nrm = find(pl, "rmsnorm_bf16");
     const RadKernelInfo* smu = find(pl, "silu_mul_bf16");
     const RadKernelInfo* qz  = find(pl, "quant_act_fp8");
@@ -16672,8 +16834,10 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
         return;
     }
     /* M is a speculative decode step's token count; K is five 128-column groups, not a power of
-     * two, so a wrong group stride lands somewhere visible. */
-    const int64_t M = 8, K = 640, nkb = K / 128;
+     * two, so a wrong group stride lands somewhere visible. The callers add the prefill grid: a
+     * large M and an odd group count (2176 is seventeen 128s), which is what a rotated-int8
+     * trunk's norms actually run at. */
+    const int64_t M = Mset, K = Kset, nkb = K / 128;
 
     std::vector<uint16_t> hx((size_t)M * K), hgu((size_t)M * 2 * K);
     std::vector<float>    hw((size_t)K);
@@ -36244,6 +36408,16 @@ static void device_phase(const Plugin& pl) {
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 16, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);
+        /* The trunk's own shapes at prefill band heights. K=2176 is seventeen 128-groups —
+         * an odd count no earlier case had — and the KLD batches reach 8192 tokens, well
+         * past the tile counts the small cases walk. */
+        i8a8h_rot(pl, "gemm_i8a8_tiled", 900, 2176, 2176);
+        i8a8h_rot(pl, "gemm_i8a8_tiled", 1024, 2176, 2176);
+        i8a8h_rot(pl, "gemm_i8a8_tiled", 4096, 2176, 2176);
+        i8a8h_rot(pl, "gemm_i8a8_tiled", 1024, 2816, 2176);
+        i8a8h_rot(pl, "gemm_i8a8_tiled", 900, 6144, 2048);
+        i8a8h_rot(pl, "gemm_i8a8_tiled", 1024, 2560, 3072);
+        i8a8h_realdata(pl, "gemm_i8a8_tiled");
         iq8r_numeric(pl);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 5, 272, 384, RAD_F16);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 64, 2560, 6144, RAD_F16);
@@ -37732,7 +37906,12 @@ static void device_phase(const Plugin& pl) {
         sel("gated_had_quant_fp8") || sel("rmsnorm_had_quant_i8g") ||
         sel("gated_had_quant_i8g")) {
         if (!g_case) std::printf("\nthe fp8 fusions, against the pair each one replaces\n");
-        fused_quant_fp8_numeric(pl);
+        fused_quant_fp8_numeric(pl, 8, 640);
+        /* The prefill grid the rotated-int8 trunk actually runs the twins at: a 512-token
+         * prefill band at the trunk FFN's own width (17 groups of 128 — an odd count) and at
+         * the trunk's hidden width. */
+        fused_quant_fp8_numeric(pl, 512, 2176);
+        fused_quant_fp8_numeric(pl, 1024, 2816);
     }
     if (sel("gelu_mul_quant_i8")) {
         if (!g_case) std::printf("\ngelu_mul_quant_i8, against the pair it replaces\n");
