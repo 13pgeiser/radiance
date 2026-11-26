@@ -1221,8 +1221,9 @@ Traps:
 
 Qwen3-Embedding and Qwen3-Reranker share a causal Qwen3 transformer with grouped-query attention,
 per-head query/key RMS normalization, NeoX-style rotary positions and SwiGLU feed-forward layers.
-The 0.6B checkpoints have 28 layers, a hidden width of 1024, a feed-forward width of 3072, and
-16 query heads and 8 key/value heads, each 128 wide.
+The supported checkpoint sizes are 0.6B, 4B and 8B; the 0.6B checkpoints have 28 layers, a
+hidden width of 1024, a feed-forward width of 3072, and 16 query heads and 8 key/value heads, each
+128 wide.
 [Embedding checkpoint config](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/blob/main/config.json) ·
 [Reranker checkpoint config](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/blob/main/config.json)
 
@@ -1232,8 +1233,12 @@ vector. The reranker projects it onto the vocabulary rows for `no` and `yes` and
 `yes` probability from a two-way FP32 softmax. The 0.6B and 4B rerankers share those rows with their
 input embeddings. The 8B reranker reads them from its separate `lm_head.weight`.
 
-The plugin runs BF16 at TP1. Each input is processed in a single step without a persistent KV cache.
-See [Qwen3 retrieval](QWEN3-RETRIEVAL.md) for serving, conversion and validation.
+The `qwen3_embed` plugin runs BF16 at TP1. The separate `qwen3_embed_ffn_iq8r` plugin uses the
+`w8a8_ffn_fwht128` descriptor for experimental FFN-only IQ8R: `gate_up` and `ffn_down` use rotated
+INT8 weights with BF16 scales per 128 columns, while attention projections, token embeddings, norms
+and the reranker score rows keep their original precision. Each input is processed in a single
+step without a persistent KV cache. See [Qwen3 retrieval](QWEN3-RETRIEVAL.md) for serving,
+conversion and validation.
 
 ---
 
