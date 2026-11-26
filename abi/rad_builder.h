@@ -598,6 +598,24 @@ int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi);
 int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);
 
+/* A whole weight read with its rows in another order: declared row i is the container's row
+ * `order[i]` (element `order[i]` of a vector). `order` is a permutation of [0, n), n the declared
+ * dim 0 (a vector's length). The loader copies the rows, so such a weight is never served from the
+ * container in place (the file and mapped tiers). For a one-plane weight of whole-byte elements (a
+ * bf16 router, an f32 per-expert vector) declared RAD_SHARD_NONE. A plugin that relabels its
+ * routed experts (rad_expert_profile) permutes its router so: a GEMM row and a vector element are
+ * computed independently, so the logits come out permuted exactly. Additive export;
+ * RAD_ABI_VERSION does not move. */
+int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int64_t n);
+
+/* The decode-hot expert ranking the engine was given (--expert-profile): layer `layer`'s share of
+ * the selections, per expert in the model's numbering, into share[0, n), zero for an expert the
+ * profile never saw. RAD_OK, or RAD_E_NOTFOUND when there is no profile or it holds nothing for the
+ * layer (share is then all zero). Every rank sees the same profile, so a plugin may derive its
+ * expert-parallel split from it. A builder with no engine behind it (rad-convert, a test) has none.
+ * Additive export; RAD_ABI_VERSION does not move. */
+int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n);
+
 /* This rank keeps no cache for the group. The group is still declared as on every other rank (the
  * scheduler indexes groups by position and one block table serves every rank, so it must exist
  * with the same block size and layers), but no pool is carved for it. For a rank the geometry

@@ -118,9 +118,9 @@ struct ErnieDsa {
         w->q_a_raw = decl_b(b, nm.f("dsa.q_a_raw"), RAD_BF16, { T, kQLora });
         w->c_q.x = decl_b(b, nm.f("dsa.c_q"), RAD_BF16, { T, kQLora });
         RAD_ARCH_TRY(w->c_q.declare_trunk(b, nm, g, "dsa.c_q", kQLora));
-        w->q_b = decl_b(b, nm.f("dsa.q_b"), RAD_BF16, { T, kHeads * kQHead });
-        w->q_nope = decl_b(b, nm.f("dsa.q_nope"), RAD_BF16, { T, kHeads * kNope });
-        w->q_pe = decl_b(b, nm.f("dsa.q_pe"), RAD_BF16, { T, kHeads * kRope });
+        w->q_b = decl_b(b, nm.f("dsa.q_b"), RAD_BF16, { T, kHeads, kQHead });
+        w->q_nope = decl_b(b, nm.f("dsa.q_nope"), RAD_BF16, { T, kHeads, kNope });
+        w->q_pe = decl_b(b, nm.f("dsa.q_pe"), RAD_BF16, { T, kHeads, kRope });
         w->q_abs = decl_b(b, nm.f("dsa.q_abs"), RAD_BF16, { T, kHeads * kLatent });
 
         w->kv_lat_raw = decl_b(b, nm.f("dsa.kv_lat_raw"), RAD_BF16, { T, kLatent });
@@ -528,12 +528,9 @@ struct ErnieDsa {
         q_quant.step(ctx, T);
         q_b.step(ctx, w.c_q, w.q_b, T);
         RAD_ISSUE_N(ctx, op_q_rope, T, brows(w.q_b, T), rope_pos1(batch, T));
-        for (int64_t h = 0; h < kHeads; ++h) {
-            RAD_ISSUE_N(ctx, op_q_nope_slice, T, bcol(w.q_b, h * kQHead, kNope, T),
-                        bcol(w.q_nope, h * kNope, kNope, T));
-            RAD_ISSUE_N(ctx, op_q_pe_slice, T, bcol(w.q_b, h * kQHead + kNope, kRope, T),
-                        bcol(w.q_pe, h * kRope, kRope, T));
-        }
+        /* q_b is [T, heads, 256]: one strided copy per piece covers every head. */
+        RAD_ISSUE_N(ctx, op_q_nope_slice, T, bcol(w.q_b, 0, kNope, T), brows(w.q_nope, T));
+        RAD_ISSUE_N(ctx, op_q_pe_slice, T, bcol(w.q_b, kNope, kRope, T), brows(w.q_pe, T));
 
         /* 2. KV-a split + norm + RoPE + store into latent KV. */
         kv_a_lat.step(ctx, w.in, w.kv_lat_raw, T);

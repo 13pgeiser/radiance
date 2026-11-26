@@ -81,6 +81,9 @@ struct Model {
     ErnieDense::Wire fw{};
     ErnieMoe::Config moe_cfg{};
     ErnieMoe::Wire mw{};
+    /* The hot-first split's router labels (ErnieMoe::Config::order), [layer][label]; empty when
+     * the experts keep their numbering. */
+    std::vector<std::vector<int32_t>> ep_order;
     rad_weight token = 0, head = 0, final_gain = 0, hc_fn = 0, hc_scale = 0, hc_base = 0,
                mm_r = 0, mm_t = 0;
     rad_op embed = 0, embed_ar = 0, attn_ar = 0, zero_y = 0, expand = 0, contract = 0, norm = 0,
@@ -506,6 +509,73 @@ static int drafter(RadBuilder* b, Model& m) {
     return rad_declare_drafter(b, &d);
 }
 
+/* Hot-first expert parallelism (with --expert-profile, under an attention-free rank).
+ *
+ * The attention-free rank (rank 2 at TP3) holds its experts in VRAM, while the attention ranks keep
+ * about half of theirs in the pinned host pool and read every miss across PCIe on the step's
+ * critical path. An index range hands the attention-free rank arbitrary experts. Instead, each
+ * layer's experts are ranked by the profile's share of selections (ties to the lower expert) and
+ * the attention-free ranks take the hottest, as many as their counts; the attention ranks are
+ * dealt the rest in heat order, each next expert to the rank least full for its count, so their
+ * colder sets need fewer host reads and split them evenly. The extra routings on the
+ * attention-free rank read VRAM, and that rank runs no attention.
+ *
+ * Experts are labels: label j of a layer is model expert order[j], and rank r keeps the label
+ * window ep_split gives it. ErnieMoe loads the router rows, bias and scale in label order, so every
+ * label scores exactly as its expert does; the routing differs from the model's numbering only in
+ * an exact tie of two scores, which the selection breaks to the lower label. Each layer with no
+ * profile entries keeps its numbering. Returns with `order` empty when nothing is relabelled. */
+static int ep_split(int rank, int world, const char* spec, int64_t* base, int64_t* count);
+static int ep_order(RadBuilder* b, const Model& m, int world, const char* split_spec,
+                    std::vector<std::vector<int32_t>>* order) {
+    order->clear();
+    const Geom& g = m.g;
+    if (world < 2 || g.attn_world >= world) return RAD_OK;
+    std::vector<int64_t> base((size_t)world), count((size_t)world);
+    for (int r = 0; r < world; ++r)
+        RAD_ARCH_TRY(ep_split(r, world, split_spec, &base[(size_t)r], &count[(size_t)r]));
+    const int n_layer = (int)kLayers + (m.draft ? (int)ErnieDspark::kStages : 0);
+    std::vector<float> share((size_t)kExperts);
+    bool any = false;
+    for (int l = 1; l < n_layer; ++l) {
+        const int st = rad_expert_profile(b, l, share.data(), kExperts);
+        if (st == RAD_E_NOTFOUND) continue;
+        if (st < 0) return st;
+        std::vector<int32_t> hot((size_t)kExperts);
+        for (int32_t e = 0; e < (int32_t)kExperts; ++e) hot[(size_t)e] = e;
+        std::stable_sort(hot.begin(), hot.end(), [&](int32_t a, int32_t c) {
+            return share[(size_t)a] > share[(size_t)c];
+        });
+        std::vector<std::vector<int32_t>> held((size_t)world);
+        size_t next = 0;
+        for (int r = g.attn_world; r < world; ++r)
+            while ((int64_t)held[(size_t)r].size() < count[(size_t)r])
+                held[(size_t)r].push_back(hot[next++]);
+        for (; next < hot.size(); ++next) {
+            int pick = -1;
+            for (int r = 0; r < g.attn_world; ++r) {
+                const int64_t have = (int64_t)held[(size_t)r].size();
+                if (have >= count[(size_t)r]) continue;
+                /* least full for its count: have/count below the pick's, ties to the lower rank */
+                if (pick < 0 || have * count[(size_t)pick] <
+                                    (int64_t)held[(size_t)pick].size() * count[(size_t)r])
+                    pick = r;
+            }
+            if (pick < 0) return RAD_E_INVAL;
+            held[(size_t)pick].push_back(hot[next]);
+        }
+        if (order->empty()) order->assign((size_t)n_layer, {});
+        std::vector<int32_t>& o = (*order)[(size_t)l];
+        o.assign((size_t)kExperts, -1);
+        for (int r = 0; r < world; ++r)
+            for (size_t i = 0; i < held[(size_t)r].size(); ++i)
+                o[(size_t)(base[(size_t)r] + (int64_t)i)] = held[(size_t)r][i];
+        any = true;
+    }
+    if (!any) order->clear();
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ declare */
 static bool world_ok(int world) {
     return world == 1 || world == 2 || world == 3 || world == 4 || world == 8;
@@ -634,6 +704,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int ep_rank = g.rank < g.world ? g.rank : 0;
     RAD_ARCH_TRY(ep_split(ep_rank, world, ctx->expert_split, &m.moe_cfg.expert_base,
                           &m.moe_cfg.n_expert));
+    RAD_ARCH_TRY(ep_order(b, m, world, ctx->expert_split, &m.ep_order));
+    m.moe_cfg.order = m.ep_order.empty() ? nullptr : &m.ep_order;
+    if (!m.ep_order.empty() && ctx->rank == 0 && !ctx->shape_probe)
+        fprintf(stderr, "radiance: ernie55: experts split hot-first by --expert-profile: rank(s) "
+                        "%d..%d hold each layer's hottest, ranks 0..%d share the rest by heat\n",
+                g.attn_world, world - 1, g.attn_world - 1);
     m.moe_cfg.rows = std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;
     /* Probe the trunk's encoding from layer 1's latent-in projection. Block-FP8 and other non-IQ8R

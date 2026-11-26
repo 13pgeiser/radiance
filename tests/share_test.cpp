@@ -349,3 +349,49 @@ TEST(glm_kda_tp4_takes_each_head_shard_from_all_three_convolution_parts) {
 }
 
 RAD_TEST_MAIN()
+
+/* rad_weight_row_order: a whole weight's rows in another order, one rectangle a run of
+ * consecutive rows, laid end to end as declared (a relabelled router and its per-expert vectors). */
+TEST(a_row_order_reads_the_rows_in_that_order) {
+    const RadEncoding e = rad_enc_plain(RAD_BF16);
+    WeightInfo w = decl(e, { 0 }, 6, 8, RAD_SHARD_NONE, 3);
+    w.row_order = { 4, 5, 0, 3, 1, 2 };
+    PlaneShare s[RAD_ENC_MAX_PLANES];
+    REQUIRE_EQ(share(w, 6, 8, 3, 2, s), RAD_OK);
+    REQUIRE_EQ(s[0].rects.size(), (size_t)4);
+    const int64_t r0[4] = { 4, 0, 3, 1 }, n[4] = { 2, 1, 1, 2 };
+    for (int i = 0; i < 4; ++i) {
+        CHECK_EQ(s[0].rects[(size_t)i].row0, r0[i]);
+        CHECK_EQ(s[0].rects[(size_t)i].rows, n[i]);
+        CHECK_EQ(s[0].rects[(size_t)i].bytes, (int64_t)(8 * 2));
+    }
+    CHECK_EQ(s[0].dense_bytes(), (int64_t)(6 * 8 * 2));
+
+    /* A vector: element runs, end to end. */
+    const RadEncoding f = rad_enc_plain(RAD_F32);
+    WeightInfo v;
+    v.enc = f;
+    v.enc_known = true;
+    v.decl.shard = RAD_SHARD_NONE;
+    v.decl.rank = 1;
+    v.decl.shape[0] = 4;
+    v.n_sel = 1;
+    v.sel[0] = 0;
+    v.sel_rows[0] = 1;
+    v.sel_cols[0] = 4;
+    v.row_order = { 3, 0, 1, 2 };
+    const int64_t shape[1] = { 4 };
+    REQUIRE_EQ(weight_share(v, f, 1, shape, 1, 0, s, nullptr), RAD_OK);
+    REQUIRE_EQ(s[0].rects.size(), (size_t)2);
+    CHECK_EQ(s[0].rects[0].byte0, (int64_t)(3 * 4));
+    CHECK_EQ(s[0].rects[0].bytes, (int64_t)4);
+    CHECK_EQ(s[0].rects[1].byte0, (int64_t)0);
+    CHECK_EQ(s[0].rects[1].bytes, (int64_t)(3 * 4));
+    CHECK_EQ(s[0].rows * s[0].cols, (int64_t)4);
+
+    /* An order of another length than the entry's rows is refused. */
+    w.row_order = { 1, 0 };
+    std::string why;
+    CHECK_EQ(share(w, 6, 8, 3, 0, s, &why), RAD_E_SHAPE);
+    CHECK(why.find("row order") != std::string::npos);
+}

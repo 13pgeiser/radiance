@@ -2070,6 +2070,14 @@ std::string Mover::report() const {
                         (unsigned long long)stats_.demotions,
                         (unsigned long long)stats_.prefetched,
                         (double)stats_.h2d_bytes * gib, (double)stats_.d2h_bytes * gib);
+    /* The prefill stager's copies (stage_units), which the h2d total above includes; `staged`
+     * above counts the next-layer prefetch's units. */
+    if (stats_.stage_layers)
+        s += fmt("  prefill stager: %llu layer passes staged, %llu units (%.2f GiB) in %llu copies; "
+                 "%llu units found no room in the ring and were read in place\n",
+                 (unsigned long long)stats_.stage_layers, (unsigned long long)stats_.staged_units,
+                 (double)stats_.staged_bytes * gib, (unsigned long long)stats_.stage_copies,
+                 (unsigned long long)stats_.stage_overflow);
     /* Supply counters: they separate a mover at its budget from one that never got to spend it. */
     s += fmt("  %llu found no free move record, %llu starved of a slab slot, %llu of a pool "
              "slot; %llu slots quarantined\n",

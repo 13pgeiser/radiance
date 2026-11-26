@@ -3640,6 +3640,19 @@ shared all-reduce per layer; rank 2 is attention-zero (no attention weights, zer
 decode/verify rows (`M <= 16`) their own blocks (`69.5` -> `18.9 us` a call at one row,
 bit-identical), and the MXFP4 MoE prefill/small kernels read per-32 activation scales (`ag32`).
 
+**Hot-first expert split:** with `--expert-profile` and an attention-free rank (TP3), `ernie55`
+deals each layer's experts by heat instead of by index (`ep_order`): rank 2 holds the profile's
+hottest (its `expert-split` count), and ranks 0 and 1 are dealt the rest in heat
+order, each next expert to the rank least full for its count. Experts are labels: the router's
+`1024` rows (the same permutation on both split-feature halves), `e_score_correction_bias` and
+`routed_scaling_factor_param` are loaded in label order (`rad_weight_row_order`), so a label scores
+exactly as its expert. Each rank names its window's experts by model id, so `--expert-stats` and
+the planner's profile map back through the container's directory. The engine hands the plugin the
+profile (`rad_expert_profile`) and the split (`rad_expert_split`). `rad_weight_row_order` and
+`rad_expert_profile` are additive exports. The planner also renumbers profile
+entries into each rank's own expert indices now; before, ranks 1 and 2 ranked their warm start by
+other experts' shares.
+
 Traps:
 
 1. **mHC & `hc_head` use `eps` OUTSIDE sqrt:** `1 / (sqrt(mean(x^2)) + 1e-6)`, NOT `rsqrt(mean(x^2) + eps)`.

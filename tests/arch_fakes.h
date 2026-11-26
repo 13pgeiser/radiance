@@ -55,6 +55,8 @@ struct RecWeight {
     int             n_part_spans = 0;
     int64_t         part_lo[RAD_MAX_ROW_PARTS] = {0}, part_hi[RAD_MAX_ROW_PARTS] = {0};
     int64_t         part_total[RAD_MAX_ROW_PARTS] = {0};
+    /* rad_weight_row_order: declared row i is stored row row_order[i]; empty is stored order. */
+    std::vector<int32_t> row_order;
 };
 struct RecBuf    { std::string name; RadBufDecl    d{}; };
 struct RecOp {
@@ -129,6 +131,9 @@ struct RadBuilder {
     rad_buf        drafter_parents = 0;
     /* The routing counts' table (rad_route_table), 0 when the plugin declared none. */
     rad_buf        route_table = 0;
+    /* What rad_expert_profile answers: layer -> each model expert's share; a layer absent is
+     * RAD_E_NOTFOUND. Set by a test before the declare. */
+    std::map<int, std::vector<float>> expert_profile;
 
     /* The buffers named to rad_buf_concurrent: the ones a second lane touches. */
     std::vector<rad_buf> concurrent;
@@ -466,6 +471,27 @@ extern "C" int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const in
         rw.part_total[g] = total[g];
     }
     rw.n_part_spans = n;
+    return RAD_OK;
+}
+extern "C" int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order,
+                                    int64_t n) {
+    if (!b || w == 0 || w > b->weights.size() || !order) return RAD_E_INVAL;
+    RecWeight& rw = b->weights[w - 1];
+    if (rw.d.shard != RAD_SHARD_NONE || rw.d.rank < 1 || n != rw.d.shape[0]) return RAD_E_SHAPE;
+    std::vector<uint8_t> seen((size_t)n, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        if (order[i] < 0 || order[i] >= n || seen[(size_t)order[i]]) return RAD_E_INVAL;
+        seen[(size_t)order[i]] = 1;
+    }
+    rw.row_order.assign(order, order + n);
+    return RAD_OK;
+}
+extern "C" int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
+    if (!b || !share || n < 0) return RAD_E_INVAL;
+    for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;
+    auto it = b->expert_profile.find(layer);
+    if (it == b->expert_profile.end()) return RAD_E_NOTFOUND;
+    for (int64_t e = 0; e < n && e < (int64_t)it->second.size(); ++e) share[e] = it->second[(size_t)e];
     return RAD_OK;
 }
 extern "C" int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {

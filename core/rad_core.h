@@ -182,6 +182,9 @@ struct WeightInfo {
     int            n_part_spans = 0;
     int64_t        part_lo[RAD_MAX_ROW_PARTS] = {0}, part_hi[RAD_MAX_ROW_PARTS] = {0};
     int64_t        part_total[RAD_MAX_ROW_PARTS] = {0};
+    /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
+     * order. */
+    std::vector<int32_t> row_order;
 
     /* The view's source (RadWeightDecl::source and ::planes, spec §4.3). `enc` is the source's
      * encoding as the model holds it, or plain in the declared dtype when nothing is behind the
@@ -252,7 +255,7 @@ inline void weight_planes(const WeightInfo& w, RadTensor* t) {
  * the mapped tier's pointer): only when they are the selected plane unchanged and this rank holds
  * all of it. A relayout is not in the file, and a column shard is not one contiguous range. */
 inline bool weight_file_direct(const WeightInfo& w, int world_size) {
-    return w.identity && !w.widen && !w.narrow &&
+    return w.identity && !w.widen && !w.narrow && w.row_order.empty() &&
            (w.decl.shard == RAD_SHARD_NONE || world_size <= 1);
 }
 

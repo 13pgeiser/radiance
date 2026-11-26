@@ -25,6 +25,14 @@ int64_t to_mib_up(int64_t bytes) { return bytes > 0 ? (bytes + kMiB - 1) / kMiB 
 constexpr int64_t kDriverDrift = 16 * kMiB;
 }  /* namespace */
 
+/* One buffer of the prefill staging ring: a layer's share of the experts left off the card
+ * (`off` of `experts`), the most one step can see, RAD_ALIGN_UNIT-aligned. */
+static int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
+    const double f = (double)off / (double)experts;
+    return ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT *
+           RAD_ALIGN_UNIT;
+}
+
 /* The fraction of the paged (context) part of the ceiling the cache backs. The ceiling also
  * includes fixed recurrent and conv state (gigabytes per card on a hybrid model), which a ratio
  * over the whole ceiling would wrongly count as context. */
@@ -92,6 +100,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     }
     b.lends = true;
     for (const VramFacts& f : per_rank) b.lends = b.lends && f.lends;
+    /* Ranks whose program-derived terms differ: an attention-zero rank, an uneven expert split.
+     * Measured terms (free VRAM, a queue's bytes) are left out, so equal ranks stay equal. */
+    bool uneven = false;
+    for (const VramFacts& f : per_rank) {
+        const VramFacts& g = per_rank[0];
+        uneven = uneven || f.experts != g.experts || f.expert_layer_max != g.expert_layer_max ||
+                 f.expert_floor != g.expert_floor || f.statics != g.statics ||
+                 f.kv_ceiling != g.kv_ceiling || f.arena != g.arena;
+    }
     /* One RAM ledger on a unified-memory device: the pinned host pools come off the same
      * bytes as the device pools. Every rank must agree the device is unified for the
      * charge to apply (the ranks share the host on one node). */
@@ -292,13 +309,19 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * the residency.
      *
      * The share is what the slab alone leaves off, the most a step can see: KV and arena loans only
-     * add residency. A layer larger than its share stages what fits and streams the rest. */
+     * add residency. A layer larger than its share stages what fits and streams the rest.
+     *
+     * An uneven world under expert_tiered sizes it per rank instead (VramBudget::stage_per_rank):
+     * the floor here is the dearest rank's against an even share of a host pool that is then
+     * re-split by overflow, so it would refuse every rank the ring, and a rank whose experts are
+     * all resident would be charged one it never fills. */
     bool stage_from_experts = false;
-    if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
-        cfg.placement != "layer_offload") {
-        const double f = (double)(b.expert_ceiling - b.experts) / (double)b.expert_ceiling;
-        const int64_t one = ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) /
-                            RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+    if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement == "expert_tiered" &&
+        uneven) {
+        b.stage_per_rank = true;
+    } else if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
+               cfg.placement != "layer_offload") {
+        const int64_t one = stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max);
         if (b.lends) {
             /* Expert residency above its host-pool floor pays first, so the cache keeps its
              * configured coverage; otherwise the cache pays. Either way the region is lent to the
@@ -435,6 +458,11 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                   "                                  at the arena's top and lent back to the "
                   "slab while steps are small\n", humanb(b.stage).c_str(),
                   stage_from_experts ? "experts" : "cache").c_str()
+            : b.stage_per_rank
+            ? "    prefill staging    per rank   the ranks differ: each sizes its own ring out of "
+              "its own experts\n"
+              "                                  once its pools are final (the `prefill ring:` "
+              "lines)\n"
             : "",
         humanb(cfg.vram_weights_mib * kMiB).c_str(), "static + experts",
         humanb(cfg.vram_kv_mib * kMiB).c_str(), "the cache's share",
@@ -495,6 +523,27 @@ RankSplit vram_budget_rank_split(int64_t common_weights_mib, int64_t common_kv_m
     s.unusable_mib = saved - (grown - common_weights_mib);
     s.resplit      = true;
     return s;
+}
+
+RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t experts,
+                                 int64_t layer_max, int64_t pool_room_mib) {
+    RankStage st;
+    st.weights_mib = weights_mib;
+    if (experts <= 0 || layer_max <= 0) return st;
+    const int64_t on_card = std::max<int64_t>(weights_mib * kMiB - statics, 0);
+    st.off_card = std::max<int64_t>(experts - on_card, 0);
+    if (st.off_card <= 0) return st;   /* every expert resident: nothing to stage */
+    const int64_t ring = 2 * stage_buffer(st.off_card, experts, layer_max);
+    /* Whole MiB, rounded up, so the weights pool plus the ring stay within the pool it had. */
+    const int64_t cut = (ring + kMiB - 1) / kMiB;
+    if (cut > pool_room_mib || cut * kMiB >= on_card) {
+        st.no_room = true;
+        return st;
+    }
+    st.stage       = ring;
+    st.weights_mib = weights_mib - cut;
+    st.pool_mib    = cut;
+    return st;
 }
 
 /* What a fleet grants against (docs/MULTIMODEL.md §6.3): the same fixed terms resolve() charges,

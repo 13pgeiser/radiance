@@ -561,6 +561,107 @@ TEST(prefill_staging_preserves_cache_coverage_when_experts_can_pay) {
     CHECK_EQ(b.experts + b.kv + b.stage, b.elastic);
 }
 
+/* Equal ranks size one ring for every rank, byte for byte the one-rank split: the per-rank path
+ * is for worlds whose ranks differ. */
+TEST(an_even_worlds_prefill_ring_is_the_common_split) {
+    VramFacts f = big_moe_facts();
+    f.lends = true;
+    f.kv_one = f.kv_ceiling = 64LL << 20;
+    f.expert_floor = 16LL << 30;
+    f.expert_layer_max = 2LL << 30;
+    for (const char* pl : { "auto", "expert_tiered" }) {
+        Config c1 = derive_config(), c2 = derive_config();
+        c1.placement = c2.placement = pl;
+        VramBudget one, two;
+        CHECK_OK(vram_budget_resolve(c1, { f }, &one));
+        CHECK_OK(vram_budget_resolve(c2, { f, f }, &two));
+        CHECK(!two.stage_per_rank);
+        CHECK(two.stage > 0);
+        CHECK_EQ(two.stage, one.stage);
+        CHECK_EQ(two.experts, one.experts);
+        CHECK_EQ(two.kv, one.kv);
+        CHECK_EQ(c2.vram_weights_mib, c1.vram_weights_mib);
+        CHECK_EQ(c2.vram_kv_mib, c1.vram_kv_mib);
+        CHECK(two.report == one.report);
+    }
+}
+
+/* An uneven world under expert_tiered (here an attention-zero rank with fewer experts, all of
+ * them within its reach) leaves the ring to each rank: the common floor is the dearest rank's
+ * against an even host-pool share, which refused every rank the ring. Other placements keep one
+ * split for every card, ring included. */
+TEST(an_uneven_world_leaves_the_prefill_ring_to_each_rank) {
+    VramFacts dear = big_moe_facts();
+    dear.lends = true;
+    dear.kv_one = dear.kv_ceiling = 64LL << 20;
+    dear.expert_floor = 30LL << 30;            /* past what the card can give: no common ring */
+    dear.expert_layer_max = 2LL << 30;
+    VramFacts zero = dear;
+    zero.experts = 20LL << 30;
+    zero.expert_layer_max = 1LL << 30;
+    zero.expert_floor = 2LL << 30;
+    zero.kv_one = zero.kv_ceiling = 8LL << 20;
+    zero.arena = 32LL << 20;
+    Config c = derive_config();
+    c.placement = "expert_tiered";
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { dear, dear, zero }, &b));
+    CHECK(b.stage_per_rank);
+    CHECK_EQ(b.stage, 0ll);
+    CHECK(b.report.find("per rank") != std::string::npos);
+    /* The split itself is the dearest rank's, as without a ring. */
+    Config ce = derive_config();
+    ce.placement = "expert_tiered";
+    VramBudget even;
+    CHECK_OK(vram_budget_resolve(ce, { dear, dear }, &even));
+    CHECK_EQ(b.experts, even.experts);
+    CHECK_EQ(b.kv, even.kv);
+    CHECK_EQ(c.vram_weights_mib, ce.vram_weights_mib);
+    Config ca = derive_config();
+    ca.placement = "auto";
+    VramBudget a;
+    CHECK_OK(vram_budget_resolve(ca, { dear, dear, zero }, &a));
+    CHECK(!a.stage_per_rank);
+}
+
+/* One rank's ring against its own pools: none with every expert resident; with experts off the
+ * card, two buffers of a layer's share of them, paid from its expert residency in whole MiB, and
+ * only while the host pool has room for the experts it displaces. */
+TEST(a_ranks_own_prefill_ring_is_paid_from_its_experts_into_the_host_pool) {
+    constexpr int64_t MiB = 1ll << 20, GiB = 1ll << 30;
+    const int64_t statics = 4 * GiB, experts = 40 * GiB, layer = 2 * GiB;
+    /* Every expert resident: nothing to stage, nothing displaced. */
+    RankStage st = vram_budget_rank_stage((statics + experts) / MiB, statics, experts, layer, 1 << 20);
+    CHECK_EQ(st.stage, 0ll);
+    CHECK(!st.no_room);
+    CHECK_EQ(st.off_card, 0ll);
+    CHECK_EQ(st.weights_mib, (statics + experts) / MiB);
+    /* Half the experts off the card: a buffer is half a layer. */
+    const int64_t w = (statics + experts / 2) / MiB;
+    st = vram_budget_rank_stage(w, statics, experts, layer, 4096);
+    CHECK_EQ(st.off_card, experts / 2);
+    CHECK_EQ(st.stage, 2 * (layer / 2));
+    CHECK_EQ(st.pool_mib, st.stage / MiB);
+    CHECK_EQ(st.weights_mib, w - st.pool_mib);
+    CHECK(st.weights_mib * MiB + st.stage <= w * MiB);
+    /* The host pool cannot take what it displaces: no ring, the pool unchanged. */
+    st = vram_budget_rank_stage(w, statics, experts, layer, 2047);
+    CHECK_EQ(st.stage, 0ll);
+    CHECK(st.no_room);
+    CHECK_EQ(st.weights_mib, w);
+    CHECK_EQ(st.pool_mib, 0ll);
+    /* An odd share rounds each buffer up to the unit and the cut up to the MiB. */
+    st = vram_budget_rank_stage(w, statics, experts, layer + 12345, 4096);
+    CHECK(st.stage > 0);
+    CHECK_EQ(st.stage % (2 * (int64_t)RAD_ALIGN_UNIT), 0ll);
+    CHECK(st.pool_mib * MiB >= st.stage);
+    CHECK(st.weights_mib * MiB + st.stage <= w * MiB);
+    /* No routed layer reported (a deterministic plan): no ring. */
+    st = vram_budget_rank_stage(w, statics, experts, 0, 4096);
+    CHECK_EQ(st.stage, 0ll);
+    CHECK(!st.no_room);
+}
+
 /* A hybrid model's recurrent and conv slots stay allocated with one request active, so the
  * one-sequence floor is the inverse of the live plan, not a separate one-sequence plan: that plan
  * drops the fixed state and falls short of max_ctx. */

@@ -131,6 +131,12 @@ struct MoeQ {
         /* This rank's first expert id in the model's numbering. moe_scatter subtracts it so the
          * offsets, counts and weight table are local. */
         int64_t expert_base  = 0;
+        /* The model's expert behind each of this rank's n_expert, when the router numbers its
+         * experts otherwise than the checkpoint does (a plugin that relabels experts and permutes
+         * its router to match, rad_weight_row_order): local expert e is router label
+         * expert_base + e and checkpoint expert expert_ids[e]. Null: expert_base + e for both. It
+         * names the weights only; the scatter, offsets and counts stay in router labels. */
+        const int32_t* expert_ids = nullptr;
         int64_t top_k        = 0;
         int64_t n_ff_exp     = 0;   /* one expert's intermediate width, per rank */
         /* This rank's slice of each routed expert when the width does not halve into whole fp8
@@ -406,6 +412,11 @@ struct MoeQ {
      * the unmasked select runs when it is null). */
     mutable const int32_t* vl_mask_ = nullptr;
     int    layer = 0;
+
+    /* Local expert e's number in the checkpoint (Config::expert_ids). */
+    long long gid(int64_t e) const {
+        return c.expert_ids ? (long long)c.expert_ids[e] : (long long)(c.expert_base + e);
+    }
 
     rad_weight w_norm = 0, w_router = 0, w_sgate = 0;
     GlmRouter glm_router{};
@@ -863,7 +874,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * own bf16 GEMM pair, so they must be known before the sort is declared. */
     const int64_t ne = c.n_expert;
     for (int64_t e = 0; e < ne; ++e) {
-        const long long ge = (long long)(c.expert_base + e);   /* the checkpoint's numbering */
+        const long long ge = gid(e);   /* the checkpoint's numbering */
         const bool probed = c.probed_layer == l && ge >= (long long)c.probed_expert &&
                             ge < (long long)(c.probed_expert + c.probed_count);
         RAD_ARCH_TRY(moe_map_expert(b, nm, src, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge),
@@ -880,7 +891,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                        : c.expert_g64 ? 5 : c.expert_nl ? 4
                        : c.expert_w4 ? (c.expert_rot ? 2 : 1) : 0;
         auto fmt_of = [&](int64_t e, RadEncoding (&enc)[2], int (&fe)[2], const char* (&nmv)[2]) {
-            const long long ge = (long long)(c.expert_base + e);
+            const long long ge = gid(e);
             nmv[0] = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge);
             nmv[1] = nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge);
             for (int i = 0; i < 2; ++i) {
@@ -1317,14 +1328,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int64_t e = 0; e < ne; ++e) {
             const int64_t parts[2] = { c.n_ff_exp, c.n_ff_exp };   /* gate, up (up alone: one) */
             w_gu[(size_t)e] = decl_w_n(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                                               (long long)(c.expert_base + e)),
+                                               gid(e)),
                                        edt[0], {gu * c.n_ff_exp, g.n_embd}, RAD_ACCESS_CONDITIONAL,
                                        sh_row, grp_expert_slot(l, (int)e, 0), 0, parts, n_parts);
             if (!w_gu[(size_t)e]) return RAD_E_INVAL;
         }
         for (int64_t e = 0; e < ne; ++e) {
             w_dn[(size_t)e] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
-                                             (long long)(c.expert_base + e)),
+                                             gid(e)),
                                      edt[1], {g.n_embd, c.n_ff_exp}, RAD_ACCESS_CONDITIONAL,
                                      sh_col, grp_expert_slot(l, (int)e, 1));
             if (!w_dn[(size_t)e]) return RAD_E_INVAL;
@@ -1365,7 +1376,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t parts[2] = { wq[q], wq[q] };
             rad_weight& h = w_gu[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                                  (long long)(c.expert_base + e)),
+                                  gid(e)),
                           nullptr, ef[0].cplanes, ef[0].cdt, {gu * wq[q], g.n_embd},
                           RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)s, 0),
                           parts, n_parts);
@@ -1378,9 +1389,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t parts[2] = { wq[q] / sdiv, wq[q] / sdiv };
             rad_weight& h = w_gus[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.scale", l,
-                                  (long long)(c.expert_base + e)),
+                                  gid(e)),
                           nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                               (long long)(c.expert_base + e)),
+                               gid(e)),
                           ef[0].splanes, ef[0].sdt,
                           {rowscale ? gu * wq[q] : scale_groups(gu * wq[q]),
                            rowscale ? g.n_embd / ef[0].sgk : scale_groups(g.n_embd)},
@@ -1394,7 +1405,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t e = reg[(size_t)s];
             rad_weight& h = w_dn[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
-                                  (long long)(c.expert_base + e)),
+                                  gid(e)),
                           nullptr, ef[1].cplanes, ef[1].cdt, {g.n_embd, wq[q]},
                           RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
             if (!h) return RAD_E_INVAL;
@@ -1405,9 +1416,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t e = reg[(size_t)s];
             rad_weight& h = w_dns[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.scale", l,
-                                  (long long)(c.expert_base + e)),
+                                  gid(e)),
                           nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
-                               (long long)(c.expert_base + e)),
+                               gid(e)),
                           ef[1].splanes, ef[1].sdt,
                           {rowscale ? g.n_embd : scale_groups(g.n_embd), wq[q] / ef[1].sgk},
                           RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
@@ -1590,7 +1601,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int64_t j = 0; j < np; ++j) {
             const int64_t parts[2] = { wp, wp };
             w_pgu[(size_t)j] = decl_w_n(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                                                (long long)(c.expert_base + prot[(size_t)j])),
+                                                gid(prot[(size_t)j])),
                                         RAD_BF16, {gu * wp, g.n_embd}, RAD_ACCESS_PER_TOKEN,
                                         psh_row, grp_layer(l), 0, parts, pparts);
             if (!w_pgu[(size_t)j]) return RAD_E_INVAL;
@@ -1598,7 +1609,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         for (int64_t j = 0; j < np; ++j) {
             w_pdn[(size_t)j] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
-                                              (long long)(c.expert_base + prot[(size_t)j])),
+                                              gid(prot[(size_t)j])),
                                       RAD_BF16, {g.n_embd, wp}, RAD_ACCESS_PER_TOKEN, psh_col,
                                       grp_layer(l));
             if (!w_pdn[(size_t)j]) return RAD_E_INVAL;
@@ -1949,7 +1960,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
         for (int64_t s = 0; s < n_reg; ++s) {
-            const int64_t e = c.expert_base + reg[(size_t)s];
+            const int64_t e = gid(reg[(size_t)s]);
             if (e < 0 || e >= na) continue;
             xp_parts[(size_t)(e * 4 + 0)] = w_gu[(size_t)s];
             xp_parts[(size_t)(e * 4 + 1)] = w_gus[(size_t)s];
@@ -2020,7 +2031,7 @@ inline int MoeQ::declare_exl3(RadBuilder* b, Names& nm, int l) {
             run.reserve((size_t)ne);
             for (int q = 0; q < 2; ++q)
                 for (int64_t e = q; e < ne; e += 2) {
-                    const long long ge = (long long)(c.expert_base + e);
+                    const long long ge = gid(e);
                     const char* weight = nm.f("blk.%d.%s.%lld.weight", l, stem, ge);
                     const rad_weight h =
                         decl_view(b, codes ? weight : nm.f("blk.%d.%s.%lld.%s", l, stem, ge, role),

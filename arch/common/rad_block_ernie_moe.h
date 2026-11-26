@@ -27,6 +27,12 @@
  * of its experts. With Config::reduce that 2048-wide partial is all-reduced over the world before
  * latent_norm, the layer's only collective.
  *
+ * The window is in router labels. With Config::order a layer's labels are a permutation of the
+ * model's experts: the router's rows, bias and scale are loaded in label order, so a rank's window
+ * of labels may hold any experts (the plugin's hot-first split puts each layer's hottest on the
+ * attention-free rank). The selection breaks exact ties to the lower label, which under a
+ * permutation is not always the lower model expert.
+ *
  * ============================== NAMES ==============================
  *
  *   blk.L.ffn_gate_up / ffn_down                 the dense MLP (layer 0), gate rows first
@@ -43,6 +49,7 @@
 #include "rad_block_moe_q.h"
 
 #include <cstdio>
+#include <vector>
 
 namespace rad {
 namespace arch {
@@ -193,6 +200,14 @@ struct ErnieMoe {
         /* Tokens per routed pass (MoeQ::Config::rows); 0 is the whole step. The expert planes
          * are rows * 10 tall. */
         int64_t rows = 0;
+        /* Relabelled experts, per layer: (*order)[layer][j] is the model's expert behind router
+         * label j, a permutation of the 512. The router's rows (both halves), its correction
+         * bias and its scale are read in that order (rad_weight_row_order), so label j scores
+         * exactly as model expert order[j] does, and this rank's window
+         * [expert_base, expert_base + n_expert) of labels holds the experts named there. That lets
+         * an expert-parallel split give a rank any set of experts, not only an index range.
+         * Null, or an empty row for a layer: labels are the model's numbering. */
+        const std::vector<std::vector<int32_t>>* order = nullptr;
     };
     struct Wire {
         ActQ    in{};          /* [max_tok, 4096]  bf16 + rotated i8 group-256 codes, set by caller */
@@ -297,6 +312,12 @@ struct ErnieMoe {
         }
         const RadWeightGroup grp = grp_layer(l);
         const char* pre = ckpt_moe;
+        const int32_t* ord = nullptr;
+        if (cfg.order && l >= 0 && (size_t)l < cfg.order->size() &&
+            !(*cfg.order)[(size_t)l].empty()) {
+            if ((int64_t)(*cfg.order)[(size_t)l].size() != S::kExperts) return RAD_E_INVAL;
+            ord = (*cfg.order)[(size_t)l].data();
+        }
 
         /* ---- The split-feature router: both [512, 4096] bf16 projections as one [1024, 4096]
          * weight, f32 logits (a sigmoid each, summed, inside the selection), top 10 of
@@ -317,6 +338,17 @@ struct ErnieMoe {
             w_scale = decl_w(b, sn, RAD_F32, { S::kExperts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                              grp);
             if (!w_router || !w_bias || !w_scale) return RAD_E_INVAL;
+            if (ord) {
+                /* Label j is model expert ord[j] in both halves of the split-feature router. */
+                std::vector<int32_t> rows((size_t)(2 * S::kExperts));
+                for (int64_t j = 0; j < S::kExperts; ++j) {
+                    rows[(size_t)j] = ord[j];
+                    rows[(size_t)(S::kExperts + j)] = (int32_t)S::kExperts + ord[j];
+                }
+                RAD_ARCH_TRY(rad_weight_row_order(b, w_router, rows.data(), 2 * S::kExperts));
+                RAD_ARCH_TRY(rad_weight_row_order(b, w_bias, ord, S::kExperts));
+                RAD_ARCH_TRY(rad_weight_row_order(b, w_scale, ord, S::kExperts));
+            }
             op_router = rw(b, RAD_OP(b, "gemm_nt_f32",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                 RAD_INT("N", 2 * S::kExperts),
@@ -365,14 +397,15 @@ struct ErnieMoe {
         mc.allow_mxfp4 = 1;
         mc.no_reduce = cfg.reduce ? 0 : 1;
         mc.rows = pass_rows(g, cfg);
-        mc.probed_expert = cfg.expert_base;
+        mc.expert_ids = ord ? ord + cfg.expert_base : nullptr;
+        mc.probed_expert = ord ? ord[cfg.expert_base] : cfg.expert_base;
         RAD_ARCH_TRY(MoeQ::probe(b, nm, l, ms, &mc));
         /* The release's experts are MXFP4. A builder with no model behind it (the probe reads no
          * encoding) declares them so; any other stored format is refused by name. */
         {
             RadEncoding e{};
             const char* pn = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                                  (long long)cfg.expert_base);
+                                  (long long)mc.probed_expert);
             const bool known = weight_enc(b, pn, &e);
             if (known && !linear_is_mxfp4(e)) {
                 char en[256];

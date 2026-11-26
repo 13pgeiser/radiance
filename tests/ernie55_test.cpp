@@ -433,6 +433,112 @@ TEST(ernie55_expert_split_splits_tp3_and_rejects_invalid_lists) {
     }
 }
 
+/* With --expert-profile at TP3 (rank 2 attention-free), each layer's hottest experts go to rank 2
+ * and ranks 0 and 1 share the rest by heat: the router rows, bias and scale are read in label
+ * order, each rank names the experts its label window holds, and a layer the profile does not
+ * cover keeps the index split. */
+TEST(ernie55_tp3_hot_first_split_relabels_router_and_expert_names_from_the_profile) {
+    MetaKV mk = ernie55_meta();
+    const int kUncovered = 5;
+    /* A share a layer: a fixed scramble of the ids, so heat order is not index order. */
+    auto share_of = [](int l, int e) { return (float)(((e * 167 + l * 31) % 512) + 1) / 512.0f; };
+    std::map<int, std::vector<float>> prof;
+    for (int l = 1; l < 43; ++l) {
+        if (l == kUncovered) continue;
+        std::vector<float> v(512);
+        for (int e = 0; e < 512; ++e) v[(size_t)e] = share_of(l, e);
+        prof[l] = v;
+    }
+    const int64_t base[3] = { 0, 204, 408 }, cnt[3] = { 204, 204, 104 };
+    std::map<int, std::vector<int32_t>> router0;      /* rank 0's router row order a layer */
+    std::map<int, std::set<int>> seen;                 /* the experts named a layer, every rank */
+    double heat[3] = {};
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        ernie55_encs(b);
+        b.expert_profile = prof;
+        RadBuildCtx ctx = ernie55_ctx(rank, 3);
+        ctx.expert_split = "204,204,104";
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const RecOp* moe = find_op(b, "moe_scatter");
+        REQUIRE(moe);
+        CHECK_EQ(pint(moe, "expert_base"), base[rank]);
+        CHECK_EQ(pint(moe, "n_expert"), cnt[rank]);
+        std::map<int, std::vector<int32_t>> router, bias, scale;
+        std::map<int, std::vector<int>> names;         /* layer -> [local expert] model expert */
+        for (const RecWeight& w : b.weights) {
+            int l = -1;
+            long long e = -1;
+            char tail[64] = {};
+            if (std::sscanf(w.name.c_str(), "blk.%d.ffn_gate_up_exps.%lld.%63s", &l, &e, tail) == 3) {
+                if (!std::strcmp(tail, "weight")) {
+                    /* Declared class by class (parity), so placed by the unit's group expert. */
+                    std::vector<int>& v = names[l];
+                    const int local = w.d.group.expert;
+                    if ((int)v.size() <= local) v.resize((size_t)local + 1, -1);
+                    v[(size_t)local] = (int)e;
+                }
+                continue;
+            }
+            if (std::sscanf(w.name.c_str(), "blk.%d.ernie_router.%63s", &l, tail) == 2) {
+                if (!std::strcmp(tail, "weight")) router[l] = w.row_order;
+                else if (!std::strcmp(tail, "correction")) bias[l] = w.row_order;
+                else if (!std::strcmp(tail, "scale")) scale[l] = w.row_order;
+            }
+        }
+        for (int l = 1; l < 43; ++l) {
+            const std::vector<int>& n = names[l];
+            REQUIRE_EQ((int64_t)n.size(), cnt[rank]);
+            if (l == kUncovered) {
+                CHECK(router[l].empty() && bias[l].empty() && scale[l].empty());
+                for (size_t i = 0; i < n.size(); ++i) CHECK_EQ(n[i], (int)(base[rank] + (int64_t)i));
+                continue;
+            }
+            const std::vector<int32_t>& ro = router[l];
+            REQUIRE_EQ(ro.size(), (size_t)1024);
+            for (int j = 0; j < 512; ++j) CHECK_EQ(ro[(size_t)(512 + j)], 512 + ro[(size_t)j]);
+            CHECK(bias[l] == std::vector<int32_t>(ro.begin(), ro.begin() + 512));
+            CHECK(scale[l] == bias[l]);
+            /* Local expert i is label base + i, which is model expert order[base + i]. */
+            for (size_t i = 0; i < n.size(); ++i) CHECK_EQ(n[i], ro[(size_t)(base[rank] + (int64_t)i)]);
+            if (rank == 0) router0[l] = ro;
+            else           CHECK(router0[l] == ro);
+            for (int e : n) {
+                CHECK(seen[l].insert(e).second);
+                heat[rank] += share_of(l, e);
+            }
+            if (rank == 2) {
+                /* The 104 hottest. */
+                float coldest_held = 2.0f, hottest_left = 0.0f;
+                std::set<int> mine(n.begin(), n.end());
+                for (int e = 0; e < 512; ++e) {
+                    if (mine.count(e)) coldest_held = std::min(coldest_held, share_of(l, e));
+                    else               hottest_left = std::max(hottest_left, share_of(l, e));
+                }
+                CHECK(coldest_held > hottest_left);
+            }
+        }
+        auto dec = kit(b, { 1 }, {});
+        auto ctxs = run_passes(b, ernie55::step, { dec.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+    }
+    for (int l = 1; l < 43; ++l)
+        if (l != kUncovered) CHECK_EQ(seen[l].size(), (size_t)512);
+    /* Ranks 0 and 1 split what rank 2 leaves within a layer's coldest expert or so. */
+    CHECK(std::fabs(heat[0] - heat[1]) < 0.05 * heat[0]);
+    CHECK(heat[2] > heat[0]);
+
+    /* No attention-free rank (TP2), or no profile: experts keep their numbering. */
+    for (int world : { 2, 3 }) {
+        RadBuilder b;
+        ernie55_encs(b);
+        if (world == 2) b.expert_profile = prof;
+        RadBuildCtx ctx = ernie55_ctx(1, world);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        for (const RecWeight& w : b.weights) CHECK(w.row_order.empty());
+    }
+}
+
 TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
     /* TP3 is always an attention world of 2: rank 2 is attention-zero. */
     MetaKV mk = ernie55_meta();

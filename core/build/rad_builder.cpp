@@ -962,6 +962,53 @@ int Builder::weight_shard_span_parts(rad_weight h, const int64_t* lo, const int6
     return RAD_OK;
 }
 
+/* See rad_weight_row_order. The loader (format/share.cpp) holds the order to the entry's rows. */
+int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
+    if (finished_) { err(RAD_E_STATE, "weight_row_order after declare finished"); return RAD_E_STATE; }
+    if (h == 0 || h >= prog_.weights.size() || !order) return RAD_E_INVAL;
+    WeightInfo& w = prog_.weights[h];
+    const RadWeightDecl& d = w.decl;
+    if (d.shard != RAD_SHARD_NONE || d.n_row_parts > 1 || d.source || d.planes) {
+        err(RAD_E_INVAL, "weight '%s': a row order is for a whole weight of its own name "
+                         "(RAD_SHARD_NONE, no stacked parts, no view)", w.name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (d.rank < 1 || n != d.shape[0] || rad_dtype_bits(d.dtype) < 8) {
+        err(RAD_E_SHAPE, "weight '%s': a row order of %lld rows over a declared dim 0 of %lld (%s); "
+                         "it names every row once, of whole-byte elements", w.name.c_str(),
+            (long long)n, d.rank >= 1 ? (long long)d.shape[0] : 0LL, rad_dtype_name(d.dtype));
+        return RAD_E_SHAPE;
+    }
+    std::vector<uint8_t> seen((size_t)n, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        if (order[i] < 0 || order[i] >= n || seen[(size_t)order[i]]) {
+            err(RAD_E_INVAL, "weight '%s': the row order is not a permutation of [0, %lld) "
+                             "(row %lld names %d)", w.name.c_str(), (long long)n, (long long)i,
+                (int)order[i]);
+            return RAD_E_INVAL;
+        }
+        seen[(size_t)order[i]] = 1;
+    }
+    bool ident = true;
+    for (int64_t i = 0; ident && i < n; ++i) ident = order[i] == i;
+    if (ident) w.row_order.clear();
+    else       w.row_order.assign(order, order + n);
+    return RAD_OK;
+}
+
+int Builder::expert_profile(int layer, float* share, int64_t n) const {
+    if (!share || n < 0) return RAD_E_INVAL;
+    for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;
+    bool any = false;
+    for (int64_t i = 0; i < n_profile_; ++i) {
+        const RadFileProfile& p = profile_[i];
+        if (p.layer != layer || p.expert < 0 || p.expert >= n) continue;
+        share[p.expert] = p.share;
+        any = true;
+    }
+    return any ? RAD_OK : RAD_E_NOTFOUND;
+}
+
 int Builder::kv_group_zero(rad_kvgroup h) {
     if (finished_) { err(RAD_E_STATE, "kv_group_zero after declare finished"); return RAD_E_STATE; }
     if (h == 0 || h >= prog_.kv_groups.size()) return RAD_E_INVAL;
@@ -2854,6 +2901,16 @@ int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, 
                                 const int64_t* total, int n) {
     if (!b) return RAD_E_INVAL;
     return B(b)->weight_shard_span_parts(w, lo, hi, total, n);
+}
+
+int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int64_t n) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->weight_row_order(w, order, n);
+}
+
+int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->expert_profile(layer, share, n);
 }
 
 int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
