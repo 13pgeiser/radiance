@@ -19896,7 +19896,7 @@ static void mhc_check(const Plugin& pl, const char* name, int64_t rows, int64_t 
                         (float)((int)(st_mix32((uint32_t)(r * nc + c + i * 271)) % 2001) - 1000) /
                         1000;
                     if ((is_pre || is_head) && i == 1) v *= 0.01f;
-                    if (clipped || is_situ) v *= 40;
+                    if (clipped) v *= 40;
                     if (routed) v = i == 1 ? (float)(c % 5 - 2) * 0.125f : r == 0 ? 0 : v * 5;
                     if (pooled) {
                         if (hc == 1)

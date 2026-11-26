@@ -73,7 +73,7 @@ int         avx_par_force(int threads);
     X(hc_read)              X(hc_write)             X(hc_project)           X(mtp_enter)          \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
-    X(situ_mul)             X(multimax)             X(router_ernie_topk)                          \
+    X(multimax)             X(router_ernie_topk)                                                  \
     X(vha_postmix)          X(hca_compress)         X(hca_attn)                                   \
     X(dsa_index_store)      X(dsa_token_score)      X(dsa_token_select)     X(mla_attn_sparse)    \
     X(swiglu_clamped)       X(ssd_update)                                                         \

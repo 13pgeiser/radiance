@@ -3,7 +3,6 @@
  * arithmetic order wherever a result is compared exactly (ids, slots, the routing pick).
  *
  *   mhc_head          the learned contraction of the hc residual streams
- *   situ_mul          the SiTU-gated product over a fused gate_up
  *   multimax          the piecewise polynomial logit activation
  *   router_ernie_topk dual-sigmoid split-feature routing with per-expert scales
  *   vha_postmix       the low-rank value-head mix I + bf16(V U^T)
@@ -168,36 +167,6 @@ AVX_KERNEL(mhc_head) {
         for (int64_t i = 0; i < n; ++i) xo[i] = 0.0f;
         for (int64_t j = 0; j < hc; ++j) vaxpy(xo, p[j], hv + j * n, n);
         for (int64_t i = 0; i < n; ++i) stt(&x, rowoff(&x, r, n) + i * laststride(&x), xo[i]);
-    }
-    return RAD_OK;
-}
-
-/* ------------------------------------------------------------------ situ_mul */
-AVX_KERNEL(situ_mul) {
-    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
-    const auto &gu = a->t[0], &y = a->t[1];
-    const int64_t n = p_int(a, "n", 0);
-    const float beta = p_f32(a, "beta", 4.0f);
-    const float lin_beta = p_f32(a, "linear_beta", 25.0f);
-    if (n < 1 || !std::isfinite(beta) || beta <= 0.0f || !std::isfinite(lin_beta) ||
-        lin_beta <= 0.0f || gu.rank != 2 || y.rank != 2 || !gu.data || !y.data ||
-        y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n || y.shape[1] != n)
-        return RAD_E_SHAPE;
-    AVX_PARALLEL_FOR_IF(y.shape[0] * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < y.shape[0]; ++r) {
-        float* buf = scratch_f32((size_t)(2 * n));
-        float* out = scratch_f32_b((size_t)n);
-        row_to_f32_strided(gu.dtype, byte_at(gu.data, gu.dtype, rowoff(&gu, r, 2 * n)),
-                           laststride(&gu), buf, 2 * n);
-        for (int64_t i = 0; i < n; ++i) {
-            const float g = buf[i], u = buf[n + i];
-            const float sg = beta * sc_tanh(g / beta) * sigm(g);
-            const float lu = lin_beta * sc_tanh(u / lin_beta);
-            out[i] = sg * lu;
-        }
-        if (dense_row(&y)) row_from_f32(y.dtype, out, (void*)byte_at(y.data, y.dtype, rowoff(&y, r, n)), n);
-        else
-            for (int64_t i = 0; i < n; ++i) stt(&y, rowoff(&y, r, n) + i * laststride(&y), out[i]);
     }
     return RAD_OK;
 }

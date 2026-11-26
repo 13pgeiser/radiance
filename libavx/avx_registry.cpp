@@ -277,8 +277,6 @@ static const RadParamSpec pPoolRows[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_
 static const RadParamSpec pPointFourier[]  = { P_INT("M"), P_INT("n"), P_INT("freqs"), P_INTO("pi"),
                                           P_STR("dtype") };
 static const RadOperandSpec oGateUp[] = { OPD("gate_up"), OUT("y") };
-static const RadParamSpec pSituMul[]   = { P_INT("M"), P_INT("n"),
-    P_F64O("beta"), P_F64O("linear_beta"), P_STR("dtype") };
 static const RadOperandSpec oMultimax[] = { OPD("x"), WGT("r"), WGT("t"), OUT("y") };
 static const RadOperandSpec oUnary[]  = { OPD("x"), OUT("y") };
 /* The audio (USM conformer) tower's operators, as in libref. */
@@ -1427,8 +1425,6 @@ static const RadOpSchema kSchemas[] = {
   "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half." },
 { "silu_mul", ARR(pMnD), ARR(oGateUp),
   "silu-gated product over a fused [M, 2n] gate_up: y = silu(gate) * up." },
-{ "situ_mul", ARR(pSituMul), ARR(oGateUp),
-  "SiTU-gated product over a fused [M, 2n] gate_up: beta*tanh(g/beta)*sigmoid(g) * linear_beta*tanh(u/linear_beta)." },
 { "gelu_mul", ARR(pMnD), ARR(oGateUp),
   "gelu_mul over a fused [M, 2n] gate_up: y = gelu_tanh(gate) * up, gate the FIRST half, the tanh "
   "form (libref's act_gelu_tanh, std::tanh) rather than the exact-erf gelu." },
@@ -2341,8 +2337,6 @@ SIMPLE("avx_swiglu_clamped", "swiglu_clamped", "elem", "asymmetrically clipped S
        L(swiglu_clamped)),
 SIMPLE("avx_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,
        L(silu_mul)),
-SIMPLE("avx_situ_mul", "situ_mul", "elem", "SiTU-gated product over a fused gate_up", DT_FLOAT,
-       L(situ_mul)),
 SIMPLE("avx_gelu_mul", "gelu_mul", "elem", "gelu_tanh-gated product over a fused gate_up", DT_FLOAT,
        L(gelu_mul)),
 SIMPLE("avx_multimax", "multimax", "elem", "ERNIE-5.5 piecewise polynomial logit activation",

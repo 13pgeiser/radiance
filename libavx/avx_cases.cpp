@@ -171,8 +171,6 @@ std::vector<Case> build_cases() {
                          HF("eps", 1e-5), HF("hc_eps", 1e-6), HI("eps_outside", 1), HS("dtype", dt) });
         add("mhc_head", { HI("M", 3), HI("n", 129), HI("hc", 4), HF("eps", 1e-6), HF("hc_eps", 1e-6),
                           HI("eps_outside", 1), HS("dtype", dt) });
-        add("situ_mul", { HI("M", 6), HI("n", 259), HF("beta", 4.0), HF("linear_beta", 25.0),
-                          HS("dtype", dt) });
         add("multimax", { HI("M", 4), HI("n", 259), HS("dtype", dt) });
         add("router_ernie_topk", { HI("M", 5), HI("n_expert", 64), HI("top_k", 10), HI("norm", 1),
                                    HS("dtype", dt) });

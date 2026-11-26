@@ -222,7 +222,7 @@ at once. Run it before adding a kernel plugin; the loader names only the first c
 | `silu_mul` | `M`(range) `n` `dtype` | `gate_up` → `y` (splits `[M,2n]` into gate·up) |
 | `situ_mul` | `M`(range) `n` `dtype` `gate_cap`:f64/opt `up_cap`:f64/opt | `gate_up` → `y` (splits `[M,2n]` into SiTU(gate, up): `capped(gate)·sigmoid(gate)·capped(up)`, a cap of 0 none) |
 | `swiglu_clamped` | `M`(range) `n` `limit`:f64 `dtype` | `gate_up` → `y` |
-| `situ_mul` | `M`(range) `n` `beta`:f64/opt `linear_beta`:f64/opt `dtype` | `gate_up` → `y` |
+| `situ_mul` | `M`(range) `n` `dtype` `gate_cap`:f64/opt `up_cap`:f64/opt | `gate_up` → `y` |
 | `swiglu_step` | `M`(range) `n` `limit`:f64 `dtype` | `gate_up` → `y` |
 | `mul_weight` | `M`(range) `n` `dtype` `scalar`/opt | `x`, `w`w → `y` (w one element or one row) |
 | `act_mul` | `M`(range) `n` `act` `dtype` | `a`, `b` → `y` (act(a)·b, two operands) |
@@ -286,9 +286,10 @@ host deployment runs the chain.
 `gelu_pytorch_tanh`, while the unary `gelu` is the exact erf form. Both split the fused `gate_up`
 with the gate in the first half.
 
-`situ_mul` is `silu_mul` with ERNIE-5.5's SiTU gate: `y = (beta * tanh(g / beta) * sigmoid(g)) *
-(linear_beta * tanh(u / linear_beta))` for `gate_up = [g | u]` (gate first), in f32, rounded once.
-`beta` defaults to 4 and `linear_beta` to 25.
+`situ_mul` is `silu_mul` with the SiTU gate: `y = gcap * tanh(g / gcap) * sigmoid(g) * ucap *
+tanh(u / ucap)` for `gate_up = [g | u]` (gate first, sigmoid on the raw gate), in f32, rounded
+once. `gate_cap` and `up_cap` default to 0 (no softcap on that side); ERNIE-5.5 uses
+`gate_cap=4`, `up_cap=25`.
 
 `swiglu_clamped` splits `[M, 2n]` as gate then up, as `silu_mul` does, and computes
 `silu(min(gate, limit)) * clamp(up, -limit, limit)` in f32, rounded once to `y`'s dtype. `limit`
