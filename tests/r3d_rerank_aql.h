@@ -350,6 +350,7 @@ TEST(r3d_rerank_full_vocab_aql) {
         for (int candidate = 0; candidate < 8; ++candidate) ids.data<int32_t>()[row * 12 + candidate] = choices[(row + candidate) % 8];
     }
     for (auto* buffer : {&activations, &ids, &scores}) buffer->push(queue.stream);
+    REQUIRE_EQ(rad_stream_sync(queue.stream), RAD_OK);
     RadTensor device[]{activations.device, matrix(weights.device(), r3d_head::dtype, vocabulary, 2560), ids.device, ids.device, scores.device};
     RadArgs args{}; args.t = device; args.n_t = 5; args.p = params.data(); args.n_p = int(params.size()); args.world_size = 1;
     params[4] = RAD_INT("vocab_off", 124160);
