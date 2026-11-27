@@ -49,6 +49,11 @@ For the tested two-card configuration, set `tp: 2` and `tp-wire: exact` in the m
 expose both peer-accessible cards to the server, and leave the other settings above unchanged.
 `tp-wire` selects communication, independently of the arithmetic policy below.
 
+For single-card MTP3, keep `tp: 1` and set `num-speculative-tokens: 3`. No
+experimental environment variables are required. For the 32K sweep below we used
+`host-pool-mib: 20480`, `max-model-len: 33792`, `max-num-batched-tokens: 512`,
+and `no-prefix-cache: true`. The QSA radix settings below are optional for speed.
+
 ## Fast paths
 
 Most kernel variants that give bit-identical output to the reference kernels are on by default;
@@ -77,7 +82,7 @@ existing selector. Page IDs, tie order and counts are unchanged in both precisio
 
 ## Decode throughput by actual input length (2026-11-27)
 
-This sweep tests PR head `d114958` (runtime code `bd2ef7e`), with both opt-in QSA
+This sweep tests runtime code `b6ac15e`, with both opt-in QSA
 radix switches enabled and no development-branch MTP operator switches. TP1 used one
 48 GiB W7900D; TP2 used that card and a PCIe peer. Both used the same model, default
 tolerance arithmetic, i8 KV, one sequence, a 33,792-token limit, 512-token prefill
@@ -86,15 +91,15 @@ context limit is not the input length: the rows below use actual server token co
 
 Server decode throughput (tokens/s):
 
-| Actual input tokens | TP1 MTP0 | TP1 MTP3 | TP2 MTP0 | TP2 MTP3 | TP2 MTP3 accepted/proposed |
-|---:|---:|:---:|---:|---:|---:|
-| 55 | 40.20 | N/A | 61.57 | 31.18 | 164/279 |
-| 71 | 39.12 | N/A | 61.38 | 38.98 | 184/222 |
-| 1024 | 39.07 | N/A | 58.78 | 40.56 | 184/213 |
-| 2016 | 38.28 | N/A | 56.20 | 40.67 | 185/210 |
-| 2064 | 38.22 | N/A | 56.03 | 41.82 | 188/204 |
-| 8192 | 36.58 | N/A | 56.38 | 32.62 | 167/264 |
-| 32768 | 35.69 | N/A | 54.87 | 40.03 | 186/213 |
+| Actual input tokens | TP1 MTP0 | TP1 MTP3 | TP2 MTP0 | TP2 MTP3 | TP1 MTP3 accepted/proposed | TP2 MTP3 accepted/proposed |
+|---:|---:|---:|---:|---:|---:|---:|
+| 55 | 40.21 | 21.57 | 61.53 | 31.13 | 161/282 | 164/279 |
+| 71 | 39.14 | 27.56 | 61.30 | 38.94 | 183/219 | 184/222 |
+| 1024 | 39.06 | 28.21 | 58.76 | 40.50 | 188/210 | 184/213 |
+| 2016 | 38.30 | 27.99 | 56.22 | 40.62 | 185/210 | 185/210 |
+| 2064 | 38.17 | 29.23 | 56.05 | 41.77 | 189/201 | 188/204 |
+| 8192 | 36.53 | 21.84 | 56.37 | 32.58 | 165/270 | 167/264 |
+| 32768 | 35.65 | 20.52 | 54.89 | 40.00 | 162/282 | 186/213 |
 
 TP2 MTP0 had the highest decode throughput on all seven prompts. The
 [CSV](RDNA3_QWEN38_FLASH_CONTEXT.csv) includes both decode samples, prefill
@@ -110,10 +115,13 @@ matched, but default tolerance arithmetic did not give identical text across TP1
 TP2 on six of the seven MTP0 prompts. Cross-topology rates compare equal input and
 output lengths, not necessarily identical output text.
 
-TP1 MTP3 is unavailable in this configuration: the model failed graph declaration
-before accepting requests. The loaded libraries lacked the reported W4NL `moe_gemm_q`
-and `gemm_nt_q_gated` forms at N=1280 and `logit_rerank` for the full 248320-token
-vocabulary at M=4. N/A means no serving measurement, not zero throughput.
+TP1 MTP3 rescores the eight draft candidates against the full 248320-row output
+head at offset zero. TP2 retains its two 124160-row shards. The single-card draft
+layer also uses the full N=1280 routed W4NL gate/up and shared gated IQR projection.
+With both QSA switches unset, a separate TP1 MTP3 smoke completed five requests,
+including a 128-token decode with 77 of 150 proposed tokens accepted.
+TP1 MTP3 was slower than TP1 MTP0 on all seven prompts in this sweep; support for
+speculative decoding does not make it the recommended single-card throughput setting.
 
 ## Historical TP1 measurements (original PR, not the current defaults)
 
@@ -160,6 +168,6 @@ faster than MTP3 with radix enabled. This small comparison is not a general MTP 
 
 ## Limits
 
-- Default serving was checked on TP1 and TP2 without speculative decoding. The TP2 MTP3
-  measurements cover only the listed single-sequence workloads; they do not qualify
-  TP1 MTP3, larger batches, or other gfx1100 cards.
+- Serving measurements cover the listed single-sequence TP1 and TP2 workloads at MTP0
+  and MTP3 on W7900D. They do not qualify larger batches, untested context lengths,
+  or other gfx1100 cards.
