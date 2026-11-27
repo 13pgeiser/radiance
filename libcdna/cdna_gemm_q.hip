@@ -1314,6 +1314,84 @@ gemm_fp8a8_mfma_kernel(const uint8_t* __restrict__ A, const float* __restrict__ 
     }
 }
 
+/* ===================================================================== 5. mxfp4a8 (a DFlash drafter's linears)
+ *
+ * quant_act_fp8's E4M3 activation with an f32 scale per (row, 128 of K) against OCP-MXFP4: e2m1
+ * codes (two a byte, the first in the low nibble) with an E8M0 exponent per (row, 32 of K). Both
+ * decode exactly to f16; each 32-K group is two 16x16x16 f16 MFMAs folded in f32 at its scales. */
+__device__ __forceinline__ v4half unpack_e2m1x4_f16(uint32_t raw16)
+{
+    /* e2m1 -> f16 bits: 0, .5, 1, 1.5, 2, 3, 4, 6, then the negatives */
+    const uint16_t lut[8] = { 0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600 };
+    v4half r;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t c = (raw16 >> (4 * i)) & 15u;
+        const uint16_t h = (uint16_t)(lut[c & 7u] | ((c & 8u) << 12));
+        r[i] = __builtin_bit_cast(_Float16, h);
+    }
+    return r;
+}
+__device__ __forceinline__ float e8m0_f32(uint8_t e)
+{
+    if (e == 0) return __uint_as_float(0x00400000u);
+    if (e == 255) return __int_as_float(0x7fc00000);
+    return __uint_as_float((uint32_t)e << 23);
+}
+
+__global__ void __launch_bounds__(kBlock)
+gemm_mxfp4a8_mfma_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
+                         const uint8_t* __restrict__ B, const uint8_t* __restrict__ Bs,
+                         uint16_t* __restrict__ Y, int M, int N, int K,
+                         long long lda, long long ldas, long long ldb, long long ldbs, long long ldy)
+{
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int wid  = (int)threadIdx.x / kWave;
+    const int r    = lane & 15;
+    const int g    = lane >> 4;
+    const int m0  = (int)blockIdx.y * 16;
+    const int n0  = (int)blockIdx.x * 64 + wid * 16;
+    const int m_a = m0 + r;
+    const int n_b = n0 + r;
+
+    v4float acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int ng = K / 32;
+    for (int grp = 0; grp < ng; ++grp) {
+        v4float g_acc = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            const int k = grp * 32 + ks + 4 * g;
+            v4half a_frag = {(_Float16)0, (_Float16)0, (_Float16)0, (_Float16)0};
+            if (m_a < M) {
+                uint32_t raw = 0;
+                __builtin_memcpy(&raw, A + (long long)m_a * lda + k, 4);
+                a_frag = unpack_e4m3x4_f16(raw);
+            }
+            v4half b_frag = {(_Float16)0, (_Float16)0, (_Float16)0, (_Float16)0};
+            if (n_b < N) {
+                uint16_t raw = 0;
+                __builtin_memcpy(&raw, B + (long long)n_b * ldb + (k >> 1), 2);
+                b_frag = unpack_e2m1x4_f16(raw);
+            }
+            g_acc = mfma_f16(a_frag, b_frag, g_acc);
+        }
+        const float b_sc = (n_b < N) ? e8m0_f32(Bs[(long long)n_b * ldbs + grp]) : 0.0f;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int m_out = m0 + 4 * g + e;
+            const float a_sc = (m_out < M) ? Ascale[(long long)m_out * ldas + (grp >> 2)] : 0.0f;
+            acc[e] = acc[e] + g_acc[e] * (a_sc * b_sc);
+        }
+    }
+    if (n_b < N) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int m_out = m0 + 4 * g + e;
+            if (m_out < M) Y[(long long)m_out * ldy + n_b] = f32_to_bf16(acc[e]);
+        }
+    }
+}
+
 /* ---- helper to parse bscale (either plain tensor or joined rad.planes scale+zero/scale.1) --- */
 int parse_bscale(const RadTensor* bscale, long long N, long long K, long long group,
                  bool expect_zero, WScaleZero* out)
@@ -1800,4 +1878,57 @@ extern "C" int cdna_relayout_gemm_nt_q_w4(const RadParam* p, int n_p, int operan
     (void)p; (void)n_p;
     if (operand != Q_BSCALE) return CDNA_NO(RAD_E_UNSUPPORTED);
     return rad_planes_relayout(enc, sel, planes, n_planes, dst, dst_bytes);
+}
+
+/* ---- mxfp4a8 ---- */
+extern "C" int cdna_layout_gemm_nt_q_mxfp4(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const RadTensor* planes, int n, RadLayout* out)
+{
+    (void)p; (void)n_p; (void)planes; (void)out;
+    if (!enc || !sel || n != 1) return RAD_E_UNSUPPORTED;
+    if (!rad_enc_is(enc, "affine") || enc->transform[0]) return RAD_E_DTYPE;
+    if (sel[0] < 0 || sel[0] >= enc->n_planes) return RAD_E_INVAL;
+    const RadEncPlane& ep = enc->plane[sel[0]];
+    if (operand == Q_B) {
+        if (std::strcmp(ep.role, "codes") || ep.dtype != RAD_FP4E2M1 || ep.block[0] != 1 || ep.block[1] != 1)
+            return RAD_E_DTYPE;
+        return RAD_E_UNSUPPORTED;
+    }
+    if (operand == Q_BSCALE || operand == Q_BREF) {
+        if (std::strcmp(ep.role, "scale") || ep.dtype != RAD_E8M0 || ep.block[0] != 1 || ep.block[1] != 32)
+            return RAD_E_DTYPE;
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_E_UNSUPPORTED;
+}
+
+extern "C" int cdna_rad_gemm_nt_q_mxfp4a8(const RadArgs* a, RadStream stream)
+{
+    GemmOps g{};
+    if (a->n_t < 5) return CDNA_NO(RAD_E_INVAL);
+    g.a = cdna_opt(a, Q_A); g.ascale = cdna_opt(a, Q_ASCALE); g.b = cdna_opt(a, Q_B);
+    g.bscale = cdna_opt(a, Q_BSCALE); g.y = cdna_opt(a, Q_Y);
+    if (!g.a || !g.b || !g.bscale || !g.y) return CDNA_NO(RAD_E_INVAL);
+    g.N = cdna_geti_or(a, "N", 0); g.K = cdna_geti_or(a, "K", 0); g.group = cdna_geti_or(a, "group", 32);
+    if (g.N <= 0 || g.K <= 0) return CDNA_NO(RAD_E_SHAPE);
+    g.lda = cdna_rows_pitch(g.a, g.K, &g.M);
+    { long long my = 0; g.ldc = cdna_rows_pitch(g.y, g.N, &my);
+      if (g.lda < 0 || g.ldc < 0) return CDNA_NO(RAD_E_STRIDE);
+      if (g.M <= 0 || my < g.M) return CDNA_NO(RAD_E_SHAPE); }
+    if (!cdna_contig(g.b) || !cdna_contig(g.bscale) || g.y->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
+    if (g.a->dtype != RAD_F8E4M3 || !g.ascale || g.ascale->dtype != RAD_F32) return CDNA_NO(RAD_E_DTYPE);
+    if (g.b->dtype != RAD_FP4E2M1 || g.bscale->dtype != RAD_E8M0) return CDNA_NO(RAD_E_DTYPE);
+    if (g.group != 32 || g.K % 128) return CDNA_NO(RAD_E_SHAPE);
+    long long mas = 0;
+    const long long ldas = cdna_rows_pitch(g.ascale, g.K / 128, &mas);
+    if (ldas < 0 || mas < g.M) return CDNA_NO(RAD_E_SHAPE);
+    if (g.lda % 4) return CDNA_NO(RAD_E_STRIDE);
+    const dim3 grid((unsigned)((g.N + 63) / 64), (unsigned)((g.M + 15) / 16)), block(kBlock);
+    CDNA_KLAUNCH(gemm_mxfp4a8_mfma_kernel, grid, block, (hipStream_t)(uintptr_t)stream,
+                 (const uint8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),
+                 (const uint8_t*)cdna_p(g.b), (const uint8_t*)cdna_p(g.bscale),
+                 (uint16_t*)cdna_p(g.y), (int)g.M, (int)g.N, (int)g.K,
+                 g.lda, ldas, g.K / 2, g.K / 32, g.ldc);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

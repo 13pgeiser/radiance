@@ -301,3 +301,72 @@ extern "C" int cdna_rad_dflash_select(const RadArgs* a, RadStream stream)
                      (int32_t*)cdna_p(Tok), (int)steps, (int)top_k, (int)rank, (int)n_vocab, a_str);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
+
+/* ===================================================================== dflash_conv
+ *
+ * DFlash2's grouped dynamic depthwise convolution (libref's ref_dflash_conv, term for term):
+ *   out[t][h] = sum over taps j, j == 0 or t % block_size >= j, of
+ *               (base[j][h] + delta[t][j][h / group_size]) * x[t - j][h]
+ * in f32 in tap order, stored at the activation dtype. delta is [T, taps, NG] or [T, taps * NG]. */
+namespace {
+__device__ __forceinline__ float ld_act(const void* p, long long i, int f16)
+{
+    const uint16_t b = ((const uint16_t*)p)[i];
+    return f16 ? (float)__builtin_bit_cast(_Float16, b) : bf16_to_f32(b);
+}
+__global__ void __launch_bounds__(256)
+dflash_conv_kernel(const void* __restrict__ X, const void* __restrict__ D, const void* __restrict__ Bs,
+                   void* __restrict__ O, int f16, long long T, long long H, int taps, int group, int bsz,
+                   long long x_rs, long long d_rs, long long d_ts, long long d_gs,
+                   long long b_rs, long long b_cs, long long o_rs)
+{
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= T * H) return;
+    const long long t = i / H, h = i % H, gi = h / group;
+    float acc = 0.0f;
+    for (int j = 0; j < taps; ++j) {
+        if (j > 0 && t % bsz < j) continue;
+        const float c = ld_act(Bs, j * b_rs + h * b_cs, f16) + ld_act(D, t * d_rs + j * d_ts + gi * d_gs, f16);
+        const float term = c * ld_act(X, (t - j) * x_rs + h, f16);
+        acc = j == 0 ? term : acc + term;
+    }
+    uint16_t* o = (uint16_t*)O + t * o_rs + h;
+    *o = f16 ? __builtin_bit_cast(uint16_t, (_Float16)acc) : f32_to_bf16(acc);
+}
+}  // namespace
+
+extern "C" int cdna_rad_dflash_conv(const RadArgs* a, RadStream stream)
+{
+    if (a->n_t < 4) return CDNA_NO(RAD_E_INVAL);
+    const RadTensor *x = &a->t[0], *dl = &a->t[1], *bs = &a->t[2], *o = &a->t[3];
+    const int taps = (int)cdna_geti_or(a, "taps", 0), group = (int)cdna_geti_or(a, "group_size", 0);
+    const long long NG = cdna_geti_or(a, "NG", 0);
+    const int bsz = (int)cdna_geti_or(a, "block_size", 0);
+    if (taps <= 0 || group <= 0 || NG <= 0 || bsz <= 0) return CDNA_NO(RAD_E_INVAL);
+    if (x->data == o->data || x->rank != 2 || o->rank != 2) return CDNA_NO(RAD_E_SHAPE);
+    const int f16 = x->dtype == RAD_F16;
+    if ((x->dtype != RAD_BF16 && !f16) || o->dtype != x->dtype || dl->dtype != x->dtype || bs->dtype != x->dtype)
+        return CDNA_NO(RAD_E_DTYPE);
+    const long long T = x->shape[0], H = x->shape[1];
+    if (T <= 0 || o->shape[0] != T || o->shape[1] != H || H != NG * group) return CDNA_NO(RAD_E_SHAPE);
+    if (x->stride[1] != 1 || o->stride[1] != 1) return CDNA_NO(RAD_E_STRIDE);
+    if (rad_tensor_numel(bs) < (long long)taps * H) return CDNA_NO(RAD_E_SHAPE);
+    long long d_rs = 0, d_ts = 0, d_gs = 0;
+    if (dl->rank == 3) {
+        if (dl->shape[0] < T || dl->shape[1] < taps || dl->shape[2] < NG) return CDNA_NO(RAD_E_SHAPE);
+        d_rs = dl->stride[0]; d_ts = dl->stride[1]; d_gs = dl->stride[2];
+    } else if (dl->rank == 2) {
+        if (dl->shape[0] < T || dl->shape[1] < taps * NG) return CDNA_NO(RAD_E_SHAPE);
+        d_rs = dl->stride[0]; d_gs = dl->stride[1]; d_ts = NG * d_gs;
+    } else {
+        return CDNA_NO(RAD_E_SHAPE);
+    }
+    /* base: row j of H elements (the last dim), as libref's rowoff */
+    const long long b_cs = bs->rank >= 1 ? bs->stride[bs->rank - 1] : 1;
+    const long long b_rs = (bs->rank >= 2 && bs->shape[bs->rank - 1] == H) ? bs->stride[bs->rank - 2] : H * b_cs;
+    const long long tot = T * H;
+    CDNA_KLAUNCH(dflash_conv_kernel, dim3((unsigned)((tot + 255) / 256)), dim3(256),
+                 (hipStream_t)(uintptr_t)stream, cdna_p(x), cdna_p(dl), cdna_p(bs), cdna_p(o), f16,
+                 T, H, taps, group, bsz, x->stride[0], d_rs, d_ts, d_gs, b_rs, b_cs, o->stride[0]);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}

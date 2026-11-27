@@ -389,6 +389,37 @@ static const RadOperandSpec oGemmQ[] = {
     { "y", RAD_OPD_OUT, 0 }, { "a_sum", RAD_OPD_IN, 1 }, { "b_ref", RAD_OPD_WEIGHT, 1 }
 };
 
+static const RadParamSpec pGemmQGated[] = {
+    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("group"), P_STR("dtype"), P_STR("act")
+};
+static const RadOperandSpec oGemmQGated[] = {
+    { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
+    { "b_scale", RAD_OPD_WEIGHT, 0 }, { "q", RAD_OPD_OUT, 0 }, { "scale", RAD_OPD_OUT, 0 },
+    { "out_bf16", RAD_OPD_OUT, 1 }
+};
+
+static const RadParamSpec pDflashConv[] = {
+    P_INT("T"), P_INT("hidden_size"), P_INT("taps"), P_INT("group_size"), P_INT("NG"),
+    P_INT("block_size"), P_STR("dtype")
+};
+static const RadOperandSpec oDflashConv[] = {
+    { "x", RAD_OPD_IN, 0 }, { "delta", RAD_OPD_IN, 0 }, { "base", RAD_OPD_WEIGHT, 0 },
+    { "out", RAD_OPD_OUT, 0 }
+};
+
+static const RadParamSpec pLogitsVocab[] = {
+    P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"), P_STR("dtype"), P_INT("vocab_offset"),
+    P_INT("rows0"), P_INTO("rows1"), P_INTO("rows2"), P_INTO("rows3")
+};
+static const RadOperandSpec oLogitsVocab[] = {
+    { "x", RAD_OPD_IN, 0 },
+    { "w0", RAD_OPD_WEIGHT, 0 }, { "s0", RAD_OPD_WEIGHT, 0 }, { "ids0", RAD_OPD_WEIGHT, 0 },
+    { "w1", RAD_OPD_WEIGHT, 1 }, { "s1", RAD_OPD_WEIGHT, 1 }, { "ids1", RAD_OPD_WEIGHT, 1 },
+    { "w2", RAD_OPD_WEIGHT, 1 }, { "s2", RAD_OPD_WEIGHT, 1 }, { "ids2", RAD_OPD_WEIGHT, 1 },
+    { "w3", RAD_OPD_WEIGHT, 1 }, { "s3", RAD_OPD_WEIGHT, 1 }, { "ids3", RAD_OPD_WEIGHT, 1 },
+    { "vrow", RAD_OPD_WEIGHT, 0 }, { "logits", RAD_OPD_OUT, 0 }
+};
+
 static const RadParamSpec pLogits[] = {
     P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"), P_STR("dtype")
 };
@@ -595,6 +626,21 @@ static const RadOpSchema kSchemas[] = {
            "BF16 activations times F32 weights, F32 accumulation and output."),
     SCHEMA("gemm_nt_q", pGemmQ, oGemmQ,
            "y[M,N] = a[M,K] @ dequant(b[N,K])^T across quantised schemes."),
+    /* Declared so an architecture's optional fold can name it; no row serves it yet, so the
+     * caller's unfused pair runs. */
+    SCHEMA("gemm_nt_q_gated", pGemmQGated, oGemmQGated,
+           "gemm_nt_q over a [N, K] gate_up plane with gated_quant_fp8's pass in the epilogue, so "
+           "the [M, N] bf16 tensor between them is never written. `N` is the WEIGHT's rows, twice "
+           "the fused width; the output is [M, N/2]."),
+    SCHEMA("dflash_conv", pDflashConv, oDflashConv,
+           "DFlash2's grouped dynamic depthwise convolution: out[t][h] = sum over taps j, j == 0 or "
+           "t % block_size >= j, of (base[j][h] + delta[t][j][h / group_size]) * x[t - j][h]."),
+    SCHEMA("logits_gemm_vocab", pLogitsVocab, oLogitsVocab,
+           "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of "
+           "the vocabulary's rows: class i is a weight of rows<i> rows on this rank (w<i> its "
+           "codes, s<i> its scales) and ids<i> the global vocabulary id of each, whose logit it "
+           "writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. vrow[n_vocab] "
+           "is the inverse (each id's class width and row)."),
     SCHEMA("logits_gemm", pLogits, oLogits,
            "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T in f32."),
     SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
@@ -869,6 +915,22 @@ static const RadConstraint cGemmQIq8rM16[] = {
 static const RadConstraint cGemmQIq8rTiled[] = {
     C_IN("dtype", "i8a8 i8a8h"), C_EQ("group", 256),
     C_GE("M", 65), C_DIV("K", 256), C_GE("N", 1)
+};
+static const RadConstraint cGemmQIqr[] = {
+    C_IN("dtype", "i8a8h"), C_EQ("group", 128),
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16)
+};
+static const RadConstraint cEmbedIqr[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 128) };
+static const RadConstraint cLogitsVocabIqr[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 128) };
+static const RadConstraint cGemmQGatedIqr[] = {
+    C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_IN("act", "silu sigmoid"),
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256)
+};
+static const RadConstraint cGemmQMxfp4a8[] = {
+    C_IN("dtype", "mxfp4a8"), C_EQ("group", 32), C_GE("M", 1), C_DIV("K", 128), C_GE("N", 1)
+};
+static const RadConstraint cDflashConv[] = {
+    C_IN("dtype", "bf16 f16"), C_GE("T", 1), C_GE("taps", 1), C_GE("group_size", 1)
 };
 static const RadConstraint cGemmQW4a16M64[] = {
     C_IN("dtype", "w4a16_asym"), C_EQ("group", 128),
@@ -1441,6 +1503,16 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cKvI8), NOTUNE,
       nullptr, nullptr, cdna_rad_kv_store, nullptr, nullptr, nullptr, cdna_shape_kv_store },
 
+    { "embed_lookup_iqr", "embed_lookup", "gemm",
+      "embedding gather from a trellis table (IQR), each step's rows decoded from their run's "
+      "codes, then each 128 rotated back by the unnormalised Hadamard; out-of-shard ids yield zero",
+      "n_embd a multiple of 128",
+      "i32 tokens, trellis wte (table or computed, bf16 or E4M3-under-f32 scales), bf16 x",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cEmbedIqr), NOTUNE,
+      nullptr, nullptr, cdna_rad_embed_lookup_iqr, nullptr,
+      cdna_layout_embed_iqr, cdna_relayout_embed_iqr, cdna_shape_embed_lookup,
+      cdna_unrelayout_embed_iqr },
+
     { "embed_lookup_bf16", "embed_lookup", "gemm",
       "embedding gather with optional wscale and mult, out-of-shard ids yielding a zero row",
       "any n_embd",
@@ -1640,6 +1712,16 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_logits_gemm_bf16, nullptr,
       cdna_layout_logits_head, cdna_relayout_logits_head, cdna_shape_logits_gemm },
 
+    { "logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
+      "the vocabulary-weighted IQR head: the input rotated by fwht128 and held at sixteen bits "
+      "(hi and lo int8 planes a (token, 128)), each class's computed-trellis rows decoded where "
+      "they are read (the gemm_nt_q_iqr kernels), f32 logits written at each row's id",
+      "any M; n_embd a multiple of 128; each class a multiple of its trellis run",
+      "bf16 x, classes of tcq_code=mad codes under one f32 scale a row, f32 logits",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLogitsVocabIqr), NOTUNE,
+      nullptr, nullptr, cdna_rad_logits_gemm_vocab_iqr, cdna_rad_logits_gemm_vocab_iqr_scratch,
+      cdna_layout_vocab_iqr, cdna_relayout_vocab_iqr, nullptr, cdna_unrelayout_vocab_iqr },
+
     /* ---- cdna_gemm_q.hip ---- */
     { "gemm_nt_q_i8a8_m16", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 GEMM for i8a8 and i8a8h at M <= 64 (group 128)",
@@ -1676,6 +1758,49 @@ static const RadKernelInfo kKernels[] = {
       ROW(cGemmQIq8rTiled), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_i8a8_tiled, nullptr,
       cdna_layout_gemm_nt_q_i8_rowmajor, cdna_relayout_gemm_nt_q_i8_rowmajor, cdna_shape_gemm_nt_q_i8a8 },
+
+    { "gemm_nt_q_iqr", "gemm_nt_q", "gemm",
+      "IQR-V3/V4 computed-trellis weight (tcq_code=mad) decoded where it is read, against the "
+      "rotated int8 activation: M <= 4 a decode-and-dot GEMV, M >= 5 a 128-row MFMA 16x16x16i8 "
+      "tile over weights decoded into LDS",
+      "any M, group 128, K a multiple of 128, N a multiple of 16 and of the trellis run",
+      "i8 a with f32 a_scale [M, K/128], trellis codes (2 to 7 bits, L 16) under one f32 scale a "
+      "row and a factor a 128-K block or a bf16 scale a (row, 128), bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
+      ROW(cGemmQIqr), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_q_iqr, cdna_rad_gemm_nt_q_iqr_scratch,
+      cdna_layout_gemm_nt_q_iqr, cdna_relayout_gemm_nt_q_iqr, cdna_shape_gemm_nt_q_i8a8,
+      cdna_unrelayout_gemm_nt_q_iqr },
+
+    { "gemm_nt_q_gated_iqr", "gemm_nt_q_gated", "gemm",
+      "gemm_nt_q_iqr over the [2n, K] gate_up weight into scratch, then gated_had_quant_i8g "
+      "over it (the pair it replaces, back to back)",
+      "any M, group 128, K a multiple of 128, N a multiple of 256",
+      "i8 a with f32 a_scale, IQR trellis b and b_scale, i8 q with f32 scale [M, n/128], "
+      "optional bf16 out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
+      ROW(cGemmQGatedIqr), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_q_gated_iqr, cdna_rad_gemm_nt_q_gated_iqr_scratch,
+      cdna_layout_gemm_nt_q_iqr, cdna_relayout_gemm_nt_q_iqr, nullptr,
+      cdna_unrelayout_gemm_nt_q_iqr },
+
+    { "gemm_nt_q_mxfp4a8", "gemm_nt_q", "gemm",
+      "OCP-MXFP4 weight against quant_act_fp8's E4M3 activation: both decoded to f16, two "
+      "16x16x16 f16 MFMAs a 32-K group folded in f32 at the group's E8M0 and the activation's scale",
+      "any M, group 32, K a multiple of 128; 16x64 output tile",
+      "fp8_e4m3 a with f32 a_scale [M, K/128], fp4_e2m1 b with e8m0 b_scale [N, K/32], bf16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
+      ROW(cGemmQMxfp4a8), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_q_mxfp4a8, nullptr,
+      cdna_layout_gemm_nt_q_mxfp4, nullptr, nullptr },
+
+    { "dflash_conv", "dflash_conv", "draft",
+      "DFlash2 grouped dynamic depthwise convolution, f32 in tap order",
+      "any T, hidden_size = NG * group_size",
+      "bf16/f16 x, delta, base and out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cDflashConv), NOTUNE,
+      nullptr, nullptr, cdna_rad_dflash_conv, nullptr, nullptr, nullptr, nullptr },
 
     { "gemm_nt_q_w4a16asym_m64", "gemm_nt_q", "gemm",
       "asymmetric 4-bit weight against bf16 activation (M <= 4 fast vector dot, M <= 64 MFMA 16x16x16f16)",

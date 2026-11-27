@@ -28,6 +28,7 @@ set(CDNA_UNITS
   "cdna_gdn_chunk|"
   "cdna_gdn_recurrent|"
   "cdna_gdn_fused|"
+  "cdna_gemm_iqr|"
 )
 
 set(CDNA_SRC "")
