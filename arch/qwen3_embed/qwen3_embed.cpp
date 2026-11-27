@@ -1,7 +1,7 @@
 /* Qwen3 retrieval: a causal backbone, last-token pooling, and an optional
  * two-row vocabulary head. Whole sequences share one prefill, without KV.
  * The endpoint normalises embeddings; rerank scores are already probabilities. */
-#include <arch/rad_fp8.h>
+#include <arch/rad_linear.h>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -18,14 +18,14 @@ constexpr char quant[] = "";
 
 struct Layer {
     rad_weight norm = 0, ff_norm = 0, qkv = 0, qnorm = 0, knorm = 0, out = 0;
-    LinearFP8 gate_up, down;
+    LinearQ gate_up, down;
     rad_op pre = 0, project = 0, qk_norm = 0, rotary = 0, attn = 0, output = 0, add = 0;
     rad_op pre_ff = 0, silu = 0, mul = 0, add_ff = 0;
 };
 struct Model {
     Geom g{};
     bool rerank = false;
-    ActFP8 ff_input, ff_product;
+    ActQ ff_input, ff_product;
     rad_buf x = 0, h = 0, qkv = 0, a = 0, o = 0, gu = 0, ff = 0;
     rad_buf final = 0, last = 0, logits = 0, probs = 0, pooled = 0;
     rad_weight tok = 0, norm = 0, head = 0;
@@ -107,13 +107,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_OP(b, "gemm_nt", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", n),
                       RAD_INT("K", k), RAD_STR("dtype", "bf16")), RAD_WEIGHTS(w));
     };
-    auto ffn_linear = [&](LinearFP8& linear, const char* base, int64_t n, int64_t k,
+    auto ffn_linear = [&](LinearQ& linear, const char* base, int64_t n, int64_t k,
                           RadWeightGroup group, std::initializer_list<const char*> sources,
-                          const ActFP8& input, rad_buf output) -> int {
+                          const ActQ& input, rad_buf output) -> int {
         if constexpr (ffn_iq8r) {
             RAD_ARCH_TRY(linear.probe(b, nm, g, base, sources));
             RadEncoding enc{};
-            if (k % RAD_FP8_BLOCK || !weight_enc(b, nm.f("%s.weight", base), &enc) ||
+            if (k % RAD_SCALE_GROUP || !weight_enc(b, nm.f("%s.weight", base), &enc) ||
                 linear_w8h_form(enc) != W8hForm::I8 || enc.n_planes != 2) {
                 std::fprintf(stderr, "radiance: %s.weight requires rotated INT8 with BF16 scales "
                                      "per 128 columns; use the Qwen3 FFN IQ8R recipe\n", base);
