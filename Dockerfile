@@ -133,7 +133,7 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
 
 # ------------------------------------------------------------------------------------------ build
 FROM rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
-ARG GPU_TARGETS="gfx1201;gfx11-generic;gfx1151"
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
 # Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
 # of RAM under hipcc, so lower it on a host that is also serving.
 ARG JOBS=
@@ -286,7 +286,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
 
 # ---------------------------------------------------------------------------------------- runtime
 FROM scratch AS runtime
-ARG GPU_TARGETS="gfx1201;gfx11-generic;gfx1151"
+ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
 ARG VERSION=dev
 ARG REVISION=unknown
 

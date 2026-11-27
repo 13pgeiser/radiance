@@ -155,8 +155,8 @@ card works best with Resizable BAR on (Above 4G Decoding and Resizable BAR in th
 without it the engine keeps kernel arguments in pinned host memory, and every dispatch reads them
 over the link. The image
 is [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance), with its kernels
-built for `gfx1201` (RDNA4), `gfx11-generic` (RDNA3) and `gfx1151` (Strix Halo). Pull it, clone
-this repository for its compose files, then start one of them:
+built for `gfx1201` and `gfx12-generic` (RDNA4), `gfx11-generic` (RDNA3) and `gfx1151` (Strix
+Halo). Pull it, clone this repository for its compose files, then start one of them:
 
 ```sh
 docker pull stilldeadcode/radiance
