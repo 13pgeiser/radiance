@@ -1139,9 +1139,10 @@ gemm_w2a8_mfma_kernel(const int8_t* __restrict__ A, const float* __restrict__ As
     const int n_b = n0 + r;
     if (!ws_resolve_dev(ws)) return;
 
-    /* i8_step_pos swaps bit 2 and bit 3 of the column index within each 16-column step. */
-    const int k_step_a = (g == 1) ? 8 : (g == 2) ? 4 : (4 * g);
-
+    /* K permuted the same way for both operands: in each 64 columns, lane group g step s takes
+     * columns 16g + 4s .. + 3. The weight's are byte s of the dword at column 16g; quant_act_i8's
+     * step order (bits 2 and 3 of the column swapped) puts the activation's at dword swap(s) of the
+     * 16 bytes at stored column 16g. */
     v4float acc = {0.0f, 0.0f, 0.0f, 0.0f};
     const int ng = K / 128;
 
@@ -1152,16 +1153,15 @@ gemm_w2a8_mfma_kernel(const int8_t* __restrict__ A, const float* __restrict__ As
         v4int g_acc = {0, 0, 0, 0};
 
 #pragma unroll
-        for (int ks = 0; ks < 128; ks += 16) {
-            int a_frag = 0;
-            if (m_a < M)
-                __builtin_memcpy(&a_frag, A + (long long)m_a * lda + k_base + ks + k_step_a, 4);
-            int b_frag = 0;
-            if (n_b < N) {
-                const uint8_t raw = B_u2[(long long)n_b * ldb_bytes + ((k_base + ks + 4 * g) >> 2)];
-                b_frag = unpack_u2x4_i8(raw);
-            }
-            g_acc = mfma_i8(a_frag, b_frag, g_acc);
+        for (int kh = 0; kh < 128; kh += 64) {
+            uint4 av = make_uint4(0u, 0u, 0u, 0u);
+            if (m_a < M) av = *(const uint4*)(A + (long long)m_a * lda + k_base + kh + 16 * g);
+            uint32_t bw = 0;
+            if (n_b < N) __builtin_memcpy(&bw, B_u2 + (long long)n_b * ldb_bytes + ((k_base + kh) >> 2) + 4 * g, 4);
+            const uint32_t ad[4] = { av.x, av.z, av.y, av.w };   /* dword swap(s) */
+#pragma unroll
+            for (int s4 = 0; s4 < 4; ++s4)
+                g_acc = mfma_i8((int)ad[s4], unpack_u2x4_i8((uint8_t)(bw >> (8 * s4))), g_acc);
         }
 
 #pragma unroll
@@ -1345,18 +1345,20 @@ gemm_mxfp4a8_mfma_kernel(const uint8_t* __restrict__ A, const float* __restrict_
                          uint16_t* __restrict__ Y, int M, int N, int K,
                          long long lda, long long ldas, long long ldb, long long ldbs, long long ldy)
 {
+    /* A block's four waves share one 16-column tile and split K by 32-K groups; LDS adds them. */
+    __shared__ float red[kWaves][64][4];
     const int lane = (int)threadIdx.x & (kWave - 1);
     const int wid  = (int)threadIdx.x / kWave;
     const int r    = lane & 15;
     const int g    = lane >> 4;
     const int m0  = (int)blockIdx.y * 16;
-    const int n0  = (int)blockIdx.x * 64 + wid * 16;
+    const int n0  = (int)blockIdx.x * 16;
     const int m_a = m0 + r;
     const int n_b = n0 + r;
 
     v4float acc = {0.0f, 0.0f, 0.0f, 0.0f};
     const int ng = K / 32;
-    for (int grp = 0; grp < ng; ++grp) {
+    for (int grp = wid; grp < ng; grp += kWaves) {
         v4float g_acc = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
@@ -1383,11 +1385,15 @@ gemm_mxfp4a8_mfma_kernel(const uint8_t* __restrict__ A, const float* __restrict_
             acc[e] = acc[e] + g_acc[e] * (a_sc * b_sc);
         }
     }
-    if (n_b < N) {
+#pragma unroll
+    for (int e = 0; e < 4; ++e) red[wid][lane][e] = acc[e];
+    __syncthreads();
+    if (wid == 0 && n_b < N) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
+            const float v = red[0][lane][e] + red[1][lane][e] + red[2][lane][e] + red[3][lane][e];
             const int m_out = m0 + 4 * g + e;
-            if (m_out < M) Y[(long long)m_out * ldy + n_b] = f32_to_bf16(acc[e]);
+            if (m_out < M) Y[(long long)m_out * ldy + n_b] = f32_to_bf16(v);
         }
     }
 }
@@ -1643,6 +1649,8 @@ extern "C" int cdna_rad_gemm_nt_q_w2a8(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_SHAPE);
 
     const long long ldb_bytes = g.K / 4;
+    if (g.lda % 16 || !cdna_aligned(cdna_p(g.a), 16) || !cdna_aligned(cdna_p(g.b), 4))
+        return CDNA_NO(RAD_E_ALIGN);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
     const dim3 grid((unsigned)((g.N + 63) / 64), (unsigned)((g.M + 15) / 16)), block(kBlock);
     CDNA_KLAUNCH(gemm_w2a8_mfma_kernel, grid, block, s,
@@ -1924,7 +1932,7 @@ extern "C" int cdna_rad_gemm_nt_q_mxfp4a8(const RadArgs* a, RadStream stream)
     const long long ldas = cdna_rows_pitch(g.ascale, g.K / 128, &mas);
     if (ldas < 0 || mas < g.M) return CDNA_NO(RAD_E_SHAPE);
     if (g.lda % 4) return CDNA_NO(RAD_E_STRIDE);
-    const dim3 grid((unsigned)((g.N + 63) / 64), (unsigned)((g.M + 15) / 16)), block(kBlock);
+    const dim3 grid((unsigned)((g.N + 15) / 16), (unsigned)((g.M + 15) / 16)), block(kBlock);
     CDNA_KLAUNCH(gemm_mxfp4a8_mfma_kernel, grid, block, (hipStream_t)(uintptr_t)stream,
                  (const uint8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),
                  (const uint8_t*)cdna_p(g.b), (const uint8_t*)cdna_p(g.bscale),

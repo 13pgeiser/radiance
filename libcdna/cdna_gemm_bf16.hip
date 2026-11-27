@@ -116,6 +116,60 @@ gemm_skinny_bf16_kernel(const uint16_t* __restrict__ a, const uint16_t* __restri
     }
 }
 
+/* ---- narrow N (a delta net's a|b projection: N = 96): the 16-row skinny kernel would launch N/16
+ * blocks that each walk all of K. Here a block takes one output row, its 256 threads split K by 8
+ * columns, and the block reduces each token's partial sum. f32 arithmetic on the 16-bit operands. */
+__device__ __forceinline__ float h2f_lo(uint32_t w, int f16)
+{
+    return f16 ? (float)__builtin_bit_cast(_Float16, (uint16_t)(w & 0xffffu)) : __uint_as_float(w << 16);
+}
+__device__ __forceinline__ float h2f_hi(uint32_t w, int f16)
+{
+    return f16 ? (float)__builtin_bit_cast(_Float16, (uint16_t)(w >> 16)) : __uint_as_float(w & 0xffff0000u);
+}
+
+template <int MT, int F16>
+__global__ void __launch_bounds__(256)
+gemm_rowsplit_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                     uint16_t* __restrict__ y, int M, int N, int K, long long a_ld, long long y_ld)
+{
+    __shared__ float red[4][MT];
+    const int tid = (int)threadIdx.x, n = (int)blockIdx.x;
+    const uint16_t* brow = b + (long long)n * K;
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+    for (int k = tid * 8; k < K; k += 256 * 8) {
+        const uint4 wv = *(const uint4*)(brow + k);
+        const uint32_t w[4] = { wv.x, wv.y, wv.z, wv.w };
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { wf[2 * i] = h2f_lo(w[i], F16); wf[2 * i + 1] = h2f_hi(w[i], F16); }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < M) {
+                const uint4 av = *(const uint4*)(a + (long long)m * a_ld + k);
+                const uint32_t x[4] = { av.x, av.y, av.z, av.w };
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc[m] = fmaf(h2f_lo(x[i], F16), wf[2 * i], acc[m]);
+                    acc[m] = fmaf(h2f_hi(x[i], F16), wf[2 * i + 1], acc[m]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = cdna_xor_sum<64>(acc[m]);
+    if ((tid & 63) == 0)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) red[tid >> 6][m] = acc[m];
+    __syncthreads();
+    if (tid < MT && tid < M) {
+        const float v = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
+        y[(long long)tid * y_ld + n] = F16 ? f32_to_f16(v) : f32_to_bf16(v);
+    }
+}
+
 /* ---- gemm_nt_f32: one 64-lane wave per (m, n), of which lanes 0..31 work (stride 32 over K,
  * then xor 16..1): libhalo's halo_gemm_nt_f32 order, so the two agree bit for bit. rad-kbench
  * checks gemm_nt_f32 against libref's ascending-k sum to f32 tolerance. */
@@ -263,6 +317,25 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
     const int f16 = (A->dtype == RAD_F16);
     const int nt  = cfg.nt ? 1 : 0;
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+
+    if (N < 512) {
+#define LAUNCH_RS(MTV)                                                                       \
+    do {                                                                                     \
+        if (!f16) CDNA_KLAUNCH(CDNA_KNAME((gemm_rowsplit_kernel<MTV, 0>)), dim3((unsigned)N), dim3(256), s, \
+                               (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B),       \
+                               (uint16_t*)cdna_p(Y), (int)M, (int)N, (int)K, a_ld, y_ld);    \
+        else      CDNA_KLAUNCH(CDNA_KNAME((gemm_rowsplit_kernel<MTV, 1>)), dim3((unsigned)N), dim3(256), s, \
+                               (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B),       \
+                               (uint16_t*)cdna_p(Y), (int)M, (int)N, (int)K, a_ld, y_ld);    \
+    } while (0)
+        if      (M == 1) LAUNCH_RS(1);
+        else if (M <= 2) LAUNCH_RS(2);
+        else if (M <= 4) LAUNCH_RS(4);
+        else if (M <= 8) LAUNCH_RS(8);
+        else             LAUNCH_RS(16);
+#undef LAUNCH_RS
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
 
 #define LAUNCH_M16(MTV, F16V, NTV)                                                           \
     do {                                                                                     \
