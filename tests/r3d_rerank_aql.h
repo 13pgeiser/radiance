@@ -24,7 +24,7 @@ void oracle(Fixture& fixture, RadTensor* tensors, int rows, int offset, Counts& 
         for (int candidate = 0; candidate < 8; ++candidate) {
             const int32_t global = static_cast<const int32_t*>(tensors[2].data)[row * tensors[2].stride[0] + candidate];
             const int64_t local = int64_t(global) - offset;
-            const bool owned = global >= 0 && local >= 0 && local < 124160;
+            const bool owned = global >= 0 && local >= 0 && local < fixture.columns;
             ids[candidate] = owned ? global : -1;
             float score = 0.0f;
             if (owned) for (int position = 0; position < 2560; ++position) {
@@ -322,6 +322,49 @@ TEST(r3d_rerank_actual_tp2_aql) {
         (unsigned long long)counts.rejected, (unsigned long long)counts.bytes);
 }
 
+TEST(r3d_rerank_full_vocab_aql) {
+    using namespace rerank_aql;
+    if (!device_available()) SKIP("explicit gfx1100 card run required");
+    Api api; Counts counts;
+    const auto* kernel = moe_boundary::registered(api.native, "r3d_logit_rerank_full_joined_strict");
+    REQUIRE(kernel);
+    constexpr int vocabulary = 248320, rows = 4;
+    Fixture fixture(api, vocabulary, 2560, RAD_I8, RAD_BF16, 1, 128);
+    auto params = parameters(0);
+    params[0] = RAD_INT("M", rows); params[2] = RAD_INT("n_vocab", vocabulary);
+    RadOpdDesc desc{};
+    REQUIRE_EQ(kernel->opd_shape(params.data(), int(params.size()), 1, &desc), RAD_OK);
+    REQUIRE_EQ(desc.shape[0], vocabulary);
+    REQUIRE_EQ(kernel->opd_shape(params.data(), int(params.size()), 2, &desc), RAD_OK);
+    REQUIRE_EQ(desc.idx_max, vocabulary);
+    Queue queue(0);
+    Storage weights(fixture.joined.size(), RAD_MEM_DEVICE);
+    std::memcpy(weights.expected.data() + 64, fixture.joined.data(), fixture.joined.size());
+    weights.push(queue.stream);
+    Buffer activations(RAD_BF16, {rows, 2560}, RAD_MEM_DEVICE, 2576);
+    Buffer ids(RAD_I32, {rows, 8}, RAD_MEM_DEVICE, 12), scores(RAD_F32, {rows, 8}, RAD_MEM_DEVICE, 16);
+    const int32_t choices[]{0, 124159, 124160, 248319, 124161, 124160, -1, 248320};
+    for (int row = 0; row < rows; ++row) {
+        for (int position = 0; position < 2560; ++position)
+            activations.data<uint16_t>()[row * 2576 + position] = rad_f32_to_bf16(row ? float((position + row) % 17 - 8) : 0.0f);
+        for (int candidate = 0; candidate < 8; ++candidate) ids.data<int32_t>()[row * 12 + candidate] = choices[(row + candidate) % 8];
+    }
+    for (auto* buffer : {&activations, &ids, &scores}) buffer->push(queue.stream);
+    RadTensor device[]{activations.device, matrix(weights.device(), r3d_head::dtype, vocabulary, 2560), ids.device, ids.device, scores.device};
+    RadArgs args{}; args.t = device; args.n_t = 5; args.p = params.data(); args.n_p = int(params.size()); args.world_size = 1;
+    params[4] = RAD_INT("vocab_off", 124160);
+    REQUIRE_EQ(kernel->opd_shape(params.data(), int(params.size()), 1, &desc), RAD_E_SHAPE);
+    REQUIRE_EQ(kernel->launch(&args, queue.stream), RAD_E_SHAPE);
+    params[4] = RAD_INT("vocab_off", 0);
+    RadTensor host[]{activations.host, {}, ids.host, ids.host, scores.host, {}};
+    oracle(fixture, host, rows, 0, counts);
+    REQUIRE_EQ(kernel->launch(&args, queue.stream), RAD_OK);
+    REQUIRE_EQ(rad_stream_sync(queue.stream), RAD_OK);
+    equal(ids.expected, ids.read(queue.stream), "full-vocab-ids");
+    equal(scores.expected, scores.read(queue.stream), "full-vocab-scores");
+    REQUIRE_EQ(counts.scored, 24u);
+}
+
 TEST(r3d_rerank_nonfinite_aql) {
     using namespace rerank_aql;
     if (!device_available()) SKIP("explicit gfx1100 card run required");
@@ -376,37 +419,39 @@ TEST(r3d_rerank_normal_mtp_declare) {
     registry.set_device_fact(RAD_FACT_P2P, 1);
     const Plugin* architecture = registry.plugin(plugins.arch_plugin);
     REQUIRE(architecture && architecture->arch_declare);
-    for (int rank = 0; rank < 2; ++rank) {
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
         RadBuildCtx context{};
-        context.rank = rank; context.world_size = 2; context.max_tok = 64;
-        context.max_seqs = 1; context.max_ctx = 4096; context.max_spec = 1;
+        context.rank = rank; context.world_size = world; context.max_tok = 64;
+        context.max_seqs = 1; context.max_ctx = 4096; context.max_spec = world == 1 ? 3 : 1;
         context.max_enc_patches = 0; context.kv_dtype = RAD_I8; context.scope = "";
         Builder builder(registry, metadata, context);
         builder.set_instances(false);
         builder.set_sources(rad_container_sources(file));
         const int status = architecture->arch_declare(&builder, &metadata, &context);
         const auto& program = builder.program();
-        bool rerank = false, shared_head = false;
+        bool rerank = false, shared_head = false, expert_gate = false;
         for (size_t index = 1; index < program.ops.size(); ++index) {
             const auto& operation = program.ops[index];
             if (operation.op == "moe_gemm_q" && operation.base.str().find("w4nl64a8i8h") != std::string::npos
                 && operation.base.str().find("parts=2") != std::string::npos) {
                 for (const auto& band : operation.bands) {
                     const auto* row = band.dom[RAD_DOMAIN_DEVICE].row; REQUIRE(row);
-                    REQUIRE_EQ(std::strcmp(row->info->name, rank ? "model_moe_w4nl_gate_512_768_strict"
-                        : "model_moe_w4nl_gate_768_512_strict"), 0);
+                    const char* expected = world == 1 ? "model_moe_w4nl_gate_1280_1280_strict"
+                        : rank ? "model_moe_w4nl_gate_512_768_strict" : "model_moe_w4nl_gate_768_512_strict";
+                    REQUIRE_EQ(std::strcmp(row->info->name, expected), 0);
+                    expert_gate = true;
                     std::printf("W4NL_GATE_SELECTED rank=%d op=%zu geometry=%s kernel=%s\n", rank, index,
                         operation.base.str().c_str(), row->info->name);
                 }
             }
             if (operation.op == "logit_rerank") {
                 REQUIRE_EQ(operation.weights.size(), 1u);
-                REQUIRE_EQ(builder.op_read_set(rad_op(index)).size(), 2u);
-                REQUIRE_EQ(builder.op_write_set(rad_op(index)).size(), 3u);
+                REQUIRE_EQ(builder.op_read_set(rad_op(index)).size(), world == 1 ? 3u : 2u);
+                REQUIRE_EQ(builder.op_write_set(rad_op(index)).size(), world == 1 ? 2u : 3u);
                 for (const auto& band : operation.bands) {
                     const auto* row = band.dom[RAD_DOMAIN_DEVICE].row;
                     REQUIRE(row);
-                    REQUIRE_EQ(std::strcmp(row->info->name, "r3d_logit_rerank_joined_strict"), 0);
+                    REQUIRE_EQ(std::strcmp(row->info->name, world == 1 ? "r3d_logit_rerank_full_joined_strict" : "r3d_logit_rerank_joined_strict"), 0);
                     rerank = true;
                 }
                 for (const auto& earlier : program.ops) if (earlier.op == "logits_gemm" &&
@@ -421,7 +466,7 @@ TEST(r3d_rerank_normal_mtp_declare) {
         }
         for (const auto& error : builder.errors()) std::printf("RERANK_DECLARE_ERROR rank=%d %s\n", rank, error.c_str());
         std::printf("RERANK_NORMAL_DECLARE rank=%d status=%d rerank=%d shared_head=%d audit=0 instances=0\n", rank, status, rerank, shared_head);
-        REQUIRE(rerank); REQUIRE(shared_head);
+        REQUIRE(rerank); REQUIRE(shared_head); REQUIRE(expert_gate);
         REQUIRE_EQ(status, RAD_OK);
         const int finalized = builder.finish();
         std::printf("RERANK_NORMAL_FINISH rank=%d status=%d errors=%zu\n", rank, finalized, builder.errors().size());

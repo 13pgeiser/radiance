@@ -8,14 +8,14 @@
 extern "C" int r3d_rad_gemm_iqr_scalar(const RadArgs*, RadStream);
 
 namespace r3d_i8_gated {
-constexpr int64_t scratch_bytes = 16 * 768 * 2;
+constexpr int64_t required_scratch(int64_t columns) { return 16 * (columns == 1280 ? 1280 : 768) * 2; }
 inline int geometry(const RadArgs* args) {
     if (!args || args->n_p < 0 || (args->n_p && !args->p)) return RAD_E_INVAL;
     if (std::strcmp(rad_args_gets_or(args, "dtype", ""), "i8a8h")) return RAD_E_DTYPE;
     if (std::strcmp(rad_args_gets_or(args, "act", ""), "silu")) return RAD_E_UNSUPPORTED;
     const int64_t band = rad_args_geti_or(args, "M", 0);
     const int64_t columns = rad_args_geti_or(args, "N", 0);
-    if (band < 1 || band > 16 || (columns != 512 && columns != 768)
+    if (band < 1 || band > 16 || (columns != 512 && columns != 768 && columns != 1280)
         || rad_args_geti_or(args, "K", 0) != 2560
         || rad_args_geti_or(args, "group", 128) != 128
         || rad_args_geti_or(args, "w_rb", 1) != 1
@@ -42,7 +42,7 @@ inline int matrix(const RadTensor& value, uint32_t dtype, int64_t rows, int64_t 
 
 extern "C" int64_t r3d_i8_gated_scratch(const RadArgs* args) {
     const int status = r3d_i8_gated::geometry(args);
-    return status ? status : r3d_i8_gated::scratch_bytes;
+    return status ? status : r3d_i8_gated::required_scratch(rad_args_geti_or(args, "N", 0));
 }
 
 extern "C" int r3d_i8_gated_launch(const RadArgs* args, RadStream stream) {
@@ -50,6 +50,8 @@ extern "C" int r3d_i8_gated_launch(const RadArgs* args, RadStream stream) {
     int status = geometry(args);
     if (status) return status;
     if (!args->t || args->n_t < 6 || args->n_t > 7) return RAD_E_INVAL;
+    const int64_t columns = rad_args_geti_or(args, "N", 0);
+    const int64_t scratch_bytes = required_scratch(columns);
     if (!args->scratch || args->scratch_bytes < scratch_bytes
         || reinterpret_cast<uintptr_t>(args->scratch) % 256) return RAD_E_INVAL;
     RadTensor normalized_tensors[7]{};
@@ -61,7 +63,6 @@ extern "C" int r3d_i8_gated_launch(const RadArgs* args, RadStream stream) {
         scale_view.shape[1] = 20; scale_view.stride[0] = 20;
     }
     const int64_t rows = args->t[0].rank == 2 ? args->t[0].shape[0] : 0;
-    const int64_t columns = rad_args_geti_or(args, "N", 0);
     if (rows < 1 || rows > rad_args_geti_or(args, "M", 0)) return RAD_E_SHAPE;
     const bool iqr = args->t[2].dtype == r3d_iqr::weight_dtype;
     if ((!iqr && args->t[2].dtype != r3dh_i8::weight_dtype)

@@ -13,14 +13,14 @@ int config(const RadParam* params, int count, Config* output) {
         const int64_t columns = rad_param_geti(params, count, "N", 0);
         const int64_t odd = rad_param_geti(params, count, "N_odd", columns);
         if (tokens < 1 || tokens > 2048
-            || !((columns == 768 && odd == 512) || (columns == 512 && odd == 768))
+            || !((columns == 768 && odd == 512) || (columns == 512 && odd == 768) || (columns == 1280 && odd == 1280))
             || rad_param_geti(params, count, "K", 0) != 2560
             || rad_param_geti(params, count, "K_odd", 2560) != 2560
             || rad_param_geti(params, count, "n_expert", 0) != 512
             || rad_param_geti(params, count, "top_k", 0) != 10
             || rad_param_geti(params, count, "group", 128) != 128
             || rad_param_geti(params, count, "a_group", 128) != 128) return RAD_E_SHAPE;
-        *output = Config{int(tokens), 768, {2560, 2560}, 512, 10, 2560,
+        *output = Config{int(tokens), int(std::max(columns, odd)), {2560, 2560}, 512, 10, 2560,
                          true, {int(columns), int(odd)}};
         return RAD_OK;
     }

@@ -6,10 +6,12 @@ using joined_head_test::multiply;
 using joined_head_test::add;
 using iqr_output_boundary::matrix;
 struct Counts { uint64_t fixtures = 0, calls = 0, values = 0, bytes = 0, rejects = 0, references = 0; };
-std::vector<RadParam> parameters(int rank, bool down = false) {
-    return {RAD_INT("M", 64), RAD_INT("N", down ? 2560 : rank ? 512 : 768),
-        RAD_INT("N_odd", down ? 2560 : rank ? 768 : 512), RAD_INT("K", down ? rank ? 256 : 384 : 2560),
-        RAD_INT("K_odd", down ? rank ? 384 : 256 : 2560), RAD_INT("n_expert", 512), RAD_INT("top_k", 10),
+std::vector<RadParam> parameters(int rank, bool down = false, int world = 2) {
+    const int even = world == 1 ? 1280 : rank ? 512 : 768;
+    const int odd = world == 1 ? 1280 : rank ? 768 : 512;
+    return {RAD_INT("M", 64), RAD_INT("N", down ? 2560 : even),
+        RAD_INT("N_odd", down ? 2560 : odd), RAD_INT("K", down ? even / 2 : 2560),
+        RAD_INT("K_odd", down ? odd / 2 : 2560), RAD_INT("n_expert", 512), RAD_INT("top_k", 10),
         RAD_INT("group", 128), RAD_INT("a_group", 128), RAD_INT("parts", down ? 1 : 2),
         RAD_STR("dtype", "w4nl64a8i8h"), RAD_STR("a_order", down ? "sorted" : "token")};
 }
@@ -22,9 +24,10 @@ struct Weight {
     std::array<int, 2> selected[2];
     float level = 0;
     std::array<float, 16> codebook{};
-    Weight(rad::RadFile& file, const RadKernelInfo* kernel, Library& libref, int rank, int expert, bool down) {
-        rows = down ? 2560 : (rank ^ (expert & 1)) ? 512 : 768;
-        inner = down ? (rank ^ (expert & 1)) ? 256 : 384 : 2560;
+    Weight(rad::RadFile& file, const RadKernelInfo* kernel, Library& libref, int rank, int expert, bool down, int world = 2) {
+        const int gate_width = world == 1 ? 1280 : (rank ^ (expert & 1)) ? 512 : 768;
+        rows = down ? 2560 : gate_width;
+        inner = down ? gate_width / 2 : 2560;
         const auto name = std::string("blk.48.") + (down ? "ffn_down_exps." : "ffn_gate_up_exps.")
             + std::to_string(expert) + ".weight";
         const auto* entry = file.find(name.c_str()); REQUIRE(entry);
@@ -35,7 +38,7 @@ struct Weight {
         REQUIRE_EQ(std::strcmp(encoding.transform, "fwht128"), 0);
         const char* roles[]{"codes", "table", "scale", "scale.1"};
         for (int index = 0; index < 4; ++index) REQUIRE(rad_enc_plane(&encoding, roles[index]));
-        auto params = parameters(rank, down);
+        auto params = parameters(rank, down, world);
         for (int bundle = 0; bundle < 2; ++bundle) {
             rad::WeightInfo info;
             info.decl.rank = 2; info.decl.shape[0] = rows; info.decl.shape[1] = inner;
@@ -45,7 +48,7 @@ struct Weight {
                 info.decl.n_row_parts = 2;
                 info.decl.row_parts[0] = rows / 2; info.decl.row_parts[1] = rows / 2;
             }
-            info.shard_lo = (rank ^ (expert & 1)) ? 384 : 0;
+            info.shard_lo = world == 2 && (rank ^ (expert & 1)) ? 384 : 0;
             info.shard_hi = info.shard_lo + (down ? inner : rows / 2);
             info.n_sel = 2;
             for (int index = 0; index < 2; ++index) {
@@ -55,7 +58,7 @@ struct Weight {
                 rad_enc_plane_dims(&encoding.plane[plane], rows, inner, &info.sel_rows[index], &info.sel_cols[index]);
             }
             rad::PlaneShare shares[RAD_ENC_MAX_PLANES]; std::string why;
-            const int shared = rad::weight_share(info, encoding, entry->rank, entry->shape, 2, rank, shares, &why);
+            const int shared = rad::weight_share(info, encoding, entry->rank, entry->shape, world, rank, shares, &why);
             if (shared) std::printf("W4NL_GATE_SHARE_ERROR %s %s\n", name.c_str(), why.c_str());
             REQUIRE_EQ(shared, RAD_OK);
             for (int index = 0; index < 2; ++index) {
@@ -339,6 +342,44 @@ TEST(r3d_w4nl_gate_actual_aql) {
         (unsigned long long)counts.fixtures, (unsigned long long)counts.calls, (unsigned long long)counts.values,
         (unsigned long long)counts.bytes, (unsigned long long)counts.rejects, (unsigned long long)counts.references);
 }
+TEST(r3d_w4nl_gate_full_actual_aql) {
+    using namespace w4nl_gate;
+    if (!joined_head_test::device_available()) SKIP("explicit gfx1100 card required");
+    rad::RadFile file;
+    REQUIRE_EQ(file.open("/home/zihaomu/bigssd2/radiance_workspace/models/qwen3.8-next-flash-iqr-v4.rad"), RAD_OK);
+    Library native("libr3d"), reference("libref");
+    const auto* gate = moe_boundary::registered(native, "model_moe_w4nl_gate_1280_1280_strict");
+    std::array<std::unique_ptr<Weight>, 4> weights;
+    for (int expert = 0; expert < 4; ++expert) weights[expert] = std::make_unique<Weight>(file, gate, reference, 0, expert, false, 1);
+    Queue queue(0); Counts counts;
+    std::array<std::unique_ptr<Table>, 4> tables;
+    for (int parity = 0; parity < 2; ++parity) for (int bundle = 0; bundle < 2; ++bundle)
+        tables[2 * parity + bundle] = std::make_unique<Table>(weights, parity, bundle, false, queue.stream);
+    constexpr int tokens = 4, routes = tokens * 10, width = 1280;
+    Buffer input(RAD_I8, {tokens, 2560}, RAD_MEM_DEVICE, 2576), scale(RAD_F32, {tokens, 20}, RAD_MEM_DEVICE, 24);
+    Buffer slots(RAD_I32, {routes}, RAD_MEM_DEVICE), offsets(RAD_I32, {513}, RAD_MEM_DEVICE);
+    Buffer output(RAD_BF16, {routes, width}, RAD_MEM_DEVICE, width + 13);
+    for (int row = 0; row < tokens; ++row) {
+        for (int position = 0; position < 2560; ++position) input.data<int8_t>()[row * 2576 + position] = int8_t((row * 43 + position * 17) % 255 - 127);
+        for (int group = 0; group < 20; ++group) scale.data<float>()[row * 24 + group] = float(group + row + 1) / 8192.0f;
+    }
+    for (int index = 0; index < 513; ++index) offsets.data<int32_t>()[index] = std::min(index * 2, 8);
+    for (int index = 0; index < routes; ++index) slots.data<int32_t>()[index] = index < 8 ? (index * 17) % routes : -1;
+    slots.data<int32_t>()[3] = -1;
+    for (auto* buffer : {&input, &scale, &slots, &offsets, &output}) buffer->push(queue.stream);
+    auto params = parameters(0, false, 1);
+    std::array<RadTensor, 9> tensors{input.device,scale.device,tables[0]->view(),tables[1]->view(),slots.device,offsets.device,tables[2]->view(),tables[3]->view(),output.device};
+    RadArgs args{}; args.t = tensors.data(); args.n_t = tensors.size(); args.p = params.data(); args.n_p = params.size(); args.world_size = 1;
+    REQUIRE_EQ(gate->launch(&args, queue.stream), RAD_OK);
+    REQUIRE_EQ(rad_stream_sync(queue.stream), RAD_OK);
+    for (int row = 0; row < routes; ++row) for (int column = 0; column < width; ++column) {
+        const int slot = slots.data<int32_t>()[row];
+        output.data<uint16_t>()[row * (width + 13) + column] = row < 8 && slot >= 0
+            ? weights[row / 2]->oracle(input.data<int8_t>() + slot / 10 * 2576, scale.data<float>() + slot / 10 * 24, column) : 0;
+    }
+    equal(output, queue.stream, counts);
+}
+
 TEST(r3d_w4nl_gate_layout_host) {
     Library native("libr3d"), reference("libref"); rad::RadFile file;
     REQUIRE_EQ(file.open("/home/zihaomu/bigssd2/radiance_workspace/models/qwen3.8-next-flash-iqr-v4.rad"), RAD_OK);

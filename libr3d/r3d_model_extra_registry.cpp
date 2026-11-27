@@ -341,6 +341,7 @@ W4NL_CONSTRAINTS(w4nl_640_640, 640, 640);
     EQ("parts", 2), IN("dtype", "w4nl64a8i8h"), IN("a_order", "token")}
 W4NL_GATE_CONSTRAINTS(w4nl_gate_768_512, 768, 512);
 W4NL_GATE_CONSTRAINTS(w4nl_gate_512_768, 512, 768);
+W4NL_GATE_CONSTRAINTS(w4nl_gate_1280_1280, 1280, 1280);
 const RadConstraint conv_prep_constraints[]{TOKENS, GDN, EQ("conv_width", 4), EQ("chunk", 64)};
 const RadConstraint conv_update_constraints[]{GDN, GE("q_len", 1), LE("q_len", 8), EQ("conv_width", 4)};
 const RadConstraint recurrent_constraints[]{GDN, GE("q_len", 1), LE("q_len", 16), IN("n_head_v", "24 48"), IN("act", "sigmoid silu"), IN("state_form", "anchor per_candidate")};
@@ -414,6 +415,7 @@ const RadKernelInfo kernels[]{
     moe_kernel("model_moe_w4nl_640_640_strict", RANGE(w4nl_640_640), true),
     moe_kernel("model_moe_w4nl_gate_768_512_strict", RANGE(w4nl_gate_768_512), true),
     moe_kernel("model_moe_w4nl_gate_512_768_strict", RANGE(w4nl_gate_512_768), true),
+    moe_kernel("model_moe_w4nl_gate_1280_1280_strict", RANGE(w4nl_gate_1280_1280), true),
     kernel("model_gdn_conv_prep_strict", "gdn_conv_prep", "gdn", RANGE(conv_prep_constraints), r3dh_gdn_extra_conv_prep_strict, gdn_shape<1>),
     kernel("model_gdn_conv_update_strict", "gdn_conv_update", "gdn", RANGE(conv_update_constraints), r3dh_gdn_extra_conv_update_strict, gdn_shape<0>),
     kernel("model_gdn_recurrent_strict", "gdn_recurrent_update", "gdn", RANGE(recurrent_constraints), recurrent_launch, gdn_shape<2>),

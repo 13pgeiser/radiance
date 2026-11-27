@@ -16,12 +16,13 @@ struct StrictRerank {
     int64_t pitch[5];
     int64_t available;
     int offset;
+    int vocabulary;
 };
 static_assert(sizeof(StrictRerank) + 256 <= 768);
 __global__ void joined_rerank(StrictRerank call) {
     __shared__ int32_t ids[32];
     __shared__ float scores[32];
-    if (r3d_head::header(call.weight, 124160, 2560, call.available) != RAD_OK) return;
+    if (r3d_head::header(call.weight, call.vocabulary, 2560, call.available) != RAD_OK) return;
     const auto* base = reinterpret_cast<const uint8_t*>(call.weight);
     if (uint64_t(call.weight->bytes) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(base)) return;
     const int candidate = threadIdx.x;
@@ -30,7 +31,7 @@ __global__ void joined_rerank(StrictRerank call) {
     __syncthreads();
     if (candidate < 8) {
         const int64_t local = int64_t(ids[candidate]) - call.offset;
-        const bool owned = ids[candidate] >= 0 && local >= 0 && local < 124160;
+        const bool owned = ids[candidate] >= 0 && local >= 0 && local < call.vocabulary;
         float score = 0.0f;
         if (owned) {
             const auto* entry = reinterpret_cast<const RadPlanesEntry*>(call.weight + 1);
@@ -210,8 +211,11 @@ extern "C" int r3d_rad_logit_rerank_strict(const RadArgs* args, RadStream stream
         pairs = &pair_view;
     }
     const Index band = parameter(args, "M"), offset = parameter(args, "vocab_off");
-    if (parameter(args, "n_embd") != 2560 || parameter(args, "n_vocab") != 124160 ||
-        parameter(args, "R") != 8 || band < 1 || band > 32 || (offset != 0 && offset != 124160)) return RAD_E_SHAPE;
+    const Index vocabulary = parameter(args, "n_vocab");
+    const bool shard = vocabulary == 124160 && (offset == 0 || offset == 124160);
+    const bool full = vocabulary == 248320 && offset == 0;
+    if ((!shard && !full) || parameter(args, "n_embd") != 2560 ||
+        parameter(args, "R") != 8 || band < 1 || band > 32) return RAD_E_SHAPE;
     if (input->dtype != RAD_BF16 || weight->dtype != r3d_head::dtype ||
         candidates->dtype != RAD_I32 || indices->dtype != RAD_I32 || values->dtype != RAD_F32 ||
         (pairs && pairs->dtype != RAD_F32)) return RAD_E_DTYPE;
@@ -234,7 +238,7 @@ extern "C" int r3d_rad_logit_rerank_strict(const RadArgs* args, RadStream stream
     if (weight->rank == 1) {
         if (weight->stride[0] != 1 || weight->shape[0] < r3d_head::rounded(sizeof(RadPlanesHeader) + 2 * sizeof(RadPlanesEntry))) return RAD_E_SHAPE;
         available = weight->shape[0];
-    } else if (weight->rank != 2 || weight->shape[0] != 124160 || weight->shape[1] != 2560 ||
+    } else if (weight->rank != 2 || weight->shape[0] != vocabulary || weight->shape[1] != 2560 ||
                weight->stride[0] != 2560 || weight->stride[1] != 1) return RAD_E_SHAPE;
     if (reinterpret_cast<uintptr_t>(weight->data) % 16) return RAD_E_ALIGN;
     for (int output = 2; output < 5; ++output) {
@@ -246,14 +250,14 @@ extern "C" int r3d_rad_logit_rerank_strict(const RadArgs* args, RadStream stream
                 !(output == 2 && other == 1 && begin == previous && indices->stride[0] == candidates->stride[0])) return RAD_E_INVAL;
         }
         const uintptr_t head = reinterpret_cast<uintptr_t>(weight->data);
-        if (begin >= head && begin - head < uint64_t(available ? available : 124160LL * 2560)) return RAD_E_INVAL;
+        if (begin >= head && begin - head < uint64_t(available ? available : vocabulary * int64_t(2560))) return RAD_E_INVAL;
     }
     const int device = r3dh_mtp_ple_device(args, stream);
     if (device != RAD_OK) return device;
     StrictRerank call{static_cast<const uint16_t*>(input->data), static_cast<const RadPlanesHeader*>(weight->data),
         static_cast<const int32_t*>(candidates->data), static_cast<int32_t*>(indices->data),
         static_cast<float*>(values->data), pairs ? static_cast<float*>(pairs->data) : nullptr,
-        {input->stride[0], candidates->stride[0], indices->stride[0], values->stride[0], pairs ? pairs->stride[0] : 0}, available, int(offset)};
+        {input->stride[0], candidates->stride[0], indices->stride[0], values->stride[0], pairs ? pairs->stride[0] : 0}, available, int(offset), int(vocabulary)};
     joined_rerank<<<rows, 32, 0, reinterpret_cast<hipStream_t>(stream)>>>(call);
     return status();
 }

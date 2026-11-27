@@ -197,8 +197,8 @@ struct Weight {
     std::array<std::vector<uint8_t>, 2> packed;
     std::array<RadLayout, 2> layout{};
     std::vector<int8_t> decoded;
-    Weight(const RadKernelInfo* kernel, rad::RadFile& file, int rank, bool affine = false)
-        : columns(rank ? 512 : 768), plain(affine) {
+    Weight(const RadKernelInfo* kernel, rad::RadFile& file, int rank, bool affine = false, int world = 2)
+        : columns(world == 1 ? 1280 : rank ? 512 : 768), plain(affine) {
         if (plain) { load_affine(kernel, file, rank); return; }
         const auto* entry = file.find("blk.48.ffn_gate_up_shexp.weight"); REQUIRE(entry);
         REQUIRE_EQ(entry->shape[0], 1280); REQUIRE_EQ(entry->shape[1], 2560);
@@ -222,7 +222,7 @@ struct Weight {
                 rad_enc_plane_dims(&encoding.plane[plane], columns, 2560, &info.sel_rows[index], &info.sel_cols[index]);
             }
             rad::PlaneShare shares[RAD_ENC_MAX_PLANES]; std::string why;
-            const int shared = rad::weight_share(info, encoding, entry->rank, entry->shape, 2, rank, shares, &why);
+            const int shared = rad::weight_share(info, encoding, entry->rank, entry->shape, world, rank, shares, &why);
             if (shared) std::printf("I8_GATED_SHARE_ERROR %s\n", why.c_str());
             REQUIRE_EQ(shared, RAD_OK);
             std::vector<RadTensor> views;
@@ -399,13 +399,16 @@ TEST(r3d_i8_gated_actual_aql) {
     REQUIRE_EQ(file.open("/home/zihaomu/bigssd2/radiance_workspace/models/qwen3.8-next-flash-iqr-v4.rad"), RAD_OK);
     Queue first(0), second(1);
     uint64_t fixtures = 0, calls = 0, values = 0, exact_bytes = 0, rejects = 0;
-    for (bool affine : {false, true}) for (int parity : {0, 1}) for (int rank : {0, 1}) {
-        Weight weight(kernel, file, rank ^ parity, affine);
+    for (bool affine : {false, true}) for (int parity : {0, 1}) for (int topology : {0, 1, 2}) {
+        const bool full = topology == 2;
+        if (full && (parity || affine)) continue;
+        Weight weight(kernel, file, full ? 0 : topology ^ parity, affine, full ? 1 : 2);
         const int columns = weight.columns, width = columns / 2;
+        const int scratch_bytes = full ? 40960 : 24576;
         for (int rows : {1, 2, 3, 8, 16}) for (int padded : {0, 1}) for (bool optional : {false, true}) {
             const int input_pitch = 2560 + padded * 16, scale_pitch = 20 + padded * 4;
             const int output_pitch = width + padded * 16, output_scale_pitch = width / 128 + padded * 3;
-            Storage scratch(24576 + 384, RAD_MEM_DEVICE);
+            Storage scratch(scratch_bytes + 384, RAD_MEM_DEVICE);
             const size_t scratch_offset = 64 + (256 - (reinterpret_cast<uintptr_t>(scratch.allocation) + 64) % 256) % 256;
             void* scratch_pointer = static_cast<uint8_t*>(scratch.allocation) + scratch_offset;
             Storage packed_weight(weight.packed[0].size(), RAD_MEM_DEVICE), packed_scale(weight.packed[1].size(), RAD_MEM_DEVICE);
@@ -418,7 +421,7 @@ TEST(r3d_i8_gated_actual_aql) {
             const std::vector<RadParam> params{RAD_INT("M", 16), RAD_INT("N", columns), RAD_INT("K", 2560),
                 RAD_INT("group", 128), RAD_STR("dtype", "i8a8h"), RAD_STR("act", "silu")};
             RadArgs geometry{}; geometry.p = params.data(); geometry.n_p = params.size();
-            REQUIRE_EQ(kernel->scratch(&geometry), 24576);
+            REQUIRE_EQ(kernel->scratch(&geometry), scratch_bytes);
             for (int operand = 0; operand < 7; ++operand) { RadOpdDesc descriptor{}; REQUIRE_EQ(kernel->opd_shape(params.data(), params.size(), operand, &descriptor), RAD_OK); }
             std::vector<uint8_t> previous;
             for (int step = 0; step < 2; ++step) {
@@ -438,7 +441,7 @@ TEST(r3d_i8_gated_actual_aql) {
                     matrix(packed_scale.device(), weight.layout[1].dtype, columns, step ? 2560 : 20),
                     matrix(output.device(), RAD_I8, rows, width, output_pitch), matrix(output_scale.device(), RAD_F32, rows, width / 128, output_scale_pitch),
                     optional ? matrix(bf16.device(), RAD_BF16, rows, width, output_pitch) : RadTensor{}};
-                RadArgs args = geometry; args.t = tensors; args.n_t = !optional && step ? 6 : 7; args.scratch = scratch_pointer; args.scratch_bytes = 24576;
+                RadArgs args = geometry; args.t = tensors; args.n_t = !optional && step ? 6 : 7; args.scratch = scratch_pointer; args.scratch_bytes = scratch_bytes;
                 REQUIRE_EQ(kernel->launch(&args, stream), RAD_OK); ++calls;
                 RadTensor gemm_tensors[]{tensors[0], tensors[1], tensors[2], tensors[3], matrix(intermediate.device(), RAD_BF16, rows, columns)};
                 std::vector<RadParam> gemm_params = params; gemm_params.push_back(RAD_INT("impl", rows > 2 ? 1 : 2));
@@ -500,7 +503,7 @@ TEST(r3d_i8_gated_actual_aql) {
                     ++rejects;
                 };
                 reject([](auto& invalid, auto&, auto&) { invalid.scratch = nullptr; }, RAD_E_INVAL);
-                reject([](auto& invalid, auto&, auto&) { invalid.scratch_bytes = 24575; }, RAD_E_INVAL);
+                reject([&](auto& invalid, auto&, auto&) { invalid.scratch_bytes = scratch_bytes - 1; }, RAD_E_INVAL);
                 reject([](auto& invalid, auto&, auto&) { invalid.scratch = static_cast<uint8_t*>(invalid.scratch) + 1; }, RAD_E_INVAL);
                 reject([](auto& invalid, auto&, auto&) { invalid.n_t = 5; });
                 reject([](auto& invalid, auto&, auto&) { invalid.n_t = 8; });

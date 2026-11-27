@@ -81,17 +81,19 @@ int rerank_shape(const RadParam* params, int count, int operand, RadOpdDesc* out
     if (!params || !output || operand < 0 || operand > 5) return RAD_E_INVAL;
     const int64_t rows = rad_param_getdim(params, count, "M", 0);
     const int64_t offset = rad_param_geti(params, count, "vocab_off", 0);
+    const int64_t vocabulary = rad_param_geti(params, count, "n_vocab", 0);
+    const bool shard = vocabulary == 124160 && (offset == 0 || offset == 124160);
+    const bool full = vocabulary == 248320 && offset == 0;
     if (rows < 1 || rows > 32 || rad_param_geti(params, count, "R", 0) != 8 ||
-        rad_param_geti(params, count, "n_embd", 0) != 2560 ||
-        rad_param_geti(params, count, "n_vocab", 0) != 124160 || (offset != 0 && offset != 124160)) return RAD_E_SHAPE;
+        rad_param_geti(params, count, "n_embd", 0) != 2560 || (!shard && !full)) return RAD_E_SHAPE;
     *output = {};
     output->rank = 2;
     output->dtype = operand <= 1 ? RAD_BF16 : operand == 2 || operand == 3 ? RAD_I32 : RAD_F32;
-    output->shape[0] = operand == 1 ? 124160 : rows;
+    output->shape[0] = operand == 1 ? vocabulary : rows;
     output->shape[1] = operand == 0 || operand == 1 ? 2560 : operand == 5 ? 16 : 8;
     output->fill = RAD_FILL_NORMAL;
     output->idx_const = -1;
-    if (operand == 2) { output->fill = RAD_FILL_INDEX; output->idx_max = offset + 124160; }
+    if (operand == 2) { output->fill = RAD_FILL_INDEX; output->idx_max = offset + vocabulary; }
     return RAD_OK;
 }
 
@@ -230,7 +232,7 @@ int i8_gated_shape(const RadParam* params, int count, int operand, RadOpdDesc* o
     const int64_t columns = rad_param_geti(params, count, "N", 0);
     if (std::strcmp(rad_param_gets(params, count, "dtype", ""), "i8a8h")) return RAD_E_DTYPE;
     if (std::strcmp(rad_param_gets(params, count, "act", ""), "silu")) return RAD_E_UNSUPPORTED;
-    if (rows < 1 || rows > 16 || (columns != 512 && columns != 768)
+    if (rows < 1 || rows > 16 || (columns != 512 && columns != 768 && columns != 1280)
         || rad_param_geti(params, count, "K", 0) != 2560
         || rad_param_geti(params, count, "group", 128) != 128) return RAD_E_SHAPE;
     *output = {};
@@ -273,7 +275,7 @@ int i8_gated_unrelayout(const RadParam* params, int count, int operand, const Ra
     return r3dh_i8_rad_unrelayout(params, count, operand, encoding, selection, source, bytes, planes, plane_count);
 }
 
-const RadConstraint i8_gated_constraints[]{GE("M", 1), LE("M", 16), IN("N", "512 768"),
+const RadConstraint i8_gated_constraints[]{GE("M", 1), LE("M", 16), IN("N", "512 768 1280"),
     EQ("K", 2560), EQ("group", 128), IN("dtype", "i8a8h"), IN("act", "silu")};
 
 const RadConstraint mtp_constraints[]{PREFILL_TOKENS, EQ("n", 2560), EQ("hc", 4), EQ("ngroup", 4),
@@ -287,6 +289,8 @@ const RadConstraint hint_constraints[]{GE("M", 1), LE("M", 8), EQ("heads", 16),
     EQ("ngram", 3), IN("hist", "0 1")};
 const RadConstraint rerank_constraints[]{GE("M", 1), LE("M", 32), EQ("R", 8),
     EQ("n_embd", 2560), EQ("n_vocab", 124160), IN("vocab_off", "0 124160"), IN("dtype", "bf16")};
+const RadConstraint full_rerank_constraints[]{GE("M", 1), LE("M", 32), EQ("R", 8),
+    EQ("n_embd", 2560), EQ("n_vocab", 248320), EQ("vocab_off", 0), IN("dtype", "bf16")};
 
 RadKernelInfo kernel(const char* name, const char* operation, const char* family,
                      const char* dtypes, const RadConstraint* constraints, int count,
@@ -304,6 +308,14 @@ RadKernelInfo kernel(const char* name, const char* operation, const char* family
     result.n_constraints = count;
     result.launch = launch;
     result.opd_shape = operand_shape;
+    return result;
+}
+
+RadKernelInfo rerank_kernel(const char* name, const RadConstraint* constraints, int count) {
+    auto result = kernel(name, "logit_rerank", "moe", "bf16; certified joined head; i32 candidates; f32 scores and pairs",
+        constraints, count, r3d_rad_logit_rerank_strict, rerank_shape);
+    result.layout = r3d_layout_logits_head;
+    result.relayout = r3d_relayout_logits_head;
     return result;
 }
 
@@ -347,14 +359,8 @@ const auto& kernels() {
             RANGE(ids_constraints), r3dh_mtp_ple_rad_ngram_ids, nullptr),
         kernel("r3d_ngram_hint_i32", "ngram_hint", "ple", "i32 tokens and draft tail; i64 hash tables",
             RANGE(hint_constraints), r3dh_mtp_ple_ngram_hint, shape<4, 8>),
-        [] {
-            auto result = kernel("r3d_logit_rerank_joined_strict", "logit_rerank", "moe",
-                "bf16; certified joined head; i32 candidates; f32 scores and pairs",
-                RANGE(rerank_constraints), r3d_rad_logit_rerank_strict, rerank_shape);
-            result.layout = r3d_layout_logits_head;
-            result.relayout = r3d_relayout_logits_head;
-            return result;
-        }()
+        rerank_kernel("r3d_logit_rerank_joined_strict", RANGE(rerank_constraints)),
+        rerank_kernel("r3d_logit_rerank_full_joined_strict", RANGE(full_rerank_constraints))
     };
     return rows;
 }
