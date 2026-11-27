@@ -8218,6 +8218,10 @@ TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
     CHECK_EQ(x.f.pc.size(), 0ll);
     CHECK_EQ(x.f.pc.stats().dead, 19ll);
     CHECK_EQ(x.f.pc.stats().ckpt_dead, 1ll);           /* the tip, past the lost block */
+    /* The drop counter says where each went and why: the end to pressure, the rest as dead. */
+    CHECK_EQ(x.f.pc.stats().drop[kDropVram][kDropPressure], 1ll);
+    CHECK_EQ(x.f.pc.stats().drop[kDropVram][kDropDead], 19ll);
+    CHECK_EQ(x.f.pc.stats().drop[kDropToHost][kDropPressure], 0ll);
     CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
 }
 

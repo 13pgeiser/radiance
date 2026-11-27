@@ -227,6 +227,10 @@ void Metrics::sample(const SchedMetrics& m) {
     c_prefix_ckpt_expired_.advance_to(m.prefix_ckpt_expired);
     c_prefix_released_.advance_to(m.prefix_released);
     c_prefix_ckpt_released_.advance_to(m.prefix_ckpt_released);
+    c_prefix_ckpt_dead_.advance_to(m.prefix_ckpt_dead);
+    for (int f = 0; f < kDropFroms; ++f)
+        for (int w = 0; w < kDropWhys; ++w) c_kv_dropped_[f][w].advance_to(m.kv_dropped[f][w]);
+    c_preempted_tokens_.advance_to(m.preempted_tokens);
     c_ckpt_retired_.advance_to(m.prefix_ckpt_retired);
     c_ckpt_lru_.advance_to(m.prefix_ckpt_lru);
     c_ckpt_refused_.advance_to(m.prefix_ckpt_refused);
@@ -588,6 +592,35 @@ std::string Metrics::render() const {
                  c_prefix_released_.get());
         labelled("radiance:prefix_cache_released_total", "what", "snapshots",
                  c_prefix_ckpt_released_.get());
+        /* Every place KV left the cache or a running sequence, in tokens: one family, so a chart
+         * stacks where it went and why. `hit` is not a drop but its cost: attention-cached prompt
+         * tokens computed again because no snapshot let a hit resume from them. */
+        auto two = [&](const char* name, const char* from, const char* why, double v) {
+            w.out += name; w.out += base; w.out += ",from=\""; w.out += from;
+            w.out += "\",why=\""; w.out += why; w.out += "\"} "; w.out += num(v); w.out += '\n';
+        };
+        w.help("radiance:kv_dropped_tokens_total",
+               "Tokens of KV given up, by where they were (from: vram and host lose them, "
+               "vram_to_host only moves them off the card, running is a sequence preempted by "
+               "recompute whose KV the cache could not keep, hit is cached prompt computed again for want of a snapshot) and why "
+               "(pressure, reserve, ttl, release, dead: nothing could hit it, reset, preempt, "
+               "no_snapshot).", "counter");
+        for (int f = 0; f < kDropFroms; ++f)
+            for (int wy = 0; wy < kDropWhys; ++wy)
+                two("radiance:kv_dropped_tokens_total", drop_from_name(f), drop_why_name(wy),
+                    c_kv_dropped_[f][wy].get());
+        two("radiance:kv_dropped_tokens_total", "running", "preempt", c_preempted_tokens_.get());
+        two("radiance:kv_dropped_tokens_total", "hit", "no_snapshot", c_cut_tokens_.get());
+        w.help("radiance:kv_snapshots_dropped_total",
+               "Linear-state / sliding-window snapshots given up, by why: retention "
+               "(--checkpoint-policy), store_full, ttl, release (DELETE /sessions), dead (past a "
+               "block the cache lost).", "counter");
+        labelled("radiance:kv_snapshots_dropped_total", "why", "retention", c_ckpt_retired_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "store_full", c_ckpt_lru_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "ttl", c_prefix_ckpt_expired_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "release",
+                 c_prefix_ckpt_released_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "dead", c_prefix_ckpt_dead_.get());
         w.counter("radiance:prefix_cache_ckpt_refused_total",
                   "Checkpoints not written because every snapshot slot was in use by a restore "
                   "in the same step.", L, c_ckpt_refused_.get());

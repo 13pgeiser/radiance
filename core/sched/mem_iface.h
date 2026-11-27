@@ -262,6 +262,11 @@ struct IPrefixCache {
     /* Entries and snapshots a client released on purpose (release_session). */
     virtual int64_t released() const { return 0; }
     virtual int64_t ckpt_released() const { return 0; }
+    /* Entries given up from `from` for `why` (rad::DropFrom, rad::DropWhy), and an entry's tokens. */
+    virtual int64_t dropped(int from, int why) const { (void)from; (void)why; return 0; }
+    virtual int64_t entry_tokens() const { return 0; }
+    /* Snapshots PrefixCache::sweep_dead retired: past a block the cache lost, nothing reaches them. */
+    virtual int64_t ckpt_dead() const { return 0; }
 
     /* Forget one stored conversation now, by the client's label or the engine's session id
      * (PrefixCache::release_session). RAD_E_UNSUPPORTED from a cache without a session table. */
@@ -656,6 +661,12 @@ struct PCBinding final : IPrefixCache {
     int64_t ckpt_expired() const override { return m->stats().ckpt_expired; }
     int64_t released() const override { return m->stats().released; }
     int64_t ckpt_released() const override { return m->stats().ckpt_released; }
+    int64_t dropped(int from, int why) const override {
+        return from >= 0 && from < kDropFroms && why >= 0 && why < kDropWhys
+            ? m->stats().drop[from][why] : 0;
+    }
+    int64_t entry_tokens() const override { return m->block_size(); }
+    int64_t ckpt_dead() const override { return m->stats().ckpt_dead; }
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out) override {
         return m->release_session(label, id, keep_tokens, out);

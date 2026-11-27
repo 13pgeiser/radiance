@@ -2840,6 +2840,25 @@ TEST(a_preempted_request_publishes_its_prefix) {
     for (size_t i = before; i < f.pc.published.size(); ++i)
         if (f.pc.published[i].seq == b && f.pc.published[i].n_tokens >= 128) found = true;
     CHECK(found);
+    /* Published, so nothing is lost: the cache counts it if it later gives it up. */
+    CHECK_EQ(f.sch.metrics().preempted_tokens, 0);
+    f.commit_plain();
+    (void)a;
+}
+
+TEST(an_unpublished_preemption_counts_what_it_lost) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 60000;
+    f.cfg.prefix_cache = false;
+    CHECK_OK(f.start());
+    uint64_t a = f.submit(287, 64, /*priority=*/5);
+    uint64_t b = f.submit(128, 64, /*priority=*/0);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK(f.sch.metrics().preempted_tokens >= 128);
     f.commit_plain();
     (void)a;
 }

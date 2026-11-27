@@ -215,6 +215,35 @@ TEST(expert_hits_and_moves_need_a_tiered_model) {
     CHECK_EQ(of(r, "expIn"), 2.0);
 }
 
+/* KV given up a second, from /stats `kv_dropped`: one band per tier lost from, `dead` apart from
+ * whichever tier lost it, moves to the host apart from losses; a counter that went back is no
+ * negative rate. Snapshots by why. Without the objects, no figures. */
+TEST(kv_drops_are_rates_by_where_they_went_and_dead_is_its_own_band) {
+    json a = stats(7, 100, 2.2e9, 10), b = stats(7, 150, 3.3e9, 10);
+    CHECK(!has(History::model_row(b, &a, 1.0), "dropVram"));
+    auto drops = [](double vp, double vd, double th, double hp, double hd, double run, double hit) {
+        return json{ { "vram", { { "pressure", vp }, { "reserve", 0 }, { "dead", vd } } },
+                     { "vram_to_host", { { "pressure", th }, { "ttl", th } } },
+                     { "host", { { "pressure", hp }, { "dead", hd } } },
+                     { "running", { { "preempt", run } } },
+                     { "hit", { { "no_snapshot", hit } } } };
+    };
+    a["kv_dropped"] = drops(100, 10, 50, 0, 0, 0, 1000);
+    b["kv_dropped"] = drops(300, 50, 150, 40, 20, 64, 900);   /* `hit` went back */
+    a["snapshots_dropped"] = { { "retention", 1 }, { "store_full", 0 }, { "ttl", 0 }, { "release", 0 }, { "dead", 0 } };
+    b["snapshots_dropped"] = { { "retention", 3 }, { "store_full", 0 }, { "ttl", 0 }, { "release", 0 }, { "dead", 4 } };
+    const History::Row r = History::model_row(b, &a, 2.0);
+    CHECK_EQ(of(r, "dropVram"), 100.0);
+    CHECK_EQ(of(r, "dropDead"), 30.0);      /* (40 from VRAM + 20 from the host) / 2 s */
+    CHECK_EQ(of(r, "dropHost"), 20.0);
+    CHECK_EQ(of(r, "dropToHost"), 100.0);   /* every why of the move */
+    CHECK_EQ(of(r, "dropRun"), 32.0);
+    CHECK_EQ(of(r, "dropHit"), 0.0);
+    CHECK_EQ(of(r, "snapRet"), 1.0);
+    CHECK_EQ(of(r, "snapDead"), 2.0);
+    CHECK_EQ(of(r, "snapFull"), 0.0);
+}
+
 TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
     const json f = json::parse(R"({"models": [
         {"id": "a", "state": "resident", "cards": [0, 1], "vram_bytes_per_card": 1000},

@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#include "rad_core.h"
+
 #include <cstdint>
 
 namespace rad {
@@ -94,6 +96,12 @@ struct SchedMetricsCommon {
     int64_t hit_cut_resumed_below = 0;
     int64_t hit_cut_tokens = 0;
     int64_t prefix_restore_cuts = 0;
+    /* Tokens of KV given up, by DropFrom and DropWhy (radiance:kv_dropped_tokens_total), and
+     * tokens a running sequence lost to preemption by recompute (what it published stays). */
+    int64_t kv_dropped[kDropFroms][kDropWhys] = {};
+    int64_t preempted_tokens = 0;
+    /* Entries PrefixCache::sweep_dead gave up: cached KV nothing could hit. */
+    int64_t prefix_ckpt_dead = 0;
     int64_t checkpoints_written = 0;
 
     /* Exact cumulative token counts. */

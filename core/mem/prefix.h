@@ -474,6 +474,10 @@ public:
         /* Entries and snapshots sweep_dead gave up: cached KV past the deepest snapshot a lookup
          * can still reach, and snapshots past a block the cache lost. Nothing could hit them. */
         int64_t dead = 0, ckpt_dead = 0;
+        /* Every entry the cache gave up, by where it was and why, for one drop counter
+         * (radiance:kv_dropped_tokens_total): kDropVram and kDropHost lose the KV, kDropToHost
+         * only moves it off the card. In entries; an entry is block_size() tokens. */
+        int64_t drop[kDropFroms][kDropWhys] = {};
     };
     const Stats& stats() const { return stats_; }
 

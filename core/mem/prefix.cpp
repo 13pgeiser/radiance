@@ -674,6 +674,7 @@ void PrefixCache::drop_offdevice(const BlockHash& key) {
     if (it->second.in_lru) lru_.erase(it->second.lru);
     map_.erase(it);
     ++stats_.evictions;
+    ++stats_.drop[kDropHost][kDropPressure];
     /* A snapshot under the same key stays: no lookup reaches it past the missing block, and
      * retention or expiry retires it via retire_ckpt. It cannot be retired here because the tiers
      * call this holding their lock; sweep_dead retires it at the next step. */
@@ -755,6 +756,7 @@ int64_t PrefixCache::sweep_dead() {
             if (it != map_.end()) {
                 Entry& e = it->second;
                 if (e.in_lru && (shared_with_live(e) || held_.count(h) > 0)) break;
+                ++stats_.drop[e.in_lru ? kDropVram : kDropHost][kDropDead];
                 if (e.in_lru) {
                     lru_.erase(e.lru);
                     e.in_lru = false;
@@ -846,6 +848,7 @@ int64_t PrefixCache::evict_lru(int64_t n) {
             if (tiers_->droppable(h)) {
                 tiers_->drop_commit(h);
                 ++stats_.drops;
+                ++stats_.drop[kDropToHost][kDropPressure];
                 ++done;
                 continue;
             }
@@ -854,6 +857,7 @@ int64_t PrefixCache::evict_lru(int64_t n) {
         map_.erase(it);
         ++done;
         ++stats_.evictions;
+        ++stats_.drop[kDropVram][kDropPressure];
         dead_pending_ = true;
     }
     return done;
@@ -891,10 +895,12 @@ int64_t PrefixCache::trim_sparing(int64_t n_entries,
         if (keep && demotable_) {
             tiers_->drop_commit(h);
             ++stats_.drops;
+            ++stats_.drop[kDropToHost][kDropReserve];
         } else {
             if (tiers_) tiers_->forget(h);
             map_.erase(m);
             ++stats_.evictions;
+            ++stats_.drop[kDropVram][kDropReserve];
             dead_pending_ = true;
         }
         ++done;
@@ -934,6 +940,7 @@ int64_t PrefixCache::drop_clean(int64_t loan_goal) {
         lru_.erase(e.lru);
         e.in_lru = false;
         ++stats_.drops;
+        ++stats_.drop[kDropToHost][kDropReserve];
         tiers_->drop_commit(h);
         ++n;
     }
@@ -982,6 +989,7 @@ int64_t PrefixCache::drop_stragglers(int64_t loan_goal, bool recheck) {
         tiers_->forget(h);
         map_.erase(m);
         ++stats_.evictions;
+        ++stats_.drop[kDropVram][kDropReserve];
         dead_pending_ = true;
         ++n;
     }
@@ -1001,6 +1009,7 @@ void PrefixCache::clear() {
         if (kv.second.in_lru) release_blocks(kv.second);
         if (tiers_) tiers_->forget(kv.first);
         ++stats_.evictions;
+        ++stats_.drop[kv.second.in_lru ? kDropVram : kDropHost][kDropReset];
     }
     map_.clear();
     lru_.clear();
@@ -1271,6 +1280,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         /* The host copy goes with it: an expired entry is not demoted. */
         if (tiers_) tiers_->forget(h);
         map_.erase(it);
+        ++stats_.drop[kDropVram][kDropTtl];
         ++n;
     }
 
@@ -1283,6 +1293,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
             auto it = map_.find(h);
             if (it == map_.end() || it->second.in_lru) continue;
             map_.erase(it);
+            ++stats_.drop[kDropHost][kDropTtl];
             ++n;
         }
     }
@@ -1357,6 +1368,7 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
                     if (live_upto == 0) live_upto = b + 1;
                     continue;
                 }
+                ++stats_.drop[e.in_lru ? kDropVram : kDropHost][kDropRelease];
                 if (e.in_lru) {
                     lru_.erase(e.lru);
                     e.in_lru = false;

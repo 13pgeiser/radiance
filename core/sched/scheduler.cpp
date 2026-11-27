@@ -1771,6 +1771,8 @@ bool Scheduler::preempt_back() {
      * is published first: the recompute adopts it from the cache, and under pressure the cache gives
      * the blocks back (the newest entries last). */
     const bool published = publish_prefix(s);
+    /* Lost only when not published: published KV is the cache's now, counted if it gives it up. */
+    if (!published) m_.preempted_tokens += r.n_computed;
     kv_->preempt(r.id);
     drop_card(s);
     r.n_computed = 0;
@@ -4540,6 +4542,10 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_ckpt_expired = pc_->ckpt_expired();
                m.prefix_released = pc_->released();
                m.prefix_ckpt_released = pc_->ckpt_released();
+               for (int f = 0; f < kDropFroms; ++f)
+                   for (int w = 0; w < kDropWhys; ++w)
+                       m.kv_dropped[f][w] = pc_->dropped(f, w) * pc_->entry_tokens();
+               m.prefix_ckpt_dead = pc_->ckpt_dead();
                m.prefix_held_tokens = pc_->held_tokens(); }
     m.attn_hit_rate = m.prompt_tokens
         ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;

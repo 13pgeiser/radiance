@@ -603,6 +603,21 @@ inline bool weight_file_relaid(const Program& prog, const WeightInfo& w, int wor
 
 /* ================================================================== requests */
 
+/* Where prefix-cache KV went when the cache gave it up, and why (PrefixCache::Stats::drop,
+ * radiance:kv_dropped_tokens_total). kDropVram and kDropHost lose the KV; kDropToHost only moves
+ * it off the card. */
+enum DropFrom : int { kDropVram = 0, kDropToHost, kDropHost, kDropFroms };
+enum DropWhy  : int { kDropPressure = 0, kDropReserve, kDropTtl, kDropRelease, kDropDead,
+                      kDropReset, kDropWhys };
+inline const char* drop_from_name(int f) {
+    static const char* const n[] = { "vram", "vram_to_host", "host" };
+    return f >= 0 && f < kDropFroms ? n[f] : "?";
+}
+inline const char* drop_why_name(int w) {
+    static const char* const n[] = { "pressure", "reserve", "ttl", "release", "dead", "reset" };
+    return w >= 0 && w < kDropWhys ? n[w] : "?";
+}
+
 enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled };
 
 /* A chat reply's reasoning block by token id, so the engine can count and close it without
