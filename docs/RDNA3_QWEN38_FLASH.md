@@ -6,6 +6,9 @@ and [routed expert IQR gate/up #622](https://codeberg.org/StillDeadcode/radiance
 are already on `main`. This integration adds optimized decode/prefill and mapped expert rows
 alongside the upstream rows; W4NL down and mixed/protected experts were not part of #622.
 
+For W7900D serving performance, see the [TP1/TP2 by input length](#context-matrix)
+table (MTP0 and MTP3) and the [per-cell timing data](RDNA3_QWEN38_FLASH_CONTEXT.csv).
+
 libr3d runs the Qwen3.8 Flash Next IQR-V4 container (`qwen4exp_fp8`) on one or two Radeon PRO
 W7900D cards (gfx1100, 48 GiB per card). Other gfx1100 cards were not tested here. The
 `r3dh_ple_host` plugin keeps the FP8 PLE table (47.7 GiB) in host memory and gathers the rows
@@ -70,6 +73,48 @@ alone has no effect. The radix kernel requires wave32, one sequence, the paralle
 enabled, and a candidate width of 513 through 9216 columns. Other shapes retain the
 existing selector. Page IDs, tie order and counts are unchanged in both precision modes.
 
+<a id="context-matrix"></a>
+
+## Decode throughput by actual input length (2026-11-27)
+
+This sweep tests PR head `d114958` (runtime code `bd2ef7e`), with both opt-in QSA
+radix switches enabled and no development-branch MTP operator switches. TP1 used one
+48 GiB W7900D; TP2 used that card and a PCIe peer. Both used the same model, default
+tolerance arithmetic, i8 KV, one sequence, a 33,792-token limit, 512-token prefill
+chunks, and a 20 GiB host expert pool. TP2 used exact wire transport. The fixed
+context limit is not the input length: the rows below use actual server token counts.
+
+Server decode throughput (tokens/s):
+
+| Actual input tokens | TP1 MTP0 | TP1 MTP3 | TP2 MTP0 | TP2 MTP3 | TP2 MTP3 accepted/proposed |
+|---:|---:|:---:|---:|---:|---:|
+| 55 | 40.20 | N/A | 61.57 | 31.18 | 164/279 |
+| 71 | 39.12 | N/A | 61.38 | 38.98 | 184/222 |
+| 1024 | 39.07 | N/A | 58.78 | 40.56 | 184/213 |
+| 2016 | 38.28 | N/A | 56.20 | 40.67 | 185/210 |
+| 2064 | 38.22 | N/A | 56.03 | 41.82 | 188/204 |
+| 8192 | 36.58 | N/A | 56.38 | 32.62 | 167/264 |
+| 32768 | 35.69 | N/A | 54.87 | 40.03 | 186/213 |
+
+TP2 MTP0 had the highest decode throughput on all seven prompts. The
+[CSV](RDNA3_QWEN38_FLASH_CONTEXT.csv) includes both decode samples, prefill
+tokens/s, time to first token, total request time, draft counts, and hashes.
+
+The two short prompts are different chat tasks (55-token essay, 71-token code). The
+longer prompts are text completions. Every request generated 256 tokens, with zero
+prefix hits, temperature 0 and the same seed. Decode tokens/s excludes prefill (255
+post-first-token intervals). Each cell is the median of two requests after warming
+on that prompt. This is a small workload-specific comparison; speculative acceptance
+and decode speed depend on the text as well as its length. Repeats within each cell
+matched, but default tolerance arithmetic did not give identical text across TP1 and
+TP2 on six of the seven MTP0 prompts. Cross-topology rates compare equal input and
+output lengths, not necessarily identical output text.
+
+TP1 MTP3 is unavailable in this configuration: the model failed graph declaration
+before accepting requests. The loaded libraries lacked the reported W4NL `moe_gemm_q`
+and `gemm_nt_q_gated` forms at N=1280 and `logit_rerank` for the full 248320-token
+vocabulary at M=4. N/A means no serving measurement, not zero throughput.
+
 ## Historical TP1 measurements (original PR, not the current defaults)
 
 | configuration | tok/s |
@@ -95,8 +140,10 @@ format, so it is not a same-code comparison. These are whole-model numbers, not 
 
 ## 32K QSA selector comparison (2026-11-27)
 
-Source `bd2ef7e`, two peer-connected W7900D cards, one sequence, i8 KV, exact TP wire,
-default arithmetic, 512-token prefill chunks. Each arm used a fresh server, the same binary,
+This separate off/on test used a 16 GiB host expert pool; the topology and context sweep
+above used 20 GiB for both TP1 and TP2. Source `bd2ef7e`, two peer-connected W7900D
+cards, one sequence, i8 KV, exact TP wire, default arithmetic, 512-token prefill chunks.
+Each arm used a fresh server, the same binary,
 32,768 input tokens, 256 generated tokens, no prefix hits, one warm-up and two measured
 requests. Values are server medians; decode excludes prefill. At MTP0 only the single-row
 switch changed. At MTP3 single-row radix stayed on and only the four-row switch changed.
@@ -113,5 +160,6 @@ faster than MTP3 with radix enabled. This small comparison is not a general MTP 
 
 ## Limits
 
-- Default serving was checked on TP1 and TP2 without speculative decoding. The 32K MTP3
-  comparison covers only the TP2 workload above; it does not qualify TP1 MTP3 or larger batches.
+- Default serving was checked on TP1 and TP2 without speculative decoding. The TP2 MTP3
+  measurements cover only the listed single-sequence workloads; they do not qualify
+  TP1 MTP3, larger batches, or other gfx1100 cards.
