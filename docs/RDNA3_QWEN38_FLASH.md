@@ -48,8 +48,9 @@ expose both peer-accessible cards to the server, and leave the other settings ab
 
 ## Fast paths
 
-Kernel variants that give bit-identical output to the reference kernels are on by default;
-setting one of the variables in `libr3d/r3d_flags.h` to `0` selects the reference kernel.
+Most kernel variants that give bit-identical output to the reference kernels are on by default;
+the QSA radix selectors described below are opt-in. Setting an exact-path variable in
+`libr3d/r3d_flags.h` to `0` disables that path.
 `RAD_PRECISION=exact` disables floating-point reorderings even when an individual tolerance flag
 is set to `1`. The default is tolerance: eligible `RAD_LOGITS_WAVE`, `RAD_HC_FUSED`,
 `RAD_HC_DOWN_SPLIT`, `RAD_HC_UP_SPLIT`, and `RAD_ROUTER_REDUCE` paths are enabled unless set
@@ -61,6 +62,13 @@ to `0`. Other optional tolerance paths remain opt-in. See `libr3d/r3d_flags.h` f
 | `RAD_HC_DOWN_SPLIT`, `RAD_HC_UPMIX_FUSED` | hyper-connection down projection reduced in parallel over K |
 | `RAD_HC_NORM_INJECT_FUSED`, `RAD_HC_MATRIX_DOWN`, `RAD_HC_WMMA` | hyper-connection inject and down projection on WMMA |
 | `RAD_ATTN_SPLIT` | split-KV attention |
+
+For long-context QSA Top-512 page selection on gfx1100, set `RAD_QSA_SELECT_RADIX=1`
+for one query row. Also set `RAD_QSA_SELECT_RADIX4=1` to enable four independent rows
+(including four-row MTP verification). Both switches default to off; the four-row switch
+alone has no effect. The radix kernel requires wave32, one sequence, the parallel selector
+enabled, and a candidate width of 513 through 9216 columns. Other shapes retain the
+existing selector. Page IDs, tie order and counts are unchanged in both precision modes.
 
 ## Historical TP1 measurements (original PR, not the current defaults)
 
@@ -85,7 +93,25 @@ each precision mode used six counterbalanced dev/candidate pairs, two warm-up an
 Strata's earlier zero-draft TP2 result on these cards was 65.75 tok/s; its weights use a different
 format, so it is not a same-code comparison. These are whole-model numbers, not component gains.
 
+## 32K QSA selector comparison (2026-11-27)
+
+Source `bd2ef7e`, two peer-connected W7900D cards, one sequence, i8 KV, exact TP wire,
+default arithmetic, 512-token prefill chunks. Each arm used a fresh server, the same binary,
+32,768 input tokens, 256 generated tokens, no prefix hits, one warm-up and two measured
+requests. Values are server medians; decode excludes prefill. At MTP0 only the single-row
+switch changed. At MTP3 single-row radix stayed on and only the four-row switch changed.
+The separate development-branch MTP operator optimizations are not included.
+
+| TP2 depth | Changed selector | Decode off / on (tok/s) | Decode speedup | First token off / on (s) | Total off / on (s) |
+|---|---|---:|---:|---:|---:|
+| MTP0 | Single-row | 15.24 / 54.93 | 3.60x | 102.98 / 103.04 | 119.71 / 107.68 |
+| MTP3 | Four-row | 24.55 / 39.99 | 1.63x | 148.22 / 148.33 | 158.61 / 154.71 |
+
+Output text hashes matched within each pair. Both MTP3 arms accepted 186 of 213 proposed
+tokens per request. First-token latency did not improve; on this workload MTP0 remained
+faster than MTP3 with radix enabled. This small comparison is not a general MTP benchmark.
+
 ## Limits
 
-- Serving qualification covers TP1 and TP2 without speculative decoding. Declaration tests for
-  larger batches and MTP do not establish serving correctness or throughput for those modes.
+- Default serving was checked on TP1 and TP2 without speculative decoding. The 32K MTP3
+  comparison covers only the TP2 workload above; it does not qualify TP1 MTP3 or larger batches.
