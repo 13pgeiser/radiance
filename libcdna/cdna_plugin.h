@@ -153,6 +153,38 @@ int cdna_layout_gemm_nt_q_w4            (const RadParam*, int, int, const RadEnc
 int cdna_relayout_gemm_nt_q_w4          (const RadParam*, int, int, const RadEncoding*, const int*,
                                          const RadTensor*, int, void*, int64_t);
 
+/* cdna_vae2d.hip */
+int cdna_rad_conv2d_nhwc (const RadArgs*, RadStream);
+int cdna_rad_d2s_add     (const RadArgs*, RadStream);
+int cdna_rad_s2d_avg_add (const RadArgs*, RadStream);
+int cdna_rad_group_norm  (const RadArgs*, RadStream);
+int cdna_shape_conv2d_nhwc(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_d2s_add    (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_s2d_avg_add(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_group_norm (const RadParam*, int, int, RadOpdDesc*);
+
+/* cdna_attn_cross.hip */
+int cdna_rad_attn_cross(const RadArgs*, RadStream);
+int cdna_rad_attn_dense_mfma(const RadArgs*, RadStream);
+/* cdna_shapes.cpp */
+int cdna_shape_attn_cross         (const RadParam*, int, int, RadOpdDesc*);
+
+
+/* cdna_anima_ops.hip */
+int cdna_rad_gather_rows2   (const RadArgs*, RadStream);
+int cdna_rad_timestep_embed(const RadArgs*, RadStream);
+int cdna_rad_rms_mod       (const RadArgs*, RadStream);
+int cdna_rad_gate_add      (const RadArgs*, RadStream);
+int cdna_rad_chan_affine   (const RadArgs*, RadStream);
+int cdna_rad_l2norm_chan   (const RadArgs*, RadStream);
+int cdna_rad_to_rgba8      (const RadArgs*, RadStream);
+int cdna_rad_lane_gather   (const RadArgs*, RadStream);
+int cdna_rad_lane_store    (const RadArgs*, RadStream);
+int cdna_rad_randn_lanes   (const RadArgs*, RadStream);
+int cdna_rad_flow_euler    (const RadArgs*, RadStream);
+int cdna_rad_iota          (const RadArgs*, RadStream);
+int cdna_rad_cu_repeat     (const RadArgs*, RadStream);
+
 /* cdna_gemm_iqr.hip */
 int cdna_rad_gemm_nt_q_iqr        (const RadArgs*, RadStream);
 int64_t cdna_rad_gemm_nt_q_iqr_scratch(const RadArgs*);

@@ -29,6 +29,9 @@ set(CDNA_UNITS
   "cdna_gdn_recurrent|"
   "cdna_gdn_fused|"
   "cdna_gemm_iqr|"
+  "cdna_vae2d|"
+  "cdna_attn_cross|"
+  "cdna_anima_ops|"
 )
 
 set(CDNA_SRC "")

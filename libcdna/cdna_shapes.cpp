@@ -482,6 +482,25 @@ int cdna_shape_attn_dense(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     CDNA_PICK(list);
 }
 
+int cdna_shape_attn_cross(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    if (M <= 0 || hd <= 0 || gqa <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t S = 1;
+    const RadOpdDesc list[] = {
+        opd(D, M, gqa, hd),
+        opd(D, M, 1, hd),
+        opd(D, M, 1, hd),
+        opd_idx(S + 1, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd_idx(S + 1, 0, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+        opd(D, M, gqa, hd)
+    };
+    CDNA_PICK(list);
+}
+
 int cdna_shape_quant_act_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const uint32_t D = act_dt(p, n_p);

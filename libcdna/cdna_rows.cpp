@@ -407,6 +407,107 @@ static const RadOperandSpec oDflashConv[] = {
     { "out", RAD_OPD_OUT, 0 }
 };
 
+static const RadParamSpec pConvNhwc[] = {
+    P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("k"), P_INT("stride"), P_STR("pad"),
+    P_INT("up"), P_STR("dtype")
+};
+static const RadOperandSpec oConvNhwc[] = {
+    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pSpaceDepth[] = {
+    P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("ft"), P_STR("dtype")
+};
+static const RadOperandSpec oSpaceDepth[] = {
+    { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_INOUT, 0 }
+};
+static const RadParamSpec pGroupNorm[] = {
+    P_INT("M"), P_INT("n"), P_INT("groups"), P_F64("eps"), P_STR("act"), P_STR("dtype")
+};
+static const RadOperandSpec oGroupNorm[] = {
+    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
+    { "mod", RAD_OPD_IN, 1 }, { "stats", RAD_OPD_INOUT, 0 }, { "y", RAD_OPD_OUT, 0 }
+};
+
+static const RadParamSpec pAttnCross[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("gqa"), P_INT("causal"), P_STR("dtype"), P_F64O("scale")
+};
+static const RadOperandSpec oAttnCross[] = {
+    { "q",          RAD_OPD_IN,  0 },
+    { "k",          RAD_OPD_IN,  0 },
+    { "v",          RAD_OPD_IN,  0 },
+    { "cu_seqlens", RAD_OPD_IN,  0 },
+    { "cu_k",       RAD_OPD_IN,  0 },
+    { "out",        RAD_OPD_OUT, 0 }
+};
+
+
+/* --- image generation (Anima): libref/ref_registry.cpp's specs, slot for slot --- */
+static const RadParamSpec pTimestep[] = {
+    P_INT("M"), P_INT("n"), P_F64("scale"), P_F64("max_period"), P_INTO("round"),
+    P_F64O("clamp_min"), P_INTO("curve"), P_STR("dtype")
+};
+static const RadOperandSpec oTimestep[] = {
+    { "t", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 }, { "table", RAD_OPD_WEIGHT, 1 }
+};
+static const RadParamSpec pRmsMod[] = {
+    P_INT("M"), P_INT("n"), P_F64("eps"), P_INTO("gated"), P_STR("dtype"), P_F64O("wadd"),
+    P_INTO("norm_once"), P_STRO("norm")
+};
+static const RadOperandSpec oRmsMod[] = {
+    { "y", RAD_OPD_IN, 1 }, { "g", RAD_OPD_IN, 1 }, { "s", RAD_OPD_IN, 0 },
+    { "w", RAD_OPD_WEIGHT, 1 }, { "cu_seqlens", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
+    { "z", RAD_OPD_OUT, 0 }, { "colmap", RAD_OPD_IN, 1 }
+};
+static const RadParamSpec pGateAdd[] = {
+    P_INT("M"), P_INT("n"), P_STR("dtype"), P_STRO("act")
+};
+static const RadOperandSpec oGateAdd[] = {
+    { "y", RAD_OPD_IN, 0 }, { "g", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
+    { "x", RAD_OPD_INOUT, 0 }
+};
+static const RadParamSpec pChanAffine[] = {
+    P_INT("M"), P_INT("n"), P_STR("mul"), P_STR("add"), P_STR("mode"), P_STR("dtype"),
+    P_INTO("round")
+};
+static const RadParamSpec pL2Norm[] = {
+    P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype"), P_INTO("round_length")
+};
+static const RadOperandSpec oL2Norm[] = {
+    { "x", RAD_OPD_IN, 0 }, { "gamma", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pLane[] = {
+    P_INT("M"), P_INT("n"), P_INT("stride"), P_STR("dtype")
+};
+static const RadOperandSpec oLaneGather[] = {
+    { "src", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
+    { "y", RAD_OPD_OUT, 0 }
+};
+static const RadOperandSpec oLaneStore[] = {
+    { "src", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_INOUT, 0 }
+};
+static const RadOperandSpec oRandnLanes[] = {
+    { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
+    { "cu_seqlens", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_INOUT, 0 }
+};
+static const RadOperandSpec oFlowEuler[] = {
+    { "v", RAD_OPD_IN, 0 }, { "sigma", RAD_OPD_IN, 0 }, { "sigma_next", RAD_OPD_IN, 0 },
+    { "cfg", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
+    { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
+    { "inp_lat", RAD_OPD_IN, 1 }, { "inp_mask", RAD_OPD_IN, 1 }, { "state", RAD_OPD_INOUT, 0 },
+    { "preview", RAD_OPD_INOUT, 1 }
+};
+static const RadParamSpec pIota[] = {
+    P_INT("M"), P_INT("start"), P_INT("step"), P_INTO("period")
+};
+static const RadOperandSpec oIota[] = { { "y", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pCuRepeat[] = { P_INT("M"), P_INT("mult") };
+static const RadOperandSpec oCuRepeat[] = { { "len", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
+
+static const RadOperandSpec oGather2[] = {
+    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 }
+};
+
 static const RadParamSpec pLogitsVocab[] = {
     P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"), P_STR("dtype"), P_INT("vocab_offset"),
     P_INT("rows0"), P_INTO("rows1"), P_INTO("rows2"), P_INTO("rows3")
@@ -635,6 +736,62 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("dflash_conv", pDflashConv, oDflashConv,
            "DFlash2's grouped dynamic depthwise convolution: out[t][h] = sum over taps j, j == 0 or "
            "t % block_size >= j, of (base[j][h] + delta[t][j][h / group_size]) * x[t - j][h]."),
+    SCHEMA("conv2d_nhwc", pConvNhwc, oConvNhwc,
+           "an image convolution, channels innermost: x [Hin, Win * cin] and y [Hout, Wout * cout], "
+           "PyTorch's [cout, cin, k, k] weight and a bias; `up` 2 reads the input upsampled "
+           "nearest-neighbour; `pad` same, down or causal."),
+    SCHEMA("d2s_add", pSpaceDepth, oSpaceDepth,
+           "y [2H, 2W * cout] += x [H, W * cin] repeated and dealt into 2x2 blocks."),
+    SCHEMA("s2d_avg_add", pSpaceDepth, oSpaceDepth,
+           "y [H, W * cout] += the 2x2 blocks of x dealt into channels and averaged in groups."),
+    SCHEMA("group_norm", pGroupNorm, oGroupNorm,   
+           "PyTorch's GroupNorm over all M rows, f32 statistics, optional mod and silu."),
+    SCHEMA("attn_cross", pAttnCross, oAttnCross,
+           "attn_dense with each entry's keys a run of their own (cu_k), causal counted from each run's start."),
+
+    /* --- image generation (Anima) --- */
+    SCHEMA("timestep_embed", pTimestep, oTimestep,
+           "the sinusoidal timestep embedding, [cos | sin] of t' * exp(-ln(max_period) * i / (n/2)) with "
+           "t' = scale * t; `round` 1 takes t through bf16 at scale and back first, as diffusers' "
+           "pipeline hands it to its transformer. With `curve` > 0 and a `table` [curve, n] f32 operand: "
+           "y[m] = table sampled at clamp01(max(t[m], clamp_min)) * (curve - 1), lerped between the two "
+           "rows around that position -- a precomputed adaln time-embedding curve."),
+    SCHEMA("rms_mod", pRmsMod, oRmsMod,
+           "a DiT's adaptive RMS norm with a shift: with `gated` 1 first x = bf16(x + bf16(g[seq] * y)) "
+           "(no tanh), stored; then n1 = bf16(x * rsqrt(mean(x^2) + eps)), n2 = bf16(n1 * w), "
+           "m = bf16(n2 * bf16(1 + scale[seq])), z = bf16(m + shift[seq]), `s` [n_seq, >= 2n] holding "
+           "[shift | scale] at its own pitch."),
+    SCHEMA("gate_add", pGateAdd, oGateAdd,
+           "x = bf16(x + bf16(bf16(tanh(g[seq])) * y)): a residual added through its sequence's gate row; "
+           "with `act` none the gate is g itself, x = bf16(x + bf16(g[seq] * y))."),
+    SCHEMA("lane_gather", pLane, oLaneGather,
+           "y[cu[e] + k] = src[lane[e] * stride + k]: each entry's rows out of its lane of a per-image "
+           "state."),
+    SCHEMA("lane_store", pLane, oLaneStore,
+           "dst[l * stride + k] = src[k] for every lane l listed: one source's rows into several lanes."),
+    SCHEMA("randn_lanes", pLane, oRandnLanes,
+           "an image's first step: its lane's rows become its seed's standard-normal stream "
+           "(abi/rad_philox.h), element (k, c) the stream's k * n + c; entries without flag 1 are left."),
+    SCHEMA("flow_euler", pLane, oFlowEuler,
+           "one Euler step of a flow-matching sampler per entry that moves a lane: guidance against the "
+           "paired entry, x' = bf16(x + bf16(bf16(sigma_next - sigma) * v)), a preview of the clean "
+           "latent with flag 4, the kept region of a repaint restored with flag 2 (docs/OPS.md)."),
+    SCHEMA("chan_affine", pChanAffine, oUnary,
+           "a per-channel affine from two parameter lists of n values (rounded to bf16): `fma` is "
+           "bf16(bf16(x * mul) + add), `inv` bf16(bf16(x - add) / mul). `round` 0 keeps the lists and "
+           "the arithmetic in f32, rounded once into y: rd(f32(x * mul) + add), rd(f32(x - add) / mul)."),
+    SCHEMA("l2norm_chan", pL2Norm, oL2Norm,
+           "each row normalised to unit L2 (eps 1e-12), times sqrt(n), times gamma -- three bf16 roundings "
+           "-- then `act` none or silu: an image decoder's channel norm."),
+    SCHEMA("to_rgba8", pMnDtype, oUnary,
+           "decoded pixels in [-1, 1] to bytes as diffusers' postprocess makes them: "
+           "round(clamp(bf16(bf16(clamp(x) / 2) + 0.5), 0, 1) * 255), u8 out."),
+    SCHEMA("iota", pIota, oIota,
+           "y[i] = start + i * step over y's elements, or start + (i % period) * step with `period`."),
+    SCHEMA("cu_repeat", pCuRepeat, oCuRepeat,
+           "bounds of equal sequences, y[j] = j * len[0] * mult over y's elements."),
+    SCHEMA("gather_rows2", pMnDtype, oGather2,
+           "y[i] = idx[i] >= 0 ? a[idx[i]] : b[-1 - idx[i]]: a sequence assembled from two sources."),
     SCHEMA("logits_gemm_vocab", pLogitsVocab, oLogitsVocab,
            "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of "
            "the vocabulary's rows: class i is a weight of rows<i> rows on this rank (w<i> its "
@@ -932,6 +1089,25 @@ static const RadConstraint cGemmQMxfp4a8[] = {
 static const RadConstraint cDflashConv[] = {
     C_IN("dtype", "bf16 f16"), C_GE("T", 1), C_GE("taps", 1), C_GE("group_size", 1)
 };
+static const RadConstraint cConvNhwc[]  = { C_IN("dtype", "bf16") };
+static const RadConstraint cSpaceDepth[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cGroupNorm[] = { C_IN("dtype", "bf16 f32"), C_LE("groups", 256) };
+/* head_dim 64, 128, 192 or 256 (the kernel's templates); anything else is rejected at launch. */
+static const RadConstraint cAttnCrossBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("head_dim", 64), C_LE("head_dim", 256), C_DIV("head_dim", 64),
+    C_GE("gqa", 1), C_LE("causal", 1)
+};
+
+/* Anima's small ops (cdna_anima_ops.hip). */
+static const RadConstraint cGenBf16[]     = { C_IN("dtype", "bf16"), C_GE("n", 1) };
+static const RadConstraint cGenBf16F32[]  = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
+/* rms_mod holds the row in LDS as f32: n <= 8192. */
+static const RadConstraint cGenRmsMod[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_LE("n", 8192) };
+/* chan_affine's two lists travel by value (radiance's 768-byte argument slot): 64 floats each. */
+static const RadConstraint cGenAffine[]   = { C_IN("dtype", "bf16 f32"), C_GE("n", 1), C_LE("n", 64) };
+static const RadConstraint cGenLaneAny[]  = { C_GE("n", 1), C_GE("stride", 1) };
+static const RadConstraint cGenLaneFlt[]  = { C_IN("dtype", "bf16 f32"), C_GE("n", 1), C_GE("stride", 1) };
+static const RadConstraint cGenLaneAny2[] = { C_GE("n", 1) };
 static const RadConstraint cGemmQW4a16M64[] = {
     C_IN("dtype", "w4a16_asym"), C_EQ("group", 128),
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_GE("N", 1)
@@ -1721,6 +1897,129 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLogitsVocabIqr), NOTUNE,
       nullptr, nullptr, cdna_rad_logits_gemm_vocab_iqr, cdna_rad_logits_gemm_vocab_iqr_scratch,
       cdna_layout_vocab_iqr, cdna_relayout_vocab_iqr, nullptr, cdna_unrelayout_vocab_iqr },
+
+    /* ---- cdna_anima_ops.hip ---- */
+
+    /* --- image generation (Anima), cdna_anima_ops.hip --- */
+    { "timestep_embed", "timestep_embed", "elem",
+      "sinusoidal timestep embedding (double transcendentals rounded once), or the curve table form",
+      "any M, row pitch honoured", "f32 t, bf16 or f32 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenBf16F32), NOTUNE,
+      nullptr, nullptr, cdna_rad_timestep_embed, nullptr, nullptr, nullptr, nullptr },
+    { "rms_mod_bf16", "rms_mod", "norm",
+      "gated residual then modulated rms / layer / no norm with shift and scale rows: a workgroup a row",
+      "n <= 8192, any n; s and g column slices at their own pitch; optional colmap",
+      "bf16 rows, gain and table, fp32 sums",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenRmsMod), NOTUNE,
+      nullptr, nullptr, cdna_rad_rms_mod, nullptr, nullptr, nullptr, nullptr },
+    { "gate_add_bf16", "gate_add", "elem",
+      "x += act(gate row) * y, the reference's roundings, act tanh or none",
+      "any M and n, row pitches honoured", "bf16",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_gate_add, nullptr, nullptr, nullptr, nullptr },
+    { "chan_affine", "chan_affine", "elem",
+      "a per-channel affine from parameter lists; `round` 0 keeps the lists and arithmetic f32",
+      "n <= 128, row pitches honoured", "bf16 or f32 x and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenAffine), NOTUNE,
+      nullptr, nullptr, cdna_rad_chan_affine, nullptr, nullptr, nullptr, nullptr },
+    { "l2norm_chan_bf16", "l2norm_chan", "norm",
+      "unit-L2 channel norm, scaled, optional silu: a wave a pixel",
+      "any n, row pitches honoured", "bf16 x and y, bf16 or f32 gamma",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_l2norm_chan, nullptr, nullptr, nullptr, nullptr },
+    { "to_rgba8_bf16", "to_rgba8", "elem", "decoded pixels to bytes",
+      "any M and n, row pitches honoured", "bf16 in, u8 out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_to_rgba8, nullptr, nullptr, nullptr, nullptr },
+    { "lane_gather", "lane_gather", "elem", "each entry's rows out of its lane",
+      "any n, row pitches honoured; 16/8/4/2/1-byte copies", "any dtype, src and y alike",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenLaneAny), NOTUNE,
+      nullptr, nullptr, cdna_rad_lane_gather, nullptr, nullptr, nullptr, nullptr },
+    { "lane_store", "lane_store", "elem", "one source's rows into several lanes",
+      "any n, row pitches honoured; 16/8/4/2/1-byte copies", "any dtype, src and dst alike",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenLaneAny), NOTUNE,
+      nullptr, nullptr, cdna_rad_lane_store, nullptr, nullptr, nullptr, nullptr },
+    { "randn_lanes", "randn_lanes", "elem",
+      "a lane's rows from its seed's Philox normal stream, bit-identical to libref's",
+      "any n, row pitch honoured", "bf16 or f32 lanes; i32 flags/lane/cu, u32 seed",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenLaneFlt), NOTUNE,
+      nullptr, nullptr, cdna_rad_randn_lanes, nullptr, nullptr, nullptr, nullptr },
+    { "flow_euler", "flow_euler", "elem",
+      "a flow-matching Euler step with guidance, preview and repaint",
+      "any n, row pitches honoured", "bf16 or f32 v/state/preview/inp alike; f32 scalars and mask",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenLaneFlt), NOTUNE,
+      nullptr, nullptr, cdna_rad_flow_euler, nullptr, nullptr, nullptr, nullptr },
+    { "iota", "iota", "elem", "an arithmetic index sequence", "contiguous", "i32 or i64",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, nullptr, 0, NOTUNE,
+      nullptr, nullptr, cdna_rad_iota, nullptr, nullptr, nullptr, nullptr },
+    { "cu_repeat", "cu_repeat", "elem", "bounds of equal sequences from a device length",
+      "contiguous", "i32 or i64",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, nullptr, 0, NOTUNE,
+      nullptr, nullptr, cdna_rad_cu_repeat, nullptr, nullptr, nullptr, nullptr },
+
+    { "gather_rows2", "gather_rows2", "elem", "rows from two sources by a signed index",
+      "any M and n; one block a row, or one block in order when b is y",
+      "2- or 4-byte rows, i32 or i64 idx",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGenLaneAny2), NOTUNE,
+      nullptr, nullptr, cdna_rad_gather_rows2, nullptr, nullptr, nullptr, nullptr },
+
+    /* ---- cdna_attn_cross.hip ---- */
+    { "attn_cross_bf16", "attn_cross", "attn",
+      "unpaged varlen cross attention, keys a run of their own per entry (cu_k), MFMA flash attention",
+      "head_dim 64/128/192/256, any gqa, causal or non-causal (from each run's start)",
+      "bf16 q, k, v and out, i32 cu_seqlens and cu_k, f16 MFMA products, fp32 softmax",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cAttnCrossBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_cross, nullptr, nullptr, nullptr, cdna_shape_attn_cross },
+
+    /* Optional, ahead of attn_dense_bf16 (higher priority wins): the same constraints as the scalar
+     * row; the launcher itself hands window / window_right / block / cu_div != 1 / head_dim not in
+     * {64,128,192,256} / non-bf16 to cdna_rad_attn_dense, so it is a strict superset. */
+    { "attn_dense_mfma_bf16", "attn_dense", "attn",
+      "unpaged varlen attention over cu_seqlens segments, MFMA flash attention (scalar fallback)",
+      "head_dim 64/128/192/256 MFMA without window/block/cu_div; else the scalar kernel (head_dim <= 512)",
+      "bf16 q, k, v and out, i32 cu_seqlens, f16 MFMA products, fp32 softmax",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,
+      ROW(cAttnDenseBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_dense_mfma, nullptr, nullptr, nullptr, cdna_shape_attn_dense },
+
+    /* ---- cdna_vae2d.hip ---- */
+    { "conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
+      "an image convolution as an implicit GEMM on the bf16 MFMA over (tap, cin), the weight read as "
+      "stored ([cout][cin][k][k]); nearest-2x upsampling, same/down/causal padding and stride folded "
+      "into per-thread receptive-field offsets",
+      "k 1 or 3 with cin % 8 == 0: 128 or 256 pixels x 192/128/96/64/16 output channels a block, "
+      "8 (k 3) or 32 (k 1) input channels a K stage; anything else a direct kernel; x and y row "
+      "pitches honoured (y may be a column slice)",
+      "bf16 image, weight and bias, fp32 accumulate, bias after the product, one RTNE rounding",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cConvNhwc), NOTUNE,
+      nullptr, nullptr, cdna_rad_conv2d_nhwc, nullptr, nullptr, nullptr, cdna_shape_conv2d_nhwc },
+
+    { "d2s_add_bf16", "d2s_add", "elem",
+      "an upsampling shortcut added in (Wan's DupUp3D on one frame)",
+      "any M, row pitches honoured; a thread an output element",
+      "bf16, the add f32 rounded once",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cSpaceDepth), NOTUNE,
+      nullptr, nullptr, cdna_rad_d2s_add, nullptr, nullptr, nullptr, cdna_shape_d2s_add },
+
+    { "s2d_avg_add_bf16", "s2d_avg_add", "elem",
+      "a downsampling shortcut added in (Wan's AvgDown3D on one frame)",
+      "any M, row pitches honoured; a thread an output element",
+      "bf16, the group sum f32, libref's two roundings",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cSpaceDepth), NOTUNE,
+      nullptr, nullptr, cdna_rad_s2d_avg_add, nullptr, nullptr, nullptr, cdna_shape_s2d_avg_add },
+
+    { "group_norm_bf16", "group_norm", "norm",
+      "GroupNorm over all rows in three launches: per-part (count, mean, M2), their merge to mean "
+      "and rstd, then the affine, modulation and SiLU",
+      "n % groups == 0, groups <= 256, M n / groups < 2^31; row pitches honoured, y may alias x",
+      "bf16 or f32 rows, bf16 or f32 gain, bias and modulation, f32 statistics",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cGroupNorm), NOTUNE,
+      nullptr, nullptr, cdna_rad_group_norm, nullptr, nullptr, nullptr, cdna_shape_group_norm },
 
     /* ---- cdna_gemm_q.hip ---- */
     { "gemm_nt_q_i8a8_m16", "gemm_nt_q", "gemm",
