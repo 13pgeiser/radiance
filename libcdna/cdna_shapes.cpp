@@ -135,6 +135,73 @@ int cdna_shape_rmsnorm_quant_fp8(const RadParam* p, int n_p, int operand, RadOpd
     CDNA_PICK(list);
 }
 
+int cdna_shape_rmsnorm_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0 || (n % 128) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = n / 128;
+    const RadOpdDesc list[] = {
+        opd(D, M, n), opd(D, M, n), opd(D, n),
+        opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, ng),
+        opd(D, M, n), opd(D, n), opd(D, 1)
+    };
+    CDNA_PICK(list);
+}
+
+int cdna_shape_gelu_mul_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0 || (n % 128) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = n / 128;
+    const RadOpdDesc list[] = {
+        opd(D, M, 2 * n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, ng),
+        opd(D, M, n)
+    };
+    CDNA_PICK(list);
+}
+
+int cdna_shape_qkv_norm_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t nq  = gi(p, n_p, "n_head", 0);
+    const int64_t nkv = gi(p, n_p, "n_head_kv", 0);
+    if (M <= 0 || hd <= 0 || nkv <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, (nq ? nq : nkv) * hd),
+        opd((uint32_t)RAD_BF16, M, nkv * hd),
+        opd((uint32_t)RAD_BF16, M, nkv * hd),
+        opd_idx(M, 32768),
+        opd((uint32_t)RAD_F32, hd),
+        opd((uint32_t)RAD_F32, hd)
+    };
+    CDNA_PICK(list);
+}
+
+int cdna_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    if (operand < 6) return cdna_shape_qkv_norm_rope(p, n_p, operand, out);
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t kvh = gi(p, n_p, "n_head_kv", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || hd <= 0 || kvh <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t nb = (M + bs - 1) / bs + 2;
+    const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : kv;
+    const int64_t rowe = (KV == (uint32_t)RAD_I8) ? (2 * hd + 4) : (2 * hd);
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd_idx(M, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd(KV, nb, kvh, bs, rowe)
+    };
+    CDNA_PICK(list);
+}
+
 int cdna_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const uint32_t D = act_dt(p, n_p);

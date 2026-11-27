@@ -108,6 +108,48 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
     /* Query position in the KV cache: the q_seq_len queries occupy the last q_seq_len positions of kv_len. */
     const int q_pos  = (kv_len - q_seq_len) + qi;
 
+    /* Determine the active page range `[win_lo, win_hi)` across the queries in this workgroup,
+     * and then partition `[win_lo, win_hi)` across `num_splits`. */
+    const int total_blocks = (kv_len + kBlockSize - 1) / kBlockSize;
+    int win_lo = 0, win_hi = total_blocks;
+    {
+        const int qi_min = qg_base / GQA;
+        const int qi_max = ((qg_base + kSubWaves - 1 < total_qg) ? (qg_base + kSubWaves - 1) : (total_qg - 1)) / GQA;
+        const int q_pos_min = (kv_len - q_seq_len) + qi_min;
+        const int q_pos_max = (kv_len - q_seq_len) + qi_max;
+        if (window > 0) {
+            const int min_k = q_pos_min - window + 1;
+            if (min_k > 0) {
+                const int w_lo = min_k / kBlockSize;
+                if (w_lo > win_lo) win_lo = w_lo;
+            }
+        }
+        if (causal) {
+            const int c_hi = (q_pos_max / kBlockSize) + 1;
+            if (c_hi < win_hi) win_hi = c_hi;
+        } else if (window > 0 && !ahead) {
+            const int max_k = q_pos_max + window - 1;
+            const int w_hi  = (max_k / kBlockSize) + 1;
+            if (w_hi < win_hi) win_hi = w_hi;
+        }
+    }
+    int blk_lo = win_lo, blk_hi = win_hi;
+    if (num_splits > 1) {
+        const int win_blocks  = (win_hi > win_lo) ? (win_hi - win_lo) : 0;
+        const int b_per_split = (win_blocks + num_splits - 1) / num_splits;
+        blk_lo = win_lo + split_id * b_per_split;
+        blk_hi = blk_lo + b_per_split;
+        if (blk_hi > win_hi) blk_hi = win_hi;
+        if (blk_lo >= blk_hi) {
+            if (sw_active && hlane == 0) {
+                const int n_head_q = n_head_kv * GQA;
+                const long long row_idx = ((long long)q_tok * n_head_q + h_q) * num_splits + split_id;
+                partial_lse[row_idx] = -INFINITY;
+            }
+            return;
+        }
+    }
+
     /* Load this subwave's query vector into registers, pre-scaled by sm_scale and packed as f16x2
      * (`qp_f16[NC][2]`) so the inner loop can use `dot2_f16x2` (`v_dot2_f32_f16`). */
     uint32_t qp_f16[NC][2];
@@ -129,37 +171,6 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
 
     const float k_sc = (KV_KIND == 1 && k_descale) ? k_descale[0] : 1.0f;
     const float v_sc = (KV_KIND == 1 && v_descale) ? v_descale[0] : 1.0f;
-
-    /* Determine the page range `[blk_lo, blk_hi)` for this block and split. */
-    const int total_blocks = (kv_len + kBlockSize - 1) / kBlockSize;
-    int blk_lo = 0, blk_hi = total_blocks;
-    if (num_splits > 1) {
-        const int b_per_split = (total_blocks + num_splits - 1) / num_splits;
-        blk_lo = split_id * b_per_split;
-        blk_hi = blk_lo + b_per_split;
-        if (blk_hi > total_blocks) blk_hi = total_blocks;
-    } else {
-        /* Tighten page bounds across the active queries in this workgroup. */
-        const int qi_min = qg_base / GQA;
-        const int qi_max = ((qg_base + kSubWaves - 1 < total_qg) ? (qg_base + kSubWaves - 1) : (total_qg - 1)) / GQA;
-        const int q_pos_min = (kv_len - q_seq_len) + qi_min;
-        const int q_pos_max = (kv_len - q_seq_len) + qi_max;
-        if (window > 0) {
-            const int min_k = q_pos_min - window + 1;
-            if (min_k > 0) {
-                const int w_lo = min_k / kBlockSize;
-                if (w_lo > blk_lo) blk_lo = w_lo;
-            }
-        }
-        if (causal) {
-            const int c_hi = (q_pos_max / kBlockSize) + 1;
-            if (c_hi < blk_hi) blk_hi = c_hi;
-        } else if (window > 0 && !ahead) {
-            const int max_k = q_pos_max + window - 1;
-            const int w_hi  = (max_k / kBlockSize) + 1;
-            if (w_hi < blk_hi) blk_hi = w_hi;
-        }
-    }
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
@@ -291,8 +302,12 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
     const int n_head_q = n_head_kv * GQA;
     if (num_splits > 1) {
         const long long row_idx = ((long long)q_tok * n_head_q + h_q) * num_splits + split_id;
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        const float lse   = (l_i > 0.0f) ? (m_i + logf(l_i)) : -INFINITY;
+        if (l_i <= 0.0f) {
+            if (hlane == 0) partial_lse[row_idx] = -INFINITY;
+            return;
+        }
+        const float inv_l = 1.0f / l_i;
+        const float lse   = m_i + logf(l_i);
         if (hlane == 0) partial_lse[row_idx] = lse;
         float* po = partial_o + row_idx * HD;
 #pragma unroll
@@ -449,8 +464,7 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     const int max_blocks_per_seq = (int)cdna_dim(BT, 1);
     if (num_seqs <= 0 || max_blocks_per_seq <= 0 || cdna_numel(Seq) < num_seqs)
         return CDNA_NO(RAD_E_SHAPE);
-    const int q_len_param = CU ? (int)cdna_geti_or(a, "q_len", (total_q + num_seqs - 1) / num_seqs)
-                               : (int)(total_q / num_seqs);
+    const int q_len_param = (int)((total_q + num_seqs - 1) / num_seqs);
     if (!CU && (long long)num_seqs * q_len_param != total_q)
         return CDNA_NO(RAD_E_SHAPE);
 
@@ -465,15 +479,15 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
 
     float* partial_o   = nullptr;
     float* partial_lse = nullptr;
-    if (num_splits > 1) {
+    while (num_splits > 1) {
         const long long need_rows = total_q * n_head_q * num_splits;
         const int64_t need_bytes  = need_rows * (HD + 1) * (int64_t)sizeof(float);
-        if (!a->scratch || a->scratch_bytes < need_bytes) {
-            num_splits = 1;
-        } else {
+        if (a->scratch && a->scratch_bytes >= need_bytes) {
             partial_o   = (float*)a->scratch;
             partial_lse = partial_o + need_rows * HD;
+            break;
         }
+        num_splits /= 2;
     }
 
     const int max_q_per_seq = CU ? (int)total_q : q_len_param;

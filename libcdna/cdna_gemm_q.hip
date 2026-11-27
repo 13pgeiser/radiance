@@ -63,50 +63,62 @@ struct WScaleZero {
     int s_col_shift;  /* 7 for group 128, 8 for group 256 */
 };
 
-__device__ __forceinline__ bool dev_role_eq(const char* a, const char* b)
+/* Role names this reader needs, as the little-endian u64 of their first 8 bytes and the mask of
+ * the bytes up to and including the NUL ("scale\0", "scale.1\0", "zero\0"). */
+__device__ __forceinline__ bool dev_role_is(uint64_t w, uint64_t name, int len_with_nul)
 {
-    for (int i = 0; i < RAD_ENC_STR; ++i) {
-        if (a[i] != b[i]) return false;
-        if (a[i] == '\0') return true;
-    }
-    return true;
+    const uint64_t mask = (len_with_nul >= 8) ? ~0ull : ((1ull << (8 * len_with_nul)) - 1ull);
+    return (w & mask) == name;
 }
 
+/* Fills the scale/zero view from a joined rad.planes blob. Every thread runs it, so it is kept to
+ * two dependent load rounds (header, then every entry's role word, dtype and geometry at once)
+ * instead of a byte-by-byte string compare per entry. */
+static_assert(sizeof(RadPlanesHeader) % 8 == 0 && sizeof(RadPlanesEntry) % 8 == 0,
+              "ws_resolve_dev reads each role as one aligned u64");
 __device__ __forceinline__ void ws_resolve_dev(WScaleZero& ws)
 {
     if (!ws.joined_base) return;
     const uint8_t* base = ws.joined_base;
     const RadPlanesHeader* ph = (const RadPlanesHeader*)base;
-    if (ph->magic != RAD_PLANES_MAGIC || ph->n_planes < 1 || ph->n_planes > RAD_ENC_MAX_PLANES)
-        return;
+    const uint32_t magic = ph->magic;
+    const int n_planes = ph->n_planes;
+    if (magic != RAD_PLANES_MAGIC || n_planes < 1 || n_planes > RAD_ENC_MAX_PLANES) return;
     const RadPlanesEntry* entries = (const RadPlanesEntry*)(base + sizeof(RadPlanesHeader));
-    for (int i = 0; i < ph->n_planes; ++i) {
+    constexpr uint64_t kScale  = 0x0000656c616373ull;          /* "scale\0" */
+    constexpr uint64_t kScale1 = 0x00312e656c616373ull;        /* "scale.1\0" */
+    constexpr uint64_t kZero   = 0x000000006f72657aull;        /* "zero\0" */
+#pragma unroll
+    for (int i = 0; i < RAD_ENC_MAX_PLANES; ++i) {
+        if (i >= n_planes) break;
         const RadPlanesEntry& e = entries[i];
+        const uint64_t w = *(const uint64_t*)e.role;
+        const uint32_t dt = e.dtype;
         const uint8_t* ptr = base + e.offset;
-        if (dev_role_eq(e.role, "scale")) {
+        if (dev_role_is(w, kScale, 6)) {
             ws.scale       = ptr;
             ws.s_row_bytes = e.row_bytes;
             ws.s_row_shift = (e.block[0] == 128) ? 7 : 0;
-            if      (e.dtype == RAD_U8)   ws.sdt = -1;
-            else if (e.dtype == RAD_BF16) ws.sdt = 0;
-            else if (e.dtype == RAD_F16)  ws.sdt = 1;
-            else                          ws.sdt = 2;
-        } else if (dev_role_eq(e.role, "scale.1")) {
+            if      (dt == RAD_U8)   ws.sdt = -1;
+            else if (dt == RAD_BF16) ws.sdt = 0;
+            else if (dt == RAD_F16)  ws.sdt = 1;
+            else                     ws.sdt = 2;
+        } else if (dev_role_is(w, kScale1, 8)) {
             ws.scale2       = ptr;
             ws.s2_row_bytes = e.row_bytes;
-            if      (e.dtype == RAD_BF16) ws.s2dt = 0;
-            else if (e.dtype == RAD_F16)  ws.s2dt = 1;
-            else                          ws.s2dt = 2;
-        } else if (dev_role_eq(e.role, "zero")) {
+            if      (dt == RAD_BF16) ws.s2dt = 0;
+            else if (dt == RAD_F16)  ws.s2dt = 1;
+            else                     ws.s2dt = 2;
+        } else if (dev_role_is(w, kZero, 5)) {
             ws.zero        = ptr;
             ws.z_row_bytes = e.row_bytes;
-            if      (e.dtype == RAD_U8)   ws.zdt = -1;
-            else if (e.dtype == RAD_I8)   ws.zdt = -2;
-            else if (e.dtype == RAD_U2)   ws.zdt = -3;
-            else if (e.dtype == RAD_U4)   ws.zdt = -4;
-            else if (e.dtype == RAD_BF16) ws.zdt = 0;
-            else if (e.dtype == RAD_F16)  ws.zdt = 1;
-            else                          ws.zdt = 2;
+            if      (dt == RAD_U8)   ws.zdt = -1;
+            else if (dt == RAD_I8)   ws.zdt = -2;
+            else if (dt == RAD_U2)   ws.zdt = -3;
+            else if (dt == RAD_U4)   ws.zdt = -4;
+            else if (dt == RAD_BF16) ws.zdt = 0;
+            else if (dt == RAD_F16)  ws.zdt = 1;
+            else                     ws.zdt = 2;
         }
     }
 }
@@ -495,94 +507,296 @@ gemm_w4a16_mfma_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
     }
 }
 
-/* ---- M=1..16 fast vector-dot decode kernel for w4a16_asym ------------------------------------
- * Each block of 4 waves (16 DPP rows of 16 lanes) computes 16 N-rows.
- * Within each wave, 4 DPP rows compute 4 N-rows, and all 4 DPP rows share the exact same 128-K
- * activation slice via LDS staging (`s_a[MT][16]` of `uint4` = 8 packed f16x2 per klane),
- * avoiding 16x redundant global reads and BF16->F16 conversions per block!
+/* ---- M=1..16 decode / verify GEMV for w4a16_asym --------------------------------------------
+ * Bandwidth-bound: the job is to stream B_u4 at HBM speed and nothing else.
+ *   - Each Wave64 owns R consecutive N-rows; a 256-thread block owns 4*R rows.
+ *   - Each lane takes KV contiguous K-values per step (KV/2 bytes of one row, one 16/8/4-byte
+ *     load), so a wave step covers 64*KV contiguous K and every weight load is fully coalesced.
+ *   - The lane's activation slice (MT rows x KV values) is loaded, converted to f16 and repacked
+ *     ONCE per step and reused for all R rows, which cuts the L2 traffic for A by R.
+ *   - Nibbles become f16 with the exponent trick: (0x6400 | n) is the f16 value 1024 + n, so one
+ *     and/or plus one packed f16 add of -(1024 + z) gives the exact (n - z) for two codes. The
+ *     mask 0x000F000F pulls nibbles j and j+4 of a 32-bit word, so activations are repacked to
+ *     the matching (a_j, a_{j+4}) pairs.
+ *   - No LDS and no barriers; one wave_sum per (m, row) at the end.
  */
-template <int MT, bool A_IS_BF16>
-__global__ void __launch_bounds__(kBlock)
+template <int KW> struct W4Vec;
+template <> struct W4Vec<1> { using T = uint32_t; };
+template <> struct W4Vec<2> { using T = uint2; };
+template <> struct W4Vec<4> { using T = uint4; };
+
+__device__ __forceinline__ uint32_t w4_magic_pair(uint32_t q, int j, uint32_t zz)
+{
+    const uint32_t v = ((q >> (4 * j)) & 0x000F000Fu) | 0x64006400u;
+    v2half hv, hz;
+    __builtin_memcpy(&hv, &v, 4);
+    __builtin_memcpy(&hz, &zz, 4);
+    hv = hv + hz;
+    uint32_t r;
+    __builtin_memcpy(&r, &hv, 4);
+    return r;
+}
+
+/* f16x2 pair holding -(1024 + z) twice. */
+__device__ __forceinline__ uint32_t w4_neg_zero_pair(int z)
+{
+    const uint32_t h = (uint32_t)f32_to_f16(-(1024.0f + (float)z));
+    return h | (h << 16);
+}
+
+/* Scale and zero point of (row n, group grp) for the w4a16 small-M kernels: f16 scales with u4
+ * or u8 zero points per row (what Gemma 4 a4 containers carry) inline, anything else through
+ * the general readers. `fast` is uniform, so the branch costs nothing. */
+__device__ __forceinline__ void w4_scale_zero(const WScaleZero& ws, bool fast, int n, int grp,
+                                              float* sc, int* z)
+{
+    if (fast) {
+        *sc = f16_to_f32(*(const uint16_t*)(ws.scale + (long long)n * ws.s_row_bytes + grp * 2));
+        const uint8_t* zr = ws.zero + (long long)n * ws.z_row_bytes;
+        *z = (ws.zdt == -1) ? (int)zr[grp] : (int)((zr[grp >> 1] >> ((grp & 1) * 4)) & 0x0fu);
+    } else {
+        *sc = ws_scale_at(ws, n, grp);
+        *z  = ws_zero_at(ws, n, grp);
+    }
+}
+
+__device__ __forceinline__ bool w4_sz_fast(const WScaleZero& ws)
+{
+    return ws.sdt == 1 && (ws.zdt == -4 || ws.zdt == -1) && ws.s_row_shift == 0 && ws.zero != nullptr;
+}
+
+template <int MT, int R, int KV, bool A_IS_BF16, int WPE = 4>
+__global__ void __launch_bounds__(kBlock) __attribute__((amdgpu_waves_per_eu(WPE)))
 gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict__ B_u4,
                        WScaleZero ws, uint16_t* __restrict__ Y,
                        int M, int N, int K, long long lda, long long ldb_bytes, long long ldy)
 {
-    __shared__ uint4 s_a[MT][16];
+    static_assert(KV == 8 || KV == 16 || KV == 32, "KV is 8, 16 or 32 codes a lane");
+    constexpr int KW = KV / 8;                 /* u32 words of codes a lane a row a step */
+    using WT = typename W4Vec<KW>::T;
 
-    const int tid    = (int)threadIdx.x;
-    const int lane   = tid & (kWave - 1);
-    const int wid    = tid / kWave;
-    const int subrow = lane >> 4;          /* 0..3 within wave */
-    const int klane  = lane & 15;          /* 0..15 within the 128-K group */
-    const int n      = (int)blockIdx.x * 16 + wid * 4 + subrow;
-    const bool valid_n = (n < N);
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int wid  = (int)threadIdx.x / kWave;
+    const int n0   = ((int)blockIdx.x * kWaves + wid) * R;
+    if (n0 >= N) return;
     ws_resolve_dev(ws);
+    const bool fast = w4_sz_fast(ws);
 
-    const uint8_t* brow = valid_n ? (B_u4 + (long long)n * ldb_bytes) : nullptr;
-    const int ng = K / 128;
-
-    float acc[MT];
+    float acc[MT][R];
 #pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
-
-    for (int grp = 0; grp < ng; ++grp) {
-        const int k_base = grp * 128;
-        /* Cooperatively load and convert A[0..M-1, k_base .. k_base+127] into s_a[m][klane] */
-        for (int idx = tid; idx < MT * 16; idx += kBlock) {
-            const int m  = idx >> 4;
-            const int kl = idx & 15;
-            uint4 fv = {0u, 0u, 0u, 0u};
-            if (m < M) {
-                const uint4 av = *(const uint4*)(A + (long long)m * lda + k_base + kl * 8);
-                if constexpr (A_IS_BF16) {
-                    fv.x = bf16x2_to_f16x2(av.x);
-                    fv.y = bf16x2_to_f16x2(av.y);
-                    fv.z = bf16x2_to_f16x2(av.z);
-                    fv.w = bf16x2_to_f16x2(av.w);
-                } else {
-                    fv = av;
-                }
-            }
-            s_a[m][kl] = fv;
-        }
-        __syncthreads();
-
-        if (valid_n) {
-            const int k = k_base + klane * 8;
-            const float b_sc = ws_scale_at(ws, n, grp);
-            const int   z    = ws_zero_at(ws, n, grp);
-            const uint32_t raw8 = *(const uint32_t*)(brow + (k >> 1));
-
-            const uint32_t w0 = u4x2_sub_z_to_f16x2( raw8        & 0xffu, z);
-            const uint32_t w1 = u4x2_sub_z_to_f16x2((raw8 >>  8) & 0xffu, z);
-            const uint32_t w2 = u4x2_sub_z_to_f16x2((raw8 >> 16) & 0xffu, z);
-            const uint32_t w3 = u4x2_sub_z_to_f16x2((raw8 >> 24) & 0xffu, z);
-
+    for (int m = 0; m < MT; ++m)
 #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                if (m < M) {
-                    const uint4 a = s_a[m][klane];
-                    float p = 0.0f;
-                    p = dot2_f16x2(a.x, w0, p);
-                    p = dot2_f16x2(a.y, w1, p);
-                    p = dot2_f16x2(a.z, w2, p);
-                    p = dot2_f16x2(a.w, w3, p);
-                    acc[m] = acc[m] + p * b_sc;
-                }
-            }
-        }
-        __syncthreads();
-    }
+        for (int r = 0; r < R; ++r) acc[m][r] = 0.0f;
 
-    if (valid_n) {
-        /* Reduce across the 16 lanes in the same DPP row (`klane = 0..15`)! */
+    for (int kb = 0; kb < K; kb += kWave * KV) {
+        const int k = kb + lane * KV;
+        if (k >= K) break;                      /* K % 128 == 0, so only the tail step diverges */
+        const int grp = k >> 7;
+
+        /* Activation slice: a[m][w][j] = f16 pair (a_{8w+j}, a_{8w+j+4}). */
+        uint32_t a[MT][KW][4];
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                float v = cdna_xor_sum<16>(acc[m]);
-                if (klane == 0)
-                    Y[(long long)m * ldy + n] = f32_to_bf16(v);
+#pragma unroll
+            for (int w = 0; w < KW; ++w) {
+                uint4 v = {0u, 0u, 0u, 0u};
+                if (m < M) {
+                    v = *(const uint4*)(A + (long long)m * lda + k + 8 * w);
+                    if constexpr (A_IS_BF16) {
+                        v.x = bf16x2_to_f16x2(v.x);
+                        v.y = bf16x2_to_f16x2(v.y);
+                        v.z = bf16x2_to_f16x2(v.z);
+                        v.w = bf16x2_to_f16x2(v.w);
+                    }
+                }
+                a[m][w][0] = (v.x & 0xffffu) | (v.z << 16);
+                a[m][w][1] = (v.x >> 16)     | (v.z & 0xffff0000u);
+                a[m][w][2] = (v.y & 0xffffu) | (v.w << 16);
+                a[m][w][3] = (v.y >> 16)     | (v.w & 0xffff0000u);
             }
+        }
+
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int n = n0 + r;
+            if (n < N) {
+                const WT wv = *(const WT*)(B_u4 + (long long)n * ldb_bytes + (k >> 1));
+                uint32_t q[KW];
+                __builtin_memcpy(q, &wv, sizeof(q));
+                float sc;
+                int z;
+                w4_scale_zero(ws, fast, n, grp, &sc, &z);
+                const uint32_t zz = w4_neg_zero_pair(z);
+                float p[MT];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) p[m] = 0.0f;
+#pragma unroll
+                for (int w = 0; w < KW; ++w) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t bw = w4_magic_pair(q[w], j, zz);
+#pragma unroll
+                        for (int m = 0; m < MT; ++m) p[m] = dot2_f16x2(a[m][w][j], bw, p[m]);
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < MT; ++m) acc[m][r] += p[m] * sc;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float v = wave_sum(acc[m][r]);
+            if (lane == 0 && m < M && n0 + r < N)
+                Y[(long long)m * ldy + n0 + r] = f32_to_bf16(v);
+        }
+    }
+}
+
+/* ---- M=1..16 decode / verify GEMM for w4a16_asym on the matrix cores -----------------------
+ * The dot2 GEMV above pays one VALU dot per activation row, so M=4 verify steps cost ~2x M=1
+ * and run compute-bound. Here one `mfma_f32_16x16x16f16` covers every M <= 16 at once, so the
+ * only VALU work is the nibble dequant, the same for any M:
+ *   - A block owns one 16-row N-tile; its 4 waves split K into contiguous quarters, issue the
+ *     loads of U adjacent groups (U*64 contiguous bytes a row) before the math, and add their partial tiles
+ *     through LDS at the end.
+ *   - Per 128-K group, lane (r = lane&15, g = lane>>4) loads 16 bytes = 32 codes of row
+ *     n = tile*16 + r at k0 + 32g, and the matching 32 activations of row m = r (zeros for r >= M).
+ *   - Each u32 word of codes gives f16 pairs (e_j, e_{j+4}) by the 0x6400 trick (see above);
+ *     activations are repacked to the same order, so B frag {p0,p1} meets A frag {a0,a1} etc.
+ *     The order of K inside one MFMA does not matter as long as A and B agree.
+ *   - The group's MFMAs start from zero and are scaled into the tile accumulator, whose column
+ *     n = r is the row this lane loaded, so the lane already holds the right scale.
+ */
+/* One 128-K group of one 16-row tile: dequantise the lane's 32 codes and run the 8 MFMAs against
+ * the lane's 32 activations (already f16). */
+__device__ __forceinline__ v4float w4_mfma_group(uint4 qv, const uint4 av[4], int z)
+{
+    const uint32_t zz = w4_neg_zero_pair(z);
+    const uint32_t q[4] = { qv.x, qv.y, qv.z, qv.w };
+    v4float ga = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint4 v = av[w];
+        /* Activation pairs (a_j, a_{j+4}) to match the codes' (e_j, e_{j+4}). */
+        const uint32_t ap0[2] = { (v.x & 0xffffu) | (v.z << 16), (v.x >> 16) | (v.z & 0xffff0000u) };
+        const uint32_t ap1[2] = { (v.y & 0xffffu) | (v.w << 16), (v.y >> 16) | (v.w & 0xffff0000u) };
+        const uint32_t bp0[2] = { w4_magic_pair(q[w], 0, zz), w4_magic_pair(q[w], 1, zz) };
+        const uint32_t bp1[2] = { w4_magic_pair(q[w], 2, zz), w4_magic_pair(q[w], 3, zz) };
+        v4half af0, af1, bf0, bf1;
+        __builtin_memcpy(&af0, ap0, 8);
+        __builtin_memcpy(&af1, ap1, 8);
+        __builtin_memcpy(&bf0, bp0, 8);
+        __builtin_memcpy(&bf1, bp1, 8);
+        ga = mfma_f16(af0, bf0, ga);
+        ga = mfma_f16(af1, bf1, ga);
+    }
+    return ga;
+}
+
+template <bool A_IS_BF16>
+__device__ __forceinline__ void w4_load_act(const uint16_t* p, bool ok, uint4 av[4])
+{
+    /* Lanes past M load nothing (an exec-masked load, no wait), so A traffic scales with M. */
+#pragma unroll
+    for (int w = 0; w < 4; ++w) av[w] = uint4{0u, 0u, 0u, 0u};
+    if (ok) {
+#pragma unroll
+        for (int w = 0; w < 4; ++w) av[w] = *(const uint4*)(p + 8 * w);
+    }
+    if constexpr (A_IS_BF16) {
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            av[w].x = bf16x2_to_f16x2(av[w].x);
+            av[w].y = bf16x2_to_f16x2(av[w].y);
+            av[w].z = bf16x2_to_f16x2(av[w].z);
+            av[w].w = bf16x2_to_f16x2(av[w].w);
+        }
+    }
+}
+
+template <int U, int KS, bool A_IS_BF16>
+__global__ void __launch_bounds__(kBlock)
+gemm_w4a16_mfma_small_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict__ B_u4,
+                             WScaleZero ws, uint16_t* __restrict__ Y,
+                             int M, int N, int K, long long lda, long long ldb_bytes, long long ldy)
+{
+    static_assert(KS == 1 || KS == 2 || KS == 4, "KS waves split K, the rest take tiles");
+    constexpr int TW = kWaves / KS;                      /* 16-row tiles a block */
+    __shared__ v4float s_part[KS > 1 ? kWaves : 1][kWave];
+
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int wv   = (int)threadIdx.x / kWave;
+    const int wid  = wv % KS;                            /* K slice */
+    const int tw   = wv / KS;                            /* tile within the block */
+    const int r    = lane & 15;
+    const int g    = lane >> 4;
+    const int n    = ((int)blockIdx.x * TW + tw) * 16 + r;
+    const bool n_ok = n < N;
+    const int  nc   = n_ok ? n : 0;                      /* loads stay unconditional */
+    ws_resolve_dev(ws);
+
+    const bool a_ok = r < M;
+    const uint16_t* arow = A + (long long)(a_ok ? r : 0) * lda + 32 * g;
+    const uint8_t*  brow = B_u4 + (long long)nc * ldb_bytes + 16 * g;
+
+    const int ng   = K >> 7;
+    const int per  = (ng + KS - 1) / KS;                 /* contiguous K slice a wave */
+    const int g_lo = wid * per;
+    const int g_hi = (g_lo + per < ng) ? (g_lo + per) : ng;
+
+    v4float acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (w4_sz_fast(ws)) {
+        /* Hot path: every load of U groups is issued, unpredicated, before any of them is used,
+         * so one wave keeps U*(16 + 64) bytes a lane in flight with no waits in between. */
+        const uint16_t* srow = (const uint16_t*)(ws.scale + (long long)nc * ws.s_row_bytes);
+        const uint8_t*  zrow = ws.zero + (long long)nc * ws.z_row_bytes;
+        const int zsh = (ws.zdt == -1) ? 0 : 1;          /* u8 or u4 zero points */
+        for (int grp0 = g_lo; grp0 < g_hi; grp0 += U) {
+            uint4 qv[U], av[U][4];
+            uint16_t s_raw[U];
+            uint8_t  z_raw[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int grp = (grp0 + u < g_hi) ? (grp0 + u) : grp0;
+                qv[u]    = *(const uint4*)(brow + (grp << 6));
+                s_raw[u] = srow[grp];
+                z_raw[u] = zrow[grp >> zsh];
+                w4_load_act<A_IS_BF16>(arow + (grp << 7), a_ok, av[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int grp = grp0 + u;
+                const int z = zsh ? (int)((z_raw[u] >> ((grp & 1) * 4)) & 0x0fu) : (int)z_raw[u];
+                const float sc = (grp < g_hi && n_ok) ? f16_to_f32(s_raw[u]) : 0.0f;
+                acc += w4_mfma_group(qv[u], av[u], z) * sc;
+            }
+        }
+    } else {
+        for (int grp = g_lo; grp < g_hi; ++grp) {
+            uint4 av[4];
+            const uint4 qv = *(const uint4*)(brow + (grp << 6));
+            w4_load_act<A_IS_BF16>(arow + (grp << 7), a_ok, av);
+            const float sc = n_ok ? ws_scale_at(ws, nc, grp) : 0.0f;
+            acc += w4_mfma_group(qv, av, ws_zero_at(ws, nc, grp)) * sc;
+        }
+    }
+
+    if constexpr (KS > 1) {
+        if (wid > 0) s_part[wv][lane] = acc;
+        __syncthreads();
+        if (wid != 0) return;
+#pragma unroll
+        for (int w = 1; w < KS; ++w) acc += s_part[wv + w][lane];
+    }
+    if (n_ok) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int m = 4 * g + e;
+            if (m < M) Y[(long long)m * ldy + n] = f32_to_bf16(acc[e]);
         }
     }
 }
@@ -1059,24 +1273,42 @@ extern "C" int cdna_rad_gemm_nt_q_w4a16_m64(const RadArgs* a, RadStream stream)
     const long long ldb_bytes = g.K / 2;
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
-    if (g.M <= 16 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 16)) {
-        const dim3 grid((unsigned)((g.N + 15) / 16)), block(kBlock);
-#define LAUNCH_W4_GEMV(MTV)                                                                       \
+    if (g.M <= 16 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 16) &&
+        cdna_aligned(cdna_p(g.b), 16)) {
+        /* M=1..2: dot2 GEMV (VALU cost grows with M, but it streams best at tiny M).
+         * M=3..16: matrix-core kernel, whose VALU work does not depend on M. Picked on an MI100
+         * with Gemma 4 31B's shapes (build/bench/w4bench.hip). */
+#define LAUNCH_W4_GEMV(MTV, RV, KVV)                                                              \
     do {                                                                                          \
+        const dim3 grid((unsigned)((g.N + kWaves * (RV) - 1) / (kWaves * (RV)))), block(kBlock);  \
         if (a_bf16)                                                                               \
-            CDNA_KLAUNCH(CDNA_KNAME((gemm_w4a16_gemv_kernel<MTV, true>)), grid, block, s,         \
+            CDNA_KLAUNCH(CDNA_KNAME((gemm_w4a16_gemv_kernel<MTV, RV, KVV, true>)), grid, block, s, \
                          (const uint16_t*)cdna_p(g.a), (const uint8_t*)cdna_p(g.b), ws,           \
                          (uint16_t*)cdna_p(g.y), (int)g.M, (int)g.N, (int)g.K, g.lda, ldb_bytes, g.ldc); \
         else                                                                                      \
-            CDNA_KLAUNCH(CDNA_KNAME((gemm_w4a16_gemv_kernel<MTV, false>)), grid, block, s,        \
+            CDNA_KLAUNCH(CDNA_KNAME((gemm_w4a16_gemv_kernel<MTV, RV, KVV, false>)), grid, block, s, \
                          (const uint16_t*)cdna_p(g.a), (const uint8_t*)cdna_p(g.b), ws,           \
                          (uint16_t*)cdna_p(g.y), (int)g.M, (int)g.N, (int)g.K, g.lda, ldb_bytes, g.ldc); \
     } while (0)
-        if      (g.M == 1) LAUNCH_W4_GEMV(1);
-        else if (g.M == 2) LAUNCH_W4_GEMV(2);
-        else if (g.M <= 4) LAUNCH_W4_GEMV(4);
-        else if (g.M <= 8) LAUNCH_W4_GEMV(8);
-        else               LAUNCH_W4_GEMV(16);
+#define LAUNCH_W4_MFMA_SMALL(UV, KSV)                                                             \
+    do {                                                                                          \
+        constexpr int kTiles = kWaves / (KSV);                                                    \
+        const dim3 grid((unsigned)((g.N + 16 * kTiles - 1) / (16 * kTiles))), block(kBlock);      \
+        if (a_bf16)                                                                               \
+            CDNA_KLAUNCH(CDNA_KNAME((gemm_w4a16_mfma_small_kernel<UV, KSV, true>)), grid, block, s, \
+                         (const uint16_t*)cdna_p(g.a), (const uint8_t*)cdna_p(g.b), ws,           \
+                         (uint16_t*)cdna_p(g.y), (int)g.M, (int)g.N, (int)g.K, g.lda, ldb_bytes, g.ldc); \
+        else                                                                                      \
+            CDNA_KLAUNCH(CDNA_KNAME((gemm_w4a16_mfma_small_kernel<UV, KSV, false>)), grid, block, s, \
+                         (const uint16_t*)cdna_p(g.a), (const uint8_t*)cdna_p(g.b), ws,           \
+                         (uint16_t*)cdna_p(g.y), (int)g.M, (int)g.N, (int)g.K, g.lda, ldb_bytes, g.ldc); \
+    } while (0)
+        if      (g.M == 1) LAUNCH_W4_GEMV(1, 4, 32);
+        else if (g.M == 2) LAUNCH_W4_GEMV(2, 4, 16);
+        else if (g.M <= 4 && g.N >= 16384) LAUNCH_W4_MFMA_SMALL(1, 4);
+        else if (g.M <= 8) LAUNCH_W4_MFMA_SMALL(2, 4);
+        else               LAUNCH_W4_MFMA_SMALL(2, 2);
+#undef LAUNCH_W4_MFMA_SMALL
 #undef LAUNCH_W4_GEMV
     } else {
         const dim3 grid((unsigned)((g.N + 63) / 64), (unsigned)((g.M + 63) / 64)), block(kBlock);

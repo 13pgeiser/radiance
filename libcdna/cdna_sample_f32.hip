@@ -135,16 +135,107 @@ sample_argmax_kernel(const float* __restrict__ logits, int32_t* __restrict__ tok
     if (threadIdx.x == 0) token[m] = best.i >= 0 ? best.i : 0;
 }
 
-/* ---- sample_topk: logits, params, cand_idx, cand_val, [pairs] ------------------------------- */
-__global__ void __launch_bounds__(kBlock)
+/* ---- sample_topk: logits, params, cand_idx, cand_val, [pairs] -------------------------------
+ * Radix select, one 1024-thread block a row. The k largest logits in the reference's order (value
+ * descending, ties by the lower index first) are found in about six passes over the row instead of
+ * one full pass a candidate (k passes: 22 ms a step at top_k 64 and 350 ms at top_k 0 over a 262K
+ * vocabulary on an MI100):
+ *   1. Logits map to order-preserving u32 keys (-0 folded into +0, as the float compare has it).
+ *   2. Four 8-bit histogram passes narrow the key prefix to the exact k-th largest key T, and
+ *      leave `rem`, how many keys equal to T the top k takes.
+ *   3. Keys above T are gathered in any order; ties at T are taken lowest index first (a chunked
+ *      pass with a block scan, skipped in the common case where every tie is taken).
+ *   4. A bitonic sort of the <= 1024 candidates on (key, ~index) gives the reference's order.
+ */
+enum : int { kTopkBlock = 1024, kTopkWaves = kTopkBlock / kWave };
+
+__device__ __forceinline__ uint32_t topk_key(float v)
+{
+    uint32_t f = __float_as_uint(v);
+    if (f == 0x80000000u) f = 0u;                       /* -0 ties +0, as v == pv does */
+    return (f & 0x80000000u) ? ~f : (f | 0x80000000u);
+}
+
+__device__ __forceinline__ float topk_val(uint32_t key)
+{
+    return __uint_as_float((key & 0x80000000u) ? (key & 0x7fffffffu) : ~key);
+}
+
+/* Exclusive prefix sum over the block of one value a thread (kTopkBlock threads). */
+__device__ __forceinline__ uint32_t topk_block_exscan(uint32_t v, uint32_t* s_wave, uint32_t* total)
+{
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int wid  = (int)threadIdx.x / kWave;
+    uint32_t inc = v;
+#pragma unroll
+    for (int o = 1; o < kWave; o <<= 1) {
+        const uint32_t t = __shfl_up(inc, o, kWave);
+        if (lane >= o) inc += t;
+    }
+    if (lane == kWave - 1) s_wave[wid] = inc;
+    __syncthreads();
+    if (wid == 0) {
+        uint32_t w = (lane < kTopkWaves) ? s_wave[lane] : 0u;
+        uint32_t wi = w;
+#pragma unroll
+        for (int o = 1; o < kTopkWaves; o <<= 1) {
+            const uint32_t t = __shfl_up(wi, o, kWave);
+            if (lane >= o) wi += t;
+        }
+        if (lane < kTopkWaves) s_wave[lane] = wi - w;  /* exclusive wave offsets */
+        if (lane == kTopkWaves - 1) s_wave[kTopkWaves] = wi;
+    }
+    __syncthreads();
+    const uint32_t r = s_wave[wid] + inc - v;
+    *total = s_wave[kTopkWaves];
+    __syncthreads();
+    return r;
+}
+
+/* Calls f(index, logit) for every element of a row: 16-byte loads, four in flight a thread, when the
+ * row allows it (each pass of the radix select is otherwise one dependent scalar load at a time). */
+template <typename F>
+__device__ __forceinline__ void topk_for_each(const float* __restrict__ row, int n_vocab, bool vec, F&& f)
+{
+    const int tid = (int)threadIdx.x;
+    if (vec) {
+        const float4* r4 = (const float4*)row;
+        const int n4 = n_vocab >> 2;
+        int i = tid;
+        for (; i + 3 * kTopkBlock < n4; i += 4 * kTopkBlock) {
+            float4 v[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) v[u] = r4[i + u * kTopkBlock];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int c = (i + u * kTopkBlock) << 2;
+                f(c, v[u].x); f(c + 1, v[u].y); f(c + 2, v[u].z); f(c + 3, v[u].w);
+            }
+        }
+        for (; i < n4; i += kTopkBlock) {
+            const float4 v = r4[i];
+            const int c = i << 2;
+            f(c, v.x); f(c + 1, v.y); f(c + 2, v.z); f(c + 3, v.w);
+        }
+    } else {
+        for (int c = tid; c < n_vocab; c += kTopkBlock) f(c, row[c]);
+    }
+}
+
+__global__ void __launch_bounds__(kTopkBlock)
 sample_topk_kernel(const float* __restrict__ logits, const RadSampleParams* __restrict__ params,
                    int32_t* __restrict__ cand_idx, float* __restrict__ cand_val,
                    uint32_t* __restrict__ pairs, int n_vocab, int n_cand, int vocab_off,
                    long long l_ld, long long id_ld, long long v_ld, long long p_ld)
 {
-    __shared__ Pair smem[kWaves];
-    __shared__ float s_pv;
-    __shared__ int32_t s_pi;
+    __shared__ uint32_t s_whist[kTopkWaves][256];        /* a histogram a wave: logits crowd a few
+                                                            buckets, and one shared copy serialises
+                                                            1024 threads on the same LDS atomics */
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_wave[kTopkWaves + 1];
+    __shared__ uint64_t s_cand[kMaxK];
+    __shared__ uint32_t s_sel[3];                        /* bucket, count above it, its count */
+    __shared__ uint32_t s_cnt;
 
     const int m   = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
@@ -156,36 +247,126 @@ sample_topk_kernel(const float* __restrict__ logits, const RadSampleParams* __re
     int k = params[m].top_k;
     if (k <= 0 || k > n_cand) k = n_cand;
     if (params[m].flags & RAD_SP_GREEDY) k = 0;
+    if (k > n_vocab) k = n_vocab;
+    const bool vec = ((n_vocab & 3) == 0) && ((l_ld & 3) == 0) && ((((uintptr_t)row) & 15) == 0);
 
-    if (tid == 0) { s_pv = INFINITY; s_pi = -1; }
-    __syncthreads();
-
-    for (int r = 0; r < k; ++r) {
-        const float   pv = s_pv;
-        const int32_t pi = s_pi;
-        Pair best{-INFINITY, -1};
-        for (int c = tid; c < n_vocab; c += kBlock) {
-            const float v = row[c];
-            if (v > pv) continue;
-            if (v == pv && c <= pi) continue;
-            if (best.i < 0 || v > best.v) best = Pair{v, c};
-        }
-        best = block_argmax(best, smem);
-        if (tid == 0) {
-            const bool ok = (best.i >= 0);
-            id_r[r]  = ok ? best.i : -1;
-            val_r[r] = ok ? best.v : -INFINITY;
-            if (pr_r) {
-                const float val = ok ? best.v : -INFINITY;
-                pr_r[2 * r]     = ok ? (uint32_t)(best.i + vocab_off) : 0xffffffffu;
-                pr_r[2 * r + 1] = __float_as_uint(val);
+    if (k > 0) {
+        /* 2. Radix select of the k-th largest key, most significant digit first. */
+        uint32_t prefix = 0u, mask = 0u, rem = (uint32_t)k, tie_total = 0u;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            uint32_t* wh = s_whist[tid / kWave];
+            for (int i = tid; i < kTopkWaves * 256; i += kTopkBlock) (&s_whist[0][0])[i] = 0u;
+            __syncthreads();
+            topk_for_each(row, n_vocab, vec, [&](int, float v) {
+                const uint32_t key = topk_key(v);
+                if ((key & mask) == prefix) atomicAdd(&wh[(key >> shift) & 0xffu], 1u);
+            });
+            __syncthreads();
+            for (int i = tid; i < 256; i += kTopkBlock) {
+                uint32_t t = 0u;
+#pragma unroll
+                for (int w = 0; w < kTopkWaves; ++w) t += s_whist[w][i];
+                s_hist[i] = t;
             }
-            if (ok) { s_pv = best.v; s_pi = best.i; }
-            else    { s_pv = -INFINITY; s_pi = n_vocab; }
+            __syncthreads();
+            if (tid < kWave) {
+                /* Lane l holds buckets 255-4l .. 252-4l, so lanes run from the top bucket down. */
+                uint32_t h[4], loc = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { h[j] = s_hist[255 - 4 * tid - j]; loc += h[j]; }
+                uint32_t inc = loc;
+#pragma unroll
+                for (int o = 1; o < kWave; o <<= 1) {
+                    const uint32_t t = __shfl_up(inc, o, kWave);
+                    if (tid >= o) inc += t;
+                }
+                const uint32_t before = inc - loc;      /* keys in the buckets above this lane's */
+                if (before < rem && rem <= inc) {
+                    uint32_t above = before;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (above + h[j] >= rem) {
+                            s_sel[0] = (uint32_t)(255 - 4 * tid - j);
+                            s_sel[1] = above;
+                            s_sel[2] = h[j];
+                            break;
+                        }
+                        above += h[j];
+                    }
+                }
+            }
+            __syncthreads();
+            prefix |= s_sel[0] << shift;
+            mask   |= 0xffu << shift;
+            rem    -= s_sel[1];
+            tie_total = s_sel[2];
+            __syncthreads();
+        }
+        const uint32_t T = prefix;
+        const uint32_t n_gt = (uint32_t)k - rem;
+
+        /* 3. Gather. Every tie taken (the usual case) -> one unordered pass over key >= T. */
+        if (tid == 0) s_cnt = 0u;
+        __syncthreads();
+        const bool all_ties = (rem == tie_total);
+        topk_for_each(row, n_vocab, vec, [&](int c, float v) {
+            const uint32_t key = topk_key(v);
+            if (key > T || (all_ties && key == T)) {
+                const uint32_t slot = atomicAdd(&s_cnt, 1u);
+                s_cand[slot] = ((uint64_t)key << 32) | (uint64_t)(~(uint32_t)c);
+            }
+        });
+        if (!all_ties) {
+            /* The rem lowest-index ties: contiguous chunks a thread, offsets from a block scan. */
+            const int chunk = (n_vocab + kTopkBlock - 1) / kTopkBlock;
+            const int lo = tid * chunk;
+            const int hi = (lo + chunk < n_vocab) ? (lo + chunk) : n_vocab;
+            uint32_t ct = 0u;
+            for (int c = lo; c < hi; ++c) ct += (topk_key(row[c]) == T) ? 1u : 0u;
+            uint32_t total;
+            uint32_t off = topk_block_exscan(ct, s_wave, &total);
+            for (int c = lo; c < hi && off < rem; ++c) {
+                if (topk_key(row[c]) == T) {
+                    s_cand[n_gt + off] = ((uint64_t)T << 32) | (uint64_t)(~(uint32_t)c);
+                    ++off;
+                }
+            }
         }
         __syncthreads();
+
+        /* 4. Bitonic sort, descending, of k candidates padded to a power of two with zeros
+         * (key 0 is below every real key, which maps to at least 0x007fffff). */
+        int P = 1;
+        while (P < k) P <<= 1;
+        for (int i = k + tid; i < P; i += kTopkBlock) s_cand[i] = 0ull;
+        __syncthreads();
+        for (int size = 2; size <= P; size <<= 1) {
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = tid; i < P; i += kTopkBlock) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const uint64_t a = s_cand[i], b = s_cand[j];
+                        const bool desc = ((i & size) == 0);
+                        if (desc ? (a < b) : (a > b)) { s_cand[i] = b; s_cand[j] = a; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        for (int r = tid; r < k; r += kTopkBlock) {
+            const uint64_t e = s_cand[r];
+            const int32_t  i = (int32_t)(~(uint32_t)(e & 0xffffffffull));
+            const float    v = topk_val((uint32_t)(e >> 32));
+            id_r[r]  = i;
+            val_r[r] = v;
+            if (pr_r) {
+                pr_r[2 * r]     = (uint32_t)(i + vocab_off);
+                pr_r[2 * r + 1] = __float_as_uint(v);
+            }
+        }
     }
-    for (int r = k + tid; r < n_cand; r += kBlock) {
+    for (int r = k + tid; r < n_cand; r += kTopkBlock) {
         id_r[r]  = -1;
         val_r[r] = -INFINITY;
         if (pr_r) {
@@ -548,7 +729,7 @@ extern "C" int cdna_rad_sample_topk(const RadArgs* a, RadStream stream)
     if (id_ld < 0 || v_ld < 0 || mi != M || mv != M) return CDNA_NO(RAD_E_SHAPE);
     if (Pairs && cdna_numel(Pairs) < M * 2 * n_cand) return CDNA_NO(RAD_E_SHAPE);
 
-    CDNA_KLAUNCH(sample_topk_kernel, dim3((unsigned)M), dim3(kBlock), (hipStream_t)(uintptr_t)stream,
+    CDNA_KLAUNCH(sample_topk_kernel, dim3((unsigned)M), dim3(kTopkBlock), (hipStream_t)(uintptr_t)stream,
                  (const float*)cdna_p(L), (const RadSampleParams*)cdna_p(Pr),
                  (int32_t*)cdna_p(Ids), (float*)cdna_p(Val),
                  Pairs ? (uint32_t*)cdna_p(Pairs) : nullptr,

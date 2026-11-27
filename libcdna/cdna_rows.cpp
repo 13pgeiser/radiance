@@ -171,6 +171,63 @@ static const RadOperandSpec oQkNormRope[] = {
     { "k_w",       RAD_OPD_WEIGHT, 1 }
 };
 
+static const RadParamSpec pQkvNormRope[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
+    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"),
+    P_INTO("v_from_k"), P_INTO("v_norm"), P_STR("dtype")
+};
+static const RadOperandSpec oQkvNormRope[] = {
+    { "q",         RAD_OPD_INOUT,  0 },
+    { "k",         RAD_OPD_INOUT,  0 },
+    { "v",         RAD_OPD_INOUT,  0 },
+    { "positions", RAD_OPD_IN,     0 },
+    { "q_w",       RAD_OPD_WEIGHT, 0 },
+    { "k_w",       RAD_OPD_WEIGHT, 0 }
+};
+
+static const RadParamSpec pQkvNormRopeKv[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
+    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"),
+    P_INTO("v_from_k"), P_STR("dtype"), P_INTO("v_norm"),
+    P_INT("block_size"), P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale")
+};
+static const RadOperandSpec oQkvNormRopeKv[] = {
+    { "q",            RAD_OPD_INOUT,  0 },
+    { "k",            RAD_OPD_INOUT,  0 },
+    { "v",            RAD_OPD_INOUT,  0 },
+    { "positions",    RAD_OPD_IN,     0 },
+    { "q_w",          RAD_OPD_WEIGHT, 0 },
+    { "k_w",          RAD_OPD_WEIGHT, 0 },
+    { "slot_mapping", RAD_OPD_IN,     0 },
+    { "kv_cache",     RAD_OPD_INOUT,  0 }
+};
+
+static const RadParamSpec pRmsNormQuantI8[] = {
+    P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype"), P_F64O("wadd")
+};
+static const RadOperandSpec oRmsNormQuantI8[] = {
+    { "x",        RAD_OPD_IN,     0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+    { "w_post",   RAD_OPD_WEIGHT, 1 },
+    { "scalar",   RAD_OPD_WEIGHT, 1 }
+};
+
+static const RadParamSpec pGeluMulQuantI8[] = {
+    P_INT("M"), P_INT("n"), P_STR("dtype")
+};
+static const RadOperandSpec oGeluMulQuantI8[] = {
+    { "gate_up",  RAD_OPD_IN,  0 },
+    { "q",        RAD_OPD_OUT, 0 },
+    { "scale",    RAD_OPD_OUT, 0 },
+    { "out_bf16", RAD_OPD_OUT, 1 }
+};
+
 /* --- quantisation --- */
 static const RadParamSpec pQuant[] = {
     P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype")
@@ -354,6 +411,8 @@ static const RadOpSchema kSchemas[] = {
            "y = x * rsqrt(mean(x^2) + eps), weightless RMS norm (Gemma value norm)."),
     SCHEMA("rmsnorm_quant_fp8", pRmsQuantFp8, oRmsQuantFp8,
            "RMS norm with optional residual add and E4M3 activation quantiser in one pass."),
+    SCHEMA("rmsnorm_quant_i8g", pRmsNormQuantI8, oRmsNormQuantI8,
+           "RMS norm (with optional post-norm, residual add, and layer scalar) and per-(row, 128) int8 quantiser."),
     SCHEMA("rmsnorm_had_quant_i8g", pRmsQuantFp8, oRmsQuantFp8,
            "RMS norm with optional residual add, 128-wide Walsh-Hadamard, and per-group int8 quantiser."),
     SCHEMA("layernorm", pLayernorm, oLayernorm,
@@ -394,6 +453,12 @@ static const RadOpSchema kSchemas[] = {
            "Row r of y is the mean of x's rows [r*k, r*k + k), rounded, then times mult."),
     SCHEMA("qk_norm_rope", pQkNormRope, oQkNormRope,
            "Per-head RMS norm of q and k against their gains (and optional v_norm), then rotary embedding."),
+    SCHEMA("qkv_norm_rope", pQkvNormRope, oQkvNormRope,
+           "Per-head q and k RMS norms, weightless v norm, and rotary of q and k over separate projections."),
+    SCHEMA("qkv_norm_rope_kv_store", pQkvNormRopeKv, oQkvNormRopeKv,
+           "qkv_norm_rope followed by kv_store of the finished k and v heads into the paged cache in one launch."),
+    SCHEMA("gelu_mul_quant_i8g", pGeluMulQuantI8, oGeluMulQuantI8,
+           "gelu_tanh(gate) * up and per-(row, 128) int8 quantiser in one pass."),
     SCHEMA("gemm_nt_bias", pGemmBias, oGemmBias,
            "y = res + act(a @ b^T + bias), rounded to bf16 after each stage."),
     SCHEMA("attn_dense", pAttnDense, oAttnDense,
@@ -599,6 +664,23 @@ static const RadConstraint cGateQuantFp8[] = {
 };
 static const RadConstraint cRmsQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 4)
+};
+static const RadConstraint cRmsNormQuantI8g[] = {
+    C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 30720)
+};
+static const RadConstraint cGeluMulQuantI8g[] = {
+    C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 30720)
+};
+static const RadConstraint cQkvNormRope[] = {
+    C_GE("head_dim", 128), C_LE("head_dim", 512), C_DIV("head_dim", 128), C_IN("dtype", "bf16")
+};
+static const RadConstraint cQkvNormRopeKvBf16[] = {
+    C_GE("head_dim", 128), C_LE("head_dim", 512), C_DIV("head_dim", 128), C_IN("dtype", "bf16"),
+    C_GE("block_size", 1), C_IN("kv_dtype", "bf16")
+};
+static const RadConstraint cQkvNormRopeKvI8[] = {
+    C_GE("head_dim", 128), C_LE("head_dim", 512), C_DIV("head_dim", 128), C_IN("dtype", "bf16"),
+    C_GE("block_size", 1), C_IN("kv_dtype", "i8")
 };
 static const RadConstraint cHadQuantI8g[] = {
     C_IN("dtype", "bf16"), C_EQ("group", 128), C_DIV("n", 128)
@@ -870,6 +952,51 @@ static const RadKernelInfo kKernels[] = {
       ROW(cRmsQuantFp8), NOTUNE,
       nullptr, nullptr, cdna_rad_rmsnorm_quant_fp8, nullptr, nullptr, nullptr,
       cdna_shape_rmsnorm_quant_fp8 },
+
+    { "rmsnorm_quant_i8g", "rmsnorm_quant_i8g", "quant",
+      "RMS norm and quant_act_i8g quantiser in one pass, with optional post-norm, residual add, and scalar",
+      "n a multiple of 128; one 256-thread Wave64 workgroup per row; out_bf16 may alias x",
+      "bf16 in, int8 out row-major with f32 scale per (row, 128 columns), optional bf16 out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cRmsNormQuantI8g), NOTUNE,
+      nullptr, nullptr, cdna_rad_rmsnorm_quant_i8g, nullptr, nullptr, nullptr,
+      cdna_shape_rmsnorm_quant_i8g },
+
+    { "qkv_norm_rope_bf16", "qkv_norm_rope", "attn",
+      "per-head RMS norms of q and k projections, weightless norm of v (or raw k), and rotary of q and k in one dispatch",
+      "head_dim 128, 256 or 512; neox, rotary or head ladder; one workgroup per (token, head)",
+      "bf16 q/k/v and gains (or f32 gains), i32 positions",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cQkvNormRope), NOTUNE,
+      nullptr, nullptr, cdna_rad_qkv_norm_rope, nullptr, nullptr, nullptr,
+      cdna_shape_qkv_norm_rope },
+
+    { "qkv_norm_rope_kv_store_bf16", "qkv_norm_rope_kv_store", "attn",
+      "qkv_norm_rope and kv_store into a bf16 paged cache from the same launch",
+      "head_dim 128, 256 or 512; cache [n_blocks, n_head_kv, block_size, 2*head_dim]",
+      "bf16 q/k/v, gains, cache; i32 positions and slots",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cQkvNormRopeKvBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
+      cdna_shape_qkv_norm_rope_kv_store },
+
+    { "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store", "attn",
+      "qkv_norm_rope and kv_store into an int8 paged cache from the same launch",
+      "head_dim 128, 256 or 512; cache [n_blocks, n_head_kv, block_size, 2*head_dim+4]",
+      "bf16 q/k/v and gains, i32 positions and slots, int8 K/V with per-(token, head) f16 scales",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cQkvNormRopeKvI8), NOTUNE,
+      nullptr, nullptr, cdna_rad_qkv_norm_rope_kv_store, nullptr, nullptr, nullptr,
+      cdna_shape_qkv_norm_rope_kv_store },
+
+    { "gelu_mul_quant_i8g", "gelu_mul_quant_i8g", "quant",
+      "gelu_tanh(gate) * up and quant_act_i8g quantiser in one pass over the row",
+      "n a multiple of 128; Wave64 half-wave group reduction",
+      "bf16 gate_up in, int8 out row-major with f32 scale per (row, 128 columns), optional bf16 out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
+      ROW(cGeluMulQuantI8g), NOTUNE,
+      nullptr, nullptr, cdna_rad_gelu_mul_quant_i8g, nullptr, nullptr, nullptr,
+      cdna_shape_gelu_mul_quant_i8g },
 
     { "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_i8g", "quant",
       "optional residual add, RMS norm, 128-wide Walsh-Hadamard, and per-(row, 128) int8 quantiser",
