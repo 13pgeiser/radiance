@@ -53,16 +53,16 @@ static int ring_probe() {
 }
 
 /* Ring memory can count against the locked-memory limit, which every process of the user shares,
- * so a run beside other io_uring users can be refused one (ENOMEM) for a while. That is the
- * machine, not the gather: the cases name it and skip. */
+ * so a run beside other io_uring users can be refused one (ENOMEM) for a while. File-backed
+ * gather cases cannot run in that condition and report a skip. */
 static const char* const kRingMemory = "io_uring ring memory refused (ENOMEM); the locked-memory "
                                        "limit is shared with this user's other processes";
 
-/* embed_lookup_q's init must refuse a process that cannot create an io_uring ring, and say why
+/* embed_lookup_q's init must keep the model usable when it cannot create an io_uring ring
  * (Docker's default seccomp profile returns EPERM for io_uring_setup). A child installs that
- * refusal as a seccomp filter; init must then refuse a bf16 gather (read through the ring), name
- * the Docker option on stderr, and accept an f32 gather (read as memory). This process must then be
- * accepted where a ring can be created and refused where it cannot, as in a build sandbox. */
+ * refusal as a seccomp filter; init must accept both bf16 and f32 gathers, and explain that the
+ * bf16 table reads fall back to pread while naming the Docker option. The current process must
+ * also be accepted whether or not its sandbox permits io_uring. */
 bool ngram_init_case(const Lib& lib) {
     const char* what = "embed_lookup_q's init";
     const RadKernelInfo* r = lib.row("embed_lookup_q");
@@ -103,7 +103,7 @@ bool ngram_init_case(const Lib& lib) {
         const int a = r->init(bf16, 2, 0, 1, &inst);
         const int b = r->init(f32, 2, 0, 1, &inst);
         std::fflush(nullptr);
-        ::_exit(a == RAD_E_UNSUPPORTED && b == RAD_OK ? 0 : 1);
+        ::_exit(a == RAD_OK && b == RAD_OK ? 0 : 1);
     }
     ::close(out[1]);
     std::string said;
@@ -117,31 +117,27 @@ bool ngram_init_case(const Lib& lib) {
     }
     bool ok = true;
     if (WEXITSTATUS(ws) == 3) {
-        std::printf("  %s, where io_uring is refused: SKIPPED -- no seccomp filter can be installed "
+        std::printf("  %s, with io_uring refused: SKIPPED -- no seccomp filter can be installed "
                     "here\n", what);
     } else if (WEXITSTATUS(ws) != 0 ||
-               said.find("--security-opt seccomp=unconfined") == std::string::npos) {
-        std::printf("  %s, where io_uring is refused: FAIL -- %s; it said: %s\n", what,
+               said.find("--security-opt seccomp=unconfined") == std::string::npos ||
+               said.find("fall back to synchronous pread") == std::string::npos) {
+        std::printf("  %s, with io_uring refused: FAIL -- %s; it said: %s\n", what,
                     WEXITSTATUS(ws) ? "the statuses were wrong" : "the reason was not named",
                     said.c_str());
         ok = false;
     } else {
-        std::printf("  %s, where io_uring is refused: refused, naming the Docker option\n", what);
+        std::printf("  %s, with io_uring refused: accepted with pread fallback\n", what);
     }
 
     /* The init tests the ring once per process, so the probes bracket it. */
     const int before = ring_probe();
     void* inst = nullptr;
     const int st = r->init(bf16, 2, 0, 1, &inst);
-    const int after = ring_probe();
-    if (st == RAD_E_UNSUPPORTED && (before == ENOMEM || after == ENOMEM)) {
-        std::printf("  %s, in this process: SKIPPED -- %s\n", what, kRingMemory);
-        return ok;
-    }
     const bool here = before == 0;
-    const bool right = here ? st == RAD_OK : st == RAD_E_UNSUPPORTED;
-    std::printf("  %s, in this process (io_uring %s): %s\n", what, here ? "available" : "refused",
-                right ? (here ? "accepted" : "refused") : "FAIL");
+    const bool right = st == RAD_OK;
+    std::printf("  %s, in this process (io_uring %s): %s\n", what,
+                here ? "available" : "unavailable", right ? "accepted" : "FAIL");
     return ok && right;
 }
 
