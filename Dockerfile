@@ -126,7 +126,7 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
       -DCMAKE_C_COMPILER=$L/bin/clang -DCMAKE_CXX_COMPILER=$L/bin/clang++ > /tmp/llvm-configure.log 2>&1 \
       || { tail -40 /tmp/llvm-configure.log >&2; exit 1; }; \
     ninja -C /build-llvm ${JOBS:+-j${JOBS}} LLVM > /tmp/llvm-build.log 2>&1 \
-      || { grep -m20 -B2 -A8 'error' /tmp/llvm-build.log >&2; exit 1; }; \
+      || { tail -40 /tmp/llvm-build.log >&2; exit 1; }; \
     so=$(basename $(readlink -f $L/lib/libLLVM.so)); \
     mkdir -p /out; cp /build-llvm/lib/$so /out/; \
     rm -rf /build-llvm /llvm-project
