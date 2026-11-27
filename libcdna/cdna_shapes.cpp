@@ -311,6 +311,15 @@ int cdna_shape_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     CDNA_PICK(list);
 }
 
+int cdna_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), ch = gi(p, n_p, "channels", 0);
+    if (M <= 0 || ch <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, ch), opd(D, M, ch), opd((uint32_t)RAD_F32, ch), opd(D, M, ch) };
+    CDNA_PICK(list);
+}
+
 int cdna_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int64_t M   = gi(p, n_p, "M", 0);

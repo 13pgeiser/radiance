@@ -25,6 +25,7 @@
 #define P_INT(k)   { (k), RAD_P_INT, RAD_REQUIRED }
 #define P_INTO(k)  { (k), RAD_P_INT, RAD_OPTIONAL }
 #define P_INTD(k)  { (k), RAD_P_INT, RAD_DERIVED }
+#define P_CHUNK(k) { (k), RAD_P_INT, RAD_DERIVED, RAD_PROLE_SEQ_CHUNK }
 #define P_STR(k)   { (k), RAD_P_STR, RAD_REQUIRED }
 #define P_STRO(k)  { (k), RAD_P_STR, RAD_OPTIONAL }
 #define P_F64(k)   { (k), RAD_P_F64, RAD_REQUIRED }
@@ -127,6 +128,84 @@ static const RadParamSpec pRopeTable[] = {
 };
 static const RadOperandSpec oRopeTable[] = {
     { "positions", RAD_OPD_IN, 0 }, { "cos_sin", RAD_OPD_OUT, 0 }
+};
+
+/* --- gated delta net (Qwen 3.x linear attention); slot for slot libref's --- */
+static const RadParamSpec pGdnConvPrep[] = {
+    P_INT("M"), P_INT("head_k"), P_INT("head_v"), P_CHUNK("chunk"), P_INT("conv_width"),
+    P_F64O("l2_eps"), P_F64O("softplus_thr")
+};
+static const RadOperandSpec oGdnConvPrep[] = {
+    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 1 },
+    { "A_log", RAD_OPD_WEIGHT, 0 }, { "dt_bias", RAD_OPD_WEIGHT, 0 },
+    { "conv_state", RAD_OPD_INOUT, 0 }, { "cu", RAD_OPD_IN, 0 },
+    { "a", RAD_OPD_IN, 1 }, { "b_gate", RAD_OPD_IN, 1 },
+    { "cache_idx", RAD_OPD_IN, 1 }, { "has_init", RAD_OPD_IN, 1 },
+    { "q", RAD_OPD_OUT, 0 }, { "k", RAD_OPD_OUT, 0 }, { "v", RAD_OPD_OUT, 0 },
+    { "g", RAD_OPD_OUT, 0 }, { "beta", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pGdnConvUpdate[] = {
+    P_INT("q_len"), P_INT("head_k"), P_INT("head_v"), P_INT("conv_width"), P_INTO("max_query_len")
+};
+static const RadOperandSpec oGdnConvUpdate[] = {
+    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 1 },
+    { "conv_state", RAD_OPD_INOUT, 0 }, { "state_idx", RAD_OPD_IN, 0 },
+    { "num_accepted", RAD_OPD_IN, 0 }, { "cu", RAD_OPD_IN, 0 },
+    { "q", RAD_OPD_OUT, 0 }, { "k", RAD_OPD_OUT, 0 }, { "v", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pGdnGatedRmsNorm[] = {
+    P_INT("M"), P_INT("channels"), P_F64("eps"), P_STR("act")
+};
+static const RadOperandSpec oGdnGatedRmsNorm[] = {
+    { "x", RAD_OPD_IN, 0 }, { "z", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "o", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pGdnKktSolve[] = {
+    P_INT("M"), P_INT("head_k"), P_CHUNK("chunk")
+};
+static const RadOperandSpec oGdnKktSolve[] = {
+    { "k", RAD_OPD_IN, 0 }, { "beta", RAD_OPD_IN, 0 }, { "g", RAD_OPD_IN, 0 },
+    { "cu", RAD_OPD_IN, 0 }, { "A", RAD_OPD_OUT, 0 }
+};
+static const RadParamSpec pGdnChunkScan[] = {
+    P_INT("M"), P_INT("head_k"), P_INT("head_v"), P_CHUNK("chunk"), P_F64O("scale"),
+    P_INTO("state_fp16")
+};
+static const RadOperandSpec oGdnChunkScan[] = {
+    { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
+    { "A", RAD_OPD_IN, 0 }, { "g", RAD_OPD_IN, 0 }, { "beta", RAD_OPD_IN, 0 },
+    { "h0", RAD_OPD_IN, 1 }, { "cu", RAD_OPD_IN, 0 },
+    { "o", RAD_OPD_OUT, 0 }, { "ht", RAD_OPD_OUT, 1 },
+    { "state_idx", RAD_OPD_IN, 1 }
+};
+static const RadParamSpec pGdnConvRecurrent[] = {
+    P_INT("q_len"), P_INT("head_k"), P_INT("head_v"), P_INT("conv_width"), P_INTO("n_head_v"),
+    P_F64O("scale"), P_F64O("eps"), P_F64O("l2_eps"), P_F64O("softplus_thr"), P_STRO("act"),
+    P_INTO("state_fp16"), P_STRO("state_form")
+};
+static const RadOperandSpec oGdnConvRecurrent[] = {
+    { "x", RAD_OPD_IN, 0 }, { "conv_w", RAD_OPD_WEIGHT, 0 }, { "conv_b", RAD_OPD_WEIGHT, 1 },
+    { "conv_state", RAD_OPD_INOUT, 0 }, { "conv_idx", RAD_OPD_IN, 0 },
+    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 },
+    { "A_log", RAD_OPD_WEIGHT, 0 }, { "dt_bias", RAD_OPD_WEIGHT, 0 },
+    { "state", RAD_OPD_INOUT, 0 }, { "state_idx", RAD_OPD_IN, 0 },
+    { "num_accepted", RAD_OPD_IN, 0 }, { "cu", RAD_OPD_IN, 0 },
+    { "z", RAD_OPD_IN, 0 }, { "norm_w", RAD_OPD_WEIGHT, 0 },
+    { "o", RAD_OPD_OUT, 0 }, { "o_q", RAD_OPD_OUT, 1 }, { "o_scale", RAD_OPD_OUT, 1 }
+};
+static const RadParamSpec pGdnRecurrent[] = {
+    P_INT("q_len"), P_INT("head_k"), P_INT("head_v"), P_INTO("n_head_v"), P_F64O("scale"),
+    P_F64O("eps"), P_F64O("l2_eps"), P_F64O("softplus_thr"), P_STRO("act"), P_INTO("state_fp16"),
+    P_STRO("state_form")
+};
+static const RadOperandSpec oGdnRecurrent[] = {
+    { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
+    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 },
+    { "A_log", RAD_OPD_WEIGHT, 0 }, { "dt_bias", RAD_OPD_WEIGHT, 0 },
+    { "state", RAD_OPD_INOUT, 0 }, { "state_idx", RAD_OPD_IN, 0 },
+    { "num_accepted", RAD_OPD_IN, 0 }, { "cu", RAD_OPD_IN, 0 },
+    { "z", RAD_OPD_IN, 1 }, { "norm_w", RAD_OPD_WEIGHT, 1 },
+    { "o", RAD_OPD_OUT, 0 },
+    { "o_q", RAD_OPD_OUT, 1 }, { "o_scale", RAD_OPD_OUT, 1 },
 };
 
 static const RadParamSpec pKvStore[] = {
@@ -452,6 +531,22 @@ static const RadOpSchema kSchemas[] = {
            "Rotary embedding in place over Q and K heads of a fused QKV projection."),
     SCHEMA("rope_rows", pRope, oRope,
            "Rotary embedding under its row-form name."),
+    SCHEMA("gdn_conv_prep", pGdnConvPrep, oGdnConvPrep,
+           "Gated-delta-net prefill preamble: causal conv + silu + state cache, q/k/v split, q/k l2 "
+           "norm, gate with its per-chunk cumsum, beta."),
+    SCHEMA("gdn_conv_update", pGdnConvUpdate, oGdnConvUpdate,
+           "The same convolution for a decode step over the rolling window at num_accepted-1."),
+    SCHEMA("gdn_gated_rmsnorm", pGdnGatedRmsNorm, oGdnGatedRmsNorm,
+           "o = x * rsqrt(mean_channels(x^2) + eps) * w * act(z), one row per (token, head)."),
+    SCHEMA("gdn_kkt_solve", pGdnKktSolve, oGdnKktSolve,
+           "A = (I + strict_lower(diag(beta) K K^T e^dg))^-1 per chunk."),
+    SCHEMA("gdn_chunk_scan", pGdnChunkScan, oGdnChunkScan,
+           "gated delta net chunked scan: WY recompute, state recurrence and output."),
+    SCHEMA("gdn_conv_recurrent_update", pGdnConvRecurrent, oGdnConvRecurrent,
+           "gdn_conv_update followed by gdn_recurrent_update, q, k and v never handed out."),
+    SCHEMA("gdn_recurrent_update", pGdnRecurrent, oGdnRecurrent,
+           "gdn decode recurrence against the paged state cache, per-candidate or anchor state, "
+           "with the gated RMS norm folded in."),
     SCHEMA("grid_embed", pGridEmbed, oGridEmbed,
            "x += a learned side x side position table resampled bilinearly (corners aligned) to each "
            "row's grid; coord is [4, M] (row, column, grid height, grid width)."),
@@ -633,6 +728,21 @@ static const RadConstraint cFillF32[]  = { C_IN("dtype", "f32") };
 static const RadConstraint cFillI32[]  = { C_IN("dtype", "i32") };
 static const RadConstraint cFillI64[]  = { C_IN("dtype", "i64") };
 
+/* gated delta net: `chunk` is RAD_DERIVED, so its C_EQ is how the resolver learns 64. */
+static const RadConstraint cGdnConvPrep[] = {
+    C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64)
+};
+static const RadConstraint cGdnConvUpdate[] = {
+    C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_GE("q_len", 1)
+};
+/* The kernel serves 64/128/256/512; Qwen 3.x needs 128, and 192/320/448 would be over-claimed. */
+static const RadConstraint cGdnGatedRmsNorm[] = { C_IN("act", "silu sigmoid"), C_EQ("channels", 128) };
+static const RadConstraint cGdnKktSolve[]  = { C_EQ("head_k", 128), C_EQ("chunk", 64) };
+static const RadConstraint cGdnChunkScan[] = { C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64) };
+static const RadConstraint cGdnConvRecurrent[] = {
+    C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_GE("q_len", 1)
+};
+static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
 static const RadConstraint cGridEmbed[] = { C_IN("dtype", "bf16 f16"), C_GE("n", 1), C_GE("side", 1) };
 static const RadConstraint cRopeTable[] = { C_GE("rot", 2), C_DIV("rot", 2) };
 static const RadConstraint cRope[] = {
@@ -1233,6 +1343,54 @@ static const RadKernelInfo kKernels[] = {
       "bf16 qkv in place, i32/f32 positions, fp32 angles",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRope), NOTUNE,
       nullptr, nullptr, cdna_rad_rope, nullptr, nullptr, nullptr, cdna_shape_rope },
+
+    /* ---- gated delta net (cdna_gdn_conv.hip, cdna_gdn_norm.hip, cdna_gdn_chunk.hip,
+     * cdna_gdn_recurrent.hip); no shape hooks where the head counts are not parameters ---- */
+    { "gdn_conv_prep_w4_h128_bf16", "gdn_conv_prep", "gdn",
+      "gdn prefill preamble: causal conv + silu + qkv split + q/k l2 norm + gate cumsum + beta",
+      "conv width 4, head_k = head_v = 128, chunk 64, varlen cu",
+      "bf16 x/state/q/k/v, bf16 or f32 conv weight and bias, f32 g/beta",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnConvPrep), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdn_conv_prep, nullptr, nullptr, nullptr, nullptr },
+    { "gdn_conv_update_w4_h128_bf16", "gdn_conv_update", "gdn",
+      "gdn decode conv: rolling speculative window over the conv state cache",
+      "conv width 4, head_k = head_v = 128, any q_len; out-of-window or negative-slot sequences "
+      "skipped on the device",
+      "bf16 x/state/q/k/v, bf16 or f32 conv weight and bias, i32 state_idx/num_accepted/cu",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnConvUpdate), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdn_conv_update, nullptr, nullptr, nullptr, nullptr },
+    { "gdn_gated_rmsnorm_bf16", "gdn_gated_rmsnorm", "gdn",
+      "gated rms norm over a (token, head) row: o = rms(x) . w . act(z)",
+      "channels 128, silu or sigmoid; z may be a column slice; o may alias x",
+      "bf16 x/z/o, f32 or bf16 weight, fp32 reduction",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnGatedRmsNorm), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdn_gated_rmsnorm, nullptr, nullptr, nullptr, cdna_shape_gdn_gated_rmsnorm },
+    { "gdn_kkt_solve_k128_c64", "gdn_kkt_solve", "gdn",
+      "gdn chunk preamble: blocked 16->32->64 inverse with split-f16 MFMA merges",
+      "head_k 128, chunk 64, varlen via cu, any H/Hg ratio",
+      "bf16 k, f32 beta/gate, bf16 or f32 A",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnKktSolve), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdn_kkt_solve, nullptr, nullptr, nullptr, nullptr },
+    { "gdn_chunk_scan_k128_v128_c64", "gdn_chunk_scan", "gdn",
+      "gated delta net chunked scan, state resident in MFMA accumulators",
+      "head_k 128, head_v 128, chunk 64, varlen via cu, optional h0/ht/state_idx",
+      "bf16 q/k/v/o, bf16 or f32 A, f32 gate/beta, f32 or f16 state",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnChunkScan), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdn_chunk_scan, nullptr, nullptr, nullptr, nullptr },
+    { "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update", "gdn",
+      "gdn decode conv then recurrence, q/k/v staged in scratch (byte-identical to the pair)",
+      "conv width 4, head_k/head_v 128; the two rows' own limits",
+      "as gdn_conv_update_w4_h128_bf16 and gdn_recurrent_update_k128_v128_bf16",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnConvRecurrent), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdn_conv_recurrent_update, cdna_rad_gdn_conv_recurrent_update_scratch,
+      nullptr, nullptr, nullptr },
+    { "gdn_recurrent_update_k128_v128_bf16", "gdn_recurrent_update", "gdn",
+      "gdn decode recurrence with the folded gated RMS norm; per_candidate and anchor state forms",
+      "head_k/head_v 128, any value/key head ratio, padded paged state; anchor windows past 16 "
+      "skipped on the device",
+      "bf16 q/k/v/z/o, bf16 or f32 a/b, f32 A_log/dt_bias, f32 or f16 state, optional e4m3 o_q",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnRecurrent), NOTUNE,
+      nullptr, nullptr, cdna_rad_gdn_recurrent_update, nullptr, nullptr, nullptr, nullptr },
 
     { "grid_embed_bf16", "grid_embed", "elem",
       "x += bilinear (align_corners) resample of a side x side position table at each row's grid",
