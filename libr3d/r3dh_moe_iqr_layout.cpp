@@ -4,7 +4,7 @@
 #include <cstring>
 
 namespace r3dh_moe_iqr {
-int config(const RadParam* params, int count, Config* output, bool allow_band) {
+int config(const RadParam* params, int count, Config* output, bool allow_band, bool allow_compact) {
     if (!output || count < 0 || (count && !params)) return RAD_E_INVAL;
     if (std::strcmp(rad_param_gets(params, count, "dtype", ""), "i8a8h")
         || std::strcmp(rad_param_gets(params, count, "a_order", "token"), "token"))
@@ -17,10 +17,11 @@ int config(const RadParam* params, int count, Config* output, bool allow_band) {
     const int64_t odd = rad_param_geti(params, count, "N_odd", width);
     const int64_t experts = rad_param_geti(params, count, "n_expert", 0);
     if (tokens < 1 || tokens > 2048 || !((width == 1280 && odd == 1280)
-        || ((width == 512 || width == 768) && (odd == 512 || odd == 768)))
+        || (width == 512 && odd == 768) || (width == 768 && odd == 512)
+        || (allow_compact && experts != 512 && width == odd && (width == 512 || width == 768)))
         || rad_param_geti(params, count, "K", 0) != 2560
         || rad_param_geti(params, count, "K_odd", 2560) != 2560
-        || (experts != 512 && experts != 510 && experts != 508)
+        || (experts != 512 && !(allow_compact && (experts == 510 || experts == 508)))
         || rad_param_geti(params, count, "top_k", 0) != 10
         || rad_param_geti(params, count, "group", 128) != 128
         || rad_param_geti(params, count, "a_group", 128) != 128
@@ -47,7 +48,7 @@ bool tensor(const RadTensor* value, uint32_t type, int rows, int columns) {
 int inspect(const RadParam* params, int count, int operand, const RadEncoding* encoding,
             const int* selected, const RadTensor* planes, int plane_count, View* view) {
     Config geometry;
-    const int status = config(params, count, &geometry, true);
+    const int status = config(params, count, &geometry, true, true);
     if (status != RAD_OK) return status;
     if (operand != 2 && operand != 3 && operand != 6 && operand != 7)
         return RAD_E_UNSUPPORTED;
@@ -100,9 +101,14 @@ int64_t size(const View& view) {
 
 extern "C" int r3dh_moe_iqr_shape(const RadParam* params, int count, int operand,
                                  RadOpdDesc* output) {
+    return r3dh_moe_iqr::shape(params, count, operand, output, false);
+}
+
+int r3dh_moe_iqr::shape(const RadParam* params, int count, int operand, RadOpdDesc* output,
+                        bool allow_compact) {
     if (!output || operand < 0 || operand > 9) return RAD_E_INVAL;
     Config geometry;
-    const int status = config(params, count, &geometry, true);
+    const int status = config(params, count, &geometry, true, allow_compact);
     if (status != RAD_OK) return status;
     *output = RadOpdDesc{};
     output->idx_const = -1;

@@ -1,7 +1,7 @@
 #include "format/radfile.h"
 #include "format/share.h"
 #include "format/encoding.h"
-#include "../arch/common/rad_fp8.h"
+#include "../arch/common/rad_linear.h"
 #include "rad_quant.h"
 
 namespace iqr_group {

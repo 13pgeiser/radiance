@@ -597,7 +597,7 @@ extern "C" int r3dh_moe_iqr_launch(const RadArgs* arguments, RadStream stream) {
     // A tenth operand, `split`, marks an in-step checkpoint; every row here is computed alone, so it changes nothing.
     if (!arguments || (arguments->n_t != 9 && arguments->n_t != 10) || !arguments->t) return RAD_E_INVAL;
     Call call{};
-    int status = config(arguments->p, arguments->n_p, &call.geometry);
+    int status = config(arguments->p, arguments->n_p, &call.geometry, false, true);
     if (status != RAD_OK) return status;
     const RadTensor* tensors = arguments->t;
     if (tensors[8].rank != 2 || tensors[8].shape[0] < 10
@@ -663,6 +663,6 @@ extern "C" int r3dh_moe_iqr_launch(const RadArgs* arguments, RadStream stream) {
 
 extern "C" int64_t r3dh_moe_iqr_scratch(const RadArgs* arguments) {
     Config geometry{};
-    if (!arguments || config(arguments->p, arguments->n_p, &geometry) != RAD_OK) return 0;
+    if (!arguments || config(arguments->p, arguments->n_p, &geometry, false, true) != RAD_OK) return 0;
     return int64_t(map_capacity(geometry.tokens * 10, geometry.experts)) * sizeof(int2);
 }

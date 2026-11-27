@@ -1045,7 +1045,7 @@ TEST(r3d_tp1_moe_prefill_bench) {
     const int experts = 512, width = 1280, inner = 640;
     std::array<moe_boundary::Expert, 2> weights{moe_boundary::load(model, 0, 0, 0, 0, true),
         moe_boundary::load(model, 0, 1, 0, 1, true)};
-    const auto* gate = moe_boundary::registered(library, "model_moe_iqr_1280_1280_strict");
+    const auto* gate = moe_boundary::registered(library, "model_moe_iqr_mapped_1280_1280_strict");
     const auto* down = moe_boundary::registered(library, "model_moe_w4nl_640_640_strict");
     const auto* quant = moe_boundary::registered(library, "model_gated_had_640_strict");
     const char* pooled_percent = std::getenv("RAD_TP1_MOE_HOST_PERCENT");

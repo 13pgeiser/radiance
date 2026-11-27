@@ -178,7 +178,7 @@ void chain(Model& model, Library& library, int layer, int rank, RadStream stream
     const int width = single ? 1280 : 768, inner = width / 2;
     const int output_pitch = width + 13, code_pitch = inner + 13, factor_pitch = inner / 128 + 4;
     const std::string suffix = single ? "1280_1280_strict" : rank ? "512_768_strict" : "768_512_strict";
-    const auto* gate = registered(library, layer == 0 ? "model_moe_iqr_" + suffix
+    const auto* gate = registered(library, layer == 0 ? "model_moe_iqr_mapped_" + suffix
         : "mixed_iqr_" + std::to_string(experts) + "_" + suffix);
     const std::string down_suffix = single ? "640_640_strict" : rank ? "256_384_strict" : "384_256_strict";
     const auto* down = registered(library, layer == 0 ? "model_moe_w4nl_" + down_suffix

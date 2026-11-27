@@ -404,6 +404,11 @@ RadKernelInfo moe_kernel(const char* name, const RadConstraint* constraints, int
     return result;
 }
 const RadKernelInfo kernels[]{
+#ifdef R3D_EXPERT_IQR
+    moe_kernel("model_moe_iqr_mapped_768_512_strict", RANGE(iqr_768_512), false),
+    moe_kernel("model_moe_iqr_mapped_512_768_strict", RANGE(iqr_512_768), false),
+    moe_kernel("model_moe_iqr_mapped_1280_1280_strict", RANGE(iqr_1280_1280), false),
+#endif
     moe_kernel("model_moe_w4nl_384_256_strict", RANGE(w4nl_384_256), true),
     moe_kernel("model_moe_w4nl_256_384_strict", RANGE(w4nl_256_384), true),
     moe_kernel("model_moe_w4nl_640_640_strict", RANGE(w4nl_640_640), true),

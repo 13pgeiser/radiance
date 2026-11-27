@@ -1671,11 +1671,11 @@ static constexpr RadKernelInfo iqr_gate(const char* name, const RadConstraint (&
 
 static const RadConstraint cGemmIqrScalar[] = {
     C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_GE("M", 1), C_LE("M", 2),
-    C_DIV("N", 16), C_DIV("K", 128)
+    C_DIV("N", 16), C_GE("K", 512), C_DIV("K", 128)
 };
 static const RadConstraint cGemmIqrPrefill[] = {
     C_IN("dtype", "i8a8h"), C_EQ("group", 128), C_GE("M", 3), C_LE("M", 2048),
-    C_DIV("N", 16), C_DIV("K", 128)
+    C_DIV("N", 16), C_GE("K", 512), C_DIV("K", 128)
 };
 static const int64_t kIqrImplementations[] = {0, 1, 2};
 static const RadTunable tIqrDecode[] = {
@@ -1686,6 +1686,7 @@ static const RadTunable tIqrPrefill[] = {
 };
 
 static const RadKernelInfo kKernels[] = {
+#ifdef R3D_DENSE_IQR
 { "gemm_nt_q_iqr_decode", "gemm_nt_q", "gemm",
   "Compressed computed-trellis IQR with strict integer group accumulation",
   "u3/u4/u5, L16, run128/256, row-f32 and column-f32 scales, M1..2",
@@ -1700,7 +1701,6 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, 1, ROW(cGemmIqrPrefill), tIqrPrefill, NELEM(tIqrPrefill), nullptr,
   nullptr, nullptr, r3d_rad_gemm_iqr_scalar, nullptr,
   r3d_rad_layout_iqr, r3d_rad_relayout_iqr, r3d_shape_gemm_iqr, r3d_rad_unrelayout_iqr },
-#ifdef R3D_DENSE_IQR
        r3d_i8_gemm::packed,
 #endif
 /* ------------------------------------------------------------------ r3d_model_bf16.hip

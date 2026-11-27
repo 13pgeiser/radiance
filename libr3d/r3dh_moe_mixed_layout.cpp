@@ -11,13 +11,13 @@ int compact(const RadParam* params, int count) {
 int r3dh_moe_mixed::config(const RadParam* params, int count,
                           r3dh_moe_iqr::Config* output) {
     const int status = compact(params, count);
-    return status == RAD_OK ? r3dh_moe_iqr::config(params, count, output) : status;
+    return status == RAD_OK ? r3dh_moe_iqr::config(params, count, output, false, true) : status;
 }
 
 extern "C" int r3dh_moe_mixed_iqr_shape(const RadParam* params, int count,
                                         int operand, RadOpdDesc* output) {
     const int status = compact(params, count);
-    return status == RAD_OK ? r3dh_moe_iqr_shape(params, count, operand, output) : status;
+    return status == RAD_OK ? r3dh_moe_iqr::shape(params, count, operand, output, true) : status;
 }
 
 extern "C" int r3dh_moe_mixed_iqr_layout(const RadParam* params, int count, int operand,

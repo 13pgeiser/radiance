@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
     const auto row_count = reinterpret_cast<decltype(&rad_kernel_count)>(dlsym(library, "rad_kernel_count"));
     const auto row_at = reinterpret_cast<decltype(&rad_kernel_at)>(dlsym(library, "rad_kernel_at"));
     IQR_CHECK(row_count && row_at);
-    auto match = [&](const iqr_fixture::Params& params) {
+    auto match = [&](const iqr_fixture::Params& params, const char* family = "model_moe_iqr_") {
         rad::Geometry geometry;
         for (const auto& param : params) {
             if (param.kind == RAD_P_INT) geometry.set_i(param.key, param.ival);
@@ -182,6 +182,8 @@ int main(int argc, char** argv) {
         for (int index = 0; index < row_count(); ++index) {
             const auto* candidate = row_at(index);
             if (candidate->domain != RAD_DOMAIN_DEVICE || std::strcmp(candidate->op, "moe_gemm_q")) continue;
+            if (std::strncmp(candidate->name, family, std::strlen(family))) continue;
+            if (!std::strcmp(family, "model_moe_iqr_") && !std::strncmp(candidate->name, "model_moe_iqr_mapped_", 21)) continue;
             if (std::all_of(candidate->constraints, candidate->constraints + candidate->n_constraints,
                     [&](const RadConstraint& constraint) { return rad::constraint_holds(constraint, geometry); })) {
                 IQR_CHECK(!row);
@@ -200,6 +202,8 @@ int main(int argc, char** argv) {
         const auto* row = rows[index] = match(geometry);
         IQR_CHECK(row && name == row->name && row->layout && row->relayout && row->unrelayout
             && row->opd_shape && row->launch && !row->scratch);
+        const auto* mapped = match(geometry, "model_moe_iqr_mapped_");
+        IQR_CHECK(mapped && mapped->scratch && mapped->priority > row->priority);
         RadOpdDesc desc{};
         for (int operand : {0, 1}) {
             IQR_CHECK(row->opd_shape(geometry.data(), geometry.size(), operand, &desc) == RAD_OK);
@@ -230,6 +234,7 @@ int main(int argc, char** argv) {
         invalid = geometry;
         invalid[5] = RAD_INT("n_expert", 510);
         IQR_CHECK(!match(invalid));
+        IQR_CHECK(!match(invalid, "model_moe_iqr_mapped_") && match(invalid, "mixed_iqr_510_"));
         invalid = geometry;
         invalid[11] = RAD_STR("a_order", "sorted");
         IQR_CHECK(!match(invalid));
@@ -237,7 +242,7 @@ int main(int argc, char** argv) {
         invalid[10] = RAD_STR("dtype", "w4nl64a8i8h");
         IQR_CHECK(!match(invalid));
         invalid[10] = RAD_STR("dtype", "fp8a8f32");
-        const auto* fallback = match(invalid);
+        const auto* fallback = match(invalid, "moe_gemm_q_e4m3");
         IQR_CHECK(fallback && !std::strcmp(fallback->name, "moe_gemm_q_e4m3"));
     }
     IQR_CHECK(!match(iqr_fixture::params(512, 512)));

@@ -1,9 +1,10 @@
 # Qwen3.8 Flash Next on RDNA3 (gfx1100)
 
 [Draft #563](https://codeberg.org/StillDeadcode/radiance/pulls/563) tracks the integrated
-model and measurements. For merge review, see [dense IQR #620](https://codeberg.org/StillDeadcode/radiance/pulls/620)
-and [routed expert IQR gate/up #622](https://codeberg.org/StillDeadcode/radiance/pulls/622).
-Both target `main` independently; W4NL down and mixed/protected experts are not in #622.
+model and measurements. The baseline [dense IQR #620](https://codeberg.org/StillDeadcode/radiance/pulls/620)
+and [routed expert IQR gate/up #622](https://codeberg.org/StillDeadcode/radiance/pulls/622)
+are already on `main`. This integration adds optimized decode/prefill and mapped expert rows
+alongside the upstream rows; W4NL down and mixed/protected experts were not part of #622.
 
 libr3d runs the Qwen3.8 Flash Next IQR-V4 container (`qwen4exp_fp8`) on one or two Radeon PRO
 W7900D cards (gfx1100, 48 GiB per card). Other gfx1100 cards were not tested here. The

@@ -41,9 +41,11 @@ R3DH_MOE_IQR_HD inline uint32_t state(const uint8_t* codes, int columns, int row
     }
     return result;
 }
-int config(const RadParam* params, int count, Config* output, bool allow_band = false);
+int config(const RadParam* params, int count, Config* output, bool allow_band = false, bool allow_compact = false);
+int shape(const RadParam* params, int count, int operand, RadOpdDesc* output, bool allow_compact);
 }
 extern "C" {
+int64_t r3dh_moe_iqr_scratch(const RadArgs* arguments);
 int r3dh_moe_iqr_shape(const RadParam* params, int count, int operand,
     RadOpdDesc* output);
 int r3dh_moe_iqr_layout(const RadParam* params, int count, int operand,
