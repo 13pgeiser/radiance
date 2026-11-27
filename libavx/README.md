@@ -3,8 +3,13 @@
 The conventional op vocabulary in hand-written x86 SIMD, dispatched at run time by CPU feature.
 
 libavx is a kernel plugin beside `libref` and `libr4d`. libref is the only other host
-implementation, and it is a slow reference. libavx implements all 161 of libref's ops with the
-same schemas and the same answers to a tolerance, the image generator's included (below).
+implementation, and it is a slow reference. libavx implements the host-serving vocabulary with the
+same schemas and answers to a tolerance, the image generator's included (below). Fourteen
+GPU-specialised ops used by Wan, Krea2 and Inkling 2 have production rows in `libr4d` and oracle
+rows in `libref`, but no `libavx` row: `flow_unipc_step`, `timestep_embed_f64`, `wan_vae_frame_cu`,
+`wan_vae_history`, `wan_vae_expand`, `wan_unpatch`, `wan_mod_norm`, `wan_gated_add`,
+`wan_rope_table`, `wan_rope`, `attn_dense_ref`, `dspark_rnn_markov_greedy`, `attn_umt5` and
+`gelu_umt5`. Those graph features require a device kernel; they cannot fall back to CPU execution.
 
     cmake -S libavx -B build-avx -DCMAKE_PREFIX_PATH=<radiance prefix> && cmake --build build-avx -j4
     K=build-avx/radiance_home/kernels; R=<radiance prefix>/share/radiance/kernels

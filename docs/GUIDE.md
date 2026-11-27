@@ -293,7 +293,7 @@ that declares itself a reference implementation last.
 |---|---|
 | `libr4d` | the device library for AMD RDNA4 (`gfx12xx`): paged and dense attention, gated delta net, all-reduce over P2P or a host-memory mailbox, skinny and tiled quantised GEMM, rotate-and-quantise fusions. Built when ROCm is present and the build targets a `gfx12` card |
 | `libref` | every op, naively and generically: the last-resort fallback and the correctness oracle `rad-kbench` measures against |
-| `libavx` | the host library: the same vocabulary in x86 SIMD, dispatched by CPU feature at load. Serves every op placed on the host, including the n-gram embedding's gather. Built on x86-64 |
+| `libavx` | host SIMD kernels dispatched by CPU feature, including the n-gram embedding gather. It lacks host rows for several GPU-specialised operations; see [libavx](../libavx/README.md). Built on x86-64 |
 
 A library that does not cover the configured card stays out of the build, so the tree still builds
 and runs.

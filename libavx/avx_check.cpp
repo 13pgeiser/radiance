@@ -1,5 +1,5 @@
-/* avx_check.cpp -- rad-avx-check: a host kernel library against libref, every op, every ISA level,
- * no engine.
+/* avx_check.cpp -- rad-avx-check: a host kernel library against libref, every host-serving op,
+ * every ISA level, no engine.
  *
  * rad-kbench needs rad_core, a Geometry, the plugin loader and sometimes a recorded fixture, i.e.
  * building the engine. This is the same comparison with only two dlopen calls, a geometry table and
@@ -13,9 +13,11 @@
  *      (avx_registry.cpp), checked here with the loader's rule: parameter key/type/requiredness
  *      and operand role/optionality, by position; names are not compared.
  *
- *   2. Coverage. libavx must implement every op libref implements. An absent row and a row that
- *      returns RAD_E_UNSUPPORTED are reported separately and neither passes; this catches kernels
- *      built but never wired.
+ *   2. Coverage. libavx must implement every host-serving op libref implements. The GPU-specialised
+ *      ops listed in expected_gpu_only_op are exempt: their production rows are in libr4d, and the
+ *      host library intentionally does not serve those graph features. An absent unexpected row
+ *      and a row that returns RAD_E_UNSUPPORTED are reported separately and neither passes; this
+ *      catches kernels built but never wired.
  *
  *   3. The numbers. Both plugins get byte-identical inputs and every OUT and INOUT operand is
  *      compared. The finiteness pattern is compared first (a NaN on one side only is a failure;
@@ -39,6 +41,27 @@
 #include "avx_isa.h"
 
 #include <cinttypes>
+#include <cstring>
+
+namespace {
+
+/* These ops were added for GPU-oriented Wan, Krea2 and Inkling 2 graphs. Their production rows are
+ * in libr4d; libref supplies the oracle, but libavx has no host row. Keep the exception exact so a
+ * newly added conventional op still fails coverage until libavx implements it. */
+bool expected_gpu_only_op(const char* op) {
+    static constexpr const char* kOps[] = {
+        "flow_unipc_step",       "timestep_embed_f64", "wan_vae_frame_cu",
+        "wan_vae_history",      "wan_vae_expand",     "wan_unpatch",
+        "wan_mod_norm",         "wan_gated_add",      "wan_rope_table",
+        "wan_rope",             "attn_dense_ref",     "dspark_rnn_markov_greedy",
+        "attn_umt5",            "gelu_umt5",
+    };
+    for (const char* candidate : kOps)
+        if (std::strcmp(op, candidate) == 0) return true;
+    return false;
+}
+
+}  // namespace
 
 /* ================================================================== comparison */
 Err compare(const float* got, const float* ref, int64_t n) {
@@ -705,20 +728,27 @@ int main(int argc, char** argv) {
      *
      * Any op libref implements and libavx lacks is a failure. For another library every gap is
      * listed. */
-    int missing = 0, device_only = 0;
+    int missing = 0, device_only = 0, expected_gpu_only = 0;
     std::vector<std::string> gaps;
     for (int i = 0, n = ref.kernel_count(); i < n; ++i) {
         const RadKernelInfo* kr = ref.kernel_at(i);
         if (!kr || !kr->op) continue;
         if (lib.host_row(kr->op)) continue;
         if (lib.row(kr->op)) ++device_only;
+        if (ck.own && expected_gpu_only_op(kr->op)) {
+            ++expected_gpu_only;
+            std::printf("DEVICE  %-24s libr4d serves it; no libavx host row (not checked)\n",
+                        kr->op);
+            continue;
+        }
         if (ck.own) std::printf("COVER   %-24s libref implements it, %s does not\n", kr->op, who);
         ++missing;
         gaps.push_back(kr->op);
     }
     if (ck.own) {
-        std::printf("coverage: libref %d rows, %s %d rows, %d op(s) missing\n",
-                    ref.kernel_count(), who, lib.kernel_count(), missing);
+        std::printf("coverage: libref %d rows, %s %d rows, %d unexpected op(s) missing, "
+                    "%d GPU-specialised op(s) without host rows\n",
+                    ref.kernel_count(), who, lib.kernel_count(), missing, expected_gpu_only);
     } else {
         std::printf("coverage: libref %d rows, %s %d rows; %d of libref's ops have no host row "
                     "here (%d a device row only)", ref.kernel_count(), who, lib.kernel_count(),

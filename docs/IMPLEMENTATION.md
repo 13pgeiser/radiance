@@ -39,9 +39,10 @@ libref/           every op, naively and correctly, host domain: the oracle and l
 libr4d/           the RDNA4 (gfx12xx) kernel library: kernels, rows, layouts, fusion claims
 libr3d/           the RDNA3/3.5 (gfx11xx) kernel library
 libhalo/          the Strix Halo (gfx1151) kernel library
-libavx/           the same vocabulary in x86 SIMD, host domain: the production host kernels,
-                  built on every x86-64 build because the engine refuses to serve an op that
-                  resolves only to libref (without debug-accept-reference-kernels)
+libavx/           the host-serving vocabulary in x86 SIMD: production host kernels, built on
+                  every x86-64 build. Fourteen GPU-specialised ops currently have no AVX row;
+                  see libavx/README.md. The engine refuses an op that resolves only to libref
+                  unless debug-accept-reference-kernels is set.
 libquant/         the built-in quantisers rad-convert's recipes name: grids, transforms, rtn, gptq
 plugin/spechub/   the draft-coupling ops (`mtp_couple_propose`, `mtp_couple_verify`, `mtp_trav_verify`,
                   `dflash_couple_propose`, `draft-coupling: on`): schemas and shapes on the host,
