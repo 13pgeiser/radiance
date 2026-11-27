@@ -4,6 +4,7 @@
 
 #include <hip/hip_runtime.h>
 #include <math.h>
+#include <stdlib.h>
 #include <stdint.h>
 
 #include "cdna_plugin.h"
@@ -503,11 +504,11 @@ rmsnorm_had_quant_i8g_kernel(const uint16_t* __restrict__ x, uint16_t* __restric
 
 /* ================================================================================== layernorm */
 
-template <int F16, int WF, int BF>
+template <int F16>
 __global__ void __launch_bounds__(kNThreads)
 layernorm_kernel(const uint16_t* __restrict__ x, const void* __restrict__ w,
                  const void* __restrict__ b, uint16_t* __restrict__ y,
-                 int n, long long x_ld, long long y_ld, float eps)
+                 int n, long long x_ld, long long y_ld, float eps, int wf, int bf)
 {
     __shared__ float smem[kNWaves];
     const int row = (int)blockIdx.x;
@@ -528,8 +529,8 @@ layernorm_kernel(const uint16_t* __restrict__ x, const void* __restrict__ w,
 
     for (int i = tid; i < n; i += kNThreads) {
         const float d  = dt_load(xr + i, F16) - mean;
-        const float wi = w_load(w, i, WF, F16);
-        const float bi = b ? w_load(b, i, BF, F16) : 0.0f;
+        const float wi = w_load(w, i, wf, F16);
+        const float bi = b ? w_load(b, i, bf, F16) : 0.0f;
         dt_store(yr + i, d * rstd * wi + bi, F16);
     }
 }
@@ -605,6 +606,18 @@ scale_kernel(const uint16_t* __restrict__ x, const void* __restrict__ s_ptr,
     dt_store(y + r * y_ld + c, dt_load(x + r * x_ld + c, F16) * s, F16);
 }
 
+/* Integer casts bypass f32 (ids above 2^24 survive); narrowing truncates, as libref's st_int. */
+template <typename TF, typename TT>
+__global__ void __launch_bounds__(kNThreads)
+int_cast_kernel(const TF* __restrict__ x, TT* __restrict__ y, long long M, long long n,
+                long long x_ld, long long y_ld)
+{
+    const long long idx = (long long)blockIdx.x * kNThreads + threadIdx.x;
+    if (idx >= M * n) return;
+    const long long r = idx / n, c = idx % n;
+    y[r * y_ld + c] = (TT)x[r * x_ld + c];
+}
+
 template <typename T>
 __global__ void __launch_bounds__(kNThreads)
 fill_kernel(T* __restrict__ y, long long M, long long n, long long y_ld, T val)
@@ -639,7 +652,14 @@ act_mul_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
     const float av = dt_load(a + r * a_ld + c, F16);
     const float bv = dt_load(b + (b_bcast ? c : (r * b_ld + c)), F16);
     /* docs/OPS.md: the activation is rounded to y's dtype before the product */
-    const float act = (OP == 3) ? gelu_tanh_f(av) : act_eval(OP, av);
+    float act;
+    if constexpr (OP == 3) act = gelu_tanh_f(av);
+    else if constexpr (OP == 4) {
+        /* quick_gelu as libref: sigmoid of a * bf16(1.702), that product rounded to y's dtype
+         * (the unfused mul-then-act_mul pair it replaces). */
+        const float t = av * 1.703125f;
+        act = 1.0f / (1.0f + expf(-(F16 ? f16_to_f32(f32_to_f16(t)) : bf16_to_f32(f32_to_bf16(t)))));
+    } else act = act_eval(OP, av);
     const uint16_t ar = F16 ? f32_to_f16(act) : f32_to_bf16(act);
     const float af = F16 ? f16_to_f32(ar) : bf16_to_f32(ar);
     dt_store(y + r * y_ld + c, af * bv, F16);
@@ -730,13 +750,19 @@ cast_kernel(const void* __restrict__ x, void* __restrict__ y,
 
 enum : int { ROPE_NEOX = 0, ROPE_GPTJ = 1, ROPE_MROPE = 2, ROPE_IMROPE = 3, ROPE_AXIAL = 4 };
 
+/* Up to 8 position sections (mrope/axial): section c owns frequencies [start[c], start[c+1]). */
+struct RopeSec {
+    int n;
+    int start[9];
+};
+
 template <int F16, int MODE, int POS64>
 __global__ void __launch_bounds__(kNThreads)
 rope_kernel(uint16_t* __restrict__ qkv, const void* __restrict__ pos,
             int M, int head_dim, int n_rot_heads, int pair_span, int nfreq, int ladder_dim,
             long long row_stride, float theta, float scale,
             int s0, int s1, int s2, long long pos_c_stride,
-            RadYarn y)
+            RadYarn y, RadLlama3 l3, RopeSec sec)
 {
     const int half = pair_span >> 1;
     const long long tot = (long long)M * n_rot_heads * nfreq;
@@ -756,26 +782,25 @@ rope_kernel(uint16_t* __restrict__ qkv, const void* __restrict__ pos,
     };
 
     int comp = 0;
-    if constexpr (MODE == ROPE_MROPE) {
-        if (p >= s0 + s1) comp = 2;
-        else if (p >= s0) comp = 1;
+    if constexpr (MODE == ROPE_MROPE || MODE == ROPE_AXIAL) {
+        while (comp + 1 < sec.n && p >= sec.start[comp + 1]) ++comp;
     } else if constexpr (MODE == ROPE_IMROPE) {
         const int c = p % 3;
         if (c == 1 && p < 3 * s1) comp = 1;
         else if (c == 2 && p < 3 * s2) comp = 2;
-    } else if constexpr (MODE == ROPE_AXIAL) {
-        comp = (p >= nfreq / 2) ? 1 : 0;
     }
+    (void)s0;
 
     const float position = read_pos(comp);
     float freq;
     if constexpr (MODE == ROPE_AXIAL) {
-        const int q = nfreq / 2;
-        const int j = (p >= q) ? (p - q) : p;
-        freq = 1.0f / (float)pow((double)theta, (double)((float)(2 * j) / (float)(2 * q)));
+        /* Each section on its own ladder theta^(-2j / (2 * s_c)). */
+        const int j  = p - sec.start[comp];
+        const int sc = sec.start[comp + 1] - sec.start[comp];
+        freq = 1.0f / (float)pow((double)theta, (double)((float)(2 * j) / (float)(2 * sc)));
     } else {
         const float inv = 1.0f / (float)pow((double)theta, (double)((float)(2 * p) / (float)ladder_dim));
-        freq = y.frequency(inv, p);
+        freq = l3.frequency(y.frequency(inv, p));
     }
     const float angle = position * freq;
     const float cs = cosf(angle) * y.magnitude;
@@ -796,13 +821,77 @@ rope_kernel(uint16_t* __restrict__ qkv, const void* __restrict__ pos,
     dt_store(head + i1, x0 * sn + x1 * cs, F16);
 }
 
+/* grid_embed: x += the side x side position table resampled bilinearly (corners aligned, edge taps
+ * clamped) to each row's grid, the four taps summed in f32 and rounded to x's dtype before the add
+ * (libref's ref_grid_embed). coord is [4, M]: row, column, grid height, grid width. */
+template <int XF16, int TF>   /* TF: 0 bf16, 1 f16, 2 f32 table */
+__global__ void __launch_bounds__(kNThreads)
+grid_embed_kernel(uint16_t* __restrict__ x, const void* __restrict__ tab, const int32_t* __restrict__ crd,
+                  int rows, int n, int side, long long x_ld, long long t_ld, long long cs, long long ms)
+{
+    const int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    const int gr = crd[0 * cs + (long long)r * ms], gc = crd[1 * cs + (long long)r * ms];
+    const int gh = crd[2 * cs + (long long)r * ms], gw = crd[3 * cs + (long long)r * ms];
+    int th[2], tw[2];
+    float wh[2], ww[2];
+    auto axis = [&](int idx, int size, int* t, float* w) {
+        const float src = (float)idx * (float)(side - 1) / (float)(size - 1 > 1 ? size - 1 : 1);
+        const float fl = floorf(src);
+        for (int k = 0; k < 2; ++k) {
+            const int tap = (int)fl + k;
+            t[k] = tap < 0 ? 0 : (tap > side - 1 ? side - 1 : tap);
+            const float d = fabsf(src - fl - (float)k);
+            w[k] = 1.0f - d > 0.0f ? 1.0f - d : 0.0f;
+        }
+    };
+    axis(gr, gh, th, wh);
+    axis(gc, gw, tw, ww);
+    auto ld = [&](long long row, int i) -> float {
+        if constexpr (TF == 2) return ((const float*)tab)[row * t_ld + i];
+        else return dt_load((const uint16_t*)tab + row * t_ld + i, TF == 1);
+    };
+    uint16_t* xr = x + (long long)r * x_ld;
+    for (int i = (int)threadIdx.x; i < n; i += kNThreads) {
+        float acc = 0.0f;
+        for (int ki = 0; ki < 2; ++ki)
+            for (int kj = 0; kj < 2; ++kj)
+                acc += ld((long long)th[ki] * side + tw[kj], i) * (wh[ki] * ww[kj]);
+        const float pe = XF16 ? f16_to_f32(f32_to_f16(acc)) : bf16_to_f32(f32_to_bf16(acc));
+        dt_store(xr + i, dt_load(xr + i, XF16) + pe, XF16);
+    }
+}
+
+/* rope_table: cos/sin for the positions a step names, at each position's own row of a [rows, rot]
+ * plane, cos in the first half and sin in the second; `rope`'s angles exactly (libref's
+ * ref_rope_table). A negative or out-of-range position writes nothing. */
+template <int DT> /* 0 bf16, 1 f16, 2 f32 */
+__global__ void __launch_bounds__(kNThreads)
+rope_table_kernel(const void* __restrict__ pos, int pos_kind, void* __restrict__ cs, int M, int rot,
+                  long long rows, int den, float theta, float scale, RadYarn y)
+{
+    const int half = rot >> 1;
+    const long long idx = (long long)blockIdx.x * kNThreads + threadIdx.x;
+    if (idx >= (long long)M * half) return;
+    const int m = (int)(idx / half), i = (int)(idx % half);
+    const long long pp = (pos_kind == 1) ? ((const int64_t*)pos)[m] : (long long)((const int32_t*)pos)[m];
+    if (pp < 0 || pp >= rows) return;
+    const float p   = (float)pp / (scale != 0.0f ? scale : 1.0f);
+    const float inv = y.frequency(1.0f / (float)pow((double)theta, (double)((float)(2 * i) / (float)den)), i);
+    const float ang = p * inv;
+    const float c = cosf(ang) * y.magnitude, s = sinf(ang) * y.magnitude;
+    const long long o = pp * rot + i;
+    if constexpr (DT == 2) { ((float*)cs)[o] = c; ((float*)cs)[o + half] = s; }
+    else { dt_store((uint16_t*)cs + o, c, DT == 1); dt_store((uint16_t*)cs + o + half, s, DT == 1); }
+}
+
 /* =================================================================================== kv_store */
 
 template <int IN_F16, int KV_KIND> /* KV_KIND: 0 bf16, 1 f16, 2 fp8_e4m3 */
 __global__ void __launch_bounds__(kNThreads)
 kv_store_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
                 const int32_t* __restrict__ slots, void* __restrict__ cache,
-                int M, int kv_heads, int head_dim, int block_size,
+                int M, int kv_heads, int head_dim, int block_size, long long n_slots,
                 long long k_ld, long long v_ld,
                 long long cb_nb0, long long cb_nb1, long long cb_nb2,
                 float k_inv_scale, float v_inv_scale)
@@ -818,7 +907,7 @@ kv_store_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int d  = rem % head_dim;
 
     const int32_t slot = slots[m];
-    if (slot < 0) return;
+    if (slot < 0 || slot >= n_slots) return;
 
     const int blk = slot / block_size;
     const int off = slot % block_size;
@@ -846,7 +935,7 @@ template <int IN_F16>
 __global__ void __launch_bounds__(kWave)
 kv_store_i8_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
                    const int32_t* __restrict__ slot_mapping, int8_t* __restrict__ cache,
-                   int M, int kv_heads, int head_dim, int block_size,
+                   int M, int kv_heads, int head_dim, int block_size, long long n_slots,
                    long long k_ld, long long v_ld,
                    long long cb_nb0, long long cb_nb1, long long cb_nb2)
 {
@@ -857,7 +946,7 @@ kv_store_i8_kernel(const uint16_t* __restrict__ k, const uint16_t* __restrict__ 
     const int m = mh / kv_heads;
     const int h = mh % kv_heads;
     const int32_t slot = slot_mapping[m];
-    if (slot < 0) return;
+    if (slot < 0 || slot >= n_slots) return;
 
     const int lane = (int)threadIdx.x;
     const int blk  = slot / block_size;
@@ -1654,13 +1743,13 @@ extern "C" int cdna_rad_layernorm(const RadArgs* a, RadStream stream)
     const dim3 grid((unsigned)M), block(kNThreads);
 
     if (!f16)
-        CDNA_KLAUNCH(CDNA_KNAME((layernorm_kernel<0, 0, 0>)), grid, block, s,
+        CDNA_KLAUNCH(CDNA_KNAME((layernorm_kernel<0>)), grid, block, s,
                      (const uint16_t*)cdna_p(X), cdna_p(W), B ? cdna_p(B) : nullptr,
-                     (uint16_t*)cdna_p(Y), (int)n, x_ld, y_ld, eps);
+                     (uint16_t*)cdna_p(Y), (int)n, x_ld, y_ld, eps, wf, bf);
     else
-        CDNA_KLAUNCH(CDNA_KNAME((layernorm_kernel<1, 0, 0>)), grid, block, s,
+        CDNA_KLAUNCH(CDNA_KNAME((layernorm_kernel<1>)), grid, block, s,
                      (const uint16_t*)cdna_p(X), cdna_p(W), B ? cdna_p(B) : nullptr,
-                     (uint16_t*)cdna_p(Y), (int)n, x_ld, y_ld, eps);
+                     (uint16_t*)cdna_p(Y), (int)n, x_ld, y_ld, eps, wf, bf);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
@@ -1784,6 +1873,8 @@ extern "C" int cdna_rad_fill(const RadArgs* a, RadStream stream)
         CDNA_KLAUNCH(fill_kernel<float>, grid, block, s, (float*)cdna_p(Y), M, n, y_ld, val);
     else if (Y->dtype == RAD_I32)
         CDNA_KLAUNCH(fill_kernel<int32_t>, grid, block, s, (int32_t*)cdna_p(Y), M, n, y_ld, (int32_t)val);
+    else if (Y->dtype == RAD_I64)
+        CDNA_KLAUNCH(fill_kernel<int64_t>, grid, block, s, (int64_t*)cdna_p(Y), M, n, y_ld, (int64_t)val);
     else
         return CDNA_NO(RAD_E_DTYPE);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
@@ -1801,7 +1892,9 @@ extern "C" int cdna_rad_cast(const RadArgs* a, RadStream stream)
         return -1;
     };
     const int from = dt_code(X->dtype), to = dt_code(Y->dtype);
-    if (from < 0 || to < 0) return CDNA_NO(RAD_E_DTYPE);
+    const bool xi = X->dtype == RAD_I32 || X->dtype == RAD_I64;
+    const bool yi = Y->dtype == RAD_I32 || Y->dtype == RAD_I64;
+    if ((from < 0 && !xi) || (to < 0 && !yi && Y->dtype != RAD_F32)) return CDNA_NO(RAD_E_DTYPE);
 
     const long long n = cdna_geti_or(a, "n", cdna_dim(X, (int)X->rank - 1));
     if (n <= 0) return CDNA_NO(RAD_E_SHAPE);
@@ -1814,6 +1907,19 @@ extern "C" int cdna_rad_cast(const RadArgs* a, RadStream stream)
     const long long tot = M * n;
     const dim3 grid((unsigned)((tot + kNThreads - 1) / kNThreads)), block(kNThreads);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+
+    if (xi) {
+#define LAUNCH_ICAST(TF, TT) \
+    CDNA_KLAUNCH(CDNA_KNAME((int_cast_kernel<TF, TT>)), grid, block, s, (const TF*)cdna_p(X), (TT*)cdna_p(Y), M, n, x_ld, y_ld)
+        const bool x64 = X->dtype == RAD_I64;
+        if      (Y->dtype == RAD_F32) { if (x64) LAUNCH_ICAST(int64_t, float);   else LAUNCH_ICAST(int32_t, float); }
+        else if (Y->dtype == RAD_I64) { if (x64) LAUNCH_ICAST(int64_t, int64_t); else LAUNCH_ICAST(int32_t, int64_t); }
+        else if (Y->dtype == RAD_I32) { if (x64) LAUNCH_ICAST(int64_t, int32_t); else LAUNCH_ICAST(int32_t, int32_t); }
+        else return CDNA_NO(RAD_E_DTYPE);
+#undef LAUNCH_ICAST
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+    if (yi || from < 0 || to < 0) return CDNA_NO(RAD_E_DTYPE);
 
 #define LAUNCH_CAST(FV, TV) \
     CDNA_KLAUNCH(CDNA_KNAME((cast_kernel<FV, TV>)), grid, block, s, cdna_p(X), cdna_p(Y), M, n, x_ld, y_ld)
@@ -1882,6 +1988,7 @@ extern "C" int cdna_rad_act_mul(const RadArgs* a, RadStream stream)
     else if (!std::strcmp(act, "gelu")) op = OP_GELU;
     else if (!std::strcmp(act, "sigmoid")) op = OP_SIGMOID;
     else if (!std::strcmp(act, "gelu_tanh")) op = 3;
+    else if (!std::strcmp(act, "quick_gelu")) op = 4;
     else return CDNA_NO(RAD_E_INVAL);
 
     const long long n = cdna_geti_or(a, "n", cdna_dim(A, (int)A->rank - 1));
@@ -1903,12 +2010,14 @@ extern "C" int cdna_rad_act_mul(const RadArgs* a, RadStream stream)
         if      (op == OP_SILU)    CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<0, OP_SILU>)),    grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
         else if (op == OP_GELU)    CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<0, OP_GELU>)),    grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
         else if (op == OP_SIGMOID) CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<0, OP_SIGMOID>)), grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
-        else                       CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<0, 3>)),          grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
+        else if (op == 3)          CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<0, 3>)),          grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
+        else                       CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<0, 4>)),          grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
     } else {
         if      (op == OP_SILU)    CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<1, OP_SILU>)),    grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
         else if (op == OP_GELU)    CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<1, OP_GELU>)),    grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
         else if (op == OP_SIGMOID) CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<1, OP_SIGMOID>)), grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
-        else                       CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<1, 3>)),          grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
+        else if (op == 3)          CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<1, 3>)),          grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
+        else                       CDNA_KLAUNCH(CDNA_KNAME((act_mul_kernel<1, 4>)),          grid, block, s, (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B), (uint16_t*)cdna_p(Y), M, n, a_ld, b_ld, y_ld, b_bcast);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
@@ -1959,7 +2068,7 @@ extern "C" int cdna_rad_logit_softcap(const RadArgs* a, RadStream stream)
     if (X->dtype != Y->dtype || (X->dtype != RAD_BF16 && X->dtype != RAD_F16 && X->dtype != RAD_F32))
         return CDNA_NO(RAD_E_DTYPE);
 
-    const float cap = (float)cdna_getf_or(a, "cap", 0.0);
+    const float cap = (float)cdna_getf_or(a, "cap", 30.0);
     if (!(cap > 0.0f)) return CDNA_NO(RAD_E_INVAL);
     const long long n = cdna_geti_or(a, "n", cdna_dim(X, (int)X->rank - 1));
     if (n <= 0) return CDNA_NO(RAD_E_SHAPE);
@@ -2007,6 +2116,68 @@ extern "C" int cdna_rad_softmax(const RadArgs* a, RadStream stream)
         CDNA_KLAUNCH(CDNA_KNAME((softmax_kernel<1>)), grid, block, s, cdna_p(X), cdna_p(Y), (int)n, x_ld, y_ld);
     else
         CDNA_KLAUNCH(CDNA_KNAME((softmax_kernel<2>)), grid, block, s, cdna_p(X), cdna_p(Y), (int)n, x_ld, y_ld);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
+extern "C" int cdna_rad_grid_embed(const RadArgs* a, RadStream stream)
+{
+    const RadTensor* X = cdna_opt(a, 0);
+    const RadTensor* T = cdna_opt(a, 1);
+    const RadTensor* C = cdna_opt(a, 2);
+    if (!X || !T || !C) return CDNA_NO(RAD_E_INVAL);
+    if ((X->dtype != RAD_BF16 && X->dtype != RAD_F16) || (C->dtype != RAD_I32)) return CDNA_NO(RAD_E_DTYPE);
+    const int tf = (T->dtype == RAD_F32) ? 2 : (T->dtype == RAD_F16) ? 1 : (T->dtype == RAD_BF16) ? 0 : -1;
+    if (tf < 0) return CDNA_NO(RAD_E_DTYPE);
+    const long long n    = cdna_geti_or(a, "n", cdna_dim(T, (int)T->rank - 1));
+    const long long side = cdna_geti_or(a, "side", 0);
+    if (n <= 0 || side <= 0 || cdna_numel(T) < side * side * n) return CDNA_NO(RAD_E_SHAPE);
+    long long rows = 0, trows = 0;
+    const long long x_ld = cdna_rows_pitch(X, n, &rows);
+    const long long t_ld = cdna_rows_pitch(T, n, &trows);
+    if (x_ld < 0 || t_ld < 0 || rows <= 0 || trows < side * side) return CDNA_NO(RAD_E_STRIDE);
+    if (C->rank != 2 || C->shape[0] < 4 || C->shape[1] < rows) return CDNA_NO(RAD_E_SHAPE);
+    hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    const int xf = (X->dtype == RAD_F16);
+#define LAUNCH_GE(XV, TV) CDNA_KLAUNCH(CDNA_KNAME((grid_embed_kernel<XV, TV>)), dim3((unsigned)rows), dim3(kNThreads), s, \
+        (uint16_t*)cdna_p(X), cdna_p(T), (const int32_t*)cdna_p(C), (int)rows, (int)n, (int)side, x_ld, t_ld, \
+        C->stride[0], C->stride[1])
+    if (xf) { if (tf == 0) LAUNCH_GE(1, 0); else if (tf == 1) LAUNCH_GE(1, 1); else LAUNCH_GE(1, 2); }
+    else    { if (tf == 0) LAUNCH_GE(0, 0); else if (tf == 1) LAUNCH_GE(0, 1); else LAUNCH_GE(0, 2); }
+#undef LAUNCH_GE
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
+extern "C" int cdna_rad_rope_table(const RadArgs* a, RadStream stream)
+{
+    const RadTensor* Pos = cdna_opt(a, 0);
+    const RadTensor* CS  = cdna_opt(a, 1);
+    if (!Pos || !CS) return CDNA_NO(RAD_E_INVAL);
+    if ((Pos->dtype != RAD_I32 && Pos->dtype != RAD_I64) || !cdna_contig(Pos) || !cdna_contig(CS))
+        return CDNA_NO(RAD_E_DTYPE);
+    const int dt = (CS->dtype == RAD_F32) ? 2 : (CS->dtype == RAD_F16) ? 1 : (CS->dtype == RAD_BF16) ? 0 : -1;
+    if (dt < 0) return CDNA_NO(RAD_E_DTYPE);
+    const long long rot = cdna_geti_or(a, "rot", 0);
+    const long long hd  = cdna_geti_or(a, "head_dim", 0);
+    if (rot < 2 || (rot & 1)) return CDNA_NO(RAD_E_SHAPE);
+    long long den = rot;
+    const char* lad = cdna_gets(a, "ladder");
+    if (lad && !std::strcmp(lad, "head")) { if (hd <= 0) return CDNA_NO(RAD_E_SHAPE); den = hd; }
+    else if (lad && std::strcmp(lad, "rotary") != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
+    const long long M = cdna_numel(Pos);
+    if (M <= 0 || cdna_numel(CS) % rot) return CDNA_NO(RAD_E_SHAPE);
+    const long long rows = cdna_numel(CS) / rot;
+    const float theta = (float)cdna_getf_or(a, "theta", 10000.0);
+    const float scale = (float)cdna_getf_or(a, "scale", 1.0);
+    const RadYarn y = rad_yarn_args(a);
+    if (!rad_yarn_valid(y) || (y.factor != 0.0f && scale != 1.0f)) return CDNA_NO(RAD_E_INVAL);
+    const long long tot = M * (rot / 2);
+    const dim3 grid((unsigned)((tot + kNThreads - 1) / kNThreads)), block(kNThreads);
+    hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    const int pk = (Pos->dtype == RAD_I64) ? 1 : 0;
+#define LAUNCH_RT(D) CDNA_KLAUNCH(CDNA_KNAME((rope_table_kernel<D>)), grid, block, s, cdna_p(Pos), pk, cdna_p(CS), \
+                                  (int)M, (int)rot, rows, (int)den, theta, scale, y)
+    if (dt == 2) LAUNCH_RT(2); else if (dt == 1) LAUNCH_RT(1); else LAUNCH_RT(0);
+#undef LAUNCH_RT
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
@@ -2062,36 +2233,55 @@ extern "C" int cdna_rad_rope(const RadArgs* a, RadStream stream)
     const long long row_stride = cdna_rows_pitch(QKV, QKV->shape[last], &M);
     if (row_stride < min_cols || M <= 0) return CDNA_NO(RAD_E_STRIDE);
 
-    int s0 = rot_dim >> 1, s1 = 0, s2 = 0;
-    long long pos_c_stride = 0;
-    if (mode == ROPE_MROPE || mode == ROPE_IMROPE) {
-        const char* sec = cdna_gets(a, "sections");
-        if (sec && *sec) {
-            int a0 = 0, a1 = 0, a2 = 0;
-            if ((std::sscanf(sec, "%d,%d,%d", &a0, &a1, &a2) == 3 ||
-                 std::sscanf(sec, "%d %d %d", &a0, &a1, &a2) == 3) &&
-                a0 >= 0 && a1 >= 0 && a2 >= 0 && 2 * (a0 + a1 + a2) == rot_dim) {
-                s0 = a0; s1 = a1; s2 = a2;
-            } else {
-                return CDNA_NO(RAD_E_INVAL);
-            }
+    /* Sections as libref reads them ("11 11 10" or "11,11,10", up to 8, each positive). */
+    const int nfreq = rot_dim >> 1;
+    RopeSec sec{};
+    {
+        const char* v = cdna_gets(a, "sections");
+        while (v && *v && sec.n < 8) {
+            while (*v == ',' || *v == ' ') ++v;
+            if (!*v) break;
+            char* end = nullptr;
+            const long x = std::strtol(v, &end, 10);
+            if (end == v || x <= 0) return CDNA_NO(RAD_E_SHAPE);
+            sec.start[sec.n + 1] = sec.start[sec.n] + (int)x;
+            ++sec.n;
+            v = end;
         }
-        if (Pos->rank >= 2 && Pos->shape[0] >= 3 && Pos->shape[1] >= M)
-            pos_c_stride = Pos->stride[0];
-    } else if (mode == ROPE_AXIAL) {
-        if ((rot_dim & 3) != 0) return CDNA_NO(RAD_E_SHAPE);
-        if (Pos->rank >= 2 && Pos->shape[0] >= 2 && Pos->shape[1] >= M)
-            pos_c_stride = Pos->stride[0];
     }
-    if (cdna_numel(Pos) < M) return CDNA_NO(RAD_E_SHAPE);
+    /* Positions [M] carry one component (mrope/imrope/axial reduce to neox, as in libref);
+     * [C, M] carry C components, component-major, and need sections. */
+    const bool multi = Pos->rank >= 2;
+    long long pos_c_stride = 0;
+    int s0 = nfreq, s1 = 0, s2 = 0;
+    int kmode = mode;
+    if (multi) {
+        if (mode == ROPE_NEOX || mode == ROPE_GPTJ || sec.n <= 0) return CDNA_NO(RAD_E_SHAPE);
+        const int need = (mode == ROPE_IMROPE) ? 3 : sec.n;
+        if (Pos->shape[0] < need || Pos->shape[0] > 8 || Pos->shape[1] < M) return CDNA_NO(RAD_E_SHAPE);
+        if ((mode == ROPE_MROPE || mode == ROPE_AXIAL) && sec.start[sec.n] != nfreq) return CDNA_NO(RAD_E_SHAPE);
+        if (mode == ROPE_IMROPE) {
+            if (sec.n < 3) return CDNA_NO(RAD_E_SHAPE);
+            s0 = sec.start[1]; s1 = sec.start[2] - sec.start[1]; s2 = sec.start[3] - sec.start[2];
+        }
+        if (Pos->stride[1] != 1) return CDNA_NO(RAD_E_STRIDE);
+        pos_c_stride = Pos->stride[0];
+    } else {
+        if (cdna_numel(Pos) < M || !cdna_contig(Pos)) return CDNA_NO(RAD_E_SHAPE);
+        if (mode != ROPE_GPTJ) kmode = ROPE_NEOX;
+    }
 
     RadYarn y = rad_yarn_args(a);
     if (!rad_yarn_valid(y)) return CDNA_NO(RAD_E_INVAL);
+    if (y.factor != 0.0f && (mode == ROPE_AXIAL || scale != 1.0f)) return CDNA_NO(RAD_E_UNSUPPORTED);
+    const RadLlama3 l3 = rad_llama3_args(a);
+    if (!rad_llama3_valid(l3) || (l3.factor != 0.0f && y.factor != 0.0f)) return CDNA_NO(RAD_E_INVAL);
+    if (l3.factor != 0.0f && (mode == ROPE_AXIAL || multi)) return CDNA_NO(RAD_E_UNSUPPORTED);
 
-    const int nfreq = rot_dim >> 1;
-    const int pair_span = (ladder_dim == head_dim && rot_dim < head_dim && pos_c_stride == 0 && mode == ROPE_NEOX)
+    const int pair_span = (ladder_dim == head_dim && rot_dim < head_dim && !multi && mode == ROPE_NEOX)
                         ? head_dim
                         : rot_dim;
+    mode = kmode;
 
     const long long tot = M * (long long)n_rot * nfreq;
     const dim3 grid((unsigned)((tot + kNThreads - 1) / kNThreads)), block(kNThreads);
@@ -2101,7 +2291,7 @@ extern "C" int cdna_rad_rope(const RadArgs* a, RadStream stream)
 #define LAUNCH_ROPE(F16V, MV, PK) \
     CDNA_KLAUNCH(CDNA_KNAME((rope_kernel<F16V, MV, PK>)), grid, block, s, \
                  (uint16_t*)cdna_p(QKV), cdna_p(Pos), (int)M, head_dim, n_rot, pair_span, nfreq, ladder_dim, \
-                 row_stride, theta, scale, s0, s1, s2, pos_c_stride, y)
+                 row_stride, theta, scale, s0, s1, s2, pos_c_stride, y, l3, sec)
 #define LAUNCH_ROPE_M(F16V, MV) \
     do { if (pos_kind == 0) LAUNCH_ROPE(F16V, MV, 0); else if (pos_kind == 1) LAUNCH_ROPE(F16V, MV, 1); else LAUNCH_ROPE(F16V, MV, 2); } while (0)
     if (!f16) {
@@ -2153,7 +2343,13 @@ extern "C" int cdna_rad_kv_store(const RadArgs* a, RadStream stream)
     const long long k_ld = cdna_rows_pitch(K, row_elems, &M);
     const long long v_ld = cdna_rows_pitch(V, row_elems, &mv);
     if (k_ld < 0 || v_ld < 0) return CDNA_NO(RAD_E_STRIDE);
-    if (M <= 0 || mv != M || cdna_numel(Slots) < M) return CDNA_NO(RAD_E_SHAPE);
+    /* Rows come from slot_mapping (as in libref): k/v may carry padding rows past it. */
+    if (M <= 0 || mv != M) return CDNA_NO(RAD_E_SHAPE);
+    const long long nslot = cdna_numel(Slots);
+    if (nslot <= 0 || nslot > M) return CDNA_NO(RAD_E_SHAPE);
+    M = nslot;
+    /* Out-of-range slots are skipped on device (the slot values live there). */
+    const long long n_slots = Cache->shape[0] * (long long)block_size;
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
     const int in_f16 = (K->dtype == RAD_F16);
@@ -2164,13 +2360,13 @@ extern "C" int cdna_rad_kv_store(const RadArgs* a, RadStream stream)
             CDNA_KLAUNCH(CDNA_KNAME((kv_store_i8_kernel<0>)), grid, block, s,
                          (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V),
                          (const int32_t*)cdna_p(Slots), (int8_t*)cdna_p(Cache),
-                         (int)M, kv_heads, head_dim, block_size, k_ld, v_ld,
+                         (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld,
                          Cache->stride[0], Cache->stride[1], Cache->stride[2]);
         else
             CDNA_KLAUNCH(CDNA_KNAME((kv_store_i8_kernel<1>)), grid, block, s,
                          (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V),
                          (const int32_t*)cdna_p(Slots), (int8_t*)cdna_p(Cache),
-                         (int)M, kv_heads, head_dim, block_size, k_ld, v_ld,
+                         (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld,
                          Cache->stride[0], Cache->stride[1], Cache->stride[2]);
         return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
     }
@@ -2184,13 +2380,13 @@ extern "C" int cdna_rad_kv_store(const RadArgs* a, RadStream stream)
     const dim3 grid((unsigned)((tot + kNThreads - 1) / kNThreads)), block(kNThreads);
 
     if (!in_f16) {
-        if      (kv_kind == 0) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<0, 0>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
-        else if (kv_kind == 1) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<0, 1>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
-        else                   CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<0, 2>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
+        if      (kv_kind == 0) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<0, 0>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
+        else if (kv_kind == 1) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<0, 1>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
+        else                   CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<0, 2>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
     } else {
-        if      (kv_kind == 0) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<1, 0>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
-        else if (kv_kind == 1) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<1, 1>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
-        else                   CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<1, 2>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
+        if      (kv_kind == 0) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<1, 0>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
+        else if (kv_kind == 1) CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<1, 1>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
+        else                   CDNA_KLAUNCH(CDNA_KNAME((kv_store_kernel<1, 2>)), grid, block, s, (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), (const int32_t*)cdna_p(Slots), cdna_p(Cache), (int)M, kv_heads, head_dim, block_size, n_slots, k_ld, v_ld, Cache->stride[0], Cache->stride[1], Cache->stride[2], k_inv, v_inv);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
@@ -2572,7 +2768,7 @@ static int launch_qkv_norm_rope(const RadArgs* a, RadStream stream, bool store)
     const long long rot = cdna_geti_or(a, "rotary_dim", hd);
     const long long vk  = cdna_geti_or(a, "v_from_k", 0);
     const long long vn  = cdna_geti_or(a, "v_norm", 1);
-    if (hd != 128 && hd != 256 && hd != 512) return CDNA_NO(RAD_E_SHAPE);
+    if (hd != 128 && hd != 256 && hd != 384 && hd != 512) return CDNA_NO(RAD_E_SHAPE);
     if (vk && !vn) return CDNA_NO(RAD_E_INVAL);
     if (nq < 0 || nkv <= 0 || rot < 0 || rot > hd || (rot & 1)) return CDNA_NO(RAD_E_SHAPE);
     if (cdna_numel(qw) != hd || cdna_numel(kw) != hd || !cdna_contig(qw) || !cdna_contig(kw))
@@ -2653,6 +2849,7 @@ static int launch_qkv_norm_rope(const RadArgs* a, RadStream stream, bool store)
          else                      { if (vk) LAUNCH_QNR_KV(HD, false, true); else LAUNCH_QNR_KV(HD, false, false); } } while (0)
     if      (hd == 128) LAUNCH_QNR(128);
     else if (hd == 256) LAUNCH_QNR(256);
+    else if (hd == 384) LAUNCH_QNR(384);
     else                LAUNCH_QNR(512);
 #undef LAUNCH_QNR
 #undef LAUNCH_QNR_KV

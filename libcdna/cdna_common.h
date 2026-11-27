@@ -257,7 +257,10 @@ __device__ __forceinline__ float block_sum(float v, float* smem)
         if (lane == 0) smem[0] = s;
     }
     __syncthreads();
-    return smem[0];
+    const float r = smem[0];
+    /* A back-to-back call reuses smem: no wave may overwrite smem[0] until every wave has read it. */
+    __syncthreads();
+    return r;
 }
 
 template <int NTHREADS>
@@ -277,7 +280,10 @@ __device__ __forceinline__ float block_max(float v, float* smem)
         if (lane == 0) smem[0] = s;
     }
     __syncthreads();
-    return smem[0];
+    const float r = smem[0];
+    /* A back-to-back call reuses smem: no wave may overwrite smem[0] until every wave has read it. */
+    __syncthreads();
+    return r;
 }
 
 }  // namespace

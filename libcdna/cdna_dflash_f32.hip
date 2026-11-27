@@ -8,13 +8,14 @@
 #include "cdna_common.h"
 #include "cdna_args.h"
 #include "cdna_launch.h"
+#include "cdna_topk.h"
 
 namespace {
 
 enum : int {
     kBlock = 256,
     kWaves = kBlock / kWave,
-    kMaxR  = 32
+    kMaxR  = 64    /* row_topk_merge's bound (rows: R <= 64, world_size <= 8) */
 };
 
 struct Pair {
@@ -33,51 +34,18 @@ __device__ __forceinline__ bool pair_better(Pair a, Pair b)
     return a.i < b.i;
 }
 
-__device__ __forceinline__ Pair wave_argmax(Pair p)
-{
-#pragma unroll
-    for (int mask = 32; mask >= 1; mask >>= 1) {
-        Pair o;
-        o.v = __uint_as_float(__builtin_amdgcn_ds_bpermute((int)(((threadIdx.x & 63u) ^ (uint32_t)mask) << 2), (int)__float_as_uint(p.v)));
-        o.i = __builtin_amdgcn_ds_bpermute((int)(((threadIdx.x & 63u) ^ (uint32_t)mask) << 2), p.i);
-        if (pair_better(o, p)) p = o;
-    }
-    return p;
-}
-
-__device__ __forceinline__ Pair block_argmax(Pair p, Pair* smem)
-{
-    p = wave_argmax(p);
-    const int lane = (int)threadIdx.x & (kWave - 1);
-    const int wid  = (int)threadIdx.x / kWave;
-    if (lane == 0) smem[wid] = p;
-    __syncthreads();
-    if (wid == 0) {
-        Pair w = (lane < kWaves) ? smem[lane] : Pair{-INFINITY, -1};
-#pragma unroll
-        for (int mask = kWaves >> 1; mask >= 1; mask >>= 1) {
-            Pair o;
-            o.v = __uint_as_float(__builtin_amdgcn_ds_bpermute((int)(((threadIdx.x & 63u) ^ (uint32_t)mask) << 2), (int)__float_as_uint(w.v)));
-            o.i = __builtin_amdgcn_ds_bpermute((int)(((threadIdx.x & 63u) ^ (uint32_t)mask) << 2), w.i);
-            if (pair_better(o, w)) w = o;
-        }
-        if (lane == 0) smem[0] = w;
-    }
-    __syncthreads();
-    return smem[0];
-}
-
+/* Radix select (cdna_topk.h), one 1024-thread block a row: DFlash2's coarse top-32 over a 262K
+ * vocabulary took 76-82 ms as R argmax passes. Order as libref's topk_next. */
 template <int DT> /* 0 bf16, 1 f16, 2 f32 */
-__global__ void __launch_bounds__(kBlock)
+__global__ void __launch_bounds__(cdna_topk::kBlock)
 row_topk_kernel(const void* __restrict__ x, int32_t* __restrict__ idx_out,
                 float* __restrict__ val_out, float* __restrict__ pairs_out,
                 int N, int R, int vocab_off, long long x_ld, long long id_ld,
                 long long v_ld, long long p_ld)
 {
-    __shared__ Pair smem[kWaves];
-    __shared__ int32_t picked[kMaxR];
-
-    const int m = (int)blockIdx.x;
+    __shared__ cdna_topk::Smem S;
+    constexpr int B = cdna_topk::kBlock;
+    const int m   = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
 
     auto ld = [&](int c) -> float {
@@ -85,37 +53,54 @@ row_topk_kernel(const void* __restrict__ x, int32_t* __restrict__ idx_out,
         else if constexpr (DT == 1) return f16_to_f32(((const uint16_t*)x)[(long long)m * x_ld + c]);
         else return bf16_to_f32(((const uint16_t*)x)[(long long)m * x_ld + c]);
     };
-
-    const int k = R < N ? R : N;
-    for (int step = 0; step < k; ++step) {
-        Pair best{-INFINITY, -1};
-        for (int c = tid; c < N; c += kBlock) {
-            bool used = false;
-            for (int j = 0; j < step; ++j)
-                if (picked[j] == c) { used = true; break; }
-            if (used) continue;
-            Pair cur{ld(c), c};
-            if (pair_better(cur, best)) best = cur;
-        }
-        best = block_argmax(best, smem);
-        if (tid == 0) {
-            picked[step] = best.i;
-            const int32_t gid = best.i >= 0 ? (best.i + vocab_off) : -1;
-            idx_out[(long long)m * id_ld + step] = gid;
-            val_out[(long long)m * v_ld  + step] = best.v;
-            if (pairs_out) {
-                pairs_out[(long long)m * p_ld + 2 * step]     = __int_as_float(gid);
-                pairs_out[(long long)m * p_ld + 2 * step + 1] = best.v;
+    auto fe = [&](auto&& f) {
+        if constexpr (DT == 2) {
+            const float* row = (const float*)x + (long long)m * x_ld;
+            const bool vec = ((N & 3) == 0) && ((x_ld & 3) == 0) && ((((uintptr_t)row) & 15) == 0);
+            cdna_topk::for_each_f32(row, N, vec, f);
+        } else {
+            const uint16_t* row = (const uint16_t*)x + (long long)m * x_ld;
+            const bool vec = ((N & 7) == 0) && ((x_ld & 7) == 0) && ((((uintptr_t)row) & 15) == 0);
+            if (vec) {
+                /* 16-byte loads, four in flight a thread. */
+                const uint4* r8 = (const uint4*)row;
+                const int n8 = N >> 3;
+                auto emit = [&](int i, uint4 q) {
+                    const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint16_t lo = (uint16_t)(w[j] & 0xffffu), hi = (uint16_t)(w[j] >> 16);
+                        f(8 * i + 2 * j,     DT == 1 ? f16_to_f32(lo) : bf16_to_f32(lo));
+                        f(8 * i + 2 * j + 1, DT == 1 ? f16_to_f32(hi) : bf16_to_f32(hi));
+                    }
+                };
+                int i = tid;
+                for (; i + 3 * B < n8; i += 4 * B) {
+                    uint4 q[4];
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) q[u] = r8[i + u * B];
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) emit(i + u * B, q[u]);
+                }
+                for (; i < n8; i += B) emit(i, r8[i]);
+            } else {
+                for (int c = tid; c < N; c += B) f(c, ld(c));
             }
         }
-        __syncthreads();
-    }
-    for (int j = k + tid; j < R; j += kBlock) {
-        idx_out[(long long)m * id_ld + j] = -1;
-        val_out[(long long)m * v_ld  + j] = -INFINITY;
+    };
+
+    const int k = R < N ? R : N;
+    cdna_topk::select(S, k, N, fe, ld);
+    for (int j = tid; j < R; j += B) {
+        const bool ok = j < k;
+        const uint64_t e = ok ? S.cand[j] : 0ull;
+        const int32_t gid = ok ? (cdna_topk::cand_idx(e) + vocab_off) : -1;
+        const float   v   = ok ? cdna_topk::cand_val(e) : -INFINITY;
+        idx_out[(long long)m * id_ld + j] = gid;
+        val_out[(long long)m * v_ld  + j] = v;
         if (pairs_out) {
-            pairs_out[(long long)m * p_ld + 2 * j]     = __int_as_float(-1);
-            pairs_out[(long long)m * p_ld + 2 * j + 1] = -INFINITY;
+            pairs_out[(long long)m * p_ld + 2 * j]     = __int_as_float(gid);
+            pairs_out[(long long)m * p_ld + 2 * j + 1] = v;
         }
     }
 }
@@ -224,7 +209,7 @@ extern "C" int cdna_rad_row_topk(const RadArgs* a, RadStream stream)
     const long long N = cdna_geti_or(a, "N", cdna_dim(X, (int)X->rank - 1));
     const long long R = cdna_geti_or(a, "R", cdna_dim(Idx, (int)Idx->rank - 1));
     const long long vocab_off = cdna_geti_or(a, "vocab_off", 0);
-    if (N <= 0 || R <= 0 || R > kMaxR) return CDNA_NO(RAD_E_SHAPE);
+    if (N <= 0 || R <= 0 || R > cdna_topk::kMaxK) return CDNA_NO(RAD_E_SHAPE);
 
     long long M = 0, mi = 0, mv = 0;
     const long long x_ld  = cdna_rows_pitch(X, N, &M);
@@ -235,7 +220,7 @@ extern "C" int cdna_rad_row_topk(const RadArgs* a, RadStream stream)
     if (Pairs && cdna_numel(Pairs) < M * R * 2) return CDNA_NO(RAD_E_SHAPE);
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    const dim3 grid((unsigned)M), block(kBlock);
+    const dim3 grid((unsigned)M), block(cdna_topk::kBlock);
     if (dt == 0)
         CDNA_KLAUNCH(CDNA_KNAME((row_topk_kernel<0>)), grid, block, s, cdna_p(X), (int32_t*)cdna_p(Idx), (float*)cdna_p(Val), Pairs ? (float*)cdna_p(Pairs) : nullptr, (int)N, (int)R, (int)vocab_off, x_ld, id_ld, v_ld, R * 2);
     else if (dt == 1)
@@ -286,9 +271,14 @@ extern "C" int cdna_rad_dflash_select(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_DTYPE);
     if (Hp && Hp->dtype != Pred->dtype) return CDNA_NO(RAD_E_DTYPE);
 
-    const long long M       = cdna_geti_or(a, "M", cdna_dim(Tok, 0));
     const long long steps   = cdna_geti_or(a, "steps", 0);
     const long long top_k   = cdna_geti_or(a, "top_k", 0);
+    /* Rows come from `cand` [M * steps, K]; the `M` parameter is only the band's ceiling. */
+    const long long band    = cdna_geti_or(a, "M", 0);
+    long long M = (steps > 0 && top_k > 0) ? cdna_numel(Cand) / (steps * top_k) : 0;
+    if (band > 0 && M > band) M = 0;
+    if (M > 0 && (cdna_numel(Un) < M * steps * top_k || cdna_numel(Tok) < M * steps))
+        return CDNA_NO(RAD_E_SHAPE);
     const long long rank    = cdna_geti_or(a, "rank", 0);
     const long long n_vocab = cdna_geti_or(a, "n_vocab", 0);
     const long long a_str   = cdna_geti_or(a, "anchor_stride", 1);

@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cfloat>
+#include <climits>
 #include <math.h>
 #include <stdint.h>
 
@@ -16,7 +17,37 @@
 
 namespace {
 
-enum : int { kBlock = 256 };
+enum : int { kBlock = 256, kHash = 4096, kProbe = 64 };
+constexpr int32_t kEmpty = INT32_MIN;
+
+/* A block-shared open-addressing table keyed by token id (ids are >= 0). Returns the token's slot,
+ * or -1 when kProbe probes find neither it nor a free slot (the caller then falls back). */
+__device__ __forceinline__ int hash_slot(int32_t* keys, int32_t key)
+{
+    uint32_t h = ((uint32_t)key * 2654435761u) >> 20;            /* 12 bits for kHash = 4096 */
+    for (int p = 0; p < kProbe; ++p) {
+        const int sl = (int)((h + (uint32_t)p) & (kHash - 1));
+        const int32_t prev = atomicCAS(&keys[sl], kEmpty, key);
+        if (prev == kEmpty || prev == key) return sl;
+    }
+    return -1;
+}
+
+/* Tokens split into hash shards of about 2K distinct ids at most (a history of hl holds at most
+ * hl distinct), one table fill a shard, so the table does not overflow at long windows. */
+__device__ __forceinline__ int n_shards(int hl) { return (hl + 2047) / 2048; }
+__device__ __forceinline__ int shard_of(int32_t tok, int S)
+{
+    return S == 1 ? 0 : (int)((((uint32_t)tok * 0x85ebca6bu) >> 8) % (uint32_t)S);
+}
+
+__device__ __forceinline__ void hash_clear(int32_t* keys, int32_t* vals, int* overflow)
+{
+    __syncthreads();                                   /* the previous shard's readers are done */
+    for (int i = (int)threadIdx.x; i < kHash; i += kBlock) { keys[i] = kEmpty; vals[i] = 0; }
+    if (threadIdx.x == 0) *overflow = 0;
+    __syncthreads();
+}
 
 __device__ __forceinline__ bool hist_window_dev(const RadSampleParams& sp, int32_t last_n,
                                                 int hmax, int* ho_out, int* hl_out)
@@ -53,25 +84,60 @@ sample_penalties_kernel(float* __restrict__ logits, const RadSampleParams* __res
     const int32_t* hrow = hist   + (long long)m * h_ld + ho;
     float*         lrow = logits + (long long)m * l_ld;
 
-    for (int i = (int)threadIdx.x; i < hl; i += kBlock) {
-        const int32_t tok = hrow[i];
-        const int col = tok - vocab_off;
-        if (tok < 0 || col < 0 || col >= n_vocab) continue;
-
-        bool first = true;
-        int count = 0;
-        for (int j = 0; j < hl; ++j) {
-            if (hrow[j] != tok) continue;
-            if (j < i) { first = false; break; }
-            ++count;
+    /* Count every in-range token once in an LDS table, then apply each unique token's penalty
+     * once: O(hl) a shard, where the scan is O(hl^2) (a whole-context window at 32K is ~2M
+     * compares a thread). The arithmetic on a logit is the same either way. A shard whose table
+     * overflows (improbable) runs the scan over its own tokens. */
+    __shared__ int32_t s_key[kHash];
+    __shared__ int32_t s_cnt[kHash];
+    __shared__ int     s_over;
+    int S = 1;                       /* one fill first; shards only if it overflows (nothing is
+                                        applied before a fill succeeds) */
+    for (int sh = 0; sh < S; ++sh) {
+        hash_clear(s_key, s_cnt, &s_over);
+        for (int i = (int)threadIdx.x; i < hl; i += kBlock) {
+            const int32_t tok = hrow[i];
+            const int col = tok - vocab_off;
+            if (tok < 0 || col < 0 || col >= n_vocab || shard_of(tok, S) != sh) continue;
+            const int sl = hash_slot(s_key, tok);
+            if (sl < 0) { s_over = 1; continue; }
+            atomicAdd(&s_cnt[sl], 1);
         }
-        if (!first) continue;
+        __syncthreads();
+        if (s_over && S == 1 && n_shards(hl) > 1) { S = n_shards(hl); sh = -1; continue; }
+        if (!s_over) {
+            for (int sl = (int)threadIdx.x; sl < kHash; sl += kBlock) {
+                const int32_t tok = s_key[sl];
+                if (tok == kEmpty) continue;
+                const int col = tok - vocab_off;
+                float v = lrow[col];
+                v = (v > 0.0f) ? (v / rep) : (v * rep);
+                v -= (float)s_cnt[sl] * freq;
+                v -= pres;
+                lrow[col] = v;
+            }
+            continue;
+        }
+        for (int i = (int)threadIdx.x; i < hl; i += kBlock) {
+            const int32_t tok = hrow[i];
+            const int col = tok - vocab_off;
+            if (tok < 0 || col < 0 || col >= n_vocab || shard_of(tok, S) != sh) continue;
 
-        float v = lrow[col];
-        v = (v > 0.0f) ? (v / rep) : (v * rep);
-        v -= (float)count * freq;
-        v -= pres;
-        lrow[col] = v;
+            bool first = true;
+            int count = 0;
+            for (int j = 0; j < hl; ++j) {
+                if (hrow[j] != tok) continue;
+                if (j < i) { first = false; break; }
+                ++count;
+            }
+            if (!first) continue;
+
+            float v = lrow[col];
+            v = (v > 0.0f) ? (v / rep) : (v * rep);
+            v -= (float)count * freq;
+            v -= pres;
+            lrow[col] = v;
+        }
     }
 }
 
@@ -110,38 +176,72 @@ sample_dry_kernel(float* __restrict__ logits, const RadSampleParams* __restrict_
     float*         lrow = logits + (long long)m * l_ld;
     const float    base = sp.dry_base > 0.0f ? sp.dry_base : 1.75f;
 
-    /* For each position j in [0, hl - 1), check if it is the FIRST non-exempt occurrence of
-     * `next = hrow[j + 1]` that has a match >= allowed, and if so scan all j' with
-     * `hrow[j' + 1] == next` to find the longest match length L. */
-    for (int j = (int)threadIdx.x; j + 1 < hl; j += kBlock) {
-        if (brow && brow[j + 1] != 0) continue;
-        const int32_t next = hrow[j + 1];
-        const int col = next - vocab_off;
-        if (next < 0 || col < 0 || col >= n_vocab) continue;
-
-        /* Check if an earlier position j0 < j already handles `next`. */
-        bool earlier = false;
-        for (int j0 = 0; j0 < j; ++j0) {
-            if (hrow[j0 + 1] != next) continue;
-            if (brow && brow[j0 + 1] != 0) continue;
-            const int lim0 = (j0 + 1 < cap) ? (j0 + 1) : cap;
-            int n0 = 0;
-            while (n0 < lim0 && hrow[j0 - n0] == hrow[hl - 1 - n0]) ++n0;
-            if (n0 >= allowed) { earlier = true; break; }
+    /* A token's penalty depends only on the longest match among the positions j whose next token
+     * it is (non-exempt, match >= allowed). Each position's match length is independent: compute
+     * them in parallel and keep the longest a token in an LDS table, then apply each token once --
+     * where finding the first such j for every token is O(hl^2) a row. Sharded as in penalties; a
+     * shard whose table overflows (improbable) runs that scan over its own tokens. */
+    __shared__ int32_t s_key[kHash];
+    __shared__ int32_t s_len[kHash];
+    __shared__ int     s_over;
+    int S = 1;
+    for (int sh = 0; sh < S; ++sh) {
+        hash_clear(s_key, s_len, &s_over);
+        for (int j = (int)threadIdx.x; j + 1 < hl; j += kBlock) {
+            if (brow && brow[j + 1] != 0) continue;
+            const int32_t next = hrow[j + 1];
+            const int col = next - vocab_off;
+            if (next < 0 || col < 0 || col >= n_vocab || shard_of(next, S) != sh) continue;
+            const int lim = (j + 1 < cap) ? (j + 1) : cap;
+            int n = 0;
+            while (n < lim && hrow[j - n] == hrow[hl - 1 - n]) ++n;
+            if (n < allowed) continue;
+            const int sl = hash_slot(s_key, next);
+            if (sl < 0) { s_over = 1; continue; }
+            atomicMax(&s_len[sl], n);
         }
-        if (earlier) continue;
-
-        int best_L = 0;
-        for (int j1 = j; j1 + 1 < hl; ++j1) {
-            if (hrow[j1 + 1] != next) continue;
-            if (brow && brow[j1 + 1] != 0) continue;
-            const int lim1 = (j1 + 1 < cap) ? (j1 + 1) : cap;
-            int n1 = 0;
-            while (n1 < lim1 && hrow[j1 - n1] == hrow[hl - 1 - n1]) ++n1;
-            if (n1 >= allowed && n1 > best_L) best_L = n1;
+        __syncthreads();
+        if (s_over && S == 1 && n_shards(hl) > 1) { S = n_shards(hl); sh = -1; continue; }
+        if (!s_over) {
+            for (int sl = (int)threadIdx.x; sl < kHash; sl += kBlock) {
+                const int32_t next = s_key[sl];
+                if (next == kEmpty) continue;
+                lrow[next - vocab_off] -= dry_penalty_dev(sp.dry_multiplier, base, s_len[sl] - allowed);
+            }
+            continue;
         }
-        if (best_L >= allowed) {
-            lrow[col] -= dry_penalty_dev(sp.dry_multiplier, base, best_L - allowed);
+
+        /* Fallback: for each position j, apply from the FIRST non-exempt occurrence of `next` with
+         * a match >= allowed, scanning every later j1 for the longest match. */
+        for (int j = (int)threadIdx.x; j + 1 < hl; j += kBlock) {
+            if (brow && brow[j + 1] != 0) continue;
+            const int32_t next = hrow[j + 1];
+            const int col = next - vocab_off;
+            if (next < 0 || col < 0 || col >= n_vocab || shard_of(next, S) != sh) continue;
+
+            bool earlier = false;
+            for (int j0 = 0; j0 < j; ++j0) {
+                if (hrow[j0 + 1] != next) continue;
+                if (brow && brow[j0 + 1] != 0) continue;
+                const int lim0 = (j0 + 1 < cap) ? (j0 + 1) : cap;
+                int n0 = 0;
+                while (n0 < lim0 && hrow[j0 - n0] == hrow[hl - 1 - n0]) ++n0;
+                if (n0 >= allowed) { earlier = true; break; }
+            }
+            if (earlier) continue;
+
+            int best_L = 0;
+            for (int j1 = j; j1 + 1 < hl; ++j1) {
+                if (hrow[j1 + 1] != next) continue;
+                if (brow && brow[j1 + 1] != 0) continue;
+                const int lim1 = (j1 + 1 < cap) ? (j1 + 1) : cap;
+                int n1 = 0;
+                while (n1 < lim1 && hrow[j1 - n1] == hrow[hl - 1 - n1]) ++n1;
+                if (n1 >= allowed && n1 > best_L) best_L = n1;
+            }
+            if (best_L >= allowed) {
+                lrow[col] -= dry_penalty_dev(sp.dry_multiplier, base, best_L - allowed);
+            }
         }
     }
 }

@@ -24,10 +24,8 @@
 namespace {
 
 constexpr int kBlockThreads = 256;
-constexpr int kTM           = 128;                     /* activation rows a block */
-constexpr int kTN           = 128;                     /* weight rows a block */
 constexpr int kKC           = 32;                      /* codes a tile step */
-constexpr int kSkinnyMax    = 16;                      /* the MT ceiling of the decode arm */
+constexpr int kSkinnyArmMax = 8;                       /* above it the MFMA arm is faster (M=16: 4.4 vs ~3.5 ms on a 248K head) */
 constexpr int kChunkK       = 128;                     /* the decode arm's activation chunk */
 
 #if defined(__has_builtin)
@@ -118,22 +116,6 @@ __device__ __forceinline__ void codes8_to_f16x4(const uint2 c, int cdt, const ui
     }
 }
 
-__device__ __forceinline__ uint32_t scale_pair(uint32_t w, float sc)
-{
-#if defined(__HIP_DEVICE_COMPILE__)
-    const uint16_t lo16 = (uint16_t)(w & 0xffffu), hi16 = (uint16_t)(w >> 16);
-    const _Float16 a = __builtin_bit_cast(_Float16, lo16);
-    const _Float16 b = __builtin_bit_cast(_Float16, hi16);
-    const _Float16 s = (_Float16)sc;
-    const _Float16 rl = a * s, rh = b * s;
-    return (uint32_t)__builtin_bit_cast(uint16_t, rl) |
-           ((uint32_t)__builtin_bit_cast(uint16_t, rh) << 16);
-#else
-    return (uint32_t)f32_to_f16(f16_to_f32((uint16_t)(w & 0xffffu)) * sc) |
-           ((uint32_t)f32_to_f16(f16_to_f32((uint16_t)(w >> 16)) * sc) << 16);
-#endif
-}
-
 template <int NT>
 __device__ __forceinline__ uint4 loadw8(const uint16_t* p)
 {
@@ -168,122 +150,146 @@ __device__ __forceinline__ uint2 loadc8(const uint8_t* p)
     return *(const uint2*)p;
 }
 
-/* ============================================================ the prefill arm, M > 16 */
-template <bool YF32, bool WQ, int ALU>
-__global__ void __launch_bounds__(kBlockThreads) CDNA_WAVES(2)
-gemm_tiled_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, HeadQ h,
-                  void* __restrict__ y, int M, int N, int K, int a_ld, int y_ld)
+/* ============================================================ the prefill arm, M > 16: MFMA
+ *
+ * BM activation rows (32, 64 or 128) by 128 weight rows a block, four waves each a BM x 32 strip
+ * (BM/16 x 2 16x16 tiles). K is staged through LDS 32 at a time; the next stage's global loads
+ * are issued into registers before the current stage's MFMAs. A plain bf16 head runs the bf16 MFMA
+ * (16x16x8, exact bf16 products: no f16 range limit); a quantised head decodes its codes to f16,
+ * applies the block scale in f32, and runs the f16 MFMA against the activation widened to f16.
+ * Each lane reads 8 elements (16 bytes) of its row for 4 bf16 / 2 f16 MFMA steps, a permutation of
+ * K within the stage that A and B share. */
+template <int BM, bool YF32, bool WQ, int ALU>
+__global__ void __launch_bounds__(kBlockThreads)
+gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, HeadQ h,
+                 void* __restrict__ y, int M, int N, int K, int a_ld, int y_ld)
 {
-    (void)b;
-    __shared__ __align__(16) uint16_t sA[kTM * kKC];
-    __shared__ __align__(16) uint16_t sB[kTN * kKC];
+    constexpr int KC  = 32;
+    constexpr int LP  = KC + 8;                        /* LDS row pitch in 16-bit elements (80 B) */
+    constexpr int BN  = 128;
+    constexpr int TM  = BM / 16;
+    constexpr int NAC = (BM * 4 + kBlockThreads - 1) / kBlockThreads;   /* A 16-byte chunks a thread */
+    __shared__ __align__(16) uint16_t sA[BM * LP];
+    __shared__ __align__(16) uint16_t sB[BN * LP];
+    __shared__ __align__(16) uint16_t sTbl[(WQ && !ALU) ? CDNA_E4M3_TBL : 1];
 
-    const int tid = (int)threadIdx.x;
-    __shared__ __align__(16) uint16_t sTbl[CDNA_E4M3_TBL];
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wid  = tid / kWave;
+    const int r    = lane & 15, g = lane >> 4;
+    const int m0   = (int)blockIdx.y * BM;
+    const int n0   = (int)blockIdx.x * BN;
     if (WQ && !ALU) cdna_e4m3_f16_init(sTbl, tid, kBlockThreads);
     const uint16_t* const tbl = (WQ && !ALU) ? sTbl : (const uint16_t*)nullptr;
-    const int m0 = (int)blockIdx.y * kTM;
-    const int n0 = (int)blockIdx.x * kTN;
-    const int rg = tid >> 4, cg = tid & 15;
     if (WQ) hq_resolve_dev(h);
 
-    float acc[8][8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-#pragma unroll
-        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+    uint4 ra[NAC];
+    uint4 rb[2];                                       /* bf16: 8 weights; WQ: 8 codes in .x/.y */
+    float rs[2];
 
-    const int m_r = m0 + rg * 8, n_c = n0 + cg * 8;
-
-    for (int k0 = 0; k0 < K; k0 += kKC) {
+    auto gload = [&](int k0) {
 #pragma unroll
-        for (int j = tid; j < kTM * (kKC / 8); j += kBlockThreads) {
-            const int mm = j / (kKC / 8), c8 = j % (kKC / 8);
+        for (int i = 0; i < NAC; ++i) {
+            const int idx = i * kBlockThreads + tid;
+            const int mm = idx >> 2, c8 = idx & 3;
             const int m = m0 + mm, k = k0 + c8 * 8;
-            uint4 w = make_uint4(0, 0, 0, 0);
-            if (m < M && k + 8 <= K) {
-                w = *(const uint4*)(a + (long long)m * a_ld + k);
-            } else if (m < M && k < K) {
-                uint16_t tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                for (int e = 0; e < 8 && k + e < K; ++e) tmp[e] = a[(long long)m * a_ld + k + e];
-                __builtin_memcpy(&w, tmp, 16);
-            }
-            *(uint4*)&sA[srow(mm, c8, kKC)] = widen8(w);
+            ra[i] = (idx < BM * 4 && m < M && k < K) ? *(const uint4*)(a + (long long)m * a_ld + k)
+                                                    : make_uint4(0u, 0u, 0u, 0u);
         }
 #pragma unroll
-        for (int j = tid; j < kTN * (kKC / 8); j += kBlockThreads) {
-            const int nn = j / (kKC / 8), c8 = j % (kKC / 8);
+        for (int i = 0; i < 2; ++i) {
+            const int idx = i * kBlockThreads + tid;
+            const int nn = idx >> 2, c8 = idx & 3;
             const int n = n0 + nn, k = k0 + c8 * 8;
-            uint4 staged = make_uint4(0, 0, 0, 0);
+            rb[i] = make_uint4(0u, 0u, 0u, 0u);
+            rs[i] = 0.0f;
             if (n < N && k < K) {
                 if (WQ) {
                     const uint2 c = *(const uint2*)(h.codes + (long long)n * h.code_row + k);
-                    uint32_t w[4];
-                    codes8_to_f16x4<ALU>(c, h.cdt, tbl, w);
-                    const float sc = scale_at(h, n, k);
-                    staged = make_uint4(scale_pair(w[0], sc), scale_pair(w[1], sc),
-                                        scale_pair(w[2], sc), scale_pair(w[3], sc));
-                } else if (k + 8 <= K) {
-                    staged = widen8(*(const uint4*)(b + (long long)n * K + k));
+                    rb[i] = make_uint4(c.x, c.y, 0u, 0u);
+                    rs[i] = scale_at(h, n, k);
                 } else {
-                    uint16_t tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                    for (int e = 0; e < 8 && k + e < K; ++e) tmp[e] = b[(long long)n * K + k + e];
-                    uint4 raw;
-                    __builtin_memcpy(&raw, tmp, 16);
-                    staged = widen8(raw);
+                    rb[i] = *(const uint4*)(b + (long long)n * K + k);
                 }
             }
-            *(uint4*)&sB[srow(nn, c8, kKC)] = staged;
         }
-        __syncthreads();
+    };
+    auto sstore = [&]() {
+#pragma unroll
+        for (int i = 0; i < NAC; ++i) {
+            const int idx = i * kBlockThreads + tid;
+            if (idx < BM * 4) *(uint4*)&sA[(idx >> 2) * LP + (idx & 3) * 8] = WQ ? widen8(ra[i]) : ra[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = i * kBlockThreads + tid;
+            uint4 st = rb[i];
+            if (WQ) {
+                uint32_t w[4];
+                codes8_to_f16x4<ALU>(make_uint2(rb[i].x, rb[i].y), h.cdt, tbl, w);
+                const float sc = rs[i];
+                uint32_t o[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)                  /* scale in f32, then round to f16 */
+                    o[j] = (uint32_t)f32_to_f16(f16_to_f32((uint16_t)(w[j] & 0xffffu)) * sc) |
+                           ((uint32_t)f32_to_f16(f16_to_f32((uint16_t)(w[j] >> 16)) * sc) << 16);
+                st = make_uint4(o[0], o[1], o[2], o[3]);
+            }
+            *(uint4*)&sB[(idx >> 2) * LP + (idx & 3) * 8] = st;
+        }
+    };
 
+    v4float acc[TM][2];
 #pragma unroll
-        for (int kc = 0; kc < kKC; kc += 2) {
-            uint32_t af[8], bf[8];
+    for (int tm = 0; tm < TM; ++tm)
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                af[i] = *(const uint32_t*)&sA[srow_pair(rg * 8 + i, kc, kKC)];
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-                bf[j] = *(const uint32_t*)&sB[srow_pair(cg * 8 + j, kc, kKC)];
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-#pragma unroll
-                for (int j = 0; j < 8; ++j) acc[i][j] = dot2_f16x2(af[i], bf[j], acc[i][j]);
-        }
+        for (int tn = 0; tn < 2; ++tn) acc[tm][tn] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (WQ && !ALU) __syncthreads();                   /* the E4M3 table */
+    gload(0);
+    for (int k0 = 0; k0 < K; k0 += KC) {
         __syncthreads();
+        sstore();
+        __syncthreads();
+        if (k0 + KC < K) gload(k0 + KC);
+        uint4 bf[2];
+#pragma unroll
+        for (int tn = 0; tn < 2; ++tn) bf[tn] = *(const uint4*)&sB[(wid * 32 + tn * 16 + r) * LP + 8 * g];
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm) {
+            const uint4 af = *(const uint4*)&sA[(tm * 16 + r) * LP + 8 * g];
+#pragma unroll
+            for (int tn = 0; tn < 2; ++tn) {
+                if (WQ) {
+                    acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.x, af.y)),
+                                           __builtin_bit_cast(v4half, make_uint2(bf[tn].x, bf[tn].y)), acc[tm][tn]);
+                    acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.z, af.w)),
+                                           __builtin_bit_cast(v4half, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
+                } else {
+                    const uint32_t av[4] = { af.x, af.y, af.z, af.w };
+                    const uint32_t bv[4] = { bf[tn].x, bf[tn].y, bf[tn].z, bf[tn].w };
+#pragma unroll
+                    for (int s4 = 0; s4 < 4; ++s4)
+                        acc[tm][tn] = mfma_bf16(__builtin_bit_cast(v2short, av[s4]),
+                                                __builtin_bit_cast(v2short, bv[s4]), acc[tm][tn]);
+                }
+            }
+        }
     }
 
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int m = m_r + i;
-        if (m >= M) break;
-        if (n_c + 8 <= N) {
-            if (YF32) {
-                float* row = (float*)y + (long long)m * y_ld;
+    for (int tn = 0; tn < 2; ++tn) {
+        const int n = n0 + wid * 32 + tn * 16 + r;
+        if (n >= N) continue;
 #pragma unroll
-                for (int j = 0; j < 8; j += 4)
-                    *(uint4*)(row + n_c + j) =
-                        make_uint4(__float_as_uint(acc[i][j]), __float_as_uint(acc[i][j + 1]),
-                                   __float_as_uint(acc[i][j + 2]), __float_as_uint(acc[i][j + 3]));
-            } else {
-                uint16_t* row = (uint16_t*)y + (long long)m * y_ld;
-                uint32_t p[4];
+        for (int tm = 0; tm < TM; ++tm)
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    p[j] = (uint32_t)f32_to_bf16(acc[i][2 * j]) |
-                           ((uint32_t)f32_to_bf16(acc[i][2 * j + 1]) << 16);
-                *(uint4*)(row + n_c) = make_uint4(p[0], p[1], p[2], p[3]);
+            for (int e = 0; e < 4; ++e) {
+                const int m = m0 + tm * 16 + 4 * g + e;
+                if (m >= M) continue;
+                if (YF32) ((float*)y)[(long long)m * y_ld + n] = acc[tm][tn][e];
+                else      ((uint16_t*)y)[(long long)m * y_ld + n] = f32_to_bf16(acc[tm][tn][e]);
             }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                if (n_c + j < N) {
-                    if (YF32) ((float*)y)[(long long)m * y_ld + n_c + j] = acc[i][j];
-                    else ((uint16_t*)y)[(long long)m * y_ld + n_c + j] = f32_to_bf16(acc[i][j]);
-                }
-            }
-        }
     }
 }
 
@@ -414,7 +420,7 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
         if (!h.joined_base && (!h.codes || !h.scale)) return -1;
     }
 
-    if (M <= kSkinnyMax) {
+    if (M <= kSkinnyArmMax) {
 #define CDNA_SKINNY(MTV, NTV, WQV, ALUV)                                                         \
     do {                                                                                         \
         const dim3 grid((unsigned)((N + 15) / 16)), block(kBlockThreads);                        \
@@ -438,18 +444,23 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
 #undef CDNA_SKINNY_MT
 #undef CDNA_SKINNY
     } else {
-        const dim3 grid((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + kTM - 1) / kTM));
         const dim3 block(kBlockThreads);
-        if (wq) {
-            if (alu)
-                CDNA_KLAUNCH(CDNA_KNAME((gemm_tiled_kernel<YF32, true, 1>)), grid, block, s, x, w, h, y, M,
-                             N, K, x_ld, y_ld);
-            else
-                CDNA_KLAUNCH(CDNA_KNAME((gemm_tiled_kernel<YF32, true, 0>)), grid, block, s, x, w, h, y, M,
-                             N, K, x_ld, y_ld);
-        } else
-            CDNA_KLAUNCH(CDNA_KNAME((gemm_tiled_kernel<YF32, false, 0>)), grid, block, s, x, w, h, y, M,
-                         N, K, x_ld, y_ld);
+#define CDNA_MF(BMV, WQV, ALUV)                                                                  \
+    do {                                                                                         \
+        const dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + BMV - 1) / BMV));          \
+        CDNA_KLAUNCH(CDNA_KNAME((gemm_mfma_kernel<BMV, YF32, WQV, ALUV>)), grid, block, s, x, w, h, y, \
+                     M, N, K, x_ld, y_ld);                                                       \
+    } while (0)
+#define CDNA_MF_BM(BMV)                                                                          \
+    do {                                                                                         \
+        if (wq) { if (alu) CDNA_MF(BMV, true, 1); else CDNA_MF(BMV, true, 0); }                 \
+        else CDNA_MF(BMV, false, 0);                                                             \
+    } while (0)
+        if (M <= 32) CDNA_MF_BM(32);
+        else if (M <= 64) CDNA_MF_BM(64);
+        else CDNA_MF_BM(128);
+#undef CDNA_MF_BM
+#undef CDNA_MF
     }
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }

@@ -61,6 +61,8 @@ int cdna_rad_gelu_mul         (const RadArgs*, RadStream);
 int cdna_rad_logit_softcap    (const RadArgs*, RadStream);
 int cdna_rad_softmax          (const RadArgs*, RadStream);
 int cdna_rad_rope             (const RadArgs*, RadStream);
+int cdna_rad_rope_table           (const RadArgs*, RadStream);
+int cdna_rad_grid_embed           (const RadArgs*, RadStream);
 int cdna_rad_kv_store         (const RadArgs*, RadStream);
 int cdna_rad_embed_lookup     (const RadArgs*, RadStream);
 int cdna_rad_gather_rows      (const RadArgs*, RadStream);
@@ -150,11 +152,15 @@ CDNA_WIN_DECL(128, 1)
 CDNA_WIN_DECL(128, 2)
 CDNA_WIN_DECL(128, 4)
 CDNA_WIN_DECL(128, 8)
+CDNA_WIN_DECL(128, 6)
+CDNA_WIN_DECL(128, 12)
 CDNA_WIN_DECL(128, 16)
 CDNA_WIN_DECL(256, 1)
 CDNA_WIN_DECL(256, 2)
 CDNA_WIN_DECL(256, 4)
 CDNA_WIN_DECL(256, 8)
+CDNA_WIN_DECL(256, 6)
+CDNA_WIN_DECL(256, 12)
 CDNA_WIN_DECL(256, 16)
 CDNA_WIN_DECL(512, 1)
 CDNA_WIN_DECL(512, 2)
@@ -180,6 +186,8 @@ int cdna_shape_unary              (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_cast               (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_gate_up            (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_rope               (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_rope_table         (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_grid_embed         (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_kv_store           (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_embed_lookup       (const RadParam*, int, int, RadOpdDesc*);
 int cdna_shape_gather_rows        (const RadParam*, int, int, RadOpdDesc*);

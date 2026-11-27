@@ -116,6 +116,19 @@ static const RadOperandSpec oRope[] = {
     { "qkv", RAD_OPD_INOUT, 0 }, { "positions", RAD_OPD_IN, 0 }
 };
 
+static const RadParamSpec pGridEmbed[] = { P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype") };
+static const RadOperandSpec oGridEmbed[] = {
+    { "x", RAD_OPD_INOUT, 0 }, { "table", RAD_OPD_WEIGHT, 0 }, { "coord", RAD_OPD_IN, 0 }
+};
+static const RadParamSpec pRopeTable[] = {
+    P_INT("M"), P_INT("rot"), P_F64("theta"), P_F64("scale"), P_STR("dtype"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+    P_INTO("head_dim"), P_STRO("ladder")
+};
+static const RadOperandSpec oRopeTable[] = {
+    { "positions", RAD_OPD_IN, 0 }, { "cos_sin", RAD_OPD_OUT, 0 }
+};
+
 static const RadParamSpec pKvStore[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"), P_INT("block_size"),
     P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale")
@@ -439,6 +452,12 @@ static const RadOpSchema kSchemas[] = {
            "Rotary embedding in place over Q and K heads of a fused QKV projection."),
     SCHEMA("rope_rows", pRope, oRope,
            "Rotary embedding under its row-form name."),
+    SCHEMA("grid_embed", pGridEmbed, oGridEmbed,
+           "x += a learned side x side position table resampled bilinearly (corners aligned) to each "
+           "row's grid; coord is [4, M] (row, column, grid height, grid width)."),
+    SCHEMA("rope_table", pRopeTable, oRopeTable,
+           "cos/sin for the positions a step names, at each position's own row of a [max_ctx, rot] "
+           "plane: rot values a row, cos for the first half and sin for the second."),
     SCHEMA("kv_store", pKvStore, oKvStore,
            "Scatter K and V into a paged KV cache at slot_mapping."),
     SCHEMA("embed_lookup", pEmbed, oEmbed,
@@ -614,6 +633,8 @@ static const RadConstraint cFillF32[]  = { C_IN("dtype", "f32") };
 static const RadConstraint cFillI32[]  = { C_IN("dtype", "i32") };
 static const RadConstraint cFillI64[]  = { C_IN("dtype", "i64") };
 
+static const RadConstraint cGridEmbed[] = { C_IN("dtype", "bf16 f16"), C_GE("n", 1), C_GE("side", 1) };
+static const RadConstraint cRopeTable[] = { C_GE("rot", 2), C_DIV("rot", 2) };
 static const RadConstraint cRope[] = {
     C_IN("mode", "neox gptj mrope imrope axial"), C_DIV("head_dim", 2)
 };
@@ -796,11 +817,15 @@ CDNA_ATTN_CONSTRAINTS(128, 1)
 CDNA_ATTN_CONSTRAINTS(128, 2)
 CDNA_ATTN_CONSTRAINTS(128, 4)
 CDNA_ATTN_CONSTRAINTS(128, 8)
+CDNA_ATTN_CONSTRAINTS(128, 6)
+CDNA_ATTN_CONSTRAINTS(128, 12)
 CDNA_ATTN_CONSTRAINTS(128, 16)
 CDNA_ATTN_CONSTRAINTS(256, 1)
 CDNA_ATTN_CONSTRAINTS(256, 2)
 CDNA_ATTN_CONSTRAINTS(256, 4)
 CDNA_ATTN_CONSTRAINTS(256, 8)
+CDNA_ATTN_CONSTRAINTS(256, 6)
+CDNA_ATTN_CONSTRAINTS(256, 12)
 CDNA_ATTN_CONSTRAINTS(256, 16)
 CDNA_ATTN_CONSTRAINTS(512, 1)
 CDNA_ATTN_CONSTRAINTS(512, 2)
@@ -1209,6 +1234,20 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRope), NOTUNE,
       nullptr, nullptr, cdna_rad_rope, nullptr, nullptr, nullptr, cdna_shape_rope },
 
+    { "grid_embed_bf16", "grid_embed", "elem",
+      "x += bilinear (align_corners) resample of a side x side position table at each row's grid",
+      "any n and side; edge taps clamped",
+      "bf16/f16 x in place, bf16/f16/f32 table, i32 [4, M] coordinates, f32 taps",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGridEmbed), NOTUNE,
+      nullptr, nullptr, cdna_rad_grid_embed, nullptr, nullptr, nullptr, cdna_shape_grid_embed },
+
+    { "rope_table_f32", "rope_table", "attn",
+      "cos/sin table at each position's own row (rope's angles; YaRN; head ladder)",
+      "rot even",
+      "i32/i64 positions, f32/bf16/f16 table",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRopeTable), NOTUNE,
+      nullptr, nullptr, cdna_rad_rope_table, nullptr, nullptr, nullptr, cdna_shape_rope_table },
+
     { "rope_rows_bf16", "rope_rows", "attn",
       "in-place rotary embedding under its row-form name",
       "head_dim even; rotary_dim optional and even; byte-identical to rope",
@@ -1482,7 +1521,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "gemm_nt_q_w4a16asym_m64", "gemm_nt_q", "gemm",
       "asymmetric 4-bit weight against bf16 activation (M <= 4 fast vector dot, M <= 64 MFMA 16x16x16f16)",
-      "M <= 64, group 128, K a multiple of 128; supports pb1/pb2 multi-part activations",
+      "M <= 64, group 128, K a multiple of 128",
       "bf16 a, u4 b, joined (scale, zero) b_scale, bf16 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
       ROW(cGemmQW4a16M64), NOTUNE,
@@ -1491,7 +1530,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "gemm_nt_q_w4a8i8_tiled", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 64x64 tiled GEMM for asymmetric 4-bit weight against per-group i8 activation",
-      "M >= 1, group 128, K a multiple of 128; supports pb1/pb2 multi-part activations",
+      "M >= 1, group 128, K a multiple of 128",
       "i8 a with f32 a_scale [M, K/128], u4 b, joined (scale, zero) b_scale, bf16 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_TILED,
       ROW(cGemmQW4a8i8), NOTUNE,
@@ -1539,11 +1578,15 @@ static const RadKernelInfo kKernels[] = {
     CDNA_ATTN_ROWS(128, 2)
     CDNA_ATTN_ROWS(128, 4)
     CDNA_ATTN_ROWS(128, 8)
+    CDNA_ATTN_ROWS(128, 6)
+    CDNA_ATTN_ROWS(128, 12)
     CDNA_ATTN_ROWS(128, 16)
     CDNA_ATTN_ROWS(256, 1)
     CDNA_ATTN_ROWS(256, 2)
     CDNA_ATTN_ROWS(256, 4)
     CDNA_ATTN_ROWS(256, 8)
+    CDNA_ATTN_ROWS(256, 6)
+    CDNA_ATTN_ROWS(256, 12)
     CDNA_ATTN_ROWS(256, 16)
     CDNA_ATTN_ROWS(512, 1)
     CDNA_ATTN_ROWS(512, 2)

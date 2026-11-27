@@ -292,6 +292,25 @@ int cdna_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     CDNA_PICK(list);
 }
 
+int cdna_shape_grid_embed(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    /* As libref's: coordinates drawn over the table's side, so some rows take clamped taps. */
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), side = gi(p, n_p, "side", 0);
+    if (M <= 0 || n <= 0 || side <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, side * side, n), opd_idx(4, side, -1, 0, M) };
+    CDNA_PICK(list);
+}
+
+int cdna_shape_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    /* As libref's: an M-row plane with positions drawn from [0, M). */
+    const int64_t M = gi(p, n_p, "M", 0), rot = gi(p, n_p, "rot", 0);
+    if (M <= 0 || rot < 2 || (rot & 1)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd_idx(M, M), opd(act_dt(p, n_p), M, rot) };
+    CDNA_PICK(list);
+}
+
 int cdna_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int64_t M   = gi(p, n_p, "M", 0);

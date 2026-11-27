@@ -13,6 +13,7 @@
 #include "cdna_args.h"
 #include "cdna_launch.h"
 #include "rad_sample.h"
+#include "cdna_topk.h"
 
 namespace {
 
@@ -48,30 +49,6 @@ __device__ __forceinline__ Pair wave_argmax(Pair p)
         if (pair_better(o, p)) p = o;
     }
     return p;
-}
-
-__device__ __forceinline__ Pair block_argmax(Pair p, Pair* smem)
-{
-    p = wave_argmax(p);
-    const int lane = (int)threadIdx.x & (kWave - 1);
-    const int wid  = (int)threadIdx.x / kWave;
-    if (lane == 0) smem[wid] = p;
-    __syncthreads();
-    if (wid == 0) {
-        Pair w = (lane < kWaves) ? smem[lane] : Pair{-INFINITY, -1};
-#pragma unroll
-        for (int mask = kWaves >> 1; mask >= 1; mask >>= 1) {
-            Pair o;
-            o.v = __uint_as_float(__builtin_amdgcn_ds_bpermute(
-                (int)(((threadIdx.x & 63u) ^ (uint32_t)mask) << 2), (int)__float_as_uint(w.v)));
-            o.i = __builtin_amdgcn_ds_bpermute(
-                (int)(((threadIdx.x & 63u) ^ (uint32_t)mask) << 2), w.i);
-            if (pair_better(o, w)) w = o;
-        }
-        if (lane == 0) smem[0] = w;
-    }
-    __syncthreads();
-    return smem[0];
 }
 
 __device__ __forceinline__ float uniform01_dev(uint64_t seed, int32_t pos)
@@ -118,109 +95,36 @@ sample_mask_kernel(float* __restrict__ logits, const RadSampleParams* __restrict
 }
 
 /* ---- sample_argmax: logits [M, n_vocab], params [M], token [M] ----------------------------- */
-__global__ void __launch_bounds__(kBlock)
+/* One 1024-thread block a row, 16-byte loads four in flight (cdna_topk::for_each_f32). A thread
+ * sees its indices out of order, so it keeps the lower index on a tie explicitly. */
+__global__ void __launch_bounds__(1024)
 sample_argmax_kernel(const float* __restrict__ logits, int32_t* __restrict__ token,
                      int n_vocab, long long l_ld)
 {
-    __shared__ Pair smem[kWaves];
+    __shared__ Pair smem[1024 / kWave];
     const int m = (int)blockIdx.x;
     const float* row = logits + (long long)m * l_ld;
+    const bool vec = ((n_vocab & 3) == 0) && ((l_ld & 3) == 0) && ((((uintptr_t)row) & 15) == 0);
 
     Pair best{-INFINITY, -1};
-    for (int c = (int)threadIdx.x; c < n_vocab; c += kBlock) {
-        const float v = row[c];
-        if (best.i < 0 || v > best.v) best = Pair{v, c};
+    cdna_topk::for_each_f32(row, n_vocab, vec, [&](int c, float v) {
+        if (best.i < 0 || v > best.v || (v == best.v && c < best.i)) best = Pair{v, c};
+    });
+    best = wave_argmax(best);
+    const int lane = (int)threadIdx.x & (kWave - 1), wid = (int)threadIdx.x / kWave;
+    if (lane == 0) smem[wid] = best;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        Pair w = smem[0];
+        for (int i = 1; i < 1024 / kWave; ++i) if (pair_better(smem[i], w)) w = smem[i];
+        token[m] = w.i >= 0 ? w.i : 0;
     }
-    best = block_argmax(best, smem);
-    if (threadIdx.x == 0) token[m] = best.i >= 0 ? best.i : 0;
 }
 
 /* ---- sample_topk: logits, params, cand_idx, cand_val, [pairs] -------------------------------
- * Radix select, one 1024-thread block a row. The k largest logits in the reference's order (value
- * descending, ties by the lower index first) are found in about six passes over the row instead of
- * one full pass a candidate (k passes: 22 ms a step at top_k 64 and 350 ms at top_k 0 over a 262K
- * vocabulary on an MI100):
- *   1. Logits map to order-preserving u32 keys (-0 folded into +0, as the float compare has it).
- *   2. Four 8-bit histogram passes narrow the key prefix to the exact k-th largest key T, and
- *      leave `rem`, how many keys equal to T the top k takes.
- *   3. Keys above T are gathered in any order; ties at T are taken lowest index first (a chunked
- *      pass with a block scan, skipped in the common case where every tie is taken).
- *   4. A bitonic sort of the <= 1024 candidates on (key, ~index) gives the reference's order.
- */
-enum : int { kTopkBlock = 1024, kTopkWaves = kTopkBlock / kWave };
-
-__device__ __forceinline__ uint32_t topk_key(float v)
-{
-    uint32_t f = __float_as_uint(v);
-    if (f == 0x80000000u) f = 0u;                       /* -0 ties +0, as v == pv does */
-    return (f & 0x80000000u) ? ~f : (f | 0x80000000u);
-}
-
-__device__ __forceinline__ float topk_val(uint32_t key)
-{
-    return __uint_as_float((key & 0x80000000u) ? (key & 0x7fffffffu) : ~key);
-}
-
-/* Exclusive prefix sum over the block of one value a thread (kTopkBlock threads). */
-__device__ __forceinline__ uint32_t topk_block_exscan(uint32_t v, uint32_t* s_wave, uint32_t* total)
-{
-    const int lane = (int)threadIdx.x & (kWave - 1);
-    const int wid  = (int)threadIdx.x / kWave;
-    uint32_t inc = v;
-#pragma unroll
-    for (int o = 1; o < kWave; o <<= 1) {
-        const uint32_t t = __shfl_up(inc, o, kWave);
-        if (lane >= o) inc += t;
-    }
-    if (lane == kWave - 1) s_wave[wid] = inc;
-    __syncthreads();
-    if (wid == 0) {
-        uint32_t w = (lane < kTopkWaves) ? s_wave[lane] : 0u;
-        uint32_t wi = w;
-#pragma unroll
-        for (int o = 1; o < kTopkWaves; o <<= 1) {
-            const uint32_t t = __shfl_up(wi, o, kWave);
-            if (lane >= o) wi += t;
-        }
-        if (lane < kTopkWaves) s_wave[lane] = wi - w;  /* exclusive wave offsets */
-        if (lane == kTopkWaves - 1) s_wave[kTopkWaves] = wi;
-    }
-    __syncthreads();
-    const uint32_t r = s_wave[wid] + inc - v;
-    *total = s_wave[kTopkWaves];
-    __syncthreads();
-    return r;
-}
-
-/* Calls f(index, logit) for every element of a row: 16-byte loads, four in flight a thread, when the
- * row allows it (each pass of the radix select is otherwise one dependent scalar load at a time). */
-template <typename F>
-__device__ __forceinline__ void topk_for_each(const float* __restrict__ row, int n_vocab, bool vec, F&& f)
-{
-    const int tid = (int)threadIdx.x;
-    if (vec) {
-        const float4* r4 = (const float4*)row;
-        const int n4 = n_vocab >> 2;
-        int i = tid;
-        for (; i + 3 * kTopkBlock < n4; i += 4 * kTopkBlock) {
-            float4 v[4];
-#pragma unroll
-            for (int u = 0; u < 4; ++u) v[u] = r4[i + u * kTopkBlock];
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const int c = (i + u * kTopkBlock) << 2;
-                f(c, v[u].x); f(c + 1, v[u].y); f(c + 2, v[u].z); f(c + 3, v[u].w);
-            }
-        }
-        for (; i < n4; i += kTopkBlock) {
-            const float4 v = r4[i];
-            const int c = i << 2;
-            f(c, v.x); f(c + 1, v.y); f(c + 2, v.z); f(c + 3, v.w);
-        }
-    } else {
-        for (int c = tid; c < n_vocab; c += kTopkBlock) f(c, row[c]);
-    }
-}
+ * Radix select (cdna_topk.h), one 1024-thread block a row: about 0.3 ms at top_k 64 over a 262K
+ * vocabulary on an MI100, where k full-vocabulary passes took 22 ms (350 ms at top_k 0). */
+constexpr int kTopkBlock = cdna_topk::kBlock;
 
 __global__ void __launch_bounds__(kTopkBlock)
 sample_topk_kernel(const float* __restrict__ logits, const RadSampleParams* __restrict__ params,
@@ -228,14 +132,7 @@ sample_topk_kernel(const float* __restrict__ logits, const RadSampleParams* __re
                    uint32_t* __restrict__ pairs, int n_vocab, int n_cand, int vocab_off,
                    long long l_ld, long long id_ld, long long v_ld, long long p_ld)
 {
-    __shared__ uint32_t s_whist[kTopkWaves][256];        /* a histogram a wave: logits crowd a few
-                                                            buckets, and one shared copy serialises
-                                                            1024 threads on the same LDS atomics */
-    __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_wave[kTopkWaves + 1];
-    __shared__ uint64_t s_cand[kMaxK];
-    __shared__ uint32_t s_sel[3];                        /* bucket, count above it, its count */
-    __shared__ uint32_t s_cnt;
+    __shared__ cdna_topk::Smem S;
 
     const int m   = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
@@ -251,113 +148,13 @@ sample_topk_kernel(const float* __restrict__ logits, const RadSampleParams* __re
     const bool vec = ((n_vocab & 3) == 0) && ((l_ld & 3) == 0) && ((((uintptr_t)row) & 15) == 0);
 
     if (k > 0) {
-        /* 2. Radix select of the k-th largest key, most significant digit first. */
-        uint32_t prefix = 0u, mask = 0u, rem = (uint32_t)k, tie_total = 0u;
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            uint32_t* wh = s_whist[tid / kWave];
-            for (int i = tid; i < kTopkWaves * 256; i += kTopkBlock) (&s_whist[0][0])[i] = 0u;
-            __syncthreads();
-            topk_for_each(row, n_vocab, vec, [&](int, float v) {
-                const uint32_t key = topk_key(v);
-                if ((key & mask) == prefix) atomicAdd(&wh[(key >> shift) & 0xffu], 1u);
-            });
-            __syncthreads();
-            for (int i = tid; i < 256; i += kTopkBlock) {
-                uint32_t t = 0u;
-#pragma unroll
-                for (int w = 0; w < kTopkWaves; ++w) t += s_whist[w][i];
-                s_hist[i] = t;
-            }
-            __syncthreads();
-            if (tid < kWave) {
-                /* Lane l holds buckets 255-4l .. 252-4l, so lanes run from the top bucket down. */
-                uint32_t h[4], loc = 0u;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) { h[j] = s_hist[255 - 4 * tid - j]; loc += h[j]; }
-                uint32_t inc = loc;
-#pragma unroll
-                for (int o = 1; o < kWave; o <<= 1) {
-                    const uint32_t t = __shfl_up(inc, o, kWave);
-                    if (tid >= o) inc += t;
-                }
-                const uint32_t before = inc - loc;      /* keys in the buckets above this lane's */
-                if (before < rem && rem <= inc) {
-                    uint32_t above = before;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        if (above + h[j] >= rem) {
-                            s_sel[0] = (uint32_t)(255 - 4 * tid - j);
-                            s_sel[1] = above;
-                            s_sel[2] = h[j];
-                            break;
-                        }
-                        above += h[j];
-                    }
-                }
-            }
-            __syncthreads();
-            prefix |= s_sel[0] << shift;
-            mask   |= 0xffu << shift;
-            rem    -= s_sel[1];
-            tie_total = s_sel[2];
-            __syncthreads();
-        }
-        const uint32_t T = prefix;
-        const uint32_t n_gt = (uint32_t)k - rem;
-
-        /* 3. Gather. Every tie taken (the usual case) -> one unordered pass over key >= T. */
-        if (tid == 0) s_cnt = 0u;
-        __syncthreads();
-        const bool all_ties = (rem == tie_total);
-        topk_for_each(row, n_vocab, vec, [&](int c, float v) {
-            const uint32_t key = topk_key(v);
-            if (key > T || (all_ties && key == T)) {
-                const uint32_t slot = atomicAdd(&s_cnt, 1u);
-                s_cand[slot] = ((uint64_t)key << 32) | (uint64_t)(~(uint32_t)c);
-            }
-        });
-        if (!all_ties) {
-            /* The rem lowest-index ties: contiguous chunks a thread, offsets from a block scan. */
-            const int chunk = (n_vocab + kTopkBlock - 1) / kTopkBlock;
-            const int lo = tid * chunk;
-            const int hi = (lo + chunk < n_vocab) ? (lo + chunk) : n_vocab;
-            uint32_t ct = 0u;
-            for (int c = lo; c < hi; ++c) ct += (topk_key(row[c]) == T) ? 1u : 0u;
-            uint32_t total;
-            uint32_t off = topk_block_exscan(ct, s_wave, &total);
-            for (int c = lo; c < hi && off < rem; ++c) {
-                if (topk_key(row[c]) == T) {
-                    s_cand[n_gt + off] = ((uint64_t)T << 32) | (uint64_t)(~(uint32_t)c);
-                    ++off;
-                }
-            }
-        }
-        __syncthreads();
-
-        /* 4. Bitonic sort, descending, of k candidates padded to a power of two with zeros
-         * (key 0 is below every real key, which maps to at least 0x007fffff). */
-        int P = 1;
-        while (P < k) P <<= 1;
-        for (int i = k + tid; i < P; i += kTopkBlock) s_cand[i] = 0ull;
-        __syncthreads();
-        for (int size = 2; size <= P; size <<= 1) {
-            for (int stride = size >> 1; stride > 0; stride >>= 1) {
-                for (int i = tid; i < P; i += kTopkBlock) {
-                    const int j = i ^ stride;
-                    if (j > i) {
-                        const uint64_t a = s_cand[i], b = s_cand[j];
-                        const bool desc = ((i & size) == 0);
-                        if (desc ? (a < b) : (a > b)) { s_cand[i] = b; s_cand[j] = a; }
-                    }
-                }
-                __syncthreads();
-            }
-        }
-
+        cdna_topk::select(S, k, n_vocab,
+                          [&](auto&& f) { cdna_topk::for_each_f32(row, n_vocab, vec, f); },
+                          [&](int c) { return row[c]; });
         for (int r = tid; r < k; r += kTopkBlock) {
-            const uint64_t e = s_cand[r];
-            const int32_t  i = (int32_t)(~(uint32_t)(e & 0xffffffffull));
-            const float    v = topk_val((uint32_t)(e >> 32));
+            const uint64_t e = S.cand[r];
+            const int32_t  i = cdna_topk::cand_idx(e);
+            const float    v = cdna_topk::cand_val(e);
             id_r[r]  = i;
             val_r[r] = v;
             if (pr_r) {
@@ -376,212 +173,304 @@ sample_topk_kernel(const float* __restrict__ logits, const RadSampleParams* __re
     }
 }
 
-/* ---- sample_logprobs: logits, [params], stats [M, 2 + 2*k] --------------------------------- */
-__global__ void __launch_bounds__(kBlock)
+/* ---- sample_logprobs: logits, [params], stats [M, 2 + 2*k] ---------------------------------
+ * The k largest come from the radix select (about six passes, where k + 2 argmax passes made it
+ * 7-12 ms a step); the max is their first; the sum of exp(l - max) is in double, as libref's. */
+__global__ void __launch_bounds__(kTopkBlock)
 sample_logprobs_kernel(const float* __restrict__ logits, const RadSampleParams* __restrict__ params,
                        float* __restrict__ stats, int n_vocab, int k, int vocab_off,
                        long long l_ld, long long s_ld)
 {
-    __shared__ float fmem[kWaves];
-    __shared__ Pair  pmem[kWaves];
-    __shared__ float s_pv;
-    __shared__ int32_t s_pi;
+    __shared__ cdna_topk::Smem S;
+    __shared__ double s_d[cdna_topk::kWaves];
+    __shared__ float  s_f[cdna_topk::kWaves];
 
     const int m = (int)blockIdx.x;
     if (params && !(params[m].flags & RAD_SP_LOGPROBS)) return;
 
-    const int tid = (int)threadIdx.x;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wid  = tid / kWave;
     const float* row = logits + (long long)m * l_ld;
     float*       dst = stats  + (long long)m * s_ld;
+    const bool vec = ((n_vocab & 3) == 0) && ((l_ld & 3) == 0) && ((((uintptr_t)row) & 15) == 0);
+    auto fe = [&](auto&& f) { cdna_topk::for_each_f32(row, n_vocab, vec, f); };
 
-    float lm = -INFINITY;
-    for (int c = tid; c < n_vocab; c += kBlock) lm = fmaxf(lm, row[c]);
-    const float rmax = block_max<kBlock>(lm, fmem);
+    const int kk = k < n_vocab ? k : n_vocab;
+    cdna_topk::select(S, kk, n_vocab, fe, [&](int c) { return row[c]; });
 
-    /* Accumulate sum of exp in double per thread, then sum across block. */
-    double lsum = 0.0;
-    for (int c = tid; c < n_vocab; c += kBlock)
-        lsum += exp((double)row[c] - (double)rmax);
-    const float rsum = block_sum<kBlock>((float)lsum, fmem);
-
-    if (tid == 0) {
-        dst[0] = rmax;
-        dst[1] = rsum;
-        s_pv   = INFINITY;
-        s_pi   = -1;
+    float rmax = cdna_topk::cand_val(S.cand[0]);
+    if (isnan(rmax)) {
+        /* NaN keys sort above +inf; libref's std::max skips them. */
+        float lm = -INFINITY;
+        fe([&](int, float v) { if (v > lm) lm = v; });
+        lm = wave_max(lm);
+        if (lane == 0) s_f[wid] = lm;
+        __syncthreads();
+        rmax = -INFINITY;
+        for (int w = 0; w < cdna_topk::kWaves; ++w) rmax = fmaxf(rmax, s_f[w]);
     }
+
+    double lsum = 0.0;
+    fe([&](int, float v) { lsum += exp((double)v - (double)rmax); });
+#pragma unroll
+    for (int o = kWave / 2; o >= 1; o >>= 1) lsum += __shfl_xor(lsum, o, kWave);
+    if (lane == 0) s_d[wid] = lsum;
     __syncthreads();
 
-    for (int j = 0; j < k; ++j) {
-        const float   pv = s_pv;
-        const int32_t pi = s_pi;
-        Pair best{-INFINITY, -1};
-        for (int c = tid; c < n_vocab; c += kBlock) {
-            const float v = row[c];
-            if (v > pv) continue;
-            if (v == pv && c <= pi) continue;
-            if (best.i < 0 || v > best.v) best = Pair{v, c};
-        }
-        best = block_argmax(best, pmem);
-        if (tid == 0) {
-            const bool ok = (best.i >= 0);
-            dst[2 + 2 * j]     = ok ? (float)(best.i + vocab_off) : -1.0f;
-            dst[2 + 2 * j + 1] = ok ? best.v : -INFINITY;
-            if (ok) { s_pv = best.v; s_pi = best.i; }
-            else    { s_pv = -INFINITY; s_pi = n_vocab; }
-        }
-        __syncthreads();
+    if (tid == 0) {
+        double t = 0.0;
+        for (int w = 0; w < cdna_topk::kWaves; ++w) t += s_d[w];
+        dst[0] = rmax;
+        dst[1] = (float)t;
+    }
+    for (int j = tid; j < k; j += kTopkBlock) {
+        const bool ok = j < kk;
+        const uint64_t e = ok ? S.cand[j] : 0ull;
+        dst[2 + 2 * j]     = ok ? (float)(cdna_topk::cand_idx(e) + vocab_off) : -1.0f;
+        dst[2 + 2 * j + 1] = ok ? cdna_topk::cand_val(e) : -INFINITY;
     }
 }
 
-/* ---- narrowing stages: cand_idx [M, n_cand] INOUT, cand_val [M, n_cand] INOUT, params [M] --- */
+/* ---- narrowing stages: cand_idx [M, n_cand] INOUT, cand_val [M, n_cand] INOUT, params [M] ---
+ * One 256-thread block a row. The elementwise work (exp, log, the probability products) is spread
+ * over the block into LDS; the sums whose rounding depends on order (the normaliser, top-p's running
+ * mass, the entropy) stay sequential in candidate order on one thread, reading LDS, so the result is
+ * the reference's arithmetic. Typical-p's mass for every candidate distance (O(n^2)) is split over
+ * the threads, each candidate's sum still in index order. */
 enum NarrowKind : int { NR_TOPP = 0, NR_MINP = 1, NR_TYPICAL = 2, NR_XTC = 3 };
 
-template <int WHICH>
-__global__ void __launch_bounds__(kWave)
+struct NarrowSmem {
+    __align__(16) float t[kMaxK];   /* exp(v - mx), then the probability q */
+    __align__(16) float d[kMaxK];   /* typical: |surprisal - H|; pick: finite flag */
+    uint8_t live[kMaxK];
+    float   red[1024 / kWave];
+    float   f0, f1;
+    int     i0;
+};
+
+/* Stages the row's live mask and exp(v - mx) into LDS; returns mx (block-uniform), -inf for a row
+ * with no live candidate. */
+template <int NT>
+__device__ __forceinline__ float narrow_stage(NarrowSmem& S, const int32_t* r_id, const float* r_v,
+                                              int n_cand)
+{
+    const int tid = (int)threadIdx.x;
+    float lm = -INFINITY;
+    for (int i = tid; i < n_cand; i += NT) {
+        const bool lv = r_id[i] >= 0;
+        const float v = r_v[i];
+        S.live[i] = lv ? 1 : 0;
+        S.t[i]    = v;
+        if (lv && v > lm) lm = v;
+    }
+    const float mx = block_max<NT>(lm, S.red);
+    if (mx == -INFINITY) return mx;
+    for (int i = tid; i < n_cand; i += NT)
+        S.t[i] = S.live[i] ? expf(S.t[i] - mx) : 0.0f;
+    __syncthreads();
+    return mx;
+}
+
+/* In-order f32 sum of a[0..n) on one thread: 8 values read from LDS ahead of their adds, so the
+ * dependent chain does not wait on every read. */
+__device__ __forceinline__ float seq_sum(const float* a, int n)
+{
+    float sum = 0.0f;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float4 x = *(const float4*)(a + i), y = *(const float4*)(a + i + 4);
+        sum += x.x; sum += x.y; sum += x.z; sum += x.w;
+        sum += y.x; sum += y.y; sum += y.z; sum += y.w;
+    }
+    for (; i < n; ++i) sum += a[i];
+    return sum;
+}
+
+/* 1 / (sequential sum of the live exp terms), 0 when the sum is 0. Dead slots hold +0, which
+ * leaves an f32 sum unchanged. */
+template <int NT>
+__device__ __forceinline__ float narrow_inv(NarrowSmem& S, int n_cand)
+{
+    if (threadIdx.x == 0) {
+        const float sum = seq_sum(S.t, n_cand);
+        S.f0 = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    }
+    __syncthreads();
+    return S.f0;
+}
+
+/* First i with the in-order running sum of a[0..i] >= p (dead slots hold +0 and never reach it
+ * first, since a +0 add leaves the sum where it was below p), or n. */
+__device__ __forceinline__ int seq_reach(const float* a, int n, float p)
+{
+    float cum = 0.0f;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float4 x = *(const float4*)(a + i), y = *(const float4*)(a + i + 4);
+        const float v[8] = { x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w };
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { cum += v[j]; if (cum >= p) return i + j; }
+    }
+    for (; i < n; ++i) { cum += a[i]; if (cum >= p) return i; }
+    return n;
+}
+
+template <int WHICH, int NT>
+__global__ void __launch_bounds__(NT)
 sample_narrow_kernel(int32_t* __restrict__ cand_idx, float* __restrict__ cand_val,
                      const RadSampleParams* __restrict__ params, int n_cand,
                      long long id_ld, long long v_ld)
 {
-    const int m = (int)blockIdx.x;
-    if (threadIdx.x != 0) return;
+    __shared__ NarrowSmem S;
+    const int m   = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
     const RadSampleParams sp = params[m];
     if (sp.flags & RAD_SP_GREEDY) return;
+    if constexpr (WHICH == NR_MINP)    { if (!(sp.min_p > 0.0f)) return; }
+    if constexpr (WHICH == NR_TOPP)    { if (!(sp.top_p < 1.0f) || !(sp.top_p > 0.0f)) return; }
+    if constexpr (WHICH == NR_TYPICAL) { if (!(sp.typical_p < 1.0f) || !(sp.typical_p > 0.0f)) return; }
+    if constexpr (WHICH == NR_XTC) {
+        if (!(sp.xtc_probability > 0.0f) || !(sp.xtc_threshold > 0.0f)) return;
+        if (uniform01_dev(sp.seed ^ RAD_SAMPLE_KEY_XTC, sp.pos) >= sp.xtc_probability) return;
+    }
 
     int32_t* r_id = cand_idx + (long long)m * id_ld;
     float*   r_v  = cand_val + (long long)m * v_ld;
-
     auto drop = [&](int i) { r_id[i] = -1; r_v[i] = -INFINITY; };
-    auto live = [&](int i) { return r_id[i] >= 0; };
-
-    float mx = -INFINITY;
-    for (int i = 0; i < n_cand; ++i)
-        if (live(i) && r_v[i] > mx) mx = r_v[i];
-    if (mx == -INFINITY) return;
 
     if constexpr (WHICH == NR_MINP) {
-        const float p = sp.min_p;
-        if (!(p > 0.0f)) return;
-        for (int i = 0; i < n_cand; ++i) {
-            if (!live(i)) continue;
+        /* Elementwise: exp(v - max) < p drops, the max always survives. */
+        float lm = -INFINITY;
+        for (int i = tid; i < n_cand; i += NT)
+            if (r_id[i] >= 0 && r_v[i] > lm) lm = r_v[i];
+        const float mx = block_max<NT>(lm, S.red);
+        if (mx == -INFINITY) return;
+        for (int i = tid; i < n_cand; i += NT) {
+            if (r_id[i] < 0) continue;
             const float v = r_v[i];
-            if (v == mx) continue;
-            if (expf(v - mx) < p) drop(i);
+            if (v != mx && expf(v - mx) < sp.min_p) drop(i);
         }
         return;
     }
 
-    float sum = 0.0f;
-    for (int i = 0; i < n_cand; ++i)
-        if (live(i)) sum += expf(r_v[i] - mx);
-    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    const float mx = narrow_stage<NT>(S, r_id, r_v, n_cand);
+    if (mx == -INFINITY) return;
+    const float inv = narrow_inv<NT>(S, n_cand);
+    for (int i = tid; i < n_cand; i += NT) S.t[i] = __fmul_rn(S.t[i], inv);   /* q */
+    __syncthreads();
 
     if constexpr (WHICH == NR_TOPP) {
-        const float p = sp.top_p;
-        if (!(p < 1.0f) || !(p > 0.0f)) return;
-        float cum = 0.0f;
-        bool done = false;
-        for (int i = 0; i < n_cand; ++i) {
-            if (!live(i)) continue;
-            if (done) { drop(i); continue; }
-            cum += expf(r_v[i] - mx) * inv;
-            if (cum >= p) done = true;
-        }
+        /* The shortest prefix (in candidate order) whose running mass reaches p, at least one. */
+        if (tid == 0) S.i0 = seq_reach(S.t, n_cand, sp.top_p);
+        __syncthreads();
+        const int cut = S.i0;
+        for (int i = cut + 1 + tid; i < n_cand; i += NT)
+            if (S.live[i]) drop(i);
         return;
     }
 
     if constexpr (WHICH == NR_TYPICAL) {
-        const float p = sp.typical_p;
-        if (!(p < 1.0f) || !(p > 0.0f)) return;
-        float q[kMaxK], d[kMaxK];
-        const int lim = n_cand <= kMaxK ? n_cand : kMaxK;
-        float H = 0.0f;
-        for (int i = 0; i < lim; ++i) {
-            q[i] = 0.0f; d[i] = 0.0f;
-            if (!live(i)) continue;
-            q[i] = expf(r_v[i] - mx) * inv;
-            if (q[i] > 0.0f) H -= q[i] * logf(q[i]);
+        /* d = |-log q - H| for q > 0; keep every candidate at or below the smallest distance whose
+         * mass (summed in index order) reaches p. */
+        for (int i = tid; i < n_cand; i += NT) {
+            const float q = S.t[i];
+            S.d[i] = (q > 0.0f) ? __fmul_rn(q, logf(q)) : 0.0f;
         }
-        for (int i = 0; i < lim; ++i)
-            if (q[i] > 0.0f) d[i] = fabsf(-logf(q[i]) - H);
-
-        float cut = 0.0f;
-        bool have_cut = false;
-        for (int c = 0; c < lim; ++c) {
-            if (!(q[c] > 0.0f)) continue;
-            float mass = 0.0f;
-            for (int i = 0; i < lim; ++i)
-                if (q[i] > 0.0f && d[i] <= d[c]) mass += q[i];
-            if (mass >= p && (!have_cut || d[c] < cut)) {
-                cut = d[c];
-                have_cut = true;
+        __syncthreads();
+        if (tid == 0) {
+            /* H -= q log q in index order; q == 0 slots hold 0 and leave H unchanged. */
+            float H = 0.0f;
+            int i = 0;
+            for (; i + 8 <= n_cand; i += 8) {
+                const float4 x = *(const float4*)(S.d + i), y = *(const float4*)(S.d + i + 4);
+                H -= x.x; H -= x.y; H -= x.z; H -= x.w; H -= y.x; H -= y.y; H -= y.z; H -= y.w;
             }
+            for (; i < n_cand; ++i) H -= S.d[i];
+            S.f1 = H;
         }
-        if (!have_cut) return;
-        for (int i = 0; i < lim; ++i)
-            if (live(i) && (!(q[i] > 0.0f) || d[i] > cut)) drop(i);
+        __syncthreads();
+        const float H = S.f1;
+        for (int i = tid; i < n_cand; i += NT) {
+            const float q = S.t[i];
+            S.d[i] = (q > 0.0f) ? fabsf(-logf(q) - H) : 0.0f;
+        }
+        __syncthreads();
+        float cut = INFINITY;
+        for (int c = tid; c < n_cand; c += NT) {
+            if (!(S.t[c] > 0.0f)) continue;
+            const float dc = S.d[c];
+            float mass = 0.0f;
+            for (int i = 0; i < n_cand; ++i) {
+                const float q = S.t[i];
+                if (q > 0.0f && S.d[i] <= dc) mass += q;
+            }
+            if (mass >= sp.typical_p && dc < cut) cut = dc;
+        }
+        cut = -block_max<NT>(-cut, S.red);
+        if (cut == INFINITY) return;                     /* no distance reaches p */
+        for (int i = tid; i < n_cand; i += NT)
+            if (S.live[i] && (!(S.t[i] > 0.0f) || S.d[i] > cut)) drop(i);
         return;
     }
 
     if constexpr (WHICH == NR_XTC) {
-        if (!(sp.xtc_probability > 0.0f) || !(sp.xtc_threshold > 0.0f)) return;
-        if (uniform01_dev(sp.seed ^ RAD_SAMPLE_KEY_XTC, sp.pos) >= sp.xtc_probability) return;
-        int last_above = -1, n_above = 0;
-        for (int i = 0; i < n_cand; ++i) {
-            if (!live(i)) continue;
-            if (expf(r_v[i] - mx) * inv >= sp.xtc_threshold) {
-                last_above = i;
-                ++n_above;
-            }
-        }
-        if (n_above < 2) return;
-        for (int i = 0; i < n_cand; ++i) {
-            if (!live(i) || i == last_above) continue;
-            if (expf(r_v[i] - mx) * inv >= sp.xtc_threshold) drop(i);
-        }
+        /* Drop every candidate at or above the threshold except the last of them, when there are
+         * at least two. */
+        float n_above = 0.0f, last = -1.0f;
+        for (int i = tid; i < n_cand; i += NT)
+            if (S.live[i] && S.t[i] >= sp.xtc_threshold) { n_above += 1.0f; last = (float)i; }
+        n_above = block_sum<NT>(n_above, S.red);
+        last    = block_max<NT>(last, S.red);
+        if (n_above < 2.0f) return;
+        const int la = (int)last;
+        for (int i = tid; i < n_cand; i += NT)
+            if (S.live[i] && i != la && S.t[i] >= sp.xtc_threshold) drop(i);
     }
 }
 
-/* ---- sample_pick: cand_idx, cand_val, params, token ---------------------------------------- */
-__global__ void __launch_bounds__(kWave)
+/* ---- sample_pick: cand_idx, cand_val, params, token ----------------------------------------
+ * Inverse CDF in candidate order: the probabilities are formed by the block, the running sum by
+ * one thread over LDS. */
+__global__ void __launch_bounds__(kBlock)
 sample_pick_kernel(const int32_t* __restrict__ cand_idx, const float* __restrict__ cand_val,
                    const RadSampleParams* __restrict__ params, int32_t* __restrict__ token,
                    int n_cand, long long id_ld, long long v_ld)
 {
-    const int m = (int)blockIdx.x;
-    if (threadIdx.x != 0) return;
+    __shared__ NarrowSmem S;
+    __shared__ int32_t s_id[kMaxK];
+    const int m   = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
     const RadSampleParams sp = params[m];
     if (sp.flags & RAD_SP_GREEDY) return;
 
     const int32_t* r_id = cand_idx + (long long)m * id_ld;
     const float*   r_v  = cand_val + (long long)m * v_ld;
-
-    float mx = -INFINITY;
-    for (int i = 0; i < n_cand; ++i) {
-        if (r_id[i] < 0) continue;
-        if (r_v[i] > mx) mx = r_v[i];
+    for (int i = tid; i < n_cand; i += kBlock) s_id[i] = r_id[i];
+    const float mx = narrow_stage<kBlock>(S, r_id, r_v, n_cand);
+    if (mx == -INFINITY) { if (tid == 0) token[m] = -1; return; }
+    const float inv = narrow_inv<kBlock>(S, n_cand);
+    /* `last` is the last live candidate above -inf: its exp term is > 0 or its value is finite. */
+    for (int i = tid; i < n_cand; i += kBlock) {
+        const bool fin = S.live[i] && r_v[i] > -INFINITY;
+        S.t[i] = __fmul_rn(S.t[i], inv);
+        S.d[i] = fin ? 1.0f : 0.0f;
     }
-    if (mx == -INFINITY) { token[m] = -1; return; }
-
-    float sum = 0.0f;
-    for (int i = 0; i < n_cand; ++i) {
-        if (r_id[i] < 0) continue;
-        sum += expf(r_v[i] - mx);
+    __syncthreads();
+    if (tid == 0) {
+        const float u = uniform01_dev(sp.seed ^ RAD_SAMPLE_KEY_PICK, sp.pos);
+        /* u < cum is cum > u: the first index the running sum passes u. Dead slots add +0. */
+        const float un = __uint_as_float(__float_as_uint(u) + 1u);   /* next float above u (u < 1) */
+        const int ci = seq_reach(S.t, n_cand, un);
+        int32_t tokv = -1;
+        if (ci < n_cand) {
+            tokv = s_id[ci];
+        } else {
+            for (int i = n_cand - 1; i >= 0; --i)
+                if (S.d[i] != 0.0f) { tokv = s_id[i]; break; }
+        }
+        token[m] = tokv;
     }
-    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-    const float u   = uniform01_dev(sp.seed ^ RAD_SAMPLE_KEY_PICK, sp.pos);
-
-    float cum = 0.0f;
-    int32_t chosen = -1, last = -1;
-    for (int i = 0; i < n_cand; ++i) {
-        const int32_t id = r_id[i];
-        if (id < 0) continue;
-        const float v = r_v[i];
-        if (v > -INFINITY) last = id;
-        cum += expf(v - mx) * inv;
-        if (u < cum) { chosen = id; break; }
-    }
-    token[m] = chosen >= 0 ? chosen : last;
 }
 
 /* ---- sample_merge_topk: gathered, params, cand_idx, cand_val ------------------------------- */
@@ -699,7 +588,7 @@ extern "C" int cdna_rad_sample_argmax(const RadArgs* a, RadStream stream)
     const long long l_ld = cdna_rows_pitch(L, n_vocab, &M);
     if (l_ld < 0 || M <= 0 || cdna_numel(Out) < M) return CDNA_NO(RAD_E_SHAPE);
 
-    CDNA_KLAUNCH(sample_argmax_kernel, dim3((unsigned)M), dim3(kBlock), (hipStream_t)(uintptr_t)stream,
+    CDNA_KLAUNCH(sample_argmax_kernel, dim3((unsigned)M), dim3(1024), (hipStream_t)(uintptr_t)stream,
                  (const float*)cdna_p(L), (int32_t*)cdna_p(Out), (int)n_vocab, l_ld);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
@@ -756,7 +645,7 @@ extern "C" int cdna_rad_sample_logprobs(const RadArgs* a, RadStream stream)
     if (l_ld < 0 || s_ld < 0 || M <= 0 || ms != M) return CDNA_NO(RAD_E_SHAPE);
     if (Pr && !check_params_tensor(Pr, M)) return CDNA_NO(RAD_E_SHAPE);
 
-    CDNA_KLAUNCH(sample_logprobs_kernel, dim3((unsigned)M), dim3(kBlock), (hipStream_t)(uintptr_t)stream,
+    CDNA_KLAUNCH(sample_logprobs_kernel, dim3((unsigned)M), dim3(kTopkBlock), (hipStream_t)(uintptr_t)stream,
                  (const float*)cdna_p(L), Pr ? (const RadSampleParams*)cdna_p(Pr) : nullptr,
                  (float*)cdna_p(St), (int)n_vocab, (int)k, (int)vocab_off, l_ld, s_ld);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
@@ -779,11 +668,11 @@ static int launch_narrow(const RadArgs* a, RadStream stream, int which)
         return CDNA_NO(RAD_E_SHAPE);
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    const dim3 grid((unsigned)M), block(kWave);
-    if      (which == NR_TOPP)    CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_TOPP>)),    grid, block, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
-    else if (which == NR_MINP)    CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_MINP>)),    grid, block, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
-    else if (which == NR_TYPICAL) CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_TYPICAL>)), grid, block, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
-    else                          CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_XTC>)),     grid, block, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
+    const dim3 grid((unsigned)M), block(kBlock), block_typ(1024);
+    if      (which == NR_TOPP)    CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_TOPP, kBlock>)),    grid, block, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
+    else if (which == NR_MINP)    CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_MINP, kBlock>)),    grid, block, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
+    else if (which == NR_TYPICAL) CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_TYPICAL, 1024>)), grid, block_typ, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
+    else                          CDNA_KLAUNCH(CDNA_KNAME((sample_narrow_kernel<NR_XTC, kBlock>)),     grid, block, s, (int32_t*)cdna_p(Ids), (float*)cdna_p(Val), (const RadSampleParams*)cdna_p(Pr), (int)n_cand, id_ld, v_ld);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
@@ -803,14 +692,14 @@ extern "C" int cdna_rad_sample_pick(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_DTYPE);
 
     const long long n_cand = cdna_geti_or(a, "n_cand", cdna_dim(Ids, (int)Ids->rank - 1));
-    if (n_cand <= 0) return CDNA_NO(RAD_E_SHAPE);
+    if (n_cand <= 0 || n_cand > kMaxK) return CDNA_NO(RAD_E_SHAPE);
     long long M = 0, mv = 0;
     const long long id_ld = cdna_rows_pitch(Ids, n_cand, &M);
     const long long v_ld  = cdna_rows_pitch(Val, n_cand, &mv);
     if (id_ld < 0 || v_ld < 0 || M <= 0 || mv != M || cdna_numel(Tok) < M || !check_params_tensor(Pr, M))
         return CDNA_NO(RAD_E_SHAPE);
 
-    CDNA_KLAUNCH(sample_pick_kernel, dim3((unsigned)M), dim3(kWave), (hipStream_t)(uintptr_t)stream,
+    CDNA_KLAUNCH(sample_pick_kernel, dim3((unsigned)M), dim3(kBlock), (hipStream_t)(uintptr_t)stream,
                  (const int32_t*)cdna_p(Ids), (const float*)cdna_p(Val),
                  (const RadSampleParams*)cdna_p(Pr), (int32_t*)cdna_p(Tok),
                  (int)n_cand, id_ld, v_ld);
