@@ -65,7 +65,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
 bool Server::local_operator(const HttpRequest& req) const {
     /* The three-leg rule itself lives beside the request it reads (server::local_operator,
      * http.cpp) so the fleet's front applies the very same one. */
-    return server::local_operator(req, opt_.host, opt_.local_hosts);
+    return server::local_operator(req, opt_.host, opt_.local_hosts, opt_.keyless_remote_access);
 }
 
 Server::~Server() { stop(); }
@@ -282,6 +282,7 @@ int Server::run() {
     t.max_queued = kSpareWorkers;
     t.api_key = opt_.api_key;
     t.cors = opt_.cors;
+    t.keyless_remote_access = opt_.keyless_remote_access;
     t.read_timeout_s = opt_.read_timeout_s;
     t.write_timeout_s = opt_.write_timeout_s;
     t.keep_alive_timeout_s = opt_.keep_alive_timeout_s;

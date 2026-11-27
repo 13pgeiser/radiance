@@ -117,6 +117,26 @@ TEST(an_api_key_env_that_is_unset_is_refused_and_one_that_is_set_is_the_key) {
     unsetenv("RAD_TEST_KEY_ENV");
 }
 
+/* The keyless remote switch is off unless named, and it is refused beside an API key -- by flag
+ * or by environment variable, in either order -- with both names in the message. */
+TEST(keyless_remote_access_is_off_by_default_and_refused_with_an_api_key) {
+    const char* const flag = "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey";
+    Config c;
+    CHECK_EQ(parse({ "--model", "m.rad" }, &c), 0);
+    CHECK(!c.keyless_remote_access);
+    Config on;
+    CHECK_EQ(parse({ flag }, &on), 0);
+    CHECK(on.keyless_remote_access);
+    CHECK_EQ(parse_fresh({ flag, "--api-key", "k" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--api-key", "k", flag }), RAD_E_INVAL);
+    setenv("RAD_TEST_KEY_ENV", "s3cret", 1);
+    CHECK_EQ(parse_fresh({ flag, "--api-key-env", "RAD_TEST_KEY_ENV" }), RAD_E_INVAL);
+    unsetenv("RAD_TEST_KEY_ENV");
+    const std::string err = stderr_of([&] { parse_fresh({ flag, "--api-key", "k" }); });
+    CHECK(has(err, flag + 2));
+    CHECK(has(err, "--api-key"));
+}
+
 /* --allow-host repeats: the loopback-only routes take the set of names, and an empty one is
  * a hole cut by a typo, so it is refused like the empty key. */
 TEST(allow_host_repeats_and_refuses_the_empty_name) {
@@ -1963,7 +1983,8 @@ TEST(usage_names_every_flag_it_documents) {
                            "--chat-template-kwargs", "--reasoning-format", "--max-n",
                            "--max-queued-requests", "--max-stop-strings", "--http-threads",
                            "--max-body-mib", "--no-cors", "--image-max-pixels", "--video-fps",
-                           "--max-source-pixels", "--download-dir" })
+                           "--max-source-pixels", "--download-dir",
+                           "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey" })
         CHECK(has(text, f));
     CHECK(has(text, std::string("Default ") + draft_window_name(kDraftWindowDefault)));
     /* top_k 0 is the sampler's candidate width, not the whole vocabulary or "off". */

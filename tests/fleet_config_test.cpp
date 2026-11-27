@@ -77,6 +77,19 @@ TEST(server_and_memory_keys_reach_every_model) {
     CHECK_EQ(fc.queue_reserve, 0);   /* unset: fleet.cpp's own default stands */
 }
 
+/* server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: reaches every model's Config, and is refused beside
+ * server.api-key. */
+TEST(keyless_remote_access_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("server:\n  DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true\nmodels:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n", &fc),
+             RAD_OK);
+    for (const fleet::ModelEntry& m : fc.models) CHECK(m.cfg.keyless_remote_access);
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.models.front().cfg.keyless_remote_access);
+    CHECK(refused("server:\n  DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true\n  api-key: k\n"
+                  "models:\n  a: {model: /m/a.rad}\n"));
+}
+
 /* memory.queue-reserve: the hardware queues a card keeps ready, for a fleet whose entries claim
  * whole cards (docs/MULTIMODEL.md §7.1). Its bound is the device's ceiling on queues a card holds
  * ahead of its streams, so 24 is the last accepted number and 25 is refused by name. */

@@ -68,6 +68,7 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
     t.n_threads = server::idle_workers(c.http_threads);
     t.api_key = c.api_key;
     t.cors = c.cors;
+    t.keyless_remote_access = c.keyless_remote_access;
     t.read_timeout_s = c.http_read_timeout_s;
     t.write_timeout_s = c.http_write_timeout_s;
     t.keep_alive_timeout_s = c.http_keep_alive_timeout_s;
@@ -588,6 +589,7 @@ private:
     struct OperatorView {
         std::string              host, api_key;
         std::vector<std::string> allow_hosts;
+        bool                     keyless_remote_access = false;
     };
     struct View {
         std::vector<Group> groups;
@@ -635,7 +637,7 @@ private:
 Fleet::Fleet(FleetConfig fc)
     : fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
-           fc_.models.front().cfg.allow_hosts },
+           fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
       front_(transport_options(fc_), fc_.keepalive_ms) {
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
@@ -2591,6 +2593,7 @@ std::string Fleet::reload() {
     const Config& b = nf.models.front().cfg;
     if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
         a.http_threads != b.http_threads || a.cors != b.cors || a.allow_hosts != b.allow_hosts ||
+        a.keyless_remote_access != b.keyless_remote_access ||
         nf.cards != fc_.cards)
         return "server: and cards: changes need a restart";
     /* A loaded single-model engine has already split its pools against these reserves. */
@@ -3004,7 +3007,7 @@ json Fleet::status() {
 
 bool Fleet::operator_ok(const server::HttpRequest& q) const {
     return op_.api_key.empty()
-        ? server::local_operator(q, op_.host, op_.allow_hosts)
+        ? server::local_operator(q, op_.host, op_.allow_hosts, op_.keyless_remote_access)
         : (q.authenticated || q.raw_peer.empty());
 }
 

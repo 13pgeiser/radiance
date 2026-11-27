@@ -94,6 +94,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `max-body-mib` | `512` | Max HTTP request body (base64 images/video) |
 | `allow-host`, `trusted-proxy` | — | Loopback Host allowlist and proxy CIDR list for `X-Forwarded-For` |
 | `no-cors` | `false` | Disable CORS headers |
+| `DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey` | `false` | **Trusted LAN only.** With no API key, opens the keyless loopback-only routes (dashboard, admin, LoRA/control-vector loads, diagnostics, session deletes) to any client that can reach the port; requests with a foreign `Origin` are still refused. A startup error together with `api-key`/`api-key-env`; every start logs a `WARNING` block |
 | `live` | `false` | Live terminal status view |
 
 #### `memory:` and `cards:`
@@ -240,7 +241,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
 ## 5. Operations, Security & Troubleshooting
 
 - **Dashboard & Monitoring:** Open `http://localhost:8000/` for live VRAM, throughput, draft acceptance, queue depth and fleet state. Scrape `/metrics` with Prometheus (a Grafana dashboard is in `deploy/grafana/`).
-- **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key.
+- **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key. `server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true` lifts the loopback requirement for a keyless server on a trusted LAN only: every route is then open to anyone who can reach the port (foreign-`Origin` requests are still refused); it must never face the internet.
 - **Environment Variables:**
   - `RADIANCE_HOME`: colon-separated plugin search directories.
   - `RADIANCE_KERNELS`: comma/colon-separated kernel library precedence (overridden by `server.kernels`).

@@ -740,7 +740,7 @@ TEST(health_error_detail_is_gated_behind_operator_rule) {
     check_health({ { "Authorization", "Bearer k" } }, "internal detail");
     /* Keyless local_operator rule with cross-origin header hides detail too. */
     front.set_operator_rule([](const HttpRequest& q) {
-        return local_operator(q, "127.0.0.1", {});
+        return local_operator(q, "127.0.0.1", {}, false);
     });
     check_health({ { "Origin", "http://evil.test" } }, nullptr);
 }

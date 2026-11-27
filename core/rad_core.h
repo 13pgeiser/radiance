@@ -1353,6 +1353,10 @@ struct Config {
     /* --allow-host, repeatable: Host names the keyless loopback-only routes accept beside the
      * loopback names themselves, for operators who reach the box by another name. */
     std::vector<std::string> allow_hosts;
+    /* The DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey
+     * switch: the keyless "loopback only" guards stop asking for a loopback socket and a loopback
+     * Host (the foreign-Origin refusal stays). Refused together with an API key. */
+    bool keyless_remote_access = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for the caller behind them
      * through X-Forwarded-For. The vouched address names who the log and audit talk about --
      * it grants nothing: loopback, the Host name and the key stay the guards' whole world. */

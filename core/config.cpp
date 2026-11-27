@@ -36,6 +36,10 @@ namespace {
 
 /* ------------------------------------------------------------------ parsing & display helpers */
 
+/* The long name is the point: nobody types it by accident (see Config::keyless_remote_access). */
+const char* const g_keyless_remote_flag =
+    "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey";
+
 /* The four names exactly, lower case; anything else is refused rather than mapped to a tier. */
 bool parse_table_placement(const char* v, TablePlacement* out) {
     if      (!std::strcmp(v, "auto")) *out = TablePlacement::Auto;
@@ -1158,6 +1162,17 @@ const std::vector<ConfigOpt>& config_opts() {
                     c->allow_hosts.emplace_back(v); return true;
                 },
                 [](const Config& c) { return joined_vec(c.allow_hosts, "the loopback names only"); }),
+        opt_flag(g_keyless_remote_flag,
+                "with no --api-key, open every keyless loopback-only route\n"
+                "                                    (/diagnostics, /admin/control-vector, the LoRA and session admin,\n"
+                "                                    /reset_prefix_cache) to any client that can reach the port, a browser\n"
+                "                                    page on another origin excepted. DO NOT USE UNLESS YOU KNOW WHAT YOU\n"
+                "                                    ARE DOING; refused together with --api-key; warns at every start",
+                &Config::keyless_remote_access, true,
+                [](const Config& c) {
+                    return std::string(c.keyless_remote_access
+                        ? "ON: the keyless loopback-only routes answer any client without an Origin"
+                        : "not given: those routes answer the machine itself only"); }),
         opt_custom("--trusted-proxy", "CIDR",
                 "a network whose sockets may name the client behind them via\n"
                 "                                    X-Forwarded-For, for the log; vouching changes attribution,\n"
@@ -1558,7 +1573,7 @@ void config_usage(const char* argv0) {
     fprintf(stderr, "usage: %s --model FILE [options]\n\n", argv0);
     /* Align help continuation lines under the first, whatever indentation the string carries. */
     for (const ConfigOpt& f : config_opts()) {
-        char left[64];
+        char left[128];
         snprintf(left, sizeof left, "%s%s%s", f.name, f.arg ? " " : "", f.arg ? f.arg : "");
         std::string help;
         for (const char* p = f.help; *p; ++p) {
@@ -1629,6 +1644,15 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->given.count("--gpu-memory-mib") && c->given.count("--gpu-headroom-mib")) {
         RAD_ERR("--gpu-memory-mib claims the card and --gpu-headroom-mib leaves it unclaimed; "
                 "give one");
+        return RAD_E_INVAL;
+    }
+
+    /* The keyless remote switch exists for a server with no key; with one, the guards it relaxes
+     * are not in play and the combination is a misunderstanding, so say so and stop. */
+    if (c->keyless_remote_access && !c->api_key.empty()) {
+        RAD_ERR("%s and --api-key (server.api-key / server.api-key-env) are both set: the "
+                "first opens every keyless loopback-only route to remote clients and only makes "
+                "sense with no API key; remove one of them", g_keyless_remote_flag);
         return RAD_E_INVAL;
     }
 

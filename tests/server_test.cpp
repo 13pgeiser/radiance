@@ -3162,7 +3162,7 @@ TEST(local_operator_reads_all_three_legs) {
         q.peer = q.raw_peer = peer;
         if (host) q.headers["Host"] = host;
         if (origin) q.headers["Origin"] = origin;
-        return local_operator(q, bind, pinned);
+        return local_operator(q, bind, pinned, false);
     };
     /* The machine dialling itself: loopback socket, loopback Host. */
     CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, "0.0.0.0"));
@@ -3179,6 +3179,83 @@ TEST(local_operator_reads_all_three_legs) {
     CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", "0.0.0.0"));
     /* A remote socket is no operator, however it names itself. */
     CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, "0.0.0.0"));
+}
+
+/* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs at the one
+ * predicate every guard reads, and keeps the Origin leg: a page in a LAN user's browser is still
+ * refused, curl and the same-origin dashboard are not. */
+TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_origin) {
+    const std::vector<std::string> pinned = {};
+    auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok) {
+        HttpRequest q;
+        q.peer = q.raw_peer = peer;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return local_operator(q, "0.0.0.0", pinned, remote_ok);
+    };
+    /* Off: unchanged. A LAN client is no operator, whatever it sends. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, false));
+    CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, false));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, false));
+    CHECK(!ask("127.0.0.1:50122", "box.lan:8000", nullptr, false));
+    /* On: a LAN client with no Origin (curl, a script) and one whose Origin is its own Host (the
+     * dashboard served by this server) pass, under any Host. */
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true));
+    CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true));
+    CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true));   /* the localhost proxy */
+    /* On: a foreign Origin is still refused, from the LAN and from loopback alike. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true));
+}
+
+/* The same switch through a real guarded route: /diagnostics, off and on. */
+TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    ServerOptions o;
+    o.model_id = "test-model";
+    o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
+    auto from = [](Server& s, const char* peer, const char* host, const char* origin = nullptr) {
+        HttpRequest q;
+        q.path = "/diagnostics";
+        q.peer = peer;
+        q.raw_peer = peer;
+        q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return s.router().dispatch(q).status;
+    };
+    Server off(d, o);
+    CHECK_EQ(from(off, "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(from(off, "127.0.0.1:50122", "localhost:8000"), 200);
+    o.keyless_remote_access = true;
+    Server on(d, o);
+    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000"), 200);
+    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://box.lan:8000"), 200);
+    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://evil.test"), 403);
+}
+
+/* The warning names the switch, the bind address and each concrete risk, and is logged at warn
+ * level so it is found in the engine's normal log. */
+TEST(the_keyless_remote_access_warning_names_the_risks_and_the_bind_address) {
+    const Log saved = log_level();
+    log_set_level(Log::Warn);
+    const std::string wide = stderr_of([] { warn_keyless_remote_access("0.0.0.0", 8000); });
+    const std::string one = stderr_of([] { warn_keyless_remote_access("192.168.1.5", 8000); });
+    log_set_level(saved);
+    CHECK(has(wide, "DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey"));
+    CHECK(has(wide, "WITHOUT AUTHENTICATION"));
+    CHECK(has(wide, "port 8000"));
+    CHECK(has(wide, "listens on 0.0.0.0"));
+    CHECK(has(wide, "NEVER face the public internet"));
+    CHECK(has(wide, "load LoRA adapters and switch the control vector"));
+    CHECK(has(wide, "malicious adapter file"));
+    CHECK(has(wide, "kernel, boot parameters, PCI layout, memory limits"));
+    CHECK(has(wide, "delete other clients' sessions and the prefix cache"));
+    CHECK(has(wide, "foreign Origin"));
+    CHECK(has(one, "listens on 192.168.1.5"));
 }
 
 TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
