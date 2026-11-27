@@ -46,7 +46,7 @@ ARG FFMPEG_VERSION=8.1.3
 ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
 
 # ----------------------------------------------------------------------------------------- ffmpeg
-FROM ubuntu:${UBUNTU_VERSION} AS ffmpeg
+FROM docker.io/ubuntu:${UBUNTU_VERSION} AS ffmpeg
 ARG FFMPEG_VERSION
 ARG FFMPEG_SHA256
 ARG JOBS=
@@ -86,7 +86,7 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
       > /opt/ffmpeg/share/doc/ffmpeg/SOURCE
 
 # ------------------------------------------------------------------------------------------- llvm
-FROM rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS llvm
+FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS llvm
 ARG JOBS=
 # clang, lld and the offload tools all load lib/llvm/lib/libLLVM.so, so this stage rebuilds only
 # that file: ROCm's llvm-project at exactly the commit `clang --version` names (the stage stops if
@@ -132,7 +132,7 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
     rm -rf /build-llvm /llvm-project
 
 # ------------------------------------------------------------------------------------------ build
-FROM rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
+FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
 ARG GPU_TARGETS="gfx1201;gfx11-generic;gfx1151"
 # Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
 # of RAM under hipcc, so lower it on a host that is also serving.
