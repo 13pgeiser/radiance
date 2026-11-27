@@ -140,6 +140,10 @@ int r3d_rad_gated_had_quant_i8(const RadArgs* a, RadStream s)
 
     const long long mode = r3d_geti_or(a, "mode", 0);
     if (mode != 0 && mode != 1) return R3D_NO(RAD_E_SHAPE);
+    // The shared op schema also carries libavx/libref's optional SiTU caps. This
+    // kernel implements only SiLU and sigmoid, so never silently ignore a cap.
+    if (r3d_getf(a, "gate_cap", 0.0) != 0.0 || r3d_getf(a, "up_cap", 0.0) != 0.0)
+        return R3D_NO(RAD_E_UNSUPPORTED);
     const float rnorm = 1.0f / sqrtf((float)had);
     dim3 grid((unsigned)M), blk(kThreads);
     const uint32_t nn = (uint32_t)n;

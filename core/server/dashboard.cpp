@@ -130,7 +130,7 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
         e["id"]        = s.id;
         e["model"]     = s.model;
         if (!s.label.empty()) e["label"] = s.label;
-        if (!s.lora.empty()) e["lora"] = s.lora;
+        e["lora"]     = s.lora;
         e["tokens"]    = s.n_tokens;
         e["bytes"]     = s.bytes;
         e["idle_s"]    = s.idle_s;
@@ -438,7 +438,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             j["kv_blocks"] = q.kv_blocks;
             j["draft"]     = q.n_draft;
             j["slot"]      = q.slot;
-            if (!q.lora.empty()) j["lora"] = q.lora;
+            j["lora"]     = q.lora;
             j["age_s"]     = q.age_s;
             if (q.ttft_s >= 0) j["ttft_s"] = q.ttft_s;
             if (q.prefill_s >= 0) j["prefill_s"] = q.prefill_s;
