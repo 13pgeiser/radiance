@@ -119,6 +119,7 @@ private:
     std::string cache_labels_;  /* vllm:cache_config_info's; empty until set_cache_config */
 
     Gauge   g_running_, g_waiting_, g_kv_util_, g_prefix_hit_;
+    Gauge   g_aged_waiting_, g_oldest_wait_;
     Gauge   g_kv_max_tokens_, g_kv_max_bytes_, g_kv_resident_blocks_;
     /* KV streaming: blocks and bytes copied into the rings, cumulative. */
     Counter c_kv_stream_misses_, c_kv_stream_bytes_;

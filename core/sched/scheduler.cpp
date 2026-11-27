@@ -44,9 +44,101 @@ bool Scheduler::ahead_of(int32_t a, int32_t b) const {
     return x.arrival < y.arrival;
 }
 
+bool Scheduler::waits_ahead_of(int32_t a, int32_t b) const {
+    if (!throughput()) return ahead_of(a, b);
+    const SchedReq& x = *reqs_[(size_t)a];
+    const SchedReq& y = *reqs_[(size_t)b];
+    if (x.req->priority != y.req->priority) return x.req->priority > y.req->priority;
+    if (x.aged != y.aged) return x.aged > y.aged;
+    if (x.aged) {
+        if (x.wait_since_us() != y.wait_since_us()) return x.wait_since_us() < y.wait_since_us();
+    } else if (x.cost != y.cost) {
+        return x.cost < y.cost;
+    }
+    return x.arrival < y.arrival;
+}
+
+void Scheduler::unscore(SchedReq& s) const {
+    s.cost = s.req ? s.seq_len() : 0;
+    s.scored_us = 0;
+    s.aged = 0;
+}
+
+/* A request is rescored this often at most, and this many stale ones a step: a lookup hashes the
+ * whole prompt, and host time on the step path is GPU idle time. An unscored request is always
+ * scored, so a new arrival is placed by its real cost before the walk that could admit it. */
+static constexpr int64_t kRescoreUs    = 500000;
+static constexpr int     kRescoreStale = 4;
+/* A token the idle tiers restore costs this fraction of one prefilled: a host-to-card copy against
+ * a pass through every layer. */
+static constexpr int64_t kRestoreDiv   = 8;
+
+void Scheduler::score_waiting() {
+    if (!throughput() || waiting_.size() < 2) return;   /* one waiter has no order to keep */
+    const int64_t now = mono_us();
+    const int64_t max_wait_us = cfg_.sched_max_wait_ms * 1000;
+    auto score = [&](SchedReq& s) {
+        const Request& r = *s.req;
+        const int64_t len = s.seq_len();
+        int64_t done = r.n_computed, off = 0;
+        /* Media keys are read off encoded items: one still waiting for the encoder scores as
+         * cold until it is rescored. */
+        const bool encoded = !r.media ||
+            std::all_of(r.media->items.begin(), r.media->items.end(),
+                        [](const mm::Placed& p) { return p.item->encoded; });
+        if (cfg_.prefix_cache && pc_ && r.n_computed == 0 && encoded) {
+            const CacheHit h = pc_->probe(r, &off);
+            int64_t hit = h.n_attn_tokens;
+            /* As admit_one adopts it: the linear layers replay from the last checkpoint. */
+            if (geo_.checkpoints() && h.n_linear_tokens < hit) hit = h.n_linear_tokens;
+            done = std::max<int64_t>(done, hit);
+        }
+        off = std::clamp<int64_t>(off, 0, std::max<int64_t>(len - done, 0));
+        s.cost = std::max<int64_t>(len - done - off, 0) + off / kRestoreDiv;
+        s.scored_us = now;
+    };
+    int stale = 0;
+    /* Oldest score first among the stale, so a long queue is rescored in turn. */
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int32_t slot : waiting_) {
+            SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req) continue;
+            if (pass == 0) {
+                if (s.scored_us == 0) score(s);
+            } else if (stale < kRescoreStale && now - s.scored_us >= kRescoreUs) {
+                score(s);
+                ++stale;
+            }
+        }
+    }
+    for (int32_t slot : waiting_) {
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || s.aged == 2) continue;
+        /* An overdue preempted prefill goes first too, as it does in arrival order: the step
+         * forces a victim off for it (step(), preempt_wait_overdue), and that victim, its prompt
+         * just published, is the cheapest request in the queue. Ordered by cost it would take the
+         * room straight back, be forced off again, and the two would trade places forever. */
+        if (preempt_wait_overdue(s)) {
+            s.aged = 2;
+            continue;
+        }
+        if (!s.aged && now - s.wait_since_us() >= max_wait_us) {
+            s.aged = 1;
+            RAD_DEBUG("sched: request %llu waited %lld ms, past --sched-max-wait-ms; it goes "
+                      "first in its priority", (unsigned long long)s.req->id,
+                      (long long)((now - s.wait_since_us()) / 1000));
+        }
+    }
+    std::stable_sort(waiting_.begin(), waiting_.end(),
+                     [&](int32_t a, int32_t b) { return waits_ahead_of(a, b); });
+}
+
 void Scheduler::queue_insert(std::vector<int32_t>& q, int32_t slot) {
-    auto it = std::lower_bound(q.begin(), q.end(), slot,
-                               [&](int32_t a, int32_t b) { return ahead_of(a, b); });
+    const bool waiting = &q == &waiting_;
+    if (waiting && throughput()) unscore(*reqs_[(size_t)slot]);
+    auto it = std::lower_bound(q.begin(), q.end(), slot, [&](int32_t a, int32_t b) {
+        return waiting ? waits_ahead_of(a, b) : ahead_of(a, b);
+    });
     q.insert(it, slot);   /* capacity is reserved, so this moves and does not allocate */
 }
 
@@ -2309,9 +2401,15 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
     if (!s.req || s.req->state != ReqState::Preempted) return false;
     /* 0 means fall back on the next step; a timed request must have been preempted before. */
     if (s.preempted_us <= 0) return false;
-    if (cfg_.preempt_wait_ms == 0) return true;
+    /* Throughput: a preempted request waits its turn like any other, up to --sched-max-wait-ms.
+     * Forcing a running sequence off for it after a few seconds only moves the shortfall: the
+     * victim is preempted in turn, and under a pool that holds two of four long sessions every
+     * natural preemption was followed by a forced one (6 and 3 in 17 min on a live server). */
+    const int64_t wait_ms = throughput() ? std::max<int64_t>(cfg_.preempt_wait_ms, cfg_.sched_max_wait_ms)
+                                         : cfg_.preempt_wait_ms;
+    if (wait_ms == 0) return true;
     const int64_t waited_ms = (mono_us() - s.preempted_us) / 1000;
-    return waited_ms >= cfg_.preempt_wait_ms;
+    return waited_ms >= wait_ms;
 }
 
 /* ------------------------------------------------------------------ the step */
@@ -2775,6 +2873,10 @@ const RadBatch* Scheduler::step(int* status) {
     /* Skipped in a step that preempted: the pool just refused a request that already had blocks,
      * so it would refuse a new one, and the queue's front is now the preempted request. */
     if (!preempted_here && !hold_prefill) {
+        /* Throughput: the cheapest to start first, the aged before them (score_waiting). The walk
+         * below then holds the queue behind a request that cannot be admitted, as in arrival
+         * order: what stands behind it costs more, and an aged one gets the room it waits for. */
+        score_waiting();
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
@@ -4490,6 +4592,16 @@ SchedMetrics Scheduler::metrics_locked() const {
     m.encode_started_ns = enc_started_ns_;
     for (int32_t slot : waiting_)
         if (reqs_[(size_t)slot]->req->state == ReqState::Preempted) ++m.preempted_waiting;
+    m.aged_waiting = 0;
+    m.oldest_wait_ms = 0;
+    {
+        const int64_t now = mono_us();
+        for (int32_t slot : waiting_) {
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (s.aged) ++m.aged_waiting;
+            m.oldest_wait_ms = std::max<int64_t>(m.oldest_wait_ms, (now - s.wait_since_us()) / 1000);
+        }
+    }
 
     /* An idle engine runs no steps, so the window would hold the last rate forever. Decay it on
      * the way out (to 37% after half a second idle) without touching the stored window. Not while

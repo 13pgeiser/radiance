@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -2890,6 +2891,50 @@ TEST(an_overdue_preempted_prefill_keeps_its_place_ahead_of_the_queue) {
     CHECK(f.sch.step() != nullptr);
     REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
     f.commit_plain();
+
+    /* B is overdue and does not fit beside A. C, queued behind it, would fit; it must wait. */
+    uint64_t c = f.submit(16, 4, /*priority=*/0);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+        CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Waiting);
+        f.commit_plain();
+    }
+    /* Once A finishes, B goes in first. */
+    for (int i = 0; i < 80 && f.sch.find(a) && f.sch.find(a)->state != ReqState::Finished; ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    bool b_first = false;
+    for (int i = 0; i < 4; ++i) {
+        if (!f.sch.step()) continue;
+        const ReqState bs = f.sch.find(b)->state, cs = f.sch.find(c)->state;
+        if (bs == ReqState::Running) { b_first = true; f.commit_plain(); break; }
+        CHECK(cs != ReqState::Running);
+        f.commit_plain();
+    }
+    CHECK(b_first);
+}
+
+/* The same under --sched-policy throughput, where C is also the cheaper request: an overdue
+ * preempted prefill is aged first, or C (and any victim forced off for B, its prompt just
+ * published) would take the room back. The live loop: 54 forced preemptions in 3 minutes. */
+TEST(throughput_keeps_an_overdue_preempted_prefill_ahead_of_cheaper_requests) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);   /* 26 x 16 = 416 tokens */
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    f.cfg.sched_max_wait_ms = 1;             /* throughput's overdue is max-wait: 1 ms */
+    CHECK_OK(f.start());
+
+    uint64_t a = f.submit(287, 64, /*priority=*/5);
+    uint64_t b = f.submit(128, 64, /*priority=*/0);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
 
     /* B is overdue and does not fit beside A. C, queued behind it, would fit; it must wait. */
     uint64_t c = f.submit(16, 4, /*priority=*/0);
@@ -9271,6 +9316,149 @@ TEST(the_head_of_the_queue_blocks_admission_behind_it) {
     CHECK_EQ((int)f.sch.find(head)->state, (int)ReqState::Waiting);
     CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Waiting);
     CHECK_EQ(f.sch.plan().e.size(), (size_t)1);
+}
+
+/* ================================================================== --sched-policy throughput */
+static void throughput_setup(Fixture& f, int64_t blocks = 4096, int64_t max_wait_ms = 600000) {
+    f.build(blocks, /*states=*/64);
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    f.cfg.sched_max_wait_ms = max_wait_ms;
+}
+
+/* Throughput orders a priority class by the prefill left after the cache: a short prompt before a
+ * long one, a long prompt the cache holds before a short cold one, a restore from the idle tiers
+ * at a fraction of a prefill. Priority still comes first. */
+TEST(throughput_orders_the_queue_by_the_prefill_left) {
+    Fixture f;
+    throughput_setup(f);
+    f.cfg.max_seqs = 1;
+    CHECK_OK(f.start());
+    const uint64_t x = f.submit(16, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();                                   /* x holds the one card */
+    const uint64_t cold_long = f.submit(2000, 4);
+    const uint64_t cold_short = f.submit(300, 4);
+    const uint64_t cached_long = f.submit(2000, 4);
+    f.pc.probes[cached_long] = { 1984, 0 };             /* 16 tokens left */
+    const uint64_t restored = f.submit(2000, 4);
+    f.pc.probes[restored] = { 0, 1984 };                /* 16 + 1984 / 8 = 264 */
+    const uint64_t urgent = f.submit(4000, 4, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    uint64_t q[8];
+    REQUIRE_EQ(f.sch.queue_snapshot(q, 8), 5);
+    CHECK_EQ(q[0], urgent);
+    CHECK_EQ(q[1], cached_long);
+    CHECK_EQ(q[2], restored);
+    CHECK_EQ(q[3], cold_short);
+    CHECK_EQ(q[4], cold_long);
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
+}
+
+/* The same queue as the_head_of_the_queue_blocks_admission_behind_it: under throughput the small
+ * request is the cheaper one and is admitted beside x while the large one waits. */
+TEST(throughput_admits_the_cheaper_request_past_a_large_one) {
+    Fixture f;
+    throughput_setup(f, /*blocks=*/20);
+    CHECK_OK(f.start());
+    const uint64_t x = f.submit(160, 64);          /* 10 of 20 blocks */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t big = f.submit(200, 4);         /* 13 blocks: does not fit beside x */
+    const uint64_t small = f.submit(16, 4);        /* 1 block: does */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(big)->state, (int)ReqState::Waiting);
+}
+
+/* Past --sched-max-wait-ms a request goes first in its priority, and holds the queue behind it
+ * until it gets the room, as arrival order does: the cheaper request waits. */
+TEST(throughput_serves_a_request_that_waited_past_max_wait_first) {
+    Fixture f;
+    throughput_setup(f, /*blocks=*/20, /*max_wait_ms=*/30);
+    CHECK_OK(f.start());
+    const uint64_t x = f.submit(160, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t big = f.submit(200, 4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const uint64_t small = f.submit(16, 4);        /* fresh: not aged */
+    REQUIRE(f.sch.step() != nullptr);
+    uint64_t q[4];
+    REQUIRE_EQ(f.sch.queue_snapshot(q, 4), 2);
+    CHECK_EQ(q[0], big);
+    CHECK_EQ(q[1], small);
+    CHECK_EQ(f.sch.metrics().aged_waiting, (int64_t)1);
+    CHECK(f.sch.metrics().oldest_wait_ms >= 40);
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Waiting);
+}
+
+/* A score is a lookup on the step path: an unscored arrival is scored once, and the stale are
+ * rescored a few a step, not the whole queue every step. */
+TEST(throughput_bounds_the_lookups_a_step_makes) {
+    Fixture f;
+    throughput_setup(f);
+    f.cfg.max_seqs = 1;
+    CHECK_OK(f.start());
+    f.submit(16, 1000);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    for (int i = 0; i < 20; ++i) f.submit(100 + i, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.pc.probe_calls, (int64_t)20);
+    for (int k = 0; k < 5; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    CHECK_EQ(f.pc.probe_calls, (int64_t)20);       /* nothing is stale within 500 ms */
+}
+
+/* Throughput: a preempted request is overdue (and may force a running sequence off) only past
+ * --sched-max-wait-ms, not after --preempt-wait-ms: before that it waits its turn like any other. */
+TEST(throughput_does_not_force_a_victim_before_max_wait) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 0;               /* latency would force on the next step */
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    f.cfg.sched_max_wait_ms = 600000;
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(287, 64, /*priority=*/5);
+    const uint64_t b = f.submit(128, 64, /*priority=*/0);
+    f.submit(16, 4, /*priority=*/0);             /* a second waiter, so the queue is ordered */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    f.commit_plain();
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    CHECK_EQ(f.sch.metrics().aged_waiting, (int64_t)0);   /* not overdue */
+    CHECK_EQ(f.sch.metrics().preempt_forced, (int64_t)0);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+}
+
+/* Latency, the default, keeps arrival order and probes nothing. */
+TEST(latency_keeps_arrival_order_and_probes_nothing) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 1;
+    CHECK_OK(f.start());
+    f.submit(16, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t a = f.submit(2000, 4);
+    const uint64_t b = f.submit(16, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    uint64_t q[4];
+    REQUIRE_EQ(f.sch.queue_snapshot(q, 4), 2);
+    CHECK_EQ(q[0], a);
+    CHECK_EQ(q[1], b);
+    CHECK_EQ(f.pc.probe_calls, (int64_t)0);
 }
 
 /* ================================================================== preemption continues */

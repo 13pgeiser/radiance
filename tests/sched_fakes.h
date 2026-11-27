@@ -499,6 +499,21 @@ struct FakePC : IPrefixCache {
         }
         return h;
     }
+    /* What probe() (the throughput policy's queue score) reports per request id: the attention
+     * hit and the tokens the idle tiers would restore past it. A request not named probes as no
+     * hit at all, whatever lookup() would hand an admission. */
+    std::unordered_map<uint64_t, std::pair<int32_t, int64_t>> probes;
+    mutable int64_t probe_calls = 0;
+    CacheHit probe(const Request& r, int64_t* off_device) const override {
+        ++probe_calls;
+        const auto it = probes.find(r.id);
+        CacheHit h;
+        *off_device = 0;
+        if (it == probes.end()) return h;
+        h.n_attn_tokens = h.n_linear_tokens = it->second.first;
+        *off_device = it->second.second;
+        return h;
+    }
     const std::vector<int32_t>& cached_groups() const override { return groups; }
     void set_drafter_floor(int64_t tokens) override { drafter_floor = tokens; }
 

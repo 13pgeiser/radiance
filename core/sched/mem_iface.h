@@ -213,6 +213,13 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
+    /* For ordering the waiting queue (--sched-policy throughput): the hit a lookup would find now,
+     * and in *off_device how many tokens past it the idle tiers would bring back. Takes nothing
+     * over and asks for no blocks; an estimate, so it ignores the caps admission applies. */
+    virtual CacheHit probe(const Request& r, int64_t* off_device) const {
+        *off_device = 0;
+        return lookup(r, nullptr, nullptr);
+    }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
      * session's tip, so a refill-capped hit has one to end on (PrefixCache::set_drafter_floor). */
@@ -557,6 +564,15 @@ struct PCBinding final : IPrefixCache {
         media_keys(r, &mm_, salt_id);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
+    }
+
+    CacheHit probe(const Request& r, int64_t* off_device) const override {
+        media_keys(r, &mm_, salt_id);
+        /* Session 0: a probe takes no conversation's snapshots over. */
+        const CacheHit h = m->lookup(r.prompt, mm_, nullptr, nullptr, 0);
+        *off_device = restore_fn
+            ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
+        return h;
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */

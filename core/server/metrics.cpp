@@ -142,6 +142,8 @@ void Metrics::sample(const SchedMetrics& m) {
     std::lock_guard<std::mutex> lk(sample_mu_);
     g_running_.set((double)m.running);
     g_waiting_.set((double)m.waiting);
+    g_aged_waiting_.set((double)m.aged_waiting);
+    g_oldest_wait_.set((double)m.oldest_wait_ms / 1000.0);
     g_preempted_.set((double)m.preempted);
     g_kv_util_.set(m.kv_util);
     g_kv_max_tokens_.set((double)m.kv_tokens_max);
@@ -309,6 +311,12 @@ std::string Metrics::render() const {
             "Number of requests currently running on GPU.", L, g_running_.get());
     w.gauge("vllm:num_requests_waiting",
             "Number of requests waiting to be processed.", L, g_waiting_.get());
+    w.gauge("radiance:sched_aged_waiting",
+            "Waiting requests served first in their priority: waited past --sched-max-wait-ms, "
+            "or an overdue preempted prefill (--sched-policy throughput).", L, g_aged_waiting_.get());
+    w.gauge("radiance:sched_oldest_wait_seconds",
+            "How long the longest-waiting request has waited, since its arrival or its last "
+            "preemption.", L, g_oldest_wait_.get());
     w.gauge("vllm:gpu_cache_usage_perc",
             "GPU KV-cache usage. 1 means 100 percent usage.", L, g_kv_util_.get());
     w.gauge("vllm:kv_cache_usage_perc",

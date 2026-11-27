@@ -952,6 +952,15 @@ struct Config {
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
+    /* --sched-policy: the order admission takes waiting requests in, within one request
+     * priority. Latency (the default) is arrival order. Throughput takes the request with the
+     * least prefill to do first (its prompt less what the prefix cache holds, a host-tier restore
+     * counted at a fraction of a prefill), so sessions whose context is cached go back to decoding
+     * before cold ones evict it. --sched-max-wait-ms bounds the wait: a request waiting that long
+     * goes ahead of every request of its priority. The wait restarts when it is preempted. */
+    enum class SchedPolicy : uint8_t { Latency, Throughput };
+    SchedPolicy sched_policy = SchedPolicy::Latency;
+    int64_t     sched_max_wait_ms = 120000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the

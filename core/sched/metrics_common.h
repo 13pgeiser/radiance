@@ -20,6 +20,11 @@ struct SchedMetricsCommon {
     /* --preempt-wait-ms fallback: waits that ended by evicting cache blocks and forcing a running
      * victim, not just by the pool freeing itself. */
     int64_t preempt_forced = 0;
+    /* --sched-policy throughput, as of the last step: waiting requests aged (past
+     * --sched-max-wait-ms, or an overdue preempted prefill), and how long the longest-waiting
+     * request has waited (its arrival or its last preemption), in ms. */
+    int64_t aged_waiting = 0;
+    int64_t oldest_wait_ms = 0;
     int64_t steps = 0;
 
     /* Steps by shape. `steps_mixed` counts steps carrying both a prefill chunk and decode rows.

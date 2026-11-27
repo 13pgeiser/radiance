@@ -160,6 +160,20 @@ struct SchedReq {
      * admission happens). */
     bool     restore_cut = false;
 
+    /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
+     * is the prefill left after the cache, a restored token counted at a fraction of a computed
+     * one; until the request is scored it is the whole sequence. `aged`: it has waited past
+     * --sched-max-wait-ms since it arrived or was last preempted, and goes first in its priority.
+     * Changed only right before the queue is sorted again, so the order stays consistent. */
+    int64_t  cost = 0;
+    int64_t  scored_us = 0;      /* 0: not scored since it entered the queue */
+    /* 0 not aged; 1 waited past --sched-max-wait-ms; 2 an overdue preempted prefill, which the
+     * step forces a victim off for and which must therefore be first to take the room. */
+    uint8_t  aged = 0;
+
+    /* When its wait for admission began: its arrival, or its last preemption. */
+    int64_t  wait_since_us() const { return preempted_us > 0 ? preempted_us : arrived_us; }
+
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
         return (int64_t)req->prompt.size() + (int64_t)req->output.size();
@@ -982,6 +996,15 @@ private:
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;
+    /* waiting_'s order: ahead_of under --sched-policy latency; under throughput priority, then
+     * the aged by how long they waited, then the cheapest to start (SchedReq::cost). */
+    bool waits_ahead_of(int32_t a, int32_t b) const;
+    bool throughput() const { return cfg_.sched_policy == Config::SchedPolicy::Throughput; }
+    /* Throughput: rescores the waiting requests whose score is missing or stale, a bounded number
+     * a step (each is a prefix lookup on the step path), marks the aged, and sorts waiting_. */
+    void score_waiting();
+    /* A request entering waiting_ under throughput: unscored, its cost the whole sequence. */
+    void unscore(SchedReq& s) const;
     void queue_insert(std::vector<int32_t>& q, int32_t slot);
     static void queue_erase(std::vector<int32_t>& q, int32_t slot);
 

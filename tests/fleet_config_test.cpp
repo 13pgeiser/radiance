@@ -388,6 +388,17 @@ TEST(defaults_sit_under_models) {
     CHECK_EQ(fc.models[1].priority, 5);
 }
 
+/* The scheduling policy is a model key like any other: defaults set it fleet-wide. */
+TEST(sched_policy_is_a_model_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("defaults:\n  sched-policy: throughput\n  sched-max-wait-ms: 1200000\n"
+                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    sched-policy: latency\n", &fc),
+             RAD_OK);
+    CHECK(fc.models[0].cfg.sched_policy == Config::SchedPolicy::Throughput);
+    CHECK_EQ(fc.models[0].cfg.sched_max_wait_ms, 1200000);
+    CHECK(fc.models[1].cfg.sched_policy == Config::SchedPolicy::Latency);
+}
+
 /* One model of a fleet holds slots and another none: the flag is per model like any other. */
 TEST(control_vector_slots_are_per_model) {
     fleet::FleetConfig fc;
