@@ -558,7 +558,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
          * 320,001,536), and the first head's vocabulary size is the base the prime search starts
          * from. The plugin derives the same sequence to size the table. */
         out->kv("qwen4exp.make_ngram_vocab_size_divisible_by", "128");
-        if (const GgufKV* vs = g.find("ple.head_vocab_sizes"))
+        if (const GgufKV* vs = g.find("qwen4exp.ple.head_vocab_sizes"))
             if (!vs->i.empty())
                 out->kv("qwen4exp.ngram_vocab_size_base", fmt("%lld", (long long)vs->i.front()));
         /* The rotary width is stored as a count, not a fraction of the head. */
@@ -583,16 +583,16 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         };
         /* The GGUF's `ple.layers` is zero-indexed (the shipped file names `blk.1.ple_*`), while
          * the plugin takes the reference's one-indexed `ple_layer_ids` and subtracts one. */
-        if (const GgufKV* e = g.find("ple.layers"); e && e->is_array && !e->i.empty()) {
+        if (const GgufKV* e = g.find("qwen4exp.ple.layers"); e && e->is_array && !e->i.empty()) {
             std::string s;
             for (size_t j = 0; j < e->i.size(); ++j)
                 s += fmt("%s%lld", j ? "," : "", (long long)(e->i[j] + 1));
-            out->kv("qwen4exp.ple_layer_ids", s);
+            out->kv("ple_layer_ids", s);
         }
-        alias_list("ple.layer_multipliers", "qwen4exp.ple_layer_multipliers");
-        alias_list("ple.head_offsets", "qwen4exp.ple_head_offsets");
-        alias_list("ple.head_vocab_sizes", "qwen4exp.ple_head_vocab_sizes");
-        alias_list("attention.compress_ratios", "qwen4exp.compress_ratios");
+        alias_list("qwen4exp.ple.layer_multipliers", "qwen4exp.ple_layer_multipliers");
+        alias_list("qwen4exp.ple.head_offsets", "qwen4exp.ple_head_offsets");
+        alias_list("qwen4exp.ple.head_vocab_sizes", "qwen4exp.ple_head_vocab_sizes");
+        alias_list("qwen4exp.attention.compress_ratios", "qwen4exp.compress_ratios");
     }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys
@@ -4496,10 +4496,10 @@ int Checkpoint::qwen4exp_layouts() {
      * synthesize the tensors here. They are a few hundred bytes and are written into the container
      * like any other plane. */
     std::vector<int64_t> layers, mult, vsz, off;
-    if (!gguf_.get_i64s("ple.layers", &layers)) return RAD_OK;
-    if (!gguf_.get_i64s("ple.layer_multipliers", &mult) ||
-        !gguf_.get_i64s("ple.head_vocab_sizes", &vsz) ||
-        !gguf_.get_i64s("ple.head_offsets", &off) ||
+    if (!gguf_.get_i64s("qwen4exp.ple.layers", &layers)) return RAD_OK;
+    if (!gguf_.get_i64s("qwen4exp.ple.layer_multipliers", &mult) ||
+        !gguf_.get_i64s("qwen4exp.ple.head_vocab_sizes", &vsz) ||
+        !gguf_.get_i64s("qwen4exp.ple.head_offsets", &off) ||
         mult.empty() || vsz.empty() || off.empty() || vsz.size() != off.size())
         return RAD_E_FORMAT;
     auto add = [&](const std::string& name, std::vector<int64_t> shape,
