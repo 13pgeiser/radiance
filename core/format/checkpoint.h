@@ -54,6 +54,9 @@ struct SrcTensor {
      * GGUF's head-last k_b/v_b fused into the plugin's interleaved kv_b, its expert-last stacks
      * regrouped per expert). When non-empty `data` points here and `rad_dtype` is RAD_F32. */
     std::vector<float>   owned;
+    /* The int64 form of an owned tensor: metadata arrays the GGUF carries without a tensor (the
+     * PLE hash constants). `data` points here and `rad_dtype` is RAD_I64 when non-empty. */
+    std::vector<int64_t> owned_i64;
     /* GPTQ-packed (auto_gptq's layout, shared by AutoRound's `auto_round:auto_gptq` export):
      * `data` is the qweight's int32 words [K * bits / 32, N], each packing 32 / bits codes along K
      * from the low bits up, unsigned with zero point 2^(bits-1). The tensor described is the
@@ -264,6 +267,10 @@ private:
      * the shared experts re-spelled under the block's mlp.shared_experts prefix. The routed
      * stacks stay where the reader's fastest-first flip leaves them. */
     int bailingmoe3_layouts();
+    /* The Qwen4-Exp GGUF's PLE hash constants live in metadata arrays, not tensors: the hash
+     * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
+     * them as int64 weights, so this adds the three small tensors under the names it declares. */
+    int qwen4exp_layouts();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;

@@ -581,7 +581,14 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
                 s += fmt("%s%lld", j ? "," : "", (long long)e->i[j]);
             out->kv(kv, s);
         };
-        alias_list("ple.layers", "qwen4exp.ple_layer_ids");
+        /* The GGUF's `ple.layers` is zero-indexed (the shipped file names `blk.1.ple_*`), while
+         * the plugin takes the reference's one-indexed `ple_layer_ids` and subtracts one. */
+        if (const GgufKV* e = g.find("ple.layers"); e && e->is_array && !e->i.empty()) {
+            std::string s;
+            for (size_t j = 0; j < e->i.size(); ++j)
+                s += fmt("%s%lld", j ? "," : "", (long long)(e->i[j] + 1));
+            out->kv("qwen4exp.ple_layer_ids", s);
+        }
         alias_list("ple.layer_multipliers", "qwen4exp.ple_layer_multipliers");
         alias_list("ple.head_offsets", "qwen4exp.ple_head_offsets");
         alias_list("ple.head_vocab_sizes", "qwen4exp.ple_head_vocab_sizes");
@@ -700,6 +707,7 @@ int Checkpoint::open_gguf(const std::string& path) {
     }
     RAD_TRY(meta_from_gguf(gguf_, &meta_));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
+    if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
     return RAD_OK;
 }
 
@@ -4049,6 +4057,7 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
         }
         case RAD_F16: case RAD_F8E4M3: case RAD_F8E5M2: case RAD_FP4E2M1:
         case RAD_I8: case RAD_U8: case RAD_I16: case RAD_I32: case RAD_U32: case RAD_U16:
+        case RAD_I64:
             for (int64_t i = 0; i < n; ++i) out[i] = rad_load_f32(p, t.rad_dtype, e + i);
             return RAD_OK;
         default:
@@ -4476,6 +4485,43 @@ int Checkpoint::bailingmoe3_layouts() {
             RAD_TRY(whole(t, v));
             RAD_TRY(add(fmt("blk.%lld.%s", (long long)l, shd[q]), t->shape, std::move(v)));
         }
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::qwen4exp_layouts() {
+    /* The PLE hash's three constants are metadata arrays in llama.cpp's GGUF: multipliers (i64,
+     * ngram wide), per-head vocabulary sizes (i64, heads wide) and their prefix-sum offsets. The
+     * plugin declares them as int64 weights because the hash kernel reads them as weights, so
+     * synthesize the tensors here. They are a few hundred bytes and are written into the container
+     * like any other plane. */
+    std::vector<int64_t> layers, mult, vsz, off;
+    if (!gguf_.get_i64s("ple.layers", &layers)) return RAD_OK;
+    if (!gguf_.get_i64s("ple.layer_multipliers", &mult) ||
+        !gguf_.get_i64s("ple.head_vocab_sizes", &vsz) ||
+        !gguf_.get_i64s("ple.head_offsets", &off) ||
+        mult.empty() || vsz.empty() || off.empty() || vsz.size() != off.size())
+        return RAD_E_FORMAT;
+    auto add = [&](const std::string& name, std::vector<int64_t> shape,
+                   const std::vector<int64_t>& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name      = name;
+        s.rad_dtype = RAD_I64;
+        s.shape     = std::move(shape);
+        s.owned_i64 = v;
+        s.data      = s.owned_i64.data();
+        s.bytes     = (int64_t)(s.owned_i64.size() * sizeof(int64_t));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+    for (const int64_t l : layers) {
+        if (l < 0 || l >= meta_.m.n_layers) return RAD_E_FORMAT;
+        add(fmt("blk.%lld.ple_mult", (long long)l), { (int64_t)mult.size() }, mult);
+        add(fmt("blk.%lld.ple_vocab_sizes", (long long)l), { (int64_t)vsz.size() }, vsz);
+        add(fmt("blk.%lld.ple_offsets", (long long)l), { (int64_t)off.size() }, off);
+        /* The arrays are the same for every PLE layer; this family has one. */
+        break;
     }
     return RAD_OK;
 }
