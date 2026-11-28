@@ -42,14 +42,17 @@ static void gemv(const float* xr, const float* what, int64_t rows, int64_t cols,
 }
 
 static float silu(float g) { return g * (1.0f / (1.0f + expf(-g))); }
-/* v8: silu(gate) * up with DeepSeek's SwiGLU clamp (gate <= limit, |up| <= limit) when limit > 0, as libref's
- * swiglu_clamped does it (f32, the clamp before the activation). */
-static float swiglu(float g, float u, float limit) {
+static float gelu_tanh(float g) {
+    return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+}
+/* v8: Apply DeepSeek's SwiGLU clamp (gate <= limit, |up| <= limit) in f32 before activation when
+ * limit > 0, matching libref's swiglu_clamped. v11: Select silu or gelu_tanh via glu. */
+static float swiglu(float g, float u, float limit, int glu) {
     if (limit > 0.0f) {
         g = fminf(g, limit);
         u = fminf(fmaxf(u, -limit), limit);
     }
-    return silu(g) * u;
+    return (glu == EXL3_GLU_GELU_TANH ? gelu_tanh(g) : silu(g)) * u;
 }
 
 /* ------------------------------------------------------------------ the operands */
@@ -211,12 +214,13 @@ static int expert_rows(const Exl3Geom* g, const Io* io, int64_t e, Work* wk) {
             }
             uint16_t* h = (uint16_t*)io->y->data + i * io->y_pitch;
             if (!g->h_rot) {
-                for (int64_t n = 0; n < W; ++n) h[n] = f2h(swiglu(wk->acc[n], wk->acc[W + n], (float)g->limit));
+                for (int64_t n = 0; n < W; ++n) h[n] = f2h(swiglu(wk->acc[n], wk->acc[W + n], (float)g->limit, g->glu));
                 continue;
             }
             /* h_rot = 1: h, then down's first step with down's suh of this expert -- the same
              * prologue down would run, so the pair's bits do not depend on which op runs it. */
-            for (int64_t n = 0; n < W; ++n) wk->x[n] = h2f(f2h(swiglu(wk->acc[n], wk->acc[W + n], (float)g->limit)));
+            for (int64_t n = 0; n < W; ++n)
+                wk->x[n] = h2f(f2h(swiglu(wk->acc[n], wk->acc[W + n], (float)g->limit, g->glu)));
             const int rc = prologue(wk->x, entry(io->tab[c][EXL3_P_DN_SUH], j), W, wk->xr);
             if (rc != RAD_OK) return rc;
             for (int64_t n = 0; n < W; ++n) h[n] = f2h(wk->xr[n]);
@@ -246,6 +250,7 @@ static int launch_gu_dn(const RadArgs* a, int op) {
     const int mod4 = op == EXL3_GU_DN4;
     const Exl3Positions* gd = exl3_positions(op);
     if (a->n_t < gd->n_opd || !rad_arg_in(a, gd->y)) return RAD_E_INVAL;
+    if (rad_param_find(a->p, a->n_p, "glu")) return RAD_E_INVAL;
     RadParam pg[15], pd[14];
     int ng = 0, nd = 0;
     if (mod4) exl3_gd4_params(a->p, a->n_p, pg, &ng, pd, &nd);

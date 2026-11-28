@@ -40,7 +40,8 @@ static int shape(const RadParam* p, int n_p, int op, int operand, RadOpdDesc* ou
     const int gate_up = exl3_op_base(op) != EXL3_DOWN, prep = exl3_op_base(op) == EXL3_PREP_GU;
     const Exl3Positions* at = exl3_positions(op);
     if (exl3_geom_parse(p, n_p, op, exl3_geom_two_classes(p, n_p), &g) != RAD_OK) return RAD_E_UNSUPPORTED;
-    if (!exl3r4d_bits_ok(g.bits) || (!prep && g.codebook != EXL3_CB_MUL1)) return RAD_E_UNSUPPORTED;
+    if (!exl3r4d_bits_ok(g.bits) || (!prep && g.codebook != EXL3_CB_MUL1) || g.glu != EXL3_GLU_SILU)
+        return RAD_E_UNSUPPORTED;
     if (operand < 0 || operand >= at->n_opd || !out) return RAD_E_SHAPE;
     const int64_t T = g.M * g.top_k;
     RadOpdDesc v[24];   /* the most operands an op has (gate_up_mod4) */

@@ -181,6 +181,7 @@ static int fill(const RadArgs* a, int op, Exl3Geom* g, Exl3r4dGemm* d, Exl3r4dCl
     if (n_odd != 0 && n_odd != n_planes) return RAD_E_INVAL;   /* a partly absent odd class (exl3ref's code) */
     if ((rc = exl3_geom_parse(a->p, a->n_p, op, n_odd != 0, g)) != RAD_OK) return rc;
     if (!exl3r4d_bits_ok(g->bits) || (!prep && g->codebook != EXL3_CB_MUL1)) return RAD_E_DTYPE;
+    if (g->glu != EXL3_GLU_SILU) return RAD_E_UNSUPPORTED;
     if (g->n_expert > 4096) return RAD_E_SHAPE;
     if (g->n_class == 4 && !hi) return RAD_E_INVAL;
     /* v3 EPI 1: with h_rot gate_up reads down's suh tables, every class's (dn_suh_odd with the odd class) */

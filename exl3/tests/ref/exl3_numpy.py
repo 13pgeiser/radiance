@@ -359,6 +359,15 @@ def silu(g):
     return (g * (np.float32(1) / (np.float32(1) + e))).astype(np.float32)
 
 
+def gelu_tanh(g):
+    """Compute 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) in f32 (matches libref act_gelu_tanh)."""
+    k0, k1 = np.float32(0.7978845608028654), np.float32(0.044715)
+    x = g.astype(np.float32)
+    inner = np.float32(k0 * (x + k1 * x * x * x))
+    t = np.tanh(inner.astype(np.float64)).astype(np.float32)
+    return (np.float32(0.5) * x * (np.float32(1.0) + t)).astype(np.float32)
+
+
 def _live_rows(T, sorted_tok, off, n_expert):
     """{expert: [rows]} for the rows below off[n_expert] whose sorted_tok is not negative."""
     rows = {}
@@ -392,7 +401,8 @@ def prep_gu(a, experts, sorted_tok, off, n_expert, top_k, x_cols, swap_suh=False
     return xr
 
 
-def gate_up(a, experts, sorted_tok, off, n_expert, top_k, y_cols, swap_suh=False, h_rot=0, a_rot=0, limit=0.0):
+def gate_up(a, experts, sorted_tok, off, n_expert, top_k, y_cols, swap_suh=False, h_rot=0, a_rot=0, limit=0.0,
+            glu="silu"):
     """moe_exl3_gate_up: h f16 [T, y_cols]. experts[e] is expert e's stacked Expert (offsets index order).
     `swap_suh` is a deliberate error (the up half's scales on the gate), for the comparison's negative control.
     h_rot = 1: h is then rotated for down -- down's own first step, with down's suh (the expert's `dn_suh`).
@@ -414,7 +424,8 @@ def gate_up(a, experts, sorted_tok, off, n_expert, top_k, y_cols, swap_suh=False
         if limit and limit > 0:  # v8 SwiGLU clamp, libref swiglu_clamped's order (f32, before the activation)
             g_ = np.minimum(g_, np.float32(limit)).astype(np.float32)
             u_ = np.clip(u_, -np.float32(limit), np.float32(limit)).astype(np.float32)
-        hv = to_f16(silu(g_) * u_)
+        act = gelu_tanh(g_) if glu == "gelu_tanh" else silu(g_)
+        hv = to_f16(act * u_)
         h[rows, :width] = to_f16(_prologue(hv.astype(np.float32), ex.dn_suh)) if h_rot else hv
     return h
 

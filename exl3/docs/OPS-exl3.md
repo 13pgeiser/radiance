@@ -19,13 +19,13 @@ read rather than to be fast.
 
 | op | params | operands |
 |---|---|---|
-| `moe_exl3_gate_up` | `M`(range) `N` `K` `n_expert` `top_k` `dtype` `codebook` `N_odd`/opt `K_odd`/opt `h_rot` `a_rot` `limit`/opt | `a`, `codes`wt, `suh`wt, `suh1`wt, `svh`wt, `dn_suh`wt?, `sorted_tok`, `expert_offset`, `codes_odd`wt?, `suh_odd`wt?, `suh1_odd`wt?, `svh_odd`wt?, `dn_suh_odd`wt? → `h` |
+| `moe_exl3_gate_up` | `M`(range) `N` `K` `n_expert` `top_k` `dtype` `codebook` `N_odd`/opt `K_odd`/opt `h_rot` `a_rot` `limit`:f64/opt `bi`/opt `xring`/opt `glu`/opt | `a`, `codes`wt, `suh`wt, `suh1`wt, `svh`wt, `dn_suh`wt?, `sorted_tok`, `expert_offset`, `codes_odd`wt?, `suh_odd`wt?, `suh1_odd`wt?, `svh_odd`wt?, `dn_suh_odd`wt? → `h` |
 | `moe_exl3_down` | `M`(range) `N` `K` `n_expert` `top_k` `dtype` `codebook` `N_odd`/opt `K_odd`/opt `h_rot` | `h`, `codes`wt, `suh`wt, `svh`wt, `sorted_tok`, `expert_offset`, `codes_odd`wt?, `suh_odd`wt?, `svh_odd`wt? → `y` |
 | `moe_exl3_prep_gu` | `M`(range) `K` `n_expert` `top_k` `dtype` `K_odd`/opt | `a`, `suh`wt, `suh1`wt, `sorted_tok`, `expert_offset`, `suh_odd`wt?, `suh1_odd`wt? → `xr` |
 | `moe_exl3_gate_up_down` | `M`(range) `N` `K` `n_expert` `top_k` `dtype` `codebook` `N_odd`/opt `K_odd`/opt | `a`, `codes`wt, `suh`wt, `suh1`wt, `svh`wt, `dn_suh`wt, `dn_codes`wt, `dn_svh`wt, `sorted_tok`, `expert_offset`, `codes_odd`wt?, `suh_odd`wt?, `suh1_odd`wt?, `svh_odd`wt?, `dn_suh_odd`wt?, `dn_codes_odd`wt?, `dn_svh_odd`wt? → `y` |
 | `moe_exl3_gate_up_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `dtype` `codebook` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt `h_rot` `a_rot` | `a`, `codes`wt, `suh`wt, `suh1`wt, `svh`wt, `dn_suh`wt?, `sorted_tok`, `expert_offset`, `codes_1`wt, `suh_1`wt, `suh1_1`wt, `svh_1`wt, `dn_suh_1`wt?, `codes_2`wt, `suh_2`wt, `suh1_2`wt, `svh_2`wt, `dn_suh_2`wt?, `codes_3`wt, `suh_3`wt, `suh1_3`wt, `svh_3`wt, `dn_suh_3`wt? → `h` |
 | `moe_exl3_down_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `dtype` `codebook` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt `h_rot` | `h`, `codes`wt, `suh`wt, `svh`wt, `sorted_tok`, `expert_offset`, `codes_1`wt, `suh_1`wt, `svh_1`wt, `codes_2`wt, `suh_2`wt, `svh_2`wt, `codes_3`wt, `suh_3`wt, `svh_3`wt → `y` |
-| `moe_exl3_prep_gu_mod4` | `M`(range) `K` `n_expert` `top_k` `dtype` `K_1`/opt `K_2`/opt `K_3`/opt | `a`, `suh`wt, `suh1`wt, `sorted_tok`, `expert_offset`, `suh_1`wt, `suh1_1`wt, `suh_2`wt, `suh1_2`wt, `suh_3`wt, `suh1_3`wt, `topk_ids`/opt → `xr` |
+| `moe_exl3_prep_gu_mod4` | `M`(range) `K` `n_expert` `top_k` `dtype` `K_1`/opt `K_2`/opt `K_3`/opt | `a`, `suh`wt, `suh1`wt, `sorted_tok`, `expert_offset`, `suh_1`wt, `suh1_1`wt, `suh_2`wt, `suh1_2`wt, `suh_3`wt, `suh1_3`wt → `xr`, `topk_ids`? |
 | `moe_exl3_gate_up_down_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `dtype` `codebook` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt | `a`, `codes`wt, `suh`wt, `suh1`wt, `svh`wt, `dn_suh`wt, `dn_codes`wt, `dn_svh`wt, `sorted_tok`, `expert_offset`, `codes_1`wt, `suh_1`wt, `suh1_1`wt, `svh_1`wt, `dn_suh_1`wt, `dn_codes_1`wt, `dn_svh_1`wt, `codes_2`wt, `suh_2`wt, `suh1_2`wt, `svh_2`wt, `dn_suh_2`wt, `dn_codes_2`wt, `dn_svh_2`wt, `codes_3`wt, `suh_3`wt, `suh1_3`wt, `svh_3`wt, `dn_suh_3`wt, `dn_codes_3`wt, `dn_svh_3`wt → `y` |
 
 `wt` marks a weight TABLE (`RAD_OPD_WTAB`): the issue names a run of declared weights and the kernel
@@ -54,6 +54,9 @@ version 7 adds gate_up_down's, `moe_exl3_gate_up_down_mod4` (below).
 | N_q, K_q | the `_mod4` forms only, q = 1, 2, 3, in place of `N_odd`, `K_odd`: class q's `[rows, cols]`; optional, default `N`, `K` (prep_gu_mod4: `K_q` alone) |
 | a_rot | gate_up only, 0 or 1, REQUIRED (for the reason `h_rot` is): 1 when gate_up's `a` is the `xr` `moe_exl3_prep_gu` wrote — sorted rows, already rotated — instead of the token rows. A row that does not implement it constrains `RAD_CEQ("a_rot", 0)`. Any other value is `RAD_E_INVAL`. |
 | limit | gate_up only, optional f64 (interface version 8): DeepSeek's SwiGLU clamp. With `limit > 0`, step 4 reads `silu(min(o_0[n], limit)) * clamp(o_1[n], -limit, limit)` (libref's `swiglu_clamped` order: the clamp in f32 before the activation). Absent or 0: no clamp. Negative, NaN or past the f16 range: `RAD_E_INVAL`. `moe_exl3_gate_up_down` and the `_mod4` forms carry no limit (they never clamp). |
+| bi | gate_up only, optional int (interface version 9): `1` uses one kernel form at all token counts (no split-K switch). Absent or `0` uses the library rule. |
+| xring | gate_up only, optional int (interface version 10): prefill scratch size in MiB for an in-launch copy ring of host-pooled experts. Absent or `0` disables the ring. |
+| glu | gate_up only, optional str (interface version 11): gated activation, `"silu"` (default) or `"gelu_tanh"` (`0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))`). Returns `RAD_E_DTYPE` for an unknown string, `RAD_E_INVAL` on other ops, and `RAD_E_SCHEMA` for a non-string value. |
 | h_rot | gate_up and down (gate_up_down has no flags: it is defined at `a_rot = 0`, `h_rot = 1`), 0 or 1, REQUIRED: 1 when `h` crosses between the two ops already rotated ("EPI 1", below). Required rather than optional because a constraint on an absent key never holds (`core/util/rad_util.cpp:264-265`): a row that does not implement `h_rot = 1` constrains `RAD_CEQ("h_rot", 0)` and is refused by name at selection. Any other value is `RAD_E_INVAL`. |
 
 Extents the format cannot hold are refused (`RAD_E_SHAPE`): every `K` a multiple of 128 (the input
@@ -111,7 +114,7 @@ With `W = R / 2`, token `t = sorted_tok[i] / top_k`, and the stacked weight's ha
    `x_p[k] = f16(a[t][k] * s_p[k])`, then `x_p = f16(had(x_p))`;
 2. `acc_p[n] = sum over k of x_p[k] * What[p*W + n][k]`, `n < W`;
 3. `o_p = had(acc_p) * svh[p*W + n]` (f32, not rounded);
-4. `h[i][n] = f16(silu(o_0[n]) * o_1[n])` for `n < W`, with `silu(g) = g * (1 / (1 + exp(-g)))`;
+4. `h[i][n] = f16(glu(o_0[n]) * o_1[n])` for `n < W`, with `silu(g) = g * (1 / (1 + exp(-g)))` (default) or `gelu_tanh(g) = 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))` when `glu = "gelu_tanh"`;
    and `h[i][n] = 0` for `W <= n < max(N, N_odd) / 2` — a narrower class fills the leading columns.
 
 That is exllamav3's rounding order (Dylan's `exl3_moe_wmma.hip` `rotate128` and EPI 1): the scaled

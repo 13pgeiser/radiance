@@ -56,8 +56,13 @@
  * version 6's four classes: gate_up_down's parameters with N_q / K_q for N_odd / K_odd, its operands with classes
  * 1..3's seven tables after the routing. Its output is exactly moe_exl3_down_mod4(h_rot = 1) of
  * moe_exl3_gate_up_mod4(a_rot = 0, h_rot = 1) on the same operands, to the bit. Version 6's reason against it was the
- * slot: a fused kernel that reads no implicit argument has no hidden block, so the explicit 704 bytes fit the 768
+ * hidden argument block and its 704 bytes fit the 768
  * (exl3r4d's exl3r4d_gd_mod4.hip). The seven earlier ops are unchanged, to the schema; it is schema 7, after them.
+ *
+ * VERSION 11: `moe_exl3_gate_up` adds optional `glu` ("silu" by default, or "gelu_tanh" matching
+ * libref's `act_gelu_tanh`). Omitting `glu` or passing "silu" matches version 10 bit for bit.
+ * Passing `glu` to `moe_exl3_down`, `moe_exl3_prep_gu`, `moe_exl3_gate_up_down`, or any `_mod4` op
+ * returns `RAD_E_INVAL`.
  */
 #ifndef EXL3_ABI_H
 #define EXL3_ABI_H
@@ -70,7 +75,7 @@
 extern "C" {
 #endif
 
-#define EXL3_IFACE_VERSION 10
+#define EXL3_IFACE_VERSION 11
 
 /* THE FEWEST TOKENS a pass issues moe_exl3_gate_up_down for, and exl3r4d fuses it from -- one build-time value for
  * the architecture's issue band (QWEN4EXP_EXL3_GD) and the library's fused launch (EXL3R4D_GD_MIN_TOK's default), so
@@ -160,8 +165,9 @@ extern "C" {
  * Exact semantics, rounding points and refusals: docs/OPS-exl3.md (the checked prose form). In
  * one line each, per live row i of expert e, token t = sorted_tok[i] / top_k:
  *
- *   moe_exl3_gate_up   h[i] = f16( silu(had(f16(had(f16(a[t] * suh)))  @ What_gate) * svh_gate)
+ *   moe_exl3_gate_up   h[i] = f16( glu(had(f16(had(f16(a[t] * suh)))  @ What_gate) * svh_gate)
  *                                        * (had(f16(had(f16(a[t] * suh.1))) @ What_up) * svh_up) )
+ *                                 with glu = silu (default) or gelu_tanh (parameter `glu`)
  *   moe_exl3_down      y[i] = bf16( had(f16(had(f16(h[i] * suh))) @ What) * svh )
  *
  * moe_exl3_prep_gu   xr[i] = [ f16(had(f16(a[t] * suh_e))) | f16(had(f16(a[t] * suh.1_e))) ]
@@ -226,6 +232,10 @@ extern "C" {
  *   a_rot     gate_up only, 0 or 1, REQUIRED (for the reason h_rot is): 1 when gate_up's `a` is the
  *             xr moe_exl3_prep_gu wrote -- sorted rows, already rotated -- rather than the token rows.
  *             A row that does not implement it says RAD_CEQ("a_rot", 0). Any other value RAD_E_INVAL.
+ *   glu       gate_up only, optional str (v11): "silu" (default) or "gelu_tanh"
+ *             (0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))).
+ *             Returns RAD_E_DTYPE for an unknown string, RAD_E_INVAL on other ops, and
+ *             RAD_E_SCHEMA for a non-string value.
  *
  * moe_exl3_gate_up_down takes gate_up's parameters without the flags (h_rot = 1 and a_rot = 0 are what it is):
  * M, N, K, n_expert, top_k, dtype, codebook, N_odd?, K_odd?. Down's geometry follows: [K, N / 2] (and
@@ -398,6 +408,8 @@ static inline const RadOpSchema* exl3_schema_at(int i) {
          * card inside the GEMM launch, while the resident experts compute, and read the copies (the same bytes);
          * absent or 0 is no ring. A placement of the same bytes, not a different product. */
         { "xring",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        /* v11: gate_up activation: "silu" (default) or "gelu_tanh". */
+        { "glu",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadParamSpec p_dn[] = { EXL3_GEMM_PARAMS };
 #undef EXL3_GEMM_PARAMS
@@ -601,7 +613,7 @@ static inline const RadOpSchema* exl3_schema_at(int i) {
         { EXL3_OP_GATE_UP, p_gu, (int)(sizeof p_gu / sizeof p_gu[0]), gate_up, 14,
           "EXL3 routed experts, gate and up: per sorted row, a[sorted_tok/top_k] scaled by suh "
           "(suh.1 for up) and rotated, times W_hat, rotated back and scaled by svh, then "
-          "f16(silu(gate) * up); with h_rot = 1 that then scaled by down's suh (dn_suh) and "
+          "f16(glu(gate) * up) where glu is silu (default) or gelu_tanh; with h_rot = 1 that then scaled by down's suh (dn_suh) and "
           "rotated, which is down's first step; with a_rot = 1 `a` is moe_exl3_prep_gu's xr and "
           "the input rotation is not redone. One weight table a plane a parity class, expert e "
           "at entry e/2; rows past expert_offset[n_expert] are zero. expert_w is not applied. "
@@ -716,6 +728,13 @@ static inline void exl3_plane_extents(int64_t rows, int64_t cols, int p, int64_t
  * geometry its reference refuses. `two_classes` is whether the odd tables are present -- an operand
  * fact the parameters do not carry; a shape hook, which has no operands, passes
  * exl3_geom_two_classes(). A _mod4 op ignores it: its four classes are always present. */
+enum { EXL3_GLU_SILU = 0, EXL3_GLU_GELU_TANH = 1 };
+static inline int exl3_glu_from_name(const char* s) {
+    if (!s || !strcmp(s, "silu")) return EXL3_GLU_SILU;
+    if (!strcmp(s, "gelu_tanh")) return EXL3_GLU_GELU_TANH;
+    return -1;
+}
+
 typedef struct Exl3Geom {
     int     op;             /* the two-class op: EXL3_DOWN, EXL3_GATE_UP, EXL3_PREP_GU, EXL3_GU_DN (a _mod4 op's base) */
     int     gate_up;        /* 1 for gate_up AND prep_gu (stacked: suh and suh.1), 0 for down */
@@ -726,6 +745,7 @@ typedef struct Exl3Geom {
     int     h_rot;          /* 1: h crosses rotated (gate_up writes, down reads, down's step 1) */
     int     a_rot;          /* gate_up: 1 when `a` is prep_gu's xr */
     double  limit;          /* v8, moe_exl3_gate_up only: the SwiGLU clamp, 0 none (gate <= limit, |up| <= limit) */
+    int     glu;            /* v11, moe_exl3_gate_up only: EXL3_GLU_SILU (0) or EXL3_GLU_GELU_TANH (1) */
     int64_t rows[EXL3_MAX_CLS], cols[EXL3_MAX_CLS];   /* class c's weight [rows, cols], c < n_class (prep_gu: rows 0,
                                                        * it has no N); past n_class, class 0's */
     int64_t x_cols;         /* max(cols): the token input's width (gate_up a_rot = 1: xr is 2 * x_cols) */
@@ -779,6 +799,15 @@ static inline int exl3_geom_parse(const RadParam* p, int n_p, int op_in, int two
     if ((g->h_rot != 0 && g->h_rot != 1) || (g->a_rot != 0 && g->a_rot != 1)) return RAD_E_INVAL;
     g->limit = op == EXL3_GATE_UP ? rad_param_getf(p, n_p, "limit", 0.0) : 0.0;
     if (!(g->limit >= 0.0) || g->limit > 65504.0) return RAD_E_INVAL;   /* NaN, negative or past f16 */
+    {
+        const RadParam* gp = rad_param_find(p, n_p, "glu");
+        if (gp) {
+            if (op_in != EXL3_GATE_UP) return RAD_E_INVAL;
+            if (gp->kind != RAD_P_STR || !gp->sval) return RAD_E_SCHEMA;
+            g->glu = exl3_glu_from_name(gp->sval);
+            if (g->glu < 0) return RAD_E_DTYPE;
+        }
+    }
     if (g->M < 1 || g->n_expert < 1 || g->top_k < 1) return RAD_E_SHAPE;
     if (!mod4 && !two_classes && ((!prep && No != N) || Ko != K)) return RAD_E_SHAPE;
     g->n_class = mod4 ? 4 : two_classes ? 2 : 1;
