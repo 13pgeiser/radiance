@@ -1360,7 +1360,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 "linear_attn.in_proj_z.weight", "attn_gate.weight");
             gs.conv1d   = src_l(nm, m.gguf, pre, (long long)l,
                                 "linear_attn.conv1d.weight", "ssm_conv1d.weight");
-            gs.a_log    = src_l(nm, m.gguf, pre, (long long)l, "linear_attn.A_log", "ssm_a");
+            /* llama.cpp's GGUF stores `ssm_a = -exp(A_log)`; the converter synthesizes
+             * `ssm_a_log` with A_log itself, which is what the GDN kernels read. */
+            gs.a_log    = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.A_log", "ssm_a_log");
             gs.dt_bias  = src_l(nm, m.gguf, pre, (long long)l,
                                 "linear_attn.dt_bias", "ssm_dt.bias");
             gs.out_norm = src_l(nm, m.gguf, pre, (long long)l,

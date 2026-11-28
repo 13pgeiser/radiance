@@ -568,6 +568,26 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
                 out->kv("text_config.rope_parameters.partial_rotary_factor",
                         fmt("%.17g", (double)rope_dims / (double)m.head_dim));
         }
+        /* M-RoPE: the GGUF's dimension_sections are the four section widths; the last is zero
+         * padding for a text-only release. Qwen3.8's rotary is interleaved, so every attention
+         * kernel must split the 64 rotary dims into the three planes by these sections. */
+        if (const GgufKV* ds = g.find("qwen4exp.rope.dimension_sections");
+            ds && ds->i.size() >= 3) {
+            std::string s;
+            int kept = 0;
+            for (const int64_t v : ds->i) {
+                if (v <= 0) continue;
+                if (kept == 3) break;
+                s += fmt("%s%lld", kept ? " " : "", (long long)v);
+                ++kept;
+            }
+            if (kept == 3) {
+                out->kv("rope_parameters.mrope_section", s);
+                out->kv("text_config.rope_parameters.mrope_section", s);
+                out->kv("rope_parameters.mrope_interleaved", "1");
+                out->kv("text_config.rope_parameters.mrope_interleaved", "1");
+            }
+        }
         /* The delta net's output gate is sigmoid in this family (the checkpoint's
          * `output_gate_type`), and the GGUF does not carry the field. */
         out->kv("output_gate_type", "sigmoid");
@@ -4522,6 +4542,38 @@ int Checkpoint::qwen4exp_layouts() {
         add(fmt("blk.%lld.ple_offsets", (long long)l), { (int64_t)off.size() }, off);
         /* The arrays are the same for every PLE layer; this family has one. */
         break;
+    }
+
+    /* The delta net's A_log: llama.cpp stores `ssm_a = -exp(A_log)`; the kernels form
+     * `-exp(A_log) * softplus(a + dt)` from A_log itself. Recover it once per linear layer. */
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape,
+                       std::vector<float>&& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name      = name;
+        s.rad_dtype = RAD_F32;
+        s.shape     = std::move(shape);
+        s.owned     = std::move(v);
+        s.data      = s.owned.data();
+        s.bytes     = (int64_t)(s.owned.size() * sizeof(float));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+    for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+        const SrcTensor* sa = find(fmt("blk.%lld.ssm_a", (long long)l));
+        if (!sa) continue;
+        const int64_t n = sa->numel();
+        std::vector<float> a((size_t)n);
+        RAD_TRY(piece_f32(*sa, 0, n, a.data()));
+        for (float& v : a) {
+            if (!(v < 0.0f)) {
+                RAD_ERR("blk.%lld.ssm_a holds %g, but the GGUF convention is -exp(A_log) and "
+                        "every entry must be negative", (long long)l, (double)v);
+                return RAD_E_FORMAT;
+            }
+            v = std::log(-v);
+        }
+        add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
     }
     return RAD_OK;
 }
