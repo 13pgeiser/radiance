@@ -163,9 +163,21 @@ struct Layer {
     rad_op       op_pf_router_v = 0;
 };
 
+/* A per-layer source name: the checkpoint's Hugging Face spelling under the layer prefix `pre`,
+ * or llama.cpp's `blk.<l>.*` spelling for the release GGUF. The suffixes are the part after the
+ * prefix; the GGUF reader already presents each split shard's tensor directory as one. */
+static const char* src_l(Names& nm, bool gguf, const char* pre, long long l,
+                         const char* hf_suffix, const char* gg_suffix) {
+    return gguf ? nm.ckpt("blk.%lld.%s", l, gg_suffix)
+                : nm.ckpt("%s.%lld.%s", pre, l, hf_suffix);
+}
+
 struct Model {
     Names          nm{""};
     Geom           g{};
+    /* The checkpoint is llama.cpp's GGUF spelling (`blk.<l>.*`, `token_embd`, ...), not the
+     * Hugging Face names a recipe-built container uses. */
+    bool           gguf = false;
     GdnQ::Config gcfg{};
     MoeQ::Config moecfg{};
     /* The trunk's linears are int8 (LinearQ::i8), as read from the first delta-net layer's input
@@ -350,6 +362,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m = Model{};
     m.nm = Names(ctx->scope ? ctx->scope : "");
     Names& nm = m.nm;
+    m.gguf = meta_int2(meta, "qwen4exp.gguf_source", "gguf_source", 0) != 0;
 
     /* arch_splits_ff: the plugin splits the routed experts' width (640 = five fp8 blocks) itself,
      * by whole blocks and parity, at any world up to the block count (including three, which 640
@@ -546,8 +559,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                ? (int64_t)g.rank * (mc.n_expert / g.world) : 0;
         {
             MoeQ::Src ps{};
-            RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
-                                            "model.language_model.layers.0.mlp.experts", &ps));
+            if (m.gguf) {
+                ps.experts_gate = nm.ckpt("blk.0.ffn_gate_exps.weight");
+                ps.experts_up   = nm.ckpt("blk.0.ffn_up_exps.weight");
+                ps.experts_down = nm.ckpt("blk.0.ffn_down_exps.weight");
+            } else {
+                RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
+                                                "model.language_model.layers.0.mlp.experts", &ps));
+            }
             RAD_ARCH_TRY(MoeQ::probe(b, nm, 0, ps, &mc));
         }
         /* Plain experts mean a container converted without a quantising recipe, so every linear
@@ -799,8 +818,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (is_full_attention(l, interval)) continue;
             RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
                 b, nm, g, nm.f("blk.%lld.ssm_inz", (long long)l),
-                { nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight", pre0, (long long)l),
-                  nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight", pre0, (long long)l) }));
+                { m.gguf ? nm.ckpt("blk.%lld.attn_qkv.weight", (long long)l)
+                         : nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight", pre0,
+                                   (long long)l),
+                  m.gguf ? nm.ckpt("blk.%lld.attn_gate.weight", (long long)l)
+                         : nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight", pre0,
+                                   (long long)l) }));
             m.trunk_i8 = m.layers[(size_t)l].gdn.in.probed_i8;
             /* Stored rotated (i8a8h: int8 codes or a narrower form on their grid, /fwht128): its
              * readers take had_quant_act_i8g's codes, one scale a 128 of K as the connections
@@ -1063,9 +1086,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * where a recipe makes it so); the selector then picks a `logits_gemm` kernel whose layout
      * reads that encoding. The name maps come first, since they are how the head is queried. */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
-                          nm.ckpt("model.language_model.embed_tokens.weight")));
-    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
-                              nm.ckpt("model.language_model.embed_tokens.weight")));
+                          m.gguf ? nm.ckpt("token_embd.weight")
+                                 : nm.ckpt("model.language_model.embed_tokens.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"),
+                              m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
+                              m.gguf ? nm.ckpt("token_embd.weight")
+                                     : nm.ckpt("model.language_model.embed_tokens.weight")));
     m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
@@ -1194,32 +1220,50 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             pw.h = m.b_h;
 
             PleLayer::Src ps{};
-            ps.shard_prefix = nm.ckpt("%s.%lld.ple.ple_embedding.ngram_embedding.shard_",
-                                      pre, (long long)l);
-            ps.shard_suffix = ".weight";
-            ps.mult         = nm.ckpt("%s.%lld.ple.ple_embedding.layer_multipliers",
-                                      pre, (long long)l);
-            ps.vocab_sizes  = nm.ckpt("%s.%lld.ple.ple_embedding.ngram_heads_vocab_sizes",
-                                      pre, (long long)l);
-            ps.offsets      = nm.ckpt("%s.%lld.ple.ple_embedding.ngram_heads_offsets",
-                                      pre, (long long)l);
-            ps.key_proj     = nm.ckpt("%s.%lld.ple.key_proj.weight",   pre, (long long)l);
-            ps.value_proj   = nm.ckpt("%s.%lld.ple.value_proj.weight", pre, (long long)l);
-            ps.norm_key     = nm.ckpt("%s.%lld.ple.norm_key.weight",   pre, (long long)l);
-            ps.norm_query   = nm.ckpt("%s.%lld.ple.norm_query.weight", pre, (long long)l);
-            ps.norm_conv    = nm.ckpt("%s.%lld.ple.norm_conv.weight",  pre, (long long)l);
-            ps.conv1d       = nm.ckpt("%s.%lld.ple.conv1d.weight",     pre, (long long)l);
+            if (m.gguf) {
+                ps.table    = nm.ckpt("per_layer_token_embd.weight");
+                ps.mult     = nm.ckpt("blk.%lld.ple_mult", (long long)l);
+                ps.vocab_sizes = nm.ckpt("blk.%lld.ple_vocab_sizes", (long long)l);
+                ps.offsets  = nm.ckpt("blk.%lld.ple_offsets", (long long)l);
+                ps.key_proj = nm.ckpt("blk.%lld.ple_key.weight", (long long)l);
+                ps.value_proj = nm.ckpt("blk.%lld.ple_value.weight", (long long)l);
+                ps.norm_key = nm.ckpt("blk.%lld.ple_norm_key.weight", (long long)l);
+                ps.norm_query = nm.ckpt("blk.%lld.ple_norm_query.weight", (long long)l);
+                ps.norm_conv = nm.ckpt("blk.%lld.ple_norm_conv.weight", (long long)l);
+                ps.conv1d   = nm.ckpt("blk.%lld.ple_conv1d.weight", (long long)l);
+                pc.shards   = 1;
+            } else {
+                ps.shard_prefix = nm.ckpt("%s.%lld.ple.ple_embedding.ngram_embedding.shard_",
+                                          pre, (long long)l);
+                ps.shard_suffix = ".weight";
+                ps.mult         = nm.ckpt("%s.%lld.ple.ple_embedding.layer_multipliers",
+                                          pre, (long long)l);
+                ps.vocab_sizes  = nm.ckpt("%s.%lld.ple.ple_embedding.ngram_heads_vocab_sizes",
+                                          pre, (long long)l);
+                ps.offsets      = nm.ckpt("%s.%lld.ple.ple_embedding.ngram_heads_offsets",
+                                          pre, (long long)l);
+                ps.key_proj     = nm.ckpt("%s.%lld.ple.key_proj.weight",   pre, (long long)l);
+                ps.value_proj   = nm.ckpt("%s.%lld.ple.value_proj.weight", pre, (long long)l);
+                ps.norm_key     = nm.ckpt("%s.%lld.ple.norm_key.weight",   pre, (long long)l);
+                ps.norm_query   = nm.ckpt("%s.%lld.ple.norm_query.weight", pre, (long long)l);
+                ps.norm_conv    = nm.ckpt("%s.%lld.ple.norm_conv.weight",  pre, (long long)l);
+                ps.conv1d       = nm.ckpt("%s.%lld.ple.conv1d.weight",     pre, (long long)l);
+            }
             RAD_ARCH_TRY(m.ple.declare(b, nm, g, pc, (int)l, pw, ps));
         }
 
         HyperConn::Src mixs{};
-        mixs.norm     = nm.ckpt("%s.%lld.attn_hyper_connection.hc_norm.weight", pre, (long long)l);
-        mixs.mix_down = nm.ckpt("%s.%lld.attn_hyper_connection.input_mix_weight_down.weight",
-                                pre, (long long)l);
-        mixs.mix_up   = nm.ckpt("%s.%lld.attn_hyper_connection.input_mix_weight_up.weight",
-                                pre, (long long)l);
-        mixs.inject_w = nm.ckpt("%s.%lld.attn_hyper_connection.block_inject_weight.weight",
-                                pre, (long long)l);
+        mixs.norm     = src_l(nm, m.gguf, pre, (long long)l,
+                              "attn_hyper_connection.hc_norm.weight", "hc_attn_norm.weight");
+        mixs.mix_down = src_l(nm, m.gguf, pre, (long long)l,
+                              "attn_hyper_connection.input_mix_weight_down.weight",
+                              "hc_attn_down.weight");
+        mixs.mix_up   = src_l(nm, m.gguf, pre, (long long)l,
+                              "attn_hyper_connection.input_mix_weight_up.weight",
+                              "hc_attn_up.weight");
+        mixs.inject_w = src_l(nm, m.gguf, pre, (long long)l,
+                              "attn_hyper_connection.block_inject_weight.weight",
+                              "hc_attn_inject.weight");
         RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
                                         m.hccfg, hw, mixs));
 
@@ -1229,12 +1273,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * into a norm these blocks do not have. */
         if (lay.full) {
             AttnGatedQ::Src as{};
-            as.qg     = nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l);
-            as.k      = nm.ckpt("%s.%lld.self_attn.k_proj.weight", pre, (long long)l);
-            as.v      = nm.ckpt("%s.%lld.self_attn.v_proj.weight", pre, (long long)l);
-            as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight", pre, (long long)l);
-            as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight", pre, (long long)l);
-            as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
+            as.qg     = src_l(nm, m.gguf, pre, (long long)l, "self_attn.q_proj.weight",
+                              "attn_q.weight");
+            as.k      = src_l(nm, m.gguf, pre, (long long)l, "self_attn.k_proj.weight",
+                              "attn_k.weight");
+            as.v      = src_l(nm, m.gguf, pre, (long long)l, "self_attn.v_proj.weight",
+                              "attn_v.weight");
+            as.q_norm = src_l(nm, m.gguf, pre, (long long)l, "self_attn.q_norm.weight",
+                              "attn_q_norm.weight");
+            as.k_norm = src_l(nm, m.gguf, pre, (long long)l, "self_attn.k_norm.weight",
+                              "attn_k_norm.weight");
+            as.o      = src_l(nm, m.gguf, pre, (long long)l, "self_attn.o_proj.weight",
+                              "attn_output.weight");
             /* The KV page is the QSA compress block, so the indexer's selection is a paged block
              * table rather than a new attention kernel (docs/QSA.md); the attention rows must
              * declare the same 4 or nothing resolves. Page size only affects the block-table walk:
@@ -1278,12 +1328,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (m.qsaw.qk) {
                 QsaIndexer::Config qc = m.qsacfg;
                 qc.mode    = lay.attn.mode;
-                qc.qk_proj = nm.ckpt("%s.%lld.self_attn.indexer.index_qk_proj.weight",
-                                     pre, (long long)l);
-                qc.q_norm  = nm.ckpt("%s.%lld.self_attn.indexer.q_layernorm.weight",
-                                     pre, (long long)l);
-                qc.k_norm  = nm.ckpt("%s.%lld.self_attn.indexer.k_layernorm.weight",
-                                     pre, (long long)l);
+                if (m.gguf) {
+                    /* llama.cpp keeps the indexer's query and raw key projections apart, where
+                     * the checkpoint fuses them into `index_qk_proj`. */
+                    qc.qk_proj = nm.ckpt("blk.%lld.indexer.q_proj.weight", (long long)l);
+                    qc.k_proj  = nm.ckpt("blk.%lld.indexer.k_proj.weight", (long long)l);
+                    qc.q_norm  = nm.ckpt("blk.%lld.indexer.q_norm.weight", (long long)l);
+                    qc.k_norm  = nm.ckpt("blk.%lld.indexer.k_norm.weight", (long long)l);
+                } else {
+                    qc.qk_proj = nm.ckpt("%s.%lld.self_attn.indexer.index_qk_proj.weight",
+                                         pre, (long long)l);
+                    qc.q_norm  = nm.ckpt("%s.%lld.self_attn.indexer.q_layernorm.weight",
+                                         pre, (long long)l);
+                    qc.k_norm  = nm.ckpt("%s.%lld.self_attn.indexer.k_layernorm.weight",
+                                         pre, (long long)l);
+                }
                 qc.kv_attn  = m.kv_full;
                 qc.emit_sel = lay.attn.qsa_sel != 0;
                 RAD_ARCH_TRY(lay.qsa.declare(b, nm, g, (int)l, qc, m.qsaw, aw.h,
@@ -1291,15 +1350,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         } else {
             GdnQ::Src gs{};
-            gs.in_qkv   = nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight", pre, (long long)l);
-            gs.in_a     = nm.ckpt("%s.%lld.linear_attn.in_proj_a.weight",   pre, (long long)l);
-            gs.in_b     = nm.ckpt("%s.%lld.linear_attn.in_proj_b.weight",   pre, (long long)l);
-            gs.in_z     = nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight",   pre, (long long)l);
-            gs.conv1d   = nm.ckpt("%s.%lld.linear_attn.conv1d.weight",      pre, (long long)l);
-            gs.a_log    = nm.ckpt("%s.%lld.linear_attn.A_log",              pre, (long long)l);
-            gs.dt_bias  = nm.ckpt("%s.%lld.linear_attn.dt_bias",            pre, (long long)l);
-            gs.out_norm = nm.ckpt("%s.%lld.linear_attn.norm.weight",        pre, (long long)l);
-            gs.out      = nm.ckpt("%s.%lld.linear_attn.out_proj.weight",    pre, (long long)l);
+            gs.in_qkv   = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.in_proj_qkv.weight", "attn_qkv.weight");
+            gs.in_a     = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.in_proj_a.weight", "ssm_alpha.weight");
+            gs.in_b     = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.in_proj_b.weight", "ssm_beta.weight");
+            gs.in_z     = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.in_proj_z.weight", "attn_gate.weight");
+            gs.conv1d   = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.conv1d.weight", "ssm_conv1d.weight");
+            gs.a_log    = src_l(nm, m.gguf, pre, (long long)l, "linear_attn.A_log", "ssm_a");
+            gs.dt_bias  = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.dt_bias", "ssm_dt.bias");
+            gs.out_norm = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.norm.weight", "ssm_norm.weight");
+            gs.out      = src_l(nm, m.gguf, pre, (long long)l,
+                                "linear_attn.out_proj.weight", "ssm_out.weight");
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
@@ -1308,13 +1375,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 
         HyperConn::Src ffns{};
-        ffns.norm     = nm.ckpt("%s.%lld.mlp_hyper_connection.hc_norm.weight", pre, (long long)l);
-        ffns.mix_down = nm.ckpt("%s.%lld.mlp_hyper_connection.input_mix_weight_down.weight",
-                                pre, (long long)l);
-        ffns.mix_up   = nm.ckpt("%s.%lld.mlp_hyper_connection.input_mix_weight_up.weight",
-                                pre, (long long)l);
-        ffns.inject_w = nm.ckpt("%s.%lld.mlp_hyper_connection.block_inject_weight.weight",
-                                pre, (long long)l);
+        ffns.norm     = src_l(nm, m.gguf, pre, (long long)l,
+                              "mlp_hyper_connection.hc_norm.weight", "hc_ffn_norm.weight");
+        ffns.mix_down = src_l(nm, m.gguf, pre, (long long)l,
+                              "mlp_hyper_connection.input_mix_weight_down.weight",
+                              "hc_ffn_down.weight");
+        ffns.mix_up   = src_l(nm, m.gguf, pre, (long long)l,
+                              "mlp_hyper_connection.input_mix_weight_up.weight",
+                              "hc_ffn_up.weight");
+        ffns.inject_w = src_l(nm, m.gguf, pre, (long long)l,
+                              "mlp_hyper_connection.block_inject_weight.weight",
+                              "hc_ffn_inject.weight");
         /* The rotated expert plane's input codes come out of this read, beside the plain ones
          * the shared arm takes, so the routed arm declares no quantiser of its own. */
         HyperConn::Config fcfg = m.hccfg;
@@ -1330,12 +1401,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The expert tap can be limited to selected layers (RADIANCE_CALIB_LAYERS), the MTP
          * layer below among them. The whole-expert placement m.moecfg.calib selects stays. */
         ms.cfg.calib        = m.moecfg.calib && calib_layer_on((int)l);
-        ms.router           = nm.ckpt("%s.%lld.mlp.gate.weight", pre, (long long)l);
-        RAD_ARCH_TRY(moe_expert_sources(b, nm, "layer",
-                                        nm.ckpt("%s.%lld.mlp.experts", pre, (long long)l), &ms));
+        ms.router = src_l(nm, m.gguf, pre, (long long)l, "mlp.gate.weight", "ffn_gate_inp.weight");
+        if (m.gguf) {
+            ms.experts_gate = nm.ckpt("blk.%lld.ffn_gate_exps.weight", (long long)l);
+            ms.experts_up   = nm.ckpt("blk.%lld.ffn_up_exps.weight", (long long)l);
+            ms.experts_down = nm.ckpt("blk.%lld.ffn_down_exps.weight", (long long)l);
+        } else {
+            RAD_ARCH_TRY(moe_expert_sources(b, nm, "layer",
+                                            nm.ckpt("%s.%lld.mlp.experts", pre, (long long)l), &ms));
+        }
         if (m.moecfg.n_ff_shared > 0) {
-            ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert", pre, (long long)l);
-            ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight", pre, (long long)l);
+            if (m.gguf) {
+                ms.shared_mlp_gate = nm.ckpt("blk.%lld.ffn_gate_shexp.weight", (long long)l);
+                ms.shared_mlp_up   = nm.ckpt("blk.%lld.ffn_up_shexp.weight", (long long)l);
+                ms.shared_mlp_down = nm.ckpt("blk.%lld.ffn_down_shexp.weight", (long long)l);
+                ms.shared_gate     = nm.ckpt("blk.%lld.ffn_gate_inp_shexp.weight", (long long)l);
+            } else {
+                ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert", pre, (long long)l);
+                ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight", pre,
+                                         (long long)l);
+            }
         }
         lay.mlp.ar_out_take = lay.hc_ffn.ar_take();
         lay.mlp.hr_in = fcfg.rotate != 0;
@@ -1397,11 +1482,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         HyperConn::Wire mixw{};
         mixw.h = m.b_h; mixw.x.x = m.a_x.x;       /* q/s deliberately absent */
         HyperConn::Src mixs{};
-        mixs.norm     = nm.ckpt("model.language_model.hyper_connection_mixer.hc_norm.weight");
-        mixs.mix_down = nm.ckpt("model.language_model.hyper_connection_mixer."
-                                "input_mix_weight_down.weight");
-        mixs.mix_up   = nm.ckpt("model.language_model.hyper_connection_mixer."
-                                "input_mix_weight_up.weight");
+        mixs.norm     = m.gguf ? nm.ckpt("output_hc_norm.weight")
+                               : nm.ckpt("model.language_model.hyper_connection_mixer."
+                                         "hc_norm.weight");
+        mixs.mix_down = m.gguf ? nm.ckpt("output_hc_down.weight")
+                               : nm.ckpt("model.language_model.hyper_connection_mixer."
+                                         "input_mix_weight_down.weight");
+        mixs.mix_up   = m.gguf ? nm.ckpt("output_hc_up.weight")
+                               : nm.ckpt("model.language_model.hyper_connection_mixer."
+                                         "input_mix_weight_up.weight");
         RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
     }
 

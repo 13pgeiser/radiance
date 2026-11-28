@@ -539,11 +539,38 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
                 ratio = v;
             }
         out->kv("qwen4exp.indexer_compress_ratio", fmt("%lld", (long long)ratio));
-        alias_i("embedding_length_per_layer_input", "qwen4exp.ple_embed_dim");
+        /* The GGUF's `embedding_length_per_layer_input` is the table's row width (one head's
+         * width), while the plugin's `ple_embed_dim` is the concatenated width of every head the
+         * gather reads per token. With `ngram - 1` blocks of `heads_per_ngram`, that is
+         * `(ngram - 1) * heads_per_ngram` rows of `embedding_length_per_layer_input` values. */
+        const int64_t ple_ngram = gi("ple.ngram_size", 0);
+        const int64_t ple_per = gi("ple.heads_per_ngram", 0);
+        const int64_t ple_heads = (ple_ngram > 0 ? ple_ngram - 1 : 0) * ple_per;
+        const int64_t ple_row = gi("embedding_length_per_layer_input", 0);
+        if (ple_heads > 0 && ple_row > 0)
+            out->kv("qwen4exp.ple_embed_dim",
+                    fmt("%lld", (long long)(ple_heads * ple_row)));
         alias_i("ple.ngram_size", "qwen4exp.ngram_size");
         alias_i("ple.heads_per_ngram", "qwen4exp.heads_per_ngram");
         alias_i("ple.eos_token_id", "qwen4exp.eos_token_id", -1);
         alias_i("ple.conv_kernel", "qwen4exp.ple_conv_kernel_size");
+        /* The hash's table is padded to 128 rows (its 320,001,446 prime rows are served as
+         * 320,001,536), and the first head's vocabulary size is the base the prime search starts
+         * from. The plugin derives the same sequence to size the table. */
+        out->kv("qwen4exp.make_ngram_vocab_size_divisible_by", "128");
+        if (const GgufKV* vs = g.find("ple.head_vocab_sizes"))
+            if (!vs->i.empty())
+                out->kv("qwen4exp.ngram_vocab_size_base", fmt("%lld", (long long)vs->i.front()));
+        /* The rotary width is stored as a count, not a fraction of the head. */
+        {
+            const int64_t rope_dims = gi("rope.dimension_count", 0);
+            if (rope_dims > 0 && m.head_dim > 0)
+                out->kv("text_config.rope_parameters.partial_rotary_factor",
+                        fmt("%.17g", (double)rope_dims / (double)m.head_dim));
+        }
+        /* The delta net's output gate is sigmoid in this family (the checkpoint's
+         * `output_gate_type`), and the GGUF does not carry the field. */
+        out->kv("output_gate_type", "sigmoid");
         /* The small integer arrays, as the comma-separated form the plugin's config reader
          * takes. The free-form pass below would only summarize them. */
         auto alias_list = [&](const char* gguf, const char* kv) {
