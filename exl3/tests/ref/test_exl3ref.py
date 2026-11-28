@@ -98,7 +98,7 @@ class Case:
 
     def __init__(self, name, op, rng, *, M, top_k, n_expert, rows, cols, rows_odd=None, cols_odd=None, two=True,
                  bits=4, codebook="mul1", drop=0.0, n_protect=0, a_dtype="f16", experts=None, x=None, h_rot=0,
-                 a_rot=0, classes=None, limit=None):
+                 a_rot=0, classes=None, limit=None, glu=None):
         """For prep_gu, `rows` is still the stacked experts' 2 * width (they carry suh.1); the op reads only `cols`.
         `classes`: four (rows, cols), one a class by number mod 4 -- the _mod4 form of `op` (`rows`, `cols` unused)."""
         if classes:
@@ -148,6 +148,8 @@ class Case:
             self.params["a_rot"] = a_rot
             if limit is not None:  # v8: the SwiGLU clamp (DeepSeek swiglu_limit)
                 self.params["limit"] = float(limit)
+            if glu is not None:  # v11: gated activation ("silu" or "gelu_tanh")
+                self.params["glu"] = glu
         if self.prep:  # prep_gu's own parameters: no N, no codebook, no flags
             self.params = {k: v for k, v in self.params.items() if k in PREP_KEYS}
         # gate_up's dn_suh tables: present with h_rot = 1 (None = that rule); `dn_nan` fills them with NaN, the
@@ -186,7 +188,8 @@ class Case:
         if self.gate_up:
             return X.gate_up(self.x, ex, self.sorted, self.off, self.n_expert, self.top_k, self.y_cols,
                              swap_suh=swap_suh, h_rot=hr, a_rot=self.a_rot,
-                             limit=self.params.get("limit", 0.0)).view(np.uint16)
+                             limit=self.params.get("limit", 0.0),
+                             glu=self.params.get("glu", "silu")).view(np.uint16)
         return X.down(self.x, ex, self.sorted, self.off, self.n_expert, self.y_cols, h_rot=hr)
 
     def zero_rows(self):
@@ -907,6 +910,10 @@ def refusals(args, rng, work):
            routing=True)
     refuse("too few table entries", "SHAPE", lambda c: c.params.update(n_expert=6) or
            c.__setattr__("off", np.concatenate([c.off, [c.off[-1]] * 2]).astype(np.int32)))
+    # glu (interface v11)
+    refuse("unknown glu", "DTYPE", lambda c: c.params.update(glu="gelu"))
+    refuse("glu on down", "INVAL", lambda c: c.params.update(glu="silu"), op="moe_exl3_down")
+    refuse("glu on prep_gu", "INVAL", lambda c: c.params.update(glu="silu"), op=PG)
     ok = True
     for i, (c, want, routing) in enumerate(cases):
         if routing and args.domain == "device":
@@ -957,7 +964,8 @@ def refusals(args, rng, work):
     for i, (name, want, mutate) in enumerate((
             ("gate_up_down N not a multiple of 256", "SHAPE", lambda g: g.params.update(N=384)),
             ("gate_up_down without codebook", "SCHEMA", lambda g: g.params.pop("codebook")),
-            ("gate_up_down dtype exl3k1", "DTYPE", lambda g: g.params.update(dtype="exl3k1")))):
+            ("gate_up_down dtype exl3k1", "DTYPE", lambda g: g.params.update(dtype="exl3k1")),
+            ("gate_up_down glu", "INVAL", lambda g: g.params.update(glu="silu")))):
         g = GdCase(gu, dn, f"refuse {name}")
         mutate(g)
         rc, _, rep = run(args, g, work / f"refuse_gd{i}")
@@ -1144,6 +1152,17 @@ def suite_cases(args, work):
              cols=2560, rows_odd=512),
         Case("down real tp2 384/256", "moe_exl3_down", rng, M=2, top_k=10, n_expert=16, rows=2560, cols=384,
              cols_odd=256),
+        # v11: glu (silu default or gelu_tanh)
+        Case("gate_up glu gelu_tanh", "moe_exl3_gate_up", rng, M=5, top_k=3, n_expert=6, rows=512, cols=256,
+             glu="gelu_tanh"),
+        Case("gate_up glu gelu_tanh h_rot 1", "moe_exl3_gate_up", rng, M=5, top_k=3, n_expert=6, rows=512, cols=256,
+             h_rot=1, glu="gelu_tanh"),
+        Case("gate_up glu gelu_tanh bf16 a", "moe_exl3_gate_up", rng, M=4, top_k=2, n_expert=4, rows=256, cols=256,
+             a_dtype="bf16", glu="gelu_tanh"),
+        Case("gate_up glu gelu_tanh limit 0.05", "moe_exl3_gate_up", rng, M=5, top_k=3, n_expert=6, rows=512, cols=256,
+             a_dtype="bf16", limit=0.05, glu="gelu_tanh"),
+        Case("gate_up glu silu", "moe_exl3_gate_up", rng, M=4, top_k=2, n_expert=4, rows=256, cols=256,
+             glu="silu"),
     ]
     for c in more:
         if c.name.startswith("gate_up one expert"):
@@ -1154,8 +1173,15 @@ def suite_cases(args, work):
             ok &= verdict(rep["shapes"][2]["rc"] == -18, f"{c.name}: opd_shape declines the empty class",
                           f"rc={rep['shapes'][2]['rc']}")
             continue
-        ok &= check_case(args, c, work / c.name.replace(" ", "_").replace("/", "_"))[0]
-    # v8 negative control: the small-limit cases must clip, or their match above proves nothing.
+        good, y = check_case(args, c, work / c.name.replace(" ", "_").replace("/", "_"))
+        ok &= good
+        if c.name == "gate_up glu silu" and y is not None:
+            c_absent = copy.copy(c)
+            c_absent.params = {k: v for k, v in c.params.items() if k != "glu"}
+            _, y_abs, _ = run(args, c_absent, work / "gate_up_glu_absent")
+            ok &= verdict(y_abs is not None and bool(np.array_equal(y, y_abs)),
+                          "gate_up glu silu matches absent glu bit-for-bit")
+    # v8 and v11 negative controls: the small-limit cases must clip, and gelu_tanh must differ from silu.
     for c in more:
         if c.gate_up and c.params.get("limit", 0.0) and c.params["limit"] < 1.0:
             lim = c.params.pop("limit")
@@ -1163,6 +1189,11 @@ def suite_cases(args, work):
             c.params["limit"] = lim
             ok &= verdict(bool(np.any(unclamped != c.expected())), f"{c.name}: the limit changes the output "
                           "(the clamp is exercised)")
+        if c.gate_up and c.params.get("glu") == "gelu_tanh":
+            c.params["glu"] = "silu"
+            silu_out = c.expected()
+            c.params["glu"] = "gelu_tanh"
+            ok &= verdict(bool(np.any(silu_out != c.expected())), f"{c.name}: gelu_tanh differs from silu")
     # EPI 1 (h_rot, interface v3): the h_rot 1 gate_up through every control, then the chains.
     gu, dn = chain_case(rng, "gate_up h_rot 1, two classes 3:2", M=9, top_k=4, n_expert=6, hidden=256, width=384,
                         width_odd=256, drop=0.1, n_protect=2)

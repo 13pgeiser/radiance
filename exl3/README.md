@@ -11,7 +11,7 @@ radiance-exl3 (Apache-2.0, `LICENSE` and `NOTICE` here), imported from
 | `kernels/exl3ref` | host reference library for the same ops (a reference: ranked last) |
 | `quantizers/exl3` | the `exl3` quantiser, which imports packed EXL3 planes into a `.rad` |
 | `common/` | the canonical EXL3 decode and plane layout, and their tests |
-| `include/` | interface headers: op schemas, operand positions, `EXL3_IFACE_VERSION` (10) |
+| `include/` | interface headers: op schemas, operand positions, `EXL3_IFACE_VERSION` (11) |
 
 `arch/common/exl3/` carries copies of `include/exl3_abi.h`, `include/exl3_encoding.h` and
 `common/exl3_decode.h` for the architecture plugins; ctest's `exl3_vendor_check` keeps them equal.

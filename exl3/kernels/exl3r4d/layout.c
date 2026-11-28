@@ -190,6 +190,7 @@ static int check(int gate_up, const RadParam* p, int n_p, int operand, const Rad
         /* down's own (unstacked) encoding, its "suh" plane, at the size gate_up's class implies; claimed in the same
          * form down's hook gives that weight */
         if (exl3_geom_parse(p, n_p, gate_up, exl3_geom_two_classes(p, n_p), &g) != RAD_OK) return RAD_E_SHAPE;
+        if (g.glu != EXL3_GLU_SILU) return RAD_E_DTYPE;
         if (c >= g.n_class || n_planes != 1 || !planes || planes[0].rank != 2) return RAD_E_SHAPE;
         exl3_plane_extents(g.rows[c], g.cols[c], q, &er, &ec);
         if (planes[0].shape[0] * planes[0].shape[1] != er * ec) return RAD_E_SHAPE;
@@ -210,6 +211,7 @@ static int check(int gate_up, const RadParam* p, int n_p, int operand, const Rad
     if (!exl3r4d_bits_ok(bits) || cb != EXL3_CB_MUL1 || stacked != (exl3_op_base(gate_up) != EXL3_DOWN))
         return RAD_E_DTYPE;
     if (exl3_geom_parse(p, n_p, gate_up, exl3_geom_two_classes(p, n_p), &g) != RAD_OK) return RAD_E_SHAPE;
+    if (g.glu != EXL3_GLU_SILU) return RAD_E_DTYPE;
     if (c >= g.n_class) return RAD_E_SHAPE;
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes ||
         strcmp(enc->plane[sel[0]].role, k_plane_name[q]) != 0)
