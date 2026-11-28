@@ -108,6 +108,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "qwen35moe", "exl3" }, { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
         { "qwen3asr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
+        { "qwen4exp", "gguf_ftype_15" },
         { "qwenimage21", "" },
         { "spark25", "" }, { "spark25", "w8a8_fwht128" }, { "sdxl", "" },
         { "unlimitedocr", "" }, { "wan", "" } };
