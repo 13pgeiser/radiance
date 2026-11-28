@@ -111,6 +111,32 @@ inline void split_q4_K(const uint8_t* blocks, int64_t nb, size_t bb, uint8_t* co
     m.flush();
 }
 
+/* block_q5_1: d f16 @0, m f16 @2, qh u32 @4, qs u8[16] @8. Value v is d * q + m, where the
+ * low four bits of q are qs[v % 16]'s low nibble (v < 16) or high nibble (v >= 16), and its
+ * fifth bit is bit v of qh. */
+inline void split_q5_1(const uint8_t* blocks, int64_t nb, size_t bb, uint8_t* const* row) {
+    Bits c(row[0]);
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* b = blocks + bb * i;
+        uint32_t qh;
+        std::memcpy(&qh, b + 4, 4);
+        for (int v = 0; v < 32; ++v) {
+            const uint8_t q = b[8 + (v & 15)];
+            const uint32_t code = (uint32_t)((v < 16 ? q & 15 : q >> 4) |
+                                             (((qh >> v) & 1u) << 4));
+            c.put(code, 5);
+        }
+        copy16(row[1], i, b);
+        /* Q5_1's m is added; the affine scheme's "min" is subtracted. Store -m, the sign bit
+         * flipped (an exception-free negation: m is finite). */
+        uint16_t mh;
+        std::memcpy(&mh, b + 2, 2);
+        const uint16_t nm = (uint16_t)(mh ^ 0x8000u);
+        copy16(row[2], i, (const uint8_t*)&nm);
+    }
+    c.flush();
+}
+
 /* block_q6_K: ql u8[128] @0, qh u8[64] @128, scales i8[16] @192, d f16 @208. In each 128 values,
  * quarter t of 32 takes its low four bits from ql[64n + l (+32 for odd t)] (the high nibble for
  * t >= 2) and its top two from bits 2t of qh[32n + l]. */
@@ -185,6 +211,9 @@ struct Type {
 };
 
 inline constexpr Type kTypes[] = {
+    { 7, { { "codes", RAD_U5, { 1, 1 } }, { "scale", RAD_F16, { 1, 32 } },
+           { "min", RAD_F16, { 1, 32 } } },
+      split_q5_1 },
     { 8, { { "codes", RAD_I8, { 1, 1 } }, { "scale", RAD_F16, { 1, 32 } } }, split_q8_0 },
     { 12,
       { { "codes", RAD_U4, { 1, 1 } }, { "scale", RAD_U6, { 1, 32 } },

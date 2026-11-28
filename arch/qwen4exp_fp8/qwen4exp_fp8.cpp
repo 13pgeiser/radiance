@@ -375,9 +375,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` (`Qwen3NextRMSNorm.forward` is
      * `_norm(x.float()) * (1.0 + weight.float())`, weight initialised to zeros); the delta net's
-     * gated output norm is plain `weight * x` (initialised to ones). Taken from the reference. */
-    g.wadd    = 1.0f;
-    g.wadd_qk = 1.0f;
+     * gated output norm is plain `weight * x` (initialised to ones). Taken from the reference.
+     *
+     * llama.cpp's GGUF conversion has already added the one: every norm it stores is the gain the
+     * graph multiplies by. The plugin reads those files directly, so its `wadd` is zero. */
+    g.wadd    = m.gguf ? 0.0f : 1.0f;
+    g.wadd_qk = m.gguf ? 0.0f : 1.0f;
 
     /* ---- the gated residual's geometry. */
     m.hccfg.hc      = meta_int2(meta, "qwen4exp.hc_count",   "hc_count",   0);
