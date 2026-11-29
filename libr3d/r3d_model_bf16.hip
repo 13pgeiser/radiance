@@ -1594,6 +1594,95 @@ static int binary_shim(const RadArgs* a, RadStream s, int mul) {
 
 extern "C" int r3d_rad_add(const RadArgs* a, RadStream s) { return binary_shim(a, s, 0); }
 extern "C" int r3d_rad_mul(const RadArgs* a, RadStream s) { return binary_shim(a, s, 1); }
+/* The activation read: bf16 widens to f32, an f32 operand is itself. */
+__device__ __forceinline__ float act_f32(uint16_t v) { return bf16_to_f32(v); }
+__device__ __forceinline__ float act_f32(float v) { return v; }
+
+// ref_mul_weight over an f32 weight (a layer scale kept f32): y = x * w, one row of n elements
+// broadcast down the rows, or with `w_step` 0 one element for the whole op.
+__global__ __launch_bounds__(kThreads) void mul_wf32_kernel(
+    const uint16_t* __restrict__ x, const float* __restrict__ w, uint16_t* __restrict__ y,
+    uint32_t n, uint32_t x_ld, uint32_t y_ld, uint32_t w_step) {
+    const uint32_t m = blockIdx.x;
+    const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    for (uint32_t i = threadIdx.x; i < n; i += kThreads)
+        yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * w[i * w_step]);
+}
+
+// ref_mul_weight into an f32 output (a layer scale on a branch about to join an f32 residual):
+// x bf16 or f32, the weight bf16 or f32, the product rounded once to f32. Flat, as the f32 binary.
+template <typename TX, typename TW>
+__global__ __launch_bounds__(kThreads) void mul_weight_f32_kernel(
+    const TX* __restrict__ x, const TW* __restrict__ w, float* __restrict__ y, uint32_t n,
+    uint32_t x_ld, uint32_t y_ld, uint32_t w_step, uint64_t total) {
+    for (uint64_t t = (uint64_t)blockIdx.x * kThreads + threadIdx.x; t < total;
+         t += (uint64_t)gridDim.x * kThreads) {
+        const uint64_t m = t / n;
+        const uint32_t i = (uint32_t)(t - m * n);
+        y[m * y_ld + i] = act_f32(x[m * x_ld + i]) * act_f32(w[(size_t)i * w_step]);
+    }
+}
+
+/* mul_weight: y = x * w, `w` a bf16 weight of one element (pitch -1, a scalar) or one row (pitch
+ * 0, broadcast down the rows). The f32 row (mul_weight_f32) writes an f32 `y` from a bf16 or f32
+ * `x`; the bf16 row a bf16 `y` from a bf16 `x`. */
+extern "C" int r3d_rad_mul_weight(const RadArgs* a, RadStream s) {
+    const RadTensor* X = r3d_opt(a, 0);
+    const RadTensor* W = r3d_opt(a, 1);
+    const RadTensor* Y = r3d_opt(a, 2);
+    if (!X || !W || !Y) return R3D_NO(RAD_E_INVAL);
+    const bool y_f32 = Y->dtype == RAD_F32;
+    if (y_f32 ? (X->dtype != RAD_BF16 && X->dtype != RAD_F32) : X->dtype != RAD_BF16)
+        return R3D_NO(RAD_E_DTYPE);
+    /* The weight bf16 or f32 (a layer scale a model keeps f32; libref reads either). */
+    if (W->dtype != RAD_BF16 && W->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
+    if (!y_f32 && Y->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
+    const long long n = r3d_geti_or(a, "n", r3d_dim(Y, (int)Y->rank - 1));
+    if (n <= 0) return R3D_NO(RAD_E_SHAPE);
+    long long M = 0, Mx = 0;
+    const long long y_ld = r3d_rows_pitch(Y, n, &M);
+    const long long x_ld = r3d_rows_pitch(X, n, &Mx);
+    if (y_ld < 0 || x_ld < 0) return R3D_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mx < M) return R3D_NO(RAD_E_SHAPE);
+    long long w_ld;
+    if (r3d_numel(W) == 1) w_ld = -1;
+    else if (r3d_numel(W) == n && r3d_contig(W)) w_ld = 0;
+    else return R3D_NO(RAD_E_SHAPE);
+    if (y_f32) {
+        const uint64_t total = (uint64_t)M * (uint64_t)n;
+        const dim3 grid((uint32_t)std::min<uint64_t>((total + kThreads - 1) / kThreads, 65536u));
+        const uint32_t ws = w_ld < 0 ? 0u : 1u;
+        const bool xf = X->dtype == RAD_F32, wf = W->dtype == RAD_F32;
+#define R3D_MWF(TX, TW)                                                                          \
+        R3D_KLAUNCH(R3D_KNAME(mul_weight_f32_kernel<TX, TW>), grid, dim3(kThreads),        \
+                           (hipStream_t)s, (const TX*)X->data, (const TW*)W->data,               \
+                           (float*)Y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, ws,     \
+                           total)
+        if (xf && wf)      R3D_MWF(float, float);
+        else if (xf)       R3D_MWF(float, uint16_t);
+        else if (wf)       R3D_MWF(uint16_t, float);
+        else               R3D_MWF(uint16_t, uint16_t);
+#undef R3D_MWF
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    if (W->dtype == RAD_F32) {
+        R3D_KLAUNCH(mul_wf32_kernel, dim3((uint32_t)M), dim3(kThreads), (hipStream_t)s,
+                           (const uint16_t*)X->data, (const float*)W->data, (uint16_t*)Y->data,
+                           (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, w_ld < 0 ? 0u : 1u);
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+    /* A one-row bf16 weight is the binary's broadcast row. A one-element weight is not: the
+     * binary kernel has no scalar read, so the scalar form is scale's kernel, which reads one
+     * bf16 element per block and multiplies every row by it. */
+    if (w_ld < 0)
+        return scale_launch(r3d_addr(X), r3d_addr(W), r3d_addr(Y), (int)M, (int)n,
+                            R3D_DT_BF16, (int)x_ld, (int)y_ld, 0, (long)(uintptr_t)s) == 0
+                   ? RAD_OK : RAD_E_DEVICE;
+    return r3d_mul_bf16(r3d_addr(X), r3d_addr(W), r3d_addr(Y), (int)M, (int)n, (int)x_ld, 0,
+                        (int)y_ld, 1, (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
 
 /* ------------------------------------------------------------------ cast
  * `from` and `to` are the selector's; the tensors' own dtypes are what the kernel moves. The

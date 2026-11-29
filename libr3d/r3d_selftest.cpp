@@ -379,6 +379,8 @@ static void check_shapes() {
         { "layernorm", { PI("M", 8), PI("n", 4096), PF("eps", 1e-5), PS("dtype", "bf16") } },
         { "add", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16") } },
         { "mul", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16") } },
+        { "mul_weight", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16"), PI("scalar", 0) } },
+        { "mul_weight", { PI("M", 8), PI("n", 4096), PS("dtype", "f32"), PI("scalar", 0) } },
         { "act_mul", { PI("M", 8), PI("n", 11008), PS("act", "silu"), PS("dtype", "bf16") } },
         { "silu", { PI("M", 8), PI("n", 11008), PS("dtype", "bf16") } },
         { "gelu", { PI("M", 8), PI("n", 11008), PS("dtype", "bf16") } },
@@ -3339,6 +3341,104 @@ static void check_rope_numerics() {
 #endif
 }
 
+
+/* ---- mul_weight, by value ---------------------------------------------------------------------
+ * Two rows, y = x * w with w one element or one row. The product is f32 rounded once, so libref's
+ * `mul_weight` on the same operands is the oracle and the output must be byte for byte equal: every
+ * shape (M, n), the scalar and one-row weight, a bf16 and an f32 weight, bf16 y from bf16 x, and
+ * f32 y from bf16 and f32 x. The row's own params choose the shape; the entry reads the operand
+ * dtypes, so both rows' accepted dtype pairs are covered here. */
+static void check_mul_weight_numerics() {
+    std::printf("== mul_weight, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: mul_weight is not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_mul_weight");
+    if (!fn) { fail("r3d_rad_mul_weight is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* k = ra(i);
+        if (k && k->op && !std::strcmp(k->op, "mul_weight") && k->launch) rk = k;
+    }
+    if (!rk) { skip("the reference declares no mul_weight launch"); dlclose(h); return; }
+
+    struct C { long long M, n; bool scalar, wf, yf, xf; };
+    for (const C& c : { C{ 1, 64, false, false, false, false }, C{ 1, 64, true, false, false, false },
+                        C{ 1, 64, false, true, false, false },  C{ 1, 64, true, true, false, false },
+                        C{ 5, 129, false, false, false, false }, C{ 5, 129, true, false, false, false },
+                        C{ 5, 129, false, true, false, false },  C{ 5, 129, true, true, false, false },
+                        C{ 3, 1000, false, false, false, false }, C{ 3, 1000, true, false, false, false },
+                        C{ 3, 1000, false, true, false, false },  C{ 3, 1000, true, true, false, false },
+                        C{ 1, 64, false, false, true, false }, C{ 1, 64, true, true, true, false },
+                        C{ 1, 64, false, false, true, true },  C{ 5, 129, true, false, true, false },
+                        C{ 5, 129, false, true, true, true },  C{ 3, 1000, true, true, true, false },
+                        C{ 3, 1000, false, false, true, true } }) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "mul_weight M %lld n %lld, %s weight %s, %s x, %s y",
+                      c.M, c.n, c.scalar ? "scalar" : "row", c.wf ? "f32" : "bf16",
+                      c.xf ? "f32" : "bf16", c.yf ? "f32" : "bf16");
+        const long long xn = c.M * c.n, wn = c.scalar ? 1 : c.n;
+        const size_t xeb = c.xf ? 4 : 2, web = c.wf ? 4 : 2, yeb = c.yf ? 4 : 2;
+        std::vector<uint8_t> xh((size_t)xn * xeb), wh((size_t)wn * web);
+        for (long long i = 0; i < xn; ++i) {
+            const float v = (float)(((i * 37) % 101) - 50) / 37.0f;
+            if (c.xf) ((float*)xh.data())[i] = v;
+            else      ((uint16_t*)xh.data())[i] = f32_to_bf16(v);
+        }
+        for (long long i = 0; i < wn; ++i) {
+            const float v = (float)(((i * 53) % 67) - 33) / 41.0f;
+            if (c.wf) ((float*)wh.data())[i] = v;
+            else      ((uint16_t*)wh.data())[i] = f32_to_bf16(v);
+        }
+        std::vector<RadParam> p = { pi("M", c.M), pi("n", c.n), ps("dtype", c.yf ? "f32" : "bf16"),
+                                    pi("scalar", c.scalar ? 1 : 0) };
+        auto make = [&](Dev& dv, RadTensor* t) {
+            const uint32_t xdt = c.xf ? RAD_F32 : RAD_BF16;
+            const uint32_t wdt = c.wf ? RAD_F32 : RAD_BF16;
+            const uint32_t ydt = c.yf ? RAD_F32 : RAD_BF16;
+            t[0] = dense(dv.put(xh.data(), xh.size()), xdt, c.M, c.n);
+            t[1] = c.scalar ? vec(dv.put(wh.data(), wh.size()), wdt, 1)
+                            : vec(dv.put(wh.data(), wh.size()), wdt, c.n);
+            std::vector<uint8_t> yh((size_t)xn * yeb, 0x5a);
+            t[2] = dense(dv.put(yh.data(), yh.size()), ydt, c.M, c.n);
+        };
+        Dev d1, d2;
+        RadTensor t1[3], t2[3];
+        make(d1, t1); make(d2, t2);
+        RadArgs a1{ t1, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int ret = fn(&a1, nullptr);
+        hipDeviceSynchronize();
+        if (ret != 0) { fail("%s: the launch returned %d", what, ret); continue; }
+        RadArgs a2{ t2, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = rk->launch(&a2, nullptr);
+        if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+        const size_t ybytes = (size_t)xn * yeb;
+        std::vector<uint8_t> got(ybytes), want(ybytes);
+        hipMemcpy(got.data(), t1[2].data, ybytes, hipMemcpyDeviceToHost);
+        hipMemcpy(want.data(), t2[2].data, ybytes, hipMemcpyDeviceToHost);
+        if (!std::memcmp(got.data(), want.data(), ybytes)) { ok("%s: exact", what); continue; }
+        long long first = -1;
+        for (long long i = 0; i < xn && first < 0; ++i) {
+            const uint32_t a = c.yf ? ((const uint32_t*)got.data())[i] : ((const uint16_t*)got.data())[i];
+            const uint32_t b = c.yf ? ((const uint32_t*)want.data())[i] : ((const uint16_t*)want.data())[i];
+            if (a != b) first = i;
+        }
+        fail("%s: the first of %lld differs at %lld", what, xn, first);
+    }
+    dlclose(h);
+#endif
+}
+
 /* ---- iota, by value ----------------------------------------------------------------------------
  * The row writes an i32 range. libref's iota is the oracle: the same params, its host kernel, and
  * the two vectors compared byte for byte (the op has no rounding), over n at one element, a
@@ -4072,6 +4172,7 @@ int main(int argc, char** argv) {
         check_conv_numerics();
         check_rope_numerics();
         check_index_ops_numerics();
+        check_mul_weight_numerics();
         check_gemm_nt_bias_numerics();
     check_attn_depth();
         check_i8a8_numerics();

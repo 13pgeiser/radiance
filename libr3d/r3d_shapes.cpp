@@ -186,6 +186,16 @@ int r3d_shape_act_mul(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     return binary_shape(p, n_p, operand, out);
 }
 
+/* mul_weight: y = x * w, `w` one element with `scalar`, else one row of n (a per-channel gain). The
+ * weight's dtype is the activation's, as libref describes it. */
+int r3d_shape_mul_weight(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t wn = gi(p, n_p, "scalar", 0) ? 1 : n;
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, 1, wn), opd(D, M, n) };  /* x, w, y */
+    R3D_PICK(list);
+}
+
 /* x -> y, one dtype to another. Operand dtypes come from `from` and `to`; an unparseable spelling
  * falls back to f32, the widest it could mean. */
 int r3d_shape_cast(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

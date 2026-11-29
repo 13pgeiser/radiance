@@ -111,6 +111,17 @@ static const RadOperandSpec oBinary[] = { { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD
                                           { "y", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 
+/* `scalar` 1 says `w` is one element rather than one row, for the shape description; the shim
+ * reads it off the operand. */
+static const RadParamSpec pMulWeight[] = {
+    P_INT("M"), P_INT("n"), P_STR("dtype"), P_INTO("scalar"),
+};
+static const RadOperandSpec oMulWeight[] = {
+    { "x", RAD_OPD_IN,     0 },
+    { "w", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
+
 static const RadParamSpec pActMul[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
 
 static const RadParamSpec pCast[] = { P_INT("M"), P_INT("n"), P_STR("from"), P_STR("to") };
@@ -751,6 +762,9 @@ static const RadOpSchema kSchemas[] = {
            "y = a + b. `b` carrying exactly n elements against an output of M rows broadcasts "
            "along rows, and nothing else broadcasts at all. With `div`, y = rd(rd(a + b) / div)."),
     SCHEMA("mul", pMnDtype, oBinary, "y = a * b, with the same one broadcast rule as `add`."),
+    SCHEMA("mul_weight", pMulWeight, oMulWeight,
+           "y = x * w, `w` a WEIGHT of one element (a scalar for the whole output) or of one row "
+           "(broadcast down the rows): a learned gain on an activation. f32 product, rounded once."),
     SCHEMA("act_mul", pActMul, oBinary,
            "y = act(a) * b over two [M, n] operands, `act` naming silu, gelu (the exact erf form), "
            "gelu_tanh, sigmoid or quick_gelu. The feed-forward's gated middle."),
@@ -1339,6 +1353,10 @@ static int64_t gemm_scratch(const RadParam* p, int n_p) {
 /* bf16 elementwise, norms and the GEMMs: rows of an even width, so a lane owns a pair. */
 static const RadConstraint cBf16Row[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
 static const RadConstraint cF32Row[]   = { C_IN("dtype", "f32"), C_DIV("n", 2) };
+/* mul_weight's rows have a tail path and no pair load, so any n; the weight is bf16 or f32 and is
+ * read off the operand, so the constraint only pins the activation's dtype. */
+static const RadConstraint cMulWeightBf16[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cMulWeightF32[]  = { C_IN("dtype", "f32") };
 static const RadConstraint cNormBf16[] = { C_IN("dtype", "bf16"), C_DIV("n", 2),
                                            C_GE("n", 2) };
 static const RadConstraint cNormF32[]  = { C_IN("dtype", "f32"), C_DIV("n", 2), C_GE("n", 2) };
@@ -1839,6 +1857,25 @@ static const RadKernelInfo kKernels[] = {
   ROW(cF32Row), NOTUNE,
   nullptr, nullptr, r3d_rad_mul, nullptr, nullptr, nullptr,
   r3d_shape_mul },
+
+{ "mul_weight_bf16", "mul_weight", "elem",
+  "activation times a learned scalar or one-row gain",
+  "any n; the weight is one element or exactly n",
+  "bf16 in and out, a bf16 or f32 weight, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cMulWeightBf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_mul_weight, nullptr, nullptr, nullptr,
+  r3d_shape_mul_weight },
+
+{ "mul_weight_f32", "mul_weight", "elem",
+  "activation times a learned scalar or one-row gain into an f32 output (a layer scale on a "
+  "branch joining an f32 residual)",
+  "any n; the weight is one element or exactly n",
+  "bf16 or f32 in, a bf16 or f32 weight, f32 out, the product rounded once",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cMulWeightF32), NOTUNE,
+  nullptr, nullptr, r3d_rad_mul_weight, nullptr, nullptr, nullptr,
+  r3d_shape_mul_weight },
 
 /* The casts, one row per pair the engine issues. bf16 to f32 and back is the residual stream's
  * width change; i64 to f32 is a position table read by a rotary; the integer pairs move token ids

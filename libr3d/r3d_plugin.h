@@ -118,6 +118,7 @@ int r3d_rad_rmsnorm       (const RadArgs* a, RadStream s);
 int r3d_rad_layernorm     (const RadArgs* a, RadStream s);
 int r3d_rad_add           (const RadArgs* a, RadStream s);
 int r3d_rad_mul           (const RadArgs* a, RadStream s);
+int r3d_rad_mul_weight    (const RadArgs* a, RadStream s);
 int r3d_rad_cast          (const RadArgs* a, RadStream s);
 int r3d_rad_silu          (const RadArgs* a, RadStream s);
 int r3d_rad_gelu          (const RadArgs* a, RadStream s);
@@ -299,6 +300,7 @@ int r3d_shape_gelu            (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_sigmoid         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_softmax         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_scale           (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_mul_weight      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_fill            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_cu_repeat       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
