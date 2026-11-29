@@ -265,6 +265,10 @@ int r3d_shape_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     const RadOpdDesc list[] = {
         opd_idx(M, M),          /* positions: explicit bound, it is the first operand */
         opd(D, M, rot)          /* cos_sin: cos in the first half, sin in the second */
+    };
+    R3D_PICK(list);
+}
+
 /* qk_norm_rope_gate: the [q|gate] projection (absent at n_head 0, the K-only form), k, the
  * [rows, rot] cos/sin plane (a position is a lookup into it, so its row count bounds the draw),
  * positions, the q and k gains (f32), and the three outputs. `gate_out` is left absent. */

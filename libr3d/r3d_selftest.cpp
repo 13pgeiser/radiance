@@ -2779,8 +2779,8 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "moe_router_sigmoid_topk")) ? 19
         : (0 == std::strcmp(k->name, "moe_gather")) ? 21
         : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22
-        : (0 == std::strcmp(k->name, "logits_gemm_i8")) ? 25 : 2;
-        : (0 == std::strcmp(k->name, "moe_gemm_i8a8")) ? 25 : 2;
+        : (0 == std::strcmp(k->name, "logits_gemm_i8")) ? 25
+        : (0 == std::strcmp(k->name, "moe_gemm_i8a8")) ? 26 : 2;
     if (hand == 2) { skip("no operand description, so no buffers to build"); return 0; }
     const RadOpSchema* s = find_schema(k->op);
     if (!s) { fail("no schema for '%s'", k->op); return 1; }
@@ -2814,7 +2814,7 @@ static int run_row(int i) {
                         : hand == 21 ? build_moe_gather(c, s, 0)
                         : hand == 22 ? build_moe_gemm_w4a8(c, s)
                         : hand == 25 ? build_logits_i8(c, s)
-                        : hand == 25 ? build_moe_gemm_i8a8(c, s)
+                        : hand == 26 ? build_moe_gemm_i8a8(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
         goto launched;
@@ -3658,6 +3658,10 @@ static void check_rope_table_numerics() {
             if (moved) fail("%s: %lld values of unnamed rows moved", what, moved);
             else ok("%s: unnamed rows kept, byte for byte", what);
         }
+    }
+#endif
+}
+
 /* ---- qk_norm_rope_gate, byte for byte against the unfused chain ------------------------------
  * The oracle is libr3d's own rmsnorm row on the device (the gain is `w + wadd`, f32) for the q and k
  * heads, then the rotation on the host from the norm's bf16 output and the same f32 cos/sin table
@@ -3914,6 +3918,10 @@ static void check_qk_norm_rope_gate_kv_store_i8_numerics() {
                  "row offset %lld of %lld)", what, bad_k, bad_q, bad_g, bad_c, first,
                  first < 0 ? -1LL : first % row, row);
         else ok("%s: q, k, gate and the cache byte for byte", what);
+    }
+#endif
+}
+
 /* ---- moe_gemm_q dtype i8a8, bit for bit against a host mirror --------------------------------------
  * int8 activation (an f32 scale per (row, 128 of K)) against int8 experts (a bf16 scale per (row, 128
  * of K)), forty sorted rows over four experts whose runs are 7, 12, 0 and 21 rows long, so runs cross
@@ -4152,24 +4160,6 @@ static void check_attn_depth() {
  * the gate half second, as gated attention hands it over; the chain reads a contiguous copy. */
 static void check_gate_had_numerics() {
     std::printf("== gate_had_quant_i8g against act + mul + had_quant_act_i8g, by value\n");
-/* ---- logits_gemm_i8, by value ----------------------------------------------------------------
- * relayout then gemm against a host reference: logits[m][n] = sum over the 128-column groups g of
- * scale[n][g] * sum_k x[m][k] * code[n][k], in double. libref has no int8 head, so this is the
- * oracle. The kernel decodes a code and its scale exactly and accumulates in fp32, so the two
- * differ only by summation order: tolerance 1e-3 on the relative L2 error per case (a wrong scale
- * offset, row stride or tail handling lands near 1, so 1e-3 separates them). M covers the matvec
- * (M < 4), the wave-matrix tile (4..64), and the six-tile band (65..96); N is not a multiple of
- * the 64-column tile in several cases. The first case also checks the stored bytes. */
-static void check_logits_i8_numerics() {
-    std::printf("== logits_gemm_i8, relayout and gemm by value\n");
-/* ---- gdn_conv_recurrent_update_had, by value -----------------------------------------------------
- * The plain row and had_quant_act_i8g run in sequence must produce the same bytes as the fused
- * `_had` row, over the same inputs: the bf16 `o`, the i8 codes and their f32 group scales, and
- * the recurrent and conv states the update mutates. All three cases come from the same builder,
- * which seeds its own generator, so nothing differs but the path. The third case omits `o` and
- * goes through the shim's scratch. */
-static void check_gdn_conv_recurrent_had_numerics() {
-    std::printf("== gdn_conv_recurrent_update_had against the plain row + had_quant_act_i8g, by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: not run");
 #else
@@ -4379,6 +4369,10 @@ static void check_rms_had_numerics() {
         RadArgs a{ t, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
         const int rc = ffn(&a, nullptr);
         if (rc != 0) ok("n 256 is refused (rc %d)", rc); else fail("n 256 was accepted");
+    }
+#endif
+}
+
 /* ---- attn_paged decode over the int8 cache at head_dim 256, by value -----------------------------
  * The rows attn_decode_h256_gqa{6,8}_i8 against a host mirror of the reference (scores and sums in
  * double; a value is its int8 code times its f16 scale, K's then V's, as libref's kv_i8_scale reads
@@ -4493,6 +4487,24 @@ static void check_attn_decode_h256_i8() {
             hipMemcpy(got.data(), t[7].data, got.size() * 2, hipMemcpyDeviceToHost);
             compare(what, ref, got, 5e-3);
         }
+    }
+#endif
+}
+
+/* ---- logits_gemm_i8, by value ----------------------------------------------------------------
+ * relayout then gemm against a host reference: logits[m][n] = sum over the 128-column groups g of
+ * scale[n][g] * sum_k x[m][k] * code[n][k], in double. libref has no int8 head, so this is the
+ * oracle. The kernel decodes a code and its scale exactly and accumulates in fp32, so the two
+ * differ only by summation order: tolerance 1e-3 on the relative L2 error per case (a wrong scale
+ * offset, row stride or tail handling lands near 1, so 1e-3 separates them). M covers the matvec
+ * (M < 4), the wave-matrix tile (4..64), and the six-tile band (65..96); N is not a multiple of
+ * the 64-column tile in several cases. The first case also checks the stored bytes. */
+static void check_logits_i8_numerics() {
+    std::printf("== logits_gemm_i8, relayout and gemm by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
     auto fn = (Launch)dlsym(g_h, "r3d_rad_logits_gemm_i8");
     if (!fn) { fail("r3d_rad_logits_gemm_i8 is missing"); return; }
     int ndev = 0;
@@ -4561,6 +4573,21 @@ static void check_attn_decode_h256_i8() {
         if (nonfinite == 0 && rel <= 1e-3) ok("%s: rel_l2 %.2e", what, rel);
         else fail("%s: rel_l2 %.2e (tolerance 1e-3), %lld non-finite of %zu", what, rel, nonfinite, y.size());
     }
+#endif
+}
+
+/* ---- gdn_conv_recurrent_update_had, by value -----------------------------------------------------
+ * The plain row and had_quant_act_i8g run in sequence must produce the same bytes as the fused
+ * `_had` row, over the same inputs: the bf16 `o`, the i8 codes and their f32 group scales, and
+ * the recurrent and conv states the update mutates. All three cases come from the same builder,
+ * which seeds its own generator, so nothing differs but the path. The third case omits `o` and
+ * goes through the shim's scratch. */
+static void check_gdn_conv_recurrent_had_numerics() {
+    std::printf("== gdn_conv_recurrent_update_had against the plain row + had_quant_act_i8g, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
     const RadKernelInfo* kp = nullptr;
     const RadKernelInfo* kh = nullptr;
     for (int i = 0; i < rows(); ++i) {
@@ -5199,13 +5226,13 @@ int main(int argc, char** argv) {
     check_attn_depth();
     check_attn_decode_h256_i8();
         check_i8a8_numerics();
-        check_rms_had_numerics();
-        check_gate_had_numerics();
         check_qk_norm_rope_gate_kv_store_i8_numerics();
         check_kv_store_i8_numerics();
+        check_rms_had_numerics();
+        check_gate_had_numerics();
         check_qk_norm_rope_gate_numerics();
-        check_logits_i8_numerics();
         check_gdn_conv_recurrent_had_numerics();
+        check_logits_i8_numerics();
         check_gemm_device_weight();
 
         const int n = rows();
