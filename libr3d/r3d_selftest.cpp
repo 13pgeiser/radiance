@@ -468,6 +468,7 @@ static void check_shapes() {
         { "quant_cols_fp8", { PI("M", 32), PI("n", 128), PS("dtype", "bf16") } },
         { "had_quant_act_i8g", { PI("M", 8), PI("n", 128), PI("group", 128), PS("dtype", "bf16") } },
         { "had_quant_act_i8g", { PI("M", 8), PI("n", 7680), PI("group", 128), PS("dtype", "bf16") } },
+        { "had_quant_act_i8g", { PI("M", 8), PI("n", 6144), PI("group", 256), PS("dtype", "bf16") } },
         { "gated_had_quant_i8g", { PI("M", 8), PI("n", 128), PI("group", 128), PS("dtype", "bf16") } },
         { "rmsnorm_quant_i8", { PI("M", 8), PI("n", 128), PF("eps", 1e-6), PS("dtype", "bf16") } },
         { "gate_had_quant_i8g", { PI("M", 8), PI("n", 256), PI("group", 128), PS("dtype", "bf16") } },
@@ -4835,20 +4836,23 @@ static void check_i8a8_numerics() {
     uint32_t st = 0x18A8u;
     auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
 
-    for (long long n : { 128LL, 2048LL, 7680LL }) {
-        const long long M = 3, G = n / 128;
+    struct HG { long long n, grp; };
+    for (const HG& hg : { HG{128, 128}, HG{2048, 128}, HG{7680, 128}, HG{256, 256}, HG{2048, 256},
+                          HG{7680, 256} }) {
+        const long long n = hg.n, GW = hg.grp;
+        const long long M = 3, G = n / GW;
         char what[96];
-        std::snprintf(what, sizeof(what), "had_quant_act_i8g, n %lld, group 128, 3 rows", n);
+        std::snprintf(what, sizeof(what), "had_quant_act_i8g, n %lld, group %lld, 3 rows", n, GW);
         std::vector<uint16_t> x((size_t)(M * n));
         for (size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(rnd() * ((i % 97) == 0 ? 40.0f : 3.0f));
-        if (G > 1) for (long long i = 0; i < 128; ++i) x[(size_t)(n + 128 + i)] = 0;   /* row 1, group 1: all zero */
+        if (G > 1) for (long long i = 0; i < GW; ++i) x[(size_t)(n + GW + i)] = 0;   /* row 1, group 1: all zero */
         std::vector<int8_t> q0((size_t)(M * n), (int8_t)0x55);
         std::vector<float> s0((size_t)(M * G), -1.0f);
         Dev dv;
         RadTensor t[3] = { dense(dv.put(x.data(), x.size() * 2), RAD_BF16, M, n),
                            dense(dv.put(q0.data(), q0.size()), RAD_I8, M, n),
                            dense(dv.put(s0.data(), s0.size() * 4), RAD_F32, M, G) };
-        std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+        std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", GW), ps("dtype", "bf16") };
         RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
         const int rc = qfn(&a, nullptr);
         hipDeviceSynchronize();
@@ -4860,23 +4864,26 @@ static void check_i8a8_numerics() {
         long long off1 = 0, worse = 0, sbad = 0;
         for (long long r = 0; r < M; ++r)
             for (long long g = 0; g < G; ++g) {
-                float v[128];
-                for (int i = 0; i < 128; ++i) v[i] = bf16_to_f32(x[(size_t)(r * n + g * 128 + i)]);
-                for (int h = 1; h < 128; h <<= 1)
-                    for (int i = 0; i < 128; i += 2 * h)
-                        for (int j = i; j < i + h; ++j) {
-                            const float u = v[j], w = v[j + h];
-                            v[j] = u + w; v[j + h] = u - w;
-                        }
+                float v[256];
+                for (long long i = 0; i < GW; ++i) v[i] = bf16_to_f32(x[(size_t)(r * n + g * GW + i)]);
+                for (long long hb = 0; hb < GW / 128; ++hb) {   /* each half rotated on its own */
+                    float* w = v + hb * 128;
+                    for (int h = 1; h < 128; h <<= 1)
+                        for (int i = 0; i < 128; i += 2 * h)
+                            for (int j = i; j < i + h; ++j) {
+                                const float u = w[j], z = w[j + h];
+                                w[j] = u + z; w[j + h] = u - z;
+                            }
+                }
                 float amax = 0.0f;
-                for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(v[i]));
+                for (long long i = 0; i < GW; ++i) amax = std::max(amax, std::fabs(v[i]));
                 const float want = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f, inv = 1.0f / want;
                 if (sc[(size_t)(r * G + g)] != want) ++sbad;
-                for (int i = 0; i < 128; ++i) {
+                for (long long i = 0; i < GW; ++i) {
                     float c = v[i] * inv;
                     c = c > 127.0f ? 127.0f : (c < -127.0f ? -127.0f : c);
                     const long long d = std::llabs((long long)std::nearbyint(c) -
-                                                   (long long)q[(size_t)(r * n + g * 128 + i)]);
+                                                   (long long)q[(size_t)(r * n + g * GW + i)]);
                     if (d == 1) ++off1; else if (d > 1) ++worse;
                 }
             }

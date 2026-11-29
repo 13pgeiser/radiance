@@ -53,25 +53,33 @@ __device__ __forceinline__ float wave_max_f(float v) {
     return v;
 }
 
+template <int SUB>
 __global__ __launch_bounds__(kWave) R3D_WAVES(8) void had_quant_act_i8g_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n,
     uint32_t ngrp) {
     constexpr int HAD = 128, VPL = HAD / 32;
     const uint32_t g = blockIdx.x, row = blockIdx.y, lane = threadIdx.x & 31;
-    const size_t at = (size_t)row * n + (size_t)g * HAD + lane * VPL;
+    const size_t at = (size_t)row * n + (size_t)g * (HAD * SUB) + lane * VPL;
 
-    float v[VPL];
+    float v[SUB][VPL];
 #pragma unroll
-    for (int j = 0; j < VPL; ++j) v[j] = ld_bf(x + at, (uint32_t)j);
-    r3d_fwht_wave<HAD>(v, lane);
+    for (int h = 0; h < SUB; ++h) {
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) v[h][j] = ld_bf(x + at + h * HAD, (uint32_t)j);
+        r3d_fwht_wave<HAD>(v[h], lane);      /* each 128-wide half rotated on its own */
+    }
     float m = 0.0f;
 #pragma unroll
-    for (int j = 0; j < VPL; ++j) m = fmaxf(m, fabsf(v[j]));
-    m = wave_max_f(m);
+    for (int h = 0; h < SUB; ++h)
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) m = fmaxf(m, fabsf(v[h][j]));
+    m = wave_max_f(m);                                           /* amax over the pair */
     const float sc = m > 0.0f ? m * (1.0f / kTopI8) : 1.0f;      /* libref's q8_group */
     const float inv = 1.0f / sc;
     if (lane == 0) s[(size_t)row * ngrp + g] = sc;
-    *(uint32_t*)(q + at) = i8_codes4(v, inv);                    /* row-major */
+#pragma unroll
+    for (int h = 0; h < SUB; ++h)
+        *(uint32_t*)(q + at + h * HAD) = i8_codes4(v[h], inv);   /* row-major */
 }
 
 }  // namespace
@@ -91,14 +99,20 @@ int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s)
     if (r3d_rows_of(x, &M, &K) != 0) return R3D_NO(RAD_E_INVAL);
     if (K <= 0 || K % 4) return R3D_NO(RAD_E_SHAPE);
     const long long grp = r3d_geti_or(a, "group", 128);
-    if (grp != 128 || K % 128) return R3D_NO(RAD_E_SHAPE);    // whole 128-wide groups
-    const long long G = K / 128;
+    if ((grp != 128 && grp != 256) || K % grp) return R3D_NO(RAD_E_SHAPE);   // 128, or IQ8R's 256
+    const long long G = K / grp;
     if (M <= 0 || r3d_numel(q) < M * K || r3d_numel(sc) < M * G)
         return R3D_NO(RAD_E_SHAPE);
 
     dim3 grid((unsigned)G, (unsigned)M), blk(kWave);
-    R3D_KLAUNCH(had_quant_act_i8g_kernel, grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(x),
-                (uint8_t*)r3d_wp(q), (float*)r3d_wp(sc), (uint32_t)K, (uint32_t)G);
+    if (grp == 256)
+        R3D_KLAUNCH(R3D_KNAME(had_quant_act_i8g_kernel<2>), grid, blk, (hipStream_t)s,
+                    (const uint16_t*)r3d_p(x), (uint8_t*)r3d_wp(q), (float*)r3d_wp(sc),
+                    (uint32_t)K, (uint32_t)G);
+    else
+        R3D_KLAUNCH(R3D_KNAME(had_quant_act_i8g_kernel<1>), grid, blk, (hipStream_t)s,
+                    (const uint16_t*)r3d_p(x), (uint8_t*)r3d_wp(q), (float*)r3d_wp(sc),
+                    (uint32_t)K, (uint32_t)G);
     return (int)hipGetLastError();
 }
 

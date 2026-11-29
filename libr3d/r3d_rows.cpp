@@ -1558,6 +1558,9 @@ static const RadConstraint cGateHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("g
                                                   C_DIV("n", 128) };
 static const RadConstraint cRmsHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                  C_DIV("n", 128), C_GE("n", 384) };
+/* IQ8R's group (15a-15e): the rotated int8 producers at one scale per 256 columns. */
+static const RadConstraint cHadQuantI8gWide[] = { C_IN("dtype", "bf16"), C_EQ("group", 256),
+                                                  C_DIV("n", 256) };
 /* Not `C_IN("act", "silu sigmoid")`: `act` is optional on the op (a graph may carry libref's
  * integer `mode` instead, and libref defaults to silu), so a band with neither would match no row.
  * The shim reads `act`, then `mode`, then defaults to silu, and refuses gelu, which this unit has no
@@ -2321,6 +2324,18 @@ static const RadKernelInfo kKernels[] = {
   "bf16 in, int8 codes (row-major), f32 scale per group",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r3d_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_had_quant_act_i8g },
+
+{ "had_quant_act_iq8r", "had_quant_act_i8g", "quant",
+  "had_quant_act_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, "
+  "one int8 scale for the pair",
+  "group 256, n a multiple of it: one wave a (row, group) runs both halves' FWHTs in straight-line "
+  "code (DPP stays out of a loop); the scale is amax / 127 over the pair (1 for an all-zero group), "
+  "libref's had_quant_act_q8 at rot_cap 128",
+  "bf16 in, int8 codes (row-major), f32 scale per 256 columns",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cHadQuantI8gWide), NOTUNE,
   nullptr, nullptr, r3d_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
   r3d_shape_had_quant_act_i8g },
 
