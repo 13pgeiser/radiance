@@ -145,6 +145,7 @@ struct AttnGatedQ {
     rad_op     op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op     op_attn = 0, op_kv_store = 0, op_gq = 0;
     rad_op     op_attn_gq = 0;          /* attn_paged + gate_quant_fp8 or gate_had_quant_i8g */
+    rad_op     op_attn_gq_dense = 0;    /* dense attn_paged + gate_had_quant_i8g (when supported) */
     /* Tree verification (rad_drafter_tree): `attn_paged_tree` over a step's decode rows, which
      * honours RadBatch::spec_parent. Declared only when `tree` is set before declare; 0 where no
      * library serves it, which the architecture reads as "no trees". */
@@ -577,6 +578,28 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
             RAD_ARCH_TRY(rad_op_writes(b, op_attn_gq, wr, 3));
         }
     }
+    if (op_attn && !(qsa_sel && qsa_sequ) && !g.w_bf16 && w.attn.q8_rot &&
+        w.attn.cg() == RAD_SCALE_GROUP && rad_op_declared(b, "attn_paged_gate_had_quant")) {
+        op_attn_gq_dense = RAD_OP(b, "attn_paged_gate_had_quant",
+                            RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+                                       RAD_INT("head_dim", g.head_dim),
+                                       RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                       RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                       RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                       RAD_INT("max_seqs", g.max_seqs),
+                                       RAD_INT("max_ctx", g.max_ctx),
+                                       RAD_STR("q_dtype", g.dtype),
+                                       RAD_STR("kv_dtype", g.kv_dtype),
+                                       RAD_INT("group", RAD_SCALE_GROUP),
+                                       RAD_STR("act", "sigmoid")),
+                            RAD_NOWEIGHTS);
+        if (op_attn_gq_dense) {
+            const rad_buf rd[2] = { w.q, w.qg };
+            const rad_buf wr[3] = { w.attn.x, w.attn.cq(), w.attn.cs() };
+            RAD_ARCH_TRY(rad_op_reads (b, op_attn_gq_dense, rd, 2));
+            RAD_ARCH_TRY(rad_op_writes(b, op_attn_gq_dense, wr, 3));
+        }
+    }
 
     /* qwen4exp_lora: self_attn.o_proj is a LoRA module kind. Over a rotated int8 container
      * it runs as a plain bf16 GEMM over the kernel-relaid weight view (LinearQ::plain_bf16_view)
@@ -816,6 +839,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         return by_table ? praw(used + off, RAD_I32, rows) : brow_slice(qsa_sequ, off, rows, 1);
     };
     const bool gated = sparse && op_attn_gq;
+    bool dense_gated = false;
     /* A streamed group's selection, per launch: make the rows' blocks resident and rewrite `sel`
      * as ring slots, after this layer's store (a block copied in from the mirror must carry this
      * step's tokens) and before the attention. A pass on the stage view leaves `sel` as block ids
@@ -936,18 +960,55 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
             const int64_t P = batch->n_seq - D;
             if (tree_step) tree_rows();
-            else
-            RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
-                        brows(w.q, DT), kv_cache(kv, layer),
-                        praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
-                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
-                        brows(w.attn.x, DT));
-            RAD_ISSUE_N(c, op_attn, g.max_tok,
+            else if (op_attn_gq_dense) {
+                RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len_decode,
+                            brows(w.q, DT), kv_cache(kv, layer),
+                            praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                            brows(w.attn.x, DT),
+                            bcol(w.qg, g.head_dim, g.head_dim, DT),
+                            brows(w.attn.cq(), DT), brows(w.attn.cs(), DT));
+                RAD_ISSUE_N(c, op_attn_gq_dense, g.max_tok,
+                            brows(w.q, T), kv_cache(kv, layer),
+                            praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                            praw(used ? used + D : nullptr, RAD_I32, P),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                            brows(w.attn.x, T),
+                            bcol(w.qg, g.head_dim, g.head_dim, T),
+                            brows(w.attn.cq(), T), brows(w.attn.cs(), T));
+                dense_gated = true;
+            } else {
+                RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
+                            brows(w.q, DT), kv_cache(kv, layer),
+                            praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                            brows(w.attn.x, DT));
+                RAD_ISSUE_N(c, op_attn, g.max_tok,
+                            brows(w.q, T), kv_cache(kv, layer),
+                            praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                            praw(used ? used + D : nullptr, RAD_I32, P),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                            brows(w.attn.x, T));
+            }
+            if (tree_step) {
+                RAD_ISSUE_N(c, op_attn, g.max_tok,
+                            brows(w.q, T), kv_cache(kv, layer),
+                            praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                            praw(used ? used + D : nullptr, RAD_I32, P),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                            brows(w.attn.x, T));
+            }
+        } else if (!tree_step && op_attn_gq_dense) {
+            RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len,
                         brows(w.q, T), kv_cache(kv, layer),
-                        praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
-                        praw(used ? used + D : nullptr, RAD_I32, P),
-                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                        brows(w.attn.x, T));
+                        praw2(table, RAD_I32, batch->n_seq, pitch),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(w.attn.x, T),
+                        bcol(w.qg, g.head_dim, g.head_dim, T),
+                        brows(w.attn.cq(), T), brows(w.attn.cs(), T));
+            dense_gated = true;
         } else {
             RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                         brows(w.q, T), kv_cache(kv, layer),
@@ -965,8 +1026,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * crosses the link under the out projection and the next layer's projections. */
     if (kvb && kvb->stream) kv_stage_next(c, kv, layer);
     if (side) side->at(1);
-    if (gated) {
-        /* the sparse attention gated and quantised in its merge */
+    if (gated || dense_gated) {
+        /* the attention gated and quantised in its epilogue/merge */
     } else if (op_sig) {
         /* The gate is the strided second half of each head's [q|gate] pair. */
         RAD_ISSUE_N(c, op_sig, T * g.n_head,
@@ -978,7 +1039,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn.x, T),
                     brows(w.attn.cq(), T), brows(w.attn.cs(), T), brows(w.attn.x, T));
     }
-    if (side && !gated) side->at(2);
+    if (side && !gated && !dense_gated) side->at(2);
 
     o.step(c, w.attn, w.h.x, T);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
