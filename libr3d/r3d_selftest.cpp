@@ -165,7 +165,8 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")
-                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_m64");
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_m64")
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_tiled");
         if (!std::strcmp(k->name, "gemm_nt_q_iqr") || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
@@ -3553,7 +3554,10 @@ static void check_i8a8_numerics() {
                          G8{ 5, 17, 384, 0, 3 },    G8{ 33, 17, 384, 1, 3 },   G8{ 129, 143, 384, 1, 3 },
                          G8{ 1, 16, 256, 0, 0, 1, 256 },  G8{ 5, 48, 768, 1, 0, 1, 256 },
                          G8{ 16, 128, 2048, 0, 0, 1, 256 }, G8{ 17, 32, 512, 0, 0, 0, 256 },
-                         G8{ 33, 144, 512, 1, 0, 1, 256 }, G8{ 64, 16, 7680, 0, 0, 1, 256 } }) {
+                         G8{ 33, 144, 512, 1, 0, 1, 256 }, G8{ 64, 16, 7680, 0, 0, 1, 256 },
+                         G8{ 65, 17, 512, 0, 0, 1, 256 },  G8{ 127, 143, 768, 1, 0, 0, 256 },
+                         G8{ 128, 143, 768, 1, 0, 1, 256 }, G8{ 129, 17, 2048, 0, 0, 1, 256 },
+                         G8{ 300, 144, 512, 1, 0, 0, 256 }, G8{ 257, 129, 7680, 0, 0, 1, 256 } }) {
         if (c.cell == 2 && !o_found) continue;
         const long long G = c.K / c.grp;
         /* a's padded pitch is 12 mod 16: the rows start at every 4-byte phase of a 16-byte load. */
