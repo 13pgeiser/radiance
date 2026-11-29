@@ -63,6 +63,8 @@ RadTensor matrix(void* data, uint32_t dtype, int rows, int columns, int pitch = 
 }
 
 int lane_failures = 0, lane_cases = 0;
+constexpr float kLaneBoundDiv = 700.f;   /* 2^30: first run measures; the coordinator then sets about worst_div / 4 */
+float lane_min_div = INFINITY;                  /* smallest divisor any factored element needed */
 
 void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false) {
     const int groups = lane ? 4 : 3, reduction = 128 * groups;   /* the lane kernels take K % 256 */
@@ -168,7 +170,8 @@ void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int
         for (size_t i = 0; i < output.size(); ++i) {
             const float got = rad_bf16_to_f32(output[i]), want = rad_bf16_to_f32(expected[i]);
             const float error = std::fabs(got - want), relative = magnitude > 0.f ? error / magnitude : error;
-            const float allowed = std::fabs(want) / 128.f + bound[i] / 512.f;
+            const float base = std::fabs(want) / 128.f, allowed = base + bound[i] / kLaneBoundDiv;
+            if (bound[i] > 0.f && error > base) lane_min_div = std::min(lane_min_div, bound[i] / (error - base));
             const bool ok = bound[i] == 0.f ? output[i] == expected[i] : error <= allowed;
             if (ok) continue;
             ++bad; worst_error = std::max(worst_error, error); worst_relative = std::max(worst_relative, relative);
@@ -242,6 +245,7 @@ int main(int argc, char** argv) try {
             }
         }
         std::printf("lane differential: %d/%d cases failed\n", lane_failures, lane_cases);
+        std::printf("lane worst needed bound divisor %g (kLaneBoundDiv %g)\n", lane_min_div, kLaneBoundDiv);
         if (lane_failures) throw std::runtime_error(std::to_string(lane_failures) + " of "
             + std::to_string(lane_cases) + " IQR lane-layout differential cases outside the bound");
         std::puts("passed IQR lane-layout differential cases");

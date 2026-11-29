@@ -104,7 +104,7 @@ extern "C" int r3d_shape_gemm_iqr(const RadParam* params, int count, int operand
     const int64_t rows = rad_param_geti(params, count, "M", 0);
     const int64_t columns = rad_param_geti(params, count, "N", 0);
     const int64_t reduction = rad_param_geti(params, count, "K", 0);
-    if (rows < 1 || rows > 2048 || columns < 128 || columns % 128 || reduction < 128
+    if (rows < 1 || rows > 16777216 || columns < 128 || columns % 128 || reduction < 128
         || reduction % 128 || rad_param_geti(params, count, "group", 128) != 128)
         return RAD_E_SHAPE;
     *output = RadOpdDesc{};
