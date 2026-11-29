@@ -126,6 +126,7 @@ int r3d_rad_act_mul       (const RadArgs* a, RadStream s);
 int r3d_rad_softmax       (const RadArgs* a, RadStream s);
 int r3d_rad_scale         (const RadArgs* a, RadStream s);
 int r3d_rad_fill          (const RadArgs* a, RadStream s);
+int r3d_rad_iota          (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
 int r3d_rad_ministral_rope(const RadArgs* a, RadStream s);
 int r3d_ministral_init(const RadParam* p, int n, int, int, void** out);

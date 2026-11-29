@@ -48,6 +48,8 @@ set(R3D_UNITS
   # kv_store. This is the set the engine refuses on a card with no device kernel library.
   "r3d_model_bf16|"
   "r3d_rounded_rope|"
+  # Integer index sequences: iota's arithmetic range over i32 elements.
+  "r3d_index_ops|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
   "r3d_sample_pre_f32|"

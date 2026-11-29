@@ -1766,6 +1766,29 @@ static int build_expert_scale(Case& c, const RadOpSchema* s) {
     return 0;
 }
 
+/* iota: one output plane, its length the row's M. The check below proves the values. */
+static int build_iota(Case& c, const RadOpSchema* s) {
+    const long long M = 1000;
+    if (s->n_operands != 1) { fail("iota: the schema has %d operands, not 1", s->n_operands);
+                              return 1; }
+    c.n_p = 0;
+    const RadParam pp[] = { { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+                            { "start", RAD_P_INT, 5, 0, nullptr, 0.0 },
+                            { "step", RAD_P_INT, 3, 0, nullptr, 0.0 },
+                            { "period", RAD_P_INT, 7, 0, nullptr, 0.0 } };
+    for (const RadParam& q : pp) c.p[c.n_p++] = q;
+    const size_t bytes = (size_t)M * dt_bytes(RAD_I32);
+    void* d = nullptr;
+    if (hipMalloc(&d, bytes) != hipSuccess) { fail("iota: hipMalloc(%zu) failed", bytes);
+                                              return 1; }
+    c.dev.push_back(d);
+    RadTensor& t = c.t[0];
+    t = RadTensor{};
+    t.data = d; t.dtype = RAD_I32;
+    t.rank = 1; t.shape[0] = M; t.stride[0] = 1;
+    return 0;
+}
+
 static int build_moe_router_topk(Case& c, const RadOpSchema* s) {
     const long long M = 6, NE = 48, TK = 8;
     if (s->n_operands != 3) { fail("router_topk: the schema has %d operands, not 3",
@@ -2523,7 +2546,8 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "moe_router_topk_scatter")) ? 18
         : (0 == std::strcmp(k->name, "moe_router_sigmoid_topk")) ? 19
         : (0 == std::strcmp(k->name, "moe_gather")) ? 21
-        : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22 : 2;
+        : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22
+        : (0 == std::strcmp(k->name, "iota")) ? 25 : 2;
     if (hand == 2) { skip("no operand description, so no buffers to build"); return 0; }
     const RadOpSchema* s = find_schema(k->op);
     if (!s) { fail("no schema for '%s'", k->op); return 1; }
@@ -2556,6 +2580,7 @@ static int run_row(int i) {
                         : hand == 19 ? build_moe_router_sigmoid(c, s)
                         : hand == 21 ? build_moe_gather(c, s, 0)
                         : hand == 22 ? build_moe_gemm_w4a8(c, s)
+                        : hand == 25 ? build_iota(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
         goto launched;
@@ -3313,6 +3338,69 @@ static void check_rope_numerics() {
 #endif
 }
 
+/* ---- iota, by value ----------------------------------------------------------------------------
+ * The row writes an i32 range. libref's iota is the oracle: the same params, its host kernel, and
+ * the two vectors compared byte for byte (the op has no rounding), over n at one element, a
+ * partial workgroup and several workgroups, with and without the periodical restart. */
+static void check_index_ops_numerics() {
+    std::printf("== iota, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: iota is not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_iota");
+    if (!fn) { fail("r3d_rad_iota is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* k = ra(i);
+        if (k && k->op && !std::strcmp(k->op, "iota") && k->launch) rk = k;
+    }
+    if (!rk) { skip("the reference declares no iota launch"); dlclose(h); return; }
+
+    struct C { long long start, step, period; };
+    for (long long n : { 1LL, 7LL, 1000LL })
+        for (const C& c : { C{ 0, 1, 0 }, C{ 5, 3, 0 }, C{ -4, 2, 7 }, C{ 10, -1, 4 } }) {
+            char what[96];
+            std::snprintf(what, sizeof(what), "iota n %lld, start %lld, step %lld, period %lld", n,
+                          c.start, c.step, c.period);
+            std::vector<RadParam> p = { pi("M", n), pi("start", c.start), pi("step", c.step),
+                                        pi("period", c.period) };
+            void* d = nullptr;
+            const size_t bytes = (size_t)n * sizeof(int32_t);
+            if (hipMalloc(&d, bytes) != hipSuccess) { fail("%s: hipMalloc failed", what); continue; }
+            RadTensor t = vec(d, RAD_I32, n);
+            RadArgs a{ &t, 1, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const int ret = fn(&a, nullptr);
+            hipDeviceSynchronize();
+            if (ret != 0) { fail("%s: the launch returned %d", what, ret); hipFree(d); continue; }
+            std::vector<int32_t> got((size_t)n);
+            hipMemcpy(got.data(), d, bytes, hipMemcpyDeviceToHost);
+            hipFree(d);
+            std::vector<int32_t> want((size_t)n, 0x5A5A5A5A);
+            RadTensor rt = vec(want.data(), RAD_I32, n);
+            RadArgs ra2{ &rt, 1, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const int rret = rk->launch(&ra2, nullptr);
+            if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+            if (!std::memcmp(got.data(), want.data(), bytes)) { ok("%s: exact", what); continue; }
+            long long first = -1;
+            for (long long i = 0; i < n && first < 0; ++i)
+                if (got[(size_t)i] != want[(size_t)i]) first = i;
+            fail("%s: the first of %lld differs at %lld (%d vs %d)", what, n, first,
+                 (int)got[(size_t)first], (int)want[(size_t)first]);
+        }
+    dlclose(h);
+#endif
+}
+
 /* ---- attn_paged decode at depth, by value --------------------------------------------------------
  * One query row over a 4,096-key context, the shape a decode step has and rad-kbench's attention
  * shape (context = q_len) does not. The row's scratch hook is called the way the builder calls it,
@@ -3930,6 +4018,7 @@ int main(int argc, char** argv) {
         check_moe_numerics();
         check_conv_numerics();
         check_rope_numerics();
+        check_index_ops_numerics();
         check_gemm_nt_bias_numerics();
     check_attn_depth();
         check_i8a8_numerics();
