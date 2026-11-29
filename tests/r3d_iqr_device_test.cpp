@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -299,25 +300,45 @@ static std::string us_text(double value) {
     char text[32]; std::snprintf(text, sizeof text, "%.1f", value); return text;
 }
 
-static void run_bench(const Library& library) {
+static void run_bench(const Library& library, const std::string& halo_path) {
     Queue queue;
     const RadKernelInfo* rows[3]{&library.row("gemm_nt_q_iqr"), &library.row("gemm_nt_q_iqr_m64"), &library.row("gemm_nt_q_iqr_tiled")};
+    const RadKernelInfo* halo_rows[2]{nullptr, nullptr};
+    std::unique_ptr<Library> halo;
+    try {
+        halo = std::make_unique<Library>(halo_path.c_str());
+        halo_rows[0] = &halo->row("gemm_iqr_nt_m64"); halo_rows[1] = &halo->row("gemm_iqr_tiled");
+    } catch (const std::exception& error) { std::fprintf(stderr, "no libhalo leg (%s): %s\n", halo_path.c_str(), error.what()); halo_rows[0] = halo_rows[1] = nullptr; }
     const int shapes[4][2]{{5120, 5120}, {5120, 17408}, {5120, 1024}, {17408, 5120}};   /* K, N */
-    std::puts("K N M old_us m64_us tiled_us");
+    std::puts("K N M old_us new_us halo_us new/halo   [m64=.. tiled=.. halo_m64=.. halo_tiled=..]");
     for (const auto& shape : shapes) {
         std::vector<double> times[3];
         for (int which = 0; which < 3; ++which) times[which] = bench_row(*rows[which], queue.stream, shape[0], shape[1]);
-        for (size_t slot = 0; slot < std::size(kBenchM); ++slot)
-            std::printf("%d %d %d %s %s %s\n", shape[0], shape[1], kBenchM[slot], us_text(times[0][slot]).c_str(),
-                        us_text(times[1][slot]).c_str(), us_text(times[2][slot]).c_str());
+        std::vector<double> halo_times[2]{std::vector<double>(std::size(kBenchM), -1.0), std::vector<double>(std::size(kBenchM), -1.0)};
+        for (int which = 0; which < 2; ++which)
+            if (halo_rows[which]) halo_times[which] = bench_row(*halo_rows[which], queue.stream, shape[0], shape[1]);
+        for (size_t slot = 0; slot < std::size(kBenchM); ++slot) {
+            const bool small = kBenchM[slot] <= 64;
+            const double fresh = small ? times[1][slot] : times[2][slot], theirs = small ? halo_times[0][slot] : halo_times[1][slot];
+            const double ratio = fresh > 0 && theirs > 0 ? fresh / theirs : -1.0;
+            char ratio_text[32] = "n/a";
+            if (ratio > 0) std::snprintf(ratio_text, sizeof ratio_text, "%.2f", ratio);
+            std::printf("%d %d %d %s %s %s %s%s   [m64=%s tiled=%s halo_m64=%s halo_tiled=%s]\n", shape[0], shape[1], kBenchM[slot],
+                        us_text(times[0][slot]).c_str(), us_text(fresh).c_str(), us_text(theirs).c_str(), ratio_text, ratio > 1.05 ? " SLOWER" : "",
+                        us_text(times[1][slot]).c_str(), us_text(times[2][slot]).c_str(),
+                        us_text(halo_times[0][slot]).c_str(), us_text(halo_times[1][slot]).c_str());
+        }
         std::fflush(stdout);
     }
 }
 
 int main(int argc, char** argv) try {
     const bool catalogue = argc == 3 && !std::strcmp(argv[2], "--catalogue-only");
-    const bool bench = argc == 3 && !std::strcmp(argv[2], "--bench");
-    if (argc != 2 && !catalogue && !bench) { std::fprintf(stderr, "usage: %s path/to/libr3d.so [--catalogue-only | --bench]\n", argv[0]); return 2; }
+    const bool bench = (argc == 3 || argc == 4) && !std::strcmp(argv[2], "--bench");
+    if (argc != 2 && !catalogue && !bench) {
+        std::fprintf(stderr, "usage: %s path/to/libr3d.so [--catalogue-only | --bench [path/to/libhalo.so]]\n", argv[0]); return 2;
+    }
+    std::string halo_path = argc == 4 ? argv[3] : std::string(argv[1]).substr(0, std::string(argv[1]).find_last_of('/') + 1) + "libhalo.so";
     Library library(argv[1]);
     const auto& row = library.row("gemm_nt_q_iqr");
     if (!row.layout || !row.relayout || !row.unrelayout || row.priority >= library.row("gemm_nt_q_i8a8").priority)
@@ -344,7 +365,7 @@ int main(int argc, char** argv) try {
         if (props.is_host_backend || std::strcmp(props.arch, "gfx1100")) continue;
         check(rad_dev_set(device), "select visible gfx1100");
         Queue queue;
-        if (bench) { run_bench(library); return 0; }
+        if (bench) { run_bench(library, halo_path); return 0; }
         for (unsigned bits : {3u, 4u, 5u}) for (int run : {128, 256})
             for (bool grouped : {false, true}) for (int rows : {1, 5})
                 differential(row, queue.stream, bits, run, grouped, rows);
