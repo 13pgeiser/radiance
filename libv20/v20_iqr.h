@@ -1,0 +1,231 @@
+/* v20_iqr.h -- IQR (narrow int8-grid) and w2a8 weight layouts for Vega 20 (MI60, gfx906).
+ *
+ * Pure C++ (no HIP headers), shared by host layout hooks (v20_iqr_layout.cpp) and device kernels
+ * (v20_gemm_iqr.hip, v20_iqr_embed.hip, v20_logits_vocab.hip, v20_gemm_w2a8.hip).
+ *
+ * Byte layout matches libr4d/r4d_iqr.h bit-for-bit on all IQR GEMM, vocab, and embed planes:
+ *   - Unit: 16-row x 128-K tile, 32 lane segments of lane_bits() each. For trellis forms
+ *     (is_trellis(kind)), each unit appends a 256-byte inline continuation tail (32 lanes x 4
+ *     uint16_t words holding bits 0..15 of each column in the predecessor tile rp within the
+ *     tail-biting run) and stores all 256*(B+1) bytes in 32-lane interleaved 16B SOA chunks
+ *     (with a final 8B tail chunk for even B), enabling zero-LDS, zero-barrier coalesced NT
+ *     loads directly into registers on gfx906.
+ *   - Trellis segment `sub` (0..31): columns 4*sub + e (e = 0..3), 16 codes per column bottom-up
+ *     (row 15 of the tile first, row 0 last), continuing into the tile above (tail-biting per run).
+ *   - TrellisMad aux: two uint32 constants (A, B) at aux_off(); value of state st is
+ *     bytesum((st * A + B) & 0x3F3F3F3F) - 126.
+ *   - Scale buffer: kRowF32 stores N f32 row scales followed at cf_off() by K/128 f32 block factors;
+ *     kBf16 / kE4m3* store tile-major [N/16][K/128][16] scales with optional s2_off() / blk_off().
+ *   - Embed table: row-major packed codes followed by aux, scales, s2, blk at embed_off().
+ */
+#pragma once
+
+#include <cstdint>
+
+#if defined(__HIPCC__) || defined(__HIP__)
+#define V20_IQR_HD __host__ __device__
+#else
+#define V20_IQR_HD
+#endif
+
+namespace v20_iqr {
+
+enum Kind : uint32_t {
+    kSigned     = 1,
+    kZero       = 2,
+    kTable      = 3,
+    kGrid       = 4,
+    kTrellis    = 5,
+    kTrellisMad = 6,
+};
+
+enum Scale : uint32_t {
+    kBf16       = 0,
+    kE4m3Tensor = 1,
+    kE4m3Row    = 2,
+    kRowF32     = 3,
+};
+
+/* Plugin-private dtype bases (>= RAD_DT_PLUGIN_BASE). */
+constexpr uint32_t V20_DT_IQR_W   = 0x40000000u;
+constexpr uint32_t V20_DT_IQR_S   = 0x50000000u;
+constexpr uint32_t kWordMask      = 0x0FFFFFFFu;
+
+/* Plugin-private dtypes for MTP U2 w2a8 weights (packed u2 codes + (f16 scale, u8 zero) dwords). */
+constexpr uint32_t V20_DT_W2_PACK = 0x60000001u;
+constexpr uint32_t V20_DT_W2_SZ   = 0x60000002u;
+
+struct Form {
+    uint32_t kind  = 0;   /* Kind */
+    uint32_t bits  = 0;   /* B: code bits */
+    uint32_t lv    = 0;   /* Grid: log2 V */
+    uint32_t L     = 0;   /* Trellis: state bits */
+    uint32_t lrb   = 0;   /* Trellis: log2 rows per scale (tcq_rb), 0 for per-row */
+    uint32_t scale = 0;   /* Scale */
+    uint32_t lrun  = 0;   /* Trellis: log2 rows per run */
+    uint32_t rot   = 0;   /* Embed: 1 when each 128-K group is fwht128-rotated */
+};
+
+V20_IQR_HD constexpr uint32_t word(const Form& f) {
+    return (f.kind & 15u) | ((f.bits & 31u) << 4) | ((f.lv & 7u) << 9) | ((f.L & 31u) << 12) |
+           ((f.lrb & 7u) << 17) | ((f.scale & 3u) << 20) | ((f.lrun & 15u) << 22) |
+           ((f.rot & 1u) << 26);
+}
+
+V20_IQR_HD constexpr Form form(uint32_t w) {
+    Form f;
+    f.kind  = w & 15u;
+    f.bits  = (w >> 4) & 31u;
+    f.lv    = (w >> 9) & 7u;
+    f.L     = (w >> 12) & 31u;
+    f.lrb   = (w >> 17) & 7u;
+    f.scale = (w >> 20) & 3u;
+    f.lrun  = (w >> 22) & 15u;
+    f.rot   = (w >> 26) & 1u;
+    return f;
+}
+
+V20_IQR_HD constexpr bool is_weight_dtype(uint32_t dt) { return (dt & ~kWordMask) == V20_DT_IQR_W; }
+V20_IQR_HD constexpr bool is_scale_dtype(uint32_t dt)  { return (dt & ~kWordMask) == V20_DT_IQR_S; }
+V20_IQR_HD constexpr bool is_trellis(uint32_t kind)    { return kind == kTrellis || kind == kTrellisMad; }
+
+V20_IQR_HD constexpr uint32_t lane_bits(const Form& f) {
+    return f.kind == kGrid ? (64u >> f.lv) * f.bits : 64u * f.bits;
+}
+
+V20_IQR_HD constexpr int64_t unit_bytes(const Form& f) {
+    return 4 * (int64_t)lane_bits(f) + (is_trellis(f.kind) ? 256 : 0);
+}
+
+V20_IQR_HD constexpr int64_t codes_bytes(const Form& f, int64_t N, int64_t K) {
+    return (N / 16) * (K / 128) * unit_bytes(f);
+}
+
+V20_IQR_HD constexpr int64_t align256(int64_t b) { return (b + 255) / 256 * 256; }
+
+V20_IQR_HD constexpr int64_t aux_off(const Form& f, int64_t N, int64_t K) {
+    return align256(codes_bytes(f, N, K) + 16);
+}
+
+V20_IQR_HD constexpr int64_t aux_bytes(const Form& f, int64_t N, int64_t K) {
+    return f.kind == kTable      ? 256
+         : f.kind == kGrid       ? (((int64_t)1 << f.bits) << f.lv)
+         : f.kind == kTrellis    ? ((int64_t)1 << f.L)
+         : f.kind == kTrellisMad ? 8
+         : f.kind == kZero       ? N * (K / 128)
+         : 0;
+}
+
+V20_IQR_HD constexpr int64_t weight_bytes(const Form& f, int64_t N, int64_t K) {
+    return aux_off(f, N, K) + align256(aux_bytes(f, N, K) + 16);
+}
+
+V20_IQR_HD constexpr int64_t s1_bytes(const Form& f, int64_t N, int64_t K) {
+    return f.scale == kRowF32 ? N * 4 : N * (K / 128) * (f.scale == kBf16 ? 2 : 1);
+}
+
+V20_IQR_HD constexpr int64_t cf_off(const Form& f, int64_t N, int64_t K) {
+    return align256(s1_bytes(f, N, K));
+}
+
+V20_IQR_HD constexpr int64_t s2_off(const Form& f, int64_t N, int64_t K) {
+    return align256(s1_bytes(f, N, K));
+}
+
+V20_IQR_HD constexpr int64_t s2_bytes(const Form& f, int64_t N) {
+    return f.scale == kE4m3Tensor ? 16 : f.scale == kE4m3Row ? 4 * N : 0;
+}
+
+V20_IQR_HD constexpr int64_t blk_off(const Form& f, int64_t N, int64_t K) {
+    return s2_off(f, N, K) + align256(s2_bytes(f, N));
+}
+
+V20_IQR_HD constexpr int64_t scale_bytes(const Form& f, int64_t N, int64_t K) {
+    return f.scale == kRowF32
+         ? cf_off(f, N, K) + align256((K / 128) * 4)
+         : blk_off(f, N, K) + (f.lrb ? align256((N >> f.lrb) * (K / 128) * 2) : 0);
+}
+
+V20_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
+    return ((r / 16) * nkb + kb) * 16 + (r % 16);
+}
+
+/* Built GEMM forms for Vega 20: MAD Trellis (IQ*-V4) across B in 2..7, L in {15,16}, lrb = 0,
+ * under kRowF32, kBf16, and kE4m3Tensor scales (any trellis run length lrun >= 4 via runtime arg). */
+#define V20_IQR_FORMS(X)                                                                          \
+    X(kTrellisMad, 2, 0, 16, 0, kRowF32)     X(kTrellisMad, 3, 0, 16, 0, kRowF32)                 \
+    X(kTrellisMad, 4, 0, 16, 0, kRowF32)     X(kTrellisMad, 5, 0, 16, 0, kRowF32)                 \
+    X(kTrellisMad, 6, 0, 16, 0, kRowF32)     X(kTrellisMad, 7, 0, 16, 0, kRowF32)                 \
+    X(kTrellisMad, 2, 0, 15, 0, kRowF32)                                                          \
+    X(kTrellisMad, 2, 0, 16, 0, kBf16)       X(kTrellisMad, 3, 0, 16, 0, kBf16)                   \
+    X(kTrellisMad, 4, 0, 16, 0, kBf16)       X(kTrellisMad, 5, 0, 16, 0, kBf16)                   \
+    X(kTrellisMad, 6, 0, 16, 0, kBf16)       X(kTrellisMad, 7, 0, 16, 0, kBf16)                   \
+    X(kTrellisMad, 2, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 3, 0, 16, 0, kE4m3Tensor)             \
+    X(kTrellisMad, 4, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 5, 0, 16, 0, kE4m3Tensor)             \
+    X(kTrellisMad, 6, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 7, 0, 16, 0, kE4m3Tensor)
+
+V20_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {
+    return word(Form{ form(w).kind, form(w).bits, form(w).lv, form(w).L, form(w).lrb,
+                      form(w).scale, 0, form(w).rot });
+}
+
+V20_IQR_HD constexpr bool built(uint32_t w) {
+#define V20_IQR_IS(k, b, lv, l, lrb, sc) \
+    kernel_word(w) == word(Form{ k, b, lv, l, lrb, sc, 0, 0 }) ||
+    return V20_IQR_FORMS(V20_IQR_IS) false;
+#undef V20_IQR_IS
+}
+
+/* Embedding forms built in v20_iqr_embed.hip (matches libr4d/r4d_iqr.h). */
+#define V20_IQR_EMBED_FORMS(X)                                                                    \
+    X(kTable, 2, 0, 0, 0, kBf16, 0) X(kTable, 3, 0, 0, 0, kBf16, 0)                               \
+    X(kTable, 4, 0, 0, 0, kBf16, 0) X(kTable, 5, 0, 0, 0, kBf16, 0)                               \
+    X(kTable, 2, 0, 0, 0, kBf16, 1) X(kTable, 3, 0, 0, 0, kBf16, 1)                               \
+    X(kTable, 4, 0, 0, 0, kBf16, 1) X(kTable, 5, 0, 0, 0, kBf16, 1)                               \
+    X(kZero, 6, 0, 0, 0, kBf16, 0)  X(kZero, 7, 0, 0, 0, kBf16, 0)                                \
+    X(kZero, 8, 0, 0, 0, kBf16, 0)  X(kSigned, 8, 0, 0, 0, kBf16, 0)                              \
+    X(kTrellis, 2, 0, 12, 0, kE4m3Tensor, 1) X(kTrellis, 3, 0, 12, 0, kE4m3Tensor, 1)             \
+    X(kTrellis, 4, 0, 12, 0, kE4m3Tensor, 1) X(kTrellis, 5, 0, 12, 0, kE4m3Tensor, 1)             \
+    X(kTrellis, 6, 0, 12, 0, kE4m3Tensor, 1) X(kTrellis, 7, 0, 12, 0, kE4m3Tensor, 1)
+
+V20_IQR_HD constexpr bool embed_built(uint32_t w) {
+#define V20_IQR_EIS(k, b, lv, l, lrb, sc, r) \
+    kernel_word(w) == word(Form{ k, b, lv, l, lrb, sc, 0, r }) ||
+    return V20_IQR_EMBED_FORMS(V20_IQR_EIS) false;
+#undef V20_IQR_EIS
+}
+
+struct EmbedOff {
+    int64_t codes_row, aux, sc, s2, blk, bytes;
+};
+
+V20_IQR_HD constexpr int64_t code_cols(const Form& f, int64_t K) {
+    return f.kind == kGrid ? (K >> f.lv) : K;
+}
+
+V20_IQR_HD constexpr EmbedOff embed_off(const Form& f, int64_t rows, int64_t K) {
+    EmbedOff o{};
+    o.codes_row = (code_cols(f, K) * f.bits + 7) / 8;
+    o.aux       = align256(rows * o.codes_row + 16);
+    const int64_t aux_b = f.kind == kZero ? rows * (K / 128) : aux_bytes(f, rows, K);
+    o.sc        = o.aux + align256(aux_b + 16);
+    o.s2        = o.sc + align256(rows * (K / 128) * (f.scale == kBf16 ? 2 : 1));
+    o.blk       = o.s2 + align256(s2_bytes(f, rows));
+    o.bytes     = o.blk + (f.lrb ? align256((rows >> f.lrb) * (K / 128) * 2) : 0);
+    return o;
+}
+
+V20_IQR_HD constexpr uint32_t span(const Form& f) { return (f.L + f.bits - 1) / f.bits; }
+
+/* Self-inverse 4x4 2-bit transpose within a 32-bit dword (16 u2 codes):
+ * canonical code c_{4*r + col} at bit (8*r + 2*col) <-> packed bit (8*col + 2*r).
+ * In packed form: (w >> (2*r)) & 0x03030303u yields [c_{4*r+0}, c_{4*r+1}, c_{4*r+2}, c_{4*r+3}]
+ * directly in the four byte lanes as exact unsigned/signed int8x4 for hardware sdot4_i8x4. */
+V20_IQR_HD constexpr uint32_t w2_transpose4x4(uint32_t x) {
+    uint32_t t = (x ^ (x >> 6)) & 0x00CC00CCu;
+    x ^= t ^ (t << 6);
+    t = (x ^ (x >> 12)) & 0x0000F0F0u;
+    return x ^ t ^ (t << 12);
+}
+
+}  /* namespace v20_iqr */
