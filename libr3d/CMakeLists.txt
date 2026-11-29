@@ -52,6 +52,7 @@ set(R3D_UNITS
   # The cos/sin table a fused qk_norm_rope_gate prologue reads: one row a position, one launch a
   # step for every layer.
   "r3d_rope_table|"
+  "r3d_rounded_rope|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
   "r3d_sample_pre_f32|"
@@ -213,6 +214,12 @@ foreach(u ${R3D_UNITS})
   endif()
   list(APPEND R3D_SRC "${src}")
 endforeach()
+
+# These kernels use the gfx11 wave32 instructions shared by RDNA3 and Strix Halo.
+# Compile the same sources for this target so their attention and norm stay in sync.
+list(APPEND R3D_SRC
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_gen.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_encoder_bf16.hip")
 
 # The host sources are declaration only: the row table and the operand descriptions. They are pure
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected
