@@ -2073,6 +2073,13 @@ static const RadParamSpec pMnDtype[] = {
 };
 static const RadParamSpec pSwigluClamped[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
                                                P_STR("dtype") };
+static const RadParamSpec pSwigluOss[] = { P_INT("M"), P_INT("n"), P_F64("alpha"), P_F64("limit"),
+                                           P_STR("dtype") };
+static const RadParamSpec pMoeBiasAdd[] = { P_INT("M"), P_INT("N"), P_INT("n_expert"),
+                                            P_INT("top_k"), P_STR("dtype") };
+static const RadOperandSpec oMoeBiasAdd[] = {
+    { "y", RAD_OPD_INOUT, 0 }, { "bias", RAD_OPD_WEIGHT, 0 }, { "expert_offset", RAD_OPD_IN, 0 },
+};
 static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype"),
                                          P_INTO("block_size") };
 /* `kv_dtype` is the latent cache's: absent or bf16, or fp8_e4m3 (kv_store_fp8 at descale 1). */
@@ -3712,6 +3719,10 @@ static const RadOpSchema kSchemas[] = {
            "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision."),
     SCHEMA("swiglu_step", pSwigluClamped, oGateUp,
            "min(silu(gate),limit)*clamp(up,-limit,limit); gate is the first half."),
+    SCHEMA("swiglu_oss", pSwigluOss, oGateUp,
+           "(clamp(up,-limit,limit)+1)*min(gate,limit)*sigmoid(alpha*min(gate,limit)); gate is first half."),
+    SCHEMA("moe_bias_add", pMoeBiasAdd, oMoeBiasAdd,
+           "y[r,:] += bias[e,:] in place for expert-sorted rows [expert_offset[e], expert_offset[e+1])."),
     SCHEMA("swiglu_clamped", pSwigluClamped, oGateUp,
            "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half."),
     SCHEMA("silu_mul", pMnDtype, oGateUp,
@@ -4984,6 +4995,7 @@ static const RadConstraint cAttnPrefillH64G4Bf16[] = {
         C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
         C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
     };
+R4D_WIN_C(cWinH64G8Bf16, 64, 8, "bf16", 0) R4D_WIN_C(cWinH64G8I8, 64, 8, "i8", 0)
 R4D_WIN_C(cWinH128G1Bf16, 128, 1, "bf16", 0) R4D_WIN_C(cWinH128G1I8, 128, 1, "i8", 0)
 R4D_WIN_C(cWinH128G4Bf16, 128, 4, "bf16", 0) R4D_WIN_C(cWinH128G4I8, 128, 4, "i8", 0)
 R4D_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 0) R4D_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
@@ -5870,6 +5882,10 @@ static const RadConstraint cMoeGemmW4I8[] = {
 /* The bf16 expert GEMM: 64-wide column tiles and 64-deep K passes, one table, no group. */
 static const RadConstraint cMoeGemmBf16[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeBiasAdd[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMoeGather[] = {
@@ -7799,6 +7815,18 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, r4d_rad_swiglu_step, nullptr, nullptr, nullptr,
   r4d_shape_silu_mul },
+{ "swiglu_oss_bf16", "swiglu_oss", "elem",
+  "GPT-OSS clamped SwiGLU with alpha and up+1", "positive finite alpha and limit; pitched rows",
+  "bf16 in and out, fp32 arithmetic", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, r4d_rad_swiglu_oss, nullptr, nullptr, nullptr,
+  r4d_shape_silu_mul },
+{ "moe_bias_add_bf16", "moe_bias_add", "moe",
+  "per-expert bias add over expert-sorted rows", "n_expert <= 65536; pitched rows",
+  "bf16 y inout, f32 or bf16 bias, i32 expert_offset", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeBiasAdd), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_bias_add, nullptr, nullptr, nullptr,
+  r4d_shape_moe_bias_add },
 { "swiglu_clamped_bf16", "swiglu_clamped", "elem",
   "asymmetrically clipped SwiGLU", "positive finite limit; pitched rows",
   "bf16 in and out, fp32 arithmetic", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
@@ -8594,6 +8622,8 @@ R4D_WIN_PAIR(512, 16)
   r4d_rad_attn_window_h##HD##_scratch,                                                             \
   nullptr, nullptr,                                                                                \
   r4d_shape_attn_paged_sink },
+R4D_WINSINK_ROW(64, 8, bf16kv, bf16, cWinH64G8Bf16, "bf16")
+R4D_WINSINK_ROW(64, 8, i8kv, i8, cWinH64G8I8, "int8 (an f16 scale of K and of V per token and head)")
 R4D_WINSINK_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16")
 R4D_WINSINK_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)")
 R4D_WINSINK_ROW(128, 16, bf16kv, bf16, cWinH128G16Bf16, "bf16")

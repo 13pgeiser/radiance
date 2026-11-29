@@ -656,10 +656,11 @@ struct GateQuant {
     double situ_beta = 4.0, situ_linear_beta = 25.0;
 
     /* `step`: with `limit`, clip after the SiLU (`swiglu_step`, Ling-3.0) rather than before it
-     * (`swiglu_clamped`, GLM-5.3). It has no fused quantiser, so the pair runs. */
+     * (`swiglu_clamped`, GLM-5.3). `alpha > 0`: GPT-OSS clamped SwiGLU (`swiglu_oss`) with
+     * `(up + 1) * gate * sigmoid(alpha * gate)`. Neither has a fused quantiser, so the pair runs. */
     int  declare(RadBuilder* b, const Geom& g, rad_buf gate_up, const ActQ& act, int64_t n,
                  const char* act_name = "silu", int64_t max_rows = 0, bool bf16_out = true,
-                 bool rot = false, double limit = 0, bool step = false);
+                 bool rot = false, double limit = 0, bool step = false, double alpha = 0);
     void step(RadCtx* c, rad_buf gate_up, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
 };
 
@@ -668,7 +669,7 @@ struct GateQuant {
  * bf16 output is unrotated either way. */
 inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, const ActQ& act,
                                  int64_t n, const char* act_name, int64_t max_rows,
-                                 bool bf16_out, bool rot, double limit, bool step) {
+                                 bool bf16_out, bool rot, double limit, bool step, double alpha) {
     a = act;
     want_x = bf16_out;
     op_quant = 0;
@@ -739,7 +740,8 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
             return RAD_E_INVAL;
         const bool hi8 = a.q8_fed && a.q8_rot;
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
-        if (fuse_clamped && !step && !bf16 && !a.q8_fed && a.cq() && a.cs() &&
+        const bool oss = alpha > 0.0;
+        if (fuse_clamped && !step && !oss && !bf16 && !a.q8_fed && a.cq() && a.cs() &&
             rad_op_declared(b, "swiglu_clamped_quant_fp8")) {
             op =
                 RAD_OP(b, "swiglu_clamped_quant_fp8",
@@ -757,7 +759,7 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         /* Its rotated int8 twin, for an i8a8h consumer: declared only by the GLM kernel plugin
          * (plugin/glm), byte-identical to swiglu_clamped + had_quant_act_i8g at the consumer's
          * group. Without that plugin the pair below is issued as before. */
-        if (fuse_clamped && !step && !bf16 && hi8 && a.cq() && a.cs() &&
+        if (fuse_clamped && !step && !oss && !bf16 && hi8 && a.cq() && a.cs() &&
             rad_op_declared(b, "swiglu_clamped_had_quant_i8g")) {
             op = RAD_OP(b, "swiglu_clamped_had_quant_i8g",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
@@ -773,12 +775,20 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
             }
         }
         want_x = true;
-        op = rw(b,
-                RAD_OP(b, step ? "swiglu_step" : "swiglu_clamped",
-                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("limit", limit),
-                                  RAD_STR("dtype", g.dtype)),
-                       RAD_NOWEIGHTS),
-                { gate_up }, { a.x });
+        op = oss
+            ? rw(b,
+                 RAD_OP(b, "swiglu_oss",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                   RAD_F64("alpha", alpha), RAD_F64("limit", limit),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                 { gate_up }, { a.x })
+            : rw(b,
+                 RAD_OP(b, step ? "swiglu_step" : "swiglu_clamped",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                   RAD_F64("limit", limit), RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS),
+                 { gate_up }, { a.x });
         if (!bf16) {
             if (!a.cq() || !a.cs()) return RAD_E_INVAL;
             const char* qn = hi8 ? "had_quant_act_i8g" : a.q8_fed ? "quant_act_i8g"

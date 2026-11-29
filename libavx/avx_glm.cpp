@@ -238,6 +238,60 @@ AVX_KERNEL(swiglu_step) {
     return RAD_OK;
 }
 
+AVX_KERNEL(swiglu_oss) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const auto &gu = a->t[0], &y = a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float alpha = p_f32(a, "alpha", 0);
+    const float limit = p_f32(a, "limit", 0);
+    if (n < 1 || !std::isfinite(alpha) || alpha <= 0 || !std::isfinite(limit) || limit <= 0 ||
+        gu.rank != 2 || y.rank != 2 || !gu.data || !y.data || y.shape[0] < 1 ||
+        gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n || y.shape[1] != n)
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(y.shape[0] * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < y.shape[0]; ++r) {
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
+            const float g = std::min(ldt(&gu, b + i * s), limit);
+            const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
+            const float glu = g / (1.0f + std::exp(-alpha * g));
+            stt(&y, rowoff(&y, r, n) + i * laststride(&y), glu * (u + 1.0f));
+        }
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(moe_bias_add) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const auto &y = a->t[0], &bias = a->t[1], &off = a->t[2];
+    const int64_t N = p_int(a, "N", 0);
+    const int64_t ne = p_int(a, "n_expert", 0);
+    if (N < 1 || ne < 1 || !y.data || !bias.data || !off.data || y.rank != 2 || bias.rank != 2 ||
+        y.shape[0] < 1 || y.shape[1] != N || bias.shape[0] != ne || bias.shape[1] != N ||
+        numel(&off) < ne + 1)
+        return RAD_E_SHAPE;
+    const int64_t rows = y.shape[0];
+    int64_t prev = 0;
+    for (int64_t e = 0; e <= ne; ++e) {
+        const int64_t v = ld_int_dt(off.dtype, off.data, offlin(&off, e));
+        if (v < prev || v > rows) return RAD_E_SHAPE;
+        prev = v;
+    }
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t r0 = ld_int_dt(off.dtype, off.data, offlin(&off, e));
+        const int64_t r1 = ld_int_dt(off.dtype, off.data, offlin(&off, e + 1));
+        if (r0 >= r1) continue;
+        const int64_t bb = rowoff(&bias, e, N), bs = laststride(&bias);
+        AVX_PARALLEL_FOR_IF((r1 - r0) * N >= AVX_PAR_MIN)
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t yb = rowoff(&y, r, N), ys = laststride(&y);
+            for (int64_t j = 0; j < N; ++j)
+                stt(&y, yb + j * ys, ldt(&y, yb + j * ys) + ldt(&bias, bb + j * bs));
+        }
+    }
+    return RAD_OK;
+}
+
 AVX_KERNEL(router_sigmoid_group_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];

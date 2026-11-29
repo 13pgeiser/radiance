@@ -1833,6 +1833,19 @@ extern "C" int halo_shape_moe_gather_inv(const RadParam* p, int n_p, int operand
     return halo_shape_moe_gather(p, n_p, operand, out);
 }
 
+extern "C" int halo_shape_moe_bias_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"),
+                  ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    if (M <= 0 || N <= 0 || ne <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M * k, N),
+        opd((uint32_t)RAD_F32, ne, N),
+        opd_idx(ne + 1, 0, M * k + 1, -1),
+    };
+    HALO_PICK(l);
+}
+
 /* row_topk -- exact per-row top-R of a wide bf16 matrix (shim in halo_rowtopk_bf16.hip). R is at
  * most 32, stage 2's PT. */
 extern "C" int halo_shape_row_topk(const RadParam* p, int n_p, int operand,

@@ -1032,6 +1032,20 @@ int ref_router_ernie_topk_shape(const RadParam* p, int n_p, int operand, RadOpdD
 int ref_swiglu_step_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return ref_silu_mul_shape(p, n_p, operand, out);
 }
+int ref_swiglu_oss_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return ref_silu_mul_shape(p, n_p, operand, out);
+}
+int ref_moe_bias_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0),
+                  ne = gi(p, n_p, "n_expert", 0), k = gi(p, n_p, "top_k", 0);
+    if (M < 1 || N < 1 || ne < 1 || k < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M * k, N });
+    o.t(RAD_F32, { ne, N });
+    o.t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
+    return o.finish("moe_bias_add", operand, out);
+}
 int ref_router_sigmoid_group_topk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_expert", 0),
                   k = gi(p, n_p, "top_k", 0), ng = gi(p, n_p, "n_group", 0),

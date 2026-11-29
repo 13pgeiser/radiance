@@ -205,6 +205,11 @@ static const RadOperandSpec oLiliWalk[] = { OPD("edges"), OPD("aout"), OPD("cand
 
 static const RadParamSpec pSwigluClamped[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
     P_STR("dtype") };
+static const RadParamSpec pSwigluOss[] = { P_INT("M"), P_INT("n"), P_F64("alpha"), P_F64("limit"),
+    P_STR("dtype") };
+static const RadParamSpec pMoeBiasAdd[] = { P_INT("M"), P_INT("N"), P_INT("n_expert"),
+    P_INT("top_k"), P_STR("dtype") };
+static const RadOperandSpec oMoeBiasAdd[] = { INOUT("y"), WGT("bias"), OPD("expert_offset") };
 static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype"),
                                         P_INTO("block_size") };
 /* `kv_dtype`: the latent cache's dtype when it is not the query's (fp8_e4m3, at descale 1). */
@@ -1426,6 +1431,10 @@ static const RadOpSchema kSchemas[] = {
   "power-of-two FP8." },
 { "swiglu_step", ARR(pSwigluClamped), ARR(oGateUp),
   "min(silu(gate),limit)*clamp(up,-limit,limit); gate is the first half." },
+{ "swiglu_oss", ARR(pSwigluOss), ARR(oGateUp),
+  "(clamp(up,-limit,limit)+1)*min(gate,limit)*sigmoid(alpha*min(gate,limit)); gate is first half." },
+{ "moe_bias_add", ARR(pMoeBiasAdd), ARR(oMoeBiasAdd),
+  "y[r,:] += bias[e,:] in place for expert-sorted rows [expert_offset[e], expert_offset[e+1])." },
 { "swiglu_clamped", ARR(pSwigluClamped), ARR(oGateUp),
   "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half." },
 { "silu_mul", ARR(pMnD), ARR(oGateUp),
@@ -2344,6 +2353,10 @@ SIMPLE("avx_mla_project", "mla_project", "attn", "absorbed MLA projections", DT_
        L(mla_project)),
 SIMPLE("avx_swiglu_step", "swiglu_step", "elem", "SwiGLU clipped after the SiLU", DT_FLOAT,
        L(swiglu_step)),
+SIMPLE("avx_swiglu_oss", "swiglu_oss", "elem", "GPT-OSS clamped SwiGLU with alpha and up+1",
+       DT_FLOAT, L(swiglu_oss)),
+SIMPLE("avx_moe_bias_add", "moe_bias_add", "moe", "per-expert bias add on expert-sorted rows",
+       DT_FLOAT, L(moe_bias_add)),
 SIMPLE("avx_swiglu_clamped", "swiglu_clamped", "elem", "asymmetrically clipped SwiGLU", DT_FLOAT,
        L(swiglu_clamped)),
 SIMPLE("avx_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,

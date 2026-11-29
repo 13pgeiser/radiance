@@ -757,6 +757,7 @@ int Vocab::load(VocabBuild b) {
             if (has_turn_end && b_.tokens[id] == "</s>") known = false;
             if (!known) continue;
             eog_.push_back(id);
+            eog_named_.push_back(id);
             added += (added.empty() ? "" : " ") + b_.tokens[id] + "=" + std::to_string(id);
         }
         if (!added.empty())

@@ -57,6 +57,8 @@ static Fn pick(int hd, int gqa, bool i8, bool ahead) {
     return nullptr;
 }
 static Fn pick_sink(int hd, int gqa, bool i8) {
+    if (hd == 64 && gqa == 8)
+        return i8 ? r4d_rad_attn_window_sink_h64_gqa8_i8 : r4d_rad_attn_window_sink_h64_gqa8_bf16;
     if (hd == 128 && gqa == 8)
         return i8 ? r4d_rad_attn_window_sink_h128_gqa8_i8 : r4d_rad_attn_window_sink_h128_gqa8_bf16;
     if (hd == 128 && gqa == 16)
@@ -224,6 +226,7 @@ static int run(const Case& c) {
 }
 
 int main(int argc, char** argv) {
+    const int64_t s64  = r4d_rad_attn_window_h64_scratch(nullptr);
     const int64_t s128 = r4d_rad_attn_window_h128_scratch(nullptr);
     const int64_t s256 = r4d_rad_attn_window_h256_scratch(nullptr), s512 = r4d_rad_attn_window_h512_scratch(nullptr);
     std::vector<Case> cases = {
@@ -364,6 +367,24 @@ int main(int argc, char** argv) {
          {1, 1}, {1300, 40}, -1, 262144, s128, 0, -1, false, true},
         {"sink h128 gqa8 kvh4 causal full decode split", 128, 8, 4, false, true, true, false, 0,
          {1, 1}, {1300, 40}, -1, 262144, s128, 0, -1, false, true},
+        /* OpenAI GPT-OSS (arch/gptoss): 64 query heads over 8 KV heads at h64 (gqa 8), causal,
+         * learned sink on every layer, alternating 128-token sliding window and full attention. */
+        {"sink h64 gqa8 kvh2 causal w128 decode split", 64, 8, 2, false, true, true, false, 128,
+         {1, 1}, {600, 40}, -1, 131072, s64, 0, 0, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 decode split i8", 64, 8, 2, true, true, true, false, 128,
+         {1, 1}, {600, 40}, -1, 131072, s64, 0, 0, false, true},
+        {"sink h64 gqa8 kvh2 causal full decode split", 64, 8, 2, false, true, true, false, 0,
+         {1, 1}, {600, 40}, -1, 131072, s64, 0, 0, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 prefill 200 of 600", 64, 8, 2, false, true, false, false,
+         128, {200}, {600}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 prefill 200 of 600 i8", 64, 8, 2, true, true, false, false,
+         128, {200}, {600}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal full prefill 200 of 600", 64, 8, 2, false, true, false, false,
+         0, {200}, {600}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal full ragged + decode", 64, 8, 2, false, true, true, false,
+         0, {150, 1, 70}, {300, 50, 70}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 missing-block i8", 64, 8, 2, true, true, true, false,
+         128, {130, 70}, {400, 70}, 3, 0, 0, 0, 1, false, true},
         /* and what must stay scalar: a verify batch, many sequences, a few rows each */
         {"scalar: 8 x verify16, ragged", 512, 4, 1, false, true, true, false, 0, {16, 16, 16, 16, 16, 16, 16, 16},
          {40, 50, 60, 70, 80, 90, 100, 110}, -1, 262144, s512, 0, 0},

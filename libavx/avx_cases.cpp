@@ -141,6 +141,8 @@ std::vector<Case> build_cases() {
         add("hc_enter",  { HI("M", 5), HI("n", 128), HI("hc", 4), HS("dtype", dt) });
         add("swiglu_clamped", { HI("M", 5), HI("n", 259), HF("limit", 0.5), HS("dtype", dt) });
         add("swiglu_step", { HI("M", 5), HI("n", 259), HF("limit", 0.5), HS("dtype", dt) });
+        add("swiglu_oss", { HI("M", 5), HI("n", 259), HF("alpha", 1.702), HF("limit", 7.0), HS("dtype", dt) });
+        add("moe_bias_add", { HI("M", 5), HI("N", 64), HI("n_expert", 8), HI("top_k", 2), HS("dtype", dt) });
         if (!std::strcmp(dt, "bf16"))
             add("dsa_pool", { HI("M", 7), HI("n", 128), HI("ratio", 4), HS("dtype", "bf16") });
         if (!std::strcmp(dt, "bf16"))

@@ -2556,6 +2556,8 @@ TEST(op_vocabulary) {
         "vha_postmix", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
+        /* GPT-OSS: alpha-scaled clamped SwiGLU with +1 up offset, and per-expert MoE bias. */
+        "swiglu_oss", "moe_bias_add",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -13884,6 +13886,8 @@ std::vector<Geo> geometries() {
         G("dsa_query", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
         G("gemm_nt_f32", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "bf16")),
         G("swiglu_clamped", "M", 3, a.i("M", R).i("n", 8).d("limit", 0.5).s("dtype", "f32")),
+        G("swiglu_oss", "M", 3, a.i("M", R).i("n", 8).d("alpha", 1.702).d("limit", 7.0).s("dtype", "f32")),
+        G("moe_bias_add", "M", 3, a.i("M", R).i("N", 8).i("n_expert", 4).i("top_k", 2).s("dtype", "f32")),
         G("swiglu_step", "M", 3, a.i("M", R).i("n", 8).d("limit", 0.5).s("dtype", "f32")),
         G("router_sigmoid_group_topk", "M", 3, a.i("M", R).i("n_expert", 8).i("top_k", 2)
                                                .i("n_group", 4).i("topk_group", 2).i("norm", 1)
@@ -14034,6 +14038,10 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
         if (d.flags & RAD_OPD_F_IDX_CU) {
             const int64_t S = n > 1 ? n - 1 : 1;
             for (int64_t i = 0; i < n; ++i) st_int(t.dtype, t.data, i, (i * rows) / S);
+        } else if (d.flags & RAD_OPD_F_IDX_PREFIX) {
+            const int64_t S = n > 1 ? n - 1 : 1;
+            const int64_t T = d.idx_max > 0 ? d.idx_max - 1 : 0;
+            for (int64_t i = 0; i < n; ++i) st_int(t.dtype, t.data, i, (i * T) / S);
         } else if (d.idx_const >= 0) {
             for (int64_t i = 0; i < n; ++i) st_int(t.dtype, t.data, i, d.idx_const);
         } else {

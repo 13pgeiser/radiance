@@ -2057,6 +2057,13 @@ static const RadParamSpec pMnDtype[] = {
 };
 static const RadParamSpec pSwigluClamped[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
                                                P_STR("dtype") };
+static const RadParamSpec pSwigluOss[] = { P_INT("M"), P_INT("n"), P_F64("alpha"), P_F64("limit"),
+                                           P_STR("dtype") };
+static const RadParamSpec pMoeBiasAdd[] = { P_INT("M"), P_INT("N"), P_INT("n_expert"),
+                                            P_INT("top_k"), P_STR("dtype") };
+static const RadOperandSpec oMoeBiasAdd[] = {
+    { "y", RAD_OPD_INOUT, 0 }, { "bias", RAD_OPD_WEIGHT, 0 }, { "expert_offset", RAD_OPD_IN, 0 },
+};
 static const RadParamSpec pSwigluClampedQuant[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
                                                     P_INT("group"), P_STR("dtype") };
 static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype"),
@@ -3350,6 +3357,10 @@ static const RadOpSchema kSchemas[] = {
            "BF16 activations times F32 weights, F32 accumulation and output; preserves routing and index gate precision."),
     SCHEMA("swiglu_step", pSwigluClamped, oGateUp,
            "min(silu(gate),limit)*clamp(up,-limit,limit); gate is the first half."),
+    SCHEMA("swiglu_oss", pSwigluOss, oGateUp,
+           "(clamp(up,-limit,limit)+1)*min(gate,limit)*sigmoid(alpha*min(gate,limit)); gate is first half."),
+    SCHEMA("moe_bias_add", pMoeBiasAdd, oMoeBiasAdd,
+           "y[r,:] += bias[e,:] in place for expert-sorted rows [expert_offset[e], expert_offset[e+1])."),
     SCHEMA("swiglu_clamped", pSwigluClamped, oGateUp,
            "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half."),
     SCHEMA("swiglu_clamped_quant_fp8", pSwigluClampedQuant, oGatedQuantFp8,
@@ -4715,6 +4726,7 @@ HALO_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0) HALO_WIN_C(cWinH512G8Fp8, 512, 8, 
 /* The int8 cache at every geometry (libr4d's R4D_WIN_C rows), and the geometries libr4d adds:
  * h128 at gqa 8 and 16 (LiLiCorr's sink drafter, Muse Glimmer's sliding layers), h512 at gqa 16
  * (the Gemma 4 12B's full layers at one rank). */
+HALO_WIN_C(cWinH64G8Bf16, 64, 8, "bf16", 0) HALO_WIN_C(cWinH64G8I8, 64, 8, "i8", 0)
 HALO_WIN_C(cWinH128G1I8, 128, 1, "i8", 0) HALO_WIN_C(cWinH128G4I8, 128, 4, "i8", 0)
 HALO_WIN_C(cWinH128G8Bf16, 128, 8, "bf16", 0) HALO_WIN_C(cWinH128G8I8, 128, 8, "i8", 0)
 HALO_WIN_C(cWinH128G16Bf16, 128, 16, "bf16", 0) HALO_WIN_C(cWinH128G16I8, 128, 16, "i8", 0)
@@ -5542,6 +5554,10 @@ static const RadConstraint cMoeGemmW4I8[] = {
 /* The bf16 expert GEMM: 64-wide column tiles and 64-deep K passes, one table, no group. */
 static const RadConstraint cMoeGemmBf16[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeBiasAdd[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMoeGather[] = {
@@ -7189,6 +7205,18 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, halo_rad_swiglu_step, nullptr, nullptr, nullptr,
   halo_shape_silu_mul },
+{ "swiglu_oss_bf16", "swiglu_oss", "elem",
+  "GPT-OSS clamped SwiGLU with alpha and up+1", "positive finite alpha and limit; pitched rows",
+  "bf16 in and out, fp32 arithmetic", RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, halo_rad_swiglu_oss, nullptr, nullptr, nullptr,
+  halo_shape_silu_mul },
+{ "moe_bias_add_bf16", "moe_bias_add", "moe",
+  "per-expert bias add over expert-sorted rows", "n_expert <= 65536; pitched rows",
+  "bf16 y inout, f32 or bf16 bias, i32 expert_offset", RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cMoeBiasAdd), NOTUNE,
+  nullptr, nullptr, halo_rad_moe_bias_add, nullptr, nullptr, nullptr,
+  halo_shape_moe_bias_add },
 { "swiglu_clamped_bf16", "swiglu_clamped", "elem",
   "asymmetrically clipped SwiGLU", "positive finite limit; pitched rows",
   "bf16 in and out, fp32 arithmetic", RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
@@ -8297,6 +8325,8 @@ HALO_WIN_PAIR(512, 16)
   halo_rad_attn_window_h##HD##_scratch,                                                             \
   nullptr, nullptr,                                                                                \
   halo_shape_attn_paged_sink },
+HALO_WINSINK_ROW(64, 8, bf16kv, bf16, cWinH64G8Bf16, "bf16")
+HALO_WINSINK_ROW(64, 8, i8kv, i8, cWinH64G8I8, "int8 (an f16 scale of K and of V per token and head)")
 HALO_WINSINK_ROW(128, 8, bf16kv, bf16, cWinH128G8Bf16, "bf16")
 HALO_WINSINK_ROW(128, 8, i8kv, i8, cWinH128G8I8, "int8 (an f16 scale of K and of V per token and head)")
 HALO_WINSINK_ROW(128, 16, bf16kv, bf16, cWinH128G16Bf16, "bf16")

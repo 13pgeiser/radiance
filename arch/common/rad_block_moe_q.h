@@ -204,6 +204,8 @@ struct MoeQ {
         int64_t n_group = 1, topk_group = 1;
         /* Clamp of the SwiGLU product (swiglu_clamped); 0 is none. */
         double  swiglu_limit = 0.0;
+        /* GPT-OSS SwiGLU gain (swiglu_oss: (up + 1) * gate * sigmoid(alpha * gate)); 0 is none. */
+        double  swiglu_alpha = 0.0;
         /* The shared arm's clamp where it differs from the routed one (Ling-3.0 clamps its shared
          * expert at 5 or 7 and its routed ones at 4, in different layers); negative: the routed
          * arm's. */
@@ -382,6 +384,7 @@ struct MoeQ {
         Config      cfg{};
         const char* norm        = nullptr;
         const char* router      = nullptr;   /* mlp.gate.weight, [n_expert, n_embd] bf16 */
+        const char* router_linear_bias = nullptr; /* optional linear bias added to router GEMM */
         const char* router_bias = nullptr;   /* GLM noaux_tc correction bias */
         /* DeepSeek-V4.1's image-span correction (layers.*.ffn.gate.bias_vl): selects experts on
          * rows whose RadBatch::vl_mask is 1 instead of `router_bias`. Null: the text bias only. */
@@ -401,6 +404,9 @@ struct MoeQ {
          * already fused gate rows first, as this block wants. */
         const char* experts_gate_up = nullptr;
         const char* experts_down    = nullptr;
+        /* Optional per-expert biases `[n_expert_all, 2*n_ff]` and `[n_expert_all, n_embd]`. */
+        const char* experts_gate_up_bias = nullptr;
+        const char* experts_down_bias    = nullptr;
         /* Some GGUF writers retain gate and up as separate stacked tensors. These three fields
          * describe that layout; each expert's gate/up slices are fused at conversion. */
         const char* experts_gate = nullptr;
@@ -424,7 +430,9 @@ struct MoeQ {
         return c.expert_ids ? (long long)c.expert_ids[e] : (long long)(c.expert_base + e);
     }
 
-    rad_weight w_norm = 0, w_router = 0, w_sgate = 0;
+    rad_weight w_norm = 0, w_router = 0, w_router_bias = 0, w_sgate = 0;
+    rad_weight w_gu_bias = 0, w_dn_bias = 0;
+    rad_op     op_gu_bias = 0, op_dn_bias = 0;
     GlmRouter glm_router{};
     /* The input was normed and quantised by the caller; this block declares no norm. */
     bool       ext_in = false;
@@ -1040,6 +1048,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     w_router = decl_w(b, nm.f("blk.%d.ffn_gate_inp.weight", l), RAD_BF16,
                       {c.n_expert_all, g.n_embd},
                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+    if (src.router_linear_bias) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_gate_inp.bias", l), src.router_linear_bias));
+        w_router_bias = decl_w(b, nm.f("blk.%d.ffn_gate_inp.bias", l), RAD_BF16,
+                               {c.n_expert_all},
+                               RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        if (!w_router_bias) return RAD_E_INVAL;
+    }
     }
 
     if (!ext_in)
@@ -1066,11 +1081,17 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
     } else if (!c.ext_router) {
-    op_router = rw(b, RAD_OP(b, "gemm_nt",
-                      RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.n_expert_all),
-                                 RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                      RAD_WEIGHTS(w_router)),
-                  {w.h.x}, {w.logits});
+    op_router = w_router_bias
+        ? rw(b, RAD_OP(b, "gemm_nt_bias",
+                       RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.n_expert_all),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                       RAD_WEIGHTS(w_router, w_router_bias)),
+             {w.h.x}, {w.logits})
+        : rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.n_expert_all),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                       RAD_WEIGHTS(w_router)),
+             {w.h.x}, {w.logits});
     op_topk = rw(b, RAD_OP(b, "router_topk",
                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert_all),
                                RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
@@ -1367,7 +1388,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         Geom gx = g;
         gx.w_bf16 = true;
         RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
-                                    true, false, c.swiglu_limit, c.swiglu_step != 0));
+                                    true, false, c.swiglu_limit, c.swiglu_step != 0,
+                                    c.swiglu_alpha));
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
@@ -1529,7 +1551,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (down_codebook_fp8) down_eff.q8_fed = down_eff.q8_rot = false;
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
-                                c.swiglu_step != 0));
+                                c.swiglu_step != 0, c.swiglu_alpha));
     {
         const std::vector<rad_weight> tab = tables(w_dn, w_dns);
         const RadParam p4[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
@@ -1633,7 +1655,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         Geom gx = g;
         gx.w_bf16 = true;
         RAD_ARCH_TRY(gq_prot.declare(b, gx, b_pgu, pff, wp, gact, c.rows * c.top_k, true,
-                                     false, c.swiglu_limit, c.swiglu_step != 0));
+                                     false, c.swiglu_limit, c.swiglu_step != 0, c.swiglu_alpha));
         op_pdn = rw(b, rad_decl_op(b, "moe_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
                                       RAD_INT("K", wp), RAD_INT("n_expert", np),
@@ -1859,7 +1881,46 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      *
      * The parameter list, weights and write set are conditional, so each is an array cut to
      * length. */
-    if (op_topk_scatter && !c.shared_ungated && rad_op_declared(b, "router_gemm_topk_scatter")) {
+    if (src.experts_gate_up_bias) {
+        if (split || !prot.empty()) {
+            fprintf(stderr, "radiance: layer %d: per-expert biases require unsplit, unprotected experts\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_gate_up_exps.bias", l), src.experts_gate_up_bias));
+        w_gu_bias = decl_w(b, nm.f("blk.%d.ffn_gate_up_exps.bias", l), RAD_BF16,
+                           {c.n_expert, gu * c.n_ff_exp}, RAD_ACCESS_PER_TOKEN,
+                           c.n_expert < c.n_expert_all ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                           grp_layer(l));
+        if (!w_gu_bias) return RAD_E_INVAL;
+        op_gu_bias = rw(b, RAD_OP(b, "moe_bias_add",
+                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * c.n_ff_exp),
+                                      RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+                                      RAD_STR("dtype", "bf16")),
+                           RAD_WEIGHTS(w_gu_bias)),
+                        {w.egu, w.eoff}, {w.egu});
+        if (!op_gu_bias) return RAD_E_INVAL;
+    }
+    if (src.experts_down_bias) {
+        if (split || !prot.empty()) {
+            fprintf(stderr, "radiance: layer %d: per-expert biases require unsplit, unprotected experts\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_down_exps.bias", l), src.experts_down_bias));
+        w_dn_bias = decl_w(b, nm.f("blk.%d.ffn_down_exps.bias", l), RAD_BF16,
+                           {c.n_expert, g.n_embd}, RAD_ACCESS_PER_TOKEN,
+                           c.n_expert < c.n_expert_all ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                           grp_layer(l));
+        if (!w_dn_bias) return RAD_E_INVAL;
+        op_dn_bias = rw(b, RAD_OP(b, "moe_bias_add",
+                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
+                                      RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+                                      RAD_STR("dtype", "bf16")),
+                           RAD_WEIGHTS(w_dn_bias)),
+                        {w.edn, w.eoff}, {w.edn});
+        if (!op_dn_bias) return RAD_E_INVAL;
+    }
+
+    if (op_topk_scatter && !w_router_bias && !c.shared_ungated && rad_op_declared(b, "router_gemm_topk_scatter")) {
         router_fused_rows = topk_scatter_rows < kMoeRouterFusedRows ? topk_scatter_rows
                                                                     : kMoeRouterFusedRows;
         const bool gate = op_sgate != 0;
@@ -2189,6 +2250,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
                     router_fused_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE);
+    else if (w_router_bias)
+        RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
+                    RAD_W(w_router_bias), RAD_NONE, brow_slice(w.logits, r0, rows, ne_all));
     else
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
@@ -2269,6 +2333,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.egu, rows * k), sp };
         rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     }
+    if (op_gu_bias)
+        RAD_ISSUE_N(c_, op_gu_bias, rows, brows(w.egu, rows * k), RAD_W(w_gu_bias),
+                    brows(w.eoff, ne + 1));
     if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
@@ -2314,6 +2381,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.edn, rows * k), sp };
         rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     }
+    if (op_dn_bias)
+        RAD_ISSUE_N(c_, op_dn_bias, rows, brows(w.edn, rows * k), RAD_W(w_dn_bias),
+                    brows(w.eoff, ne + 1));
     /* This layer's streamed experts are consumed; the next layer's copies may start. */
     (void)rad_expert_prefetch_mark(c_);
     /* The protected experts, over the trailing offsets: the quantised down GEMM zeroed their

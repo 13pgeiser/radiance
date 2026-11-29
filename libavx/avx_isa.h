@@ -77,7 +77,7 @@ int         avx_par_force(int threads);
     X(vha_postmix)          X(hca_compress)         X(hca_attn)                                   \
     X(dsa_index_store)      X(dsa_token_score)      X(dsa_token_select)     X(mla_attn_sparse)    \
     X(swiglu_clamped)       X(ssd_update)                                                         \
-    X(swiglu_step)                                                                                \
+    X(swiglu_step)          X(swiglu_oss)           X(moe_bias_add)                               \
     X(router_sigmoid_topk)                                                                        \
     X(router_sigmoid_group_topk)                                                                  \
     X(dsa_pool)                                                                                   \
