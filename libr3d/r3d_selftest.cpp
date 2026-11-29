@@ -315,6 +315,43 @@ static void check_reference_schemas() {
     dlclose(h);
 }
 
+/* ================================================================== the head's layout hook
+ * logits_gemm_bf16 reads a joined head whose scale is a 128x128 block. A per-row grid {1,128} is the int8
+ * head's; the hook must answer RAD_E_DTYPE for it (the engine and kbench skip a row that does), or this row
+ * is picked for the Qwen 27B head and refuses at the launch. Only the answer's DTYPE-ness is checked. */
+static void check_logits_head_layout() {
+    std::printf("== logits_gemm_bf16: the head's layout hook declines a grid it cannot read\n");
+    typedef int (*LayFn)(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*,
+                         int, RadLayout*);
+    auto lay = (LayFn)dlsym(g_h, "r3d_layout_logits_head");
+    if (!lay) { fail("r3d_layout_logits_head is not exported"); return; }
+    for (const long long br : { 128LL, 1LL }) {
+        RadEncoding e;
+        std::memset(&e, 0, sizeof e);
+        rad_enc_copy_str(e.scheme, "affine");
+        e.n_planes = 2;
+        rad_enc_copy_str(e.plane[0].role, "codes");
+        e.plane[0].dtype = RAD_I8; e.plane[0].kind = RAD_PLANE_TILED;
+        e.plane[0].block[0] = 1; e.plane[0].block[1] = 1;
+        rad_enc_copy_str(e.plane[1].role, "scale");
+        e.plane[1].dtype = RAD_BF16; e.plane[1].kind = RAD_PLANE_TILED;
+        e.plane[1].block[0] = br; e.plane[1].block[1] = 128;
+        const int sel[2] = { 0, 1 };
+        RadTensor pl[2] = {};
+        pl[0].dtype = RAD_I8; pl[0].rank = 2; pl[0].shape[0] = 256; pl[0].shape[1] = 256;
+        pl[0].stride[0] = 256; pl[0].stride[1] = 1;
+        pl[1].dtype = RAD_BF16; pl[1].rank = 2; pl[1].shape[0] = 256 / br; pl[1].shape[1] = 2;
+        pl[1].stride[0] = 2; pl[1].stride[1] = 1;
+        RadLayout L;
+        std::memset(&L, 0, sizeof L);
+        const int rc = lay(nullptr, 0, 1, &e, sel, pl, 2, &L);
+        const bool declined = rc == RAD_E_DTYPE;
+        if (declined == (br == 1)) ok("scale block {%lld,128}: %s", br, declined ? "declined (DTYPE)" : "read");
+        else fail("scale block {%lld,128}: hook answered %d, expected %s", br, rc,
+                  br == 1 ? "RAD_E_DTYPE" : "anything but RAD_E_DTYPE");
+    }
+}
+
 /* ================================================================== band reachability
  *
  * A constraint on a key the band's geometry lacks does not hold (core/util/rad_util.cpp,
@@ -5152,6 +5189,7 @@ int main(int argc, char** argv) {
         check_table();
         check_reference_schemas();
         check_band_reach();
+        check_logits_head_layout();
         check_shapes();
         check_moe_numerics();
         check_moe_i8a8_numerics();
