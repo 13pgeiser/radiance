@@ -21,6 +21,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/glm5next` | `glm5next` | GLM-5.3-Flash, MLA with int8 latent cache (`plugin/glm`), 4 mHC residual streams, vision, native serial MTP |
 | `arch/deepseek41` | `deepseek41` | DeepSeek-V4.1-Flash, MLA + sparse sink attention, GGUF / tiered experts, vision, DSpark drafter |
 | `arch/ernie55` | `ernie55` | Baidu ERNIE-5.5-Flash-Preview, IQ8R / block-FP8 trunk, MXFP4 experts, TP3 EP, DSpark drafter |
+| `arch/gptoss` | `gptoss` | OpenAI GPT-OSS 20B (24L/32E) & 120B (36L/128E), alternating 128-window & full sink GQA 64/8 (`head_dim` 64), YaRN 131K, Harmony reasoning & tools, IQ8R trunk + IQR-V4 experts, TP 1/2/4/8 |
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
@@ -89,3 +90,6 @@ Convert with `rad-convert <Wan2.2-TI2V-5B-Diffusers> --recipe data/recipes/wan-2
 
 ### EXL3-V3 Plugins (`plugin/qwen35_exl3`, `plugin/gemma4_exl3`)
 Target RDNA4 (`plugin/exl3i`, `^gfx12`) with the `mad` codebook. See [`plugin/exl3i/README.md`](../plugin/exl3i/README.md), [`plugin/qwen35_exl3/README.md`](../plugin/qwen35_exl3/README.md) and [`plugin/gemma4_exl3/README.md`](../plugin/gemma4_exl3/README.md) for bpw recipes and details.
+
+### OpenAI GPT-OSS (`gptoss`)
+Upstream releases ship MXFP4 experts at width `2880` (not a multiple of `256` for IQ8R / `128` for IQR-V4). Run `python3 tools/gptoss_prep.py <hf_dir> <out_bf16_dir> --pad 3072` first to dequantise MXFP4, de-interleave `gate_up` into `[gate | up]`, and zero-pad `2880 -> 3072` with exact folded RMSNorm scaling (`w * sqrt(15/16)`, `eps * 15/16`), then convert with `data/recipes/gpt-oss-20b-iq4r-v4.recipe` or `data/recipes/gpt-oss-120b-iq4r-v4.recipe` against recorded Hessians (`CALIB=<dir>`). Serve 20B with `placement: all_vram` (`tp: 1/2/4`, or Strix Halo `libhalo`), and 120B with `tp: 4, placement: all_vram, max-model-len: 131072` on 4× 32 GiB cards (or `placement: expert_tiered` on 1–2 cards).
