@@ -2250,8 +2250,11 @@ int Engine::save_checkpoints() {
                 }
                 if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 /* RADIANCE_DEBUG_CKPT_HASH=1: wait for the snapshot and log a digest of each
-                 * rank's shard, to compare two builds' snapshots byte for byte. A debugging aid:
-                 * it drains the streams. */
+                 * rank's shard, to compare two builds' snapshots byte for byte, and the range of
+                 * each group the slot stores at f32 (the largest magnitude, and how many nonzero
+                 * elements lie below f16's least normal or above its largest finite value), which
+                 * says what --checkpoint-dtype f16 would do to it. A debugging aid: it drains the
+                 * streams. */
                 static const bool hash_on = [] {
                     const char* h = std::getenv("RADIANCE_DEBUG_CKPT_HASH");
                     return h && h[0] == '1';
@@ -2270,6 +2273,29 @@ int Engine::save_checkpoints() {
                                  (long long)(e.ctx_len + e.ckpt_tok + 1), ri,
                                  (int)(e.ckpt_tok + 1 < e.n_tokens), (long long)nb,
                                  (unsigned long long)h);
+                        int64_t off = 0;
+                        for (const KVGroupPlan& gp : rk->kv.plans()) {
+                            if (!gp.stateful()) continue;
+                            const int64_t gb = gp.ck_layer_bytes_per_state() * gp.n_layers;
+                            if (p && gp.ck_dtype == RAD_F32 && off + gb <= nb) {
+                                const float* x = (const float*)(p + off);
+                                float mx = 0.0f;
+                                int64_t tiny = 0, over = 0, nz = 0;
+                                for (int64_t j = 0; j < gb / 4; ++j) {
+                                    const float a = std::fabs(x[j]);
+                                    if (a > mx) mx = a;
+                                    if (a != 0.0f) ++nz;
+                                    if (a != 0.0f && a < 6.103515625e-05f) ++tiny;
+                                    if (a > 65504.0f) ++over;
+                                }
+                                RAD_INFO("ckpt-range seq=%llu rank=%zu group=%s elements=%lld "
+                                         "nonzero=%lld max_abs=%g below_f16_normal=%lld "
+                                         "above_f16_max=%lld", (unsigned long long)e.seq, ri,
+                                         gp.name.c_str(), (long long)(gb / 4), (long long)nz,
+                                         (double)mx, (long long)tiny, (long long)over);
+                            }
+                            off += gb;
+                        }
                     }
                     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 }

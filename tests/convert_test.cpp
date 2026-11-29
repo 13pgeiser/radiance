@@ -370,8 +370,12 @@ TEST(add_vision_copies_every_text_expert_and_dflash_plane_and_adds_only_the_towe
                  source_bytes(layer + "mlp.gate_proj.linear.weight") +
                  source_bytes(layer + "mlp.up_proj.linear.weight"));
 
-    /* Auto media must redeclare the encoder from the finished container. */
-    rc = tiny::run(radtest::config_argv({RAD_E2E_SERVER, "--model", out, "--kernels", "libref", "--debug-graph"}),
+    /* The finished container's radiance.encoder must make the engine declare the tower. The bound
+     * is explicit: a build with no media decoder leaves the tower out on its own (the cache and the
+     * experts have the memory), so auto sizing would leave it undeclared there. 144 patches is 16
+     * whole output rows of the tower's 3x3 merge. */
+    rc = tiny::run(radtest::config_argv({RAD_E2E_SERVER, "--model", out, "--kernels", "libref",
+                                         "--debug-graph", "--mm-max-patches", "144"}),
                    convert_env(), &log);
     if (rc) std::fprintf(stderr, "%s\n", log.c_str());
     REQUIRE_EQ(rc, 0);

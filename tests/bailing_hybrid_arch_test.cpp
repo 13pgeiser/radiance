@@ -418,18 +418,18 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
 TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
     const Case cases[] = {
-        { false, false, 1, 0, 0x86ab7d6c2a6c7d9aull },
-        { false, false, 2, 0, 0x08a9d5eac89cbfdcull },
-        { false, false, 2, 1, 0x6bbc016892e93dacull },
-        { false, true,  1, 0, 0xcdcf0243f2a0c792ull },
-        { false, true,  2, 0, 0xda4c82105c0feb47ull },
-        { false, true,  2, 1, 0xd94daa2c5c90352bull },
-        { true,  false, 1, 0, 0x21f7c41f985de35eull },
-        { true,  false, 2, 0, 0x0420376396574defull },
-        { true,  false, 2, 1, 0xb7df9b2e13bc4ae6ull },
-        { true,  true,  1, 0, 0xf9dec754da195628ull },
-        { true,  true,  2, 0, 0x7da4ef872c9304e9ull },
-        { true,  true,  2, 1, 0xcc97ada7f98fca85ull },
+        { false, false, 1, 0, 0x978134d850ca47beull },
+        { false, false, 2, 0, 0xc384b92b747ace64ull },
+        { false, false, 2, 1, 0x759f0f24fca20db4ull },
+        { false, true,  1, 0, 0xb318f28551b5f856ull },
+        { false, true,  2, 0, 0x41462f9e128aa7f3ull },
+        { false, true,  2, 1, 0x4c986307117ff7b7ull },
+        { true,  false, 1, 0, 0x578e72e8bc63f48aull },
+        { true,  false, 2, 0, 0x60ffc6b7cb08150bull },
+        { true,  false, 2, 1, 0x69f0bb41fdd3fc0eull },
+        { true,  true,  1, 0, 0xd70d3ee5067a8d18ull },
+        { true,  true,  2, 0, 0x3fd5f692fd2d8fbdull },
+        { true,  true,  2, 1, 0xef15249be941e419ull },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();

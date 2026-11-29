@@ -278,19 +278,22 @@ int r3d_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 /* x[r] = wte[ids[r] - vocab_offset]. Ids are global, so the draw's bound is `vocab_offset + n_vocab`:
  * under a shard the draw crosses the slice boundary and exercises the zero-row path. */
 /* The KDA recurrence (r3d_kda_update.hip). The state cache's slot axis is the step's candidate
- * count plus one, and `state_idx` draws inside it, uniquely per sequence. */
+ * count plus one, and `state_idx` draws inside it, uniquely per sequence. The state operand's width
+ * is the deployment's (--state-cache-dtype): the op states it because a shape has no tensor to
+ * read. */
 int r3d_shape_kda_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const char* form = gs(p, n_p, "state_form");
     if (form && !std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
     const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0);
     const int64_t K = gi(p, n_p, "head_k", 0), V = gi(p, n_p, "head_v", 0);
     const uint32_t D = act_dt(p, n_p);
+    const uint32_t S = gi(p, n_p, "state_fp16", 0) ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
     const char* mode = gs(p, n_p, "mode");
     const int64_t history = (mode && !std::strcmp(mode, "verify")) ? M : 1;
     const RadOpdDesc l[] = {
         opd(D, M, H, K), opd(D, M, H, K), opd(D, M, H, V), opd(D, M, H, K), opd(D, M, H),
         opd((uint32_t)RAD_F32, H), opd((uint32_t)RAD_F32, H * K),
-        opd((uint32_t)RAD_F32, history + 1, H, V, K),
+        opd(S, history + 1, H, V, K),
         opd_idx(1, history + 1, -1, RAD_OPD_F_IDX_UNIQUE, history),
         opd_idx(2, M, -1, RAD_OPD_F_IDX_CU),
         opd_idx(1, 0, 1), opd_idx(1, 0, 1), opd(D, M, H, V),

@@ -71,6 +71,21 @@ struct RadCopyRange {
 extern "C" int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                                        const RadCopyRange* ranges, int n, RadStream s);
 
+/* A pitched copy that converts every element on the way: `height` rows of `n` elements, read as
+ * `src_dtype` at `spitch` bytes a row and written as `dst_dtype` at `dpitch`. RAD_F32 to
+ * RAD_BF16 or RAD_F16 and back; equal dtypes are rad_memcpy_2d_async. The conversions are
+ * core/device/cvt.h's, the same bit for bit on every backend: widening is exact, narrowing rounds
+ * to nearest even, keeps subnormals and quiets NaN, and a finite value beyond f16's range
+ * saturates at +-65504.
+ *
+ * Either side may be pinned host memory: the card's kernel reads and writes it across the link in
+ * place, so a narrowing copy to the host moves the narrow bytes, not the wide ones. The card
+ * refuses a pageable address (RAD_E_UNSUPPORTED); every backend refuses a dtype pair not listed
+ * above. */
+extern "C" int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                                       int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                                       RadStream s);
+
 /* One copy of a list: `bytes` from `src` to `dst`, both absolute addresses. */
 struct RadCopySeg {
     const void* src;
@@ -414,6 +429,11 @@ struct DeviceBackend {
      * packet. Null on a backend that keeps none. */
     void    (*stream_counts)(int device, int* open, int* idle);
     int     (*stream_trim)(int device, int keep);
+    /* ---- rad_memcpy_2d_cvt_async. Null on a backend that cannot convert on a copy; the call is
+     * then refused (RAD_E_UNSUPPORTED). */
+    int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                                   int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                                   RadStream s);
 };
 
 

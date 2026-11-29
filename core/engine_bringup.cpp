@@ -4936,7 +4936,7 @@ int64_t Engine::fill_host(int64_t max_bytes) {
  * mapped tables read through and to the host's other work. It is pinned before the host
  * activation arenas and the prefix cache's host tier, so their bytes count as still to come;
  * on a card the amdgpu pin cap bounds it too. */
-int Engine::size_checkpoint_store(int64_t slot, const char* what) {
+int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::string& stored) {
     if (slot <= 0 || !cfg_.prefix_cache) {
         cfg_.checkpoint_slots = 0;
         decide("--checkpoint-slots", "0",
@@ -5024,8 +5024,9 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what) {
     }
     const std::string line =
         fmt("checkpoint slots: auto: %lld %s snapshot(s) of %s in pinned host memory (%s), none of "
-            "it on the card; %s%s%s", (long long)c.slots, what, humanb(slot).c_str(),
-            humanb(slot * c.slots).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
+            "it on the card%s; %s%s%s", (long long)c.slots, what, humanb(slot).c_str(),
+            humanb(slot * c.slots).c_str(), stored.c_str(), need.c_str(), bound.c_str(),
+            gave_way.c_str());
     if (c.slots < floor_slots || c.bound == CheckpointSlots::Bound::Room) RAD_WARN("%s", line.c_str());
     else RAD_INFO("%s", line.c_str());
     return RAD_OK;
@@ -5163,8 +5164,25 @@ int Engine::configure_kv() {
                          "window KV group of its own, speculation on, the prefix cache on and "
                          "--checkpoint-interval above 0");
         }
+        /* --checkpoint-dtype: what a slot stores narrower than the live state, and what the slot
+         * would take without it. Every rank plans from the same flag, so rank 0 speaks for all. */
+        std::string stored;
+        if (const uint32_t dt = ranks_[0]->kv.checkpoint_dtype()) {
+            int64_t live = 0;
+            for (const auto& r : ranks_) live += r->kv.checkpoint_live_bytes();
+            stored = fmt(", the f32 recurrent state stored as %s (--checkpoint-dtype; %s a "
+                         "snapshot at f32)", rad_dtype_name(dt), humanb(live).c_str());
+            decide("--checkpoint-dtype", cfg_.checkpoint_dtype,
+                   fmt("snapshots store the f32 recurrent state as %s: %s a slot instead of %s; "
+                       "the live state stays f32 and a resume rounds it once",
+                       rad_dtype_name(dt), humanb(slot).c_str(), humanb(live).c_str()));
+        } else if (cfg_.checkpoint_dtype != "f32" && slot > 0) {
+            decide("--checkpoint-dtype", "f32",
+                   fmt("%s asked, and this model's snapshots hold no f32 state to narrow; they "
+                       "are stored as the model keeps them", cfg_.checkpoint_dtype.c_str()));
+        }
         const bool sized_auto = cfg_.checkpoint_slots < 0;
-        if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what));
+        if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what, stored));
         const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
         if (slot > 0 && n > 0 && cfg_.prefix_cache) {
             /* Pinned all at once and outside every pool. A store larger than the memory left would
@@ -5198,8 +5216,8 @@ int Engine::configure_kv() {
                 return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
             if (!sized_auto)
                 RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
-                         "none of it on the card", (long long)n, what, humanb(slot).c_str(),
-                         humanb(ck_store_.cap_bytes()).c_str());
+                         "none of it on the card%s", (long long)n, what, humanb(slot).c_str(),
+                         humanb(ck_store_.cap_bytes()).c_str(), stored.c_str());
         } else if (slot > 0 && cfg_.prefix_cache && !sized_auto) {
             RAD_INFO("checkpoint slots: --checkpoint-slots 0 keeps no %s snapshot, so every "
                      "prefix hit on this model prefills from the start", what);

@@ -646,7 +646,7 @@ static const RadOperandSpec oMhcContract[] = {
 static const RadParamSpec pKdaUpdate[] = {
     P_INT("M"), P_INT("heads"), P_INT("head_k"), P_INT("head_v"), P_F64("lower_bound"),
     P_F64("scale"), P_F64("l2_eps"), P_STR("mode"), P_STR("dtype"),
-    P_STRO("state_form"),
+    P_STRO("state_form"), P_INTO("state_fp16"),
 };
 static const RadOperandSpec oKdaUpdate[] = {
     {"q", RAD_OPD_IN, 0}, {"k", RAD_OPD_IN, 0}, {"v", RAD_OPD_IN, 0},

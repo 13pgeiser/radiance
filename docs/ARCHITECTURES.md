@@ -18,7 +18,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/gemma3` | `gemma3` | Gemma 3 & TranslateGemma 27B (BF16 / IQ8R / W4A8, DFlash2) |
 | `arch/gemma4`, `gemma4_bf16` | `gemma4` | Gemma 4 dense (12B/31B) & MoE (26B-A4B), sliding-window + global KV, vision, E2B/E4B audio, IQR/IQ8R-V4, DFlash2 / MTP, control vectors |
 | `plugin/gemma4_exl3` | `gemma4` (`exl3i`) | Gemma 4 dense & MoE with EXL3-V3 trellis linears (`plugin/exl3i`, RDNA4), vision/audio, assistant/DFlash drafter |
-| `arch/glm5next` | `glm5next` | GLM-5.3-Flash, MLA with int8 latent cache (`plugin/glm`), 4 mHC residual streams, vision, native serial MTP |
+| `arch/glm5next` | `glm5next` | GLM-5.3-Flash, MLA with int8 or rotated int6 (i6r) latent cache (`plugin/glm`), f16 KDA state, 4 mHC residual streams, vision, native serial MTP |
 | `arch/deepseek41` | `deepseek41` | DeepSeek-V4.1-Flash, MLA + sparse sink attention, GGUF / tiered experts, vision, DSpark drafter |
 | `arch/ernie55` | `ernie55` | Baidu ERNIE-5.5-Flash-Preview, IQ8R / block-FP8 trunk, MXFP4 experts, TP3 EP, DSpark drafter |
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |

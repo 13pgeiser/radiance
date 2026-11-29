@@ -127,7 +127,8 @@ int64_t dt_bytes(uint32_t dt, int64_t n) {
         case RAD_I64:                                        return n * 8;
         case RAD_F16: case RAD_BF16: case RAD_I16:           return n * 2;
         case RAD_I8: case RAD_U8: case RAD_BOOL:
-        case RAD_F8E4M3: case RAD_F8E5M2:                    return n;
+        case RAD_F8E4M3: case RAD_F8E5M2:
+        case RAD_I4R: case RAD_I6R:                          return n;   /* cache rows are bytes */
         case RAD_I4: case RAD_FP4E2M1:                         return (n + 1) / 2;
         case RAD_I2:                                         return (n + 3) / 4;
         default:                                             return n * 4;
@@ -1703,10 +1704,71 @@ TEST(mla_i8_latent_refuses_a_missing_scale_plane_odd_dimension_or_overlapping_ro
     refused(bad, 512, RAD_E_STRIDE);
 }
 
-TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_i8_scale_bytes) {
+TEST(mla_attention_reads_a_rotated_int6_latent_cache) {
+    constexpr int64_t D = 512, HD = D / 2, BS = 4, ROW = 388;
+    static_assert(ROW == (D / 2) * 6 / 4 + 4, "i6r's row at GLM's latent");
+    /* Deterministic, O(1) values; the rows go through the codec, so the expectation is the
+     * attention over the decoded latent, not over the input. */
+    std::vector<float> lat((size_t)(BS * D));
+    for (int64_t i = 0; i < BS * D; ++i)
+        lat[(size_t)i] = std::sin(0.37f * (float)i) * (1.0f + (float)(i % 7) * 0.1f);
+    T kv(RAD_I6R, { 1, 1, BS, ROW });
+    std::vector<float> dec((size_t)(BS * D));
+    for (int64_t t = 0; t < BS; ++t) {
+        uint8_t* row = kv.mem.data() + t * ROW;
+        rad_kvr_put(row, (int)HD, 6, 0, lat.data() + t * D);
+        rad_kvr_put(row, (int)HD, 6, 1, lat.data() + t * D + HD);
+        rad_kvr_get(row, (int)HD, 6, 0, dec.data() + t * D);
+        rad_kvr_get(row, (int)HD, 6, 1, dec.data() + t * D + HD);
+    }
+    T q(RAD_F32, { 1, 1, D });
+    for (int64_t c = 0; c < D; ++c) q.set(c, std::cos(0.11f * (float)c));
+    T bt(RAD_I32, { 1, 1 }); bt.n({ 0 });
+    T len(RAD_I32, { 1 }); len.n({ BS });
+    T out(RAD_F32, { 1, 1, D });
+    A a;
+    a.t(q).t(kv).t(bt).t(len).t(out).i("M", 1).i("latent_dim", D).i("heads", 1)
+     .i("blocks", 1).i("block_size", BS).d("scale", 0.0625).s("dtype", "f32")
+     .s("kv_dtype", "i6r");
+    REQUIRE_EQ(run("mla_attn", a), RAD_OK);
+    const double scale = 0.0625;
+    double score[BS], mx = -INFINITY;
+    for (int64_t t = 0; t < BS; ++t) {
+        double s = 0;
+        for (int64_t c = 0; c < D; ++c) s += (double)q.at(c) * dec[(size_t)(t * D + c)];
+        score[t] = s * scale;
+        mx = std::max(mx, score[t]);
+    }
+    double want[D] = {}, den = 0;
+    for (int64_t t = 0; t < BS; ++t) {
+        const double w = std::exp(score[t] - mx);
+        den += w;
+        for (int64_t c = 0; c < D; ++c) want[c] += w * dec[(size_t)(t * D + c)];
+    }
+    /* Same order of summation as the reference: the channels in ascending order, f32. */
+    for (int64_t c = 0; c < D; ++c) CHECK_NEAR(out.at(c), want[c] / den, 1e-5);
+
+    /* And the loss against the exact latent, so the cache's width is measured here too. Every
+     * value is a 64-level midrise code, so the read-back attention is close but not identical. */
+    double got = 0, err = 0;
+    for (int64_t c = 0; c < D; ++c) {
+        double e = 0;
+        for (int64_t t = 0; t < BS; ++t) e += dec[(size_t)(t * D + c)];
+        got += e * e;
+    }
+    for (int64_t c = 0; c < D; ++c) {
+        double e = 0;
+        for (int64_t t = 0; t < BS; ++t)
+            e += (double)lat[(size_t)(t * D + c)] - dec[(size_t)(t * D + c)];
+        err += e * e;
+    }
+    CHECK(std::sqrt(err) < 0.05 * std::sqrt(got));
+}
+
+TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_cache_metadata_bytes) {
     const RadKernelInfo* k = kern("mla_attn");
     REQUIRE(k && k->opd_shape);
-    for (const char* cache : { "", "bf16", "fp8_e4m3", "i8" }) {
+    for (const char* cache : { "", "bf16", "fp8_e4m3", "i8", "i6r", "i4r" }) {
         A a;
         a.i("M", 3).i("latent_dim", 512).i("heads", 16).i("blocks", 2).i("block_size", 4)
          .d("scale", 0.0625).s("dtype", "bf16");
@@ -1724,16 +1786,27 @@ TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_i8_scale_bytes) {
         CHECK_EQ(kv.shape[0], 6LL);
         CHECK_EQ(kv.shape[2], 4LL);
         const bool i8 = !std::strcmp(cache, "i8");
-        const uint32_t want_dt = i8 ? (uint32_t)RAD_I8 : !std::strcmp(cache, "fp8_e4m3")
-                                                      ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
+        const bool i6r = !std::strcmp(cache, "i6r");
+        const bool i4r = !std::strcmp(cache, "i4r");
+        const uint32_t want_dt = i8 ? (uint32_t)RAD_I8 : i6r ? (uint32_t)RAD_I6R
+                               : i4r ? (uint32_t)RAD_I4R
+                               : !std::strcmp(cache, "fp8_e4m3") ? (uint32_t)RAD_F8E4M3
+                                                                 : (uint32_t)RAD_BF16;
         CHECK_EQ(kv.dtype, want_dt);
-        CHECK_EQ(kv.shape[3], i8 ? 516LL : 512LL);
+        const int64_t want_row = i6r ? 388 : i4r ? 260 : i8 ? 516 : 512;
+        CHECK_EQ(kv.shape[3], want_row);
     }
     A odd;
     odd.i("M", 1).i("latent_dim", 511).i("heads", 1).i("blocks", 1).i("block_size", 4)
        .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i8");
     const RadArgs* args = odd.get();
     RadOpdDesc kv{};
+    CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
+    /* An even latent whose halves are not a power-of-two head width: 510 -> 255. */
+    A halved;
+    halved.i("M", 1).i("latent_dim", 510).i("heads", 1).i("blocks", 1).i("block_size", 4)
+          .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6r");
+    args = halved.get();
     CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
 }
 
@@ -2469,11 +2542,13 @@ TEST(op_vocabulary) {
         "rmsnorm_had_quant_i8",
         "gated_had_quant_i8",
         "dequant", "dequant_w4",
-        "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
+        "gemm_nt", "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
+        "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
-        "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "rope", "rope_table",
+        "attn_paged", "attn_dense", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
+        "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
         /* libr4d's row-form names, served by the base op's row. */
@@ -6689,6 +6764,106 @@ TEST(op_kv_store_streamed_writes_the_mirror_always_and_the_ring_when_resident) {
      * another token's. */
     for (int i = 0; i < 8; ++i) CHECK_EQ(kv.at(i), 0.0f);
     for (int i = 8; i < 24; ++i) CHECK_EQ(host.at(i), 0.0f);
+}
+
+/* kv_store into the rotated int6 cache (abi/rad_kv_i4r.h): each 256-wide half of a token's row is
+ * the codec's row, so a token is 388 bytes and the bytes are rad_kvr_put's -- the function the
+ * device store reproduces (tests/r4d_emu/test_kvi6r holds that side byte for byte). The float
+ * values are drawn through sin/cos with an outlier, so the scale search picks a clipping candidate;
+ * a negative slot and a slot past the cache leave their rows as they were. */
+TEST(op_kv_store_i6r_writes_the_codec_rows) {
+    constexpr int64_t HD = 256, BS = 4, ROW = 388;
+    const int64_t nt = 3, n_blocks = 2;
+    std::vector<float> kf((size_t)(nt * HD)), vf((size_t)(nt * HD));
+    for (int64_t t = 0; t < nt; ++t)
+        for (int64_t d = 0; d < HD; ++d) {
+            kf[(size_t)(t * HD + d)] = std::sin(0.013f * (float)(t * HD + d)) * (1.0f + (float)(d % 5));
+            vf[(size_t)(t * HD + d)] = std::cos(0.017f * (float)(t * HD + d)) * (1.0f + (float)((d + 1) % 4));
+        }
+    kf[7] = 40.0f;                                    /* a head's outlier, for the scale search */
+    T k(RAD_BF16, { nt, 1, HD }); k.f(kf);
+    T v(RAD_BF16, { nt, 1, HD }); v.f(vf);
+    T sm(RAD_I32, { nt });        sm.n({ 5, -1, 2 }); /* block 1 offset 1, padding, block 0 offset 2 */
+    T kv(RAD_I6R, { n_blocks, 1, BS, ROW });
+    const std::vector<uint8_t> sentinel((size_t)(n_blocks * BS * ROW), 0xa5);
+    kv.raw(sentinel);
+    A a; a.t(k).t(v).t(sm).t(kv)
+          .i("M", nt).i("head_dim", HD).i("n_head_kv", 1).i("block_size", BS)
+          .s("kv_dtype", "i6r");
+    CHECK_OK(run("kv_store", a));
+    std::vector<uint8_t> want(sentinel);
+    for (int64_t t = 0; t < nt; ++t) {
+        const int32_t sl = t == 0 ? 5 : t == 1 ? -1 : 2;
+        if (sl < 0) continue;
+        uint8_t* row = want.data() + (size_t)(sl / BS * BS + sl % BS) * ROW;
+        float x[HD];
+        for (int64_t d = 0; d < HD; ++d) x[d] = k.at(t * HD + d);   /* the bf16 the kernel reads */
+        rad_kvr_put(row, (int)HD, 6, 0, x);
+        for (int64_t d = 0; d < HD; ++d) x[d] = v.at(t * HD + d);
+        rad_kvr_put(row, (int)HD, 6, 1, x);
+    }
+    size_t bad = 0, first = 0;
+    for (size_t i = 0; i < want.size(); ++i)
+        if (kv.mem[i] != want[i]) {
+            if (!bad) first = i;
+            ++bad;
+        }
+    CHECK_EQ(bad, (size_t)0);
+    if (bad)
+        std::fprintf(stderr, "    %zu of %zu bytes differ from rad_kvr_put_rot, first at %zu\n", bad,
+                     want.size(), first);
+    /* And the row reads back as the codec decodes it: the attention over this cache is the
+     * attention over the decoded latent (tests/ref_test's i6r case covers that read). */
+    std::vector<float> got((size_t)HD);
+    rad_kvr_get(kv.mem.data() + (size_t)(5 / BS * BS + 5 % BS) * ROW, (int)HD, 6, 0, got.data());
+    for (int64_t d = 0; d < HD; d += 37) CHECK(std::isfinite(got[(size_t)d]));
+}
+
+/* The streamed rotated int6 store: the mirror always, the ring slot only for a resident block, both
+ * planes the codec's bytes. */
+TEST(op_kv_store_streamed_i6r_writes_the_codec_rows_into_both_planes) {
+    constexpr int64_t HD = 256, BS = 4, ROW = 388;
+    const int64_t nt = 2, blocks = 2, slots = 1;
+    std::vector<float> kf((size_t)(nt * HD)), vf((size_t)(nt * HD));
+    for (int64_t i = 0; i < nt * HD; ++i) {
+        kf[(size_t)i] = std::sin(0.021f * (float)i) * 3.0f;
+        vf[(size_t)i] = std::cos(0.029f * (float)i) * 2.0f;
+    }
+    T k(RAD_BF16, { nt, 1, HD }); k.f(kf);
+    T v(RAD_BF16, { nt, 1, HD }); v.f(vf);
+    T sm(RAD_I32, { nt });        sm.n({ 0, 5 });     /* block 0 offset 0, block 1 offset 1 */
+    T res(RAD_I32, { blocks });   res.n({ -1, 0 });   /* block 0 absent, block 1 in ring slot 0 */
+    T host(RAD_U8, { blocks, BS * ROW });
+    T kv(RAD_I6R, { slots, 1, BS, ROW });
+    const std::vector<uint8_t> sentinel((size_t)(blocks * BS * ROW), 0xa5);
+    std::vector<uint8_t> sentinel_ring((size_t)(slots * BS * ROW), 0xa5);
+    host.raw(sentinel);
+    kv.raw(sentinel_ring);
+    A a; a.t(k).t(v).t(sm).t(kv).t(res).t(host)
+          .i("M", nt).i("head_dim", HD).i("n_head_kv", 1).i("block_size", BS)
+          .s("kv_dtype", "i6r");
+    CHECK_OK(run("kv_store_streamed", a));
+    std::vector<uint8_t> want_mirror(sentinel), want_ring(sentinel_ring);
+    for (int64_t t = 0; t < nt; ++t) {
+        const int32_t sl = t == 0 ? 0 : 5;
+        const int64_t blk = sl / BS, off = sl % BS;
+        float x[HD];
+        /* The mirror always, at the block's own row. */
+        uint8_t* mirror = &want_mirror[(size_t)(blk * BS + off) * ROW];
+        for (int64_t d = 0; d < HD; ++d) x[d] = k.at(t * HD + d);
+        rad_kvr_put(mirror, (int)HD, 6, 0, x);
+        for (int64_t d = 0; d < HD; ++d) x[d] = v.at(t * HD + d);
+        rad_kvr_put(mirror, (int)HD, 6, 1, x);
+        /* The ring only where the residency map says the block is in a slot. */
+        if (res.iat(blk) < 0) continue;
+        uint8_t* ring = &want_ring[(size_t)(res.iat(blk) * BS + off) * ROW];
+        for (int64_t d = 0; d < HD; ++d) x[d] = k.at(t * HD + d);
+        rad_kvr_put(ring, (int)HD, 6, 0, x);
+        for (int64_t d = 0; d < HD; ++d) x[d] = v.at(t * HD + d);
+        rad_kvr_put(ring, (int)HD, 6, 1, x);
+    }
+    CHECK_EQ(std::memcmp(host.mem.data(), want_mirror.data(), want_mirror.size()), 0);
+    CHECK_EQ(std::memcmp(kv.mem.data(), want_ring.data(), want_ring.size()), 0);
 }
 
 /* The bf16 streamed store: both planes hold the values themselves, two bytes an element, exactly
@@ -13662,6 +13837,13 @@ std::vector<Geo> geometries() {
         G("dflash_tree", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                  .i("n_vocab", 30).i("nodes", 3).s("dtype", "bf16")),
         G("gemm_nt", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
+        /* The fused projections' forms: one input and one slice, one input and three, and
+         * two inputs with a slice each (the KDA forget_b/gate_b pair). */
+        G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).s("dtype", "f32")),
+        G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
+                                    .i("N2", 8).s("dtype", "f32").i("src2", 1)),
+        G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).i("N1", 12)
+                                    .s("dtype", "f32").i("src1", 1)),
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("gemm_nt_bias", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         G("gemm_nt_q", "M", 3, a.i("M", R).i("N", 20).i("K", 256).i("group", 128).s("dtype", "fp8a8")),
@@ -13697,6 +13879,9 @@ std::vector<Geo> geometries() {
                               .d("scale", 0.3535533905932738).s("dtype", "bf16")),
         G("kv_store", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head_kv", 2).i("block_size", 4)
                               .s("kv_dtype", "f32")),
+        G("rmsnorm_kv_store", "M", 3, a.i("M", R).i("n", 16).i("head_dim", 8)
+                                      .i("n_head_kv", 1).i("block_size", 4).d("eps", 1e-6)
+                                      .s("dtype", "bf16").s("kv_dtype", "f32")),
         G("kv_store_streamed", "M", 3,
           a.i("M", R).i("head_dim", 8).i("n_head_kv", 2).i("block_size", 8)
            .s("kv_dtype", "i8")),

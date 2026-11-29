@@ -74,6 +74,7 @@
 
 #include "rad_sample.h"
 #include "rad_kv_fp8.h"
+#include "rad_kv_i4r.h"
 
 namespace {
 
@@ -447,12 +448,15 @@ extern "C" int r4d_shape_kda_update(const RadParam* p, int n_p, int operand, Rad
     const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads");
     const int64_t K = pi(p, n_p, "head_k"), V = pi(p, n_p, "head_v");
     const uint32_t D = dt_act(p, n_p, "dtype");
+    /* The state operand's width is the deployment's (--state-cache-dtype): the op states it
+     * because a shape has no tensor to read. */
+    const uint32_t S = pi(p, n_p, "state_fp16") ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
     const char* mode = rad_param_gets(p, n_p, "mode", "");
     const int64_t history = !std::strcmp(mode, "verify") ? M : 1;
     const RadOpdDesc l[] = {
         opd(D, M, H, K), opd(D, M, H, K), opd(D, M, H, V), opd(D, M, H, K), opd(D, M, H),
         opd((uint32_t)RAD_F32, H), opd((uint32_t)RAD_F32, H * K),
-        opd((uint32_t)RAD_F32, history + 1, H, V, K),
+        opd(S, history + 1, H, V, K),
         opd_idx(1, history, history + 1, -1, RAD_OPD_F_IDX_UNIQUE),
         opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
         opd_idx(1, 0, 0, 1), opd_idx(1, 0, 0, 1), opd(D, M, H, V),
@@ -875,9 +879,20 @@ extern "C" int r4d_shape_mla_attn(const RadParam* p, int n_p, int operand, RadOp
     const int64_t B = pi(p, n_p, "blocks"), bs = pi(p, n_p, "block_size"),
                   pages = std::max((int64_t)2, B * M);
     const uint32_t dt = dt_act(p, n_p, "dtype");
-    /* The cache is the query's dtype unless `kv_dtype` names another (fp8_e4m3). */
+    /* The cache is the query's dtype unless `kv_dtype` names another (fp8_e4m3, i8, i6r). A row
+     * is the latent itself at bf16 and E4M3, D + 4 at i8 (the two halves' f16 scales after the
+     * codes), and the rotated int6 cache's two D/2-wide halves at 6 bits (abi/rad_kv_i4r.h):
+     * (D/2) * 6 / 4 + 4 bytes a token and head, 388 at GLM's 512. The int4 cache has no device
+     * MLA row, so it is declined rather than described with a width nothing reads. */
     const uint32_t kv = r4d_pgets(p, n_p, "kv_dtype") ? dt_act(p, n_p, "kv_dtype") : dt;
-    const RadOpdDesc l[] = { opd(dt, M, H, D), opd(kv, pages, 1, bs, D), opd_idx(M, B, pages),
+    if (kv == (uint32_t)RAD_I4R) return RAD_E_UNSUPPORTED;
+    int64_t row = D + (kv == (uint32_t)RAD_I8 ? 4 : 0);
+    if (kv == (uint32_t)RAD_I6R) {
+        const int64_t hd = D / 2;
+        if ((D & 1) || !rad_kv_i4r_hd_ok(hd)) return RAD_E_UNSUPPORTED;
+        row = rad_kvr_row_bytes(hd, 6);
+    }
+    const RadOpdDesc l[] = { opd(dt, M, H, D), opd(kv, pages, 1, bs, row), opd_idx(M, B, pages),
                              opd_idx(M, 0, 0, B * bs), opd(dt, M, H, D) };
     R4D_PICK(l);
 }
@@ -935,6 +950,10 @@ extern "C" int r4d_shape_kv_store(const RadParam* p, int n_p, int operand,
     /* Two blocks of slack, so the slot mapping is not a dense prefix and the block index is
      * actually tested. */
     const int64_t nb = (M + bs - 1) / bs + 2;
+    /* A token's row is 2 * head_dim elements at bf16, E4M3 and i8 (+ 4 bytes of f16 scales) and
+     * 1.5 * head_dim + 4 bytes in the rotated int6 cache (abi/rad_kv_i4r.h). */
+    const int64_t row = KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd;
+    if (KV == (uint32_t)RAD_I6R && !rad_kv_i4r_hd_ok(hd)) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
         /* [tokens, kv_heads, head_dim], as ref spells it. The shim folds trailing extents into
          * one row pitch, so a flattened [M, kv_heads * head_dim] is the same bytes and pitch. */
@@ -943,7 +962,7 @@ extern "C" int r4d_shape_kv_store(const RadParam* p, int n_p, int operand,
         /* A scatter destination, so no slot may repeat (two tokens on one slot race). It indexes
          * positions, n_blocks * block_size, which is no operand's leading extent. */
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, 2 * hd),
+        opd(KV, nb, kvh, bs, row),
     };
     R4D_PICK(l);
 }
@@ -959,15 +978,21 @@ extern "C" int r4d_shape_kv_store_streamed(const RadParam* p, int n_p, int opera
     const int64_t bs  = pi(p, n_p, "block_size");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
     if (M <= 0 || hd <= 0 || kvh <= 0 || bs <= 0 || M > bs) return RAD_E_UNSUPPORTED;
-    /* E4M3 or bf16: the mirror and the ring are byte planes of the same paged layout, and the
-     * mirror's row pitch doubles for a two-byte element. */
-    if (KV != (uint32_t)RAD_F8E4M3 && KV != (uint32_t)RAD_BF16) return RAD_E_UNSUPPORTED;
-    const int64_t row = kvh * bs * 2 * hd * (KV == (uint32_t)RAD_BF16 ? 2 : 1);
+    /* E4M3, bf16 or the rotated int6 cache: the mirror and the ring are byte planes of the same
+     * paged layout, and the mirror's row pitch doubles for a two-byte element. */
+    if (KV != (uint32_t)RAD_F8E4M3 && KV != (uint32_t)RAD_BF16 && KV != (uint32_t)RAD_I6R)
+        return RAD_E_UNSUPPORTED;
+    int64_t row = kvh * bs * 2 * hd * (KV == (uint32_t)RAD_BF16 ? 2 : 1);
+    if (KV == (uint32_t)RAD_I6R) {
+        if (!rad_kv_i4r_hd_ok(hd)) return RAD_E_UNSUPPORTED;
+        row = kvh * bs * rad_kvr_row_bytes(hd, 6);
+    }
     const RadOpdDesc l[] = {
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd_idx(M, 0, bs, -1, RAD_OPD_F_IDX_UNIQUE),   /* slot_mapping, one block */
-        opd(KV, 1, kvh, bs, 2 * hd),              /* kv_cache -- the ring */
+        /* kv_cache -- the ring. The rotated int6 row is 1.5 * head_dim + 4 bytes, not 2 * hd. */
+        opd(KV, 1, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
         opd_idx(1, 0, 1, 0),                      /* res -- the block, resident in slot 0 */
         opd((uint32_t)RAD_U8, 1, row),            /* host -- the layer's mirror */
     };
@@ -1410,7 +1435,7 @@ extern "C" int r4d_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, 
         opd_none(), opd_none(),
         opd((uint32_t)RAD_BF16, M, kvh, hd),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, 2 * hd),
+        opd(KV, nb, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
     };
     R4D_PICK(l);
 }
@@ -1452,7 +1477,7 @@ extern "C" int r4d_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int 
     const RadOpdDesc l[] = {
         opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
         opd_idx(M, 0, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),
-        opd(KV, nb, kvh, bs, 2 * hd),
+        opd(KV, nb, kvh, bs, KV == (uint32_t)RAD_I6R ? rad_kvr_row_bytes(hd, 6) : 2 * hd),
     };
     R4D_PICK(l);
 }

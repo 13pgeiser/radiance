@@ -727,7 +727,7 @@ static const RadOperandSpec oMhcHead[] = {
 static const RadParamSpec pKdaUpdate[] = {
     P_INT("M"), P_INT("heads"), P_INT("head_k"), P_INT("head_v"), P_F64("lower_bound"),
     P_F64("scale"), P_F64("l2_eps"), P_STR("mode"), P_STR("dtype"),
-    P_STRO("state_form"),
+    P_STRO("state_form"), P_INTO("state_fp16"),
 };
 static const RadOperandSpec oKdaUpdate[] = {
     {"q", RAD_OPD_IN, 0}, {"k", RAD_OPD_IN, 0}, {"v", RAD_OPD_IN, 0},
@@ -1015,6 +1015,27 @@ static const RadOperandSpec oPrefetch[] = {
  * (w5a16, w4a16_asym, w4a8i8_asym, w5a8i8): weight rows [0, pb1), [pb1, pb2) and [pb2, N) each
  * meet their own copy of the activation, side by side in a row of `a` ([M, parts * K]). 0 leaves a
  * bound out. Absent on other grids, where a fused projection has one activation. */
+/* Up to three gemm_nt at one M, K and dtype in one launch. Slice i reads a<src<i>> (0..1,
+ * default 0) and b<i> and writes y<i> [M, N<i>]; `a1` is appended after the outputs so the
+ * one-input form's operands keep their positions. libref's schema, field for field. */
+static const RadParamSpec pGemmNtMulti[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "K",     RAD_P_INT, RAD_REQUIRED },
+    { "N0",    RAD_P_INT, RAD_REQUIRED },
+    { "N1",    RAD_P_INT, RAD_OPTIONAL },
+    { "N2",    RAD_P_INT, RAD_OPTIONAL },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "src0",  RAD_P_INT, RAD_OPTIONAL },
+    { "src1",  RAD_P_INT, RAD_OPTIONAL },
+    { "src2",  RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oGemmNtMulti[] = {
+    { "a0", RAD_OPD_IN,     0 },
+    { "b0", RAD_OPD_WEIGHT, 0 }, { "b1", RAD_OPD_WEIGHT, 1 }, { "b2", RAD_OPD_WEIGHT, 1 },
+    { "y0", RAD_OPD_OUT,    0 }, { "y1", RAD_OPD_OUT,    1 }, { "y2", RAD_OPD_OUT,    1 },
+    { "a1", RAD_OPD_IN,     1 },
+};
+
 static const RadParamSpec pGemmNtQ[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
     { "N",     RAD_P_INT, RAD_REQUIRED },
@@ -2483,6 +2504,29 @@ static const RadOperandSpec oKvStore[] = {
 };
 /* `kv_store` for a streamed group: `host`, the authoritative mirror, always written; the ring slot
  * only when `res[block] >= 0`. kv_store's parameters, layout and conversion. */
+/* rmsnorm_kv_store: the norm's x/w/y, then the store's slot mapping and cache. libref's schema,
+ * field for field. */
+static const RadParamSpec pRmsStore[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "n",          RAD_P_INT, RAD_REQUIRED },
+    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
+    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
+    { "block_size", RAD_P_INT, RAD_REQUIRED },
+    { "kv_dtype",   RAD_P_STR, RAD_REQUIRED },
+    { "eps",        RAD_P_F64, RAD_REQUIRED },
+    { "wadd",       RAD_P_F64, RAD_OPTIONAL },
+    { "dtype",      RAD_P_STR, RAD_REQUIRED },
+    { "k_scale",    RAD_P_F64, RAD_OPTIONAL },
+    { "v_scale",    RAD_P_F64, RAD_OPTIONAL },
+};
+static const RadOperandSpec oRmsStore[] = {
+    { "x",            RAD_OPD_IN,     0 },
+    { "w",            RAD_OPD_WEIGHT, 0 },
+    { "y",            RAD_OPD_OUT,    0 },
+    { "slot_mapping", RAD_OPD_IN,     0 },
+    { "kv_cache",     RAD_OPD_INOUT,  0 },
+};
+
 static const RadParamSpec pKvStoreStreamed[] = {
     { "M",          RAD_P_INT, RAD_REQUIRED },
     { "head_dim",   RAD_P_INT, RAD_REQUIRED },
@@ -3878,6 +3922,10 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("kv_store", pKvStore, oKvStore,
            "scatter k and v into kv_cache[n_blocks, kv_heads, block_size, 2*head_dim] -- K at "
            "[.., d] and V at [.., head_dim + d]. A negative slot stores nothing."),
+
+    SCHEMA("rmsnorm_kv_store", pRmsStore, oRmsStore,
+           "rmsnorm into y, then scatter its two halves as k and v into the paged cache, "
+           "one launch; y and the cache's bytes are the rmsnorm and kv_store rows'."),
     SCHEMA("kv_store_streamed", pKvStoreStreamed, oKvStoreStreamed,
            "kv_store for a streamed group: the token's k and v into the group's host mirror at the "
            "BLOCK's identity row always, and into kv_cache[res[block]] only when the residency map "
@@ -4202,6 +4250,10 @@ static const RadOpSchema kSchemas[] = {
            "logit) pairs and an id lane read as f32 is a denormal."),
     SCHEMA("gemm_nt", pGemmNt, oGemmNt,
            "C[M,N] = A[M,K] @ B[N,K]^T, unquantised."),
+
+    SCHEMA("gemm_nt_multi", pGemmNtMulti, oGemmNtMulti,
+           "up to three gemm_nt at one M, K and dtype in one launch: y<i> = a<src<i>> @ b<i>^T, "
+           "each slice's bytes those of the gemm_nt row for it alone at that M."),
     SCHEMA("gemm_nt_q", pGemmNtQ, oGemmNtQ,
            "C[M,N] = A[M,K] @ dequant(Bq)[N,K]^T. `dtype` names the operand COMBINATION, so one "
            "op covers w4a16 through mxfp4a8 and an architecture plugin that changes quant changes "
@@ -6871,6 +6923,128 @@ static const RadConstraint cConv3dRgb[] = { C_IN("dtype", "bf16"), C_EQ("stride"
 static const RadConstraint cConv3dPointwise[] = { C_IN("dtype", "bf16"), C_EQ("stride", 1), C_EQ("stride_t", 1), C_IN("pad", "same"), C_IN("tpad", "zero"), C_EQ("tpre", 0), C_GE("cout", 1), C_LE("cout", 16384), C_EQ("k", 1), C_EQ("kt", 1),
     C_GE("cin", 1), C_LE("cin", 16384), C_EQ("causal", 0), C_EQ("reflect", 0) };
 
+/* rmsnorm_kv_store: the norm's bf16 row, then the store's row for the cache's dtype. */
+static const RadConstraint cRmsStore[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("head_dim", 1), C_GE("n_head_kv", 1),
+    C_GE("block_size", 1), C_IN("dtype", "bf16"),
+    C_IN("kv_dtype", "bf16 fp8_e4m3 i8"),
+};
+
+/* `gemm_nt_multi`: up to three products of one or two activations at one M and K in one launch.
+ * Slice i is the bf16 row a single gemm_nt would select for that N at this M -- the skinny m64
+ * kernel, or the tiled one at prefill widths -- with the same operands, so each slice's bytes are
+ * that gemm_nt's; the slices share no activation unless src<i> says so. K is 16-aligned for the
+ * skinny rows; a slice whose K is not 64-aligned keeps the skinny row. */
+static const RadConstraint cGemmNtMulti[] = {
+    C_GE("M", 1), C_DIV("K", 16), C_GE("N0", 1), C_IN("dtype", "bf16"),
+};
+
+extern "C" int r4d_rad_gemm_nt_multi(const RadArgs* a, RadStream s) {
+    if (!a || !a->t || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
+    const long long K = r4d_geti_or(a, "K", 0), M = r4d_geti_or(a, "M", 0);
+    const char* dt = r4d_gets(a, "dtype");
+    if (K <= 0 || M <= 0 || !dt || std::strcmp(dt, "bf16"))
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    long long N[3] = { 0, 0, 0 };
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const char* key = i == 0 ? "N0" : i == 1 ? "N1" : "N2";
+        N[i] = r4d_geti_or(a, key, 0);
+        if (N[i] <= 0) break;
+        if (!r4d_opt(a, 1 + i) || !r4d_opt(a, 4 + i)) return R4D_NO(RAD_E_INVAL);
+        ++n;
+    }
+    if (n == 0) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* in[2] = { r4d_opt(a, 0), r4d_opt(a, 7) };
+    for (int i = 0; i < n; ++i) {
+        const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
+        const int src = (int)r4d_geti_or(a, key, 0);
+        if (src < 0 || src > 1 || !in[src]) return R4D_NO(RAD_E_INVAL);
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", N[i]), RAD_INT("K", K),
+                                RAD_STR("dtype", "bf16") };
+        const RadTensor ts[] = { *in[src], *r4d_opt(a, 1 + i), *r4d_opt(a, 4 + i) };
+        RadArgs sub{};
+        sub.t = ts;
+        sub.n_t = 3;
+        sub.p = ps;
+        sub.n_p = (int)(sizeof ps / sizeof ps[0]);
+        sub.rank = a->rank;
+        sub.world_size = a->world_size;
+        sub.kv_used_max_h = a->kv_used_max_h;
+        sub.wgp_count = a->wgp_count;
+        const bool tiled = M > 64 && N[i] >= 128 && K % 64 == 0;
+        const int rc = tiled ? r4d_rad_gemm_bf16_tiled(&sub, s)
+                             : r4d_rad_gemm_bf16_m64(&sub, s);
+        if (rc < 0) return rc;
+    }
+    return RAD_OK;
+}
+
+/* `rmsnorm_kv_store`: the norm through the rmsnorm row, then the store through the kv_store row
+ * for the cache's dtype, in one launch. Both are the calls the unfused pair makes, so y and the
+ * cache bytes are unchanged. */
+extern "C" int r4d_rad_rmsnorm_kv_store(const RadArgs* a, RadStream s) {
+    if (!a || !a->t || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
+    const long long n = r4d_geti_or(a, "n", 0), hd = r4d_geti_or(a, "head_dim", 0);
+    const long long kvh = r4d_geti_or(a, "n_head_kv", 1);
+    const long long M = a->t[2].rank >= 1 ? a->t[2].shape[0] : 0;
+    if (n <= 0 || hd <= 0 || kvh <= 0 || n != 2 * hd * kvh || M <= 0)
+        return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_opt(a, 0) || !r4d_opt(a, 1) || !r4d_opt(a, 2) || !r4d_opt(a, 3) || !r4d_opt(a, 4))
+        return R4D_NO(RAD_E_INVAL);
+    const char* dt = r4d_gets(a, "kv_dtype");
+    if (!dt) return R4D_NO(RAD_E_INVAL);
+    const bool i8 = !std::strcmp(dt, "i8");
+    const bool fp8 = !std::strcmp(dt, "fp8_e4m3") || !std::strcmp(dt, "fp8_e5m2");
+    if (!i8 && !fp8 && std::strcmp(dt, "bf16")) return R4D_NO(RAD_E_UNSUPPORTED);
+
+    const RadParam np[] = { RAD_INT("M", M), RAD_INT("n", n),
+                            RAD_F64("eps", r4d_getf(a, "eps", 1e-6)),
+                            RAD_F64("wadd", r4d_getf(a, "wadd", 0.0)),
+                            RAD_STR("dtype", "bf16") };
+    const RadTensor nt[] = { a->t[0], a->t[1], a->t[2] };
+    RadArgs na{};
+    na.t = nt;
+    na.n_t = 3;
+    na.p = np;
+    na.n_p = (int)(sizeof np / sizeof np[0]);
+    na.rank = a->rank;
+    na.world_size = a->world_size;
+    na.kv_used_max_h = a->kv_used_max_h;
+    na.wgp_count = a->wgp_count;
+    const int rc = r4d_rad_rmsnorm(&na, s);
+    if (rc < 0) return rc;
+
+    const RadTensor& y = a->t[2];
+    RadTensor k = y, v = y;
+    k.rank = v.rank = 2;
+    k.shape[0] = v.shape[0] = M;
+    k.shape[1] = v.shape[1] = kvh * hd;
+    k.stride[0] = v.stride[0] = y.stride[0];
+    k.stride[1] = v.stride[1] = 1;
+    v.data = (uint8_t*)y.data + rad_dtype_bytes(y.dtype, kvh * hd);
+
+    const RadParam sp[] = { RAD_INT("M", M), RAD_INT("head_dim", hd),
+                            RAD_INT("n_head_kv", kvh),
+                            RAD_INT("block_size", r4d_geti_or(a, "block_size", 0)),
+                            RAD_STR("kv_dtype", dt),
+                            RAD_F64("k_scale", r4d_getf(a, "k_scale", 1.0)),
+                            RAD_F64("v_scale", r4d_getf(a, "v_scale", 1.0)) };
+    const RadTensor st[] = { k, v, a->t[3], a->t[4] };
+    RadArgs sa{};
+    sa.t = st;
+    sa.n_t = 4;
+    sa.p = sp;
+    sa.n_p = (int)(sizeof sp / sizeof sp[0]);
+    sa.rank = a->rank;
+    sa.world_size = a->world_size;
+    sa.kv_used_max_h = a->kv_used_max_h;
+    sa.wgp_count = a->wgp_count;
+    const RadLaunchFn store = i8 ? r4d_rad_kv_store_i8
+                                 : fp8 ? r4d_rad_kv_store_fp8 : r4d_rad_kv_store;
+    return store(&sa, s);
+}
+
 static const RadKernelInfo kKernels[] = {
 { "flow_unipc_step_f32", "flow_unipc_step", "elem",
   "flow-prediction UniPC BH2 corrector and predictor", "any M, row pitches honoured",
@@ -7912,6 +8086,17 @@ static const RadKernelInfo kKernels[] = {
 /* The store of a streamed KV group: the host mirror always, the ring slot when resident. One
  * workgroup a token, two destinations; the mirror's row pitch is the block's, so a token's bytes
  * land at the same offsets in both planes. */
+/* The normalized latent store: the rmsnorm row, then the kv_store row for the cache's dtype, in
+ * one launch. Both are the calls the unfused pair makes, so y and the cache bytes are unchanged. */
+{ "rmsnorm_kv_store_bf16", "rmsnorm_kv_store", "attn",
+  "rmsnorm into y, then scatter its two halves into the paged cache",
+  "M >= 1; n = 2*head_dim*n_head_kv; bf16 x/y and f32 gain; bf16, fp8_e4m3 or int8 cache",
+  "bf16 x/y, f32 gain, f32 norm reduction; the store row's cache bytes",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cRmsStore), NOTUNE,
+  nullptr, nullptr, r4d_rad_rmsnorm_kv_store, nullptr, nullptr, nullptr,
+  nullptr },
+
 { "kv_store_streamed_fp8", "kv_store_streamed", "attn",
   "scatter k and v into the host mirror always and into the ring slot the residency map names",
   "cache exactly [slots, kv_heads, block_size, 2*head_dim], mirror [blocks, the same row pitch]; "
@@ -9761,6 +9946,17 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   ROW(cGemmNtTiled), ROW(tGemmBf16Tiled), nullptr,
   nullptr, nullptr, r4d_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr,
   r4d_shape_gemm_nt },
+
+{ "gemm_bf16_nt_multi", "gemm_nt_multi", "gemm",
+  "up to three gemm_nt over one or two activations at one M and K, one launch",
+  "M >= 1; K%16; N0, N1, N2 runtime; bf16",
+  "bf16 A / W / C, fp32 accumulate. Each slice runs the row a single gemm_nt would select for "
+  "its N at this M, so each slice's bytes are that gemm_nt's",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_GEMM_SKINNY,
+  ROW(cGemmNtMulti), nullptr, 0, nullptr,
+  nullptr, nullptr, r4d_rad_gemm_nt_multi, nullptr, nullptr, nullptr,
+  nullptr },
+
 
 /* The bf16 GEMM over a bf16x12 weight. The layout hook lays the four planes out for the kernel
  * (r4d_layout.cpp). No operand description: the weight is a stored form whose size the hook owns,

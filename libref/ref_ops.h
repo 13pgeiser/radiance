@@ -163,6 +163,7 @@ int ref_dequant_w4         (const RadArgs*, RadStream);
 
 /* ---- gemm and the vocabulary edges */
 int ref_gemm_nt            (const RadArgs*, RadStream);
+int ref_gemm_nt_multi      (const RadArgs*, RadStream);
 int ref_gemm_nt_bias       (const RadArgs*, RadStream);
 int ref_gemm_nt_q          (const RadArgs*, RadStream);
 int ref_gemm_nt_q_bias     (const RadArgs*, RadStream);
@@ -189,6 +190,7 @@ int ref_chan_stats         (const RadArgs*, RadStream);
  * (ref_sam_attn.cpp). */
 int ref_sam_attn           (const RadArgs*, RadStream);
 int ref_kv_store           (const RadArgs*, RadStream);
+int ref_rmsnorm_kv_store   (const RadArgs*, RadStream);
 /* the store of a streamed group: the host mirror always, the ring slot when the block is
  * resident */
 int ref_kv_store_streamed  (const RadArgs*, RadStream);
@@ -498,6 +500,7 @@ REF_SHAPE_FN(ref_dequant);
 REF_SHAPE_FN(ref_dequant_w4);
 
 REF_SHAPE_FN(ref_gemm_nt);
+REF_SHAPE_FN(ref_gemm_nt_multi);
 REF_SHAPE_FN(ref_gemm_nt_bias);
 REF_SHAPE_FN(ref_gemm_nt_q);
 REF_SHAPE_FN(ref_gemm_nt_q_bias);
@@ -520,6 +523,7 @@ REF_SHAPE_FN(ref_mix_rows);
 REF_SHAPE_FN(ref_chan_stats);
 REF_SHAPE_FN(ref_sam_attn);
 REF_SHAPE_FN(ref_kv_store);
+REF_SHAPE_FN(ref_rmsnorm_kv_store);
 REF_SHAPE_FN(ref_kv_store_streamed);
 REF_SHAPE_FN(ref_rope);
 REF_SHAPE_FN(ref_position_scale);

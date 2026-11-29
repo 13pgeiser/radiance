@@ -64,6 +64,11 @@ const char* rad_meta_gets(const RadModelMeta* m, const char* key, const char* df
  *     [HD, 2HD)          V's int8 codes
  *     [2HD, 2HD + 2)     K's scale (the head's absmax / 127)
  *     [2HD + 2, 2HD + 4) V's scale (absmax / 127)
+ *   RAD_I4R, HD + 4 bytes: K's and V's codes as 4-bit nibbles in the signed-Hadamard basis
+ *     (abi/rad_kv_i4r.h), then their two f16 scales.
+ *   RAD_I6R, 1.5 HD + 4 bytes: the same layout at 6-bit codes -- the low nibbles where i4r's
+ *     codes are, a plane of the high two bits after them -- then the two f16 scales.
+ *   An attention over either takes its query and returns its output in the model's basis.
  *   The plugin declares HD; the core adds the scales' bytes (rad_kv_row_elems). */
 
 /*   RAD_I4R, HD + 4 bytes: K and V rotated (y = H D x / sqrt(HD)) and quantised to 4-bit codes
@@ -78,7 +83,7 @@ const char* rad_meta_gets(const RadModelMeta* m, const char* key, const char* df
 
 /* Elements of a token's row in one head of a paged group declared at `dtype` and `head_dim`: K
  * then V, and under the int8 cache the two f16 scales after them; under the rotated int4 and int6
- * caches their head_dim + 4 and 1.5 head_dim + 4 bytes. */
+ * caches their head_dim + 4 and 1.5 head_dim + 4 bytes (abi/rad_kv_i4r.h). */
 static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
     if (dtype == RAD_I4R) return head_dim + 4;
     if (dtype == RAD_I6R) return head_dim * 3 / 2 + 4;
@@ -126,8 +131,8 @@ typedef struct RadBuildCtx {
      * An ABI field rather than an environment variable because it changes what the model
      * computes, so it must have one visible answer: --kv-cache-dtype. */
     int      kv_dtype;        /* RAD_DT_INVALID = the plugin's default (bf16); RAD_I8; RAD_F8E4M3;
-                               * RAD_I4R / RAD_I6R, served only by a plugin that asks for them by name
-                               * (arch/common/rad_arch.h, rad_kv_cache_dtype_i4r) */
+                               * RAD_I4R / RAD_I6R, served only by a plugin that asks for them by
+                               * name (arch/common/rad_arch.h, rad_kv_cache_dtype_i4r) */
     int      is_draft;        /* this builder scope is a drafter (spec §10) */
     const char* scope;        /* "", "draft", "vision", "audio" -- prefixes declared names */
 

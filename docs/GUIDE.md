@@ -126,6 +126,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `max-num-batched-tokens` | `8192` | Prefill chunk budget per step (`2048`–`4096` typical for large models) |
 | `kv-cache-dtype` | `bf16` | `bf16`, `i8`, `i6r` (rotated 6-bit), `i4r` (rotated 4-bit), or `fp8` |
 | `state-cache-dtype` | `f32` | `f32` or `f16` for linear-attention / delta-net recurrent state |
+| `checkpoint-dtype` | `f32` | `f32`, `bf16` or `f16` for recurrent-state snapshots (the live state stays f32) |
 | `placement` | `auto` | `auto`, `vram`, or `expert_tiered` (heat-driven MoE expert offload) |
 | `host-pool-mib` | auto | Total pinned host RAM for tiered weights (split evenly across ranks) |
 | `weights-disk-tier` | `false` | Stream cold weights from disk (for models larger than VRAM + RAM) |

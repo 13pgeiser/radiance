@@ -165,7 +165,7 @@ static const RadOperandSpec oMhcHead[] = { OPD("h"), WGT("fn"), WGT("scale"), WG
     OUT("x") };
 static const RadParamSpec pKdaUpdate[] = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
     P_INT("head_v"), P_F64("lower_bound"), P_F64("scale"), P_F64("l2_eps"),
-    P_STR("mode"), P_STR("dtype"), P_STRO("state_form") };
+    P_STR("mode"), P_STR("dtype"), P_STRO("state_form"), P_INTO("state_fp16") };
 static const RadOperandSpec oKdaUpdate[] = { OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"),
     WGT("A_log"), WGT("dt_bias"), INOUT("state"), OPD("state_idx"), OPD("cu"),
     OPD_O("num_accepted"), OPD_O("has_init"), OUT("o") };
@@ -457,6 +457,16 @@ static const RadParamSpec pGemm[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR(
 static const RadParamSpec pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
                                            P_STRO("w_dtype") };
 static const RadOperandSpec oGemm[]     = { OPD("a"), WGT("b"), OUT("y") };
+/* Up to three `gemm_nt` at one M, K and dtype in one launch. Slice i reads input
+ * a<src<i>> (0..1, default 0) and weight b<i>, and writes y<i> [M, N<i>]; the slices present are
+ * 0 .. n-1, where n is the last present N<i>. Each slice's bytes are gemm_nt's for that linear
+ * alone at that M. `a1` is the second activation, appended after the outputs so the one-input
+ * form's operands keep their positions. */
+static const RadParamSpec pGemmMulti[] = { P_INT("M"), P_INT("K"), P_INT("N0"), P_INTO("N1"),
+                                           P_INTO("N2"), P_STR("dtype"), P_INTO("src0"),
+                                           P_INTO("src1"), P_INTO("src2") };
+static const RadOperandSpec oGemmMulti[] = { OPD("a0"), WGT("b0"), WGT_O("b1"), WGT_O("b2"),
+                                             OUT("y0"), OUT_O("y1"), OUT_O("y2"), OPD_O("a1") };
 /* The bias form carries an optional epilogue: an activation of the biased product, then a residual
  * add, each rounded to the output dtype as separate tensors would be. */
 static const RadParamSpec pGemmBias[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
@@ -582,6 +592,14 @@ static const RadParamSpec pKvStore[] = { P_INT("M"), P_INT("head_dim"), P_INT("n
                                          P_F64O("k_scale"), P_F64O("v_scale") };
 static const RadOperandSpec oKvStore[] = { OPD("k"), OPD("v"), OPD("slot_mapping"),
                                            INOUT("kv_cache") };
+/* The normalized latent store: rmsnorm's parameters and operands, then kv_store's, in one launch.
+ * `n` is 2 * head_dim * n_head_kv; y's two halves are the k and v kv_store scatters. */
+static const RadParamSpec pRmsStore[] = {
+    P_INT("M"), P_INT("n"), P_INT("head_dim"), P_INT("n_head_kv"), P_INT("block_size"),
+    P_STR("kv_dtype"), P_F64("eps"), P_F64O("wadd"), P_STR("dtype"), P_F64O("k_scale"),
+    P_F64O("v_scale") };
+static const RadOperandSpec oRmsStore[] = { OPD("x"), WGT("w"), OUT("y"), OPD("slot_mapping"),
+                                            INOUT("kv_cache") };
 /* The streamed store: kv_store's parameters, plus the authoritative mirror `host` (always
  * written) and the residency map `res` (read, never written). */
 static const RadParamSpec pKvStoreStreamed[] = {
@@ -1719,7 +1737,9 @@ static const RadOpSchema kSchemas[] = {
   "rounding." },
 { "mla_attn", ARR(pMlaAttn), ARR(oMlaAttn),
   "Softmax over selected latent vectors used as both key and value; per-query page tables and "
-  "visible lengths." },
+  "visible lengths. `kv_dtype` may be i8 (D codes and two f16 half scales a row) or the rotated "
+  "i6r / i4r caches (abi/rad_kv_i4r.h: two D/2-wide rotated halves, each coded at the dtype's "
+  "width with its own f16 scale, (D/2)*bits/4 + 4 bytes a row)." },
 { "mla_attn_paged", ARR(pMlaAttnPaged), ARR(oMlaAttnPaged),
   "Dense causal latent attention over a paged cache whose token row is the latent then the rotated "
   "key part: score = scale * (q . latent + q_rope . rope), value = the latent; sequences as in "
@@ -1944,6 +1964,11 @@ static const RadOpSchema kSchemas[] = {
   "y = q * scale, the inverse of quant_act_i8g. It does NOT undo a rotation." },
 
 { "gemm_nt", ARR(pGemm), ARR(oGemm), "y[M,N] = a[M,K] @ b[N,K]^T, f32 accumulate." },
+{ "gemm_nt_multi", ARR(pGemmMulti), ARR(oGemmMulti),
+  "up to three gemm_nt at one M, K and dtype in one launch: y<i> = a<src<i>> @ b<i>^T, each "
+  "slice's bytes those gemm_nt gives that linear alone at that M. For a few small projections "
+  "that share their input, or a pair over two inputs, where separate launches are mostly fixed "
+  "cost." },
 { "gemm_nt_f32", ARR(pGemmNtF32), ARR(oGemm),
   "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision." },
 { "gemm_nt_bias", ARR(pGemmBias), ARR(oGemmBias),
@@ -2025,6 +2050,10 @@ static const RadOpSchema kSchemas[] = {
 { "kv_store", ARR(pKvStore), ARR(oKvStore),
   "Writes k and v into the paged cache at slot_mapping; a negative slot is skipped. The cache is "
   "INOUT rather than the OUT docs/OPS.md draws, because the op touches only the mapped slots." },
+{ "rmsnorm_kv_store", ARR(pRmsStore), ARR(oRmsStore),
+  "rmsnorm x with the gain (eps/wadd) into y, then scatter y's two head_dim halves as k and v "
+  "into the paged cache exactly as kv_store, in one launch. y is written, so the two unfused ops' "
+  "bytes and the cache's are unchanged." },
 { "kv_store_streamed", ARR(pKvStoreStreamed), ARR(oKvStoreStreamed),
   "kv_store for a streamed group: writes the token's k and v into the group's host mirror ALWAYS, "
   "at the block's identity row, and into the ring slot only when the residency map says the block "
@@ -3204,6 +3233,8 @@ SIMPLE("ref_dequant_w4", "dequant_w4", "quant", "packed int4 weight to row-major
        ref_dequant_w4),
 
 SIMPLE("ref_gemm_nt", "gemm_nt", "gemm", "C = A B^T, f32 accumulate", DT_FLOAT, ref_gemm_nt),
+SIMPLE("ref_gemm_nt_multi", "gemm_nt_multi", "gemm",
+       "up to three C = A B^T at one input, f32 accumulate", DT_FLOAT, ref_gemm_nt_multi),
 SIMPLE("ref_gemm_nt_bias", "gemm_nt_bias", "gemm", "C = A B^T + bias", DT_FLOAT,
        ref_gemm_nt_bias),
 ROWL_GQ("ref_gemm_nt_q", "gemm_nt_q", "gemm", "C = A B^T with group-scaled quantised operands",
@@ -3265,6 +3296,9 @@ SIMPLE("ref_sam_attn", "sam_attn", "attn",
 ROW("ref_kv_store", "kv_store", "attn", "scatter k and v into the paged cache", DT_ANY,
     cPagedBlock, (int)(sizeof(cPagedBlock) / sizeof(cPagedBlock[0])),
     nullptr, nullptr, ref_kv_store, nullptr),
+SIMPLE("ref_rmsnorm_kv_store", "rmsnorm_kv_store", "attn",
+       "rmsnorm into y, then kv_store of y's halves",
+       "bf16 x/y and f32 gain; bf16, fp8-e4m3/e5m2 or int8 cache", ref_rmsnorm_kv_store),
 ROW("ref_kv_store_streamed", "kv_store_streamed", "attn",
     "scatter k and v into the host mirror always and into the resident ring slot", DT_ANY,
     nullptr, 0, nullptr, nullptr, ref_kv_store_streamed, nullptr),

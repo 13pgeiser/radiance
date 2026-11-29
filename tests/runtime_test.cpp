@@ -3434,7 +3434,9 @@ TEST(a_host_gather_from_the_mapped_tier_reads_its_rows_ahead_of_its_kernel) {
     }
     {
         ColdTable ct(radtest::tmp_path("rowpf-b.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         const ColdRun r = cold_run(ct, rows, rb, ids, 4, 50.0, false, false);
         CHECK_OK(r.status);
         CHECK_EQ(r.calls, (int64_t)0);
@@ -3443,7 +3445,9 @@ TEST(a_host_gather_from_the_mapped_tier_reads_its_rows_ahead_of_its_kernel) {
     {
         /* A kernel that fetches its rows itself (rad_kernel_fetches_rows) is left alone. */
         ColdTable ct(radtest::tmp_path("rowpf-c.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         const ColdRun r = cold_run(ct, rows, rb, ids, 4, 50.0, true);
         CHECK_OK(r.status);
         CHECK_EQ(r.calls, (int64_t)0);
@@ -3486,9 +3490,14 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         CHECK_EQ(g_cold_other, (int64_t)0);
     }
     {
-        /* Warm, and the kernel returns at once: beside, and stopped and idle at the return. */
+        /* Warm, and the kernel returns at once: beside, and stopped and idle at the return. The
+         * cold-file prerequisite is the filesystem's, not the read ahead's: a filesystem that keeps
+         * a just-written file cached (a container build's overlay, tmpfs) cannot tell warm from
+         * cold, so this case skips there as the one above it does. */
         ColdTable ct(radtest::tmp_path("rowpf-e.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         warm(ct);
         const ColdRun r = cold_run(ct, rows, rb, ids.data(), n, 0.0);
         CHECK_OK(r.status);
@@ -3502,7 +3511,9 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         /* The sample itself: every sampled row in -> true; the first sampled row's page out
          * -> false; a cold table -> false. */
         ColdTable ct(radtest::tmp_path("rowpf-f.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         RadTensor t[2]{};
         t[0].data = ids.data(); t[0].dtype = RAD_I32; t[0].rank = 1; t[0].shape[0] = n; t[0].stride[0] = 1;
         t[1].data = ct.base;

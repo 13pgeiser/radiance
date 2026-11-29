@@ -771,6 +771,50 @@ void shape_cases(std::vector<Hand>& hs) {
                     .ps("state_form", "anchor");
                 hs.push_back(std::move(h));
             }
+    /* The same at f16 (--state-cache-dtype f16): the committed state and the replay record are
+     * rounded at every store, so the kernel is held to libref's f16; a boundary costs one f16 ulp,
+     * inside this case's 1% band. */
+    for (const char* mode : { "prefill", "verify" })
+        for (int accepted : { 1, 2, 3 })
+            for (int cold : { 0, 1 }) {
+                constexpr int64_t D = 128;
+                Hand h("KDA anchor accepted-prefix replay, f16 state", "kda_update", 0.01);
+                h.dense(RAD_BF16, { 2, 1, D }, hfill(201, 0.25f))
+                    .dense(RAD_BF16, { 2, 1, D }, hfill(202, 0.25f))
+                    .dense(RAD_BF16, { 2, 1, D }, hfill(203, 0.25f))
+                    .dense(RAD_BF16, { 2, 1, D }, hfill(204, 0.25f))
+                    .dense(RAD_BF16, { 2, 1 }, hfill(205, 0.25f))
+                    .dense(RAD_F32, { 1 }, [](int64_t) { return 0.0f; })
+                    .dense(RAD_F32, { D }, [](int64_t) { return -1.0f; })
+                    .dense(
+                        RAD_F16, { 2, 1, D, D },
+                        [](int64_t i) {
+                            if (i < D * D) return 0.125f;
+                            i -= D * D;
+                            if (!i) return 3.0f;
+                            if (i > 3 * 385) return 0.0f;
+                            const int at = (int)((i - 1) % 385);
+                            return at < 128 ? 0.01f : at < 256 ? 0.125f : at < 384 ? 0.75f : 0.5f;
+                        },
+                        true)
+                    .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
+                    .idx({ 0, 2 })
+                    .idx({ accepted })
+                    .idx({ cold ? 0 : 1 })
+                    .dense(RAD_BF16, { 2, 1, D }, hfill(206), true)
+                    .pi("M", 2)
+                    .pi("heads", 1)
+                    .pi("head_k", D)
+                    .pi("head_v", D)
+                    .pf("lower_bound", -5)
+                    .pf("scale", 1.0 / std::sqrt(128.0))
+                    .pf("l2_eps", 1e-6)
+                    .ps("mode", mode)
+                    .ps("dtype", "bf16")
+                    .ps("state_form", "anchor")
+                    .pi("state_fp16", 1);
+                hs.push_back(std::move(h));
+            }
     /* Nemotron-H's Mamba-2 under the same two-copy state: a scratch holding three records of
      * 1 + head_dim + d_state floats (decay, u, B) behind the count. */
     for (const char* mode : { "prefill", "verify" })

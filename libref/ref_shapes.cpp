@@ -70,6 +70,7 @@
 /* rad_param_find / rad_param_getdim / rad_param_gets / rad_dtype_parse. */
 #include "rad_builder.h"   /* rad_kv_row_elems */
 #include "rad_kv_fp8.h"
+#include "rad_kv_i4r.h"
 #include "rad_plugin.h"
 #include "rad_runtime.h"   /* RAD_VGEOM_N */
 #include "rad_sample.h"
@@ -352,11 +353,12 @@ int ref_kda_update_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     if (M < 1 || H < 1 || K < 1 || K > 128 || V < 1 || V > 128) return RAD_E_UNSUPPORTED;
     const char* mode = gs(p, n_p, "mode");
     const int64_t history = mode && !std::strcmp(mode, "verify") ? M : 1;
+    const uint32_t S = gi(p, n_p, "state_fp16", 0) ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
     Opd o;
     o.t(D, {M, H, K}); o.t(D, {M, H, K}); o.t(D, {M, H, V});
     o.t(D, {M, H, K}); o.t(D, {M, H});
     o.t((uint32_t)RAD_F32, {H}); o.t((uint32_t)RAD_F32, {H * K});
-    o.t((uint32_t)RAD_F32, {history + 1, H, V, K});
+    o.t(S, {history + 1, H, V, K});
     o.t_idx({1, history}, history + 1, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);
     o.t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     o.t_idx({1}, 0, 1, 0); o.t_idx({1}, 0, 1, 0);
@@ -1193,13 +1195,18 @@ int ref_mla_attn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
                   pages = std::max((int64_t)2, B * M);
     if (M < 1 || D < 1 || D > 2048 || H < 1 || B < 1 || bs < 1) return RAD_E_UNSUPPORTED;
     const uint32_t dtype = act_dt(p, n_p);
-    /* An i8 latent has D codes followed by the two halves' f16 scales (four bytes). */
+    /* The latent is d wide in two halves. An i8 row is d codes followed by the two halves' f16
+     * scales (four bytes); a rotated row (i6r, i4r; abi/rad_kv_i4r.h) is each half's codes and its
+     * f16 scale, d * bits / 4 + 4 bytes. */
     const char* kvs = gs(p, n_p, "kv_dtype");
     const uint32_t kv = kvs && dt_parse(kvs) != (uint32_t)RAD_DT_INVALID ? dt_parse(kvs) : dtype;
+    const int bits = rad_kvr_bits(kv);
+    if (bits && (D % 2 || !rad_kv_i4r_hd_ok(D / 2))) return RAD_E_UNSUPPORTED;
     if (kv == (uint32_t)RAD_I8 && D % 2) return RAD_E_UNSUPPORTED;
+    const int64_t row = bits ? (D / 2) * bits / 4 + 4 : D + (kv == (uint32_t)RAD_I8 ? 4 : 0);
     Opd o;
     o.t(dtype, { M, H, D });
-    o.t(kv, { pages, 1, bs, D + (kv == (uint32_t)RAD_I8 ? 4 : 0) });
+    o.t(kv, { pages, 1, bs, row });
     o.t_idx({ M, B }, pages, -1, 0);
     o.t_idx({ M }, 0, B * bs, 0);
     o.t(dtype, { M, H, D });
@@ -1660,6 +1667,32 @@ int ref_gemm_nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     return o.finish("gemm_nt", operand, out);
 }
 
+/* gemm_nt_multi at one to three slices: one or two activations, then every weight (the absent
+ * optional ones skipped), then every output. The MLA block's q_a + kv_a is the two-slice form
+ * over a0; the KDA block's down-projection is the three-slice form over a0; its forget_b/gate_b
+ * pair is two slices over a0 and a1. */
+int ref_gemm_nt_multi_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), K = gi(p, n_p, "K", 0);
+    const int64_t N0 = gi(p, n_p, "N0", 0), N1 = gi(p, n_p, "N1", 0), N2 = gi(p, n_p, "N2", 0);
+    if (M < 1 || K < 1 || N0 < 1) return RAD_E_UNSUPPORTED;
+    const int n = N1 < 1 ? 1 : N2 < 1 ? 2 : 3;
+    const int64_t S[3] = { gi(p, n_p, "src0", 0), gi(p, n_p, "src1", 0),
+                           gi(p, n_p, "src2", 0) };
+    Opd o;
+    o.t(D, { M, K });       /* a0 */
+    o.t(D, { N0, K });      /* b0 */
+    if (n > 1) o.t(D, { N1, K }); else o.skip();   /* b1 */
+    if (n > 2) o.t(D, { N2, K }); else o.skip();   /* b2 */
+    o.t(D, { M, N0 });      /* y0 */
+    if (n > 1) o.t(D, { M, N1 }); else o.skip();   /* y1 */
+    if (n > 2) o.t(D, { M, N2 }); else o.skip();   /* y2 */
+    bool second = false;
+    for (int i = 0; i < n; ++i) second = second || S[i] == 1;
+    if (second) o.t(D, { M, K }); else o.skip();   /* a1 */
+    return o.finish("gemm_nt_multi", operand, out);
+}
+
 int ref_gemm_nt_bias_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
@@ -2071,6 +2104,31 @@ int ref_kv_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     o.t_idx({ M }, nb * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);   /* slot_mapping */
     o.t(KV, { nb, kvh, bs, rad_kv_row_elems(KV, hd) });   /* kv_cache, INOUT */
     return o.finish("kv_store", operand, out);
+}
+
+/* rmsnorm_kv_store: the norm's x/w/y, then the store's slot mapping and cache. The gain is f32
+ * (the model's norm gain); the store's cache takes the kv_dtype. `n` is 2 * head_dim *
+ * n_head_kv, y's two halves being k and v. */
+int ref_rmsnorm_kv_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t n   = gi(p, n_p, "n", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t kvh = gi(p, n_p, "n_head_kv", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || n <= 0 || hd <= 0 || n != 2 * hd * kvh || kvh <= 0 || bs <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t nb = (M + bs - 1) / bs + 2;
+    const uint32_t D  = (uint32_t)RAD_BF16;
+    const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? D : kv;
+
+    Opd o;
+    o.t(D, { M, n });                                /* x */
+    o.t((uint32_t)RAD_F32, { n });                   /* w */
+    o.t(D, { M, n });                                /* y */
+    o.t_idx({ M }, nb * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);   /* slot_mapping */
+    o.t(KV, { nb, kvh, bs, rad_kv_row_elems(KV, hd) });   /* kv_cache, INOUT */
+    return o.finish("rmsnorm_kv_store", operand, out);
 }
 
 /* The streamed store: kv_store's geometry plus the mirror (one block a row at the ring's pitch)

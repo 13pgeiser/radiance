@@ -1078,8 +1078,8 @@ static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
     if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) {
         const int six = c->kv_dtype == RAD_I6R;
         fprintf(stderr, "radiance: --kv-cache-dtype %s: this model's attention has no rotated "
-                        "int%d cache (it is Qwen3.8-Flash-Next's, qwen4exp_fp8); i8 is the 8-bit cache "
-                        "every paged attention serves\n", six ? "i6r" : "i4r", six ? 6 : 4);
+                        "int%d cache; i8 is the 8-bit cache every paged attention serves\n",
+                six ? "i6r" : "i4r", six ? 6 : 4);
         return RAD_DT_INVALID;
     }
     return (c && c->kv_dtype != RAD_DT_INVALID) ? (uint32_t)c->kv_dtype : dflt;

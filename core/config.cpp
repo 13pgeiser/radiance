@@ -100,10 +100,10 @@ static const Flag g_flags[] = {
                                         "Not with --gpu-memory-mib" },
     { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
                                         "token of context costs: K and V as int8 with one scale each per\n"
-                                        "token and head. i4r halves i8's: K and V rotated (Hadamard) to\n"
-                                        "int4, one scale each; i6r the same at int6 (3/4 of i8's);\n"
-                                        "Qwen3.8-Flash-Next only. fp8 (E4M3): GLM-5.3's latent cache;\n"
-                                        "DeepSeek-V4.1's compressed latent and index keys, exact" },
+                                        "token and head. i6r/i4r: the rotated caches at 6/4-bit codes,\n"
+                                        "3/4 and half of i8's bytes, where a plugin serves them. fp8\n"
+                                        "(E4M3): GLM-5.3's latent cache; DeepSeek-V4.1's compressed\n"
+                                        "latent and index keys, exact (the bf16 cache's bits)" },
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
                                         "f16 halves the state pool, its checkpoints and its traffic,\n"
                                         "and is lossy; the qwen35 plugins serve it" },
@@ -228,6 +228,11 @@ static const Flag g_flags[] = {
     "                                    --checkpoint-policy keeps for a --max-model-len session, plus\n"
     "                                    one, for each of --max-num-seqs, within an eighth of host\n"
     "                                    memory. N fixes the total; 0 keeps none" },
+    { "--checkpoint-dtype",   "T",      "f32 (default) | bf16 | f16 -- the precision a snapshot\n"
+    "                                    stores an f32 recurrent state in. bf16 and f16 about\n"
+    "                                    halve a slot, so the same memory holds about twice the\n"
+    "                                    snapshots; a resume then rounds the state once. The live\n"
+    "                                    state is not narrowed" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--checkpoint-draft-window", nullptr, "keep a block drafter's own sliding-window KV in the checkpoint\n"
     "                                    slots of a model with linear state (no effect elsewhere), so\n"
@@ -1024,6 +1029,14 @@ int config_parse(int argc, char** argv, Config* c) {
             } else if (!parse_int(a.c_str(), v, 0, INT64_MAX, &c->checkpoint_slots)) {
                 return RAD_E_INVAL;
             }
+        }
+        else if (S("--checkpoint-dtype")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "f32") && std::strcmp(v, "bf16") && std::strcmp(v, "f16")) {
+                RAD_ERR("--checkpoint-dtype takes f32, bf16 or f16, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->checkpoint_dtype = v;
         }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
         else if (S("--checkpoint-draft-window")) c->checkpoint_draft_window = true;
@@ -1927,6 +1940,7 @@ const ShowRow kShow[] = {
           return c.prefill_span_min < 0 ? std::string("auto") : num(c.prefill_span_min); } },
     { "--checkpoint-slots",   [](const Config& c) {
           return c.checkpoint_slots < 0 ? std::string("auto") : num(c.checkpoint_slots); } },
+    { "--checkpoint-dtype",   [](const Config& c) { return c.checkpoint_dtype; } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--checkpoint-draft-window", [](const Config& c) { return onoff(c.checkpoint_draft_window); } },

@@ -97,7 +97,7 @@ static const RadOperandSpec oMhcHead[] = { OPD("h"), WGT("fn"), WGT("scale"), WG
     OUT("x") };
 static const RadParamSpec pKdaUpdate[] = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
     P_INT("head_v"), P_F64("lower_bound"), P_F64("scale"), P_F64("l2_eps"),
-    P_STR("mode"), P_STR("dtype"), P_STRO("state_form") };
+    P_STR("mode"), P_STR("dtype"), P_STRO("state_form"), P_INTO("state_fp16") };
 static const RadOperandSpec oKdaUpdate[] = { OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"),
     WGT("A_log"), WGT("dt_bias"), INOUT("state"), OPD("state_idx"), OPD("cu"),
     OPD_O("num_accepted"), OPD_O("has_init"), OUT("o") };
@@ -382,6 +382,14 @@ static const RadParamSpec pGemm[]       = { P_INT("M"), P_INT("N"), P_INT("K"), 
 static const RadParamSpec pGemmNtF32[]  = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
                                             P_STRO("w_dtype") };
 static const RadOperandSpec oGemm[]     = { OPD("a"), WGT("b"), OUT("y") };
+/* Up to three gemm_nt at one M, K and dtype in one launch; slice i reads a<src<i>> (0..1,
+ * default 0), weight b<i> and writes y<i> [M, N<i>]. `a1` is appended after the outputs so the
+ * one-input form's operands keep their positions. Mirrors libref's schema field for field. */
+static const RadParamSpec pGemmMulti[]  = { P_INT("M"), P_INT("K"), P_INT("N0"), P_INTO("N1"),
+                                            P_INTO("N2"), P_STR("dtype"), P_INTO("src0"),
+                                            P_INTO("src1"), P_INTO("src2") };
+static const RadOperandSpec oGemmMulti[] = { OPD("a0"), WGT("b0"), WGT_O("b1"), WGT_O("b2"),
+                                             OUT("y0"), OUT_O("y1"), OUT_O("y2"), OPD_O("a1") };
 static const RadParamSpec pGemmBias[]   = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
                                            P_STRO("act") };
 static const RadOperandSpec oGemmBias[] = { OPD("a"), WGT("b"), WGT("bias"), OPD_O("res"),
@@ -483,6 +491,14 @@ static const RadParamSpec pKvStore[]   = { P_INT("M"), P_INT("head_dim"), P_INT(
                                            P_F64O("k_scale"), P_F64O("v_scale") };
 static const RadOperandSpec oKvStore[] = { OPD("k"), OPD("v"), OPD("slot_mapping"),
                                            INOUT("kv_cache") };
+/* rmsnorm_kv_store: the norm's x/w/y, then the store's slot mapping and cache. Mirrors libref's
+ * schema field for field. */
+static const RadParamSpec pRmsStore[] = {
+    P_INT("M"), P_INT("n"), P_INT("head_dim"), P_INT("n_head_kv"), P_INT("block_size"),
+    P_STR("kv_dtype"), P_F64("eps"), P_F64O("wadd"), P_STR("dtype"), P_F64O("k_scale"),
+    P_F64O("v_scale") };
+static const RadOperandSpec oRmsStore[] = { OPD("x"), WGT("w"), OUT("y"), OPD("slot_mapping"),
+                                            INOUT("kv_cache") };
 /* The streamed store: kv_store's parameters and the group's two copies beside the ring. `host` is
  * the authoritative mirror and is always written; `res` is the residency map and is read only. */
 static const RadParamSpec pKvStoreStreamed[] = {
@@ -1493,6 +1509,9 @@ static const RadOpSchema kSchemas[] = {
 { "gemm_nt", ARR(pGemm), ARR(oGemm),
   "C = A B^T, f32 accumulate, cache-blocked with a register-blocked microkernel; it sums in a "
   "different order from libref's straight loop." },
+{ "gemm_nt_multi", ARR(pGemmMulti), ARR(oGemmMulti),
+  "up to three gemm_nt at one M, K and dtype in one launch: y<i> = a<src<i>> @ b<i>^T, each "
+  "slice's bytes those of gemm_nt's for it alone at that M (the same driver, so the same order)." },
 { "gemm_nt_bias", ARR(pGemmBias), ARR(oGemmBias),
   "C = act(A B^T + bias) + res, each step rounded to C's dtype." },
 { "gemm_nt_q", ARR(pGemmQ), ARR(oGemmQ),
@@ -1548,6 +1567,9 @@ static const RadOpSchema kSchemas[] = {
   "over the head's "
   "whole head_dim, softmax in f32 with the max subtracted, out = sum p*v, pad rows dropped." },
 { "kv_store", ARR(pKvStore), ARR(oKvStore), "scatter k and v into the paged cache." },
+{ "rmsnorm_kv_store", ARR(pRmsStore), ARR(oRmsStore),
+  "rmsnorm into y, then scatter its two halves as k and v into the paged cache, one launch; "
+  "the same row kernels the two unfused ops use." },
 { "kv_store_streamed", ARR(pKvStoreStreamed), ARR(oKvStoreStreamed),
   "kv_store for a streamed group: writes k and v into the host mirror always, at the block's "
   "identity row, and into the ring slot only when the residency map says the block is resident. A "
@@ -2422,6 +2444,8 @@ SIMPLE("avx_gated_quant_fp8", "gated_quant_fp8", "quant",
 
 SIMPLE("avx_gemm_nt", "gemm_nt", "gemm", "C = A B^T, f32 accumulate, cache-blocked", DT_FLOAT,
        L(gemm_nt)),
+SIMPLE("avx_gemm_nt_multi", "gemm_nt_multi", "gemm",
+       "up to three C = A B^T at one input, f32 accumulate", DT_FLOAT, L(gemm_nt_multi)),
 SIMPLE("avx_gemm_nt_bias", "gemm_nt_bias", "gemm", "C = A B^T + bias", DT_FLOAT, L(gemm_nt_bias)),
 ROWL("avx_gemm_nt_q", "gemm_nt_q", "gemm", "C = A B^T with group-scaled quantised operands",
      "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; u2 / u4 / u5 codes with an f16 scale "
@@ -2480,6 +2504,10 @@ SIMPLE("avx_sam_attn", "sam_attn", "attn",
        L(sam_attn)),
 ROW("avx_kv_store", "kv_store", "attn", "scatter k and v into the paged cache", DT_ANY,
     cPagedBlock, (int)(sizeof(cPagedBlock) / sizeof(cPagedBlock[0])), L(kv_store)),
+ROW("avx_rmsnorm_kv_store", "rmsnorm_kv_store", "attn",
+    "rmsnorm into y, then scatter y's halves into the paged cache",
+    "bf16 x/y and f32 gain; bf16, fp8 or int8 cache",
+    cPagedBlock, (int)(sizeof(cPagedBlock) / sizeof(cPagedBlock[0])), L(rmsnorm_kv_store)),
 ROW("avx_kv_store_streamed", "kv_store_streamed", "attn",
     "scatter k and v into the host mirror always and into the resident ring slot", DT_ANY,
     cPagedBlock, (int)(sizeof(cPagedBlock) / sizeof(cPagedBlock[0])), L(kv_store_streamed)),

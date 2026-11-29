@@ -604,8 +604,9 @@ AVX_KERNEL(kda_update) {
     if (T < 1) return RAD_E_SHAPE;
     if (!headed(q, T, H, K) || !headed(k, T, H, K) || !headed(v, T, H, V) || !headed(g, T, H, K) ||
         !headed(b, T, H, 1) || !headed(out, T, H, V) || numel(&al) != H || numel(&bias) != H * K ||
-        s.rank != 4 || s.dtype != RAD_F32 || s.shape[1] != H || s.shape[2] != V ||
-        s.shape[3] != K || idx.rank != 2 || idx.dtype != RAD_I32 || idx.shape[0] < N ||
+        s.rank != 4 || (s.dtype != RAD_F32 && s.dtype != RAD_F16) || s.shape[1] != H ||
+        s.shape[2] != V || s.shape[3] != K || idx.rank != 2 || idx.dtype != RAD_I32 ||
+        idx.shape[0] < N ||
         idx.shape[1] < 1 || (accepted && (accepted->dtype != RAD_I32 || numel(accepted) < N)) ||
         (init && (init->dtype != RAD_I32 || numel(init) < N)))
         return RAD_E_SHAPE;

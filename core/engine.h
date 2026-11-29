@@ -465,8 +465,9 @@ private:
     /* dev_page_in (or the live form with `left`) and the refill of what it mapped back empty. */
     int page_back_in(int64_t* left);
     int configure_kv();
-    /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind). */
-    int size_checkpoint_store(int64_t slot, const char* what);
+    /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind;
+     * `stored`, appended to the line, what --checkpoint-dtype narrowed). */
+    int size_checkpoint_store(int64_t slot, const char* what, const std::string& stored = "");
     /* Maps the step's logits rows back to the sequences that wanted them. Not the identity: a
      * mid-prompt prefill chunk produces no row, and a speculative verify produces 1 + n_spec. */
     struct StepOut {

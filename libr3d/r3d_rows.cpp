@@ -436,7 +436,7 @@ static const RadOperandSpec oGdnRecurrent[] = { { "q", RAD_OPD_IN, 0 },
 static const RadParamSpec pKdaUpdate[] = {
     P_INT("M"), P_INT("heads"), P_INT("head_k"), P_INT("head_v"), P_F64("lower_bound"),
     P_F64("scale"), P_F64("l2_eps"), P_STR("mode"), P_STR("dtype"),
-    P_STRO("state_form"),
+    P_STRO("state_form"), P_INTO("state_fp16"),
 };
 static const RadOperandSpec oKdaUpdate[] = {
     {"q", RAD_OPD_IN, 0}, {"k", RAD_OPD_IN, 0}, {"v", RAD_OPD_IN, 0},
@@ -2687,16 +2687,16 @@ static const RadKernelInfo kKernels[] = {
 
    /* ------------------------------------------------------------------ r3d_kda_update.hip
  *
- * GLM's per-channel KDA recurrence over a paged f32 state cache: the decay from the softplus-
- * limited gate, the l2-normalised q and k, the delta-rule step and o = S q per token, with the
- * speculative candidate snapshots. The state never touches LDS: a wave owns four value rows and
+ * GLM's per-channel KDA recurrence over a paged f32 or f16 state cache: the decay from the
+ * softplus-limited gate, the l2-normalised q and k, the delta-rule step and o = S q per token, with
+ * the speculative candidate snapshots. The state never touches LDS: a wave owns four value rows and
  * keeps each row's 128 state elements in four registers a lane, so the RDNA3 64 KiB stage is not
  * in play.
  */
 { "kda_update_k128_v128_bf16", "kda_update", "gdn",
   "per-channel KDA recurrence and candidate rollback",
   "heads 1..65535, K=V=128, prefill and verify",
-  "bf16 activations, f32 gates and state",
+  "bf16 activations, f32 gates; the state cache f32 or f16 (state_fp16)",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cKdaUpdate), NOTUNE,
   nullptr, nullptr, r3d_rad_kda_update, nullptr, nullptr, nullptr, r3d_shape_kda_update },

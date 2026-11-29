@@ -303,11 +303,13 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
 
     enabled_ = true;
     report_ = fmt("prefix cache: %zu paged group(s) in %lld-token entries; checkpoints "
-                  "every %lld tokens (%lld slots of %s a rank, pinned host memory), retention "
-                  "'%s'\n",
+                  "every %lld tokens (%lld slots of %s a rank%s%s, pinned host memory), "
+                  "retention '%s'\n",
                   groups_.size(), (long long)block_size_,
                   (long long)(has_linear_ ? interval_ : 0),
                   (long long)kv->checkpoint_slots(), humanb(kv->checkpoint_bytes()).c_str(),
+                  kv->checkpoint_dtype() ? ", f32 state as " : "",
+                  kv->checkpoint_dtype() ? rad_dtype_name(kv->checkpoint_dtype()) : "",
                   policy_->name());
     report_ += split;
     report_ += skipped;

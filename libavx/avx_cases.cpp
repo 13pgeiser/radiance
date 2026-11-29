@@ -214,6 +214,13 @@ std::vector<Case> build_cases() {
             add("kda_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 32),
                                 HF("lower_bound", -5), HF("scale", 0.1767766952966369),
                                 HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt) });
+        /* The f16 state cache (--state-cache-dtype f16): the operand is typed by opd_shape, so the
+         * harness allocates a f16 state and the kernel reads the width from it. */
+        for (const char* mode : { "prefill", "verify" })
+            add("kda_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 32),
+                                HF("lower_bound", -5), HF("scale", 0.1767766952966369),
+                                HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt),
+                                HI("state_fp16", 1) });
         /* Nemotron-H's per-rank shape at four ranks is 32 heads x 64 over 2 groups of 128. */
         for (const char* mode : { "prefill", "verify" })
             add("ssd_update", { HI("M", 3), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
@@ -396,6 +403,22 @@ std::vector<Case> build_cases() {
             2.0 * 40 * 100 * 1104);
     add("gemm_nt", { HI("M", 250), HI("N", 20), HI("K", 17408), HS("dtype", "bf16") }, 0,
         2.0 * 250 * 20 * 17408);
+    /* The fused down-projection (docs/OPS.md): three slices over one activation, at the widths
+     * GLM-5.3's KDA block declares (N0 is a rank's heads). */
+    for (int M : { 1, 65 })
+        add("gemm_nt_multi", { HI("M", M), HI("K", 256), HI("N0", 8), HI("N1", 128),
+                               HI("N2", 128), HS("dtype", "bf16") }, 0,
+            2.0 * M * (8 + 128 + 128) * 256);
+    /* Its two-slice form: the MLA block's q_a + kv_a, with b2 and y2 absent. */
+    for (int M : { 1, 65 })
+        add("gemm_nt_multi", { HI("M", M), HI("K", 256), HI("N0", 1536), HI("N1", 512),
+                               HS("dtype", "bf16") }, 0, 2.0 * M * (1536 + 512) * 256);
+    /* The two-activation pair: the KDA block's forget_b + gate_b, slice 0 over a0 and slice 1
+     * over a1, b2/y2 absent. */
+    for (int M : { 1, 65 })
+        add("gemm_nt_multi", { HI("M", M), HI("K", 128), HI("N0", 2048), HI("N1", 2048),
+                               HS("dtype", "bf16"), HI("src0", 0), HI("src1", 1) }, 0,
+            2.0 * M * (2048 + 2048) * 128);
     /* The gated form, which libref describes at fp8a8 only. N is the weight's rows, so the output
      * is N/2 = 96 wide. */
     for (int M : { 1, 65 })
@@ -583,6 +606,11 @@ std::vector<Case> build_cases() {
     for (const char* dt : { "f32", "bf16", "i8", "fp8_e4m3" })
         add("kv_store", { HI("M", 12), HI("head_dim", 64), HI("n_head_kv", 2),
                           HI("block_size", 16), HS("kv_dtype", dt) });
+    /* The fused normalized-latent store: the norm's x/w/y then the store's slot and cache; the
+     * bf16 cache keeps the cross-library comparison within the norm's tolerance. */
+    add("rmsnorm_kv_store", { HI("M", 12), HI("n", 128), HI("head_dim", 64),
+                              HI("n_head_kv", 1), HI("block_size", 16), HS("kv_dtype", "bf16"),
+                              HF("eps", 1e-6), HS("dtype", "bf16") });
     /* The streamed store, on one block and one ring slot (ref_shapes.cpp says why); the resident
      * and mirror-only split is built by hand in avx_check_hand.cpp. */
     for (const char* dt : { "i8", "bf16", "fp8_e4m3" }) {

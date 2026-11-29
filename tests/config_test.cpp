@@ -673,6 +673,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-span-first", { "on" } },
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
+        { "--checkpoint-dtype", { "bf16" } },
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
@@ -1057,6 +1058,28 @@ TEST(the_state_cache_dtype_is_f32_or_f16) {
     CHECK_EQ(parse({ "--state-cache-dtype" }, &c), RAD_E_INVAL);
 }
 
+/* --checkpoint-dtype: f32 by default (snapshots stored as the state is, bit for bit), or one of
+ * the two 16-bit forms; anything else is refused by name rather than read as the default. */
+TEST(the_checkpoint_dtype_is_f32_bf16_or_f16) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_dtype, std::string("f32"));
+    for (const char* v : { "f32", "bf16", "f16" }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-dtype", v }, &c), RAD_OK);
+        CHECK_EQ(c.checkpoint_dtype, std::string(v));
+    }
+    for (const char* bad : { "fp16", "BF16", "f8", "i8", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-dtype", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(log.find("--checkpoint-dtype takes f32, bf16 or f16") != std::string::npos);
+    }
+    Config c;
+    CHECK_EQ(parse({ "--checkpoint-dtype" }, &c), RAD_E_INVAL);
+}
+
 TEST(the_kv_cache_dtype_is_one_of_five_names) {
     Config c;
     CHECK_EQ(parse({ "--kv-cache-dtype", "bf16" }, &c), RAD_OK);
@@ -1077,18 +1100,30 @@ TEST(the_kv_cache_dtype_is_one_of_five_names) {
     }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
+    /* The rotated caches parse and reach RadBuildCtx::kv_dtype; a plugin that does not ask for
+     * them refuses them at declare (arch/common/rad_arch.h, tests/arch_test.cpp). */
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i4r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
     /* Five values only: an "auto" resolving to bf16 would be a second name for the default, and
      * each value should be unambiguous in a log. The packed caches are refused by name, with the
      * cache that serves in their place. */
     CHECK_EQ(parse({ "--kv-cache-dtype", "auto" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-cache-dtype", "fp16" }, &c), RAD_E_INVAL);
+    for (const char* bad : { "i4", "i6", "i5r" }) {
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+    }
     for (const char* gone : { "fp8_v4", "k6_v4" }) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", gone }, &c); });
         CHECK_EQ(rc, RAD_E_INVAL);
         CHECK(err.find("i8 is the 8-bit cache") != std::string::npos);
     }
-    CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
+    CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
 
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);

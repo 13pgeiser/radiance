@@ -31,6 +31,7 @@
  * A chained kernel that has lost its barrier bit may go without the acquire (see "the acquire of a
  * chained launch"): it reads behind a wait in its own prologue, long after its packet's acquire.
  */
+#include "cvt.h"
 #include "device.h"
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
@@ -2886,6 +2887,52 @@ int a_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
 
+/* No pageable form, as the ranged copy: the kernel converts in place across the link, which is the
+ * point of converting on the card (a narrowing copy to pinned host memory moves the narrow
+ * bytes). */
+int a_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                          int64_t spitch, int src_dtype, int64_t n, int64_t height, RadStream rs) {
+    Stream* s = ours(rs);
+    if (!s) {
+        device_set_error("rad_memcpy_2d_cvt_async: not a stream of this backend");
+        return RAD_E_INVAL;
+    }
+    if (!rad_cvt::pair_ok(dst_dtype, src_dtype)) {
+        device_set_error("rad_memcpy_2d_cvt_async: no conversion from dtype %d to %d (f32 to "
+                         "bf16 or f16 and back)", src_dtype, dst_dtype);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (n == 0 || height == 0) return RAD_OK;
+    const int64_t dw = rad_dtype_bytes((uint32_t)dst_dtype, n);
+    const int64_t sw = rad_dtype_bytes((uint32_t)src_dtype, n);
+    const int64_t de = rad_dtype_bytes((uint32_t)dst_dtype, 1);
+    const int64_t se = rad_dtype_bytes((uint32_t)src_dtype, 1);
+    if (!dst || !src || n < 0 || height < 0 || dpitch < dw || spitch < sw ||
+        ((uint64_t)(uintptr_t)dst | (uint64_t)dpitch) % (uint64_t)de ||
+        ((uint64_t)(uintptr_t)src | (uint64_t)spitch) % (uint64_t)se) {
+        device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): n=%lld h=%lld dpitch=%lld "
+                         "spitch=%lld -- each side's base and pitch on its element, and no pitch "
+                         "shorter than its row", dst, src, (long long)n, (long long)height,
+                         (long long)dpitch, (long long)spitch);
+        return RAD_E_INVAL;
+    }
+    const void* gd = nullptr;
+    const void* gs = nullptr;
+    const Loc ld = locate(dst, s, &gd);
+    const Loc ls = locate(src, s, &gs);
+    if (ld == kPageable || ls == kPageable) {
+        device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): both sides must be memory the card "
+                         "reaches (device or pinned host)", dst, src);
+        return RAD_E_UNSUPPORTED;
+    }
+    set_next_fence((ls != kDevLocal ? kFenceAcquireSystem : 0) |
+                   (ld != kDevLocal ? kFenceReleaseSystem : 0));
+    const int rc = rad_aql_blit_cvt2d((void*)gd, (uint64_t)dpitch, dst_dtype, gs, (uint64_t)spitch,
+                                      src_dtype, (uint64_t)n, (uint64_t)height, s);
+    set_next_fence(0);
+    return rc < 0 ? RAD_E_DEVICE : RAD_OK;
+}
+
 /* No pageable form: the kernel reads the range list and the source in place, so both must be
  * card-reachable; bouncing them would put a host wait inside the copy. */
 int a_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadCopyRange* ranges,
@@ -4943,6 +4990,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.memcpy_2d_async = a_memcpy_2d_async;
         g_aql.memset_async = a_memset_async;
         g_aql.memcpy_ranges_async = a_memcpy_ranges_async;
+        g_aql.memcpy_2d_cvt_async = a_memcpy_2d_cvt_async;
         g_aql.memcpy_list_async = a_memcpy_list_async;
         g_aql.link_hold = a_link_hold;
         g_aql.link_gate = a_link_gate;

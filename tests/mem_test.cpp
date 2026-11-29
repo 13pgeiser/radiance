@@ -19,12 +19,14 @@
 #include "runtime/tierexec.h"
 #include "sched/mem_iface.h"
 #include "rad_internal.h"
+#include "rad_plugin.h"
 
 /* Only FakeKV: this binary runs on the real device layer. */
 #define SCHED_FAKES_KV_ONLY
 #include "sched_fakes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7041,6 +7043,12 @@ TEST(a_checkpoint_carries_copy_zero_of_every_state_layer_in_plan_order) {
     const KVGroupPlan* lin = f.kv.plan(G_GDN);
     const KVGroupPlan* cv = f.kv.plan(G_CV);
     REQUIRE_EQ(f.kv.checkpoint_bytes(), lin->bytes_per_state + cv->bytes_per_state);
+    /* --checkpoint-dtype f32, the default: every group stored as it is declared, byte for byte. */
+    CHECK_EQ(f.cfg.checkpoint_dtype, std::string("f32"));
+    CHECK_EQ(f.kv.checkpoint_dtype(), 0u);
+    CHECK_EQ(f.kv.checkpoint_live_bytes(), f.kv.checkpoint_bytes());
+    CHECK_EQ(lin->ck_dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(cv->ck_dtype, (uint32_t)RAD_BF16);
     CHECK_OK(f.kv.add_sequence(1));
     CHECK_OK(f.kv.add_sequence(2));
     CHECK_OK(f.kv.ensure(1, 16));
@@ -7130,6 +7138,202 @@ TEST(each_rank_restores_its_own_shard_of_a_shared_checkpoint) {
     CHECK_EQ(states_wrong(lead.kv, 0, b, a), 0ll);
     CHECK_EQ(states_wrong(fol.kv, 1, b, a), 0ll);
     rad_stream_destroy(st);
+}
+
+/* --checkpoint-dtype bf16|f16. The f32 state's values, as a recurrent state holds them, rather
+ * than byte patterns (most of which would be NaNs). */
+static float state_value(int rank, int64_t layer, int32_t slot, int64_t i) {
+    const uint32_t x = (uint32_t)(rank * 7919 + layer * 104729 + slot * 1299709 + i * 2654435761u);
+    return ((float)(int32_t)(x * 2246822519u) / 2147483648.0f) * (1.0f + (float)(i % 7));
+}
+
+/* Every slot of every layer of the f32 group `g` with state_value(rank, ...). */
+static void fill_f32_state(const KVManager& kv, int32_t g, int rank) {
+    const KVGroupPlan* p = kv.plan(g);
+    const int64_t lb = p->bytes_per_state / p->n_layers;
+    for (int64_t l = 0; l < p->n_layers; ++l)
+        for (int64_t s = 0; s < p->n_states; ++s) {
+            float* x = (float*)state_region(kv, g, l, s);
+            for (int64_t i = 0; i < lb / 4; ++i) x[i] = state_value(rank, l, (int32_t)s, i);
+        }
+}
+
+static uint16_t to_narrow(float f, uint32_t dt) {
+    if (dt == RAD_BF16) return rad_f32_to_bf16(f);
+    const uint16_t h = rad_f32_to_f16(f);   /* the copy saturates where this rounds to infinity */
+    return std::isfinite(f) && (h & 0x7fffu) == 0x7c00u ? (uint16_t)((h & 0x8000u) | 0x7bffu) : h;
+}
+static float from_narrow(uint16_t h, uint32_t dt) {
+    return dt == RAD_BF16 ? rad_bf16_to_f32(h) : rad_f16_to_f32(h);
+}
+
+/* An f32 state is stored narrowed: the linear section is each layer's elements in the stored dtype,
+ * the bf16 conv window after it byte for byte (a group already 16 bits wide is never converted),
+ * and the slot is that much smaller. A restore widens it back into copy 0 of the other sequence's
+ * slot, which then holds the state rounded once, and touches nothing else. */
+TEST(a_checkpoint_stores_an_f32_state_at_the_checkpoint_dtype) {
+    if (!host_backend_or_skip("the checkpoint round trip")) return;
+    for (const char* name : { "bf16", "f16" }) {
+        const uint32_t dt = std::string(name) == "bf16" ? RAD_BF16 : RAD_F16;
+        Fixture f;
+        f.cfg.n_spec = 2;
+        f.cfg.checkpoint_slots = 4;
+        f.cfg.checkpoint_dtype = name;
+        REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+        const KVGroupPlan* lin = f.kv.plan(G_GDN);
+        const KVGroupPlan* cv = f.kv.plan(G_CV);
+        CHECK_EQ(f.kv.checkpoint_dtype(), dt);
+        CHECK_EQ(lin->ck_dtype, dt);
+        CHECK_EQ(cv->ck_dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(f.kv.checkpoint_bytes(), lin->bytes_per_state / 2 + cv->bytes_per_state);
+        CHECK_EQ(f.kv.checkpoint_live_bytes(), lin->bytes_per_state + cv->bytes_per_state);
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.add_sequence(2));
+        CHECK_OK(f.kv.ensure(1, 16));
+        CHECK_OK(f.kv.ensure(2, 16));
+        const std::vector<int32_t> a = slots_of(f.kv, 1), b = slots_of(f.kv, 2);
+        fill_states(f.kv, 0);
+        fill_f32_state(f.kv, G_GDN, 0);
+
+        int32_t ck = -1;
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&ck), RAD_OK);
+        unsigned char* blob = (unsigned char*)f.kv.checkpoint_ptr(ck);
+        std::memset(blob, 0xA5, (size_t)f.kv.checkpoint_bytes());
+        RadStream st = nullptr;
+        REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), ck, st));
+        CHECK_OK(rad_stream_sync(st));
+
+        const int64_t llb = lin->bytes_per_state / lin->n_layers, n = llb / 4;
+        int64_t off = 0, wrong = 0;
+        for (int64_t l = 0; l < lin->n_layers; ++l, off += n * 2) {
+            const uint16_t* q = (const uint16_t*)(blob + off);
+            for (int64_t i = 0; i < n; ++i)
+                wrong += q[i] != to_narrow(state_value(0, l, a[(size_t)G_GDN], i), dt);
+        }
+        const int64_t clb = cv->bytes_per_state / cv->n_layers;
+        for (int64_t l = 0; l < cv->n_layers; ++l, off += clb)
+            for (int64_t i = 0; i < clb; ++i)
+                wrong += blob[off + i] != pat(0, G_CV * 16 + l, a[(size_t)G_CV], i);
+        CHECK_EQ(off, f.kv.checkpoint_bytes());
+        CHECK_EQ(wrong, 0ll);
+
+        CHECK_OK(f.kv.checkpoint_restore(b.data(), (int)b.size(), ck, st));
+        CHECK_OK(rad_stream_sync(st));
+        /* B's copy 0 holds A's state rounded once; every other slot, copy 1 included, is as
+         * filled. */
+        int64_t lin_wrong = 0;
+        for (int64_t l = 0; l < lin->n_layers; ++l)
+            for (int64_t s = 0; s < lin->n_states; ++s) {
+                const float* x = (const float*)state_region(f.kv, G_GDN, l, s);
+                for (int64_t i = 0; i < n; ++i) {
+                    const float want = s == b[(size_t)G_GDN]
+                        ? from_narrow(to_narrow(state_value(0, l, a[(size_t)G_GDN], i), dt), dt)
+                        : state_value(0, l, (int32_t)s, i);
+                    lin_wrong += std::memcmp(&x[i], &want, 4) != 0;
+                }
+            }
+        CHECK_EQ(lin_wrong, 0ll);
+        int64_t cv_wrong = 0;
+        for (int64_t l = 0; l < cv->n_layers; ++l)
+            for (int64_t s = 0; s < cv->n_states; ++s) {
+                const int32_t from = s == b[(size_t)G_CV] ? a[(size_t)G_CV] : (int32_t)s;
+                const unsigned char* x = state_region(f.kv, G_CV, l, s);
+                for (int64_t i = 0; i < clb; ++i)
+                    cv_wrong += x[i] != pat(0, G_CV * 16 + l, from, i);
+            }
+        CHECK_EQ(cv_wrong, 0ll);
+        rad_stream_destroy(st);
+    }
+}
+
+/* Two ranks with narrowed snapshots: each rank's shard is its stored bytes, at its own offset, and
+ * each restores its own state (TP: one slot id, every rank's shard). */
+TEST(each_rank_restores_its_own_narrowed_shard) {
+    if (!host_backend_or_skip("the checkpoint round trip")) return;
+    Fixture lead, fol;
+    lead.cfg.checkpoint_slots = fol.cfg.checkpoint_slots = 0;
+    lead.cfg.checkpoint_dtype = fol.cfg.checkpoint_dtype = "bf16";
+    REQUIRE_EQ(lead.build_groups(hybrid_groups()), RAD_OK);
+    REQUIRE_EQ(fol.build_groups(hybrid_groups()), RAD_OK);
+    const int64_t shard = lead.kv.checkpoint_bytes();
+    CHECK_EQ(shard * 2, lead.kv.plan(G_GDN)->bytes_per_state);
+    HostArena store;
+    REQUIRE_EQ(store.open(2 * shard, 2 * shard * 2), RAD_OK);
+    lead.kv.set_checkpoint_store(&store, 0);
+    fol.kv.set_checkpoint_store(&store, shard);
+    for (Fixture* x : { &lead, &fol }) {
+        CHECK_OK(x->kv.add_sequence(1));
+        CHECK_OK(x->kv.add_sequence(2));
+        CHECK_OK(x->kv.ensure(1, 16));
+        CHECK_OK(x->kv.ensure(2, 16));
+    }
+    fill_f32_state(lead.kv, G_GDN, 0);
+    fill_f32_state(fol.kv, G_GDN, 1);
+    int32_t ck = -1;
+    REQUIRE_EQ(lead.kv.alloc_checkpoint(&ck), RAD_OK);
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    const std::vector<int32_t> a = slots_of(lead.kv, 1), b = slots_of(lead.kv, 2);
+    CHECK_OK(lead.kv.checkpoint_save(a.data(), (int)a.size(), ck, st));
+    CHECK_OK(fol.kv.checkpoint_save(a.data(), (int)a.size(), ck, st));
+    CHECK_OK(lead.kv.checkpoint_restore(b.data(), (int)b.size(), ck, st));
+    CHECK_OK(fol.kv.checkpoint_restore(b.data(), (int)b.size(), ck, st));
+    CHECK_OK(rad_stream_sync(st));
+    for (int rank = 0; rank < 2; ++rank) {
+        const KVManager& kv = rank ? fol.kv : lead.kv;
+        const KVGroupPlan* p = kv.plan(G_GDN);
+        const int64_t n = p->bytes_per_state / p->n_layers / 4;
+        int64_t wrong = 0;
+        for (int64_t l = 0; l < p->n_layers; ++l) {
+            const float* x = (const float*)state_region(kv, G_GDN, l, b[(size_t)G_GDN]);
+            for (int64_t i = 0; i < n; ++i) {
+                const float want = from_narrow(
+                    to_narrow(state_value(rank, l, a[(size_t)G_GDN], i), RAD_BF16), RAD_BF16);
+                wrong += std::memcmp(&x[i], &want, 4) != 0;
+            }
+        }
+        CHECK_EQ(wrong, 0ll);
+    }
+    rad_stream_destroy(st);
+}
+
+/* A checkpoint taken through the stage (a tail snapshot inside a spanned prefill's last chunk)
+ * stores what one taken from the live slots does, byte for byte, at every checkpoint dtype: the
+ * stage holds the declared dtypes and narrows on its way to the host slot. */
+TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
+    if (!host_backend_or_skip("the checkpoint stage")) return;
+    for (const char* name : { "f32", "bf16", "f16" }) {
+        Fixture f;
+        f.cfg.checkpoint_slots = 4;
+        f.cfg.checkpoint_dtype = name;
+        f.cfg.ckpt_stage = true;
+        f.cfg.prefill_span = 2;
+        f.cfg.prefill_tail_snapshot = true;
+        REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+        REQUIRE(f.kv.ckpt_stage() != nullptr);
+        CHECK_EQ(f.kv.ckpt_stage_bytes(), f.kv.checkpoint_live_bytes());
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 16));
+        const std::vector<int32_t> a = slots_of(f.kv, 1);
+        fill_states(f.kv, 0);
+        fill_f32_state(f.kv, G_GDN, 0);
+        int32_t direct = -1, staged = -1;
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&direct), RAD_OK);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&staged), RAD_OK);
+        const size_t nb = (size_t)f.kv.checkpoint_bytes();
+        std::memset(f.kv.checkpoint_ptr(direct), 0xA5, nb);
+        std::memset(f.kv.checkpoint_ptr(staged), 0x5A, nb);
+        RadStream st = nullptr;
+        REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), direct, st));
+        CHECK_OK(f.kv.checkpoint_stage_rest(a.data(), (int)a.size(), st,
+                                            [](size_t, int64_t) { return false; }));
+        CHECK_OK(f.kv.checkpoint_stage_out(staged, st));
+        CHECK_OK(rad_stream_sync(st));
+        CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct), f.kv.checkpoint_ptr(staged), nb), 0);
+        rad_stream_destroy(st);
+    }
 }
 
 /* A model with a sliding window and no linear state snapshots the window behind a checkpoint:

@@ -106,6 +106,10 @@ int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, 
 int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                         uint64_t width, uint64_t height, void* stream);
 int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream);
+/* rad_memcpy_2d_cvt_async's kernels: `n` elements a row, a pair rad_cvt::pair_ok accepts, each
+ * side's base and pitch aligned to its own element. */
+int rad_aql_blit_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src, uint64_t spitch,
+                       int src_dtype, uint64_t n, uint64_t height, void* stream);
 /* rad_memcpy_ranges_async's kernel: `prefix` a multiple of 16, both bases 16-byte aligned. */
 int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix, const RadCopyRange* ranges,
                         int n, void* stream);

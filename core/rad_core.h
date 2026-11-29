@@ -977,13 +977,12 @@ struct Config {
     /* --gpu-memory-mib: claim this much of every card; 0 uses gpu_headroom_mib. Inverse of
      * headroom: N + headroom = the card, in MiB. Not with --gpu-headroom-mib. */
     int64_t gpu_memory_mib = 0;
-    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each per
-     * (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
-     * production context. i4r keeps them rotated (a signed Hadamard) as int4 codes with one f16
-     * scale each (abi/rad_kv_i4r.h), head_dim + 4 bytes a token and head; i6r the same at int6,
-     * 1.5 head_dim + 4 bytes; only a plugin that asks for them serves them
-     * (rad_kv_cache_dtype_i4r: qwen4exp_fp8), every other refuses them at declare. fp8 is an E4M3
-     * cache, served only where the plugin's probe says so
+    /* --kv-cache-dtype bf16|i8|i6r|i4r|fp8. i8 keeps K and V as int8 codes with one f16 scale each
+     * per (token, head) (abi/rad_builder.h); it halves the per-token cost, most of the KV pool at
+     * production context. i6r/i4r keep them rotated (a signed Hadamard) at 6 or 4 bits with one f16
+     * scale each (abi/rad_kv_i4r.h), 1.5 head_dim + 4 and head_dim + 4 bytes a token and head; only
+     * a plugin that asks for them serves them (rad_kv_cache_dtype_i4r), every other refuses them at
+     * declare. fp8 is an E4M3 cache, served only where the plugin's probe says so
      * (RadArchProbe::kv_fp8_ok: GLM-5.3's latent attention; DeepSeek-V4.1's compressed latent
      * and index keys, which E4M3 entries hold exactly). i8, i6r, i4r and GLM-5.3's fp8 change the
      * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
@@ -1110,6 +1109,12 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
+     * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
+     * the same pinned memory holds about twice the snapshots, at one rounding of the state per
+     * resume. Only the stored copy changes (KVManager::checkpoint_dtype): the live state keeps its
+     * declared dtype, and a group already narrower (a bf16 conv window) is stored as it is. */
+    std::string checkpoint_dtype = "f32";
     bool    prefix_cache = true;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and
