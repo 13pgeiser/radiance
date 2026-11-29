@@ -3956,6 +3956,76 @@ static void check_gemm_device_weight() {
 #endif
 }
 
+/* moe_gemm_w4nl by value: the joined-blob experts, both scale groups (64, 32), both a_groups (128,
+ * 256), both a_orders, Ornith-shaped geometries (gate_up N 1024 / K 2048 and down N 2048 / K 512,
+ * 8 experts, top_k 8: the Qwen3.5-MoE-35B-A3B geometry, assumed) and small ones (one expert, three
+ * experts, an N tail). */
+static void check_moe_w4nl_numerics() {
+    std::printf("== moe_gemm_w4nl, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: moe_gemm_w4nl is not run");
+#else
+    auto launch = (int (*)(const RadArgs*, RadStream))dlsym(g_h, "r3d_rad_moe_gemm_w4nl");
+    const RadOpSchema* s = find_schema("moe_gemm_q");
+    if (!launch || !s) { fail("moe_gemm_w4nl: entry point or moe_gemm_q schema missing"); return; }
+    //                    M  N     K     NE TK G   AG  order     seed
+    const W4nlSpec cs[] = { { 2, 1024, 2048, 8, 8, 64, 128, "token",  0xA101u },
+                            { 2, 2048,  512, 8, 8, 32, 256, "sorted", 0xA102u },
+                            { 6,  128,  256, 4, 4, 64, 256, "token",  0xA103u },
+                            { 6,  192,  384, 3, 2, 32, 128, "sorted", 0xA104u },
+                            { 3,   64,  256, 1, 2, 64, 256, "token",  0xA105u },
+                            { 4,  256,  512, 2, 4, 32, 128, "token",  0xA106u } };
+    for (const W4nlSpec& sp : cs) {
+        char what[96];
+        std::snprintf(what, sizeof what, "moe_gemm_w4nl N %lld K %lld NE %lld G %lld AG %lld %s",
+                      sp.N, sp.K, sp.NE, sp.G, sp.AG, sp.order);
+        Case c;
+        W4nlHost H;
+        if (build_w4nl_case(c, s, sp, &H)) { fail("%s: the case did not build", what); continue; }
+        RadArgs a{};
+        a.t = c.t; a.n_t = 10; a.p = c.p; a.n_p = c.n_p;
+        const int rc = launch(&a, nullptr);
+        (void)hipDeviceSynchronize();
+        const long long T = sp.M * sp.TK, N = sp.N, K = sp.K, G = sp.G, AG = sp.AG, NG = K / G;
+        std::vector<uint16_t> y((size_t)(T * N));
+        (void)hipMemcpy(y.data(), c.t[8].data, y.size() * 2, hipMemcpyDeviceToHost);
+        if (rc != RAD_OK) {
+            fail("%s: the launch returned %d", what, rc);
+        } else {
+            const bool sorted_a = std::strcmp(sp.order, "sorted") == 0;
+            long long exact = 0, off1 = 0, worse = 0;
+            for (long long i = 0; i < T; ++i) {
+                const long long e = i / (T / sp.NE);
+                const long long tok = sorted_a ? i : H.sorted[i] / sp.TK;
+                for (long long n = 0; n < N; ++n) {
+                    float acc = 0.f;
+                    for (long long gi = 0; gi < NG; ++gi) {
+                        float sub = 0.f;
+                        for (long long k = gi * G; k < (gi + 1) * G; ++k) {
+                            const uint32_t code =
+                                (H.codes[e][(size_t)((n * K + k) >> 1)] >> (4 * (k & 1))) & 15u;
+                            sub += (float)H.a[(size_t)(tok * K + k)] * H.tab[e][code];
+                        }
+                        const float sa = H.asc[(size_t)(tok * (K / AG) + (gi * G) / AG)];
+                        const float sb = e4m3_to_f32(H.sc[e][(size_t)(n * NG + gi)]) * H.lvl[e];
+                        acc += sub * sa * sb;
+                    }
+                    const int dv = (int)y[(size_t)(i * N + n)] - (int)f32_to_bf16(acc);
+                    if (dv == 0) ++exact; else if (dv == 1 || dv == -1) ++off1; else ++worse;
+                }
+            }
+            const long long tot = T * N;
+            if (worse == 0 && exact * 100 >= tot * 99)
+                ok("%s: %lld/%lld bit-identical, %lld one ulp off", what, exact, tot, off1);
+            else
+                fail("%s: %lld/%lld bit-identical, %lld one ulp off, %lld worse", what, exact, tot,
+                     off1, worse);
+        }
+        for (void* d : c.dev) (void)hipFree(d);
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     /* Unbuffered stdout, so when a row dies the last line printed is the last thing that worked,
      * even when output goes to a file or pipe. */
@@ -3992,6 +4062,7 @@ int main(int argc, char** argv) {
         check_band_reach();
         check_shapes();
         check_moe_numerics();
+        check_moe_w4nl_numerics();
         check_conv_numerics();
         check_rope_numerics();
     check_attn_depth();
