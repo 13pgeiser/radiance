@@ -513,31 +513,45 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         alias_i("hyper_connection.low_rank", "qwen4exp.hc_lowrank");
         const int64_t ssm_state = gi("ssm.state_size", 0);
         const int64_t ssm_inner = gi("ssm.inner_size", 0);
-        const int64_t ssm_groups = gi("ssm.group_count", 0);
+        const int64_t value_head_dim = gi("ssm.value_head_dim", ssm_state);
+        if (ssm_state <= 0 || ssm_inner <= 0 || value_head_dim <= 0) {
+            RAD_ERR("qwen4exp: ssm.state_size, ssm.inner_size and ssm.value_head_dim must be "
+                    "positive");
+            return RAD_E_FORMAT;
+        }
+        if (ssm_inner % value_head_dim != 0) {
+            RAD_ERR("qwen4exp: ssm.inner_size %lld is not a multiple of ssm.value_head_dim %lld",
+                    (long long)ssm_inner, (long long)value_head_dim);
+            return RAD_E_FORMAT;
+        }
         alias_i("ssm.state_size", "qwen4exp.ssm.key_head_dim");
-        alias_i("ssm.state_size", "qwen4exp.ssm.value_head_dim");
+        out->kv("qwen4exp.ssm.value_head_dim", fmt("%lld", (long long)value_head_dim));
         alias_i("ssm.group_count", "qwen4exp.ssm.key_head_count");
         out->kv("qwen4exp.ssm.value_head_count",
-                fmt("%lld", (long long)(ssm_state ? ssm_inner / ssm_state : 0)));
+                fmt("%lld", (long long)(ssm_inner / value_head_dim)));
         alias_i("ssm.conv_kernel", "qwen4exp.ssm.conv_kernel");
-        (void)ssm_groups;
         alias_i("attention.indexer.head_count", "qwen4exp.indexer_n_heads");
         alias_i("attention.indexer.key_length", "qwen4exp.indexer_head_dim");
         alias_i("attention.indexer.top_k", "qwen4exp.indexer_budget");
-        /* The GGUF stores one ratio a layer in attention.compress_ratios; the QSA geometry uses
-         * the ratio of the full-attention layers, which are the only entries above 1. */
-        const GgufKV* cr = g.find("attention.compress_ratios");
+        /* The GGUF stores one ratio a layer in qwen4exp.attention.compress_ratios; the QSA
+         * geometry uses the ratio of the full-attention layers, which are the only entries
+         * above 1. */
+        const GgufKV* cr = g.find("qwen4exp.attention.compress_ratios");
         int64_t ratio = 0;
         if (cr && cr->is_array)
             for (int64_t v : cr->i) {
                 if (v <= 1) continue;
                 if (ratio && v != ratio) {
-                    RAD_ERR("attention.compress_ratios has more than one ratio (%lld and %lld)",
-                            (long long)ratio, (long long)v);
+                    RAD_ERR("qwen4exp.attention.compress_ratios has more than one ratio "
+                            "(%lld and %lld)", (long long)ratio, (long long)v);
                     return RAD_E_UNSUPPORTED;
                 }
                 ratio = v;
             }
+        if (ratio <= 0) {
+            RAD_ERR("qwen4exp.attention.compress_ratios holds no ratio above 1");
+            return RAD_E_FORMAT;
+        }
         out->kv("qwen4exp.indexer_compress_ratio", fmt("%lld", (long long)ratio));
         /* The GGUF's `embedding_length_per_layer_input` is the table's row width (one head's
          * width), while the plugin's `ple_embed_dim` is the concatenated width of every head the
@@ -552,15 +566,35 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
                     fmt("%lld", (long long)(ple_heads * ple_row)));
         alias_i("ple.ngram_size", "qwen4exp.ngram_size");
         alias_i("ple.heads_per_ngram", "qwen4exp.heads_per_ngram");
-        alias_i("ple.eos_token_id", "qwen4exp.eos_token_id", -1);
+        {
+            int64_t eos = -1;
+            if (!g.get_i64("qwen4exp.ple.eos_token_id", &eos))
+                g.get_i64("tokenizer.ggml.eos_token_id", &eos);
+            if (eos >= 0) out->kv("qwen4exp.eos_token_id", fmt("%lld", (long long)eos));
+        }
         alias_i("ple.conv_kernel", "qwen4exp.ple_conv_kernel_size");
-        /* The hash's table is padded to 128 rows (its 320,001,446 prime rows are served as
-         * 320,001,536), and the first head's vocabulary size is the base the prime search starts
-         * from. The plugin derives the same sequence to size the table. */
-        out->kv("qwen4exp.make_ngram_vocab_size_divisible_by", "128");
-        if (const GgufKV* vs = g.find("qwen4exp.ple.head_vocab_sizes"))
-            if (!vs->i.empty())
-                out->kv("qwen4exp.ngram_vocab_size_base", fmt("%lld", (long long)vs->i.front()));
+        /* The hash's table is padded to the divisor the container states; the first head's
+         * vocabulary size is the base the prime search starts from. The plugin derives the row
+         * count, so check the source table against the stated divisor here. */
+        const int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 128);
+        int64_t ngram_base = gi("ngram_vocab_size_base", 0);
+        if (ngram_base <= 0) {
+            if (const GgufKV* vs = g.find("qwen4exp.ple.head_vocab_sizes"))
+                if (!vs->i.empty()) ngram_base = vs->i.front();
+        }
+        if (ngram_div <= 0) {
+            RAD_ERR("qwen4exp.make_ngram_vocab_size_divisible_by must be positive");
+            return RAD_E_FORMAT;
+        }
+        out->kv("qwen4exp.make_ngram_vocab_size_divisible_by", fmt("%lld", (long long)ngram_div));
+        if (ngram_base > 0)
+            out->kv("qwen4exp.ngram_vocab_size_base", fmt("%lld", (long long)ngram_base));
+        if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
+            table && table->n_dims >= 2 && table->ne[1] % ngram_div != 0) {
+            RAD_ERR("per_layer_token_embd.weight has %lld rows, not a multiple of the PLE "
+                    "divisor %lld", (long long)table->ne[1], (long long)ngram_div);
+            return RAD_E_FORMAT;
+        }
         /* The rotary width is stored as a count, not a fraction of the head. */
         {
             const int64_t rope_dims = gi("rope.dimension_count", 0);
@@ -591,16 +625,6 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         /* The delta net's output gate is sigmoid in this family (the checkpoint's
          * `output_gate_type`), and the GGUF does not carry the field. */
         out->kv("output_gate_type", "sigmoid");
-        /* The small integer arrays, as the comma-separated form the plugin's config reader
-         * takes. The free-form pass below would only summarize them. */
-        auto alias_list = [&](const char* gguf, const char* kv) {
-            const GgufKV* e = g.find(gguf);
-            if (!e || !e->is_array || e->i.empty()) return;
-            std::string s;
-            for (size_t j = 0; j < e->i.size(); ++j)
-                s += fmt("%s%lld", j ? "," : "", (long long)e->i[j]);
-            out->kv(kv, s);
-        };
         /* The GGUF's `ple.layers` is zero-indexed (the shipped file names `blk.1.ple_*`), while
          * the plugin takes the reference's one-indexed `ple_layer_ids` and subtracts one. */
         if (const GgufKV* e = g.find("qwen4exp.ple.layers"); e && e->is_array && !e->i.empty()) {
@@ -609,10 +633,6 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
                 s += fmt("%s%lld", j ? "," : "", (long long)(e->i[j] + 1));
             out->kv("ple_layer_ids", s);
         }
-        alias_list("qwen4exp.ple.layer_multipliers", "qwen4exp.ple_layer_multipliers");
-        alias_list("qwen4exp.ple.head_offsets", "qwen4exp.ple_head_offsets");
-        alias_list("qwen4exp.ple.head_vocab_sizes", "qwen4exp.ple_head_vocab_sizes");
-        alias_list("qwen4exp.attention.compress_ratios", "qwen4exp.compress_ratios");
     }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys

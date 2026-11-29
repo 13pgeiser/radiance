@@ -1020,6 +1020,13 @@ TEST(a_converted_container_is_bit_for_bit_its_gguf_source) {
             std::fprintf(stderr, "    ... %zu more unmatched weight(s)\n",
                          pv.pre_unmatched.size() - kShow);
     }
+    /* The trunk comparison intentionally leaves the MTP and tower namespaces out; any other
+     * unmatched weight is a mapping defect. */
+    size_t unexpected = 0;
+    for (const std::string& s : pv.pre_unmatched)
+        if (!s.starts_with("mtp.") && !s.starts_with("v.")) ++unexpected;
+    CHECK_EQ(unexpected, 0);
+    if (unexpected) return;
     if (!pv.pre_mismatch.empty()) {
         CHECK_EQ(pv.pre_mismatch.size(), 0);
         return;
