@@ -470,6 +470,7 @@ static void check_shapes() {
         { "had_quant_act_i8g", { PI("M", 8), PI("n", 7680), PI("group", 128), PS("dtype", "bf16") } },
         { "had_quant_act_i8g", { PI("M", 8), PI("n", 6144), PI("group", 256), PS("dtype", "bf16") } },
         { "gated_had_quant_i8g", { PI("M", 8), PI("n", 128), PI("group", 128), PS("dtype", "bf16") } },
+        { "gated_had_quant_i8g", { PI("M", 8), PI("n", 512), PI("group", 256), PS("dtype", "bf16") } },
         { "rmsnorm_quant_i8", { PI("M", 8), PI("n", 128), PF("eps", 1e-6), PS("dtype", "bf16") } },
         { "gate_had_quant_i8g", { PI("M", 8), PI("n", 256), PI("group", 128), PS("dtype", "bf16") } },
         { "gate_had_quant_i8g", { PI("M", 8), PI("n", 512), PI("group", 256), PS("dtype", "bf16") } },
@@ -4253,6 +4254,102 @@ static void check_gate_had_numerics() {
 #endif
 }
 
+/* ---- gated_had_quant_i8g at group 256 (IQ8R), by value -----------------------------------------
+ * The fused kernel against the chain it replaces: the gated product (silu_mul, or silu/sigmoid +
+ * mul) and had_quant_act_i8g at 256 over that product. The product is compared byte for byte too,
+ * so the codes must be the quantiser's own rotation of the unrotated bf16 product. */
+static void check_gated_had_numerics() {
+    std::printf("== gated_had_quant_i8g at group 256 against silu_mul + had_quant_act_i8g, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto ffn = (Launch)dlsym(g_h, "r3d_rad_gated_had_quant_i8g");
+    auto sfn = (Launch)dlsym(g_h, "r3d_rad_silu_mul");
+    auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
+    if (!ffn || !sfn || !qfn) { fail("a gated / int8 entry point is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x9E37u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+
+    for (long long n : { 256LL, 512LL, 4352LL })
+    for (const char* act : { "silu", "sigmoid" }) {
+        const long long M = 37, G = n / 256;
+        char what[96];
+        std::snprintf(what, sizeof(what), "n %lld, %s, group 256", n, act);
+        std::vector<uint16_t> gu((size_t)(M * 2 * n));
+        for (long long r = 0; r < M; ++r)
+            for (long long c = 0; c < 2 * n; ++c) {
+                const bool gate = c < n;
+                float val = gate ? rnd() * 12.0f : rnd() * ((c % 71) == 0 ? 25.0f : 3.0f);
+                if (!gate && r == 3 && c - n < 256) val = 0.0f;   /* row 3, group 0: all zero */
+                gu[(size_t)(r * 2 * n + c)] = f32_to_bf16(val);
+            }
+        Dev dv;
+        void* dgu = dv.put(gu.data(), gu.size() * 2);
+        void* dq1 = dv.put(nullptr, (size_t)(M * n));
+        void* ds1 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* dy1 = dv.put(nullptr, (size_t)(M * n) * 2);
+        void* dq0 = dv.put(nullptr, (size_t)(M * n));
+        void* ds0 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* dy0 = dv.put(nullptr, (size_t)(M * n) * 2);
+        int rc;
+        {
+            RadTensor t[4] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dq1, RAD_I8, M, n),
+                               dense(ds1, RAD_F32, M, G), dense(dy1, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 256), ps("dtype", "bf16"),
+                                        ps("act", act) };
+            RadArgs a{ t, 4, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = ffn(&a, nullptr);
+        }
+        if (rc == 0) {
+            RadTensor t[3] = { dense(dy1, RAD_BF16, M, n), dense(dq0, RAD_I8, M, n),
+                               dense(ds0, RAD_F32, M, G) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 256), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = qfn(&a, nullptr);
+        }
+        if (rc == 0 && !std::strcmp(act, "silu")) {
+            RadTensor t[2] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dy0, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+            RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = sfn(&a, nullptr);
+        }
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: a launch returned %d", what, rc); continue; }
+        auto differ = [&](void* a0, void* a1, size_t bytes) {
+            std::vector<uint8_t> h0(bytes), h1(bytes);
+            hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost);
+            hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost);
+            long long d = 0;
+            for (size_t i = 0; i < bytes; ++i) d += h0[i] != h1[i];
+            return d;
+        };
+        const long long dq = differ(dq0, dq1, (size_t)(M * n));
+        const long long dsc = differ(ds0, ds1, (size_t)(M * G) * 4);
+        const long long dy = std::strcmp(act, "silu") ? 0 : differ(dy0, dy1, (size_t)(M * n) * 2);
+        if (dq || dsc || dy)
+            fail("%s: bytes differ (codes %lld, scales %lld, product %lld)", what, dq, dsc, dy);
+        else ok("%s: byte-identical", what);
+    }
+    {   /* the wide form takes whole 256-groups only */
+        const long long M = 4, n = 384;
+        Dev dv;
+        void* dgu = dv.put(nullptr, (size_t)(M * 2 * n) * 2);
+        void* dq = dv.put(nullptr, (size_t)(M * n));
+        void* ds = dv.put(nullptr, (size_t)M * 4);
+        RadTensor t[3] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dq, RAD_I8, M, n),
+                           dense(ds, RAD_F32, M, 1) };
+        std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 256), ps("dtype", "bf16") };
+        RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc = ffn(&a, nullptr);
+        if (rc == 0) fail("n 384 at group 256 was accepted");
+        else ok("n 384 at group 256 is refused (rc %d)", rc);
+    }
+#endif
+}
+
 /* ---- rmsnorm_had_quant_i8g, by value -----------------------------------------------------------
  * The fused norm + rotated int8 quantiser against the three libr3d rows it replaces: add (residual
  * form only), rmsnorm, had_quant_act_i8g. Every output byte must agree: codes, scales, the
@@ -5341,6 +5438,7 @@ int main(int argc, char** argv) {
         check_kv_store_i8_numerics();
         check_rms_had_numerics();
         check_gate_had_numerics();
+        check_gated_had_numerics();
         check_qk_norm_rope_gate_numerics();
         check_gdn_conv_recurrent_had_numerics();
         check_logits_i8_numerics();

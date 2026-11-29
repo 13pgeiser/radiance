@@ -2343,11 +2343,23 @@ static const RadKernelInfo kKernels[] = {
 { "gated_had_quant_i8g_bf16", "gated_had_quant_i8g", "quant",
   "a gated product (silu or sigmoid), a 128-wide block Hadamard, then per-group int8",
   "n == group == 128 (single-group form, the FWHT runs once per wave so its DPP stages stay out of "
-  "a loop); the gated product in fp32, the codes row-major for the i8a8 dot2 GEMM, the scale "
-  "carrying the 1/sqrt(128)",
+  "a loop); the gated product rounded to bf16 once and handed back unrotated, the codes row-major "
+  "for the i8a8 dot2 GEMM, the scale amax / 127 as had_quant_act_i8g's",
   "bf16 gate_up [M,2n], int8 codes (row-major), f32 scale per group, optional bf16 product",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cGatedHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r3d_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_gated_had_quant_i8g },
+
+{ "gated_had_quant_iq8r", "gated_had_quant_i8g", "quant",
+  "gated_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns, each 128-wide half rotated "
+  "on its own",
+  "n a multiple of 256 and group 256; the gate and up halves of a packed [M, 2n] plane, the product "
+  "rounded to bf16 once and handed back UNROTATED in out_bf16; one wave a (row, group), scale "
+  "amax / 127 over the pair (1 for an all-zero group), libref's gated_quant_fp8 + had_quant_act_i8g",
+  "bf16 gate_up [M,2n], int8 codes (row-major), f32 scale per 256 columns, optional bf16 product",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cHadQuantI8gWide), NOTUNE,
   nullptr, nullptr, r3d_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
   r3d_shape_gated_had_quant_i8g },
 
