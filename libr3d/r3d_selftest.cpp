@@ -401,6 +401,8 @@ static void check_shapes() {
                          PI("rotary_dim", 64), PS("ladder", "head") } },
         { "kv_store", { PI("M", 8), PI("head_dim", 128), PI("n_head_kv", 8), PI("block_size", 32),
                         PS("kv_dtype", "bf16") } },
+        { "kv_store", { PI("M", 8), PI("head_dim", 128), PI("n_head_kv", 8), PI("block_size", 32),
+                        PS("kv_dtype", "i8") } },
         { "embed_lookup", { PI("M", 8), PI("n_embd", 4096), PI("n_vocab", 128256),
                             PS("dtype", "bf16") } },
         { "gather_rows", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16") } },
@@ -4005,6 +4007,112 @@ static void check_gemm_device_weight() {
 #endif
 }
 
+static void check_kv_store_i8_numerics() {
+    std::printf("== kv_store_i8 against ref's kv_i8_put, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_kv_store_i8");
+    if (!fn) { fail("r3d_rad_kv_store_i8 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    const long long M = 8, hd = 128, kvh = 2, bs = 8, nb = 3, row = 2 * hd + 4;
+    const long long nbytes = nb * kvh * bs * row;
+    uint32_t st = 0x1A80u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    std::vector<uint16_t> k((size_t)(M * kvh * hd)), v((size_t)(M * kvh * hd));
+    for (size_t i = 0; i < k.size(); ++i) k[i] = f32_to_bf16(rnd() * ((i % 97) == 0 ? 40.0f : 3.0f));
+    for (size_t i = 0; i < v.size(); ++i) v[i] = f32_to_bf16(rnd() * ((i % 89) == 0 ? 30.0f : 2.0f));
+    for (long long i = 0; i < hd; ++i) { k[(size_t)(3 * kvh * hd + i)] = 0; v[(size_t)(3 * kvh * hd + i)] = 0; }
+    /* Distinct slots, a negative padding slot, and one past the cache's span (dropped). */
+    const int32_t slots[M] = { 0, 9, -1, 23, 5, 100, 2, 17 };
+    std::vector<uint8_t> zero(nbytes, 0xA5);
+    Dev dv;
+    void* dk = dv.put(k.data(), k.size() * 2);
+    void* dvv = dv.put(v.data(), v.size() * 2);
+    void* dsm = dv.put(slots, sizeof slots);
+    void* dkv = dv.put(zero.data(), zero.size());
+    RadTensor kt = dense(dk, RAD_BF16, M, kvh * hd);
+    RadTensor vt = dense(dvv, RAD_BF16, M, kvh * hd);
+    RadTensor smt = vec(dsm, RAD_I32, M);
+    RadTensor kvt{};
+    kvt.data = dkv; kvt.dtype = RAD_I8; kvt.rank = 4;
+    kvt.shape[0] = nb; kvt.shape[1] = kvh; kvt.shape[2] = bs; kvt.shape[3] = row;
+    kvt.stride[0] = kvh * bs * row; kvt.stride[1] = bs * row; kvt.stride[2] = row; kvt.stride[3] = 1;
+    RadTensor t[4] = { kt, vt, smt, kvt };
+    const RadParam p[] = { pi("M", M), pi("head_dim", hd), pi("n_head_kv", kvh), pi("block_size", bs),
+                           ps("kv_dtype", "i8") };
+    RadArgs a{ t, 4, p, (int)(sizeof(p) / sizeof(p[0])), nullptr, 0, nullptr, 0, 1 };
+    const int rc = fn(&a, nullptr);
+    hipDeviceSynchronize();
+    if (rc != 0) { fail("the launch returned %d", rc); return; }
+
+    std::vector<uint8_t> got(nbytes);
+    hipMemcpy(got.data(), dkv, nbytes, hipMemcpyDeviceToHost);
+
+    /* Ref's kv_i8_put, from libref/ref_attn.cpp: absmax / 127 rounded to f16 (clamped at 515),
+     * the codes round(x / scale) against the rounded scale, clamped to +-127. */
+    std::vector<uint8_t> ref = zero;
+    auto put = [&](long long cb, long long half, long long t, long long h) {
+        const uint16_t* x = half ? v.data() : k.data();
+        float am = 0.0f;
+        for (long long d = 0; d < hd; ++d)
+            am = std::fmax(am, std::fabs(bf16_to_f32(x[(size_t)((t * kvh + h) * hd + d)])));
+        const uint16_t hs = f32_to_f16(std::fmin(am / 127.0f, 515.0f));
+        const float sc = f16_to_f32(hs);
+        for (long long d = 0; d < hd; ++d) {
+            const float xf = bf16_to_f32(x[(size_t)((t * kvh + h) * hd + d)]);
+            const float r = sc > 0.0f ? std::nearbyint(xf / sc) : 0.0f;
+            ref[(size_t)(cb + half * hd + d)] =
+                (uint8_t)(int8_t)(int)std::fmin(std::fmax(r, -127.0f), 127.0f);
+        }
+        std::memcpy(&ref[(size_t)(cb + 2 * hd + 2 * half)], &hs, 2);
+    };
+    for (long long ti = 0; ti < M; ++ti) {
+        const int32_t s = slots[ti];
+        if (s < 0 || s / bs >= nb) continue;
+        const long long blk = s / bs, off = s % bs;
+        for (long long h = 0; h < kvh; ++h) {
+            const long long cb = ((blk * kvh + h) * bs + off) * row;
+            put(cb, 0, ti, h);
+            put(cb, 1, ti, h);
+        }
+    }
+    /* Every byte of the mapped rows is checked by value (codes and f16 scales); a slot the store
+     * must drop leaves its cache bytes untouched. */
+    std::vector<double> rg, gg;
+    long long untouched = 0;
+    bool moved = false;
+    for (long long b = 0; b < nb; ++b)
+        for (long long h = 0; h < kvh; ++h)
+            for (long long o = 0; o < bs; ++o) {
+                const long long cb = ((b * kvh + h) * bs + o) * row;
+                for (long long d = 0; d < 2 * hd; ++d) {
+                    if (got[(size_t)(cb + d)] != ref[(size_t)(cb + d)]) moved = true;
+                    rg.push_back((double)ref[(size_t)(cb + d)]);
+                    gg.push_back((double)got[(size_t)(cb + d)]);
+                }
+                const uint16_t rs = (uint16_t)ref[(size_t)(cb + 2 * hd)] |
+                                    ((uint16_t)ref[(size_t)(cb + 2 * hd + 1)] << 8);
+                const uint16_t gs = (uint16_t)got[(size_t)(cb + 2 * hd)] |
+                                    ((uint16_t)got[(size_t)(cb + 2 * hd + 1)] << 8);
+                if (rs != gs) moved = true;
+            }
+    for (size_t i = 0; i < ref.size(); ++i)
+        if (ref[i] == zero[i] && got[i] == zero[i]) ++untouched;
+    double bad = 0;
+    for (size_t i = 0; i < rg.size(); ++i) bad += rg[i] != gg[i];
+    if (!moved && bad == 0)
+        ok("M %lld, head_dim %lld, %lld heads, %lld-byte rows: codes and scales agree; "
+           "%lld dropped-slot bytes untouched", M, hd, kvh, row, untouched);
+    else
+        fail("bytes differ: %g code/scale values, a scale or code mismatch%s", bad,
+             moved ? ", row moved" : "");
+#endif
+}
+
 int main(int argc, char** argv) {
     /* Unbuffered stdout, so when a row dies the last line printed is the last thing that worked,
      * even when output goes to a file or pipe. */
@@ -4047,6 +4155,7 @@ int main(int argc, char** argv) {
         check_i8a8_numerics();
         check_rms_had_numerics();
         check_gate_had_numerics();
+        check_kv_store_i8_numerics();
         check_gemm_device_weight();
 
         const int n = rows();

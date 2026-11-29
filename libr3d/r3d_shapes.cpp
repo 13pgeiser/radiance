@@ -266,11 +266,14 @@ int r3d_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     const int64_t nb = (M + bs - 1) / bs + 2;
     const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : kv;
+    /* The int8 cache stores K, V and two f16 scales in one row (abi/rad_builder.h,
+     * rad_kv_row_elems): its last extent is 2 * head_dim + 4 bytes. */
+    const int64_t row = 2 * hd + (KV == (uint32_t)RAD_I8 ? 4 : 0);
     const RadOpdDesc list[] = {
         opd((uint32_t)RAD_BF16, M, kvh, hd),                        /* k */
         opd((uint32_t)RAD_BF16, M, kvh, hd),                        /* v */
         opd_idx(M, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),              /* slot_mapping */
-        opd(KV, nb, kvh, bs, 2 * hd)                                /* kv_cache, INOUT */
+        opd(KV, nb, kvh, bs, row)                                   /* kv_cache, INOUT */
     };
     R3D_PICK(list);
 }

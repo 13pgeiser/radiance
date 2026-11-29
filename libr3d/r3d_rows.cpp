@@ -1342,6 +1342,10 @@ static const RadConstraint cKvBf16[] = { C_IN("kv_dtype", "bf16"), C_DIV("head_d
                                          C_DIV("block_size", 16) };
 static const RadConstraint cKvFp8[]  = { C_IN("kv_dtype", "fp8_e4m3"), C_DIV("head_dim", 2),
                                          C_DIV("block_size", 16) };
+/* The int8 cache packs K codes, V codes and the two f16 scales into a row, so the rule is
+ * libhalo's cKvStoreI8: head_dim a multiple of 4 and at most 1024. */
+static const RadConstraint cKvI8[]   = { C_IN("kv_dtype", "i8"), C_DIV("head_dim", 4),
+                                         C_LE("head_dim", 1024), C_GE("block_size", 1) };
 static const RadConstraint cKvF16[]  = { C_IN("kv_dtype", "f16"), C_DIV("head_dim", 2),
                                          C_DIV("block_size", 16) };
 /* head_dim is 128 or 256 (the launcher refuses anything else); the constraint system has no
@@ -1935,6 +1939,16 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cKvFp8), NOTUNE,
   nullptr, nullptr, r3d_rad_kv_store, nullptr, nullptr, nullptr, r3d_shape_kv_store },
+
+{ "kv_store_i8", "kv_store", "attn",
+  "scatter k and v into a paged int8 cache, one workgroup a token and head",
+  "cache exactly [n_blocks, kv_heads, block_size, 2*head_dim+4]; head_dim a multiple of 4, at most "
+  "1024; a negative or out-of-range slot stores nothing",
+  "bf16 k / v, int8 K and V with one f16 scale each per token and head (the head's absmax / 127), "
+  "i32 slot mapping",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cKvI8), NOTUNE,
+  nullptr, nullptr, r3d_rad_kv_store_i8, nullptr, nullptr, nullptr, r3d_shape_kv_store },
 
 { "embed_lookup_bf16", "embed_lookup", "gemm",
   "the codebook row an id names, scaled, with out-of-shard ids yielding a zero row",

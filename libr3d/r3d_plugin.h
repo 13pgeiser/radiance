@@ -128,6 +128,7 @@ int r3d_rad_scale         (const RadArgs* a, RadStream s);
 int r3d_rad_fill          (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
 int r3d_rad_kv_store      (const RadArgs* a, RadStream s);
+int r3d_rad_kv_store_i8   (const RadArgs* a, RadStream s);
 int r3d_rad_embed_lookup  (const RadArgs* a, RadStream s);
 int r3d_rad_gather_rows   (const RadArgs* a, RadStream s);
 int r3d_rad_scatter_rows  (const RadArgs* a, RadStream s);
