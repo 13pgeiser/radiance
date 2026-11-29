@@ -934,11 +934,10 @@ static const RadOpSchema kSchemas[] = {
             "selection output the sort reads."),
 
     SCHEMA("router_gemm_topk_scatter", pRouterGemmTopkScatter, oRouterGemmTopkScatter,
-           "`gemm_nt` (the router, N = n_expert) then `router_topk_scatter` over its logits, as "
-           "the reference's launches in order -- and with `gate_b` and `gate` present, the shared "
-           "expert's `gemm_nt` at N = 1 over the same input as well. libr3d runs its own GEMM and "
-           "router rows, no fused kernel, so the outputs are the unfused chain's. Decode only: "
-           "M <= 16 (gemm_nt_bf16_m16's band)."),
+           "`gemm_nt` (the router, N = n_expert) then `router_topk_scatter` over its logits -- and "
+           "with `gate_b` and `gate` present, the shared expert's `gemm_nt` at N = 1 over the same "
+           "input as well. libr3d computes the chain as one launch and the outputs are the "
+           "unfused chain's byte for byte. Decode only: M <= 16 (gemm_nt_bf16_m16's band)."),
 
     SCHEMA("router_sigmoid_group_topk", pRouterSigmoidGroup, oRouterSigmoid,
            "Group-limited sigmoid routing: groups rank by the sum of their two best p + bias, "
@@ -2501,17 +2500,16 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr },
 
  { "moe_router_gemm_topk_scatter", "router_gemm_topk_scatter", "moe",
-  "The router GEMM then router_topk_scatter, as the reference's launches in order: gemm_nt at "
-  "N = n_expert, the shared expert's one-column gate when gate_b and gate are present, then the "
-  "top-k selection and the counting sort over the logits",
-  "three launches in order; libr3d's own gemm_nt_bf16_m16 and router_topk_scatter rows, no fused "
-  "kernel; M <= 16; n_expert <= 512, top_k <= 32; gate_b and gate together or not at all",
-  "bf16 a, b, gate_b, logits and gate, fp32 accumulation in both GEMMs; both are gemm_nt_bf16_m16 "
-  "launches, so its numerics hold for the logits and the gate, and the "
-  "selection and sort are router_topk_scatter's own",
+  "ONE launch: the router GEMM's split partials, then the last-arriving workgroup reduces them, "
+  "runs the top-k selection and the counting sort; the shared expert's gate is one more column "
+  "block",
+  "one launch; M <= 16; n_expert <= 512, top_k <= 32; M*top_k <= 1024; gate_b and gate together "
+  "or not at all",
+  "byte-identical to gemm_nt_bf16_m16 (split-K ascending, one bf16 narrowing) followed by "
+  "router_topk_scatter",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRouterGemmTopkScatter), NOTUNE,
-  nullptr, nullptr, r3d_rad_router_gemm_topk_scatter,
+  r3d_router_gemm_init, r3d_router_gemm_fini, r3d_rad_router_gemm_topk_scatter,
   [](const RadArgs* a) -> int64_t {
       const long long M = rad_param_getdim(a->p, a->n_p, "M", 0);
       const long long ne = rad_param_getdim(a->p, a->n_p, "n_expert", 0);

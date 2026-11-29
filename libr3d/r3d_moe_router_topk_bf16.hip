@@ -325,12 +325,13 @@ int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
 }
 
 
-/* router_gemm_topk_scatter: the router GEMM, the shared expert's one-column gate when its pair is
- * present, then the top-k and the sort -- the reference's launches in order, each of them libr3d's
- * own row. No fused kernel: the composition is the contract, so the outputs are the unfused
- * chain's byte for byte. `gate_b` and `gate` come together or not at all; they are null slots in
- * the gate-absent form, so the required operands are checked by name, not as a prefix. */
-int r3d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s)
+/* router_gemm_topk_scatter, composed: the router GEMM, the shared expert's one-column gate when
+ * its pair is present, then the top-k and the sort -- the reference's launches in order, each of
+ * them libr3d's own row. This is the oracle the fused row (r3d_router_gemm_scatter.hip) is checked
+ * against; the fused kernel is the one the row table launches. `gate_b` and `gate` come together or
+ * not at all; they are null slots in the gate-absent form, so the required operands are checked by
+ * name, not as a prefix. */
+int r3d_rad_router_gemm_topk_scatter_composed(const RadArgs* a, RadStream s)
 {
     if (!a || !a->t || a->n_t < 9) return R3D_NO(RAD_E_INVAL);
     const RadTensor* A   = r3d_opt(a, 0), *B  = r3d_opt(a, 1), *GB = r3d_opt(a, 2),

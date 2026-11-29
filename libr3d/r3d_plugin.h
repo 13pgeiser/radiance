@@ -222,7 +222,11 @@ int64_t r3d_rad_moe_scatter_scratch(const RadArgs* a);
 int r3d_rad_moe_gather(const RadArgs* a, RadStream s);
 int r3d_rad_moe_gather_inv(const RadArgs* a, RadStream s);
 int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s);
-int r3d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s);
+int r3d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s);      /* the fused launch */
+int r3d_rad_router_gemm_topk_scatter_composed(const RadArgs* a, RadStream s);   /* the oracle */
+/* --- r3d_router_gemm_scatter.hip: the fused row's per-instance arrival counter. */
+int r3d_router_gemm_init(const RadParam* p, int n_p, int rank, int world_size, void** out);
+void r3d_router_gemm_fini(void* instance);
 int r3d_rad_router_sigmoid_topk(const RadArgs* a, RadStream s);
 int r3d_rad_router_sigmoid_group_topk(const RadArgs* a, RadStream s);
 int r3d_rad_mla_project(const RadArgs* a, RadStream s);
