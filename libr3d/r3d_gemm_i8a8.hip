@@ -48,6 +48,7 @@
 #include "r3d_launch.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace {
 
@@ -395,4 +396,70 @@ extern "C" int r3d_rad_gemm_nt_q_i8a8(const RadArgs* a, RadStream s)
 #undef R3D_I8A8S
 #undef R3D_I8A8
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+}
+
+/* The container's IQ8R encoding: three planes, the rotated I8 codes, and the joined pair of a u8
+ * block scale (group 256) and a bf16 per-row level. libhalo's test, at libr3d's 256 literal. */
+namespace {
+bool iq8r_codes(const RadEncoding* enc) {
+    if (!enc || !rad_enc_is(enc, "affine") || enc->n_planes != 3 ||
+        std::strncmp(enc->transform, "fwht128", RAD_ENC_STR) != 0)
+        return false;
+    if (enc->plane[0].dtype != RAD_I8 || enc->plane[0].block[1] != 1) return false;
+    const int s = rad_enc_find(enc, "scale"), s2 = rad_enc_find(enc, "scale.1");
+    return s >= 0 && enc->plane[s].dtype == RAD_U8 && enc->plane[s].kind == RAD_PLANE_TILED &&
+           enc->plane[s].block[0] == 1 && enc->plane[s].block[1] == 256 &&
+           s2 >= 0 && enc->plane[s2].dtype == RAD_BF16 && enc->plane[s2].kind == RAD_PLANE_TILED &&
+           enc->plane[s2].block[0] == 1 && enc->plane[s2].block[1] == 0;
+}
+}  // namespace
+
+/* IQ8R's joined scale: the container keeps a u8 scale plane and a bf16 per-row level behind
+ * operand 3, and the kernel reads their product as one bf16 scale per (row, 256 of K), which is
+ * exactly what the shim's BS plane is. libr3d reads operands in stored order, so this hook names
+ * the same product row-major. */
+extern "C" int r3d_layout_gemm_q_iq8r_weight(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                             const int* sel, const RadTensor* pl, int n, RadLayout* out)
+{
+    if (!out || !enc || !sel) return RAD_E_INVAL;
+    if (operand != 2 && operand != 3) return RAD_E_UNSUPPORTED;
+    if (!iq8r_codes(enc)) return RAD_E_DTYPE;
+    if (r3d_pgeti_or(p, n_p, "group", 0) != 256) return RAD_E_DTYPE;
+    if (operand == 2) return RAD_E_UNSUPPORTED;            /* the codes plane, stored as is */
+    const long long N = r3d_pgeti_or(p, n_p, "N", 0), K = r3d_pgeti_or(p, n_p, "K", 0);
+    if (N <= 0 || K <= 0 || K % 256) return RAD_E_SHAPE;
+    const long long G = K / 256;
+    if (n != 2 || sel[0] < 0 || sel[1] < 0 || sel[0] >= enc->n_planes || sel[1] >= enc->n_planes) return RAD_E_SHAPE;
+    if (std::strncmp(enc->plane[sel[0]].role, "scale", RAD_ENC_STR) != 0 ||
+        std::strncmp(enc->plane[sel[1]].role, "scale.1", RAD_ENC_STR) != 0) return RAD_E_SHAPE;
+    if (pl && (pl[0].shape[0] != N || pl[0].shape[1] != G || pl[1].shape[0] != N || pl[1].shape[1] != 1)) return RAD_E_SHAPE;
+    std::memset(out, 0, sizeof(*out));
+    out->tag = "r3d.iq8r.s.rowmajor";
+    out->dtype = RAD_BF16;
+    out->rank = 2;
+    out->shape[0] = N;
+    out->shape[1] = G;
+    out->align = 16;
+    out->bytes = N * G * 2;
+    return RAD_OK;
+}
+
+/* The writer for that plan: one bf16 product per (row, 256 of K), row-major. libhalo writes the
+ * same product tile-major because its reader reads tiles; libr3d's kernel indexes rows. */
+extern "C" int r3d_relayout_gemm_q_iq8r_weight(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                               const int* sel, const RadTensor* pl, int n, void* dst, int64_t dst_bytes)
+{
+    RadLayout L;
+    const int rc = r3d_layout_gemm_q_iq8r_weight(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;                           /* operand 2: RAD_E_UNSUPPORTED, nothing to write */
+    if (dst_bytes != L.bytes || !pl || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    const long long N = pl[0].shape[0], G = pl[0].shape[1];
+    uint16_t* d = (uint16_t*)dst;
+    for (long long r = 0; r < N; ++r) {
+        const uint8_t* s1 = (const uint8_t*)pl[0].data + r * G;     /* u8: one byte a cell, dense rows */
+        const float s2 = rad_load_f32(pl[1].data, RAD_BF16, r);
+        for (long long g = 0; g < G; ++g)
+            rad_store_f32(d, RAD_BF16, r * G + g, (float)s1[g] * s2);
+    }
+    return RAD_OK;
 }

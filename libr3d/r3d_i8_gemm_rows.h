@@ -46,7 +46,7 @@ inline constexpr RadKernelInfo native_iq8r{
     "rotated I8 b with a bf16 scale per (row, 256 of K), bf16 y; the 256-K sub-sum is an exact "
     "integer under 2^24, folded once as quant_dot's, so the row is bit-identical to the reference",
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, native_iq8r_constraints, std::size(native_iq8r_constraints), nullptr, 0, nullptr,
-    nullptr, nullptr, r3d_rad_gemm_nt_q_i8a8, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_i8a8};
+    nullptr, nullptr, r3d_rad_gemm_nt_q_i8a8, nullptr, r3d_layout_gemm_q_iq8r_weight, r3d_relayout_gemm_q_iq8r_weight, r3d_shape_gemm_nt_q_i8a8};
 
 #ifdef R3D_DENSE_IQR
 extern "C" int r3d_rad_gemm_iqr(const RadArgs*, RadStream);
