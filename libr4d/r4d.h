@@ -397,7 +397,7 @@ void r4d_ar_oneshot_3rank_exact(long peer_scratch0, long peer_scratch1,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub);
+                                long pub, long chain = 0);
 void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_flags0, long peer_flags1, long peer_flags2,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,

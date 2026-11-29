@@ -12659,7 +12659,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and the same GEMM over a bf16x12 weight at decode heights (its prefill row,
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
-        "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+        "ar_oneshot_3rank_exact", "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
@@ -12762,7 +12762,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_rel_h128_gqa8_bf16kv", "attn_rel_h128_gqa8_i8kv",
         "l2_clip_bf16", "attn_res_mix_bf16",
         "act_mul_bf16", "gemm_nt_f32_bf16",
-        "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
+        "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32", "router_ernie_topk_f32",
         "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
         "sconv_res_bf16", "sconv_res_add_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
@@ -12773,7 +12773,9 @@ extern "C" int rad_kernel_chain(int i) {
     /* The host-mailbox twins (host_twins, --p2p off) of the two-rank fused writes: the same
      * launcher and kernels as the rows they are generated from, so the same chained forms. Only
      * these two: the other collectives' twins have not been run chained through the mailbox. */
-    static const char* const kChainedHostTwins[] = { "ar_hc_write_host", "ar_gather_hc_write_host" };
+    static const char* const kChainedHostTwins[] = {
+        "ar_oneshot_3rank_exact_host", "ar_hc_write_host", "ar_gather_hc_write_host"
+    };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
     return 0;

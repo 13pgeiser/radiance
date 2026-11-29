@@ -390,50 +390,102 @@ int router_body(const RadArgs* a, RadStream stream) {
                     lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0], (int)lg.shape[0],
                     (int)ne, (int)k, norm, factor);
 }
-template <int OWN>
+template <int OWN, class CH>
 __global__ void __launch_bounds__(128)
     router_ernie_wave_kernel(const float* logits, const float* bias, const float* scale, int* ids,
                              float* weights, long lp, long bp, long sp, long ip, long wp, int m,
                              int ne, int k, int norm) {
+    if (CH::on) r4d_chain_wait();
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (r >= m) return;
-    float p[OWN];
-    unsigned long long key[OWN];
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const int e = lane + 32 * i, s = e < ne ? e : 0;
-        const float l0 = logits[(long)r * lp + s];
-        const float l1 = logits[(long)r * lp + ne + s];
-        p[i] = 1.0f / (1.0f + expf(-l0)) + 1.0f / (1.0f + expf(-l1));
-        key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
-    }
-    unsigned long long below = ~0ull, mine = 0;
-    for (int j = 0; j < k; ++j) {
-        unsigned long long best = 0;
+    if (r < m) {
+        float p[OWN];
+        unsigned long long key[OWN];
 #pragma unroll
         for (int i = 0; i < OWN; ++i) {
-            const unsigned long long c = key[i] < below ? key[i] : 0ull;
-            best = c > best ? c : best;
+            const int e = lane + 32 * i, s = e < ne ? e : 0;
+            const float l0 = logits[(long)r * lp + s];
+            const float l1 = logits[(long)r * lp + ne + s];
+            p[i] = 1.0f / (1.0f + expf(-l0)) + 1.0f / (1.0f + expf(-l1));
+            key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
         }
-        best = router_wave_max(best);
-        if (lane == j) mine = best;
-        below = best;
-    }
-    const int e = mine ? (int)~(uint32_t)mine : 0;
-    float chosen = 0;
+        unsigned long long below = ~0ull, mine = 0;
+        for (int j = 0; j < k; ++j) {
+            unsigned long long best = 0;
 #pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const float v = __shfl(p[i], e & 31, 32);
-        if ((e >> 5) == i) chosen = v;
+            for (int i = 0; i < OWN; ++i) {
+                const unsigned long long c = key[i] < below ? key[i] : 0ull;
+                best = c > best ? c : best;
+            }
+            best = router_wave_max(best);
+            if (lane == j) mine = best;
+            below = best;
+        }
+        const int e = mine ? (int)~(uint32_t)mine : 0;
+        float chosen = 0;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const float v = __shfl(p[i], e & 31, 32);
+            if ((e >> 5) == i) chosen = v;
+        }
+        float total = 0;
+        for (int j = 0; j < k; ++j)
+            total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+        if (lane < k) {
+            const float base = norm ? chosen / (total + 1e-20f) : chosen;
+            ids[(long)r * ip + lane] = e;
+            weights[(long)r * wp + lane] = base * scale[(long)e * sp];
+        }
     }
-    float total = 0;
-    for (int j = 0; j < k; ++j)
-        total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
-    if (lane < k) {
-        const float base = norm ? chosen / (total + 1e-20f) : chosen;
-        ids[(long)r * ip + lane] = e;
-        weights[(long)r * wp + lane] = base * scale[(long)e * sp];
+    if (CH::on) r4d_chain_done();
+}
+template <class CH>
+__global__ void __launch_bounds__(256)
+    router_ernie_block_kernel(const float* logits, const float* bias, const float* scale, int* ids,
+                              float* weights, long lp, long bp, long sp, long ip, long wp, int ne,
+                              int k, int norm) {
+    if (CH::on) r4d_chain_wait();
+    const int r = (int)blockIdx.x, tid = (int)threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int e0 = tid, e1 = tid + 256;
+    const int s0 = e0 < ne ? e0 : 0, s1 = e1 < ne ? e1 : 0;
+    const float l00 = logits[(long)r * lp + s0];
+    const float l01 = logits[(long)r * lp + ne + s0];
+    const float p0 = 1.0f / (1.0f + expf(-l00)) + 1.0f / (1.0f + expf(-l01));
+    const unsigned long long key0 = e0 < ne ? router_rank_key(p0 + bias[(long)s0 * bp], e0) : 0ull;
+    const float l10 = logits[(long)r * lp + s1];
+    const float l11 = logits[(long)r * lp + ne + s1];
+    const float p1 = 1.0f / (1.0f + expf(-l10)) + 1.0f / (1.0f + expf(-l11));
+    const unsigned long long key1 = e1 < ne ? router_rank_key(p1 + bias[(long)s1 * bp], e1) : 0ull;
+
+    __shared__ unsigned long long s_best[32][8];
+    __shared__ float s_chosen[32];
+    unsigned long long below = ~0ull;
+    int mine_e = 0;
+    for (int j = 0; j < k; ++j) {
+        unsigned long long best = key0 < below ? key0 : 0ull;
+        const unsigned long long c1 = key1 < below ? key1 : 0ull;
+        if (c1 > best) best = c1;
+        best = router_wave_max(best);
+        if (lane == 0) s_best[j][wid] = best;
+        __syncthreads();
+        unsigned long long wb = lane < 8 ? s_best[j][lane] : 0ull;
+        wb = router_wave_max(wb);
+        const int win_e = wb ? (int)~(uint32_t)wb : 0;
+        if (e0 < ne && e0 == win_e) s_chosen[j] = p0;
+        else if (e1 < ne && e1 == win_e) s_chosen[j] = p1;
+        if (tid == j) mine_e = win_e;
+        below = wb;
     }
+    __syncthreads();
+    if (tid < 32) {
+        float total = 0.0f;
+        for (int j = 0; j < k; ++j) total += s_chosen[j];
+        if (tid < k) {
+            const float base = norm ? s_chosen[tid] / (total + 1e-20f) : s_chosen[tid];
+            ids[(long)r * ip + tid] = mine_e;
+            weights[(long)r * wp + tid] = base * scale[(long)mine_e * sp];
+        }
+    }
+    if (CH::on) r4d_chain_done();
 }
 int router_ernie_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
@@ -451,13 +503,28 @@ int router_ernie_body(const RadArgs* a, RadStream stream) {
         w.stride[0] < k || bias.stride[0] < 1 || sc.stride[0] < 1)
         return RAD_E_SHAPE;
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(lg.shape[0]);
+    if (ne > 9 * 32 && lg.shape[0] <= 16)
+        return R4D_EMIT(stream,
+                        (chain ? router_ernie_block_kernel<r4dchain>
+                               : router_ernie_block_kernel<R4dUnchained>),
+                        dim3((unsigned)lg.shape[0]), dim3(256), 0,
+                        (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
+                        (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
+                        ids.stride[0], w.stride[0], (int)ne, (int)k, norm);
     const dim3 grid((unsigned)((lg.shape[0] + 3) / 4));
     if (ne <= 9 * 32)
-        return R4D_EMIT(stream, router_ernie_wave_kernel<9>, grid, dim3(128), 0,
+        return R4D_EMIT(stream,
+                        (chain ? router_ernie_wave_kernel<9, r4dchain>
+                               : router_ernie_wave_kernel<9, R4dUnchained>),
+                        grid, dim3(128), 0,
                         (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
                         (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
                         ids.stride[0], w.stride[0], (int)lg.shape[0], (int)ne, (int)k, norm);
-    return R4D_EMIT(stream, router_ernie_wave_kernel<16>, grid, dim3(128), 0,
+    return R4D_EMIT(stream,
+                    (chain ? router_ernie_wave_kernel<16, r4dchain>
+                           : router_ernie_wave_kernel<16, R4dUnchained>),
+                    grid, dim3(128), 0,
                     (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
                     (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
                     ids.stride[0], w.stride[0], (int)lg.shape[0], (int)ne, (int)k, norm);
