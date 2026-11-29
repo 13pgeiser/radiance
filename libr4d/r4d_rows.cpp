@@ -12601,6 +12601,16 @@ extern "C" int rad_kernel_concurrent(int i) {
     return 1;
 }
 
+/* R4D_ATTN_GQ_CHAIN=1 (read once a process): the gated decode attention rows at four ranks chain
+ * (rad_kernel_chain below). Unset, they stay plain, as before. */
+static int r4d_attn_gq_chain_on(void) {
+    static const int on = [] {
+        const char* e = std::getenv("R4D_ATTN_GQ_CHAIN");
+        return e && e[0] == '1' && e[1] == 0 ? 1 : 0;
+    }();
+    return on;
+}
+
 /* Which rows can chain (RadKernelChainFn, rad_abi.h): every kernel their launch emits has a
  * chained form (r4d_chain.h) the launch selects from the `chain` parameter. A row joins this list
  * only once all of its kernels have one.
@@ -12770,6 +12780,22 @@ extern "C" int rad_kernel_chain(int i) {
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
+    /* The decode attention with the output gate and its quantiser in the merge, at Flash-Next's
+     * four-rank geometry (six queries a KV head, 4-token pages, every cache), opt-in
+     * (R4D_ATTN_GQ_CHAIN=1): the attention kernel's chained form (the plain rows' own) and the
+     * gated merge's (r4d_attn_decode_h256_gqa6.hip, the full acquire). Off, both launches keep
+     * their barrier bits: two dispatch gaps a full-attention layer, 24 a verify pass at four
+     * ranks, plus the head's. */
+    if (r4d_attn_gq_chain_on()) {
+        static const char* const kGated[] = {
+            "attn_decode_gq_h256_gqa6_bs4_bf16kv",  "attn_decode_gq_h256_gqa6_bs4_i8",
+            "attn_decode_gq_h256_gqa6_bs4_i4r",     "attn_decode_gq_h256_gqa6_bs4_i6r",
+            "attn_decode_ghq_h256_gqa6_bs4_bf16kv", "attn_decode_ghq_h256_gqa6_bs4_i8",
+            "attn_decode_ghq_h256_gqa6_bs4_i4r",    "attn_decode_ghq_h256_gqa6_bs4_i6r",
+        };
+        for (const char* p : kGated)
+            if (std::strcmp(k->name, p) == 0) return 2;
+    }
     /* The host-mailbox twins (host_twins, --p2p off) of the two-rank fused writes: the same
      * launcher and kernels as the rows they are generated from, so the same chained forms. Only
      * these two: the other collectives' twins have not been run chained through the mailbox. */

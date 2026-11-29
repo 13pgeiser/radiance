@@ -4120,6 +4120,227 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     ok(name.c_str(), n_o == 0 && n_q == 0 && n_s == 0 && live > 0, msg);
 }
 
+/* --------------------------- the same at four ranks, with the chained forms (R4D_ATTN_GQ_CHAIN)
+ *
+ * Flash-Next's four-rank geometry: six query heads over one KV head of 256, 4-token pages, the
+ * rotated 4-bit or 6-bit cache, S sequences of q_len rows each (a verify step: the head's
+ * 1 + 4 rows, a suffix chain's 1 + 7). `attn_decode_ghq_h256_gqa6_bs4_<cache>` (rot: the rotated
+ * int8 codes the out projection reads) or `attn_decode_gq_..._<cache>` (E4M3) three ways:
+ *   pair   the attention row, then the gate's quantiser row over its output;
+ *   fold   the row with the quantiser in its merge, plain launches (`chain` absent);
+ *   chain  the same row with `chain` 1, as the engine resolves a chainable row: the attention
+ *          kernel's and the gated merge's chained forms. Outside the engine there is no chain
+ *          record, so the wait and completion return at once; the launch still selects the
+ *          chained kernels, which the dispatch log checks.
+ * chain must be fold byte for byte (the claim R4D_ATTN_GQ_CHAIN rests on), and fold the pair (the
+ * fold's own claim, reported on its own line). Rows of a sequence see the causal prefix of its
+ * keys: row j of S's q_len rows at context used - q_len + 1 + j. */
+static void attn_gq_g6_case(const Plugin& pl, int64_t S, int64_t q_len, bool rot,
+                            const char* cache, int kvq) {
+    const std::string fold = std::string(rot ? "attn_decode_ghq_h256_gqa6_bs4_" : "attn_decode_gq_h256_gqa6_bs4_") + cache;
+    const std::string pair = std::string("attn_decode_h256_gqa6_bs4_") + cache;
+    if (!sel(fold.c_str())) return;
+    const std::string tag = fold + " at " + std::to_string((long long)S) + " x " +
+                            std::to_string((long long)q_len) + " rows";
+    const RadKernelInfo* rk = find(pl, fold.c_str());
+    const RadKernelInfo* ra = find(pl, pair.c_str());
+    const RadKernelInfo* rg = find(pl, rot ? "gate_had_quant_i8g" : "gate_quant_fp8");
+    if (!rk || !ra || !rg) { ok(tag.c_str(), false, "row absent"); return; }
+    const uint32_t cdt = rot ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
+    const uint32_t kdt = kvq == 4 ? (uint32_t)RAD_I4R : (uint32_t)RAD_I6R;
+    const int64_t nq = 6, nkv = 1, hd = 256, bs = 4, maxb = 600, nb = 700;
+    const int64_t TQ = S * q_len;
+    const int64_t rowe = kvq_row_bytes(hd, kvq);
+    uint32_t st = 0x51ed2701u ^ (uint32_t)(S * 131 + q_len);
+    auto rnd = [&](float span) {
+        st = st * 1664525u + 1013904223u;
+        return ((float)(st >> 8) / 16777216.0f * 2.0f - 1.0f) * span;
+    };
+    std::vector<int32_t> table((size_t)(S * maxb)), used((size_t)S), cu((size_t)S + 1);
+    for (int64_t r = 0; r < S; ++r) {
+        for (int64_t b = 0; b < maxb; ++b)
+            table[(size_t)(r * maxb + b)] = (int32_t)((r * 13 + b * 7 + 1) % nb);
+        /* contexts from a few pages to past 2048 keys (several splits a row) */
+        used[(size_t)r] = (int32_t)(q_len + 37 + (r * 389) % (maxb * bs - q_len - 40));
+        cu[(size_t)r] = (int32_t)(r * q_len);
+    }
+    cu[(size_t)S] = (int32_t)TQ;
+    std::vector<uint16_t> hq((size_t)(TQ * nq * hd)), hqg((size_t)(TQ * nq * 2 * hd));
+    for (auto& x : hq)  x = h_to_bf16(rnd(2.0f));
+    for (auto& x : hqg) x = h_to_bf16(rnd(6.0f));
+    const int64_t nelem = nb * nkv * bs * rowe;
+    std::vector<uint8_t> hc((size_t)nelem);
+    for (int64_t e = 0; e < nelem; ++e) hc[(size_t)e] = st_rand_e4m3((uint32_t)e);
+    kvq_fill_rows(hc, nelem, rowe, hd, (int)kvq);
+    std::vector<float> hds((size_t)(S * nkv));
+    for (auto& x : hds) x = 0.75f + 0.5f * (rnd(1.0f) + 1.0f) * 0.5f;
+
+    const size_t qb = hq.size() * 2, ob = (size_t)(TQ * nq * hd) * 2;
+    const size_t q8b = (size_t)(TQ * nq * hd), sb = (size_t)(TQ * nq * (hd / 128)) * 4;
+    void* d_q  = dalloc(qb);          void* d_qg = dalloc(hqg.size() * 2);
+    void* d_c  = dalloc(hc.size());
+    void* d_kd = dalloc(hds.size() * 4); void* d_vd = dalloc(hds.size() * 4);
+    void* d_o[3]; void* d_c8[3]; void* d_s[3];
+    for (int k = 0; k < 3; ++k) { d_o[k] = dalloc(ob); d_c8[k] = dalloc(q8b); d_s[k] = dalloc(sb); }
+    if (!d_q || !d_qg || !d_c || !d_kd || !d_vd || !d_o[2] || !d_c8[2] || !d_s[2]) {
+        ok(tag.c_str(), false, "hipMalloc failed");
+        return;
+    }
+    for (int k = 0; k < 3; ++k) {
+        st_memset(d_o[k], 0x5a, ob); st_memset(d_c8[k], 0x5a, q8b); st_memset(d_s[k], 0x5a, sb);
+    }
+    st_memcpy(d_q,  hq.data(),  qb, hipMemcpyHostToDevice);
+    st_memcpy(d_qg, hqg.data(), hqg.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_c,  hc.data(),  hc.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_kd, hds.data(), hds.size() * 4, hipMemcpyHostToDevice);
+    std::reverse(hds.begin(), hds.end());
+    st_memcpy(d_vd, hds.data(), hds.size() * 4, hipMemcpyHostToDevice);
+
+    RadTensor gate = T((uint8_t*)d_qg + hd * 2, RAD_BF16, { TQ, nq, hd });
+    gate.stride[0] = nq * 2 * hd;
+    gate.stride[1] = 2 * hd;
+    auto attn_ops = [&](void* out) {
+        std::vector<RadTensor> v = {
+            T(d_q, RAD_BF16, { TQ, nq, hd }),
+            T(d_c, kdt, { nb, nkv, bs, rowe }),
+            TI32({ S, maxb }, table),
+            TI32({ S }, used),
+            T(d_kd, RAD_F32, { S, nkv }),
+            T(d_vd, RAD_F32, { S, nkv }),
+            TI32({ S + 1 }, cu),
+            T(out, RAD_BF16, { TQ, nq * hd }) };
+        if (q_len == 1) absent(v[6]);
+        return v;
+    };
+    std::vector<RadParam> pa = {
+        PI("q_len", q_len), PI("head_dim", hd), PI("gqa", nq / nkv), PI("block_size", bs),
+        PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", cache),
+        PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", maxb * bs),
+    };
+    /* ---- the pair ---- */
+    {
+        std::vector<RadTensor> ts = attn_ops(d_o[0]);
+        run_case(ra, ts, pa);
+        std::vector<RadTensor> tg = { gate, T(d_o[0], RAD_BF16, { TQ * nq, hd }),
+                                      T(d_c8[0], cdt, { TQ * nq, hd }),
+                                      T(d_s[0], RAD_F32, { TQ * nq, hd / 128 }),
+                                      T(d_o[0], RAD_BF16, { TQ * nq, hd }) };
+        std::vector<RadParam> ps = { PI("M", TQ * nq), PI("n", hd), PI("group", 128),
+                                     PS("dtype", "bf16"), PS("act", "sigmoid") };
+        run_case(rg, tg, ps);
+    }
+    /* ---- the fold, plain and chained ---- */
+    const void* fns[2][8] = {};
+    int nfns[2] = { 0, 0 };
+    const bool can_record = pl.record != nullptr;
+    for (int k = 1; k <= 2; ++k) {
+        std::vector<RadTensor> ts = attn_ops(d_o[k]);
+        ts.push_back(gate);
+        ts.push_back(T(d_c8[k], cdt, { TQ, nq * hd }));
+        ts.push_back(T(d_s[k], RAD_F32, { TQ, nq * hd / 128 }));
+        std::vector<RadParam> ps = pa;
+        ps.push_back(PI("group", 128));
+        ps.push_back(PS("act", "sigmoid"));
+        if (k == 2) ps.push_back(PI("chain", 1));
+        if (can_record) pl.record(fns[k - 1], 8);
+        run_case(rk, ts, ps);
+        if (can_record) nfns[k - 1] = pl.record(nullptr, 0);
+    }
+    std::vector<uint8_t> o[3], c8[3], sc[3];
+    for (int k = 0; k < 3; ++k) {
+        o[k].resize(ob); c8[k].resize(q8b); sc[k].resize(sb);
+        st_memcpy(o[k].data(), d_o[k], ob, hipMemcpyDeviceToHost);
+        st_memcpy(c8[k].data(), d_c8[k], q8b, hipMemcpyDeviceToHost);
+        st_memcpy(sc[k].data(), d_s[k], sb, hipMemcpyDeviceToHost);
+    }
+    auto ndiff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        int64_t n = 0;
+        for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
+        return n;
+    };
+    int64_t live = 0;
+    for (uint8_t x : c8[1]) live += x != 0 && x != 0x5a;
+    const int64_t co = ndiff(o[1], o[2]), cc = ndiff(c8[1], c8[2]), cs = ndiff(sc[1], sc[2]);
+    const int64_t po = ndiff(o[0], o[1]), pc = ndiff(c8[0], c8[1]), ps_ = ndiff(sc[0], sc[1]);
+    ok((tag + ": chained = plain, byte for byte").c_str(), co == 0 && cc == 0 && cs == 0 && live > 0,
+       fmt("out %lld, codes %lld, scales %lld bytes differ; %lld live codes", (long long)co,
+           (long long)cc, (long long)cs, (long long)live));
+    ok((tag + ": fold = attention + quantiser").c_str(), po == 0 && pc == 0 && ps_ == 0,
+       fmt("out %lld, codes %lld, scales %lld bytes differ", (long long)po, (long long)pc,
+           (long long)ps_));
+    if (can_record) {
+        const bool counted = nfns[0] > 0 && nfns[1] > 0;
+        bool same = counted && nfns[0] == nfns[1];
+        for (int i = 0; same && i < nfns[0]; ++i) same = fns[0][i] == fns[1][i];
+        ok((tag + ": chained launch selects a chained kernel").c_str(), counted && !same,
+           fmt("%d and %d dispatches, %s", nfns[0], nfns[1],
+               same ? "the same kernel pointers" : "a chained form"));
+    }
+}
+
+/* --perfgqchain [iters]: the gated attention plain against chained, back to back on one stream at
+ * verify heights, us a launch pair (attention + merge). Without the engine's record the chained
+ * forms wait for nothing, so this prices only their bracketing (the wait's record check, the
+ * completion's release and add); the gaps they remove are the engine's, measured in serving. */
+static void perf_gq_chain(const Plugin& pl, int iters) {
+    const RadKernelInfo* rk = find(pl, "attn_decode_ghq_h256_gqa6_bs4_i6r");
+    if (!rk) { std::printf("  attn_decode_ghq_h256_gqa6_bs4_i6r absent\n"); return; }
+    std::printf("gated decode attention (ghq, gqa 6, i6r): plain vs chained launches, us a launch\n");
+    const int64_t nq = 6, hd = 256, bs = 4, maxb = 600, nb = 700, rowe = kvq_row_bytes(hd, 5);
+    for (const int64_t S : { 1, 4, 8, 16 }) {
+        const int64_t q_len = 5, TQ = S * q_len;
+        std::vector<int32_t> table((size_t)(S * maxb)), used((size_t)S, 2048 + 3), cu((size_t)S + 1);
+        for (int64_t r = 0; r < S; ++r) {
+            for (int64_t b = 0; b < maxb; ++b) table[(size_t)(r * maxb + b)] = (int32_t)((r * 13 + b * 7) % nb);
+            cu[(size_t)r] = (int32_t)(r * q_len);
+        }
+        cu[(size_t)S] = (int32_t)TQ;
+        std::vector<uint8_t> hc((size_t)(nb * bs * rowe));
+        for (size_t e = 0; e < hc.size(); ++e) hc[e] = st_rand_e4m3((uint32_t)e);
+        kvq_fill_rows(hc, (int64_t)hc.size(), rowe, hd, 5);
+        void* d_q = dalloc((size_t)(TQ * nq * 2 * hd) * 2); void* d_c = dalloc(hc.size());
+        void* d_o = dalloc((size_t)(TQ * nq * hd) * 2); void* d_8 = dalloc((size_t)(TQ * nq * hd));
+        void* d_s = dalloc((size_t)(TQ * nq * 2) * 4);
+        st_memset(d_q, 0x31, (size_t)(TQ * nq * 2 * hd) * 2);
+        st_memcpy(d_c, hc.data(), hc.size(), hipMemcpyHostToDevice);
+        RadTensor gate = T((uint8_t*)d_q + hd * 2, RAD_BF16, { TQ, nq, hd });
+        gate.stride[0] = nq * 2 * hd; gate.stride[1] = 2 * hd;
+        RadTensor q = T(d_q, RAD_BF16, { TQ, nq, hd });
+        q.stride[0] = nq * 2 * hd; q.stride[1] = 2 * hd;
+        double us[2] = { 0, 0 };
+        for (int chain = 0; chain < 2; ++chain) {
+            std::vector<RadTensor> ts = {
+                q, T(d_c, RAD_I6R, { nb, 1, bs, rowe }), TI32({ S, maxb }, table), TI32({ S }, used),
+                TF32({ S, 1 }, 1.0f), TF32({ S, 1 }, 1.0f), TI32({ S + 1 }, cu),
+                T(d_o, RAD_BF16, { TQ, nq * hd }), gate, T(d_8, RAD_I8, { TQ, nq * hd }),
+                T(d_s, RAD_F32, { TQ, nq * hd / 128 }) };
+            std::vector<RadParam> ps = {
+                PI("q_len", q_len), PI("head_dim", hd), PI("gqa", nq), PI("block_size", bs),
+                PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", "i6r"),
+                PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", maxb * bs), PI("group", 128),
+                PS("act", "sigmoid") };
+            if (chain) ps.push_back(PI("chain", 1));
+            RadArgs a;
+            std::memset(&a, 0, sizeof a);
+            a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size();
+            a.world_size = 1;
+            void* scr = nullptr;
+            if (rk->scratch) {
+                const int64_t need = rk->scratch(&a);
+                if (need > 0) { scr = dalloc((size_t)need); a.scratch = scr; a.scratch_bytes = need; }
+            }
+            for (int i = 0; i < 5; ++i) rk->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) rk->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            us[chain] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+        }
+        std::printf("  %2lld sequences x %lld rows: plain %7.2f  chained %7.2f\n", (long long)S,
+                    (long long)q_len, us[0], us[1]);
+    }
+}
+
 /* libref's row for an op: libref.so beside the plugin under test. */
 static const RadKernelInfo* usel_libref_row(const char* op) {
     static void* ref = nullptr;
@@ -37560,6 +37781,15 @@ static void device_phase(const Plugin& pl) {
     attn_gq_fold_case(pl, 24, true, true);
     attn_gq_fold_case(pl, 3, false, true, 3, true);
     attn_gq_fold_case(pl, 24, false, true, 3, true);
+    /* Four ranks: the rotated int8 codes and E4M3, plain and chained
+     * (R4D_ATTN_GQ_CHAIN), at a decode row, a head verify and a suffix verify a sequence. */
+    for (const int64_t S : { 1, 4, 16 })
+        for (const int64_t ql : { 1, 5, 8 }) {
+            attn_gq_g6_case(pl, S, ql, true, "i6r", 5);
+            attn_gq_g6_case(pl, S, ql, false, "i6r", 5);
+            attn_gq_g6_case(pl, S, ql, true, "i4r", 4);
+            attn_gq_g6_case(pl, S, ql, false, "i4r", 4);
+        }
     /* The sparse launch's prefill form: a chunk past the exactness bound, and one below it, where
      * the rows' lists are prefixes of one another and a row's partial page is its successors'
      * complete one. */
@@ -40992,6 +41222,8 @@ static void usage(void) {
                 "  --perfw2 N K M [iters]:  the int2 DFlash2 draft head at every variant it has.\n"
                 "  --perfmtp M [iters]:  mtp_enter at Qwen3.8-Flash-Next's shape and M rows, E4M3 and\n"
                 "             bf16 matrices, each launch on its own copy of both.\n"
+                "  --perfgqchain [iters]:  the gated decode attention at four ranks (ghq, gqa 6, i6r),\n"
+                "             plain against chained launches (R4D_ATTN_GQ_CHAIN), 1-16 sequences of 5.\n"
                 "  --perfhc M [iters]:  hc_read_e4m3 at Qwen3.8-Flash-Next's shape and M rows, every\n"
                 "             prefill-tile form that serves M (the wide kernels at the wide tile,\n"
                 "             PF2 from M=512) compared byte for byte and timed as one op each,\n"
@@ -41142,6 +41374,7 @@ int main(int argc, char** argv) {
     int qsa_it = 200;
     long long hc_m = 0;
     int hc_it = 20;
+    int gqc_it = 0;                           /* --perfgqchain */
     long long mtp_m = 0;
     int mtp_it = 300;
     long long moe_m = 0, moe_e = 512, moe_k = 10, hy_m = 0, moeq_m = 0, moeq_draw = 0, moeq_rot = 1;
@@ -41464,6 +41697,10 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { usage(); return 2; }
             mtp_m = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) mtp_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfgqchain")) {
+            /* The gated decode attention, plain and chained launches (perf_gq_chain). */
+            gqc_it = 200;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) gqc_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfhc")) {
             /* The gated residual's read at M rows. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -41654,6 +41891,16 @@ int main(int argc, char** argv) {
         for (int f8 = 1; f8 >= 0; --f8) mtp_enter_check(pl, mtp_m, f8 != 0, false, mtp_it);
 #else
         skip("draft head entry timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (gqc_it > 0) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        perf_gq_chain(pl, gqc_it);
+        dfree_all();
+#else
+        skip("gated attention chain timing", "built without HIP");
 #endif
         return 0;
     }

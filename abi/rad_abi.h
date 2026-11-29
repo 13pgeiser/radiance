@@ -557,7 +557,9 @@ typedef int  (*RadKernelConcurrentFn)(int i);
  * do, adds exactly once. The record is RAD_CHAIN_REC_BYTES at byte RAD_CHAIN_KARG_OFF of the
  * kernel's argument segment: { magic, target, ctr, check }, with check = magic ^ target ^ ctr ^
  * RAD_CHAIN_CHECK. A record whose magic or check does not match means: run without waiting and do
- * not add. Without the symbol, or with 0, the engine never asks.
+ * not add. Without the symbol, or with 0, the engine never asks. The answer is read once at plugin
+ * load; it may depend on the environment (an opt-in switch), and changing the environment later
+ * does not re-answer.
  *
  * 2 instead of 1 adds a second promise: the chained form's own acquire covers everything it reads
  * behind the wait, scalar loads included. A compiler's agent-scope fence invalidates the vector
