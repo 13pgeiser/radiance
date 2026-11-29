@@ -90,7 +90,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void gated_had_quant_i8
     for (uint32_t w = 1; w < kWaves; ++w) m = fmaxf(m, red[w]);
     m = m > 0.0f ? m : 1e-8f;
     const float inv = kTopI8 / m;
-    if (threadIdx.x == 0) s[row] = m / kTopI8;   /* amax / 127, as had_quant_act_i8g and libhalo (FWHT unnormalised; the 1/sqrt(128) is the weight's) */
+    if (threadIdx.x == 0) s[row] = m > 1e-8f ? m * (1.0f / kTopI8) : 1.0f;   /* amax / 127, as had_quant_act_i8g and libhalo (FWHT unnormalised; the 1/sqrt(128) is the weight's) */
 
     if (wave == 0)
         for (uint32_t c = lane * 4; c < n; c += kWave * 4) {

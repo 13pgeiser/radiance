@@ -4256,12 +4256,15 @@ static void check_gate_had_numerics() {
 #endif
 }
 
-/* ---- gated_had_quant_i8g at group 256 (IQ8R), by value -----------------------------------------
- * The fused kernel against the chain it replaces: the gated product (silu_mul, or silu/sigmoid +
- * mul) and had_quant_act_i8g at 256 over that product. The product is compared byte for byte too,
- * so the codes must be the quantiser's own rotation of the unrotated bf16 product. */
+/* ---- gated_had_quant_i8g at group 128 and group 256 (IQ8R), by value ----------------------------
+ * The fused kernel against the chain it replaces: the gated product rounded to bf16 (silu_mul for
+ * silu; for sigmoid, f32 sigmoid * up rounded once, as libhalo's halo_fused_quant_fp8 does -- the
+ * sigmoid + mul rows would round the activation to bf16 first), and had_quant_act_i8g at the same
+ * group over that product. The product is compared byte for byte too, so the codes must be the quantiser's own
+ * rotation of the unrotated bf16 product. */
 static void check_gated_had_numerics() {
-    std::printf("== gated_had_quant_i8g at group 256 against silu_mul + had_quant_act_i8g, by value\n");
+    std::printf("== gated_had_quant_i8g at group 128 and group 256 against silu_mul + "
+                "had_quant_act_i8g, by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: not run");
 #else
@@ -4334,6 +4337,93 @@ static void check_gated_had_numerics() {
         if (dq || dsc || dy)
             fail("%s: bytes differ (codes %lld, scales %lld, product %lld)", what, dq, dsc, dy);
         else ok("%s: byte-identical", what);
+    }
+    /* Group 128: the single-group form takes n == 128 only. */
+    for (const char* act : { "silu", "sigmoid" }) {
+        const long long n = 128, M = 5, G = 1;
+        char what[96];
+        std::snprintf(what, sizeof(what), "n %lld, %s, group 128", n, act);
+        std::vector<uint16_t> gu((size_t)(M * 2 * n));
+        for (long long r = 0; r < M; ++r)
+            for (long long c = 0; c < 2 * n; ++c) {
+                const bool gate = c < n;
+                float val = gate ? rnd() * 12.0f : rnd() * ((c % 71) == 0 ? 25.0f : 3.0f);
+                if (!gate && r == 3) val = 0.0f;   /* row 3: the whole product is zero */
+                gu[(size_t)(r * 2 * n + c)] = f32_to_bf16(val);
+            }
+        /* The kernel multiplies the f32 activation by `up` and rounds once (libhalo's form).
+         * sigmoid: build that product on the host (sigmoid*r3d_rad_mul would round twice). */
+        std::vector<uint16_t> ref0;
+        if (!std::strcmp(act, "sigmoid")) {
+            ref0.resize((size_t)(M * n));
+            for (long long r = 0; r < M; ++r)
+                for (long long c = 0; c < n; ++c) {
+                    const float g = bf16_to_f32(gu[(size_t)(r * 2 * n + c)]);
+                    const float u = bf16_to_f32(gu[(size_t)(r * 2 * n + n + c)]);
+                    ref0[(size_t)(r * n + c)] = f32_to_bf16((1.0f / (1.0f + expf(-g))) * u);
+                }
+        }
+        Dev dv;
+        void* dgu = dv.put(gu.data(), gu.size() * 2);
+        void* dq1 = dv.put(nullptr, (size_t)(M * n));
+        void* ds1 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* dy1 = dv.put(nullptr, (size_t)(M * n) * 2);
+        void* dq0 = dv.put(nullptr, (size_t)(M * n));
+        void* ds0 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* dy0 = std::strcmp(act, "silu") ? dv.put(ref0.data(), ref0.size() * 2)
+                                             : dv.put(nullptr, (size_t)(M * n) * 2);
+        int rc;
+        {
+            RadTensor t[4] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dq1, RAD_I8, M, n),
+                               dense(ds1, RAD_F32, M, G), dense(dy1, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16"),
+                                        ps("act", act) };
+            RadArgs a{ t, 4, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = ffn(&a, nullptr);
+        }
+        if (rc == 0) {   /* the reference chain quantises the product the fused kernel wrote */
+            RadTensor t[3] = { dense(dy1, RAD_BF16, M, n), dense(dq0, RAD_I8, M, n),
+                               dense(ds0, RAD_F32, M, G) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = qfn(&a, nullptr);
+        }
+        if (rc == 0 && !std::strcmp(act, "silu")) {
+            RadTensor t[2] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dy0, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+            RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = sfn(&a, nullptr);   /* silu_mul, as the chain's own product */
+        }
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: a launch returned %d", what, rc); continue; }
+        auto differ = [&](void* a0, void* a1, size_t bytes) {
+            std::vector<uint8_t> h0(bytes), h1(bytes);
+            hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost);
+            hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost);
+            long long d = 0;
+            for (size_t i = 0; i < bytes; ++i) d += h0[i] != h1[i];
+            return d;
+        };
+        const long long dq = differ(dq0, dq1, (size_t)(M * n));
+        const long long dsc = differ(ds0, ds1, (size_t)(M * G) * 4);
+        const long long dy = differ(dy0, dy1, (size_t)(M * n) * 2);
+        if (dq || dsc || dy)
+            fail("%s: bytes differ (codes %lld, scales %lld, product %lld)", what, dq, dsc, dy);
+        else ok("%s: byte-identical", what);
+    }
+    {   /* group 128 takes n == 128 only */
+        const long long M = 4, n = 256;
+        Dev dv;
+        void* dgu = dv.put(nullptr, (size_t)(M * 2 * n) * 2);
+        void* dq = dv.put(nullptr, (size_t)(M * n));
+        void* ds = dv.put(nullptr, (size_t)M * 4);
+        RadTensor t[3] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dq, RAD_I8, M, n),
+                           dense(ds, RAD_F32, M, 1) };
+        std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+        RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc = ffn(&a, nullptr);
+        if (rc == 0) fail("n 256 at group 128 was accepted");
+        else ok("n 256 at group 128 is refused (rc %d)", rc);
     }
     {   /* the wide form takes whole 256-groups only */
         const long long M = 4, n = 384;
