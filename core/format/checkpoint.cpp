@@ -524,6 +524,21 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         alias_i("attention.indexer.head_count", "qwen4exp.indexer_n_heads");
         alias_i("attention.indexer.key_length", "qwen4exp.indexer_head_dim");
         alias_i("attention.indexer.top_k", "qwen4exp.indexer_budget");
+        /* The GGUF stores one ratio a layer in attention.compress_ratios; the QSA geometry uses
+         * the ratio of the full-attention layers, which are the only entries above 1. */
+        const GgufKV* cr = g.find("attention.compress_ratios");
+        int64_t ratio = 0;
+        if (cr && cr->is_array)
+            for (int64_t v : cr->i) {
+                if (v <= 1) continue;
+                if (ratio && v != ratio) {
+                    RAD_ERR("attention.compress_ratios has more than one ratio (%lld and %lld)",
+                            (long long)ratio, (long long)v);
+                    return RAD_E_UNSUPPORTED;
+                }
+                ratio = v;
+            }
+        out->kv("qwen4exp.indexer_compress_ratio", fmt("%lld", (long long)ratio));
         alias_i("embedding_length_per_layer_input", "qwen4exp.ple_embed_dim");
         alias_i("ple.ngram_size", "qwen4exp.ngram_size");
         alias_i("ple.heads_per_ngram", "qwen4exp.heads_per_ngram");
