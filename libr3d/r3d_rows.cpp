@@ -2819,6 +2819,7 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w8a8 },
 
     r3d_i8_gemm::native,
+    r3d_i8_gemm::native_iq8r,
 
     { "silu_mul_bf16", "silu_mul", "elem",
       "silu(gate) * up over one fused gate_up plane, the gate the first half",
