@@ -239,6 +239,15 @@ int r3d_shape_fill(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
  *  r3d_model_bf16.hip
  */
 
+/* The cu_seqlens of n equal sequences: a one-element device length, drawn bounded so the row loop
+ * hands the kernel a length that indexes a real sequence. */
+int r3d_shape_cu_repeat(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    if (M <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd_idx(1, 1000), opd((uint32_t)RAD_I32, M) };  /* len, y */
+    R3D_PICK(list);
+}
+
 /* In-place rotary over a fused qkv row: n_head q heads, then n_head_kv each of k and v. Positions
  * are drawn over the row count; positions contiguous from an arbitrary start are a hand case,
  * since no fill domain spells them. */

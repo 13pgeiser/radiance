@@ -387,6 +387,7 @@ static void check_shapes() {
         { "cast", { PI("M", 8), PI("n", 4096), PS("from", "bf16"), PS("to", "f32") } },
         { "scale", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16") } },
         { "fill", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16"), PF("value", 0.0) } },
+        { "cu_repeat", { PI("M", 300), PI("mult", 1) } },
         { "rope", { PI("M", 8), PI("head_dim", 128), PI("n_head", 32), PI("n_head_kv", 8),
                     PF("theta", 500000.0), PF("scale", 1.0), PS("mode", "neox") } },
         /* The row forms as LFM2 and LFM3 declare them: the q/k head norms over rows of head_dim
@@ -3397,6 +3398,58 @@ static void check_index_ops_numerics() {
             fail("%s: the first of %lld differs at %lld (%d vs %d)", what, n, first,
                  (int)got[(size_t)first], (int)want[(size_t)first]);
         }
+
+    /* cu_repeat: y[j] = j * len[0] * mult, the sequence length on the device. The same launch
+     * against both implementations, n at one element, a partial workgroup and several. */
+    auto fn2 = (Launch)dlsym(g_h, "r3d_rad_cu_repeat");
+    if (!fn2) { fail("r3d_rad_cu_repeat is missing"); dlclose(h); return; }
+    const RadKernelInfo* rk2 = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk2; ++i) {
+        const RadKernelInfo* k = ra(i);
+        if (k && k->op && !std::strcmp(k->op, "cu_repeat") && k->launch) rk2 = k;
+    }
+    if (!rk2) { skip("the reference declares no cu_repeat launch"); dlclose(h); return; }
+    for (long long n : { 1LL, 9LL, 300LL })
+        for (long long len0 : { 1LL, 7LL, 64LL })
+            for (long long mult : { 1LL, 3LL }) {
+                char what[96];
+                std::snprintf(what, sizeof(what), "cu_repeat n %lld, len %lld, mult %lld", n, len0,
+                              mult);
+                std::vector<RadParam> p = { pi("M", n), pi("mult", mult) };
+                const size_t ybytes = (size_t)n * sizeof(int32_t);
+                void* dl = nullptr; void* dy = nullptr;
+                if (hipMalloc(&dl, sizeof(int32_t)) != hipSuccess ||
+                    hipMalloc(&dy, ybytes) != hipSuccess) {
+                    fail("%s: hipMalloc failed", what); hipFree(dl); hipFree(dy); continue;
+                }
+                const int32_t lv = (int32_t)len0;
+                hipMemcpy(dl, &lv, sizeof(lv), hipMemcpyHostToDevice);
+                hipMemset(dy, 0x5A, ybytes);
+                RadTensor tl = vec(dl, RAD_I32, 1), ty = vec(dy, RAD_I32, n);
+                RadTensor ts[2] = { tl, ty };
+                RadArgs a{ ts, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+                const int ret = fn2(&a, nullptr);
+                hipDeviceSynchronize();
+                if (ret != 0) { fail("%s: the launch returned %d", what, ret);
+                                hipFree(dl); hipFree(dy); continue; }
+                std::vector<int32_t> got((size_t)n);
+                hipMemcpy(got.data(), dy, ybytes, hipMemcpyDeviceToHost);
+                hipFree(dl); hipFree(dy);
+                std::vector<int32_t> want((size_t)n, 0x5A5A5A5A);
+                RadTensor rl = vec((void*)&lv, RAD_I32, 1), ry = vec(want.data(), RAD_I32, n);
+                RadTensor rts[2] = { rl, ry };
+                RadArgs ra2{ rts, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+                const int rret = rk2->launch(&ra2, nullptr);
+                if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+                if (!std::memcmp(got.data(), want.data(), ybytes)) {
+                    ok("%s: exact", what); continue;
+                }
+                long long first = -1;
+                for (long long i = 0; i < n && first < 0; ++i)
+                    if (got[(size_t)i] != want[(size_t)i]) first = i;
+                fail("%s: the first of %lld differs at %lld (%d vs %d)", what, n, first,
+                     (int)got[(size_t)first], (int)want[(size_t)first]);
+            }
     dlclose(h);
 #endif
 }

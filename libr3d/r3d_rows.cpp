@@ -128,6 +128,8 @@ static const RadOperandSpec oFill[] = { { "y", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pIota[] = { P_INT("M"), P_INT("start"), P_INT("step"),
                                       P_INTO("period") };
 static const RadOperandSpec oIota[] = { { "y", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pCuRepeat[] = { P_INT("M"), P_INT("mult") };
+static const RadOperandSpec oCuRepeat[] = { { "len", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 
 /* --- the model's odds and ends --- */
 static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
@@ -766,6 +768,7 @@ static const RadOpSchema kSchemas[] = {
            "`mul_weight`."),
     SCHEMA("fill", pFill, oFill, "y = value over [M, n]. The output is the only operand."),
     SCHEMA("iota", pIota, oIota, "y[i] = start + i * step."),
+    SCHEMA("cu_repeat", pCuRepeat, oCuRepeat, "bounds of equal sequences, y[j] = j * len[0] * mult."),
     SCHEMA("rope", pRope, oRope,
            "Rotary positions applied in place to a fused qkv row: q heads, then the key heads, the "
            "value heads untouched. `mode` is neox, gptj, mrope, imrope or axial; the yarn, llama3 "
@@ -1979,6 +1982,14 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_iota,
   nullptr, nullptr, nullptr,
   nullptr, nullptr },
+
+{ "cu_repeat", "cu_repeat", "elem",
+  "bounds of equal sequences from a device length", "contiguous i32", "i32",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, r3d_rad_cu_repeat,
+  nullptr, nullptr, nullptr,
+  r3d_shape_cu_repeat, nullptr, nullptr },
 
 { "rope_bf16", "rope", "attn",
   "rotary positions applied in place to a fused qkv row, neox and gptj pair layouts",
