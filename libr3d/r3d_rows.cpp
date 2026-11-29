@@ -1371,6 +1371,11 @@ static const RadConstraint cFillI64[]  = { C_IN("dtype", "i64") };
  * head_dim, which the constraint keeps even. */
 static const RadConstraint cRope[] = { C_IN("mode", "neox gptj"), C_DIV("head_dim", 2) };
 
+/* rope at mode mrope / imrope (r3d_rad_rope_mc): [C, M] component-major positions with `sections`, or [M]
+ * positions, which is neox. `sections` is optional and not constrained, so a band that leaves it out
+ * still resolves here (as `rotary_dim` above). */
+static const RadConstraint cRopeMc[] = { C_IN("mode", "mrope imrope"), C_DIV("head_dim", 2) };
+
 /* The cache's dtype is the row: a bf16 cache stores the value, an E4M3 cache encodes it with the
  * store's scale. head_dim even because a lane writes a pair; block_size a multiple of 16 so a
  * block's slice of a row is a whole number of lanes. */
@@ -1972,6 +1977,19 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRope), NOTUNE,
   nullptr, nullptr, r3d_rad_rope, nullptr, nullptr, nullptr, r3d_shape_rope },
+
+/* rope over several position components: mrope (contiguous sections) and imrope (Qwen3-VL's interleaved sections). */
+{ "rope_mc_bf16", "rope", "attn",
+  "rotary positions applied in place to a fused qkv row over [C, M] component-major positions: mrope "
+  "(contiguous sections of frequencies per component) and imrope (interleaved: component 1 where i % 3 == 1 "
+  "and i < 3*s1, component 2 where i % 3 == 2 and i < 3*s2, else 0); [M] positions are neox exactly",
+  "head_dim even; rotary_dim optional and even; `sections` up to three (mrope: sum rot/2, imrope: exactly "
+  "three); the `rotary` and the proportional `head` ladder (not widened, as ref); axial, yarn, llama3 refused; "
+  "a wave a token when the pairs fit 256, else 256 threads",
+  "bf16 qkv in place, i32 positions, fp32 angles from the reference's ladder (double pow narrowed once)",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cRopeMc), NOTUNE,
+  nullptr, nullptr, r3d_rad_rope_mc, nullptr, nullptr, nullptr, r3d_shape_rope },
 
 { "kv_store_bf16", "kv_store", "attn",
   "K and V into a paged cache at the slot mapping, bf16 to bf16",
