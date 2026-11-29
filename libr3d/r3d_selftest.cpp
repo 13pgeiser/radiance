@@ -391,6 +391,9 @@ static void check_shapes() {
                                  PI("rot", 64), PS("q_dtype", "bf16") } },
         { "qk_norm_rope_gate", { PI("M", 8), PI("head_dim", 128), PI("n_head", 0), PI("n_head_kv", 4),
                                  PI("rot", 128), PS("q_dtype", "bf16") } },
+        { "qk_norm_rope_gate_kv_store", { PI("M", 8), PI("head_dim", 128), PI("n_head", 16),
+                                          PI("n_head_kv", 4), PI("rot", 64), PS("q_dtype", "bf16"),
+                                          PI("block_size", 16), PS("kv_dtype", "i8") } },
         { "rope", { PI("M", 8), PI("head_dim", 128), PI("n_head", 32), PI("n_head_kv", 8),
                     PF("theta", 500000.0), PF("scale", 1.0), PS("mode", "neox") } },
         { "rope_table", { PI("M", 8), PI("rot", 64), PF("theta", 500000.0), PF("scale", 1.0),
@@ -3544,6 +3547,130 @@ static void check_qk_norm_rope_gate_numerics() {
 #endif
 }
 
+/* ---- qk_norm_rope_gate_kv_store_i8, byte for byte against the two-launch chain ---------------
+ * The fused row against qk_norm_rope_gate and then kv_store_i8 on its k_out, both on the device:
+ * q, k, the gate and the whole cache must agree to the byte. The slots include a negative one, one
+ * past the cache (stores nothing) and the head of token 3 is all zeros (scale 0). The cache starts
+ * as 0xA5 so a byte nobody writes is checked too. head_dim 64/128/256, n_head 0 and 8. */
+static void check_qk_norm_rope_gate_kv_store_i8_numerics() {
+    std::printf("== qk_norm_rope_gate_kv_store_i8 against qk_norm_rope_gate then kv_store_i8, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: qk_norm_rope_gate_kv_store_i8 is not run");
+#else
+    using namespace moenum;
+    auto fused = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate_kv_store_i8");
+    auto pro   = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate");
+    auto store = (Launch)dlsym(g_h, "r3d_rad_kv_store_i8");
+    if (!fused || !pro || !store) {
+        fail("r3d_rad_qk_norm_rope_gate_kv_store_i8, r3d_rad_qk_norm_rope_gate or r3d_rad_kv_store_i8 is missing");
+        return;
+    }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    const long long nkv = 2, bs = 8, nb = 3, M = 8, rows_tab = 128;
+    const int32_t slots[8] = { 0, 9, -1, 23, 5, 100, 2, 17 };
+    const float eps = 1e-6f, wadd = 1.0f;
+    uint32_t st = 0x7A11u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    for (const long long hd : { 64LL, 128LL, 256LL })
+    for (const long long nq : { 0LL, 8LL }) {
+        const long long rot = hd / 2, half = rot / 2, qgw = nq * 2 * hd, kw = nkv * hd, row = 2 * hd + 4;
+        const size_t nbytes = (size_t)(nb * nkv * bs * row);
+        char what[96];
+        std::snprintf(what, sizeof(what), "qk_norm_rope_gate_kv_store_i8 head_dim %lld, n_head %lld", hd, nq);
+        std::vector<uint16_t> qg((size_t)(M * qgw)), k((size_t)(M * kw)), v((size_t)(M * kw));
+        for (auto& x : qg) x = f32_to_bf16(rnd() * 6.0f);
+        for (auto& x : k)  x = f32_to_bf16(rnd() * 6.0f);
+        for (auto& x : v)  x = f32_to_bf16(rnd() * 4.0f);
+        for (long long d = 0; d < hd; ++d) { k[(size_t)(3 * kw + d)] = 0; v[(size_t)(3 * kw + d)] = 0; }
+        std::vector<float> wq((size_t)hd), wk((size_t)hd), tab((size_t)(rows_tab * rot));
+        for (auto& x : wq) x = rnd();
+        for (auto& x : wk) x = rnd();
+        for (long long r = 0; r < rows_tab; ++r)
+            for (long long i = 0; i < half; ++i) {
+                const float ang = (float)(r + 1) * (0.37f / (float)(i + 1));
+                tab[(size_t)(r * rot + i)] = cosf(ang);
+                tab[(size_t)(r * rot + half + i)] = sinf(ang);
+            }
+        std::vector<int32_t> pos((size_t)M);
+        for (long long m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)((m * 37 + 5) % rows_tab);
+
+        struct Out { std::vector<uint16_t> q, k, g; std::vector<uint8_t> cache; };
+        auto run = [&](bool one, Out& o) -> int {
+            Dev dv;
+            RadTensor t[12] = {};
+            if (nq) {
+                t[0] = dense(dv.put(qg.data(), qg.size() * 2), RAD_BF16, M, qgw);
+                t[4] = vec(dv.put(wq.data(), wq.size() * 4), RAD_F32, hd);
+                t[6] = dense(dv.put(nullptr, (size_t)(M * nq * hd) * 2), RAD_BF16, M, nq * hd);
+                t[8] = dense(dv.put(nullptr, (size_t)(M * nq * hd) * 2), RAD_BF16, M, nq * hd);
+            }
+            t[1] = dense(dv.put(k.data(), k.size() * 2), RAD_BF16, M, kw);
+            t[2] = dense(dv.put(tab.data(), tab.size() * 4), RAD_F32, rows_tab, rot);
+            t[3] = vec(dv.put(pos.data(), pos.size() * 4), RAD_I32, M);
+            t[5] = vec(dv.put(wk.data(), wk.size() * 4), RAD_F32, hd);
+            t[7] = dense(dv.put(nullptr, (size_t)(M * kw) * 2), RAD_BF16, M, kw);
+            t[9]  = dense(dv.put(v.data(), v.size() * 2), RAD_BF16, M, kw);
+            t[10] = vec(dv.put(slots, sizeof slots), RAD_I32, M);
+            const std::vector<uint8_t> init(nbytes, 0xA5);
+            t[11].data = dv.put(init.data(), nbytes);
+            t[11].dtype = RAD_I8; t[11].rank = 4;
+            t[11].shape[0] = nb; t[11].shape[1] = nkv; t[11].shape[2] = bs; t[11].shape[3] = row;
+            t[11].stride[0] = nkv * bs * row; t[11].stride[1] = bs * row; t[11].stride[2] = row;
+            t[11].stride[3] = 1;
+            const RadParam p[] = { pi("M", M), pi("head_dim", hd), pi("n_head", nq),
+                                   pi("n_head_kv", nkv), pi("rot", rot), ps("q_dtype", "bf16"),
+                                   RadParam{ "eps", RAD_P_F64, 0, 0, nullptr, (double)eps },
+                                   RadParam{ "wadd", RAD_P_F64, 0, 0, nullptr, (double)wadd },
+                                   pi("block_size", bs), ps("kv_dtype", "i8") };
+            int rc;
+            if (one) {
+                RadArgs a{ t, 12, p, 10, nullptr, 0, nullptr, 0, 1 };
+                rc = fused(&a, nullptr);
+            } else {
+                RadArgs a{ t, 9, p, 8, nullptr, 0, nullptr, 0, 1 };
+                rc = pro(&a, nullptr);
+                if (rc == 0) {
+                    RadTensor s[4] = { t[7], t[9], t[10], t[11] };
+                    const RadParam sp[] = { pi("M", M), pi("head_dim", hd), pi("n_head_kv", nkv),
+                                            pi("block_size", bs), ps("kv_dtype", "i8") };
+                    RadArgs sa{ s, 4, sp, 5, nullptr, 0, nullptr, 0, 1 };
+                    rc = store(&sa, nullptr);
+                }
+            }
+            hipDeviceSynchronize();
+            o.k.assign((size_t)(M * kw), 0);
+            o.q.assign((size_t)(M * nq * hd), 0);
+            o.g.assign((size_t)(M * nq * hd), 0);
+            o.cache.assign(nbytes, 0);
+            hipMemcpy(o.k.data(), t[7].data, o.k.size() * 2, hipMemcpyDeviceToHost);
+            if (nq) {
+                hipMemcpy(o.q.data(), t[6].data, o.q.size() * 2, hipMemcpyDeviceToHost);
+                hipMemcpy(o.g.data(), t[8].data, o.g.size() * 2, hipMemcpyDeviceToHost);
+            }
+            hipMemcpy(o.cache.data(), t[11].data, nbytes, hipMemcpyDeviceToHost);
+            return rc;
+        };
+        Out a1, a2;
+        const int r1 = run(true, a1), r2 = run(false, a2);
+        if (r1 || r2) { fail("%s: launches returned %d (fused) and %d (chain)", what, r1, r2); continue; }
+        long long bad_k = 0, bad_q = 0, bad_g = 0, bad_c = 0, first = -1;
+        for (size_t i = 0; i < a1.k.size(); ++i) bad_k += a1.k[i] != a2.k[i];
+        for (size_t i = 0; i < a1.q.size(); ++i) bad_q += a1.q[i] != a2.q[i];
+        for (size_t i = 0; i < a1.g.size(); ++i) bad_g += a1.g[i] != a2.g[i];
+        for (size_t i = 0; i < nbytes; ++i)
+            if (a1.cache[i] != a2.cache[i]) { ++bad_c; if (first < 0) first = (long long)i; }
+        if (bad_k || bad_q || bad_g || bad_c)
+            fail("%s: %lld k, %lld q, %lld gate values and %lld cache bytes differ (first cache byte %lld, "
+                 "row offset %lld of %lld)", what, bad_k, bad_q, bad_g, bad_c, first,
+                 first < 0 ? -1LL : first % row, row);
+        else ok("%s: q, k, gate and the cache byte for byte", what);
+    }
+#endif
+}
+
 /* ---- attn_paged decode at depth, by value --------------------------------------------------------
  * One query row over a 4,096-key context, the shape a decode step has and rad-kbench's attention
  * shape (context = q_len) does not. The row's scratch hook is called the way the builder calls it,
@@ -4384,6 +4511,7 @@ int main(int argc, char** argv) {
         check_i8a8_numerics();
         check_rms_had_numerics();
         check_gate_had_numerics();
+        check_qk_norm_rope_gate_kv_store_i8_numerics();
         check_kv_store_i8_numerics();
         check_qk_norm_rope_gate_numerics();
         check_gemm_device_weight();

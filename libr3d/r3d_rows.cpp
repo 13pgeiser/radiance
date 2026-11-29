@@ -237,6 +237,38 @@ static const RadOperandSpec oQkNormRopeGate[] = {
     { "k_out",     RAD_OPD_OUT,    0 },
     { "gate_out",  RAD_OPD_OUT,    1 },
 };
+/* The prologue with kv_store folded in: its parameters and kv_store's, its operands, then
+ * kv_store's `v`, `slot_mapping` and `kv_cache`. kv_store's `k` is `k_out`. */
+static const RadParamSpec pQkNormRopeGateKv[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
+    { "n_head",     RAD_P_INT, RAD_REQUIRED },
+    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
+    { "rot",        RAD_P_INT, RAD_REQUIRED },
+    { "q_dtype",    RAD_P_STR, RAD_REQUIRED },
+    P_F64O("eps"),
+    P_F64O("wadd"),
+    { "cs_f32",     RAD_P_INT, RAD_OPTIONAL },
+    { "pos_i64",    RAD_P_INT, RAD_OPTIONAL },
+    { "block_size", RAD_P_INT, RAD_REQUIRED },
+    { "kv_dtype",   RAD_P_STR, RAD_REQUIRED },
+    P_F64O("k_scale"),
+    P_F64O("v_scale"),
+};
+static const RadOperandSpec oQkNormRopeGateKv[] = {
+    { "q_gate",       RAD_OPD_IN,     1 },
+    { "k",            RAD_OPD_IN,     0 },
+    { "cos_sin",      RAD_OPD_IN,     0 },
+    { "positions",    RAD_OPD_IN,     0 },
+    { "q_w",          RAD_OPD_WEIGHT, 1 },
+    { "k_w",          RAD_OPD_WEIGHT, 0 },
+    { "q_out",        RAD_OPD_OUT,    1 },
+    { "k_out",        RAD_OPD_OUT,    0 },
+    { "gate_out",     RAD_OPD_OUT,    1 },
+    { "v",            RAD_OPD_IN,     0 },
+    { "slot_mapping", RAD_OPD_IN,     0 },
+    { "kv_cache",     RAD_OPD_INOUT,  0 },
+};
 static const RadParamSpec pKvLenTrim[] = { P_INT("trim"), P_INT("max_seqs") };
 static const RadOperandSpec oKvLenTrim[] = { { "seqused", RAD_OPD_IN, 0 },
                                              { "tail", RAD_OPD_IN, 0 },
@@ -788,6 +820,10 @@ static const RadOpSchema kSchemas[] = {
            "`q_gate`, no `q_w`, no `q_out` -- for an input that is already one plain head per "
            "`head_dim` columns with nothing interleaved. The QSA indexer's query heads are that "
            "shape, and it is how its `heads` norms plus a rope become one launch."),
+    SCHEMA("qk_norm_rope_gate_kv_store", pQkNormRopeGateKv, oQkNormRopeGateKv,
+           "qk_norm_rope_gate followed by kv_store, in one launch: each k head's block also writes "
+           "its rotated k and its v into the paged cache at the token's slot. The `k` kv_store "
+           "reads is `k_out`, so the tail adds only `v`, `slot_mapping` and `kv_cache`."),
     SCHEMA("kv_len_trim", pKvLenTrim, oKvLenTrim,
            "A batch's per-sequence context lengths less `trim`, floored at zero: the prefill "
            "overlap's slice sees its own last row, not the step's. `trim` is the tail's extent."),
@@ -1444,6 +1480,10 @@ static const RadConstraint cHadQuantI8[] = { C_IN("dtype", "bf16"), C_GE("group"
 static const RadConstraint cGeluMulQuantI8[] = { C_IN("dtype", "bf16"), C_DIV("n", 16) };
 static const RadConstraint cQkNormRopeGate[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+};
+static const RadConstraint cQkNormRopeGateKvI8[] = {
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+    C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cKvLenTrim[] = { C_GE("max_seqs", 1), C_LE("max_seqs", 64) };
 static const RadConstraint cQsaTailStore[] = { C_IN("dtype", "bf16"), C_GE("seqs", 1) };
@@ -2118,6 +2158,17 @@ static const RadKernelInfo kKernels[] = {
   ROW(cQkNormRopeGate), NOTUNE,
   nullptr, nullptr, r3d_rad_qk_norm_rope_gate, nullptr, nullptr, nullptr,
   r3d_shape_qk_norm_rope_gate },
+
+{ "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store", "attn",
+  "qk_norm_rope_gate, and kv_store into an int8 paged cache from the same launch",
+  "qk_norm_rope_gate's shapes; cache exactly [n_blocks, kv_heads, block_size, 2*head_dim+4], one "
+  "slot a row; a negative or out-of-range slot stores nothing",
+  "bf16 in and out, int8 K and V with one f16 scale each per token and head (absmax / 127), i32 slot "
+  "mapping; the cache bytes are kv_store_i8's run on k_out",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cQkNormRopeGateKvI8), NOTUNE,
+  nullptr, nullptr, r3d_rad_qk_norm_rope_gate_kv_store_i8, nullptr, nullptr, nullptr,
+  r3d_shape_qk_norm_rope_gate_kv_store },
 
 { "kv_len_trim_i32", "kv_len_trim", "kv",
   "per-sequence context lengths less `trim`, floored at zero: the slice sees its own last row",

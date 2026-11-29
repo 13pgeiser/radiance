@@ -122,6 +122,60 @@ __device__ __forceinline__ void r3d_qk_norm_rope_gate_body(R3D_QK_NORM_ROPE_GATE
     if (!isk && GO) GO[((size_t)tok * nq + lh) * HD + t] = in[HD + t];
   }
   /* KV_STORE_HOOK: ticket 04a inserts the int8 cache store here. */
+  if constexpr (KV == QK_KV_I8 || KV == QK_KV_STREAMED_I8) {
+    // The int8 cache (kv_store_i8's bytes): the head's k and v each as int8 codes against one f16
+    // scale, the head's absmax / 127, taken over the block through LDS. `isk` is uniform over the
+    // block, so every thread of a k head's block meets the barrier.
+    if (isk) {
+      __shared__ float s_m[2][THR / 32];
+      const bool in = t < HD;
+      const float kf = in ? bf16_to_f32(f32_to_bf16(res)) : 0.0f;
+      const float vf =
+          in ? bf16_to_f32(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t]) : 0.0f;
+      float km = wave_max(fabsf(kf)), vm = wave_max(fabsf(vf));
+      if ((t & 31) == 0) { s_m[0][t >> 5] = km; s_m[1][t >> 5] = vm; }
+      __syncthreads();
+      km = 0.0f; vm = 0.0f;
+#pragma unroll
+      for (int wv = 0; wv < THR / 32; ++wv) {
+        km = fmaxf(km, s_m[0][wv]);
+        vm = fmaxf(vm, s_m[1][wv]);
+      }
+      const int32_t sl = kvs.slot[tok];
+      constexpr bool STREAMED = KV == QK_KV_STREAMED_I8;
+      const uint32_t id_space = (uint32_t)(STREAMED ? kvs.blocks : kvs.n_blocks);
+      if (in && sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < id_space) {
+        const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
+        const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
+        const size_t rowb = (size_t)(2 * HD + 4);
+        const __fp16 k16 = (__fp16)fminf(km / 127.0f, 515.0f);
+        const __fp16 v16 = (__fp16)fminf(vm / 127.0f, 515.0f);
+        const float ksc = (float)k16, vsc = (float)v16;
+        const float kr = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
+        const float vr = vsc > 0.0f ? rintf(vf / vsc) : 0.0f;
+        const unsigned char kc = (unsigned char)(signed char)(int)fminf(fmaxf(kr, -127.0f), 127.0f);
+        const unsigned char vc = (unsigned char)(signed char)(int)fminf(fmaxf(vr, -127.0f), 127.0f);
+        auto put = [&](unsigned char* c) {
+          c[t]      = kc;
+          c[HD + t] = vc;
+          if (t == 0) {
+            *(uint16_t*)(c + 2 * HD)     = __builtin_bit_cast(uint16_t, k16);
+            *(uint16_t*)(c + 2 * HD + 2) = __builtin_bit_cast(uint16_t, v16);
+          }
+        };
+        if constexpr (STREAMED) {
+          const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
+          const size_t brow = (size_t)nkv * kvs.block_size * rowb;
+          put((unsigned char*)kvs.host + (size_t)blk * brow + o);
+          const int32_t rs = kvs.res[blk];
+          if (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
+            put((unsigned char*)kvs.cache + (size_t)rs * brow + o);
+        } else {
+          put((unsigned char*)kvs.cache + (((size_t)blk * nkv + lh) * kvs.block_size + off) * rowb);
+        }
+      }
+    }
+  }
 }
 
 template <int HD, int KV>
@@ -209,4 +263,41 @@ static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) 
 
 extern "C" int r3d_rad_qk_norm_rope_gate(const RadArgs* args, RadStream stream) {
   return qk_body<QK_KV_NONE>(args, stream, QkKvStore{});
+}
+
+/* The prologue with the int8 KV store folded in: qk_norm_rope_gate's operands, then kv_store's `v`,
+ * `slot_mapping` and `kv_cache` (kv_store's `k` is the prologue's own `k_out`). The cache is
+ * [n_blocks, kv_heads, block_size, 2 * head_dim + 4] int8, one slot per prologue row; the bytes are
+ * kv_store_i8's. */
+extern "C" int r3d_rad_qk_norm_rope_gate_kv_store_i8(const RadArgs* args, RadStream stream) {
+  const RadTensor* k  = r3d_opt(args, QK_K);
+  const RadTensor* qg = r3d_opt(args, QK_QGATE);
+  const RadTensor* v  = r3d_opt(args, QK_V);
+  const RadTensor* sm = r3d_opt(args, QK_SLOT);
+  const RadTensor* kv = r3d_opt(args, QK_CACHE);
+  if (!k || !v || !sm || !kv) return R3D_NO(RAD_E_INVAL);
+  if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != RAD_I8)
+    return R3D_NO(RAD_E_DTYPE);
+  if (!r3d_contig(sm) || !r3d_contig(kv)) return R3D_NO(RAD_E_STRIDE);
+
+  const long long hd  = r3d_geti_or(args, "head_dim", 0);
+  const long long nkv = r3d_geti_or(args, "n_head_kv", 0);
+  const long long bs  = r3d_geti_or(args, "block_size", 0);
+  if (hd <= 0 || nkv <= 0 || bs <= 0) return R3D_NO(RAD_E_SHAPE);
+  if (kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs || kv->shape[3] != 2 * hd + 4)
+    return R3D_NO(RAD_E_SHAPE);
+  const long long M = qg ? qg->shape[0] : k->shape[0];
+  long long Mv = 0;
+  const long long v_ld = r3d_rows_pitch(v, nkv * hd, &Mv);
+  if (v_ld < 0) return R3D_NO(RAD_E_STRIDE);
+  if (Mv < M || r3d_numel(sm) != M) return R3D_NO(RAD_E_SHAPE);
+
+  QkKvStore kvs{};
+  kvs.v          = (const uint16_t*)r3d_p(v);
+  kvs.slot       = (const int32_t*)r3d_p(sm);
+  kvs.cache      = r3d_wp(kv);
+  kvs.v_pitch    = (int)v_ld;
+  kvs.block_size = (int)bs;
+  kvs.n_blocks   = (int)kv->shape[0];
+  return qk_body<QK_KV_I8>(args, stream, kvs);
 }

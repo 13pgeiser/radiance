@@ -291,6 +291,27 @@ int r3d_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdD
     R3D_PICK(list);
 }
 
+/* qk_norm_rope_gate_kv_store: the prologue's nine operands (r3d_shape_qk_norm_rope_gate), then
+ * kv_store's `v`, `slot_mapping` (distinct slots, two blocks of slack so it is not a dense prefix)
+ * and the int8 cache [n_blocks, kv_heads, block_size, 2 * head_dim + 4]. */
+int r3d_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 9) return r3d_shape_qk_norm_rope_gate(p, n_p, operand, out);
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t kvh = gi(p, n_p, "n_head_kv", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || hd <= 0 || kvh <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t nb = (M + bs - 1) / bs + 2;
+    const RadOpdDesc list[] = {
+        opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(), opd_none(),
+        opd_none(), opd_none(),
+        opd((uint32_t)RAD_BF16, M, kvh, hd),                         /* v */
+        opd_idx(M, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE),               /* slot_mapping */
+        opd((uint32_t)RAD_I8, nb, kvh, bs, 2 * hd + 4)               /* kv_cache, INOUT */
+    };
+    R3D_PICK(list);
+}
+
 /* K and V into a paged cache. Two blocks of slack over the tokens, so the slot mapping is not a
  * dense prefix. Only the cache takes `kv_dtype`; k and v are always bf16. */
 int r3d_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
