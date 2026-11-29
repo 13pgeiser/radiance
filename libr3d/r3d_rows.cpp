@@ -661,7 +661,9 @@ static const RadParamSpec pAttnPagedGhq[] = {
     /* Required here, where attn_paged derives it: the caller passes on the page size read off
      * the resolved attn_paged kernel. */
     P_INT("block_size"), P_INT("causal"), P_INT("window"), P_STR("q_dtype"), P_STR("kv_dtype"),
-    P_F64O("scale"), P_INTO("max_ctx"), P_INTO("n_head"), P_INTO("max_seqs"),
+    P_F64O("scale"), P_INTO("max_ctx"), P_INTO("n_head"),
+    /* A capacity, as libhalo declares it: both rows must register the same schema. */
+    { "max_seqs", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
     P_INT("group"), P_STR("act")
 };
 static const RadOperandSpec oAttnPagedGhq[] = {
