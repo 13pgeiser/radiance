@@ -86,6 +86,8 @@ set(R3D_UNITS
   # split-KV) and the prefill leg (a 16-token query tile staged in LDS), over a bf16 or an E4M3
   # cache. The walk is shared; the tile is what a workgroup stages once and every wave consumes.
   "r3d_attn_paged_h128|"
+  # Paged split-KV decode at head_dim 256 over the int8 KV cache, ported from libhalo (r3dh_ headers).
+  "r3d_attn_decode_h256|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the

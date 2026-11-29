@@ -1713,6 +1713,12 @@ static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1
  * the q_len bucket boundary the two kernels are split at. `gqa`, `window` and `causal` are left
  * free: the kernel walks the mask for any gqa the shim accepts and any window, and a constraint on
  * them would only exclude bands it serves. */
+/* attn_decode_h256_gqa6_i8: libhalo's cAttnDecodeI8 (the verify width is q_len <= 10 at gqa 6). */
+static const RadConstraint cAttnDecodeH256G6I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16) };
 static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
@@ -3078,6 +3084,21 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_attn_prefill_h128, nullptr, nullptr, nullptr,   /* no split: no scratch */
   r3d_shape_attn_paged },
 
+
+/* ------------------------------------------------------------------ r3d_attn_decode_h256.hip
+ *
+ * Paged split-KV decode at head_dim 256 over the int8 cache (kv_store_i8's row, 2 * head_dim + 4
+ * bytes a token). Ported from libhalo's decode body; the wave-matrix tile walk is libhalo's.
+ */
+{ "attn_decode_h256_gqa6_i8", "attn_paged", "attn",
+  "paged causal attention, split-KV (decode / speculative verify)",
+  "head_dim 256, 6 queries per kv head, paged block 16, q_len*gqa <= 64 (q_len <= 10), no window; "
+  "the partials are f16 and sized by the scratch hook from n_head, max_seqs and max_ctx",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G6I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_decode_h256_i8, r3d_rad_attn_decode_h256_i8_scratch, nullptr, nullptr,
+  r3d_shape_attn_paged_i8 },
 
 { "mla_project_bf16", "mla_project", "attn", "per-head absorbed MLA projections",
   "head_dim 128 or 256, latent_dim=512; pitched tensors", "bf16 input, weights and output; fp32 arithmetic",

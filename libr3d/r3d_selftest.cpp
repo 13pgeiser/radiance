@@ -4007,6 +4007,117 @@ static void check_rms_had_numerics() {
         RadArgs a{ t, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
         const int rc = ffn(&a, nullptr);
         if (rc != 0) ok("n 256 is refused (rc %d)", rc); else fail("n 256 was accepted");
+/* ---- attn_paged decode over the int8 cache at head_dim 256, by value -----------------------------
+ * The rows attn_decode_h256_gqa{6,8}_i8 against a host mirror of the reference (scores and sums in
+ * double; a value is its int8 code times its f16 scale, K's then V's, as libref's kv_i8_scale reads
+ * the row [K codes (hd), V codes (hd), f16 k scale, f16 v scale]). One sequence of `ctx` keys, the
+ * query's last `q_len` positions (every key of the sequence when `causal` is 0), over a permuted block
+ * table; ctx 100 and 2500 take one and several split-KV segments. The scratch hook is called the way
+ * the builder calls it (params, no tensors) and must size the partials: decode_common refuses a launch
+ * without them. */
+static void check_attn_decode_h256_i8() {
+    std::printf("== attn_paged decode over the int8 cache, head_dim 256, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    struct Case8 { const char* row; long long gqa, q_len, causal; };
+    static const Case8 cases[] = {
+        { "attn_decode_h256_gqa6_i8", 6, 1, 1 }, { "attn_decode_h256_gqa6_i8", 6, 4, 1 },
+        { "attn_decode_h256_gqa6_i8", 6, 10, 1 },
+    };
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    for (const Case8& cs : cases) {
+        const RadKernelInfo* k = nullptr;
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && !std::strcmp(row_at(i)->name, cs.row)) k = row_at(i);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const long long hd = 256, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len, row = 2 * hd + 4;
+        const float scale = 1.0f / std::sqrt((float)hd);
+        for (const long long ctx : { 100LL, 2500LL }) {
+            const long long nb = (ctx + bs - 1) / bs;
+            uint32_t seed = 0x51A7u + (uint32_t)(cs.gqa * 131 + ql * 7 + ctx);
+            auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+            auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+            std::vector<uint16_t> q((size_t)(ql * nh * hd));
+            for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+            std::vector<int8_t> kv((size_t)(nb * nkv * bs * row));
+            for (auto& v : kv) v = (int8_t)((int)(rnd() % 255u) - 127);
+            for (long long s = 0; s < nb * nkv * bs; ++s) {     /* the two f16 scales of each row */
+                const uint16_t ks = f32_to_f16(0.002f + 0.006f * (float)(rnd() & 0xff) / 255.0f);
+                const uint16_t vs = f32_to_f16(0.004f + 0.012f * (float)(rnd() & 0xff) / 255.0f);
+                std::memcpy(kv.data() + (size_t)(s * row + 2 * hd), &ks, 2);
+                std::memcpy(kv.data() + (size_t)(s * row + 2 * hd + 2), &vs, 2);
+            }
+            std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+            for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);  /* a permutation */
+            std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", cs.gqa),
+                                        pi("block_size", bs), pi("causal", cs.causal), pi("window", 0),
+                                        pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
+                                        ps("q_dtype", "bf16"), ps("kv_dtype", "i8"),
+                                        RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale } };
+            char what[128];
+            std::snprintf(what, sizeof(what), "%s, q_len %lld, %s, context %lld", cs.row, ql,
+                          cs.causal ? "causal" : "not causal", ctx);
+            RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+            if (bytes <= 0) { fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes); continue; }
+
+            auto code_scale = [&](long long j, long long kh, int half, const int8_t** codes) {
+                const int8_t* slot = kv.data() + (size_t)(((bt[(size_t)(j / bs)] * nkv + kh) * bs + j % bs) * row);
+                uint16_t h; std::memcpy(&h, slot + 2 * hd + 2 * half, 2);
+                *codes = slot + half * hd;
+                return (double)f16_to_f32(h);
+            };
+            std::vector<double> ref((size_t)(ql * nh * hd));
+            for (long long r = 0; r < ql; ++r)
+                for (long long h = 0; h < nh; ++h) {
+                    const long long kh = h / cs.gqa;
+                    const long long last = cs.causal ? ctx - ql + r : ctx - 1;   /* the last key it sees */
+                    std::vector<double> sc((size_t)(last + 1));
+                    double mx = -1e300;
+                    for (long long j = 0; j <= last; ++j) {
+                        const int8_t* c; const double ks = code_scale(j, kh, 0, &c);
+                        double d = 0;
+                        for (long long e = 0; e < hd; ++e)
+                            d += (double)bf16_to_f32(q[(size_t)((r * nh + h) * hd + e)]) * ((double)c[e] * ks);
+                        sc[(size_t)j] = d * (double)scale;
+                        mx = std::max(mx, sc[(size_t)j]);
+                    }
+                    double sum = 0;
+                    std::vector<double> acc((size_t)hd, 0.0);
+                    for (long long j = 0; j <= last; ++j) {
+                        const int8_t* c; const double vs = code_scale(j, kh, 1, &c);
+                        const double w = std::exp(sc[(size_t)j] - mx);
+                        sum += w;
+                        for (long long e = 0; e < hd; ++e) acc[(size_t)e] += w * ((double)c[e] * vs);
+                    }
+                    for (long long e = 0; e < hd; ++e) ref[(size_t)((r * nh + h) * hd + e)] = acc[(size_t)e] / sum;
+                }
+
+            Dev dv;
+            RadTensor t[8] = {};
+            t[0].data = dv.put(q.data(), q.size() * 2); t[0].dtype = RAD_BF16; t[0].rank = 3;
+            t[0].shape[0] = ql; t[0].shape[1] = nh; t[0].shape[2] = hd;
+            t[0].stride[0] = nh * hd; t[0].stride[1] = hd; t[0].stride[2] = 1;
+            t[7] = t[0]; t[7].data = dv.put(nullptr, q.size() * 2);
+            t[1].data = dv.put(kv.data(), kv.size()); t[1].dtype = RAD_I8; t[1].rank = 4;
+            t[1].shape[0] = nb; t[1].shape[1] = nkv; t[1].shape[2] = bs; t[1].shape[3] = row;
+            t[1].stride[0] = nkv * bs * row; t[1].stride[1] = bs * row; t[1].stride[2] = row;
+            t[1].stride[3] = 1;
+            t[2] = dense(dv.put(bt.data(), bt.size() * 4), RAD_I32, 1, nb);
+            t[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+            RadArgs a{ t, 8, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            a.scratch = dv.put(nullptr, (size_t)bytes);
+            a.scratch_bytes = bytes;
+            const int rc = k->launch(&a, nullptr);
+            hipDeviceSynchronize();
+            if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+            std::vector<uint16_t> got(q.size());
+            hipMemcpy(got.data(), t[7].data, got.size() * 2, hipMemcpyDeviceToHost);
+            compare(what, ref, got, 5e-3);
+        }
     }
 #endif
 }
@@ -4508,6 +4619,7 @@ int main(int argc, char** argv) {
         check_rope_numerics();
         check_rope_table_numerics();
     check_attn_depth();
+    check_attn_decode_h256_i8();
         check_i8a8_numerics();
         check_rms_had_numerics();
         check_gate_had_numerics();
