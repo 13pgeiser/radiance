@@ -262,6 +262,9 @@ int r3d_rad_had_quant_act_i8(const RadArgs* a, RadStream s);
 /* --- r3d_gelu_mul_quant_i8.hip: gelu(gate) * up, then per-row symmetric int8. */
 int r3d_rad_gelu_mul_quant_i8(const RadArgs* a, RadStream s);
 
+/* --- r3d_prefetch.hip: read a weight's leading bytes into the on-die cache (writes nothing). */
+int r3d_rad_prefetch(const RadArgs* a, RadStream s);
+
 /* --- r3d_kv_len_trim.hip: per-sequence context lengths less `trim`. */
 int r3d_rad_kv_len_trim(const RadArgs* a, RadStream s);
 

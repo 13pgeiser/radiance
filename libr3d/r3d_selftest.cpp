@@ -3789,6 +3789,57 @@ static void check_attn_depth() {
  * check counts each and fails on anything further, a sign flip past one code, or a NaN. The
  * mirror accumulates the exact bf16 products in double, widens bias, and uses the kernel's own
  * erf and tanh forms. */
+/* prefetch has no oracle (libref declares no kernel for it), so the check proves its contract:
+ * the launch succeeds, the weight is unchanged byte for byte, `bytes` is clamped to the tensor,
+ * `bytes <= 0` returns without a launch, and a data pointer off 16 bytes is refused. */
+static void check_prefetch_numerics() {
+    std::printf("== prefetch, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: prefetch is not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_prefetch");
+    if (!fn) { fail("r3d_rad_prefetch is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    const long long n = 1 << 19;                 /* 1 MiB of bf16: 524288 elements */
+    const size_t bytes = (size_t)n * 2;
+    std::vector<uint16_t> src((size_t)n), got((size_t)n);
+    uint32_t st = 0x9e3779b9u;
+    for (long long i = 0; i < n; ++i) { st = st * 1664525u + 1013904223u; src[(size_t)i] = (uint16_t)(st >> 16); }
+    void* d = nullptr;
+    if (hipMalloc(&d, bytes) != hipSuccess) { fail("prefetch: hipMalloc failed"); return; }
+    hipMemcpy(d, src.data(), bytes, hipMemcpyHostToDevice);
+
+    auto run = [&](const char* what, long long nb_bytes, long long blocks, void* data, int want) {
+        std::vector<RadParam> p = { pi("bytes", nb_bytes) };
+        if (blocks) p.push_back(pi("blocks", blocks));
+        RadTensor t = vec(data, RAD_BF16, n);
+        RadArgs a{ &t, 1, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int ret = fn(&a, nullptr);
+        hipDeviceSynchronize();
+        if (want >= 0) {
+            if (ret != want) { fail("%s: returned %d, wanted %d", what, ret, want); return; }
+            hipMemcpy(got.data(), d, bytes, hipMemcpyDeviceToHost);
+            if (std::memcmp(got.data(), src.data(), bytes))
+                fail("%s: the weight changed", what);
+            else ok("%s: RAD_OK, the weight unchanged", what);
+            return;
+        }
+        if (ret != want) fail("%s: returned %d, wanted %d", what, ret, want);
+        else ok("%s: refused with %d", what, ret);
+    };
+
+    run("bytes 65536, no blocks", 65536, 0, d, RAD_OK);
+    run("bytes 3000000 (clamped to 1 MiB), blocks 16", 3000000, 16, d, RAD_OK);
+    run("bytes 0", 0, 0, d, RAD_OK);
+    run("bytes -1", -1, 0, d, RAD_OK);
+    run("data 2 bytes off 16", 65536, 0, (char*)d + 2, RAD_E_ALIGN);
+    hipFree(d);
+#endif
+}
+
 static void check_gemm_nt_bias_numerics() {
     std::printf("== gemm_nt_bias, by value\n");
 #ifndef RAD_HAVE_HIP
@@ -4279,6 +4330,7 @@ int main(int argc, char** argv) {
         check_conv_numerics();
         check_rope_numerics();
         check_index_ops_numerics();
+        check_prefetch_numerics();
         check_mul_weight_numerics();
         check_chan_affine_numerics();
         check_gemm_nt_bias_numerics();

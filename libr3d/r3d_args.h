@@ -302,6 +302,7 @@ void r3d_cfg_moe  (const RadArgs*, struct R3dMoeCfg*);
 void r3d_cfg_moe_q(const RadArgs*, struct R3dMoeQCfg*);
 void r3d_cfg_split(const RadArgs*, struct R3dSplitCfg*);
 void r3d_cfg_topk (const RadArgs*, struct R3dTopkCfg*);
+int  r3d_cfg_prefetch_nb(const RadArgs*);
 /* the 16x128 block's launcher with the register budget and accumulator passed through (the e4m3
  * row's impl 2 arm reads them from its own tune, not the bf16 row's) */
 int r3d_moe_gemm_fp8_f32scale_run(const RadArgs*, RadStream, int vgpr, int acc);

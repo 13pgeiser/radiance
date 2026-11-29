@@ -223,6 +223,16 @@ static const RadOperandSpec oGeluMulQuantI8[] = { { "gate_up", RAD_OPD_IN, 0 },
                                                   { "q", RAD_OPD_OUT, 0 },
                                                   { "scale", RAD_OPD_OUT, 0 },
                                                   { "out_bf16", RAD_OPD_OUT, 1 } };
+/* `prefetch` reads a weight's leading `bytes` into the cache and writes nothing (docs/OPS.md). */
+static const RadParamSpec pPrefetch[] = {
+    { "bytes", RAD_P_INT, RAD_REQUIRED },
+    /* The workgroups reading, where the architecture measured its own count; absent or 0, the
+     * kernel's `nb` axis. */
+    { "blocks", RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oPrefetch[] = {
+    { "w", RAD_OPD_WEIGHT, 0 },
+};
 static const RadParamSpec pKvLenTrim[] = { P_INT("trim"), P_INT("max_seqs") };
 static const RadOperandSpec oKvLenTrim[] = { { "seqused", RAD_OPD_IN, 0 },
                                              { "tail", RAD_OPD_IN, 0 },
@@ -817,6 +827,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("gelu_mul_quant_i8", pMnDtype, oGeluMulQuantI8,
            "gelu(gate) * up over a fused [M, 2n] projection, then per-row symmetric int8: the "
            "tanh-form product rounded to bf16, the codes and scale taken over those values."),
+    SCHEMA("prefetch", pPrefetch, oPrefetch,
+           "read a weight's leading bytes so they are in the cache when the next kernel streams "
+           "them; writes nothing."),
     SCHEMA("kv_len_trim", pKvLenTrim, oKvLenTrim,
            "A batch's per-sequence context lengths less `trim`, floored at zero: the prefill "
            "overlap's slice sees its own last row, not the step's. `trim` is the tail's extent."),
@@ -1294,6 +1307,13 @@ static long long tune_i(const RadArgs* a, const RadTunable* t, int n, const char
 }
 #define TUNE(a, tab, key) ((int)tune_i((a), (tab), NELEM(tab), (key)))
 
+/* The prefetch's workgroups. It runs beside a collective or a latency-bound kernel and should fill
+ * that window's memory bandwidth without taking the compute units the other lane needs. */
+static const int64_t kPrefetchNb[] = { 16, 24, 32, 48, 64, 128, 256 };
+static const RadTunable tPrefetch[] = {
+  { "nb", kPrefetchNb, NELEM(kPrefetchNb), 64, "workgroups of 256 lanes reading the weight" },
+};
+
 extern "C" void r3d_cfg_gemm(const RadArgs* a, R3dGemmCfg* out) {
     out->wv = TUNE(a, tGemmM16, "wv");
     out->sk = TUNE(a, tGemmM16, "sk");
@@ -1317,6 +1337,9 @@ extern "C" void r3d_cfg_split(const RadArgs* a, R3dSplitCfg* out) {
 extern "C" void r3d_cfg_topk(const RadArgs* a, R3dTopkCfg* out) {
     out->rc = 0;
     out->nch = 0;
+}
+extern "C" int r3d_cfg_prefetch_nb(const RadArgs* a) {
+    return TUNE(a, tPrefetch, "nb");
 }
 
 /* Split-KV partials: one record of 128 accumulator floats plus the running max and sum (132
@@ -1465,6 +1488,7 @@ static const RadConstraint cQuantI8g[]   = { C_IN("dtype", "bf16"), C_EQ("group"
 static const RadConstraint cHadQuantI8[] = { C_IN("dtype", "bf16"), C_GE("group", 128),
                                              C_LE("group", 512), C_DIV("n", 16) };
 static const RadConstraint cGeluMulQuantI8[] = { C_IN("dtype", "bf16"), C_DIV("n", 16) };
+static const RadConstraint cPrefetch[] = { C_GE("bytes", 1) };
 static const RadConstraint cKvLenTrim[] = { C_GE("max_seqs", 1), C_LE("max_seqs", 64) };
 static const RadConstraint cQsaTailStore[] = { C_IN("dtype", "bf16"), C_GE("seqs", 1) };
 /* group is the block width: the kernel instantiates 128, 256 and 512 (the shim declines the
@@ -2196,6 +2220,16 @@ static const RadKernelInfo kKernels[] = {
   ROW(cKvLenTrim), NOTUNE,
   nullptr, nullptr, r3d_rad_kv_len_trim, nullptr, nullptr, nullptr,
   r3d_shape_kv_len_trim },
+
+/* Reads its weight's stored bytes; libr3d stores weights in order. */
+{ "prefetch", "prefetch", "misc",
+  "read a weight's leading bytes, 16 a lane over 64 workgroups, so the next kernel streaming the "
+  "weight finds them in the 64 MB on-die cache; meant for a second lane beside a collective",
+  "any weight; `bytes` clamped to what the tensor states",
+  "any",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cPrefetch), ROW(tPrefetch), nullptr,
+  nullptr, nullptr, r3d_rad_prefetch, nullptr, nullptr, nullptr, nullptr, nullptr },
 
 { "qsa_tail_store_bf16", "qsa_tail_store", "kv",
   "the QSA indexer's tail into a per-layer linear KV state: position p lands at row p % ring",
