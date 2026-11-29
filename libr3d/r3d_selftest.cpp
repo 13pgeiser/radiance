@@ -429,6 +429,8 @@ static void check_shapes() {
                                  PS("dtype", "bf16") } },
         { "gemm_nt", { PI("M", 8), PI("N", 11008), PI("K", 4096), PS("dtype", "bf16") } },
         { "gemm_nt", { PI("M", 8), PI("N", 11008), PI("K", 4096), PS("dtype", "f16") } },
+        { "gemm_nt_bias", { PI("M", 8), PI("N", 11008), PI("K", 4096), PS("dtype", "bf16"),
+                            PS("act", "gelu") } },
         { "gemm_nt_q", { PI("M", 8), PI("N", 11008), PI("K", 4096), PI("group", 128),
                          PS("dtype", "fp8a16"), PI("pb1", 128), PI("pb2", 128) } },
         /* The rest are MiniCPM5-2B's bands: vocab 130560, MLP 6144 wide, head 128 with 16 heads
@@ -3432,6 +3434,113 @@ static void check_attn_depth() {
 #endif
 }
 
+/* ---- gemm_nt_bias, by value ---------------------------------------------------------------------
+ * C = res + act(A @ W^T + bias) at bf16, over the three roundings libref does in the same order
+ * (gemm_tiles stores bf16(acc + bias), gemm_epilogue then bf16(act(t)) and bf16(res + t)). The
+ * accumulator's order is the kernel's own, so an output may sit one bf16 ulp from the mirror: the
+ * check counts each and fails on anything further, a sign flip past one code, or a NaN. The
+ * mirror accumulates the exact bf16 products in double, widens bias, and uses the kernel's own
+ * erf and tanh forms. */
+static void check_gemm_nt_bias_numerics() {
+    std::printf("== gemm_nt_bias, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: gemm_nt_bias is not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3dh_rad_gemm_nt_bias");
+    if (!fn) { fail("r3dh_rad_gemm_nt_bias is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x67ABu;
+    auto rnd = [&](float sc) { st = st * 1664525u + 1013904223u;
+                               return f32_to_bf16((((st >> 8) & 0xffffu) / 65536.0f - 0.5f) * sc); };
+    auto actf = [](int act, float t) -> float {
+        if (act == 1) return 0.5f * t * (1.0f + std::erf(t * 0.70710678118654752f));
+        if (act == 2) {
+            const float u = 0.7978845608028654f * (t + 0.044715f * t * t * t);
+            return 0.5f * t * (1.0f + std::tanh(u));
+        }
+        return t;
+    };
+    const struct { const char* act; int code; } acts[3] = { { "none", 0 }, { "gelu", 1 },
+                                                           { "gelu_tanh", 2 } };
+    const long long geom[3][3] = { { 3, 64, 64 }, { 17, 130, 200 }, { 130, 257, 72 } };
+    for (int gi = 0; gi < 3; ++gi) {
+        const long long M = geom[gi][0], N = geom[gi][1], K = geom[gi][2];
+        std::vector<uint16_t> A((size_t)(M * K)), W((size_t)(N * K)), res((size_t)(M * N));
+        std::vector<float> biasf((size_t)N);
+        std::vector<uint16_t> biasb((size_t)N);
+        for (auto& v : A) v = rnd(2.0f);
+        for (auto& v : W) v = rnd(1.0f);
+        for (auto& v : res) v = rnd(2.0f);
+        for (long long n = 0; n < N; ++n) {
+            biasb[(size_t)n] = rnd(1.0f);
+            biasf[(size_t)n] = bf16_to_f32(biasb[(size_t)n]) * 0.5f;
+        }
+        for (int ai = 0; ai < 3; ++ai)
+            for (int b32 = 0; b32 < 2; ++b32)
+                for (int with_res = 0; with_res < 2; ++with_res)
+                    for (int inplace = 0; inplace < (with_res ? 2 : 1); ++inplace) {
+                        /* `res == y`: the residual is read from the bytes being overwritten. */
+                        const bool same = with_res && inplace;
+                        Dev dv;
+                        std::vector<uint16_t> y0 = same ? res : std::vector<uint16_t>((size_t)(M * N), 0);
+                        RadTensor t[5];
+                        t[0] = dense(dv.put(A.data(), A.size() * 2), RAD_BF16, M, K);
+                        t[1] = dense(dv.put(W.data(), W.size() * 2), RAD_BF16, N, K);
+                        t[2] = vec(dv.put(b32 ? (const void*)biasf.data() : (const void*)biasb.data(),
+                                          (size_t)N * (b32 ? 4 : 2)),
+                                   b32 ? RAD_F32 : RAD_BF16, N);
+                        t[3] = with_res ? dense(dv.put(res.data(), res.size() * 2), RAD_BF16, M, N)
+                                        : dense(nullptr, RAD_BF16, M, N);
+                        t[4] = dense(dv.put(same ? y0.data() : nullptr, (size_t)(M * N) * 2),
+                                     RAD_BF16, M, N);
+                        std::vector<RadParam> p = { pi("M", M), pi("N", N), pi("K", K),
+                                                    ps("dtype", "bf16"), ps("act", acts[ai].act) };
+                        RadArgs a{ t, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+                        char what[128];
+                        std::snprintf(what, sizeof(what), "%lldx%lldx%lld act %s, bias %s, res %s%s",
+                                      M, N, K, acts[ai].act, b32 ? "f32" : "bf16",
+                                      with_res ? "present" : "absent",
+                                      same ? " (res == y)" : "");
+                        const int rc = fn(&a, nullptr);
+                        hipDeviceSynchronize();
+                        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+                        std::vector<uint16_t> y((size_t)(M * N));
+                        hipMemcpy(y.data(), t[4].data, y.size() * 2, hipMemcpyDeviceToHost);
+                        long long off1 = 0, worse = 0, nan = 0;
+                        for (long long m = 0; m < M; ++m)
+                            for (long long n = 0; n < N; ++n) {
+                                double acc = 0.0;
+                                for (long long k = 0; k < K; ++k)
+                                    acc += (double)bf16_to_f32(A[(size_t)(m * K + k)]) *
+                                           (double)bf16_to_f32(W[(size_t)(n * K + k)]);
+                                const float bv = b32 ? biasf[(size_t)n] : bf16_to_f32(biasb[(size_t)n]);
+                                uint16_t ref = f32_to_bf16((float)acc + bv);
+                                if (acts[ai].code)
+                                    ref = f32_to_bf16(actf(acts[ai].code, bf16_to_f32(ref)));
+                                if (with_res)
+                                    ref = f32_to_bf16(bf16_to_f32(
+                                        res[(size_t)(m * N + n)]) + bf16_to_f32(ref));
+                                const uint16_t got = y[(size_t)(m * N + n)];
+                                const int ga = (int)(got & 0x7fffu), ra = (int)(ref & 0x7fffu);
+                                if ((ga >= 0x7f80) || (got >> 15) != (ref >> 15)) {
+                                    if (ga >= 0x7f80) ++nan; else ++worse;
+                                    continue;
+                                }
+                                const int d = std::abs(ga - ra);
+                                if (d == 1) ++off1; else if (d > 1) ++worse;
+                            }
+                        if (nan == 0 && worse == 0 && off1 * 100 <= M * N)
+                            ok("%s: no NaN, %lld of %lld one bf16 ulp", what, off1, M * N);
+                        else
+                            fail("%s: %lld NaN, %lld past one ulp, %lld one ulp (of %lld)", what,
+                                 nan, worse, off1, M * N);
+                    }
+    }
+#endif
+}
+
 /* ---- the int8 trunk, by value -------------------------------------------------------------------
  * had_quant_act_i8g and gemm_nt_q at i8a8 against host mirrors of libref's arithmetic
  * (had_quant_act_q8 / q8_group, quant_dot). The quantiser's scale must be amax / 127 of the
@@ -3821,6 +3930,7 @@ int main(int argc, char** argv) {
         check_moe_numerics();
         check_conv_numerics();
         check_rope_numerics();
+        check_gemm_nt_bias_numerics();
     check_attn_depth();
         check_i8a8_numerics();
         check_gemm_device_weight();

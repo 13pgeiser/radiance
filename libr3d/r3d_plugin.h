@@ -203,6 +203,10 @@ int r3d_rad_causal_conv1d(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_recurrent_update(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s);
 
+/* --- r3dh_gemm_nt_bias.hip (libhalo's): the bf16 tiled WMMA GEMM with the bias, activation and
+ * residual epilogue, C = res + act(A @ W^T + bias), three RNE roundings in the store. --- */
+extern "C" int r3dh_rad_gemm_nt_bias(const RadArgs* a, RadStream s);
+
 /* --- r3d_kda_update.hip: GLM's per-channel KDA recurrence at decode and prefill, over the
  * paged f32 state cache, with the speculative candidate snapshots. */
 int r3d_rad_kda_update(const RadArgs* a, RadStream s);
@@ -299,6 +303,7 @@ int r3d_shape_kv_store        (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_kda_update      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_embed_lookup    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_f32     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gemm_nt_bias    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_router_sigmoid_group_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mla_project     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mla_attn_paged  (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

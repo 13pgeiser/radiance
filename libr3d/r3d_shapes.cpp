@@ -534,6 +534,16 @@ int r3d_shape_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     R3D_PICK(list);
 }
 
+/* y[M,N] = res + act(a[M,K] @ b[N,K]^T + bias[N]): the schema's five operands, `res` present
+ * (the kernel reads it; an absent one is the ABI's null data) and `bias` at bf16 or f32. */
+int r3d_shape_gemm_nt_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, K), opd(D, N, K), opd(D, N), opd(D, M, N),
+                                opd(D, M, N) };   /* a, b, bias, res, y */
+    R3D_PICK(list);
+}
+
 
 /* The vocabulary projection, transcribed from ref_logits_gemm_shape: x [M, n_embd] and the head
  * [n_vocab, n_embd] in the activation's dtype, logits in f32 because every sampler stage reads

@@ -251,6 +251,16 @@ static const RadParamSpec pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P
 static const RadOperandSpec oGemm[] = { { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
                                         { "y", RAD_OPD_OUT, 0 } };
 
+/* gemm_nt_bias: gemm_nt with a per-column bias, an optional activation ("none", "gelu",
+ * "gelu_tanh") and an optional residual (absent as a null operand). */
+static const RadParamSpec pGemmBias[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
+                                          P_STRO("act") };
+static const RadOperandSpec oGemmBias[] = { { "a", RAD_OPD_IN, 0 },
+                                            { "b", RAD_OPD_WEIGHT, 0 },
+                                            { "bias", RAD_OPD_WEIGHT, 0 },
+                                            { "res", RAD_OPD_IN, 1 },
+                                            { "y", RAD_OPD_OUT, 0 } };
+
 /* --- gated-delta-net --- */
 static const RadParamSpec pGdnKktSolve[] = { P_INT("M"), P_INT("head_k"), P_CHUNK("chunk") };
 static const RadOperandSpec oGdnKktSolve[] = { { "k", RAD_OPD_IN, 0 },
@@ -822,6 +832,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemm,
            "BF16 activations times F32 weights, F32 accumulation and output; preserves routing "
            "and index gate precision."),
+    SCHEMA("gemm_nt_bias", pGemmBias, oGemmBias,
+           "y = res + act(a @ b^T + bias), rounded to bf16 after the biased product, after the "
+           "activation and after the residual -- the unfused chain's three tensors."),
     SCHEMA("gemm_nt_q", r3d_i8_gemm::params, r3d_i8_gemm::operands,
            "The same product against a quantised weight. `dtype` names the scheme: fp8a16 a bf16 "
            "activation against E4M3 codes, fp8a8 quant_act_fp8's codes and scales, i8a8 int8 on "
@@ -1459,7 +1472,9 @@ static const RadConstraint cGemmNtF32[] = { C_GE("M", 1),         C_LE("M", 6553
                                             C_IN("dtype", "bf16") };
 static const RadConstraint cGemmM16[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16),
                                           C_DIV("K", 2), C_GE("N", 1) };
-static const RadConstraint cGemmM16F16[] = { C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16),
+/* The biased tiled GEMM stages 16-byte chunks, so K must be a multiple of 8 (a chunk is whole or
+ * absent); M and N take the kernel's tile tails at any positive extent. */
+static const RadConstraint cGemmBias[] = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };static const RadConstraint cGemmM16F16[] = { C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16),
                                              C_DIV("K", 2), C_GE("N", 1) };
 /* The a16 band: the 16x16x16 f16 tile's M, the group's K, the tile's N. K divisible by 128
  * because the slab is a whole (scale, zero) group; N by 16 because a wave's column tile is a
@@ -2266,6 +2281,22 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGemmNtF32), NOTUNE,
   nullptr, nullptr, r3d_rad_gemm_nt_f32, nullptr, nullptr, nullptr,
   r3d_shape_gemm_nt_f32 },
+
+/* ------------------------------------------------------------------ r3dh_gemm_nt_bias.hip
+ *
+ * libhalo's biased bf16 GEMM (the halo_ -> r3dh_ rename): C = res + act(A @ W^T + bias) over
+ * 64-deep K tiles, the K tail staged as zeros, the activation and residual in the store.
+ */
+{ "gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
+  "biased GEMM C = res + act(A @ W^T + bias) over 64-deep K tiles, the K tail staged as zeros, "
+  "the activation and residual in the store: from 32 blocks of 128x128 the weight read straight "
+  "into registers and the activation staged through LDS, below that both staged at 64x64",
+  "any M, N; K a multiple of 8; A rows 16-byte aligned; `res` may be the output itself",
+  "bf16 A / W / C / res, bf16 or f32 bias, fp32 accumulate, three RNE roundings in the store",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGemmBias), NOTUNE,
+  nullptr, nullptr, r3dh_rad_gemm_nt_bias, nullptr, nullptr, nullptr,
+  r3d_shape_gemm_nt_bias },
 
 /* ------------------------------------------------------------------ r3d_gemm_w4a16_nt_m64.hip
  *

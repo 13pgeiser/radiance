@@ -130,6 +130,7 @@ set(R3D_UNITS
   "r3dh_gdn_kkt_solve|"
   "r3dh_gdn_chunk_scan|"
   "r3dh_gdn_recurrent_update|"
+  "r3dh_gemm_nt_bias|"
   "r3d_gdn_gated_rmsnorm_h128|"
   "r3d_gdn_gated_norm_had_quant_i8|"
   "r3d_gdn_conv_w4_h128|"
