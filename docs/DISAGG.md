@@ -10,12 +10,9 @@ This document is the design. Source comments cite its section numbers. The opera
 
 **Status.** Built; tested on the host backend (`engine_e2e_test`,
 `a_prompt_prefilled_on_one_engine_and_generated_on_another_is_one_engines_answer`, on a hybrid with
-recurrent state and on sliding-window models with a block drafter) and run on four R9700s with the
-Gemma 4 31B (§6). Measured once, on one model; §6.6 lists what is still owed before it is a
-recommendation. The tree stands on upstream `d8af833a` (radiance 2.3.0 and one commit) since
-2026-11-27; §6.1 to §6.5 were measured when it stood on 2.1.0, §6.7 is the same hardware and
-model on this base, with the comparison §6.5 could not make, and §6.8 is a model with recurrent
-state.
+recurrent state and on sliding-window models with a block drafter) and measured on four R9700s
+(Gemma 4 31B in §6.1–§6.7; Qwen3.8-27B recurrent-state hybrid in §6.8) and on a heterogeneous
+2× R9700 prefill + 2× MI60 decode fleet (§6.9). §6.6 lists the follow-ups measured in §6.7–§6.9.
 
 ---
 
@@ -595,6 +592,38 @@ a token.
 The mixed-load probe of §6.2 (streams and prompters, against two independent engines) is not
 here: the test host dropped off the network while that stage of the chain was due
 (2026-11-27, about 14:20), and whatever it measured has not been read.
+
+### 6.9 Heterogeneous disaggregated prefill (2× R9700 prefill, 2× MI60 decode)
+
+With per-engine device-filtered kernel selection (`core/plugin/loader.cpp`, `core/device/aql.cpp`,
+`core/fleet/fleet.cpp`) and the Vega 20 kernel library (`libv20`, `gfx906`, wave64), one fleet
+process can place the prefill end on two R9700 cards (`libr4d`) and the decode end on two MI60
+cards (`libv20`). `ParcelLayout` matches across architectures because both ends share the same
+container, KV cache layout (`kv-cache-dtype: i8`), and snapshot format.
+
+**Gemma 4 31B (`w4a8`, MTP depth 3) BetterBench `--mixed`** (one run, 12K-token cold prompter,
+48 short requests per leg; `disagg-m-het-r9700-mi60-nothink.json`, pre-squeeze `libv20`,
+111/111 KV handoffs = 102.65 GB, 0 failures):
+
+| | 2× R9700 + 2× MI60 | 2× R9700 + 2× R9700 | 4× R9700 (`tp: 4`) | 2× R9700 (`tp: 2`) |
+|---|---|---|---|---|
+| 1 user, aggregate tokens/s (`quiet → loaded`) | 68.4 → 63.7 | 140.0 → 135.5 | 233.9 → 102.2 | 140.4 → 65.1 |
+| 4 users | 96.1 → 85.4 | 388.5 → 373.3 | 628.1 → 324.2 | 383.0 → 191.1 |
+| 16 users | 133.2 → 120.4 | 581.2 → 554.3 | 944.9 → 500.1 | 558.4 → 295.0 |
+| kept under load | 89 to 93% | 95 to 97% | 44 to 53% | 46 to 53% |
+| 1 user, loaded short TTFT p50 / p99, ms | 311 / 450 | 46 / 92 | 458 / 1467 | 524 / 1762 |
+| 16 users, loaded short TTFT p50 / p99, ms | 1169 / 3015 | 156 / 444 | 1340 / 3367 | 1765 / 4267 |
+| 12K prompt TTFT alone, s | 4.56 | 3.80 | 2.28 | 3.45 |
+| beside 1 / 4 / 16 users, s | 4.80 / 5.00 / 5.32 | 3.93 / 3.98 / 4.12 | 4.33 / 5.66 / 5.83 | 6.41 / 7.23 / 7.67 |
+
+Subsequent `libv20` decode optimizations (zero-spill `MT=16` `w4a8` GEMM, `NR=2` LDS `A`, exact
+`mt=5`, and `-164 ops/step` launch fusions) raised standalone 2× MI60 TP2 Gemma 4 31B MTP decode to
+73.4 tok/s prose / 82.6 tok/s code (1-stream E2E), 106.1 agg tok/s (4 users), and 186.2 agg tok/s
+(16 users). On Qwen3.8-27B `IQ5R-V4` (`spec=0`), heterogeneous 2× R9700 → 2× MI60 handoff (48 GDN
+recurrent layers + 16 full-attention layers, 218 MiB snapshot + KV) verified end-to-end with 0
+failures; standalone 2× MI60 TP2 decode reached 41.5 tok/s (1-stream), 89.7 agg tok/s (4 users),
+and 116.4 agg tok/s (16 users) after zero-LDS SOA trellis decoding and `-80 ops/step` fusions.
+BetterBench `--mixed` has not yet been re-run on the optimized `libv20` build.
 
 ---
 
