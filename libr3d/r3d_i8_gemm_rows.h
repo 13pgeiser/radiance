@@ -49,5 +49,25 @@ inline constexpr RadKernelInfo packed{
     RAD_DOMAIN_DEVICE, 1, packed_constraints, std::size(packed_constraints), nullptr, 0, nullptr,
     nullptr, nullptr, r3d_rad_gemm_iqr, nullptr, r3d_rad_layout_iqr, r3d_rad_relayout_iqr,
     r3d_shape_gemm_iqr, r3d_rad_unrelayout_iqr};
+extern "C" int r3dh_rad_gemm_iqr_m64(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_gemm_iqr_scratch(const RadArgs*);
+extern "C" int r3dh_rad_layout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int r3dh_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+inline constexpr RadConstraint iqr_m64_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 64},
+    {"K", RAD_C_GE, 256}, {"K", RAD_C_DIV, 256}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128}};
+inline constexpr RadKernelInfo iqr_m64{
+    "gemm_nt_q_iqr_m64", "gemm_nt_q", "gemm",
+    "gemm_nt_q over an IQR weight kept at its codes' width in libhalo's lane-segment layout: at one token (two at 2 and 3 bits) a GEMV, each lane's decoded "
+    "values one sudot4 against the activation; above, a 16-row weight tile decoded a 128-K unit at a time into int8 wave-matrix fragments through the "
+    "wave's LDS, against up to four 16-token tiles",
+    "M <= 64, K a multiple of 256, N a multiple of 128 (and of the trellis run), dtype i8a8h, group 128; the computed trellis at u2..u7 under one f32 "
+    "scale a row and a factor a 128-K block, or u4..u7 under a bf16 scale a (row, 128); wins over gemm_nt_q_iqr, which stays the fallback",
+    "i8 A with an f32 scale per (row, 128 K) (had_quant_act_i8g's), the weight in the stored form this row's relayout hook writes (tag r3dh.iqr.w), bf16 C; "
+    "the product is within f32 rounding of quant_dot, not bit-identical to it as gemm_nt_q_iqr is",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, iqr_m64_constraints, std::size(iqr_m64_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_iqr_m64, r3dh_rad_gemm_iqr_scratch, r3dh_rad_layout_iqr, r3dh_rad_relayout_iqr,
+    r3d_shape_gemm_iqr, r3dh_rad_unrelayout_iqr};
 #endif
 }
