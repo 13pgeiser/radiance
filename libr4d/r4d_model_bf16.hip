@@ -335,9 +335,10 @@ __global__ __launch_bounds__(THR) void r4dchain_add_rmsnorm(R4D_ARN_PARAMS) {
 // ref_rmsnorm_p: y = x * rsqrt(mean(x^2) + eps), rmsnorm with no gain. Gemma's attention applies
 // it to V (llama.cpp's ggml_rms_norm(V, eps)), which has no checkpoint gain. Accumulates exactly as
 // rmsnorm does, so the two agree bit for bit where rmsnorm's gain is one.
-__global__ __launch_bounds__(kThreads) void rmsnorm_p_kernel(
-    const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
-    uint32_t n, float eps, uint32_t x_ld, uint32_t y_ld, uint32_t M) {
+#define R4D_RNP_PARAMS                                                                           \
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, float eps,             \
+    uint32_t x_ld, uint32_t y_ld, uint32_t M
+__device__ __forceinline__ void rmsnorm_p_body(R4D_RNP_PARAMS) {
     __shared__ float lds[kThreads / kWave];
     const uint32_t m = blockIdx.x;
     if (m >= M) return;   // a row the launch added past the full-card cliff (r4d_cliff_rows)
@@ -350,6 +351,15 @@ __global__ __launch_bounds__(kThreads) void rmsnorm_p_kernel(
     for (uint32_t i = threadIdx.x; i < n; i += kThreads)
         yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * s);
 }
+__global__ __launch_bounds__(kThreads) void rmsnorm_p_kernel(R4D_RNP_PARAMS) {
+    rmsnorm_p_body(x, y, n, eps, x_ld, y_ld, M);
+}
+__global__ __launch_bounds__(kThreads) void r4dchain_rmsnorm_p(R4D_RNP_PARAMS) {
+    r4d_chain_wait();
+    rmsnorm_p_body(x, y, n, eps, x_ld, y_ld, M);
+    r4d_chain_done();
+}
+#undef R4D_RNP_PARAMS
 
 // ---------------------------------------------------------------------------- add / mul
 // ref_add / ref_mul with one broadcast rule: an operand of exactly n elements against an output of
@@ -1300,17 +1310,26 @@ static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, 
 
 // The weightless norm. Unlike rmsnorm it is not templated on width: rmsnorm's width is pinned to
 // match the fused rmsnorm_quant_fp8, and rmsnorm_p has no fused counterpart, so it uses kThreads.
-extern "C" int r4d_rmsnorm_p_bf16(long x, long y, int M, int n, float eps,
-                                  int x_ld, int y_ld, long stream) {
+static int rmsnorm_p_bf16_emit(long x, long y, int M, int n, float eps, int x_ld, int y_ld,
+                               long stream, bool chain) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
-    hipLaunchKernelGGL(rmsnorm_p_kernel, dim3(r4d_cliff_rows((uint32_t)M, 1, kThreads / kWave)),
-                       dim3(kThreads), 0, (hipStream_t)stream,
-                       (const uint16_t*)x, (uint16_t*)y, (uint32_t)n, eps,
-                       (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)M);
+#define R4D_RNP(K_)                                                                              \
+    hipLaunchKernelGGL(K_, dim3(r4d_cliff_rows((uint32_t)M, 1, kThreads / kWave)),               \
+                       dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)x,               \
+                       (uint16_t*)y, (uint32_t)n, eps, (uint32_t)x_ld, (uint32_t)y_ld,           \
+                       (uint32_t)M)
+    if (chain) R4D_RNP(r4dchain_rmsnorm_p);
+    else       R4D_RNP(rmsnorm_p_kernel);
+#undef R4D_RNP
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r4d_rmsnorm_p_bf16(long x, long y, int M, int n, float eps,
+                                  int x_ld, int y_ld, long stream) {
+    return rmsnorm_p_bf16_emit(x, y, M, n, eps, x_ld, y_ld, stream, false);
 }
 
 // `op` is 0 for a sum, 1 for a product. `b_ld` 0 broadcasts one row of n down the rows; -1 is a
@@ -2401,8 +2420,9 @@ extern "C" int r4d_rad_rmsnorm_p(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
 
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
-    const int rc = r4d_rmsnorm_p_bf16(r4d_addr(x), r4d_addr(y), (int)M, (int)n, eps,
-                                      (int)x_ld, (int)y_ld, (long)(uintptr_t)s);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const int rc = rmsnorm_p_bf16_emit(r4d_addr(x), r4d_addr(y), (int)M, (int)n, eps,
+                                       (int)x_ld, (int)y_ld, (long)(uintptr_t)s, chain);
     return rc == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 

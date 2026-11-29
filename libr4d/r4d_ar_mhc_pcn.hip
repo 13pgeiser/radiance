@@ -1083,17 +1083,14 @@ __global__ __launch_bounds__(512) void r4dchain_ar_mhc_post_4rank_ti8(
 
 }  // namespace
 
-extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
-                                     long peer_flags0, long peer_flags1, long peer_flags2,
-                                     long my_scratch, long my_flags, long seq_ctrs,
-                                     long slot_stride16, long x, long h, long hp, long post,
-                                     long ptp, long comb, long cbp, long out, long op, int M,
-                                     int n, int hc, int rank, long stream, int nblocks,
-                                     int drain, int acq, int pub, long gate, long gate_ctr,
-                                     long tail_ctr, int tail_nbt, int chain) {
-    constexpr int WS = 4, NPEERS = WS - 1;
-    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
-    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+template <int WS>
+static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch, long my_flags,
+                                 long seq_ctrs, long slot_stride16, long x, long h, long hp,
+                                 long post, long ptp, long comb, long cbp, long out, long op,
+                                 int M, int n, int hc, int rank, long stream, int nblocks,
+                                 int drain, int acq, int pub, long gate, long gate_ctr,
+                                 long tail_ctr, int tail_nbt, int chain) {
+    constexpr int NPEERS = WS - 1;
     if (!x || !h || !post || !comb || !out) return -1;
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
@@ -1187,6 +1184,37 @@ extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, lon
 #undef R4D_POSTW_K
 #undef R4D_POSTW_L
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                     long peer_flags0, long peer_flags1, long peer_flags2,
+                                     long my_scratch, long my_flags, long seq_ctrs,
+                                     long slot_stride16, long x, long h, long hp, long post,
+                                     long ptp, long comb, long cbp, long out, long op, int M,
+                                     int n, int hc, int rank, long stream, int nblocks,
+                                     int drain, int acq, int pub, long gate, long gate_ctr,
+                                     long tail_ctr, int tail_nbt, int chain) {
+    const long ps[3] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[3] = { peer_flags0, peer_flags1, peer_flags2 };
+    return ar_mhc_post_wide_impl<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, x, h,
+                                    hp, post, ptp, comb, cbp, out, op, M, n, hc, rank, stream,
+                                    nblocks, drain, acq, pub, gate, gate_ctr, tail_ctr, tail_nbt,
+                                    chain);
+}
+
+extern "C" int r4d_ar_mhc_post_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                                     long peer_flags1, long my_scratch, long my_flags,
+                                     long seq_ctrs, long slot_stride16, long x, long h, long hp,
+                                     long post, long ptp, long comb, long cbp, long out, long op,
+                                     int M, int n, int hc, int rank, long stream, int nblocks,
+                                     int drain, int acq, int pub, long gate, long gate_ctr,
+                                     long tail_ctr, int tail_nbt, int chain) {
+    const long ps[2] = { peer_scratch0, peer_scratch1 };
+    const long pf[2] = { peer_flags0, peer_flags1 };
+    return ar_mhc_post_wide_impl<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, x, h,
+                                    hp, post, ptp, comb, cbp, out, op, M, n, hc, rank, stream,
+                                    nblocks, drain, acq, pub, gate, gate_ctr, tail_ctr, tail_nbt,
+                                    chain);
 }
 
 extern "C" int r4d_ar_mhc_post_4rank_ti8(long peer_scratch0, long peer_scratch1,

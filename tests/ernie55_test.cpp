@@ -662,17 +662,22 @@ TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
             CHECK_EQ(d0->d.shape[1], 7168);
             CHECK_EQ(d0->d.shard, (int)RAD_SHARD_COL);
         }
-        /* 1 embed_ar + 1 shared m.attn_ar + 42 MoE latent all_reduces = 44 declared; 87 issued/step. */
+        /* 1 embed_ar + 1 shared m.attn_ar + 42 MoE latent all_reduces = 44 declared; for decode
+         * (T <= 32), ar_mhc_post replaces the 44 m.attn_ar + mhc_post pairs (1 + 42 all_reduce). */
         CHECK_EQ(count_op(b, "all_reduce"), 44);
+        CHECK_EQ(count_op(b, "ar_mhc_post"), 2);
 
         auto dec = kit(b, { 1, 1 }, {});
         auto pre = kit(b, {}, { 32 });
         auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, 3);
         CHECK_PASSES(b, ctxs);
-        int ar_issued = 0;
-        for (const RecIssue& is : ctxs[0]->issues)
+        int ar_issued = 0, amp_issued = 0;
+        for (const RecIssue& is : ctxs[0]->issues) {
             if (b.op_of(is.op)->op == "all_reduce") ++ar_issued;
-        CHECK_EQ(ar_issued, 87);
+            if (b.op_of(is.op)->op == "ar_mhc_post") ++amp_issued;
+        }
+        CHECK_EQ(ar_issued, 43);
+        CHECK_EQ(amp_issued, 44);
     }
 }
 

@@ -87,8 +87,8 @@ struct Model {
     std::vector<std::vector<int32_t>> ep_order;
     rad_weight token = 0, head = 0, final_gain = 0, hc_fn = 0, hc_scale = 0, hc_base = 0,
                mm_r = 0, mm_t = 0;
-    rad_op embed = 0, embed_ar = 0, attn_ar = 0, zero_y = 0, expand = 0, contract = 0, norm = 0,
-           gather = 0, head_op = 0, multimax = 0;
+    rad_op embed = 0, embed_ar = 0, attn_ar = 0, ar_post_attn = 0, ar_post_l0 = 0, zero_y = 0,
+           expand = 0, contract = 0, norm = 0, gather = 0, head_op = 0, multimax = 0;
     /* --calib-dir: trunk linear Hessians (`calib` when lo == 0) or routed-expert Hessians
      * (`exp_calib` when lo >= 1). */
     CalibFull     calib;
@@ -788,6 +788,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.attn_world < g.world) {
         m.attn_ar = GlmTp::reduce(b, g, m.y, true);
         if (!m.attn_ar) return RAD_E_INVAL;
+        if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
+            const int64_t fuse_max = g.max_tok < 32 ? g.max_tok : 32;
+            auto decl_ar_post = [&](rad_buf h, rad_buf out) {
+                return rw(b,
+                          RAD_OP(b, "ar_mhc_post",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
+                                            RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
+                                 RAD_NOWEIGHTS),
+                          { m.y, h, m.post, m.comb }, { m.y, out });
+            };
+            m.ar_post_attn = decl_ar_post(m.h0, m.h1);
+            m.ar_post_l0 = decl_ar_post(m.h1, m.h0);
+            if (!m.ar_post_attn || !m.ar_post_l0) return RAD_E_INVAL;
+        }
         if (g.attn_zero) {
             m.zero_y = rw(b, RAD_OP(b, "fill",
                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", kEmbd),
@@ -862,8 +877,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         /* The split inputs join their gather on every rank, before the attention all_reduce. */
         if (l.cs_gated >= 0) m.calib.tap(c, (size_t)l.cs_gated, T);
-        if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
-        l.attn_hc.write(c, T);
+        if (m.ar_post_attn && T <= 32) {
+            RAD_ISSUE_N(c, m.ar_post_attn, T, brows(m.y, T), brows(m.h0, T), brows(m.post, T),
+                        brows(m.comb, T), brows(m.h1, T));
+        } else {
+            if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+            l.attn_hc.write(c, T);
+        }
         l.ffn_hc.read(c, T);
         if (i == 0) {
             if (m.zero_y) {
@@ -874,15 +894,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             }
             if (l.cs_dff >= 0) m.calib.tap(c, (size_t)l.cs_dff, T);
-            if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+            if (m.ar_post_l0 && T <= 32) {
+                RAD_ISSUE_N(c, m.ar_post_l0, T, brows(m.y, T), brows(m.h1, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h0, T));
+            } else {
+                if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
+                l.ffn_hc.write(c, T);
+            }
         } else {
             l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
             l.moe.step(c, batch);
             if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             if (l.cs_sff >= 0) m.calib.tap(c, (size_t)l.cs_sff, T);
             if (l.cs_ln >= 0) m.calib.tap(c, (size_t)l.cs_ln, T);
+            l.ffn_hc.write(c, T);
         }
-        l.ffn_hc.write(c, T);
         for (int t = 0; (m.draft || m.draft_calib) && !m.g.attn_zero && t < ErnieDspark::kTaps;
              ++t)
             if (m.tap_at[t] == i) ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T);

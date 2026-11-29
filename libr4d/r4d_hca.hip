@@ -8,6 +8,7 @@
  */
 #include "r4d_common.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_plugin.h"
 #include "rad_yarn.h"
 #include "r4d_emit.h"
@@ -72,12 +73,14 @@ constexpr int kVhaRows = 8;      /* rows a block at prefill: the mix is formed o
 constexpr int kVhaRowsSmall = 1; /* a verify or decode step (M <= 16): a block a row */
 constexpr int kVhaThreads = 256;
 
+template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
     int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
     long o_rs, long o_hs) {
+    if (CH::on) r4d_chain_wait();
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
     const int tid  = (int)threadIdx.x;
@@ -133,6 +136,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
 
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* The prefill form (M >= kVhaWmmaMinRows, 64 heads, head_dim a multiple of 64): out^T = x^T mix^T
@@ -623,12 +627,17 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
     const int rows_per_block = M <= 16 ? kVhaRowsSmall : kVhaRows;
     const dim3 grid((unsigned)((hd + kVhaTile - 1) / kVhaTile),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
-    hipLaunchKernelGGL(vha_postmix_kernel, grid, dim3(kVhaThreads), 0, (hipStream_t)s,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data,
-                       (const uint16_t*)v->data, (uint16_t*)out->data,
-                       (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,
-                       x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],
-                       (long)v->stride[0], (long)v->stride[1], o_rs, o_hs);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+#define R4D_VHA_L(K_)                                                                             \
+    hipLaunchKernelGGL(K_, grid, dim3(kVhaThreads), 0, (hipStream_t)s,                            \
+                       (const uint16_t*)x->data, (const uint16_t*)u->data,                        \
+                       (const uint16_t*)v->data, (uint16_t*)out->data,                            \
+                       (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,                    \
+                       x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],                        \
+                       (long)v->stride[0], (long)v->stride[1], o_rs, o_hs)
+    if (chain) R4D_VHA_L(vha_postmix_kernel<r4dchain>);
+    else       R4D_VHA_L(vha_postmix_kernel<R4dUnchained>);
+#undef R4D_VHA_L
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 

@@ -761,11 +761,11 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 4) return RAD_E_SHAPE;
+    if (world != 3 && world != 4) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
-        if (host) return RAD_E_UNSUPPORTED;
+        if (world != 4 || host) return RAD_E_UNSUPPORTED;
         const long long n = pgeti_hi(p, n_p, "n", 0);
         if (n < 128 || (n % 32) != 0) return RAD_E_SHAPE;
     }
@@ -1892,6 +1892,13 @@ extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, lon
                                      int n, int hc, int rank, long stream, int nblocks,
                                      int drain, int acq, int pub, long gate, long gate_ctr,
                                      long tail_ctr, int tail_nbt, int chain);
+extern "C" int r4d_ar_mhc_post_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                                     long peer_flags1, long my_scratch, long my_flags,
+                                     long seq_ctrs, long slot_stride16, long x, long h, long hp,
+                                     long post, long ptp, long comb, long cbp, long out, long op,
+                                     int M, int n, int hc, int rank, long stream, int nblocks,
+                                     int drain, int acq, int pub, long gate, long gate_ctr,
+                                     long tail_ctr, int tail_nbt, int chain);
 extern "C" int r4d_ar_mhc_post_4rank_ti8(long peer_scratch0, long peer_scratch1,
                                          long peer_scratch2, long peer_flags0,
                                          long peer_flags1, long peer_flags2, long my_scratch,
@@ -2034,12 +2041,12 @@ extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
-/* Four ranks, wire 0 exact or wire 6 tiered-int8: `all_reduce` of `x` fused with `mhc_post`
- * (r4d_ar_mhc_pcn.hip) on the shared ArInst from r4d_rad_ar_mhc_wide_init. */
-extern "C" int r4d_rad_ar_mhc_post_4rank(const RadArgs* a, RadStream s) {
+/* Three or four ranks, wire 0 exact (or 4-rank wire 6 tiered-int8): `all_reduce` of `x` fused
+ * with `mhc_post` (r4d_ar_mhc_pcn.hip) on the shared ArInst from r4d_rad_ar_mhc_wide_init. */
+static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_world) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
-    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->world != expect_world) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 5 || !a->t) return RAD_E_INVAL;
 
@@ -2047,7 +2054,7 @@ extern "C" int r4d_rad_ar_mhc_post_4rank(const RadArgs* a, RadStream s) {
     if (n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
     if ((long)r4d_geti_or(a, "world_size", in->world) != in->world) return RAD_E_SHAPE;
     const long wire = (long)r4d_geti_or(a, "wire", 0);
-    if (wire != 0 && wire != 6) return RAD_E_INVAL;
+    if (wire != 0 && (wire != 6 || expect_world != 4)) return RAD_E_INVAL;
     if (const char* dt = r4d_gets(a, "dtype"))
         if (std::strcmp(dt, "bf16") != 0) return RAD_E_DTYPE;
 
@@ -2074,7 +2081,7 @@ extern "C" int r4d_rad_ar_mhc_post_4rank(const RadArgs* a, RadStream s) {
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
     const long tail_ctr = in->my_seq + (2L * in->max_blocks + 8) * 4;
-    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long gate = link_gate(a), early = (in->host || expect_world != 4) ? 0L : gate;
     const int chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows) ? 1 : 0;
 
     if (wire == 6) {
@@ -2097,15 +2104,33 @@ extern "C" int r4d_rad_ar_mhc_post_4rank(const RadArgs* a, RadStream s) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
-    const int e = r4d_ar_mhc_post_4rank(
-        in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
-        in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
-        in->slot16, r4d_addr(&xi), r4d_addr(&h), (long)h.stride[0], r4d_addr(&po),
-        (long)po.stride[0], r4d_addr(&cb), (long)cb.stride[0], r4d_addr(&o), (long)o.stride[0],
-        (int)rows, (int)n, (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain,
-        cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain);
+    const int e =
+        expect_world == 4
+            ? r4d_ar_mhc_post_4rank(
+                  in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
+                  in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
+                  in->slot16, r4d_addr(&xi), r4d_addr(&h), (long)h.stride[0], r4d_addr(&po),
+                  (long)po.stride[0], r4d_addr(&cb), (long)cb.stride[0], r4d_addr(&o),
+                  (long)o.stride[0], (int)rows, (int)n, (int)hc, (int)in->rank,
+                  (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,
+                  early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain)
+            : r4d_ar_mhc_post_3rank(
+                  in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0], in->peer_flags[1],
+                  in->my_scratch, in->my_flags, in->my_seq, in->slot16, r4d_addr(&xi),
+                  r4d_addr(&h), (long)h.stride[0], r4d_addr(&po), (long)po.stride[0], r4d_addr(&cb),
+                  (long)cb.stride[0], r4d_addr(&o), (long)o.stride[0], (int)rows, (int)n, (int)hc,
+                  (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub,
+                  early, early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain);
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
     return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int r4d_rad_ar_mhc_post_3rank(const RadArgs* a, RadStream s) {
+    return ar_mhc_post_wide_launch(a, s, 3);
+}
+
+extern "C" int r4d_rad_ar_mhc_post_4rank(const RadArgs* a, RadStream s) {
+    return ar_mhc_post_wide_launch(a, s, 4);
 }
 
 /* The all-reduce with the gated residual write: `all_reduce` of `y`, then `hc_write` of the reduced

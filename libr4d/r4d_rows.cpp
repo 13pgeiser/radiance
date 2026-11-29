@@ -6254,6 +6254,11 @@ static const RadConstraint cArMhcPcn4Ti8[] = {
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
     C_EQ("wire", 6), C_DIV("n", 32), C_GE("n", 128),
 };
+static const RadConstraint cArMhcPost3Exact[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
 static const RadConstraint cArMhcPost4Exact[] = {
     C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
@@ -11054,6 +11059,17 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   nullptr, nullptr,
   r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr },
 
+{ "ar_mhc_post_3rank", "ar_mhc_post", "norm",
+  "the three-rank exact all-reduce of x and mhc_post after it, in one kernel",
+  "exactly 3 ranks, all peer-accessible; wire 0 (exact); M 1..32, n a multiple of 16 "
+  "(16..16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot "
+  "tail (`tail`) for 5..32 rows; cudagraph-safe",
+  "bf16 in and out; exact ascending-rank fp32 fold into x, then mhc_post into out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cArMhcPost3Exact), ROW(tArQ84), nullptr,
+  r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_3rank, nullptr,
+  nullptr, nullptr, r4d_shape_mhc_post },
+
 { "ar_mhc_post_4rank", "ar_mhc_post", "norm",
   "the four-rank exact all-reduce of x and mhc_post after it, in one kernel",
   "exactly 4 ranks, all peer-accessible; wire 0 (exact); M 1..32, n a multiple of 16 "
@@ -12631,7 +12647,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
         "ar_rmsnorm_bf16",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
-        "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
+        "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
@@ -12767,6 +12783,7 @@ extern "C" int rad_kernel_chain(int i) {
         "sconv_res_bf16", "sconv_res_add_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
+        "mhc_pre_bf16", "mhc_post_bf16", "moe_scatter_i32", "vha_postmix_bf16", "rmsnorm_p_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -12774,7 +12791,8 @@ extern "C" int rad_kernel_chain(int i) {
      * launcher and kernels as the rows they are generated from, so the same chained forms. Only
      * these two: the other collectives' twins have not been run chained through the mailbox. */
     static const char* const kChainedHostTwins[] = {
-        "ar_oneshot_3rank_exact_host", "ar_hc_write_host", "ar_gather_hc_write_host"
+        "ar_oneshot_3rank_exact_host", "ar_mhc_post_3rank_host", "ar_hc_write_host",
+        "ar_gather_hc_write_host"
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
