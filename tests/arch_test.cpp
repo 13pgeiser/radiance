@@ -6075,7 +6075,7 @@ TEST(a_gemma4_e4b_form_shares_kv_and_runs_the_per_layer_branch) {
         std::vector<int64_t> src;
         for (const auto& i : c.issues) {
             const RecOp* o = b.op_of(i.op);
-            if (o && o->op == "attn_paged") {
+            if (o && (o->op == "attn_paged" || o->op == "attn_paged_quant_i8")) {
                 CHECK_EQ(i.opd[1].kind, (uint8_t)RAD_OPK_KV);
                 src.push_back(i.opd[1].offset);
             }
@@ -6508,7 +6508,8 @@ TEST(the_gemma4_12b_form_declares_and_steps_at_one_two_and_four_ranks) {
                 std::vector<std::pair<int, int64_t>> kv;
                 for (const auto& i : c.issues) {
                     const RecOp* o = b.op_of(i.op);
-                    if (!o || (o->op != "attn_paged" && o->op != "attn_paged_qrow")) continue;
+                    if (!o || (o->op != "attn_paged" && o->op != "attn_paged_qrow" &&
+                               o->op != "attn_paged_quant_i8")) continue;
                     REQUIRE(i.opd.size() > 1);
                     CHECK_EQ((int)i.opd[1].kind, (int)RAD_OPK_KV);
                     kv.push_back({ (int)i.opd[1].handle, (int64_t)i.opd[1].offset });
@@ -6519,7 +6520,8 @@ TEST(the_gemma4_12b_form_declares_and_steps_at_one_two_and_four_ranks) {
                     CHECK_EQ(kv[(size_t)l].second, (int64_t)l);
                 }
                 const std::vector<std::string> ops = issued_ops(b, c);
-                CHECK_EQ(count_issued(ops, "all_reduce") + count_issued(ops, "ar_rmsnorm_quant_i8"),
+                CHECK_EQ(count_issued(ops, "all_reduce") + count_issued(ops, "ar_rmsnorm_quant_i8") +
+                         count_issued(ops, "ar_sandwich_rmsnorm"),
                          world > 1 ? (int)(1 + 2 * L) : 0);
             }
         }
@@ -6739,15 +6741,15 @@ TEST(a_gemma4_w4a8_step_at_two_ranks_folds_the_all_reduce_into_the_junction) {
     for (int l = 0; l < 12; ++l) {
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i) want.push_back("gemm_nt_q");
-        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                "gemm_nt_q", "prefetch", "ar_rmsnorm_quant_i8", "gemm_nt_q",
                                "gelu_mul_quant_i8", "gemm_nt_q" })
             want.push_back(s);
         want.push_back("prefetch");
         if (l < 11) want.push_back("ar_rmsnorm_quant_i8");
-        else for (const char* s : { "all_reduce", "rmsnorm", "add", "scale" }) want.push_back(s);
+        else want.push_back("ar_sandwich_rmsnorm");
     }
-    for (const char* s : { "rmsnorm", "gather_rows", "logits_gemm", "logit_softcap" })
+    for (const char* s : { "gather_rows", "logits_gemm", "logit_softcap" })
         want.push_back(s);
     CHECK_EQ(join(gemma4_w4_step({}, 2)), join(want));
 
@@ -6755,7 +6757,7 @@ TEST(a_gemma4_w4a8_step_at_two_ranks_folds_the_all_reduce_into_the_junction) {
     for (int l = 0; l < 12; ++l) {
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i) plain.push_back("gemm_nt_q");
-        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        for (const char* s : { "prefetch", "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                "gemm_nt_q", "prefetch", "all_reduce", "rmsnorm_quant_i8", "gemm_nt_q",
                                "gelu_mul_quant_i8", "gemm_nt_q" })
             plain.push_back(s);
@@ -6787,7 +6789,7 @@ TEST(a_gemma4_w4a8_step_fuses_its_residual_junctions) {
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i) want.push_back("gemm_nt_q");
         for (const char* s : { "qkv_norm_rope_kv_store",
-                               "attn_paged", "quant_act_i8", "gemm_nt_q", "rmsnorm_quant_i8",
+                               "attn_paged_quant_i8", "gemm_nt_q", "rmsnorm_quant_i8",
                                "gemm_nt_q", "gelu_mul_quant_i8", "gemm_nt_q" })
             want.push_back(s);
         if (l < 11) want.push_back("rmsnorm_quant_i8");
@@ -6814,7 +6816,7 @@ TEST(a_gemma4_w4a8_step_without_the_fused_ops_keeps_the_chain_and_one_qkv_quanti
     for (const char* s : { "rmsnorm", "gather_rows", "logits_gemm", "logit_softcap" })
         want.push_back(s);
     CHECK_EQ(join(gemma4_w4_step({ "rmsnorm_quant_i8", "qkv_norm_rope", "qkv_norm_rope_kv_store",
-                                   "gelu_mul_quant_i8" })), join(want));
+                                   "gelu_mul_quant_i8", "attn_paged_quant_i8" })), join(want));
 }
 
 /* =============================== gemma4: the assistant (MTP) head =============================== */
@@ -6963,7 +6965,7 @@ TEST(gemma4_head_passes_read_the_last_trunk_layer_of_their_class) {
         want.push_back(pass < 0 ? "gather_rows" : "cast");   /* the trunk's h or the head's h' */
         for (const char* s : { "embed_lookup", "cast", "gemm_nt" }) want.push_back(s);
         for (int l = 0; l < 4; ++l)
-            for (const char* s : { "rmsnorm", "gemm_nt", "rmsnorm", "rope", "attn_paged", "gemm_nt",
+            for (const char* s : { "rmsnorm", "gemm_nt", "q_norm_rope", "attn_paged", "gemm_nt",
                                    "rmsnorm", "add", "rmsnorm", "gemm_nt", "gelu_mul", "gemm_nt",
                                    "rmsnorm", "add", "scale" })
                 want.push_back(s);
@@ -7005,12 +7007,14 @@ TEST(gemma4_head_at_two_ranks_reduces_before_each_post_norm) {
     RadCtx c = run_step_ok(b, gemma4_bf16::step, batch, 0, 2 );
     const std::vector<std::string> got = issued_ops(b, c);
     std::vector<std::string> want = { "gather_rows", "embed_lookup", "all_reduce", "cast", "gemm_nt" };
-    for (int l = 0; l < 4; ++l)
-        for (const char* s : { "rmsnorm", "gemm_nt", "rmsnorm", "rope", "attn_paged", "gemm_nt",
-                               "all_reduce", "rmsnorm", "add", "rmsnorm", "gemm_nt", "gelu_mul",
-                               "gemm_nt", "all_reduce", "rmsnorm", "add", "scale" })
+    for (int l = 0; l < 4; ++l) {
+        if (l == 0) want.push_back("rmsnorm");
+        for (const char* s : { "gemm_nt", "q_norm_rope", "attn_paged", "gemm_nt",
+                               "ar_sandwich_rmsnorm", "gemm_nt", "gelu_mul",
+                               "gemm_nt", "ar_sandwich_rmsnorm" })
             want.push_back(s);
-    for (const char* s : { "rmsnorm", "logits_gemm", "gemm_nt" }) want.push_back(s);
+    }
+    for (const char* s : { "logits_gemm", "gemm_nt" }) want.push_back(s);
     CHECK_EQ(join(got), join(want));
 }
 
@@ -8835,10 +8839,10 @@ TEST(a_gemma4_w4a8_step_at_four_ranks_folds_the_all_reduce_into_the_junction_at_
         const bool global = (l + 1) % 6 == 0;
         for (int i = 0; i < (global ? 2 : 3); ++i)
             for (auto* v : { &folded, &apart, &apart_tall, &folded_bare }) v->push_back("gemm_nt_q");
-        const std::vector<std::string> fs = { "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        const std::vector<std::string> fs = { "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                               "gemm_nt_q", "ar_rmsnorm_quant_i8", "gemm_nt_q",
                                               "gelu_mul_quant_i8", "gemm_nt_q" };
-        const std::vector<std::string> as = { "qkv_norm_rope_kv_store", "attn_paged", "quant_act_i8",
+        const std::vector<std::string> as = { "qkv_norm_rope_kv_store", "attn_paged_quant_i8",
                                               "gemm_nt_q", "all_reduce", "rmsnorm_quant_i8",
                                               "gemm_nt_q", "gelu_mul_quant_i8", "gemm_nt_q",
                                               "all_reduce" };
@@ -9472,18 +9476,27 @@ TEST(a_gemma4_31b_prefill_step_runs_as_two_slices_with_its_reductions_on_the_sec
                 /* attention once a slice, slice A's over its context end: one kv_len_trim a KV
                  * group, which the whole step has no use for */
                 CHECK_EQ((int)ns_of(b, c, "kv_len_trim").size(), 2);
-                CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size(),
+                CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size() +
+                         (int)ns_of(b, c, "attn_paged_quant_i8").size(),
                          2 * (int)L);
                 sliced.erase("kv_len_trim");
             }
             if (world == 2 && k.cut == 0) {
-                /* At two ranks on the exact wire a step that runs whole folds all but two of its
-                 * reductions -- the embedding's and the last layer's feed-forward -- into its
-                 * 2L - 1 junctions; the lossy wire folds none. */
+                /* At two ranks on the exact wire a step that runs whole folds all but one of its
+                 * reductions -- the embedding's -- into its 2L - 1 quantised junctions plus the
+                 * last layer's ar_sandwich_rmsnorm; the lossy wire folds none. */
                 CHECK_EQ(sliced["ar_rmsnorm_quant_i8"], (2 * L - 1) * k.T);
                 sliced.erase("ar_rmsnorm_quant_i8");
                 sliced["all_reduce"] += (2 * L - 1) * k.T * E;
                 sliced["rmsnorm_quant_i8"] += (2 * L - 1) * k.T;
+                if (sliced.count("ar_sandwich_rmsnorm")) {
+                    CHECK_EQ(sliced["ar_sandwich_rmsnorm"], k.T);
+                    sliced.erase("ar_sandwich_rmsnorm");
+                    sliced["all_reduce"] += k.T * E;
+                    sliced["rmsnorm"] += 2 * k.T;
+                    sliced["add"] += k.T;
+                    sliced["scale"] += k.T;
+                }
             }
             CHECK(sliced == whole);
             CHECK_EQ((int)ns_of(b, c, "cast").size(), k.cut ? 6 : 3);   /* three taps, a slice each */
@@ -9504,7 +9517,8 @@ TEST(a_gemma4_31b_prefill_step_runs_as_two_slices_with_its_reductions_on_the_sec
             CHECK(c.step_fail.empty());
             CHECK_EQ(races(b, c), 0);
             CHECK(ns_of(b, c, "kv_len_trim").empty());
-            CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size(),
+            CHECK_EQ((int)ns_of(b, c, "attn_paged").size() + (int)ns_of(b, c, "attn_paged_qrow").size() +
+                     (int)ns_of(b, c, "attn_paged_quant_i8").size(),
                      (int)L);
             int lane1 = 0;
             for (const auto& i : c.issues) lane1 += i.lane == 1;
@@ -14547,16 +14561,16 @@ struct ArchCases {
             gemma4_bf16::step, 0, {}, 0x2ba2f4943031468full);
         add("gemma4_bf16, w4a8", [this, sc, g4w4](RadBuilder* b) {
                 g4w4(b); auto c = sc(1, 0); return gemma4_bf16::declare(b, &g4, &c); },
-            gemma4_bf16::step, 0, {}, 0x2e4c6e3235dd3802ull);
+            gemma4_bf16::step, 0, {}, 0xf463739cd392fe7aull);
         add("gemma4_bf16, w4a8, two ranks", [this, sc, g4w4](RadBuilder* b) {
                 g4w4(b); auto c = sc(2, 0); return gemma4_bf16::declare(b, &g4, &c); },
-            nullptr, 0, {}, 0x3a160b13b3a80d4eull);
+            nullptr, 0, {}, 0xfac1d7861b052b67ull);
         add("gemma4_bf16, w4a8, fused qkv", [this, sc, g4qkv](RadBuilder* b) {
                 g4qkv(b); auto c = sc(1, 0); return gemma4_bf16::declare(b, &g4, &c); },
             gemma4_bf16::step, 0, {}, 0x3913aca59733d0e2ull);
         add("gemma4_bf16, w4a8, fused qkv, two ranks", [this, sc, g4qkv](RadBuilder* b) {
                 g4qkv(b); auto c = sc(2, 0); return gemma4_bf16::declare(b, &g4, &c); },
-            nullptr, 0, {}, 0x7be4844610b039d8ull);
+            nullptr, 0, {}, 0xffe0279edb231d37ull);
         add("gemma4", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4::declare(b, &g4m, &c); },
             gemma4::step, 0, {}, 0x1e53fe333365afa7ull);
