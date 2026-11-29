@@ -3311,6 +3311,109 @@ static void check_rope_numerics() {
 #endif
 }
 
+/* ---- rope mrope / imrope, by value ---------------------------------------------------------------
+ * [3, M] component-major positions (the three rows differ at every token), `sections`, neox pairing
+ * (i, i + rot/2), one ladder in `den`. The mirror picks each frequency's component as libref's
+ * rope_freqs: imrope 1 where i % 3 == 1 && i < 3*s1, 2 where i % 3 == 2 && i < 3*s2, else 0; mrope
+ * contiguous sections. The last case is [M] positions with imrope: every component is that one. */
+static void check_rope_mc_numerics() {
+    std::printf("== rope mrope / imrope, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: rope_mc is not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_rope_mc");
+    if (!fn) { fail("r3d_rad_rope_mc is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct Case { const char* mode; const char* sec; long long rot; const char* ladder; bool multi; };
+    const Case cases[] = {
+        { "imrope", "11 11 10", 64, nullptr, true },
+        { "imrope", "6 5 5",    32, "head",  true },
+        { "mrope",  "16 8 8",   64, nullptr, true },
+        { "mrope",  "8 4 4",    32, "rotary", true },
+        { "imrope", "11 11 10", 64, nullptr, false },
+    };
+    const long long M = 5, hd = 64, n_head = 2, nkv = 1, n_rope = n_head + nkv;
+    const long long row = (n_head + 2 * nkv) * hd;
+    const float theta = 10000.0f;
+    const std::vector<int32_t> pos = { 0, 1, 7, 128, 4096,     /* component 0 */
+                                       3, 9, 2, 50, 100,       /* component 1 */
+                                       5, 5, 60, 1, 7 };       /* component 2 */
+    for (const Case& cs : cases) {
+        const bool imr = !std::strcmp(cs.mode, "imrope");
+        const long long half = cs.rot / 2;
+        const bool head = cs.ladder && !std::strcmp(cs.ladder, "head");
+        const long long den = head ? hd : cs.rot;
+        int sec[3] = { 0, 0, 0 };
+        std::sscanf(cs.sec, "%d %d %d", &sec[0], &sec[1], &sec[2]);
+        char what[128];
+        std::snprintf(what, sizeof(what), "rope %s sections \"%s\" rotary_dim %lld ladder %s, %s",
+                      cs.mode, cs.sec, cs.rot, cs.ladder ? cs.ladder : "absent",
+                      cs.multi ? "[3, M] positions" : "[M] positions");
+        std::vector<uint16_t> x((size_t)(M * row));
+        for (long long i = 0; i < M * row; ++i) {
+            float v = (float)(((i * 5) % 17) - 8) / 9.0f;
+            if (i % 13 == 0) v *= 4.0f;
+            x[(size_t)i] = f32_to_bf16(v);
+        }
+        Dev dv;
+        RadTensor t[2] = { dense(dv.put(x.data(), x.size() * 2), RAD_BF16, M, row),
+                           cs.multi ? dense(dv.put(pos.data(), pos.size() * 4), RAD_I32, 3, M)
+                                    : vec(dv.put(pos.data(), (size_t)M * 4), RAD_I32, M) };
+        std::vector<RadParam> p = { pi("M", M), pi("head_dim", hd), pi("n_head", n_head),
+                                    pi("n_head_kv", nkv),
+                                    RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, (double)theta },
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
+                                    ps("mode", cs.mode), ps("sections", cs.sec),
+                                    pi("rotary_dim", cs.rot) };
+        if (cs.ladder) p.push_back(ps("ladder", cs.ladder));
+        RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc = fn(&a, nullptr);
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        std::vector<uint16_t> got(x.size());
+        hipMemcpy(got.data(), t[0].data, got.size() * 2, hipMemcpyDeviceToHost);
+        std::vector<double> ref;
+        std::vector<uint16_t> y;
+        long long v_moved = 0;
+        for (long long m = 0; m < M; ++m) {
+            const size_t base = (size_t)(m * row);
+            for (long long h = 0; h < n_rope; ++h) {
+                std::vector<double> w((size_t)hd);
+                for (long long e = 0; e < hd; ++e) w[(size_t)e] = bf16_to_f32(x[base + h * hd + e]);
+                for (long long i = 0; i < half; ++i) {
+                    int c = 0;
+                    if (cs.multi) {
+                        if (imr) {
+                            if (i % 3 == 1 && i < 3 * sec[1]) c = 1;
+                            else if (i % 3 == 2 && i < 3 * sec[2]) c = 2;
+                        } else if (i >= sec[0]) {
+                            c = (i >= sec[0] + sec[1]) ? 2 : 1;
+                        }
+                    }
+                    const float pp = (float)pos[(size_t)(c * M + m)];
+                    const float x0 = bf16_to_f32(x[base + h * hd + i]);
+                    const float x1 = bf16_to_f32(x[base + h * hd + i + half]);
+                    const float inv = 1.0f / powf(theta, (float)(2 * i) / (float)den);
+                    const float sn = sinf(pp * inv), cos_ = cosf(pp * inv);
+                    w[(size_t)i] = x0 * cos_ - x1 * sn;
+                    w[(size_t)(i + half)] = x0 * sn + x1 * cos_;
+                }
+                for (long long e = 0; e < hd; ++e) {
+                    ref.push_back(w[(size_t)e]); y.push_back(got[base + h * hd + e]);
+                }
+            }
+            for (long long e = 0; e < hd; ++e)
+                v_moved += got[base + n_rope * hd + e] != x[base + n_rope * hd + e];
+        }
+        compare(what, ref, y, 2e-3);
+        if (v_moved) fail("%s: %lld values of the V head moved", what, v_moved);
+        else ok("%s: the V head byte for byte", what);
+    }
+#endif
+}
+
 /* ---- attn_paged decode at depth, by value --------------------------------------------------------
  * One query row over a 4,096-key context, the shape a decode step has and rad-kbench's attention
  * shape (context = q_len) does not. The row's scratch hook is called the way the builder calls it,
@@ -3821,6 +3924,7 @@ int main(int argc, char** argv) {
         check_moe_numerics();
         check_conv_numerics();
         check_rope_numerics();
+        check_rope_mc_numerics();
     check_attn_depth();
         check_i8a8_numerics();
         check_gemm_device_weight();
