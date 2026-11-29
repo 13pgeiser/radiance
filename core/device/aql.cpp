@@ -117,6 +117,10 @@ struct Real {
     void** (*reg_fat)(const void*) = nullptr;
     void (*reg_fn)(void**, const void*, char*, const char*, unsigned, void*, void*, void*, void*,
                    int*) = nullptr;
+    void (*reg_var)(void**, void*, char*, char*, int, size_t, int, int) = nullptr;
+    void (*reg_managed_var)(void*, void**, void*, const char*, size_t, unsigned) = nullptr;
+    void (*reg_surface)(void**, void*, char*, char*, int, int) = nullptr;
+    void (*reg_texture)(void**, void*, char*, char*, int, int, int) = nullptr;
     void (*unreg_fat)(void**) = nullptr;
 };
 
@@ -139,6 +143,10 @@ Real& real() {
         bind(x->wait_ev, "hipStreamWaitEvent");
         bind(x->reg_fat, "__hipRegisterFatBinary");
         bind(x->reg_fn, "__hipRegisterFunction");
+        bind(x->reg_var, "__hipRegisterVar");
+        bind(x->reg_managed_var, "__hipRegisterManagedVar");
+        bind(x->reg_surface, "__hipRegisterSurface");
+        bind(x->reg_texture, "__hipRegisterTexture");
         bind(x->unreg_fat, "__hipUnregisterFatBinary");
         return x;
     }();
@@ -188,6 +196,12 @@ struct ModuleImage {
 
 struct Module {
     const void* bundle = nullptr;
+    /* True when HIP's __hipRegisterFatBinary returned null (e.g. a heterogeneous fleet where this
+     * plugin carries code only for a subset of visible GPUs). AQL mints a synthetic handle so
+     * __hipRegisterFunction still maps stubs into r.by_stub and HSA loads the matching ISA onto
+     * the cards that support it, without forwarding the synthetic handle back into HIP. */
+    bool        synthetic = false;
+    void*       synthetic_slot = nullptr;
     std::mutex  mu;
     std::unordered_map<std::string, ModuleImage> image;   /* by isa */
     hsa_executable_t exec[kMaxDevices] = {};
@@ -5040,11 +5054,16 @@ void** __hipRegisterFatBinary(const void* data) {
     if (w && w->binary) {
         Registry& r = reg();
         std::lock_guard<std::mutex> lk(r.mu);
-        /* HIP returns no handle for a fat binary with nothing for any visible device. It is still
-         * recorded (unlaunchable) so the plugin loader's check (a_code_runs) can catch it. */
+        /* HIP returns no handle for a fat binary that lacks code for every visible device (for
+         * instance libv20 [gfx906] in a heterogeneous fleet alongside RDNA4 [gfx1201] cards).
+         * Record it under a synthetic handle so __hipRegisterFunction still registers its stubs
+         * for AQL dispatch on the cards whose ISA matches the bundle. */
         if (!h) {
             Module* m = new Module();
             m->bundle = w->binary;
+            m->synthetic = true;
+            h = &m->synthetic_slot;
+            r.by_handle[h] = m;
             r.order.push_back(m);
             return h;
         }
@@ -5063,31 +5082,71 @@ void** __hipRegisterFatBinary(const void* data) {
 void __hipRegisterFunction(void** modules, const void* host_fn, char* device_fn,
                            const char* device_name, unsigned thread_limit, void* tid, void* bid,
                            void* block_dim, void* grid_dim, int* wsize) {
-    if (real().reg_fn)
+    bool forward = true;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        auto it = r.by_handle.find(modules);
+        if (it != r.by_handle.end()) {
+            forward = !it->second->synthetic;
+            if (host_fn && device_name) {
+                Func*& f = r.by_stub[host_fn];
+                /* A plugin closed when its model unloaded leaves its stubs here. The same library
+                 * loaded again names the same kernels and keeps their records, whose code is still
+                 * loaded. Another library could map a different kernel at the same address, which
+                 * must not inherit the old record. */
+                if (f && f->name != device_name) {
+                    RAD_WARN("device: a kernel stub at %p now names %s, not %s", host_fn,
+                             device_name, f->name.c_str());
+                    f = nullptr;
+                    g_stub_epoch.fetch_add(1, std::memory_order_release);
+                }
+                if (!f) f = new Func();
+                f->mod = it->second;
+                f->name = device_name;
+            }
+        }
+    }
+    if (forward && real().reg_fn)
         real().reg_fn(modules, host_fn, device_fn, device_name, thread_limit, tid, bid, block_dim,
                       grid_dim, wsize);
+}
+
+static bool is_synthetic_handle(void** modules) {
     Registry& r = reg();
     std::lock_guard<std::mutex> lk(r.mu);
     auto it = r.by_handle.find(modules);
-    if (it == r.by_handle.end() || !host_fn || !device_name) return;
-    Func*& f = r.by_stub[host_fn];
-    /* A plugin closed when its model unloaded leaves its stubs here. The same library loaded again
-     * names the same kernels and keeps their records, whose code is still loaded. Another library
-     * could map a different kernel at the same address, which must not inherit the old record. */
-    if (f && f->name != device_name) {
-        RAD_WARN("device: a kernel stub at %p now names %s, not %s", host_fn, device_name, f->name.c_str());
-        f = nullptr;
-        g_stub_epoch.fetch_add(1, std::memory_order_release);
-    }
-    if (!f) f = new Func();
-    f->mod = it->second;
-    f->name = device_name;
+    return it != r.by_handle.end() && it->second->synthetic;
+}
+
+void __hipRegisterVar(void** modules, void* var, char* host_var, char* device_var,
+                      int ext, size_t size, int constant, int global) {
+    if (!is_synthetic_handle(modules) && real().reg_var)
+        real().reg_var(modules, var, host_var, device_var, ext, size, constant, global);
+}
+
+void __hipRegisterManagedVar(void* hip_module, void** pointer, void* init_value,
+                             const char* name, size_t size, unsigned align) {
+    if (!is_synthetic_handle(static_cast<void**>(hip_module)) && real().reg_managed_var)
+        real().reg_managed_var(hip_module, pointer, init_value, name, size, align);
+}
+
+void __hipRegisterSurface(void** modules, void* var, char* host_var, char* device_var,
+                          int type, int ext) {
+    if (!is_synthetic_handle(modules) && real().reg_surface)
+        real().reg_surface(modules, var, host_var, device_var, type, ext);
+}
+
+void __hipRegisterTexture(void** modules, void* var, char* host_var, char* device_var,
+                          int type, int norm, int ext) {
+    if (!is_synthetic_handle(modules) && real().reg_texture)
+        real().reg_texture(modules, var, host_var, device_var, type, norm, ext);
 }
 
 void __hipUnregisterFatBinary(void** modules) {
     /* The module's executables and records stay: a process unloading a kernel plugin is exiting,
-     * and a late launch would dereference them. */
-    if (real().unreg_fat) real().unreg_fat(modules);
+     * and a late launch would dereference them. Never forward a synthetic handle to HIP. */
+    if (!is_synthetic_handle(modules) && real().unreg_fat) real().unreg_fat(modules);
 }
 
 hipError_t hipLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t shm, hipStream_t st) {

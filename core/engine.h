@@ -209,10 +209,11 @@ public:
      * serving cards' power-management files (hardware_facts). */
     std::string diagnostics_json() const;
     bool startup_report_printed() const { return report_printed_; }
-    /* The cards an engine may run on, as start() filters them (one architecture, discrete before
-     * integrated; `prefer`, a card the configuration lists first, chooses the architecture); the
-     * fleet places models on them. */
-    static int usable_cards(std::vector<int>* out, int prefer = -1);
+    /* The cards an engine or fleet may run on (discrete before integrated). With `all_arches`
+     * false (the default, used by Engine::start), restricts to one architecture chosen by `prefer`
+     * or the first kept card. With `all_arches` true, enumerates all readable cards (discrete and
+     * integrated) across architectures so a fleet process can place engines on heterogeneous GPUs. */
+    static int usable_cards(std::vector<int>* out, int prefer = -1, bool all_arches = false);
 
     /* --proceed-with-incompatible-configuration's banner (diag::unsupported_banner) on W lines;
      * main prints it before anything else, so it heads the log. */

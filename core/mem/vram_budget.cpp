@@ -143,6 +143,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * the fleet, which keeps the headroom and knows what the other models hold. The grant is the
      * card as far as this split is concerned: nothing in it is already held, and no headroom comes
      * out of it. It must be free now; the fleet made room before granting it. */
+    const int64_t phys_cap = b.capacity;
     const bool claimed = b.capacity > 0 && cfg.vram_claim > 0;
     if (claimed) {
         if (cfg.vram_claim > freeb) {
@@ -425,9 +426,13 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     const int64_t unclaimed = b.capacity - b.already_held - b.drift - b.arena - b.staging - b.queues -
                               b.prefetch - b.host_pinned - b.stage - granted;
     const double  ela       = b.elastic > 0 ? (double)b.elastic : 1.0;
+    const std::string cap_line = claimed
+        ? fmt("  fleet claim        %10s   (of %s card total; flex grows into free VRAM)\n",
+              humanb(b.capacity).c_str(), humanb(phys_cap).c_str())
+        : fmt("  card total         %10s\n", humanb(b.capacity).c_str());
     b.report = fmt(
         "VRAM budget, per card:\n"
-        "  card total         %10s\n"
+        "%s"
         "  already held       %10s   measured: driver context, code objects, anything else resident\n"
         "  driver drift       %10s   what that moves by after it is read: kept free\n"
         "  activation arena   %10s   computed from the buffer plan\n"
@@ -450,7 +455,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         "  vram_kv            %10s   %s\n"
         "  unclaimed          %10s   the headroom, the unusable above, and what MiB rounding\n"
         "                                  could not place\n",
-        humanb(b.capacity).c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
+        cap_line.c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
         humanb(b.arena).c_str(), humanb(b.staging).c_str(),
         humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(), humanb(b.prefetch).c_str(),
         shared ? "left to the host" : cfg.card_headroom_mib.empty()

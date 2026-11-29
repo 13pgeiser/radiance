@@ -15,6 +15,7 @@
 #include "gen/shape_driver.h"
 
 #include "build/startup.h"
+#include "format/tunecache.h"
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/directio.h"
@@ -160,18 +161,24 @@ static MissReport miss_report(const Program& p, bool host_backend) {
 }
 
 /* ================================================================== 1. devices */
-/* Choose the devices. An integrated GPU appears as its own HIP device with system RAM as VRAM, and
- * a rank placed on one runs slowly and wrongly. So the engine uses the discrete cards if any
- * (integrated only on an APU-only machine), restricted to one arch, and reports only what it
- * skipped. The arch is `prefer`'s when that names a device the first rule keeps (the first card a
- * configuration lists: models.NAME.cards, the fleet's cards:), else the first kept device's, so a
- * machine with an RDNA3 card at index 0 serves on its RDNA4 cards when they are the ones listed.
- * ROCR_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES control what the runtime exposes.
+/* Enumerate usable devices for an engine or fleet.
+ *
+ * When `all_arches` is true (fleet discovery), every readable device across architectures —
+ * including integrated GPUs on APU+dGPU machines — is returned so the fleet can allow explicit
+ * pinning (`models.NAME.cards`) onto an iGPU while keeping automatic placement on discrete cards
+ * whenever discrete cards exist.
+ *
+ * When `all_arches` is false (one engine), all ranks of an engine must share one architecture.
+ * Integrated GPUs are skipped beside discrete cards unless `prefer` explicitly names an iGPU
+ * (pinned via `models.NAME.cards` or `ROCR_VISIBLE_DEVICES`). Otherwise `prefer` selects its architecture when
+ * listed, else the first kept discrete card's architecture. ROCR_VISIBLE_DEVICES /
+ * HIP_VISIBLE_DEVICES control what the runtime exposes.
  *
  * `names` receives every device's product name by index ("" if unreadable), for
  * Engine::identify_devices, so the properties are read only once. */
 static int usable_devices(std::vector<int>* out, std::string* inventory, std::string* note,
-                          std::vector<std::string>* names, int prefer = -1) {
+                          std::vector<std::string>* names, int prefer = -1,
+                          bool all_arches = false) {
     const int n = rad_dev_count();
     if (n <= 0) return RAD_E_DEVICE;
     names->assign((size_t)n, std::string());
@@ -190,13 +197,22 @@ static int usable_devices(std::vector<int>* out, std::string* inventory, std::st
         any_discrete |= !igpu;
     }
 
-    std::string want;              /* the arch every taken device has; all ranks must match */
-    for (const D& d : all)
-        if (d.i == prefer && (!any_discrete || !d.igpu)) want = d.arch;
+    std::string want;              /* the arch every taken device has when !all_arches */
+    bool allow_igpu = all_arches || !any_discrete;
+    if (!all_arches && prefer >= 0) {
+        for (const D& d : all) {
+            if (d.i == prefer) {
+                want = d.arch;
+                if (d.igpu) allow_igpu = true;
+                break;
+            }
+        }
+    }
     std::string use, skip;
     for (const D& d : all) {
-        const bool take = (!any_discrete || !d.igpu) && (want.empty() || want == d.arch);
-        if (take && want.empty()) want = d.arch;
+        const bool take = (allow_igpu || !d.igpu) &&
+                          (all_arches || want.empty() || want == d.arch);
+        if (take && !all_arches && want.empty()) want = d.arch;
         std::string& into = take ? use : skip;
         into += fmt("%s%d:%s", into.empty() ? "" : " ", d.i, d.arch.c_str());
         if (take) out->push_back(d.i);
@@ -205,22 +221,26 @@ static int usable_devices(std::vector<int>* out, std::string* inventory, std::st
 
     /* The backend already printed the inventory (core/device/dispatch.cpp); note only devices
      * skipped by the filter. */
-    *note = skip.empty()
-          ? std::string()
-          : fmt("using %zu of %d [%s], ignoring [%s]: integrated graphics beside a discrete card, "
-                "or a different architecture from the %s, and a rank placed on one runs slowly "
-                "and wrongly. A process serves one architecture; the first card `cards` lists "
-                "chooses it, and ROCR_VISIBLE_DEVICES chooses the devices explicitly",
-                out->size(), n, use.c_str(), skip.c_str(),
-                prefer >= 0 ? "first card listed" : "first card used");
+    if (skip.empty()) {
+        *note = std::string();
+    } else {
+        *note = fmt("using %zu of %d [%s], ignoring [%s]: %s; each engine serves one architecture "
+                    "(pin a card explicitly via `cards:` or ROCR_VISIBLE_DEVICES)",
+                    out->size(), n, use.c_str(), skip.c_str(),
+                    allow_igpu ? "a different architecture from the card selected"
+                               : (prefer >= 0 ? "integrated graphics beside a discrete card, or a "
+                                                "different architecture from the first card listed"
+                                              : "integrated graphics beside a discrete card, or a "
+                                                "different architecture from the first card used"));
+    }
     return out->empty() ? RAD_E_DEVICE : RAD_OK;
 }
 
-int Engine::usable_cards(std::vector<int>* out, int prefer) {
+int Engine::usable_cards(std::vector<int>* out, int prefer, bool all_arches) {
     std::string inventory, note;
     std::vector<std::string> names;
     out->clear();
-    return usable_devices(out, &inventory, &note, &names, prefer);
+    return usable_devices(out, &inventory, &note, &names, prefer, all_arches);
 }
 
 /* A /proc/meminfo field ("MemTotal", "MemAvailable") in bytes, or -1 when absent. */
@@ -1055,7 +1075,8 @@ int Engine::apply_rope_scaling() {
 int Engine::load_plugins() {
     int s = rad_tools_load_plugins(cfg_.radiance_home, cfg_.kernel_hierarchy,
                                    meta_.arch_id, meta_.quant ? meta_.quant : "", &plugins_,
-                                   ckpt_ && ckpt_->imports() != Checkpoint::Import::None);
+                                   ckpt_ && ckpt_->imports() != Checkpoint::Import::None,
+                                   /*load_tune=*/device_is_host());
     if (s < 0) {
         /* rad_tools_load_plugins already logged why. A checkpoint whose quantisation the import
          * refused keeps the tool's descriptor, which no plugin claims; the refusal is the reason. */
@@ -1450,7 +1471,8 @@ int Engine::declare() {
          * queue's packets are not told apart by library. */
         bool fenced = pays;
         for (const KernelRow& row : reg_->rows())
-            if (row.chain && !row.chain_fenced) fenced = false;
+            if (row.info && reg_->row_runs_on_device(row) && row.chain && !row.chain_fenced)
+                fenced = false;
         rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
         const bool on = rad_dev_chain_enabled() != 0;
         const char* why = on     ? (always ? "the model's plugin measured a gain with them"
@@ -5493,11 +5515,10 @@ int Engine::start() {
     } catch (const std::system_error&) {
         vocab_st = load_vocab();
     }
-    /* Check kernel libraries' device code against the cards the ranks use, not device 0. The set
-     * is loaded once per process; an engine after the first finds it loaded and serves cards of
-     * the same architecture (usable_devices), so the first engine's check holds for it. */
+    /* The plugin set is loaded once per process; on the host backend no GPU code runs at all.
+     * On a GPU backend, every engine binds its own shared Registry to its first card below so
+     * engines on different GPU architectures filter device rows independently. */
     if (rad_tools_registry().plugins().empty()) {
-        rad_tools_registry().set_code_device(devs[0]);
         rad_tools_registry().set_no_device_code(device_is_host());
     }
     int plugins_st = RAD_OK;
@@ -5511,6 +5532,16 @@ int Engine::start() {
     if (vocab_ex) std::rethrow_exception(vocab_ex);
     if (vocab_st < 0) return vocab_st;
     if (plugins_st < 0) return plugins_st;
+    if (!device_is_host()) {
+        reg_->set_code_device(devs[0]);
+        const std::string key = rad_machine_key_for(devs[0]);
+        const std::string rel = TuneCache::rel_path(key);
+        const std::string tune = rad_home_file(cfg_.radiance_home, rel);
+        const std::string tune_home = tune.substr(0, tune.size() - rel.size() - 1);
+        const int n_tuned = reg_->load_tune(tune_home, key);
+        if (n_tuned > 0)
+            RAD_INFO("tune cache (card %d): %d row(s) from %s", devs[0], n_tuned, tune.c_str());
+    }
     RAD_TRY(demote_call_delimiters());
     {
         /* The loaded libraries in selection order: as --kernels named them, or every library in
@@ -5649,7 +5680,7 @@ int Engine::start() {
         if (const auto* rows = reg_->rows_for("logits_gemm"))
             for (const KernelRow* r : *rows)
                 if (r->info && !used.count(r) && !bands_s.empty() &&
-                    r->info->domain == RAD_DOMAIN_DEVICE) {
+                    r->info->domain == RAD_DOMAIN_DEVICE && reg_->row_runs_on_device(*r)) {
                     /* Only flag the opt-in as inactive where it lost on priority to a scalar row. */
                     bool wmma = false;
                     if (std::strstr(r->info->name, "wmma"))
@@ -6085,7 +6116,7 @@ int Engine::start() {
                      "budget does not count, and %s is left for first launches",
                      r->device, humanb(got).c_str(), asked.c_str(), humanb(want - got).c_str(),
                      humanb(room).c_str());
-        } else if (got > want + 256 * MiB) {
+        } else if (!broker_ && got > want + 256 * MiB) {
             /* Not a fault: neither pool could use more (e.g. a small dense model at its largest
              * context), reported on vram_budget.cpp's `unusable` line, or a re-split rank's
              * unusable remainder (the `kv: rank N ...` line). */

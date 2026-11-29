@@ -833,7 +833,15 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
 
 int Builder::op_declared(const char* op) const {
     if (kvstream_op_gated(prog_.ctx, op)) return 0; /* kvstream_op_gated */
-    return op && reg_.schema(op) ? 1 : 0;
+    if (!op || !reg_.schema(op)) return 0;
+    /* In a heterogeneous fleet process, another architecture's kernel plugin may register a
+     * fused-op schema even though none of its device rows can run on this engine's card. Only
+     * report an op as declared when at least one row survives this registry's device filter. */
+    if (reg_.code_device() >= 0) {
+        const auto* rows = reg_.rows_for(op);
+        if (!rows || rows->empty()) return 0;
+    }
+    return 1;
 }
 
 int Builder::op_resolved(rad_op h) const {
