@@ -472,6 +472,7 @@ static void check_shapes() {
         { "gated_had_quant_i8g", { PI("M", 8), PI("n", 128), PI("group", 128), PS("dtype", "bf16") } },
         { "rmsnorm_quant_i8", { PI("M", 8), PI("n", 128), PF("eps", 1e-6), PS("dtype", "bf16") } },
         { "gate_had_quant_i8g", { PI("M", 8), PI("n", 256), PI("group", 128), PS("dtype", "bf16") } },
+        { "gate_had_quant_i8g", { PI("M", 8), PI("n", 512), PI("group", 256), PS("dtype", "bf16") } },
         { "rmsnorm_had_quant_i8g", { PI("M", 8), PI("n", 5120), PF("eps", 1e-6), PI("group", 128),
                                      PS("dtype", "bf16") } },
         { "gated_quant_fp8", { PI("M", 8), PI("n", 11008), PI("group", 128), PS("dtype", "bf16"),
@@ -4176,15 +4177,18 @@ static void check_gate_had_numerics() {
     uint32_t st = 0x6A7Eu;
     auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
 
-    for (long long n : { 128LL, 256LL, 512LL })
+    struct GN { long long n, grp; };
+    for (const GN& gn : { GN{128, 128}, GN{256, 128}, GN{512, 128}, GN{256, 256}, GN{512, 256},
+                          GN{1024, 256} })
     for (const char* act : { "sigmoid", "silu" }) {
-        const long long M = 37, G = n / 128;   /* (token, head) rows; 37 leaves a part workgroup */
+        const long long n = gn.n, GW = gn.grp;
+        const long long M = 37, G = n / GW;   /* (token, head) rows; 37 leaves a part workgroup */
         char what[96];
-        std::snprintf(what, sizeof(what), "n %lld, %s, gate a column view", n, act);
+        std::snprintf(what, sizeof(what), "n %lld, group %lld, %s, gate a column view", n, GW, act);
         std::vector<uint16_t> x((size_t)(M * n)), g((size_t)(M * n)), qg((size_t)(M * 2 * n));
         for (size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(rnd() * ((i % 71) == 0 ? 25.0f : 3.0f));
         for (size_t i = 0; i < g.size(); ++i) g[i] = f32_to_bf16(rnd() * 12.0f);
-        for (long long i = 0; i < 128; ++i) x[(size_t)(3 * n + i)] = 0;   /* row 3, group 0: all zero */
+        for (long long i = 0; i < GW; ++i) x[(size_t)(3 * n + i)] = 0;   /* row 3, group 0: all zero */
         for (long long r = 0; r < M; ++r)
             for (long long c = 0; c < 2 * n; ++c)
                 qg[(size_t)(r * 2 * n + c)] = c < n ? f32_to_bf16(rnd()) : g[(size_t)(r * n + c - n)];
@@ -4216,7 +4220,7 @@ static void check_gate_had_numerics() {
         if (rc == 0) {
             RadTensor t[3] = { dense(dy0, RAD_BF16, M, n), dense(dq0, RAD_I8, M, n),
                                dense(ds0, RAD_F32, M, G) };
-            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", GW), ps("dtype", "bf16") };
             RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
             rc = qfn(&a, nullptr);
         }
@@ -4225,7 +4229,7 @@ static void check_gate_had_numerics() {
             gv.stride[0] = 2 * n;   /* the gate half of [q | gate] */
             RadTensor t[5] = { gv, dense(dx, RAD_BF16, M, n), dense(dq1, RAD_I8, M, n),
                                dense(ds1, RAD_F32, M, G), dense(dy1, RAD_BF16, M, n) };
-            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16"),
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", GW), ps("dtype", "bf16"),
                                         ps("act", act) };
             RadArgs a{ t, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
             rc = ffn(&a, nullptr);

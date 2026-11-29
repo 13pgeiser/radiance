@@ -2375,6 +2375,18 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
   r3d_shape_gate_had_quant_i8g },
 
+{ "gate_had_quant_iq8r", "gate_had_quant_i8g", "quant",
+  "gate_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns of a (token, head) row, each "
+  "128-wide half rotated on its own",
+  "n (the head width) a multiple of 256 and group 256; otherwise as gate_had_quant_i8g; a wave "
+  "takes both halves of a group in straight-line code, the amax over the pair",
+  "bf16 gate and x, int8 codes (row-major), f32 scale per (row, 256), optional bf16 out holding "
+  "the UNROTATED product",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cHadQuantI8gWide), NOTUNE,
+  nullptr, nullptr, r3d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_gate_had_quant_i8g },
+
 { "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_i8g", "quant",
   "the RMS norm, a 128-wide block Hadamard and the per-(row, 128) int8 quantiser in one dispatch, "
   "optionally with the residual add in front",
