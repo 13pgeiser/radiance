@@ -3,7 +3,7 @@
 One codebook: **mad**.
 
 The radiance kernel plugin for EXL3-V3 weights: a trellis-coded weight at any rate in 1/8 steps (K = m/16, from 0.125
-to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance at plugin ABI 44, interface version 5
+to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance at plugin ABI 45, interface version 5
 (`include/exl3i_abi.h`). Device code is gfx12: gfx1201, gfx1200 or gfx12-generic (one object for both chips; the
 loader takes an exact-chip object first). Every measured number here is gfx1201's. The host parts build and test
 without a GPU.
@@ -119,7 +119,7 @@ then needs no change (its cases name the codebook once, in `moe_fixture.h`).
 ## Build
 
 ```
-cmake -S plugin/exl3i -B build-exl3i -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 44>
+cmake -S plugin/exl3i -B build-exl3i -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 45>
 cmake --build build-exl3i -j
 ```
 

@@ -3,7 +3,7 @@
 One codebook for the exl3i weights: **mad**.
 
 The radiance architecture plugin for the dense text models of the Qwen3.5 / 3.6 / 3.8 family whose linear layers are
-EXL3-V3 weights (plugin `exl3i`). Radiance at plugin ABI 44. It declares the model's graph (the names map, the
+EXL3-V3 weights (plugin `exl3i`). Radiance at plugin ABI 45. It declares the model's graph (the names map, the
 blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` and the token table is `embed_exl3i`.
 
 ## What it serves
@@ -85,7 +85,7 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 ## Build and test
 
 ```
-cmake -S plugin/qwen35_exl3 -B build-qwen35 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 44>
+cmake -S plugin/qwen35_exl3 -B build-qwen35 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 45>
 cmake --build build-qwen35 -j
 ctest --test-dir build-qwen35 -R qwen35_exl3_test --output-on-failure
 ```

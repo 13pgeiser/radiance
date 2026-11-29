@@ -1,7 +1,7 @@
 # exl3quant -- the `exl3i` quantiser plugin: imports EXL3-V3 levels (the EXL3-V3 quantizer's trellises, any rate in 1/8
 # steps, codebook mad) into the exl3i encoding. Host code only; builds the same with or without HIP.
 #
-# Standalone against an installed radiance at plugin ABI 44:
+# Standalone against an installed radiance at plugin ABI 45:
 #   cmake -S plugin/exl3quant -B build-exl3quant -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-install
 #   cmake --build build-exl3quant -j4
 # In radiance's tree it is an ordinary quantiser plugin (rad_add_plugin is already defined).
@@ -11,7 +11,7 @@ if(NOT COMMAND rad_add_plugin)
   set(RAD_PLUGIN_INSTALL_HOME "${CMAKE_BINARY_DIR}/home" CACHE PATH "the $RADIANCE_HOME this build installs under")
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
-  set(EXL3QUANT_ABI 44)
+  set(EXL3QUANT_ABI 45)
   if(NOT RADIANCE_ABI_VERSION EQUAL EXL3QUANT_ABI)
     message(FATAL_ERROR "exl3quant is written against radiance plugin ABI ${EXL3QUANT_ABI} "
                         "; the radiance found has ABI ${RADIANCE_ABI_VERSION}. "
