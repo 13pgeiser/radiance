@@ -3894,6 +3894,7 @@ static void check_gemm_nt_bias_numerics() {
                                         : dense(nullptr, RAD_BF16, M, N);
                         t[4] = dense(dv.put(same ? y0.data() : nullptr, (size_t)(M * N) * 2),
                                      RAD_BF16, M, N);
+                        if (same) t[3].data = t[4].data;  /* alias: res and y are one buffer */
                         std::vector<RadParam> p = { pi("M", M), pi("N", N), pi("K", K),
                                                     ps("dtype", "bf16"), ps("act", acts[ai].act) };
                         RadArgs a{ t, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
