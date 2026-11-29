@@ -389,6 +389,8 @@ static void check_shapes() {
         { "fill", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16"), PF("value", 0.0) } },
         { "rope", { PI("M", 8), PI("head_dim", 128), PI("n_head", 32), PI("n_head_kv", 8),
                     PF("theta", 500000.0), PF("scale", 1.0), PS("mode", "neox") } },
+        { "rope_table", { PI("M", 8), PI("rot", 64), PF("theta", 500000.0), PF("scale", 1.0),
+                          PS("dtype", "f32") } },
         /* The row forms as LFM2 and LFM3 declare them: the q/k head norms over rows of head_dim
          * (64 and 128), and q rotated as a q-only row (n_head_kv 0); LFM3's full layers turn 64 of
          * 128 channels on the proportional ladder. */
@@ -3316,6 +3318,96 @@ static void check_rope_numerics() {
 #endif
 }
 
+/* ---- rope_table, by value ----------------------------------------------------------------------
+ * The cos/sin plane each position writes at its own row. A host mirror evaluates the same f32
+ * ladder and sincos; a position outside the table writes nothing, so those rows keep a sentinel.
+ * Both table dtypes and both position widths are exercised, under the absent and the proportional
+ * ladder. */
+static void check_rope_table_numerics() {
+    std::printf("== rope_table, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: rope_table is not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_rope_table");
+    if (!fn) { fail("r3d_rad_rope_table is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    const long long M = 8, R = 16, rot = 32, half = rot / 2;
+    const float theta = 10000.0f;
+    const int32_t pos32[M] = { 0, 9, 15, 3, -1, 16, 12, 2 };   /* 9, 15, 12 are at or past M but inside the table; 16 is past the table */
+    const int64_t pos64[M] = { 0, 9, 15, 3, -1, 16, 12, 2 };
+    for (int it = 0; it < 3; ++it) {
+        const bool bf = it == 1;
+        const bool i64 = it == 2;
+        const uint32_t dt = bf ? RAD_BF16 : RAD_F32;
+        const long long es = bf ? 2 : 4;
+        const float sentinel = 42.0f;
+        for (const char* lad : { (const char*)nullptr, "head" }) {
+            const long long den = lad ? 64 : rot;
+            char what[128];
+            std::snprintf(what, sizeof(what), "rope_table %s, %s positions, ladder %s",
+                          bf ? "bf16" : "f32", i64 ? "i64" : "i32", lad ? lad : "absent");
+            Dev dv;
+            std::vector<uint8_t> init((size_t)(R * rot) * es), got(init.size());
+            for (long long i = 0; i < R * rot; ++i) {
+                if (bf) { const uint16_t h = f32_to_bf16(sentinel); std::memcpy(&init[(size_t)i * 2], &h, 2); }
+                else std::memcpy(&init[(size_t)i * 4], &sentinel, 4);
+            }
+            RadTensor t[2] = {
+                i64 ? vec(dv.put(pos64, sizeof(pos64)), RAD_I64, M)
+                    : vec(dv.put(pos32, sizeof(pos32)), RAD_I32, M),
+                dense(dv.put(init.data(), init.size()), dt, R, rot) };
+            std::vector<RadParam> p = { pi("M", M), pi("rot", rot),
+                                        RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, (double)theta },
+                                        RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
+                                        ps("dtype", bf ? "bf16" : "f32") };
+            if (lad) { p.push_back(pi("head_dim", 64)); p.push_back(ps("ladder", lad)); }
+            RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const int rc = fn(&a, nullptr);
+            hipDeviceSynchronize();
+            if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+            hipMemcpy(got.data(), t[1].data, got.size(), hipMemcpyDeviceToHost);
+            long long bad = 0, moved = 0;
+            std::vector<int> named((size_t)R, 0);
+            for (long long m = 0; m < M; ++m) {
+                const long long pp = i64 ? pos64[m] : (long long)pos32[m];
+                if (pp >= 0 && pp < R) named[(size_t)pp] = 1;
+            }
+            for (long long r = 0; r < R; ++r) {
+                for (long long i = 0; i < rot; ++i) {
+                    const size_t at = (size_t)(r * rot + i);
+                    if (!named[(size_t)r]) {
+                        const float g = bf ? bf16_to_f32([&] {
+                            uint16_t h; std::memcpy(&h, &got[at * 2], 2); return h; }())
+                                           : [&] { float f; std::memcpy(&f, &got[at * 4], 4); return f; }();
+                        moved += g != sentinel;   /* an unnamed row must keep the sentinel */
+                        continue;
+                    }
+                    const float p = (float)r;
+                    const float inv = 1.0f / powf(theta, (float)(2 * (i < half ? i : i - half)) /
+                                                             (float)den);
+                    float sn, cs;
+                    sincosf(p * inv, &sn, &cs);
+                    const float ref = i < half ? cs : sn;
+                    if (bf) {
+                        uint16_t h; std::memcpy(&h, &got[at * 2], 2);
+                        bad += h != f32_to_bf16(ref);
+                    } else {
+                        float g; std::memcpy(&g, &got[at * 4], 4);
+                        bad += fabsf(g - ref) > 1e-4f * (1.0f + fabsf(ref));
+                    }
+                }
+            }
+            if (bad) fail("%s: %lld values differ from the host mirror", what, bad);
+            else ok("%s: every named row matches", what);
+            if (moved) fail("%s: %lld values of unnamed rows moved", what, moved);
+            else ok("%s: unnamed rows kept, byte for byte", what);
+        }
+    }
+#endif
+}
+
 /* ---- attn_paged decode at depth, by value --------------------------------------------------------
  * One query row over a 4,096-key context, the shape a decode step has and rad-kbench's attention
  * shape (context = q_len) does not. The row's scratch hook is called the way the builder calls it,
@@ -4151,6 +4243,7 @@ int main(int argc, char** argv) {
         check_moe_numerics();
         check_conv_numerics();
         check_rope_numerics();
+        check_rope_table_numerics();
     check_attn_depth();
         check_i8a8_numerics();
         check_rms_had_numerics();

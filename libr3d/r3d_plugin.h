@@ -127,6 +127,7 @@ int r3d_rad_softmax       (const RadArgs* a, RadStream s);
 int r3d_rad_scale         (const RadArgs* a, RadStream s);
 int r3d_rad_fill          (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
+int r3d_rad_rope_table    (const RadArgs* a, RadStream s);
 int r3d_rad_kv_store      (const RadArgs* a, RadStream s);
 int r3d_rad_kv_store_i8   (const RadArgs* a, RadStream s);
 int r3d_rad_embed_lookup  (const RadArgs* a, RadStream s);
@@ -294,6 +295,7 @@ int r3d_shape_softmax         (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_scale           (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_fill            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_rope_table      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_store        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kda_update      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_embed_lookup    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

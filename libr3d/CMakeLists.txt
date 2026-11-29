@@ -49,6 +49,9 @@ set(R3D_UNITS
   "r3d_model_bf16|"
   # The int8 KV store: one workgroup a (token, head), codes and the two f16 scales in one row.
   "r3d_kv_store_i8|"
+  # The cos/sin table a fused qk_norm_rope_gate prologue reads: one row a position, one launch a
+  # step for every layer.
+  "r3d_rope_table|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
   "r3d_sample_pre_f32|"

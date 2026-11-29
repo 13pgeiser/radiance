@@ -255,6 +255,20 @@ int r3d_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     R3D_PICK(list);
 }
 
+/* The cos/sin table a fused prologue reads: each position writes its own row of a [max_ctx, rot]
+ * plane. Only the rows `positions` names are written, so the table's row count bounds the draw. */
+int r3d_shape_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t rot = gi(p, n_p, "rot", 0);
+    if (M <= 0 || rot < 2 || (rot & 1)) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd_idx(M, M),          /* positions: explicit bound, it is the first operand */
+        opd(D, M, rot)          /* cos_sin: cos in the first half, sin in the second */
+    };
+    R3D_PICK(list);
+}
+
 /* K and V into a paged cache. Two blocks of slack over the tokens, so the slot mapping is not a
  * dense prefix. Only the cache takes `kv_dtype`; k and v are always bf16. */
 int r3d_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

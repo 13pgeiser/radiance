@@ -138,6 +138,16 @@ static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_he
 static const RadOperandSpec oRope[] = { { "qkv", RAD_OPD_INOUT, 0 },
                                         { "positions", RAD_OPD_IN, 0 } };
 
+/* The cos/sin table the fused prologue reads, each position at its own row of a [max_ctx, rot]
+ * plane. `rot`, `theta` and `scale` are spelled as `rope`'s, since both must compute the same
+ * angles. */
+static const RadParamSpec pRopeTable[] = {
+    P_INT("M"), P_INT("rot"), P_F64("theta"), P_F64("scale"), P_STR("dtype"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+    P_INTO("head_dim"), P_STRO("ladder") };
+static const RadOperandSpec oRopeTable[] = { { "positions", RAD_OPD_IN, 0 },
+                                             { "cos_sin", RAD_OPD_OUT, 0 } };
+
 static const RadParamSpec pKvStore[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"),
                                          P_INT("block_size"), P_STR("kv_dtype"),
                                          P_F64O("k_scale"), P_F64O("v_scale") };
@@ -715,6 +725,12 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("rope_rows", pRope, oRope,
            "the same rotation under its row-form name: a plugin written for libr4d's one-angle-a-"
            "(token, pair) launch resolves here, and libr3d launches it as `rope` (byte-identical)."),
+    SCHEMA("rope_table", pRopeTable, oRopeTable,
+           "the cos/sin `qk_norm_rope_gate` reads, written at each position's OWN row of a "
+           "[max_ctx, rot] plane: rot values a row, cos for the first half and sin for the second. "
+           "Only the rows a step names are touched, so a decode step fills kilobytes; one launch a "
+           "step serves every layer. The angles are `rope`'s exactly -- the two must agree or the "
+           "fusion is a different model."),
     SCHEMA("kv_store", pKvStore, oKvStore,
            "K and V into a paged cache at slot_mapping's slots, converting to the cache's dtype. A "
            "negative slot is skipped; the cache is [blocks, kv_heads, block_size, 2*head_dim]."),
@@ -1335,6 +1351,10 @@ static const RadConstraint cFillI64[]  = { C_IN("dtype", "i64") };
  * head_dim, which the constraint keeps even. */
 static const RadConstraint cRope[] = { C_IN("mode", "neox gptj"), C_DIV("head_dim", 2) };
 
+/* rope_table: an even rotation width of at least two. Only the rows `positions` names are
+ * written; the table's own height bounds the draw. */
+static const RadConstraint cRopeTable[] = { C_GE("rot", 2), C_DIV("rot", 2) };
+
 /* The cache's dtype is the row: a bf16 cache stores the value, an E4M3 cache encodes it with the
  * store's scale. head_dim even because a lane writes a pair; block_size a multiple of 16 so a
  * block's slice of a row is a whole number of lanes. */
@@ -1915,6 +1935,15 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRope), NOTUNE,
   nullptr, nullptr, r3d_rad_rope, nullptr, nullptr, nullptr, r3d_shape_rope },
+
+{ "rope_table_f32", "rope_table", "attn",
+  "the cos/sin plane the fused prologue reads, at each position's own row",
+  "rot even and >= 2; the table is [max_ctx, rot] and only the rows `positions` names are written, "
+  "so a row nothing addresses keeps whatever it held; a negative position writes nothing",
+  "f32 or bf16 table, i32 or i64 positions; the angles are rope_bf16's exactly",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cRopeTable), NOTUNE,
+  nullptr, nullptr, r3d_rad_rope_table, nullptr, nullptr, nullptr, r3d_shape_rope_table },
 
 { "kv_store_bf16", "kv_store", "attn",
   "K and V into a paged cache at the slot mapping, bf16 to bf16",
