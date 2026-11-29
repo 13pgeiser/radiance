@@ -64,7 +64,7 @@ RadTensor matrix(void* data, uint32_t dtype, int rows, int columns, int pitch = 
 }
 
 int lane_failures = 0, lane_cases = 0;
-constexpr float kLaneBoundDiv = 700.f;   /* 2^30: first run measures; the coordinator then sets about worst_div / 4 */
+constexpr float kLaneBoundDiv = 700.f;   /* about a quarter of the measured worst divisor (2917) */
 float lane_min_div = INFINITY;                  /* smallest divisor any factored element needed */
 
 void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false) {
