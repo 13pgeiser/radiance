@@ -238,6 +238,9 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s);
 /* --- r3d_moe_gemm_w4a8.hip: the grouped GEMM with int4-weights / int8-activation experts. */
 int r3d_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s);
 
+/* --- r3d_moe_gemm_w4nl.hip: the grouped GEMM with codebook-int4 experts (joined planes), int8 activation. */
+int r3d_rad_moe_gemm_w4nl(const RadArgs* a, RadStream s);
+
 /* --- r3d_moe_gemm_w4a4.hip: the grouped GEMM with int4-weights / int4-activation experts. */
 int r3d_rad_moe_gemm_w4a4(const RadArgs* a, RadStream s);
 int r3d_rad_dequant_w4(const RadArgs* a, RadStream s);

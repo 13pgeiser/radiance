@@ -155,6 +155,7 @@ set(R3D_UNITS
   # The grouped w4a8 GEMM core: int8 activation x two's-complement 4-bit weight, widened to f16 and
   # run on the f16 wave-matrix, a per-(row, 128-of-K) scale fold. Phase 1: dense rows, no gather.
   "r3d_moe_gemm_w4a8|"
+  "r3d_moe_gemm_w4nl|"
    # The grouped w4a4 GEMM: int4 activation x two-s-complement 4-bit weight, both widened to int8
    # and run on the exact i32 wave-matrix, a per-(row, 128-of-K) scale fold.
    "r3d_moe_gemm_w4a4|"
