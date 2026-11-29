@@ -1,5 +1,5 @@
 # gemma4_exl3 architecture plugin: gemma4_bf16 with EXL3-V3 trunk linears
-# Out-of-tree build against an installed Radiance at plugin ABI 44
+# Out-of-tree build against an installed Radiance at plugin ABI 46
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)

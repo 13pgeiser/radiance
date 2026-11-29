@@ -1,4 +1,4 @@
-# exl3quant -- the `exl3i` quantiser plugin (plugin ABI 44)
+# exl3quant -- the `exl3i` quantiser plugin (plugin ABI 46)
 
 One codebook: **mad**.
 

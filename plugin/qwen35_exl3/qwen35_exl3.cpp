@@ -1,6 +1,6 @@
 /* qwen35_exl3.cpp -- Qwen3.5 / 3.6 / 3.8 architecture plugin with EXL3 weights.
  *
- * Implements out-of-tree architecture plugin for plugin ABI 44.
+ * Implements out-of-tree architecture plugin for plugin ABI 46.
  * GDN, Attention, and MLP blocks derived directly from Radiance's BF16 blocks
  * (rad_block_gdn_exl3.h, rad_block_attn_gated_exl3.h, rad_block_mlp_exl3.h),
  * replacing projection gemm_nt declarations with the dense EXL3-V3 op (exl3i_dense).

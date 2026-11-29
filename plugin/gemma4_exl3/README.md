@@ -3,7 +3,7 @@
 One codebook for the exl3i weights: **mad**.
 
 The radiance architecture plugin for the Gemma 4 family (26B-A4B MoE, 31B, 12B, E4B) whose trunk
-linears are EXL3-V3 trellis weights (plugin `exl3i`). Radiance at plugin ABI 44. It declares
+linears are EXL3-V3 trellis weights (plugin `exl3i`). Radiance at plugin ABI 46. It declares
 the model's graph and does not run kernels itself: a container's EXL3-V3 trunk linear is the
 `exl3i_dense` op through `plugin/qwen35_exl3/exl3_dense_op.h`, and everything else is
 `gemma4_bf16`'s path. It registers as `(gemma4, exl3)`; a checkpoint with experts
@@ -89,7 +89,7 @@ file.
 ## Build and test
 
 ```
-cmake -S plugin/gemma4_exl3 -B build-gemma4-exl3 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 44>
+cmake -S plugin/gemma4_exl3 -B build-gemma4-exl3 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46>
 cmake --build build-gemma4-exl3 -j
 ctest --test-dir build-gemma4-exl3 --output-on-failure
 ```

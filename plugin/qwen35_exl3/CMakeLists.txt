@@ -1,5 +1,5 @@
 # qwen35_exl3 architecture plugin
-# Out-of-tree build against an installed Radiance at plugin ABI 44
+# Out-of-tree build against an installed Radiance at plugin ABI 46
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
