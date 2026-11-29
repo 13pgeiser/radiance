@@ -249,6 +249,9 @@ int r3d_rad_had_quant_act_i8(const RadArgs* a, RadStream s);
 /* --- r3d_gelu_mul_quant_i8.hip: gelu(gate) * up, then per-row symmetric int8. */
 int r3d_rad_gelu_mul_quant_i8(const RadArgs* a, RadStream s);
 
+/* --- r3d_qk_norm_rope_gate.hip: the gated-attention QKV preamble in one pass. */
+int r3d_rad_qk_norm_rope_gate(const RadArgs* a, RadStream s);
+
 /* --- r3d_kv_len_trim.hip: per-sequence context lengths less `trim`. */
 int r3d_rad_kv_len_trim(const RadArgs* a, RadStream s);
 
@@ -309,6 +312,7 @@ int r3d_shape_quant_act_fp8   (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_quant_act_i8    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_had_quant_act_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gelu_mul_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_len_trim(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qsa_tail_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gated_had_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);

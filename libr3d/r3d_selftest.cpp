@@ -387,6 +387,10 @@ static void check_shapes() {
         { "cast", { PI("M", 8), PI("n", 4096), PS("from", "bf16"), PS("to", "f32") } },
         { "scale", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16") } },
         { "fill", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16"), PF("value", 0.0) } },
+        { "qk_norm_rope_gate", { PI("M", 8), PI("head_dim", 256), PI("n_head", 16), PI("n_head_kv", 4),
+                                 PI("rot", 64), PS("q_dtype", "bf16") } },
+        { "qk_norm_rope_gate", { PI("M", 8), PI("head_dim", 128), PI("n_head", 0), PI("n_head_kv", 4),
+                                 PI("rot", 128), PS("q_dtype", "bf16") } },
         { "rope", { PI("M", 8), PI("head_dim", 128), PI("n_head", 32), PI("n_head_kv", 8),
                     PF("theta", 500000.0), PF("scale", 1.0), PS("mode", "neox") } },
         { "rope_table", { PI("M", 8), PI("rot", 64), PF("theta", 500000.0), PF("scale", 1.0),
@@ -3404,6 +3408,138 @@ static void check_rope_table_numerics() {
             if (moved) fail("%s: %lld values of unnamed rows moved", what, moved);
             else ok("%s: unnamed rows kept, byte for byte", what);
         }
+/* ---- qk_norm_rope_gate, byte for byte against the unfused chain ------------------------------
+ * The oracle is libr3d's own rmsnorm row on the device (the gain is `w + wadd`, f32) for the q and k
+ * heads, then the rotation on the host from the norm's bf16 output and the same f32 cos/sin table
+ * (the file is built -ffp-contract=off, so each product rounds as the kernel's does), then a copy
+ * of the gate half of the projection. head_dim 64/128/256, n_head 0 (K-only) and 24, M 1 and 64. */
+static void check_qk_norm_rope_gate_numerics() {
+    std::printf("== qk_norm_rope_gate against rmsnorm + rotation + gate copy, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: qk_norm_rope_gate is not run");
+#else
+    using namespace moenum;
+    auto fn   = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate");
+    auto norm = (Launch)dlsym(g_h, "r3d_rad_rmsnorm");
+    if (!fn || !norm) { fail("r3d_rad_qk_norm_rope_gate or r3d_rad_rmsnorm is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    const long long nkv = 2, rows_tab = 128;
+    const float eps = 1e-6f, wadd = 1.0f;
+    uint32_t st = 0x51F3u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    for (const long long hd : { 64LL, 128LL, 256LL })
+    for (const long long nq : { 0LL, 24LL })
+    for (const long long M : { 1LL, 64LL }) {
+        const long long rot = hd / 2, half = rot / 2, qgw = nq * 2 * hd, kw = nkv * hd;
+        char what[96];
+        std::snprintf(what, sizeof(what), "qk_norm_rope_gate head_dim %lld, n_head %lld, M %lld",
+                      hd, nq, M);
+        std::vector<uint16_t> qg((size_t)(M * qgw)), k((size_t)(M * kw));
+        for (auto& x : qg) x = f32_to_bf16(rnd() * 6.0f);
+        for (auto& x : k)  x = f32_to_bf16(rnd() * 6.0f);
+        std::vector<float> wq((size_t)hd), wk((size_t)hd), tab((size_t)(rows_tab * rot));
+        for (auto& x : wq) x = rnd();
+        for (auto& x : wk) x = rnd();
+        for (long long r = 0; r < rows_tab; ++r)
+            for (long long i = 0; i < half; ++i) {
+                const float ang = (float)(r + 1) * (0.37f / (float)(i + 1));
+                tab[(size_t)(r * rot + i)] = cosf(ang);
+                tab[(size_t)(r * rot + half + i)] = sinf(ang);
+            }
+        std::vector<int32_t> pos((size_t)M);
+        for (long long m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)((m * 37 + 5) % rows_tab);
+
+        /* The fused launch. Absent operands stay as zero-initialised (null-data) tensors. */
+        Dev dv;
+        RadTensor t[9] = {};
+        if (nq) {
+            t[0] = dense(dv.put(qg.data(), qg.size() * 2), RAD_BF16, M, qgw);
+            t[4] = vec(dv.put(wq.data(), wq.size() * 4), RAD_F32, hd);
+            t[6] = dense(dv.put(nullptr, (size_t)(M * nq * hd) * 2), RAD_BF16, M, nq * hd);
+            t[8] = dense(dv.put(nullptr, (size_t)(M * nq * hd) * 2), RAD_BF16, M, nq * hd);
+        }
+        t[1] = dense(dv.put(k.data(), k.size() * 2), RAD_BF16, M, kw);
+        t[2] = dense(dv.put(tab.data(), tab.size() * 4), RAD_F32, rows_tab, rot);
+        t[3] = vec(dv.put(pos.data(), pos.size() * 4), RAD_I32, M);
+        t[5] = vec(dv.put(wk.data(), wk.size() * 4), RAD_F32, hd);
+        t[7] = dense(dv.put(nullptr, (size_t)(M * kw) * 2), RAD_BF16, M, kw);
+        const RadParam p[] = { pi("M", M), pi("head_dim", hd), pi("n_head", nq),
+                               pi("n_head_kv", nkv), pi("rot", rot), ps("q_dtype", "bf16"),
+                               RadParam{ "eps", RAD_P_F64, 0, 0, nullptr, (double)eps },
+                               RadParam{ "wadd", RAD_P_F64, 0, 0, nullptr, (double)wadd } };
+        RadArgs a{ t, 9, p, (int)(sizeof(p) / sizeof(p[0])), nullptr, 0, nullptr, 0, 1 };
+        const int rc = fn(&a, nullptr);
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        std::vector<uint16_t> gk((size_t)(M * kw)), gq((size_t)(M * nq * hd)), gg((size_t)(M * nq * hd));
+        hipMemcpy(gk.data(), t[7].data, gk.size() * 2, hipMemcpyDeviceToHost);
+        if (nq) {
+            hipMemcpy(gq.data(), t[6].data, gq.size() * 2, hipMemcpyDeviceToHost);
+            hipMemcpy(gg.data(), t[8].data, gg.size() * 2, hipMemcpyDeviceToHost);
+        }
+
+        /* The chain: libr3d's rmsnorm over [rows, head_dim] on the device ... */
+        auto run_norm = [&](const std::vector<uint16_t>& x, long long nrow,
+                            const std::vector<float>& w, std::vector<uint16_t>& y) -> int {
+            Dev d2;
+            RadTensor nt[3] = { dense(d2.put(x.data(), x.size() * 2), RAD_BF16, nrow, hd),
+                                vec(d2.put(w.data(), w.size() * 4), RAD_F32, hd),
+                                dense(d2.put(nullptr, (size_t)(nrow * hd) * 2), RAD_BF16, nrow, hd) };
+            const RadParam np[] = { pi("M", nrow), pi("n", hd),
+                                    RadParam{ "eps", RAD_P_F64, 0, 0, nullptr, (double)eps },
+                                    RadParam{ "wadd", RAD_P_F64, 0, 0, nullptr, (double)wadd },
+                                    ps("dtype", "bf16") };
+            RadArgs na{ nt, 3, np, 5, nullptr, 0, nullptr, 0, 1 };
+            const int r = norm(&na, nullptr);
+            hipDeviceSynchronize();
+            y.assign(x.size(), 0);
+            if (r == 0) hipMemcpy(y.data(), nt[2].data, y.size() * 2, hipMemcpyDeviceToHost);
+            return r;
+        };
+        /* ... then the rotation of head `hh` of token `m` on the host. Pair (i, i + half) turns
+         * for i < half; the rest of the head is copied. */
+        auto rotate = [&](const std::vector<uint16_t>& y, long long m, long long hh, long long nh,
+                          std::vector<uint16_t>& o) {
+            const size_t b = (size_t)((m * nh + hh) * hd);
+            const float* c = &tab[(size_t)pos[(size_t)m] * (size_t)rot];
+            for (long long d = 0; d < hd; ++d) o[b + (size_t)d] = y[b + (size_t)d];
+            for (long long i = 0; i < half; ++i) {
+                const float x0 = bf16_to_f32(y[b + (size_t)i]);
+                const float x1 = bf16_to_f32(y[b + (size_t)(i + half)]);
+                const float cs = c[i], sn = c[half + i];
+                o[b + (size_t)i] = f32_to_bf16(x0 * cs - x1 * sn);
+                o[b + (size_t)(i + half)] = f32_to_bf16(x1 * cs + x0 * sn);
+            }
+        };
+        std::vector<uint16_t> yk, ek((size_t)(M * kw));
+        if (run_norm(k, M * nkv, wk, yk)) { fail("%s: the reference rmsnorm failed", what); continue; }
+        for (long long m = 0; m < M; ++m)
+            for (long long h = 0; h < nkv; ++h) rotate(yk, m, h, nkv, ek);
+        long long bad_k = 0, bad_q = 0, bad_g = 0;
+        for (size_t i = 0; i < gk.size(); ++i) bad_k += gk[i] != ek[i];
+        if (nq) {
+            std::vector<uint16_t> xq((size_t)(M * nq * hd)), yq, eq((size_t)(M * nq * hd));
+            for (long long m = 0; m < M; ++m)
+                for (long long h = 0; h < nq; ++h)
+                    for (long long d = 0; d < hd; ++d)
+                        xq[(size_t)((m * nq + h) * hd + d)] = qg[(size_t)(m * qgw + h * 2 * hd + d)];
+            if (run_norm(xq, M * nq, wq, yq)) { fail("%s: the reference rmsnorm failed", what); continue; }
+            for (long long m = 0; m < M; ++m)
+                for (long long h = 0; h < nq; ++h) rotate(yq, m, h, nq, eq);
+            for (size_t i = 0; i < gq.size(); ++i) bad_q += gq[i] != eq[i];
+            for (long long m = 0; m < M; ++m)
+                for (long long h = 0; h < nq; ++h)
+                    for (long long d = 0; d < hd; ++d)
+                        bad_g += gg[(size_t)((m * nq + h) * hd + d)] !=
+                                 qg[(size_t)(m * qgw + h * 2 * hd + hd + d)];
+        }
+        if (bad_k || bad_q || bad_g)
+            fail("%s: %lld k, %lld q and %lld gate values differ from the chain", what, bad_k, bad_q,
+                 bad_g);
+        else ok("%s: q, k and gate byte for byte", what);
     }
 #endif
 }
@@ -4249,6 +4385,7 @@ int main(int argc, char** argv) {
         check_rms_had_numerics();
         check_gate_had_numerics();
         check_kv_store_i8_numerics();
+        check_qk_norm_rope_gate_numerics();
         check_gemm_device_weight();
 
         const int n = rows();

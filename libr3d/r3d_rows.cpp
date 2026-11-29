@@ -208,6 +208,35 @@ static const RadOperandSpec oGeluMulQuantI8[] = { { "gate_up", RAD_OPD_IN, 0 },
                                                   { "q", RAD_OPD_OUT, 0 },
                                                   { "scale", RAD_OPD_OUT, 0 },
                                                   { "out_bf16", RAD_OPD_OUT, 1 } };
+/* Not docs/OPS.md's `qk_norm_rope` (qkv in place, `theta`): this kernel splits a packed [q|gate]
+ * projection per head, writes q, k and the gate to three destinations, and takes a precomputed
+ * cos/sin table. Hence its own op name. */
+static const RadParamSpec pQkNormRopeGate[] = {
+    { "M",          RAD_P_INT, RAD_REQUIRED },
+    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
+    { "n_head",     RAD_P_INT, RAD_REQUIRED },
+    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
+    { "rot",        RAD_P_INT, RAD_REQUIRED },   /* rotary_dim, even and <= head_dim */
+    { "q_dtype",    RAD_P_STR, RAD_REQUIRED },
+    P_F64O("eps"),
+    P_F64O("wadd"),                              /* GemmaRMSNorm's `1 +`; 0 for a plain norm */
+    { "cs_f32",     RAD_P_INT, RAD_OPTIONAL },   /* cos_sin table is f32 rather than bf16 */
+    { "pos_i64",    RAD_P_INT, RAD_OPTIONAL },
+};
+/* The q half is optional (the k-only form): with `n_head` 0 there is no `q_gate`, `q_w` or
+ * `q_out`, and every head is read from `k` at its row pitch and written contiguously to `k_out`.
+ * The k side is the plain [tokens, heads, head_dim] reader; the q side only adds the split. */
+static const RadOperandSpec oQkNormRopeGate[] = {
+    { "q_gate",    RAD_OPD_IN,     1 },
+    { "k",         RAD_OPD_IN,     0 },
+    { "cos_sin",   RAD_OPD_IN,     0 },
+    { "positions", RAD_OPD_IN,     0 },
+    { "q_w",       RAD_OPD_WEIGHT, 1 },
+    { "k_w",       RAD_OPD_WEIGHT, 0 },
+    { "q_out",     RAD_OPD_OUT,    1 },
+    { "k_out",     RAD_OPD_OUT,    0 },
+    { "gate_out",  RAD_OPD_OUT,    1 },
+};
 static const RadParamSpec pKvLenTrim[] = { P_INT("trim"), P_INT("max_seqs") };
 static const RadOperandSpec oKvLenTrim[] = { { "seqused", RAD_OPD_IN, 0 },
                                              { "tail", RAD_OPD_IN, 0 },
@@ -752,6 +781,13 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("gelu_mul_quant_i8", pMnDtype, oGeluMulQuantI8,
            "gelu(gate) * up over a fused [M, 2n] projection, then per-row symmetric int8: the "
            "tanh-form product rounded to bf16, the codes and scale taken over those values."),
+    SCHEMA("qk_norm_rope_gate", pQkNormRopeGate, oQkNormRopeGate,
+           "split [q|gate] per head, QK RMS norm over the head, partial NeoX RoPE and the gate "
+           "copy, in one pass. Not docs/OPS.md's qk_norm_rope: different operands, and a "
+           "precomputed cos/sin table instead of theta. `n_head` 0 is the K-ONLY FORM -- no "
+           "`q_gate`, no `q_w`, no `q_out` -- for an input that is already one plain head per "
+           "`head_dim` columns with nothing interleaved. The QSA indexer's query heads are that "
+           "shape, and it is how its `heads` norms plus a rope become one launch."),
     SCHEMA("kv_len_trim", pKvLenTrim, oKvLenTrim,
            "A batch's per-sequence context lengths less `trim`, floored at zero: the prefill "
            "overlap's slice sees its own last row, not the step's. `trim` is the tail's extent."),
@@ -1406,6 +1442,9 @@ static const RadConstraint cQuantI8g[]   = { C_IN("dtype", "bf16"), C_EQ("group"
 static const RadConstraint cHadQuantI8[] = { C_IN("dtype", "bf16"), C_GE("group", 128),
                                              C_LE("group", 512), C_DIV("n", 16) };
 static const RadConstraint cGeluMulQuantI8[] = { C_IN("dtype", "bf16"), C_DIV("n", 16) };
+static const RadConstraint cQkNormRopeGate[] = {
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+};
 static const RadConstraint cKvLenTrim[] = { C_GE("max_seqs", 1), C_LE("max_seqs", 64) };
 static const RadConstraint cQsaTailStore[] = { C_IN("dtype", "bf16"), C_GE("seqs", 1) };
 /* group is the block width: the kernel instantiates 128, 256 and 512 (the shim declines the
@@ -2066,6 +2105,19 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGeluMulQuantI8), NOTUNE,
   nullptr, nullptr, r3d_rad_gelu_mul_quant_i8, nullptr, nullptr, nullptr,
   r3d_shape_gelu_mul_quant_i8 },
+
+{ "qk_norm_rope_gate_bf16", "qk_norm_rope_gate", "attn",
+  "the gated-attention QKV preamble in one launch: split [q|gate] per head, QK RMS norm over the "
+  "head, partial NeoX RoPE from a cos/sin table, and the gate copy",
+  "head_dim 64, 128 or 256; rot even and <= head_dim; the table is [rows, rot] (f32 or bf16) and a "
+  "position clamps to its rows; n_head may be 0 (the K-only form: no q_gate, q_w, q_out); "
+  "gate_out optional",
+  "bf16 in and out, f32 or bf16 norm gains (both alike); the norm output is rounded to bf16 "
+  "before the rotation, byte-identical to rmsnorm + rope + a gate copy",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cQkNormRopeGate), NOTUNE,
+  nullptr, nullptr, r3d_rad_qk_norm_rope_gate, nullptr, nullptr, nullptr,
+  r3d_shape_qk_norm_rope_gate },
 
 { "kv_len_trim_i32", "kv_len_trim", "kv",
   "per-sequence context lengths less `trim`, floored at zero: the slice sees its own last row",

@@ -265,6 +265,28 @@ int r3d_shape_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     const RadOpdDesc list[] = {
         opd_idx(M, M),          /* positions: explicit bound, it is the first operand */
         opd(D, M, rot)          /* cos_sin: cos in the first half, sin in the second */
+/* qk_norm_rope_gate: the [q|gate] projection (absent at n_head 0, the K-only form), k, the
+ * [rows, rot] cos/sin plane (a position is a lookup into it, so its row count bounds the draw),
+ * positions, the q and k gains (f32), and the three outputs. `gate_out` is left absent. */
+int r3d_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t nq  = gi(p, n_p, "n_head", 0);
+    const int64_t nkv = gi(p, n_p, "n_head_kv", 0);
+    const int64_t rot = gi(p, n_p, "rot", 0);
+    if (M <= 0 || hd <= 0 || nq < 0 || nkv <= 0 || rot < 2) return RAD_E_UNSUPPORTED;
+    const uint32_t Q  = (uint32_t)RAD_BF16;
+    const uint32_t CS = gi(p, n_p, "cs_f32", 0) ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16;
+    const RadOpdDesc list[] = {
+        nq ? opd(Q, M, nq * 2 * hd) : opd_none(),                /* q_gate */
+        opd(Q, M, nkv * hd),                                     /* k */
+        opd(CS, M, rot),                                         /* cos_sin */
+        opd_idx(M, M),                                           /* positions */
+        nq ? opd((uint32_t)RAD_F32, hd) : opd_none(),            /* q_w */
+        opd((uint32_t)RAD_F32, hd),                              /* k_w */
+        nq ? opd(Q, M, nq * hd) : opd_none(),                    /* q_out */
+        opd(Q, M, nkv * hd),                                     /* k_out */
+        opd_none()                                               /* gate_out */
     };
     R3D_PICK(list);
 }
