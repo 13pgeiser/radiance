@@ -186,6 +186,30 @@ static const RadParamSpec pRouterTopkScatter[] = { P_INT("M"), P_INT("n_expert")
                                                    P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
                                                    P_INTO("expert_base"), P_STRO("protect") };
 
+ /* router_gemm_topk_scatter: the router's GEMM before that pair, with the shared expert's
+  * one-column gate beside it -- `gemm_nt` [M, K] x [n_expert, K]^T, `router_topk_scatter` over its
+  * output, and, with `gate_b` and `gate` present, `gemm_nt` at N = 1 over the same input. N is
+  * implied (n_expert, 1). The logits stay an output: the routing report and debug paths read them
+  * after the step. */
+static const RadOperandSpec oRouterGemmTopkScatter[] = {
+    { "a",             RAD_OPD_IN,     0 },
+    { "b",             RAD_OPD_WEIGHT, 0 },
+    { "gate_b",        RAD_OPD_WEIGHT, 1 },
+    { "logits",        RAD_OPD_OUT,    0 },
+    { "expert_ids",    RAD_OPD_OUT,    0 },
+    { "expert_w",      RAD_OPD_OUT,    0 },
+    { "sorted_tok",    RAD_OPD_OUT,    0 },
+    { "expert_offset", RAD_OPD_OUT,    0 },
+    { "expert_count",  RAD_OPD_OUT,    0 },
+    { "gate",          RAD_OPD_OUT,    1 },
+};
+static const RadParamSpec pRouterGemmTopkScatter[] = {
+    P_INT("M"), P_INT("K"), P_INT("n_expert"), P_INTO("n_local"),
+    P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
+    P_INTO("expert_base"),
+    P_STRO("protect"),
+};
+
  /* router_sigmoid_topk: the GLM-style router -- logits, the per-expert correction bias, and the
   * selection (expert_ids, expert_w). */
 static const RadOperandSpec oRouterSigmoid[] = { { "logits", RAD_OPD_IN, 0 },
@@ -909,6 +933,13 @@ static const RadOpSchema kSchemas[] = {
             "n_expert logits, then the sort over this rank's n_local slice. expert_w is the "
             "selection output the sort reads."),
 
+    SCHEMA("router_gemm_topk_scatter", pRouterGemmTopkScatter, oRouterGemmTopkScatter,
+           "`gemm_nt` (the router, N = n_expert) then `router_topk_scatter` over its logits, as "
+           "the reference's launches in order -- and with `gate_b` and `gate` present, the shared "
+           "expert's `gemm_nt` at N = 1 over the same input as well. libr3d runs its own GEMM and "
+           "router rows, no fused kernel, so the outputs are the unfused chain's. Decode only: "
+           "M <= 16 (gemm_nt_bf16_m16's band)."),
+
     SCHEMA("router_sigmoid_group_topk", pRouterSigmoidGroup, oRouterSigmoid,
            "Group-limited sigmoid routing: groups rank by the sum of their two best p + bias, "
            "selection runs over the topk_group best groups; correction bias selects, original "
@@ -1537,6 +1568,10 @@ static const RadConstraint cMoeGather[] = { C_GE("M", 1), C_GE("n", 1), C_GE("to
 static const RadConstraint cRouterTopkScatter[] = { C_GE("M", 1), C_GE("n_expert", 1),
                                                     C_GE("top_k", 1), C_LE("n_expert", 512),
                                                     C_IN("dtype", "bf16") };
+/* M <= 16 is gemm_nt_bf16_m16's band; the gate GEMM is the same row at N = 1. */
+static const RadConstraint cRouterGemmTopkScatter[] = {
+    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 8), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16") };
 static const RadConstraint cRouterSigmoid[] = { C_GE("M", 1), C_GE("n_expert", 1),
                                                 C_GE("top_k", 1), C_LE("n_expert", 512),
                                                 C_IN("dtype", "bf16") };
@@ -2463,6 +2498,29 @@ static const RadKernelInfo kKernels[] = {
   ROW(cRouterTopkScatter), NOTUNE,
   nullptr, nullptr, r3d_rad_router_topk_scatter,
   nullptr, nullptr, nullptr,
+  nullptr, nullptr },
+
+ { "moe_router_gemm_topk_scatter", "router_gemm_topk_scatter", "moe",
+  "The router GEMM then router_topk_scatter, as the reference's launches in order: gemm_nt at "
+  "N = n_expert, the shared expert's one-column gate when gate_b and gate are present, then the "
+  "top-k selection and the counting sort over the logits",
+  "three launches in order; libr3d's own gemm_nt_bf16_m16 and router_topk_scatter rows, no fused "
+  "kernel; M <= 16; n_expert <= 512, top_k <= 32; gate_b and gate together or not at all",
+  "bf16 a, b, gate_b, logits and gate, fp32 accumulation in both GEMMs; both are gemm_nt_bf16_m16 "
+  "launches, so its numerics hold for the logits and the gate, and the "
+  "selection and sort are router_topk_scatter's own",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cRouterGemmTopkScatter), NOTUNE,
+  nullptr, nullptr, r3d_rad_router_gemm_topk_scatter,
+  [](const RadArgs* a) -> int64_t {
+      const long long M = rad_param_getdim(a->p, a->n_p, "M", 0);
+      const long long ne = rad_param_getdim(a->p, a->n_p, "n_expert", 0);
+      if (M <= 0 || ne <= 0) return 0;
+      /* the router's split-K partials at the widest split the band can pick, doubled because the
+       * gate GEMM may share the arena (its own need is narrower) */
+      return 2 * (16 * M * ne * 4 + 16 * 64);
+  },
+  nullptr, nullptr,
   nullptr, nullptr },
 
  { "moe_router_sigmoid_topk", "router_sigmoid_topk", "moe",

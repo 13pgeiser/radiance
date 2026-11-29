@@ -222,6 +222,7 @@ int64_t r3d_rad_moe_scatter_scratch(const RadArgs* a);
 int r3d_rad_moe_gather(const RadArgs* a, RadStream s);
 int r3d_rad_moe_gather_inv(const RadArgs* a, RadStream s);
 int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s);
+int r3d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s);
 int r3d_rad_router_sigmoid_topk(const RadArgs* a, RadStream s);
 int r3d_rad_router_sigmoid_group_topk(const RadArgs* a, RadStream s);
 int r3d_rad_mla_project(const RadArgs* a, RadStream s);
