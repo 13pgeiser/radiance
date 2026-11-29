@@ -56,10 +56,10 @@ __device__ __forceinline__ _Float16 h16(uint32_t w) { return __builtin_bit_cast(
 // gather (token: sorted row i reads a[sorted[i]/top_k]; sorted: a[i]). -1 marks a dropped slot.
 __device__ __forceinline__ void moe_w4a8_setup(
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, uint32_t r0, uint32_t r1,
-    uint32_t tid, int T, int n_expert, int top_k, int a_sorted, int32_t* s_tok, int32_t* s_nruns,
-    int32_t* s_rs, int32_t* s_re, int32_t* s_e)
+    uint32_t tid, uint32_t mr, int T, int n_expert, int top_k, int a_sorted, int32_t* s_tok,
+    int32_t* s_nruns, int32_t* s_rs, int32_t* s_re, int32_t* s_e)
 {
-    if (tid < 16) {
+    if (tid < mr) {
         const uint32_t i = r0 + tid;
         const int32_t f = (i < (uint32_t)T) ? sorted[i] : -1;
         s_tok[tid] = (f < 0) ? -1 : (a_sorted ? (int32_t)i : f / top_k);
@@ -101,7 +101,7 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4a8_i8_kernel(
     const uint32_t ncol = ((uint32_t)blockIdx.x * WV + wave) * 16;   // the wave's 16 columns
     const uint32_t r1 = (r0 + MR < (uint32_t)T) ? r0 + MR : (uint32_t)T;
 
-    moe_w4a8_setup(sorted, off, r0, r1, tid, T, n_expert, top_k, a_sorted, s_tok, &s_nruns, s_rs,
+    moe_w4a8_setup(sorted, off, r0, r1, tid, MR, T, n_expert, top_k, a_sorted, s_tok, &s_nruns, s_rs,
                    s_re, s_e);
     const int nruns = s_nruns;
 
@@ -207,7 +207,7 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4a8_e4m3_kernel
     const uint32_t n0 = (uint32_t)blockIdx.x * kWaves * 16;
     const uint32_t r1 = (r0 + MR < (uint32_t)T) ? r0 + MR : (uint32_t)T;
 
-    moe_w4a8_setup(sorted, off, r0, r1, tid, T, n_expert, top_k, a_sorted, s_tok, &s_nruns, s_rs,
+    moe_w4a8_setup(sorted, off, r0, r1, tid, MR, T, n_expert, top_k, a_sorted, s_tok, &s_nruns, s_rs,
                    s_re, s_e);
     const int nruns = s_nruns;
 
