@@ -2558,7 +2558,7 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "moe_router_sigmoid_topk")) ? 19
         : (0 == std::strcmp(k->name, "moe_gather")) ? 21
         : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22
-        : (0 == std::strcmp(k->name, "iota")) ? 25 : 2;
+        : (0 == std::strcmp(k->name, "iota")) ? 27 : 2;
     if (hand == 2) { skip("no operand description, so no buffers to build"); return 0; }
     const RadOpSchema* s = find_schema(k->op);
     if (!s) { fail("no schema for '%s'", k->op); return 1; }
@@ -2591,7 +2591,7 @@ static int run_row(int i) {
                         : hand == 19 ? build_moe_router_sigmoid(c, s)
                         : hand == 21 ? build_moe_gather(c, s, 0)
                         : hand == 22 ? build_moe_gemm_w4a8(c, s)
-                        : hand == 25 ? build_iota(c, s)
+                        : hand == 27 ? build_iota(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
         goto launched;
