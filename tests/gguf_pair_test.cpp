@@ -156,6 +156,10 @@ struct Join {
 
 bool table_plan(const Checkpoint& ck, const std::string& name, PairPlan* p) {
     static const Rename kPerLayer[] = {
+        /* The fused query|gate: llama.cpp keeps both in `attn_q.weight`, which is why Radiance
+         * calls the weight `attn_qg` (arch/common/rad_block_attn_gated_fp8.h:338 over
+         * arch/qwen4exp_fp8/qwen4exp_fp8.cpp:1622). One tensor, same shape: a rename. */
+        { "attn_qg.weight",        "blk.%lld.attn_q.weight" },
         { "attn_hc_norm.weight",   "blk.%lld.hc_attn_norm.weight" },
         { "attn_hc_down.weight",   "blk.%lld.hc_attn_down.weight" },
         { "attn_hc_up.weight",     "blk.%lld.hc_attn_up.weight" },
