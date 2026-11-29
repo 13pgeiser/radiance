@@ -503,6 +503,47 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
          * names. */
         m.n_ff = gi("expert_feed_forward_length", m.n_ff);
         out->kv("gguf_source", "1");
+
+        /* The plugin reads the checkpoint's Hugging Face config names; llama.cpp spells the same
+         * facts under qwen4exp.*. Re-spell them here so one declaration serves both sources. */
+        auto alias_i = [&](const char* gguf, const char* kv, int64_t dflt = 0) {
+            out->kv(kv, fmt("%lld", (long long)gi(gguf, dflt)));
+        };
+        alias_i("hyper_connection.count", "qwen4exp.hc_count");
+        alias_i("hyper_connection.low_rank", "qwen4exp.hc_lowrank");
+        const int64_t ssm_state = gi("ssm.state_size", 0);
+        const int64_t ssm_inner = gi("ssm.inner_size", 0);
+        const int64_t ssm_groups = gi("ssm.group_count", 0);
+        alias_i("ssm.state_size", "qwen4exp.ssm.key_head_dim");
+        alias_i("ssm.state_size", "qwen4exp.ssm.value_head_dim");
+        alias_i("ssm.group_count", "qwen4exp.ssm.key_head_count");
+        out->kv("qwen4exp.ssm.value_head_count",
+                fmt("%lld", (long long)(ssm_state ? ssm_inner / ssm_state : 0)));
+        alias_i("ssm.conv_kernel", "qwen4exp.ssm.conv_kernel");
+        (void)ssm_groups;
+        alias_i("attention.indexer.head_count", "qwen4exp.indexer_n_heads");
+        alias_i("attention.indexer.key_length", "qwen4exp.indexer_head_dim");
+        alias_i("attention.indexer.top_k", "qwen4exp.indexer_budget");
+        alias_i("embedding_length_per_layer_input", "qwen4exp.ple_embed_dim");
+        alias_i("ple.ngram_size", "qwen4exp.ngram_size");
+        alias_i("ple.heads_per_ngram", "qwen4exp.heads_per_ngram");
+        alias_i("ple.eos_token_id", "qwen4exp.eos_token_id", -1);
+        alias_i("ple.conv_kernel", "qwen4exp.ple_conv_kernel_size");
+        /* The small integer arrays, as the comma-separated form the plugin's config reader
+         * takes. The free-form pass below would only summarize them. */
+        auto alias_list = [&](const char* gguf, const char* kv) {
+            const GgufKV* e = g.find(gguf);
+            if (!e || !e->is_array || e->i.empty()) return;
+            std::string s;
+            for (size_t j = 0; j < e->i.size(); ++j)
+                s += fmt("%s%lld", j ? "," : "", (long long)e->i[j]);
+            out->kv(kv, s);
+        };
+        alias_list("ple.layers", "qwen4exp.ple_layer_ids");
+        alias_list("ple.layer_multipliers", "qwen4exp.ple_layer_multipliers");
+        alias_list("ple.head_offsets", "qwen4exp.ple_head_offsets");
+        alias_list("ple.head_vocab_sizes", "qwen4exp.ple_head_vocab_sizes");
+        alias_list("attention.compress_ratios", "qwen4exp.compress_ratios");
     }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys
