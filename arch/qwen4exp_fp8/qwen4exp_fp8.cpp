@@ -98,6 +98,12 @@
 #include <arch/rad_qsa.h>
 #include <arch/rad_block_vit.h>
 
+/* The GGUF variant (arch/qwen4exp_gguf) redefines this before including this file; a container
+ * built from a recipe has no quantisation descriptor and keeps the empty default. */
+#ifndef QWEN4EXP_QUANT
+#define QWEN4EXP_QUANT ""
+#endif
+
 namespace qwen4exp_fp8 {
 
 using namespace rad::arch;
@@ -2081,7 +2087,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(qwen4exp_fp8)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(qwen4exp_fp8, "qwen4exp", "", "0.1.0",
+RAD_ARCH_PLUGIN(qwen4exp_fp8, "qwen4exp", QWEN4EXP_QUANT, "0.1.0",
                 "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a gated "
                 "residual four streams wide and 512 routed experts, from a dense bf16 checkpoint "
                 "quantised ahead of time by a recipe")
