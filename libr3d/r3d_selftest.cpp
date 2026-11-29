@@ -137,6 +137,13 @@ static bool is_expert_iqr_row(const char* name) {
                     !std::strcmp(name, "model_moe_iqr_1280_1280_strict"));
 }
 
+/* The dense IQR rows: libr3d's scalar row and the two lane-layout rows ported from libhalo (20b, 20c). Each carries
+ * a layout hook set; none runs on canonical operands. */
+static bool is_dense_iqr_row(const char* name) {
+    return name && (!std::strcmp(name, "gemm_nt_q_iqr") || !std::strcmp(name, "gemm_nt_q_iqr_m64") ||
+                    !std::strcmp(name, "gemm_nt_q_iqr_tiled"));
+}
+
 static void check_table() {
     const int n = rows();
     std::printf("== rows: %d, schemas: %d\n", n, schemas());
@@ -165,7 +172,7 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64");
-        if (!std::strcmp(k->name, "gemm_nt_q_iqr") || is_expert_iqr_row(k->name)) {
+        if (is_dense_iqr_row(k->name) || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
@@ -2495,8 +2502,8 @@ static int run_row(int i) {
         skip("no device visible");
         return 0;
     }
-    if (!std::strcmp(k->name, "gemm_nt_q_iqr")) {
-        skip("canonical operands require trellis relayout; covered by r3d_iqr_device_test_card");
+    if (is_dense_iqr_row(k->name)) {
+        skip("canonical operands require trellis relayout; covered by r3d_iqr_device_test_card and r3dh_iqr_layout_test");
         return 0;
     }
     const int hand = k->opd_shape ? 0
