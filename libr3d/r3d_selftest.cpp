@@ -164,7 +164,7 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_fp8a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
-                         || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64");
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64") || 0 == std::strcmp(k->name, "moe_gemm_w4nl");
         if (!std::strcmp(k->name, "gemm_nt_q_iqr") || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);

@@ -224,4 +224,83 @@ int r3d_rad_moe_gemm_w4nl(const RadArgs* a, RadStream s)
     return (int)hipGetLastError();
 }
 
+/* ==================================================================== the layout hooks
+ *
+ * `w` / `w_odd` (operands 2, 6) take the planes codes + table, `w_scale` / `w_odd_scale` (3, 7)
+ * scale + scale.1, from one `affine` encoding with transform fwht128 and four planes. Each is stored
+ * as the joined form of abi/rad_planes.h, the planes copied in the container's order: NOTHING IS
+ * PERMUTED. */
+static int moe_w4nl_check(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                          const int* sel, const RadTensor* pl, int n)
+{
+    const bool codes = operand == 2 || operand == 6;
+    const bool scale = operand == 3 || operand == 7;
+    if (!codes && !scale) return RAD_E_UNSUPPORTED;
+    const char* d = r3d_pgets(p, n_p, "dtype");
+    long long g = 0;
+    if (d && std::strcmp(d, "w4nl64a8i8h") == 0) g = 64;
+    else if (d && std::strcmp(d, "w4nl32a8i8h") == 0) g = 32;
+    if (!g) return RAD_E_DTYPE;
+    if (n != 2 || !enc || !sel || !pl) return RAD_E_DTYPE;
+    if (!rad_enc_is(enc, "affine") || std::strncmp(enc->transform, "fwht128", RAD_ENC_STR) != 0)
+        return RAD_E_DTYPE;
+    if (enc->n_planes != 4) return RAD_E_DTYPE;
+    for (int i = 0; i < 2; ++i)
+        if (sel[i] < 0 || sel[i] >= enc->n_planes) return RAD_E_SHAPE;
+    const RadEncPlane& a = enc->plane[sel[0]];
+    const RadEncPlane& b = enc->plane[sel[1]];
+    long long N = r3d_pgeti_or(p, n_p, "N", 0), K = r3d_pgeti_or(p, n_p, "K", 0);
+    if (operand >= 6) {
+        N = r3d_pgeti_or(p, n_p, "N_odd", N);
+        K = r3d_pgeti_or(p, n_p, "K_odd", K);
+    }
+    if (N <= 0 || K <= 0) return RAD_E_INVAL;
+    if (codes) {
+        if (std::strncmp(a.role, "codes", RAD_ENC_STR) != 0 || a.kind != RAD_PLANE_TILED ||
+            a.dtype != RAD_U4 || a.block[0] != 1 || a.block[1] != 1 ||
+            std::strncmp(b.role, "table", RAD_ENC_STR) != 0 || b.kind != RAD_PLANE_TABLE ||
+            b.dtype != RAD_F32 || b.extent[0] != 1 || b.extent[1] != 16)
+            return RAD_E_DTYPE;
+        if (pl[0].dtype != RAD_U4 || pl[0].rank < 2 || pl[0].shape[0] < N || pl[0].shape[1] < K)
+            return RAD_E_SHAPE;
+        if (pl[1].dtype != RAD_F32 || rad_tensor_numel(&pl[1]) != 16) return RAD_E_SHAPE;
+        return RAD_OK;
+    }
+    if (std::strncmp(a.role, "scale", RAD_ENC_STR) != 0 || a.kind != RAD_PLANE_TILED ||
+        a.dtype != RAD_F8E4M3 || a.block[0] != 1 || a.block[1] != g ||
+        std::strncmp(b.role, "scale.1", RAD_ENC_STR) != 0 || b.kind != RAD_PLANE_TILED ||
+        b.dtype != RAD_F32 || b.block[0] != 0 || b.block[1] != 0)
+        return RAD_E_DTYPE;
+    if (pl[0].dtype != RAD_F8E4M3 || pl[0].rank < 2 || pl[0].shape[0] < N ||
+        pl[0].shape[1] < K / g)
+        return RAD_E_SHAPE;
+    if (pl[1].dtype != RAD_F32 || rad_tensor_numel(&pl[1]) != 1) return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+int r3d_layout_moe_w4nl(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                        const int* sel, const RadTensor* pl, int n, RadLayout* out)
+{
+    if (n < 2) return RAD_E_UNSUPPORTED;
+    const int rc = moe_w4nl_check(p, n_p, operand, enc, sel, pl, n);
+    return rc != RAD_OK ? rc : rad_planes_layout(enc, sel, pl, n, out);
+}
+
+int r3d_relayout_moe_w4nl(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                          const int* sel, const RadTensor* pl, int n, void* dst,
+                          int64_t dst_bytes)
+{
+    if (n < 2) return RAD_E_UNSUPPORTED;
+    const int rc = moe_w4nl_check(p, n_p, operand, enc, sel, pl, n);
+    if (rc != RAD_OK) return rc;
+    if (operand == 2 || operand == 6) {
+        /* The kernel decodes the table through f16: every level must be exact there. */
+        const float* t = (const float*)pl[1].data;
+        if (!t) return RAD_E_INVAL;
+        for (int i = 0; i < 16; ++i)
+            if (!(f16_to_f32(f32_to_f16(t[i])) == t[i])) return RAD_E_DTYPE;
+    }
+    return rad_planes_relayout(enc, sel, pl, n, dst, dst_bytes);
+}
+
 }  // extern "C"
