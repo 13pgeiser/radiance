@@ -1688,6 +1688,7 @@ int Engine::declare() {
         Rank* r = rp.get();
         th.emplace_back([this, r, &st] {
             EngineScope es(owner_, cfg_.served_model_name.c_str());
+            rad_deterministic_set(cfg_.deterministic ? 1 : 0);
             const int ri = r->index;
             LogRank lr(ri);
             if (rad_dev_set(r->device) < 0) {
@@ -1974,6 +1975,7 @@ void Engine::probe_arena_levels() {
             for (size_t i = 0; i < nr; ++i)
                 th.emplace_back([this, &want, &got, &why, &ok, l, i, nr] {
                     EngineScope es(owner_, cfg_.served_model_name.c_str());
+                    rad_deterministic_set(cfg_.deterministic ? 1 : 0);
                     Rank& r = *ranks_[i];
                     LogRank lr(r.index);
                     const size_t k = l * nr + i;

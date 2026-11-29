@@ -14,6 +14,7 @@
 #include "../device/device.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -3025,6 +3026,14 @@ int rad_route_table(RadBuilder* b, rad_buf table) {
 }
 
 int rad_chain_on(void) { return rad_dev_chain_enabled(); }
+
+static std::atomic<int> g_deterministic{0};
+void rad_deterministic_set(int on) {
+    g_deterministic.store(on ? 1 : 0, std::memory_order_release);
+}
+int rad_deterministic_on(void) {
+    return g_deterministic.load(std::memory_order_acquire);
+}
 
 int rad_drafter_short_block(RadBuilder* b, int64_t block) {
     if (!b) return RAD_E_INVAL;

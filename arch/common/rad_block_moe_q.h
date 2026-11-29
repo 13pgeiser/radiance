@@ -1496,6 +1496,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         return tab;
     };
+    /* When the engine is deterministic, ask the IQR kernel for the one-token accumulation at
+     * every decode length (moe_iqr_launch's dot_wide). Absent, the fast forms stay, and a schema
+     * dump (which is not an engine) declares the op it always has. */
+    auto decl_q = [&](const char* op, const RadParam* p, int n,
+                      const std::vector<rad_weight>& tab) {
+        std::vector<RadParam> ps(p, p + n);
+        if (rad_deterministic_on()) ps.push_back(RAD_INT("dot_wide", 1));
+        return rad_decl_op(b, op, ps.data(), (int)ps.size(), tab.data(), (int)tab.size());
+    };
     /* The gate_up output is two parts (gate, up) of the widest class's width. A narrower class
      * fills each part's leading columns and zeros the rest, so the gated quantiser reads one layout
      * and the zeros past the width are never read by that class's down projection. */
@@ -1519,10 +1528,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
         const int cut = a8 || gin_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = ncls == 4
-            ? rad_decl_op(b, "moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut,
-                          tab.data(), (int)tab.size())
-            : rad_decl_op(b, "moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut,
-                          tab.data(), (int)tab.size());
+            ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
+            : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab);
         op_gu = rw(b, h, {gin_q, gin_s, w.sorted, w.eoff}, {w.egu});
     }
     /* The down projection's input can be rotated in place: `w.eff` is read only by the down GEMM,
@@ -1554,10 +1561,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
         const int cut = (a8 && !down_codebook_fp8) || dn_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = ncls == 4
-            ? rad_decl_op(b, "moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut,
-                          tab.data(), (int)tab.size())
-            : rad_decl_op(b, "moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut,
-                          tab.data(), (int)tab.size());
+            ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
+            : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab);
         op_dn = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to

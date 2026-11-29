@@ -1144,7 +1144,7 @@ static const RadParamSpec pMoeGemmQ[] = {
     P_STR("a_order"), P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"),
     /* An int8 activation's scale group, which no row here reads: the op's schema is one for every
      * library. */
-    P_INTO("a_group"),
+    P_INTO("a_group"), P_INTO("dot_wide"),
 };
 static const RadOperandSpec oMoeGemmQ[] = {
     { "a",             RAD_OPD_IN,   0 },
@@ -1167,7 +1167,7 @@ static const RadOperandSpec oMoeGemmQ[] = {
 static const RadParamSpec pMoeGemmQMod4[] = {
     P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
     P_STR("a_order"), P_STR("dtype"), P_INTO("N_1"), P_INTO("K_1"), P_INTO("N_2"), P_INTO("K_2"),
-    P_INTO("N_3"), P_INTO("K_3"), P_INTO("parts"), P_INTO("a_group"),
+    P_INTO("N_3"), P_INTO("K_3"), P_INTO("parts"), P_INTO("a_group"), P_INTO("dot_wide"),
 };
 static const RadOperandSpec oMoeGemmQMod4[] = {
     { "a",             RAD_OPD_IN,   0 },

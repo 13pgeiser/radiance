@@ -942,6 +942,13 @@ int rad_route_table(RadBuilder* b, rad_buf table);
  * that decision. Additive export; RAD_ABI_VERSION does not move. */
 int rad_chain_on(void);
 
+/* Whether this engine was asked for a deterministic plan (--deterministic). Set for the
+ * declaring threads before the plugin builds the graph, so a kernel that has two accumulation
+ * orders can take the one that matches a one-token step. 0 outside an engine and in every test
+ * that does not ask. Additive export; RAD_ABI_VERSION does not move. */
+void rad_deterministic_set(int on);
+int rad_deterministic_on(void);
+
 /* A block drafter that also serves a shorter block: the plugin declared its query pass at `block`
  * rows a sequence as well as at RadDrafterDecl::block, with the same anchor convention, so the
  * core may stage a step's block at either. The short block proposes

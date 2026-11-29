@@ -541,6 +541,8 @@ extern "C" int rad_drafter_tree(RadBuilder* b, rad_buf parents) {
  * test holds a ChainOn, to see where a plugin places work when launches chain. */
 static int g_chain_on = 0;
 extern "C" int rad_chain_on(void) { return g_chain_on; }
+extern "C" void rad_deterministic_set(int) {}
+extern "C" int rad_deterministic_on(void) { return 0; }
 struct ChainOn {
     explicit ChainOn(int on) { g_chain_on = on; }
     ~ChainOn() { g_chain_on = 0; }
