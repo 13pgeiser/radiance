@@ -612,6 +612,47 @@ inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) cons
                 brow_slice(a.x, r0, rows, n));
 }
 
+/* rmsnorm + QuantAct, fused into rmsnorm_had_quant_i8g when rotated i8 is declared. */
+struct NormQuantPair {
+    rad_op   op_norm = 0;
+    QuantAct q{};
+    bool     fused = false;
+
+    int declare(RadBuilder* b, const Geom& g, rad_weight gain, rad_buf src, const ActQ& a,
+                int64_t n) {
+        fused = false;
+        if (a.q8_fed && a.q8_rot && rad_op_declared(b, "rmsnorm_had_quant_i8g") != 0) {
+            op_norm = rw(b,
+                         RAD_OP(b, "rmsnorm_had_quant_i8g",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
+                                           RAD_F64("eps", g.eps), RAD_INT("group", a.cg()),
+                                           RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
+                                RAD_WEIGHTS(gain)),
+                         { src }, { a.cq(), a.cs(), a.x });
+            fused = op_norm != 0;
+            return op_norm ? RAD_OK : RAD_E_INVAL;
+        }
+        op_norm = rw(b,
+                     RAD_OP(b, "rmsnorm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
+                                       RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(gain)),
+                     { src }, { a.x });
+        if (!op_norm) return RAD_E_INVAL;
+        return q.declare(b, g, a, n);
+    }
+
+    void step(RadCtx* c, int64_t T, rad_weight gain, rad_buf src, const ActQ& a) const {
+        if (fused) {
+            RAD_ISSUE_N(c, op_norm, T, brows(src, T), RAD_NONE, RAD_W(gain), brows(a.cq(), T),
+                        brows(a.cs(), T), brows(a.x, T));
+        } else {
+            RAD_ISSUE_N(c, op_norm, T, brows(src, T), RAD_W(gain), brows(a.x, T));
+            q.step(c, T);
+        }
+    }
+};
+
 /* Gate activation then quantise, over a [gate|up] input. `act` names the gate: "silu" for
  * down_proj's input, "sigmoid" for a gated attention o_proj's. */
 struct GateQuant {

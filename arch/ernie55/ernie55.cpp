@@ -52,8 +52,8 @@ inline bool is_dsa(int l) { return l > 0 && l % 7 == 0; }
 struct Layer {
     bool dsa = false;
     ManifoldConn attn_hc{}, ffn_hc{};
-    rad_weight attn_gain = 0, ffn_gain = 0;
-    rad_op attn_norm = 0, attn_quant = 0, ffn_norm = 0, ffn_quant = 0;
+    rad_weight    attn_gain = 0, ffn_gain = 0;
+    NormQuantPair attn_nq{}, ffn_nq{};
     ErnieHca hca{};
     ErnieDsa sparse{};
     ErnieDense dense{};
@@ -129,9 +129,6 @@ static rad_op rmsnorm(RadBuilder* b, const Geom& g, rad_weight w, rad_buf x, rad
                                 RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
                      RAD_WEIGHTS(w)),
               { x }, { y });
-}
-static rad_op quant(RadBuilder* b, const Geom& g, const ActQ& a) {
-    return decl_trunk_quant(b, g.max_tok, kEmbd, a);
 }
 
 /* ------------------------------------------------------------------ the shared activations */
@@ -318,14 +315,11 @@ static int connection(RadBuilder* b, Model& m, ManifoldConn& hc, const char* pre
     return hc.declare(b, m.nm, m.g, l, name, c, w, s, true);
 }
 static int norm_quant(RadBuilder* b, Model& m, const char* declared, const char* src, int l,
-                      rad_weight* gain, rad_op* norm, rad_op* q) {
+                      rad_weight* gain, NormQuantPair* nq) {
     RAD_ARCH_TRY(map_copy(b, declared, src));
     *gain = decl_w(b, declared, RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                    grp_layer(l));
-    if (!*gain) return RAD_E_INVAL;
-    *norm = rmsnorm(b, m.g, *gain, m.x, m.act.x);
-    *q = quant(b, m.g, m.act);
-    return *norm && *q ? RAD_OK : RAD_E_INVAL;
+    return *gain ? nq->declare(b, m.g, *gain, m.x, m.act, kEmbd) : RAD_E_INVAL;
 }
 static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
     auto& nm = m.nm;
@@ -337,7 +331,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
     if (!g.attn_zero)
         RAD_ARCH_TRY(norm_quant(b, m, nm.f("blk.%d.attn_norm.weight", l),
                                 nm.ckpt("%s.input_layernorm.weight", pre), l, &lay.attn_gain,
-                                &lay.attn_norm, &lay.attn_quant));
+                                &lay.attn_nq));
     const char* ap = nm.ckpt("%s.self_attn", pre);
     if (lay.dsa)
         RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches));
@@ -350,7 +344,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
     if (!(l == 0 && g.attn_zero))
         RAD_ARCH_TRY(norm_quant(b, m, nm.f("blk.%d.ffn_norm.weight", l),
                                 nm.ckpt("%s.post_attention_layernorm.weight", pre), l, &lay.ffn_gain,
-                                &lay.ffn_norm, &lay.ffn_quant));
+                                &lay.ffn_nq));
     if (l == 0)
         RAD_ARCH_TRY(lay.dense.declare(b, nm, g, l, m.fw, nm.ckpt("%s.mlp", pre)));
     else
@@ -852,9 +846,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (m.zero_y) {
             RAD_ISSUE_N(c, m.zero_y, T, brows(m.y, T));
         } else {
-            RAD_ISSUE_N(c, l.attn_norm, T, brows(m.x, T), RAD_W(l.attn_gain), brows(m.act.x, T));
-            RAD_ISSUE_N(c, l.attn_quant, T, brows(m.act.x, T), brows(m.act.cq(), T),
-                        brows(m.act.cs(), T));
+            l.attn_nq.step(c, T, l.attn_gain, m.x, m.act);
             if (l.dsa)
                 l.sparse.step(c, batch);
             else
@@ -877,18 +869,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
             if (m.zero_y) {
                 RAD_ISSUE_N(c, m.zero_y, T, brows(m.y, T));
             } else {
-                RAD_ISSUE_N(c, l.ffn_norm, T, brows(m.x, T), RAD_W(l.ffn_gain), brows(m.act.x, T));
-                RAD_ISSUE_N(c, l.ffn_quant, T, brows(m.act.x, T), brows(m.act.cq(), T),
-                            brows(m.act.cs(), T));
+                l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
                 l.dense.step(c, batch);
                 if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             }
             if (l.cs_dff >= 0) m.calib.tap(c, (size_t)l.cs_dff, T);
             if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
         } else {
-            RAD_ISSUE_N(c, l.ffn_norm, T, brows(m.x, T), RAD_W(l.ffn_gain), brows(m.act.x, T));
-            RAD_ISSUE_N(c, l.ffn_quant, T, brows(m.act.x, T), brows(m.act.cq(), T),
-                        brows(m.act.cs(), T));
+            l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
             l.moe.step(c, batch);
             if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             if (l.cs_sff >= 0) m.calib.tap(c, (size_t)l.cs_sff, T);
@@ -916,6 +904,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     out->draft_depth = 0;
     out->draft_depth_fixed = 0;
     const long long block = cfg(meta, "dspark_block_size", 0);

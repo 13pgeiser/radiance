@@ -79,7 +79,8 @@ struct ErnieDsa {
     rad_weight w_knorm_w = 0, w_knorm_b = 0, w_idx_gate = 0;
     rad_weight w_sink = 0, w_u = 0, w_v = 0;
 
-    rad_op op_qa_norm = 0, op_q_rope = 0, op_q_nope_slice = 0, op_q_pe_slice = 0;
+    NormQuantPair qa_nq{};
+    rad_op op_q_rope = 0, op_q_nope_slice = 0, op_q_pe_slice = 0;
     rad_op op_kva_norm = 0, op_k_rope = 0, op_kv_lat_pack = 0, op_kv_rope_pack = 0, op_kv_store = 0;
     rad_op op_idx_q_rope = 0, op_idx_q_pack = 0, op_idx_qq = 0;
     rad_op op_idx_knorm = 0, op_idx_k_rope = 0, op_idx_kq = 0, op_idx_store = 0;
@@ -235,13 +236,7 @@ struct ErnieDsa {
         RAD_ARCH_TRY(map_copy(b, qa_nm, nm.ckpt("%s.q_a_layernorm.weight", ckpt_attn)));
         w_qa_norm = decl_w(b, qa_nm, RAD_F32, { kQLora }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
         if (!w_qa_norm) return RAD_E_INVAL;
-        op_qa_norm = rw(b,
-                        RAD_OP(b, "rmsnorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kQLora),
-                                          RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(w_qa_norm)),
-                        { w.q_a_raw }, { w.c_q.x });
-        RAD_ARCH_TRY(q_quant.declare(b, g, w.c_q, kQLora));
+        RAD_ARCH_TRY(qa_nq.declare(b, g, w_qa_norm, w.q_a_raw, w.c_q, kQLora));
         RAD_ARCH_TRY(q_b.declare(b, nm, g, nm.f("blk.%d.attn_q_b", l), kHeads * kQHead, kQLora,
                                  RAD_SHARD_NONE, wg, { nm.ckpt("%s.q_b_proj.weight", ckpt_attn) },
                                  w.c_q, w.q_b));
@@ -259,7 +254,7 @@ struct ErnieDsa {
                                              RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
                                   RAD_NOWEIGHTS),
                            { w.q_b }, { w.q_pe });
-        if (!op_qa_norm || !op_q_rope || !op_q_nope_slice || !op_q_pe_slice) return RAD_E_INVAL;
+        if (!op_q_rope || !op_q_nope_slice || !op_q_pe_slice) return RAD_E_INVAL;
 
         /* 2. KV-a split ([0,512) IQ8R latent, [512,576) BF16 rope piece). */
         const char* kva_src = nm.ckpt("%s.kv_a_proj_with_mqa.weight", ckpt_attn);
@@ -524,8 +519,7 @@ struct ErnieDsa {
 
         /* 1. Query path + split q_b -> (q_nope, q_pe). */
         q_a.step(ctx, w.in, w.q_a_raw, T);
-        RAD_ISSUE_N(ctx, op_qa_norm, T, brows(w.q_a_raw, T), RAD_W(w_qa_norm), brows(w.c_q.x, T));
-        q_quant.step(ctx, T);
+        qa_nq.step(ctx, T, w_qa_norm, w.q_a_raw, w.c_q);
         q_b.step(ctx, w.c_q, w.q_b, T);
         RAD_ISSUE_N(ctx, op_q_rope, T, brows(w.q_b, T), rope_pos1(batch, T));
         /* q_b is [T, heads, 256]: one strided copy per piece covers every head. */

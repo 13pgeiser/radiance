@@ -241,11 +241,12 @@ struct ErnieMoe {
     Wire   w{};
     int    layer = 0;
     rad_weight w_router = 0, w_bias = 0, w_scale = 0, w_lnorm = 0;
-    rad_op op_router = 0, op_topk = 0, op_lnorm = 0, op_add = 0;
-    ErnieGlu shared{};
-    LinearQ  fc1{}, fc2{};
-    QuantAct lat_q{}, ln_q{};
-    MoeQ     moe{};
+    rad_op op_router = 0, op_topk = 0, op_add = 0;
+    ErnieGlu      shared{};
+    LinearQ       fc1{}, fc2{};
+    QuantAct      lat_q{};
+    NormQuantPair ln_nq{};
+    MoeQ          moe{};
 
     static int64_t pass_rows(const Geom& g, const Config& c) {
         return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
@@ -504,15 +505,8 @@ struct ErnieMoe {
             w_lnorm = decl_w(b, nn, RAD_F32, { S::kLatent }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                              grp);
             if (!w_lnorm) return RAD_E_INVAL;
-            op_lnorm = rw(b, RAD_OP(b, "rmsnorm",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
-                                               RAD_INT("n", S::kLatent), RAD_F64("eps", g.eps),
-                                               RAD_STR("dtype", "bf16")),
-                                    RAD_WEIGHTS(w_lnorm)),
-                          { w.lat.x }, { w.ln.x });
-            if (!op_lnorm) return RAD_E_INVAL;
+            RAD_ARCH_TRY(ln_nq.declare(b, g, w_lnorm, w.lat.x, w.ln, S::kLatent));
         }
-        RAD_ARCH_TRY(ln_q.declare(b, g, w.ln, S::kLatent));
         RAD_ARCH_TRY(fc2.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), S::kEmbd, S::kLatent,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.ln, w.out));
@@ -535,8 +529,7 @@ struct ErnieMoe {
         fc1.step(c, w.in, w.lat.x, T);
         lat_q.step(c, T);
         moe.step(c, batch);
-        RAD_ISSUE_N(c, op_lnorm, T, brows(w.lat.x, T), RAD_W(w_lnorm), brows(w.ln.x, T));
-        ln_q.step(c, T);
+        ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
         fc2.step(c, w.ln, w.out, T);
         RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, S::kEmbd),
                     brow_slice(w.sout, 0, T, S::kEmbd), brow_slice(w.out, 0, T, S::kEmbd));

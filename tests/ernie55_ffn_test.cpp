@@ -428,7 +428,7 @@ TEST(ernie_moe_declares_router_shared_latent_experts_norm_and_fc2_in_order) {
         "gemm_nt_q", "situ_mul", "had_quant_act_i8g", "gemm_nt_q",     /* the shared expert */
         "gemm_nt_q", "quant_act_fp8",                                  /* fc1 and its MXFP8 codes */
         "moe_scatter", "moe_gemm_q", "situ_mul", "quant_act_fp8", "moe_gemm_q", "moe_gather",
-        "rmsnorm", "had_quant_act_i8g", "gemm_nt_q", "add" };
+        "rmsnorm_had_quant_i8g", "gemm_nt_q", "add" };
     CHECK_EQ(join(op_names(b)), join(want));
     const RecOp* rg = find_op(b, "gemm_nt_f32");
     CHECK_EQ(pint(rg, "N"), 1024);
@@ -508,7 +508,7 @@ TEST(ernie_moe_steps_in_declaration_order_and_lint_clean) {
             const std::vector<std::string> got = issued_ops(b, *v[0]);
             const int64_t T = k->b.n_tok;
             const int64_t passes = rows > 0 ? (T + rows - 1) / rows : 1;
-            CHECK_EQ((int64_t)got.size(), 2 + 2 * (2 + 4 + 2 + 6 * passes + 4));
+            CHECK_EQ((int64_t)got.size(), 2 + 2 * (2 + 4 + 2 + 6 * passes + 3));
             CHECK_EQ(count_issued(got, "moe_scatter"), (int)(2 * passes));
             if (rows == 0) {
                 std::vector<std::string> decl = op_names(b);
@@ -547,7 +547,7 @@ TEST(ernie_moe_expert_window_and_latent_reduce_at_two_four_and_eight_ranks) {
                     if (reduce) {
                         const auto at = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
                         CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather"));
-                        CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm"));
+                        CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm_had_quant_i8g"));
                     }
                 }
             }
@@ -643,7 +643,7 @@ TEST(ernie_moe_declares_and_steps_iqr_v4_experts) {
         "gemm_nt_q", "situ_mul", "had_quant_act_i8g", "gemm_nt_q",
         "gemm_nt_q", "had_quant_act_i8g",
         "moe_scatter", "moe_gemm_q", "situ_mul", "had_quant_act_i8g", "moe_gemm_q", "moe_gather",
-        "rmsnorm", "had_quant_act_i8g", "gemm_nt_q", "add" };
+        "rmsnorm_had_quant_i8g", "gemm_nt_q", "add" };
     CHECK_EQ(join(op_names(b)), join(want));
     const RecOp* q_lat = nth_op(b, "had_quant_act_i8g", 2);
     const RecOp* q_eff = nth_op(b, "had_quant_act_i8g", 3);

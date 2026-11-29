@@ -92,11 +92,12 @@ struct ErnieHca {
 
     LinearQ    q_down{}, q_up{}, kv_proj{}, comp_proj{}, gate_proj{}, o_proj{};
     LinearQ    wo_a[kOGroups]{};
-    QuantAct   q_quant{}, gated_quant{};
+    NormQuantPair q_nq{};
+    QuantAct      gated_quant{};
     rad_weight w_q_norm = 0, w_kv_norm = 0, w_ape = 0, w_comp_norm = 0;
     rad_weight w_sink = 0, w_u = 0, w_v = 0;
 
-    rad_op op_q_norm = 0, op_q_norm_p = 0, op_q_rope = 0;
+    rad_op op_q_norm_p = 0, op_q_rope = 0;
     rad_op op_kv_norm = 0, op_k_rope = 0, op_kv_store = 0;
     rad_op op_work = 0, op_comp = 0, op_tail = 0;
     rad_op op_attn = 0, op_o_rope = 0, op_vha = 0;
@@ -277,13 +278,7 @@ struct ErnieHca {
         w_q_norm = decl_w(b, q_norm_nm, RAD_F32, { kQLora }, RAD_ACCESS_PER_TOKEN,
                           RAD_SHARD_NONE, wg);
         if (!w_q_norm) return RAD_E_INVAL;
-        op_q_norm = rw(b,
-                       RAD_OP(b, "rmsnorm",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kQLora),
-                                         RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
-                              RAD_WEIGHTS(w_q_norm)),
-                       { w.q_a_raw }, { w.c_q.x });
-        RAD_ARCH_TRY(q_quant.declare(b, g, w.c_q, kQLora));
+        RAD_ARCH_TRY(q_nq.declare(b, g, w_q_norm, w.q_a_raw, w.c_q, kQLora));
         RAD_ARCH_TRY(q_up.declare(b, nm, g, nm.f("blk.%d.attn_q_up", l), kQDim, kQLora,
                                   RAD_SHARD_NONE, wg,
                                   { nm.ckpt("%s.linear_q_up_proj.weight", ckpt_attn) },
@@ -295,7 +290,7 @@ struct ErnieHca {
                                 RAD_NOWEIGHTS),
                          { w.q_raw }, { w.q });
         op_q_rope = rw(b, decl_hca_rope(b, c, T, kHeads, 0), { w.q }, { w.q });
-        if (!op_q_norm || !op_q_norm_p || !op_q_rope) return RAD_E_INVAL;
+        if (!op_q_norm_p || !op_q_rope) return RAD_E_INVAL;
 
         /* 2. Raw KV path: kv_proj -> kv_layernorm -> YaRN RoPE -> raw RAD_KV_WINDOW. */
         RAD_ARCH_TRY(kv_proj.declare(b, nm, g, nm.f("blk.%d.attn_kv", l), kHeadDim, kEmbd,
@@ -577,8 +572,7 @@ struct ErnieHca {
 
         /* Query projection + norm + RoPE */
         q_down.step(ctx, w.in, w.q_a_raw, T);
-        RAD_ISSUE_N(ctx, op_q_norm, T, brows(w.q_a_raw, T), RAD_W(w_q_norm), brows(w.c_q.x, T));
-        q_quant.step(ctx, T);
+        q_nq.step(ctx, T, w_q_norm, w.q_a_raw, w.c_q);
         q_up.step(ctx, w.c_q, w.q_raw, T);
         RAD_ISSUE_N(ctx, op_q_norm_p, T * kHeads, brows(w.q_raw, T), brows(w.q, T));
         RAD_ISSUE_N(ctx, op_q_rope, T, brows(w.q, T), rope_pos1(batch, T));
