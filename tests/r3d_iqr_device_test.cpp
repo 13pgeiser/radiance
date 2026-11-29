@@ -3,6 +3,7 @@
 #include "rad_plugin.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -61,9 +62,12 @@ RadTensor matrix(void* data, uint32_t dtype, int rows, int columns, int pitch = 
     return result;
 }
 
-void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows) {
-    constexpr int groups = 3, reduction = 128 * groups;
-    const int columns = 2 * run, input_pitch = reduction + 7, scale_pitch = groups + 2, out_pitch = columns + 9;
+int lane_failures = 0, lane_cases = 0;
+
+void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false) {
+    const int groups = lane ? 4 : 3, reduction = 128 * groups;   /* the lane kernels take K % 256 */
+    const int columns = 2 * run, input_pitch = reduction + (lane ? 0 : 7), scale_pitch = groups + 2,
+              out_pitch = columns + (lane ? 0 : 9);               /* a 16-byte activation pitch; y's row pitch is N */
     const RadParam params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", 16), RAD_INT("N", columns),
                             RAD_INT("K", reduction), RAD_INT("group", 128)};
     const uint32_t dtype = bits == 3 ? RAD_U3 : bits == 4 ? RAD_U4 : RAD_U5;
@@ -125,16 +129,19 @@ void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int
     auto weight = pack(2, weight_ids, weight_planes, 3), scales = pack(3, scale_ids, scale_planes, grouped ? 1 : 2);
     constexpr int guard = 32;
     std::vector<uint16_t> output(2 * guard + rows * out_pitch, 0xdead), expected = output;
+    std::vector<float> bound(output.size(), 0.f);
     for (int token = 0; token < rows; ++token) for (int col = 0; col < columns; ++col) {
-        float sum = 0;
+        float sum = 0, mag = 0;
         for (int group = 0; group < groups; ++group) {
             int subtotal = 0;
             for (int pos = group * 128; pos < (group + 1) * 128; ++pos)
                 subtotal += int(activation[token * input_pitch + pos]) * decoded[col * reduction + pos];
             float term = float(subtotal) * activation_scales[token * scale_pitch + group];
             sum += term * (grouped ? rad_bf16_to_f32(group_scales[col * groups + group]) : col_scales[group]);
+            mag += std::fabs(term * (grouped ? rad_bf16_to_f32(group_scales[col * groups + group]) : col_scales[group]));
         }
         expected[guard + token * out_pitch + col] = rad_f32_to_bf16(grouped ? sum : sum * row_scales[col]);
+        bound[guard + token * out_pitch + col] = grouped ? mag : mag * std::fabs(row_scales[col]);
     }
     DeviceBuffer input(activation, stream), input_scale(activation_scales, stream), packed(weight, stream),
                  packed_scale(scales, stream), result(output, stream);
@@ -144,7 +151,7 @@ void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int
                         matrix(packed.data, layout[0].dtype, columns, reduction),
                         matrix(packed_scale.data, layout[1].dtype, columns, scale_view_width),
                         matrix(static_cast<uint16_t*>(result.data) + guard, RAD_BF16, rows, columns, out_pitch)};
-    if (rows > 1) {
+    if (rows > 1 && !lane) {
         tensors[4].rank = 3; tensors[4].shape[1] = columns / 16; tensors[4].shape[2] = 16;
         tensors[4].stride[1] = 16; tensors[4].stride[2] = 1;
     }
@@ -152,6 +159,39 @@ void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int
     check(row.launch(&args, stream), "launch");
     check(rad_memcpy_async(output.data(), result.data, output.size() * sizeof(uint16_t), stream), "download");
     check(rad_stream_sync(stream), "sync");
+    if (lane) {
+        float magnitude = 0.f, worst_error = 0.f, worst_relative = 0.f, worst_ratio = 0.f;
+        size_t bad = 0, samples = 0, sample_offset[4]{};
+        uint16_t sample_got[4]{}, sample_want[4]{};
+        for (int i = guard; i < guard + rows * out_pitch; ++i)
+            magnitude = std::max(magnitude, std::fabs(rad_bf16_to_f32(expected[i])));
+        for (size_t i = 0; i < output.size(); ++i) {
+            const float got = rad_bf16_to_f32(output[i]), want = rad_bf16_to_f32(expected[i]);
+            const float error = std::fabs(got - want), relative = magnitude > 0.f ? error / magnitude : error;
+            const float allowed = std::fabs(want) / 128.f + bound[i] / 512.f;
+            const bool ok = bound[i] == 0.f ? output[i] == expected[i] : error <= allowed;
+            if (ok) continue;
+            ++bad; worst_error = std::max(worst_error, error); worst_relative = std::max(worst_relative, relative);
+            if (allowed > 0.f) worst_ratio = std::max(worst_ratio, error / allowed);
+            if (samples < 4) {
+                sample_offset[samples] = i; sample_got[samples] = output[i]; sample_want[samples] = expected[i];
+                ++samples;
+            }
+        }
+        ++lane_cases;
+        std::fprintf(stdout, "lane %s row=%s u%u run=%d scales=%s M=%d bad=%zu/%zu worst_abs=%g worst_rel=%g",
+                     bad ? "FAIL" : "pass", row.name, bits, run, grouped ? "group" : "factored", rows, bad, output.size(),
+                     worst_error, worst_relative);
+        if (bad) std::fprintf(stdout, " bound_ratio=%g", worst_ratio);
+        for (size_t sample = 0; sample < samples; ++sample)
+            std::fprintf(stdout, " %soffset=%zu:got=%04x:want=%04x:bound=%g", sample ? "," : " [",
+                         sample_offset[sample], sample_got[sample], sample_want[sample], bound[sample_offset[sample]]);
+        if (samples) std::fputc(']', stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+        if (bad) ++lane_failures;
+        return;
+    }
     const auto mismatch = std::mismatch(output.begin(), output.end(), expected.begin());
     if (mismatch.first != output.end()) {
         std::fprintf(stderr, "u%u run=%d scales=%s M=%d offset=%td: got %04x expected %04x\n", bits, run,
@@ -175,6 +215,14 @@ int main(int argc, char** argv) try {
     for (const auto& native : {rad_enc_plain(RAD_I8), rad_enc_affine(RAD_I8, RAD_BF16, 1, 128)})
         if (row.layout(params, 4, 2, &native, &selected, &plane, 1, &layout) != RAD_E_DTYPE)
             throw std::runtime_error("packed row claimed native int8 encoding");
+    for (const char* name : {"gemm_nt_q_iqr_m64", "gemm_nt_q_iqr_tiled"}) {
+        const auto& lane_row = library.row(name);
+        if (!lane_row.layout || !lane_row.relayout || !lane_row.unrelayout || !lane_row.opd_shape || lane_row.priority <= row.priority)
+            throw std::runtime_error(std::string("invalid hooks or priority on ") + name);
+        for (const auto& native : {rad_enc_plain(RAD_I8), rad_enc_affine(RAD_I8, RAD_BF16, 1, 128)})
+            if (lane_row.layout(params, 4, 2, &native, &selected, &plane, 1, &layout) != RAD_E_DTYPE)
+                throw std::runtime_error(std::string(name) + " claimed native int8 encoding");
+    }
     if (catalogue) { std::puts("passed dense IQR catalogue and native int8 exclusions"); return 0; }
     for (int device = 0; device < rad_dev_count(); ++device) {
         RadDeviceProps props{};
@@ -185,6 +233,18 @@ int main(int argc, char** argv) try {
         for (unsigned bits : {3u, 4u, 5u}) for (int run : {128, 256})
             for (bool grouped : {false, true}) for (int rows : {1, 5})
                 differential(row, queue.stream, bits, run, grouped, rows);
+        for (const char* name : {"gemm_nt_q_iqr_m64", "gemm_nt_q_iqr_tiled"}) {
+            const auto& lane_row = library.row(name);
+            for (unsigned bits : {3u, 4u, 5u}) for (int run : {128, 256}) for (bool grouped : {false, true}) {
+                if (grouped && bits == 3) continue;   /* libhalo builds the bf16 form from 4 bits */
+                for (int rows : {1, 2, 5, 16, 17, 64, 65, 130})
+                    differential(lane_row, queue.stream, bits, run, grouped, rows, true);
+            }
+        }
+        std::printf("lane differential: %d/%d cases failed\n", lane_failures, lane_cases);
+        if (lane_failures) throw std::runtime_error(std::to_string(lane_failures) + " of "
+            + std::to_string(lane_cases) + " IQR lane-layout differential cases outside the bound");
+        std::puts("passed IQR lane-layout differential cases");
         std::printf("passed 24 dense IQR differential cases on %s\n", props.name);
         return 0;
     }
