@@ -428,6 +428,17 @@ if(TARGET nemotronh_test)
   target_compile_definitions(nemotronh_test PRIVATE RAD_ARCH_HAVE_GGML=1)
 endif()
 
+# gguf_pair_test holds a produced .rad to the GGUF it was converted from, byte for byte. The run is
+# optional (RAD_GGUF_PAIR names the pair) and long -- a 100+ GiB pair takes hours -- so it
+# is `slow`: the fast tier never waits on it, `ctest -L slow` runs it alone, and its entry allows
+# the whole run (a day) with the CPU budget off.
+if(TEST gguf_pair_test)
+  set_tests_properties(gguf_pair_test PROPERTIES
+    LABELS "unit;slow"
+    TIMEOUT 86400
+    ENVIRONMENT "${RAD_TEST_ENV};RAD_TEST_CPU_BUDGET=0")
+endif()
+
 # ================================================================== perf_ cases
 #
 # A case named perf_... asserts a wall-clock cost, which tests running beside it would distort. The
