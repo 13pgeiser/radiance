@@ -476,6 +476,8 @@ static void check_shapes() {
         { "gate_had_quant_i8g", { PI("M", 8), PI("n", 512), PI("group", 256), PS("dtype", "bf16") } },
         { "rmsnorm_had_quant_i8g", { PI("M", 8), PI("n", 5120), PF("eps", 1e-6), PI("group", 128),
                                      PS("dtype", "bf16") } },
+        { "rmsnorm_had_quant_i8g", { PI("M", 8), PI("n", 5120), PF("eps", 1e-6), PI("group", 256),
+                                     PS("dtype", "bf16") } },
         { "gated_quant_fp8", { PI("M", 8), PI("n", 11008), PI("group", 128), PS("dtype", "bf16"),
                                PS("act", "silu") } },
         { "dequant", { PI("M", 11008), PI("n", 4096), PI("group", 128),
@@ -4372,22 +4374,26 @@ static void check_rms_had_numerics() {
     auto pf = [](const char* k, double v) { return RadParam{ k, RAD_P_F64, 0, 0, nullptr, v }; };
     const double eps = 1e-6;
 
-    /* 12288 runs past the prefetched groups (n > 8192); 2560 and 12288 take a bf16 gain. */
-    for (long long n : { 384LL, 2560LL, 5120LL, 12288LL })
+    /* 12288 runs past the prefetched groups (n > 8192); 2560 and 12288 take a bf16 gain. Both
+     * groups: 128 (one block a wave) and IQ8R's 256 (two blocks a wave, one scale). */
+    struct RN { long long n, grp; };
+    for (const RN& rn : { RN{384, 128}, RN{2560, 128}, RN{5120, 128}, RN{12288, 128},
+                          RN{512, 256}, RN{2560, 256}, RN{5120, 256}, RN{12288, 256} })
     for (int resid = 0; resid < 2; ++resid)
     for (double wadd : { 0.0, 1.0 }) {
-        const long long M = 5, G = n / 128;
+        const long long n = rn.n, GW = rn.grp;
+        const long long M = 5, G = n / GW;
         char what[128];
         const bool wbf = n == 2560 || n == 12288;
         const uint32_t wdt = wbf ? RAD_BF16 : RAD_F32;
-        std::snprintf(what, sizeof(what), "n %lld, %s, wadd %g, %s gain", n,
+        std::snprintf(what, sizeof(what), "n %lld, group %lld, %s, wadd %g, %s gain", n, GW,
                       resid ? "residual" : "no residual", wadd, wbf ? "bf16" : "f32");
         std::vector<uint16_t> x((size_t)(M * n)), r((size_t)(M * n));
         std::vector<float> w((size_t)n);
         for (size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(rnd() * ((i % 89) == 0 ? 30.0f : 2.0f));
         for (size_t i = 0; i < r.size(); ++i) r[i] = f32_to_bf16(rnd() * 4.0f);
         for (size_t i = 0; i < w.size(); ++i) w[i] = 0.5f + rnd();
-        if (!resid) for (long long i = 0; i < 128; ++i) x[(size_t)(2 * n + 128 + i)] = 0;   /* a zero group */
+        if (!resid) for (long long i = 0; i < GW; ++i) x[(size_t)(2 * n + GW + i)] = 0;   /* a zero group */
         Dev dv;
         void* dx = dv.put(x.data(), x.size() * 2);
         std::vector<uint16_t> wb(w.size());
@@ -4422,7 +4428,7 @@ static void check_rms_had_numerics() {
         if (rc == 0) {
             RadTensor t[3] = { dense(dy0, RAD_BF16, M, n), dense(dq0, RAD_I8, M, n),
                                dense(ds0, RAD_F32, M, G) };
-            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", GW), ps("dtype", "bf16") };
             RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
             rc = qfn(&a, nullptr);
         }
@@ -4433,7 +4439,7 @@ static void check_rms_had_numerics() {
                                resid ? dense(dr1, RAD_BF16, M, n) : none, vec(dw, wdt, n),
                                dense(dq1, RAD_I8, M, n), dense(ds1, RAD_F32, M, G),
                                dense(dy1, RAD_BF16, M, n) };
-            std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), pi("group", 128),
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), pi("group", GW),
                                         ps("dtype", "bf16"), pf("wadd", wadd) };
             RadArgs a{ t, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
             rc = ffn(&a, nullptr);
@@ -4460,17 +4466,20 @@ static void check_rms_had_numerics() {
     {   /* a row the norm folds in one wave is refused, not run on another partition */
         Dev dv;
         const long long M = 1, n = 256;
-        RadTensor none{};
-        none.dtype = RAD_BF16;
-        RadTensor t[6] = { dense(dv.put(nullptr, n * 2), RAD_BF16, M, n), none,
-                           vec(dv.put(nullptr, n * 4), RAD_F32, n),
-                           dense(dv.put(nullptr, n), RAD_I8, M, n),
-                           dense(dv.put(nullptr, 8), RAD_F32, M, 2), none };
-        std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), pi("group", 128),
-                                    ps("dtype", "bf16") };
-        RadArgs a{ t, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
-        const int rc = ffn(&a, nullptr);
-        if (rc != 0) ok("n 256 is refused (rc %d)", rc); else fail("n 256 was accepted");
+        for (long long gg : { 128LL, 256LL }) {
+            RadTensor none{};
+            none.dtype = RAD_BF16;
+            RadTensor t[6] = { dense(dv.put(nullptr, n * 2), RAD_BF16, M, n), none,
+                               vec(dv.put(nullptr, n * 4), RAD_F32, n),
+                               dense(dv.put(nullptr, n), RAD_I8, M, n),
+                               dense(dv.put(nullptr, 8), RAD_F32, M, n / gg), none };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), pi("group", gg),
+                                        ps("dtype", "bf16") };
+            RadArgs a{ t, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const int rc = ffn(&a, nullptr);
+            if (rc != 0) ok("n 256 at group %lld is refused (rc %d)", gg, rc);
+            else fail("n 256 at group %lld was accepted", gg);
+        }
     }
 #endif
 }

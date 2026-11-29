@@ -1,6 +1,6 @@
 /* r3d_rmsnorm_had_quant_i8g.hip -- rmsnorm_had_quant_i8g: the RMS norm, a 128-wide block Hadamard
  * and the per-(row, 128) int8 quantiser in one dispatch, optionally with the residual add in front
- * (the fused_add_rms_norm form).
+ * (the fused_add_rms_norm form), or IQ8R's 256 (two blocks a wave, one scale per pair).
  *
  * The norm in front of an int8 trunk linear stored rotated (i8a8h). Unfused it is rmsnorm then
  * had_quant_act_i8g, and this is byte-identical to that pair:
@@ -94,30 +94,38 @@ __device__ __forceinline__ void gain4(const void* w, uint32_t at, float* gw) {
     }
 }
 
-/* One 128-wide group: the norm output (rounded to bf16 as the standalone norm stores it), the
- * rotation, the absmax and the codes. A lane owns four contiguous columns. DPP: the lane
- * exchanges are r3d_fwht_wave's and r3d_xor_lane's, for call sites that are straight-line code
- * (no loop around them; see the top); otherwise __shfl_xor. The sums are the same. */
-template <bool DPP>
-__device__ __forceinline__ void norm_group(const uint16_t* ybuf, const float* gw, float s2,
+/* One scale group of SUB 128-wide blocks: each block's norm output (rounded to bf16 as the
+ * standalone norm stores it) rotated on its own, ONE absmax over the blocks, and the codes. A lane
+ * owns four contiguous columns of each block. DPP: the lane exchanges are r3d_fwht_wave's and
+ * r3d_xor_lane's, for call sites that are straight-line code (no loop around them; see the top);
+ * otherwise __shfl_xor. The sums are the same. */
+template <bool DPP, uint32_t SUB>
+__device__ __forceinline__ void norm_group(const uint16_t* ybuf, const float (*gw)[kVpl], float s2,
                                            float wadd, uint32_t g, int lane, uint16_t* yr,
                                            uint8_t* qr, float* sr) {
-    const uint32_t at = g * kHad + (uint32_t)lane * kVpl;
-    uint16_t h[kVpl];
-    float v[kVpl];
+    uint32_t at[SUB];
+    uint16_t hh[SUB][kVpl];
+    float v[SUB][kVpl];
 #pragma unroll
-    for (int j = 0; j < kVpl; ++j) {
-        h[j] = f32_to_bf16(bf2f(ybuf[at + j]) * s2 * (gw[j] + wadd));
-        v[j] = bf2f(h[j]);
-    }
-    if (yr) {
+    for (uint32_t h = 0; h < SUB; ++h) {
+        at[h] = (g * SUB + h) * kHad + (uint32_t)lane * kVpl;
 #pragma unroll
-        for (int j = 0; j < kVpl; ++j) yr[at + j] = h[j];
+        for (int j = 0; j < kVpl; ++j) {
+            hh[h][j] = f32_to_bf16(bf2f(ybuf[at[h] + j]) * s2 * (gw[h][j] + wadd));
+            v[h][j] = bf2f(hh[h][j]);
+        }
+        if (yr) {
+#pragma unroll
+            for (int j = 0; j < kVpl; ++j) yr[at[h] + j] = hh[h][j];
+        }
+        if (DPP) r3d_fwht_wave<kHad>(v[h], lane); else fwht128(v[h], lane);
     }
-    if (DPP) r3d_fwht_wave<kHad>(v, lane); else fwht128(v, lane);
     float m = 0.0f;
 #pragma unroll
-    for (int j = 0; j < kVpl; ++j) m = fmaxf(m, fabsf(v[j]));
+    for (uint32_t h = 0; h < SUB; ++h) {
+#pragma unroll
+        for (int j = 0; j < kVpl; ++j) m = fmaxf(m, fabsf(v[h][j]));
+    }
     if (DPP) {
         m = fmaxf(m, r3d_xor_lane<16>(m));
         m = fmaxf(m, r3d_xor_lane<8>(m));
@@ -131,17 +139,20 @@ __device__ __forceinline__ void norm_group(const uint16_t* ybuf, const float* gw
     const float sc = m > 0.0f ? m * (1.0f / kTopI8) : 1.0f;   /* libref's q8_group */
     const float inv = 1.0f / sc;
     if (lane == 0) sr[g] = sc;
-    uint32_t word = 0;
 #pragma unroll
-    for (int j = 0; j < kVpl; ++j)
-        word |= (uint32_t)(uint8_t)f32_to_i8_rtne(clamp_top(v[j] * inv)) << (8 * j);
-    *(uint32_t*)(qr + at) = word;   /* row-major */
+    for (uint32_t h = 0; h < SUB; ++h) {
+        uint32_t word = 0;
+#pragma unroll
+        for (int j = 0; j < kVpl; ++j)
+            word |= (uint32_t)(uint8_t)f32_to_i8_rtne(clamp_top(v[h][j] * inv)) << (8 * j);
+        *(uint32_t*)(qr + at[h]) = word;   /* row-major */
+    }
 }
 
 /* A wave's first kPre groups have their gains loaded before pass one, so those loads overlap it. */
 constexpr uint32_t kPreCols = 8192;   // n <= 8192 is wholly prefetched
 
-template <bool WF32, bool RES, uint32_t NW>
+template <bool WF32, bool RES, uint32_t NW, uint32_t SUB>
 __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8g_kernel(
     const uint16_t* __restrict__ x, uint16_t* res, const void* __restrict__ w,
     uint8_t* __restrict__ q, float* __restrict__ S, uint16_t* yo, uint32_t n, uint32_t ngrp,
@@ -149,18 +160,22 @@ __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8
     uint32_t s_ld) {
     extern __shared__ uint16_t ybuf[];
     __shared__ float l2[NW];
-    constexpr uint32_t kWaves = NW, kPre = kPreCols / kHad / NW;
+    constexpr uint32_t kWaves = NW, kPre = kPreCols / (kHad * SUB) / NW;
     const uint32_t row = blockIdx.x;
     const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
     uint16_t* rr = RES ? res + (size_t)row * r_ld : nullptr;
     uint16_t* yr = yo ? yo + (size_t)row * y_ld : nullptr;
     const int lane = (int)(threadIdx.x & 31);
     const uint32_t wv = threadIdx.x >> 5;
-    float gpre[kPre][kVpl];
+    float gpre[kPre][SUB][kVpl];
 #pragma unroll
     for (uint32_t it = 0; it < kPre; ++it) {
         const uint32_t g = wv + it * kWaves;
-        if (g < ngrp) gain4<WF32>(w, g * kHad + (uint32_t)lane * kVpl, gpre[it]);
+        if (g < ngrp) {
+#pragma unroll
+            for (uint32_t h = 0; h < SUB; ++h)
+                gain4<WF32>(w, (g * SUB + h) * kHad + (uint32_t)lane * kVpl, gpre[it][h]);
+        }
     }
 
     // ---- the residual sum (stored), and the norm's sum of squares over it. Four strides are
@@ -198,19 +213,21 @@ __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8
 
     R3D_BARRIER();   // every column's sum is in LDS before any wave reads another thread's
 
-    // ---- per 128-wide group (norm_group). The norm output is elementwise once the scale is
-    // known, so this partition gives the same bytes as the standalone norm's.
+    // ---- per scale group (norm_group). The norm output is elementwise once the scale is known, so
+    // this partition gives the same bytes as the standalone norm's.
     uint8_t* qr = q + (size_t)row * q_ld;
     float* sr = S + (size_t)row * s_ld;
 #pragma unroll
     for (uint32_t it = 0; it < kPre; ++it) {
         const uint32_t g = wv + it * kWaves;
-        if (g < ngrp) norm_group<true>(ybuf, gpre[it], s2, wadd, g, lane, yr, qr, sr);
+        if (g < ngrp) norm_group<true, SUB>(ybuf, gpre[it], s2, wadd, g, lane, yr, qr, sr);
     }
     for (uint32_t g = wv + kPre * kWaves; g < ngrp; g += kWaves) {
-        float gw[kVpl];
-        gain4<WF32>(w, g * kHad + (uint32_t)lane * kVpl, gw);
-        norm_group<false>(ybuf, gw, s2, wadd, g, lane, yr, qr, sr);
+        float gw[SUB][kVpl];
+#pragma unroll
+        for (uint32_t h = 0; h < SUB; ++h)
+            gain4<WF32>(w, (g * SUB + h) * kHad + (uint32_t)lane * kVpl, gw[h]);
+        norm_group<false, SUB>(ybuf, gw, s2, wadd, g, lane, yr, qr, sr);
     }
 }
 
@@ -236,9 +253,11 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
     if ((rs && rs->rank != 2) || (y && y->rank != 2)) return R3D_NO(RAD_E_SHAPE);
 
     const long long M = x->shape[0], n = x->shape[1];
-    if (r3d_geti_or(a, "group", 128) != 128) return R3D_NO(RAD_E_SHAPE);   // IQ8R's 256: not here
-    if (M <= 0 || n <= (long long)kFold || n % kHad) return R3D_NO(RAD_E_SHAPE);   // see the top
-    const long long G = n / kHad;
+    const long long grp = r3d_geti_or(a, "group", 128);
+    if (grp != 128 && grp != 256) return R3D_NO(RAD_E_SHAPE);
+    if (M <= 0 || n <= (long long)kFold || n % grp) return R3D_NO(RAD_E_SHAPE);   // see the top
+    const long long G = n / grp;
+    const bool w2 = grp == 256;
     if (r3d_numel(w) != n) return R3D_NO(RAD_E_SHAPE);
     if ((uintptr_t)r3d_p(w) & (w->dtype == RAD_F32 ? 15 : 7)) return R3D_NO(RAD_E_STRIDE);
     if (q->shape[0] != M || q->shape[1] != n) return R3D_NO(RAD_E_SHAPE);
@@ -278,10 +297,14 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
     dim3 grid((unsigned)M), blk((wide ? kMaxWaves : kFold / kWave) * kWave);
 #define RHQ(WF_, RS_)                                                                            \
     do {                                                                                         \
-        if (wide) RHQ_(WF_, RS_, kMaxWaves); else RHQ_(WF_, RS_, kFold / kWave);                 \
+        if (wide) {                                                                              \
+            if (w2) RHQ_(WF_, RS_, kMaxWaves, 2); else RHQ_(WF_, RS_, kMaxWaves, 1);             \
+        } else {                                                                                 \
+            if (w2) RHQ_(WF_, RS_, kFold / kWave, 2); else RHQ_(WF_, RS_, kFold / kWave, 1);     \
+        }                                                                                        \
     } while (0)
-#define RHQ_(WF_, RS_, NW_)                                                                      \
-    R3D_KLAUNCH_S(R3D_KNAME(rmsnorm_had_quant_i8g_kernel<WF_, RS_, NW_>), grid, blk, lds,        \
+#define RHQ_(WF_, RS_, NW_, SUB_)                                                                \
+    R3D_KLAUNCH_S(R3D_KNAME(rmsnorm_had_quant_i8g_kernel<WF_, RS_, NW_, SUB_>), grid, blk, lds, \
                   (hipStream_t)s, xptr, rptr, wv, qptr, sptr, yptr, (uint32_t)n, (uint32_t)G,    \
                   eps, wadd, (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)qp,             \
                   (uint32_t)sp)

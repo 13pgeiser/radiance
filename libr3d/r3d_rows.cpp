@@ -1562,6 +1562,8 @@ static const RadConstraint cRmsHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("gr
 /* IQ8R's group (15a-15e): the rotated int8 producers at one scale per 256 columns. */
 static const RadConstraint cHadQuantI8gWide[] = { C_IN("dtype", "bf16"), C_EQ("group", 256),
                                                   C_DIV("n", 256) };
+static const RadConstraint cRmsHadQuantI8gWide[] = { C_IN("dtype", "bf16"), C_EQ("group", 256),
+                                                     C_DIV("n", 256), C_GE("n", 512) };
 /* Not `C_IN("act", "silu sigmoid")`: `act` is optional on the op (a graph may carry libref's
  * integer `mode` instead, and libref defaults to silu), so a band with neither would match no row.
  * The shim reads `act`, then `mode`, then defaults to silu, and refuses gelu, which this unit has no
@@ -2409,6 +2411,20 @@ static const RadKernelInfo kKernels[] = {
   "scale per (row, 128), optional bf16 out holding the UNROTATED norm output",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRmsHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r3d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_rmsnorm_had_quant_i8g },
+
+{ "rmsnorm_had_quant_iq8r", "rmsnorm_had_quant_i8g", "quant",
+  "the RMS norm, then IQ8R's group-256 int8 quantiser in one dispatch: each 128-wide half of a "
+  "256-column group rotated on its own, one int8 scale for the pair, optionally with the residual "
+  "add in front",
+  "n a multiple of 256 and over 256, group 256; as rmsnorm_had_quant_i8g, a wave taking both "
+  "halves of a group (DPP in the straight-line prefetched groups, __shfl_xor in the loop); "
+  "byte-identical to add + rmsnorm + had_quant_act_i8g at group 256",
+  "bf16 x and optional residual (inout, may alias out_bf16), weight, int8 codes (row-major), f32 "
+  "scale per (row, 256 columns), optional bf16 out holding the UNROTATED norm output",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cRmsHadQuantI8gWide), NOTUNE,
   nullptr, nullptr, r3d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r3d_shape_rmsnorm_had_quant_i8g },
 
