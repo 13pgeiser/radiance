@@ -116,6 +116,9 @@ static const RadOperandSpec oUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_
 static const RadParamSpec pMulWeight[] = {
     P_INT("M"), P_INT("n"), P_STR("dtype"), P_INTO("scalar"),
 };
+/* `round` 0 keeps the lists and the arithmetic in f32 (default 1, bf16 lists and roundings). */
+static const RadParamSpec pChanAffine[] = { P_INT("M"), P_INT("n"), P_STR("mul"), P_STR("add"),
+                                            P_STR("mode"), P_STR("dtype"), P_INTO("round") };
 static const RadOperandSpec oMulWeight[] = {
     { "x", RAD_OPD_IN,     0 },
     { "w", RAD_OPD_WEIGHT, 0 },
@@ -765,6 +768,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("mul_weight", pMulWeight, oMulWeight,
            "y = x * w, `w` a WEIGHT of one element (a scalar for the whole output) or of one row "
            "(broadcast down the rows): a learned gain on an activation. f32 product, rounded once."),
+    SCHEMA("chan_affine", pChanAffine, oUnary,
+           "a per-channel affine from two parameter lists of n values; `round` 0 keeps the lists "
+           "and the arithmetic in f32, rounded once into y."),
     SCHEMA("act_mul", pActMul, oBinary,
            "y = act(a) * b over two [M, n] operands, `act` naming silu, gelu (the exact erf form), "
            "gelu_tanh, sigmoid or quick_gelu. The feed-forward's gated middle."),
@@ -1357,6 +1363,9 @@ static const RadConstraint cF32Row[]   = { C_IN("dtype", "f32"), C_DIV("n", 2) }
  * read off the operand, so the constraint only pins the activation's dtype. */
 static const RadConstraint cMulWeightBf16[] = { C_IN("dtype", "bf16") };
 static const RadConstraint cMulWeightF32[]  = { C_IN("dtype", "f32") };
+/* The two lists are kernel arguments, 64 floats each at most (r3d_chan_affine.hip). */
+static const RadConstraint cGenAffine[]    = { C_IN("dtype", "bf16"), C_LE("n", 64) };
+static const RadConstraint cGenAffineF32[] = { C_IN("dtype", "f32"), C_LE("n", 64) };
 static const RadConstraint cNormBf16[] = { C_IN("dtype", "bf16"), C_DIV("n", 2),
                                            C_GE("n", 2) };
 static const RadConstraint cNormF32[]  = { C_IN("dtype", "f32"), C_DIV("n", 2), C_GE("n", 2) };
@@ -1876,6 +1885,24 @@ static const RadKernelInfo kKernels[] = {
   ROW(cMulWeightF32), NOTUNE,
   nullptr, nullptr, r3d_rad_mul_weight, nullptr, nullptr, nullptr,
   r3d_shape_mul_weight },
+
+{ "chan_affine_bf16", "chan_affine", "elem",
+  "a per-channel affine from parameter lists; `round` 0 keeps the lists and arithmetic f32",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGenAffine), NOTUNE,
+  nullptr, nullptr, r3d_rad_chan_affine, nullptr, nullptr, nullptr,
+  r3d_shape_chan_affine },
+
+{ "chan_affine_f32", "chan_affine", "elem",
+  "a per-channel affine from parameter lists over f32 rows (an f32 latent denormalised)",
+  "any M, row pitches honoured",
+  "f32",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGenAffineF32), NOTUNE,
+  nullptr, nullptr, r3d_rad_chan_affine, nullptr, nullptr, nullptr,
+  r3d_shape_chan_affine },
 
 /* The casts, one row per pair the engine issues. bf16 to f32 and back is the residual stream's
  * width change; i64 to f32 is a position table read by a rotary; the integer pairs move token ids

@@ -129,6 +129,8 @@ int r3d_rad_scale         (const RadArgs* a, RadStream s);
 int r3d_rad_fill          (const RadArgs* a, RadStream s);
 int r3d_rad_iota          (const RadArgs* a, RadStream s);
 int r3d_rad_cu_repeat     (const RadArgs* a, RadStream s);
+/* --- r3d_chan_affine.hip --- */
+int r3d_rad_chan_affine   (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
 int r3d_rad_ministral_rope(const RadArgs* a, RadStream s);
 int r3d_ministral_init(const RadParam* p, int n, int, int, void** out);
@@ -301,6 +303,7 @@ int r3d_shape_sigmoid         (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_softmax         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_scale           (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mul_weight      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_chan_affine     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_fill            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_cu_repeat       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

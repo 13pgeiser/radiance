@@ -381,6 +381,14 @@ static void check_shapes() {
         { "mul", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16") } },
         { "mul_weight", { PI("M", 8), PI("n", 4096), PS("dtype", "bf16"), PI("scalar", 0) } },
         { "mul_weight", { PI("M", 8), PI("n", 4096), PS("dtype", "f32"), PI("scalar", 0) } },
+        { "chan_affine", { PI("M", 8), PI("n", 8),
+                           PS("mul", "0.5 1.25 -2 0.75 1.5 0.25 -1.5 2"),
+                           PS("add", "0 0.125 -0.25 0.5 0.75 -1 0.375 -0.5"),
+                           PS("mode", "fma"), PS("dtype", "bf16"), PI("round", 1) } },
+        { "chan_affine", { PI("M", 8), PI("n", 8),
+                           PS("mul", "0.5 1.25 -2 0.75 1.5 0.25 -1.5 2"),
+                           PS("add", "0 0.125 -0.25 0.5 0.75 -1 0.375 -0.5"),
+                           PS("mode", "inv"), PS("dtype", "f32"), PI("round", 0) } },
         { "act_mul", { PI("M", 8), PI("n", 11008), PS("act", "silu"), PS("dtype", "bf16") } },
         { "silu", { PI("M", 8), PI("n", 11008), PS("dtype", "bf16") } },
         { "gelu", { PI("M", 8), PI("n", 11008), PS("dtype", "bf16") } },
@@ -3439,6 +3447,105 @@ static void check_mul_weight_numerics() {
 #endif
 }
 
+/* ---- chan_affine, by value --------------------------------------------------------------------
+ * Two rows, y = x*mul[c] + add[c] (`fma`) or (x - add[c])/mul[c] (`inv`), the lists parsed from
+ * string params into up to 64 channels. libref's `chan_affine` parses the same strings and does the
+ * same roundings (the lists and the first result in bf16 with `round` 1, all f32 with 0), so its
+ * output on the same operands is the oracle: byte for byte over n = 1, 16, 64, M = 1, 5, 33, both
+ * modes, both `round` settings and both rows. */
+static void check_chan_affine_numerics() {
+    std::printf("== chan_affine, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: chan_affine is not run");
+#else
+    using namespace moenum;
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_chan_affine");
+    if (!fn) { fail("r3d_rad_chan_affine is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* k = ra(i);
+        if (k && k->op && !std::strcmp(k->op, "chan_affine") && k->launch) rk = k;
+    }
+    if (!rk) { skip("the reference declares no chan_affine launch"); dlclose(h); return; }
+
+    struct C { long long M, n; const char* mode; int rnd; bool f32; };
+    for (const C& c : { C{ 1, 1, "fma", 1, false },   C{ 1, 1, "inv", 1, false },
+                        C{ 1, 16, "fma", 1, false },  C{ 1, 16, "inv", 0, false },
+                        C{ 5, 16, "fma", 0, false },  C{ 5, 16, "inv", 1, false },
+                        C{ 5, 64, "fma", 1, false },  C{ 33, 64, "inv", 0, false },
+                        C{ 33, 64, "fma", 0, false }, C{ 33, 1, "inv", 1, false },
+                        C{ 1, 1, "fma", 1, true },    C{ 1, 1, "inv", 0, true },
+                        C{ 1, 16, "fma", 0, true },   C{ 1, 16, "inv", 1, true },
+                        C{ 5, 16, "fma", 1, true },   C{ 5, 16, "inv", 0, true },
+                        C{ 5, 64, "fma", 0, true },   C{ 33, 64, "inv", 1, true },
+                        C{ 33, 64, "fma", 1, true },  C{ 33, 1, "inv", 0, true } }) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "chan_affine M %lld n %lld, %s, round %d, %s",
+                      c.M, c.n, c.mode, c.rnd, c.f32 ? "f32" : "bf16");
+        const long long xn = c.M * c.n;
+        const size_t eb = c.f32 ? 4 : 2;
+        std::vector<uint8_t> xh((size_t)xn * eb);
+        for (long long i = 0; i < xn; ++i) {
+            const float v = (float)(((i * 37) % 101) - 50) / 37.0f;
+            if (c.f32) ((float*)xh.data())[i] = v;
+            else       ((uint16_t*)xh.data())[i] = f32_to_bf16(v);
+        }
+        /* Fixed decimals, the mul never zero so `inv` divides. */
+        std::string mul, add;
+        char buf[32];
+        for (long long ch = 0; ch < c.n; ++ch) {
+            const double mv = ch % 7 == 3 ? -2.0 : 0.5 + (double)(ch % 5) * 0.25;
+            std::snprintf(buf, sizeof(buf), "%s%.4f", ch ? " " : "", mv);
+            mul += buf;
+            std::snprintf(buf, sizeof(buf), "%s%.4f", ch ? " " : "",
+                          (double)(((ch * 3) % 11) - 5) * 0.125);
+            add += buf;
+        }
+        std::vector<RadParam> p = { pi("M", c.M), pi("n", c.n), ps("mul", mul.c_str()),
+                                    ps("add", add.c_str()), ps("mode", c.mode),
+                                    ps("dtype", c.f32 ? "f32" : "bf16"), pi("round", c.rnd) };
+        const uint32_t dt = c.f32 ? RAD_F32 : RAD_BF16;
+        auto make = [&](Dev& dv, RadTensor* t) {
+            t[0] = dense(dv.put(xh.data(), xh.size()), dt, c.M, c.n);
+            std::vector<uint8_t> yh((size_t)xn * eb, 0x5a);
+            t[1] = dense(dv.put(yh.data(), yh.size()), dt, c.M, c.n);
+        };
+        Dev d1, d2;
+        RadTensor t1[2], t2[2];
+        make(d1, t1); make(d2, t2);
+        RadArgs a1{ t1, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int ret = fn(&a1, nullptr);
+        hipDeviceSynchronize();
+        if (ret != 0) { fail("%s: the launch returned %d", what, ret); continue; }
+        RadArgs a2{ t2, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = rk->launch(&a2, nullptr);
+        if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+        const size_t ybytes = (size_t)xn * eb;
+        std::vector<uint8_t> got(ybytes), want(ybytes);
+        hipMemcpy(got.data(), t1[1].data, ybytes, hipMemcpyDeviceToHost);
+        hipMemcpy(want.data(), t2[1].data, ybytes, hipMemcpyDeviceToHost);
+        if (!std::memcmp(got.data(), want.data(), ybytes)) { ok("%s: exact", what); continue; }
+        long long first = -1;
+        for (long long i = 0; i < xn && first < 0; ++i) {
+            const uint32_t a = c.f32 ? ((const uint32_t*)got.data())[i] : ((const uint16_t*)got.data())[i];
+            const uint32_t b = c.f32 ? ((const uint32_t*)want.data())[i] : ((const uint16_t*)want.data())[i];
+            if (a != b) first = i;
+        }
+        fail("%s: the first of %lld differs at %lld", what, xn, first);
+    }
+    dlclose(h);
+#endif
+}
+
 /* ---- iota, by value ----------------------------------------------------------------------------
  * The row writes an i32 range. libref's iota is the oracle: the same params, its host kernel, and
  * the two vectors compared byte for byte (the op has no rounding), over n at one element, a
@@ -4173,6 +4280,7 @@ int main(int argc, char** argv) {
         check_rope_numerics();
         check_index_ops_numerics();
         check_mul_weight_numerics();
+        check_chan_affine_numerics();
         check_gemm_nt_bias_numerics();
     check_attn_depth();
         check_i8a8_numerics();

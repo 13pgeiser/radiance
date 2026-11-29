@@ -196,6 +196,15 @@ int r3d_shape_mul_weight(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R3D_PICK(list);
 }
 
+/* chan_affine: y = x * mul[c] + add[c] per channel c < n, the lists string params. Both operands
+ * are [M, n] of the one dtype. */
+int r3d_shape_chan_affine(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n) };  /* x, y */
+    R3D_PICK(list);
+}
+
 /* x -> y, one dtype to another. Operand dtypes come from `from` and `to`; an unparseable spelling
  * falls back to f32, the widest it could mean. */
 int r3d_shape_cast(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

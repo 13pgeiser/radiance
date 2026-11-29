@@ -50,6 +50,8 @@ set(R3D_UNITS
   "r3d_rounded_rope|"
   # Integer index sequences: iota's arithmetic range over i32 elements.
   "r3d_index_ops|"
+  # The per-channel affine from two parameter lists (a latent denormalisation).
+  "r3d_chan_affine|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
   "r3d_sample_pre_f32|"
