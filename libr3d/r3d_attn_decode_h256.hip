@@ -1155,9 +1155,9 @@ void r3dh_attn_splitkv_combine_gq_kernel(const HaloArgs a, int splits, int tile,
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ>(a, splits, tile, gq);
 }
 
-// The gated merges are instantiated by the bs4 and gqa12 units that include this body rather than by
-// this unit (no BS-16 h256/gqa6 gq row exists); compile-check them here so a change to the body
-// cannot break those units silently. Taking a kernel template's address instantiates it.
+// The gated merges are instantiated by the bs4 and gqa12 units that include this body and by this
+// unit's own ghq rows below; compile-check them here too so a change to the body cannot break those
+// units silently. Taking a kernel template's address instantiates it.
 __attribute__((used)) static void* const kHaloGqInst[] = {
     (void*)&r3dh_attn_splitkv_combine_vec_gq_kernel<256, 4, 1, 2, 0, 1>,
     (void*)&r3dh_attn_splitkv_combine_vec_gq_kernel<256, 4, 1, 2, 0, 2>,
@@ -1469,4 +1469,88 @@ extern "C" int r3d_rad_attn_decode_h256_gqa8_i8(const RadArgs* a, RadStream s) {
     const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r, A_I8_ROW);
     if (rc != RAD_OK) return rc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}
+
+/* ---- attn_paged_gate_had_quant: attn_paged's eight operands, then the gate, the codes of the
+ * rotated domain and their per-128-column scales. A gated row's merge row is one (token, head) pair,
+ * so the gate is a [T, n_head, head_dim] view of the [q|gate] projection whose (token, head) rows are
+ * one pitch apart when the view narrowed the last axis alone (gate_quant_fp8's test, repeated here
+ * because this unit does not link that unit). */
+enum { AP_GQ_G = AP_OUT + 1, AP_GQ_Q, AP_GQ_S };
+
+[[maybe_unused]] static long long gq_row_pitch(const RadTensor* t, long long width) {
+    if (!t || t->rank < 1) return -1;
+    if (t->shape[t->rank - 1] != width) return r3dh_contig(t) ? width : -1;
+    if (t->stride[t->rank - 1] != 1) return -1;
+    if (t->rank == 1) return width;
+    for (int i = (int)t->rank - 2; i >= 1; --i)
+        if (t->stride[i - 1] != t->shape[i] * t->stride[i]) return -1;
+    return t->stride[t->rank - 2];
+}
+
+/* The gate/codes/scales operands, validated as gate_quant_fp8 validates them: a bf16 gate, int8
+ * codes (the rotated domain: attn_paged_gate_had_quant), f32 scales, act sigmoid, a scale group of
+ * 128. */
+[[maybe_unused]] static int gate_had_quant_args(const RadArgs* a, const HaloArgs& r,
+                                                HaloGateQuant* gq) {
+    const RadTensor* g = r3dh_opt(a, AP_GQ_G);
+    const RadTensor* q = r3dh_opt(a, AP_GQ_Q);
+    const RadTensor* s = r3dh_opt(a, AP_GQ_S);
+    if (!g || !q || !s) return R3DH_NO(RAD_E_INVAL);
+    if (g->dtype != RAD_BF16 || q->dtype != RAD_I8 || s->dtype != RAD_F32)
+        return R3DH_NO(RAD_E_DTYPE);
+    const char* act = r3dh_gets(a, "act");
+    if (!act || std::strcmp(act, "sigmoid")) return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (r3dh_geti_or(a, "group", kHaloGqGroup) != kHaloGqGroup) return R3DH_NO(RAD_E_SHAPE);
+    const long long n = r.head_dim;
+    if (n % kHaloGqGroup) return R3DH_NO(RAD_E_SHAPE);
+    const long long nkb  = n / kHaloGqGroup;
+    const long long rows = (long long)r3dh_q_total(r) * r.q_heads;
+    if (r3dh_numel(g) < rows * n || r3dh_numel(q) < rows * n || r3dh_numel(s) < rows * nkb)
+        return R3DH_NO(RAD_E_SHAPE);
+    const long long gp = gq_row_pitch(g, n), qp = gq_row_pitch(q, n),
+                    sp = gq_row_pitch(s, nkb);
+    if (gp < 0 || qp < 0 || sp < 0) return R3DH_NO(RAD_E_STRIDE);
+    /* The vector merge reads a lane's gate in one 16-byte access and stores its codes in one 8-byte
+     * access. */
+    if ((r3dh_addr(g) & 15) || (gp % 8) || (r3dh_addr(q) & 7) || (qp % 8))
+        return R3DH_NO(RAD_E_STRIDE);
+    gq->g    = (const uint16_t*)r3dh_addr(g);
+    gq->q    = (uint8_t*)r3dh_addr(q);
+    gq->s    = (float*)r3dh_addr(s);
+    gq->g_ld = (unsigned)gp;
+    gq->q_ld = (unsigned)qp;
+    gq->s_ld = (unsigned)sp;
+    gq->i8   = 1;
+    gq->rot  = 1;
+    return RAD_OK;
+}
+
+/* ---- the gated entry points: int8 cache, head_dim 256, block 16, out projection rotated ---- */
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i8_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_i8_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa6_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa8_i8_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
 }

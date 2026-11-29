@@ -4387,13 +4387,29 @@ static void check_attn_decode_h256_i8() {
     skip("built without HIP: attention is not run");
 #else
     using namespace moenum;
-    struct Case8 { const char* row; long long gqa, q_len, causal; };
+    auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
+    if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; };
     static const Case8 cases[] = {
-        { "attn_decode_h256_gqa6_i8", 6, 1, 1 }, { "attn_decode_h256_gqa6_i8", 6, 4, 1 },
-        { "attn_decode_h256_gqa6_i8", 6, 10, 1 },
-        { "attn_decode_h256_gqa8_i8", 8, 1, 1 }, { "attn_decode_h256_gqa8_i8", 8, 4, 1 },
-        { "attn_decode_h256_gqa8_i8", 8, 8, 1 }, { "attn_decode_h256_gqa8_i8", 8, 4, 0 },
-        { "attn_decode_h256_gqa8_i8", 8, 8, 0 },
+        { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
+        { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
+        { "attn_decode_h256_gqa6_i8", 6, 10, 1, "attn_decode_ghq_h256_gqa6_i8" },
+        { "attn_decode_h256_gqa8_i8", 8, 1, 1, "attn_decode_ghq_h256_gqa8_i8" },
+        { "attn_decode_h256_gqa8_i8", 8, 4, 1, "attn_decode_ghq_h256_gqa8_i8" },
+        { "attn_decode_h256_gqa8_i8", 8, 8, 1, "attn_decode_ghq_h256_gqa8_i8" },
+        { "attn_decode_h256_gqa8_i8", 8, 4, 0, nullptr },
+        { "attn_decode_h256_gqa8_i8", 8, 8, 0, nullptr },
+    };
+    /* Byte differences of two device buffers, with the first mismatching byte. */
+    auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {
+        std::vector<uint8_t> h0(bytes), h1(bytes);
+        hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost);
+        hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost);
+        long long d = 0;
+        *first = -1;
+        for (size_t i = 0; i < bytes; ++i)
+            if (h0[i] != h1[i]) { if (*first < 0) *first = (long long)i; ++d; }
+        return d;
     };
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -4402,6 +4418,14 @@ static void check_attn_decode_h256_i8() {
         for (int i = 0; i < rows(); ++i)
             if (row_at(i) && !std::strcmp(row_at(i)->name, cs.row)) k = row_at(i);
         if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const RadKernelInfo* kg = nullptr;
+        if (cs.ghq) {
+            for (int i = 0; i < rows() && !kg; ++i)
+                if (row_at(i) && !std::strcmp(row_at(i)->name, cs.ghq)) kg = row_at(i);
+            if (!kg || !kg->launch) { fail("%s is missing", cs.ghq); continue; }
+        }
+        bool gq_ok = true;
+        char gq_msg[256] = {};
         const long long hd = 256, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len, row = 2 * hd + 4;
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {
@@ -4486,6 +4510,71 @@ static void check_attn_decode_h256_i8() {
             std::vector<uint16_t> got(q.size());
             hipMemcpy(got.data(), t[7].data, got.size() * 2, hipMemcpyDeviceToHost);
             compare(what, ref, got, 5e-3);
+            if (kg) {
+                /* The fused row on the same inputs plus a gate; then gate_had_quant_i8g over the
+                 * plain row's out. Every output byte must agree. */
+                const long long grows = ql * nh, ng = hd / 128;
+                std::vector<uint16_t> gate((size_t)(grows * hd));
+                for (auto& v : gate) v = f32_to_bf16(draw(4.0f));
+                void* dgate = dv.put(gate.data(), gate.size() * 2);
+                void* dq8 = dv.put(nullptr, (size_t)(grows * hd));
+                void* dsc = dv.put(nullptr, (size_t)(grows * ng) * 4);
+                void* gout = dv.put(nullptr, q.size() * 2);
+                void* cq8 = dv.put(nullptr, (size_t)(grows * hd));
+                void* csc = dv.put(nullptr, (size_t)(grows * ng) * 4);
+                void* cout = dv.put(nullptr, q.size() * 2);
+                RadTensor gt[11] = {};
+                for (int o = 0; o < 8; ++o) gt[o] = t[o];
+                gt[7].data = gout;
+                gt[8] = dense(dgate, RAD_BF16, grows, hd);
+                gt[9] = dense(dq8, RAD_I8, grows, hd);
+                gt[10] = dense(dsc, RAD_F32, grows, ng);
+                std::vector<RadParam> gp = p;
+                gp.push_back(pi("group", 128));
+                gp.push_back(ps("act", "sigmoid"));
+                RadArgs ga{ gt, 11, gp.data(), (int)gp.size(), nullptr, 0, nullptr, 0, 1 };
+                ga.scratch = dv.put(nullptr, (size_t)bytes);   /* the plain row's bytes */
+                ga.scratch_bytes = bytes;
+                int rc2 = kg->launch(&ga, nullptr);
+                hipDeviceSynchronize();
+                int rc3 = -1;
+                if (rc2 == 0) {
+                    RadTensor ct[5] = { gt[8], dense(t[7].data, RAD_BF16, grows, hd),
+                                        dense(cq8, RAD_I8, grows, hd),
+                                        dense(csc, RAD_F32, grows, ng),
+                                        dense(cout, RAD_BF16, grows, hd) };
+                    std::vector<RadParam> cp = { pi("M", grows), pi("n", hd), pi("group", 128),
+                                                 ps("dtype", "bf16"), ps("act", "sigmoid") };
+                    RadArgs ca{ ct, 5, cp.data(), (int)cp.size(), nullptr, 0, nullptr, 0, 1 };
+                    rc3 = gqfn(&ca, nullptr);
+                    hipDeviceSynchronize();
+                }
+                if (rc2 != 0 || rc3 != 0) {
+                    if (gq_ok) {
+                        gq_ok = false;
+                        std::snprintf(gq_msg, sizeof(gq_msg),
+                                      "%s, q_len %lld, context %lld: the %s launch returned %d",
+                                      cs.ghq, ql, ctx, rc2 ? "fused" : "chain",
+                                      rc2 ? rc2 : rc3);
+                    }
+                } else {
+                    long long f0 = -1, f1 = -1, f2 = -1;
+                    const long long d0 = gq_diff(gout, cout, (size_t)(grows * hd) * 2, &f0);
+                    const long long d1 = gq_diff(dq8, cq8, (size_t)(grows * hd), &f1);
+                    const long long d2 = gq_diff(dsc, csc, (size_t)(grows * ng) * 4, &f2);
+                    if ((d0 || d1 || d2) && gq_ok) {
+                        gq_ok = false;
+                        std::snprintf(gq_msg, sizeof(gq_msg),
+                                      "%s, q_len %lld, context %lld: bytes differ (out %lld from "
+                                      "%lld, q8 %lld from %lld, scale %lld from %lld)",
+                                      cs.ghq, ql, ctx, d0, f0, d1, f1, d2, f2);
+                    }
+                }
+            }
+        }
+        if (kg) {
+            if (gq_ok) ok("%s, q_len %lld: out/q8/scale byte-identical", cs.ghq, ql);
+            else fail("%s", gq_msg);
         }
     }
 #endif

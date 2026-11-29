@@ -642,6 +642,25 @@ static const RadOperandSpec oAttnPaged[] = {
     { "cu_seqlens", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 }
 };
 
+/* attn_paged with gate_had_quant_i8g folded into its merge: attn_paged's parameters plus the two
+ * of gate_had_quant_i8g's that are not implied (its `n` is `head_dim`, its rows attn_paged's
+ * (token, head) pairs), then attn_paged's operands, the gate, the codes and the scales. `out`
+ * holds the gated bf16 product, as the in-place pair leaves it. */
+static const RadParamSpec pAttnPagedGhq[] = {
+    P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"),
+    /* Required here, where attn_paged derives it: the caller passes on the page size read off
+     * the resolved attn_paged kernel. */
+    P_INT("block_size"), P_INT("causal"), P_INT("window"), P_STR("q_dtype"), P_STR("kv_dtype"),
+    P_F64O("scale"), P_INTO("max_ctx"), P_INTO("n_head"), P_INTO("max_seqs"),
+    P_INT("group"), P_STR("act")
+};
+static const RadOperandSpec oAttnPagedGhq[] = {
+    { "q", RAD_OPD_IN, 0 }, { "kv_cache", RAD_OPD_IN, 0 }, { "block_table", RAD_OPD_IN, 0 },
+    { "seqused", RAD_OPD_IN, 0 }, { "k_descale", RAD_OPD_IN, 1 }, { "v_descale", RAD_OPD_IN, 1 },
+    { "cu_seqlens", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 }, { "gate", RAD_OPD_IN, 0 },
+    { "q8", RAD_OPD_OUT, 0 }, { "q8_scale", RAD_OPD_OUT, 0 }
+};
+
 static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
                                              P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype") };
 
@@ -1026,6 +1045,11 @@ static const RadOpSchema kSchemas[] = {
            "`seqused` its length. `gqa` is the head ratio; `causal` and `window` are the mask; "
            "`scale` is 1/sqrt(head_dim) unless the graph says otherwise. k_descale and v_descale "
            "come with an fp8 cache, cu_seqlens with a packed prefill."),
+    SCHEMA("attn_paged_gate_had_quant", pAttnPagedGhq, oAttnPagedGhq,
+           "attn_paged followed by gate_had_quant_i8g over its output, in the split-KV merge: each "
+           "merged (token, head) row is gated (sigmoid), the product rounded to bf16 and written "
+           "to `out`, then rotated by the group-128 Hadamard and quantised to int8 with one f32 "
+           "scale per 128 columns into `q8` / `q8_scale`."),
     SCHEMA("mla_attn_paged", pMlaAttnPaged, oMlaAttnPaged,
            "Dense causal latent attention over a paged cache whose token row is the latent then the "
            "rotated key part: score = scale * (q . latent + q_rope . rope), value = the latent; "
@@ -1759,6 +1783,18 @@ static const RadConstraint cAttnDecodeH256G6I8[] = {
 static const RadConstraint cAttnDecodeH256G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+/* attn_decode_ghq_h256_gqa{6,8}_i8: the plain rows' geometry plus gate_had_quant_i8g's
+ * sigmoid-only group-128 quantiser. */
+static const RadConstraint cAttnDecodeGhqH256G6I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGhqH256G8I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16) };
@@ -3184,6 +3220,26 @@ static const RadKernelInfo kKernels[] = {
   ROW(cAttnDecodeH256G8I8), NOTUNE,
   nullptr, nullptr, r3d_rad_attn_decode_h256_gqa8_i8, r3d_rad_attn_decode_h256_gqa8_i8_scratch, nullptr, nullptr,
   r3d_shape_attn_paged_i8 },
+
+{ "attn_decode_ghq_h256_gqa6_i8", "attn_paged_gate_had_quant", "attn",
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+  "attn_decode_h256_gqa6_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGhqH256G6I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_decode_ghq_h256_gqa6_i8, r3d_rad_attn_decode_ghq_h256_gqa6_i8_scratch, nullptr, nullptr,
+  r3d_shape_attn_paged_ghq_i8 },
+
+{ "attn_decode_ghq_h256_gqa8_i8", "attn_paged_gate_had_quant", "attn",
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+  "attn_decode_h256_gqa8_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGhqH256G8I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_decode_ghq_h256_gqa8_i8, r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch, nullptr, nullptr,
+  r3d_shape_attn_paged_ghq_i8 },
 
 { "mla_project_bf16", "mla_project", "attn", "per-head absorbed MLA projections",
   "head_dim 128 or 256, latent_dim=512; pitched tensors", "bf16 input, weights and output; fp32 arithmetic",
