@@ -161,6 +161,7 @@ static void check_table() {
         /* These rows can read joined weight planes in the container's stored order. */
         const bool joined = 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_m16")
                          || 0 == std::strcmp(k->name, "logits_gemm_bf16")
+                         || 0 == std::strcmp(k->name, "logits_gemm_i8")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_fp8a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
@@ -2490,6 +2491,95 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
     return 0;
 }
 
+/* ---- logits_gemm_i8: the head and its case ---------------------------------------------------
+ * A random int8 head, [N, K] codes in -127..127 and a bf16 scale per row per 128 columns, put
+ * through the row's own layout and relayout hooks (dlsym'd: the plugin exports them) into the
+ * stored form the kernel reads: each row is K codes, K/128 scales, zeros to a 16-byte multiple. */
+static int i8_head(long long N, long long K, uint32_t seed, std::vector<int8_t>& codes,
+                   std::vector<uint16_t>& scales, std::vector<uint8_t>& stored) {
+    const long long G = K / 128;
+    codes.assign((size_t)(N * K), 0);
+    scales.assign((size_t)(N * G), 0);
+    uint32_t st = seed;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return (st >> 8) & 0xffffu; };
+    for (auto& q : codes) q = (int8_t)((int)(rnd() % 255u) - 127);
+    for (auto& v : scales) v = f32_to_bf16(0.002f + 0.004f * (float)rnd() / 65536.0f);
+
+    RadEncoding e;
+    std::memset(&e, 0, sizeof e);
+    rad_enc_copy_str(e.scheme, "affine");
+    e.n_planes = 2;
+    rad_enc_copy_str(e.plane[0].role, "codes");
+    e.plane[0].dtype = RAD_I8; e.plane[0].kind = RAD_PLANE_TILED;
+    e.plane[0].block[0] = 1; e.plane[0].block[1] = 1;
+    rad_enc_copy_str(e.plane[1].role, "scale");
+    e.plane[1].dtype = RAD_BF16; e.plane[1].kind = RAD_PLANE_TILED;
+    e.plane[1].block[0] = 1; e.plane[1].block[1] = 128;
+    const int sel[2] = { 0, 1 };
+    RadTensor pl[2] = {};
+    pl[0].data = codes.data(); pl[0].dtype = RAD_I8; pl[0].rank = 2;
+    pl[0].shape[0] = N; pl[0].shape[1] = K; pl[0].stride[0] = K; pl[0].stride[1] = 1;
+    pl[1].data = scales.data(); pl[1].dtype = RAD_BF16; pl[1].rank = 2;
+    pl[1].shape[0] = N; pl[1].shape[1] = G; pl[1].stride[0] = G; pl[1].stride[1] = 1;
+    const RadParam pp[] = { { "n_vocab", RAD_P_INT, N, 0, nullptr, 0.0 },
+                            { "n_embd", RAD_P_INT, K, 0, nullptr, 0.0 } };
+
+    typedef int (*LayFn)(const RadParam*, int, int, const RadEncoding*, const int*,
+                         const RadTensor*, int, RadLayout*);
+    typedef int (*RelFn)(const RadParam*, int, int, const RadEncoding*, const int*,
+                         const RadTensor*, int, void*, int64_t);
+    auto lay = (LayFn)dlsym(g_h, "r3d_layout_i8_logits");
+    auto rel = (RelFn)dlsym(g_h, "r3d_relayout_i8_logits");
+    if (!lay || !rel) { fail("logits_gemm_i8: the layout hooks are not exported"); return 1; }
+    RadLayout L;
+    std::memset(&L, 0, sizeof L);
+    int rc = lay(pp, 2, 1, &e, sel, pl, 2, &L);
+    if (rc != RAD_OK) { fail("logits_gemm_i8: the layout hook returned %d at N=%lld K=%lld", rc, N, K); return 1; }
+    const long long rb = ((K + 2 * G) + 15) & ~15LL;
+    if (L.bytes != N * rb) { fail("logits_gemm_i8: the layout says %lld bytes, the row form is %lld",
+                                 (long long)L.bytes, N * rb); return 1; }
+    stored.assign((size_t)L.bytes, 0xEE);
+    rc = rel(pp, 2, 1, &e, sel, pl, 2, stored.data(), L.bytes);
+    if (rc != RAD_OK) { fail("logits_gemm_i8: the relayout returned %d", rc); return 1; }
+    return 0;
+}
+
+static int build_logits_i8(Case& c, const RadOpSchema* s) {
+    const long long M = 8, N = 1000, K = 640;
+    if (s->n_operands != 3) { fail("logits_gemm_i8: the schema has %d operands, not 3", s->n_operands); return 1; }
+    c.n_p = 0;
+    const RadParam pp[] = { { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+                            { "n_vocab", RAD_P_INT, N, 0, nullptr, 0.0 },
+                            { "n_embd", RAD_P_INT, K, 0, nullptr, 0.0 },
+                            { "dtype", RAD_P_STR, 0, 0, "bf16", 0.0 } };
+    for (const RadParam& q : pp) c.p[c.n_p++] = q;
+    std::vector<int8_t> codes;
+    std::vector<uint16_t> scales;
+    std::vector<uint8_t> stored;
+    if (i8_head(N, K, 0x07D8u, codes, scales, stored)) return 1;
+    const long long rb = (long long)(stored.size() / (size_t)N);
+    std::vector<uint16_t> hx((size_t)(M * K));
+    uint32_t st = 0x07D9u;
+    for (auto& v : hx) { st = st * 1664525u + 1013904223u;
+                         v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+    std::vector<uint8_t> hy((size_t)(M * N * 4), 0xFF);   /* f32 NaN: an unlaunched shim shows */
+    const void* src[3] = { hx.data(), stored.data(), hy.data() };
+    const size_t nb[3] = { hx.size() * 2, stored.size(), hy.size() };
+    for (int o = 0; o < 3; ++o) {
+        void* d = nullptr;
+        if (hipMalloc(&d, nb[o]) != hipSuccess) { fail("logits_gemm_i8: hipMalloc(%zu) failed", nb[o]); return 1; }
+        c.dev.push_back(d);
+        if (hipMemcpy(d, src[o], nb[o], hipMemcpyHostToDevice) != hipSuccess) { fail("logits_gemm_i8: hipMemcpy failed"); return 1; }
+        RadTensor& t = c.t[o];
+        t = RadTensor{};
+        t.data = d; t.rank = 2; t.stride[1] = 1;
+        if (o == 0) { t.dtype = RAD_BF16; t.shape[0] = M; t.shape[1] = K; t.stride[0] = K; }
+        if (o == 1) { t.dtype = RAD_I8;   t.shape[0] = N; t.shape[1] = rb; t.stride[0] = rb; }
+        if (o == 2) { t.dtype = RAD_F32;  t.shape[0] = M; t.shape[1] = N; t.stride[0] = N; }
+    }
+    return 0;
+}
+
 static int run_row(int i) {
     const RadKernelInfo* k = row_at(i);
     if (!k) return 1;
@@ -2535,7 +2625,8 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "moe_router_topk_scatter")) ? 18
         : (0 == std::strcmp(k->name, "moe_router_sigmoid_topk")) ? 19
         : (0 == std::strcmp(k->name, "moe_gather")) ? 21
-        : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22 : 2;
+        : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22
+        : (0 == std::strcmp(k->name, "logits_gemm_i8")) ? 25 : 2;
     if (hand == 2) { skip("no operand description, so no buffers to build"); return 0; }
     const RadOpSchema* s = find_schema(k->op);
     if (!s) { fail("no schema for '%s'", k->op); return 1; }
@@ -2568,6 +2659,7 @@ static int run_row(int i) {
                         : hand == 19 ? build_moe_router_sigmoid(c, s)
                         : hand == 21 ? build_moe_gather(c, s, 0)
                         : hand == 22 ? build_moe_gemm_w4a8(c, s)
+                        : hand == 25 ? build_logits_i8(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
         goto launched;
@@ -3798,6 +3890,16 @@ static void check_attn_depth() {
  * the gate half second, as gated attention hands it over; the chain reads a contiguous copy. */
 static void check_gate_had_numerics() {
     std::printf("== gate_had_quant_i8g against act + mul + had_quant_act_i8g, by value\n");
+/* ---- logits_gemm_i8, by value ----------------------------------------------------------------
+ * relayout then gemm against a host reference: logits[m][n] = sum over the 128-column groups g of
+ * scale[n][g] * sum_k x[m][k] * code[n][k], in double. libref has no int8 head, so this is the
+ * oracle. The kernel decodes a code and its scale exactly and accumulates in fp32, so the two
+ * differ only by summation order: tolerance 1e-3 on the relative L2 error per case (a wrong scale
+ * offset, row stride or tail handling lands near 1, so 1e-3 separates them). M covers the matvec
+ * (M < 4), the wave-matrix tile (4..64), and the six-tile band (65..96); N is not a multiple of
+ * the 64-column tile in several cases. The first case also checks the stored bytes. */
+static void check_logits_i8_numerics() {
+    std::printf("== logits_gemm_i8, relayout and gemm by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: not run");
 #else
@@ -4121,6 +4223,73 @@ static void check_attn_decode_h256_i8() {
             hipMemcpy(got.data(), t[7].data, got.size() * 2, hipMemcpyDeviceToHost);
             compare(what, ref, got, 5e-3);
         }
+    auto fn = (Launch)dlsym(g_h, "r3d_rad_logits_gemm_i8");
+    if (!fn) { fail("r3d_rad_logits_gemm_i8 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct G { long long M, N, K; };
+    bool first = true;
+    for (const G& g : { G{ 1, 1000, 640 }, G{ 3, 130, 128 }, G{ 4, 1000, 640 }, G{ 16, 257, 256 },
+                        G{ 17, 1000, 640 }, G{ 33, 130, 384 }, G{ 64, 513, 256 },
+                        G{ 70, 1000, 640 }, G{ 96, 300, 128 } }) {
+        const long long Gn = g.K / 128;
+        std::vector<int8_t> codes;
+        std::vector<uint16_t> scales;
+        std::vector<uint8_t> stored;
+        if (i8_head(g.N, g.K, 0x1A8u + (uint32_t)g.M, codes, scales, stored)) continue;
+        const long long rb = (long long)(stored.size() / (size_t)g.N);
+        char what[96];
+        std::snprintf(what, sizeof what, "logits_gemm_i8, M %lld N %lld K %lld", g.M, g.N, g.K);
+        if (first) {
+            first = false;
+            long long bad = 0;
+            for (long long r = 0; r < g.N; ++r) {
+                const uint8_t* row = stored.data() + r * rb;
+                if (std::memcmp(row, codes.data() + r * g.K, (size_t)g.K)) ++bad;
+                if (std::memcmp(row + g.K, scales.data() + r * Gn, (size_t)(2 * Gn))) ++bad;
+                for (long long b = g.K + 2 * Gn; b < rb; ++b) if (row[b]) ++bad;
+            }
+            if (bad == 0) ok("relayout: %lld rows are codes, then scales, then a zero tail (row %lld bytes)", g.N, rb);
+            else fail("relayout: %lld rows differ from the stored form", bad);
+        }
+        uint32_t st = 0x2B7u + (uint32_t)g.N;
+        std::vector<uint16_t> x((size_t)(g.M * g.K));
+        for (auto& v : x) { st = st * 1664525u + 1013904223u;
+                            v = f32_to_bf16((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f); }
+        std::vector<double> ref((size_t)(g.M * g.N), 0.0);
+        for (long long m = 0; m < g.M; ++m)
+            for (long long n = 0; n < g.N; ++n) {
+                double acc = 0.0;
+                for (long long q = 0; q < Gn; ++q) {
+                    double dot = 0.0;
+                    for (long long k = q * 128; k < (q + 1) * 128; ++k)
+                        dot += (double)bf16_to_f32(x[(size_t)(m * g.K + k)]) * (double)codes[(size_t)(n * g.K + k)];
+                    acc += dot * (double)bf16_to_f32(scales[(size_t)(n * Gn + q)]);
+                }
+                ref[(size_t)(m * g.N + n)] = acc;
+            }
+        std::vector<float> ynan((size_t)(g.M * g.N), std::nanf(""));
+        Dev dv;
+        RadTensor t[3] = { dense(dv.put(x.data(), x.size() * 2), RAD_BF16, g.M, g.K),
+                           dense(dv.put(stored.data(), stored.size()), RAD_I8, g.N, rb),
+                           dense(dv.put(ynan.data(), ynan.size() * 4), RAD_F32, g.M, g.N) };
+        std::vector<RadParam> p = { pi("M", g.M), pi("n_vocab", g.N), pi("n_embd", g.K), ps("dtype", "bf16") };
+        RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc = fn(&a, nullptr);
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        std::vector<float> y(ynan.size());
+        hipMemcpy(y.data(), t[2].data, y.size() * 4, hipMemcpyDeviceToHost);
+        double num = 0.0, den = 0.0;
+        long long nonfinite = 0;
+        for (size_t i = 0; i < y.size(); ++i) {
+            if (!std::isfinite(y[i])) { ++nonfinite; continue; }
+            num += ((double)y[i] - ref[i]) * ((double)y[i] - ref[i]);
+            den += ref[i] * ref[i];
+        }
+        const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+        if (nonfinite == 0 && rel <= 1e-3) ok("%s: rel_l2 %.2e", what, rel);
+        else fail("%s: rel_l2 %.2e (tolerance 1e-3), %lld non-finite of %zu", what, rel, nonfinite, y.size());
     }
 #endif
 }
@@ -4629,6 +4798,7 @@ int main(int argc, char** argv) {
         check_qk_norm_rope_gate_kv_store_i8_numerics();
         check_kv_store_i8_numerics();
         check_qk_norm_rope_gate_numerics();
+        check_logits_i8_numerics();
         check_gemm_device_weight();
 
         const int n = rows();

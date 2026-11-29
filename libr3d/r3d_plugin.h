@@ -441,6 +441,11 @@ extern "C" int r3d_relayout_gemm_nt_q_w2a8(const RadParam*, int, int, const RadE
  * the band the engine declares is the band kbench fills. */
 int r3d_rad_logits_gemm_bf16     (const RadArgs* a, RadStream s);
 int r3d_rad_logits_gemm_bf16_alu (const RadArgs* a, RadStream s);
+int r3d_rad_logits_gemm_i8       (const RadArgs* a, RadStream s);
+extern "C" int r3d_layout_i8_logits(const RadParam*, int, int, const RadEncoding*,
+                                    const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3d_relayout_i8_logits(const RadParam*, int, int, const RadEncoding*,
+                                      const int*, const RadTensor*, int, void*, int64_t);
 /* The head's layout hook: `output.weight` at a llama_dense_fp8 checkpoint is E4M3 codes and a bf16
  * scale per 128x128 block, stored as two container planes behind the one `lm_head` operand, and the
  * mapped tier does not place a weight a loaded library cannot read in place. Transcribed from

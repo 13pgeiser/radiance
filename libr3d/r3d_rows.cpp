@@ -1628,6 +1628,7 @@ static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_GE("n_exp
  * vocabulary at every M, so every vocabulary width runs the same kernel. */
 static const RadConstraint cLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 4),
                                              C_DIV("n_embd", 32) };
+static const RadConstraint cLogitsGemmI8[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
 /* The quantised GEMM above decode heights. Here `dtype` is the operand scheme (gemm_q_shape
  * switches on it), so C_IN filters rows, unlike logits_gemm, where the band's dtype names the
  * activation. M >= 17 complements gemm_nt_q_fp8a8_m16's M <= 16; a higher floor would leave batched
@@ -3394,6 +3395,18 @@ static const RadKernelInfo kKernels[] = {
   ROW(cLogitsGemm), tImpl2, NELEM(tImpl2), impl_tune_valid,
   nullptr, nullptr, r3d_rad_logits_gemm_bf16, nullptr,
   r3d_layout_logits_head, r3d_relayout_logits_head, r3d_shape_logits_gemm_bf16 },
+
+{ "logits_gemm_i8", "logits_gemm", "vocab",
+  "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, "
+  "i8 codes and each row's own bf16 scale per 128 columns in the row's tail",
+  "any M, n_embd a multiple of 128 (the group the scales are taken over); the stored row is padded "
+  "to 16 bytes so the uint4 load stays aligned",
+  "bf16 x, i8 head with a bf16 scale per ROW per 128 columns stored in the row's tail, F32 LOGITS "
+  "OUT, fp32 accumulate; the stored bytes are libhalo's, so a .rad loads unchanged",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_VOCAB_M1,
+  ROW(cLogitsGemmI8), NOTUNE,
+  nullptr, nullptr, r3d_rad_logits_gemm_i8, nullptr,
+  r3d_layout_i8_logits, r3d_relayout_i8_logits, nullptr },
 
 /* ------------------------------------------------------------------ r3d_gemm_fp8a8_tiled.hip
  *
