@@ -421,6 +421,7 @@ static void check_shapes() {
         { "had_quant_act_i8g", { PI("M", 8), PI("n", 7680), PI("group", 128), PS("dtype", "bf16") } },
         { "gated_had_quant_i8g", { PI("M", 8), PI("n", 128), PI("group", 128), PS("dtype", "bf16") } },
         { "rmsnorm_quant_i8", { PI("M", 8), PI("n", 128), PF("eps", 1e-6), PS("dtype", "bf16") } },
+        { "gate_had_quant_i8g", { PI("M", 8), PI("n", 256), PI("group", 128), PS("dtype", "bf16") } },
         { "rmsnorm_had_quant_i8g", { PI("M", 8), PI("n", 5120), PF("eps", 1e-6), PI("group", 128),
                                      PS("dtype", "bf16") } },
         { "gated_quant_fp8", { PI("M", 8), PI("n", 11008), PI("group", 128), PS("dtype", "bf16"),
@@ -3434,6 +3435,100 @@ static void check_attn_depth() {
 #endif
 }
 
+/* ---- gate_had_quant_i8g, by value -------------------------------------------------------------
+ * act(gate) * x + the rotated quantiser against libr3d's sigmoid (or silu), mul and
+ * had_quant_act_i8g. The fused form reads the gate as a column view of a [rows, 2n] projection,
+ * the gate half second, as gated attention hands it over; the chain reads a contiguous copy. */
+static void check_gate_had_numerics() {
+    std::printf("== gate_had_quant_i8g against act + mul + had_quant_act_i8g, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto ffn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
+    auto sfn = (Launch)dlsym(g_h, "r3d_rad_sigmoid");
+    auto lfn = (Launch)dlsym(g_h, "r3d_rad_silu");
+    auto mfn = (Launch)dlsym(g_h, "r3d_rad_mul");
+    auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
+    if (!ffn || !sfn || !lfn || !mfn || !qfn) { fail("a gate / int8 entry point is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x6A7Eu;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+
+    for (long long n : { 128LL, 256LL, 512LL })
+    for (const char* act : { "sigmoid", "silu" }) {
+        const long long M = 37, G = n / 128;   /* (token, head) rows; 37 leaves a part workgroup */
+        char what[96];
+        std::snprintf(what, sizeof(what), "n %lld, %s, gate a column view", n, act);
+        std::vector<uint16_t> x((size_t)(M * n)), g((size_t)(M * n)), qg((size_t)(M * 2 * n));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(rnd() * ((i % 71) == 0 ? 25.0f : 3.0f));
+        for (size_t i = 0; i < g.size(); ++i) g[i] = f32_to_bf16(rnd() * 12.0f);
+        for (long long i = 0; i < 128; ++i) x[(size_t)(3 * n + i)] = 0;   /* row 3, group 0: all zero */
+        for (long long r = 0; r < M; ++r)
+            for (long long c = 0; c < 2 * n; ++c)
+                qg[(size_t)(r * 2 * n + c)] = c < n ? f32_to_bf16(rnd()) : g[(size_t)(r * n + c - n)];
+        Dev dv;
+        void* dx = dv.put(x.data(), x.size() * 2);
+        void* dg = dv.put(g.data(), g.size() * 2);
+        void* dqg = dv.put(qg.data(), qg.size() * 2);
+        void* da = dv.put(nullptr, x.size() * 2);
+        void* dy0 = dv.put(nullptr, x.size() * 2);
+        void* dy1 = dv.put(nullptr, x.size() * 2);
+        void* dq0 = dv.put(nullptr, x.size());
+        void* dq1 = dv.put(nullptr, x.size());
+        void* ds0 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* ds1 = dv.put(nullptr, (size_t)(M * G) * 4);
+        int rc;
+        {
+            RadTensor t[2] = { dense(dg, RAD_BF16, M, n), dense(da, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+            RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = (std::strcmp(act, "silu") ? sfn : lfn)(&a, nullptr);
+        }
+        if (rc == 0) {
+            RadTensor t[3] = { dense(da, RAD_BF16, M, n), dense(dx, RAD_BF16, M, n),
+                               dense(dy0, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = mfn(&a, nullptr);
+        }
+        if (rc == 0) {
+            RadTensor t[3] = { dense(dy0, RAD_BF16, M, n), dense(dq0, RAD_I8, M, n),
+                               dense(ds0, RAD_F32, M, G) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = qfn(&a, nullptr);
+        }
+        if (rc == 0) {
+            RadTensor gv = dense((uint16_t*)dqg + n, RAD_BF16, M, n);
+            gv.stride[0] = 2 * n;   /* the gate half of [q | gate] */
+            RadTensor t[5] = { gv, dense(dx, RAD_BF16, M, n), dense(dq1, RAD_I8, M, n),
+                               dense(ds1, RAD_F32, M, G), dense(dy1, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16"),
+                                        ps("act", act) };
+            RadArgs a{ t, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = ffn(&a, nullptr);
+        }
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: a launch returned %d", what, rc); continue; }
+        auto differ = [&](void* a0, void* a1, size_t bytes) {
+            std::vector<uint8_t> h0(bytes), h1(bytes);
+            hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost);
+            hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost);
+            long long d = 0;
+            for (size_t i = 0; i < bytes; ++i) d += h0[i] != h1[i];
+            return d;
+        };
+        const long long dq = differ(dq0, dq1, x.size()), dsc = differ(ds0, ds1, (size_t)(M * G) * 4);
+        const long long dy = differ(dy0, dy1, x.size() * 2);
+        if (dq || dsc || dy)
+            fail("%s: bytes differ (codes %lld, scales %lld, product %lld)", what, dq, dsc, dy);
+        else ok("%s: byte-identical", what);
+    }
+#endif
+}
+
 /* ---- rmsnorm_had_quant_i8g, by value -----------------------------------------------------------
  * The fused norm + rotated int8 quantiser against the three libr3d rows it replaces: add (residual
  * form only), rmsnorm, had_quant_act_i8g. Every output byte must agree: codes, scales, the
@@ -3951,6 +4046,7 @@ int main(int argc, char** argv) {
     check_attn_depth();
         check_i8a8_numerics();
         check_rms_had_numerics();
+        check_gate_had_numerics();
         check_gemm_device_weight();
 
         const int n = rows();

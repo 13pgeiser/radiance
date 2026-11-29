@@ -230,6 +230,14 @@ static const RadOperandSpec oRmsQuantI8[] = { { "x", RAD_OPD_IN, 0 },
                                               { "w_post", RAD_OPD_WEIGHT, 1 },
                                               { "scalar", RAD_OPD_WEIGHT, 1 } };
 
+/* libhalo's gate_had_quant_i8g operands (its gate_quant_fp8's): the gate apart from x. */
+static const RadParamSpec pGateHadQuantI8g[] = { P_INT("M"), P_INT("n"), P_INT("group"),
+                                                 P_STR("dtype"), P_STRO("act") };
+static const RadOperandSpec oGateHadQuantI8g[] = { { "gate", RAD_OPD_IN, 0 },
+                                                   { "x", RAD_OPD_IN, 0 },
+                                                   { "q", RAD_OPD_OUT, 0 },
+                                                   { "scale", RAD_OPD_OUT, 0 },
+                                                   { "out_bf16", RAD_OPD_OUT, 1 } };
 /* libhalo's and libr4d's rmsnorm_had_quant_i8g operands: no post-norm or scalar. */
 static const RadParamSpec pRmsHadQuantI8g[] = { P_INT("M"), P_INT("n"), P_F64("eps"),
                                                 P_INT("group"), P_STR("dtype"), P_F64O("wadd") };
@@ -753,6 +761,10 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("gated_had_quant_i8g", pGatedQuant, oGatedQuant,
            "A gated product (silu or sigmoid), a 128-wide block Hadamard, then per-group int8: the "
            "rotated int8 down projection, the codes row-major for the i8a8 dot2 GEMM."),
+    SCHEMA("gate_had_quant_i8g", pGateHadQuantI8g, oGateHadQuantI8g,
+           "act(gate) * x with the gate in its own operand (gated attention's out projection), a "
+           "128-wide block Hadamard, then int8 codes per (row, group). `out_bf16` receives the "
+           "unrotated product. Byte-identical to sigmoid, mul and had_quant_act_i8g."),
     SCHEMA("rmsnorm_had_quant_i8g", pRmsHadQuantI8g, oRmsHadQuantI8g,
            "RMS norm, a 128-wide block Hadamard of the bf16 norm output, then int8 codes per "
            "(row, group), optionally after the residual add. `out_bf16` receives the UNROTATED "
@@ -1387,6 +1399,8 @@ static const RadConstraint cHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group
 static const RadConstraint cGatedHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                    C_EQ("n", 128) };
 static const RadConstraint cRmsQuantI8[] = { C_IN("dtype", "bf16"), C_DIV("n", 16) };
+static const RadConstraint cGateHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
+                                                  C_DIV("n", 128) };
 static const RadConstraint cRmsHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                  C_DIV("n", 128), C_GE("n", 384) };
 /* Not `C_IN("act", "silu sigmoid")`: `act` is optional on the op (a graph may carry libref's
@@ -2101,6 +2115,20 @@ static const RadKernelInfo kKernels[] = {
   ROW(cRmsQuantI8), NOTUNE,
   nullptr, nullptr, r3d_rad_rmsnorm_quant_i8, nullptr, nullptr, nullptr,
   r3d_shape_rmsnorm_quant_i8 },
+
+{ "gate_had_quant_i8g_bf16", "gate_had_quant_i8g", "quant",
+  "act(gate) * x (sigmoid by default, silu on request), a 128-wide block Hadamard and the "
+  "per-(row, 128) int8 quantiser in one pass, the gate in its own operand",
+  "n a multiple of 128; one wave a (row, group), no loop around the lane exchanges; the activation "
+  "and the product rounded to bf16 as the unfused chain stores them; a row is a (token, head) "
+  "pair, M = numel(x) / n, and the gate may be a column view; byte-identical to sigmoid + mul + "
+  "had_quant_act_i8g",
+  "bf16 gate and x, int8 codes (row-major), f32 scale per (row, 128), optional bf16 out holding "
+  "the UNROTATED product",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGateHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r3d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_gate_had_quant_i8g },
 
 { "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_i8g", "quant",
   "the RMS norm, a 128-wide block Hadamard and the per-(row, 128) int8 quantiser in one dispatch, "

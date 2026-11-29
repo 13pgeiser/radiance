@@ -276,6 +276,8 @@ int r3d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
 int r3d_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 /* --- r3d_rmsnorm_had_quant_i8g.hip: the RMS norm, a 128-wide Hadamard, then per-group int8. */
 int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+/* --- r3d_gate_had_quant_i8g.hip: act(gate) * x, a 128-wide Hadamard, then per-group int8. */
+int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -314,6 +316,7 @@ int r3d_shape_had_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdD
 int r3d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gate_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_quant_act_i8g   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gated_quant_fp8 (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_dequant         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

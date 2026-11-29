@@ -104,6 +104,7 @@ set(R3D_UNITS
   "r3d_gated_had_quant_i8g|"
   "r3d_rmsnorm_quant_i8|"
   "r3d_rmsnorm_had_quant_i8g|"
+  "r3d_gate_had_quant_i8g|"
   # The skinny bf16 GEMM for decode, M <= 16: one output element a lane, k ascending, so the
   # accumulation order is libref's.
   "r3d_gemm_bf16_nt_m16|"
