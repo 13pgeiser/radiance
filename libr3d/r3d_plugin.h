@@ -277,6 +277,11 @@ int r3d_rad_quant_cols_fp8(const RadArgs* a, RadStream s);
 /* --- r3d_had_quant_act_i8g.hip: a 128-wide block Hadamard, then per-group int8 (row-major). */
 int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s);
 
+/* --- r3d_gdn_conv_recurrent_update_had.hip: the decode conv + recurrent update, then the
+ * rotated int8 codes of its `o`, as the two libr3d rows behind one op. */
+extern "C" int64_t r3d_gdn_conv_recurrent_update_had_scratch(const RadArgs* a);
+extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream s);
+
 /* --- r3d_gated_had_quant_i8g.hip: a gated product, 128-wide Hadamard, then per-group int8. */
 int r3d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
 

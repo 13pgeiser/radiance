@@ -2378,9 +2378,11 @@ static int build_gdn_recurrent(Case& c, const RadOpSchema* s) {
 }
 
 /* gdn_conv_recurrent_update: the conv's inputs (as build_gdn_conv_update) then the recurrence's
- * minus q, k and v (as build_gdn_recurrent), one geometry across both halves. */
+ * minus q, k and v (as build_gdn_recurrent), one geometry across both halves.
+ * SL = T + W - 2: the op needs SL - (W - 2) >= tokens per sequence; SL = 4 overflowed the
+ * rolling window into the next channel and made conv_state race (found 2026-11-29). */
 static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
-    const long long T = 4, Hg = 2, H = 4, K = 128, V = 128, W = 4, SL = 4, SLOTS = 2;
+    const long long T = 4, Hg = 2, H = 4, K = 128, V = 128, W = 4, SL = 6, SLOTS = 2;
     const long long units = 2 * Hg + H, XD = units * K;
     if (s->n_operands != 18) { fail("gdn_conv_recurrent_update: the schema has %d operands, not 18",
                                      s->n_operands); return 1; }
@@ -2488,6 +2490,33 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
     }
     c.t[16] = RadTensor{};   // o_q absent
     c.t[17] = RadTensor{};   // o_scale absent
+    /* The had schema requires the codes and their per-128 group scale. Build them only for it,
+     * so the unfused schema keeps its optional slots absent. */
+    if (s->op && std::strstr(s->op, "_had")) {
+        const long long qn = T * H * V, sn = T * H * V / 128;
+        void* dq = nullptr;
+        void* ds = nullptr;
+        if (hipMalloc(&dq, (size_t)qn) != hipSuccess ||
+            hipMalloc(&ds, (size_t)sn * sizeof(float)) != hipSuccess) {
+            fail("gdn_conv_recurrent had: hipMalloc failed"); return 1;
+        }
+        std::vector<uint8_t> hq((size_t)qn, 0);
+        std::vector<float> hs((size_t)sn, 0.0f);
+        if (hipMemcpy(dq, hq.data(), (size_t)qn, hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(ds, hs.data(), (size_t)sn * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
+            fail("gdn_conv_recurrent had: hipMemcpy failed"); return 1;
+        }
+        c.dev.push_back(dq);
+        c.dev.push_back(ds);
+        c.t[16] = RadTensor{};
+        c.t[16].data = dq; c.t[16].dtype = RAD_I8;
+        c.t[16].rank = 2; c.t[16].shape[0] = T; c.t[16].shape[1] = H * V;
+        c.t[16].stride[1] = 1; c.t[16].stride[0] = H * V;
+        c.t[17] = RadTensor{};
+        c.t[17].data = ds; c.t[17].dtype = RAD_F32;
+        c.t[17].rank = 2; c.t[17].shape[0] = T; c.t[17].shape[1] = H * V / 128;
+        c.t[17].stride[1] = 1; c.t[17].stride[0] = H * V / 128;
+    }
     return 0;
 }
 
@@ -2616,6 +2645,7 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "causal_conv1d_bf16")) ? 24
         : (0 == std::strcmp(k->name, "gdn_recurrent_update_k128_v128")) ? 11
         : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_k128_v128")) ? 23
+        : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_had_k128_v128_bf16")) ? 23
         : (0 == std::strcmp(k->name, "expert_scale_bf16")) ? 12
         : (0 == std::strcmp(k->name, "moe_router_topk_bf16")) ? 13
         : (0 == std::strcmp(k->name, "moe_scatter_small")) ? 14
@@ -3900,6 +3930,14 @@ static void check_gate_had_numerics() {
  * the 64-column tile in several cases. The first case also checks the stored bytes. */
 static void check_logits_i8_numerics() {
     std::printf("== logits_gemm_i8, relayout and gemm by value\n");
+/* ---- gdn_conv_recurrent_update_had, by value -----------------------------------------------------
+ * The plain row and had_quant_act_i8g run in sequence must produce the same bytes as the fused
+ * `_had` row, over the same inputs: the bf16 `o`, the i8 codes and their f32 group scales, and
+ * the recurrent and conv states the update mutates. All three cases come from the same builder,
+ * which seeds its own generator, so nothing differs but the path. The third case omits `o` and
+ * goes through the shim's scratch. */
+static void check_gdn_conv_recurrent_had_numerics() {
+    std::printf("== gdn_conv_recurrent_update_had against the plain row + had_quant_act_i8g, by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: not run");
 #else
@@ -4291,6 +4329,140 @@ static void check_attn_decode_h256_i8() {
         if (nonfinite == 0 && rel <= 1e-3) ok("%s: rel_l2 %.2e", what, rel);
         else fail("%s: rel_l2 %.2e (tolerance 1e-3), %lld non-finite of %zu", what, rel, nonfinite, y.size());
     }
+    const RadKernelInfo* kp = nullptr;
+    const RadKernelInfo* kh = nullptr;
+    for (int i = 0; i < rows(); ++i) {
+        const RadKernelInfo* k = row_at(i);
+        if (!k || !k->name) continue;
+        if (std::strcmp(k->name, "gdn_conv_recurrent_update_k128_v128") == 0) kp = k;
+        if (std::strcmp(k->name, "gdn_conv_recurrent_update_had_k128_v128_bf16") == 0) kh = k;
+    }
+    auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
+    if (!kp || !kh || !qfn) { fail("gdn_conv_recurrent had: a row or the quantiser is missing"); return; }
+    const RadOpSchema* sh = find_schema(kh->op);
+    if (!sh) { fail("gdn_conv_recurrent had: no schema for %s", kh->op); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    Case cA, cA2, cB, cC;
+    auto free_cases = [&]() {
+        for (void* p : cA.dev) hipFree(p);
+        for (void* p : cA2.dev) hipFree(p);
+        for (void* p : cB.dev) hipFree(p);
+        for (void* p : cC.dev) hipFree(p);
+    };
+    if (build_gdn_conv_recurrent(cA, sh) || build_gdn_conv_recurrent(cB, sh) ||
+        build_gdn_conv_recurrent(cC, sh) || build_gdn_conv_recurrent(cA2, sh)) {
+        fail("gdn_conv_recurrent had: the builder failed"); free_cases(); return;
+    }
+
+    /* A: the plain row, then the quantiser over its `o`. The codes and scales the builder zeroed
+     * are pulled out of the operand list so the plain row does not see them. */
+    const RadTensor qA = cA.t[16], sA = cA.t[17];
+    cA.t[16] = RadTensor{};
+    cA.t[17] = RadTensor{};
+    RadArgs aA{ cA.t, 18, cA.p, cA.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcA = kp->launch(&aA, nullptr);
+    RadTensor qt[3] = { cA.t[15], qA, sA };
+    std::vector<RadParam> qp = { pi("group", 128) };
+    RadArgs bQ{ qt, 3, qp.data(), (int)qp.size(), nullptr, 0, nullptr, 0, 1 };
+    const int rcQ = qfn(&bQ, nullptr);
+
+    /* A2: the same plain row again, on its own fresh buffers from the same seeded builder. A and
+     * A2 differ in nothing a caller supplies, so any byte that differs between them is the
+     * kernel's own nondeterminism, not a property of the fused path. */
+    const RadTensor qA2 = cA2.t[16], sA2 = cA2.t[17];
+    (void)qA2; (void)sA2;   /* only pulled out of the operand list: the plain row ignores them */
+    cA2.t[16] = RadTensor{};
+    cA2.t[17] = RadTensor{};
+    RadArgs aA2{ cA2.t, 18, cA2.p, cA2.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcA2 = kp->launch(&aA2, nullptr);
+
+    /* B: the fused row with `o` given; it needs no scratch. */
+    RadArgs aB{ cB.t, 18, cB.p, cB.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcB = kh->launch(&aB, nullptr);
+
+    /* C: the fused row with `o` absent; the shim allocates its own scratch. */
+    cC.t[15] = RadTensor{};
+    cC.p[cC.n_p++] = pi("n_head_v", 4);
+    RadArgs aC{ cC.t, 18, cC.p, cC.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int64_t need = kh->scratch(&aC);
+    void* sc = nullptr;
+    if (need != 4096) {
+        fail("gdn_conv_recurrent had: scratch is %lld bytes, not 4096", (long long)need);
+        free_cases(); return;
+    }
+    if (hipMalloc(&sc, (size_t)need) != hipSuccess) {
+        fail("gdn_conv_recurrent had: hipMalloc(%lld) failed", (long long)need);
+        free_cases(); return;
+    }
+    aC.scratch = sc;
+    aC.scratch_bytes = need;
+    const int rcC = kh->launch(&aC, nullptr);
+
+    const int rc = hipDeviceSynchronize();
+    if (rc != 0) fail("gdn_conv_recurrent had: hipDeviceSynchronize returned %d", rc);
+    if (rcA || rcA2 || rcQ || rcB || rcC)
+        fail("gdn_conv_recurrent had: a launch returned %d %d %d %d %d", rcA, rcA2, rcQ, rcB, rcC);
+
+    auto same = [&](const RadTensor& x, const RadTensor& y) -> long long {
+        size_t n = 1;
+        for (int r = 0; r < x.rank; ++r) n *= (size_t)x.shape[r];
+        const size_t bytes = n * dt_bytes(x.dtype);
+        std::vector<uint8_t> hx(bytes), hy(bytes);
+        if (hipMemcpy(hx.data(), x.data, bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(hy.data(), y.data, bytes, hipMemcpyDeviceToHost) != hipSuccess) return -1;
+        long long d = 0;
+        for (size_t i = 0; i < bytes; ++i) d += (hx[i] != hy[i]);
+        return d;
+    };
+    auto cmp = [&](const char* tag, const RadTensor& x, const RadTensor& y) {
+        const long long d = same(x, y);
+        if (d < 0) fail("gdn_conv_recurrent had: %s copy failed", tag);
+        else if (d) fail("gdn_conv_recurrent had: %s differs in %lld bytes", tag, d);
+        else ok("gdn_conv_recurrent had: %s identical", tag);
+    };
+    cmp("A2 o", cA2.t[15], cA.t[15]);
+    cmp("A2 state", cA2.t[9], cA.t[9]);
+    cmp("A2 conv_state", cA2.t[3], cA.t[3]);
+    cmp("B o", cB.t[15], cA.t[15]);
+    cmp("B o_q", cB.t[16], qA);
+    cmp("B o_scale", cB.t[17], sA);
+    cmp("B state", cB.t[9], cA.t[9]);
+    cmp("B conv_state", cB.t[3], cA.t[3]);
+    cmp("C o_q", cC.t[16], qA);
+    cmp("C o_scale", cC.t[17], sA);
+    cmp("C state", cC.t[9], cA.t[9]);
+    cmp("C conv_state", cC.t[3], cA.t[3]);
+
+    /* A quantiser that never ran leaves every scale at zero; the codes would then be zero too. */
+    const size_t sn = (size_t)sA.shape[0] * sA.shape[1];
+    std::vector<float> hsa(sn), hsb(sn);
+    if (hipMemcpy(hsa.data(), sA.data, sn * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(hsb.data(), cB.t[17].data, sn * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+        fail("gdn_conv_recurrent had: an o_scale copy failed");
+    } else {
+        int bad = 0;
+        for (float v : hsa) if (!std::isfinite(v) || v <= 0.0f) ++bad;
+        if (bad) fail("gdn_conv_recurrent had: %d of A's o_scale values are not finite and positive", bad);
+        else ok("gdn_conv_recurrent had: A's o_scale is finite and positive");
+        int nz = 0;
+        for (float v : hsb) nz += (v != 0.0f);
+        if (!nz) fail("gdn_conv_recurrent had: B's o_scale is all zero");
+        else ok("gdn_conv_recurrent had: B's o_scale is not all zero");
+    }
+    const size_t qn = (size_t)qA.shape[0] * qA.shape[1];
+    std::vector<uint8_t> hq(qn);
+    if (hipMemcpy(hq.data(), qA.data, qn, hipMemcpyDeviceToHost) != hipSuccess) {
+        fail("gdn_conv_recurrent had: the o_q copy failed");
+    } else {
+        int nz = 0;
+        for (uint8_t v : hq) nz += (v != 0);
+        if (!nz) fail("gdn_conv_recurrent had: A's o_q is all zero");
+        else ok("gdn_conv_recurrent had: A's o_q has %d non-zero bytes", nz);
+    }
+
+    hipFree(sc);
+    free_cases();
 #endif
 }
 
@@ -4799,6 +4971,7 @@ int main(int argc, char** argv) {
         check_kv_store_i8_numerics();
         check_qk_norm_rope_gate_numerics();
         check_logits_i8_numerics();
+        check_gdn_conv_recurrent_had_numerics();
         check_gemm_device_weight();
 
         const int n = rows();
