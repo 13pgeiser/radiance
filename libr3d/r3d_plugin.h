@@ -389,6 +389,9 @@ int r3d_rad_sample_logprobs    (const RadArgs* a, RadStream s);
 int     r3d_rad_attn_decode_h256_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_i8_scratch(const RadArgs* a);
 
+int     r3d_rad_attn_decode_h256_gqa8_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs* a);
+
 /* --- r3d_attn_paged_h128.hip: the paged attention, banded on q_len. The decode kernel is
  * split-KV over the cache with one head group per workgroup; the prefill kernel stages a 16-token
  * query tile. */

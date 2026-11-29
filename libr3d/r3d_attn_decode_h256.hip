@@ -1454,3 +1454,19 @@ extern "C" int r3d_rad_attn_decode_h256_i8(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
 }
+
+/* ---- the same entry points at 8 queries per KV head (Qwen3.6-35B-A3B and ornith: 16 heads over 2).
+ * libhalo's gqa 8 is this body at GQA 8 (libhalo/halo_attn_paged_gqa8.hip, G8_I8_ENTRIES); the verify
+ * width is q_len <= 8, since a decode workgroup holds 64 rows of q_len * gqa. */
+#define A_GQA8 8
+
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT>(a, A_I8_ROW);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}

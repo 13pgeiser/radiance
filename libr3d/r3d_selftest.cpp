@@ -4025,6 +4025,9 @@ static void check_attn_decode_h256_i8() {
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1 }, { "attn_decode_h256_gqa6_i8", 6, 4, 1 },
         { "attn_decode_h256_gqa6_i8", 6, 10, 1 },
+        { "attn_decode_h256_gqa8_i8", 8, 1, 1 }, { "attn_decode_h256_gqa8_i8", 8, 4, 1 },
+        { "attn_decode_h256_gqa8_i8", 8, 8, 1 }, { "attn_decode_h256_gqa8_i8", 8, 4, 0 },
+        { "attn_decode_h256_gqa8_i8", 8, 8, 0 },
     };
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
