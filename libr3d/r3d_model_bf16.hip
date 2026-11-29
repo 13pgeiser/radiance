@@ -1664,13 +1664,13 @@ extern "C" int r3d_rad_mul_weight(const RadArgs* a, RadStream s) {
         else if (wf)       R3D_MWF(uint16_t, float);
         else               R3D_MWF(uint16_t, uint16_t);
 #undef R3D_MWF
-        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
     }
     if (W->dtype == RAD_F32) {
         R3D_KLAUNCH(mul_wf32_kernel, dim3((uint32_t)M), dim3(kThreads), (hipStream_t)s,
                            (const uint16_t*)X->data, (const float*)W->data, (uint16_t*)Y->data,
                            (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, w_ld < 0 ? 0u : 1u);
-        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
     }
     /* A one-row bf16 weight is the binary's broadcast row. A one-element weight is not: the
      * binary kernel has no scalar read, so the scalar form is scale's kernel, which reads one
@@ -1678,9 +1678,9 @@ extern "C" int r3d_rad_mul_weight(const RadArgs* a, RadStream s) {
     if (w_ld < 0)
         return scale_launch(r3d_addr(X), r3d_addr(W), r3d_addr(Y), (int)M, (int)n,
                             R3D_DT_BF16, (int)x_ld, (int)y_ld, 0, (long)(uintptr_t)s) == 0
-                   ? RAD_OK : RAD_E_DEVICE;
+                   ? RAD_OK : R3D_NO(RAD_E_DEVICE);
     return r3d_mul_bf16(r3d_addr(X), r3d_addr(W), r3d_addr(Y), (int)M, (int)n, (int)x_ld, 0,
-                        (int)y_ld, 1, (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+                        (int)y_ld, 1, (long)(uintptr_t)s) == 0 ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 

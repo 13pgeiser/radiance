@@ -70,7 +70,7 @@ The table groups the rows by family; `r3d_rows.cpp` and `r3d.h` hold the full se
 | `misc` | `prefetch` (read a weight's leading `bytes` into the on-die cache beside a collective; `blocks` overrides the `nb` workgroup count, writes nothing) |
 
 The table holds 143 rows over 95 schemas; `r3d_selftest` checks every schema slot for slot against
-the `libref.so` beside the plugin. Fifteen rows carry tune axes (see
+the `libref.so` beside the plugin. Twenty rows carry tune axes (see
 [Tunable params](#tunable-params)); the rest are single-implementation.
 
 There are two int8 activation rows because the reference has two ops and they are not
