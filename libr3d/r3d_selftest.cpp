@@ -3931,7 +3931,7 @@ static void check_gemm_nt_bias_numerics() {
                                 const int d = std::abs(ga - ra);
                                 if (d == 1) ++off1; else if (d > 1) ++worse;
                             }
-                        if (nan == 0 && worse == 0 && off1 * 100 <= M * N)
+                        if (nan == 0 && worse == 0 && off1 * 1000 <= M * N)
                             ok("%s: no NaN, %lld of %lld one bf16 ulp", what, off1, M * N);
                         else
                             fail("%s: %lld NaN, %lld past one ulp, %lld one ulp (of %lld)", what,
