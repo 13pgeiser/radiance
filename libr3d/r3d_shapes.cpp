@@ -464,6 +464,18 @@ int r3d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOp
     R3D_PICK(list);
 }
 
+/* The RMS norm + rotated grouped int8: x [M, n], residual [M, n] (optional), w [n],
+ * q [M, n] i8 (row-major), scale [M, n/group], out_bf16 [M, n] (optional). */
+int r3d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_F32, n),
+                                opd((uint32_t)RAD_I8, M, n), opd((uint32_t)RAD_F32, M, ng),
+                                opd(D, M, n) };
+    R3D_PICK(list);
+}
+
 /* The RMS norm + per-row int8: x [M, n], residual [M, n] (optional), w [n], q [M, n] i8,
  * scale [M], out_bf16 [M, n] (optional), w_post [n] (optional), scalar [1] (optional). */
 int r3d_shape_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

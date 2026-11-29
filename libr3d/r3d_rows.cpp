@@ -230,6 +230,16 @@ static const RadOperandSpec oRmsQuantI8[] = { { "x", RAD_OPD_IN, 0 },
                                               { "w_post", RAD_OPD_WEIGHT, 1 },
                                               { "scalar", RAD_OPD_WEIGHT, 1 } };
 
+/* libhalo's and libr4d's rmsnorm_had_quant_i8g operands: no post-norm or scalar. */
+static const RadParamSpec pRmsHadQuantI8g[] = { P_INT("M"), P_INT("n"), P_F64("eps"),
+                                                P_INT("group"), P_STR("dtype"), P_F64O("wadd") };
+static const RadOperandSpec oRmsHadQuantI8g[] = { { "x", RAD_OPD_IN, 0 },
+                                                  { "residual", RAD_OPD_INOUT, 1 },
+                                                  { "w", RAD_OPD_WEIGHT, 0 },
+                                                  { "q", RAD_OPD_OUT, 0 },
+                                                  { "scale", RAD_OPD_OUT, 0 },
+                                                  { "out_bf16", RAD_OPD_OUT, 1 } };
+
 static const RadOperandSpec oDequant[] = { { "q", RAD_OPD_IN, 0 }, { "scale", RAD_OPD_IN, 0 },
                                            { "y", RAD_OPD_OUT, 0 } };
 
@@ -743,6 +753,10 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("gated_had_quant_i8g", pGatedQuant, oGatedQuant,
            "A gated product (silu or sigmoid), a 128-wide block Hadamard, then per-group int8: the "
            "rotated int8 down projection, the codes row-major for the i8a8 dot2 GEMM."),
+    SCHEMA("rmsnorm_had_quant_i8g", pRmsHadQuantI8g, oRmsHadQuantI8g,
+           "RMS norm, a 128-wide block Hadamard of the bf16 norm output, then int8 codes per "
+           "(row, group), optionally after the residual add. `out_bf16` receives the UNROTATED "
+           "norm output. Byte-identical to the norm and had_quant_act_i8g."),
     SCHEMA("rmsnorm_quant_i8", pRmsQuantI8, oRmsQuantI8,
            "The RMS norm and the per-row int8 quantiser in one pass, optionally with the residual "
            "junction in front (a post-norm, the residual add, a scalar): the sandwich-norm chain "
@@ -1373,6 +1387,8 @@ static const RadConstraint cHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group
 static const RadConstraint cGatedHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                    C_EQ("n", 128) };
 static const RadConstraint cRmsQuantI8[] = { C_IN("dtype", "bf16"), C_DIV("n", 16) };
+static const RadConstraint cRmsHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
+                                                 C_DIV("n", 128), C_GE("n", 384) };
 /* Not `C_IN("act", "silu sigmoid")`: `act` is optional on the op (a graph may carry libref's
  * integer `mode` instead, and libref defaults to silu), so a band with neither would match no row.
  * The shim reads `act`, then `mode`, then defaults to silu, and refuses gelu, which this unit has no
@@ -2085,6 +2101,19 @@ static const RadKernelInfo kKernels[] = {
   ROW(cRmsQuantI8), NOTUNE,
   nullptr, nullptr, r3d_rad_rmsnorm_quant_i8, nullptr, nullptr, nullptr,
   r3d_shape_rmsnorm_quant_i8 },
+
+{ "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_i8g", "quant",
+  "the RMS norm, a 128-wide block Hadamard and the per-(row, 128) int8 quantiser in one dispatch, "
+  "optionally with the residual add in front",
+  "n a multiple of 128 and over 256 (rmsnorm folds a narrower row in one wave); one workgroup a row, the bf16-rounded norm output kept in LDS and each "
+  "wave rotating every eighth group (lane exchanges through ds_bpermute, not DPP, inside the "
+  "loop); the gain f32 or bf16; byte-identical to rmsnorm + had_quant_act_i8g",
+  "bf16 x and optional residual (inout, may alias out_bf16), weight, int8 codes (row-major), f32 "
+  "scale per (row, 128), optional bf16 out holding the UNROTATED norm output",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cRmsHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r3d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_rmsnorm_had_quant_i8g },
 
 { "gated_quant_fp8_bf16", "gated_quant_fp8", "quant",
   "silu(gate) * up over a fused [M, 2n] projection, quantised in the same pass",

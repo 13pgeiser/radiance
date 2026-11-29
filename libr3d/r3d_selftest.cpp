@@ -421,6 +421,8 @@ static void check_shapes() {
         { "had_quant_act_i8g", { PI("M", 8), PI("n", 7680), PI("group", 128), PS("dtype", "bf16") } },
         { "gated_had_quant_i8g", { PI("M", 8), PI("n", 128), PI("group", 128), PS("dtype", "bf16") } },
         { "rmsnorm_quant_i8", { PI("M", 8), PI("n", 128), PF("eps", 1e-6), PS("dtype", "bf16") } },
+        { "rmsnorm_had_quant_i8g", { PI("M", 8), PI("n", 5120), PF("eps", 1e-6), PI("group", 128),
+                                     PS("dtype", "bf16") } },
         { "gated_quant_fp8", { PI("M", 8), PI("n", 11008), PI("group", 128), PS("dtype", "bf16"),
                                PS("act", "silu") } },
         { "dequant", { PI("M", 11008), PI("n", 4096), PI("group", 128),
@@ -3432,6 +3434,131 @@ static void check_attn_depth() {
 #endif
 }
 
+/* ---- rmsnorm_had_quant_i8g, by value -----------------------------------------------------------
+ * The fused norm + rotated int8 quantiser against the three libr3d rows it replaces: add (residual
+ * form only), rmsnorm, had_quant_act_i8g. Every output byte must agree: codes, scales, the
+ * unrotated norm output and the residual left behind. */
+static void check_rms_had_numerics() {
+    std::printf("== rmsnorm_had_quant_i8g against add + rmsnorm + had_quant_act_i8g, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto ffn = (Launch)dlsym(g_h, "r3d_rad_rmsnorm_had_quant_i8g");
+    auto afn = (Launch)dlsym(g_h, "r3d_rad_add");
+    auto nfn = (Launch)dlsym(g_h, "r3d_rad_rmsnorm");
+    auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
+    if (!ffn || !afn || !nfn || !qfn) { fail("a norm / int8 entry point is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x2A4Du;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    auto pf = [](const char* k, double v) { return RadParam{ k, RAD_P_F64, 0, 0, nullptr, v }; };
+    const double eps = 1e-6;
+
+    /* 12288 runs past the prefetched groups (n > 8192); 2560 and 12288 take a bf16 gain. */
+    for (long long n : { 384LL, 2560LL, 5120LL, 12288LL })
+    for (int resid = 0; resid < 2; ++resid)
+    for (double wadd : { 0.0, 1.0 }) {
+        const long long M = 5, G = n / 128;
+        char what[128];
+        const bool wbf = n == 2560 || n == 12288;
+        const uint32_t wdt = wbf ? RAD_BF16 : RAD_F32;
+        std::snprintf(what, sizeof(what), "n %lld, %s, wadd %g, %s gain", n,
+                      resid ? "residual" : "no residual", wadd, wbf ? "bf16" : "f32");
+        std::vector<uint16_t> x((size_t)(M * n)), r((size_t)(M * n));
+        std::vector<float> w((size_t)n);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(rnd() * ((i % 89) == 0 ? 30.0f : 2.0f));
+        for (size_t i = 0; i < r.size(); ++i) r[i] = f32_to_bf16(rnd() * 4.0f);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = 0.5f + rnd();
+        if (!resid) for (long long i = 0; i < 128; ++i) x[(size_t)(2 * n + 128 + i)] = 0;   /* a zero group */
+        Dev dv;
+        void* dx = dv.put(x.data(), x.size() * 2);
+        std::vector<uint16_t> wb(w.size());
+        for (size_t i = 0; i < w.size(); ++i) wb[i] = f32_to_bf16(w[i]);
+        void* dw = wbf ? dv.put(wb.data(), wb.size() * 2) : dv.put(w.data(), w.size() * 4);
+        void* dr0 = dv.put(r.data(), r.size() * 2);
+        void* dr1 = dv.put(r.data(), r.size() * 2);
+        void* dy0 = dv.put(nullptr, x.size() * 2);
+        void* dy1 = dv.put(nullptr, x.size() * 2);
+        void* dq0 = dv.put(nullptr, x.size());
+        void* dq1 = dv.put(nullptr, x.size());
+        void* ds0 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* ds1 = dv.put(nullptr, (size_t)(M * G) * 4);
+        int rc = 0;
+        void* nin = dx;
+        if (resid) {   /* the residual stream: r += x, rounded to bf16 by add's store */
+            RadTensor t[3] = { dense(dr0, RAD_BF16, M, n), dense(dx, RAD_BF16, M, n),
+                               dense(dr0, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = afn(&a, nullptr);
+            nin = dr0;
+        }
+        if (rc == 0) {
+            RadTensor t[3] = { dense(nin, RAD_BF16, M, n), vec(dw, wdt, n),
+                               dense(dy0, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), ps("dtype", "bf16"),
+                                        pf("wadd", wadd) };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = nfn(&a, nullptr);
+        }
+        if (rc == 0) {
+            RadTensor t[3] = { dense(dy0, RAD_BF16, M, n), dense(dq0, RAD_I8, M, n),
+                               dense(ds0, RAD_F32, M, G) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = qfn(&a, nullptr);
+        }
+        if (rc == 0) {
+            RadTensor none{};
+            none.dtype = RAD_BF16;
+            RadTensor t[6] = { dense(dx, RAD_BF16, M, n),
+                               resid ? dense(dr1, RAD_BF16, M, n) : none, vec(dw, wdt, n),
+                               dense(dq1, RAD_I8, M, n), dense(ds1, RAD_F32, M, G),
+                               dense(dy1, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), pi("group", 128),
+                                        ps("dtype", "bf16"), pf("wadd", wadd) };
+            RadArgs a{ t, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = ffn(&a, nullptr);
+        }
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: a launch returned %d", what, rc); continue; }
+        auto differ = [&](void* a0, void* a1, size_t bytes) {
+            std::vector<uint8_t> h0(bytes), h1(bytes);
+            hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost);
+            hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost);
+            long long d = 0;
+            for (size_t i = 0; i < bytes; ++i) d += h0[i] != h1[i];
+            return d;
+        };
+        const long long dq = differ(dq0, dq1, x.size()), dsc = differ(ds0, ds1, (size_t)(M * G) * 4);
+        const long long dy = differ(dy0, dy1, x.size() * 2);
+        const long long drs = resid ? differ(dr0, dr1, r.size() * 2) : 0;
+        if (dq || dsc || dy || drs)
+            fail("%s: bytes differ (codes %lld, scales %lld, norm out %lld, residual %lld)", what, dq,
+                 dsc, dy, drs);
+        else ok("%s: byte-identical", what);
+    }
+
+    {   /* a row the norm folds in one wave is refused, not run on another partition */
+        Dev dv;
+        const long long M = 1, n = 256;
+        RadTensor none{};
+        none.dtype = RAD_BF16;
+        RadTensor t[6] = { dense(dv.put(nullptr, n * 2), RAD_BF16, M, n), none,
+                           vec(dv.put(nullptr, n * 4), RAD_F32, n),
+                           dense(dv.put(nullptr, n), RAD_I8, M, n),
+                           dense(dv.put(nullptr, 8), RAD_F32, M, 2), none };
+        std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), pi("group", 128),
+                                    ps("dtype", "bf16") };
+        RadArgs a{ t, 6, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc = ffn(&a, nullptr);
+        if (rc != 0) ok("n 256 is refused (rc %d)", rc); else fail("n 256 was accepted");
+    }
+#endif
+}
+
 /* ---- the int8 trunk, by value -------------------------------------------------------------------
  * had_quant_act_i8g and gemm_nt_q at i8a8 against host mirrors of libref's arithmetic
  * (had_quant_act_q8 / q8_group, quant_dot). The quantiser's scale must be amax / 127 of the
@@ -3823,6 +3950,7 @@ int main(int argc, char** argv) {
         check_rope_numerics();
     check_attn_depth();
         check_i8a8_numerics();
+        check_rms_had_numerics();
         check_gemm_device_weight();
 
         const int n = rows();
