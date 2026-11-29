@@ -333,10 +333,8 @@ struct ErnieHca {
         if (!op_kv_store || rad_kv_block_size(b, out_caches->raw) != kRawBlock)
             return RAD_E_INVAL;
 
-        /* 3. Compressor: bf16 [wkv | wgate] -> state ring -> hca_compress -> comp KV. */
+        /* 3. Compressor: bf16 or IQ8R [wkv | wgate] -> state ring -> hca_compress -> comp KV. */
         if (c.ratio > 0) {
-            Geom bg = g;
-            bg.w_bf16 = true;
             const char* cproj_nm = nm.f("blk.%d.attn_comp_proj.weight", l);
             RAD_ARCH_TRY(map_concat(b, cproj_nm,
                                     { nm.ckpt("%s.core_attention.compressor.linear_wkv.weight",
@@ -344,6 +342,9 @@ struct ErnieHca {
                                       nm.ckpt("%s.core_attention.compressor.linear_wgate.weight",
                                               ckpt_attn) }));
             comp_proj.mapped = true;
+            RadEncoding cenc{};
+            Geom bg = g;
+            bg.w_bf16 = !(weight_enc(b, cproj_nm, &cenc) && linear_is_iq8r(cenc));
             RAD_ARCH_TRY(comp_proj.declare(
                 b, nm, bg, nm.f("blk.%d.attn_comp_proj", l), 2 * kHeadDim, kEmbd, RAD_SHARD_NONE,
                 wg,

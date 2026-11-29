@@ -87,8 +87,14 @@ struct Model {
     std::vector<std::vector<int32_t>> ep_order;
     rad_weight token = 0, head = 0, final_gain = 0, hc_fn = 0, hc_scale = 0, hc_base = 0,
                mm_r = 0, mm_t = 0;
+    /* IQ8R lm_head: gemm_nt_q over a self-quantised logit row, then cast to f32. Absent on a
+     * bf16 head, which keeps logits_gemm. */
+    bool head_iq8r = false;
+    LinearQ head_q{};
+    ActQ head_act{};
+    rad_buf head_bf16 = 0;
     rad_op embed = 0, embed_ar = 0, attn_ar = 0, ar_post_attn = 0, ar_post_l0 = 0, zero_y = 0,
-           expand = 0, contract = 0, norm = 0, gather = 0, head_op = 0, multimax = 0;
+           expand = 0, contract = 0, norm = 0, gather = 0, head_op = 0, head_cast = 0, multimax = 0;
     /* --calib-dir: trunk linear Hessians (`calib` when lo == 0) or routed-expert Hessians
      * (`exp_calib` when lo >= 1). */
     CalibFull     calib;
@@ -398,20 +404,40 @@ static int head(RadBuilder* b, Model& m) {
                                     RAD_STR("dtype", "bf16")),
                          RAD_NOWEIGHTS),
                   { m.final_hidden }, { m.logit_input });
-    m.head_op =
-        rw(b,
-           RAD_OP(b, "logits_gemm",
-                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                             RAD_INT("n_embd", kEmbd), RAD_STR("dtype", "bf16")),
-                  RAD_WEIGHTS(m.head)),
-           { m.logit_input }, { m.logits });
+    if (m.head_iq8r) {
+        m.head_act.x = m.logit_input;
+        RAD_ARCH_TRY(m.head_act.declare_trunk_self(b, nm, g, "logit_q", kEmbd, g.max_logit_rows));
+        m.head_bf16 = decl_b(b, nm.f("logit_bf16"), RAD_BF16, { g.max_logit_rows, g.n_vocab });
+        if (!m.head_bf16) return RAD_E_INVAL;
+        m.head_q.access = RAD_ACCESS_VOCAB;
+        m.head_q.mapped = true;
+        RAD_ARCH_TRY(m.head_q.declare(b, nm, g, nm.f("output"), g.n_vocab, kEmbd, RAD_SHARD_ROW,
+                                      grp_model(), { nm.ckpt("lm_head.weight") }, m.head_act,
+                                      m.head_bf16, g.max_logit_rows));
+        m.head = m.head_q.w;
+        m.head_op = m.head_q.op;
+        m.head_cast = cast_op(b, g.max_logit_rows, g.n_vocab, "bf16", "f32", m.head_bf16, m.logits);
+        if (!m.head || !m.head_op || !m.head_q.op_q || !m.head_cast) return RAD_E_INVAL;
+    } else {
+        m.head_op =
+            rw(b,
+               RAD_OP(b, "logits_gemm",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
+                                 RAD_INT("n_embd", kEmbd), RAD_STR("dtype", "bf16")),
+                      RAD_WEIGHTS(m.head)),
+               { m.logit_input }, { m.logits });
+        if (!m.head_op) return RAD_E_INVAL;
+    }
     m.multimax = rw(b,
                     RAD_OP(b, "multimax",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_vocab),
                                       RAD_STR("dtype", "f32")),
                            RAD_WEIGHTS(m.mm_r, m.mm_t)),
                     { m.logits }, { m.logits });
-    return m.contract && m.norm && m.gather && m.head_op && m.multimax ? RAD_OK : RAD_E_INVAL;
+    return m.contract && m.norm && m.gather && m.head_op && m.multimax &&
+                   (!m.head_iq8r || m.head_cast)
+               ? RAD_OK
+               : RAD_E_INVAL;
 }
 
 /* ------------------------------------------------------------------ the drafter */
@@ -489,6 +515,7 @@ static int drafter(RadBuilder* b, Model& m) {
     t.mw = m.mw;
     t.moe_cfg = m.moe_cfg;
     t.token = m.token; t.head = m.head; t.mm_r = m.mm_r; t.mm_t = m.mm_t;
+    t.head_q = m.head_iq8r ? &m.head_q : nullptr;
     t.taps = m.taps;
     ErnieDspark::Config c{};
     c.base_layer = (int)kLayers;
@@ -772,11 +799,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.norm.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, kEmbd }, RAD_ACCESS_VOCAB,
                      RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, kEmbd }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    {
+        RadEncoding henc{};
+        m.head_iq8r = weight_enc(b, nm.f("output.weight"), &henc) && linear_is_iq8r(henc);
+    }
+    if (!m.head_iq8r) {
+        m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, kEmbd }, RAD_ACCESS_VOCAB,
+                        RAD_SHARD_ROW, grp_model());
+        if (!m.head) return RAD_E_INVAL;
+    }
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN,
                           RAD_SHARD_NONE, grp_model());
-    if (!m.token || !m.head || !m.final_gain) return RAD_E_INVAL;
+    if (!m.token || !m.final_gain) return RAD_E_INVAL;
     m.embed = rw(b,
                  RAD_OP(b, "embed_lookup",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", kEmbd),
@@ -920,7 +954,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const int64_t R = batch->n_out;
         RAD_ISSUE_N(c, m.gather, R, brows(m.final_hidden, T), praw(batch->out_ids, RAD_I32, R),
                     brows(m.logit_input, R));
-        RAD_ISSUE_N(c, m.head_op, R, brows(m.logit_input, R), RAD_W(m.head), brows(m.logits, R));
+        if (m.head_iq8r)
+            m.head_q.step(c, m.head_act, m.head_bf16, R);
+        else
+            RAD_ISSUE_N(c, m.head_op, R, brows(m.logit_input, R), RAD_W(m.head), brows(m.logits, R));
+        if (m.head_cast)
+            RAD_ISSUE_N(c, m.head_cast, R, brows(m.head_bf16, R), brows(m.logits, R));
         RAD_ISSUE_N(c, m.multimax, R, brows(m.logits, R), RAD_W(m.mm_r), RAD_W(m.mm_t),
                     brows(m.logits, R));
     }

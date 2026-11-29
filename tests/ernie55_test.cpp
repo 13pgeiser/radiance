@@ -162,6 +162,17 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         CHECK_EQ(count_op(b, "situ_mul"), 85); /* 1 dense + 42 * (routed + shared) */
         CHECK_EQ(count_op(b, "router_ernie_topk"), 42);
         CHECK_EQ(count_op(b, "multimax"), 1);
+        if (world == 1) {
+            const auto& em = *ernie55::models[(size_t)rank];
+            const RecOp* rop = b.op_of(em.layers[1].moe.op_router);
+            const RecOp* hop = b.op_of(em.head_op);
+            REQUIRE(rop != nullptr);
+            REQUIRE(hop != nullptr);
+            CHECK_EQ(std::string(rop->op), "gemm_nt_f32");
+            CHECK_EQ(std::string(hop->op), "logits_gemm");
+            CHECK(em.head_cast == 0);
+            CHECK(!em.layers[1].moe.router_iq8r);
+        }
 
         /* Every trunk GEMM is i8a8h at group 256; zero fp8a8 GEMMs anywhere. */
         int n_i8a8h = 0, n_fp8a8 = 0;
@@ -837,6 +848,65 @@ TEST(ernie55_expert_calib_dspark_history_declares_and_steps) {
         auto trunk = kit(b, { 1 }, { 16 });
         auto cp = context_pass(b, *trunk);
         auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+    }
+}
+
+/* P1: lm_head, attn_comp_proj and ernie_router stored as IQ8R declare gemm_nt_q (i8a8h,
+ * group 256) and step, including the drafter's shared head. ep_order permutes both router
+ * planes. A bf16 container is the default path above. */
+TEST(ernie55_p1_quantized_head_comp_proj_and_router_declare_and_step) {
+    MetaKV mk = ernie55_dspark_meta();
+    for (int rank : { 0, 2 }) {
+        RadBuilder b;
+        ernie55_encs(b);
+        for (auto& e : b.encs)
+            if (e.first == "attn_comp_proj") e.second = rad_enc_iq8r();
+        b.encs.push_back({ "ernie_router", rad_enc_iq8r() });
+        b.encs.push_back({ "output.weight", rad_enc_iq8r() });
+        b.encs.push_back({ "dspark.feature_proj", rad_enc_iq8r() });
+        std::vector<float> prof((size_t)512, 1.0f);
+        b.expert_profile[1] = prof;
+        RadBuildCtx ctx = ernie55_ctx(rank, 3, 256, 4096);
+        ctx.max_spec = 7;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        const auto& m = *ernie55::models[(size_t)rank];
+        CHECK(m.head_iq8r);
+        CHECK(m.layers[1].moe.router_iq8r);
+        const RecOp* rop = b.op_of(m.layers[1].moe.op_router);
+        const RecOp* hop = b.op_of(m.head_op);
+        const RecOp* dhp = b.op_of(m.ds.op_logits);
+        REQUIRE(rop != nullptr);
+        REQUIRE(hop != nullptr);
+        REQUIRE(dhp != nullptr);
+        CHECK_EQ(std::string(rop->op), "gemm_nt_q");
+        CHECK_EQ(pstr(rop, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(rop, "group"), 256);
+        CHECK_EQ(std::string(hop->op), "gemm_nt_q");
+        CHECK_EQ(pstr(hop, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(std::string(dhp->op), "gemm_nt_q");
+        CHECK(b.op_of(m.head_cast) != nullptr);
+        CHECK(b.op_of(m.layers[1].moe.op_router_cast) != nullptr);
+        CHECK(b.op_of(m.ds.op_head_cast) != nullptr);
+        const RecWeight* rw_ = find_w(b, "blk.1.ernie_router.weight");
+        const RecWeight* rs = find_w(b, "blk.1.ernie_router.wscale");
+        REQUIRE(rw_ != nullptr);
+        REQUIRE(rs != nullptr);
+        CHECK_EQ(rw_->row_order.size(), (size_t)1024);
+        CHECK_EQ(rs->row_order.size(), (size_t)1024);
+        if (rank == 0) {
+            const RecOp* cp = b.op_of(m.layers[1].hca.comp_proj.op);
+            REQUIRE(cp != nullptr);
+            CHECK_EQ(std::string(cp->op), "gemm_nt_q");
+            CHECK_EQ(pstr(cp, "dtype"), std::string("i8a8h"));
+            CHECK_EQ(pint(cp, "group"), 256);
+        }
+
+        auto trunk = kit(b, { 8 }, { 33 });
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 1, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, 3);
         CHECK_PASSES(b, ctxs);
     }
 }

@@ -4,6 +4,7 @@
  *   ErnieDense   act -> gate_up (IQ8R) -> situ_mul -> had_quant_act_i8g (256) -> down (IQ8R) -> out
  *
  *   ErnieMoe     act.x -> gemm_nt_f32 [gate | gate_1] -> router_ernie_topk          -> ids, ew
+ *                (IQ8R router: gemm_nt_q i8a8h over act's rotated codes, then cast to f32)
  *                act   -> shared gate_up (IQ8R) -> situ_mul -> had_quant_act_i8g -> down -> sout
  *                act   -> fc1_latent (IQ8R) -> z -> quant 32/ue8m0 (MXFP8)
  *                      -> MoeQ (scatter, MXFP4 gate_up a_group 32, situ_mul, quant 32/ue8m0,
@@ -224,6 +225,7 @@ struct ErnieMoe {
         ActQ    in{};          /* [max_tok, 4096]  bf16 + rotated i8 group-256 codes, set by caller */
         rad_buf out = 0;       /* [max_tok, 4096]  bf16, set by caller */
         rad_buf logits = 0;    /* [max_tok, 1024]  f32, the two routers' logits side by side */
+        rad_buf router_y = 0;  /* [max_tok, 1024]  bf16, IQ8R router GEMM before the f32 cast */
         rad_buf sgu = 0;       /* [max_tok, 4096]  bf16, the shared expert's w1 | w3 */
         ActQ    sff{};         /* [max_tok, 2048]  its SiTU product + i8 group-256 scratch for down */
         rad_buf sout = 0;      /* [max_tok, 4096]  bf16, the shared expert's output */
@@ -240,8 +242,9 @@ struct ErnieMoe {
     Config cfg{};
     Wire   w{};
     int    layer = 0;
-    rad_weight w_router = 0, w_bias = 0, w_scale = 0, w_lnorm = 0;
-    rad_op op_router = 0, op_topk = 0, op_add = 0;
+    rad_weight w_router = 0, w_router_s = 0, w_bias = 0, w_scale = 0, w_lnorm = 0;
+    rad_op op_router = 0, op_router_cast = 0, op_topk = 0, op_add = 0;
+    bool   router_iq8r = false;
     ErnieGlu      shared{};
     LinearQ       fc1{}, fc2{};
     QuantAct      lat_q{};
@@ -273,12 +276,14 @@ struct ErnieMoe {
         using S = ErnieFfnShape;
         const int64_t T = g.max_tok, slots = pass_rows(g, c) * S::kTopK, ne = c.n_expert;
         w->logits = decl_b(b, nm.f("ernie_moe.logits"), RAD_F32, { T, 2 * S::kExperts });
+        w->router_y = decl_b(b, nm.f("ernie_moe.router_y"), RAD_BF16, { T, 2 * S::kExperts });
         w->sgu = decl_b(b, nm.f("ernie_moe.shared_gate_up"), RAD_BF16, { T, 2 * S::kSharedFF });
         w->sff.x = decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, S::kSharedFF });
         w->sout = decl_b(b, nm.f("ernie_moe.shared_out"), RAD_BF16, { T, S::kEmbd });
         w->lat.x = decl_b(b, nm.f("ernie_moe.latent"), RAD_BF16, { T, S::kLatent });
         w->ln.x = decl_b(b, nm.f("ernie_moe.latent_norm"), RAD_BF16, { T, S::kLatent });
-        if (!w->logits || !w->sgu || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x)
+        if (!w->logits || !w->router_y || !w->sgu || !w->sff.x || !w->sout || !w->lat.x ||
+            !w->ln.x)
             return RAD_E_INVAL;
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
             if (c.expert_iqr)
@@ -389,10 +394,13 @@ struct ErnieMoe {
             (int64_t)(*cfg.order)[(size_t)l].size() != S::kExperts)
             return RAD_E_INVAL;
 
-        /* ---- The split-feature router: both [512, 4096] bf16 projections as one [1024, 4096]
+        /* ---- The split-feature router: both [512, 4096] projections as one [1024, 4096]
          * weight, f32 logits (a sigmoid each, summed, inside the selection), top 10 of
          * sum + correction bias, the unbiased sums renormalised then times the per-expert scale.
-         * Replicated, so every rank routes alike and only the scatter knows the window. */
+         * Replicated, so every rank routes alike and only the scatter knows the window.
+         * BF16 stays gemm_nt_f32 (bit-identical). IQ8R reads the ffn norm's rotated codes and
+         * casts the bf16 GEMM to f32; the scale view is `.wscale` so it does not collide with
+         * the per-expert correction scale at `.scale`. */
         {
             const char* rn = nm.f("blk.%d.ernie_router.weight", l);
             const char* cn = nm.f("blk.%d.ernie_router.correction", l);
@@ -401,13 +409,43 @@ struct ErnieMoe {
                                              nm.ckpt("%s.gate.weight_1", pre) }));
             RAD_ARCH_TRY(map_copy(b, cn, nm.ckpt("%s.e_score_correction_bias", pre)));
             RAD_ARCH_TRY(map_copy(b, sn, nm.ckpt("%s.gate.routed_scaling_factor_param", pre)));
-            w_router = decl_w(b, rn, RAD_BF16, { 2 * S::kExperts, S::kEmbd }, RAD_ACCESS_PER_TOKEN,
-                              RAD_SHARD_NONE, grp);
             w_bias = decl_w(b, cn, RAD_F32, { S::kExperts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp);
             w_scale = decl_w(b, sn, RAD_F32, { S::kExperts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                              grp);
-            if (!w_router || !w_bias || !w_scale) return RAD_E_INVAL;
+            if (!w_bias || !w_scale) return RAD_E_INVAL;
+            RadEncoding renc{};
+            router_iq8r = weight_enc(b, rn, &renc) && linear_is_iq8r(renc);
+            if (router_iq8r) {
+                if (!w.in.q8 || !w.in.s8 || w.in.g8 != S::kTrunkGroup || !w.router_y)
+                    return RAD_E_DTYPE;
+                w_router = decl_view(b, rn, nullptr, "codes", RAD_I8,
+                                     { 2 * S::kExperts, S::kEmbd }, RAD_ACCESS_PER_TOKEN,
+                                     RAD_SHARD_NONE, grp);
+                w_router_s = decl_view(b, nm.f("blk.%d.ernie_router.wscale", l), rn,
+                                       "scale,scale.1", RAD_U8, { 2 * S::kExperts, S::kEmbd },
+                                       RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
+                if (!w_router || !w_router_s) return RAD_E_INVAL;
+                op_router = decl_gemm_q(b, g.max_tok, 2 * S::kExperts, S::kEmbd,
+                                        (int)S::kTrunkGroup, "i8a8h", w_router, w_router_s,
+                                        { w.in.q8, w.in.s8 }, w.router_y);
+                op_router_cast = cast_op(b, g.max_tok, 2 * S::kExperts, "bf16", "f32",
+                                         w.router_y, w.logits);
+                if (!op_router || !op_router_cast) return RAD_E_INVAL;
+            } else {
+                w_router = decl_w(b, rn, RAD_BF16, { 2 * S::kExperts, S::kEmbd },
+                                  RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
+                if (!w_router) return RAD_E_INVAL;
+                op_router = rw(b,
+                               RAD_OP(b, "gemm_nt_f32",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                 RAD_INT("N", 2 * S::kExperts),
+                                                 RAD_INT("K", S::kEmbd), RAD_STR("dtype", "bf16"),
+                                                 RAD_STR("w_dtype", "bf16")),
+                                      RAD_WEIGHTS(w_router)),
+                               { w.in.x }, { w.logits });
+                if (!op_router) return RAD_E_INVAL;
+            }
             if (ord) {
                 /* Label j is model expert ord[j] in both halves of the split-feature router. */
                 std::vector<int32_t> rows((size_t)(2 * S::kExperts));
@@ -416,16 +454,12 @@ struct ErnieMoe {
                     rows[(size_t)(S::kExperts + j)] = (int32_t)S::kExperts + ord[j];
                 }
                 RAD_ARCH_TRY(rad_weight_row_order(b, w_router, rows.data(), 2 * S::kExperts));
+                if (router_iq8r)
+                    RAD_ARCH_TRY(rad_weight_row_order(b, w_router_s, rows.data(),
+                                                      2 * S::kExperts));
                 RAD_ARCH_TRY(rad_weight_row_order(b, w_bias, ord, S::kExperts));
                 RAD_ARCH_TRY(rad_weight_row_order(b, w_scale, ord, S::kExperts));
             }
-            op_router = rw(b, RAD_OP(b, "gemm_nt_f32",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
-                                                RAD_INT("N", 2 * S::kExperts),
-                                                RAD_INT("K", S::kEmbd), RAD_STR("dtype", "bf16"),
-                                                RAD_STR("w_dtype", "bf16")),
-                                     RAD_WEIGHTS(w_router)),
-                           { w.in.x }, { w.logits });
             op_topk = rw(b, RAD_OP(b, "router_ernie_topk",
                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                               RAD_INT("n_expert", S::kExperts),
@@ -522,7 +556,15 @@ struct ErnieMoe {
     void step(RadCtx* c, const RadBatch* batch) const {
         using S = ErnieFfnShape;
         const int64_t T = batch->n_tok;
-        RAD_ISSUE_N(c, op_router, T, brows(w.in.x, T), RAD_W(w_router), brows(w.logits, T));
+        if (router_iq8r) {
+            RAD_ISSUE_N(c, op_router, T, brow_slice(w.in.q8, 0, T, S::kEmbd),
+                        brow_slice(w.in.s8, 0, T, S::kEmbd / w.in.g8), RAD_W(w_router),
+                        RAD_W(w_router_s), brow_slice(w.router_y, 0, T, 2 * S::kExperts),
+                        RAD_NONE, RAD_NONE);
+            RAD_ISSUE_N(c, op_router_cast, T, brows(w.router_y, T), brows(w.logits, T));
+        } else {
+            RAD_ISSUE_N(c, op_router, T, brows(w.in.x, T), RAD_W(w_router), brows(w.logits, T));
+        }
         RAD_ISSUE_N(c, op_topk, T, brows(w.logits, T), RAD_W(w_bias), RAD_W(w_scale),
                     brows(w.moe.ids, T), brows(w.moe.ew, T));
         shared.step(c, T);

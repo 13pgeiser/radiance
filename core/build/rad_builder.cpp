@@ -972,9 +972,12 @@ int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
     if (h == 0 || h >= prog_.weights.size() || !order) return RAD_E_INVAL;
     WeightInfo& w = prog_.weights[h];
     const RadWeightDecl& d = w.decl;
-    if (d.shard != RAD_SHARD_NONE || d.n_row_parts > 1 || d.source || d.planes) {
-        err(RAD_E_INVAL, "weight '%s': a row order is for a whole weight of its own name "
-                         "(RAD_SHARD_NONE, no stacked parts, no view)", w.name.c_str());
+    /* A view of the whole matrix (IQ8R codes, or its scale planes) is the entry's rows too:
+     * the loader applies the order to every selected plane. A shard or stacked parts would be a
+     * different cut. */
+    if (d.shard != RAD_SHARD_NONE || d.n_row_parts > 1) {
+        err(RAD_E_INVAL, "weight '%s': a row order is for a whole weight "
+                         "(RAD_SHARD_NONE, no stacked parts)", w.name.c_str());
         return RAD_E_INVAL;
     }
     if (d.rank < 1 || n != d.shape[0] || rad_dtype_bits(d.dtype) < 8) {

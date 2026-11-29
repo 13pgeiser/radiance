@@ -99,6 +99,9 @@ struct ErnieDspark {
         ErnieMoe::Wire mw{};
         ErnieMoe::Config moe_cfg{};
         rad_weight token = 0, head = 0, mm_r = 0, mm_t = 0;
+        /* Non-null when the shared lm_head is IQ8R: the drafter reuses its views and declares
+         * its own quant, GEMM and f32 cast. Null keeps logits_gemm over `head`. */
+        const LinearQ* head_q = nullptr;
         rad_buf taps = 0;            /* [max_tok, 3 * 4096] bf16 PERSIST, written by the trunk */
     };
 
@@ -126,10 +129,12 @@ struct ErnieDspark {
     rad_op     op_tap_gather = 0, op_fnorm = 0;
 
     /* ---- the query pass and the head */
-    rad_buf    dh = 0, hs = 0, dlog = 0;
+    rad_buf    dh = 0, hs = 0, dlog = 0, head_bf = 0;
+    ActQ       head_act{};
     rad_weight w_hc_fn = 0, w_hc_scale = 0, w_hc_base = 0, w_norm = 0;
     rad_op     op_embed = 0, op_embed_ar = 0, op_expand = 0, op_contract = 0, op_norm = 0;
-    rad_op     op_gather = 0, op_logits = 0, op_attn_ar = 0, op_zero_y = 0;
+    rad_op     op_gather = 0, op_logits = 0, op_head_q = 0, op_head_cast = 0, op_attn_ar = 0,
+               op_zero_y = 0;
 
     /* ---- the walk */
     rad_buf    memb = 0, e = 0, bias = 0, lg = 0, lgb = 0, tidx = 0, tval = 0, pairs = 0,
@@ -443,12 +448,25 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                                      RAD_STR("dtype", "bf16")),
                           RAD_NOWEIGHTS),
                    { dh }, { hs });
-    op_logits = rw(b,
-                   RAD_OP(b, "logits_gemm",
-                          RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n_vocab", Vs),
-                                     RAD_INT("n_embd", kEmbd), RAD_STR("dtype", "bf16")),
-                          RAD_WEIGHTS(t.head)),
-                   { hs }, { dlog });
+    if (t.head_q) {
+        head_act.x = hs;
+        RAD_ARCH_TRY(head_act.declare_trunk_self(b, nm, g, "dspark.logit_q", kEmbd, qrows));
+        head_bf = decl_b(b, nm.f("dspark.logit_bf16"), RAD_BF16, { qrows, Vs });
+        if (!head_bf || !head_act.q8 || !head_act.s8) return RAD_E_INVAL;
+        op_head_q = decl_quant_act(b, "had_quant_act_i8g", qrows, kEmbd,
+                                   (int)RAD_I8_GROUP_WIDE, hs, head_act.q8, head_act.s8);
+        op_logits = decl_gemm_q(b, qrows, Vs, kEmbd, (int)RAD_I8_GROUP_WIDE, "i8a8h",
+                                t.head_q->w, t.head_q->ws, { head_act.q8, head_act.s8 }, head_bf);
+        op_head_cast = cast_op(b, qrows, Vs, "bf16", "f32", head_bf, dlog);
+        if (!op_head_q || !op_logits || !op_head_cast) return RAD_E_INVAL;
+    } else {
+        op_logits = rw(b,
+                       RAD_OP(b, "logits_gemm",
+                              RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n_vocab", Vs),
+                                         RAD_INT("n_embd", kEmbd), RAD_STR("dtype", "bf16")),
+                              RAD_WEIGHTS(t.head)),
+                       { hs }, { dlog });
+    }
     if (!op_contract || !op_norm || !op_gather || !op_logits) return RAD_E_INVAL;
 
     /* ---------------------------------------------------------------- the walk
@@ -611,9 +629,20 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
     }
     const int64_t Vs = g.n_vocab;
     RAD_ISSUE_N(c, op_gather, R, brows(dh, T), praw(batch->out_ids, RAD_I32, R), brows(hs, R));
-    /* [S, 7 * Vs] read as the head's [S * 7, Vs] rows. */
-    RAD_ISSUE_N(c, op_logits, R, brows(hs, R), RAD_W(t.head),
-                RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs));
+    /* [S, 7 * Vs] read as the head's [S * 7, Vs] rows. An IQ8R head quantises, projects to
+     * bf16, then widens into that view; a bf16 head writes the view directly. */
+    if (t.head_q) {
+        RAD_ISSUE_N(c, op_head_q, R, brow_slice(hs, 0, R, kEmbd),
+                    brow_slice(head_act.q8, 0, R, kEmbd),
+                    brow_slice(head_act.s8, 0, R, kEmbd / RAD_I8_GROUP_WIDE));
+        RAD_ISSUE_N(c, op_logits, R, brow_slice(head_act.q8, 0, R, kEmbd),
+                    brow_slice(head_act.s8, 0, R, kEmbd / RAD_I8_GROUP_WIDE), RAD_W(t.head_q->w),
+                    RAD_W(t.head_q->ws), brow_slice(head_bf, 0, R, Vs), RAD_NONE, RAD_NONE);
+        RAD_ISSUE_N(c, op_head_cast, R, brows(head_bf, R),
+                    RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs));
+    } else {
+        RAD_ISSUE_N(c, op_logits, R, brows(hs, R), RAD_W(t.head), RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs));
+    }
 
     for (int64_t i = 0; i < kBlock; ++i) {
         if (i == 0) {
