@@ -2462,6 +2462,112 @@ TEST(several_models_in_one_process_answer_as_they_do_alone) {
     }
 }
 
+/* Disaggregated prefill (docs/DISAGG.md): two engines of one container in one process, `pre`
+ * computing prompts and `gen` generating from them. A prompt sent to `gen` is computed on `pre` up
+ * to the handoff point (the last chunk quantum short of its end), crosses in pinned host memory as
+ * KV blocks and the state behind them, and `gen` computes the rest and samples. The answer is the
+ * one a single engine gives, token for token and probability for probability, and `gen` reports
+ * the handed-over prefix as cached: it computed none of it.
+ *
+ * On the tiny hybrid the state is recurrent (delta-net and convolution state); on the tiny 31Bs it
+ * is the sliding layers' window, 64 tokens or (as the 31B's) every row from 0, with the block
+ * drafter's window beside it, so the drafter drafts from the first decode step as after any hit
+ * that keeps its window: as many drafts as a cold run's.
+ *
+ * Then the things a handoff must not break: the same prompt again is served from `gen`'s own cache
+ * (no second trip), a prompt too short for the trip is computed where it is generated, and `pre`
+ * asked directly still answers as any model does. */
+TEST(a_prompt_prefilled_on_one_engine_and_generated_on_another_is_one_engines_answer) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> prompt = prompt_ids(51, 300), brief = prompt_ids(52, 40);
+    struct Case { const std::string* model; const char* spec; const char* what; };
+    const Case cases[] = { { &world().qwen35, "0", "hybrid, recurrent state" },
+                           { &world().g31_df2, "7", "31B, a 64-token window, drafting" },
+                           { &world().g31w_df2, "7", "31B, the whole prompt in its window, drafting" } };
+    for (const Case& c : cases) {
+        json cold, cold_brief;
+        {
+            Server s;
+            REQUIRE(s.start(*c.model, { "--num-speculative-tokens", c.spec, "--no-prefix-cache",
+                                        "--max-num-seqs", "4" }));
+            cold = post(s.port, "/completion", completion(prompt, 24, 0.0, 0, 3));
+            cold_brief = post(s.port, "/completion", completion(brief, 12, 0.0, 0, 3));
+            CHECK_EQ(s.stop(), 0);
+        }
+        REQUIRE(cold.contains("completion_probabilities"));
+        CHECK_EQ(tokens_of(cold).size(), (size_t)24);
+
+        const std::string yaml =
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+            "         debug-accept-reference-kernels: true, log: debug}\n"
+            "defaults: {max-num-seqs: 4, gpu-memory-mib: 200, num-speculative-tokens: " +
+            std::string(c.spec) + ",\n"
+            "           prefix-cache-mib: 64, checkpoint-interval: 64}\n"
+            "models:\n"
+            "  gen: {model: " + *c.model + ", prefill-model: pre, handoff-min-tokens: 64}\n"
+            "  pre: {model: " + *c.model + ", handoff-pool-mib: 64}\n";
+        Server s;
+        REQUIRE(s.start_yaml(yaml));
+        auto ask = [&](const char* model, const std::vector<int32_t>& p, int n) {
+            json req = completion(p, n, 0.0, 0, 3);
+            req["model"] = model;
+            int st = 0;
+            const json r = post(s.port, "/completion", req, &st);
+            CHECK_EQ(st, 200);
+            return r;
+        };
+        auto same = [&](const json& got, const json& want, const char* which) {
+            const bool ok = tokens_of(got) == tokens_of(want) &&
+                            got.value("completion_probabilities", json()) ==
+                                want.value("completion_probabilities", json());
+            if (!ok)
+                fprintf(stderr, "    %s, %s:\n    got  %s\n    want %s\n", c.what, which,
+                        show(tokens_of(got)).c_str(), show(tokens_of(want)).c_str());
+            return ok;
+        };
+
+        /* The handoff point is on the chunk quantum (64 tokens on the hybrid, a 16-token block on
+         * the 31Bs) and at least a token short of the prompt's end. */
+        const json handed = ask("gen", prompt, 24);
+        CHECK(same(handed, cold, "handed over"));
+        const int64_t c1 = timing(handed, "cache_n");
+        if (!(c1 >= 236 && c1 < 300 && c1 % 16 == 0))
+            fprintf(stderr, "    %s: %lld of 300 prompt tokens cached after the handoff\n", c.what,
+                    (long long)c1);
+        CHECK(c1 >= 236);
+        CHECK(c1 < 300);
+        CHECK_EQ(c1 % 16, (int64_t)0);
+        /* The drafter had its window: it drafted as much as a cold run's did. */
+        const int64_t d = timing(handed, "draft_n"), dc = timing(cold, "draft_n");
+        if (d != dc)
+            fprintf(stderr, "    %s: %lld drafts after the handoff, %lld cold\n", c.what,
+                    (long long)d, (long long)dc);
+        CHECK_EQ(d, dc);
+
+        const json again = ask("gen", prompt, 24);
+        CHECK(same(again, cold, "the repeat"));
+        CHECK(timing(again, "cache_n") >= c1);
+
+        const json small = ask("gen", brief, 12);
+        CHECK(same(small, cold_brief, "the short prompt"));
+        CHECK_EQ(timing(small, "cache_n"), (int64_t)0);
+
+        const json direct = ask("pre", prompt, 24);
+        CHECK(same(direct, cold, "the prefill model asked directly"));
+
+        CHECK_EQ(s.stop(), 0);
+        const std::string log = s.output();
+        /* One trip: the first request's. The repeat found its prefix in `gen`'s cache. */
+        size_t trips = 0;
+        for (size_t at = log.find("prompt tokens computed on 'pre'"); at != std::string::npos;
+             at = log.find("prompt tokens computed on 'pre'", at + 1))
+            ++trips;
+        if (trips != 1)
+            fprintf(stderr, "    %s: handoffs logged: %zu\n%s\n", c.what, trips, tail(log).c_str());
+        CHECK_EQ(trips, (size_t)1);
+    }
+}
+
 /* --checkpoint-slots auto, the default, sizes the snapshot store from --max-num-seqs and what the
  * retention policy keeps for a --max-model-len session (the tiny hybrid's 4096 tokens are two
  * 2048-token intervals: 2 snapshots, 3 a sequence), says so on its startup line and reports the

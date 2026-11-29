@@ -634,6 +634,14 @@ public:
                         const std::vector<int32_t>* win = nullptr);
     int checkpoint_restore(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
                            const std::vector<int32_t>* win = nullptr);
+    /* checkpoint_save into memory the store does not own: a handoff's parcel (core/mem/parcel.h),
+     * whose snapshot is laid out as a store slot is. `slot_base` is the whole slot's first byte
+     * (pinned host memory, at least every rank's shard long); this rank writes its shard where it
+     * would in the store, checkpoint_rank_off() in. The consumer copies the slot into its own
+     * store whole, so the bytes need no second form. */
+    int checkpoint_save_to(const int32_t* state_slots, int n_slots, void* slot_base, RadStream s,
+                           const std::vector<int32_t>* win = nullptr);
+    int64_t checkpoint_rank_off() const { return ck_rank_off_; }
 
     /* ---------------- the checkpoint stage ----------------
      *
@@ -710,9 +718,12 @@ private:
      * group that is not windowed. */
     bool apply_runtime_window(KVGroupPlan& p) const;
 
-    /* One traversal serving both checkpoint directions; see checkpoint_save. */
+    /* One traversal serving both checkpoint directions; see checkpoint_save. `ck` is this rank's
+     * shard of the slot; `ck_slot` only names it in messages (-1 for memory outside the store). */
     int checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot, bool save,
                         RadStream s, const std::vector<int32_t>* win);
+    int checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots, int32_t ck_slot,
+                           bool save, RadStream s, const std::vector<int32_t>* win);
 
     struct Seq {
         uint64_t id = 0;

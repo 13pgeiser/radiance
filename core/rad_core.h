@@ -757,6 +757,8 @@ struct TokenScores {
     std::vector<float>   logits;
 };
 
+struct KVParcel;   /* core/mem/parcel.h */
+
 struct Request {
     uint64_t             id = 0;
     /* The runtime LoRA adapter this request runs with (core/lora/): its slot in the adapter pools,
@@ -875,6 +877,22 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+
+    /* Disaggregated prefill (docs/DISAGG.md): a prompt computed by one engine and generated from
+     * by another engine of the same model, the KV crossing in a parcel (core/mem/parcel.h).
+     *
+     * `parcel_out`: this request only prefills. Its prompt is the prefix to hand over, a whole
+     * number of cache entries. Once computed, the request keeps its blocks while the engine copies
+     * them and the state behind them into the parcel (Engine::export_tick), and then finishes
+     * with reason "handoff" and nothing generated: the token its last step samples is dropped,
+     * and no step is issued ahead of it, which would advance the state the parcel must hold.
+     *
+     * `parcel_in`: the first parcel_in->n_tokens tokens of this prompt are in the parcel. The
+     * admission scatters them into this engine's pool and indexes them in its prefix cache, so
+     * the lookup that follows finds a hit ending there. A parcel that cannot be used (another
+     * layout, no room) is ignored and the prompt is computed here. */
+    std::shared_ptr<KVParcel> parcel_out;
+    std::shared_ptr<KVParcel> parcel_in;
 
     std::string          finish_reason;
     void*                sink = nullptr;      /* the server's per-request stream sink */
@@ -1149,6 +1167,21 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+
+    /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
+     * computing prompts and one generating, the computed prefix crossing in pinned host memory.
+     *
+     * `handoff_pool_mib` makes this engine a prefill end: that much pinned host memory holds the
+     * prefixes on their way out (core/mem/parcel.h). 0 is off.
+     * `prefill_model` makes it a decode end: the fleet model whose engine computes its prompts.
+     * `handoff_min_tokens` is the shortest prefix worth the trip; a shorter prompt is computed
+     * where it is generated.
+     *
+     * Both ends need the host tier's transfer (--prefix-cache-mib): a handoff is the tiers'
+     * gather on one engine and scatter on the other. */
+    int64_t     handoff_pool_mib = 0;
+    std::string prefill_model;
+    int64_t     handoff_min_tokens = 1024;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The

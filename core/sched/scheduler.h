@@ -160,6 +160,17 @@ struct SchedReq {
      * admission happens). */
     bool     restore_cut = false;
 
+    /* A prefill-only request (Request::parcel_out) whose prompt is computed and whose blocks the
+     * engine is copying into the parcel: it holds its blocks and its state and takes no row.
+     * `export_gen` moves every time that stops being true of what the engine began to copy (a
+     * preemption took the blocks, the request closed), so a copy in flight can tell it is stale.
+     * `export_copy` is true while the engine actually has GPU reads (gather / snapshot save) in
+     * flight against this sequence's blocks and state slots: cancel() defers freeing them and
+     * preemption skips the sequence until finish_export() reports the copy landed or fenced. */
+    bool     exporting = false;
+    bool     export_copy = false;
+    uint32_t export_gen = 0;
+
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
         return (int64_t)req->prompt.size() + (int64_t)req->output.size();
@@ -248,6 +259,32 @@ public:
      * because cancel() appends from HTTP threads; swapping the same vectors keeps both
      * capacities, so steady state allocates nothing. */
     void     take_completed(std::vector<uint64_t>* out);
+
+    /* ---------------- disaggregated prefill: the copy out (docs/DISAGG.md) ----------------
+     *
+     * A request with Request::parcel_out stops where its prompt ends and waits, holding its
+     * blocks, for the engine to copy them into the parcel. take_exports hands the engine the
+     * requests that reached that point since the last call; the engine reads each one's block
+     * tables under hold(), copies, and calls finish_export, which closes the request (reason
+     * "handoff", or failed with `status`). export_live_locked is the engine's check, under
+     * hold(), that the sequence it is copying is still the one it started on. */
+    struct ExportDue {
+        uint64_t id = 0;
+        uint32_t gen = 0;
+        std::shared_ptr<KVParcel> parcel;
+    };
+    void take_exports(std::vector<ExportDue>* out);
+    bool export_live_locked(uint64_t id, uint32_t gen) const;
+    /* Under hold(): as export_live_locked, and marks the sequence's blocks and state slots held
+     * by an in-flight copy until finish_export() lands (so a concurrent cancel defers freeing them
+     * and preemption leaves the sequence alone). */
+    bool begin_export_locked(uint64_t id, uint32_t gen);
+    void finish_export(uint64_t id, uint32_t gen, int status, bool fenced = true);
+    /* Requests waiting in that state, for the idle loop: it keeps turning while there are any. */
+    int  exporting() const { return n_exporting_.load(std::memory_order_acquire); }
+    /* The prompt tail a prefix hit leaves to be recomputed so a windowed block drafter has
+     * context (draft_refill_); 0 when no drafter needs it. Fixed at init. */
+    int64_t draft_refill() const { return draft_refill_; }
     int      reap(uint64_t id);
 
     /* ---------------------------------------------------------- the step record (--diagnose)
@@ -819,6 +856,12 @@ private:
     std::vector<int32_t> running_;
     std::vector<int32_t> waiting_;
     std::vector<uint64_t> completed_;
+    /* Requests that began to wait for their copy out since take_exports last ran, and how many
+     * wait now. */
+    std::vector<ExportDue> exports_;
+    std::atomic<int> n_exporting_{0};
+    /* Ends that wait (the copy is done, the blocks were taken, the request closed). */
+    void export_end(SchedReq& s);
     /* StepResult's counts for the step being committed: the ids whose prompt it completed, and the
      * requests it ended. Reset at every commit. */
     std::vector<uint64_t> last_prefill_ids_;

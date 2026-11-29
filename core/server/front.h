@@ -178,6 +178,11 @@ public:
      * neither brings a model back nor keeps one from going idle. */
     std::string peek(const std::string& model, const std::string& path);
 
+    /* One model's call of another (disaggregated prefill: a decode end's prompt on its prefill
+     * end, Server::handoff_prefill): `model`'s server, open for as long as `*held` lives, waited
+     * for as a request for it would be. Null when there is no such model or it did not open. */
+    Server* partner(const std::string& model, std::shared_ptr<void>* held);
+
     /* Blocks serving until stop(). */
     int  run();
     int  port() const { return transport_.port(); }

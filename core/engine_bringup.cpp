@@ -2202,7 +2202,8 @@ int Engine::plan() {
                     entry += p->bytes_per_block * (bs / p->block_size);
                     ng += (int)(bs / p->block_size);
                 }
-                const int64_t tier = TierExec::device_bytes(entry, ng, TierExec::sizes(entry, ctx, bs));
+                const int64_t tier = TierExec::device_bytes(
+                    entry, ng, TierExec::sizes(entry, ctx, bs, cfg_.handoff_pool_mib > 0));
                 f.staging += tier;
                 lazy += tier;
             }
@@ -2231,6 +2232,13 @@ int Engine::plan() {
         const int64_t ck_cap = INT64_MAX / 8;
         const int64_t ck_store = !cfg_.prefix_cache || ck_slot <= 0 ? 0
                                  : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
+        /* A prefill end's handoff pool is pinned in configure_kv too: its blocks, and a snapshot
+         * for each parcel it may have out (docs/DISAGG.md). */
+        const int64_t handoff_host =
+            cfg_.handoff_pool_mib > 0 && cfg_.prefix_cache && cfg_.prefix_cache_mib > 0
+                ? (cfg_.handoff_pool_mib << 20) +
+                      ParcelPool::parcels_for(cfg_.max_seqs) * std::min(ck_slot, ck_cap / 4096)
+                : 0;
         /* The direction table was allocated in declare(); it is not part of the program, and
          * claiming its bytes back keeps a deployment that offers a vector planning against the
          * same card as one that does not (VramFacts::held_out). */
@@ -2245,7 +2253,8 @@ int Engine::plan() {
              * VRAM, perhaps for minutes, and a table moved to the card after the grant would come
              * out of the cache's floor. An embedding left to its default goes to the card when the
              * host cannot hold it; a placement asked for is refused. */
-            const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas;
+            const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
+                                 handoff_host;
             const TablePlacement emb_first = cfg_.embedding_placement;
             auto pin_for = [&](bool emb) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
@@ -2334,7 +2343,8 @@ int Engine::plan() {
             }
         }
         RAD_TRY(resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
-                                        ngram_device, ngram_host, ck_store + host_arenas));
+                                        ngram_device, ngram_host,
+                                        ck_store + host_arenas + handoff_host));
         /* --draft-expert-placement host: the drafter's experts are pinned in the host pool before
          * the strategy runs, so they leave the elastic plane the card must hold and the pool must
          * have room for them on top of the trunk's spill. The pool grows here, before the split,
@@ -5300,7 +5310,7 @@ int Engine::configure_kv() {
                  * context. TierExec::sizes holds the arithmetic, which the VRAM budget uses. */
                 const TierExec::Sizes tz = TierExec::sizes(
                     entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
-                    ranks_[0]->prefix.block_size());
+                    ranks_[0]->prefix.block_size(), /*whole_copy=*/cfg_.handoff_pool_mib > 0);
                 const int max_batch = tz.max_batch;
                 const int64_t max_copy = tz.max_copy, max_chain = tz.max_chain;
                 bool all = true;
@@ -5337,12 +5347,95 @@ int Engine::configure_kv() {
                     });
                     /* A capacity plan drops up to 512 MiB of the oldest host-only entries. */
                     pump_ = std::make_unique<TierPump>();
-                    pump_->max_copy = max_copy;
+                    /* The tiers' own copies stay four batches whatever a handoff's may be. */
+                    pump_->max_copy = std::min<int64_t>(
+                        max_copy, TierExec::kBatchesPerCopy * (int64_t)max_batch);
                     pump_->slow_budget = (int)std::min<int64_t>(
                         1 << 20, std::max<int64_t>(64, (512ll << 20) / std::max<int64_t>(1, slot_bytes)));
                     RAD_INFO("%s", ranks_[0]->tierx.report().c_str());
+
+                    /* ---- disaggregated prefill (docs/DISAGG.md) ----
+                     * A parcel is this transfer's slots and the snapshot store's, so its layout
+                     * is theirs. The signature folds in what the sizes alone would not tell
+                     * apart: which container, the resolved rotary scaling, each rank's window in
+                     * a slot, each cached group's fragment on each rank, both cache dtypes, and
+                     * the stateful/windowed checkpoint layout on each rank. */
+                    uint64_t sig = 1469598103934665603ull;
+                    auto mix = [&](const void* v, size_t n) {
+                        const unsigned char* q = (const unsigned char*)v;
+                        for (size_t i = 0; i < n; ++i) { sig ^= q[i]; sig *= 1099511628211ull; }
+                    };
+                    auto mix_i = [&](int64_t v) { mix(&v, sizeof v); };
+                    auto mix_d = [&](double v) { mix(&v, sizeof v); };
+                    auto mix_s = [&](const std::string& v) { mix(v.data(), v.size()); mix_i(-1); };
+                    mix_s(cfg_.model);
+                    mix_s(meta_.name ? meta_.name : "");
+                    mix_s(cfg_.kv_cache_dtype);
+                    mix_s(cfg_.state_cache_dtype);
+                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_, "");
+                    mix_s(rope.type);
+                    mix_d(rope.factor);
+                    mix_d(rope.orig);
+                    mix_i((int64_t)ranks_.size());
+                    mix_i(layout.rep_bytes);
+                    for (size_t i = 0; i < ranks_.size(); ++i) {
+                        mix_i(layout.own_off[i]);
+                        mix_i(layout.own_bytes[i]);
+                        mix_i(ranks_[i]->kv.checkpoint_bytes());
+                        mix_i(ranks_[i]->kv.checkpoint_rank_off());
+                        for (const KVGroupPlan& p : ranks_[i]->kv.plans()) {
+                            if (!p.stateful() && !p.win_snap) continue;
+                            mix_i((int64_t)p.kind);
+                            mix_i(p.n_layers);
+                            mix_i(p.conv_slots);
+                            mix_i(p.bytes_per_state);
+                            mix_i(p.win_snap ? 1 : 0);
+                            mix_i(p.window_blocks);
+                            mix_i(p.bytes_per_block);
+                            mix_i(p.drafter ? 1 : 0);
+                        }
+                        for (int32_t g : cg) {
+                            const KVGroupPlan* gp = ranks_[i]->kv.plan(g);
+                            mix_i(gp ? gp->n_layers : -1);
+                            mix_i(gp ? gp->layer_bytes_per_block() : -1);
+                            mix_i(gp ? gp->block_size : -1);
+                            mix_i(gp ? (gp->zero ? 1 : 0) + (gp->replicated ? 2 : 0) : -1);
+                        }
+                    }
+                    parcel_layout_.slot_bytes   = slot_bytes;
+                    parcel_layout_.block_tokens = tc.block_tokens;
+                    parcel_layout_.snap_bytes   = ck_slot_bytes;
+                    parcel_layout_.sig          = sig;
+                    if (cfg_.handoff_pool_mib > 0) {
+                        auto pool = std::make_shared<ParcelPool>();
+                        const int64_t parcels = ParcelPool::parcels_for(cfg_.max_seqs);
+                        const int ps = pool->open(parcel_layout_, cfg_.handoff_pool_mib << 20, parcels);
+                        if (ps != RAD_OK) {
+                            RAD_ERR("--handoff-pool-mib %lld: the host did not pin %s for computed "
+                                    "prompts on their way out (%s)", (long long)cfg_.handoff_pool_mib,
+                                    humanb(cfg_.handoff_pool_mib << 20).c_str(), rad_strerror(ps));
+                            return ps;
+                        }
+                        parcel_pool_ = std::move(pool);
+                        handoff_host_bytes_ = parcel_pool_->stats().cap_bytes;
+                        RAD_INFO("handoff: this engine prefills for another -- %s of pinned host "
+                                 "memory holds computed prompts on their way out (%lld tokens of "
+                                 "%s a %lld-token block, and %lld snapshot(s) of %s)",
+                                 humanb(parcel_pool_->stats().cap_bytes).c_str(),
+                                 (long long)(parcel_pool_->blocks().capacity() * tc.block_tokens),
+                                 humanb(slot_bytes).c_str(), (long long)tc.block_tokens,
+                                 (long long)(ck_slot_bytes > 0 ? parcels : 0),
+                                 humanb(ck_slot_bytes).c_str());
+                    }
                 }
             }
+            if ((cfg_.handoff_pool_mib > 0 || !cfg_.prefill_model.empty()) &&
+                !parcel_layout_.valid())
+                RAD_WARN("handoff: %s needs the host tier's transfer, which is off here "
+                         "(--prefix-cache-mib sizes it): a handoff is its gather on the prefill "
+                         "end and its scatter on the decode end. Prompts are computed where they "
+                         "are generated.",
+                         cfg_.handoff_pool_mib > 0 ? "--handoff-pool-mib" : "--prefill-model");
             /* Attached even when nothing moves: a null `tiers_` would also disable the session
              * record. With zero caps every call is bookkeeping only. */
             ranks_[0]->prefix.set_tiers(&T);

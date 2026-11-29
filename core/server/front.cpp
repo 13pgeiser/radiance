@@ -804,6 +804,15 @@ Handler Front::kept_job(const HttpRequest& q) {
     return nullptr;
 }
 
+Server* Front::partner(const std::string& model, std::shared_ptr<void>* held) {
+    Entry* e = nullptr;
+    HttpResponse refusal;
+    if (model.empty() ||
+        lease(model, "", -1, nullptr, &e, held, &refusal, /*operator_ok=*/false) != Got::Leased)
+        return nullptr;
+    return e->server;
+}
+
 HttpResponse Front::forward(HttpRequest q) {
     std::string canonical = path_canonical(q.path);
     const bool names_job = id_route(canonical);

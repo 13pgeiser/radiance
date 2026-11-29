@@ -29,6 +29,7 @@
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 
+#include <numeric>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -1359,7 +1360,20 @@ int Engine::step_loop() {
             if (sched_.has_deferred()) {
                 if (const int rc = release_deferred_quietly(); rc < 0) return fail_loop(rc);
             }
+            /* Parcels imported on a step that did not wait on the device (e.g. a non-final prefill
+             * chunk or a refused admission) stay held until the transfer streams drain here. */
+            if (!import_hold_.empty()) {
+                if (const int rc = drain_tier_streams(); rc < 0) return fail_loop(rc);
+                import_hold_.clear();
+            }
             tier_tick();
+            /* A handoff's copy out is in flight or waiting: its request's first token waits on
+             * it, so look again at the transfer's pace, not the idle wait's (up to 20 ms). */
+            if (!exports_.empty() || sched_.exporting() > 0) {
+                idle = 0;
+                sched_.wait_idle(woke, std::chrono::microseconds(50));
+                continue;
+            }
             /* A park waits here once the tiers' copies have landed, before the idle work that
              * would touch the card (the loan's fills). */
             if (hold_req_.load(std::memory_order_acquire) && !(pump_ && !pump_->copy.empty())) {
@@ -1668,6 +1682,11 @@ int Engine::step_loop() {
                                   rad_strerror(st)); return fail_loop(st); }
             so.early = false;
         }
+        /* Every scatter out of a parcel an admission took in ran ahead of this step, so once a
+         * step has actually waited on the device (so.n_rows > 0 or embedding_) those host slots
+         * are no longer read. A chunk that produced no row did not wait; keep holding until a
+         * later step drains or the idle loop drains the transfer streams. */
+        if (so.n_rows > 0 || embedding_) import_hold_.clear();
 
         /* The drafter for the next step already ran on the card; what remains is to check its
          * acceptance against the host's and publish its proposals. Each driver returns
@@ -2532,9 +2551,35 @@ void Engine::arena_tick(uint64_t now_ns) {
  * of that, and a transfer's records stay pending while it is out. */
 void Engine::tier_tick() {
     Rank& lead = *ranks_[0];
-    if (!pump_ || !lead.tierx.enabled()) return;
+    if (!pump_ || !lead.tierx.enabled()) {
+        /* A prefill-only request on an engine with no transfer to copy it out with: no server of
+         * this tree sends one (parcel_take hands out nothing here), but one that came some other
+         * way would wait for a copy that never starts. */
+        if (sched_.exporting() > 0) {
+            export_due_.clear();
+            sched_.take_exports(&export_due_);
+            for (const Scheduler::ExportDue& d : export_due_)
+                sched_.finish_export(d.id, d.gen, RAD_E_UNSUPPORTED);
+            export_due_.clear();
+        }
+        return;
+    }
     TierPump& P = *pump_;
     const uint64_t now = rad_mono_ns();
+
+    /* ---- prefill-only requests whose prompt is computed (docs/DISAGG.md) -------------------- */
+    if (sched_.exporting() > 0) {
+        export_due_.clear();
+        sched_.take_exports(&export_due_);
+        for (Scheduler::ExportDue& d : export_due_) {
+            Export x;
+            x.id = d.id;
+            x.gen = d.gen;
+            x.parcel = std::move(d.parcel);
+            x.t0 = now;
+            exports_.push_back(std::move(x));
+        }
+    }
 
     /* ---- a copy that has landed on every rank is reported ---------------------------------- */
     if (!P.copy.empty()) {
@@ -2545,7 +2590,16 @@ void Engine::tier_tick() {
             else if (P.copy_st[i] < 0) good = false;
         }
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-        if (all) {
+        if (all && P.exporting) {
+            /* A parcel's copy: nothing of it is the tiers' to hear of. A failed copy may have
+             * failed on a rank before its transfer stream waited on the compute stream's snapshot
+             * copy, so drain compute too whenever a snapshot was queued. */
+            const bool snap = !exports_.empty() && exports_.front().parcel &&
+                              exports_.front().parcel->has_snapshot;
+            P.export_fenced = good || export_fence(/*compute=*/snap);
+            P.export_result = good ? 1 : RAD_E_DEVICE;
+            P.copy.clear();
+        } else if (all) {
             /* RADIANCE_DEBUG_TIER_VERIFY: now that every rank's window has landed, each
              * follower's hash of the replicated groups it gathered is held against the window
              * the leader wrote (rad_kv_group_replicated's claim). The sums are taken either way,
@@ -2568,6 +2622,12 @@ void Engine::tier_tick() {
             P.copy.clear();
         }
     }
+
+    /* ---- a handoff's copy out ends its request; the next one goes first ---------------------- */
+    /* A request's first token waits on a handoff; nothing waits on a finished conversation's host
+     * copy. */
+    if (P.exporting && P.export_result != 0) export_finish(P);
+    if (P.copy.empty() && !exports_.empty()) (void)export_issue(P);
 
     /* ---- the next copy ---------------------------------------------------------------------- */
     if (P.copy.empty() && lead.tiers.writeback_waiting()) {
@@ -2637,11 +2697,23 @@ bool Engine::flush_copies() {
                 if (P.copy_st[i] < 0) good = false;
             }
             if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+            if (P.exporting) {
+                /* A handoff's copy has no record to report. Its request is ended by the next
+                 * tier_tick: that takes the scheduler's lock, which this call runs under. */
+                const bool snap = !exports_.empty() && exports_.front().parcel &&
+                                  exports_.front().parcel->has_snapshot;
+                P.export_fenced = good || export_fence(/*compute=*/snap);
+                P.export_result = good ? 1 : RAD_E_DEVICE;
+                P.copy.clear();
+                continue;
+            }
             const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
             if (report_tier_jobs(P.copy, ok, rad_mono_ns()) < 0) return false;
             P.copy.clear();
             landed = landed || good;
         }
+        /* The staging is free, but the pump is the export's until tier_tick has ended it. */
+        if (P.exporting) break;
         if (!lead.tiers.writeback_waiting()) break;
         lead.tiers.plan_writeback(P.max_copy, &P.copy);
         if (P.copy.empty()) break;
@@ -2808,6 +2880,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         /* Called inside Scheduler::step() under its lock, which makes touching the cache and rank
          * 0's manager safe; nothing here may call back into the scheduler. */
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
+            /* A prefix the prefill end computed comes in first (docs/DISAGG.md): what it leaves
+             * in the cache is found by the restore and the lookup like anything else there. */
+            if (req.parcel_in) handoff_import(req);
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
@@ -3005,6 +3080,468 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 /* The state slots a sequence owns, one per KV group, -1 where the group is not stateful. Read from
  * rank 0 and applied to every rank: only rank 0's KVManager tracks sequences (kv_iface_), and
  * every rank's pool has identical geometry, so a slot index means the same offset everywhere. */
+/* ------------------------------------------------------------------ disaggregated prefill */
+/* docs/DISAGG.md. The prefill end's half is a copy out that belongs to a request instead of to the
+ * idle tiers; the decode end's half is a restore whose bytes come from a parcel instead of the
+ * tiers' arena. Both run on the step thread through the tiers' own TierExec, so they inherit its
+ * ordering: a copy out waits for everything the compute stream had been given, and the step that
+ * reads restored blocks waits for the restore. */
+
+int64_t Engine::handoff_point(int64_t n_prompt) const {
+    if (!parcel_layout_.valid() || !cfg_.prefix_cache || ranks_.empty()) return 0;
+    /* State with no snapshot store: a hit resumes nowhere, with or without a parcel. */
+    if (ranks_[0]->kv.checkpoint_bytes() > 0 && parcel_layout_.snap_bytes <= 0) return 0;
+    /* --prefix-resume exact with nothing to snapshot: a hit steps back to the cold run's chunk
+     * grid (Scheduler::admit_one), so this engine would compute up to a chunk again. */
+    if (geo_.exact && parcel_layout_.snap_bytes <= 0) return 0;
+    const int64_t q = std::lcm(std::max<int64_t>(geo_.quantum, 1), parcel_layout_.block_tokens);
+    const int64_t own = std::max<int64_t>(1, sched_.draft_refill());
+    const int64_t h = (n_prompt - own) / q * q;
+    return h >= std::max<int64_t>(cfg_.handoff_min_tokens, q) ? h : 0;
+}
+
+bool Engine::handoff_range(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to) {
+    const int64_t h = handoff_point((int64_t)prompt.size());
+    if (h <= 0) return false;
+    static const std::vector<MMContentKey> kNoMedia;
+    int64_t held = 0, reuse = 0;
+    {
+        const auto lk = sched_.hold();
+        reuse = ranks_[0]->prefix.probe(prompt, kNoMedia, h, &held);
+    }
+    if (h - reuse < cfg_.handoff_min_tokens) return false;
+    *from = std::min(held, h);
+    *to = h;
+    return true;
+}
+
+std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tokens,
+                                              const ParcelLayout& want) {
+    if (!parcel_pool_ || !parcel_layout_.valid()) return nullptr;
+    if (parcel_layout_ != want) {
+        hand_.import_refused.fetch_add(1);
+        if (!take_warned_.exchange(true)) {
+            RAD_WARN("handoff: a decode end asked for a parcel of another layout than this "
+                     "prefill end's (%s a slot for %lld tokens and %s of state, here %s, %lld "
+                     "and %s): the two ends must serve the same container at the same --tp, "
+                     "cache dtypes, rotary scaling and state layout. Its prompts are computed "
+                     "on the decode end. Said once.",
+                     humanb(want.slot_bytes).c_str(), (long long)want.block_tokens,
+                     humanb(want.snap_bytes).c_str(),
+                     humanb(parcel_layout_.slot_bytes).c_str(),
+                     (long long)parcel_layout_.block_tokens,
+                     humanb(parcel_layout_.snap_bytes).c_str());
+        }
+        return nullptr;
+    }
+    return parcel_pool_->take(first_token, n_tokens);
+}
+
+Engine::HandoffStats Engine::handoff_stats() const {
+    HandoffStats s;
+    s.exports = hand_.exports.load();
+    s.export_failed = hand_.export_failed.load();
+    s.export_bytes = hand_.export_bytes.load();
+    s.export_ns = hand_.export_ns.load();
+    s.imports = hand_.imports.load();
+    s.import_entries = hand_.import_entries.load();
+    s.import_bytes = hand_.import_bytes.load();
+    s.import_ns = hand_.import_ns.load();
+    s.import_refused = hand_.import_refused.load();
+    s.import_short = hand_.import_short.load();
+    s.import_failed = hand_.import_failed.load();
+    if (parcel_pool_) s.pool = parcel_pool_->stats();
+    return s;
+}
+
+int Engine::export_plan_locked(const Export& x, std::vector<TierJob>* jobs, bool* queued) {
+    KVParcel& p = *x.parcel;
+    Rank& lead = *ranks_[0];
+    const PrefixCache& pc = lead.prefix;
+    if (p.layout != parcel_layout_ || !p.arena()) return RAD_E_SHAPE;
+    const std::vector<int32_t>& cg = pc.cached_groups();
+    const int64_t n = p.n_entries(), e0 = p.first_entry();
+    if (n < 0 || cg.empty() || p.end_entry() * pc.block_size() != p.n_tokens) return RAD_E_INVAL;
+
+    /* The parcel's entries from the sequence's own tables, in the entry's block order
+     * (PrefixCache::entry_groups). The sequence holds these blocks until the copy has landed, so
+     * nothing is asked of the cache: it may not have published the prompt yet. */
+    jobs->assign((size_t)n, TierJob{});
+    for (int64_t e = 0; e < n; ++e) {
+        TierJob& j = (*jobs)[(size_t)e];
+        j.kind = TierJob::Kind::WriteBack;
+        j.host_slot = p.slots[(size_t)e];
+        j.bytes = p.layout.slot_bytes;
+    }
+    for (size_t g = 0; g < cg.size(); ++g) {
+        const int64_t per = pc.blocks_per_entry(g);
+        if (lead.kv.first_block_pos(x.id, cg[g]) != 0) return RAD_E_STATE;
+        const std::vector<int32_t>& bt = lead.kv.block_table(x.id, cg[g]);
+        if ((int64_t)bt.size() < (e0 + n) * per) return RAD_E_STATE;
+        for (int64_t e = 0; e < n; ++e)
+            for (int64_t k = 0; k < per; ++k)
+                (*jobs)[(size_t)e].blocks.push_back(bt[(size_t)((e0 + e) * per + k)]);
+    }
+
+    /* The state behind the prefix, on the compute streams ahead of the copy: the copy is ordered
+     * after everything those streams were given (TierExec::enqueue_copy), so once it has landed
+     * the snapshot has too. The request has taken no row since its prompt's last chunk, so the
+     * sequence's state is the state at the prefix's end, as a checkpoint there would have saved
+     * it (save_checkpoints). */
+    p.has_snapshot = false;
+    if (p.snap_slot >= 0) {
+        if (!state_slots_of(x.id, &ckpt_slots_)) return RAD_E_STATE;
+        if (lead.kv.has_window_snapshot() && !lead.kv.window_rows(x.id, p.n_tokens, &ckpt_win_))
+            return RAD_E_STATE;
+        int st = RAD_OK;
+        *queued = true;
+        for (auto& rk : ranks_) {
+            if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+            st = rk->kv.checkpoint_save_to(ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                           p.snapshot(), rk->ctx.stream(), &ckpt_win_);
+            if (st < 0) break;
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+        if (st < 0) return st;
+        p.has_snapshot = true;
+    }
+    return RAD_OK;
+}
+
+bool Engine::export_issue(TierPump& P) {
+    while (!exports_.empty()) {
+        Export& x = exports_.front();
+        int st = RAD_OK;
+        bool live = true, queued = false;
+        P.copy.clear();
+        {
+            const auto lk = sched_.hold();
+            live = sched_.begin_export_locked(x.id, x.gen);
+            if (live) st = export_plan_locked(x, &P.copy, &queued);
+        }
+        if (!live) { exports_.pop_front(); continue; }   /* preempted or closed meanwhile */
+        if (st == RAD_OK && P.copy.empty()) {
+            /* The state alone crosses (the other end holds every block): no copy's event will say
+             * when the snapshot has landed, so wait for the streams it was put on. Rare, and a
+             * snapshot is a few milliseconds of link. */
+            for (auto& rk : ranks_) {
+                if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                const int ss = rad_stream_sync(rk->ctx.stream());
+                if (ss < 0) st = ss;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            if (st == RAD_OK) {
+                P.exporting = true;
+                P.export_result = 1;
+                P.export_fenced = true;
+                export_finish(P);
+                continue;
+            }
+        }
+        if (st == RAD_OK) {
+            P.copy_st.assign(ranks_.size(), 0);
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                const int cs = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream(),
+                                                           x.parcel->arena());
+                if (cs < 0) P.copy_st[i] = cs;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            P.exporting = true;
+            P.export_result = 0;
+            P.export_fenced = true;
+            return true;
+        }
+        RAD_WARN("handoff: request %llu's prefix of %lld tokens could not be copied out: %s",
+                 (unsigned long long)x.id, (long long)x.parcel->n_tokens, rad_strerror(st));
+        P.copy.clear();
+        /* Its snapshot may be on its way into the parcel from the ranks that took theirs. */
+        const bool fenced = !queued || export_fence(/*compute=*/true);
+        hand_.export_failed.fetch_add(1);
+        sched_.finish_export(x.id, x.gen, st, fenced);
+        exports_.pop_front();
+    }
+    return false;
+}
+
+bool Engine::export_fence(bool compute) {
+    if (exports_.empty()) return true;
+    const int st = compute ? drain_streams() : drain_tier_streams();
+    if (st >= 0) return true;
+    RAD_ERR("handoff: a failed copy out could not be stopped (%s); its parcel of %s stays out of "
+            "the pool", rad_strerror(st), humanb(exports_.front().parcel->bytes()).c_str());
+    parcel_kept_.push_back(exports_.front().parcel);
+    return false;
+}
+
+void Engine::export_finish(TierPump& P) {
+    const int res = P.export_result;
+    const bool fenced = P.export_fenced;
+    P.exporting = false;
+    P.export_result = 0;
+    P.export_fenced = true;
+    if (exports_.empty()) return;
+    Export x = std::move(exports_.front());
+    exports_.pop_front();
+    x.parcel->export_ns = rad_mono_ns() - x.t0;
+    if (res > 0) {
+        hand_.exports.fetch_add(1);
+        hand_.export_bytes.fetch_add(x.parcel->bytes());
+        hand_.export_ns.fetch_add((int64_t)x.parcel->export_ns);
+    } else {
+        hand_.export_failed.fetch_add(1);
+    }
+    /* When the request was cancelled while the copy ran, finish_export clears export_copy and
+     * lets sweep_deferred() return its deferred KV blocks and slot once the copy has landed. */
+    sched_.finish_export(x.id, x.gen, res > 0 ? RAD_OK : res, fenced);
+}
+
+/* A snapshot is hundreds of MiB (409 on the Gemma 4 31B at two ranks), and this copy runs on the
+ * step thread under the scheduler's lock, where every sequence decoding on this engine waits for
+ * it. One thread took about 30 ms over the 31B's (21 handoffs that brought the snapshot alone,
+ * 0.66 s, on an EPYC 7543P). The pieces are disjoint and the memory channels carry several, so a
+ * few short-lived threads cut it by their number, up to where the channels are the bound. Not
+ * yet timed on that host. */
+static void copy_wide(void* dst, const void* src, size_t n) {
+    constexpr size_t kPiece = (size_t)32 << 20;
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t want = std::min<size_t>({ (size_t)8, hw, n / kPiece });
+    if (want <= 1) {
+        std::memcpy(dst, src, n);
+        return;
+    }
+    const size_t each = n / want;
+    std::vector<std::thread> th;
+    th.reserve(want - 1);
+    for (size_t i = 1; i < want; ++i) {
+        const size_t off = i * each, len = i + 1 == want ? n - off : each;
+        th.emplace_back([=] { std::memcpy((char*)dst + off, (const char*)src + off, len); });
+    }
+    std::memcpy(dst, src, each);
+    for (std::thread& t : th) t.join();
+}
+
+void Engine::handoff_import(const Request& req) {
+    KVParcel& p = *req.parcel_in;
+    /* One attempt, whatever it brings: a refused admission asks again, and so does a second choice
+     * of the same prompt. */
+    if (p.imported) return;
+    if (p.state.load(std::memory_order_acquire) != KVParcel::Ready) return;
+    p.imported = true;
+    const uint64_t t0 = rad_mono_ns();
+    Rank& lead = *ranks_[0];
+    PrefixCache& pc = lead.prefix;
+    if (!lead.tierx.enabled() || !pc.enabled() || p.layout != parcel_layout_ || !p.arena()) {
+        hand_.import_refused.fetch_add(1);
+        if (!import_warned_) {
+            import_warned_ = true;
+            RAD_WARN("handoff: a parcel of another layout than this engine's was not taken in "
+                     "(%s a slot for %lld tokens and %s of state, here %s, %lld and %s): the two "
+                     "ends must serve the same container at the same --tp, cache dtypes and "
+                     "speculation. Its prompt is computed here. Said once.",
+                     humanb(p.layout.slot_bytes).c_str(), (long long)p.layout.block_tokens,
+                     humanb(p.layout.snap_bytes).c_str(),
+                     humanb(parcel_layout_.slot_bytes).c_str(),
+                     (long long)parcel_layout_.block_tokens,
+                     humanb(parcel_layout_.snap_bytes).c_str());
+        }
+        return;
+    }
+    /* The chain is keyed by the tokens and by whatever else changes what a block holds (an
+     * adapter, a control vector, a picture). The prefill end computed plain text. */
+    if (req.lora_uid != 0 || req.media || req.sp.use_control_vector) return;
+    const int64_t n = p.end_entry(), e0 = p.first_entry();
+    if (n <= 0 || p.n_tokens != n * pc.block_size() || p.n_tokens >= (int64_t)req.prompt.size())
+        return;
+
+    static const std::vector<MMContentKey> kNoMedia;
+    std::vector<int64_t> at;
+    pc.absent(req.prompt, kNoMedia, n, &at);
+    /* The parcel starts where this cache held the prompt when it was asked for. An entry below
+     * that gone since (evicted while the prefill ran) is a gap nothing here fills, and a hit
+     * needs the chain whole. */
+    if (!at.empty() && at.front() < e0) {
+        hand_.import_short.fetch_add(1);
+        return;
+    }
+    const BlockHash key = pc.prefix_key(req.prompt, kNoMedia, p.n_tokens);
+    const bool want_snap = p.has_snapshot && p.snapshot() && ck_store_.enabled() &&
+                           ck_store_.slot_bytes() == p.layout.snap_bytes && !pc.has_checkpoint(key);
+    if (at.empty() && !want_snap) return;          /* this engine already holds all of it */
+
+    /* Room, first as a restore makes it: entries with a landed host copy leave VRAM, then pending
+     * copies are landed and those leave too. Then as an admission makes it for a sequence it has
+     * no room for: the conversations idle longest are given up (this prompt's own chain last).
+     * Without the parcel the request would take that room anyway, and compute the whole prompt
+     * here, chunk by chunk, in front of every sequence decoding: one such prompt of 14.5K tokens
+     * was a 0.7 s gap for four streams (two R9700s, the 31B), where the host tier was full and no
+     * entry could leave for free. */
+    int64_t need = (int64_t)at.size() - pc.restore_room();
+    if (need > 0) {
+        const int64_t k = pc.trim_for(req.prompt, kNoMedia, need);
+        if (k < need && flush_copies()) (void)pc.trim_for(req.prompt, kNoMedia, need - k);
+        need = (int64_t)at.size() - pc.restore_room();
+    }
+    if (need > 0) {
+        (void)pc.evict_for(req.prompt, kNoMedia, need);
+        need = (int64_t)at.size() - pc.restore_room();
+        /* The eviction may have reached this prompt's own entries, when nothing else was left. */
+        pc.absent(req.prompt, kNoMedia, n, &at);
+        if (!at.empty() && at.front() < e0) {
+            hand_.import_short.fetch_add(1);
+            return;
+        }
+        need = (int64_t)at.size() - pc.restore_room();
+    }
+    if (need > 0) {
+        /* The admission this runs in is about to be refused for the same room, and is tried
+         * again next step: so is the parcel, a bounded number of times. */
+        if (++p.import_tries < KVParcel::kImportTries) {
+            p.imported = false;
+            return;
+        }
+        hand_.import_short.fetch_add(1);
+        RAD_DEBUG("handoff: request %llu's parcel of %lld tokens is not taken in -- the pool is "
+                  "%lld entries short after %d attempts; its prompt is computed here",
+                  (unsigned long long)req.id, (long long)p.n_tokens, (long long)need,
+                  p.import_tries);
+        return;
+    }
+
+    std::vector<std::vector<int32_t>> blocks;
+    bool whole = true;
+    const uint64_t t_scatter = rad_mono_ns();
+    if (!at.empty()) {
+        /* The ids first, and all of them or none. restore_room above counts the pool's addresses,
+         * and a pool laid out for more context than its card can back (--max-num-seqs times
+         * --max-model-len past the VRAM left beside the weights) hands out fewer blocks than it
+         * counts: the reservation comes back cut. A regular restore keeps a cut chain, since a
+         * shorter prefix still hits. A parcel's is worth nothing: its one snapshot stands at the
+         * prefix's end, so the hit is cut to nothing and a prompt the prefill end computed is
+         * computed here again (five of eight 48K-token prompts on two R9700s with 16 sequences
+         * of 65536: 39 s to the first token against 20). So a cut reservation is given back,
+         * what it was short of is taken from the idle conversations as an admission takes it,
+         * and it is asked for again. */
+        constexpr int kRounds = 3;
+        std::vector<TierJob> jobs;
+        size_t got = 0;
+        for (int round = 0; round < kRounds; ++round) {
+            jobs.assign(at.size(), TierJob{});
+            for (size_t i = 0; i < at.size(); ++i) {
+                jobs[i].kind = TierJob::Kind::ToDevice;
+                jobs[i].host_slot = p.slots[(size_t)(at[i] - e0)];
+                jobs[i].bytes = p.layout.slot_bytes;
+            }
+            lead.tierx.reserve_restore(jobs);
+            got = 0;
+            while (got < jobs.size() && !jobs[got].blocks.empty()) ++got;
+            if (got == jobs.size()) break;
+            const int64_t lack = (int64_t)(jobs.size() - got);
+            lead.tierx.unreserve(jobs);
+            if (round + 1 == kRounds) break;
+            int64_t freed = pc.trim_for(req.prompt, kNoMedia, lack);
+            if (freed < lack) freed += pc.evict_for(req.prompt, kNoMedia, lack - freed);
+            if (freed <= 0) break;
+            /* The eviction may have reached this prompt's own entries. */
+            pc.absent(req.prompt, kNoMedia, n, &at);
+            if (at.empty() || at.front() < e0) {
+                hand_.import_short.fetch_add(1);
+                return;
+            }
+        }
+        if (got < jobs.size()) {
+            /* Running sequences hold the rest. The admission this runs in takes what room it
+             * needs its own way and may go ahead, so this is the parcel's last word. */
+            hand_.import_short.fetch_add(1);
+            if (!import_room_warned_) {
+                import_room_warned_ = true;
+                RAD_WARN("handoff: a parcel of %lld tokens found no room in the KV pool (%zu of "
+                         "%zu blocks could be had, the idle conversations given up) and its "
+                         "prompt is computed here, after the prefill end computed it. Said once; "
+                         "radiance:handoff_failed_total{why=\"room\"} counts them. A smaller "
+                         "--max-num-seqs or --max-model-len leaves the pool what the card can "
+                         "back.",
+                         (long long)p.n_tokens, got, jobs.size());
+            }
+            return;
+        }
+        blocks.resize(at.size());
+        /* Then every rank's enqueue beside the others: an enqueue of this length waits on its
+         * card's queue for most of the transfer, and rank after rank the wait was the sum (two
+         * R9700s, 907 entries of the 31B: about 65 ms of a 98 ms import). A follower works on
+         * its own copy of the jobs, since the leader's pass edits them (a cut, the started
+         * marks); what is kept afterwards is the leader's. */
+        std::vector<std::vector<char>> mine(ranks_.size());
+        std::vector<std::vector<TierJob>> theirs(ranks_.size());
+        std::vector<std::thread> side;
+        for (size_t i = 1; i < ranks_.size(); ++i) {
+            theirs[i] = jobs;
+            side.emplace_back([this, i, &theirs, &mine, &p] {
+                EngineScope es(owner_, cfg_.served_model_name.c_str());
+                (void)ranks_[i]->tierx.issue_restore(theirs[i], ranks_[i]->ctx.stream(), &mine[i],
+                                                     p.arena(), /*reserved=*/true);
+            });
+        }
+        (void)lead.tierx.issue_restore(jobs, lead.ctx.stream(), &mine[0], p.arena(),
+                                       /*reserved=*/true);
+        for (std::thread& t : side) t.join();
+        if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+        std::vector<char> ok(jobs.size(), 1);
+        for (size_t r = 0; r < ranks_.size(); ++r)
+            for (size_t i = 0; i < ok.size(); ++i)
+                ok[i] = ok[i] && i < mine[r].size() && mine[r][i];
+        /* A scatter may be queued against this parcel's slots until the step that reads the
+         * blocks has run. */
+        import_hold_.push_back(req.parcel_in);
+        /* A rank that failed may have left another's scatter queued against the same ids, so
+         * none goes back before every rank's transfer has stopped (report_tier_jobs). Where one
+         * does not stop, the ids stay taken and nothing of the parcel is used. */
+        bool failed = false;
+        for (char g : ok) failed = failed || !g;
+        if (failed && (drain_tier_streams() < 0 || lead.tierx.release_jobs(jobs, ok) < 0)) {
+            hand_.import_failed.fetch_add(1);
+            return;
+        }
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (ok[i]) blocks[i] = std::move(jobs[i].blocks);
+            else whole = false;
+        }
+        const int64_t took = pc.import_entries(req.prompt, kNoMedia, at, blocks);
+        p.imported_entries = took;
+        hand_.import_entries.fetch_add(took);
+        hand_.import_bytes.fetch_add(took * p.layout.slot_bytes);
+    }
+
+    /* The state at the prefix's end, into a slot of this engine's store: the bytes are a store
+     * slot's already (KVManager::checkpoint_save_to), every rank's shard where this engine's
+     * restore reads it. Without every entry in front of it no hit reaches it. */
+    const uint64_t t_snap = rad_mono_ns();
+    bool snapped = false;
+    if (want_snap && whole) {
+        int32_t slot = -1;
+        if (pc_iface_->reserve_checkpoint(req, p.n_tokens, &slot) == RAD_OK && slot >= 0 &&
+            ck_store_.at(slot)) {
+            copy_wide(ck_store_.at(slot), p.snapshot(), (size_t)p.layout.snap_bytes);
+            pc_iface_->commit_checkpoint(req, p.n_tokens);
+            hand_.import_bytes.fetch_add(p.layout.snap_bytes);
+            snapped = true;
+        }
+    }
+    const uint64_t t1 = rad_mono_ns();
+    p.import_ns = t1 - t0;
+    hand_.import_ns.fetch_add((int64_t)p.import_ns);
+    /* Taken in means the request can hit it: every entry and, where the model resumes from
+     * state, the snapshot. Anything less and the prompt is computed here. */
+    if (!whole) hand_.import_failed.fetch_add(1);
+    else if (want_snap && !snapped) hand_.import_short.fetch_add(1);
+    else hand_.imports.fetch_add(1);
+    RAD_DEBUG("handoff: request %llu took in %lld of %lld entries%s in %.2f ms (room and the "
+              "chain %.2f, the scatter's issue %.2f, the snapshot's copy %.2f)",
+              (unsigned long long)req.id, (long long)p.imported_entries, (long long)(n - e0),
+              snapped ? " and a snapshot" : "", (double)(t1 - t0) * 1e-6,
+              (double)(t_scatter - t0) * 1e-6, (double)(t_snap - t_scatter) * 1e-6,
+              (double)(t1 - t_snap) * 1e-6);
+}
+
 bool Engine::state_slots_of(uint64_t seq, std::vector<int32_t>* out) const {
     const KVManager& kv = ranks_[0]->kv;
     out->assign((size_t)kv.n_groups(), -1);
@@ -3653,6 +4190,37 @@ int Engine::run_server() {
     d.sched = &sched_bridge;
     d.background = &background_jobs_;
     d.front = front_;
+    /* Disaggregated prefill (docs/DISAGG.md): either end only with the tiers' transfer on, which
+     * is what gives the engine a parcel layout. */
+    if (!gen_ && parcel_layout_.valid() &&
+        (!cfg_.prefill_model.empty() || parcel_pool_)) {
+        d.handoff.stats = [this] {
+            const HandoffStats s = handoff_stats();
+            server::HandoffCounters c;
+            c.on = true;
+            c.exports = s.exports;             c.export_failed = s.export_failed;
+            c.export_bytes = s.export_bytes;   c.export_ns = s.export_ns;
+            c.pool_bytes = s.pool.cap_bytes;   c.pool_in_use_bytes = s.pool.in_use_bytes;
+            c.pool_refused = s.pool.refused;
+            c.imports = s.imports;             c.import_entries = s.import_entries;
+            c.import_bytes = s.import_bytes;   c.import_ns = s.import_ns;
+            c.import_refused = s.import_refused; c.import_short = s.import_short;
+            c.import_failed = s.import_failed;
+            return c;
+        };
+    }
+    if (!gen_ && parcel_layout_.valid()) {
+        d.handoff.layout = [this] { return parcel_layout(); };
+        if (!cfg_.prefill_model.empty()) {
+            d.handoff.prefill_model = cfg_.prefill_model;
+            d.handoff.range = [this](const std::vector<int32_t>& prompt, int64_t* from,
+                                     int64_t* to) { return handoff_range(prompt, from, to); };
+        }
+        if (parcel_pool_)
+            d.handoff.take = [this](int64_t from, int64_t to, const ParcelLayout& want) {
+                return parcel_take(from, to, want);
+            };
+    }
     d.tok   = &tok_bridge;
     d.grammar = &grammar_bridge;
     d.live  = snap;

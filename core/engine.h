@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/hostarena.h"
+#include "mem/parcel.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -45,6 +46,7 @@
 #include <chrono>
 #include <cstdio>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -111,10 +113,10 @@ public:
      * since only this engine's own steps need the bring-up lock (engine_bringup.cpp). Called on
      * the starting thread, inside the grant. */
     /* What this engine keeps pinned in host memory: its pools, its tables and its prefix cache's
-     * host tier, as configured. */
+     * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
-        return ((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
-                cfg_.prefix_cache_mib) << 20;
+        return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib + cfg_.tower_host_mib) +
+                 cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -255,6 +257,45 @@ public:
      * exactly as before. */
     uint64_t cvec_salt_for(bool on) const { return on ? cvec_salt_ : 0; }
 
+    /* ---- disaggregated prefill (docs/DISAGG.md): what the server on each end asks its engine.
+     *
+     * Two engines of one model on disjoint cards. The decode end's server asks its own engine
+     * where a prompt should be handed over (handoff_point), takes a parcel for that prefix from
+     * the prefill end's pool (parcel_take, with the decode end's layout so a mismatch is refused
+     * before any work), submits the prefix there as a prefill-only request (Request::parcel_out),
+     * and once that finishes submits the whole prompt here with the parcel (Request::parcel_in).
+     * All three are safe from any thread once the engine serves. */
+    const ParcelLayout& parcel_layout() const { return parcel_layout_; }
+    /* Where a prompt of `n_prompt` tokens is handed over: the tokens before it are the prefill
+     * end's, the rest this engine's. On this engine's chunk quantum, and short of the prompt's end
+     * by the token a logit is computed from and, with a windowed block drafter, by its window,
+     * which only computing those tokens here fills. 0 when this engine can take no parcel or the
+     * prompt is shorter than a handoff is worth (--handoff-min-tokens). */
+    int64_t handoff_point(int64_t n_prompt) const;
+    /* What this engine wants brought for `prompt`: the blocks of [*from, *to), `*to` the handoff
+     * point and `*from` where its own cache stops holding the prompt, in any tier. False when the
+     * trip would save it fewer than --handoff-min-tokens tokens of prefill: a prompt it mostly
+     * holds (a conversation's next turn, a repeat) is computed here from its own cache. */
+    bool handoff_range(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to);
+    /* A parcel for a prompt's tokens [first_token, n_tokens) from this engine's pool, or null: no
+     * pool, another layout than `want`, or no room. */
+    std::shared_ptr<KVParcel> parcel_take(int64_t first_token, int64_t n_tokens,
+                                          const ParcelLayout& want);
+    struct HandoffStats {
+        /* The prefill end: prefixes copied out, the ones that failed, their bytes and the time
+         * from the prompt's last step to the copy landed. */
+        int64_t exports = 0, export_failed = 0, export_bytes = 0, export_ns = 0;
+        /* The decode end: parcels taken in, the entries they brought (the rest were cached
+         * here), their bytes and the step thread's time on them; parcels refused for their layout,
+         * parcels the pool or the snapshot store had no room for and parcels whose copy in
+         * failed, whose prompts were computed here. A parcel counts as taken in when the request
+         * can hit it: every entry and, where the model resumes from state, the snapshot. */
+        int64_t imports = 0, import_entries = 0, import_bytes = 0, import_ns = 0;
+        int64_t import_refused = 0, import_short = 0, import_failed = 0;
+        ParcelPool::Stats pool;
+    };
+    HandoffStats handoff_stats() const;
+
 private:
     friend struct EngineBaseWeightsTestAccess;
     friend struct EngineQuietTestAccess;
@@ -271,6 +312,54 @@ private:
     std::vector<std::vector<KVStageRun>> stage_runs_;
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
+    /* ---- disaggregated prefill (docs/DISAGG.md).
+     * The layout a parcel must have to be this engine's blocks; valid once the tiers' transfer is
+     * configured. The pool is the prefill end's (--handoff-pool-mib), fixed at bring-up. */
+    ParcelLayout parcel_layout_;
+    std::shared_ptr<ParcelPool> parcel_pool_;
+    /* What the pool pins: its blocks and a snapshot a parcel (host_pinned_bytes). */
+    int64_t handoff_host_bytes_ = 0;
+    /* Prefill-only requests whose prompt is computed, oldest first; the front one is copied into
+     * its parcel by the tiers' pump (tier_tick), one at a time as every copy out is. */
+    struct Export {
+        uint64_t id = 0;
+        uint32_t gen = 0;
+        std::shared_ptr<KVParcel> parcel;
+        uint64_t t0 = 0;        /* when its prompt's last step was committed */
+    };
+    std::deque<Export> exports_;
+    std::vector<Scheduler::ExportDue> export_due_;
+    /* Starts the front export's copy; false when none went out (nothing waits, or the ones that
+     * did were stale or could not be planned and were ended). */
+    bool export_issue(TierPump& P);
+    /* Under the scheduler's lock: the jobs of one export, every entry of the prefix from the
+     * sequence's own block tables, and its state saved into the parcel on the compute streams.
+     * `*queued` once a stream was given a write into the parcel, whatever is returned. */
+    int  export_plan_locked(const Export& x, std::vector<TierJob>* jobs, bool* queued);
+    void export_finish(TierPump& P);
+    /* The front export failed with writes into its parcel still queued, on the transfer streams
+     * (a rank's copy) or, with `compute`, on the compute streams too (its snapshot). The parcel's
+     * memory goes back to the pool once its request has ended, so the streams stop first, as
+     * before a failed tier copy's slots go back (report_tier_jobs). Returns false when a stream
+     * did not stop: the parcel stays out of the pool (parcel_kept_) and the sequence's KV blocks
+     * stay held behind the failed fence. */
+    bool export_fence(bool compute);
+    std::vector<std::shared_ptr<KVParcel>> parcel_kept_;
+    /* The decode end, at admission, under the scheduler's lock (installed in restore_fn): what
+     * the request's parcel holds and this engine's cache does not becomes cache entries and a
+     * snapshot here. Whole or nothing: a prefix handed over in part resumes nowhere. */
+    void handoff_import(const Request& req);
+    /* Parcels whose scatter may still be queued: held until the step that reads them commits, so
+     * a request cancelled right after its admission cannot return slots a copy still reads. */
+    std::vector<std::shared_ptr<KVParcel>> import_hold_;
+    bool import_warned_ = false;
+    bool import_room_warned_ = false;
+    std::atomic<bool> take_warned_{false};
+    struct HandoffCounters {
+        std::atomic<int64_t> exports{0}, export_failed{0}, export_bytes{0}, export_ns{0};
+        std::atomic<int64_t> imports{0}, import_entries{0}, import_bytes{0}, import_ns{0};
+        std::atomic<int64_t> import_refused{0}, import_short{0}, import_failed{0};
+    } hand_;
     /* serve()'s startup stall watch, released when the server listens (run_server) or the KL
      * mode starts (run_kld). */
     std::unique_ptr<StallWatch> startup_watch_;

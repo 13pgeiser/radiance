@@ -784,6 +784,23 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
                 "                                    is wanted",
                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
+        opt_str("--prefill-model", "NAME",
+                "disaggregated prefill: prompts of this model are computed by\n"
+                "                                    the model NAME (the same container on other cards) and\n"
+                "                                    generated from here, so a long prompt never holds up\n"
+                "                                    the sequences decoding. Needs --prefix-cache-mib here\n"
+                "                                    and there, and --handoff-pool-mib there",
+                &Config::prefill_model, "(none)"),
+        opt_int_z("--handoff-pool-mib", "N",
+                "disaggregated prefill, the prefill end: N MiB of pinned host\n"
+                "                                    memory for computed prompts on their way to the model\n"
+                "                                    that generates from them. 0 is off",
+                &Config::handoff_pool_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int("--handoff-min-tokens", "N",
+                "disaggregated prefill: the shortest prefix handed over\n"
+                "                                    (default 1024); a shorter prompt is computed where it\n"
+                "                                    is generated",
+                &Config::handoff_min_tokens, 1, INT32_MAX),
 
         opt_custom("--lora", "ADAPTER",
                 "NAME=PATH: serve a LoRA adapter beside the base model\n"

@@ -13,6 +13,8 @@
  * KV blocks immediately.
  */
 #pragma once
+#include "mem/parcel.h"
+
 #include <functional>
 #include "cvec.h"
 #include "http.h"
@@ -94,6 +96,23 @@ struct Deps {
         std::function<int(const std::string&, std::string*)> remove;
     };
     ControlVectorSwitch control_vector;
+
+    /* Disaggregated prefill (docs/DISAGG.md), as the server sees its engine's part in it. A
+     * decode end names the model that computes its prompts and says what it wants brought for a
+     * prompt (`range`: the blocks of [from, to), false for "not this one"); a prefill end hands
+     * out parcels (`take`); `layout` is what a parcel must be to be this engine's blocks, which
+     * the decode end passes to the prefill end's `take` so a mismatch is refused before anything
+     * is computed. All null or empty on a model that takes no part. */
+    struct Handoff {
+        std::string prefill_model;
+        std::function<bool(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to)> range;
+        std::function<ParcelLayout()> layout;
+        std::function<std::shared_ptr<KVParcel>(int64_t from, int64_t to,
+                                                const ParcelLayout& want)> take;
+        /* For /metrics, either end. */
+        std::function<HandoffCounters()> stats;
+    };
+    Handoff handoff;
 };
 
 struct ServerOptions {
@@ -257,6 +276,9 @@ public:
 
     /* Every endpoint. Tests drive this directly: same handlers, no socket. */
     const Router& router() const { return router_; }
+    /* What this server was built on, for the one call a model's server makes of another's: a
+     * decode end's prompt on its prefill end (handoff_prefill). */
+    const Deps& deps() const { return deps_; }
 
     int  run();            /* binds, serves, blocks. RAD_OK or negative. */
 
@@ -474,6 +496,15 @@ private:
      * More places than the queue has can never be admitted, so that is a 400 under `field` (the
      * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
      * graveyard first. */
+    /* Disaggregated prefill, the decode end (docs/DISAGG.md): prompt `p` of `r` up to its handoff
+     * point is computed by the prefill model while this thread waits, and comes back as a parcel
+     * for Request::parcel_in. Null when the prompt is not handed over (too short, media, no room
+     * in the prefill end's pool, the prefill model not there) or the prefill failed: the prompt is
+     * then computed here, as without the feature. `gone` is the request's HttpRequest::closed,
+     * polled while this thread waits: a client that left cancels the prefill, as it cancels a
+     * prompt computed here. */
+    std::shared_ptr<KVParcel> handoff_prefill(const OaiRequest& r, size_t p,
+                                              const std::function<bool()>* gone);
     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
                                       ApiShape shape = ApiShape::OpenAI, const char* field = "n");
     void  release(int64_t n);
@@ -493,7 +524,8 @@ private:
     void  drain_graveyard(int timeout_ms);
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
-    int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err);
+    int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
+                     const std::function<bool()>* gone = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is

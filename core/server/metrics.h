@@ -30,6 +30,22 @@ struct SchedMetrics;
 /* A label value as the Prometheus text format spells it: backslash, quote and newline escaped. */
 std::string esc_label(const std::string& s);
 
+/* Disaggregated prefill (docs/DISAGG.md), one model's share of it. A prefill end counts the
+ * prefixes it computed for another model and copied out; a decode end the parcels it took in. A
+ * model that is neither reports zeros and `on` false. */
+struct HandoffCounters {
+    bool    on = false;
+    /* The prefill end. `export_ns` runs from a prompt's last step to its copy landed. */
+    int64_t exports = 0, export_failed = 0, export_bytes = 0, export_ns = 0;
+    int64_t pool_bytes = 0, pool_in_use_bytes = 0, pool_refused = 0;
+    /* The decode end. `import_ns` is the step thread's time on parcels, under the scheduler's
+     * lock; `refused` parcels were of another layout, `short` ones found no room in the pool or
+     * the snapshot store, `failed` ones were not copied in whole, and all three prompts were
+     * computed here. */
+    int64_t imports = 0, import_entries = 0, import_bytes = 0, import_ns = 0;
+    int64_t import_refused = 0, import_short = 0, import_failed = 0;
+};
+
 /* ------------------------------------------------------------------ primitives */
 
 class Counter {
@@ -108,6 +124,9 @@ public:
 
     /* --- pulled from the scheduler at scrape time --- */
     void sample(const SchedMetrics& m);
+    /* Disaggregated prefill's counters, pulled from the engine at scrape time; never called on a
+     * model that takes no part, whose exposition then has none of the series. */
+    void sample_handoff(const HandoffCounters& h);
 
     /* Prometheus text exposition format, version 0.0.4. */
     std::string render() const;
@@ -142,7 +161,8 @@ private:
 
     /* sample() turns the scheduler's cumulative totals into counter increments (read, add the
      * difference). Concurrent scrapes would both add the same difference, so they are serialised. */
-    std::mutex sample_mu_;
+    mutable std::mutex sample_mu_;
+    HandoffCounters handoff_;
 
     Counter c_prompt_tokens_, c_generation_tokens_, c_preemptions_, c_preempt_forced_;
     /* Engine steps. With speculation a step emits 1 + the accepted drafts, so tokens/s does not

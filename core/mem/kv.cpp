@@ -1772,6 +1772,20 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
         RAD_ERR("checkpoint %s slot %d: the store has no address for it", dir, (int)ck_slot);
         return RAD_E_INVAL;
     }
+    return checkpoint_copy_at(ck, state_slots, n_slots, ck_slot, save, s, win);
+}
+
+int KVManager::checkpoint_save_to(const int32_t* state_slots, int n_slots, void* slot_base,
+                                  RadStream s, const std::vector<int32_t>* win) {
+    if (!slot_base || checkpoint_bytes_ <= 0) return RAD_E_INVAL;
+    return checkpoint_copy_at((char*)slot_base + ck_rank_off_, state_slots, n_slots, -1,
+                              /*save=*/true, s, win);
+}
+
+int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots,
+                                  int32_t ck_slot, bool save, RadStream s,
+                                  const std::vector<int32_t>* win) {
+    const char* dir = save ? "save into" : "restore from";
     if (!state_slots || n_slots < (int)plans_.size()) {
         RAD_ERR("checkpoint %s slot %d: %d state slot(s) named for %d group(s)", dir, (int)ck_slot,
                 state_slots ? n_slots : 0, (int)plans_.size());

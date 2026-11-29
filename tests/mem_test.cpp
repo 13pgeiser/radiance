@@ -2323,6 +2323,78 @@ TEST(kv_refuses_a_state_slot_the_kernels_would_not_index) {
     CHECK_EQ(configure(group(RAD_KV_LINEAR, 2LL * 4 * 8 * 2 * 2 + 64)), RAD_E_SHAPE);
 }
 
+/* The decode end of a handoff (docs/DISAGG.md §3.3): entries another engine computed arrive in
+ * blocks reserved here and become the cache's, as a restore leaves them. The lookup then hits
+ * them, the cache says which of a chain it still lacks, an entry it holds after all keeps what it
+ * has (the blocks brought for it go back), and eviction returns the imported blocks like any. */
+TEST(a_parcels_entries_become_cache_entries_the_lookup_hits) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/false));
+    const auto prompt = tok_run(700, 100);                  /* six whole entries and a tail */
+    const int32_t g = f.pc.cached_groups()[0];
+    std::vector<int64_t> at;
+    f.pc.absent(prompt, {}, 6, &at);
+    CHECK_EQ((long long)at.size(), 6ll);
+    int64_t held = -1;
+    CHECK_EQ(f.pc.probe(prompt, {}, 96, &held), 0ll);
+    CHECK_EQ(held, 0ll);
+
+    const int64_t free0 = f.kv.free_blocks(G_FULL);
+    std::vector<int32_t> ids;
+    REQUIRE_EQ(f.kv.reserve_blocks(g, 4, &ids), 4ll);
+    std::vector<std::vector<int32_t>> blocks;
+    for (int32_t b : ids) blocks.push_back({ b });
+    CHECK_EQ(f.pc.import_entries(prompt, {}, { 0, 1, 2, 3 }, blocks), 4ll);
+    CHECK_EQ(f.kv.free_blocks(G_FULL), free0 - 4);
+
+    std::vector<std::vector<int32_t>> found;
+    CHECK_EQ(f.pc.lookup(prompt, {}, &found).n_attn_tokens, 64);
+    CHECK(found[0] == ids);
+    CHECK_EQ(f.pc.probe(prompt, {}, 96, &held), 64ll);
+    CHECK_EQ(held, 64ll);
+    f.pc.absent(prompt, {}, 6, &at);
+    CHECK(at == std::vector<int64_t>({ 4, 5 }));
+
+    std::vector<int32_t> more;
+    REQUIRE_EQ(f.kv.reserve_blocks(g, 2, &more), 2ll);
+    CHECK_EQ(f.pc.import_entries(prompt, {}, { 3, 4 }, { { more[0] }, { more[1] } }), 1ll);
+    CHECK_EQ(f.kv.free_blocks(G_FULL), free0 - 5);
+    CHECK_EQ(f.pc.lookup(prompt, {}, &found).n_attn_tokens, 80);
+    CHECK_EQ(found[0][3], ids[3]);
+    CHECK_EQ(found[0][4], more[1]);
+
+    CHECK_EQ(f.pc.evict_lru(8), 5ll);
+    CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+}
+
+/* What the decode end asks its cache before a handoff: how far a prompt's chain runs and how many
+ * tokens an admission would skip, which with recurrent state is the deepest snapshot under the
+ * chain and nothing without one. Asking moves no clock and hands out no snapshot. */
+TEST(a_probe_says_what_an_admission_would_skip_and_changes_nothing) {
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true));
+    const auto prompt = tok_run(900, 200);
+    publish(f, 1, prompt, 160);
+    const auto hs = chain_of(prompt);
+    const int64_t lookups = f.pc.stats().lookups, ckpt_hits = f.pc.stats().ckpt_hits;
+
+    int64_t held = -1;
+    CHECK_EQ(f.pc.probe(prompt, {}, 192, &held), 0ll);      /* state, and no snapshot yet */
+    CHECK_EQ(held, 160ll);
+    (void)ckpt_at(f, 1, hs, 64);
+    CHECK_EQ(f.pc.probe(prompt, {}, 192, &held), 64ll);
+    CHECK_EQ(held, 160ll);
+    CHECK_EQ(f.pc.probe(prompt, {}, 48, &held), 0ll);       /* a handoff point under the snapshot */
+    CHECK_EQ(held, 48ll);
+    CHECK(f.pc.has_checkpoint(hs[3]));
+    CHECK(!f.pc.has_checkpoint(hs[4]));
+    CHECK(f.pc.prefix_key(prompt, {}, 64) == hs[3]);
+    CHECK(f.pc.prefix_key(prompt, {}, 160) == hs[9]);
+
+    CHECK_EQ(f.pc.stats().lookups, lookups);
+    CHECK_EQ(f.pc.stats().ckpt_hits, ckpt_hits);
+}
+
 TEST(kv_adopts_the_blocks_a_cache_hit_found) {
     Fixture f(/*with_linear=*/false);
     auto prompt = tok_run(555, 96);
@@ -6002,6 +6074,82 @@ TEST(tier_verify_catches_a_follower_whose_replicated_group_differs) {
     run_transfer({ 2, /*fragment=*/false, false, /*replicated=*/true, /*alike=*/true, /*verify=*/true });
     run_transfer({ 8, /*fragment=*/true, false, /*replicated=*/true, /*alike=*/true, /*verify=*/true });
     run_transfer({ 2, /*fragment=*/true, false, /*replicated=*/true, /*alike=*/false, /*verify=*/true });
+}
+/* A handoff's import takes all of a parcel's blocks or none (Engine::handoff_import, docs/DISAGG.md
+ * §3.3). The cache counts room in the pool's addresses (PrefixCache::restore_room), and a pool
+ * whose top cannot be had back, lent out or never backed, hands out fewer blocks than that count:
+ * the reservation comes back cut where a restore's would. unreserve gives the cut chain back with
+ * nothing issued against it, the pool is as it was, and once the top can be had the same
+ * reservation is whole. On cards the cut chain was scattered and the prompt behind it computed
+ * twice (§6.5). */
+TEST(a_restore_reservation_the_pool_cannot_back_is_cut_and_goes_back_whole) {
+    if (!device_is_host())
+        SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(f.build_groups(two_paged_groups()), RAD_OK);
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    REQUIRE_EQ(cg.size(), 2u);
+    std::vector<const KVManager*> kvs = { &f.kv };
+    TierExec::SlotLayout L;
+    REQUIRE_EQ(TierExec::slot_layout(kvs, cg, &L), RAD_OK);
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(40 * L.slot_bytes, L.slot_bytes)));
+    f.pc.set_tiers(&t);
+    TierExec x;
+    REQUIRE_EQ(x.configure(&reg, &f.kv, &t, cg, /*max_batch=*/3, /*max_copy=*/64, /*max_chain=*/64,
+                           /*leader=*/true, /*device=*/0, /*slot_off=*/L.own_off[0],
+                           /*shared=*/nullptr), RAD_OK);
+
+    /* All but eight blocks a group lent out, by an owner that gives none back. */
+    const int64_t spare = f.kv.spare_tokens();
+    REQUIRE(spare > 40 * 16);
+    CHECK_OK(f.kv.set_loan(spare - 8 * 16));
+    int asked = 0;
+    bool refuse = true;
+    f.kv.set_fleet_reclaim([&](int64_t, bool*) { ++asked; return refuse ? (int)RAD_E_FULL : (int)RAD_OK; });
+    const int64_t free0 = f.kv.free_blocks(cg[0]), free1 = f.kv.free_blocks(cg[1]);
+    const int64_t fewest = std::min(free0, free1);
+    REQUIRE(fewest >= 8);
+    /* A dozen entries more than the pool can hand out, and the count of room says they fit: it is
+     * of addresses. */
+    const int64_t n = fewest + 12;
+    REQUIRE(f.kv.total_blocks(cg[0]) >= n + 8 && f.kv.total_blocks(cg[1]) >= n + 8);
+    CHECK(f.pc.restore_room() >= n);
+
+    std::vector<TierJob> jobs((size_t)n);
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        jobs[i].kind = TierJob::Kind::ToDevice;
+        jobs[i].host_slot = (int32_t)i;
+        jobs[i].bytes = L.slot_bytes;
+    }
+    x.reserve_restore(jobs);
+    size_t got = 0;
+    while (got < jobs.size() && jobs[got].blocks.size() == cg.size()) ++got;
+    CHECK(asked >= 1);
+    CHECK_EQ((int64_t)got, fewest);                            /* cut where the pool ran out */
+    for (size_t i = got; i < jobs.size(); ++i) CHECK(jobs[i].blocks.empty());
+    CHECK_EQ(f.kv.free_blocks(cg[0]), free0 - (int64_t)got);
+    CHECK_EQ(f.kv.free_blocks(cg[1]), free1 - (int64_t)got);
+
+    x.unreserve(jobs);
+    for (const TierJob& j : jobs) CHECK(j.blocks.empty());
+    CHECK_EQ(f.kv.free_blocks(cg[0]), free0);
+    CHECK_EQ(f.kv.free_blocks(cg[1]), free1);
+    x.unreserve(jobs);                                         /* nothing left to give */
+    CHECK_EQ(f.kv.free_blocks(cg[0]), free0);
+
+    /* The owner gives the top back: every entry, in both groups. */
+    refuse = false;
+    x.reserve_restore(jobs);
+    got = 0;
+    while (got < jobs.size() && jobs[got].blocks.size() == cg.size()) ++got;
+    CHECK_EQ(got, jobs.size());
+    x.unreserve(jobs);
+    CHECK_EQ(f.kv.held_blocks(cg[0]), 0ll);
+    CHECK_EQ(f.kv.held_blocks(cg[1]), 0ll);
 }
 /* The flag must agree across the ranks: one rank's replicated group that another rank declared
  * zero or did not declare replicated has no one window every rank can read, so bringup stops. */

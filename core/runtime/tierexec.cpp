@@ -54,6 +54,15 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
         q.set_i("M", max_batch);
         gi.gather  = reg->resolve("gather_rows",  q, RAD_DOMAIN_DEVICE);
         gi.scatter = reg->resolve("scatter_rows", q, RAD_DOMAIN_DEVICE);
+        /* On the host backend "device" memory is host memory, so a host library's rows are the
+         * device's, as Ctx takes them for a step's ops where no device kernel serves one
+         * (Ctx::bind_weights). Without this a served engine there has no transfer at all, and
+         * nothing built on it (the tiers, a handoff's parcel) can be tested without a card. */
+        if ((!gi.gather || !gi.scatter) && device_is_host()) {
+            gi.gather  = reg->resolve("gather_rows",  q, RAD_DOMAIN_HOST);
+            gi.scatter = reg->resolve("scatter_rows", q, RAD_DOMAIN_HOST);
+            host_rows_ = gi.gather && gi.scatter;
+        }
         if (!gi.gather || !gi.scatter) {
             RAD_WARN("kv tiers: no device gather/scatter for group %d at a %lld-byte fragment, "
                      "so a finished conversation cannot leave VRAM. The tiers are off.",
@@ -166,15 +175,17 @@ int TierExec::slot_layout(const std::vector<const KVManager*>& ranks,
     return RAD_OK;
 }
 
-TierExec::Sizes TierExec::sizes(int64_t entry_bytes, int64_t max_ctx, int64_t block_size) {
+TierExec::Sizes TierExec::sizes(int64_t entry_bytes, int64_t max_ctx, int64_t block_size,
+                                bool whole_copy) {
     Sizes s;
     if (entry_bytes <= 0) return s;
     /* 16 MiB of staging per rank, clamped to 64..4096 entries (rationale at the bringup call site).
      * A copy out is four batches; a restore is a whole chain as long as the longest context. */
     s.max_batch = (int)std::min<int64_t>(4096, std::max<int64_t>(64, (16ll << 20) / entry_bytes));
-    s.max_copy  = 4ll * s.max_batch;
+    s.max_copy  = kBatchesPerCopy * s.max_batch;
     const int64_t bs = std::max<int64_t>(1, block_size);
     s.max_chain = (std::max<int64_t>(1, max_ctx) + bs - 1) / bs + 1;
+    if (whole_copy) s.max_copy = std::max(s.max_copy, s.max_chain);
     return s;
 }
 
@@ -195,6 +206,7 @@ void TierExec::close() {
     release_device();
     copy_out_ = false;
     gi_.clear();
+    host_rows_ = false;
     order_.clear();
     verify_pending_.clear();
     entry_bytes_ = 0;
@@ -306,6 +318,11 @@ int TierExec::run_rows(const Resolved& r, bool scatter, const GroupInfo& gi, int
     a.t = t3; a.n_t = 3;
     a.p = r.geom.params(); a.n_p = r.geom.n_params();
     a.instance = r.instance;
+    /* A host library's kernel runs here and now, not in stream order: everything queued ahead of
+     * it (the copy that fills the staging it reads, the copy that still reads the staging it is
+     * about to overwrite, the wait for the step that wrote the blocks) has to have run, as Ctx
+     * joins the stream before a host op. What is queued after it follows by itself. */
+    if (host_rows_) RAD_TRY(rad_stream_sync(stream_));
     return r.row->info->launch(&a, stream_);
 }
 
@@ -400,13 +417,14 @@ bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* wha
     return true;
 }
 
-int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out) {
+int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out,
+                        const HostArena& arena) {
     int64_t k = 0;
     while (k < n) {
         const int32_t s0 = order[first + (size_t)k]->host_slot;
         int64_t run = 1;
         while (k + run < n && order[first + (size_t)(k + run)]->host_slot == s0 + run) ++run;
-        char* host = (char*)tiers_->arena().at(s0);
+        char* host = (char*)arena.at(s0);
         if (!host) return RAD_E_STATE;
         char* dev = (char*)stage_ + k * entry_bytes_;
         int st = RAD_OK;
@@ -438,18 +456,21 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
 
 /* ------------------------------------------------------------------ copy on idle */
 
-int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute) {
+int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into) {
     if (!enabled_ || jobs.empty()) return RAD_OK;
+    /* A foreign arena is addressed with this rank's windows, so its slots must be the tiers'. */
+    if (into && (!into->enabled() || into->slot_bytes() != slot_bytes_)) return RAD_E_SHAPE;
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
     TIER_TRY(device_init(), "building the transfer staging");
-    const int st = enqueue_copy(jobs, compute);
+    const int st = enqueue_copy(jobs, compute, into);
     /* Drain a partly enqueued copy before its host slots are freed by the report, or a queued
      * transfer would land on the slot's next owner. */
     if (st != RAD_OK) (void)rad_stream_sync(stream_);
     return st;
 }
 
-int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute) {
+int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into) {
+    const HostArena& arena = into ? *into : tiers_->arena();
     order_.clear();
     for (TierJob& j : jobs) if (!j.blocks.empty()) order_.push_back(&j);
     const int64_t n = (int64_t)order_.size();
@@ -479,7 +500,8 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute) {
                     TIER_TRY(run_rows(gi_[gidx].gather, /*scatter=*/false, gi_[gidx], l, stage_,
                                       idx_dev_ + (int64_t)gidx * n + s, c),
                              "the gather out of the pool");
-            TIER_TRY(copy_runs(order_, (size_t)s, c, /*out=*/true), "the copy to host memory");
+            TIER_TRY(copy_runs(order_, (size_t)s, c, /*out=*/true, arena),
+                     "the copy to host memory");
         }
         st_.bytes_out += n * (leader_ ? entry_bytes_ : own_bytes_);
     }
@@ -488,7 +510,8 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute) {
     copy_out_ = true;
     ++st_.passes;
     st_.jobs += (int64_t)jobs.size();
-    if (verify_) {
+    /* A parcel's slots are not the tiers': copy_state would hash the wrong arena. */
+    if (verify_ && !into) {
         int64_t ord = 0;
         for (const TierJob& j : jobs) {
             const bool moved = !j.blocks.empty();
@@ -535,38 +558,52 @@ int TierExec::quiesce() {
     return rad_stream_sync(stream_);
 }
 
+/* Block ids are shared across ranks (one block table indexes every shard), so only the leader
+ * chooses and reserves them; its allocator is the one the prefix cache (rank 0's) references.
+ * Followers write into the ids they are handed.
+ *
+ * The whole chain is reserved before anything moves, with one loan recall. If the pool runs short
+ * the chain is cut there: a hit needs a contiguous prefix, so entries past a gap are useless. */
+void TierExec::reserve_restore(std::vector<TierJob>& jobs) {
+    if (!enabled_ || !leader_ || jobs.empty()) return;
+    const size_t ng = gi_.size();
+    const int64_t n = (int64_t)jobs.size();
+    std::vector<std::vector<int32_t>> ids(ng);
+    int64_t m = n;
+    for (size_t k = 0; k < ng; ++k) {
+        ids[k].reserve((size_t)n);
+        m = std::min(m, kv_->reserve_blocks(gi_[k].g, m, &ids[k]));
+    }
+    for (size_t k = 0; k < ng; ++k)
+        for (size_t i = (size_t)m; i < ids[k].size(); ++i) kv_->release_block(gi_[k].g, ids[k][i]);
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        jobs[i].blocks.clear();
+        if ((int64_t)i >= m) continue;
+        jobs[i].blocks.resize(ng);
+        for (size_t k = 0; k < ng; ++k) jobs[i].blocks[k] = ids[k][i];
+    }
+}
+
+void TierExec::unreserve(std::vector<TierJob>& jobs) {
+    if (!enabled_ || !leader_) return;
+    for (TierJob& j : jobs) {
+        for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
+            if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
+        j.blocks.clear();
+    }
+}
+
 int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
-                            std::vector<char>* ok) {
+                            std::vector<char>* ok, HostArena* from, bool reserved) {
     ok->assign(jobs.size(), 0);
     if (!enabled_ || jobs.empty()) return RAD_OK;
+    if (from && (!from->enabled() || from->slot_bytes() != slot_bytes_)) return RAD_E_SHAPE;
+    const HostArena& arena = from ? *from : tiers_->arena();
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
     TIER_TRY(device_init(), "building the transfer staging");
     const size_t ng = gi_.size();
 
-    /* Block ids are shared across ranks (one block table indexes every shard), so only the leader
-     * chooses and reserves them; its allocator is the one the prefix cache (rank 0's) references.
-     * Followers write into the ids they are handed.
-     *
-     * The whole chain is reserved before anything moves, with one loan recall. If the pool runs
-     * short the chain is cut there: a hit needs a contiguous prefix, so entries past a gap are
-     * useless. */
-    if (leader_) {
-        const int64_t n = (int64_t)jobs.size();
-        std::vector<std::vector<int32_t>> ids(ng);
-        int64_t m = n;
-        for (size_t k = 0; k < ng; ++k) {
-            ids[k].reserve((size_t)n);
-            m = std::min(m, kv_->reserve_blocks(gi_[k].g, m, &ids[k]));
-        }
-        for (size_t k = 0; k < ng; ++k)
-            for (size_t i = (size_t)m; i < ids[k].size(); ++i) kv_->release_block(gi_[k].g, ids[k][i]);
-        for (size_t i = 0; i < jobs.size(); ++i) {
-            jobs[i].blocks.clear();
-            if ((int64_t)i >= m) continue;
-            jobs[i].blocks.resize(ng);
-            for (size_t k = 0; k < ng; ++k) jobs[i].blocks[k] = ids[k][i];
-        }
-    }
+    if (leader_ && !reserved) reserve_restore(jobs);
     size_t m = 0;
     while (m < jobs.size() && jobs[m].blocks.size() == ng) ++m;
     /* The leader chose ids against its own live mark and the recall should have moved every
@@ -574,9 +611,12 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     for (size_t i = 0; i < m; ++i)
         if (!blocks_backed(jobs[i].blocks, "restore")) { m = i; break; }
 
-    /* Followers find the chain by which jobs carry block ids, so every job past the cut releases
-     * its ids and carries none; otherwise a follower would copy into blocks the cache does not own. */
-    if (leader_) {
+    /* Followers find the chain by which jobs carry block ids, so when this call owns the
+     * reservation (!reserved) every job past the cut releases its ids and carries none; otherwise
+     * a follower would copy into blocks the cache does not own. When reserved == true the caller
+     * may run followers concurrently on copies of `jobs`, so it drains every rank's transfer
+     * stream before releasing any block ids via release_jobs(). */
+    if (leader_ && !reserved) {
         for (size_t i = m; i < jobs.size(); ++i) {
             for (size_t k = 0; k < ng && k < jobs[i].blocks.size(); ++k)
                 if (jobs[i].blocks[k] >= 0) kv_->release_block(gi_[k].g, jobs[i].blocks[k]);
@@ -587,8 +627,9 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
 
     order_.clear();
     for (size_t i = 0; i < m; ++i) order_.push_back(&jobs[i]);
-    for (size_t i = 0; i < m; ++i)
-        verify_check(jobs[i].key, (const char*)tiers_->arena().at(jobs[i].host_slot));
+    if (!from)
+        for (size_t i = 0; i < m; ++i)
+            verify_check(jobs[i].key, (const char*)arena.at(jobs[i].host_slot));
 
     /* From here a failure leaves blocks partly overwritten. Mark jobs started first, so report()
      * drops a failed started job instead of trusting its host copy. The compute stream waits on
@@ -612,7 +653,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
         ring_used_[ri] = true;
         for (int64_t b = 0; b < c && st == RAD_OK; b += max_batch_) {
             const int64_t cc = std::min<int64_t>(max_batch_, c - b);
-            if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false)) != RAD_OK) break;
+            if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena)) != RAD_OK)
+                break;
             for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
                     st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l, stage_,
@@ -667,6 +709,20 @@ int TierExec::report_pass(std::vector<TierJob>& jobs, const std::vector<char>& o
         tiers_->report(j, qst == RAD_OK && good, now_ns);
     }
     return qst;
+}
+
+int TierExec::release_jobs(std::vector<TierJob>& jobs, const std::vector<char>& ok) {
+    if (!enabled_ || !leader_) return RAD_OK;
+    bool quiet = false;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        TierJob& j = jobs[i];
+        if ((i < ok.size() && ok[i]) || j.blocks.empty()) continue;
+        if (!quiet) { RAD_TRY(quiesce()); quiet = true; }
+        for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
+            if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
+        j.blocks.clear();
+    }
+    return RAD_OK;
 }
 
 bool TierExec::plan_promote(const BlockHash& key, TierJob* out) {

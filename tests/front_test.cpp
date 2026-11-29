@@ -745,4 +745,75 @@ TEST(health_error_detail_is_gated_behind_operator_rule) {
     check_health({ { "Origin", "http://evil.test" } }, nullptr);
 }
 
+/* When a client disconnects while Server::handoff_prefill is waiting on the prefill model, the
+ * prefill-only request is cancelled on the prefill end and submit_all returns RAD_E_CANCELLED
+ * without ever submitting the abandoned prompt to the decode end (blocking and streaming alike). */
+TEST(a_client_that_leaves_during_handoff_prefill_cancels_it_and_never_submits_to_decode) {
+    ParcelLayout L;
+    L.slot_bytes = 64;
+    L.block_tokens = 16;
+    L.sig = 0x12345678ull;
+
+    Front front(TransportOptions{}, 0);
+    Fixture pre(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "pre";
+        d.handoff.layout = [L] { return L; };
+        d.handoff.take = [L](int64_t from, int64_t to, const ParcelLayout& want) {
+            if (want != L) return std::shared_ptr<KVParcel>{};
+            auto p = std::make_shared<KVParcel>();
+            p->layout = L;
+            p->first_token = from;
+            p->n_tokens = to;
+            return p;
+        };
+    }});
+    pre.sched.manual = true;
+
+    Fixture gen(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "gen";
+        d.front = &front;
+        d.handoff.prefill_model = "pre";
+        d.handoff.layout = [L] { return L; };
+        d.handoff.range = [](const std::vector<int32_t>& prompt, int64_t* from, int64_t* to) {
+            if (prompt.size() < 32) return false;
+            *from = 0;
+            *to = 16;
+            return true;
+        };
+    }});
+
+    front.add("pre", {}, 100, false);
+    front.attach("pre", {}, pre.srv.get());
+    front.add("gen", {}, 100, false);
+    front.attach("gen", {}, gen.srv.get());
+
+    const std::string long_text(40, 'a');
+    for (bool streaming : { false, true }) {
+        std::atomic<bool> gone{ false };
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/completions";
+        req.body = json({{"model", "gen"}, {"prompt", long_text}, {"max_tokens", 8},
+                         {"stream", streaming}}).dump();
+        req.closed = [&gone] { return gone.load(std::memory_order_acquire); };
+
+        const size_t pre_before = pre.sched.submitted.size();
+        HttpResponse res;
+        std::thread caller([&] { res = gen.srv->router().dispatch(req); });
+
+        /* Wait until the decode server has submitted the prefix to the prefill end, then hang up. */
+        REQUIRE(eventually([&] {
+            std::lock_guard<std::mutex> lk(pre.sched.mu);
+            return pre.sched.submitted.size() > pre_before;
+        }));
+        gone.store(true, std::memory_order_release);
+        caller.join();
+
+        CHECK_EQ(res.status, 499);
+        CHECK(pre.sched.saw_cancel());
+        CHECK(gen.sched.submitted.empty());
+        CHECK_EQ(gen.srv->in_flight(), 0);
+    }
+}
+
 RAD_TEST_MAIN()

@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include "clef.h"
+#include "front.h"
 #include "laya.h"
 #include "mica.h"
 #include "rad_laya.h"
@@ -491,7 +492,8 @@ void Server::log_admitted(const OaiRequest& r) const {
 
 /* ------------------------------------------------------------------ submission */
 
-int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err) {
+int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
+                       const std::function<bool()>* gone) {
     const int n_choices = r.n_choices();
     gens->reserve((size_t)n_choices);
 
@@ -588,6 +590,16 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
     rqs.reserve(r.prompts.size() * (size_t)r.n);
     const size_t first = gens->size();
     for (size_t p = 0; p < r.prompts.size(); ++p) {
+        /* Disaggregated prefill: the prompt's head is computed on the prefill model first, and
+         * every choice of it starts from the same parcel. Plain text only: an adapter or a
+         * control vector changes what a block holds, and the prefill end ran neither. */
+        std::shared_ptr<KVParcel> parcel;
+        if (lora_slot < 0 && !projection_on) parcel = handoff_prefill(r, p, gone);
+        if (stopping_.load() || (gone && *gone && (*gone)())) {
+            gens->resize(first);
+            *err = err_overloaded(kLeaving);
+            return RAD_E_CANCELLED;
+        }
         for (int k = 0; k < r.n; ++k, ++idx) {
             Generation g;
             g.index = idx;
@@ -633,6 +645,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.session_label = r.session_label;
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
+            rq.parcel_in = parcel;
             g.lora_hold = lora_hold;
             rq.sink = g.sink.get();
             rqs.push_back(std::move(rq));
@@ -661,6 +674,72 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         return RAD_E_FULL;
     }
     return RAD_OK;
+}
+
+/* The prefill end runs the prompt's head as a request of its own: admitted, chunked and counted
+ * there as any prompt is, ending with reason "handoff" once its KV is in the parcel
+ * (Request::parcel_out). This thread waits for that as it would wait for its own first token. A
+ * server stopping cancels it, and so does a client that left (`gone`): the prefill end gets its
+ * cards back at the next step, and the caller finds the client gone once this returns. */
+std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
+                                                  const std::function<bool()>* gone) {
+    const Deps::Handoff& h = deps_.handoff;
+    if (h.prefill_model.empty() || !h.range || !h.layout || !deps_.front) return nullptr;
+    const PromptInput& in = r.prompts[p];
+    if (in.media) return nullptr;
+    int64_t from = 0, at = 0;
+    if (!h.range(in.tokens, &from, &at) || at <= 0 || at >= (int64_t)in.tokens.size() || from > at)
+        return nullptr;
+
+    std::shared_ptr<void> held;
+    Server* pre = deps_.front->partner(h.prefill_model, &held);
+    if (!pre || pre == this || !pre->deps_.handoff.take || !pre->deps_.sched) return nullptr;
+    std::shared_ptr<KVParcel> parcel = pre->deps_.handoff.take(from, at, h.layout());
+    if (!parcel) {
+        RAD_DEBUG("req %s: no parcel for a %lld-token prefix from '%s' (its pool is full, or its "
+                  "layout is not this model's); the prompt is computed here", r.id.c_str(),
+                  (long long)at, h.prefill_model.c_str());
+        return nullptr;
+    }
+
+    Sink sink(16);
+    Request rq;
+    rq.prompt.assign(in.tokens.begin(), in.tokens.begin() + at);
+    rq.max_tokens = 1;
+    rq.sp.temp = 0.0f;
+    /* The prefill end keeps a snapshot where it stopped, so the conversation's next turn resumes
+     * there on that engine too instead of an interval back. */
+    rq.checkpoint_at = at;
+    rq.priority = r.priority;
+    rq.session_label = r.session_label;
+    rq.parcel_out = parcel;
+    rq.sink = &sink;
+    const int64_t t0 = sink.t_start_ns();
+    const uint64_t id = pre->deps_.sched->submit(std::move(rq));
+    if (!id) return nullptr;
+    sink.id = id;
+    bool cancelled = false;
+    while (!sink.done()) {
+        if (!cancelled && (stopping_.load() || (gone && *gone && (*gone)()))) {
+            cancelled = true;
+            sink.request_cancel();
+            pre->deps_.sched->cancel(id);
+        }
+        (void)sink.wait();
+    }
+    pre->deps_.sched->reap(id);
+    if (parcel->state.load(std::memory_order_acquire) != KVParcel::Ready) {
+        RAD_DEBUG("req %s: the prefill of its %lld-token prefix on '%s' did not finish (%s); the "
+                  "prompt is computed here", r.id.c_str(), (long long)at,
+                  h.prefill_model.c_str(), sink.why() ? sink.why() : "cancelled");
+        return nullptr;
+    }
+    RAD_DEBUG("req %s: %lld of %zu prompt tokens computed on '%s' in %.1f ms (%.1f ms of it the "
+              "copy out: tokens %lld on, %s)", r.id.c_str(), (long long)at, in.tokens.size(),
+              h.prefill_model.c_str(), (double)sink.age_ns() * 1e-6,
+              (double)parcel->export_ns * 1e-6, (long long)from, humanb(parcel->bytes()).c_str());
+    (void)t0;
+    return parcel;
 }
 
 std::optional<HttpResponse> Server::abandoned(const HttpRequest& req,
@@ -1047,7 +1126,10 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
     r.t_received_ns = req.t_received_ns;
     std::vector<Generation> gens;
     ApiError err;
-    if (submit_all(r, &gens, &err) < 0) {
+    const int sub = submit_all(r, &gens, &err, &req.closed);
+    if (sub < 0) {
+        if (sub == RAD_E_CANCELLED)
+            if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
         retire(gens);
         release(r.n_choices());
         return error_response(err, req.peer, r.shape);
@@ -1298,7 +1380,10 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
     st->peer_closed = req.closed;
 
     ApiError err;
-    if (submit_all(st->r, &st->gens, &err) < 0) {
+    const int sub = submit_all(st->r, &st->gens, &err, &req.closed);
+    if (sub < 0) {
+        if (sub == RAD_E_CANCELLED)
+            if (auto no = abandoned(req, st->gens, r.n_choices(), r.shape, &st->r)) return *no;
         retire(st->gens);
         release(r.n_choices());
         return error_response(err, req.peer, r.shape);
@@ -2503,6 +2588,7 @@ HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
 
 HttpResponse Server::handle_metrics(const HttpRequest&) {
     if (deps_.sched) metrics_.sample(deps_.sched->metrics());
+    if (deps_.handoff.stats) metrics_.sample_handoff(deps_.handoff.stats());
     metrics_.set_queue_depth(in_flight_.load(std::memory_order_relaxed));
     HttpResponse r;
     r.status = 200;

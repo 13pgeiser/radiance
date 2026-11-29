@@ -138,6 +138,11 @@ void Metrics::observe_http(int status) {
     else c_http_2xx_.inc();
 }
 
+void Metrics::sample_handoff(const HandoffCounters& h) {
+    std::lock_guard<std::mutex> lk(sample_mu_);
+    handoff_ = h;
+}
+
 void Metrics::sample(const SchedMetrics& m) {
     std::lock_guard<std::mutex> lk(sample_mu_);
     g_running_.set((double)m.running);
@@ -602,6 +607,65 @@ std::string Metrics::render() const {
         labelled("radiance:prefix_hit_cuts_total", "reason", "adopt_failed", c_cut_adopt_.get());
         labelled("radiance:prefix_hit_cuts_total", "reason", "resumed_below",
                  c_cut_resumed_below_.get());
+        HandoffCounters h;
+        {
+            std::lock_guard<std::mutex> lk(sample_mu_);
+            h = handoff_;
+        }
+        if (h.on) {
+            const std::string out = L.substr(0, L.size() - 1) + ",end=\"prefill\"}";
+            const std::string in  = L.substr(0, L.size() - 1) + ",end=\"decode\"}";
+            w.help("radiance:handoff_prefixes_total",
+                   "Disaggregated prefill: prompt prefixes this model computed for another model "
+                   "and copied out (end=\"prefill\"), and parcels it took in from the model that "
+                   "computes its prompts (end=\"decode\").", "counter");
+            w.out += "radiance:handoff_prefixes_total" + out + ' ' + num((double)h.exports) + '\n';
+            w.out += "radiance:handoff_prefixes_total" + in + ' ' + num((double)h.imports) + '\n';
+            w.help("radiance:handoff_bytes_total",
+                   "Disaggregated prefill: KV and state bytes copied out to host memory by the "
+                   "prefill end, and scattered into this model's pool by the decode end.",
+                   "counter");
+            w.out += "radiance:handoff_bytes_total" + out + ' ' + num((double)h.export_bytes) + '\n';
+            w.out += "radiance:handoff_bytes_total" + in + ' ' + num((double)h.import_bytes) + '\n';
+            w.help("radiance:handoff_seconds_total",
+                   "Disaggregated prefill: on the prefill end, the time from a prompt's last step "
+                   "to its copy landed, which the request's first token waits on; on the decode "
+                   "end, the step thread's time taking parcels in, which every decoding sequence "
+                   "waits on.", "counter");
+            w.out += "radiance:handoff_seconds_total" + out + ' ' +
+                     num((double)h.export_ns * 1e-9) + '\n';
+            w.out += "radiance:handoff_seconds_total" + in + ' ' +
+                     num((double)h.import_ns * 1e-9) + '\n';
+            w.counter("radiance:handoff_entries_total",
+                      "Disaggregated prefill: cache entries parcels brought the decode end; the "
+                      "rest of each prefix its own cache already held.", L,
+                      (double)h.import_entries);
+            w.help("radiance:handoff_failed_total",
+                   "Disaggregated prefill: prefixes whose prompt was computed where it is "
+                   "generated after all. copy: the prefill end could not copy one out, or this "
+                   "model could not copy one in. pool: the prefill end's pool had no room for a "
+                   "parcel (--handoff-pool-mib). layout: a parcel was not this model's layout. "
+                   "room: this model's KV pool or snapshot store had no room for a parcel.",
+                   "counter");
+            const std::string base = L.substr(0, L.size() - 1);
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"copy\"} " +
+                     num((double)(h.export_failed + h.import_failed)) + '\n';
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"pool\"} " +
+                     num((double)h.pool_refused) + '\n';
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"layout\"} " +
+                     num((double)h.import_refused) + '\n';
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"room\"} " +
+                     num((double)h.import_short) + '\n';
+            if (h.pool_bytes > 0) {
+                w.gauge("radiance:handoff_pool_bytes",
+                        "Disaggregated prefill: the prefill end's pinned host memory for prefixes "
+                        "on their way out.", L, (double)h.pool_bytes);
+                w.gauge("radiance:handoff_pool_in_use_bytes",
+                        "Disaggregated prefill: how much of that pool parcels hold now, from a "
+                        "prefill's start until the request that generates from it is done.", L,
+                        (double)h.pool_in_use_bytes);
+            }
+        }
         w.counter("radiance:prefix_restore_cuts_total",
                   "Restores from the host tier the pool could not hold whole, even after giving "
                   "up the VRAM copies of other stored conversations; each came back only in "

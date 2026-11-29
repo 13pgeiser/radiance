@@ -370,6 +370,48 @@ public:
     int rebind(const BlockHash& key, const std::vector<int32_t>& blocks);
 
 
+    /* ---------------- a handoff's parcel (core/mem/parcel.h, docs/DISAGG.md) ----------------
+     *
+     * A prefix another engine of this model computed arrives as bytes: the engine scatters each
+     * entry into blocks it reserved (KVManager::reserve_blocks) and hands them over here, where
+     * they become entries held by the cache as a restore's rebind leaves them. The admission's
+     * lookup then finds an ordinary hit. Nothing is told to the tiers: the request that brought
+     * the parcel publishes its chain when it closes, as every request does, and that queues the
+     * host copies.
+     *
+     * absent(): which of the chain's first `n_entries` entries the cache holds in no tier,
+     * ascending. The rest are left alone: an entry in VRAM is the bytes a snapshot deeper in the
+     * chain may have been computed from (insert()), and one in host memory comes back by the
+     * tiers' own restore. */
+    void absent(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                int64_t n_entries, std::vector<int64_t>* out) const;
+    /* Entry `at[i]` of the chain now lives in `blocks[i]`, one reserved block per entry_groups()
+     * slot; the reservations become the cache's references. An entry that exists after all (the
+     * caller asked absent() under another lock hold) keeps what it has, and its blocks here go
+     * back to the pool. Returns how many entries were taken. */
+    int64_t import_entries(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                           const std::vector<int64_t>& at,
+                           const std::vector<std::vector<int32_t>>& blocks);
+    /* Room for a parcel when no entry can leave without being lost (trim_for found too few with
+     * a host copy): evict_lru, with this prompt's own chain made the most recently used first, so
+     * the conversations idle longest give way and the prefix the parcel continues goes last. What
+     * an admission does for a sequence the pool has no room for (Scheduler::admit_one), which is
+     * what the request would be without its parcel, only then with the whole prompt to compute. */
+    int64_t evict_for(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                      int64_t n_entries);
+    /* Whether a committed snapshot stands at `prefix`. */
+    bool has_checkpoint(const BlockHash& prefix) const;
+    /* What an admission of this prompt would find in its first `upto` tokens, without looking it
+     * up: no clock moves, no snapshot is handed out, nothing is counted. `*held` is how far the
+     * chain's entries run in any tier (a restore brings the host tier's back); the answer is the
+     * tokens it would not compute, which with state is the deepest snapshot under them. The decode
+     * end of a handoff asks this to say what it needs brought (Engine::handoff_range). */
+    int64_t probe(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                  int64_t upto, int64_t* held) const;
+    /* The chained hash of the first `pos` tokens (whole entries), the key a snapshot there has. */
+    BlockHash prefix_key(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                         int64_t pos) const;
+
     /* ---------------- the linear half of an idle session ----------------
      *
      * On a hybrid model a session also needs its recurrent state back, held in a checkpoint slot:
