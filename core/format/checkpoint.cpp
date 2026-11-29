@@ -496,6 +496,14 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         out->kv("attention_bias", "0");
         out->kv("mlp_bias", "0");
     }
+    if (a == "qwen4exp") {
+        /* Qwen4-Exp's GGUF carries the routed expert width, not a generic feed_forward_length:
+         * every layer is an MoE layer and the expert width is the model's FF width. geom_from
+         * refuses n_ff = 0, so map it here. The plugin also gets a marker for its GGUF source
+         * names. */
+        m.n_ff = gi("expert_feed_forward_length", m.n_ff);
+        out->kv("gguf_source", "1");
+    }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys
          * bailingmoe3.*, and the plugin (arch/bailing_hybrid) reads them as the checkpoint's
