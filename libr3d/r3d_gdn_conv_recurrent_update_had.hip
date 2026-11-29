@@ -6,8 +6,8 @@
  * its own unrotated quantiser is not selected; the codes are the separate row's, so the pair's
  * bytes are the two libr3d rows run one after the other by construction.
  *
- * Group 128 only: IQ8R's 256 pairs two value heads' scales, which this unit's quantiser does not
- * take. A 256 request is a shape refusal, not an approximation.
+ * Group 128, or 256 for IQ8R: one scale per two value heads, each head still rotated on its own.
+ * At 256 the quantiser is given `o` as a [tokens, n_head_v * head_v] view (its group runs along the last axis).
  */
 #include "r3d.h"
 #include "r3d_args.h"
@@ -38,7 +38,8 @@ extern "C" int64_t r3d_gdn_conv_recurrent_update_had_scratch(const RadArgs* a) {
 
 extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream s) {
     if (!a || a->n_t < OPD_HAD_OS + 1) return R3D_NO(RAD_E_INVAL);
-    if (r3d_geti_or(a, "group", 128) != 128) return R3D_NO(RAD_E_SHAPE);
+    const long long grp = r3d_geti_or(a, "group", 128);
+    if (grp != 128 && grp != 256) return R3D_NO(RAD_E_SHAPE);
     const RadTensor* o  = r3d_opt(a, OPD_HAD_O);
     const RadTensor* oq = r3d_opt(a, OPD_HAD_OQ);
     const RadTensor* os = r3d_opt(a, OPD_HAD_OS);
@@ -73,7 +74,19 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream
     const int rc = r3dh_rad_gdn_conv_recurrent_update(&u, s);
     if (rc != RAD_OK) return rc;
 
-    const RadTensor qt[3] = { t[OPD_HAD_O], *oq, *os };
+    RadTensor ot = t[OPD_HAD_O];
+    if (grp == 256) {
+        /* one scale per two value heads: the quantiser reads its group along the last axis, so
+         * [T, H, V] must be seen as [T, H*V] (a rank-2 `o` already is). */
+        if (ot.rank == 3) {
+            if (!r3d_contig(&ot)) return R3D_NO(RAD_E_STRIDE);
+            ot.shape[1] = ot.shape[1] * ot.shape[2]; ot.shape[2] = 0;
+            ot.stride[1] = 1; ot.stride[2] = 0; ot.stride[0] = ot.shape[1];
+            ot.rank = 2;
+        }
+        if (ot.rank != 2 || ot.shape[1] % 256) return R3D_NO(RAD_E_SHAPE);
+    }
+    const RadTensor qt[3] = { ot, *oq, *os };
     RadArgs q{};
     q.t = qt;
     q.n_t = 3;

@@ -4672,8 +4672,8 @@ static void check_logits_i8_numerics() {
  * the recurrent and conv states the update mutates. All three cases come from the same builder,
  * which seeds its own generator, so nothing differs but the path. The third case omits `o` and
  * goes through the shim's scratch. */
-static void check_gdn_conv_recurrent_had_numerics() {
-    std::printf("== gdn_conv_recurrent_update_had against the plain row + had_quant_act_i8g, by value\n");
+static void gdn_had_numerics_at(long long GRP) {
+    std::printf("== gdn_conv_recurrent_update_had against the plain row + had_quant_act_i8g, group %lld, by value\n", GRP);
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: not run");
 #else
@@ -4711,8 +4711,16 @@ static void check_gdn_conv_recurrent_had_numerics() {
     cA.t[17] = RadTensor{};
     RadArgs aA{ cA.t, 18, cA.p, cA.n_p, nullptr, 0, nullptr, 0, 1 };
     const int rcA = kp->launch(&aA, nullptr);
-    RadTensor qt[3] = { cA.t[15], qA, sA };
-    std::vector<RadParam> qp = { pi("group", 128) };
+    /* The fused shim hands the quantiser a [T, H*V] view of `o` at group 256 (the group runs along
+     * the last axis); the reference must see the same view. The builder's `o` is dense. */
+    RadTensor oA = cA.t[15];
+    if (GRP == 256) {
+        oA.shape[1] = oA.shape[1] * oA.shape[2]; oA.shape[2] = 0;
+        oA.stride[1] = 1; oA.stride[2] = 0; oA.stride[0] = oA.shape[1];
+        oA.rank = 2;
+    }
+    RadTensor qt[3] = { oA, qA, sA };
+    std::vector<RadParam> qp = { pi("group", GRP) };
     RadArgs bQ{ qt, 3, qp.data(), (int)qp.size(), nullptr, 0, nullptr, 0, 1 };
     const int rcQ = qfn(&bQ, nullptr);
 
@@ -4727,11 +4735,13 @@ static void check_gdn_conv_recurrent_had_numerics() {
     const int rcA2 = kp->launch(&aA2, nullptr);
 
     /* B: the fused row with `o` given; it needs no scratch. */
+    cB.p[cB.n_p++] = pi("group", GRP);
     RadArgs aB{ cB.t, 18, cB.p, cB.n_p, nullptr, 0, nullptr, 0, 1 };
     const int rcB = kh->launch(&aB, nullptr);
 
     /* C: the fused row with `o` absent; the shim allocates its own scratch. */
     cC.t[15] = RadTensor{};
+    cC.p[cC.n_p++] = pi("group", GRP);
     cC.p[cC.n_p++] = pi("n_head_v", 4);
     RadArgs aC{ cC.t, 18, cC.p, cC.n_p, nullptr, 0, nullptr, 0, 1 };
     const int64_t need = kh->scratch(&aC);
@@ -4784,7 +4794,7 @@ static void check_gdn_conv_recurrent_had_numerics() {
     cmp("C conv_state", cC.t[3], cA.t[3]);
 
     /* A quantiser that never ran leaves every scale at zero; the codes would then be zero too. */
-    const size_t sn = (size_t)sA.shape[0] * sA.shape[1];
+    const size_t sn = (size_t)sA.shape[0] * sA.shape[1] * 128 / (size_t)GRP;
     std::vector<float> hsa(sn), hsb(sn);
     if (hipMemcpy(hsa.data(), sA.data, sn * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
         hipMemcpy(hsb.data(), cB.t[17].data, sn * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
@@ -4814,6 +4824,7 @@ static void check_gdn_conv_recurrent_had_numerics() {
     free_cases();
 #endif
 }
+static void check_gdn_conv_recurrent_had_numerics() { gdn_had_numerics_at(128); gdn_had_numerics_at(256); }
 
 /* ---- the int8 trunk, by value -------------------------------------------------------------------
  * had_quant_act_i8g and gemm_nt_q at i8a8 against host mirrors of libref's arithmetic

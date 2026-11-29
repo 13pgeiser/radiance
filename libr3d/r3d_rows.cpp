@@ -552,7 +552,7 @@ static const RadOperandSpec oGdnConvRecurrent[] = { { "x", RAD_OPD_IN, 0 },
                                                    { "o_scale", RAD_OPD_OUT, 1 } };
 
 /* gdn_conv_recurrent_update_had: the same operands with the codes required and the Hadamard's
- * scale group (`group`, 128; 256 is IQ8R's and refused). Mirrors libhalo's schema. */
+ * scale group (`group`, 128, or 256 for IQ8R). Mirrors libhalo's schema. */
 static const RadParamSpec pGdnConvRecurrentHad[] = {
     P_INT("q_len"), P_INT("head_k"), P_INT("head_v"), P_INT("conv_width"), P_INTO("n_head_v"),
     P_F64O("scale"), P_F64O("eps"), P_F64O("l2_eps"), P_F64O("softplus_thr"), P_STRO("act"),
@@ -984,8 +984,9 @@ static const RadOpSchema kSchemas[] = {
             "operands are the convolution's (`conv_idx` is its state_idx) and then the recurrence's "
             "without those three."),
     SCHEMA("gdn_conv_recurrent_update_had", pGdnConvRecurrentHad, oGdnConvRecurrentHad,
-            "gdn_conv_recurrent_update, then had_quant_act_i8g over `o` with group 128: the codes "
-            "and the per-128 scale are written after the update's bf16 output."),
+            "gdn_conv_recurrent_update, then had_quant_act_i8g over `o` at `group` 128 or 256: the "
+            "codes and the per-group scale are written after the update's bf16 output; 256 is "
+            "IQ8R's (one scale per two value heads, `o_scale` [tokens, n_head_v / 2])."),
     SCHEMA("expert_scale", pExpertScale, oExpertScale,
            "Each routing weight times its expert's own per-expert scale, in place: the router's "
            "renormalised top-k weight scaled by the [n_expert] table, an out-of-table id reading "
@@ -2969,7 +2970,7 @@ static const RadKernelInfo kKernels[] = {
   "recurrent state update write the bf16 `o`, then had_quant_act_i8g codes it",
   "head_k 128, head_v 128, conv width 4; the speculative window (state_len_max - 2) must fit the "
   "register buffer; the gated RMS norm is folded in (z and norm_w are required); the state cache "
-  "is f32 or f16; group 128 only",
+  "is f32 or f16; group 128, or 256 (IQ8R: one scale per two value heads)",
   "bf16 x and o, f32 a, b, A_log, dt_bias and norm_w, the conv state bf16, the state f32 or f16, "
   "i8 o_q and f32 o_scale",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
