@@ -1532,7 +1532,8 @@ static const RadConstraint cGemmM16[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C
                                           C_DIV("K", 2), C_GE("N", 1) };
 /* The biased tiled GEMM stages 16-byte chunks, so K must be a multiple of 8 (a chunk is whole or
  * absent); M and N take the kernel's tile tails at any positive extent. */
-static const RadConstraint cGemmBias[] = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };static const RadConstraint cGemmM16F16[] = { C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16),
+static const RadConstraint cGemmBias[] = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
+static const RadConstraint cGemmM16F16[] = { C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16),
                                              C_DIV("K", 2), C_GE("N", 1) };
 /* The a16 band: the 16x16x16 f16 tile's M, the group's K, the tile's N. K divisible by 128
  * because the slab is a whole (scale, zero) group; N by 16 because a wave's column tile is a
