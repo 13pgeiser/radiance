@@ -1627,6 +1627,13 @@ static const RadConstraint cIqrGateFull[] = IQR_GATE_CONSTRAINTS(1280, 1280);
 #endif
 static const RadConstraint cMoeGemmQW4A8[] = { C_IN("dtype", "w4a8"), C_GE("n_expert", 1),
                                                C_GE("top_k", 1) };
+/* moe_gemm_q dtype i8a8 / i8a8h. libhalo's cMoeGemmI8 takes a_group "128 256"; this kernel folds one
+ * scale per 128 of K, so only 128. `a_group` is optional on the op, so a band that leaves it out
+ * does not resolve to this row (as libhalo's). */
+static const RadConstraint cMoeGemmI8A8[] = {
+    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"), C_EQ("a_group", 128),
+};
 static const RadConstraint cMoeGemmW4A4[] = { C_IN("dtype", "w4a4"), C_GE("n_expert", 1),
                                                 C_GE("top_k", 1) };
 static const RadConstraint cMoeGather[] = { C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1),
@@ -2750,6 +2757,26 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, r3d_rad_moe_gemm_w4a8,
    nullptr, nullptr, nullptr,
    nullptr, nullptr },
+   /* ------------------------------------------------------------------ r3d_moe_gemm_i8a8.hip
+   *
+   * The grouped int8 GEMM: int8 activation x int8 experts, row-major codes, the i32 wave-matrix,
+   * one 128-block of K per scale fold. A row of moe_gemm_q, selected by dtype=i8a8 (i8a8h, the
+   * weight rotated by a 128-wide Hadamard along K, is the same kernel).
+   */
+   { "moe_gemm_i8a8", "moe_gemm_q", "moe",
+    "The grouped int8 GEMM over the expert-sorted rows: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e the "
+    "expert of sorted row i; int8 codes on both sides, each 128-block of K summed exactly in i32 and "
+    "folded by (sub * scale_a) * scale_w in f32",
+    "16 (or 8) sorted rows per block, eight (or four) waves of 16 columns; the block walks its expert "
+    "runs, the padding rows reading the run's first; K % 128, N % 64, a_group 128; the even experts "
+    "are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
+    "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale "
+    "per (row, 128 of K); bf16 y in sorted order; bit-exact against the reference's quant_dot order",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+    ROW(cMoeGemmI8A8), tMoeGemmQW4, NELEM(tMoeGemmQW4), nullptr,
+    nullptr, nullptr, r3d_rad_moe_gemm_i8a8,
+    nullptr, nullptr, nullptr,
+    nullptr, nullptr },
    /* ------------------------------------------------------------------ r3d_moe_gemm_w4a4.hip
    *
    * The grouped int4xint4 GEMM: the two's-complement int4 weight AND int4 activation, one 128-block
