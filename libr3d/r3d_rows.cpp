@@ -4779,6 +4779,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the attention prologue (r3d_qk_norm_rope_gate.hip, r3d_rope_table.hip) */
         "qk_norm_rope_gate_bf16", "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store_bf16",
         "rope_table_f32",
+        /* the norm and gate quantisers (r3d_rmsnorm_had_quant_i8g.hip, r3d_gate_had_quant_i8g.hip) */ "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_iq8r", "gate_had_quant_i8g_bf16", "gate_had_quant_iq8r",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 1;

@@ -23,6 +23,7 @@
 #include "r3d_common.h"
 #include "r3d_launch.h"
 #include "r3d_fwht.h"
+#include "r3dh_chain.h"
 #include <cmath>
 #include <cstring>
 
@@ -52,7 +53,7 @@ __device__ __forceinline__ float act(float x) {
  * own with one amax over the pair). The `h` loops are unrolls over a compile-time count, so the
  * wave's exchanges stay in straight-line code. */
 template <int MODE, bool VEC, int SUB>
-__global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void gate_had_quant_i8g_kernel(
+__device__ __forceinline__ void gate_had_quant_i8g_body(
     const uint16_t* __restrict__ g, const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
     uint8_t* __restrict__ q, float* __restrict__ s, uint32_t items, uint32_t nkb, uint32_t g_ld,
     uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld) {
@@ -130,6 +131,17 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void gate_had_quant_i8g
     }
 }
 
+/* The kernel, and its chained form (r3dh_chain.h): the body's waves past the last item return, so the wait and the add bracket the call. */
+template <int MODE, bool VEC, int SUB, class CH = HaloUnchained>
+__global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void gate_had_quant_i8g_kernel(
+    const uint16_t* __restrict__ g, const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+    uint8_t* __restrict__ q, float* __restrict__ s, uint32_t items, uint32_t nkb, uint32_t g_ld,
+    uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld) {
+    if (CH::on) r3dh_chain_wait();
+    gate_had_quant_i8g_body<MODE, VEC, SUB>(g, x, y, q, s, items, nkb, g_ld, x_ld, y_ld, q_ld, s_ld);
+    if (CH::on) r3dh_chain_done();
+}
+
 /* Elements between consecutive `width`-wide rows (libhalo's tq_pitch): a [.., heads, width]
  * operand steps by the stride of its second-to-last axis, a flat one by `width`. A column view of an
  * interleaved projection (the gate) is read this way. Outer axes must be uniformly spaced, or a
@@ -190,8 +202,11 @@ int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s)
     const auto a8 = [](const void* p) { return ((uintptr_t)p & 7) == 0; };
     const bool vec = a8(gptr) && a8(xptr) && gp % 4 == 0 && xp % 4 == 0 &&
                      (!yptr || (a8(yptr) && yp % 4 == 0));
-#define GHQ(MODE_, VEC_, SUB_)                                                                   \
-    R3D_KLAUNCH(R3D_KNAME(gate_had_quant_i8g_kernel<MODE_, VEC_, SUB_>), grid, blk,              \
+    /* the chained form (r3dh_chain.h) where the row resolved with `chain`: libhalo's rule for the rotated gate quantiser (`chain && rot && M <= 64 * 32`), a row a (token, head) pair; M here is numel(x) / n */
+    const bool chain = r3d_geti_or(a, "chain", 0) != 0 && M <= 64 * 32;
+#define GHQ(MODE_, VEC_, SUB_) do { if (chain) GHQC(MODE_, VEC_, SUB_, r4dchain); else GHQC(MODE_, VEC_, SUB_, HaloUnchained); } while (0)
+#define GHQC(MODE_, VEC_, SUB_, CH_)                                                                   \
+    R3D_KLAUNCH(R3D_KNAME(gate_had_quant_i8g_kernel<MODE_, VEC_, SUB_, CH_>), grid, blk,              \
                 (hipStream_t)s, gptr, xptr, yptr, qptr, sptr, items, (uint32_t)nkb,              \
                 (uint32_t)gp, (uint32_t)xp, (uint32_t)yp, (uint32_t)qp, (uint32_t)sp)
 #define GHQ3(MODE_, VEC_) if (sub == 2) GHQ(MODE_, VEC_, 2); else GHQ(MODE_, VEC_, 1)
@@ -201,6 +216,7 @@ int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s)
         if (vec) GHQ3(0, true); else GHQ3(0, false);
     }
 #undef GHQ3
+#undef GHQC
 #undef GHQ
     return (int)hipGetLastError();
 }
