@@ -395,7 +395,7 @@ int launch_form(const Operands& g, RadStream stream) {
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, r4dchain>), dim3(N / 16u),           \
                        dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)                         \
-           : R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, R3dhUnchained>), dim3(N / 16u),      \
+           : R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, HaloUnchained>), dim3(N / 16u),      \
                        dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)
         if (M == 1u) { if (wide) R3DH_IQR_GV(1u, 4u); else R3DH_IQR_GV(1u, 8u); }
         else if constexpr (gemv_max<F>() >= 2u) {
@@ -418,7 +418,7 @@ int launch_form(const Operands& g, RadStream stream) {
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, r4dchain>), grid, dim3(kw_ * kWave),  \
                        0, c, x, xs, y, N, M, a_ld, sa_ld)                                         \
-           : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, R3dhUnchained>), grid,               \
+           : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, HaloUnchained>), grid,               \
                        dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld)
 #define R3DH_IQR_TK(nt_) do { if (wide) R3DH_IQR_T(4u, nt_); else R3DH_IQR_T(8u, nt_); } while (0)
         switch (nt) {
