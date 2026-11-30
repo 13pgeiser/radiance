@@ -473,6 +473,11 @@ struct Model {
     int n_stage = 0;
 };
 static std::unique_ptr<Model> models[MAX_RANKS];
+/* A sizing declare's model (RadBuildCtx::shape_probe): the core declares again at smaller step sizes
+ * to lend the activation arena above them to the expert slab, and the step keeps reading the real
+ * declare's model, so a sizing declare writes here (one per thread: the core runs the levels and
+ * ranks in parallel). */
+static thread_local std::unique_ptr<Model> probe_model;
 /* The model whose name map is being declared (declare() on this thread). */
 static thread_local Model* naming = nullptr;
 
@@ -2064,7 +2069,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_dtype_name(ctx->kv_dtype));
         return RAD_E_UNSUPPORTED;
     }
-    auto& slot = models[ctx->rank];
+    /* A sizing declare (shape_probe) runs after the real one and leaves it in place; see
+     * probe_model. */
+    const Model* real = ctx->shape_probe ? models[ctx->rank].get() : nullptr;
+    if (ctx->shape_probe && !real) return RAD_E_STATE;
+    auto& slot = ctx->shape_probe ? probe_model : models[ctx->rank];
     slot = std::make_unique<Model>();
     auto& m = *slot;
     if (ctx->kv_dtype == RAD_F8E4M3) {
@@ -2086,8 +2095,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int l = 0; l < c.n_layer; ++l)
         if (c.ratio[(size_t)l] > 0 && (rmin == 0 || c.ratio[(size_t)l] < rmin)) rmin = c.ratio[(size_t)l];
     m.work = g.max_tok + g.max_seqs;
+    /* What a sizing declare keeps at the real declare's height, because the step issues it there
+     * whatever the step's rows (every other activation is addressed by the step's own rows, T):
+     * - the compressor's work rows (comp_stage, comp_page, comp_bpos and the compressed rows after
+     *   them: comp_pooled, comp_latent, index_k ...), issued at m.work at a tailed source;
+     * - the DSpark drafter's query-pass planes, Q rows (block rows a drafting sequence), and the
+     *   walk's planes sized from Q. A query pass runs at the level that holds its rows, and the core
+     *   lends nothing below max_seqs * (1 + depth) rows, so these are the real ones at every level
+     *   anyway; kept explicit so a level never declares them shorter. The context pass's rows
+     *   (dspark_src, dspark_main, dspark_ctx_kv) are the trunk step's rows and follow T like the
+     *   trunk's: the trunk step writes dspark_src and its context pass reads it at the same level. */
+    if (real) {
+        m.work = real->work;
+        if (m.dsp.on && real->dsp.on) m.dsp.Q = real->dsp.Q;
+    }
     m.cmax = g.max_ctx / std::max<int64_t>(rmin, 1) + 1;
     index_runs(m);
+    /* The indexer's runs too: the real declare names one index_score op a run (iparts of them, at
+     * irows rows), and a sizing declare must name the same graph (the core compares the ops). The
+     * step splits a step of T rows by the real irows, so a level's plane keeps that height. */
+    if (real) {
+        m.irows = real->irows;
+        m.iparts = real->iparts;
+    }
     DS_TRY(buffers(b, m));
     /* The drafter's source rows, one hc-mean row a target layer, written by the trunk step. */
     if (m.dsp.on && !m.zero &&
@@ -2843,6 +2873,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * engine and rad-convert trim --mm-max-patches to a multiple of merge*merge (9). */
     const int64_t vd = rad_meta_geti(meta, "vision_config.downsample_ratio", 0);
     if (vd > 1 && vd <= 8) out->enc_merge = (int)(vd * vd);
+    /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
+     * smaller steps and lends the rest to the expert slab while steps are that small. */
+    out->shape_probe_ok = 1;
     return RAD_OK;
 }
 
