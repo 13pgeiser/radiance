@@ -2325,6 +2325,24 @@ static constexpr RadKernelInfo iqr_gate(const char* name, const RadConstraint (&
 }
 #endif
 
+/* libhalo's bf16 gemm_nt rows (r3dh_gemm_bf16_nt_*.hip); the native rows stay. */
+extern "C" int r3dh_rad_gemm_bf16_m16(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_bf16_m64(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_bf16_tiled(const RadArgs*, RadStream);
+static const RadConstraint cHaloGemmNt[] = {
+    C_LE("M", 16), C_DIV("K", 256), C_IN("dtype", "bf16"),
+};
+/* No 64-row cap: grid.y covers any row count, so the band is the grid's reach. A cap would force a
+ * caller with a taller projection (the gated delta net's a|b) to slice it. */
+static const RadConstraint cHaloGemmNt64[] = {
+    C_LE("M", 65536), C_DIV("K", 16), C_IN("dtype", "bf16"),
+};
+/* M > 64 is the prefill band, where the skinny row's per-wave fragment loads re-read the
+ * activation once per N tile. N >= 128 because a 64- or 128-wide tile over a narrower N computes
+ * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
+static const RadConstraint cHaloGemmNtTiled[] = {
+    C_GE("M", 65), C_LE("M", 65536), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
+};
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -4603,6 +4621,35 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   ROW(cGemmNTRagged), NOTUNE,
   nullptr, nullptr, r3d_rad_gemm_nt_bf16_m64, nullptr,
   nullptr, nullptr, r3d_shape_gemm_nt },
+
+{ "gemm_nt_bf16_m16_halo", "gemm_nt", "gemm",
+  "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T, split-K reduced in LDS",
+  "M <= 16; K divisible by SK and K/SK by 256; N, K otherwise runtime",
+  "bf16 A / W / C, fp32 accumulate, deterministic reduction",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_M16 + 15,
+  ROW(cHaloGemmNt), ROW(tHaloGemmSkinny), halo_gemm_tune_valid,
+  nullptr, nullptr, r3dh_rad_gemm_bf16_m16, nullptr, nullptr, nullptr,
+  r3d_shape_gemm_nt },
+
+{ "gemm_nt_bf16_m64_halo", "gemm_nt", "gemm",
+  "skinny GEMM C[M,N] = A[M,K] @ W[N,K]^T with 16x16x16 WMMA, split-K reduced in LDS",
+  "any M -- MT row tiles a block and grid.y covers the rest; K divisible by SK*16; N, K runtime",
+  "bf16 A / W / C, fp32 accumulate, deterministic reduction",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_M16 + 5,
+  ROW(cHaloGemmNt64), ROW(tHaloGemmSkinny), halo_gemm_tune_valid,
+  nullptr, nullptr, r3dh_rad_gemm_bf16_m64, nullptr, nullptr, nullptr,
+  r3d_shape_gemm_nt },
+
+{ "gemm_nt_bf16_tiled_halo", "gemm_nt", "gemm",
+  "the same GEMM at prefill row counts: eight waves a block over an LDS-staged 64-deep K tile, "
+  "the next tile prefetched in registers while the current one is computed",
+  "M > 64; N >= 128; K a multiple of 64; fragment rows past M or N clamped, never stored",
+  "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence "
+  "a tile and the same split count, the slices summed in the same order from 0.f",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_M16 + 10,
+  ROW(cHaloGemmNtTiled), ROW(tHaloGemmBf16Tiled), nullptr,
+  nullptr, nullptr, r3dh_rad_gemm_bf16_tiled, nullptr, nullptr, nullptr,
+  r3d_shape_gemm_nt },
 
 
 };
