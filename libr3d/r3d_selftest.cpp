@@ -4888,6 +4888,137 @@ static void check_rope_mc_numerics() {
 #endif
 }
 
+/* ---- gated_had_quant_i8g at group 128 through the row, any n % 128 from 256 ---------------------
+ * The row gated_had_quant_i8g_g128_bf16 (r3dh_rad_gated_had_quant_i8g) against libref's own chain:
+ * silu_mul's product within one bf16 ulp (libref's silu differs in the last bit sometimes), then
+ * had_quant_act_i8g at group 128 over the ROW's product must give its codes and scales byte for byte,
+ * tying the codes to the quantiser's rotation without depending on the silu ulp. */
+static void check_gated_had_g128_numerics() {
+    std::printf("== gated_had_quant_i8g_g128_bf16 against libref silu_mul + had_quant_act_i8g, "
+                "by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "gated_had_quant_i8g_g128_bf16")) k = r;
+    }
+    if (!k || !k->launch) { fail("the row gated_had_quant_i8g_g128_bf16 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    auto find = [&](const char* op) -> const RadKernelInfo* {
+        for (int i = 0; rc && ra && i < rc(); ++i) {
+            const RadKernelInfo* r = ra(i);
+            if (r && r->op && !std::strcmp(r->op, op) && r->launch) return r;
+        }
+        return nullptr;
+    };
+    const RadKernelInfo* rs = find("silu_mul");
+    const RadKernelInfo* rq = find("had_quant_act_i8g");
+    if (!rs || !rq) { skip("the reference declares no silu_mul / had_quant_act_i8g launch"); dlclose(h); return; }
+    uint32_t st = 0x9E37u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    const long long M = 37;
+    for (long long n : { 256LL, 384LL, 512LL, 4352LL, 17408LL }) {
+        const long long G = n / 128;
+        char what[128];
+        std::snprintf(what, sizeof(what), "row gated_had_quant_i8g_g128_bf16 n %lld", n);
+        std::vector<uint16_t> gu((size_t)(M * 2 * n));
+        for (long long r = 0; r < M; ++r)
+            for (long long c = 0; c < 2 * n; ++c) {
+                const bool gate = c < n;
+                float val = gate ? rnd() * 12.0f : rnd() * ((c % 71) == 0 ? 25.0f : 3.0f);
+                if (!gate && r == 3 && c - n < 128) val = 0.0f;   /* row 3, group 0: all zero */
+                gu[(size_t)(r * 2 * n + c)] = f32_to_bf16(val);
+            }
+        Dev dv;
+        void* dgu = dv.put(gu.data(), gu.size() * 2);
+        void* dq = dv.put(nullptr, (size_t)(M * n));
+        void* dsc = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* dy = dv.put(nullptr, (size_t)(M * n) * 2);
+        void* dyref = dv.put(nullptr, (size_t)(M * n) * 2);
+        void* dqref = dv.put(nullptr, (size_t)(M * n));
+        void* dscref = dv.put(nullptr, (size_t)(M * G) * 4);
+        int lrc;
+        {
+            RadTensor t[4] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dq, RAD_I8, M, n),
+                               dense(dsc, RAD_F32, M, G), dense(dy, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16"),
+                                        ps("act", "silu") };
+            RadArgs a{ t, 4, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            lrc = k->launch(&a, nullptr);
+        }
+        if (lrc == 0) {
+            RadTensor t[2] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dyref, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+            RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            lrc = rs->launch(&a, nullptr);
+        }
+        if (lrc == 0) {
+            RadTensor t[3] = { dense(dy, RAD_BF16, M, n), dense(dqref, RAD_I8, M, n),
+                               dense(dscref, RAD_F32, M, G) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            lrc = rq->launch(&a, nullptr);
+        }
+        hipDeviceSynchronize();
+        if (lrc != 0) { fail("%s: a launch returned %d", what, lrc); continue; }
+        auto differ = [&](void* a0, void* a1, size_t bytes, long long* first) {
+            std::vector<uint8_t> h0(bytes), h1(bytes);
+            hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost);
+            hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost);
+            long long d = 0;
+            *first = -1;
+            for (size_t i = 0; i < bytes; ++i)
+                if (h0[i] != h1[i]) { if (*first < 0) *first = (long long)i; ++d; }
+            return d;
+        };
+        long long fq = -1, fsc = -1, fy = -1;
+        const long long nq = differ(dq, dqref, (size_t)(M * n), &fq);
+        const long long nsc = differ(dsc, dscref, (size_t)(M * G) * 4, &fsc);
+        std::vector<uint16_t> y0((size_t)(M * n)), y1((size_t)(M * n));
+        hipMemcpy(y0.data(), dy, (size_t)(M * n) * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(y1.data(), dyref, (size_t)(M * n) * 2, hipMemcpyDeviceToHost);
+        long long dyb = 0;
+        for (size_t i = 0; i < y0.size(); ++i)
+            if (y0[i] != y1[i] && std::abs((int)y0[i] - (int)y1[i]) > 1) {
+                if (fy < 0) fy = (long long)i;
+                ++dyb;
+            }
+        if (nq || nsc || dyb)
+            fail("%s: product %lld off > 1 ulp (first %lld), codes %lld (first %lld), scales %lld "
+                 "(first %lld)", what, dyb, fy, nq, fq, nsc, fsc);
+        else ok("%s: product within 1 ulp of libref silu_mul, codes and scales byte-identical to "
+                "libref had_quant_act_i8g", what);
+    }
+    {   /* the 128 row takes n == 128; group 256 is gated_had_quant_iq8r's, so this row refuses it */
+        const long long m2 = 2, n2 = 256;
+        Dev dv;
+        void* dgu = dv.put(nullptr, (size_t)(m2 * 2 * n2) * 2);
+        void* dq = dv.put(nullptr, (size_t)(m2 * n2));
+        void* dsc = dv.put(nullptr, (size_t)m2 * 4);
+        RadTensor t[3] = { dense(dgu, RAD_BF16, m2, 2 * n2), dense(dq, RAD_I8, m2, n2),
+                           dense(dsc, RAD_F32, m2, 1) };
+        std::vector<RadParam> p = { pi("M", m2), pi("n", n2), pi("group", 256), ps("dtype", "bf16"),
+                                    ps("act", "silu") };
+        RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = k->launch(&a, nullptr);
+        if (rret == 0) fail("group 256 was accepted");
+        else ok("group 256 refused");
+    }
+    dlclose(h);
+#endif
+}
+
 /* ---- moe_gemm_q dtype i8a8, bit for bit against a host mirror --------------------------------------
  * int8 activation (an f32 scale per (row, 128 of K)) against int8 experts (a bf16 scale per (row, 128
  * of K)), forty sorted rows over four experts whose runs are 7, 12, 0 and 21 rows long, so runs cross
@@ -7484,6 +7615,7 @@ int main(int argc, char** argv) {
         check_gate_had_numerics();
         check_gated_had_numerics();
         check_gated_had_mg_numerics();
+        check_gated_had_g128_numerics();
         check_qk_norm_rope_gate_numerics();
         check_gdn_conv_recurrent_had_numerics();
         check_logits_i8_numerics();

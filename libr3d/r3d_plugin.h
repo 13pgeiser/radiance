@@ -335,6 +335,8 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream
 
 /* --- r3d_gated_had_quant_i8g.hip: a gated product, 128-wide Hadamard, then per-group int8. */
 int r3d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
+/* --- r3dh_gated_quant.hip (libhalo's kernel, r3dh_ renamed): the same op at group 128 for any n % 128. */
+extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* --- r3d_rmsnorm_quant_i8.hip: the RMS norm and the per-row int8 quantiser, one pass. */
 int r3d_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);

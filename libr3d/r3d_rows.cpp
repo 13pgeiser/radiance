@@ -1778,6 +1778,8 @@ static const RadConstraint cHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group
                                               C_DIV("n", 128) };
 static const RadConstraint cGatedHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                    C_EQ("n", 128) };
+static const RadConstraint cGatedHadQuantI8gMg[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
+                                                     C_DIV("n", 128), C_GE("n", 256) };
 static const RadConstraint cRmsQuantI8[] = { C_IN("dtype", "bf16"), C_DIV("n", 16) };
 static const RadConstraint cGateHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                   C_DIV("n", 128) };
@@ -2740,6 +2742,18 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cGatedHadQuantI8g), NOTUNE,
   nullptr, nullptr, r3d_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_gated_had_quant_i8g },
+
+{ "gated_had_quant_i8g_g128_bf16", "gated_had_quant_i8g", "quant",
+  "the gated product, a 128-wide Hadamard, then int8 per 128 columns, for any n a multiple of 128 "
+  "from 256 (libhalo's kernel)",
+  "group 128, n % 128 == 0 and n >= 256 (n == 128 is the other row); one wave a (row, 128-column "
+  "group), the FWHT in straight-line code (DPP stays out of a loop); the product rounded to bf16 "
+  "once and handed back unrotated in out_bf16; byte-identical to silu_mul + had_quant_act_i8g",
+  "bf16 gate_up [M,2n], int8 codes (row-major), f32 scale per 128 columns, optional bf16 product",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGatedHadQuantI8gMg), NOTUNE,
+  nullptr, nullptr, r3dh_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
   r3d_shape_gated_had_quant_i8g },
 
 { "gated_had_quant_iq8r", "gated_had_quant_i8g", "quant",
