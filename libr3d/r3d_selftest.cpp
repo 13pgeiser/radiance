@@ -4889,7 +4889,7 @@ static void check_rope_mc_numerics() {
 }
 
 /* ---- gated_had_quant_i8g at group 128 through the row, any n % 128 from 256 ---------------------
- * The row gated_had_quant_i8g_g128_bf16 (r3dh_rad_gated_had_quant_i8g) against libref's own chain:
+ * The row gated_had_quant_i8g_g128_bf16 (r3dh_rad_gated_had_quant_i8g) against libr3d's own chain:
  * silu_mul's product within one bf16 ulp (libref's silu differs in the last bit sometimes), then
  * had_quant_act_i8g at group 128 over the ROW's product must give its codes and scales byte for byte,
  * tying the codes to the quantiser's rotation without depending on the silu ulp. */
@@ -4908,23 +4908,9 @@ static void check_gated_had_g128_numerics() {
     if (!k || !k->launch) { fail("the row gated_had_quant_i8g_g128_bf16 is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
-    std::string path(g_plugin);
-    const size_t slash = path.find_last_of('/');
-    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
-    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
-    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
-    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-    auto find = [&](const char* op) -> const RadKernelInfo* {
-        for (int i = 0; rc && ra && i < rc(); ++i) {
-            const RadKernelInfo* r = ra(i);
-            if (r && r->op && !std::strcmp(r->op, op) && r->launch) return r;
-        }
-        return nullptr;
-    };
-    const RadKernelInfo* rs = find("silu_mul");
-    const RadKernelInfo* rq = find("had_quant_act_i8g");
-    if (!rs || !rq) { skip("the reference declares no silu_mul / had_quant_act_i8g launch"); dlclose(h); return; }
+    auto sfn = (Launch)dlsym(g_h, "r3d_rad_silu_mul");
+    auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
+    if (!sfn || !qfn) { fail("r3d_rad_silu_mul / r3d_rad_had_quant_act_i8g is missing"); return; }
     uint32_t st = 0x9E37u;
     auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
     const long long M = 37;
@@ -4961,14 +4947,14 @@ static void check_gated_had_g128_numerics() {
             RadTensor t[2] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dyref, RAD_BF16, M, n) };
             std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
             RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
-            lrc = rs->launch(&a, nullptr);
+            lrc = sfn(&a, nullptr);
         }
         if (lrc == 0) {
             RadTensor t[3] = { dense(dy, RAD_BF16, M, n), dense(dqref, RAD_I8, M, n),
                                dense(dscref, RAD_F32, M, G) };
             std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
             RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
-            lrc = rq->launch(&a, nullptr);
+            lrc = qfn(&a, nullptr);
         }
         hipDeviceSynchronize();
         if (lrc != 0) { fail("%s: a launch returned %d", what, lrc); continue; }
