@@ -542,6 +542,9 @@ static void check_shapes() {
         /* The rest are MiniCPM5-2B's bands: vocab 130560, MLP 6144 wide, head 128 with 16 heads
          * over 2 KV heads at 16-token blocks. */
         { "silu_mul", { PI("M", 1792), PI("n", 6144), PS("dtype", "bf16") } },
+        { "gelu_mul", { PI("M", 8), PI("n", 8192), PS("dtype", "bf16") } },
+        { "logit_softcap", { PI("M", 4), PI("n", 262144), PF("cap", 30.0), PS("dtype", "f32") } },
+        { "logit_softcap", { PI("M", 4), PI("n", 262144), PF("cap", 30.0), PS("dtype", "bf16") } },
         { "attn_paged", { PI("q_len", 2048), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
                           PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "bf16"), PI("n_head", 16), PI("max_ctx", 4096),
@@ -6506,6 +6509,86 @@ static void check_norm_join_numerics() {
 #endif
 }
 
+/* ---- gelu_mul and logit_softcap, by value (31c) ------------------------------------------------------
+ * Against a host mirror in double: gelu_mul is gelu_tanh(gate) * up with libhalo's constants over a fused
+ * [M, 2n] gate_up, bf16 in and out; logit_softcap is cap * tanh(x / cap) at bf16 (rel_l2 5e-3, one bf16
+ * rounding) and at f32 (every element within 1e-5 relative: tanhf against std::tanh). n 262144 and 70001
+ * take the multi-block softcap, an odd n the tail. */
+static void check_gelu_softcap_numerics() {
+    std::printf("== gelu_mul and logit_softcap, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto gelu = (Launch)dlsym(g_h, "r3dh_rad_gelu_mul");
+    auto cap = (Launch)dlsym(g_h, "r3dh_rad_logit_softcap");
+    if (!gelu || !cap) { fail("r3dh_rad_gelu_mul or r3dh_rad_logit_softcap is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x31C0u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    const long long M = 3;
+    for (const long long n : { 8192LL, 2816LL, 131LL }) {
+        std::vector<uint16_t> gu((size_t)(M * 2 * n));
+        for (auto& v : gu) v = f32_to_bf16(rnd() * 16.0f);
+        Dev dv;
+        RadTensor t[2] = { dense(dv.put(gu.data(), gu.size() * 2), RAD_BF16, M, 2 * n),
+                           dense(dv.put(nullptr, (size_t)(M * n) * 2), RAD_BF16, M, n) };
+        std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+        RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc = gelu(&a, nullptr);
+        hipDeviceSynchronize();
+        char what[96];
+        std::snprintf(what, sizeof what, "gelu_mul, n %lld", n);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        std::vector<double> ref((size_t)(M * n));
+        for (long long m = 0; m < M; ++m)
+            for (long long i = 0; i < n; ++i) {
+                const double g = bf16_to_f32(gu[(size_t)(m * 2 * n + i)]), u = bf16_to_f32(gu[(size_t)(m * 2 * n + n + i)]);
+                ref[(size_t)(m * n + i)] = 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * u;
+            }
+        std::vector<uint16_t> y((size_t)(M * n));
+        hipMemcpy(y.data(), t[1].data, y.size() * 2, hipMemcpyDeviceToHost);
+        compare(what, ref, y, 5e-3);
+    }
+    for (const bool f32 : { false, true })
+    for (const long long n : { 262144LL, 70001LL, 5LL }) {
+        const double c = 30.0;
+        std::vector<float> x((size_t)(M * n));
+        for (auto& v : x) v = rnd() * 120.0f;
+        std::vector<uint16_t> xb(x.size());
+        for (size_t i = 0; i < x.size(); ++i) { xb[i] = f32_to_bf16(x[i]); if (!f32) x[i] = bf16_to_f32(xb[i]); }
+        Dev dv;
+        const uint32_t dt = f32 ? RAD_F32 : RAD_BF16;
+        const size_t eb = f32 ? 4 : 2;
+        RadTensor t[2] = { dense(f32 ? dv.put(x.data(), x.size() * 4) : dv.put(xb.data(), xb.size() * 2), dt, M, n),
+                           dense(dv.put(nullptr, x.size() * eb), dt, M, n) };
+        std::vector<RadParam> p = { pi("M", M), pi("n", n), RadParam{ "cap", RAD_P_F64, 0, 0, nullptr, c },
+                                    ps("dtype", f32 ? "f32" : "bf16") };
+        RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc = cap(&a, nullptr);
+        hipDeviceSynchronize();
+        char what[96];
+        std::snprintf(what, sizeof what, "logit_softcap %s, n %lld", f32 ? "f32" : "bf16", n);
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        std::vector<double> ref(x.size());
+        for (size_t i = 0; i < x.size(); ++i) ref[i] = c * std::tanh((double)x[i] / c);
+        if (f32) {
+            std::vector<float> y(x.size());
+            hipMemcpy(y.data(), t[1].data, y.size() * 4, hipMemcpyDeviceToHost);
+            long long bad = 0;
+            for (size_t i = 0; i < y.size(); ++i) bad += !(std::fabs((double)y[i] - ref[i]) <= 1e-5 * std::fabs(ref[i]) + 1e-12);
+            if (bad == 0) ok("%s: every element within 1e-5 relative", what);
+            else fail("%s: %lld of %zu elements off by more than 1e-5 relative", what, bad, y.size());
+        } else {
+            std::vector<uint16_t> y(x.size());
+            hipMemcpy(y.data(), t[1].data, y.size() * 2, hipMemcpyDeviceToHost);
+            compare(what, ref, y, 5e-3);
+        }
+    }
+#endif
+}
+
 /* ---- rmsnorm_had_quant_i8g, by value -----------------------------------------------------------
  * The fused norm + rotated int8 quantiser against the three libr3d rows it replaces: add (residual
  * form only), rmsnorm, had_quant_act_i8g. Every output byte must agree: codes, scales, the
@@ -8701,6 +8784,7 @@ int main(int argc, char** argv) {
         check_qk_norm_rope_gate_kv_store_bf16_numerics();
         check_kv_store_i8_numerics();
         check_rms_had_numerics();
+        check_gelu_softcap_numerics();
         check_norm_join_numerics();
         check_gate_had_numerics();
         check_gated_had_numerics();

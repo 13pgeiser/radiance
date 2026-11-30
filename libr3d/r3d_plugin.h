@@ -584,6 +584,9 @@ int r3d_shape_logits_gemm_bf16  (const RadParam*, int, int, RadOpdDesc*);
 
 /* --- r3d_model_bf16.hip: the fused MLP activation and the fused norm-quantiser --- */
 int r3d_rad_silu_mul             (const RadArgs* a, RadStream s);
+/* --- r3dh_model_act.hip: libhalo's logit_softcap (bf16 and f32 legs) and gelu_mul, renamed. */
+int r3dh_rad_logit_softcap(const RadArgs* a, RadStream s);
+int r3dh_rad_gelu_mul(const RadArgs* a, RadStream s);
 int r3d_rad_rmsnorm_quant_fp8    (const RadArgs* a, RadStream s);
 int r3d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int, RadOpdDesc*);
 

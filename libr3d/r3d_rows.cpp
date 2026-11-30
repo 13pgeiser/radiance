@@ -110,6 +110,12 @@ static const RadParamSpec pMnDtype[] = { P_INT("M"), P_INT("n"), P_STR("dtype") 
 static const RadOperandSpec oBinary[] = { { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 },
                                           { "y", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pMnCap[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    P_F64("cap"),
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
 
 /* `scalar` 1 says `w` is one element rather than one row, for the shape description; the shim
  * reads it off the operand. */
@@ -1267,6 +1273,13 @@ static const RadOpSchema kSchemas[] = {
            "first half -- rad-convert's fusion order -- and the product of an activation that was "
            "never narrowed. act_mul is the same arithmetic over two operands, narrowing the "
            "activation first, as a stored activation is."),
+    SCHEMA("gelu_mul", pMnDtype, oGateUp,
+           "y[.., i] = gelu_tanh(gate_up[.., i]) * gate_up[.., n + i], the tanh approximation "
+           "(gemma's gelu_pytorch_tanh), and the GATE IS THE FIRST HALF as in silu_mul. Its own "
+           "op, not gelu, because gated feed-forwards are trained with the tanh form and the "
+           "unary gelu is the exact erf one."),
+    SCHEMA("logit_softcap", pMnCap, oUnary,
+           "y = cap * tanh(x / cap); the final-logit softcap. `cap` is required and > 0."),
     SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
            "Scaled dot-product attention over a paged KV cache: q [tokens, n_head, head_dim], the "
            "cache [blocks, kv_heads, block_size, 2*head_dim], `block_table` a row's block list, "
@@ -2074,6 +2087,9 @@ static const RadConstraint cNormJoinRoute[] = {
     C_GE("n", 128), C_LE("n", 6144), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cSiluMul[]     = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
+static const RadConstraint cGeluMul[]     = { C_IN("dtype", "bf16") };
+static const RadConstraint cSoftcapBf16[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cSoftcapF32[]  = { C_IN("dtype", "f32") };
 static const RadConstraint cRmsQuantFp8[] = { C_IN("dtype", "bf16"), C_EQ("group", R3D_FP8_BLOCK),
                                               C_DIV("n", R3D_FP8_BLOCK) };
 
@@ -3739,6 +3755,33 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
       ROW(cSiluMul), NOTUNE,
       nullptr, nullptr, r3d_rad_silu_mul, nullptr, nullptr, nullptr, r3d_shape_silu_mul },
+
+{ "logit_softcap_bf16", "logit_softcap", "elem",
+   "cap * tanh(x / cap), the final-logit softcap, a row spread over up to 64 blocks",
+   "any extent; contiguous in and out",
+   "bf16 in and out, fp32 arithmetic",
+   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+   ROW(cSoftcapBf16), NOTUNE,
+   nullptr, nullptr, r3dh_rad_logit_softcap, nullptr, nullptr, nullptr,
+   r3d_shape_sigmoid },
+
+{ "logit_softcap_f32", "logit_softcap", "elem",
+   "cap * tanh(x / cap), the final-logit softcap, a row spread over up to 64 blocks",
+   "any extent; contiguous in and out",
+   "f32 in and out — the 1.3.0 sampling chain carries the logits as f32 from the gemm",
+   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+   ROW(cSoftcapF32), NOTUNE,
+   nullptr, nullptr, r3dh_rad_logit_softcap, nullptr, nullptr, nullptr,
+   r3d_shape_sigmoid },
+
+{ "gelu_mul_bf16", "gelu_mul", "elem",
+  "gelu-gated product over a fused [M, 2n] gate_up",
+  "any n; the gate is the first half",
+  "bf16 in and out, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGeluMul), NOTUNE,
+  nullptr, nullptr, r3dh_rad_gelu_mul, nullptr, nullptr, nullptr,
+  r3d_shape_silu_mul },
 
 { "norm_add_norm_route_i8g_bf16", "norm_add_norm_route_i8g", "norm",
   "norm_add_norm, and the routed arm's router input and rotated int8 expert input from the same "

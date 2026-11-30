@@ -55,6 +55,7 @@ set(R3D_UNITS
   # rope at mode axial (the vision tower's 2-D rotary), libhalo's kernel (r3dh_ headers).
   "r3dh_rope_axial|"
   "r3dh_norm_join_bf16|"
+  "r3dh_model_act|"
   "r3d_rounded_rope|"
   # Integer index sequences: iota's arithmetic range over i32 elements.
   "r3d_index_ops|"
