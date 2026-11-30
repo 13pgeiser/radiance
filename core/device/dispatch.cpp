@@ -981,8 +981,14 @@ void rad_dev_chain_infer(int pays) {
     g_chain_gen.fetch_add(1, std::memory_order_release);
 }
 /* The calling thread's engine's answer where the backend chains, else 0: asked on every launch,
- * so a thread keeps it until some answer changes. */
+ * so a thread keeps it until some answer changes. RADIANCE_AQL_CHAIN=0 disables chained launches
+ * process-wide (falling back to standard AQL barrier packets) for A/B isolation. */
 static int chain_mode() {
+    static const bool env_off = [] {
+        const char* e = std::getenv("RADIANCE_AQL_CHAIN");
+        return e && *e == '0';
+    }();
+    if (env_off) return 0;
     thread_local uint64_t seen = 0;
     thread_local int      owner = -1, mode = 0;
     const uint64_t gen = g_chain_gen.load(std::memory_order_acquire);

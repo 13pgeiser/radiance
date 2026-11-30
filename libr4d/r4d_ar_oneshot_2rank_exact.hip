@@ -39,8 +39,12 @@
 __device__ __forceinline__ void store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ unsigned int load_sys_acq(const unsigned int* p) {
-  return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+/* Relaxed system-scope poll, matching r4d_ar_hc_write_coded_staged_kernel and r4d_ar_seq.h:
+ * an acquire load triggers a system-scope cache invalidate on every poll iteration, flooding
+ * L2/PCIe while waiting for the peer and hurting CWSR preemption. The scratch slot is fine-grained
+ * memory and r4d_archk_wait re-reads behind an acquire fence whenever the checksum disagrees. */
+__device__ __forceinline__ unsigned int load_sys_rlx(const unsigned int* p) {
+  return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 __device__ __forceinline__ float rd_to_f(const float& x) { return x; }
 __device__ __forceinline__ float rd_to_f(const __half& x) { return __half2float(x); }
@@ -120,8 +124,9 @@ __global__ void r4d_ar_oneshot_2rank_exact_kernel(
     if (drain != 4) store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
     // A handshake that cannot complete is a lockstep violation; trap rather than sum stale bytes.
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(load_sys_rlx(&my_flags[b]), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -195,8 +200,9 @@ __global__ void r4d_ar_hc_write_kernel(
     if (drain == 2) __threadfence_system();
     store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(load_sys_rlx(&my_flags[b]), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -316,8 +322,9 @@ __global__ void r4d_ar_gather_hc_write_kernel(
     if (drain == 2) __threadfence_system();
     store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(load_sys_rlx(&my_flags[b]), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -675,8 +682,9 @@ __global__ void r4d_ar_hc_write_coded_kernel(
     if (drain == 2) __threadfence_system();
     if (drain != 4) store_sys_rel(&peer_flags[b], s);
     unsigned long long z = 0;
-    while (r4d_ar_seq_behind(load_sys_acq(&my_flags[b]), s)) {
+    while (r4d_ar_seq_behind(load_sys_rlx(&my_flags[b]), s)) {
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();

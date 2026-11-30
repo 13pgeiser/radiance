@@ -1453,12 +1453,15 @@ int Engine::declare() {
             if (row.chain && !row.chain_fenced) fenced = false;
         rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
         const bool on = rad_dev_chain_enabled() != 0;
-        const char* why = on     ? (always ? "the model's plugin measured a gain with them"
-                                           : "the model's plugin measured a gain with its "
-                                             "speculative drafter")
-                          : pays ? "the device backend does not chain"
-                                 : "no drafter whose plugin measured a gain with them decodes "
-                                   "speculatively";
+        const char* chain_env = std::getenv("RADIANCE_AQL_CHAIN");
+        const bool chain_env_off = chain_env && *chain_env == '0';
+        const char* why = on            ? (always ? "the model's plugin measured a gain with them"
+                                                  : "the model's plugin measured a gain with its "
+                                                    "speculative drafter")
+                          : chain_env_off ? "disabled by RADIANCE_AQL_CHAIN=0"
+                          : pays          ? "the device backend does not chain"
+                                          : "no drafter whose plugin measured a gain with them decodes "
+                                            "speculatively";
         RAD_INFO("chained launches: %s -- %s%s", on ? "on" : "off", why,
                  !on ? ""
                  : rad_dev_chain_unfenced() ? "; their packets take no acquire from the packet processor"
