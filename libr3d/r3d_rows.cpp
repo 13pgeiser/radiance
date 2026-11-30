@@ -155,6 +155,37 @@ static const RadOperandSpec oEmbed[] = { { "tokens", RAD_OPD_IN, 0 },
                                          { "wte", RAD_OPD_WEIGHT, 0 },
                                          { "x", RAD_OPD_OUT, 0 } };
 
+/* The lm_head as width classes of the vocabulary's rows: up to four (codes, scales, ids) triples,
+ * a class's rows on this rank in `rows<i>`, ids global (`vocab_offset` is this rank's first), and
+ * `vrow`, the inverse: each of the rank's ids' class width and row. */
+static const RadParamSpec pLogitsVocab[] = {
+    { "M",            RAD_P_INT, RAD_REQUIRED },
+    { "n_vocab",      RAD_P_INT, RAD_REQUIRED },
+    { "n_embd",       RAD_P_INT, RAD_REQUIRED },
+    { "dtype",        RAD_P_STR, RAD_REQUIRED },
+    { "vocab_offset", RAD_P_INT, RAD_REQUIRED },
+    { "rows0",        RAD_P_INT, RAD_REQUIRED },
+    { "rows1",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows2",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows3",        RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oLogitsVocab[] = {
+    { "x",      RAD_OPD_IN,     0 },
+    { "w0",     RAD_OPD_WEIGHT, 0 },
+    { "s0",     RAD_OPD_WEIGHT, 0 },
+    { "ids0",   RAD_OPD_WEIGHT, 0 },
+    { "w1",     RAD_OPD_WEIGHT, 1 },
+    { "s1",     RAD_OPD_WEIGHT, 1 },
+    { "ids1",   RAD_OPD_WEIGHT, 1 },
+    { "w2",     RAD_OPD_WEIGHT, 1 },
+    { "s2",     RAD_OPD_WEIGHT, 1 },
+    { "ids2",   RAD_OPD_WEIGHT, 1 },
+    { "w3",     RAD_OPD_WEIGHT, 1 },
+    { "s3",     RAD_OPD_WEIGHT, 1 },
+    { "ids3",   RAD_OPD_WEIGHT, 1 },
+    { "vrow",   RAD_OPD_WEIGHT, 0 },
+    { "logits", RAD_OPD_OUT,    0 },
+};
 static const RadOperandSpec oGather[] = { { "x", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 },
                                           { "y", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oScatter[] = { { "v", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 },
@@ -997,6 +1028,12 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("sample_logprobs", pLogprobs, oLogprobs,
            "The row's log-softmax statistics for the response: max, sum of exp, and the k best "
            "(id, logit) pairs, in [M, 2 + 2k]."),
+    SCHEMA("logits_gemm_vocab", pLogitsVocab, oLogitsVocab,
+           "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of the vocabulary's rows: "
+           "class i is a weight of rows<i> rows on this rank (w<i> its codes, s<i> its scales) and ids<i> the global "
+           "vocabulary id of each, whose logit it writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. "
+           "vrow[n_vocab] is the inverse: each of the rank's ids' class width in the top four bits and its row in the "
+           "class's whole tensor below."),
     SCHEMA("logits_gemm", pLogits, oLogits,
            "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T. Separate from gemm_nt "
            "because lm_head is its own access class and the sampler wants to fuse against it: the "
@@ -1403,6 +1440,12 @@ extern "C" int r3dh_rad_embed_lookup_iqr(const RadArgs*, RadStream);
 extern "C" int r3dh_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 extern "C" int r3dh_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 static const RadConstraint cEmbedIqr[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 128) };
+extern "C" int r3dh_rad_logits_gemm_vocab(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_logits_gemm_vocab_scratch(const RadArgs*);
+extern "C" int r3dh_rad_layout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int r3dh_rad_unrelayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+static const RadConstraint cLogitsVocabIqr[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
 #endif
 
 /* The gather's and scatter's dtype, and a row wide enough for a lane to own a pair. */
@@ -2028,6 +2071,19 @@ static const RadKernelInfo kKernels[] = {
   ROW(cEmbedIqr), NOTUNE,
   nullptr, nullptr, r3dh_rad_embed_lookup_iqr, nullptr, r3dh_rad_layout_iqr_embed,
   r3dh_rad_relayout_iqr_embed, r3d_shape_embed_lookup },
+
+{ "logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
+  "the vocabulary-weighted IQR head in one launch over every class: each block decodes its class's computed-trellis codes "
+  "into int8 fragments through LDS and runs two int8 WMMA passes against the rotated activation's sixteen bits (hi and lo "
+  "planes); up to 32 tokens into a staging plane gathered through vrow, above that at each row's id",
+  "any M (64 tokens a pass); n_embd a multiple of 256; each class a multiple of 256 rows",
+  "bf16 x, rotated by fwht128 and quantised to 16 bits a (token, 128) in the call's scratch; classes of tcq_code=mad codes "
+  "(2 to 7 bits, runs of 256 rows) under one f32 scale a row; F32 logits out, int32 block sums folded in fp32",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8,
+  ROW(cLogitsVocabIqr), NOTUNE,
+  nullptr, nullptr, r3dh_rad_logits_gemm_vocab, r3dh_rad_logits_gemm_vocab_scratch,
+  r3dh_rad_layout_iqr_vocab, r3dh_rad_relayout_iqr_vocab,
+  nullptr, r3dh_rad_unrelayout_iqr_vocab },
 #endif
 
 { "gather_rows_bf16", "gather_rows", "elem", "y[r] = x[idx[r]]",

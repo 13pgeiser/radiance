@@ -214,7 +214,9 @@ if(R3D_GPU_TARGETS STREQUAL "gfx1100")
   list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
   list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")
   list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_iqr_embed.hip")
-  list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_embed_layout.cpp)
+  list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
+  list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_embed_layout.cpp
+    r3dh_iqr_vocab_layout.cpp)
 endif()
 
 rad_add_plugin(libr3d kernels
