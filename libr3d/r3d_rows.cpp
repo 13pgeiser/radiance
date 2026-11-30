@@ -2352,6 +2352,8 @@ extern "C" int r3dh_rad_moe_scatter(const RadArgs*, RadStream);
 extern "C" int64_t r3dh_rad_moe_scatter_scratch(const RadArgs*);
 extern "C" int r3dh_rad_moe_gather(const RadArgs*, RadStream);
 extern "C" int64_t r3dh_rad_moe_gather_scratch(const RadArgs*);
+/* libhalo's activation quantiser (r3dh_quant_act_fp8.hip): the chained form of had_quant_act_i8g. The native row stays. */
+extern "C" int r3dh_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -2981,6 +2983,15 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cHadQuantI8g), NOTUNE,
   nullptr, nullptr, r3d_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_had_quant_act_i8g },
+
+{ "had_quant_act_i8g_halo", "had_quant_act_i8g", "quant",
+  "had_quant_act_i8g on libhalo's kernel (r3dh_quant_act_fp8.hip), which has a chained form for decode",
+  "group 128, n a multiple of it; a wave a (row, 128-column group), the FWHT in straight-line code; the codes row-major for the i8a8 GEMMs, the scale amax / 127 (1 for an all-zero group), the native row's bytes",
+  "bf16 in, int8 codes (row-major), f32 scale per group",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY + 10,
+  ROW(cHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r3dh_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
   r3d_shape_had_quant_act_i8g },
 
 { "had_quant_act_iq8r", "had_quant_act_i8g", "quant",
@@ -4695,13 +4706,8 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
 
 /* ================================================================== the exports
  *
- * The two exports every plugin needs, the four that make a kernel library, and
- * `rad_kernel_concurrent`.
- *
- * No `rad_kernel_chain`: chaining replaces the queue's ordering between two dependent launches with
- * a spin in the kernel, and no row here has a chained form, so every answer would be 0. Omitting the
- * symbol means the same (ABI, `rad_kernel_chain`: "without the symbol, or with 0, the engine never
- * asks").
+ * The two exports every plugin needs, the four that make a kernel library, and rad_kernel_concurrent
+ * and rad_kernel_chain.
  *
  * No `rad_kernel_collective`: these rows run on single-GPU cards, and an all-reduce over the PCIe x1
  * slot most of them sit in is slower than going through the host.
@@ -4736,6 +4742,42 @@ extern "C" int rad_kernel_concurrent(int i) {
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
     return 1;
+}
+
+/* Which rows can chain (RadKernelChainFn, rad_abi.h): the rows whose launch emits a kernel
+ * instantiated on `r4dchain` (r3dh_chain.h) when the engine resolved the row with `chain` = 1.
+ * libhalo's list (libhalo/halo_rows.cpp, rad_kernel_chain), by libr3d's row names. A row not named
+ * here, or one whose launch has no chained form, keeps the queue's barrier. */
+extern "C" int rad_kernel_chain(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    static const char* const kChained[] = {
+        /* bf16 GEMM, m16 and m64 (r3dh_gemm_bf16_nt_m16.hip, r3dh_gemm_bf16_nt_m64.hip) */
+        "gemm_nt_bf16_m16_halo", "gemm_nt_bf16_m64_halo",
+        /* int8 GEMM at the decode heights (r3dh_gemm_i8a8.hip) */
+        "gemm_nt_q_i8a8_halo_m16", "gemm_nt_q_iq8r_halo_m16",
+        /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
+        "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",
+        /* moe GEMM over iqr weights (r3dh_moe_gemm_iqr.hip) */
+        "moe_gemm_iqr",
+        /* moe gather, sorted and inverse (r3dh_moe.hip) */
+        "moe_gather_halo",
+        /* logit softcap (r3dh_model_act.hip) */
+        "logit_softcap_bf16", "logit_softcap_f32",
+        /* decode attention, h256 h128, gqa2/6/8 and the qrow form (r3d_attn_decode_h256.hip) */
+        "attn_decode_h256_gqa2_bf16kv", "attn_decode_h256_gqa2_i8",
+        "attn_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_i8",
+        "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
+        "attn_decode_h128_gqa4_bf16kv", "attn_decode_h128_gqa4_i8",
+        "attn_qrow_decode_h256_gqa2_bf16kv", "attn_qrow_decode_h256_gqa2_i8",
+        /* the h512 qrow window at row counts <= 64 (r3dh_attn_window.hip) */
+        "attn_qrow_h512_gqa8_bf16kv", "attn_qrow_h512_gqa8_i8kv",
+        /* the activation quantisers (r3dh_quant_act_fp8.hip, r3dh_gated_quant.hip) */
+        "had_quant_act_i8g_halo", "gated_had_quant_i8g_g128_bf16",
+    };
+    for (const char* p : kChained)
+        if (std::strcmp(k->name, p) == 0) return 1;
+    return 0;
 }
 
 static const RadPluginInfo kInfo = {

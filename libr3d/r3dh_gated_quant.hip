@@ -179,6 +179,10 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
                          (uint32_t)n, (uint32_t)nkb, (uint32_t)gp, (uint32_t)(y ? yp : n),
                          (uint32_t)qp, (uint32_t)sp);
     };
+    /* The chained form at decode heights (r3dh_chain.h), where the row resolved with `chain` (libhalo's rule for the rotated forms: M <= 64 * 16, a row a (token, head) pair). Every block, including those past the last group, runs the wait and the add. */
+    if (r3dh_geti_or(a, "chain", 0) != 0 && M <= 64 * 16)
+        return sigmoid ? go(gated_quant_fp8_kernel<1, true, true, 1u, r4dchain>)
+                       : go(gated_quant_fp8_kernel<0, true, true, 1u, r4dchain>);
     return sigmoid ? go(gated_quant_fp8_kernel<1, true, true, 1u, HaloUnchained>)
                    : go(gated_quant_fp8_kernel<0, true, true, 1u, HaloUnchained>);
 }
