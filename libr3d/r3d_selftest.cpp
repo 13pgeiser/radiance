@@ -7186,7 +7186,7 @@ static void perf_one(void* h, const char* label, const char* row, long long M)
 /* ---- --perfrope <M> [--halo <libhalo.so>] : the rope op timed three ways at the served geometry.
  * libr3d WITH its init (instance cached ladder), libr3d WITHOUT an instance (a.instance null, the
  * per-launch ladder), and libhalo's rope_bf16 (no init). Same timing loop as --perfrgs (copied by
- * script from perf_one): warm = 200 back-to-back launches, cold = median of 100 after a 192 MB memset. */
+ * script from perf_one): warm = 200 back-to-back launches after a 4000-launch ramp (the first case in a process otherwise times a GPU still at idle clocks, +3 us), cold = median of 100 after a 192 MB memset. */
 static long long g_perfrope = 0;
 
 struct RopePerfCase {
@@ -7239,7 +7239,7 @@ static void perf_rope_one(void* h, const char* label, const char* row, long long
     int rc = k->launch(&a, (RadStream)hs);
     hipStreamSynchronize(hs);
     if (rc != RAD_OK) { std::printf("%s: launch returned %d\n", label, rc); if (k->fini && inst) k->fini(inst); hipStreamDestroy(hs); if (flush) hipFree(flush); return; }
-    for (int i = 0; i < 20; ++i) k->launch(&a, (RadStream)hs);
+    for (int i = 0; i < 4000; ++i) k->launch(&a, (RadStream)hs);
     hipStreamSynchronize(hs);
     hipEvent_t e0, e1;
     hipEventCreate(&e0); hipEventCreate(&e1);
