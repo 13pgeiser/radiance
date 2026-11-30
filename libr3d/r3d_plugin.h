@@ -138,6 +138,10 @@ int r3d_rad_chan_affine   (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
 int r3d_rad_rope_table    (const RadArgs* a, RadStream s);
 int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
+/* rope / rope_rows / rope_mc: the per-instance frequency ladder, built once at declare. */
+int  r3d_rad_rope_init(const RadParam* p, int n_p, int rank, int world_size, void** out);
+int  r3d_rad_rope_mc_init(const RadParam* p, int n_p, int rank, int world_size, void** out);
+void r3d_rad_rope_fini(void* instance);
 int r3d_rad_ministral_rope(const RadArgs* a, RadStream s);
 int r3d_ministral_init(const RadParam* p, int n, int, int, void** out);
 void r3d_ministral_fini(void* p);

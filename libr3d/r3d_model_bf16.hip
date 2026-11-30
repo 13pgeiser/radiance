@@ -1303,9 +1303,28 @@ extern "C" int r3d_fill(long y, int M, int n, int y_ld, int dt, float v, long st
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
+/* The frequency ladder one rope op instance keeps (r3d_rad_rope_init / r3d_rad_rope_mc_init): built
+ * ONCE at declare by rope_inv_kernel, so its bits are the ones the per-launch build gives, and
+ * read-only afterwards, so any stream may read it and no launch builds, allocates or waits. The
+ * launcher uses it only when its own (half_w, nfreq, den, theta) equal the key; otherwise it
+ * builds into the launch's scratch, as before. */
+struct RopeInst {
+    float*   inv;
+    int      dev;
+    uint32_t half_w, nfreq, den;
+    float    theta;
+};
+
+static const float* rope_cached(long inst, uint32_t half_w, uint32_t nfreq, uint32_t den, float theta) {
+    const RopeInst* ri = (const RopeInst*)(uintptr_t)inst;
+    if (ri && ri->inv && ri->half_w == half_w && ri->nfreq == nfreq && ri->den == den && ri->theta == theta)
+        return ri->inv;
+    return nullptr;
+}
+
 extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv,
                              float theta, float scale, int mode, int rot, int den, int qkv_ld,
-                             long stream, long scratch) {
+                             long stream, long scratch, long inst) {
     if (!qkv || !pos || !scratch) return -1;
     if (M <= 0 || head_dim <= 0 || n_head <= 0 || n_head_kv < 0) return -2;
     if (rot <= 0) rot = head_dim;
@@ -1325,9 +1344,13 @@ extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head
      * more. */
     const int gptj = mode == R3D_ROPE_GPTJ;
     const uint32_t half_w = (uint32_t)rot / 2;   /* the pairs a head holds, after the widening */
-    float* const inv = (float*)(uintptr_t)scratch;
-    R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, inv,
-                half_w, (uint32_t)nfreq, (uint32_t)den, theta);
+    const float* const cinv = rope_cached(inst, half_w, (uint32_t)nfreq, (uint32_t)den, theta);
+    float* const sinv = (float*)(uintptr_t)scratch;
+    if (!cinv) {
+        R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, sinv,
+                    half_w, (uint32_t)nfreq, (uint32_t)den, theta);
+    }
+    const float* const inv = cinv ? cinv : sinv;
     const uint32_t gy = ((uint32_t)(n_head + n_head_kv) * half_w + (uint32_t)kThreads - 1u) / (uint32_t)kThreads;
     const int thr = (int)kThreads;
     R3D_ROPE2(thr, dim3((uint32_t)M, gy), stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
@@ -1344,7 +1367,8 @@ extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head
  * pitch of `pos` in elements (0: one component). No widening of the `head` ladder. */
 extern "C" int r3d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv,
                                 float theta, float scale, int mode, int rot, int den, int qkv_ld,
-                                int plane, int s0, int s1, int s2, long stream, long scratch) {
+                                int plane, int s0, int s1, int s2, long stream, long scratch,
+                                long inst) {
     if (!qkv || !pos || !scratch) return -1;
     if (M <= 0 || head_dim <= 0 || n_head <= 0 || n_head_kv < 0) return -2;
     if (rot <= 0) rot = head_dim;
@@ -1357,9 +1381,13 @@ extern "C" int r3d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_h
     if (!qkv_ld) qkv_ld = (n_head + 2 * n_head_kv) * head_dim;
     if (qkv_ld < (n_head + 2 * n_head_kv) * head_dim) return -3;
     const uint32_t half_w = (uint32_t)rot / 2;
-    float* const inv = (float*)(uintptr_t)scratch;
-    R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, inv,
-                half_w, half_w, (uint32_t)den, theta);
+    const float* const cinv = rope_cached(inst, half_w, half_w, (uint32_t)den, theta);
+    float* const sinv = (float*)(uintptr_t)scratch;
+    if (!cinv) {
+        R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, sinv,
+                    half_w, half_w, (uint32_t)den, theta);
+    }
+    const float* const inv = cinv ? cinv : sinv;
     const uint32_t gy = ((uint32_t)(n_head + n_head_kv) * half_w + (uint32_t)kThreads - 1u) / (uint32_t)kThreads;
     const int thr = (int)kThreads;
     if (thr == (int)kNarrow)
@@ -2056,7 +2084,8 @@ extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
 
     return r3d_launch_ok(r3d_rope_bf16(r3d_addr(qkv), r3d_addr(pos), (int)M, (int)head_dim,
                                         (int)n_head, (int)n_head_kv, theta, scale, mode, (int)rot,
-                                        (int)den, (int)qkv_ld, (long)(uintptr_t)s, (long)(uintptr_t)a->scratch));
+                                        (int)den, (int)qkv_ld, (long)(uintptr_t)s, (long)(uintptr_t)a->scratch,
+                                        (long)(uintptr_t)a->instance));
 }
 
 /* ------------------------------------------------------------------ rope_mc
@@ -2124,7 +2153,67 @@ extern "C" int r3d_rad_rope_mc(const RadArgs* a, RadStream s) {
     return r3d_launch_ok(r3d_rope_mc_bf16(r3d_addr(qkv), r3d_addr(pos), (int)Mp, (int)head_dim,
                                            (int)n_head, (int)n_head_kv, theta, scale, mode, (int)rot,
                                            (int)den, (int)qkv_ld, multi ? (int)pos->shape[1] : 0,
-                                           sec[0], sec[1], sec[2], (long)(uintptr_t)s, (long)(uintptr_t)a->scratch));
+                                           sec[0], sec[1], sec[2], (long)(uintptr_t)s, (long)(uintptr_t)a->scratch,
+                                           (long)(uintptr_t)a->instance));
+}
+
+/* ------------------------------------------------------------------ rope: the per-instance ladder
+ * init derives the ladder's key from the frozen params exactly as the shim above and r3d_rope_bf16
+ * / r3d_rope_mc_bf16 do (rot, den, nfreq, and the pair width after the proportional widening),
+ * builds the table on the device with rope_inv_kernel and waits for it, so a launch never does.
+ * A param set the shim would refuse, or an allocation that fails, leaves the instance null: the
+ * launches then build into scratch, as before. `mc` is the multi-component row (no widening). */
+static int rope_inst_make(const RadParam* p, int n_p, bool mc, void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    RadArgs fa{};
+    fa.p = p;
+    fa.n_p = n_p;
+    const long long head_dim = r3d_geti_or(&fa, "head_dim", 0);
+    long long rot = r3d_geti_or(&fa, "rotary_dim", head_dim);
+    if (rot <= 0) rot = head_dim;
+    if (head_dim <= 0 || rot > head_dim || (head_dim & 1) || (rot & 1)) return RAD_OK;
+    long long den = rot;
+    if (const char* lad = r3d_gets(&fa, "ladder")) {
+        if (!std::strcmp(lad, "head")) den = head_dim;
+        else if (std::strcmp(lad, "rotary")) return RAD_OK;
+    }
+    const float theta = (float)r3d_getf(&fa, "theta", 10000.0);
+    if (!(theta > 0.0f) || !std::isfinite(theta)) return RAD_OK;
+    const char* nm = r3d_gets(&fa, "mode");
+    const bool gptj = nm && !std::strcmp(nm, "gptj");
+    if (!mc && !gptj && !(nm && !std::strcmp(nm, "neox"))) return RAD_OK;
+    uint32_t half_w = (uint32_t)rot / 2;
+    const uint32_t nfreq = (uint32_t)rot / 2;
+    if (!mc && den == head_dim && rot < head_dim && !gptj) half_w = (uint32_t)head_dim / 2;
+    RopeInst* ri = new RopeInst{ nullptr, 0, half_w, nfreq, (uint32_t)den, theta };
+    if (hipGetDevice(&ri->dev) != hipSuccess ||
+        hipMalloc((void**)&ri->inv, (size_t)half_w * sizeof(float)) != hipSuccess) {
+        delete ri;
+        return RAD_OK;
+    }
+    R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)0, ri->inv, half_w,
+                mc ? half_w : nfreq, (uint32_t)den, theta);
+    if (hipGetLastError() != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(ri->inv);
+        delete ri;
+        return RAD_E_DEVICE;
+    }
+    *out = ri;
+    return RAD_OK;
+}
+
+extern "C" int r3d_rad_rope_init(const RadParam* p, int n_p, int, int, void** out) {
+    return rope_inst_make(p, n_p, false, out);
+}
+extern "C" int r3d_rad_rope_mc_init(const RadParam* p, int n_p, int, int, void** out) {
+    return rope_inst_make(p, n_p, true, out);
+}
+extern "C" void r3d_rad_rope_fini(void* instance) {
+    RopeInst* ri = (RopeInst*)instance;
+    if (!ri) return;
+    if (ri->inv) (void)hipFree(ri->inv);
+    delete ri;
 }
 
 /* ------------------------------------------------------------------ kv_store
