@@ -2118,6 +2118,10 @@ static const RadConstraint cAttnDenseH128[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
 };
 
+static const RadConstraint cAttnVitH72[] = {
+    C_EQ("head_dim", 72), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+
 #ifdef R3D_EXPERT_IQR
 template<size_t Count>
 static constexpr RadKernelInfo iqr_gate(const char* name, const RadConstraint (&constraints)[Count]) {
@@ -2159,6 +2163,15 @@ static const RadKernelInfo kKernels[] = {
   "head_dim 128, 1/2/4/8 query heads per KV head", "bf16 operands, f32 accumulation",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cAttnDenseH128), NOTUNE,
   nullptr, nullptr, halo_rad_attn_dense_h128 },
+
+{ "attn_vit_h72_bf16", "attn_dense", "attn",
+  "dense non-causal vision-encoder attention, varlen over images / windows",
+  "head_dim 72 native (no padding to 128), multi-head (no GQA), q/k/v/o dense or at their own row "
+  "pitch (multiples of 8 elements), one cu_seqlens segment per image; window, block and cu_div "
+  "refused; a 128-row query block below max_seqlen 768, a taller one above",
+  "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cAttnVitH72), NOTUNE,
+  nullptr, nullptr, r3dh_rad_attn_vit, nullptr, nullptr, nullptr, r3d_shape_attn_vit },
 /* ------------------------------------------------------------------ r3d_model_bf16.hip
  *
  * One workgroup a row. The `shape` column states the geometry the grid is built for; the

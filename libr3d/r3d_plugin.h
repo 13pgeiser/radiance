@@ -148,6 +148,7 @@ void r3d_ministral_fini(void* p);
 int64_t r3d_ministral_scratch(const RadArgs* a);
 int halo_rad_qk_norm_rope(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
+extern "C" int r3dh_rad_attn_vit(const RadArgs* a, RadStream s);   /* r3dh_attn_vit_h72.hip */
 int r3d_rad_kv_store      (const RadArgs* a, RadStream s);
 int r3d_rad_kv_store_i8   (const RadArgs* a, RadStream s);
 int r3d_rad_embed_lookup  (const RadArgs* a, RadStream s);
@@ -366,6 +367,7 @@ int r3d_shape_fill            (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_cu_repeat       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope_table      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_attn_vit        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_store        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kda_update      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_embed_lookup    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

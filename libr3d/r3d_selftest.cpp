@@ -5111,6 +5111,112 @@ static void check_rope_axial_numerics() {
 #endif
 }
 
+/* ---- attn_dense at head_dim 72 (the vision tower), by value against libref -------------------------
+ * The row attn_vit_h72_bf16 (r3dh_attn_vit_h72.hip, libhalo's f16 WMMA kernel) against libref's
+ * `attn_dense`. That reference is a HOST-domain kernel: it reads and writes the operand buffers
+ * itself, so it gets its own host copy of every operand while the row runs on device copies of the
+ * same values. Cases: a segment under max_seqlen 768 (the small query-block arm), one over it (the
+ * tall arm), and the M <= 512 geometry the vision tower declares. bf16 operands with fp32
+ * accumulation, so the attention tolerance of tools/kbench_core.cpp:85 (2e-2). */
+static void check_attn_vit_h72_numerics() {
+    std::printf("== attn_dense at head_dim 72 (attn_vit_h72_bf16), by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attn_dense at head_dim 72 is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "attn_vit_h72_bf16")) k = r;
+    }
+    if (!k || !k->launch) { fail("attn_vit_h72_bf16: the row or its launch is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* r = ra(i);
+        if (r && r->op && !std::strcmp(r->op, "attn_dense") && r->launch) rk = r;
+    }
+    if (!rk) { skip("the reference declares no attn_dense launch"); dlclose(h); return; }
+
+    struct Case { long long T, H; long long seg[2]; int nseg; };
+    const Case cases[] = { { 300, 16, { 96, 204 }, 2 },     /* small query blocks */
+                           { 1800, 2, { 900, 900 }, 2 },    /* max_seqlen over 768 */
+                           { 512, 16, { 512, 0 }, 1 } };    /* M <= 512 of the gap */
+    const long long hd = 72;
+    for (const Case& c : cases) {
+        std::vector<int32_t> cu((size_t)c.nseg + 1);
+        cu[0] = 0;
+        for (int s = 0; s < c.nseg; ++s) cu[(size_t)s + 1] = cu[(size_t)s] + (int32_t)c.seg[s];
+        long long msl = 0;
+        for (int s = 0; s < c.nseg; ++s) msl = std::max(msl, c.seg[s]);
+        const long long n = c.T * c.H * hd;
+        std::vector<uint16_t> q((size_t)n), kk((size_t)n), vv((size_t)n), got((size_t)n);
+        for (long long i = 0; i < n; ++i) {
+            q[(size_t)i]  = f32_to_bf16((float)(((i * 37) % 101) - 50) / 37.0f);
+            kk[(size_t)i] = f32_to_bf16((float)(((i * 37) % 101) - 50) / 37.0f);
+            vv[(size_t)i] = f32_to_bf16((float)(((i * 53) % 67) - 33) / 41.0f);
+        }
+        std::vector<RadParam> p = { pi("M", c.T), pi("head_dim", hd), pi("gqa", 1),
+                                    pi("causal", 0), ps("dtype", "bf16"),
+                                    pi("max_seqlen", msl) };
+        /* [tokens, heads, head_dim], contiguous. The same geometry serves the host operands. */
+        auto tok = [&](void* d) {
+            RadTensor t{};
+            t.data = d; t.dtype = RAD_BF16; t.rank = 3;
+            t.shape[0] = c.T; t.shape[1] = c.H; t.shape[2] = hd;
+            t.stride[0] = c.H * hd; t.stride[1] = hd; t.stride[2] = 1;
+            return t;
+        };
+        Dev dv;
+        RadTensor td[5] = { tok(dv.put(q.data(), q.size() * 2)), tok(dv.put(kk.data(), kk.size() * 2)),
+                            tok(dv.put(vv.data(), vv.size() * 2)), vec(dv.put(cu.data(), cu.size() * 4), RAD_I32, c.nseg + 1),
+                            tok(dv.put(nullptr, got.size() * 2)) };
+        std::vector<uint16_t> hq = q, hk = kk, hv = vv, hout((size_t)n, 0);
+        RadTensor th[5] = { tok(hq.data()), tok(hk.data()), tok(hv.data()),
+                            vec(cu.data(), RAD_I32, c.nseg + 1), tok(hout.data()) };
+        char what[160];
+        std::snprintf(what, sizeof(what),
+                      "attn_vit_h72_bf16 T %lld H %lld %d segment%s (max_seqlen %lld)", c.T, c.H,
+                      c.nseg, c.nseg == 1 ? "" : "s", msl);
+        RadArgs a1{ td, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int ret = k->launch(&a1, nullptr);
+        hipDeviceSynchronize();
+        if (ret != 0) { fail("%s: the row returned %d", what, ret); continue; }
+        RadArgs a2{ th, 5, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = rk->launch(&a2, nullptr);
+        if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+        hipMemcpy(got.data(), td[4].data, got.size() * 2, hipMemcpyDeviceToHost);
+        std::vector<double> ref;
+        ref.reserve((size_t)n);
+        for (long long i = 0; i < n; ++i) ref.push_back(bf16_to_f32(hout[(size_t)i]));
+        compare(what, ref, got, 2e-2);
+        long long bad = 0, zero_rows = 0;
+        for (long long t = 0; t < c.T; ++t) {
+            for (long long hh = 0; hh < c.H; ++hh) {
+                bool nonzero = false;
+                for (long long d = 0; d < hd; ++d) {
+                    const float y = bf16_to_f32(got[(size_t)((t * c.H + hh) * hd + d)]);
+                    if (!std::isfinite(y)) ++bad;
+                    if (y != 0.0f) nonzero = true;
+                }
+                if (!nonzero) ++zero_rows;
+            }
+        }
+        if (bad) fail("%s: %lld non-finite outputs", what, bad);
+        else if (zero_rows) fail("%s: %lld rows left all zero", what, zero_rows);
+    }
+    dlclose(h);
+#endif
+}
+
 /* ---- moe_gemm_q dtype i8a8, bit for bit against a host mirror --------------------------------------
  * int8 activation (an f32 scale per (row, 128 of K)) against int8 experts (a bf16 scale per (row, 128
  * of K)), forty sorted rows over four experts whose runs are 7, 12, 0 and 21 rows long, so runs cross
@@ -7698,6 +7804,7 @@ int main(int argc, char** argv) {
         check_chan_affine_numerics();
         check_gemm_nt_bias_numerics();
         check_rope_mc_numerics();
+        check_attn_vit_h72_numerics();
         check_rope_axial_numerics();
     check_attn_depth();
     check_attn_decode_h256_i8();

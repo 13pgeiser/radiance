@@ -283,6 +283,17 @@ int r3d_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     R3D_PICK(list);
 }
 
+/* attn_dense at head_dim 72 (the vision tower): q, k, v [M, 1, hd], cu_seqlens [0, M], out [M, 1, hd]. The
+ * head count is not a parameter (the kernel reads it off q); one head is the smallest geometry. */
+int r3d_shape_attn_vit(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
+    if (M <= 0 || hd <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, 1, hd), opd(D, M, 1, hd), opd(D, M, 1, hd),
+                                opd_idx(2, M, -1, (uint32_t)RAD_OPD_F_IDX_CU), opd(D, M, 1, hd) };
+    R3D_PICK(list);
+}
+
 /* The cos/sin table a fused prologue reads: each position writes its own row of a [max_ctx, rot]
  * plane. Only the rows `positions` names are written, so the table's row count bounds the draw. */
 int r3d_shape_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

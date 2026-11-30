@@ -101,6 +101,8 @@ set(R3D_UNITS
   "r3d_attn_decode_h256|"
   # Paged causal prefill at head_dim 256 over the int8 KV cache, libhalo's body (r3dh_ headers).
   "r3d_attn_prefill_h256|"
+  # Dense non-causal vision attention at head_dim 72, libhalo's WMMA kernel (r3dh_ headers).
+  "r3dh_attn_vit_h72|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
