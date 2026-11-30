@@ -4479,6 +4479,152 @@ static void check_rope_cache_numerics() {
 #endif
 }
 
+/* ---- rope, YaRN --------------------------------------------------------------------------------
+ * Gemma 4's global layers (head_dim 512, factor 1e30: the pairs past `high` do not turn) and a
+ * mild YaRN with a magnitude other than 1. The row's launch must match libref within the rope
+ * tolerance, and its cached instance -- and a stale instance keyed on other YaRN coefficients --
+ * must reproduce the scratch launch byte for byte. */
+static void check_rope_yarn_numerics() {
+    std::printf("== rope, YaRN, by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: rope YaRN is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "rope_bf16")) k = r;
+    }
+    if (!k || !k->launch || !k->init || !k->fini) { fail("rope_bf16 or its init is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* q = ra(i);
+        if (q && q->op && !std::strcmp(q->op, "rope") && q->launch) rk = q;
+    }
+    if (!rk) { skip("the reference declares no rope launch"); dlclose(h); return; }
+
+    struct Case { long long hd, rot, n_head, nkv; double theta, yf, yl, yh, ym; };
+    const Case cases[] = {
+        { 512, 512, 4, 0, 1e6, 1e30, 63.5, 64.0, 1.0 },   /* Gemma 4's global layer */
+        { 128, 128, 4, 2, 1e4, 4.0, 1.0, 32.0, 1.1 },     /* a mild YaRN with a magnitude */
+    };
+    const int32_t posv[9] = { 0, 1, 7, 128, 4096, 20000, 3, 99, 513 };
+    const long long M = 9;
+    int nc = 0, nfail = 0;
+    for (const Case& c : cases) {
+        const long long row = (c.n_head + 2 * c.nkv) * c.hd;
+        const long long n_rope = c.n_head + c.nkv;
+        char what[192];
+        std::snprintf(what, sizeof(what),
+                      "rope_bf16 YaRN head_dim %lld rotary_dim %lld n_head %lld n_head_kv %lld "
+                      "factor %g low %g high %g magnitude %g",
+                      c.hd, c.rot, c.n_head, c.nkv, c.yf, c.yl, c.yh, c.ym);
+        std::vector<uint16_t> x((size_t)(M * row));
+        for (long long i = 0; i < M * row; ++i) {
+            float v = (float)(((i * 5) % 17) - 8) / 9.0f;
+            if (i % 13 == 0) v *= 4.0f;
+            x[(size_t)i] = f32_to_bf16(v);
+        }
+        std::vector<int32_t> pos(posv, posv + M);
+        std::vector<RadParam> p = { pi("M", M), pi("head_dim", c.hd), pi("n_head", c.n_head),
+                                    pi("n_head_kv", c.nkv),
+                                    RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, c.theta },
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
+                                    ps("mode", "neox"), pi("rotary_dim", c.rot),
+                                    RadParam{ "yarn_factor", RAD_P_F64, 0, 0, nullptr, c.yf },
+                                    RadParam{ "yarn_low", RAD_P_F64, 0, 0, nullptr, c.yl },
+                                    RadParam{ "yarn_high", RAD_P_F64, 0, 0, nullptr, c.yh },
+                                    RadParam{ "yarn_magnitude", RAD_P_F64, 0, 0, nullptr, c.ym } };
+        /* 0: the row without an instance, 1: libref, 2: the row's own instance, 3: a stale one. */
+        Dev d[4];
+        void* dx[4];
+        void* rsc[4];
+        for (int w = 0; w < 4; ++w) {
+            dx[w] = d[w].put(x.data(), x.size() * 2);
+            rsc[w] = d[w].put(nullptr, 4096);
+        }
+        void* dp = d[1].put(pos.data(), pos.size() * 4);
+        /* the same positions buffer on every device copy: one more per copy */
+        void* dpx[4];
+        for (int w = 0; w < 4; ++w) dpx[w] = w == 1 ? dp : d[w].put(pos.data(), pos.size() * 4);
+        RadTensor t[4][2];
+        for (int w = 0; w < 4; ++w) {
+            t[w][0] = dense(dx[w], RAD_BF16, M, row);
+            t[w][1] = vec(dpx[w], RAD_I32, M);
+        }
+        void* inst = nullptr;
+        const int irc = k->init(p.data(), (int)p.size(), 0, 1, &inst);
+        RadArgs a0{ t[0], 2, p.data(), (int)p.size(), rsc[0], 4096, nullptr, 0, 1 };
+        const int r0 = k->launch(&a0, nullptr);
+        RadArgs a1{ t[1], 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int r1 = rk->launch(&a1, nullptr);
+        RadArgs a2{ t[2], 2, p.data(), (int)p.size(), rsc[2], 4096, inst, 0, 1 };
+        const int r2 = k->launch(&a2, nullptr);
+        std::vector<RadParam> sp = p;
+        for (RadParam& q : sp) {
+            if (!q.key) continue;
+            if (!std::strcmp(q.key, "yarn_factor")) q.dval = 8.0;
+            if (!std::strcmp(q.key, "yarn_low")) q.dval = 2.0;
+        }
+        void* stale = nullptr;
+        const int src = k->init(sp.data(), (int)sp.size(), 0, 1, &stale);
+        RadArgs a3{ t[3], 2, p.data(), (int)p.size(), rsc[3], 4096, stale, 0, 1 };
+        const int r3 = k->launch(&a3, nullptr);
+        hipDeviceSynchronize();
+        k->fini(inst);
+        k->fini(stale);
+        if (irc != RAD_OK || !inst) { fail("%s: init returned %d, instance %s", what, irc, inst ? "set" : "null"); ++nfail; continue; }
+        if (src != RAD_OK || !stale) { fail("%s: the stale init returned %d, instance %s", what, src, stale ? "set" : "null"); ++nfail; continue; }
+        if (r0 != 0 || r1 != 0 || r2 != 0 || r3 != 0) {
+            fail("%s: launches returned %d, %d, %d, %d", what, r0, r1, r2, r3);
+            ++nfail;
+            continue;
+        }
+        std::vector<uint16_t> got((size_t)(M * row)), want((size_t)(M * row));
+        std::vector<uint16_t> g2((size_t)(M * row)), g3((size_t)(M * row));
+        hipMemcpy(got.data(), dx[0], got.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(want.data(), dx[1], want.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(g2.data(), dx[2], g2.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(g3.data(), dx[3], g3.size() * 2, hipMemcpyDeviceToHost);
+        std::vector<double> ref;
+        std::vector<uint16_t> y;
+        for (long long m = 0; m < M; ++m) {
+            const size_t base = (size_t)(m * row);
+            for (long long e = 0; e < n_rope * c.hd; ++e) {
+                ref.push_back(bf16_to_f32(want[base + e]));
+                y.push_back(got[base + e]);
+            }
+        }
+        compare(what, ref, y, 2e-3);
+        long long v_moved = 0;
+        for (long long m = 0; m < M; ++m) {
+            const size_t base = (size_t)(m * row + n_rope * c.hd);
+            for (long long e = 0; e < c.nkv * c.hd; ++e) v_moved += got[base + e] != x[base + e];
+        }
+        if (v_moved) fail("%s: %lld values of the V heads moved", what, v_moved);
+        else ok("%s: the V heads byte for byte", what);
+        if (std::memcmp(got.data(), g2.data(), got.size() * 2) != 0) {
+            fail("%s: the cached ladder's bytes differ from the scratch ladder's", what);
+            ++nfail;
+        } else if (std::memcmp(got.data(), g3.data(), got.size() * 2) != 0) {
+            fail("%s: the stale instance's table was read (its bytes differ)", what);
+            ++nfail;
+        } else ++nc;
+    }
+    if (nfail) fail("rope YaRN: %d of %d cases failed", nfail, nc + nfail);
+    else ok("rope YaRN: %d cases, instance and stale-instance bytes equal the scratch launch", nc);
+#endif
+}
+
 /* ---- rope_table, by value ----------------------------------------------------------------------
  * The cos/sin plane each position writes at its own row. A host mirror evaluates the same f32
  * ladder and sincos; a position outside the table writes nothing, so those rows keep a sentinel.
@@ -8792,6 +8938,7 @@ int main(int argc, char** argv) {
         check_conv_numerics();
         check_rope_numerics();
         check_rope_cache_numerics();
+        check_rope_yarn_numerics();
         check_rope_table_numerics();
         check_index_ops_numerics();
         check_prefetch_numerics();

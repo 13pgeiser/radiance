@@ -99,11 +99,14 @@ int r3d_fill(long y, int M, int n, int y_ld, int dt, float v, long stream);
 
 /* In-place rotary on a fused qkv row: q, then k; v is untouched. `mode` is R3D_ROPE_NEOX or
  * R3D_ROPE_GPTJ; `rot` the rotary width (<= head_dim, even). `scale` divides the position: the
- * angle of pair i is (pos / scale) * theta^-i, as in ref_rope. YaRN's magnitude (`yarn_factor`) is not
- * implemented. `pos` is M i32 positions, one per row. `den` is the width the ladder is measured in:
- * rot (or 0) for ref's `rotary` ladder, head_dim for its proportional `head` ladder. */
+ * angle of pair i is (pos / scale) * theta^-i, as in ref_rope. YaRN (`yf`, `yl`, `yh`, `ym` =
+ * factor, low, high, magnitude; yf 0 is off) rescales the ladder per pair and multiplies cos and
+ * sin by `ym`; ref refuses YaRN with a `scale` other than 1. `pos` is M i32 positions, one per
+ * row. `den` is the width the ladder is measured in: rot (or 0) for ref's `rotary` ladder,
+ * head_dim for its proportional `head` ladder. */
 int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv, float theta,
-                  float scale, int mode, int rot, int den, int qkv_ld, long stream, long scratch, long inst);
+                  float scale, int mode, int rot, int den, int qkv_ld, long stream, long scratch,
+                  long inst, float yf, float yl, float yh, float ym);
 int r3d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv, float theta, float scale, int mode, int rot, int den, int qkv_ld, int plane, int s0, int s1, int s2, long stream, long scratch, long inst);
 
 /* K and V into a paged cache at slot_mapping's slots. The cache is [blocks, kv_heads, block_size,

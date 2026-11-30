@@ -47,6 +47,7 @@
 #include "r3d_args.h"
 #include "r3d_common.h"
 #include "r3d_launch.h"
+#include "rad_yarn.h"
 
 #include <cmath>
 #include <cstring>
@@ -654,8 +655,8 @@ __global__ __launch_bounds__(THR) void fill_kernel(void* __restrict__ y, uint32_
  *   h[i0]  = x0*c - x1*s ;  h[i1] = x0*s + x1*c           each narrowed once
  *
  * The pair lives in one thread, so the in-place store needs no exchange. `scale` divides the
- * position, as in ref's rope_pos (the factor on the rotated pair is YaRN's magnitude, which is 1
- * because the shims refuse YaRN).
+ * position, as in ref's rope_pos, and the factor on the rotated pair is YaRN's magnitude (1 when
+ * YaRN is off; the plain rope serves YaRN, the mc shim refuses it).
  *
  * The frequency ladder is built ONCE a launch by rope_inv_kernel into the row's scratch (rot/2
  * floats) and each pair reads inv[i]: the same double-pow expression, so every bit is unchanged.
@@ -670,19 +671,22 @@ __global__ __launch_bounds__(THR) void fill_kernel(void* __restrict__ y, uint32_
 /* The ladder, once a launch (one block): inv[i] = 1 / (float)pow((double)theta, (double)((float)(2i) / den))
  * for i < nfreq, 0 for nfreq <= i < half. This is exactly the expression the per-pair kernels
  * evaluated, so their results are bit-identical; doing it once removes the double pow from the
- * per-pair path (it is slow on gfx11). */
+ * per-pair path (it is slow on gfx11). YaRN's frequency blend is applied here, to the ladder, so
+ * the per-pair path stays the same (frequency() returns `v` unchanged when YaRN is off). */
 __global__ __launch_bounds__(256) void rope_inv_kernel(float* __restrict__ inv, uint32_t half,
-                                                       uint32_t nfreq, uint32_t den, float theta) {
-    for (uint32_t i = threadIdx.x; i < half; i += blockDim.x)
-        inv[i] = i >= nfreq ? 0.0f
-            : 1.0f / (float)std::pow((double)theta, (double)((float)(2 * i) / (float)den));
+                                                       uint32_t nfreq, uint32_t den, float theta,
+                                                       RadYarn yarn) {
+    for (uint32_t i = threadIdx.x; i < half; i += blockDim.x) {
+        const float v = 1.0f / (float)std::pow((double)theta, (double)((float)(2 * i) / (float)den));
+        inv[i] = i >= nfreq ? 0.0f : yarn.frequency(v, (int)i);
+    }
 }
 
 template <int THR, int GPTJ>
 __global__ __launch_bounds__(THR) void rope_kernel(
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t head_dim,
     uint32_t n_rope_heads, uint32_t rot, uint32_t den, uint32_t nfreq, float theta, float scale,
-    uint32_t row_pitch, const float* __restrict__ inv_tab) {
+    float mag, uint32_t row_pitch, const float* __restrict__ inv_tab) {
     const uint32_t m = blockIdx.x;
     const float div = scale != 0.0f ? scale : 1.0f;
     const float p = (float)ldg_i32(pos + m) / div;
@@ -697,6 +701,7 @@ __global__ __launch_bounds__(THR) void rope_kernel(
         const float inv = inv_tab[i];
         float s, c;
         sincosf(p * inv, &s, &c);
+        c *= mag; s *= mag;
         const uint32_t i0 = h * head_dim + (GPTJ ? 2u * i : i);
         const uint32_t i1 = h * head_dim + (GPTJ ? 2u * i + 1u : i + half);
         const float x0 = bf16_to_f32(ldg_u16_at(row, i0));
@@ -1314,25 +1319,29 @@ extern "C" int r3d_fill(long y, int M, int n, int y_ld, int dt, float v, long st
 /* The frequency ladder one rope op instance keeps (r3d_rad_rope_init / r3d_rad_rope_mc_init): built
  * ONCE at declare by rope_inv_kernel, so its bits are the ones the per-launch build gives, and
  * read-only afterwards, so any stream may read it and no launch builds, allocates or waits. The
- * launcher uses it only when its own (half_w, nfreq, den, theta) equal the key; otherwise it
- * builds into the launch's scratch, as before. */
+ * launcher uses it only when its own (half_w, nfreq, den, theta) and YaRN coefficients equal the
+ * key; otherwise it builds into the launch's scratch, as before. */
 struct RopeInst {
     float*   inv;
     int      dev;
     uint32_t half_w, nfreq, den;
     float    theta;
+    float    yf, yl, yh;
 };
 
-static const float* rope_cached(long inst, uint32_t half_w, uint32_t nfreq, uint32_t den, float theta) {
+static const float* rope_cached(long inst, uint32_t half_w, uint32_t nfreq, uint32_t den, float theta,
+                                const RadYarn& y) {
     const RopeInst* ri = (const RopeInst*)(uintptr_t)inst;
-    if (ri && ri->inv && ri->half_w == half_w && ri->nfreq == nfreq && ri->den == den && ri->theta == theta)
+    if (ri && ri->inv && ri->half_w == half_w && ri->nfreq == nfreq && ri->den == den && ri->theta == theta &&
+        ri->yf == y.factor && ri->yl == y.low && ri->yh == y.high)
         return ri->inv;
     return nullptr;
 }
 
 extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv,
                              float theta, float scale, int mode, int rot, int den, int qkv_ld,
-                             long stream, long scratch, long inst) {
+                             long stream, long scratch, long inst, float yf, float yl, float yh,
+                             float ym) {
     if (!qkv || !pos || !scratch) return -1;
     if (M <= 0 || head_dim <= 0 || n_head <= 0 || n_head_kv < 0) return -2;
     if (rot <= 0) rot = head_dim;
@@ -1340,6 +1349,8 @@ extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head
     if (mode != R3D_ROPE_NEOX && mode != R3D_ROPE_GPTJ) return -3;
     if (head_dim & 1) return -3;                       // the two halves of a head, evenly split
     if (!(theta > 0.0f) || !std::isfinite(theta)) return -2;
+    const RadYarn y{ yf, yl, yh, ym };
+    if (!rad_yarn_valid(y)) return -2;
     if (den <= 0) den = rot;
     if (den != rot && den != head_dim) return -3;      // the two ladders ref_rope knows
     if (!qkv_ld) qkv_ld = (n_head + 2 * n_head_kv) * head_dim;
@@ -1352,18 +1363,18 @@ extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head
      * more. */
     const int gptj = mode == R3D_ROPE_GPTJ;
     const uint32_t half_w = (uint32_t)rot / 2;   /* the pairs a head holds, after the widening */
-    const float* const cinv = rope_cached(inst, half_w, (uint32_t)nfreq, (uint32_t)den, theta);
+    const float* const cinv = rope_cached(inst, half_w, (uint32_t)nfreq, (uint32_t)den, theta, y);
     float* const sinv = (float*)(uintptr_t)scratch;
     if (!cinv) {
         R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, sinv,
-                    half_w, (uint32_t)nfreq, (uint32_t)den, theta);
+                    half_w, (uint32_t)nfreq, (uint32_t)den, theta, y);
     }
     const float* const inv = cinv ? cinv : sinv;
     const uint32_t gy = ((uint32_t)(n_head + n_head_kv) * half_w + (uint32_t)kThreads - 1u) / (uint32_t)kThreads;
     const int thr = (int)kThreads;
     R3D_ROPE2(thr, dim3((uint32_t)M, gy), stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
               (uint32_t)head_dim, (uint32_t)(n_head + n_head_kv), (uint32_t)rot, (uint32_t)den,
-              (uint32_t)nfreq, theta, scale, (uint32_t)qkv_ld, inv);
+              (uint32_t)nfreq, theta, scale, y.magnitude, (uint32_t)qkv_ld, inv);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -1389,11 +1400,11 @@ extern "C" int r3d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_h
     if (!qkv_ld) qkv_ld = (n_head + 2 * n_head_kv) * head_dim;
     if (qkv_ld < (n_head + 2 * n_head_kv) * head_dim) return -3;
     const uint32_t half_w = (uint32_t)rot / 2;
-    const float* const cinv = rope_cached(inst, half_w, half_w, (uint32_t)den, theta);
+    const float* const cinv = rope_cached(inst, half_w, half_w, (uint32_t)den, theta, RadYarn{});
     float* const sinv = (float*)(uintptr_t)scratch;
     if (!cinv) {
         R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, sinv,
-                    half_w, half_w, (uint32_t)den, theta);
+                    half_w, half_w, (uint32_t)den, theta, RadYarn{});
     }
     const float* const inv = cinv ? cinv : sinv;
     const uint32_t gy = ((uint32_t)(n_head + n_head_kv) * half_w + (uint32_t)kThreads - 1u) / (uint32_t)kThreads;
@@ -2034,9 +2045,11 @@ extern "C" int r3d_rad_fill(const RadArgs* a, RadStream s) {
  * In place, so operand 0 is INOUT (a null data is RAD_E_INVAL); head_dim and rot must be even.
  *
  * Refused with RAD_E_UNSUPPORTED: the multi-component modes (mrope, imrope, axial), which need a
- * [C, M] position plane and per-section ladders; and YaRN and Llama 3, which rescale the ladder.
- * Each changes the angles, not the arithmetic. Both of ref_rope's ladders are served: `rotary`
- * (absent) and the proportional `head`, which pairs across the whole head (see rope_kernel).
+ * [C, M] position plane and per-section ladders; and Llama 3, which rescales the ladder.
+ * Each changes the angles, not the arithmetic. YaRN is served here (its frequency blend joins the
+ * ladder and its magnitude scales cos and sin; `scale` must be 1 with it on, as libref requires),
+ * as are both of ref_rope's ladders: `rotary` (absent) and the proportional `head`, which pairs
+ * across the whole head (see rope_kernel).
  */
 extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
     const RadTensor* qkv = r3d_opt(a, 0);
@@ -2066,7 +2079,8 @@ extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
     if (mode < 0) return R3D_NO(RAD_E_UNSUPPORTED);   // absent, or one of the three multi modes
     if (mode > R3D_ROPE_GPTJ) return R3D_NO(RAD_E_UNSUPPORTED);
     if (r3d_gets(a, "sections")) return R3D_NO(RAD_E_UNSUPPORTED);
-    if (r3d_getf(a, "yarn_factor", 0.0) != 0.0) return R3D_NO(RAD_E_UNSUPPORTED);
+    const RadYarn yarn = rad_yarn_args(a);
+    if (!rad_yarn_valid(yarn)) return R3D_NO(RAD_E_INVAL);
     if (r3d_getf(a, "llama3_factor", 0.0) != 0.0) return R3D_NO(RAD_E_UNSUPPORTED);
     /* ERNIE-5.5's rotated tail (rotary_offset) and inverse rotation: only 0 and 0 are here. */
     if (r3d_geti_or(a, "rotary_offset", 0) != 0 || r3d_geti_or(a, "inverse", 0) != 0)
@@ -2081,6 +2095,7 @@ extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
 
     const float theta = (float)r3d_getf(a, "theta", 10000.0);
     const float scale = (float)r3d_getf(a, "scale", 1.0);
+    if (yarn.factor != 0.0f && scale != 1.0f) return R3D_NO(RAD_E_INVAL);
 
     const long long width = (n_head + 2 * n_head_kv) * head_dim;
     long long Mq = 0;
@@ -2093,7 +2108,8 @@ extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
     return r3d_launch_ok(r3d_rope_bf16(r3d_addr(qkv), r3d_addr(pos), (int)M, (int)head_dim,
                                         (int)n_head, (int)n_head_kv, theta, scale, mode, (int)rot,
                                         (int)den, (int)qkv_ld, (long)(uintptr_t)s, (long)(uintptr_t)a->scratch,
-                                        (long)(uintptr_t)a->instance));
+                                        (long)(uintptr_t)a->instance, yarn.factor, yarn.low, yarn.high,
+                                        yarn.magnitude));
 }
 
 /* ------------------------------------------------------------------ rope_mc
@@ -2188,20 +2204,22 @@ static int rope_inst_make(const RadParam* p, int n_p, bool mc, void** out) {
     }
     const float theta = (float)r3d_getf(&fa, "theta", 10000.0);
     if (!(theta > 0.0f) || !std::isfinite(theta)) return RAD_OK;
+    const RadYarn yarn = mc ? RadYarn{} : rad_yarn_args(&fa);
+    if (!rad_yarn_valid(yarn)) return RAD_OK;
     const char* nm = r3d_gets(&fa, "mode");
     const bool gptj = nm && !std::strcmp(nm, "gptj");
     if (!mc && !gptj && !(nm && !std::strcmp(nm, "neox"))) return RAD_OK;
     uint32_t half_w = (uint32_t)rot / 2;
     const uint32_t nfreq = (uint32_t)rot / 2;
     if (!mc && den == head_dim && rot < head_dim && !gptj) half_w = (uint32_t)head_dim / 2;
-    RopeInst* ri = new RopeInst{ nullptr, 0, half_w, nfreq, (uint32_t)den, theta };
+    RopeInst* ri = new RopeInst{ nullptr, 0, half_w, nfreq, (uint32_t)den, theta, yarn.factor, yarn.low, yarn.high };
     if (hipGetDevice(&ri->dev) != hipSuccess ||
         hipMalloc((void**)&ri->inv, (size_t)half_w * sizeof(float)) != hipSuccess) {
         delete ri;
         return RAD_OK;
     }
     R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)0, ri->inv, half_w,
-                mc ? half_w : nfreq, (uint32_t)den, theta);
+                mc ? half_w : nfreq, (uint32_t)den, theta, yarn);
     if (hipGetLastError() != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
         (void)hipFree(ri->inv);
         delete ri;

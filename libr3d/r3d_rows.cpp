@@ -2580,7 +2580,8 @@ static const RadKernelInfo kKernels[] = {
   "rotary positions applied in place to a fused qkv row, neox and gptj pair layouts",
   "head_dim even; rotary_dim optional and even, defaulting to head_dim; the `rotary` and the "
   "proportional `head` ladder; a wave a head; the angles from accurate powf and sincosf, the "
-  "position divided by `scale`",
+  "position divided by `scale`; YaRN (`yarn_factor`, `yarn_low`, `yarn_high`, `yarn_magnitude`, "
+  "with `scale` 1) as libref's rope",
   "bf16 qkv in place, i32 positions, fp32 angles",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRope), NOTUNE,
