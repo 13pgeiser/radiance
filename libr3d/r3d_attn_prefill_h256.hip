@@ -1022,3 +1022,16 @@ extern "C" int GQ_SYM(r3d_rad_attn_prefill_h256_gqa, _##TAG)(const RadArgs* a, R
 }
 G8_I8_ENTRIES(i8, 516, O_KVI8)
 #undef G8_I8_ENTRIES
+
+/* The bf16 cache (libhalo's halo_rad_attn_prefill_h256_gqa8_bf16: KVP 1, a token's row is
+ * 2 * 256 elements, fill_paged's default). GQ_SYM names them ..._gqa8_bf16 at R3DH_ATTN_GQA 8. */
+extern "C" int64_t GQ_SYM(r3d_rad_attn_prefill_h256_gqa, _bf16_scratch)(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(a);
+}
+extern "C" int GQ_SYM(r3d_rad_attn_prefill_h256_gqa, _bf16)(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    G8_SPLIT(256, a, &r);
+    return g8_prefill_launch<256, G8_P_OPT_256, 1>(&r, (hipStream_t)s);
+}

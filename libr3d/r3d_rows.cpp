@@ -2050,6 +2050,14 @@ static const RadConstraint cAttnPrefillH256G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+static const RadConstraint cAttnPrefillH256G8Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH256G8Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 static const RadConstraint cAttnPrefillH256G6Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
@@ -3831,6 +3839,25 @@ static const RadKernelInfo kKernels[] = {
   ROW(cAttnPrefillH256G8I8), NOTUNE,
   nullptr, nullptr, r3d_rad_attn_prefill_h256_gqa8_i8, r3d_rad_attn_prefill_h256_gqa8_i8_scratch, nullptr, nullptr,
   r3d_shape_attn_paged_i8 },
+
+{ "attn_prefill_h256_gqa8_bf16kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 8 queries per kv head, paged block 16, varlen",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G8Bf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_prefill_h256_gqa8_bf16, r3d_rad_attn_prefill_h256_gqa8_bf16_scratch, nullptr, nullptr,
+  r3d_shape_attn_paged },
+
+{ "attn_decode_h256_gqa8_bf16kv", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+  "head_dim 256, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G8Bf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_decode_h256_gqa8_bf16, r3d_rad_attn_decode_h256_gqa8_bf16_scratch,
+  nullptr, nullptr,
+  r3d_shape_attn_paged },
 
 { "attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",

@@ -543,6 +543,15 @@ static void check_shapes() {
                           PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "bf16"), PI("n_head", 12), PI("ctx", 4096),
                           PI("max_ctx", 4096), PI("max_seqs", 4) } },
+        /* 35B-A3B and Ornith: head_dim 256, eight queries per KV head over a bf16 cache. */
+        { "attn_paged", { PI("q_len", 8), PI("head_dim", 256), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "bf16"), PI("n_head", 16), PI("ctx", 4096),
+                          PI("max_ctx", 4096), PI("max_seqs", 4) } },
+        { "attn_paged", { PI("q_len", 2048), PI("head_dim", 256), PI("gqa", 8), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "bf16"), PI("n_head", 16), PI("ctx", 4096),
+                          PI("max_ctx", 4096), PI("max_seqs", 4) } },
         { "attn_paged", { PI("q_len", 7), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
                           PI("causal", 0), PI("window", 0), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "fp8_e4m3"), PI("n_head", 16), PI("max_ctx", 4096),
@@ -6448,6 +6457,13 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa6_bf16kv", 6, 10, 1, nullptr, true },
         { "attn_prefill_h256_gqa6_bf16kv", 6, 33, 1, nullptr, true },
         { "attn_prefill_h256_gqa6_bf16kv", 6, 70, 1, nullptr, true },
+        { "attn_decode_h256_gqa8_bf16kv", 8, 1, 1, nullptr, true },
+        { "attn_decode_h256_gqa8_bf16kv", 8, 4, 1, nullptr, true },
+        { "attn_decode_h256_gqa8_bf16kv", 8, 8, 1, nullptr, true },
+        { "attn_decode_h256_gqa8_bf16kv", 8, 4, 0, nullptr, true },
+        { "attn_decode_h256_gqa8_bf16kv", 8, 8, 0, nullptr, true },
+        { "attn_prefill_h256_gqa8_bf16kv", 8, 20, 1, nullptr, true },
+        { "attn_prefill_h256_gqa8_bf16kv", 8, 60, 1, nullptr, true },
     };
     /* Byte differences of two device buffers, with the first mismatching byte. */
     auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {

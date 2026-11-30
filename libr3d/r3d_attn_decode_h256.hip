@@ -1484,6 +1484,19 @@ extern "C" int r3d_rad_attn_decode_h256_gqa8_i8(const RadArgs* a, RadStream s) {
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
 }
 
+/* The bf16 cache at 8 queries per KV head: a token's row is 2 * 256 elements, decode_common's
+ * default (row 0). KVP 1 is libhalo's halo_rad_attn_decode_h256_gqa8_bf16. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
 /* ---- attn_paged_gate_had_quant: attn_paged's eight operands, then the gate, the codes of the
  * rotated domain and their per-128-column scales. A gated row's merge row is one (token, head) pair,
  * so the gate is a [T, n_head, head_dim] view of the [q|gate] projection whose (token, head) rows are
