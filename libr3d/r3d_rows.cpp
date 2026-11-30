@@ -2347,6 +2347,11 @@ static const RadConstraint cHaloGemmNtTiled[] = {
 extern "C" int r3dh_rad_logits_gemm(const RadArgs*, RadStream);
 static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1), C_DIV("n_embd", 8),
                                                  C_IN("dtype", "bf16") };
+/* libhalo's moe_scatter and moe_gather (r3dh_moe.hip); the native rows stay. */
+extern "C" int r3dh_rad_moe_scatter(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_moe_scatter_scratch(const RadArgs*);
+extern "C" int r3dh_rad_moe_gather(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_moe_gather_scratch(const RadArgs*);
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -3482,6 +3487,25 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_moe_gather,
   nullptr, nullptr, nullptr,
   nullptr, nullptr },
+
+{ "moe_scatter_halo", "moe_scatter", "moe",
+  "a stable counting sort of the routing slots by expert, with the offsets and the histogram",
+  "n_expert <= 256; one launch at M*top_k <= 1024 and four above it, and the four exist to keep "
+  "the sort stable without an atomic deciding the order",
+  "i32 throughout",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY + 10,
+  ROW(cMoeScatter), NOTUNE,
+  nullptr, nullptr, r3dh_rad_moe_scatter, r3dh_rad_moe_scatter_scratch, nullptr, nullptr,
+  nullptr },
+
+{ "moe_gather_halo", "moe_gather", "moe",
+  "the weighted scatter back to token order, summing a token's slots in ascending slot order",
+  "any M and n; the inverse permutation is built in scratch rather than searched",
+  "bf16 in and out",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY + 10,
+  ROW(cMoeGather), NOTUNE,
+  nullptr, nullptr, r3dh_rad_moe_gather, r3dh_rad_moe_gather_scratch, nullptr, nullptr,
+  nullptr },
 
  /* ------------------------------------------------------------------ r3d_moe_gemm_q.hip
   *

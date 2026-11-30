@@ -3077,12 +3077,14 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "expert_scale_bf16")) ? 12
         : (0 == std::strcmp(k->name, "moe_router_topk_bf16")) ? 13
         : (0 == std::strcmp(k->name, "moe_scatter_small")) ? 14
+        : (0 == std::strcmp(k->name, "moe_scatter_halo")) ? 14
         : (0 == std::strcmp(k->name, "moe_gemm_q_e4m3")) ? 15
         : (0 == std::strcmp(k->name, "moe_gemm_bf16")) ? 16
         : (0 == std::strcmp(k->name, "moe_gemm_mxfp4a8")) ? 17
         : (0 == std::strcmp(k->name, "moe_router_topk_scatter")) ? 18
         : (0 == std::strcmp(k->name, "moe_router_sigmoid_topk")) ? 19
         : (0 == std::strcmp(k->name, "moe_gather")) ? 21
+        : (0 == std::strcmp(k->name, "moe_gather_halo")) ? 21
         : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22
         : (0 == std::strcmp(k->name, "logits_gemm_i8")) ? 25
         : (0 == std::strcmp(k->name, "moe_gemm_i8a8")) ? 26
