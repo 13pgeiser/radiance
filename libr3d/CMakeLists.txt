@@ -121,6 +121,8 @@ set(R3D_UNITS
   "r3d_quant_cols_fp8|"
   "r3d_had_quant_act_i8g|"
   "r3d_gated_had_quant_i8g|"
+  # gated_had_quant_i8g at group 128, any n % 128, libhalo's kernel (r3dh_ headers); the gated IQR GEMM's second launch.
+  "r3dh_gated_quant|"
   "r3d_rmsnorm_quant_i8|"
   "r3d_rmsnorm_had_quant_i8g|"
   "r3d_gate_had_quant_i8g|"

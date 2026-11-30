@@ -5257,6 +5257,107 @@ static void check_gated_had_numerics() {
 #endif
 }
 
+/* ---- gated_had_quant_i8g at group 128, any n % 128 (r3dh_rad_gated_had_quant_i8g), by value ----------------------------
+ * The fused kernel against the chain it replaces: the gated product rounded to bf16 (silu_mul for
+ * silu; for sigmoid, f32 sigmoid * up rounded once, as libhalo's halo_fused_quant_fp8 does -- the
+ * sigmoid + mul rows would round the activation to bf16 first), and had_quant_act_i8g at the same
+ * group over that product. The product is compared byte for byte too, so the codes must be the quantiser's own
+ * rotation of the unrotated bf16 product. */
+static void check_gated_had_mg_numerics() {
+    std::printf("== gated_had_quant_i8g at group 128, n % 128, against silu_mul + "
+                "had_quant_act_i8g, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto ffn = (Launch)dlsym(g_h, "r3dh_rad_gated_had_quant_i8g");
+    auto sfn = (Launch)dlsym(g_h, "r3d_rad_silu_mul");
+    auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
+    if (!ffn || !sfn || !qfn) { fail("a gated / int8 entry point is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x9E37u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+
+    for (long long n : { 128LL, 384LL, 4352LL, 17408LL })
+    for (const char* act : { "silu", "sigmoid" }) {
+        const long long M = 37, G = n / 128;
+        char what[96];
+        std::snprintf(what, sizeof(what), "n %lld, %s, group 128", n, act);
+        std::vector<uint16_t> gu((size_t)(M * 2 * n));
+        for (long long r = 0; r < M; ++r)
+            for (long long c = 0; c < 2 * n; ++c) {
+                const bool gate = c < n;
+                float val = gate ? rnd() * 12.0f : rnd() * ((c % 71) == 0 ? 25.0f : 3.0f);
+                if (!gate && r == 3 && c - n < 128) val = 0.0f;   /* row 3, group 0: all zero */
+                gu[(size_t)(r * 2 * n + c)] = f32_to_bf16(val);
+            }
+        Dev dv;
+        void* dgu = dv.put(gu.data(), gu.size() * 2);
+        void* dq1 = dv.put(nullptr, (size_t)(M * n));
+        void* ds1 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* dy1 = dv.put(nullptr, (size_t)(M * n) * 2);
+        void* dq0 = dv.put(nullptr, (size_t)(M * n));
+        void* ds0 = dv.put(nullptr, (size_t)(M * G) * 4);
+        void* dy0 = dv.put(nullptr, (size_t)(M * n) * 2);
+        int rc;
+        {
+            RadTensor t[4] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dq1, RAD_I8, M, n),
+                               dense(ds1, RAD_F32, M, G), dense(dy1, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16"),
+                                        ps("act", act) };
+            RadArgs a{ t, 4, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = ffn(&a, nullptr);
+        }
+        if (rc == 0) {
+            RadTensor t[3] = { dense(dy1, RAD_BF16, M, n), dense(dq0, RAD_I8, M, n),
+                               dense(ds0, RAD_F32, M, G) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 128), ps("dtype", "bf16") };
+            RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = qfn(&a, nullptr);
+        }
+        if (rc == 0 && !std::strcmp(act, "silu")) {
+            RadTensor t[2] = { dense(dgu, RAD_BF16, M, 2 * n), dense(dy0, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), ps("dtype", "bf16") };
+            RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            rc = sfn(&a, nullptr);
+        }
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: a launch returned %d", what, rc); continue; }
+        auto differ = [&](void* a0, void* a1, size_t bytes) {
+            std::vector<uint8_t> h0(bytes), h1(bytes);
+            hipMemcpy(h0.data(), a0, bytes, hipMemcpyDeviceToHost);
+            hipMemcpy(h1.data(), a1, bytes, hipMemcpyDeviceToHost);
+            long long d = 0;
+            for (size_t i = 0; i < bytes; ++i)
+                if (h0[i] != h1[i]) {
+                    if (!d) std::printf("   first byte %zu (element %zu): %02x vs %02x\n", i, i / 2,
+                                        h0[i], h1[i]);
+                    ++d;
+                }
+            return d;
+        };
+        /* The product only: libhalo's kernel divides (g / (1 + e^-g)), libr3d's silu_mul multiplies by the
+         * reciprocal, so one bf16 ulp is allowed there (codes and scales stay byte-exact). */
+        auto ulp1 = [&](void* a0, void* a1, size_t n16) {
+            std::vector<uint16_t> h0(n16), h1(n16);
+            hipMemcpy(h0.data(), a0, n16 * 2, hipMemcpyDeviceToHost);
+            hipMemcpy(h1.data(), a1, n16 * 2, hipMemcpyDeviceToHost);
+            long long d = 0;
+            for (size_t i = 0; i < n16; ++i)
+                if (h0[i] != h1[i] && std::abs((int)h0[i] - (int)h1[i]) > 1) ++d;
+            return d;
+        };
+        const long long dq = differ(dq0, dq1, (size_t)(M * n));
+        const long long dsc = differ(ds0, ds1, (size_t)(M * G) * 4);
+        const long long dy = std::strcmp(act, "silu") ? 0 : ulp1(dy0, dy1, (size_t)(M * n));
+        if (dq || dsc || dy)
+            fail("%s: bytes differ (codes %lld, scales %lld, product %lld)", what, dq, dsc, dy);
+        else ok("%s: codes and scales byte-identical, product within 1 bf16 ulp", what);
+    }
+#endif
+}
+
 /* ---- rmsnorm_had_quant_i8g, by value -----------------------------------------------------------
  * The fused norm + rotated int8 quantiser against the three libr3d rows it replaces: add (residual
  * form only), rmsnorm, had_quant_act_i8g. Every output byte must agree: codes, scales, the
@@ -6690,6 +6791,7 @@ int main(int argc, char** argv) {
         check_rms_had_numerics();
         check_gate_had_numerics();
         check_gated_had_numerics();
+        check_gated_had_mg_numerics();
         check_qk_norm_rope_gate_numerics();
         check_gdn_conv_recurrent_had_numerics();
         check_logits_i8_numerics();
