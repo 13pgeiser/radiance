@@ -1885,6 +1885,11 @@ static const RadConstraint cMoeGemmI8A8[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"), C_EQ("a_group", 128),
 };
+/* moe_gemm_q dtype w4nl64a8i8h / w4nl32a8i8h (libhalo's cMoeGemmW4I8 narrowed to the codebook names;
+ * a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and 256). */
+static const RadConstraint cMoeGemmW4nl[] = { C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1), C_EQ("group", 128),
+    C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128), C_LE("a_group", 256) };
 static const RadConstraint cMoeGemmW4A4[] = { C_IN("dtype", "w4a4"), C_GE("n_expert", 1),
                                                 C_GE("top_k", 1) };
 static const RadConstraint cMoeGather[] = { C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1),
@@ -3270,6 +3275,31 @@ static const RadKernelInfo kKernels[] = {
     nullptr, nullptr, r3d_rad_moe_gemm_i8a8,
     nullptr, nullptr, nullptr,
     nullptr, nullptr },
+  /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
+   *
+   * The grouped codebook-int4 GEMM against an int8 activation, libhalo's `moe_gemm_w4a8i8` kernels
+   * (halo_moe_gemm_q.hip and its single-row-run GEMV halo_moe_gemv.hip, the halo_ -> r3dh_ rename)
+   * and its stored form: the codes' nibbles permuted for the kernel's LDS staging, the E4M3 scale
+   * plane as it is, the table the kernel's own and the second-level scale its constant (the hooks
+   * refuse any other). A row of moe_gemm_q, dtype=w4nl64a8i8h or w4nl32a8i8h; the even experts in
+   * `w` / `w_scale`, the odd in `w_odd` / `w_odd_scale`.
+   */
+  { "moe_gemm_w4nl", "moe_gemm_q", "moe",
+   "The grouped codebook-int4 GEMM over the expert-sorted rows: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, "
+   "e the expert of sorted row i; the weight element is table[code] times an E4M3 scale per (row, 64 "
+   "or 32 of K) times a second-level f32 scalar, against an int8 activation",
+   "libhalo's moe_gemm_w4a8i8 launches: a GEMV up to four rows an expert, the 16-row (tile, run) "
+   "decode grid or the run-aligned / uniform 32-row prefill forms by the band; K % 128 and "
+   "K % a_group, N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, "
+   "the odd of `w_odd` / `w_odd_scale`; token or sorted a",
+   "libhalo's moe_gemm_w4a8i8 planes: row-major nibble codes (permuted for the staging) of the "
+   "w4nl table, E4M3 scale per (row, 64 or 32 of K) under the fixed 2^-13; int8 a with an f32 "
+   "a_scale per (row, a_group of K); bf16 y in sorted order; every level exact in f16, the sums "
+   "exact in f32, the fold as the reference",
+   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+   ROW(cMoeGemmW4nl), NOTUNE,
+   nullptr, nullptr, r3dh_rad_moe_gemm_w4a8i8, r3dh_rad_moe_gemm_w4a8_scratch,
+   r3dh_rad_layout_moe_w4, r3dh_rad_relayout_moe_w4, nullptr, r3dh_rad_unrelayout_moe_w4 },
    /* ------------------------------------------------------------------ r3d_moe_gemm_w4a4.hip
    *
    * The grouped int4xint4 GEMM: the two's-complement int4 weight AND int4 activation, one 128-block

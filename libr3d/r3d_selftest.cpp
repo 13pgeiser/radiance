@@ -40,6 +40,7 @@
 #include "r3d_codecs.h"
 #include "rad_planes.h"   /* the joined scale+zero plane, for the row no shape hook can describe */
 #include "r3d_plugin.h"   /* the entry points */
+#include "r3dh_args.h"    /* libhalo's moe_gemm_w4a8i8 stored form: kW4nlTable, kW4G64Scale, R3DH_DT_MOEW4 */
 
 #include <dlfcn.h>
 #include <spawn.h>
@@ -178,7 +179,8 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_m64")
-                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_tiled");
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_tiled")
+                         || 0 == std::strcmp(k->name, "moe_gemm_w4nl");
         if (is_dense_iqr_row(k->name) || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
@@ -187,7 +189,8 @@ static void check_table() {
             if (!k->layout || !k->relayout || vocab != (k->unrelayout != nullptr))
                 fail("row '%s' lacks its packed weight hooks", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
-                   || (k->relayout && !k->layout) || k->unrelayout) {
+                   || (k->relayout && !k->layout)
+                   || (k->unrelayout && 0 != std::strcmp(k->name, "moe_gemm_w4nl"))) {
             fail("row '%s' declares a layout hook; libr3d stores weights in order", k->name);
         }
         if (!k->computes || !*k->computes || !k->shape || !*k->shape || !k->dtypes ||
@@ -2316,6 +2319,193 @@ static int build_moe_gemm_i8a8(Case& c, const RadOpSchema* s) {
     return 0;
 }
 
+/* moe_gemm_w4nl: codebook-int4 experts as the engine hands them. The case is shared by the row loop
+ * (hand 28) and check_moe_w4nl_numerics(): `h`, when given, receives the host data for a mirror.
+ * Routing is the identity: sorted[i] = i, expert e owns rows [e * T/NE, (e+1) * T/NE). */
+struct W4nlSpec { long long M, N, K, NE, TK, G, AG; const char* order; uint32_t seed; bool stacked = false; };
+struct W4nlHost {
+    std::vector<int8_t> a;                       /* [AR, K] */
+    std::vector<float> asc;                      /* [AR, K / AG] */
+    std::vector<std::vector<uint8_t>> codes, sc; /* per expert: [N * K / 2] nibbles, [N * K / G] e4m3 */
+    std::vector<std::vector<float>> tab;         /* per expert: 16 levels */
+    std::vector<float> lvl;                      /* per expert: scale.1 (libhalo's fixed 2^-13) */
+    std::vector<int32_t> sorted, off;
+};
+
+static int build_w4nl_case(Case& c, const RadOpSchema* s, const W4nlSpec& sp, W4nlHost* h)
+{
+    const long long M = sp.M, N = sp.N, K = sp.K, NE = sp.NE, TK = sp.TK, G = sp.G, AG = sp.AG;
+    const long long T = M * TK, NG = K / G, ne0 = (NE + 1) / 2, ne1 = NE / 2;
+    const bool sorted_a = std::strcmp(sp.order, "sorted") == 0;
+    const long long AR = sorted_a ? T : M;
+    if (s->n_operands != 10) { fail("moe_gemm_w4nl: the schema has %d operands, not 10",
+                                    s->n_operands); return 1; }
+    if (NE < 1 || T % NE || K % AG || K % 128 || N % 64) {
+        fail("moe_gemm_w4nl: bad geometry T %lld NE %lld K %lld AG %lld N %lld", T, NE, K, AG, N);
+        return 1;
+    }
+    c.n_p = 0;
+    const RadParam pp[] = { { "M", RAD_P_INT, M, 0, nullptr, 0.0 },
+                            { "N", RAD_P_INT, N, 0, nullptr, 0.0 },
+                            { "K", RAD_P_INT, K, 0, nullptr, 0.0 },
+                            { "n_expert", RAD_P_INT, NE, 0, nullptr, 0.0 },
+                            { "top_k", RAD_P_INT, TK, 0, nullptr, 0.0 },
+                            { "group", RAD_P_INT, 128, 0, nullptr, 0.0 },
+                            { "a_order", RAD_P_STR, 0, 0, sp.order, 0.0 },
+                            { "dtype", RAD_P_STR, 0, 0,
+                              (const char*)(G == 64 ? "w4nl64a8i8h" : "w4nl32a8i8h"), 0.0 },
+                            { "N_odd", RAD_P_INT, N, 0, nullptr, 0.0 },
+                            { "K_odd", RAD_P_INT, K, 0, nullptr, 0.0 },
+                            { "parts", RAD_P_INT, 1, 0, nullptr, 0.0 },
+                            { "a_group", RAD_P_INT, AG, 0, nullptr, 0.0 } };
+    for (const RadParam& q : pp) c.p[c.n_p++] = q;
+
+    RadEncoding enc;
+    std::memset(&enc, 0, sizeof enc);
+    rad_enc_copy_str(enc.scheme, "affine");
+    rad_enc_copy_str(enc.transform, "fwht128");
+    enc.n_planes = 4;
+    rad_enc_copy_str(enc.plane[0].role, "codes");
+    enc.plane[0].dtype = RAD_U4; enc.plane[0].kind = RAD_PLANE_TILED;
+    enc.plane[0].block[0] = 1; enc.plane[0].block[1] = 1;
+    rad_enc_copy_str(enc.plane[1].role, "scale");
+    enc.plane[1].dtype = RAD_F8E4M3; enc.plane[1].kind = RAD_PLANE_TILED;
+    enc.plane[1].block[0] = 1; enc.plane[1].block[1] = G;
+    rad_enc_copy_str(enc.plane[2].role, "scale.1");
+    enc.plane[2].dtype = RAD_F32; enc.plane[2].kind = RAD_PLANE_TILED;
+    enc.plane[2].block[0] = 0; enc.plane[2].block[1] = 0;
+    rad_enc_copy_str(enc.plane[3].role, "table");
+    enc.plane[3].dtype = RAD_F32; enc.plane[3].kind = RAD_PLANE_TABLE;
+    enc.plane[3].extent[0] = 1; enc.plane[3].extent[1] = 16;
+    const int sel_w[2] = { 0, 3 }, sel_s[2] = { 1, 2 };
+
+    W4nlHost loc;
+    W4nlHost& H = h ? *h : loc;
+    uint32_t st = sp.seed;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return (st >> 8) & 0xffffu; };
+    H.a.resize((size_t)(AR * K));
+    for (auto& x : H.a) x = (int8_t)((int)(rnd() % 255u) - 127);
+    H.asc.resize((size_t)(AR * (K / AG)));
+    for (auto& x : H.asc) x = 0.002f + (float)rnd() / 65536.0f * 0.01f;
+    H.codes.assign((size_t)NE, std::vector<uint8_t>((size_t)(N * K / 2)));
+    H.sc.assign((size_t)NE, std::vector<uint8_t>((size_t)(N * NG)));
+    H.tab.assign((size_t)NE, std::vector<float>(16));
+    H.lvl.assign((size_t)NE, 0.f);
+    for (long long e = 0; e < NE; ++e) {
+        for (auto& x : H.codes[e]) x = (uint8_t)rnd();
+        /* A normal E4M3 code (exponent field 4..11), either sign. */
+        for (auto& x : H.sc[e]) x = (uint8_t)((((rnd() % 8u) + 4u) << 3) | (rnd() & 7u) | ((rnd() & 1u) << 7));
+        for (int i = 0; i < 16; ++i) H.tab[e][i] = kW4nlTable[i];   /* the kernel's own table: the hook refuses another */
+        H.lvl[e] = kW4G64Scale;
+    }
+    H.sorted.resize((size_t)T);
+    for (long long i = 0; i < T; ++i) H.sorted[i] = (int32_t)i;
+    H.off.resize((size_t)NE + 1);
+    for (long long e = 0; e <= NE; ++e) H.off[e] = (int32_t)(e * (T / NE));
+
+    /* Each expert's stored planes: the row's own layout and relayout hooks, as the loader calls them. */
+    using LayoutFn = int (*)(const RadParam*, int, int, const RadEncoding*, const int*,
+                             const RadTensor*, int, RadLayout*);
+    using RelayoutFn = int (*)(const RadParam*, int, int, const RadEncoding*, const int*,
+                               const RadTensor*, int, void*, int64_t);
+    const LayoutFn lay = (LayoutFn)dlsym(g_h, "r3dh_rad_layout_moe_w4");
+    const RelayoutFn rel = (RelayoutFn)dlsym(g_h, "r3dh_rad_relayout_moe_w4");
+    if (!lay || !rel) { fail("moe_gemm_w4nl: the layout hooks are not exported"); return 1; }
+    auto plane = [](RadTensor& t, void* d, uint32_t dt, long long r, long long cc) {
+        t = RadTensor{};
+        t.data = d; t.dtype = dt; t.rank = 2;
+        t.shape[0] = r; t.shape[1] = cc; t.stride[1] = 1; t.stride[0] = cc;
+    };
+    std::vector<std::vector<uint8_t>> wj((size_t)NE), sj((size_t)NE);
+    for (long long e = 0; e < NE; ++e) {
+        RadTensor pw[2], ps2[2];
+        plane(pw[0], H.codes[e].data(), RAD_U4, N, K);
+        plane(pw[1], H.tab[e].data(), RAD_F32, 1, 16);
+        plane(ps2[0], H.sc[e].data(), RAD_F8E4M3, N, NG);
+        plane(ps2[1], &H.lvl[e], RAD_F32, 1, 1);
+        RadLayout lw{}, ls{};
+        if (lay(c.p, c.n_p, 2, &enc, sel_w, pw, 2, &lw) != RAD_OK ||
+            lay(c.p, c.n_p, 3, &enc, sel_s, ps2, 2, &ls) != RAD_OK || lw.bytes <= 0 || ls.bytes <= 0) {
+            fail("moe_gemm_w4nl: the layout hook refused"); return 1;
+        }
+        wj[e].assign((size_t)lw.bytes, 0);
+        sj[e].assign((size_t)ls.bytes, 0);
+        if (rel(c.p, c.n_p, 2, &enc, sel_w, pw, 2, wj[e].data(), lw.bytes) != RAD_OK ||
+            rel(c.p, c.n_p, 3, &enc, sel_s, ps2, 2, sj[e].data(), ls.bytes) != RAD_OK) {
+            fail("moe_gemm_w4nl: the relayout hook refused"); return 1;
+        }
+    }
+
+    auto put = [&](const void* src, size_t n) -> void* {
+        void* d = nullptr;
+        if (hipMalloc(&d, n ? n : 4) != hipSuccess) return nullptr;
+        c.dev.push_back(d);
+        if (src && n) (void)hipMemcpy(d, src, n, hipMemcpyHostToDevice);
+        else (void)hipMemset(d, 0, n ? n : 4);
+        return d;
+    };
+    /* A weight table of `n` entries of parity `par`, as the loader's tiers hand it: a device array
+     * of pointers (stride[0] 0, the mapped tier's shape), or one stacked buffer entry after entry
+     * (the harness's form, stride[0] the entry's element count). Logical shape [n, rows, cols]. */
+    auto tabt = [&](const std::vector<std::vector<uint8_t>>& all, int par, uint32_t dt,
+                    long long n, long long rows, long long cols) -> RadTensor {
+        RadTensor t{};
+        t.dtype = dt; t.rank = 3;
+        t.shape[0] = n; t.shape[1] = rows; t.shape[2] = cols;
+        t.stride[1] = cols; t.stride[2] = 1;
+        if (sp.stacked) {
+            const size_t eb = all[0].size();
+            std::vector<uint8_t> flat((size_t)n * eb);
+            for (long long x = 0; x < n; ++x)
+                std::memcpy(flat.data() + (size_t)x * eb, all[2 * x + par].data(), eb);
+            t.data = put(flat.data(), flat.size());
+            t.stride[0] = (long long)(eb * 8) / (dt == R3DH_DT_MOEW4 ? 4 : 8);   /* elements */
+            return t;
+        }
+        std::vector<void*> ptr;
+        for (long long x = 0; x < n; ++x)
+            ptr.push_back(put(all[2 * x + par].data(), all[2 * x + par].size()));
+        void* d = nullptr;
+        if (hipHostMalloc(&d, ptr.size() * sizeof(void*), 0) != hipSuccess) return RadTensor{};
+        c.dev.push_back(d); c.host.push_back(d);
+        std::memcpy(d, ptr.data(), ptr.size() * sizeof(void*));
+        t.data = d;
+        t.stride[0] = 0;
+        return t;
+    };
+    auto dense2 = [&](const void* src, size_t n, uint32_t dt, long long r, long long cc) {
+        RadTensor t{};
+        t.data = put(src, n); t.dtype = dt; t.rank = 2;
+        t.shape[0] = r; t.shape[1] = cc; t.stride[0] = cc; t.stride[1] = 1;
+        return t;
+    };
+    auto vec1 = [&](const void* src, size_t n, uint32_t dt, long long cnt) {
+        RadTensor t{};
+        t.data = put(src, n); t.dtype = dt; t.rank = 1; t.shape[0] = cnt; t.stride[0] = 1;
+        return t;
+    };
+    std::vector<uint16_t> hy((size_t)(T * N), 0x7fc0u);   /* bf16 NaN prefill: an unwritten row fails */
+    // The contract's order: a, a_scale, w, w_scale, sorted_tok, expert_offset, w_odd, w_odd_scale, y, split.
+    c.t[0] = dense2(H.a.data(), H.a.size(), RAD_I8, AR, K);
+    c.t[1] = dense2(H.asc.data(), H.asc.size() * 4, RAD_F32, AR, K / AG);
+    c.t[2] = tabt(wj, 0, R3DH_DT_MOEW4, ne0, N, K);
+    c.t[3] = tabt(sj, 0, RAD_F8E4M3, ne0, N, NG);
+    c.t[4] = vec1(H.sorted.data(), (size_t)T * 4, RAD_I32, T);
+    c.t[5] = vec1(H.off.data(), (size_t)(NE + 1) * 4, RAD_I32, NE + 1);
+    c.t[6] = tabt(wj, 1, R3DH_DT_MOEW4, ne1, N, K);
+    c.t[7] = tabt(sj, 1, RAD_F8E4M3, ne1, N, NG);
+    c.t[8] = dense2(hy.data(), hy.size() * 2, RAD_BF16, T, N);
+    c.t[9] = RadTensor{};   // split absent
+    return 0;
+}
+
+/* The row loop's case: Ornith-shaped but small: 4 experts, 6 tokens x top_k 4, N 128, K 256. */
+static int build_moe_gemm_w4nl(Case& c, const RadOpSchema* s)
+{
+    const W4nlSpec sp = { 6, 128, 256, 4, 4, 64, 128, "token", 0x4E4C0C0Du };
+    return build_w4nl_case(c, s, sp, nullptr);
+}
+
 static int build_moe_router_scatter(Case& c, const RadOpSchema* s) {
     const long long M = 6, NE = 48, TK = 8;
     const long long T = M * TK;
@@ -2845,7 +3035,8 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "moe_gemm_w4a8")) ? 22
         : (0 == std::strcmp(k->name, "logits_gemm_i8")) ? 25
         : (0 == std::strcmp(k->name, "moe_gemm_i8a8")) ? 26
-        : (0 == std::strcmp(k->name, "iota")) ? 27 : 2;
+        : (0 == std::strcmp(k->name, "iota")) ? 27
+        : (0 == std::strcmp(k->name, "moe_gemm_w4nl")) ? 28 : 2;
     if (hand == 2) { skip("no operand description, so no buffers to build"); return 0; }
     const RadOpSchema* s = find_schema(k->op);
     if (!s) { fail("no schema for '%s'", k->op); return 1; }
@@ -2881,6 +3072,7 @@ static int run_row(int i) {
                         : hand == 25 ? build_logits_i8(c, s)
                         : hand == 26 ? build_moe_gemm_i8a8(c, s)
                         : hand == 27 ? build_iota(c, s)
+                        : hand == 28 ? build_moe_gemm_w4nl(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
         goto launched;
@@ -6355,6 +6547,81 @@ static void check_gemm_bf16_ragged_numerics() {
 #endif
 }
 
+/* moe_gemm_w4nl by value: the experts through the row's own layout hooks, pointer-array and stacked, both scale groups (64, 32), both a_groups (128,
+ * 256), both a_orders, Ornith-shaped geometries (gate_up N 1024 / K 2048 and down N 2048 / K 512,
+ * 8 experts, top_k 8: the Qwen3.5-MoE-35B-A3B geometry, assumed) and small ones (two experts, three
+ * experts, an N tail). */
+static void check_moe_w4nl_numerics() {
+    std::printf("== moe_gemm_w4nl, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: moe_gemm_w4nl is not run");
+#else
+    auto launch = (int (*)(const RadArgs*, RadStream))dlsym(g_h, "r3dh_rad_moe_gemm_w4a8i8");
+    const RadOpSchema* s = find_schema("moe_gemm_q");
+    if (!launch || !s) { fail("moe_gemm_w4nl: entry point or moe_gemm_q schema missing"); return; }
+    //                    M  N     K     NE TK G   AG  order     seed
+    const W4nlSpec cs[] = { { 2, 1024, 2048, 8, 8, 64, 128, "token",  0xA101u },
+                            { 2, 2048,  512, 8, 8, 32, 256, "sorted", 0xA102u },
+                            { 6,  128,  256, 4, 4, 64, 256, "token",  0xA103u },
+                            { 6,  192,  384, 3, 2, 32, 128, "sorted", 0xA104u },
+                            { 3,   64,  256, 2, 2, 64, 256, "token",  0xA105u },
+                            { 4,  256,  512, 2, 4, 32, 128, "token",  0xA106u },
+                            /* the stacked-table form (stride[0] > 0), decode and prefill bands */
+                            { 2, 1024, 2048, 8, 8, 64, 128, "token",  0xA107u, true },
+                            { 6,  192,  512, 3, 2, 32, 256, "sorted", 0xA108u, true },
+                            { 40, 256,  512, 4, 4, 64, 128, "token",  0xA109u, true },
+                            { 40, 128,  256, 4, 4, 32, 256, "token",  0xA10Au } };
+    for (const W4nlSpec& sp : cs) {
+        char what[96];
+        std::snprintf(what, sizeof what, "moe_gemm_w4nl N %lld K %lld NE %lld G %lld AG %lld %s",
+                      sp.N, sp.K, sp.NE, sp.G, sp.AG, sp.order);
+        Case c;
+        W4nlHost H;
+        if (build_w4nl_case(c, s, sp, &H)) { fail("%s: the case did not build", what); continue; }
+        RadArgs a{};
+        a.t = c.t; a.n_t = 10; a.p = c.p; a.n_p = c.n_p;
+        const int rc = launch(&a, nullptr);
+        (void)hipDeviceSynchronize();
+        const long long T = sp.M * sp.TK, N = sp.N, K = sp.K, G = sp.G, AG = sp.AG, NG = K / G;
+        std::vector<uint16_t> y((size_t)(T * N));
+        (void)hipMemcpy(y.data(), c.t[8].data, y.size() * 2, hipMemcpyDeviceToHost);
+        if (rc != RAD_OK) {
+            fail("%s: the launch returned %d", what, rc);
+        } else {
+            const bool sorted_a = std::strcmp(sp.order, "sorted") == 0;
+            long long exact = 0, off1 = 0, worse = 0;
+            for (long long i = 0; i < T; ++i) {
+                const long long e = i / (T / sp.NE);
+                const long long tok = sorted_a ? i : H.sorted[i] / sp.TK;
+                for (long long n = 0; n < N; ++n) {
+                    float acc = 0.f;
+                    for (long long gi = 0; gi < NG; ++gi) {
+                        float sub = 0.f;
+                        for (long long k = gi * G; k < (gi + 1) * G; ++k) {
+                            const uint32_t code =
+                                (H.codes[e][(size_t)((n * K + k) >> 1)] >> (4 * (k & 1))) & 15u;
+                            sub += (float)H.a[(size_t)(tok * K + k)] * H.tab[e][code];
+                        }
+                        const float sa = H.asc[(size_t)(tok * (K / AG) + (gi * G) / AG)];
+                        const float sb = e4m3_to_f32(H.sc[e][(size_t)(n * NG + gi)]) * H.lvl[e];
+                        acc += sub * sa * sb;
+                    }
+                    const int dv = (int)y[(size_t)(i * N + n)] - (int)f32_to_bf16(acc);
+                    if (dv == 0) ++exact; else if (dv == 1 || dv == -1) ++off1; else ++worse;
+                }
+            }
+            const long long tot = T * N;
+            if (worse == 0 && exact * 100 >= tot * 99)
+                ok("%s: %lld/%lld bit-identical, %lld one ulp off", what, exact, tot, off1);
+            else
+                fail("%s: %lld/%lld bit-identical, %lld one ulp off, %lld worse", what, exact, tot,
+                     off1, worse);
+        }
+        for (void* d : c.dev) (void)hipFree(d);
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     /* Unbuffered stdout, so when a row dies the last line printed is the last thing that worked,
      * even when output goes to a file or pipe. */
@@ -6394,6 +6661,7 @@ int main(int argc, char** argv) {
         check_moe_numerics();
         check_moe_i8a8_numerics();
         check_router_gemm_numerics();
+        check_moe_w4nl_numerics();
         check_conv_numerics();
         check_rope_numerics();
         check_rope_table_numerics();
