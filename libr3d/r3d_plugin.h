@@ -243,7 +243,7 @@ int r3d_rad_router_gemm_topk_scatter_composed(const RadArgs* a, RadStream s);   
 /* --- r3d_router_gemm_scatter.hip: the fused row's per-instance arrival counter. */
 int r3d_router_gemm_init(const RadParam* p, int n_p, int rank, int world_size, void** out);
 void r3d_router_gemm_fini(void* instance);
-/* --- r3dh_router_gemm_scatter.hip (libhalo's): the same fused op for M = 17..64, WMMA split-K phase,
+/* --- r3dh_router_gemm_scatter.hip (libhalo's): the same fused op for M = 1..64 (m16 dot2 phase to 16 rows, WMMA split-K above),
  * one arrival counter per op instance (init/fini). `r3dh_router_m64_sk` is the split it picks. */
 extern "C" int  r3dh_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s);
 extern "C" int  r3dh_rad_router_gemm_topk_scatter_init(const RadParam* p, int n_p, int rank, int world_size, void** out);

@@ -446,7 +446,7 @@ static bool rg_m16_legal(long long K, int wv, int sk) {
  * waves (one card) in flight, else the largest legal one, then more splits while a split's slice
  * passes four 256-wide tiles (the row's streaming form, r3dh_gemm_bf16_nt_m16.hip). 0 means the
  * row has no legal split and forwards to _m64, so the fused op stays on the WMMA phase too. */
-[[maybe_unused]] static int rg_m16_sk(long long K, long long N, int wv, int sk) {
+static int rg_m16_sk(long long K, long long N, int wv, int sk) {
     if (sk > 0 && rg_m16_legal(K, wv, sk)) return sk;
     static const int ladder[] = { 1, 2, 4, 5, 8, 10, 16, 20, 32 };
     int got = 0;
@@ -518,18 +518,26 @@ extern "C" int r3dh_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) 
     if (r3dh_numel(sorted) < T) return R3DH_NO(RAD_E_SHAPE);
     if (r3dh_numel(off) < n_local + 1 || r3dh_numel(cnt) < n_local) return R3DH_NO(RAD_E_SHAPE);
 
-    /* This row serves M = 17..64 only (M <= 16 is moe_router_gemm_topk_scatter), so the WMMA phase
-     * always runs. The split is libhalo's law at its untuned defaults (wv 1, block bound 1024,
-     * unit 16; the row has no tunables): pick_sk with the router's N-tile count, the gate's with one
-     * tile. Same law as cfg_for's, which this port does not carry. */
-    if (M < 17) return R3DH_NO(RAD_E_SHAPE);
-    if (K % 16) return R3DH_NO(RAD_E_SHAPE);
+    /* The split, per phase. M <= 16 takes libhalo's m16 phase (rg_m16_phase: a wave a column of the
+     * split, v_dot2_f32_bf16, a __shfl_xor butterfly, splits summed ascending) when the m16 split
+     * law finds a legal split for the router and, with a gate, for the gate; otherwise, and for
+     * M = 17..64, the WMMA phase, whose split is pick_sk with the router's N-tile count and the
+     * gate's with one tile. This is libhalo's shim (halo_router_gemm_scatter.hip 504-534) at the
+     * row's untuned defaults (NOTUNE: wv 1, tuned sk 0), minus cfg_for, which libr3d has not. */
     const long long ntiles = (n_expert + 15) / 16;
     struct RgCfg { int sk; } cr{}, cg{};
-    cr.sk = pick_sk(ntiles, K, 16, 1, 1024);
-    if (wg) cg.sk = pick_sk(1, K, 16, 1, 1024);
-    const bool m16 = false;
-    const long long skr = 0, skg = 0;
+    bool m16 = false;
+    long long skr = 0, skg = 0;
+    if (M <= 16) {
+        skr = rg_m16_sk(K, n_expert, 1, 0);
+        skg = wg ? rg_m16_sk(K, 1, 1, 0) : 0;
+        m16 = skr > 0 && (!wg || skg > 0);
+    }
+    if (!m16) {
+        if (K % 16) return R3DH_NO(RAD_E_SHAPE);
+        cr.sk = pick_sk(ntiles, K, 16, 1, 1024);
+        if (wg) cg.sk = pick_sk(1, K, 16, 1, 1024);
+    }
     int rc = RAD_OK;
     const uint32_t mt = M <= 1 ? 1u : M <= 2 ? 2u : M <= 4 ? 4u : M <= 8 ? 8u : 16u;
     /* The instance's counter (see the arrival-counter note). Without init there is none and the

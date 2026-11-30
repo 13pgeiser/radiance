@@ -1909,10 +1909,10 @@ static const RadConstraint cRouterTopkScatter[] = { C_GE("M", 1), C_GE("n_expert
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 16), C_DIV("K", 8), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16") };
-/* The M = 17..64 band of the same op (libhalo's WMMA phase); M <= 16 stays with the row above. K % 16
+/* The same op on libhalo's kernel for M = 1..64 (m16 phase to 16 rows, WMMA above); it outranks the row above, which keeps the K % 16 == 8 shapes. K % 16
  * because a wave-matrix step is 16 deep. */
 static const RadConstraint cRouterGemmTopkScatterM64[] = {
-    C_GE("M", 17), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16") };
 static const RadConstraint cRouterSigmoid[] = { C_GE("M", 1), C_GE("n_expert", 1),
                                                 C_GE("top_k", 1), C_LE("n_expert", 512),
@@ -3141,14 +3141,14 @@ static const RadKernelInfo kKernels[] = {
   * (M <= 16) it does not overlap. The arrival counter is the op instance's (init/fini).
   */
  { "moe_router_gemm_topk_scatter_m64", "router_gemm_topk_scatter", "moe",
-  "ONE launch for M = 17..64: the router GEMM's WMMA split-K tiles, then the last-arriving "
+  "ONE launch for M = 1..64: the router GEMM (m16 dot2 phase to 16 rows, WMMA tiles above), then the last-arriving "
   "workgroup reduces them in ascending split order, runs the top-k selection and the counting "
   "sort; the shared expert's gate is one more column block",
-  "one launch; 17 <= M <= 64; K % 16; n_expert <= 512, top_k <= 32; M*top_k <= 1024; gate_b and "
+  "one launch; 1 <= M <= 64; K % 16; n_expert <= 512, top_k <= 32; M*top_k <= 1024; gate_b and "
   "gate together or not at all; an arrival counter per op instance; never chained",
-  "byte-identical to gemm_nt_bf16_m64_wmma at the same split-K (partial tiles summed ascending "
-  "from 0) followed by router_topk_scatter",
-  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  "M > 16: byte-identical to gemm_nt_bf16_m64_wmma at the same split-K (partial tiles summed ascending "
+  "from 0) followed by router_topk_scatter; M <= 16: libhalo's m16 arithmetic, NOT gemm_nt_bf16_m16's",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY + 10,
   ROW(cRouterGemmTopkScatterM64), NOTUNE,
   r3dh_rad_router_gemm_topk_scatter_init, r3dh_rad_router_gemm_topk_scatter_fini,
   r3dh_rad_router_gemm_topk_scatter,
