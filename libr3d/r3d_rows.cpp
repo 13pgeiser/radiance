@@ -2051,6 +2051,8 @@ static constexpr RadKernelInfo iqr_gate(const char* name, const RadConstraint (&
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
+    r3d_i8_gemm::iqr_m64,
+    r3d_i8_gemm::iqr_tiled,
 #endif
 
 { "ministral_rope_h64_bf16", "ministral_rope", "attn",
