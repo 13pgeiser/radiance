@@ -166,6 +166,7 @@ set(R3D_UNITS
   # router_gemm_topk_scatter as one launch: the GEMM's split partials, the last-arriving block
   # reduces, selects the top-k and sorts.
   "r3d_router_gemm_scatter|"
+  "r3dh_router_gemm_scatter|"
   # The router's F32 projection: a bf16 activation against an f32 weight, f32 out.
   "r3d_gemm_nt_f32|"
   # The group-limited sigmoid router (Ling-3.0's noaux_tc): the groups ranked by their two best
