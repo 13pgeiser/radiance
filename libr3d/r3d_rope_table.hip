@@ -14,6 +14,7 @@
 #include "r3d_args.h"
 #include "r3d_common.h"
 #include "r3d_launch.h"
+#include "r3dh_chain.h"
 #include "rad_yarn.h"
 
 #include <cmath>
@@ -57,19 +58,24 @@ __device__ __forceinline__ void r3d_rope_table_body(R3D_ROPE_TABLE_PARAMS) {
 }
 
 // The kernel around the body.
+template <class CH>
 __global__ __launch_bounds__(64)
 void r3d_rope_table_kernel(R3D_ROPE_TABLE_PARAMS) {
+  if (CH::on) r3dh_chain_wait();
   r3d_rope_table_body(POS, CS, rows, rot, den, theta, rscale, cs_f32, pos_i64, yarn);
+  if (CH::on) r3dh_chain_done();
 }
 
 static int r3d_rope_table_launch(long pos, long cs, int M, long rows, int rot, int den, float theta,
                                  float rscale, int cs_f32, int pos_i64, RadYarn yarn,
-                                 long stream) {
+                                 long stream, bool chain) {
   if (!pos || !cs) return -1;
   if (M <= 0 || rows <= 0 || rot < 2 || (rot & 1) || den <= 0) return -2;
-  R3D_KLAUNCH(r3d_rope_table_kernel, dim3((uint32_t)M), dim3(64),
-              (hipStream_t)(uintptr_t)stream, (const void*)(uintptr_t)pos,
-              (void*)(uintptr_t)cs, rows, rot, den, theta, rscale, cs_f32, pos_i64, yarn);
+#define R3D_RT(CH_) R3D_KLAUNCH(R3D_KNAME(r3d_rope_table_kernel<CH_>), dim3((uint32_t)M), dim3(64), \
+              (hipStream_t)(uintptr_t)stream, (const void*)(uintptr_t)pos,                          \
+              (void*)(uintptr_t)cs, rows, rot, den, theta, rscale, cs_f32, pos_i64, yarn)
+  if (chain && M <= 64) R3D_RT(r4dchain); else R3D_RT(HaloUnchained);   /* decode heights, as libhalo */
+#undef R3D_RT
   return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -115,6 +121,6 @@ extern "C" int r3d_rad_rope_table(const RadArgs* args, RadStream stream) {
   const int rc = r3d_rope_table_launch(
       (long)(uintptr_t)r3d_p(po), (long)(uintptr_t)r3d_wp(cs), (int)M, (long)rows, (int)rot, (int)den,
       theta, rscale, cs->dtype == RAD_F32 ? 1 : 0, po->dtype == RAD_I64 ? 1 : 0, yarn,
-      (long)stream);
+      (long)stream, r3d_geti_or(args, "chain", 0) != 0);
   return rc == 0 ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }

@@ -14,6 +14,7 @@
 #include "r3d_args.h"
 #include "r3d_common.h"
 #include "r3d_launch.h"
+#include "r3dh_chain.h"
 
 #include <cmath>
 #include <cstdint>
@@ -192,11 +193,13 @@ __device__ __forceinline__ void r3d_qk_norm_rope_gate_body(R3D_QK_NORM_ROPE_GATE
   }
 }
 
-template <int HD, int KV>
+template <int HD, int KV, class CH = HaloUnchained>
 __global__ __launch_bounds__(256)
 void r3d_qk_norm_rope_gate_kernel(R3D_QK_NORM_ROPE_GATE_PARAMS) {
+  if (CH::on) r3dh_chain_wait();
   r3d_qk_norm_rope_gate_body<HD, KV>(QG, K, QO, KO, GO, WQ, WK, CS, POS, cs_rows, nq, nkv, rot,
                                      eps, wadd, qg_pitch, k_pitch, cs_f32, pos_i64, w_f32, kvs);
+  if (CH::on) r3dh_chain_done();
 }
 #undef R3D_QK_NORM_ROPE_GATE_PARAMS
 
@@ -257,19 +260,23 @@ static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) 
   const int w_f32 = (wk->dtype == RAD_F32) ? 1 : 0;
 
   const int nh = (int)(nq + nkv);
-#define R3D_QKG_L(H)                                                                          \
-    R3D_KLAUNCH(R3D_KNAME(r3d_qk_norm_rope_gate_kernel<H, KVF>), dim3((uint32_t)M, (uint32_t)nh), \
+  /* the chained form (r3dh_chain.h) where the row resolved with `chain`, at decode heights, as libhalo's launcher */
+  const bool chain = r3d_geti_or(args, "chain", 0) != 0 && M <= 64;
+#define R3D_QKG_E(H, CH_)                                                                          \
+    R3D_KLAUNCH(R3D_KNAME(r3d_qk_norm_rope_gate_kernel<H, KVF, CH_>), dim3((uint32_t)M, (uint32_t)nh), \
                 dim3(256), (hipStream_t)(uintptr_t)stream, (const uint16_t*)r3d_p(qg),           \
                 (const uint16_t*)r3d_p(k), (uint16_t*)r3d_wp(qo), (uint16_t*)r3d_wp(ko),         \
                 (uint16_t*)r3d_wp(go), r3d_p(wq), r3d_p(wk), r3d_p(cs), r3d_p(po),               \
                 (long)cs_rows, (int)nq, (int)nkv, (int)rot, eps, wadd, (int)qg_pitch,            \
                 (int)k_pitch, cs_f32, pos_i64, w_f32, kvs)
+#define R3D_QKG_L(H) do { if (chain) R3D_QKG_E(H, r4dchain); else R3D_QKG_E(H, HaloUnchained); } while (0)
   switch (hd) {
     case 64:  R3D_QKG_L(64); break;
     case 128: R3D_QKG_L(128); break;
     default:  R3D_QKG_L(256); break;
   }
 #undef R3D_QKG_L
+#undef R3D_QKG_E
   return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
