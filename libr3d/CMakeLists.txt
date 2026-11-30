@@ -163,6 +163,7 @@ set(R3D_UNITS
   "r3dh_gdn_recurrent_update|"
   "r3dh_gemm_nt_bias|"
   "r3dh_gemm_i8a8|"
+  "r3dh_moe|"
   "r3d_gdn_gated_rmsnorm_h128|"
   "r3d_gdn_gated_norm_had_quant_i8|"
   "r3d_gdn_conv_w4_h128|"
