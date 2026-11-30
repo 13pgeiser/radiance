@@ -2066,6 +2066,12 @@ static const RadConstraint cAttnDecodeH256G6Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* attn_decode_h128_gqa4_bf16kv: libhalo's windowed gqa 4 decode over the bf16 cache; the window is a
+ * launch argument (0 = full attention), causal either way. */
+static const RadConstraint cAttnDecodeH128G4Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* attn_decode_ghq_h256_gqa{6,8}_i8: the plain rows' geometry plus gate_had_quant_i8g's
  * sigmoid-only group-128 quantiser. */
 static const RadConstraint cAttnDecodeGhqH256G6I8[] = {
@@ -3877,6 +3883,18 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_attn_decode_h256_bf16, r3d_rad_attn_decode_h256_bf16_scratch,
   nullptr, nullptr,
   r3d_shape_attn_paged },
+
+{ "attn_decode_h128_gqa4_bf16kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, split-KV (decode / draft block)",
+  "head_dim 128, 4 queries per kv head, paged block 16, q_len*gqa <= 64, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE + 5,
+  ROW(cAttnDecodeH128G4Bf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_decode_h128_gqa4_bf16, r3d_rad_attn_decode_h128_gqa4_bf16_scratch,
+  nullptr, nullptr,
+  r3d_shape_attn_paged },
+
 
 { "attn_decode_ghq_h256_gqa6_i8", "attn_paged_gate_had_quant", "attn",
   "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",

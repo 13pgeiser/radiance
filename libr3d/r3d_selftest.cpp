@@ -572,6 +572,11 @@ static void check_shapes() {
                           PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "fp8_e4m3"), PI("n_head", 32), PI("max_seqs", 8),
                           PI("max_ctx", 262144) } },
+        /* The same band over the bf16 cache (the default cache): libhalo's windowed decode. */
+        { "attn_paged", { PI("q_len", 5), PI("head_dim", 128), PI("gqa", 4), PI("block_size", 16),
+                          PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "bf16"), PI("n_head", 32), PI("max_seqs", 8),
+                          PI("max_ctx", 262144) } },
         { "row_topk", { PI("M", 1792), PI("N", 130560), PI("R", 16), PS("dtype", "bf16") } },
         { "sample_argmax", { PI("M", 2048), PI("n_vocab", 130560) } },
         { "sample_temp", { PI("M", 2048), PI("n_vocab", 130560) } },
