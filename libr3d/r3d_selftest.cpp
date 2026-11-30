@@ -138,6 +138,12 @@ static bool is_expert_iqr_row(const char* name) {
                     !std::strcmp(name, "model_moe_iqr_1280_1280_strict"));
 }
 
+/* libhalo's grouped IQR GEMM (31a): canonical expert planes need the row's layout hooks, so the row loop
+ * checks the hooks are there and skips the run; check_moe_iqr_numerics() (31a2) runs it by value. */
+static bool is_moe_gemm_iqr_row(const char* name) {
+    return name && !std::strcmp(name, "moe_gemm_iqr");
+}
+
 /* The dense IQR rows: libr3d's scalar row and the two lane-layout rows ported from libhalo (20b, 20c). Each carries
  * a layout hook set; none runs on canonical operands. */
 static bool is_dense_iqr_row(const char* name) {
@@ -182,7 +188,10 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "moe_gemm_w4nl")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_m16")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_tiled");
-        if (is_dense_iqr_row(k->name) || is_expert_iqr_row(k->name)) {
+        if (is_moe_gemm_iqr_row(k->name)) {
+            if (!k->layout || !k->relayout || !k->unrelayout)
+                fail("row '%s' lacks its packed expert hooks", k->name);
+        } else if (is_dense_iqr_row(k->name) || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
         } else if (is_head_iqr_row(k->name)) {
@@ -3015,6 +3024,10 @@ static int run_row(int i) {
     std::printf("== %s (%s)\n", k->name, k->op);
     if (is_expert_iqr_row(k->name)) {
         skip("packed expert tables require the r3d_moe_iqr_host and r3d_moe_iqr_gpu fixtures");
+        return 0;
+    }
+    if (is_moe_gemm_iqr_row(k->name)) {
+        skip("IQR expert tables need the row's relayout hooks; run by value in check_moe_iqr_numerics()");
         return 0;
     }
     if (is_head_iqr_row(k->name)) {

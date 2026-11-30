@@ -287,6 +287,18 @@ int r3dh_rad_unrelayout_moe_w4(const RadParam* p, int n_p, int operand, const Ra
                                const int* sel, const void* src, int64_t src_bytes,
                                const RadTensor* pl, int n);
 
+/* --- r3dh_moe_gemm_iqr.hip, r3dh_moe_gemm_iqr_layout.cpp: libhalo's moe_gemm_iqr (IQR experts, gfx1100 only), renamed. */
+int r3dh_rad_moe_gemm_iqr(const RadArgs* a, RadStream s);
+int64_t r3dh_rad_moe_gemm_iqr_scratch(const RadArgs* a);
+int r3dh_rad_layout_moe_iqr(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                            const int* sel, const RadTensor* pl, int n, RadLayout* out);
+int r3dh_rad_relayout_moe_iqr(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                              const int* sel, const RadTensor* pl, int n, void* dst,
+                              int64_t dst_bytes);
+int r3dh_rad_unrelayout_moe_iqr(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                const int* sel, const void* src, int64_t src_bytes,
+                                const RadTensor* pl, int n);
+
 /* --- r3d_moe_gemm_w4a4.hip: the grouped GEMM with int4-weights / int4-activation experts. */
 int r3d_rad_moe_gemm_w4a4(const RadArgs* a, RadStream s);
 int r3d_rad_dequant_w4(const RadArgs* a, RadStream s);

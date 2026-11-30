@@ -1888,6 +1888,10 @@ static const RadConstraint cIqrGateEvenWide[] = IQR_GATE_CONSTRAINTS(768, 512);
 static const RadConstraint cIqrGateOddWide[] = IQR_GATE_CONSTRAINTS(512, 768);
 static const RadConstraint cIqrGateFull[] = IQR_GATE_CONSTRAINTS(1280, 1280);
 #undef IQR_GATE_CONSTRAINTS
+static const RadConstraint cMoeGemmIqr[] = {
+    C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_GE("a_group", 128), C_LE("a_group", 256),
+};
 #endif
 static const RadConstraint cMoeGemmQW4A8[] = { C_IN("dtype", "w4a8"), C_GE("n_expert", 1),
                                                C_GE("top_k", 1) };
@@ -3300,6 +3304,20 @@ static const RadKernelInfo kKernels[] = {
  iqr_gate("model_moe_iqr_768_512_strict", cIqrGateEvenWide),
  iqr_gate("model_moe_iqr_512_768_strict", cIqrGateOddWide),
  iqr_gate("model_moe_iqr_1280_1280_strict", cIqrGateFull),
+{ "moe_gemm_iqr", "moe_gemm_q", "moe",
+  "moe_gemm_q over experts stored as IQR weights, each at its codes' width: a block serves one run "
+  "of sorted rows against a group of the expert's 16-row tiles; a run of one or two rows dots each "
+  "decoded value's hash with its activation byte (libr4d's dot path), a longer one decodes each "
+  "128-K unit once into gfx11 int8 fragments through the wave's LDS for the run's token tiles",
+  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
+  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+  "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
+  "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
+  "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cMoeGemmIqr), NOTUNE,
+  nullptr, nullptr, r3dh_rad_moe_gemm_iqr, r3dh_rad_moe_gemm_iqr_scratch,
+  r3dh_rad_layout_moe_iqr, r3dh_rad_relayout_moe_iqr, nullptr, r3dh_rad_unrelayout_moe_iqr },
 #endif
  { "moe_gemm_q_e4m3", "moe_gemm_q", "moe",
   "The grouped quantised GEMM over the model's fp8a8f32 experts: y[i] = a[sorted_tok[i]/top_k] @ "
