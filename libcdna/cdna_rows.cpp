@@ -325,6 +325,14 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       nullptr, nullptr, cdna_rad_attn_qrow_ahead_h##hd##_gqa##gqa,                             \
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged },
 
+static const RadConstraint cLoraShrink[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "bf16 f16 f32 fp8_e4m3 fp8_e5m2 i8")
+};
+static const RadConstraint cLoraExpand[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16 f16 f32")
+};
+
 /* ================================================================== the rows */
 
 static const RadKernelInfo kKernels[] = {
@@ -666,6 +674,32 @@ static const RadKernelInfo kKernels[] = {
     CDNA_ATTN_ROWS(512, 4)
     CDNA_ATTN_ROWS(512, 8)
     CDNA_ATTN_ROWS(512, 16)
+    /* Runtime LoRA (cdna_lora.hip): kept out of the replay's overlap analysis (rad_kernel_concurrent),
+     * since the core appends them behind the GEMM whose y they update. */
+    { "lora_shrink", "lora_shrink", "gemm",
+      "t = x A[slot]^T per row, base rows untouched: bf16 a on the 16x16x8 bf16 MFMA (16 rows a "
+      "wave, one pass a distinct slot, K in 32-wide chunks); other dtypes one block a row, one wave "
+      "a column, the k of a lane in order and a fixed xor butterfly over the 64 lanes",
+      "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a, a_scale and t "
+      "honoured",
+      "bf16 / f16 / f32 a, or fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; "
+      "i32 slot; f32 t",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoraShrink), NOTUNE,
+      nullptr, nullptr, cdna_rad_lora_shrink, nullptr, nullptr, nullptr, nullptr },
+    { "lora_expand_scalar", "lora_expand", "gemm",
+      "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an output, "
+      "j in order",
+      "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+      "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoraExpand), NOTUNE,
+      nullptr, nullptr, cdna_rad_lora_expand, nullptr, nullptr, nullptr, nullptr },
+    { "lora_expand_mm", "lora_expand_mm", "gemm",
+      "y += scale * (bf16(t) B[slot]^T) per row, base rows neither read nor written: the 16x16x8 "
+      "bf16 MFMA over 16-row x 64-column wave tiles, one pass a distinct slot",
+      "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+      "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoraExpand), NOTUNE,
+      nullptr, nullptr, cdna_rad_lora_expand_mm, nullptr, nullptr, nullptr, nullptr },
 };
 
 #undef CDNA_ATTN_ROWS
@@ -706,6 +740,8 @@ extern "C" int rad_kernel_concurrent(int i)
 {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
+    /* lora_*: ordered behind the GEMM whose y they update, out of the overlap analysis. */
+    if (std::strncmp(k->name, "lora_", 5) == 0) return 0;
     return k->scratch == nullptr;
 }
 

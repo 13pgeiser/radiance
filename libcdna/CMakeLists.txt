@@ -29,6 +29,7 @@ set(CDNA_UNITS
   "cdna_gemm_iqr|"
   "cdna_vae2d|"
   "cdna_attn_cross|"
+  "cdna_lora|"
 )
 
 set(CDNA_SRC "")
