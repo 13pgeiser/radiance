@@ -31978,6 +31978,21 @@ static bool ar_peer_path_ok(const std::vector<int>& devs, int world) {
     return true;
 }
 
+/* Whether this row is selected only where the driver grants peer access (device.p2p == 1). Its
+ * `_host` twin (r4d_rows.cpp, host_twins) carries the same constraints with that one flipped to 0
+ * and exchanges through pinned host memory, so it runs on a board with no peer path at all --
+ * and it is the row the selector picks there. A case gates on the row, not on the box: gating on
+ * the box skipped every 3- and 4-rank all-reduce on a p2p-off rig, the f32 exact sum the
+ * K-sharded trunk's partials need among them. */
+static bool ar_row_needs_p2p(const RadKernelInfo* row) {
+    for (int i = 0; i < row->n_constraints; ++i) {
+        const RadConstraint& c = row->constraints[i];
+        if (c.key && !std::strcmp(c.key, RAD_FACT_P2P) && c.op == RAD_C_EQ && c.ival == 1)
+            return true;
+    }
+    return false;
+}
+
 static void ar_worker(ArThread* t) {
     if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
     std::vector<RadParam> ps = {
@@ -32404,7 +32419,10 @@ static void ar_wide_rank(const Plugin& pl, const std::vector<int>& devs, const c
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (ar_row_needs_p2p(row) && !ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
     const int64_t numel = 8192;
     const std::string w = std::to_string(world);
     std::vector<ArThread> t;
@@ -32699,7 +32717,10 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (ar_row_needs_p2p(row) && !ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
     using Run = ArPatternRun;
     /* The three-rank list walks the UNEVEN split (words % 3 of 0, 1 and 2); the four- and
      * eight-rank rows cannot be given one -- cArTsExact4/cArTsExact8/cArTi8Ts4 constrain numel so
@@ -32714,8 +32735,10 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
              * 0, x 2050 is 1; 128 is 16 words (1), 24008 is 3001 (1); 20971520 the old ceiling
              * (1); 46137344, Gemma 4's feed-forward reduce at an 8192-token chunk, past it (1). */
             { "bf16", { 4194304, 128, 4196352, 24008, 4198400, 20971520, 46137344, 4194304 }, 2 },
-            /* fp32: words = numel / 4. 8196 -> 2049 (0), 4100 -> 1025 (2), 1048580 -> 262145 (2). */
-            { "fp32", { 8196, 4100, 1048580 }, 0 },
+            /* fp32: words = numel / 4. 4096 is 16384 bytes, the small message a decode-shaped
+             * reduce carries (1024 words, % 3 = 0); 8196 -> 2049 (0), 4100 -> 1025 (2), 1048580
+             * -> 262145 (2), 4 MiB, the large one. */
+            { "fp32", { 4096, 8196, 4100, 1048580 }, 0 },
         };
     } else {
         runs = {
@@ -33525,7 +33548,10 @@ static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const ch
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (ar_row_needs_p2p(row) && !ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
     /* 32768 is under the 128 KiB floor and 65544 is not whole groups (at four ranks, not whole
      * SHARD groups -- the 4-rank wire tiles numel by 128): both exact. The rest are
      * lossy: 65536 sits ON the floor (2048 groups, % 3 = 2), then 2048 x 2048 / 2049 / 2050 rows
@@ -33905,7 +33931,10 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (ar_row_needs_p2p(row) && !ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
     struct Shape { int64_t M, n, hc, top_k; const char* act; bool scratch; };
     std::vector<Shape> shapes;
     if (!want_gather) {
@@ -34502,7 +34531,10 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
         skip(name, world == 4 ? "needs 4 gfx1201 cards" : "needs 2 gfx1201 cards");
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (ar_row_needs_p2p(row) && !ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
     /* Only the four-rank P2P row ends the engine's link hold; the host twin and the two-rank rows
      * leave it alone. */
     const bool releases = world == 4 && !nm_ends_with(name, "_host");
