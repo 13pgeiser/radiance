@@ -47,6 +47,11 @@ set(R3D_UNITS
   # ops, the activations, cast, softmax, embed_lookup, gather_rows and scatter_rows, rope and
   # kv_store. This is the set the engine refuses on a card with no device kernel library.
   "r3d_model_bf16|"
+  # The int8 KV store: one workgroup a (token, head), codes and the two f16 scales in one row.
+  "r3d_kv_store_i8|"
+  # The cos/sin table a fused qk_norm_rope_gate prologue reads: one row a position, one launch a
+  # step for every layer.
+  "r3d_rope_table|"
   "r3d_rounded_rope|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
@@ -61,6 +66,8 @@ set(R3D_UNITS
   "r3d_gemm_nt_q_w2a8|"
   # The vocabulary projection at both heights: the head streamed for M <= 16, tiled above it.
   "r3d_vocab_bf16|"
+  # The vocabulary projection over an int8 head whose rows carry their own bf16 scales.
+  "r3d_logits_gemm_i8|"
   # The tiled GEMM on the wave-matrix: the compute-dual of the ALU fdot2 tile above.
   "r3d_vocab_bf16_wmma|"
   # The quantised GEMM at prefill heights.
@@ -82,6 +89,8 @@ set(R3D_UNITS
   # split-KV) and the prefill leg (a 16-token query tile staged in LDS), over a bf16 or an E4M3
   # cache. The walk is shared; the tile is what a workgroup stages once and every wave consumes.
   "r3d_attn_paged_h128|"
+  # Paged split-KV decode at head_dim 256 over the int8 KV cache, ported from libhalo (r3dh_ headers).
+  "r3d_attn_decode_h256|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
@@ -96,6 +105,7 @@ set(R3D_UNITS
   "r3d_had_quant_act_i8|"
   "r3d_gelu_mul_quant_i8|"
   "r3d_kv_len_trim|"
+  "r3d_qk_norm_rope_gate|"
   "r3d_qsa_tail_store|"
   "r3d_gated_had_quant_i8|"
   "r3d_had_quant_act_fp8|"
@@ -104,6 +114,8 @@ set(R3D_UNITS
   "r3d_had_quant_act_i8g|"
   "r3d_gated_had_quant_i8g|"
   "r3d_rmsnorm_quant_i8|"
+  "r3d_rmsnorm_had_quant_i8g|"
+  "r3d_gate_had_quant_i8g|"
   # The skinny bf16 GEMM for decode, M <= 16: one output element a lane, k ascending, so the
   # accumulation order is libref's.
   "r3d_gemm_bf16_nt_m16|"
@@ -133,6 +145,7 @@ set(R3D_UNITS
   "r3d_gdn_gated_rmsnorm_h128|"
   "r3d_gdn_gated_norm_had_quant_i8|"
   "r3d_gdn_conv_w4_h128|"
+  "r3d_gdn_conv_recurrent_update_had|"
   # GLM's per-channel KDA recurrence over the paged f32 state cache, with the speculative
   # candidate snapshots (the state in registers, no LDS).
   "r3d_kda_update|"
@@ -155,6 +168,8 @@ set(R3D_UNITS
   # The grouped w4a8 GEMM core: int8 activation x two's-complement 4-bit weight, widened to f16 and
   # run on the f16 wave-matrix, a per-(row, 128-of-K) scale fold. Phase 1: dense rows, no gather.
   "r3d_moe_gemm_w4a8|"
+  # The grouped int8 x int8 GEMM (moe_gemm_q dtype i8a8 / i8a8h): w4a8's walker, the weight already int8.
+  "r3d_moe_gemm_i8a8|"
    # The grouped w4a4 GEMM: int4 activation x two-s-complement 4-bit weight, both widened to int8
    # and run on the exact i32 wave-matrix, a per-(row, 128-of-K) scale fold.
    "r3d_moe_gemm_w4a4|"

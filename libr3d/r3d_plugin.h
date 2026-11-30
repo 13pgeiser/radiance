@@ -127,6 +127,7 @@ int r3d_rad_softmax       (const RadArgs* a, RadStream s);
 int r3d_rad_scale         (const RadArgs* a, RadStream s);
 int r3d_rad_fill          (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
+int r3d_rad_rope_table    (const RadArgs* a, RadStream s);
 int r3d_rad_ministral_rope(const RadArgs* a, RadStream s);
 int r3d_ministral_init(const RadParam* p, int n, int, int, void** out);
 void r3d_ministral_fini(void* p);
@@ -134,6 +135,7 @@ int64_t r3d_ministral_scratch(const RadArgs* a);
 int halo_rad_qk_norm_rope(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
 int r3d_rad_kv_store      (const RadArgs* a, RadStream s);
+int r3d_rad_kv_store_i8   (const RadArgs* a, RadStream s);
 int r3d_rad_embed_lookup  (const RadArgs* a, RadStream s);
 int r3d_rad_gather_rows   (const RadArgs* a, RadStream s);
 int r3d_rad_scatter_rows  (const RadArgs* a, RadStream s);
@@ -238,6 +240,9 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s);
 /* --- r3d_moe_gemm_w4a8.hip: the grouped GEMM with int4-weights / int8-activation experts. */
 int r3d_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s);
 
+/* --- r3d_moe_gemm_i8a8.hip: the grouped GEMM with int8 experts / int8 activation. */
+int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
+
 /* --- r3d_moe_gemm_w4a4.hip: the grouped GEMM with int4-weights / int4-activation experts. */
 int r3d_rad_moe_gemm_w4a4(const RadArgs* a, RadStream s);
 int r3d_rad_dequant_w4(const RadArgs* a, RadStream s);
@@ -252,6 +257,12 @@ int r3d_rad_had_quant_act_i8(const RadArgs* a, RadStream s);
 
 /* --- r3d_gelu_mul_quant_i8.hip: gelu(gate) * up, then per-row symmetric int8. */
 int r3d_rad_gelu_mul_quant_i8(const RadArgs* a, RadStream s);
+
+/* --- r3d_qk_norm_rope_gate.hip: the gated-attention QKV preamble in one pass. */
+int r3d_rad_qk_norm_rope_gate(const RadArgs* a, RadStream s);
+
+/* --- r3d_qk_norm_rope_gate.hip, with the int8 cache store folded in. */
+int r3d_rad_qk_norm_rope_gate_kv_store_i8(const RadArgs* a, RadStream s);
 
 /* --- r3d_kv_len_trim.hip: per-sequence context lengths less `trim`. */
 int r3d_rad_kv_len_trim(const RadArgs* a, RadStream s);
@@ -275,11 +286,20 @@ int r3d_rad_quant_cols_fp8(const RadArgs* a, RadStream s);
 /* --- r3d_had_quant_act_i8g.hip: a 128-wide block Hadamard, then per-group int8 (row-major). */
 int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s);
 
+/* --- r3d_gdn_conv_recurrent_update_had.hip: the decode conv + recurrent update, then the
+ * rotated int8 codes of its `o`, as the two libr3d rows behind one op. */
+extern "C" int64_t r3d_gdn_conv_recurrent_update_had_scratch(const RadArgs* a);
+extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream s);
+
 /* --- r3d_gated_had_quant_i8g.hip: a gated product, 128-wide Hadamard, then per-group int8. */
 int r3d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* --- r3d_rmsnorm_quant_i8.hip: the RMS norm and the per-row int8 quantiser, one pass. */
 int r3d_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
+/* --- r3d_rmsnorm_had_quant_i8g.hip: the RMS norm, a 128-wide Hadamard, then per-group int8. */
+int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+/* --- r3d_gate_had_quant_i8g.hip: act(gate) * x, a 128-wide Hadamard, then per-group int8. */
+int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -295,6 +315,7 @@ int r3d_shape_softmax         (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_scale           (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_fill            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_rope_table      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_store        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kda_update      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_embed_lookup    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -308,6 +329,8 @@ int r3d_shape_quant_act_fp8   (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_quant_act_i8    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_had_quant_act_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gelu_mul_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_len_trim(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_qsa_tail_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gated_had_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -317,6 +340,8 @@ int r3d_shape_quant_cols_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc
 int r3d_shape_had_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gate_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_quant_act_i8g   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gated_quant_fp8 (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_dequant         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -326,6 +351,8 @@ int r3d_shape_gemm_nt_q_mxfp4a8(const RadParam* p, int n_p, int operand, RadOpdD
 
 /* --- r3d_shapes.cpp: the fused-op, attention and sampler shape hooks --- */
 extern "C" int r3d_shape_silu_mul          (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_i8     (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_ghq_i8 (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_gemm_nt_q_gated (const RadParam*, int, int, RadOpdDesc*);
 /* r3d_gemm_nt_q_w2a8.hip: the w2a8 vocab projection's layout hook, one of the library's three
@@ -372,6 +399,20 @@ int r3d_rad_sample_dry         (const RadArgs* a, RadStream s);
 int r3d_rad_sample_ngram_ban   (const RadArgs* a, RadStream s);
 int r3d_rad_sample_mask        (const RadArgs* a, RadStream s);
 int r3d_rad_sample_logprobs    (const RadArgs* a, RadStream s);
+
+/* --- r3d_attn_decode_h256.hip: the paged split-KV decode at head_dim 256 over the int8 cache. */
+int     r3d_rad_attn_decode_h256_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_i8_scratch(const RadArgs* a);
+
+int     r3d_rad_attn_decode_h256_gqa8_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs* a);
+
+/* The gated form (attn_paged_gate_had_quant): the same rows with the gate and the rotated int8
+ * quantiser in the merge epilogue (operands 8..10: gate, codes, scales). */
+int     r3d_rad_attn_decode_ghq_h256_gqa6_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch(const RadArgs* a);
 
 /* --- r3d_attn_paged_h128.hip: the paged attention, banded on q_len. The decode kernel is
  * split-KV over the cache with one head group per workgroup; the prefill kernel stages a 16-token
@@ -422,6 +463,11 @@ extern "C" int r3d_relayout_gemm_nt_q_w2a8(const RadParam*, int, int, const RadE
  * the band the engine declares is the band kbench fills. */
 int r3d_rad_logits_gemm_bf16     (const RadArgs* a, RadStream s);
 int r3d_rad_logits_gemm_bf16_alu (const RadArgs* a, RadStream s);
+int r3d_rad_logits_gemm_i8       (const RadArgs* a, RadStream s);
+extern "C" int r3d_layout_i8_logits(const RadParam*, int, int, const RadEncoding*,
+                                    const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3d_relayout_i8_logits(const RadParam*, int, int, const RadEncoding*,
+                                      const int*, const RadTensor*, int, void*, int64_t);
 /* The head's layout hook: `output.weight` at a llama_dense_fp8 checkpoint is E4M3 codes and a bf16
  * scale per 128x128 block, stored as two container planes behind the one `lm_head` operand, and the
  * mapped tier does not place a weight a loaded library cannot read in place. Transcribed from
