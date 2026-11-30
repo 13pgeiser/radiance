@@ -187,7 +187,9 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")
                          || 0 == std::strcmp(k->name, "moe_gemm_w4nl")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_m16")
-                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_tiled");
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_tiled")
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_i8a8_halo_m16")
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_i8a8_halo_tiled");
         if (is_moe_gemm_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout)
                 fail("row '%s' lacks its packed expert hooks", k->name);

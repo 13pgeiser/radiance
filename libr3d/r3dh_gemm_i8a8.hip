@@ -468,6 +468,11 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
     const size_t smem = (size_t)M * K + (SK > 1 ? (size_t)waves * 16 * MR * 4 : 0);
+    /* The staging is M x K bytes in LDS: at M 8, K 8192 that is 64 KiB before the split partials,
+     * over gfx1100's block limit, and the launch came back hipErrorInvalidValue (device error) on a
+     * real group-128 band (N 2816 K 8192 M 8). Decline so i8_gemm falls through to the tile kernel,
+     * which needs no staging, instead of launching a block that cannot fit. */
+    if (smem >= 64u * 1024u) return -1;
     const int rotf = 1;
 #define I8VG(MR_, CH_) hipLaunchKernelGGL((r3dh_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
