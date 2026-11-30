@@ -2161,6 +2161,17 @@ static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* libhalo's windowed kernels: any q_len, causal or not, `window` a runtime field (head_dim 256 / gqa 2 and 512 / gqa 8 as Gemma 4 asks). They rank below the decode rows. */
+#define R3D_WIN_C(NAME, HD, G, KV, WMIN)                                                           \
+    static const RadConstraint NAME[] = {                                                          \
+        C_EQ("head_dim", HD), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),           \
+        C_GE("window", WMIN), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                       \
+    };
+R3D_WIN_C(cWinH256G2Bf16, 256, 2, "bf16", 0)
+R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
+R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
+R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
+#undef R3D_WIN_C
 /* attn_decode_ghq_h256_gqa{6,8}_i8: the plain rows' geometry plus gate_had_quant_i8g's
  * sigmoid-only group-128 quantiser. */
 static const RadConstraint cAttnDecodeGhqH256G6I8[] = {
@@ -4057,6 +4068,33 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_attn_qrow_decode_h256_gqa2_bf16,
   r3d_rad_attn_qrow_decode_h256_gqa2_scratch,
   nullptr, nullptr, r3d_shape_attn_paged },
+
+/* libhalo's windowed kernels (r3dh_attn_window.hip) under attn_paged and, with the same launches and constraints, under attn_paged_qrow (q at its own row pitch). The shape argument is the operand description: attn_paged's, or its int8-cache twin. */
+#define R3D_WIN_ROW(HD, G, KVN, KVS, C, KVDOC, SH)                                                    \
+{ "attn_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged", "attn",                                   \
+  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",        \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_WINDOW,                                                         \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr,                                                                                \
+  SH },                                                                          \
+{ "attn_qrow_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow", "attn",                                \
+  "paged attention reading q at its own row pitch, any window, causal or not",                    \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query (any row pitch), " KVDOC " kv cache, bf16 out, f32 partials",                        \
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,                                                                \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, r3dh_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r3dh_rad_attn_window_h##HD##_scratch,                                                             \
+  nullptr, nullptr, SH },
+R3D_WIN_ROW(256, 2, bf16kv, bf16, cWinH256G2Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
+R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
+#undef R3D_WIN_ROW
 
 { "attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",

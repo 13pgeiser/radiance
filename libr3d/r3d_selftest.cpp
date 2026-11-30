@@ -6842,7 +6842,7 @@ static void check_attn_decode_h256_i8() {
     using namespace moenum;
     auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
-    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; };
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; };
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
         { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
@@ -6879,6 +6879,19 @@ static void check_attn_decode_h256_i8() {
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
         { "attn_qrow_decode_h256_gqa2_i8", 2, 32, 1, nullptr, false, 1024 },
+        /* libhalo's windowed kernels: Gemma 4's full layers (head_dim 512, gqa 8, no window, q_len 1..9: the scalar kernel) and its sliding layers above the decode band (head_dim 256, gqa 2, window 1024, q_len 40: the wave-matrix kernel). */
+        { "attn_window_h512_gqa8_bf16kv", 8, 1, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa8_bf16kv", 8, 5, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa8_bf16kv", 8, 8, 0, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa8_i8kv", 8, 1, 1, nullptr, false, 0, 512 },
+        { "attn_window_h512_gqa8_i8kv", 8, 9, 1, nullptr, false, 0, 512 },
+        { "attn_qrow_h512_gqa8_i8kv", 8, 5, 1, nullptr, false, 0, 512 },
+        { "attn_window_h256_gqa2_bf16kv", 2, 40, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa2_bf16kv", 2, 40, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa2_i8kv", 2, 1, 1, nullptr, false, 1024, 256 },
+        { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 1024, 256 },
+        { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 0, 256 },
     };
     /* Byte differences of two device buffers, with the first mismatching byte. */
     auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {
@@ -6906,7 +6919,7 @@ static void check_attn_decode_h256_i8() {
         }
         bool gq_ok = true;
         char gq_msg[256] = {};
-        const long long hd = 256, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len,
+        const long long hd = cs.hd, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len,
                          row = cs.bf ? 2 * hd : 2 * hd + 4;
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {

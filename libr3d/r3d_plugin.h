@@ -32,6 +32,8 @@ enum {
      * prefill, as in libr4d. */
     R3D_PRIO_ATTN_DECODE  = 70,
     R3D_PRIO_ATTN_PREFILL = 60,
+    /* libhalo's windowed kernels rank below the decode and prefill legs they overlap (HALO_PRIO_ATTN_WINDOW). */
+    R3D_PRIO_ATTN_WINDOW  = 50,
 
     /* The skinny bf16 GEMM's band is M <= 16 and the tiled one's starts at M >= 16. At 16 rows the
      * skinny kernel wins: it keeps the whole weight stream in flight with one wave per row and has
@@ -509,6 +511,14 @@ int     r3d_rad_attn_qrow_decode_h256_gqa2_bf16      (const RadArgs* a, RadStrea
 int64_t r3d_rad_attn_qrow_decode_h256_gqa2_scratch   (const RadArgs* a);
 int     r3d_rad_attn_qrow_decode_h256_gqa2_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
+
+/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the two geometries Gemma 4 asks, renamed. */
+int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h256_gqa2_i8   (const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);
+int     r3dh_rad_attn_window_h512_gqa8_i8   (const RadArgs* a, RadStream s);
+int64_t r3dh_rad_attn_window_h256_scratch   (const RadArgs* a);
+int64_t r3dh_rad_attn_window_h512_scratch   (const RadArgs* a);
 
 /* The gated form (attn_paged_gate_had_quant): the same rows with the gate and the rotated int8
  * quantiser in the merge epilogue (operands 8..10: gate, codes, scales). */
