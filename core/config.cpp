@@ -801,6 +801,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    (default 1024); a shorter prompt is computed where it\n"
                 "                                    is generated",
                 &Config::handoff_min_tokens, 1, INT32_MAX),
+        opt_flag("--handoff-mixed-quant",
+                "disaggregated quantization: allow --prefill-model to serve\n"
+                "                                    a different container of the same architecture, vocabulary\n"
+                "                                    and KV/state layout (default off)",
+                &Config::handoff_mixed_quant),
 
         opt_custom("--lora", "ADAPTER",
                 "NAME=PATH: serve a LoRA adapter beside the base model\n"

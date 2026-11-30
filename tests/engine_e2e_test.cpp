@@ -2568,6 +2568,69 @@ TEST(a_prompt_prefilled_on_one_engine_and_generated_on_another_is_one_engines_an
     }
 }
 
+/* Disaggregated quantization across distinct containers (--handoff-mixed-quant, docs/DISAGG.md):
+ * two checkpoints with identical architecture, vocabulary and KV/state geometry (`qwen35` and
+ * `qwen35_spec`, different weights) are refused by default, hand off cleanly when opted in, and
+ * incompatible KV geometry (`qwen35_kv`, wider head_dim) is still unconditionally refused. */
+TEST(handoff_across_distinct_containers_requires_mixed_quant_and_still_checks_geometry) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> prompt = prompt_ids(53, 300);
+
+    auto run_pair = [&](const std::string& pre_model, const std::string& gen_model,
+                        bool mixed_quant, std::string* log_out, int64_t* cache_n_out) {
+        const std::string yaml =
+            "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+            "         debug-accept-reference-kernels: true, log: debug}\n"
+            "defaults: {max-num-seqs: 4, gpu-memory-mib: 200, num-speculative-tokens: 0,\n"
+            "           prefix-cache-mib: 64, checkpoint-interval: 64}\n"
+            "models:\n"
+            "  gen: {model: " + gen_model + ", prefill-model: pre, handoff-min-tokens: 64" +
+            (mixed_quant ? ", handoff-mixed-quant: true" : "") + "}\n"
+            "  pre: {model: " + pre_model + ", handoff-pool-mib: 64}\n";
+        Server s;
+        REQUIRE(s.start_yaml(yaml));
+        json req = completion(prompt, 16, 0.0, 0, 3);
+        req["model"] = "gen";
+        int st = 0;
+        const json r = post(s.port, "/completion", req, &st);
+        CHECK_EQ(st, 200);
+        CHECK_EQ(tokens_of(r).size(), (size_t)16);
+        *cache_n_out = timing(r, "cache_n");
+        CHECK_EQ(s.stop(), 0);
+        *log_out = s.output();
+    };
+    auto count_trips = [](const std::string& log) {
+        size_t trips = 0;
+        for (size_t at = log.find("prompt tokens computed on 'pre'"); at != std::string::npos;
+             at = log.find("prompt tokens computed on 'pre'", at + 1))
+            ++trips;
+        return trips;
+    };
+
+    /* 1. Different containers without --handoff-mixed-quant: refused with hint, falls back. */
+    std::string log_off;
+    int64_t cache_off = -1;
+    run_pair(world().qwen35, world().qwen35_spec, false, &log_off, &cache_off);
+    CHECK_EQ(count_trips(log_off), (size_t)0);
+    CHECK_EQ(cache_off, (int64_t)0);
+    CHECK(log_off.find("--handoff-mixed-quant") != std::string::npos);
+
+    /* 2. Different containers with --handoff-mixed-quant: handoff succeeds across weights. */
+    std::string log_on;
+    int64_t cache_on = -1;
+    run_pair(world().qwen35, world().qwen35_spec, true, &log_on, &cache_on);
+    CHECK_EQ(count_trips(log_on), (size_t)1);
+    CHECK(cache_on >= 236 && cache_on < 300);
+    CHECK(log_on.find("disaggregated quantization active") != std::string::npos);
+
+    /* 3. Incompatible KV geometry (qwen35_kv has wider head_dim): refused even with mixed-quant. */
+    std::string log_bad;
+    int64_t cache_bad = -1;
+    run_pair(world().qwen35_kv, world().qwen35_spec, true, &log_bad, &cache_bad);
+    CHECK_EQ(count_trips(log_bad), (size_t)0);
+    CHECK_EQ(cache_bad, (int64_t)0);
+}
+
 /* --checkpoint-slots auto, the default, sizes the snapshot store from --max-num-seqs and what the
  * retention policy keeps for a --max-model-len session (the tiny hybrid's 4096 tokens are two
  * 2048-token intervals: 2 snapshots, 3 a sequence), says so on its startup line and reports the

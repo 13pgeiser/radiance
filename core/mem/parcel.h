@@ -32,19 +32,31 @@
 
 namespace rad {
 
-/* What fixes the meaning of a parcel's bytes. Two engines whose layouts compare equal hold the
- * same model at the same tensor-parallel width, cache dtype and state shape, which is all a slot
- * and a snapshot depend on; `sig` folds in everything the sizes alone would not tell apart (each
- * rank's window in a slot, each cached group's fragment). */
+/* What fixes the meaning of a parcel's bytes. Two engines whose `geom_matches` holds share the
+ * same architecture, vocabulary, tensor-parallel width, cache dtypes, speculation state shape and
+ * per-rank KV/snapshot layout, which is all a slot and a snapshot depend on; `sig` folds in
+ * everything the sizes alone would not tell apart (architecture, dims, vocab, each rank's window
+ * in a slot, each cached group's fragment). `container_sig` identifies the container itself (path
+ * and model name); matching across different containers (disaggregated quantization) requires
+ * explicit opt-in (`mixed_quant` / --handoff-mixed-quant). */
 struct ParcelLayout {
     int64_t  slot_bytes = 0;     /* one entry: TierExec::SlotLayout::slot_bytes */
     int64_t  block_tokens = 0;   /* tokens an entry covers: PrefixCache::block_size */
     int64_t  snap_bytes = 0;     /* one snapshot, every rank's shard; 0 with no state to carry */
     uint64_t sig = 0;
+    uint64_t container_sig = 0;  /* container path + model name */
+    bool     mixed_quant = false;
 
-    bool operator==(const ParcelLayout& o) const {
+    bool geom_matches(const ParcelLayout& o) const {
         return slot_bytes == o.slot_bytes && block_tokens == o.block_tokens &&
                snap_bytes == o.snap_bytes && sig == o.sig;
+    }
+    bool matches(const ParcelLayout& o, bool allow_mixed = false) const {
+        return geom_matches(o) &&
+               (allow_mixed || container_sig == o.container_sig);
+    }
+    bool operator==(const ParcelLayout& o) const {
+        return geom_matches(o) && container_sig == o.container_sig;
     }
     bool operator!=(const ParcelLayout& o) const { return !(*this == o); }
     bool valid() const { return slot_bytes > 0 && block_tokens > 0; }

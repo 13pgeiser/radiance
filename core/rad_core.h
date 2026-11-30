@@ -1182,6 +1182,7 @@ struct Config {
     int64_t     handoff_pool_mib = 0;
     std::string prefill_model;
     int64_t     handoff_min_tokens = 1024;
+    bool        handoff_mixed_quant = false;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The

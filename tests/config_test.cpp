@@ -366,6 +366,7 @@ TEST(the_paths_and_names_reach_their_fields) {
     Config c;
     CHECK_EQ(parse({ "--radiance-home", "/rh",
                      "--weights-disk-tier",
+                     "--handoff-mixed-quant",
                      "--placement", "expert_tiered",
                      "--host", "0.0.0.0",
                      "--generation-config", "/g.json",
@@ -374,6 +375,7 @@ TEST(the_paths_and_names_reach_their_fields) {
                      "--override-chat-template", "/t.jinja" }, &c), RAD_OK);
     CHECK_EQ(c.radiance_home, std::string("/rh"));
     CHECK(c.weights_disk_tier);
+    CHECK(c.handoff_mixed_quant);
     CHECK_EQ(c.placement, std::string("expert_tiered"));
     CHECK_EQ(c.host, std::string("0.0.0.0"));
     CHECK_EQ(c.generation_config, std::string("/g.json"));
@@ -667,6 +669,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-min-tokens", { "2048" } },
+        { "--handoff-mixed-quant", {} },
         { "--prefill-model", { "pre" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },

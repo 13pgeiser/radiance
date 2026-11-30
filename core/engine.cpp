@@ -3118,12 +3118,20 @@ bool Engine::handoff_range(const std::vector<int32_t>& prompt, int64_t* from, in
 std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tokens,
                                               const ParcelLayout& want) {
     if (!parcel_pool_ || !parcel_layout_.valid()) return nullptr;
-    if (parcel_layout_ != want) {
+    if (!parcel_layout_.matches(want, want.mixed_quant)) {
         hand_.import_refused.fetch_add(1);
-        if (!take_warned_.exchange(true)) {
+        if (parcel_layout_.geom_matches(want)) {
+            if (!take_mixed_warned_.exchange(true)) {
+                RAD_WARN("handoff: the prefill and decode ends serve different containers with the "
+                         "same architecture, vocabulary and KV/state layout; set --handoff-mixed-quant "
+                         "(handoff-mixed-quant: true) on the decode end to enable disaggregated "
+                         "quantization across containers. Prompts are computed on the decode end. "
+                         "Said once.");
+            }
+        } else if (!take_warned_.exchange(true)) {
             RAD_WARN("handoff: a decode end asked for a parcel of another layout than this "
                      "prefill end's (%s a slot for %lld tokens and %s of state, here %s, %lld "
-                     "and %s): the two ends must serve the same container at the same --tp, "
+                     "and %s): the two ends must match on architecture, vocabulary, --tp, "
                      "cache dtypes, rotary scaling and state layout. Its prompts are computed "
                      "on the decode end. Said once.",
                      humanb(want.slot_bytes).c_str(), (long long)want.block_tokens,
@@ -3330,14 +3338,16 @@ void Engine::handoff_import(const Request& req) {
     const uint64_t t0 = rad_mono_ns();
     Rank& lead = *ranks_[0];
     PrefixCache& pc = lead.prefix;
-    if (!lead.tierx.enabled() || !pc.enabled() || p.layout != parcel_layout_ || !p.arena()) {
+    if (!lead.tierx.enabled() || !pc.enabled() ||
+        !parcel_layout_.matches(p.layout, cfg_.handoff_mixed_quant) || !p.arena()) {
         hand_.import_refused.fetch_add(1);
         if (!import_warned_) {
             import_warned_ = true;
             RAD_WARN("handoff: a parcel of another layout than this engine's was not taken in "
                      "(%s a slot for %lld tokens and %s of state, here %s, %lld and %s): the two "
-                     "ends must serve the same container at the same --tp, cache dtypes and "
-                     "speculation. Its prompt is computed here. Said once.",
+                     "ends must match on architecture, vocabulary, --tp, cache dtypes and "
+                     "speculation (and serve the same container unless --handoff-mixed-quant is "
+                     "set). Its prompt is computed here. Said once.",
                      humanb(p.layout.slot_bytes).c_str(), (long long)p.layout.block_tokens,
                      humanb(p.layout.snap_bytes).c_str(),
                      humanb(parcel_layout_.slot_bytes).c_str(),
@@ -3345,6 +3355,11 @@ void Engine::handoff_import(const Request& req) {
                      humanb(parcel_layout_.snap_bytes).c_str());
         }
         return;
+    }
+    if (p.layout.container_sig != parcel_layout_.container_sig && !import_mixed_noted_) {
+        import_mixed_noted_ = true;
+        RAD_INFO("handoff: disaggregated quantization active -- taking prefixes from another "
+                 "container with matching architecture, vocabulary and KV/state layout");
     }
     /* The chain is keyed by the tokens and by whatever else changes what a block holds (an
      * adapter, a control vector, a picture). The prefill end computed plain text. */

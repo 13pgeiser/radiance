@@ -354,7 +354,9 @@ private:
     std::vector<std::shared_ptr<KVParcel>> import_hold_;
     bool import_warned_ = false;
     bool import_room_warned_ = false;
+    bool import_mixed_noted_ = false;
     std::atomic<bool> take_warned_{false};
+    std::atomic<bool> take_mixed_warned_{false};
     struct HandoffCounters {
         std::atomic<int64_t> exports{0}, export_failed{0}, export_bytes{0}, export_ns{0};
         std::atomic<int64_t> imports{0}, import_entries{0}, import_bytes{0}, import_ns{0};

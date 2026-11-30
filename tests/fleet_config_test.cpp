@@ -739,4 +739,21 @@ TEST(park_and_flex_accept_documented_scalar_shorthands) {
     CHECK(refused("models:\n  a: {model: /m/a.rad, flex: maybe}\n"));
 }
 
+TEST(handoff_mixed_quant_fleet_config_parses) {
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(
+        "models:\n"
+        "  pre:\n"
+        "    model: /tmp/pre-iq8r.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  dec:\n"
+        "    model: /tmp/dec-s4.rad\n"
+        "    prefill-model: pre\n"
+        "    handoff-mixed-quant: true\n",
+        &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), (size_t)2);
+    CHECK(!fc.models[0].cfg.handoff_mixed_quant);
+    CHECK(fc.models[1].cfg.handoff_mixed_quant);
+}
+
 RAD_TEST_MAIN()

@@ -83,10 +83,15 @@ counts all of it in what it reports as pinned (`Engine::host_pinned_bytes`) and 
 its tables are placed against at bring-up.
 
 Two engines exchange parcels only when their **layouts** are equal (`ParcelLayout`): slot and
-snapshot sizes and a signature over the container's path and name, the tensor-parallel width, each
-rank's window in a slot, each cached group's fragment on each rank, both cache dtypes and the
-speculation the state is shaped for. The decode end states its layout when it asks for a parcel,
-so a mismatch is refused before the prefill end computes anything.
+snapshot sizes and a signature over the architecture, dimensions, vocabulary, resolved rotary
+scaling, tensor-parallel width, each rank's window in a slot, each cached group's fragment on each
+rank, both cache dtypes, and the stateful/windowed checkpoint layout. By default the container's path and name must also match; with
+`--handoff-mixed-quant` (`handoff-mixed-quant: true` on the decode end), two distinct containers of
+the same base model can pair (disaggregated quantization — e.g. `IQ8R` prefill on R9700 feeding
+rotated `i4`/`i3` or `IQ3R-V4` decode on MI60). Incompatible geometry, vocabulary or cache dtypes
+are still refused before the prefill end computes anything. Note that in multi-turn conversations
+under mixed quantization, each end caches its own computed tokens (§3.4), so a later turn's prefill
+computes previous assistant turns through the prefill weights rather than the decode weights.
 
 ### 3.2 The prefill end
 

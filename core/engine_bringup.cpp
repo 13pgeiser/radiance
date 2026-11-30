@@ -5356,20 +5356,38 @@ int Engine::configure_kv() {
 
                     /* ---- disaggregated prefill (docs/DISAGG.md) ----
                      * A parcel is this transfer's slots and the snapshot store's, so its layout
-                     * is theirs. The signature folds in what the sizes alone would not tell
-                     * apart: which container, the resolved rotary scaling, each rank's window in
-                     * a slot, each cached group's fragment on each rank, both cache dtypes, and
-                     * the stateful/windowed checkpoint layout on each rank. */
-                    uint64_t sig = 1469598103934665603ull;
-                    auto mix = [&](const void* v, size_t n) {
-                        const unsigned char* q = (const unsigned char*)v;
-                        for (size_t i = 0; i < n; ++i) { sig ^= q[i]; sig *= 1099511628211ull; }
+                     * is theirs. `sig` folds in strict byte and model compatibility: architecture,
+                     * dimensions, vocabulary, resolved rotary scaling, each rank's window in a
+                     * slot, each cached group's fragment on each rank, both cache dtypes, and
+                     * the stateful/windowed checkpoint layout on each rank.
+                     * `container_sig` folds in the container path and name so different containers
+                     * (disaggregated quantization) only pair with --handoff-mixed-quant. */
+                    auto mix_into = [](uint64_t& h, const void* p, size_t n) {
+                        const uint8_t* b = static_cast<const uint8_t*>(p);
+                        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
                     };
-                    auto mix_i = [&](int64_t v) { mix(&v, sizeof v); };
-                    auto mix_d = [&](double v) { mix(&v, sizeof v); };
-                    auto mix_s = [&](const std::string& v) { mix(v.data(), v.size()); mix_i(-1); };
-                    mix_s(cfg_.model);
-                    mix_s(meta_.name ? meta_.name : "");
+                    uint64_t sig = 1469598103934665603ull;
+                    auto mix_i = [&](int64_t v) { mix_into(sig, &v, sizeof v); };
+                    auto mix_d = [&](double v) { mix_into(sig, &v, sizeof v); };
+                    auto mix_s = [&](const std::string& v) {
+                        mix_into(sig, v.data(), v.size()); mix_i(-1);
+                    };
+                    mix_s(meta_.arch_id ? meta_.arch_id : "");
+                    mix_i(meta_.n_layers);
+                    mix_i(meta_.n_embd);
+                    mix_i(meta_.n_head);
+                    mix_i(meta_.n_head_kv);
+                    mix_i(meta_.head_dim);
+                    mix_i(meta_.n_vocab);
+                    if (vocab_ && vocab_->ready()) {
+                        mix_i(vocab_->n_tokens());
+                        mix_i(vocab_->bos());
+                        mix_i(vocab_->eos());
+                        for (int32_t tid = 0; tid < vocab_->n_tokens(); ++tid)
+                            mix_s(vocab_->text(tid));
+                    } else {
+                        mix_i(-2);
+                    }
                     mix_s(cfg_.kv_cache_dtype);
                     mix_s(cfg_.state_cache_dtype);
                     const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_, "");
@@ -5402,10 +5420,20 @@ int Engine::configure_kv() {
                             mix_i(gp ? (gp->zero ? 1 : 0) + (gp->replicated ? 2 : 0) : -1);
                         }
                     }
-                    parcel_layout_.slot_bytes   = slot_bytes;
-                    parcel_layout_.block_tokens = tc.block_tokens;
-                    parcel_layout_.snap_bytes   = ck_slot_bytes;
-                    parcel_layout_.sig          = sig;
+                    uint64_t c_sig = 1469598103934665603ull;
+                    auto mix_cs = [&](const std::string& v) {
+                        mix_into(c_sig, v.data(), v.size());
+                        const int64_t sep = -1;
+                        mix_into(c_sig, &sep, sizeof sep);
+                    };
+                    mix_cs(cfg_.model);
+                    mix_cs(meta_.name ? meta_.name : "");
+                    parcel_layout_.slot_bytes    = slot_bytes;
+                    parcel_layout_.block_tokens  = tc.block_tokens;
+                    parcel_layout_.snap_bytes    = ck_slot_bytes;
+                    parcel_layout_.sig           = sig;
+                    parcel_layout_.container_sig = c_sig;
+                    parcel_layout_.mixed_quant   = cfg_.handoff_mixed_quant;
                     if (cfg_.handoff_pool_mib > 0) {
                         auto pool = std::make_shared<ParcelPool>();
                         const int64_t parcels = ParcelPool::parcels_for(cfg_.max_seqs);
