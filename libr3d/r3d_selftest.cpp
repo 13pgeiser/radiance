@@ -6842,7 +6842,7 @@ static void check_attn_decode_h256_i8() {
     using namespace moenum;
     auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
-    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; };
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; };
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
         { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
@@ -6868,6 +6868,17 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa8_bf16kv", 8, 8, 0, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 20, 1, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 60, 1, nullptr, true },
+        /* Gemma 4's sliding layers: head_dim 256, gqa 2, window 1024 (context 2500 reaches past it, 100 does not), the bf16 and int8 caches, plain and q-pitched rows. */
+        { "attn_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
+        { "attn_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
+        { "attn_decode_h256_gqa2_bf16kv", 2, 32, 1, nullptr, true, 1024 },
+        { "attn_decode_h256_gqa2_bf16kv", 2, 4, 1, nullptr, true, 0 },
+        { "attn_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
+        { "attn_decode_h256_gqa2_i8", 2, 32, 1, nullptr, false, 1024 },
+        { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
+        { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
+        { "attn_qrow_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
+        { "attn_qrow_decode_h256_gqa2_i8", 2, 32, 1, nullptr, false, 1024 },
     };
     /* Byte differences of two device buffers, with the first mismatching byte. */
     auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {
@@ -6922,7 +6933,7 @@ static void check_attn_decode_h256_i8() {
             std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
             for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);  /* a permutation */
             std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", cs.gqa),
-                                        pi("block_size", bs), pi("causal", cs.causal), pi("window", 0),
+                                        pi("block_size", bs), pi("causal", cs.causal), pi("window", cs.window),
                                         pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
                                         ps("q_dtype", "bf16"), ps("kv_dtype", cs.bf ? "bf16" : "i8"),
                                         RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale } };
@@ -6959,9 +6970,10 @@ static void check_attn_decode_h256_i8() {
                 for (long long h = 0; h < nh; ++h) {
                     const long long kh = h / cs.gqa;
                     const long long last = cs.causal ? ctx - ql + r : ctx - 1;   /* the last key it sees */
+                    const long long lo = cs.window > 0 && cs.causal ? std::max(0LL, last - cs.window + 1) : 0;   /* a key j is visible when last - j < window */
                     std::vector<double> sc((size_t)(last + 1));
                     double mx = -1e300;
-                    for (long long j = 0; j <= last; ++j) {
+                    for (long long j = lo; j <= last; ++j) {
                         const double* c; const double ks = code_scale(j, kh, 0, &c);
                         double d = 0;
                         for (long long e = 0; e < hd; ++e)
@@ -6971,7 +6983,7 @@ static void check_attn_decode_h256_i8() {
                     }
                     double sum = 0;
                     std::vector<double> acc((size_t)hd, 0.0);
-                    for (long long j = 0; j <= last; ++j) {
+                    for (long long j = lo; j <= last; ++j) {
                         const double* c; const double vs = code_scale(j, kh, 1, &c);
                         const double w = std::exp(sc[(size_t)j] - mx);
                         sum += w;

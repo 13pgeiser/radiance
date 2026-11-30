@@ -1594,3 +1594,47 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs* a, RadStream 
     if (gqrc != RAD_OK) return gqrc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
 }
+
+/* ---- Gemma 4's sliding-window layers: head_dim 256, 2 queries per KV head, paged block 16, window a launch
+ * argument (0 = full attention), q_len * gqa <= 64 (q_len <= 32). WIN = 1 picks the windowed split law and
+ * compiles the window walk in. libhalo's entries are halo_attn_paged_h256_gqa2.hip:124-187; the bf16 and
+ * int8 caches only (no E4M3 leg, no tree form: Gemma asks neither). attn_qrow_* read q at its own row
+ * pitch (O_QLD, q_pitched), the sliding layers' q where a fused q|k|v projection left it. */
+#define A_GQA2 2
+
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa2_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a);
+}
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa2_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a, A_I8_ROW);
+}
+extern "C" int r3d_rad_attn_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1, 1>(&r, (hipStream_t)s);
+}
+extern "C" int r3d_rad_attn_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0, 1>(&r, (hipStream_t)s);
+}
+extern "C" int64_t r3d_rad_attn_qrow_decode_h256_gqa2_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a, 0, 1, true);
+}
+extern "C" int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a, A_I8_ROW, 1, true);
+}
+extern "C" int r3d_rad_attn_qrow_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a, &r, 0, 1, true);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT | O_QLD, 1, 1>(&r, (hipStream_t)s);
+}
+extern "C" int r3d_rad_attn_qrow_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT, 1>(a, &r, A_I8_ROW, 1, true);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA2, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8 | O_QLD, 0, 1>(&r, (hipStream_t)s);
+}

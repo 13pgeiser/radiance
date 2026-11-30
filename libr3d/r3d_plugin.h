@@ -500,6 +500,16 @@ int64_t r3d_rad_attn_decode_h128_gqa4_bf16_scratch(const RadArgs* a);
 int     r3d_rad_attn_prefill_h256_gqa8_bf16       (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_prefill_h256_gqa8_bf16_scratch(const RadArgs* a);
 
+/* --- the windowed decode at head_dim 256, 2 queries per KV head (Gemma 4's sliding layers); qrow reads q at its own pitch. */
+int     r3d_rad_attn_decode_h256_gqa2_bf16           (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa2_scratch        (const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa2_i8             (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa2_i8_scratch     (const RadArgs* a);
+int     r3d_rad_attn_qrow_decode_h256_gqa2_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_qrow_decode_h256_gqa2_scratch   (const RadArgs* a);
+int     r3d_rad_attn_qrow_decode_h256_gqa2_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
+
 /* The gated form (attn_paged_gate_had_quant): the same rows with the gate and the rotated int8
  * quantiser in the merge epilogue (operands 8..10: gate, codes, scales). */
 int     r3d_rad_attn_decode_ghq_h256_gqa6_i8        (const RadArgs* a, RadStream s);

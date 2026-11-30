@@ -1286,6 +1286,10 @@ static const RadOpSchema kSchemas[] = {
            "`seqused` its length. `gqa` is the head ratio; `causal` and `window` are the mask; "
            "`scale` is 1/sqrt(head_dim) unless the graph says otherwise. k_descale and v_descale "
            "come with an fp8 cache, cu_seqlens with a packed prefill."),
+    SCHEMA("attn_paged_qrow", pAttnPaged, oAttnPaged,
+           "attn_paged, parameter for parameter and value for value, with q read at its own row "
+           "pitch: a column slice of a wider row -- the q part of a fused [q|k|v] projection -- read "
+           "where it lies rather than lifted into a dense block first."),
     SCHEMA("attn_paged_gate_had_quant", pAttnPagedGhq, oAttnPagedGhq,
            "attn_paged followed by gate_had_quant_i8g over its output, in the split-KV merge: each "
            "merged (token, head) row is gated (sigmoid), the product rounded to bf16 and written "
@@ -2148,6 +2152,14 @@ static const RadConstraint cAttnDecodeH256G6Bf16[] = {
 static const RadConstraint cAttnDecodeH128G4Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH256Gqa2I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* attn_decode_ghq_h256_gqa{6,8}_i8: the plain rows' geometry plus gate_had_quant_i8g's
  * sigmoid-only group-128 quantiser. */
@@ -4000,6 +4012,51 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_attn_decode_h256_gqa8_bf16, r3d_rad_attn_decode_h256_gqa8_bf16_scratch,
   nullptr, nullptr,
   r3d_shape_attn_paged },
+
+{ "attn_decode_h256_gqa2_i8", "attn_paged", "attn",
+  "paged causal attention with a sliding window, split-KV (decode / verify)",
+  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256Gqa2I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_decode_h256_gqa2_i8, r3d_rad_attn_decode_h256_gqa2_i8_scratch,
+  nullptr, nullptr,
+  r3d_shape_attn_paged_i8 },
+
+{ "attn_decode_h256_gqa2_bf16kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, split-KV (decode / verify)",
+  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256Gqa2Bf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_decode_h256_gqa2_bf16, r3d_rad_attn_decode_h256_gqa2_scratch,
+  nullptr, nullptr,
+  r3d_shape_attn_paged },
+
+{ "attn_qrow_decode_h256_gqa2_i8", "attn_paged_qrow", "attn",
+  "paged attention reading q at its own row pitch, sliding window, split-KV (decode / verify)",
+  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query (any row pitch, a multiple of 4), i8 kv cache (int8 K and V, one f16 scale each per token and head), "
+  "bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256Gqa2I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_qrow_decode_h256_gqa2_i8,
+  r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch,
+  nullptr, nullptr, r3d_shape_attn_paged_i8 },
+
+{ "attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
+  "paged attention reading q at its own row pitch, sliding window, split-KV (decode / verify)",
+  "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, "
+  "window taken from the launch argument (0 = full attention)",
+  "bf16 query (any row pitch, a multiple of 4), bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256Gqa2Bf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_qrow_decode_h256_gqa2_bf16,
+  r3d_rad_attn_qrow_decode_h256_gqa2_scratch,
+  nullptr, nullptr, r3d_shape_attn_paged },
 
 { "attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",
