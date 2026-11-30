@@ -178,8 +178,6 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")
-                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_m64")
-                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_tiled")
                          || 0 == std::strcmp(k->name, "moe_gemm_w4nl")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_m16")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_tiled");

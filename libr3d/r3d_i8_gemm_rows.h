@@ -33,43 +33,13 @@ inline constexpr RadKernelInfo native{
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, native_constraints, std::size(native_constraints), nullptr, 0, nullptr,
     nullptr, nullptr, r3d_rad_gemm_nt_q_i8a8, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_i8a8};
 
-inline constexpr RadConstraint native_iq8r_constraints[]{
-    {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 256}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 64},
-    {"K", RAD_C_GE, 256}, {"K", RAD_C_DIV, 256}, {"N", RAD_C_GE, 16}, {"N", RAD_C_DIV, 16}};
-inline constexpr RadKernelInfo native_iq8r{
-    "gemm_nt_q_iq8r_m64", "gemm_nt_q", "gemm",
-    "gemm_nt_q_i8a8 at IQ8R's group: one scale per 256 of K on both sides, so the wave's int32 "
-    "sums run over two 128-K units and fold once",
-    "group 256, dtype i8a8h, M <= 64, K a multiple of 256, N a multiple of 16; a wave is a "
-    "16-column tile over one or two 16-row tiles, weight read from global",
-    "I8 a row-major with an f32 scale per (row, 256 of K) (had_quant_act_i8g's at group 256), "
-    "rotated I8 b with a bf16 scale per (row, 256 of K), bf16 y; the 256-K sub-sum is an exact "
-    "integer under 2^24, folded once as quant_dot's, so the row is bit-identical to the reference",
-    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, native_iq8r_constraints, std::size(native_iq8r_constraints), nullptr, 0, nullptr,
-    nullptr, nullptr, r3d_rad_gemm_nt_q_i8a8, nullptr, r3d_layout_gemm_q_iq8r_weight, r3d_relayout_gemm_q_iq8r_weight, r3d_shape_gemm_nt_q_i8a8};
-
-inline constexpr RadConstraint native_iq8r_tiled_constraints[]{
-    {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 256}, {"M", RAD_C_GE, 65},
-    {"K", RAD_C_GE, 256}, {"K", RAD_C_DIV, 256}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128}};
-inline constexpr RadKernelInfo native_iq8r_tiled{
-    "gemm_nt_q_iq8r_tiled", "gemm_nt_q", "gemm",
-    "gemm_nt_q_i8a8's 128x128 LDS tile at IQ8R's group: one scale per 256 of K on both sides, so "
-    "the tile's int32 sums run over two 128-K units and fold once",
-    "group 256, dtype i8a8h, M from 65: wave-matrix kernel up to 127 rows, the 128x128 LDS tile "
-    "from 128; K a multiple of 256, N a multiple of 128",
-    "I8 a row-major with an f32 scale per (row, 256 of K) (had_quant_act_i8g's at group 256), "
-    "rotated I8 b with a bf16 scale per (row, 256 of K), bf16 y; the 256-K sub-sum is an exact "
-    "integer under 2^24, folded once as quant_dot's, so the row is bit-identical to the reference",
-    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, native_iq8r_tiled_constraints, std::size(native_iq8r_tiled_constraints), nullptr, 0, nullptr,
-    nullptr, nullptr, r3d_rad_gemm_nt_q_i8a8, nullptr, r3d_layout_gemm_q_iq8r_weight, r3d_relayout_gemm_q_iq8r_weight, r3d_shape_gemm_nt_q_i8a8};
-
 
 /* ---- libhalo's IQ8R rows (r3dh_gemm_i8a8.hip, r3dh_i8_layout.cpp) -------------------------------------
  *
  * The same int8 kernels at IQ8R's group, over the weight in libhalo's stored form: codes in the
  * 64-byte fragment order (tag r4d.i8h.w.frag64), one bf16 scale per (row, 256 of K) in tile-major
- * order (r4d.iq8r.s.t16; the product of IQ8R's two scale levels, rounded once). They outrank the two
- * libr3d IQ8R rows above (60), which cover no shape these two do not, so one weight has one stored
+ * order (r4d.iq8r.s.t16; the product of IQ8R's two scale levels, rounded once). They are the only IQ8R rows (the earlier
+ * adapted libr3d rows were dropped: they served no shape these two do not), so one weight has one stored
  * form in every band. The hooks write and read BOTH weight operands (b, b_scale); no unrelayout and no
  * operand description (the selftest's generic cases feed canonical planes, these rows read the stored
  * form: gemm_nt_q is checked by value through rad-kbench, which runs the layout hooks). */

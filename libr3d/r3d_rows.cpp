@@ -3568,8 +3568,6 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w8a8 },
 
     r3d_i8_gemm::native,
-    r3d_i8_gemm::native_iq8r,
-    r3d_i8_gemm::native_iq8r_tiled,
     r3d_i8_gemm::halo_iq8r_m16,
     r3d_i8_gemm::halo_iq8r_tiled,
 
