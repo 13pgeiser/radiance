@@ -223,6 +223,9 @@ extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
  * residual epilogue, C = res + act(A @ W^T + bias), three RNE roundings in the store. --- */
 extern "C" int r3dh_rad_gemm_nt_bias(const RadArgs* a, RadStream s);
 
+/* --- r3dh_rope_axial.hip (libhalo's): rope at mode axial over [C, M] component-major positions. */
+extern "C" int r3dh_rad_rope_axial(const RadArgs* a, RadStream s);
+
 /* --- r3d_kda_update.hip: GLM's per-channel KDA recurrence at decode and prefill, over the
  * paged f32 state cache, with the speculative candidate snapshots. */
 int r3d_rad_kda_update(const RadArgs* a, RadStream s);

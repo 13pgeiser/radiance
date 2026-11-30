@@ -4983,8 +4983,8 @@ static void check_gated_had_g128_numerics() {
         if (nq || nsc || dyb)
             fail("%s: product %lld off > 1 ulp (first %lld), codes %lld (first %lld), scales %lld "
                  "(first %lld)", what, dyb, fy, nq, fq, nsc, fsc);
-        else ok("%s: product within 1 ulp of libref silu_mul, codes and scales byte-identical to "
-                "libref had_quant_act_i8g", what);
+        else ok("%s: product within 1 ulp of libr3d silu_mul, codes and scales byte-identical to "
+                "libr3d had_quant_act_i8g", what);
     }
     {   /* the 128 row takes n == 128; group 256 is gated_had_quant_iq8r's, so this row refuses it */
         const long long m2 = 2, n2 = 256;
@@ -5000,6 +5000,112 @@ static void check_gated_had_g128_numerics() {
         const int rret = k->launch(&a, nullptr);
         if (rret == 0) fail("group 256 was accepted");
         else ok("group 256 refused");
+    }
+#endif
+}
+
+/* ---- rope at mode axial (the vision tower's 2-D rotary, head_dim 72), by value ---------------------
+ * The row rope_axial_bf16 against libref's `rope` at mode axial: [2, M] component-major positions
+ * (row m / 7, column m % 7 + m * 3 % 11), `sections` "18 18" contiguous, each section on its own
+ * ladder theta^(-2j/(2*s_c)), neox pairing over the full 72-wide heads. The row takes the ladder
+ * from powf per pair, the reference from its host ladder, so the tolerance is 2e-3 (rope's bench
+ * tolerance). The V heads must not move. The last case is [M] positions: every component is that
+ * one, and the unit reads it as neox. */
+static void check_rope_axial_numerics() {
+    std::printf("== rope, mode axial, by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: rope axial is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "rope_axial_bf16")) k = r;
+    }
+    if (!k || !k->launch) { fail("rope_axial_bf16 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* q = ra(i);
+        if (q && q->op && !std::strcmp(q->op, "rope") && q->launch) rk = q;
+    }
+    if (!rk) { skip("the reference declares no rope launch"); dlclose(h); return; }
+
+    struct Case { long long M, n_head, nkv; bool multi; };
+    const Case cases[] = { { 37, 16, 16, true }, { 2049, 16, 16, true },
+                           { 37, 4, 2, true },    { 37, 16, 16, false } };
+    const long long hd = 72, rot = 72;
+    for (const Case& c : cases) {
+        const long long row = (c.n_head + 2 * c.nkv) * hd;
+        const long long n_rope = c.n_head + c.nkv;
+        char what[160];
+        std::snprintf(what, sizeof(what),
+                      "rope_axial_bf16 M %lld head_dim 72 n_head %lld n_head_kv %lld sections "
+                      "\"18 18\", %s", c.M, c.n_head, c.nkv,
+                      c.multi ? "[2, M] positions" : "[M] positions");
+        std::vector<uint16_t> x((size_t)(c.M * row));
+        for (long long i = 0; i < c.M * row; ++i) {
+            float v = (float)(((i * 5) % 17) - 8) / 9.0f;
+            if (i % 13 == 0) v *= 4.0f;
+            x[(size_t)i] = f32_to_bf16(v);
+        }
+        std::vector<int32_t> pos((size_t)(c.multi ? 2 * c.M : c.M));
+        for (long long m = 0; m < c.M; ++m) {
+            if (c.multi) {
+                pos[(size_t)m] = (int32_t)(m / 7);
+                pos[(size_t)(c.M + m)] = (int32_t)(m % 7 + (m * 3) % 11);
+            } else {
+                pos[(size_t)m] = (int32_t)(m / 7);
+            }
+        }
+        std::vector<RadParam> p = { pi("M", c.M), pi("head_dim", hd), pi("n_head", c.n_head),
+                                    pi("n_head_kv", c.nkv),
+                                    RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, 10000.0 },
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
+                                    ps("mode", "axial"), ps("sections", "18 18"),
+                                    pi("rotary_dim", rot) };
+        Dev d1, d2;
+        RadTensor t1[2] = { dense(d1.put(x.data(), x.size() * 2), RAD_BF16, c.M, row),
+                            c.multi ? dense(d1.put(pos.data(), pos.size() * 4), RAD_I32, 2, c.M)
+                                    : vec(d1.put(pos.data(), pos.size() * 4), RAD_I32, c.M) };
+        RadTensor t2[2] = { dense(d2.put(x.data(), x.size() * 2), RAD_BF16, c.M, row),
+                            c.multi ? dense(d2.put(pos.data(), pos.size() * 4), RAD_I32, 2, c.M)
+                                    : vec(d2.put(pos.data(), pos.size() * 4), RAD_I32, c.M) };
+        RadArgs a1{ t1, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int ret = k->launch(&a1, nullptr);
+        hipDeviceSynchronize();
+        if (ret != 0) { fail("%s: the row returned %d", what, ret); continue; }
+        RadArgs a2{ t2, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = rk->launch(&a2, nullptr);
+        if (rret != 0) { fail("%s: the reference returned %d", what, rret); break; }
+        std::vector<uint16_t> got(x.size()), want(x.size());
+        hipMemcpy(got.data(), t1[0].data, got.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(want.data(), t2[0].data, want.size() * 2, hipMemcpyDeviceToHost);
+        std::vector<double> ref;
+        std::vector<uint16_t> y;
+        for (long long m = 0; m < c.M; ++m) {
+            const size_t base = (size_t)(m * row);
+            for (long long e = 0; e < n_rope * hd; ++e) {
+                ref.push_back(bf16_to_f32(want[base + e]));
+                y.push_back(got[base + e]);
+            }
+        }
+        compare(what, ref, y, 2e-3);
+        long long v_moved = 0;
+        for (long long m = 0; m < c.M; ++m) {
+            const size_t base = (size_t)(m * row + n_rope * hd);
+            for (long long e = 0; e < c.nkv * hd; ++e) v_moved += got[base + e] != x[base + e];
+        }
+        if (v_moved) fail("%s: %lld values of the V heads moved", what, v_moved);
+        else ok("%s: the V heads byte for byte", what);
     }
     dlclose(h);
 #endif
@@ -7592,6 +7698,7 @@ int main(int argc, char** argv) {
         check_chan_affine_numerics();
         check_gemm_nt_bias_numerics();
         check_rope_mc_numerics();
+        check_rope_axial_numerics();
     check_attn_depth();
     check_attn_decode_h256_i8();
         check_i8a8_numerics();

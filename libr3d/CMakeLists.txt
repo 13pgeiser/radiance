@@ -52,6 +52,8 @@ set(R3D_UNITS
   # The cos/sin table a fused qk_norm_rope_gate prologue reads: one row a position, one launch a
   # step for every layer.
   "r3d_rope_table|"
+  # rope at mode axial (the vision tower's 2-D rotary), libhalo's kernel (r3dh_ headers).
+  "r3dh_rope_axial|"
   "r3d_rounded_rope|"
   # Integer index sequences: iota's arithmetic range over i32 elements.
   "r3d_index_ops|"

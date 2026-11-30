@@ -1684,6 +1684,7 @@ static const RadConstraint cRopeTable[] = { C_GE("rot", 2), C_DIV("rot", 2) };
  * positions, which is neox. `sections` is optional and not constrained, so a band that leaves it out
  * still resolves here (as `rotary_dim` above). */
 static const RadConstraint cRopeMc[] = { C_IN("mode", "mrope imrope"), C_DIV("head_dim", 2) };
+static const RadConstraint cRopeAxial[] = { C_IN("mode", "axial"), C_DIV("head_dim", 2) };
 
 /* rope's scratch: the frequency ladder, head_dim/2 floats, built once a launch (rope_inv_kernel). */
 static int64_t r3d_rope_scratch(const RadArgs* a) {
@@ -2466,6 +2467,17 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRopeMc), NOTUNE,
   r3d_rad_rope_mc_init, r3d_rad_rope_fini, r3d_rad_rope_mc, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
+/* rope at mode axial: the vision tower's 2-D rotary over [C, M] component-major positions. */
+{ "rope_axial_bf16", "rope", "attn",
+  "rotary positions applied in place to a fused qkv row, mode axial: [C, M] component-major positions, "
+  "`sections` contiguous, each on its own ladder (a 2-D vision rotary)",
+  "head_dim even; rotary_dim optional and even; `sections` summing to rot/2, at most three; with [M] "
+  "positions it is neox; one thread a pair, the ladder from powf per pair (libhalo's kernel), the position "
+  "divided by `scale`; yarn and llama3 leave the unit's own refusals",
+  "bf16 qkv in place, i32 positions, fp32 angles",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cRopeAxial), NOTUNE,
+  nullptr, nullptr, r3dh_rad_rope_axial, nullptr, nullptr, nullptr, r3d_shape_rope },
 
 { "kv_store_bf16", "kv_store", "attn",
   "K and V into a paged cache at the slot mapping, bf16 to bf16",
