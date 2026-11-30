@@ -1762,6 +1762,10 @@ static const RadConstraint cQkNormRopeGateKvI8[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
     C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
 };
+static const RadConstraint cQkNormRopeGateKvBf16[] = {
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+    C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
+};
 static const RadConstraint cPrefetch[] = { C_GE("bytes", 1) };
 static const RadConstraint cKvLenTrim[] = { C_GE("max_seqs", 1), C_LE("max_seqs", 64) };
 static const RadConstraint cQsaTailStore[] = { C_IN("dtype", "bf16"), C_GE("seqs", 1) };
@@ -2663,6 +2667,16 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cQkNormRopeGateKvI8), NOTUNE,
   nullptr, nullptr, r3d_rad_qk_norm_rope_gate_kv_store_i8, nullptr, nullptr, nullptr,
+  r3d_shape_qk_norm_rope_gate_kv_store },
+
+{ "qk_norm_rope_gate_kv_store_bf16", "qk_norm_rope_gate_kv_store", "attn",
+  "qk_norm_rope_gate, and kv_store into a bf16 paged cache from the same launch",
+  "qk_norm_rope_gate's shapes; cache exactly [n_blocks, kv_heads, block_size, 2*head_dim] and "
+  "one slot a row; a negative or out-of-range slot stores nothing",
+  "bf16 in and out, bf16 cache, i32 slot mapping",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cQkNormRopeGateKvBf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_qk_norm_rope_gate_kv_store_bf16, nullptr, nullptr, nullptr,
   r3d_shape_qk_norm_rope_gate_kv_store },
 
 { "kv_len_trim_i32", "kv_len_trim", "kv",

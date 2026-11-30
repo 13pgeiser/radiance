@@ -307,6 +307,8 @@ int r3d_rad_qk_norm_rope_gate(const RadArgs* a, RadStream s);
 
 /* --- r3d_qk_norm_rope_gate.hip, with the int8 cache store folded in. */
 int r3d_rad_qk_norm_rope_gate_kv_store_i8(const RadArgs* a, RadStream s);
+/* --- r3d_qk_norm_rope_gate.hip, with the bf16 cache store folded in. */
+int r3d_rad_qk_norm_rope_gate_kv_store_bf16(const RadArgs* a, RadStream s);
 /* --- r3d_prefetch.hip: read a weight's leading bytes into the on-die cache (writes nothing). */
 int r3d_rad_prefetch(const RadArgs* a, RadStream s);
 
