@@ -53,6 +53,12 @@ set(R3D_UNITS
   # step for every layer.
   "r3d_rope_table|"
   "r3d_rounded_rope|"
+  # Integer index sequences: iota's arithmetic range over i32 elements.
+  "r3d_index_ops|"
+  # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.
+  "r3d_prefetch|"
+  # The per-channel affine from two parameter lists (a latent denormalisation).
+  "r3d_chan_affine|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
   "r3d_sample_pre_f32|"
@@ -142,6 +148,7 @@ set(R3D_UNITS
   "r3dh_gdn_kkt_solve|"
   "r3dh_gdn_chunk_scan|"
   "r3dh_gdn_recurrent_update|"
+  "r3dh_gemm_nt_bias|"
   "r3d_gdn_gated_rmsnorm_h128|"
   "r3d_gdn_gated_norm_had_quant_i8|"
   "r3d_gdn_conv_w4_h128|"

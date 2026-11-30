@@ -186,6 +186,25 @@ int r3d_shape_act_mul(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     return binary_shape(p, n_p, operand, out);
 }
 
+/* mul_weight: y = x * w, `w` one element with `scalar`, else one row of n (a per-channel gain). The
+ * weight's dtype is the activation's, as libref describes it. */
+int r3d_shape_mul_weight(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t wn = gi(p, n_p, "scalar", 0) ? 1 : n;
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, 1, wn), opd(D, M, n) };  /* x, w, y */
+    R3D_PICK(list);
+}
+
+/* chan_affine: y = x * mul[c] + add[c] per channel c < n, the lists string params. Both operands
+ * are [M, n] of the one dtype. */
+int r3d_shape_chan_affine(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n) };  /* x, y */
+    R3D_PICK(list);
+}
+
 /* x -> y, one dtype to another. Operand dtypes come from `from` and `to`; an unparseable spelling
  * falls back to f32, the widest it could mean. */
 int r3d_shape_cast(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -238,6 +257,15 @@ int r3d_shape_fill(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
 /* ==================================================================== the model's odds and ends
  *  r3d_model_bf16.hip
  */
+
+/* The cu_seqlens of n equal sequences: a one-element device length, drawn bounded so the row loop
+ * hands the kernel a length that indexes a real sequence. */
+int r3d_shape_cu_repeat(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    if (M <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd_idx(1, 1000), opd((uint32_t)RAD_I32, M) };  /* len, y */
+    R3D_PICK(list);
+}
 
 /* In-place rotary over a fused qkv row: n_head q heads, then n_head_kv each of k and v. Positions
  * are drawn over the row count; positions contiguous from an arbitrary start are a hand case,
@@ -618,6 +646,16 @@ int r3d_shape_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
     const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, K), opd((uint32_t)RAD_F32, N, K),
                                 opd((uint32_t)RAD_F32, M, N) };   /* a, b, y */
+    R3D_PICK(list);
+}
+
+/* y[M,N] = res + act(a[M,K] @ b[N,K]^T + bias[N]): the schema's five operands, `res` present
+ * (the kernel reads it; an absent one is the ABI's null data) and `bias` at bf16 or f32. */
+int r3d_shape_gemm_nt_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, K), opd(D, N, K), opd(D, N), opd(D, M, N),
+                                opd(D, M, N) };   /* a, b, bias, res, y */
     R3D_PICK(list);
 }
 

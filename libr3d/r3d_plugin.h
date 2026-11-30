@@ -118,6 +118,7 @@ int r3d_rad_rmsnorm       (const RadArgs* a, RadStream s);
 int r3d_rad_layernorm     (const RadArgs* a, RadStream s);
 int r3d_rad_add           (const RadArgs* a, RadStream s);
 int r3d_rad_mul           (const RadArgs* a, RadStream s);
+int r3d_rad_mul_weight    (const RadArgs* a, RadStream s);
 int r3d_rad_cast          (const RadArgs* a, RadStream s);
 int r3d_rad_silu          (const RadArgs* a, RadStream s);
 int r3d_rad_gelu          (const RadArgs* a, RadStream s);
@@ -126,6 +127,10 @@ int r3d_rad_act_mul       (const RadArgs* a, RadStream s);
 int r3d_rad_softmax       (const RadArgs* a, RadStream s);
 int r3d_rad_scale         (const RadArgs* a, RadStream s);
 int r3d_rad_fill          (const RadArgs* a, RadStream s);
+int r3d_rad_iota          (const RadArgs* a, RadStream s);
+int r3d_rad_cu_repeat     (const RadArgs* a, RadStream s);
+/* --- r3d_chan_affine.hip --- */
+int r3d_rad_chan_affine   (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
 int r3d_rad_rope_table    (const RadArgs* a, RadStream s);
 int r3d_rad_ministral_rope(const RadArgs* a, RadStream s);
@@ -205,6 +210,10 @@ int r3d_rad_causal_conv1d(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_recurrent_update(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s);
 
+/* --- r3dh_gemm_nt_bias.hip (libhalo's): the bf16 tiled WMMA GEMM with the bias, activation and
+ * residual epilogue, C = res + act(A @ W^T + bias), three RNE roundings in the store. --- */
+extern "C" int r3dh_rad_gemm_nt_bias(const RadArgs* a, RadStream s);
+
 /* --- r3d_kda_update.hip: GLM's per-channel KDA recurrence at decode and prefill, over the
  * paged f32 state cache, with the speculative candidate snapshots. */
 int r3d_rad_kda_update(const RadArgs* a, RadStream s);
@@ -268,6 +277,8 @@ int r3d_rad_qk_norm_rope_gate(const RadArgs* a, RadStream s);
 
 /* --- r3d_qk_norm_rope_gate.hip, with the int8 cache store folded in. */
 int r3d_rad_qk_norm_rope_gate_kv_store_i8(const RadArgs* a, RadStream s);
+/* --- r3d_prefetch.hip: read a weight's leading bytes into the on-die cache (writes nothing). */
+int r3d_rad_prefetch(const RadArgs* a, RadStream s);
 
 /* --- r3d_kv_len_trim.hip: per-sequence context lengths less `trim`. */
 int r3d_rad_kv_len_trim(const RadArgs* a, RadStream s);
@@ -318,13 +329,17 @@ int r3d_shape_gelu            (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_sigmoid         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_softmax         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_scale           (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_mul_weight      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_chan_affine     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_fill            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_cu_repeat       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope_table      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_store        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kda_update      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_embed_lookup    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_f32     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_gemm_nt_bias    (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_router_sigmoid_group_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mla_project     (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mla_attn_paged  (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

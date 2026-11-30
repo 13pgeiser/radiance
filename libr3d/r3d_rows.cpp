@@ -111,6 +111,20 @@ static const RadOperandSpec oBinary[] = { { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD
                                           { "y", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 
+/* `scalar` 1 says `w` is one element rather than one row, for the shape description; the shim
+ * reads it off the operand. */
+static const RadParamSpec pMulWeight[] = {
+    P_INT("M"), P_INT("n"), P_STR("dtype"), P_INTO("scalar"),
+};
+/* `round` 0 keeps the lists and the arithmetic in f32 (default 1, bf16 lists and roundings). */
+static const RadParamSpec pChanAffine[] = { P_INT("M"), P_INT("n"), P_STR("mul"), P_STR("add"),
+                                            P_STR("mode"), P_STR("dtype"), P_INTO("round") };
+static const RadOperandSpec oMulWeight[] = {
+    { "x", RAD_OPD_IN,     0 },
+    { "w", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
+
 static const RadParamSpec pActMul[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
 
 static const RadParamSpec pCast[] = { P_INT("M"), P_INT("n"), P_STR("from"), P_STR("to") };
@@ -125,6 +139,11 @@ static const RadOperandSpec oScale[] = { { "x", RAD_OPD_IN, 0 }, { "s", RAD_OPD_
 
 static const RadParamSpec pFill[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("value") };
 static const RadOperandSpec oFill[] = { { "y", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pIota[] = { P_INT("M"), P_INT("start"), P_INT("step"),
+                                      P_INTO("period") };
+static const RadOperandSpec oIota[] = { { "y", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pCuRepeat[] = { P_INT("M"), P_INT("mult") };
+static const RadOperandSpec oCuRepeat[] = { { "len", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 
 /* --- the model's odds and ends --- */
 static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
@@ -299,6 +318,16 @@ static const RadOperandSpec oQkNormRopeGateKv[] = {
     { "slot_mapping", RAD_OPD_IN,     0 },
     { "kv_cache",     RAD_OPD_INOUT,  0 },
 };
+/* `prefetch` reads a weight's leading `bytes` into the cache and writes nothing (docs/OPS.md). */
+static const RadParamSpec pPrefetch[] = {
+    { "bytes", RAD_P_INT, RAD_REQUIRED },
+    /* The workgroups reading, where the architecture measured its own count; absent or 0, the
+     * kernel's `nb` axis. */
+    { "blocks", RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oPrefetch[] = {
+    { "w", RAD_OPD_WEIGHT, 0 },
+};
 static const RadParamSpec pKvLenTrim[] = { P_INT("trim"), P_INT("max_seqs") };
 static const RadOperandSpec oKvLenTrim[] = { { "seqused", RAD_OPD_IN, 0 },
                                              { "tail", RAD_OPD_IN, 0 },
@@ -363,6 +392,16 @@ static const RadParamSpec pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P
  * positionally. */
 static const RadOperandSpec oGemm[] = { { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
                                         { "y", RAD_OPD_OUT, 0 } };
+
+/* gemm_nt_bias: gemm_nt with a per-column bias, an optional activation ("none", "gelu",
+ * "gelu_tanh") and an optional residual (absent as a null operand). */
+static const RadParamSpec pGemmBias[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
+                                          P_STRO("act") };
+static const RadOperandSpec oGemmBias[] = { { "a", RAD_OPD_IN, 0 },
+                                            { "b", RAD_OPD_WEIGHT, 0 },
+                                            { "bias", RAD_OPD_WEIGHT, 0 },
+                                            { "res", RAD_OPD_IN, 1 },
+                                            { "y", RAD_OPD_OUT, 0 } };
 
 /* --- gated-delta-net --- */
 static const RadParamSpec pGdnKktSolve[] = { P_INT("M"), P_INT("head_k"), P_CHUNK("chunk") };
@@ -895,6 +934,12 @@ static const RadOpSchema kSchemas[] = {
            "y = a + b. `b` carrying exactly n elements against an output of M rows broadcasts "
            "along rows, and nothing else broadcasts at all. With `div`, y = rd(rd(a + b) / div)."),
     SCHEMA("mul", pMnDtype, oBinary, "y = a * b, with the same one broadcast rule as `add`."),
+    SCHEMA("mul_weight", pMulWeight, oMulWeight,
+           "y = x * w, `w` a WEIGHT of one element (a scalar for the whole output) or of one row "
+           "(broadcast down the rows): a learned gain on an activation. f32 product, rounded once."),
+    SCHEMA("chan_affine", pChanAffine, oUnary,
+           "a per-channel affine from two parameter lists of n values; `round` 0 keeps the lists "
+           "and the arithmetic in f32, rounded once into y."),
     SCHEMA("act_mul", pActMul, oBinary,
            "y = act(a) * b over two [M, n] operands, `act` naming silu, gelu (the exact erf form), "
            "gelu_tanh, sigmoid or quick_gelu. The feed-forward's gated middle."),
@@ -911,6 +956,8 @@ static const RadOpSchema kSchemas[] = {
            "y = x * s, `s` one element broadcast over the whole output. A row of scales is "
            "`mul_weight`."),
     SCHEMA("fill", pFill, oFill, "y = value over [M, n]. The output is the only operand."),
+    SCHEMA("iota", pIota, oIota, "y[i] = start + i * step."),
+    SCHEMA("cu_repeat", pCuRepeat, oCuRepeat, "bounds of equal sequences, y[j] = j * len[0] * mult."),
     SCHEMA("rope", pRope, oRope,
            "Rotary positions applied in place to a fused qkv row: q heads, then the key heads, the "
            "value heads untouched. `mode` is neox, gptj, mrope, imrope or axial; the yarn, llama3 "
@@ -956,6 +1003,9 @@ static const RadOpSchema kSchemas[] = {
            "qk_norm_rope_gate followed by kv_store, in one launch: each k head's block also writes "
            "its rotated k and its v into the paged cache at the token's slot. The `k` kv_store "
            "reads is `k_out`, so the tail adds only `v`, `slot_mapping` and `kv_cache`."),
+    SCHEMA("prefetch", pPrefetch, oPrefetch,
+           "read a weight's leading bytes so they are in the cache when the next kernel streams "
+           "them; writes nothing."),
     SCHEMA("kv_len_trim", pKvLenTrim, oKvLenTrim,
            "A batch's per-sequence context lengths less `trim`, floored at zero: the prefill "
            "overlap's slice sees its own last row, not the step's. `trim` is the tail's extent."),
@@ -1006,6 +1056,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemm,
            "BF16 activations times F32 weights, F32 accumulation and output; preserves routing "
            "and index gate precision."),
+    SCHEMA("gemm_nt_bias", pGemmBias, oGemmBias,
+           "y = res + act(a @ b^T + bias), rounded to bf16 after the biased product, after the "
+           "activation and after the residual -- the unfused chain's three tensors."),
     SCHEMA("gemm_nt_q", r3d_i8_gemm::params, r3d_i8_gemm::operands,
            "The same product against a quantised weight. `dtype` names the scheme: fp8a16 a bf16 "
            "activation against E4M3 codes, fp8a8 quant_act_fp8's codes and scales, i8a8 int8 on "
@@ -1453,6 +1506,13 @@ static long long tune_i(const RadArgs* a, const RadTunable* t, int n, const char
 }
 #define TUNE(a, tab, key) ((int)tune_i((a), (tab), NELEM(tab), (key)))
 
+/* The prefetch's workgroups. It runs beside a collective or a latency-bound kernel and should fill
+ * that window's memory bandwidth without taking the compute units the other lane needs. */
+static const int64_t kPrefetchNb[] = { 16, 24, 32, 48, 64, 128, 256 };
+static const RadTunable tPrefetch[] = {
+  { "nb", kPrefetchNb, NELEM(kPrefetchNb), 64, "workgroups of 256 lanes reading the weight" },
+};
+
 extern "C" void r3d_cfg_gemm(const RadArgs* a, R3dGemmCfg* out) {
     out->wv = TUNE(a, tGemmM16, "wv");
     out->sk = TUNE(a, tGemmM16, "sk");
@@ -1476,6 +1536,9 @@ extern "C" void r3d_cfg_split(const RadArgs* a, R3dSplitCfg* out) {
 extern "C" void r3d_cfg_topk(const RadArgs* a, R3dTopkCfg* out) {
     out->rc = 0;
     out->nch = 0;
+}
+extern "C" int r3d_cfg_prefetch_nb(const RadArgs* a) {
+    return TUNE(a, tPrefetch, "nb");
 }
 
 /* Split-KV partials: one record of 128 accumulator floats plus the running max and sum (132
@@ -1518,6 +1581,13 @@ static int64_t gemm_scratch(const RadParam* p, int n_p) {
 /* bf16 elementwise, norms and the GEMMs: rows of an even width, so a lane owns a pair. */
 static const RadConstraint cBf16Row[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
 static const RadConstraint cF32Row[]   = { C_IN("dtype", "f32"), C_DIV("n", 2) };
+/* mul_weight's rows have a tail path and no pair load, so any n; the weight is bf16 or f32 and is
+ * read off the operand, so the constraint only pins the activation's dtype. */
+static const RadConstraint cMulWeightBf16[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cMulWeightF32[]  = { C_IN("dtype", "f32") };
+/* The two lists are kernel arguments, 64 floats each at most (r3d_chan_affine.hip). */
+static const RadConstraint cGenAffine[]    = { C_IN("dtype", "bf16"), C_LE("n", 64) };
+static const RadConstraint cGenAffineF32[] = { C_IN("dtype", "f32"), C_LE("n", 64) };
 static const RadConstraint cNormBf16[] = { C_IN("dtype", "bf16"), C_DIV("n", 2),
                                            C_GE("n", 2) };
 static const RadConstraint cNormF32[]  = { C_IN("dtype", "f32"), C_DIV("n", 2), C_GE("n", 2) };
@@ -1632,6 +1702,7 @@ static const RadConstraint cQkNormRopeGateKvI8[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
     C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
 };
+static const RadConstraint cPrefetch[] = { C_GE("bytes", 1) };
 static const RadConstraint cKvLenTrim[] = { C_GE("max_seqs", 1), C_LE("max_seqs", 64) };
 static const RadConstraint cQsaTailStore[] = { C_IN("dtype", "bf16"), C_GE("seqs", 1) };
 /* group is the block width: the kernel instantiates 128, 256 and 512 (the shim declines the
@@ -1682,6 +1753,9 @@ static const RadConstraint cGemmNtF32[] = { C_GE("M", 1),         C_LE("M", 6553
                                             C_IN("dtype", "bf16") };
 static const RadConstraint cGemmM16[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16),
                                           C_DIV("K", 2), C_GE("N", 1) };
+/* The biased tiled GEMM stages 16-byte chunks, so K must be a multiple of 8 (a chunk is whole or
+ * absent); M and N take the kernel's tile tails at any positive extent. */
+static const RadConstraint cGemmBias[] = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cGemmM16F16[] = { C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16),
                                              C_DIV("K", 2), C_GE("N", 1) };
 /* The a16 band: the 16x16x16 f16 tile's M, the group's K, the tile's N. K divisible by 128
@@ -2076,6 +2150,43 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_mul, nullptr, nullptr, nullptr,
   r3d_shape_mul },
 
+{ "mul_weight_bf16", "mul_weight", "elem",
+  "activation times a learned scalar or one-row gain",
+  "any n; the weight is one element or exactly n",
+  "bf16 in and out, a bf16 or f32 weight, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cMulWeightBf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_mul_weight, nullptr, nullptr, nullptr,
+  r3d_shape_mul_weight },
+
+{ "mul_weight_f32", "mul_weight", "elem",
+  "activation times a learned scalar or one-row gain into an f32 output (a layer scale on a "
+  "branch joining an f32 residual)",
+  "any n; the weight is one element or exactly n",
+  "bf16 or f32 in, a bf16 or f32 weight, f32 out, the product rounded once",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cMulWeightF32), NOTUNE,
+  nullptr, nullptr, r3d_rad_mul_weight, nullptr, nullptr, nullptr,
+  r3d_shape_mul_weight },
+
+{ "chan_affine_bf16", "chan_affine", "elem",
+  "a per-channel affine from parameter lists; `round` 0 keeps the lists and arithmetic f32",
+  "any M, row pitches honoured",
+  "bf16",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGenAffine), NOTUNE,
+  nullptr, nullptr, r3d_rad_chan_affine, nullptr, nullptr, nullptr,
+  r3d_shape_chan_affine },
+
+{ "chan_affine_f32", "chan_affine", "elem",
+  "a per-channel affine from parameter lists over f32 rows (an f32 latent denormalised)",
+  "any M, row pitches honoured",
+  "f32",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGenAffineF32), NOTUNE,
+  nullptr, nullptr, r3d_rad_chan_affine, nullptr, nullptr, nullptr,
+  r3d_shape_chan_affine },
+
 /* The casts, one row per pair the engine issues. bf16 to f32 and back is the residual stream's
  * width change; i64 to f32 is a position table read by a rotary; the integer pairs move token ids
  * between planes and must not pass through f32, which loses the low bits above 2^24. */
@@ -2210,6 +2321,22 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cFillI64), NOTUNE,
   nullptr, nullptr, r3d_rad_fill, nullptr, nullptr, nullptr, r3d_shape_fill },
+
+{ "iota", "iota", "elem",
+  "an arithmetic index sequence", "contiguous i32", "i32",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, r3d_rad_iota,
+  nullptr, nullptr, nullptr,
+  nullptr, nullptr },
+
+{ "cu_repeat", "cu_repeat", "elem",
+  "bounds of equal sequences from a device length", "contiguous i32", "i32",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, r3d_rad_cu_repeat,
+  nullptr, nullptr, nullptr,
+  r3d_shape_cu_repeat, nullptr, nullptr },
 
 { "rope_bf16", "rope", "attn",
   "rotary positions applied in place to a fused qkv row, neox and gptj pair layouts",
@@ -2395,6 +2522,16 @@ static const RadKernelInfo kKernels[] = {
   ROW(cKvLenTrim), NOTUNE,
   nullptr, nullptr, r3d_rad_kv_len_trim, nullptr, nullptr, nullptr,
   r3d_shape_kv_len_trim },
+
+/* Reads its weight's stored bytes; libr3d stores weights in order. */
+{ "prefetch", "prefetch", "misc",
+  "read a weight's leading bytes, 16 a lane over 64 workgroups, so the next kernel streaming the "
+  "weight finds them in the 64 MB on-die cache; meant for a second lane beside a collective",
+  "any weight; `bytes` clamped to what the tensor states",
+  "any",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cPrefetch), ROW(tPrefetch), nullptr,
+  nullptr, nullptr, r3d_rad_prefetch, nullptr, nullptr, nullptr, nullptr, nullptr },
 
 { "qsa_tail_store_bf16", "qsa_tail_store", "kv",
   "the QSA indexer's tail into a per-layer linear KV state: position p lands at row p % ring",
@@ -2644,6 +2781,22 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGemmNtF32), NOTUNE,
   nullptr, nullptr, r3d_rad_gemm_nt_f32, nullptr, nullptr, nullptr,
   r3d_shape_gemm_nt_f32 },
+
+/* ------------------------------------------------------------------ r3dh_gemm_nt_bias.hip
+ *
+ * libhalo's biased bf16 GEMM (the halo_ -> r3dh_ rename): C = res + act(A @ W^T + bias) over
+ * 64-deep K tiles, the K tail staged as zeros, the activation and residual in the store.
+ */
+{ "gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
+  "biased GEMM C = res + act(A @ W^T + bias) over 64-deep K tiles, the K tail staged as zeros, "
+  "the activation and residual in the store: from 32 blocks of 128x128 the weight read straight "
+  "into registers and the activation staged through LDS, below that both staged at 64x64",
+  "any M, N; K a multiple of 8; A rows 16-byte aligned; `res` may be the output itself",
+  "bf16 A / W / C / res, bf16 or f32 bias, fp32 accumulate, three RNE roundings in the store",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGemmBias), NOTUNE,
+  nullptr, nullptr, r3dh_rad_gemm_nt_bias, nullptr, nullptr, nullptr,
+  r3d_shape_gemm_nt_bias },
 
 /* ------------------------------------------------------------------ r3d_gemm_w4a16_nt_m64.hip
  *
