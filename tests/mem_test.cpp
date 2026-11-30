@@ -33,6 +33,7 @@
 #include <memory>
 #include <numeric>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <unistd.h>
 
@@ -9371,6 +9372,408 @@ TEST(disk_tier_a_snapshot_a_disk_write_reads_keeps_its_slot_until_it_reports) {
     CHECK_EQ(h.checkpoint_slot, s2);
     f.pc.set_disk(nullptr);
     f.pc.set_tiers(nullptr);
+    f.kv.set_checkpoint_store(nullptr, 0);
+}
+
+/* ================================================================== deepseek41 through the disk
+ *
+ * DeepSeek-V4.1's caches in miniature (arch/deepseek41, docs/ARCHITECTURES.md): the compressed
+ * latent and the index keys are FULL groups holding one entry a block of `ratio` slots (ratios 1
+ * and 2 in the release, so 1- and 2-token blocks, e4m3 entries of 544 and 144 bytes under
+ * --kv-cache-dtype fp8); the raw keys are a sliding WINDOW; the compressor's tail is a per-sequence
+ * LINEAR ring of r + n_spec f32 rows; the Engram's recent ids are a CONV state. The prefix cache's
+ * entry covers the paged groups at the lcm of their blocks (2 tokens) and a hit resumes at a
+ * snapshot holding the tail, the Engram ids and the window. Both byte images go to the disk, the
+ * tier is closed and reopened from its journal (a restart), and what comes back is restored into
+ * fresh blocks and fresh state slots and compared byte for byte. */
+static std::vector<KVGroupInfo> ds41_paged_groups() {
+    std::vector<KVGroupInfo> g;
+    g.push_back(null_group());
+    auto full = [](const char* name, int64_t entry, int64_t ratio, std::vector<int32_t> layers) {
+        KVGroupInfo k;
+        k.name = name;
+        k.decl.kind = RAD_KV_FULL;
+        k.decl.dtype = RAD_F8E4M3;
+        k.decl.n_head_kv = 1;
+        k.decl.head_dim = entry / ratio / 2;   /* full_group(): the entry over 2r halves */
+        k.block_size = ratio;                  /* entry_store fixes it at the ratio */
+        k.layers = std::move(layers);
+        return k;
+    };
+    g.push_back(full("kv_compressed_r2", 544, 2, { 2, 8, 14 }));
+    g.push_back(full("kv_index_r2", 144, 2, { 2, 8, 14 }));
+    g.push_back(full("kv_compressed_r1", 544, 1, { 20 }));
+    g.push_back(full("kv_index_r1", 144, 1, { 20, 24, 28, 32, 36 }));
+    return g;
+}
+
+static void run_ds41_disk_entries(int world) {
+    if (!device_is_host())
+        SKIP("the tier transfer needs the host backend (%s here)", device_backend_name());
+    Registry reg;
+    REQUIRE_EQ(reg.load_plugin(rows_plugin(), 0), RAD_OK);
+    CHECK_OK(reg.check_complete());
+    auto make = [&](std::vector<std::unique_ptr<Fixture>>* fx) {
+        for (int r = 0; r < world; ++r) {
+            fx->push_back(std::make_unique<Fixture>());
+            fx->back()->cfg.checkpoint_slots = 0;
+            fx->back()->cfg.vram_kv_mib = 8;
+            REQUIRE_EQ(fx->back()->build_groups(ds41_paged_groups()), RAD_OK);
+        }
+    };
+    std::vector<std::unique_ptr<Fixture>> fx;
+    make(&fx);
+    Fixture& f = *fx[0];
+    /* Every paged group is cached, an entry is 2 tokens, inside the journal's 8. */
+    REQUIRE_EQ(f.pc.cached_groups().size(), 4u);
+    CHECK_EQ(f.pc.block_size(), 2);
+    CHECK(f.pc.block_size() <= kKJTokens);
+    const std::vector<int32_t>& cg = f.pc.entry_groups();
+    REQUIRE_EQ(cg.size(), 6u);   /* one r2 block each, two r1 blocks each */
+    std::vector<const KVManager*> kvs;
+    for (auto& fp : fx) kvs.push_back(&fp->kv);
+    TierExec::SlotLayout L;
+    REQUIRE_EQ(TierExec::slot_layout(kvs, cg, &L), RAD_OK);
+    /* 3 x 544 + 3 x 144 + 2 x 544 + 5 x 2 x 144 a rank */
+    CHECK_EQ(L.slot_bytes, (int64_t)world * (3 * 544 + 3 * 144 + 2 * 544 + 5 * 2 * 144));
+    const int64_t pitch = slot_pitch(L.slot_bytes);
+
+    const int n_entries = 96;
+    IdleTiers::Config tc = tier_config(128 * pitch, pitch);
+    tc.block_tokens = 2;
+    IdleTiers t;
+    CHECK_OK(t.configure(tc));
+    DiskTier::Config dc = disk_cfg("dt_ds41_w" + std::to_string(world), pitch, 256);
+    dc.block_payload = L.slot_bytes;
+    dc.block_tokens = 2;
+    dc.sync = true;            /* the fdatasync path, as on a lane */
+    DiskTier d;
+    REQUIRE_EQ(d.open(dc), RAD_OK);
+    t.set_disk(&d);
+    f.pc.set_tiers(&t);
+
+    std::vector<RadStream> compute((size_t)world, nullptr);
+    auto exec = [&](std::vector<std::unique_ptr<Fixture>>& fs, IdleTiers& tiers,
+                    std::vector<std::unique_ptr<TierExec>>* x) {
+        for (int r = 0; r < world; ++r) {
+            x->push_back(std::make_unique<TierExec>());
+            REQUIRE_EQ(x->back()->configure(&reg, &fs[(size_t)r]->kv, &tiers, cg, /*max_batch=*/3,
+                                            /*max_copy=*/64, /*max_chain=*/256, r == 0, 0,
+                                            L.own_off[(size_t)r], nullptr), RAD_OK);
+        }
+    };
+    for (int r = 0; r < world; ++r) REQUIRE_EQ(rad_stream_create(&compute[(size_t)r], 0), RAD_OK);
+    std::vector<std::unique_ptr<TierExec>> x;
+    exec(fx, t, &x);
+
+    const auto prompt = tok_run(7100, 2 * n_entries + 8);
+    publish(f, 1, prompt, 2 * n_entries);
+    f.kv.free_sequence(1);
+    std::vector<std::vector<int32_t>> hit;
+    REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 2 * n_entries);
+    const std::vector<std::vector<int32_t>> was = hit;
+    for (int r = 0; r < world; ++r) fill(*fx[(size_t)r], r);
+
+    /* ---- out: VRAM -> host (TierExec), host -> disk (the writer, from IdleTiers::report) ---- */
+    for (int round = 0; round < 64 && t.writeback_waiting(); ++round) {
+        std::vector<TierJob> jobs;
+        t.plan_writeback(64, &jobs);
+        for (int r = 0; r < world; ++r) CHECK_OK(x[(size_t)r]->issue_copy(jobs, compute[(size_t)r]));
+        for (int r = 0; r < world; ++r) {
+            int st = 0;
+            for (int spin = 0; spin < 20000 && (st = x[(size_t)r]->copy_state()) == 0; ++spin) usleep(100);
+            CHECK_EQ(st, 1);
+        }
+        x[0]->report_pass(jobs, std::vector<char>(jobs.size(), 1), 0);
+        disk_settle(d, t);
+    }
+    CHECK_EQ(d.used_slots(KJ_BLOCKS), n_entries);
+    CHECK_EQ(d.stats().verify_failures.load(), 0);
+    for (auto& xp : x) xp->close();
+    t.set_disk(nullptr);
+    f.pc.set_tiers(nullptr);
+    d.close();
+
+    /* ---- a restart: fresh managers, caches and tiers; the journal is all that is left ---- */
+    std::vector<std::unique_ptr<Fixture>> fy;
+    make(&fy);
+    Fixture& g = *fy[0];
+    for (auto& fp : fy) scribble(*fp);
+    IdleTiers t2;
+    CHECK_OK(t2.configure(tc));
+    DiskTier d2;
+    REQUIRE_EQ(d2.open(dc), RAD_OK);
+    REQUIRE_EQ(d2.boot_blocks().size(), (size_t)n_entries);
+    const uint64_t now = rad_mono_ns();
+    for (const DiskTier::BlockRec& b : d2.boot_blocks()) {
+        const BlockHash k = bhk(b.key), p = bhk(b.parent);
+        g.pc.adopt_disk_entry(k, p, b.tokens, b.n_tok, now);
+        t2.adopt_disk(k, p, b.depth, now, b.tokens, b.n_tok);
+    }
+    g.pc.adopt_disk_done();
+    d2.release_boot();
+    t2.set_disk(&d2);
+    g.pc.set_disk(&d2);
+    g.pc.set_tiers(&t2);
+    /* Nothing is served before the fetch: the entries are on disk only. */
+    CHECK_EQ(g.pc.lookup(prompt, {}).n_attn_tokens, 0);
+    PrefixCache::DiskFetchPlan plan;
+    g.pc.disk_fetch_plan(prompt, {}, &plan);
+    REQUIRE_EQ(plan.blocks.size(), (size_t)n_entries);
+    const std::unordered_set<BlockHash, BlockHashHash> spare(plan.chain.begin(), plan.chain.end());
+    std::vector<IdleTiers::FetchSlot> fs;
+    REQUIRE_EQ(t2.plan_fetch(plan.blocks, spare, &fs), (int64_t)n_entries);
+    std::vector<DiskTier::Read> reads;
+    for (const IdleTiers::FetchSlot& s : fs) {
+        DiskTier::Read rd;
+        rd.key = kjk(s.key);
+        rd.pos = s.depth;
+        rd.n_tok = s.n_tok;
+        std::memcpy(rd.tokens, s.tokens, sizeof rd.tokens);
+        rd.dst = t2.arena().at(s.slot);
+        rd.dst_slot = s.slot;
+        std::memset(rd.dst, 0, (size_t)pitch);
+        reads.push_back(rd);
+    }
+    (void)d2.fetch(reads);
+    std::vector<DiskTier::Fetched> got;
+    disk_settle(d2, t2, nullptr, &got);
+    REQUIRE_EQ(got.size(), 1u);
+    int64_t ok_reads = 0;
+    for (const DiskTier::Read& rd : got[0].reads) {
+        t2.fetch_landed(bhk(rd.key), rd.dst_slot, rd.ok, now);
+        ok_reads += rd.ok;
+    }
+    CHECK_EQ(ok_reads, (int64_t)n_entries);
+    CHECK_EQ(d2.stats().verify_failures.load(), 0);
+
+    /* ---- back: host -> fresh VRAM blocks, as a RAM hit restores ---- */
+    std::vector<std::unique_ptr<TierExec>> y;
+    exec(fy, t2, &y);
+    CHECK_OK(g.kv.add_sequence(2));
+    CHECK_OK(g.kv.ensure(2, 40));   /* the chain cannot land in its old blocks */
+    const std::vector<BlockHash> keys = g.pc.restorable_from(prompt, {});
+    REQUIRE_EQ(keys.size(), (size_t)n_entries);
+    std::vector<TierJob> up;
+    for (const BlockHash& k : keys) {
+        TierJob j;
+        REQUIRE(y[0]->plan_promote(k, &j));
+        up.push_back(j);
+    }
+    std::vector<char> ok(up.size(), 1);
+    for (int r = 0; r < world; ++r) {
+        std::vector<char> mine;
+        CHECK_OK(y[(size_t)r]->issue_restore(up, compute[(size_t)r], &mine));
+        for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
+    }
+    for (char c : ok) CHECK(c);
+    y[0]->report_pass(up, ok, 0);
+    for (const TierJob& j : up) CHECK_OK(g.pc.rebind(j.key, j.blocks));
+    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+    REQUIRE_EQ(g.pc.lookup(prompt, {}, &hit).n_attn_tokens, 2 * n_entries);
+    const std::vector<std::vector<int32_t>> now_blocks = hit;
+    int64_t moved = 0;
+    for (size_t k = 0; k < was[0].size(); ++k) moved += was[0][k] != now_blocks[0][k];
+    CHECK(moved > 0);
+    for (int r = 0; r < world; ++r) CHECK_EQ(same_bytes(*fy[(size_t)r], r, was, now_blocks), n_entries);
+
+    for (auto& yp : y) yp->close();
+    for (RadStream s : compute) rad_stream_destroy(s);
+    t2.set_disk(nullptr);
+    g.pc.set_disk(nullptr);
+    g.pc.set_tiers(nullptr);
+}
+
+TEST(disk_tier_ds41_entries_survive_a_restart_byte_for_byte) {
+    run_ds41_disk_entries(1);
+    if (!device_is_host()) return;
+    run_ds41_disk_entries(2);
+}
+
+/* The other half of a deepseek41 hit: the snapshot. Its slot is the window behind the position,
+ * the compressor's tail ring and the Engram ids (KVManager::checkpoint_copy's walk); it goes to the
+ * disk, the tier restarts, and the slot read back restores a new sequence's state and window rows
+ * to exactly the bytes the first sequence held. */
+TEST(disk_tier_ds41_snapshot_survives_a_restart_byte_for_byte) {
+    /* The pattern is written and read on the host, where host-backend "device" memory lives. */
+    if (!device_is_host())
+        SKIP("the snapshot round trip fills KV on the host backend (%s here)", device_backend_name());
+    std::vector<KVGroupInfo> gs = ds41_paged_groups();
+    {
+        KVGroupInfo w;
+        w.name = "kv_window";
+        w.decl.kind = RAD_KV_WINDOW;
+        w.decl.dtype = RAD_BF16;
+        w.decl.n_head_kv = 1;
+        w.decl.head_dim = 32;
+        w.decl.window = 128;
+        w.block_size = 16;
+        w.layers = { 0, 1, 2, 3 };
+        gs.push_back(w);
+    }
+    {
+        KVGroupInfo k;
+        k.name = "kv_comp_tail_r2";
+        k.decl.kind = RAD_KV_LINEAR;
+        k.decl.dtype = RAD_F32;
+        k.decl.n_head_kv = 1;
+        k.decl.state_dim[0] = 2;        /* r + n_spec rows */
+        k.decl.state_dim[1] = 2 * 32;   /* 2 x head_dim */
+        k.layers = { 2, 8, 14 };
+        gs.push_back(k);
+    }
+    {
+        KVGroupInfo k;
+        k.name = "kv_engram_tokens";
+        k.decl.kind = RAD_KV_CONV;
+        k.decl.dtype = RAD_I32;
+        k.decl.conv_width = 4;          /* the Engram's max n-gram */
+        k.decl.n_head_kv = 1;
+        k.decl.head_dim = 1;
+        k.layers = { 1, 14 };
+        gs.push_back(k);
+    }
+    Fixture f;
+    f.cfg.vram_kv_mib = 8;
+    f.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(f.build_groups(gs), RAD_OK);
+    CHECK(f.kv.has_window_snapshot());
+    CHECK_EQ(f.pc.block_size(), 2);
+    const int64_t payload = f.kv.checkpoint_bytes();
+    /* The tail, the Engram ids and window_blocks pages of the window: nothing else is state. */
+    int64_t want = 0;
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (p.index <= 0) continue;
+        if (p.stateful()) want += p.layer_bytes_per_state() * p.n_layers;
+        else if (p.kind == RAD_KV_WINDOW) { CHECK(p.win_snap); want += p.window_blocks * p.bytes_per_block; }
+    }
+    CHECK_EQ(payload, want);
+    const int64_t pitch = slot_pitch(payload);
+    HostArena store;
+    REQUIRE_EQ(store.open(pitch, pitch * 4), RAD_OK);
+    f.kv.set_checkpoint_store(&store, 0);
+
+    /* A sequence 320 tokens in, its state and window filled with a pattern. */
+    const int64_t pos = 320;
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, pos));
+    std::vector<int32_t> slots1(f.kv.plans().size(), -1), slots2(f.kv.plans().size(), -1);
+    for (const KVGroupPlan& p : f.kv.plans())
+        if (p.index > 0 && p.stateful()) slots1[(size_t)p.index] = f.kv.state_slot(1, p.index);
+    std::vector<int32_t> win1;
+    REQUIRE(f.kv.window_rows(1, pos, &win1));
+    auto state_row = [&](const KVGroupPlan& p, int64_t l, int32_t slot) {
+        return (unsigned char*)f.kv.state_ptr(p.index, (int32_t)l, slot);
+    };
+    auto win_row = [&](const KVGroupPlan& p, int64_t l, int32_t block) {
+        return (unsigned char*)p.base + l * p.layer_stride() + block * p.layer_bytes_per_block();
+    };
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (p.index <= 0) continue;
+        if (p.stateful()) {
+            for (int64_t l = 0; l < p.n_layers; ++l) {
+                unsigned char* s = state_row(p, l, slots1[(size_t)p.index]);
+                for (int64_t i = 0; i < p.layer_bytes_per_state(); ++i) s[i] = pat(0, p.index * 16 + l, 0, i);
+            }
+        } else if (p.kind == RAD_KV_WINDOW) {
+            for (int64_t l = 0; l < p.n_layers; ++l)
+                for (int32_t b : win1) {
+                    if (b < 0) continue;
+                    unsigned char* s = win_row(p, l, b);
+                    for (int64_t i = 0; i < p.layer_bytes_per_block(); ++i) s[i] = pat(0, p.index * 16 + l, b, i);
+                }
+        }
+    }
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    const int32_t ck1 = store.alloc();
+    REQUIRE(ck1 >= 0);
+    CHECK_OK(f.kv.checkpoint_save(slots1.data(), (int)slots1.size(), ck1, st, &win1));
+    CHECK_OK(rad_stream_sync(st));
+    std::vector<unsigned char> image((const unsigned char*)store.at(ck1),
+                                     (const unsigned char*)store.at(ck1) + payload);
+
+    DiskTier::Config dc = disk_cfg("dt_ds41_ck", 4096, 4, payload, 4);
+    dc.sync = true;
+    const KJKey key{ 0x5d41ull, 0x0ffcafeull };
+    {
+        DiskTier d;
+        REQUIRE_EQ(d.open(dc), RAD_OK);
+        CHECK(d.put_ckpt(key, pos, store.at(ck1), ck1) == DiskTier::Put::Queued);
+        d.quiesce();
+        std::vector<DiskTier::Landed> l;
+        d.drain(&l, nullptr, nullptr);
+        REQUIRE_EQ(l.size(), 1u);
+        CHECK(l[0].ok);
+    }
+    /* The restart. */
+    DiskTier d2;
+    REQUIRE_EQ(d2.open(dc), RAD_OK);
+    REQUIRE_EQ(d2.boot_ckpts().size(), 1u);
+    CHECK(d2.boot_ckpts()[0].key == key);
+    CHECK_EQ(d2.boot_ckpts()[0].pos, pos);
+    d2.release_boot();
+    const int32_t ck2 = store.alloc();
+    REQUIRE(ck2 >= 0);
+    std::memset(store.at(ck2), 0, (size_t)pitch);
+    DiskTier::Read rd;
+    rd.store = KJ_CKPTS;
+    rd.key = key;
+    rd.pos = pos;
+    rd.dst = store.at(ck2);
+    rd.dst_slot = ck2;
+    (void)d2.fetch({ rd });
+    d2.quiesce();
+    std::vector<DiskTier::Fetched> fe;
+    d2.drain(nullptr, nullptr, &fe);
+    REQUIRE_EQ(fe.size(), 1u);
+    CHECK(fe[0].reads[0].ok);
+    CHECK(std::memcmp(store.at(ck2), image.data(), (size_t)payload) == 0);
+
+    /* A new sequence resumes from the fetched slot: its state and its window rows are the first
+     * sequence's bytes. */
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.seed_window(2, pos));
+    CHECK_OK(f.kv.ensure(2, pos + 2, pos));
+    for (const KVGroupPlan& p : f.kv.plans())
+        if (p.index > 0 && p.stateful()) slots2[(size_t)p.index] = f.kv.state_slot(2, p.index);
+    std::vector<int32_t> win2;
+    REQUIRE(f.kv.window_rows(2, pos, &win2));
+    REQUIRE_EQ(win2.size(), win1.size());
+    for (const KVGroupPlan& p : f.kv.plans()) {   /* scribble what the restore must overwrite */
+        if (p.index <= 0) continue;
+        if (p.stateful())
+            for (int64_t l = 0; l < p.n_layers; ++l)
+                std::memset(state_row(p, l, slots2[(size_t)p.index]), 0xEE, (size_t)p.layer_bytes_per_state());
+        else if (p.kind == RAD_KV_WINDOW)
+            for (int64_t l = 0; l < p.n_layers; ++l)
+                for (int32_t b : win2) if (b >= 0) std::memset(win_row(p, l, b), 0xEE, (size_t)p.layer_bytes_per_block());
+    }
+    CHECK_OK(f.kv.checkpoint_restore(slots2.data(), (int)slots2.size(), ck2, st, &win2));
+    CHECK_OK(rad_stream_sync(st));
+    int64_t bad = 0, rows = 0;
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (p.index <= 0) continue;
+        if (p.stateful()) {
+            CHECK(slots2[(size_t)p.index] != slots1[(size_t)p.index]);
+            for (int64_t l = 0; l < p.n_layers; ++l, ++rows) {
+                const unsigned char* s = state_row(p, l, slots2[(size_t)p.index]);
+                for (int64_t i = 0; i < p.layer_bytes_per_state(); ++i) bad += s[i] != pat(0, p.index * 16 + l, 0, i);
+            }
+        } else if (p.kind == RAD_KV_WINDOW) {
+            for (int64_t l = 0; l < p.n_layers; ++l)
+                for (size_t j = 0; j < win2.size(); ++j) {
+                    if (win1[j] < 0) continue;
+                    ++rows;
+                    const unsigned char* s = win_row(p, l, win2[j]);
+                    for (int64_t i = 0; i < p.layer_bytes_per_block(); ++i)
+                        bad += s[i] != pat(0, p.index * 16 + l, win1[j], i);
+                }
+        }
+    }
+    CHECK(rows > 0);
+    CHECK_EQ(bad, 0);
+    rad_stream_destroy(st);
     f.kv.set_checkpoint_store(nullptr, 0);
 }
 

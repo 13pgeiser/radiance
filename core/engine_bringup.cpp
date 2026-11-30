@@ -6321,6 +6321,44 @@ int Engine::open_disk_tier() {
     if (pc.block_size() > kKJTokens)
         return off(fmt("a cache entry is %lld tokens; the journal records at most %d",
                        (long long)pc.block_size(), kKJTokens));
+    /* A runtime LoRA adapter enters the prefix key as its load uid (media_keys), a counter this
+     * process starts at 1: after a restart the same uid can name another adapter, and its KV would
+     * be served for it. The tier stays off rather than key on something that does not survive. */
+    if (cfg_.lora.enabled())
+        return off("runtime LoRA is on: the prefix key names an adapter by its per-process load uid, "
+                   "so a restarted engine could serve one adapter's KV for another");
+
+    /* ---- coverage: every KV group a restore needs is carried by the two byte images the disk
+     * holds, or the tier refuses. An entry slot is the host tier's image of entry_groups(); a
+     * snapshot slot is the store's image (KVManager::checkpoint_copy: the linear and conv state,
+     * then each window group with win_snap). A RAM-tier hit restores exactly these, so a disk hit
+     * restores what a RAM hit restores, no less. ---- */
+    bool needs_snap = false;
+    std::string carried;
+    {
+        const std::vector<int32_t>& eg = pc.entry_groups();
+        for (const KVGroupPlan& p : lead.kv.plans()) {
+            if (p.index <= 0) continue;   /* handle 0 is the null group */
+            const bool in_entry = std::find(eg.begin(), eg.end(), p.index) != eg.end();
+            const char* how = nullptr;
+            if (p.paged() && p.kind != RAD_KV_WINDOW) {
+                if (!in_entry)
+                    return off(fmt("KV group '%s' is paged but not in a prefix-cache entry; a disk "
+                                   "restore would lack it", p.name.c_str()));
+                how = "entry";
+            } else if (p.stateful()) {
+                needs_snap = true;
+                how = "snapshot";
+            } else if (p.kind == RAD_KV_WINDOW) {
+                if (p.win_snap) { needs_snap = true; how = "snapshot (window)"; }
+                else if (p.drafter) how = "not stored: the drafter's window is refilled after a hit, as on a RAM hit";
+                else how = "not stored: a runtime-window sequence is excluded from prefix reuse";
+            } else {
+                continue;
+            }
+            carried += fmt("%s%s=%s", carried.empty() ? "" : ", ", p.name.c_str(), how);
+        }
+    }
 
     std::vector<const KVManager*> rank_kv;
     for (auto& r : ranks_) rank_kv.push_back(&r->kv);
@@ -6332,6 +6370,12 @@ int Engine::open_disk_tier() {
     const int64_t ck_pitch = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
     const bool ck_on = ck_pitch > 0 && ck_payload_bytes_ > 0 && ck_pitch % 4096 == 0 &&
                        ck_pitch >= ck_payload_bytes_ + kSlotHeaderBytes;
+    /* A hit on this model resumes only at a snapshot (PrefixCache: a linear or window section).
+     * Blocks on disk without their snapshots could never be used, so the tier refuses instead of
+     * writing them. */
+    if (needs_snap && !ck_on)
+        return off("this model's hits resume at a linear-state/window snapshot, and the snapshot "
+                   "store is off or not padded for the disk (--checkpoint-slots)");
 
     /* ---- what must match for a stored block or snapshot to be served ---- */
     TierFingerprint fp;
@@ -6406,10 +6450,14 @@ int Engine::open_disk_tier() {
     c.ttl_s = cfg_.prefix_cache_disk_ttl;
     c.keep_free_bytes = cfg_.prefix_cache_disk_keep_free_gib << 30;
     if (c.block_slots <= 0) return off("--prefix-cache-disk-gib leaves no room for blocks");
+    if (needs_snap && c.ckpt_slots <= 0)
+        return off("this model's hits resume at a snapshot and --prefix-cache-disk-ckpt-gib leaves "
+                   "no room for one");
     auto d = std::make_unique<DiskTier>();
     if (d->open(c) != RAD_OK) return off(d->report());
     disk_ = std::move(d);
     RAD_INFO("%s", disk_->report().c_str());
+    RAD_INFO("kv disk tier: carries %s", carried.c_str());
 
     /* ---- rehydrate: the journal's entries become off-device Disk records, its snapshots detached
      * ones; lookups stop at them until a fetch brings them back (Engine::disk_fetch). ---- */
