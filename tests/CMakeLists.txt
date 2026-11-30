@@ -1353,6 +1353,18 @@ if(TARGET r4d_ggml_wmma_device_test)
   endif()
 endif()
 
+# swiglu_clamped / swiglu_step past 65535 rows (a 16K-token DeepSeek-V4.1 step's routed product is
+# 98304): the grid-stride rows against a double reference and their own bits as a separate op.
+if(TARGET r4d_swiglu_rows_device_test)
+  set_target_properties(r4d_swiglu_rows_device_test PROPERTIES ENABLE_EXPORTS ON)
+  if(TARGET libr4d)
+    add_dependencies(r4d_swiglu_rows_device_test libr4d)
+    add_test(NAME r4d_swiglu_rows_device_test_card COMMAND r4d_swiglu_rows_device_test)
+    set_tests_properties(r4d_swiglu_rows_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 300)
+  endif()
+endif()
+
 # Large BF16 GEMMs require real device memory; ordinary host entries skip them.
 if(TARGET r4d_bf16_capacity_test)
   set_target_properties(r4d_bf16_capacity_test PROPERTIES ENABLE_EXPORTS ON)

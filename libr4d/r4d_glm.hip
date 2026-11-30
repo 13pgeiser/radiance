@@ -558,25 +558,31 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
 #undef R4D_RSS
 #undef R4D_RSS_I
 }
+// Rows by a grid-stride loop over blockIdx.x (the grid holds at most kSwiRowsGrid of them): a
+// routed expert's product is T x top_k rows, 98304 at a 16384-token DeepSeek-V4.1 step (top 6),
+// past the 65535 rows the launcher took as its limit. Every element is computed as before.
+constexpr long kSwiRowsGrid = 65535;
 __global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
-                                      float limit) {
-    const long r = blockIdx.x;
+                                      float limit, long rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
-    const float g = fminf(bf16_to_f32(gu[r * gp + i]), limit);
-    const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
-    y[r * yp + i] = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+        const float g = fminf(bf16_to_f32(gu[r * gp + i]), limit);
+        const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
+        y[r * yp + i] = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+    }
 }
 // swiglu_step: the SiLU first, its value clipped above (Ling-3.0; vLLM's SwigluStepAndMul).
 __global__ void swiglu_step_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
-                                   float limit) {
-    const long r = blockIdx.x;
+                                   float limit, long rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
-    const float x = bf16_to_f32(gu[r * gp + i]);
-    const float g = fminf(x / (1.0f + expf(-x)), limit);
-    const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
-    y[r * yp + i] = f32_to_bf16(g * u);
+    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+        const float x = bf16_to_f32(gu[r * gp + i]);
+        const float g = fminf(x / (1.0f + expf(-x)), limit);
+        const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
+        y[r * yp + i] = f32_to_bf16(g * u);
+    }
 }
 int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
     if (!a || a->n_t < 2) return RAD_E_INVAL;
@@ -585,17 +591,18 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
     const float limit = (float)r4d_getf(a, "limit", 0);
     if (gu.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (n < 1 || n > INT_MAX / 2 || !std::isfinite(limit) || limit <= 0 || !gu.data || !y.data ||
-        gu.rank != 2 || y.rank != 2 || y.shape[0] < 1 || y.shape[0] > 65535 ||
+        gu.rank != 2 || y.rank != 2 || y.shape[0] < 1 || y.shape[0] > INT_MAX ||
         gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n || y.shape[1] != n || gu.stride[1] != 1 ||
-        y.stride[1] != 1 || gu.stride[0] < 2 * n || y.stride[0] < n)
+        y.stride[1] != 1 || gu.stride[0] < 2 * n || y.stride[0] < n || (n + 255) / 256 > 65535)
         return RAD_E_SHAPE;
+    const long rows = y.shape[0];
+    const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid),
+                    (unsigned)((n + 255) / 256));
     if (step)
-        return R4D_EMIT(stream, swiglu_step_kernel, dim3(y.shape[0], (n + 255) / 256), dim3(256), 0,
-                        (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0],
-                        (int)n, limit);
-    return R4D_EMIT(stream, swiglu_clamped_kernel, dim3(y.shape[0], (n + 255) / 256), dim3(256), 0,
-                    (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n,
-                    limit);
+        return R4D_EMIT(stream, swiglu_step_kernel, grid, dim3(256), 0, (const uint16_t*)gu.data,
+                        (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n, limit, rows);
+    return R4D_EMIT(stream, swiglu_clamped_kernel, grid, dim3(256), 0, (const uint16_t*)gu.data,
+                    (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n, limit, rows);
 }
 // swiglu_clamped, then quant_act_fp8 over its product, in one pass: a wave per (row, 128 columns),
 // four columns a lane, as the quantiser maps them. Each element is swiglu_clamped_kernel's
