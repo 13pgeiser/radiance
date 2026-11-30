@@ -12,6 +12,7 @@
 #include "r3d.h"
 #include "r3d_args.h"
 #include "r3d_plugin.h"
+extern "C" int r3dh_rad_had_quant_act_i8g(const RadArgs*, RadStream);   /* r3dh_quant_act_fp8.hip: the quantiser's chained form */
 
 namespace {
 
@@ -86,7 +87,20 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream
         }
         if (ot.rank != 2 || ot.shape[1] % 256) return R3D_NO(RAD_E_SHAPE);
     }
-    const RadTensor qt[3] = { ot, *oq, *os };
+    /* libhalo's quantiser (r3dh_quant_act_fp8.hip) reads rows as dim 0 and K as the rest of `o`, and wants rank-2 codes and scales: hand it
+     * [T, H*V] views. The bytes are the same: a group runs along the contiguous last axis, and at group 128 each head is one group. */
+    if (!r3d_contig(&ot) || !r3d_contig(oq) || !r3d_contig(os)) return R3D_NO(RAD_E_STRIDE);
+    const long long qT = ot.shape[0];
+    long long qK = 1;
+    for (uint32_t i = 1; i < ot.rank; ++i) qK *= ot.shape[i];
+    if (qT <= 0 || qK <= 0 || qK % grp) return R3D_NO(RAD_E_SHAPE);
+    if (r3d_numel(oq) < qT * qK || r3d_numel(os) < qT * (qK / grp)) return R3D_NO(RAD_E_SHAPE);
+    auto flat2 = [](RadTensor v, long long rows, long long cols) {
+        v.rank = 2; v.shape[0] = rows; v.shape[1] = cols; v.shape[2] = 0;
+        v.stride[0] = cols; v.stride[1] = 1; v.stride[2] = 0;
+        return v;
+    };
+    const RadTensor qt[3] = { flat2(ot, qT, qK), flat2(*oq, qT, qK), flat2(*os, qT, qK / grp) };
     RadArgs q{};
     q.t = qt;
     q.n_t = 3;
@@ -96,5 +110,5 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream
     q.world_size = a->world_size;
     q.kv_used_max_h = -1;
     q.wgp_count = a->wgp_count;
-    return r3d_rad_had_quant_act_i8g(&q, s);
+    return r3dh_rad_had_quant_act_i8g(&q, s);
 }

@@ -29,6 +29,7 @@
 #include "r3d_common.h"
 #include "r3d_launch.h"
 #include "r3d_fwht.h"
+#include "r3dh_chain.h"
 #include <cstdint>
 
 #define R3D_BARRIER() __syncthreads(); asm volatile("" ::: "memory");
@@ -152,12 +153,13 @@ __device__ __forceinline__ void norm_group(const uint16_t* ybuf, const float (*g
 /* A wave's first kPre groups have their gains loaded before pass one, so those loads overlap it. */
 constexpr uint32_t kPreCols = 8192;   // n <= 8192 is wholly prefetched
 
-template <bool WF32, bool RES, uint32_t NW, uint32_t SUB>
+template <bool WF32, bool RES, uint32_t NW, uint32_t SUB, class CH = HaloUnchained>
 __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8g_kernel(
     const uint16_t* __restrict__ x, uint16_t* res, const void* __restrict__ w,
     uint8_t* __restrict__ q, float* __restrict__ S, uint16_t* yo, uint32_t n, uint32_t ngrp,
     float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld,
     uint32_t s_ld) {
+    if (CH::on) r3dh_chain_wait();
     extern __shared__ uint16_t ybuf[];
     __shared__ float l2[NW];
     constexpr uint32_t kWaves = NW, kPre = kPreCols / (kHad * SUB) / NW;
@@ -229,6 +231,7 @@ __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8
             gain4<WF32>(w, (g * SUB + h) * kHad + (uint32_t)lane * kVpl, gw[h]);
         norm_group<false, SUB>(ybuf, gw, s2, wadd, g, lane, yr, qr, sr);
     }
+    if (CH::on) r3dh_chain_done();
 }
 
 }  // namespace
@@ -295,16 +298,19 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
     }();
     const bool wide = 2 * M <= 3LL * ncu;
     dim3 grid((unsigned)M), blk((wide ? kMaxWaves : kFold / kWave) * kWave);
-#define RHQ(WF_, RS_)                                                                            \
+    /* the chained form (r3dh_chain.h) where the row resolved with `chain`, at decode heights: libhalo's rule (`chain && hi8 && M <= 64`), every row of this op is rotated */
+    const bool chain = r3d_geti_or(a, "chain", 0) != 0 && M <= 64;
+#define RHQ(WF_, RS_) do { if (chain) RHQC(WF_, RS_, r4dchain); else RHQC(WF_, RS_, HaloUnchained); } while (0)
+#define RHQC(WF_, RS_, CH_)                                                                           \
     do {                                                                                         \
         if (wide) {                                                                              \
-            if (w2) RHQ_(WF_, RS_, kMaxWaves, 2); else RHQ_(WF_, RS_, kMaxWaves, 1);             \
+            if (w2) RHQ_(WF_, RS_, kMaxWaves, 2, CH_); else RHQ_(WF_, RS_, kMaxWaves, 1, CH_);             \
         } else {                                                                                 \
-            if (w2) RHQ_(WF_, RS_, kFold / kWave, 2); else RHQ_(WF_, RS_, kFold / kWave, 1);     \
+            if (w2) RHQ_(WF_, RS_, kFold / kWave, 2, CH_); else RHQ_(WF_, RS_, kFold / kWave, 1, CH_);     \
         }                                                                                        \
     } while (0)
-#define RHQ_(WF_, RS_, NW_, SUB_)                                                                \
-    R3D_KLAUNCH_S(R3D_KNAME(rmsnorm_had_quant_i8g_kernel<WF_, RS_, NW_, SUB_>), grid, blk, lds, \
+#define RHQ_(WF_, RS_, NW_, SUB_, CH_)                                                               \
+    R3D_KLAUNCH_S(R3D_KNAME(rmsnorm_had_quant_i8g_kernel<WF_, RS_, NW_, SUB_, CH_>), grid, blk, lds, \
                   (hipStream_t)s, xptr, rptr, wv, qptr, sptr, yptr, (uint32_t)n, (uint32_t)G,    \
                   eps, wadd, (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)qp,             \
                   (uint32_t)sp)
@@ -314,6 +320,7 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
         if (RS) RHQ(false, true); else RHQ(false, false);
     }
 #undef RHQ
+#undef RHQC
 #undef RHQ_
     return (int)hipGetLastError();
 }
