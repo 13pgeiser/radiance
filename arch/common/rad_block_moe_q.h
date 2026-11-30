@@ -585,6 +585,12 @@ struct MoeQ {
      * under expert_ggml. */
     const char* ggml_ty[2] = { nullptr, nullptr };
     int64_t     ggml_blk[2] = { 0, 0 };
+    /* The CPU tail (rad_cpu_tail_post, core/runtime/cputail.h): this layer's experts are int8
+     * rotated at i8a8h for both projections, two parity classes, none protected; its class widths
+     * and the four handles (gate_up codes and scales, down codes and scales) per place. */
+    bool        ct_ok = false;
+    int64_t     ct_wq[2] = { 0, 0 };
+    std::vector<rad_weight> ct_parts;
     /* Per projection (gate_up, down) under expert_exl3i: the rate (m / 16, and its canonical text for the op) and
      * the codebook's name, and the runs: one run a plane, each the even experts then the odd ones, declared in
      * that order so a (plane, parity) table is RAD_WTAB(first, ne / 2). */
@@ -1188,6 +1194,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_INVAL;
         }
     }
+    ct_wq[0] = wq[0];
+    ct_wq[1] = wq[1];
     for (int q = 0; q < ncls; ++q)
         if (wq[q] % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP ||
             (split && qlo[q] % RAD_SCALE_GROUP)) {
@@ -1288,6 +1296,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     gu_trellis = fmt[0] == 11;
     const char* const edtype[2] = { a8 ? kServed8[fmt[0]] : kServed[fmt[0]],
                                     a8 && !down_codebook_fp8 ? kServed8[fmt[1]] : kServed[fmt[1]] };
+    ct_ok = a8 && edtype[0] && edtype[1] && !std::strcmp(edtype[0], "i8a8h") &&
+            !std::strcmp(edtype[1], "i8a8h");
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit) -> int {
@@ -1957,6 +1967,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         RAD_NOWEIGHTS),
                     {w.x, w.h.x}, {w.x});
 
+    /* The CPU tail's view of the layer, by place. Its post permutes `sorted`, so a gather that
+     * reads the scatter's inverse is not served. */
+    ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
+            !gather_inv && ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
+    if (ct_ok) {
+        ct_parts.assign((size_t)(n_reg * 4), 0);
+        for (int64_t s = 0; s < n_reg; ++s) {
+            ct_parts[(size_t)(s * 4 + 0)] = w_gu[(size_t)s];
+            ct_parts[(size_t)(s * 4 + 1)] = w_gus[(size_t)s];
+            ct_parts[(size_t)(s * 4 + 2)] = w_dn[(size_t)s];
+            ct_parts[(size_t)(s * 4 + 3)] = w_dns[(size_t)s];
+        }
+    }
     /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
     if (!c.sigmoid_router && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
@@ -2239,6 +2262,18 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
+    /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
+    bool ct_posted = false;
+    if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
+        RadCpuTail d{};
+        d.layer = layer;
+        d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
+        d.n_embd = g.n_embd; d.a_group = gin_g;
+        d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
+        d.parts = ct_parts.data();
+        d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
+        ct_posted = rad_cpu_tail_post(c_, &d) > 0;
+    }
     if (c.expert_exl3i)
         issue_exl3i(c_, op_gu, EXL3I_MOE_GATE_UP, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brows(b_xih, rows * k));
@@ -2314,6 +2349,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.edn, rows * k), sp };
         rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     }
+    if (ct_posted) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
     /* This layer's streamed experts are consumed; the next layer's copies may start. */
     (void)rad_expert_prefetch_mark(c_);
     /* The protected experts, over the trailing offsets: the quantised down GEMM zeroed their
