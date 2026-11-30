@@ -2067,7 +2067,9 @@ static const RadConstraint cAttnDecodeH256G6Bf16[] = {
     C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* attn_decode_h128_gqa4_bf16kv: libhalo's windowed gqa 4 decode over the bf16 cache; the window is a
- * launch argument (0 = full attention), causal either way. */
+ * launch argument (0 = full attention), causal either way. Window 0 is also taken from
+ * attn_paged_bf16_decode: libhalo serves those shapes with the same kernel (kspeed, window 0 q_len 1:
+ * 7.90 us here, 7.97 us libhalo's attn_decode_h128, 10.98 us the old row), so the row is not slower. */
 static const RadConstraint cAttnDecodeH128G4Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
