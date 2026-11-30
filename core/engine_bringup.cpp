@@ -37,6 +37,7 @@
 #include "text/tokenizer.h"
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -49,6 +50,8 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -5135,6 +5138,13 @@ int Engine::configure_kv() {
             shard_off[i] = slot;
             slot += ranks_[i]->kv.checkpoint_bytes();
         }
+        /* With the disk tier asked for, a slot is padded to whole 4 KiB pages with room for the
+         * disk slot's header in its tail, so it can be written and read with O_DIRECT in place
+         * (core/mem/kvdisk.h). The shards keep their offsets; the pad is under 0.01%. */
+        ck_payload_bytes_ = slot;
+        if (slot > 0 && !cfg_.prefix_cache_disk_dir.empty() && cfg_.prefix_cache_disk_gib > 0 &&
+            cfg_.prefix_cache_mib > 0)
+            slot = slot_pitch(slot);
         /* A slot holds linear state, a trunk's window (KVGroupPlan::win_snap), or both; a block
          * drafter's window rides beside a trunk's window where the engine snapshots it. */
         bool linear = false;
@@ -5250,6 +5260,12 @@ int Engine::configure_kv() {
             rad_dev_props(ranks_[0]->device, &tprops);
             tc.host_cap_bytes  = tprops.unified ? 0 : (cfg_.prefix_cache_mib << 20);
             tc.entry_bytes     = slot_bytes;
+            /* The disk tier writes and reads host slots in place with O_DIRECT: a slot is padded
+             * to whole 4 KiB pages with the disk header in the pad (60,320 B -> 61,440 B for one model,
+             * 1.9% more host memory for the same --prefix-cache-mib). TierExec copies at the
+             * arena's pitch, so the pad is never touched by a transfer. */
+            if (!cfg_.prefix_cache_disk_dir.empty() && cfg_.prefix_cache_disk_gib > 0)
+                tc.entry_bytes = slot_pitch(slot_bytes);
             tc.ckpt_bytes      = ck_slot_bytes;
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
@@ -5347,6 +5363,9 @@ int Engine::configure_kv() {
             ranks_[0]->prefix.set_tiers(&T);
             /* Logged whether the tiers are on or off. */
             RAD_INFO("%s", T.report().c_str());
+            /* The durable disk tier under the host tier, rehydrated from its journal. A tier that
+             * cannot open is logged and left off; the engine serves without it. */
+            RAD_TRY(open_disk_tier());
         }
     }
 
@@ -6236,6 +6255,239 @@ int Engine::build_vocab_view() {
     }
     RAD_INFO("gbnf: vocabulary index built in %.0f ms, %s", gi.build_ms,
              humanb((int64_t)gi.bytes).c_str());
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ the durable disk tier */
+/* What a file is, for the fingerprint: its path, size and modification time. The container's
+ * 65 GB body is not hashed; a rebuilt container under the same name changes its size or mtime. */
+static std::string file_identity(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return path + ":missing";
+    return fmt("%s:%lld:%lld.%09ld", path.c_str(), (long long)st.st_size, (long long)st.st_mtim.tv_sec,
+               (long)st.st_mtim.tv_nsec);
+}
+
+/* The executable and every shared object it mapped from its own install prefix (the kernel
+ * libraries and the architecture plugin): a rebuild of any of them may round differently, so it
+ * starts the tier cold. Conservative on purpose. */
+static std::string build_identity() {
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return "unknown";
+    buf[n] = 0;
+    const std::string exe = buf;
+    std::string prefix = exe;
+    for (int up = 0; up < 2; ++up) {
+        const size_t sl = prefix.find_last_of('/');
+        if (sl == std::string::npos || sl == 0) break;
+        prefix.resize(sl);
+    }
+    std::set<std::string> libs;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        const size_t at = line.find('/');
+        if (at == std::string::npos) continue;
+        const std::string path = line.substr(at);
+        if (path.compare(0, prefix.size() + 1, prefix + "/") == 0 && path != exe &&
+            path.find(".so") != std::string::npos)
+            libs.insert(path);
+    }
+    std::string out = file_identity(exe);
+    for (const std::string& l : libs) out += ";" + file_identity(l);
+    return out;
+}
+
+int Engine::open_disk_tier() {
+    const bool asked = !cfg_.prefix_cache_disk_dir.empty() || cfg_.prefix_cache_disk_gib > 0;
+    if (!asked) return RAD_OK;
+    auto off = [&](const std::string& why) {
+        RAD_WARN("kv disk tier: off -- %s", why.c_str());
+        disk_.reset();
+        return RAD_OK;
+    };
+    if (cfg_.prefix_cache_disk_dir.empty() || cfg_.prefix_cache_disk_gib <= 0)
+        return off("it needs both --prefix-cache-disk-dir and --prefix-cache-disk-gib");
+    Rank& lead = *ranks_[0];
+    PrefixCache& pc = lead.prefix;
+    IdleTiers& T = lead.tiers;
+    if (!pc.enabled()) return off("the prefix cache is off");
+    if (!pc.demotable())
+        return off("a cached KV group streams (--kv-resident), and the disk tier does not "
+                   "serve streamed groups yet");
+    if (!T.host_on() || !pump_ || !lead.tierx.enabled())
+        return off("the host tier is off (--prefix-cache-mib): it stages every disk read and write");
+    if (pc.block_size() > kKJTokens)
+        return off(fmt("a cache entry is %lld tokens; the journal records at most %d",
+                       (long long)pc.block_size(), kKJTokens));
+
+    std::vector<const KVManager*> rank_kv;
+    for (auto& r : ranks_) rank_kv.push_back(&r->kv);
+    TierExec::SlotLayout L;
+    RAD_TRY(TierExec::slot_layout(rank_kv, pc.entry_groups(), &L));
+    const int64_t entry_payload = L.slot_bytes, entry_pitch = T.entry_bytes();
+    if (entry_pitch < entry_payload + kSlotHeaderBytes || entry_pitch % 4096 != 0)
+        return off("the host tier's slots are not padded for the disk");
+    const int64_t ck_pitch = ck_store_.enabled() ? ck_store_.slot_bytes() : 0;
+    const bool ck_on = ck_pitch > 0 && ck_payload_bytes_ > 0 && ck_pitch % 4096 == 0 &&
+                       ck_pitch >= ck_payload_bytes_ + kSlotHeaderBytes;
+
+    /* ---- what must match for a stored block or snapshot to be served ---- */
+    TierFingerprint fp;
+    fp.add("radiance", RAD_VERSION);
+    {
+        std::string libs;
+        for (const PluginId& p : plugins_.kernels)
+            libs += (libs.empty() ? "" : ",") + p.name + (p.version.empty() ? "" : "@" + p.version);
+        fp.add("kernels", libs);
+        fp.add("arch_plugin", plugins_.arch_plugin + "@" + plugins_.arch_version + "/" +
+                                  plugins_.arch_id + "/" + plugins_.arch_quant);
+    }
+    fp.add("build", build_identity());
+    fp.add("container", file_identity(cfg_.model));
+    fp.add("model", fmt("%s/%s/%s/layers=%lld", meta_.name ? meta_.name : "", meta_.arch_id ? meta_.arch_id : "",
+                        meta_.quant ? meta_.quant : "", (long long)meta_.n_layers));
+    fp.add("kv_cache_dtype", cfg_.kv_cache_dtype);
+    fp.add("tp", fmt("%d wire=%s", cfg_.tp, cfg_.tp_wire_exact ? "exact" : "wht6"));
+    fp.add("rope_scaling", cfg_.rope_scaling);
+    fp.add("rope", rope_identity(meta_kv_k_, meta_kv_v_));
+    fp.add("cvec_salt", fmt("%llu", (unsigned long long)cvec_salt_));
+    {
+        std::string g;
+        for (size_t k = 0; k < pc.entry_groups().size(); ++k) {
+            const int32_t gi = pc.entry_groups()[k];
+            for (size_t r = 0; r < ranks_.size(); ++r) {
+                const KVGroupPlan* p = ranks_[r]->kv.plan(gi);
+                if (p) g += fmt("%s%s:r%zu:%lld", g.empty() ? "" : ",", p->name.c_str(), r,
+                                (long long)p->bytes_per_block);
+            }
+        }
+        fp.add("entry", fmt("block=%lld payload=%lld rep=%lld groups=%s", (long long)pc.block_size(),
+                            (long long)entry_payload, (long long)L.rep_bytes, g.c_str()));
+        std::string own;
+        for (size_t r = 0; r < L.own_off.size(); ++r)
+            own += fmt("%s%lld+%lld", r ? "," : "", (long long)L.own_off[r],
+                       (long long)(r < L.own_bytes.size() ? L.own_bytes[r] : 0));
+        fp.add("entry_shards", own);
+    }
+    {
+        std::string ck;
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            ck += fmt("%sr%zu=%lld", r ? "," : "", r, (long long)ranks_[r]->kv.checkpoint_bytes());
+            for (const KVGroupPlan& p : ranks_[r]->kv.plans())
+                if (p.stateful() || p.win_snap)
+                    ck += fmt(":%s/%d/%lld/%lld/%lld", p.name.c_str(), p.kind, (long long)p.n_layers,
+                              (long long)p.bytes_per_state, (long long)p.window_blocks);
+        }
+        fp.add("snapshot", fmt("payload=%lld interval=%lld window=%d %s", (long long)ck_payload_bytes_,
+                               (long long)pc.checkpoint_interval(),
+                               lead.kv.has_window_snapshot() ? 1 : 0, ck.c_str()));
+    }
+
+    /* ---- sizes ---- */
+    const int64_t total = cfg_.prefix_cache_disk_gib << 30;
+    int64_t ck_bytes = !ck_on ? 0
+                     : cfg_.prefix_cache_disk_ckpt_gib >= 0 ? (cfg_.prefix_cache_disk_ckpt_gib << 30)
+                                                            : total * 35 / 100;
+    ck_bytes = std::min(ck_bytes, total);
+    DiskTier::Config c;
+    const std::string name = !cfg_.served_model_name.empty() ? cfg_.served_model_name
+                           : (meta_.name && meta_.name[0] ? std::string(meta_.name) : std::string("model"));
+    c.dir = cfg_.prefix_cache_disk_dir + "/" + name;
+    c.fp = fp;
+    c.block_payload = entry_payload;
+    c.block_pitch = entry_pitch;
+    c.ckpt_payload = ck_on ? ck_payload_bytes_ : 0;
+    c.ckpt_pitch = ck_on ? ck_pitch : 0;
+    c.ckpt_slots = ck_on ? ck_bytes / ck_pitch : 0;
+    c.block_slots = (total - c.ckpt_slots * std::max<int64_t>(ck_pitch, 0)) / entry_pitch;
+    c.block_tokens = (int)pc.block_size();
+    c.ttl_s = cfg_.prefix_cache_disk_ttl;
+    c.keep_free_bytes = cfg_.prefix_cache_disk_keep_free_gib << 30;
+    if (c.block_slots <= 0) return off("--prefix-cache-disk-gib leaves no room for blocks");
+    auto d = std::make_unique<DiskTier>();
+    if (d->open(c) != RAD_OK) return off(d->report());
+    disk_ = std::move(d);
+    RAD_INFO("%s", disk_->report().c_str());
+
+    /* ---- rehydrate: the journal's entries become off-device Disk records, its snapshots detached
+     * ones; lookups stop at them until a fetch brings them back (Engine::disk_fetch). ---- */
+    const uint64_t t0 = rad_mono_ns();
+    const uint64_t mono = rad_mono_ns(), wall = wall_ns_now();
+    auto to_mono = [&](uint64_t w) -> uint64_t {
+        if (w == 0 || w > wall) return mono;
+        const uint64_t age = wall - w;
+        return age < mono ? mono - age : 1;
+    };
+    int64_t nb = 0, nc = 0;
+    const auto& bb = disk_->boot_blocks();
+    for (const DiskTier::BlockRec& b : bb) {
+        if (b.n_tok != pc.block_size()) continue;
+        const BlockHash k{ b.key.hi, b.key.lo }, p{ b.parent.hi, b.parent.lo };
+        const uint64_t used = to_mono(b.wall_ns);
+        pc.adopt_disk_entry(k, p, b.tokens, b.n_tok, used);
+        T.adopt_disk(k, p, b.depth, used, b.tokens, b.n_tok);
+        ++nb;
+    }
+    for (const DiskTier::CkptRec& ck : disk_->boot_ckpts()) {
+        pc.adopt_disk_ckpt(BlockHash{ ck.key.hi, ck.key.lo }, ck.pos, to_mono(ck.wall_ns));
+        ++nc;
+    }
+    pc.adopt_disk_done();
+    /* The session view: one row per chain leaf (an entry no other entry names as parent), walked
+     * back to its root; at most 4096 rows, the most recently used first. */
+    int64_t rows = 0;
+    {
+        std::unordered_map<BlockHash, size_t, BlockHashHash> at;
+        std::unordered_set<BlockHash, BlockHashHash> parents;
+        at.reserve(bb.size());
+        for (size_t i = 0; i < bb.size(); ++i) {
+            at.emplace(BlockHash{ bb[i].key.hi, bb[i].key.lo }, i);
+            if (bb[i].parent.valid()) parents.insert(BlockHash{ bb[i].parent.hi, bb[i].parent.lo });
+        }
+        std::vector<size_t> leaves;
+        for (size_t i = 0; i < bb.size(); ++i)
+            if (!parents.count(BlockHash{ bb[i].key.hi, bb[i].key.lo })) leaves.push_back(i);
+        std::sort(leaves.begin(), leaves.end(),
+                  [&](size_t a, size_t b) { return bb[a].wall_ns > bb[b].wall_ns; });
+        if (leaves.size() > 4096) leaves.resize(4096);
+        std::vector<BlockHash> chain;
+        for (size_t li : leaves) {
+            chain.clear();
+            size_t cur = li;
+            bool whole = false;
+            for (size_t guard = 0; guard <= bb.size(); ++guard) {
+                chain.push_back(BlockHash{ bb[cur].key.hi, bb[cur].key.lo });
+                if (!bb[cur].parent.valid()) { whole = bb[cur].depth == 0; break; }
+                auto pi = at.find(BlockHash{ bb[cur].parent.hi, bb[cur].parent.lo });
+                if (pi == at.end()) break;
+                cur = pi->second;
+            }
+            if (!whole) continue;
+            std::reverse(chain.begin(), chain.end());
+            T.note_session((1ull << 62) | (uint64_t)++rows, chain,
+                           (int64_t)chain.size() * pc.block_size(), to_mono(bb[li].wall_ns));
+        }
+    }
+    disk_->release_boot();
+    T.set_disk(disk_.get());
+    pc.set_disk(disk_.get());
+    pump_->ck_ev.assign(ranks_.size(), nullptr);
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        RAD_TRY(rad_dev_set(ranks_[i]->device));
+        if (rad_event_create(&pump_->ck_ev[i]) != RAD_OK) {
+            RAD_TRY(rad_dev_set(ranks_[0]->device));
+            T.set_disk(nullptr);
+            pc.set_disk(nullptr);
+            return off("no event for the snapshot writes");
+        }
+    }
+    RAD_TRY(rad_dev_set(ranks_[0]->device));
+    RAD_INFO("kv disk tier: recovered %lld entries (%lld tokens of context), %lld snapshots and %lld "
+             "session rows in %.2f s; they restore from disk on their next hit",
+             (long long)nb, (long long)(nb * pc.block_size()), (long long)nc, (long long)rows,
+             (double)(rad_mono_ns() - t0) * 1e-9);
     return RAD_OK;
 }
 

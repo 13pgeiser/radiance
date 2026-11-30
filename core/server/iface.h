@@ -87,6 +87,10 @@ struct SchedMetrics {
     /* Removed by --prefix-cache-ttl, cumulative. Not evictions: nothing wanted the memory. */
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;
     int64_t prefix_released = 0, prefix_ckpt_released = 0;
+    /* The durable disk tier (sched/metrics.h). */
+    int64_t prefix_disk_writes = 0, prefix_disk_bytes_written = 0, prefix_disk_skipped = 0;
+    int64_t prefix_disk_reads = 0, prefix_disk_bytes_read = 0, prefix_disk_verify_failures = 0;
+    int64_t prefix_disk_evictions = 0, prefix_disk_used_bytes = 0, prefix_disk_cap_bytes = 0;
     /* Decoupled prefix caching (spec §7.3). `prefix_hit_rate` is the attention hit rate, as in
      * vLLM. The linear side hits at a different granularity (whole checkpoints, not blocks), so
      * it is reported separately, with token counts and checkpoints written. */

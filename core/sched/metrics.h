@@ -136,6 +136,11 @@ struct SchedMetrics {
     int64_t prefix_ckpt_retired = 0, prefix_ckpt_lru = 0, prefix_ckpt_refused = 0;
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;   /* --prefix-cache-ttl */
     int64_t prefix_released = 0, prefix_ckpt_released = 0; /* DELETE /sessions */
+    /* The durable disk tier: writes and reads (slots), their bytes, writes skipped by a full queue,
+     * reads that failed their verify (each a miss), slots given up, and the bytes in use. */
+    int64_t prefix_disk_writes = 0, prefix_disk_bytes_written = 0, prefix_disk_skipped = 0;
+    int64_t prefix_disk_reads = 0, prefix_disk_bytes_read = 0, prefix_disk_verify_failures = 0;
+    int64_t prefix_disk_evictions = 0, prefix_disk_used_bytes = 0, prefix_disk_cap_bytes = 0;
     /* Admissions whose attention hit was cut to nothing: no snapshot at or below it (recurrent
      * state or a window snapshot), a windowed trunk group no window snapshot covers, or blocks
      * that could not be adopted. `hit_cut_resumed_below` counts those that resumed at a

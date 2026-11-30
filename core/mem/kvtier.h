@@ -49,6 +49,7 @@
  */
 #pragma once
 #include "mem/hostarena.h"
+#include "mem/kvjournal.h"
 #include "mem/kv.h"
 #include "mem/prefix.h"
 #include "rad_core.h"
@@ -62,11 +63,17 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace rad {
 
-enum class KVTier : uint8_t { Device = 0, Host = 1 };
+class DiskTier;
+
+/* Disk: the entry's only copy is a slot of the durable disk tier (core/mem/kvdisk.h). A lookup stops
+ * there as at a host entry; the engine fetches it disk -> host off the step path, and the host ->
+ * device restore runs as for any host entry. */
+enum class KVTier : uint8_t { Device = 0, Host = 1, Disk = 2 };
 const char* kv_tier_name(KVTier t);
 
 /* One entry moving one step. Block ids travel in the job because the record is `pending` and
@@ -119,7 +126,8 @@ public:
      * for one: once published, the request has stopped writing it. `depth` is the entry's block
      * index in its chain; among entries used at the same moment the deeper one is worth less. */
     void note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
-                   int64_t depth = 0);
+                   int64_t depth = 0, const BlockHash* parent = nullptr,
+                   const int32_t* toks = nullptr, int n_tok = 0);
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
@@ -134,7 +142,51 @@ public:
 
     /* Device for keys this object has never seen: the cache holds them in the pool. */
     KVTier tier_of(const BlockHash& key) const;
+    /* In host memory with no job out: a restore can promote it. A Disk record is off-device too
+     * but not restorable until fetched. */
     bool   resident_off_device(const BlockHash& key) const;
+
+    /* ---------------- the durable disk tier (core/mem/kvdisk.h) ----------------
+     *
+     * Every host copy that lands is also queued for the disk (report(), WriteBack). Until the
+     * write reports through disk_landed() its host slot is pinned: a free of it is deferred. Once
+     * on disk, a record that loses its host copy (capacity drop, expiry, a VRAM eviction) becomes a
+     * Disk record instead of being forgotten; forget() itself reaches the disk (FREE). */
+    void set_disk(DiskTier* d) { std::lock_guard lk(mu_); disk_ = d; }
+    bool disk_on() const { return disk_ != nullptr; }
+    void disk_landed(const BlockHash& key, int32_t host_slot, bool ok);
+    /* The disk gave the slot up (capacity, its TTL): a Disk-only record goes, and the cache with it. */
+    void disk_evicted(const BlockHash& key);
+    /* The cache is about to lose the entry's last RAM/VRAM copy (eviction, expiry): if the disk
+     * holds it, keep the entry as a Disk record and answer true; else false (forget as before). */
+    bool to_disk_only(const BlockHash& key);
+    /* Per key of a chain: 0 device or unknown, 1 host, 2 disk, 3 disk with a fetch out. */
+    void chain_tiers(const BlockHash* keys, int64_t n, std::vector<uint8_t>* out) const;
+    /* A hit or publish used this chain: stamp the deepest entry the disk holds (TOUCH). */
+    void disk_touch_chain(const BlockHash* keys, int64_t n);
+    /* A fetch for these Disk records: host slots (made room for by giving up host copies the disk
+     * already holds, never one in `spare`), each record pending until fetch_landed(). Takes them in
+     * order and stops where the arena runs out; returns how many. */
+    struct FetchSlot {
+        BlockHash key;
+        int32_t   slot = -1;
+        int64_t   depth = 0;
+        int       n_tok = 0;
+        int32_t   tokens[kKJTokens] = {};
+    };
+    int64_t plan_fetch(const std::vector<BlockHash>& keys,
+                       const std::unordered_set<BlockHash, BlockHashHash>& spare,
+                       std::vector<FetchSlot>* out);
+    /* A fetch's read reported: the record becomes a host record (ok) or goes, with the cache's
+     * entry and its disk slot (a bad slot is a miss, never an error). */
+    void fetch_landed(const BlockHash& key, int32_t slot, bool ok, uint64_t now_ns);
+    /* A planned fetch that is not issued after all: the slot goes back, the record stays Disk. */
+    void fetch_cancel(const BlockHash& key, int32_t slot);
+    /* POST /reset_prefix_cache: the disk is being reset as a whole; no record holds a disk copy. */
+    void disk_forget_all();
+    /* Boot: a record the disk's journal holds. */
+    void adopt_disk(const BlockHash& key, const BlockHash& parent, int64_t depth, uint64_t used_ns,
+                    const int32_t* toks, int n_tok);
 
     /* ---------------- copy on idle ----------------
      *
@@ -223,7 +275,7 @@ public:
         int64_t     bytes = 0;
         uint64_t    first_seen_ns = 0;
         uint64_t    last_used_ns = 0;
-        int64_t     on_device = 0, on_host = 0;                /* blocks, by tier */
+        int64_t     on_device = 0, on_host = 0, on_disk = 0;   /* blocks, by tier */
         /* Linear state on a hybrid model, counted apart from blocks: a snapshot is thousands of
          * blocks' worth of bytes and there are only --checkpoint-slots of them. */
         int64_t     snapshots = 0;                             /* this session holds */
@@ -293,6 +345,9 @@ public:
         /* Step-thread host time under the scheduler's lock: restores issued at admission, and
          * copies landed synchronously under pressure. Not link time. */
         int64_t restores = 0, restore_ns = 0, flushes = 0, flush_ns = 0;
+        /* The disk tier: host copies queued to disk, records demoted to Disk-only, fetched back,
+         * and fetches that failed their verify (each a miss). */
+        int64_t disk_queued = 0, to_disk = 0, fetched = 0, fetch_failed = 0;
     };
     /* The step thread's own time on the tiers (see Stats). */
     void note_restore(int64_t ns) { std::lock_guard lk(mu_); ++stats_.restores; stats_.restore_ns += ns; }
@@ -339,8 +394,18 @@ private:
          * records: one block in (interval / block_size) is a checkpoint position. */
         int32_t  ck_slot = -1;
         int64_t  ck_pos = 0;
+        /* ---- the disk tier ----
+         * `on_disk`: a landed disk copy. `disk_q`: a write queued (its host slot is pinned). The
+         * parent and token ids are what the disk slot's header and the journal carry. */
+        bool     on_disk = false;
+        bool     disk_q = false;
+        uint8_t  n_tok = 0;
+        int32_t  tok[kKJTokens] = {};
+        BlockHash parent;
         HostLru::iterator it;
     };
+    /* Queue a write of the record's host copy to the disk. */
+    void disk_write(const BlockHash& key, Rec& r);
 
     /* Blocks in VRAM with no host copy yet. */
     bool wants_copy(const Rec& r) const;
@@ -429,6 +494,15 @@ private:
     std::unordered_map<BlockHash, std::vector<uint64_t>, BlockHashHash> roots_;
     std::string model_;
     std::function<void(const BlockHash&)> on_drop_;
+    DiskTier* disk_ = nullptr;
+    /* Host slots a disk write is reading, and whether a free arrived meanwhile. */
+    std::unordered_map<int32_t, bool> disk_busy_;
+    /* Device records whose host copy and disk copy have both landed: the host copy is the first to
+     * go when the arena must stage more (make_disk_room). Stale keys are skipped when reached. */
+    std::deque<BlockHash> dev_disk_clean_q_;
+    /* Free up to `n` host slots whose entries the disk holds: host-only ones (least valuable first)
+     * become Disk records, device ones lose only their host copy. Returns how many. */
+    int64_t make_disk_room(int64_t n);
     Stats    stats_;
     std::string report_;
 };

@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <unordered_set>
 #include <cstdint>
 #include <cstdlib>
 #include <climits>
@@ -994,6 +995,8 @@ Engine::~Engine() {
         fatal("model %s: refusing to free memory after a failed device fence; exiting for restart",
               cfg_.served_model_name.c_str());
     depth_log_stats("final");
+    /* The disk tier's writer finishes its queue first: it reads pinned host slots freed below. */
+    disk_.reset();
     /* The control vector's per-rank direction copies. Uploaded at declare, outside any arena, so
      * nothing else frees them; each rank's copy is freed with that rank's device bound, since the
      * allocator is per device. */
@@ -1579,6 +1582,8 @@ int Engine::step_loop() {
                 if (const int rc = release_deferred_quietly(); rc < 0) return fail_loop(rc);
             }
             tier_tick();
+            /* A disk fetch is out: poll at the shortest wait, its admission is waiting on it. */
+            if (disk_fetch_pending()) idle = 0;
             /* A park waits here once the tiers' copies have landed, before the idle work that
              * would touch the card (the loan's fills). */
             if (hold_req_.load(std::memory_order_acquire) && !(pump_ && !pump_->copy.empty())) {
@@ -2759,6 +2764,7 @@ void Engine::tier_tick() {
     Rank& lead = *ranks_[0];
     if (!pump_ || !lead.tierx.enabled()) return;
     TierPump& P = *pump_;
+    if (disk_) disk_tick();
     const uint64_t now = rad_mono_ns();
 
     /* ---- a copy that has landed on every rank is reported ---------------------------------- */
@@ -2828,6 +2834,185 @@ void Engine::tier_tick() {
             const auto lk = sched_.hold();
             if (report_tier_jobs(jobs, ok, now) < 0) return;
         }
+    }
+}
+
+/* ------------------------------------------------------------------ the durable disk tier */
+
+static uint64_t mono_to_wall_ns(uint64_t used_ns) {
+    const uint64_t mono = rad_mono_ns(), wall = wall_ns_now();
+    return used_ns && used_ns <= mono ? wall - (mono - used_ns) : wall;
+}
+
+bool Engine::disk_fetch_pending() const { return pump_ && !pump_->fetch_t0.empty(); }
+
+/* Under the scheduler's lock, from the restore path. True while the admission must wait: a fetch
+ * for this request (or for a chain it shares) is out, or one was just issued. */
+bool Engine::disk_fetch(const Request& req) {
+    if (!disk_ || !pump_) return false;
+    TierPump& P = *pump_;
+    auto fr = P.fetch_of_req.find(req.id);
+    if (fr != P.fetch_of_req.end()) {
+        if (P.fetch_t0.count(fr->second)) return true;
+        P.fetch_of_req.erase(fr);
+    }
+    if (P.fetch_of_req.size() > 4096)
+        for (auto it = P.fetch_of_req.begin(); it != P.fetch_of_req.end();)
+            it = P.fetch_t0.count(it->second) ? std::next(it) : P.fetch_of_req.erase(it);
+    Rank& lead = *ranks_[0];
+    PrefixCache& pc = lead.prefix;
+    IdleTiers& T = lead.tiers;
+    std::vector<MMContentKey> mm;
+    media_keys(req, &mm, cvec_salt_for(req.sp.use_control_vector));
+    PrefixCache::DiskFetchPlan plan;
+    pc.disk_fetch_plan(req.prompt, mm, &plan);
+    if (plan.pending) return true;
+    if (plan.blocks.empty() && !plan.ckpt.valid()) return false;
+
+    const std::unordered_set<BlockHash, BlockHashHash> spare(plan.chain.begin(), plan.chain.end());
+    std::vector<IdleTiers::FetchSlot> fs;
+    const int64_t got = T.plan_fetch(plan.blocks, spare, &fs);
+    auto cancel = [&](const char* why) {
+        for (const IdleTiers::FetchSlot& f : fs) T.fetch_cancel(f.key, f.slot);
+        const uint64_t now = rad_mono_ns();
+        if (now - P.disk_warned_ns >= 60ull * 1000000000ull) {
+            P.disk_warned_ns = now;
+            RAD_WARN("kv disk tier: request %llu: %lld entries and %s snapshot on disk not fetched: "
+                     "%s; the rest is prefilled", (unsigned long long)req.id,
+                     (long long)plan.blocks.size(), plan.ckpt.valid() ? "a" : "no", why);
+        }
+        return false;
+    };
+    if (got < (int64_t)plan.blocks.size())
+        return cancel("the host tier (--prefix-cache-mib) has no room for them");
+    int32_t ck_slot = -1;
+    if (plan.ckpt.valid() && pc.attach_for_fetch(plan.ckpt, &ck_slot) != RAD_OK)
+        return cancel("no checkpoint slot is free");
+
+    std::vector<DiskTier::Read> reads;
+    reads.reserve(fs.size() + 1);
+    for (const IdleTiers::FetchSlot& f : fs) {
+        DiskTier::Read r;
+        r.store = KJ_BLOCKS;
+        r.key = { f.key.hi, f.key.lo };
+        r.pos = f.depth;
+        r.n_tok = f.n_tok;
+        std::memcpy(r.tokens, f.tokens, sizeof r.tokens);
+        r.dst = T.arena().at(f.slot);
+        r.dst_slot = f.slot;
+        reads.push_back(r);
+    }
+    if (ck_slot >= 0) {
+        DiskTier::Read r;
+        r.store = KJ_CKPTS;
+        r.key = { plan.ckpt.hi, plan.ckpt.lo };
+        r.pos = plan.ckpt_pos;
+        r.dst = ck_store_.at(ck_slot);
+        r.dst_slot = ck_slot;
+        reads.push_back(r);
+    }
+    const uint64_t id = disk_->fetch(std::move(reads));
+    P.fetch_of_req[req.id] = id;
+    P.fetch_t0[id] = rad_mono_ns();
+    RAD_DEBUG("kv disk tier: request %llu: fetching %zu entries%s from disk (to token %lld)",
+              (unsigned long long)req.id, fs.size(), ck_slot >= 0 ? " and a snapshot" : "",
+              (long long)plan.target);
+    return true;
+}
+
+void Engine::disk_tick() {
+    TierPump& P = *pump_;
+    Rank& lead = *ranks_[0];
+    /* Snapshots a publish queued. Their save copies were only issued (commit_checkpoint marks a
+     * snapshot valid when the step's results are collected), so an event behind them on every
+     * rank's stream says when the slot holds the state; only then may the writer read it. */
+    if (!P.ck_ev_out && !P.ck_ev.empty()) {
+        {
+            const auto lk = sched_.hold();
+            lead.prefix.take_disk_ckpts(&P.ck_wait);
+        }
+        if (!P.ck_wait.empty()) {
+            bool ok = true;
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[i]->device);
+                if (rad_event_record(P.ck_ev[i], ranks_[i]->ctx.stream()) != RAD_OK) ok = false;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+            if (ok) {
+                P.ck_ev_out = true;
+            } else {
+                const auto lk = sched_.hold();
+                for (const auto& w : P.ck_wait) lead.prefix.ckpt_disk_landed(w.key, w.slot, false);
+                P.ck_wait.clear();
+            }
+        }
+    }
+    if (P.ck_ev_out) {
+        bool all = true;
+        for (size_t i = 0; i < ranks_.size() && all; ++i) {
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[i]->device);
+            if (rad_event_query(P.ck_ev[i]) == 0) all = false;
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+        if (all) {
+            std::vector<std::pair<PrefixCache::DiskCkWrite, bool>> done;
+            for (const auto& w : P.ck_wait) {
+                const DiskTier::Put p = disk_->put_ckpt(KJKey{ w.key.hi, w.key.lo }, w.pos,
+                                                        ck_store_.at(w.slot), w.slot,
+                                                        mono_to_wall_ns(w.used_ns));
+                if (p != DiskTier::Put::Queued) done.push_back({ w, p == DiskTier::Put::OnDisk });
+            }
+            if (!done.empty()) {
+                const auto lk = sched_.hold();
+                for (const auto& d : done) lead.prefix.ckpt_disk_landed(d.first.key, d.first.slot, d.second);
+            }
+            P.ck_wait.clear();
+            P.ck_ev_out = false;
+        }
+    }
+
+    /* What the writer and the readers finished. */
+    std::vector<DiskTier::Landed> landed;
+    std::vector<DiskTier::Evicted> evicted;
+    std::vector<DiskTier::Fetched> fetched;
+    disk_->drain(&landed, &evicted, &fetched);
+    if (landed.empty() && evicted.empty() && fetched.empty()) return;
+    const uint64_t now = rad_mono_ns();
+    const auto lk = sched_.hold();
+    for (const DiskTier::Landed& l : landed) {
+        const BlockHash k{ l.key.hi, l.key.lo };
+        if (l.store == KJ_BLOCKS) lead.tiers.disk_landed(k, l.src_slot, l.ok);
+        else lead.prefix.ckpt_disk_landed(k, l.src_slot, l.ok);
+    }
+    for (const DiskTier::Evicted& e : evicted) {
+        const BlockHash k{ e.key.hi, e.key.lo };
+        if (e.store == KJ_BLOCKS) lead.tiers.disk_evicted(k);
+        else lead.prefix.ckpt_disk_evicted(k);
+    }
+    for (DiskTier::Fetched& f : fetched) {
+        int64_t blocks = 0, bad = 0, ck = 0;
+        for (const DiskTier::Read& r : f.reads) {
+            const BlockHash k{ r.key.hi, r.key.lo };
+            if (!r.ok) ++bad;
+            if (r.store == KJ_BLOCKS) { lead.tiers.fetch_landed(k, r.dst_slot, r.ok, now); ++blocks; }
+            else { lead.prefix.ckpt_fetch_landed(k, r.ok); ck += r.ok; }
+            if (!r.ok)
+                RAD_WARN("kv disk tier: a %s slot failed its check (%s): served as a miss",
+                         r.store == KJ_BLOCKS ? "block" : "snapshot",
+                         r.verdict < 0 ? "not on disk any more" : slot_verdict_name(r.verdict));
+        }
+        double ms = 0;
+        auto t = P.fetch_t0.find(f.id);
+        if (t != P.fetch_t0.end()) {
+            ms = (double)(now - t->second) * 1e-6;
+            P.fetch_t0.erase(t);
+        }
+        const int64_t bytes = blocks * disk_->pitch(KJ_BLOCKS) + ck * disk_->pitch(KJ_CKPTS);
+        RAD_INFO("kv disk tier: fetched %lld entries (%lld tokens) and %lld snapshot(s), %s, in "
+                 "%.1f ms (%.2f GB/s)%s", (long long)blocks,
+                 (long long)(blocks * lead.prefix.block_size()), (long long)ck, humanb(bytes).c_str(),
+                 ms, ms > 0 ? (double)bytes / (ms * 1e6) : 0.0,
+                 bad ? fmt(", %lld failed their check", (long long)bad).c_str() : "");
     }
 }
 
@@ -3033,6 +3218,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         /* Called inside Scheduler::step() under its lock, which makes touching the cache and rank
          * 0's manager safe; nothing here may call back into the scheduler. */
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
+            /* Disk first: a chain the disk tier holds is read into host slots by the reader pool,
+             * never here under the lock; the admission waits (other sequences step on) and the
+             * next attempt finds host entries, which the restore below promotes as usual. */
+            if (disk_ && disk_fetch(req)) return RestoreResult::Declined;
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
@@ -3088,6 +3277,25 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
          * cache binding under the scheduler's lock when dropping already-copied entries did not
          * free enough: all waiting copies are landed now, so those entries can leave VRAM. */
         b->flush_fn = [this]() -> bool { return flush_copies(); };
+        if (disk_) {
+            b->disk_fn = [this]() -> IPrefixCache::DiskCounts {
+                IPrefixCache::DiskCounts d;
+                if (!disk_) return d;
+                const DiskTier::Stats& st = disk_->stats();
+                d.writes = st.writes.load();
+                d.bytes_written = st.bytes_written.load();
+                d.skipped = st.skipped.load();
+                d.reads = st.reads.load();
+                d.bytes_read = st.bytes_read.load();
+                d.verify_failures = st.verify_failures.load();
+                d.evictions = st.evictions.load() + st.ttl_evictions.load();
+                d.used_bytes = disk_->used_slots(KJ_BLOCKS) * disk_->pitch(KJ_BLOCKS) +
+                               disk_->used_slots(KJ_CKPTS) * disk_->pitch(KJ_CKPTS);
+                d.cap_bytes = disk_->capacity(KJ_BLOCKS) * disk_->pitch(KJ_BLOCKS) +
+                              disk_->capacity(KJ_CKPTS) * disk_->pitch(KJ_CKPTS);
+                return d;
+            };
+        }
     }
     /* Per-rank card, stream and program. The batch is built once and shared by pointer on the
      * host (spec §1), but its device side is staged per rank: reading another card's staging is a

@@ -262,6 +262,12 @@ struct IPrefixCache {
     /* Entries and snapshots a client released on purpose (release_session). */
     virtual int64_t released() const { return 0; }
     virtual int64_t ckpt_released() const { return 0; }
+    /* The durable disk tier (core/mem/kvdisk.h), cumulative except `used_bytes`. */
+    struct DiskCounts {
+        int64_t writes = 0, bytes_written = 0, skipped = 0, reads = 0, bytes_read = 0;
+        int64_t verify_failures = 0, evictions = 0, used_bytes = 0, cap_bytes = 0;
+    };
+    virtual DiskCounts disk_counts() const { return {}; }
 
     /* Forget one stored conversation now, by the client's label or the engine's session id
      * (PrefixCache::release_session). RAD_E_UNSUPPORTED from a cache without a session table. */
@@ -656,6 +662,9 @@ struct PCBinding final : IPrefixCache {
     int64_t ckpt_expired() const override { return m->stats().ckpt_expired; }
     int64_t released() const override { return m->stats().released; }
     int64_t ckpt_released() const override { return m->stats().ckpt_released; }
+    /* Installed by the engine when the disk tier is on. */
+    std::function<DiskCounts()> disk_fn;
+    DiskCounts disk_counts() const override { return disk_fn ? disk_fn() : DiskCounts{}; }
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out) override {
         return m->release_session(label, id, keep_tokens, out);

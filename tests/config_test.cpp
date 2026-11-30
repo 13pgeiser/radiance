@@ -312,8 +312,8 @@ TEST(the_pool_size_flags_are_gone_and_say_what_replaced_them) {
 }
 
 TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
-    /* The prefix cache has no disk tier. A launch line naming the disk tier, or the host tier's
-     * old flag name, is refused. */
+    /* A launch line naming the old disk tier flags (the durable tier has its own,
+     * --prefix-cache-disk-*), or the host tier's old flag name, is refused. */
     for (const char* f : { "--prefix-cache-host-mib", "--prefix-cache-disk-mib", "--prefix-cache-dir" }) {
         Config c;
         CHECK_EQ(parse({ f, "4096" }, &c), RAD_E_INVAL);
@@ -666,6 +666,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-disk-dir", { "/var/tmp/kv" } }, { "--prefix-cache-disk-gib", { "8" } },
+        { "--prefix-cache-disk-ckpt-gib", { "2" } }, { "--prefix-cache-disk-ttl", { "60" } },
+        { "--prefix-cache-disk-keep-free-gib", { "10" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },
@@ -799,7 +802,8 @@ TEST(every_listed_option_parses_and_is_reported_as_given) {
 /* A whole-number option refuses what is not one, and a number option a word: "8x" read as 8, ""
  * as 0 or "12k" as 12 would each be served as a decision. Seconds are whole numbers too. */
 TEST(every_numeric_option_refuses_what_is_not_its_kind) {
-    const std::vector<std::string> seconds = { "--prefix-cache-ttl", "--read-timeout",
+    const std::vector<std::string> seconds = { "--prefix-cache-ttl", "--prefix-cache-disk-ttl",
+                                               "--read-timeout",
                                                "--write-timeout", "--keep-alive-timeout",
                                                "--retry-after" };
     int n_int = 0, n_num = 0;

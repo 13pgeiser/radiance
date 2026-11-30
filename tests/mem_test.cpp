@@ -14,6 +14,7 @@
 #include "mem/prefix.h"
 #include "mem/vram_budget.h"
 #include "mem/kvtier.h"
+#include "mem/kvdisk.h"
 #include "device/device.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
@@ -8298,6 +8299,31 @@ TEST(sweep_dead_keeps_what_a_lower_snapshot_resumes_from) {
     CHECK_EQ(x.f.pc.size(), 10ll);
 }
 
+/* A snapshot the disk tier holds is detached (no slot, not valid) until a fetch brings it back,
+ * as every snapshot is after a restart: a hit still resumes from it, so the sweep keeps what it
+ * resumes from as it does for one in a slot. */
+TEST(sweep_dead_keeps_what_a_snapshot_on_disk_resumes_from) {
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+    const auto a = tok_run(31500, 320);
+    publish_hybrid(x, 1, a, { 320 });
+    const std::vector<BlockHash> hs = chain_of(a);
+    x.f.pc.adopt_disk_ckpt(hs[9], 160, rad_mono_ns());    /* detached, at block 10 */
+    CHECK_EQ(x.f.pc.disk_ckpts(), 1ll);
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(x.f.pc.evict_lru(1), 1);
+    CHECK_EQ(x.f.pc.sweep_dead(), 9);                  /* blocks 10..18: past the disk snapshot */
+    CHECK_EQ(x.f.pc.size(), 10ll);
+    CHECK_EQ(x.f.pc.stats().ckpt_dead, 1ll);           /* the tip in its slot, past the lost block */
+    CHECK_EQ(x.f.pc.disk_ckpts(), 1ll);                /* the disk one stays */
+    const auto rows = x.t.sessions();
+    REQUIRE_EQ(rows.size(), 1u);
+    CHECK_EQ(rows[0].n_tokens, 160);
+    CHECK_EQ(x.f.pc.sweep_dead(), 0);
+    CHECK_EQ(x.f.pc.size(), 10ll);
+}
+
 /* A sound row (its end held, a snapshot right there) is left as it is: nothing past its snapshot. */
 TEST(sweep_dead_leaves_a_sound_conversation_alone) {
     TierFixture x;
@@ -9099,6 +9125,253 @@ TEST(a_restore_plan_follows_the_requests_slot_salt) {
         for (const BlockHash& k : two) CHECK(h != k);
     CHECK(b.restore_plan(via(5, 0), 0).empty());
     CHECK(b.restore_plan(via(6, 0x3333), 0).empty());
+}
+
+/* ================================================================== the durable disk tier
+ *
+ * IdleTiers and PrefixCache with a real DiskTier under them (core/mem/kvdisk.h), in the test's
+ * temporary directory (buffered where O_DIRECT is refused). The hazards are slot lifetimes: a host
+ * or snapshot slot a disk write reads must not be reused until the write reports, an entry the
+ * disk holds must be demoted rather than lost, and a disk slot that fails its check must be a
+ * miss. Results are landed as Engine::disk_tick lands them.
+ */
+static DiskTier::Config disk_cfg(const std::string& leaf, int64_t pitch, int64_t slots,
+                                 int64_t ck_payload = 0, int64_t ck_slots = 0) {
+    DiskTier::Config c;
+    c.dir = radtest::tmp_path(leaf);
+    c.fp.add("test", leaf);
+    c.block_payload = pitch - kSlotHeaderBytes;
+    c.block_pitch = pitch;
+    c.block_slots = slots;
+    if (ck_slots > 0) {
+        c.ckpt_payload = ck_payload;
+        c.ckpt_pitch = slot_pitch(ck_payload);
+        c.ckpt_slots = ck_slots;
+    }
+    c.block_tokens = 4;
+    c.allow_buffered = true;
+    c.sync = false;
+    c.readers = 4;
+    return c;
+}
+static KJKey kjk(const BlockHash& h) { return { h.hi, h.lo }; }
+static BlockHash bhk(const KJKey& k) { return BlockHash{ k.hi, k.lo }; }
+
+static void disk_settle(DiskTier& d, IdleTiers& t, PrefixCache* pc = nullptr,
+                        std::vector<DiskTier::Fetched>* fetched = nullptr) {
+    d.quiesce();
+    std::vector<DiskTier::Landed> l;
+    std::vector<DiskTier::Evicted> e;
+    std::vector<DiskTier::Fetched> f;
+    d.drain(&l, &e, &f);
+    for (auto& x : l) {
+        if (x.store == KJ_BLOCKS) t.disk_landed(bhk(x.key), x.src_slot, x.ok);
+        else if (pc) pc->ckpt_disk_landed(bhk(x.key), x.src_slot, x.ok);
+    }
+    for (auto& x : e) {
+        if (x.store == KJ_BLOCKS) t.disk_evicted(bhk(x.key));
+        else if (pc) pc->ckpt_disk_evicted(bhk(x.key));
+    }
+    if (fetched) for (auto& x : f) fetched->push_back(std::move(x));
+}
+
+TEST(disk_tier_a_host_slot_a_disk_write_reads_is_freed_only_when_it_reports) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(4 * 4096, 4096)));
+    DiskTier::Config dc = disk_cfg("dt_busy", 4096, 16);
+    dc.start_paused = true;
+    DiskTier d;
+    CHECK_OK(d.open(dc));
+    t.set_disk(&d);
+    const int32_t toks[4] = { 1, 2, 3, 4 };
+    const BlockHash root{};
+    t.note_used(bh(1), {10}, 1 * SEC, 0, &root, toks, 4);
+    std::vector<TierJob> jobs = copy_now(t);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK_EQ(t.stats().disk_queued, 1);
+    CHECK(drop_now(t, bh(1)));
+    /* A client's delete while the write is queued: the record goes, the slot stays the writer's. */
+    t.forget(bh(1));
+    CHECK_EQ(t.arena().used_slots(), 1);
+    d.pause(false);
+    disk_settle(d, t);
+    CHECK_EQ(t.arena().used_slots(), 0);
+    /* And the FREE queued behind the write reached the disk. */
+    CHECK(!d.has(KJ_BLOCKS, kjk(bh(1))));
+    t.set_disk(nullptr);
+}
+
+TEST(disk_tier_an_entry_the_disk_holds_is_demoted_not_lost_and_fetched_back) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(8 * 4096, 4096)));
+    DiskTier d;
+    CHECK_OK(d.open(disk_cfg("dt_demote", 4096, 16)));
+    t.set_disk(&d);
+    std::vector<BlockHash> lost;
+    t.set_drop_sink([&](const BlockHash& h) { lost.push_back(h); });
+    const BlockHash root{};
+    for (uint64_t i = 1; i <= 3; ++i) {
+        const int32_t toks[4] = { (int32_t)i, 0, 0, 0 };
+        const BlockHash parent = i == 1 ? root : bh(i - 1);
+        t.note_used(bh(i), {(int32_t)(10 + i)}, 1 * SEC, (int64_t)i - 1, &parent, toks, 4);
+    }
+    std::vector<TierJob> jobs;
+    t.plan_writeback(16, &jobs);
+    REQUIRE_EQ(jobs.size(), 3u);
+    const size_t payload = (size_t)(4096 - kSlotHeaderBytes);
+    for (auto& j : jobs) std::memset(t.arena().at(j.host_slot), (int)(j.key.hi & 0xff), payload);
+    for (auto& j : jobs) t.report(j, true);
+    disk_settle(d, t);
+    CHECK_EQ(d.used_slots(KJ_BLOCKS), 3);
+    for (uint64_t i = 1; i <= 3; ++i) CHECK(drop_now(t, bh(i)));
+    /* Expiry or an eviction would lose the host copy: the disk holds it, so it stays, as Disk. */
+    CHECK(t.to_disk_only(bh(2)));
+    CHECK(t.to_disk_only(bh(3)));
+    CHECK(t.tier_of(bh(2)) == KVTier::Disk);
+    CHECK(!t.resident_off_device(bh(2)));     /* not restorable until fetched */
+    CHECK_EQ(t.arena().used_slots(), 1);
+    const BlockHash keys[3] = { bh(1), bh(2), bh(3) };
+    std::vector<uint8_t> st;
+    t.chain_tiers(keys, 3, &st);
+    CHECK(st[0] == 1 && st[1] == 2 && st[2] == 2);
+    /* The disk loses bh(3) behind the tiers' back: its fetch is a miss, never an error. */
+    d.free_key(KJ_BLOCKS, kjk(bh(3)));
+    d.quiesce();
+    std::vector<IdleTiers::FetchSlot> fs;
+    CHECK_EQ(t.plan_fetch({ bh(2), bh(3) }, {}, &fs), 2);
+    t.chain_tiers(keys, 3, &st);
+    CHECK(st[1] == 3);
+    std::vector<DiskTier::Read> reads;
+    for (auto& f : fs) {
+        DiskTier::Read r;
+        r.key = kjk(f.key);
+        r.pos = f.depth;
+        r.n_tok = f.n_tok;
+        std::memcpy(r.tokens, f.tokens, sizeof r.tokens);
+        r.dst = t.arena().at(f.slot);
+        r.dst_slot = f.slot;
+        std::memset(r.dst, 0, 4096);
+        reads.push_back(r);
+    }
+    (void)d.fetch(reads);
+    std::vector<DiskTier::Fetched> got;
+    disk_settle(d, t, nullptr, &got);
+    REQUIRE_EQ(got.size(), 1u);
+    for (auto& r : got[0].reads) t.fetch_landed(bhk(r.key), r.dst_slot, r.ok, 2 * SEC);
+    CHECK(t.tier_of(bh(2)) == KVTier::Host);
+    CHECK(t.resident_off_device(bh(2)));
+    const uint8_t* p = (const uint8_t*)got[0].reads[0].dst;
+    bool same = true;
+    for (size_t i = 0; i < payload; ++i) same = same && p[i] == 2;
+    CHECK(same);
+    REQUIRE_EQ(lost.size(), 1u);
+    CHECK(lost[0] == bh(3));
+    CHECK_EQ(t.stats().fetched, 1);
+    CHECK_EQ(t.stats().fetch_failed, 1);
+    t.set_disk(nullptr);
+}
+
+/* An arena smaller than one conversation still gets the whole chain to disk. Host
+ * copies the disk holds give their slots up for the next copies; nothing is held back. */
+TEST(disk_tier_the_host_tier_stages_a_conversation_larger_than_itself) {
+    IdleTiers t;
+    IdleTiers::Config tc = tier_config(4 * 4096, 4096);
+    tc.block_tokens = 4;
+    CHECK_OK(t.configure(tc));
+    DiskTier d;
+    CHECK_OK(d.open(disk_cfg("dt_stage", 4096, 64)));
+    t.set_disk(&d);
+    const BlockHash root{};
+    for (uint64_t i = 1; i <= 16; ++i) {
+        const int32_t toks[4] = { (int32_t)i, 0, 0, 0 };
+        const BlockHash parent = i == 1 ? root : bh(i - 1);
+        t.note_used(bh(i), {(int32_t)(100 + i)}, 1 * SEC, (int64_t)i - 1, &parent, toks, 4);
+    }
+    for (int round = 0; round < 64 && d.used_slots(KJ_BLOCKS) < 16; ++round) {
+        if (t.writeback_waiting()) copy_now(t);
+        disk_settle(d, t);
+    }
+    CHECK_EQ(d.used_slots(KJ_BLOCKS), 16);
+    CHECK_EQ(t.stats().held_back, 0);
+    /* Every entry can now leave VRAM with nothing lost: straight to Disk where no host copy is
+     * left. */
+    for (uint64_t i = 1; i <= 16; ++i) CHECK(t.droppable(bh(i)));
+    t.drop_commit(bh(1));
+    CHECK(t.tier_of(bh(1)) == KVTier::Disk);
+    t.set_disk(nullptr);
+}
+
+/* A snapshot queued for the disk at publish keeps its store slot through a retire until the
+ * write reports; it is then detached (on disk, no slot), and a later turn fetches it back into a
+ * slot that lookup() resumes from. */
+TEST(disk_tier_a_snapshot_a_disk_write_reads_keeps_its_slot_until_it_reports) {
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/0));
+    Fixture& f = x.f;
+    const int64_t payload = f.kv.checkpoint_bytes();
+    const int64_t pitch = slot_pitch(payload);
+    HostArena store;
+    CHECK_OK(store.open(pitch, pitch * 2));
+    f.kv.set_checkpoint_store(&store, 0);
+    DiskTier d;
+    CHECK_OK(d.open(disk_cfg("dt_ck", 4096, 4, payload, 4)));
+    f.pc.set_disk(&d);
+    const auto prompt = tok_run(500, 72);
+    const auto hs = chain_of(prompt);
+    const int32_t slot = ckpt_at(f, 1, hs, 64);
+    publish(f, 1, prompt, 64);
+    std::vector<PrefixCache::DiskCkWrite> w;
+    f.pc.take_disk_ckpts(&w);
+    REQUIRE_EQ(w.size(), 1u);
+    CHECK_EQ(w[0].slot, slot);
+    CHECK_EQ(w[0].pos, 64);
+    std::memset(store.at(slot), 0x77, (size_t)payload);
+    /* Retired while queued (here by the TTL): detached, and the slot stays allocated. */
+    f.pc.begin_step();
+    (void)f.pc.expire(rad_mono_ns() + 100 * SEC, 10 * SEC);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), 1);
+    CHECK(d.put_ckpt(kjk(w[0].key), w[0].pos, store.at(slot), slot) == DiskTier::Put::Queued);
+    d.quiesce();
+    std::vector<DiskTier::Landed> l;
+    d.drain(&l, nullptr, nullptr);
+    REQUIRE_EQ(l.size(), 1u);
+    CHECK(l[0].ok);
+    f.pc.ckpt_disk_landed(bhk(l[0].key), l[0].src_slot, l[0].ok);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), 2);
+    CHECK_EQ(f.pc.disk_ckpts(), 1);
+    /* The conversation comes back: its blocks are recomputed, the snapshot comes from disk. */
+    publish(f, 2, prompt, 64);
+    CHECK_EQ(f.pc.lookup(prompt, {}).n_linear_tokens, 0);
+    PrefixCache::DiskFetchPlan plan;
+    f.pc.disk_fetch_plan(prompt, {}, &plan);
+    CHECK(!plan.pending);
+    CHECK(plan.ckpt == hs[3]);
+    CHECK_EQ(plan.ckpt_pos, 64);
+    int32_t s2 = -1;
+    CHECK_OK(f.pc.attach_for_fetch(plan.ckpt, &s2));
+    std::memset(store.at(s2), 0, (size_t)pitch);
+    DiskTier::Read r;
+    r.store = KJ_CKPTS;
+    r.key = kjk(plan.ckpt);
+    r.pos = 64;
+    r.dst = store.at(s2);
+    r.dst_slot = s2;
+    (void)d.fetch({ r });
+    d.quiesce();
+    std::vector<DiskTier::Fetched> fe;
+    d.drain(nullptr, nullptr, &fe);
+    REQUIRE_EQ(fe.size(), 1u);
+    CHECK(fe[0].reads[0].ok);
+    f.pc.ckpt_fetch_landed(plan.ckpt, fe[0].reads[0].ok);
+    bool same = true;
+    for (int64_t i = 0; i < payload; ++i) same = same && ((const uint8_t*)store.at(s2))[i] == 0x77;
+    CHECK(same);
+    const CacheHit h = f.pc.lookup(prompt, {});
+    CHECK_EQ(h.n_linear_tokens, 64);
+    CHECK_EQ(h.checkpoint_slot, s2);
+    f.pc.set_disk(nullptr);
+    f.pc.set_tiers(nullptr);
+    f.kv.set_checkpoint_store(nullptr, 0);
 }
 
 RAD_TEST_MAIN()

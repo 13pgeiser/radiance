@@ -1149,6 +1149,16 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* The durable disk tier under host memory (core/mem/kvdisk.h): every entry the host tier
+     * copies, and every snapshot a finished turn keeps, is also written to fixed slots in
+     * `<dir>/<served model name>/`, journalled, and found again after a restart. Off unless both
+     * the directory and a size are given; needs --prefix-cache-mib (the host tier stages every
+     * disk read and write). Holds conversation content unencrypted. */
+    std::string prefix_cache_disk_dir;
+    int64_t prefix_cache_disk_gib = 0;        /* total size, fallocated; 0 is off */
+    int64_t prefix_cache_disk_ckpt_gib = -1;  /* the snapshots' share; -1 is 35% of the total */
+    int64_t prefix_cache_disk_ttl = 0;        /* seconds unused before the disk forgets; 0: capacity only */
+    int64_t prefix_cache_disk_keep_free_gib = 100;   /* the tier does not open if it would leave less free */
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The

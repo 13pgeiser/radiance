@@ -151,6 +151,17 @@ static const Flag g_flags[] = {
     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
     "                                    is wanted" },
+    { "--prefix-cache-disk-dir", "DIR", "durable disk tier: write host-tier entries and kept snapshots\n"
+    "                                    to DIR/<served model name>/ and find them again after a\n"
+    "                                    restart (needs --prefix-cache-mib and -disk-gib). Holds\n"
+    "                                    conversation content on disk, unencrypted" },
+    { "--prefix-cache-disk-gib", "N",   "the disk tier's size in GiB, preallocated. 0 is off" },
+    { "--prefix-cache-disk-ckpt-gib", "N", "the disk tier's share for linear-state snapshots in GiB\n"
+    "                                    (default 35% of --prefix-cache-disk-gib)" },
+    { "--prefix-cache-disk-ttl", "S",   "seconds unused before the disk tier forgets an entry (default\n"
+    "                                    0: only capacity evicts)" },
+    { "--prefix-cache-disk-keep-free-gib", "N", "the disk tier stays off if preallocating it would\n"
+    "                                    leave less than N GiB free on its filesystem (default 100)" },
 
     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
     "                                    (repeatable). A text model takes a PEFT directory and\n"
@@ -901,6 +912,14 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-disk-dir")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->prefix_cache_disk_dir = v;
+        }
+        else if (S("--prefix-cache-disk-gib"))  { if (!num(0, 1 << 24, &c->prefix_cache_disk_gib)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-disk-ckpt-gib")) { if (!num(0, 1 << 24, &c->prefix_cache_disk_ckpt_gib)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-disk-ttl"))  { if (!num(0, INT32_MAX, &c->prefix_cache_disk_ttl)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-disk-keep-free-gib")) { if (!num(0, 1 << 24, &c->prefix_cache_disk_keep_free_gib)) return RAD_E_INVAL; }
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -938,14 +957,14 @@ int config_parse(int argc, char** argv, Config* c) {
             }
             c->lora.targets.assign(leaves.begin(), leaves.end());
         }
-        /* The prefix cache has no disk tier; the removed flags name their replacements. */
+        /* The removed flags name their replacements. */
         else if (S("--prefix-cache-host-mib")) {
             RAD_ERR("--prefix-cache-host-mib was renamed: use --prefix-cache-mib");
             return RAD_E_INVAL;
         }
         else if (S("--prefix-cache-dir") || S("--prefix-cache-disk-mib")) {
-            RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory only "
-                    "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
+            RAD_ERR("%s was removed: the host tier is --prefix-cache-mib, and the durable disk "
+                    "tier --prefix-cache-disk-dir with --prefix-cache-disk-gib", a.c_str());
             return RAD_E_INVAL;
         }
         else if (S("--placement")) {
@@ -1896,6 +1915,14 @@ const ShowRow kShow[] = {
           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
     { "--prefix-cache-ttl",   [](const Config& c) {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+    { "--prefix-cache-disk-dir", [](const Config& c) { return or_none(c.prefix_cache_disk_dir, "off"); } },
+    { "--prefix-cache-disk-gib", [](const Config& c) {
+          return c.prefix_cache_disk_gib ? num(c.prefix_cache_disk_gib) : std::string("0 (off)"); } },
+    { "--prefix-cache-disk-ckpt-gib", [](const Config& c) {
+          return c.prefix_cache_disk_ckpt_gib >= 0 ? num(c.prefix_cache_disk_ckpt_gib) : std::string("35%"); } },
+    { "--prefix-cache-disk-ttl", [](const Config& c) {
+          return c.prefix_cache_disk_ttl ? num(c.prefix_cache_disk_ttl) + " s" : std::string("0 (capacity only)"); } },
+    { "--prefix-cache-disk-keep-free-gib", [](const Config& c) { return num(c.prefix_cache_disk_keep_free_gib); } },
     { "--lora",               [](const Config& c) {
           std::string o;
           for (const auto& [n, p] : c.lora.adapters) o += (o.empty() ? "" : ", ") + n + "=" + p;

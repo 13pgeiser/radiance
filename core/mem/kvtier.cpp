@@ -1,9 +1,12 @@
 #include "mem/kvtier.h"
 
+#include "mem/kvdisk.h"
+
 #include "rad_internal.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <unordered_set>
 
 namespace rad {
@@ -12,6 +15,7 @@ const char* kv_tier_name(KVTier t) {
     switch (t) {
         case KVTier::Device: return "device";
         case KVTier::Host:   return "host";
+        case KVTier::Disk:   return "disk";
     }
     return "?";
 }
@@ -75,6 +79,8 @@ void IdleTiers::reset() {
     clean_q_.clear();
     room_.clear();
     wb_stuck_ = false;
+    disk_busy_.clear();
+    dev_disk_clean_q_.clear();
     arena_.close();
     cfg_ = Config{};
     report_.clear();
@@ -100,14 +106,45 @@ void IdleTiers::touch(const BlockHash& key, Rec& r, uint64_t now_ns) {
 }
 
 void IdleTiers::relist(const BlockHash& key, Rec& r) {
-    if (r.pending || r.tier == KVTier::Device || r.listed) return;
+    if (r.pending || r.tier != KVTier::Host || r.listed) return;
     r.it = host_lru_.emplace_hint(host_lru_.end(), LruKey{ r.used_ns, r.depth }, key);
     r.listed = true;
 }
 
 bool IdleTiers::wants_copy(const Rec& r) const {
     if (r.pending || r.doomed) return false;
-    return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.blocks.empty();
+    /* A device record the disk holds needs no host copy: it can leave VRAM straight to disk. */
+    return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.blocks.empty() &&
+           !r.on_disk;
+}
+
+int64_t IdleTiers::make_disk_room(int64_t n) {
+    int64_t made = 0;
+    for (auto v = host_lru_.begin(); made < n && v != host_lru_.end();) {
+        auto ri = recs_.find(v->second);
+        ++v;
+        if (ri == recs_.end()) continue;
+        Rec& r = ri->second;
+        if (!r.on_disk || r.pending || r.doomed || r.disk_q) continue;
+        unlist(r);
+        free_host(r);
+        r.tier = KVTier::Disk;
+        ++stats_.to_disk;
+        ++made;
+    }
+    while (made < n && !dev_disk_clean_q_.empty()) {
+        const BlockHash k = dev_disk_clean_q_.front();
+        dev_disk_clean_q_.pop_front();
+        auto ri = recs_.find(k);
+        if (ri == recs_.end()) continue;
+        Rec& r = ri->second;
+        if (r.tier != KVTier::Device || r.host_slot < 0 || !r.on_disk || r.pending || r.doomed ||
+            r.disk_q)
+            continue;
+        free_host(r);
+        ++made;
+    }
+    return made;
 }
 
 void IdleTiers::queue_copy(const BlockHash& key, Rec& r) {
@@ -118,8 +155,210 @@ void IdleTiers::queue_copy(const BlockHash& key, Rec& r) {
 
 void IdleTiers::give_slot(int32_t slot) {
     if (slot < 0) return;
+    /* A disk write still reads it: freed when the write reports (disk_landed). */
+    auto b = disk_busy_.find(slot);
+    if (b != disk_busy_.end()) { b->second = true; return; }
     arena_.free(slot);
     wb_stuck_ = false;
+}
+
+static KJKey kj(const BlockHash& h) { return { h.hi, h.lo }; }
+static uint64_t mono_to_wall(uint64_t used_ns) {
+    const uint64_t mono = rad_mono_ns(), wall = wall_ns_now();
+    return used_ns && used_ns <= mono ? wall - (mono - used_ns) : wall;
+}
+
+void IdleTiers::disk_write(const BlockHash& key, Rec& r) {
+    if (!disk_ || r.on_disk || r.disk_q || r.host_slot < 0 || r.n_tok == 0) return;
+    const DiskTier::Put p = disk_->put_block(kj(key), kj(r.parent), r.depth, r.tok, r.n_tok,
+                                             arena_.at(r.host_slot), r.host_slot,
+                                             mono_to_wall(r.used_ns));
+    if (p == DiskTier::Put::Queued) {
+        r.disk_q = true;
+        disk_busy_[r.host_slot] = false;
+        ++stats_.disk_queued;
+    } else if (p == DiskTier::Put::OnDisk) {
+        r.on_disk = true;
+    }
+}
+
+void IdleTiers::disk_landed(const BlockHash& key, int32_t host_slot, bool ok) {
+    std::lock_guard lk(mu_);
+    auto b = disk_busy_.find(host_slot);
+    if (b != disk_busy_.end()) {
+        const bool freed = b->second;
+        disk_busy_.erase(b);
+        if (freed) { arena_.free(host_slot); wb_stuck_ = false; }
+    }
+    /* A landed disk copy can free a host slot: let a stuck write-back plan again. */
+    wb_stuck_ = false;
+    auto it = recs_.find(key);
+    if (it == recs_.end()) return;
+    Rec& r = it->second;
+    r.disk_q = false;
+    if (!ok) return;
+    r.on_disk = true;
+    if (r.tier == KVTier::Device && r.host_slot >= 0) dev_disk_clean_q_.push_back(key);
+}
+
+void IdleTiers::disk_evicted(const BlockHash& key) {
+    std::lock_guard lk(mu_);
+    auto it = recs_.find(key);
+    if (it == recs_.end()) return;
+    Rec& r = it->second;
+    r.on_disk = false;
+    if (r.tier != KVTier::Disk || r.pending) return;
+    recs_.erase(it);
+    drop_rooted(key);
+    if (on_drop_) on_drop_(key);
+}
+
+bool IdleTiers::to_disk_only(const BlockHash& key) {
+    std::lock_guard lk(mu_);
+    auto it = recs_.find(key);
+    if (it == recs_.end()) return false;
+    Rec& r = it->second;
+    if (!r.on_disk || r.pending || r.doomed) return false;
+    unlist(r);
+    free_host(r);
+    r.tier = KVTier::Disk;
+    r.blocks.clear();
+    ++stats_.to_disk;
+    return true;
+}
+
+void IdleTiers::chain_tiers(const BlockHash* keys, int64_t n, std::vector<uint8_t>* out) const {
+    out->assign((size_t)std::max<int64_t>(0, n), 0);
+    std::lock_guard lk(mu_);
+    for (int64_t i = 0; i < n; ++i) {
+        auto it = recs_.find(keys[i]);
+        if (it == recs_.end()) continue;
+        const Rec& r = it->second;
+        if (r.tier == KVTier::Host) (*out)[(size_t)i] = 1;
+        else if (r.tier == KVTier::Disk) (*out)[(size_t)i] = r.pending ? 3 : 2;
+    }
+}
+
+void IdleTiers::disk_touch_chain(const BlockHash* keys, int64_t n) {
+    if (!disk_ || n <= 0) return;
+    std::lock_guard lk(mu_);
+    for (int64_t i = n - 1; i >= 0; --i) {
+        auto it = recs_.find(keys[i]);
+        if (it == recs_.end() || !it->second.on_disk) continue;
+        disk_->touch(kj(keys[i]));
+        return;
+    }
+}
+
+int64_t IdleTiers::plan_fetch(const std::vector<BlockHash>& keys,
+                              const std::unordered_set<BlockHash, BlockHashHash>& spare,
+                              std::vector<FetchSlot>* out) {
+    out->clear();
+    if (!host_on() || keys.empty()) return 0;
+    std::lock_guard lk(mu_);
+    /* Room: host copies the disk already holds cost nothing to give up (they become Disk records),
+     * least valuable first; never one of this chain's. */
+    int64_t need = (int64_t)keys.size() - arena_.free_slots();
+    for (auto v = host_lru_.begin(); need > 0 && v != host_lru_.end();) {
+        auto ri = recs_.find(v->second);
+        ++v;
+        if (ri == recs_.end()) continue;
+        Rec& r = ri->second;
+        if (!r.on_disk || r.pending || r.doomed || r.disk_q || spare.count(ri->first)) continue;
+        unlist(r);
+        free_host(r);
+        r.tier = KVTier::Disk;
+        r.blocks.clear();
+        ++stats_.to_disk;
+        --need;
+    }
+    std::vector<int32_t> slots;
+    while (slots.size() < keys.size()) {
+        int32_t got = 0;
+        const int32_t s0 = arena_.alloc_run((int32_t)(keys.size() - slots.size()), &got);
+        if (s0 < 0) break;
+        for (int32_t k = 0; k < got; ++k) slots.push_back(s0 + k);
+    }
+    size_t next = 0;
+    for (const BlockHash& k : keys) {
+        if (next >= slots.size()) break;
+        auto it = recs_.find(k);
+        if (it == recs_.end()) break;
+        Rec& r = it->second;
+        if (r.tier != KVTier::Disk || r.pending || r.doomed) break;
+        r.pending = true;
+        FetchSlot f;
+        f.key = k;
+        f.slot = slots[next++];
+        f.depth = r.depth;
+        f.n_tok = r.n_tok;
+        std::memcpy(f.tokens, r.tok, sizeof f.tokens);
+        out->push_back(f);
+    }
+    for (; next < slots.size(); ++next) arena_.free(slots[next]);
+    return (int64_t)out->size();
+}
+
+void IdleTiers::fetch_landed(const BlockHash& key, int32_t slot, bool ok, uint64_t now_ns) {
+    std::lock_guard lk(mu_);
+    auto it = recs_.find(key);
+    if (it == recs_.end()) { give_slot(slot); return; }
+    Rec& r = it->second;
+    r.pending = false;
+    if (r.doomed) {
+        give_slot(slot);
+        if (disk_ && r.on_disk) disk_->free_key(KJ_BLOCKS, kj(key));
+        recs_.erase(it);
+        return;
+    }
+    if (ok && r.tier == KVTier::Disk) {
+        r.tier = KVTier::Host;
+        r.host_slot = slot;
+        r.used_ns = now_ns;
+        ++stats_.fetched;
+        relist(key, r);
+        return;
+    }
+    /* A slot that failed its verify (or a read error) is a miss: the record, the cache's entry and
+     * the disk slot go. */
+    give_slot(slot);
+    ++stats_.fetch_failed;
+    if (disk_) disk_->free_key(KJ_BLOCKS, kj(key));
+    recs_.erase(it);
+    drop_rooted(key);
+    if (on_drop_) on_drop_(key);
+}
+
+void IdleTiers::fetch_cancel(const BlockHash& key, int32_t slot) {
+    std::lock_guard lk(mu_);
+    give_slot(slot);
+    auto it = recs_.find(key);
+    if (it == recs_.end()) return;
+    Rec& r = it->second;
+    r.pending = false;
+    if (r.doomed) {
+        if (disk_ && r.on_disk) disk_->free_key(KJ_BLOCKS, kj(key));
+        recs_.erase(it);
+    }
+}
+
+void IdleTiers::disk_forget_all() {
+    std::lock_guard lk(mu_);
+    for (auto& kv : recs_) kv.second.on_disk = false;
+}
+
+void IdleTiers::adopt_disk(const BlockHash& key, const BlockHash& parent, int64_t depth,
+                           uint64_t used_ns, const int32_t* toks, int n_tok) {
+    std::lock_guard lk(mu_);
+    Rec& r = recs_[key];
+    if (r.tier != KVTier::Device || !r.blocks.empty() || r.host_slot >= 0) return;
+    r.tier = KVTier::Disk;
+    r.on_disk = true;
+    r.depth = depth;
+    r.used_ns = used_ns;
+    r.parent = parent;
+    r.n_tok = (uint8_t)std::max(0, std::min(n_tok, kKJTokens));
+    if (toks) std::memcpy(r.tok, toks, (size_t)r.n_tok * sizeof(int32_t));
 }
 
 void IdleTiers::free_host(Rec& r) {
@@ -159,7 +398,7 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
 /* ------------------------------------------------------------------ the cache's notices */
 
 void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
-                          int64_t depth) {
+                          int64_t depth, const BlockHash* parent, const int32_t* toks, int n_tok) {
     if (!host_on()) return;
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
@@ -171,6 +410,12 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
         return;
     }
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
+    /* What the disk slot's header and the journal carry. */
+    if (disk_ && toks && n_tok > 0 && n_tok <= kKJTokens && r.n_tok == 0) {
+        r.n_tok = (uint8_t)n_tok;
+        std::memcpy(r.tok, toks, (size_t)n_tok * sizeof(int32_t));
+        if (parent) r.parent = *parent;
+    }
     /* Before touch, which files a host record under it. */
     r.depth = depth;
     /* For a device record this is a timestamp and a hash insert, cheap enough for the publish
@@ -196,6 +441,11 @@ void IdleTiers::rebound(const BlockHash& key, const std::vector<int32_t>& blocks
     if (r.pending) return;
     unlist(r);
     free_host(r);
+    /* The disk copy is the old batch's bytes too; it goes the same way and is written again. */
+    if (disk_ && (r.on_disk || r.disk_q)) {
+        disk_->free_key(KJ_BLOCKS, kj(key));
+        r.on_disk = false;
+    }
     r.tier = KVTier::Device;
     r.blocks = blocks;
     r.used_ns = now_ns;
@@ -232,6 +482,12 @@ void IdleTiers::forget(const BlockHash& key) {
     auto it = recs_.find(key);
     if (it == recs_.end()) return;
     Rec& r = it->second;
+    /* Gone for good, from the disk too: a client's delete must reach it. Ordered after a queued
+     * write of it, so a write still in flight is freed once it lands. */
+    if (disk_ && (r.on_disk || r.disk_q)) {
+        disk_->free_key(KJ_BLOCKS, kj(key));
+        r.on_disk = false;
+    }
     if (r.pending) {
         /* Mid-transfer: erasing now would be a use-after-free. report() cleans up. */
         r.doomed = true;
@@ -254,7 +510,7 @@ bool IdleTiers::resident_off_device(const BlockHash& key) const {
     std::lock_guard lk(mu_);
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
-    return !it->second.pending && it->second.tier != KVTier::Device;
+    return !it->second.pending && it->second.tier == KVTier::Host;
 }
 
 /* ------------------------------------------------------------------ copy on idle */
@@ -322,6 +578,10 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         r.pending = true;
     }
     if (refused.empty()) return;
+    /* With the disk tier on, the arena is a staging ring: host copies the disk already holds give
+     * their slots up for any refused copy, so a conversation larger than the arena still reaches
+     * disk whole. */
+    if (disk_) make_disk_room((int64_t)refused.size());
 
     /* A refused copy is worth making room for only by dropping a host entry worth less than it.
      * The most valuable refused copies are matched with the least valuable host entries; one
@@ -340,14 +600,26 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     std::unordered_set<BlockHash, BlockHashHash> keep;
     int64_t held = 0;
     auto victim = host_lru_.begin();
+    /* A victim the disk holds costs nothing to drop (it becomes a Disk record), so it makes room
+     * for any copy: the host tier then stages a conversation larger than itself to disk. */
+    auto disk_clean = [&](HostLru::iterator v) {
+        auto ri = recs_.find(v->second);
+        return ri != recs_.end() && ri->second.on_disk;
+    };
     for (const auto& kv : by_value) {
-        if (victim != host_lru_.end() && less(victim->first, kv.first)) {
+        if (victim != host_lru_.end() && (less(victim->first, kv.first) || disk_clean(victim))) {
             room_.push_back(kv.first);
             keep.insert(kv.second);
             ++victim;
         } else {
             ++held;
         }
+    }
+    /* With the disk on nothing is held back: every refused copy waits at the front of the queue
+     * for a slot a landed disk write frees (disk_landed clears the stuck flag). */
+    if (disk_) {
+        for (const BlockHash& k : refused) keep.insert(k);
+        held = 0;
     }
     /* Requeue at the front, in order, so the oldest is still copied first. */
     for (auto it = refused.rbegin(); it != refused.rend(); ++it) {
@@ -391,7 +663,8 @@ bool IdleTiers::no_copy_coming(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
-    if (r.pending || r.doomed || r.tier != KVTier::Device || r.host_slot >= 0) return false;
+    if (r.pending || r.doomed || r.tier != KVTier::Device || r.host_slot >= 0 || r.on_disk)
+        return false;
     return !r.queued || (wb_stuck_ && arena_.full());
 }
 
@@ -400,7 +673,8 @@ bool IdleTiers::droppable(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
-    return !r.pending && !r.doomed && r.tier == KVTier::Device && r.host_slot >= 0;
+    /* A landed host copy, or a landed disk copy: either way the VRAM copy is not the last one. */
+    return !r.pending && !r.doomed && r.tier == KVTier::Device && (r.host_slot >= 0 || r.on_disk);
 }
 
 void IdleTiers::drop_commit(const BlockHash& key) {
@@ -409,7 +683,7 @@ void IdleTiers::drop_commit(const BlockHash& key) {
     if (it == recs_.end()) return;
     Rec& r = it->second;
     if (r.tier != KVTier::Device) return;
-    r.tier = KVTier::Host;
+    r.tier = r.host_slot >= 0 ? KVTier::Host : KVTier::Disk;
     ++stats_.dropped;
     wb_stuck_ = false;       /* a host record is what a capacity drop takes */
     relist(key, r);
@@ -427,9 +701,9 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
     const int64_t want = std::min<int64_t>((int64_t)room_.size(), budget);
     const LruOrder less;
     for (int64_t k = 0; k < want && !host_lru_.empty();) {
-        if (!less(host_lru_.begin()->first, room_[(size_t)k])) break;
         auto ri = recs_.find(host_lru_.begin()->second);
         if (ri == recs_.end()) { host_lru_.erase(host_lru_.begin()); continue; }
+        if (!less(host_lru_.begin()->first, room_[(size_t)k]) && !ri->second.on_disk) break;
         Rec& r = ri->second;
         TierJob j;
         j.kind = TierJob::Kind::DropHost;
@@ -510,6 +784,8 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
                 if (ok && r.tier == KVTier::Device && r.host_slot < 0) {
                     r.host_slot = job.host_slot;
                     ++stats_.to_host;
+                    /* Every rank's shard has landed in the slot: it can go to disk now. */
+                    disk_write(job.key, r);
                 } else {
                     give_slot(job.host_slot);
                 }
@@ -552,6 +828,12 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
         case TierJob::Kind::DropHost:
             free_host(r);
             ++stats_.host_drops;
+            /* The disk holds it: the entry stays, as a Disk record. */
+            if (r.on_disk) {
+                r.tier = KVTier::Disk;
+                ++stats_.to_disk;
+                return;
+            }
             recs_.erase(it);
             drop_rooted(job.key);
             if (on_drop_) on_drop_(job.key);
@@ -760,6 +1042,7 @@ std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {
                 switch (rr.tier) {
                     case KVTier::Device: ++si.on_device; break;
                     case KVTier::Host:   ++si.on_host;   break;
+                    case KVTier::Disk:   ++si.on_disk;   break;
                 }
                 /* Snapshots are in host memory whatever tier the blocks are on. */
                 if (rr.ck_slot >= 0) {

@@ -15,6 +15,7 @@
 #include "mem/kv.h"
 #include "mem/prefix.h"
 #include "mem/kvtier.h"
+#include "mem/kvdisk.h"
 #include "runtime/tierexec.h"
 #include "build/rad_build.h"
 #include "lora/declare.h"
@@ -105,6 +106,15 @@ struct TierPump {
     std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
     int64_t              max_copy = 0;
     int                  slow_budget = 0;   /* capacity drops one plan may make */
+    /* The durable disk tier (core/mem/kvdisk.h). Snapshots a publish queued wait for an event on
+     * every rank's stream (their save was only issued) before the writer may read their slots. */
+    std::vector<PrefixCache::DiskCkWrite> ck_wait;
+    std::vector<RadEvent> ck_ev;           /* per rank */
+    bool                 ck_ev_out = false;
+    /* Fetches out: request id -> fetch id, and the ids not yet drained. */
+    std::unordered_map<uint64_t, uint64_t> fetch_of_req;
+    std::unordered_map<uint64_t, uint64_t> fetch_t0;   /* fetch id -> rad_mono_ns at submit */
+    uint64_t             disk_warned_ns = 0;
 };
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step

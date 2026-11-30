@@ -2,6 +2,7 @@
 #include "mem/prefix.h"
 
 #include "mem/kvtier.h"
+#include "mem/kvdisk.h"
 
 #include <algorithm>
 #include <cstring>
@@ -219,6 +220,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     entry_groups_.clear();
     map_.clear(); lru_.clear();
     ck_by_prefix_.clear(); ck_by_session_.clear(); ck_positions_.clear();
+    ck_busy_.clear(); disk_ck_out_.clear(); adopted_.clear(); disk_ckpts_ = 0;
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
     policy_->set_floor(drafter_floor_);
@@ -448,6 +450,8 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     /* A hit is a use for the tiers' idle clock too; otherwise a prefix hit every turn, or one just
      * promoted for this lookup, would look idle since its publish. */
     if (tiers_ && matched > 0) tiers_->note_hits(hs.data(), matched, now);
+    /* The disk's recency survives a restart only through its journal: one TOUCH a chain. */
+    if (disk_ && tiers_ && matched > 0) tiers_->disk_touch_chain(hs.data(), matched);
     hit.n_attn_tokens = (int32_t)(matched * block_size_);
     stats_.block_hits += matched;
     stats_.block_misses += n_full - matched;
@@ -567,13 +571,21 @@ int PrefixCache::insert(uint64_t session,
      * above kept the cache's blocks, and `blocks` belongs to a sequence about to be freed; the
      * tiers would copy from blocks reassigned to another sequence. */
     if (tiers_ && demotable_) {
-        for (int64_t b = 0; b < n_full; ++b)
-            tiers_->note_used(hs[(size_t)b], entries[(size_t)b]->blocks, now, b);
+        const BlockHash root{};
+        for (int64_t b = 0; b < n_full; ++b) {
+            const Entry& e = *entries[(size_t)b];
+            tiers_->note_used(hs[(size_t)b], e.blocks, now, b, b ? &hs[(size_t)b - 1] : &root,
+                              e.tokens.data(), (int)e.tokens.size());
+        }
     }
     /* The session index names no blocks, so it is kept with or without a host copy. */
     if (tiers_) tiers_->note_session(session, hs, n_tokens, now, label, lora_slot);
 
     take_over(session, hs, n_full * block_size_);
+    if (disk_) {
+        queue_disk_ckpts(session, hs);
+        if (tiers_) tiers_->disk_touch_chain(hs.data(), n_full);
+    }
     return RAD_OK;
 }
 
@@ -590,6 +602,8 @@ void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
         if (it == ck_by_prefix_.end()) continue;
         Ckpt& c = it->second;
         if (c.session == session || c.pos != pos) continue;
+        /* A detached snapshot (on disk, no slot) belongs to no session until a fetch attaches it. */
+        if (c.slot < 0) continue;
         auto old = ck_by_session_.find(c.session);
         if (old != ck_by_session_.end()) {
             old->second.erase(std::remove(old->second.begin(), old->second.end(), it->first),
@@ -701,11 +715,17 @@ int64_t PrefixCache::sweep_dead() {
      * and without copying the chain. The rest are looked at one by one below, and a row cleaned
      * is cut to what it can resume from, so the next sweep finds it sound. A row whose end is
      * held but a block inside it is not is passed over: that only leaves it uncleaned. */
+    /* With the disk tier a snapshot it holds is detached (no slot, not valid) until a fetch brings
+     * it back, and one being fetched is not valid until it lands: a hit still resumes from either,
+     * so neither may let the entries below it be given up. */
+    auto resumable = [&](const Ckpt& c) {
+        return c.valid || c.fetching || (c.slot < 0 && (c.on_disk || c.disk_busy));
+    };
     auto sound = [&](const std::vector<BlockHash>& c) {
         const BlockHash& tip = c.back();
         if (!map_.count(tip)) return false;
         auto ck = ck_by_prefix_.find(tip);
-        return ck != ck_by_prefix_.end() && ck->second.valid &&
+        return ck != ck_by_prefix_.end() && resumable(ck->second) &&
                ck->second.pos == (int64_t)c.size() * block_size_;
     };
     std::vector<uint64_t> suspects;
@@ -727,7 +747,7 @@ int64_t PrefixCache::sweep_dead() {
         /* Snapshots past it are unreachable: retire them (their slot serves another session). */
         for (auto pit = ck_positions_.upper_bound(reach * block_size_); pit != ck_positions_.end();) {
             const int64_t pos = pit->first;
-            ++pit;   /* retire_ckpt may erase the position */
+            ++pit;   /* drop_ckpt may erase the position */
             if (pos <= 0 || pos % block_size_ != 0 || pos / block_size_ > n) continue;
             const BlockHash& h = row.chain[(size_t)(pos / block_size_ - 1)];
             auto ck = ck_by_prefix_.find(h);
@@ -737,7 +757,7 @@ int64_t PrefixCache::sweep_dead() {
                 handed(h) || reserved(h) || kv_->has_sequence(ck->second.session))
                 continue;
             const uint64_t session = ck->second.session;
-            retire_ckpt(ck);
+            drop_ckpt(ck, /*purge=*/true);   /* its disk copy too: nothing reaches it */
             unindex_ckpt(session, h);
             ++ck_gone;
         }
@@ -748,7 +768,7 @@ int64_t PrefixCache::sweep_dead() {
             const int64_t pos = pit->first;
             if (pos <= 0 || pos % block_size_ != 0) continue;
             auto ck = ck_by_prefix_.find(row.chain[(size_t)(pos / block_size_ - 1)]);
-            if (ck != ck_by_prefix_.end() && ck->second.pos == pos && ck->second.valid) {
+            if (ck != ck_by_prefix_.end() && ck->second.pos == pos && resumable(ck->second)) {
                 resume = pos / block_size_;
                 break;
             }
@@ -852,6 +872,12 @@ int64_t PrefixCache::evict_lru(int64_t n) {
             /* Host copy landed: the entry leaves VRAM and stays in the index. */
             if (tiers_->droppable(h)) {
                 tiers_->drop_commit(h);
+                ++stats_.drops;
+                ++done;
+                continue;
+            }
+            /* The disk holds it: the entry stays, off-device. */
+            if (tiers_->to_disk_only(h)) {
                 ++stats_.drops;
                 ++done;
                 continue;
@@ -986,6 +1012,8 @@ int64_t PrefixCache::drop_stragglers(int64_t loan_goal, bool recheck) {
         }
         release_blocks(e);
         it = lru_.erase(it);
+        e.in_lru = false;
+        if (tiers_->to_disk_only(h)) { ++n; continue; }
         tiers_->forget(h);
         map_.erase(m);
         ++stats_.evictions;
@@ -1004,6 +1032,17 @@ int64_t PrefixCache::unshared_tokens() const {
 }
 
 void PrefixCache::clear() {
+    /* Everything goes from the disk too, as one RESET rather than a FREE an entry. */
+    if (disk_) {
+        disk_->reset();
+        if (tiers_) tiers_->disk_forget_all();
+        for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end();) {
+            auto cur = it++;
+            cur->second.on_disk = false;
+            if (cur->second.slot < 0 && !cur->second.disk_busy && !cur->second.fetching)
+                retire_ckpt(cur);
+        }
+    }
     for (auto& kv : map_) {
         if (kv.second.in_lru) release_blocks(kv.second);
         if (tiers_) tiers_->forget(kv.first);
@@ -1091,7 +1130,7 @@ int64_t PrefixCache::retain(uint64_t session) {
                   "(unused for %.1f s)", (long long)e->second.pos,
                   (unsigned long long)e->second.session, policy_->name(),
                   idle_s(e->second.used_ns));
-        retire_ckpt(e);
+        drop_ckpt(e, /*purge=*/false);
         ++freed;
         ++stats_.ckpt_evictions;
         ++stats_.ckpt_retired;
@@ -1102,6 +1141,53 @@ int64_t PrefixCache::retain(uint64_t session) {
     if (kept.empty()) { ck_by_session_.erase(it); return freed; }
     it->second = std::move(kept);
     return freed;
+}
+
+int PrefixCache::alloc_ck_slot(int64_t pos, uint64_t session, int32_t* slot_out) {
+    int32_t slot = -1;
+    if (kv_->alloc_checkpoint(&slot) >= 0) { *slot_out = slot; return RAD_OK; }
+    /* Run retention over every session. Iterate a copy of the keys: retain() erases sessions it
+     * empties. */
+    std::vector<uint64_t> sessions;
+    sessions.reserve(ck_by_session_.size());
+    for (const auto& s : ck_by_session_) sessions.push_back(s.first);
+    for (uint64_t s : sessions) retain(s);
+    if (kv_->alloc_checkpoint(&slot) >= 0) { *slot_out = slot; return RAD_OK; }
+    /* Evict the least recently used snapshot, where a use is its reservation or a lookup resuming
+     * from it, and never one handed out or reserved this step (its admission restores from the
+     * slot ahead of the step; the save lands in it after). A tip gets no protection beyond its
+     * recency: sessions are request ids, and a client that rewrites its last message leaves one tip
+     * per turn that no later turn reaches, while the anchor every turn resumes from is used each
+     * turn. Never one without a slot (detached on disk), one a fetch is filling, or one a disk
+     * write is reading (its slot would come free only when the write reports). */
+    const Ckpt* victim = nullptr;
+    for (const auto& kvp : ck_by_prefix_) {
+        const Ckpt& c = kvp.second;
+        if (c.slot < 0 || c.fetching || c.disk_busy) continue;
+        if (handed(kvp.first) || reserved(kvp.first)) continue;
+        if (!victim || c.used < victim->used) victim = &c;
+    }
+    if (!victim) {
+        ++stats_.ckpt_refused;
+        RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: every one of the "
+                  "%lld slots was handed out this step or awaits its save", (long long)pos,
+                  (unsigned long long)session, (long long)ck_by_prefix_.size());
+        return RAD_E_FULL;
+    }
+    RAD_DEBUG("prefix cache: store full, snapshot at %lld of session %llu (%s) evicted "
+              "as the least recently used, unused for %.1f s%s", (long long)victim->pos,
+              (unsigned long long)victim->session,
+              is_tip(*victim) ? "its tip" : "below its tip", idle_s(victim->used_ns),
+              victim->on_disk ? " (kept on disk)" : "");
+    const BlockHash vh = victim->prefix;
+    const uint64_t vs = victim->session;
+    drop_ckpt(ck_by_prefix_.find(vh), /*purge=*/false);
+    ++stats_.ckpt_evictions;
+    ++stats_.ckpt_lru;
+    unindex_ckpt(vs, vh);
+    if (kv_->alloc_checkpoint(&slot) < 0) { ++stats_.ckpt_refused; return RAD_E_FULL; }
+    *slot_out = slot;
+    return RAD_OK;
 }
 
 int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
@@ -1117,6 +1203,33 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
         return RAD_E_INVAL;
     }
     auto existing = ck_by_prefix_.find(prefix);
+    if (existing != ck_by_prefix_.end() && existing->second.fetching) {
+        /* A fetch is filling its slot: this request goes without a snapshot here. */
+        ++stats_.ckpt_refused;
+        return RAD_E_FULL;
+    }
+    if (existing != ck_by_prefix_.end() && existing->second.slot < 0) {
+        /* Detached on disk: the request recomputed the same state, which gets a slot again. The
+         * disk copy stays (same prefix, same state), so nothing is written again. */
+        int32_t slot = -1;
+        if (alloc_ck_slot(pos, session, &slot) < 0) return RAD_E_FULL;
+        existing = ck_by_prefix_.find(prefix);
+        if (existing == ck_by_prefix_.end() || existing->second.slot >= 0) {
+            kv_->free_checkpoint(slot);
+            return RAD_E_FULL;
+        }
+        Ckpt& c = existing->second;
+        c.slot = slot;
+        c.valid = false;
+        c.session = session;
+        c.used = c.made = ++clock_;
+        c.used_ns = rad_mono_ns();
+        if (disk_ckpts_ > 0) --disk_ckpts_;
+        ck_by_session_[session].push_back(prefix);
+        reserved_.push_back(prefix);
+        *slot_out = slot;
+        return RAD_OK;
+    }
     if (existing != ck_by_prefix_.end()) {
         existing->second.used = ++clock_;
         existing->second.used_ns = rad_mono_ns();
@@ -1129,45 +1242,7 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     }
 
     int32_t slot = -1;
-    if (kv_->alloc_checkpoint(&slot) < 0) {
-        /* Run retention over every session. Iterate a copy of the keys: retain() erases sessions
-         * it empties. */
-        std::vector<uint64_t> sessions;
-        sessions.reserve(ck_by_session_.size());
-        for (const auto& s : ck_by_session_) sessions.push_back(s.first);
-        for (uint64_t s : sessions) retain(s);
-        if (kv_->alloc_checkpoint(&slot) < 0) {
-            /* Evict the least recently used snapshot, where a use is its reservation or a lookup
-             * resuming from it, and never one handed out or reserved this step (its admission
-             * restores from the slot ahead of the step; the save lands in it after). A tip gets
-             * no protection beyond its recency: sessions are request ids, and a client that
-             * rewrites its last message leaves one tip per turn that no later turn reaches, while
-             * the anchor every turn resumes from is used each turn. */
-            const Ckpt* victim = nullptr;
-            for (const auto& kvp : ck_by_prefix_) {
-                if (handed(kvp.first) || reserved(kvp.first)) continue;
-                if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
-            }
-            if (!victim) {
-                ++stats_.ckpt_refused;
-                RAD_DEBUG("prefix cache: no snapshot at %lld for session %llu: every one of the "
-                          "%lld slots was handed out this step or awaits its save", (long long)pos,
-                          (unsigned long long)session, (long long)ck_by_prefix_.size());
-                return RAD_E_FULL;
-            }
-            RAD_DEBUG("prefix cache: store full, snapshot at %lld of session %llu (%s) evicted "
-                      "as the least recently used, unused for %.1f s", (long long)victim->pos,
-                      (unsigned long long)victim->session,
-                      is_tip(*victim) ? "its tip" : "below its tip", idle_s(victim->used_ns));
-            const BlockHash vh = victim->prefix;
-            const uint64_t vs = victim->session;
-            retire_ckpt(ck_by_prefix_.find(vh));
-            ++stats_.ckpt_evictions;
-            ++stats_.ckpt_lru;
-            unindex_ckpt(vs, vh);
-            if (kv_->alloc_checkpoint(&slot) < 0) { ++stats_.ckpt_refused; return RAD_E_FULL; }
-        }
-    }
+    if (alloc_ck_slot(pos, session, &slot) < 0) return RAD_E_FULL;
 
     Ckpt c;
     c.session = session; c.pos = pos; c.prefix = prefix; c.slot = slot;
@@ -1203,7 +1278,8 @@ void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>
     if (it == ck_by_prefix_.end()) return;
     /* The tiers record the slot for the session view and must stop naming it before it is reused. */
     if (tiers_) tiers_->release_snapshot(it->first);
-    if (it->second.slot >= 0) kv_->free_checkpoint(it->second.slot);
+    if (it->second.slot >= 0) free_ck_slot(it->second.slot);
+    else if (disk_ckpts_ > 0) --disk_ckpts_;
     const auto pit = ck_positions_.find(it->second.pos);
     if (pit != ck_positions_.end() && --pit->second <= 0) ck_positions_.erase(pit);
     ck_by_prefix_.erase(it);
@@ -1275,7 +1351,9 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         lru_.pop_front();
         e.in_lru = false;
         release_blocks(e);
-        /* The host copy goes with it: an expired entry is not demoted. */
+        /* The host copy goes with it: an expired entry is not demoted -- except to the disk,
+         * whose own TTL (--prefix-cache-disk-ttl) decides how long it stays there. */
+        if (tiers_ && tiers_->to_disk_only(h)) continue;
         if (tiers_) tiers_->forget(h);
         map_.erase(it);
         ++n;
@@ -1286,6 +1364,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         std::vector<BlockHash> keys;
         tiers_->expired(cutoff, (size_t)-1, &keys);
         for (const BlockHash& h : keys) {
+            if (tiers_->to_disk_only(h)) continue;
             tiers_->forget(h);
             auto it = map_.find(h);
             if (it == map_.end() || it->second.in_lru) continue;
@@ -1307,7 +1386,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
     for (const BlockHash& h : gone) {
         auto it = ck_by_prefix_.find(h);
         const uint64_t session = it->second.session;
-        retire_ckpt(it);
+        drop_ckpt(it, /*purge=*/false);
         unindex_ckpt(session, h);
     }
     stats_.expired += n;
@@ -1378,9 +1457,10 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
                 ++out->entries;
             }
             auto ck = ck_by_prefix_.find(h);
-            if (ck != ck_by_prefix_.end() && ck->second.valid && !handed(h) && !reserved(h)) {
+            if (ck != ck_by_prefix_.end() && (ck->second.valid || ck->second.slot < 0) &&
+                !ck->second.fetching && !handed(h) && !reserved(h)) {
                 const uint64_t session = ck->second.session;
-                retire_ckpt(ck);
+                drop_ckpt(ck, /*purge=*/true);
                 unindex_ckpt(session, h);
                 ++out->snapshots;
             }
@@ -1392,5 +1472,217 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
     stats_.released += out->entries;
     stats_.ckpt_released += out->snapshots;
     return RAD_OK;
+}
+/* ------------------------------------------------------------------ the durable disk tier */
+
+static KJKey kjk(const BlockHash& h) { return { h.hi, h.lo }; }
+
+void PrefixCache::free_ck_slot(int32_t slot) {
+    if (slot < 0) return;
+    auto b = ck_busy_.find(slot);
+    if (b != ck_busy_.end()) { b->second = true; return; }
+    kv_->free_checkpoint(slot);
+}
+
+void PrefixCache::drop_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it,
+                            bool purge) {
+    if (it == ck_by_prefix_.end()) return;
+    Ckpt& c = it->second;
+    if (!purge && disk_ && (c.on_disk || c.disk_busy) && !c.fetching) {
+        if (c.slot < 0) return;
+        /* Detach: the slot goes back, the snapshot stays findable on disk. */
+        if (tiers_) tiers_->release_snapshot(it->first);
+        free_ck_slot(c.slot);
+        c.slot = -1;
+        c.valid = false;
+        ++disk_ckpts_;
+        return;
+    }
+    if (disk_ && (c.on_disk || c.disk_busy)) disk_->free_key(KJ_CKPTS, kjk(it->first));
+    retire_ckpt(it);
+}
+
+void PrefixCache::queue_disk_ckpts(uint64_t session, const std::vector<BlockHash>& hs) {
+    auto sit = ck_by_session_.find(session);
+    if (!disk_ || sit == ck_by_session_.end() || block_size_ <= 0) return;
+    std::vector<std::pair<int64_t, BlockHash>> all;
+    for (const BlockHash& h : sit->second) {
+        auto e = ck_by_prefix_.find(h);
+        if (e != ck_by_prefix_.end()) all.push_back({ e->second.pos, h });
+    }
+    std::sort(all.begin(), all.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<int64_t> pos, keep;
+    for (const auto& a : all) pos.push_back(a.first);
+    policy_->select(pos, &keep);
+    std::sort(keep.begin(), keep.end());
+    for (const auto& a : all) {
+        if (!std::binary_search(keep.begin(), keep.end(), a.first)) continue;
+        auto e = ck_by_prefix_.find(a.second);
+        if (e == ck_by_prefix_.end()) continue;
+        Ckpt& c = e->second;
+        if (!c.valid || c.slot < 0 || c.on_disk || c.disk_busy || c.fetching) continue;
+        /* Only this chain's: the key is the chain hash at its position. */
+        const int64_t b = c.pos / block_size_;
+        if (c.pos % block_size_ != 0 || b <= 0 || b > (int64_t)hs.size() || hs[(size_t)b - 1] != a.second)
+            continue;
+        c.disk_busy = true;
+        ck_busy_[c.slot] = false;
+        disk_ck_out_.push_back({ a.second, c.pos, c.slot, c.used_ns });
+    }
+}
+
+void PrefixCache::ckpt_disk_landed(const BlockHash& key, int32_t slot, bool ok) {
+    bool freed = false;
+    auto b = ck_busy_.find(slot);
+    if (b != ck_busy_.end()) { freed = b->second; ck_busy_.erase(b); }
+    auto it = ck_by_prefix_.find(key);
+    if (it != ck_by_prefix_.end()) {
+        Ckpt& c = it->second;
+        c.disk_busy = false;
+        if (ok) c.on_disk = true;
+        else if (c.slot < 0) retire_ckpt(it);     /* detached on a write that failed: nothing left */
+    } else if (ok && disk_) {
+        /* Released while it was being written: its disk copy goes too. */
+        disk_->free_key(KJ_CKPTS, kjk(key));
+    }
+    if (freed) kv_->free_checkpoint(slot);
+}
+
+void PrefixCache::ckpt_disk_evicted(const BlockHash& key) {
+    auto it = ck_by_prefix_.find(key);
+    if (it == ck_by_prefix_.end()) return;
+    Ckpt& c = it->second;
+    c.on_disk = false;
+    if (c.slot < 0 && !c.disk_busy && !c.fetching) retire_ckpt(it);
+}
+
+void PrefixCache::disk_fetch_plan(const std::vector<int32_t>& tokens,
+                                  const std::vector<MMContentKey>& mm, DiskFetchPlan* out) const {
+    *out = DiskFetchPlan{};
+    if (!enabled_ || !tiers_ || !disk_ || tokens.empty() || block_size_ <= 0) return;
+    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+    if (n_full <= 0) return;
+    std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    int64_t reach = 0;
+    for (; reach < n_full; ++reach) {
+        auto it = map_.find(hs[(size_t)reach]);
+        if (it == map_.end() || !same_tokens(it->second, tokens.data() + reach * block_size_)) break;
+    }
+    if (reach == 0) return;
+    std::vector<uint8_t> st;
+    tiers_->chain_tiers(hs.data(), reach, &st);
+
+    int64_t target = reach * block_size_;
+    if (has_linear_) {
+        /* The hit resumes at a snapshot, so blocks past the deepest reachable one come back for
+         * nothing. Memory's deepest, then the disk's if it is at least an interval deeper. */
+        int64_t mem_pos = 0, disk_pos = 0;
+        BlockHash disk_key;
+        for (auto pit = ck_positions_.upper_bound(reach * block_size_); pit != ck_positions_.begin();) {
+            --pit;
+            const int64_t pos = pit->first;
+            if (pos <= 0 || pos % block_size_ != 0) continue;
+            auto it = ck_by_prefix_.find(hs[(size_t)(pos / block_size_ - 1)]);
+            if (it == ck_by_prefix_.end() || it->second.pos != pos) continue;
+            const Ckpt& c = it->second;
+            if (c.fetching) { out->pending = true; return; }
+            if (c.slot >= 0 && c.valid) { mem_pos = pos; break; }
+            if (c.slot < 0 && c.on_disk && !c.disk_busy && disk_pos == 0) { disk_pos = pos; disk_key = it->first; }
+        }
+        if (disk_pos > mem_pos && (mem_pos == 0 || disk_pos - mem_pos >= interval_)) {
+            out->ckpt = disk_key;
+            out->ckpt_pos = disk_pos;
+            target = disk_pos;
+        } else {
+            target = mem_pos;
+        }
+    }
+    const int64_t nb = std::min<int64_t>(reach, target / block_size_);
+    for (int64_t b = 0; b < nb; ++b) {
+        if (st[(size_t)b] == 3) { out->pending = true; out->blocks.clear(); out->ckpt = BlockHash{}; return; }
+        if (st[(size_t)b] == 2) out->blocks.push_back(hs[(size_t)b]);
+    }
+    if (out->blocks.empty() && !out->ckpt.valid()) return;
+    out->target = target;
+    out->chain = std::move(hs);
+}
+
+int PrefixCache::attach_for_fetch(const BlockHash& key, int32_t* slot_out) {
+    auto it = ck_by_prefix_.find(key);
+    if (it == ck_by_prefix_.end() || it->second.slot >= 0 || it->second.fetching ||
+        !it->second.on_disk)
+        return RAD_E_STATE;
+    const int64_t pos = it->second.pos;
+    int32_t slot = -1;
+    if (alloc_ck_slot(pos, 0, &slot) < 0) return RAD_E_FULL;
+    it = ck_by_prefix_.find(key);
+    if (it == ck_by_prefix_.end() || it->second.slot >= 0) {
+        kv_->free_checkpoint(slot);
+        return RAD_E_STATE;
+    }
+    it->second.slot = slot;
+    it->second.valid = false;
+    it->second.fetching = true;
+    if (disk_ckpts_ > 0) --disk_ckpts_;
+    *slot_out = slot;
+    return RAD_OK;
+}
+
+void PrefixCache::ckpt_fetch_landed(const BlockHash& key, bool ok) {
+    auto it = ck_by_prefix_.find(key);
+    if (it == ck_by_prefix_.end()) return;
+    Ckpt& c = it->second;
+    c.fetching = false;
+    if (ok) {
+        c.valid = true;
+        c.used = c.made = ++clock_;
+        c.used_ns = rad_mono_ns();
+        /* A session of its own from a reserved range (request ids restart with the process),
+         * until a lookup's take_over gives it to the request resuming from it. */
+        c.session = (1ull << 63) | ++synth_session_;
+        ck_by_session_[c.session].push_back(key);
+        if (tiers_) tiers_->note_snapshot(key, c.slot, c.pos);
+        return;
+    }
+    /* Failed its verify: a miss, and the disk copy goes. */
+    if (disk_) disk_->free_key(KJ_CKPTS, kjk(key));
+    c.on_disk = false;
+    retire_ckpt(it);
+}
+
+void PrefixCache::adopt_disk_entry(const BlockHash& key, const BlockHash& parent,
+                                   const int32_t* toks, int n_tok, uint64_t used_ns) {
+    if (!enabled_ || n_tok != block_size_ || !toks || map_.count(key)) return;
+    Entry e;
+    e.tokens.assign(toks, toks + n_tok);
+    e.used_ns = used_ns;
+    e.in_lru = false;
+    map_.emplace(key, std::move(e));
+    adopted_.push_back({ key, parent });
+}
+
+void PrefixCache::adopt_disk_ckpt(const BlockHash& key, int64_t pos, uint64_t used_ns) {
+    if (!enabled_ || !has_linear_ || pos <= 0 || block_size_ <= 0 || pos % block_size_ != 0 ||
+        ck_by_prefix_.count(key))
+        return;
+    Ckpt c;
+    c.prefix = key;
+    c.pos = pos;
+    c.slot = -1;
+    c.on_disk = true;
+    c.used_ns = used_ns;
+    ck_by_prefix_.emplace(key, c);
+    ++ck_positions_[pos];
+    ++disk_ckpts_;
+}
+
+void PrefixCache::adopt_disk_done() {
+    for (const auto& kp : adopted_) {
+        if (!kp.second.valid()) continue;
+        auto it = map_.find(kp.second);
+        if (it != map_.end() && it->second.n_children < 255) ++it->second.n_children;
+    }
+    std::vector<std::pair<BlockHash, BlockHash>>().swap(adopted_);
 }
 }  /* namespace rad */

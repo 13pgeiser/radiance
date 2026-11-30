@@ -57,6 +57,7 @@
 namespace rad {
 
 class IdleTiers;
+class DiskTier;
 
 /* ------------------------------------------------------------------ block identity */
 /* 128 bits, chained: identical spans under different prefixes are different blocks. The width
@@ -456,6 +457,51 @@ public:
      * sessions holding a live snapshot, not every request served. */
     int64_t sessions_tracked() const { return (int64_t)ck_by_session_.size(); }
 
+    /* ---------------- the durable disk tier (core/mem/kvdisk.h) ----------------
+     *
+     * Snapshots a finished turn keeps (the retention policy's set on its chain) are queued for the
+     * disk at publish. A snapshot the disk holds is never lost to retention, the store's LRU or the
+     * TTL: it is detached instead (no store slot, `on_disk`), invisible to lookup() until a fetch
+     * gives it a slot back. A store slot a disk write is reading is pinned: a free of it waits for
+     * the write to report. Entries the disk holds stay in the index as Disk records of the tiers. */
+    void set_disk(DiskTier* d) { disk_ = d; }
+    struct DiskCkWrite {
+        BlockHash key;
+        int64_t   pos = 0;
+        int32_t   slot = -1;
+        uint64_t  used_ns = 0;
+    };
+    /* Snapshots queued since the last call; the engine writes each once its save has landed. */
+    void take_disk_ckpts(std::vector<DiskCkWrite>* out) {
+        out->insert(out->end(), disk_ck_out_.begin(), disk_ck_out_.end());
+        disk_ck_out_.clear();
+    }
+    void ckpt_disk_landed(const BlockHash& key, int32_t slot, bool ok);
+    void ckpt_disk_evicted(const BlockHash& key);
+    /* What to fetch before this prompt's restore: the Disk entries on its chain up to the deepest
+     * snapshot it can resume from (fetching a detached snapshot when it is at least one interval
+     * deeper than what memory holds), or `pending` while a fetch for this chain is out. */
+    struct DiskFetchPlan {
+        std::vector<BlockHash> blocks;
+        std::vector<BlockHash> chain;    /* the prompt's chain, spared when making host room */
+        BlockHash ckpt;                  /* invalid: none */
+        int64_t   ckpt_pos = 0;
+        int64_t   target = 0;            /* tokens the fetch makes reusable */
+        bool      pending = false;
+    };
+    void disk_fetch_plan(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                         DiskFetchPlan* out) const;
+    /* A store slot for a detached snapshot's fetch; held against eviction until it lands. */
+    int  attach_for_fetch(const BlockHash& key, int32_t* slot_out);
+    void ckpt_fetch_landed(const BlockHash& key, bool ok);
+    /* Boot: the journal's entries and snapshots, as off-device entries and detached snapshots. */
+    void adopt_disk_entry(const BlockHash& key, const BlockHash& parent, const int32_t* toks,
+                          int n_tok, uint64_t used_ns);
+    void adopt_disk_ckpt(const BlockHash& key, int64_t pos, uint64_t used_ns);
+    /* After the adoptions: branch counts from the parents. */
+    void adopt_disk_done();
+    int64_t disk_ckpts() const { return disk_ckpts_; }
+
     struct Stats {
         int64_t lookups = 0, block_hits = 0, block_misses = 0;
         int64_t ckpt_hits = 0, ckpt_misses = 0;
@@ -507,6 +553,10 @@ private:
          * planned and the copy after the step that computes it; in between the slot still holds
          * the previous tenant's state and must not be handed out. */
         bool      valid = false;
+        /* The disk tier: a landed copy; a write reading the slot; a fetch writing it. */
+        bool      on_disk = false;
+        bool      disk_busy = false;
+        bool      fetching = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
@@ -531,6 +581,15 @@ private:
     /* Retire one snapshot: free its slot and tell the tiers. The session index is left to the
      * caller. */
     void retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it);
+    /* Retire, or detach when the disk holds (or is writing) it and `purge` is false. */
+    void drop_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it, bool purge);
+    /* A store slot back to the store, unless a disk write still reads it (then on its report). */
+    void free_ck_slot(int32_t slot);
+    /* A store slot, evicting the least recently used snapshot not handed out, reserved or moving
+     * when the store is full. */
+    int  alloc_ck_slot(int64_t pos, uint64_t session, int32_t* slot);
+    /* Queue the session's kept snapshots on this chain for the disk. */
+    void queue_disk_ckpts(uint64_t session, const std::vector<BlockHash>& hs);
     /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`. A
      * conversation's snapshots belong to its latest turn: sessions are request ids, so otherwise
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
@@ -599,6 +658,12 @@ private:
         return std::find(reserved_.begin(), reserved_.end(), h) != reserved_.end();
     }
     mutable uint64_t clock_ = 0;
+    DiskTier* disk_ = nullptr;
+    std::unordered_map<int32_t, bool> ck_busy_;      /* store slot -> freed while the write reads it */
+    std::vector<DiskCkWrite> disk_ck_out_;
+    std::vector<std::pair<BlockHash, BlockHash>> adopted_;   /* (key, parent), until adopt_disk_done */
+    uint64_t synth_session_ = 0;                     /* rehydrated snapshots' sessions: high bit set */
+    int64_t  disk_ckpts_ = 0;                        /* detached snapshots */
     std::unique_ptr<CheckpointPolicy> policy_;
     int64_t drafter_floor_ = 0;
     mutable Stats stats_;

@@ -65,6 +65,7 @@ struct TierPump;
 struct TierJob;
 struct StepSlot;
 class ExpertStats;   /* place/xstats.h */
+class DiskTier;      /* mem/kvdisk.h */
 class XsTally;
 class ExpertMemoryOps;
 
@@ -938,6 +939,17 @@ private:
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();
+    /* ---- the durable disk tier (core/mem/kvdisk.h, --prefix-cache-disk-dir) ----
+     * Opened after the host tiers at bringup, rehydrating the prefix cache from the journal;
+     * disk_tick (from tier_tick) feeds snapshot writes and reports writes, evictions and fetches;
+     * disk_fetch (from the restore path, under the scheduler's lock) hands a request's disk-held
+     * chain to the reader pool and makes the admission wait (RestoreResult::Declined). */
+    std::unique_ptr<DiskTier> disk_;
+    int64_t ck_payload_bytes_ = 0;    /* one snapshot's bytes, all ranks, before the slot's pad */
+    int  open_disk_tier();
+    void disk_tick();
+    bool disk_fetch(const Request& req);
+    bool disk_fetch_pending() const;
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover

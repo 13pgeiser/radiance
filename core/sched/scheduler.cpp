@@ -4579,6 +4579,16 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_ckpt_expired = pc_->ckpt_expired();
                m.prefix_released = pc_->released();
                m.prefix_ckpt_released = pc_->ckpt_released();
+               const IPrefixCache::DiskCounts dc = pc_->disk_counts();
+               m.prefix_disk_writes = dc.writes;
+               m.prefix_disk_bytes_written = dc.bytes_written;
+               m.prefix_disk_skipped = dc.skipped;
+               m.prefix_disk_reads = dc.reads;
+               m.prefix_disk_bytes_read = dc.bytes_read;
+               m.prefix_disk_verify_failures = dc.verify_failures;
+               m.prefix_disk_evictions = dc.evictions;
+               m.prefix_disk_used_bytes = dc.used_bytes;
+               m.prefix_disk_cap_bytes = dc.cap_bytes;
                m.prefix_held_tokens = pc_->held_tokens(); }
     m.attn_hit_rate = m.prompt_tokens
         ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;

@@ -226,6 +226,15 @@ void Metrics::sample(const SchedMetrics& m) {
     c_prefix_expired_.advance_to(m.prefix_expired);
     c_prefix_ckpt_expired_.advance_to(m.prefix_ckpt_expired);
     c_prefix_released_.advance_to(m.prefix_released);
+    c_disk_writes_.advance_to(m.prefix_disk_writes);
+    c_disk_bytes_written_.advance_to(m.prefix_disk_bytes_written);
+    c_disk_skipped_.advance_to(m.prefix_disk_skipped);
+    c_disk_reads_.advance_to(m.prefix_disk_reads);
+    c_disk_bytes_read_.advance_to(m.prefix_disk_bytes_read);
+    c_disk_verify_failures_.advance_to(m.prefix_disk_verify_failures);
+    c_disk_evictions_.advance_to(m.prefix_disk_evictions);
+    g_disk_used_.set((double)m.prefix_disk_used_bytes);
+    g_disk_cap_.set((double)m.prefix_disk_cap_bytes);
     c_prefix_ckpt_released_.advance_to(m.prefix_ckpt_released);
     c_ckpt_retired_.advance_to(m.prefix_ckpt_retired);
     c_ckpt_lru_.advance_to(m.prefix_ckpt_lru);
@@ -566,6 +575,32 @@ std::string Metrics::render() const {
     w.counter("radiance:prefix_cache_ckpt_expired_total",
               "Prefix-cache linear-state checkpoints taken out by --prefix-cache-ttl.", L,
               c_prefix_ckpt_expired_.get());
+    if (g_disk_cap_.get() > 0) {
+        /* The durable disk tier (--prefix-cache-disk-dir). Bytes written track the journal drive's
+         * wear against its SMART Data Units Written. */
+        w.counter("radiance:prefix_disk_writes_total", "Disk-tier slots written.", L,
+                  c_disk_writes_.get());
+        w.counter("radiance:prefix_disk_bytes_written_total",
+                  "Bytes the disk tier wrote (slot payloads and headers).", L,
+                  c_disk_bytes_written_.get());
+        w.counter("radiance:prefix_disk_skipped_total",
+                  "Disk writes skipped because the writer's queue was full.", L,
+                  c_disk_skipped_.get());
+        w.counter("radiance:prefix_disk_reads_total", "Disk-tier slots read back.", L,
+                  c_disk_reads_.get());
+        w.counter("radiance:prefix_disk_bytes_read_total", "Bytes the disk tier read.", L,
+                  c_disk_bytes_read_.get());
+        w.counter("radiance:prefix_disk_verify_failures_total",
+                  "Disk slots that failed their header or payload check (each served as a miss).",
+                  L, c_disk_verify_failures_.get());
+        w.counter("radiance:prefix_disk_evictions_total",
+                  "Disk-tier slots given up for capacity or --prefix-cache-disk-ttl.", L,
+                  c_disk_evictions_.get());
+        w.gauge("radiance:prefix_disk_used_bytes", "Bytes of disk-tier slots in use.", L,
+                g_disk_used_.get());
+        w.gauge("radiance:prefix_disk_capacity_bytes", "The disk tier's preallocated size.", L,
+                g_disk_cap_.get());
+    }
     /* Why snapshots went, and why hits were cut: a hybrid server that re-prefills long prompts
      * shows it here before the linear hit rate says so. */
     {

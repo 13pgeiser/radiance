@@ -118,6 +118,15 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.prefix_ckpt_expired = m.prefix_ckpt_expired;
     o.prefix_released = m.prefix_released;
     o.prefix_ckpt_released = m.prefix_ckpt_released;
+    o.prefix_disk_writes = m.prefix_disk_writes;
+    o.prefix_disk_bytes_written = m.prefix_disk_bytes_written;
+    o.prefix_disk_skipped = m.prefix_disk_skipped;
+    o.prefix_disk_reads = m.prefix_disk_reads;
+    o.prefix_disk_bytes_read = m.prefix_disk_bytes_read;
+    o.prefix_disk_verify_failures = m.prefix_disk_verify_failures;
+    o.prefix_disk_evictions = m.prefix_disk_evictions;
+    o.prefix_disk_used_bytes = m.prefix_disk_used_bytes;
+    o.prefix_disk_cap_bytes = m.prefix_disk_cap_bytes;
 
     o.prefill_tps = m.prefill_tps;
     o.decode_tps = m.decode_tps;
