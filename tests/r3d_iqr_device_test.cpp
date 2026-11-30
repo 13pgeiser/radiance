@@ -210,7 +210,7 @@ static constexpr int kBenchM[] = {1, 2, 4, 8, 16, 64, 128, 512};
 static double median_us(std::vector<double> values) { std::sort(values.begin(), values.end()); return values[values.size() / 2]; }
 
 /* microseconds per kBenchM entry for one row at (K, N) in the u4 run-128 factored form; -1 where the row refuses. */
-static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream, int reduction, int columns) {
+static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream, int reduction, int columns, bool gated = false) {
     constexpr int bits = 4, run = 128, warmup = 3, iterations = 20, max_m = 512;
     const int groups = reduction / 128;
     std::vector<double> times(std::size(kBenchM), -1.0);
@@ -264,12 +264,19 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
     std::vector<uint16_t> output(size_t(max_m) * columns, 0);
     DeviceBuffer packed(rotated, stream), packed_scale(scales, stream), input(activation, stream),
                  input_scale(activation_scales, stream), result(output, stream);
+    std::vector<int8_t> gated_codes(size_t(16) * columns / 2);
+    std::vector<float> gated_scales(size_t(16) * columns / 256);
+    std::vector<uint16_t> gated_out(size_t(16) * columns / 2);
+    std::vector<uint8_t> gated_scratch(gated ? size_t(16) * columns * 2 + 256 : 1);
+    DeviceBuffer gated_q(gated_codes, stream), gated_s(gated_scales, stream), gated_o(gated_out, stream), gated_work(gated_scratch, stream);
     RadEvent begin[iterations], end[iterations];
     for (int i = 0; i < iterations; ++i) { check(rad_event_create(&begin[i]), "event"); check(rad_event_create(&end[i]), "event"); }
     for (size_t slot = 0; slot < std::size(kBenchM); ++slot) {
         const int m = kBenchM[slot];
         if (m > 64 && std::strstr(row.name, "m64")) continue;      /* the m64 rows are the M <= 64 band */
+        if (gated && m > 16) continue;                              /* the gated row is the M <= 16 band */
         const RadParam launch_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128)};
+        const RadParam gated_launch_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128), RAD_STR("act", "silu")};
         bool refused = false;
         std::vector<double> samples;
         for (int step = 0; step < warmup + iterations && !refused; ++step) {
@@ -278,6 +285,13 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
                                  matrix(static_cast<uint8_t*>(packed.data) + (step % copies) * stride, layout[0].dtype, columns, reduction),
                                  matrix(packed_scale.data, layout[1].dtype, columns, reduction), matrix(result.data, RAD_BF16, m, columns)};
             RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = launch_params; args.n_p = 5;
+            if (gated) {
+                tensors[4] = matrix(gated_q.data, RAD_I8, m, columns / 2);
+                tensors[5] = matrix(gated_s.data, RAD_F32, m, columns / 256);
+                tensors[6] = matrix(gated_o.data, RAD_BF16, m, columns / 2);
+                args.p = gated_launch_params; args.n_p = 6;
+                args.scratch = gated_work.data; args.scratch_bytes = int64_t(gated_scratch.size());
+            }
             if (timed >= 0) check(rad_event_record(begin[timed], stream), "record");
             if (row.launch(&args, stream) != RAD_OK) { refused = true; break; }
             if (timed >= 0) check(rad_event_record(end[timed], stream), "record");
@@ -442,6 +456,33 @@ static void run_bench(const Library& library, const std::string& halo_path) {
     }
 }
 
+/* The gated gate_up band against libhalo's gemm_iqr_gated: the same two launches in each library, one op. Ratio above 1.05 is marked. */
+static void run_gated_bench(const Library& library, const std::string& halo_path) {
+    Queue queue;
+    const RadKernelInfo& gated = library.row("gemm_nt_q_gated_iqr_m16", "gemm_nt_q_gated");
+    std::unique_ptr<Library> halo;
+    const RadKernelInfo* halo_gated = nullptr;
+    try {
+        halo = std::make_unique<Library>(halo_path.c_str());
+        halo_gated = &halo->row("gemm_iqr_gated", "gemm_nt_q_gated");
+    } catch (const std::exception& error) { std::fprintf(stderr, "no libhalo gated leg (%s): %s\n", halo_path.c_str(), error.what()); halo_gated = nullptr; }
+    const int shapes[3][2]{{5120, 34816}, {5120, 12288}, {2048, 8192}};   /* K, N */
+    std::puts("gated K N M r3d_us halo_us r3d/halo");
+    for (const auto& shape : shapes) {
+        const auto fresh = bench_row(gated, queue.stream, shape[0], shape[1], true);
+        const auto theirs = halo_gated ? bench_row(*halo_gated, queue.stream, shape[0], shape[1], true) : std::vector<double>(std::size(kBenchM), -1.0);
+        for (size_t slot = 0; slot < std::size(kBenchM); ++slot) {
+            if (kBenchM[slot] > 16) continue;
+            const double ratio = fresh[slot] > 0 && theirs[slot] > 0 ? fresh[slot] / theirs[slot] : -1.0;
+            char ratio_text[32] = "n/a";
+            if (ratio > 0) std::snprintf(ratio_text, sizeof ratio_text, "%.2f", ratio);
+            std::printf("gated %d %d %d %s %s %s%s\n", shape[0], shape[1], kBenchM[slot], us_text(fresh[slot]).c_str(),
+                        us_text(theirs[slot]).c_str(), ratio_text, ratio > 1.05 ? " SLOWER" : "");
+        }
+        std::fflush(stdout);
+    }
+}
+
 int main(int argc, char** argv) try {
     const bool catalogue = argc == 3 && !std::strcmp(argv[2], "--catalogue-only");
     const bool bench = (argc == 3 || argc == 4) && !std::strcmp(argv[2], "--bench");
@@ -475,7 +516,7 @@ int main(int argc, char** argv) try {
         if (props.is_host_backend || std::strcmp(props.arch, "gfx1100")) continue;
         check(rad_dev_set(device), "select visible gfx1100");
         Queue queue;
-        if (bench) { run_bench(library, halo_path); return 0; }
+        if (bench) { run_bench(library, halo_path); run_gated_bench(library, halo_path); return 0; }
         for (unsigned bits : {3u, 4u, 5u}) for (int run : {128, 256})
             for (bool grouped : {false, true}) for (int rows : {1, 5})
                 differential(row, queue.stream, bits, run, grouped, rows);
