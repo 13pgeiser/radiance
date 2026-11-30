@@ -5794,6 +5794,21 @@ int Engine::start() {
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
         }
+    /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
+     * --deterministic, since its sums run in another order than the card's and which experts it
+     * takes follows the residency. */
+    if (const char* ct = getenv("RADIANCE_CPU_TAIL"); ct && atoi(ct) > 0) {
+        if (cfg_.deterministic)
+            RAD_WARN("RADIANCE_CPU_TAIL is ignored under --deterministic: the CPU tail's rows are "
+                     "not bit-identical to the card's");
+        else
+            for (auto& r : ranks_) {
+                RAD_TRY(rad_dev_set(r->device));
+                uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+                const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                if (n > 0) r->ctx.ct_open(lo, hi, n);
+            }
+    }
     (void)rad_dev_set(ranks_[0]->device);
 
     /* The most the cache can hold: the whole carve, including lent blocks (a request reclaims them

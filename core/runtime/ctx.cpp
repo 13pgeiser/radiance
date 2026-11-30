@@ -6,6 +6,7 @@
 #include "kvstream/bind.h"
 #include "kvstream/stage.h"
 #include "xp_state.h"
+#include "cputail_state.h"
 #include "../device/device.h"
 
 #include <algorithm>
@@ -74,6 +75,7 @@ void Ctx::shutdown() {
         fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
     xp_close();
+    ct_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
@@ -1382,6 +1384,15 @@ int Ctx::play_pass(PassTape& t) {
             }
             break;
         }
+        case kTapeCtTable: {
+            WeightTable& wt = wtabs_[(size_t)st.a];
+            if (wt.full || !wt.pend.empty()) {
+                lane_ = st.lane;
+                rc = ct_refresh_live(wt);
+                lane_ = l0;
+            }
+            break;
+        }
         case kTapeHost: {
             TapeHost& th = t.host[(size_t)st.a];
             lane_ = st.lane;
@@ -1518,7 +1529,16 @@ int Ctx::run_pass(const RadBatch* b) {
 
     bump(pc_recorded_);
     PassTape nt;
+    ct_unready_ = false;
     if (!record_pass(b, key, &nt)) return RAD_OK;
+    if (ct_unready_) {
+        /* The CPU tail met a GEMM table its first issue had not made yet (cputail.cpp ct_post):
+         * the next issue posts where this one did not, so this recording is not the pass's. The
+         * pass ran; record it at its next sighting. */
+        ct_unready_ = false;
+        tape_drop(nt);
+        return RAD_OK;
+    }
     nt.used = ++tape_clock_;
     if (tapes_.size() < kTapes) {
         tapes_.push_back(std::move(nt));
@@ -1533,6 +1553,7 @@ int Ctx::run_pass(const RadBatch* b) {
 
 int Ctx::run_step(const RadBatch* b) {
     if (!b) return RAD_E_INVAL;
+    if (ct_) ct_kick();
     if (!arch_step_) {
         RAD_WARN("Ctx::run_step: no architecture step function was installed");
         return RAD_E_STATE;
