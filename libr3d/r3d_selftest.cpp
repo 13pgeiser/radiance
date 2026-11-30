@@ -5398,7 +5398,7 @@ static void check_rms_had_numerics() {
  * the builder calls it (params, no tensors) and must size the partials: decode_common refuses a launch
  * without them. */
 static void check_attn_decode_h256_i8() {
-    std::printf("== attn_paged decode over the int8 cache, head_dim 256, by value\n");
+    std::printf("== attn_paged decode and prefill over the int8 cache, head_dim 256, by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: attention is not run");
 #else
@@ -5415,6 +5415,10 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa8_i8", 8, 8, 1, "attn_decode_ghq_h256_gqa8_i8" },
         { "attn_decode_h256_gqa8_i8", 8, 4, 0, nullptr },
         { "attn_decode_h256_gqa8_i8", 8, 8, 0, nullptr },
+        { "attn_prefill_h256_gqa6_i8", 6, 33, 1, nullptr },
+        { "attn_prefill_h256_gqa6_i8", 6, 70, 1, nullptr },
+        { "attn_prefill_h256_gqa8_i8", 8, 20, 1, nullptr },
+        { "attn_prefill_h256_gqa8_i8", 8, 60, 1, nullptr },
     };
     /* Byte differences of two device buffers, with the first mismatching byte. */
     auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {
@@ -5445,6 +5449,7 @@ static void check_attn_decode_h256_i8() {
         const long long hd = 256, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len, row = 2 * hd + 4;
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {
+            if (ql > ctx) continue;   /* a prefill case never has fewer keys than queries */
             const long long nb = (ctx + bs - 1) / bs;
             uint32_t seed = 0x51A7u + (uint32_t)(cs.gqa * 131 + ql * 7 + ctx);
             auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
@@ -5471,7 +5476,12 @@ static void check_attn_decode_h256_i8() {
                           cs.causal ? "causal" : "not causal", ctx);
             RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
             const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
-            if (bytes <= 0) { fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes); continue; }
+            /* A short context never splits, so a prefill row's hook rightly answers 0 there: run
+             * unsplit, as the launch does without scratch. The decode rows always size partials. */
+            if (bytes < 0 || (bytes == 0 && std::strncmp(cs.row, "attn_prefill_", 13))) {
+                fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
+                continue;
+            }
 
             auto code_scale = [&](long long j, long long kh, int half, const int8_t** codes) {
                 const int8_t* slot = kv.data() + (size_t)(((bt[(size_t)(j / bs)] * nkv + kh) * bs + j % bs) * row);
@@ -5518,7 +5528,7 @@ static void check_attn_decode_h256_i8() {
             t[2] = dense(dv.put(bt.data(), bt.size() * 4), RAD_I32, 1, nb);
             t[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
             RadArgs a{ t, 8, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
-            a.scratch = dv.put(nullptr, (size_t)bytes);
+            a.scratch = bytes > 0 ? dv.put(nullptr, (size_t)bytes) : nullptr;
             a.scratch_bytes = bytes;
             const int rc = k->launch(&a, nullptr);
             hipDeviceSynchronize();
