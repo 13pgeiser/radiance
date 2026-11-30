@@ -1681,7 +1681,12 @@ TEST(a_ring_below_one_decode_step_s_selection_is_raised_to_the_ceiling) {
 TEST(kvstream_fill_clears_garbage_maps_and_ctl_after_elastic_reback) {
     /* On park -> restore, the elastic KV pool is discarded and re-backed with uninitialised pages.
      * kvstream_fill() must restore every residency/slot entry to -1 and every slot_state and ctl
-     * word (including overflow latch and cumulative counters) to 0. */
+     * word (including overflow latch and cumulative counters) to 0. The poison and the checks are
+     * host loads and stores on the maps, which on a card are VRAM (see
+     * a_streamed_plans_maps_are_device_memory_read_back_on_its_stream). */
+    if (!device_is_host())
+        SKIP("the maps are poisoned and read with host loads on the host backend only (%s here)",
+             device_backend_name());
     Fixture f;
     f.cfg.checkpoint_slots = 0;
     f.cfg.max_ctx = 65536;
