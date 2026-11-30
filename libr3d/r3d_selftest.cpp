@@ -144,6 +144,10 @@ static bool is_dense_iqr_row(const char* name) {
                     !std::strcmp(name, "gemm_nt_q_iqr_tiled"));
 }
 
+static bool is_head_iqr_row(const char* name) {
+    return name && (!std::strcmp(name, "embed_lookup_iqr") || !std::strcmp(name, "logits_gemm_vocab_iqr"));
+}
+
 static void check_table() {
     const int n = rows();
     std::printf("== rows: %d, schemas: %d\n", n, schemas());
@@ -178,6 +182,10 @@ static void check_table() {
         if (is_dense_iqr_row(k->name) || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
+        } else if (is_head_iqr_row(k->name)) {
+            const bool vocab = !std::strcmp(k->name, "logits_gemm_vocab_iqr");
+            if (!k->layout || !k->relayout || vocab != (k->unrelayout != nullptr))
+                fail("row '%s' lacks its packed weight hooks", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
                    || (k->relayout && !k->layout) || k->unrelayout) {
             fail("row '%s' declares a layout hook; libr3d stores weights in order", k->name);
@@ -505,6 +513,8 @@ static void check_shapes() {
         { "rmsnorm_quant_fp8", { PI("M", 1792), PI("n", 5120), PF("eps", 1e-5), PI("group", 128),
                                  PS("dtype", "bf16") } },
         { "gemm_nt", { PI("M", 8), PI("N", 11008), PI("K", 4096), PS("dtype", "bf16") } },
+        { "gemm_nt", { PI("M", 64), PI("N", 1), PI("K", 2048), PS("dtype", "bf16") } },
+        { "gemm_nt", { PI("M", 130), PI("N", 4), PI("K", 2048), PS("dtype", "bf16") } },
         { "gemm_nt", { PI("M", 8), PI("N", 11008), PI("K", 4096), PS("dtype", "f16") } },
         { "gemm_nt_bias", { PI("M", 8), PI("N", 11008), PI("K", 4096), PS("dtype", "bf16"),
                             PS("act", "gelu") } },
@@ -2788,6 +2798,10 @@ static int run_row(int i) {
     std::printf("== %s (%s)\n", k->name, k->op);
     if (is_expert_iqr_row(k->name)) {
         skip("packed expert tables require the r3d_moe_iqr_host and r3d_moe_iqr_gpu fixtures");
+        return 0;
+    }
+    if (is_head_iqr_row(k->name)) {
+        skip("packed tables need the IQR relayout; covered by r3dh_iqr_head_device_test_card");
         return 0;
     }
 #ifndef RAD_HAVE_HIP
@@ -6264,6 +6278,83 @@ static void check_kv_store_i8_numerics() {
 #endif
 }
 
+static void check_gemm_bf16_ragged_numerics() {
+    std::printf("== gemm_nt_bf16_m64, the ragged prefill band\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace devw;
+    auto fn = (int (*)(const RadArgs*, RadStream))dlsym(g_h, "r3d_rad_gemm_nt_bf16_m64");
+    if (!fn) { fail("r3d_rad_gemm_nt_bf16_m64 is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x6E3D17u;
+    auto rnd = [&](float sc) { st = st * 1664525u + 1013904223u;
+                               return f32_to_bf16((((st >> 8) & 0xffffu) / 65536.0f - 0.5f) * sc); };
+    auto run = [&](long long M, long long N, long long K, const char* label) {
+        std::vector<uint16_t> x((size_t)(M * K)), w((size_t)(N * K)), ynan((size_t)(M * N), 0x7fc0u);
+        for (auto& v : x) v = rnd(2.0f);
+        for (auto& v : w) v = rnd(1.0f);
+        Dev dv;
+        RadTensor t[3] = { dense(dv.put(x.data(), x.size() * 2), RAD_BF16, M, K),
+                           dense(dv.put(w.data(), w.size() * 2), RAD_BF16, N, K),
+                           dense(dv.put(ynan.data(), ynan.size() * 2), RAD_BF16, M, N) };
+        std::vector<RadParam> p = { pi("M", M), pi("N", N), pi("K", K), ps("dtype", "bf16") };
+        RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        int rc = fn(&a, nullptr);
+        (void)hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", label, rc); return; }
+        std::vector<uint16_t> y((size_t)(M * N));
+        if (hipMemcpy(y.data(), t[2].data, y.size() * 2, hipMemcpyDeviceToHost) != hipSuccess) { fail("%s: copying y back failed", label); return; }
+        std::vector<double> ref((size_t)(M * N));
+        for (long long m = 0; m < M; ++m)
+            for (long long n = 0; n < N; ++n) {
+                double s = 0;
+                for (long long k = 0; k < K; ++k) s += (double)bf16_to_f32(x[m * K + k]) * bf16_to_f32(w[n * K + k]);
+                ref[m * N + n] = s;
+            }
+        compare(label, ref, y, 2e-3);
+    };
+    run(64, 1, 2048, "gemm_nt_bf16_m64, M 64 N 1 K 2048");
+    run(130, 4, 2048, "gemm_nt_bf16_m64, M 130 N 4 K 2048");
+    run(40, 3, 48, "gemm_nt_bf16_m64, M 40 N 3 K 48");
+    run(17, 1, 16, "gemm_nt_bf16_m64, M 17 N 1 K 16");
+    /* One device-only-weight case, run after the plain ones. */
+    const long long M = 64, N = 1, K = 2048;
+    std::vector<uint16_t> x((size_t)(M * K)), w((size_t)(N * K)), ynan((size_t)(M * N), 0x7fc0u);
+    for (auto& v : x) v = rnd(2.0f);
+    for (auto& v : w) v = rnd(1.0f);
+    DeviceOnly dw;
+    if (int e = dw.map(w.size() * 2)) { skip("HIP's virtual memory calls are not available here (status %d)", e); return; }
+    if (hipMemcpy(dw.p, w.data(), w.size() * 2, hipMemcpyHostToDevice) != hipSuccess) {
+        fail("copying the weight into device-only memory failed"); return; }
+    int probe = 0;
+    if (!guarded([&] { return (int)*(volatile const uint8_t*)dw.p; }, &probe)) {
+        skip("the host can read device-only memory on this machine, so the case proves nothing here"); return; }
+    Dev dv;
+    RadTensor t[3] = { dense(dv.put(x.data(), x.size() * 2), RAD_BF16, M, K),
+                       dense(dw.p, RAD_BF16, N, K),
+                       dense(dv.put(ynan.data(), ynan.size() * 2), RAD_BF16, M, N) };
+    std::vector<RadParam> p = { pi("M", M), pi("N", N), pi("K", K), ps("dtype", "bf16") };
+    RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+    int rc = 0;
+    if (guarded([&] { return fn(&a, nullptr); }, &rc)) {
+        fail("the shim read the weight's bytes on the host (SIGSEGV)"); return; }
+    (void)hipDeviceSynchronize();
+    if (rc != 0) { fail("the launch returned %d", rc); return; }
+    std::vector<uint16_t> y((size_t)(M * N));
+    if (hipMemcpy(y.data(), t[2].data, y.size() * 2, hipMemcpyDeviceToHost) != hipSuccess) { fail("copying y back failed"); return; }
+    std::vector<double> ref((size_t)(M * N));
+    for (long long m = 0; m < M; ++m)
+        for (long long n = 0; n < N; ++n) {
+            double s = 0;
+            for (long long k = 0; k < K; ++k) s += (double)bf16_to_f32(x[m * K + k]) * bf16_to_f32(w[n * K + k]);
+            ref[m * N + n] = s;
+        }
+    compare("gemm_nt_bf16_m64, M 64 N 1 K 2048, the weight device-only", ref, y, 2e-3);
+#endif
+}
+
 int main(int argc, char** argv) {
     /* Unbuffered stdout, so when a row dies the last line printed is the last thing that worked,
      * even when output goes to a file or pipe. */
@@ -6324,6 +6415,7 @@ int main(int argc, char** argv) {
         check_gdn_conv_recurrent_had_numerics();
         check_logits_i8_numerics();
         check_gemm_device_weight();
+        check_gemm_bf16_ragged_numerics();
 
         const int n = rows();
         int passed = 0, failed = 0;

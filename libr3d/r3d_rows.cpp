@@ -184,6 +184,37 @@ static const RadOperandSpec oEmbed[] = { { "tokens", RAD_OPD_IN, 0 },
                                          { "wte", RAD_OPD_WEIGHT, 0 },
                                          { "x", RAD_OPD_OUT, 0 } };
 
+/* The lm_head as width classes of the vocabulary's rows: up to four (codes, scales, ids) triples,
+ * a class's rows on this rank in `rows<i>`, ids global (`vocab_offset` is this rank's first), and
+ * `vrow`, the inverse: each of the rank's ids' class width and row. */
+static const RadParamSpec pLogitsVocab[] = {
+    { "M",            RAD_P_INT, RAD_REQUIRED },
+    { "n_vocab",      RAD_P_INT, RAD_REQUIRED },
+    { "n_embd",       RAD_P_INT, RAD_REQUIRED },
+    { "dtype",        RAD_P_STR, RAD_REQUIRED },
+    { "vocab_offset", RAD_P_INT, RAD_REQUIRED },
+    { "rows0",        RAD_P_INT, RAD_REQUIRED },
+    { "rows1",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows2",        RAD_P_INT, RAD_OPTIONAL },
+    { "rows3",        RAD_P_INT, RAD_OPTIONAL },
+};
+static const RadOperandSpec oLogitsVocab[] = {
+    { "x",      RAD_OPD_IN,     0 },
+    { "w0",     RAD_OPD_WEIGHT, 0 },
+    { "s0",     RAD_OPD_WEIGHT, 0 },
+    { "ids0",   RAD_OPD_WEIGHT, 0 },
+    { "w1",     RAD_OPD_WEIGHT, 1 },
+    { "s1",     RAD_OPD_WEIGHT, 1 },
+    { "ids1",   RAD_OPD_WEIGHT, 1 },
+    { "w2",     RAD_OPD_WEIGHT, 1 },
+    { "s2",     RAD_OPD_WEIGHT, 1 },
+    { "ids2",   RAD_OPD_WEIGHT, 1 },
+    { "w3",     RAD_OPD_WEIGHT, 1 },
+    { "s3",     RAD_OPD_WEIGHT, 1 },
+    { "ids3",   RAD_OPD_WEIGHT, 1 },
+    { "vrow",   RAD_OPD_WEIGHT, 0 },
+    { "logits", RAD_OPD_OUT,    0 },
+};
 static const RadOperandSpec oGather[] = { { "x", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 },
                                           { "y", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oScatter[] = { { "v", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 },
@@ -1249,6 +1280,12 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("sample_logprobs", pLogprobs, oLogprobs,
            "The row's log-softmax statistics for the response: max, sum of exp, and the k best "
            "(id, logit) pairs, in [M, 2 + 2k]."),
+    SCHEMA("logits_gemm_vocab", pLogitsVocab, oLogitsVocab,
+           "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of the vocabulary's rows: "
+           "class i is a weight of rows<i> rows on this rank (w<i> its codes, s<i> its scales) and ids<i> the global "
+           "vocabulary id of each, whose logit it writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. "
+           "vrow[n_vocab] is the inverse: each of the rank's ids' class width in the top four bits and its row in the "
+           "class's whole tensor below."),
     SCHEMA("logits_gemm", pLogits, oLogits,
            "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T. Separate from gemm_nt "
            "because lm_head is its own access class and the sampler wants to fuse against it: the "
@@ -1679,6 +1716,18 @@ static const RadConstraint cMlaAttnPaged[] = {
 };
 
 static const RadConstraint cEmbed[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 2) };
+#ifdef R3D_DENSE_IQR
+extern "C" int r3dh_rad_embed_lookup_iqr(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+static const RadConstraint cEmbedIqr[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 128) };
+extern "C" int r3dh_rad_logits_gemm_vocab(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_logits_gemm_vocab_scratch(const RadArgs*);
+extern "C" int r3dh_rad_layout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int r3dh_rad_unrelayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+static const RadConstraint cLogitsVocabIqr[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
+#endif
 
 /* The gather's and scatter's dtype, and a row wide enough for a lane to own a pair. */
 static const RadConstraint cGatherBf16[]   = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
@@ -1908,6 +1957,11 @@ static const RadConstraint cGemmQW8A8M64[]  = { C_IN("dtype", "w8a8"),
  * N >= 8 the bf16 store run. */
 static const RadConstraint cGemmNTTiled[] = { C_IN("dtype", "bf16"), C_GE("M", 17), C_DIV("K", 32),
                                               C_GE("N", 8) };
+/* The ragged bf16 GEMM at prefill heights. M >= 17 complements cGemmM16; K % 16 is the wave
+ * matrix's k step (a ragged end zero-fills); N has no floor, the tiled row's N >= 8 is its store
+ * run. */
+static const RadConstraint cGemmNTRagged[] = { C_IN("dtype", "bf16"), C_GE("M", 17), C_DIV("K", 16),
+                                               C_GE("N", 1) };
 /* The quantised GEMM: the scheme names the row, the weight's block is the container's, and a split
  * must end on a block boundary (gemm_tune_valid). `group` is required and every band names it, so
  * the row constrains it. `pb1` and `pb2` are optional, and a constraint on a key the band omits does
@@ -2426,6 +2480,33 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cEmbed), NOTUNE,
   nullptr, nullptr, r3d_rad_embed_lookup, nullptr, nullptr, nullptr, r3d_shape_embed_lookup },
+
+#ifdef R3D_DENSE_IQR
+{ "embed_lookup_iqr", "embed_lookup", "gemm",
+  "embedding gather over an IQR table kept at its codes' width: a workgroup a token and 128 columns, each thread "
+  "a value decoded from its codes, the 128-wide Hadamard of a rotated table undone in LDS",
+  "n_embd a multiple of 128; a negative or out-of-range id writes a zero row",
+  "i32 tokens, an IQR table (table, zero or int8 grid, or a 4096-state trellis, rotated or not), bf16 output; each "
+  "value the form's int8 times its row's scale, the rotation undone in f32 and rounded once, as the table widened "
+  "to bf16 would hold it",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cEmbedIqr), NOTUNE,
+  nullptr, nullptr, r3dh_rad_embed_lookup_iqr, nullptr, r3dh_rad_layout_iqr_embed,
+  r3dh_rad_relayout_iqr_embed, r3d_shape_embed_lookup },
+
+{ "logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
+  "the vocabulary-weighted IQR head in one launch over every class: each block decodes its class's computed-trellis codes "
+  "into int8 fragments through LDS and runs two int8 WMMA passes against the rotated activation's sixteen bits (hi and lo "
+  "planes); up to 32 tokens into a staging plane gathered through vrow, above that at each row's id",
+  "any M (64 tokens a pass); n_embd a multiple of 256; each class a multiple of 256 rows",
+  "bf16 x, rotated by fwht128 and quantised to 16 bits a (token, 128) in the call's scratch; classes of tcq_code=mad codes "
+  "(2 to 7 bits, runs of 256 rows) under one f32 scale a row; F32 logits out, int32 block sums folded in fp32",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8,
+  ROW(cLogitsVocabIqr), NOTUNE,
+  nullptr, nullptr, r3dh_rad_logits_gemm_vocab, r3dh_rad_logits_gemm_vocab_scratch,
+  r3dh_rad_layout_iqr_vocab, r3dh_rad_relayout_iqr_vocab,
+  nullptr, r3dh_rad_unrelayout_iqr_vocab },
+#endif
 
 { "gather_rows_bf16", "gather_rows", "elem", "y[r] = x[idx[r]]",
   "any n; a workgroup a row", "bf16 rows, i32 indices",
@@ -3975,6 +4056,20 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_TILED,
   ROW(cGemmNTTiled), tImpl4, NELEM(tImpl4), impl_tune_valid,
   nullptr, nullptr, r3d_rad_gemm_nt_bf16_tiled, nullptr,
+  nullptr, nullptr, r3d_shape_gemm_nt },
+
+/* The m64 wave-matrix kernel exposed directly for the M >= 17 shapes the tiled row refuses. */
+{ "gemm_nt_bf16_m64", "gemm_nt", "gemm",
+  "a[M,K] @ b[N,K]^T at M >= 17 for any N and K % 16, f32 accumulate, one narrowing at the store",
+  "the 16-column-tile wave-matrix kernel, MT 16-row tiles a block, sk = 1 (the N tiles carry the "
+  "parallelism at prefill widths: no split, no scratch); reaches the N < 8 and K % 32 != 0 shapes "
+  "the tiled row refuses; where both apply gemm_nt_bf16_tiled outranks it",
+  "bf16 a, b and y, fp32 accumulation; the pair is folded into the accumulator by one rounding, so "
+  "about 0.3% of a long-K output lands one bf16 store ulp from the reference's, and no output is "
+  "further",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_RAGGED,
+  ROW(cGemmNTRagged), NOTUNE,
+  nullptr, nullptr, r3d_rad_gemm_nt_bf16_m64, nullptr,
   nullptr, nullptr, r3d_shape_gemm_nt },
 
 
