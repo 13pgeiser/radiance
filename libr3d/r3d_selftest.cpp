@@ -522,6 +522,9 @@ static void check_shapes() {
                                      PS("dtype", "bf16") } },
         { "rmsnorm_had_quant_i8g", { PI("M", 8), PI("n", 5120), PF("eps", 1e-6), PI("group", 256),
                                      PS("dtype", "bf16") } },
+        { "norm_add_norm_route_i8g", { PI("M", 8), PI("n", 2816), PF("eps", 1e-6), PS("dtype", "bf16"),
+                                      PF("mult", 0.0188445), PI("group", 128) } },
+        { "join_add_scale", { PI("M", 8), PI("n", 2816), PF("eps", 1e-6), PS("dtype", "bf16") } },
         { "gated_quant_fp8", { PI("M", 8), PI("n", 11008), PI("group", 128), PS("dtype", "bf16"),
                                PS("act", "silu") } },
         { "dequant", { PI("M", 11008), PI("n", 4096), PI("group", 128),
@@ -6368,6 +6371,141 @@ static void check_gated_had_mg_numerics() {
 #endif
 }
 
+/* ---- norm_add_norm_route_i8g and join_add_scale, by value (31b) -------------------------------------
+ * A host mirror in double of the chain libhalo's header describes: every value the unfused chain stores
+ * as bf16 is rounded at the same point (a norm is bf16((v * rsqrt(mean(v^2) + eps)) * g), an add and the
+ * layer scalar one bf16 each). The kernel's order of the sum of squares differs, so a bf16 output may
+ * sit one step away: rel_l2 1e-2. The experts' int8 codes and scales are compared with libr3d's own
+ * rmsnorm_had_quant_i8g run on the x the kernel wrote: at most 1% of code bytes differ, each by <= 2,
+ * every scale within 1e-2 relative. */
+static void check_norm_join_numerics() {
+    std::printf("== norm_add_norm_route_i8g and join_add_scale, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    auto route = (Launch)dlsym(g_h, "r3dh_rad_norm_add_norm_route_i8g_bf16");
+    auto join = (Launch)dlsym(g_h, "r3dh_rad_join_add_scale_bf16");
+    auto ffn = (Launch)dlsym(g_h, "r3d_rad_rmsnorm_had_quant_i8g");
+    if (!route || !join || !ffn) { fail("an entry point is missing (route %p, join %p, rmsnorm_had_quant %p)", (void*)route, (void*)join, (void*)ffn); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x31B0u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    auto bf = [](double v) { return (double)bf16_to_f32(f32_to_bf16((float)v)); };
+    auto pf = [](const char* k, double v) { return RadParam{ k, RAD_P_F64, 0, 0, nullptr, v }; };
+    const double eps = 1e-6, mult = 0.0188445;
+    /* out[i] = bf16((v[i] * rsqrt(mean(v^2) + eps)) * g[i]) over one row; returns the factor */
+    auto norm = [&](const double* v, const float* g, long long n, double* out) {
+        double ss = 0;
+        for (long long i = 0; i < n; ++i) ss += v[i] * v[i];
+        const double f = 1.0 / std::sqrt(ss / (double)n + eps);
+        for (long long i = 0; i < n; ++i) out[i] = bf((v[i] * f) * (double)g[i]);
+        return f;
+    };
+    auto bf_vec = [&](long long cnt, float amp) { std::vector<uint16_t> v((size_t)cnt); for (auto& x : v) x = f32_to_bf16(rnd() * amp); return v; };
+    auto f_vec = [&](long long cnt) { std::vector<float> v((size_t)cnt); for (auto& x : v) x = 0.5f + rnd(); return v; };
+    auto wid = [](const std::vector<uint16_t>& v, size_t i) { return (double)bf16_to_f32(v[i]); };
+    for (const long long n : { 384LL, 2816LL, 4096LL, 6144LL }) {   /* 384 and 2816 take the 12-per-thread kernel, 4096 and 6144 the 24 */
+        const long long M = 5, G = n / 128;
+        const std::vector<uint16_t> a = bf_vec(M * n, 4.0f), x0 = bf_vec(M * n, 2.0f);
+        const std::vector<float> wa = f_vec(n), wy = f_vec(n), wr = f_vec(n), we = f_vec(n);
+        char what[96];
+        {   /* ---- norm_add_norm_route_i8g */
+            std::snprintf(what, sizeof what, "norm_add_norm_route_i8g, n %lld", n);
+            Dev dv;
+            void* da = dv.put(a.data(), a.size() * 2); void* dx = dv.put(x0.data(), x0.size() * 2);
+            void* dy = dv.put(nullptr, a.size() * 2); void* dr = dv.put(nullptr, a.size() * 2);
+            void* dq = dv.put(nullptr, (size_t)(M * n)); void* ds = dv.put(nullptr, (size_t)(M * G) * 4);
+            RadTensor t[10] = { dense(da, RAD_BF16, M, n), vec(dv.put(wa.data(), wa.size() * 4), RAD_F32, n),
+                                dense(dx, RAD_BF16, M, n), vec(dv.put(wy.data(), wy.size() * 4), RAD_F32, n),
+                                dense(dy, RAD_BF16, M, n), vec(dv.put(wr.data(), wr.size() * 4), RAD_F32, n),
+                                dense(dr, RAD_BF16, M, n), vec(dv.put(we.data(), we.size() * 4), RAD_F32, n),
+                                dense(dq, RAD_I8, M, n), dense(ds, RAD_F32, M, G) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), ps("dtype", "bf16"),
+                                        pf("mult", mult), pi("group", 128) };
+            RadArgs ar{ t, 10, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const int rc = route(&ar, nullptr);
+            hipDeviceSynchronize();
+            if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+            std::vector<double> rx((size_t)(M * n)), ry((size_t)(M * n)), rrt((size_t)(M * n)), tmp((size_t)n), av((size_t)n);
+            for (long long m = 0; m < M; ++m) {
+                for (long long i = 0; i < n; ++i) av[(size_t)i] = wid(a, (size_t)(m * n + i));
+                norm(av.data(), wa.data(), n, tmp.data());                         /* t = norm(a) * w_a */
+                for (long long i = 0; i < n; ++i) rx[(size_t)(m * n + i)] = bf(wid(x0, (size_t)(m * n + i)) + tmp[(size_t)i]);
+                const double f = norm(&rx[(size_t)(m * n)], wy.data(), n, &ry[(size_t)(m * n)]);   /* y = norm(x) * w_y */
+                for (long long i = 0; i < n; ++i)                                /* r = ((x * f) * w_r) * mult */
+                    rrt[(size_t)(m * n + i)] = bf(((rx[(size_t)(m * n + i)] * f) * (double)wr[(size_t)i]) * mult);
+            }
+            std::vector<uint16_t> gx((size_t)(M * n)), gy((size_t)(M * n)), gr((size_t)(M * n));
+            hipMemcpy(gx.data(), dx, gx.size() * 2, hipMemcpyDeviceToHost);
+            hipMemcpy(gy.data(), dy, gy.size() * 2, hipMemcpyDeviceToHost);
+            hipMemcpy(gr.data(), dr, gr.size() * 2, hipMemcpyDeviceToHost);
+            compare((std::string(what) + ", x").c_str(), rx, gx, 1e-2);
+            compare((std::string(what) + ", y").c_str(), ry, gy, 1e-2);
+            compare((std::string(what) + ", r").c_str(), rrt, gr, 1e-2);
+            /* the codes: rmsnorm_had_quant_i8g over the x the kernel wrote, gain w_e */
+            void* dq2 = dv.put(nullptr, (size_t)(M * n)); void* ds2 = dv.put(nullptr, (size_t)(M * G) * 4);
+            void* dy2 = dv.put(nullptr, a.size() * 2);
+            RadTensor none{}; none.dtype = RAD_BF16;
+            RadTensor t2[6] = { dense(dx, RAD_BF16, M, n), none, t[7], dense(dq2, RAD_I8, M, n),
+                                dense(ds2, RAD_F32, M, G), dense(dy2, RAD_BF16, M, n) };
+            std::vector<RadParam> p2 = { pi("M", M), pi("n", n), pf("eps", eps), pi("group", 128), ps("dtype", "bf16"), pf("wadd", 0.0) };
+            RadArgs a2{ t2, 6, p2.data(), (int)p2.size(), nullptr, 0, nullptr, 0, 1 };
+            if (ffn(&a2, nullptr) != 0) { fail("%s: the rmsnorm_had_quant_i8g launch failed", what); continue; }
+            hipDeviceSynchronize();
+            std::vector<int8_t> q1((size_t)(M * n)), q2((size_t)(M * n));
+            std::vector<float> s1((size_t)(M * G)), s2((size_t)(M * G));
+            hipMemcpy(q1.data(), dq, q1.size(), hipMemcpyDeviceToHost);
+            hipMemcpy(q2.data(), dq2, q2.size(), hipMemcpyDeviceToHost);
+            hipMemcpy(s1.data(), ds, s1.size() * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(s2.data(), ds2, s2.size() * 4, hipMemcpyDeviceToHost);
+            long long dif = 0, big = 0, sbad = 0;
+            for (size_t i = 0; i < q1.size(); ++i) { const int d = std::abs((int)q1[i] - (int)q2[i]); dif += d != 0; big += d > 2; }
+            for (size_t i = 0; i < s1.size(); ++i) sbad += !(std::fabs(s1[i] - s2[i]) <= 1e-2 * std::fabs(s2[i]));
+            if (big == 0 && sbad == 0 && dif * 100 <= (long long)q1.size())
+                ok("%s, codes and scales: %lld of %zu code bytes differ (all by <= 2), scales agree", what, dif, q1.size());
+            else
+                fail("%s, codes and scales: %lld of %zu code bytes differ, %lld by more than 2, %lld scales off", what, dif, q1.size(), big, sbad);
+        }
+        for (int with_y = 1; with_y >= 0; --with_y) {   /* ---- join_add_scale, with and without the next norm */
+            std::snprintf(what, sizeof what, "join_add_scale, n %lld, %s", n, with_y ? "with w_n and y" : "no next norm");
+            const std::vector<uint16_t> d = bf_vec(M * n, 3.0f), r = bf_vec(M * n, 3.0f), sc = { f32_to_bf16(0.75f) };
+            const std::vector<float> wd = f_vec(n), wr2 = f_vec(n), wj = f_vec(n), wn = f_vec(n);
+            Dev dv;
+            void* dd = dv.put(d.data(), d.size() * 2); void* drr = dv.put(r.data(), r.size() * 2);
+            void* dx = dv.put(x0.data(), x0.size() * 2); void* dy = dv.put(nullptr, d.size() * 2);
+            RadTensor t[9] = { dense(dd, RAD_BF16, M, n), vec(dv.put(wd.data(), wd.size() * 4), RAD_F32, n),
+                               dense(drr, RAD_BF16, M, n), vec(dv.put(wr2.data(), wr2.size() * 4), RAD_F32, n),
+                               vec(dv.put(wj.data(), wj.size() * 4), RAD_F32, n), dense(dx, RAD_BF16, M, n),
+                               vec(dv.put(sc.data(), 2), RAD_BF16, 1), vec(dv.put(wn.data(), wn.size() * 4), RAD_F32, n),
+                               dense(dy, RAD_BF16, M, n) };
+            std::vector<RadParam> p = { pi("M", M), pi("n", n), pf("eps", eps), ps("dtype", "bf16") };
+            RadArgs aj{ t, with_y ? 9 : 7, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const int rc = join(&aj, nullptr);
+            hipDeviceSynchronize();
+            if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+            std::vector<double> rx((size_t)(M * n)), ry((size_t)(M * n)), t1((size_t)n), t2((size_t)n), sm((size_t)n), j((size_t)n), v((size_t)n);
+            const double s = (double)bf16_to_f32(sc[0]);
+            for (long long m = 0; m < M; ++m) {
+                for (long long i = 0; i < n; ++i) v[(size_t)i] = wid(d, (size_t)(m * n + i));
+                norm(v.data(), wd.data(), n, t1.data());                           /* d' */
+                for (long long i = 0; i < n; ++i) v[(size_t)i] = wid(r, (size_t)(m * n + i));
+                norm(v.data(), wr2.data(), n, t2.data());                          /* r' */
+                for (long long i = 0; i < n; ++i) sm[(size_t)i] = bf(t1[(size_t)i] + t2[(size_t)i]);
+                norm(sm.data(), wj.data(), n, j.data());                           /* j */
+                for (long long i = 0; i < n; ++i) rx[(size_t)(m * n + i)] = bf(bf(wid(x0, (size_t)(m * n + i)) + j[(size_t)i]) * s);
+                if (with_y) norm(&rx[(size_t)(m * n)], wn.data(), n, &ry[(size_t)(m * n)]);
+            }
+            std::vector<uint16_t> gx((size_t)(M * n)), gy((size_t)(M * n));
+            hipMemcpy(gx.data(), dx, gx.size() * 2, hipMemcpyDeviceToHost);
+            compare((std::string(what) + ", x").c_str(), rx, gx, 1e-2);
+            if (with_y) { hipMemcpy(gy.data(), dy, gy.size() * 2, hipMemcpyDeviceToHost); compare((std::string(what) + ", y").c_str(), ry, gy, 1e-2); }
+        }
+    }
+#endif
+}
+
 /* ---- rmsnorm_had_quant_i8g, by value -----------------------------------------------------------
  * The fused norm + rotated int8 quantiser against the three libr3d rows it replaces: add (residual
  * form only), rmsnorm, had_quant_act_i8g. Every output byte must agree: codes, scales, the
@@ -8563,6 +8701,7 @@ int main(int argc, char** argv) {
         check_qk_norm_rope_gate_kv_store_bf16_numerics();
         check_kv_store_i8_numerics();
         check_rms_had_numerics();
+        check_norm_join_numerics();
         check_gate_had_numerics();
         check_gated_had_numerics();
         check_gated_had_mg_numerics();

@@ -540,6 +540,44 @@ static const RadOperandSpec oExpertScale[] = { { "ids", RAD_OPD_IN, 0 },
                                                { "w_e", RAD_OPD_WEIGHT, 0 },
                                                { "ew", RAD_OPD_INOUT, 0 } };
 
+static const RadParamSpec pNormJoin[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadParamSpec pNormAddNormRoute[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_STR("dtype"),
+    P_F64("mult"),
+    P_INT("group"),
+};
+static const RadOperandSpec oNormAddNormRoute[] = {
+    { "a",   RAD_OPD_IN,     0 },
+    { "w_a", RAD_OPD_WEIGHT, 0 },
+    { "x",   RAD_OPD_INOUT,  0 },
+    { "w_y", RAD_OPD_WEIGHT, 0 },
+    { "y",   RAD_OPD_OUT,    0 },
+    { "w_r", RAD_OPD_WEIGHT, 0 },
+    { "r",   RAD_OPD_OUT,    0 },
+    { "w_e", RAD_OPD_WEIGHT, 0 },
+    { "q",   RAD_OPD_OUT,    0 },
+    { "qs",  RAD_OPD_OUT,    0 },
+};
+static const RadOperandSpec oJoinAddScale[] = {
+    { "d",   RAD_OPD_IN,     0 },
+    { "w_d", RAD_OPD_WEIGHT, 0 },
+    { "r",   RAD_OPD_IN,     0 },
+    { "w_r", RAD_OPD_WEIGHT, 0 },
+    { "w_j", RAD_OPD_WEIGHT, 0 },
+    { "x",   RAD_OPD_INOUT,  0 },
+    { "s",   RAD_OPD_WEIGHT, 0 },
+    { "w_n", RAD_OPD_WEIGHT, 1 },
+    { "y",   RAD_OPD_OUT,    1 },
+};
+
 static const RadParamSpec pMoeRouterTopk[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
                                                P_INT("norm"), P_STR("dtype") };
 static const RadOperandSpec oMoeRouterTopk[] = { { "logits", RAD_OPD_IN, 0 },
@@ -1163,6 +1201,17 @@ static const RadOpSchema kSchemas[] = {
            "Each routing weight times its expert's own per-expert scale, in place: the router's "
            "renormalised top-k weight scaled by the [n_expert] table, an out-of-table id reading "
            "zero."),
+    SCHEMA("norm_add_norm_route_i8g", pNormAddNormRoute, oNormAddNormRoute,
+           "norm_add_norm_route with the experts' input as rotated int8: q is "
+           "rmsnorm_had_quant_i8g's codes of rmsnorm(x) * w_e (the bf16-rounded norm, each "
+           "`group` of 128 columns rotated by an unnormalised Hadamard, int8 at a scale qs of "
+           "amax / 127). A MoE layer's router input and its rotated int8 experts' input."),
+    SCHEMA("join_add_scale", pNormJoin, oJoinAddScale,
+           "x = (x + rmsnorm(rmsnorm(d) * w_d + rmsnorm(r) * w_r) * w_j) * s, over [M, n] rows, s "
+           "one element; and with w_n and y, y = rmsnorm(x) * w_n over the x written. Rounding "
+           "where the unfused chain rounds. Two arms' post-norms, their sum, its norm, the residual "
+           "add, a per-layer scalar and the next layer's input norm (Gemma 4's feed-forward "
+           "join)."),
     SCHEMA("router_topk", pMoeRouterTopk, oMoeRouterTopk,
            "Softmax over the expert logits, the top_k by value (ties to the lower id), and the "
            "kept weights renormalised to sum to one when `norm`."),
@@ -2018,6 +2067,12 @@ static const RadConstraint cGemmQFp8a8[]  = { C_IN("dtype", "fp8a8"),
  * `rmsnorm_quant_fp8` requires the group the kernel covers with a wave to divide `n`; the standalone
  * quantiser's `n % 4` would admit bands this kernel refuses at launch.
  */
+static const RadConstraint cNormJoin[] = {
+    C_GE("n", 1), C_LE("n", 6144), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cNormJoinRoute[] = {
+    C_GE("n", 128), C_LE("n", 6144), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cSiluMul[]     = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
 static const RadConstraint cRmsQuantFp8[] = { C_IN("dtype", "bf16"), C_EQ("group", R3D_FP8_BLOCK),
                                               C_DIV("n", R3D_FP8_BLOCK) };
@@ -3684,6 +3739,24 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
       ROW(cSiluMul), NOTUNE,
       nullptr, nullptr, r3d_rad_silu_mul, nullptr, nullptr, nullptr, r3d_shape_silu_mul },
+
+{ "norm_add_norm_route_i8g_bf16", "norm_add_norm_route_i8g", "norm",
+  "norm_add_norm, and the routed arm's router input and rotated int8 expert input from the same "
+  "norm",
+  "n <= 6144 in whole 128-column groups, any M, row pitches honoured",
+  "bf16 activations, f32 gains; int8 codes in the 128-wide Hadamard domain with an f32 scale a "
+  "128 columns",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cNormJoinRoute), NOTUNE,
+  nullptr, nullptr, r3dh_rad_norm_add_norm_route_i8g_bf16, nullptr, nullptr, nullptr, r3d_shape_norm_add_norm_route },
+
+{ "join_add_scale_bf16", "join_add_scale", "norm",
+  "two arms' post-norms, sum, norm, residual add, layer scalar: one block a row",
+  "n <= 6144, any M, row pitches honoured",
+  "bf16 activations, f32 gains, bf16 scalar",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cNormJoin), NOTUNE,
+  nullptr, nullptr, r3dh_rad_join_add_scale_bf16, nullptr, nullptr, nullptr, r3d_shape_join_add_scale },
 
     { "rmsnorm_quant_fp8_bf16", "rmsnorm_quant_fp8", "quant",
       "residual add, RMS norm and the E4M3 quantiser in one pass: a 5120-element bf16 plane a token "

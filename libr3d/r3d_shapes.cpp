@@ -607,6 +607,28 @@ int r3d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, Rad
     R3D_PICK(list);
 }
 
+/* norm_add_norm_route_i8g: a [M, n], w_a [n] f32, x [M, n] (in and out), w_y [n], y [M, n], w_r [n], r [M, n],
+ * w_e [n], q [M, n] i8, qs [M, n/group] f32. */
+int r3d_shape_norm_add_norm_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p), F = (uint32_t)RAD_F32;
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = scale_groups(n, gi(p, n_p, "group", 0));
+    const RadOpdDesc list[] = { opd(D, M, n), opd(F, n), opd(D, M, n), opd(F, n), opd(D, M, n),
+                                opd(F, n), opd(D, M, n), opd(F, n), opd((uint32_t)RAD_I8, M, n),
+                                opd(F, M, ng) };
+    R3D_PICK(list);
+}
+
+/* join_add_scale: d [M, n], w_d [n] f32, r [M, n], w_r [n], w_j [n], x [M, n] (in and out), s bf16 [1],
+ * and the optional pair w_n [n] f32, y [M, n]; the description passes both. */
+int r3d_shape_join_add_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p), F = (uint32_t)RAD_F32;
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(F, n), opd(D, M, n), opd(F, n), opd(F, n),
+                                opd(D, M, n), opd((uint32_t)RAD_BF16, 1), opd(F, n), opd(D, M, n) };
+    R3D_PICK(list);
+}
+
 /* The RMS norm + per-row int8: x [M, n], residual [M, n] (optional), w [n], q [M, n] i8,
  * scale [M], out_bf16 [M, n] (optional), w_post [n] (optional), scalar [1] (optional). */
 int r3d_shape_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

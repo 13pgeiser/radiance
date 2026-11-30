@@ -360,6 +360,9 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
 int r3d_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 /* --- r3d_rmsnorm_had_quant_i8g.hip: the RMS norm, a 128-wide Hadamard, then per-group int8. */
 int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+/* --- r3dh_norm_join_bf16.hip: libhalo's sandwich-norm joins, renamed. */
+int r3dh_rad_norm_add_norm_route_i8g_bf16(const RadArgs* a, RadStream s);
+int r3dh_rad_join_add_scale_bf16(const RadArgs* a, RadStream s);
 /* --- r3d_gate_had_quant_i8g.hip: act(gate) * x, a 128-wide Hadamard, then per-group int8. */
 int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s);
 
@@ -409,6 +412,8 @@ int r3d_shape_had_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdD
 int r3d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_norm_add_norm_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_join_add_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gate_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_quant_act_i8g   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gated_quant_fp8 (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
