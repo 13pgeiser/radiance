@@ -7183,6 +7183,118 @@ static void perf_one(void* h, const char* label, const char* row, long long M)
 #endif
 }
 
+/* ---- --perfrope <M> [--halo <libhalo.so>] : the rope op timed three ways at the served geometry.
+ * libr3d WITH its init (instance cached ladder), libr3d WITHOUT an instance (a.instance null, the
+ * per-launch ladder), and libhalo's rope_bf16 (no init). Same timing loop as --perfrgs (copied by
+ * script from perf_one): warm = 200 back-to-back launches, cold = median of 100 after a 192 MB memset. */
+static long long g_perfrope = 0;
+
+struct RopePerfCase {
+    const char* tag;       /* printed in the label */
+    const char* r3d_row;   /* libr3d row */
+    const char* halo_row;  /* libhalo row */
+    long long hd, nh, rot; /* rot 0: no rotary_dim param */
+    const char* mode;
+    const char* sections;  /* nullptr: [M] positions, no sections param; else [3, M] positions */
+};
+
+static void perf_rope_one(void* h, const char* label, const char* row, long long M, const RopePerfCase& c, bool with_init)
+{
+#ifdef RAD_HAVE_HIP
+    using namespace moenum;
+    const RadKernelInfo* k = perf_find_row(h, row);
+    if (!k || !k->launch) { std::printf("%s: row '%s' absent\n", label, row); return; }
+    const long long width = c.nh * c.hd;
+    std::vector<uint16_t> hx((size_t)(M * width));
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = f32_to_bf16((float)(((long long)(i * 7) % 23) - 11) / 5.0f);
+    const long long ncomp = c.sections ? 3 : 1;
+    std::vector<int32_t> pos((size_t)(ncomp * M));
+    for (long long i = 0; i < ncomp * M; ++i) pos[(size_t)i] = (int32_t)(i * 131 % 4093);
+    Dev dv;
+    void* dx = dv.put(hx.data(), hx.size() * 2);
+    void* dp = dv.put(pos.data(), pos.size() * 4);
+    RadTensor t[2] = { dense(dx, RAD_BF16, M, width),
+                       c.sections ? dense(dp, RAD_I32, 3, M) : vec(dp, RAD_I32, M) };
+    std::vector<RadParam> p = { pi("M", M), pi("head_dim", c.hd), pi("n_head", c.nh), pi("n_head_kv", 0),
+                                RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, 1e7 },
+                                RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
+                                ps("mode", c.mode) };
+    if (c.rot) p.push_back(pi("rotary_dim", c.rot));
+    if (c.sections) p.push_back(ps("sections", c.sections));
+    RadArgs a{};
+    a.t = t; a.n_t = 2; a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
+    const int64_t sb = k->scratch ? k->scratch(&a) : 0;
+    void* sc = sb > 0 ? dv.put(nullptr, (size_t)sb) : nullptr;
+    a.scratch = sc; a.scratch_bytes = sb;
+    void* inst = nullptr;
+    if (with_init && k->init) {
+        if (k->init(p.data(), (int)p.size(), 0, 1, &inst) != RAD_OK || !inst) { std::printf("%s: init failed\n", label); return; }
+    }
+    a.instance = inst;
+    hipStream_t hs = nullptr;
+    hipStreamCreate(&hs);
+    void* flush = nullptr;
+    const size_t fb = (size_t)192 << 20;
+    if (hipMalloc(&flush, fb) != hipSuccess) flush = nullptr;
+    int rc = k->launch(&a, (RadStream)hs);
+    hipStreamSynchronize(hs);
+    if (rc != RAD_OK) { std::printf("%s: launch returned %d\n", label, rc); if (k->fini && inst) k->fini(inst); hipStreamDestroy(hs); if (flush) hipFree(flush); return; }
+    for (int i = 0; i < 20; ++i) k->launch(&a, (RadStream)hs);
+    hipStreamSynchronize(hs);
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0); hipEventCreate(&e1);
+    hipEventRecord(e0, hs);
+    for (int i = 0; i < 200; ++i) k->launch(&a, (RadStream)hs);
+    hipEventRecord(e1, hs);
+    hipEventSynchronize(e1);
+    float ms = 0.f;
+    hipEventElapsedTime(&ms, e0, e1);
+    const double warm = 1000.0 * ms / 200.0;
+    std::vector<double> cold;
+    for (int i = 0; flush && i < 100; ++i) {
+        hipMemsetAsync(flush, i, fb, hs);
+        hipEventRecord(e0, hs);
+        k->launch(&a, (RadStream)hs);
+        hipEventRecord(e1, hs);
+        hipEventSynchronize(e1);
+        hipEventElapsedTime(&ms, e0, e1);
+        cold.push_back(1000.0 * ms);
+    }
+    std::sort(cold.begin(), cold.end());
+    std::printf("%-8s M=%-3lld %-34s warm %7.1f us   cold(median) %7.1f us\n", label, M, row, warm,
+                cold.empty() ? 0.0 : cold[cold.size() / 2]);
+    if (k->fini && inst) k->fini(inst);
+    hipEventDestroy(e0); hipEventDestroy(e1);
+    hipStreamDestroy(hs);
+    if (flush) hipFree(flush);
+#else
+    (void)h; (void)label; (void)row; (void)M; (void)c; (void)with_init;
+    std::printf("built without HIP\n");
+#endif
+}
+
+static void rope_perf_main(long long M)
+{
+    const RopePerfCase cases[2] = {
+        { "neox128h32", "rope_bf16",    "rope_bf16", 128, 32, 0,  "neox",   nullptr },
+        { "imrope256h24", "rope_mc_bf16", "rope_bf16", 256, 24, 64, "imrope", "11 11 10" },
+    };
+    void* hh = nullptr;
+    if (g_halo_path) {
+        hh = dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
+        if (!hh) std::printf("libhalo: %s\n", dlerror());
+    }
+    for (const RopePerfCase& c : cases) {
+        char l1[96], l2[96], l3[96];
+        std::snprintf(l1, sizeof(l1), "r3d-cached/%s", c.tag);
+        std::snprintf(l2, sizeof(l2), "r3d-noinst/%s", c.tag);
+        std::snprintf(l3, sizeof(l3), "halo/%s", c.tag);
+        perf_rope_one(g_h, l1, c.r3d_row, M, c, true);
+        perf_rope_one(g_h, l2, c.r3d_row, M, c, false);
+        if (hh) perf_rope_one(hh, l3, c.halo_row, M, c, true);
+    }
+}
+
 static void router_perf_main(long long M)
 {
     perf_one(g_h, "libr3d", g_rgrow ? g_rgrow : "moe_router_gemm_topk_scatter_m64", M);
@@ -7201,6 +7313,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--case") && i + 1 < argc) g_case = argv[++i];
         else if (!std::strcmp(argv[i], "--perfrgs") && i + 1 < argc) g_perfrgs = std::atoll(argv[++i]);
+        else if (!std::strcmp(argv[i], "--perfrope") && i + 1 < argc) g_perfrope = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--halo") && i + 1 < argc) g_halo_path = argv[++i];
         else if (!std::strcmp(argv[i], "--rgrow") && i + 1 < argc) g_rgrow = argv[++i];
         else if (!std::strcmp(argv[i], "--help")) {
@@ -7225,6 +7338,7 @@ int main(int argc, char** argv) {
     }
 
     if (g_perfrgs > 0) { router_perf_main(g_perfrgs); return 0; }
+    if (g_perfrope > 0) { rope_perf_main(g_perfrope); return 0; }
     if (!g_case) {
         check_codecs();
         check_lanes();
