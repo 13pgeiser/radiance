@@ -7916,10 +7916,15 @@ static void rope_perf_main(long long M)
 
 static void router_perf_main(long long M)
 {
+    /* The first timing of a plugin's kernel in a process runs ~2x slow warm (the same ISA: whichever
+     * plugin went first, or was loaded first, read 17% behind the other). One unread pass per plugin
+     * ("warmup" lines) before the pass that counts. */
+    perf_one(g_h, "warmup", g_rgrow ? g_rgrow : "moe_router_gemm_topk_scatter_upto64", M);
     perf_one(g_h, "libr3d", g_rgrow ? g_rgrow : "moe_router_gemm_topk_scatter_upto64", M);
     if (g_halo_path) {
         void* hh = dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
         if (!hh) { std::printf("libhalo: %s\n", dlerror()); return; }
+        perf_one(hh, "warmup", "router_gemm_topk_scatter_bf16", M);
         perf_one(hh, "libhalo", "router_gemm_topk_scatter_bf16", M);
     }
 }
