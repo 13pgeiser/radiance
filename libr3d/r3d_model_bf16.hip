@@ -652,8 +652,8 @@ __global__ __launch_bounds__(THR) void fill_kernel(void* __restrict__ y, uint32_
  * position, as in ref's rope_pos (the factor on the rotated pair is YaRN's magnitude, which is 1
  * because the shims refuse YaRN).
  *
- * The frequency is recomputed per pair rather than built in a plane: one pow per pair per head,
- * off the critical path, with no scratch.
+ * The frequency ladder is built ONCE a launch by rope_inv_kernel into the row's scratch (rot/2
+ * floats) and each pair reads inv[i]: the same double-pow expression, so every bit is unchanged.
  *
  * The ladder (ref_rope's rope_ladder): `rotary` measures it in rot, so den == rot and
  * nfreq == rot/2, and no pair lies past it. `head` is HF's proportional rotary (LFM3's full
@@ -661,11 +661,23 @@ __global__ __launch_bounds__(THR) void fill_kernel(void* __restrict__ y, uint32_
  * (i, i + head_dim/2), measures the ladder in head_dim, and keeps nfreq at rotary_dim/2; a pair
  * past nfreq turns by 0 (cos 1, sin 0) and is stored back exactly, as ref zeroes inv[] there.
  */
+
+/* The ladder, once a launch (one block): inv[i] = 1 / (float)pow((double)theta, (double)((float)(2i) / den))
+ * for i < nfreq, 0 for nfreq <= i < half. This is exactly the expression the per-pair kernels
+ * evaluated, so their results are bit-identical; doing it once removes the double pow from the
+ * per-pair path (it is slow on gfx11). */
+__global__ __launch_bounds__(256) void rope_inv_kernel(float* __restrict__ inv, uint32_t half,
+                                                       uint32_t nfreq, uint32_t den, float theta) {
+    for (uint32_t i = threadIdx.x; i < half; i += blockDim.x)
+        inv[i] = i >= nfreq ? 0.0f
+            : 1.0f / (float)std::pow((double)theta, (double)((float)(2 * i) / (float)den));
+}
+
 template <int THR, int GPTJ>
 __global__ __launch_bounds__(THR) void rope_kernel(
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t head_dim,
     uint32_t n_rope_heads, uint32_t rot, uint32_t den, uint32_t nfreq, float theta, float scale,
-    uint32_t row_pitch) {
+    uint32_t row_pitch, const float* __restrict__ inv_tab) {
     const uint32_t m = blockIdx.x;
     const float div = scale != 0.0f ? scale : 1.0f;
     const float p = (float)ldg_i32(pos + m) / div;
@@ -673,14 +685,11 @@ __global__ __launch_bounds__(THR) void rope_kernel(
     const uint32_t total = n_rope_heads * half;
     uint16_t* __restrict__ row = qkv + (size_t)m * row_pitch;
 
-    for (uint32_t j = threadIdx.x; j < total; j += THR) {
+    for (uint32_t j = threadIdx.x + blockIdx.y * THR; j < total; j += THR * gridDim.y) {
         const uint32_t h = j / half, i = j - h * half;
-        /* ref's ladder: `1.0f / ref_pow(theta, (float)(2i) / den)`, with ref_pow the double pow
-         * narrowed once. powf would put the reciprocal a ULP off, and at position 262144 a ULP of a
-         * frequency is about 0.01 rad of rotation, so the ladder is computed in double. The angle
-         * stays f32, as in ref. */
-        const float inv = i >= nfreq ? 0.0f
-            : 1.0f / (float)std::pow((double)theta, (double)((float)(2 * i) / (float)den));
+        /* rope_inv_kernel's ladder (ref's `1.0f / ref_pow(theta, (float)(2i) / den)`, the double
+         * pow narrowed once; 0 for i >= nfreq). The angle stays f32, as in ref. */
+        const float inv = inv_tab[i];
         float s, c;
         sincosf(p * inv, &s, &c);
         const uint32_t i0 = h * head_dim + (GPTJ ? 2u * i : i);
@@ -704,14 +713,14 @@ template <int THR>
 __global__ __launch_bounds__(THR) void rope_mc_kernel(
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t head_dim,
     uint32_t n_rope_heads, uint32_t rot, uint32_t den, float theta, float scale,
-    uint32_t row_pitch, uint32_t plane, int mode, int s0, int s1, int s2) {
+    uint32_t row_pitch, uint32_t plane, int mode, int s0, int s1, int s2, const float* __restrict__ inv_tab) {
     const uint32_t m = blockIdx.x;
     const float div = scale != 0.0f ? scale : 1.0f;
     const uint32_t half = rot / 2;
     const uint32_t total = n_rope_heads * half;
     uint16_t* __restrict__ row = qkv + (size_t)m * row_pitch;
 
-    for (uint32_t j = threadIdx.x; j < total; j += THR) {
+    for (uint32_t j = threadIdx.x + blockIdx.y * THR; j < total; j += THR * gridDim.y) {
         const uint32_t h = j / half, i = j - h * half;
         int c = 0;
         if (mode == 3) {
@@ -721,7 +730,7 @@ __global__ __launch_bounds__(THR) void rope_mc_kernel(
             c = ((int)i >= s0 + s1) ? 2 : 1;
         }
         const float p = (float)ldg_i32(pos + (size_t)c * plane + m) / div;
-        const float inv = 1.0f / (float)std::pow((double)theta, (double)((float)(2 * i) / (float)den));
+        const float inv = inv_tab[i];
         float s, co;
         sincosf(p * inv, &s, &co);
         const uint32_t i0 = h * head_dim + i;
@@ -907,7 +916,7 @@ static inline int row_pair(long base, int n, int ld1, int ld2) {
     } while (0)
 
 #define R3D_ROPE_K(THR, GPTJ, grid, stream, ...)                                                \
-    R3D_KLAUNCH(R3D_KNAME(rope_kernel<THR, GPTJ>), dim3((uint32_t)(grid)), dim3(THR),           \
+    R3D_KLAUNCH(R3D_KNAME(rope_kernel<THR, GPTJ>), (grid), dim3(THR),           \
                 (hipStream_t)(uintptr_t)(stream), __VA_ARGS__)
 
 /* A row count a dim3 can carry and a grid-strided loop cannot be asked to exceed. */
@@ -1296,8 +1305,8 @@ extern "C" int r3d_fill(long y, int M, int n, int y_ld, int dt, float v, long st
 
 extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv,
                              float theta, float scale, int mode, int rot, int den, int qkv_ld,
-                             long stream) {
-    if (!qkv || !pos) return -1;
+                             long stream, long scratch) {
+    if (!qkv || !pos || !scratch) return -1;
     if (M <= 0 || head_dim <= 0 || n_head <= 0 || n_head_kv < 0) return -2;
     if (rot <= 0) rot = head_dim;
     if (rot > head_dim || (rot & 1)) return -3;
@@ -1315,23 +1324,28 @@ extern "C" int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head
     /* One wave covers a token's rope pairs when there are at most 256 of them; 256 threads take
      * more. */
     const int gptj = mode == R3D_ROPE_GPTJ;
-    const int thr = (n_head + n_head_kv) * (rot / 2) <= 256u ? (int)kNarrow : (int)kThreads;
-    R3D_ROPE2(thr, M, stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
+    const uint32_t half_w = (uint32_t)rot / 2;   /* the pairs a head holds, after the widening */
+    float* const inv = (float*)(uintptr_t)scratch;
+    R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, inv,
+                half_w, (uint32_t)nfreq, (uint32_t)den, theta);
+    const uint32_t gy = ((uint32_t)(n_head + n_head_kv) * half_w + (uint32_t)kThreads - 1u) / (uint32_t)kThreads;
+    const int thr = (int)kThreads;
+    R3D_ROPE2(thr, dim3((uint32_t)M, gy), stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
               (uint32_t)head_dim, (uint32_t)(n_head + n_head_kv), (uint32_t)rot, (uint32_t)den,
-              (uint32_t)nfreq, theta, scale, (uint32_t)qkv_ld);
+              (uint32_t)nfreq, theta, scale, (uint32_t)qkv_ld, inv);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
 #define R3D_ROPE_MC_K(THR, grid, stream, ...)                                                   \
-    R3D_KLAUNCH(R3D_KNAME(rope_mc_kernel<THR>), dim3((uint32_t)(grid)), dim3(THR),              \
+    R3D_KLAUNCH(R3D_KNAME(rope_mc_kernel<THR>), (grid), dim3(THR),              \
                 (hipStream_t)(uintptr_t)(stream), __VA_ARGS__)
 
 /* Multi-component rope: `mode` 2 mrope or 3 imrope (see rope_mc_kernel); `plane` the component
  * pitch of `pos` in elements (0: one component). No widening of the `head` ladder. */
 extern "C" int r3d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv,
                                 float theta, float scale, int mode, int rot, int den, int qkv_ld,
-                                int plane, int s0, int s1, int s2, long stream) {
-    if (!qkv || !pos) return -1;
+                                int plane, int s0, int s1, int s2, long stream, long scratch) {
+    if (!qkv || !pos || !scratch) return -1;
     if (M <= 0 || head_dim <= 0 || n_head <= 0 || n_head_kv < 0) return -2;
     if (rot <= 0) rot = head_dim;
     if (rot > head_dim || (rot & 1) || (head_dim & 1)) return -3;
@@ -1342,15 +1356,20 @@ extern "C" int r3d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_h
     if (den != rot && den != head_dim) return -3;
     if (!qkv_ld) qkv_ld = (n_head + 2 * n_head_kv) * head_dim;
     if (qkv_ld < (n_head + 2 * n_head_kv) * head_dim) return -3;
-    const int thr = (n_head + n_head_kv) * (rot / 2) <= 256u ? (int)kNarrow : (int)kThreads;
+    const uint32_t half_w = (uint32_t)rot / 2;
+    float* const inv = (float*)(uintptr_t)scratch;
+    R3D_KLAUNCH(rope_inv_kernel, dim3(1), dim3(kThreads), (hipStream_t)(uintptr_t)stream, inv,
+                half_w, half_w, (uint32_t)den, theta);
+    const uint32_t gy = ((uint32_t)(n_head + n_head_kv) * half_w + (uint32_t)kThreads - 1u) / (uint32_t)kThreads;
+    const int thr = (int)kThreads;
     if (thr == (int)kNarrow)
-        R3D_ROPE_MC_K(kNarrow, M, stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
+        R3D_ROPE_MC_K(kNarrow, dim3((uint32_t)M, gy), stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
                       (uint32_t)head_dim, (uint32_t)(n_head + n_head_kv), (uint32_t)rot,
-                      (uint32_t)den, theta, scale, (uint32_t)qkv_ld, (uint32_t)plane, mode, s0, s1, s2);
+                      (uint32_t)den, theta, scale, (uint32_t)qkv_ld, (uint32_t)plane, mode, s0, s1, s2, inv);
     else
-        R3D_ROPE_MC_K(kThreads, M, stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
+        R3D_ROPE_MC_K(kThreads, dim3((uint32_t)M, gy), stream, (uint16_t*)(uintptr_t)qkv, (const int32_t*)(uintptr_t)pos,
                       (uint32_t)head_dim, (uint32_t)(n_head + n_head_kv), (uint32_t)rot,
-                      (uint32_t)den, theta, scale, (uint32_t)qkv_ld, (uint32_t)plane, mode, s0, s1, s2);
+                      (uint32_t)den, theta, scale, (uint32_t)qkv_ld, (uint32_t)plane, mode, s0, s1, s2, inv);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -1987,6 +2006,7 @@ extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
     const RadTensor* qkv = r3d_opt(a, 0);
     const RadTensor* pos = r3d_opt(a, 1);
     if (!qkv || !pos) return R3D_NO(RAD_E_INVAL);
+    if (!a->scratch || a->scratch_bytes < r3d_geti_or(a, "head_dim", 0) * 2) return R3D_NO(RAD_E_SCRATCH);
     R3D_NEED(dt_bf16(qkv));
     R3D_NEED(dt_i32(pos));
     if (!r3d_contig(pos)) return R3D_NO(RAD_E_STRIDE);
@@ -2036,7 +2056,7 @@ extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
 
     return r3d_launch_ok(r3d_rope_bf16(r3d_addr(qkv), r3d_addr(pos), (int)M, (int)head_dim,
                                         (int)n_head, (int)n_head_kv, theta, scale, mode, (int)rot,
-                                        (int)den, (int)qkv_ld, (long)(uintptr_t)s));
+                                        (int)den, (int)qkv_ld, (long)(uintptr_t)s, (long)(uintptr_t)a->scratch));
 }
 
 /* ------------------------------------------------------------------ rope_mc
@@ -2049,6 +2069,7 @@ extern "C" int r3d_rad_rope_mc(const RadArgs* a, RadStream s) {
     const RadTensor* qkv = r3d_opt(a, 0);
     const RadTensor* pos = r3d_opt(a, 1);
     if (!qkv || !pos) return R3D_NO(RAD_E_INVAL);
+    if (!a->scratch || a->scratch_bytes < r3d_geti_or(a, "head_dim", 0) * 2) return R3D_NO(RAD_E_SCRATCH);
     R3D_NEED(dt_bf16(qkv));
     R3D_NEED(dt_i32(pos));
     if (!r3d_contig(pos)) return R3D_NO(RAD_E_STRIDE);
@@ -2103,7 +2124,7 @@ extern "C" int r3d_rad_rope_mc(const RadArgs* a, RadStream s) {
     return r3d_launch_ok(r3d_rope_mc_bf16(r3d_addr(qkv), r3d_addr(pos), (int)Mp, (int)head_dim,
                                            (int)n_head, (int)n_head_kv, theta, scale, mode, (int)rot,
                                            (int)den, (int)qkv_ld, multi ? (int)pos->shape[1] : 0,
-                                           sec[0], sec[1], sec[2], (long)(uintptr_t)s));
+                                           sec[0], sec[1], sec[2], (long)(uintptr_t)s, (long)(uintptr_t)a->scratch));
 }
 
 /* ------------------------------------------------------------------ kv_store

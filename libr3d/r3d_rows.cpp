@@ -1685,6 +1685,12 @@ static const RadConstraint cRopeTable[] = { C_GE("rot", 2), C_DIV("rot", 2) };
  * still resolves here (as `rotary_dim` above). */
 static const RadConstraint cRopeMc[] = { C_IN("mode", "mrope imrope"), C_DIV("head_dim", 2) };
 
+/* rope's scratch: the frequency ladder, head_dim/2 floats, built once a launch (rope_inv_kernel). */
+static int64_t r3d_rope_scratch(const RadArgs* a) {
+    const long long hd = rad_param_getdim(a->p, a->n_p, "head_dim", 0);
+    return hd > 0 ? hd * 2 + 64 : 0;
+}
+
 /* The cache's dtype is the row: a bf16 cache stores the value, an E4M3 cache encodes it with the
  * store's scale. head_dim even because a lane writes a pair; block_size a multiple of 16 so a
  * block's slice of a row is a whole number of lanes. */
@@ -2416,7 +2422,7 @@ static const RadKernelInfo kKernels[] = {
   "bf16 qkv in place, i32 positions, fp32 angles",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRope), NOTUNE,
-  nullptr, nullptr, r3d_rad_rope, nullptr, nullptr, nullptr, r3d_shape_rope },
+  nullptr, nullptr, r3d_rad_rope, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
 
 /* rope under its row-form name (libr4d's rope_rows): the same launch. */
 { "rope_rows_bf16", "rope_rows", "attn",
@@ -2426,7 +2432,7 @@ static const RadKernelInfo kKernels[] = {
   "bf16 qkv in place, i32 positions, fp32 angles",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRope), NOTUNE,
-  nullptr, nullptr, r3d_rad_rope, nullptr, nullptr, nullptr, r3d_shape_rope },
+  nullptr, nullptr, r3d_rad_rope, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
 
 { "rope_table_f32", "rope_table", "attn",
   "the cos/sin plane the fused prologue reads, at each position's own row",
@@ -2447,7 +2453,7 @@ static const RadKernelInfo kKernels[] = {
   "bf16 qkv in place, i32 positions, fp32 angles from the reference's ladder (double pow narrowed once)",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRopeMc), NOTUNE,
-  nullptr, nullptr, r3d_rad_rope_mc, nullptr, nullptr, nullptr, r3d_shape_rope },
+  nullptr, nullptr, r3d_rad_rope_mc, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
 
 { "kv_store_bf16", "kv_store", "attn",
   "K and V into a paged cache at the slot mapping, bf16 to bf16",

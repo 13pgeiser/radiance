@@ -4127,7 +4127,8 @@ static void check_rope_numerics() {
                                     RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
                                     ps("mode", "neox"), pi("rotary_dim", rot) };
         if (lad) p.push_back(ps("ladder", lad));
-        RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        void* rsc = dv.put(nullptr, 4096);
+        RadArgs a{ t, 2, p.data(), (int)p.size(), rsc, 4096, nullptr, 0, 1 };
         const int rc = fn(&a, nullptr);
         hipDeviceSynchronize();
         if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
@@ -4571,7 +4572,8 @@ static void check_rope_mc_numerics() {
                                     ps("mode", cs.mode), ps("sections", cs.sec),
                                     pi("rotary_dim", cs.rot) };
         if (cs.ladder) p.push_back(ps("ladder", cs.ladder));
-        RadArgs a{ t, 2, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        void* rsc = dv.put(nullptr, 4096);
+        RadArgs a{ t, 2, p.data(), (int)p.size(), rsc, 4096, nullptr, 0, 1 };
         const int rc = fn(&a, nullptr);
         hipDeviceSynchronize();
         if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
