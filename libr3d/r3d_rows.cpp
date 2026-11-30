@@ -1595,6 +1595,11 @@ static const RadConstraint cGemmQW8A8M64[]  = { C_IN("dtype", "w8a8"),
  * N >= 8 the bf16 store run. */
 static const RadConstraint cGemmNTTiled[] = { C_IN("dtype", "bf16"), C_GE("M", 17), C_DIV("K", 32),
                                               C_GE("N", 8) };
+/* The ragged bf16 GEMM at prefill heights. M >= 17 complements cGemmM16; K % 16 is the wave
+ * matrix's k step (a ragged end zero-fills); N has no floor, the tiled row's N >= 8 is its store
+ * run. */
+static const RadConstraint cGemmNTRagged[] = { C_IN("dtype", "bf16"), C_GE("M", 17), C_DIV("K", 16),
+                                               C_GE("N", 1) };
 /* The quantised GEMM: the scheme names the row, the weight's block is the container's, and a split
  * must end on a block boundary (gemm_tune_valid). `group` is required and every band names it, so
  * the row constrains it. `pb1` and `pb2` are optional, and a constraint on a key the band omits does
@@ -3311,6 +3316,20 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_TILED,
   ROW(cGemmNTTiled), tImpl4, NELEM(tImpl4), impl_tune_valid,
   nullptr, nullptr, r3d_rad_gemm_nt_bf16_tiled, nullptr,
+  nullptr, nullptr, r3d_shape_gemm_nt },
+
+/* The m64 wave-matrix kernel exposed directly for the M >= 17 shapes the tiled row refuses. */
+{ "gemm_nt_bf16_m64", "gemm_nt", "gemm",
+  "a[M,K] @ b[N,K]^T at M >= 17 for any N and K % 16, f32 accumulate, one narrowing at the store",
+  "the 16-column-tile wave-matrix kernel, MT 16-row tiles a block, sk = 1 (the N tiles carry the "
+  "parallelism at prefill widths: no split, no scratch); reaches the N < 8 and K % 32 != 0 shapes "
+  "the tiled row refuses; where both apply gemm_nt_bf16_tiled outranks it",
+  "bf16 a, b and y, fp32 accumulation; the pair is folded into the accumulator by one rounding, so "
+  "about 0.3% of a long-K output lands one bf16 store ulp from the reference's, and no output is "
+  "further",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_RAGGED,
+  ROW(cGemmNTRagged), NOTUNE,
+  nullptr, nullptr, r3d_rad_gemm_nt_bf16_m64, nullptr,
   nullptr, nullptr, r3d_shape_gemm_nt },
 
 

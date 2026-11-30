@@ -39,6 +39,10 @@ enum {
      * asks with M=17, as at libr4d's m64/tiled boundary. */
     R3D_PRIO_GEMM_M16   = 60,
     R3D_PRIO_GEMM_TILED = 40,
+    /* Below the tiled row so the tiled row wins wherever both apply (N >= 8, K % 32 == 0); this
+     * row serves the rest of M >= 17. Higher priority wins (see the M16/tiled comment above
+     * it). */
+    R3D_PRIO_GEMM_RAGGED = 30,
 
     /* The vocab GEMM (N = the vocabulary): one row, M <= 16, split-K across the whole card. The
      * tiled GEMM has no row for these N, so this priority only matters against a future tiled
@@ -434,6 +438,7 @@ int r3d_rad_gemm_nt_bf16_tiled   (const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_bf16_tiled_alu(const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_bf16_tiled_wmma(const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_bf16_m64_wmma (const RadArgs* a, RadStream s);
+int r3d_rad_gemm_nt_bf16_m64      (const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_w8a8_m64   (const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_i8a8       (const RadArgs* a, RadStream s);
 int r3d_shape_logits_gemm_bf16  (const RadParam*, int, int, RadOpdDesc*);
