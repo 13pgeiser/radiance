@@ -166,6 +166,7 @@ set(R3D_UNITS
   "r3dh_gemm_bf16_nt_m16|"
   "r3dh_gemm_bf16_nt_m64|"
   "r3dh_gemm_bf16_nt_tiled|"
+  "r3dh_logits_gemm_bf16|"
   "r3d_gdn_gated_rmsnorm_h128|"
   "r3d_gdn_gated_norm_had_quant_i8|"
   "r3d_gdn_conv_w4_h128|"

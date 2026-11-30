@@ -2343,6 +2343,10 @@ static const RadConstraint cHaloGemmNt64[] = {
 static const RadConstraint cHaloGemmNtTiled[] = {
     C_GE("M", 65), C_LE("M", 65536), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
 };
+/* libhalo's bf16 logits_gemm (r3dh_logits_gemm_bf16.hip): a workgroup a vocabulary column; the native row stays. */
+extern "C" int r3dh_rad_logits_gemm(const RadArgs*, RadStream);
+static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1), C_DIV("n_embd", 8),
+                                                 C_IN("dtype", "bf16") };
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -4529,6 +4533,15 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   ROW(cLogitsGemm), tImpl2, NELEM(tImpl2), impl_tune_valid,
   nullptr, nullptr, r3d_rad_logits_gemm_bf16, nullptr,
   r3d_layout_logits_head, r3d_relayout_logits_head, r3d_shape_logits_gemm_bf16 },
+
+{ "logits_gemm_bf16_halo", "logits_gemm", "vocab",
+  "the lm_head projection: C[M, n_vocab] f32 = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T",
+  "any M and any vocabulary; n_embd a multiple of 8. One workgroup a vocabulary column",
+  "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_VOCAB_M1 + 10,
+  ROW(cHaloLogitsGemm), NOTUNE,
+  nullptr, nullptr, r3dh_rad_logits_gemm, nullptr, nullptr, nullptr,
+  r3d_shape_logits_gemm_bf16 },
 
 { "logits_gemm_i8", "logits_gemm", "vocab",
   "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, "
