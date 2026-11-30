@@ -2352,6 +2352,8 @@ extern "C" int r3dh_rad_moe_scatter(const RadArgs*, RadStream);
 extern "C" int64_t r3dh_rad_moe_scatter_scratch(const RadArgs*);
 extern "C" int r3dh_rad_moe_gather(const RadArgs*, RadStream);
 extern "C" int64_t r3dh_rad_moe_gather_scratch(const RadArgs*);
+/* libhalo's activation quantiser (r3dh_quant_act_fp8.hip): the chained form of had_quant_act_i8g. The native row stays. */
+extern "C" int r3dh_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -2981,6 +2983,15 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cHadQuantI8g), NOTUNE,
   nullptr, nullptr, r3d_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
+  r3d_shape_had_quant_act_i8g },
+
+{ "had_quant_act_i8g_halo", "had_quant_act_i8g", "quant",
+  "had_quant_act_i8g on libhalo's kernel (r3dh_quant_act_fp8.hip), which has a chained form for decode",
+  "group 128, n a multiple of it; a wave a (row, 128-column group), the FWHT in straight-line code; the codes row-major for the i8a8 GEMMs, the scale amax / 127 (1 for an all-zero group), the native row's bytes",
+  "bf16 in, int8 codes (row-major), f32 scale per group",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY + 10,
+  ROW(cHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r3dh_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
   r3d_shape_had_quant_act_i8g },
 
 { "had_quant_act_iq8r", "had_quant_act_i8g", "quant",
@@ -4754,6 +4765,8 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_qrow_decode_h256_gqa2_bf16kv", "attn_qrow_decode_h256_gqa2_i8",
         /* the h512 qrow window at row counts <= 64 (r3dh_attn_window.hip) */
         "attn_qrow_h512_gqa8_bf16kv", "attn_qrow_h512_gqa8_i8kv",
+        /* the activation quantisers (r3dh_quant_act_fp8.hip, r3dh_gated_quant.hip) */
+        "had_quant_act_i8g_halo", "gated_had_quant_i8g_g128_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 1;
