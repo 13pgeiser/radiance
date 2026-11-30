@@ -7802,6 +7802,393 @@ static void check_gemm_bf16_ragged_numerics() {
 #endif
 }
 
+/* moe_gemm_iqr by value (31a2). Ported from libhalo/halo_selftest.cpp: Planes 2472-2500, stored 2765-2793, restores 2797-2822, MoeIqrShape and moe_iqr_case 7535-7779. The harness names of that file are mapped to this one's by the helpers just below. */
+namespace iqrnum {
+using namespace moenum;
+static std::vector<void*> g_alloc;
+static void* dalloc(size_t n) { void* d = nullptr; if (hipMalloc(&d, n ? n : 4) != hipSuccess) return nullptr; hipMemset(d, 0, n ? n : 4); g_alloc.push_back(d); return d; }
+static void dfree_all() { for (void* x : g_alloc) hipFree(x); g_alloc.clear(); }
+static hipError_t st_memcpy(void* d, const void* s, size_t n, hipMemcpyKind k) { return hipMemcpy(d, s, n, k); }
+static hipError_t st_stream_sync(void*) { return hipDeviceSynchronize(); }
+static void absent(RadTensor& t) { t.data = nullptr; t.rank = 0; }
+static RadTensor tens(void* d, uint32_t dt, std::vector<int64_t> shape) { RadTensor t{}; t.data = d; t.dtype = dt; t.rank = (uint32_t)shape.size(); int64_t acc = 1; for (size_t i = 0; i < shape.size(); ++i) t.shape[i] = shape[i]; for (int i = (int)shape.size() - 1; i >= 0; --i) { t.stride[i] = acc; acc *= shape[i]; } return t; }
+static const RadKernelInfo* rowptr(const char* name) { const RadKernelInfo* r = nullptr; for (int i = 0; i < rows(); ++i) if (row_at(i) && !std::strcmp(row_at(i)->name, name)) r = row_at(i); return r; }
+static void okc(const char* what, bool good, const std::string& why) { if (good) ok("%s: %s", what, why.c_str()); else fail("%s: %s", what, why.c_str()); }
+struct Planes {
+    RadEncoding enc{};
+    std::vector<std::vector<uint8_t>> data;   /* one per plane of `enc` */
+    std::vector<int64_t> rows, cols;          /* each plane's extents, in its own elements */
+
+    int find(const char* role) const { return rad_enc_find(&enc, role); }
+    RadTensor t(int i) const {
+        RadTensor x;
+        std::memset(&x, 0, sizeof(x));
+        x.data  = const_cast<uint8_t*>(data[(size_t)i].data());
+        x.dtype = enc.plane[i].dtype;
+        x.rank  = 2;
+        x.shape[0] = rows[(size_t)i];
+        x.shape[1] = cols[(size_t)i];
+        rad_tensor_pack(&x);
+        return x;
+    }
+    int64_t row_bytes(int i) const { return rad_enc_row_bytes(enc.plane[i].dtype, cols[(size_t)i]); }
+    /* Size every plane for a [n, k] weight, zeroed. */
+    void size(int64_t n, int64_t k) {
+        data.assign((size_t)enc.n_planes, {});
+        rows.assign((size_t)enc.n_planes, 0);
+        cols.assign((size_t)enc.n_planes, 0);
+        for (int i = 0; i < enc.n_planes; ++i) {
+            rad_enc_plane_dims(&enc.plane[i], n, k, &rows[(size_t)i], &cols[(size_t)i]);
+            data[(size_t)i].assign((size_t)(rows[(size_t)i] * row_bytes(i)), 0);
+        }
+    }
+};
+static int stored(const RadKernelInfo* r, const std::vector<RadParam>& lp, int operand,
+                  const Planes& p, std::initializer_list<const char*> roles,
+                  std::vector<uint8_t>* out, RadLayout* lay = nullptr) {
+    int sel[RAD_ENC_MAX_PLANES];
+    RadTensor pt[RAD_ENC_MAX_PLANES];
+    int n = 0;
+    for (const char* role : roles) {
+        if (n >= RAD_ENC_MAX_PLANES) return RAD_E_INVAL;
+        sel[n] = p.find(role);
+        if (sel[n] < 0) return RAD_E_SHAPE;
+        pt[n] = p.t(sel[n]);
+        ++n;
+    }
+    RadLayout L;
+    std::memset(&L, 0, sizeof(L));
+    const int rc = r->layout ? r->layout(lp.data(), (int)lp.size(), operand, &p.enc, sel, pt, n, &L)
+                             : RAD_E_UNSUPPORTED;
+    if (lay) *lay = L;
+    if (rc == RAD_E_UNSUPPORTED) {
+        if (n != 1) return RAD_E_SHAPE;
+        *out = p.data[(size_t)sel[0]];
+        return RAD_E_UNSUPPORTED;
+    }
+    if (rc != RAD_OK) return rc;
+    if (!r->relayout || L.bytes <= 0) return RAD_E_STATE;
+    out->assign((size_t)L.bytes, 0);
+    return r->relayout(lp.data(), (int)lp.size(), operand, &p.enc, sel, pt, n, out->data(),
+                       L.bytes);
+}
+static bool restores(const RadKernelInfo* r, const std::vector<RadParam>& lp, int operand,
+                     const Planes& p, std::initializer_list<const char*> roles,
+                     const std::vector<uint8_t>& bytes, std::string* why) {
+    if (!r->unrelayout) { *why = "the row publishes no inverse"; return false; }
+    int sel[RAD_ENC_MAX_PLANES];
+    RadTensor pt[RAD_ENC_MAX_PLANES];
+    std::vector<std::vector<uint8_t>> back;
+    int n = 0;
+    for (const char* role : roles) {
+        if (n >= RAD_ENC_MAX_PLANES) return false;
+        sel[n] = p.find(role);
+        if (sel[n] < 0) { *why = std::string("no plane '") + role + "'"; return false; }
+        back.emplace_back(p.data[(size_t)sel[n]].size(), 0xA5);
+        ++n;
+    }
+    for (int i = 0; i < n; ++i) {
+        pt[i] = p.t(sel[i]);
+        pt[i].data = back[(size_t)i].data();
+    }
+    const int rc = r->unrelayout(lp.data(), (int)lp.size(), operand, &p.enc, sel, bytes.data(),
+                                 (int64_t)bytes.size(), pt, n);
+    if (rc != RAD_OK) { *why = "unrelayout rc=" + std::to_string(rc); return false; }
+    for (int i = 0; i < n; ++i)
+        if (back[(size_t)i] != p.data[(size_t)sel[i]]) {
+            *why = std::string("plane '") + p.enc.plane[sel[i]].role + "' differs";
+            return false;
+        }
+    return true;
+}
+/* moe_gemm_iqr against the dense IQR GEMM over the same expert buffers. Every expert is an IQR
+ * weight (the computed trellis under one f32 scale a row, `run` rows a trellis run), in two classes
+ * of their own rows and K; the routing is random with `drop` trailing dropped slots. The grouped
+ * kernel's rows are compared with gemm_iqr_nt_m64's over each run's activation rows, sixteen at a
+ * time: both are the product within f32 rounding. A class narrower than the output leaves zeros
+ * past its width in every part, and a dropped slot's row is zero. */
+struct MoeIqrShape {
+    const char* what;
+    int B, L;
+    int64_t run, E, top_k, Mtok, n0, n1, k0, k1, parts;
+    bool sorted;
+    int64_t drop;
+};
+
+static void moe_iqr_case(const MoeIqrShape& sh) {
+    char nm[240];
+    std::snprintf(nm, sizeof nm, "moe_gemm_iqr %s B=%d L=%d run=%lld E=%lld T=%lld N=%lld:%lld "
+                  "K=%lld:%lld", sh.what, sh.B, sh.L, (long long)sh.run, (long long)sh.E,
+                  (long long)(sh.Mtok * sh.top_k), (long long)sh.n0, (long long)sh.n1,
+                  (long long)sh.k0, (long long)sh.k1);
+    const RadKernelInfo* r = rowptr("moe_gemm_iqr");
+    const RadKernelInfo* rd = rowptr("gemm_nt_q_iqr_m64");
+    if (!r || !rd || !r->layout || !r->relayout) { okc(nm, false, "rows or hooks absent"); return; }
+    uint64_t z = 0x9E3779B97F4A7C15ull * (uint64_t)(sh.B * 131 + sh.L * 7 + sh.E + sh.Mtok * 977 + sh.k1);
+    auto rnd = [&]() {
+        z += 0x9E3779B97F4A7C15ull;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
+    const int64_t E = sh.E, top_k = sh.top_k, Tr = sh.Mtok * top_k;
+    const int64_t Nc[2] = { sh.n0, sh.n1 }, Kc[2] = { sh.k0, sh.k1 };
+    const int64_t N = std::max(sh.n0, sh.n1), K = std::max(sh.k0, sh.k1), nkb = K / 128;
+
+    /* The routing: top_k distinct experts a token, the last `drop` slots dropped. */
+    std::vector<std::vector<int32_t>> rows_of((size_t)E);
+    for (int64_t t = 0; t < sh.Mtok; ++t) {
+        std::vector<int64_t> used;
+        for (int64_t k = 0; k < top_k; ++k) {
+            const int64_t flat = t * top_k + k;
+            if (flat >= Tr - sh.drop) continue;
+            int64_t e;
+            do { e = (int64_t)(rnd() % (uint64_t)E); }
+            while (std::find(used.begin(), used.end(), e) != used.end());
+            used.push_back(e);
+            rows_of[(size_t)e].push_back((int32_t)flat);
+        }
+    }
+    std::vector<int32_t> sorted((size_t)Tr, -1), off((size_t)E + 1, 0);
+    {
+        int64_t o = 0;
+        for (int64_t e = 0; e < E; ++e) {
+            off[(size_t)e] = (int32_t)o;
+            for (int32_t f : rows_of[(size_t)e]) sorted[(size_t)o++] = f;
+        }
+        off[(size_t)E] = (int32_t)o;
+    }
+
+    /* The experts: planes, the row's layout of each, and the device tables. */
+    std::vector<RadParam> lp = { pi("N", Nc[0]), pi("K", Kc[0]), pi("N_odd", Nc[1]),
+                                 pi("K_odd", Kc[1]), pi("group", 128), ps("dtype", "i8a8h"),
+                                 pi("parts", sh.parts) };
+    std::vector<void*> d_w((size_t)E), d_s((size_t)E);
+    RadLayout lw[2], ls[2];
+    for (int64_t e = 0; e < E; ++e) {
+        const int q = (int)(e & 1);
+        const int64_t n = Nc[q], k = Kc[q];
+        Planes p;
+        rad_enc_clear(&p.enc);
+        rad_enc_copy_str(p.enc.scheme, "trellis");
+        rad_enc_add_plane(&p.enc, "codes", kU[sh.B], 1, 1);
+        rad_enc_add_plane(&p.enc, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << sh.L, 1);
+        p.enc.plane[t].block[0] = sh.run;
+        p.enc.plane[t].block[1] = 0;
+        rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&p.enc, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(p.enc.transform, "fwht128");
+        p.size(n, k);
+        const int ic = p.find("codes"), is = p.find("scale"), ia = p.find("trellis");
+        for (int64_t i = 0; i < n; ++i)
+            for (int64_t c = 0; c < k; ++c)
+                rad_store_bits(p.data[(size_t)ic].data() + i * p.row_bytes(ic), sh.B, c,
+                               (uint32_t)(rnd() & ((1ull << sh.B) - 1)));
+        const uint32_t A = (uint32_t)(rnd() & 0xFFFFFFu) | 1u, Bc = (uint32_t)rnd();
+        uint32_t* ab = (uint32_t*)p.data[(size_t)p.find("trellis.mad")].data();
+        ab[0] = A;
+        ab[1] = Bc;
+        for (uint32_t st = 0; st < (1u << sh.L); ++st) {
+            const uint32_t h = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
+            p.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) +
+                                                             ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
+        }
+        for (int64_t i = 0; i < n; ++i)
+            ((float*)p.data[(size_t)is].data())[i] =
+                std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
+        float* cfp = (float*)p.data[(size_t)p.find("scale.col")].data();
+        for (int64_t g = 0; g < k / 128; ++g) cfp[g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
+        std::vector<uint8_t> wq, wsc;
+        const int rw = stored(r, lp, q ? 6 : 2, p, { "codes", "trellis", "trellis.mad" }, &wq, &lw[q]);
+        const int rs = stored(r, lp, q ? 7 : 3, p, { "scale", "scale.col" }, &wsc, &ls[q]);
+        if (rw != RAD_OK || rs != RAD_OK) {
+            okc(nm, false, "relayout rc " + std::to_string(rw) + "/" + std::to_string(rs));
+            dfree_all();
+            return;
+        }
+        if (e < 2) {
+            std::string why;
+            const bool back = restores(r, lp, q ? 6 : 2, p, { "codes", "trellis", "trellis.mad" }, wq, &why) &&
+                              restores(r, lp, q ? 7 : 3, p, { "scale", "scale.col" }, wsc, &why);
+            okc((std::string(nm) + ": class " + std::to_string(q) + "'s stored planes invert").c_str(), back, why);
+        }
+        d_w[(size_t)e] = dalloc(wq.size());
+        d_s[(size_t)e] = dalloc(wsc.size());
+        if (!d_w[(size_t)e] || !d_s[(size_t)e]) { okc(nm, false, "hipMalloc failed"); dfree_all(); return; }
+        st_memcpy(d_w[(size_t)e], wq.data(), wq.size(), hipMemcpyHostToDevice);
+        st_memcpy(d_s[(size_t)e], wsc.data(), wsc.size(), hipMemcpyHostToDevice);
+    }
+    void* wt[2];
+    void* stb[2];
+    for (int q = 0; q < 2; ++q) {
+        std::vector<const void*> wp, sp;
+        for (int64_t e = q; e < E; e += 2) { wp.push_back(d_w[(size_t)e]); sp.push_back(d_s[(size_t)e]); }
+        wt[q] = dalloc(std::max<size_t>(1, wp.size()) * sizeof(void*));
+        stb[q] = dalloc(std::max<size_t>(1, sp.size()) * sizeof(void*));
+        if (!wt[q] || !stb[q]) { okc(nm, false, "pointer table allocation failed"); dfree_all(); return; }
+        st_memcpy(wt[q], wp.data(), wp.size() * sizeof(void*), hipMemcpyHostToDevice);
+        st_memcpy(stb[q], sp.data(), sp.size() * sizeof(void*), hipMemcpyHostToDevice);
+    }
+
+    /* The activation: a row a token (gate_up gathers) or a row a sorted slot (down). */
+    const int64_t Ma = sh.sorted ? Tr : sh.Mtok;
+    std::vector<int8_t> ha((size_t)(Ma * K));
+    std::vector<float> has((size_t)(Ma * nkb));
+    for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto& v : has) v = std::ldexp(1.0f + (float)(rnd() % 256) / 256.0f, -7);
+    void* d_a = dalloc(ha.size());
+    void* d_as = dalloc(has.size() * 4);
+    void* d_so = dalloc((size_t)Tr * 4);
+    void* d_of = dalloc((size_t)(E + 1) * 4);
+    void* d_y = dalloc((size_t)(Tr * N) * 2);
+    if (!d_a || !d_as || !d_so || !d_of || !d_y) { okc(nm, false, "hipMalloc failed"); dfree_all(); return; }
+    st_memcpy(d_a, ha.data(), ha.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_as, has.data(), has.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_so, sorted.data(), (size_t)Tr * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_of, off.data(), (size_t)(E + 1) * 4, hipMemcpyHostToDevice);
+    {
+        std::vector<uint16_t> poison((size_t)(Tr * N), f32_to_bf16(123.0f));
+        st_memcpy(d_y, poison.data(), poison.size() * 2, hipMemcpyHostToDevice);
+    }
+    auto launch = [&](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        if (k->scratch) {
+            const int64_t need = k->scratch(&a);
+            if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+        }
+        const int rc = k->launch(&a, (RadStream) nullptr);
+        return rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess ? RAD_OK : (rc ? rc : -1);
+    };
+    std::vector<RadTensor> ts = {
+        tens(d_a, RAD_I8, { Ma, K }), tens(d_as, RAD_F32, { Ma, nkb }),
+        tens(wt[0], lw[0].dtype, { (E + 1) / 2, Nc[0], Kc[0] }),
+        tens(stb[0], ls[0].dtype, { (E + 1) / 2, Nc[0], Kc[0] / 128 }),
+        tens(d_so, RAD_I32, { Tr }), tens(d_of, RAD_I32, { E + 1 }),
+        tens(wt[1], lw[1].dtype, { E / 2, Nc[1], Kc[1] }),
+        tens(stb[1], ls[1].dtype, { E / 2, Nc[1], Kc[1] / 128 }), tens(d_y, RAD_BF16, { Tr, N }) };
+    for (int i : { 2, 3, 6, 7 }) ts[(size_t)i].stride[0] = 0;
+    std::vector<RadParam> params = { pi("M", sh.Mtok), pi("N", Nc[0]), pi("K", Kc[0]),
+        pi("n_expert", E), pi("top_k", top_k), pi("group", 128),
+        ps("a_order", sh.sorted ? "sorted" : "token"), ps("dtype", "i8a8h"),
+        pi("N_odd", Nc[1]), pi("K_odd", Kc[1]), pi("parts", sh.parts), pi("a_group", 128) };
+    const int rq = launch(r, ts, params);
+    if (rq != RAD_OK) { okc(nm, false, "rc " + std::to_string(rq)); dfree_all(); return; }
+    std::vector<uint16_t> y((size_t)(Tr * N));
+    st_memcpy(y.data(), d_y, y.size() * 2, hipMemcpyDeviceToHost);
+
+    /* The reference, a run's rows at a time through the dense row over the same buffers. */
+    std::vector<float> want((size_t)(Tr * N), 0.0f);
+    std::vector<uint8_t> live((size_t)(Tr * N), 0);   /* 0: a padding column or a dropped row */
+    void* d_ga = dalloc((size_t)(16 * K));
+    void* d_gs = dalloc((size_t)(16 * nkb) * 4);
+    void* d_gy = dalloc((size_t)(16 * N) * 2);
+    if (!d_ga || !d_gs || !d_gy) { okc(nm, false, "hipMalloc failed"); dfree_all(); return; }
+    for (int64_t e = 0; e < E; ++e) {
+        const int q = (int)(e & 1);
+        const int64_t n = Nc[q], k = Kc[q], kb = k / 128, fy = N / sh.parts, fc = n / sh.parts;
+        for (int64_t i0 = off[(size_t)e]; i0 < off[(size_t)e + 1]; i0 += 16) {
+            const int64_t m = std::min<int64_t>(16, off[(size_t)e + 1] - i0);
+            std::vector<int8_t> ga((size_t)(m * k));
+            std::vector<float> gs((size_t)(m * kb));
+            for (int64_t j = 0; j < m; ++j) {
+                const int64_t row = sh.sorted ? i0 + j : sorted[(size_t)(i0 + j)] / top_k;
+                std::memcpy(&ga[(size_t)(j * k)], &ha[(size_t)(row * K)], (size_t)k);
+                for (int64_t g = 0; g < kb; ++g) gs[(size_t)(j * kb + g)] = has[(size_t)(row * nkb + g)];
+            }
+            st_memcpy(d_ga, ga.data(), ga.size(), hipMemcpyHostToDevice);
+            st_memcpy(d_gs, gs.data(), gs.size() * 4, hipMemcpyHostToDevice);
+            std::vector<RadTensor> td = {
+                tens(d_ga, RAD_I8, { m, k }), tens(d_gs, RAD_F32, { m, kb }),
+                tens(d_w[(size_t)e], lw[q].dtype, { n, k }), tens(d_s[(size_t)e], ls[q].dtype, { n, kb }),
+                tens(d_gy, RAD_BF16, { m, n }), tens(nullptr, RAD_F32, { 1 }), tens(nullptr, RAD_U8, { 1 }) };
+            absent(td[5]); absent(td[6]);
+            std::vector<RadParam> pd = { pi("M", m), pi("N", n), pi("K", k), pi("group", 128),
+                                         ps("dtype", "i8a8h") };
+            const int rr = launch(rd, td, pd);
+            if (rr != RAD_OK) { okc(nm, false, "dense reference rc " + std::to_string(rr)); dfree_all(); return; }
+            std::vector<uint16_t> gy((size_t)(m * n));
+            st_memcpy(gy.data(), d_gy, gy.size() * 2, hipMemcpyDeviceToHost);
+            for (int64_t j = 0; j < m; ++j)
+                for (int64_t pp = 0; pp < sh.parts; ++pp)
+                    for (int64_t c = 0; c < fc; ++c)
+                    {
+                        want[(size_t)((i0 + j) * N + pp * fy + c)] = bf16_to_f32(gy[(size_t)(j * n + pp * fc + c)]);
+                        live[(size_t)((i0 + j) * N + pp * fy + c)] = 1;
+                    }
+        }
+    }
+    double r2 = 0.0, e2 = 0.0;
+    for (size_t i = 0; i < y.size(); ++i) r2 += (double)want[i] * want[i];
+    const float rms = (float)std::sqrt(r2 / (double)std::max<size_t>(1, y.size()));
+    int64_t bad = 0, first = -1;
+    for (size_t i = 0; i < y.size(); ++i) {
+        const float a = bf16_to_f32(y[i]), b = want[i];
+        e2 += (double)(a - b) * (a - b);
+        /* a padding column and a dropped row are exactly zero */
+        const bool offv = !live[i] ? y[i] != 0
+                                   : !(std::fabs(a - b) <= std::ldexp(std::fabs(b), -7) + std::ldexp(rms, -8));
+        if (offv) { if (first < 0) first = (int64_t)i; ++bad; }
+    }
+    const double rel = std::sqrt(e2 / (r2 > 0 ? r2 : 1.0));
+    okc(nm, bad == 0, bad ? std::to_string(bad) + " of " + std::to_string(y.size()) +
+                               " outputs differ from the dense row's, first [" +
+                               std::to_string(first / N) + "][" + std::to_string(first % N) + "] " +
+                               std::to_string(bf16_to_f32(y[(size_t)first])) + " vs " +
+                               std::to_string(want[(size_t)first]) + ", rms " + std::to_string(rms)
+                         : "the dense row's to a rounding, rel_l2 " + std::to_string(rel));
+    dfree_all();
+}
+}  /* namespace iqrnum */
+
+/* moe_gemm_iqr against gemm_nt_q_iqr_m64 over the same expert buffers, by value (cases from libhalo's selftest plus Gemma 4 26B-A4B's two geometries at 16 experts). */
+static void check_moe_iqr_numerics() {
+    std::printf("== moe_gemm_iqr against the dense IQR row, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: moe_gemm_iqr is not run");
+#else
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    if (!iqrnum::rowptr("moe_gemm_iqr")) { skip("moe_gemm_iqr is not in this build (it is gfx1100 only)"); return; }
+    using iqrnum::MoeIqrShape;
+    static const MoeIqrShape kIqr[] = {
+        /* the (tile, run) grid: a decode step's rows */
+        { "decode gate/up", 4, 16, 128, 64, 4, 3, 768, 512, 2560, 2560, 2, false, 0 },
+        { "decode gate/up, a dropped slot", 4, 16, 128, 64, 4, 3, 768, 512, 2560, 2560, 2, false, 1 },
+        { "decode down", 4, 16, 256, 64, 4, 3, 2560, 2560, 512, 256, 1, true, 0 },
+        { "verify gate/up, runs of several rows", 4, 16, 128, 16, 4, 6, 768, 512, 2560, 2560, 2, false, 2 },
+        { "verify down", 3, 16, 256, 16, 4, 6, 2560, 2560, 512, 256, 1, true, 2 },
+        /* the run map: a prefill chunk's rows */
+        { "prefill gate/up", 4, 16, 128, 32, 4, 64, 768, 512, 2560, 2560, 2, false, 0 },
+        { "prefill gate/up, dropped slots", 3, 16, 128, 32, 4, 64, 768, 512, 2560, 2560, 2, false, 37 },
+        { "prefill down", 4, 16, 256, 32, 4, 64, 2560, 2560, 512, 256, 1, true, 5 },
+        /* runs past one token tile, and past one block's four */
+        { "prefill gate/up, long runs", 4, 16, 128, 8, 2, 200, 768, 512, 2560, 2560, 2, false, 3 },
+        { "prefill down, long runs", 4, 16, 256, 8, 2, 200, 2560, 2560, 512, 256, 1, true, 3 },
+        /* every width */
+        { "decode gate/up", 2, 15, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
+        { "decode gate/up", 2, 16, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
+        { "decode gate/up", 3, 16, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
+        { "decode gate/up", 5, 16, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
+        { "decode gate/up", 6, 16, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
+        { "prefill down", 6, 16, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
+        { "prefill down", 2, 15, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
+        /* Gemma 4 26B-A4B: gate_up N 1536 K 2816 (token order), down N 2816 K 768 (sorted), one class, top_k 8; a decode step and a prefill chunk (the run map). */
+        { "gemma gate/up", 4, 16, 128, 16, 8, 2, 1536, 1536, 2816, 2816, 1, false, 0 },
+        { "gemma down", 4, 16, 128, 16, 8, 2, 2816, 2816, 768, 768, 1, true, 0 },
+        { "gemma gate/up, prefill", 4, 16, 128, 16, 8, 64, 1536, 1536, 2816, 2816, 1, false, 3 },
+        { "gemma down, prefill", 4, 16, 128, 16, 8, 64, 2816, 2816, 768, 768, 1, true, 3 },
+    };
+    for (const MoeIqrShape& sh : kIqr) iqrnum::moe_iqr_case(sh);
+#endif
+}
+
 /* moe_gemm_w4nl by value: the experts through the row's own layout hooks, pointer-array and stacked, both scale groups (64, 32), both a_groups (128,
  * 256), both a_orders, Ornith-shaped geometries (gate_up N 1024 / K 2048 and down N 2048 / K 512,
  * 8 experts, top_k 8: the Qwen3.5-MoE-35B-A3B geometry, assumed) and small ones (two experts, three
@@ -8155,6 +8542,7 @@ int main(int argc, char** argv) {
         check_router_gemm_m64_numerics();
         check_router_gemm_m16_numerics();
         check_moe_w4nl_numerics();
+        check_moe_iqr_numerics();
         check_conv_numerics();
         check_rope_numerics();
         check_rope_cache_numerics();
