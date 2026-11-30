@@ -3566,6 +3566,193 @@ static void check_router_gemm_numerics() {
 #endif
 }
 
+/* The unfused chain for M = 17..64 at the fused row's own split: libr3d's m64 wave-matrix GEMM
+ * (r3d_gemm_nt_bf16_m64_wmma, same split-K, f32 partials summed ascending, one narrowing) for the
+ * router and, when present, the gate (N = 1), then router_topk_scatter over the logits. The fused
+ * row must match this byte for byte. */
+static int router_m64_composed(const RadArgs* a, RadStream s)
+{
+    typedef int (*GemmFn)(long, long, long, int, int, int, int, int, int, int, int, long, long, int);
+    typedef int (*SkFn)(long long, long long);
+    auto gemm = (GemmFn)dlsym(g_h, "r3d_gemm_nt_bf16_m64_wmma");
+    auto sk_of = (SkFn)dlsym(g_h, "r3dh_router_m64_sk");
+    auto topk = (moenum::Launch)dlsym(g_h, "r3d_rad_router_topk_scatter");
+    if (!gemm || !sk_of || !topk || !a || a->n_t < 10) return -1;
+    const RadTensor& A = a->t[0];
+    const RadTensor& B = a->t[1];
+    const RadTensor& GB = a->t[2];
+    const RadTensor& L = a->t[3];
+    const RadTensor& G = a->t[9];
+    const int M = (int)A.shape[0], K = (int)A.shape[1], ne = (int)B.shape[0];
+    int rc = 0;
+    void* sc = nullptr;
+    const int sk = sk_of(K, ne);
+    if (hipMalloc(&sc, (size_t)sk * M * ne * 4) != hipSuccess) return -2;
+    rc = gemm((long)(uintptr_t)A.data, (long)(uintptr_t)B.data, (long)(uintptr_t)L.data, M, ne, K,
+              0, 0, sk, 8, 0, (long)(uintptr_t)sc, (long)(uintptr_t)s, 0);
+    if (rc == 0 && GB.data) {
+        void* sg = nullptr;
+        const int skg = sk_of(K, 1);
+        if (hipMalloc(&sg, (size_t)skg * M * 4) != hipSuccess) rc = -2;
+        else {
+            rc = gemm((long)(uintptr_t)A.data, (long)(uintptr_t)GB.data, (long)(uintptr_t)G.data, M, 1,
+                      K, 0, 1, skg, 8, 0, (long)(uintptr_t)sg, (long)(uintptr_t)s, 0);
+            hipDeviceSynchronize();
+            hipFree(sg);
+        }
+    }
+    hipDeviceSynchronize();
+    hipFree(sc);
+    if (rc != 0) return rc;
+    const RadTensor t6[6] = { a->t[3], a->t[4], a->t[5], a->t[6], a->t[7], a->t[8] };
+    RadArgs fa{};
+    fa.t = t6; fa.n_t = 6; fa.p = a->p; fa.n_p = a->n_p; fa.world_size = 1;
+    return topk(&fa, s);
+}
+
+static void check_router_gemm_m64_numerics() {
+    std::printf("== router_gemm_topk_scatter M = 17..64: the fused launch against the unfused m64 chain\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the router GEMM is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "moe_router_gemm_topk_scatter_m64")) k = r;
+    }
+    Launch comp = router_m64_composed;
+    if (!k || !k->init || !k->fini || !k->launch || !comp) {
+        fail("the fused router row or its composition is missing");
+        return;
+    }
+    const long long Ms[4] = { 17, 32, 33, 64 };
+    const long long NEs[2] = { 64, 512 }, TKs[2] = { 8, 10 }, Ks[2] = { 256, 2560 };
+    int nc = 0, nfail = 0;
+    for (int mi = 0; mi < 4; ++mi)
+        for (int g = 0; g < 2; ++g)
+            for (int q = 0; q < 2; ++q) {
+                const long long M = Ms[mi], ne = NEs[q], tk = TKs[q], K = Ks[q];
+                const long long T = M * tk;
+                const bool prot = (q == 1 && g == 1);
+                const long long nl = prot ? ne - 8 : ne, base = prot ? 4 : 0;
+                const int norm = (mi == 2) ? 0 : 1;
+                char name[160];
+                std::snprintf(name, sizeof name,
+                              "M %lld, n_expert %lld, top_k %lld, K %lld, gate %d, protect %d, "
+                              "norm %d", M, ne, tk, K, g, (int)prot, norm);
+                uint32_t st = 0x5EED0000u + (uint32_t)(mi * 97 + g * 31 + q * 7);
+                auto rndb = [&]() {
+                    st = st * 1664525u + 1013904223u;
+                    return f32_to_bf16((((st >> 8) & 0xffffu) / 65536.0f - 0.5f) * 2.0f);
+                };
+                Dev dv;
+                std::vector<uint16_t> ha((size_t)(M * K)), hb((size_t)(ne * K)), hgb((size_t)K);
+                for (auto& v : ha) v = rndb();
+                for (auto& v : hb) v = rndb();
+                for (auto& v : hgb) v = rndb();
+                /* Ties: three more experts identical to expert 0, so a row's logits carry three
+                 * equal maxima (the selection's tie rule) and the sort sees one expert twice. */
+                if (mi == 1 && g == 0 && q == 0)
+                    for (long long e = 1; e < 4; ++e)
+                        std::memcpy(&hb[(size_t)e * K], &hb[0], (size_t)K * 2);
+
+                const size_t nb_l = (size_t)(M * ne) * 2, nb_t = (size_t)T * 4, nb_w = (size_t)T * 2,
+                             nb_off = (size_t)(nl + 1) * 4, nb_cnt = (size_t)nl * 4,
+                             nb_g = (size_t)M * 2;
+                void* aA = dv.put(ha.data(), ha.size() * 2);
+                void* aB = dv.put(hb.data(), hb.size() * 2);
+                void* aGB = g ? dv.put(hgb.data(), hgb.size() * 2) : nullptr;
+                /* Four output sets: fused, composed; the fused one is written twice. */
+                void* fL = dv.put(nullptr, nb_l);   void* cL = dv.put(nullptr, nb_l);
+                void* fI = dv.put(nullptr, nb_t);   void* cI = dv.put(nullptr, nb_t);
+                void* fW = dv.put(nullptr, nb_w);   void* cW = dv.put(nullptr, nb_w);
+                void* fST = dv.put(nullptr, nb_t);  void* cST = dv.put(nullptr, nb_t);
+                void* fOF = dv.put(nullptr, nb_off); void* cOF = dv.put(nullptr, nb_off);
+                void* fCN = dv.put(nullptr, nb_cnt); void* cCN = dv.put(nullptr, nb_cnt);
+                void* fG = g ? dv.put(nullptr, nb_g) : nullptr;
+                void* cG = g ? dv.put(nullptr, nb_g) : nullptr;
+
+                RadTensor tf[10], tc[10];
+                auto fill = [&](RadTensor* t, void* L, void* I, void* Wp, void* ST, void* OF,
+                                void* CN, void* G) {
+                    t[0] = dense(aA, RAD_BF16, M, K);
+                    t[1] = dense(aB, RAD_BF16, ne, K);
+                    t[2] = g ? dense(aGB, RAD_BF16, K, 1) : RadTensor{};
+                    t[3] = dense(L, RAD_BF16, M, ne);
+                    t[4] = vec(I, RAD_I32, T);
+                    t[5] = vec(Wp, RAD_BF16, T);
+                    t[6] = vec(ST, RAD_I32, T);
+                    t[7] = vec(OF, RAD_I32, nl + 1);
+                    t[8] = vec(CN, RAD_I32, nl);
+                    t[9] = g ? vec(G, RAD_BF16, M) : RadTensor{};
+                };
+                fill(tf, fL, fI, fW, fST, fOF, fCN, fG);
+                fill(tc, cL, cI, cW, cST, cOF, cCN, cG);
+
+                const RadParam p[] = { pi("M", M), pi("K", K), pi("n_expert", ne),
+                                       pi("n_local", nl), pi("top_k", tk), pi("norm", norm),
+                                       ps("dtype", "bf16"), pi("expert_base", base),
+                                       ps("protect", prot ? "3,7" : "") };
+                const int np = (int)(sizeof(p) / sizeof(p[0]));
+                RadArgs fa{};
+                fa.t = tf; fa.n_t = 10; fa.p = p; fa.n_p = np;
+                const int64_t sbytes = k->scratch ? k->scratch(&fa) : 0;
+                void* sc1 = sbytes > 0 ? dv.put(nullptr, (size_t)sbytes) : nullptr;
+                void* sc2 = sbytes > 0 ? dv.put(nullptr, (size_t)sbytes) : nullptr;
+
+                void* inst = nullptr;
+                int rc = k->init(p, np, 1, 1, &inst);
+                if (rc != RAD_OK) {
+                    fail("%s: init returned %d", name, rc);
+                    ++nfail;
+                    continue;
+                }
+                RadArgs ca{};
+                ca.t = tc; ca.n_t = 10; ca.p = p; ca.n_p = np;
+                ca.scratch = sc2; ca.scratch_bytes = sbytes;
+                const int rc0 = comp(&ca, nullptr);
+                fa.scratch = sc1; fa.scratch_bytes = sbytes; fa.instance = inst;
+                const int rc1 = k->launch(&fa, nullptr);
+                const int rc2 = k->launch(&fa, nullptr);   /* the counter must be reusable */
+                const int sy = (int)hipDeviceSynchronize();
+                k->fini(inst);
+
+                int bad = 0;
+                if (rc0 != 0 || rc1 != 0 || rc2 != 0 || sy != 0) {
+                    fail("%s: launches returned %d (composed), %d, %d (fused), sync %d", name, rc0,
+                         rc1, rc2, sy);
+                    ++bad;
+                }
+                auto cmp = [&](const char* what, void* x, void* y, size_t bytes) {
+                    std::vector<uint8_t> hx(bytes), hy(bytes);
+                    if (hipMemcpy(hx.data(), x, bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                        hipMemcpy(hy.data(), y, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                        fail("%s: %s could not be read back", name, what);
+                        return 1;
+                    }
+                    size_t i = 0;
+                    while (i < bytes && hx[i] == hy[i]) ++i;
+                    if (i == bytes) return 0;
+                    fail("%s: %s differs at byte %zu of %zu (fused 0x%02x, composed 0x%02x)", name,
+                         what, i, bytes, hx[i], hy[i]);
+                    return 1;
+                };
+                bad += cmp("logits", fL, cL, nb_l);
+                bad += cmp("expert_ids", fI, cI, nb_t);
+                bad += cmp("expert_w", fW, cW, nb_w);
+                bad += cmp("sorted_tok", fST, cST, nb_t);
+                bad += cmp("expert_offset", fOF, cOF, nb_off);
+                bad += cmp("expert_count", fCN, cCN, nb_cnt);
+                if (g) bad += cmp("gate", fG, cG, nb_g);
+                if (bad) ++nfail;
+                else ++nc;
+            }
+    if (nfail) fail("router_gemm_m64 numerics: %d of %d cases differ", nfail, nc + nfail);
+    else ok("router_gemm_m64 numerics: %d cases byte-identical", nc);
+#endif
+}
+
 static void check_moe_numerics() {
     std::printf("== the grouped GEMMs, by value\n");
 #ifndef RAD_HAVE_HIP
@@ -6623,6 +6810,118 @@ static void check_moe_w4nl_numerics() {
 #endif
 }
 
+/* ---- --perfrgs <M> [--halo <libhalo.so>] : the fused router op timed at the served geometry
+ * (512 experts, K 2560, top_k 10, norm, the shared expert's gate). Prints microseconds a call, warm
+ * (200 back-to-back launches) and cold (a 192 MB memset before each launch evicts the weights;
+ * median of 100), for libr3d's row (moe_router_gemm_topk_scatter for M <= 16, ..._m64 above) and,
+ * with --halo, libhalo's router_gemm_topk_scatter_bf16 from the second plugin. Both plugins are
+ * driven through the same RadKernelInfo ABI with identical inputs. */
+static long long g_perfrgs = 0;
+static const char* g_halo_path = nullptr;
+
+static const RadKernelInfo* perf_find_row(void* h, const char* name)
+{
+    auto cnt = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    if (!cnt || !at) return nullptr;
+    for (int i = 0; i < cnt(); ++i) {
+        const RadKernelInfo* r = at(i);
+        if (r && r->name && !std::strcmp(r->name, name)) return r;
+    }
+    return nullptr;
+}
+
+static void perf_one(void* h, const char* label, const char* row, long long M)
+{
+#ifdef RAD_HAVE_HIP
+    using namespace moenum;
+    const RadKernelInfo* k = perf_find_row(h, row);
+    if (!k || !k->init || !k->fini || !k->launch) { std::printf("%s: row '%s' absent\n", label, row); return; }
+    const long long ne = 512, K = 2560, tk = 10, T = M * tk;
+    uint32_t st = 0xC0FFEE00u + (uint32_t)M;
+    auto rndb = [&]() { st = st * 1664525u + 1013904223u; return f32_to_bf16((((st >> 8) & 0xffffu) / 65536.0f - 0.5f) * 0.12f); };
+    std::vector<uint16_t> ha((size_t)(M * K)), hb((size_t)(ne * K)), hg((size_t)K);
+    for (auto& v : ha) v = rndb();
+    for (auto& v : hb) v = rndb();
+    for (auto& v : hg) v = rndb();
+    Dev dv;
+    void* dA = dv.put(ha.data(), ha.size() * 2);
+    void* dB = dv.put(hb.data(), hb.size() * 2);
+    void* dG = dv.put(hg.data(), hg.size() * 2);
+    void* dL = dv.put(nullptr, (size_t)(M * ne) * 2);
+    void* dI = dv.put(nullptr, (size_t)T * 4);
+    void* dW = dv.put(nullptr, (size_t)T * 2);
+    void* dS = dv.put(nullptr, (size_t)T * 4);
+    void* dO = dv.put(nullptr, (size_t)(ne + 1) * 4);
+    void* dC = dv.put(nullptr, (size_t)ne * 4);
+    void* dY = dv.put(nullptr, (size_t)M * 2);
+    RadTensor t[10] = { dense(dA, RAD_BF16, M, K), dense(dB, RAD_BF16, ne, K), dense(dG, RAD_BF16, K, 1),
+                        dense(dL, RAD_BF16, M, ne), vec(dI, RAD_I32, T), vec(dW, RAD_BF16, T),
+                        vec(dS, RAD_I32, T), vec(dO, RAD_I32, ne + 1), vec(dC, RAD_I32, ne),
+                        vec(dY, RAD_BF16, M) };
+    const RadParam ip[] = { pi("M", 64), pi("K", K), pi("n_expert", ne), pi("top_k", tk), pi("norm", 1), ps("dtype", "bf16") };
+    const RadParam p[] = { pi("M", M), pi("K", K), pi("n_expert", ne), pi("n_local", ne), pi("top_k", tk),
+                           pi("norm", 1), ps("dtype", "bf16"), pi("expert_base", 0) };
+    RadArgs a{};
+    a.t = t; a.n_t = 10; a.p = p; a.n_p = (int)(sizeof(p) / sizeof(p[0])); a.world_size = 1;
+    const int64_t sb = k->scratch ? k->scratch(&a) : 0;
+    void* sc = sb > 0 ? dv.put(nullptr, (size_t)sb) : nullptr;
+    a.scratch = sc; a.scratch_bytes = sb;
+    void* inst = nullptr;
+    if (k->init(ip, (int)(sizeof(ip) / sizeof(ip[0])), 0, 1, &inst) != RAD_OK) { std::printf("%s: init failed\n", label); return; }
+    a.instance = inst;
+    hipStream_t hs = nullptr;
+    hipStreamCreate(&hs);
+    void* flush = nullptr;
+    const size_t fb = (size_t)192 << 20;
+    if (hipMalloc(&flush, fb) != hipSuccess) flush = nullptr;
+    int rc = k->launch(&a, (RadStream)hs);
+    hipStreamSynchronize(hs);
+    if (rc != RAD_OK) { std::printf("%s: launch returned %d\n", label, rc); k->fini(inst); hipStreamDestroy(hs); if (flush) hipFree(flush); return; }
+    for (int i = 0; i < 20; ++i) k->launch(&a, (RadStream)hs);
+    hipStreamSynchronize(hs);
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0); hipEventCreate(&e1);
+    hipEventRecord(e0, hs);
+    for (int i = 0; i < 200; ++i) k->launch(&a, (RadStream)hs);
+    hipEventRecord(e1, hs);
+    hipEventSynchronize(e1);
+    float ms = 0.f;
+    hipEventElapsedTime(&ms, e0, e1);
+    const double warm = 1000.0 * ms / 200.0;
+    std::vector<double> cold;
+    for (int i = 0; flush && i < 100; ++i) {
+        hipMemsetAsync(flush, i, fb, hs);
+        hipEventRecord(e0, hs);
+        k->launch(&a, (RadStream)hs);
+        hipEventRecord(e1, hs);
+        hipEventSynchronize(e1);
+        hipEventElapsedTime(&ms, e0, e1);
+        cold.push_back(1000.0 * ms);
+    }
+    std::sort(cold.begin(), cold.end());
+    std::printf("%-8s M=%-3lld %-34s warm %7.1f us   cold(median) %7.1f us\n", label, M, row, warm,
+                cold.empty() ? 0.0 : cold[cold.size() / 2]);
+    k->fini(inst);
+    hipEventDestroy(e0); hipEventDestroy(e1);
+    hipStreamDestroy(hs);
+    if (flush) hipFree(flush);
+#else
+    (void)h; (void)label; (void)row; (void)M;
+    std::printf("built without HIP\n");
+#endif
+}
+
+static void router_perf_main(long long M)
+{
+    perf_one(g_h, "libr3d", M <= 16 ? "moe_router_gemm_topk_scatter" : "moe_router_gemm_topk_scatter_m64", M);
+    if (g_halo_path) {
+        void* hh = dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
+        if (!hh) { std::printf("libhalo: %s\n", dlerror()); return; }
+        perf_one(hh, "libhalo", "router_gemm_topk_scatter_bf16", M);
+    }
+}
+
 int main(int argc, char** argv) {
     /* Unbuffered stdout, so when a row dies the last line printed is the last thing that worked,
      * even when output goes to a file or pipe. */
@@ -6630,6 +6929,8 @@ int main(int argc, char** argv) {
     const char* path = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--case") && i + 1 < argc) g_case = argv[++i];
+        else if (!std::strcmp(argv[i], "--perfrgs") && i + 1 < argc) g_perfrgs = std::atoll(argv[++i]);
+        else if (!std::strcmp(argv[i], "--halo") && i + 1 < argc) g_halo_path = argv[++i];
         else if (!std::strcmp(argv[i], "--help")) {
             std::printf("usage: r3d_selftest <path>/libr3d.so [--case <row>]\n");
             return 0;
@@ -6651,6 +6952,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (g_perfrgs > 0) { router_perf_main(g_perfrgs); return 0; }
     if (!g_case) {
         check_codecs();
         check_lanes();
@@ -6662,6 +6964,7 @@ int main(int argc, char** argv) {
         check_moe_numerics();
         check_moe_i8a8_numerics();
         check_router_gemm_numerics();
+        check_router_gemm_m64_numerics();
         check_moe_w4nl_numerics();
         check_conv_numerics();
         check_rope_numerics();
