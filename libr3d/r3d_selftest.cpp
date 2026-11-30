@@ -2118,6 +2118,10 @@ static int build_moe_gemm_w4a8(Case& c, const RadOpSchema* s) {
     return 0;
 }
 
+/* The joined blobs' stored dtypes (r3d_moe_gemm_w4nl.hip's kDtW4nlW / kDtW4nlS). */
+#define R3D_W4NL_DTW ((uint32_t)RAD_DT_PLUGIN_BASE + 32)
+#define R3D_W4NL_DTS ((uint32_t)RAD_DT_PLUGIN_BASE + 33)
+
 /* moe_gemm_w4nl: codebook-int4 experts as the engine hands them. The case is shared by the row loop
  * (hand 25) and check_moe_w4nl_numerics(): `h`, when given, receives the host data for a mirror.
  * Routing is the identity: sorted[i] = i, expert e owns rows [e * T/NE, (e+1) * T/NE). */
@@ -2271,12 +2275,12 @@ static int build_w4nl_case(Case& c, const RadOpSchema* s, const W4nlSpec& sp, W4
     // The contract's order: a, a_scale, w, w_scale, sorted_tok, expert_offset, w_odd, w_odd_scale, y, split.
     c.t[0] = dense2(H.a.data(), H.a.size(), RAD_I8, AR, K);
     c.t[1] = dense2(H.asc.data(), H.asc.size() * 4, RAD_F32, AR, K / AG);
-    c.t[2] = tabt(wj, 0, RAD_U4, ne0);
-    c.t[3] = tabt(sj, 0, RAD_F8E4M3, ne0);
+    c.t[2] = tabt(wj, 0, R3D_W4NL_DTW, ne0);
+    c.t[3] = tabt(sj, 0, R3D_W4NL_DTS, ne0);
     c.t[4] = vec1(H.sorted.data(), (size_t)T * 4, RAD_I32, T);
     c.t[5] = vec1(H.off.data(), (size_t)(NE + 1) * 4, RAD_I32, NE + 1);
-    c.t[6] = tabt(wj, 1, RAD_U4, ne1);
-    c.t[7] = tabt(sj, 1, RAD_F8E4M3, ne1);
+    c.t[6] = tabt(wj, 1, R3D_W4NL_DTW, ne1);
+    c.t[7] = tabt(sj, 1, R3D_W4NL_DTS, ne1);
     c.t[8] = dense2(hy.data(), hy.size() * 2, RAD_BF16, T, N);
     c.t[9] = RadTensor{};   // split absent
     return 0;

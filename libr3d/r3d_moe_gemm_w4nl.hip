@@ -32,6 +32,10 @@ namespace {
 constexpr int kThreads = 256;           // eight waves
 constexpr int kWaves   = kThreads / kWave;
 constexpr int kGroup   = 128;           // a scale block: one k tile, eight wmma steps
+/* The joined blobs' stored dtypes: plugin-private, so a harness that stacks the experts does not size
+ * them as the codes' or the scale' own (libhalo's moe rows do the same). */
+constexpr uint32_t kDtW4nlW = RAD_DT_PLUGIN_BASE + 32;
+constexpr uint32_t kDtW4nlS = RAD_DT_PLUGIN_BASE + 33;
 constexpr int kPitch   = 33;            // dwords a staged row: 33 mod 32 = 1, bank-free
 
 
@@ -168,7 +172,7 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4nl_kernel(
 extern "C" {
 
 /* moe_gemm_q dtype w4nl64a8i8h / w4nl32a8i8h. The weight tables are joined blobs behind a
- * pointer array (stride[0] == 0, the engine's form); the stacked form is refused. */
+ * pointer array (stride[0] == 0, the engine's form) or stacked entry after entry (kbench's). */
 int r3d_rad_moe_gemm_w4nl(const RadArgs* a, RadStream s)
 {
     R3dMoeCall c;
@@ -192,21 +196,44 @@ int r3d_rad_moe_gemm_w4nl(const RadArgs* a, RadStream s)
         return R3D_NO(RAD_E_SHAPE);
 
     const long long n_even = (c.n_expert + 1) / 2, n_odd = c.n_expert / 2;
+    /* A joined blob's size: what rad_planes_layout stored for one expert. A stacked table
+     * (stride[0] != 0, the harness's form) strides by it; a pointer array needs no stride. */
+    auto blob_bytes = [&](bool scale) -> long long {
+        RadEncoding e{};
+        e.n_planes = 2;
+        e.plane[0].kind = RAD_PLANE_TILED; e.plane[1].kind = scale ? RAD_PLANE_TILED : RAD_PLANE_TABLE;
+        RadTensor pl[2] = {};
+        const int sel[2] = {0, 1};
+        pl[0].rank = 2; pl[0].shape[0] = c.N;
+        pl[1].rank = 2; pl[1].shape[0] = 1;
+        if (scale) {
+            pl[0].dtype = RAD_F8E4M3; pl[0].shape[1] = c.K / grp;
+            pl[1].dtype = RAD_F32; pl[1].shape[1] = 1;
+        } else {
+            pl[0].dtype = RAD_U4; pl[0].shape[1] = c.K;
+            pl[1].dtype = RAD_F32; pl[1].shape[1] = 16;
+        }
+        RadPlanesEntry en[RAD_ENC_MAX_PLANES];
+        return (long long)rad_planes_plan(&e, sel, pl, 2, en);
+    };
     auto tab = [&](const RadTensor* t, uint32_t want, long long n, R3dTab* o) -> int {
         if (!t || !t->data || t->rank < 2 || t->shape[0] < n) return R3D_NO(RAD_E_SHAPE);
         if (t->dtype != want) return R3D_NO(RAD_E_DTYPE);
-        if (t->stride[0] != 0) return R3D_NO(RAD_E_STRIDE);
         o->tab = (const void* const*)t->data; o->s0 = 0; o->ld = 0;
+        if (t->stride[0] == 0) return RAD_OK;
+        const long long b = blob_bytes(want == kDtW4nlS);
+        if (b <= 0) return R3D_NO(RAD_E_SHAPE);
+        o->s0 = (unsigned long long)b;
         return RAD_OK;
     };
     R3dMoeTabs tw;
-    rc = tab(c.w, RAD_U4, n_even, &tw.w[0]);
-    if (rc == RAD_OK) rc = tab(c.w_scale, RAD_F8E4M3, n_even, &tw.s[0]);
+    rc = tab(c.w, kDtW4nlW, n_even, &tw.w[0]);
+    if (rc == RAD_OK) rc = tab(c.w_scale, kDtW4nlS, n_even, &tw.s[0]);
     if (rc != RAD_OK) return rc;
     if (n_odd == 0) { tw.w[1] = tw.w[0]; tw.s[1] = tw.s[0]; }
     else {
-        rc = tab(c.w_odd, RAD_U4, n_odd, &tw.w[1]);
-        if (rc == RAD_OK) rc = tab(c.w_odd_scale, RAD_F8E4M3, n_odd, &tw.s[1]);
+        rc = tab(c.w_odd, kDtW4nlW, n_odd, &tw.w[1]);
+        if (rc == RAD_OK) rc = tab(c.w_odd_scale, kDtW4nlS, n_odd, &tw.s[1]);
         if (rc != RAD_OK) return rc;
     }
     const int a_ld = (int)c.a->stride[0], as_ld = (int)c.a_scale->stride[0];
@@ -283,7 +310,10 @@ int r3d_layout_moe_w4nl(const RadParam* p, int n_p, int operand, const RadEncodi
 {
     if (n < 2) return RAD_E_UNSUPPORTED;
     const int rc = moe_w4nl_check(p, n_p, operand, enc, sel, pl, n);
-    return rc != RAD_OK ? rc : rad_planes_layout(enc, sel, pl, n, out);
+    if (rc != RAD_OK) return rc;
+    const int lr = rad_planes_layout(enc, sel, pl, n, out);
+    if (lr == RAD_OK) out->dtype = (operand == 2 || operand == 6) ? kDtW4nlW : kDtW4nlS;
+    return lr;
 }
 
 int r3d_relayout_moe_w4nl(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
