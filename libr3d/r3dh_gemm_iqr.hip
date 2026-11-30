@@ -37,6 +37,7 @@
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cstdio>
+extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs*, RadStream);   /* r3dh_gated_quant.hip */
 
 namespace {
 
@@ -452,8 +453,52 @@ int iqr_launch(const RadArgs* a, RadStream stream) {
 #undef R3DH_IQR_F
     return R3DH_NO(RAD_E_UNSUPPORTED);
 }
+
+/* gemm_nt_q_gated at i8a8h over an IQR [2n, K] gate_up plane: [0] a [1] a_scale [2] b [3] b_scale
+ * [4] q [5] scale [6] out_bf16. The GEMM into the op's scratch ([M, 2n] bf16), then
+ * gated_had_quant_i8g over it: the pair the op is defined as (libr4d folds the quantiser into the
+ * GEMM's epilogue, saving the launch and the [M, 2n] round trip). */
+int gated_launch(const RadArgs* a, RadStream stream) {
+    const RadTensor* q = r3dh_opt(a, 4);
+    const RadTensor* sc = r3dh_opt(a, 5);
+    const RadTensor* yb = r3dh_opt(a, 6);
+    const RadTensor* b = r3dh_opt(a, 2);
+    const RadTensor* x = r3dh_opt(a, 0);
+    if (!q || !sc || !b || !x || b->rank != 2 || x->rank < 2) return R3DH_NO(RAD_E_INVAL);
+    const long long M = x->shape[0], N = b->shape[0];
+    if (M < 1 || N % 256) return R3DH_NO(RAD_E_SHAPE);
+    if (!a->scratch || a->scratch_bytes < align256(M * N * 2)) return R3DH_NO(RAD_E_SCRATCH);
+    RadTensor y{};
+    y.data = a->scratch;
+    y.dtype = RAD_BF16;
+    y.rank = 2;
+    y.shape[0] = M;
+    y.shape[1] = N;
+    y.stride[0] = N;
+    y.stride[1] = 1;
+    RadTensor t[5] = { a->t[0], a->t[1], a->t[2], a->t[3], y };
+    RadArgs g = *a;
+    g.t = t;
+    g.n_t = 5;
+    int rc = iqr_launch(&g, stream);
+    if (rc != RAD_OK) return rc;
+    RadTensor u[4] = { y, *q, *sc, RadTensor{} };
+    if (yb) u[3] = *yb;
+    RadArgs h = *a;
+    h.t = u;
+    h.n_t = yb ? 4 : 3;
+    h.scratch = nullptr;
+    h.scratch_bytes = 0;
+    return r3dh_rad_gated_had_quant_i8g(&h, stream);
+}
 }  // namespace
 
 extern "C" int r3dh_rad_gemm_iqr_m64(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
 extern "C" int r3dh_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
 extern "C" int64_t r3dh_rad_gemm_iqr_scratch(const RadArgs*) { return 0; }
+extern "C" int r3dh_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) { return gated_launch(a, s); }
+extern "C" int64_t r3dh_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
+    const long long M = r3dh_geti_or(a, "M", 0), N = r3dh_geti_or(a, "N", 0);
+    if (M < 1 || N < 2) return 0;
+    return (int64_t)align256(M * N * 2);
+}

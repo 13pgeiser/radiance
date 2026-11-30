@@ -2121,6 +2121,7 @@ static const RadKernelInfo kKernels[] = {
     r3d_i8_gemm::packed,
     r3d_i8_gemm::iqr_m64,
     r3d_i8_gemm::iqr_tiled,
+    r3d_i8_gemm::iqr_gated_m16,
 #endif
 
 { "ministral_rope_h64_bf16", "ministral_rope", "attn",

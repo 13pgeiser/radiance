@@ -142,7 +142,8 @@ static bool is_expert_iqr_row(const char* name) {
  * a layout hook set; none runs on canonical operands. */
 static bool is_dense_iqr_row(const char* name) {
     return name && (!std::strcmp(name, "gemm_nt_q_iqr") || !std::strcmp(name, "gemm_nt_q_iqr_m64") ||
-                    !std::strcmp(name, "gemm_nt_q_iqr_tiled"));
+                    !std::strcmp(name, "gemm_nt_q_iqr_tiled") ||
+                    !std::strcmp(name, "gemm_nt_q_gated_iqr_m16"));
 }
 
 static bool is_head_iqr_row(const char* name) {

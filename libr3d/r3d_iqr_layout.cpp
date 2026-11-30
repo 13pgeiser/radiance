@@ -118,6 +118,24 @@ extern "C" int r3d_shape_gemm_iqr(const RadParam* params, int count, int operand
     return RAD_OK;
 }
 
+/* gemm_nt_q_gated over an IQR gate_up weight: the GEMM's operands 0-3, then q [M, N/2] i8 and scale [M, N/256] f32 (one scale a 128-column group of the gated width); out_bf16 absent. */
+extern "C" int r3d_shape_gemm_iqr_gated(const RadParam* params, int count, int operand, RadOpdDesc* output) {
+    if (!output || operand < 0 || operand > 6) return RAD_E_INVAL;
+    if (operand <= 3) return r3d_shape_gemm_iqr(params, count, operand, output);
+    const int64_t rows = rad_param_geti(params, count, "M", 0);
+    const int64_t columns = rad_param_geti(params, count, "N", 0);
+    const int64_t reduction = rad_param_geti(params, count, "K", 0);
+    if (rows < 1 || rows > 16 || columns < 256 || columns % 256 || reduction < 256 || reduction % 256) return RAD_E_SHAPE;
+    *output = RadOpdDesc{};
+    output->idx_const = -1;
+    if (operand == 6) { output->flags = RAD_OPD_F_ABSENT; return RAD_OK; }
+    output->rank = 2;
+    output->dtype = operand == 4 ? RAD_I8 : RAD_F32;
+    output->shape[0] = rows;
+    output->shape[1] = operand == 4 ? columns / 2 : columns / 256;
+    return RAD_OK;
+}
+
 extern "C" int r3d_rad_layout_iqr(const RadParam* params, int count, int operand,
     const RadEncoding* encoding, const int* selected, const RadTensor* planes,
     int plane_count, RadLayout* output) {

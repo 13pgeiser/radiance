@@ -113,5 +113,22 @@ inline constexpr RadKernelInfo iqr_tiled{
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_TILED, iqr_tiled_constraints, std::size(iqr_tiled_constraints), nullptr, 0, nullptr,
     nullptr, nullptr, r3dh_rad_gemm_iqr_tiled, r3dh_rad_gemm_iqr_scratch, r3dh_rad_layout_iqr, r3dh_rad_relayout_iqr,
     r3d_shape_gemm_iqr, r3dh_rad_unrelayout_iqr};
+extern "C" int r3dh_rad_gemm_iqr_gated(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_gemm_iqr_gated_scratch(const RadArgs*);
+extern "C" int r3d_shape_gemm_iqr_gated(const RadParam*, int, int, RadOpdDesc*);
+inline constexpr RadConstraint iqr_gated_m16_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 16},
+    {"K", RAD_C_GE, 256}, {"K", RAD_C_DIV, 256}, {"N", RAD_C_GE, 256}, {"N", RAD_C_DIV, 256},
+    {"act", RAD_C_IN, 0, "silu"}};
+inline constexpr RadKernelInfo iqr_gated_m16{
+    "gemm_nt_q_gated_iqr_m16", "gemm_nt_q_gated", "gemm",
+    "TWO LAUNCHES behind one op, as libhalo's gemm_iqr_gated: gemm_nt_q_iqr_m64's kernel over a gate_up weight in the lane-segment layout into the op's scratch ([M, N] bf16), then "
+    "gated_had_quant_i8g over the product (libhalo's group-128 kernel at any n = N/2); libr4d folds the quantiser into the GEMM epilogue, neither libhalo nor libr3d has a fused kernel",
+    "M <= 16, K a multiple of 256, N (gate rows then up rows) a multiple of 256 and of the trellis run, dtype i8a8h, group 128, act silu",
+    "the IQR GEMM row's operands (i8 A with an f32 scale per (row, 128 K), the weight in the stored form tagged r3dh.iqr.w), an i8 q [M, N/2] with an f32 scale per (row, 128) and an optional bf16 "
+    "product; the pair's bytes by construction",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, iqr_gated_m16_constraints, std::size(iqr_gated_m16_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_iqr_gated, r3dh_rad_gemm_iqr_gated_scratch, r3dh_rad_layout_iqr, r3dh_rad_relayout_iqr,
+    r3d_shape_gemm_iqr_gated, r3dh_rad_unrelayout_iqr};
 #endif
 }
