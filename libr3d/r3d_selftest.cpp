@@ -6427,6 +6427,111 @@ static void check_rms_had_numerics() {
 #endif
 }
 
+/* ---- attn_decode_h128_gqa4_bf16kv, by value against libref's attn_paged -----------------------------
+ * libhalo's windowed gqa 4 decode over the bf16 cache; the window is a launch argument. Window 0
+ * (full attention) and window 2048 at context 4096 (the first 2048 keys must drop out), at q_len 1
+ * and 8. libref's attn_paged is a HOST kernel, so it gets host copies of the same operand values. A
+ * kernel that ignored the window would attend over all 4096 keys and miss the 2e-2 tolerance. */
+static void check_attn_decode_h128_gqa4() {
+    std::printf("== attn_decode_h128_gqa4_bf16kv (window 0 and 2048), by value against libref\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "attn_decode_h128_gqa4_bf16kv")) k = r;
+    }
+    if (!k || !k->launch) { fail("attn_decode_h128_gqa4_bf16kv: the row or its launch is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* r = ra(i);
+        if (r && r->op && !std::strcmp(r->op, "attn_paged") && r->launch) rk = r;
+    }
+    if (!rk) { skip("the reference declares no attn_paged launch"); dlclose(h); return; }
+
+    struct Case { long long window, q_len, ctx; };
+    const Case cases[] = { { 0, 1, 4096 }, { 0, 8, 4096 }, { 2048, 1, 4096 }, { 2048, 8, 4096 } };
+    const long long hd = 128, gqa = 4, nkv = 2, nh = nkv * gqa, bs = 16;
+    for (const Case& c : cases) {
+        const long long ql = c.q_len, ctx = c.ctx, nb = ctx / bs;
+        uint32_t seed = 0x9E37u + (uint32_t)(c.window + ql * 7);
+        auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+        auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+        std::vector<uint16_t> q((size_t)(ql * nh * hd)), kv((size_t)(nb * nkv * bs * 2 * hd));
+        for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+        for (auto& v : kv) v = f32_to_bf16(draw(1.0f));
+        std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+        for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);
+        std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", gqa),
+                                    pi("block_size", bs), pi("causal", 1), pi("window", c.window),
+                                    pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
+                                    ps("q_dtype", "bf16"), ps("kv_dtype", "bf16"),
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 / std::sqrt((double)hd) } };
+        char what[128];
+        std::snprintf(what, sizeof(what), "attn_decode_h128_gqa4_bf16kv, window %lld, q_len %lld, context %lld",
+                      c.window, ql, ctx);
+        RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+        if (bytes <= 0) { fail("%s: the scratch hook gives %lld bytes", what, bytes); continue; }
+        auto qt = [&](void* d) {
+            RadTensor t{};
+            t.data = d; t.dtype = RAD_BF16; t.rank = 3;
+            t.shape[0] = ql; t.shape[1] = nh; t.shape[2] = hd;
+            t.stride[0] = nh * hd; t.stride[1] = hd; t.stride[2] = 1;
+            return t;
+        };
+        auto kt = [&](void* d) {
+            RadTensor t{};
+            t.data = d; t.dtype = RAD_BF16; t.rank = 4;
+            t.shape[0] = nb; t.shape[1] = nkv; t.shape[2] = bs; t.shape[3] = 2 * hd;
+            t.stride[0] = nkv * bs * 2 * hd; t.stride[1] = bs * 2 * hd; t.stride[2] = 2 * hd; t.stride[3] = 1;
+            return t;
+        };
+        Dev dv;
+        RadTensor td[8] = {};
+        td[0] = qt(dv.put(q.data(), q.size() * 2));
+        td[1] = kt(dv.put(kv.data(), kv.size() * 2));
+        td[2] = dense(dv.put(bt.data(), bt.size() * 4), RAD_I32, 1, nb);
+        td[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+        td[7] = qt(dv.put(nullptr, q.size() * 2));
+        std::vector<uint16_t> hq = q, hkv = kv, hout(q.size(), 0);
+        std::vector<int32_t> hbt = bt, hsu = su;
+        RadTensor th[8] = {};
+        th[0] = qt(hq.data());
+        th[1] = kt(hkv.data());
+        th[2] = dense(hbt.data(), RAD_I32, 1, nb);
+        th[3] = vec(hsu.data(), RAD_I32, 1);
+        th[7] = qt(hout.data());
+        RadArgs a1{ td, 8, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        a1.scratch = dv.put(nullptr, (size_t)bytes);
+        a1.scratch_bytes = bytes;
+        const int ret = k->launch(&a1, nullptr);
+        hipDeviceSynchronize();
+        if (ret != 0) { fail("%s: the row returned %d", what, ret); continue; }
+        RadArgs a2{ th, 8, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rret = rk->launch(&a2, nullptr);
+        if (rret != 0) { fail("%s: the reference returned %d", what, rret); continue; }
+        std::vector<uint16_t> got(q.size());
+        hipMemcpy(got.data(), td[7].data, got.size() * 2, hipMemcpyDeviceToHost);
+        std::vector<double> ref;
+        for (uint16_t v : hout) ref.push_back(bf16_to_f32(v));
+        compare(what, ref, got, 5e-3);
+    }
+    dlclose(h);
+#endif
+}
+
 /* ---- attn_paged decode over the int8 cache at head_dim 256, by value -----------------------------
  * The rows attn_decode_h256_gqa{6,8}_i8 against a host mirror of the reference (scores and sums in
  * double; a value is its int8 code times its f16 scale, K's then V's, as libref's kv_i8_scale reads
@@ -7988,6 +8093,7 @@ int main(int argc, char** argv) {
         check_gemm_nt_bias_numerics();
         check_rope_mc_numerics();
         check_attn_vit_h72_numerics();
+        check_attn_decode_h128_gqa4();
         check_rope_axial_numerics();
     check_attn_depth();
     check_attn_decode_h256_i8();
