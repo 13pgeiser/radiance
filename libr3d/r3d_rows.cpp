@@ -2422,7 +2422,7 @@ static const RadKernelInfo kKernels[] = {
   "bf16 qkv in place, i32 positions, fp32 angles",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRope), NOTUNE,
-  nullptr, nullptr, r3d_rad_rope, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
+  r3d_rad_rope_init, r3d_rad_rope_fini, r3d_rad_rope, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
 
 /* rope under its row-form name (libr4d's rope_rows): the same launch. */
 { "rope_rows_bf16", "rope_rows", "attn",
@@ -2432,7 +2432,7 @@ static const RadKernelInfo kKernels[] = {
   "bf16 qkv in place, i32 positions, fp32 angles",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRope), NOTUNE,
-  nullptr, nullptr, r3d_rad_rope, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
+  r3d_rad_rope_init, r3d_rad_rope_fini, r3d_rad_rope, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
 
 { "rope_table_f32", "rope_table", "attn",
   "the cos/sin plane the fused prologue reads, at each position's own row",
@@ -2453,7 +2453,7 @@ static const RadKernelInfo kKernels[] = {
   "bf16 qkv in place, i32 positions, fp32 angles from the reference's ladder (double pow narrowed once)",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRopeMc), NOTUNE,
-  nullptr, nullptr, r3d_rad_rope_mc, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
+  r3d_rad_rope_mc_init, r3d_rad_rope_fini, r3d_rad_rope_mc, r3d_rope_scratch, nullptr, nullptr, r3d_shape_rope },
 
 { "kv_store_bf16", "kv_store", "attn",
   "K and V into a paged cache at the slot mapping, bf16 to bf16",

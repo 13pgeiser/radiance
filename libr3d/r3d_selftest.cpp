@@ -4363,6 +4363,76 @@ static void check_rope_numerics() {
 #endif
 }
 
+/* ---- rope, the per-instance ladder: a launch that reads the table init built must write the very
+ * bytes of a launch that builds the ladder into scratch (instance null). Same operands, same
+ * params; neox and gptj, the three ladders, a partial rotary_dim, and the multi-component row. A
+ * row whose init returns no instance (nothing cached) fails here, since the point is the cache. */
+static void check_rope_cache_numerics() {
+    std::printf("== rope, cached ladder against the per-launch ladder\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: rope is not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    struct Case { const char* row; const char* mode; const char* lad; long long rot; };
+    const Case cases[] = {
+        { "rope_bf16", "neox", nullptr, 64 },     { "rope_bf16", "neox", "rotary", 32 },
+        { "rope_bf16", "neox", "head", 32 },      { "rope_bf16", "gptj", nullptr, 64 },
+        { "rope_bf16", "gptj", "head", 32 },      { "rope_rows_bf16", "neox", "head", 32 },
+        { "rope_mc_bf16", "mrope", nullptr, 64 }, { "rope_mc_bf16", "imrope", "head", 32 },
+    };
+    const long long M = 37, hd = 64, n_head = 4, nkv = 2;
+    const long long width = (n_head + 2 * nkv) * hd;
+    int nc = 0, nfail = 0;
+    for (const Case& c : cases) {
+        const RadKernelInfo* k = nullptr;
+        for (int i = 0; i < rows() && !k; ++i) {
+            const RadKernelInfo* r = row_at(i);
+            if (r && r->name && !std::strcmp(r->name, c.row)) k = r;
+        }
+        char what[128];
+        std::snprintf(what, sizeof(what), "%s %s ladder %s rotary_dim %lld", c.row, c.mode,
+                      c.lad ? c.lad : "absent", c.rot);
+        if (!k || !k->init || !k->fini || !k->launch) { fail("%s: row or its init is missing", what); ++nfail; continue; }
+        std::vector<uint16_t> x((size_t)(M * width));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16((float)(((long long)(i * 7) % 23) - 11) / 5.0f);
+        std::vector<int32_t> pos((size_t)M);
+        for (long long m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)(m * 131 % 4093);
+        std::vector<RadParam> p = { pi("M", M), pi("head_dim", hd), pi("n_head", n_head),
+                                    pi("n_head_kv", nkv),
+                                    RadParam{ "theta", RAD_P_F64, 0, 0, nullptr, 10000.0 },
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, 1.0 },
+                                    ps("mode", c.mode), pi("rotary_dim", c.rot) };
+        if (c.lad) p.push_back(ps("ladder", c.lad));
+        Dev dv;
+        void* dx[2] = { dv.put(x.data(), x.size() * 2), dv.put(x.data(), x.size() * 2) };
+        void* dp = dv.put(pos.data(), pos.size() * 4);
+        void* rsc = dv.put(nullptr, 4096);
+        void* inst = nullptr;
+        const int irc = k->init(p.data(), (int)p.size(), 0, 1, &inst);
+        int rc[2] = { 1, 1 };
+        for (int w = 0; w < 2; ++w) {   /* 0: no instance (scratch ladder), 1: the cached ladder */
+            RadTensor t[2] = { dense(dx[w], RAD_BF16, M, width), vec(dp, RAD_I32, M) };
+            RadArgs a{ t, 2, p.data(), (int)p.size(), rsc, 4096, w ? inst : nullptr, 0, 1 };
+            rc[w] = k->launch(&a, nullptr);
+            hipDeviceSynchronize();
+        }
+        std::vector<uint16_t> g0(x.size()), g1(x.size());
+        hipMemcpy(g0.data(), dx[0], g0.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(g1.data(), dx[1], g1.size() * 2, hipMemcpyDeviceToHost);
+        k->fini(inst);
+        if (irc != RAD_OK || !inst) fail("%s: init returned %d, instance %s", what, irc, inst ? "set" : "null");
+        else if (rc[0] != 0 || rc[1] != 0) fail("%s: launches returned %d, %d", what, rc[0], rc[1]);
+        else if (std::memcmp(g0.data(), g1.data(), g0.size() * 2) != 0) fail("%s: cached and per-launch bytes differ", what);
+        else { ++nc; continue; }
+        ++nfail;
+    }
+    if (nfail) fail("rope cache: %d of %d cases failed", nfail, nc + nfail);
+    else ok("rope cache: %d cases byte-identical to the per-launch ladder", nc);
+#endif
+}
+
 /* ---- rope_table, by value ----------------------------------------------------------------------
  * The cos/sin plane each position writes at its own row. A host mirror evaluates the same f32
  * ladder and sincos; a position outside the table writes nothing, so those rows keep a sentinel.
@@ -7171,6 +7241,7 @@ int main(int argc, char** argv) {
         check_moe_w4nl_numerics();
         check_conv_numerics();
         check_rope_numerics();
+        check_rope_cache_numerics();
         check_rope_table_numerics();
         check_index_ops_numerics();
         check_prefetch_numerics();
