@@ -2034,6 +2034,15 @@ static const RadConstraint cAttnDecodeH256G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+/* attn_prefill_h256_gqa{6,8}_i8: libhalo's cAttnPrefillI8 and cAttnPrefillH256G8I8: causal, no q_len bound. */
+static const RadConstraint cAttnPrefillH256G6I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH256G8I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
 /* attn_decode_ghq_h256_gqa{6,8}_i8: the plain rows' geometry plus gate_had_quant_i8g's
  * sigmoid-only group-128 quantiser. */
 static const RadConstraint cAttnDecodeGhqH256G6I8[] = {
@@ -2123,6 +2132,7 @@ static const RadKernelInfo kKernels[] = {
     r3d_i8_gemm::packed,
     r3d_i8_gemm::iqr_m64,
     r3d_i8_gemm::iqr_tiled,
+    r3d_i8_gemm::iqr_gated_m16,
 #endif
 
 { "ministral_rope_h64_bf16", "ministral_rope", "attn",
@@ -3741,6 +3751,24 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G8I8), NOTUNE,
   nullptr, nullptr, r3d_rad_attn_decode_h256_gqa8_i8, r3d_rad_attn_decode_h256_gqa8_i8_scratch, nullptr, nullptr,
+  r3d_shape_attn_paged_i8 },
+
+{ "attn_prefill_h256_gqa6_i8", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 6 queries per kv head, paged block 16, varlen; libhalo's body, split-KV when the grid is small and the scratch holds the partials",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G6I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_prefill_h256_i8, r3d_rad_attn_prefill_h256_i8_scratch, nullptr, nullptr,
+  r3d_shape_attn_paged_i8 },
+
+{ "attn_prefill_h256_gqa8_i8", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 8 queries per kv head, paged block 16, varlen; the same body as attn_prefill_h256_gqa6_i8 at gqa 8",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G8I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_prefill_h256_gqa8_i8, r3d_rad_attn_prefill_h256_gqa8_i8_scratch, nullptr, nullptr,
   r3d_shape_attn_paged_i8 },
 
 { "attn_decode_ghq_h256_gqa6_i8", "attn_paged_gate_had_quant", "attn",
