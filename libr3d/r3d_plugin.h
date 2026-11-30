@@ -471,7 +471,7 @@ int r3d_rad_gemm_nt_q_fp8_tiled_alu(const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_w2a8_tiled  (const RadArgs* a, RadStream s);
 extern "C" int r3d_layout_gemm_q_fp8_weight(const RadParam*, int, int, const RadEncoding*,
                                             const int*, const RadTensor*, int, RadLayout*);
-/* IQ8R's joined scale pair as one row-major bf16 product plane; gemm_nt_q_iq8r_m64 and the tiled 18c row. */
+/* IQ8R's joined scale pair as one row-major bf16 product plane; the libhalo IQ8R rows use their own hooks. */
 extern "C" int r3d_layout_gemm_q_iq8r_weight(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 
 /* --- r3d_gemm_mxfp4a8.hip: the OCP-MXFP4 weight against the fp8 activation, both heights. The
@@ -499,7 +499,7 @@ extern "C" int r3d_relayout_logits_head(const RadParam*, int, int, const RadEnco
                                         const RadTensor*, int, void*, int64_t);
 extern "C" int r3d_relayout_gemm_q_fp8_weight(const RadParam*, int, int, const RadEncoding*,
                                               const int*, const RadTensor*, int, void*, int64_t);
-/* IQ8R's joined scale pair as one row-major bf16 product plane; gemm_nt_q_iq8r_m64 and the tiled 18c row. */
+/* IQ8R's joined scale pair as one row-major bf16 product plane; the libhalo IQ8R rows use their own hooks. */
 extern "C" int r3d_relayout_gemm_q_iq8r_weight(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int r3d_relayout_gemm_nt_q_w2a8(const RadParam*, int, int, const RadEncoding*,
                                            const int*, const RadTensor*, int, void*, int64_t);

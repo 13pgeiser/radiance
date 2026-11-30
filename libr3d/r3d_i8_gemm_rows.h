@@ -58,7 +58,7 @@ inline constexpr RadKernelInfo halo_iq8r_m16{
     "accumulating in int32 over a 256-K scale block (two 128-K units) and folding once; at one row tile a "
     "GEMV with its own split law",
     "group 256, dtype i8a8h, M <= 64, K a multiple of 256, N a multiple of 16; the weight in the stored form "
-    "this row's relayout hook writes; outranks gemm_nt_q_iq8r_m64",
+    "this row's relayout hook writes",
     "I8 a row-major with an f32 scale per (row, 256 of K) (had_quant_act_i8g's at group 256), the rotated I8 "
     "weight in the 64-byte fragment order with a bf16 scale per (row, 256 of K) tile-major (the product of "
     "IQ8R's two levels), bf16 y; the 256-K sub-sum is an exact int32, folded once as quant_dot's",
@@ -74,7 +74,7 @@ inline constexpr RadKernelInfo halo_iq8r_tiled{
     "tiles a 256-K scale block and one fold per block; up to 64 rows the narrow kernel, as libhalo's launch",
     "group 256, dtype i8a8h, any M, K a multiple of 256, N a multiple of 128; the weight in the stored form "
     "this row's relayout hook writes; ranks below gemm_nt_q_iq8r_halo_m16 (65 against 70) so M <= 64 runs "
-    "there, and above gemm_nt_q_iq8r_tiled (60)",
+    "there",
     "as gemm_nt_q_iq8r_halo_m16: I8 a with an f32 scale per (row, 256 of K), the weight in libhalo's stored "
     "form, bf16 y",
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 5, halo_iq8r_tiled_constraints, std::size(halo_iq8r_tiled_constraints), nullptr, 0, nullptr,
