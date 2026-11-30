@@ -1,3 +1,4 @@
+/* Ported from libhalo/halo_emit.h minus its dispatch log (lines 25-29, 46-49), the halo_ -> r3dh_ rename otherwise verbatim. */
 /* Derived from libr4d/r4d_emit.h by the libhalo rename transform (2026-10-26);
  * see libhalo/README.md. Op schemas, row names and stored weight layouts are
  * shared with libr4d by design. Everything else in this file is libhalo's own
@@ -8,7 +9,7 @@
 // slot's bytes without conversion, so a `long long` passed for a `uint32_t` parameter would fill a
 // four-byte slot with eight bytes and corrupt every later argument. r3dh_emit takes the kernel
 // typed, converts every argument to its declared parameter type, and checks the arity at compile
-// time. It also traces each dispatch under RAD_HALO_TRACE and feeds r3dh_record_dispatches (halo.h).
+// time. It also traces each dispatch under RAD_R3DH_TRACE and feeds r3dh_record_dispatches (halo.h).
 
 #ifndef R3DH_EMIT_H
 #define R3DH_EMIT_H
@@ -22,11 +23,6 @@
 #include "rad_abi.h"
 #include "r3dh_args.h"
 
-/* r3dh_record_dispatches' log (r3dh_rows.cpp): while `r3dh_dispatch_log` is set, each launch appends
- * its function and counts it in `r3dh_dispatch_n`, which may run past `r3dh_dispatch_cap`. */
-extern const void** r3dh_dispatch_log;
-extern int          r3dh_dispatch_cap;
-extern int          r3dh_dispatch_n;
 
 /* `func` is the kernel's host stub; for a template, the instantiation's own symbol. */
 template <class... P, class... A>
@@ -43,10 +39,6 @@ inline int r3dh_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 blo
     }, vals);
     params[sizeof...(P)] = nullptr;
 
-    if (r3dh_dispatch_log) {
-        if (r3dh_dispatch_n < r3dh_dispatch_cap) r3dh_dispatch_log[r3dh_dispatch_n] = func;
-        ++r3dh_dispatch_n;
-    }
     /* Trace the dispatch before submitting it: a fault inside the driver leaves only this frame,
      * with the geometry in reused registers and the kernel a stub address. An `emit` with no
      * `ret` after it is the faulting dispatch; flushed because the fault may be next. Each line is

@@ -1,3 +1,6 @@
+/* Ported from libhalo/halo_chain.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
+ * on its own. libhalo's paged decode is libr4d's ported to the gfx11 wave matrix and checked
+ * against libref on gfx1151 (rad-kbench); it compiles for gfx11-generic unchanged. */
 /* Derived from libr4d/r4d_chain.h by the libhalo rename transform (2026-10-26);
  * see libhalo/README.md. Op schemas, row names and stored weight layouts are
  * shared with libr4d by design. Everything else in this file is libhalo's own

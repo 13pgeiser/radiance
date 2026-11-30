@@ -2035,8 +2035,3 @@ extern "C" void r3dh_moe_gemm_pin_down_tile(int pin) { g_moe_down_tile_pin = pin
 extern "C" void r3dh_moe_gemm_pin_down_dec(int pin) {
     g_moe_down_dec_pin = pin < (int)kMoeDownDecMaxG ? pin : (int)kMoeDownDecMaxG;
 }
-
-/* libr3d: the dispatch log r3dh_emit.h declares (libhalo keeps it in its row table; nothing sets it here). */
-const void** r3dh_dispatch_log = nullptr;
-int          r3dh_dispatch_cap = 0;
-int          r3dh_dispatch_n   = 0;
