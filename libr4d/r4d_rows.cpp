@@ -2121,6 +2121,50 @@ static const RadOperandSpec oMlaAttnPaged[] = { { "q", RAD_OPD_IN, 0 },
                                                 { "cu_seqlens", RAD_OPD_IN, 0 },
                                                 { "gate", RAD_OPD_IN, 1 },
                                                 { "out", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pMlaExpandPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
+                                                P_INT("rope_dim"), P_INT("block_size"), P_INT("n_seq"),
+                                                P_INT("slots"), P_INTO("offset"), P_STR("dtype") };
+static const RadOperandSpec oMlaExpandPaged[] = { { "kv", RAD_OPD_IN, 0 },
+                                                 { "block_table", RAD_OPD_IN, 0 },
+                                                 { "seqused", RAD_OPD_IN, 0 },
+                                                 { "kv_b", RAD_OPD_WEIGHT, 0 },
+                                                 { "out", RAD_OPD_OUT, 0 },
+                                                 { "offset", RAD_OPD_IN, 0 },
+                                                 { "extent", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pMlaGateSlice[] = { P_INT("M"), P_INT("heads"), P_INT("in_dim"),
+                                              P_STR("dtype") };
+static const RadOperandSpec oMlaGateSlice[] = { { "x", RAD_OPD_IN, 0 },
+                                               { "gate", RAD_OPD_IN, 1 },
+                                               { "out", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pMlaQPack[] = { P_INT("M"), P_INT("heads"), P_STR("dtype") };
+static const RadOperandSpec oMlaQPack[] = { { "q_nope", RAD_OPD_IN, 0 },
+                                            { "q_rope", RAD_OPD_IN, 0 },
+                                            { "out", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pMlaExpandRows[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
+                                               P_INT("rope_dim"), P_INT("block_size"), P_INT("n_seq"),
+                                               P_INT("slots"), P_STR("dtype") };
+static const RadOperandSpec oMlaExpandRows[] = { { "x", RAD_OPD_IN, 0 },
+                                                 { "kv_b", RAD_OPD_WEIGHT, 0 },
+                                                 { "cu", RAD_OPD_IN, 0 },
+                                                 { "out", RAD_OPD_OUT, 0 },
+                                                 { "pages", RAD_OPD_OUT, 1 } };
+static const RadParamSpec pAttnPartial[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
+                                             P_INT("block_size"), P_INT("n_seq"), P_INT("causal"),
+                                             P_F64O("scale"), P_STR("dtype") };
+static const RadOperandSpec oAttnPartial[] = { { "q", RAD_OPD_IN, 0 },
+                                               { "kv", RAD_OPD_IN, 0 },
+                                               { "block_table", RAD_OPD_IN, 0 },
+                                               { "seqused", RAD_OPD_IN, 0 },
+                                               { "cu_seqlens", RAD_OPD_IN, 0 },
+                                               { "out", RAD_OPD_OUT, 0 } };
+static const RadParamSpec pAttnPartialMerge[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
+                                                 P_STR("dtype") };
+static const RadOperandSpec oAttnPartialMerge[] = { { "run", RAD_OPD_INOUT, 0 },
+                                                   { "block", RAD_OPD_IN, 0 } };
+static const RadParamSpec pAttnCombine[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oAttnCombine[] = { { "run", RAD_OPD_IN, 0 },
+                                              { "out", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oMlaAttn[] = { { "q", RAD_OPD_IN, 0 },
                                            { "kv", RAD_OPD_IN, 0 },
                                            { "bt", RAD_OPD_IN, 0 },
@@ -3702,6 +3746,37 @@ static const RadOpSchema kSchemas[] = {
            "Deterministic top-topk remote token selection union local sliding window to physical slots."),
     SCHEMA("mla_attn_sparse", pMlaAttnSparse, oMlaAttnSparse,
            "Sparse causal absorbed MLA MQA over physical KV slots with optional RoPE and sink offset."),
+    SCHEMA("mla_expand_paged", pMlaExpandPaged, oMlaExpandPaged,
+           "A block of the latent cache's rows through the sequence's table, expanded by kv_b into "
+           "the decompressed prefill's scratch page, page first ([pages, heads, block_size, 512], "
+           "one sequence slot per pages/n_seq pages): K = [K_nope 128 | rope 64 | 0 64], V = [V "
+           "128 | 0 128]; a row past the sequence's live rows or on a missing page expands to "
+           "zero, and the per-sequence block extent (clamp(seqused - offset, 0, M)) is written."),
+    SCHEMA("mla_gate_slice", pMlaGateSlice, oMlaGateSlice,
+           "The paged_store gate and rounding chain on the decompressed prefill's output row: its "
+           "first 128 columns, out = bf16(bf16(x) * bf16(sigmoid(bf16(gate[head])))); the gate "
+           "optional, the slice alone without it."),
+    SCHEMA("mla_q_pack", pMlaQPack, oMlaQPack,
+           "The decompressed prefill's query rows into the padded head layout [nope 128 | rope "
+           "64 | 0 64]: the score is the 192-wide dot, the pad columns zero."),
+    SCHEMA("mla_expand_rows", pMlaExpandRows, oMlaExpandRows,
+           "The step's own rows, still in the arch's row buffer (normed latent | rotated key), "
+           "through kv_b into the decompressed prefill's scratch page, page first, each "
+           "sequence's rows (cu_seqlens) into its own slot, a slot's pages pages/slots: K = "
+           "[K_nope 128 | rope 64 | 0 64], V = [V 128 | 0 128]; the optional pages table "
+           "([seq, pages], row pitch pages, the scratch's identity page table, entry (s, p) = "
+           "s * pages/slots + p) is written."),
+    SCHEMA("attn_partial", pAttnPartial, oAttnPartial,
+           "One segment of the decompressed chain's attention over a paged cache the segment reads "
+           "through its own block table: the step's chunk (the scratch page, causal over its first "
+           "rows) or one history block (non-causal); per-sequence visible lengths (seqused) and the "
+           "f32 O/m/l partial written. head_dim 256, one query per kv head, block 16."),
+    SCHEMA("attn_partial_merge", pAttnPartialMerge, oAttnPartialMerge,
+           "The decompressed chain's running f32 O/m/l table absorbs one segment's partial in place: "
+           "the online-softmax merge of the two m/l sets; block the same f32 O/m/l form."),
+    SCHEMA("attn_combine", pAttnCombine, oAttnCombine,
+           "The decompressed chain's final normalise: the running f32 O/m/l table to the bf16 "
+           "attention out, O / l rounded once."),
     SCHEMA("dsa_score", pDsaScore, oDsaScore,
            "Per-head ReLU of FP8 dot products, then signed head gates and scales; invalid history is -inf."),
     SCHEMA("dsa_pool", pDsaPool, oDsaPool,
@@ -4905,6 +4980,11 @@ static const RadConstraint cAttnPrefillH256Gqa2Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+
+static const RadConstraint cAttnPrefillH256G1Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 1), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Gemma 3 sliding window: head_dim 128, 2 queries per kv head (r4d_attn_paged_h128_gqa2w.hip).
  * window >= 1 only: window 0 at this geometry is the tuned full-attention pair above. Decode is
  * q_len <= 32 (q_len*gqa <= 64), prefill takes the rest. */
@@ -5721,6 +5801,55 @@ static const RadConstraint cMlaAttnSparse[] = { C_GE("M", 1),
                                                 C_GE("block_size", 1),
                                                 C_LE("block_size", 256),
                                                 C_IN("dtype", "bf16") };
+static const RadConstraint cMlaExpandPaged[] = { C_GE("M", 1),
+                                                 C_LE("M", 65535),
+                                                 C_GE("heads", 1),
+                                                 C_LE("heads", 64),
+                                                 C_EQ("latent_dim", 512),
+                                                 C_EQ("rope_dim", 64),
+                                                 C_GE("block_size", 1),
+                                                 C_LE("block_size", 256),
+                                                 C_IN("dtype", "bf16") };
+static const RadConstraint cMlaGateSlice[] = { C_GE("M", 1),
+                                               C_LE("M", 65535),
+                                               C_GE("heads", 1),
+                                               C_LE("heads", 64),
+                                               C_GE("in_dim", 128),
+                                               C_LE("in_dim", 512),
+                                               C_IN("dtype", "bf16") };
+static const RadConstraint cMlaQPack[] = { C_GE("M", 1),
+                                           C_LE("M", 65535),
+                                           C_GE("heads", 1),
+                                           C_LE("heads", 64),
+                                           C_IN("dtype", "bf16") };
+static const RadConstraint cMlaExpandRows[] = { C_GE("M", 1),
+                                                C_LE("M", 65535),
+                                                C_GE("heads", 1),
+                                                C_LE("heads", 64),
+                                                C_EQ("latent_dim", 512),
+                                                C_EQ("rope_dim", 64),
+                                                C_IN("dtype", "bf16") };
+/* Decompressed MLA prefill launches: partial-out attention row, two-partial merge, and final
+ * combine. head_dim 256, block 16, one slot per sequence; f32 O/m/l split-KV partial layout. */
+static const RadConstraint cAttnPartial[] = { C_GE("M", 1),
+                                              C_LE("M", 65535),
+                                              C_GE("heads", 1),
+                                              C_LE("heads", 64),
+                                              C_EQ("head_dim", 256),
+                                              C_EQ("block_size", 16),
+                                              C_IN("dtype", "bf16") };
+static const RadConstraint cAttnPartialMerge[] = { C_GE("M", 1),
+                                                   C_LE("M", 65535),
+                                                   C_GE("heads", 1),
+                                                   C_LE("heads", 64),
+                                                   C_EQ("head_dim", 256),
+                                                   C_IN("dtype", "f32") };
+static const RadConstraint cAttnCombine[] = { C_GE("M", 1),
+                                              C_LE("M", 65535),
+                                              C_GE("heads", 1),
+                                              C_LE("heads", 64),
+                                              C_EQ("head_dim", 256),
+                                              C_IN("dtype", "bf16") };
 /* The matrix row outranks the wave row (mla_attn_bf16) at every M, the pairing walking the union
  * of both rows' pages: measured cold on gfx1201 (r4d_selftest --perfmla), a 2048-row chunk
  * with DSA tables (fill topk:16) takes 7.1 ms against 12.4 ms on the wave row and 13.0 ms on the
@@ -7778,6 +7907,53 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnSparse), NOTUNE,
   nullptr, nullptr, r4d_rad_mla_attn_sparse, r4d_rad_mla_attn_sparse_scratch, nullptr, nullptr,
   r4d_shape_mla_attn_sparse },
+{ "mla_expand_paged_bf16", "mla_expand_paged", "attn",
+  "the latent cache's block rows through kv_b into the decompressed prefill's scratch page",
+  "latent_dim=512, rope_dim=64, heads<=64, block_size<=256; one page table a sequence",
+  "bf16 cache, weights and output; fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaExpandPaged), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_expand_paged, nullptr, nullptr, nullptr,
+  r4d_shape_mla_expand_paged },
+{ "mla_gate_slice_bf16", "mla_gate_slice", "attn",
+  "the paged_store gate and rounding chain on the decompressed prefill's output row",
+  "in_dim 128-512, heads<=64; pitched tensors", "bf16 input, gate and output; fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaGateSlice), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_gate_slice, nullptr, nullptr, nullptr,
+  r4d_shape_mla_gate_slice },
+{ "mla_q_pack_bf16", "mla_q_pack", "attn",
+  "the decompressed prefill's query rows into the padded 256-wide head layout",
+  "heads<=64; the pad columns zero", "bf16 input and output",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaQPack), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_q_pack, nullptr, nullptr, nullptr,
+  r4d_shape_mla_q_pack },
+{ "mla_expand_rows_bf16", "mla_expand_rows", "attn",
+  "the arch's row buffer's rows through kv_b into the decompressed prefill's scratch page",
+  "latent_dim=512, rope_dim=64, heads<=64; the page's first rows",
+  "bf16 rows, weights and output; fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaExpandRows), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_expand_rows, nullptr, nullptr, nullptr,
+  r4d_shape_mla_expand_rows },
+{ "attn_partial_h256_gqa1_bf16", "attn_partial", "attn",
+  "the decompressed chain's partial-out attention row: one segment to the O/m/l table",
+  "head_dim=256, 1 query per kv head, paged block 16; the scratch page as a one-page paged cache",
+  "bf16 query and cache, f32 O/m/l partial",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cAttnPartial), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_partial, nullptr, nullptr, nullptr,
+  r4d_shape_attn_partial },
+{ "attn_partial_merge_h256_f32", "attn_partial_merge", "attn",
+  "the decompressed chain's two-partial merge: the running O/m/l table absorbs one block partial",
+  "head_dim=256, heads<=64; the f32 O/m/l form, one segment a row",
+  "f32 O/m/l tables",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cAttnPartialMerge), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_partial_merge, nullptr, nullptr, nullptr,
+  r4d_shape_attn_partial_merge },
+{ "attn_combine_h256_f32", "attn_combine", "attn",
+  "the decompressed chain's final combine: the running O/m/l table to the bf16 attention out",
+  "head_dim=256, heads<=64",
+  "f32 O/m/l table, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cAttnCombine), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_combine, nullptr, nullptr, nullptr,
+  r4d_shape_attn_combine },
 { "dsa_query_fp8", "dsa_query", "attn", "normalized index queries in wave-local registers",
   "n=128; flattened heads and pitched rows", "bf16 input, E4M3 codes and power-of-two f32 scale",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaQuery), NOTUNE,
@@ -8297,6 +8473,17 @@ R4D_TREE_H256G6_ROW("bf16kv", cAttnTreeDecodeBf16, r4d_rad_attn_tree_decode_h256
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
   ROW(cAttnPrefillH256Gqa2Bf16), NOTUNE,
   nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa2_bf16, r4d_rad_attn_prefill_h256_gqa2_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
+
+{ "attn_prefill_h256_gqa1_bf16kv", "attn_paged", "attn",
+  "paged causal or full attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 1 query per kv head (plain MHA), paged block 16, varlen, "
+  "causal or not, 0 = full attention",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G1Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h256_gqa1_bf16, r4d_rad_attn_prefill_h256_gqa1_scratch,
   nullptr, nullptr,
   r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
 

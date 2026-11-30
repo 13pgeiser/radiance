@@ -61,6 +61,19 @@ using std::max;
 #define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
 #define GQ_SYM(pre, suf)  GQ_JOIN(pre, R4D_ATTN_GQA, suf)
 
+/* The decode scratch law is width-generic, but its symbol is one per unit, named by width,
+ * ratio and page: the h128 and the h256 gqa1 share a ratio, and gqa 6 exists at 16- and
+ * 4-token pages in different units (the hook below carries the same token). The h64 leg takes
+ * its unit's width; no unit serves h64 alone. */
+#if R4D_ATTN_H256
+#define GQ_WTOK _h256_gqa
+#else
+#define GQ_WTOK _h128_gqa
+#endif
+#define GQ_WJOIN_(a, b, c, d, e, f) a##b##c##d##e##f
+#define GQ_WJOIN(a, b, c, d, e, f)  GQ_WJOIN_(a, b, c, d, e, f)
+#define GQ_WSYM(pre, suf)  GQ_WJOIN(pre, GQ_WTOK, R4D_ATTN_GQA, _bs, G8_BLOCK_SIZE, suf)
+
 #define G8_GQA         R4D_ATTN_GQA
 /* KV page size in tokens; the kernel body is generic in it, so an including unit may override.
  * Qwen4-Exp's QSA uses 4: its indexer selects 4-token blocks, so the selection is just a block
@@ -143,7 +156,7 @@ static int g8_prefill_launch(const R4DArgs* a, hipStream_t s) {
 
 // ---- decode ------------------------------------------------------------------------------------
 // The h256/gqa6 split law (r4d_decode_splits).
-extern "C" long GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(const R4DArgs* a) {
+extern "C" long GQ_WSYM(r4d_attn_decode, _scratch_bytes)(const R4DArgs* a) {
     return r4d_decode_scratch(a, r4d_decode_splits(a, G8_D_TILE), G8_D_OPT);
 }
 
@@ -495,7 +508,7 @@ static int64_t g8_decode_scratch(const RadArgs* a, int head_dim, long long row =
             for (long long n = 1; n <= max_seqs; ++n) {
                 r.q_len    = (int)q;
                 r.num_seqs = (int)n;
-                int64_t need = GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(&r);
+                int64_t need = GQ_WSYM(r4d_attn_decode, _scratch_bytes)(&r);
 #if G8_USEL
                 /* The bf16 cache's rows (row 0) may take the prefill form, whose scratch lies
                  * behind the partials. */
@@ -510,9 +523,9 @@ static int64_t g8_decode_scratch(const RadArgs* a, int head_dim, long long row =
     r.splits = sp;
 #if G8_USEL
     if (row == 0 && head_dim == 256)
-        return g8_usel_need(&r, GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(&r));
+        return g8_usel_need(&r, GQ_WSYM(r4d_attn_decode, _scratch_bytes)(&r));
 #endif
-    return GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(&r);
+    return GQ_WSYM(r4d_attn_decode, _scratch_bytes)(&r);
 }
 
 #if R4D_ATTN_H256
@@ -532,7 +545,7 @@ static int g8_decode_common(const RadArgs* a, R4DArgs* r, int head_dim, long lon
     const int rc = fill_paged_row(a, r, head_dim, row > 0 ? row : 2LL * head_dim);
     if (rc != RAD_OK) return rc;
     r->splits = sp;
-    int64_t need = GQ_SYM(r4d_attn_decode_gqa, _scratch_bytes)(r);
+    int64_t need = GQ_WSYM(r4d_attn_decode, _scratch_bytes)(r);
 #if G8_USEL
     if (row == 0 && head_dim == 256) need = g8_usel_need(r, need);
 #endif

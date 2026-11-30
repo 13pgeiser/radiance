@@ -298,6 +298,12 @@ foreach(t ${RAD_TESTS})
     if(n STREQUAL relayout_iqr_test)
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp)
     endif()
+  elseif(n STREQUAL "r4d_attn_prefill_gqa1_shape_test")
+    # The h256 gqa1 prefill row's declare, checked against the bench's own shape: the
+    # declare is pure host C++, so only r4d_shapes.cpp is compiled in.
+    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d/r4d_shapes.cpp)
+    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d)
   elseif(n IN_LIST RAD_TESTS_WITH_PACK)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/arch/minimaxh3/rad_ref2va_pack.cpp)
     target_link_libraries(${n} PRIVATE rad_json)
@@ -856,7 +862,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_posemb.hip ${R4D_DIR}/r4d_ple_conv_bf16.hip
                 ${R4D_DIR}/r4d_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${R4D_DIR}/r4d_attn_res.hip ${R4D_DIR}/r4d_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
-                ${R4D_DIR}/r4d_ds41_walk.hip)
+                ${R4D_DIR}/r4d_ds41_walk.hip ${R4D_DIR}/r4d_attn_paged_h256_gqa1.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
                   dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
 set(R4D_EMU_BUILT OFF)
@@ -950,10 +956,13 @@ if(R4D_EMU_BUILT)
              COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn --shard ${k}/3)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
-                       r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
+                       r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_moefuse
                        r4d_emu_dsa r4d_emu_lili r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
                        r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
+  # The expand, q pack and expand rows cases run the f64 references at the card geometry:
+  # a few minutes on the emulator (the matrix row cases run in well under RAD_TEST_TIMEOUT).
+  set_tests_properties(r4d_emu_mla PROPERTIES LABELS "r4d_emu" TIMEOUT 600)
   # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
   set_tests_properties(r4d_emu_ds41walk PROPERTIES LABELS "r4d_emu" TIMEOUT 900)
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can

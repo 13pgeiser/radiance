@@ -150,6 +150,10 @@ int     r4d_rad_attn_decode_h256_gqa2_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa2_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa2_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa2_scratch(const RadArgs*);
+/* Plain MHA at head_dim 256 (r4d_attn_paged_h256_gqa1.hip): 1 query per KV head, paged block
+ * 16. Prefill only (the decode leg is not registered: Ling's decode goes through the MLA rows). */
+int     r4d_rad_attn_prefill_h256_gqa1_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa1_scratch(const RadArgs*);
 /* Gemma 3 sliding window (r4d_attn_paged_h128_gqa2w.hip): head_dim 128, 2 queries per KV head,
  * window >= 1. Decode (q_len*gqa <= 64) and windowed prefill, as the h256/gqa2 pair above. */
 int     r4d_rad_attn_prefill_h128_gqa2w_i8  (const RadArgs*, RadStream);
@@ -954,6 +958,20 @@ int r4d_rad_mla_attn_paged_tile(const RadArgs*, RadStream);
 int r4d_shape_mla_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 int64_t r4d_rad_mla_attn_scratch(const RadArgs*);
 int64_t r4d_rad_mla_attn_paged_scratch(const RadArgs*);
+int r4d_rad_mla_expand_paged(const RadArgs*, RadStream);
+int r4d_shape_mla_expand_paged(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_mla_gate_slice(const RadArgs*, RadStream);
+int r4d_shape_mla_gate_slice(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_mla_q_pack(const RadArgs*, RadStream);
+int r4d_shape_mla_q_pack(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_mla_expand_rows(const RadArgs*, RadStream);
+int r4d_shape_mla_expand_rows(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_attn_partial(const RadArgs*, RadStream);
+int r4d_shape_attn_partial(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_attn_partial_merge(const RadArgs*, RadStream);
+int r4d_shape_attn_partial_merge(const RadParam*, int, int, RadOpdDesc*);
+int r4d_rad_attn_combine(const RadArgs*, RadStream);
+int r4d_shape_attn_combine(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_mla_attn_matrix(const RadArgs*, RadStream);
 int64_t r4d_rad_mla_attn_matrix_scratch(const RadArgs*);
 int r4d_rad_mla_attn_rows(const RadArgs*, RadStream);

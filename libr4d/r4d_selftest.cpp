@@ -86,6 +86,8 @@ extern char** environ;
 
 #ifdef RAD_HAVE_HIP
 #include <hip/hip_runtime.h>
+/* R4DArgs: the raw form the decomposed chain's test hooks take (r4d.h carries the entry points). */
+#include "r4d.h"
 #endif
 
 static int g_fail = 0;
@@ -21052,6 +21054,634 @@ static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::ve
     dlclose(ref);
 }
 
+/* The h256 gqa 1 prefill row (decompressed MLA prefill): the tile row case's form.
+ * libref's attn_paged serves the same operands on the host; the row refuses a pitched q and
+ * out (fill_paged), so the pitched rows sit on the cache: head and block strides past the
+ * dense slot, 128-byte guard margins around. Causal at deep history with a missing page, the
+ * non-causal segment flag, and a partial final block. */
+static void attn_prefill_h256_gqa1_check(const Plugin& pl, const std::vector<int64_t>& qlen,
+                                         const std::vector<int64_t>& ctx, int64_t heads,
+                                         bool causal, int64_t miss_seq, int64_t miss_blk) {
+    const char* what = "attn_prefill_h256_gqa1_bf16kv";
+    const auto* row = find(pl, what);
+    if (!row || !g_plugin) {
+        ok(what, false, "kernel missing");
+        return;
+    }
+    std::string path(g_plugin);
+    path = path.substr(0, path.find_last_of('/') + 1) + "libref.so";
+    void* ref = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!ref) {
+        ok(what, false, "oracle missing");
+        return;
+    }
+    auto count = (int (*)())dlsym(ref, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(ref, "rad_kernel_at");
+    const RadKernelInfo* oracle = nullptr;
+    if (count && at)
+        for (int i = 0; i < count(); ++i)
+            if (!std::strcmp(at(i)->op, "attn_paged")) oracle = at(i);
+    if (!oracle) {
+        ok(what, false, "oracle row missing");
+        dlclose(ref);
+        return;
+    }
+    constexpr int64_t HD = 256, BS = 16;
+    const int64_t S = (int64_t)qlen.size();
+    int64_t M = 0, bmax = 0, pages = 0;
+    for (int64_t s = 0; s < S; ++s) {
+        M += qlen[(size_t)s];
+        bmax = std::max(bmax, (ctx[(size_t)s] + BS - 1) / BS);
+        pages += (ctx[(size_t)s] + BS - 1) / BS;
+    }
+    const int64_t kv_hs = BS * 2 * HD + 128;   /* head pitch: the dense slot plus padding */
+    const int64_t kv_bs = heads * kv_hs + 512; /* block pitch */
+    std::vector<RadParam> ps = { PI("q_len", M / S),       PI("head_dim", HD),
+                                 PI("gqa", 1),             PI("block_size", BS),
+                                 PI("n_head", heads),      PI("causal", causal ? 1 : 0),
+                                 PI("window", 0),          PF("scale", 1.0 / std::sqrt((double)HD)),
+                                 PS("q_dtype", "bf16"),    PS("kv_dtype", "bf16") };
+    /* Operands: q, kv, block table, seqused, the absent descale and cu slots, out. */
+    std::vector<RadTensor> host(8);
+    host[0] = T(nullptr, RAD_BF16, { M, heads, HD });
+    host[1] = T(nullptr, RAD_BF16, { pages, heads, BS, 2 * HD });
+    host[1].stride[1] = kv_hs;
+    host[1].stride[0] = kv_bs;
+    host[2] = T(nullptr, RAD_I32, { S, bmax });
+    host[3] = T(nullptr, RAD_I32, { S });
+    host[7] = T(nullptr, RAD_BF16, { M, heads, HD });
+    std::vector<std::vector<uint8_t>> bytes(8);
+    std::vector<void*> allocations(8, nullptr);
+    std::vector<RadTensor> device(8);
+    bool allocated = true;
+    for (int i = 0; i < 8 && allocated; ++i) {
+        RadTensor& t = host[(size_t)i];
+        if (!t.rank) continue;
+        int64_t elements = t.shape[0] * t.stride[0];
+        bytes[(size_t)i].assign((size_t)elements * esz(t.dtype) + 256, 0xa5);
+        t.data = bytes[(size_t)i].data() + 128;
+        if (i == 0 || i == 1)
+            for (int64_t e = 0; e < elements; ++e) {
+                const float v =
+                    (float)((int)(st_mix32((uint32_t)(e * 7 + i * 7919)) % 2001) - 1000) /
+                    250.0f;
+                ((uint16_t*)t.data)[e] = h_to_bf16(v);
+            }
+        if (i == 2) {
+            /* Pages in a scrambled order; the named sequence's named block unmapped. */
+            int next = 0;
+            for (int64_t s = 0; s < S; ++s)
+                for (int64_t b = 0; b < bmax; ++b) {
+                    int v = -1;
+                    if (b < (ctx[(size_t)s] + BS - 1) / BS) v = (int)((next++ * 5 + 3) % pages);
+                    if (s == miss_seq && b == miss_blk) v = -1;
+                    ((int*)t.data)[s * t.stride[0] + b] = v;
+                }
+        }
+        if (i == 3)
+            for (int64_t s = 0; s < S; ++s) ((int*)t.data)[s] = (int)ctx[(size_t)s];
+        allocations[(size_t)i] = dalloc(bytes[(size_t)i].size());
+        if (!allocations[(size_t)i]) {
+            allocated = false;
+            break;
+        }
+        st_memcpy(allocations[(size_t)i], bytes[(size_t)i].data(), bytes[(size_t)i].size(),
+                  hipMemcpyHostToDevice);
+        device[(size_t)i] = t;
+        device[(size_t)i].data = (char*)allocations[(size_t)i] + 128;
+    }
+    std::string label = fmt("%s S=%lld M=%lld H=%lld %s", what, (long long)S, (long long)M,
+                            (long long)heads, causal ? "causal" : "non-causal");
+    if (!allocated) {
+        ok(label.c_str(), false, "allocation failed");
+        dlclose(ref);
+        return;
+    }
+    RadArgs args{};
+    args.t = host.data();
+    args.n_t = 8;
+    args.p = ps.data();
+    args.n_p = (int)ps.size();
+    args.world_size = 1;
+    const int rc = oracle->launch(&args, nullptr);
+    ok(fmt("%s host oracle", label.c_str()).c_str(), rc == RAD_OK);
+    if (rc == RAD_OK) {
+        run_case(row, device, ps);
+        std::vector<uint8_t> got(bytes[7].size());
+        st_memcpy(got.data(), allocations[7], got.size(), hipMemcpyDeviceToHost);
+        const auto& t = host[7];
+        bool matches = true, guards = true;
+        /* The dense prefill family keeps P in f16 (O_F16 is bit 0 of both option sets: the
+         * stock row's P_OPT and this row's G8_P_OPT_256 differ only in the K prefetch depth),
+         * so the case takes the family's bound: the emu suite's per-element bound against the
+         * f64 softmax (tests/r4d_emu/test_attn.cpp:213) plus one bf16 ulp of |want| for
+         * libref's own rounding (the check is against libref, not the f64). */
+        float max_error = 0, want_at_max = 0;
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t h = 0; h < heads; ++h)
+                for (int64_t d = 0; d < HD; ++d) {
+                    const long off = r * t.stride[0] + h * t.stride[1] + d;
+                    const float want = h_bf16(((uint16_t*)t.data)[off]);
+                    const float actual = h_bf16(((uint16_t*)(got.data() + 128))[off]);
+                    const float error = std::fabs(actual - want);
+                    if (error > max_error) { max_error = error; want_at_max = std::fabs(want); }
+                    matches = matches && std::isfinite(actual) &&
+                              error <= 0.014f * std::max(1.0f, std::fabs(want)) +
+                                      0.004f * std::fabs(want);
+                }
+        /* Guard margins: the 128 bytes a side of out and of the cache. */
+        uint8_t m0[128], m1[128];
+        st_memcpy(m0, allocations[7], 128, hipMemcpyDeviceToHost);
+        st_memcpy(m1, (char*)allocations[7] + bytes[7].size() - 128, 128, hipMemcpyDeviceToHost);
+        for (int j = 0; j < 128; ++j)
+            guards = guards && m0[j] == 0xa5 && m1[j] == 0xa5;
+        st_memcpy(m0, allocations[1], 128, hipMemcpyDeviceToHost);
+        st_memcpy(m1, (char*)allocations[1] + bytes[1].size() - 128, 128, hipMemcpyDeviceToHost);
+        for (int j = 0; j < 128; ++j)
+            guards = guards && m0[j] == 0xa5 && m1[j] == 0xa5;
+        ok(fmt("%s max error %.6g (want %.6g)", label.c_str(), max_error, want_at_max).c_str(),
+           matches);
+        ok(fmt("%s pitched rows and guards", label.c_str()).c_str(), guards);
+    }
+    dlclose(ref);
+}
+
+/* The decompressed chain end to end on the device: the causal chunk
+ * launch seeds the running table, two non-causal history blocks merge into it one at a time,
+ * and the combine normalises to bf16. The reference is one f64 softmax per (row, head) over
+ * the chunk's keys (causal) and every key of both history blocks. The hooks are the plugin's
+ * test entry points, not row entries, so they are taken with dlsym. */
+static void attn_prefill_h256_gqa1_chain_check(const Plugin& pl) {
+    const char* what = "attn_prefill_h256_gqa1_bf16kv";
+    if (!find(pl, what) || !g_plugin) {
+        ok(what, false, "kernel missing");
+        return;
+    }
+    using Launch = int (*)(const R4DArgs*, hipStream_t);
+    using MergeFn = int (*)(const R4DArgs*, const float*, hipStream_t);
+    Launch partial = nullptr, combine = nullptr;
+    MergeFn merge = nullptr;
+    if (!sym(pl.h, "r4d_attn_prefill_h256_gqa1_partial", &partial) ||
+        !sym(pl.h, "r4d_attn_prefill_h256_gqa1_partial_merge", &merge) ||
+        !sym(pl.h, "r4d_attn_prefill_h256_gqa1_combine", &combine))
+        return;
+    constexpr int HD = 256, BS = 16, QH = 4, ROWS = 256;
+    constexpr int CTX_A = 256, CTX_B = 512, CTX_C = 128;  /* the chunk, history 1, history 2 */
+    const size_t slot = 2 * HD;
+    const double scale = 1.0 / std::sqrt((double)HD) * 1.3;
+    const std::string label = fmt("%s chain", what);
+
+    struct Seg {
+        int ctx, nblk;
+        std::vector<uint16_t> kvb;
+        std::vector<float> kvf;
+        std::vector<int> bt, su;
+        void* d_kv = nullptr;
+        void* d_bt = nullptr;
+        void* d_su = nullptr;
+    };
+    auto make_seg = [&](int ctx) -> Seg {
+        Seg s{};
+        s.ctx = ctx;
+        s.nblk = (ctx + BS - 1) / BS;
+        s.kvb.resize((size_t)s.nblk * QH * BS * slot);
+        s.kvf.resize(s.kvb.size());
+        for (size_t i = 0; i < s.kvb.size(); ++i) {
+            const float v =
+                (float)((int)(st_mix32((uint32_t)(i * 7 + 104729)) % 2001) - 1000) / 250.0f;
+            s.kvb[i] = h_to_bf16(v);
+            s.kvf[i] = h_bf16(s.kvb[i]);
+        }
+        s.bt.resize((size_t)s.nblk);
+        for (int b = 0; b < s.nblk; ++b) s.bt[(size_t)b] = b;
+        s.su = { ctx };
+        s.d_kv = dalloc(s.kvb.size() * 2);
+        s.d_bt = dalloc(s.bt.size() * 4);
+        s.d_su = dalloc(4);
+        if (s.d_kv) st_memcpy(s.d_kv, s.kvb.data(), s.kvb.size() * 2, hipMemcpyHostToDevice);
+        if (s.d_bt) st_memcpy(s.d_bt, s.bt.data(), s.bt.size() * 4, hipMemcpyHostToDevice);
+        if (s.d_su) st_memcpy(s.d_su, s.su.data(), 4, hipMemcpyHostToDevice);
+        return s;
+    };
+    Seg A = make_seg(CTX_A), B = make_seg(CTX_B), C = make_seg(CTX_C);
+    std::vector<uint16_t> qb((size_t)ROWS * QH * HD);
+    std::vector<float> qf(qb.size());
+    for (size_t i = 0; i < qb.size(); ++i) {
+        const float v =
+            (float)((int)(st_mix32((uint32_t)(i * 7 + 15485863)) % 2001) - 1000) / 250.0f;
+        qb[i] = h_to_bf16(v);
+        qf[i] = h_bf16(qb[i]);
+    }
+    void* d_q = dalloc(qb.size() * 2);
+    const size_t tbl = (size_t)ROWS * QH * (HD + 2);
+    const size_t outb = (size_t)ROWS * QH * HD * 2;
+    /* The buffers the kernel writes get 128 bytes of guard a side, so the guard check below
+     * proves the writes stop at the declared extent: the kernel sees the interior at +128. */
+    void* d_run = dalloc(tbl * 4 + 256);
+    void* d_blk = dalloc(tbl * 4 + 256);
+    void* d_dummy = dalloc(tbl * 4 + 256);
+    void* d_out = dalloc(outb + 256);
+    if (!A.d_kv || !A.d_bt || !A.d_su || !B.d_kv || !B.d_bt || !B.d_su || !C.d_kv || !C.d_bt ||
+        !C.d_su || !d_q || !d_run || !d_blk || !d_dummy || !d_out) {
+        ok(label.c_str(), false, "allocation failed");
+        return;
+    }
+    st_memcpy(d_q, qb.data(), qb.size() * 2, hipMemcpyHostToDevice);
+    auto args_for = [&](const Seg& s, void* scratch, void* out, int causal) {
+        R4DArgs a{};
+        a.q = d_q;
+        a.kv = s.d_kv;
+        a.block_table = (const int*)s.d_bt;
+        a.seqused_k = (const int*)s.d_su;
+        a.out = out;
+        a.scratch = scratch;
+        a.num_seqs = 1;
+        a.q_len = ROWS;
+        a.total_q = ROWS;
+        a.q_heads = QH;
+        a.kv_heads = QH;
+        a.head_dim = HD;
+        a.block_size = BS;
+        a.max_blocks = s.nblk;
+        a.kv_block_stride = (long)QH * BS * (long)slot; /* the cache is [blk][head] */
+        a.kv_head_stride = BS * (long)slot;
+        a.scale = (float)scale;
+        a.splits = 1;
+        a.max_ctx = s.ctx;
+        a.causal = causal;
+        return a;
+    };
+    R4DArgs a_run = args_for(A, (char*)d_run + 128, (char*)d_dummy + 128, 1);
+    R4DArgs a_b = args_for(B, (char*)d_blk + 128, (char*)d_dummy + 128, 0);
+    R4DArgs a_c = args_for(C, (char*)d_blk + 128, (char*)d_dummy + 128, 0);
+    R4DArgs a_out = args_for(A, (char*)d_run + 128, (char*)d_out + 128, 1);
+    const int rc1 = partial(&a_run, nullptr);
+    const int rc2 = partial(&a_b, nullptr);
+    const int rc3 = merge(&a_run, (const float*)((char*)d_blk + 128), nullptr);
+    const int rc4 = partial(&a_c, nullptr);
+    const int rc5 = merge(&a_run, (const float*)((char*)d_blk + 128), nullptr);
+    const int rc6 = combine(&a_out, nullptr);
+    ok((label + " launches").c_str(),
+       rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0,
+       fmt("partial, block, merge, block, merge, combine returned %d %d %d %d %d %d", rc1, rc2,
+           rc3, rc4, rc5, rc6));
+    if (rc1 || rc2 || rc3 || rc4 || rc5 || rc6) return;
+    std::vector<uint16_t> out((size_t)ROWS * QH * HD);
+    st_memcpy(out.data(), (char*)d_out + 128, out.size() * 2, hipMemcpyDeviceToHost);
+    /* The chain runs the same dense prefill family (f16 P), so the check takes the row's family
+     * bound, the dense subcases' (tests/r4d_emu/test_attn.cpp:213 plus one bf16 ulp of |want|
+     * for libref). The reference here is the f64 softmax, no libref: the ulp term is slack. */
+    bool matches = true;
+    float max_error = 0, want_at_max = 0;
+    for (int i = 0; i < ROWS; ++i)
+        for (int h = 0; h < QH; ++h) {
+            struct Item { double s; const float* v; };
+            std::vector<Item> items;
+            double mx = -INFINITY;
+            auto add = [&](const Seg& s, int j) {
+                const size_t kb = ((size_t)(j / BS) * QH + (size_t)h) * (size_t)BS * slot +
+                                  (size_t)(j % BS) * slot;
+                double dot = 0;
+                for (int d = 0; d < HD; ++d)
+                    dot += (double)qf[(size_t)i * QH * HD + (size_t)h * HD + d] * s.kvf[kb + d];
+                const double sc = dot * scale;
+                items.push_back({ sc, s.kvf.data() + kb + HD });
+                if (sc > mx) mx = sc;
+            };
+            for (int j = 0; j <= i; ++j) add(A, j);
+            for (int j = 0; j < CTX_B; ++j) add(B, j);
+            for (int j = 0; j < CTX_C; ++j) add(C, j);
+            double sum = 0;
+            std::vector<double> acc(HD, 0.0);
+            for (const Item& it : items) {
+                const double w = std::exp(it.s - mx);
+                sum += w;
+                for (int d = 0; d < HD; ++d) acc[d] += w * it.v[d];
+            }
+            const size_t ob = (size_t)i * QH * HD + (size_t)h * HD;
+            for (int d = 0; d < HD; ++d) {
+                const float ref = (float)(sum > 0 ? acc[d] / sum : 0.0);
+                const float actual = h_bf16(out[ob + d]);
+                const float error = std::fabs(actual - ref);
+                if (error > max_error) { max_error = error; want_at_max = std::fabs(ref); }
+                matches = matches && std::isfinite(actual) &&
+                          error <= 0.014f * std::max(1.0f, std::fabs(ref)) +
+                                  0.004f * std::fabs(ref);
+            }
+        }
+    ok(fmt("%s max error %.6g (want %.6g)", label.c_str(), max_error, want_at_max).c_str(),
+       matches);
+    /* The engine's op names no seqused tensor: the wrapper's null path stands it for (a
+     * positive one in memory the card can read). It must run the same kernel over the same
+     * table and write the same bytes as the device seqused run above. */
+    R4DArgs a_null = a_out;
+    a_null.seqused_k = nullptr;
+    const int rc7 = combine(&a_null, nullptr);
+    std::vector<uint16_t> out2((size_t)ROWS * QH * HD);
+    st_memcpy(out2.data(), (char*)d_out + 128, out2.size() * 2, hipMemcpyDeviceToHost);
+    ok((label + " null seqused combine").c_str(), rc7 == 0 && out2 == out,
+       rc7 ? fmt("combine returned %d", rc7).c_str() : "the output differs");
+    /* The writes stop at the declared extent: the 128 bytes a side of each written buffer are
+     * still zero (dalloc returns zeroed memory). */
+    bool guards = true;
+    auto check_pad = [&](void* alloc, size_t bytes) {
+        uint8_t m0[128], m1[128];
+        st_memcpy(m0, alloc, 128, hipMemcpyDeviceToHost);
+        st_memcpy(m1, (char*)alloc + bytes - 128, 128, hipMemcpyDeviceToHost);
+        for (int j = 0; j < 128; ++j) guards = guards && m0[j] == 0 && m1[j] == 0;
+    };
+    check_pad(d_run, tbl * 4 + 256);
+    check_pad(d_blk, tbl * 4 + 256);
+    check_pad(d_dummy, tbl * 4 + 256);
+    check_pad(d_out, outb + 256);
+    ok((label + " guards").c_str(), guards);
+}
+
+/* mla_expand_paged against its host algebra: the block's latent cache rows through the page
+ * table, expanded by kv_b into the scratch's page-first slot [pages, heads, bs, 512], one slot
+ * per sequence, the slot's row i at slot page i / bs, row i % bs. K_nope and V are F32 GEMMs
+ * over the 512-wide latent, and the wave's xor-sum adds in another order than the host's f64
+ * fold, so they are checked in the family bound; the rope copy and the two pads, and every row
+ * the table or the sequence length does not keep live, are bit for bit (a partial block must
+ * leave no stale bytes in a reused page). Pitched rows, poisoned margins, one case carries an
+ * offset into the block, one table entry is a dead page. libref (stock 2.3.0) has no row for
+ * this op, so the reference is the host fold, as in the emu gate. */
+static void mla_expand_case(const Plugin& pl, int64_t heads, int64_t bs, int64_t Mband,
+                            int64_t rows, int64_t offset, int64_t seqused, int dead_block) {
+    const char* what = "mla_expand_paged_bf16";
+    const RadKernelInfo* row = find(pl, what);
+    if (!row) {
+        ok(what, false, "row absent");
+        return;
+    }
+    const int64_t D = 512, RD = 64, W = 576;
+    const int64_t blocks = (offset + rows + bs - 1) / bs, pages = blocks + 2;
+    /* One sequence, one slot: pps = ceil(M / bs) scratch pages at the slot's front. */
+    const int64_t slots = 1, pps = (rows + bs - 1) / bs, P = slots * pps;
+    /* Page first: a head's rows run to (bs - 1) * orr + 511, so the page stride must span the
+     * head stride, not only the head's last row, or the heads overlap in the slot. */
+    const int64_t krow = W + 5, kpage = bs * krow + 11, wrow = D + 7, orr = 512 + 7,
+                  ohs = bs * orr + 11, ospg = heads * ohs + 13;
+    std::vector<int32_t> table(blocks);
+    for (int64_t b = 0; b < blocks; ++b) table[b] = (int32_t)((b + 1) % pages);
+    if (dead_block >= 0) table[dead_block] = -1;
+    std::vector<std::vector<uint8_t>> buf(6);
+    std::vector<void*> dev(6);
+    const size_t need[6] = { (size_t)pages * kpage * 2, (size_t)blocks * 4, 4,
+                             (size_t)heads * 256 * wrow * 2, (size_t)P * ospg * 2, 4 };
+    bool allocated = true;
+    for (int i = 0; i < 6; ++i) {
+        buf[i].assign(need[i] + 256, 0xa5);
+        dev[i] = dalloc(need[i] + 256);
+        if (!dev[i]) {
+            allocated = false;
+            break;
+        }
+    }
+    if (!allocated) {
+        ok(what, false, "allocation failed");
+        return;
+    }
+    auto fill = [&](int i, uint32_t seed, size_t n) {
+        uint16_t* p = (uint16_t*)(buf[i].data() + 128);
+        for (size_t k = 0; k < n; ++k) {
+            const int v = (int)(st_mix32(seed + (uint32_t)k * 7919u) % 2001u) - 1000;
+            p[k] = h_to_bf16(v / 8000.0f);
+        }
+    };
+    fill(0, st_mix32(11), (size_t)pages * kpage);
+    for (int64_t b = 0; b < blocks; ++b) ((int32_t*)(buf[1].data() + 128))[b] = table[b];
+    ((int32_t*)(buf[2].data() + 128))[0] = (int32_t)seqused;
+    fill(3, st_mix32(23), (size_t)heads * 256 * wrow);
+    for (int i = 0; i < 6; ++i) st_memcpy(dev[i], buf[i].data(), buf[i].size(), hipMemcpyHostToDevice);
+    RadTensor kv = T((char*)dev[0] + 128, RAD_BF16, { pages, 1, bs, W });
+    kv.stride[2] = krow;
+    kv.stride[0] = kpage;
+    RadTensor bt = T((char*)dev[1] + 128, RAD_I32, { 1, blocks });
+    RadTensor su = T((char*)dev[2] + 128, RAD_I32, { 1 });
+    RadTensor w = T((char*)dev[3] + 128, RAD_BF16, { heads * 256, D });
+    w.stride[0] = wrow;
+    RadTensor o = T((char*)dev[4] + 128, RAD_BF16, { P, heads, bs, 512 });
+    o.stride[2] = orr;
+    o.stride[1] = ohs;
+    o.stride[0] = ospg;
+    /* The op reads the offset and the rows on the host, as the arch's `praw(&block_arg)`
+     * issues it; the operand's data is a host pointer, not a device buffer. The param M is the
+     * band's high, the engine's issue form: the rows come from the operand. */
+    int32_t off_h[2] = { (int32_t)offset, (int32_t)rows };
+    RadTensor off = T(off_h, RAD_I32, { 2 });
+    RadTensor eo = T((char*)dev[5] + 128, RAD_I32, { 1 });
+    const uint16_t* kb = (const uint16_t*)(buf[0].data() + 128);
+    const uint16_t* wb = (const uint16_t*)(buf[3].data() + 128);
+    std::vector<uint16_t> ref((size_t)P * heads * bs * 512, 0);
+    long long zero_rows = 0;
+    for (int64_t h = 0; h < heads; ++h)
+        for (int64_t i = 0; i < rows; ++i) {
+            const int64_t srow = offset + i;
+            const int32_t page = table[srow / bs];
+            const bool alive = srow < seqused && page >= 0 && page < pages;
+            if (!alive) ++zero_rows;
+            const uint16_t* xr =
+                alive ? kb + (size_t)page * kpage + (size_t)(srow % bs) * krow : nullptr;
+            uint16_t* or_ =
+                ref.data() + (((size_t)(i / bs) * heads + (size_t)h) * bs + (size_t)(i % bs)) * 512;
+            for (int c = 0; c < 128; ++c) {
+                double s = 0;
+                if (alive)
+                    for (int64_t d = 0; d < D; ++d)
+                        s += (double)h_bf16(xr[d]) * h_bf16(wb[(size_t)(h * 256 + c) * wrow + d]);
+                or_[c] = alive ? h_to_bf16((float)s) : 0;
+            }
+            for (int t = 0; t < RD; ++t) or_[128 + t] = alive ? xr[D + t] : 0;
+            for (int t = 0; t < RD; ++t) or_[192 + t] = 0;
+            for (int c = 0; c < 128; ++c) {
+                double s = 0;
+                if (alive)
+                    for (int64_t d = 0; d < D; ++d)
+                        s += (double)h_bf16(xr[d]) *
+                             h_bf16(wb[(size_t)(h * 256 + 128 + c) * wrow + d]);
+                or_[256 + c] = alive ? h_to_bf16((float)s) : 0;
+            }
+            for (int t = 0; t < 128; ++t) or_[384 + t] = 0;
+        }
+    std::vector<RadParam> ps = { PI("M", Mband), PI("heads", heads), PI("latent_dim", D),
+                                 PI("rope_dim", RD), PI("block_size", bs), PI("offset", offset),
+                                 PI("n_seq", slots), PI("slots", slots), PS("dtype", "bf16") };
+    std::vector<RadTensor> ts = { kv, bt, su, w, o, off, eo };
+    run_case(row, ts, ps);
+    std::vector<uint8_t> got(buf[4].size());
+    st_memcpy(got.data(), dev[4], got.size(), hipMemcpyDeviceToHost);
+    const uint16_t* go = (const uint16_t*)(got.data() + 128);
+    std::vector<bool> written(got.size(), false);
+    bool gemm = true, exact = true, guards = true;
+    float max_error = 0;
+    for (int64_t h = 0; h < heads; ++h)
+        for (int64_t i = 0; i < rows; ++i) {
+            const int64_t srow = offset + i;
+            const int32_t page = table[srow / bs];
+            const bool alive = srow < seqused && page >= 0 && page < pages;
+            const uint16_t* ow =
+                ref.data() + (((size_t)(i / bs) * heads + (size_t)h) * bs + (size_t)(i % bs)) * 512;
+            const uint16_t* oh =
+                go + (size_t)(i / bs) * ospg + (size_t)h * ohs + (size_t)(i % bs) * orr;
+            for (int c = 0; c < 512; ++c) {
+                const size_t b = 128 + ((size_t)(i / bs) * ospg + (size_t)h * ohs +
+                                        (size_t)(i % bs) * orr + (size_t)c) * 2;
+                written[b] = written[b + 1] = true;
+                if (!alive || (c >= 128 && c < 256) || c >= 384)
+                    exact = exact && oh[c] == ow[c];
+                else {
+                    const float wv = h_bf16(ow[c]), av = h_bf16(oh[c]);
+                    const float error = std::fabs(av - wv);
+                    max_error = std::max(max_error, error);
+                    gemm = gemm && std::isfinite(av) && error <= 0.0001f + 0.008f * std::fabs(wv);
+                }
+            }
+        }
+    for (size_t j = 0; j < got.size(); ++j)
+        if (!written[j]) guards = guards && got[j] == 0xa5;
+    /* The per-sequence extent: the block's live rows, clamped to [0, M]. */
+    std::vector<uint8_t> egot(128 + 4);
+    st_memcpy(egot.data(), dev[5], egot.size(), hipMemcpyDeviceToHost);
+    const int32_t eo_got = ((const int32_t*)(egot.data() + 128))[0];
+    const int32_t eo_want =
+        seqused > offset ? (seqused - offset < rows ? (int32_t)(seqused - offset) : (int32_t)rows) : 0;
+    ok(fmt("mla_expand_paged band=%lld rows=%lld heads=%lld offset=%lld max error %.8g", (long long)Mband,
+           (long long)rows, (long long)heads, (long long)offset, max_error)
+           .c_str(),
+       gemm);
+    ok(fmt("mla_expand_paged band=%lld rows=%lld heads=%lld rope, pads and %lld dead rows bit for bit",
+           (long long)Mband, (long long)rows, (long long)heads, (long long)zero_rows)
+           .c_str(),
+       exact);
+    ok(fmt("mla_expand_paged band=%lld rows=%lld heads=%lld pitched tensors and guards", (long long)Mband,
+           (long long)rows, (long long)heads)
+           .c_str(),
+       guards);
+    ok(fmt("mla_expand_paged band=%lld rows=%lld heads=%lld offset=%lld extent %d (want %d)", (long long)Mband,
+           (long long)rows, (long long)heads, (long long)offset, (int)eo_got, (int)eo_want)
+           .c_str(),
+       eo_got == eo_want);
+}
+
+/* mla_gate_slice against its host chain: out = bf16(bf16(x) * bf16(1/(1+exp(-bf16(g))))), the
+ * first 128 columns of the prefill row's output, in paged_store's rounding order. Without a gate
+ * the chain is the identity, and with a zero gate the sigmoid is exactly 1/2, so both are bit for
+ * bit everywhere, including the slice of a wider row. Random gates are bit for bit at every
+ * element whose f32 sigmoid stays 16 f32 ulps clear of the nearest BF16 rounding boundary (the
+ * product of two BF16 values is exact in f32, so the final rounding is fixed there), and in the
+ * family bound elsewhere, where the device's expf may differ from the host's in the last ulp.
+ * Pitched rows, poisoned margins. */
+static void mla_gate_case(const Plugin& pl, int64_t M, int64_t heads, int64_t in_dim, int kind) {
+    const char* what = "mla_gate_slice_bf16";
+    const RadKernelInfo* row = find(pl, what);
+    if (!row) {
+        ok(what, false, "row absent");
+        return;
+    }
+    const int64_t xrow = heads * (in_dim + 5) + 7, grow = heads + 3, orow = heads * 133 + 7;
+    std::vector<std::vector<uint8_t>> buf(3);
+    std::vector<void*> dev(3);
+    const size_t need[3] = { (size_t)M * xrow * 2, (size_t)M * grow * 2, (size_t)M * orow * 2 };
+    bool allocated = true;
+    for (int i = 0; i < 3; ++i) {
+        buf[i].assign(need[i] + 256, 0xa5);
+        dev[i] = dalloc(need[i] + 256);
+        if (!dev[i]) {
+            allocated = false;
+            break;
+        }
+    }
+    if (!allocated) {
+        ok(what, false, "allocation failed");
+        return;
+    }
+    for (int64_t i = 0; i < M * xrow; ++i) {
+        const int v = (int)(st_mix32(st_mix32(31) + (uint32_t)i * 7919u) % 2001u) - 1000;
+        ((uint16_t*)(buf[0].data() + 128))[i] = h_to_bf16(v / 8000.0f);
+    }
+    ((uint16_t*)(buf[0].data() + 128))[0] = 0;
+    for (int64_t i = 0; i < M * grow; ++i) {
+        const int v = (int)(st_mix32(st_mix32(47) + (uint32_t)i * 7919u) % 16001u) - 8000;
+        ((uint16_t*)(buf[1].data() + 128))[i] = kind == 2 ? h_to_bf16(v / 2000.0f) : 0;
+    }
+    for (int i = 0; i < 3; ++i) st_memcpy(dev[i], buf[i].data(), buf[i].size(), hipMemcpyHostToDevice);
+    RadTensor x = T((char*)dev[0] + 128, RAD_BF16, { M, heads, in_dim });
+    x.stride[1] = in_dim + 5;
+    x.stride[0] = xrow;
+    RadTensor gate = T((char*)dev[1] + 128, RAD_BF16, { M, heads });
+    gate.stride[0] = grow;
+    RadTensor o = T((char*)dev[2] + 128, RAD_BF16, { M, heads, 128 });
+    o.stride[1] = 133;
+    o.stride[0] = orow;
+    std::vector<RadTensor> ts = { x, gate, o };
+    if (kind == 0) absent(ts[1]);
+    std::vector<RadParam> ps = { PI("M", M), PI("heads", heads), PI("in_dim", in_dim),
+                                 PS("dtype", "bf16") };
+    run_case(row, ts, ps);
+    std::vector<uint8_t> got(buf[2].size());
+    st_memcpy(got.data(), dev[2], got.size(), hipMemcpyDeviceToHost);
+    const uint16_t* go = (const uint16_t*)(got.data() + 128);
+    const uint16_t* xb = (const uint16_t*)(buf[0].data() + 128);
+    const uint16_t* gb = (const uint16_t*)(buf[1].data() + 128);
+    std::vector<bool> written(got.size(), false);
+    bool bound_ok = true, exact_ok = true, guards = true;
+    float max_error = 0;
+    long long exact = 0, checked = 0;
+    for (int64_t i = 0; i < M; ++i)
+        for (int64_t h = 0; h < heads; ++h) {
+            const size_t off = (size_t)i * orow + (size_t)h * 133;
+            float g;
+            bool exact_g = true;
+            if (kind == 0)
+                g = 1.0f;
+            else if (kind == 1)
+                g = 0.5f;
+            else {
+                const float sig = 1.0f / (1.0f + expf(-h_bf16(gb[i * grow + h])));
+                const uint16_t g16 = h_to_bf16(sig);
+                g = h_bf16(g16);
+                float lo = sig, hi = sig;
+                for (int k = 0; k < 16; ++k) {
+                    lo = std::nextafterf(lo, 0.0f);
+                    hi = std::nextafterf(hi, (float)INFINITY);
+                }
+                exact_g = h_to_bf16(lo) == g16 && h_to_bf16(hi) == g16;
+            }
+            for (int c = 0; c < 128; ++c) {
+                written[128 + (off + c) * 2] = written[128 + (off + c) * 2 + 1] = true;
+                const uint16_t want =
+                    h_to_bf16(h_bf16(xb[i * xrow + h * (in_dim + 5) + c]) * g);
+                const uint16_t have = go[off + c];
+                ++checked;
+                if (exact_g) {
+                    exact = exact + (have == want);
+                    exact_ok = exact_ok && have == want;
+                } else {
+                    const float wv = h_bf16(want), av = h_bf16(have);
+                    const float error = std::fabs(av - wv);
+                    max_error = std::max(max_error, error);
+                    bound_ok = bound_ok && std::isfinite(av) &&
+                               error <= 0.0001f + 0.008f * std::fabs(wv);
+                }
+            }
+        }
+    for (size_t j = 0; j < got.size(); ++j)
+        if (!written[j]) guards = guards && got[j] == 0xa5;
+    ok(fmt("mla_gate_slice M=%lld heads=%lld in_dim=%lld gate=%d max error %.8g", (long long)M,
+           (long long)heads, (long long)in_dim, kind, max_error)
+           .c_str(),
+       bound_ok);
+    ok(fmt("mla_gate_slice M=%lld heads=%lld %lld of %lld chain elements bit for bit",
+           (long long)M, (long long)heads, (long long)exact, (long long)checked)
+           .c_str(),
+       exact_ok);
+    ok(fmt("mla_gate_slice M=%lld heads=%lld pitched tensors and guards", (long long)M,
+           (long long)heads)
+           .c_str(),
+       guards);
+}
+
 /* An environment variable set (or, with a null value, cleared) for one scope and restored after
  * it: the MLA launcher reads its counting switch at every call. */
 struct ScopedEnv {
@@ -21772,6 +22402,126 @@ static void mla_paged_bench(const Plugin& pl, int64_t M, const std::vector<int64
                         visible * (double)L * (double)heads * 4 / (us4 * 1e6));
         } else
             std::printf("  mla_attn_matrix_bf16 (bar)     row absent\n");
+    }
+}
+
+/* --bench's dense prefill bars: the stock paged-attention prefill rows, attn_prefill_h128_gqa1_bf16kv
+ * and attn_prefill_h256_gqa2_bf16kv, and the decompressed chain's new row attn_prefill_h256_gqa1_bf16kv,
+ * at the card bench's shape - M 2048, 16 query heads a
+ * rank (16 KV heads at gqa 1, 8 at gqa 2), bf16 cache, paged block 16 - over the histories
+ * 8k, 32k and 64k. The tile row and the stock matrix bar measure Ling's MLA op, not the plain
+ * GQA rows; decompressed MLA prefill uses plain MHA (gqa 1) over expanded scratch pages
+ * needs the dense rows' rate at that shape, so these bars print it next to the paged rows and
+ * the bar. ms is per launch; TFLOP/s counts four multiply-adds a head per visible position
+ * (QK and P.V, two each) over the same causal wedge as the paged rows; GB/s is the unique bytes
+ * touched per launch - q, KV, out and the tables - over the launch time, the minimum traffic
+ * any launch can move. */
+static void dense_prefill_bench(const Plugin& pl, int iters) {
+    constexpr int64_t M = 2048, heads = 16, bs = 16;
+    static const int64_t kHists[] = { 8192, 32768, 65536 };
+    static const struct {
+        const char* name;
+        int head_dim;
+        int gqa;
+    } kRows[] = {
+        { "attn_prefill_h128_gqa1_bf16kv", 128, 1 },
+        { "attn_prefill_h256_gqa2_bf16kv", 256, 2 },
+        { "attn_prefill_h256_gqa1_bf16kv", 256, 1 },
+    };
+    for (const int64_t hist : kHists) {
+        const int64_t pages = (hist + bs - 1) / bs;
+        const double visible = M * (double)(hist - M) + M * (M + 1.0) / 2;
+        std::printf(
+            "dense prefill M=%lld heads=%lld history=%lld: %.0f visible positions, %d launches%s\n",
+            (long long)M, (long long)heads, (long long)hist, visible, iters,
+            g_cold > 0 ? " (cold)" : "");
+        for (const auto& spec : kRows) {
+            const int head_dim = spec.head_dim, gqa = spec.gqa;
+            const int kv_heads = heads / gqa;
+            const RadKernelInfo* r = find(pl, spec.name);
+            if (!r) {
+                std::printf("  %-34s row absent\n", spec.name);
+                continue;
+            }
+            std::vector<uint16_t> qh((size_t)(M * heads * head_dim));
+            std::vector<uint16_t> kh((size_t)(pages * kv_heads * bs * 2 * head_dim));
+            for (size_t i = 0; i < qh.size(); ++i)
+                qh[i] = h_to_bf16(0.25f * (float)((int)(st_mix32((uint32_t)i) % 2001) - 1000) / 1000);
+            for (size_t i = 0; i < kh.size(); ++i)
+                kh[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 0x9e3779b9u) % 2001) - 1000) / 1000);
+            void* dq = dalloc(qh.size() * 2);
+            void* dkv = dalloc(kh.size() * 2);
+            void* dout = dalloc((size_t)(M * heads * head_dim) * 2);
+            RadTensor bt = TI32({ 1, pages }, iota_i32(pages));
+            RadTensor su = TI32({ 1 }, { (int32_t)hist });
+            if (!dq || !dkv || !dout || !bt.data || !su.data) {
+                std::printf("  %-34s alloc failed\n", spec.name);
+                continue;
+            }
+            st_memcpy(dq, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(dkv, kh.data(), kh.size() * 2, hipMemcpyHostToDevice);
+            std::vector<RadTensor> ts = {
+                T(dq, RAD_BF16, { M, heads, head_dim }),
+                T(dkv, RAD_BF16, { pages, kv_heads, bs, 2 * head_dim }),
+                bt, su,
+                T(nullptr, RAD_F32, { 1 }),   // k_descale: bf16 cache, absent
+                T(nullptr, RAD_F32, { 1 }),   // v_descale: bf16 cache, absent
+                T(nullptr, RAD_I32, { 1 }),   // cu_seqlens: one uniform sequence
+                T(dout, RAD_BF16, { M, heads, head_dim }),
+            };
+            absent(ts[4]); absent(ts[5]); absent(ts[6]);
+            std::vector<RadParam> ps = {
+                PI("q_len", M), PI("head_dim", head_dim), PI("gqa", gqa),
+                PI("block_size", bs), PI("causal", 1), PI("window", 0),
+                PI("n_head", heads), PI("ctx", hist),
+                PS("q_dtype", "bf16"), PS("kv_dtype", "bf16"),
+            };
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts.data();
+            a.n_t = (int)ts.size();
+            a.p = ps.data();
+            a.n_p = (int)ps.size();
+            a.world_size = 1;
+            const int64_t need = r->scratch ? r->scratch(&a) : 0;
+            if (need < 0) {
+                std::printf("  %-34s scratch hook returned %lld\n", spec.name, (long long)need);
+                continue;
+            }
+            if (need > 0 && !(a.scratch = dalloc((size_t)need))) {
+                std::printf("  %-34s scratch alloc failed\n", spec.name);
+                continue;
+            }
+            a.scratch_bytes = need;
+            const int rc = r->launch(&a, nullptr);
+            if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+                std::printf("  %-34s rc=%d (shape not served)\n", spec.name, rc);
+                continue;
+            }
+            { /* Clocks to deployment speed first, as the paged rows above. */
+                hipEvent_t w0, w1;
+                st_ev_create(&w0);
+                st_ev_create(&w1);
+                st_ev_record(w0, nullptr);
+                float wms = 0;
+                for (int guard = 0; guard < 100000 && wms < 500.0f; ++guard) {
+                    for (int i = 0; i < 8; ++i) r->launch(&a, nullptr);
+                    st_ev_record(w1, nullptr);
+                    st_ev_sync(w1);
+                    st_ev_elapsed(&wms, w0, w1);
+                }
+                st_ev_destroy(w0);
+                st_ev_destroy(w1);
+            }
+            const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+            const double flops = visible * heads * 4.0 * (double)head_dim;
+            const double bytes = 2.0 * (double)M * heads * head_dim * 2.0 +
+                                 (double)pages * kv_heads * bs * 2 * head_dim * 2.0 +
+                                 (double)pages * 4.0 + 4.0;
+            std::printf("  %-34s %10.3f ms  %7.2f TFLOP/s  %7.1f GB/s\n",
+                        spec.name, us / 1000.0, flops / (us * 1e6),
+                        bytes / (us * 1e-6) / 1e9);
+        }
     }
 }
 
@@ -37319,6 +38069,15 @@ static void device_phase(const Plugin& pl) {
      * and the launch is the full-attention form. */
     attn_numeric_case(pl, "attn_prefill_h256_gqa2_i8", 256, 2, 32, "i8", 1024, 256);
     attn_case(pl, "attn_prefill_h256_gqa2_bf16kv", 256, 2, 32, "bf16",     1, 1024);
+    /* Decompressed MLA prefill row: the dense row against libref (the pitched cache, the
+     * guard zones), causal at deep history with a missing page, the non-causal segment flag, and
+     * a partial final block; then the chain's own launches against one f64 softmax. */
+    if (sel("attn_prefill_h256_gqa1_bf16kv")) {
+        attn_prefill_h256_gqa1_check(pl, { 128, 128 }, { 8192, 4096 }, 4, true, 0, 200);
+        attn_prefill_h256_gqa1_check(pl, { 64 }, { 2048 }, 4, false, 0, 126);
+        attn_prefill_h256_gqa1_check(pl, { 7 }, { 249 }, 4, true, -1, -1);
+        attn_prefill_h256_gqa1_chain_check(pl);
+    }
     /* Gemma 4 dense global: head_dim 512, full attention, on the windowed kernel (one row for every
      * q_len): a prefill-shaped launch (q_len 32) and a decode one (1); numeric checks follow. */
     attn_numeric_case(pl, "attn_window_h512_gqa8_i8kv", 512, 8, 32, "i8", 0, 256);
@@ -40190,6 +40949,23 @@ static void device_phase(const Plugin& pl) {
         mla_paged_check(pl, { 1024, 768, 256 }, { 16384, 4096, 0 }, 8, false,
                         "mla_attn_paged_tile_bf16");
     }
+    /* The decompressed prefill's ops (the note's step 1), host references: libref (stock 2.3.0)
+     * predates both rows. The expand takes a partial live block, a dead page, and an offset into
+     * the block; the gate the identity, the exact zero (sigmoid exactly 1/2), and random values. */
+    if (sel("mla_expand_paged_bf16")) {
+        mla_expand_case(pl, 32, 16, 37, 37, 0, 33, 1);
+        mla_expand_case(pl, 8, 16, 17, 17, 5, 11, -1);
+        /* The engine's issue form: the M param collapsed to the band's high, the rows in the
+         * operand. The table covers the rows, not the band, so the old check (table *
+         * block_size >= offset + M) refused this and killed the first deep prefill on the
+         * card; the launcher must accept it and expand the rows only. */
+        mla_expand_case(pl, 8, 16, 8192, 256, 0, 256, -1);
+    }
+    if (sel("mla_gate_slice_bf16")) {
+        mla_gate_case(pl, 9, 32, 256, 0);
+        mla_gate_case(pl, 9, 32, 256, 1);
+        mla_gate_case(pl, 17, 8, 128, 2);
+    }
     if (sel("mla_attn_rows_bf16")) {
         /* A rank's run of rows with all 64 heads (GLM's prefill split by rows), against the matrix
          * row on the same operands. Under 32 rows the rule runs the matrix kernel, so the rows
@@ -41108,6 +41884,10 @@ static void usage(void) {
                 "             The stock mla_attn_matrix_bf16 follows as a bar on its own\n"
                 "             512-wide stack over the same wedge (heads a multiple of 8), and\n"
                 "             heads is the per-rank count the arch serves, 8 by default.\n"
+                "             The dense prefill rows follow as bars at M 2048 over the\n"
+                "             histories 8k/32k/64k, 16 query heads (8 KV heads at gqa 2,\n"
+                "             16 KV heads at gqa 1), bf16 cache, block 16, printing ms,\n"
+                "             TFLOP/s and GB/s.\n"
                 "  --perfdsa CTX [M] [iters]:  GLM's DSA indexer (dsa_score, qsa_select) at a\n"
                 "             real context length and M rows, whole and as one rank's run of a\n"
                 "             step split over 2, 4 and 8 ranks by rows.\n"
@@ -41792,6 +42572,7 @@ int main(int argc, char** argv) {
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
         mla_paged_bench(pl, bench_m, bench_hists, bench_heads, bench_it);
+        dense_prefill_bench(pl, bench_it);
         dfree_all();
 #else
         skip("paged attention bench", "built without HIP");

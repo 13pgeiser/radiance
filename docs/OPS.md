@@ -439,6 +439,13 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `dsa_token_select` | `M`(range) `topk` `window` `block_size` `seqs` | `scores`?, `kv_bt`, `positions`, `cu_seqlens` → `slots`, `length` |
 | `mla_attn_sparse` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `q_rope`?, `kv`, `slots`, `length`, `sinks`w? → `out` |
 | `mla_project` | `M`(range) `heads` `head_dim` `latent_dim` `mode` `dtype` `w_stride`/opt `w_offset`/opt | `a`, `b`w → `y` |
+| `mla_expand_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `n_seq` `slots` `offset`/opt `dtype` | `kv`, `block_table`, `seqused`, `kv_b`w, `out`, `offset`, `extent` |
+| `mla_gate_slice` | `M`(range) `heads` `in_dim` `dtype` | `x`, `gate`? → `out` |
+| `mla_q_pack` | `M`(range) `heads` `dtype` | `q_nope`, `q_rope` → `out` |
+| `mla_expand_rows` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `n_seq` `slots` `dtype` | `x`, `kv_b`w, `cu` → `out`, `pages`? |
+| `attn_partial` | `M`(range) `heads` `head_dim` `block_size` `n_seq` `causal` `scale`:f64/opt `dtype` | `q`, `kv`, `block_table`, `seqused`, `cu_seqlens` → `out` |
+| `attn_partial_merge` | `M`(range) `heads` `head_dim` `dtype` | `run`:inout, `block` |
+| `attn_combine` | `M`(range) `heads` `head_dim` `dtype` | `run` → `out` |
 | `qsa_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` | `q`, `bk`, `bt`, `cu`, `nc` → `score` |
 | `qsa_select` | `M`(range) `blocks` `topk` `ratio` `seqs` `signed`/opt | `score`, `bt`, `nc`, `pos`, `cu` → `sel`, `nsel`, `seqused` |
 | `kv_resolve` | `M`(range) `blocks` `slots` `sel_pitch` `block_bytes` | `sel`:inout, `nsel`, `res`:inout, `slot_block`:inout, `slot_state`:inout, `ctl`:inout, `host`, `kv_cache`:inout |
