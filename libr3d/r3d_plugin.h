@@ -133,6 +133,7 @@ int r3d_rad_cu_repeat     (const RadArgs* a, RadStream s);
 int r3d_rad_chan_affine   (const RadArgs* a, RadStream s);
 int r3d_rad_rope          (const RadArgs* a, RadStream s);
 int r3d_rad_rope_table    (const RadArgs* a, RadStream s);
+int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
 int r3d_rad_ministral_rope(const RadArgs* a, RadStream s);
 int r3d_ministral_init(const RadParam* p, int n, int, int, void** out);
 void r3d_ministral_fini(void* p);
