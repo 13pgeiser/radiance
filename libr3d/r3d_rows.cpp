@@ -3140,7 +3140,7 @@ static const RadKernelInfo kKernels[] = {
   * in the last-arriving workgroup. Same op and schema as moe_router_gemm_topk_scatter, whose band
   * (M <= 16) it does not overlap. The arrival counter is the op instance's (init/fini).
   */
- { "moe_router_gemm_topk_scatter_m64", "router_gemm_topk_scatter", "moe",
+ { "moe_router_gemm_topk_scatter_upto64", "router_gemm_topk_scatter", "moe",
   "ONE launch for M = 1..64: the router GEMM (m16 dot2 phase to 16 rows, WMMA tiles above), then the last-arriving "
   "workgroup reduces them in ascending split order, runs the top-k selection and the counting "
   "sort; the shared expert's gate is one more column block",

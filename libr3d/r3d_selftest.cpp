@@ -3619,7 +3619,7 @@ static void check_router_gemm_m64_numerics() {
     const RadKernelInfo* k = nullptr;
     for (int i = 0; i < rows() && !k; ++i) {
         const RadKernelInfo* r = row_at(i);
-        if (r && r->name && !std::strcmp(r->name, "moe_router_gemm_topk_scatter_m64")) k = r;
+        if (r && r->name && !std::strcmp(r->name, "moe_router_gemm_topk_scatter_upto64")) k = r;
     }
     Launch comp = router_m64_composed;
     if (!k || !k->init || !k->fini || !k->launch || !comp) {
@@ -3806,7 +3806,7 @@ static void check_router_gemm_m16_body() {
     const RadKernelInfo* k = nullptr;
     for (int i = 0; i < rows() && !k; ++i) {
         const RadKernelInfo* r = row_at(i);
-        if (r && r->name && !std::strcmp(r->name, "moe_router_gemm_topk_scatter_m64")) k = r;
+        if (r && r->name && !std::strcmp(r->name, "moe_router_gemm_topk_scatter_upto64")) k = r;
     }
     Launch comp = router_m16_halo;
     if (!k || !k->init || !k->fini || !k->launch || !comp) {
@@ -7083,7 +7083,7 @@ static void check_moe_w4nl_numerics() {
 /* ---- --perfrgs <M> [--halo <libhalo.so>] : the fused router op timed at the served geometry
  * (512 experts, K 2560, top_k 10, norm, the shared expert's gate). Prints microseconds a call, warm
  * (200 back-to-back launches) and cold (a 192 MB memset before each launch evicts the weights;
- * median of 100), for libr3d's row (moe_router_gemm_topk_scatter_m64, or the one --rgrow names) and,
+ * median of 100), for libr3d's row (moe_router_gemm_topk_scatter_upto64, or the one --rgrow names) and,
  * with --halo, libhalo's router_gemm_topk_scatter_bf16 from the second plugin. Both plugins are
  * driven through the same RadKernelInfo ABI with identical inputs. */
 static long long g_perfrgs = 0;
@@ -7297,7 +7297,7 @@ static void rope_perf_main(long long M)
 
 static void router_perf_main(long long M)
 {
-    perf_one(g_h, "libr3d", g_rgrow ? g_rgrow : "moe_router_gemm_topk_scatter_m64", M);
+    perf_one(g_h, "libr3d", g_rgrow ? g_rgrow : "moe_router_gemm_topk_scatter_upto64", M);
     if (g_halo_path) {
         void* hh = dlopen(g_halo_path, RTLD_NOW | RTLD_LOCAL);
         if (!hh) { std::printf("libhalo: %s\n", dlerror()); return; }
