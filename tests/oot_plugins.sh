@@ -63,7 +63,7 @@ dirs="libref libquant"
 # The device libraries: built out of tree only with the tree's HIP compiler, and left out of every
 # comparison below without it. Each declares the family it serves, so a tree built for one family
 # produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11,
-# libcdna without a gfx9, and the checks below compare the two builds of the same list, not a fixed
+# libcdna without gfx908, and the checks below compare the two builds of the same list, not a fixed
 # list.
 # A device library by name; dir_of gives its directory under the source and build trees.
 dir_of() {

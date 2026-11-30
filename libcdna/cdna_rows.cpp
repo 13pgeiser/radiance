@@ -2367,7 +2367,9 @@ extern "C" int rad_plugin_open(void)
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;
-    bool gfx9 = false;
+    /* Only a gfx908 card (gfx_target_version 90008): the code objects are built for it alone, and
+     * gfx906 (MI50/60) has no matrix cores, gfx90a (MI200) a different MFMA set. */
+    bool gfx908 = false;
     while (const dirent* e = readdir(d)) {
         if (e->d_name[0] == '.') continue;
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
@@ -2376,10 +2378,10 @@ extern "C" int rad_plugin_open(void)
         char key[64];
         unsigned long long v = 0;
         while (std::fscanf(f, "%63s %llu", key, &v) == 2)
-            if (!std::strcmp(key, "gfx_target_version") && v >= 90000ull && v < 100000ull)
-                gfx9 = true;
+            if (!std::strcmp(key, "gfx_target_version") && v == 90008ull)
+                gfx908 = true;
         std::fclose(f);
     }
     closedir(d);
-    return gfx9 ? RAD_OK : RAD_E_UNSUPPORTED;
+    return gfx908 ? RAD_OK : RAD_E_UNSUPPORTED;
 }

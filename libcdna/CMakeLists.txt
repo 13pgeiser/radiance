@@ -1,4 +1,5 @@
-# libcdna serves AMD CDNA (gfx908, Instinct MI100) Wave64 GPUs.
+# libcdna serves AMD CDNA1 (gfx908, Instinct MI100) Wave64 GPUs. Only gfx908: gfx906 (MI50/60)
+# lacks the MFMA instructions, and gfx90a (MI200) has a different MFMA set nobody has tested here.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(libcdna LANGUAGES CXX HIP)
@@ -6,10 +7,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(CDNA_GPU_TARGETS "^gfx9")
+rad_plugin_gpu_targets(CDNA_GPU_TARGETS "^gfx908")
 if(NOT CDNA_GPU_TARGETS)
   message(STATUS
-    "libcdna: AMD CDNA (gfx9) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libcdna: AMD CDNA1 (gfx908) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
