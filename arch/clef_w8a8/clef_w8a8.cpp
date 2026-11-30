@@ -66,6 +66,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 RAD_ARCH_PROBE(qwen35_clef_w8a8)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
+/* An imported checkpoint is never a rotated int8 trunk: clef_fp8 serves those. The trunk file's
+ * own SERVES_IMPORTS sits inside its exports block, which RAD_ARCH_NO_EXPORTS suppresses here. */
+RAD_ARCH_SERVES_IMPORTS(0)
 RAD_ARCH_PLUGIN(clef_w8a8, "clef", "w8a8_fwht128", "0.1.0",
                 "Cloudflare's clef / clef-flash (9B, 27B): the Qwen3.5 trunk of qwen35_fp8, "
                 "rotated int8 (w8a8 fwht128), with the joint schema head on the card for "
