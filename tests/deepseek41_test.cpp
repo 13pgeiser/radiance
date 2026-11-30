@@ -197,6 +197,35 @@ TEST(ds41_text_only_serving_declares_no_image_span_router_bias) {
     }
 }
 
+/* The file stager reads a routed layer's file-tier experts by the layer's routing counts, copied
+ * back at its first expert op from the buffer the last route report named. It takes them only from
+ * a RAD_BUF_PERSIST buffer, whose address is the same in every pass (Ctx::route_counts_device), and
+ * reads every layer whole otherwise: all of a rank's on-disk experts, every decode step. The trunk's
+ * counts are declared persistent, at one rank and at three. */
+TEST(ds41_routing_counts_are_persistent_so_the_file_stager_reads_only_what_routes) {
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, world - 1, world);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        int n = 0;
+        for (const auto& buf : b.bufs) {
+            const std::string& s = buf.name;
+            const std::string tail = "expert_counts";
+            if (s.size() < tail.size() || s.compare(s.size() - tail.size(), tail.size(), tail) != 0)
+                continue;
+            CHECK_EQ(buf.d.kind, (int)RAD_BUF_PERSIST);
+            ++n;
+        }
+        CHECK(n >= 1);
+    }
+}
+
 /* Only bf16 and fp8 caches are served; the probe says fp8 is one. */
 TEST(ds41_kv_cache_dtypes_other_than_bf16_and_fp8_are_refused) {
     Ds41Meta dm(2);
