@@ -368,6 +368,7 @@ int r3d_shape_chan_affine     (const RadParam* p, int n_p, int operand, RadOpdDe
 int r3d_shape_fill            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_cu_repeat       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope            (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_rope_axial      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_rope_table      (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_attn_vit        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_kv_store        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

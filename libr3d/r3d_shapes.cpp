@@ -283,6 +283,21 @@ int r3d_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     R3D_PICK(list);
 }
 
+/* The same row at mode axial: positions are [2, M] component-major (the vision tower's row and column),
+ * each drawn below M. */
+int r3d_shape_rope_axial(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t nh  = gi(p, n_p, "n_head", 0);
+    const int64_t nkv = gi(p, n_p, "n_head_kv", nh);
+    if (M <= 0 || hd <= 0 || nh <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, M, (nh + 2 * nkv) * hd),   /* qkv, INOUT */
+        opd_idx(2, 0, -1, 0, M)                            /* positions [2, M] */
+    };
+    R3D_PICK(list);
+}
+
 /* attn_dense at head_dim 72 (the vision tower): q, k, v [M, 1, hd], cu_seqlens [0, M], out [M, 1, hd]. The
  * head count is not a parameter (the kernel reads it off q); one head is the smallest geometry. */
 int r3d_shape_attn_vit(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

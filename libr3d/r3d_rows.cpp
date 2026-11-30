@@ -2518,7 +2518,7 @@ static const RadKernelInfo kKernels[] = {
   "bf16 qkv in place, i32 positions, fp32 angles",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cRopeAxial), NOTUNE,
-  nullptr, nullptr, r3dh_rad_rope_axial, nullptr, nullptr, nullptr, r3d_shape_rope },
+  nullptr, nullptr, r3dh_rad_rope_axial, nullptr, nullptr, nullptr, r3d_shape_rope_axial },
 
 { "kv_store_bf16", "kv_store", "attn",
   "K and V into a paged cache at the slot mapping, bf16 to bf16",
