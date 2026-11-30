@@ -137,6 +137,10 @@ static bool is_expert_iqr_row(const char* name) {
                     !std::strcmp(name, "model_moe_iqr_1280_1280_strict"));
 }
 
+static bool is_head_iqr_row(const char* name) {
+    return name && (!std::strcmp(name, "embed_lookup_iqr") || !std::strcmp(name, "logits_gemm_vocab_iqr"));
+}
+
 static void check_table() {
     const int n = rows();
     std::printf("== rows: %d, schemas: %d\n", n, schemas());
@@ -168,6 +172,10 @@ static void check_table() {
         if (!std::strcmp(k->name, "gemm_nt_q_iqr") || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
+        } else if (is_head_iqr_row(k->name)) {
+            const bool vocab = !std::strcmp(k->name, "logits_gemm_vocab_iqr");
+            if (!k->layout || !k->relayout || vocab != (k->unrelayout != nullptr))
+                fail("row '%s' lacks its packed weight hooks", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
                    || (k->relayout && !k->layout) || k->unrelayout) {
             fail("row '%s' declares a layout hook; libr3d stores weights in order", k->name);
@@ -2484,6 +2492,10 @@ static int run_row(int i) {
     std::printf("== %s (%s)\n", k->name, k->op);
     if (is_expert_iqr_row(k->name)) {
         skip("packed expert tables require the r3d_moe_iqr_host and r3d_moe_iqr_gpu fixtures");
+        return 0;
+    }
+    if (is_head_iqr_row(k->name)) {
+        skip("packed tables need the IQR relayout; covered by r3dh_iqr_head_device_test_card");
         return 0;
     }
 #ifndef RAD_HAVE_HIP

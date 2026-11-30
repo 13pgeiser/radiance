@@ -1398,6 +1398,12 @@ static const RadConstraint cMlaAttnPaged[] = {
 };
 
 static const RadConstraint cEmbed[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 2) };
+#ifdef R3D_DENSE_IQR
+extern "C" int r3dh_rad_embed_lookup_iqr(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_layout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_iqr_embed(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+static const RadConstraint cEmbedIqr[] = { C_IN("dtype", "bf16"), C_DIV("n_embd", 128) };
+#endif
 
 /* The gather's and scatter's dtype, and a row wide enough for a lane to own a pair. */
 static const RadConstraint cGatherBf16[]   = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
@@ -2009,6 +2015,20 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cEmbed), NOTUNE,
   nullptr, nullptr, r3d_rad_embed_lookup, nullptr, nullptr, nullptr, r3d_shape_embed_lookup },
+
+#ifdef R3D_DENSE_IQR
+{ "embed_lookup_iqr", "embed_lookup", "gemm",
+  "embedding gather over an IQR table kept at its codes' width: a workgroup a token and 128 columns, each thread "
+  "a value decoded from its codes, the 128-wide Hadamard of a rotated table undone in LDS",
+  "n_embd a multiple of 128; a negative or out-of-range id writes a zero row",
+  "i32 tokens, an IQR table (table, zero or int8 grid, or a 4096-state trellis, rotated or not), bf16 output; each "
+  "value the form's int8 times its row's scale, the rotation undone in f32 and rounded once, as the table widened "
+  "to bf16 would hold it",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cEmbedIqr), NOTUNE,
+  nullptr, nullptr, r3dh_rad_embed_lookup_iqr, nullptr, r3dh_rad_layout_iqr_embed,
+  r3dh_rad_relayout_iqr_embed, r3d_shape_embed_lookup },
+#endif
 
 { "gather_rows_bf16", "gather_rows", "elem", "y[r] = x[idx[r]]",
   "any n; a workgroup a row", "bf16 rows, i32 indices",
