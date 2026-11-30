@@ -651,3 +651,165 @@ extern "C" int v20_rad_logits_gemm_i8(const RadArgs* a, RadStream stream) {
 
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
+
+/* ================================================================== logit_rerank (i8 head)
+ *
+ * Rescores R <= 64 candidate global ids per row against the stored v20.i8lm.r128 head rows,
+ * sorts descending by f32 score (ties to lower global id, pads id=-1 val=-inf last), and writes
+ * idx, val, and optional f32 pairs ([id_bits, val]). Safe when idx aliases idx_in.
+ */
+constexpr int kRerankMaxR = 64;
+
+template <bool X_ALIGN16>
+__global__ __launch_bounds__(256) void logit_rerank_i8_kernel(
+    const uint16_t* __restrict__ X, const uint8_t* __restrict__ W,
+    const int32_t* IN, int32_t* IDX,
+    float* __restrict__ VAL, float* __restrict__ PAIRS,
+    int M, int R, int K, int G, long long voff, long long NV,
+    int x_ld, long long w_stride, int in_ld, int idx_ld, int val_ld, int pr_ld) {
+    __shared__ int32_t s_id[kRerankMaxR];
+    __shared__ float   s_val[kRerankMaxR];
+
+    const int m    = (int)blockIdx.x;
+    if (m >= M) return;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wave = tid >> 6; /* 0..3 */
+    const int q    = lane >> 3; /* 0..7: 8 groups in parallel */
+    const int kl   = lane & 7;  /* 0..7: 16 elems/lane */
+
+    const uint16_t* x_row = X + (size_t)m * x_ld;
+    const int32_t*  in_row = IN + (size_t)m * in_ld;
+
+    for (int r = wave; r < R; r += 4) {
+        const long long g_id = (long long)in_row[r];
+        const long long loc  = g_id - voff;
+        if (g_id < 0 || loc < 0 || loc >= NV) {
+            if (lane == 0) {
+                s_id[r]  = -1;
+                s_val[r] = -INFINITY;
+            }
+            continue;
+        }
+        const uint8_t*  w_row = W + (size_t)loc * (size_t)w_stride;
+        const uint16_t* s_row = (const uint16_t*)(w_row + (size_t)K);
+
+        float acc = 0.0f;
+        for (int g = q; g < G; g += 8) {
+            const size_t k_off = (size_t)g * kGroup + (size_t)kl * 16u;
+            const v20_u32x4 x0 = load_bf16x8<X_ALIGN16>(x_row + k_off);
+            const v20_u32x4 x1 = load_bf16x8<X_ALIGN16>(x_row + k_off + 8u);
+            const v20_u32x4 wv = *(const __attribute__((address_space(1))) v20_u32x4*)(w_row + k_off);
+            float wf[16];
+            unpack_i8x16_f32(wv, wf);
+            const float sub = dot_bf16x16_wf16(x0, x1, wf);
+            const float sc  = bf16_to_f32((uint16_t)ldg_u16(s_row + g));
+            acc = __builtin_fmaf(sub, sc, acc);
+        }
+        acc = v20_xor_sum<64>(acc);
+        if (lane == 0) {
+            s_id[r]  = (int32_t)g_id;
+            s_val[r] = acc;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t used_mask = 0ull;
+        int32_t* idx_row = IDX + (size_t)m * idx_ld;
+        float*   val_row = VAL + (size_t)m * val_ld;
+        float*   pr_row  = PAIRS ? (PAIRS + (size_t)m * pr_ld) : nullptr;
+
+        for (int o = 0; o < R; ++o) {
+            int best = -1;
+            int32_t bid = -1;
+            float   bv  = -INFINITY;
+            for (int c = 0; c < R; ++c) {
+                if ((used_mask >> c) & 1ull) continue;
+                const int32_t cid = s_id[c];
+                if (cid < 0) continue;
+                const float cv = s_val[c];
+                if (best < 0 || cv > bv || (cv == bv && cid < bid)) {
+                    best = c;
+                    bid  = cid;
+                    bv   = cv;
+                }
+            }
+            if (best >= 0) used_mask |= (1ull << best);
+            const int32_t oid = (best >= 0) ? bid : -1;
+            const float   ov  = (best >= 0) ? bv  : -INFINITY;
+            idx_row[o] = oid;
+            val_row[o] = ov;
+            if (pr_row) {
+                pr_row[2 * o + 0] = __int_as_float(oid);
+                pr_row[2 * o + 1] = ov;
+            }
+        }
+    }
+}
+
+extern "C" int v20_rad_logit_rerank_i8(const RadArgs* a, RadStream stream) {
+    if (!a) return V20_NO(RAD_E_INVAL);
+    const char* dt = v20_gets(a, "dtype");
+    if (dt && std::strcmp(dt, "bf16") != 0) return V20_NO(RAD_E_DTYPE);
+
+    const RadTensor* X   = v20_opt(a, 0);
+    const RadTensor* W   = v20_opt(a, 1);
+    const RadTensor* IN  = v20_opt(a, 2);
+    const RadTensor* IDX = v20_opt(a, 3);
+    const RadTensor* VAL = v20_opt(a, 4);
+    const RadTensor* PR  = v20_opt(a, 5);
+    if (!X || !W || !IN || !IDX || !VAL) return V20_NO(RAD_E_INVAL);
+    if (!v20_is_bf16(X) || !v20_is_i8(W) || !v20_is_i32(IN) ||
+        !v20_is_i32(IDX) || !v20_is_f32(VAL))
+        return V20_NO(RAD_E_DTYPE);
+    if (v20_has(PR) && !v20_is_f32(PR)) return V20_NO(RAD_E_DTYPE);
+
+    const long long R    = v20_geti_or(a, "R", 0);
+    const long long NV   = v20_geti_or(a, "n_vocab", 0);
+    const long long K    = v20_geti_or(a, "n_embd", 0);
+    const long long voff = v20_geti_or(a, "vocab_off", 0);
+    if (R < 1 || R > kRerankMaxR || NV < 1 || K < kGroup || (K % kGroup) != 0)
+        return V20_NO(RAD_E_SHAPE);
+
+    const long long xnel = v20_numel(X);
+    if (xnel < K || (xnel % K) != 0) return V20_NO(RAD_E_SHAPE);
+    const long long M = xnel / K;
+    if (M < 1 || M > 0x7fffffffLL) return V20_NO(RAD_E_SHAPE);
+
+    long long xrows = 0, inrows = 0, idxrows = 0, valrows = 0, prrows = 0;
+    const long long x_ld   = v20_rows_pitch(X, K, &xrows);
+    const long long in_ld  = v20_rows_pitch(IN, R, &inrows);
+    const long long idx_ld = v20_rows_pitch(IDX, R, &idxrows);
+    const long long val_ld = v20_rows_pitch(VAL, R, &valrows);
+    const long long pr_ld  = v20_has(PR) ? v20_rows_pitch(PR, R * 2, &prrows) : 0;
+    if (x_ld < K || in_ld < R || idx_ld < R || val_ld < R) return V20_NO(RAD_E_STRIDE);
+    if (xrows < M || inrows < M || idxrows < M || valrows < M) return V20_NO(RAD_E_SHAPE);
+    if (v20_has(PR) && (pr_ld < R * 2 || prrows < M)) return V20_NO(RAD_E_SHAPE);
+    if (!v20_contig(W)) return V20_NO(RAD_E_STRIDE);
+    if (!v20_aligned(v20_p(W), 16)) return V20_NO(RAD_E_ALIGN);
+
+    const long long w_stride = lm_i8_row_bytes(K);
+    if (W->rank != 2 || W->shape[0] != NV || (W->shape[1] != K && W->shape[1] != w_stride))
+        return V20_NO(RAD_E_SHAPE);
+    const bool x_al16 = ((((uintptr_t)v20_p(X)) & 15u) == 0u) && ((x_ld & 7LL) == 0LL);
+    const hipStream_t st = (hipStream_t)stream;
+
+    const uint16_t* Xp   = (const uint16_t*)v20_p(X);
+    const uint8_t*  Wp   = (const uint8_t*)v20_p(W);
+    const int32_t*  INp  = (const int32_t*)v20_p(IN);
+    int32_t*        IDXp = (int32_t*)v20_wp(IDX);
+    float*          VALp = (float*)v20_wp(VAL);
+    float*          PRp  = v20_has(PR) ? (float*)v20_wp(PR) : nullptr;
+
+    if (x_al16) {
+        logit_rerank_i8_kernel<true><<<dim3((unsigned)M), dim3(256u), 0, st>>>(
+            Xp, Wp, INp, IDXp, VALp, PRp, (int)M, (int)R, (int)K, (int)(K / kGroup),
+            voff, NV, (int)x_ld, w_stride, (int)in_ld, (int)idx_ld, (int)val_ld, (int)pr_ld);
+    } else {
+        logit_rerank_i8_kernel<false><<<dim3((unsigned)M), dim3(256u), 0, st>>>(
+            Xp, Wp, INp, IDXp, VALp, PRp, (int)M, (int)R, (int)K, (int)(K / kGroup),
+            voff, NV, (int)x_ld, w_stride, (int)in_ld, (int)idx_ld, (int)val_ld, (int)pr_ld);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
+}

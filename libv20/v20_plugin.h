@@ -103,6 +103,7 @@ int v20_rad_gemm_w8a8(const RadArgs*, RadStream);
 int v20_rad_gemm_bf16(const RadArgs*, RadStream);
 int v20_rad_logits_gemm_bf16(const RadArgs*, RadStream);
 int v20_rad_logits_gemm_i8(const RadArgs*, RadStream);
+int v20_rad_logit_rerank_i8(const RadArgs*, RadStream);
 
 /* --- TP collectives (v20_collectives.hip) --- */
 int v20_ar_init(const RadParam*, int, int, int, void**);

@@ -198,7 +198,7 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
     const uint8_t* __restrict__ B, const uint32_t* __restrict__ BS,
     uint16_t* __restrict__ Y, int M, int N, int G,
     int a_ld, int sa_ld, int mpad, int b_rb, int y_ld) {
-    static_assert((TM == 4 || TM == 16) && TN == 32 && KW == 4, "w2a8_m16_kw_kernel TM in {4,16} TN=32 KW=4");
+    static_assert((TM == 4 || TM == 8 || TM == 16) && TN == 32 && KW == 4, "w2a8_m16_kw_kernel TM in {4,8,16} TN=32 KW=4");
     constexpr int MI = TM / 4;
     constexpr int NJ = TN / 16;
 
@@ -608,8 +608,9 @@ extern "C" int v20_rad_gemm_w2a8(const RadArgs* a, RadStream stream) {
                     (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);                      \
             }                                                                                     \
         } while (0)
-        if (M <= 4) V20_W2_KW(4);
-        else        V20_W2_KW(16);
+        if (M <= 4)      V20_W2_KW(4);
+        else if (M <= 8) V20_W2_KW(8);
+        else             V20_W2_KW(16);
 #undef V20_W2_KW
     } else {
         const dim3 grid((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + 63) / 64));

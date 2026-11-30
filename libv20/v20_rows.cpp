@@ -142,6 +142,12 @@ static const RadOperandSpec oDflashTree[] = {
 static const RadParamSpec pRowTopkMerge[] = {
     P_INT("M"), P_INT("R"), P_INT("world_size"), P_STR("dtype")
 };
+static const RadParamSpec pLogitRerank[] = { P_INT("M"), P_INT("R"), P_INT("n_vocab"),
+                                             P_INT("n_embd"), P_INTO("vocab_off"), P_STR("dtype") };
+static const RadOperandSpec oLogitRerank[] = {
+    { "x", RAD_OPD_IN, 0 }, { "head", RAD_OPD_WEIGHT, 0 }, { "idx_in", RAD_OPD_IN, 0 },
+    { "idx", RAD_OPD_OUT, 0 }, { "val", RAD_OPD_OUT, 0 }, { "pairs", RAD_OPD_OUT, 1 }
+};
 static const RadOperandSpec oRowTopkMerge[] = {
     { "gathered", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_OUT, 0 }, { "val", RAD_OPD_OUT, 0 }
 };
@@ -609,6 +615,8 @@ static const RadOpSchema kSchemas[] = {
            "Vocabulary-weighted multi-class IQR-V4 logits GEMM."),
     SCHEMA("row_topk", pRowTopk, oRowTopk,
            "Per-row top-R selection over bf16 matrix (descending, lower-col tie-break)."),
+    SCHEMA("logit_rerank", pLogitRerank, oLogitRerank,
+           "Rescore R candidate global ids per row against the int8 lm_head and re-sort."),
     SCHEMA("row_topk_merge", pRowTopkMerge, oRowTopkMerge,
            "Merge world_size all-gathered per-rank top-R candidate pair sets."),
     SCHEMA("gdn_conv_prep", pGdnConvPrep, oGdnConvPrep,
@@ -698,6 +706,9 @@ static const RadConstraint cGemmBf16[]  = { C_IN("dtype", "bf16"), C_GE("M", 1),
                                             C_GE("K", 1) };
 static const RadConstraint cLogitsBf[]  = { C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("n_vocab", 1),
                                             C_GE("n_embd", 1) };
+static const RadConstraint cLogitRerankI8[] = { C_IN("dtype", "bf16"), C_GE("M", 1),
+                                                C_GE("R", 1), C_LE("R", 64), C_GE("n_vocab", 1),
+                                                C_GE("n_embd", 128), C_DIV("n_embd", 128) };
 static const RadConstraint cLogitsI8[]  = { C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("n_vocab", 1),
                                             C_GE("n_embd", 128), C_DIV("n_embd", 128) };
 static const RadConstraint cArBf16P2p[] = { C_IN("dtype", "bf16"), C_EQ("world_size", 2),
@@ -1262,6 +1273,14 @@ static const RadKernelInfo kKernels[] = {
       "dtype=bf16, n_embd%128==0, any M, n_vocab", "bf16 x, i8+bf16-scale lm_head -> f32 logits",
       RAD_DOMAIN_DEVICE, V20_PRIO + 1, ROW(cLogitsI8), NOTUNE,
       nullptr, nullptr, v20_rad_logits_gemm_i8, nullptr,
+      v20_rad_layout_logits_i8, v20_rad_relayout_logits_i8, nullptr,
+      v20_rad_unrelayout_logits_i8 },
+
+    { "v20_logit_rerank_i8", "logit_rerank", "vocab",
+      "wave64 per-128-group i8 candidate logit rescoring + descending sort (ties to lower id)",
+      "dtype=bf16, R <= 64, n_embd%128==0, any M, n_vocab", "bf16 x, i8+bf16-scale lm_head, i32 idx_in -> i32 idx, f32 val[, pairs]",
+      RAD_DOMAIN_DEVICE, V20_PRIO + 1, ROW(cLogitRerankI8), NOTUNE,
+      nullptr, nullptr, v20_rad_logit_rerank_i8, nullptr,
       v20_rad_layout_logits_i8, v20_rad_relayout_logits_i8, nullptr,
       v20_rad_unrelayout_logits_i8 },
 
