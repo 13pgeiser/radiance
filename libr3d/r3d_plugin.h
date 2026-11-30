@@ -468,6 +468,12 @@ int64_t r3d_rad_attn_prefill_h256_i8_scratch     (const RadArgs* a);
 int     r3d_rad_attn_prefill_h256_gqa8_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_prefill_h256_gqa8_i8_scratch(const RadArgs* a);
 
+/* --- the bf16-cache forms of the gqa 6 decode and prefill rows (r3d_attn_decode_h256.hip, r3d_attn_prefill_h256.hip). */
+int     r3d_rad_attn_decode_h256_bf16         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_bf16_scratch (const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_bf16        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_bf16_scratch(const RadArgs* a);
+
 /* The gated form (attn_paged_gate_had_quant): the same rows with the gate and the rotated int8
  * quantiser in the merge epilogue (operands 8..10: gate, codes, scales). */
 int     r3d_rad_attn_decode_ghq_h256_gqa6_i8        (const RadArgs* a, RadStream s);

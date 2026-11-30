@@ -1455,6 +1455,19 @@ extern "C" int r3d_rad_attn_decode_h256_i8(const RadArgs* a, RadStream s) {
     return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
 }
 
+/* The bf16 cache: a token's row is 2 * 256 = 512 elements, decode_common's default (row 0).
+ * KVP 1 is libhalo's halo_attn_decode_h256_gqa6_bf16kv. */
+extern "C" int64_t r3d_rad_attn_decode_h256_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
 /* ---- the same entry points at 8 queries per KV head (Qwen3.6-35B-A3B and ornith: 16 heads over 2).
  * libhalo's gqa 8 is this body at GQA 8 (libhalo/halo_attn_paged_gqa8.hip, G8_I8_ENTRIES); the verify
  * width is q_len <= 8, since a decode workgroup holds 64 rows of q_len * gqa. */

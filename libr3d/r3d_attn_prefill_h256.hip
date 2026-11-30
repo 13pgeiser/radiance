@@ -959,6 +959,19 @@ extern "C" int r3d_rad_attn_prefill_h256_i8(const RadArgs* a, RadStream s) {
     return r3dh_attn_prefill_h256_gqa6_i8kv(&r, (hipStream_t)s);
 }
 
+/* The bf16 cache: a token's row is 2 * 256 = 512 elements (fill_paged's default). KVP 1 is
+ * libhalo's halo_rad_attn_prefill_h256_bf16. */
+extern "C" int64_t r3d_rad_attn_prefill_h256_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h256_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    int rc = fill_paged(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    P_SPLIT(a, &r);
+    return prefill_launch<1>(&r, (hipStream_t)s);
+}
+
 /* ---- gqa 8: libhalo/r3dh_attn_paged_gqa8.hip geometry, launch and the i8 prefill pair ---- */
 #ifndef R3DH_ATTN_GQA
 #define R3DH_ATTN_GQA  8

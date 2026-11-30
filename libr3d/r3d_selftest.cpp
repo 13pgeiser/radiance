@@ -534,6 +534,15 @@ static void check_shapes() {
                           PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "bf16"), PI("n_head", 16), PI("max_ctx", 4096),
                           PI("max_seqs", 256) } },
+        /* The 27B's band: head_dim 256, six queries per KV head over a bf16 cache. */
+        { "attn_paged", { PI("q_len", 8), PI("head_dim", 256), PI("gqa", 6), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "bf16"), PI("n_head", 12), PI("ctx", 4096),
+                          PI("max_ctx", 4096), PI("max_seqs", 4) } },
+        { "attn_paged", { PI("q_len", 2048), PI("head_dim", 256), PI("gqa", 6), PI("block_size", 16),
+                          PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "bf16"), PI("n_head", 12), PI("ctx", 4096),
+                          PI("max_ctx", 4096), PI("max_seqs", 4) } },
         { "attn_paged", { PI("q_len", 7), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
                           PI("causal", 0), PI("window", 0), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "fp8_e4m3"), PI("n_head", 16), PI("max_ctx", 4096),
@@ -6413,14 +6422,14 @@ static void check_rms_had_numerics() {
  * the builder calls it (params, no tensors) and must size the partials: decode_common refuses a launch
  * without them. */
 static void check_attn_decode_h256_i8() {
-    std::printf("== attn_paged decode and prefill over the int8 cache, head_dim 256, by value\n");
+    std::printf("== attn_paged decode and prefill over the int8 and bf16 caches, head_dim 256, by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: attention is not run");
 #else
     using namespace moenum;
     auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
-    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; };
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; };
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
         { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
@@ -6434,6 +6443,11 @@ static void check_attn_decode_h256_i8() {
         { "attn_prefill_h256_gqa6_i8", 6, 70, 1, nullptr },
         { "attn_prefill_h256_gqa8_i8", 8, 20, 1, nullptr },
         { "attn_prefill_h256_gqa8_i8", 8, 60, 1, nullptr },
+        { "attn_decode_h256_gqa6_bf16kv", 6, 1, 1, nullptr, true },
+        { "attn_decode_h256_gqa6_bf16kv", 6, 4, 1, nullptr, true },
+        { "attn_decode_h256_gqa6_bf16kv", 6, 10, 1, nullptr, true },
+        { "attn_prefill_h256_gqa6_bf16kv", 6, 33, 1, nullptr, true },
+        { "attn_prefill_h256_gqa6_bf16kv", 6, 70, 1, nullptr, true },
     };
     /* Byte differences of two device buffers, with the first mismatching byte. */
     auto gq_diff = [&](void* a0, void* a1, size_t bytes, long long* first) {
@@ -6461,7 +6475,8 @@ static void check_attn_decode_h256_i8() {
         }
         bool gq_ok = true;
         char gq_msg[256] = {};
-        const long long hd = 256, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len, row = 2 * hd + 4;
+        const long long hd = 256, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len,
+                         row = cs.bf ? 2 * hd : 2 * hd + 4;
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {
             if (ql > ctx) continue;   /* a prefill case never has fewer keys than queries */
@@ -6471,7 +6486,7 @@ static void check_attn_decode_h256_i8() {
             auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
             std::vector<uint16_t> q((size_t)(ql * nh * hd));
             for (auto& v : q) v = f32_to_bf16(draw(1.5f));
-            std::vector<int8_t> kv((size_t)(nb * nkv * bs * row));
+            std::vector<int8_t> kv((size_t)(nb * nkv * bs * row) * (cs.bf ? 2 : 1));
             for (auto& v : kv) v = (int8_t)((int)(rnd() % 255u) - 127);
             for (long long s = 0; s < nb * nkv * bs; ++s) {     /* the two f16 scales of each row */
                 const uint16_t ks = f32_to_f16(0.002f + 0.006f * (float)(rnd() & 0xff) / 255.0f);
@@ -6479,12 +6494,17 @@ static void check_attn_decode_h256_i8() {
                 std::memcpy(kv.data() + (size_t)(s * row + 2 * hd), &ks, 2);
                 std::memcpy(kv.data() + (size_t)(s * row + 2 * hd + 2), &vs, 2);
             }
+            if (cs.bf)   /* bf16 K and V values in place of the codes */
+                for (size_t i = 0; i < kv.size() / 2; ++i) {
+                    const uint16_t b = f32_to_bf16(draw(1.0f));
+                    std::memcpy(kv.data() + 2 * i, &b, 2);
+                }
             std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
             for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);  /* a permutation */
             std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", cs.gqa),
                                         pi("block_size", bs), pi("causal", cs.causal), pi("window", 0),
                                         pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
-                                        ps("q_dtype", "bf16"), ps("kv_dtype", "i8"),
+                                        ps("q_dtype", "bf16"), ps("kv_dtype", cs.bf ? "bf16" : "i8"),
                                         RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale } };
             char what[128];
             std::snprintf(what, sizeof(what), "%s, q_len %lld, %s, context %lld", cs.row, ql,
@@ -6498,10 +6518,20 @@ static void check_attn_decode_h256_i8() {
                 continue;
             }
 
-            auto code_scale = [&](long long j, long long kh, int half, const int8_t** codes) {
-                const int8_t* slot = kv.data() + (size_t)(((bt[(size_t)(j / bs)] * nkv + kh) * bs + j % bs) * row);
-                uint16_t h; std::memcpy(&h, slot + 2 * hd + 2 * half, 2);
-                *codes = slot + half * hd;
+            std::vector<double> kvbuf((size_t)hd);
+            auto code_scale = [&](long long j, long long kh, int half, const double** codes) {
+                const size_t slot = (size_t)(((bt[(size_t)(j / bs)] * nkv + kh) * bs + j % bs) * row);
+                *codes = kvbuf.data();
+                if (cs.bf) {   /* a bf16 cache: the value itself, scale 1 */
+                    for (long long e = 0; e < hd; ++e) {
+                        uint16_t b; std::memcpy(&b, kv.data() + 2 * (slot + (size_t)(half * hd + e)), 2);
+                        kvbuf[(size_t)e] = (double)bf16_to_f32(b);
+                    }
+                    return 1.0;
+                }
+                const int8_t* sl = kv.data() + slot;
+                uint16_t h; std::memcpy(&h, sl + 2 * hd + 2 * half, 2);
+                for (long long e = 0; e < hd; ++e) kvbuf[(size_t)e] = (double)sl[half * hd + e];
                 return (double)f16_to_f32(h);
             };
             std::vector<double> ref((size_t)(ql * nh * hd));
@@ -6512,7 +6542,7 @@ static void check_attn_decode_h256_i8() {
                     std::vector<double> sc((size_t)(last + 1));
                     double mx = -1e300;
                     for (long long j = 0; j <= last; ++j) {
-                        const int8_t* c; const double ks = code_scale(j, kh, 0, &c);
+                        const double* c; const double ks = code_scale(j, kh, 0, &c);
                         double d = 0;
                         for (long long e = 0; e < hd; ++e)
                             d += (double)bf16_to_f32(q[(size_t)((r * nh + h) * hd + e)]) * ((double)c[e] * ks);
@@ -6522,7 +6552,7 @@ static void check_attn_decode_h256_i8() {
                     double sum = 0;
                     std::vector<double> acc((size_t)hd, 0.0);
                     for (long long j = 0; j <= last; ++j) {
-                        const int8_t* c; const double vs = code_scale(j, kh, 1, &c);
+                        const double* c; const double vs = code_scale(j, kh, 1, &c);
                         const double w = std::exp(sc[(size_t)j] - mx);
                         sum += w;
                         for (long long e = 0; e < hd; ++e) acc[(size_t)e] += w * ((double)c[e] * vs);
@@ -6536,7 +6566,7 @@ static void check_attn_decode_h256_i8() {
             t[0].shape[0] = ql; t[0].shape[1] = nh; t[0].shape[2] = hd;
             t[0].stride[0] = nh * hd; t[0].stride[1] = hd; t[0].stride[2] = 1;
             t[7] = t[0]; t[7].data = dv.put(nullptr, q.size() * 2);
-            t[1].data = dv.put(kv.data(), kv.size()); t[1].dtype = RAD_I8; t[1].rank = 4;
+            t[1].data = dv.put(kv.data(), kv.size()); t[1].dtype = cs.bf ? RAD_BF16 : RAD_I8; t[1].rank = 4;
             t[1].shape[0] = nb; t[1].shape[1] = nkv; t[1].shape[2] = bs; t[1].shape[3] = row;
             t[1].stride[0] = nkv * bs * row; t[1].stride[1] = bs * row; t[1].stride[2] = row;
             t[1].stride[3] = 1;
