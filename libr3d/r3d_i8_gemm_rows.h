@@ -63,6 +63,52 @@ inline constexpr RadKernelInfo native_iq8r_tiled{
     RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, native_iq8r_tiled_constraints, std::size(native_iq8r_tiled_constraints), nullptr, 0, nullptr,
     nullptr, nullptr, r3d_rad_gemm_nt_q_i8a8, nullptr, r3d_layout_gemm_q_iq8r_weight, r3d_relayout_gemm_q_iq8r_weight, r3d_shape_gemm_nt_q_i8a8};
 
+
+/* ---- libhalo's IQ8R rows (r3dh_gemm_i8a8.hip, r3dh_i8_layout.cpp) -------------------------------------
+ *
+ * The same int8 kernels at IQ8R's group, over the weight in libhalo's stored form: codes in the
+ * 64-byte fragment order (tag r4d.i8h.w.frag64), one bf16 scale per (row, 256 of K) in tile-major
+ * order (r4d.iq8r.s.t16; the product of IQ8R's two scale levels, rounded once). They outrank the two
+ * libr3d IQ8R rows above (60), which cover no shape these two do not, so one weight has one stored
+ * form in every band. The hooks write and read BOTH weight operands (b, b_scale); no unrelayout and no
+ * operand description (the selftest's generic cases feed canonical planes, these rows read the stored
+ * form: gemm_nt_q is checked by value through rad-kbench, which runs the layout hooks). */
+extern "C" int r3dh_rad_gemm_i8a8_m16(const RadArgs*, RadStream);
+extern "C" int64_t r3dh_rad_gemm_i8a8_m16_scratch(const RadArgs*);
+extern "C" int r3dh_rad_gemm_i8a8_tiled(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_layout_i8_block(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_i8_block(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+
+inline constexpr RadConstraint halo_iq8r_m16_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 256}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 64},
+    {"K", RAD_C_GE, 256}, {"K", RAD_C_DIV, 256}, {"N", RAD_C_GE, 16}, {"N", RAD_C_DIV, 16}};
+inline constexpr RadKernelInfo halo_iq8r_m16{
+    "gemm_nt_q_iq8r_halo_m16", "gemm_nt_q", "gemm",
+    "libhalo's gemm_iq8r_nt_m16: a wave a 16-column tile over up to four 16-row tiles, the iu8 wave matrix "
+    "accumulating in int32 over a 256-K scale block (two 128-K units) and folding once; at one row tile a "
+    "GEMV with its own split law",
+    "group 256, dtype i8a8h, M <= 64, K a multiple of 256, N a multiple of 16; the weight in the stored form "
+    "this row's relayout hook writes; outranks gemm_nt_q_iq8r_m64",
+    "I8 a row-major with an f32 scale per (row, 256 of K) (had_quant_act_i8g's at group 256), the rotated I8 "
+    "weight in the 64-byte fragment order with a bf16 scale per (row, 256 of K) tile-major (the product of "
+    "IQ8R's two levels), bf16 y; the 256-K sub-sum is an exact int32, folded once as quant_dot's",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 10, halo_iq8r_m16_constraints, std::size(halo_iq8r_m16_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_i8a8_m16, r3dh_rad_gemm_i8a8_m16_scratch, r3dh_rad_layout_i8_block, r3dh_rad_relayout_i8_block};
+
+inline constexpr RadConstraint halo_iq8r_tiled_constraints[]{
+    {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 256}, {"M", RAD_C_GE, 1},
+    {"K", RAD_C_GE, 256}, {"K", RAD_C_DIV, 256}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128}};
+inline constexpr RadKernelInfo halo_iq8r_tiled{
+    "gemm_nt_q_iq8r_halo_tiled", "gemm_nt_q", "gemm",
+    "libhalo's gemm_iq8r_tiled: the 128x128 (or 64x128) LDS tile over int8 operands staged as bytes, four 64-K "
+    "tiles a 256-K scale block and one fold per block; up to 64 rows the narrow kernel, as libhalo's launch",
+    "group 256, dtype i8a8h, any M, K a multiple of 256, N a multiple of 128; the weight in the stored form "
+    "this row's relayout hook writes; ranks below gemm_nt_q_iq8r_halo_m16 (65 against 70) so M <= 64 runs "
+    "there, and above gemm_nt_q_iq8r_tiled (60)",
+    "as gemm_nt_q_iq8r_halo_m16: I8 a with an f32 scale per (row, 256 of K), the weight in libhalo's stored "
+    "form, bf16 y",
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8 + 5, halo_iq8r_tiled_constraints, std::size(halo_iq8r_tiled_constraints), nullptr, 0, nullptr,
+    nullptr, nullptr, r3dh_rad_gemm_i8a8_tiled, nullptr, r3dh_rad_layout_i8_block, r3dh_rad_relayout_i8_block};
 #ifdef R3D_DENSE_IQR
 extern "C" int r3d_rad_gemm_iqr(const RadArgs*, RadStream);
 extern "C" int r3d_shape_gemm_iqr(const RadParam*, int, int, RadOpdDesc*);
