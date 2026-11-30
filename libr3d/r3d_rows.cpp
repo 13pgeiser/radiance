@@ -4774,6 +4774,11 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_qrow_h512_gqa8_bf16kv", "attn_qrow_h512_gqa8_i8kv",
         /* the activation quantisers (r3dh_quant_act_fp8.hip, r3dh_gated_quant.hip) */
         "had_quant_act_i8g_halo", "gated_had_quant_i8g_g128_bf16",
+        /* the gdn conv recurrent update (r3dh_gdn_recurrent_update.hip) */
+        "gdn_conv_recurrent_update_k128_v128", "gdn_conv_recurrent_update_had_k128_v128_bf16",
+        /* the attention prologue (r3d_qk_norm_rope_gate.hip, r3d_rope_table.hip) */
+        "qk_norm_rope_gate_bf16", "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store_bf16",
+        "rope_table_f32",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 1;
