@@ -723,3 +723,16 @@ headings name the removed patch files, whose diffs are in git history.
       arrays too. tests/chat_test.cpp (tojson_sorts_object_keys_when_sort_keys_is_true,
       a_template_that_sorts_its_tools_reports_tool_support,
       inklings_tool_declaration_renders_its_tools_with_sorted_keys).
+
+  patches/0024-jinja-dict-builtin.patch
+
+      llama.cpp's 33c923db ("jinja : add support for dict builtin (#29477)"), after the lifted
+      commit; drop it on the next refresh. The engine had no dict(), so a template calling it
+      compiled but could not render: DeepSeek-V4.1's chat template builds every message with
+      dict(message, key=value), the load-time render failed, and /v1/chat/completions answered
+      501. dict() and namespace() share one builder (toobject): a mapping or a list of
+      (key, value) pairs as the first argument, then keyword arguments added or replacing keys
+      in order. namespace() gains the positional mapping Jinja allows; its kwargs-only form is
+      unchanged. tests/chat_test.cpp (dict_builds_a_mapping_as_python_does,
+      a_template_that_cannot_render_is_refused_at_load_and_not_thrown now calls a function
+      that does not exist, since dict() does).

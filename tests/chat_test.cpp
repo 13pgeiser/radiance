@@ -1687,8 +1687,8 @@ TEST(a_template_that_does_not_parse_is_a_value_and_not_a_throw) {
  * does not throw out of load(). */
 TEST(a_template_that_cannot_render_is_refused_at_load_and_not_thrown) {
     ChatTemplate t;
-    CHECK(t.load("{%- for m in messages -%}{{- dict(m, x=1).content -}}{%- endfor -%}", "", "") ==
-          RAD_E_FORMAT);
+    CHECK(t.load("{%- for m in messages -%}{{- no_such_function(m, x=1).content -}}{%- endfor -%}",
+                 "", "") == RAD_E_FORMAT);
     CHECK(!t.ready());
 }
 
@@ -1731,6 +1731,33 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
                      {"function", {{"name", "f"}, {"parameters", json::parse(deep)}}}});
     ChatPrompt q;
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
+}
+
+/* DeepSeek-V4.1's chat template builds each message as dict(message, key=value); without the
+ * builtin the template compiled but could not render, so every chat request was refused. */
+TEST(dict_builds_a_mapping_as_python_does) {
+    auto render = [](const char* body) {
+        ChatTemplate t;
+        CHECK_OK(t.load(std::string("{% set obj = {'a': 3, 'b': 1} %}") + body, "", ""));
+        json msgs = json::array();
+        msgs.push_back({{"role", "user"}, {"content", "hi"}});
+        ChatPrompt p;
+        ChatOptions opt;
+        opt.add_generation_prompt = false;
+        CHECK_OK(t.apply(msgs, json(), opt, &p));
+        return p.prompt;
+    };
+    CHECK_EQ(render("{{ dict(obj)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":1})"));
+    CHECK_EQ(render("{{ dict(a=3, b=1, c=2)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":1,"c":2})"));
+    CHECK_EQ(render("{{ dict(obj|items|list, c=2)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":1,"c":2})"));
+    CHECK_EQ(render("{{ dict(obj, b=5, c=2)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":5,"c":2})"));
+    CHECK_EQ(render("{%- for m in messages -%}{{- dict(m, content='x').content -}}{%- endfor -%}"),
+             std::string("x"));
+    CHECK_EQ(render("{{ obj.b }}"), std::string("1"));   /* the copy left the original alone */
 }
 
 /* Inkling 2 Mini's template writes its tool list with `tools | tojson(sort_keys=true, ...)`, which
