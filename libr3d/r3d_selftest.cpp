@@ -5296,10 +5296,11 @@ static void check_attn_vit_h72_numerics() {
     }
     if (!rk) { skip("the reference declares no attn_dense launch"); dlclose(h); return; }
 
-    struct Case { long long T, H; long long seg[2]; int nseg; };
-    const Case cases[] = { { 300, 16, { 96, 204 }, 2 },     /* small query blocks */
-                           { 1800, 2, { 900, 900 }, 2 },    /* max_seqlen over 768 */
-                           { 512, 16, { 512, 0 }, 1 } };    /* M <= 512 of the gap */
+    struct Case { long long T, H; long long seg[2]; int nseg; long long qpad; };
+    const Case cases[] = { { 300, 16, { 96, 204 }, 2, 0 },     /* small query blocks */
+                           { 1800, 2, { 900, 900 }, 2, 0 },    /* max_seqlen over 768 */
+                           { 512, 16, { 512, 0 }, 1, 0 },      /* M <= 512 of the gap */
+                           { 300, 4, { 96, 204 }, 2, 144 } };  /* q a column slice: pitch past heads * 72 */
     const long long hd = 72;
     for (const Case& c : cases) {
         std::vector<int32_t> cu((size_t)c.nseg + 1);
@@ -5325,8 +5326,15 @@ static void check_attn_vit_h72_numerics() {
             t.stride[0] = c.H * hd; t.stride[1] = hd; t.stride[2] = 1;
             return t;
         };
+        /* q at a token pitch of heads * 72 + qpad elements (the pad is junk the kernel must skip) */
+        const long long qld = c.H * hd + c.qpad;
+        std::vector<uint16_t> qp((size_t)(c.T * qld), f32_to_bf16(99.0f));
+        for (long long t = 0; t < c.T; ++t)
+            std::memcpy(&qp[(size_t)(t * qld)], &q[(size_t)(t * c.H * hd)], (size_t)(c.H * hd) * 2);
         Dev dv;
-        RadTensor td[5] = { tok(dv.put(q.data(), q.size() * 2)), tok(dv.put(kk.data(), kk.size() * 2)),
+        RadTensor tq = tok(dv.put(qp.data(), qp.size() * 2));
+        tq.stride[0] = qld;
+        RadTensor td[5] = { tq, tok(dv.put(kk.data(), kk.size() * 2)),
                             tok(dv.put(vv.data(), vv.size() * 2)), vec(dv.put(cu.data(), cu.size() * 4), RAD_I32, c.nseg + 1),
                             tok(dv.put(nullptr, got.size() * 2)) };
         std::vector<uint16_t> hq = q, hk = kk, hv = vv, hout((size_t)n, 0);
