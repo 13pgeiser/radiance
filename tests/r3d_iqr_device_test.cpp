@@ -25,13 +25,13 @@ struct Library {
         if (!handle) throw std::runtime_error(dlerror());
     }
     ~Library() { dlclose(handle); }
-    const RadKernelInfo& row(const char* name) const {
+    const RadKernelInfo& row(const char* name, const char* op = "gemm_nt_q") const {
         auto count = reinterpret_cast<int (*)()>(dlsym(handle, "rad_kernel_count"));
         auto at = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(handle, "rad_kernel_at"));
         if (!count || !at) throw std::runtime_error("missing public kernel catalogue");
         for (int index = 0; index < count(); ++index) {
             const auto* info = at(index);
-            if (info && !std::strcmp(info->name, name) && !std::strcmp(info->op, "gemm_nt_q")
+            if (info && !std::strcmp(info->name, name) && !std::strcmp(info->op, op)
                 && info->domain == RAD_DOMAIN_DEVICE && info->launch)
                 return *info;
         }
@@ -295,6 +295,116 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
     return times;
 }
 
+/* The gated IQR row against the unfused pair it is defined as: the plain IQR row into [M, N] bf16, then the gated quantiser over it.
+ * Same weight, same activation; the codes, the scales and the bf16 product must agree byte for byte. The proof is of the wiring
+ * (scratch pitch, the second launch's operands, the N/256 scale planes), not an independent oracle of the GEMM. */
+static bool gated_chain_case(const RadKernelInfo& row, const RadKernelInfo& plain, void* library_handle, RadStream stream, int m, int reduction, int columns) {
+    constexpr int bits = 4, run = 128;
+    const int groups = reduction / 128;
+    const RadParam params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", 16), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128)};
+    RadEncoding encoding{};
+    rad_enc_copy_str(encoding.scheme, "trellis"); rad_enc_copy_str(encoding.transform, "fwht128");
+    const int code_id = rad_enc_add_plane(&encoding, "codes", RAD_U4, 1, 1);
+    const int scale_id = rad_enc_add_plane(&encoding, "scale", RAD_F32, 1, 0);
+    const int table_id = rad_enc_add_table(&encoding, "trellis", RAD_I8, 65536, 1);
+    encoding.plane[table_id].block[0] = run; encoding.plane[table_id].block[1] = 1;
+    const int mad_id = rad_enc_add_table(&encoding, "trellis.mad", RAD_U32, 2, 1);
+    const int col_id = rad_enc_add_plane(&encoding, "scale.col", RAD_F32, 0, 128);
+    uint32_t coefficients[]{0x9e3779b9u, 0x7f4a7c15u};
+    std::vector<int8_t> table(65536);
+    for (unsigned state = 0; state < table.size(); ++state) {
+        uint32_t word = state * (coefficients[0] & 0xffffffu) + coefficients[1];
+        int value = -126;
+        for (int byte = 0; byte < 4; ++byte, word >>= 8) value += int(word & 63);
+        table[state] = int8_t(value);
+    }
+    std::mt19937 random(11);
+    std::vector<uint8_t> codes(size_t(columns) * reduction * bits / 8);
+    for (auto& byte : codes) byte = uint8_t(random());
+    auto scale = [&]() { return float(1 + random() % 4093) / 3901.f; };
+    std::vector<float> row_scales(columns), col_scales(groups);
+    std::generate(row_scales.begin(), row_scales.end(), scale);
+    std::generate(col_scales.begin(), col_scales.end(), scale);
+    RadTensor weight_planes[]{matrix(codes.data(), RAD_U4, columns, reduction), matrix(table.data(), RAD_I8, 65536, 1), matrix(coefficients, RAD_U32, 2, 1)};
+    RadTensor scale_planes[]{matrix(row_scales.data(), RAD_F32, columns, 1), matrix(col_scales.data(), RAD_F32, 1, groups)};
+    const int weight_ids[]{code_id, table_id, mad_id}, scale_ids[]{scale_id, col_id};
+    RadLayout layout[2]{};
+    std::vector<uint8_t> weight, scales;
+    try {
+        auto pack = [&](int operand, const int* ids, const RadTensor* planes, int count) {
+            auto& desc = layout[operand - 2];
+            check(row.layout(params, 5, operand, &encoding, ids, planes, count, &desc), "layout");
+            std::vector<uint8_t> result(desc.bytes);
+            check(row.relayout(params, 5, operand, &encoding, ids, planes, count, result.data(), desc.bytes), "relayout");
+            return result;
+        };
+        weight = pack(2, weight_ids, weight_planes, 3); scales = pack(3, scale_ids, scale_planes, 2);
+    } catch (const std::exception& error) {
+        std::printf("gated chain M=%d K=%d N=%d: weight pack failed: %s\n", m, reduction, columns, error.what());
+        return false;
+    }
+    const int n = columns / 2, out_groups = columns / 256;
+    std::vector<int8_t> activation(size_t(m) * reduction);
+    for (auto& value : activation) value = int8_t(int(random() % 256) - 128);
+    std::vector<float> activation_scales(size_t(m) * groups, 0.01f);
+    std::vector<int8_t> codes0(size_t(m) * n, 0);
+    std::vector<float> scales0(size_t(m) * out_groups, 0.f);
+    std::vector<uint16_t> out0(size_t(m) * n, 0), full0(size_t(m) * columns, 0);
+    DeviceBuffer packed(weight, stream), packed_scale(scales, stream), input(activation, stream), input_scale(activation_scales, stream),
+                 fused_q(codes0, stream), fused_s(scales0, stream), fused_out(out0, stream), full(full0, stream),
+                 chain_q(codes0, stream), chain_s(scales0, stream), chain_out(out0, stream);
+    const RadParam gated_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128), RAD_STR("act", "silu")};
+    RadArgs probe{}; probe.p = gated_params; probe.n_p = 6;
+    const int64_t scratch_bytes = row.scratch ? row.scratch(&probe) : 0;
+    if (scratch_bytes < int64_t(m) * columns * 2) {
+        std::printf("gated chain M=%d K=%d N=%d: the scratch hook gives %lld bytes\n", m, reduction, columns, (long long)scratch_bytes);
+        return false;
+    }
+    std::vector<uint8_t> zero_scratch(size_t(scratch_bytes), 0);
+    DeviceBuffer scratch(zero_scratch, stream);
+    RadTensor tensors[7]{matrix(input.data, RAD_I8, m, reduction), matrix(input_scale.data, RAD_F32, m, groups),
+                         matrix(packed.data, layout[0].dtype, columns, reduction), matrix(packed_scale.data, layout[1].dtype, columns, reduction),
+                         matrix(fused_q.data, RAD_I8, m, n), matrix(fused_s.data, RAD_F32, m, out_groups), matrix(fused_out.data, RAD_BF16, m, n)};
+    RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = gated_params; args.n_p = 6;
+    args.scratch = scratch.data; args.scratch_bytes = scratch_bytes;
+    check(row.launch(&args, stream), "gated launch");
+    const RadParam plain_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128)};
+    RadTensor plain_tensors[5]{tensors[0], tensors[1], tensors[2], tensors[3], matrix(full.data, RAD_BF16, m, columns)};
+    RadArgs plain_args{}; plain_args.t = plain_tensors; plain_args.n_t = 5; plain_args.p = plain_params; plain_args.n_p = 5;
+    check(plain.launch(&plain_args, stream), "plain launch");
+    auto second = reinterpret_cast<int (*)(const RadArgs*, RadStream)>(dlsym(library_handle, "r3dh_rad_gated_had_quant_i8g"));
+    if (!second) throw std::runtime_error("missing r3dh_rad_gated_had_quant_i8g");
+    RadTensor second_tensors[4]{matrix(full.data, RAD_BF16, m, columns), matrix(chain_q.data, RAD_I8, m, n),
+                                matrix(chain_s.data, RAD_F32, m, out_groups), matrix(chain_out.data, RAD_BF16, m, n)};
+    const RadParam second_params[]{RAD_INT("group", 128), RAD_STR("act", "silu")};
+    RadArgs second_args{}; second_args.t = second_tensors; second_args.n_t = 4; second_args.p = second_params; second_args.n_p = 2;
+    check(second(&second_args, stream), "chain quantiser launch");
+    check(rad_stream_sync(stream), "sync");
+    auto fetch = [&](void* device, size_t bytes) {
+        std::vector<uint8_t> host(bytes);
+        check(rad_memcpy_async(host.data(), device, bytes, stream), "download");
+        check(rad_stream_sync(stream), "sync");
+        return host;
+    };
+    auto differ = [&](void* a, void* b, size_t bytes) {
+        const auto x = fetch(a, bytes), y = fetch(b, bytes);
+        size_t bad = 0;
+        for (size_t i = 0; i < bytes; ++i) bad += x[i] != y[i];
+        return bad;
+    };
+    const auto fused_codes = fetch(fused_q.data, codes0.size());
+    size_t nonzero = 0;
+    for (const uint8_t code : fused_codes) nonzero += code != 0;
+    const size_t bad_q = differ(fused_q.data, chain_q.data, codes0.size());
+    const size_t bad_s = differ(fused_s.data, chain_s.data, scales0.size() * 4);
+    const size_t bad_o = differ(fused_out.data, chain_out.data, out0.size() * 2);
+    const bool pass = !bad_q && !bad_s && !bad_o && nonzero > 0;
+    std::printf("gated chain %s M=%d K=%d N=%d: codes %zu, scales %zu, product %zu bytes differ, %zu of %zu codes nonzero\n",
+                pass ? "pass" : "FAIL", m, reduction, columns, bad_q, bad_s, bad_o, nonzero, codes0.size());
+    std::fflush(stdout);
+    return pass;
+}
+
 static std::string us_text(double value) {
     if (value < 0) return "n/a";
     char text[32]; std::snprintf(text, sizeof text, "%.1f", value); return text;
@@ -382,6 +492,19 @@ int main(int argc, char** argv) try {
         if (lane_failures) throw std::runtime_error(std::to_string(lane_failures) + " of "
             + std::to_string(lane_cases) + " IQR lane-layout differential cases outside the bound");
         std::puts("passed IQR lane-layout differential cases");
+        {
+            const auto& gated = library.row("gemm_nt_q_gated_iqr_m16", "gemm_nt_q_gated");
+            const auto& plain = library.row("gemm_nt_q_iqr_m64");
+            static const int gated_shapes[][2]{{256, 256}, {512, 1024}, {5120, 34816}};   /* K, N */
+            int gated_bad = 0, gated_cases = 0;
+            for (const auto& shape : gated_shapes) for (const int m : {1, 5, 16}) {
+                ++gated_cases;
+                if (!gated_chain_case(gated, plain, library.handle, queue.stream, m, shape[0], shape[1])) ++gated_bad;
+            }
+            std::printf("gated chain: %d/%d cases failed\n", gated_bad, gated_cases);
+            if (gated_bad) throw std::runtime_error("gated IQR row differs from the unfused pair");
+            std::puts("passed gated IQR chain cases");
+        }
         std::printf("passed 24 dense IQR differential cases on %s\n", props.name);
         return 0;
     }
