@@ -69,8 +69,8 @@ The table groups the rows by family; `r3d_rows.cpp` and `r3d.h` hold the full se
 | `draft` | `dflash_select_bf16`: the drafter's accept step, a walk over the draft block's candidate lattice |
 | `misc` | `prefetch` (read a weight's leading `bytes` into the on-die cache beside a collective; `blocks` overrides the `nb` workgroup count, writes nothing) |
 
-The table holds 148 rows over 93 schemas; `r3d_selftest` checks every schema slot for slot against
-the `libref.so` beside the plugin. Fourteen rows carry tune axes (see
+The table holds 170 rows over 104 schemas; `r3d_selftest` checks every schema slot for slot against
+the `libref.so` beside the plugin. Twenty-one rows carry tune axes (see
 [Tunable params](#tunable-params)); the rest are single-implementation.
 
 There are two int8 activation rows because the reference has two ops and they are not

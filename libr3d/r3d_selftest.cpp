@@ -6475,6 +6475,7 @@ static void check_gemm_bf16_ragged_numerics() {
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: not run");
 #else
+    using namespace moenum;
     using namespace devw;
     auto fn = (int (*)(const RadArgs*, RadStream))dlsym(g_h, "r3d_rad_gemm_nt_bf16_m64");
     if (!fn) { fail("r3d_rad_gemm_nt_bf16_m64 is missing"); return; }
