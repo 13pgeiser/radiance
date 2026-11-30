@@ -5038,6 +5038,58 @@ static void check_rope_mc_numerics() {
 #endif
 }
 
+/* ---- the rotated int8 quantisers over a head-shaped x --------------------------------------------
+ * The step hands had_quant_act_i8g an x of [M, heads, head_dim] (a gdn / attention output): the row
+ * is the `n` parameter, not the last axis. At M=60 n=4096 group=256 (qwen3.5-35b-a3b-w4a8, step 0)
+ * the row had_quant_act_iq8r used to refuse at issue (K = 128, 128 % 256 != 0); the rank-3 launch
+ * must give the rank-2 launch's codes and scales byte for byte. */
+static void check_had_quant_head_shaped() {
+    std::printf("== had_quant_act_iq8r over a rank-3 x [M, heads, head_dim], M=60 n=4096 group=256\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace convnum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "had_quant_act_iq8r")) k = r;
+    }
+    if (!k || !k->launch) { fail("the row had_quant_act_iq8r is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    uint32_t st = 0x51A7u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    const long long M = 60, n = 4096, G = n / 256;
+    std::vector<uint16_t> x((size_t)(M * n));
+    for (auto& v : x) v = f32_to_bf16(rnd() * 8.0f);
+    Dev dv;
+    void* dx = dv.put(x.data(), x.size() * 2);
+    void* dq[2] = { dv.put(nullptr, (size_t)(M * n)), dv.put(nullptr, (size_t)(M * n)) };
+    void* ds[2] = { dv.put(nullptr, (size_t)(M * G) * 4), dv.put(nullptr, (size_t)(M * G) * 4) };
+    int rc[2] = { -99, -99 };
+    for (int v = 0; v < 2; ++v) {
+        RadTensor xt = dense(dx, RAD_BF16, M, n);
+        if (v) {   /* [M, 32, 128] */
+            xt.rank = 3; xt.shape[0] = M; xt.shape[1] = 32; xt.shape[2] = 128;
+            xt.stride[0] = n; xt.stride[1] = 128; xt.stride[2] = 1;
+        }
+        RadTensor t[3] = { xt, dense(dq[v], RAD_I8, M, n), dense(ds[v], RAD_F32, M, G) };
+        std::vector<RadParam> p = { pi("M", M), pi("n", n), pi("group", 256), ps("dtype", "bf16") };
+        RadArgs a{ t, 3, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        rc[v] = k->launch(&a, nullptr);
+    }
+    hipDeviceSynchronize();
+    if (rc[0] != 0 || rc[1] != 0) { fail("had_quant_act_iq8r M=60 n=4096: launches returned %d / %d", rc[0], rc[1]); return; }
+    std::vector<uint8_t> q0((size_t)(M * n)), q1((size_t)(M * n)), s0((size_t)(M * G) * 4), s1((size_t)(M * G) * 4);
+    hipMemcpy(q0.data(), dq[0], q0.size(), hipMemcpyDeviceToHost);
+    hipMemcpy(q1.data(), dq[1], q1.size(), hipMemcpyDeviceToHost);
+    hipMemcpy(s0.data(), ds[0], s0.size(), hipMemcpyDeviceToHost);
+    hipMemcpy(s1.data(), ds[1], s1.size(), hipMemcpyDeviceToHost);
+    if (q0 != q1 || s0 != s1) fail("had_quant_act_iq8r M=60 n=4096: rank-3 x differs from rank-2 x");
+    else ok("had_quant_act_iq8r M=60 n=4096 group=256: rank-3 [60,32,128] x byte-identical to rank-2");
+#endif
+}
+
 /* ---- gated_had_quant_i8g at group 128 through the row, any n % 128 from 256 ---------------------
  * The row gated_had_quant_i8g_g128_bf16 (r3dh_rad_gated_had_quant_i8g) against libr3d's own chain:
  * silu_mul's product within one bf16 ulp (libref's silu differs in the last bit sometimes), then
@@ -8114,6 +8166,7 @@ int main(int argc, char** argv) {
         check_gated_had_numerics();
         check_gated_had_mg_numerics();
         check_gated_had_g128_numerics();
+        check_had_quant_head_shaped();
         check_qk_norm_rope_gate_numerics();
         check_gdn_conv_recurrent_had_numerics();
         check_logits_i8_numerics();

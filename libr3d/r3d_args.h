@@ -119,6 +119,19 @@ static inline int r3d_rows_of(const RadTensor* t, long long* M, long long* K) {
     return (*M >= 1 && *K >= 1) ? RAD_OK : RAD_E_SHAPE;
 }
 
+/* r3d_rows_of for an op whose row width is its `n` parameter: a producer's x may be a rank-3 view
+ * ([M, heads, head_dim]) whose last axis is not the row, so the width comes from `n` when the
+ * element count is a whole number of rows of it (the declare-time constraints are on `n`). */
+static inline int r3d_rows_of_n(const RadTensor* t, const RadArgs* a, long long* M, long long* K) {
+    const long long n = r3d_geti_or(a, "n", 0);
+    if (t && n > 0) {
+        long long e = 1;
+        for (uint32_t i = 0; i < t->rank; ++i) e *= t->shape[i];
+        if (e >= n && e % n == 0) { *K = n; *M = e / n; return RAD_OK; }
+    }
+    return r3d_rows_of(t, M, K);
+}
+
 /* Dense row-major over the whole tensor. Entry points take at most one pitch, so everything else
  * must be tight, and the shim checks it: per spec §2.1 the constraint table settles geometry while
  * contiguity is a property of the call. */

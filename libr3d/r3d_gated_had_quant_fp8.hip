@@ -112,7 +112,7 @@ int r3d_rad_gated_had_quant_fp8(const RadArgs* a, RadStream s)
         return R3D_NO(RAD_E_DTYPE);
 
     long long M = 0, n = 0;
-    if (r3d_rows_of(q, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
+    if (r3d_rows_of_n(q, a, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
     if (n <= 0 || n % 4) return R3D_NO(RAD_E_SHAPE);
     const long long grp = r3d_geti_or(a, "group", 128);
     if (grp != 128 || n != 128) return R3D_NO(RAD_E_SHAPE);   // single-group form (gfx1102)

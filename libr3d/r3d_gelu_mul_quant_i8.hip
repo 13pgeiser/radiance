@@ -101,7 +101,7 @@ int r3d_rad_gelu_mul_quant_i8(const RadArgs* a, RadStream s)
         return R3D_NO(RAD_E_DTYPE);
 
     long long M = 0, n = 0;
-    if (r3d_rows_of(q, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
+    if (r3d_rows_of_n(q, a, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
     if (n <= 0 || n % 16 || !r3d_contig(q)) return R3D_NO(RAD_E_SHAPE);
     // gate_up is [M, 2n]; accept a row pitch of at least 2n. The pitch is the leading stride
     // (r3d_row_pitch), which is shape[1] for a rank-2 row and the whole row extent for a rank-3.

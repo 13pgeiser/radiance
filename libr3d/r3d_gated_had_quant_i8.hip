@@ -114,7 +114,7 @@ int r3d_rad_gated_had_quant_i8(const RadArgs* a, RadStream s)
         return R3D_NO(RAD_E_DTYPE);
 
     long long M = 0, n = 0;
-    if (r3d_rows_of(q, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
+    if (r3d_rows_of_n(q, a, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
     if (n <= 0 || n % 16) return R3D_NO(RAD_E_SHAPE);
 
     // `b` (up) is absent only in the fused form, where it aliases gate + n in a [M, 2n] gate_up.

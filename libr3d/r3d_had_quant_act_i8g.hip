@@ -96,7 +96,7 @@ int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s)
     if (!r3d_contig(x) || !r3d_contig(q) || !r3d_contig(sc)) return R3D_NO(RAD_E_STRIDE);
 
     long long M = 0, K = 0;
-    if (r3d_rows_of(x, &M, &K) != 0) return R3D_NO(RAD_E_INVAL);
+    if (r3d_rows_of_n(x, a, &M, &K) != 0) return R3D_NO(RAD_E_INVAL);
     if (K <= 0 || K % 4) return R3D_NO(RAD_E_SHAPE);
     const long long grp = r3d_geti_or(a, "group", 128);
     if ((grp != 128 && grp != 256) || K % grp) return R3D_NO(RAD_E_SHAPE);   // 128, or IQ8R's 256

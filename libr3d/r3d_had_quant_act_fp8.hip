@@ -103,7 +103,7 @@ int r3d_rad_had_quant_act_fp8(const RadArgs* a, RadStream s)
     if (!r3d_contig(x)) return R3D_NO(RAD_E_STRIDE);
 
     long long M = 0, K = 0;
-    if (r3d_rows_of(x, &M, &K) != 0) return R3D_NO(RAD_E_INVAL);
+    if (r3d_rows_of_n(x, a, &M, &K) != 0) return R3D_NO(RAD_E_INVAL);
     if (K <= 0 || K % 4) return R3D_NO(RAD_E_SHAPE);
     const long long grp = r3d_geti_or(a, "group", 128);
     // gfx1102: single-group form (see the file header).

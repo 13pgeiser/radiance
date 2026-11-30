@@ -140,7 +140,7 @@ int r3d_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream s)
         return R3D_NO(RAD_E_DTYPE);
 
     long long M = 0, n = 0;
-    if (r3d_rows_of(x, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
+    if (r3d_rows_of_n(x, a, &M, &n) != 0) return R3D_NO(RAD_E_INVAL);
     if (n <= 0 || n % 16) return R3D_NO(RAD_E_SHAPE);
     if (r3d_numel(w) != n) return R3D_NO(RAD_E_SHAPE);
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
