@@ -96,9 +96,20 @@ __global__ __launch_bounds__(kStreamThreads) void w2a8_stream_nt_kernel(
     const uint32_t* bs0_base = BS + (size_t)n0 * G;
     const uint32_t* bs1_base = BS + (size_t)n1 * G;
 
+    v20_u32x4 bq0_nxt{ 0u, 0u, 0u, 0u }, bq1_nxt{ 0u, 0u, 0u, 0u };
+    if (g_lane < G) {
+        bq0_nxt = __builtin_nontemporal_load((const v20_u32x4*)(b0_base + (size_t)g_lane * 32));
+        bq1_nxt = __builtin_nontemporal_load((const v20_u32x4*)(b1_base + (size_t)g_lane * 32));
+    }
+
     for (int g = g_lane; g < G; g += 32) {
-        const v20_u32x4 bq0 = __builtin_nontemporal_load((const v20_u32x4*)(b0_base + (size_t)g * 32));
-        const v20_u32x4 bq1 = __builtin_nontemporal_load((const v20_u32x4*)(b1_base + (size_t)g * 32));
+        const v20_u32x4 bq0 = bq0_nxt;
+        const v20_u32x4 bq1 = bq1_nxt;
+        const int gn = g + 32;
+        if (gn < G) {
+            bq0_nxt = __builtin_nontemporal_load((const v20_u32x4*)(b0_base + (size_t)gn * 32));
+            bq1_nxt = __builtin_nontemporal_load((const v20_u32x4*)(b1_base + (size_t)gn * 32));
+        }
         const uint32_t bw0[4] = { bq0.x, bq0.y, bq0.z, bq0.w };
         const uint32_t bw1[4] = { bq1.x, bq1.y, bq1.z, bq1.w };
 
@@ -110,30 +121,35 @@ __global__ __launch_bounds__(kStreamThreads) void w2a8_stream_nt_kernel(
         const float z1     = (hl == 0) ? (float)((sz1 >> 16u) & 0xFFu) : 0.0f;
 
         const size_t k_off = (size_t)g * kGroup + (size_t)hl * 64;
+        int32_t sub0[MT], sub1[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) { sub0[m] = 0; sub1[m] = 0; }
 
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uint32_t w00, w01, w02, w03;
+            uint32_t w10, w11, w12, w13;
+            unpack_u2x16(bw0[u], w00, w01, w02, w03);
+            unpack_u2x16(bw1[u], w10, w11, w12, w13);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const int mr = (m < M) ? m : (M - 1);
+                const v20_u32x4 av = load_a_step16<ALIGNED16>(A + (size_t)mr * a_ld + k_off + u * 16);
+                sub0[m] = sdot4_i8x4(av.x, w00, sub0[m]);
+                sub0[m] = sdot4_i8x4(av.y, w01, sub0[m]);
+                sub0[m] = sdot4_i8x4(av.z, w02, sub0[m]);
+                sub0[m] = sdot4_i8x4(av.w, w03, sub0[m]);
+                sub1[m] = sdot4_i8x4(av.x, w10, sub1[m]);
+                sub1[m] = sdot4_i8x4(av.y, w11, sub1[m]);
+                sub1[m] = sdot4_i8x4(av.z, w12, sub1[m]);
+                sub1[m] = sdot4_i8x4(av.w, w13, sub1[m]);
+            }
+        }
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const int mr = (m < M) ? m : (M - 1);
-            const int8_t* ap = A + (size_t)mr * a_ld + k_off;
-            int32_t sub0 = 0, sub1 = 0;
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const v20_u32x4 av = load_a_step16<ALIGNED16>(ap + u * 16);
-                uint32_t w00, w01, w02, w03;
-                uint32_t w10, w11, w12, w13;
-                unpack_u2x16(bw0[u], w00, w01, w02, w03);
-                unpack_u2x16(bw1[u], w10, w11, w12, w13);
-                sub0 = sdot4_i8x4(av.x, w00, sub0);
-                sub0 = sdot4_i8x4(av.y, w01, sub0);
-                sub0 = sdot4_i8x4(av.z, w02, sub0);
-                sub0 = sdot4_i8x4(av.w, w03, sub0);
-                sub1 = sdot4_i8x4(av.x, w10, sub1);
-                sub1 = sdot4_i8x4(av.y, w11, sub1);
-                sub1 = sdot4_i8x4(av.z, w12, sub1);
-                sub1 = sdot4_i8x4(av.w, w13, sub1);
-            }
-            const int32_t tot0 = v20_xor_sum_i32<2>(sub0);
-            const int32_t tot1 = v20_xor_sum_i32<2>(sub1);
+            const int32_t tot0 = v20_xor_sum_i32<2>(sub0[m]);
+            const int32_t tot1 = v20_xor_sum_i32<2>(sub1[m]);
             if (hl == 0) {
                 const float am = ldg_f32(ASUM + (size_t)g * mpad + mr);
                 acc0[m] = acc0[m] + (((float)tot0 - z0 * am) * sa[m]) * sb0;
@@ -170,6 +186,205 @@ __global__ __launch_bounds__(kStreamThreads) void w2a8_stream_nt_kernel(
  * Each thread stages 16 u2 weights (one packed u32 -> 4 i8x4 dwords) into sB[64][17].
  * Peak VGPRs: ~56 (TM=64) / ~36 (TM=16) -> V20_WAVES(2), 0 spills.
  */
+/* Multi-wave K-strided zero-loop-barrier prefetched kernel for w2a8 (5 <= M <= 16):
+ * KW=4 wave64s/block stride g = wave; g < G; g += 4 with private per-wave sA/sB (zero
+ * __syncthreads inside the K loop, 1-step NT prefetch, vectorized ds_read_b64).
+ * Cuts M=16 N=248320 K=5120 MTP draft head from 6.59 ms -> <1 ms. */
+constexpr int kW2M16Pad = 18; /* 16 dwords + 2 pad: 8B-aligned ds_read_b64 */
+
+template <int TM, int TN, int KW, bool ALIGNED16>
+__global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
+    const int8_t* __restrict__ A, const float* __restrict__ AS, const float* __restrict__ ASUM,
+    const uint8_t* __restrict__ B, const uint32_t* __restrict__ BS,
+    uint16_t* __restrict__ Y, int M, int N, int G,
+    int a_ld, int sa_ld, int mpad, int b_rb, int y_ld) {
+    static_assert((TM == 4 || TM == 16) && TN == 32 && KW == 4, "w2a8_m16_kw_kernel TM in {4,16} TN=32 KW=4");
+    constexpr int MI = TM / 4;
+    constexpr int NJ = TN / 16;
+
+    union Shared {
+        struct {
+            uint32_t sA[KW][TM][kW2M16Pad];
+            uint32_t sB[KW][TN][kW2M16Pad];
+        } k;
+        float sRed[KW][TM][TN];
+    };
+    __shared__ Shared smem;
+
+    const int tid    = (int)threadIdx.x;
+    const int wave   = tid >> 6;
+    const int lane   = tid & (kWave - 1);
+    const int tr     = lane >> 4;        /* 0..3 */
+    const int tc     = lane & 15;        /* 0..15 */
+    const int n0     = (int)blockIdx.x * TN;
+    const int a_row  = lane >> 2;        /* 0..15 */
+    const int a_stp  = lane & 3;         /* 0..3 */
+    const int b_r0   = lane >> 1;        /* 0..31 */
+    const int b_part = lane & 1;         /* 0..1 (8B = 32 u2 weights -> 8 dwords) */
+    const int bn     = n0 + b_r0;
+    const bool bn_ok = (bn < N);
+    const bool a_ok  = (a_row < TM && a_row < M);
+    const int8_t*  a_row_p = A + (size_t)a_row * a_ld + (size_t)a_stp * 16;
+    const uint8_t* b_row_p = B + (size_t)bn * b_rb + (size_t)b_part * 8;
+
+    float sa[MI];
+#pragma unroll
+    for (int i = 0; i < MI; ++i) {
+        const int m = tr + i * 4;
+        sa[i] = (m < M) ? ldg_f32(AS + (size_t)m * sa_ld) : 0.0f;
+    }
+
+    float acc[MI][NJ];
+    int32_t sub[MI][NJ];
+#pragma unroll
+    for (int i = 0; i < MI; ++i) {
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) { acc[i][j] = 0.0f; sub[i][j] = 0; }
+    }
+
+    auto load_a = [&](int g, int half) -> v20_u32x4 {
+        if (!a_ok) return v20_u32x4{ 0u, 0u, 0u, 0u };
+        return load_a_step16<ALIGNED16>(a_row_p + (size_t)g * kGroup + (size_t)half * 64);
+    };
+    auto load_b = [&](int g, int half) -> v20_u32x2 {
+        if (!bn_ok) return v20_u32x2{ 0u, 0u };
+        return __builtin_nontemporal_load((const v20_u32x2*)(b_row_p + (size_t)g * 32 + (size_t)half * 16));
+    };
+
+    v20_u32x4 av_cur{ 0u, 0u, 0u, 0u };
+    v20_u32x2 bv_cur{ 0u, 0u };
+    if (wave < G) {
+        av_cur = load_a(wave, 0);
+        bv_cur = load_b(wave, 0);
+    }
+
+    for (int g = wave; g < G; g += KW) {
+        const int gn = g + KW;
+        /* --- half 0 --- */
+        if (a_row < TM) {
+            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 0]) = v20_u32x2{ av_cur.x, av_cur.y };
+            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 2]) = v20_u32x2{ av_cur.z, av_cur.w };
+        }
+        {
+            uint32_t b0, b1, b2, b3;
+            unpack_u2x16(bv_cur.x, b0, b1, b2, b3);
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x2{ b0, b1 };
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 2]) = v20_u32x2{ b2, b3 };
+            unpack_u2x16(bv_cur.y, b0, b1, b2, b3);
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x2{ b0, b1 };
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 6]) = v20_u32x2{ b2, b3 };
+        }
+        av_cur = load_a(g, 1);
+        bv_cur = load_b(g, 1);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+#pragma unroll 1
+        for (int kc = 0; kc < 16; kc += 2) {
+            v20_u32x2 bf[NJ];
+#pragma unroll
+            for (int j = 0; j < NJ; ++j)
+                bf[j] = *(const v20_u32x2*)(&smem.k.sB[wave][tc + j * 16][kc]);
+#pragma unroll
+            for (int i = 0; i < MI; ++i) {
+                const v20_u32x2 af = *(const v20_u32x2*)(&smem.k.sA[wave][tr + i * 4][kc]);
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+                    sub[i][j] = sdot4_i8x4(af.x, bf[j].x, sub[i][j]);
+                    sub[i][j] = sdot4_i8x4(af.y, bf[j].y, sub[i][j]);
+                }
+            }
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+        /* --- half 1 --- */
+        if (a_row < TM) {
+            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 0]) = v20_u32x2{ av_cur.x, av_cur.y };
+            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 2]) = v20_u32x2{ av_cur.z, av_cur.w };
+        }
+        {
+            uint32_t b0, b1, b2, b3;
+            unpack_u2x16(bv_cur.x, b0, b1, b2, b3);
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x2{ b0, b1 };
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 2]) = v20_u32x2{ b2, b3 };
+            unpack_u2x16(bv_cur.y, b0, b1, b2, b3);
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x2{ b0, b1 };
+            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 6]) = v20_u32x2{ b2, b3 };
+        }
+        if (gn < G) {
+            av_cur = load_a(gn, 0);
+            bv_cur = load_b(gn, 0);
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+#pragma unroll 1
+        for (int kc = 0; kc < 16; kc += 2) {
+            v20_u32x2 bf[NJ];
+#pragma unroll
+            for (int j = 0; j < NJ; ++j)
+                bf[j] = *(const v20_u32x2*)(&smem.k.sB[wave][tc + j * 16][kc]);
+#pragma unroll
+            for (int i = 0; i < MI; ++i) {
+                const v20_u32x2 af = *(const v20_u32x2*)(&smem.k.sA[wave][tr + i * 4][kc]);
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+                    sub[i][j] = sdot4_i8x4(af.x, bf[j].x, sub[i][j]);
+                    sub[i][j] = sdot4_i8x4(af.y, bf[j].y, sub[i][j]);
+                }
+            }
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+        float sb[NJ], zb[NJ], am[MI];
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            const int n = n0 + tc + j * 16;
+            if (n < N) {
+                const uint32_t sz = ldg_u32(BS + (size_t)n * G + g);
+                sb[j] = f16_to_f32((uint16_t)(sz & 0xFFFFu));
+                zb[j] = (float)((sz >> 16u) & 0xFFu);
+            } else {
+                sb[j] = 0.0f;
+                zb[j] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+            const int m = tr + i * 4;
+            am[i] = (m < M) ? ldg_f32(ASUM + (size_t)g * mpad + m) : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                acc[i][j] = acc[i][j] + (((float)sub[i][j] - zb[j] * am[i]) * sa[i]) * sb[j];
+                sub[i][j] = 0;
+            }
+        }
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < MI; ++i) {
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            smem.sRed[wave][tr + i * 4][tc + j * 16] = acc[i][j];
+        }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < TM * TN; idx += KW * kWave) {
+        const int m  = idx / TN;
+        const int nl = idx - m * TN;
+        const int n  = n0 + nl;
+        if (m < M && n < N) {
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < KW; ++w) v = v + smem.sRed[w][m][nl];
+            Y[(size_t)m * y_ld + n] = f32_to_bf16(v);
+        }
+    }
+}
+
 constexpr int kTileThreads = 256;
 constexpr int kTN          = 64;
 constexpr int kTilePad     = 17; /* 16 dwords (64B) + 1 dword bank pad */
@@ -341,7 +556,8 @@ extern "C" int v20_rad_gemm_w2a8(const RadArgs* a, RadStream stream) {
     if (M < 1 || M > 0x7fffffffLL || N > 0x7fffffffLL || K > 0x7fffffffLL)
         return V20_NO(RAD_E_SHAPE);
     if (v20_numel(A) < M * K || v20_numel(AS) < M || v20_numel(ASUM) < G * mpad ||
-        B->shape[0] != N || B->shape[1] != K || BS->shape[0] != N || BS->shape[1] != G)
+        B->shape[0] != N || B->shape[1] != K || BS->shape[0] != N ||
+        (BS->shape[1] != G && BS->shape[1] != K))
         return V20_NO(RAD_E_SHAPE);
 
     long long arows = 0, sarows = 0, yrows = 0;
@@ -365,44 +581,48 @@ extern "C" int v20_rad_gemm_w2a8(const RadArgs* a, RadStream stream) {
     const uint32_t* BSp   = (const uint32_t*)v20_p(BS);
     uint16_t*       Yp    = (uint16_t*)v20_wp(Y);
 
-    if (M <= 4) {
+    if (M == 1) {
         const dim3 grid((unsigned)((N + kStreamRowsBlk - 1) / kStreamRowsBlk));
         const dim3 block(kStreamThreads);
-#define V20_W2_STRM(MTV)                                                                          \
+        if (aligned16) {
+            w2a8_stream_nt_kernel<1, true><<<grid, block, 0, st>>>(
+                Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,
+                (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);
+        } else {
+            w2a8_stream_nt_kernel<1, false><<<grid, block, 0, st>>>(
+                Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,
+                (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);
+        }
+    } else if (M <= 16) {
+        const dim3 grid((unsigned)((N + 31) / 32), 1u);
+        const dim3 block(4u * kWave);
+#define V20_W2_KW(TMV)                                                                            \
         do {                                                                                      \
             if (aligned16) {                                                                      \
-                w2a8_stream_nt_kernel<MTV, true><<<grid, block, 0, st>>>(                         \
+                w2a8_m16_kw_kernel<TMV, 32, 4, true><<<grid, block, 0, st>>>(                     \
                     Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                          \
                     (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);                      \
             } else {                                                                              \
-                w2a8_stream_nt_kernel<MTV, false><<<grid, block, 0, st>>>(                        \
+                w2a8_m16_kw_kernel<TMV, 32, 4, false><<<grid, block, 0, st>>>(                    \
                     Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                          \
                     (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);                      \
             }                                                                                     \
         } while (0)
-        if (M == 1)      V20_W2_STRM(1);
-        else if (M <= 2) V20_W2_STRM(2);
-        else             V20_W2_STRM(4);
-#undef V20_W2_STRM
+        if (M <= 4) V20_W2_KW(4);
+        else        V20_W2_KW(16);
+#undef V20_W2_KW
     } else {
-        const int tm = (M <= 16) ? 16 : 64;
-        const dim3 grid((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + tm - 1) / tm));
+        const dim3 grid((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + 63) / 64));
         const dim3 block(kTileThreads);
-#define V20_W2_TILE(TMV)                                                                          \
-        do {                                                                                      \
-            if (aligned16) {                                                                      \
-                w2a8_tiled_kernel<TMV, true><<<grid, block, 0, st>>>(                             \
-                    Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                          \
-                    (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);                      \
-            } else {                                                                              \
-                w2a8_tiled_kernel<TMV, false><<<grid, block, 0, st>>>(                            \
-                    Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,                          \
-                    (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);                      \
-            }                                                                                     \
-        } while (0)
-        if (M <= 16) V20_W2_TILE(16);
-        else         V20_W2_TILE(64);
-#undef V20_W2_TILE
+        if (aligned16) {
+            w2a8_tiled_kernel<64, true><<<grid, block, 0, st>>>(
+                Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,
+                (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);
+        } else {
+            w2a8_tiled_kernel<64, false><<<grid, block, 0, st>>>(
+                Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,
+                (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);
+        }
     }
 
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);

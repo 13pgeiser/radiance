@@ -1672,8 +1672,9 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
         const char* sn = nm.f("%s.scale", base);
         const W8hForm form = linear_w8h_form(enc);
-        iqr = rot8 && !asym && (form == W8hForm::Zero || form == W8hForm::Table ||
-                                form == W8hForm::Grid || form == W8hForm::Trellis);
+        iqr = rot8 && !asym && (form == W8hForm::Signed || form == W8hForm::Zero ||
+                                form == W8hForm::Table || form == W8hForm::Grid ||
+                                form == W8hForm::Trellis);
         bool two = false;
         int64_t w_rb = 0;
         RAD_ARCH_TRY(decl_w8h_views(b, wn, sn, enc, N, K, wg, asym, access, shard, grp, rp,

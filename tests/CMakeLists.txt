@@ -1324,3 +1324,7 @@ foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 r4d_emu_attn_sweep:80 kben
     set_tests_properties(${t} PROPERTIES COST ${c})
   endif()
 endforeach()
+if(TARGET v20_signed_iqr_test AND EXISTS "${CMAKE_SOURCE_DIR}/libv20/v20_iqr.h")
+  target_sources(v20_signed_iqr_test PRIVATE ${CMAKE_SOURCE_DIR}/libv20/v20_iqr_layout.cpp)
+  target_include_directories(v20_signed_iqr_test PRIVATE ${CMAKE_SOURCE_DIR}/libv20)
+endif()

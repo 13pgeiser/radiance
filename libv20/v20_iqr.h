@@ -150,8 +150,10 @@ V20_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     return ((r / 16) * nkb + kb) * 16 + (r % 16);
 }
 
-/* Built GEMM forms for Vega 20: MAD Trellis (IQ*-V4) across B in 2..7, L in {15,16}, lrb = 0,
- * under kRowF32, kBf16, and kE4m3Tensor scales (any trellis run length lrun >= 4 via runtime arg). */
+/* Built GEMM forms for Vega 20:
+ *   - MAD Trellis (IQ*-V4) across B in 2..7, L in {15,16}, lrb = 0, under kRowF32, kBf16, and
+ *     kE4m3Tensor scales (any trellis run length lrun >= 4 via runtime arg).
+ *   - Signed rotated integer quants (kSigned) across B in {2, 3, 4} under kBf16 scales. */
 #define V20_IQR_FORMS(X)                                                                          \
     X(kTrellisMad, 2, 0, 16, 0, kRowF32)     X(kTrellisMad, 3, 0, 16, 0, kRowF32)                 \
     X(kTrellisMad, 4, 0, 16, 0, kRowF32)     X(kTrellisMad, 5, 0, 16, 0, kRowF32)                 \
@@ -162,7 +164,13 @@ V20_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 6, 0, 16, 0, kBf16)       X(kTrellisMad, 7, 0, 16, 0, kBf16)                   \
     X(kTrellisMad, 2, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 3, 0, 16, 0, kE4m3Tensor)             \
     X(kTrellisMad, 4, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 5, 0, 16, 0, kE4m3Tensor)             \
-    X(kTrellisMad, 6, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 7, 0, 16, 0, kE4m3Tensor)
+    X(kTrellisMad, 6, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 7, 0, 16, 0, kE4m3Tensor)             \
+    X(kSigned, 2, 0, 0, 0, kBf16)            X(kSigned, 3, 0, 0, 0, kBf16)                        \
+    X(kSigned, 4, 0, 0, 0, kBf16)
+
+V20_IQR_HD constexpr bool is_signed_rowmajor(const Form& f) {
+    return f.kind == kSigned && (f.bits == 2u || f.bits == 4u) && f.scale == kBf16;
+}
 
 V20_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {
     return word(Form{ form(w).kind, form(w).bits, form(w).lv, form(w).L, form(w).lrb,
@@ -226,6 +234,98 @@ V20_IQR_HD constexpr uint32_t w2_transpose4x4(uint32_t x) {
     x ^= t ^ (t << 6);
     t = (x ^ (x >> 12)) & 0x0000F0F0u;
     return x ^ t ^ (t << 12);
+}
+
+/* Signed kSigned B=4 (RAD_I4) dword packing (8 two's-complement nibbles c0..c7):
+ * Bias-encodes u_i = (c_i ^ 8) in [0..15] and de-interleaves into byte j = (u_{j+4} << 4) | u_j.
+ * Device unpack into two signed int8x4 dwords takes 7 full-rate VALU ops (0.875 VALU/wt, no perm):
+ *   b_lo = (( w       & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;  // [c0, c1, c2, c3]
+ *   b_hi = (((w >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u;  // [c4, c5, c6, c7] */
+V20_IQR_HD constexpr uint32_t i4_pack8(uint32_t x) {
+    const uint32_t u  = x ^ 0x88888888u;
+    const uint32_t c0 = (u >>  0) & 0xFu;
+    const uint32_t c1 = (u >>  4) & 0xFu;
+    const uint32_t c2 = (u >>  8) & 0xFu;
+    const uint32_t c3 = (u >> 12) & 0xFu;
+    const uint32_t c4 = (u >> 16) & 0xFu;
+    const uint32_t c5 = (u >> 20) & 0xFu;
+    const uint32_t c6 = (u >> 24) & 0xFu;
+    const uint32_t c7 = (u >> 28) & 0xFu;
+    return (c0 | (c4 << 4))
+         | ((c1 | (c5 << 4)) << 8)
+         | ((c2 | (c6 << 4)) << 16)
+         | ((c3 | (c7 << 4)) << 24);
+}
+
+V20_IQR_HD constexpr uint32_t i4_unpack8(uint32_t w) {
+    const uint32_t c0 = (w >>  0) & 0xFu;
+    const uint32_t c4 = (w >>  4) & 0xFu;
+    const uint32_t c1 = (w >>  8) & 0xFu;
+    const uint32_t c5 = (w >> 12) & 0xFu;
+    const uint32_t c2 = (w >> 16) & 0xFu;
+    const uint32_t c6 = (w >> 20) & 0xFu;
+    const uint32_t c3 = (w >> 24) & 0xFu;
+    const uint32_t c7 = (w >> 28) & 0xFu;
+    const uint32_t u  = c0 | (c1 << 4) | (c2 << 8) | (c3 << 12)
+                      | (c4 << 16) | (c5 << 20) | (c6 << 24) | (c7 << 28);
+    return u ^ 0x88888888u;
+}
+
+/* Signed kSigned B=2 (RAD_I2) dword packing (16 two's-complement 2-bit codes c0..c15):
+ * Flips sign bits (u_i = c_i ^ 2 in [0..3]) then applies w2_transpose4x4 so device unpack is:
+ *   d_r = (((w >> (2*r)) & 0x03030303u) + 0x7E7E7E7Eu) ^ 0x80808080u;  // 0.9375 VALU/wt */
+V20_IQR_HD constexpr uint32_t i2_pack16(uint32_t x) {
+    return w2_transpose4x4(x ^ 0xAAAAAAAAu);
+}
+
+V20_IQR_HD constexpr uint32_t i2_unpack16(uint32_t w) {
+    return w2_transpose4x4(w) ^ 0xAAAAAAAAu;
+}
+
+/* Signed kSigned B=3 (RAD_I3) 32-code (12 canonical bytes -> 3 dwords) planar packing:
+ * Bias-encodes u_i = (c_i ^ 4) in [0..7] and packs the 8 codes of byte-lane col (u[4*t + col],
+ * t=0..7, 24 bits total) into bytes col of (w0, w1, w2). Zero padding, zero v_perm on device! */
+V20_IQR_HD inline void i3_pack32(const uint8_t src[12], uint32_t& w0, uint32_t& w1, uint32_t& w2) {
+    uint32_t u[32];
+    for (int i = 0; i < 32; ++i) {
+        const int bit = i * 3;
+        const int by  = bit >> 3;
+        const int sh  = bit & 7;
+        uint32_t v = src[by];
+        if (sh + 3 > 8) v |= (uint32_t)src[by + 1] << 8;
+        u[i] = ((v >> sh) & 7u) ^ 4u;
+    }
+    w0 = 0u; w1 = 0u; w2 = 0u;
+    for (int col = 0; col < 4; ++col) {
+        const uint32_t lane24 = (u[ 0 + col] <<  0) | (u[ 4 + col] <<  3)
+                              | (u[ 8 + col] <<  6) | (u[12 + col] <<  9)
+                              | (u[16 + col] << 12) | (u[20 + col] << 15)
+                              | (u[24 + col] << 18) | (u[28 + col] << 21);
+        w0 |= ((lane24 >>  0) & 0xFFu) << (8 * col);
+        w1 |= ((lane24 >>  8) & 0xFFu) << (8 * col);
+        w2 |= ((lane24 >> 16) & 0xFFu) << (8 * col);
+    }
+}
+
+V20_IQR_HD inline void i3_unpack32(uint32_t w0, uint32_t w1, uint32_t w2, uint8_t dst[12]) {
+    uint32_t c[32];
+    for (int col = 0; col < 4; ++col) {
+        const uint32_t lane24 = ((w0 >> (8 * col)) & 0xFFu)
+                              | (((w1 >> (8 * col)) & 0xFFu) <<  8)
+                              | (((w2 >> (8 * col)) & 0xFFu) << 16);
+        for (int t = 0; t < 8; ++t) {
+            c[4 * t + col] = ((lane24 >> (3 * t)) & 7u) ^ 4u;
+        }
+    }
+    for (int i = 0; i < 12; ++i) dst[i] = 0u;
+    for (int i = 0; i < 32; ++i) {
+        const int bit = i * 3;
+        const int by  = bit >> 3;
+        const int sh  = bit & 7;
+        const uint32_t v = c[i] << sh;
+        dst[by] |= (uint8_t)(v & 0xFFu);
+        if (sh + 3 > 8) dst[by + 1] |= (uint8_t)((v >> 8) & 0xFFu);
+    }
 }
 
 }  /* namespace v20_iqr */

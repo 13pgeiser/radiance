@@ -44,7 +44,7 @@ __device__ __forceinline__ v20_u32x4 load_bf16x8(const uint16_t* __restrict__ ro
     return v20_u32x4{ d[0], d[1], d[2], d[3] };
 }
 
-/* Skinny-N multi-wave NT streaming GEMV (M <= 8, N <= 128, K >= 1024, e.g. GDN ssm_ab N=48 K=5120):
+/* Skinny-N multi-wave NT streaming GEMV (M <= 64, N <= 128, K >= 1024, e.g. GDN ssm_ab N=48 K=5120):
  * 1 block per output row, NTHR = 256 (4 wave64s across K) -> 4 waves/CU on 48 CUs, zero LDS A
  * staging and zero barriers inside the K loop (A is <= 80 KiB and stays L1/L2-hot). */
 template <int MT, int NTHR, bool ALIGNED16>
@@ -54,8 +54,10 @@ __global__ __launch_bounds__(NTHR) void gemm_bf16_skinny_nt_kernel(
     constexpr int kWaves = NTHR / kWave;
     __shared__ float s_red[kWaves][MT];
 
-    const int n = (int)blockIdx.x;
-    if (n >= N) return;
+    const int n  = (int)blockIdx.x;
+    const int m0 = (int)blockIdx.y * MT;
+    if (n >= N || m0 >= M) return;
+    const int m_lim = M - m0;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (kWave - 1);
     const int wave = tid >> 6;
@@ -73,7 +75,7 @@ __global__ __launch_bounds__(NTHR) void gemm_bf16_skinny_nt_kernel(
         const float b6 = bf16w_lo(bw.w), b7 = bf16w_hi(bw.w);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
-            const int rr = (m < M) ? m : (M - 1);
+            const int rr = (m < m_lim) ? (m0 + m) : (M - 1);
             const v20_u32x4 aw = load_bf16x8<ALIGNED16, false>(A + (size_t)rr * a_ld, k, K);
             float v = acc[m];
             v = v + bf16w_lo(aw.x) * b0;
@@ -95,11 +97,64 @@ __global__ __launch_bounds__(NTHR) void gemm_bf16_skinny_nt_kernel(
     }
     __syncthreads();
 
-    if (tid < MT && tid < M) {
+    if (tid < MT && tid < m_lim) {
         float tot = 0.0f;
 #pragma unroll
         for (int w = 0; w < kWaves; ++w) tot = tot + s_red[w][tid];
-        Y[(size_t)tid * y_ld + n] = f32_to_bf16(tot);
+        Y[(size_t)(m0 + tid) * y_ld + n] = f32_to_bf16(tot);
+    }
+}
+
+/* Zero-LDS, zero-barrier wide NT streaming decode (M <= 4, N >= 2048, K >= 2048, e.g. mtp.fc):
+ * 16 lanes/row x 4 rows/wave64 = 1024B contiguous NT loads/wave64, 4 waves/block (16 rows/blk),
+ * 1-step weight prefetch, A read from L1/L2 (eliminates 80 __syncthreads() at K=10240). */
+template <int MT, bool ALIGNED16>
+__global__ __launch_bounds__(256) void gemm_bf16_wide_nt_kernel(
+    const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
+    uint16_t* __restrict__ Y, int M, int N, int K, int a_ld, int b_ld, int y_ld) {
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wave = tid >> 6;
+    const int rw   = lane >> 4;  /* 0..3: 4 rows per wave64 */
+    const int kl   = lane & 15;  /* 0..15: 16 lanes x 8 bf16 = 128 elems/iter */
+    const int n    = (int)blockIdx.x * 16 + wave * 4 + rw;
+    if (n >= N) return;
+
+    const uint16_t* __restrict__ b_row = B + (size_t)n * b_ld;
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    v20_u32x4 bw_nxt = (kl * 8 < K) ? load_bf16x8<ALIGNED16, true>(b_row, kl * 8, K)
+                                    : v20_u32x4{ 0u, 0u, 0u, 0u };
+    for (int k = kl * 8; k < K; k += 128) {
+        const v20_u32x4 bw = bw_nxt;
+        if (k + 128 < K) bw_nxt = load_bf16x8<ALIGNED16, true>(b_row, k + 128, K);
+        const float b0 = bf16w_lo(bw.x), b1 = bf16w_hi(bw.x);
+        const float b2 = bf16w_lo(bw.y), b3 = bf16w_hi(bw.y);
+        const float b4 = bf16w_lo(bw.z), b5 = bf16w_hi(bw.z);
+        const float b6 = bf16w_lo(bw.w), b7 = bf16w_hi(bw.w);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int mr = (m < M) ? m : (M - 1);
+            const v20_u32x4 aw = load_bf16x8<ALIGNED16, false>(A + (size_t)mr * a_ld, k, K);
+            float v = acc[m];
+            v = v + bf16w_lo(aw.x) * b0;
+            v = v + bf16w_hi(aw.x) * b1;
+            v = v + bf16w_lo(aw.y) * b2;
+            v = v + bf16w_hi(aw.y) * b3;
+            v = v + bf16w_lo(aw.z) * b4;
+            v = v + bf16w_hi(aw.z) * b5;
+            v = v + bf16w_lo(aw.w) * b6;
+            v = v + bf16w_hi(aw.w) * b7;
+            acc[m] = v;
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = v20_xor_sum<16>(acc[m]);
+        if (kl == 0 && m < M) Y[(size_t)m * y_ld + n] = f32_to_bf16(v);
     }
 }
 
@@ -350,10 +405,10 @@ extern "C" int v20_rad_gemm_bf16(const RadArgs* a, RadStream stream) {
     const uint16_t* Bp = (const uint16_t*)v20_p(B);
     uint16_t*       Yp = (uint16_t*)v20_wp(Y);
 
-    if (M <= 8 && N <= 128 && K >= 1024) {
+    if (M <= 64 && N <= 128 && K >= 1024) {
 #define V20_BF16_SKINNY(MTV)                                                                    \
         do {                                                                                    \
-            const dim3 grid((unsigned)N);                                                       \
+            const dim3 grid((unsigned)N, (unsigned)((M + (MTV) - 1) / (MTV)));                  \
             const dim3 block(256u);                                                             \
             if (aligned16) {                                                                    \
                 gemm_bf16_skinny_nt_kernel<MTV, 256, true><<<grid, block, 0, st>>>(             \
@@ -370,6 +425,23 @@ extern "C" int v20_rad_gemm_bf16(const RadArgs* a, RadStream stream) {
         else if (M <= 4) V20_BF16_SKINNY(4);
         else             V20_BF16_SKINNY(8);
 #undef V20_BF16_SKINNY
+    } else if (M <= 4 && N >= 2048 && K >= 2048) {
+#define V20_BF16_WIDE(MTV)                                                                      \
+        do {                                                                                    \
+            const dim3 grid((unsigned)((N + 15) / 16));                                         \
+            const dim3 block(256u);                                                             \
+            if (aligned16) {                                                                    \
+                gemm_bf16_wide_nt_kernel<MTV, true><<<grid, block, 0, st>>>(                    \
+                    Ap, Bp, Yp, (int)M, (int)N, (int)K, (int)a_ld, (int)b_ld, (int)y_ld);       \
+            } else {                                                                            \
+                gemm_bf16_wide_nt_kernel<MTV, false><<<grid, block, 0, st>>>(                   \
+                    Ap, Bp, Yp, (int)M, (int)N, (int)K, (int)a_ld, (int)b_ld, (int)y_ld);       \
+            }                                                                                   \
+        } while (0)
+        if (M == 1)      V20_BF16_WIDE(1);
+        else if (M <= 2) V20_BF16_WIDE(2);
+        else             V20_BF16_WIDE(4);
+#undef V20_BF16_WIDE
     } else if (M <= kDecodeMaxM) {
 #define V20_BF16_DEC(MTV, KLV, NTHRV)                                                           \
         do {                                                                                    \

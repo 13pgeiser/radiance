@@ -412,6 +412,74 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
     if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
     const int64_t cb = codes_bytes(f, g.N, g.K);
     std::memset(d + cb, 0, (size_t)(bytes - cb));
+
+    /* Dedicated MI60 (gfx906) packed layouts for signed kSigned B in {2, 3, 4}:
+     *   - B=4: row-major [N, K/2], i4_pack8 per dword (bias ^8 + low/high nibble split)
+     *   - B=2: row-major [N, K/4], i2_pack16 per dword (bias ^2 + 4x4 2-bit transpose)
+     *   - B=3: 16x128 tile-SOA [N/16][nkb][3][64] u32 (768B/tile, 3x256B contiguous NT loads) */
+    if (f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) {
+        const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
+        const uint8_t* c0p = (const uint8_t*)v.codes->data;
+        if (f.bits == 4u) {
+            if (rb != g.K / 2) return RAD_E_SHAPE;
+            const long long ndw_row     = g.K / 8;
+            const long long rows_per_th = std::max(1ll, ((long long)16 << 20) / std::max(1ll, rb));
+            par_for(g.N, rows_per_th, [&](long long lo, long long hi) {
+                for (long long r = lo; r < hi; ++r) {
+                    const uint8_t* srow = c0p + r * rb;
+                    uint8_t* drow       = d + r * rb;
+                    for (long long j = 0; j < ndw_row; ++j) {
+                        uint32_t w;
+                        std::memcpy(&w, srow + j * 4, 4);
+                        w = i4_pack8(w);
+                        std::memcpy(drow + j * 4, &w, 4);
+                    }
+                }
+            });
+            return RAD_OK;
+        }
+        if (f.bits == 2u) {
+            if (rb != g.K / 4) return RAD_E_SHAPE;
+            const long long ndw_row     = g.K / 16;
+            const long long rows_per_th = std::max(1ll, ((long long)16 << 20) / std::max(1ll, rb));
+            par_for(g.N, rows_per_th, [&](long long lo, long long hi) {
+                for (long long r = lo; r < hi; ++r) {
+                    const uint8_t* srow = c0p + r * rb;
+                    uint8_t* drow       = d + r * rb;
+                    for (long long j = 0; j < ndw_row; ++j) {
+                        uint32_t w;
+                        std::memcpy(&w, srow + j * 4, 4);
+                        w = i2_pack16(w);
+                        std::memcpy(drow + j * 4, &w, 4);
+                    }
+                }
+            });
+            return RAD_OK;
+        }
+        /* B == 3 */
+        if (rb != (g.K * 3) / 8) return RAD_E_SHAPE;
+        par_for(g.N / 16, tiles_a_thread(f, g.K), [&](long long lo, long long hi) {
+            for (long long rt = lo; rt < hi; ++rt) {
+                const uint8_t* rows = c0p + rt * 16 * rb;
+                for (long long kb = 0; kb < g.nkb; ++kb) {
+                    uint32_t* tile = (uint32_t*)(d + (rt * g.nkb + kb) * 768ll);
+                    for (int r = 0; r < 16; ++r) {
+                        const uint8_t* grp = rows + r * rb + kb * 48ll;
+                        for (int kl = 0; kl < 4; ++kl) {
+                            uint32_t w0, w1, w2;
+                            i3_pack32(grp + kl * 12, w0, w1, w2);
+                            const int lane = r * 4 + kl;
+                            tile[0   + lane] = w0;
+                            tile[64  + lane] = w1;
+                            tile[128 + lane] = w2;
+                        }
+                    }
+                }
+            }
+        });
+        return RAD_OK;
+    }
+
     std::atomic<int> bad{ RAD_OK };
     const int B          = (int)f.bits;
     const bool tr        = is_trellis(f.kind);
@@ -575,6 +643,66 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
     if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
     const int B        = (int)f.bits;
     const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
+
+    if (f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) {
+        uint8_t* dst = (uint8_t*)v.codes->data;
+        if (f.bits == 4u) {
+            if (rb != g.K / 2) return RAD_E_SHAPE;
+            const long long ndw_row     = g.K / 8;
+            const long long rows_per_th = std::max(1ll, ((long long)16 << 20) / std::max(1ll, rb));
+            par_for(g.N, rows_per_th, [&](long long lo, long long hi) {
+                for (long long r = lo; r < hi; ++r) {
+                    const uint8_t* srow = s + r * rb;
+                    uint8_t* drow       = dst + r * rb;
+                    for (long long j = 0; j < ndw_row; ++j) {
+                        uint32_t w;
+                        std::memcpy(&w, srow + j * 4, 4);
+                        w = i4_unpack8(w);
+                        std::memcpy(drow + j * 4, &w, 4);
+                    }
+                }
+            });
+            return RAD_OK;
+        }
+        if (f.bits == 2u) {
+            if (rb != g.K / 4) return RAD_E_SHAPE;
+            const long long ndw_row     = g.K / 16;
+            const long long rows_per_th = std::max(1ll, ((long long)16 << 20) / std::max(1ll, rb));
+            par_for(g.N, rows_per_th, [&](long long lo, long long hi) {
+                for (long long r = lo; r < hi; ++r) {
+                    const uint8_t* srow = s + r * rb;
+                    uint8_t* drow       = dst + r * rb;
+                    for (long long j = 0; j < ndw_row; ++j) {
+                        uint32_t w;
+                        std::memcpy(&w, srow + j * 4, 4);
+                        w = i2_unpack16(w);
+                        std::memcpy(drow + j * 4, &w, 4);
+                    }
+                }
+            });
+            return RAD_OK;
+        }
+        /* B == 3 */
+        if (rb != (g.K * 3) / 8) return RAD_E_SHAPE;
+        par_for(g.N / 16, tiles_a_thread(f, g.K), [&](long long lo, long long hi) {
+            for (long long rt = lo; rt < hi; ++rt) {
+                uint8_t* rows = dst + rt * 16 * rb;
+                for (long long kb = 0; kb < g.nkb; ++kb) {
+                    const uint32_t* tile = (const uint32_t*)(s + (rt * g.nkb + kb) * 768ll);
+                    for (int r = 0; r < 16; ++r) {
+                        uint8_t* grp = rows + r * rb + kb * 48ll;
+                        for (int kl = 0; kl < 4; ++kl) {
+                            const int lane = r * 4 + kl;
+                            i3_unpack32(tile[0 + lane], tile[64 + lane], tile[128 + lane],
+                                        grp + kl * 12);
+                        }
+                    }
+                }
+            }
+        });
+        return RAD_OK;
+    }
+
     std::memset(v.codes->data, 0, (size_t)(rb * g.N));
     if (is_trellis(f.kind)) {
         const long long ub   = unit_bytes(f);
@@ -693,6 +821,11 @@ int scale_relayout(const Form& f, const Geom& g, const Planes& v, uint8_t* d, in
             cf[kb] = v.colf ? ((const float*)v.colf->data)[kb] : 1.0f;
         return RAD_OK;
     }
+    if (is_signed_rowmajor(f)) {
+        for (long long r = 0; r < g.N; ++r)
+            std::memcpy(d + r * g.nkb * 2, enc_row(*v.scale, r), (size_t)(g.nkb * 2));
+        return RAD_OK;
+    }
     for (long long r = 0; r < g.N; ++r)
         for (long long kb = 0; kb < g.nkb; ++kb) {
             const long long i = tile_major(r, kb, g.nkb);
@@ -729,6 +862,12 @@ int scale_unrelayout(const Form& f, const Geom& g, const Planes& v, const uint8_
             std::memcpy((uint8_t*)v.scale->data + r * 4, &rs[r], 4);
         if (v.colf)
             for (long long kb = 0; kb < g.nkb; ++kb) ((float*)v.colf->data)[kb] = cf[kb];
+        return RAD_OK;
+    }
+    if (is_signed_rowmajor(f)) {
+        const long long srb = rad_dtype_bytes(v.scale->dtype, g.nkb);
+        for (long long r = 0; r < g.N; ++r)
+            std::memcpy((uint8_t*)v.scale->data + r * srb, s + r * g.nkb * 2, (size_t)(g.nkb * 2));
         return RAD_OK;
     }
     for (long long r = 0; r < g.N; ++r)

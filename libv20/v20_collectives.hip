@@ -479,7 +479,7 @@ __global__ void v20_ar_gather_2rank_u32_kernel(
 
 constexpr uint32_t kArNormGroup  = 128;
 constexpr float    kArNormTopI8  = 127.0f;
-constexpr int      kArNormNbCap  = 256;
+constexpr int      kArNormNbCap  = 24;
 constexpr uint32_t kArNormThr256 = 256;
 constexpr uint32_t kArNormThr512 = 512;
 
