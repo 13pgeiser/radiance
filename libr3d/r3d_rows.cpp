@@ -1623,6 +1623,64 @@ extern "C" void r3d_cfg_gemm(const RadArgs* a, R3dGemmCfg* out) {
     out->nt = TUNE(a, tGemmM16, "nt");
     out->impl = TUNE(a, tGemmM16, "impl");
 }
+static const int64_t kHaloGemmWv[]  = { 1, 2, 4 };
+static const int64_t kHaloGemmSk[]  = { 0, 1, 2, 4, 5, 8, 10, 16, 20, 32 };
+static const int64_t kHaloGemmMb[]  = { 0, 1, 2, 3, 4 };
+static const int64_t kHaloGemmNpw[] = { 1, 2, 4 };
+static const int64_t kHaloGemmNt[]  = { 0, 1 };
+
+/* The tile (BM, BN) is one axis because each value is one compiled arm. 0 is the shape's own
+ * choice; see halo_rad_gemm_bf16_tiled. */
+static const int64_t kHaloGemmBf16Tile[] = { 0, 1, 2 };
+static const RadTunable tHaloGemmBf16Tiled[] = {
+  { "tile", kHaloGemmBf16Tile, NELEM(kHaloGemmBf16Tile), 0,
+    "block tile: 1 = 128x128, 2 = 64x64. 0 = by the grid it gives" },
+};
+static const RadTunable tHaloGemmSkinny[] = {
+  { "wv",  kHaloGemmWv,  NELEM(kHaloGemmWv),  1, "waves per block; wv*sk*32 must stay inside the block bound" },
+  { "sk",  kHaloGemmSk,  NELEM(kHaloGemmSk),  0, "split-K segment count, reduced in LDS. 0 = the shape's own ladder" },
+  { "mb",  kHaloGemmMb,  NELEM(kHaloGemmMb),  0, "16-row tiles one block covers; grid.y is ceil(ceil(M/16)/mb). 0 = all of them" },
+  { "npw", kHaloGemmNpw, NELEM(kHaloGemmNpw), 1, "N tiles per wave; widens the block to hide a dequantise, at MT*npw accumulators" },
+  { "nt",  kHaloGemmNt,  NELEM(kHaloGemmNt),  1, "non-temporal weight loads" },
+};
+
+/* Geometry-only legality, so the tuner skips ~40% of the space without launching. wv*sk*32 is the
+ * block's thread count, at most 1024 in hardware; the tighter per-MB/NPW bound depends on the row
+ * and lives in halo_gemm_args.h's block_bound(). K must divide into SK slices of the kernel's unit:
+ * 16 for bf16, 128 where a quantised weight carries a scale per 128 K. cfg_for() refuses the same
+ * combinations at issue. */
+static int halo_gemm_tune_valid(const RadParam* p, int n_p, const RadParam* c, int n_c) {
+    long long wv = 1, sk = 0;
+    for (int i = 0; i < n_c; ++i) {
+        if (c[i].kind != RAD_P_INT) continue;
+        if      (!std::strcmp(c[i].key, "wv")) wv = c[i].ival;
+        else if (!std::strcmp(c[i].key, "sk")) sk = c[i].ival;
+    }
+    if (sk <= 0) return 1;                       /* the law decides, legally */
+    if (wv * sk * 32 > 1024) return 0;
+
+    long long K = 0;
+    const char* dt = nullptr;
+    for (int i = 0; i < n_p; ++i) {
+        if (p[i].kind == RAD_P_INT && !std::strcmp(p[i].key, "K")) K = p[i].ival;
+        else if (p[i].kind == RAD_P_STR && !std::strcmp(p[i].key, "dtype")) dt = p[i].sval;
+    }
+    if (K <= 0) return 1;                        /* K is not pinned in this band: cannot say */
+    const long long unit = (dt && !std::strcmp(dt, "bf16")) ? 16 : 128;
+    return (K % (sk * unit)) == 0;
+}
+
+/* The tuned point of libhalo's skinny GEMM rows, read back for the r3dh_ units (r3dh_args.h:364
+ * declares it; the struct is HaloGemmCfg's layout). */
+struct R3dhGemmCfg { int wv, sk, mb, npw, nt; };
+extern "C" void r3dh_cfg_gemm(const RadArgs* a, R3dhGemmCfg* out) {
+    out->wv  = TUNE(a, tHaloGemmSkinny, "wv");
+    out->sk  = TUNE(a, tHaloGemmSkinny, "sk");
+    out->mb  = TUNE(a, tHaloGemmSkinny, "mb");
+    out->npw = TUNE(a, tHaloGemmSkinny, "npw");
+    out->nt  = TUNE(a, tHaloGemmSkinny, "nt");
+}
+
 extern "C" void r3d_cfg_moe(const RadArgs* a, R3dMoeCfg* out) {
     out->mrows = TUNE(a, tMoeGemm, "mrows");
     out->vgpr = TUNE(a, tMoeGemmBf16, "vgpr");   /* 512 natural where the row has no vgpr axis */
