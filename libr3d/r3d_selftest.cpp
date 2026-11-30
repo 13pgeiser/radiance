@@ -165,7 +165,9 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_fp8a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
-                         || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64");
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_m64")
+                         || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_tiled");
         if (!std::strcmp(k->name, "gemm_nt_q_iqr") || is_expert_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout || !k->opd_shape)
                 fail("row '%s' lacks a packed weight or operand description hook", k->name);
@@ -5690,7 +5692,7 @@ static void check_gdn_conv_recurrent_had_numerics() { gdn_had_numerics_at(128); 
  * (sub * a_scale[m, g]) * b_scale[n, g], each product rounded, groups ascending, one bf16 store,
  * and the device's output is compared bit for bit. */
 static void check_i8a8_numerics() {
-    std::printf("== the int8 trunk (had_quant_act_i8g, gemm_nt_q i8a8), by value\n");
+    std::printf("== the int8 trunk (had_quant_act_i8g, gemm_nt_q i8a8, and IQ8R's group 256), by value\n");
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: not run");
 #else
@@ -5796,7 +5798,7 @@ static void check_i8a8_numerics() {
 
     /* cell: 0 random, 1 fused-add, 2 scale order, 3 group order. nt 0 launches the kernels'
      * plain-load instantiation (the row has no tune axis, so an engine launch is always nt 1). */
-    struct G8 { long long M, N, K; int pad; int cell; int nt = 1; };
+    struct G8 { long long M, N, K; int pad; int cell; int nt = 1; int grp = 128; };
     for (const G8& c : { G8{ 1, 1, 128, 0, 0 },     G8{ 1, 143, 256, 1, 0 },   G8{ 5, 512, 2048, 0, 0 },
                          G8{ 16, 17, 384, 1, 0, 0 }, G8{ 16, 128, 7680, 0, 0 }, G8{ 17, 127, 256, 0, 0, 0 },
                          G8{ 33, 129, 2048, 1, 0 }, G8{ 127, 257, 128, 0, 0 }, G8{ 128, 143, 384, 1, 0 },
@@ -5805,17 +5807,24 @@ static void check_i8a8_numerics() {
                          G8{ 130, 131, 7680, 1, 0 }, G8{ 513, 255, 384, 0, 0 },
                          G8{ 1, 17, 256, 0, 1 },    G8{ 33, 143, 256, 1, 1 },  G8{ 257, 143, 256, 0, 1 },
                          G8{ 16, 17, 256, 1, 2 },   G8{ 33, 17, 256, 1, 2 },   G8{ 129, 17, 256, 1, 2 },
-                         G8{ 5, 17, 384, 0, 3 },    G8{ 33, 17, 384, 1, 3 },   G8{ 129, 143, 384, 1, 3 } }) {
+                         G8{ 5, 17, 384, 0, 3 },    G8{ 33, 17, 384, 1, 3 },   G8{ 129, 143, 384, 1, 3 },
+                         G8{ 1, 16, 256, 0, 0, 1, 256 },  G8{ 5, 48, 768, 1, 0, 1, 256 },
+                         G8{ 16, 128, 2048, 0, 0, 1, 256 }, G8{ 17, 32, 512, 0, 0, 0, 256 },
+                         G8{ 33, 144, 512, 1, 0, 1, 256 }, G8{ 64, 16, 7680, 0, 0, 1, 256 },
+                         G8{ 65, 17, 512, 0, 0, 1, 256 },  G8{ 127, 143, 768, 1, 0, 0, 256 },
+                         G8{ 128, 143, 768, 1, 0, 1, 256 }, G8{ 129, 17, 2048, 0, 0, 1, 256 },
+                         G8{ 300, 144, 512, 1, 0, 0, 256 }, G8{ 257, 129, 7680, 0, 0, 1, 256 } }) {
         if (c.cell == 2 && !o_found) continue;
-        const long long G = c.K / 128;
+        const long long G = c.K / c.grp;
         /* a's padded pitch is 12 mod 16: the rows start at every 4-byte phase of a 16-byte load. */
         const long long a_ld = c.K + (c.pad ? 12 : 0), as_ld = G + (c.pad ? 3 : 0);
         const long long bs_ld = G + (c.pad ? 5 : 0), y_ld = c.N + (c.pad ? 7 : 0);
         char what[144];
-        std::snprintf(what, sizeof(what), "gemm_nt_q i8a8, M %lld N %lld K %lld%s%s%s", c.M, c.N, c.K,
+        std::snprintf(what, sizeof(what), "gemm_nt_q i8a8, M %lld N %lld K %lld%s%s%s%s", c.M, c.N, c.K,
                       c.pad ? ", padded pitches" : "", c.nt ? "" : ", nt 0",
                       c.cell == 1 ? ", the fused-add cell" : c.cell == 2 ? ", the order cell"
-                      : c.cell == 3 ? ", the group-order cell" : "");
+                      : c.cell == 3 ? ", the group-order cell" : "",
+                      c.grp == 256 ? ", group 256" : "");
         std::vector<int8_t> a8((size_t)(c.M * a_ld), (int8_t)0x55), b8((size_t)(c.N * c.K));
         std::vector<float> as((size_t)(c.M * as_ld), std::nanf(""));
         /* y has a guard row before its first row and one after its last: a store guard off by a
@@ -5835,8 +5844,8 @@ static void check_i8a8_numerics() {
             auto code = [&]() { const float u = rnd(); return (st & 0x3f00u) == 0 ? (int8_t)-128 : (int8_t)std::lrint(u * 254.0f); };
             for (long long m = 0; m < c.M; ++m) for (long long k = 0; k < c.K; ++k) A(m, k) = code();
             for (long long n = 0; n < c.N; ++n) for (long long k = 0; k < c.K; ++k) B(n, k) = code();
-            if (G > 1) for (long long k = 128; k < 256; ++k) { A(0, k) = 127; B(0, k) = -128; }
-            if (c.M > 2) for (long long k = 0; k < 128; ++k) A(2, k) = 0;
+            if (G > 1) for (long long k = c.grp; k < 2 * c.grp; ++k) { A(0, k) = 127; B(0, k) = -128; }
+            if (c.M > 2) for (long long k = 0; k < c.grp; ++k) A(2, k) = 0;
             for (long long m = 0; m < c.M; ++m) for (long long g = 0; g < G; ++g)
                 AS(m, g) = (0.002f + (rnd() + 0.5f) * 0.02f) * ((g & 1) ? 64.0f : 1.0f);
             for (long long n = 0; n < c.N; ++n) for (long long g = 0; g < G; ++g)
@@ -5880,8 +5889,8 @@ static void check_i8a8_numerics() {
                            pitched(yd ? (char*)yd + y_ld * 2 : nullptr, RAD_BF16, c.M, c.N, y_ld),
                            RadTensor{}, RadTensor{} };
         if (!yd) { fail("%s: no device memory for y", what); continue; }
-        std::vector<RadParam> p = { pi("M", c.M), pi("N", c.N), pi("K", c.K), pi("group", 128),
-                                    ps("dtype", "i8a8") };
+        std::vector<RadParam> p = { pi("M", c.M), pi("N", c.N), pi("K", c.K), pi("group", c.grp),
+                                    ps("dtype", c.grp == 256 ? "i8a8h" : "i8a8") };
         if (!c.nt) p.push_back(pi("nt", 0));
         RadArgs a{ t, 7, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
         const int rc = gfn(&a, nullptr);
@@ -5899,7 +5908,7 @@ static void check_i8a8_numerics() {
                 float acc[3] = { 0.0f, 0.0f, 0.0f };
                 for (long long g = 0; g < G; ++g) {
                     int32_t sub = 0;
-                    for (long long k = g * 128; k < (g + 1) * 128; ++k) sub += (int32_t)A(m, k) * (int32_t)B(n, k);
+                    for (long long k = g * c.grp; k < (g + 1) * c.grp; ++k) sub += (int32_t)A(m, k) * (int32_t)B(n, k);
                     subs[(size_t)g] = sub;
                     for (int mode = 0; mode < 3; ++mode)
                         acc[mode] = term(acc[mode], sub, AS(m, g), bf16_to_f32(BS(n, g)), mode);
