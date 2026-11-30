@@ -1718,6 +1718,8 @@ static const RadConstraint cActSilu[]    = { C_IN("act", "silu"), C_IN("dtype", 
                                              C_DIV("n", 2) };
 static const RadConstraint cActGelu[]    = { C_IN("act", "gelu"), C_IN("dtype", "bf16"),
                                              C_DIV("n", 2) };
+static const RadConstraint cActGeluTanh[] = { C_IN("act", "gelu_tanh"), C_IN("dtype", "bf16"),
+                                             C_DIV("n", 2) };
 static const RadConstraint cActSigmoid[] = { C_IN("act", "sigmoid"), C_IN("dtype", "bf16"),
                                              C_DIV("n", 2) };
 
@@ -2499,6 +2501,14 @@ static const RadKernelInfo kKernels[] = {
   "bf16 in and out, fp32 arithmetic",
   RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
   ROW(cActGelu), NOTUNE,
+  nullptr, nullptr, r3d_rad_act_mul, nullptr, nullptr, nullptr, r3d_shape_act_mul },
+
+{ "act_mul_gelu_tanh_bf16", "act_mul", "elem",
+  "gelu_tanh(gate) * up, the tanh form (gelu_pytorch_tanh), the gate narrowed before the product",
+  "any n; a workgroup a row",
+  "bf16 in and out, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cActGeluTanh), NOTUNE,
   nullptr, nullptr, r3d_rad_act_mul, nullptr, nullptr, nullptr, r3d_shape_act_mul },
 
 { "act_mul_sigmoid_bf16", "act_mul", "elem", "sigmoid(gate) * up", "any n; a workgroup a row",

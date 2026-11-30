@@ -197,6 +197,11 @@ __device__ __forceinline__ int dt_bytes(int dt) {
 template <int ACT>
 __device__ __forceinline__ float act_of(float x) {
     if constexpr (ACT == R3D_ACT_SIGMOID) return 1.0f / (1.0f + expf(-x));
+    if constexpr (ACT == R3D_ACT_GELU_TANH) {
+        /* The tanh form, with the constants of the gemm_nt_bias "gelu_tanh" epilogue. */
+        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+        return 0.5f * x * (1.0f + tanhf(k0 * (x + k1 * x * x * x)));
+    }
     if constexpr (ACT == R3D_ACT_GELU)
         return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
     return x * (1.0f / (1.0f + expf(-x)));   // silu: x * sigmoid(x), the product rounded once
@@ -1190,7 +1195,8 @@ extern "C" int r3d_act_mul_bf16(long gate, long up, long y, int M, int n, int g_
                                 int y_ld, int act, long stream) {
     if (!gate || !up || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
-    if (act != R3D_ACT_SILU && act != R3D_ACT_GELU && act != R3D_ACT_SIGMOID) return -2;
+    if (act != R3D_ACT_SILU && act != R3D_ACT_GELU && act != R3D_ACT_SIGMOID
+        && act != R3D_ACT_GELU_TANH) return -2;
     if (!g_ld) g_ld = n;
     if (!u_ld) u_ld = n;
     if (!y_ld) y_ld = n;
@@ -1208,6 +1214,8 @@ extern "C" int r3d_act_mul_bf16(long gate, long up, long y, int M, int n, int g_
                                    else      R3D_AM(THR, R3D_ACT_SILU, 0); }                    \
         else if (act == R3D_ACT_GELU) { if (pair) R3D_AM(THR, R3D_ACT_GELU, 1);                  \
                                         else      R3D_AM(THR, R3D_ACT_GELU, 0); }               \
+        else if (act == R3D_ACT_GELU_TANH) { if (pair) R3D_AM(THR, R3D_ACT_GELU_TANH, 1);        \
+                                             else      R3D_AM(THR, R3D_ACT_GELU_TANH, 0); }     \
         else { if (pair) R3D_AM(THR, R3D_ACT_SIGMOID, 1);                                        \
                else      R3D_AM(THR, R3D_ACT_SIGMOID, 0); }                                     \
     } while (0)
@@ -1898,8 +1906,8 @@ extern "C" int r3d_rad_act_mul(const RadArgs* a, RadStream s) {
         if (!std::strcmp(n, "silu") || !std::strcmp(n, "swish")) act = R3D_ACT_SILU;
         else if (!std::strcmp(n, "gelu")) act = R3D_ACT_GELU;
         else if (!std::strcmp(n, "sigmoid")) act = R3D_ACT_SIGMOID;
-        else if (!std::strcmp(n, "gelu_tanh") || !std::strcmp(n, "quick_gelu"))
-            return R3D_NO(RAD_E_UNSUPPORTED);
+        else if (!std::strcmp(n, "gelu_tanh")) act = R3D_ACT_GELU_TANH;
+        else if (!std::strcmp(n, "quick_gelu")) return R3D_NO(RAD_E_UNSUPPORTED);
         else return R3D_NO(RAD_E_INVAL);
     } else {
         act = R3D_ACT_SILU;   // libref's p_enum default: the gated MLP's activation

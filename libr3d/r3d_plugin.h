@@ -104,7 +104,7 @@ static inline int r3d_dt_size(int code) {
 }
 
 /* The activation an `act` parameter names, as the kernels' template argument. */
-enum { R3D_ACT_SILU = 0, R3D_ACT_SIGMOID = 1, R3D_ACT_GELU = 2 };
+enum { R3D_ACT_SILU = 0, R3D_ACT_SIGMOID = 1, R3D_ACT_GELU = 2, R3D_ACT_GELU_TANH = 3 };
 
 /* rope's `mode`, numbered as libref's kModes. Only neox and gptj are implemented, and the rows'
  * constraints say so, so a model that needs mrope is not routed here. */
