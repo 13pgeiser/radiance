@@ -1,4 +1,4 @@
-/* Ported from libhalo/r3dh_iqr_layout.cpp: the shared helpers (lines 30-31, 33-623), the dense IQR hooks (627-691, kept
+/* Ported from libhalo/halo_iqr_layout.cpp: the shared helpers (lines 30-31, 33-623), the dense IQR hooks (627-691, kept
  * file-local here as dense_layout / dense_relayout / dense_unrelayout so this file links beside #710's r3dh_iqr_layout.cpp
  * without a duplicate extern) and logits_gemm_vocab's class hooks (898-962), verbatim but for the halo_ -> r3dh_ rename
  * and the tags. The helpers stay in an anonymous namespace. */

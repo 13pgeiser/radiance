@@ -1,4 +1,4 @@
-/* Ported from libhalo/r3dh_iqr_embed.hip, verbatim but for the r3dh_ -> r3dh_ rename. */
+/* Ported from libhalo/halo_iqr_embed.hip, verbatim but for the halo_ -> r3dh_ rename. */
 // embed_lookup over an IQR table (r3dh_iqr.h's embed_off): the gather decodes each requested row
 // from its codes, so VRAM holds the table at its codes' width.
 //
