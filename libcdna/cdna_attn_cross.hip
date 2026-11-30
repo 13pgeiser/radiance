@@ -52,6 +52,11 @@ __device__ __forceinline__ uint4 xload8(const uint16_t* p, bool vec)
     return r;
 }
 
+/* The softmax's exp2: v_exp_f32 alone. The library exp2f wraps it in a rescale for denormal
+ * results, which cost ~7% of the kernel; a denormal p rounds to 0 in f16 for the PV product
+ * anyway and is lost beside the row sum (>= 1 from the row max), so the output bits match. */
+__device__ __forceinline__ float xexp2(float x) { return __builtin_amdgcn_exp2f(x); }
+
 __device__ __forceinline__ _Float16 bf_lo(uint32_t w) { return (_Float16)bf16_to_f32((uint16_t)(w & 0xffffu)); }
 __device__ __forceinline__ _Float16 bf_hi(uint32_t w) { return (_Float16)bf16_to_f32((uint16_t)(w >> 16)); }
 
@@ -89,7 +94,9 @@ __device__ __forceinline__ int xfind_entry(const int32_t* __restrict__ cu, int n
 }
 
 template <int HD, int RW, int KT>
-__global__ void __launch_bounds__(kXThreads) CDNA_WAVES(HD <= 128 ? 2 : 1)
+/* Waves a SIMD (the hint caps it): four at head_dim 64 (63 VGPRs; SDXL's 2 x 4096 rows x 10 heads
+ * 1.66 -> 1.40 ms against two), three at 128 (84 VGPRs; MOSS's 2 x 4107 x 24 heads 6.5 -> 6.0 ms). */
+__global__ void __launch_bounds__(kXThreads) CDNA_WAVES(HD == 64 ? 4 : HD == 128 ? 3 : 1)
 attn_xmfma_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                   const uint16_t* __restrict__ v, const int32_t* __restrict__ cu,
                   const int32_t* __restrict__ cuk, uint16_t* __restrict__ out,
@@ -291,13 +298,13 @@ attn_xmfma_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k
             tmax = fmaxf(tmax, __shfl_xor(tmax, 32, kWave));
             const float m_new = fmaxf(m_i[w], tmax);
             const bool  dead  = m_new == -INFINITY;
-            const float alpha = dead ? 1.0f : exp2f(m_i[w] - m_new);
+            const float alpha = dead ? 1.0f : xexp2(m_i[w] - m_new);
             float psum = 0.0f;
 #pragma unroll
             for (int t = 0; t < NT; ++t)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float p = dead ? 0.0f : exp2f(sc[w][t][e] - m_new);
+                    const float p = dead ? 0.0f : xexp2(sc[w][t][e] - m_new);
                     psum += p;
                     pf[w][t][e] = (_Float16)p;
                 }

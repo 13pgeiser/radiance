@@ -3,6 +3,7 @@
  */
 
 #include <hip/hip_runtime.h>
+#include <type_traits>
 #include <stdint.h>
 #include <cstring>
 
@@ -179,6 +180,36 @@ __device__ __forceinline__ float nb_act_eval(int act, float t)
         return 0.5f * t * (1.0f + tanhf(u));
     }
     return t;
+}
+
+/* Run f with the activation as a compile-time constant. The epilogues are unrolled over every
+ * element a lane holds (64 in the 128x128 tile): with `act` a runtime value each element carried
+ * its own copy of nb_act_eval's switch, ~29K instructions that thrashed the instruction cache and
+ * cost the 128x128 tile ~1.3 ms a launch at M 8192, N 5120 (more than the MFMAs at K 640). */
+__device__ __forceinline__ float nb_bround(float f) { return bf16_to_f32(f32_to_bf16_nb(f)); }
+
+/* One output of gemm_nt_bias: rd(rd(rd(acc + bias) act) + res), each step rounded to bf16. */
+template <int ACT, bool RES>
+__device__ __forceinline__ void nb_epi_one(float a, float bv, const uint16_t* res, uint16_t* c)
+{
+    float t = nb_bround(a + bv);
+    if (ACT) t = nb_bround(nb_act_eval(ACT, t));
+    if (RES) t = nb_bround(bf16_to_f32(*res) + t);
+    *c = f32_to_bf16_nb(t);
+}
+
+template <typename F>
+__device__ __forceinline__ void nb_with_act(int act, F&& f)
+{
+    switch (act) {
+    case 1:  f(std::integral_constant<int, 1>{}); break;
+    case 2:  f(std::integral_constant<int, 2>{}); break;
+    case 3:  f(std::integral_constant<int, 3>{}); break;
+    case 4:  f(std::integral_constant<int, 4>{}); break;
+    case 5:  f(std::integral_constant<int, 5>{}); break;
+    case 6:  f(std::integral_constant<int, 6>{}); break;
+    default: f(std::integral_constant<int, 0>{}); break;
+    }
 }
 
 __global__ void __launch_bounds__(kBlockThreads)
