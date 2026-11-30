@@ -612,10 +612,11 @@ pending asynchronous error first). Clear the flag after the arguments are staged
 launch, read it straight back, and on a refusal name the error and print the grid, block, waves,
 splits and width the launcher chose.
 
-**No collective rows and no chained forms.** The parts in this family are single-GPU, and an
-all-reduce over the host link most of them sit on is slower than sending the bytes through the
-host. Nothing here is built as a chained form, so both optional symbols are omitted, which is the
-ABI's own answer.
+**No collective rows.** The parts in this family are single-GPU, and an all-reduce over the host
+link most of them sit on is slower than sending the bytes through the host, so that optional symbol
+is omitted, which is the ABI's own answer. `rad_kernel_chain` is exported: the GEMM, moe, logit
+softcap and decode attention rows whose launch emits an `r4dchain` instantiation are listed there,
+and every other row keeps the queue's barrier.
 
 ## What is not here yet
 
