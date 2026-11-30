@@ -3166,6 +3166,153 @@ typedef int (*Launch)(const RadArgs*, RadStream);
 }  // namespace moenum
 #endif
 
+/* The fused router GEMM against the composition it replaces, by value: the row (through the plugin
+ * row table, so init/instance is exercised -- and launched twice on one instance, which exercises
+ * the arrival counter's reset) and r3d_rad_router_gemm_topk_scatter_composed on identical inputs
+ * into separate output buffers. Every case must be byte-identical in every output plane. */
+static void check_router_gemm_numerics() {
+    std::printf("== router_gemm_topk_scatter: the fused launch against the composition\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the router GEMM is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "moe_router_gemm_topk_scatter")) k = r;
+    }
+    auto comp = (Launch)dlsym(g_h, "r3d_rad_router_gemm_topk_scatter_composed");
+    if (!k || !k->init || !k->fini || !k->launch || !comp) {
+        fail("the fused router row or its composition is missing");
+        return;
+    }
+    const long long Ms[4] = { 1, 3, 8, 16 };
+    const long long NEs[2] = { 64, 512 }, TKs[2] = { 8, 10 }, Ks[2] = { 256, 2560 };
+    int nc = 0, nfail = 0;
+    for (int mi = 0; mi < 4; ++mi)
+        for (int g = 0; g < 2; ++g)
+            for (int q = 0; q < 2; ++q) {
+                const long long M = Ms[mi], ne = NEs[q], tk = TKs[q], K = Ks[q];
+                const long long T = M * tk;
+                const bool prot = (q == 1 && g == 1);
+                const long long nl = prot ? ne - 8 : ne, base = prot ? 4 : 0;
+                const int norm = (mi == 2) ? 0 : 1;
+                char name[160];
+                std::snprintf(name, sizeof name,
+                              "M %lld, n_expert %lld, top_k %lld, K %lld, gate %d, protect %d, "
+                              "norm %d", M, ne, tk, K, g, (int)prot, norm);
+                uint32_t st = 0x5EED0000u + (uint32_t)(mi * 97 + g * 31 + q * 7);
+                auto rndb = [&]() {
+                    st = st * 1664525u + 1013904223u;
+                    return f32_to_bf16((((st >> 8) & 0xffffu) / 65536.0f - 0.5f) * 2.0f);
+                };
+                Dev dv;
+                std::vector<uint16_t> ha((size_t)(M * K)), hb((size_t)(ne * K)), hgb((size_t)K);
+                for (auto& v : ha) v = rndb();
+                for (auto& v : hb) v = rndb();
+                for (auto& v : hgb) v = rndb();
+                /* Ties: three more experts identical to expert 0, so a row's logits carry three
+                 * equal maxima (the selection's tie rule) and the sort sees one expert twice. */
+                if (mi == 1 && g == 0 && q == 0)
+                    for (long long e = 1; e < 4; ++e)
+                        std::memcpy(&hb[(size_t)e * K], &hb[0], (size_t)K * 2);
+
+                const size_t nb_l = (size_t)(M * ne) * 2, nb_t = (size_t)T * 4, nb_w = (size_t)T * 2,
+                             nb_off = (size_t)(nl + 1) * 4, nb_cnt = (size_t)nl * 4,
+                             nb_g = (size_t)M * 2;
+                void* aA = dv.put(ha.data(), ha.size() * 2);
+                void* aB = dv.put(hb.data(), hb.size() * 2);
+                void* aGB = g ? dv.put(hgb.data(), hgb.size() * 2) : nullptr;
+                /* Four output sets: fused, composed; the fused one is written twice. */
+                void* fL = dv.put(nullptr, nb_l);   void* cL = dv.put(nullptr, nb_l);
+                void* fI = dv.put(nullptr, nb_t);   void* cI = dv.put(nullptr, nb_t);
+                void* fW = dv.put(nullptr, nb_w);   void* cW = dv.put(nullptr, nb_w);
+                void* fST = dv.put(nullptr, nb_t);  void* cST = dv.put(nullptr, nb_t);
+                void* fOF = dv.put(nullptr, nb_off); void* cOF = dv.put(nullptr, nb_off);
+                void* fCN = dv.put(nullptr, nb_cnt); void* cCN = dv.put(nullptr, nb_cnt);
+                void* fG = g ? dv.put(nullptr, nb_g) : nullptr;
+                void* cG = g ? dv.put(nullptr, nb_g) : nullptr;
+
+                RadTensor tf[10], tc[10];
+                auto fill = [&](RadTensor* t, void* L, void* I, void* Wp, void* ST, void* OF,
+                                void* CN, void* G) {
+                    t[0] = dense(aA, RAD_BF16, M, K);
+                    t[1] = dense(aB, RAD_BF16, ne, K);
+                    t[2] = g ? dense(aGB, RAD_BF16, K, 1) : RadTensor{};
+                    t[3] = dense(L, RAD_BF16, M, ne);
+                    t[4] = vec(I, RAD_I32, T);
+                    t[5] = vec(Wp, RAD_BF16, T);
+                    t[6] = vec(ST, RAD_I32, T);
+                    t[7] = vec(OF, RAD_I32, nl + 1);
+                    t[8] = vec(CN, RAD_I32, nl);
+                    t[9] = g ? vec(G, RAD_BF16, M) : RadTensor{};
+                };
+                fill(tf, fL, fI, fW, fST, fOF, fCN, fG);
+                fill(tc, cL, cI, cW, cST, cOF, cCN, cG);
+
+                const RadParam p[] = { pi("M", M), pi("K", K), pi("n_expert", ne),
+                                       pi("n_local", nl), pi("top_k", tk), pi("norm", norm),
+                                       ps("dtype", "bf16"), pi("expert_base", base),
+                                       ps("protect", prot ? "3,7" : "") };
+                const int np = (int)(sizeof(p) / sizeof(p[0]));
+                RadArgs fa{};
+                fa.t = tf; fa.n_t = 10; fa.p = p; fa.n_p = np;
+                const int64_t sbytes = k->scratch ? k->scratch(&fa) : 0;
+                void* sc1 = sbytes > 0 ? dv.put(nullptr, (size_t)sbytes) : nullptr;
+                void* sc2 = sbytes > 0 ? dv.put(nullptr, (size_t)sbytes) : nullptr;
+
+                void* inst = nullptr;
+                int rc = k->init(p, np, 1, 1, &inst);
+                if (rc != RAD_OK) {
+                    fail("%s: init returned %d", name, rc);
+                    ++nfail;
+                    continue;
+                }
+                RadArgs ca{};
+                ca.t = tc; ca.n_t = 10; ca.p = p; ca.n_p = np;
+                ca.scratch = sc2; ca.scratch_bytes = sbytes;
+                const int rc0 = comp(&ca, nullptr);
+                fa.scratch = sc1; fa.scratch_bytes = sbytes; fa.instance = inst;
+                const int rc1 = k->launch(&fa, nullptr);
+                const int rc2 = k->launch(&fa, nullptr);   /* the counter must be reusable */
+                const int sy = (int)hipDeviceSynchronize();
+                k->fini(inst);
+
+                int bad = 0;
+                if (rc0 != 0 || rc1 != 0 || rc2 != 0 || sy != 0) {
+                    fail("%s: launches returned %d (composed), %d, %d (fused), sync %d", name, rc0,
+                         rc1, rc2, sy);
+                    ++bad;
+                }
+                auto cmp = [&](const char* what, void* x, void* y, size_t bytes) {
+                    std::vector<uint8_t> hx(bytes), hy(bytes);
+                    if (hipMemcpy(hx.data(), x, bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                        hipMemcpy(hy.data(), y, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                        fail("%s: %s could not be read back", name, what);
+                        return 1;
+                    }
+                    size_t i = 0;
+                    while (i < bytes && hx[i] == hy[i]) ++i;
+                    if (i == bytes) return 0;
+                    fail("%s: %s differs at byte %zu of %zu (fused 0x%02x, composed 0x%02x)", name,
+                         what, i, bytes, hx[i], hy[i]);
+                    return 1;
+                };
+                bad += cmp("logits", fL, cL, nb_l);
+                bad += cmp("expert_ids", fI, cI, nb_t);
+                bad += cmp("expert_w", fW, cW, nb_w);
+                bad += cmp("sorted_tok", fST, cST, nb_t);
+                bad += cmp("expert_offset", fOF, cOF, nb_off);
+                bad += cmp("expert_count", fCN, cCN, nb_cnt);
+                if (g) bad += cmp("gate", fG, cG, nb_g);
+                if (bad) ++nfail;
+                else ++nc;
+            }
+    if (nfail) fail("router_gemm numerics: %d of %d cases differ", nfail, nc + nfail);
+    else ok("router_gemm numerics: %d cases byte-identical", nc);
+#endif
+}
+
 static void check_moe_numerics() {
     std::printf("== the grouped GEMMs, by value\n");
 #ifndef RAD_HAVE_HIP
@@ -5527,6 +5674,7 @@ int main(int argc, char** argv) {
         check_shapes();
         check_moe_numerics();
         check_moe_i8a8_numerics();
+        check_router_gemm_numerics();
         check_conv_numerics();
         check_rope_numerics();
         check_rope_table_numerics();
