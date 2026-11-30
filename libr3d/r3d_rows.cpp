@@ -1705,8 +1705,8 @@ extern "C" int r3d_cfg_prefetch_nb(const RadArgs* a) {
 /* Split-KV partials: one record of 128 accumulator floats plus the running max and sum (132
  * floats) per (query row, head, slice). The shim takes the slice count from the bytes the engine
  * offers, halving it until they fit, so this is the request at the slice count the walk benefits
- * from, capped at 16 MiB. Attaching scratch makes the row non-concurrent (rad_kernel_concurrent is
- * `scratch == nullptr`), which is the cost of the split. */
+ * from, capped at 16 MiB. The row stays concurrent (rad_kernel_concurrent): the partials are the
+ * launch's own scratch. */
 static int64_t attn_scratch(const RadArgs* a) {
     /* Sized from the geometry alone: the builder calls a scratch hook at declare with the band's
      * params and no tensors (rad_builder.cpp), so a hook that read an operand's shape would answer
@@ -4714,21 +4714,28 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     return &kKernels[i];
 }
 
-/* Which rows touch nothing but their operands and their scratch.
+/* Which rows touch nothing but their operands and the scratch they were handed (rad_abi.h), as
+ * libhalo's rule (libhalo/halo_rows.cpp, rad_kernel_concurrent): everything except the rows that
+ * keep state between launches. A scratch hook is no reason to order a row: the engine runs two
+ * launches at once only when their operands and scratch do not overlap (rad_abi.h), so a GEMM's
+ * split-K partials and the split-KV attention partials cannot collide.
  *
- * The elementwise, norm, quant, cast, rope, cache and gather rows: one launch, one pass, no state
- * between launches, so two may run at once and the engine can start one before an independent
- * earlier one finishes.
- *
- * Not the GEMM rows, because of the scratch: the arena belongs to the op instance, so two layers'
- * decode GEMMs launched together share it and their split-K partials and arrival counters would
- * collide. With sk = 1 a GEMM has no partials, but the promise is per row and sk is chosen per
- * geometry, so the row states the worst case.
- */
+ * The exceptions:
+ *   ministral_rope_*     validates the position metadata into its scratch before the data launch
+ *                        (libhalo's `ministral_rope_`)
+ *   gemm_nt_q_w4a16asym_m64, gemm_nt_q_w5a16_m64
+ *                        their split-K partials live in one file-static grow-only pool shared by
+ *                        every launch (r3d_gemm_w4a16_nt_m64.hip, r3d_gemm_w5a16_nt_m64.hip)
+ * A new row with state kept between launches belongs in this list. */
 extern "C" int rad_kernel_concurrent(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
-    return k->scratch == nullptr;
+    static const char* const kStateful[] = {
+        "ministral_rope_", "gemm_nt_q_w4a16asym_m64", "gemm_nt_q_w5a16_m64",
+    };
+    for (const char* p : kStateful)
+        if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
+    return 1;
 }
 
 static const RadPluginInfo kInfo = {
