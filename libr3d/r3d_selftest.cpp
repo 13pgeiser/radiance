@@ -592,6 +592,11 @@ static void check_shapes() {
                           PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "bf16"), PI("n_head", 32), PI("max_seqs", 8),
                           PI("max_ctx", 262144) } },
+        /* And over the int8 cache (kv_cache_dtype i8): the same band, row attn_decode_h128_gqa4_i8. */
+        { "attn_paged", { PI("q_len", 5), PI("head_dim", 128), PI("gqa", 4), PI("block_size", 16),
+                          PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
+                          PS("kv_dtype", "i8"), PI("n_head", 32), PI("max_seqs", 8),
+                          PI("max_ctx", 262144) } },
         { "row_topk", { PI("M", 1792), PI("N", 130560), PI("R", 16), PS("dtype", "bf16") } },
         { "sample_argmax", { PI("M", 2048), PI("n_vocab", 130560) } },
         { "sample_temp", { PI("M", 2048), PI("n_vocab", 130560) } },
@@ -7021,6 +7026,11 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa2_bf16kv", 2, 4, 1, nullptr, true, 0 },
         { "attn_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
         { "attn_decode_h256_gqa2_i8", 2, 32, 1, nullptr, false, 1024 },
+        /* The DFlash2 drafter's int8 cache: head_dim 128, gqa 4, window 0 and 1024 (libhalo's attn_numeric_case "i8" 0/256 and 8/1024/2048), causal and not (the oracle windows causal rows only). */
+        { "attn_decode_h128_gqa4_i8", 4, 1, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa4_i8", 4, 8, 1, nullptr, false, 1024, 128 },
+        { "attn_decode_h128_gqa4_i8", 4, 5, 0, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa4_i8", 4, 8, 0, nullptr, false, 0, 128 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
