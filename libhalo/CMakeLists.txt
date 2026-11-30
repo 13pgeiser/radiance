@@ -1,9 +1,10 @@
-# libhalo serves the gfx11 family (RDNA 3 and 3.5), declared here and nowhere else, with the same
-# target rule as libr3d. Its kernels rely on wave32 and the gfx11 WMMA fragment layouts, which every
-# gfx11 part shares (the wave32 A/B fragment is the whole 16-wide k run; see halo_wmma.h); built for
-# other generations they would compute garbage. Validated on gfx1151 (Strix Halo), gfx1100 (Navi 31)
-# and, by community report, gfx1152; gfx1101/1102/1103 are expected to work but are untested.
-# RAD_GPU_TARGETS must name the card (or gfx11-generic): a code object is picked by exact target.
+# libhalo serves RDNA 3.5 (gfx115x: Strix Halo gfx1151 and, by community report, gfx1152), declared
+# here and nowhere else. RDNA 3 (gfx110x) is libr3d's: it carries libhalo's kernels and runs the
+# local models end to end at libhalo's speed on gfx1100, so the two libraries no longer overlap there.
+# The kernels rely on wave32 and the gfx11 WMMA fragment layouts (the wave32 A/B fragment is the whole
+# 16-wide k run; see halo_wmma.h); built for other generations they would compute garbage.
+# RAD_GPU_TARGETS must name the card: a code object is picked by exact target, and gfx11-generic
+# (libr3d's) does not build libhalo.
 #
 # A build targeting other cards skips libhalo. The engine then has no device kernel library for that
 # card and refuses ops only a reference library implements, unless
@@ -24,10 +25,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx11")
+rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx115")
 if(NOT HALO_GPU_TARGETS)
   message(STATUS
-    "libhalo: gfx11 (RDNA 3 / 3.5) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libhalo: RDNA 3.5 (gfx115x) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 

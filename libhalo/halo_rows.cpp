@@ -12077,14 +12077,14 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
 /* ================================================================================== the exports */
 
 #ifndef HALO_BUILD_TARGET
-#define HALO_BUILD_TARGET "gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152"
+#define HALO_BUILD_TARGET "gfx1150 gfx1151 gfx1152"
 #endif
 
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libhalo",
     "0.1.0",
-    "the RDNA 3 / 3.5 (gfx11) WMMA kernel library, tuned on Strix Halo and Navi 31: paged and dense "
+    "the RDNA 3.5 (gfx115x) WMMA kernel library, tuned on Strix Halo: paged and dense "
     "attention, gated delta net, all-reduce over P2P or a host-memory mailbox, skinny and tiled "
     "quantised GEMM, and the rotate-and-quantise fusions; op schemas, row names and stored weight "
     "layouts shared with libr4d",
@@ -12109,16 +12109,16 @@ extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 
-/* libhalo serves the gfx11 family, and on it is preferred over libr3d: with no --kernels list the
+/* libhalo serves RDNA 3.5 (gfx115x), and on it is preferred over libr3d: with no --kernels list the
  * loader takes libhalo.so ahead of libr3d.so (file-name order) and the first library with a row
- * supplies an op. On a machine with no gfx11 card the loader would already leave the device rows
- * out (no code object fits), but the library would still load and, coming first, fix the schema of
- * every op it declares. Declining here keeps it out entirely.
+ * supplies an op. RDNA 3 (gfx110x) is libr3d's alone. On a machine with no gfx115x card the loader
+ * would already leave the device rows out (no code object fits), but the library would still load
+ * and, coming first, fix the schema of every op it declares. Declining here keeps it out entirely,
+ * so a gfx110x card gets libr3d.
  *
- * The test reads the KFD topology (gfx_target_version 110000..119999 is the gfx11 family, as in
- * libr3d) rather than asking a runtime, which open must not initialise. KFD lists only the cards
- * the process may open, so a container without /dev/kfd sees the CPU node alone. With no gfx11
- * card listed, or no topology at all, the library declines: rad-convert and the other tools
+ * The test reads the KFD topology (gfx_target_version 110500..119999 is gfx1150 and up) rather
+ * than asking a runtime, which open must not initialise. KFD lists only the cards the process may
+ * open, so a container without /dev/kfd sees the CPU node alone. With no gfx115x card listed, or no topology at all, the library declines: rad-convert and the other tools
  * resolve kernels without the engine's code-object check, and a library for an absent card would
  * choose the stored form of every weight it has a row for. */
 extern "C" int rad_plugin_open(void) {
@@ -12134,7 +12134,7 @@ extern "C" int rad_plugin_open(void) {
         char key[64];
         unsigned long long v = 0;
         while (std::fscanf(f, "%63s %llu", key, &v) == 2)
-            if (!std::strcmp(key, "gfx_target_version") && v >= 110000ull && v < 120000ull)
+            if (!std::strcmp(key, "gfx_target_version") && v >= 110500ull && v < 120000ull)
                 halo = true;
         std::fclose(f);
     }

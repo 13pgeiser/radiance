@@ -6,7 +6,8 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 
 **Hardware support:**
 - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d`, plus `plugin/exl3i` (EXL3-V3 trellis linears) and `plugin/glm`.
-- **AMD RDNA3 / 3.5** (`gfx11xx`, `gfx11-generic`, Strix Halo `gfx1151`): `libhalo` (WMMA) and `libr3d`.
+- **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
+- **AMD RDNA3.5** (Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
 - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
 
 Support development on [Patreon](https://patreon.com/StillDeadCode).
