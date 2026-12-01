@@ -445,6 +445,8 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `qsa_tail_store` | `M`(range) `n` `ratio` `ring` `seqs` `dtype` | `k`, `pos`, `cu`, `state`:inout, `sidx` |
 | `qsa_work` | `M`(range) `n` `ratio` `ring` `seqs` `work` `dtype` | `k`, `pos`, `cu`, `state`, `sidx`, `bt`, `rope`? → `stage`, `page`, `bpos`, `nc` |
 | `vha_postmix` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `u`w, `v`w → `out` |
+| `vha_postmix_partial` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `u`w → `part` |
+| `vha_postmix_finish` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `v`w, `part` → `out` |
 | `hca_compress` | `M`(range) `n` `ratio` `rotary_dim` `rotary_offset`/opt `block_size`/opt `eps`:f64 `theta`:f64 `scale`:f64/opt `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `kg`, `ape`w, `w`w, `page`?, `pos` → `out` |
 | `hca_attn` | `M`(range) `heads` `latent_dim` `ratio` `window` `block_size` `scale`:f64 `dtype` `anchor`/opt | `q`, `comp_kv`?, `comp_bt`?, `raw_kv`, `raw_bt`, `raw_used`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
 

@@ -658,6 +658,32 @@ int ref_vha_postmix_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     return o.finish("vha_postmix", operand, out);
 }
 
+/* The head-range pair's operands. `part` is f32 at every activation dtype; see ref_hca.cpp. */
+int ref_vha_postmix_partial_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), heads = gi(p, n_p, "heads", 0);
+    const int64_t hd = gi(p, n_p, "head_dim", 0), rk = gi(p, n_p, "rank", 0);
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, heads, hd });
+    o.t(D, { heads, rk });
+    o.t((uint32_t)RAD_F32, { M, rk, hd });
+    return o.finish("vha_postmix_partial", operand, out);
+}
+
+int ref_vha_postmix_finish_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), heads = gi(p, n_p, "heads", 0);
+    const int64_t hd = gi(p, n_p, "head_dim", 0), rk = gi(p, n_p, "rank", 0);
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, heads, hd });
+    o.t(D, { heads, rk });
+    o.t((uint32_t)RAD_F32, { M, rk, hd });
+    o.t(D, { M, heads, hd });
+    return o.finish("vha_postmix_finish", operand, out);
+}
+
 int ref_hca_compress_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), ratio = gi(p, n_p, "ratio", 0);

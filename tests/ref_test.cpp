@@ -2553,7 +2553,7 @@ TEST(op_vocabulary) {
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
         "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
-        "vha_postmix", "hca_compress", "hca_attn",
+        "vha_postmix", "vha_postmix_partial", "vha_postmix_finish", "hca_compress", "hca_attn",
         /* ERNIE-5.5 DSA & Sparse MLA ops. */
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
     };
@@ -2669,6 +2669,85 @@ TEST(vha_postmix_mixes_heads_and_refuses_aliasing) {
     A alias; alias.t(x3).t(u).t(v).t(x3).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
                   .s("dtype", "bf16");
     CHECK_EQ(run("vha_postmix", alias), RAD_E_INVAL);
+}
+
+/* The head-range pair against the whole mix, which is how the attention ranks divide it: each adds
+ * its own heads' part, the world sums the parts, and the finish folds the sum back into the rows of
+ * the heads it holds. Not bit-identical by design: the whole form rounds I + V U^T one head pair at
+ * a time, so the comparison carries a bf16 mix's rounding rather than an equality. */
+TEST(vha_postmix_split_over_head_ranges_matches_the_whole_mix) {
+    const int64_t M = 2, H = 6, D = 8, R = 4, H1 = 4, H2 = H - H1;
+    std::vector<float> xv((size_t)(M * H * D)), uv((size_t)(H * R)), vv((size_t)(H * R));
+    for (size_t i = 0; i < xv.size(); ++i)
+        xv[i] = round_dt(RAD_BF16, 0.25f * (float)((int)(i % 11) - 5));
+    for (size_t i = 0; i < uv.size(); ++i)
+        uv[i] = round_dt(RAD_BF16, 0.08f * (float)((int)(i % 7) - 3));
+    for (size_t i = 0; i < vv.size(); ++i)
+        vv[i] = round_dt(RAD_BF16, 0.06f * (float)((int)(i % 5) - 2));
+
+    std::vector<float> xlo((size_t)(M * H1 * D)), xhi((size_t)(M * H2 * D));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < H; ++i)
+            for (int64_t d = 0; d < D; ++d) {
+                const float val = xv[(m * H + i) * D + d];
+                (i < H1 ? xlo : xhi)[(m * (i < H1 ? H1 : H2) + (i < H1 ? i : i - H1)) * D + d] = val;
+            }
+    T x_lo(RAD_BF16, {M, H1, D}), x_hi(RAD_BF16, {M, H2, D});
+    T u_lo(RAD_BF16, {H1, R}), u_hi(RAD_BF16, {H2, R});
+    T v_lo(RAD_BF16, {H1, R}), v_hi(RAD_BF16, {H2, R});
+    x_lo.f(xlo); x_hi.f(xhi);
+    u_lo.f(std::vector<float>(uv.begin(), uv.begin() + H1 * R));
+    u_hi.f(std::vector<float>(uv.begin() + H1 * R, uv.end()));
+    v_lo.f(std::vector<float>(vv.begin(), vv.begin() + H1 * R));
+    v_hi.f(std::vector<float>(vv.begin() + H1 * R, vv.end()));
+
+    T part_lo(RAD_F32, {M, R, D}), part_hi(RAD_F32, {M, R, D}), part_sum(RAD_F32, {M, R, D});
+    T out_lo(RAD_BF16, {M, H1, D}), out_hi(RAD_BF16, {M, H2, D});
+    A p1; p1.t(x_lo).t(u_lo).t(part_lo).i("M", M).i("heads", H1).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_partial", p1), RAD_OK);
+    A p2; p2.t(x_hi).t(u_hi).t(part_hi).i("M", M).i("heads", H2).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_partial", p2), RAD_OK);
+
+    std::vector<float> psum((size_t)(M * R * D));
+    for (int64_t i = 0; i < M * R * D; ++i) psum[(size_t)i] = part_lo.at(i) + part_hi.at(i);
+    part_sum.f(psum);
+
+    A f1; f1.t(x_lo).t(v_lo).t(part_sum).t(out_lo).i("M", M).i("heads", H1).i("head_dim", D)
+            .i("rank", R).s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_finish", f1), RAD_OK);
+    A f2; f2.t(x_hi).t(v_hi).t(part_sum).t(out_hi).i("M", M).i("heads", H2).i("head_dim", D)
+            .i("rank", R).s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix_finish", f2), RAD_OK);
+
+    T xall(RAD_BF16, {M, H, D}), uall(RAD_BF16, {H, R}), vall(RAD_BF16, {H, R});
+    T outall(RAD_BF16, {M, H, D});
+    xall.f(xv); uall.f(uv); vall.f(vv);
+    A w; w.t(xall).t(uall).t(vall).t(outall).i("M", M).i("heads", H).i("head_dim", D).i("rank", R)
+          .s("dtype", "bf16");
+    REQUIRE_EQ(run("vha_postmix", w), RAD_OK);
+
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < H; ++i) {
+            const T& got = i < H1 ? out_lo : out_hi;
+            const int64_t li = i < H1 ? i : i - H1;
+            for (int64_t d = 0; d < D; ++d) {
+                const float want = outall.at((m * H + i) * D + d);
+                CHECK_NEAR(got.at((m * (i < H1 ? H1 : H2) + li) * D + d), want,
+                           0.02f * (1.0f + std::fabs(want)));
+            }
+        }
+
+    /* The part is the world's, in f32, whatever the activation dtype: a bf16 part would round every
+     * rank's contribution before the sum. */
+    T part_bf(RAD_BF16, {M, R, D});
+    A pb; pb.t(x_lo).t(u_lo).t(part_bf).i("M", M).i("heads", H1).i("head_dim", D).i("rank", R)
+            .s("dtype", "bf16");
+    CHECK_EQ(run("vha_postmix_partial", pb), RAD_E_DTYPE);
+    A fa; fa.t(x_lo).t(v_lo).t(part_sum).t(x_lo).i("M", M).i("heads", H1).i("head_dim", D)
+            .i("rank", R).s("dtype", "bf16");
+    CHECK_EQ(run("vha_postmix_finish", fa), RAD_E_INVAL);
 }
 
 TEST(hca_compress_pools_norms_rotates_and_scatters_pages) {
@@ -13580,6 +13659,10 @@ std::vector<Geo> geometries() {
         G("seg_mean_bf16_sum", "M", 6, a.i("M", R).i("n", 8).s("dtype", "bf16").i("n_seq", 2)),
         G("vha_postmix", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2)
                                   .s("dtype", "bf16")),
+        G("vha_postmix_partial", "M", 3,
+          a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2).s("dtype", "bf16")),
+        G("vha_postmix_finish", "M", 3,
+          a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2).s("dtype", "bf16")),
         G("hca_compress", "M", 2, a.i("M", R).i("n", 32).i("ratio", 4).i("rotary_dim", 16)
                                    .i("rotary_offset", 16).i("block_size", 4).d("eps", 1e-6)
                                    .d("theta", 160000.0).s("dtype", "bf16")

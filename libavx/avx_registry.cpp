@@ -517,6 +517,20 @@ static const RadParamSpec pVhaPostmix[] = {
 static const RadOperandSpec oVhaPostmix[] = {
     OPD("x"), WGT("u"), WGT("v"), OUT("out"),
 };
+/* The split forms (rad_block_ernie_hca.h): the ranks between them add `part`, an f32 slab whatever
+ * the activation dtype, so it is declared f32 here and its dtype is not a `dtype` parameter. */
+static const RadParamSpec pVhaPostmixPartial[] = {
+    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("rank"), P_STR("dtype"),
+};
+static const RadOperandSpec oVhaPostmixPartial[] = {
+    OPD("x"), WGT("u"), OUT("part"),
+};
+static const RadParamSpec pVhaPostmixFinish[] = {
+    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("rank"), P_STR("dtype"),
+};
+static const RadOperandSpec oVhaPostmixFinish[] = {
+    OPD("x"), WGT("v"), OPD("part"), OUT("out"),
+};
 
 static const RadParamSpec pHcaCompress[] = {
     P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("rotary_dim"), P_INTO("rotary_offset"),
@@ -1400,6 +1414,12 @@ static const RadOpSchema kSchemas[] = {
   "attn_paged. With `gate`, out = bf16(bf16(out) * bf16(sigmoid(gate[head])))." },
 { "vha_postmix", ARR(pVhaPostmix), ARR(oVhaPostmix),
   "Low-rank value-head post-attention mix: out[m,i,:] = sum_j (I + V U^T)[i,j] x[m,j,:]." },
+{ "vha_postmix_partial", ARR(pVhaPostmixPartial), ARR(oVhaPostmixPartial),
+  "The head-range half of vha_postmix: part[m,k,:] = sum_j U[j,k] x[m,j,:] over the heads this rank "
+  "holds, in f32. The world adds the parts and vha_postmix_finish folds them back." },
+{ "vha_postmix_finish", ARR(pVhaPostmixFinish), ARR(oVhaPostmixFinish),
+  "The other half: out[m,i,:] = x[m,i,:] + sum_k V[i,k] part[m,k,:] over the heads this rank holds, "
+  "where part is the world's sum of vha_postmix_partial's." },
 { "hca_compress", ARR(pHcaCompress), ARR(oHcaCompress),
   "HCA KV block compressor: per-block channel softmax pool with ape, RMSNorm, GPT-J YaRN RoPE." },
 { "hca_attn", ARR(pHcaAttn), ARR(oHcaAttn),
@@ -2320,6 +2340,12 @@ SIMPLE("avx_mla_attn", "mla_attn", "attn", "absorbed latent MQA attention", DT_F
        L(mla_attn)),
 SIMPLE("avx_vha_postmix", "vha_postmix", "attn", "low-rank value-head post-attention mix",
        DT_FLOAT, L(vha_postmix)),
+SIMPLE("avx_vha_postmix_partial", "vha_postmix_partial", "attn",
+       "head-range half of the value-head mix, f32 partial",
+       DT_FLOAT, L(vha_postmix_partial)),
+SIMPLE("avx_vha_postmix_finish", "vha_postmix_finish", "attn",
+       "applies the world's sum of the value-head mix partials",
+       DT_FLOAT, L(vha_postmix_finish)),
 SIMPLE("avx_hca_compress", "hca_compress", "attn", "HCA KV block compressor",
        DT_FLOAT, L(hca_compress)),
 SIMPLE("avx_hca_attn", "hca_attn", "attn", "HCA causal latent MQA over compressed blocks and raw window",

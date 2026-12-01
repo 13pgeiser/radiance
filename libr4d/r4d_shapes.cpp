@@ -991,6 +991,39 @@ extern "C" int r4d_shape_vha_postmix(const RadParam* p, int n_p, int operand,
     R4D_PICK(l);
 }
 
+extern "C" int r4d_shape_vha_postmix_partial(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M");
+    const int64_t heads = pi(p, n_p, "heads");
+    const int64_t hd    = pi(p, n_p, "head_dim");
+    const int64_t rk    = pi(p, n_p, "rank");
+    const uint32_t D    = dt_act(p, n_p, "dtype");
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, heads, hd),
+        opd(D, heads, rk),
+        opd((uint32_t)RAD_F32, M, rk, hd),
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_vha_postmix_finish(const RadParam* p, int n_p, int operand,
+                                            RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M");
+    const int64_t heads = pi(p, n_p, "heads");
+    const int64_t hd    = pi(p, n_p, "head_dim");
+    const int64_t rk    = pi(p, n_p, "rank");
+    const uint32_t D    = dt_act(p, n_p, "dtype");
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, heads, hd),
+        opd(D, heads, rk),
+        opd((uint32_t)RAD_F32, M, rk, hd),
+        opd(D, M, heads, hd),
+    };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_hca_compress(const RadParam* p, int n_p, int operand,
                                       RadOpdDesc* out) {
     const int64_t M     = pi(p, n_p, "M");

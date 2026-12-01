@@ -2380,6 +2380,20 @@ static const RadOperandSpec oVhaPostmix[] = {
     { "out", RAD_OPD_OUT, 0 },
 };
 
+
+static const RadOperandSpec oVhaPostmixPartial[] = {
+    { "x", RAD_OPD_IN, 0 }, { "u", RAD_OPD_WEIGHT, 0 }, { "part", RAD_OPD_OUT, 0 },
+};
+static const RadOperandSpec oVhaPostmixFinish[] = {
+    { "x", RAD_OPD_IN, 0 }, { "v", RAD_OPD_WEIGHT, 0 }, { "part", RAD_OPD_IN, 0 },
+    { "out", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pVhaPostmixPartial[] = {
+    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("rank"), P_STR("dtype"),
+};
+static const RadParamSpec pVhaPostmixFinish[] = {
+    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("rank"), P_STR("dtype"),
+};
 static const RadParamSpec pHcaCompress[] = {
     P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("rotary_dim"), P_INTO("rotary_offset"),
     P_INTO("block_size"), P_F64("eps"), P_F64("theta"), P_F64O("scale"), P_STR("dtype"),
@@ -3677,6 +3691,12 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("vha_postmix", pVhaPostmix, oVhaPostmix,
            "ERNIE-5.5 low-rank value-head post-attention mixing: out[m, i, d] = sum_j bf16(I[i, j] + "
            "v[i] . u[j]) * x[m, j, d] accumulated in f32."),
+    SCHEMA("vha_postmix_partial", pVhaPostmixPartial, oVhaPostmixPartial,
+           "ERNIE-5.5 head-range half of vha_postmix: part[m, k, d] = sum_j u[j, k] * x[m, j, d] "
+           "over the heads this rank holds, in f32 because the attention ranks sum their parts."),
+    SCHEMA("vha_postmix_finish", pVhaPostmixFinish, oVhaPostmixFinish,
+           "ERNIE-5.5 other half: out[m, i, d] = x[m, i, d] + sum_k v[i, k] * part[m, k, d] over "
+           "the heads this rank holds, part being the world's sum of vha_postmix_partial's."),
     SCHEMA("hca_compress", pHcaCompress, oHcaCompress,
            "ERNIE-5.5 HCA KV block compressor: per-block channel softmax pooling over `ratio` keys with "
            "position bias `ape`, bf16 RMSNorm with gain `w`, and GPT-J YaRN RoPE on [rotary_offset, "
@@ -5411,7 +5431,7 @@ static const RadConstraint cArGather8[] = {
  * pAllReduce's `numel`). The selector makes the choice, so the band report names it. The ti8 wire
  * needs no such key: exact=0 separates it, and it serves its own small messages exactly. */
 static const RadConstraint cArExact[] = {
-    C_EQ("world_size", 2), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 2), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
 };
 static const RadConstraint cArGather3[] = {
@@ -5419,26 +5439,26 @@ static const RadConstraint cArGather3[] = {
     C_P2P,
 };
 static const RadConstraint cArExact3[] = {
-    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
 };
 static const RadConstraint cArExact4[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
 };
 static const RadConstraint cArExact8[] = {
-    C_EQ("world_size", 8), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 8), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_P2P,
 };
 /* No DIV: the three-rank two-shot shards unevenly (r4d_rad_ar_twoshot_3rank_exact), so the only
  * shape it needs is the 16-byte push ar_setup already checks. */
 static const RadConstraint cArTsExact3[] = {
-    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1), C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_P2P,
 };
 static const RadConstraint cArTsExact4[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_DIV("numel", 64), C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1),
     C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_P2P,
@@ -5446,13 +5466,13 @@ static const RadConstraint cArTsExact4[] = {
 /* The same at `overlap` 1 (tArTs4Lane), so a pipelined prefill on the exact wire does not get the
  * wide launch above, which holds the card beside the other piece's work. */
 static const RadConstraint cArTsExact4Lane[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_DIV("numel", 64), C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1),
     C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArTsExact8[] = {
-    C_EQ("world_size", 8), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
+    C_EQ("world_size", 8), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
     C_DIV("numel", 64), C_GE("numel", R4D_AR_8RANK_ONESHOT_MAX_ELEMS + 1),
     C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
     C_P2P,
@@ -5463,7 +5483,7 @@ static const RadConstraint cArWht6[] = {
 };
 /* The same two at `overlap` 1: the rows below whose launch defaults leave the CUs to compute. */
 static const RadConstraint cArExactLane[] = {
-    C_EQ("world_size", 2), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"), C_EQ("overlap", 1),
+    C_EQ("world_size", 2), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 f16 fp32 f32"), C_EQ("overlap", 1),
     C_P2P,
 };
 static const RadConstraint cArWht6Lane[] = {
@@ -5697,6 +5717,11 @@ static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_EQ("latent_dim", 512),
                                              C_IN("mode", "absorb expand"),
                                              C_IN("dtype", "bf16") };
+
+static const RadConstraint cVhaPostmixSplit[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_GE("head_dim", 1), C_GE("rank", 1), C_LE("rank", 64), C_IN("dtype", "bf16") };
+
 static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
                                                 C_LE("M", 65535),
@@ -7732,6 +7757,20 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cVhaPostmix), NOTUNE,
   nullptr, nullptr, r4d_rad_vha_postmix, nullptr, nullptr, nullptr,
   r4d_shape_vha_postmix },
+{ "vha_postmix_partial_bf16", "vha_postmix_partial", "attn",
+  "one attention rank's heads' part of the value-head mix, x staged in LDS a column tile a block",
+  "M<=65535, heads<=64, rank<=64, 16 columns of head_dim across 256 threads",
+  "bf16 x/u, f32 part: the rank's own share, the world sums these before any rounding",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cVhaPostmixSplit), NOTUNE,
+  nullptr, nullptr, r4d_rad_vha_postmix_partial, nullptr, nullptr, nullptr,
+  r4d_shape_vha_postmix_partial },
+{ "vha_postmix_finish_bf16", "vha_postmix_finish", "attn",
+  "folds the world's summed value-head mix part back into one rank's heads",
+  "M<=65535, heads<=64, rank<=64, part [M, rank, head_dim] f32",
+  "bf16 x/v/out, f32 part read as the world's sum; out may not alias x",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cVhaPostmixSplit), NOTUNE,
+  nullptr, nullptr, r4d_rad_vha_postmix_finish, nullptr, nullptr, nullptr,
+  r4d_shape_vha_postmix_finish },
 { "hca_compress_bf16", "hca_compress", "attn",
   "HCA KV block compressor: per-block channel softmax pooling, RMSNorm, and GPT-J YaRN RoPE",
   "n in [32, 1024], rot<=n even, bf16 kg/out, f32 ape, f32 or bf16 gain",
@@ -12784,6 +12823,7 @@ extern "C" int rad_kernel_chain(int i) {
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         "mhc_pre_bf16", "mhc_post_bf16", "moe_scatter_i32", "vha_postmix_bf16", "rmsnorm_p_bf16",
+        "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

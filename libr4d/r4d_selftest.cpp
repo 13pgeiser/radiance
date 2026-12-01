@@ -35919,6 +35919,117 @@ static void ernie_rope_case(const Plugin& pl) {
     dlclose(ref);
 }
 
+/* The head-range pair (docs/OPS.md): each rank's part against the formula on the host, and the
+ * finish's output against the host's mix, so both rows are checked on their own and not only as a
+ * composition that could cancel. Two ranks divide 8 heads as 5 and 3, x and v staying one row of 8
+ * heads with the second rank reading its heads at an offset -- the shape a sharded block declares. */
+static void vha_postmix_split_case(const Plugin& pl) {
+    const RadKernelInfo* rp = find(pl, "vha_postmix_partial_bf16");
+    const RadKernelInfo* rf = find(pl, "vha_postmix_finish_bf16");
+    if (!rp || !rf) { ok("vha_postmix split rows", false, "rows missing"); return; }
+    const int64_t M = 3, H = 8, D = 8, R = 4, H1 = 5, H2 = H - H1;
+    const int64_t x_rs = H * D, u_rs = R;
+    std::vector<uint16_t> hx((size_t)(M * H * D)), hu((size_t)(H * R)), hv((size_t)(H * R));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t h = 0; h < H; ++h)
+            for (int64_t d = 0; d < D; ++d)
+                hx[m * x_rs + h * D + d] = h_to_bf16(
+                    (float)((int)(st_mix32((uint32_t)(m * 1009 + h * 73 + d)) % 2001) - 1000) / 1000.0f);
+    for (int64_t h = 0; h < H; ++h)
+        for (int64_t k = 0; k < R; ++k) {
+            hu[h * u_rs + k] = h_to_bf16((float)((int)(st_mix32((uint32_t)(h * 131 + k * 17)) % 401) - 200) / 1000.0f);
+            hv[h * u_rs + k] = h_to_bf16((float)((int)(st_mix32((uint32_t)(h * 257 + k * 29)) % 401) - 200) / 1000.0f);
+        }
+    const size_t xb = (size_t)(M * x_rs * 2), ub = (size_t)(H * R * 2), pb = (size_t)(M * R * D * 4);
+    void* dx = dalloc(xb + 128); void* du = dalloc(ub + 128); void* dv = dalloc(ub + 128);
+    void* dp0 = dalloc(pb + 128); void* dp1 = dalloc(pb + 128); void* dtot = dalloc(pb + 128);
+    void* dto = dalloc(xb + 128);
+    if (!dx || !du || !dv || !dp0 || !dp1 || !dtot || !dto) {
+        ok("vha_postmix split alloc", false, "hipMalloc failed"); dfree_all(); return;
+    }
+    st_memcpy(dx, hx.data(), xb, hipMemcpyHostToDevice);
+    st_memcpy(du, hu.data(), ub, hipMemcpyHostToDevice);
+    st_memcpy(dv, hv.data(), ub, hipMemcpyHostToDevice);
+
+    auto head_mat = [](uint32_t dt, void* at, int64_t m, int64_t heads, int64_t hd,
+                       int64_t row_stride) {
+        RadTensor t{}; t.dtype = dt; t.rank = 3; t.data = at;
+        t.shape[0] = m; t.shape[1] = heads; t.shape[2] = hd; t.stride[2] = 1;
+        t.stride[1] = hd; t.stride[0] = row_stride;
+        return t;
+    };
+    auto uv_mat = [](void* at, int64_t heads, int64_t rk) {
+        RadTensor t{}; t.dtype = RAD_BF16; t.rank = 2; t.data = at;
+        t.shape[0] = heads; t.shape[1] = rk; t.stride[1] = 1; t.stride[0] = rk;
+        return t;
+    };
+    std::vector<RadParam> ps1 = { PI("M", M), PI("heads", H1), PI("head_dim", D), PI("rank", R),
+                                  PS("dtype", "bf16") };
+    std::vector<RadParam> ps2 = { PI("M", M), PI("heads", H2), PI("head_dim", D), PI("rank", R),
+                                  PS("dtype", "bf16") };
+    const int64_t off1 = H1 * D * 2;                                /* rank 1's heads, in bytes */
+    std::vector<RadTensor> a1 = {
+        head_mat(RAD_BF16, dx, M, H1, D, x_rs), uv_mat(du, H1, R),
+        head_mat(RAD_F32, dp0, M, R, D, R * D) };
+    std::vector<RadTensor> a2 = {
+        head_mat(RAD_BF16, (char*)dx + off1, M, H2, D, x_rs), uv_mat((char*)du + H1 * R * 2, H2, R),
+        head_mat(RAD_F32, dp1, M, R, D, R * D) };
+    const int rc1 = launch_row(rp, a1, ps1), rc2 = launch_row(rp, a2, ps2);
+    bool pass = rc1 == RAD_OK && rc2 == RAD_OK && st_stream_sync(nullptr) == 0;
+
+    /* Each part against the formula, in the rank's own heads. */
+    std::vector<float> p0((size_t)(M * R * D)), p1((size_t)(M * R * D)), ptot(p0.size());
+    st_memcpy(p0.data(), dp0, pb, hipMemcpyDeviceToHost);
+    st_memcpy(p1.data(), dp1, pb, hipMemcpyDeviceToHost);
+    float perr = 0.0f;
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t k = 0; k < R; ++k)
+            for (int64_t d = 0; d < D; ++d) {
+                float a0 = 0.0f, a1v = 0.0f;
+                for (int64_t h = 0; h < H1; ++h)
+                    a0 += h_bf16(hu[h * R + k]) * h_bf16(hx[m * x_rs + h * D + d]);
+                for (int64_t h = H1; h < H; ++h)
+                    a1v += h_bf16(hu[h * R + k]) * h_bf16(hx[m * x_rs + h * D + d]);
+                const int64_t o = (m * R + k) * D + d;
+                ptot[o] = p0[o] + p1[o];
+                perr = std::max({ perr, std::fabs(p0[o] - a0), std::fabs(p1[o] - a1v) });
+            }
+    pass = pass && perr <= 2e-3f;
+    ok(fmt("vha_postmix_partial_bf16 two ranks 5+3 of 8 heads max_err=%.4g",
+           (double)perr).c_str(), pass, fmt("rc %d %d", rc1, rc2).c_str());
+
+    st_memcpy(dtot, ptot.data(), pb, hipMemcpyHostToDevice);
+    std::vector<RadTensor> f1 = {
+        head_mat(RAD_BF16, dx, M, H1, D, x_rs), uv_mat(dv, H1, R),
+        head_mat(RAD_F32, dtot, M, R, D, R * D), head_mat(RAD_BF16, dto, M, H1, D, x_rs) };
+    std::vector<RadTensor> f2 = {
+        head_mat(RAD_BF16, (char*)dx + off1, M, H2, D, x_rs), uv_mat((char*)dv + H1 * R * 2, H2, R),
+        head_mat(RAD_F32, dtot, M, R, D, R * D),
+        head_mat(RAD_BF16, (char*)dto + off1, M, H2, D, x_rs) };
+    const int rc3 = launch_row(rf, f1, ps1), rc4 = launch_row(rf, f2, ps2);
+    std::vector<uint16_t> got((size_t)(M * x_rs));
+    st_memcpy(got.data(), dto, xb, hipMemcpyDeviceToHost);
+    float oerr = 0.0f;
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t i = 0; i < H; ++i)
+            for (int64_t d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < R; ++k) acc += h_bf16(hv[i * R + k]) * ptot[(m * R + k) * D + d];
+                const float want = h_bf16(h_to_bf16(h_bf16(hx[m * x_rs + i * D + d]) + acc));
+                const float actual = h_bf16(got[m * x_rs + i * D + d]);
+                oerr = std::max(oerr, std::fabs(actual - want));
+            }
+    pass = rc3 == RAD_OK && rc4 == RAD_OK && st_stream_sync(nullptr) == 0 && oerr <= 2e-2f;
+    ok(fmt("vha_postmix_finish_bf16 both ranks against the host mix max_err=%.4g",
+           (double)oerr).c_str(), pass, fmt("rc %d %d", rc3, rc4).c_str());
+
+    std::vector<RadTensor> aliased = f1;
+    aliased[3] = aliased[0];
+    ok("vha_postmix_finish_bf16 refuses x==out aliasing",
+       launch_row(rf, aliased, ps1) == RAD_E_INVAL);
+    dfree_all();
+}
+
 static void vha_postmix_case(const Plugin& pl) {
     const RadKernelInfo* r = find(pl, "vha_postmix_bf16");
     void* ref = nullptr;
@@ -40162,6 +40273,8 @@ static void device_phase(const Plugin& pl) {
             }
     }
     if (sel("vha_postmix_bf16")) vha_postmix_case(pl);
+    if (sel("vha_postmix_partial_bf16")) vha_postmix_split_case(pl);
+    if (sel("vha_postmix_finish_bf16")) vha_postmix_split_case(pl);
     if (sel("hca_compress_bf16")) hca_compress_case(pl);
     if (sel("hca_attn_bf16")) hca_attn_case(pl);
     if (sel("dsa_index_store_fp8")) dsa_index_store_case(pl);
