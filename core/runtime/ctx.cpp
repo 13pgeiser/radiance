@@ -83,6 +83,7 @@ void Ctx::shutdown() {
      * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands. */
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
+    kvstage_shutdown(this);
 
     for (PassTape& t : tapes_) tape_drop(t);
     tapes_.clear();
