@@ -245,7 +245,7 @@ Json Json::parse_bounded(std::string_view text, int64_t budget, int max_depth, b
         return Json(value_t::discarded);
     }
     Json out = yy_convert(yyjson_doc_get_root(d.doc), budget, max_depth, over, deep);
-    if (*over || *deep) return Json();
+    if (*over || *deep) return Json(value_t::discarded);
     return out;
 }
 

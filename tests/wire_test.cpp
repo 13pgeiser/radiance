@@ -837,10 +837,9 @@ TEST(the_bounded_body_reader_keeps_the_value_and_depth_boundaries) {
     ask(flat(budget, true), &over, &deep);
     CHECK(over && !deep);
 
-    /* An over-deep or over-budget body still returns a usable (null) value rather than a
-     * discarded one, matching the reference reader: a caller tests discarded for "not JSON"
-     * before it tests the flags. */
-    CHECK(!ask(nested(kJsonMaxDepth + 5, true), &over, &deep).is_discarded());
+    /* An over-deep or over-budget body returns discarded instead of a tree, matching
+     * Json::parse_bounded: a caller checks the flags before treating discarded as "not JSON". */
+    CHECK(ask(nested(kJsonMaxDepth + 5, true), &over, &deep).is_discarded());
     CHECK(deep);
 }
 
