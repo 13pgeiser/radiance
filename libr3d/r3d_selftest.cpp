@@ -561,6 +561,12 @@ static void check_shapes() {
                           PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "bf16"), PI("n_head", 12), PI("ctx", 4096),
                           PI("max_ctx", 4096), PI("max_seqs", 4) } },
+        /* The same band over a tree verify: the dense-q attn_paged_tree rows (nine operands,
+         * spec_parent last). */
+        { "attn_paged_tree", { PI("q_len", 10), PI("head_dim", 256), PI("gqa", 6),
+                               PI("block_size", 16), PI("causal", 1), PI("window", 0),
+                               PS("q_dtype", "bf16"), PS("kv_dtype", "i8"), PI("n_head", 12),
+                               PI("ctx", 4096), PI("max_ctx", 4096), PI("max_seqs", 4) } },
         /* 35B-A3B and Ornith: head_dim 256, eight queries per KV head over a bf16 cache. */
         { "attn_paged", { PI("q_len", 8), PI("head_dim", 256), PI("gqa", 8), PI("block_size", 16),
                           PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
@@ -7989,26 +7995,38 @@ static void check_attn_qrow_tree_numerics() {
             if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, nm)) return row_at(i);
         return nullptr;
     };
-    struct Case { const char* row; const char* plain; bool bf; long long q_len, window; bool tree; };
+    struct Case { const char* row; const char* plain; bool bf; long long q_len, window; bool tree;
+                  long long gqa, nh, ctx, qpad; };
     static const Case cases[] = {
-        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, false },
-        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, true  },
-        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 16, 0, false },
-        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 16, 16, true },
-        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  6,  0, false },
-        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  6,  0, true  },
-        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  16, 0, false },
-        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  16, 16, true },
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, false, 2, 4, 100, 32 },
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, true,  2, 4, 100, 32 },
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 16, 0, false, 2, 4, 100, 32 },
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 16, 16, true, 2, 4, 100, 32 },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  6,  0, false, 2, 4, 100, 32 },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  6,  0, true,  2, 4, 100, 32 },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  16, 0, false, 2, 4, 100, 32 },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  16, 16, true, 2, 4, 100, 32 },
+        /* The dense-q attn_paged_tree rows: h256 gqa 6, q at its dense pitch, q_len <= 10 (a
+         * 64-row workgroup), the same two parent patterns; all-causal must be byte-identical to
+         * the plain dense decode rows. */
+        { "attn_tree_decode_h256_gqa6_i8",     "attn_decode_h256_gqa6_i8",     false, 6,  0, false, 6, 12, 100, 0 },
+        { "attn_tree_decode_h256_gqa6_i8",     "attn_decode_h256_gqa6_i8",     false, 6,  0, true,  6, 12, 100, 0 },
+        { "attn_tree_decode_h256_gqa6_i8",     "attn_decode_h256_gqa6_i8",     false, 10, 0, false, 6, 12, 100, 0 },
+        { "attn_tree_decode_h256_gqa6_i8",     "attn_decode_h256_gqa6_i8",     false, 10, 0, true,  6, 12, 100, 0 },
+        { "attn_tree_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_bf16kv", true,  6,  0, false, 6, 12, 100, 0 },
+        { "attn_tree_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_bf16kv", true,  6,  0, true,  6, 12, 100, 0 },
+        { "attn_tree_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_bf16kv", true,  10, 0, false, 6, 12, 100, 0 },
+        { "attn_tree_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_bf16kv", true,  10, 0, true,  6, 12, 100, 0 },
     };
-    const long long hd = 256, nkv = 2, gqa = 2, nh = nkv * gqa, bs = 16, ctx = 100;
-    const long long nb = (ctx + bs - 1) / bs, kvrow = 0;   /* kvrow set per case: 2 * hd or + 4 */
-    (void)kvrow;
+    const long long hd = 256, bs = 16;
     for (const Case& cs : cases) {
+        const long long gqa = cs.gqa, nh = cs.nh, nkv = nh / gqa, ctx = cs.ctx;
+        const long long nb = (ctx + bs - 1) / bs;
         const RadKernelInfo* k = find_row(cs.row);
         const RadKernelInfo* kp = find_row(cs.plain);
         if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
         if (!kp || !kp->launch) { fail("%s is missing", cs.plain); continue; }
-        const long long ql = cs.q_len, row = cs.bf ? 2 * hd : 2 * hd + 4, pitch = nh * hd + 32;
+        const long long ql = cs.q_len, row = cs.bf ? 2 * hd : 2 * hd + 4, pitch = nh * hd + cs.qpad;
         const double scale = 1.0 / std::sqrt((double)hd);
         uint32_t seed = 0x7A12u + (uint32_t)(ql * 131 + (cs.tree ? 7 : 0) + (cs.bf ? 3 : 0));
         auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };

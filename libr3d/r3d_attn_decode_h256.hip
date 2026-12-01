@@ -1468,6 +1468,46 @@ extern "C" int r3d_rad_attn_decode_h256_bf16(const RadArgs* a, RadStream s) {
     return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
 }
 
+/* ---- the same h256/gqa6 decode over a tree verify (attn_paged_tree, libr4d's
+ * r4d_rad_attn_tree_decode_h256_*): O_TREE compiles the mask in, and the ninth operand is
+ * spec_parent, one int32 a query row (-2 an ordinary causal one). Up to 16 rows a sequence, causal
+ * only. The partials are the plain decode's. */
+extern "C" int64_t r3d_rad_attn_tree_decode_h256_scratch(const RadArgs* a) {
+    /* The partials are the plain decode's; the cache's row bytes only gate fill_paged_row's
+     * layout check, so the int8 cache is sized through the int8 entry. */
+    const RadTensor* kv = r3dh_opt(a, 1);
+    if (kv && kv->dtype == (uint32_t)RAD_I8) return r3d_rad_attn_decode_h256_i8_scratch(a);
+    return r3d_rad_attn_decode_h256_bf16_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_tree_decode_h256_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < 9) return R3DH_NO(RAD_E_INVAL);
+    const RadTensor* tp = r3dh_opt(a, 8);
+    if (!tp || !tp->data) return R3DH_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R3DH_NO(RAD_E_DTYPE);
+    if (r.causal != 1) return R3DH_NO(RAD_E_UNSUPPORTED);
+    r.spec_parent = (const int*)tp->data;
+    return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8 | O_TREE, 0>(
+        &r, (hipStream_t)s);
+}
+
+extern "C" int r3d_rad_attn_tree_decode_h256_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < 9) return R3DH_NO(RAD_E_INVAL);
+    const RadTensor* tp = r3dh_opt(a, 8);
+    if (!tp || !tp->data) return R3DH_NO(RAD_E_INVAL);
+    if (tp->dtype != RAD_I32) return R3DH_NO(RAD_E_DTYPE);
+    if (r.causal != 1) return R3DH_NO(RAD_E_UNSUPPORTED);
+    r.spec_parent = (const int*)tp->data;
+    return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT | O_TREE, 1>(
+        &r, (hipStream_t)s);
+}
+
 /* ---- the same entry points at 8 queries per KV head (Qwen3.6-35B-A3B and ornith: 16 heads over 2).
  * libhalo's gqa 8 is this body at GQA 8 (libhalo/halo_attn_paged_gqa8.hip, G8_I8_ENTRIES); the verify
  * width is q_len <= 8, since a decode workgroup holds 64 rows of q_len * gqa. */

@@ -489,6 +489,11 @@ int r3d_rad_sample_logprobs    (const RadArgs* a, RadStream s);
 int     r3d_rad_attn_decode_h256_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_i8_scratch(const RadArgs* a);
 
+/* ...over a tree verify (attn_paged_tree): the ninth operand is spec_parent, causal only. */
+int     r3d_rad_attn_tree_decode_h256_i8        (const RadArgs* a, RadStream s);
+int     r3d_rad_attn_tree_decode_h256_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_tree_decode_h256_scratch   (const RadArgs* a);
+
 int     r3d_rad_attn_decode_h256_gqa8_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs* a);
 

@@ -1339,6 +1339,9 @@ static const RadOpSchema kSchemas[] = {
            "ordinary causal row, else the row's parent's index within its sequence's rows (-1 for "
            "the block's first row). Inside the block such a row sees itself and its ancestors "
            "only, and its window is measured from the block's first position plus its depth."),
+    SCHEMA("attn_paged_tree", pAttnPaged, oAttnPagedTree,
+           "attn_paged over a tree verify (rad_drafter_tree), q dense: spec_parent as on "
+           "attn_paged_qrow_tree."),
     SCHEMA("attn_paged_gate_had_quant", pAttnPagedGhq, oAttnPagedGhq,
            "attn_paged followed by gate_had_quant_i8g over its output, in the split-KV merge: each "
            "merged (token, head) row is gated (sigmoid), the product rounded to bf16 and written "
@@ -4372,6 +4375,32 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   nullptr, nullptr, r3d_rad_attn_decode_h256_bf16, r3d_rad_attn_decode_h256_bf16_scratch,
   nullptr, nullptr,
   r3d_shape_attn_paged },
+
+/* The same decode under attn_paged_tree (O_TREE instances): a tree verify's mask read from
+ * spec_parent (operand 8), dense q, over a tree verify, up to 16 rows a sequence, causal only. The
+ * partials are the plain decode's. */
+{ "attn_tree_decode_h256_gqa6_i8", "attn_paged_tree", "attn",
+  "paged causal attention over a tree verify (attn_paged_tree), split-KV",
+  "head_dim 256, 6 queries per kv head, paged block 16, q_len <= 10 (q_len*gqa <= 64), "
+  "over a tree verify, up to 16 rows a sequence, causal only",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), i32 spec_parent, "
+  "bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G6I8), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_tree_decode_h256_i8, r3d_rad_attn_tree_decode_h256_scratch,
+  nullptr, nullptr,
+  r3d_shape_attn_paged_i8_tree },
+
+{ "attn_tree_decode_h256_gqa6_bf16kv", "attn_paged_tree", "attn",
+  "paged causal attention over a tree verify (attn_paged_tree), split-KV",
+  "head_dim 256, 6 queries per kv head, paged block 16, q_len <= 10 (q_len*gqa <= 64), "
+  "over a tree verify, up to 16 rows a sequence, causal only",
+  "bf16 query, bf16 kv cache, i32 spec_parent, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G6Bf16), NOTUNE,
+  nullptr, nullptr, r3d_rad_attn_tree_decode_h256_bf16, r3d_rad_attn_tree_decode_h256_scratch,
+  nullptr, nullptr,
+  r3d_shape_attn_paged_tree },
 
 { "attn_decode_h128_gqa4_bf16kv", "attn_paged", "attn",
   "paged causal attention with a sliding window, split-KV (decode / draft block)",
