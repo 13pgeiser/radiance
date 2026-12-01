@@ -2924,6 +2924,31 @@ int Checkpoint::add_file(const std::string& path) {
     return RAD_OK;
 }
 
+int Checkpoint::rename_prefix(const std::string& from, const std::string& to) {
+    int n = 0;
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        SrcTensor& t = tensors_[i];
+        if (t.name.compare(0, from.size(), from) != 0) continue;
+        const std::string name = to + t.name.substr(from.size());
+        if (index_.count(name)) {
+            RAD_ERR("%s: renaming '%s' to '%s', which is already present", path_.c_str(),
+                    t.name.c_str(), name.c_str());
+            return RAD_E_FORMAT;
+        }
+        index_.erase(t.name);
+        index_.emplace(name, i);
+        auto sh = index_shard_.find(t.name);
+        if (sh != index_shard_.end()) {
+            const size_t shard = sh->second;
+            index_shard_.erase(sh);
+            index_shard_.emplace(name, shard);
+        }
+        t.name = name;
+        ++n;
+    }
+    return n;
+}
+
 const SrcTensor* Checkpoint::find(const std::string& n) const {
     auto it = index_.find(n);
     return it == index_.end() ? nullptr : &tensors_[it->second];

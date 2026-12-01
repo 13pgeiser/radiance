@@ -5583,6 +5583,20 @@ int Engine::run_server() {
             if (std::strncmp(meta_.kv_key[i], tbo.c_str(), tbo.size()) == 0)
                 l.temperature_by_options[meta_.kv_key[i] + tbo.size()] = std::strtod(meta_.kv_val[i], nullptr);
     }
+    /* The readout models' template, temperature and answer codes (server/readout.h); rad-convert
+     * writes them from decision_config.json. */
+    if (o.decision_type == "readout") {
+        server::ReadoutSettings& r = o.readout;
+        r.tmpl = rad_meta_gets(&meta_, "decision.readout.template", "");
+        r.temperature = rad_meta_getf(&meta_, "decision.readout.temperature", 1.0);
+        const std::string codes = rad_meta_gets(&meta_, "decision.readout.codes", "");
+        for (size_t at = 0; at < codes.size();) {
+            const size_t sp = codes.find(' ', at);
+            const size_t end = sp == std::string::npos ? codes.size() : sp;
+            if (end > at) r.codes.push_back(codes.substr(at, end - at));
+            at = end + 1;
+        }
+    }
     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
                : meta_.name && *meta_.name       ? meta_.name : "radiance";

@@ -20,6 +20,7 @@
 #include "http.h"
 #include "iface.h"
 #include "laya.h"
+#include "readout.h"
 #include "mica.h"
 #include "liveview.h"
 #include "metrics.h"
@@ -158,8 +159,9 @@ struct ServerOptions {
     bool        shape_model = false;
     /* The decision protocol from the container's `decision.type`: "d1" serves /v1/systemone
      * (systemone.h), "clef" serves it through the head on the card (clef.h), "laya" through the
-     * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h); empty
-     * answers it 501. Never inferred from a name. */
+     * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h),
+     * "readout" through a readout plugin's 255 values (readout.h); empty answers it 501. Never
+     * inferred from a name. */
     std::string decision_type;
     /* clef: the head's learned scalars from the container header (decision.clef.*, written by
      * rad-convert from joint_head.safetensors), and whether the header carried them. */
@@ -170,6 +172,9 @@ struct ServerOptions {
     LayaSettings laya;
     /* mica: the calibration from the container header (decision.mica.*). */
     MicaSettings mica;
+    /* readout: the template, temperature and answer codes from the container header
+     * (decision.readout.*, written by rad-convert from decision_config.json). */
+    ReadoutSettings readout;
     /* The most words one request may hand the plugin (Program::plugin_words). */
     int64_t     plugin_words = 0;
     /* What --model named, reported as the model entry's `root` as vLLM reports its loaded path
@@ -387,6 +392,7 @@ private:
     HttpResponse handle_systemone(const HttpRequest& req);
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
+    HttpResponse handle_readout(const HttpRequest& req);
     HttpResponse handle_mica(const HttpRequest& req);
     std::optional<HttpResponse> run_scoring_requests(
         const HttpRequest& req, std::vector<Request>& rqs, const std::vector<std::string>& names,

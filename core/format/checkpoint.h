@@ -149,6 +149,11 @@ public:
      * as separate single files (ComfyUI's split_files: a diffusion model, a text encoder and a
      * VAE). A name already present is refused. */
     int add_file(const std::string& path);
+    /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
+     * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
+     * the names its full model's checkpoint has (`model.language_model.*`). A name it would land on
+     * that is already present is refused. Returns how many were renamed. */
+    int rename_prefix(const std::string& from, const std::string& to);
     /* Before open(): read config.json, generation_config.json and the tokenizer from `dir` rather
      * than from beside the checkpoint, for a single-file checkpoint that ships none of them (the
      * text encoder's repository describes such a release). */

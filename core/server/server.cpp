@@ -2034,10 +2034,12 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
     if (classify && !is_classifier(deps_.embed))
         return error_response(err_not_implemented(
             "/classify requires a sequence classification model"), req.peer);
-    /* Laya runs on the embedding path, but its pooled row is option logits, not a vector. */
-    if (opt_.decision_type == "laya")
+    /* Laya and the readout models run on the embedding path, but their pooled rows are option
+     * logits, not vectors. */
+    if (opt_.decision_type == "laya" || opt_.decision_type == "readout")
         return error_response(err_not_implemented("/v1/embeddings requires an embedding model; "
-                                                  "this one is Laya, which answers /v1/systemone"),
+                                                  "this one is a decision model, which answers "
+                                                  "/v1/systemone"),
                               req.peer);
     if (rerank && (!is_reranker(deps_.embed) || deps_.embed->dim() != 1))
         return error_response(err_not_implemented("/rerank requires a reranking model"), req.peer);
@@ -2196,13 +2198,15 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
     if (opt_.decision_type == "clef") return handle_clef(req);
     if (opt_.decision_type == "laya") return handle_laya(req);
+    if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
             "(convert d1 with --set decision.type=d1, clef with --set decision.type=clef; "
             "rad-convert sets laya for a Laya checkpoint directory, mica with --set "
-            "decision.type=mica)"),
+            "decision.type=mica, the readout models with --arch readout --set "
+            "decision.type=readout)"),
             req.peer);
 
     DecisionRequest r;
@@ -2533,6 +2537,112 @@ HttpResponse Server::handle_laya(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(json{ { "model", opt_.model_id },
                                                         { "answers", std::move(answers) },
                                                         { "usage", laya_usage(r) } }));
+}
+
+/* The readout models (readout.h): one engine request a question, each its own prompt with the
+ * state in it, submitted together. The readout plugins (arch/readout_bf16, readout_w8a8) declare a
+ * pooled output, so each request runs whole on the embedding path and comes back as its pooled
+ * row, the 255 readout values of its last token. */
+HttpResponse Server::handle_readout(const HttpRequest& req) {
+    if (!opt_.readout.ok() || !deps_.embed || deps_.embed->dim() < 255)
+        return error_response(err_internal("this container declares the readout but carries no "
+                                           "complete decision.readout.* settings or no readout "
+                                           "plugin; convert it again with rad-convert --arch "
+                                           "readout --set decision.type=readout"), req.peer);
+    ReadoutRequest r;
+    ApiError err;
+    if (parse_readout_request(req.body, odeps_, lim_, opt_.model_id, opt_.readout,
+                              deps_.embed->max_input(), &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.questions.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (readout) admitted%s questions=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), n, (long long)r.input_tokens);
+    /* Which prompt each question read, comparable with the release's own tokenisation: FNV-1a
+     * over the ids' little-endian int32 bytes. */
+    if (log_level() >= Log::Debug)
+        for (const ReadoutQuestion& q : r.questions) {
+            uint64_t h = 1469598103934665603ull;
+            for (int32_t id : q.tokens)
+                for (int k = 0; k < 4; ++k) {
+                    h ^= (uint64_t)(((uint32_t)id >> (8 * k)) & 0xff);
+                    h *= 1099511628211ull;
+                }
+            RAD_DEBUG("systemone (readout) question %s: %zu prompt tokens, ids fnv1a %016llx",
+                      q.name.c_str(), q.tokens.size(), (unsigned long long)h);
+        }
+
+    std::vector<Generation> gens;
+    std::vector<Request> rqs;
+    gens.reserve((size_t)n);
+    rqs.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        Generation g;
+        g.index = i;
+        g.prompt_index = i;
+        g.sink = std::make_shared<Sink>(16);
+        Request rq;
+        rq.prompt = r.questions[(size_t)i].tokens;
+        rq.media = r.questions[(size_t)i].media;
+        rq.embed = true;
+        rq.max_tokens = 1;
+        rq.sp.temp = 0.0f;
+        rq.sink = g.sink.get();
+        rqs.push_back(std::move(rq));
+        gens.push_back(std::move(g));
+    }
+    std::vector<uint64_t> ids;
+    deps_.sched->submit_all(rqs, &ids);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        gens[i].id = ids[i];
+        gens[i].sink->id = ids[i];
+    }
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (!ids[i]) {
+            cancel_all(gens, false);
+            retire(gens);
+            release(n);
+            return error_response(err_internal("the scheduler refused question " +
+                                               r.questions[i].name), req.peer);
+        }
+    }
+    for (;;) {
+        bool all = true;
+        for (auto& g : gens) {
+            if (!g.closed && g.sink->done()) { g.closed = true; g.finish = g.sink->finish_reason(); }
+            all = all && g.closed;
+        }
+        if (all) break;
+        if (auto no = abandoned(req, gens, n)) return *no;
+        for (auto& g : gens) if (!g.closed) { g.sink->wait(); break; }
+    }
+
+    json answers = json::object();
+    for (int i = 0; i < n; ++i) {
+        const Generation& g = gens[(size_t)i];
+        const ReadoutQuestion& q = r.questions[(size_t)i];
+        if (g.finish == Finish::Error || g.finish == Finish::Cancelled) {
+            const std::string why = g.finish == Finish::Error ? engine_failure(*g.sink)
+                                                              : "the engine cancelled question " + q.name;
+            retire(gens);
+            release(n);
+            return error_response(err_internal(why), req.peer);
+        }
+        json a;
+        if (readout_answer(q, g.sink->embedding(), opt_.readout, &a, &err) < 0) {
+            retire(gens);
+            release(n);
+            return error_response(err, req.peer);
+        }
+        answers[q.name] = std::move(a);
+    }
+    retire(gens);
+    release(n);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
 }
 
 HttpResponse Server::handle_models(const HttpRequest& req) {
