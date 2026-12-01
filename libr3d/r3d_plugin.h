@@ -353,6 +353,11 @@ int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s);
 extern "C" int64_t r3d_gdn_conv_recurrent_update_had_scratch(const RadArgs* a);
 extern "C" int r3d_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream s);
 
+/* --- r3d_gdn_conv_recurrent_update_had_tree.hip: the same over a tree verify (operand 18
+ * `spec_parent`): the tree fold, then the rotated int8 codes of its `o`, as two rows behind one op. */
+extern "C" int64_t r3d_gdn_conv_recurrent_update_had_tree_scratch(const RadArgs* a);
+extern "C" int r3d_rad_gdn_conv_recurrent_update_had_tree(const RadArgs* a, RadStream s);
+
 /* --- r3d_gdn_tree_fold.hip: the same fold over a tree verify (anchor state, operand 18
  * `spec_parent`). */
 extern "C" int r3d_rad_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStream s);

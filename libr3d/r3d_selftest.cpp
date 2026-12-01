@@ -3317,6 +3317,7 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_k128_v128")) ? 23
         : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_had_k128_v128_bf16")) ? 23
         : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_tree_k128_v128_bf16")) ? 23
+        : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_had_tree_k128_v128_bf16")) ? 23
         : (0 == std::strcmp(k->name, "expert_scale_bf16")) ? 12
         : (0 == std::strcmp(k->name, "moe_router_topk_bf16")) ? 13
         : (0 == std::strcmp(k->name, "moe_scatter_small")) ? 14
@@ -8760,6 +8761,139 @@ static void check_gdn_conv_recurrent_tree_numerics() {
 #endif
 }
 
+/* ---- gdn_conv_recurrent_update_had_tree, by value ------------------------------------------------
+ * `_had_tree` is defined as the tree fold followed by had_quant_act_i8g over `o`, so on fresh
+ * buffers from the seeded builder the tree row and the quantiser run in sequence must leave the
+ * same bytes as the fused row: the bf16 `o`, the i8 codes, their f32 group scales, and the conv
+ * and recurrent states the fold mutates. `spec_parent` is the builder's heap tree. */
+static void gdn_had_tree_numerics_at(long long GRP) {
+    std::printf("== gdn_conv_recurrent_update_had_tree against the tree row + had_quant_act_i8g, "
+                "group %lld, by value\n", GRP);
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* kt = nullptr;
+    const RadKernelInfo* kh = nullptr;
+    for (int i = 0; i < rows(); ++i) {
+        const RadKernelInfo* k = row_at(i);
+        if (!k || !k->name) continue;
+        if (std::strcmp(k->name, "gdn_conv_recurrent_update_tree_k128_v128_bf16") == 0) kt = k;
+        if (std::strcmp(k->name, "gdn_conv_recurrent_update_had_tree_k128_v128_bf16") == 0) kh = k;
+    }
+    auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
+    if (!kt || !kh || !qfn) {
+        fail("gdn_conv_recurrent had_tree: a row or the quantiser is missing");
+        return;
+    }
+    const RadOpSchema* sT = find_schema(kt->op);
+    const RadOpSchema* sH = find_schema(kh->op);
+    if (!sT || !sH) {
+        fail("gdn_conv_recurrent had_tree: no schema for %s or %s", kt->op, kh->op);
+        return;
+    }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    Case cA, cB;
+    auto free_cases = [&]() {
+        for (void* p : cA.dev) hipFree(p);
+        for (void* p : cB.dev) hipFree(p);
+    };
+    if (build_gdn_conv_recurrent(cA, sT) || build_gdn_conv_recurrent(cB, sH)) {
+        fail("gdn_conv_recurrent had_tree: the builder failed"); free_cases(); return;
+    }
+    const long long T = (long long)cB.t[15].shape[0];
+    const long long H = (long long)cB.t[15].shape[1];
+    const long long V = (long long)cB.t[15].shape[2];
+    const size_t qn = (size_t)(T * H * V), sn = (size_t)(T * H * V / GRP);
+
+    /* A's codes and scales: the plain tree row has no slots for them, so they live here. */
+    void* dq = nullptr;
+    void* ds = nullptr;
+    if (hipMalloc(&dq, qn) != hipSuccess || hipMalloc(&ds, sn * sizeof(float)) != hipSuccess ||
+        hipMemset(dq, 0, qn) != hipSuccess ||
+        hipMemset(ds, 0, sn * sizeof(float)) != hipSuccess) {
+        fail("gdn_conv_recurrent had_tree: hipMalloc/hipMemset failed");
+        free_cases(); return;
+    }
+
+    /* A: the plain tree row, then the quantiser over its `o`. The quantiser reads its group along
+     * the last axis, so `o` is handed to it as [T, H*V] (the fused shim does the same). */
+    RadArgs aA{ cA.t, 19, cA.p, cA.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcA = kt->launch(&aA, nullptr);
+    RadTensor oA = cA.t[15];
+    oA.rank = 2; oA.shape[0] = T; oA.shape[1] = H * V; oA.shape[2] = 0;
+    oA.stride[0] = H * V; oA.stride[1] = 1; oA.stride[2] = 0;
+    RadTensor qA = RadTensor{};
+    qA.data = dq; qA.dtype = RAD_I8; qA.rank = 2;
+    qA.shape[0] = T; qA.shape[1] = H * V; qA.stride[0] = H * V; qA.stride[1] = 1;
+    RadTensor sA = RadTensor{};
+    sA.data = ds; sA.dtype = RAD_F32; sA.rank = 2;
+    sA.shape[0] = T; sA.shape[1] = H * V / GRP; sA.stride[0] = H * V / GRP; sA.stride[1] = 1;
+    const RadTensor qt[3] = { oA, qA, sA };
+    std::vector<RadParam> qp = { pi("group", GRP) };
+    RadArgs bQ{ qt, 3, qp.data(), (int)qp.size(), nullptr, 0, nullptr, 0, 1 };
+    const int rcQ = qfn(&bQ, nullptr);
+
+    /* B: the fused row, on its own fresh state and conv_state (the builder's seeds are the same). */
+    cB.p[cB.n_p++] = pi("group", GRP);
+    RadArgs aB{ cB.t, 19, cB.p, cB.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcB = kh->launch(&aB, nullptr);
+
+    const int sync = (int)hipDeviceSynchronize();
+    if (sync != 0) fail("gdn_conv_recurrent had_tree: hipDeviceSynchronize returned %d", sync);
+    if (rcA || rcQ || rcB)
+        fail("gdn_conv_recurrent had_tree: a launch returned tree %d, quantiser %d, had_tree %d",
+             rcA, rcQ, rcB);
+
+    auto same = [&](const void* x, const void* y, size_t bytes) -> long long {
+        std::vector<uint8_t> hx(bytes), hy(bytes);
+        if (hipMemcpy(hx.data(), x, bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(hy.data(), y, bytes, hipMemcpyDeviceToHost) != hipSuccess) return -1;
+        long long d = 0;
+        for (size_t i = 0; i < bytes; ++i) d += (hx[i] != hy[i]);
+        return d;
+    };
+    auto tbytes = [](const RadTensor& t) -> size_t {
+        size_t n = 1;
+        for (uint32_t r = 0; r < t.rank; ++r) n *= (size_t)t.shape[r];
+        return n * dt_bytes(t.dtype);
+    };
+    auto cmp = [&](const char* tag, const void* x, const void* y, size_t bytes) {
+        const long long d = same(x, y, bytes);
+        if (d < 0) fail("gdn_conv_recurrent had_tree: %s copy failed", tag);
+        else if (d) fail("gdn_conv_recurrent had_tree: %s differs in %lld of %zu bytes",
+                         tag, d, bytes);
+        else ok("gdn_conv_recurrent had_tree: %s identical", tag);
+    };
+    cmp("o", cB.t[15].data, cA.t[15].data, tbytes(cB.t[15]));
+    cmp("o_q", cB.t[16].data, dq, qn);
+    cmp("o_scale", cB.t[17].data, ds, sn * sizeof(float));
+    cmp("state", cB.t[9].data, cA.t[9].data, tbytes(cB.t[9]));
+    cmp("conv_state", cB.t[3].data, cA.t[3].data, tbytes(cB.t[3]));
+
+    /* A quantiser that never ran leaves every scale at zero; the codes would then be zero too. */
+    std::vector<float> hsb(sn);
+    if (hipMemcpy(hsb.data(), cB.t[17].data, sn * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+        fail("gdn_conv_recurrent had_tree: the o_scale copy failed");
+    } else {
+        int bad = 0, nz = 0;
+        for (float v : hsb) { if (!std::isfinite(v) || v <= 0.0f) ++bad; nz += (v != 0.0f); }
+        if (bad) fail("gdn_conv_recurrent had_tree: %d of o_scale are not finite and positive", bad);
+        else if (!nz) fail("gdn_conv_recurrent had_tree: o_scale is all zero");
+        else ok("gdn_conv_recurrent had_tree: o_scale is finite and positive");
+    }
+
+    hipFree(dq);
+    hipFree(ds);
+    free_cases();
+#endif
+}
+static void check_gdn_conv_recurrent_had_tree_numerics() {
+    gdn_had_tree_numerics_at(128);
+    gdn_had_tree_numerics_at(256);
+}
+
 /* ---- the int8 trunk, by value -------------------------------------------------------------------
  * had_quant_act_i8g and gemm_nt_q at i8a8 against host mirrors of libref's arithmetic
  * (had_quant_act_q8 / q8_group, quant_dot). The quantiser's scale must be amax / 127 of the
@@ -10218,6 +10352,7 @@ int main(int argc, char** argv) {
         check_qk_norm_rope_gate_numerics();
         check_gdn_conv_recurrent_had_numerics();
         check_gdn_conv_recurrent_tree_numerics();
+        check_gdn_conv_recurrent_had_tree_numerics();
         check_logits_i8_numerics();
         check_gemm_device_weight();
         check_gemm_bf16_ragged_numerics();

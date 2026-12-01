@@ -1617,7 +1617,7 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
      * share the block with the key heads'. */
     const long long qgrp = r3dh_geti_or(a, "group", RU_V);
     const bool wide = had && qgrp == 2 * RU_V;
-    if (qgrp != RU_V && !wide) return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (had && qgrp != RU_V && !wide) return R3DH_NO(RAD_E_UNSUPPORTED);
     if (wide && (H % 2 || (long long)N * Hg > (long long)kRuPairCtr ||
                  (long long)N * (H / 2) > (long long)kRuPairCtr))
         return R3DH_NO(RAD_E_SHAPE);
@@ -1706,6 +1706,6 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStrea
     return gdn_conv_recurrent_entry(a, s, false, true);
 }
 
-extern "C" int r3d_rad_gdn_conv_recurrent_update_had_tree(const RadArgs* a, RadStream s) {
-    return gdn_conv_recurrent_entry(a, s, true, true);
-}
+/* The `_had_tree` op runs this fold and then the quantiser as two launches
+ * (r3d_gdn_conv_recurrent_update_had_tree.hip), so its codes are had_quant_act_i8g's bytes, not
+ * this kernel's `had` epilogue. */

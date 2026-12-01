@@ -746,6 +746,28 @@ static const RadOperandSpec oGdnConvRecurrentHad[] = { { "x", RAD_OPD_IN, 0 },
                                                       { "o_q", RAD_OPD_OUT, 0 },
                                                       { "o_scale", RAD_OPD_OUT, 0 } };
 
+/* gdn_conv_recurrent_update_had_tree: the tree fold's operands with the codes required (as the
+ * `_had` schema's), the step's parent last. Mirrors libhalo's schema. */
+static const RadOperandSpec oGdnConvRecurrentUpdateHadTree[] = { { "x", RAD_OPD_IN, 0 },
+                                                   { "conv_w", RAD_OPD_WEIGHT, 0 },
+                                                   { "conv_b", RAD_OPD_WEIGHT, 1 },
+                                                   { "conv_state", RAD_OPD_INOUT, 0 },
+                                                   { "conv_idx", RAD_OPD_IN, 0 },
+                                                   { "a", RAD_OPD_IN, 0 },
+                                                   { "b", RAD_OPD_IN, 0 },
+                                                   { "A_log", RAD_OPD_WEIGHT, 0 },
+                                                   { "dt_bias", RAD_OPD_WEIGHT, 0 },
+                                                   { "state", RAD_OPD_INOUT, 0 },
+                                                   { "state_idx", RAD_OPD_IN, 0 },
+                                                   { "num_accepted", RAD_OPD_IN, 0 },
+                                                   { "cu", RAD_OPD_IN, 0 },
+                                                   { "z", RAD_OPD_IN, 0 },
+                                                   { "norm_w", RAD_OPD_WEIGHT, 0 },
+                                                   { "o", RAD_OPD_OUT, 0 },
+                                                   { "o_q", RAD_OPD_OUT, 0 },
+                                                   { "o_scale", RAD_OPD_OUT, 0 },
+                                                   { "spec_parent", RAD_OPD_IN, 0 } };
+
 
 /* ================================================================== the vocab and the sampler
  *
@@ -1271,6 +1293,10 @@ static const RadOpSchema kSchemas[] = {
            "before), its convolution taps its ancestors' inputs and then the committed history. "
            "Records, window entries and outputs stay indexed by row; the core moves the accepted "
            "path's to the front afterwards. A chain-shaped tree is gdn_conv_recurrent_update."),
+    SCHEMA("gdn_conv_recurrent_update_had_tree", pGdnConvRecurrentHad,
+           oGdnConvRecurrentUpdateHadTree,
+           "gdn_conv_recurrent_update_tree with gdn_conv_recurrent_update_had's codes (and its "
+           "`group`)."),
     SCHEMA("gdn_conv_recurrent_update_had", pGdnConvRecurrentHad, oGdnConvRecurrentHad,
             "gdn_conv_recurrent_update, then had_quant_act_i8g over `o` at `group` 128 or 256: the "
             "codes and the per-group scale are written after the update's bf16 output; 256 is "
@@ -3959,6 +3985,17 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGdnConvRecurrent), NOTUNE,
   nullptr, nullptr, r3d_rad_gdn_conv_recurrent_update_tree,
   nullptr, nullptr, nullptr, nullptr, nullptr },
+
+{ "gdn_conv_recurrent_update_had_tree_k128_v128_bf16", "gdn_conv_recurrent_update_had_tree", "gdn",
+  "gdn_conv_recurrent_update_tree_k128_v128_bf16 with had_quant_act_i8g's pass in its epilogue",
+  "as gdn_conv_recurrent_update_tree_k128_v128_bf16; int8 codes; group 128 or 256",
+  "as gdn_conv_recurrent_update_tree_k128_v128_bf16, the codes had_quant_act_i8g's over `o`: "
+  "i8 o_q, f32 o_scale",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGdnConvRecurrent), NOTUNE,
+  nullptr, nullptr, r3d_rad_gdn_conv_recurrent_update_had_tree,
+  r3d_gdn_conv_recurrent_update_had_tree_scratch,
+  nullptr, nullptr, nullptr, nullptr },
 
 /* ------------------------------------------------------------------ r3d_gemm_fp8a16_nt_m1.hip
  *
