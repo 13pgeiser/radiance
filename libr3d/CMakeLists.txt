@@ -182,6 +182,9 @@ set(R3D_UNITS
   "r3d_gdn_gated_norm_had_quant_i8|"
   "r3d_gdn_conv_w4_h128|"
   "r3d_gdn_conv_recurrent_update_had|"
+  # The conv+recurrent fold over a tree verify (libr4d's TREE kernel): anchor form, the state in
+  # registers stays the anchor and each row is computed from it in low-rank form.
+  "r3d_gdn_tree_fold|"
   # GLM's per-channel KDA recurrence over the paged f32 state cache, with the speculative
   # candidate snapshots (the state in registers, no LDS).
   "r3d_kda_update|"
