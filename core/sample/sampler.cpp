@@ -1107,6 +1107,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 }
 
 void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
+    if (close < 0) return;
     uint32_t* dst = mask_stage_ + row * mask_words_;
     const int64_t at = (int64_t)close - cfg_.vocab_off;
     const bool local = at >= 0 && at < cfg_.n_vocab_local;
@@ -1115,7 +1116,7 @@ void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
          * be another rank's column. */
         const bool admitted =
             vocab_parallel()
-                ? close < (int64_t)mask_full_.size() * 32 &&
+                ? close >= 0 && close < (int64_t)mask_full_.size() * 32 &&
                       (mask_full_[(size_t)(close >> 5)] >> (uint32_t)(close & 31)) & 1u
                 : local && (dst[at >> 5] >> (uint32_t)(at & 31)) & 1u;
         if (!admitted) return;
