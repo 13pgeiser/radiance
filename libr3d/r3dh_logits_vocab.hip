@@ -39,6 +39,7 @@
 #include "r3dh_iqr_dec.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace {
 
@@ -352,6 +353,102 @@ void vocab_tile_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __re
 }
 
 constexpr uint32_t kMW = 8;
+__device__ __forceinline__ float pick(bool c, float x, float y) { return c ? x : y; }
+/* Sixteen values a lane, each summed over the wave (libr4d's red16): lane l ends with the wave's
+ * sum of value red16_row(l). */
+__device__ __forceinline__ float red16(float (&a)[16], uint32_t lane) {
+    const bool l1 = lane & 1u, l2 = lane & 2u, l4 = lane & 4u, l8 = lane & 8u;
+    float b[8], c[4], d[2];
+#pragma unroll
+    for (uint32_t q = 0; q < 16; ++q) a[q] = r3dh_dpp_xor_add<0x161>(a[q]);
+#pragma unroll
+    for (uint32_t j = 0; j < 8; ++j) b[j] = r3dh_dpp_xor_add<0x162>(pick(l1, a[8 + j], a[j]));
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) c[j] = r3dh_dpp_xor_add<0x164>(pick(l2, b[4 + j], b[j]));
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j) d[j] = r3dh_dpp_xor_add<0x168>(pick(l4, c[2 + j], c[j]));
+    const float v = pick(l8, d[1], d[0]);
+    return v + __shfl_xor(v, 16, 32);
+}
+__device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
+    return (lane & 1u) << 3 | (lane & 2u) << 1 | (lane & 4u) >> 1 | (lane & 8u) >> 3;
+}
+
+/* ---- the one-token head: a dot4 GEMV (r3dh_gemm_iqr.hip's iqr_gemv_kernel on HeadDec). A wave a
+ * 16-row tile; lane l holds K 4l..4l+3 of each of the tile's 16 rows. Numerics: per-lane f32
+ * partials, one DPP reduction at the end (the WMMA tile above sums each block exactly first). */
+template <class F>
+__device__ __forceinline__ void vocab_gemv(const Head& h, const Cls& cl, uint32_t bx,
+                                           const int8_t* __restrict__ XH, const int8_t* __restrict__ XL,
+                                           const float* __restrict__ XS, float* __restrict__ out,
+                                           uint32_t c_ld) {
+    using D = HeadDec<F::B>;
+    constexpr uint32_t B = F::B, L = 16, CB = 16u * B, ND = D::ND;
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t wrow0 = bx * kMW * 16u + wave * 16u;
+    if (wrow0 >= cl.N) return;                       /* no block barrier below */
+    const uint32_t arow = wrow0 / 16u, nkb = h.nkb;
+    Ctx c{};
+    c.W = cl.W; c.S = cl.S; c.N = cl.N; c.nkb = nkb; c.run_tiles = 256u / 16u;
+    constexpr Form fm{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+    const uint32_t* const ab = (const uint32_t*)(c.W + aux_off(fm, c.N, (int64_t)nkb * kBlock));
+    const uint32_t mA = ab[0], mB = ab[1];
+    float acc[16];
+#pragma unroll
+    for (uint32_t q = 0; q < 16; ++q) acc[q] = 0.0f;
+    typename D::Raw cur = D::fetch(c.W, nkb, arow, 0, lane, true), nxt;
+    for (uint32_t kb = 0; kb < nkb; ++kb) {
+        if (kb + 1u < nkb) nxt = D::fetch(c.W, nkb, arow, kb + 1u, lane, true);
+        const uint32_t xh = *(const uint32_t*)(XH + kb * kBlock + 4u * lane);
+        const uint32_t xl = *(const uint32_t*)(XL + kb * kBlock + 4u * lane);
+        uint32_t xhe[4], xle[4];
+#pragma unroll
+        for (uint32_t e = 0; e < 4; ++e) {
+            xhe[e] = __builtin_amdgcn_perm(0u, xh, e * 0x01010101u);
+            xle[e] = __builtin_amdgcn_perm(0u, xl, e * 0x01010101u);
+        }
+        const int bh = -__builtin_amdgcn_sudot4(true, (int)xh, false, 0x7E7E7E7E, 0, false);
+        const int bl = -__builtin_amdgcn_sudot4(true, (int)xl, false, 0x7E7E7E7E, 0, false);
+        const float ws = fold_f32<F>(c, wrow0, kb) * XS[kb];
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) {
+            int dh = bh, dl = bl;
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e) {
+                const uint32_t pos = e * CB + q * B, own = CB - q * B;
+                const uint32_t st = L <= own ? field<ND>(cur.d, pos, L)
+                                             : field<ND>(cur.d, pos, own) |
+                                                   ((cur.p[e] >> ((e * CB) & 31u)) & ((1u << (L - own)) - 1u)) << own;
+                const uint32_t hh = (__umul24(st, mA) + mB) & 0x3F3F3F3Fu;
+                dh = __builtin_amdgcn_sudot4(false, (int)hh, true, (int)xhe[e], dh, false);
+                dl = __builtin_amdgcn_sudot4(false, (int)hh, true, (int)xle[e], dl, false);
+            }
+            acc[q] = fmaf((float)((dh << 7) + dl), ws, acc[q]);
+        }
+        cur = nxt;
+    }
+    const float v = red16(acc, lane);                /* lane l < 16: the wave's sum of acc[red16_row(l)] */
+    if (lane < 16u) {
+        const uint32_t row = wrow0 + 15u - red16_row(lane);   /* decoded row q is tile row 15 - q */
+        out[(size_t)(cl.row0 + row) * c_ld] = v * ((const float*)cl.S)[row];
+    }
+}
+
+__global__ __launch_bounds__(kMW * kWave)
+void vocab_gemv_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __restrict__ XL,
+                       const float* __restrict__ XS, float* __restrict__ out, uint32_t c_ld) {
+    Cls cl = h.c[0];
+#pragma unroll
+    for (uint32_t i = 1; i < kMaxClass; ++i)
+        if (i < h.n && blockIdx.x >= h.c[i].blk0) cl = h.c[i];
+    const uint32_t bx = blockIdx.x - cl.blk0;
+    switch (cl.bits) {
+#define R3DH_VOCAB_GCASE(b) case b: vocab_gemv<VF<b>>(h, cl, bx, XH, XL, XS, out, c_ld); break;
+        R3DH_VOCAB_BITS(R3DH_VOCAB_GCASE)
+#undef R3DH_VOCAB_GCASE
+        default: break;
+    }
+}
 
 struct Operands {
     const RadTensor* x = nullptr;
@@ -484,14 +581,19 @@ extern "C" int r3dh_rad_logits_gemm_vocab(const RadArgs* a, RadStream s) {
         float* const po = stage ? stg : (float*)g.y->data + t0 * c_ld;
         const uint32_t ld = stage ? mp : (uint32_t)c_ld;
         int e;
+        static const bool pin_off = [] { const char* p = std::getenv("R3DH_VOCAB_GEMV"); return p && p[0] == '0'; }();
+        if (nb == 1u && stage && !pin_off) {
+            e = R3DH_EMIT(s, vocab_gemv_kernel, grid, dim3(kMW * kWave), 0, h, ph, pl, ps, po, ld);
+        } else {
 #define R3DH_VOCAB_GO(nt_, st_)                                                                   \
         e = R3DH_EMIT(s, (vocab_tile_kernel<nt_, kMW, st_>), grid, dim3(kMW * kWave), 0, h, ph, pl, \
                      ps, po, ld, nb)
-        if (nt == 4u) R3DH_VOCAB_GO(4u, false);
-        else if (nt == 3u) R3DH_VOCAB_GO(3u, false);
-        else if (nt == 2u) R3DH_VOCAB_GO(2u, true);
-        else R3DH_VOCAB_GO(1u, true);
+            if (nt == 4u) R3DH_VOCAB_GO(4u, false);
+            else if (nt == 3u) R3DH_VOCAB_GO(3u, false);
+            else if (nt == 2u) R3DH_VOCAB_GO(2u, true);
+            else R3DH_VOCAB_GO(1u, true);
 #undef R3DH_VOCAB_GO
+        }
         if (e != RAD_OK) return R3DH_NO(RAD_E_DEVICE);
         if (stage && R3DH_EMIT(s, vocab_gather_kernel, dim3((h.n_vocab + 255u) / 256u), dim3(256), 0,
                               h, (const float*)stg, (const int32_t*)g.vrow->data,

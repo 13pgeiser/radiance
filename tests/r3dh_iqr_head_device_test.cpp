@@ -215,6 +215,12 @@ void vocab_case(const RadKernelInfo& row, RadStream stream, int M) {
                 throw std::runtime_error("logits_gemm_vocab_iqr mismatch");
             }
         }
+    if (M == 1) {
+        double maxerr = 0.0;
+        for (int v = 0; v < V; ++v)
+            maxerr = std::max(maxerr, std::fabs(double(logits[(size_t)v]) - ref[(size_t)v]));
+        std::fprintf(stderr, "vocab M=1 max|got-ref|/rms = %.3g\n", maxerr / rms);
+    }
 }
 
 /* An embedding table kept at its codes' width: an int8 grid of affine codes, packed by the row's
