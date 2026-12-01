@@ -69,6 +69,14 @@ set(R3D_UNITS
   # The speculative decoder's accept step: a walk over the draft block's candidate lattice, which is
   # a gather out of two codebooks rather than arithmetic.
   "r3d_dflash_f32|"
+  # DFlash2's drafter: the grouped dynamic depthwise conv (taps 2, group 16) with both coefficients
+  # and the block-position mask folded in; libhalo's kernel, ported (r3d_dflash_conv_body.h).
+  "r3d_dflash_conv_t2_g16_bf16|"
+  # DSpark's whole-vocabulary greedy Markov walk, bf16 and f32 base logits: the drafter's
+  # full-vocabulary branch, whose 64-id tile winners are explicit planes. libhalo's kernel, ported.
+  "r3d_dflash_markov_bf16|"
+  # DFlash2's candidate lattice grown best-first into a tree, with the chain brackets; libhalo's.
+  "r3d_dflash_tree_bf16|"
   # The gated MLP band: GEMM, gate and output quantiser in one launch, so the [M,N] intermediate
   # is never written to memory.
   "r3d_gemm_fp8a8_gated|"

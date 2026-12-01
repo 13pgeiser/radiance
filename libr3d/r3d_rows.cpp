@@ -765,6 +765,20 @@ static const RadOperandSpec oGemmQGated[] = {
  * rescored against the target's rank-d codebooks. `anchor_stride` is optional and defaults to 1.
  * `hp` is an optional per-edge scaling of the predecessor's codebook row; absent, it is a plane of
  * ones, as the reference computes. */
+/* DFlash2's drafter convolution: there is no unfused spelling of the op (`_grouped_conv` with the
+ * coefficient add and the block-position mask folded in), and libref serves it as one op, so the
+ * schema is libref's slot for slot. `delta` is a slice of a [T, 2, taps, NG] projection, which is
+ * what its shape hook declares. */
+static const RadParamSpec pDflashConv[] = { P_INT("T"), P_INT("hidden_size"), P_INT("taps"),
+                                            P_INT("group_size"), P_INT("NG"), P_INT("block_size"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oDflashConv[] = {
+    { "x", RAD_OPD_IN, 0 }, { "delta", RAD_OPD_IN, 0 },
+    /* A checkpoint parameter, so a weight: the role gives it a residency class and a prefetch
+     * interval. */
+    { "base", RAD_OPD_WEIGHT, 0 }, { "out", RAD_OPD_OUT, 0 },
+};
+
 static const RadParamSpec pDflashSelect[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
                                               P_INT("rank"), P_INT("n_vocab"),
                                               P_INTO("anchor_stride"), P_STR("dtype") };
@@ -773,6 +787,29 @@ static const RadOperandSpec oDflashSelect[] = {
     { "hp", RAD_OPD_IN, 1 },      { "anchor", RAD_OPD_IN, 0 },
     { "pred", RAD_OPD_WEIGHT, 0 },{ "succ", RAD_OPD_WEIGHT, 0 },
     { "tokens", RAD_OPD_OUT, 0 },
+};
+/* DSpark's whole-vocabulary greedy walk. The per-64-id tile winners are explicit outputs so the
+ * vocabulary scan is parallel and the tile reduction can run before the next dependent position.
+ * The same schema serves the bf16 and the f32 base-logit entry point, as libref's does. */
+static const RadParamSpec pDflashMarkov[] = { P_INT("M"), P_INT("steps"), P_INT("rank"),
+                                              P_INT("n_vocab"), P_INTO("anchor_stride"),
+                                              P_STR("dtype") };
+static const RadOperandSpec oDflashMarkov[] = {
+    { "logits", RAD_OPD_IN, 0 },     { "anchor", RAD_OPD_IN, 0 },
+    { "pred", RAD_OPD_WEIGHT, 0 },   { "succ", RAD_OPD_WEIGHT, 0 },
+    { "tile_scores", RAD_OPD_OUT, 0 }, { "tile_tokens", RAD_OPD_OUT, 0 },
+    { "tokens", RAD_OPD_OUT, 0 },
+};
+/* dflash_select's operands, plus the node count, the softmax temperature and the parents. */
+static const RadParamSpec pDflashTree[] = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
+                                            P_INT("rank"), P_INT("n_vocab"),
+                                            P_INTO("anchor_stride"), P_INT("nodes"),
+                                            P_F64O("temp"), P_STR("dtype") };
+static const RadOperandSpec oDflashTree[] = {
+    { "cand", RAD_OPD_IN, 0 },     { "unary", RAD_OPD_IN, 0 },
+    { "hp", RAD_OPD_IN, 1 },       { "anchor", RAD_OPD_IN, 0 },
+    { "pred", RAD_OPD_WEIGHT, 0 }, { "succ", RAD_OPD_WEIGHT, 0 },
+    { "tokens", RAD_OPD_OUT, 0 },  { "parents", RAD_OPD_OUT, 0 },
 };
 
 /* Paged attention. `block_size` is RAD_DERIVED (the container's cache geometry, admitted by a
@@ -1363,11 +1400,30 @@ static const RadOpSchema kSchemas[] = {
            "product is narrowed, and the row is coded per group of `group` columns with the amax that "
            "group's scale comes from. `out_bf16`, when asked for, is the narrowed gated tensor before "
            "the coding."),
+    SCHEMA("dflash_conv", pDflashConv, oDflashConv,
+           "DFlash2's grouped dynamic depthwise convolution: out[t,h] = (base[0,h] + d[t,0,g]) * "
+           "x[t,h] + (base[1,h] + d[t,1,g]) * x[t-1,h] * ((t % block_size) >= 1), g = h / "
+           "group_size. Both coefficient adds, both taps and the block-position mask in one pass, "
+           "where the reference makes ~6 elementwise passes and a materialised coefficient tensor."),
     SCHEMA("dflash_select", pDflashSelect, oDflashSelect,
            "DFlash2's greedy walk over a draft block: at each of `steps` steps the candidate with "
            "the best `unary + pred[pid] . (hp * succ[cand])` is picked, and becomes the predecessor "
            "of the next step. `cand`/`unary` have one row per (sequence, step); `anchor` is the "
            "block's first predecessor, at `m * anchor_stride`."),
+    SCHEMA("dflash_markov_greedy", pDflashMarkov, oDflashMarkov,
+           "DSpark's exact greedy Markov walk: add the full-vocabulary bilinear bias "
+           "`pred[prev] . succ[token]` to every draft-head logit, take the greatest (ties to the "
+           "lower id), then use that token as the next position's predecessor. The 64-id tile "
+           "winners are outputs, because the scan is parallel and reduced between positions."),
+    SCHEMA("dflash_markov_greedy_f32", pDflashMarkov, oDflashMarkov,
+           "DSpark's full-vocabulary greedy walk over F32 base logits with bf16 codebooks; the "
+           "same op as `dflash_markov_greedy`, distinguished by the logits dtype."),
+    SCHEMA("dflash_tree", pDflashTree, oDflashTree,
+           "dflash_select's lattice and edge scores grown best-first into a tree of `nodes` nodes: "
+           "a taken node's children are the valid candidates at the next position, each with log "
+           "probability parent + log_softmax(score / temp) over them; each round takes the largest "
+           "untaken child (ties to the first pushed). tokens and parents list the taken nodes in "
+           "order, a parent as its node index, 0 for the anchor."),
 
     SCHEMA("dequant_w4", pDequantW4, oDequantW4,
            "Packed int4 weight to row-major bf16. Each 32-bit word holds 8 codes; the scale is "
@@ -2294,6 +2350,11 @@ static const RadConstraint cGemmGated[]  = { C_IN("dtype", "fp8a8"),
                                              C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 2),
                                              C_GE("N", 2) };
 
+/* The launcher's compiled geometry: libhalo's constraints, unchanged. block_size's power-of-two
+ * requirement is the shim's (a constraint cannot express it). */
+static const RadConstraint cDflashConv[] = { C_EQ("taps", 2), C_EQ("group_size", 16),
+                                             C_DIV("hidden_size", 128), C_IN("dtype", "bf16") };
+
 /* Every key the walk reads is required and in the band, so all are bound; `top_k <= 256` gives each
  * candidate one lane. `anchor_stride` is deliberately unbound: it is optional, defaults to 1, and
  * the kernel serves any value >= 1, so a band that omits it must still resolve. */
@@ -2301,6 +2362,21 @@ static const RadConstraint cDflashSelect[] = { C_IN("dtype", "bf16"), C_GE("M", 
                                                C_GE("steps", 1), C_GE("top_k", 1),
                                                C_LE("top_k", 256), C_GE("rank", 1),
                                                C_GE("n_vocab", 1) };
+
+/* The whole-vocabulary walk: one lane per 64-id tile's rank sum, so the rank is a whole number of
+ * waves (>= 32) and at most the LDS plane of predecessor codes (512). `anchor_stride` is optional
+ * and unbound, as dflash_select's. */
+static const RadConstraint cDflashMarkov[] = { C_IN("dtype", "bf16"), C_GE("M", 1),
+                                               C_GE("steps", 1), C_GE("rank", 32),
+                                               C_DIV("rank", 32), C_LE("rank", 512),
+                                               C_GE("n_vocab", 1) };
+/* dflash_tree's frontier (nodes x top_k children) and its node table live in LDS. */
+static const RadConstraint cDflashTree[] = { C_IN("dtype", "bf16"), C_GE("M", 1),
+                                             C_GE("steps", 1), C_LE("steps", 63),
+                                             C_GE("top_k", 1), C_LE("top_k", 32),
+                                             C_GE("rank", 32), C_DIV("rank", 32),
+                                             C_LE("rank", 512), C_GE("nodes", 1),
+                                             C_LE("nodes", 63), C_GE("n_vocab", 1) };
 
 static const RadConstraint cMinistralRope64[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16") };
 static const RadConstraint cMinistralRope128[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16") };
@@ -4537,6 +4613,24 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   nullptr, nullptr, r3d_rad_gemm_nt_q_gated, nullptr, nullptr, nullptr,
   r3d_shape_gemm_nt_q_gated },
 
+{ "dflash_conv_t2_g16_bf16", "dflash_conv", "draft",
+  "DFlash2's grouped dynamic depthwise convolution: the coefficient add, both taps and the "
+  "block-position mask in one launch",
+  "taps 2, group_size 16, hidden_size divisible by 128 (group_size * 8); delta is a slice of the "
+  "[T, 2, taps, NG] projection, so its row pitch from stride[0] must be 2*taps*NG -- the packed "
+  "pitch would read the other half's coefficients; block_size a power of two (the body masks with "
+  "block_size - 1) and refused here otherwise; out must not alias x, since tap 1 of row t reads "
+  "input row t-1",
+  "bf16 x / delta / base / out, f32 accumulation, bf16 stored with RNTE; one thread owns eight "
+  "contiguous channels (one dwordx4 in and out), so the group index and both delta scalars are "
+  "uniform per thread. `chain` at T <= 64 takes the chained form (r3dh_chain.h), whose symbol keeps "
+  "the `r4dchain` tag the engine's packet processor looks for; every other geometry is the plain "
+  "launch. 2^20-byte lane offset bound (the saddr fold), so hidden_size < 2^20*8",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDflashConv), NOTUNE,
+  nullptr, nullptr, r3d_rad_dflash_conv, nullptr, nullptr, nullptr,
+  r3d_shape_dflash_conv },
+
 { "dflash_select_bf16", "dflash_select", "draft",
   "DFlash2's greedy walk over the candidate lattice, one lane a (sequence, candidate) pair",
   "score[l][c] = unary[l][c] + SUM_r pred[pid(l)][r] * hp[l][r] * succ[cand[l][c]][r], the rank sum "
@@ -4555,6 +4649,63 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   ROW(cDflashSelect), NOTUNE,
   nullptr, nullptr, r3d_rad_dflash_select, nullptr, nullptr, nullptr,
   r3d_shape_dflash_select },
+
+{ "dflash_markov_greedy_bf16", "dflash_markov_greedy", "draft",
+  "DSpark's full-vocabulary greedy Markov walk: the complete vocabulary is rescored at every "
+  "position, 64 ids to a tile",
+  "score[l][token] = logits[s*steps + l][token] + SUM_r pred[prev][r] * succ[token][r], the rank "
+  "sum a wave reduction over lanes (r = lane, lane + 32, ...) and the argmax strict `>` over token "
+  "ascending, so the lowest id wins a tie and a NaN never takes the lead; prev is the anchor at "
+  "m * anchor_stride for l = 0 and the walk's own previous pick after that, so the steps loop is "
+  "serial and each step is two launches (the 64-id tile winners, then their reduction); a "
+  "predecessor outside the vocabulary contributes a zero bias; rank a multiple of 32 in [32, 512] "
+  "(the predecessor codes live in LDS), steps >= 1, one block of 256 threads a (sequence, 64-id "
+  "tile) and at most 65535 sequences",
+  "bf16 logits and codebooks (pred, succ), i32 anchor, f32 tile_scores, i32 tile_tokens and i32 "
+  "tokens; the codebook rows must be contiguous (the gather is token * rank + r, RAD_E_STRIDE); "
+  "tokens must be i32 and at least [sequences, steps]; logits at least [sequences * steps, "
+  "n_vocab]; a row span that would overflow the device's signed-long offset arithmetic is refused "
+  "(RAD_E_SHAPE)",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDflashMarkov), NOTUNE,
+  nullptr, nullptr, r3d_rad_dflash_markov_greedy, nullptr, nullptr, nullptr,
+  r3d_shape_dflash_markov },
+
+{ "dflash_markov_greedy_f32", "dflash_markov_greedy_f32", "draft",
+  "DSpark's full-vocabulary greedy Markov walk over F32 base logits",
+  "the same arithmetic, geometry and tie rule as dflash_markov_greedy_bf16, with the base logits "
+  "read as f32 and added last (the reference accumulates the bias first and adds the f32 logit "
+  "after, and f32 addition is not associative); rank a multiple of 32 in [32, 512], steps >= 1",
+  "f32 logits, bf16 codebooks (pred, succ), i32 anchor, f32 tile_scores, i32 tile_tokens and i32 "
+  "tokens; the logits dtype is the only difference from the bf16 row, and a logits plane of the "
+  "other dtype is refused (RAD_E_SHAPE, as libref's shape check reports it)",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDflashMarkov), NOTUNE,
+  nullptr, nullptr, r3d_rad_dflash_markov_greedy_f32, nullptr, nullptr, nullptr,
+  r3d_shape_dflash_markov_f32 },
+
+{ "dflash_tree_bf16", "dflash_tree", "draft",
+  "DFlash2's candidate lattice grown best-first into a tree (rad_drafter_tree), one workgroup a "
+  "sequence",
+  "each selected node's children are the valid candidates at the next lattice position, scored as "
+  "dflash_select scores them after the node's token, with log probability its parent's plus "
+  "log_softmax(score / temp) over the valid candidates (summed in c order); each round takes the "
+  "untaken child with the largest log probability, ties to the one pushed first (lower parent, "
+  "then lower c), until `nodes` are taken; node 0 is the anchor at m * anchor_stride; a dry "
+  "frontier pads token 0 under the last node, which the verifier rejects; top_k <= 32, rank a "
+  "multiple of 32 in [32, 512], steps and nodes <= 63 (the frontier and the node table are LDS "
+  "extents); hp absent is a plane of ones",
+  "i32 cand and anchor, f32 unary, bf16 hp and both codebooks with contiguous rows, i32 tokens and "
+  "parents out; cand/unary are read at row s*steps + l so the two planes share one row numbering, "
+  "and a candidate or predecessor outside n_vocab scores as invalid/-infinity rather than reading "
+  "the codebook; a pitched cand or unary row is served (its stride[0] is the row pitch) but cand "
+  "and unary must agree on it, as tokens and parents must (RAD_E_STRIDE); `chain` at M <= 64 takes "
+  "the chained form (r3dh_chain.h), whose symbol keeps the `r4dchain` tag the engine's packet "
+  "processor looks for",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cDflashTree), NOTUNE,
+  nullptr, nullptr, r3d_rad_dflash_tree, nullptr, nullptr, nullptr,
+  r3d_shape_dflash_tree },
 
 /* ------------------------------------------------------------------ r3d_vocab_bf16.hip
  *

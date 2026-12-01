@@ -1107,6 +1107,27 @@ int r3d_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand, RadOpdDes
     R3D_PICK(list);
 }
 
+/* DFlash2's drafter convolution, slot for slot from libref's shape hook. `delta` is declared at the
+ * [T, 2, taps, NG] projection's rank so its pitch (2*taps*NG) is what the shim reads from
+ * stride[0]; `base` is the contiguous [taps, H] checkpoint weight. */
+int r3d_shape_dflash_conv(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t T    = gi(p, n_p, "T", 0);
+    const int64_t H    = gi(p, n_p, "hidden_size", 0);
+    const int64_t taps = gi(p, n_p, "taps", 0);
+    const int64_t NG   = gi(p, n_p, "NG", 0);
+    const int64_t grp  = gi(p, n_p, "group_size", 0);
+    /* The entry point's conditions: NG is H/group and a thread owns eight channels. */
+    if (H <= 0 || grp <= 0 || NG <= 0 || taps <= 0) return RAD_E_UNSUPPORTED;
+    if (H % (grp * 8) || NG != H / grp) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd((uint32_t)RAD_BF16, T, H),
+        opd((uint32_t)RAD_BF16, T, 2, taps, NG),   /* the projection slice `delta` */
+        opd((uint32_t)RAD_BF16, taps, H),          /* base: a weight, contiguous [taps, H] */
+        opd((uint32_t)RAD_BF16, T, H),             /* out; must not alias x */
+    };
+    R3D_PICK(list);
+}
+
 /* DFlash2's candidate walk, slot for slot from libref's shape hook. `cand` and `anchor` hold token
  * ids bounded by n_vocab so the codebook gather stays inside the plane; cand/unary/hp carry one
  * row per (sequence, step), M * steps. */
@@ -1127,6 +1148,65 @@ int r3d_shape_dflash_select(const RadParam* p, int n_p, int operand, RadOpdDesc*
         opd((uint32_t)RAD_BF16, nv, R),                              /* pred */
         opd((uint32_t)RAD_BF16, nv, R),                              /* succ */
         opd_idx(M, nv, -1, 0, steps),                                /* tokens */
+    };
+    R3D_PICK(list);
+}
+
+/* DSpark's whole-vocabulary greedy walk: a row per (sequence, step) holding the draft head's
+ * `n_vocab` base logits, the two bf16 codebooks, and the per-64-id tile winners the device writes
+ * before the tile reduction. `anchor_stride` spaces the sequences' anchors in one plane. */
+int r3d_shape_dflash_markov(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t steps = gi(p, n_p, "steps", 0);
+    const int64_t R     = gi(p, n_p, "rank", 0);
+    const int64_t nv    = gi(p, n_p, "n_vocab", 0);
+    const int64_t astr  = gi(p, n_p, "anchor_stride", 1);
+    if (M <= 0 || steps <= 0 || R <= 0 || nv <= 0 || astr <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t rows  = M * steps;
+    const int64_t tiles = (nv + 63) / 64;
+    const RadOpdDesc list[] = {
+        opd(D, rows, nv),                                            /* logits */
+        opd_idx(M * astr, nv),                                       /* anchor */
+        opd((uint32_t)RAD_BF16, nv, R),                              /* pred */
+        opd((uint32_t)RAD_BF16, nv, R),                              /* succ */
+        opd((uint32_t)RAD_F32, M, tiles),                            /* tile_scores */
+        opd_idx(M, nv, -1, 0, tiles),                                /* tile_tokens */
+        opd_idx(M, nv, -1, 0, steps),                                /* tokens */
+    };
+    R3D_PICK(list);
+}
+
+/* The f32 base-logit twin: the same planes with the logits read as f32. The `dtype` parameter stays
+ * bf16 (the codebooks'), as libref's shape hook has it. */
+int r3d_shape_dflash_markov_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int rc = r3d_shape_dflash_markov(p, n_p, operand, out);
+    if (rc == RAD_OK && operand == 0) out->dtype = RAD_F32;
+    return rc;
+}
+
+/* DFlash2's tree: dflash_select's operands, then `nodes` tokens and parents a sequence. A parent
+ * index is in [0, nodes], so the parents plane's bound is nodes + 1, not n_vocab. */
+int r3d_shape_dflash_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t steps = gi(p, n_p, "steps", 0);
+    const int64_t K     = gi(p, n_p, "top_k", 0);
+    const int64_t R     = gi(p, n_p, "rank", 0);
+    const int64_t nv    = gi(p, n_p, "n_vocab", 0);
+    const int64_t astr  = gi(p, n_p, "anchor_stride", 1);
+    const int64_t N     = gi(p, n_p, "nodes", steps);
+    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 || N <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t rows = M * steps;
+    const RadOpdDesc list[] = {
+        opd_idx(rows, nv, -1, 0, K),                                 /* cand: drawn over the vocab */
+        opd((uint32_t)RAD_F32, rows, K),                             /* unary */
+        opd((uint32_t)RAD_BF16, rows, R),                            /* hp, absent is ones */
+        opd_idx(M * astr, nv),                                       /* anchor */
+        opd((uint32_t)RAD_BF16, nv, R),                              /* pred */
+        opd((uint32_t)RAD_BF16, nv, R),                              /* succ */
+        opd_idx(M, nv, -1, 0, N),                                    /* tokens */
+        opd_idx(M, N + 1, -1, 0, N),                                 /* parents: node indices */
     };
     R3D_PICK(list);
 }
