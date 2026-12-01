@@ -68,9 +68,10 @@ The table groups the rows by family; `r3d_rows.cpp` and `r3d.h` hold the full se
 | `gdn` | `gdn_kkt_solve_c64` (`A = (I + strict_lower(diag(beta) K K^T e^{g_i-g_j}))^-1` per 64-chunk; libhalo's kernel), `gdn_chunk_scan_k128_v128_c64` (the chunked scan: WY recompute, state recurrence and output in one kernel; libhalo's), `gdn_gated_rmsnorm_h128`, `gdn_gated_norm_had_quant_i8` (the gated norm fused with the rotation and quantiser), `gdn_conv_prep_w4_h128` (causal conv, split, l2norm, gating and the per-chunk gate cumsum in one prefill kernel), `gdn_conv_update_w4_h128` (the same convolution at decode over a rolling conv-state buffer), `gdn_recurrent_update_k128_v128` (the decode-time recurrent state update, per_candidate or anchor; libhalo's), `gdn_conv_recurrent_update_k128_v128` (the convolution and the recurrent update as one decode kernel, q/k/v never materialised; libhalo's), `gdn_conv_recurrent_update_had_k128_v128_bf16` (the same with had_quant_act_i8g over `o`: i8 codes and a per-128 f32 scale, or per-256 at group 256, IQ8R's one scale per two value heads) |
 | `draft` | `dflash_conv_t2_g16_bf16`: DFlash2's grouped dynamic depthwise convolution (taps 2, group 16, hidden_size a multiple of 128), the coefficient add, both taps and the block-position mask in one pass; libhalo's kernel, ported; `dflash_select_bf16`: the drafter's accept step, a walk over the draft block's candidate lattice; `dflash_markov_greedy_bf16` and `dflash_markov_greedy_f32` (DSpark's whole-vocabulary greedy walk: the bigram bias over every draft-head logit, 64 ids a tile, the tile winners and then their reduction between the serial positions; libhalo's kernels, ported); `dflash_tree_bf16` (the same lattice grown best-first into a tree of `nodes` nodes with its log-softmax frontier, one workgroup a sequence; libhalo's) |
 | `misc` | `prefetch` (read a weight's leading `bytes` into the on-die cache beside a collective; `blocks` overrides the `nb` workgroup count, writes nothing) |
+| `collective` | libhalo's multi-card rows, `r3dh_` renamed: `all_reduce` and `all_gather` over P2P IPC scratch as one-shot (2, 3, 4 and 8 ranks; the 2-rank `wht6` payload) and two-shot (3, 4 and 8 ranks; the `ti8` int8 junction) forms plus their narrow `_lane` launches, and the fused junctions `ar_rmsnorm_quant_i8`, `ar_rmsnorm_quant_i8g`, `ar_ln_had_quant_i8`, `ar_rmsnorm_quant_fp8`, `ar_rmsnorm_had_quant_i8g`, `ar_rmsnorm_post_quant_fp8`, `ar_hc_write` and `ar_gather_hc_write` (four-rank takes when the world is 4). Every row constrains `device.p2p` and has a `_host` twin (the same kernel and op over a pinned-host mailbox) for rigs without peer access; each collective is never concurrent, and none has a shape description (a peer is needed), so the selftest's row loop skips them |
 
-The table holds 217 rows over 113 schemas; `r3d_selftest` checks every schema slot for slot against
-the `libref.so` beside the plugin. Twenty-four rows carry tune axes (see
+The table holds 273 rows over 119 schemas; `r3d_selftest` checks every schema slot for slot against
+the `libref.so` beside the plugin. Forty-seven rows carry tune axes (see
 [Tunable params](#tunable-params)); the rest are single-implementation.
 
 There are two int8 activation rows because the reference has two ops and they are not
@@ -84,7 +85,7 @@ in libr3d where a store address carries a permutation.
 ## Tunable params
 
 A row's tune axes are `RAD_P_INT` parameters the engine's `rad-tune` walks and the selftest
-checks (each default among its ascending values). An axis value the kernel cannot serve is
+checks (each default among its values, listed monotone either way). An axis value the kernel cannot serve is
 refused by the launcher, not clamped. `rad-tune` merges its findings into the tune cache keyed by
 machine, so a row's shipped number is the tuned default for the part; `rad-kbench --all-rows`
 measures the arms a tuned default never reaches.
@@ -553,7 +554,7 @@ rather than a link failure, and runs five gates:
   tested here.
 * **The table:** unique names, a launch on every row, an `init` with a `fini`, the device domain,
   prose on every row, a schema for every `op`, every constraint key a declared parameter, each
-  tunable's default among its ascending values, and the layout pair rule.
+  tunable's default among its values, and the layout pair rule.
 * **Band reachability:** every constraint a row puts on an optional parameter is listed. It is not
   an error (it is how a row says it serves only the form that states the parameter), but it must be
   a deliberate choice.

@@ -215,6 +215,11 @@ static void check_table() {
         else {
             for (int c = 0; c < k->n_constraints; ++c) {
                 const RadConstraint& x = k->constraints[c];
+                /* A "device." key is not a parameter: it is matched against the machine
+                 * (rad_types.h, RAD_DEVICE_FACT_PREFIX), as libhalo's and libr4d's loops do. */
+                if (x.key &&
+                    !std::strncmp(x.key, RAD_DEVICE_FACT_PREFIX, std::strlen(RAD_DEVICE_FACT_PREFIX)))
+                    continue;
                 const RadParamSpec* p = find_param(s, x.key);
                 if (!p) {
                     fail("row '%s' constrains '%s', not a parameter of '%s'", k->name,
@@ -249,15 +254,20 @@ static void check_table() {
                 fail("row '%s' axis %d is empty", k->name, t);
                 continue;
             }
-            bool has_default = false;
+            bool has_default = false, asc = true, desc = true;
             for (int v = 0; v < a.n_values; ++v) {
-                if (v && a.values[v] <= a.values[v - 1])
-                    fail("row '%s' axis '%s' values are not ascending", k->name, a.key);
+                /* Distinct and monotone either way: libhalo's ar_rmsnorm_quant_i8_4rank `tail` axis is
+                 * {1, 0} on purpose (the two-shot first, the one-shot as the fallback), and the
+                 * engine picks a value by linear scan (core/plugin/select.cpp), not by order. */
+                if (v && a.values[v] <= a.values[v - 1]) asc = false;
+                if (v && a.values[v] >= a.values[v - 1]) desc = false;
                 if (a.values[v] == a.deflt) has_default = true;
             }
             if (!has_default)
                 fail("row '%s' axis '%s' defaults to %lld, which is not one of its values",
                      k->name, a.key, (long long)a.deflt);
+            if (!asc && !desc)
+                fail("row '%s' axis '%s' values are not monotone either way", k->name, a.key);
             if (!a.doc || !*a.doc) fail("row '%s' axis '%s' has no description", k->name, a.key);
         }
     }
