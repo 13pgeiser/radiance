@@ -41,6 +41,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 
 | Template | Releases |
 |---|---|
+| `meteor` | chiranko PKU-KCL-Meteor-v1.5-0.8B / 2B (f32 readout, text only) |
 | `glide` | fastino GLiDE-0.8B / 2B; pictures as image parts of the state (27B ships the tower) |
 | `glide` | fastino GLiDE-9B / 27B, with the `midloop` recurrent depth |
 
