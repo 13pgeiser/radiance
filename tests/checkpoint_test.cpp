@@ -10,6 +10,7 @@
 #include "gguf_writer.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
+#include "format/recipe.h"
 #include "../libquant/lq_ggml_planes.h"
 #include "../libquant/lq_ggml_dequant.h"
 #include "rad_plugin.h"
@@ -20,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -5225,4 +5228,158 @@ TEST(add_lora_bounded_ram_zero_owned_retention) {
         }
     }
     CHECK_EQ(ck.owned_bytes(), (size_t)0);
+}
+
+TEST(qwen_image_edit_2511_iq4r_v4_recipe_matches_all_blocks_and_keeps_bf16) {
+    std::string rpath = __FILE__;
+    rpath = rpath.substr(0, rpath.find_last_of('/')) +
+            "/../data/recipes/qwen-image-edit-2511-iq4r-v4.recipe";
+    std::ifstream in(rpath);
+    if (!in.is_open() && !rpath.empty() && rpath[0] != '/') in.open("../" + rpath);
+    REQUIRE(in.is_open());
+    std::stringstream ss;
+    ss << in.rdbuf();
+
+    const char* old_calib = std::getenv("CALIB");
+    const bool had_calib = old_calib != nullptr;
+    const std::string saved_calib = had_calib ? old_calib : "";
+    setenv("CALIB", "/tmp/calib_dummy", 1);
+
+    Recipe r;
+    std::string why;
+    const int rc = r.add_text(ss.str(), "qwen-image-edit-2511-iq4r-v4.recipe", &why);
+    if (had_calib) setenv("CALIB", saved_calib.c_str(), 1);
+    else unsetenv("CALIB");
+    if (rc != RAD_OK) std::fprintf(stderr, "recipe err: %s\n", why.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+
+    auto has_opt = [](const RecipeRule* rule, const char* k, const char* v) {
+        for (const auto& [ok, ov] : rule->options)
+            if (ok == k && ov == v) return true;
+        return false;
+    };
+
+    /* 60 DiT blocks */
+    for (int l = 0; l < 60; ++l) {
+        const std::string pfx = "dit.blk." + std::to_string(l) + ".";
+        const bool outer = (l < 10) || (l >= 40);
+        const char* band_codes = outer ? "u5" : "u4";
+        for (const char* out_name : { "to_out.weight", "to_add_out.weight" }) {
+            const RecipeRule* m = r.match(pfx + out_name);
+            REQUIRE(m != nullptr);
+            CHECK_EQ(m->quantizer, std::string("gptq"));
+            CHECK(has_opt(m, "codes", "u5"));
+            CHECK(has_opt(m, "group", "128"));
+            CHECK(has_opt(m, "scale", "bf16"));
+            CHECK(has_opt(m, "dyn", "1"));
+            CHECK(!has_opt(m, "tcq_order", "1"));
+        }
+        for (const char* down_name : { "img_mlp_out.weight", "txt_mlp_out.weight" }) {
+            const RecipeRule* m = r.match(pfx + down_name);
+            REQUIRE(m != nullptr);
+            CHECK_EQ(m->quantizer, std::string("gptq"));
+            CHECK(has_opt(m, "codes", "u5"));
+            CHECK(has_opt(m, "block", "1x*"));
+            CHECK(has_opt(m, "scale", "f32"));
+            CHECK(has_opt(m, "tcq_order", "1"));
+            CHECK(!has_opt(m, "dyn", "1"));
+        }
+        for (const char* b_name : { "img_qkv.weight", "txt_qkv.weight",
+                                    "img_mlp_in.weight", "txt_mlp_in.weight",
+                                    "img_mod.weight", "txt_mod.weight" }) {
+            const RecipeRule* m = r.match(pfx + b_name);
+            REQUIRE(m != nullptr);
+            CHECK_EQ(m->quantizer, std::string("gptq"));
+            CHECK(has_opt(m, "codes", band_codes));
+            CHECK(has_opt(m, "block", "1x*"));
+            CHECK(has_opt(m, "scale", "f32"));
+            CHECK(has_opt(m, "tcq_order", "1"));
+            CHECK(!has_opt(m, "dyn", "1"));
+        }
+    }
+
+    /* 28 LM blocks */
+    for (int l = 0; l < 28; ++l) {
+        const std::string pfx = "te.blk." + std::to_string(l) + ".";
+        const bool outer = (l < 4) || (l >= 20);
+        const char* band_codes = outer ? "u5" : "u4";
+        {
+            const RecipeRule* m = r.match(pfx + "attn_output.weight");
+            REQUIRE(m != nullptr);
+            CHECK(has_opt(m, "codes", "u5"));
+            CHECK(has_opt(m, "group", "128"));
+            CHECK(has_opt(m, "dyn", "1"));
+        }
+        {
+            const RecipeRule* m = r.match(pfx + "ffn_down.weight");
+            REQUIRE(m != nullptr);
+            CHECK(has_opt(m, "codes", "u5"));
+            CHECK(has_opt(m, "tcq_order", "1"));
+        }
+        for (const char* b_name : { "attn_qkv.weight", "ffn_gate_up.weight" }) {
+            const RecipeRule* m = r.match(pfx + b_name);
+            REQUIRE(m != nullptr);
+            CHECK(has_opt(m, "codes", band_codes));
+            CHECK(has_opt(m, "tcq_order", "1"));
+        }
+    }
+
+    /* VAE cast to BF16 */
+    {
+        const RecipeRule* m = r.match("vae.decoder.conv_in.weight");
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("cast"));
+        CHECK(has_opt(m, "dtype", "bf16"));
+    }
+
+    /* Kept BF16 weights remain unmatched */
+    for (const char* kept : {
+             "vit.patch_embed.proj.weight",
+             "vit.blocks.0.attn.qkv.weight",
+             "vit.merger.mlp.0.weight",
+             "te.token_embd.weight",
+             "te.output_norm.weight",
+             "te.blk.0.attn_norm.weight",
+             "te.blk.0.attn_qkv.bias",
+             "dit.img_in.weight",
+             "dit.txt_in.weight",
+             "dit.txt_norm.weight",
+             "dit.time_text_embed.timestep_embedder.linear_1.weight",
+             "dit.norm_out.linear.weight",
+             "dit.proj_out.weight",
+             "dit.blk.0.img_mod.bias",
+             "dit.blk.0.txt_mod.bias",
+         }) {
+        CHECK(r.match(kept) == nullptr);
+    }
+}
+
+
+TEST(rad_map_pad_resolves_model_prefix_fallback) {
+    const std::string dir = write_checkpoint(
+        { bf16("model.visual.blocks.0.mlp.gate_proj.weight", { 3, 4 }, 1.0f) },
+        kConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+
+    Program prog;
+    RadNameMap m = map("vit.blocks.0.mlp.gate_proj.weight", RAD_MAP_PAD,
+                       { "visual.blocks.0.mlp.gate_proj.weight",
+                         "model.visual.blocks.0.mlp.gate_proj.weight" },
+                       {}, 0);
+    m.src_rows[0] = 5;
+    prog.name_map.push_back(m);
+
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "vit.blocks.0.mlp.gate_proj.weight", false, &w, &why), RAD_OK);
+    CHECK(w.padded);
+    CHECK_EQ(w.shape[0], 5);
+    CHECK_EQ(w.shape[1], 4);
+    std::vector<float> rows(5 * 4, -1.0f);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 5, rows.data(), &why), RAD_OK);
+    CHECK(rows[0] != 0.0f);
+    for (int64_t r = 3; r < 5; ++r)
+        for (int64_t c = 0; c < 4; ++c)
+            CHECK_EQ(rows[(size_t)(r * 4 + c)], 0.0f);
 }

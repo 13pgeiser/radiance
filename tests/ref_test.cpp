@@ -2462,7 +2462,7 @@ TEST(op_vocabulary) {
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
-        "rms_mod", "flow_x0_step", "flow_res_multistep", "patch_unfold",
+        "rms_mod", "rms_mod_had_quant_i8g", "flow_x0_step", "flow_res_multistep", "patch_unfold",
         "vtile_gather",
         "vtile_stitch", "grid_pos3", "snake_aa",
         /* Its step-distilled form's video sparse attention: the tile selection and the
@@ -9472,6 +9472,44 @@ TEST(flow_euler_guides_previews_and_repaints_as_stated) {
     CHECK_EQ(state.at(8), 7.0f); CHECK_EQ(state.at(9), 8.0f);
 }
 
+/* flow_euler with renorm=1 rescales guided comb velocity to ||v_cond||_2 per token row, leaves
+ * unguided rows unchanged, and refuses invalid renorm values with RAD_E_INVAL. */
+TEST(flow_euler_renorm_rescales_guided_velocity_to_cond_norm) {
+    const int64_t n = 2, st = 2;
+    T v(RAD_BF16, {3, n}); v.f({1, 2, 0.5f, 0.5f, 4, -4});
+    T sg(RAD_F32, {3}); sg.f({1, 1, 1});
+    T sgn(RAD_F32, {3}); sgn.f({0.5f, 0.5f, 0});
+    T cfg(RAD_F32, {3}); cfg.f({3, 1, 1});
+    T pair(RAD_I32, {3}); pair.n({1, -2, -1});
+    T lane(RAD_I32, {3}); lane.n({0, 1, 2});
+    T fl(RAD_I32, {3}); fl.n({4, 0, 2});
+    T sd(RAD_U32, {3, 2}); sd.n({1, 2, 3, 4, 5, 6});
+    T cu(RAD_I32, {4}); cu.n({0, 1, 2, 3});
+    T inp(RAD_BF16, {3 * st, n}); inp.f({0, 0, 0, 0, 0, 0, 0, 0, 7, 8, 0, 0});
+    T mask(RAD_F32, {3 * st}); mask.f({1, 1, 1, 1, 0, 1});
+    T state(RAD_BF16, {3 * st, n}); state.f({2, 2, 0, 0, 3, 3, 0, 0, 1, 1, 0, 0});
+    T prev(RAD_BF16, {3 * st, n});
+    A a; a.t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(sd).t(cu).t(inp).t(mask).t(state)
+          .t(prev).i("M", 3).i("n", n).i("stride", st).s("dtype", "bf16").i("renorm", 1);
+    CHECK_OK(run("flow_euler", a));
+    /* Entry 0: v_cond = [1, 2], ||v_cond||_2 = sqrt(5); comb = [2, 5], ||comb||_2 = sqrt(29).
+     * Scaled v' = [2, 5] * sqrt(5 / 29), preview = 2 - v', x' = 2 - 0.5 * v'. */
+    const float sc = std::sqrt(5.0f) / std::sqrt(29.0f);
+    const float v0 = rad_bf16_to_f32(rad_f32_to_bf16(2.0f * sc));
+    const float v1 = rad_bf16_to_f32(rad_f32_to_bf16(5.0f * sc));
+    CHECK_EQ(prev.at(0), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - v0)));
+    CHECK_EQ(prev.at(1), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - v1)));
+    CHECK_EQ(state.at(0), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - 0.5f * v0)));
+    CHECK_EQ(state.at(1), rad_bf16_to_f32(rad_f32_to_bf16(2.0f - 0.5f * v1)));
+    /* Entry 1's lane is unchanged; entry 2's kept row is its source. */
+    CHECK_EQ(state.at(4), 3.0f); CHECK_EQ(state.at(5), 3.0f);
+    CHECK_EQ(state.at(8), 7.0f); CHECK_EQ(state.at(9), 8.0f);
+
+    A bad; bad.t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(sd).t(cu).t(inp).t(mask).t(state)
+              .t(prev).i("M", 3).i("n", n).i("stride", st).s("dtype", "bf16").i("renorm", 2);
+    CHECK_EQ(run("flow_euler", bad), (int)RAD_E_INVAL);
+}
+
 /* kd_input: entry 0's first step fills its lane with the seed's stream times sqrt(1 + sigma^2)
  * and writes x / sqrt(sigma^2 + 1) to its rows and its pair's (entry 1, pair -2, writes nothing of
  * its own); entry 2 reads its lane as it is. */
@@ -10016,6 +10054,77 @@ TEST(rms_mod_column_map_redirects_sequences_to_table_columns) {
     T cms(RAD_I32, {1}); cms.n({1});
     CHECK_EQ(run("rms_mod", A().t(y).t(gA).t(sA).t(w).t(cu).t(x4).t(z4).t(cms).i("M", 3).i("n", 2).d("eps", 0)
           .i("gated", 1).s("dtype", "bf16")), RAD_E_SHAPE);
+}
+
+TEST(rms_mod_had_quant_i8g_layer_norm_and_colmap) {
+    /* LayerNorm (w == nullptr) + 128-wide FWHT + int8 group quantisation + colmap, comparing
+     * against rms_mod + had_quant_act_i8g (also with optional z omitted). */
+    constexpr int64_t M = 3, n = 128, grp = 128;
+    T y(RAD_BF16, {M, n});
+    T g(RAD_BF16, {2, n});
+    T s(RAD_BF16, {2, 2 * n});
+    T cu(RAD_I32, {3}); cu.n({0, 1, 3});
+    T cm(RAD_I32, {2}); cm.n({1, 0});
+    T x1(RAD_BF16, {M, n});
+    T x2(RAD_BF16, {M, n});
+    std::vector<float> yv_v(M * n), xv_v(M * n), gv_v(2 * n), sv_v(4 * n);
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t c = 0; c < n; ++c) {
+            yv_v[r * n + c] = (float)((c % 7) - 3) * 0.25f;
+            xv_v[r * n + c] = (float)(((r * 13 + c) % 11) - 5) * 0.5f;
+        }
+    for (int64_t seq = 0; seq < 2; ++seq)
+        for (int64_t c = 0; c < n; ++c) {
+            gv_v[seq * n + c] = seq == 0 ? 0.5f : 0.25f;
+            sv_v[seq * 2 * n + c] = seq == 0 ? 0.125f : -0.25f;
+            sv_v[seq * 2 * n + n + c] = seq == 0 ? 0.5f : 0.25f;
+        }
+    y.f(yv_v); x1.f(xv_v); x2.f(xv_v); g.f(gv_v); s.f(sv_v);
+
+    T z_ref(RAD_BF16, {M, n}), z_fused(RAD_BF16, {M, n});
+    A a_rms;
+    a_rms.t(y).t(g).t(s).tnull().t(cu).t(x1).t(z_ref).t(cm)
+         .i("M", M).i("n", n).d("eps", 1e-6).i("gated", 1).s("dtype", "bf16").s("norm", "layer");
+    CHECK_OK(run("rms_mod", a_rms));
+
+    T q_ref(RAD_I8, {M, n}), sc_ref(RAD_F32, {M, n / grp});
+    A a_hq;
+    a_hq.t(z_ref).t(q_ref).t(sc_ref).i("M", M).i("n", n).i("group", grp).s("dtype", "bf16");
+    CHECK_OK(run("had_quant_act_i8g", a_hq));
+
+    T q_fused(RAD_I8, {M, n}), sc_fused(RAD_F32, {M, n / grp});
+    A a_fused;
+    a_fused.t(y).t(g).t(s).tnull().t(cu).t(x2).t(q_fused).t(sc_fused).t(z_fused).t(cm)
+           .i("M", M).i("n", n).d("eps", 1e-6).i("group", grp).i("gated", 1)
+           .s("dtype", "bf16").s("norm", "layer");
+    CHECK_OK(run("rms_mod_had_quant_i8g", a_fused));
+
+    CHECK(x1.mem == x2.mem);
+    CHECK(z_ref.mem == z_fused.mem);
+    CHECK(q_ref.mem == q_fused.mem);
+    CHECK(sc_ref.mem == sc_fused.mem);
+
+    /* Optional z omitted, ungated, norm="layer". */
+    T q_noz(RAD_I8, {M, n}), sc_noz(RAD_F32, {M, n / grp});
+    A a_noz;
+    a_noz.tnull().tnull().t(s).tnull().t(cu).t(x2).t(q_noz).t(sc_noz).tnull().t(cm)
+         .i("M", M).i("n", n).d("eps", 1e-6).i("group", grp).i("gated", 0)
+         .s("dtype", "bf16").s("norm", "layer");
+    CHECK_OK(run("rms_mod_had_quant_i8g", a_noz));
+}
+
+TEST(rms_mod_had_quant_i8g_rejects_non_i8_output) {
+    constexpr int64_t M = 2, n = 128, grp = 128;
+    T s(RAD_BF16, {1, 2 * n});
+    T cu(RAD_I32, {2}); cu.n({0, M});
+    T x(RAD_BF16, {M, n});
+    T q_fp8(RAD_F8E4M3, {M, n});
+    T sc(RAD_F32, {M, n / grp});
+    A a;
+    a.tnull().tnull().t(s).tnull().t(cu).t(x).t(q_fp8).t(sc).tnull().tnull()
+     .i("M", M).i("n", n).d("eps", 1e-6).i("group", grp).i("gated", 0)
+     .s("dtype", "bf16").s("norm", "layer");
+    CHECK_EQ(run("rms_mod_had_quant_i8g", a), (int)RAD_E_DTYPE);
 }
 
 /* flow_x0_step in f32 steps: st = 1 - 0.3f, r = 0.4f / 0.7f, d = x + st v, x' = r x + (1 - r) d.
@@ -13324,6 +13433,7 @@ std::vector<Geo> geometries() {
         G("lane_store", "M", 4, a.i("M", R).i("n", 8).i("stride", 8).s("dtype", "bf16")),
         G("randn_lanes", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
+        G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16").i("renorm", 1)),
         G("kd_input", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("dtype", "bf16")),
         G("kd_step", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("pred", "eps")
                              .s("dtype", "bf16")),
@@ -13418,6 +13528,8 @@ std::vector<Geo> geometries() {
         G("frame_store", "M", 2, a.i("M", R).i("n_codes", 4).i("stride", 6).i("rep", 2)
                                  .i("skip", 0)),
         G("rms_mod", "M", 4, a.i("M", R).i("n", 8).d("eps", 1e-6).i("gated", 1).s("dtype", "bf16")),
+        G("rms_mod_had_quant_i8g", "M", 4, a.i("M", R).i("n", 256).d("eps", 1e-6).i("group", 128)
+                                            .i("gated", 1).s("dtype", "bf16").s("norm", "layer")),
         G("flow_x0_step", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("flow_res_multistep", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("patch_unfold", "M", 32, a.i("M", R).i("C", 3).i("pt", 1).i("ph", 2).i("pw", 2)

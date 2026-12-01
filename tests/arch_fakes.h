@@ -74,6 +74,7 @@ struct RecMap {
     std::vector<std::string> src;
     int                      concat_dim = 0;
     std::vector<int>         src_index;   /* RadNameMap::src_index, one per source */
+    std::vector<int64_t>     src_rows;    /* RadNameMap::src_rows, one per source */
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
                   bool dense = false; size_t decl_op = 0; };
@@ -201,6 +202,9 @@ struct RadCtx {
     std::vector<SnapRec>  snaps;     /* rad_ckpt_snap calls */
     /* kv_stage_next: after which issue index the next layer's copy was handed over. */
     std::vector<StageRec> stages_next;
+    struct RecCopyData { size_t at; rad_buf buf; std::vector<uint8_t> data; };
+    bool                     capture_copies = false;
+    std::vector<RecCopyData> copy_data;
 };
 
 /* -------------------------------------------------------------------- the declare-side ABI */
@@ -230,6 +234,9 @@ extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncodin
     return RAD_E_NOTFOUND;
 }
 extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {
+    if (!b || !name || !d) return RAD_NULL_HANDLE;
+    for (const auto& existing : b->bufs)
+        if (existing.name == name) return RAD_NULL_HANDLE;
     b->bufs.push_back({name, *d});
     return (rad_buf)b->bufs.size();
 }
@@ -332,6 +339,7 @@ extern "C" int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
     for (int i = 0; i < m->n_src; ++i) {
         r.src.push_back(m->src[i]);
         r.src_index.push_back(m->src_index[i]);
+        r.src_rows.push_back(m->src_rows[i]);
     }
     b->maps.push_back(r);
     return RAD_OK;
@@ -705,11 +713,17 @@ extern "C" void  rad_dev_free(void* p, int kind) { if (kind == RAD_MEM_HOST_PINN
 /* The device copies: nothing is copied. One into a buffer on a step's stream is recorded as a
  * write of that buffer before the next issue (RadCtx::copies). */
 extern "C" int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
-    (void)src; (void)bytes;
     RadCtx* c = (RadCtx*)s;
-    if (c && c->b)
-        if (const rad_buf h = fake_buf_of(dst, c->b->bufs.size()))
+    if (c && c->b) {
+        if (const rad_buf h = fake_buf_of(dst, c->b->bufs.size())) {
             c->copies.push_back({ c->issues.size(), h });
+            if (c->capture_copies && src && bytes > 0 &&
+                ((uintptr_t)src & (kFakeBufTag | kFakeWeightTag)) == 0) {
+                const uint8_t* p = (const uint8_t*)src;
+                c->copy_data.push_back({ c->issues.size(), h, std::vector<uint8_t>(p, p + (size_t)bytes) });
+            }
+        }
+    }
     return RAD_OK;
 }
 /* The pitched copy: recorded exactly as the 1-D one (its destination's first byte names the

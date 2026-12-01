@@ -1377,7 +1377,9 @@ static int attn_dense_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
      * picks `gqa` query heads over one KV head, the smallest geometry exercising the grouping. */
     const int64_t nh = gqa, kvh = 1;
     const uint32_t D = act_dt(p, n_p);
-    const int64_t S = n_seq_of(p, n_p);
+    const int64_t msl = GD("max_seqlen", 0);
+    int64_t S = n_seq_of(p, n_p);
+    if (msl > 0) S = std::max<int64_t>(S, (M + msl - 1) / msl);
 
     Opd o;
     o.t(D, { M, nh, hd }).t(D, { M, kvh, hd }).t(D, { M, kvh, hd });
@@ -1398,7 +1400,9 @@ SHAPE_FN(attn_cross) {
     if (M <= 0 || hd <= 0 || gqa <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nh = gqa, kvh = 1;
     const uint32_t D = act_dt(p, n_p);
-    const int64_t S = n_seq_of(p, n_p);
+    const int64_t msl = GD("max_seqlen", 0);
+    int64_t S = n_seq_of(p, n_p);
+    if (msl > 0) S = std::max<int64_t>(S, (M + msl - 1) / msl);
 
     /* As many key rows as query rows, each side bounded by its own [0, ..., T]. */
     return Opd().t(D, { M, nh, hd }).t(D, { M, kvh, hd }).t(D, { M, kvh, hd }).cu(S).cu(S)
@@ -2579,6 +2583,22 @@ SHAPE_FN(rms_mod) {
     else                                     o.t(D, { n });  /* w */
     return o.cu(1).t(D, { M, n }).t(D, { M, n }).skip().finish("rms_mod", operand, out);
 }
+SHAPE_FN(rms_mod_had_quant_i8g) {
+    const int64_t M = G("M"), n = G("n"), grp = G("group");
+    if (M <= 0 || n <= 0 || grp <= 0 || (grp & (grp - 1)) || n % grp) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    if (G("gated")) {
+        o.t(D, { M, n }).t(D, { 1, n });
+    } else o.skip(2);
+    o.t(D, { 1, 2 * n });                                     /* s: [shift | scale] */
+    const char* nk = gs(p, n_p, "norm");
+    if (nk && (std::strcmp(nk, "layer") == 0 || std::strcmp(nk, "none") == 0)) o.skip();  /* w */
+    else                                     o.t(D, { n });  /* w */
+    return o.cu(1).t(D, { M, n }).t((uint32_t)RAD_I8, { M, n })
+        .t((uint32_t)RAD_F32, { M, scale_groups(n, grp) }).t(D, { M, n }).skip()
+        .finish("rms_mod_had_quant_i8g", operand, out);
+}
 /* The sampler's three scalars in (0, 1), the state f32. */
 SHAPE_FN(flow_x0_step) {
     const int64_t M = G("M"), n = G("n");
@@ -2652,7 +2672,9 @@ static bool lane_pair_geom(const RadParam* p, int n_p, int64_t* M, int64_t* n, i
 
 SHAPE_FN(flow_euler) {
     int64_t M, n, st, S;
-    if (!lane_pair_geom(p, n_p, &M, &n, &st, &S)) return RAD_E_UNSUPPORTED;
+    const int64_t renorm = GD("renorm", 0);
+    if (!lane_pair_geom(p, n_p, &M, &n, &st, &S) || (renorm != 0 && renorm != 1))
+        return RAD_E_UNSUPPORTED;
     return Opd().bf16({ M, n }).f32({ S }).f32({ S }).f32({ S }).idx({ S }, S)
         .idx_u({ S }, REF_LANES).idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30).cu(S)
         .bf16({ REF_LANES * st, n }).f32({ REF_LANES * st }).bf16({ REF_LANES * st, n })

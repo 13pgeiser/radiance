@@ -215,6 +215,9 @@ struct QuantAct {
     /* `r0`/`rows` narrow it to a row range: in a mixed step only the prefill rows need the
      * standalone quantiser, since the recurrent path quantises in its epilogue. */
     void step(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
+    /* Like step(), but explicitly ranges by `rows` via RAD_ISSUE_N for sub-batch streams where
+     * `rows` differs from `batch->n_tok` (e.g. DiT timestep/stream quantisers). */
+    void step_n(RadCtx* c, int64_t T, int64_t r0 = 0, int64_t rows = 0) const;
 };
 
 inline int QuantAct::declare(RadBuilder* b, const Geom& g, const ActQ& act, int64_t width) {
@@ -237,6 +240,13 @@ inline void QuantAct::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const
     if (rows <= 0) rows = T - r0;
     RAD_ISSUE(c, op, brow_slice(a.x, r0, rows, n), brow_slice(a.cq(), r0, rows, n),
               brow_slice(a.cs(), r0, rows, n / a.cg()));
+}
+
+inline void QuantAct::step_n(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
+    if (!op) return;
+    if (rows <= 0) rows = T - r0;
+    RAD_ISSUE_N(c, op, rows, brow_slice(a.x, r0, rows, n), brow_slice(a.cq(), r0, rows, n),
+                brow_slice(a.cs(), r0, rows, n / a.cg()));
 }
 
 /* ================================== the quantiser folded into the op that produces the row

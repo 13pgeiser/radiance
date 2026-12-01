@@ -1201,6 +1201,14 @@ typedef struct RadGeneratorDecl {
      * shift/(train_steps + shift - 1), so the last sigma is the same for every step count.
      * Read only by the linspace path: ignored with `n_sigmas`, `sigma_grid` and a fixed `sigmas`. */
     double      sigma_lower;
+
+    /* ---- appended for dual-resolution conditioning + edit drop prefix (ABI 48) */
+    /* When > 0, reference pictures are resized to `ref_area` for the generator's VAE encoder and
+     * separately to `vit_ref_area` (with `refs_fit_output = false`) for the vision tower. 0: reuse
+     * the VAE resize / default path. */
+    int64_t     vit_ref_area;
+    /* Optional system turn dropped from edit prompts (`drop_prefix` remains the T2I prefix). */
+    const char* drop_prefix_edit;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's

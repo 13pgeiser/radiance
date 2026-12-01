@@ -2066,6 +2066,41 @@ void gen_cases(std::vector<Hand>& hs) {
                 .df(dt, { 24, n }, 223, true).df(dt, { 24, n }, 224, true).pi("M", 17).pi("n", n)
                 .pi("stride", 6).ps("dtype", dn);
         }
+        for (const int64_t n : { 64, 37 }) {
+            static const uint32_t kSeeds[8] = { 3u, 0u, 4u, 0u, 5u, 9u, 0xfffffffeu, 2u };
+            Hand h(("guided renorm 1, parked, repainted, previewed, n " + std::to_string(n) + sfx).c_str(),
+                   "flow_euler", 0.0);
+            h.dense(dt, { 17, n }, hfill(221))
+             .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.8f - 0.1f * (float)i; })
+             .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.55f - 0.1f * (float)i; })
+             .dense(RAD_F32, { 4 }, [](int64_t) { return 3.5f; })
+             .idx({ 1, -2, -1, -1 })
+             .idx({ 0, 1, 2, 3 })
+             .idx({ 6, 0, 2, 0 })
+             .raw(RAD_U32, { 8 }, kSeeds)
+             .idx({ 0, 5, 10, 13, 17 })
+             .dense(dt, { 24, n }, hfill(222))
+             .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
+             .dense(dt, { 24, n }, hfill(223), true)
+             .dense(dt, { 24, n }, hfill(224), true)
+             .pi("M", 17).pi("n", n).pi("stride", 6).ps("dtype", dn).pi("renorm", 1);
+            hs.push_back(std::move(h));
+        }
+        {
+            Hand h(("non-i8 q refused" + sfx).c_str(), "rms_mod_had_quant_i8g", 0.0);
+            h.none().none()
+             .dense(dt, { 1, 256 }, hfill(231))
+             .none()
+             .idx({ 0, 2 })
+             .dense(dt, { 2, 128 }, hfill(232))
+             .dense(RAD_F8E4M3, { 2, 128 }, hfill(233), true)
+             .dense(RAD_F32, { 2, 1 }, hfill(234), true)
+             .none().none()
+             .pi("M", 2).pi("n", 128).pf("eps", 1e-6).pi("group", 128).pi("gated", 0)
+             .ps("dtype", dn).ps("norm", "layer")
+             .refuses(RAD_E_DTYPE);
+            hs.push_back(std::move(h));
+        }
         {
             /* The k-diffusion input: entry 0 a first step guided against entry 1 (pair -2, which
              * only its positive entry writes), entry 2 a later step, unguided, in lane 3. */

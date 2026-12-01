@@ -973,6 +973,8 @@ std::vector<Case> build_cases() {
         add("randn_lanes", { HI("M", 24), HI("n", 64), HI("stride", 16), HI("n_seq", 2),
                              HS("dtype", dt) });
         add("flow_euler",  { HI("M", 24), HI("n", 64), HI("stride", 16), HS("dtype", dt) });
+        add("flow_euler",  { HI("M", 24), HI("n", 64), HI("stride", 16), HS("dtype", dt),
+                             HI("renorm", 1) });
         add("kd_input", { HI("M", 24), HI("n", 4), HI("stride", 16), HS("dtype", dt) });
         for (const char* pred : { "eps", "v" })
             add("kd_step", { HI("M", 24), HI("n", 4), HI("stride", 16), HS("pred", pred),
@@ -1058,6 +1060,9 @@ std::vector<Case> build_cases() {
             /* A LayerNorm without a gain (FLUX's). */
             add("rms_mod", { HI("M", 7), HI("n", 645), HF("eps", 1e-6), HI("gated", gated),
                              HS("dtype", dt), HS("norm", "layer") });
+            add("rms_mod_had_quant_i8g", { HI("M", 5), HI("n", 256), HF("eps", 1e-6),
+                                           HI("group", 128), HI("gated", gated),
+                                           HS("dtype", dt), HS("norm", "layer") });
         }
         add("flow_x0_step", { HI("M", 9), HI("n", 645), HS("dtype", dt) });
         for (int pt : { 1, 4 })

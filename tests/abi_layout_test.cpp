@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 47 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 47, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 48 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 48, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -258,10 +258,13 @@ TEST(the_reference_fields_are_appended_past_the_generator_batchs_end) {
     CHECK_EQ(sizeof(RadGenBatch), (size_t)424);
 }
 
-/* ABI 45: a schedule's own lower bound sits past the generator declaration's old end. */
+/* ABI 45/48: a schedule's own lower bound sits past the generator declaration's old end,
+ * followed by the dual-resolution vision reference area and edit drop prefix. */
 TEST(the_schedule_lower_bound_is_appended_past_the_generator_declarations_end) {
     CHECK_EQ(offsetof(RadGeneratorDecl, sigma_lower), (size_t)376);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)384);
+    CHECK_EQ(offsetof(RadGeneratorDecl, vit_ref_area), (size_t)384);
+    CHECK_EQ(offsetof(RadGeneratorDecl, drop_prefix_edit), (size_t)392);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)400);
 }
 
 RAD_TEST_MAIN()

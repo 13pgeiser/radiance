@@ -88,6 +88,31 @@ inline bool dbg_resid_on() {
     return on;
 }
 
+/* True when RADIANCE_DUMP_BUF explicitly asks for `name` (exact or trailing `.scope`, optional
+ * `:rows` stripped). Used by declare() to promote a handful of probe-target buffers to
+ * RAD_BUF_PERSIST only during dump capture (0 B overhead otherwise). Dynamic getenv so unit
+ * tests can toggle RADIANCE_DUMP_BUF without restart. */
+inline bool probe_buf_wants(const char* name) {
+    const char* names = std::getenv("RADIANCE_DUMP_BUF");
+    if (!names || !*names || !name || !*name) return false;
+    const std::string target(name);
+    for (const char* s = names; *s; ) {
+        const char* e = s;
+        while (*e && *e != ',') ++e;
+        std::string want(s, (size_t)(e - s));
+        s = *e ? e + 1 : e;
+        if (const size_t colon = want.find(':'); colon != std::string::npos) {
+            want.resize(colon);
+        }
+        if (want.empty() || target.size() < want.size()) continue;
+        if (target.compare(target.size() - want.size(), want.size(), want) == 0 &&
+            (target.size() == want.size() || target[target.size() - want.size() - 1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* True the first time any rank thread reaches (layer, site), so a probe prints each once. */
 inline bool dbg_first(int layer, const char* site) {
     static std::mutex mu;
@@ -615,6 +640,19 @@ inline int map_pad(RadBuilder* b, const char* declared, const char* src, int dim
     RadNameMap m = map_base(declared, RAD_MAP_PAD);
     m.n_src       = 1;
     m.src[0]      = src;
+    m.concat_dim  = dim;
+    m.src_rows[0] = target;
+    return rad_decl_name_map(b, &m);
+}
+
+/* A plain checkpoint tensor with an alternative source (first present wins), zero-padded at the
+ * tail of `dim` up to `target` elements. */
+inline int map_pad_alt(RadBuilder* b, const char* declared, const char* a, const char* c,
+                       int dim, int64_t target) {
+    RadNameMap m = map_base(declared, RAD_MAP_PAD);
+    m.n_src       = 2;
+    m.src[0]      = a;
+    m.src[1]      = c;
     m.concat_dim  = dim;
     m.src_rows[0] = target;
     return rad_decl_name_map(b, &m);

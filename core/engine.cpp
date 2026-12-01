@@ -4272,6 +4272,7 @@ int Engine::run_server() {
         in.tmpl_image = pg.gen_str.tmpl_image;
         in.tmpl_image_sep = pg.gen_str.tmpl_image_sep;
         in.drop_prefix = pg.gen_str.drop_prefix;
+        in.drop_prefix_edit = pg.gen_str.drop_prefix_edit;
         in.tmpl_transparent = pg.gen_str.tmpl_transparent;
         in.latent_scale = gd.latent_scale;
         in.size_multiple = gd.size_multiple;
@@ -4280,12 +4281,14 @@ int Engine::run_server() {
         /* Edits need the conditioning network to read pictures, unless only the generator's
          * own encoder reads them. */
         in.refs_encoder_only = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && in.tmpl_image.empty();
-        // A JOINT_STEP image template declares grounded vision plus latent references (Krea).
-        // Other JOINT_STEP generators keep their encoder-only reference preparation.
-        in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only;
+        // A JOINT_STEP image template declares grounded vision plus latent references (Krea)
+        // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
+        in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
+                             gd.vit_ref_area <= 0;
         in.max_refs = mm_proc || in.refs_encoder_only ? gd.max_refs : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
+        in.vit_ref_area = gd.vit_ref_area;
         in.default_width = gd.default_width;
         in.default_height = gd.default_height;
         in.default_steps = gd.default_steps;

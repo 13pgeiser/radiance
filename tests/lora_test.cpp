@@ -1072,6 +1072,52 @@ TEST(a_plain_gemm_over_a_transformed_weight_is_a_site) {
     CHECK_EQ(s.size(), (size_t)1);
 }
 
+/* Generator `gemm_nt_q` at `i8a8h` over an IQR trellis weight (e.g. `u4`/`u5` `fwht128`, as used
+ * by Qwen-Image-Edit-2511 IQR-V4) takes the exact same row-major `H128(x)` INT8 activation codes
+ * as `RAD_I8` `i8a8h` and must be accepted as an `fwht128_input` LoRA site. */
+TEST(generator_iqr_trellis_i8a8h_gemm_is_fwht128_lora_site) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = 1;
+    b.program().lora_roots.push_back({ "transformer.", { "" } });
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        if (name != "dit.blk.0.to_q.weight") return (int)RAD_E_NOTFOUND;
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_copy_str(e.transform, "fwht128");
+        e.n_planes = 2;
+        rad_enc_copy_str(e.plane[0].role, "codes");
+        e.plane[0].dtype = RAD_U4;
+        e.plane[0].kind = RAD_PLANE_TILED;
+        e.plane[0].block[0] = 1;
+        e.plane[0].block[1] = 1;
+        rad_enc_copy_str(e.plane[1].role, "scale");
+        e.plane[1].dtype = RAD_F32;
+        e.plane[1].kind = RAD_PLANE_TILED;
+        e.plane[1].block[0] = 1;
+        e.plane[1].block[1] = 0;
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    AR::map_copy(&b, "dit.blk.0.to_q.weight", "transformer.transformer_blocks.0.attn.to_q.weight");
+    RadWeightDecl d{};
+    d.dtype = RAD_U4; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+    const rad_weight wq = rad_decl_weight(&b, "dit.blk.0.to_q.weight", &d);
+    REQUIRE(wq);
+    REQUIRE(b.program().weights[wq].enc_known);
+    OpInfo op = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq }, { 2 }, true);
+    push_op(b, std::move(op));
+    const lora::TargetSet t{ "to_q" };
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)1);
+    CHECK(s[0].fwht128_input);
+}
+
 TEST(declare_refuses_a_model_that_does_not_generate_text) {
     const RadModelMeta meta = llama_meta();
     const RadBuildCtx ctx = ctx_for(0, 1);

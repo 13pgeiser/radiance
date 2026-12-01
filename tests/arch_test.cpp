@@ -15,6 +15,7 @@
 
 #include <array>
 #include <dlfcn.h>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -90,6 +91,8 @@ namespace llama_dense_fp8 = llama_fp8;
 #include "../arch/krea2/krea2.cpp"
 /* Inkling 2's loop backbone, for its DFlash2 drafter. */
 #include "../arch/inkling2/inkling2.cpp"
+/* Qwen-Image-Edit-2511: Qwen2.5-VL-7B + 60L Dual-Stream MMDiT + Wan 2.1 VAE. */
+#include "../arch/qwenimageeditplus/qwenimageeditplus.cpp"
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -17026,4 +17029,460 @@ TEST(inkling2_keys_mixed_passes_only_on_the_wmma_attention_path) {
     CHECK_EQ(key(RAD_PHASE_MIXED, 256, 8, 31), 0u);               /* the longest query under 32 */
     CHECK_EQ(key(RAD_PHASE_MIXED, 100, 8, 44), 0u);               /* under 16 rows a sequence */
     CHECK_EQ(inkling2::pass_key(nullptr), 0u);
+}
+
+namespace {
+
+MetaKV qwenimageeditplus_meta() {
+    RadModelMeta m{};
+    m.arch_id = "qwenimageeditplus";
+    m.name = "test-qwen-image-edit-plus";
+    m.quant = "";
+    m.n_layers = 2;
+    m.n_head = 7;
+    m.n_head_kv = 1;
+    m.head_dim = 128;
+    m.n_embd = m.n_head * m.head_dim; /* 896 */
+    m.n_ff = 256;
+    m.n_vocab = 152064;
+    m.n_ctx_train = 128000;
+    m.rms_eps = 1e-6f;
+    m.rope_theta = 1e6f;
+    m.rope_scale = 1.0f;
+    MetaKV k(m);
+    std::string mean, sd;
+    for (int i = 0; i < 16; ++i) {
+        mean += (i ? " " : "") + std::to_string(0.01 * i);
+        sd += (i ? " " : "") + std::to_string(1.0 + 0.01 * i);
+    }
+    k.set("text_config.rope_scaling.mrope_section", "16 24 24")
+     .set("vision_config.depth", "2")
+     .set("vision_config.hidden_size", "256")
+     .set("vision_config.intermediate_size", "512")
+     .set("vision_config.num_heads", "4")
+     .set("vision_config.patch_size", "14")
+     .set("vision_config.temporal_patch_size", "2")
+     .set("vision_config.spatial_merge_size", "2")
+     .set("vision_config.window_size", "112")
+     .set("vision_config.out_hidden_size", "896")
+     .set("transformer.num_layers", "2")
+     .set("transformer.attention_head_dim", "128")
+     .set("transformer.num_attention_heads", "2")
+     .set("transformer.intermediate_size", "512")
+     .set("transformer.in_channels", "64")
+     .set("transformer.axes_dims_rope", "16 56 56")
+     .set("pipeline.default_steps", "40")
+     .set("pipeline.default_cfg", "4.0")
+     .set("scheduler.shift", "1.0")
+     .set("scheduler.use_dynamic_shifting", "1")
+     .set("scheduler.time_shift_type", "exponential")
+     .set("scheduler.base_shift", "0.5")
+     .set("scheduler.max_shift", "0.9")
+     .set("scheduler.base_image_seq_len", "256")
+     .set("scheduler.max_image_seq_len", "8192")
+     .set("scheduler.shift_terminal", "0.02")
+     .set("vae.latents_mean", mean.c_str())
+     .set("vae.latents_std", sd.c_str());
+    return k;
+}
+
+}  /* namespace */
+
+TEST(qwenimageeditplus_probe_and_declare_wire_dual_res_vit_dual_stream_dit_and_renorm) {
+    MetaKV mk = qwenimageeditplus_meta();
+    RadArchProbe probe{};
+    probe.gen_max_pixels = 512 * 512;
+    probe.gen_max_refs = 2;
+    REQUIRE_EQ(qwenimageeditplus::probe(mk.meta(), &probe), RAD_OK);
+    CHECK_EQ(probe.gen_patches, 2 * qwenimageeditplus::kVitPatchesMax);
+    CHECK(probe.gen_rows > 2 * (1024 + 2 * 4000));
+
+    RadBuilder b;
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = probe.gen_max_pixels;
+    ctx.gen_max_refs = probe.gen_max_refs;
+    ctx.max_enc_patches = probe.gen_patches;
+    ctx.max_tok = 2048;
+    REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+    CHECK_EQ(b.generator_name, std::string("qwen-image-edit-plus"));
+    CHECK_EQ(b.generator.size_multiple, (int64_t)32);
+    CHECK_EQ(b.generator.latent_scale, (int64_t)16);
+    CHECK_EQ(b.generator.vit_ref_area, (int64_t)(384 * 384));
+    CHECK_EQ(b.generator.ref_area, (int64_t)(1024 * 1024));
+    CHECK_EQ(b.generator.default_steps, (int64_t)40);
+    CHECK_NEAR(b.generator.default_cfg, 4.0, 1e-6);
+    CHECK_EQ(b.generator.cfg_original, 0);
+    CHECK_NEAR(b.generator.shift_terminal, 0.02, 1e-6);
+    CHECK(b.generator.drop_prefix != nullptr && std::strlen(b.generator.drop_prefix) > 80);
+    CHECK(b.generator.drop_prefix_edit != nullptr && std::strlen(b.generator.drop_prefix_edit) > 180);
+    CHECK_EQ(std::string(b.generator.tmpl_image), std::string("Picture {n}: {image}"));
+    CHECK_EQ(std::string(b.generator.default_negative), std::string(" "));
+
+    /* Logical weight names align 1:1 with qwen-image-edit-2511-iq4r-v4.recipe. */
+    for (const char* wn : { "te.blk.0.attn_qkv.weight", "te.blk.0.attn_output.weight",
+                            "te.blk.0.ffn_gate_up.weight", "te.blk.0.ffn_down.weight",
+                            "dit.blk.0.img_qkv.weight", "dit.blk.0.txt_qkv.weight",
+                            "dit.blk.0.to_out.weight", "dit.blk.0.to_add_out.weight",
+                            "dit.blk.0.img_mlp_in.weight", "dit.blk.0.img_mlp_out.weight",
+                            "dit.blk.0.txt_mlp_in.weight", "dit.blk.0.txt_mlp_out.weight",
+                            "dit.blk.0.img_mod.weight", "dit.blk.0.txt_mod.weight" }) {
+        bool found = false;
+        for (const auto& w : b.weights)
+            if (has(w.name, wn)) found = true;
+        CHECK(found);
+    }
+
+    /* Check LM GQA=7 + M-RoPE, DiT qk_norm_rope gptj_blocks, norm_out map_rows, and flow_euler renorm=1. */
+    CHECK_EQ(count_op(b, "flow_euler"), 1);
+    int mrope_ops = 0;
+    for (const auto& o : b.ops) {
+        if (o.op == "flow_euler")
+            CHECK_EQ(pint(&o, "renorm"), 1LL);
+        if (o.op == "rope" && pstr(&o, "mode") == "mrope") {
+            ++mrope_ops;
+            CHECK_EQ(pstr(&o, "sections"), std::string("16 24 24"));
+        }
+        if (o.op == "qk_norm_rope") {
+            CHECK_EQ(pstr(&o, "mode"), std::string("gptj_blocks"));
+            CHECK_EQ(pstr(&o, "sections"), std::string("8 28 28"));
+            CHECK_NEAR(pflt(&o, "wadd"), 0.0, 1e-6);
+        }
+    }
+    CHECK_EQ(mrope_ops, 2);
+    int norm_out_maps = 0, mod_maps = 0;
+    for (const auto& m : b.maps) {
+        if (has(m.declared, "dit.norm_out.")) ++norm_out_maps;
+        if ((has(m.declared, "img_mod") || has(m.declared, "txt_mod")) && m.src.size() > 1)
+            ++mod_maps;
+    }
+    CHECK_EQ(norm_out_maps, 2);
+    CHECK_EQ(mod_maps, 0);
+}
+
+TEST(qwenimageeditplus_steps_cond_denoise_decode_and_calib_full_taps) {
+    MetaKV mk = qwenimageeditplus_meta();
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = 512 * 512;
+    ctx.gen_max_refs = 1;
+    ctx.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+    ctx.max_tok = 2048;
+
+    /* Verify CalibFull taps + calib_layer bounds in declare without spawning host workers on step. */
+    {
+        RadBuildCtx c_cal = ctx;
+        c_cal.calib_dir = "/tmp/fake_calib";
+        c_cal.calib_tokens = 128;
+        c_cal.calib_layer_lo = 0;
+        c_cal.calib_layer_hi = 2;
+        c_cal.slot_base = 1;
+        RadBuilder bc;
+        REQUIRE_EQ(qwenimageeditplus::declare(&bc, mk.meta(), &c_cal), RAD_OK);
+        const auto& mc = qwenimageeditplus::g_model[1];
+        CHECK(mc.vision.active);
+        CHECK(mc.calib_te.on);
+        CHECK(mc.calib_dit.on);
+        CHECK_EQ(mc.calib_te.sites.size(), (size_t)8);        /* 2 layers * 4 sites */
+        CHECK_EQ(mc.calib_dit.sites.size(), (size_t)(1 + 16)); /* shared temb_silu + 2 blocks * 8 */
+
+        MetaKV mk_hi = qwenimageeditplus_meta();
+        mk_hi.set("transformer.num_layers", "3");
+        RadBuildCtx c_hi = c_cal;
+        c_hi.calib_layer_lo = 2;
+        c_hi.calib_layer_hi = 3;
+        c_hi.slot_base = 2;
+        RadBuilder bhi;
+        REQUIRE_EQ(qwenimageeditplus::declare(&bhi, mk_hi.meta(), &c_hi), RAD_OK);
+        CHECK(!qwenimageeditplus::g_model[2].calib_te.on);
+        CHECK(qwenimageeditplus::g_model[2].calib_dit.on);
+        CHECK_EQ(qwenimageeditplus::g_model[2].calib_dit.sites.size(), (size_t)(1 + 8)); /* temb_silu + layer 2 */
+
+        auto assert_distinct_bufs = [](const RadBuilder& br) {
+            std::set<std::string> seen;
+            for (const auto& buf : br.bufs) {
+                CHECK(seen.insert(buf.name).second);
+            }
+        };
+        assert_distinct_bufs(bc);
+        assert_distinct_bufs(bhi);
+
+        /* Cover --calib-layers 0:0, 0:20, 20:40, 40:60 on 28L TE + 60L DiT, plus world=2. */
+        MetaKV mk_full = qwenimageeditplus_meta();
+        mk_full.m.n_layers = 28;
+        mk_full.m.n_head = 28;
+        mk_full.m.n_head_kv = 4;
+        mk_full.m.head_dim = 128;
+        mk_full.m.n_embd = 3584;
+        mk_full.m.n_ff = 512;
+        mk_full.set("transformer.num_layers", "60")
+               .set("transformer.num_attention_heads", "4")
+               .set("transformer.intermediate_size", "1024");
+        struct Slice { int64_t lo, hi; bool te_on, dit_on; };
+        for (const Slice& sl : { Slice{0, 0, true, true}, Slice{0, 20, true, true},
+                                 Slice{20, 40, true, true}, Slice{40, 60, false, true} }) {
+            RadBuildCtx cs = c_cal;
+            cs.calib_layer_lo = sl.lo;
+            cs.calib_layer_hi = sl.hi;
+            cs.slot_base = 3;
+            RadBuilder bs;
+            REQUIRE_EQ(qwenimageeditplus::declare(&bs, mk_full.meta(), &cs), RAD_OK);
+            const auto& ms = qwenimageeditplus::g_model[3];
+            CHECK_EQ(ms.calib_te.on, sl.te_on);
+            CHECK_EQ(ms.calib_dit.on, sl.dit_on);
+            assert_distinct_bufs(bs);
+            int n_scratch = 0;
+            for (const auto& buf : bs.bufs)
+                if (buf.name.find("calib") != std::string::npos &&
+                    buf.name.find("scratch") != std::string::npos)
+                    ++n_scratch;
+            CHECK_EQ(n_scratch, 1);
+            if (sl.te_on && sl.dit_on) {
+                CHECK(ms.b_calib_scratch != 0);
+                CHECK_EQ(ms.calib_te.scratch, ms.calib_dit.scratch);
+            } else {
+                CHECK_EQ(ms.b_calib_scratch, (rad_buf)0);
+            }
+        }
+        {
+            RadBuildCtx cw = qimg_ctx(0, 2);
+            cw.gen_max_pixels = 512 * 512;
+            cw.gen_max_refs = 1;
+            cw.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+            cw.max_tok = 2048;
+            cw.calib_dir = "/tmp/fake_calib";
+            cw.calib_tokens = 128;
+            cw.calib_layer_lo = 0;
+            cw.calib_layer_hi = 20;
+            cw.slot_base = 4;
+            RadBuilder bw;
+            REQUIRE_EQ(qwenimageeditplus::declare(&bw, mk_full.meta(), &cw), RAD_OK);
+            assert_distinct_bufs(bw);
+            CHECK(find_b(bw, "calib.te.gathered") != nullptr);
+            CHECK(find_b(bw, "calib.dit.gathered") != nullptr);
+            CHECK(find_b(bw, "calib.scratch") != nullptr);
+        }
+    }
+
+    RadBuilder b;
+    REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK(qwenimageeditplus::g_model[0].vision.active);
+
+    /* COND step with 1 reference image */
+    auto cond = gen_pass(b, RAD_GEN_PASS_COND, 10);
+    int32_t cond_seg[] = { 0, 8, 12 };
+    int32_t px_h[] = { 0, 32, 32 }, px_cu[] = { 0, 4 };
+    std::vector<uint16_t> px_buf(32 * 32 * 3, 0);
+    cond->g.rows = 12;
+    cond->g.seg_h = cond_seg;
+    cond->g.lane_h = cond->lane.data();
+    cond->g.n_px = 1;
+    cond->g.px = px_buf.data();
+    cond->g.px_h = px_h;
+    cond->g.px_cu = px_cu;
+    std::vector<uint16_t> patches(4 * b.encoder.patch_dim, 0);
+    int32_t coords[8]{}, enc_cu[] = { 0, 4 }, enc_sh[] = { 2 }, enc_sw[] = { 2 }, mm_rows[] = { 2 };
+    cond->b.enc_n_patch = 4;
+    cond->b.enc_pixels = patches.data();
+    cond->b.enc_coord = coords;
+    cond->b.enc_n_seg = 1;
+    cond->b.enc_cu = enc_cu;
+    cond->b.enc_seg_h = enc_sh;
+    cond->b.enc_seg_w = enc_sw;
+    cond->b.n_mm_rows = 1;
+    cond->b.mm_rows = mm_rows;
+    RadCtx c_cond{ .b = &b, .batch = &cond->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_cond, &cond->b);
+    CHECK(c_cond.step_fail.empty());
+    CHECK_LINT(b, &c_cond);
+
+    /* DENOISE step (1 sequence with 8 text + 4 ref + 4 target = 16 tokens) */
+    auto den = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+    int64_t n_mode_h[3] = { 8, 4, 4 };
+    int32_t entry_h[4] = { 12, 32, 32, 0 };
+    int32_t mode_src[12]{};
+    int32_t img_cu[] = { 0, 4 };
+    den->g.n_mode_h = n_mode_h;
+    den->g.entry_h = entry_h;
+    den->g.mode_src = mode_src;
+    den->g.n_img = 4;
+    den->g.img_cu = img_cu;
+    RadCtx c_den{ .b = &b, .batch = &den->b, .rank = 0, .world = 1 };
+    c_den.capture_copies = true;
+    qwenimageeditplus::step(&c_den, &den->b);
+    CHECK(c_den.step_fail.empty());
+    CHECK_LINT(b, &c_den);
+    CHECK_EQ(count_issued(issued_ops(b, c_den), "flow_euler"), 1);
+
+    /* DECODE step */
+    auto dec = gen_pass(b, RAD_GEN_PASS_DECODE, 0);
+    dec->g.dec_height = 64;
+    dec->g.dec_width = 64;
+    RadCtx c_dec{ .b = &b, .batch = &dec->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_dec, &dec->b);
+    CHECK(c_dec.step_fail.empty());
+    CHECK_LINT(b, &c_dec);
+}
+
+TEST(qwenimageeditplus_iqr_per_layer_transients_and_quant_step_bounds) {
+    MetaKV mk = qwenimageeditplus_meta();
+    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8.transform, "fwht128");
+
+    RadBuilder b;
+    for (int l = 0; l < 2; ++l) {
+        for (const char* w : { "img_mod.weight", "txt_mod.weight", "img_qkv.weight", "txt_qkv.weight",
+                               "to_out.weight", "to_add_out.weight", "img_mlp_in.weight",
+                               "img_mlp_out.weight", "txt_mlp_in.weight", "txt_mlp_out.weight" }) {
+            b.encs.push_back({ "dit.blk." + std::to_string(l) + "." + w, i8 });
+        }
+    }
+    RadBuildCtx ctx = qimg_ctx(0, 1);
+    ctx.gen_max_pixels = 512 * 512;
+    ctx.gen_max_refs = 1;
+    ctx.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+    ctx.max_tok = 16384;
+    REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+    {
+        std::set<std::string> seen;
+        for (const auto& buf : b.bufs) {
+            CHECK(seen.insert(buf.name).second);
+        }
+    }
+
+    const auto& m = qwenimageeditplus::g_model[0];
+    CHECK(m.dit_i8);
+    CHECK(m.dit_norm_i8);
+    REQUIRE_EQ(m.dit.size(), (size_t)2);
+
+    /* Unused .x buffers are skipped when dit_norm_i8 is active, and intra-layer transients are
+     * declared per block so the arena planner aliases across layers. */
+    CHECK(find_b(b, "dit.blk.0.img_hm.x") == nullptr);
+    CHECK(find_b(b, "dit.blk.0.txt_hm.x") == nullptr);
+    const RecBuf* qkv0 = find_b(b, "dit.blk.0.img_qkv");
+    const RecBuf* qkv1 = find_b(b, "dit.blk.1.img_qkv");
+    const RecBuf* ffi0 = find_b(b, "dit.blk.0.img_ff_in");
+    const RecBuf* ffi1 = find_b(b, "dit.blk.1.img_ff_in");
+    REQUIRE(qkv0 != nullptr);
+    REQUIRE(qkv1 != nullptr);
+    REQUIRE(ffi0 != nullptr);
+    REQUIRE(ffi1 != nullptr);
+    CHECK(qkv0 != qkv1);
+    CHECK(ffi0 != ffi1);
+    CHECK(m.dit[0].t_img_qkv != m.dit[1].t_img_qkv);
+    CHECK(m.dit[0].t_img_ff_in != m.dit[1].t_img_ff_in);
+
+    /* Text, target, and image stream buffers are bounded below ctx.max_tok = 16384. */
+    const RecBuf* txt_buf = find_b(b, "dit.txt");
+    const RecBuf* lat_buf = find_b(b, "dit.lat");
+    const RecBuf* img_buf = find_b(b, "dit.img_h");
+    REQUIRE(txt_buf != nullptr);
+    REQUIRE(lat_buf != nullptr);
+    REQUIRE(img_buf != nullptr);
+    CHECK(txt_buf->d.shape[0] < ctx.max_tok);
+    CHECK(lat_buf->d.shape[0] < ctx.max_tok);
+    CHECK(img_buf->d.shape[0] < ctx.max_tok);
+
+    /* Run COND first to populate m.cond_meta[0] with txt_len=8 and ref_total=4. */
+    auto cond = gen_pass(b, RAD_GEN_PASS_COND, 10);
+    int32_t cond_seg[] = { 0, 8, 12 };
+    int32_t px_h[] = { 0, 32, 32 }, px_cu[] = { 0, 4 };
+    std::vector<uint16_t> px_buf(32 * 32 * 3, 0);
+    cond->g.rows = 12;
+    cond->g.seg_h = cond_seg;
+    cond->g.lane_h = cond->lane.data();
+    cond->g.n_px = 1;
+    cond->g.px = px_buf.data();
+    cond->g.px_h = px_h;
+    cond->g.px_cu = px_cu;
+    std::vector<uint16_t> patches(4 * b.encoder.patch_dim, 0);
+    int32_t coords[8]{}, enc_cu[] = { 0, 4 }, enc_sh[] = { 2 }, enc_sw[] = { 2 }, mm_rows[] = { 2 };
+    cond->b.enc_n_patch = 4;
+    cond->b.enc_pixels = patches.data();
+    cond->b.enc_coord = coords;
+    cond->b.enc_n_seg = 1;
+    cond->b.enc_cu = enc_cu;
+    cond->b.enc_seg_h = enc_sh;
+    cond->b.enc_seg_w = enc_sw;
+    cond->b.n_mm_rows = 1;
+    cond->b.mm_rows = mm_rows;
+    RadCtx c_cond{ .b = &b, .batch = &cond->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_cond, &cond->b);
+    REQUIRE(c_cond.step_fail.empty());
+    CHECK_LINT(b, &c_cond);
+
+    /* QuantFP8::step_n(c, MS) must issue dit.tembs quant at MS = 2*n_seq (2), not batch->n_tok (16). */
+    auto den = gen_pass(b, RAD_GEN_PASS_DENOISE, 16, 1);
+    int64_t n_mode_h[3] = { 8, 4, 4 };
+    int32_t entry_h[4] = { 12, 32, 32, 0 };
+    int32_t mode_src[12]{};
+    int32_t img_cu[] = { 0, 4 };
+    den->g.n_mode_h = n_mode_h;
+    den->g.entry_h = entry_h;
+    den->g.mode_src = mode_src;
+    den->g.n_img = 4;
+    den->g.img_cu = img_cu;
+    RadCtx c_den{ .b = &b, .batch = &den->b, .rank = 0, .world = 1 };
+    qwenimageeditplus::step(&c_den, &den->b);
+    CHECK(c_den.step_fail.empty());
+    CHECK_LINT(b, &c_den);
+
+    int tembs_quants = 0;
+    for (const auto& iss : c_den.issues) {
+        const RecOp* o = b.op_of(iss.op);
+        if (!o || o->op != "had_quant_act_i8g") continue;
+        for (rad_buf w : o->writes) {
+            if (w == m.a_tembs.cq()) {
+                ++tembs_quants;
+                CHECK_EQ(iss.n, (int64_t)2);
+            }
+        }
+    }
+    CHECK_EQ(tembs_quants, 1);
+}
+
+TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
+    const char* prev_env = std::getenv("RADIANCE_DUMP_BUF");
+    std::string saved_env = prev_env ? prev_env : "";
+    auto restore_env = [&]() {
+        if (prev_env) ::setenv("RADIANCE_DUMP_BUF", saved_env.c_str(), 1);
+        else ::unsetenv("RADIANCE_DUMP_BUF");
+    };
+
+    MetaKV mk = qwenimageeditplus_meta();
+    auto declare_with_env = [&](const char* val, RadBuilder& b) {
+        if (val) ::setenv("RADIANCE_DUMP_BUF", val, 1);
+        else ::unsetenv("RADIANCE_DUMP_BUF");
+        RadBuildCtx ctx = qimg_ctx(0, 1);
+        ctx.gen_max_pixels = 512 * 512;
+        ctx.gen_max_refs = 1;
+        ctx.max_enc_patches = qwenimageeditplus::kVitPatchesMax;
+        ctx.max_tok = 16384;
+        REQUIRE_EQ(qwenimageeditplus::declare(&b, mk.meta(), &ctx), RAD_OK);
+    };
+
+    /* Default (unset): probe targets stay RAD_BUF_TRANSIENT (0 B live persist overhead). */
+    RadBuilder b_default;
+    declare_with_env(nullptr, b_default);
+    for (const char* nm : { "v.out", "te.final", "txt.norm_out", "txt.proj_out",
+                            "venc.mode", "dit.v" }) {
+        const RecBuf* rb = find_b(b_default, nm);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.kind, RAD_BUF_TRANSIENT);
+    }
+
+    /* Named in RADIANCE_DUMP_BUF (with :rows suffix): only named targets become RAD_BUF_PERSIST. */
+    RadBuilder b_named;
+    declare_with_env("te.final:65536,v.out:65536,venc.mode:131072,dit.v:65536", b_named);
+    for (const char* nm : { "v.out", "te.final", "venc.mode", "dit.v" }) {
+        const RecBuf* rb = find_b(b_named, nm);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.kind, RAD_BUF_PERSIST);
+    }
+    for (const char* nm : { "txt.norm_out", "txt.proj_out" }) {
+        const RecBuf* rb = find_b(b_named, nm);
+        REQUIRE(rb != nullptr);
+        CHECK_EQ(rb->d.kind, RAD_BUF_TRANSIENT);
+    }
+
+    restore_env();
 }

@@ -239,6 +239,7 @@ REF_OP_DECL(ref_flow_euler);
 REF_OP_DECL(ref_kd_input);
 REF_OP_DECL(ref_kd_step);
 REF_OP_DECL(ref_rms_mod);
+REF_OP_DECL(ref_rms_mod_had_quant_i8g);
 REF_OP_DECL(ref_flow_x0_step);
 REF_OP_DECL(ref_flow_res_multistep);
 /* ref_video.cpp */

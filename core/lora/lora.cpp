@@ -319,7 +319,8 @@ void compositions(int P, int n, std::vector<std::vector<std::pair<int, int>>>* o
 constexpr int64_t kLoraTransformWidth = 128;
 
 /* These paths read row-major, unnormalised H128(x) codes plus their scales. The INT8 scale
- * group may cover two transforms. The asymmetric U4 path shares the same input basis. */
+ * group may cover two transforms. Both INT8 (`RAD_I8`) and narrower IQR (`trellis`/`affine`)
+ * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis. */
 bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
     if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
         w.enc.n_planes == 0 ||
@@ -328,7 +329,9 @@ bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightIn
     const char* dtype = op.base.get_s("dtype");
     long long group = 0;
     if (!dtype || !op.base.get_i("group", &group)) return false;
-    if (std::strcmp(dtype, "i8a8h") == 0 && w.enc.plane[0].dtype == RAD_I8)
+    if (std::strcmp(dtype, "i8a8h") == 0 &&
+        (w.enc.plane[0].dtype == RAD_I8 || rad_enc_is(&w.enc, "trellis") ||
+         rad_enc_is(&w.enc, "affine")))
         return group == kLoraTransformWidth || group == 2 * kLoraTransformWidth;
     if (std::strcmp(dtype, "w4a8i8_asym") != 0 || group != kLoraTransformWidth ||
         w.enc.plane[0].dtype != RAD_U4 || !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)

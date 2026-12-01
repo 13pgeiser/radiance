@@ -467,7 +467,7 @@ public:
     RadGeneratorDecl generator{};
     struct GenStrings {
         std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
-                    tmpl_transparent, default_negative;
+                    drop_prefix_edit, tmpl_transparent, default_negative;
         bool        has_default_negative = false;
         std::vector<double> sigmas;
     } gen_str;

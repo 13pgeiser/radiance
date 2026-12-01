@@ -1103,13 +1103,16 @@ int Builder::decl_name_map(const RadNameMap* m) {
             m->declared, m->n_src);
         return RAD_E_INVAL;
     }
-    if ((m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_TAP || m->mode == RAD_MAP_COLS ||
-         m->mode == RAD_MAP_PAD) &&
+    if ((m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_TAP || m->mode == RAD_MAP_COLS) &&
         m->n_src != 1) {
         err(RAD_E_INVAL, "name map for '%s': a %s map names one source, not %d", m->declared,
-            m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column"
-            : m->mode == RAD_MAP_PAD ? "pad" : "transpose",
+            m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column" : "transpose",
             m->n_src);
+        return RAD_E_INVAL;
+    }
+    if (m->mode == RAD_MAP_PAD && (m->n_src < 1 || m->n_src > 2)) {
+        err(RAD_E_INVAL, "name map for '%s': a pad map names one or two sources, not %d",
+            m->declared, m->n_src);
         return RAD_E_INVAL;
     }
 
@@ -1453,7 +1456,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     if (d->latent_channels <= 0 || d->latent_scale <= 0 || d->size_multiple <= 0 ||
         d->size_multiple % d->latent_scale != 0 || d->pixel_channels <= 0 ||
         d->pixel_channels > 4 || d->slot_rows <= 0 || d->max_tokens <= 0 || d->max_refs < 0 ||
-        d->ref_area <= 0 || d->default_width <= 0 || d->default_height <= 0 ||
+        d->ref_area <= 0 || d->vit_ref_area < 0 || d->default_width <= 0 || d->default_height <= 0 ||
         d->default_width % d->size_multiple != 0 || d->default_height % d->size_multiple != 0 ||
         (d->default_width / d->latent_scale) * (d->default_height / d->latent_scale) > d->max_tokens ||
         d->max_lanes <= 0) {
@@ -1532,6 +1535,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     g.tmpl_image       = d->tmpl_image ? d->tmpl_image : "";
     g.tmpl_image_sep   = d->tmpl_image_sep ? d->tmpl_image_sep : "";
     g.drop_prefix      = d->drop_prefix ? d->drop_prefix : "";
+    g.drop_prefix_edit = d->drop_prefix_edit ? d->drop_prefix_edit : "";
     g.tmpl_transparent = d->tmpl_transparent ? d->tmpl_transparent : "";
     g.has_default_negative = d->default_negative != nullptr;
     g.default_negative = d->default_negative ? d->default_negative : "";
@@ -1541,7 +1545,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
      * decl's string fields are cleared; read them only through gen_str. */
     RadGeneratorDecl& c = prog_.generator;
     c.name = c.tmpl_text = c.tmpl_edit = c.tmpl_image = c.tmpl_image_sep = nullptr;
-    c.drop_prefix = c.tmpl_transparent = c.default_negative = nullptr;
+    c.drop_prefix = c.drop_prefix_edit = c.tmpl_transparent = c.default_negative = nullptr;
     c.sigmas = nullptr;
     return RAD_OK;
 }

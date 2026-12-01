@@ -3250,11 +3250,17 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
         if (why) *why = std::move(msg);
         return rc;
     };
-    const SrcTensor* a = ck.find(m.src[0]);
+    const SrcTensor* a = nullptr;
+    for (int k = 0; k < m.n_src && !a; ++k) a = ck.find(m.src[k]);
     if (!a) {
         if (optional) return refuse(RAD_E_NOTFOUND, "none of its tensors is there");
-        return refuse(RAD_E_NOTFOUND, "it needs checkpoint tensor '" + std::string(m.src[0]) +
-                                      "', which is not in " + ck.path());
+        std::string names;
+        for (int k = 0; k < m.n_src; ++k) {
+            if (k) names += " or ";
+            names += "'" + std::string(m.src[k]) + "'";
+        }
+        return refuse(RAD_E_NOTFOUND, "it needs checkpoint tensor " + names +
+                                      ", which is not in " + ck.path());
     }
     if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
         ck.imports_at(a->name) != Checkpoint::Import::None ||
