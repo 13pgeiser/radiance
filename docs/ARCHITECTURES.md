@@ -45,6 +45,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `glide` | fastino GLiDE-0.8B / 2B; pictures as image parts of the state (27B ships the tower) |
 | `adjudex` | newsbang Adjudex (4B v7, 9B v5), up to four pictures in `images` |
 | `glide` | fastino GLiDE-9B / 27B, with the `midloop` recurrent depth |
+| `pplx` | perplexity-ai pplx-decider-flash-v1.3 (joint_config protocol 4, separate layout, pictures in `images`; Locate not served; v1.2's protocol 3, every question inline in one sequence, is not) |
 
 ## Image, Video, Audio & 3D Generation
 
