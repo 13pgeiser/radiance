@@ -143,7 +143,9 @@ constexpr int64_t kTileCols = 32;
  * one at a time in ascending t, a product then a subtraction, as a row running alone would apply
  * them, so the result does not depend on the vector width, the tile or the threads. Built for each
  * of these instruction sets and chosen at load. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
 void gptq_tail(float* w, const float* e, int64_t rows, const float* u, int64_t K, int64_t b0,
                int64_t b1) {
     int64_t j0 = b1;

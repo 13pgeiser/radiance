@@ -2,7 +2,7 @@
  * lq_grid.h for the options and why the rules must not change. */
 #include "lq_grid.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 #include "lq_common.h"
@@ -992,7 +992,9 @@ int grid_code(const Grid& g, const BlockScale& b, float v) {
 namespace {
 /* |c|^2 - 2 x.c for every entry into `d`, entries in a tile at a time; the first minimum wins.
  * Built for each instruction set and chosen at load; the sums run in the same order everywhere. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
 int vq_argmin(const float* soa, const float* n2, int64_t E, int64_t D, const float* x) {
     constexpr int64_t kT = 256;
     float d[kT];
@@ -1033,7 +1035,9 @@ inline float rb_round(float v, float rt, bool fused) {
  * q = st >> k, Q = 2^(L-k). A state's value is s * lut[st], or with `rt` >= 0 (tcq_rb)
  * s * rint(lut[st] * rt). The AVX-512 form computes the same operations in the same order, so
  * the two give the same codes. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target_clones("avx2", "default")))
+#endif
 void tcq_step_generic(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
                       int64_t Q, int B, float x, float s, float rt, bool fused) {
     for (int64_t q = 0; q < Q; ++q) { best[q] = cost[q]; from[q] = 0; }
@@ -1049,7 +1053,7 @@ void tcq_step_generic(const float* cost, float* next, float* best, uint8_t* from
     }
 }
 
-#if defined(__x86_64__)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx512f,avx512bw,avx512vl")))
 void tcq_step_avx512(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
                      int64_t Q, int B, float x, float s, float rt, bool fused) {
@@ -1092,7 +1096,7 @@ void tcq_step_avx512(const float* cost, float* next, float* best, uint8_t* from,
 
 void tcq_step(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
               int64_t Q, int B, float x, float s, float rt, bool fused) {
-#if defined(__x86_64__)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     static const bool avx512 = __builtin_cpu_supports("avx512f") &&
                                __builtin_cpu_supports("avx512bw") &&
                                __builtin_cpu_supports("avx512vl");
