@@ -966,3 +966,8 @@
 { "RadMtpCoupleState", "scheme", 156, 4 },
 { "RadMtpCoupleState", "blk", 160, 4 },
 { "RadMtpCoupleState", "pad_", 164, 4 },
+{ "RadLlama3", "", 0, 16 },
+{ "RadLlama3", "factor", 0, 4 },
+{ "RadLlama3", "low", 4, 4 },
+{ "RadLlama3", "high", 8, 4 },
+{ "RadLlama3", "orig", 12, 4 },
