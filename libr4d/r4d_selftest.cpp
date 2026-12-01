@@ -38924,6 +38924,7 @@ static void device_phase(const Plugin& pl) {
                 iqr_gemm_case(pl, f, 64, 512, 2560);
                 iqr_gemm_case(pl, f, 300, 512, 1024);
             }
+            iqr_gemm_case(pl, { 6, 4, 0, 16, 1, false, true, true }, 278, 3584, 18944);
         }
         /* The bias GEMM: three shapes on the 128 x 128 kernel (ragged N with an unaligned pitch;
          * an aligned ragged N with a K tail; K below one tile) and one on the 64 x 64 kernel. */
