@@ -647,6 +647,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--model-revision", { "v1.2" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
+        { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
@@ -998,6 +999,31 @@ TEST(the_wire_mode_is_one_of_two_names) {
     CHECK_EQ(parse({ "--tp-wire", "wht8" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--tp-wire", "" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--tp-wire", "EXACT" }, &c), RAD_E_INVAL);
+}
+
+/* Which way a replicated trunk goes is decided per machine at load, so the flag can only overrule
+ * that: auto lets the engine answer, on and off force it, and anything else stops the server
+ * rather than silently choosing. */
+TEST(the_trunk_shard_mode_is_one_of_three_names) {
+    Config c;
+    CHECK_EQ(c.shard_trunk, 0);
+    CHECK_EQ(parse({ "--shard-trunk", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_trunk, 1);
+    CHECK_EQ(parse({ "--shard-trunk", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_trunk, -1);
+    CHECK_EQ(parse({ "--shard-trunk", "auto" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_trunk, 0);
+    CHECK_EQ(parse({ "--shard-trunk", "1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--shard-trunk", "" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--shard-trunk", "ON" }, &c), RAD_E_INVAL);
+    CHECK_EQ(c.shard_attn, 0);
+    CHECK_EQ(parse({ "--shard-attn", "on" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_attn, 1);
+    CHECK_EQ(parse({ "--shard-attn", "off" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_attn, -1);
+    CHECK_EQ(parse({ "--shard-attn", "auto" }, &c), RAD_OK);
+    CHECK_EQ(c.shard_attn, 0);
+    CHECK_EQ(parse({ "--shard-attn", "1" }, &c), RAD_E_INVAL);
 }
 
 /* The row split of a prefill's attention is not bit-identical to the head split, so heads is

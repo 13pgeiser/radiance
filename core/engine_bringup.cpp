@@ -1099,6 +1099,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.expert_split = cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str();
     bc.dspark_walk = cfg_.dspark_walk ? 1 : 0;
     bc.draft_tree = draft_tree_ ? 1 : 0;
+    bc.trunk_shard = trunk_shard_;
+    bc.attn_shard = attn_shard_;
     bc.tp_wire_lossy = cfg_.tp_wire_exact ? 0 : 1;
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
@@ -1209,6 +1211,34 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     return RAD_OK;
 }
 
+/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). */
+static int64_t measure_mem_bw(int device) {
+    const int64_t bytes = 256LL << 20;
+    if (rad_dev_set(device) < 0) return 0;
+    void* src = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+    void* dst = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+    RadStream s = 0;
+    RadEvent e0 = 0, e1 = 0;
+    int64_t bw = 0;
+    if (src && dst && rad_stream_create(&s, 0) >= 0 && rad_event_create(&e0) >= 0 &&
+        rad_event_create(&e1) >= 0) {
+        rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
+        if (rad_stream_sync(s) >= 0) {
+            rad_event_record(e0, s);
+            rad_memcpy_async(dst, src, bytes, s);
+            rad_event_record(e1, s);
+            float ms = 0.f;
+            if (rad_event_sync(e1) >= 0 && rad_event_elapsed_ms(e0, e1, &ms) >= 0 && ms > 0.f)
+                bw = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
+        }
+    }
+    if (e1) rad_event_destroy(e1);
+    if (e0) rad_event_destroy(e0);
+    if (s) rad_stream_destroy(s);
+    if (dst) rad_dev_free(dst, RAD_MEM_DEVICE);
+    if (src) rad_dev_free(src, RAD_MEM_DEVICE);
+    return bw;
+}
 int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
@@ -1466,6 +1496,79 @@ int Engine::declare() {
                                               "(a row that chains does not acquire for its scalar "
                                               "loads itself)");
         decide("chained launches", on ? "on" : "off", why);
+    }
+    /* --shard-trunk / --shard-attn auto trade: weigh saved weight reads against added collectives. */
+    {
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels,
+                              cfg_.image_gen_max_refs);
+        const int world = cfg_.tp > 1 ? cfg_.tp : 1;
+        int attn_world = world;
+        if (pb.attn_shard_groups > 0)
+            while (attn_world > 1 && pb.attn_shard_groups % attn_world) --attn_world;
+        const bool weigh = (pb.trunk_shard_ok && world > 1 && cfg_.shard_trunk == 0) ||
+                           (pb.attn_shard_ok && attn_world > 1 && cfg_.shard_attn == 0);
+        const std::vector<int> cards = rank_devices();
+        int64_t mem_bw = 0;                 /* the slowest card in the group's local bandwidth */
+        const char* bw_src = "";
+        for (int r : cards) {
+            /* Measured first: the driver's rated clock is what the memory is clocked at when it
+             * is idle, which on the cards this was tried on reads some six times under what a
+             * decode step gets out of them. */
+            const int64_t measured = weigh ? measure_mem_bw(r) : 0;
+            RadDeviceProps p{};
+            const int64_t rated = rad_dev_props(r, &p) < 0 ? 0 : p.mem_bw_bytes_per_s;
+            const int64_t bw = measured > 0 ? measured : rated;
+            if (bw <= 0) continue;
+            if (mem_bw == 0 || bw < mem_bw) {
+                mem_bw = bw;
+                bw_src = measured > 0 ? "measured by a copy"
+                                      : "rated from the driver's memory clock";
+            }
+        }
+        /* measure_mem_bw selects each card in turn; leave the thread on the first rank's. */
+        if (!cards.empty()) (void)rad_dev_set(cards[0]);
+        const bool peer = p2p_measured_ >= 0 ? p2p_measured_ == 1 : cfg_.p2p != RAD_P2P_OFF;
+        const int64_t wire = (peer ? 40LL : 7LL) * 1000000000LL;      /* bytes a second */
+        const int64_t hop_ns = peer ? 4000LL : 29000LL;
+        auto eval_shard = [&](const char* flag, int32_t ok, int sh_world, int mode,
+                              int64_t bytes, int64_t ar_bytes, int32_t ar_hops) {
+            const int64_t saved = ok && sh_world > 1 && mem_bw > 0 && bytes > 0
+                                      ? bytes * (sh_world - 1) / sh_world * 1000000000LL / mem_bw
+                                      : 0;
+            const int64_t cost = ok && sh_world > 1
+                                     ? ar_hops * hop_ns + ar_bytes * 1000000000LL / wire
+                                     : 0;
+            const bool on = ok && sh_world > 1 &&
+                            (mode > 0 || (mode == 0 && cfg_.n_spec == 0 &&
+                                          saved > 0 && saved >= cost));
+            const std::string why =
+                !ok             ? fmt("this model's plugin declares no %s", flag + 2)
+                : sh_world < 2  ? "one rank: there is nothing to shard across"
+                : mode > 0      ? fmt("%s on", flag)
+                : mode < 0      ? fmt("%s off", flag)
+                : cfg_.n_spec > 0
+                                ? "the deployment drafts a step: the shard saves weight reads once "
+                                  "a step whatever a step verifies, and pays a collective per layer "
+                                  "whose payload grows with the rows it verifies and whose handshake "
+                                  "is one more point where the ranks wait for the busiest of them -- "
+                                  "measured as a loss with a drafter loaded"
+                : mem_bw <= 0   ? "the backend reports no memory bandwidth for these cards, so "
+                                  "the saving cannot be weighed against the collective"
+                : fmt("the shard leaves this rank %lld ns of weight reads a token against the %lld ns "
+                      "of all-reduce it adds: %d collective%s a token over %s, on cards of %.0f GB/s "
+                      "local bandwidth (%s)",
+                      (long long)saved, (long long)cost, (int)ar_hops,
+                      ar_hops > 1 ? "s" : "", peer ? "peer access" : "pinned host memory",
+                      mem_bw / 1000000000.0, bw_src);
+            decide(flag, on ? "on" : "off", why.c_str());
+            return on ? 1 : 0;
+        };
+        trunk_shard_ = eval_shard("--shard-trunk", pb.trunk_shard_ok, world, cfg_.shard_trunk,
+                                  pb.shard_bytes, pb.shard_ar_bytes, pb.shard_ar_hops);
+        attn_shard_  = eval_shard("--shard-attn", pb.attn_shard_ok, attn_world, cfg_.shard_attn,
+                                  pb.attn_shard_bytes, pb.attn_shard_ar_bytes,
+                                  pb.attn_shard_ar_hops);
     }
     /* Trees: a block drafter's proposals verified as a tree, where the model's plugin measured a
      * gain with one (RadArchProbe::tree_pays; the Gemma 4 31B with DFlash2: +7% single-stream

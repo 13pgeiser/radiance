@@ -326,7 +326,6 @@ typedef struct RadBuildCtx {
      * candidates. The trunk verifies every draft, so the output does not depend on it. 0, the
      * zero-initialised default, keeps the re-rank. */
     int      dspark_walk;
-
     /* ---- appended in ABI 46 (a host token budget for a streamed group) */
     /* --kv-host-tokens, 0 when not set or when nothing streams: the tokens every sequence together
      * keeps in a streamed group's host mirror. The group's block-id space is then this many tokens
@@ -336,6 +335,8 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  kv_host_tokens;
+    int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
+    int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -1877,6 +1878,17 @@ typedef struct RadArchProbe {
      * rather than ending the chunk there and running the rows past it as a step of their own.
      * Zero keeps that step. */
     int32_t ckpt_snap_ok;
+
+    /* --shard-trunk / --shard-attn trade reported by plugin; zero means unsupported. */
+    int32_t trunk_shard_ok;
+    int64_t shard_bytes;
+    int64_t shard_ar_bytes;
+    int32_t shard_ar_hops;
+    int32_t attn_shard_ok;
+    int64_t attn_shard_bytes;
+    int64_t attn_shard_ar_bytes;
+    int32_t attn_shard_ar_hops;
+    int32_t attn_shard_groups;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

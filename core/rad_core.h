@@ -900,6 +900,8 @@ struct Config {
      * element plus a bf16 scale per 64) instead of 16 bits per element, 2.4x fewer bytes over
      * PCIe. The received sum then differs undetectably, hence a named flag, not a heuristic. */
     int   tp_wire_exact = 1;          /* --tp-wire exact|wht6 */
+    int   shard_trunk = 0;            /* --shard-trunk auto|on|off: 0 auto, 1 on, -1 off */
+    int   shard_attn = 0;             /* --shard-attn auto|on|off: 0 auto, 1 on, -1 off */
     /* --tp-attn-split heads|rows: 1 runs a prefill-sized step's attention by rows over the ranks
      * (RadBuildCtx::tp_attn_rows). Not bit-identical to the head split, so heads is the default. */
     int   tp_attn_rows = 0;

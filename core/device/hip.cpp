@@ -181,6 +181,9 @@ int d_props(int device, RadDeviceProps* out) {
     out->warp_size  = p.warpSize;
     out->vram_bytes = (int64_t)p.totalGlobalMem;
     out->lds_bytes  = (int64_t)p.sharedMemPerBlock;
+    /* Rated idle-clock DDR bandwidth; engine_bringup times a D2D copy for decode decisions. */
+    out->mem_bw_bytes_per_s =
+        (int64_t)p.memoryClockRate * 1000LL * ((int64_t)p.memoryBusWidth / 8) * 2;
     out->is_host_backend = 0;
     out->unified    = d_integrated(device);
 

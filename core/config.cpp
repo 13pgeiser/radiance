@@ -58,6 +58,10 @@ static const Flag g_flags[] = {
                                         "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
                                         "and 4, none at 8" },
     { "--tp-wire-min-kb",     "N",      "smallest all-reduce, in KiB, the lossy wire is used for" },
+    { "--shard-trunk",        "MODE",   "auto (default) | on | off -- shard replicated shared expert\n"
+                                        "across ranks (auto weighs bytes saved vs collectives; off when drafting)" },
+    { "--shard-attn",         "MODE",   "auto (default) | on | off -- shard attention heads across\n"
+                                        "attn_world (auto weighs bytes saved vs collectives; off when drafting)" },
     { "--tp-attn-split",      "MODE",   "heads (default) | rows -- how a prefill-sized step's\n"
                                         "attention splits over the ranks: rows gives each rank all\n"
                                         "heads of its rows, a faster prefill for the projections at\n"
@@ -739,6 +743,14 @@ int config_parse(int argc, char** argv, Config* c) {
             if      (!std::strcmp(v, "exact")) c->tp_wire_exact = 1;
             else if (!std::strcmp(v, "wht6"))  c->tp_wire_exact = 0;
             else { RAD_ERR("--tp-wire takes exact or wht6, not '%s'", v); return RAD_E_INVAL; }
+        }
+        else if (S("--shard-trunk") || S("--shard-attn")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            int* dst = S("--shard-trunk") ? &c->shard_trunk : &c->shard_attn;
+            if      (!std::strcmp(v, "auto")) *dst = 0;
+            else if (!std::strcmp(v, "on"))   *dst = 1;
+            else if (!std::strcmp(v, "off"))  *dst = -1;
+            else { RAD_ERR("%s takes auto, on or off, not '%s'", a.c_str(), v); return RAD_E_INVAL; }
         }
         else if (S("--tp-attn-split")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -1848,6 +1860,12 @@ const ShowRow kShow[] = {
           return or_none(s, "every library found"); } },
     { "--tp",                 [](const Config& c) { return num(c.tp); } },
     { "--tp-wire",            [](const Config& c) { return std::string(c.tp_wire_exact ? "exact" : "wht6"); } },
+    { "--shard-trunk",        [](const Config& c) {
+          return c.shard_trunk > 0 ? std::string("on")
+               : c.shard_trunk < 0 ? std::string("off") : std::string("auto"); } },
+    { "--shard-attn",         [](const Config& c) {
+          return c.shard_attn > 0 ? std::string("on")
+               : c.shard_attn < 0 ? std::string("off") : std::string("auto"); } },
     { "--tp-attn-split",      [](const Config& c) { return std::string(c.tp_attn_rows ? "rows" : "heads"); } },
     { "--weight-prefetch",    [](const Config& c) { return onoff(c.weight_prefetch); } },
     { "--tp-wire-min-kb",     [](const Config& c) { return num(c.tp_wire_min_kb); } },

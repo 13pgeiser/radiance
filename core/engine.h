@@ -855,6 +855,14 @@ private:
     /* RadBuildCtx::draft_tree for every declare: decided once in declare() from the plugin's probe
      * (RadArchProbe::tree_pays). */
     bool draft_tree_ = false;
+    /* RadBuildCtx::trunk_shard for every declare: whether the plugin declares its replicated
+     * feed-forward trunk as this rank's slice of it. Decided once in declare() for the machine
+     * the engine is on -- what the plugin says the trade is (RadArchProbe::shard_bytes), the
+     * cards' bandwidth (RadDeviceProps::mem_bw_bytes_per_s) and the wire between them -- with
+     * --shard-trunk able to overrule it. */
+    int  trunk_shard_ = 0;
+    /* RadBuildCtx::attn_shard for every declare: attention head sharding over attn_world. */
+    int  attn_shard_ = 0;
     int  block_pass(const RadBatch* db, const char* what, int step);
     /* A program's block drafter rides its window in the window snapshot: it stores its context
      * in the context pass right behind the trunk step, and the snapshot is saved after that. Only

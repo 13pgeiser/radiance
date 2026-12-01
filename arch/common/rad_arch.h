@@ -889,6 +889,8 @@ struct Geom {
     /* 1 = exact all-reduce, 0 = a lossy wire is accepted. Passed to every `all_reduce` this
      * library emits; RadBuildCtx describes the trade-off. */
     int     wire_exact = 1;
+    int     trunk_shard = 0; /* RadBuildCtx::trunk_shard */
+    int     attn_shard = 0;  /* RadBuildCtx::attn_shard */
     /* Messages below this many bytes use the exact all-reduce even with a lossy wire. Passed as
      * `all_reduce`'s `min_bytes`; 0 leaves the default to the kernel plugin. */
     int64_t wire_min_bytes = 0;
@@ -1360,6 +1362,8 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.rank      = c->rank;
     g.world     = c->world_size ? c->world_size : 1;
     g.wire_exact= c->tp_wire_lossy ? 0 : 1;
+    g.trunk_shard = c->trunk_shard;
+    g.attn_shard  = c->attn_shard;
     g.wire_min_bytes = c->tp_wire_min_bytes;
     g.eps       = m->rms_eps;
     g.theta     = m->rope_theta;
