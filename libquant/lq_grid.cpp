@@ -48,25 +48,6 @@ bool is_scale_dt(uint32_t dt) {
     return dt == RAD_F32 || dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F8E4M3 || dt == RAD_E8M0;
 }
 
-/* The smallest positive value of a float scale dtype; a scale that would round to zero becomes
- * this, so its reciprocal stays finite. */
-float tiny_of(uint32_t dt) {
-    switch (dt) {
-        case RAD_F16:    return 0x1p-24f;
-        case RAD_F8E4M3: return 0x1p-9f;
-        case RAD_BF16:   return 0x1p-133f;
-        default:         return 0x1p-149f;
-    }
-}
-
-/* `v` rounded to a float scale dtype, never to zero: general-path scales are always finite and
- * nonzero. */
-float round_nz(uint32_t dt, float v) {
-    float r = round_to(dt, v);
-    if (r == 0.0f || !std::isfinite(r)) r = std::copysign(tiny_of(dt), v == 0.0f ? 1.0f : v);
-    return r;
-}
-
 /* ------------------------------------------------------------------ the named codebooks */
 struct NamedTable { const char* name; std::vector<float> v; };
 
@@ -910,11 +891,16 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
         if (lo > 0.0f) lo = 0.0f;
         if (hi < 0.0f) hi = 0.0f;
         float s = (hi - lo) / (float)(g.qmax);
-        if (!(s > 0.0f)) s = 1e-12f;
         b.lo = lo;
-        b.s = round_to(g.scale_dt, s);
-        b.inv = 1.0f / b.s;
-        b.zero = clampi((int)(-lo / b.s + 0.5f), 0, g.qmax);
+        if (s > 0.0f) {
+            b.s = round_nz(g.scale_dt, s);
+            b.inv = 1.0f / b.s;
+            b.zero = clampi((int)(-lo / b.s + 0.5f), 0, g.qmax);
+        } else {
+            b.s = round_to(g.scale_dt, 1e-12f);
+            b.inv = b.s != 0.0f ? 1.0f / b.s : 0.0f;
+            b.zero = b.s != 0.0f ? clampi((int)(-lo / b.s + 0.5f), 0, g.qmax) : 0;
+        }
         store_first_level(g, resid, &b);
         return b;
     }
@@ -965,14 +951,14 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
          * differ in the last f32 place and can round a narrow scale differently. */
         float s = 1.0f;
         if (amax > 0.0f) s = g.scale_dt == RAD_F32 ? amax / g.fmax : amax * (1.0f / g.fmax);
-        b.s = round_to(g.scale_dt, s);
+        b.s = round_nz(g.scale_dt, s);
         b.inv = 1.0f / b.s;
     } else {
-        /* An all-zero block gets 1e-12: finite reciprocal, zero codes. */
+        /* An all-zero block gets 1e-12 rounded to the scale dtype (0 for narrow dtypes, keeping
+         * inv = 0 so codes stay 0 without Inf/NaN); any non-zero block floors at tiny_of. */
         float s = amax / (float)g.qmax;
-        if (!(s > 0.0f)) s = 1e-12f;
-        b.s = round_to(g.scale_dt, s);
-        b.inv = 1.0f / b.s;
+        b.s = s > 0.0f ? round_nz(g.scale_dt, s) : round_to(g.scale_dt, 1e-12f);
+        b.inv = b.s != 0.0f ? 1.0f / b.s : 0.0f;
     }
     b.inv_d = b.inv;
     store_first_level(g, resid, &b);
