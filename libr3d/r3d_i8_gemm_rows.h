@@ -135,6 +135,11 @@ extern "C" int64_t r3dh_rad_gemm_iqr_scratch(const RadArgs*);
 extern "C" int r3dh_rad_layout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 extern "C" int r3dh_rad_relayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int r3dh_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+inline constexpr int64_t kIqrKw[] = {0, 4, 8};
+inline constexpr int64_t kIqrVgpr[] = {0, 128, 192};
+inline constexpr RadTunable tIqrGemv[] = {
+    {"kw", kIqrKw, 3, 0, "K-wave count a block: 0 = 4 at N >= 2048, else 8"},
+    {"vgpr", kIqrVgpr, 3, 0, "per-wave VGPR budget (the occupancy knob): 0 = the target's unconstrained allocation, 128 and 192 are caps (12 and 8 waves)"}};
 inline constexpr RadConstraint iqr_m64_constraints[]{
     {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 64},
     {"K", RAD_C_GE, 256}, {"K", RAD_C_DIV, 256}, {"N", RAD_C_GE, 128}, {"N", RAD_C_DIV, 128}};
@@ -147,7 +152,7 @@ inline constexpr RadKernelInfo iqr_m64{
     "scale a row and a factor a 128-K block, or u4..u7 under a bf16 scale a (row, 128); wins over gemm_nt_q_iqr, which stays the fallback",
     "i8 A with an f32 scale per (row, 128 K) (had_quant_act_i8g's), the weight in the stored form this row's relayout hook writes (tag r3dh.iqr.w), bf16 C; "
     "the product is within f32 rounding of quant_dot, not bit-identical to it as gemm_nt_q_iqr is",
-    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, iqr_m64_constraints, std::size(iqr_m64_constraints), nullptr, 0, nullptr,
+    RAD_DOMAIN_DEVICE, R3D_PRIO_GEMM_FP8, iqr_m64_constraints, std::size(iqr_m64_constraints), tIqrGemv, 2, nullptr,
     nullptr, nullptr, r3dh_rad_gemm_iqr_m64, r3dh_rad_gemm_iqr_scratch, r3dh_rad_layout_iqr, r3dh_rad_relayout_iqr,
     r3d_shape_gemm_iqr, r3dh_rad_unrelayout_iqr};
 extern "C" int r3dh_rad_gemm_iqr_tiled(const RadArgs*, RadStream);
@@ -178,7 +183,7 @@ inline constexpr RadKernelInfo iqr_gated_m16{
     "M <= 16, K a multiple of 256, N (gate rows then up rows) a multiple of 256 and of the trellis run, dtype i8a8h, group 128, act silu",
     "the IQR GEMM row's operands (i8 A with an f32 scale per (row, 128 K), the weight in the stored form tagged r3dh.iqr.w), an i8 q [M, N/2] with an f32 scale per (row, 128) and an optional bf16 "
     "product; the pair's bytes by construction",
-    RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, iqr_gated_m16_constraints, std::size(iqr_gated_m16_constraints), nullptr, 0, nullptr,
+    RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, iqr_gated_m16_constraints, std::size(iqr_gated_m16_constraints), tIqrGemv, 2, nullptr,
     nullptr, nullptr, r3dh_rad_gemm_iqr_gated, r3dh_rad_gemm_iqr_gated_scratch, r3dh_rad_layout_iqr, r3dh_rad_relayout_iqr,
     r3d_shape_gemm_iqr_gated, r3dh_rad_unrelayout_iqr};
 #endif

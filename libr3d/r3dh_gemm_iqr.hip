@@ -81,8 +81,16 @@ __device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
 /* ---- the GEMV: one token, or two at 2 and 3 bits (libr4d's iqr_gemv_kernel, its computed
  * trellis under one f32 scale a row: each value's masked hash dotted with its column's activation
  * byte in every byte lane sums the value's bytes and multiplies in one instruction). */
-template <class F, uint32_t MT, uint32_t KW, class CH>
-__global__ __launch_bounds__(KW * kWave)
+/* The GEMV's register budget (the `vgpr` tune axis): amdgpu_num_vgpr takes a literal, so the
+ * budget travels as a waves-per-EU minimum (the attribute accepts a template-dependent value).
+ * gfx11 has 1536 VGPRs a SIMD at granule 8: 12 waves is <= 128 VGPR, 8 waves <= 192. The default
+ * is a one-wave floor, i.e. unconstrained: it reproduces the pre-axis object exactly (a floor of
+ * 8 waves, the 192-VGPR budget, moves the down-proj GEMV from 115 to 120 VGPR and reschedules
+ * it, measured on gfx1100 -- the allocator reads the floor as a target, not just a cap). */
+#define R3DH_IQR_DEF_WAVES 1
+
+template <class F, uint32_t MT, uint32_t KW, uint32_t VG, class CH>
+__global__ __launch_bounds__(KW * kWave) __attribute__((amdgpu_waves_per_eu(VG == 128u ? 12 : (VG == 192u ? 8 : R3DH_IQR_DEF_WAVES))))
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld) {
     using D = Dec<F, true>;
@@ -327,6 +335,7 @@ struct Operands {
     long long M, N, K, nkb, a_ld, sa_ld;
     uint32_t word;
     bool chain;   /* the chained forms (r3dh_chain.h): the engine resolved the row with chain = 1 */
+    int kw, vgpr; /* the GEMV's tune axes (both 0 = the compiled-in rule) */
 };
 
 int operands(const RadArgs* a, Operands* g) {
@@ -336,6 +345,10 @@ int operands(const RadArgs* a, Operands* g) {
     g->bs = r3dh_opt(a, 3);
     g->y = r3dh_opt(a, 4);
     g->chain = r3dh_geti_or(a, "chain", 0) != 0;   /* used at decode heights (launch_form) */
+    g->kw = (int)r3dh_geti_or(a, "kw", 0);
+    g->vgpr = (int)r3dh_geti_or(a, "vgpr", 0);
+    if ((g->kw != 0 && g->kw != 4 && g->kw != 8) || (g->vgpr != 0 && g->vgpr != 128 && g->vgpr != 192))
+        return R3DH_NO(RAD_E_INVAL);
     if (!g->a || !g->as || !g->b || !g->bs || !g->y) return R3DH_NO(RAD_E_INVAL);
     if (!is_weight_dtype(g->b->dtype) || !is_scale_dtype(g->bs->dtype)) return R3DH_NO(RAD_E_DTYPE);
     g->word = g->b->dtype & kWordMask;
@@ -392,19 +405,26 @@ int launch_form(const Operands& g, RadStream stream) {
      * the per-op profile, so it is not kept: what limits these rows is the trellis decode, not
      * the wave count.) */
     const bool wide = N >= 2048u;
+    const uint32_t kwsel = g.kw ? (uint32_t)g.kw : (wide ? 4u : 8u);   /* the `kw` axis */
     Operands gc = g;
     gc.chain = g.chain && M <= 64u;   /* r3dh_chain.h's decode heights */
     if (M <= gemv_max<F>()) {
-#define R3DH_IQR_GV(mt_, kw_)                                                                     \
+#define R3DH_IQR_GV(mt_, kw_, vg_)                                                                \
         rc = gc.chain                                                                              \
-           ? R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, r4dchain>), dim3(N / 16u),           \
+           ? R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, vg_, r4dchain>), dim3(N / 16u),      \
                        dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)                         \
-           : R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, HaloUnchained>), dim3(N / 16u),      \
+           : R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, vg_, HaloUnchained>), dim3(N / 16u), \
                        dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)
-        if (M == 1u) { if (wide) R3DH_IQR_GV(1u, 4u); else R3DH_IQR_GV(1u, 8u); }
+        /* The macro's `vg_` must be a literal (the attribute's argument is a template value). */
+#define R3DH_IQR_GV_VG(mt_, kw_)                                                                  \
+        if (g.vgpr == 128) R3DH_IQR_GV(mt_, kw_, 128u);                                            \
+        else if (g.vgpr == 192) R3DH_IQR_GV(mt_, kw_, 192u);                                       \
+        else R3DH_IQR_GV(mt_, kw_, 0u)
+        if (M == 1u) { if (kwsel == 4u) R3DH_IQR_GV_VG(1u, 4u); else R3DH_IQR_GV_VG(1u, 8u); }
         else if constexpr (gemv_max<F>() >= 2u) {
-            if (wide) R3DH_IQR_GV(2u, 4u); else R3DH_IQR_GV(2u, 8u);
+            if (kwsel == 4u) R3DH_IQR_GV_VG(2u, 4u); else R3DH_IQR_GV_VG(2u, 8u);
         }
+#undef R3DH_IQR_GV_VG
 #undef R3DH_IQR_GV
     } else {
         /* Eight 16-token tiles a block where the row takes them: one decoded weight unit then
