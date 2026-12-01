@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
@@ -135,14 +136,34 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (const auto r = j.find("layer_range"); r != j.end() && r->is_array() && r->size() == 2 &&
-                                                  (*r)[0].is_number_integer() &&
-                                                  (*r)[1].is_number_integer()) {
-            out->first = (*r)[0].get<int>();
-            out->last  = (*r)[1].get<int>();
+        if (const auto r = j.find("layer_range"); r != j.end()) {
+            if (!r->is_array() || r->size() != 2 ||
+                !(*r)[0].is_number_integer() || !(*r)[1].is_number_integer()) {
+                *why = "control vector " + path + ": 'layer_range' must be a 2-element integer array";
+                return RAD_E_FORMAT;
+            }
+            const int64_t r0 = (*r)[0].get<int64_t>();
+            const int64_t r1 = (*r)[1].get<int64_t>();
+            if (r0 < INT_MIN || r0 > INT_MAX || r1 < INT_MIN || r1 > INT_MAX) {
+                *why = "control vector " + path + ": 'layer_range' values out of range";
+                return RAD_E_FORMAT;
+            }
+            out->first = (int) r0;
+            out->last  = (int) r1;
         }
-        if (const auto s = j.find("scale"); s != j.end() && s->is_number())
-            out->scale = (float) s->get<double>();
+        if (const auto s = j.find("scale"); s != j.end()) {
+            if (!s->is_number()) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            const double sv = s->get<double>();
+            const float sf = (float) sv;
+            if (!std::isfinite(sv) || !std::isfinite(sf)) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            out->scale = sf;
+        }
     } catch (const std::exception& e) {
         *why = "control vector " + path + ": not readable JSON (" + e.what() + ")";
         return RAD_E_INVAL;
