@@ -64,6 +64,7 @@ int rad_engine_claim(const std::string& arch_plugin, int n_ranks, int* slot_base
 
 void rad_engine_release(const std::string& arch_plugin, int slot_base, int n_ranks) {
     std::lock_guard<std::mutex> lk(g_claim_mu);
+    if (slot_base < 0) return;
     for (int i = 0; i < n_ranks && slot_base + i < RAD_MAX_SLOTS; ++i) g_slot_held[slot_base + i] = false;
     auto it = g_arch_engines.find(arch_plugin);
     if (it != g_arch_engines.end() && --it->second <= 0) g_arch_engines.erase(it);
