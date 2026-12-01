@@ -4946,6 +4946,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qk_norm_rope_gate_bf16", "qk_norm_rope_gate_kv_store_i8", "qk_norm_rope_gate_kv_store_bf16",
         "rope_table_f32",
         /* the norm and gate quantisers (r3d_rmsnorm_had_quant_i8g.hip, r3d_gate_had_quant_i8g.hip) */ "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_iq8r", "gate_had_quant_i8g_bf16", "gate_had_quant_iq8r",
+        /* the plain rmsnorm and the add/mul pair (r3d_model_bf16.hip) */ "rmsnorm_bf16", "add_bf16", "mul_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 1;

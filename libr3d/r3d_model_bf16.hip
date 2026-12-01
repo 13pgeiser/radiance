@@ -47,6 +47,7 @@
 #include "r3d_args.h"
 #include "r3d_common.h"
 #include "r3d_launch.h"
+#include "r3dh_chain.h"
 #include "rad_yarn.h"
 
 #include <cmath>
@@ -224,10 +225,11 @@ __device__ __forceinline__ float act_of(float x) {
  * `mult` scales the normed row before its one rounding, for a residual branch weighted by a
  * constant (e.g. 0.5 in Gemma 4's audio feed-forward); 1 leaves the product unchanged.
  */
-template <int THR, int WDT, int F32>
+template <int THR, int WDT, int F32, class CH = HaloUnchained>
 __global__ __launch_bounds__(THR) void rmsnorm_kernel(
     const uint16_t* __restrict__ x, const void* __restrict__ w, uint16_t* __restrict__ y,
     uint32_t n, float eps, float wadd, float mult, uint32_t x_ld, uint32_t y_ld, int pair) {
+    if (CH::on) r3dh_chain_wait();
     typedef typename std::conditional<F32 != 0, float, uint16_t>::type T;
     __shared__ float lds[THR / kWave];
     const uint32_t m = blockIdx.x;
@@ -263,6 +265,7 @@ __global__ __launch_bounds__(THR) void rmsnorm_kernel(
             else ((uint16_t*)yr)[i] = f32_to_bf16(v);
         }
     }
+    if (CH::on) r3dh_chain_done();
 }
 
 /* ================================================================== layernorm
@@ -325,10 +328,11 @@ __global__ __launch_bounds__(THR) void layernorm_kernel(
  * plausible number. The f32 leg narrows nothing (round_dt(f32) is the identity), and `y` may alias
  * `a`: every element is read by the thread that writes it.
  */
-template <int THR, int MUL, int PAIR, int F32>
+template <int THR, int MUL, int PAIR, int F32, class CH = HaloUnchained>
 __global__ __launch_bounds__(THR) void binary_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, uint16_t* __restrict__ y,
     uint32_t n, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, float div) {
+    if (CH::on) r3dh_chain_wait();
     typedef typename std::conditional<F32 != 0, float, uint16_t>::type T;
     const uint32_t m = blockIdx.x;
     const T* __restrict__ ar = (const T*)a + (size_t)m * a_ld;
@@ -361,6 +365,7 @@ __global__ __launch_bounds__(THR) void binary_kernel(
             else ((uint16_t*)yr)[i] = f32_to_bf16(v);
         }
     }
+    if (CH::on) r3dh_chain_done();
 }
 
 /* ================================================================== cast
@@ -945,10 +950,18 @@ static int rmsnorm_launch(long x, long w, long y, int M, int n, float eps, float
     const uint16_t* xp = (const uint16_t*)(uintptr_t)x;
     uint16_t* yp = (uint16_t*)(uintptr_t)y;
     const void* wp = (const void*)(uintptr_t)w;
+    const bool ch = r3dh_chain_flag() && M <= 64;
 #define R3D_RMS(THR, WDT)                                                                       \
-    R3D_KLAUNCH(R3D_KNAME(rmsnorm_kernel<THR, WDT, 0>), dim3((uint32_t)M), dim3(THR),           \
-                (hipStream_t)(uintptr_t)stream, xp, wp, yp, (uint32_t)n, eps, wadd, mult,       \
-                (uint32_t)x_ld, (uint32_t)y_ld, pair)
+    do {                                                                                        \
+        if (ch)                                                                                 \
+            R3D_KLAUNCH(R3D_KNAME(rmsnorm_kernel<THR, WDT, 0, r4dchain>), dim3((uint32_t)M),    \
+                        dim3(THR), (hipStream_t)(uintptr_t)stream, xp, wp, yp, (uint32_t)n, eps, \
+                        wadd, mult, (uint32_t)x_ld, (uint32_t)y_ld, pair);                       \
+        else                                                                                    \
+            R3D_KLAUNCH(R3D_KNAME(rmsnorm_kernel<THR, WDT, 0, HaloUnchained>),                  \
+                        dim3((uint32_t)M), dim3(THR), (hipStream_t)(uintptr_t)stream, xp, wp,    \
+                        yp, (uint32_t)n, eps, wadd, mult, (uint32_t)x_ld, (uint32_t)y_ld, pair); \
+    } while (0)
     if (wdt == R3D_DT_F32) {
         if (thr == (int)kNarrow) R3D_RMS(kNarrow, R3D_DT_F32); else R3D_RMS(kThreads, R3D_DT_F32);
     } else if (wdt == R3D_DT_BF16) {
@@ -1069,11 +1082,22 @@ static int binary_launch(long a, long b, long y, int M, int n, int a_ld, int b_l
     if (a_ld < n || y_ld < n || (!bcast && b_ld < n)) return -3;
     const int thr = row_threads(n);
     const int pair = f32 ? 0 : row_pair(y, n, a_ld, y_ld) && (bcast || (b_ld & 1) == 0);
+    const bool ch = r3dh_chain_flag() && M <= 64 && !f32;
 #define R3D_BIN(THR, MUL, PAIR, F32)                                                            \
-    R3D_KLAUNCH(R3D_KNAME(binary_kernel<THR, MUL, PAIR, F32>), dim3((uint32_t)M), dim3(THR),    \
-                (hipStream_t)(uintptr_t)stream, (const uint16_t*)(uintptr_t)a,                   \
-                (const uint16_t*)(uintptr_t)b, (uint16_t*)(uintptr_t)y, (uint32_t)n,             \
-                (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, div)
+    do {                                                                                        \
+        if (ch)                                                                                 \
+            R3D_KLAUNCH(R3D_KNAME(binary_kernel<THR, MUL, PAIR, F32, r4dchain>),                \
+                        dim3((uint32_t)M), dim3(THR), (hipStream_t)(uintptr_t)stream,           \
+                        (const uint16_t*)(uintptr_t)a, (const uint16_t*)(uintptr_t)b,           \
+                        (uint16_t*)(uintptr_t)y, (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld,   \
+                        (uint32_t)y_ld, div);                                                   \
+        else                                                                                    \
+            R3D_KLAUNCH(R3D_KNAME(binary_kernel<THR, MUL, PAIR, F32, HaloUnchained>),           \
+                        dim3((uint32_t)M), dim3(THR), (hipStream_t)(uintptr_t)stream,           \
+                        (const uint16_t*)(uintptr_t)a, (const uint16_t*)(uintptr_t)b,           \
+                        (uint16_t*)(uintptr_t)y, (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld,   \
+                        (uint32_t)y_ld, div);                                                   \
+    } while (0)
 #define R3D_BIN_M(THR)                                                                          \
     do {                                                                                        \
         if (mul) { if (pair) R3D_BIN(THR, 1, 1, 0); else R3D_BIN(THR, 1, 0, 0); }               \
@@ -1536,6 +1560,7 @@ static inline int r3d_launch_ok(int rc) { return rc == 0 ? RAD_OK : R3D_NO(RAD_E
 enum { RMS_X = 0, RMS_W, RMS_Y };
 
 extern "C" int r3d_rad_rmsnorm(const RadArgs* a, RadStream s) {
+    HaloChainScope chs_(r3dh_chain_small(a, 64));
     const RadTensor* x = r3d_opt(a, RMS_X);
     const RadTensor* w = r3d_opt(a, RMS_W);
     const RadTensor* y = r3d_opt(a, RMS_Y);
@@ -1684,6 +1709,7 @@ extern "C" int r3d_rad_layernorm(const RadArgs* a, RadStream s) {
  * than one row applies to every row, and nothing else broadcasts. Only `add` has `div` (mul's
  * schema has no div key); zero, NaN and infinity are refused, as by the reference. */
 static int binary_shim(const RadArgs* a, RadStream s, int mul) {
+    HaloChainScope chs_(r3dh_chain_small(a, 64));
     const RadTensor* A = r3d_opt(a, 0);
     const RadTensor* B = r3d_opt(a, 1);
     const RadTensor* Y = r3d_opt(a, 2);
