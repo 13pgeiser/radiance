@@ -3,7 +3,7 @@
  * cu_k) and a fast path for `attn_dense` (keys = the entry's own rows).
  *
  * Serves:
- *   - head_dim = 64, 128, 192, 256; any gqa; causal 0 or 1 (counted from each run's start)
+ *   - head_dim = 64, 128, 192, 256, 384, 512 (a VAE's one-head mid-block attention); any gqa; causal 0 or 1 (counted from each run's start)
  *   - bf16 q, k, v and out; i32 cu_seqlens (and cu_k); rows pitched (column slices of a fused
  *     projection) or packed; f32 softmax
  *   - attn_dense only without window / window_right / block / cu_div != 1; anything else goes to
@@ -699,6 +699,9 @@ static int xattn_launch(const XAttn& x, RadStream stream)
     case 128: XLAUNCH(128, 1, 32); break;
     case 192: XLAUNCH(192, 1, 32); break;
     case 256: XLAUNCH(256, 1, 32); break;
+    case 384: XLAUNCH(384, 1, 32); break;              /* 52 KiB of LDS: one block a CU */
+    /* 16 keys a tile: K and V of 32 keys at 512 dims would need 70 KB of LDS. */
+    case 512: XLAUNCH(512, 1, 16); break;
     default:  return RAD_E_UNSUPPORTED;
     }
 #undef XLAUNCH
@@ -732,7 +735,8 @@ extern "C" int cdna_rad_attn_cross(const RadArgs* a, RadStream stream)
     x.gqa    = cdna_geti_or(a, "gqa", 1);
     x.causal = cdna_geti_or(a, "causal", 0);
     if (x.hd <= 0 || x.gqa <= 0 || x.causal < 0 || x.causal > 1) return CDNA_NO(RAD_E_SHAPE);
-    if (x.hd != 64 && x.hd != 128 && x.hd != 192 && x.hd != 256) return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (x.hd != 64 && x.hd != 128 && x.hd != 192 && x.hd != 256 && x.hd != 384 && x.hd != 512)
+        return CDNA_NO(RAD_E_UNSUPPORTED);
     if (!xattn_heads(x)) return CDNA_NO(RAD_E_STRIDE);
     if (x.hv != x.hk || x.ho != x.nh || x.hk * x.gqa != x.nh || x.to < x.total || x.total <= 0)
         return CDNA_NO(RAD_E_SHAPE);
@@ -753,7 +757,8 @@ extern "C" int cdna_rad_attn_dense_mfma(const RadArgs* a, RadStream stream)
     x.causal = cdna_geti_or(a, "causal", 0);
     const bool plain = cdna_geti_or(a, "window", 0) == 0 && cdna_geti_or(a, "window_right", 0) == 0 &&
                        cdna_geti_or(a, "block", 0) == 0 && cdna_geti_or(a, "cu_div", 1) == 1;
-    const bool hd_ok = x.hd == 64 || x.hd == 128 || x.hd == 192 || x.hd == 256;
+    const bool hd_ok = x.hd == 64 || x.hd == 128 || x.hd == 192 || x.hd == 256 || x.hd == 384 ||
+                       x.hd == 512;
     if (!plain || !hd_ok || x.gqa <= 0 || x.causal < 0 || x.causal > 1 ||
         x.q->dtype != RAD_BF16 || x.k->dtype != RAD_BF16 || x.v->dtype != RAD_BF16 ||
         x.o->dtype != RAD_BF16 || x.cu->dtype != RAD_I32 || !cdna_contig(x.cu) ||

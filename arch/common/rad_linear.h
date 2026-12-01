@@ -238,8 +238,10 @@ inline int QuantAct::declare(RadBuilder* b, const Geom& g, const ActQ& act, int6
 inline void QuantAct::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (!op) return;
     if (rows <= 0) rows = T - r0;
-    RAD_ISSUE(c, op, brow_slice(a.x, r0, rows, n), brow_slice(a.cq(), r0, rows, n),
-              brow_slice(a.cs(), r0, rows, n / a.cg()));
+    /* Banded by the rows it quantises, as every LinearQ issue is: a pass's batch can count other
+     * units (an image filter's pixels). */
+    RAD_ISSUE_N(c, op, rows, brow_slice(a.x, r0, rows, n), brow_slice(a.cq(), r0, rows, n),
+                brow_slice(a.cs(), r0, rows, n / a.cg()));
 }
 
 inline void QuantAct::step_n(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {

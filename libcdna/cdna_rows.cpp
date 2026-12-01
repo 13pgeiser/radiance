@@ -552,7 +552,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_attn_cross, nullptr, nullptr, nullptr, cdna_shape_attn_cross },
     { "attn_dense_mfma_bf16", "attn_dense", "attn",
       "unpaged varlen attention over cu_seqlens segments, MFMA flash attention (scalar fallback)",
-      "head_dim 64/128/192/256 MFMA without window/block/cu_div; else the scalar kernel (head_dim <= 512)",
+      "head_dim 64/128/192/256/384/512 MFMA without window/block/cu_div; else the scalar kernel (head_dim <= 1152)",
       "bf16 q, k, v and out, i32 cu_seqlens, f16 MFMA products, fp32 softmax",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,
       ROW(cAttnDenseBf16), NOTUNE,

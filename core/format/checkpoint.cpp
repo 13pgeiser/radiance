@@ -1009,7 +1009,137 @@ int Checkpoint::open_diffusers() {
         RAD_ERR("%s: a diffusers pipeline with no component weights", dir_.c_str());
         return RAD_E_NOTFOUND;
     }
+    if (meta_.arch == "kandinskyimagesr") RAD_TRY(finish_kandinsky_sr());
     meta_.finish();
+    return RAD_OK;
+}
+
+/* Kandinsky ImageSR 2.0 (KandinskyImageSRPipeline): a one-step restorer of bicubic-upsampled 1024
+ * pixel tiles, its transformer baked for 26 timesteps (no text encoder), the FLUX.1 VAE. The
+ * pipeline's constants that are weights here, in f32:
+ *
+ *   transformer.visual_embeddings.in_layer.weight  its K columns reordered from the patch's
+ *       (ph, pw, c) to pixel_unshuffle's (c, ph, pw), and times the VAE's scaling factor: the
+ *       plugin feeds the encoder's mode straight in, as mode * scaling is what the pipeline does
+ *   transformer.out_layer.mod_table  [timesteps, 2 D], the output layer's modulation of each baked
+ *       timestep: out_layer.modulation(silu(time_embed_table)), [shift | scale]
+ *   transformer.rope_pos  [3, n]: each latent patch's rotary position (0, row, column), component
+ *       major, over the fixed baked_latent_size / patch grid
+ *
+ * The pixels-in, pixels-out model has no vocabulary; its dimensions are the transformer's. */
+int Checkpoint::finish_kandinsky_sr() {
+    auto find_t = [&](const std::string& n) -> SrcTensor* {
+        auto it = index_.find(n);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    auto f32 = [](const SrcTensor* t) {
+        std::vector<float> v((size_t)t->numel());
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = rad_load_f32((const uint8_t*)t->data, t->rad_dtype, (int64_t)i);
+        return v;
+    };
+    auto geti = [&](const std::string& k, int64_t d) {
+        const char* v = meta_.get(k);
+        return v ? std::atoll(v) : d;
+    };
+    auto getf = [&](const std::string& k, double d) {
+        const char* v = meta_.get(k);
+        return v ? std::atof(v) : d;
+    };
+    SrcTensor* in = find_t("transformer.visual_embeddings.in_layer.weight");
+    SrcTensor* te = find_t("transformer.time_embed_table");
+    SrcTensor* mw = find_t("transformer.out_layer.modulation.out_layer.weight");
+    SrcTensor* mb = find_t("transformer.out_layer.modulation.out_layer.bias");
+    const int64_t D = geti("transformer.model_dim", 2560), C = geti("transformer.in_visual_dim", 16);
+    const int64_t lat = geti("transformer.baked_latent_size", 128);
+    const char* ps = meta_.get("transformer.patch_size");
+    const double scaling = getf("vae.scaling_factor", 0.3611);
+    if (!in || !te || !mw || !mb || in->shape.size() != 2 || in->shape[0] != D ||
+        in->shape[1] != 4 * C || te->shape.size() != 2 || mw->shape.size() != 2 ||
+        mw->shape[1] != te->shape[1] || mw->shape[0] != 2 * D || !ps ||
+        std::string(ps).find("1 2 2") == std::string::npos ||
+        geti("transformer.visual_cond", 0) != 0 || geti("transformer.baked_visual_modulation", 0) != 1) {
+        RAD_ERR("%s: not the Kandinsky ImageSR 2.0 bundle served here (a baked-modulation "
+                "transformer of 1 x 2 x 2 patches without visual conditioning)", dir_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    const int64_t n_baked = te->shape[0];
+    std::vector<SrcTensor> add;
+    auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        add.push_back(std::move(v));
+    };
+    {
+        const std::vector<float> W = f32(in);
+        std::vector<float> R(W.size());
+        for (int64_t o = 0; o < D; ++o)
+            for (int64_t p = 0; p < 4; ++p)
+                for (int64_t c = 0; c < C; ++c)
+                    R[(size_t)(o * 4 * C + c * 4 + p)] =
+                        (float)((double)W[(size_t)(o * 4 * C + p * C + c)] * scaling);
+        in->data = nullptr;
+        owned("transformer.visual_embeddings.in_layer.weight", { D, 4 * C }, std::move(R));
+    }
+    {
+        const std::vector<float> T = f32(te), W = f32(mw), B = f32(mb);
+        const int64_t nt = te->shape[0], td = te->shape[1];
+        std::vector<float> M((size_t)(nt * 2 * D));
+        for (int64_t i = 0; i < nt; ++i) {
+            std::vector<double> s((size_t)td);
+            for (int64_t k = 0; k < td; ++k) {
+                const double x = T[(size_t)(i * td + k)];
+                s[(size_t)k] = x / (1.0 + std::exp(-x));
+            }
+            for (int64_t o = 0; o < 2 * D; ++o) {
+                double acc = B[(size_t)o];
+                for (int64_t k = 0; k < td; ++k) acc += (double)W[(size_t)(o * td + k)] * s[(size_t)k];
+                M[(size_t)(i * 2 * D + o)] = (float)acc;
+            }
+        }
+        owned("transformer.out_layer.mod_table", { nt, 2 * D }, std::move(M));
+    }
+    {
+        const int64_t g = lat / 2, n = g * g;
+        std::vector<float> P((size_t)(3 * n), 0.0f);
+        for (int64_t i = 0; i < n; ++i) {
+            P[(size_t)(n + i)] = (float)(i / g);
+            P[(size_t)(2 * n + i)] = (float)(i % g);
+        }
+        owned("transformer.rope_pos", { 3, n }, std::move(P));
+    }
+    for (SrcTensor& v : add) {
+        auto it = index_.find(v.name);
+        if (it != index_.end()) {
+            tensors_[it->second] = std::move(v);
+        } else {
+            index_.emplace(v.name, tensors_.size());
+            tensors_.push_back(std::move(v));
+        }
+    }
+    for (SrcTensor& v : tensors_)
+        if (!v.owned.empty()) v.data = v.owned.data();
+    meta_.set("radiance.text", "none");
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = geti("transformer.num_visual_blocks", 50);
+        m.n_embd = D;
+        m.head_dim = 128;
+        m.n_head = m.n_head_kv = D / 128;
+        m.n_ff = geti("transformer.ff_dim", 10240);
+        m.n_vocab = 1;
+        m.n_ctx_train = (lat / 2) * (lat / 2);
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    RAD_INFO("%s: Kandinsky ImageSR, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
+             "latents", dir_.c_str(), (long long)geti("transformer.num_visual_blocks", 50),
+             (long long)D, (long long)n_baked, (long long)lat);
     return RAD_OK;
 }
 
