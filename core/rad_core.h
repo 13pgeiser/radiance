@@ -1110,6 +1110,10 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    /* --checkpoint-dir DIR: back checkpoint slots with an anonymous O_DIRECT sparse file in DIR
+     * instead of holding every slot in pinned host RAM. Only a 2-slot pinned staging ring counts
+     * against host RAM; empty (default) keeps all slots in pinned host RAM. */
+    std::string checkpoint_dir;
     bool    prefix_cache = true;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and

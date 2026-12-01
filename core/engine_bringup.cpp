@@ -38,6 +38,7 @@
 
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -2229,8 +2230,11 @@ int Engine::plan() {
         const int64_t ck_n =
             cfg_.checkpoint_slots < 0 ? kCheckpointSlotsFloor : cfg_.checkpoint_slots;
         const int64_t ck_cap = INT64_MAX / 8;
-        const int64_t ck_store = !cfg_.prefix_cache || ck_slot <= 0 ? 0
-                                 : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
+        const int64_t ck_store =
+            !cfg_.prefix_cache || ck_slot <= 0 || ck_n == 0 ? 0
+            : !cfg_.checkpoint_dir.empty()
+                ? std::min(CheckpointStore::staging_bytes_for(ck_slot), ck_cap)
+            : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
         /* The direction table was allocated in declare(); it is not part of the program, and
          * claiming its bytes back keeps a deployment that offers a vector planning against the
          * same card as one that does not (VramFacts::held_out). */
@@ -4986,6 +4990,65 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what) {
         return r;
     };
     int64_t room = room_with(margin, &limit);
+    if (!cfg_.checkpoint_dir.empty()) {
+        /* Disk-backed checkpoint store: only the 2-slot pinned staging ring counts against
+         * lockable_bytes / amdgpu_pin_cap; the N slots themselves live in the sparse backing file
+         * on disk. */
+        const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
+        if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
+            const int64_t wider = room_with(keep, &limit);
+            gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
+                           "holding %s", humanb(margin - keep).c_str(), humanb(asked).c_str(),
+                           CheckpointStore::kDefaultStagingSlots, humanb(keep).c_str());
+            room = wider;
+        }
+        if (room < stage_bytes) {
+            cfg_.checkpoint_slots = 0;
+            decide("--checkpoint-slots", "0",
+                   fmt("the host cannot pin the %s staging ring for --checkpoint-dir %s: %s%s",
+                       humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
+                       limit.c_str(), gave_way.c_str()));
+            RAD_WARN("checkpoint slots: the host cannot pin the %s staging ring for "
+                     "--checkpoint-dir %s: %s%s. Every prefix hit on this model prefills from the "
+                     "start.", humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
+                     limit.c_str(), gave_way.c_str());
+            return RAD_OK;
+        }
+        const int64_t want = checkpoint_slots_want(*pol, cfg_.max_seqs, ctx, interval);
+        const int64_t stride = align_up(slot, DirectFile::alignment());
+        int64_t chosen = want;
+        std::string bound;
+        struct statvfs stv{};
+        if (::statvfs(cfg_.checkpoint_dir.c_str(), &stv) == 0 && stv.f_frsize > 0) {
+            const uint64_t avail = (uint64_t)stv.f_bavail * (uint64_t)stv.f_frsize;
+            const int64_t half_avail = (int64_t)std::min<uint64_t>(avail / 2, (uint64_t)INT64_MAX);
+            const int64_t disk_cap = stride > 0 ? half_avail / stride : 0;
+            if (disk_cap < chosen) {
+                chosen = disk_cap;
+                bound = fmt("; %lld wanted, held to half of free disk space in %s (%s)",
+                            (long long)want, cfg_.checkpoint_dir.c_str(),
+                            humanb(half_avail).c_str());
+            }
+        }
+        cfg_.checkpoint_slots = chosen;
+        const int64_t per_seq = pol->held(ctx, interval) + 1;
+        const std::string need =
+            fmt("%lld a sequence for --max-num-seqs %lld: %s keeps %lld for a %lld-token session "
+                "at a %lld-token interval, and one more for a running turn", (long long)per_seq,
+                (long long)cfg_.max_seqs, pol->name(), (long long)(per_seq - 1), (long long)ctx,
+                (long long)interval);
+        decide("--checkpoint-slots", std::to_string(chosen), need + bound + gave_way);
+        if (chosen == 0) {
+            RAD_WARN("checkpoint slots: --checkpoint-dir %s has no room for one %s snapshot of %s",
+                     cfg_.checkpoint_dir.c_str(), what, humanb(stride).c_str());
+            return RAD_OK;
+        }
+        RAD_INFO("checkpoint slots: auto: %lld %s snapshot(s) of %s in %s (%s on disk, %s pinned "
+                 "staging); %s%s%s", (long long)chosen, what, humanb(slot).c_str(),
+                 cfg_.checkpoint_dir.c_str(), humanb(stride * chosen).c_str(),
+                 humanb(stage_bytes).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
+        return RAD_OK;
+    }
     if (const int64_t keep = host_reserve_for_floor(floor_bytes, room, margin); keep < margin) {
         /* The host has the bytes, but the reserve stood between them and a store that works.
          * Take back exactly the shortfall and say so; a host that cannot pin the floor even
@@ -5087,7 +5150,9 @@ int Engine::configure_kv() {
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;
             for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
-            still += slot * cfg_.checkpoint_slots;
+            still += cfg_.checkpoint_dir.empty()
+                         ? slot * cfg_.checkpoint_slots
+                         : CheckpointStore::staging_bytes_for(slot);
         }
         RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
     }
@@ -5167,39 +5232,71 @@ int Engine::configure_kv() {
         if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what));
         const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
         if (slot > 0 && n > 0 && cfg_.prefix_cache) {
-            /* Pinned all at once and outside every pool. A store larger than the memory left would
-             * push the process into reclaim, which stalls it without a word; one that cannot be had
-             * would leave every prefix hit on this model prefilling from the start, which no counter
-             * makes visible. Either stops startup. */
-            const bool sized = n <= INT64_MAX / slot;
-            auto refuse = [&](const std::string& reason) {
-                RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
-                        "memory, which %s. Lower --checkpoint-slots (a larger "
-                        "--checkpoint-interval needs fewer for the same context), or pass "
-                        "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
-                        "this model then prefilling from the start", (long long)n, what,
-                        sized_auto ? " (auto)" : "",
-                        humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
-                        reason.c_str(), what);
-                return RAD_E_NOMEM;
-            };
-            if (!sized) return refuse("no host has");
-            std::string why;
-            /* The same reserve rule the sizing used, or a count that auto could fit by giving the
-             * reserve back would be refused a few lines after it was chosen. */
-            std::string guard_why;
-            const int64_t want_bytes = slot * n;
-            const int64_t marg = host_reserve_for_floor(
-                want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
-                host_headroom_bytes());
-            if (!lockable_room(want_bytes, 0, marg, false, &why))
-                return refuse("does not fit: " + why);
-            if (ck_store_.open(slot, slot * n) != RAD_OK)
-                return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
-            if (!sized_auto)
-                RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
-                         "none of it on the card", (long long)n, what, humanb(slot).c_str(),
-                         humanb(ck_store_.cap_bytes()).c_str());
+            if (!cfg_.checkpoint_dir.empty()) {
+                const int64_t stride = align_up(slot, DirectFile::alignment());
+                const bool sized = n <= INT64_MAX / stride;
+                const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
+                auto refuse_disk = [&](const std::string& reason) {
+                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s in %s (%s on disk, "
+                            "%s pinned staging): %s", (long long)n, what,
+                            sized_auto ? " (auto)" : "", humanb(slot).c_str(),
+                            cfg_.checkpoint_dir.c_str(),
+                            sized ? humanb(stride * n).c_str() : "more than 8 EiB",
+                            humanb(stage_bytes).c_str(), reason.c_str());
+                    return RAD_E_NOMEM;
+                };
+                if (!sized) return refuse_disk("exceeds addressable file size");
+                std::string why, guard_why;
+                const int64_t marg = host_reserve_for_floor(
+                    stage_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
+                    host_headroom_bytes());
+                if (!lockable_room(stage_bytes, 0, marg, false, &why))
+                    return refuse_disk("staging ring does not fit in pinned host memory: " + why);
+                const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n);
+                if (drc != RAD_OK)
+                    return refuse_disk(std::string("could not open disk checkpoint store: ") +
+                                       rad_strerror(drc));
+                if (!sized_auto)
+                    RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in %s (%s on disk, "
+                             "%s pinned staging, %s)", (long long)n, what, humanb(slot).c_str(),
+                             cfg_.checkpoint_dir.c_str(), humanb(ck_store_.cap_bytes()).c_str(),
+                             humanb(ck_store_.pinned_bytes()).c_str(),
+                             ck_store_.direct() ? "O_DIRECT" : "buffered");
+            } else {
+                /* Pinned all at once and outside every pool. A store larger than the memory left would
+                 * push the process into reclaim, which stalls it without a word; one that cannot be had
+                 * would leave every prefix hit on this model prefilling from the start, which no counter
+                 * makes visible. Either stops startup. */
+                const bool sized = n <= INT64_MAX / slot;
+                auto refuse = [&](const std::string& reason) {
+                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
+                            "memory, which %s. Lower --checkpoint-slots (a larger "
+                            "--checkpoint-interval needs fewer for the same context), or pass "
+                            "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
+                            "this model then prefilling from the start", (long long)n, what,
+                            sized_auto ? " (auto)" : "",
+                            humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
+                            reason.c_str(), what);
+                    return RAD_E_NOMEM;
+                };
+                if (!sized) return refuse("no host has");
+                std::string why;
+                /* The same reserve rule the sizing used, or a count that auto could fit by giving the
+                 * reserve back would be refused a few lines after it was chosen. */
+                std::string guard_why;
+                const int64_t want_bytes = slot * n;
+                const int64_t marg = host_reserve_for_floor(
+                    want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
+                    host_headroom_bytes());
+                if (!lockable_room(want_bytes, 0, marg, false, &why))
+                    return refuse("does not fit: " + why);
+                if (ck_store_.open(slot, slot * n) != RAD_OK)
+                    return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
+                if (!sized_auto)
+                    RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
+                             "none of it on the card", (long long)n, what, humanb(slot).c_str(),
+                             humanb(ck_store_.cap_bytes()).c_str());
+            }
         } else if (slot > 0 && cfg_.prefix_cache && !sized_auto) {
             RAD_INFO("checkpoint slots: --checkpoint-slots 0 keeps no %s snapshot, so every "
                      "prefix hit on this model prefills from the start", what);

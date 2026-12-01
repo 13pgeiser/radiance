@@ -97,7 +97,7 @@ static int configure_pools(Pools& p, const Config& c, int64_t capacity = 0) {
 
 struct Fixture {
     Pools pools;
-    HostArena ck;              /* the engine's snapshot store, in miniature */
+    CheckpointStore ck;        /* the engine's snapshot store, in miniature */
     KVManager kv;
     PrefixCache pc;
     Config cfg = small_config();
@@ -4186,7 +4186,7 @@ TEST(each_rank_addresses_its_own_window_of_a_shared_snapshot_slot) {
     CHECK_OK(lead.build(/*with_linear=*/true, /*ckpt_slots=*/0));
     CHECK_OK(follow.build(/*with_linear=*/true, /*ckpt_slots=*/0));
     const int64_t shard = lead.kv.checkpoint_bytes();
-    HostArena store;
+    CheckpointStore store;
     CHECK_OK(store.open(2 * shard, 2 * shard * 3));
     lead.kv.set_checkpoint_store(&store, 0);
     follow.kv.set_checkpoint_store(&store, shard);
@@ -7104,7 +7104,7 @@ TEST(each_rank_restores_its_own_shard_of_a_shared_checkpoint) {
     REQUIRE_EQ(lead.build_groups(hybrid_conv_groups()), RAD_OK);
     REQUIRE_EQ(fol.build_groups(hybrid_conv_groups()), RAD_OK);
     const int64_t shard = lead.kv.checkpoint_bytes();
-    HostArena store;
+    CheckpointStore store;
     REQUIRE_EQ(store.open(2 * shard, 2 * shard * 2), RAD_OK);
     lead.kv.set_checkpoint_store(&store, 0);
     fol.kv.set_checkpoint_store(&store, shard);
@@ -7150,7 +7150,7 @@ TEST(a_checkpoint_carries_the_window_page_by_page_and_skips_the_padding) {
     REQUIRE(p && p->win_snap);
     const int64_t page = p->bytes_per_block, lb = p->layer_bytes_per_block();
     REQUIRE_EQ(kv.checkpoint_bytes(), p->window_blocks * page);
-    HostArena store;
+    CheckpointStore store;
     REQUIRE_EQ(store.open(kv.checkpoint_bytes(), kv.checkpoint_bytes() * 2), RAD_OK);
     kv.set_checkpoint_store(&store, 0);
     auto block = [&](int64_t l, int32_t b) {

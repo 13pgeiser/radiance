@@ -827,17 +827,22 @@ void Engine::flex_room_tick(uint64_t now_ns) {
 int64_t Engine::release_host_spare() {
     if (!parked_.load() || ck_released_.load() || !ck_store_.enabled() || ck_store_.used_slots() > 0) return 0;
     EngineScope es(owner_, cfg_.served_model_name.c_str());
-    ck_slot_ = ck_store_.slot_bytes();
-    ck_cap_ = ck_store_.cap_bytes();
+    ck_slot_   = ck_store_.slot_bytes();
+    ck_cap_    = ck_store_.cap_bytes();
+    ck_slots_  = ck_store_.capacity();
+    ck_pinned_ = ck_store_.pinned_bytes();
     ck_store_.close();
     ck_released_.store(true, std::memory_order_release);
-    return ck_cap_;
+    return ck_pinned_;
 }
 
 int Engine::repin_host_spare(std::string* why) {
     if (!ck_released_.load()) return RAD_OK;
-    if (ck_store_.open(ck_slot_, ck_cap_) != RAD_OK) {
-        *why = "the checkpoint slots' " + humanb(ck_cap_) + " of pinned host memory could not be pinned again";
+    const int rc = cfg_.checkpoint_dir.empty()
+                       ? ck_store_.open(ck_slot_, ck_cap_)
+                       : ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), ck_slot_, ck_slots_);
+    if (rc != RAD_OK) {
+        *why = "the checkpoint slots' " + humanb(ck_pinned_) + " of pinned host memory could not be pinned again";
         return RAD_E_NOMEM;
     }
     ck_released_.store(false, std::memory_order_release);
@@ -1038,6 +1043,9 @@ Engine::~Engine() {
      * destroys the rank streams that BatchBuilder::free_media() may sync, and while the ranks' KV
      * managers the scheduler releases sequences into still exist. */
     sched_.fini();
+    /* Drain and close the checkpoint store before destroying rank streams/contexts so any
+     * in-flight disk writes and RadEvents complete cleanly while the device layer is alive. */
+    ck_store_.close();
     for (auto& r : ranks_) r->ctx.shutdown();
     if (cards_claimed_) {
         const std::vector<int> cards = rank_devices();
@@ -1697,7 +1705,57 @@ int Engine::step_loop() {
          * Taken only when the step has a restore. */
         bool any_restore = false;
         for (const StepEntry& e : plan.e) if (e.ckpt_restore >= 0) { any_restore = true; break; }
-        if (any_restore) {
+        if (any_restore && ck_store_.disk_mode()) {
+            /* Disk-backed checkpoint store: hoist disk reads OUTSIDE sched_.locked(...) so
+             * HTTP/cancel threads never stall behind NVMe I/O. Each slot is read into a pinned
+             * staging buffer (or served directly from staging if its write is still in flight),
+             * then H2D copies + completion RadEvents are enqueued under sched_.locked(...). */
+            for (const StepEntry& e : plan.e) {
+                if (e.ckpt_restore < 0) continue;
+                CheckpointStore::RestoreHandle rh;
+                const int ar = ck_store_.acquire_restore(e.ckpt_restore, &rh);
+                if (ar < 0) {
+                    RAD_ERR("could not read checkpoint slot %d for sequence %llu from disk: %s",
+                            (int)e.ckpt_restore, (unsigned long long)e.seq, rad_strerror(ar));
+                    return fail_loop(ar);
+                }
+                const int rs = sched_.locked([&]() -> int {
+                    if (!state_slots_of(e.seq, &ckpt_slots_)) {
+                        ck_store_.finish_restore(rh);
+                        return RAD_OK;
+                    }
+                    if (ranks_[0]->kv.has_window_snapshot() &&
+                        !ranks_[0]->kv.window_rows(e.seq, e.ctx_len, &ckpt_win_)) {
+                        ck_store_.finish_restore(rh);
+                        RAD_ERR("sequence %llu: no window rows at %d to restore into",
+                                (unsigned long long)e.seq, (int)e.ctx_len);
+                        return RAD_E_STATE;
+                    }
+                    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                        auto& rk = ranks_[ri];
+                        if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                        int s = rk->kv.checkpoint_restore(ckpt_slots_.data(),
+                                                            (int)ckpt_slots_.size(),
+                                                            e.ckpt_restore, rk->ctx.stream(),
+                                                            &ckpt_win_, rh.ptr);
+                        if (s >= 0)
+                            s = ck_store_.record_restore_event(rh, ri, rk->ctx.stream());
+                        if (s < 0) {
+                            ck_store_.finish_restore(rh);
+                            RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
+                                    "rank %d: %s", (unsigned long long)e.seq,
+                                    (int)e.ckpt_restore, (int)ri, rad_strerror(s));
+                            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                            return s;
+                        }
+                    }
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    ck_store_.finish_restore(rh);
+                    return RAD_OK;
+                });
+                if (rs < 0) return fail_loop(rs);
+            }
+        } else if (any_restore) {
             const int rs = sched_.locked([&]() -> int {
                 for (const StepEntry& e : plan.e) {
                     if (e.ckpt_restore < 0) continue;
@@ -2224,13 +2282,36 @@ int Engine::save_checkpoints() {
                  * to the host slot from there in one copy; one at the chunk's end is copied from
                  * the live slots. */
                 const bool inside = e.ckpt_tok + 1 < e.n_tokens && !ck_stage_off_.empty();
+                const bool disk = ck_store_.disk_mode();
+                CheckpointStore::SaveHandle sh;
+                if (disk) {
+                    const int bs = ck_store_.begin_save(e.ckpt_slot, &sh);
+                    if (bs == RAD_E_FULL) {
+                        /* Staging-ring backpressure: skip this checkpoint cleanly so decode never
+                         * stalls waiting on NVMe writes. */
+                        const int n_busy = ++ckpt_disk_busy_;
+                        if (n_busy <= 4 || n_busy % 64 == 0)
+                            RAD_WARN("sequence %llu: disk checkpoint staging ring busy at pos %d; "
+                                     "checkpoint not committed (occurrence %d; first 4, then every "
+                                     "64th)", (unsigned long long)e.seq,
+                                     (int)(e.ctx_len + e.ckpt_tok + 1), n_busy);
+                        sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                        continue;
+                    }
+                    if (bs < 0) {
+                        RAD_ERR("could not stage sequence %llu into disk checkpoint slot %d: %s",
+                                (unsigned long long)e.seq, (int)e.ckpt_slot, rad_strerror(bs));
+                        return bs;
+                    }
+                }
                 for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                     auto& rk = ranks_[ri];
                     if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                     int s = RAD_OK;
                     if (!inside) {
                         s = rk->kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                                                   e.ckpt_slot, rk->ctx.stream(), &ckpt_win_);
+                                                   e.ckpt_slot, rk->ctx.stream(), &ckpt_win_,
+                                                   disk ? sh.ptr : nullptr);
                     } else {
                         /* The layers the step did not snapshot (rad_ckpt_snap) are the ones it did
                          * not change: a drafter head's state, which moves only in the drafter's
@@ -2238,9 +2319,14 @@ int Engine::save_checkpoints() {
                         s = rk->kv.checkpoint_stage_rest(
                             ckpt_slots_.data(), (int)ckpt_slots_.size(), rk->ctx.stream(),
                             [&](size_t g, int64_t li) { return rk->ctx.ckpt_snapped(g, li); });
-                        if (s >= 0) s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream());
+                        if (s >= 0)
+                            s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream(),
+                                                            disk ? sh.ptr : nullptr);
                     }
+                    if (s >= 0 && disk)
+                        s = ck_store_.record_save_event(sh, ri, rk->ctx.stream());
                     if (s < 0) {
+                        if (disk) ck_store_.abort_save(sh);
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                 "%d: %s", rk->index, (unsigned long long)e.seq,
                                 (int)e.ckpt_slot, rad_strerror(s));
@@ -2261,7 +2347,9 @@ int Engine::save_checkpoints() {
                         auto& rk = ranks_[ri];
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         (void)rad_stream_sync(rk->ctx.stream());
-                        const unsigned char* p = (const unsigned char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
+                        const unsigned char* p = disk
+                            ? (const unsigned char*)sh.ptr + rk->kv.checkpoint_rank_off()
+                            : (const unsigned char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
                         uint64_t h = 0xcbf29ce484222325ull;
                         const int64_t nb = rk->kv.checkpoint_bytes();
                         for (int64_t j = 0; p && j < nb; ++j) { h ^= p[j]; h *= 0x100000001b3ull; }
@@ -2273,6 +2361,7 @@ int Engine::save_checkpoints() {
                     }
                     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 }
+                if (disk) ck_store_.commit_save(sh);
             }
             return RAD_OK;
         });
@@ -3433,6 +3522,8 @@ std::string Engine::engine_info() const {
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
+    if (!cfg_.checkpoint_dir.empty())
+        e["checkpoint_dir"]     = cfg_.checkpoint_dir;
     e["deterministic"]          = cfg_.deterministic;
 
     Json devs = Json::array();

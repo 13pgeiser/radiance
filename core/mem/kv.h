@@ -21,7 +21,7 @@
  */
 #pragma once
 #include "kvstream/mirror.h"
-#include "mem/hostarena.h"
+#include "mem/ckpt_store.h"
 #include "mem/pools.h"
 #include "mem/seqwindow.h"
 #include "rad_core.h"
@@ -607,8 +607,9 @@ public:
      * at its own offset (`rank_off`). Rank 0 hands out slot ids and the other ranks use them.
      * Without a store no slot is handed out and a hybrid model's prefix hits replay their linear
      * layers from zero. `checkpoint_bytes()` is this rank's shard. */
-    void    set_checkpoint_store(HostArena* store, int64_t rank_off);
+    void    set_checkpoint_store(CheckpointStore* store, int64_t rank_off);
     int64_t checkpoint_bytes() const { return checkpoint_bytes_; }
+    int64_t checkpoint_rank_off() const { return ck_rank_off_; }
     int64_t checkpoint_slots() const { return ck_store_ ? ck_store_->capacity() : 0; }
     int64_t free_checkpoint_slots() const { return ck_store_ ? ck_store_->free_slots() : 0; }
     int  alloc_checkpoint(int32_t* slot_out);
@@ -629,11 +630,12 @@ public:
      *
      * Enqueued on `s`, so stream order puts a save after the step that produced the state and a
      * restore before the step that reads it. One pitched copy per stateful group. RAD_E_INVAL on
-     * a bad slot or an unknown sequence. */
+     * a bad slot or an unknown sequence. When `host_buf` is non-null (disk-backed staging), the
+     * rank reads/writes `host_buf + ck_rank_off_` instead of `ck_store_->at(ck_slot)`. */
     int checkpoint_save(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
-                        const std::vector<int32_t>* win = nullptr);
+                        const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
     int checkpoint_restore(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
-                           const std::vector<int32_t>* win = nullptr);
+                           const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
 
     /* ---------------- the checkpoint stage ----------------
      *
@@ -658,8 +660,9 @@ public:
      * on `s`: the layers a step with a checkpoint inside it left alone. */
     int     checkpoint_stage_rest(const int32_t* state_slots, int n_slots, RadStream s,
                                   const std::function<bool(size_t, int64_t)>& skip);
-    /* The stage into checkpoint slot `ck`, as one copy on `s`. */
-    int     checkpoint_stage_out(int32_t ck, RadStream s);
+    /* The stage into checkpoint slot `ck` (or `host_buf + ck_rank_off_` when staged for disk), as
+     * one copy on `s`. */
+    int     checkpoint_stage_out(int32_t ck, RadStream s, void* host_buf = nullptr);
 
     /* ---------------- window snapshots (the sliding-window half of a prefix hit) ----------------
      * A WINDOW group keeps only the blocks its window can still read, so the prefix cache's block
@@ -712,7 +715,7 @@ private:
 
     /* One traversal serving both checkpoint directions; see checkpoint_save. */
     int checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot, bool save,
-                        RadStream s, const std::vector<int32_t>* win);
+                        RadStream s, const std::vector<int32_t>* win, void* host_buf);
 
     struct Seq {
         uint64_t id = 0;
@@ -753,7 +756,7 @@ private:
     std::unordered_map<uint64_t, Seq> seqs_;
     std::vector<BlockCopy> pending_;
 
-    HostArena* ck_store_ = nullptr;                   /* set_checkpoint_store */
+    CheckpointStore* ck_store_ = nullptr;             /* set_checkpoint_store */
     int64_t   ck_rank_off_ = 0;
     int64_t   checkpoint_bytes_ = 0;
     int64_t   window_ck_bytes_ = 0;   /* the window section of checkpoint_bytes_ */

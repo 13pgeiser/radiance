@@ -1723,7 +1723,7 @@ int KVManager::make_room(uint64_t id, int64_t n_tokens,
 
 /* A disabled store counts as none. A full store makes alloc_checkpoint return RAD_E_FULL, which
  * the caller handles by running its retention policy and retrying. */
-void KVManager::set_checkpoint_store(HostArena* store, int64_t rank_off) {
+void KVManager::set_checkpoint_store(CheckpointStore* store, int64_t rank_off) {
     ck_store_ = store && store->enabled() ? store : nullptr;
     ck_rank_off_ = rank_off;
 }
@@ -1753,7 +1753,8 @@ void* KVManager::checkpoint_ptr(int32_t slot) const {
 /* Save and restore share one traversal because the blob has no header: its layout is defined
  * only by this walk order. */
 int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot,
-                               bool save, RadStream s, const std::vector<int32_t>* win) {
+                               bool save, RadStream s, const std::vector<int32_t>* win,
+                               void* host_buf) {
     /* The slot must be held in the shared store (rank 0 hands out ids, so followers check the
      * store). A slot not in use is a lifetime fault in whoever handed out the id. */
     const char* dir = save ? "save into" : "restore from";
@@ -1767,7 +1768,7 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                 (long long)ck_store_->used_slots(), (long long)ck_store_->capacity());
         return RAD_E_INVAL;
     }
-    char* ck = (char*)checkpoint_ptr(ck_slot);
+    char* ck = host_buf ? (char*)host_buf + ck_rank_off_ : (char*)checkpoint_ptr(ck_slot);
     if (!ck) {
         RAD_ERR("checkpoint %s slot %d: the store has no address for it", dir, (int)ck_slot);
         return RAD_E_INVAL;
@@ -1870,12 +1871,12 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
 }
 
 int KVManager::checkpoint_save(const int32_t* slots, int n, int32_t ck, RadStream s,
-                               const std::vector<int32_t>* win) {
-    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win);
+                               const std::vector<int32_t>* win, void* host_buf) {
+    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win, host_buf);
 }
 int KVManager::checkpoint_restore(const int32_t* slots, int n, int32_t ck, RadStream s,
-                                  const std::vector<int32_t>* win) {
-    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win);
+                                  const std::vector<int32_t>* win, void* host_buf) {
+    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win, host_buf);
 }
 
 void KVManager::ckpt_stage_layout(std::vector<int64_t>* off, std::vector<int64_t>* lb) const {
@@ -1911,13 +1912,13 @@ int KVManager::checkpoint_stage_rest(const int32_t* slots, int n, RadStream s,
     return RAD_OK;
 }
 
-int KVManager::checkpoint_stage_out(int32_t ck, RadStream s) {
+int KVManager::checkpoint_stage_out(int32_t ck, RadStream s, void* host_buf) {
     if (!stage_) return RAD_E_STATE;
     if (!ck_store_ || !ck_store_->in_use(ck)) {
         RAD_ERR("checkpoint stage: the store does not hold slot %d", (int)ck);
         return RAD_E_INVAL;
     }
-    char* dst = (char*)checkpoint_ptr(ck);
+    char* dst = host_buf ? (char*)host_buf + ck_rank_off_ : (char*)checkpoint_ptr(ck);
     if (!dst) return RAD_E_INVAL;
     return rad_memcpy_async(dst, stage_, stage_bytes_, s);
 }

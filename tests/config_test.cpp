@@ -672,7 +672,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-tail-snapshot", { "off" } },
         { "--prefill-span-first", { "on" } },
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
-        { "--checkpoint-slots", { "4" } }, { "--checkpoint-policy", { "tip-only" } },
+        { "--checkpoint-slots", { "4" } }, { "--checkpoint-dir", { "/tmp/ckpts" } },
+        { "--checkpoint-policy", { "tip-only" } },
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
@@ -1458,6 +1459,31 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-slots"));
     }
+}
+
+TEST(the_checkpoint_dir_flag_is_empty_by_default_and_parses_a_path) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.checkpoint_dir.empty());
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--checkpoint-dir") return r;
+        return diag::ConfigRow{};
+    };
+    CHECK_EQ(row(d).source, std::string("default"));
+    CHECK(has(row(d).value, "pinned host RAM"));
+
+    Config c;
+    CHECK_EQ(parse({ "--checkpoint-dir", "/mnt/nvme/ckpts" }, &c), RAD_OK);
+    CHECK_EQ(c.checkpoint_dir, std::string("/mnt/nvme/ckpts"));
+    CHECK_EQ(row(c).value, std::string("/mnt/nvme/ckpts"));
+    CHECK_EQ(row(c).source, std::string("command line"));
+
+    Config bad;
+    int st = RAD_OK;
+    const std::string log = stderr_of([&] { st = parse({ "--checkpoint-dir" }, &bad); });
+    CHECK_EQ(st, (int)RAD_E_INVAL);
+    CHECK(has(log, "--checkpoint-dir"));
 }
 
 /* The request parser's ranges, enforced at startup: a default outside them would 400 every

@@ -1,0 +1,463 @@
+/* ckpt_store_test.cpp -- unit tests for CheckpointStore (memory & NVMe disk modes) and
+ * --checkpoint-dir / YAML checkpoint-dir configuration. */
+#include "rad_test.h"
+
+#include "device/device.h"
+#include "fleet/config.h"
+#include "mem/ckpt_store.h"
+#include "mem/kv.h"
+#include "mem/pools.h"
+#include "rad_internal.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+namespace {
+
+using namespace rad;
+
+struct TempDir {
+    std::string path;
+    TempDir() {
+        const char* base = std::getenv("TMPDIR");
+        std::string tmpl = (base && *base) ? std::string(base) : std::string("/tmp");
+        if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
+        tmpl += "rad-ckpt-store-test-XXXXXX";
+        char* p = ::mkdtemp(tmpl.data());
+        if (p) path = p;
+    }
+    ~TempDir() {
+        if (!path.empty()) std::filesystem::remove_all(path);
+    }
+};
+
+void fill_pattern(void* dst, size_t bytes, uint8_t seed) {
+    auto* p = (uint8_t*)dst;
+    for (size_t i = 0; i < bytes; ++i)
+        p[i] = (uint8_t)((seed * 131u + i * 17u + (i >> 8)) & 0xffu);
+}
+
+bool check_pattern(const void* src, size_t bytes, uint8_t seed) {
+    const auto* p = (const uint8_t*)src;
+    for (size_t i = 0; i < bytes; ++i) {
+        const uint8_t want = (uint8_t)((seed * 131u + i * 17u + (i >> 8)) & 0xffu);
+        if (p[i] != want) return false;
+    }
+    return true;
+}
+
+/* Simple reusable gate for deterministic writer-thread synchronization in tests. */
+struct Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+
+    void wait_entered() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return entered; });
+    }
+    void open() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+    }
+    void block_here() {
+        std::unique_lock<std::mutex> lk(mu);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return release; });
+    }
+};
+
+/* ------------------------------------------------------------------ tests */
+
+TEST(memory_mode_preserves_host_arena_allocator_semantics) {
+    CheckpointStore store;
+    REQUIRE_EQ(store.open(1024, 1024 * 4), RAD_OK);
+    CHECK(store.enabled());
+    CHECK(!store.disk_mode());
+    CHECK_EQ(store.slot_bytes(), 1024ll);
+    CHECK_EQ(store.capacity(), 4ll);
+    CHECK_EQ(store.cap_bytes(), 4096ll);
+    CHECK_EQ(store.pinned_bytes(), 4096ll);
+    CHECK_EQ(store.used_slots(), 0ll);
+    CHECK_EQ(store.free_slots(), 4ll);
+
+    int32_t s0 = store.alloc();
+    int32_t s1 = store.alloc();
+    CHECK(s0 >= 0 && s1 >= 0 && s0 != s1);
+    CHECK(store.in_use(s0));
+    CHECK(store.in_use(s1));
+    CHECK(store.at(s0) != nullptr);
+    CHECK(store.at(s1) != nullptr);
+    CHECK_EQ(store.used_slots(), 2ll);
+
+    store.free(s0);
+    store.free(s0);  /* idempotent double-free */
+    CHECK(!store.in_use(s0));
+    CHECK_EQ(store.used_slots(), 1ll);
+
+    store.close();
+    CHECK(!store.enabled());
+}
+
+TEST(disk_mode_round_trip_single_and_multi_slot_byte_exact) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    /* Use a non-4096-aligned logical slot size to verify 4096 B stride padding. */
+    constexpr int64_t kSlotBytes = 12345;
+    constexpr int64_t kSlots     = 6;
+
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, kSlots), RAD_OK);
+    CHECK(store.enabled());
+    CHECK(store.disk_mode());
+    CHECK_EQ(store.slot_bytes(), kSlotBytes);
+    CHECK_EQ(store.stride_bytes(), 16384ll);
+    CHECK_EQ(store.capacity(), kSlots);
+    CHECK_EQ(store.pinned_bytes(), 16384ll * CheckpointStore::kDefaultStagingSlots);
+    CHECK(store.at(0) == nullptr);
+
+    RadStream stream = nullptr;
+    REQUIRE_EQ(rad_stream_create(&stream, 0), RAD_OK);
+
+    /* Save all 6 slots with distinct deterministic byte patterns. */
+    std::vector<int32_t> slots;
+    for (int i = 0; i < kSlots; ++i) {
+        int32_t s = store.alloc();
+        REQUIRE(s >= 0);
+        slots.push_back(s);
+
+        CheckpointStore::SaveHandle sh;
+        /* Drain if staging ring is transiently full while saving 6 slots back-to-back. */
+        int rc = store.begin_save(s, &sh);
+        if (rc == RAD_E_FULL) {
+            store.drain();
+            rc = store.begin_save(s, &sh);
+        }
+        REQUIRE_EQ(rc, RAD_OK);
+        REQUIRE(sh.ptr != nullptr);
+        fill_pattern(sh.ptr, (size_t)kSlotBytes, (uint8_t)(i + 1));
+        REQUIRE_EQ(store.record_save_event(sh, 0, stream), RAD_OK);
+        store.commit_save(sh);
+    }
+    CHECK(store.full());
+    CHECK_EQ(store.alloc(), -1);
+    store.drain();
+    CHECK_EQ(store.disk_writes(), (uint64_t)kSlots);
+
+    /* Restore all 6 slots in reverse order and verify byte-exactness. */
+    for (int i = (int)kSlots - 1; i >= 0; --i) {
+        CheckpointStore::RestoreHandle rh;
+        REQUIRE_EQ(store.acquire_restore(slots[(size_t)i], &rh), RAD_OK);
+        CHECK(!rh.from_staging);
+        REQUIRE(rh.ptr != nullptr);
+        CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, (uint8_t)(i + 1)));
+        REQUIRE_EQ(store.record_restore_event(rh, 0, stream), RAD_OK);
+        store.finish_restore(rh);
+    }
+    store.drain();
+    CHECK_EQ(store.disk_reads(), (uint64_t)kSlots);
+
+    rad_stream_destroy(stream);
+    store.close();
+}
+
+TEST(disk_mode_large_slot_parallel_io_round_trip) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    /* >= 1 MiB exercises the 4-thread parallel DirectFile::read_at / write_at path. */
+    constexpr int64_t kSlotBytes = (2 << 20) + 777;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 2), RAD_OK);
+
+    int32_t s0 = store.alloc();
+    int32_t s1 = store.alloc();
+    REQUIRE(s0 >= 0 && s1 >= 0);
+
+    CheckpointStore::SaveHandle sh0, sh1;
+    REQUIRE_EQ(store.begin_save(s0, &sh0), RAD_OK);
+    fill_pattern(sh0.ptr, (size_t)kSlotBytes, 0x3A);
+    store.commit_save(sh0);
+
+    REQUIRE_EQ(store.begin_save(s1, &sh1), RAD_OK);
+    fill_pattern(sh1.ptr, (size_t)kSlotBytes, 0x9C);
+    store.commit_save(sh1);
+
+    store.drain();
+    CHECK_EQ(store.disk_writes(), 2ull);
+
+    CheckpointStore::RestoreHandle rh0, rh1;
+    REQUIRE_EQ(store.acquire_restore(s0, &rh0), RAD_OK);
+    CHECK(check_pattern(rh0.ptr, (size_t)kSlotBytes, 0x3A));
+    store.finish_restore(rh0);
+
+    REQUIRE_EQ(store.acquire_restore(s1, &rh1), RAD_OK);
+    CHECK(check_pattern(rh1.ptr, (size_t)kSlotBytes, 0x9C));
+    store.finish_restore(rh1);
+
+    CHECK_EQ(store.disk_reads(), 2ull);
+    store.close();
+}
+
+TEST(restore_hits_in_flight_write_directly_from_staging_without_disk_read) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 8192;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 4), RAD_OK);
+
+    Gate gate;
+    store.set_write_delay_hook([&](int32_t) { gate.block_here(); });
+
+    int32_t s = store.alloc();
+    REQUIRE(s >= 0);
+
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(s, &sh), RAD_OK);
+    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x55);
+    store.commit_save(sh);
+
+    /* Wait until writer thread has picked up the slot and is paused before disk I/O. */
+    gate.wait_entered();
+
+    /* Restore must hit staging directly with zero disk reads. */
+    CheckpointStore::RestoreHandle rh;
+    REQUIRE_EQ(store.acquire_restore(s, &rh), RAD_OK);
+    CHECK(rh.from_staging);
+    CHECK_EQ(store.staging_hits(), 1ull);
+    CHECK_EQ(store.disk_reads(), 0ull);
+    CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, 0x55));
+
+    /* Release the writer while restore still holds the staging buffer (pins it safely). */
+    gate.open();
+    store.drain();
+    CHECK_EQ(store.disk_writes(), 1ull);
+
+    /* Still valid until finish_restore(). */
+    CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, 0x55));
+    store.finish_restore(rh);
+
+    /* Now that the write is finished and staging is released, a second restore reads from disk. */
+    CheckpointStore::RestoreHandle rh2;
+    REQUIRE_EQ(store.acquire_restore(s, &rh2), RAD_OK);
+    CHECK(!rh2.from_staging);
+    CHECK_EQ(store.disk_reads(), 1ull);
+    CHECK(check_pattern(rh2.ptr, (size_t)kSlotBytes, 0x55));
+    store.finish_restore(rh2);
+
+    store.close();
+}
+
+TEST(free_during_in_flight_write_defers_recycling_until_writer_finishes) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 4096;
+    CheckpointStore store;
+    /* Capacity 1 so we can prove alloc() cannot reuse the doomed slot while writer holds it. */
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 1), RAD_OK);
+
+    Gate gate;
+    store.set_write_delay_hook([&](int32_t) { gate.block_here(); });
+
+    int32_t s = store.alloc();
+    REQUIRE_EQ(s, 0);
+
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(s, &sh), RAD_OK);
+    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x77);
+    store.commit_save(sh);
+
+    gate.wait_entered();
+
+    /* Free while write is in flight -> marked doomed, not yet recycled. */
+    store.free(s);
+    CHECK(!store.in_use(s));
+    CHECK_EQ(store.doomed_frees(), 1ull);
+    CHECK_EQ(store.used_slots(), 1ll);
+    CHECK_EQ(store.alloc(), -1);  /* cannot race on slot 0 while writer is active */
+
+    /* Restore on a doomed slot must be refused. */
+    CheckpointStore::RestoreHandle rh;
+    CHECK_EQ(store.acquire_restore(s, &rh), RAD_E_INVAL);
+
+    /* Unblock writer -> writer skips doomed disk write and recycles slot 0 cleanly. */
+    gate.open();
+    store.drain();
+
+    CHECK_EQ(store.used_slots(), 0ll);
+    CHECK_EQ(store.free_slots(), 1ll);
+    CHECK_EQ(store.disk_writes(), 0ull);  /* doomed slot skipped disk I/O */
+
+    int32_t s_reused = store.alloc();
+    CHECK_EQ(s_reused, 0);
+    store.close();
+}
+
+TEST(staging_ring_backpressure_skips_save_cleanly_without_stalling) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 4096;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 4, /*staging_slots=*/2), RAD_OK);
+
+    Gate gate;
+    std::atomic<int> hooked{0};
+    store.set_write_delay_hook([&](int32_t) {
+        if (hooked.fetch_add(1) == 0) gate.block_here();
+    });
+
+    int32_t s0 = store.alloc();
+    int32_t s1 = store.alloc();
+    int32_t s2 = store.alloc();
+    REQUIRE(s0 >= 0 && s1 >= 0 && s2 >= 0);
+
+    /* Occupy both staging buffers with in-flight saves. */
+    CheckpointStore::SaveHandle sh0, sh1, sh2;
+    REQUIRE_EQ(store.begin_save(s0, &sh0), RAD_OK);
+    fill_pattern(sh0.ptr, (size_t)kSlotBytes, 1);
+    store.commit_save(sh0);
+    gate.wait_entered();
+
+    REQUIRE_EQ(store.begin_save(s1, &sh1), RAD_OK);
+    fill_pattern(sh1.ptr, (size_t)kSlotBytes, 2);
+    store.commit_save(sh1);
+
+    /* Third concurrent save must hit backpressure and return RAD_E_FULL immediately. */
+    CHECK_EQ(store.begin_save(s2, &sh2), RAD_E_FULL);
+    CHECK_EQ(store.backpressure_skips(), 1ull);
+
+    /* Release the writer and drain -> staging buffers become free again. */
+    gate.open();
+    store.drain();
+
+    REQUIRE_EQ(store.begin_save(s2, &sh2), RAD_OK);
+    fill_pattern(sh2.ptr, (size_t)kSlotBytes, 3);
+    store.commit_save(sh2);
+    store.drain();
+    CHECK_EQ(store.disk_writes(), 3ull);
+
+    store.close();
+}
+
+TEST(kv_manager_checkpoint_save_and_restore_work_with_disk_staging_buffer) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(KVGroupInfo{});  /* sentinel at index 0 */
+    {
+        KVGroupInfo g{};
+        g.name              = "gdn";
+        g.decl.kind         = RAD_KV_LINEAR;
+        g.decl.dtype        = RAD_F32;
+        g.decl.n_head_kv    = 2;
+        g.decl.state_dim[0] = 8;
+        g.decl.state_dim[1] = 8;
+        g.layers            = { 0, 1 };
+        groups.push_back(g);
+    }
+
+    Config cfg;
+    cfg.max_seqs = 4;
+    cfg.max_ctx  = 64;
+    cfg.vram_weights_mib = 1;
+    cfg.vram_kv_mib = 1;
+    cfg.checkpoint_slots = 2;
+
+    Pools pools;
+    REQUIRE_EQ(pools.configure(cfg, (int64_t)2 << 20, &rad_malloc_allocator(),
+                               &rad_malloc_allocator()), RAD_OK);
+    KVManager kv;
+    REQUIRE_EQ(kv.configure(groups, cfg, pools.kv()), RAD_OK);
+    REQUIRE(kv.checkpoint_bytes() > 0);
+    const int64_t layer_bytes = kv.plan(1)->layer_bytes_per_state();
+    REQUIRE(layer_bytes > 0);
+
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kv.checkpoint_bytes(), 2), RAD_OK);
+    kv.set_checkpoint_store(&store, 0);
+
+    REQUIRE_EQ(kv.add_sequence(1), RAD_OK);
+    REQUIRE_EQ(kv.add_sequence(2), RAD_OK);
+    REQUIRE_EQ(kv.ensure(1, 1), RAD_OK);
+    REQUIRE_EQ(kv.ensure(2, 1), RAD_OK);
+
+    int32_t st1 = kv.state_slot(1, 1);
+    int32_t st2 = kv.state_slot(2, 1);
+    REQUIRE(st1 >= 0 && st2 >= 0 && st1 != st2);
+
+    /* Fill sequence 1's state across both layers with distinct bytes. */
+    for (int32_t l = 0; l < 2; ++l) {
+        fill_pattern(kv.state_ptr(1, l, st1), (size_t)layer_bytes, (uint8_t)(0x10 + l));
+        std::memset(kv.state_ptr(1, l, st2), 0, (size_t)layer_bytes);
+    }
+
+    int32_t ck = -1;
+    REQUIRE_EQ(kv.alloc_checkpoint(&ck), RAD_OK);
+
+    RadStream stream = nullptr;
+    REQUIRE_EQ(rad_stream_create(&stream, 0), RAD_OK);
+
+    int32_t slots1[2] = { -1, st1 };
+    int32_t slots2[2] = { -1, st2 };
+
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(ck, &sh), RAD_OK);
+    REQUIRE_EQ(kv.checkpoint_save(slots1, 2, ck, stream, nullptr, sh.ptr), RAD_OK);
+    REQUIRE_EQ(store.record_save_event(sh, 0, stream), RAD_OK);
+    store.commit_save(sh);
+    store.drain();
+
+    CheckpointStore::RestoreHandle rh;
+    REQUIRE_EQ(store.acquire_restore(ck, &rh), RAD_OK);
+    CHECK(!rh.from_staging);
+    REQUIRE_EQ(kv.checkpoint_restore(slots2, 2, ck, stream, nullptr, rh.ptr), RAD_OK);
+    REQUIRE_EQ(store.record_restore_event(rh, 0, stream), RAD_OK);
+    store.finish_restore(rh);
+    REQUIRE_EQ(rad_stream_sync(stream), RAD_OK);
+
+    for (int32_t l = 0; l < 2; ++l)
+        CHECK(check_pattern(kv.state_ptr(1, l, st2), (size_t)layer_bytes, (uint8_t)(0x10 + l)));
+
+    rad_stream_destroy(stream);
+    store.close();
+}
+
+TEST(yaml_checkpoint_dir_key_parses_under_defaults_and_models) {
+    const std::string yaml = R"(
+defaults:
+  checkpoint-dir: /mnt/nvme/default-ckpts
+models:
+  m1:
+    model: /models/m1.rad
+  m2:
+    model: /models/m2.rad
+    checkpoint-dir: /mnt/nvme/m2-ckpts
+)";
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(fleet::parse(yaml, "ckpt_store_test.yaml", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    CHECK_EQ(fc.models[0].cfg.checkpoint_dir, std::string("/mnt/nvme/default-ckpts"));
+    CHECK_EQ(fc.models[1].cfg.checkpoint_dir, std::string("/mnt/nvme/m2-ckpts"));
+}
+
+}  /* namespace */
+
+RAD_TEST_MAIN()

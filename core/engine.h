@@ -25,7 +25,7 @@
 #include <set>
 #include "build/startup.h"
 #include "diag/diag.h"
-#include "mem/hostarena.h"
+#include "mem/ckpt_store.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -884,8 +884,9 @@ private:
      * drafter window would be stale, so the copy is skipped (the slot may be shared with a
      * committed checkpoint) and the checkpoint is not committed. */
     bool ckpt_save_skip_ = false;
-    /* Rate-limit state for the two skip warnings (per engine, not per process). */
+    /* Rate-limit state for the skip warnings (per engine, not per process). */
     int  ckpt_win_missing_ = 0;
+    int  ckpt_disk_busy_ = 0;
     bool ckpt_stale_warned_ = false;
     int  save_checkpoints();
     /* Checkpoints through the stage (KVManager::ckpt_stage).
@@ -967,12 +968,13 @@ private:
      * checked against both. */
     int64_t  late_step_bytes_ = 0;
     int64_t  late_lazy_bytes_ = 0;
-    /* Linear-state snapshot store: pinned host memory, --checkpoint-slots slots, each holding every
+    /* Linear-state snapshot store: pinned host memory (or NVMe sparse file with a 2-slot pinned
+     * staging ring when --checkpoint-dir is set), --checkpoint-slots slots, each holding every
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no
      * kernel reads a snapshot; it is only copied back into a sequence's state. */
-    HostArena ck_store_;
+    CheckpointStore ck_store_;
     std::atomic<bool> ck_released_{ false };   /* release_host_spare closed it; unpark opens it */
-    int64_t           ck_slot_ = 0, ck_cap_ = 0;
+    int64_t           ck_slot_ = 0, ck_cap_ = 0, ck_slots_ = 0, ck_pinned_ = 0;
     int  repin_host_spare(std::string* why);
     int  run_server();
     /* KL mode (core/kld.h), replacing run_server: submits the corpus documents as scoring

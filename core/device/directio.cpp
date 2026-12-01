@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -93,6 +94,61 @@ int DirectFile::open(const char* path, int flags) {
     }
     if (fd_ < 0) {
         RAD_ERR("directio: cannot open %s: %s", path, std::strerror(errno));
+        return RAD_E_IO;
+    }
+    return RAD_OK;
+}
+
+int DirectFile::open_tmpfile(const char* dir, int flags) {
+    if (!dir || !*dir) return RAD_E_INVAL;
+    close();
+
+    struct stat st{};
+    if (::stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        RAD_ERR("directio: %s is not an accessible directory: %s",
+                dir, ::stat(dir, &st) != 0 ? std::strerror(errno) : "not a directory");
+        return RAD_E_IO;
+    }
+
+    auto try_open = [&](int extra_flags) -> int {
+#ifdef O_TMPFILE
+        int fd = ::open(dir, O_TMPFILE | O_RDWR | extra_flags, 0600);
+        if (fd >= 0) return fd;
+        const int e = errno;
+        /* If O_TMPFILE itself is unsupported (e.g. older FS/FUSE/overlayfs) or EINVAL, fall back
+         * to an immediately-unlinked file in `dir`. */
+        if (e != EOPNOTSUPP && e != ENOTSUP && e != EISDIR && e != EINVAL && e != ENOSYS) {
+            errno = e;
+            return -1;
+        }
+#endif
+        std::string tmpl(dir);
+        if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
+        tmpl += "rad-ckpt-XXXXXX";
+        int fd2 = ::mkostemp(tmpl.data(), extra_flags);
+        if (fd2 >= 0) ::unlink(tmpl.c_str());
+        return fd2;
+    };
+
+    fd_ = try_open(O_DIRECT);
+    direct_ = fd_ >= 0;
+
+    if (fd_ < 0 && (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+        if (flags & RAD_DIO_ALLOW_BUFFERED) {
+            fd_ = try_open(0);
+            direct_ = false;
+            if (fd_ >= 0)
+                RAD_WARN("directio: %s does not support O_DIRECT; opened buffered. Checkpoint I/O "
+                         "will go through the page cache.", dir);
+        } else {
+            RAD_ERR("directio: cannot open temporary file in %s with O_DIRECT: %s. The checkpoint "
+                    "directory must be on a filesystem that supports O_DIRECT.",
+                    dir, std::strerror(errno));
+            return RAD_E_IO;
+        }
+    }
+    if (fd_ < 0) {
+        RAD_ERR("directio: cannot open temporary file in %s: %s", dir, std::strerror(errno));
         return RAD_E_IO;
     }
     return RAD_OK;

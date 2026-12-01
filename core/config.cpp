@@ -228,6 +228,10 @@ static const Flag g_flags[] = {
     "                                    --checkpoint-policy keeps for a --max-model-len session, plus\n"
     "                                    one, for each of --max-num-seqs, within an eighth of host\n"
     "                                    memory. N fixes the total; 0 keeps none" },
+    { "--checkpoint-dir",     "DIR",    "back checkpoint slots with an anonymous O_DIRECT sparse file\n"
+    "                                    in DIR instead of holding every slot in pinned host RAM.\n"
+    "                                    Only a 2-slot pinned staging ring uses host RAM; empty\n"
+    "                                    (default) keeps all slots in pinned host RAM" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--checkpoint-draft-window", nullptr, "keep a block drafter's own sliding-window KV in the checkpoint\n"
     "                                    slots of a model with linear state (no effect elsewhere), so\n"
@@ -1024,6 +1028,10 @@ int config_parse(int argc, char** argv, Config* c) {
             } else if (!parse_int(a.c_str(), v, 0, INT64_MAX, &c->checkpoint_slots)) {
                 return RAD_E_INVAL;
             }
+        }
+        else if (S("--checkpoint-dir")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->checkpoint_dir = v;
         }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
         else if (S("--checkpoint-draft-window")) c->checkpoint_draft_window = true;
@@ -1927,6 +1935,8 @@ const ShowRow kShow[] = {
           return c.prefill_span_min < 0 ? std::string("auto") : num(c.prefill_span_min); } },
     { "--checkpoint-slots",   [](const Config& c) {
           return c.checkpoint_slots < 0 ? std::string("auto") : num(c.checkpoint_slots); } },
+    { "--checkpoint-dir",     [](const Config& c) {
+          return or_none(c.checkpoint_dir, "none: pinned host RAM"); } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--checkpoint-draft-window", [](const Config& c) { return onoff(c.checkpoint_draft_window); } },
