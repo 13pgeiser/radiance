@@ -279,6 +279,7 @@ private:
     int open_esrgan(bool torch);
     /* A RealPLKSR upscaler in one safetensors or torch.save file. */
     int open_realplksr(bool torch);
+    int open_dat(bool torch);
     int add_companions();
     int add_torch_files();
     int open_gguf(const std::string& path);

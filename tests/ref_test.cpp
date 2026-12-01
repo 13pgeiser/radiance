@@ -2527,7 +2527,8 @@ TEST(op_vocabulary) {
         "gelu_quick", "kd_input", "kd_step",
         /* The upscalers' (arch/esrgan, arch/realplksr, arch/dat): scaled residuals, depth/space
          * shuffles, DAT's depthwise conv, window and channel attention and gated mix. */
-        "add_scaled", "pixel_unshuffle", "pixel_shuffle",
+        "add_scaled", "pixel_unshuffle", "pixel_shuffle", "conv2d_dw", "attn_swin", "attn_xca_map",
+        "attn_xca_apply", "gate_mix",
         /* The music generator's (arch/minimaxmusic3): the codec's convolutions and activation, the
          * guided frame sampler and the frame embeddings, the window states of the latent
          * denoiser, and the index helpers that feed them. */
@@ -13988,6 +13989,14 @@ std::vector<Geo> geometries() {
         G("add_scaled", "M", 3, a.i("M", R).i("n", 8).d("alpha", 0.2).s("dtype", "f32")),
         G("pixel_unshuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
         G("pixel_shuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
+        G("conv2d_dw", "M", 16, a.i("M", R).i("n", 5).i("width", 4).i("k", 3).s("act", "gelu")
+                                .s("dtype", "bf16")),
+        G("attn_swin", "M", 16, a.i("M", R).i("head_dim", 4).i("n_head", 2).i("width", 4)
+                                .i("win_h", 2).i("win_w", 2).i("shift_h", 1).i("shift_w", 1)
+                                .d("scale", 0.5).s("dtype", "bf16")),
+        G("attn_xca_map", "M", 3, a.i("M", R).i("head_dim", 4).i("n_head", 2).s("dtype", "bf16")),
+        G("attn_xca_apply", "M", 3, a.i("M", R).i("head_dim", 4).i("n_head", 2).s("dtype", "bf16")),
+        G("gate_mix", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
         G("attn_prefix_self", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
                                           .i("block_size", 4).i("causal", 1).s("q_dtype", "bf16")
                                           .s("kv_dtype", "bf16").i("n_head", 4).i("ctx", 5)),

@@ -162,11 +162,13 @@ static void gemm_epilogue(const RadTensor* Y, const RadTensor* res, int act, int
             else if (act == 3) { const float v = ldt(Y, o); stt(Y, o, v < 0.0f ? 0.2f * v : v); }
             else if (act == 4) {
                 const float v = ldt(Y, o);
-                const float sp = v > 20.0f ? v : std::log1p(std::exp(v));
-                stt(Y, o, v * std::tanh(sp));
+                const float sp = v > 20.0f ? v : ref_log1p(ref_exp(v));
+                stt(Y, o, v * ref_tanh(sp));
             } else if (act == 5) {
+                stt(Y, o, act_sigmoid(ldt(Y, o)));
+            } else if (act == 6) {
                 const float v = ldt(Y, o);
-                stt(Y, o, 1.0f / (1.0f + std::exp(-v)));
+                stt(Y, o, v < 0.0f ? 0.01f * v : v);
             }
             if (res) stt(Y, o, ldt(res, m * rs_r + n * rs_c) + ldt(Y, o));
         }
@@ -253,9 +255,10 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
     const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[nt - 1];
     const RadTensor* bias = bias_operand ? t_in(a, 2) : nullptr;
     const RadTensor* res  = bias_operand ? t_in(a, 3) : nullptr;
-    static const char* kActs[] = { "none", "gelu", "gelu_tanh", "lrelu", "mish", "sigmoid" };
-    const int act = bias_operand ? p_enum(a, "act", kActs, 6, 0) : 0;
-    if (act < 0 || act > 5) return RAD_E_INVAL;
+    static const char* kActs[] = { "none", "gelu", "gelu_tanh", "lrelu", "mish", "sigmoid",
+                                   "lrelu001" };
+    const int act = bias_operand ? p_enum(a, "act", kActs, 7, 0) : 0;
+    if (act < 0 || act > 6) return RAD_E_INVAL;
 
     const int64_t K = p_int(a, kkey, B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, nkey, B->rank >= 2 ? B->shape[B->rank - 2] : 0);

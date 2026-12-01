@@ -350,6 +350,11 @@ static const RadConstraint cMoeW4nl[] = { C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h
 static const RadConstraint cQsaScore[]   = { C_IN("dtype", "bf16"), C_LE("n", 128), C_DIV("n", 2) };
 static const RadConstraint cFiltElem[]   = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
 static const RadConstraint cUnshuffle[]  = { C_IN("dtype", "bf16 f32"), C_GE("C", 1), C_GE("r", 1) };
+static const RadConstraint cConv2dDw[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("width", 1), C_GE("k", 1), C_IN("act", "none gelu") };
+static const RadConstraint cAttnSwin[]   = { C_IN("dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cXca[]        = { C_IN("dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cGateMix[]    = { C_IN("dtype", "bf16"), C_GE("n", 1) };
+static const RadConstraint cPoolWide[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("k", 1024) };
 
 static const RadKernelInfo kKernels[] = {
     { "rmsnorm_quant_fp8_bf16", "rmsnorm_quant_fp8", "quant",
@@ -499,7 +504,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_gemm_nt_bf16_tiled, nullptr, nullptr, nullptr, cdna_shape_gemm_nt },
     { "gemm_nt_bias_bf16", "gemm_nt_bias", "gemm",
       "y = res + act(a @ b^T + bias) via CDNA1 MFMA 16x16x16bf16_1k 64x64 tiled GEMM",
-      "any M, N, K; optional gelu/gelu_tanh/lrelu/mish/sigmoid and residual add",
+      "any M, N, K; optional gelu/gelu_tanh/lrelu/lrelu001/mish/sigmoid and residual add",
       "bf16 a, b, res and y, bf16 or f32 bias, fp32 accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
       ROW(cGemmNtBias), NOTUNE,
@@ -746,6 +751,34 @@ static const RadKernelInfo kKernels[] = {
       "any C and r, x's and res's row pitches honoured", "bf16 or f32 x, res and y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cUnshuffle), NOTUNE,
       nullptr, nullptr, cdna_rad_pixel_shuffle, nullptr, nullptr, nullptr, nullptr },
+
+    /* ---- DAT's ops, cdna_dat_ops.hip */
+    { "conv2d_dw", "conv2d_dw", "conv", "depthwise k x k over row-held pixels, gelu, gate (DAT)",
+      "any n, width and odd k; x's, g's and y's row pitches honoured", "bf16 x, g and y; bf16 or f32 w and b",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cConv2dDw), NOTUNE,
+      nullptr, nullptr, cdna_rad_conv2d_dw, nullptr, nullptr, nullptr, nullptr },
+    { "attn_swin", "attn_swin", "attn", "shifted-window attention, position-bias table (DAT)",
+      "head_dim <= 64, the window's K and V within 64 KiB of LDS; row pitches honoured",
+      "bf16 q, k, v and out; bf16 or f32 bias",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnSwin), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_swin, nullptr, nullptr, nullptr, nullptr },
+    { "attn_xca_map", "attn_xca_map", "attn", "channel attention's map, a block a channel row",
+      "head_dim <= 64; q's and k's row pitches honoured", "bf16 q and k; bf16 or f32 temp; f32 A",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cXca), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_xca_map, nullptr, nullptr, nullptr, nullptr },
+    { "attn_xca_apply", "attn_xca_apply", "attn", "channel attention's map applied",
+      "n_head head_dim^2 <= 16384; row pitches honoured", "f32 A; bf16 v and out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cXca), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_xca_apply, nullptr, nullptr, nullptr, nullptr },
+    { "gate_mix", "gate_mix", "elem", "a gc[col] + b gr[row], one rounding (DAT)",
+      "any M and n, row pitches honoured", "bf16 throughout",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGateMix), NOTUNE,
+      nullptr, nullptr, cdna_rad_gate_mix, nullptr, nullptr, nullptr, nullptr },
+    { "pool_rows_wide", "pool_rows", "elem", "mean over few long windows (DAT's global pool)",
+      "k >= 1024: 32 columns a block, 32 lanes of rows a column, an LDS tree over the lanes",
+      "bf16 in and out, f32 sum (tree order: within rounding of libref's), two roundings",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cPoolWide), NOTUNE,
+      nullptr, nullptr, cdna_rad_pool_rows_wide, nullptr, nullptr, nullptr, nullptr },
     /* ---- cdna_hc_moe.hip: Qwen4's wide residual stream, MoE routing glue, QSA scores ---- */
     { "hc_enter_bf16", "hc_enter", "norm", "h[s] = x for each of the hc streams",
       "any rows, n <= 2^20", "bf16 x and h",

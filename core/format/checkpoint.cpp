@@ -1628,6 +1628,340 @@ int Checkpoint::open_realplksr(bool torch) {
     return RAD_OK;
 }
 
+/* DAT (the Dual Aggregation Transformer: 4xFaceUpSharpDAT, 4xRealWebPhoto_v4_dat2, 4xNomos2_hq_dat2,
+ * ...) as one safetensors or torch.save file, spandrel's / the paper's names kept under dat.
+ * Inference-time constants are made here, in f32, so the plugin runs only the network:
+ *
+ *   every BatchNorm (attn.dwconv.1, channel_interaction.2, spatial_interaction.1) folded into the
+ *   convolution before it: attn.dwconv, attn.ci1 / ci2, attn.si1 / si2
+ *   each spatial block's two position-bias tables, the DynamicPosBias MLP run over its stored
+ *   rpe_biases: attn.rpb0 / rpb1 [(2 h - 1)(2 w - 1), heads / 2] (window h x w, then w x h)
+ *   the RGB mean (0.4488, 0.4371, 0.4040) the network subtracts from its input and adds to its
+ *   output, folded into conv_first's and the last convolution's biases (exact but at the zero
+ *   padding of the first convolution, which lies in a tile's halo)
+ *
+ * The geometry goes to dat.* keys; relative_position_index, the attention masks and the
+ * BatchNorm counters are dropped (the plugin's kernels compute both). */
+static bool dat_names(const std::vector<std::string>& names) {
+    bool a = false, b = false, c = false;
+    for (std::string n : names) {
+        for (const char* p : { "params_ema.", "params." })
+            if (n.starts_with(p)) { n = n.substr(std::strlen(p)); break; }
+        a = a || n == "conv_first.weight";
+        b = b || n == "before_RG.1.weight";
+        c = c || n == "layers.0.blocks.0.attn.qkv.weight";
+    }
+    return a && b && c;
+}
+
+int Checkpoint::open_dat(bool torch) {
+    kind_ = SafeT;
+    if (torch) {
+        auto tz = std::make_unique<TorchZipFile>();
+        std::string why;
+        if (tz->open(path_, &why) < 0) {
+            RAD_ERR("%s: %s", path_.c_str(), why.c_str());
+            return RAD_E_FORMAT;
+        }
+        for (const TorchTensor& t : tz->tensors()) {
+            SrcTensor s;
+            s.name = t.name;
+            s.rad_dtype = t.dtype;
+            s.shape = t.shape;
+            s.data = t.data;
+            s.bytes = (int64_t)t.bytes;
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        }
+        torch_.push_back(std::move(tz));
+    } else {
+        RAD_TRY(add_shard(path_));
+    }
+    bool ema = false;
+    for (const SrcTensor& t : tensors_) ema = ema || t.name.starts_with("params_ema.");
+    std::unordered_map<std::string, const SrcTensor*> src;
+    for (const SrcTensor& t : tensors_) {
+        std::string n = t.name;
+        if (n.starts_with("params_ema.")) n = n.substr(11);
+        else if (n.starts_with("params.")) { if (ema) continue; n = n.substr(7); }
+        src[n] = &t;
+    }
+    auto get = [&](const std::string& n) -> const SrcTensor* {
+        auto it = src.find(n);
+        return it == src.end() ? nullptr : it->second;
+    };
+    auto f32 = [](const SrcTensor* t) {
+        std::vector<float> v((size_t)(t ? t->numel() : 0));
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = rad_load_f32((const uint8_t*)t->data, t->rad_dtype, (int64_t)i);
+        return v;
+    };
+    const SrcTensor* first = get("conv_first.weight");
+    if (!first || first->shape.size() != 4) {
+        RAD_ERR("%s: a DAT without conv_first", path_.c_str());
+        return RAD_E_FORMAT;
+    }
+    const int64_t embed = first->shape[0], in_ch = first->shape[1];
+    int64_t layers = 0;
+    while (get("layers." + std::to_string(layers) + ".blocks.0.attn.qkv.weight")) ++layers;
+    std::vector<int64_t> depth, heads;
+    for (int64_t i = 0; i < layers; ++i) {
+        const std::string L = "layers." + std::to_string(i) + ".blocks.";
+        int64_t d = 0;
+        while (get(L + std::to_string(d) + ".attn.qkv.weight")) ++d;
+        depth.push_back(d);
+        const SrcTensor* t = d >= 2 ? get(L + "1.attn.temperature") : nullptr;
+        const SrcTensor* p3 = get(L + "0.attn.attns.0.pos.pos3.2.weight");
+        heads.push_back(t ? t->shape[0] : p3 ? p3->shape[0] * 2 : 0);
+    }
+    const SrcTensor* rpe = get("layers.0.blocks.0.attn.attns.0.rpe_biases");
+    const SrcTensor* fc1 = get("layers.0.blocks.0.ffn.fc1.weight");
+    const bool one_conv = get("conv_after_body.weight") != nullptr;
+    const bool direct = get("conv_last.weight") == nullptr;
+    if (layers < 1 || !rpe || rpe->shape.size() != 2 || rpe->shape[1] != 2 || !fc1 ||
+        (!one_conv && !get("conv_after_body.4.weight"))) {
+        RAD_ERR("%s: not a complete DAT (layers.N.blocks.M with spatial attention's rpe_biases, "
+                "the FFN, conv_after_body)", path_.c_str());
+        return RAD_E_FORMAT;
+    }
+    /* The window: rpe_biases' last row is (h - 1, w - 1). */
+    const std::vector<float> rv = f32(rpe);
+    const int64_t split_h = (int64_t)std::lround(rv[rv.size() - 2]) + 1;
+    const int64_t split_w = (int64_t)std::lround(rv[rv.size() - 1]) + 1;
+    int64_t scale = 0, feat = 0, ups = 0;
+    if (direct) {
+        const SrcTensor* u = get("upsample.0.weight");
+        if (!u || u->shape.size() != 4) {
+            RAD_ERR("%s: a DAT with neither conv_last nor upsample.0", path_.c_str());
+            return RAD_E_FORMAT;
+        }
+        feat = u->shape[1];
+        while ((scale + 1) * (scale + 1) * in_ch <= u->shape[0]) ++scale;
+        if (scale * scale * in_ch != u->shape[0]) scale = 0;
+    } else {
+        const SrcTensor* cb = get("conv_before_upsample.0.weight");
+        feat = cb ? cb->shape[0] : 0;
+        while (get("upsample." + std::to_string(2 * ups) + ".weight")) ++ups;
+        const SrcTensor* u0 = get("upsample.0.weight");
+        if (u0 && u0->shape[0] == 9 * feat && ups == 1) scale = 3;
+        else if (u0 && u0->shape[0] == 4 * feat) scale = 1ll << ups;
+    }
+    bool same_heads = true;
+    for (int64_t h : heads) same_heads = same_heads && h == heads[0] && h >= 2 && h % 2 == 0;
+    if (in_ch != 3 || scale < 2 || feat < 1 || embed % heads[0] || !same_heads ||
+        split_h < 1 || split_w < 1) {
+        RAD_ERR("%s: a DAT of %lld input channels, scale %lld, heads %lld..; served are RGB, x2/x3/"
+                "x4/x8 and one even head count", path_.c_str(), (long long)in_ch, (long long)scale,
+                (long long)heads[0]);
+        return RAD_E_UNSUPPORTED;
+    }
+
+    /* Read before tensors_ is rebuilt below (src and its pointers die with it). */
+    const int64_t ffn = fc1->shape[0];
+    const bool qkv_bias = get("layers.0.blocks.0.attn.qkv.bias") != nullptr;
+    std::vector<SrcTensor> out;
+    auto put = [&](const SrcTensor* t, const std::string& name) {
+        SrcTensor v = *t;
+        v.name = "dat." + name;
+        out.push_back(std::move(v));
+    };
+    auto put_f32 = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = "dat." + name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        out.push_back(std::move(v));
+    };
+    /* conv (w [o, ...], b [o]) followed by BatchNorm `bn`: w s, (b - mean) s + beta. */
+    auto fold = [&](const std::string& conv, const std::string& bn, const std::string& to) -> int {
+        const SrcTensor *w = get(conv + ".weight"), *b = get(conv + ".bias");
+        const SrcTensor *g = get(bn + ".weight"), *be = get(bn + ".bias");
+        const SrcTensor *mu = get(bn + ".running_mean"), *var = get(bn + ".running_var");
+        if (!w || !b || !g || !be || !mu || !var) {
+            RAD_ERR("%s: %s and its BatchNorm %s are incomplete", path_.c_str(), conv.c_str(),
+                    bn.c_str());
+            return RAD_E_FORMAT;
+        }
+        std::vector<float> W = f32(w), B = f32(b), G = f32(g), BE = f32(be), MU = f32(mu),
+                           VAR = f32(var);
+        const int64_t o = w->shape[0], per = w->numel() / o;
+        for (int64_t i = 0; i < o; ++i) {
+            const float sc = (float)((double)G[i] / std::sqrt((double)VAR[i] + 1e-5));
+            for (int64_t j = 0; j < per; ++j) W[i * per + j] *= sc;
+            B[i] = (B[i] - MU[i]) * sc + BE[i];
+        }
+        put_f32(to + ".weight", { o, per }, std::move(W));
+        put_f32(to + ".bias", { o }, std::move(B));
+        return RAD_OK;
+    };
+    /* DynamicPosBias (residual off) over rpe_biases: pos_proj, then three of LayerNorm, ReLU,
+     * Linear; [T, heads / 2]. */
+    auto pos_table = [&](const std::string& a, const std::string& to) -> int {
+        const SrcTensor* bt = get(a + ".rpe_biases");
+        const SrcTensor *pw = get(a + ".pos.pos_proj.weight"), *pb = get(a + ".pos.pos_proj.bias");
+        if (!bt || !pw || !pb) {
+            RAD_ERR("%s: %s has no position-bias MLP", path_.c_str(), a.c_str());
+            return RAD_E_FORMAT;
+        }
+        const std::vector<float> B = f32(bt);
+        const int64_t T = bt->shape[0];
+        std::vector<double> x((size_t)(T * pw->shape[0]));
+        int64_t d = pw->shape[0];
+        {
+            const std::vector<float> W = f32(pw), b = f32(pb);
+            for (int64_t t = 0; t < T; ++t)
+                for (int64_t o = 0; o < d; ++o)
+                    x[t * d + o] = (double)W[o * 2] * B[t * 2] + (double)W[o * 2 + 1] * B[t * 2 + 1] +
+                                   b[o];
+        }
+        for (int k = 1; k <= 3; ++k) {
+            const std::string P = a + ".pos.pos" + std::to_string(k);
+            const SrcTensor *lw = get(P + ".0.weight"), *lb = get(P + ".0.bias");
+            const SrcTensor *fw = get(P + ".2.weight"), *fb = get(P + ".2.bias");
+            if (!lw || !lb || !fw || !fb || fw->shape.size() != 2 || fw->shape[1] != d) {
+                RAD_ERR("%s: %s is incomplete", path_.c_str(), P.c_str());
+                return RAD_E_FORMAT;
+            }
+            const std::vector<float> LW = f32(lw), LB = f32(lb), FW = f32(fw), FB = f32(fb);
+            const int64_t od = fw->shape[0];
+            std::vector<double> y((size_t)(T * od));
+            std::vector<double> h((size_t)d);
+            for (int64_t t = 0; t < T; ++t) {
+                double mean = 0.0, var = 0.0;
+                for (int64_t i = 0; i < d; ++i) mean += x[t * d + i];
+                mean /= (double)d;
+                for (int64_t i = 0; i < d; ++i) var += (x[t * d + i] - mean) * (x[t * d + i] - mean);
+                var /= (double)d;
+                const double rs = 1.0 / std::sqrt(var + 1e-5);
+                for (int64_t i = 0; i < d; ++i)
+                    h[i] = std::max(0.0, (x[t * d + i] - mean) * rs * LW[i] + LB[i]);
+                for (int64_t o = 0; o < od; ++o) {
+                    double acc = FB[o];
+                    for (int64_t i = 0; i < d; ++i) acc += (double)FW[o * d + i] * h[i];
+                    y[t * od + o] = acc;
+                }
+            }
+            x = std::move(y);
+            d = od;
+        }
+        std::vector<float> tab(x.size());
+        for (size_t i = 0; i < x.size(); ++i) tab[i] = (float)x[i];
+        put_f32(to, { T, d }, std::move(tab));
+        return RAD_OK;
+    };
+    static const float kMean[3] = { 0.4488f, 0.4371f, 0.4040f };
+    for (const auto& [n, t] : src) {
+        if (n.ends_with(".relative_position_index") || n.ends_with(".num_batches_tracked") ||
+            n.find(".attn_mask_") != std::string::npos || n.ends_with(".rpe_biases") ||
+            n.find(".attn.attns.") != std::string::npos || n.find(".attn.dwconv.") != std::string::npos ||
+            n.find(".channel_interaction.") != std::string::npos ||
+            n.find(".spatial_interaction.") != std::string::npos || n == "conv_first.bias" ||
+            n == (direct ? "upsample.0.bias" : "conv_last.bias"))
+            continue;
+        put(t, n);
+    }
+    for (int64_t i = 0; i < layers; ++i)
+        for (int64_t j = 0; j < depth[(size_t)i]; ++j) {
+            const std::string B = "layers." + std::to_string(i) + ".blocks." + std::to_string(j) + ".attn";
+            RAD_TRY(fold(B + ".dwconv.0", B + ".dwconv.1", B + ".dwconv"));
+            RAD_TRY(fold(B + ".channel_interaction.1", B + ".channel_interaction.2", B + ".ci1"));
+            RAD_TRY(fold(B + ".spatial_interaction.0", B + ".spatial_interaction.1", B + ".si1"));
+            for (const auto& [from, to] : { std::pair<std::string, std::string>{ ".channel_interaction.4", ".ci2" },
+                                            { ".spatial_interaction.3", ".si2" } }) {
+                const SrcTensor *w = get(B + from + ".weight"), *b = get(B + from + ".bias");
+                if (!w || !b) {
+                    RAD_ERR("%s: %s%s is missing", path_.c_str(), B.c_str(), from.c_str());
+                    return RAD_E_FORMAT;
+                }
+                put(w, B + to + ".weight");
+                put(b, B + to + ".bias");
+            }
+            if (j % 2 == 0) {
+                RAD_TRY(pos_table(B + ".attns.0", B + ".rpb0"));
+                RAD_TRY(pos_table(B + ".attns.1", B + ".rpb1"));
+            }
+        }
+    {
+        /* conv_first(x - mean) = conv_first(x) - sum w mean. */
+        const SrcTensor *b = get("conv_first.bias");
+        std::vector<float> W = f32(first), Bv = f32(b);
+        if ((int64_t)Bv.size() != embed) {
+            RAD_ERR("%s: conv_first has no bias", path_.c_str());
+            return RAD_E_FORMAT;
+        }
+        const int64_t kk = first->shape[2] * first->shape[3];
+        for (int64_t o = 0; o < embed; ++o)
+            for (int64_t c = 0; c < 3; ++c)
+                for (int64_t t = 0; t < kk; ++t) Bv[o] -= W[(o * 3 + c) * kk + t] * kMean[c];
+        put_f32("conv_first.bias", { embed }, std::move(Bv));
+        /* ... and the mean added back at the end: on each output channel's bias, or for the
+         * one-step upsampler on its s^2 sub-pixels' (pixel_shuffle's channel c s^2 + i s + j). */
+        const std::string ln = direct ? "upsample.0.bias" : "conv_last.bias";
+        const SrcTensor* lb = get(ln);
+        std::vector<float> L = f32(lb);
+        const int64_t per = direct ? scale * scale : 1;
+        if ((int64_t)L.size() != 3 * per) {
+            RAD_ERR("%s: %s is not 3 x %lld wide", path_.c_str(), ln.c_str(), (long long)per);
+            return RAD_E_FORMAT;
+        }
+        for (int64_t c = 0; c < 3; ++c)
+            for (int64_t t = 0; t < per; ++t) L[c * per + t] += kMean[c];
+        put_f32(ln, { 3 * per }, std::move(L));
+    }
+    tensors_.clear();
+    index_.clear();
+    std::sort(out.begin(), out.end(), [](const SrcTensor& a, const SrcTensor& b) { return a.name < b.name; });
+    for (SrcTensor& v : out) {
+        index_.emplace(v.name, tensors_.size());
+        tensors_.push_back(std::move(v));
+    }
+    /* Owned payloads are placed: point at them. */
+    for (SrcTensor& v : tensors_)
+        if (!v.owned.empty()) v.data = v.owned.data();
+
+    meta_.arch = "dat";
+    meta_.set("radiance.text", "none");
+    const size_t slash = path_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
+    meta_.kv("dat.scale", std::to_string(scale));
+    meta_.kv("dat.embed", std::to_string(embed));
+    meta_.kv("dat.layers", std::to_string(layers));
+    for (int64_t i = 0; i < layers; ++i)
+        meta_.kv("dat.depth." + std::to_string(i), std::to_string(depth[(size_t)i]));
+    meta_.kv("dat.heads", std::to_string(heads[0]));
+    meta_.kv("dat.split_h", std::to_string(split_h));
+    meta_.kv("dat.split_w", std::to_string(split_w));
+    meta_.kv("dat.ffn", std::to_string(ffn));
+    meta_.kv("dat.feat", std::to_string(feat));
+    meta_.kv("dat.resi", one_conv ? "1conv" : "3conv");
+    meta_.kv("dat.upsampler", direct ? "pixelshuffledirect" : "pixelshuffle");
+    meta_.kv("dat.qkv_bias", qkv_bias ? "1" : "0");
+    int64_t blocks = 0;
+    for (int64_t d : depth) blocks += d;
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = blocks;
+        m.n_embd = embed;
+        m.n_head = m.n_head_kv = heads[0];
+        m.head_dim = embed / heads[0];
+        m.n_ff = ffn;
+        m.n_vocab = 1;
+        m.n_ctx_train = 256 * 256;
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: DAT x%lld, %lld groups (%lld blocks) of %lld features, %lld heads, %lldx%lld "
+             "windows, FFN %lld, %s, %s", path_.c_str(), (long long)scale, (long long)layers,
+             (long long)blocks, (long long)embed, (long long)heads[0], (long long)split_h,
+             (long long)split_w, (long long)ffn, one_conv ? "1conv" : "3conv",
+             direct ? "one-step upsampler" : "pixel-shuffle upsampler");
+    return RAD_OK;
+}
+
 int Checkpoint::open_safetensors(const std::string& path) {
     kind_ = SafeT;
     /* One shard, an index, or the directory holding either, as one namespace. */
@@ -1667,6 +2001,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
             if (unet && bigg) return open_sgm();
             std::vector<std::string> names;
             for (const auto& t : probe.tensors()) names.push_back(t.name);
+            if (dat_names(names)) return open_dat(false);
             if (esrgan_names(names)) return open_esrgan(false);
             if (realplksr_names(names)) return open_realplksr(false);
         }
@@ -2797,10 +3132,11 @@ int Checkpoint::open(const std::string& path) {
         }
         std::vector<std::string> names;
         for (const TorchTensor& t : probe.tensors()) names.push_back(t.name);
+        if (dat_names(names)) return open_dat(true);
         if (realplksr_names(names)) return open_realplksr(true);
         if (!esrgan_names(names)) {
-            RAD_ERR("%s: a torch.save file is read only as an upscaler (ESRGAN's RRDBNet or "
-                    "RealPLKSR), and this one is neither", path.c_str());
+            RAD_ERR("%s: a torch.save file is read only as an upscaler (ESRGAN's RRDBNet, "
+                    "RealPLKSR or DAT), and this one is none of them", path.c_str());
             return RAD_E_UNSUPPORTED;
         }
         return open_esrgan(true);

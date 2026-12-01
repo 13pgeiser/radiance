@@ -135,7 +135,7 @@ extern "C" int cdna_rad_pixel_unshuffle(const RadArgs* a, RadStream s)
     if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % C) return CDNA_NO(RAD_E_SHAPE);
     if (x->stride[1] != 1 || x->stride[0] < x->shape[1]) return CDNA_NO(RAD_E_STRIDE);
     const long long H = x->shape[0], W = x->shape[1] / C;
-    if (H % r || W % r) return CDNA_NO(RAD_E_SHAPE);
+    if (H <= 0 || W <= 0 || H % r || W % r) return CDNA_NO(RAD_E_SHAPE);
     const long long Ho = H / r, Wo = W / r, Co = C * r * r;
     long long ry = 0, yl = 0;
     if (!rows_of(y, Wo * Co, &ry, &yl)) return CDNA_NO(RAD_E_STRIDE);
@@ -162,6 +162,7 @@ extern "C" int cdna_rad_pixel_shuffle(const RadArgs* a, RadStream s)
     if (x->stride[1] != 1 || (res && (res->rank != 2 || res->stride[1] != 1)))
         return CDNA_NO(RAD_E_STRIDE);
     const long long H = x->shape[0], W = x->shape[1] / (C * r * r);
+    if (H <= 0 || W <= 0) return CDNA_NO(RAD_E_SHAPE);
     if (res && (res->shape[0] < H || res->shape[1] < W * C)) return CDNA_NO(RAD_E_SHAPE);
     long long ry = 0, yl = 0;
     if (!rows_of(y, W * r * C, &ry, &yl)) return CDNA_NO(RAD_E_STRIDE);

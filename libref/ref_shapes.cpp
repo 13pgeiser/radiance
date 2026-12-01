@@ -2932,6 +2932,67 @@ SHAPE_FN(pixel_shuffle) {
     o.t(D, { H * r, W * r * C });                             /* y */
     return o.finish("pixel_shuffle", operand, out);
 }
+/* An image of `width` columns held as rows; M its pixels. */
+SHAPE_FN(conv2d_dw) {
+    const int64_t M = G("M"), n = G("n"), k = GD("k", 3), width = G("width");
+    if (M <= 0 || n <= 0 || k <= 0 || width <= 0 || M % width) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, n });                                         /* x */
+    o.t(D, { n, k * k });                                     /* w */
+    o.t(D, { n });                                            /* b */
+    o.t(D, { M, n });                                         /* g */
+    o.t(D, { M, n });                                         /* y */
+    return o.finish("conv2d_dw", operand, out);
+}
+SHAPE_FN(attn_swin) {
+    const int64_t M = G("M"), hd = G("head_dim"), nh = G("n_head"), width = G("width");
+    const int64_t wh = G("win_h"), ww = G("win_w");
+    if (M <= 0 || hd <= 0 || nh <= 0 || width <= 0 || wh <= 0 || ww <= 0 || M % width ||
+        (M / width) % wh || width % ww)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, nh * hd });                                   /* q */
+    o.t(D, { M, nh * hd });                                   /* k */
+    o.t(D, { M, nh * hd });                                   /* v */
+    o.t((uint32_t)RAD_F32, { (2 * wh - 1) * (2 * ww - 1), nh });  /* bias */
+    o.t(D, { M, nh * hd });                                   /* out */
+    return o.finish("attn_swin", operand, out);
+}
+SHAPE_FN(attn_xca_map) {
+    const int64_t M = G("M"), hd = G("head_dim"), nh = G("n_head");
+    if (M <= 0 || hd <= 0 || nh <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, nh * hd });                                   /* q */
+    o.t(D, { M, nh * hd });                                   /* k */
+    o.t((uint32_t)RAD_F32, { nh });                           /* temp */
+    o.t((uint32_t)RAD_F32, { nh * hd, hd });                  /* A */
+    return o.finish("attn_xca_map", operand, out);
+}
+SHAPE_FN(attn_xca_apply) {
+    const int64_t M = G("M"), hd = G("head_dim"), nh = G("n_head");
+    if (M <= 0 || hd <= 0 || nh <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t_fill((uint32_t)RAD_F32, { nh * hd, hd }, (uint32_t)RAD_FILL_SIGMOID, 0);  /* A */
+    o.t(D, { M, nh * hd });                                   /* v */
+    o.t(D, { M, nh * hd });                                   /* out */
+    return o.finish("attn_xca_apply", operand, out);
+}
+SHAPE_FN(gate_mix) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, n });                                         /* a */
+    o.t_fill(D, { 1, n }, (uint32_t)RAD_FILL_SIGMOID, 0);     /* gc */
+    o.t(D, { M, n });                                         /* b */
+    o.t_fill(D, { M, 1 }, (uint32_t)RAD_FILL_SIGMOID, 0);     /* gr */
+    o.t(D, { M, n });                                         /* y */
+    return o.finish("gate_mix", operand, out);
+}
 
 /* ================================================================== video generation
  *

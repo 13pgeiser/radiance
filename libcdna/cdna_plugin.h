@@ -154,6 +154,14 @@ int cdna_rad_add_scaled     (const RadArgs*, RadStream);
 int cdna_rad_pixel_unshuffle(const RadArgs*, RadStream);
 int cdna_rad_pixel_shuffle  (const RadArgs*, RadStream);
 
+/* cdna_dat_ops.hip */
+int cdna_rad_conv2d_dw     (const RadArgs*, RadStream);
+int cdna_rad_attn_swin     (const RadArgs*, RadStream);
+int cdna_rad_attn_xca_map  (const RadArgs*, RadStream);
+int cdna_rad_attn_xca_apply(const RadArgs*, RadStream);
+int cdna_rad_gate_mix      (const RadArgs*, RadStream);
+int cdna_rad_pool_rows_wide(const RadArgs*, RadStream);
+
 /* cdna_lora.hip */
 int cdna_rad_lora_shrink   (const RadArgs*, RadStream);
 int cdna_rad_lora_expand   (const RadArgs*, RadStream);
