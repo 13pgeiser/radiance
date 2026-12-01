@@ -168,12 +168,17 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         /* Shadow slots follow the resident ones, so resident indices do not depend on the engine;
          * a static plan has none. Use the plan's count, which the planner budgeted. */
         const int64_t shadow = plan.dynamic ? sc.n_shadow : 0;
-        /* Shadow and staging slots share one free list: both are somewhere to copy into that
-         * nothing reads. */
+        /* In a movable class under a dynamic plan, staging slots are dedicated to LayerStager
+         * (never placed in `cp.slab`'s free list) so dynamic promotions/fills can never alias
+         * them. In a non-movable class (pure layer_offload), they start in `cp.slab` so exact
+         * prefetch (`prefetch_to_op`) can take them, and `reserve_layer_stage()` claims them out
+         * of `cp.slab` when LayerStager is active. */
+        const bool reserve_stage = plan.dynamic && sc.movable && sc.n_stage > 0;
         const int64_t slab_slots = n_slab[c] + shadow + sc.n_stage;
+        const int64_t free_end = reserve_stage ? (slab_slots - sc.n_stage) : slab_slots;
         /* Flex slots are added later by lend_from(), once the lender's memory is carved. */
         cp.n_fixed = slab_slots;
-        cp.n_work = shadow + sc.n_stage;
+        cp.n_work = reserve_stage ? shadow : (shadow + sc.n_stage);
         cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0),
                                       shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS);
         /* Under MoverConfig::turnover_adaptive the kept-free count starts at its floor: a fresh
@@ -198,7 +203,11 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 return RAD_E_NOMEM;
             }
         }
-        for (int64_t s = n_slab[c]; s < slab_slots; ++s) cp.slab.add_free(s);
+        for (int64_t s = n_slab[c]; s < free_end; ++s) cp.slab.add_free(s);
+        if (reserve_stage) {
+            cp.layer_stage_slots.reserve((size_t)sc.n_stage);
+            for (int64_t s = free_end; s < slab_slots; ++s) cp.layer_stage_slots.push_back(s);
+        }
         total_shadow += shadow + sc.n_stage;
 
         cp.pool.init(n_pool[c], sc.stride);
@@ -531,21 +540,15 @@ int Mover::prefetch_to_op(int32_t op_index) {
     return RAD_OK;
 }
 
-int Mover::start_stage(int32_t unit, int64_t slab_slot) {
-    const int rec = free_move_record();
-    if (rec < 0) { ++stats_.no_record; return RAD_E_FULL; }
-    RAD_TRY(record_gate());
-
-    UnitState& us = unit_[(size_t)unit];
-    ClassPools& cp = pools_[(size_t)us.klass];
-    char* dst = cp.slot_ptr(slab_slot);
-
+int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
+    const UnitState& us = unit_[(size_t)unit];
+    const ClassPools& cp = pools_[(size_t)us.klass];
     const void* src = nullptr;
-    if (us.tier == Tier::HostPinned && us.pool_slot >= 0)
-        src = (char*)cp.pool_base + us.pool_slot * cp.stride;
-    else if (us.tier == Tier::HostPageable && us.static_off >= 0)
-        src = (char*)pageable_ + us.static_off;
-    else if (us.tier == Tier::SSD) {
+    if (us.tier == Tier::HostPinned && us.pool_slot >= 0 && cp.pool_base) {
+        src = (const char*)cp.pool_base + us.pool_slot * cp.stride;
+    } else if (us.tier == Tier::HostPageable && us.static_off >= 0 && pageable_) {
+        src = (const char*)pageable_ + us.static_off;
+    } else if (us.tier == Tier::SSD) {
         /* A blocking host read inside the dispatch, counted in ssd_reads. */
         if (!file_.ok() || !stage_) return RAD_E_STATE;
         /* The ring has wrapped: the copies out of its slots may still be queued on the mover's
@@ -559,6 +562,7 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
         const MoveUnit& mu = plan_->units[(size_t)unit];
         for (size_t k = 0; k < mu.weights.size(); ++k) {
             const WeightInfo& w = prog_->weights[mu.weights[k]];
+            if (w.stored_bytes <= 0) continue;
             RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
                                stage_stride_ - mu.offset[k]));
         }
@@ -567,6 +571,21 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
         src = stage;
     }
     if (!src) return RAD_E_STATE;
+    *src_out = src;
+    return RAD_OK;
+}
+
+int Mover::start_stage(int32_t unit, int64_t slab_slot) {
+    const int rec = free_move_record();
+    if (rec < 0) { ++stats_.no_record; return RAD_E_FULL; }
+    RAD_TRY(record_gate());
+
+    UnitState& us = unit_[(size_t)unit];
+    ClassPools& cp = pools_[(size_t)us.klass];
+    char* dst = cp.slot_ptr(slab_slot);
+
+    const void* src = nullptr;
+    RAD_TRY(resolve_stage_source(unit, &src));
 
     RAD_TRY(rad_event_wait(mover_, gate_));
     dev_page_invalidate(dst, us.bytes);
@@ -672,6 +691,56 @@ int Mover::stage_units(const std::vector<int32_t>& units, const StageSpan* spans
 
 void Mover::unstage_units(const std::vector<int32_t>& staged) {
     for (int32_t u : staged) republish(u);
+}
+
+int Mover::reserve_layer_stage(int32_t klass) {
+    if (!plan_ || klass < 0 || (size_t)klass >= pools_.size()) return RAD_E_INVAL;
+    ClassPools& cp = pools_[(size_t)klass];
+    if (!cp.layer_stage_slots.empty()) return RAD_OK;
+    const int64_t n_stage = plan_->classes[(size_t)klass].n_stage;
+    if (n_stage <= 0) return RAD_E_STATE;
+    std::vector<int64_t> taken;
+    taken.reserve((size_t)n_stage);
+    for (int64_t i = 0; i < n_stage; ++i) {
+        const int64_t s = cp.slab.take_where([&](int64_t slot) { return slot < cp.n_fixed; });
+        if (s < 0) {
+            for (int64_t ret : taken) cp.slab.add_free(ret);
+            return RAD_E_FULL;
+        }
+        taken.push_back(s);
+    }
+    cp.layer_stage_slots = std::move(taken);
+    cp.n_work = std::max<int64_t>(0, cp.n_work - n_stage);
+    return RAD_OK;
+}
+
+int Mover::stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done) {
+    if (!plan_ || unit < 0 || (size_t)unit >= unit_.size() || slab_slot < 0 || !done)
+        return RAD_E_INVAL;
+    const UnitState& us = unit_[(size_t)unit];
+    if (us.klass < 0) return RAD_E_INVAL;
+    ClassPools& cp = pools_[(size_t)us.klass];
+    if (cp.layer_stage_slots.empty()) RAD_TRY(reserve_layer_stage(us.klass));
+    const int64_t slot =
+        cp.layer_stage_slots[(size_t)(slab_slot % (int64_t)cp.layer_stage_slots.size())];
+    char* dst = cp.slot_ptr(slot);
+    if (!dst) return RAD_E_STATE;
+
+    const void* src = nullptr;
+    RAD_TRY(resolve_stage_source(unit, &src));
+
+    if (after) RAD_TRY(rad_event_wait(mover_, after));
+    dev_page_invalidate(dst, us.bytes);
+    RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
+    RAD_TRY(rad_event_record(done, mover_));
+    stats_.h2d_bytes += (uint64_t)us.bytes;
+    stats_.staged_bytes += (uint64_t)us.bytes;
+    ++stats_.staged_units;
+
+    const MoveUnit& mu = plan_->units[(size_t)unit];
+    for (size_t i = 0; i < mu.weights.size(); ++i)
+        res_.publish(mu.weights[i], dst + mu.offset[i]);
+    return RAD_OK;
 }
 
 /* The same choice of units as stage_units, without a cap. */

@@ -599,6 +599,16 @@ inline rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t
     return decl_w(b, dn, dtype, shape, access, RAD_SHARD_NONE, grp_layer(group));
 }
 
+/* A plain checkpoint tensor zero-padded at the tail of `dim` up to `target` elements. */
+inline int map_pad(RadBuilder* b, const char* declared, const char* src, int dim, int64_t target) {
+    RadNameMap m = map_base(declared, RAD_MAP_PAD);
+    m.n_src       = 1;
+    m.src[0]      = src;
+    m.concat_dim  = dim;
+    m.src_rows[0] = target;
+    return rad_decl_name_map(b, &m);
+}
+
 /* A copy with an alternative source; the first one the container holds wins. Expresses a tied
  * lm_head: Qwen3 0.6B and 1.7B ship no output.weight and reuse the embedding, 8B and up ship
  * one. */

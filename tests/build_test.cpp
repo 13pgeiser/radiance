@@ -2671,7 +2671,85 @@ TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
     }
 }
 
-RAD_TEST_MAIN()
+TEST(rad_map_pad_validates_and_rejects_duplicates) {
+    NEED_PLUGIN(reg)
+    RadBuildCtx ctx = make_ctx();
+    Builder b(reg, make_meta(), ctx);
+
+    auto pad_map = [](const char* declared, const char* src, int dim, int64_t target, int n_src = 1) {
+        RadNameMap m{};
+        m.declared = declared;
+        m.mode = RAD_MAP_PAD;
+        m.n_src = n_src;
+        m.src[0] = src;
+        m.src[1] = src;
+        m.concat_dim = dim;
+        m.src_index[0] = -1;
+        m.src_index[1] = -1;
+        m.src_rows[0] = target;
+        return m;
+    };
+
+    /* Valid 1D / 2D dim-0 and dim-1 pad maps. */
+    {
+        RadNameMap m = pad_map("gate.bias", "visual.blocks.0.mlp.gate_proj.bias", 0, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    {
+        RadNameMap m = pad_map("gate.weight", "visual.blocks.0.mlp.gate_proj.weight", 0, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    {
+        RadNameMap m = pad_map("down.weight", "visual.blocks.0.mlp.down_proj.weight", 1, 3424);
+        CHECK_OK(b.decl_name_map(&m));
+    }
+    /* Duplicate declared name is rejected. */
+    {
+        RadNameMap m = pad_map("gate.weight", "other.weight", 0, 3424);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+    }
+    /* n_src != 1 is rejected. */
+    {
+        RadNameMap m = pad_map("bad.nsrc", "src.weight", 0, 3424, 2);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+    }
+    /* Out-of-range concat_dim is rejected. */
+    {
+        RadNameMap m = pad_map("bad.dim_neg", "src.weight", -1, 3424);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+        RadNameMap m2 = pad_map("bad.dim_hi", "src.weight", RAD_MAX_RANK, 3424);
+        CHECK_EQ(b.decl_name_map(&m2), RAD_E_INVAL);
+    }
+    /* Non-positive target extent is rejected. */
+    {
+        RadNameMap m = pad_map("bad.zero", "src.weight", 0, 0);
+        CHECK_EQ(b.decl_name_map(&m), RAD_E_INVAL);
+        RadNameMap m2 = pad_map("bad.neg", "src.weight", 0, -4);
+        CHECK_EQ(b.decl_name_map(&m2), RAD_E_INVAL);
+    }
+
+    /* Shape mismatch against resolved source is caught by decl_weight. */
+    WeightSourceFn src_fn = [](const std::string& name, const Program& prog, WeightSource* out) {
+        for (const auto& nm : prog.name_map) {
+            if (nm.declared && name == nm.declared && nm.mode == RAD_MAP_PAD) {
+                out->enc = rad_enc_plain(RAD_BF16);
+                out->rank = 2;
+                out->shape[0] = (nm.concat_dim == 0) ? nm.src_rows[0] : 16;
+                out->shape[1] = (nm.concat_dim == 1) ? nm.src_rows[0] : 16;
+                return (int)RAD_OK;
+            }
+        }
+        return (int)RAD_E_NOTFOUND;
+    };
+    Builder b2(reg, make_meta(), ctx);
+    b2.set_sources(src_fn);
+    RadNameMap m_ok = pad_map("pad.w", "raw.w", 0, 32);
+    CHECK_OK(b2.decl_name_map(&m_ok));
+    CHECK_EQ(decl_w(b2, "pad.w", 30, 16), RAD_NULL_HANDLE);   /* mismatch: 30 != 32 */
+    RadNameMap m_ok2 = pad_map("pad.w2", "raw.w", 0, 32);
+    CHECK_OK(b2.decl_name_map(&m_ok2));
+    CHECK(decl_w(b2, "pad.w2", 32, 16) != RAD_NULL_HANDLE);
+}
 
 
 TEST(a_causal_video_declaration_bounds_the_trim_and_largest_chunk) {
@@ -2732,3 +2810,5 @@ TEST(a_causal_video_declaration_bounds_the_trim_and_largest_chunk) {
     d.frames_tail = -d.frames_per_chunk;
     CHECK_EQ(declare(d, true), RAD_E_INVAL);
 }
+
+RAD_TEST_MAIN()

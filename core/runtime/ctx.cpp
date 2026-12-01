@@ -446,7 +446,8 @@ int Ctx::bind_ops() {
                                           RAD_DOMAIN_DEVICE].launch != nullptr;
             if (!any_device) dom = RAD_DOMAIN_HOST;
         }
-        if (dom == RAD_DOMAIN_DEVICE && !oi.weights.empty()) {
+        if (dom == RAD_DOMAIN_DEVICE && !oi.weights.empty() &&
+            (device_is_host() || !oi.device_bufs)) {
             bool all_host = true;
             for (rad_weight w : oi.weights) {
                 const WeightInfo* wi = P.weight(w);

@@ -147,11 +147,13 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
  * Declare rejects only ops with no kernel in either domain, so a host-only op (e.g.
  * `embed_lookup_q` with no device kernel loaded) does reach the planner. */
 static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
-                          std::vector<uint8_t>* device_ok) {
+                          std::vector<uint8_t>* device_ok, bool host_backend) {
     host_ok->assign(prog.weights.size(), 1u);
     device_ok->assign(prog.weights.size(), 1u);
     for (const OpInfo& o : prog.ops) {
-        bool host = !o.bands.empty();
+        /* A RAD_DOMAIN_HOST kernel runs on the CPU, which cannot dereference RAD_DOMAIN_DEVICE
+         * arena pointers on a discrete card (!host_backend). */
+        bool host = !o.bands.empty() && (host_backend || !o.device_bufs);
         bool dev  = !o.bands.empty();
         for (const Band& b : o.bands) {
             if (!b.dom[RAD_DOMAIN_HOST]) host = false;
@@ -175,7 +177,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     *out = WeightFootprint{};
 
     std::vector<uint8_t> host_ok, device_ok;
-    resolve_sites(prog, &host_ok, &device_ok);
+    resolve_sites(prog, &host_ok, &device_ok, host_backend);
 
     /* build_units: a model-level weight is its own unit, everything else groups by the declared
      * (layer, expert). */
@@ -1201,7 +1203,7 @@ int Planner::plan(Plan* out) {
         return RAD_E_INVAL;
     }
 
-    resolve_sites(prog, &host_ok_, &device_ok_);
+    resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
     /* Before build_classes and assign: mapped units get no class and no budget. */
     pin_mapped(prog, out);
