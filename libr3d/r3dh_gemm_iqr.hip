@@ -85,7 +85,6 @@ template <class F, uint32_t MT, uint32_t KW, class CH>
 __global__ __launch_bounds__(KW * kWave)
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld) {
-    if (CH::on) r3dh_chain_wait();
     using D = Dec<F, true>;
     static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || (F::SC == kBf16 && MT == 1)),
                   "the computed trellis under a scale a row, or a bf16 scale a (row, 128) at one token");
@@ -106,9 +105,13 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     for (uint32_t m = 0; m < MT; ++m) fsum[m] = 0.0f;
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    /* The weights are read-only: no predecessor writes them, so their first fetches go up before
+     * the chain wait. X and XS are the predecessor's, so they are read after it. */
+    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb);
+    typename D::Raw nxt = D::fetch(c, rt, wave + KW, lane, wave + KW < c.nkb);
+    if (CH::on) r3dh_chain_wait();      /* weights are in flight; X and XS are read after it */
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+        if (kb != wave && kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
         uint32_t xv[MT];
         float as[MT];
 #pragma unroll
