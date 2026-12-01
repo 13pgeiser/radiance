@@ -1737,6 +1737,116 @@ extern "C" void r3dh_cfg_gemm(const RadArgs* a, R3dhGemmCfg* out) {
     out->nt  = TUNE(a, tHaloGemmSkinny, "nt");
 }
 
+/* ------------------------------------------------------------------- all-reduce launch geometry
+ *
+ * Four independent axes of the handshake: nblocks, nthreads, drain and acq. (`pub` is 1 in every
+ * arm, a constant in halo_cfg_ar.) nblocks 0 scales with the message and clamps; drain 3 is
+ * s_wait_storecnt, the correct wait for the fine-grained uncached IPC scratch.
+ *
+ * rad-tune cannot reach these rows: the two-rank kernels need a real peer over IPC and rad-tune
+ * runs one process. A serving engine at --tp 2 can compare points via RADIANCE_TUNE, e.g.
+ * `RADIANCE_TUNE=all_reduce:drain=1`. The defaults are the fastest point at both decode and
+ * prefill message sizes.
+ *
+ * On the fp8 fused row only drain and acq apply: it forces `nthreads` to the norm's width for
+ * bit-exactness, and pinning `nblocks` would undo halo_ar_entry.hip's cap. No axis changes the
+ * result. */
+static const int64_t kHaloArNblocks[]  = { 0, 2, 4, 8, 16, 24 };
+static const int64_t kHaloArNthreads[] = { 256, 512, 1024 };
+static const int64_t kHaloArDrain[]    = { 1, 3 };
+static const int64_t kHaloArAcq[]      = { 0, 1 };
+/* `ts_min`: from this many elements the four-rank exact one-shot hands the message to the exact
+ * two-shot on the same instance (the same per-element fold, so the same bytes): a rank then sends
+ * 1.5x the message instead of 3x, for a second handshake. 32768 is about six rows of 5376, so an
+ * 8-row DFlash2 verify's all-reduces take the two-shot too (on 4x R9700 the 31B decoded 2-3% faster
+ * than at 65536, which kept them one-shot), as a 16-row verify's do. 0 keeps the one-shot to its
+ * band's top. Read only by that adapter; declared by every all-reduce table so one
+ * RADIANCE_TUNE=all_reduce:ts_min=N pin is legal for every row the op resolves to. */
+static const int64_t kHaloArTsMin[]    = { 0, 16384, 32768, 65536, 131072, 262144 };
+static const RadTunable tHaloAr[] = {
+  { "nblocks",  kHaloArNblocks,  NELEM(kHaloArNblocks),  0, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kHaloArNthreads, NELEM(kHaloArNthreads), 1024, "threads per block; the fused fp8 row overrides this for bit-exactness" },
+  { "drain",    kHaloArDrain,    NELEM(kHaloArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kHaloArAcq,      NELEM(kHaloArAcq),      0, "acquire fence after the flag read" },
+  { "ts_min",   kHaloArTsMin,    NELEM(kHaloArTsMin),    32768, "elements from which the four-rank one-shot takes the exact two-shot; 0 = never" },
+};
+/* The four-rank fused junction (ar_rmsnorm_quant_i8_4rank): tHaloAr's axes with its own block counts,
+ * and `tail`. A one-shot junction is bound by its handshakes, not its bytes (on 4x R9700 over PCIe
+ * P2P about 22 us at one row of 5376 and 57 us at sixteen). Every block takes one handshake, a
+ * system-scope release by its first thread and a system-scope acquire by every wave; without
+ * either, the readers see stale scratch on those cards, so no point drops one. What can move is
+ * the handshake count: fewer blocks (2 or 4, each owning several rows) take fewer. Only the
+ * defaults have run on cards. No axis changes the result. */
+static const int64_t kHaloArQ84Tail[]  = { 1, 0 };
+static const int64_t kHaloArQ84Nblocks[] = { 0, 2, 4, 8, 16, 24 };
+static const RadTunable tHaloArQ84[] = {
+  { "nblocks",  kHaloArQ84Nblocks, NELEM(kHaloArQ84Nblocks), 0, "blocks in the grid. 0 = one a row, clamped" },
+  { "nthreads", kHaloArNthreads, NELEM(kHaloArNthreads), 1024, "unused: the norm's width sets the block for bit-exactness" },
+  { "drain",    kHaloArDrain,    NELEM(kHaloArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kHaloArAcq,      NELEM(kHaloArAcq),      0, "acquire after the flag read: 0 system invalidate a wave, 1 full fence" },
+  { "tail",     kHaloArQ84Tail,  NELEM(kHaloArQ84Tail),  1, "from 5 to 32 rows: the standalone two-shot with the junction as its tail, a block a row (no handshake or launch of its own); 0 = the one-shot" },
+};
+/* The four-rank two-shots beside compute: four blocks of 1024. A pipelined Flash-Next prefill at
+ * TP4 (qwen4exp_fp8) runs each all-reduce of a 2048-row piece beside the other piece's MoE passes,
+ * where the size-chosen 24 blocks hold a third of the card while they wait on the link. With every
+ * all-reduce pinned, 4 blocks beat 8 by about 1.6 % at 18K-64K tokens, and 8 beat 16 and 24. */
+static const int64_t kHaloArNblocksLane4[] = { 0, 4, 8, 16, 24 };
+static const RadTunable tHaloArTs4Lane[] = {
+  { "nblocks",  kHaloArNblocksLane4, NELEM(kHaloArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kHaloArNthreads, NELEM(kHaloArNthreads), 1024, "threads per block" },
+  { "drain",    kHaloArDrain,    NELEM(kHaloArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kHaloArAcq,      NELEM(kHaloArAcq),      0, "acquire fence after the flag read" },
+  { "ts_min",   kHaloArTsMin,    NELEM(kHaloArTsMin),    32768, "unused here (tHaloAr says why it is declared)" },
+};
+/* The same axes with narrow defaults, for a collective issued beside compute (`overlap` 1). The
+ * wide launch (up to 24 blocks of 1024 threads spinning on peer flags) suits an all-reduce that has
+ * the card to itself; beside a GEMM it slows the GEMM by 1.45-2.1x. Eight blocks of 256 threads
+ * still keep the link busy and were fastest on Qwen-Image's two-rank pass (ahead of 8 x 512 and
+ * 24 x 256). */
+static const RadTunable tHaloArLane[] = {
+  { "nblocks",  kHaloArNblocks,  NELEM(kHaloArNblocks),  8, "blocks in the grid. 0 = scale with the message and clamp" },
+  { "nthreads", kHaloArNthreads, NELEM(kHaloArNthreads), 256, "threads per block" },
+  { "drain",    kHaloArDrain,    NELEM(kHaloArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
+  { "acq",      kHaloArAcq,      NELEM(kHaloArAcq),      0, "acquire fence after the flag read" },
+  { "ts_min",   kHaloArTsMin,    NELEM(kHaloArTsMin),    32768, "unused here (tHaloAr says why it is declared)" },
+};
+
+
+/* Four-rank collectives of at least this many elements take drain 1 (libhalo/halo_rows.cpp,
+ * kArFenceFromElems; its comment there says why). */
+static constexpr long long kHaloArFenceFromElems = 131072;
+
+/* The all-reduce launch geometry the r3dh_ar_ units read (r3dh_args.h declares these; the struct is
+ * HaloArCfg's layout). */
+struct R3dhArCfg { int nblocks; int nthreads; int drain; int acq; int pub; };
+extern "C" void r3dh_cfg_ar(const RadArgs* a, R3dhArCfg* out) {
+    out->nblocks  = TUNE(a, tHaloAr, "nblocks");
+    out->nthreads = TUNE(a, tHaloAr, "nthreads");
+    out->drain    = TUNE(a, tHaloAr, "drain");
+    out->acq      = TUNE(a, tHaloAr, "acq");
+    out->pub      = 1;                 /* not an axis */
+    long long world = a ? a->world_size : 1;
+    if (a) rad_args_geti(a, "world_size", &world);
+    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kHaloArFenceFromElems && world == 4)
+        out->drain = 1;
+}
+extern "C" int r3dh_cfg_ar_tail(const RadArgs* a) {
+    return TUNE(a, tHaloArQ84, "tail");
+}
+extern "C" long r3dh_cfg_ar_ts_min(const RadArgs* a) {
+    return (long)tune_i(a, tHaloAr, NELEM(tHaloAr), "ts_min");
+}
+
+/* rmsnorm_quant_i8 at decode heights: the fused all-reduce + junction (r3dh_rmsnorm_quant_i8.hip)
+ * reads this; the same bytes either way (libhalo/halo_rows.cpp, tRmsQ8). */
+static const int64_t kHaloRmsQ8Reg[] = { 1, 0 };
+static const RadTunable tHaloRmsQ8[] = {
+  { "reg", kHaloRmsQ8Reg, NELEM(kHaloRmsQ8Reg), 1, "decode heights: 1 = the row's operands loaded before the reductions, 0 = re-read each pass" },
+};
+extern "C" int r3dh_cfg_rmsq8_reg(const RadArgs* a) {
+    return TUNE(a, tHaloRmsQ8, "reg");
+}
+
 extern "C" void r3d_cfg_moe(const RadArgs* a, R3dMoeCfg* out) {
     out->mrows = TUNE(a, tMoeGemm, "mrows");
     out->vgpr = TUNE(a, tMoeGemmBf16, "vgpr");   /* 512 natural where the row has no vgpr axis */

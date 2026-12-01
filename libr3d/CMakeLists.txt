@@ -176,6 +176,20 @@ set(R3D_UNITS
   "r3dh_gemm_bf16_nt_m64|"
   "r3dh_gemm_bf16_nt_tiled|"
   "r3dh_gemm_w2a8_nt|"
+  # The collective family, libhalo's units (r3dh_*, the halo_ -> r3dh_ rename): the peer exchange, the
+  # one-shot and two-shot all-reduces, the gathers and the fused all-reduce + norm + quantiser.
+  # r3dh_ar_entry holds the shims, init and fini and is the only unit that owns the shared scratch.
+  "r3dh_ar_entry|"
+  "r3dh_ar_gather_2rank|"
+  "r3dh_ar_gather_Nrank|"
+  "r3dh_ar_ln_had_quant_i8|"
+  "r3dh_ar_oneshot_2rank_exact|"
+  "r3dh_ar_oneshot_2rank_wht6|"
+  "r3dh_ar_oneshot_Nrank_exact|"
+  "r3dh_ar_twoshot_Nrank_exact|"
+  "r3dh_ar_twoshot_Nrank_ti8|"
+  "r3dh_fused_quant_fp8|"
+  "r3dh_rmsnorm_quant_i8|"
   "r3dh_logits_gemm_bf16|"
   "r3dh_moe|"
   "r3d_gdn_gated_rmsnorm_h128|"
