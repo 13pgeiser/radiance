@@ -662,6 +662,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             return undo(err.load());
         }
         bool swapped = false;
+        int fail_rc = RAD_OK;
         for (Job& j : batch) {
             char* addr = j.p.base + j.p.pg->off(j.p.i);
             const int64_t n = j.p.pg->len(j.p.i);
@@ -670,19 +671,24 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 /* The host copy moves to the chunk's address; the device memory, now at the
                  * shadow, is let go. */
                 char* sh = j.p.pg->shadow + j.p.pg->off(j.p.i);
-                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) return rc;
-                if (const int rc = d->vmem_decommit(sh, n); rc < 0) return rc;
+                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) { fail_rc = rc; break; }
                 swapped = true;
-            } else if (const int rc = d->vmem_decommit(addr, n); rc < 0) {
-                return rc;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    Chunk& c = j.p.pg->ch[j.p.i];
+                    c.out = true;
+                    c.hloc = kAtBase;
+                    c.clear_dirty();
+                }
+                j.committed = false;
+                if (const int rc = d->vmem_decommit(sh, n); rc < 0) { fail_rc = rc; break; }
+                continue;
             }
+            if (const int rc = d->vmem_decommit(addr, n); rc < 0) { fail_rc = rc; break; }
             std::lock_guard<std::mutex> lk(g_mu);
             Chunk& c = j.p.pg->ch[j.p.i];
             c.out = true;
-            if (j.host) {
-                c.hloc = kAtBase;
-                c.clear_dirty();
-            } else if (j.patch) {
+            if (j.patch) {
                 c.clear_dirty();
                 if (j.staged) stage_give(j.buf);
             } else if (j.backed) {
@@ -695,6 +701,25 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 if (!j.pieces.empty()) c.nofile = true;   /* checked and differs: not the container's */
                 stage_give(j.buf);
             }
+            j.buf = nullptr;
+            j.staged = false;
+        }
+        if (fail_rc < 0) {
+            for (Job& j : batch) {
+                if (j.committed) {
+                    rad_dev_set(j.p.pg->device);
+                    host_release((char*)j.buf, j.p.pg->len(j.p.i));
+                    j.committed = false;
+                }
+                if (j.staged && j.buf) {
+                    stage_give(j.buf);
+                    j.buf = nullptr;
+                    j.staged = false;
+                }
+            }
+            batch.clear();
+            if (swapped) (void)dev_settle_maps();
+            return fail_rc;
         }
         batch.clear();
         if (swapped)
