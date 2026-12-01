@@ -7960,6 +7960,184 @@ static void check_attn_decode_h256_i8() {
 #endif
 }
 
+/* ---- attn_paged_qrow_tree, by value against libref's attn_paged_tree -------------------------------
+ * The same windowed h256 gqa2 kernel with the TREE mask: spec_parent is -2 for an ordinary causal
+ * row, else its parent's index within the verify block (-1 the root). Two things are checked.
+ * (a) all -2 must be byte-identical to the non-tree `attn_qrow_h256_gqa2_*` row over the same
+ * inputs, since a causal row's mask and the tree one's coincide. (b) a heap tree
+ * parent[t] = (t-1)/2 over 16 nodes must agree with libref's ref_attn_paged_tree within 2e-2 max
+ * abs: a kernel that ignored the mask (or measured the window from the row, not the block plus
+ * depth) departs far past that on the block's later rows. q arrives at its own row pitch, as the
+ * qrow rows read it. */
+static void check_attn_qrow_tree_numerics() {
+    std::printf("== attn_paged_qrow_tree (h256 gqa2, both caches, causal and a 16-node tree), by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: attention is not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto refn = (Launch)dlsym(h, "ref_attn_paged_tree");
+    if (!refn) { skip("libref declares no ref_attn_paged_tree"); dlclose(h); return; }
+    auto find_row = [&](const char* nm) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, nm)) return row_at(i);
+        return nullptr;
+    };
+    struct Case { const char* row; const char* plain; bool bf; long long q_len, window; bool tree; };
+    static const Case cases[] = {
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, false },
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 6,  0, true  },
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 16, 0, false },
+        { "attn_qrow_tree_h256_gqa2_i8",     "attn_qrow_h256_gqa2_i8kv",     false, 16, 16, true },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  6,  0, false },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  6,  0, true  },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  16, 0, false },
+        { "attn_qrow_tree_h256_gqa2_bf16kv", "attn_qrow_h256_gqa2_bf16kv",   true,  16, 16, true },
+    };
+    const long long hd = 256, nkv = 2, gqa = 2, nh = nkv * gqa, bs = 16, ctx = 100;
+    const long long nb = (ctx + bs - 1) / bs, kvrow = 0;   /* kvrow set per case: 2 * hd or + 4 */
+    (void)kvrow;
+    for (const Case& cs : cases) {
+        const RadKernelInfo* k = find_row(cs.row);
+        const RadKernelInfo* kp = find_row(cs.plain);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        if (!kp || !kp->launch) { fail("%s is missing", cs.plain); continue; }
+        const long long ql = cs.q_len, row = cs.bf ? 2 * hd : 2 * hd + 4, pitch = nh * hd + 32;
+        const double scale = 1.0 / std::sqrt((double)hd);
+        uint32_t seed = 0x7A12u + (uint32_t)(ql * 131 + (cs.tree ? 7 : 0) + (cs.bf ? 3 : 0));
+        auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+        auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+        std::vector<uint16_t> q((size_t)(ql * pitch));
+        for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+        /* A slot is `row` elements: K then V (int8 codes and their two f16 scales, or bf16
+         * values). kv is bytes, so a bf16 element is two of them. */
+        const long long nslot = nb * nkv * bs;
+        std::vector<int8_t> kv((size_t)(nslot * row) * (cs.bf ? 2 : 1));
+        if (!cs.bf) {
+            for (auto& v : kv) v = (int8_t)((int)(rnd() % 255u) - 127);
+            for (long long sl = 0; sl < nslot; ++sl) {   /* the two f16 scales of each row */
+                const uint16_t ks = f32_to_f16(0.002f + 0.006f * (float)(rnd() & 0xff) / 255.0f);
+                const uint16_t vs = f32_to_f16(0.004f + 0.012f * (float)(rnd() & 0xff) / 255.0f);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd), &ks, 2);
+                std::memcpy(kv.data() + (size_t)(sl * row + 2 * hd + 2), &vs, 2);
+            }
+        } else {
+            for (long long sl = 0; sl < nslot * row; ++sl) {
+                const uint16_t b = f32_to_bf16(draw(1.0f));
+                std::memcpy(kv.data() + (size_t)sl * 2, &b, 2);
+            }
+        }
+        std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+        for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);
+        std::vector<int32_t> par((size_t)ql);
+        for (long long r0 = 0; r0 < ql; ++r0)
+            par[(size_t)r0] = !cs.tree ? -2 : (r0 == 0 ? -1 : (int32_t)((r0 - 1) / 2));
+        std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", gqa),
+                                    pi("block_size", bs), pi("causal", 1), pi("window", cs.window),
+                                    pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
+                                    ps("q_dtype", "bf16"), ps("kv_dtype", cs.bf ? "bf16" : "i8"),
+                                    RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, scale } };
+        char what[160];
+        std::snprintf(what, sizeof(what), "%s, q_len %lld, %s, %s, window %lld", cs.row, ql,
+                      cs.bf ? "bf16" : "i8", cs.tree ? "16-node tree" : "all causal", cs.window);
+        RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+        if (bytes <= 0) { fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
+                          continue; }
+        auto qt = [&](void* d, long long rs) {
+            RadTensor t{};
+            t.data = d; t.dtype = RAD_BF16; t.rank = 3;
+            t.shape[0] = ql; t.shape[1] = nh; t.shape[2] = hd;
+            t.stride[0] = rs; t.stride[1] = hd; t.stride[2] = 1;
+            return t;
+        };
+        Dev dv;
+        RadTensor td[9] = {};
+        td[0] = qt(dv.put(q.data(), q.size() * 2), pitch);
+        td[1].data = dv.put(kv.data(), kv.size());
+        td[1].dtype = cs.bf ? RAD_BF16 : RAD_I8; td[1].rank = 4;
+        td[1].shape[0] = nb; td[1].shape[1] = nkv; td[1].shape[2] = bs; td[1].shape[3] = row;
+        td[1].stride[0] = nkv * bs * row; td[1].stride[1] = bs * row; td[1].stride[2] = row;
+        td[1].stride[3] = 1;
+        td[2] = dense(dv.put(bt.data(), bt.size() * 4), RAD_I32, 1, nb);
+        td[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+        td[7] = qt(dv.put(nullptr, (size_t)(ql * nh * hd) * 2), nh * hd);
+        td[8] = dense(dv.put(par.data(), par.size() * 4), RAD_I32, 1, ql);
+        RadArgs a{ td, 9, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        a.scratch = dv.put(nullptr, (size_t)bytes);
+        a.scratch_bytes = bytes;
+        const int rc = k->launch(&a, nullptr);
+        hipDeviceSynchronize();
+        if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+        std::vector<uint16_t> got((size_t)(ql * nh * hd));
+        hipMemcpy(got.data(), td[7].data, got.size() * 2, hipMemcpyDeviceToHost);
+
+        /* (a) the same launch without the tree operand must leave the same bytes. */
+        if (!cs.tree) {
+            void* dplain = dv.put(nullptr, got.size() * 2);
+            RadTensor pp[8] = {};
+            for (int o = 0; o < 8; ++o) pp[o] = td[o];
+            pp[7] = qt(dplain, nh * hd);
+            RadArgs ap{ pp, 8, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            ap.scratch = dv.put(nullptr, (size_t)bytes);
+            ap.scratch_bytes = bytes;
+            const int prc = kp->launch(&ap, nullptr);
+            hipDeviceSynchronize();
+            std::vector<uint16_t> plain(got.size());
+            if (prc == 0) hipMemcpy(plain.data(), dplain, plain.size() * 2, hipMemcpyDeviceToHost);
+            if (prc != 0) fail("%s: %s returned %d", what, cs.plain, prc);
+            else if (plain != got) {
+                long long nd = 0, f = -1, nan_got = 0, nan_plain = 0;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    if (plain[i] != got[i]) { if (f < 0) f = (long long)i; ++nd; }
+                    if ((got[i] & 0x7f80u) == 0x7f80u && (got[i] & 0x7fu)) ++nan_got;
+                    if ((plain[i] & 0x7f80u) == 0x7f80u && (plain[i] & 0x7fu)) ++nan_plain;
+                }
+                /* The differing span and a sample, since NaN payloads differ while the values are
+                 * both NaN and a kernel-choice rounding does not. */
+                long long last = -1;
+                for (size_t i = 0; i < got.size(); ++i) if (plain[i] != got[i]) last = (long long)i;
+                fail("%s: not byte-identical to %s (%lld bf16 values differ, %lld..%lld, first %u vs "
+                     "%u; NaN %lld vs %lld)", what, cs.plain, nd, f, last,
+                     (unsigned)got[(size_t)f], (unsigned)plain[(size_t)f], nan_got, nan_plain);
+            } else ok("%s: byte-identical to %s", what, cs.plain);
+        }
+
+        /* (b) libref's host kernel on host copies of the same operand values. */
+        std::vector<uint16_t> hq = q, hkv((size_t)(nb * nkv * bs * row)), hout(got.size());
+        std::memcpy(hkv.data(), kv.data(), kv.size());
+        std::vector<int32_t> hbt = bt, hsu = su, hpar = par;
+        RadTensor th[9] = {};
+        th[0] = qt(hq.data(), pitch);
+        th[1] = td[1]; th[1].data = hkv.data();
+        th[2] = dense(hbt.data(), RAD_I32, 1, nb);
+        th[3] = vec(hsu.data(), RAD_I32, 1);
+        th[7] = qt(hout.data(), nh * hd);
+        th[8] = dense(hpar.data(), RAD_I32, 1, ql);
+        RadArgs ar{ th, 9, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rrc = refn(&ar, nullptr);
+        if (rrc != 0) { fail("%s: the reference returned %d", what, rrc); continue; }
+        double mxd = 0;
+        long long nan = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double a0 = bf16_to_f32(got[i]), b0 = bf16_to_f32(hout[i]);
+            if (!(a0 == a0) || !(b0 == b0)) { ++nan; continue; }
+            mxd = std::max(mxd, std::fabs(a0 - b0));
+        }
+        if (nan) fail("%s: %lld of %zu outputs are NaN", what, nan, got.size());
+        else if (mxd <= 2e-2) ok("%s: max abs diff %.3g", what, mxd);
+        else fail("%s: max abs diff %.3g (tolerance 2e-2)", what, mxd);
+    }
+    dlclose(h);
+#endif
+}
+
 /* ---- gemm_nt_bias, by value ---------------------------------------------------------------------
  * C = res + act(A @ W^T + bias) at bf16, over the three roundings libref does in the same order
  * (gemm_tiles stores bf16(acc + bias), gemm_epilogue then bf16(act(t)) and bf16(res + t)). The
@@ -9802,6 +9980,7 @@ int main(int argc, char** argv) {
         check_rope_axial_numerics();
     check_attn_depth();
     check_attn_decode_h256_i8();
+        check_attn_qrow_tree_numerics();
         check_i8a8_numerics();
         check_qk_norm_rope_gate_kv_store_i8_numerics();
         check_qk_norm_rope_gate_kv_store_bf16_numerics();

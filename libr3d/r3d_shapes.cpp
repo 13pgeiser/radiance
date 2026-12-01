@@ -963,6 +963,70 @@ int r3d_shape_attn_paged_i8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     };
     R3D_PICK(list);
 }
+/* attn_paged_qrow_tree (r3dh_attn_window.hip's TREE instances): r3d_shape_attn_paged's eight
+ * operands plus the parents, one int32 a row, each an ordinary causal one (-2): a drawn plane would
+ * name parents that are not a tree. */
+int r3d_shape_attn_paged_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "q_len", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 16);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    const int64_t S   = 1;
+    int64_t ctx = gi(p, n_p, "ctx", 0);
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+
+    const uint32_t Q  = act_dt(p, n_p);
+    const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
+
+    const RadOpdDesc list[] = {
+        opd(Q,  S * M, nh, hd),                                 /* q */
+        opd(KV, max_blocks, kvh, bs, 2 * hd),                   /* kv_cache */
+        opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table */
+        opd_idx(S, 0, ctx),                                     /* seqused */
+        opd_none(),                                             /* k_descale */
+        opd_none(),                                             /* v_descale */
+        opd_none(),                                             /* cu_seqlens */
+        opd(Q,  S * M, nh, hd),                                 /* out */
+        opd_idx(S * M, M - 1, -2)                               /* spec_parent: -2 a causal row,
+                                                                   else a parent's index */
+    };
+    R3D_PICK(list);
+}
+/* attn_paged_qrow_tree over the int8 cache: r3d_shape_attn_paged_i8's eight operands plus the
+ * parents, as r3d_shape_attn_paged_tree. */
+int r3d_shape_attn_paged_i8_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "q_len", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 16);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    const int64_t S   = 1;
+    int64_t ctx = gi(p, n_p, "ctx", 0);
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+    const uint32_t Q = act_dt(p, n_p);
+
+    const RadOpdDesc list[] = {
+        opd(Q,  S * M, nh, hd),                                 /* q */
+        opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4), /* kv_cache */
+        opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table */
+        opd_idx(S, 0, ctx),                                     /* seqused */
+        opd_none(),                                             /* k_descale */
+        opd_none(),                                             /* v_descale */
+        opd_none(),                                             /* cu_seqlens */
+        opd(Q,  S * M, nh, hd),                                 /* out */
+        opd_idx(S * M, M - 1, -2)                               /* spec_parent */
+    };
+    R3D_PICK(list);
+}
+
 /* attn_paged_gate_had_quant (r3d_attn_decode_h256.hip's ghq entries): r3d_shape_attn_paged_i8's
  * eight operands, then the gate and the quantiser's two outputs over the same (token, head) rows. */
 int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

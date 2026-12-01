@@ -1380,6 +1380,18 @@ extern "C" {
 R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
 #undef R3DH_WIN_DEF
 
+/* A tree verify: the same kernel with TREE, which reads the ninth operand (spec_parent) and masks
+ * each row to itself and its ancestors. The scratch is the shared h256 one. */
+#define R3DH_WIN_TREE_DEF(HD, G)                                                                   \
+    int r3dh_rad_attn_window_tree_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {           \
+        return r3dh_win::launch_attn<HD, G, 0, true>(a, s);                                        \
+    }                                                                                              \
+    int r3dh_rad_attn_window_tree_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {             \
+        return r3dh_win::launch_attn<HD, G, 2, true>(a, s);                                        \
+    }
+R3DH_WIN_TREE_DEF(256, 2)
+#undef R3DH_WIN_TREE_DEF
+
 /* Called at declare with no tensors: the partials are capped, so the size is a constant. */
 int64_t r3dh_rad_attn_window_h256_scratch(const RadArgs*) { return r3dh_win::scratch_need<256>(); }
 int64_t r3dh_rad_attn_window_h512_scratch(const RadArgs*) { return r3dh_win::scratch_need<512>(); }

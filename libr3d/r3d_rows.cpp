@@ -826,6 +826,13 @@ static const RadOperandSpec oAttnPaged[] = {
     { "seqused", RAD_OPD_IN, 0 }, { "k_descale", RAD_OPD_IN, 1 }, { "v_descale", RAD_OPD_IN, 1 },
     { "cu_seqlens", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 }
 };
+/* attn_paged_qrow with a tree verify's parents (spec_parent: -2 a causal row, else its parent's
+ * index within the sequence's rows, -1 for the block's first). */
+static const RadOperandSpec oAttnPagedTree[] = {
+    { "q", RAD_OPD_IN, 0 }, { "kv_cache", RAD_OPD_IN, 0 }, { "block_table", RAD_OPD_IN, 0 },
+    { "seqused", RAD_OPD_IN, 0 }, { "k_descale", RAD_OPD_IN, 1 }, { "v_descale", RAD_OPD_IN, 1 },
+    { "cu_seqlens", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 }, { "spec_parent", RAD_OPD_IN, 0 }
+};
 
 /* attn_paged with gate_had_quant_i8g folded into its merge: attn_paged's parameters plus the two
  * of gate_had_quant_i8g's that are not implied (its `n` is `head_dim`, its rows attn_paged's
@@ -1327,6 +1334,11 @@ static const RadOpSchema kSchemas[] = {
            "attn_paged, parameter for parameter and value for value, with q read at its own row "
            "pitch: a column slice of a wider row -- the q part of a fused [q|k|v] projection -- read "
            "where it lies rather than lifted into a dense block first."),
+    SCHEMA("attn_paged_qrow_tree", pAttnPaged, oAttnPagedTree,
+           "attn_paged_qrow over a tree verify (rad_drafter_tree): spec_parent is -2 for an "
+           "ordinary causal row, else the row's parent's index within its sequence's rows (-1 for "
+           "the block's first row). Inside the block such a row sees itself and its ancestors "
+           "only, and its window is measured from the block's first position plus its depth."),
     SCHEMA("attn_paged_gate_had_quant", pAttnPagedGhq, oAttnPagedGhq,
            "attn_paged followed by gate_had_quant_i8g over its output, in the split-KV merge: each "
            "merged (token, head) row is gated (sigmoid), the product rounded to bf16 and written "
@@ -2293,6 +2305,16 @@ R3D_WIN_C(cWinH256G2I8, 256, 2, "i8", 0)
 R3D_WIN_C(cWinH512G8Bf16, 512, 8, "bf16", 0)
 R3D_WIN_C(cWinH512G8I8, 512, 8, "i8", 0)
 #undef R3D_WIN_C
+/* attn_paged_qrow_tree: the window rows' geometry, causal only (a tree mask is defined on a causal
+ * row) and one verify block at most (q_len * gqa <= 64). */
+static const RadConstraint cWinTreeH256G2Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cWinTreeH256G2I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
 /* attn_decode_ghq_h256_gqa{6,8}_i8: the plain rows' geometry plus gate_had_quant_i8g's
  * sigmoid-only group-128 quantiser. */
 static const RadConstraint cAttnDecodeGhqH256G6I8[] = {
@@ -4309,6 +4331,28 @@ R3D_WIN_ROW(256, 2, i8kv, i8, cWinH256G2I8, "int8 (an f16 scale of K and of V pe
 R3D_WIN_ROW(512, 8, bf16kv, bf16, cWinH512G8Bf16, "bf16", r3d_shape_attn_paged)
 R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V per token and head)", r3d_shape_attn_paged_i8)
 #undef R3D_WIN_ROW
+
+/* The tree verify: the same two h256 gqa2 launches with TREE, reading spec_parent (operand 8) and
+ * masking each row to itself and its ancestors. q at its own row pitch. */
+{ "attn_qrow_tree_h256_gqa2_i8", "attn_paged_qrow_tree", "attn",
+  "paged attention over a tree verify, q at its own row pitch, any window",
+  "head_dim 256, 2 queries per kv head, paged block 16, causal, q_len*gqa <= 64",
+  "bf16 query (any row pitch), int8 (an f16 scale of K and of V per token and head) kv cache, "
+  "i32 spec_parent, bf16 out, f32 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cWinTreeH256G2I8), NOTUNE,
+  nullptr, nullptr, r3dh_rad_attn_window_tree_h256_gqa2_i8,
+  r3dh_rad_attn_window_h256_scratch,
+  nullptr, nullptr, r3d_shape_attn_paged_i8_tree },
+{ "attn_qrow_tree_h256_gqa2_bf16kv", "attn_paged_qrow_tree", "attn",
+  "paged attention over a tree verify, q at its own row pitch, any window",
+  "head_dim 256, 2 queries per kv head, paged block 16, causal, q_len*gqa <= 64",
+  "bf16 query (any row pitch), bf16 kv cache, i32 spec_parent, bf16 out, f32 partials",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cWinTreeH256G2Bf16), NOTUNE,
+  nullptr, nullptr, r3dh_rad_attn_window_tree_h256_gqa2_bf16,
+  r3dh_rad_attn_window_h256_scratch,
+  nullptr, nullptr, r3d_shape_attn_paged_tree },
 
 { "attn_prefill_h256_gqa6_bf16kv", "attn_paged", "attn",
   "paged causal attention, query-tiled (prefill / chunked prefill)",
