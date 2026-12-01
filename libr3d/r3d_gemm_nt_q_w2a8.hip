@@ -399,6 +399,12 @@ extern "C" int r3d_rad_gemm_nt_q_w2a8(const RadArgs* a, RadStream s)
     if (yp < N) return R3D_NO(RAD_E_STRIDE);
     if (!r3d_contig(ASUM)) return R3D_NO(RAD_E_STRIDE);
 
+    {   /* the planes header is read on the host: a device-only plane (the MTP head's) is declined, not dereferenced */
+        hipPointerAttribute_t at{};
+        if (hipPointerGetAttributes(&at, r3d_p(BS)) == hipSuccess && at.type == hipMemoryTypeDevice && at.hostPointer == nullptr)
+            return R3D_NO(RAD_E_UNSUPPORTED);
+        (void)hipGetLastError();
+    }
     const RadPlanesHeader* h = rad_planes_header(r3d_p(BS));
     if (!h) return R3D_NO(RAD_E_DTYPE);                       /* the joined form is the operand */
     const RadPlanesEntry* es = nullptr;

@@ -2275,6 +2275,8 @@ static const RadConstraint cSampleCand[]  = { C_GE("n_cand", 1), C_LE("n_cand", 
 static const RadConstraint cGemmQW2A8[]  = { C_IN("dtype", "w2a8"), C_EQ("group", R3D_FP8_BLOCK),
                                              C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128),
                                              C_GE("N", 1) };
+/* libhalo's skinny w2a8 row (r3dh_gemm_w2a8_nt.hip): the fragment-order grid, any M up to the shim's bound. Capped at 64 rows so the tiled row keeps the prefill-sized heights. */
+static const RadConstraint cGemmW2A8Halo[] = { C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "w2a8"), C_GE("M", 1), C_LE("M", 64) };
 
 /* The packed-code grids at the heights gemm_nt_q_w2a8_m16 declines. The grid is the container's --
  * one scale and one zero per `group` of codes on a {1, group} plane -- so `group` is the block, and
@@ -2327,6 +2329,9 @@ static constexpr RadKernelInfo iqr_gate(const char* name, const RadConstraint (&
 
 /* libhalo's bf16 gemm_nt rows (r3dh_gemm_bf16_nt_*.hip); the native rows stay. */
 extern "C" int r3dh_rad_gemm_bf16_m16(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gemm_w2a8(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_layout_w2a8(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_w2a8(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int r3dh_rad_gemm_bf16_m64(const RadArgs*, RadStream);
 extern "C" int r3dh_rad_gemm_bf16_tiled(const RadArgs*, RadStream);
 static const RadConstraint cHaloGemmNt[] = {
@@ -4496,6 +4501,15 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   nullptr, nullptr, r3d_rad_gemm_nt_q_w2a8_tiled, nullptr,
   r3d_layout_gemm_q_fp8_weight, r3d_relayout_gemm_q_fp8_weight, r3d_shape_gemm_nt_q },
 
+{ "gemm_nt_q_w2a8_halo", "gemm_nt_q", "gemm",
+  "skinny GEMM with a 2-bit weight and an 8-bit activation: the MTP draft head's vocabulary projection (libhalo's gemm_w2a8_nt)",
+  "N a multiple of 16; K divisible by SK*128; M <= 64; the weight pre-permuted into fragment order, one packed block per 128 K, the zero folded into the int8 fragment bytes so no a_sum is read",
+  "int8 A with an f32 per-row scale, unsigned 2-bit W with an f16 scale and integer zero per 128 K, bf16 C, int32 accumulate per group",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_VOCAB_M1 + 15,
+  ROW(cGemmW2A8Halo), ROW(tHaloGemmSkinny), halo_gemm_tune_valid,
+  nullptr, nullptr, r3dh_rad_gemm_w2a8, nullptr,
+  r3dh_rad_layout_w2a8, r3dh_rad_relayout_w2a8, nullptr },
+
 /* ------------------------------------------------------------------ r3d_gemm_fp8a8_gated.hip
  *
  * The gate couples column i to column n+i, so a lane owns both dots and the coupling costs no extra
@@ -4756,6 +4770,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_nt_bf16_m16_halo", "gemm_nt_bf16_m64_halo",
         /* int8 GEMM at the decode heights (r3dh_gemm_i8a8.hip) */
         "gemm_nt_q_i8a8_halo_m16", "gemm_nt_q_iq8r_halo_m16",
+        "gemm_nt_q_w2a8_halo",
         /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
         "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",
         /* moe GEMM over iqr weights (r3dh_moe_gemm_iqr.hip) */

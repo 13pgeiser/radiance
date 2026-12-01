@@ -863,6 +863,16 @@ extern "C" int r3d_rad_gemm_nt_q_w2a8_tiled(const RadArgs* args, RadStream s)
 {
     if (!args || args->n_t < 5) return R3D_NO(RAD_E_INVAL);
 
+    {   /* the planes header is read on the host: a device-only plane (the MTP head's) is declined, not dereferenced */
+        const void* bs = r3d_opt(args, 3) ? r3d_p(r3d_opt(args, 3)) : nullptr;
+        if (bs) {
+            hipPointerAttribute_t at{};
+            if (hipPointerGetAttributes(&at, bs) == hipSuccess && at.type == hipMemoryTypeDevice && at.hostPointer == nullptr)
+                return R3D_NO(RAD_E_UNSUPPORTED);
+            (void)hipGetLastError();
+        }
+    }
+
     const char* dt = r3d_gets(args, "dtype");
     int cdt = -1;
     if (dt && std::strcmp(dt, "w2a8") == 0) cdt = 2;
