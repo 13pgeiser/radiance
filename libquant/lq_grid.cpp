@@ -1323,7 +1323,7 @@ Planes grid_planes(const Grid& g, int64_t cols, void* const* planes) {
     p.codes = (uint8_t*)planes[0];
     p.scale = (uint8_t*)planes[1];
     p.zero  = g.asym ? (uint8_t*)planes[2] : nullptr;
-    p.codes_row  = rad_dtype_bytes(g.codes, g.vq.empty() ? cols : cols / g.vdim);
+    p.codes_row  = rad_dtype_bytes(g.codes, g.vq.empty() ? cols : (cols + g.vdim - 1) / g.vdim);
     p.scale_row  = rad_dtype_bytes(g.scale_dt, sc);
     p.zero_row   = g.asym ? rad_dtype_bytes(g.zero_dt, sc) : 0;
     p.scale_cols = sc;
@@ -1337,7 +1337,7 @@ Planes grid_planes(const Grid& g, int64_t cols, void* const* planes) {
     if (g.tcq_mad) p.mad = (uint8_t*)planes[g.plane_mad()];
     if (g.row_scaled()) {
         p.colf = (uint8_t*)planes[g.plane_colf()];
-        p.colf_cols = cols / 128;
+        p.colf_cols = (cols + 127) / 128;
     }
     return p;
 }
@@ -1522,7 +1522,7 @@ void grid_store_scales(const Grid& g, const Scales& s, const Planes& p) {
     }
     if (p.colf)
         for (int64_t k = 0; k < p.colf_cols; ++k)
-            ((float*)p.colf)[k] = s.colf.empty() ? 1.0f : s.colf[(size_t)k];
+            ((float*)p.colf)[k] = k < (int64_t)s.colf.size() ? s.colf[(size_t)k] : 1.0f;
     if (p.table)
         for (size_t k = 0; k < g.table.size(); ++k) {
             if (g.table_dt == RAD_I8) ((int8_t*)p.table)[k] = (int8_t)g.table[k];
