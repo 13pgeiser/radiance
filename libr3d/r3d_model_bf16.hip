@@ -820,7 +820,7 @@ __global__ __launch_bounds__(THR) void kv_store_kernel(
  * after the scale, so with wscale 1 the product is ref's single rounding.
  */
 template <int THR>
-__global__ __launch_bounds__(THR) void embed_lookup_kernel(
+__device__ __forceinline__ void embed_lookup_body(
     const int32_t* __restrict__ ids, const void* __restrict__ wte, void* __restrict__ x,
     uint32_t n_embd, int32_t n_vocab, int32_t vocab_off, float wscale, float mult, uint32_t x_ld,
     int64_t w_ld, int dt, int pair) {
@@ -844,6 +844,26 @@ __global__ __launch_bounds__(THR) void embed_lookup_kernel(
     }
 }
 
+template <int THR>
+__global__ __launch_bounds__(THR) void embed_lookup_kernel(
+    const int32_t* __restrict__ ids, const void* __restrict__ wte, void* __restrict__ x,
+    uint32_t n_embd, int32_t n_vocab, int32_t vocab_off, float wscale, float mult, uint32_t x_ld,
+    int64_t w_ld, int dt, int pair) {
+    embed_lookup_body<THR>(ids, wte, x, n_embd, n_vocab, vocab_off, wscale, mult, x_ld, w_ld, dt,
+                           pair);
+}
+
+template <int THR>
+__global__ __launch_bounds__(THR) void r3d_r4dchain_embed_lookup(
+    const int32_t* __restrict__ ids, const void* __restrict__ wte, void* __restrict__ x,
+    uint32_t n_embd, int32_t n_vocab, int32_t vocab_off, float wscale, float mult, uint32_t x_ld,
+    int64_t w_ld, int dt, int pair) {
+    r3dh_chain_wait();
+    embed_lookup_body<THR>(ids, wte, x, n_embd, n_vocab, vocab_off, wscale, mult, x_ld, w_ld, dt,
+                           pair);
+    r3dh_chain_done();
+}
+
 /* ================================================================== gather_rows / scatter_rows
  * y[r] = x[idx[r]] and x[idx[r]] = v[r] over rows of n: a row move with no arithmetic. ld_elem /
  * st_elem is the identity for bf16, f16, f32, i32 and i64, and the fp8 code round trip is exact
@@ -859,7 +879,7 @@ __global__ __launch_bounds__(THR) void embed_lookup_kernel(
  * winner, so the oracle and the kernel could disagree.
  */
 template <int THR>
-__global__ __launch_bounds__(THR) void gather_rows_kernel(
+__device__ __forceinline__ void gather_rows_body(
     const void* __restrict__ x, const int32_t* __restrict__ idx, void* __restrict__ y, uint32_t n,
     uint32_t x_ld, uint32_t y_ld, int dt, int32_t es, int64_t src_rows) {
     const uint32_t m = blockIdx.x;
@@ -874,6 +894,22 @@ __global__ __launch_bounds__(THR) void gather_rows_kernel(
     }
     const char* __restrict__ xr = (const char*)x + (size_t)r * x_ld * (size_t)es;
     for (uint32_t i = threadIdx.x; i < n; i += THR) st_elem(dt, yr, i, ld_elem(dt, xr, i));
+}
+
+template <int THR>
+__global__ __launch_bounds__(THR) void gather_rows_kernel(
+    const void* __restrict__ x, const int32_t* __restrict__ idx, void* __restrict__ y, uint32_t n,
+    uint32_t x_ld, uint32_t y_ld, int dt, int32_t es, int64_t src_rows) {
+    gather_rows_body<THR>(x, idx, y, n, x_ld, y_ld, dt, es, src_rows);
+}
+
+template <int THR>
+__global__ __launch_bounds__(THR) void r3d_r4dchain_gather_rows(
+    const void* __restrict__ x, const int32_t* __restrict__ idx, void* __restrict__ y, uint32_t n,
+    uint32_t x_ld, uint32_t y_ld, int dt, int32_t es, int64_t src_rows) {
+    r3dh_chain_wait();
+    gather_rows_body<THR>(x, idx, y, n, x_ld, y_ld, dt, es, src_rows);
+    r3dh_chain_done();
 }
 
 template <int THR>
@@ -1484,9 +1520,17 @@ extern "C" int r3d_embed_lookup(long ids, long wte, long x, int M, int n_embd, i
     if (x_ld < n_embd || w_ld < n_embd) return -3;
     const int thr = row_threads(n_embd);
     const int pair = (dt == R3D_DT_BF16) ? row_pair(x, n_embd, x_ld, x_ld) : 0;
-    R3D_ROW2(embed_lookup_kernel, thr, M, stream, (const int32_t*)(uintptr_t)ids,
-             (const void*)(uintptr_t)wte, (void*)(uintptr_t)x, (uint32_t)n_embd, (int32_t)n_vocab,
-             (int32_t)vocab_offset, wscale, mult, (uint32_t)x_ld, (int64_t)w_ld, dt, pair);
+    const bool ch = r3dh_chain_flag() && M <= 64;
+    if (ch)
+        R3D_ROW2(r3d_r4dchain_embed_lookup, thr, M, stream, (const int32_t*)(uintptr_t)ids,
+                 (const void*)(uintptr_t)wte, (void*)(uintptr_t)x, (uint32_t)n_embd,
+                 (int32_t)n_vocab, (int32_t)vocab_offset, wscale, mult, (uint32_t)x_ld,
+                 (int64_t)w_ld, dt, pair);
+    else
+        R3D_ROW2(embed_lookup_kernel, thr, M, stream, (const int32_t*)(uintptr_t)ids,
+                 (const void*)(uintptr_t)wte, (void*)(uintptr_t)x, (uint32_t)n_embd,
+                 (int32_t)n_vocab, (int32_t)vocab_offset, wscale, mult, (uint32_t)x_ld,
+                 (int64_t)w_ld, dt, pair);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -1501,9 +1545,15 @@ extern "C" int r3d_gather_rows(long x, long idx, long y, int M, int n, int x_ld,
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
     if (x_ld < n || y_ld < n) return -3;
-    R3D_ROW2(gather_rows_kernel, row_threads(n), M, stream, (const void*)(uintptr_t)x,
-             (const int32_t*)(uintptr_t)idx, (void*)(uintptr_t)y, (uint32_t)n, (uint32_t)x_ld,
-             (uint32_t)y_ld, dt, es, (int64_t)src_rows);
+    const bool ch = r3dh_chain_flag() && M <= 64;
+    if (ch)
+        R3D_ROW2(r3d_r4dchain_gather_rows, row_threads(n), M, stream, (const void*)(uintptr_t)x,
+                 (const int32_t*)(uintptr_t)idx, (void*)(uintptr_t)y, (uint32_t)n, (uint32_t)x_ld,
+                 (uint32_t)y_ld, dt, es, (int64_t)src_rows);
+    else
+        R3D_ROW2(gather_rows_kernel, row_threads(n), M, stream, (const void*)(uintptr_t)x,
+                 (const int32_t*)(uintptr_t)idx, (void*)(uintptr_t)y, (uint32_t)n, (uint32_t)x_ld,
+                 (uint32_t)y_ld, dt, es, (int64_t)src_rows);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -2366,6 +2416,7 @@ extern "C" int r3d_rad_kv_store(const RadArgs* a, RadStream s) {
  * (embed_lookup_q's operand): a per-row scale read is a device read the step path cannot do, which
  * is why the op's schema carries `wscale` as a parameter. */
 extern "C" int r3d_rad_embed_lookup(const RadArgs* a, RadStream s) {
+    HaloChainScope chs_(r3dh_chain_small(a, 64));
     const RadTensor* tok = r3d_opt(a, 0);
     const RadTensor* wte = r3d_opt(a, 1);
     const RadTensor* x = r3d_opt(a, 2);
@@ -2403,6 +2454,7 @@ extern "C" int r3d_rad_embed_lookup(const RadArgs* a, RadStream s) {
 /* ------------------------------------------------------------------ gather_rows / scatter_rows */
 
 extern "C" int r3d_rad_gather_rows(const RadArgs* a, RadStream s) {
+    HaloChainScope chs_(r3dh_chain_small(a, 1 << 30) && r3d_numel(r3d_opt(a, 1)) <= 64);
     const RadTensor* x = r3d_opt(a, 0);
     const RadTensor* idx = r3d_opt(a, 1);
     const RadTensor* y = r3d_opt(a, 2);
