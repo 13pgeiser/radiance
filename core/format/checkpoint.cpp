@@ -3078,8 +3078,8 @@ int paro_attach(Checkpoint& ck, CkptWeight* out, std::string* why) {
         return (int)RAD_E_FORMAT;
     };
     const int64_t K = out->cols, P = (int64_t)out->pieces.size();
-    if (K % kParoGroup) return refuse("'" + out->name + "' has " + std::to_string(K) +
-                                      " columns, which is not whole rotation groups of 128");
+    if (K <= 0 || K % kParoGroup) return refuse("'" + out->name + "' has " + std::to_string(K) +
+                                                " columns, which is not whole rotation groups of 128");
     int64_t S = 0;
     out->pq_pairs.clear(); out->pq_theta.clear(); out->pq_scale.clear();
     for (const SrcTensor* piece : out->pieces) {
@@ -3169,7 +3169,7 @@ static int resolve_wnorm(Checkpoint& ck, const RadNameMap& m, bool optional, Ckp
     for (int64_t x : g->shape) gn *= x;
     for (int64_t x : v->shape) vn *= x;
     const int64_t d0 = v->shape[0];
-    if (gn != d0 || vn % d0)
+    if (d0 <= 0 || gn != d0 || vn <= 0 || vn % d0)
         return refuse(RAD_E_SHAPE, "'" + g->name + "' holds " + std::to_string(gn) + " values for "
                                    "the " + std::to_string(d0) + " slices of '" + v->name + "'");
     const int64_t per = vn / d0;
@@ -3218,6 +3218,8 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
             const std::vector<const RadNameMap*> single{ pm };
             const int rc = resolve_derived(ck, single, false, &one, why);
             if (rc < 0) return rc;
+            if (one.rank == 0 || one.shape[0] <= 0)
+                return refuse(RAD_E_SHAPE, "'" + out->name + "' has an empty stacked codebook");
             const int64_t w = (int64_t)one.derived.size() / one.shape[0];
             if (per >= 0 && w != per)
                 return refuse(RAD_E_SHAPE, "the codebooks stacked as '" + out->name + "' differ "
@@ -3335,7 +3337,10 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         out->why = "it is tap " + std::to_string(t) + " of '" + a->name + "' dimension " +
                    std::to_string(d) + ", at convert -- a recipe rule stores it";
     } else if (ema) {
-        const int64_t bins = a->shape[0], per = n / bins;
+        const int64_t bins = a->shape[0];
+        if (bins <= 0)
+            return refuse(RAD_E_SHAPE, "'" + a->name + "' has no bins");
+        const int64_t per = n / bins;
         int64_t un = 1;
         for (int64_t x : u->shape) un *= x;
         if (un != bins)
@@ -3354,6 +3359,8 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
                    "convert -- a recipe rule stores it";
     } else {
         const int64_t ra = a->shape[rank - 2], cb = a->shape[rank - 1], per = ra * cb;
+        if (ra <= 0 || cb <= 0 || per <= 0)
+            return refuse(RAD_E_SHAPE, "'" + a->name + "' has zero-sized transpose dimensions");
         out->shape[rank - 2] = cb;
         out->shape[rank - 1] = ra;
         out->derived.assign((size_t)n, 0.0f);
@@ -4031,6 +4038,7 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
     const uint8_t* p = (const uint8_t*)t.data;
     switch (t.rad_dtype) {
         case RAD_F32:
+            if (n <= 0) return RAD_OK;
             std::memcpy(out, (const float*)t.data + e, (size_t)n * 4);
             break;
         case RAD_BF16: {
@@ -4161,7 +4169,11 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
         if (piece_f32(v, r0 * w.cols, nr * w.cols, out) < 0)
             return refuse(RAD_E_FORMAT, "'" + v.name + "' cannot be read as f32");
         /* View rows per dim-0 slice: the dims between the first and the last. */
+        if (w.wnorm_scale.empty())
+            return refuse(RAD_E_FORMAT, "'" + w.name + "' has no weight-norm scales");
         const int64_t rps = w.rows / (int64_t)w.wnorm_scale.size();
+        if (rps <= 0 || w.rows % (int64_t)w.wnorm_scale.size() != 0)
+            return refuse(RAD_E_SHAPE, "'" + w.name + "' has invalid weight-norm rows");
         for (int64_t r = 0; r < nr; ++r) {
             const float f = w.wnorm_scale[(size_t)((r0 + r) / rps)];
             for (int64_t c = 0; c < w.cols; ++c) out[r * w.cols + c] *= f;
@@ -5041,9 +5053,14 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
                 std::memcpy(o + r * trow, row[k] + (r0 + r) * trow, (size_t)trow);
             return RAD_OK;
         }
+        if (w.cols <= 0)
+            return refuse(RAD_E_SHAPE, "'" + w.name + "' has no columns");
         int64_t base = 0;
         for (const SrcTensor* piece : w.pieces) {
-            const int64_t prows = piece->numel() / w.cols, rb = piece->bytes / prows;
+            const int64_t prows = piece->numel() / w.cols;
+            if (prows <= 0)
+                return refuse(RAD_E_SHAPE, "'" + piece->name + "' has no rows");
+            const int64_t rb = piece->bytes / prows;
             for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + prows); ++r) {
                 ggml_plane_row(piece->ggml, w.enc, (const uint8_t*)piece->data + (r - base) * rb,
                                w.cols, row);
