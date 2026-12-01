@@ -2674,9 +2674,15 @@ struct ReplyStream::Impl {
 
         case St::ValJsonEnd: {
             const std::string& vs = value_suffix();
+            if (vs.empty()) {
+                json_value_done(vheld);
+                vheld.clear();
+                st = St::Body;
+                return p;
+            }
             const char c = *p;
             vheld.push_back(c);
-            if (c == vs[vs_pos]) {
+            if (vs_pos < vs.size() && c == vs[vs_pos]) {
                 if (++vs_pos == vs.size()) {
                     json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
                     vheld.clear();
