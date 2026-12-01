@@ -295,7 +295,10 @@ TEST(ernie_hca_supports_ratio_zero_swa_fallback_and_refuses_bad_config) {
     ErnieHca::Caches caches{};
     REQUIRE_EQ(hca.declare(&b, nm, g, 0, cfg, w, "model.layers.0.self_attn", &caches), RAD_OK);
     CHECK(caches.raw && !caches.comp && !caches.state);
-    CHECK(find_op(b, "attn_paged_sink") != nullptr);
+    const RecOp* attn = find_op(b, "hca_attn");
+    REQUIRE(attn != nullptr);
+    CHECK_EQ(pint(attn, "ratio"), 0);
+    CHECK_EQ(pint(attn, "anchor"), 0);
     CHECK(find_op(b, "hca_compress") == nullptr);
 
     ErnieHca::Config bad_cfg{};

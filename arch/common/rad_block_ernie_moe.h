@@ -213,6 +213,7 @@ struct ErnieMoe {
          * an expert-parallel split give a rank any set of experts, not only an index range.
          * Null, or an empty row for a layer: labels are the model's numbering. */
         const std::vector<std::vector<int32_t>>* order = nullptr;
+        MoeQ::Config::CalibExpHook calib_exp_hook{};
         /* True for IQR-V4 / IQ3R-S / IQ8R experts (rotated i8 group-128 activations); false for MXFP4. */
         bool    expert_iqr = false;
         /* Cached expert-format probe state (avoids re-mapping the probed expert on layer `probed_layer`). */
@@ -331,6 +332,7 @@ struct ErnieMoe {
         mc.rows = pass_rows(g, c);
         mc.expert_ids = ord ? ord + c.expert_base : nullptr;
         mc.probed_expert = ord ? ord[c.expert_base] : c.expert_base;
+        mc.calib_exp_hook = c.calib_exp_hook;
     }
 
     /* Probes layer `l`'s routed expert format once before declare_wire() so wire buffers match. */

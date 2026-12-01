@@ -49,8 +49,11 @@ struct ErnieHca {
         double  theta = 160000.0;
         bool    yarn = true;
         /* A block drafter's stage (ratio 0 only): hca_attn's `anchor` form over the window group,
-         * read through its own seqused. Off, ratio 0 is the attn_paged_sink window. */
+         * read through its own seqused. Off, ratio 0 is causal sliding-window `hca_attn`. */
         bool    block = false;
+        /* History calibration on a block drafter stage: context() already populated kv.raw, so
+         * step() skips store_kv() and attends causally (ratio 0, anchor 0) over those keys. */
+        bool    calib_skip_kv_store = false;
     };
 
     struct Wire {
@@ -455,9 +458,7 @@ struct ErnieHca {
                                            RAD_STR("dtype", "bf16")),
                                 RAD_WEIGHTS(w_sink)),
                          { w.q }, { w.attn_out });
-        } else if (c.block) {
-            /* Every row of a block sees the window behind the block's first row and the whole
-             * block (`anchor`), with no compressed entries (`ratio` 0). */
+        } else {
             op_attn = rw(b,
                          RAD_OP(b, "hca_attn",
                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", kHeads),
@@ -465,17 +466,8 @@ struct ErnieHca {
                                            RAD_INT("window", c.window),
                                            RAD_INT("block_size", kRawBlock),
                                            RAD_F64("scale", 1.0 / std::sqrt((double)kHeadDim)),
-                                           RAD_STR("dtype", "bf16"), RAD_INT("anchor", 1)),
-                                RAD_WEIGHTS(w_sink)),
-                         { w.q }, { w.attn_out });
-        } else {
-            op_attn = rw(b,
-                         RAD_OP(b, "attn_paged_sink",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                           RAD_INT("gqa", kHeads), RAD_INT("causal", 1),
                                            RAD_STR("dtype", "bf16"),
-                                           RAD_F64("scale", 1.0 / std::sqrt((double)kHeadDim)),
-                                           RAD_INT("window", c.window)),
+                                           RAD_INT("anchor", c.block ? 1 : 0)),
                                 RAD_WEIGHTS(w_sink)),
                          { w.q }, { w.attn_out });
         }
@@ -592,7 +584,7 @@ struct ErnieHca {
         RAD_ISSUE_N(ctx, op_q_rope, T, brows(w.q, T), rope_pos1(batch, T));
 
         /* Raw KV projection + norm + RoPE + raw window store */
-        store_kv(ctx, batch);
+        if (!c.calib_skip_kv_store) store_kv(ctx, batch);
 
         /* Compressor + HCA attention */
         if (c.ratio > 0) {
@@ -658,10 +650,8 @@ struct ErnieHca {
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         RAD_W(w_sink),
                         brows(w.attn_out, T));
-        } else if (c.block) {
-            /* The block's own K and V are stored past the context; the window group's seqused
-             * rebases its table (hca_attn's raw_used). */
-            if (!rawb->seqused) {
+        } else {
+            if (c.block && !rawb->seqused) {
                 rad_step_fail(ctx, "ernie_hca: a drafter block stage requires the window's seqused");
                 return;
             }
@@ -670,22 +660,8 @@ struct ErnieHca {
                         RAD_NONE, RAD_NONE,
                         kv_cache(caches.raw, layer),
                         praw2(rawb->block_table, RAD_I32, S, rawb->block_table_pitch),
-                        praw(rawb->seqused, RAD_I32, S),
+                        rawb->seqused ? praw(rawb->seqused, RAD_I32, S) : RAD_NONE,
                         praw(batch->positions, RAD_I32, T),
-                        praw(batch->cu_seqlens, RAD_I32, S + 1),
-                        RAD_W(w_sink),
-                        brows(w.attn_out, T));
-        } else {
-            if (!rawb->seqused) {
-                rad_step_fail(ctx, "ernie_hca: SWA mode requires raw seqused");
-                return;
-            }
-            RAD_ISSUE_N(ctx, op_attn, T,
-                        brows(w.q, T),
-                        kv_cache(caches.raw, layer),
-                        praw2(rawb->block_table, RAD_I32, S, rawb->block_table_pitch),
-                        praw(rawb->seqused, RAD_I32, S),
-                        RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         RAD_W(w_sink),
                         brows(w.attn_out, T));

@@ -694,4 +694,146 @@ TEST(ernie55_declares_and_steps_iqr_v4_experts) {
     CHECK_PASSES(b, ctxs);
 }
 
+static RadEncoding rad_enc_iqr_bits(int bits, int64_t tile_rows) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", bits == 3 ? RAD_U3 : RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = tile_rows;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+static MetaKV ernie55_dspark_meta() {
+    MetaKV mk = ernie55_meta();
+    mk.set("dspark_block_size", "7");
+    mk.set("dspark_markov_rank", "256");
+    mk.set("dspark_noise_token_id", "1024");
+    mk.set("dspark_target_layer_ids", "[40, 41, 42]");
+    return mk;
+}
+
+TEST(ernie55_iq3rs_mixed_u3_u4_tp3_dspark_declares_and_steps) {
+    MetaKV mk = ernie55_dspark_meta();
+    const auto iq8r = rad_enc_iq8r();
+    const auto bf16 = rad_enc_plain(RAD_BF16);
+    const auto u3_gu = rad_enc_iqr_bits(3, 512), u3_dn = rad_enc_iqr_bits(3, 256);
+    const auto u4_gu = rad_enc_iqr_bits(4, 512), u4_dn = rad_enc_iqr_bits(4, 1024);
+
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        for (int l = 1; l <= 45; ++l) {
+            const bool gu_u4 = (l >= 38 && l <= 42);
+            const bool dn_u4 = (l == 1 || (l >= 33 && l <= 42));
+            b.encs.push_back({ "blk." + std::to_string(l) + ".ffn_gate_up_exps.",
+                               gu_u4 ? u4_gu : u3_gu });
+            b.encs.push_back({ "blk." + std::to_string(l) + ".ffn_down_exps.",
+                               dn_u4 ? u4_dn : u3_dn });
+        }
+        for (const char* k : { "attn_kv_a_rope", "attn_comp_proj", "attn_idx_wk" })
+            b.encs.push_back({ k, bf16 });
+        for (const char* k : { "ffn_", "attn_q_a", "attn_q_up", "attn_q_b", "attn_kv", "attn_wo_a",
+                               "attn_gate", "attn_output", "attn_idx_wq_b", "dspark.feature_proj" })
+            b.encs.push_back({ k, iq8r });
+
+        RadBuildCtx ctx = ernie55_ctx(rank, 3, 256, 4096);
+        ctx.max_spec = 7;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        const auto& m = *ernie55::models[(size_t)rank];
+        CHECK_EQ(m.layers[1].moe.moe.c.expert_iqr, 1);
+        CHECK_EQ(m.layers[40].moe.moe.c.expert_iqr, 1);
+        CHECK_EQ(m.ds.st[0].moe.moe.c.expert_iqr, 1);
+        for (const RecOp* g : { b.op_of(m.layers[1].moe.moe.op_gu),
+                                b.op_of(m.layers[40].moe.moe.op_gu),
+                                b.op_of(m.ds.st[0].moe.moe.op_gu) }) {
+            REQUIRE(g);
+            CHECK_EQ(std::string(g->op), "moe_gemm_q");
+            CHECK_EQ(pstr(g, "dtype"), "i8a8h");
+        }
+
+        auto trunk = kit(b, { 8 }, { 33 });
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 1, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+    }
+}
+
+TEST(ernie55_expert_calib_trunk_declares_and_steps) {
+    MetaKV mk = ernie55_meta();
+    for (int rank : { 0, 2 }) {
+        RadBuilder b;
+        ernie55_encs(b, false, true);
+        RadBuildCtx ctx = ernie55_ctx(rank, 3, 512, 4096);
+        ctx.calib_dir = "/tmp/ernie55_exp_calib_test";
+        ctx.calib_layer_lo = 1;
+        ctx.calib_layer_hi = 3;
+        ctx.calib_tokens = 0;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        const auto& m = *ernie55::models[(size_t)rank];
+        CHECK(!m.calib.on);
+        CHECK(m.exp_calib.on);
+        CHECK(!m.draft);
+        CHECK(!m.draft_calib);
+        CHECK_EQ(m.exp_calib.lo, 1);
+        CHECK_EQ(m.exp_calib.hi, 3);
+        CHECK_EQ(m.moe_cfg.rows, 512);
+        CHECK(m.moe_cfg.calib_exp_hook.fn != nullptr);
+        CHECK_EQ(count_op(b, "gram_accum"), 0);
+
+        auto dec = kit(b, { 1 }, {});
+        auto pre = kit(b, {}, { 32 });
+        auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+    }
+}
+
+TEST(ernie55_expert_calib_dspark_history_declares_and_steps) {
+    MetaKV mk = ernie55_dspark_meta();
+    for (int rank : { 0, 2 }) {
+        RadBuilder b;
+        ernie55_encs(b, false, true);
+        b.encs.push_back({ "dspark.feature_proj", rad_enc_iq8r() });
+        RadBuildCtx ctx = ernie55_ctx(rank, 3, 256, 4096);
+        ctx.max_seqs = 16;
+        ctx.max_spec = 0;
+        ctx.calib_dir = "/tmp/ernie55_exp_calib_test";
+        ctx.calib_layer_lo = 43;
+        ctx.calib_layer_hi = 46;
+        ctx.calib_tokens = 0;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        const auto& m = *ernie55::models[(size_t)rank];
+        CHECK(!m.calib.on);
+        CHECK(m.exp_calib.on);
+        CHECK(!m.draft);
+        CHECK(m.draft_calib);
+        CHECK_EQ(b.drafter_name, std::string("dspark-ernie55"));
+        CHECK_EQ(b.drafter.kind, (int)RAD_DRAFT_HISTORY);
+        CHECK_EQ(b.drafter.depth, 0);
+        for (int s = 0; s < rad::arch::ErnieDspark::kStages; ++s) {
+            const RecOp* a = b.op_of(m.ds.st[s].hca.op_attn);
+            if (rank == 0) {
+                REQUIRE(a != nullptr);
+                CHECK_EQ(std::string(a->op), "hca_attn");
+                CHECK_EQ(pint(a, "ratio"), 0);
+                CHECK_EQ(pint(a, "anchor"), 0);
+            } else {
+                CHECK(a == nullptr);
+            }
+        }
+
+        auto trunk = kit(b, { 1 }, { 16 });
+        auto cp = context_pass(b, *trunk);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+    }
+}
+
 RAD_TEST_MAIN()

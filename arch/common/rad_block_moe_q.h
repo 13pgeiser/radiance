@@ -331,6 +331,12 @@ struct MoeQ {
         /* Serve OCP MXFP4 experts as stored rather than refusing them by name (ERNIE-5.5's W4A8
          * QAT routed experts). Set by the plugin before probe(). */
         int     allow_mxfp4  = 0;
+        /* Optional external calibration tap run after down and before gather. */
+        struct CalibExpHook {
+            void (*fn)(RadCtx*, void*, int, int64_t, int64_t, const MoeQ&) = nullptr;
+            void* arg = nullptr;
+        };
+        CalibExpHook calib_exp_hook{};
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -2376,6 +2382,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                              (a && bb && ce) ? "" : ", with errors");
         }
     }
+
+    if (c.calib_exp_hook.fn)
+        c.calib_exp_hook.fn(c_, c.calib_exp_hook.arg, layer, r0, rows, *this);
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */

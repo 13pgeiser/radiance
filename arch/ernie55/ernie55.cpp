@@ -33,6 +33,7 @@
 #include <arch/rad_block_ernie_dsa.h>
 #include <arch/rad_block_ernie_moe.h>
 #include <arch/rad_block_ernie_dspark.h>
+#include <arch/rad_calib_ernie_exp.h>
 #include <arch/rad_calib_full.h>
 #include <arch/rad_expert_split.h>
 #include "chat.h"
@@ -88,18 +89,20 @@ struct Model {
                mm_r = 0, mm_t = 0;
     rad_op embed = 0, embed_ar = 0, attn_ar = 0, zero_y = 0, expand = 0, contract = 0, norm = 0,
            gather = 0, head_op = 0, multimax = 0;
-    /* --calib-dir: the whole Hessian of every trunk linear's input over a --calib-corpus run. The
-     * routed experts' inputs (512 a layer) are not recorded. */
-    CalibFull calib;
+    /* --calib-dir: trunk linear Hessians (`calib` when lo == 0) or routed-expert Hessians
+     * (`exp_calib` when lo >= 1). */
+    CalibFull     calib;
+    ErnieExpCalib exp_calib;
     /* The attention-zero rank's stand-ins for the split inputs it joins the gathers of, by width. */
     std::map<int64_t, rad_buf> calib_dummy;
     /* wo_a's group inputs are columns of o_mix, which gram_accum reads whole rows of: each is
      * copied into this [max_tok, 4096] stage first. */
     rad_buf calib_stage = 0;
     rad_op  calib_copy = 0;
-    /* The bundled DSpark drafter, declared when the serve drafts: the trunk writes the mean of
-     * the streams after each tapped layer (dspark_target_layer_ids) into `taps`. */
+    /* The bundled DSpark drafter, declared when the serve drafts (or when calibrating layers
+     * 43..45 via RAD_DRAFT_HISTORY): the trunk writes tapped layer means into `taps`. */
     bool draft = false;
+    bool draft_calib = false;
     int tap_at[ErnieDspark::kTaps] = {};
     rad_buf taps = 0;
     rad_op op_tap[ErnieDspark::kTaps] = {};
@@ -151,7 +154,7 @@ static int stream_buffers(RadBuilder* b, Model& m) {
         !m.logit_input || !m.logits)
         return RAD_E_INVAL;
     /* Written by the trunk step and read by the drafter's passes after it, row for row. */
-    if (m.draft && !g.attn_zero) {
+    if ((m.draft || m.draft_calib) && !g.attn_zero) {
         m.taps = decl_b(b, nm.f("draft_taps"), RAD_BF16, { T, ErnieDspark::kTaps * kEmbd },
                         RAD_BUF_PERSIST);
         if (!m.taps) return RAD_E_INVAL;
@@ -186,6 +189,15 @@ static int block_wires(RadBuilder* b, Model& m) {
 static int calib_begin(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
     if (!ctx->calib_dir || !*ctx->calib_dir) return RAD_OK;
+    if (ctx->calib_layer_hi > 0 && ctx->calib_layer_lo >= 1) {
+        m.exp_calib.init(ctx, g);
+        if (m.exp_calib.on) {
+            RAD_ARCH_TRY(m.exp_calib.declare_shared(ErnieMoe::pass_rows(g, m.moe_cfg)));
+            m.moe_cfg.calib_exp_hook.fn  = ErnieExpCalib::hook;
+            m.moe_cfg.calib_exp_hook.arg = &m.exp_calib;
+        }
+        return RAD_OK;
+    }
     const int64_t lo = ctx->calib_layer_hi ? ctx->calib_layer_lo : 0;
     const int64_t hi = ctx->calib_layer_hi ? std::min<int64_t>(ctx->calib_layer_hi, kLayers) : kLayers;
     int64_t widest = 4096, split = 128;
@@ -346,7 +358,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
                                      nm.ckpt("%s.block_sparse_moe", pre)));
     RAD_ARCH_TRY(lay.ffn_hc.declare_post(b));
     /* A drafter tap reads the layer's output: the mean of the streams after its ffn write. */
-    for (int t = 0; m.draft && !g.attn_zero && t < ErnieDspark::kTaps; ++t)
+    for (int t = 0; (m.draft || m.draft_calib) && !g.attn_zero && t < ErnieDspark::kTaps; ++t)
         if (m.tap_at[t] == l) {
             m.op_tap[t] = ErnieDspark::decl_tap(b, g, m.h0, m.taps);
             if (!m.op_tap[t]) return RAD_E_INVAL;
@@ -424,7 +436,8 @@ static bool drafter_planes(RadBuilder* b, const char* scope) {
 
 /* The bundled drafter's config.json keys, each refused by name where the graph assumes the
  * release's value; `tap_at` gets the tapped trunk layers. */
-static int draft_config(const RadModelMeta* meta, const RadBuildCtx* ctx, int* tap_at) {
+static int draft_config(const RadModelMeta* meta, const RadBuildCtx* ctx, int* tap_at,
+                        bool check_spec = true) {
     const long long block = cfg(meta, "dspark_block_size", 0);
     if (block <= 0) {
         fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; this checkpoint's config "
@@ -432,14 +445,14 @@ static int draft_config(const RadModelMeta* meta, const RadBuildCtx* ctx, int* t
                         "speculation\n", ctx->max_spec);
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->max_spec != ErnieDspark::kBlock) {
+    if (check_spec && ctx->max_spec != ErnieDspark::kBlock) {
         fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; the bundled DSpark drafter "
                         "proposes a block of exactly %lld tokens (dspark_block_size); run it at "
                         "%lld\n", ctx->max_spec, (long long)ErnieDspark::kBlock,
                 (long long)ErnieDspark::kBlock);
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->max_tok < ErnieDspark::kBlock) {
+    if (check_spec && ctx->max_tok < ErnieDspark::kBlock) {
         fprintf(stderr, "radiance: ernie55: a step here carries %lld tokens and one DSpark block is "
                         "%lld rows; raise --max-num-batched-tokens to draft\n",
                 (long long)ctx->max_tok, (long long)ErnieDspark::kBlock);
@@ -485,12 +498,14 @@ static int drafter(RadBuilder* b, Model& m) {
     t.taps = m.taps;
     ErnieDspark::Config c{};
     c.base_layer = (int)kLayers;
+    c.calib_history = m.draft_calib;
     RAD_ARCH_TRY(m.ds.declare(b, nm, m.g, c, t));
     /* A checkpoint without model.mtp.* (a container without it was refused in declare, before
      * anything was declared). */
     RadEncoding e{};
-    const char* mtp_probe = m.g.attn_zero ? nm.f("dspark.norm.weight")
-                                          : nm.f("dspark.feature_proj.weight");
+    const char* mtp_probe = m.g.attn_zero
+        ? (m.draft_calib ? nm.f("blk.43.ffn_norm.weight") : nm.f("dspark.norm.weight"))
+        : nm.f("dspark.feature_proj.weight");
     if (weight_enc(b, nm.f("token_embd.weight"), &e) && !weight_enc(b, mtp_probe, &e)) {
         fprintf(stderr, "radiance: ernie55: the model holds no model.mtp.feature_projection; "
                         "serve it with --num-speculative-tokens 0, or convert the checkpoint with "
@@ -499,6 +514,12 @@ static int drafter(RadBuilder* b, Model& m) {
     }
     RadDrafterDecl d{};
     d.name = "dspark-ernie55";
+    if (m.draft_calib) {
+        d.kind = RAD_DRAFT_HISTORY;
+        d.depth = 0;
+        d.mask_token = -1;
+        return rad_declare_drafter(b, &d);
+    }
     d.kind = RAD_DRAFT_BLOCK;
     d.depth = (int)ErnieDspark::kBlock;
     d.block = ErnieDspark::kBlock;
@@ -676,7 +697,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Speculation off declares nothing of the drafter: none of its ~9.6 GiB is placed or loaded.
      * On, the container must carry it; that is checked before its depth, since a container
      * without it serves no depth but 0. */
-    if (ctx->max_spec > 0 && !drafter_planes(b, ctx->scope)) {
+    const bool exp_calib_on = ctx->calib_dir && *ctx->calib_dir &&
+        ctx->calib_layer_hi > 0 && ctx->calib_layer_lo >= 1 &&
+        std::max<int64_t>(1, ctx->calib_layer_lo) <
+            std::min<int64_t>(ctx->calib_layer_hi, ErnieExpCalib::kTotalLayers);
+    const bool draft_calib_on = exp_calib_on && ctx->max_spec == 0 &&
+        std::min<int64_t>(ctx->calib_layer_hi, ErnieExpCalib::kTotalLayers) > kLayers;
+    if ((ctx->max_spec > 0 || draft_calib_on) && !drafter_planes(b, ctx->scope)) {
         fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; this container was "
                         "converted without the bundled DSpark drafter (it holds no dspark.* "
                         "weights: rad-convert --max-spec 0), so it serves with speculation off only "
@@ -684,7 +711,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "speculate\n", ctx->max_spec);
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->max_spec > 0) RAD_ARCH_TRY(draft_config(meta, ctx, tap_at));
+    if (ctx->max_spec > 0)       RAD_ARCH_TRY(draft_config(meta, ctx, tap_at, true));
+    else if (draft_calib_on)     RAD_ARCH_TRY(draft_config(meta, ctx, tap_at, false));
     if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) {
         fprintf(stderr, "radiance: ernie55: --kv-cache-dtype %s; this plugin serves its caches in "
                         "bf16 only\n",
@@ -698,6 +726,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     m.draft = ctx->max_spec > 0;
+    m.draft_calib = draft_calib_on;
     for (int t = 0; t < ErnieDspark::kTaps; ++t) m.tap_at[t] = tap_at[t];
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));
     /* A shape probe may pass rank >= world; it then declares rank 0's window. */
@@ -788,7 +817,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(rad_kv_group_zero(b, k));
         }
     RAD_ARCH_TRY(head(b, m));
-    if (m.draft) RAD_ARCH_TRY(drafter(b, m));
+    if (m.draft || m.draft_calib) RAD_ARCH_TRY(drafter(b, m));
     rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, %s experts (%lld a rank) "
                 "under %s, %s",
              world, m.moe_cfg.expert_iqr ? "IQR" : "MXFP4", (long long)m.moe_cfg.n_expert,
@@ -803,12 +832,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* A drafter pass: negative is the context pass over the rows the trunk step just ran,
      * positive the query pass over [anchor, noise x 6]. */
     if (batch->draft_pass != 0) {
-        if (!m.draft) {
+        if (!m.draft && !m.draft_calib) {
             rad_step_fail(c, "ernie55: a draft pass, and this program declares no drafter");
             return;
         }
-        if (batch->draft_pass < 0) m.ds.context(c, batch);
-        else                       m.ds.step(c, batch);
+        if (m.draft_calib)             m.ds.calib_step(c, batch);
+        else if (batch->draft_pass < 0) m.ds.context(c, batch);
+        else                           m.ds.step(c, batch);
         return;
     }
     const int64_t T = batch->n_tok;
@@ -865,7 +895,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
             if (l.cs_ln >= 0) m.calib.tap(c, (size_t)l.cs_ln, T);
         }
         l.ffn_hc.write(c, T);
-        for (int t = 0; m.draft && !m.g.attn_zero && t < ErnieDspark::kTaps; ++t)
+        for (int t = 0; (m.draft || m.draft_calib) && !m.g.attn_zero && t < ErnieDspark::kTaps;
+             ++t)
             if (m.tap_at[t] == i) ErnieDspark::issue_tap(c, m.op_tap[t], m.h0, m.taps, t, T);
     }
     RAD_ISSUE_N(c, m.contract, T, brows(m.h0, T), RAD_W(m.hc_fn), RAD_W(m.hc_scale),
