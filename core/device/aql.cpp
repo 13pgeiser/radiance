@@ -3591,11 +3591,16 @@ int64_t a_gate_room(RadStream rs) {
  * `done`, then the list's number. RAD_XP_NO_YIELD skips the gate (rad_xp_list). */
 int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* dst, const uint64_t* bytes,
               uint32_t* done, uint32_t done_val, unsigned flags) {
+    if (n < 0 || (n > 0 && (!src || !dst || !bytes))) {
+        device_set_error("rad_xp_list: invalid argument");
+        return RAD_E_INVAL;
+    }
     DmaQueue* dq = xp_queue(ord);
     if (!dq) return RAD_E_UNSUPPORTED;
     Sig* in = (Sig*)mark;
     DmaQueue* lane = dma_queue_open(ord);
     std::lock_guard<std::mutex> lk(dq->mu);
+    const uint64_t saved_w = dq->w;
     int rc = RAD_OK;
     if (in) {
         const uint64_t ia = sig_value_addr(in);
@@ -3603,15 +3608,6 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
                                    (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
                                    10u /* interval */ | (0xfffu << 16) /* retry forever */ };
         rc = dma_put(dq, poll, 6);
-        /* The mark stays out of the pool until the engine is past this poll: the finish word
-         * reaches lists + 1 only behind it, whether this list's own fence writes it or, if the
-         * list below fails, the next list's. Returned earlier, a mark at 0 can be handed out and
-         * set to 1 before the engine reads it, and the list then waits for whatever completes
-         * the next use, which can sit behind the stream's wait for this list. */
-        if (rc == RAD_OK) {
-            in->xp_list.store(dq->lists + 1, std::memory_order_relaxed);
-            in->xp_dev.store(ord, std::memory_order_release);
-        }
     }
     if (rc == RAD_OK && n > 0 && lane && lane->ever_held && lane->gate.handle &&
         !(flags & RAD_XP_NO_YIELD)) {
@@ -3643,9 +3639,17 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
         if (rc == RAD_OK) {
             dq->ends[k % kDmaEnds] = dq->w;
             dq->lists = k;
+            /* The mark stays out of the pool until the engine is past this poll: the finish word
+             * reaches lists only behind it. Deferring this publish until all packets succeed
+             * ensures a failed list never orphans `in` or submits partial packets. */
+            if (in) {
+                in->xp_list.store(k, std::memory_order_relaxed);
+                in->xp_dev.store(ord, std::memory_order_release);
+            }
+            dma_kick(dq);
         }
     }
-    dma_kick(dq);
+    if (rc != RAD_OK) dq->w = saved_w;
     return rc;
 }
 
