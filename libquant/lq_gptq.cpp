@@ -285,6 +285,7 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
     std::vector<double> acc;
     const int found = calib_sum(dir, stem, K, domain, &acc);
     if (!found) {
+        calib_note_missing(name);   /* once per weight; rescale and cd note the same name */
         std::fprintf(stderr, "libquant: no calibration for '%s' in %s (looked for gram.r*.%s.bin); "
                              "rounding it to nearest\n", name, dir, stem.c_str());
         return keep(nullptr);
