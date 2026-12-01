@@ -213,6 +213,11 @@ struct ErnieMoe {
          * an expert-parallel split give a rank any set of experts, not only an index range.
          * Null, or an empty row for a layer: labels are the model's numbering. */
         const std::vector<std::vector<int32_t>>* order = nullptr;
+        /* True for IQR-V4 / IQ3R-S / IQ8R experts (rotated i8 group-128 activations); false for MXFP4. */
+        bool    expert_iqr = false;
+        /* Cached expert-format probe state (avoids re-mapping the probed expert on layer `probed_layer`). */
+        int64_t probed_layer = -1, probed_expert = 0, probed_count = 0;
+        bool    probed_i8 = false, probed_known = false;
     };
     struct Wire {
         ActQ    in{};          /* [max_tok, 4096]  bf16 + rotated i8 group-256 codes, set by caller */
@@ -273,11 +278,16 @@ struct ErnieMoe {
         w->ln.x = decl_b(b, nm.f("ernie_moe.latent_norm"), RAD_BF16, { T, S::kLatent });
         if (!w->logits || !w->sgu || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x)
             return RAD_E_INVAL;
-        /* The routed arm's latent codes stay MXFP8 (per-32 ue8m0 E4M3) for the MXFP4 experts. */
-        w->lat.group = S::kExpertGroup;
-        w->lat.ue8m0 = true;
+        auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
+            if (c.expert_iqr)
+                return a.declare_pair(b, nm, g, name, width, rows, true, RAD_SCALE_GROUP,
+                                      "had_quant_act_i8g");
+            a.group = S::kExpertGroup;
+            a.ue8m0 = true;
+            return a.declare_qs(b, nm, g, name, width, rows);
+        };
+        RAD_ARCH_TRY(decl_exp_act(w->lat, "ernie_moe.latent", S::kLatent, 0));
         RAD_ARCH_TRY(w->sff.declare_trunk_self(b, nm, g, "ernie_moe.shared_ff", S::kSharedFF));
-        RAD_ARCH_TRY(w->lat.declare_qs(b, nm, g, "ernie_moe.latent", S::kLatent));
         RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "ernie_moe.latent_norm", S::kLatent));
 
         MoeQ::Wire& m = w->moe;
@@ -292,9 +302,58 @@ struct ErnieMoe {
         m.edn = decl_b(b, nm.f("ernie_moe.edn"), RAD_BF16, { slots, S::kLatent });
         if (!m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.egu || !m.eff.x || !m.edn)
             return RAD_E_INVAL;
-        m.eff.group = S::kExpertGroup;
-        m.eff.ue8m0 = true;
-        return m.eff.declare_qs(b, nm, g, "ernie_moe.eff", S::kExpertFF, slots);
+        return decl_exp_act(m.eff, "ernie_moe.eff", S::kExpertFF, slots);
+    }
+
+    static const int32_t* layer_order(const Config& c, int l) {
+        if (!c.order || l < 0 || (size_t)l >= c.order->size() || (*c.order)[(size_t)l].empty())
+            return nullptr;
+        return (*c.order)[(size_t)l].data();
+    }
+
+    static void fill_moe_src(Names& nm, int l, const Geom& g, const Config& c,
+                             const char* ckpt_moe, const int32_t* ord, MoeQ::Src* ms) {
+        *ms = MoeQ::Src{};
+        ms->experts = nm.ckpt("%s.experts", ckpt_moe);
+        ms->expert_gate = "w1";
+        ms->expert_up = "w3";
+        ms->expert_down = "w2";
+        MoeQ::Config& mc = ms->cfg;
+        mc.n_expert = c.n_expert;
+        mc.n_expert_all = ErnieFfnShape::kExperts;
+        mc.expert_base = c.expert_base;
+        mc.top_k = ErnieFfnShape::kTopK;
+        mc.n_ff_exp = ErnieFfnShape::kExpertFF;
+        mc.ext_router = 1;
+        mc.situ = 1;
+        mc.allow_mxfp4 = 1;
+        mc.no_reduce = c.reduce ? 0 : 1;
+        mc.rows = pass_rows(g, c);
+        mc.expert_ids = ord ? ord + c.expert_base : nullptr;
+        mc.probed_expert = ord ? ord[c.expert_base] : c.expert_base;
+    }
+
+    /* Probes layer `l`'s routed expert format once before declare_wire() so wire buffers match. */
+    static int probe_format(RadBuilder* b, Names& nm, const Geom& g, int l, const char* ckpt_moe,
+                            Config* c) {
+        if (!b || !ckpt_moe || !c) return RAD_E_INVAL;
+        RAD_ARCH_TRY(check_config(*c));
+        const int32_t* ord = layer_order(*c, l);
+        MoeQ::Src ms{};
+        fill_moe_src(nm, l, g, *c, ckpt_moe, ord, &ms);
+        RAD_ARCH_TRY(MoeQ::probe(b, nm, l, ms, &ms.cfg));
+        c->probed_layer = ms.cfg.probed_layer;
+        c->probed_expert = ms.cfg.probed_expert;
+        c->probed_count = ms.cfg.probed_count;
+        RadEncoding e{};
+        const char* pn = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
+                              (long long)(c->probed_expert + c->probed_count - 1));
+        c->probed_known = weight_enc(b, pn, &e);
+        if (c->probed_known) {
+            c->expert_iqr = ms.cfg.expert_iqr || ms.cfg.expert_i8;
+            c->probed_i8 = ms.cfg.expert_i8 != 0;
+        }
+        return RAD_OK;
     }
 
     /* `ckpt_moe`: "model.layers.L.block_sparse_moe". */
@@ -308,9 +367,12 @@ struct ErnieMoe {
         if (!b || !ckpt_moe) return RAD_E_INVAL;
         RAD_ARCH_TRY(ernie_check_input(g, w.in, w.out, "the latent MoE"));
         RAD_ARCH_TRY(check_config(cfg));
-        if (!w.logits || !w.sgu || !w.sout || !w.lat.x || !w.lat.q || !w.lat.s ||
-            w.lat.group != S::kExpertGroup || !w.ln.x || !w.ln.cq() || !w.ln.cs() ||
-            w.ln.cg() != (g.i8_group ? S::kTrunkGroup : (int64_t)RAD_SCALE_GROUP) ||
+        const bool lat_ok = cfg.expert_iqr
+            ? (w.lat.q8 && w.lat.s8 && w.lat.q8_fed && w.lat.q8_rot &&
+               w.lat.g8 == RAD_SCALE_GROUP)
+            : (w.lat.q && w.lat.s && w.lat.group == S::kExpertGroup);
+        if (!w.logits || !w.sgu || !w.sout || !w.lat.x || !lat_ok || !w.ln.x || !w.ln.cq() ||
+            !w.ln.cs() || w.ln.cg() != (g.i8_group ? S::kTrunkGroup : (int64_t)RAD_SCALE_GROUP) ||
             !w.moe.ids || !w.moe.ew) {
             fprintf(stderr, "radiance: layer %d: the latent MoE's scratch is ErnieMoe::declare_wire's; "
                             "declare it before the layers\n", l);
@@ -318,12 +380,11 @@ struct ErnieMoe {
         }
         const RadWeightGroup grp = grp_layer(l);
         const char* pre = ckpt_moe;
-        const int32_t* ord = nullptr;
+        const int32_t* ord = layer_order(cfg, l);
         if (cfg.order && l >= 0 && (size_t)l < cfg.order->size() &&
-            !(*cfg.order)[(size_t)l].empty()) {
-            if ((int64_t)(*cfg.order)[(size_t)l].size() != S::kExperts) return RAD_E_INVAL;
-            ord = (*cfg.order)[(size_t)l].data();
-        }
+            !(*cfg.order)[(size_t)l].empty() &&
+            (int64_t)(*cfg.order)[(size_t)l].size() != S::kExperts)
+            return RAD_E_INVAL;
 
         /* ---- The split-feature router: both [512, 4096] bf16 projections as one [1024, 4096]
          * weight, f32 logits (a sigmoid each, summed, inside the selection), top 10 of
@@ -380,7 +441,7 @@ struct ErnieMoe {
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), S::kSharedFF,
                                     w.in, w.sgu, w.sff, w.sout));
 
-        /* ---- fc1 into the latent, and its MXFP8 codes for the routed gate_up. */
+        /* ---- fc1 into the latent, and its codes for the routed gate_up (rotated i8/128 or MXFP8). */
         RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), S::kLatent, S::kEmbd,
                                  RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.fc1_latent_proj.weight", pre) }, w.in, w.lat.x));
@@ -388,39 +449,44 @@ struct ErnieMoe {
 
         /* ---- The routed experts over the latent. */
         MoeQ::Src ms{};
-        ms.experts = nm.ckpt("%s.experts", pre);
-        ms.expert_gate = "w1";
-        ms.expert_up = "w3";
-        ms.expert_down = "w2";
+        fill_moe_src(nm, l, g, cfg, pre, ord, &ms);
         MoeQ::Config& mc = ms.cfg;
-        mc.n_expert = cfg.n_expert;
-        mc.n_expert_all = S::kExperts;
-        mc.expert_base = cfg.expert_base;
-        mc.top_k = S::kTopK;
-        mc.n_ff_exp = S::kExpertFF;
-        mc.ext_router = 1;
-        mc.situ = 1;
-        mc.allow_mxfp4 = 1;
-        mc.no_reduce = cfg.reduce ? 0 : 1;
-        mc.rows = pass_rows(g, cfg);
-        mc.expert_ids = ord ? ord + cfg.expert_base : nullptr;
-        mc.probed_expert = ord ? ord[cfg.expert_base] : cfg.expert_base;
-        RAD_ARCH_TRY(MoeQ::probe(b, nm, l, ms, &mc));
-        /* The release's experts are MXFP4. A builder with no model behind it (the probe reads no
-         * encoding) declares them so; any other stored format is refused by name. */
-        {
+        bool known = false;
+        if (l == cfg.probed_layer && cfg.probed_count > 0) {
+            mc.probed_layer = cfg.probed_layer;
+            mc.probed_expert = cfg.probed_expert;
+            mc.probed_count = cfg.probed_count;
+            known = cfg.probed_known;
+            if (known) {
+                mc.expert_rot = cfg.expert_iqr ? 1 : 0;
+                mc.expert_iqr = cfg.expert_iqr && !cfg.probed_i8 ? 1 : 0;
+                mc.expert_i8 = cfg.expert_iqr && cfg.probed_i8 ? 1 : 0;
+                mc.expert_mx = cfg.expert_iqr ? 0 : 1;
+            }
+        } else {
+            RAD_ARCH_TRY(MoeQ::probe(b, nm, l, ms, &mc));
             RadEncoding e{};
             const char* pn = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                                  (long long)mc.probed_expert);
-            const bool known = weight_enc(b, pn, &e);
-            if (known && !linear_is_mxfp4(e)) {
-                char en[256];
-                rad_enc_format(&e, en, sizeof en);
-                fprintf(stderr, "radiance: '%s' is %s; ERNIE-5.5's routed experts are served as the "
-                                "release stores them, OCP MXFP4 (fp4_e2m1*e8m0[1x32])\n", pn, en);
+                                  (long long)(mc.probed_expert + mc.probed_count - 1));
+            known = weight_enc(b, pn, &e);
+        }
+        if (known) {
+            const bool want_iqr = cfg.expert_iqr;
+            const bool ok = want_iqr ? (mc.expert_iqr || mc.expert_i8) : (mc.expert_mx != 0);
+            if (!ok) {
+                RadEncoding e{};
+                char en[256] = {};
+                const char* pn = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
+                                      (long long)(mc.probed_expert + mc.probed_count - 1));
+                if (weight_enc(b, pn, &e)) rad_enc_format(&e, en, sizeof en);
+                fprintf(stderr, "radiance: '%s' is %s; ERNIE-5.5 routed experts require "
+                                "IQR-V4/IQ3R-S (trellis/fwht128), rotated int8, or OCP MXFP4\n",
+                        pn, en);
                 return RAD_E_DTYPE;
             }
-            mc.expert_mx = 1;
+        } else {
+            if (cfg.expert_iqr) { mc.expert_rot = 1; mc.expert_iqr = 1; }
+            else                { mc.expert_mx = 1; }
         }
         Geom ge = g;
         ge.n_embd = S::kLatent;

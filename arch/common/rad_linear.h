@@ -682,11 +682,10 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     ungated = std::strcmp(act_name, "relu2") == 0;
     situ = std::strcmp(act_name, "situ") == 0;
     if (situ) {
-        if (!gate_up || !a.x || n <= 0 || clipped || rot || a.q8_fed ||
-            !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.q || !a.s))) {
+        if (!gate_up || !a.x || n <= 0 || clipped || rot ||
+            !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.cq() || !a.cs()))) {
             fprintf(stderr, "radiance: a SiTU gate is situ_mul over [gate|up] into the bf16 plane, "
-                            "then quant_act_fp8 into an E4M3 pair; unclamped, unrotated, positive "
-                            "betas\n");
+                            "then an activation quantiser; unclamped, unrotated, positive betas\n");
             return RAD_E_INVAL;
         }
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
@@ -700,8 +699,17 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         op_q = 0;
         if (!op) return RAD_E_INVAL;
         if (bf16) return RAD_OK;
-        op_q = decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), g.dtype, a.ue8m0, a.x,
-                                 a.q, a.s);
+        if (a.q8_fed) {
+            const char* qn = a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g";
+            op_q = rw(b, RAD_OP(b, qn,
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                    RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
+                         RAD_NOWEIGHTS),
+                     { a.x }, { a.cq(), a.cs() });
+        } else {
+            op_q = decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), g.dtype, a.ue8m0, a.x,
+                                     a.q, a.s);
+        }
         return op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (ungated) {

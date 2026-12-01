@@ -64,13 +64,27 @@ RadBuildCtx ernie55_ctx(int rank = 0, int world = 1, int64_t max_tok = 256, int6
     return c;
 }
 
-void ernie55_encs(RadBuilder& b, bool block_fp8_trunk = false) {
+RadEncoding rad_enc_iqr() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 512;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+void ernie55_encs(RadBuilder& b, bool block_fp8_trunk = false, bool iqr_experts = false) {
     const auto trunk = block_fp8_trunk ? rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) : rad_enc_iq8r();
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto exps = iqr_experts ? rad_enc_iqr() : rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     const auto bf16 = rad_enc_plain(RAD_BF16);
     b.encs = {
-        { "ffn_gate_up_exps", mx },
-        { "ffn_down_exps", mx },
+        { "ffn_gate_up_exps", exps },
+        { "ffn_down_exps", exps },
         { "attn_kv_a_rope", bf16 },
         { "attn_comp_proj", bf16 },
         { "attn_idx_wk", bf16 },
@@ -660,6 +674,24 @@ TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
             if (b.op_of(is.op)->op == "all_reduce") ++ar_issued;
         CHECK_EQ(ar_issued, 87);
     }
+}
+
+TEST(ernie55_declares_and_steps_iqr_v4_experts) {
+    MetaKV mk = ernie55_meta();
+    RadBuilder b;
+    ernie55_encs(b, false, true);
+    RadBuildCtx ctx = ernie55_ctx(0, 3);
+    REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK(ernie55::models[0]->moe_cfg.expert_iqr);
+    CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
+    const RecOp* mg = find_op(b, "moe_gemm_q");
+    REQUIRE(mg);
+    CHECK_EQ(pstr(mg, "dtype"), std::string("i8a8h"));
+    CHECK_EQ(pint(mg, "a_group"), 128);
+    auto dec = kit(b, { 1, 1 }, {});
+    auto pre = kit(b, {}, { 32 });
+    auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, 0, 3);
+    CHECK_PASSES(b, ctxs);
 }
 
 RAD_TEST_MAIN()

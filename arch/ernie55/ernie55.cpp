@@ -712,8 +712,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 g.attn_world, world - 1, g.attn_world - 1);
     m.moe_cfg.rows = std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;
-    /* Probe the trunk's encoding from layer 1's latent-in projection. Supports IQ8R (group 256)
-     * and the release's block-FP8 trunk (fp8_e4m3*bf16[128x128]); other formats are refused. */
+    /* Probe the trunk (IQ8R vs block-FP8) and routed experts (MXFP4 vs IQR-V4/IQ3R-S) on layer 1. */
     m.layers.resize(kLayers);
     {
         const char* pn = nm.f("blk.1.ffn_latent_in.weight");
@@ -733,11 +732,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             char en[256];
             rad_enc_format(&enc, en, sizeof en);
             fprintf(stderr, "radiance: ernie55: '%s' is stored as %s (%s); this build serves "
-                            "ERNIE-5.5 with an IQ8R trunk (data/recipes/ernie55-iq8r.recipe) or a "
-                            "block-FP8 trunk (data/recipes/ernie55-native.recipe)\n",
+                            "ERNIE-5.5 with an IQ8R trunk (data/recipes/ernie55-iq8r.recipe, "
+                            "ernie55-iqr-v4.recipe, ernie55-iq3r-s.recipe) or a block-FP8 trunk "
+                            "(data/recipes/ernie55-native.recipe)\n",
                     pn, retired ? retired : "an unsupported format", en);
             return RAD_E_UNSUPPORTED;
         }
+        RAD_ARCH_TRY(ErnieMoe::probe_format(b, nm, g, 1, "model.layers.1.block_sparse_moe",
+                                            &m.moe_cfg));
     }
     RAD_ARCH_TRY(stream_buffers(b, m));
     RAD_ARCH_TRY(block_wires(b, m));
@@ -787,9 +789,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     RAD_ARCH_TRY(head(b, m));
     if (m.draft) RAD_ARCH_TRY(drafter(b, m));
-    rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, MXFP4 experts (%lld a rank) "
+    rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, %s experts (%lld a rank) "
                 "under %s, %s",
-             world, (long long)m.moe_cfg.n_expert,
+             world, m.moe_cfg.expert_iqr ? "IQR" : "MXFP4", (long long)m.moe_cfg.n_expert,
              g.i8_group ? "an IQ8R trunk" : "a block-FP8 trunk",
              m.draft ? "the bundled DSpark drafter (block 7)" : "no drafter");
     return RAD_OK;

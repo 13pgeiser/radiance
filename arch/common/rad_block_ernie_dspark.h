@@ -7,7 +7,7 @@
  * rad_block_dspark.h (MiniCPM / Qwen) and rad_block_dspark_inkling.h share the drive with this one
  * (RAD_DRAFT_BLOCK: a context pass per trunk step, a query pass per proposal) and nothing else:
  * ERNIE's stages are the trunk's own layers (four mHC streams, HCA attention without its
- * compressor, the latent MoE with 512 MXFP4 experts), so this block is built from ErnieHca,
+ * compressor, the latent MoE with 512 MXFP4 or IQR experts), so this block is built from ErnieHca,
  * ErnieMoe and ManifoldConn over the trunk's own wires, and its walk adds the target's multimax.
  *
  * ============================== THE FORWARD PASS ==============================
