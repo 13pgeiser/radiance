@@ -885,8 +885,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_eoff    = decl_b(b, nm.f("moe_off"),    RAD_I32,     {mc.n_expert + 1});
         /* PERSIST: the histogram's only reader is rad_route_report, not a declared op, so
          * liveness would see it dead as soon as moe_scatter wrote it. */
-        m.b_ecnt    = decl_b(b, nm.f("moe_cnt"),    RAD_I32,     {mc.n_expert},
+        /* The model's routing table (rad_route_table): a row for each trunk layer and one for
+         * the draft head, at the model's expert count. Every rank holds every expert here, so
+         * the row width is this rank's whole count; the router writes its layer's row, so a
+         * report copies nothing and a layer's counts last until its next pass. */
+        m.b_ecnt    = decl_b(b, nm.f("moe_cnt"),    RAD_I32,     {g.n_layer + 1, mc.n_expert},
                              RAD_BUF_PERSIST);
+        RAD_ARCH_TRY(rad_route_table(b, m.b_ecnt));
         m.b_egu     = decl_b(b, nm.f("moe_gate_up"), g.act_dtype, {K, 2 * mc.n_ff_exp});
         m.a_eff.x   = decl_b(b, nm.f("moe_ffn"),    g.act_dtype, {K, mc.n_ff_exp});
         if (m.trunk_i8) {
@@ -1156,6 +1161,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.x = m.b_x; mw.h = m.a_h;
     mw.logits = m.b_rlogits; mw.ids = m.b_eids; mw.ew = m.b_ew;
     mw.sorted = m.b_sorted;  mw.eoff = m.b_eoff; mw.ecnt = m.b_ecnt;
+    mw.ecnt_pitch = m.moecfg.n_expert;
     mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.moe = m.b_emoe;
     mw.sgu = m.b_sgu; mw.sff = m.a_sff; mw.sout = m.b_sout; mw.sgate = m.b_sgate;
     mw.hr = m.a_hr;
