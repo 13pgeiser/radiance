@@ -5742,13 +5742,22 @@ int Engine::start() {
                                "while the card computes the one before",
                                (long long)r->fstager.whole_rows()).c_str()
                          : "");
-        if (r->stager.enabled() && r->fstager.enabled()) {
-            r->stagers.set(&r->stager, &r->fstager);
-            r->ctx.set_stager(&r->stagers);
-        } else if (r->stager.enabled()) {
-            r->ctx.set_stager(&r->stager);
-        } else if (r->fstager.enabled()) {
-            r->ctx.set_stager(&r->fstager);
+        RAD_TRY(r->lstager.init(r->program, r->plan, &r->mover));
+        if (r->lstager.enabled() && r->index == 0)
+            RAD_INFO("layer stager: it stages %zu dense layer(s) through the two-slot VRAM ring",
+                     r->lstager.n_layers());
+        {
+            OpStager* active[StagerChain::kMax] = {};
+            int n_active = 0;
+            if (r->stager.enabled())  active[n_active++] = &r->stager;
+            if (r->fstager.enabled()) active[n_active++] = &r->fstager;
+            if (r->lstager.enabled()) active[n_active++] = &r->lstager;
+            if (n_active == 1) {
+                r->ctx.set_stager(active[0]);
+            } else if (n_active > 1) {
+                r->stagers.set(active[0], active[1], active[2]);
+                r->ctx.set_stager(&r->stagers);
+            }
         }
 
     }

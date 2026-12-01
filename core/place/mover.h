@@ -707,6 +707,18 @@ public:
      * would ever read it again. Called once, at the stager's bring-up. */
     void  cover_file_units(const std::vector<int32_t>& more);
 
+    /* ---- dense layers staged into the two-slot slab ring: LayerStager (core/place/stager.h) --
+     *
+     * Reserves `sc.n_stage` fixed slab slots out of `cp.slab` for exclusive LayerStager use so
+     * dynamic placement can never hand them out to another unit, then copies a dense
+     * Site::DeviceStaged unit from HostPinned, HostPageable, or Tier::SSD into the reserved ring
+     * slot (`slab_slot` modulo `layer_stage_slots.size()`) behind `after`, records `done`, and
+     * publishes settled. `republish(unit)` restores the unit's home address (pool_dev, pageable_,
+     * or null for SSD) without Move::Kind::Release quarantine polling. */
+    int   reserve_layer_stage(int32_t klass);
+    int   stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done);
+    void  republish(int32_t unit);
+
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }
     std::string report() const;
@@ -778,6 +790,8 @@ private:
         int64_t  n_donated = 0;        /* units in lent slots that gave their host copy away
                                         * (Mover::donor_slot); at most n_turn of them */
         std::vector<char*>   flex_ptr;
+        /* Fixed slab slots reserved exclusively for LayerStager (never in `slab`'s free list). */
+        std::vector<int64_t> layer_stage_slots;
         /* One slab segment per lender that carved slots for this class. `need[i]` is the loan,
          * in the lender's measure, that covers the segment's i-th slot; ascending. */
         struct Lent { int lender = 0; int seg = -1; int64_t first = 0; std::vector<int64_t> need; };
@@ -917,10 +931,10 @@ private:
 
     int  retire(HeatEngine* heat);
     int  record_gate();
-    void republish(int32_t unit);
     void* reserve(const char* what, int64_t bytes, int kind);
     int  free_move_record() const;
     int  start_stage(int32_t unit, int64_t slab_slot);
+    int  resolve_stage_source(int32_t unit, const void** src_out);
     void release_slot(int32_t unit);
     bool unit_in_flight(int32_t unit) const;
     /* Whether stage_units would copy `unit`: pooled, with no slab slot and no copy in flight. */

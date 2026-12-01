@@ -1086,7 +1086,8 @@ int Builder::decl_name_map(const RadNameMap* m) {
     }
     if (m->mode != RAD_MAP_COPY && m->mode != RAD_MAP_CONCAT && m->mode != RAD_MAP_WNORM &&
         m->mode != RAD_MAP_ROWS && m->mode != RAD_MAP_TRANSPOSE && m->mode != RAD_MAP_EMA &&
-        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MUL) {
+        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MUL &&
+        m->mode != RAD_MAP_PAD) {
         err(RAD_E_INVAL, "name map for '%s': unknown mode %d", m->declared, m->mode);
         return RAD_E_INVAL;
     }
@@ -1102,10 +1103,12 @@ int Builder::decl_name_map(const RadNameMap* m) {
             m->declared, m->n_src);
         return RAD_E_INVAL;
     }
-    if ((m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_TAP || m->mode == RAD_MAP_COLS) &&
+    if ((m->mode == RAD_MAP_TRANSPOSE || m->mode == RAD_MAP_TAP || m->mode == RAD_MAP_COLS ||
+         m->mode == RAD_MAP_PAD) &&
         m->n_src != 1) {
         err(RAD_E_INVAL, "name map for '%s': a %s map names one source, not %d", m->declared,
-            m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column" : "transpose",
+            m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column"
+            : m->mode == RAD_MAP_PAD ? "pad" : "transpose",
             m->n_src);
         return RAD_E_INVAL;
     }
@@ -1139,6 +1142,18 @@ int Builder::decl_name_map(const RadNameMap* m) {
         err(RAD_E_INVAL, "name map for '%s': the column range starts at %d and holds %lld columns",
             m->declared, m->src_index[0], (long long)m->src_rows[0]);
         return RAD_E_INVAL;
+    }
+    if (m->mode == RAD_MAP_PAD) {
+        if (m->concat_dim < 0 || m->concat_dim >= RAD_MAX_RANK) {
+            err(RAD_E_INVAL, "name map for '%s': pad dimension %d is out of range",
+                m->declared, m->concat_dim);
+            return RAD_E_INVAL;
+        }
+        if (m->src_rows[0] <= 0) {
+            err(RAD_E_INVAL, "name map for '%s': pad target extent %lld must be positive",
+                m->declared, (long long)m->src_rows[0]);
+            return RAD_E_INVAL;
+        }
     }
 
     /* A CONCAT, ROWS or EMA map may be declared in pieces; any other repeat is an error.
@@ -2561,12 +2576,17 @@ void Builder::finish_buffer_liveness() {
     /* Each buffer's first and last declaring op, in one pass over the op lists. */
     const size_t nb = prog_.buffers.size();
     std::vector<int32_t> first(nb, -1), last(nb, -1);
-    for (size_t o = 1; o < op_bufs_.size(); ++o)
+    for (size_t o = 1; o < op_bufs_.size(); ++o) {
+        bool dev = false;
         for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
             for (rad_buf h : *v) {
                 if (first[h] < 0) first[h] = (int32_t)o;
                 last[h] = (int32_t)o;
+                if (h && (size_t)h < nb && prog_.buffers[h].decl.domain != RAD_DOMAIN_HOST)
+                    dev = true;
             }
+        if (o < prog_.ops.size()) prog_.ops[o].device_bufs = dev;
+    }
 
     for (size_t i = 1; i < nb; ++i) {
         BufferInfo& b = prog_.buffers[i];

@@ -7804,6 +7804,56 @@ TEST(the_vram_budget_never_grants_more_than_the_card) {
     CHECK(shared > 0);
 }
 
+TEST(vram_budget_kv_zero_dense_offload_gets_1mib_kv_pool) {
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    for (const char* pl : { "layer_offload", "auto" }) {
+        Config c = derive_config();
+        c.placement = pl;
+        VramFacts f = hand_facts(false);
+        f.capacity = 32 * GiB;
+        f.free = 31 * GiB;
+        f.kv_ceiling = 0;
+        f.kv_fixed = 0;
+        f.kv_one = 0;
+        f.statics = 38 * GiB;
+        f.experts = 0;
+        VramBudget b;
+        int rc = 0;
+        std::string err = stderr_of([&] { rc = vram_budget_resolve(c, { f }, &b); });
+        CHECK_EQ(rc, RAD_OK);
+        CHECK_EQ(c.vram_kv_mib, 1ll);
+        CHECK_EQ(c.vram_weights_mib, (b.claimable + MiB - 1) / MiB);
+        CHECK(has(err, "38.00 GiB"));
+
+        Pools p;
+        CHECK_OK(configure_pools(p, c, /*vram_capacity=*/0));
+        KVManager kv;
+        CHECK_OK(kv.plan_groups({ KVGroupInfo{} }, c));
+        CHECK_OK(kv.carve(p.kv()));
+    }
+}
+
+TEST(vram_budget_kv_nonzero_ceiling_still_refuses_zero_kv) {
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    Config c = derive_config();
+    c.placement = "layer_offload";
+    VramFacts f = hand_facts(false);
+    f.capacity = 32 * GiB;
+    f.free = 31 * GiB;
+    f.kv_ceiling = 512 * MiB;
+    f.kv_fixed = 0;
+    f.kv_one = 0;
+    f.statics = 38 * GiB;
+    f.experts = 0;
+    VramBudget b;
+    int rc = 0;
+    stderr_of([&] { rc = vram_budget_resolve(c, { f }, &b); });
+    CHECK_EQ(rc, RAD_E_NOMEM);
+    CHECK(has(b.report, "The KV cache gets nothing"));
+}
+
 /* ================================================================== the scheduler's fake KV manager
  *
  * sched_test drives the scheduler against FakeKV, a small block manager, so every scheduler test

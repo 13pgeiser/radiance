@@ -19,6 +19,7 @@
 #include <sstream>
 #include <map>
 #include <set>
+#include <string_view>
 
 namespace rad {
 
@@ -1052,7 +1053,9 @@ int Checkpoint::open_sgm() {
                 }
                 const int64_t a = t.shape[0], b = t.shape[1];
                 const int64_t es = rad_dtype_bytes(t.rad_dtype, 1);
-                owned_.push_back(std::make_unique<uint8_t[]>((size_t)(a * b * es)));
+                const size_t nbytes = (size_t)(a * b * es);
+                owned_.push_back(std::make_unique<uint8_t[]>(nbytes));
+                owned_bytes_ += nbytes;
                 uint8_t* dst = owned_.back().get();
                 const uint8_t* src = (const uint8_t*)t.data;
                 for (int64_t i = 0; i < a; ++i)
@@ -1459,6 +1462,7 @@ int Checkpoint::regroup_inkling_w13() {
                             src + (size_t)((e * N + 2 * i + 1) * row), (size_t)row);
             }
         t.data = out.get();
+        owned_bytes_ += (size_t)t.bytes;
         owned_.push_back(std::move(out));
     }
     return RAD_OK;
@@ -1497,6 +1501,7 @@ int Checkpoint::regroup_inkling_static_w() {
         t.name = neu;
         t.shape = { C, 1, k };
         t.data = out.get();
+        owned_bytes_ += (size_t)t.bytes;
         owned_.push_back(std::move(out));
     }
     return RAD_OK;
@@ -2050,6 +2055,7 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                                                 std::to_string(v) + " at element " +
                                                 std::to_string(i) + ", which is not exact in bf16");
             }
+            owned_bytes_ += (size_t)nsc * 2;
             owned_.push_back(std::move(raw));
             SrcTensor sv = *e;
             sv.rad_dtype = RAD_BF16;
@@ -2155,6 +2161,7 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                 return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
                                             "at element " + std::to_string(i));
         }
+        owned_bytes_ += (size_t)nsc * 4;
         owned_.push_back(std::move(raw));
         SrcTensor sv = *s;
         sv.rad_dtype = RAD_F32;
@@ -2270,6 +2277,7 @@ int Checkpoint::import_expert(const std::string& name, int index, const SrcTenso
     if (!std::isfinite(lv))
         return refuse(RAD_E_FORMAT, "'" + name + "' expert " + std::to_string(index) + " has a "
                                     "level that is not finite");
+    owned_bytes_ += 4;
     owned_.push_back(std::make_unique<uint8_t[]>(4));
     std::memcpy(owned_.back().get(), &lv, 4);
     SrcTensor lt;
@@ -2369,9 +2377,21 @@ int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
     return RAD_OK;
 }
 
-/* PEFT exports wrap HF module paths in the name of the net the adapter trained: ai-toolkit spells
- * a DiT module `diffusion_model.<path>`, diffusers' wrappers `transformer.` or `unet.`. */
-static const char* const kLoraPrefixes[] = { "diffusion_model.", "transformer.", "unet." };
+/* PEFT/ComfyUI exports wrap HF module paths in the name of the net the adapter trained:
+ * longest-first so "model.diffusion_model." wins over "diffusion_model." etc. */
+static const char* const kLoraPrefixes[] = {
+    "model.diffusion_model.", "base_model.model.", "diffusion_model.", "transformer.", "unet."
+};
+/* Component prefixes in Checkpoint::open_diffusers / SGM tried when a stripped name is absent. */
+static const char* const kLoraCkptPrefixes[] = {
+    "transformer.", "model.diffusion_model.", "diffusion_model.", "unet."
+};
+
+static std::string underscored_lora(std::string s) {
+    for (char& c : s)
+        if (c == '.') c = '_';
+    return s;
+}
 
 /* One `modules` rule of the map: the module pattern split at its single `*`, and the target
  * patterns into which the matched run is substituted, in B-row order. */
@@ -2478,71 +2498,169 @@ int Checkpoint::add_lora(const std::string& path, double strength,
     /* One pair's A/B/alpha, by module; `module` keeps the wrapper prefix, so the lookup below
      * strips it. */
     struct Pair { std::string module; const StTensor *a = nullptr, *b = nullptr, *al = nullptr; };
+    struct StagedPatch { size_t tensor_idx; LoraPatch patch; };
+
+    std::vector<std::unique_ptr<SafeTensorsFile>> opened;
+    std::vector<StagedPatch> staged;
+    std::vector<std::string> staged_merged;
+
+    bool kohya_built = false;
+    std::unordered_map<std::string, const SrcTensor*> kohya_map;
+    auto get_kohya_map = [&]() -> const std::unordered_map<std::string, const SrcTensor*>& {
+        if (!kohya_built) {
+            kohya_built = true;
+            auto insert_key = [&](const std::string& k, const SrcTensor* st) {
+                auto [it, ins] = kohya_map.emplace(k, st);
+                if (!ins && it->second != st) it->second = nullptr; /* ambiguous */
+            };
+            for (const SrcTensor& st : tensors_) {
+                if (st.name.size() <= 7 || !std::string_view(st.name).ends_with(".weight"))
+                    continue;
+                const std::string stem = st.name.substr(0, st.name.size() - 7);
+                insert_key(underscored_lora(stem), &st);
+                for (const char* pre : kLoraCkptPrefixes) {
+                    const size_t plen = std::strlen(pre);
+                    if (stem.size() > plen && stem.compare(0, plen, pre) == 0) {
+                        insert_key(underscored_lora(stem.substr(plen)), &st);
+                        break;
+                    }
+                }
+            }
+        }
+        return kohya_map;
+    };
 
     int n_merged = 0;
     for (const std::string& f : files) {
-        SafeTensorsFile st;
-        if (st.open(f) != RAD_OK) return RAD_E_FORMAT;
+        auto st = std::make_unique<SafeTensorsFile>();
+        if (st->open(f) != RAD_OK) return RAD_E_FORMAT;
         std::vector<Pair> pairs;
         std::map<std::string, size_t> by_module;
-        auto get_pair = [&](const std::string& mod) -> Pair& {
+        auto get_pair = [&](std::string mod) -> Pair& {
             auto [it, ins] = by_module.emplace(mod, pairs.size());
             if (ins) {
                 Pair p;
-                p.module = mod;
+                p.module = std::move(mod);
                 pairs.push_back(std::move(p));
             }
             return pairs[it->second];
         };
-        auto ends_with = [](const std::string& s, const char* suf, size_t n) {
-            return s.size() > n && s.compare(s.size() - n, n, suf) == 0;
-        };
-        for (const StTensor& t : st.tensors()) {
-            if (ends_with(t.name, ".dora.scalar", 12)) {
-                RAD_ERR("lora: '%s' is a DoRA adapter; only plain LoRA merges (a magnitude vector "
-                        "has no place in a weight merge)", t.name.c_str());
-                return RAD_E_UNSUPPORTED;
+        auto match_suf = [](std::string_view name, std::string_view suf, std::string* mod) {
+            if (name.size() > suf.size() && name.ends_with(suf)) {
+                mod->assign(name.substr(0, name.size() - suf.size()));
+                return true;
             }
-            if (ends_with(t.name, ".lora_A.weight", 14))
-                get_pair(t.name.substr(0, t.name.size() - 14)).a = &t;
-            else if (ends_with(t.name, ".lora_down.weight", 17))
-                get_pair(t.name.substr(0, t.name.size() - 17)).a = &t;
-            else if (ends_with(t.name, ".lora_B.weight", 14))
-                get_pair(t.name.substr(0, t.name.size() - 14)).b = &t;
-            else if (ends_with(t.name, ".lora_up.weight", 15))
-                get_pair(t.name.substr(0, t.name.size() - 15)).b = &t;
-            else if (ends_with(t.name, ".alpha", 6))
-                get_pair(t.name.substr(0, t.name.size() - 6)).al = &t;
+            return false;
+        };
+        for (const StTensor& t : st->tensors()) {
+            const std::string_view nm(t.name);
+            for (const std::string_view dora :
+                 { std::string_view(".dora.scalar"),
+                   std::string_view(".dora_scale"),
+                   std::string_view(".lora_magnitude_vector.default.weight"),
+                   std::string_view(".lora_magnitude_vector.weight"),
+                   std::string_view(".lora_magnitude_vector") }) {
+                if (nm.size() > dora.size() && nm.ends_with(dora)) {
+                    RAD_ERR("lora: '%s' is a DoRA adapter; only plain LoRA merges (a magnitude vector "
+                            "has no place in a weight merge)", t.name.c_str());
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
+            std::string mod;
+            bool is_a = match_suf(nm, ".lora_A.default.weight", &mod) ||
+                        match_suf(nm, ".lora_A.weight", &mod) ||
+                        match_suf(nm, ".lora_down.weight", &mod);
+            if (is_a) {
+                Pair& p = get_pair(std::move(mod));
+                if (p.a) {
+                    RAD_ERR("lora: '%s' has duplicate A/down tensors", p.module.c_str());
+                    return RAD_E_FORMAT;
+                }
+                p.a = &t;
+                continue;
+            }
+            bool is_b = match_suf(nm, ".lora_B.default.weight", &mod) ||
+                        match_suf(nm, ".lora_B.weight", &mod) ||
+                        match_suf(nm, ".lora_up.weight", &mod);
+            if (is_b) {
+                Pair& p = get_pair(std::move(mod));
+                if (p.b) {
+                    RAD_ERR("lora: '%s' has duplicate B/up tensors", p.module.c_str());
+                    return RAD_E_FORMAT;
+                }
+                p.b = &t;
+                continue;
+            }
+            bool is_al = match_suf(nm, ".alpha", &mod) ||
+                         match_suf(nm, ".lora_alpha", &mod);
+            if (is_al) {
+                Pair& p = get_pair(std::move(mod));
+                if (p.al) {
+                    RAD_ERR("lora: '%s' has duplicate alpha tensors", p.module.c_str());
+                    return RAD_E_FORMAT;
+                }
+                p.al = &t;
+            }
         }
-        /* Drop entries that only carried an orphan .alpha with neither A nor B. */
-        pairs.erase(std::remove_if(pairs.begin(), pairs.end(),
-                                   [](const Pair& p) { return !p.a && !p.b; }),
-                    pairs.end());
-        if (pairs.empty()) {
+        bool any_ab = false;
+        for (const Pair& p : pairs)
+            if (p.a || p.b) { any_ab = true; break; }
+        if (!any_ab) {
             RAD_ERR("lora: %s holds no .lora_A.weight / .lora_down.weight tensors", f.c_str());
             return RAD_E_NOTFOUND;
         }
         for (Pair& p : pairs) {
-            if (!p.a || !p.b) {
-                RAD_ERR("lora: '%s' ships its %s but no %s", p.module.c_str(),
-                        p.a ? "A" : "B", p.a ? "B" : "A");
+            if (!p.a && !p.b) continue;
+            if (!p.b) {
+                RAD_ERR("lora: '%s' ships its A but no B", p.module.c_str());
+                return RAD_E_FORMAT;
+            }
+            if (!p.a) {
+                RAD_ERR("lora: '%s' ships its B but no A", p.module.c_str());
                 return RAD_E_FORMAT;
             }
             /* The targets: `<module>.weight`, else the same with a wrapper prefix stripped, else
-             * the tensors the first map rule the stripped module matches names. */
+             * a checkpoint component prefix prepended to the stripped name, else the tensors the
+             * first map rule matches, else Kohya `lora_unet_` fallback. */
             std::string norm = p.module;
             for (const std::string& s : strips)
                 if (norm.size() > s.size() && norm.compare(0, s.size(), s) == 0) {
                     norm.erase(0, s.size());
                     break;
                 }
+            std::string norm2 = norm;
+            for (const char* s : kLoraPrefixes) {
+                const size_t sl = std::strlen(s);
+                if (norm2.size() > sl && norm2.compare(0, sl, s) == 0) {
+                    norm2.erase(0, sl);
+                    break;
+                }
+            }
             std::vector<const SrcTensor*> tg;
             if (const SrcTensor* W = find(p.module + ".weight")) tg.push_back(W);
             if (tg.empty() && norm != p.module)
                 if (const SrcTensor* W = find(norm + ".weight")) tg.push_back(W);
+            if (tg.empty()) {
+                for (const char* pre : kLoraCkptPrefixes)
+                    if (const SrcTensor* W = find(std::string(pre) + norm + ".weight")) {
+                        tg.push_back(W);
+                        break;
+                    }
+            }
+            if (tg.empty() && norm2 != norm) {
+                if (const SrcTensor* W = find(norm2 + ".weight")) tg.push_back(W);
+                if (tg.empty()) {
+                    for (const char* pre : kLoraCkptPrefixes)
+                        if (const SrcTensor* W = find(std::string(pre) + norm2 + ".weight")) {
+                            tg.push_back(W);
+                            break;
+                        }
+                }
+            }
             for (const LoraRule& ru : rules) {
+                if (!tg.empty()) break;
                 std::string tok;
-                if (!ru.match(norm, &tok)) continue;
+                if (!ru.match(norm, &tok) && (norm2 == norm || !ru.match(norm2, &tok))) continue;
                 for (const std::string& pat : ru.targets) {
                     std::string nm = pat;
                     const size_t star = nm.find('*');
@@ -2557,6 +2675,11 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 }
                 break;
             }
+            if (tg.empty() && p.module.rfind("lora_unet_", 0) == 0) {
+                const auto& km = get_kohya_map();
+                auto it = km.find(p.module.substr(10));
+                if (it != km.end() && it->second) tg.push_back(it->second);
+            }
             if (tg.empty()) {
                 RAD_ERR("lora: '%s' names a module this checkpoint does not ship as "
                         "'<module>.weight' (nor stripped of a known wrapper prefix)%s",
@@ -2567,17 +2690,21 @@ int Checkpoint::add_lora(const std::string& path, double strength,
             const StTensor& A = *p.a;
             const StTensor& B = *p.b;
             if (A.shape.size() != 2 || B.shape.size() != 2 || A.shape[0] <= 0 ||
-                A.shape[0] != B.shape[1]) {
+                A.shape[1] <= 0 || B.shape[0] <= 0 || A.shape[0] != B.shape[1]) {
                 RAD_ERR("lora: '%s' is not a rank-%lld pair of matrices: [a %lld x %lld, "
                         "b %lld x %lld]",
-                        p.module.c_str(), (long long)A.shape[0], (long long)A.shape[0],
-                        (long long)A.shape[1], (long long)B.shape[0], (long long)B.shape[1]);
+                        p.module.c_str(),
+                        A.shape.empty() ? 0LL : (long long)A.shape[0],
+                        A.shape.empty() ? 0LL : (long long)A.shape[0],
+                        A.shape.size() > 1 ? (long long)A.shape[1] : 0LL,
+                        B.shape.empty() ? 0LL : (long long)B.shape[0],
+                        B.shape.size() > 1 ? (long long)B.shape[1] : 0LL);
                 return RAD_E_FORMAT;
             }
             const auto plain = [](uint32_t d) {
                 return d == RAD_BF16 || d == RAD_F16 || d == RAD_F32;
             };
-            if (!plain(A.dtype) || !plain(B.dtype)) {
+            if (!plain(A.dtype) || !plain(B.dtype) || !A.data || !B.data) {
                 RAD_ERR("lora: '%s' ships A/B in dtypes the merge cannot read", p.module.c_str());
                 return RAD_E_UNSUPPORTED;
             }
@@ -2595,7 +2722,8 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                             "[%lld x %lld]",
                             p.module.c_str(), (long long)A.shape[0], (long long)A.shape[1],
                             (long long)B.shape[0], (long long)B.shape[1], W->name.c_str(),
-                            (long long)W->shape[0], (long long)W->shape[1]);
+                            W->shape.empty() ? 0LL : (long long)W->shape[0],
+                            W->shape.size() > 1 ? (long long)W->shape[1] : 0LL);
                     return RAD_E_FORMAT;
                 }
                 rows += W->shape[0];
@@ -2609,45 +2737,30 @@ int Checkpoint::add_lora(const std::string& path, double strength,
             float scale = (float)strength;
             if (p.al) {
                 const int64_t n_el = p.al->shape.empty() ? 1 : p.al->numel();
-                if (n_el != 1 || (p.al->dtype != RAD_F32 && p.al->dtype != RAD_BF16 &&
-                                  p.al->dtype != RAD_F16)) {
+                if (n_el != 1 || !p.al->data ||
+                    (p.al->dtype != RAD_F32 && p.al->dtype != RAD_BF16 && p.al->dtype != RAD_F16)) {
                     RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
                     return RAD_E_FORMAT;
                 }
                 scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
             }
-            /* The module is the targets' concatenation: target i takes B's rows [off, off + N_i).
-             * A row at a time, rank-1 updates into an f32 row, with A taken to f32 once a pair so
-             * the sweep reads plain f32 (a dtype switch an element is hours on a large adapter). */
-            std::vector<float> Af((size_t)(r * K));
-            for (int64_t i = 0; i < r * K; ++i) Af[(size_t)i] = rad_load_f32(A.data, A.dtype, i);
-            std::vector<float> acc((size_t)K);
+            /* Record lazy LoraPatch descriptors instead of materializing W + scale * B @ A into
+             * `owned_`. `piece_f32` / `ckpt_plane_rows` evaluate them on the fly in row bands. */
             int64_t off = 0;
             for (const SrcTensor* W : tg) {
                 const int64_t N = W->shape[0];
-                auto out = std::make_unique<uint8_t[]>((size_t)W->bytes);
-                for (int64_t n = 0; n < N; ++n) {
-                    for (int64_t j = 0; j < r; ++j) {
-                        const float b = scale * rad_load_f32(B.data, B.dtype, (off + n) * r + j);
-                        if (b == 0.f) continue;
-                        const float* ar = Af.data() + (size_t)j * K;
-                        for (int64_t k = 0; k < K; ++k) acc[(size_t)k] += b * ar[k];
-                    }
-                    for (int64_t k = 0; k < K; ++k)
-                        rad_store_f32(out.get(), W->rad_dtype, n * K + k,
-                                      rad_load_f32(W->data, W->rad_dtype, n * K + k) +
-                                          acc[(size_t)k]);
-                    std::fill(acc.begin(), acc.end(), 0.f);
-                }
-                SrcTensor& t = tensors_[index_[W->name]];
-                t.data = out.get();
-                owned_.push_back(std::move(out));
-                if (merged) merged->push_back(t.name);
+                staged.push_back({ index_[W->name], LoraPatch{ &A, &B, off, K, scale } });
+                staged_merged.push_back(W->name);
                 ++n_merged;
                 off += N;
             }
         }
+        opened.push_back(std::move(st));
     }
+    for (auto& st : opened) lora_files_.push_back(std::move(st));
+    for (const StagedPatch& sp : staged) tensors_[sp.tensor_idx].loras.push_back(sp.patch);
+    if (merged)
+        merged->insert(merged->end(), staged_merged.begin(), staged_merged.end());
     RAD_INFO("lora     %s: %d tensor(s) merged at strength %g", path.c_str(), n_merged, strength);
     return RAD_OK;
 }
@@ -2699,6 +2812,12 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
     v.shape.assign(st.shape.begin() + 1, st.shape.end());
     v.bytes     = st.bytes / n;
     v.data      = (const uint8_t*)st.data + (size_t)index * (size_t)v.bytes;
+    if (!st.loras.empty()) {
+        v.loras = st.loras;
+        const int64_t stride =
+            st.shape.size() == 2 ? 1 : st.numel() / (st.shape[0] * st.shape.back());
+        for (LoraPatch& lp : v.loras) lp.b_row_off += (int64_t)index * stride;
+    }
     sliced_.push_back(std::move(v));
     return &sliced_.back();
 }
@@ -2725,6 +2844,10 @@ const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, co
     v.shape[0]  = n;
     v.bytes     = rb * n;
     v.data      = (const uint8_t*)st.data + (size_t)(r0 * rb);
+    if (!st.loras.empty()) {
+        v.loras = st.loras;
+        for (LoraPatch& lp : v.loras) lp.b_row_off += r0;
+    }
     sliced_.push_back(std::move(v));
     return &sliced_.back();
 }
@@ -3120,6 +3243,53 @@ static void ggml_plane_row(uint32_t ggml_type, const RadEncoding& enc,
     lq::ggml::write_shared(pk->type, enc, shared);
 }
 
+/* RAD_MAP_PAD: zero-pads plain unscaled src[0] at the tail of concat_dim up to src_rows[0]. */
+static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptWeight* out,
+                       std::string* why) {
+    auto refuse = [&](int rc, std::string msg) {
+        if (why) *why = std::move(msg);
+        return rc;
+    };
+    const SrcTensor* a = ck.find(m.src[0]);
+    if (!a) {
+        if (optional) return refuse(RAD_E_NOTFOUND, "none of its tensors is there");
+        return refuse(RAD_E_NOTFOUND, "it needs checkpoint tensor '" + std::string(m.src[0]) +
+                                      "', which is not in " + ck.path());
+    }
+    if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
+        ck.imports_at(a->name) != Checkpoint::Import::None ||
+        ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
+        a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
+        rad_dtype_bits(a->rad_dtype) < 8) {
+        return refuse(RAD_E_UNSUPPORTED, "'" + a->name + "' is not a plain unscaled tensor; "
+                                         "RAD_MAP_PAD pads plain >= 8-bit tensors only");
+    }
+    const size_t rank = a->shape.size();
+    if (rank < 1 || rank > RAD_MAX_RANK)
+        return refuse(RAD_E_SHAPE, "'" + a->name + "' has rank " + std::to_string(rank) +
+                                   "; RAD_MAP_PAD requires 1..RAD_MAX_RANK");
+    const int d = m.concat_dim;
+    if (d < 0 || (size_t)d >= rank)
+        return refuse(RAD_E_SHAPE, "pad dimension " + std::to_string(d) + " is out of range for '" +
+                                   a->name + "' of rank " + std::to_string(rank));
+    const int64_t target = m.src_rows[0];
+    if (target <= 0 || target < a->shape[(size_t)d])
+        return refuse(RAD_E_SHAPE, "pad target " + std::to_string(target) + " along dim " +
+                                   std::to_string(d) + " is smaller than '" + a->name + "' (" +
+                                   std::to_string(a->shape[(size_t)d]) + ")");
+    out->rank = (uint32_t)rank;
+    for (size_t i = 0; i < rank; ++i) out->shape[i] = a->shape[i];
+    out->shape[(size_t)d] = target;
+    rad_enc_view(out->rank, out->shape, &out->rows, &out->cols);
+    out->pieces.assign(1, a);
+    out->scales.assign(1, nullptr);
+    out->concat_dim = d;
+    out->enc = rad_enc_plain(a->rad_dtype);
+    out->trivial = true;
+    out->padded = true;
+    return RAD_OK;
+}
+
 int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, bool optional,
                  CkptWeight* out, std::string* why) {
     auto refuse = [&](int rc, std::string m) {
@@ -3135,6 +3305,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
     for (const auto& nm : prog.name_map)
         if (nm.declared && name == nm.declared) maps.push_back(&nm);
     if (maps.empty()) return refuse(RAD_E_NOTFOUND, "the name map has no entry for it");
+    if (maps.front()->mode == RAD_MAP_PAD)
+        return resolve_pad(ck, *maps.front(), optional, out, why);
     if (maps.front()->mode == RAD_MAP_WNORM)
         return resolve_wnorm(ck, *maps.front(), optional, out, why);
     if (maps.front()->mode == RAD_MAP_TRANSPOSE || maps.front()->mode == RAD_MAP_EMA ||
@@ -3705,7 +3877,7 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
     switch (t.rad_dtype) {
         case RAD_F32:
             std::memcpy(out, (const float*)t.data + e, (size_t)n * 4);
-            return RAD_OK;
+            break;
         case RAD_BF16: {
             /* bf16 is the top half of an f32: a shift in a loop the compiler vectorises (the
              * per-element switch below does not). Most checkpoints are mostly bf16. */
@@ -3714,15 +3886,61 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
                 const uint32_t u = (uint32_t)q[i] << 16;
                 std::memcpy(out + i, &u, 4);
             }
-            return RAD_OK;
+            break;
         }
         case RAD_F16: case RAD_F8E4M3: case RAD_F8E5M2: case RAD_FP4E2M1:
         case RAD_I8: case RAD_U8: case RAD_I16: case RAD_I32: case RAD_U32: case RAD_U16:
             for (int64_t i = 0; i < n; ++i) out[i] = rad_load_f32(p, t.rad_dtype, e + i);
-            return RAD_OK;
+            break;
         default:
             return RAD_E_UNSUPPORTED;
     }
+    if (n > 0 && !t.loras.empty()) {
+        std::vector<float> Af, acc;
+        for (const LoraPatch& lp : t.loras) {
+            const int64_t K = lp.K;
+            const int64_t r = lp.a->shape[0];
+            const int64_t row_lo = e / K;
+            const int64_t row_hi = (e + n - 1) / K;
+            const int64_t col_lo = (row_lo == row_hi) ? (e % K) : 0;
+            const int64_t col_hi = (row_lo == row_hi) ? ((e + n - 1) % K + 1) : K;
+            const int64_t cw = col_hi - col_lo;
+            Af.resize((size_t)(r * cw));
+            for (int64_t j = 0; j < r; ++j)
+                for (int64_t c = 0; c < cw; ++c)
+                    Af[(size_t)(j * cw + c)] =
+                        rad_load_f32(lp.a->data, lp.a->dtype, j * K + col_lo + c);
+            acc.assign((size_t)cw, 0.0f);
+            for (int64_t row = row_lo; row <= row_hi; ++row) {
+                const int64_t r_start = row * K;
+                const int64_t e0 = std::max(e, r_start);
+                const int64_t e1 = std::min(e + n, r_start + K);
+                const int64_t c0 = e0 - r_start;
+                const int64_t c1 = e1 - r_start;
+                const int64_t cnt = c1 - c0;
+                const int64_t out_off = e0 - e;
+                for (int64_t j = 0; j < r; ++j) {
+                    const float b = lp.scale * rad_load_f32(lp.b->data, lp.b->dtype,
+                                                            (lp.b_row_off + row) * r + j);
+                    if (b == 0.f) continue;
+                    const float* ar = Af.data() + (size_t)j * (size_t)cw + (size_t)(c0 - col_lo);
+                    for (int64_t c = 0; c < cnt; ++c) acc[(size_t)c] += b * ar[c];
+                }
+                for (int64_t c = 0; c < cnt; ++c) {
+                    const float v = out[out_off + c] + acc[(size_t)c];
+                    if (t.rad_dtype == RAD_F32) {
+                        out[out_off + c] = v;
+                    } else {
+                        uint8_t tmp[4];
+                        rad_store_f32(tmp, t.rad_dtype, 0, v);
+                        out[out_off + c] = rad_load_f32(tmp, t.rad_dtype, 0);
+                    }
+                    acc[(size_t)c] = 0.0f;
+                }
+            }
+        }
+    }
+    return RAD_OK;
 }
 
 }  /* namespace */
@@ -3740,6 +3958,34 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                                          "it is kept as it is and has no f32 view here");
     if (!w.derived.empty()) {
         std::memcpy(out, w.derived.data() + r0 * w.cols, (size_t)(nr * w.cols) * sizeof(float));
+        return RAD_OK;
+    }
+    if (w.padded) {
+        const SrcTensor& a = *w.pieces[0];
+        const int d = w.concat_dim;
+        int64_t inner = 1;
+        for (uint32_t i = (uint32_t)d + 1; i < w.rank; ++i) inner *= w.shape[i];
+        const int64_t valid_inner = a.shape[(size_t)d] * inner;
+        const int64_t total_inner = w.shape[(size_t)d] * inner;
+        int64_t pos = r0 * w.cols;
+        const int64_t end = (r0 + nr) * w.cols;
+        int64_t at = 0;
+        while (pos < end) {
+            const int64_t o = pos / total_inner;
+            const int64_t rem = pos % total_inner;
+            if (rem < valid_inner) {
+                const int64_t run = std::min<int64_t>(end - pos, valid_inner - rem);
+                if (piece_f32(a, o * valid_inner + rem, run, out + at) < 0)
+                    return refuse(RAD_E_FORMAT, "'" + a.name + "' cannot be read as f32");
+                pos += run;
+                at += run;
+            } else {
+                const int64_t run = std::min<int64_t>(end - pos, total_inner - rem);
+                std::fill_n(out + at, (size_t)run, 0.0f);
+                pos += run;
+                at += run;
+            }
+        }
         return RAD_OK;
     }
     if (w.wnorm) {
@@ -4398,15 +4644,61 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         }
         return RAD_OK;
     }
+    if (k == 0 && w.padded) {
+        const SrcTensor& a = *w.pieces[0];
+        const int d = w.concat_dim;
+        int64_t inner = 1;
+        for (uint32_t i = (uint32_t)d + 1; i < w.rank; ++i) inner *= w.shape[i];
+        const int64_t valid_inner = a.shape[(size_t)d] * inner;
+        const int64_t total_inner = w.shape[(size_t)d] * inner;
+        int64_t pos = r0 * pc;
+        const int64_t end = (r0 + nr) * pc;
+        std::vector<float> fbuf;
+        while (pos < end) {
+            const int64_t idx = pos / total_inner;
+            const int64_t rem = pos % total_inner;
+            if (rem < valid_inner) {
+                const int64_t run = std::min<int64_t>(end - pos, valid_inner - rem);
+                if (a.loras.empty()) {
+                    std::memcpy(o, (const uint8_t*)a.data + (idx * valid_inner + rem) * eb,
+                                (size_t)(run * eb));
+                } else {
+                    if (a.rad_dtype != dt) return RAD_E_UNSUPPORTED;
+                    fbuf.resize((size_t)run);
+                    const int rc = piece_f32(a, idx * valid_inner + rem, run, fbuf.data());
+                    if (rc != RAD_OK) return rc;
+                    for (int64_t i = 0; i < run; ++i) rad_store_f32(o, dt, i, fbuf[(size_t)i]);
+                }
+                o += run * eb;
+                pos += run;
+            } else {
+                const int64_t run = std::min<int64_t>(end - pos, total_inner - rem);
+                std::memset(o, 0, (size_t)(run * eb));
+                o += run * eb;
+                pos += run;
+            }
+        }
+        return RAD_OK;
+    }
     if (k == 0) {
         /* Codes: the pieces joined, bytes as stored. Sub-byte codes (MXFP4) join along rows of even
          * width, so every run is byte-aligned. */
         const int64_t bits = rad_dtype_bits(dt);
         Joined j;
         j.init(src, w.concat_dim);
+        std::vector<float> fbuf;
         return j.walk(r0 * pc, (r0 + nr) * pc, [&](int p, int64_t e, int64_t n) {
             if ((e * bits) % 8 || (n * bits) % 8) return (int)RAD_E_SHAPE;
-            std::memcpy(o, (const uint8_t*)src[(size_t)p]->data + e * bits / 8, (size_t)(n * bits / 8));
+            const SrcTensor* s = src[(size_t)p];
+            if (s->loras.empty()) {
+                std::memcpy(o, (const uint8_t*)s->data + e * bits / 8, (size_t)(n * bits / 8));
+            } else {
+                if (s->rad_dtype != dt) return (int)RAD_E_UNSUPPORTED;
+                fbuf.resize((size_t)n);
+                const int rc = piece_f32(*s, e, n, fbuf.data());
+                if (rc != RAD_OK) return rc;
+                for (int64_t i = 0; i < n; ++i) rad_store_f32(o, dt, i, fbuf[(size_t)i]);
+            }
             o += n * bits / 8;
             return (int)RAD_OK;
         });

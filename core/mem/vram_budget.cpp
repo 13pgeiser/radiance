@@ -253,14 +253,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     }
 
     /* ---- the static weights come off the top, as a floor ------------------------------------ */
+    const int64_t want_statics = b.statics;
     b.statics = std::min(b.statics, b.claimable);
-    if (b.statics >= b.claimable && b.claimable > 0) {
+    if (want_statics >= b.claimable && b.claimable > 0) {
         /* Not fatal: the planner demotes what does not fit and the model serves slowly. Warn so
          * the slowdown is explained at startup. */
         if (log) RAD_WARN("the static (non-expert) weights alone want %s of the %s this card can "
                           "give, so every expert streams from host memory and the KV cache gets "
                           "nothing; use more cards or a smaller --max-num-batched-tokens",
-                          humanb(b.statics).c_str(), humanb(b.claimable).c_str());
+                          humanb(want_statics).c_str(), humanb(b.claimable).c_str());
     }
     /* An explicit --placement layer_offload keeps one --max-model-len sequence's cache ahead of the
      * static weights: the planner spills the layers that no longer fit to the pinned host pool and
@@ -418,6 +419,11 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * whole MiB a pool short of its own context. */
     if (b.kv_ceiling > 0 && b.kv >= b.kv_ceiling && cfg.vram_kv_mib * kMiB < b.kv_ceiling)
         cfg.vram_kv_mib = to_mib_up(b.kv_ceiling);
+    /* A model with no KV groups (image/video generator in joint layout) still needs a 1 MiB KV
+     * pool from headroom, since Pools::configure treats 0 MiB as an unresolved split and
+     * KVManager::carve_into requires budget_bytes > fixed (0). */
+    if (kv_one == 0 && b.kv_ceiling == 0 && cfg.vram_kv_mib <= 0)
+        cfg.vram_kv_mib = 1;
 
     /* The report: every term in the order spent. `unclaimed` includes what to_mib truncated,
      * which stays beside the headroom. */
@@ -523,7 +529,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     /* Resident weights that fill everything the card gives after the arena leave the cache
      * nothing; with experts the planner streams them instead, so this is a model whose fixed
      * weights alone fill the card. */
-    if (cfg.vram_kv_mib <= 0 && kv_one > 0) {
+    if (cfg.vram_kv_mib <= 0 && (kv_one > 0 || (b.kv_ceiling > 0 && b.statics >= b.claimable))) {
         b.report += fmt(
             "The KV cache gets nothing: the static weights take all %s the card can give after the "
             "activation arena (%s) and the fixed costs. Keep fewer weights on the card (--placement "

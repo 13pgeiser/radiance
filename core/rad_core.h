@@ -298,6 +298,10 @@ struct OpInfo {
      * follow): recorded unresolved and never handed to the plugin, so it is never issued and the
      * reference-kernel gate does not count it. */
     bool                  lora_declined = false;
+    /* Any declared buffer read or written by this op lives in RAD_DOMAIN_DEVICE (the card's
+     * arena). On a GPU, a RAD_DOMAIN_HOST kernel cannot dereference device pointers, so the
+     * planner must not place this op's weights on Site::Host. */
+    bool                  device_bufs = false;
 };
 
 struct KVGroupInfo {

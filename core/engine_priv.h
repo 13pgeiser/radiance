@@ -81,6 +81,7 @@ struct Engine::Rank {
      * container into one of the mover's two file buffers before the layer's first expert op, on
      * every pass. With both stagers in use, the chain hands each the passes it armed for. */
     FileStager  fstager;
+    LayerStager lstager;
     StagerChain stagers;
     Ctx       ctx;
     Sampler   sampler;          /* one per rank: each samples its own vocab shard (spec §9) */

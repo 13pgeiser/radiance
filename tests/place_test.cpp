@@ -4695,4 +4695,427 @@ TEST(file_stage_reserve_budgets_zero_region_and_vram_floor_for_non_routed) {
     CHECK_EQ(file_stage_vram(dense), 0);
 }
 
+TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
+    Fixture f;
+    constexpr int kLayers = 6;
+    build_dense(f, kLayers, 1 * MiB, /*host_kernel=*/false);
+
+    int64_t off = 4 * (int64_t)RAD_ALIGN_UNIT;
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        WeightInfo& wi = f.prog.weights[w];
+        wi.stored_bytes = wi.logical_bytes;
+        wi.file_offset = (uint64_t)off;
+        off = align_up(off + wi.stored_bytes, RAD_ALIGN_UNIT);
+    }
+    std::vector<uint8_t> img((size_t)off);
+    for (int64_t i = 0; i < off; ++i) img[(size_t)i] = container_byte(i);
+    const std::string path = own_file("place_test_layer_stager.rad");
+    struct FileGuard {
+        std::string p;
+        ~FileGuard() { std::remove(p.c_str()); }
+    } guard{path};
+    {
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        REQUIRE(fp != nullptr);
+        CHECK_EQ(std::fwrite(img.data(), 1, img.size(), fp), img.size());
+        std::fclose(fp);
+    }
+    {
+        DirectFile probe;
+        if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
+            std::printf("  SKIP the working directory has no O_DIRECT\n");
+            return;
+        }
+    }
+
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.vram_weights_mib = 5;   /* 1 MiB model + 2 MiB stage ring + 2 MiB VRAM layers -> 4 spilled */
+    c.host_pool_mib = 5;      /* 4 MiB file_stage_reserve + 1 MiB HostPinned -> 1 pinned, 3 SSD */
+    c.weights_disk_tier = true;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    Plan p;
+    REQUIRE_EQ(Planner(in).plan(&p), RAD_OK);
+    CHECK(p.fits());
+
+    int n_pinned = 0, n_ssd = 0;
+    std::vector<int32_t> staged_layers;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.layer < 0 || mu.site != Site::DeviceStaged) continue;
+        staged_layers.push_back(mu.layer);
+        if (mu.tier == Tier::HostPinned) ++n_pinned;
+        if (mu.tier == Tier::SSD) ++n_ssd;
+    }
+    REQUIRE(n_pinned >= 1);
+    REQUIRE(n_ssd >= 2);
+
+    Mover m;
+    MoverConfig mc;
+    mc.container_path = path;
+    REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    /* Populate the HostPinned layer's home buffer and record initial residency pointers. */
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        const WeightSlot* sl = m.residency()->lookup(w);
+        home[w] = sl ? sl->ptr : nullptr;
+        if (p.weight[w].tier == Tier::HostPinned && home[w]) {
+            const WeightInfo& wi = f.prog.weights[w];
+            std::memcpy(home[w], img.data() + wi.file_offset, (size_t)wi.stored_bytes);
+        }
+    }
+
+    LayerStager ls;
+    REQUIRE_EQ(ls.init(f.prog, p, &m), RAD_OK);
+    REQUIRE(ls.enabled());
+    CHECK_EQ(ls.n_layers(), staged_layers.size());
+
+    /* Two full passes over ops 0..kLayers (op 0 = embed, op l+1 = layer l gemm). */
+    for (int pass = 0; pass < 2; ++pass) {
+        RadBatch b{};
+        b.n_tok = 16;
+        b.gen = 2; /* denoise-like pass */
+        CHECK(ls.begin_pass(&b));
+        for (int32_t h = 0; h <= kLayers; ++h) {
+            bool resync = false;
+            CHECK_OK(ls.before_op(h, compute, &resync));
+            if (h > 0) {
+                const int32_t l = h - 1;
+                const rad_weight w = f.prog.ops[(size_t)h].weights.front();
+                const WeightSlot* sl = m.residency()->lookup(w);
+                REQUIRE(sl != nullptr);
+                CHECK(sl->ptr != nullptr);
+                if (p.weight[w].site == Site::DeviceStaged) {
+                    CHECK(sl->ptr != home[w]);
+                    CHECK(sl->ready == nullptr);
+                    CHECK(published_matches(m, f.prog, w, img, compute));
+                    /* Earlier staged layers must have been restored to their home addresses. */
+                    for (int32_t prev : staged_layers) {
+                        if (prev >= l) continue;
+                        const rad_weight pw = f.prog.ops[(size_t)(prev + 1)].weights.front();
+                        CHECK(m.residency()->lookup(pw)->ptr == home[pw]);
+                    }
+                }
+            }
+            CHECK_OK(ls.after_op(h, compute));
+        }
+        CHECK_OK(ls.end_pass(compute));
+        for (int32_t l : staged_layers) {
+            const rad_weight w = f.prog.ops[(size_t)(l + 1)].weights.front();
+            CHECK(m.residency()->lookup(w)->ptr == home[w]);
+        }
+    }
+
+    /* A pass that never touches staged layers (e.g. cond-like) skips prefetching on repeat. */
+    {
+        RadBatch b{};
+        b.n_tok = 16;
+        b.gen = 1;
+        CHECK(ls.begin_pass(&b));
+        bool resync = false;
+        CHECK_OK(ls.before_op(0, compute, &resync));
+        CHECK_OK(ls.after_op(0, compute));
+        CHECK_OK(ls.end_pass(compute));
+        const uint64_t reads_after_first = m.stats().ssd_reads;
+
+        CHECK(ls.begin_pass(&b));
+        CHECK_OK(ls.before_op(0, compute, &resync));
+        CHECK(!resync);
+        CHECK_OK(ls.after_op(0, compute));
+        CHECK_OK(ls.end_pass(compute));
+        CHECK_EQ(m.stats().ssd_reads, reads_after_first);
+    }
+
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    rad_stream_destroy(compute);
+}
+
+TEST(layer_offload_stages_layers_with_device_buffers_even_when_host_kernel_exists) {
+    Fixture f;
+    build_dense(f, 8, 1 * MiB, /*host_kernel=*/true);
+    for (OpInfo& o : f.prog.ops) o.device_bufs = true;
+
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.vram_weights_mib = 5;
+    c.host_pool_mib = 64;
+
+    {
+        PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+        in.host_backend = false;
+        Plan p;
+        CHECK_OK(Planner(in).plan(&p));
+        CHECK(p.host_runs.empty());
+        for (const MoveUnit& mu : p.units) {
+            if (mu.layer < 0) continue;
+            if (mu.site != Site::Device) {
+                CHECK(mu.site == Site::DeviceStaged);
+                CHECK(mu.tier == Tier::HostPinned);
+            }
+        }
+    }
+
+    {
+        PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+        in.host_backend = true;
+        Plan p;
+        CHECK_OK(Planner(in).plan(&p));
+        CHECK_EQ((int)p.host_runs.size(), 1);
+        for (const MoveUnit& mu : p.units) {
+            if (mu.layer >= 4) {
+                CHECK(mu.site == Site::Host);
+                CHECK(mu.tier == Tier::HostPageable);
+            }
+        }
+    }
+}
+
+TEST(layer_stager_does_not_alias_dynamic_slab_slots) {
+    /* A dynamic plan where movable experts and dense Site::DeviceStaged layers share one slab
+     * class. Dynamic promotions out of cp.slab must never take the staging slots reserved for
+     * LayerStager, and staging dense layers must never clobber live resident or promoted weights. */
+    constexpr int64_t kUnitBytes = 256 * 1024;
+    constexpr int kDenseLayers = 4;
+    constexpr int kExperts = 5;
+
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 64 * 1024, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> dense_w, exp_w;
+    for (int l = 0; l < kDenseLayers; ++l) {
+        const rad_weight w = f.weight("blk." + std::to_string(l) + ".dense.weight", kUnitBytes,
+                                      RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("gemm", {w}, false);
+        dense_w.push_back(w);
+    }
+    for (int e = 0; e < kExperts; ++e) {
+        const rad_weight w = f.weight("blk.4.exp." + std::to_string(e) + ".weight", kUnitBytes,
+                                      RAD_ACCESS_CONDITIONAL, 4, e);
+        f.op("moe_gemm", {w}, false);
+        exp_w.push_back(w);
+    }
+
+    Plan p;
+    p.dynamic = true;
+    p.weight.resize(f.prog.weights.size());
+    SlabClass sc;
+    sc.name = "shared";
+    sc.stride = align_up(kUnitBytes, RAD_ALIGN_UNIT);
+    sc.n_slots = 2;   /* experts 0, 1 resident */
+    sc.n_shadow = 2;  /* 2 shadow slots for dynamic promotions */
+    sc.n_stage = 2;   /* 2 staging slots reserved exclusively for LayerStager */
+    sc.movable = true;
+    p.classes.push_back(sc);
+
+    auto add_unit = [&](rad_weight w, int32_t layer, int32_t expert, uint32_t access, Tier tier,
+                        Site site, bool movable, int32_t klass, int32_t slot,
+                        int32_t op) -> int32_t {
+        const int32_t id = (int32_t)p.units.size();
+        MoveUnit mu;
+        mu.layer = layer;
+        mu.expert = expert;
+        mu.access = access;
+        mu.weights = {w};
+        mu.offset = {0};
+        mu.bytes = f.prog.weights[w].logical_bytes;
+        mu.tier = tier;
+        mu.site = site;
+        mu.movable = movable;
+        mu.slab_class = klass;
+        mu.slab_slot = slot;
+        mu.first_use_op = op;
+        mu.last_use_op = op;
+        p.units.push_back(mu);
+        p.weight[w] = {tier, site, id};
+        return id;
+    };
+
+    add_unit(emb, -1, -1, RAD_ACCESS_VOCAB, Tier::VRAM, Site::Device, false, -1, -1, 0);
+    for (int l = 0; l < kDenseLayers; ++l)
+        add_unit(dense_w[(size_t)l], l, -1, RAD_ACCESS_PER_TOKEN, Tier::HostPinned,
+                 Site::DeviceStaged, false, 0, -1, 1 + l);
+    std::vector<int32_t> exp_u;
+    for (int e = 0; e < kExperts; ++e) {
+        const bool res = e < 2;
+        exp_u.push_back(add_unit(exp_w[(size_t)e], 4, e, RAD_ACCESS_CONDITIONAL,
+                                 res ? Tier::VRAM : Tier::HostPinned, Site::Device, true, 0,
+                                 res ? e : -1, 1 + kDenseLayers + e));
+    }
+
+    Mover m;
+    MoverConfig mc;
+    REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    /* Fill every unit with a distinct byte tag. */
+    auto write_unit = [&](rad_weight w, uint8_t tag) {
+        const WeightSlot* sl = m.residency()->lookup(w);
+        REQUIRE(sl != nullptr && sl->ptr != nullptr);
+        std::vector<uint8_t> buf((size_t)kUnitBytes, tag);
+        if (p.weight[w].tier == Tier::VRAM) {
+            CHECK_OK(rad_memcpy_async(sl->ptr, buf.data(), kUnitBytes, compute));
+            CHECK_OK(rad_stream_sync(compute));
+        } else {
+            std::memcpy(sl->ptr, buf.data(), (size_t)kUnitBytes);
+        }
+    };
+    for (int l = 0; l < kDenseLayers; ++l) write_unit(dense_w[(size_t)l], (uint8_t)(0xA0 + l));
+    for (int e = 0; e < kExperts; ++e)     write_unit(exp_w[(size_t)e],   (uint8_t)(0x10 + e));
+    CHECK_OK(rad_stream_sync(compute));
+
+    LayerStager ls;
+    REQUIRE_EQ(ls.init(f.prog, p, &m), RAD_OK);
+    REQUIRE(ls.enabled());
+    CHECK_EQ(ls.n_layers(), (size_t)kDenseLayers);
+
+    /* Exhaust the 2 shadow slots in cp.slab via dynamic promotions; a 3rd promotion must fail
+     * with RAD_E_FULL rather than stealing either of LayerStager's 2 reserved staging slots. */
+    CHECK_OK(m.begin_dispatch(0, nullptr));
+    CHECK_OK(m.issue(Swap{exp_u[2], -1}, nullptr));
+    CHECK_OK(m.issue(Swap{exp_u[3], -1}, nullptr));
+    CHECK_EQ(m.issue(Swap{exp_u[4], -1}, nullptr), (int)RAD_E_FULL);
+
+    /* Wait until both promoted experts have landed in VRAM. */
+    ComputeWork work;
+    for (int d = 1; d <= 16; ++d) {
+        CHECK_OK(m.begin_dispatch(d, nullptr));
+        work.run(compute);
+        if (m.residency()->lookup(exp_w[2])->ready == nullptr &&
+            m.residency()->lookup(exp_w[3])->ready == nullptr)
+            break;
+    }
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+
+    std::vector<void*> live_ptrs;
+    for (int e = 0; e < 4; ++e) {
+        const WeightSlot* sl = m.residency()->lookup(exp_w[(size_t)e]);
+        REQUIRE(sl != nullptr && sl->ptr != nullptr);
+        live_ptrs.push_back(sl->ptr);
+    }
+
+    /* Stream all 4 dense layers through LayerStager and verify zero pointer collisions with live
+     * VRAM experts, and correct staged bytes. */
+    RadBatch b{};
+    b.n_tok = 4;
+    b.gen = 1;
+    CHECK(ls.begin_pass(&b));
+    std::vector<uint8_t> readback((size_t)kUnitBytes);
+    for (int32_t h = 0; h <= kDenseLayers; ++h) {
+        bool resync = false;
+        CHECK_OK(ls.before_op(h, compute, &resync));
+        if (h > 0) {
+            const int l = h - 1;
+            const WeightSlot* sl = m.residency()->lookup(dense_w[(size_t)l]);
+            REQUIRE(sl != nullptr && sl->ptr != nullptr);
+            for (void* lp : live_ptrs) CHECK(sl->ptr != lp);
+            CHECK_OK(rad_memcpy_async(readback.data(), sl->ptr, kUnitBytes, compute));
+            CHECK_OK(rad_stream_sync(compute));
+            const uint8_t want = (uint8_t)(0xA0 + l);
+            CHECK_EQ(readback.front(), want);
+            CHECK_EQ(readback.back(), want);
+        }
+        CHECK_OK(ls.after_op(h, compute));
+    }
+    CHECK_OK(ls.end_pass(compute));
+
+    /* All 4 live experts (2 resident + 2 dynamically promoted) must be completely untouched. */
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    for (int e = 0; e < 4; ++e) {
+        const WeightSlot* sl = m.residency()->lookup(exp_w[(size_t)e]);
+        CHECK_EQ(sl->ptr, live_ptrs[(size_t)e]);
+        CHECK_OK(rad_memcpy_async(readback.data(), sl->ptr, kUnitBytes, compute));
+        CHECK_OK(rad_stream_sync(compute));
+        const uint8_t want = (uint8_t)(0x10 + e);
+        CHECK_EQ(readback.front(), want);
+        CHECK_EQ(readback.back(), want);
+    }
+
+    rad_stream_destroy(compute);
+}
+
+TEST(layer_stager_rolls_back_earlier_units_on_partial_start_failure) {
+    /* A multi-unit dense layer where unit 0 stages from HostPinned (succeeds) and unit 1 has no
+     * host/SSD staging source (Tier::VRAM -> resolve_stage_source returns RAD_E_STATE).
+     * LayerStager::start must republish unit 0 back to its home address and leave holds_[b] clean. */
+    constexpr int64_t kUnitBytes = 256 * 1024;
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 64 * 1024, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    const rad_weight w0 = f.weight("blk.0.part0.weight", kUnitBytes, RAD_ACCESS_PER_TOKEN, 0, -1);
+    const rad_weight w1 = f.weight("blk.0.part1.weight", kUnitBytes, RAD_ACCESS_PER_TOKEN, 0, -1);
+    f.op("gemm0", {w0}, false);
+    f.op("gemm1", {w1}, false);
+
+    Plan p;
+    p.dynamic = false;
+    p.weight.resize(f.prog.weights.size());
+    SlabClass sc;
+    sc.name = "dense";
+    sc.stride = align_up(kUnitBytes, RAD_ALIGN_UNIT);
+    sc.n_stage = 2;
+    p.classes.push_back(sc);
+
+    auto add_unit = [&](rad_weight w, int32_t layer, uint32_t access, Tier tier, Site site,
+                        int32_t klass, int32_t op) {
+        const int32_t id = (int32_t)p.units.size();
+        MoveUnit mu;
+        mu.layer = layer;
+        mu.expert = -1;
+        mu.access = access;
+        mu.weights = {w};
+        mu.offset = {0};
+        mu.bytes = f.prog.weights[w].logical_bytes;
+        mu.tier = tier;
+        mu.site = site;
+        mu.slab_class = klass;
+        mu.first_use_op = op;
+        mu.last_use_op = op;
+        p.units.push_back(mu);
+        p.weight[w] = {tier, site, id};
+    };
+    add_unit(emb, -1, RAD_ACCESS_VOCAB, Tier::VRAM, Site::Device, -1, 0);
+    add_unit(w0, 0, RAD_ACCESS_PER_TOKEN, Tier::HostPinned, Site::DeviceStaged, 0, 1);
+    add_unit(w1, 0, RAD_ACCESS_PER_TOKEN, Tier::VRAM, Site::DeviceStaged, 0, 2);
+
+    Mover m;
+    MoverConfig mc;
+    REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    void* const home_w0 = m.residency()->lookup(w0)->ptr;
+    REQUIRE(home_w0 != nullptr);
+
+    LayerStager ls;
+    REQUIRE_EQ(ls.init(f.prog, p, &m), RAD_OK);
+    REQUIRE(ls.enabled());
+    CHECK_EQ(ls.n_layers(), (size_t)1);
+
+    RadBatch b{};
+    b.n_tok = 4;
+    b.gen = 1;
+    CHECK(ls.begin_pass(&b));
+    bool resync = false;
+    /* Op 0 triggers read-ahead start() of layer 0: unit 0 succeeds, unit 1 fails -> rollback. */
+    CHECK_EQ(ls.before_op(0, compute, &resync), (int)RAD_E_STATE);
+    CHECK(resync);
+    CHECK_EQ(m.residency()->lookup(w0)->ptr, home_w0);
+    /* holds_[0] stayed -1, so end_pass succeeds cleanly and leaves home_w0 intact. */
+    CHECK_OK(ls.end_pass(compute));
+    CHECK_EQ(m.residency()->lookup(w0)->ptr, home_w0);
+
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    rad_stream_destroy(compute);
+}
+
 RAD_TEST_MAIN()

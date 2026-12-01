@@ -694,7 +694,7 @@ int rad_op_declared(RadBuilder* b, const char* op);
  * that knows both sides, and rad-convert reads the map from it (spec §2.4). */
 enum { RAD_MAP_COPY = 0, RAD_MAP_CONCAT = 1, RAD_MAP_WNORM = 2, RAD_MAP_ROWS = 3,
        RAD_MAP_TRANSPOSE = 4, RAD_MAP_EMA = 5, RAD_MAP_TAP = 6, RAD_MAP_COLS = 7,
-       RAD_MAP_MUL = 8 };
+       RAD_MAP_MUL = 8, RAD_MAP_PAD = 9 };
 
 typedef struct RadNameMap {
     const char* declared;        /* the name given to rad_decl_weight */
@@ -759,6 +759,10 @@ typedef struct RadNameMap {
  * checkpoint ships as two factors that the model only ever multiplies (DeepSeek-V4.1's Engram gate,
  * q_weight * k_weight, which llama.cpp's converter folds into one engram_gate the same way). Two
  * bf16 factors multiply exactly in f32.
+ *
+ * RAD_MAP_PAD zero-pads plain unscaled src[0] at the tail of dimension `concat_dim` up to
+ * extent `src_rows[0]` (`>= src_shape[concat_dim]`), supporting rank 1..RAD_MAX_RANK (e.g.
+ * padding 3420 -> 3424 on 1-D biases and 2-D weights so GEMM alignment holds).
  *
  * TRANSPOSE, EMA, TAP, COLS and MUL are computed at convert in f32, like WNORM, and stored as the
  * recipe says. */
