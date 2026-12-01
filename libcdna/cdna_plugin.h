@@ -109,6 +109,7 @@ int cdna_shape_conv2d_nhwc(const RadParam*, int, int, RadOpdDesc*);
 /* cdna_attn_cross.hip */
 int cdna_rad_attn_cross(const RadArgs*, RadStream);
 int cdna_rad_attn_dense_mfma(const RadArgs*, RadStream);
+int cdna_rad_attn_prefix_self(const RadArgs*, RadStream);
 
 /* cdna_lora.hip */
 int cdna_rad_lora_shrink   (const RadArgs*, RadStream);

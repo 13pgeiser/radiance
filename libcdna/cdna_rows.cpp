@@ -85,7 +85,7 @@ static const RadConstraint cGdnConvRecurrent[] = {
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
 static const RadConstraint cGemmNtBias[]    = { C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1) };
 static const RadConstraint cAttnDenseBf16[] = {
-    C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 512), C_GE("gqa", 1)
+    C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 1152), C_GE("gqa", 1)
 };
 static const RadConstraint cQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 4)
@@ -333,6 +333,8 @@ static const RadConstraint cLoraExpand[] = {
     C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16 f16 f32")
 };
 
+static const RadConstraint cAttnPS[]      = { C_GE("head_dim", 64), C_LE("head_dim", 128), C_DIV("head_dim", 64), C_GE("gqa", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16") };
+
 /* ================================================================== the rows */
 
 static const RadKernelInfo kKernels[] = {
@@ -526,6 +528,12 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,
       ROW(cAttnDenseBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_attn_dense_mfma, nullptr, nullptr, nullptr, cdna_shape_attn_dense },
+    { "attn_prefix_self", "attn_prefix_self", "attn",
+      "MFMA flash attention over a paged prefix plus the step's own rows (Qwen-Image's DiT)",
+      "head_dim 64 or 128, any gqa, causal or not; qk bf16 or i8; no descales, pv bf16",
+      "bf16 q, k, v, cache and out; i8 own-key codes, f32 scales; f16 MFMA, f32 softmax",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnPS), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_prefix_self, nullptr, nullptr, nullptr, nullptr },
     { "conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
       "an image convolution as an implicit GEMM on the bf16 MFMA over (tap, cin), the weight read as "
       "stored ([cout][cin][k][k]); nearest-2x upsampling, same/down/causal padding and stride folded "

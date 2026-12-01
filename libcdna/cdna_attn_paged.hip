@@ -913,10 +913,11 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
 }
 
 /* ---- attn_dense: unpaged varlen attention over cu_seqlens segments (vision & encoder towers) -- */
-constexpr int kDenseMaxHDP = 512;
-constexpr int kDenseTile   = 16;
+/* Keys a tile: 16 up to head_dim 512; 8 above, so K and V of 1152-wide heads (a VAE's one-head
+ * mid-block attention) fit LDS (2 * 8 * 1152 * 2 = 36 KiB). */
+constexpr int kDenseMaxHDP = 1152;
 
-template <int HDP>
+template <int HDP, int kDenseTile = (HDP <= 512 ? 16 : 8)>
 __global__ void __launch_bounds__(kNThreads)
 attn_dense_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                   const uint16_t* __restrict__ v, const int32_t* __restrict__ cu,
@@ -924,7 +925,7 @@ attn_dense_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k
                   long long q_ld, long long k_ld, long long v_ld, long long o_ld,
                   float scale, int causal, int window, int wright, int block_sz, int cdiv)
 {
-    constexpr int NC = HDP / 128;   /* 1..4 chunks of 4 elements per 32-lane subwave */
+    constexpr int NC = HDP / 128;   /* chunks of 4 elements per 32-lane subwave */
     __shared__ uint16_t sK[kDenseTile][HDP];
     __shared__ uint16_t sV[kDenseTile][HDP];
 
@@ -1122,7 +1123,9 @@ extern "C" int cdna_rad_attn_dense(const RadArgs* a, RadStream stream)
                  (int)wright, (int)block_s, (int)cdiv)
     if      (head_dim <= 128) LAUNCH_DENSE(128);
     else if (head_dim <= 256) LAUNCH_DENSE(256);
-    else                      LAUNCH_DENSE(512);
+    else if (head_dim <= 512) LAUNCH_DENSE(512);
+    else if (head_dim <= 768) LAUNCH_DENSE(768);
+    else                      LAUNCH_DENSE(1152);
 #undef LAUNCH_DENSE
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
