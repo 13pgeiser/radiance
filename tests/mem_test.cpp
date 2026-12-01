@@ -624,6 +624,60 @@ TEST(an_uneven_world_leaves_the_prefill_ring_to_each_rank) {
     CHECK(!a.stage_per_rank);
 }
 
+/* An uneven world whose cache lends keeps the common ring when the cache can pay for it and the
+ * per-rank path would refuse a rank: both ranks sit at the host pool's floor, so their overflow
+ * fills the pool and it has no room for the experts a rank's own ring would displace. Here the
+ * second rank plans two MiB less arena, as Flash-Next's does at two ranks, and the split is the
+ * even world's, ring included, paid by the cache. */
+TEST(an_uneven_world_at_the_host_pool_floor_keeps_the_common_prefill_ring) {
+    VramFacts f = big_moe_facts();
+    f.lends = true;
+    f.kv_one = 64LL << 20;
+    f.expert_floor = 16LL << 30;               /* the host pool takes 24 of the 40 */
+    f.expert_layer_max = 2LL << 30;
+    VramFacts g = f;
+    g.arena -= 2LL << 20;
+    Config cu = derive_config(), ce = derive_config();
+    cu.placement = ce.placement = "expert_tiered";
+    cu.host_pool_mib = ce.host_pool_mib = 24 * 1024;
+    VramBudget uneven, even;
+    CHECK_OK(vram_budget_resolve(cu, { f, g }, &uneven));
+    CHECK_OK(vram_budget_resolve(ce, { f, f }, &even));
+    CHECK(!uneven.stage_per_rank);
+    CHECK(uneven.stage > 0);
+    CHECK_EQ(uneven.experts, uneven.expert_floor);
+    CHECK_EQ(uneven.experts + uneven.kv + uneven.stage, uneven.elastic);
+    CHECK(uneven.report.find("out of the cache") != std::string::npos);
+    CHECK_EQ(uneven.stage, even.stage);
+    CHECK_EQ(uneven.kv, even.kv);
+    CHECK_EQ(cu.vram_weights_mib, ce.vram_weights_mib);
+    CHECK_EQ(cu.vram_kv_mib, ce.vram_kv_mib);
+}
+
+/* The same lending cache beside a rank that holds every expert on the card: that rank has no
+ * overflow, so the pool has room for the other ranks' rings and they are sized per rank, out of
+ * the experts, with the cache left whole. */
+TEST(an_uneven_world_with_host_pool_room_still_sizes_the_prefill_ring_per_rank) {
+    VramFacts dear = big_moe_facts();
+    dear.lends = true;
+    dear.kv_one = 64LL << 20;
+    dear.expert_floor = 16LL << 30;
+    dear.expert_layer_max = 2LL << 30;
+    VramFacts zero = dear;
+    zero.experts = 8LL << 30;                  /* all of them within the common weights pool */
+    zero.expert_floor = 0;
+    zero.expert_layer_max = 1LL << 30;
+    zero.arena = 32LL << 20;
+    Config c = derive_config();
+    c.placement = "expert_tiered";
+    c.host_pool_mib = 24 * 1024;
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { dear, dear, zero }, &b));
+    CHECK(b.stage_per_rank);
+    CHECK_EQ(b.stage, 0ll);
+    CHECK_EQ(b.experts, b.expert_floor);
+}
+
 /* One rank's ring against its own pools: none with every expert resident; with experts off the
  * card, two buffers of a layer's share of them, paid from its expert residency in whole MiB, and
  * only while the host pool has room for the experts it displaces. */
