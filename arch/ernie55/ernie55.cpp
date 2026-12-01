@@ -173,9 +173,9 @@ static int block_wires(RadBuilder* b, Model& m) {
     m.dw.out = m.y;
     m.fw.in = m.act;
     m.fw.out = m.y;
+    RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, m.hca_cfg, &m.hw));
+    RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &m.dw));
     if (!g.attn_zero) {
-        RAD_ARCH_TRY(ErnieHca::declare_wire(b, nm, g, m.hca_cfg, &m.hw));
-        RAD_ARCH_TRY(ErnieDsa::declare_wire(b, nm, g, &m.dw));
         RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &m.fw));
     }
     m.mw.in = m.act;
@@ -679,6 +679,8 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
     g.kv_dtype = "bf16";
     g.wire_exact = !ctx->tp_wire_lossy;
     g.wire_min_bytes = ctx->tp_wire_min_bytes;
+    g.trunk_shard = (ctx->calib_dir && *ctx->calib_dir) ? 0 : ctx->trunk_shard;
+    g.attn_shard  = (ctx->calib_dir && *ctx->calib_dir) ? 0 : ctx->attn_shard;
     g.i8_group = RAD_I8_GROUP_WIDE;
     return g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 || g.eps <= 0 ? RAD_E_INVAL : RAD_OK;
 }
@@ -819,7 +821,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         RAD_WEIGHTS(m.token)),
                  {}, { m.x });
     m.embed_ar = GlmTp::reduce(b, g, m.x, true);
-    if (g.attn_world < g.world) {
+    if (ErnieHca::split_of(g).out) {
         m.attn_ar = GlmTp::reduce(b, g, m.y, true);
         if (!m.attn_ar) return RAD_E_INVAL;
         if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
@@ -894,6 +896,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.attn_hc.read(c, T);
         if (m.zero_y) {
             RAD_ISSUE_N(c, m.zero_y, T, brows(m.y, T));
+            if (l.dsa)
+                l.sparse.step(c, batch);
+            else
+                l.hca.step(c, batch);
         } else {
             l.attn_nq.step(c, T, l.attn_gain, m.x, m.act);
             if (l.dsa)
@@ -970,6 +976,37 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* The trunk this plugin can shard: layers 1..n split their expert's intermediate, so a rank
+     * stops reading two thirds of its gate_up and down whole (IQ8R: a code a weight and a u8
+     * scale per 256 of K), and a sharded step answers for the partial sums with one exact
+     * 4096-wide bf16 all-reduce per MoE layer. fc2 stays whole -- its input is the latent every
+     * rank holds whole, and a quantised GEMM will not read a rank's columns of it -- and layer
+     * 0's dense MLP is already split over the attention ranks with its sum riding the collective
+     * the attention branch pays, so neither enters the trade. */
+    using F = ErnieFfnShape;
+    const int64_t moe_layers = meta->n_layers > 1 ? meta->n_layers - 1 : 0;
+    const int64_t weights = moe_layers * (2 * F::kSharedFF * F::kEmbd +   /* shared gate_up */
+                                          F::kEmbd * F::kSharedFF);        /* shared down */
+    out->trunk_shard_ok = moe_layers > 0 ? 1 : 0;
+    out->shard_bytes = weights + weights / F::kTrunkGroup;
+    out->shard_ar_hops = (int32_t)moe_layers;
+    out->shard_ar_bytes = moe_layers * F::kEmbd * (int64_t)sizeof(uint16_t);
+    int64_t dsa_layers = 0;
+    for (int l = 0; l < meta->n_layers; ++l)
+        if (is_dsa(l)) ++dsa_layers;
+    const int64_t hca_layers = meta->n_layers > dsa_layers ? meta->n_layers - dsa_layers : 0;
+    const int64_t q_up_w = hca_layers * ErnieHca::kQDim * ErnieHca::kQLora;
+    const int64_t qb_w   = dsa_layers * (ErnieDsa::kHeads * ErnieDsa::kQHead) * ErnieDsa::kQLora;
+    const int64_t kvb_w  = dsa_layers * (ErnieDsa::kHeads * ErnieDsa::kKvBStride) * ErnieDsa::kLatent;
+    out->attn_shard_ok = meta->n_layers > 0 ? 1 : 0;
+    out->attn_shard_bytes = (q_up_w + q_up_w / F::kTrunkGroup) +
+                            (qb_w + qb_w / F::kTrunkGroup) +
+                            kvb_w * (int64_t)sizeof(uint16_t);
+    out->attn_shard_ar_hops = (int32_t)meta->n_layers;
+    out->attn_shard_ar_bytes =
+        (hca_layers * ErnieHca::kVhaRank * ErnieHca::kHeadDim +
+         dsa_layers * ErnieDsa::kVhaRank * ErnieDsa::kVHead) * (int64_t)sizeof(float);
+    out->attn_shard_groups = (int32_t)ErnieHca::kOGroups;
     out->draft_depth = 0;
     out->draft_depth_fixed = 0;
     const long long block = cfg(meta, "dspark_block_size", 0);

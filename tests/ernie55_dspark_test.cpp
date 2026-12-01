@@ -670,4 +670,30 @@ TEST(ernie55_dspark_tp3_attn_zero_skips_rank2_context_and_reduces_stage_attn) {
     }
 }
 
+TEST(ernie55_dspark_tp3_attn_shard_joins_rank2_part_collectives) {
+    MetaKV mk = dspark_meta();
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b;
+        dspark_encs(b);
+        RadBuildCtx ctx = dspark_ctx(rank, 3);
+        ctx.attn_shard = 1;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+        auto trunk = kit(b, { 8, 8 }, {});
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 2, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+        check_schemas(b, ctxs);
+
+        const std::vector<std::string> qv = names_from(b, *ctxs[2]);
+        /* 7 baseline + 3 stage part_ar on every rank, including attention-zero rank 2. */
+        CHECK_EQ(count_issued(qv, "all_reduce"), 10);
+        if (rank == 2) {
+            CHECK_EQ(ctxs[1]->issues.size(), (size_t)0);
+            CHECK_EQ(count_issued(qv, "fill"), 6); /* 3 y-fills + 3 part-fills */
+        }
+    }
+}
+
 RAD_TEST_MAIN()

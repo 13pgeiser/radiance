@@ -911,4 +911,176 @@ TEST(ernie55_p1_quantized_head_comp_proj_and_router_declare_and_step) {
     }
 }
 
+TEST(ernie55_trunk_shard_splits_the_shared_expert_over_the_world) {
+    /* --shard-trunk on: every rank takes its slice of the shared expert's intermediate -- whole
+     * IQ8R groups, the wide slices first, so 2048 cuts 768/768/512 at three ranks and 512 each at
+     * four -- and each MoE layer answers for the partial sums with one more all-reduce. fc2 stays
+     * whole: its input is the latent every rank holds whole, and a quantised GEMM reads its
+     * activation contiguously, so the shard stops at the expert. One rank has nothing to shard
+     * across, and declares the layer exactly as it did before the flag existed. */
+    MetaKV mk = ernie55_meta();
+    for (int world : { 1, 3, 4 }) {
+        int64_t off[8] = { 0 }, n[8] = { 0 };
+        int64_t o = 0;
+        for (int r = 0; r < world; ++r) {
+            const int64_t mine = (2048 / 256 / world + (r < 2048 / 256 % world ? 1 : 0)) * 256;
+            off[r] = o;
+            n[r] = mine;
+            o += mine;
+        }
+        CHECK_EQ(o, (int64_t)2048);
+
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            ernie55_encs(b);
+            RadBuildCtx ctx = ernie55_ctx(rank, world);
+            ctx.trunk_shard = 1;
+            REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+            /* The step's collectives: the embedding's, the attention's and the experts' latent,
+             * plus one per MoE layer (the 42 layers above layer 0) once the trunk is sharded. */
+            const int base_ar = world == 1 ? 0 : world == 3 ? 44 : 43;
+            CHECK_EQ(count_op(b, "all_reduce"), base_ar + (world > 1 ? 42 : 0));
+
+            const RecWeight* gu = find_w(b, "blk.1.ffn_gate_up_shexp.weight");
+            const RecWeight* dn = find_w(b, "blk.1.ffn_down_shexp.weight");
+            const RecWeight* fc2 = find_w(b, "blk.1.ffn_latent_out.weight");
+            REQUIRE(gu && dn && fc2);
+            CHECK_EQ(fc2->d.shard, RAD_SHARD_NONE);
+            CHECK(!fc2->span_set);
+            if (world == 1) {
+                CHECK_EQ(gu->d.shard, RAD_SHARD_NONE);
+                CHECK_EQ(dn->d.shard, RAD_SHARD_NONE);
+                CHECK(!gu->span_set);
+                CHECK(!dn->span_set);
+                RadBuilder plain;
+                ernie55_encs(plain);
+                RadBuildCtx pctx = ernie55_ctx(rank, world);
+                REQUIRE_EQ(ernie55::declare(&plain, mk.meta(), &pctx), RAD_OK);
+                /* Compared field by field rather than by graph_hash(): the fake builder keeps a
+                 * declared weight's `source` as the pointer the plugin handed it, and a plugin's
+                 * name pool can be shorter-lived than the builder, so a hash taken over two
+                 * builders' records can read text a later layer wrote over the freed bytes. */
+                CHECK_EQ(count_op(plain, "all_reduce"), count_op(b, "all_reduce"));
+                CHECK_EQ(plain.ops.size(), b.ops.size());
+                CHECK_EQ(plain.bufs.size(), b.bufs.size());
+                CHECK_EQ(plain.weights.size(), b.weights.size());
+                for (size_t i = 0; i < b.weights.size(); ++i) {
+                    CHECK(b.weights[i].name == plain.weights[i].name);
+                    CHECK_EQ(b.weights[i].d.shard, plain.weights[i].d.shard);
+                    CHECK_EQ(b.weights[i].span_lo, plain.weights[i].span_lo);
+                    CHECK_EQ(b.weights[i].span_hi, plain.weights[i].span_hi);
+                    CHECK_EQ(b.weights[i].n_part_spans, plain.weights[i].n_part_spans);
+                }
+            } else {
+                CHECK_EQ(gu->d.shard, RAD_SHARD_ROW);
+                REQUIRE_EQ(gu->n_part_spans, 2);
+                CHECK_EQ(gu->part_lo[0], off[rank]);
+                CHECK_EQ(gu->part_hi[0], off[rank] + n[rank]);
+                CHECK_EQ(gu->part_lo[1], off[rank]);
+                CHECK_EQ(gu->part_hi[1], off[rank] + n[rank]);
+                CHECK_EQ(gu->part_total[0], 2048);
+                CHECK_EQ(dn->d.shard, RAD_SHARD_COL);
+                CHECK(dn->span_set);
+                CHECK_EQ(dn->span_lo, off[rank]);
+                CHECK_EQ(dn->span_hi, off[rank] + n[rank]);
+            }
+            /* The layer's extra collective reduces the shared expert's partial and nothing else.
+             * It must not reach the layer's output buffer: that already holds the fc2 every rank
+             * computed identically, and an in-place all-reduce over it would multiply that by the
+             * world. */
+            const auto ends = [](const std::string& s, const char* suf) {
+                const size_t n = std::strlen(suf);
+                return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+            };
+            int trunk_ar = 0;
+            for (const RecOp& o : b.ops)
+                if (o.op == "all_reduce" && !o.reads.empty() && o.reads[0] <= b.bufs.size() &&
+                    ends(b.bufs[o.reads[0] - 1].name, "ernie_moe.shared_out"))
+                    ++trunk_ar;
+            CHECK_EQ(trunk_ar, world > 1 ? 42 : 0);
+
+            /* Layer 0's dense MLP is sharded over the attention world, and rank 2 carries no
+             * attention at all, so it declares none of it. */
+            const RecWeight* l0 = find_w(b, "blk.0.ffn_gate_up.weight");
+            if (world == 1 || rank < 2) REQUIRE(l0);
+
+            auto dec = kit(b, { 1 }, {});
+            auto pre = kit(b, {}, { 32 });
+            auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, world);
+            CHECK_PASSES(b, ctxs);
+        }
+    }
+}
+
+TEST(ernie55_attn_shard_splits_heads_over_attn_world_and_keeps_tp1_whole) {
+    MetaKV mk = ernie55_meta();
+    RadArchProbe pb{};
+    REQUIRE_EQ(ernie55::probe(mk.meta(), &pb), RAD_OK);
+    CHECK_EQ(pb.attn_shard_ok, 1);
+    CHECK_EQ(pb.attn_shard_groups, 8);
+    CHECK_EQ(pb.attn_shard_ar_hops, 43);
+    CHECK(pb.attn_shard_bytes > 1500000000LL);
+    CHECK(pb.attn_shard_ar_bytes > 1000000LL);
+
+    for (int world : { 1, 3, 4 }) {
+        const int aw = world == 3 ? 2 : world;
+        const int64_t lheads = 64 / aw;
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            ernie55_encs(b);
+            RadBuildCtx ctx = ernie55_ctx(rank, world);
+            ctx.attn_shard = 1;
+            REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+            if (world == 1) {
+                CHECK_EQ(count_op(b, "all_reduce"), 0);
+                CHECK_EQ(count_op(b, "vha_postmix_partial"), 0);
+                CHECK_EQ(count_op(b, "vha_postmix"), 43);
+            } else {
+                const bool zero = rank >= aw;
+                CHECK_EQ(count_op(b, "vha_postmix"), 0);
+                CHECK_EQ(count_op(b, "vha_postmix_partial"), zero ? 0 : 43);
+                CHECK_EQ(count_op(b, "vha_postmix_finish"), zero ? 0 : 43);
+                /* 1 embed_ar + 1 shared m.attn_ar + 42 MoE latent_ar + 43 head-partial ar. */
+                CHECK_EQ(count_op(b, "all_reduce"), 87);
+                if (!zero) {
+                    const RecWeight* qup = find_w(b, "blk.0.attn_q_up.weight");
+                    const RecWeight* qb  = find_w(b, "blk.7.attn_q_b.weight");
+                    const RecWeight* kvb = find_w(b, "blk.7.attn_kv_b.weight");
+                    const RecWeight* idx = find_w(b, "blk.7.attn_idx_wq_b.weight");
+                    const RecWeight* u0  = find_w(b, "blk.0.attn_vha_u.weight");
+                    const RecWeight* v0  = find_w(b, "blk.0.attn_vha_v.weight");
+                    REQUIRE(qup && qb && kvb && idx && u0 && v0);
+                    CHECK_EQ(qup->d.shard, RAD_SHARD_ROW);
+                    CHECK_EQ(qup->span_lo, (int64_t)rank * lheads * 512);
+                    CHECK_EQ(qup->span_hi, (int64_t)(rank + 1) * lheads * 512);
+                    CHECK_EQ(qb->d.shard, RAD_SHARD_ROW);
+                    CHECK_EQ(qb->span_lo, (int64_t)rank * lheads * 256);
+                    CHECK_EQ(qb->span_hi, (int64_t)(rank + 1) * lheads * 256);
+                    CHECK_EQ(kvb->d.shard, RAD_SHARD_ROW);
+                    CHECK_EQ(kvb->span_lo, (int64_t)rank * lheads * 448);
+                    CHECK_EQ(kvb->span_hi, (int64_t)(rank + 1) * lheads * 448);
+                    CHECK_EQ(idx->d.shard, RAD_SHARD_NONE);
+                    CHECK_EQ(u0->d.shard, RAD_SHARD_ROW);
+                    CHECK_EQ(u0->span_lo, (int64_t)rank * lheads);
+                    CHECK_EQ(v0->span_lo, (int64_t)rank * lheads);
+                    const RecOp* ha = find_op(b, "hca_attn");
+                    const RecOp* ma = find_op(b, "mla_attn_sparse");
+                    REQUIRE(ha && ma);
+                    CHECK_EQ(pint(ha, "heads"), lheads);
+                    CHECK_EQ(pint(ma, "heads"), lheads);
+                }
+            }
+
+            auto dec = kit(b, { 1 }, {});
+            auto pre = kit(b, {}, { 32 });
+            auto mix = kit(b, { 1 }, { 17 });
+            auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get(), mix.get() },
+                                   rank, world);
+            CHECK_PASSES(b, ctxs);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

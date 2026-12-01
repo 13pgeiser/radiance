@@ -48,6 +48,7 @@
 
 #include "rad_linear.h"
 #include "rad_block_moe_q.h"
+#include "rad_glm_tp.h"
 
 #include <cstdio>
 #include <vector>
@@ -153,11 +154,20 @@ struct ErnieDense {
     int      layer = 0;
     ErnieGlu glu{};
 
+    static bool sharded_world(const Geom& g, int* aw_out = nullptr) {
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        if (aw_out) *aw_out = aw;
+        return (aw > 1 && aw < g.world) ||
+               (g.attn_shard != 0 && aw > 1 && 64 % aw == 0 && 8 % aw == 0 &&
+                ErnieFfnShape::kDenseFF % aw == 0 &&
+                (ErnieFfnShape::kDenseFF / aw) % ErnieFfnShape::kTrunkGroup == 0);
+    }
+
     /* Declares the scratch (gu, ff) once; `in` and `out` are the caller's and left as they are. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w) {
         if (!b || !w) return RAD_E_INVAL;
-        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
-        const bool sharded = !g.attn_zero && aw > 1 && aw < g.world;
+        int aw = 1;
+        const bool sharded = !g.attn_zero && sharded_world(g, &aw);
         const int64_t T = g.max_tok;
         const int64_t F = sharded ? ErnieFfnShape::kDenseFF / aw : ErnieFfnShape::kDenseFF;
         w->gu = decl_b(b, nm.f("ernie_dense.gate_up"), RAD_BF16, { T, 2 * F });
@@ -175,8 +185,8 @@ struct ErnieDense {
         if (!b || !ckpt_mlp) return RAD_E_INVAL;
         if (g.attn_zero) return RAD_OK;
         RAD_ARCH_TRY(ernie_check_input(g, w.in, w.out, "the dense SiTU MLP"));
-        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
-        const bool sharded = aw > 1 && aw < g.world;
+        int aw = 1;
+        const bool sharded = sharded_world(g, &aw);
         if (sharded && ErnieFfnShape::kDenseFF % aw != 0) return RAD_E_UNSUPPORTED;
         const int64_t F = sharded ? ErnieFfnShape::kDenseFF / aw : ErnieFfnShape::kDenseFF;
         const int64_t off = sharded ? (int64_t)g.attn_rank * F : 0;
@@ -250,6 +260,23 @@ struct ErnieMoe {
     QuantAct      lat_q{};
     NormQuantPair ln_nq{};
     MoeQ          moe{};
+    int64_t       shard_n = 0, shard_off = 0;
+    rad_op        op_trunk_ar = 0;
+
+    static int64_t shard_span(const Geom& g, int64_t* off) {
+        using S = ErnieFfnShape;
+        if (off) *off = 0;
+        if (!g.trunk_shard || g.world < 2 || S::kSharedFF != S::kLatent) return 0;
+        const int64_t ng = S::kSharedFF / S::kTrunkGroup;
+        if (g.world > ng) return 0;
+        const int64_t base = ng / g.world, extra = ng % g.world;
+        const int64_t mine = base + (g.rank < extra ? 1 : 0);
+        if (mine <= 0) return 0;
+        int64_t o = 0;
+        for (int r = 0; r < g.rank; ++r) o += (base + (r < extra ? 1 : 0)) * S::kTrunkGroup;
+        if (off) *off = o;
+        return mine * S::kTrunkGroup;
+    }
 
     static int64_t pass_rows(const Geom& g, const Config& c) {
         return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
@@ -275,10 +302,14 @@ struct ErnieMoe {
         RAD_ARCH_TRY(check_config(c));
         using S = ErnieFfnShape;
         const int64_t T = g.max_tok, slots = pass_rows(g, c) * S::kTopK, ne = c.n_expert;
+        /* With the trunk sharded, the shared expert's gate_up and SiTU buffers hold this rank's
+         * slice; its output is the full 4096 wide partial the layer's all-reduce sums. */
+        const int64_t sn = shard_span(g, nullptr);
+        const int64_t sff_w = sn ? sn : S::kSharedFF;
         w->logits = decl_b(b, nm.f("ernie_moe.logits"), RAD_F32, { T, 2 * S::kExperts });
         w->router_y = decl_b(b, nm.f("ernie_moe.router_y"), RAD_BF16, { T, 2 * S::kExperts });
-        w->sgu = decl_b(b, nm.f("ernie_moe.shared_gate_up"), RAD_BF16, { T, 2 * S::kSharedFF });
-        w->sff.x = decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, S::kSharedFF });
+        w->sgu = decl_b(b, nm.f("ernie_moe.shared_gate_up"), RAD_BF16, { T, 2 * sff_w });
+        w->sff.x = decl_b(b, nm.f("ernie_moe.shared_ff"), RAD_BF16, { T, sff_w });
         w->sout = decl_b(b, nm.f("ernie_moe.shared_out"), RAD_BF16, { T, S::kEmbd });
         w->lat.x = decl_b(b, nm.f("ernie_moe.latent"), RAD_BF16, { T, S::kLatent });
         w->ln.x = decl_b(b, nm.f("ernie_moe.latent_norm"), RAD_BF16, { T, S::kLatent });
@@ -294,7 +325,7 @@ struct ErnieMoe {
             return a.declare_qs(b, nm, g, name, width, rows);
         };
         RAD_ARCH_TRY(decl_exp_act(w->lat, "ernie_moe.latent", S::kLatent, 0));
-        RAD_ARCH_TRY(w->sff.declare_trunk_self(b, nm, g, "ernie_moe.shared_ff", S::kSharedFF));
+        RAD_ARCH_TRY(w->sff.declare_trunk_self(b, nm, g, "ernie_moe.shared_ff", sff_w));
         RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "ernie_moe.latent_norm", S::kLatent));
 
         MoeQ::Wire& m = w->moe;
@@ -372,6 +403,8 @@ struct ErnieMoe {
         cfg = config;
         w = wire;
         layer = l;
+        shard_off = 0;
+        shard_n = shard_span(g, &shard_off);
         if (!b || !ckpt_moe) return RAD_E_INVAL;
         RAD_ARCH_TRY(ernie_check_input(g, w.in, w.out, "the latent MoE"));
         RAD_ARCH_TRY(check_config(cfg));
@@ -470,13 +503,21 @@ struct ErnieMoe {
             if (!op_router || !op_topk) return RAD_E_INVAL;
         }
 
-        /* ---- The shared expert, ungated, on the unprojected 4096-wide input. */
+        /* ---- The shared expert, ungated, on the unprojected 4096-wide input. Sharded, this rank
+         * takes columns [shard_off, shard_off + shard_n) of its intermediate: rows of gate_up in
+         * both of its halves, and the same columns of `down`'s K, so `sout` is this rank's
+         * partial over the columns it holds and the SiTU it feeds stays element-wise on the
+         * slice it owns. */
         RAD_ARCH_TRY(shared.declare(b, nm, g, l, nm.f("blk.%d.ffn_gate_up_shexp", l),
                                     nm.f("blk.%d.ffn_down_shexp", l),
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w3.weight", pre),
-                                    nm.ckpt("%s.shared_experts.w2.weight", pre), S::kSharedFF,
-                                    w.in, w.sgu, w.sff, w.sout));
+                                    nm.ckpt("%s.shared_experts.w2.weight", pre),
+                                    shard_n ? shard_n : S::kSharedFF,
+                                    w.in, w.sgu, w.sff, w.sout,
+                                    shard_n ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                                    shard_n ? RAD_SHARD_COL : RAD_SHARD_NONE, shard_off,
+                                    S::kSharedFF));
 
         /* ---- fc1 into the latent, and its codes for the routed gate_up (rotated i8/128 or MXFP8). */
         RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), S::kLatent, S::kEmbd,
@@ -532,7 +573,9 @@ struct ErnieMoe {
         mw.h = w.lat;
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
 
-        /* ---- latent_norm, its rotated int8 codes, fc2 back to 4096, plus the shared expert. */
+        /* ---- latent_norm, its rotated int8 codes, fc2 back to 4096, plus the shared expert.
+         * Sharded, fc2 reads the same columns of the latent its shared expert took, so the two
+         * partials land in one buffer and one all-reduce finishes the layer. */
         {
             const char* nn = nm.f("blk.%d.ffn_latent_norm.weight", l);
             RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.latent_norm.weight", pre)));
@@ -549,7 +592,14 @@ struct ErnieMoe {
                                          RAD_STR("dtype", "bf16")),
                               RAD_NOWEIGHTS),
                     { w.out, w.sout }, { w.out });
-        return op_add ? RAD_OK : RAD_E_INVAL;
+        if (!op_add) return RAD_E_INVAL;
+        /* Sharded, `sout` holds this rank's part of the shared expert's output, so it -- and only
+         * it, since `out` already holds the fc2 every rank computed identically, and an in-place
+         * all-reduce of that would multiply it by the world -- is what the layer's one extra
+         * all-reduce reduces; the add below folds the summed partial into the layer's output.
+         * Exact, as every other collective this model runs is. */
+        if (shard_n) op_trunk_ar = GlmTp::reduce(b, g, w.sout, true);
+        return shard_n && !op_trunk_ar ? RAD_E_INVAL : RAD_OK;
     }
 
     /* act.in -> out, overwriting out. In declaration order. */
@@ -573,6 +623,11 @@ struct ErnieMoe {
         moe.step(c, batch);
         ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
         fc2.step(c, w.ln, w.out, T);
+        /* The shard's one collective, and as late as the layer allows: everything from the router
+         * down is independent of its answer, so the ranks meet here instead of waiting on each
+         * other earlier. */
+        if (op_trunk_ar)
+            RAD_ISSUE_N(c, op_trunk_ar, T * S::kEmbd, brows(w.sout, T), RAD_NONE);
         RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, S::kEmbd),
                     brow_slice(w.sout, 0, T, S::kEmbd), brow_slice(w.out, 0, T, S::kEmbd));
     }

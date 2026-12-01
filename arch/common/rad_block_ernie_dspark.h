@@ -415,7 +415,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                           RAD_NOWEIGHTS),
                    { t.x }, { t.h0 });
     if (!op_embed || (g.world > 1 && !op_embed_ar) || !op_expand) return RAD_E_INVAL;
-    if (g.attn_world > 0 && g.attn_world < g.world) {
+    if (ErnieHca::split_of(g).out) {
         op_attn_ar = GlmTp::reduce(b, g, t.y, true);
         if (!op_attn_ar) return RAD_E_INVAL;
         if (g.attn_zero) {
@@ -588,6 +588,7 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
         s.attn_hc.read(c, T);
         if (op_zero_y) {
             RAD_ISSUE_N(c, op_zero_y, T, brows(t.y, T));
+            s.hca.step(c, batch);
         } else {
             RAD_ISSUE_N(c, s.attn_norm, T, brows(t.x, T), RAD_W(s.attn_gain), brows(t.act.x, T));
             RAD_ISSUE_N(c, s.attn_quant, T, brows(t.act.x, T), brows(t.act.cq(), T),
