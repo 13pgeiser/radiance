@@ -1160,6 +1160,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                     /* No pool slot to promote from until a read deposits it again, which makes
                      * it movable once more; its layer's trigger reads it meanwhile. */
                     heat_->set_movable(victim, false);
+                    heat_->set_busy(victim, true);
                     ++stats_.pool_evictions;
                 }
             }
@@ -1501,13 +1502,13 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
         const int rec = free_move_record();
         if (rec < 0) { ++stats_.no_record; return false; }
         if (record_gate() < 0) return false;
+        if (rad_event_wait(mover_, gate_) < 0) return false;
         const int64_t g = pool_slot_for(unit, heat);
         if (g < 0) { ++stats_.starved_pool; return false; }
         /* D2H out of the slab; the slab layout is the pool layout, so a straight copy. It is not
          * free even though zero-copy reads use the other direction: both directions share one
          * budget and a demotion costs about what a promotion does, the exchange rate heat.h's
          * min_gain is tuned against. */
-        if (rad_event_wait(mover_, gate_) < 0) { cp.pool.add_free(g); return false; }
         queue_move_copy((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(us.slab_slot), us.bytes,
                         rec);
         Move& m = moves_[(size_t)rec];
