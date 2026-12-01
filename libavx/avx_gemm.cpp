@@ -107,6 +107,9 @@ static const float* pack_rows(const Mat& m, int64_t r0, int64_t nrows, int64_t K
  * With the scales folded into the rows each product rounds once, where libref rounds each
  * group's sub-sum once; the two differ within the tolerance. */
 
+namespace avx {
+inline namespace AVX_SUFFIX {
+
 /* Rows of codes and one scale (avx_planes.h: ScaledRows), `K` wide. */
 struct HeadDec final : RowDecoder {
     avxp::ScaledRows sr;
@@ -160,6 +163,9 @@ struct ZpDec final : RowDecoder {
         *bytes = ((k1 - k0 + gw - 1) / gw) * group * bits / 8;
     }
 };
+
+}  /* inline namespace AVX_SUFFIX */
+}  /* namespace avx */
 
 /* ================================================================== the driver
  *
