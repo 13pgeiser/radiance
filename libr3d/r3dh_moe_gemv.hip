@@ -23,6 +23,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -266,7 +267,11 @@ int r3dh_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
     const long long Kc[2] = { K0, r3dh_geti_or(a, "K_odd", K0) };
     const long long n_expert = r3dh_geti_or(a, "n_expert", 0), top_k = r3dh_geti_or(a, "top_k", 0);
     const long long a_group = r3dh_geti_or(a, "a_group", 128);
-    if (r3dh_geti_or(a, "parts", 1) != 1 || r3dh_geti_or(a, "group", 128) != 128) return RAD_E_UNSUPPORTED;
+    const long long parts = r3dh_geti_or(a, "parts", 1);
+    if ((parts != 1 && parts != 2) || r3dh_geti_or(a, "group", 128) != 128) return RAD_E_UNSUPPORTED;
+    /* pin: R3D_MOE_GEMV_P2=0 sends the stacked gate|up back to the WMMA arm for A/B */
+    const char* e = std::getenv("R3D_MOE_GEMV_P2");
+    if (parts == 2 && e && e[0] == '0') return RAD_E_UNSUPPORTED;
     if (n_expert <= 0 || top_k <= 0 || (a_group != 128 && a_group != 256)) return RAD_E_UNSUPPORTED;
     long long N = 0, K = 0;
     for (int q = 0; q < 2; ++q) {
@@ -274,6 +279,8 @@ int r3dh_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
         N = Nc[q] > N ? Nc[q] : N;
         K = Kc[q] > K ? Kc[q] : K;
     }
+    if (parts == 2)   /* stacked gate|up with no pad part: output column n is weight row n in both classes */
+        if (Nc[0] != Nc[1] || Nc[0] != N0 || (N0 / 2) % 16) return RAD_E_UNSUPPORTED;
     if (K > (long long)kMaxK) return RAD_E_UNSUPPORTED;
     if (A->dtype != RAD_I8 || As->dtype != RAD_F32 || Y->dtype != RAD_BF16 || sorted->dtype != RAD_I32 ||
         off->dtype != RAD_I32)
