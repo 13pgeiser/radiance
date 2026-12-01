@@ -1166,6 +1166,160 @@ gemm_w4a8i8_t128_kernel(const int8_t* __restrict__ A, const float* __restrict__ 
     }
 }
 
+/* ---- 3a'. i8a8 / i8a8h (IQ8R) prefill tile: gemm_w4a8i8_t128_kernel's, int8 weights -------
+ *
+ * The same 128x128 block, LDS staging, next-stage prefetch and 16-byte operand permutation as the
+ * w4a8i8 tile, with B's int8 codes copied to LDS as they are (no zero point), and GROUP 128 or 256
+ * of K under one (a_scale, b_scale) pair: plain or two-level (IQ8R's u8 a 256 under a bf16 a row,
+ * ws_scale_at). The group epilogue is gemm_i8a8_tiled_mfma_kernel's arithmetic, acc +
+ * float(int_acc) * (a_scale * b_scale), groups ascending, so the two agree bit for bit. Needs
+ * 16-byte aligned A and B rows. Krea 2's DiT (M ~ 4300, N up to 32768, K 6144 / 16384) ran at
+ * ~17 TOPS on the 64x64 tile. */
+template <int GROUP, int BK, int NT>
+__global__ void __launch_bounds__(NT)
+gemm_i8a8_t128_kernel(const int8_t* __restrict__ A, const float* __restrict__ Ascale,
+                      const int8_t* __restrict__ B, WScaleZero ws,
+                      uint16_t* __restrict__ Y, int M, int N, int K,
+                      long long lda, long long ldas, long long ldb, long long ldy)
+{
+    using namespace w4t;
+    constexpr int LDSW = BK;                         /* swizzled rows, as gemm_w4a8i8_t128_kernel */
+    constexpr int SPG  = GROUP / BK;                 /* stages a group */
+    constexpr int NA   = BM * BK / 16 / NT;          /* A 16-byte chunks a thread */
+    constexpr int CPR  = BK / 16;                    /* 16-byte chunks a row (A and B) */
+    constexpr int NB   = BN * BK / 16 / NT;          /* B 16-byte chunks a thread */
+    constexpr int WNW  = NT / 128;                   /* waves across N: 2 or 4 */
+    constexpr int TN   = 4 / (WNW / 2);              /* 16-wide tiles a wave across N: 4 or 2 */
+    constexpr int WTN  = TN * 16;
+    static_assert(GROUP % BK == 0, "a stage never straddles a group");
+    __shared__ __align__(16) int8_t sA[BM * LDSW];
+    __shared__ __align__(16) int8_t sB[BN * LDSW];
+    __shared__ float sAs[BM], sBs[BN];
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wid  = tid / kWave;
+    const int wm   = wid / WNW, wn = wid % WNW;
+    const int r    = lane & 15, g = lane >> 4;
+    const int bm0  = (int)blockIdx.x * BM;   /* M fastest: blocks sharing a B tile run together */
+    const int bn0  = (int)blockIdx.y * BN;
+    if (!ws_resolve_dev(ws)) return;
+
+    uint4 ra[NA], rb[NB];
+    float s_pref = 0.0f;
+
+    auto gload = [&](int st) {
+        const int kb = st * BK;
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const int idx = i * NT + tid, row = idx / CPR, c = idx % CPR;
+            const int m = bm0 + row;
+            ra[i] = (m < M) ? *(const uint4*)(A + (long long)m * lda + kb + c * 16) : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int idx = i * NT + tid, n = bn0 + idx / CPR, c = idx % CPR;
+            rb[i] = (n < N) ? *(const uint4*)(B + (long long)n * ldb + kb + c * 16) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if ((st % SPG) == 0) {                       /* a new group: its scales */
+            const int grp = kb / GROUP;
+            if (tid < BM) {
+                const int m = bm0 + tid;
+                s_pref = (m < M) ? Ascale[(long long)m * ldas + grp] : 0.0f;
+            } else if (tid < BM + BN) {
+                const int n = bn0 + tid - BM;
+                s_pref = (n < N) ? ws_scale_at(ws, n, grp) : 0.0f;
+            }
+        }
+    };
+
+    auto sstore = [&](int st) {
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const int idx = i * NT + tid, row = idx / CPR, c = idx % CPR;
+            *(uint4*)(sA + row * LDSW + ((c ^ (row & (CPR - 1))) * 16)) = ra[i];
+        }
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int idx = i * NT + tid, col = idx / CPR, c = idx % CPR;
+            *(uint4*)(sB + col * LDSW + ((c ^ (col & (CPR - 1))) * 16)) = rb[i];
+        }
+        if ((st % SPG) == 0) {
+            if (tid < BM)           sAs[tid] = s_pref;
+            else if (tid < BM + BN) sBs[tid - BM] = s_pref;
+        }
+    };
+
+    v4float acc[4][TN];
+    v4int   gacc[4][TN];
+#pragma unroll
+    for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+        for (int tn = 0; tn < TN; ++tn) acc[tm][tn] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int nst = K / BK;
+    gload(0);
+    for (int st = 0; st < nst; ++st) {
+        __syncthreads();
+        sstore(st);
+        __syncthreads();
+        if (st + 1 < nst) gload(st + 1);
+        if ((st % SPG) == 0) {
+#pragma unroll
+            for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+                for (int tn = 0; tn < TN; ++tn) gacc[tm][tn] = {0, 0, 0, 0};
+        }
+#pragma unroll
+        for (int kh = 0; kh < BK / 64; ++kh) {
+            int4 af[4], bf[TN];
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+                af[t] = *(const int4*)(sA + (wm * 64 + t * 16 + r) * LDSW + (((4 * kh + g) ^ (r & (CPR - 1))) * 16));
+#pragma unroll
+            for (int t = 0; t < TN; ++t)
+                bf[t] = *(const int4*)(sB + (wn * WTN + t * 16 + r) * LDSW + (((4 * kh + g) ^ (r & (CPR - 1))) * 16));
+#pragma unroll
+            for (int s4 = 0; s4 < 4; ++s4) {
+#pragma unroll
+                for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn)
+                        gacc[tm][tn] = mfma_i8(af[tm][s4], bf[tn][s4], gacc[tm][tn]);
+            }
+        }
+        if ((st % SPG) == SPG - 1) {                                /* group end: scale into f32 */
+            float bs[TN];
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) bs[tn] = sBs[wn * WTN + tn * 16 + r];
+#pragma unroll
+            for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float as = sAs[wm * 64 + tm * 16 + 4 * g + e];
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn)
+                        acc[tm][tn][e] = acc[tm][tn][e] + (float)gacc[tm][tn][e] * (as * bs[tn]);
+                }
+        }
+    }
+
+    const int mr = bm0 + wm * 64 + 4 * g;              /* row pointers once, uniform offsets */
+#pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        const int n = bn0 + wn * WTN + tn * 16 + r;
+        if (n >= N) continue;
+        uint16_t* yp = Y + (long long)mr * ldy + n;
+#pragma unroll
+        for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int mo = tm * 16 + e;
+                if (mr + mo < M) yp[(long long)mo * ldy] = f32_to_bf16_nb(acc[tm][tn][e]);
+            }
+    }
+}
+
 /* ===================================================================== 3b. w2a8 MFMA GEMM
  *
  * 2-bit unsigned weight codes (4 per byte) with f16 scale and u8/u2 zero point per 128 of K,
@@ -1576,6 +1730,20 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_tiled(const RadArgs* a, RadStream stream)
     if (ldas < 0 || mas < g.M) return CDNA_NO(RAD_E_SHAPE);
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    /* The 128x128 LDS tile for prefill-sized M (the 64x64 one below for the rest and for rows that
+     * are not 16-byte aligned); both compute the same bytes. */
+    if (g.M > 64 && (g.lda % 16) == 0 && (g.K % 16) == 0 && cdna_aligned(cdna_p(g.a), 16) &&
+        cdna_aligned(cdna_p(g.b), 16)) {
+        const dim3 grid((unsigned)((g.M + w4t::BM - 1) / w4t::BM), (unsigned)((g.N + w4t::BN - 1) / w4t::BN));
+#define CDNA_I8T(GR)                                                                               \
+        CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_t128_kernel<GR, 128, 512>)), grid, dim3(512), s,       \
+                     (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),                   \
+                     (const int8_t*)cdna_p(g.b), ws, (uint16_t*)cdna_p(g.y),                       \
+                     (int)g.M, (int)g.N, (int)g.K, g.lda, ldas, g.K, g.ldc)
+        if (g.group == 128) CDNA_I8T(128); else CDNA_I8T(256);
+#undef CDNA_I8T
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
     const dim3 grid((unsigned)((g.N + 63) / 64), (unsigned)((g.M + 63) / 64)), block(kBlock);
     if (g.group == 128)
         CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_tiled_mfma_kernel<128>)), grid, block, s,
