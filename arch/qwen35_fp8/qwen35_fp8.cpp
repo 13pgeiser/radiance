@@ -1948,7 +1948,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         return RAD_OK;
     }
     if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0)
-        out->draft_depth = 3;
+#if QWEN35_MOE
+        out->draft_depth = 3;   /* the routed builds are unmeasured */
+#else
+        out->draft_depth = 5;   /* Qwen3.6-27B MTP on a 7900 XTX: depth sweep 1..5, reports/46b-spec-depth-defaults.md */
+#endif
     return RAD_OK;
 }
 
