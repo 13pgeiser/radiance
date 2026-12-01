@@ -3013,8 +3013,11 @@ static int build_gdn_recurrent(Case& c, const RadOpSchema* s) {
 static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
     const long long T = 4, Hg = 2, H = 4, K = 128, V = 128, W = 4, SL = 6, SLOTS = 2;
     const long long units = 2 * Hg + H, XD = units * K;
-    if (s->n_operands != 18) { fail("gdn_conv_recurrent_update: the schema has %d operands, not 18",
-                                     s->n_operands); return 1; }
+    const bool tree = s->n_operands == 19;
+    if (s->n_operands != 18 && !tree) {
+        fail("gdn_conv_recurrent_update: the schema has %d operands, not 18 or 19", s->n_operands);
+        return 1;
+    }
     c.n_p = 0;
     const RadParam pp[] = { { "q_len", RAD_P_INT, T, 0, nullptr, 0.0 },
                             { "head_k", RAD_P_INT, K, 0, nullptr, 0.0 },
@@ -3022,6 +3025,9 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
                             { "conv_width", RAD_P_INT, W, 0, nullptr, 0.0 },
                             { "eps", RAD_P_F64, 0, 0, nullptr, 1e-6 } };
     for (const RadParam& q : pp) c.p[c.n_p++] = q;
+    /* The tree form is anchor-only: the state cache holds the committed state and the replay
+     * factors this step's rows write. */
+    if (tree) c.p[c.n_p++] = RadParam{ "state_form", RAD_P_STR, 0, 0, "anchor", 0.0 };
 
     uint32_t st = 0x5C1D8E3Fu;
     auto rndf = [&]() { st = st * 1664525u + 1013904223u;
@@ -3041,9 +3047,17 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
     for (auto& x : halog) x = logf(0.1f + rndf());
     for (auto& x : hdtb)  x = (rndf() - 0.5f) * 4.0f;
     for (auto& x : hstate) x = (rndf() - 0.5f) * 0.1f;
+    /* The tree form is anchor: slot 0 is the committed state, slot 1 the records the step's
+     * num_accepted = 1 replay. Zero the records, so the replay is the handover out of an empty
+     * prefill and both sides start from slot 0 exactly. */
+    if (tree)
+        for (size_t i = (size_t)(H * V * K); i < hstate.size(); ++i) hstate[i] = 0.0f;
     for (auto& x : hnw)    x = (rndf() - 0.5f) * 2.0f;
     std::vector<uint16_t> ho(T * H * V, 0x7fc0u);
     const int cidxv[1] = { 0 }, sidxv[T] = { 0, 0, 1, 1 };
+    /* The anchor form names six columns a sequence: three anchor pages and three factor copies
+     * (one slot each here), so its state index carries six entries a sequence. */
+    const int sidxt[6] = { 0, 0, 0, 1, 1, 1 };
     /* num_accepted counts from 1 (docs/OPS.md): the window's history is read at column
      * num_accepted - 1, so 1 is the handover out of a prefill. */
     const int nav[1] = { 1 };
@@ -3060,7 +3074,7 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
         { RAD_F32,  H },             // A_log
         { RAD_F32,  H },             // dt_bias
         { RAD_F32,  SLOTS * H * V * K },  // state
-        { RAD_I32,  T },             // state_idx [1, T]
+        { RAD_I32,  tree ? 6 : T },  // state_idx [1, T], or [1, 6] under the tree's anchor form
         { RAD_I32,  1 },             // num_accepted
         { RAD_I32,  2 },             // cu
         { RAD_BF16, T * H * V },     // z
@@ -3086,7 +3100,8 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
             case 7: std::memcpy(d, halog.data(), bytes); break;
             case 8: std::memcpy(d, hdtb.data(), bytes); break;
             case 9: std::memcpy(d, hstate.data(), bytes); break;
-            case 10: std::memcpy(d, sidxv, sizeof sidxv); break;
+            case 10: std::memcpy(d, tree ? (const void*)sidxt : (const void*)sidxv,
+                                 sizeof(int) * (size_t)(tree ? 6 : T)); break;
             case 11: std::memcpy(d, nav, sizeof nav); break;
             case 12: std::memcpy(d, cuv, sizeof cuv); break;
             case 13: std::memcpy(d, hz.data(), bytes); break;
@@ -3107,7 +3122,8 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
             case 7: case 8: t.rank = 1; t.shape[0] = H; t.stride[0] = 1; break;
             case 9: t.rank = 4; t.shape[0] = SLOTS; t.shape[1] = H; t.shape[2] = V; t.shape[3] = K;
                     t.stride[3] = 1; t.stride[2] = K; t.stride[1] = V * K; t.stride[0] = H * V * K; break;
-            case 10: t.rank = 2; t.shape[0] = 1; t.shape[1] = T; t.stride[1] = 1; t.stride[0] = T; break;
+            case 10: t.rank = 2; t.shape[0] = 1; t.shape[1] = tree ? 6 : T;
+                     t.stride[1] = 1; t.stride[0] = t.shape[1]; break;
             case 11: t.rank = 1; t.shape[0] = 1; t.stride[0] = 1; break;
             case 12: t.rank = 1; t.shape[0] = 2; t.stride[0] = 1; break;
             case 13: t.rank = 3; t.shape[0] = T; t.shape[1] = H; t.shape[2] = V;
@@ -3145,6 +3161,23 @@ static int build_gdn_conv_recurrent(Case& c, const RadOpSchema* s) {
         c.t[17].data = ds; c.t[17].dtype = RAD_F32;
         c.t[17].rank = 2; c.t[17].shape[0] = T; c.t[17].shape[1] = H * V / 128;
         c.t[17].stride[1] = 1; c.t[17].stride[0] = H * V / 128;
+    }
+    /* The tree schema's last operand: a 16-node heap tree's first T rows, parent[t] = (t-1)/2
+     * with row 0 at the committed state (-1). */
+    if (tree) {
+        int par[16];
+        for (int t = 0; t < 16; ++t) par[t] = t == 0 ? -1 : (t - 1) / 2;
+        void* dpar = nullptr;
+        if (hipMalloc(&dpar, sizeof par) != hipSuccess) {
+            fail("gdn_conv_recurrent tree: hipMalloc(spec_parent) failed"); return 1;
+        }
+        c.dev.push_back(dpar);
+        if (hipMemcpy(dpar, par, sizeof par, hipMemcpyHostToDevice) != hipSuccess) {
+            fail("gdn_conv_recurrent tree: hipMemcpy(spec_parent) failed"); return 1;
+        }
+        c.t[18] = RadTensor{};
+        c.t[18].data = dpar; c.t[18].dtype = RAD_I32;
+        c.t[18].rank = 1; c.t[18].shape[0] = T; c.t[18].stride[0] = 1;
     }
     return 0;
 }
@@ -3283,6 +3316,7 @@ static int run_row(int i) {
         : (0 == std::strcmp(k->name, "gdn_recurrent_update_k128_v128")) ? 11
         : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_k128_v128")) ? 23
         : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_had_k128_v128_bf16")) ? 23
+        : (0 == std::strcmp(k->name, "gdn_conv_recurrent_update_tree_k128_v128_bf16")) ? 23
         : (0 == std::strcmp(k->name, "expert_scale_bf16")) ? 12
         : (0 == std::strcmp(k->name, "moe_router_topk_bf16")) ? 13
         : (0 == std::strcmp(k->name, "moe_scatter_small")) ? 14
@@ -3341,6 +3375,9 @@ static int run_row(int i) {
                         : hand == 30 ? build_w2a8_halo(c, s)
                         : build_gdn_chunk_scan(c, s);
         if (rc) return 1;
+        /* A hand builder sets its own parameter list (the model's band, or a form the row
+         * needs); that list is the one the launch must see. */
+        a.n_p = c.n_p;
         goto launched;
     }
     for (int o = 0; o < s->n_operands && o < MAX_OPD; ++o) {
@@ -8560,6 +8597,169 @@ static void gdn_had_numerics_at(long long GRP) {
 }
 static void check_gdn_conv_recurrent_had_numerics() { gdn_had_numerics_at(128); gdn_had_numerics_at(256); }
 
+/* ---- gdn_conv_recurrent_update_tree, by value ---------------------------------------------------
+ * The tree fold is anchor-only: six state-index columns a sequence (three anchor pages, three
+ * factor copies), the committed state in one slot and this step's replay factors in the next. Two
+ * cases, each on fresh buffers from the seeded builder above.
+ * (a) `spec_parent` all -2 is an ordinary causal row: the tree row must agree with the non-tree
+ *     anchor chain on `o` to 2e-2 and leave the same conv-window bytes.
+ * (b) a heap tree over the block (`parent[t] = (t-1)/2`) must agree with libref's
+ *     ref_gdn_conv_recurrent_update_tree on `o` to 2e-2, leave the same conv-window bytes, and
+ *     leave the committed state's slot byte for byte: the anchor form does not commit a tree
+ *     step, so that slot holds the step's start state on both sides, while the factor slot holds
+ *     this step's records, whose k normalisation the two sides sum in different orders (reported,
+ *     not compared byte for byte). */
+static void check_gdn_conv_recurrent_tree_numerics() {
+    std::printf("== gdn_conv_recurrent_update_tree against the anchor chain and libref, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto refn = (Launch)dlsym(h, "ref_gdn_conv_recurrent_update_tree");
+    if (!refn) { skip("libref declares no ref_gdn_conv_recurrent_update_tree"); dlclose(h); return; }
+    auto find_row = [&](const char* nm) -> const RadKernelInfo* {
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && row_at(i)->name && !std::strcmp(row_at(i)->name, nm)) return row_at(i);
+        return nullptr;
+    };
+    const RadKernelInfo* rt = find_row("gdn_conv_recurrent_update_tree_k128_v128_bf16");
+    const RadKernelInfo* rp = find_row("gdn_conv_recurrent_update_k128_v128");
+    if (!rt || !rp) { fail("gdn_conv_recurrent tree: a row is missing"); dlclose(h); return; }
+    const RadOpSchema* s = find_schema(rt->op);
+    if (!s) { fail("gdn_conv_recurrent tree: no schema for %s", rt->op); dlclose(h); return; }
+
+    Case cA, cB, cC;
+    auto free_cases = [&]() {
+        for (void* p : cA.dev) hipFree(p);
+        for (void* p : cB.dev) hipFree(p);
+        for (void* p : cC.dev) hipFree(p);
+    };
+    if (build_gdn_conv_recurrent(cA, s) || build_gdn_conv_recurrent(cB, s) ||
+        build_gdn_conv_recurrent(cC, s)) {
+        fail("gdn_conv_recurrent tree: the builder failed"); free_cases(); dlclose(h); return;
+    }
+    /* (a) every row continues from the one before. */
+    const long long T4 = (long long)cB.t[18].shape[0];
+    std::vector<int32_t> all2((size_t)T4, -2);
+    if (hipMemcpy(cB.t[18].data, all2.data(), (size_t)T4 * sizeof(int32_t),
+                  hipMemcpyHostToDevice) != hipSuccess) {
+        fail("gdn_conv_recurrent tree: the parent copy failed"); free_cases(); dlclose(h); return;
+    }
+    RadArgs aA{ cA.t, 19, cA.p, cA.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcA = rp->launch(&aA, nullptr);
+    RadArgs aB{ cB.t, 19, cB.p, cB.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcB = rt->launch(&aB, nullptr);
+
+    /* (b) libref on host copies of the same (still unlaunched) operands. */
+    std::vector<std::vector<uint8_t>> hst(19);
+    RadTensor th[19] = {};
+    for (int o = 0; o < 19; ++o) {
+        const RadTensor& t = cC.t[o];
+        if (!t.data) continue;
+        size_t nel = 1;
+        for (uint32_t r = 0; r < t.rank; ++r) nel *= (size_t)t.shape[r];
+        hst[o].resize(nel * dt_bytes(t.dtype));
+        if (hipMemcpy(hst[o].data(), t.data, hst[o].size(), hipMemcpyDeviceToHost) != hipSuccess) {
+            fail("gdn_conv_recurrent tree: an operand copy failed"); free_cases(); dlclose(h); return;
+        }
+        th[o] = t; th[o].data = hst[o].data();
+    }
+    RadArgs aH{ th, 19, cC.p, cC.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rrc = refn(&aH, nullptr);
+    RadArgs aC{ cC.t, 19, cC.p, cC.n_p, nullptr, 0, nullptr, 0, 1 };
+    const int rcC = rt->launch(&aC, nullptr);
+    const int sync = (int)hipDeviceSynchronize();
+    if (sync != 0) fail("gdn_conv_recurrent tree: hipDeviceSynchronize returned %d", sync);
+    if (rcA || rcB || rcC || rrc)
+        fail("gdn_conv_recurrent tree: a launch returned chain %d, tree %d, tree %d, ref %d",
+             rcA, rcB, rcC, rrc);
+
+    auto bytes_of = [](const RadTensor& t) -> size_t {
+        size_t nel = 1;
+        for (uint32_t r = 0; r < t.rank; ++r) nel *= (size_t)t.shape[r];
+        return nel * dt_bytes(t.dtype);
+    };
+    auto fetch8 = [&](const RadTensor& t) {
+        std::vector<uint8_t> v(bytes_of(t));
+        if (hipMemcpy(v.data(), t.data, v.size(), hipMemcpyDeviceToHost) != hipSuccess) v.clear();
+        return v;
+    };
+    auto max_abs_bf16 = [](const std::vector<uint8_t>& x, const void* y, size_t n) {
+        double mx = 0; long long nan = 0;
+        const uint16_t* a0 = (const uint16_t*)x.data();
+        const uint16_t* b0 = (const uint16_t*)y;
+        for (size_t i = 0; i < n; ++i) {
+            const double u = bf16_to_f32(a0[i]), w = bf16_to_f32(b0[i]);
+            if (!(u == u) || !(w == w)) { ++nan; continue; }
+            mx = std::max(mx, std::fabs(u - w));
+        }
+        return std::make_pair(mx, nan);
+    };
+    auto cmp_bytes = [&](const char* tag, const RadTensor& x, const void* y, size_t bytes) {
+        const std::vector<uint8_t> a0 = fetch8(x);
+        if (a0.empty()) { fail("gdn_conv_recurrent tree: %s copy failed", tag); return; }
+        long long d = 0;
+        for (size_t i = 0; i < bytes; ++i) d += (a0[i] != ((const uint8_t*)y)[i]);
+        if (d) fail("gdn_conv_recurrent tree: %s differs in %lld of %zu bytes", tag, d, bytes);
+        else ok("gdn_conv_recurrent tree: %s identical", tag);
+    };
+
+    /* (a) the chain, to rounding. */
+    {
+        const std::vector<uint8_t> oa = fetch8(cA.t[15]);
+        const std::vector<uint8_t> ob = fetch8(cB.t[15]);
+        const size_t n = bytes_of(cA.t[15]) / 2;
+        if (oa.empty() || ob.empty()) fail("gdn_conv_recurrent tree: an `o` copy failed");
+        else {
+            const auto m = max_abs_bf16(ob, oa.data(), n);
+            if (m.second) fail("(a) causal tree: %lld of %zu outputs are NaN", m.second, n);
+            else if (m.first <= 2e-2) ok("(a) causal tree against the anchor chain: max abs diff %.3g", m.first);
+            else fail("(a) causal tree against the anchor chain: max abs diff %.3g (tolerance 2e-2)",
+                      m.first);
+        }
+        const std::vector<uint8_t> ca = fetch8(cA.t[3]);
+        if (!ca.empty()) cmp_bytes("(a) conv_state", cB.t[3], ca.data(), ca.size());
+    }
+
+    /* (b) libref, to rounding; the committed slot byte for byte. */
+    {
+        const std::vector<uint8_t> ob = fetch8(cC.t[15]);
+        const size_t n = bytes_of(cC.t[15]) / 2;
+        if (ob.empty()) fail("gdn_conv_recurrent tree: the `o` copy failed");
+        else {
+            const auto m = max_abs_bf16(ob, hst[15].data(), n);
+            if (m.second) fail("(b) heap tree: %lld of %zu outputs are NaN", m.second, n);
+            else if (m.first <= 2e-2) ok("(b) heap tree against libref: max abs diff %.3g", m.first);
+            else fail("(b) heap tree against libref: max abs diff %.3g (tolerance 2e-2)", m.first);
+        }
+        cmp_bytes("(b) conv_state", cC.t[3], hst[3].data(), hst[3].size());
+        /* The committed slot: H * V * K f32s at slot 0 (the builder's columns 0..2 all name it).
+         * The factor slot (1) holds this step's records; count what rounding moves there. */
+        const RadTensor& st = cC.t[9];
+        const size_t slot = (size_t)st.shape[1] * (size_t)st.shape[2] * (size_t)st.shape[3] *
+                            dt_bytes(st.dtype);
+        cmp_bytes("(b) committed state", st, hst[9].data(), slot);
+        const std::vector<uint8_t> sb = fetch8(st);
+        long long fd = 0;
+        for (size_t i = slot; i < sb.size() && i < hst[9].size(); ++i)
+            fd += (sb[i] != hst[9][i]);
+        if (fd) ok("(b) the factor slot's records differ in %lld of %zu bytes (k's normalisation "
+                   "sums in a different order here and in libref)", fd, hst[9].size() - slot);
+        else ok("(b) the factor slot's records are byte-identical too");
+    }
+
+    free_cases();
+    dlclose(h);
+#endif
+}
+
 /* ---- the int8 trunk, by value -------------------------------------------------------------------
  * had_quant_act_i8g and gemm_nt_q at i8a8 against host mirrors of libref's arithmetic
  * (had_quant_act_q8 / q8_group, quant_dot). The quantiser's scale must be amax / 127 of the
@@ -10017,6 +10217,7 @@ int main(int argc, char** argv) {
         check_had_quant_head_shaped();
         check_qk_norm_rope_gate_numerics();
         check_gdn_conv_recurrent_had_numerics();
+        check_gdn_conv_recurrent_tree_numerics();
         check_logits_i8_numerics();
         check_gemm_device_weight();
         check_gemm_bf16_ragged_numerics();

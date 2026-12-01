@@ -699,6 +699,28 @@ static const RadOperandSpec oGdnConvRecurrent[] = { { "x", RAD_OPD_IN, 0 },
                                                    { "o_q", RAD_OPD_OUT, 1 },
                                                    { "o_scale", RAD_OPD_OUT, 1 } };
 
+/* gdn_conv_recurrent_update_tree: the same operands, then the step's parent (RadBatch's
+ * `spec_parent`, one i32 a row). */
+static const RadOperandSpec oGdnConvRecurrentUpdateTree[] = { { "x", RAD_OPD_IN, 0 },
+                                                   { "conv_w", RAD_OPD_WEIGHT, 0 },
+                                                   { "conv_b", RAD_OPD_WEIGHT, 1 },
+                                                   { "conv_state", RAD_OPD_INOUT, 0 },
+                                                   { "conv_idx", RAD_OPD_IN, 0 },
+                                                   { "a", RAD_OPD_IN, 0 },
+                                                   { "b", RAD_OPD_IN, 0 },
+                                                   { "A_log", RAD_OPD_WEIGHT, 0 },
+                                                   { "dt_bias", RAD_OPD_WEIGHT, 0 },
+                                                   { "state", RAD_OPD_INOUT, 0 },
+                                                   { "state_idx", RAD_OPD_IN, 0 },
+                                                   { "num_accepted", RAD_OPD_IN, 0 },
+                                                   { "cu", RAD_OPD_IN, 0 },
+                                                   { "z", RAD_OPD_IN, 0 },
+                                                   { "norm_w", RAD_OPD_WEIGHT, 0 },
+                                                   { "o", RAD_OPD_OUT, 0 },
+                                                   { "o_q", RAD_OPD_OUT, 1 },
+                                                   { "o_scale", RAD_OPD_OUT, 1 },
+                                                   { "spec_parent", RAD_OPD_IN, 0 } };
+
 /* gdn_conv_recurrent_update_had: the same operands with the codes required and the Hadamard's
  * scale group (`group`, 128, or 256 for IQ8R). Mirrors libhalo's schema. */
 static const RadParamSpec pGdnConvRecurrentHad[] = {
@@ -1243,6 +1265,12 @@ static const RadOpSchema kSchemas[] = {
             "gdn_conv_update followed by gdn_recurrent_update, with q, k and v never written: the "
             "operands are the convolution's (`conv_idx` is its state_idx) and then the recurrence's "
             "without those three."),
+    SCHEMA("gdn_conv_recurrent_update_tree", pGdnConvRecurrent, oGdnConvRecurrentUpdateTree,
+           "gdn_conv_recurrent_update over a tree verify (rad_drafter_tree), anchor form: row t "
+           "continues from row spec_parent[t] of its sequence (-1 the committed state, -2 the row "
+           "before), its convolution taps its ancestors' inputs and then the committed history. "
+           "Records, window entries and outputs stay indexed by row; the core moves the accepted "
+           "path's to the front afterwards. A chain-shaped tree is gdn_conv_recurrent_update."),
     SCHEMA("gdn_conv_recurrent_update_had", pGdnConvRecurrentHad, oGdnConvRecurrentHad,
             "gdn_conv_recurrent_update, then had_quant_act_i8g over `o` at `group` 128 or 256: the "
             "codes and the per-group scale are written after the update's bf16 output; 256 is "
@@ -3918,6 +3946,19 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r3d_rad_gdn_conv_recurrent_update_had,
   r3d_gdn_conv_recurrent_update_had_scratch,
   nullptr, nullptr, nullptr, nullptr },
+
+{ "gdn_conv_recurrent_update_tree_k128_v128_bf16", "gdn_conv_recurrent_update_tree", "gdn",
+  "gdn_conv_recurrent_update over a tree verify, anchor form: row t continues from row "
+  "spec_parent[t] of its sequence (-1 the committed state, -2 the row before), its convolution "
+  "taps its ancestors' inputs and then the committed history",
+  "head_k/head_v 128, conv width 4, a sequence's block at most 16 rows, anchor state; records, "
+  "window entries and outputs stay indexed by row (libhalo's kernel, r3dh_gdn_recurrent_update.hip)",
+  "as gdn_conv_recurrent_update_k128_v128: bf16 x and o, f32 a, b, A_log, dt_bias and norm_w, the "
+  "conv state bf16, the state f32 or f16, and i32 spec_parent",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY,
+  ROW(cGdnConvRecurrent), NOTUNE,
+  nullptr, nullptr, r3d_rad_gdn_conv_recurrent_update_tree,
+  nullptr, nullptr, nullptr, nullptr, nullptr },
 
 /* ------------------------------------------------------------------ r3d_gemm_fp8a16_nt_m1.hip
  *
