@@ -183,15 +183,21 @@ inline long long calib_target() {
  * calibration from a killed one, and for a per-expert file (CalibExperts) a barely-routed expert
  * from an exercised one: libquant reads a per-expert file only when it holds several times K
  * rows. `domain` is what the tap summed; a reader quantising in another domain converts the file
- * itself (libquant's calib_sum). */
+ * itself (libquant's calib_sum).
+ *
+ * The file is staged as `<path>.tmp` and renamed into place, so a file that exists is a file
+ * that is whole: a run killed mid-dump leaves a stray `.tmp` and no truncated Gram. Readers
+ * open the exact name (libquant's gram_path), so a staging file is invisible to them; a `.tmp`
+ * left in a calib directory is a tap that died, say so at once rather than convert against it. */
 inline bool calib_write_host_to(const char* dir, const float* h, int64_t k, long long rows,
                                  const char* what, uint32_t domain, int rank) {
     if (!dir || !*dir || !h || k <= 0) return false;
-    char path[512];
+    char path[512], stage[512];
     std::snprintf(path, sizeof path, "%s/gram.r%d.%s.bin", dir, rank, what);
-    FILE* f = std::fopen(path, "wb");
+    std::snprintf(stage, sizeof stage, "%s.tmp", path);
+    FILE* f = std::fopen(stage, "wb");
     if (!f) {
-        std::fprintf(stderr, "radiance: calibration cannot write %s\n", path);
+        std::fprintf(stderr, "radiance: calibration cannot write %s\n", stage);
         return false;
     }
     char hdr[32] = {};
@@ -206,8 +212,13 @@ inline bool calib_write_host_to(const char* dir, const float* h, int64_t k, long
     const bool okw = std::fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr &&
                      std::fwrite(h, 4, n, f) == n;
     std::fclose(f);
-    if (!okw) std::fprintf(stderr, "radiance: calibration write to %s was short\n", path);
-    return okw;
+    if (!okw || std::rename(stage, path) != 0) {
+        std::remove(stage);
+        std::fprintf(stderr, "radiance: calibration write to %s %s\n", path,
+                     okw ? "could not be placed" : "was short");
+        return false;
+    }
+    return true;
 }
 
 inline bool calib_write_host(const float* h, int64_t k, long long rows, const char* what,
