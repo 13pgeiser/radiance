@@ -280,7 +280,7 @@ list(APPEND R3D_SRC
 # The host sources are declaration only: the row table and the operand descriptions. They are pure
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected
 # without ROCm. On gfx1100 the dense and routed IQR rows add their reversible host weight layouts.
-set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3dh_moe_w4_layout.cpp r3dh_i8_layout.cpp r3dh_w2a8_layout.cpp)
+set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp r3dh_moe_w4_layout.cpp r3dh_i8_layout.cpp r3dh_w2a8_layout.cpp)
 if(R3D_GPU_TARGETS STREQUAL "gfx1100")
   list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
   list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")

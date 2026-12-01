@@ -70,8 +70,8 @@ The table groups the rows by family; `r3d_rows.cpp` and `r3d.h` hold the full se
 | `misc` | `prefetch` (read a weight's leading `bytes` into the on-die cache beside a collective; `blocks` overrides the `nb` workgroup count, writes nothing) |
 | `collective` | libhalo's multi-card rows, `r3dh_` renamed: `all_reduce` and `all_gather` over P2P IPC scratch as one-shot (2, 3, 4 and 8 ranks; the 2-rank `wht6` payload) and two-shot (3, 4 and 8 ranks; the `ti8` int8 junction) forms plus their narrow `_lane` launches, and the fused junctions `ar_rmsnorm_quant_i8`, `ar_rmsnorm_quant_i8g`, `ar_ln_had_quant_i8`, `ar_rmsnorm_quant_fp8`, `ar_rmsnorm_had_quant_i8g`, `ar_rmsnorm_post_quant_fp8`, `ar_hc_write` and `ar_gather_hc_write` (four-rank takes when the world is 4). Every row constrains `device.p2p` and has a `_host` twin (the same kernel and op over a pinned-host mailbox) for rigs without peer access; each collective is never concurrent, and none has a shape description (a peer is needed), so the selftest's row loop skips them |
 
-The table holds 273 rows over 119 schemas; `r3d_selftest` checks every schema slot for slot against
-the `libref.so` beside the plugin. Forty-seven rows carry tune axes (see
+The table holds 277 rows over 122 schemas; `r3d_selftest` checks every schema slot for slot against
+the `libref.so` beside the plugin. Eighty-five rows carry tune axes (see
 [Tunable params](#tunable-params)); the rest are single-implementation.
 
 There are two int8 activation rows because the reference has two ops and they are not
@@ -614,12 +614,58 @@ pending asynchronous error first). Clear the flag after the arguments are staged
 launch, read it straight back, and on a refusal name the error and print the grid, block, waves,
 splits and width the launcher chose.
 
-**No collective rows.** The parts in this family are single-GPU, and an all-reduce over the host
-link most of them sit on is slower than sending the bytes through the host, so that optional symbol
-is omitted, which is the ABI's own answer. `rad_kernel_chain` is exported: the GEMM, moe, logit
-softcap, decode attention, activation-quantiser and gated-quantiser rows whose launch emits an
-`r4dchain` instantiation are listed there,
-and every other row keeps the queue's barrier.
+**Collective rows.** The all-reduce family is libhalo's, ported (`r3dh_ar_*.hip`): 30 rows over 10 ops
+(`all_reduce`, `all_gather`, and the fused `ar_rmsnorm_quant_i8`, `ar_rmsnorm_quant_i8g`,
+`ar_rmsnorm_quant_fp8`, `ar_rmsnorm_post_quant_fp8`, `ar_rmsnorm_had_quant_i8g`, `ar_ln_had_quant_i8`,
+`ar_hc_write`, `ar_gather_hc_write`), at the rank counts libhalo has each form for (2, 3, 4, 8), each
+with a derived `_host` twin that exchanges through a pinned-host mailbox, chosen when the cards
+cannot reach each other. Every row requires `world_size` >= 2, so a one-card engine resolves none of
+them. The peer scratch and flags are allocated `hipDeviceMallocUncached` on gfx110x and
+`hipDeviceMallocFinegrained` elsewhere (`r3dh_ar_oneshot_2rank_exact.hip`, `r3dh_ar_peer_flags`):
+fine-grained peer memory hung both cards on the first request of a two-card 7900 XTX run (upstream
+issue 742). The rows have no operand description (a collective needs a peer, so a single-process
+tool cannot describe one); `ar_rmsnorm_quant_fp8` and `ar_gather_hc_write` carry libhalo's fusion
+hooks (`r3d_fuse.cpp`). `rad_kernel_collective` is exported; the collectives are never concurrent and
+are not in the chain list. `rad_kernel_chain` is exported: the GEMM, moe, logit softcap, decode
+attention, activation-quantiser and gated-quantiser rows whose launch emits an `r4dchain`
+instantiation are listed there, and every other row, the collectives included, keeps the queue's
+barrier.
+
+**Checked, and not.** `r3d_selftest` runs the exact two-rank all-reduce (`ar_oneshot_2rank_exact` and
+its lane form) by value with the ranks as threads: on two cards rank r on card r, on one card with
+`R3D_SELFTEST_ONE_CARD=1` both ranks on card 0 (the allocation, the rendezvous, the handshake and the
+arithmetic; not the cross-card link). Each rank runs three rounds back to back on one instance with no
+host rendezvous between them -- the engine's rank barrier is per step, not per launch
+(`core/runtime/rank_barrier.h`), so the per-launch seq/slot protocol of `r3dh_ar_seq.h` is what is
+under test. `--case ar_two_rank` reruns just this check. The fused rows, the wider rank counts and
+the host twins have no run here. A tp 2 run over two real cards has NOT been done: see the next
+section.
+
+### Two-card validation (needs two gfx110x cards; not run in-tree)
+
+For a tester with two RX 7900 XTX (gfx1100, `tp: 2`), reproducing upstream issue 742 on this branch.
+1. Build the branch as in the issue: `CC=/opt/rocm/llvm/bin/clang CXX=/opt/rocm/llvm/bin/clang++ CMAKE_ARGS="-DRAD_GPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release" ./build.sh`.
+2. The unit check, no model, about a minute: `./build/bin/r3d_selftest build/radiance_home/kernels/libr3d.so 2>&1 | sed -n '/== two-rank all-reduce/,/^== /p'`. Expect two lines `ok   ar_oneshot_2rank_exact: both ranks sum ...` and `ok   ar_oneshot_2rank_exact_lane: ...`. A hang is issue 742's symptom (kill it with Ctrl-C and report). Also run `rocm-smi --showhw` or `HIP_VISIBLE_DEVICES=0,1` so both cards are visible.
+3. The engine, with the reporter's config plus the library list pinned (save as `repro.yaml`; use the reporter's model path):
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: "libr3d,libavx,spechub,libref"
+memory:
+  gpu-headroom-mib: 256
+models:
+  qwen3.8-27b-iq6r:
+    model: /opt/models/rad/qwen3.8-27b-iq6r-v4.rad
+    tp: 2
+    max-num-seqs: 4
+    max-model-len: 131072
+    kv-cache-dtype: i8
+```
+   Start it with peer access required, so a silent fall back to host memory cannot hide a failure: `./build/bin/radiance --config repro.yaml --p2p on 2>&1 | tee run-p2p.log`. The log must say `device: the 2 cards reach each other's memory directly (peer to peer)` and a `kernel selection` line naming `libr3d` (not `libhalo`).
+4. First request (issue 742 hung here): `curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"What is 65 * 3?"}],"max_tokens":64}'`. Expect an answer containing `195` within seconds and no `stuck-exit` in the log.
+5. Long prompt, timed, p2p against host memory: write `long.json` with `python3 -c "import json; print(json.dumps({'messages':[{'role':'user','content':'word '*12000+'\nWhat is 65 * 3?'}],'max_tokens':16}))" > long.json`, then `time curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d @long.json | head -c 300`. Stop the server, restart with `--p2p off` (log `run-off.log`) and time the same request. The reporter measured p2p about 30-35% faster on prefill.
+6. Report: both logs' `peer to peer` and `kernel selection` lines, any `stuck`, `error` or `fault` line, the answer from step 4, both timings from step 5, and the card driver and ROCm versions.
 
 ## What is not here yet
 

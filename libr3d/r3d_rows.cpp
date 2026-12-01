@@ -2929,6 +2929,9 @@ int r3dh_rad_ar_rmsnorm_quant_i8g(const RadArgs*, RadStream);
 int r3dh_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream);
 }
 
+extern "C" int r3d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
+extern "C" int r3d_fuse_ar_gather_hc_write(const RadParam*, int, uint64_t, int, RadFuseStep*);
+
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -5626,7 +5629,7 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   r3dh_rad_ar_ln_init, r3dh_rad_ar_fini, r3dh_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr,
   nullptr, nullptr,
   /* `all_reduce` + `rmsnorm_quant_fp8`, both wires (halo_fuse.cpp). */
-  nullptr /* r3d_fuse_ar_rmsnorm_quant_fp8 (48c) */ },
+  r3d_fuse_ar_rmsnorm_quant_fp8 },
 
 { "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "quant",
   "the two-rank all-reduce and the residual add, RMS norm, 128-wide Hadamard and per-(row, 128) "
@@ -5712,7 +5715,7 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   ROW(cHaloArGatherHcWrite), ROW(tHaloAr), nullptr,
   r3dh_rad_ar_ln_init, r3dh_rad_ar_fini, r3dh_rad_ar_gather_hc_write,
   r3dh_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
-  nullptr, nullptr, nullptr /* r3d_fuse_ar_gather_hc_write (48c) */ },
+  nullptr, nullptr, r3d_fuse_ar_gather_hc_write },
 
 { "ar_gather_hc_write_4rank", "ar_gather_hc_write", "norm",
   "moe_gather folded in front of the four-rank ar_hc_write: each block sums its words' tokens "
@@ -5732,7 +5735,7 @@ R3D_WIN_ROW(512, 8, i8kv, i8, cWinH512G8I8, "int8 (an f16 scale of K and of V pe
   ROW(cHaloArGatherHcWrite4), ROW(tHaloAr), nullptr,
   r3dh_rad_ar_hc_wide_init, r3dh_rad_ar_fini, r3dh_rad_ar_gather_hc_write_4rank,
   r3dh_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
-  nullptr, nullptr, nullptr /* r3d_fuse_ar_gather_hc_write (48c) */ },
+  nullptr, nullptr, r3d_fuse_ar_gather_hc_write },
 
 };
 

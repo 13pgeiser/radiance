@@ -58,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 /* posix_spawn's environment; declared here rather than relying on unistd.h's _GNU_SOURCE guard. */
@@ -9747,7 +9748,131 @@ static void router_perf_main(long long M)
     }
 }
 
+/* ------------------------------------------------------------------ the two-rank all-reduce
+ * The collective rows need a peer, so no single-process row loop can run them (they have no operand
+ * description and the loop skips them). This runs the exact two-rank all-reduce the way the engine
+ * does: one thread a rank, each calling init (the peer rendezvous allocates the scratch and flags,
+ * on gfx110x as hipDeviceMallocUncached), then launching on its own card. Rank r contributes
+ * (r + 1) * (1 + i % 7) * (round + 1), so the sum is 3 * (1 + i % 7) * (round + 1) in fp32, exactly,
+ * and a stale slot or an early flag read shows as a wrong element. Three rounds on one instance, so
+ * the double-buffered slots are each reused.
+ *
+ *   two or more gfx11 cards: rank r on card r.
+ *   R3D_SELFTEST_ONE_CARD=1: both ranks on card 0, each on its own non-blocking stream, with the
+ *   launch pinned to 2 blocks of 256 threads so both ranks' grids are resident at once (a rank
+ *   whose blocks never start never publishes its flag, and the other spins). Protocol, allocation
+ *   and arithmetic are checked; the cross-card link is not.
+ * Neither condition holding is a skip. */
+struct ArRank {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0;
+    bool one_card = false;
+    long long numel = 0;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    long long bad = 0;
+};
+#ifdef RAD_HAVE_HIP
+static void ar_rank_worker(ArRank* t) {
+    using namespace moenum;
+    if (hipSetDevice(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    hipStream_t st = nullptr;
+    if (t->one_card && hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) {
+        t->rc_init = RAD_E_DEVICE; return;
+    }
+    std::vector<RadParam> p = { pi("world_size", 2), pi("numel", t->numel), ps("dtype", "fp32"),
+                                pi("exact", 1) };
+    t->rc_init = t->row->init(p.data(), (int)p.size(), t->rank, 2, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+    if (t->one_card) { p.push_back(pi("nblocks", 2)); p.push_back(pi("nthreads", 256)); }
+    void *din = nullptr, *dout = nullptr;
+    if (hipMalloc(&din, (size_t)t->numel * 4) != hipSuccess ||
+        hipMalloc(&dout, (size_t)t->numel * 4) != hipSuccess) { t->rc_launch = RAD_E_NOMEM; return; }
+    std::vector<float> h((size_t)t->numel), got((size_t)t->numel);
+    for (int round = 0; round < 3 && t->rc_launch == RAD_OK; ++round) {
+        for (long long i = 0; i < t->numel; ++i)
+            h[(size_t)i] = (float)((t->rank + 1) * (1 + i % 7) * (round + 1));
+        /* Staged on the rank's own stream, the one the launch runs on. The one-card stream is
+         * non-blocking, so a NULL-stream hipMemcpy/hipMemset is ordered against neither it nor the
+         * other rank's, and the copy or the zero fill can then land on either side of the kernel:
+         * a whole round reads round-1 input or a zeroed output. That was 48e's intermittent
+         * "round 0 right, rounds 1-2 wholly wrong"; the kernel's round protocol is fine (see
+         * r3dh_ar_seq.h -- scratch alternates per launch so back-to-back rounds may overlap). */
+        hipMemcpyAsync(din, h.data(), (size_t)t->numel * 4, hipMemcpyHostToDevice, st);
+        hipMemsetAsync(dout, 0, (size_t)t->numel * 4, st);
+        RadTensor ts[2] = { vec(din, RAD_F32, t->numel), vec(dout, RAD_F32, t->numel) };
+        RadArgs a{};
+        a.t = ts; a.n_t = 2; a.p = p.data(); a.n_p = (int)p.size();
+        a.instance = t->inst; a.rank = t->rank; a.world_size = 2;
+        t->rc_launch = t->row->launch(&a, (RadStream)st);
+        if (st) hipStreamSynchronize(st); else hipDeviceSynchronize();
+        hipMemcpy(got.data(), dout, (size_t)t->numel * 4, hipMemcpyDeviceToHost);
+        for (long long i = 0; i < t->numel; ++i)
+            if (got[(size_t)i] != (float)(3 * (1 + i % 7) * (round + 1))) ++t->bad;
+    }
+    hipFree(din); hipFree(dout);
+}
+#endif
+
+static void check_ar_two_rank() {
+    std::printf("== two-rank all-reduce, ranks as threads\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the all-reduce is not run");
+#else
+    int nd = 0;
+    if (hipGetDeviceCount(&nd) != hipSuccess || nd == 0) { skip("no device visible"); return; }
+    /* gfx11 cards only: this box has one 7900 XTX and, as device 1, the Ryzen's integrated
+     * graphics, which reports as a second HIP device but cannot peer. Same filter as libhalo. */
+    std::vector<int> devs;
+    for (int d = 0; d < nd; ++d) {
+        hipDeviceProp_t pr;
+        if (hipGetDeviceProperties(&pr, d) == hipSuccess && !std::strncmp(pr.gcnArchName, "gfx11", 5))
+            devs.push_back(d);
+    }
+    if (devs.size() < 2) {
+        const char* e1 = std::getenv("R3D_SELFTEST_ONE_CARD");
+        if (devs.empty()) { skip("no gfx11 card visible"); return; }
+        if (!(e1 && *e1 && std::strcmp(e1, "0") != 0)) {
+            skip("one card: set R3D_SELFTEST_ONE_CARD=1 to run both ranks on it");
+            return;
+        }
+        devs.assign(2, devs[0]);
+    }
+    const bool one_card = devs[0] == devs[1];
+    const char* names[] = { "ar_oneshot_2rank_exact", "ar_oneshot_2rank_exact_lane" };
+    for (const char* name : names) {
+        const RadKernelInfo* row = nullptr;
+        for (int i = 0; i < rows() && !row; ++i)
+            if (row_at(i) && !std::strcmp(row_at(i)->name, name)) row = row_at(i);
+        if (!row || !row->init || !row->fini || !row->launch) { fail("%s: row absent", name); continue; }
+        ArRank r0, r1;
+        r0.row = r1.row = row; r0.rank = 0; r1.rank = 1;
+        r0.dev = devs[0]; r1.dev = devs[1];
+        r0.one_card = r1.one_card = one_card;
+        r0.numel = r1.numel = 8192;
+        std::thread ta(ar_rank_worker, &r0), tb(ar_rank_worker, &r1);
+        ta.join(); tb.join();
+        if (r0.rc_init != RAD_OK || r1.rc_init != RAD_OK) {
+            fail("%s: init returned %d / %d", name, r0.rc_init, r1.rc_init); continue;
+        }
+        if (r0.rc_launch != RAD_OK || r1.rc_launch != RAD_OK) {
+            fail("%s: launch returned %d / %d", name, r0.rc_launch, r1.rc_launch);
+        } else if (r0.bad || r1.bad) {
+            fail("%s: %lld / %lld elements wrong over three rounds", name, r0.bad, r1.bad);
+        } else {
+            ok("%s: both ranks sum 3 * (1 + i %% 7) * round, bit for bit, three rounds%s", name,
+               one_card ? " (both ranks on one card)" : "");
+        }
+        row->fini(r0.inst); row->fini(r1.inst);
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
+    {   /* Before the runtime starts: two ranks on one card need a hardware queue each. */
+        const char* oc = std::getenv("R3D_SELFTEST_ONE_CARD");
+        if (oc && *oc && std::strcmp(oc, "0") != 0 && !std::getenv("GPU_MAX_HW_QUEUES")) setenv("GPU_MAX_HW_QUEUES", "16", 0);
+    }
     /* Unbuffered stdout, so when a row dies the last line printed is the last thing that worked,
      * even when output goes to a file or pipe. */
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -9759,7 +9884,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--halo") && i + 1 < argc) g_halo_path = argv[++i];
         else if (!std::strcmp(argv[i], "--rgrow") && i + 1 < argc) g_rgrow = argv[++i];
         else if (!std::strcmp(argv[i], "--help")) {
-            std::printf("usage: r3d_selftest <path>/libr3d.so [--case <row>]\n");
+            std::printf("usage: r3d_selftest <path>/libr3d.so [--case <row>|ar_two_rank]\n");
             return 0;
         } else if (!path) path = argv[i];
     }
@@ -9803,6 +9928,7 @@ int main(int argc, char** argv) {
         check_rope_table_numerics();
         check_index_ops_numerics();
         check_prefetch_numerics();
+        check_ar_two_rank();
         check_mul_weight_numerics();
         check_chan_affine_numerics();
         check_gemm_nt_bias_numerics();
@@ -9863,6 +9989,13 @@ int main(int argc, char** argv) {
         return (failed || g_fail) ? 1 : 0;
     }
 
+    /* The two-rank all-reduce is a check, not a row: --case ar_two_rank runs it alone (the
+     * one-card protocol test needs ten runs, not ten full selftests). */
+    if (!std::strcmp(g_case, "ar_two_rank")) {
+        check_ar_two_rank();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
     for (int i = 0; i < rows(); ++i) {
         const RadKernelInfo* k = row_at(i);
         if (k && k->name && !std::strcmp(k->name, g_case)) return run_row(i);
