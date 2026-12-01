@@ -276,6 +276,10 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
             CHECK_OK(rad_memset_async(seen, 0, (int64_t)words * sizeof(unsigned), st.s));
             CHECK_OK(rad_stream_sync(st.s));
             rad_dev_chain_infer(fenced ? 1 : 2);
+            /* A card that keeps its argument ring in pinned host memory does not chain, and this
+             * asks what a chained launch finds: there is none to ask. */
+            if (!rad::aql::chains(st.s))
+                SKIP("the card keeps kernel arguments in host memory, where launches do not chain");
             for (unsigned i = 0; i < n; ++i) {
                 /* In runs of eight with a host wait between them, as a recall ends in one. */
                 if (i % 8 == 0) CHECK_OK(rad_stream_sync(st.s));

@@ -91,6 +91,12 @@ int chain_marks(void* stream, unsigned* seen, unsigned n);
  * RAD_E_UNSUPPORTED in a build without the backend. */
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n);
 
+/* Whether launches on `stream` chain now: the engine asked for them (rad_dev_chain_infer), the
+ * backend writes the record a chained form reads, and the argument ring is in VRAM. A card that
+ * keeps its ring in pinned host memory does not chain, so a test whose subject is what a chained
+ * launch finds there skips on it (tests/device_test.cpp). */
+int chains(void* stream);
+
 }  // namespace aql
 }  // namespace rad
 
