@@ -172,7 +172,16 @@ int main(int argc, char** argv) {
     const auto row_count = reinterpret_cast<decltype(&rad_kernel_count)>(dlsym(library, "rad_kernel_count"));
     const auto row_at = reinterpret_cast<decltype(&rad_kernel_at)>(dlsym(library, "rad_kernel_at"));
     IQR_CHECK(row_count && row_at);
-    auto match = [&](const iqr_fixture::Params& params) {
+    /* The catalogue scan: the row the selector would pick -- highest priority, a tie to the row
+     * declared first (core/plugin/select.cpp) -- among the device rows of moe_gemm_q whose
+     * constraints hold. `only` narrows the scan to a name prefix: the model_moe_iqr_* rows are
+     * pinned to one model's class widths, but an i8a8h geometry is also moe_gemm_iqr's (the
+     * generic row, any widths) and moe_gemm_i8a8's (the rotated int8 trunk; rows of one op are
+     * declared narrowest first, so the IQR rows win the tie), and the engine separates them on
+     * the weight's encoding at build time
+     * (core/build/rad_builder.cpp: a hookless row reads one plane, an IQR weight is several),
+     * which a geometry cannot state. */
+    auto match = [&](const iqr_fixture::Params& params, const char* only = nullptr) {
         rad::Geometry geometry;
         for (const auto& param : params) {
             if (param.kind == RAD_P_INT) geometry.set_i(param.key, param.ival);
@@ -182,14 +191,16 @@ int main(int argc, char** argv) {
         for (int index = 0; index < row_count(); ++index) {
             const auto* candidate = row_at(index);
             if (candidate->domain != RAD_DOMAIN_DEVICE || std::strcmp(candidate->op, "moe_gemm_q")) continue;
+            if (only && std::strncmp(candidate->name, only, std::strlen(only))) continue;
             if (std::all_of(candidate->constraints, candidate->constraints + candidate->n_constraints,
-                    [&](const RadConstraint& constraint) { return rad::constraint_holds(constraint, geometry); })) {
-                IQR_CHECK(!row);
+                    [&](const RadConstraint& constraint) { return rad::constraint_holds(constraint, geometry); })
+                && (!row || candidate->priority > row->priority)) {
                 row = candidate;
             }
         }
         return row;
     };
+    constexpr const char* kIqr = "model_moe_iqr_";
     constexpr std::array<int, 3> even_widths{512, 768, 1280};
     std::array<const RadKernelInfo*, even_widths.size()> rows{};
     for (size_t index = 0; index < rows.size(); ++index) {
@@ -197,9 +208,12 @@ int main(int argc, char** argv) {
         const int odd = even == 1280 ? 1280 : 1280 - even;
         const auto geometry = iqr_fixture::params(even, odd);
         const std::string name = "model_moe_iqr_" + std::to_string(even) + "_" + std::to_string(odd) + "_strict";
-        const auto* row = rows[index] = match(geometry);
+        const auto* row = rows[index] = match(geometry, kIqr);
         IQR_CHECK(row && name == row->name && row->layout && row->relayout && row->unrelayout
             && row->opd_shape && row->launch && !row->scratch);
+        /* The unscoped scan picks it too: i8a8h is the sibling row's dtype as well, and the tie
+         * goes to the row declared first -- these IQR rows. */
+        IQR_CHECK(match(geometry) == row);
         RadOpdDesc desc{};
         for (int operand : {0, 1}) {
             IQR_CHECK(row->opd_shape(geometry.data(), geometry.size(), operand, &desc) == RAD_OK);
@@ -224,23 +238,26 @@ int main(int argc, char** argv) {
         for (int tokens : {0, 1, 2048, 2049}) {
             invalid[0] = RAD_INT("M", tokens);
             const bool supported = tokens == 1 || tokens == 2048;
-            IQR_CHECK(match(invalid) == (supported ? row : nullptr));
+            IQR_CHECK(match(invalid, kIqr) == (supported ? row : nullptr));
             IQR_CHECK(row->opd_shape(invalid.data(), invalid.size(), 8, &desc) == (supported ? RAD_OK : RAD_E_SHAPE));
         }
         invalid = geometry;
         invalid[5] = RAD_INT("n_expert", 510);
-        IQR_CHECK(!match(invalid));
+        IQR_CHECK(!match(invalid, kIqr));
+        /* The generic moe_gemm_iqr row still covers 510 experts (its band is "at most 512"); only
+         * the model gate rows are pinned to the fixture's 512. */
+        IQR_CHECK(match(invalid) && !std::strcmp(match(invalid)->name, "moe_gemm_iqr"));
         invalid = geometry;
         invalid[11] = RAD_STR("a_order", "sorted");
-        IQR_CHECK(!match(invalid));
+        IQR_CHECK(!match(invalid, kIqr));
         invalid = geometry;
         invalid[10] = RAD_STR("dtype", "w4nl64a8i8h");
-        IQR_CHECK(!match(invalid));
+        IQR_CHECK(!match(invalid, kIqr));
         invalid[10] = RAD_STR("dtype", "fp8a8f32");
         const auto* fallback = match(invalid);
         IQR_CHECK(fallback && !std::strcmp(fallback->name, "moe_gemm_q_e4m3"));
     }
-    IQR_CHECK(!match(iqr_fixture::params(512, 512)));
+    IQR_CHECK(!match(iqr_fixture::params(512, 512), kIqr));
     if (catalogue) { dlclose(library); return 0; }
     int count = 0;
     const auto status = hipGetDeviceCount(&count);
