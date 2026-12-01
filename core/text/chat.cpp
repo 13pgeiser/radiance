@@ -479,10 +479,31 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     /* Checked before either schema reaches the converter. A response format that does not parse
      * is left for the template to refuse. */
     {
-        const ojson schema = opt.json_schema.empty()
-                           ? ojson()
-                           : ojson::parse(opt.json_schema, nullptr, /*allow_exceptions=*/false);
-        if (json_depth(tools) > kMaxSchemaDepth || json_depth(schema) > kMaxSchemaDepth) {
+        constexpr int64_t kMaxSchemaValues = 1LL << 20;
+        constexpr size_t  kMaxSchemaBytes  = 16ULL << 20;
+        if (!opt.json_schema.empty()) {
+            if (opt.json_schema.size() > kMaxSchemaBytes) {
+                out->error = "a response schema exceeds the maximum size";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+            bool over = false, deep = false;
+            const ojson schema = ojson::parse_bounded(
+                opt.json_schema, kMaxSchemaValues, (int)kMaxSchemaDepth, &over, &deep);
+            if (deep || json_depth(schema) > kMaxSchemaDepth) {
+                out->error = "a tool or response schema nests more than " +
+                             std::to_string(kMaxSchemaDepth) + " levels deep";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+            if (over) {
+                out->error = "a response schema carries more than " +
+                             std::to_string(kMaxSchemaValues) + " values";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+        if (json_depth(tools) > kMaxSchemaDepth) {
             out->error = "a tool or response schema nests more than " +
                          std::to_string(kMaxSchemaDepth) + " levels deep";
             RAD_WARN("chat: %s", out->error.c_str());
