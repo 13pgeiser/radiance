@@ -266,27 +266,190 @@ gemm_nt_bias_mfma_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
                 acc[tm][tn] = mfma_bf16(af[tm], bf[tn], acc[tm][tn]);
     }
 
+    nb_with_act(act, [&](auto actc) {
+        constexpr int ACT = decltype(actc)::value;
+        auto epi = [&](auto resc) {
+            constexpr bool RES = decltype(resc)::value;
 #pragma unroll
-    for (int tm = 0; tm < 2; ++tm) {
+            for (int tn = 0; tn < 2; ++tn) {
+                const int n = n0 + tn * 16 + r;
+                if (n >= N) continue;
+                const float bv = bias_f32 ? ((const float*)Bias)[n]
+                                          : bf16_to_f32(((const uint16_t*)Bias)[n]);
+                uint16_t* cp = C + (long long)(m0 + 4 * g) * ldc + n;
+                const uint16_t* rp = RES ? Res + (long long)(m0 + 4 * g) * ldr + n : nullptr;
 #pragma unroll
-        for (int tn = 0; tn < 2; ++tn) {
-            const int n = n0 + tn * 16 + r;
-            if (n >= N) continue;
-            const float bv = bias_f32 ? ((const float*)Bias)[n]
-                                      : bf16_to_f32(((const uint16_t*)Bias)[n]);
+                for (int tm = 0; tm < 2; ++tm)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int m = m0 + tm * 16 + 4 * g + e;
-                if (m < M) {
-                    float t = bf16_to_f32(f32_to_bf16(acc[tm][tn][e] + bv));
-                    if (act) t = bf16_to_f32(f32_to_bf16(nb_act_eval(act, t)));
-                    if (has_res)
-                        t = bf16_to_f32(f32_to_bf16(bf16_to_f32(Res[(long long)m * ldr + n]) + t));
-                    C[(long long)m * ldc + n] = f32_to_bf16(t);
+                    for (int e = 0; e < 4; ++e) {
+                        const int mo = tm * 16 + e;
+                        if (m0 + 4 * g + mo < M)
+                            nb_epi_one<ACT, RES>(acc[tm][tn][e], bv, RES ? rp + (long long)mo * ldr : nullptr,
+                                                 cp + (long long)mo * ldc);
+                    }
+            }
+        };
+        if (has_res) epi(std::true_type{}); else epi(std::false_type{});
+    });
+}
+
+
+/* ---- gemm_nt_bias at prefill heights: 128x128 a block, four waves each a 64x64 quadrant (4x4
+ * 16x16 MFMA tiles; the f16 MFMA with a bf16 fallback, see emax8 in cdna_common.h), K staged 32
+ * at a time through LDS with the next stage's global loads issued
+ * into registers before the current stage's MFMAs. Each lane reads 8 consecutive K (16 bytes) of
+ * its row for 4 MFMA steps: a permutation of K within the stage that A and W share. 20 KiB of LDS
+ * and 77 VGPRs leave three blocks a CU; a 64-wide stage (36 KiB) allowed one and was 25% slower
+ * end to end. The tile wants M of a few thousand: at M = 1024, N = 1280 its 80 blocks leave a third
+ * of the 120 CUs idle, slower than cdna_vocab_bf16's 128-row tile for gemm_nt. The epilogue
+ * is gemm_nt_bias_mfma_kernel's (bias, act and residual each rounded to bf16). Needs K, lda and
+ * ldw multiples of 8 and 16-byte aligned A and W; rows and columns past M and N are zero-filled. */
+constexpr int kT128K  = 32;
+/* LDS rows of kT128K bf16 (64 bytes) unpadded, the four 16-byte chunks XOR-swizzled by row & 3:
+ * the old 80-byte pitch left the fragment reads 2-way bank conflicted (64 B/clk a CU, not 128). */
+constexpr int kT128LP = kT128K;
+
+template <int BM>
+__global__ void __launch_bounds__(256)
+gemm_nt_bias_t128_kernel(const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
+                         const void* __restrict__ Bias, const uint16_t* __restrict__ Res,
+                         uint16_t* __restrict__ C, int M, int N, int K,
+                         long long lda, long long ldw, long long ldc, long long ldr,
+                         int act, int bias_f32, int has_res)
+{
+    __shared__ __align__(16) uint16_t sA[BM * kT128LP];
+    __shared__ __align__(16) uint16_t sB[128 * kT128LP];
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wid  = tid / kWave;
+    /* A wave owns a BM x 32 column strip (BM/16 x 2 tiles), as cdna_vocab_bf16's tile (64 x 64
+     * quadrants ran the same speed). BM 64 for grids that leave the CUs short of blocks. */
+    constexpr int TM = BM / 16, TN = 2;
+    const int wr0  = 0, wc0 = wid * 32;
+    const int r    = lane & 15, g = lane >> 4;
+    const int m0   = (int)blockIdx.y * BM;
+    const int n0   = (int)blockIdx.x * 128;
+
+    /* BM (A) and 128 (W) rows x kT128K / 8 chunks of 8: 16-byte loads a stage. */
+    constexpr int CH = kT128K / 8, NA = BM * CH / 256, NB = 128 * CH / 256;
+    uint4 ra[NA], rb[NB];
+    auto gload = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int idx = i * 256 + tid;
+            const int row = idx / CH, c8 = idx % CH;
+            const int k = k0 + c8 * 8;
+            const int m = m0 + row, n = n0 + row;
+            if (i < NA)
+                ra[i] = (m < M && k < K) ? *(const uint4*)(A + (long long)m * lda + k) : make_uint4(0u, 0u, 0u, 0u);
+            rb[i] = (n < N && k < K) ? *(const uint4*)(W + (long long)n * ldw + k) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    uint32_t ea[NA], eb[NB];                           /* row exponent maxima (erange_bad) */
+#pragma unroll
+    for (int i = 0; i < NA; ++i) ea[i] = 0u;
+#pragma unroll
+    for (int i = 0; i < NB; ++i) eb[i] = 0u;
+    auto sstore = [&](auto f16c) {
+        constexpr bool F16 = decltype(f16c)::value;
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int idx = i * 256 + tid;
+            const int o = (idx / CH) * kT128LP + (((idx % CH) ^ ((idx / CH) & 3)) * 8);
+            if (i < NA) {
+                if (F16) ea[i] = emax8(ea[i], ra[i]);
+                *(uint4*)&sA[o] = F16 ? bf16x8_to_f16x8(ra[i]) : ra[i];
+            }
+            if (F16) eb[i] = emax8(eb[i], rb[i]);
+            *(uint4*)&sB[o] = F16 ? bf16x8_to_f16x8(rb[i]) : rb[i];
+        }
+    };
+
+    v4float acc[TM][TN];
+    auto run = [&](auto f16c) {
+        constexpr bool F16 = decltype(f16c)::value;
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) acc[tm][tn] = {0.0f, 0.0f, 0.0f, 0.0f};
+        gload(0);
+        for (int k0 = 0; k0 < K; k0 += kT128K) {
+            __syncthreads();
+            sstore(f16c);
+            __syncthreads();
+            if (k0 + kT128K < K) gload(k0 + kT128K);
+            __builtin_amdgcn_s_setprio(0);             /* staging raised, MFMAs base (cdna_vocab_bf16) */
+#pragma unroll
+            for (int kc = 0; kc < kT128K; kc += 32) {
+                uint4 bf[TN];
+#pragma unroll
+                for (int tn = 0; tn < TN; ++tn)
+                    bf[tn] = *(const uint4*)&sB[(wc0 + tn * 16 + r) * kT128LP + kc + 8 * (g ^ (r & 3))];
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    const uint4 af = *(const uint4*)&sA[(wr0 + tm * 16 + r) * kT128LP + kc + 8 * (g ^ (r & 3))];
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn) {
+                        if (F16) {
+                            acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.x, af.y)),
+                                                   __builtin_bit_cast(v4half, make_uint2(bf[tn].x, bf[tn].y)), acc[tm][tn]);
+                            acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.z, af.w)),
+                                                   __builtin_bit_cast(v4half, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
+                        } else {
+                            const uint32_t av[4] = { af.x, af.y, af.z, af.w };
+                            const uint32_t bv[4] = { bf[tn].x, bf[tn].y, bf[tn].z, bf[tn].w };
+#pragma unroll
+                            for (int s4 = 0; s4 < 4; ++s4)
+                                acc[tm][tn] = mfma_bf16(__builtin_bit_cast(v2short, av[s4]),
+                                                        __builtin_bit_cast(v2short, bv[s4]), acc[tm][tn]);
+                        }
+                    }
                 }
             }
+            /* the loop-carried copies of the next stage's loads stay out of the MFMA run */
+            __builtin_amdgcn_sched_barrier(0);
+            __builtin_amdgcn_s_setprio(2);
         }
+        __builtin_amdgcn_s_setprio(0);
+    };
+    /* f16 MFMA on exactly converted operands, the bf16 MFMA again for a block with a row out of
+     * f16's exact range (cdna_common.h). The four lanes of a row (tid & 3) hold its K slices. */
+    run(std::true_type{});
+    bool bad = false;
+#pragma unroll
+    for (int i = 0; i < NA + NB; ++i) {
+        uint32_t m = i < NA ? ea[i] : eb[i - NA];
+        m = emax_pk(m, (uint32_t)__shfl_xor((int)m, 1));
+        m = emax_pk(m, (uint32_t)__shfl_xor((int)m, 2));
+        bad |= erange_bad(m);
     }
+    if (__syncthreads_or(bad)) run(std::false_type{});
+
+    nb_with_act(act, [&](auto actc) {
+        constexpr int ACT = decltype(actc)::value;
+        auto epi = [&](auto resc) {
+            constexpr bool RES = decltype(resc)::value;
+            const int mr = m0 + wr0 + 4 * g;           /* this lane's first row; + tm 16 + e */
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                const int n = n0 + wc0 + tn * 16 + r;
+                if (n >= N) continue;
+                const float bv = bias_f32 ? ((const float*)Bias)[n] : bf16_to_f32(((const uint16_t*)Bias)[n]);
+                uint16_t* cp = C + (long long)mr * ldc + n;
+                const uint16_t* rp = RES ? Res + (long long)mr * ldr + n : nullptr;
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int mo = tm * 16 + e;
+                        if (mr + mo < M)
+                            nb_epi_one<ACT, RES>(acc[tm][tn][e], bv, RES ? rp + (long long)mo * ldr : nullptr,
+                                                 cp + (long long)mo * ldc);
+                    }
+            }
+        };
+        if (has_res) epi(std::true_type{}); else epi(std::false_type{});
+    });
 }
 
 }  // namespace
@@ -403,8 +566,26 @@ extern "C" int cdna_rad_gemm_nt_bias(const RadArgs* a, RadStream stream)
     if (ldc < 0 || lda < 0 || ldw < 0 || ldr < 0) return CDNA_NO(RAD_E_STRIDE);
     if (M <= 0 || ma < M || mw < N || (has_res && mr < M)) return CDNA_NO(RAD_E_SHAPE);
 
-    const dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64)), block(kBlockThreads);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    const bool t128 = M >= 64 && K % 8 == 0 && lda % 8 == 0 && ldw % 8 == 0 &&
+                      !((uintptr_t)cdna_p(A) & 15) && !((uintptr_t)cdna_p(W) & 15);
+    if (t128) {
+        /* 64-row tiles when 128-row ones leave the 120 CUs under two blocks each (SDXL's M 2048,
+         * N 1280), as cdna_vocab_bf16's gemm_launch. */
+        const long long nb128 = ((N + 127) / 128) * ((M + 127) / 128);
+#define CDNA_T128(BMV)                                                                              \
+        CDNA_KLAUNCH(gemm_nt_bias_t128_kernel<BMV>,                                                 \
+                     dim3((unsigned)((N + 127) / 128), (unsigned)((M + (BMV) - 1) / (BMV))), dim3(256), s, \
+                     (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(W), cdna_p(B),            \
+                     has_res ? (const uint16_t*)cdna_p(R) : nullptr, (uint16_t*)cdna_p(Y),         \
+                     (int)M, (int)N, (int)K, lda, ldw, ldc, ldr,                                   \
+                     act, (B->dtype == RAD_F32) ? 1 : 0, has_res ? 1 : 0)
+        if (nb128 < 240) CDNA_T128(64);
+        else             CDNA_T128(128);
+#undef CDNA_T128
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+    const dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64)), block(kBlockThreads);
     CDNA_KLAUNCH(gemm_nt_bias_mfma_kernel, grid, block, s,
                  (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(W), cdna_p(B),
                  has_res ? (const uint16_t*)cdna_p(R) : nullptr, (uint16_t*)cdna_p(Y),
@@ -412,3 +593,4 @@ extern "C" int cdna_rad_gemm_nt_bias(const RadArgs* a, RadStream stream)
                  act, (B->dtype == RAD_F32) ? 1 : 0, has_res ? 1 : 0);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
+
