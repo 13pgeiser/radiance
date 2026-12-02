@@ -84,7 +84,7 @@ constexpr int kVhaXJ = 65;       /* the f32 x stage's row stride, one x column a
  * cycles each) - 43.7 us at M = 1, on 132 KB of traffic. Templatized, the loads overlap: 8.9 us
  * (kbench, real weights, 2026-12-02; M = 2/4/8: 11.1/16.3/43.2 vs 50.3/59.3/89.1). The order of
  * the arithmetic is untouched, so the bits are the block form's - selftest and libref agree. */
-template <int HEADS, int RANK>
+template <int HEADS, int RANK, class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
@@ -94,6 +94,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
     const int tid  = (int)threadIdx.x;
+    if (CH::on) r4d_chain_wait();
 
     const int nh = HEADS > 0 ? HEADS : heads;   /* folded away when templated */
     const int nr = RANK  > 0 ? RANK  : rank;
@@ -152,6 +153,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
 
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 template <class CH = R4dUnchained>
@@ -736,12 +738,13 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
                        (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,                    \
                        x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],                        \
                        (long)v->stride[0], (long)v->stride[1], o_rs, o_hs)
-    if (chain) R4D_VHA_L(vha_postmix_kernel<r4dchain>);
-    /* The served shape (64 heads, rank 16) takes the templated f32 form unchained, where the
-     * mix dots and the 64-term output sums unroll (kbench: 8.9 us vs 43.7 at M=1). The chain
-     * form must stay on the chain kernel: chain packets can only be fetched by r4dchain. */
-    else if (heads == 64 && rank == 16) R4D_VHA_L((vha_postmix_f32<64, 16>));
-    else                                R4D_VHA_L(vha_postmix_kernel<R4dUnchained>);
+    /* The served shape (64 heads, rank 16) takes the templated f32 form, chained or not: the
+     * mix dots and the 64-term output sums unroll (kbench: 8.9 us vs 43.7 at M=1) and the CH
+     * parameter brackets that with the chain wait and completion like every other decode row. */
+    if (chain && heads == 64 && rank == 16)     R4D_VHA_L((vha_postmix_f32<64, 16, r4dchain>));
+    else if (chain)                             R4D_VHA_L(vha_postmix_kernel<r4dchain>);
+    else if (heads == 64 && rank == 16)         R4D_VHA_L((vha_postmix_f32<64, 16>));
+    else                                        R4D_VHA_L(vha_postmix_kernel<R4dUnchained>);
 #undef R4D_VHA_L
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
