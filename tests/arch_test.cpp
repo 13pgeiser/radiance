@@ -15622,8 +15622,8 @@ TEST(a_scoped_vae_preserves_checkpoint_names_and_spatial_attention_weights) {
  * rotated int4 (int6) cache and every op that reads or writes it bands on "i4r" ("i6r") (the dense
  * and sparse attention, the store, the folded prologue's store, the streamed store); the QSA
  * indexer's keys and the delta-net state keep their own widths. Any plugin that does not ask for
- * the caches by name (rad_kv_cache_dtype_i4r) refuses them: qwen35_fp8 declares no dtype for its
- * group, which the builder refuses, and says why. */
+ * the caches by name (rad_kv_cache_dtype_i4r) refuses them: rad_kv_cache_dtype returns no dtype,
+ * which the builder refuses. (qwen35_fp8 asks for them; the test after this one.) */
 TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
     for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
         const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
@@ -15653,17 +15653,89 @@ TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
                 }
         CHECK(banded >= 3);
 
-        MetaKV mk = q35fp8_meta();
-        RadBuilder b2;
         RadBuildCtx ctx = build_ctx();
         ctx.kv_dtype = (int)dt;
-        const std::string err = stderr_of([&] { (void)qwen35_fp8::declare(&b2, mk.meta(), &ctx); });
+        const std::string err = stderr_of([&] {
+            CHECK_EQ(rad::arch::rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID); });
         CHECK(err.find(name) != std::string::npos);
-        for (const RecKV& g : b2.kv_groups) CHECK(g.d.dtype != dt);
-        CHECK_EQ(rad::arch::rad_kv_cache_dtype(&ctx, RAD_BF16), (uint32_t)RAD_DT_INVALID);
         CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), dt);
         ctx.kv_dtype = RAD_I8;
         CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I8);
+    }
+}
+
+/* The dense Qwen3.5/3.8-27B serves them too: 24 query heads over 4 KV heads at head_dim 256 are six
+ * a KV head at tp 1 and 2, one of the geometries the rotated rows are at. Its attention group is
+ * the rotated cache, every op that reads or writes it bands on the dtype and pages at 4 tokens (the
+ * MTP head's included), and a DFlash2 drafter's own group keeps int8. A geometry the rows are not
+ * at (eight queries a KV head, the 35B-A3B's) is refused, by name. */
+TEST(qwen35_fp8_serves_the_rotated_caches_at_six_queries_a_kv_head) {
+    for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+        const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
+        for (const int world : { 1, 2 }) {
+            MetaKV mk = q35fp8_meta();
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.kv_dtype = (int)dt;
+            REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+            int attn = 0;
+            for (const RecKV& g : b.kv_groups) {
+                if (g.name.find("kv_attn") != std::string::npos) {
+                    ++attn;
+                    CHECK_EQ(g.d.dtype, dt);
+                    CHECK_EQ(g.d.head_dim, (int64_t)256);
+                } else {
+                    CHECK(g.d.dtype != (uint32_t)RAD_I4R && g.d.dtype != (uint32_t)RAD_I6R);
+                }
+            }
+            CHECK_EQ(attn, 1);
+            /* The attention ops declare the page (kv_store reads the resolved one back). */
+            int banded = 0, paged = 0;
+            for (const RecOp& o : b.ops) {
+                const bool attn = o.op.rfind("attn_paged", 0) == 0;
+                for (const RecParam& p : o.p) {
+                    if (p.key == "kv_dtype") {
+                        CHECK_EQ(p.sval, name);
+                        ++banded;
+                    }
+                    if (attn && p.key == "block_size") {
+                        CHECK_EQ(p.ival, 4LL);
+                        ++paged;
+                    }
+                }
+            }
+            CHECK(banded >= 3);
+            CHECK(paged >= 2);   /* the trunk's attention and the MTP head's */
+        }
+        {   /* A DFlash2 drafter beside the rotated trunk keeps the int8 cache. */
+            MetaKV mk = with_dflash2(q35fp8_meta());
+            RadBuilder b;
+            RadBuildCtx ctx = spec_ctx(0, 1, 7);
+            ctx.kv_dtype = (int)dt;
+            REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+            int attn = 0, draft = 0;
+            for (const RecKV& g : b.kv_groups) {
+                if (g.name.find("kv_attn") != std::string::npos) { ++attn; CHECK_EQ(g.d.dtype, dt); }
+                if (g.name.find("kv_draft") != std::string::npos) {
+                    ++draft;
+                    CHECK_EQ(g.d.dtype, (uint32_t)RAD_I8);
+                }
+            }
+            CHECK_EQ(attn, 1);
+            CHECK_EQ(draft, 1);
+        }
+        {   /* Sixteen heads over two: eight a KV head, no rotated rows. */
+            MetaKV mk = q35fp8_meta();
+            mk.m.n_head    = 16;
+            mk.m.n_head_kv = 2;
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx();
+            ctx.kv_dtype = (int)dt;
+            const std::string err = stderr_of([&] {
+                CHECK_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED); });
+            CHECK(err.find(name) != std::string::npos);
+            for (const RecKV& g : b.kv_groups) CHECK(g.d.dtype != dt);
+        }
     }
 }
 

@@ -1078,8 +1078,9 @@ static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
     if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) {
         const int six = c->kv_dtype == RAD_I6R;
         fprintf(stderr, "radiance: --kv-cache-dtype %s: this model's attention has no rotated "
-                        "int%d cache (it is Qwen3.8-Flash-Next's, qwen4exp_fp8); i8 is the 8-bit cache "
-                        "every paged attention serves\n", six ? "i6r" : "i4r", six ? 6 : 4);
+                        "int%d cache (Qwen3.8-Flash-Next, qwen4exp_fp8, and the dense Qwen3.5/3.8 at six "
+                        "queries a KV head, qwen35_fp8, serve it); i8 is the 8-bit cache every paged "
+                        "attention serves\n", six ? "i6r" : "i4r", six ? 6 : 4);
         return RAD_DT_INVALID;
     }
     return (c && c->kv_dtype != RAD_DT_INVALID) ? (uint32_t)c->kv_dtype : dflt;
@@ -1964,12 +1965,14 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
 /* The drafter's own KV group, bound to its layers from `base_layer`: it differs from the trunk's
  * in layer count and head geometry. A `window` > 0 makes it RAD_KV_WINDOW, which recycles blocks
  * below the window. Its dtype is --kv-cache-dtype, like every attention cache, and is written to
- * dg.kv_dtype. */
+ * dg.kv_dtype. Under a rotated trunk (i4r / i6r) the drafter keeps the int8 cache: the rotated
+ * rows are at the trunk's geometry only, and the drafter's few layers hold little of the pool. */
 inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Geom& dg,
                             int64_t window, int base_layer, rad_kvgroup* out) {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
+                      ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;

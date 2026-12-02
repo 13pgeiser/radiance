@@ -701,10 +701,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * that concurrency, and int8 halves it along with each sequence's KV pool footprint.
      *
      * Off by default because it changes the model's output slightly. The core sizes a page from
-     * the group's dtype, and the drafter's cache takes the same dtype (declare_dflash2). */
+     * the group's dtype, and the drafter's cache takes the same dtype (declare_dflash2).
+     *
+     * --kv-cache-dtype i6r / i4r is the rotated int6 / int4 cache (abi/rad_kv_i4r.h), as
+     * qwen4exp_fp8 serves it: libr4d's rows are at head_dim 256 with 4-token pages and six or
+     * twelve queries a KV head. The 27B's 24 heads over 4 KV heads are six a KV head at tp 1 and 2,
+     * so its attention layers and the MTP head page at 4 tokens under it; any other geometry (the
+     * 35B-A3B's 16 over 2 is eight) is refused here, by name. A DFlash2 drafter's own cache keeps
+     * int8 (drafter_kv_group). */
     RadKVGroupDecl fd{};
     fd.kind      = RAD_KV_FULL;
-    fd.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+    fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+    if ((fd.dtype == RAD_I4R || fd.dtype == RAD_I6R) &&
+        (g.head_dim != 256 || (g.gqa() != 6 && g.gqa() != 12))) {
+        fprintf(stderr, "radiance: --kv-cache-dtype %s: the rotated cache's attention rows are at "
+                        "head_dim 256 with six or twelve queries a KV head, this model's are %lld "
+                        "and %lld; i8 is the 8-bit cache\n",
+                fd.dtype == RAD_I6R ? "i6r" : "i4r", (long long)g.head_dim, (long long)g.gqa());
+        return RAD_E_UNSUPPORTED;
+    }
     fd.n_head_kv = g.n_head_kv;
     fd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
@@ -1220,6 +1235,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre, (long long)l);
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
+            /* The rotated caches' rows are 4-token pages (the KV groups above). */
+            if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) lay.attn.kv_block = 4;
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
@@ -1456,6 +1473,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * so a draft round writes its K and V at the slot of the trunk's token for that position.
          * A rejected draft is then overwritten rather than rolled back (rad_block_mtp_q.h). */
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)m.n_main, m.kv_full));
+        /* The MTP head shares the trunk's group, so its pages too. */
+        if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) m.mtp.attn.kv_block = 4;
         m.mtp.media = m.media;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.w_tok,
                                    m.w_lm_head, final_wadd, tw, ts));
