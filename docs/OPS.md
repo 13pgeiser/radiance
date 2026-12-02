@@ -219,6 +219,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `conv2d_nhwc` | `M`(range) `cin` `cout` `k` `stride` `pad` `up` `dtype` | `x`, `w`w, `b`w → `y` |
 | `im2col_nhwc` | `M`(range) `cin` `k` `stride` `pad` `up` `dtype` | `x` → `y` |
 | `pixel_unshuffle` | `M`(range) `C` `r` `dtype` | `x` → `y` |
+| `pixel_shuffle` | `M`(range) `C` `r` `dtype` | `x`, `res`? → `y` |
 | `l2norm_chan` | `M`(range) `n` `act` `dtype` `round_length`/opt | `x`, `gamma`w → `y` |
 | `d2s_add` | `M`(range) `cin` `cout` `ft` `dtype` | `x`, `y`:inout |
 | `s2d_avg_add` | `M`(range) `cin` `cout` `ft` `dtype` | `x`, `y`:inout |

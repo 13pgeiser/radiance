@@ -60,6 +60,25 @@ __global__ __launch_bounds__(kAT) void pixel_unshuffle_kernel(
     st1(y, (size_t)(oy * y_ld + ox * Co + co), ld1(x, (size_t)((oy * r + i) * x_ld + (ox * r + j) * C + c)));
 }
 
+/* pixel_shuffle: a thread an output element, (oy r + i, ox r + j, c). */
+template <typename TX, typename TR, typename TY>
+__global__ __launch_bounds__(kAT) void pixel_shuffle_kernel(
+    const TX* __restrict__ x, const TR* __restrict__ res, TY* __restrict__ y, int C, int r, int W,
+    long long total, long long x_ld, long long r_ld, long long y_ld)
+{
+    const long long t = (long long)blockIdx.x * kAT + threadIdx.x;
+    if (t >= total) return;
+    const long long Wo = (long long)W * r;
+    const long long py = t / (Wo * C), rem = t - py * Wo * C;
+    const long long px = rem / C;
+    const int c = (int)(rem - px * C);
+    const long long oy = py / r, ox = px / r;
+    const int i = (int)(py - oy * r), j = (int)(px - ox * r);
+    float v = ld1(x, (size_t)(oy * x_ld + ox * C * r * r + (c * r + i) * r + j));
+    if (res) v = __fadd_rn(v, ld1(res, (size_t)(oy * r_ld + ox * C + c)));
+    st1(y, (size_t)(py * y_ld + px * C + c), v);
+}
+
 /* ================================================================== host helpers */
 inline int st_of(hipError_t e) { return e == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE); }
 inline unsigned blocks_for(long long total) { return (unsigned)((total + kAT - 1) / kAT); }
@@ -128,5 +147,40 @@ extern "C" int cdna_rad_pixel_unshuffle(const RadArgs* a, RadStream s)
     if (is_bf16(x)) { if (is_bf16(y)) CDNA_PU(uint16_t, uint16_t); else CDNA_PU(uint16_t, float); }
     else            { if (is_bf16(y)) CDNA_PU(float, uint16_t);    else CDNA_PU(float, float); }
 #undef CDNA_PU
+    return st_of(hipGetLastError());
+}
+
+/* pixel_shuffle: x [H, W * C r r], res [H, W * C]?, y [H r, W r C]; bf16 or f32 each. */
+extern "C" int cdna_rad_pixel_shuffle(const RadArgs* a, RadStream s)
+{
+    if (a->n_t < 3) return CDNA_NO(RAD_E_INVAL);
+    const RadTensor *x = cdna_opt(a, 0), *res = cdna_opt(a, 1), *y = cdna_opt(a, 2);
+    if (!x || !y) return CDNA_NO(RAD_E_INVAL);
+    if (!is_fl(x) || !is_fl(y) || (res && !is_fl(res))) return CDNA_NO(RAD_E_DTYPE);
+    const long long C = cdna_geti_or(a, "C", 0), r = cdna_geti_or(a, "r", 0);
+    if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % (C * r * r)) return CDNA_NO(RAD_E_SHAPE);
+    if (x->stride[1] != 1 || (res && (res->rank != 2 || res->stride[1] != 1)))
+        return CDNA_NO(RAD_E_STRIDE);
+    const long long H = x->shape[0], W = x->shape[1] / (C * r * r);
+    if (res && (res->shape[0] < H || res->shape[1] < W * C)) return CDNA_NO(RAD_E_SHAPE);
+    long long ry = 0, yl = 0;
+    if (!rows_of(y, W * r * C, &ry, &yl)) return CDNA_NO(RAD_E_STRIDE);
+    if (ry != H * r) return CDNA_NO(RAD_E_SHAPE);
+    const long long total = H * r * W * r * C;
+    const long long rl = res ? res->stride[0] : 0;
+    const dim3 grid(blocks_for(total));
+#define CDNA_PS(TX, TR, TY)                                                                        \
+    CDNA_KLAUNCH((pixel_shuffle_kernel<TX, TR, TY>), grid, dim3(kAT), hs(s), (const TX*)x->data,  \
+                 res ? (const TR*)res->data : nullptr, (TY*)y->data, (int)C, (int)r, (int)W,      \
+                 total, x->stride[0], rl, yl)
+    const bool rb = res ? is_bf16(res) : is_bf16(x);
+    if (is_bf16(x)) {
+        if (rb) { if (is_bf16(y)) CDNA_PS(uint16_t, uint16_t, uint16_t); else CDNA_PS(uint16_t, uint16_t, float); }
+        else    { if (is_bf16(y)) CDNA_PS(uint16_t, float, uint16_t);    else CDNA_PS(uint16_t, float, float); }
+    } else {
+        if (rb) { if (is_bf16(y)) CDNA_PS(float, uint16_t, uint16_t);    else CDNA_PS(float, uint16_t, float); }
+        else    { if (is_bf16(y)) CDNA_PS(float, float, uint16_t);       else CDNA_PS(float, float, float); }
+    }
+#undef CDNA_PS
     return st_of(hipGetLastError());
 }

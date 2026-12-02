@@ -803,6 +803,8 @@ SIMPLE("ref_gelu_quick", "gelu_quick", "elem", "quick gelu", DT_FLOAT, ref_gelu_
 SIMPLE("ref_add_scaled", "add_scaled", "elem", "a + alpha b", DT_FLOAT, ref_add_scaled),
 SIMPLE("ref_pixel_unshuffle", "pixel_unshuffle", "elem", "space to depth, torch's order",
        DT_FLOAT, ref_pixel_unshuffle),
+SIMPLE("ref_pixel_shuffle", "pixel_shuffle", "elem", "depth to space, torch's order, + residual",
+       DT_FLOAT, ref_pixel_shuffle),
 SIMPLE("ref_scatter_add_rows", "scatter_add_rows", "elem", "x[idx[i]] += v[i]", DT_FLOAT,
        ref_scatter_add_rows),
 SIMPLE("ref_attn_prefix_self", "attn_prefix_self", "attn",

@@ -1488,3 +1488,36 @@ int ref_pixel_unshuffle(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* ------------------------------------------------------------------ pixel_shuffle */
+/* torch's pixel_shuffle with channels innermost, with an optional low-resolution residual added at
+ * every sub-pixel (a nearest-neighbour upsample of `res`, which is RealPLKSR's repeat_interleave
+ * of the input before its shuffle): x [H, W * C r r], res [H, W * C] or none, y [H r, W r * C],
+ *
+ *   y[oy r + i, ox r + j, c] = rd(x[oy, ox, c r r + i r + j] + res[oy, ox, c])
+ *
+ * the sum in f32. */
+int ref_pixel_shuffle(const RadArgs* a, RadStream) {
+    if (a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *res = t_in(a, 1), *y = &a->t[2];
+    const int64_t C = p_int(a, "C", 0), r = p_int(a, "r", 0);
+    if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % (C * r * r)) return RAD_E_SHAPE;
+    const int64_t H = x->shape[0], W = x->shape[1] / (C * r * r), Ci = C * r * r;
+    if (H <= 0 || W <= 0 || rows_of(y, W * r * C) != H * r) return RAD_E_SHAPE;
+    if (res && (res->rank != 2 || res->shape[0] < H || res->shape[1] < W * C)) return RAD_E_SHAPE;
+    const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
+    const int64_t rr = res ? res->stride[0] : 0, rs = res ? laststride(res) : 0;
+    REF_PAR_FOR(H * W * Ci)
+    for (int64_t oy = 0; oy < H; ++oy)
+        for (int64_t i = 0; i < r; ++i) {
+            const int64_t yb = rowoff(y, oy * r + i, W * r * C);
+            for (int64_t ox = 0; ox < W; ++ox)
+                for (int64_t j = 0; j < r; ++j)
+                    for (int64_t c = 0; c < C; ++c) {
+                        float v = ldt(x, oy * xr + (ox * Ci + c * r * r + i * r + j) * xs);
+                        if (res) v += ldt(res, oy * rr + (ox * C + c) * rs);
+                        stt(y, yb + ((ox * r + j) * C + c) * ys, v);
+                    }
+        }
+    return RAD_OK;
+}

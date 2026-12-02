@@ -1503,6 +1503,131 @@ int Checkpoint::open_esrgan(bool torch) {
     return RAD_OK;
 }
 
+/* RealPLKSR (neosr's partial large-kernel network: 4xNomosWebPhoto_RealPLKSR, 4x-UltraSharpV2_Lite,
+ * ...) as one safetensors or torch.save file: feats.0 the first 3x3 convolution, feats.1..B the
+ * blocks (channel_mixer.0 / .2, lk.conv, attn.f.0, refine, and `norm` a GroupNorm or `layer_norm`
+ * a LayerNorm), feats.<B+2> the last convolution (B+1 is a dropout), kept under plk. with their
+ * own names. The geometry goes to plk.* keys; the DySample output head (to_img.*) is refused by
+ * name, as its grid sampling is not served. */
+static bool realplksr_names(const std::vector<std::string>& names) {
+    bool a = false, b = false;
+    for (std::string n : names) {
+        for (const char* p : { "params_ema.", "params." })
+            if (n.starts_with(p)) { n = n.substr(std::strlen(p)); break; }
+        a = a || n == "feats.0.weight";
+        b = b || n == "feats.1.lk.conv.weight";
+    }
+    return a && b;
+}
+
+int Checkpoint::open_realplksr(bool torch) {
+    kind_ = SafeT;
+    if (torch) {
+        auto tz = std::make_unique<TorchZipFile>();
+        std::string why;
+        if (tz->open(path_, &why) < 0) {
+            RAD_ERR("%s: %s", path_.c_str(), why.c_str());
+            return RAD_E_FORMAT;
+        }
+        for (const TorchTensor& t : tz->tensors()) {
+            SrcTensor s;
+            s.name = t.name;
+            s.rad_dtype = t.dtype;
+            s.shape = t.shape;
+            s.data = t.data;
+            s.bytes = (int64_t)t.bytes;
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        }
+        torch_.push_back(std::move(tz));
+    } else {
+        RAD_TRY(add_shard(path_));
+    }
+    bool ema = false;
+    for (const SrcTensor& t : tensors_) ema = ema || t.name.starts_with("params_ema.");
+    std::vector<SrcTensor> out;
+    bool dysample = false;
+    int64_t last = -1, blocks = 0;
+    for (const SrcTensor& t : tensors_) {
+        std::string n = t.name;
+        if (n.starts_with("params_ema.")) n = n.substr(11);
+        else if (n.starts_with("params.")) { if (ema) continue; n = n.substr(7); }
+        if (n.starts_with("to_img.")) dysample = true;
+        if (!n.starts_with("feats.")) continue;
+        const int64_t i = std::atoll(n.substr(6).c_str());
+        last = std::max(last, i);
+        if (n.ends_with(".lk.conv.weight")) ++blocks;
+        SrcTensor v = t;
+        v.name = "plk." + n;
+        out.push_back(std::move(v));
+    }
+    if (dysample) {
+        RAD_ERR("%s: a RealPLKSR with the DySample output head (to_img.*), which is not served yet; "
+                "the pixel-shuffle releases (e.g. 4xNomosWebPhoto_RealPLKSR) are", path_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    tensors_.clear();
+    index_.clear();
+    for (SrcTensor& v : out) {
+        index_.emplace(v.name, tensors_.size());
+        tensors_.push_back(std::move(v));
+    }
+    const SrcTensor* first = find("plk.feats.0.weight");
+    const SrcTensor* lk = find("plk.feats.1.lk.conv.weight");
+    const SrcTensor* mix = find("plk.feats.1.channel_mixer.0.weight");
+    const SrcTensor* lastw = find("plk.feats." + std::to_string(last) + ".weight");
+    const bool ln = find("plk.feats.1.layer_norm.weight") != nullptr;
+    if (!first || first->shape.size() != 4 || !lk || lk->shape.size() != 4 || !mix ||
+        mix->shape.size() != 4 || !lastw || lastw->shape.size() != 4 || blocks < 1 ||
+        last != blocks + 2 || (!ln && !find("plk.feats.1.norm.weight"))) {
+        RAD_ERR("%s: not a complete RealPLKSR (feats.0, %lld blocks with lk / channel_mixer / norm, "
+                "the last convolution at feats.%lld)", path_.c_str(), (long long)blocks,
+                (long long)(blocks + 2));
+        return RAD_E_FORMAT;
+    }
+    const int64_t out_ch = lastw->shape[0], in_ch = first->shape[1];
+    int64_t scale = 1;
+    while (scale * scale * 3 < out_ch) ++scale;
+    if (in_ch != 3 || scale * scale * 3 != out_ch || lk->shape[2] != lk->shape[3] ||
+        lk->shape[2] % 2 == 0) {
+        RAD_ERR("%s: a RealPLKSR of %lld input and %lld output channels and a %lldx%lld large "
+                "kernel; served are RGB in, 3 s^2 out and an odd square kernel", path_.c_str(),
+                (long long)in_ch, (long long)out_ch, (long long)lk->shape[2], (long long)lk->shape[3]);
+        return RAD_E_UNSUPPORTED;
+    }
+    meta_.arch = "realplksr";
+    meta_.set("radiance.text", "none");
+    const size_t slash = path_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
+    meta_.kv("plk.scale", std::to_string(scale));
+    meta_.kv("plk.blocks", std::to_string(blocks));
+    meta_.kv("plk.dim", std::to_string(first->shape[0]));
+    meta_.kv("plk.mlp", std::to_string(mix->shape[0]));
+    meta_.kv("plk.pdim", std::to_string(lk->shape[0]));
+    meta_.kv("plk.kernel", std::to_string(lk->shape[2]));
+    meta_.kv("plk.norm", ln ? "layer" : "group");
+    meta_.kv("plk.last", std::to_string(last));
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = blocks;
+        m.n_embd = first->shape[0];
+        m.head_dim = m.n_embd;
+        m.n_head = m.n_head_kv = 1;
+        m.n_ff = mix->shape[0];
+        m.n_vocab = 1;
+        m.n_ctx_train = 256 * 256;
+        m.rms_eps = 1e-6f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: RealPLKSR x%lld, %lld blocks of %lld features, a %lldx%lld kernel over %lld of "
+             "them, %s", path_.c_str(), (long long)scale, (long long)blocks,
+             (long long)first->shape[0], (long long)lk->shape[2], (long long)lk->shape[2],
+             (long long)lk->shape[0], ln ? "LayerNorm" : "GroupNorm");
+    return RAD_OK;
+}
+
 int Checkpoint::open_safetensors(const std::string& path) {
     kind_ = SafeT;
     /* One shard, an index, or the directory holding either, as one namespace. */
@@ -1543,6 +1668,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
             std::vector<std::string> names;
             for (const auto& t : probe.tensors()) names.push_back(t.name);
             if (esrgan_names(names)) return open_esrgan(false);
+            if (realplksr_names(names)) return open_realplksr(false);
         }
     } else {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
@@ -2671,9 +2797,10 @@ int Checkpoint::open(const std::string& path) {
         }
         std::vector<std::string> names;
         for (const TorchTensor& t : probe.tensors()) names.push_back(t.name);
+        if (realplksr_names(names)) return open_realplksr(true);
         if (!esrgan_names(names)) {
-            RAD_ERR("%s: a torch.save file is read only as an upscaler (ESRGAN's RRDBNet), "
-                    "and this one is not", path.c_str());
+            RAD_ERR("%s: a torch.save file is read only as an upscaler (ESRGAN's RRDBNet or "
+                    "RealPLKSR), and this one is neither", path.c_str());
             return RAD_E_UNSUPPORTED;
         }
         return open_esrgan(true);

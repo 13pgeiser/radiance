@@ -2919,6 +2919,19 @@ SHAPE_FN(pixel_unshuffle) {
     o.t(D, { Ho, Wo * C * r * r });                           /* y */
     return o.finish("pixel_unshuffle", operand, out);
 }
+/* M counts input pixels: eight columns where M allows; the residual drawn too. */
+SHAPE_FN(pixel_shuffle) {
+    const int64_t M = G("M"), C = G("C"), r = G("r");
+    if (M <= 0 || C <= 0 || r <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t W = cols_for(M, 1), H = W ? M / W : 0;
+    if (!W) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { H, W * C * r * r });                             /* x */
+    o.t(D, { H, W * C });                                     /* res */
+    o.t(D, { H * r, W * r * C });                             /* y */
+    return o.finish("pixel_shuffle", operand, out);
+}
 
 /* ================================================================== video generation
  *

@@ -152,6 +152,7 @@ int cdna_rad_attn_prefix_self(const RadArgs*, RadStream);
 /* cdna_filter_ops.hip */
 int cdna_rad_add_scaled     (const RadArgs*, RadStream);
 int cdna_rad_pixel_unshuffle(const RadArgs*, RadStream);
+int cdna_rad_pixel_shuffle  (const RadArgs*, RadStream);
 
 /* cdna_lora.hip */
 int cdna_rad_lora_shrink   (const RadArgs*, RadStream);
