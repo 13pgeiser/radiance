@@ -251,6 +251,12 @@ inline void weight_planes(const WeightInfo& w, RadTensor* t) {
     }
 }
 
+/* Container byte size of selected plane `k` (0 <= k < w.n_sel) when held whole. */
+inline int64_t weight_plane_bytes(const WeightInfo& w, int k) {
+    if (k < 0 || k >= w.n_sel || w.sel[k] < 0 || w.sel[k] >= RAD_ENC_MAX_PLANES) return 0;
+    return w.sel_rows[k] * rad_enc_row_bytes(w.enc.plane[w.sel[k]].dtype, w.sel_cols[k]);
+}
+
 /* Whether the bytes can be read where they lie in the container (the file tier's O_DIRECT stage,
  * the mapped tier's pointer): only when they are the selected plane unchanged and this rank holds
  * all of it. A relayout is not in the file, and a column shard is not one contiguous range. */
@@ -593,10 +599,11 @@ inline const RadKernelInfo* weight_layout_kernel(const Program& prog, const Weig
 
 /* Whether the file tier can serve `w` by relayouting it on every read, as the loader does once
  * for a resident weight: whole planes (no shard at a world above one, so each plane is one range
- * of the container), not widened, and a kernel that relayouts. */
+ * of the container), not widened/narrowed/reordered, and a kernel that relayouts. */
 inline bool weight_file_relaid(const Program& prog, const WeightInfo& w, int world_size) {
-    if (w.identity || w.widen) return false;
+    if (w.identity || w.widen || w.narrow || !w.row_order.empty()) return false;
     if (w.decl.shard != RAD_SHARD_NONE && world_size > 1) return false;
+    if (w.n_sel <= 0 || w.n_sel > RAD_ENC_MAX_PLANES) return false;
     const RadKernelInfo* ki = weight_layout_kernel(prog, w);
     return ki && ki->relayout;
 }

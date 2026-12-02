@@ -2661,6 +2661,7 @@ int Engine::plan() {
             }
         }
         in.container = file_ != nullptr;
+        in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
         Planner planner(in);
         s = planner.plan(&r->plan);
@@ -4463,8 +4464,14 @@ int Engine::load_weights() {
             w.tier        = r->plan.weight[i].tier;
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
-            w.file_offset = e ? file_->plane(*e, w.sel[0]).offset : 0;
+            for (int k = 0; k < RAD_ENC_MAX_PLANES; ++k) w.file_plane_offset[k] = 0;
+            if (e) {
+                for (int k = 0; k < w.n_sel && k < RAD_ENC_MAX_PLANES; ++k)
+                    w.file_plane_offset[k] = file_->plane(*e, w.sel[k]).offset;
+            }
+            w.file_offset = w.file_plane_offset[0];
             const bool direct = weight_file_direct(w, cfg_.tp);
+            const bool relaid = e && !se && weight_file_relaid(r->program, w, cfg_.tp);
             if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
@@ -4472,7 +4479,8 @@ int Engine::load_weights() {
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
-            if ((w.tier == Tier::Mapped || w.tier == Tier::SSD) && (!direct || !e)) {
+            if ((w.tier == Tier::Mapped && (!direct || !e)) ||
+                (w.tier == Tier::SSD && ((!direct && !relaid) || !e))) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
                         w.name.c_str(), tier_name(w.tier),
@@ -4481,6 +4489,19 @@ int Engine::load_weights() {
                                            : w.identity ? "a shard of it"
                                                         : w.layout_tag.c_str());
                 return RAD_E_STATE;
+            }
+            if (relaid) {
+                for (int k = 0; k < w.n_sel; ++k) {
+                    const RadFilePlane& pk = file_->plane(*e, w.sel[k]);
+                    const int64_t want = weight_plane_bytes(w, k);
+                    if (want <= 0 || (int64_t)pk.bytes != want) {
+                        RAD_ERR("rank %d: '%s' plane %d ('%s') in container has %llu bytes, "
+                                "expected %lld", r->index, w.name.c_str(), k,
+                                file_->encoding(*e).plane[w.sel[k]].role,
+                                (unsigned long long)pk.bytes, (long long)want);
+                        return RAD_E_FORMAT;
+                    }
+                }
             }
 
             /* The mapped tier is published, not loaded: the container stays mmapped for the

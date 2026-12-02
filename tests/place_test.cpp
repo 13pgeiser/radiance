@@ -4912,4 +4912,471 @@ TEST(file_stage_reserve_budgets_zero_region_and_vram_floor_for_non_routed) {
     CHECK_EQ(file_stage_vram(dense), 0);
 }
 
+namespace {
+
+int test_xor_relayout(const RadParam* /*p*/, int /*n_p*/, int operand, const RadEncoding* enc,
+                      const int* sel, const RadTensor* planes, int n_planes, void* dst,
+                      int64_t dst_bytes) {
+    if (operand != 1 || !enc || !sel || !planes || n_planes != 2 || !dst) return RAD_E_INVAL;
+    if (!planes[0].data || !planes[1].data) return RAD_E_INVAL;
+    const int64_t rows = planes[0].shape[0];
+    const int64_t c0 = planes[0].shape[1];
+    const int64_t c1 = planes[1].shape[1];
+    if (rows <= 0 || c0 <= 0 || c1 <= 0 || dst_bytes < rows * c0) return RAD_E_SHAPE;
+    const uint8_t* p0 = (const uint8_t*)planes[0].data;
+    const uint8_t* p1 = (const uint8_t*)planes[1].data;
+    uint8_t* out = (uint8_t*)dst;
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint8_t s = p1[r * c1];
+        for (int64_t c = 0; c < c0; ++c)
+            out[r * c0 + c] = (uint8_t)(p0[r * c0 + c] ^ s);
+    }
+    return RAD_OK;
+}
+
+const RadKernelInfo g_relaid_dev_info = { "fake_relaid_dev", "moe_gemm", "gemm", "", "", "",
+                                          RAD_DOMAIN_DEVICE, 0, nullptr, 0, nullptr, 0,
+                                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                          test_xor_relayout, nullptr, nullptr, nullptr, 0 };
+KernelRow g_relaid_dev_row;
+
+/* Attaches a 2-plane relaid encoding to every conditional weight in `f`: plane 0 has
+ * `[rows, cols]` bytes and plane 1 `[rows, scale_cols]` bytes in the container, while
+ * `stored_bytes = rows * cols` (already set as `wi.logical_bytes`). Writes `img` to `path` with
+ * plane offsets on `RAD_ALIGN_UNIT` / `RAD_ALIGN_SUB` (with a hole between layers when `hole_bytes`
+ * > 0), and returns expected relaid bytes per weight indexed by `rad_weight`. Empty on no
+ * O_DIRECT. */
+std::vector<std::vector<uint8_t>> setup_relaid_moe(
+        Fixture& f, int64_t rows, int64_t scale_cols, int64_t hole_bytes,
+        const std::string& path, bool write_file, std::vector<uint8_t>* img_out) {
+    g_relaid_dev_row.info = &g_relaid_dev_info;
+    for (OpInfo& o : f.prog.ops) {
+        if (o.op != "moe_gemm") continue;
+        o.bands[0].dom[RAD_DOMAIN_DEVICE].row = &g_relaid_dev_row;
+        for (rad_weight wi_id : o.weights) {
+            WeightInfo& wi = f.prog.weights[wi_id];
+            wi.identity = false;
+            wi.widen = false;
+            wi.narrow = false;
+            wi.lay_op = o.index;
+            wi.lay_band = 0;
+            wi.lay_dom = RAD_DOMAIN_DEVICE;
+            wi.lay_operand = 1;
+            wi.stored_bytes = wi.logical_bytes;
+            const int64_t cols = wi.stored_bytes / rows;
+            wi.enc = RadEncoding{};
+            wi.enc.n_planes = 2;
+            std::snprintf(wi.enc.scheme, sizeof wi.enc.scheme, "affine");
+            std::snprintf(wi.enc.plane[0].role, sizeof wi.enc.plane[0].role, "codes");
+            wi.enc.plane[0].kind = RAD_PLANE_TILED;
+            wi.enc.plane[0].dtype = RAD_U8;
+            wi.enc.plane[0].block[0] = 1;
+            wi.enc.plane[0].block[1] = 1;
+            std::snprintf(wi.enc.plane[1].role, sizeof wi.enc.plane[1].role, "scales");
+            wi.enc.plane[1].kind = RAD_PLANE_TILED;
+            wi.enc.plane[1].dtype = RAD_U8;
+            wi.enc.plane[1].block[0] = 1;
+            wi.enc.plane[1].block[1] = std::max<int64_t>(1, cols / scale_cols);
+            wi.enc_known = true;
+            wi.n_sel = 2;
+            wi.sel[0] = 0;
+            wi.sel[1] = 1;
+            wi.sel_rows[0] = rows;
+            wi.sel_cols[0] = cols;
+            wi.sel_rows[1] = rows;
+            wi.sel_cols[1] = scale_cols;
+        }
+    }
+
+    int64_t off = 4 * (int64_t)RAD_ALIGN_UNIT;
+    int32_t prev = -1;
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        WeightInfo& wi = f.prog.weights[w];
+        if (wi.identity) continue;
+        if (prev >= 0 && wi.decl.group.layer != prev) off += hole_bytes;
+        prev = wi.decl.group.layer;
+        const int64_t b0 = weight_plane_bytes(wi, 0);
+        const int64_t b1 = weight_plane_bytes(wi, 1);
+        wi.file_plane_offset[0] = (uint64_t)off;
+        wi.file_offset = wi.file_plane_offset[0];
+        wi.file_plane_offset[1] = (uint64_t)align_up(off + b0, RAD_ALIGN_SUB);
+        off = align_up((int64_t)wi.file_plane_offset[1] + b1, RAD_ALIGN_UNIT);
+    }
+
+    std::vector<uint8_t> img((size_t)off);
+    for (int64_t i = 0; i < off; ++i) img[(size_t)i] = container_byte(i);
+    if (write_file) {
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        if (!fp) return {};
+        const bool wrote = std::fwrite(img.data(), 1, img.size(), fp) == img.size();
+        std::fclose(fp);
+        DirectFile probe;
+        if (!wrote || probe.open(path.c_str(), RAD_DIO_READ) < 0) {
+            std::remove(path.c_str());
+            return {};
+        }
+    }
+
+    std::vector<std::vector<uint8_t>> expected(f.prog.weights.size());
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        const WeightInfo& wi = f.prog.weights[w];
+        if (wi.identity) continue;
+        expected[w].resize((size_t)wi.stored_bytes);
+        RadTensor pt[RAD_ENC_MAX_PLANES];
+        weight_planes(wi, pt);
+        pt[0].data = img.data() + wi.file_plane_offset[0];
+        pt[1].data = img.data() + wi.file_plane_offset[1];
+        const int rc = test_xor_relayout(nullptr, 0, wi.lay_operand, &wi.enc, wi.sel, pt,
+                                         wi.n_sel, expected[w].data(), wi.stored_bytes);
+        if (rc < 0) return {};
+    }
+    if (img_out) *img_out = std::move(img);
+    return expected;
+}
+
+bool published_relaid_matches(Mover& m, const Program& prog, rad_weight w,
+                              const std::vector<uint8_t>& want, RadStream s) {
+    const WeightSlot* slot = m.residency()->lookup(w);
+    if (!slot || !slot->ptr) return false;
+    const WeightInfo& wi = prog.weights[w];
+    if ((int64_t)want.size() != wi.stored_bytes) return false;
+    std::vector<uint8_t> got((size_t)wi.stored_bytes);
+    rad_stream_sync(m.transfer_stream());
+    if (rad_memcpy_async(got.data(), slot->ptr, wi.stored_bytes, s) < 0) return false;
+    rad_stream_sync(s);
+    return std::memcmp(got.data(), want.data(), (size_t)wi.stored_bytes) == 0;
+}
+
+}  /* namespace */
+
+TEST(planner_honors_file_relayout_flag_and_guards) {
+    Fixture f;
+    const int64_t rows = 64, gu = MiB, dn = MiB / 2;
+    build_moe_layers(f, 4, 4, gu, dn);
+    std::vector<uint8_t> img;
+    REQUIRE(!setup_relaid_moe(f, rows, 32, 0, "", false, &img).empty());
+
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.deterministic = true;
+    c.vram_weights_mib = 18;
+    c.host_pool_mib = file_stage_reserve(2 * MiB, true) / MiB + 1;
+    c.weights_disk_tier = true;
+
+    /* Without file_relayout, non-identity weights cannot go to Tier::SSD and the plan fails. */
+    PlannerInput no_relayout{&f.prog, &c, 0, 1, nullptr, 0};
+    no_relayout.container = true;
+    no_relayout.file_relayout = false;
+    Plan p0;
+    CHECK_EQ(Planner(no_relayout).plan(&p0), RAD_E_NOMEM);
+
+    /* With file_relayout, cold relaid experts land on Tier::SSD and mark file_direct. */
+    PlannerInput yes_relayout = no_relayout;
+    yes_relayout.file_relayout = true;
+    Plan p1;
+    CHECK_OK(Planner(yes_relayout).plan(&p1));
+    int n_ssd = 0;
+    for (const MoveUnit& mu : p1.units) {
+        if (mu.tier == Tier::SSD) {
+            CHECK(mu.file_direct);
+            ++n_ssd;
+        }
+    }
+    CHECK(n_ssd > 0);
+    /* Non-identity weights still never go to Tier::Mapped (table placement). */
+    CHECK_EQ(count_tier(f.prog, p1, Tier::Mapped), 0);
+
+    /* Guard: narrowed, row-reordered, or world>1 sharded weights stay off the file tier. */
+    f.prog.weights[2].narrow = true;
+    Plan p_guard;
+    CHECK_OK(Planner(yes_relayout).plan(&p_guard));
+    const int32_t u_narrow = p_guard.unit_of_weight[2];
+    CHECK(!p_guard.units[(size_t)u_narrow].file_direct);
+    CHECK(p_guard.units[(size_t)u_narrow].tier != Tier::SSD);
+    f.prog.weights[2].narrow = false;
+
+    f.prog.ctx.world_size = 2;
+    f.prog.weights[2].decl.shard = RAD_SHARD_COL;
+    PlannerInput tp_in{&f.prog, &c, 0, 2, nullptr, 0};
+    tp_in.container = true;
+    tp_in.file_relayout = true;
+    Plan p_tp;
+    CHECK_OK(Planner(tp_in).plan(&p_tp));
+    CHECK(!p_tp.units[(size_t)p_tp.unit_of_weight[2]].file_direct);
+}
+
+TEST(the_file_stager_relayouts_multi_plane_weights_across_windows) {
+    /* 3 routed layers of 4 experts (~20 MiB stored, >22 MiB raw container with 2 planes per
+     * weight); 0 and 2 stay resident, so 1 and 3 (>40 MiB raw per layer, exceeding a 32 MiB read
+     * window) stream from SSD and force a multi-plane relaid weight to split across windows. */
+    Fixture f;
+    const int64_t rows = 1024;
+    const int64_t gu = 14 * MiB + rows * 64, dn = 6 * MiB + rows * 32;
+    const int64_t scale_cols = 512;
+    const int L = 3;
+    build_moe_layers(f, L, 4, gu, dn);
+    f.prog.meta.n_expert = 4;
+
+    const std::string path = own_file("place_test_file_relayout.rad");
+    std::vector<uint8_t> img;
+    const auto want = setup_relaid_moe(f, rows, scale_cols, 2 * MiB, path, true, &img);
+    if (want.empty()) SKIP("the working directory has no O_DIRECT");
+
+    std::vector<RadFileProfile> prof;
+    for (int l = 0; l < L; ++l)
+        for (int e = 0; e < 4; ++e)
+            prof.push_back(RadFileProfile{l, e, e == 0 ? 0.5f : e == 2 ? 0.4f : 0.01f, 0.0f});
+
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.deterministic = true;
+    c.vram_weights_mib = 220;
+    c.host_pool_mib = file_stage_reserve(22 * MiB, true) / MiB + 1;
+    c.weights_disk_tier = true;
+    PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
+    in.container = true;
+    in.file_relayout = true;
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+
+    std::vector<std::vector<rad_weight>> file_w((size_t)L);
+    for (const MoveUnit& mu : p.units) {
+        if (mu.expert < 0) continue;
+        REQUIRE(mu.tier == ((mu.expert & 1) ? Tier::SSD : Tier::VRAM));
+        if (mu.tier == Tier::SSD)
+            for (rad_weight w : mu.weights) file_w[(size_t)mu.layer].push_back(w);
+    }
+
+    Mover m;
+    MoverConfig mc;
+    mc.container_path = path;
+    CHECK_OK(m.init(f.prog, p, mc));
+    RadStream s = nullptr;
+    CHECK_OK(rad_stream_create(&s, 0));
+    CHECK_OK(m.bind_compute_stream(s));
+    SharedCounts counts(4);
+    FileStager fs;
+    CHECK_OK(fs.init(f.prog, p, &m, &SharedCounts::get, &counts));
+    REQUIRE(fs.enabled());
+    REQUIRE_EQ(fs.n_layers(), (size_t)L);
+
+    auto matches = [&](int l, int e) {
+        const MoveUnit& mu = p.units[(size_t)unit_at(p, l, e)];
+        for (rad_weight w : mu.weights)
+            if (!published_relaid_matches(m, f.prog, w, want[w], s)) return false;
+        return true;
+    };
+    auto zeros = [&](int l, int e) {
+        const MoveUnit& mu = p.units[(size_t)unit_at(p, l, e)];
+        for (rad_weight w : mu.weights) {
+            const WeightSlot* slot = m.residency()->lookup(w);
+            if (!slot || !slot->ptr) return false;
+            std::vector<uint8_t> head(256);
+            rad_stream_sync(m.transfer_stream());
+            if (rad_memcpy_async(head.data(), slot->ptr, (int64_t)head.size(), s) < 0) return false;
+            rad_stream_sync(s);
+            for (uint8_t v : head) if (v != 0) return false;
+        }
+        return true;
+    };
+
+    /* Layer 0 routes both SSD experts (splits across 32 MiB read windows); Layer 1 skips expert 1
+     * (zero_region_); Layer 2 routes only expert 1 and later tops up expert 3. */
+    RadBatch b{};
+    bool resync = false;
+    CHECK(fs.begin_pass(&b));
+    CHECK_OK(fs.before_op(0, s, &resync));
+    counts.route({0, 2, 0, 1});
+    CHECK_OK(fs.before_op(1, s, &resync));
+    CHECK(resync);
+    CHECK(matches(0, 1) && matches(0, 3));
+    CHECK_OK(fs.after_op(1, s));
+    CHECK_OK(fs.before_op(2, s, &resync));
+    counts.route({0, 0, 0, 3});
+    CHECK_OK(fs.before_op(3, s, &resync));
+    CHECK(resync);
+    CHECK(zeros(1, 1) && matches(1, 3));
+    CHECK_OK(fs.after_op(3, s));
+    CHECK_OK(fs.before_op(4, s, &resync));
+    counts.route({0, 4, 0, 0});
+    CHECK_OK(fs.before_op(5, s, &resync));
+    CHECK(matches(2, 1) && zeros(2, 3));
+    counts.route({0, 0, 0, 1});
+    CHECK_OK(fs.before_op(5, s, &resync));
+    CHECK(matches(2, 1) && matches(2, 3));
+    CHECK_OK(fs.after_op(5, s));
+    CHECK_OK(fs.before_op(6, s, &resync));
+    CHECK_OK(fs.end_pass(s));
+
+    /* Container reads exceed relaid PCIe transfer bytes because container carries the scale plane. */
+    CHECK(m.stats().ssd_bytes > m.stats().ssd_staging_bytes);
+    CHECK_EQ(m.stats().ssd_reads, (uint64_t)10);
+
+    rad_stream_sync(m.transfer_stream());
+    rad_stream_destroy(s);
+    std::remove(path.c_str());
+}
+
+TEST(file_relayout_start_stage_prefetch) {
+    /* Non-conditional relaid unit placed on Tier::SSD by layer_offload, staged via start_stage. */
+    Fixture f;
+    const int64_t rows = 64, gu = MiB + rows * 64, dn = MiB / 2 + rows * 32;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    const rad_weight w0_gu = f.weight("blk.0.ffn_gate_up_exps.0.weight", gu,
+                                      RAD_ACCESS_PER_TOKEN, 0, -1);
+    const rad_weight w0_dn = f.weight("blk.0.ffn_down_exps.0.weight", dn,
+                                      RAD_ACCESS_PER_TOKEN, 0, -1);
+    f.op("moe_gemm", {w0_gu, w0_dn}, false);
+    const rad_weight w1_gu = f.weight("blk.1.ffn_gate_up_exps.0.weight", gu,
+                                      RAD_ACCESS_PER_TOKEN, 1, -1);
+    const rad_weight w1_dn = f.weight("blk.1.ffn_down_exps.0.weight", dn,
+                                      RAD_ACCESS_PER_TOKEN, 1, -1);
+    f.op("moe_gemm", {w1_gu, w1_dn}, false);
+
+    const std::string path = own_file("place_test_relayout_stage.rad");
+    std::vector<uint8_t> img;
+    const auto want = setup_relaid_moe(f, rows, 32, 0, path, true, &img);
+    if (want.empty()) SKIP("the working directory has no O_DIRECT");
+
+    const int64_t stride = align_up(align_up(gu, RAD_ALIGN_UNIT) + dn, RAD_ALIGN_UNIT);
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.vram_weights_mib = 3;
+    c.host_pool_mib = file_stage_reserve(stride, false) / MiB + 1;
+    c.weights_disk_tier = true;
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    in.container = true;
+    in.file_relayout = true;
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    const int32_t u1 = p.unit_of_weight[w1_gu];
+    REQUIRE(p.units[(size_t)u1].tier == Tier::SSD);
+
+    Mover m;
+    MoverConfig mc;
+    mc.container_path = path;
+    CHECK_OK(m.init(f.prog, p, mc));
+    RadStream s = nullptr;
+    CHECK_OK(rad_stream_create(&s, 0));
+    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.begin_dispatch(1, nullptr));
+    CHECK_OK(m.prefetch_to_op(1));
+    CHECK(m.stats().ssd_reads > 0);
+    CHECK(published_relaid_matches(m, f.prog, w1_gu, want[w1_gu], s));
+    CHECK(published_relaid_matches(m, f.prog, w1_dn, want[w1_dn], s));
+
+    rad_stream_sync(m.transfer_stream());
+    rad_stream_sync(s);
+    rad_stream_destroy(s);
+    std::remove(path.c_str());
+}
+
+TEST(file_relayout_deposit_eviction_and_prefetch_stage) {
+    /* Dynamic plan with relaid experts: Evict a covered layer-0 unit back to SSD, Deposit on its
+     * re-read into the freed pool slot, and verify relaid bytes in the host pool. */
+    Fixture f;
+    const int L = 3;
+    const int64_t rows = 64, gu = MiB + rows * 64, dn = MiB / 2 + rows * 32;
+    build_moe_layers(f, L, 4, gu, dn);
+    f.prog.meta.n_expert = 4;
+
+    const std::string path = own_file("place_test_relayout_dyn.rad");
+    std::vector<uint8_t> img;
+    const auto want = setup_relaid_moe(f, rows, 32, 2 * MiB, path, true, &img);
+    if (want.empty()) SKIP("the working directory has no O_DIRECT");
+
+    std::vector<RadFileProfile> prof;
+    for (int l = 0; l < L; ++l)
+        for (int e = 0; e < 4; ++e)
+            prof.push_back(RadFileProfile{l, e, 0.9f - 0.3f * (float)l - 0.05f * (float)e, 0.0f});
+    const int64_t stride = align_up(align_up(gu, RAD_ALIGN_UNIT) + dn, RAD_ALIGN_UNIT);
+
+    Config c = base_config();
+    c.placement = "expert_tiered";
+    c.vram_weights_mib = 15;
+    c.host_pool_mib = (file_stage_reserve(stride, true) + 4 * stride) / MiB + 1;
+    c.weights_disk_tier = true;
+    PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
+    in.container = true;
+    in.file_relayout = true;
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    REQUIRE(p.dynamic);
+    for (int e = 0; e < 4; ++e) {
+        REQUIRE(p.units[(size_t)unit_at(p, 0, e)].tier == Tier::HostPinned);
+        REQUIRE(p.units[(size_t)unit_at(p, 1, e)].tier == Tier::SSD);
+        REQUIRE(p.units[(size_t)unit_at(p, 2, e)].tier == Tier::SSD);
+    }
+
+    Mover m;
+    MoverConfig mc;
+    mc.container_path = path;
+    CHECK_OK(m.init(f.prog, p, mc));
+    RadStream s = nullptr;
+    CHECK_OK(rad_stream_create(&s, 0));
+    CHECK_OK(m.bind_compute_stream(s));
+    HeatEngine h;
+    CHECK_OK(h.init(p, HeatParams{}));
+    REQUIRE(h.enabled());
+    SharedCounts counts(4);
+    FileStager fs;
+    CHECK_OK(fs.init(f.prog, p, &m, &SharedCounts::get, &counts));
+    REQUIRE_EQ(fs.n_layers(), (size_t)L);
+
+    const int32_t hist[4] = {3, 0, 0, 0};
+    h.observe(2, hist, 4);
+    CHECK_OK(m.begin_dispatch(1, &h));
+
+    auto matches = [&](int l, int e) {
+        const MoveUnit& mu = p.units[(size_t)unit_at(p, l, e)];
+        for (rad_weight w : mu.weights)
+            if (!published_relaid_matches(m, f.prog, w, want[w], s)) return false;
+        return true;
+    };
+
+    RadBatch b{};
+    bool resync = false;
+    CHECK(fs.begin_pass(&b));
+    CHECK_OK(fs.before_op(0, s, &resync));
+    counts.route({1, 0, 0, 0});
+    CHECK_OK(fs.before_op(1, s, &resync));
+    CHECK_OK(fs.before_op(2, s, &resync));
+    counts.route({0, 0, 2, 0});
+    CHECK_OK(fs.before_op(3, s, &resync));
+    CHECK(matches(1, 2));
+    CHECK_OK(fs.before_op(4, s, &resync));
+    counts.route({3, 0, 0, 0});
+    CHECK_OK(fs.before_op(5, s, &resync));
+    /* Layer 2 expert 0 is warmer than the pool, evicting cold layer 0 expert 0 into quarantine. */
+    CHECK(matches(2, 0));
+    CHECK_EQ(m.stats().pool_evictions, (uint64_t)1);
+    CHECK_EQ(m.stats().ssd_deposits, (uint64_t)0);
+    CHECK(m.on_file_tier({unit_at(p, 0, 0)}));
+    CHECK_OK(fs.before_op(6, s, &resync));
+    CHECK_OK(fs.end_pass(s));
+
+    for (int d = 2; d < 5; ++d) {
+        CHECK_OK(rad_stream_sync(s));
+        CHECK_OK(m.begin_dispatch(d, &h));
+    }
+
+    /* Layer 0 expert 0 is read back and relaid on trigger into the freed pool slot (Deposit). */
+    CHECK(fs.begin_pass(&b));
+    CHECK_OK(fs.before_op(0, s, &resync));
+    counts.route({1, 0, 0, 0});
+    CHECK_OK(fs.before_op(1, s, &resync));
+    CHECK_EQ(m.stats().ssd_deposits, (uint64_t)1);
+    CHECK(matches(0, 0));
+    counts.route({0, 0, 0, 0});
+    for (rad_op op = 2; op <= 6; ++op) CHECK_OK(fs.before_op(op, s, &resync));
+    CHECK_OK(fs.end_pass(s));
+    CHECK(matches(0, 0));
+
+    rad_stream_sync(m.transfer_stream());
+    rad_stream_sync(s);
+    rad_stream_destroy(s);
+    std::remove(path.c_str());
+}
+
 RAD_TEST_MAIN()

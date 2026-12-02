@@ -531,6 +531,28 @@ int Mover::prefetch_to_op(int32_t op_index) {
     return RAD_OK;
 }
 
+int Mover::relayout_weight(rad_weight wi, const uint8_t* const* planes, void* out) const {
+    if (!prog_ || !wi || (size_t)wi >= prog_->weights.size() || !planes || !out)
+        return RAD_E_INVAL;
+    const WeightInfo& w = prog_->weights[wi];
+    if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+    const RadKernelInfo* ki = weight_layout_kernel(*prog_, w);
+    const OpInfo& op = prog_->ops[(size_t)w.lay_op];
+    const Resolved& res = op.bands[(size_t)w.lay_band].dom[w.lay_dom];
+    RadTensor pt[RAD_ENC_MAX_PLANES];
+    weight_planes(w, pt);
+    for (int k = 0; k < w.n_sel; ++k) {
+        if (!planes[k]) return RAD_E_INVAL;
+        pt[k].data = const_cast<uint8_t*>(planes[k]);
+    }
+    const int rc = ki->relayout(res.geom.params(), res.geom.n_params(), w.lay_operand,
+                                &w.enc, w.sel, pt, w.n_sel, out, w.stored_bytes);
+    if (rc < 0)
+        RAD_ERR("file tier: relayout '%s' via %s failed: %s",
+                w.name.c_str(), ki->name, rad_strerror(rc));
+    return rc;
+}
+
 int Mover::start_stage(int32_t unit, int64_t slab_slot) {
     const int rec = free_move_record();
     if (rec < 0) { ++stats_.no_record; return RAD_E_FULL; }
@@ -558,9 +580,31 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
          * alignment, so one read of the unit's span would misplace every weight after the first. */
         const MoveUnit& mu = plan_->units[(size_t)unit];
         for (size_t k = 0; k < mu.weights.size(); ++k) {
-            const WeightInfo& w = prog_->weights[mu.weights[k]];
-            RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
-                               stage_stride_ - mu.offset[k]));
+            const rad_weight wi = mu.weights[k];
+            const WeightInfo& w = prog_->weights[wi];
+            if (weight_file_direct(w, prog_->ctx.world_size)) {
+                RAD_TRY(file_.read(w.file_offset, w.stored_bytes, stage + mu.offset[k],
+                                   stage_stride_ - mu.offset[k]));
+                continue;
+            }
+            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+            if (w.stored_bytes > stage_stride_ - mu.offset[k]) return RAD_E_SCRATCH;
+            int64_t total_raw = 0;
+            int64_t pb[RAD_ENC_MAX_PLANES] = {0}, poff[RAD_ENC_MAX_PLANES] = {0};
+            for (int m = 0; m < w.n_sel; ++m) {
+                pb[m] = weight_plane_bytes(w, m);
+                if (pb[m] <= 0) return RAD_E_FORMAT;
+                poff[m] = total_raw;
+                total_raw += FileTier::direct_align(pb[m]);
+            }
+            fraw_.resize((size_t)total_raw);
+            const uint8_t* ptrs[RAD_ENC_MAX_PLANES] = {nullptr};
+            for (int m = 0; m < w.n_sel; ++m) {
+                const int64_t cap = FileTier::direct_align(pb[m]);
+                RAD_TRY(file_.read(w.file_plane_offset[m], pb[m], fraw_.data() + poff[m], cap));
+                ptrs[m] = fraw_.data() + poff[m];
+            }
+            RAD_TRY(relayout_weight(wi, ptrs, stage + mu.offset[k]));
         }
         ++stats_.ssd_reads;
         stats_.ssd_bytes += (uint64_t)us.bytes;
@@ -799,13 +843,35 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     /* The layout in `dst`, unit by unit in the order given after what earlier calls for the
      * layer packed, and every weight's extent. */
     fext_.clear();
+    frel_.clear();
     fat_.clear();
     fbase_.clear();
     frec_.clear();
     const size_t staged0 = rd->staged.size(), skipped0 = rd->skipped.size(),
                  promoted0 = rd->promoted.size();
     const int64_t used0 = rd->used;
+    int out_w = -1;
+    int64_t out_used = 0;
+    bool out_dirty = false;
+    auto flush_out = [&]() -> int {
+        if (out_w >= 0 && out_dirty) {
+            RAD_TRY(rad_event_record(win_ev_[(size_t)out_w], mover_));
+            win_rec_[(size_t)out_w] = 1;
+        }
+        out_w = -1;
+        out_used = 0;
+        out_dirty = false;
+        return RAD_OK;
+    };
     auto rollback = [&](int rc) -> int {
+        if (out_w >= 0 && out_dirty) {
+            (void)rad_event_record(win_ev_[(size_t)out_w], mover_);
+            win_rec_[(size_t)out_w] = 1;
+            out_w = -1;
+            out_used = 0;
+            out_dirty = false;
+        }
+        frel_.clear();
         for (int32_t rec : frec_) {
             Move& m = moves_[(size_t)rec];
             if (m.unit >= 0 && (size_t)m.unit < unit_.size()) {
@@ -842,6 +908,43 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         rd->promoted.resize(promoted0);
         rd->used = used0;
         return rc;
+    };
+    auto enqueue_unit = [&](const MoveUnit& mu, char* unit_dst, bool hot, bool deposit) -> int {
+        for (size_t k = 0; k < mu.weights.size(); ++k) {
+            const rad_weight wi = mu.weights[k];
+            const WeightInfo& w = prog_->weights[wi];
+            if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
+            char* const wdst = unit_dst + mu.offset[k];
+            if (weight_file_direct(w, prog_->ctx.world_size)) {
+                fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
+                                         wdst, hot, deposit, -1, -1 });
+                continue;
+            }
+            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size) ||
+                w.stored_bytes > RAD_PLACE_FILE_WINDOW_BYTES)
+                return RAD_E_STATE;
+            const int32_t j = (int32_t)frel_.size();
+            frel_.emplace_back();
+            RelayoutJob& rj = frel_.back();
+            rj.wi = wi;
+            rj.dst = wdst;
+            rj.stored_bytes = w.stored_bytes;
+            rj.n_sel = w.n_sel;
+            rj.hot = hot;
+            rj.deposit = deposit;
+            int64_t raw = 0;
+            for (int m = 0; m < w.n_sel; ++m) {
+                const int64_t pb = weight_plane_bytes(w, m);
+                if (pb <= 0) return RAD_E_FORMAT;
+                rj.plane_bytes[m] = pb;
+                rj.buf_off[m] = raw;
+                raw += pb;
+                fext_.push_back(FileExt{ (int64_t)w.file_plane_offset[m], pb,
+                                         nullptr, hot, deposit, j, m });
+            }
+            rj.raw_bytes = raw;
+        }
+        return RAD_OK;
     };
     int64_t off = rd->used, hot_bytes = 0;
     for (int32_t u : units) {
@@ -883,15 +986,11 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 us.hot = true;
                 heat_->set_busy(u, true);
                 ++stats_.ssd_promotions;
-                for (size_t k = 0; k < mu.weights.size(); ++k) {
-                    const WeightInfo& w = prog_->weights[mu.weights[k]];
-                    if (w.stored_bytes <= 0) continue;  /* nothing to read, nothing to place */
-                    fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                             base + mu.offset[k], true, false });
-                }
+                frec_.push_back((int32_t)rec);
+                if (const int rc = enqueue_unit(mu, base, true, false); rc < 0)
+                    return rollback(rc);
                 rd->promoted.push_back(u);
                 fbase_.push_back(base);
-                frec_.push_back((int32_t)rec);
                 hot_bytes += us.bytes;
                 continue;
             }
@@ -955,16 +1054,12 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                 heat_->set_busy(u, true);
                 ++stats_.ssd_deposits;
                 char* const slot = (char*)cp.pool_base + g * cp.stride;
-                for (size_t k = 0; k < mu.weights.size(); ++k) {
-                    const WeightInfo& w = prog_->weights[mu.weights[k]];
-                    if (w.stored_bytes <= 0) continue;   /* nothing to read, nothing to place */
-                    fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                             slot + mu.offset[k], false, true });
-                }
+                frec_.push_back((int32_t)rec);
+                if (const int rc = enqueue_unit(mu, slot, false, true); rc < 0)
+                    return rollback(rc);
                 for (size_t k = 0; k < mu.weights.size(); ++k)
                     res_.publish(mu.weights[k],
                                  (char*)cp.pool_dev + g * cp.stride + mu.offset[k]);
-                frec_.push_back((int32_t)rec);
                 continue;
             }
         }
@@ -974,12 +1069,8 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
                     "the plan sized for the largest one", humanb(cap).c_str());
             return rollback(RAD_E_SCRATCH);
         }
-        for (size_t k = 0; k < mu.weights.size(); ++k) {
-            const WeightInfo& w = prog_->weights[mu.weights[k]];
-            if (w.stored_bytes <= 0) continue;          /* nothing to read, and nothing to place */
-            fext_.push_back(FileExt{ (int64_t)w.file_offset, w.stored_bytes,
-                                     dst + off + mu.offset[k], false, false });
-        }
+        if (const int rc = enqueue_unit(mu, dst + off, false, false); rc < 0)
+            return rollback(rc);
         rd->staged.push_back(u);
         fat_.push_back(off);
         off += need;
@@ -1016,6 +1107,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         stats_.ssd_read_bytes += (uint64_t)unit_[(size_t)u].bytes;
     }
     if (fext_.empty()) return RAD_OK;
+    if (!frel_.empty() && n_windows_ < 2) return rollback(RAD_E_STATE);
     /* Container order, so a window is one long run of the drive rather than a seek per weight. */
     std::stable_sort(fext_.begin(), fext_.end(),
                      [](const FileExt& a, const FileExt& b) { return a.foff < b.foff; });
@@ -1024,9 +1116,16 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
      * reads are the expert SSD traffic the metric names. The scheduled prefetch path counted
      * its own link reads here; the file stager's were invisible, so the panels showed zero
      * however much the drive streamed. */
-    stats_.ssd_reads += (uint64_t)fext_.size();
+    stats_.ssd_reads += (uint64_t)frel_.size();
+    for (const RelayoutJob& rj : frel_) {
+        if (rj.hot) stats_.ssd_promoted_bytes += (uint64_t)rj.stored_bytes;
+        else if (rj.deposit) stats_.ssd_deposit_bytes += (uint64_t)rj.stored_bytes;
+        else stats_.ssd_staging_bytes += (uint64_t)rj.stored_bytes;
+    }
     for (const FileExt& e : fext_) {
         stats_.ssd_bytes += (uint64_t)e.bytes;
+        if (e.relaid >= 0) continue;
+        ++stats_.ssd_reads;
         /* The copies below move the same bytes from the windows to their destination, which
          * crosses the link either way: into the layer buffer when the unit is discarded at the
          * next layer (ssd_staging_bytes), into a hot-cache or host-pool slot when it stays
@@ -1041,23 +1140,47 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     const int64_t A = DirectFile::alignment();
     const int64_t W = RAD_PLACE_FILE_WINDOW_BYTES;
     struct Seg { int64_t fs = 0, fe = 0, ws = 0; };     /* file [fs, fe) read to window offset ws */
-    struct Cp  { int64_t wo = 0, bytes = 0; char* dst = nullptr; };
+    struct Cp  {
+        int64_t wo = 0, bytes = 0, poff = 0;
+        char*   dst = nullptr;
+        int32_t relaid = -1, plane = -1;
+    };
+    auto acquire_win = [&](int exclude, int* chosen) -> int {
+        for (int k = 0; k < n_windows_; ++k) {
+            const int cand = (win_next_ + k) % n_windows_;
+            if (cand == exclude) continue;
+            win_next_ = (cand + 1) % n_windows_;
+            if (win_rec_[(size_t)cand]) {
+                /* The window's copies from the round before must have left it. */
+                const auto t0 = std::chrono::steady_clock::now();
+                RAD_TRY(rad_event_sync(win_ev_[(size_t)cand]));
+                stats_.ssd_wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t0).count();
+                win_rec_[(size_t)cand] = 0;
+            }
+            *chosen = cand;
+            return RAD_OK;
+        }
+        return RAD_E_STATE;
+    };
+    auto spill_job = [](RelayoutJob& rj) {
+        if (!rj.buf.empty()) return;
+        rj.buf.resize((size_t)rj.raw_bytes);
+        for (int m = 0; m < rj.n_sel; ++m) {
+            if (!rj.win_ptr[m]) continue;
+            std::memcpy(rj.buf.data() + rj.buf_off[m], rj.win_ptr[m], (size_t)rj.plane_bytes[m]);
+            rj.win_ptr[m] = nullptr;
+        }
+    };
     std::vector<Seg> segs;
     std::vector<Cp>  cps;
+    std::vector<int32_t> touched;
     size_t  i = 0;
     int64_t piece = 0;                                  /* bytes of fext_[i] already placed */
     while (i < fext_.size()) {
-        const int w = win_next_;
-        win_next_ = (win_next_ + 1) % n_windows_;
-        char* win = windows_ + (int64_t)w * W;
-        if (win_rec_[(size_t)w]) {
-            /* The window's copies from the round before must have left it. */
-            const auto t0 = std::chrono::steady_clock::now();
-            RAD_TRY(rad_event_sync(win_ev_[(size_t)w]));
-            stats_.ssd_wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       std::chrono::steady_clock::now() - t0).count();
-            win_rec_[(size_t)w] = 0;
-        }
+        int w = -1;
+        if (const int rc = acquire_win(out_w, &w); rc < 0) return rollback(rc);
+        char* const win = windows_ + (int64_t)w * W;
 
         /* Pack the window: extend the current run while the next weight starts within the
          * read-through gap of its end, start another run otherwise, and split a weight the window
@@ -1082,7 +1205,8 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             if (take <= 0) break;
             Seg& s = segs.back();
             s.fe = std::max(s.fe, fo + take);
-            cps.push_back(Cp{ wo, take, e.dst + piece });
+            cps.push_back(Cp{ wo, take, piece, e.relaid >= 0 ? nullptr : e.dst + piece,
+                              e.relaid, e.plane });
             piece += take;
             if (piece == e.bytes) { ++i; piece = 0; }
             if (take < left) break;                     /* the window is full */
@@ -1097,14 +1221,68 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         }
         stats_.ssd_read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now() - t0).count();
+
+        bool raw_dma = false;
+        touched.clear();
         for (const Cp& c : cps) {
-            dev_page_invalidate(c.dst, c.bytes);
-            const int rc = rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_);
-            if (rc < 0) return rollback(rc);
+            if (c.relaid < 0) {
+                dev_page_invalidate(c.dst, c.bytes);
+                const int rc = rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_);
+                if (rc < 0) return rollback(rc);
+                raw_dma = true;
+                continue;
+            }
+            RelayoutJob& rj = frel_[(size_t)c.relaid];
+            const int p = c.plane;
+            const int64_t pbytes = rj.plane_bytes[p];
+            if (!rj.touched) {
+                rj.touched = true;
+                touched.push_back(c.relaid);
+            }
+            if (rj.buf.empty() && c.poff == 0 && c.bytes == pbytes) {
+                rj.win_ptr[p] = (const uint8_t*)(win + c.wo);
+                rj.done_bytes[p] = pbytes;
+                ++rj.done_planes;
+            } else {
+                spill_job(rj);
+                std::memcpy(rj.buf.data() + rj.buf_off[p] + c.poff, win + c.wo, (size_t)c.bytes);
+                rj.done_bytes[p] += c.bytes;
+                if (rj.done_bytes[p] == pbytes) ++rj.done_planes;
+            }
         }
-        if (const int rc = rad_event_record(win_ev_[(size_t)w], mover_); rc < 0) return rollback(rc);
-        win_rec_[(size_t)w] = 1;
+        for (int32_t ji : touched) {
+            RelayoutJob& rj = frel_[(size_t)ji];
+            rj.touched = false;
+            if (rj.done_planes < rj.n_sel) {
+                /* Hold planes across windows without keeping references to this window. */
+                spill_job(rj);
+                continue;
+            }
+            if (out_w < 0 || out_used + rj.stored_bytes > W) {
+                if (const int rc = flush_out(); rc < 0) return rollback(rc);
+                if (const int rc = acquire_win(w, &out_w); rc < 0) return rollback(rc);
+            }
+            char* const out_ptr = windows_ + (int64_t)out_w * W + out_used;
+            const uint8_t* src[RAD_ENC_MAX_PLANES] = {nullptr};
+            for (int m = 0; m < rj.n_sel; ++m)
+                src[m] = rj.buf.empty() ? rj.win_ptr[m] : (rj.buf.data() + rj.buf_off[m]);
+            if (const int rc = relayout_weight(rj.wi, src, out_ptr); rc < 0) return rollback(rc);
+            out_used = std::min(W, align_up(out_used + rj.stored_bytes, (int64_t)64));
+            for (int m = 0; m < rj.n_sel; ++m) rj.win_ptr[m] = nullptr;
+            std::vector<uint8_t>().swap(rj.buf);
+            dev_page_invalidate(rj.dst, rj.stored_bytes);
+            if (const int rc = rad_memcpy_async(rj.dst, out_ptr, rj.stored_bytes, mover_); rc < 0)
+                return rollback(rc);
+            out_dirty = true;
+        }
+        if (raw_dma) {
+            if (const int rc = rad_event_record(win_ev_[(size_t)w], mover_); rc < 0)
+                return rollback(rc);
+            win_rec_[(size_t)w] = 1;
+        }
     }
+    if (const int rc = flush_out(); rc < 0) return rollback(rc);
+    frel_.clear();
     if (const int rc = rad_event_record(done, mover_); rc < 0) return rollback(rc);
     /* The hot-cache admissions and deposits are copies like the staged units': their records
      * land behind them, so retire() finishes a move when its bytes are in its slot. */

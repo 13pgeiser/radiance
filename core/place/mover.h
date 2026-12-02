@@ -879,11 +879,31 @@ private:
         char*   dst = nullptr;
         bool    hot = false;
         bool    deposit = false;
+        int32_t relaid = -1;
+        int32_t plane = -1;
     };
-    std::vector<FileExt>    fext_;
+    struct RelayoutJob {
+        rad_weight wi = 0;
+        char*   dst = nullptr;
+        int64_t stored_bytes = 0;
+        int64_t raw_bytes = 0;
+        int32_t n_sel = 0;
+        bool    hot = false;
+        bool    deposit = false;
+        bool    touched = false;
+        int32_t done_planes = 0;
+        int64_t plane_bytes[RAD_ENC_MAX_PLANES] = {0};
+        int64_t buf_off[RAD_ENC_MAX_PLANES] = {0};
+        int64_t done_bytes[RAD_ENC_MAX_PLANES] = {0};
+        const uint8_t* win_ptr[RAD_ENC_MAX_PLANES] = {nullptr};
+        std::vector<uint8_t> buf;
+    };
+    std::vector<FileExt>     fext_;
+    std::vector<RelayoutJob> frel_;
     std::vector<int64_t>    fat_;          /* the staged units' buffer offsets */
     std::vector<char*>      fbase_;        /* the hot-cache units' slot bases */
     std::vector<int32_t>    frec_;         /* move records whose copies this read issues */
+    std::vector<uint8_t>    fraw_;         /* reusable scratch buffer for relayout_weight() */
     /* The file tier's cache cycle. `file_ok_`: by unit, the file stager reads it back when it is
      * on the file tier (cover_file_units). `layer_file_`: by plan layer, the bytes of its units
      * that are on the file tier or in the hot VRAM cache (which hands them back to the file tier
@@ -920,6 +940,7 @@ private:
     void republish(int32_t unit);
     void* reserve(const char* what, int64_t bytes, int kind);
     int  free_move_record() const;
+    int  relayout_weight(rad_weight wi, const uint8_t* const* planes, void* out) const;
     int  start_stage(int32_t unit, int64_t slab_slot);
     void release_slot(int32_t unit);
     bool unit_in_flight(int32_t unit) const;
