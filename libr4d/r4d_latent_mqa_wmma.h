@@ -36,11 +36,8 @@
 
 namespace r4d_lmqa {
 
-constexpr int kThreads = 512;
-constexpr int kWaves   = kThreads / 32;
 constexpr int kD       = 512;          /* latent dims: key and value */
 constexpr int kDQ      = 128;          /* a slice's latent dims */
-constexpr int kHeads   = 64;           /* the WMMA form's head count */
 constexpr int kMinRows = 64;           /* a launch with fewer rows stays on the scalar kernel */
 constexpr int kVS      = 48;           /* bytes a dim row of the V^T tile: 16 keys + pad */
 
@@ -58,7 +55,11 @@ struct Common {
     float scale;             /* the op's, natural-log domain */
 };
 
-template <int ROPE> struct Geo {
+template <int HEADS, int ROPE> struct Geo {
+    static_assert(HEADS == 16 || HEADS == 32 || HEADS == 48 || HEADS == 64,
+                  "HEADS must be 16, 32, 48 or 64");
+    static constexpr int kWaves   = (HEADS / 16) * 4;
+    static constexpr int kThreads = kWaves * 32;
     static constexpr int DK  = kD + ROPE;          /* dims of a key row */
     static constexpr int KS  = DK * 2 + 16;        /* bytes a key row of the K tile */
     static constexpr int NCH = DK / 8;             /* 16-byte chunks of a key row */
@@ -67,6 +68,11 @@ template <int ROPE> struct Geo {
     static constexpr int QC  = kDQ / 16 + (ROPE ? 1 : 0);   /* Q chunks a slice */
     static_assert(ROPE == 0 || ROPE == 64, "rope 0 or 64: a 16-dim chunk a slice");
 };
+
+constexpr int wmma_threads(int heads) { return (heads / 16) * 4 * 32; }
+inline bool heads_ok(long heads) {
+    return heads == 16 || heads == 32 || heads == 48 || heads == 64;
+}
 
 __device__ __forceinline__ v8f_t lmqa_wmma_bf16(v8s_t a, v8s_t b, v8f_t c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
@@ -92,10 +98,11 @@ __device__ __forceinline__ unsigned lmqa_pack_bf16(float a, float b) {
  *   int  Src::init(const Meta&, r)  the row's key count (0: the row outputs zero)
  *   const uint16_t* Src::key(const Meta&, k)   key k's row, or null for a key that is skipped
  * Every key row is 16-byte aligned (the launcher checks), its first kD + ROPE dims contiguous. */
-template <class Src, int ROPE, int SINK /* 0 none, 1 f32, 2 bf16 */>
-__global__ __launch_bounds__(kThreads) void latent_mqa_wmma(typename Src::Meta M) {
-    using G = Geo<ROPE>;
-    constexpr int KS = G::KS, NCH = G::NCH, NIT = G::NIT, IPT = G::IPT, QC = G::QC;
+template <class Src, int HEADS, int ROPE, int SINK /* 0 none, 1 f32, 2 bf16 */>
+__global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename Src::Meta M) {
+    using G = Geo<HEADS, ROPE>;
+    constexpr int kWaves = G::kWaves, kThreads = G::kThreads;
+    constexpr int KS = G::KS, NIT = G::NIT, IPT = G::IPT, QC = G::QC;
 
     __shared__ uint4  s_k[16 * KS / 16];
     __shared__ uint4  s_vt[kD * kVS / 16];

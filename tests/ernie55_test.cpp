@@ -160,7 +160,8 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         CHECK_EQ(count_op(b, "mla_attn_sparse"), world == 3 ? 12 : 6);
         CHECK_EQ(count_op(b, "dsa_token_score"), 6);
         CHECK_EQ(count_op(b, "dsa_token_select"), 6);
-        CHECK_EQ(count_op(b, "situ_mul"), 85); /* 1 dense + 42 * (routed + shared) */
+        CHECK_EQ(count_op(b, "situ_mul"), 42); /* 42 routed MXFP4 (dense + 42 shared fused) */
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 43);
         CHECK_EQ(count_op(b, "router_ernie_topk"), 42);
         CHECK_EQ(count_op(b, "multimax"), 1);
         if (world == 1) {
@@ -191,9 +192,10 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         CHECK(n_i8a8h > 500);
         CHECK_EQ(n_fp8a8, 0);
 
-        /* Trunk quantisers are had_quant_act_i8g / gate_had_quant_i8g (256); quant_act_fp8 is
-         * ONLY per-32 ue8m0 MXFP8 for routed experts (2 per MoE layer = 84). */
-        CHECK(count_op(b, "had_quant_act_i8g") + count_op(b, "gate_had_quant_i8g") > 200);
+        /* Trunk quantisers are had_quant_act_i8g / gated_had_quant_i8g / gate_had_quant_i8g (256);
+         * quant_act_fp8 is ONLY per-32 ue8m0 MXFP8 for routed experts (2 per MoE layer = 84). */
+        CHECK(count_op(b, "had_quant_act_i8g") + count_op(b, "gated_had_quant_i8g") +
+              count_op(b, "gate_had_quant_i8g") > 200);
         CHECK(count_op(b, "gate_had_quant_i8g") > 0);
         CHECK_EQ(count_op(b, "quant_act_fp8"), 84);
         for (const RecOp& o : b.ops) {

@@ -276,7 +276,7 @@ __global__ __launch_bounds__(THR) void r4dchain_rmsnorm_quant(R4D_RQ_PARAMS) {
 // early.
 #define R4D_GQ_PARAMS const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,                 \
     uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t gu_ld,     \
-    uint32_t y_ld, uint32_t q_ld, uint32_t s_ld
+    uint32_t y_ld, uint32_t q_ld, uint32_t s_ld, float gcap, float ucap
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1>
 __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
     const uint32_t row = blockIdx.x;
@@ -304,8 +304,18 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float g = bf2f(gb[j]);
-                    const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
-                    const uint16_t h = f2bf(a * bf2f(ub[j]));
+                    uint16_t h;
+                    if constexpr (ACT == 3) {
+                        /* SiTU (expf, not __expf, matching situ_mul): capped gate * sigmoid(gate) *
+                         * capped up, one bf16 rounding before Hadamard/quantisation. */
+                        const float ga = gcap > 0.0f ? gcap * tanhf(g / gcap) : g;
+                        const float uv = bf2f(ub[j]);
+                        const float ua = ucap > 0.0f ? ucap * tanhf(uv / ucap) : uv;
+                        h = f2bf(ga * (1.0f / (1.0f + expf(-g))) * ua);
+                    } else {
+                        const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
+                        h = f2bf(a * bf2f(ub[j]));
+                    }
                     if (yr) yr[c0[b] + j] = h;
                     v[b][j] = bf2f(h);
                 }
@@ -318,12 +328,14 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
 }
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(R4D_GQ_PARAMS) {
-    gated_quant_fp8_body<ACT, ROT, I8, SUB>(gu, y, q, s, n, nkb, gu_ld, y_ld, q_ld, s_ld);
+    gated_quant_fp8_body<ACT, ROT, I8, SUB>(gu, y, q, s, n, nkb, gu_ld, y_ld, q_ld, s_ld, gcap,
+                                            ucap);
 }
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void r4dchain_gated_quant(R4D_GQ_PARAMS) {
     r4d_chain_wait_vec();
-    gated_quant_fp8_body<ACT, ROT, I8, SUB>(gu, y, q, s, n, nkb, gu_ld, y_ld, q_ld, s_ld);
+    gated_quant_fp8_body<ACT, ROT, I8, SUB>(gu, y, q, s, n, nkb, gu_ld, y_ld, q_ld, s_ld, gcap,
+                                            ucap);
     r4d_chain_done();
 }
 #undef R4D_GQ_PARAMS
@@ -916,12 +928,12 @@ static int rmsnorm_quant_launch(long x, long res, long w, long y, long q, long s
 static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n, int mode,
                                   int gu_ld, int y_ld, int q_ld, int s_ld, RadStream stream,
                                   bool rot, bool i8 = false, bool wide = false,
-                                  bool chain = false) {
+                                  bool chain = false, float gcap = 0.0f, float ucap = 0.0f) {
     int emit_rc = RAD_OK;
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;
-    if (mode != 0 && mode != 1) return -5;
+    if (mode != 0 && mode != 1 && mode != 3) return -5;
     if (rot && (n % (int)kGroup)) return -6;
     if (wide && (!rot || !i8 || n % (2 * (int)kGroup))) return -6;
     if (!gu_ld) gu_ld = 2 * n;
@@ -938,7 +950,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     emit_rc = R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr),                                 \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
                        (float*)s, (uint32_t)n, (uint32_t)nkb, (uint32_t)gu_ld, (uint32_t)y_ld,  \
-                       (uint32_t)q_ld, (uint32_t)s_ld)
+                       (uint32_t)q_ld, (uint32_t)s_ld, gcap, ucap)
 #define R4D_GQ_R(a, R, I, SUB) R4D_GQ_K((gated_quant_fp8_kernel<a, R, I, SUB>))
 /* The rotated forms (int8 codes or E4M3), plain or chained. */
 #define R4D_GQ_C(a, I, SUB)                                                                     \
@@ -950,8 +962,9 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else if (rot) R4D_GQ_C(a, false, 1u);                                                  \
          else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
          else R4D_GQ_R(a, false, false, 1u); } while (0)
-    if (mode == 0) R4D_GQ(0);
-    else           R4D_GQ(1);
+    if (mode == 0)      R4D_GQ(0);
+    else if (mode == 1) R4D_GQ(1);
+    else                R4D_GQ(3);
 #undef R4D_GQ
 #undef R4D_GQ_C
 #undef R4D_GQ_R
@@ -1223,14 +1236,15 @@ extern "C" int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_rmsnorm_quant(a, s, true);
 }
 
-/* The gate's activation: `act` by name overrides `mode` (libr4d's integer: 0 silu, 1 sigmoid) when
- * both are given, as for r4d_gated_had_quant_i8. Returns -1 for an unknown name. */
+/* The gate's activation: `act` by name overrides `mode` (libr4d's integer: 0 silu, 1 sigmoid,
+ * 2 none, 3 situ) when both are given. Returns -1 for an unknown name. */
 static int act_mode(const RadArgs* a, int dflt) {
     const char* act = r4d_gets(a, "act");
     if (!act) return (int)r4d_geti_or(a, "mode", dflt);
     if (!std::strcmp(act, "silu")) return 0;
     if (!std::strcmp(act, "sigmoid")) return 1;
     if (!std::strcmp(act, "none")) return 2;
+    if (!std::strcmp(act, "situ")) return 3;
     return -1;
 }
 
@@ -1263,11 +1277,15 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const long long yp = y ? r4d_row_pitch(y) : 0;
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 0);                 /* silu: the gated MLP */
-    if (mode < 0) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (mode != 0 && mode != 1 && !(mode == 3 && rot && hi8)) return R4D_NO(RAD_E_UNSUPPORTED);
+    const double gcap = r4d_getf(a, "gate_cap", 0.0), ucap = r4d_getf(a, "up_cap", 0.0);
+    if (!(gcap >= 0.0) || !(ucap >= 0.0) || !std::isfinite(gcap) || !std::isfinite(ucap))
+        return R4D_NO(RAD_E_INVAL);
+    if (mode != 3 && (gcap != 0.0 || ucap != 0.0)) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r4d_addr(gu), y ? r4d_addr(y) : 0, r4d_addr(q),
                                          r4d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,
-                                         r4d_geti_or(a, "chain", 0) != 0);
+                                         r4d_geti_or(a, "chain", 0) != 0, (float)gcap, (float)ucap);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1333,7 +1351,7 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
     const long long yp = y ? tq_pitch(y, K) : 0;
     if (gp < 0 || xp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 1);                 /* sigmoid: gated attention */
-    if (mode < 0) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (mode < 0 || mode > 2) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gate_quant_fp8_emit(r4d_addr(g), r4d_addr(x), y ? r4d_addr(y) : 0,
                                       r4d_addr(q), r4d_addr(sc), (int)M, (int)K, mode,
                                       (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,

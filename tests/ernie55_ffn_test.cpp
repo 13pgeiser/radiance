@@ -349,27 +349,26 @@ TEST(situ_gate_is_situ_mul_then_quant_act_fp8_at_the_pairs_group) {
              }), RAD_E_INVAL);
 }
 
-TEST(ernie_dense_is_iq8r_gate_up_situ_had_quant_and_iq8r_down) {
+TEST(ernie_dense_is_iq8r_gate_up_gated_situ_quant_and_iq8r_down) {
     RadBuilder b;
     ernie_encs(b);
     DenseRig r;
     REQUIRE_EQ(r.declare(&b, ernie_geom()), RAD_OK);
     const std::vector<std::string> want = { "rmsnorm", "had_quant_act_i8g", "gemm_nt_q",
-                                            "situ_mul", "had_quant_act_i8g", "gemm_nt_q" };
+                                            "gated_had_quant_i8g", "gemm_nt_q" };
     CHECK_EQ(join(op_names(b)), join(want));
     const RecOp* gu = nth_op(b, "gemm_nt_q", 0);
     const RecOp* dn = nth_op(b, "gemm_nt_q", 1);
-    const RecOp* sm = nth_op(b, "situ_mul", 0);
-    const RecOp* q = nth_op(b, "had_quant_act_i8g", 1);
+    const RecOp* gq = nth_op(b, "gated_had_quant_i8g", 0);
     CHECK_EQ(pint(gu, "N"), 2 * 14336);
     CHECK_EQ(pint(gu, "K"), 4096);
     CHECK_EQ(pint(gu, "group"), 256);
     CHECK_EQ(pstr(gu, "dtype"), std::string("i8a8h"));
-    CHECK_EQ(pint(sm, "n"), 14336);
-    CHECK_EQ(pflt(sm, "gate_cap"), 4.0);
-    CHECK_EQ(pflt(sm, "up_cap"), 25.0);
-    CHECK_EQ(pint(q, "n"), 14336);
-    CHECK_EQ(pint(q, "group"), 256);
+    CHECK_EQ(pint(gq, "n"), 14336);
+    CHECK_EQ(pint(gq, "group"), 256);
+    CHECK_EQ(pstr(gq, "act"), std::string("situ"));
+    CHECK_EQ(pflt(gq, "gate_cap"), 4.0);
+    CHECK_EQ(pflt(gq, "up_cap"), 25.0);
     CHECK_EQ(pint(dn, "N"), 4096);
     CHECK_EQ(pint(dn, "K"), 14336);
     CHECK_EQ(pint(dn, "group"), 256);
@@ -396,6 +395,15 @@ TEST(ernie_dense_is_iq8r_gate_up_situ_had_quant_and_iq8r_down) {
         CHECK_PASSES(b, v);
         CHECK_EQ(join(issued_ops(b, *v[0])), join(want));
     }
+    /* When gated_had_quant_iq8r is absent, dense falls back to situ_mul + had_quant_act_i8g. */
+    RadBuilder fb;
+    fb.undeclared.insert("gated_had_quant_iq8r");
+    ernie_encs(fb);
+    DenseRig fr;
+    REQUIRE_EQ(fr.declare(&fb, ernie_geom()), RAD_OK);
+    const std::vector<std::string> fwant = { "rmsnorm", "had_quant_act_i8g", "gemm_nt_q",
+                                             "situ_mul", "had_quant_act_i8g", "gemm_nt_q" };
+    CHECK_EQ(join(op_names(fb)), join(fwant));
 }
 
 TEST(ernie_dense_refuses_without_iq8r_group_and_an_unfit_wire) {
@@ -425,7 +433,7 @@ TEST(ernie_moe_declares_router_shared_latent_experts_norm_and_fc2_in_order) {
     const std::vector<std::string> want = {
         "rmsnorm", "had_quant_act_i8g",                                /* the plugin's input */
         "gemm_nt_f32", "router_ernie_topk",                            /* the router */
-        "gemm_nt_q", "situ_mul", "had_quant_act_i8g", "gemm_nt_q",     /* the shared expert */
+        "gemm_nt_q", "gated_had_quant_i8g", "gemm_nt_q",               /* the shared expert */
         "gemm_nt_q", "quant_act_fp8",                                  /* fc1 and its MXFP8 codes */
         "moe_scatter", "moe_gemm_q", "situ_mul", "quant_act_fp8", "moe_gemm_q", "moe_gather",
         "router_ernie_topk_scatter",
@@ -510,7 +518,7 @@ TEST(ernie_moe_steps_in_declaration_order_and_lint_clean) {
             const int64_t T = k->b.n_tok;
             const int64_t passes = rows > 0 ? (T + rows - 1) / rows : 1;
             const bool fused = T == 1 && rows >= 0;
-            CHECK_EQ((int64_t)got.size(), 2 + 2 * (2 + 4 + 2 + 6 * passes + 3) - (fused ? 2 : 0));
+            CHECK_EQ((int64_t)got.size(), 2 + 2 * (2 + 3 + 2 + 6 * passes + 3) - (fused ? 2 : 0));
             CHECK_EQ(count_issued(got, "router_ernie_topk_scatter"), fused ? 2 : 0);
             CHECK_EQ(count_issued(got, "router_ernie_topk"), fused ? 0 : 2);
             CHECK_EQ(count_issued(got, "moe_scatter"), fused ? 0 : (int)(2 * passes));
@@ -612,7 +620,33 @@ TEST(ernie_ffn_issues_every_op_with_the_operand_count_its_schema_declares) {
     if (lib.r4d) CHECK(uncovered.empty());
 }
 
-TEST(situ_gate_is_situ_mul_then_had_quant_act_i8g_at_the_pairs_group) {
+TEST(situ_gate_fuses_into_gated_had_quant_i8g_and_falls_back_when_undeclared) {
+    {
+        RadBuilder b;
+        b.undeclared.insert("gated_had_quant_i8g");
+        Names nm;
+        Geom g = ernie_geom();
+        ActQ a{};
+        a.x = decl_b(&b, nm.f("ff"), RAD_BF16, { 640, 2048 });
+        REQUIRE_EQ(a.declare_pair(&b, nm, g, "ff", 2048, 640, true, 128, "had_quant_act_i8g"), RAD_OK);
+        const rad_buf gu = decl_b(&b, nm.f("gu"), RAD_BF16, { 640, 4096 });
+        GateQuant gq{};
+        REQUIRE_EQ(gq.declare(&b, g, gu, a, 2048, "situ", 640), RAD_OK);
+        const RecOp* sm = b.op_of(gq.op);
+        const RecOp* q = b.op_of(gq.op_q);
+        REQUIRE(sm && q);
+        CHECK_EQ(sm->op, std::string("situ_mul"));
+        CHECK_EQ(q->op, std::string("had_quant_act_i8g"));
+        CHECK_EQ(pint(q, "group"), 128);
+        CHECK(q->writes == (std::vector<rad_buf>{ a.q8, a.s8 }));
+        RadCtx c;
+        c.b = &b;
+        gq.step(&c, gu, 200, 100, 50);
+        REQUIRE_EQ(c.issues.size(), (size_t)2);
+        CHECK_EQ(c.issues[0].opd[0].offset, 100 * 4096);
+        CHECK_EQ(c.issues[1].opd[2].handle, a.s8);
+        CHECK_EQ(c.issues[1].opd[2].offset, 100 * 16);
+    }
     RadBuilder b;
     Names nm;
     Geom g = ernie_geom();
@@ -621,21 +655,22 @@ TEST(situ_gate_is_situ_mul_then_had_quant_act_i8g_at_the_pairs_group) {
     REQUIRE_EQ(a.declare_pair(&b, nm, g, "ff", 2048, 640, true, 128, "had_quant_act_i8g"), RAD_OK);
     const rad_buf gu = decl_b(&b, nm.f("gu"), RAD_BF16, { 640, 4096 });
     GateQuant gq{};
-    REQUIRE_EQ(gq.declare(&b, g, gu, a, 2048, "situ", 640), RAD_OK);
-    const RecOp* sm = b.op_of(gq.op);
-    const RecOp* q = b.op_of(gq.op_q);
-    REQUIRE(sm && q);
-    CHECK_EQ(sm->op, std::string("situ_mul"));
-    CHECK_EQ(q->op, std::string("had_quant_act_i8g"));
-    CHECK_EQ(pint(q, "group"), 128);
-    CHECK(q->writes == (std::vector<rad_buf>{ a.q8, a.s8 }));
+    REQUIRE_EQ(gq.declare(&b, g, gu, a, 2048, "situ", 640, false), RAD_OK);
+    const RecOp* fused = b.op_of(gq.op);
+    REQUIRE(fused != nullptr && gq.op_q == 0);
+    CHECK_EQ(fused->op, std::string("gated_had_quant_i8g"));
+    CHECK_EQ(pstr(fused, "act"), std::string("situ"));
+    CHECK_EQ(pflt(fused, "gate_cap"), 4.0);
+    CHECK_EQ(pflt(fused, "up_cap"), 25.0);
+    CHECK_EQ(pint(fused, "group"), 128);
+    CHECK(fused->writes == (std::vector<rad_buf>{ a.q8, a.s8 }));
     RadCtx c;
     c.b = &b;
     gq.step(&c, gu, 200, 100, 50);
-    REQUIRE_EQ(c.issues.size(), (size_t)2);
+    REQUIRE_EQ(c.issues.size(), (size_t)1);
     CHECK_EQ(c.issues[0].opd[0].offset, 100 * 4096);
-    CHECK_EQ(c.issues[1].opd[2].handle, a.s8);
-    CHECK_EQ(c.issues[1].opd[2].offset, 100 * 16);
+    CHECK_EQ(c.issues[0].opd[2].handle, a.s8);
+    CHECK_EQ(c.issues[0].opd[2].offset, 100 * 16);
 }
 
 TEST(ernie_moe_declares_and_steps_iqr_v4_experts) {
@@ -646,16 +681,20 @@ TEST(ernie_moe_declares_and_steps_iqr_v4_experts) {
     const std::vector<std::string> want = {
         "rmsnorm", "had_quant_act_i8g",
         "gemm_nt_f32", "router_ernie_topk",
-        "gemm_nt_q", "situ_mul", "had_quant_act_i8g", "gemm_nt_q",
+        "gemm_nt_q", "gated_had_quant_i8g", "gemm_nt_q",
         "gemm_nt_q", "had_quant_act_i8g",
-        "moe_scatter", "moe_gemm_q", "situ_mul", "had_quant_act_i8g", "moe_gemm_q", "moe_gather",
+        "moe_scatter", "moe_gemm_q", "gated_had_quant_i8g", "moe_gemm_q", "moe_gather",
         "router_ernie_topk_scatter",
         "rmsnorm_had_quant_i8g", "gemm_nt_q", "add" };
     CHECK_EQ(join(op_names(b)), join(want));
-    const RecOp* q_lat = nth_op(b, "had_quant_act_i8g", 2);
-    const RecOp* q_eff = nth_op(b, "had_quant_act_i8g", 3);
+    const RecOp* q_lat = nth_op(b, "had_quant_act_i8g", 1);
+    const RecOp* q_sh = nth_op(b, "gated_had_quant_i8g", 0);
+    const RecOp* q_eff = nth_op(b, "gated_had_quant_i8g", 1);
     CHECK_EQ(pint(q_lat, "group"), 128);
+    CHECK_EQ(pint(q_sh, "group"), 256);
+    CHECK_EQ(pstr(q_sh, "act"), std::string("situ"));
     CHECK_EQ(pint(q_eff, "group"), 128);
+    CHECK_EQ(pstr(q_eff, "act"), std::string("situ"));
     for (int i = 0; i < 2; ++i) {
         const RecOp* mg = nth_op(b, "moe_gemm_q", i);
         CHECK_EQ(pstr(mg, "dtype"), std::string("i8a8h"));

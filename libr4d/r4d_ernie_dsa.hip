@@ -948,8 +948,8 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const bool has_sink  = sinks != nullptr;
     const bool sink_bf16 = sinks && is_bf16(sinks);
 
-    /* A prefill chunk: one 64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
-    if (M >= r4d_lmqa::kMinRows && heads == r4d_lmqa::kHeads &&
+    /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
+    if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) &&
         (long)kv->shape[0] * bs <= INT_MAX &&
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
         r4d_lmqa::aligned16(kv->data, (long)kv->stride[0], (long)kv->stride[2]) &&
@@ -971,18 +971,24 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
         w.max_sel   = m.max_sel;
         w.max_slots = (int)m.max_slots;
         w.kv_p = m.kv_p; w.kv_t = m.kv_t; w.sl_r = m.sl_r; w.sl_c = m.sl_c; w.ln_s = m.ln_s;
-        auto wl = [&](auto rp, auto sk) -> int {
-            constexpr int RP = decltype(rp)::value, SK = decltype(sk)::value;
-            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<MlaSparseSrc, RP, SK>), dim3((unsigned)M),
-                            dim3(r4d_lmqa::kThreads), 0, w);
+        auto wl = [&](auto hh, auto rp, auto sk) -> int {
+            constexpr int HH = decltype(hh)::value, RP = decltype(rp)::value, SK = decltype(sk)::value;
+            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<MlaSparseSrc, HH, RP, SK>), dim3((unsigned)M),
+                            dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
+        };
+        auto wh = [&](auto rp, auto sk) -> int {
+            if (heads == 16) return wl(std::integral_constant<int, 16>{}, rp, sk);
+            if (heads == 32) return wl(std::integral_constant<int, 32>{}, rp, sk);
+            if (heads == 48) return wl(std::integral_constant<int, 48>{}, rp, sk);
+            return wl(std::integral_constant<int, 64>{}, rp, sk);
         };
         using R0 = std::integral_constant<int, 0>;
         using R64 = std::integral_constant<int, 64>;
         using S0 = std::integral_constant<int, 0>;
         using S1 = std::integral_constant<int, 1>;
         using S2 = std::integral_constant<int, 2>;
-        if (has_rope) return !has_sink ? wl(R64{}, S0{}) : sink_bf16 ? wl(R64{}, S2{}) : wl(R64{}, S1{});
-        return !has_sink ? wl(R0{}, S0{}) : sink_bf16 ? wl(R0{}, S2{}) : wl(R0{}, S1{});
+        if (has_rope) return !has_sink ? wh(R64{}, S0{}) : sink_bf16 ? wh(R64{}, S2{}) : wh(R64{}, S1{});
+        return !has_sink ? wh(R0{}, S0{}) : sink_bf16 ? wh(R0{}, S2{}) : wh(R0{}, S1{});
     }
 
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);

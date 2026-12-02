@@ -100,10 +100,12 @@ struct ErnieGlu {
             RAD_ARCH_TRY(gate_up.declare(b, nm, g, gate_up_base, 2 * n_ff, g.n_embd, RAD_SHARD_NONE,
                                          grp, { src_gate, src_up }, in, gu, 0, { n_ff, n_ff }));
         }
-        act.silu_only = g.i8_group != 0;
+        const bool situ_fused = g.i8_group != 0 && !g.w_bf16 && ff.q8_fed && ff.q8_rot &&
+                                rad_op_declared(b, "gated_had_quant_iq8r");
+        act.silu_only = g.i8_group != 0 && !situ_fused;
         act.situ_beta = ErnieFfnShape::kSituBeta;
         act.situ_linear_beta = ErnieFfnShape::kSituLinearBeta;
-        RAD_ARCH_TRY(act.declare(b, g, gu, ff, n_ff, "situ"));
+        RAD_ARCH_TRY(act.declare(b, g, gu, ff, n_ff, "situ", 0, !situ_fused));
         const int64_t d_hi = shard_col != RAD_SHARD_NONE ? span_off + n_ff : 0;
         return down.declare(b, nm, g, down_base, g.n_embd, n_ff, shard_col, grp, { src_down },
                             ff, out, 0, {}, span_off, d_hi);
@@ -173,7 +175,10 @@ struct ErnieDense {
         w->gu = decl_b(b, nm.f("ernie_dense.gate_up"), RAD_BF16, { T, 2 * F });
         w->ff.x = decl_b(b, nm.f("ernie_dense.ff"), RAD_BF16, { T, F });
         if (!w->gu || !w->ff.x) return RAD_E_INVAL;
-        return w->ff.declare_trunk_self(b, nm, g, "ernie_dense.ff", F);
+        const bool gated_iq8r = g.i8_group == ErnieFfnShape::kTrunkGroup &&
+                                rad_op_declared(b, "gated_had_quant_iq8r");
+        return gated_iq8r ? w->ff.declare_trunk(b, nm, g, "ernie_dense.ff", F)
+                          : w->ff.declare_trunk_self(b, nm, g, "ernie_dense.ff", F);
     }
 
     /* `ckpt_mlp`: "model.layers.0.mlp". */
@@ -326,7 +331,10 @@ struct ErnieMoe {
             return a.declare_qs(b, nm, g, name, width, rows);
         };
         RAD_ARCH_TRY(decl_exp_act(w->lat, "ernie_moe.latent", S::kLatent, 0));
-        RAD_ARCH_TRY(w->sff.declare_trunk_self(b, nm, g, "ernie_moe.shared_ff", sff_w));
+        const bool gated_iq8r = g.i8_group == ErnieFfnShape::kTrunkGroup &&
+                                rad_op_declared(b, "gated_had_quant_iq8r");
+        RAD_ARCH_TRY(gated_iq8r ? w->sff.declare_trunk(b, nm, g, "ernie_moe.shared_ff", sff_w)
+                                : w->sff.declare_trunk_self(b, nm, g, "ernie_moe.shared_ff", sff_w));
         RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "ernie_moe.latent_norm", S::kLatent));
 
         MoeQ::Wire& m = w->moe;

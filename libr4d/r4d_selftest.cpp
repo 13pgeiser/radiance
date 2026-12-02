@@ -9538,14 +9538,15 @@ static void iq8r_numeric(const Plugin& pl) {
     }
 
     /* ---- the fused producers at group 256 against the unfused pair ---- */
-    const RadKernelInfo* nrm = find(pl, "rmsnorm_bf16");
-    const RadKernelInfo* smu = find(pl, "silu_mul_bf16");
-    const RadKernelInfo* sg  = find(pl, "sigmoid_bf16");
-    const RadKernelInfo* ml  = find(pl, "mul_bf16");
-    const RadKernelInfo* rh  = find(pl, "rmsnorm_had_quant_iq8r");
-    const RadKernelInfo* gh  = find(pl, "gated_had_quant_iq8r");
-    const RadKernelInfo* th  = find(pl, "gate_had_quant_iq8r");
-    if (!nrm || !smu || !sg || !ml || !rh || !gh || !th) { ok("iq8r producers", false, "rows absent"); return; }
+    const RadKernelInfo* nrm  = find(pl, "rmsnorm_bf16");
+    const RadKernelInfo* smu  = find(pl, "silu_mul_bf16");
+    const RadKernelInfo* stmu = find(pl, "situ_mul_bf16");
+    const RadKernelInfo* sg   = find(pl, "sigmoid_bf16");
+    const RadKernelInfo* ml   = find(pl, "mul_bf16");
+    const RadKernelInfo* rh   = find(pl, "rmsnorm_had_quant_iq8r");
+    const RadKernelInfo* gh   = find(pl, "gated_had_quant_iq8r");
+    const RadKernelInfo* th   = find(pl, "gate_had_quant_iq8r");
+    if (!nrm || !smu || !stmu || !sg || !ml || !rh || !gh || !th) { ok("iq8r producers", false, "rows absent"); return; }
     const int64_t M = 8, K = 1280, nkb = K / G;
     std::vector<uint16_t> hx((size_t)M * K), hgu((size_t)M * 2 * K);
     std::vector<float> hw((size_t)K);
@@ -9563,8 +9564,9 @@ static void iq8r_numeric(const Plugin& pl) {
     void* d_w  = dalloc((size_t)K * 4);
     void* d_y[2] = { dalloc((size_t)M * K * 2), dalloc((size_t)M * K * 2) };
     void* d_q[2] = { dalloc((size_t)M * K), dalloc((size_t)M * K) };
-    void* d_s[2] = { dalloc((size_t)M * nkb * 4), dalloc((size_t)M * nkb * 4) };
-    if (!d_x || !d_gu || !d_w || !d_y[1] || !d_q[1] || !d_s[1]) { ok("iq8r producers alloc", false); return; }
+    void* d_s[2]    = { dalloc((size_t)M * nkb * 4), dalloc((size_t)M * nkb * 4) };
+    void* d_s128[2] = { dalloc((size_t)M * (K / 128) * 4), dalloc((size_t)M * (K / 128) * 4) };
+    if (!d_x || !d_gu || !d_w || !d_y[1] || !d_q[1] || !d_s[1] || !d_s128[1]) { ok("iq8r producers alloc", false); return; }
     st_memcpy(d_x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice);
     st_memcpy(d_gu, hgu.data(), hgu.size() * 2, hipMemcpyHostToDevice);
     st_memcpy(d_w, hw.data(), hw.size() * 4, hipMemcpyHostToDevice);
@@ -9610,6 +9612,43 @@ static void iq8r_numeric(const Plugin& pl) {
                           T(d_s[1], RAD_F32, { M, nkb }), T(d_y[1], RAD_BF16, { M, K }) },
                     { PI("M", M), PI("n", K), PI("group", G), PS("dtype", "bf16"), PS("act", "silu") });
     same("gated_had_quant_i8g group 256 is byte-identical to silu_mul + had_quant_act_i8g", rc, M, K);
+    /* SiTU (gate_cap=4, up_cap=25), both at IQ8R group 256 and MoE group 128. */
+    rc = launch(stmu, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_y[0], RAD_BF16, { M, K }) },
+                { PI("M", M), PI("n", K), PS("dtype", "bf16"), PF("gate_cap", 4.0), PF("up_cap", 25.0) });
+    if (rc == RAD_OK) rc = quant(M, K);
+    if (rc == RAD_OK)
+        rc = launch(gh, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_I8, { M, K }),
+                          T(d_s[1], RAD_F32, { M, nkb }), T(d_y[1], RAD_BF16, { M, K }) },
+                    { PI("M", M), PI("n", K), PI("group", G), PS("dtype", "bf16"), PS("act", "situ"),
+                      PF("gate_cap", 4.0), PF("up_cap", 25.0) });
+    same("gated_had_quant_i8g group 256 situ is byte-identical to situ_mul + had_quant_act_i8g", rc, M, K);
+    if (const RadKernelInfo* gh128 = find(pl, "gated_had_quant_i8g")) {
+        const int64_t g128 = 128, nb128 = K / g128;
+        rc = launch(stmu, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_y[0], RAD_BF16, { M, K }) },
+                    { PI("M", M), PI("n", K), PS("dtype", "bf16"), PF("gate_cap", 4.0), PF("up_cap", 25.0) });
+        if (rc == RAD_OK)
+            rc = launch(qh, { T(d_y[0], RAD_BF16, { M, K }), T(d_q[0], RAD_I8, { M, K }),
+                              T(d_s128[0], RAD_F32, { M, nb128 }) },
+                        { PI("M", M), PI("n", K), PI("group", g128), PS("dtype", "bf16") });
+        if (rc == RAD_OK)
+            rc = launch(gh128, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_I8, { M, K }),
+                                 T(d_s128[1], RAD_F32, { M, nb128 }), T(d_y[1], RAD_BF16, { M, K }) },
+                        { PI("M", M), PI("n", K), PI("group", g128), PS("dtype", "bf16"),
+                          PS("act", "situ"), PF("gate_cap", 4.0), PF("up_cap", 25.0) });
+        ok("gated_had_quant_i8g group 128 situ matches situ_mul + had_quant_act_i8g", rc == RAD_OK);
+        if (rc == RAD_OK) {
+            std::vector<uint8_t> q0((size_t)M * K), q1((size_t)M * K);
+            std::vector<float> s0((size_t)M * nb128), s1((size_t)M * nb128);
+            st_memcpy(q0.data(), d_q[0], q0.size(), hipMemcpyDeviceToHost);
+            st_memcpy(q1.data(), d_q[1], q1.size(), hipMemcpyDeviceToHost);
+            st_memcpy(s0.data(), d_s128[0], s0.size() * 4, hipMemcpyDeviceToHost);
+            st_memcpy(s1.data(), d_s128[1], s1.size() * 4, hipMemcpyDeviceToHost);
+            int64_t bad = 0;
+            for (size_t i = 0; i < q0.size(); ++i) bad += q0[i] != q1[i];
+            for (size_t i = 0; i < s0.size(); ++i) bad += std::memcmp(&s0[i], &s1[i], 4) != 0;
+            ok("gated_had_quant_i8g group 128 situ is byte-identical", bad == 0);
+        }
+    }
     /* The gate's rows are (token, head) pairs of one 256-wide head: [M * 5, 256]. */
     const int64_t R = M * (K / 256), H = 256;
     rc = launch(sg, { T(d_gu, RAD_BF16, { R, H }), T(d_y[0], RAD_BF16, { R, H }) },
@@ -36159,6 +36198,8 @@ static void vha_postmix_case(const Plugin& pl) {
         { 100, 64, 512, 16, false, true },
         { 70,  64, 256, 16, true,  true },
         { 64,  64, 512, 16, true,  true },
+        { 64,  32, 256, 16, true,  true },
+        { 70,  16, 512, 16, false, true },
     };
 
     for (const Shape& sh : shapes) {
@@ -36412,6 +36453,7 @@ static void hca_attn_case(const Plugin& pl) {
         { "M5_h16_bf16s", { 0, 3, 5 },  { 0, 5, 127, 128, 300 }, 16, true,  false, false, true,  false, false },
         { "M32_ragged",   { 0, 16, 32 }, pos32,                  64, false, false, false, true,  false, false },
         { "M65_prefill",  { 0, 33, 65 }, pos65,                  64, false, false, false, true,  false, false },
+        { "M65_h32_wmma", { 0, 33, 65 }, pos65,                  32, false, true,  false, false, false, false },
         { "empty_split",  { 0, 2 },     { 200, 300 },            64, false, false, false, true,  true,  false },
         { "empty_nospl",  { 0, 2 },     { 200, 300 },            64, true,  false, false, false, true,  false },
         { "M5_rebased",   { 0, 3, 5 },  { 700, 705, 833, 1000, 1200 }, 64, false, false, true, true, false, true, true },
@@ -37242,6 +37284,7 @@ static void mla_attn_sparse_case(const Plugin& pl) {
           { 2176, 2176, 1, 0, 17, 15, 16, 2175, 300, 33 }, true },
         { "prefill_wmma_f32", 64, 64, 64, 16, 200,  1, true,  false, false, { 0, 1, 199, 200 }, true },
         { "prefill_wmma_nr",  96, 64, 0,  16, 160,  0, false, false, false, {}, true },
+        { "prefill_h32_wmma", 64, 32, 64, 16, 200,  2, false, false, false, { 0, 1, 199, 200 }, true },
     };
     const int64_t L = 512;
     const double scale = 0.0625;

@@ -139,7 +139,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
     if (CH::on) r4d_chain_done();
 }
 
-/* The prefill form (M >= kVhaWmmaMinRows, 64 heads, head_dim a multiple of 64): out^T = x^T mix^T
+/* The prefill form (M >= kVhaWmmaMinRows, 16/32/64 heads, head_dim a multiple of 64): out^T = x^T mix^T
  * a row on v_wmma_f32_16x16x16_bf16, the same bf16 mix (formed as above) and f32 sums, in the
  * WMMA's order instead of j order, so not bit-identical to the kernel above (which keeps decode
  * and verify steps). A block: 64 columns of 16 rows, a wave 16 columns; the mix^T fragments stay in
@@ -147,23 +147,26 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
 constexpr int kVhaWmmaMinRows = 64;
 constexpr int kVhaWRows = 16;
 constexpr int kVhaWCols = 64;
-constexpr int kVhaWPitch = 72;   /* bf16 an LDS row: 64 heads + pad, rows 16-byte aligned */
+constexpr int kVhaWPitch = 72;   /* bf16 an LDS row: up to 64 heads + pad, rows 16-byte aligned */
 
 typedef short vha_v8s __attribute__((ext_vector_type(8)));
 typedef float vha_v8f __attribute__((ext_vector_type(8)));
 
+template <int H>
 __global__ __launch_bounds__(128) void vha_postmix_wmma(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
     int M, int hd, int rank, long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
     long o_rs, long o_hs) {
-    constexpr int H = 64;
+    static_assert(H == 16 || H == 32 || H == 64, "H must be 16, 32 or 64");
+    constexpr int kHG = H / 16;
+    constexpr int kIt = (4 * H + 127) / 128;
     const int m0   = (int)blockIdx.y * kVhaWRows;
     const int col0 = (int)blockIdx.x * kVhaWCols;
     const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int n = lane & 15, hh = lane >> 4;
 
-    __shared__ uint16_t sm_u[64 * 64], sm_v[64 * 64];
+    __shared__ uint16_t sm_u[H * 64], sm_v[H * 64];
     __shared__ __align__(16) uint16_t s_mix[H * kVhaWPitch];
     __shared__ __align__(16) uint16_t s_xt[kVhaWCols * kVhaWPitch];
 
@@ -188,59 +191,63 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
     __syncthreads();
 
     /* B = mix^T [j][i]: lane L column i = 16 ic + L % 16, heads j = 16 kc + 8 (L / 16) .. + 7 */
-    vha_v8s mf[4][4];
+    vha_v8s mf[kHG][kHG];
 #pragma unroll
-    for (int ic = 0; ic < 4; ++ic)
+    for (int ic = 0; ic < kHG; ++ic)
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc)
+        for (int kc = 0; kc < kHG; ++kc)
             mf[ic][kc] = __builtin_bit_cast(
                 vha_v8s, *(const uint4*)(s_mix + (ic * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
 
     /* x items: (head pair jp, 8-column chunk q), q fastest so 8 lanes read a head's 128 bytes */
     const int m_end = min(M, m0 + kVhaWRows);
-    uint4 pa[2], pb[2];
+    uint4 pa[kIt], pb[kIt];
     auto fetch = [&](int m) __attribute__((always_inline)) {
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
+        for (int it = 0; it < kIt; ++it) {
             const int idx = tid + it * 128;
-            const int q = idx & 7, jp = idx >> 3;
-            const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
-            pa[it] = *(const uint4*)xp;
-            pb[it] = *(const uint4*)(xp + x_hs);
+            if (idx < 4 * H) {
+                const int q = idx & 7, jp = idx >> 3;
+                const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
+                pa[it] = *(const uint4*)xp;
+                pb[it] = *(const uint4*)(xp + x_hs);
+            }
         }
     };
     if (m0 < m_end) fetch(m0);
     for (int m = m0; m < m_end; ++m) {
         __syncthreads();                     /* the previous row's tile is consumed */
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
+        for (int it = 0; it < kIt; ++it) {
             const int idx = tid + it * 128;
-            const int q = idx & 7, jp = idx >> 3;
-            const unsigned a4[4] = {pa[it].x, pa[it].y, pa[it].z, pa[it].w};
-            const unsigned b4[4] = {pb[it].x, pb[it].y, pb[it].z, pb[it].w};
-            unsigned* col = (unsigned*)s_xt + (8 * q) * (kVhaWPitch / 2) + jp;
+            if (idx < 4 * H) {
+                const int q = idx & 7, jp = idx >> 3;
+                const unsigned a4[4] = {pa[it].x, pa[it].y, pa[it].z, pa[it].w};
+                const unsigned b4[4] = {pb[it].x, pb[it].y, pb[it].z, pb[it].w};
+                unsigned* col = (unsigned*)s_xt + (8 * q) * (kVhaWPitch / 2) + jp;
 #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                col[(2 * w) * (kVhaWPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
-                col[(2 * w + 1) * (kVhaWPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+                for (int w = 0; w < 4; ++w) {
+                    col[(2 * w) * (kVhaWPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
+                    col[(2 * w + 1) * (kVhaWPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+                }
             }
         }
         __syncthreads();
         if (m + 1 < m_end) fetch(m + 1);
 
         /* A = x^T [column][head]: lane L column 16 wave + L % 16, heads 16 kc + 8 (L / 16) .. */
-        vha_v8s xf[4];
+        vha_v8s xf[kHG];
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc)
+        for (int kc = 0; kc < kHG; ++kc)
             xf[kc] = __builtin_bit_cast(
                 vha_v8s, *(const uint4*)(s_xt + (wave * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
 #pragma unroll
-        for (int ic = 0; ic < 4; ++ic) {
+        for (int ic = 0; ic < kHG; ++ic) {
             vha_v8f acc;
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
 #pragma unroll
-            for (int kc = 0; kc < 4; ++kc)
+            for (int kc = 0; kc < kHG; ++kc)
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xf[kc], mf[ic][kc], acc);
             /* lane L: head 16 ic + L % 16, columns 16 wave + 8 (L / 16) .. + 7 */
             uint16_t* op = out + (long)m * o_rs + (long)(ic * 16 + n) * o_hs + col0 + wave * 16 + 8 * hh;
@@ -620,14 +627,22 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
         v->stride[0] < rank * v->stride[1])
         return R4D_NO(RAD_E_SHAPE);
 
-    if (M >= kVhaWmmaMinRows && heads == 64 && hd % kVhaWCols == 0 &&
-        r4d_lmqa::aligned16(x->data, x_rs, x_hs) && r4d_lmqa::aligned16(out->data, o_rs, o_hs))
-        return R4D_EMIT(s, vha_postmix_wmma,
-                        dim3((unsigned)(hd / kVhaWCols), (unsigned)((M + kVhaWRows - 1) / kVhaWRows)),
-                        dim3(128), 0, (const uint16_t*)x->data, (const uint16_t*)u->data,
-                        (const uint16_t*)v->data, (uint16_t*)out->data, (int)M, (int)hd, (int)rank,
-                        x_rs, x_hs, (long)u->stride[0], (long)u->stride[1], (long)v->stride[0],
-                        (long)v->stride[1], o_rs, o_hs);
+    if (M >= kVhaWmmaMinRows && (heads == 16 || heads == 32 || heads == 64) &&
+        hd % kVhaWCols == 0 && r4d_lmqa::aligned16(x->data, x_rs, x_hs) &&
+        r4d_lmqa::aligned16(out->data, o_rs, o_hs)) {
+        const dim3 wgrid((unsigned)(hd / kVhaWCols), (unsigned)((M + kVhaWRows - 1) / kVhaWRows));
+        auto wl = [&](auto hh) {
+            constexpr int HH = decltype(hh)::value;
+            return R4D_EMIT(s, (vha_postmix_wmma<HH>), wgrid, dim3(128), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)u->data,
+                            (const uint16_t*)v->data, (uint16_t*)out->data, (int)M, (int)hd,
+                            (int)rank, x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],
+                            (long)v->stride[0], (long)v->stride[1], o_rs, o_hs);
+        };
+        if (heads == 16) return wl(std::integral_constant<int, 16>{});
+        if (heads == 32) return wl(std::integral_constant<int, 32>{});
+        return wl(std::integral_constant<int, 64>{});
+    }
 
     const int rows_per_block = vha_rows_per_block(M, hd);
     const dim3 grid((unsigned)((hd + kVhaTile - 1) / kVhaTile),
@@ -1037,8 +1052,8 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
 
     const bool sink_bf16 = is_bf16(sinks);
 
-    /* A prefill chunk: one 64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
-    if (M >= r4d_lmqa::kMinRows && heads == r4d_lmqa::kHeads && anchor == 0 &&
+    /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
+    if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) && anchor == 0 &&
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
         r4d_lmqa::aligned16(raw_kv->data, m.raw_p, m.raw_t) &&
         (!comp || r4d_lmqa::aligned16(comp_kv->data, comp_p))) {
@@ -1057,11 +1072,19 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         w.comp_pages = m.comp_pages; w.raw_pages = m.raw_pages; w.comp_p = m.comp_p;
         w.raw_p = m.raw_p; w.raw_t = m.raw_t; w.cbt_r = m.cbt_r; w.cbt_c = m.cbt_c;
         w.rbt_r = m.rbt_r; w.rbt_c = m.rbt_c; w.pos_s = m.pos_s; w.used_s = m.used_s;
-        if (sink_bf16)
-            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, 0, 2>), dim3((unsigned)M),
-                            dim3(r4d_lmqa::kThreads), 0, w);
-        return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, 0, 1>), dim3((unsigned)M),
-                        dim3(r4d_lmqa::kThreads), 0, w);
+        auto wl = [&](auto hh, auto sk) {
+            constexpr int HH = decltype(hh)::value, SK = decltype(sk)::value;
+            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, HH, 0, SK>), dim3((unsigned)M),
+                            dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
+        };
+        auto wh = [&](auto sk) {
+            if (heads == 16) return wl(std::integral_constant<int, 16>{}, sk);
+            if (heads == 32) return wl(std::integral_constant<int, 32>{}, sk);
+            if (heads == 48) return wl(std::integral_constant<int, 48>{}, sk);
+            return wl(std::integral_constant<int, 64>{}, sk);
+        };
+        if (sink_bf16) return wh(std::integral_constant<int, 2>{});
+        return wh(std::integral_constant<int, 1>{});
     }
 
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
