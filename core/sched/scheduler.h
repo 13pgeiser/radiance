@@ -1061,6 +1061,12 @@ private:
     /* A fresh prefill: the whole prompt plus one decode position fits in every FULL paged group,
      * with one block past that for every running sequence. WINDOW/RING recycle. */
     bool fresh_prefill_can_fit(const SchedReq& s) const;
+    /* The paged half of the two above: false when a FULL group cannot hold the prompt beside
+     * every runner, counting cache-only blocks as free when `count_cache`. */
+    bool prefill_room(const SchedReq& s, bool count_cache) const;
+    /* fresh_prefill_can_fit's paged test with every block only the cache holds counted as free:
+     * false means no eviction can make the room, so the gate would refuse whatever it reclaims. */
+    bool fresh_prefill_could_fit(const SchedReq& s) const;
     bool preempt_wait_overdue(const SchedReq& s) const;
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();

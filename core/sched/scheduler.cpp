@@ -1953,6 +1953,22 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (budget < std::max<int64_t>(geo_.quantum, 1) && budget < s.seq_len() - r.n_computed)
         return RAD_E_FULL;
 
+    /* A fresh prefill the room gate below would refuse whatever the cache gives up is refused
+     * here, before the restore. The restore copies the whole chain back from the host and the
+     * gate's reclaim pushes the rest of the cache out to make room; with a long sequence running
+     * beside a long waiter neither can succeed, and the chain the refusal holds is not safe from
+     * the next eviction (PrefixCache::trim does not spare holds), so every step copied the same
+     * chain in and dropped it again: 21K entries a second with one 183K-token sequence decoding
+     * beside four waiters of 136-202K. Nothing is lost by waiting: the chain stays on the host
+     * for the attempt that can fit. An idle engine goes on to the gate, which fails a prompt the
+     * empty pool cannot hold. */
+    if (cfg_.prefill_room_gate && r.state != ReqState::Preempted &&
+        (int64_t)r.n_computed < (int64_t)r.prompt.size() &&
+        !(running_.empty() && took_.empty()) && !fresh_prefill_could_fit(s)) {
+        room_wait_ = true;
+        return kAdmitWait;
+    }
+
     if (r.n_computed == 0 && cfg_.prefix_cache) {
         /* Restore before the lookup, which stops at the first block the tiers hold. This is
          * where a cold session gets its context back for the cost of a copy instead of a
@@ -2364,7 +2380,7 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
  * preempt_back() then hands back the whole prefill's KV, so the request starts again at zero.
  * WINDOW/RING groups recycle; counting the whole prompt against them livelocks a long chat in
  * Waiting. */
-bool Scheduler::fresh_prefill_can_fit(const SchedReq& s) const {
+bool Scheduler::prefill_room(const SchedReq& s, bool count_cache) const {
     const Request& r = *s.req;
     const int64_t target = s.seq_len() + 1;             /* prompt + one decode token */
 
@@ -2381,8 +2397,24 @@ bool Scheduler::fresh_prefill_can_fit(const SchedReq& s) const {
         };
         for (int32_t slot : running_) beside(slot);
         for (size_t i : took_) beside(waiting_[i]);
-        if (need > kv_->available_blocks((int32_t)g)) return false;
+        int64_t room = kv_->available_blocks((int32_t)g);
+        if (count_cache) room += kv_->cache_only_blocks((int32_t)g);
+        if (need > room) return false;
     }
+    return true;
+}
+
+/* An upper bound on what the room gate's reclaim can reach: it evicts cache entries no live
+ * sequence reads, which frees exactly the blocks only the cache holds. The stateful half of
+ * fresh_prefill_can_fit is left out, since a state slot or a runner's growth is not what an
+ * eviction changes, and leaving a test out only makes this bound looser. */
+bool Scheduler::fresh_prefill_could_fit(const SchedReq& s) const {
+    return prefill_room(s, /*count_cache=*/true);
+}
+
+bool Scheduler::fresh_prefill_can_fit(const SchedReq& s) const {
+    const Request& r = *s.req;
+    if (!prefill_room(s, /*count_cache=*/false)) return false;
 
     /* Stateful groups: the fresh prefill needs a state slot, and every running sequence must keep
      * the slot it already holds. Asked at the next position, not the prompt's end: the FULL

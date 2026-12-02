@@ -99,6 +99,10 @@ struct IKVManager {
     /* How many blocks a paged group can still hand out, including those lent to the expert slab
      * and recallable on demand. */
     virtual int64_t available_blocks(int32_t group) const = 0;
+    /* Blocks of a paged group only the prefix cache holds (KVManager::cache_only_blocks): what
+     * evicting the whole cache would add to available_blocks. A manager that cannot say answers
+     * without a bound, so a test against it never refuses on its account. */
+    virtual int64_t cache_only_blocks(int32_t group) const { (void)group; return INT64_MAX / 4; }
 
     virtual const std::vector<int32_t>& block_table(uint64_t seq, int32_t group) const = 0;
     virtual int32_t state_slot(uint64_t seq, int32_t group) const = 0;
@@ -468,6 +472,7 @@ struct KVBinding final : IKVManager {
     int64_t state_index_width(int32_t g) const override { return m->state_index_width(g); }
     int64_t free_blocks(int32_t g) const override   { return m->free_blocks(g); }
     int64_t available_blocks(int32_t g) const override { return m->available_blocks(g); }
+    int64_t cache_only_blocks(int32_t g) const override { return m->cache_only_blocks(g); }
     int64_t total_blocks(int32_t g) const override  { return m->total_blocks(g); }
     int64_t held_blocks(int32_t g) const override   { return m->held_blocks(g); }
     int64_t held_top_blocks(int32_t g) const override { return m->held_top_blocks(g); }

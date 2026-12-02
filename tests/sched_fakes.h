@@ -324,6 +324,12 @@ struct FakeKV : IKVManager {
     int64_t available_blocks(int32_t g) const override {
         return g >= 0 && g < (int32_t)freelist.size() ? (int64_t)freelist[(size_t)g].size() : 0;
     }
+    /* What an eviction could free, per paged group; negative leaves it unbounded (the default
+     * every older test was written against). */
+    int64_t cache_only = -1;
+    int64_t cache_only_blocks(int32_t) const override {
+        return cache_only < 0 ? INT64_MAX / 4 : cache_only;
+    }
 
     const std::vector<int32_t>& block_table(uint64_t id, int32_t g) const override {
         auto it = seqs.find(id);

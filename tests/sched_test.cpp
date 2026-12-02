@@ -10945,6 +10945,62 @@ TEST(adaptive_depth_rows_are_issued_ahead_in_a_suffix_deployment_unless_a_sequen
     }
 }
 
+/* A fresh prefill the room gate would refuse whatever the cache gave up is refused before the
+ * restore: a restore whose admission is then refused copied the chain in for nothing, and the
+ * chain it held went out again at the next eviction, so the same copy repeated every step. */
+TEST(a_fresh_prefill_no_eviction_can_seat_is_refused_before_its_restore) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);   /* 20 x 16 = 320 tokens; prompts of 160 = 10 blocks */
+    f.cfg.max_seqs = 2;
+    f.cfg.prefill_room_gate = true;
+    CHECK_OK(f.start());
+    f.kv.cache_only = 0;                     /* the cache holds nothing an eviction could free */
+
+    const uint64_t a = f.submit(160, /*max_tokens=*/64, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const size_t restores = f.pc.restores.size();
+    const int64_t evicts = f.pc.evict_calls;
+
+    /* B needs 10 blocks + its decode block + A's next block = 12 of the 10 free. */
+    const uint64_t b = f.submit(160, /*max_tokens=*/64, /*priority=*/0);
+    for (int i = 0; i < 3; ++i) {
+        (void)f.sch.step();
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    CHECK(std::find(f.pc.restores.begin() + (long)restores, f.pc.restores.end(), b) ==
+          f.pc.restores.end());
+    CHECK_EQ(f.pc.evict_calls, evicts);      /* nor pushes the cache out for it */
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* The early refusal is a bound, not the gate: when evicting the cache could make the room, the
+ * request goes on to its restore and the gate's own reclaim, as before. */
+TEST(a_fresh_prefill_an_eviction_could_seat_still_restores) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    f.cfg.max_seqs = 2;
+    f.cfg.prefill_room_gate = true;
+    CHECK_OK(f.start());
+    f.kv.cache_only = 4;                     /* what B is short, with a block to spare */
+
+    const uint64_t a = f.submit(160, /*max_tokens=*/64, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const size_t restores = f.pc.restores.size();
+
+    const uint64_t b = f.submit(160, /*max_tokens=*/64, /*priority=*/0);
+    for (int i = 0; i < 3; ++i) {
+        (void)f.sch.step();
+        f.commit_plain();
+    }
+    CHECK(std::find(f.pc.restores.begin() + (long)restores, f.pc.restores.end(), b) !=
+          f.pc.restores.end());
+    (void)a;
+}
+
 TEST(prefill_room_gate_wait_undoes_checkpoint_hit_and_holds_prefix) {
     Fixture f(/*blocks=*/20, /*states=*/64);
     f.cfg.max_seqs = 2;
