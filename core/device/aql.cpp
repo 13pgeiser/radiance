@@ -188,9 +188,10 @@ struct ModuleImage {
 
 struct Module {
     const void* bundle = nullptr;
-    std::mutex  mu;
-    std::unordered_map<std::string, ModuleImage> image;   /* by isa */
-    hsa_executable_t exec[kMaxDevices] = {};
+    std::mutex  meta_mu;
+    std::unordered_map<std::string, ModuleImage> image;   /* by isa, guarded by meta_mu */
+    std::mutex  dev_mu[kMaxDevices];
+    hsa_executable_t exec[kMaxDevices] = {};              /* guarded by dev_mu[ord] */
     bool        loaded[kMaxDevices] = {};
     std::string load_err[kMaxDevices];
 };
@@ -473,25 +474,32 @@ bool init_devices() {
 
 /* ------------------------------------------------------------------ code object loading */
 
-const KernelMeta* module_meta(Module* m, const std::vector<std::string>& isas,
-                              const ModuleImage** img, const std::string& sym, std::string* why) {
+bool module_meta(Module* m, const std::vector<std::string>& isas, const void** co_out,
+                 size_t* size_out, KernelMeta* meta_out, const std::string& sym, std::string* why) {
     /* Keyed by the card's preferred target with its modes, which is what decides the choice. */
+    std::lock_guard<std::mutex> lk(m->meta_mu);
     ModuleImage& im = m->image[isas.front()];
     if (!im.parsed) {
         im.parsed = true;
-        if (!bundle_code_object(m->bundle, isas, &im.co, &im.size, &im.err)) return nullptr;
-        std::vector<KernelMeta> ks;
-        if (!code_object_kernels(im.co, im.size, &ks, &im.err)) { im.co = nullptr; return nullptr; }
-        for (KernelMeta& k : ks) im.meta.emplace(k.symbol, std::move(k));
+        if (bundle_code_object(m->bundle, isas, &im.co, &im.size, &im.err)) {
+            std::vector<KernelMeta> ks;
+            if (code_object_kernels(im.co, im.size, &ks, &im.err)) {
+                for (KernelMeta& k : ks) im.meta.emplace(k.symbol, std::move(k));
+            } else {
+                im.co = nullptr;
+            }
+        }
     }
-    *img = &im;
-    if (!im.co) { *why = im.err; return nullptr; }
+    if (!im.co) { *why = im.err; return false; }
     auto it = im.meta.find(sym);
-    if (it == im.meta.end()) { *why = "the code object has no metadata for " + sym; return nullptr; }
-    return &it->second;
+    if (it == im.meta.end()) { *why = "the code object has no metadata for " + sym; return false; }
+    *co_out = im.co;
+    *size_out = im.size;
+    *meta_out = it->second;
+    return true;
 }
 
-bool module_load(Module* m, int ord, const ModuleImage& im, std::string* why) {
+bool module_load(Module* m, int ord, const void* co, size_t size, std::string* why) {
     if (m->loaded[ord]) {
         if (!m->load_err[ord].empty()) { *why = m->load_err[ord]; return false; }
         return true;
@@ -500,7 +508,7 @@ bool module_load(Module* m, int ord, const ModuleImage& im, std::string* why) {
     const Dev& d = G().dev[(size_t)ord];
     hsa_code_object_reader_t rd;
     hsa_executable_t ex;
-    if (hsa_code_object_reader_create_from_memory(im.co, im.size, &rd) != HSA_STATUS_SUCCESS ||
+    if (hsa_code_object_reader_create_from_memory(co, size, &rd) != HSA_STATUS_SUCCESS ||
         hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, nullptr,
                                   &ex) != HSA_STATUS_SUCCESS) {
         m->load_err[ord] = "could not create an executable for the code object";
@@ -522,16 +530,20 @@ std::unordered_map<uint64_t, std::string> g_names;
 KernelRec* resolve(Func* fn, int ord) {
     if (KernelRec* k = fn->rec[ord].load(std::memory_order_acquire)) return k;
     Module* m = fn->mod;
-    std::lock_guard<std::mutex> lk(m->mu);
+    /* Lock only this device's executable slot so another rank freezing code on a GPU busy in a
+     * collective never blocks this rank from resolving its kernels to join that collective. */
+    std::lock_guard<std::mutex> lk(m->dev_mu[ord]);
     if (KernelRec* k = fn->rec[ord].load(std::memory_order_acquire)) return k;
     if (!fn->err[ord].empty()) return nullptr;
 
     const Dev& d = G().dev[(size_t)ord];
     const std::string sym = fn->name + ".kd";
     std::string why;
-    const ModuleImage* im = nullptr;
-    const KernelMeta* meta = module_meta(m, d.isas, &im, sym, &why);
-    if (!meta || !module_load(m, ord, *im, &why)) {
+    const void* co = nullptr;
+    size_t co_size = 0;
+    KernelMeta meta;
+    if (!module_meta(m, d.isas, &co, &co_size, &meta, sym, &why) ||
+        !module_load(m, ord, co, co_size, &why)) {
         fn->err[ord] = why;
         return nullptr;
     }
@@ -560,12 +572,12 @@ KernelRec* resolve(Func* fn, int ord) {
     }
     /* A dynamic stack needs a scratch size the kernel cannot state; HIP guesses one, this backend
      * refuses. No kernel in this tree has one. */
-    if (meta->dynamic_stack) {
+    if (meta.dynamic_stack) {
         fn->err[ord] = "it uses a dynamic stack, which the AQL backend does not size";
         return nullptr;
     }
     for (int h = 0; h < 16; ++h) { k->hid[h] = -1; k->hid_size[h] = 0; }
-    for (const KernelArg& a : meta->args) {
+    for (const KernelArg& a : meta.args) {
         if (a.hidden == Hidden::None) {
             k->ex_off.push_back(a.offset);
             k->ex_size.push_back(a.size);
