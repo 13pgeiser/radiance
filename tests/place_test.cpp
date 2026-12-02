@@ -3598,6 +3598,39 @@ TEST(a_mapped_unit_that_cannot_be_read_in_place_is_counted_once) {
     REQUIRE_EQ(plan.unfit.size(), (size_t)1);
     CHECK_EQ(plan.unfit[0].count, 1ll);
     CHECK_EQ(plan.unfit[0].bytes, plan.units[(size_t)plan.weight[a].unit].bytes);
+    /* The 4 MiB `a` is the unit's widest weight: the label names it and counts `b` as a second
+     * class, since the bytes are the unit's, not `a`'s. */
+    CHECK_EQ(plan.unfit[0].what, std::string("blk.*.a.weight + 1 more in the unit"));
+}
+
+/* The fill walks the spill in execution order, so the host pool can run out mid-spill: the
+ * stranded tail is listed, a note sizes the next --host-pool-mib from the shortfall, and the
+ * note's arithmetic holds -- the pool raised by that much fits. */
+TEST(a_host_pool_that_runs_out_mid_spill_is_sized_from_the_shortfall) {
+    Fixture f;
+    build_dense(f, 8, 1 * MiB, /*host_kernel=*/true);
+    auto plan_with = [&](int64_t pool_mib, Plan* p) {
+        Config c = base_config();
+        c.placement = "layer_offload";
+        c.vram_weights_mib = 2;  /* the embedding plus layer 0 stay; layers 1..7 spill */
+        c.host_pool_mib = pool_mib;
+        PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+        return Planner(in).plan(p);
+    };
+    Plan p;
+    (void)stderr_of([&] { (void)plan_with(3, &p); });
+    int64_t stranded = 0;
+    for (const MoveUnit& mu : p.units)
+        if (mu.reason && std::string(mu.reason) == "fits in no tier") stranded += mu.slot_bytes;
+    CHECK_EQ(stranded, 4ll * MiB);  /* layers 4..7: the pool held three of the seven spilled */
+    bool sized = false;
+    for (const std::string& n : p.notes)
+        if (has(n, "raise --host-pool-mib by at least")) sized = true;
+    CHECK(sized);
+    /* The shortfall's promise: the pool raised by it fits, and nothing is stranded. */
+    Plan q;
+    CHECK_OK(plan_with(3 + stranded / MiB, &q));
+    CHECK(q.unfit.empty());
 }
 
 /* --embedding-placement fixture: the embedding is read by `embed_lookup`, as every arch declares
