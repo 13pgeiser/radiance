@@ -415,7 +415,7 @@ TEST(ernie55_chunks_moe_passes_at_1024_rows_when_max_tok_is_larger) {
     MetaKV mk = ernie55_meta();
     RadBuilder b;
     ernie55_encs(b);
-    RadBuildCtx ctx = ernie55_ctx(0, 2, 2048, 4096);
+    RadBuildCtx ctx = ernie55_ctx(0, 2, 4096, 8192);
     REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
 
     auto pre = kit(b, {}, { 1500 });
@@ -433,6 +433,31 @@ TEST(ernie55_chunks_moe_passes_at_1024_rows_when_max_tok_is_larger) {
     }
     /* 42 MoE layers * ceil(1500 / 1024) = 42 * 2 = 84 scatter passes. */
     CHECK_EQ(scatters, 42 * 2);
+}
+
+TEST(ernie55_span_pass_step_runs_moe_in_one_pass_per_layer) {
+    MetaKV mk = ernie55_meta();
+    RadBuilder b;
+    ernie55_encs(b);
+    RadBuildCtx ctx = ernie55_ctx(0, 2, 4096, 8192);
+    ctx.max_mixed_tok = 2048;
+    ctx.span_pass_step = 1;
+    REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+    auto pre = kit(b, {}, { 3500 });
+    auto ctxs = run_passes(b, ernie55::step, { pre.get() }, 0, 2);
+    CHECK_PASSES(b, ctxs);
+
+    int scatters = 0;
+    for (const RecIssue& is : ctxs[0]->issues) {
+        const RecOp* op = b.op_of(is.op);
+        REQUIRE(op);
+        if (op->op == "moe_scatter") {
+            ++scatters;
+            CHECK_EQ(is.opd[0].rows, 3500);
+        }
+    }
+    CHECK_EQ(scatters, 42);
 }
 
 TEST(ernie55_tp3_and_tp4_partition_experts_and_vocab_disjointly_with_stable_hashes) {

@@ -765,7 +765,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: ernie55: experts split hot-first by --expert-profile: rank(s) "
                         "%d..%d hold each layer's hottest, ranks 0..%d share the rest by heat\n",
                 g.attn_world, world - 1, g.attn_world - 1);
-    m.moe_cfg.rows = std::min<int64_t>(g.max_tok, 1024);
+    const bool span_step = ctx->span_pass_step != 0 && !(ctx->calib_dir && *ctx->calib_dir);
+    m.moe_cfg.rows = span_step ? g.max_tok : std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;
     /* Probe the trunk (IQ8R vs block-FP8) and routed experts (MXFP4 vs IQR-V4/IQ3R-S) on layer 1. */
     m.layers.resize(kLayers);

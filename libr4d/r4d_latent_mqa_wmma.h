@@ -93,6 +93,17 @@ __device__ __forceinline__ unsigned lmqa_pack_bf16(float a, float b) {
     return (unsigned)f32_to_bf16(a) | ((unsigned)f32_to_bf16(b) << 16);
 }
 
+template <int KS, int kWaves, bool Alias> struct LdsKX {
+    uint4  k[16 * KS / 16];
+    float4 x[kWaves * 32 * 2];
+};
+template <int KS, int kWaves> struct LdsKX<KS, kWaves, true> {
+    union {
+        uint4  k[16 * KS / 16];
+        float4 x[kWaves * 32 * 2];
+    };
+};
+
 /* Src: the op's key list for a row.
  *   typename Src::Meta              the launch's metadata, with a `Common c` member
  *   int  Src::init(const Meta&, r)  the row's key count (0: the row outputs zero)
@@ -103,11 +114,14 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
     using G = Geo<HEADS, ROPE>;
     constexpr int kWaves = G::kWaves, kThreads = G::kThreads;
     constexpr int KS = G::KS, NIT = G::NIT, IPT = G::IPT, QC = G::QC;
+    constexpr bool kAliasKX = HEADS <= 48;
 
-    __shared__ uint4  s_k[16 * KS / 16];
-    __shared__ uint4  s_vt[kD * kVS / 16];
-    __shared__ float4 s_x[kWaves * 32 * 2];
-    __shared__ int    s_ok[16];
+    /* Alias s_k and s_x only for HEADS <= 48, where cutting LDS from ~66 KB to ~58 KB lets two
+     * workgroups fit in 128 KB WGP LDS; at HEADS == 64 occupancy stays 1 WG and the extra barrier
+     * costs ~0.9%. */
+    __shared__ LdsKX<KS, kWaves, kAliasKX> s_kx;
+    __shared__ uint4 s_vt[kD * kVS / 16];
+    __shared__ int   s_ok[16];
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int hg = wave >> 2, sl = wave & 3;
@@ -161,7 +175,7 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
         }
     };
 
-    unsigned char* kb = (unsigned char*)s_k;
+    unsigned char* kb = (unsigned char*)s_kx.k;
     unsigned char* vb = (unsigned char*)s_vt;
     if (nkt > 0) fetch(0);
     for (int kt = 0; kt < nkt; ++kt) {
@@ -216,8 +230,9 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
                 sacc = lmqa_wmma_bf16(__builtin_bit_cast(v8s_t, *(const uint4*)kr), qf[QC - 1], sacc);
             }
         }
-        s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
-        s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
+        if constexpr (kAliasKX) __syncthreads();      /* s_kx.k is dead across all waves */
+        s_kx.x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
+        s_kx.x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
         __syncthreads();
         float tot[8];
 #pragma unroll
@@ -227,8 +242,8 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
 #pragma unroll
                 for (int e = 0; e < 8; ++e) v[e] = sacc[e];
             } else {
-                const float4 a = s_x[((hg * 4 + j) * 2 + 0) * 32 + lane];
-                const float4 b = s_x[((hg * 4 + j) * 2 + 1) * 32 + lane];
+                const float4 a = s_kx.x[((hg * 4 + j) * 2 + 0) * 32 + lane];
+                const float4 b = s_kx.x[((hg * 4 + j) * 2 + 1) * 32 + lane];
                 v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
                 v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
             }
