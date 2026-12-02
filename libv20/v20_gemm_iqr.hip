@@ -19,6 +19,8 @@
  *   - __builtin_nontemporal_load for weight streaming at decode (M <= 4)
  */
 
+#include <map>
+#include <mutex>
 #include "v20_common.h"
 #include "v20_args.h"
 #include "v20_iqr.h"
@@ -1917,19 +1919,20 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_s3_tiled_ker
     uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
     static_assert(TM == 16u || TM == 64u, "TM must be 16 or 64");
     constexpr uint32_t MI = TM / 16u;
+    constexpr uint32_t kS3Pad16 = 36u;
 
-    __shared__ __align__(8) uint32_t sA[TM][kS3M16Pad];
-    __shared__ __align__(8) uint32_t sB[kIqrTN][kS3M16Pad];
+    __shared__ __align__(16) uint32_t sA[TM][kS3Pad16];
+    __shared__ __align__(16) uint32_t sB[kIqrTN][kS3Pad16];
 
     const uint32_t tid        = (uint32_t)threadIdx.x;
     const uint32_t tr         = tid >> 4;
     const uint32_t tc         = tid & 15u;
-    const uint32_t wave       = tid >> 6;           /* 0..3: 4 tiles of 16 rows */
+    const uint32_t wave       = tid >> 6;
     const uint32_t lane       = tid & (kWave - 1u);
-    const uint32_t br         = lane >> 2;          /* 0..15 */
-    const uint32_t kl         = lane & 3u;          /* 0..3 */
-    const uint32_t a_row_base = tid >> 3;           /* 0..31 */
-    const uint32_t a_stp      = tid & 7u;           /* 0..7 (eight 16B steps = 128B) */
+    const uint32_t br         = lane >> 2;
+    const uint32_t kl         = lane & 3u;
+    const uint32_t a_row_base = tid >> 3;
+    const uint32_t a_stp      = tid & 7u;
 
     const uint32_t m0        = (uint32_t)blockIdx.y * TM;
     const uint32_t n0        = (uint32_t)blockIdx.x * kIqrTN;
@@ -1957,35 +1960,244 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_s3_tiled_ker
         for (uint32_t r = a_row_base; r < TM; r += 32u) {
             const uint32_t am = m0 + r;
             if (am < M) {
-                const v20_u32x4 av = load_i8x16<A_ALIGN16, false>(
+                *(v20_u32x4*)(&sA[r][a_stp * 4u]) = load_i8x16<A_ALIGN16, false>(
                     A + (size_t)am * a_ld + (size_t)kb * kBlock + (size_t)a_stp * 16u);
-                *(v20_u32x2*)(&sA[r][a_stp * 4u + 0u]) = v20_u32x2{ av.x, av.y };
-                *(v20_u32x2*)(&sA[r][a_stp * 4u + 2u]) = v20_u32x2{ av.z, av.w };
             } else {
-                *(v20_u32x2*)(&sA[r][a_stp * 4u + 0u]) = v20_u32x2{ 0u, 0u };
-                *(v20_u32x2*)(&sA[r][a_stp * 4u + 2u]) = v20_u32x2{ 0u, 0u };
+                *(v20_u32x4*)(&sA[r][a_stp * 4u]) = v20_u32x4{ 0u, 0u, 0u, 0u };
             }
         }
 
         if (tile_live) {
             uint32_t wd[8];
             unpack_i3x32_packed(w0_cur, w1_cur, w2_cur, wd);
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x2{ wd[0], wd[1] };
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 2u]) = v20_u32x2{ wd[2], wd[3] };
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x2{ wd[4], wd[5] };
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 6u]) = v20_u32x2{ wd[6], wd[7] };
-            if (kb + 1u < nkb) {
-                const uint32_t* tn = (const uint32_t*)(W + ((size_t)rt * nkb + kb + 1u) * 768u);
-                w0_cur = B_NT ? __builtin_nontemporal_load(tn +   0u + lane) : ldg_u32(tn +   0u + lane);
-                w1_cur = B_NT ? __builtin_nontemporal_load(tn +  64u + lane) : ldg_u32(tn +  64u + lane);
-                w2_cur = B_NT ? __builtin_nontemporal_load(tn + 128u + lane) : ldg_u32(tn + 128u + lane);
-            }
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x4{ wd[0], wd[1], wd[2], wd[3] };
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x4{ wd[4], wd[5], wd[6], wd[7] };
         } else {
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x2{ 0u, 0u };
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 2u]) = v20_u32x2{ 0u, 0u };
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x2{ 0u, 0u };
-            *(v20_u32x2*)(&sB[wave * 16u + br][kl * 8u + 6u]) = v20_u32x2{ 0u, 0u };
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x4{ 0u, 0u, 0u, 0u };
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x4{ 0u, 0u, 0u, 0u };
         }
+        __syncthreads();
+
+        /* Issue scale loads + kb+1 HBM2 weight prefetch AFTER __syncthreads() so they fly
+         * 100% in parallel with all 512 v_dot4_i32_i8 instructions (zero vmcnt barrier stall!). */
+        float sa[MI], sb[4];
+#pragma unroll
+        for (uint32_t i = 0; i < MI; ++i) {
+            const uint32_t m = m0 + tr + i * 16u;
+            sa[i] = (m < M) ? ldg_f32(AS + (size_t)m * sa_ld + kb) : 0.0f;
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const uint32_t n = n0 + tc + j * 16u;
+            sb[j] = (n < N)
+                ? bf16_to_f32((uint16_t)ldg_u16(S + ((size_t)(n / 16u) * nkb + kb) * 16u + (n & 15u)))
+                : 0.0f;
+        }
+        if (tile_live && kb + 1u < nkb) {
+            const uint32_t* tn = (const uint32_t*)(W + ((size_t)rt * nkb + kb + 1u) * 768u);
+            w0_cur = B_NT ? __builtin_nontemporal_load(tn +   0u + lane) : ldg_u32(tn +   0u + lane);
+            w1_cur = B_NT ? __builtin_nontemporal_load(tn +  64u + lane) : ldg_u32(tn +  64u + lane);
+            w2_cur = B_NT ? __builtin_nontemporal_load(tn + 128u + lane) : ldg_u32(tn + 128u + lane);
+        }
+
+#pragma unroll 1
+        for (uint32_t kc = 0; kc < 32u; kc += 4u) {
+            v20_u32x4 bf[4];
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) bf[j] = *(const v20_u32x4*)(&sB[tc + j * 16u][kc]);
+#pragma unroll
+            for (uint32_t i = 0; i < MI; ++i) {
+                const v20_u32x4 af = *(const v20_u32x4*)(&sA[tr + i * 16u][kc]);
+#pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    sub_i[i][j] = sdot4_i8x4(af.x, bf[j].x, sub_i[i][j]);
+                    sub_i[i][j] = sdot4_i8x4(af.y, bf[j].y, sub_i[i][j]);
+                    sub_i[i][j] = sdot4_i8x4(af.z, bf[j].z, sub_i[i][j]);
+                    sub_i[i][j] = sdot4_i8x4(af.w, bf[j].w, sub_i[i][j]);
+                }
+            }
+        }
+
+#pragma unroll
+        for (uint32_t i = 0; i < MI; ++i) {
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                acc[i][j]   = acc[i][j] + ((float)sub_i[i][j] * sa[i]) * sb[j];
+                sub_i[i][j] = 0;
+            }
+        }
+        if (kb + 1u < nkb) __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t i = 0; i < MI; ++i) {
+        const uint32_t m = m0 + tr + i * 16u;
+        if (m >= M) continue;
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const uint32_t n = n0 + tc + j * 16u;
+            if (n < N) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc[i][j]);
+        }
+    }
+}
+
+/* Per-(device, stream, Y) split-K workspace pool (AQL-recording safe: allocated & zeroed once
+ * off-stream, keyed by Y so unordered concurrent dispatches to distinct Y never collide). */
+struct IqrSplitKKey {
+    int         dev;
+    hipStream_t stream;
+    const void* out;
+    bool operator<(const IqrSplitKKey& o) const {
+        if (dev != o.dev) return dev < o.dev;
+        if (stream != o.stream) return stream < o.stream;
+        return out < o.out;
+    }
+};
+struct IqrSplitKWs {
+    float*    partials = nullptr;
+    uint32_t* counters = nullptr;
+    size_t    part_cap = 0;
+    size_t    ctr_cap  = 0;
+};
+static bool get_iqr_splitk_ws(hipStream_t stream, const void* out, size_t need_floats,
+                              size_t need_ctrs, float** out_partials, uint32_t** out_counters) {
+    static std::mutex mu;
+    static std::map<IqrSplitKKey, IqrSplitKWs> pool;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) { (void)hipGetLastError(); return false; }
+    const IqrSplitKKey key{ dev, stream, out };
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = pool.find(key);
+        if (it != pool.end() && it->second.part_cap >= need_floats && it->second.ctr_cap >= need_ctrs) {
+            *out_partials = it->second.partials;
+            *out_counters = it->second.counters;
+            return true;
+        }
+    }
+
+    const size_t alloc_floats = (need_floats > (size_t)3 * 64 * 12288) ? need_floats : (size_t)3 * 64 * 12288;
+    const size_t alloc_ctrs   = (need_ctrs > 512u) ? need_ctrs : 512u;
+    float*    p_part = nullptr;
+    uint32_t* p_ctr  = nullptr;
+    if (hipMalloc((void**)&p_part, alloc_floats * sizeof(float)) != hipSuccess || !p_part) {
+        (void)hipGetLastError();
+        return false;
+    }
+    if (hipMalloc((void**)&p_ctr, alloc_ctrs * sizeof(uint32_t)) != hipSuccess || !p_ctr) {
+        (void)hipFree(p_part);
+        (void)hipGetLastError();
+        return false;
+    }
+    /* Zero counters synchronously off the compute stream: issuing hipMemsetAsync on `stream`
+     * during first-time lazy allocation would record a one-time memset packet into an AQL pass
+     * capture and fail replay verification on the next step. */
+    if (hipMemset(p_ctr, 0, alloc_ctrs * sizeof(uint32_t)) != hipSuccess) {
+        (void)hipFree(p_part);
+        (void)hipFree(p_ctr);
+        (void)hipGetLastError();
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mu);
+    auto& ws = pool[key];
+    if (ws.part_cap >= need_floats && ws.ctr_cap >= need_ctrs) {
+        (void)hipFree(p_part);
+        (void)hipFree(p_ctr);
+    } else {
+        /* Never free an old buffer synchronously if a recorded graph might hold it; swap in larger. */
+        ws.partials = p_part;
+        ws.counters = p_ctr;
+        ws.part_cap = alloc_floats;
+        ws.ctr_cap  = alloc_ctrs;
+    }
+    *out_partials = ws.partials;
+    *out_counters = ws.counters;
+    return true;
+}
+
+/* Fused Split-K TM=64, TN=64 kSigned i3 GEMM for M in 33..64, N <= 12288:
+ *   - Full 4x4 register tile + ds_read_b128 (8.0 v_dot4/ds_read!) + post-barrier prefetch.
+ *   - N=5120 -> split_k=3 -> 80*3 = 240 WGs (exact 4.000 WGs/CU on 60 CUs!).
+ *   - N=6144..12288 -> split_k=2 -> 192..384 WGs!
+ *   - Last arriving split-K WG reduces partials in fixed s=0..split_k-1 order (bit-deterministic)
+ *     via coherent L2 volatile reads (GLC on gfx906) and resets its counter to 0. */
+template <bool A_ALIGN16, bool B_NT>
+__global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_s3_tiled_splitk_kernel(
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
+    const int8_t* __restrict__ A, const float* __restrict__ AS,
+    uint16_t* __restrict__ Y, float* __restrict__ partials, uint32_t* __restrict__ counters,
+    uint32_t M, uint32_t N, uint32_t nkb, uint32_t split_k,
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    constexpr uint32_t TM = 64u;
+    constexpr uint32_t TN = 64u;
+    constexpr uint32_t MI = 4u;
+    constexpr uint32_t kS3Pad16 = 36u;
+
+    __shared__ __align__(16) uint32_t sA[TM][kS3Pad16];
+    __shared__ __align__(16) uint32_t sB[TN][kS3Pad16];
+    __shared__ uint32_t s_arr;
+
+    const uint32_t tid        = (uint32_t)threadIdx.x;
+    const uint32_t tr         = tid >> 4;
+    const uint32_t tc         = tid & 15u;
+    const uint32_t wave       = tid >> 6;
+    const uint32_t lane       = tid & (kWave - 1u);
+    const uint32_t br         = lane >> 2;
+    const uint32_t kl         = lane & 3u;
+    const uint32_t a_row_base = tid >> 3;
+    const uint32_t a_stp      = tid & 7u;
+
+    const uint32_t bx        = (uint32_t)blockIdx.x;
+    const uint32_t by        = (uint32_t)blockIdx.y;
+    const uint32_t bz        = (uint32_t)blockIdx.z;
+    const uint32_t m0        = by * TM;
+    const uint32_t n0        = bx * TN;
+    const uint32_t rt        = (n0 / 16u) + wave;
+    const bool     tile_live = (rt * 16u < N);
+
+    const uint32_t kb_begin = (nkb * bz) / split_k;
+    const uint32_t kb_end   = (nkb * (bz + 1u)) / split_k;
+
+    float acc[MI][4];
+    int32_t sub_i[MI][4];
+#pragma unroll
+    for (uint32_t i = 0; i < MI; ++i) {
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) { acc[i][j] = 0.0f; sub_i[i][j] = 0; }
+    }
+
+    uint32_t w0_cur = 0u, w1_cur = 0u, w2_cur = 0u;
+    if (kb_begin < kb_end && tile_live) {
+        const uint32_t* tile = (const uint32_t*)(W + ((size_t)rt * nkb + kb_begin) * 768u);
+        w0_cur = B_NT ? __builtin_nontemporal_load(tile +   0u + lane) : ldg_u32(tile +   0u + lane);
+        w1_cur = B_NT ? __builtin_nontemporal_load(tile +  64u + lane) : ldg_u32(tile +  64u + lane);
+        w2_cur = B_NT ? __builtin_nontemporal_load(tile + 128u + lane) : ldg_u32(tile + 128u + lane);
+    }
+
+    for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
+#pragma unroll
+        for (uint32_t r = a_row_base; r < TM; r += 32u) {
+            const uint32_t am = m0 + r;
+            if (am < M) {
+                *(v20_u32x4*)(&sA[r][a_stp * 4u]) = load_i8x16<A_ALIGN16, false>(
+                    A + (size_t)am * a_ld + (size_t)kb * kBlock + (size_t)a_stp * 16u);
+            } else {
+                *(v20_u32x4*)(&sA[r][a_stp * 4u]) = v20_u32x4{ 0u, 0u, 0u, 0u };
+            }
+        }
+
+        if (tile_live) {
+            uint32_t wd[8];
+            unpack_i3x32_packed(w0_cur, w1_cur, w2_cur, wd);
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x4{ wd[0], wd[1], wd[2], wd[3] };
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x4{ wd[4], wd[5], wd[6], wd[7] };
+        } else {
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x4{ 0u, 0u, 0u, 0u };
+            *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x4{ 0u, 0u, 0u, 0u };
+        }
+        __syncthreads();
 
         float sa[MI], sb[4];
 #pragma unroll
@@ -2000,25 +2212,30 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_s3_tiled_ker
                 ? bf16_to_f32((uint16_t)ldg_u16(S + ((size_t)(n / 16u) * nkb + kb) * 16u + (n & 15u)))
                 : 0.0f;
         }
-        __syncthreads();
+        if (tile_live && kb + 1u < kb_end) {
+            const uint32_t* tn = (const uint32_t*)(W + ((size_t)rt * nkb + kb + 1u) * 768u);
+            w0_cur = B_NT ? __builtin_nontemporal_load(tn +   0u + lane) : ldg_u32(tn +   0u + lane);
+            w1_cur = B_NT ? __builtin_nontemporal_load(tn +  64u + lane) : ldg_u32(tn +  64u + lane);
+            w2_cur = B_NT ? __builtin_nontemporal_load(tn + 128u + lane) : ldg_u32(tn + 128u + lane);
+        }
 
 #pragma unroll 1
-        for (uint32_t kc = 0; kc < 32u; kc += 2u) {
-            v20_u32x2 af[MI], bf[4];
+        for (uint32_t kc = 0; kc < 32u; kc += 4u) {
+            v20_u32x4 bf[4];
 #pragma unroll
-            for (uint32_t i = 0; i < MI; ++i) af[i] = *(const v20_u32x2*)(&sA[tr + i * 16u][kc]);
-#pragma unroll
-            for (uint32_t j = 0; j < 4u; ++j) bf[j] = *(const v20_u32x2*)(&sB[tc + j * 16u][kc]);
+            for (uint32_t j = 0; j < 4u; ++j) bf[j] = *(const v20_u32x4*)(&sB[tc + j * 16u][kc]);
 #pragma unroll
             for (uint32_t i = 0; i < MI; ++i) {
+                const v20_u32x4 af = *(const v20_u32x4*)(&sA[tr + i * 16u][kc]);
 #pragma unroll
                 for (uint32_t j = 0; j < 4u; ++j) {
-                    sub_i[i][j] = sdot4_i8x4(af[i].x, bf[j].x, sub_i[i][j]);
-                    sub_i[i][j] = sdot4_i8x4(af[i].y, bf[j].y, sub_i[i][j]);
+                    sub_i[i][j] = sdot4_i8x4(af.x, bf[j].x, sub_i[i][j]);
+                    sub_i[i][j] = sdot4_i8x4(af.y, bf[j].y, sub_i[i][j]);
+                    sub_i[i][j] = sdot4_i8x4(af.z, bf[j].z, sub_i[i][j]);
+                    sub_i[i][j] = sdot4_i8x4(af.w, bf[j].w, sub_i[i][j]);
                 }
             }
         }
-        __syncthreads();
 
 #pragma unroll
         for (uint32_t i = 0; i < MI; ++i) {
@@ -2028,16 +2245,54 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_s3_tiled_ker
                 sub_i[i][j] = 0;
             }
         }
+        if (kb + 1u < kb_end) __syncthreads();
     }
 
+    /* Write this split's 64x64 FP32 partial tile into partials[tile_id * split_k + bz]. */
+    const uint32_t tile_id   = by * (uint32_t)gridDim.x + bx;
+    const size_t   tile_base = ((size_t)tile_id * (size_t)split_k) * (size_t)(TM * TN);
+    float* const   my_part   = partials + tile_base + (size_t)bz * (size_t)(TM * TN);
 #pragma unroll
     for (uint32_t i = 0; i < MI; ++i) {
-        const uint32_t m = m0 + tr + i * 16u;
-        if (m >= M) continue;
+        const uint32_t r = tr + i * 16u;
 #pragma unroll
         for (uint32_t j = 0; j < 4u; ++j) {
-            const uint32_t n = n0 + tc + j * 16u;
-            if (n < N) Y[(size_t)m * y_ld + n] = f32_to_bf16(acc[i][j]);
+            my_part[r * TN + tc + j * 16u] = acc[i][j];
+        }
+    }
+
+    __syncthreads();
+    __threadfence();
+    if (tid == 0u) {
+        s_arr = __hip_atomic_fetch_add(&counters[tile_id], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+
+    if (s_arr == split_k - 1u) {
+        __threadfence();
+        const volatile float* const pbase = partials + tile_base;
+#pragma unroll
+        for (uint32_t i = 0; i < MI; ++i) {
+            const uint32_t r = tr + i * 16u;
+            const uint32_t m = m0 + r;
+            if (m >= M) continue;
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const uint32_t c = tc + j * 16u;
+                const uint32_t n = n0 + c;
+                if (n < N) {
+                    float sum = 0.0f;
+                    const uint32_t off = r * TN + c;
+                    for (uint32_t s = 0; s < split_k; ++s) {
+                        sum += pbase[(size_t)s * (size_t)(TM * TN) + off];
+                    }
+                    Y[(size_t)m * y_ld + n] = f32_to_bf16(sum);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            __hip_atomic_store(&counters[tile_id], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -2226,11 +2481,35 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
                     W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
             }
         } else {
-            const dim3 grid((N + kIqrTN - 1u) / kIqrTN, (M + 63u) / 64u);
-            if (a_al16) iqr_s3_tiled_kernel<64u, true, false><<<grid, dim3(kIqrTileThreads), 0, st>>>(
-                W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
-            else iqr_s3_tiled_kernel<64u, false, false><<<grid, dim3(kIqrTileThreads), 0, st>>>(
-                W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+            const uint32_t gx = (N + kIqrTN - 1u) / kIqrTN;
+            const uint32_t gy = (M + 63u) / 64u;
+            const uint32_t n_tiles = gx * gy;
+            uint32_t split_k = 1u;
+            if (M <= 64u && N <= 5120u && nkb >= 24u)       split_k = 3u;
+            else if (M <= 64u && N <= 12288u && nkb >= 16u) split_k = 2u;
+
+            float*    sk_partials = nullptr;
+            uint32_t* sk_counters = nullptr;
+            if (split_k > 1u &&
+                get_iqr_splitk_ws(st, Y, (size_t)n_tiles * split_k * 64u * 64u, (size_t)n_tiles,
+                                  &sk_partials, &sk_counters)) {
+                const dim3 grid(gx, gy, split_k);
+                if (a_al16) iqr_s3_tiled_splitk_kernel<true, true><<<grid, dim3(kIqrTileThreads), 0, st>>>(
+                    W, BS, A, AS, Y, sk_partials, sk_counters, M, N, nkb, split_k, a_ld, sa_ld, y_ld);
+                else iqr_s3_tiled_splitk_kernel<false, true><<<grid, dim3(kIqrTileThreads), 0, st>>>(
+                    W, BS, A, AS, Y, sk_partials, sk_counters, M, N, nkb, split_k, a_ld, sa_ld, y_ld);
+            } else {
+                const dim3 grid(gx, gy);
+                const bool b_nt = (M <= 64u);
+                if (a_al16 && b_nt) iqr_s3_tiled_kernel<64u, true, true><<<grid, dim3(kIqrTileThreads), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+                else if (a_al16) iqr_s3_tiled_kernel<64u, true, false><<<grid, dim3(kIqrTileThreads), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+                else if (b_nt) iqr_s3_tiled_kernel<64u, false, true><<<grid, dim3(kIqrTileThreads), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+                else iqr_s3_tiled_kernel<64u, false, false><<<grid, dim3(kIqrTileThreads), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+            }
         }
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);

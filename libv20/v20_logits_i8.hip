@@ -398,132 +398,190 @@ __global__ __launch_bounds__(kSdotM16Threads) V20_WAVES(2) void logits_i8_sdot4_
  *   - ~60 VGPRs/lane -> V20_WAVES(2), 0 VGPR spills.
  */
 constexpr int kTileThreads = 256;
-constexpr int kTM          = 64;
-constexpr int kTN          = 64;
-constexpr int kKC          = 32;
-constexpr int kTilePad     = kKC + 2; /* 34 floats: 8B-aligned, 0-conflict float2 reads */
 
-template <bool X_ALIGN16, bool W_NT>
-__global__ __launch_bounds__(kTileThreads) V20_WAVES(2) void logits_i8_tiled64_kernel(
+
+/* Split-int8 sdot4 tiled GEMM for M > 16 (TM=32 WAVES=3 for 17<=M<=32, TM=64 WAVES=2 for M>32),
+ * TN=64, KC=64, post-barrier 1-half software prefetch for HBM2 weight loads (zero vmcnt stall). */
+template <int TM, int WAVES, bool X_ALIGN16, bool W_NT>
+__global__ __launch_bounds__(kTileThreads) V20_WAVES(WAVES) void logits_i8_sdot4_tiled_kernel(
     const uint16_t* __restrict__ X, const uint8_t* __restrict__ W,
     float* __restrict__ Y, int M, int N, int K, int G,
     int x_ld, int w_stride, int y_ld) {
-    __shared__ __align__(16) float sX[kTM][kTilePad];
-    __shared__ __align__(16) float sW[kTN][kTilePad];
+    static_assert(TM == 32 || TM == 64, "TM must be 32 or 64");
+    constexpr int MI = TM / 16;
+
+    __shared__ __align__(16) uint32_t sA_hi[TM][kSdotM16PadA];
+    __shared__ __align__(16) uint32_t sA_lo[TM][kSdotM16PadA];
+    __shared__ __align__(16) uint32_t sB[kSdotM16TN][kSdotM16PadB];
+    __shared__ __align__(16) float    sSA_hi[TM];
+    __shared__ __align__(16) float    sSA_lo[TM];
 
     const int tid    = (int)threadIdx.x;
     const int tr     = tid >> 4; /* 0..15 */
     const int tc     = tid & 15; /* 0..15 */
-    const int m0     = (int)blockIdx.y * kTM;
-    const int n0     = (int)blockIdx.x * kTN;
-    const int st_row = tid >> 2;      /* 0..63 */
-    const int st_col = (tid & 3) * 8; /* 0, 8, 16, 24 */
+    const int m0     = (int)blockIdx.y * TM;
+    const int n0     = (int)blockIdx.x * kSdotM16TN;
+    const int st_row = tid >> 2; /* 0..63 */
+    const int st_stp = tid & 3;  /* 0..3 */
+    const int bn     = n0 + st_row;
+    const bool bn_ok = (bn < N);
+    const uint8_t* w_base = bn_ok ? (W + (size_t)bn * (size_t)w_stride + (size_t)st_stp * 16) : nullptr;
 
-    float acc[4][4];
-    float sub[4][4];
+    float acc[MI][4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < MI; ++i) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            acc[i][j] = 0.0f;
-            sub[i][j] = 0.0f;
-        }
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    }
+
+    /* Prefetch (g=0, half=0) weight vector from HBM2. */
+    v20_u32x4 bv_cur{ 0u, 0u, 0u, 0u };
+    if (G > 0 && bn_ok) {
+        bv_cur = W_NT ? __builtin_nontemporal_load((const v20_u32x4*)w_base)
+                      : *(const __attribute__((address_space(1))) v20_u32x4*)w_base;
     }
 
     for (int g = 0; g < G; ++g) {
-#pragma unroll 1
-        for (int ch = 0; ch < 4; ++ch) {
-            const size_t k_base = (size_t)g * kGroup + (size_t)ch * kKC;
-
-            /* Stage 64x32 pre-widened float activation tile (8 bf16 -> 4 v20_f32x2 per thread). */
-            const int xm = m0 + st_row;
+        /* 1. Cooperatively quantize X[m0..m0+TM-1, g*128..g*128+127] into split-int8. */
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+            const int r  = tr + i * 16;
+            const int xm = m0 + r;
+            float xf[8];
             if (xm < M) {
-                const v20_u32x4 xv = load_bf16x8<X_ALIGN16>(
-                    X + (size_t)xm * x_ld + k_base + (size_t)st_col);
-                *(v20_f32x2*)(&sX[st_row][st_col + 0]) = v20_f32x2{ bf16w_lo(xv.x), bf16w_hi(xv.x) };
-                *(v20_f32x2*)(&sX[st_row][st_col + 2]) = v20_f32x2{ bf16w_lo(xv.y), bf16w_hi(xv.y) };
-                *(v20_f32x2*)(&sX[st_row][st_col + 4]) = v20_f32x2{ bf16w_lo(xv.z), bf16w_hi(xv.z) };
-                *(v20_f32x2*)(&sX[st_row][st_col + 6]) = v20_f32x2{ bf16w_lo(xv.w), bf16w_hi(xv.w) };
+                const size_t x_off = (size_t)xm * (size_t)x_ld
+                                   + (size_t)g * kGroup + (size_t)tc * 8;
+                const v20_u32x4 xv = load_bf16x8<X_ALIGN16>(X + x_off);
+                xf[0] = bf16w_lo(xv.x); xf[1] = bf16w_hi(xv.x);
+                xf[2] = bf16w_lo(xv.y); xf[3] = bf16w_hi(xv.y);
+                xf[4] = bf16w_lo(xv.z); xf[5] = bf16w_hi(xv.z);
+                xf[6] = bf16w_lo(xv.w); xf[7] = bf16w_hi(xv.w);
             } else {
-                const v20_f32x2 z{ 0.0f, 0.0f };
-                *(v20_f32x2*)(&sX[st_row][st_col + 0]) = z;
-                *(v20_f32x2*)(&sX[st_row][st_col + 2]) = z;
-                *(v20_f32x2*)(&sX[st_row][st_col + 4]) = z;
-                *(v20_f32x2*)(&sX[st_row][st_col + 6]) = z;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) xf[k] = 0.0f;
             }
 
-            /* Stage 64x32 pre-widened float weight tile (8 i8 -> 4 v20_f32x2 per thread). */
-            const int wn = n0 + st_row;
-            if (wn < N) {
-                const uint8_t* wp = W + (size_t)wn * (size_t)w_stride + k_base + (size_t)st_col;
-                const v20_u32x2 w2 = W_NT
-                    ? __builtin_nontemporal_load((const v20_u32x2*)wp)
-                    : *(const __attribute__((address_space(1))) v20_u32x2*)wp;
-                float f0, f1, f2, f3, f4, f5, f6, f7;
-                unpack_i8x4_f32(w2.x, f0, f1, f2, f3);
-                unpack_i8x4_f32(w2.y, f4, f5, f6, f7);
-                *(v20_f32x2*)(&sW[st_row][st_col + 0]) = v20_f32x2{ f0, f1 };
-                *(v20_f32x2*)(&sW[st_row][st_col + 2]) = v20_f32x2{ f2, f3 };
-                *(v20_f32x2*)(&sW[st_row][st_col + 4]) = v20_f32x2{ f4, f5 };
-                *(v20_f32x2*)(&sW[st_row][st_col + 6]) = v20_f32x2{ f6, f7 };
-            } else {
-                const v20_f32x2 z{ 0.0f, 0.0f };
-                *(v20_f32x2*)(&sW[st_row][st_col + 0]) = z;
-                *(v20_f32x2*)(&sW[st_row][st_col + 2]) = z;
-                *(v20_f32x2*)(&sW[st_row][st_col + 4]) = z;
-                *(v20_f32x2*)(&sW[st_row][st_col + 6]) = z;
+            float local_amax = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) local_amax = fmaxf(local_amax, fabsf(xf[k]));
+            const float amax = v20_xor_max<16>(local_amax);
+
+            const bool finite_a = (bits_of(amax) < 0x7f800000u);
+            const bool ok_hi    = finite_a && (amax >= 1e-36f);
+            const bool ok_lo    = finite_a && (amax >= 1e-33f);
+            const float s_hi    = ok_hi ? (amax * (1.0f / 127.0f)) : 0.0f;
+            const float inv_hi  = ok_hi ? (127.0f / amax)          : 0.0f;
+            const float s_lo    = ok_lo ? (s_hi * (1.0f / 127.0f)) : 0.0f;
+            const float inv_lo  = ok_lo ? (127.0f * inv_hi)        : 0.0f;
+
+            uint32_t hi0 = 0u, hi1 = 0u, lo0 = 0u, lo1 = 0u;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int qh = (int)fminf(fmaxf(rintf(xf[k] * inv_hi), -127.0f), 127.0f);
+                const float rem = __builtin_fmaf(-(float)qh, s_hi, xf[k]);
+                const int ql = (int)fminf(fmaxf(rintf(rem * inv_lo), -127.0f), 127.0f);
+                hi0 |= ((uint32_t)qh & 0xFFu) << (8 * k);
+                lo0 |= ((uint32_t)ql & 0xFFu) << (8 * k);
             }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int qh = (int)fminf(fmaxf(rintf(xf[4 + k] * inv_hi), -127.0f), 127.0f);
+                const float rem = __builtin_fmaf(-(float)qh, s_hi, xf[4 + k]);
+                const int ql = (int)fminf(fmaxf(rintf(rem * inv_lo), -127.0f), 127.0f);
+                hi1 |= ((uint32_t)qh & 0xFFu) << (8 * k);
+                lo1 |= ((uint32_t)ql & 0xFFu) << (8 * k);
+            }
+            *(v20_u32x2*)(&sA_hi[r][tc * 2]) = v20_u32x2{ hi0, hi1 };
+            *(v20_u32x2*)(&sA_lo[r][tc * 2]) = v20_u32x2{ lo0, lo1 };
+            if (tc == 0) {
+                sSA_hi[r] = s_hi;
+                sSA_lo[r] = s_lo;
+            }
+        }
+
+        int32_t sub_hi[MI][4];
+        int32_t sub_lo[MI][4];
+#pragma unroll
+        for (int i = 0; i < MI; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { sub_hi[i][j] = 0; sub_lo[i][j] = 0; }
+        }
+
+        /* 2. Two KC=64 halves per 128-element group.
+         * Prefetch of next half is issued AFTER __syncthreads() so the barrier never stalls
+         * on vmcnt(0) for the upcoming HBM2 load! */
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            *(v20_u32x2*)(&sB[st_row][st_stp * 4 + 0]) = v20_u32x2{ bv_cur.x, bv_cur.y };
+            *(v20_u32x2*)(&sB[st_row][st_stp * 4 + 2]) = v20_u32x2{ bv_cur.z, bv_cur.w };
             __syncthreads();
 
+            if (bn_ok) {
+                const int nxt_g = g + half;
+                const int nxt_h = 1 - half;
+                if (nxt_g < G) {
+                    const uint8_t* wp = w_base + (size_t)nxt_g * kGroup + (size_t)nxt_h * 64;
+                    bv_cur = W_NT ? __builtin_nontemporal_load((const v20_u32x4*)wp)
+                                  : *(const __attribute__((address_space(1))) v20_u32x4*)wp;
+                }
+            }
+
 #pragma unroll 1
-            for (int kc = 0; kc < kKC / 2; ++kc) {
-                v20_f32x2 wf[4];
+            for (int kc = 0; kc < 16; kc += 2) {
+                v20_u32x2 bw[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    wf[j] = *(const v20_f32x2*)(&sW[tc + j * 16][kc * 2]);
+                for (int j = 0; j < 4; ++j) {
+                    bw[j] = *(const v20_u32x2*)(&sB[tc + j * 16][kc]);
+                }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const v20_f32x2 xf = *(const v20_f32x2*)(&sX[tr + i * 16][kc * 2]);
+                for (int i = 0; i < MI; ++i) {
+                    const v20_u32x2 ah = *(const v20_u32x2*)(&sA_hi[tr + i * 16][half * 16 + kc]);
+                    const v20_u32x2 al = *(const v20_u32x2*)(&sA_lo[tr + i * 16][half * 16 + kc]);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        sub[i][j] = __builtin_fmaf(xf.x, wf[j].x, sub[i][j]);
-                        sub[i][j] = __builtin_fmaf(xf.y, wf[j].y, sub[i][j]);
+                        sub_hi[i][j] = sdot4_i8x4(ah.x, bw[j].x, sub_hi[i][j]);
+                        sub_hi[i][j] = sdot4_i8x4(ah.y, bw[j].y, sub_hi[i][j]);
+                        sub_lo[i][j] = sdot4_i8x4(al.x, bw[j].x, sub_lo[i][j]);
+                        sub_lo[i][j] = sdot4_i8x4(al.y, bw[j].y, sub_lo[i][j]);
                     }
                 }
             }
-            __syncthreads();
+            if (half == 0) __syncthreads();
         }
 
-        /* Close group g: apply per-(row, 128) bf16 scale from each row's tail. */
-        float sw[4];
+        /* 3. Close group g. */
+        float sb[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int n = n0 + tc + j * 16;
             if (n < N) {
-                const uint16_t* s_row = (const uint16_t*)(W + (size_t)n * (size_t)w_stride + K);
-                sw[j] = bf16_to_f32((uint16_t)ldg_u16(s_row + g));
+                const uint16_t* s_row = (const uint16_t*)(W + (size_t)n * (size_t)w_stride + (size_t)K);
+                sb[j] = bf16_to_f32((uint16_t)ldg_u16(s_row + g));
             } else {
-                sw[j] = 0.0f;
+                sb[j] = 0.0f;
             }
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < MI; ++i) {
+            const float sha = sSA_hi[tr + i * 16];
+            const float sla = sSA_lo[tr + i * 16];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                acc[i][j] = acc[i][j] + sub[i][j] * sw[j];
-                sub[i][j] = 0.0f;
+                const float gdot = __builtin_fmaf((float)sub_hi[i][j], sha, (float)sub_lo[i][j] * sla);
+                acc[i][j] = __builtin_fmaf(gdot, sb[j], acc[i][j]);
             }
         }
+        if (g + 1 < G) __syncthreads();
     }
 
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int m = m0 + tr + i * 16;
-        if (m >= M) continue;
+    for (int i = 0; i < MI; ++i) {
+        const int xm = m0 + tr + i * 16;
+        if (xm >= M) continue;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int n = n0 + tc + j * 16;
-            if (n < N) Y[(size_t)m * y_ld + n] = acc[i][j];
+            if (n < N) Y[(size_t)xm * (size_t)y_ld + n] = acc[i][j];
         }
     }
 }
@@ -626,24 +684,36 @@ extern "C" int v20_rad_logits_gemm_i8(const RadArgs* a, RadStream stream) {
                 Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
                 (int)x_ld, (int)stride, (int)y_ld);
         }
-    } else {
-        const dim3 grid((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + kTM - 1) / kTM));
+    } else if (M <= 32) {
+        const dim3 grid((unsigned)((N + kSdotM16TN - 1) / kSdotM16TN), 1u);
         const dim3 block(kTileThreads);
-        const bool w_nt = (M <= 64);
-        if (x_al16 && w_nt) {
-            logits_i8_tiled64_kernel<true, true><<<grid, block, 0, st>>>(
-                Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
-                (int)x_ld, (int)stride, (int)y_ld);
-        } else if (x_al16) {
-            logits_i8_tiled64_kernel<true, false><<<grid, block, 0, st>>>(
-                Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
-                (int)x_ld, (int)stride, (int)y_ld);
-        } else if (w_nt) {
-            logits_i8_tiled64_kernel<false, true><<<grid, block, 0, st>>>(
+        if (x_al16) {
+            logits_i8_sdot4_tiled_kernel<32, 3, true, true><<<grid, block, 0, st>>>(
                 Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
                 (int)x_ld, (int)stride, (int)y_ld);
         } else {
-            logits_i8_tiled64_kernel<false, false><<<grid, block, 0, st>>>(
+            logits_i8_sdot4_tiled_kernel<32, 3, false, true><<<grid, block, 0, st>>>(
+                Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
+                (int)x_ld, (int)stride, (int)y_ld);
+        }
+    } else {
+        const dim3 grid((unsigned)((N + kSdotM16TN - 1) / kSdotM16TN), (unsigned)((M + 63) / 64));
+        const dim3 block(kTileThreads);
+        const bool w_nt = (M <= 64);
+        if (x_al16 && w_nt) {
+            logits_i8_sdot4_tiled_kernel<64, 2, true, true><<<grid, block, 0, st>>>(
+                Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
+                (int)x_ld, (int)stride, (int)y_ld);
+        } else if (x_al16) {
+            logits_i8_sdot4_tiled_kernel<64, 2, true, false><<<grid, block, 0, st>>>(
+                Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
+                (int)x_ld, (int)stride, (int)y_ld);
+        } else if (w_nt) {
+            logits_i8_sdot4_tiled_kernel<64, 2, false, true><<<grid, block, 0, st>>>(
+                Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
+                (int)x_ld, (int)stride, (int)y_ld);
+        } else {
+            logits_i8_sdot4_tiled_kernel<64, 2, false, false><<<grid, block, 0, st>>>(
                 Xp, Wp, Yp, (int)M, (int)N, (int)K, (int)G,
                 (int)x_ld, (int)stride, (int)y_ld);
         }
