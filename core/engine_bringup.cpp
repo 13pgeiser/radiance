@@ -1239,6 +1239,50 @@ static int64_t measure_mem_bw(int device) {
     if (src) rad_dev_free(src, RAD_MEM_DEVICE);
     return bw;
 }
+ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
+                                  int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
+                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec) {
+    const int64_t wire = (peer ? 40LL : 7LL) * 1000000000LL; /* bytes a second */
+    const int64_t hop_ns = peer ? 4000LL : 29000LL;
+    const int64_t rows = n_spec > 0 ? 1LL + n_spec : 1LL;
+    const int64_t saved =
+        ok && sh_world > 1 && mem_bw > 0 && bytes > 0
+            ? (int64_t)((double)bytes * (double)(sh_world - 1) / (double)sh_world * 1e9 /
+                        (double)mem_bw)
+            : 0;
+    const int64_t cost =
+        ok && sh_world > 1
+            ? (int64_t)((double)ar_hops * (double)hop_ns +
+                        (double)rows * (double)ar_bytes * 1e9 / (double)wire)
+            : 0;
+    /* Pinned host-bounce speculation measured slower with sharding due to verify barriers and
+     * 7 GB/s host copies; over P2P (4 us/hop, 40 GB/s), weigh verify collectives against saved
+     * step reads directly. */
+    const bool drafter_veto = !peer && n_spec > 0;
+    const bool on = ok && sh_world > 1 &&
+                    (mode > 0 || (mode == 0 && !drafter_veto && saved > 0 && saved >= cost));
+    const std::string why =
+        !ok            ? fmt("this model's plugin declares no %s", flag + 2)
+        : sh_world < 2 ? "one rank: there is nothing to shard across"
+        : mode > 0     ? fmt("%s on", flag)
+        : mode < 0     ? fmt("%s off", flag)
+        : drafter_veto
+                       ? "the deployment drafts a step over pinned host memory: the shard saves "
+                         "weight reads once a step whatever a step verifies, and pays a "
+                         "collective per layer whose payload grows with the rows it verifies and "
+                         "whose handshake is one more point where the ranks wait for the busiest "
+                         "of them -- measured as a loss with a drafter loaded"
+        : mem_bw <= 0  ? "the backend reports no memory bandwidth for these cards, so "
+                         "the saving cannot be weighed against the collective"
+        : fmt("the shard leaves this rank %lld ns of weight reads a step against the %lld ns "
+              "of all-reduce it adds: %d collective%s a step (%lld row%s) over %s, on cards of "
+              "%.0f GB/s local bandwidth (%s)",
+              (long long)saved, (long long)cost, (int)ar_hops, ar_hops > 1 ? "s" : "",
+              (long long)rows, rows > 1 ? "s" : "", peer ? "peer access" : "pinned host memory",
+              mem_bw / 1000000000.0, bw_src);
+    return { on ? 1 : 0, why };
+}
+
 int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
@@ -1506,8 +1550,10 @@ int Engine::declare() {
         int attn_world = world;
         if (pb.attn_shard_groups > 0)
             while (attn_world > 1 && pb.attn_shard_groups % attn_world) --attn_world;
-        const bool weigh = (pb.trunk_shard_ok && world > 1 && cfg_.shard_trunk == 0) ||
-                           (pb.attn_shard_ok && attn_world > 1 && cfg_.shard_attn == 0);
+        const bool peer = p2p_measured_ >= 0 ? p2p_measured_ == 1 : cfg_.p2p != RAD_P2P_OFF;
+        const bool weigh = (peer || cfg_.n_spec == 0) &&
+                           ((pb.trunk_shard_ok && world > 1 && cfg_.shard_trunk == 0) ||
+                            (pb.attn_shard_ok && attn_world > 1 && cfg_.shard_attn == 0));
         const std::vector<int> cards = rank_devices();
         int64_t mem_bw = 0;                 /* the slowest card in the group's local bandwidth */
         const char* bw_src = "";
@@ -1528,41 +1574,12 @@ int Engine::declare() {
         }
         /* measure_mem_bw selects each card in turn; leave the thread on the first rank's. */
         if (!cards.empty()) (void)rad_dev_set(cards[0]);
-        const bool peer = p2p_measured_ >= 0 ? p2p_measured_ == 1 : cfg_.p2p != RAD_P2P_OFF;
-        const int64_t wire = (peer ? 40LL : 7LL) * 1000000000LL;      /* bytes a second */
-        const int64_t hop_ns = peer ? 4000LL : 29000LL;
         auto eval_shard = [&](const char* flag, int32_t ok, int sh_world, int mode,
                               int64_t bytes, int64_t ar_bytes, int32_t ar_hops) {
-            const int64_t saved = ok && sh_world > 1 && mem_bw > 0 && bytes > 0
-                                      ? bytes * (sh_world - 1) / sh_world * 1000000000LL / mem_bw
-                                      : 0;
-            const int64_t cost = ok && sh_world > 1
-                                     ? ar_hops * hop_ns + ar_bytes * 1000000000LL / wire
-                                     : 0;
-            const bool on = ok && sh_world > 1 &&
-                            (mode > 0 || (mode == 0 && cfg_.n_spec == 0 &&
-                                          saved > 0 && saved >= cost));
-            const std::string why =
-                !ok             ? fmt("this model's plugin declares no %s", flag + 2)
-                : sh_world < 2  ? "one rank: there is nothing to shard across"
-                : mode > 0      ? fmt("%s on", flag)
-                : mode < 0      ? fmt("%s off", flag)
-                : cfg_.n_spec > 0
-                                ? "the deployment drafts a step: the shard saves weight reads once "
-                                  "a step whatever a step verifies, and pays a collective per layer "
-                                  "whose payload grows with the rows it verifies and whose handshake "
-                                  "is one more point where the ranks wait for the busiest of them -- "
-                                  "measured as a loss with a drafter loaded"
-                : mem_bw <= 0   ? "the backend reports no memory bandwidth for these cards, so "
-                                  "the saving cannot be weighed against the collective"
-                : fmt("the shard leaves this rank %lld ns of weight reads a token against the %lld ns "
-                      "of all-reduce it adds: %d collective%s a token over %s, on cards of %.0f GB/s "
-                      "local bandwidth (%s)",
-                      (long long)saved, (long long)cost, (int)ar_hops,
-                      ar_hops > 1 ? "s" : "", peer ? "peer access" : "pinned host memory",
-                      mem_bw / 1000000000.0, bw_src);
-            decide(flag, on ? "on" : "off", why.c_str());
-            return on ? 1 : 0;
+            const ShardDecision d = eval_shard_decision(flag, ok, sh_world, mode, bytes, ar_bytes,
+                                                        ar_hops, mem_bw, bw_src, peer, cfg_.n_spec);
+            decide(flag, d.on ? "on" : "off", d.why.c_str());
+            return d.on;
         };
         trunk_shard_ = eval_shard("--shard-trunk", pb.trunk_shard_ok, world, cfg_.shard_trunk,
                                   pb.shard_bytes, pb.shard_ar_bytes, pb.shard_ar_hops);
