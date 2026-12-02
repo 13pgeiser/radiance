@@ -515,6 +515,8 @@ public:
     void skip_ckpt_commit(uint64_t seq, int64_t pos);
     /* The same, from inside locked(). */
     void skip_ckpt_commit_locked(uint64_t seq, int64_t pos);
+    /* Retire a poisoned checkpoint slot from the prefix cache and free it back to the store. */
+    void retire_ckpt_slot(int32_t slot);
     /* Consumes the mark for (seq, pos), if any. Every entry of a step's checkpoint consumes its
      * mark in commit (running or not), so none outlives the step that made it. */
     bool take_ckpt_skip(uint64_t seq, int64_t pos);

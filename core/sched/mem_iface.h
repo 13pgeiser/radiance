@@ -262,6 +262,8 @@ struct IPrefixCache {
     /* Entries and snapshots a client released on purpose (release_session). */
     virtual int64_t released() const { return 0; }
     virtual int64_t ckpt_released() const { return 0; }
+    /* Retire any cached checkpoint entry holding `slot` (e.g. after a disk I/O failure). */
+    virtual void retire_ckpt_slot(int32_t) {}
 
     /* Forget one stored conversation now, by the client's label or the engine's session id
      * (PrefixCache::release_session). RAD_E_UNSUPPORTED from a cache without a session table. */
@@ -593,6 +595,7 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
+    void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id);
         m->hold(r.id, r.prompt, mm_);

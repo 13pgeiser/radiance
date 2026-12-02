@@ -5017,10 +5017,13 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what) {
         const int64_t want = checkpoint_slots_want(*pol, cfg_.max_seqs, ctx, interval);
         const int64_t stride = align_up(slot, DirectFile::alignment());
         int64_t chosen = want;
+        if (stride > 0 && chosen > INT64_MAX / stride) chosen = INT64_MAX / stride;
         std::string bound;
         struct statvfs stv{};
         if (::statvfs(cfg_.checkpoint_dir.c_str(), &stv) == 0 && stv.f_frsize > 0) {
-            const uint64_t avail = (uint64_t)stv.f_bavail * (uint64_t)stv.f_frsize;
+            const uint64_t avail = (uint64_t)stv.f_bavail > UINT64_MAX / (uint64_t)stv.f_frsize
+                                       ? UINT64_MAX
+                                       : (uint64_t)stv.f_bavail * (uint64_t)stv.f_frsize;
             const int64_t half_avail = (int64_t)std::min<uint64_t>(avail / 2, (uint64_t)INT64_MAX);
             const int64_t disk_cap = stride > 0 ? half_avail / stride : 0;
             if (disk_cap < chosen) {
@@ -5236,14 +5239,14 @@ int Engine::configure_kv() {
                 const int64_t stride = align_up(slot, DirectFile::alignment());
                 const bool sized = n <= INT64_MAX / stride;
                 const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
-                auto refuse_disk = [&](const std::string& reason) {
+                auto refuse_disk = [&](const std::string& reason, int err = RAD_E_NOMEM) {
                     RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s in %s (%s on disk, "
                             "%s pinned staging): %s", (long long)n, what,
                             sized_auto ? " (auto)" : "", humanb(slot).c_str(),
                             cfg_.checkpoint_dir.c_str(),
                             sized ? humanb(stride * n).c_str() : "more than 8 EiB",
                             humanb(stage_bytes).c_str(), reason.c_str());
-                    return RAD_E_NOMEM;
+                    return err;
                 };
                 if (!sized) return refuse_disk("exceeds addressable file size");
                 std::string why, guard_why;
@@ -5258,7 +5261,7 @@ int Engine::configure_kv() {
                                                     /*allow_buffered=*/true, force_buffered);
                 if (drc != RAD_OK)
                     return refuse_disk(std::string("could not open disk checkpoint store: ") +
-                                       rad_strerror(drc));
+                                       rad_strerror(drc), drc);
                 if (!sized_auto)
                     RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in %s (%s on disk, "
                              "%s pinned staging, %s)", (long long)n, what, humanb(slot).c_str(),

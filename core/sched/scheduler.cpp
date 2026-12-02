@@ -3076,6 +3076,7 @@ const RadBatch* Scheduler::step() {
         RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer "
                 "holds; its hit is given back and its prompt prefilled again",
                 (unsigned long long)e.seq, (int)e.ckpt_restore);
+        if (pc_) pc_->retire_ckpt_slot(e.ckpt_restore);
         lost_restore = true;
     }
 
@@ -4314,6 +4315,11 @@ bool Scheduler::take_ckpt_skip(uint64_t seq, int64_t pos) {
 void Scheduler::skip_ckpt_commit(uint64_t seq, int64_t pos) {
     std::lock_guard<std::mutex> lk(mu_);
     skip_ckpt_commit_locked(seq, pos);
+}
+
+void Scheduler::retire_ckpt_slot(int32_t slot) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (pc_) pc_->retire_ckpt_slot(slot);
 }
 
 const RadBatch* Scheduler::block_context(int step) {

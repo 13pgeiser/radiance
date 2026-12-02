@@ -5,9 +5,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <unordered_set>
 
 #include <unistd.h>
 
@@ -17,8 +22,18 @@ namespace {
 
 constexpr int     kIoThreads        = 4;
 constexpr int64_t kParallelMinBytes = 1 << 20;   /* 1 MiB: below this one pread/pwrite wins */
+constexpr int     kMaxOpenRetries   = 1024;
 
-std::atomic<uint64_t> g_ckpt_seq{0};
+std::atomic<uint64_t>           g_ckpt_seq{0};
+std::mutex                      g_open_ckpt_mu;
+std::unordered_set<std::string> g_open_ckpt_paths;
+
+std::string ckpt_path_key(const std::string& p) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path c = fs::weakly_canonical(p, ec);
+    return ec ? p : c.string();
+}
 
 std::string new_ckpt_file(const char* dir) {
     std::string p(dir);
@@ -26,6 +41,31 @@ std::string new_ckpt_file(const char* dir) {
     p += "radiance-ckpt-" + std::to_string((long long)::getpid()) + "-" +
          std::to_string((unsigned long long)g_ckpt_seq.fetch_add(1)) + ".bin";
     return p;
+}
+
+/* Sweep stale `radiance-ckpt-<PID>-<N>.bin` files in `dir`:
+ *  - any file whose owning PID is no longer alive (kill(pid, 0) == -1 && errno == ESRCH), AND
+ *  - any file whose PID matches our own PID (e.g. PID 1 in a restarted container after SIGKILL)
+ *    that is not currently open in this process. */
+void sweep_stale_ckpt_files(const char* dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const long long self_pid = (long long)::getpid();
+    for (const auto& f : fs::directory_iterator(dir, ec)) {
+        const std::string n = f.path().filename().string();
+        long long pid = 0;
+        unsigned long long seq = 0;
+        if (std::sscanf(n.c_str(), "radiance-ckpt-%lld-%llu.bin", &pid, &seq) != 2 || pid <= 0)
+            continue;
+        if (pid == self_pid) {
+            const std::string key = ckpt_path_key(f.path().string());
+            std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+            if (g_open_ckpt_paths.count(key)) continue;   /* live file owned by this process */
+            fs::remove(f.path(), ec);
+        } else if (::kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+            fs::remove(f.path(), ec);
+        }
+    }
 }
 
 }  /* namespace */
@@ -57,12 +97,25 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
     if (staging_slots > INT64_MAX / stride || n_slots > INT64_MAX / stride)
         return RAD_E_NOMEM;
 
+    sweep_stale_ckpt_files(dir);
+
     const int dio_flags = RAD_DIO_WRITE |
                           (force_buffered ? RAD_DIO_BUFFERED
                                           : (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0));
-    std::string path = new_ckpt_file(dir);
-    const int frc = file_.open_named(path.c_str(), dio_flags);
-    if (frc != RAD_OK) return frc;
+    std::string path;
+    int frc = RAD_E_IO;
+    for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
+        path = new_ckpt_file(dir);
+        errno = 0;
+        frc = file_.open_named(path.c_str(), dio_flags);
+        if (frc == RAD_OK) break;
+        if (errno != EEXIST) return frc;
+    }
+    if (frc != RAD_OK) {
+        RAD_ERR("checkpoint store: could not create unique checkpoint file in %s after %d attempts",
+                dir, kMaxOpenRetries);
+        return frc;
+    }
 
     const int64_t stage_total = stride * (int64_t)staging_slots;
     staging_base_ = rad_dev_alloc(stage_total, RAD_MEM_HOST_PINNED);
@@ -71,9 +124,23 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
         ::unlink(path.c_str());
         return RAD_E_NOMEM;
     }
+    if (((uintptr_t)staging_base_ % (uintptr_t)DirectFile::alignment()) != 0) {
+        RAD_ERR("checkpoint store: staging buffer %p is not %lld-byte aligned for O_DIRECT",
+                staging_base_, (long long)DirectFile::alignment());
+        rad_dev_free(staging_base_, RAD_MEM_HOST_PINNED);
+        staging_base_ = nullptr;
+        file_.close();
+        ::unlink(path.c_str());
+        return RAD_E_INVAL;
+    }
     std::memset(staging_base_, 0, (size_t)stage_total);
 
-    disk_path_    = std::move(path);
+    disk_path_     = std::move(path);
+    open_path_key_ = ckpt_path_key(disk_path_);
+    {
+        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+        g_open_ckpt_paths.insert(open_path_key_);
+    }
     disk_mode_    = true;
     slot_bytes_   = slot_bytes;
     stride_bytes_ = stride;
@@ -141,10 +208,16 @@ void CheckpointStore::close() {
         ::unlink(disk_path_.c_str());
         disk_path_.clear();
     }
+    if (!open_path_key_.empty()) {
+        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+        g_open_ckpt_paths.erase(open_path_key_);
+        open_path_key_.clear();
+    }
     bits_.clear();
     slots_.clear();
     write_queue_.clear();
     write_delay_hook_ = nullptr;
+    write_fail_hook_  = nullptr;
 
     disk_mode_    = false;
     slot_bytes_   = 0;
@@ -185,6 +258,16 @@ int32_t CheckpointStore::alloc() {
     return (int32_t)s;
 }
 
+void CheckpointStore::maybe_reap_doomed_slot_locked(int32_t slot) {
+    if (slot < 0 || slot >= cap_slots_) return;
+    SlotMeta& m = slots_[(size_t)slot];
+    if (m.doomed && m.in_flight_buf < 0 && m.active_restores == 0) {
+        bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
+        m = SlotMeta{};
+        --used_;
+    }
+}
+
 void CheckpointStore::free(int32_t slot) {
     if (!disk_mode_) {
         arena_.free(slot);
@@ -194,9 +277,9 @@ void CheckpointStore::free(int32_t slot) {
     if (slot < 0 || slot >= cap_slots_) return;
     if (!is_used_locked(slot)) return;
     SlotMeta& m = slots_[(size_t)slot];
-    if (m.doomed) return;   /* already freed while write in flight */
-    if (m.in_flight_buf >= 0) {
-        /* Write is still in flight: defer bitmap recycling until the writer finishes so a new
+    if (m.doomed) return;   /* already freed while write or restore in flight */
+    if (m.in_flight_buf >= 0 || m.active_restores > 0) {
+        /* Write or restore is still in flight: defer bitmap recycling until both finish so a new
          * alloc() cannot race on the same file offset. */
         m.doomed = true;
         doomed_frees_.fetch_add(1, std::memory_order_relaxed);
@@ -211,6 +294,20 @@ bool CheckpointStore::in_use(int32_t slot) const {
     if (!disk_mode_) return arena_.in_use(slot);
     std::lock_guard<std::mutex> lk(mu_);
     return slot >= 0 && slot < cap_slots_ && is_used_locked(slot) && !slots_[(size_t)slot].doomed;
+}
+
+bool CheckpointStore::write_failed(int32_t slot) const {
+    if (!disk_mode_) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    return slot >= 0 && slot < cap_slots_ && is_used_locked(slot) &&
+           slots_[(size_t)slot].write_failed;
+}
+
+bool CheckpointStore::has_active_restore(int32_t slot) const {
+    if (!disk_mode_) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    return slot >= 0 && slot < cap_slots_ && is_used_locked(slot) &&
+           slots_[(size_t)slot].active_restores > 0;
 }
 
 void CheckpointStore::reap_restores_locked() {
@@ -321,6 +418,19 @@ void CheckpointStore::commit_save(const SaveHandle& h) {
 
 void CheckpointStore::abort_save(const SaveHandle& h) {
     if (!disk_mode_ || h.buf_idx < 0 || (size_t)h.buf_idx >= staging_.size()) return;
+    std::vector<RadEvent> to_sync;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        StagingBuf& b = staging_[(size_t)h.buf_idx];
+        if (b.state != BufState::SaveBuilding) return;
+        for (size_t i = 0; i < b.save_ev_pool.size(); ++i) {
+            if (i < b.save_ev_active.size() && b.save_ev_active[i] && b.save_ev_pool[i])
+                to_sync.push_back(b.save_ev_pool[i]);
+        }
+    }
+    /* Wait for any already-enqueued rank D2H DMA copies to finish before returning the staging
+     * buffer to Free (outside mu_ so other threads never stall). */
+    for (RadEvent ev : to_sync) (void)rad_event_sync(ev);
     {
         std::lock_guard<std::mutex> lk(mu_);
         StagingBuf& b = staging_[(size_t)h.buf_idx];
@@ -352,11 +462,14 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
             if (slots_[(size_t)slot].write_failed)
                 return RAD_E_IO;
 
-            /* Fast path: slot is still in staging (write in flight) -> zero disk read! */
+            /* Fast path: slot is still in staging (write in flight) -> zero disk read!
+             * Precondition: caller enqueues H2D on the same per-rank stream as the D2H save
+             * (or synchronizes the save stream before reading out->ptr). */
             const int32_t in_flight = slots_[(size_t)slot].in_flight_buf;
             if (in_flight >= 0) {
                 StagingBuf& b = staging_[(size_t)in_flight];
                 b.active_restores++;
+                slots_[(size_t)slot].active_restores++;
                 staging_hits_.fetch_add(1, std::memory_order_relaxed);
                 out->buf_idx      = in_flight;
                 out->slot         = slot;
@@ -379,6 +492,7 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
                 b.slot            = slot;
                 b.writer_done     = true;
                 b.active_restores = 1;
+                slots_[(size_t)slot].active_restores++;
                 ptr               = b.ptr;
                 break;
             }
@@ -420,6 +534,11 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
             b.state = BufState::Free;
             b.slot  = -1;
             free_cv_.notify_all();
+        }
+        if (slot >= 0 && slot < cap_slots_) {
+            SlotMeta& m = slots_[(size_t)slot];
+            if (m.active_restores > 0) m.active_restores--;
+            maybe_reap_doomed_slot_locked(slot);
         }
         return rc;
     }
@@ -472,6 +591,11 @@ void CheckpointStore::finish_restore(const RestoreHandle& h) {
         b.slot  = -1;
         free_cv_.notify_all();
     }
+    if (h.slot >= 0 && h.slot < cap_slots_) {
+        SlotMeta& m = slots_[(size_t)h.slot];
+        if (m.active_restores > 0) m.active_restores--;
+        maybe_reap_doomed_slot_locked(h.slot);
+    }
 }
 
 void CheckpointStore::drain() {
@@ -498,6 +622,11 @@ void CheckpointStore::drain() {
 void CheckpointStore::set_write_delay_hook(std::function<void(int32_t)> hook) {
     std::lock_guard<std::mutex> lk(mu_);
     write_delay_hook_ = std::move(hook);
+}
+
+void CheckpointStore::set_write_fail_hook(std::function<bool(int32_t)> hook) {
+    std::lock_guard<std::mutex> lk(mu_);
+    write_fail_hook_ = std::move(hook);
 }
 
 /* ------------------------------------------------------------------ background writer & I/O */
@@ -542,6 +671,8 @@ void CheckpointStore::writer_loop() {
         void*   ptr  = nullptr;
         std::vector<RadEvent> save_evs;
         std::function<void(int32_t)> delay_hook;
+        std::function<bool(int32_t)> fail_hook;
+        bool stopping = false;
 
         {
             std::unique_lock<std::mutex> lk(mu_);
@@ -558,27 +689,36 @@ void CheckpointStore::writer_loop() {
                     save_evs.push_back(b.save_ev_pool[i]);
             }
             delay_hook = write_delay_hook_;
+            fail_hook  = write_fail_hook_;
+            stopping   = stop_;
         }
 
-        /* Wait for D2H copies on all ranks before reading the staging buffer. */
+        /* Always wait for D2H copies on all ranks before reading or freeing the staging buffer,
+         * even during shutdown (stop_ == true), so GPU DMA finishes before close() frees memory. */
         int ev_rc = RAD_OK;
         for (RadEvent ev : save_evs) {
             const int s = rad_event_sync(ev);
             if (s < 0 && ev_rc == RAD_OK) ev_rc = s;
         }
 
-        if (delay_hook) delay_hook(slot);
+        if (delay_hook && !stopping) delay_hook(slot);
 
-        bool doomed = false;
+        bool skip_io = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            doomed = slots_[(size_t)slot].doomed;
+            /* Skip disk I/O if the slot was doomed or we are shutting down (close() will unlink
+             * the backing file right after joining this thread). */
+            skip_io = slots_[(size_t)slot].doomed || stop_;
         }
 
         int io_rc = ev_rc;
-        if (!doomed && io_rc == RAD_OK) {
-            const int64_t off = (int64_t)slot * stride_bytes_;
-            io_rc = parallel_io(ptr, off, stride_bytes_, /*write=*/true);
+        if (!skip_io && io_rc == RAD_OK) {
+            if (fail_hook && fail_hook(slot)) {
+                io_rc = RAD_E_IO;
+            } else {
+                const int64_t off = (int64_t)slot * stride_bytes_;
+                io_rc = parallel_io(ptr, off, stride_bytes_, /*write=*/true);
+            }
             if (io_rc == RAD_OK) {
                 disk_writes_.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -592,11 +732,7 @@ void CheckpointStore::writer_loop() {
             SlotMeta& m = slots_[(size_t)slot];
             m.in_flight_buf = -1;
             if (io_rc != RAD_OK && !m.doomed) m.write_failed = true;
-            if (m.doomed) {
-                bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
-                m = SlotMeta{};
-                --used_;
-            }
+            maybe_reap_doomed_slot_locked(slot);
 
             StagingBuf& b = staging_[(size_t)bidx];
             b.writer_done = true;

@@ -1741,7 +1741,7 @@ void KVManager::free_checkpoint(int32_t slot) {
 }
 
 bool KVManager::checkpoint_held(int32_t slot) const {
-    return ck_store_ && ck_store_->in_use(slot);
+    return ck_store_ && ck_store_->in_use(slot) && !ck_store_->write_failed(slot);
 }
 
 void* KVManager::checkpoint_ptr(int32_t slot) const {
@@ -1756,13 +1756,16 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                                bool save, RadStream s, const std::vector<int32_t>* win,
                                void* host_buf) {
     /* The slot must be held in the shared store (rank 0 hands out ids, so followers check the
-     * store). A slot not in use is a lifetime fault in whoever handed out the id. */
+     * store). A slot not in use is a lifetime fault in whoever handed out the id — except on a
+     * disk-mode restore where `host_buf` comes from an active RestoreHandle that already pinned
+     * the slot against concurrent free() (e.g. /reset_prefix_cache). */
     const char* dir = save ? "save into" : "restore from";
     if (!ck_store_) {
         RAD_ERR("checkpoint %s slot %d: this rank has no snapshot store", dir, (int)ck_slot);
         return RAD_E_INVAL;
     }
-    if (!ck_store_->in_use(ck_slot)) {
+    const bool pinned_restore = !save && host_buf && ck_store_->has_active_restore(ck_slot);
+    if (!ck_store_->in_use(ck_slot) && !pinned_restore) {
         RAD_ERR("checkpoint %s slot %d: the store does not hold that slot (%lld of %lld in use) -- "
                 "it was given back after its id was handed out", dir, (int)ck_slot,
                 (long long)ck_store_->used_slots(), (long long)ck_store_->capacity());

@@ -87,11 +87,15 @@ public:
     /* Pinned RAM required by the staging ring in disk mode for a slot of `slot_bytes`. */
     static int64_t staging_bytes_for(int64_t slot_bytes, int staging_slots = kDefaultStagingSlots);
 
-    /* Bitmap slot allocator. In disk mode, freeing a slot whose background write is still in
-     * flight marks it doomed and defers bitmap recycling until the writer finishes. */
+    /* Bitmap slot allocator. In disk mode, freeing a slot whose background write or restore is
+     * still in flight marks it doomed and defers bitmap recycling until both finish. */
     int32_t alloc();
     void    free(int32_t slot);
     bool    in_use(int32_t slot) const;
+    /* True when a background disk write for `slot` failed (I/O or event error). */
+    bool    write_failed(int32_t slot) const;
+    /* True when `slot` has an active acquire_restore()..finish_restore() handle pinning it. */
+    bool    has_active_restore(int32_t slot) const;
 
     /* Memory-mode direct pointer (nullptr in disk mode). */
     void*   at(int32_t slot) const { return disk_mode_ ? nullptr : arena_.at(slot); }
@@ -116,7 +120,12 @@ public:
 
     /* Acquire a pinned staging buffer holding `slot`'s bytes. If `slot` is still in staging
      * (in-flight write), returns that staging buffer directly with `out->from_staging = true`
-     * (zero disk read). Otherwise reads from disk into a free staging buffer (outside the lock). */
+     * (zero disk read). Otherwise reads from disk into a free staging buffer (outside the lock).
+     *
+     * Same-stream ordering precondition on staging hits (`out->from_staging == true`): if D2H save
+     * events were recorded via record_save_event(), the caller must enqueue H2D restore copies on
+     * the same stream per rank (so device stream ordering guarantees D2H completes before H2D reads
+     * `out->ptr`), or synchronize the save stream before reading `out->ptr` from host/other streams. */
     int  acquire_restore(int32_t slot, RestoreHandle* out);
 
     /* Record an H2D completion event for `rank_idx` on `stream` so the staging buffer is not
@@ -139,14 +148,18 @@ public:
 
     /* Test hook: invoked on the writer thread right before writing a slot to disk. */
     void set_write_delay_hook(std::function<void(int32_t slot)> hook);
+    /* Test hook: invoked on the writer thread right before parallel_io(); returning true injects
+     * a RAD_E_IO write failure for `slot`. */
+    void set_write_fail_hook(std::function<bool(int32_t slot)> hook);
 
 private:
     enum class BufState { Free, SaveBuilding, SaveInFlight, RestoreBusy };
 
     struct SlotMeta {
-        int32_t in_flight_buf = -1;
-        bool    doomed        = false;
-        bool    write_failed  = false;
+        int32_t in_flight_buf   = -1;
+        int     active_restores = 0;   /* active acquire_restore()..finish_restore() holders */
+        bool    doomed          = false;
+        bool    write_failed    = false;
     };
 
     struct StagingBuf {
@@ -167,6 +180,7 @@ private:
     bool is_used_locked(int64_t s) const {
         return (bits_[(size_t)(s >> 6)] >> (s & 63)) & 1ull;
     }
+    void maybe_reap_doomed_slot_locked(int32_t slot);
     void reap_restores_locked();
     void writer_loop();
     int  parallel_io(void* buf, int64_t off, int64_t bytes, bool write);
@@ -176,6 +190,7 @@ private:
 
     DirectFile  file_;
     std::string disk_path_;
+    std::string open_path_key_;
     void*       staging_base_ = nullptr;
     int64_t    slot_bytes_   = 0;
     int64_t    stride_bytes_ = 0;
@@ -196,6 +211,7 @@ private:
 
     std::thread writer_thread_;
     std::function<void(int32_t)> write_delay_hook_;
+    std::function<bool(int32_t)> write_fail_hook_;
 
     std::atomic<uint64_t> staging_hits_{0};
     std::atomic<uint64_t> disk_reads_{0};

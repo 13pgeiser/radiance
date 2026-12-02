@@ -845,8 +845,13 @@ int Engine::repin_host_spare(std::string* why) {
                                              CheckpointStore::kDefaultStagingSlots,
                                              /*allow_buffered=*/true, force_buffered);
     if (rc != RAD_OK) {
-        *why = "the checkpoint slots' " + humanb(ck_pinned_) + " of pinned host memory could not be pinned again";
-        return RAD_E_NOMEM;
+        *why = cfg_.checkpoint_dir.empty()
+                   ? "the checkpoint slots' " + humanb(ck_pinned_) +
+                         " of pinned host memory could not be pinned again: " + rad_strerror(rc)
+                   : "the disk checkpoint store in " + cfg_.checkpoint_dir + " (" +
+                         humanb(ck_pinned_) + " pinned staging) could not be reopened: " +
+                         rad_strerror(rc);
+        return rc;
     }
     ck_released_.store(false, std::memory_order_release);
     return RAD_OK;
@@ -1715,8 +1720,25 @@ int Engine::step_loop() {
              * then H2D copies + completion RadEvents are enqueued under sched_.locked(...). */
             for (const StepEntry& e : plan.e) {
                 if (e.ckpt_restore < 0) continue;
+                /* Avoid wasted NVMe restore I/O if the sequence was already cancelled. */
+                const bool alive = sched_.locked([&]() -> bool {
+                    return state_slots_of(e.seq, &ckpt_slots_);
+                });
+                if (!alive) continue;
                 CheckpointStore::RestoreHandle rh;
                 const int ar = ck_store_.acquire_restore(e.ckpt_restore, &rh);
+                if (ar == RAD_E_INVAL || ar == RAD_E_IO) {
+                    /* Either /reset_prefix_cache concurrently retired the slot (RAD_E_INVAL) or a
+                     * disk write/read I/O error poisoned it (RAD_E_IO). Never crash the engine:
+                     * retire a poisoned slot and cancel only this request so it cannot run on
+                     * uninitialized recurrent state. */
+                    RAD_WARN("checkpoint restore skipped for sequence %llu (slot %d): %s; "
+                             "cancelling request", (unsigned long long)e.seq,
+                             (int)e.ckpt_restore, rad_strerror(ar));
+                    if (ar == RAD_E_IO) sched_.retire_ckpt_slot(e.ckpt_restore);
+                    if (e.req) cancel.push_back(e.req->id);
+                    continue;
+                }
                 if (ar < 0) {
                     RAD_ERR("could not read checkpoint slot %d for sequence %llu from disk: %s",
                             (int)e.ckpt_restore, (unsigned long long)e.seq, rad_strerror(ar));

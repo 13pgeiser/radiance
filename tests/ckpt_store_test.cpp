@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -550,6 +551,236 @@ models:
 )";
     fleet::FleetConfig bad_fc;
     CHECK_EQ(fleet::parse(bad_yaml, "bad_ckpt_io.yaml", &bad_fc), RAD_E_INVAL);
+}
+
+TEST(free_during_active_restore_defers_recycling_until_finish_restore) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 8192;
+    CheckpointStore store;
+    /* Capacity 1 so we can verify alloc() cannot recycle slot 0 during active restore. */
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 1), RAD_OK);
+
+    int32_t s = store.alloc();
+    REQUIRE_EQ(s, 0);
+
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(s, &sh), RAD_OK);
+    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x42);
+    store.commit_save(sh);
+    store.drain();
+
+    /* Acquire restore from disk. */
+    CheckpointStore::RestoreHandle rh;
+    REQUIRE_EQ(store.acquire_restore(s, &rh), RAD_OK);
+    CHECK(!rh.from_staging);
+    CHECK(store.has_active_restore(s));
+    CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, 0x42));
+
+    /* Concurrently free(s) (e.g. /reset_prefix_cache) during active restore window. */
+    store.free(s);
+    CHECK(!store.in_use(s));             /* immediately invisible to new lookups */
+    CHECK(store.has_active_restore(s));  /* still pinned by active restore */
+    CHECK_EQ(store.doomed_frees(), 1ull);
+    CHECK_EQ(store.used_slots(), 1ll);   /* bitmap slot NOT recycled yet */
+    CHECK_EQ(store.alloc(), -1);         /* cannot reuse slot 0 prematurely */
+
+    /* Another restore on the doomed slot must be refused. */
+    CheckpointStore::RestoreHandle rh2;
+    CHECK_EQ(store.acquire_restore(s, &rh2), RAD_E_INVAL);
+
+    /* Staging buffer contents remain intact until finish_restore(). */
+    CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, 0x42));
+
+    /* Finishing the restore completes the deferred free and recycles slot 0 cleanly. */
+    store.finish_restore(rh);
+    CHECK(!store.has_active_restore(s));
+    CHECK_EQ(store.used_slots(), 0ll);
+    CHECK_EQ(store.free_slots(), 1ll);
+    CHECK_EQ(store.alloc(), 0);
+
+    /* Combined race: free(s) while BOTH write is in flight AND staging-hit restore is active. */
+    Gate gate;
+    store.set_write_delay_hook([&](int32_t) { gate.block_here(); });
+    CheckpointStore::SaveHandle sh2;
+    REQUIRE_EQ(store.begin_save(0, &sh2), RAD_OK);
+    fill_pattern(sh2.ptr, (size_t)kSlotBytes, 0x63);
+    store.commit_save(sh2);
+    gate.wait_entered();
+
+    CheckpointStore::RestoreHandle rh_stage;
+    REQUIRE_EQ(store.acquire_restore(0, &rh_stage), RAD_OK);
+    CHECK(rh_stage.from_staging);
+    store.free(0);
+    CHECK(!store.in_use(0));
+    CHECK_EQ(store.alloc(), -1);
+
+    /* Writer finishes first, but slot 0 must stay held until rh_stage is finished. */
+    gate.open();
+    store.drain();
+    CHECK_EQ(store.used_slots(), 1ll);
+    CHECK_EQ(store.alloc(), -1);
+    CHECK(check_pattern(rh_stage.ptr, (size_t)kSlotBytes, 0x63));
+
+    store.finish_restore(rh_stage);
+    CHECK_EQ(store.used_slots(), 0ll);
+    CHECK_EQ(store.alloc(), 0);
+    store.close();
+}
+
+TEST(write_failed_slot_reports_error_and_retires_cleanly) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 4096;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 2), RAD_OK);
+
+    bool fail_writes = true;
+    store.set_write_fail_hook([&](int32_t) { return fail_writes; });
+
+    int32_t s = store.alloc();
+    REQUIRE_EQ(s, 0);
+
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(s, &sh), RAD_OK);
+    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x19);
+    store.commit_save(sh);
+    store.drain();
+
+    /* Slot is marked write_failed and acquire_restore() returns RAD_E_IO. */
+    CHECK(store.in_use(s));
+    CHECK(store.write_failed(s));
+    CHECK_EQ(store.disk_writes(), 0ull);
+    CheckpointStore::RestoreHandle rh;
+    CHECK_EQ(store.acquire_restore(s, &rh), RAD_E_IO);
+
+    /* Retiring (freeing) the poisoned slot recycles it cleanly with write_failed cleared. */
+    store.free(s);
+    CHECK(!store.in_use(s));
+    CHECK(!store.write_failed(s));
+    CHECK_EQ(store.used_slots(), 0ll);
+
+    fail_writes = false;
+    int32_t s_new = store.alloc();
+    REQUIRE(s_new >= 0);
+    CHECK(!store.write_failed(s_new));
+    REQUIRE_EQ(store.begin_save(s_new, &sh), RAD_OK);
+    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x2A);
+    store.commit_save(sh);
+    store.drain();
+    CHECK(!store.write_failed(s_new));
+    REQUIRE_EQ(store.acquire_restore(s_new, &rh), RAD_OK);
+    CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, 0x2A));
+    store.finish_restore(rh);
+
+    store.close();
+}
+
+TEST(abort_save_syncs_recorded_events_before_releasing_staging_buffer) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 4096;
+    CheckpointStore store;
+    /* Single staging buffer so reuse proves abort_save() returned it to Free after syncing. */
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 2, /*staging_slots=*/1), RAD_OK);
+
+    RadStream stream0 = nullptr;
+    RadStream stream1 = nullptr;
+    REQUIRE_EQ(rad_stream_create(&stream0, 0), RAD_OK);
+    REQUIRE_EQ(rad_stream_create(&stream1, 0), RAD_OK);
+
+    int32_t s = store.alloc();
+    REQUIRE(s >= 0);
+
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(s, &sh), RAD_OK);
+    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x7E);
+    REQUIRE_EQ(store.record_save_event(sh, 0, stream0), RAD_OK);
+    REQUIRE_EQ(store.record_save_event(sh, 1, stream1), RAD_OK);
+
+    /* Abort before commit_save(): must sync both recorded events and return buffer to Free. */
+    store.abort_save(sh);
+
+    /* Staging buffer is immediately reusable for a subsequent save + restore. */
+    CheckpointStore::SaveHandle sh2;
+    REQUIRE_EQ(store.begin_save(s, &sh2), RAD_OK);
+    fill_pattern(sh2.ptr, (size_t)kSlotBytes, 0x8F);
+    REQUIRE_EQ(store.record_save_event(sh2, 0, stream0), RAD_OK);
+    store.commit_save(sh2);
+    store.drain();
+
+    CheckpointStore::RestoreHandle rh;
+    REQUIRE_EQ(store.acquire_restore(s, &rh), RAD_OK);
+    CHECK(check_pattern(rh.ptr, (size_t)kSlotBytes, 0x8F));
+    store.finish_restore(rh);
+
+    rad_stream_destroy(stream1);
+    rad_stream_destroy(stream0);
+    store.close();
+}
+
+TEST(open_disk_sweeps_stale_dead_pid_files) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    /* Create a stale checkpoint file belonging to a dead PID. */
+    const std::string dead_path = td.path + "/radiance-ckpt-999999-0.bin";
+    {
+        std::ofstream ofs(dead_path, std::ios::binary);
+        ofs << "stale";
+    }
+    struct stat st{};
+    REQUIRE_EQ(::stat(dead_path.c_str(), &st), 0);
+
+    /* Standalone CheckpointStore::open_disk() must sweep the dead-PID file. */
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), 4096, 2), RAD_OK);
+
+    errno = 0;
+    CHECK_EQ(::stat(dead_path.c_str(), &st), -1);
+    CHECK_EQ(errno, ENOENT);
+
+    store.close();
+}
+
+TEST(open_disk_handles_stale_own_pid_file_without_eexist) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    const long long self_pid = (long long)::getpid();
+
+    /* Keep one live store open in td.path to verify sweep does NOT delete our own live file. */
+    CheckpointStore live_store;
+    REQUIRE_EQ(live_store.open_disk(td.path.c_str(), 4096, 2), RAD_OK);
+    const std::string live_path = live_store.disk_path();
+
+    /* Simulate container PID-1 restart after SIGKILL: pre-create a stale file with our own PID. */
+    const std::string stale_own =
+        td.path + "/radiance-ckpt-" + std::to_string(self_pid) + "-0.bin";
+    if (stale_own != live_path) {
+        std::ofstream ofs(stale_own, std::ios::binary);
+        ofs << "stale-pid1";
+    }
+
+    CheckpointStore store2;
+    REQUIRE_EQ(store2.open_disk(td.path.c_str(), 4096, 2), RAD_OK);
+    CHECK(!store2.disk_path().empty());
+    CHECK(store2.disk_path() != live_path);
+
+    /* Live store's file must still exist; stale own-PID file must have been swept. */
+    struct stat st{};
+    CHECK_EQ(::stat(live_path.c_str(), &st), 0);
+    if (stale_own != live_path && stale_own != store2.disk_path()) {
+        errno = 0;
+        CHECK_EQ(::stat(stale_own.c_str(), &st), -1);
+        CHECK_EQ(errno, ENOENT);
+    }
+
+    store2.close();
+    live_store.close();
 }
 
 }  /* namespace */

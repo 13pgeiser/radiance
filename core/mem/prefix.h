@@ -327,6 +327,8 @@ public:
     int64_t unshared_tokens() const;
     /* Forget every entry, in VRAM or off it, and give back whatever the tiers held for them. */
     void    clear();
+    /* Retire any cached checkpoint entry holding `slot` (e.g. after a disk write/read I/O error). */
+    void    retire_ckpt_slot(int32_t slot);
     /* Diagnostic: the LRU order, oldest first. */
     std::vector<BlockHash> lru_order() const;
     /* Diagnostic: clean entries drop_clean() is waiting to recheck, each listed once. */

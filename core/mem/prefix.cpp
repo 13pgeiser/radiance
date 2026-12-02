@@ -363,7 +363,8 @@ PrefixCache::deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const
         auto it = ck_by_prefix_.find(hs[(size_t)(pos / block_size_ - 1)]);
         if (it == ck_by_prefix_.end()) continue;
         const Ckpt& c = it->second;
-        if (c.valid && c.slot >= 0 && c.pos == pos) return it;
+        if (c.valid && c.slot >= 0 && c.pos == pos && (!kv_ || kv_->checkpoint_held(c.slot)))
+            return it;
     }
     return ck_by_prefix_.end();
 }
@@ -1207,6 +1208,19 @@ void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>
     const auto pit = ck_positions_.find(it->second.pos);
     if (pit != ck_positions_.end() && --pit->second <= 0) ck_positions_.erase(pit);
     ck_by_prefix_.erase(it);
+}
+
+void PrefixCache::retire_ckpt_slot(int32_t slot) {
+    if (slot < 0) return;
+    for (auto it = ck_by_prefix_.begin(); it != ck_by_prefix_.end(); ) {
+        if (it->second.slot == slot) {
+            auto cur = it++;
+            unindex_ckpt(cur->second.session, cur->first);
+            retire_ckpt(cur);
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool PrefixCache::is_tip(const Ckpt& c) const {
