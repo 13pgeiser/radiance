@@ -13,6 +13,7 @@
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
 #include "gen/shape_driver.h"
+#include "gen/filter_driver.h"
 
 #include "build/startup.h"
 #include "format/tunecache.h"
@@ -1403,6 +1404,23 @@ int Engine::declare() {
             if (cfg_.mm_max_patches < 0) cfg_.mm_max_patches = 0;
             if (cfg_.n_spec < 0) cfg_.n_spec = 0;
             cfg_.prefix_cache = false;
+        } else if (pb.gen_rows > 0 && pb.gen_filter) {
+            if (!cfg_.given.count("--max-num-batched-tokens")) {
+                cfg_.max_tok = pb.gen_rows;
+                decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
+                       "an image filter: a tile's pixels");
+            }
+            if (!cfg_.given.count("--max-num-seqs")) {
+                cfg_.max_seqs = 1;
+                decide("--max-num-seqs", "1", "an image filter: a pass is one tile of one picture");
+            }
+            if (!cfg_.given.count("--max-model-len") && cfg_.max_ctx == 0) {
+                cfg_.max_ctx = pb.gen_rows;
+                decide("--max-model-len", std::to_string(cfg_.max_ctx), "an image filter: a tile's pixels");
+            }
+            if (cfg_.mm_max_patches < 0) cfg_.mm_max_patches = 0;
+            if (cfg_.n_spec < 0) cfg_.n_spec = 0;
+            cfg_.prefix_cache = false;
         } else if (pb.gen_rows > 0 && pb.gen_shape) {
             if (!cfg_.given.count("--max-num-batched-tokens")) {
                 cfg_.max_tok = pb.gen_rows;
@@ -2351,6 +2369,7 @@ int Engine::plan() {
             f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
+                      : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;

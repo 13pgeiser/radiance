@@ -389,6 +389,10 @@ typedef struct RadBatch {
      * Count is zero without such an encoder; pointers are null without media rows. */
     int32_t        n_mm_aux;
     const void*    mm_aux[RAD_ENCODER_MAX_AUX];
+    /* ---- appended in ABI 49 (the image filter) */
+    /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
+     * payload. Null on every other step. */
+    const struct RadFilterBatch* filt_b;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
@@ -831,6 +835,29 @@ typedef struct RadShapeGenBatch {
     const float*    query;
     const int32_t*  query_cu;
 } RadShapeGenBatch;
+
+/* An image filter's pass (abi/rad_builder.h, rad_declare_image_filter): one tile of a picture,
+ * or of each frame of a clip's window.
+ *
+ *   FILTER   `n_tok` is n_frames * tile * tile, `pixels` [n_frames, tile, tile * 3] f32 device:
+ *            the tile's RGB values in [0, 1], row-major, its halo included (the picture's edge
+ *            rows and columns repeated where the tile overhangs it), already resized up for a
+ *            PRESCALED filter. On its last step the plugin writes the tile's result,
+ *            [n_frames, out, out * 3] f32 RGB (out = tile * scale, or tile when PRESCALED), into
+ *            its declared `image_out`, which the core reads back and crops to the tile's centre
+ *            or blends (RadImageFilterDecl::blend). `pixels` is the same on every step. */
+typedef struct RadFilterBatch {
+    const float* pixels;
+    int32_t      tile;
+    int32_t      scale;          /* the request's: one the declaration serves */
+    int32_t      level;          /* the request's strength level, 0..levels-1; 0 with none */
+    int32_t      step;           /* 0..steps-1 (RadImageFilterDecl::steps) */
+    int32_t      n_frames;       /* 1 for a still; 1..max_frames for a clip's window */
+    int32_t      tile_index;     /* the tile's number in the picture, row-major from 0 */
+    /* The request's seed, the same for every tile and step: a plugin that draws noise mixes in
+     * `tile_index` (and `step`) itself. */
+    uint64_t     seed;
+} RadFilterBatch;
 
 /* RadVideoGenBatch::enc_kind: the media an encode pass carries, numbered from 1 within a kind. A
  * keyframe is 1 for the first frame and 2 for the last. Additive; RAD_ABI_VERSION does not move. */

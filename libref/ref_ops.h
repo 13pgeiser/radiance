@@ -321,6 +321,8 @@ REF_OP_DECL(ref_s2d_avg_add);
 REF_OP_DECL(ref_to_rgba8);
 REF_OP_DECL(ref_gelu_tanh);
 REF_OP_DECL(ref_gelu_quick);
+REF_OP_DECL(ref_add_scaled);
+REF_OP_DECL(ref_pixel_unshuffle);
 REF_OP_DECL(ref_scatter_add_rows);
 REF_OP_DECL(ref_attn_prefix_self);
 REF_OP_DECL(ref_qsa_block_key);

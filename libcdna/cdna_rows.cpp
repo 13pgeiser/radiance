@@ -348,6 +348,8 @@ static const RadConstraint cHcRead[]   = { C_IN("dtype", "bf16"), C_GE("hc", 2),
 static const RadConstraint cMtpEnter[] = { C_IN("dtype", "bf16"), C_GE("hc", 2), C_LE("hc", 8), C_DIV("n", 32) };
 static const RadConstraint cMoeW4nl[] = { C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_DIV("K", 128), C_IN("a_order", "token sorted") };
 static const RadConstraint cQsaScore[]   = { C_IN("dtype", "bf16"), C_LE("n", 128), C_DIV("n", 2) };
+static const RadConstraint cFiltElem[]   = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
+static const RadConstraint cUnshuffle[]  = { C_IN("dtype", "bf16 f32"), C_GE("C", 1), C_GE("r", 1) };
 
 static const RadKernelInfo kKernels[] = {
     { "rmsnorm_quant_fp8_bf16", "rmsnorm_quant_fp8", "quant",
@@ -497,7 +499,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_gemm_nt_bf16_tiled, nullptr, nullptr, nullptr, cdna_shape_gemm_nt },
     { "gemm_nt_bias_bf16", "gemm_nt_bias", "gemm",
       "y = res + act(a @ b^T + bias) via CDNA1 MFMA 16x16x16bf16_1k 64x64 tiled GEMM",
-      "any M, N, K; optional gelu/gelu_tanh and residual add",
+      "any M, N, K; optional gelu/gelu_tanh/lrelu and residual add",
       "bf16 a, b, res and y, bf16 or f32 bias, fp32 accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
       ROW(cGemmNtBias), NOTUNE,
@@ -730,6 +732,16 @@ static const RadKernelInfo kKernels[] = {
       "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoraExpand), NOTUNE,
       nullptr, nullptr, cdna_rad_lora_expand_mm, nullptr, nullptr, nullptr, nullptr },
+
+    /* ---- the image filters' (upscalers') ops, cdna_filter_ops.hip */
+    { "add_scaled", "add_scaled", "elem", "a + alpha b, one rounding (ESRGAN's residuals)",
+      "any M and n, row pitches honoured", "bf16 a, b and y, or f32 all three",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cFiltElem), NOTUNE,
+      nullptr, nullptr, cdna_rad_add_scaled, nullptr, nullptr, nullptr, nullptr },
+    { "pixel_unshuffle", "pixel_unshuffle", "elem", "space to depth in torch's channel order",
+      "any C and r dividing the image, x's row pitch honoured", "bf16 or f32 x and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cUnshuffle), NOTUNE,
+      nullptr, nullptr, cdna_rad_pixel_unshuffle, nullptr, nullptr, nullptr, nullptr },
     /* ---- cdna_hc_moe.hip: Qwen4's wide residual stream, MoE routing glue, QSA scores ---- */
     { "hc_enter_bf16", "hc_enter", "norm", "h[s] = x for each of the hc streams",
       "any rows, n <= 2^20", "bf16 x and h",

@@ -275,6 +275,8 @@ private:
     int open_diffusers();
     int open_sgm();
     int open_hy3d(const std::string& weights);
+    /* An ESRGAN upscaler (RRDBNet) in one safetensors or torch.save file. */
+    int open_esrgan(bool torch);
     int add_companions();
     int add_torch_files();
     int open_gguf(const std::string& path);

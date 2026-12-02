@@ -174,6 +174,7 @@ gemm_rowsplit_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict_
 /* ---- gemm_nt_bias: CDNA1 MFMA 16x16x8bf16 64x64 tiled GEMM with bias + act + res epilogue --- */
 __device__ __forceinline__ float nb_act_eval(int act, float t)
 {
+    if (act == 3) return t < 0.0f ? __fmul_rn(0.2f, t) : t;   /* lrelu (ESRGAN's 0.2) */
     if (act == 1) return 0.5f * t * (1.0f + erff(t * 0.70710678118654752f));
     if (act == 2) {
         const float u = 0.7978845608028654f * (t + 0.044715f * t * t * t);
@@ -549,6 +550,7 @@ extern "C" int cdna_rad_gemm_nt_bias(const RadArgs* a, RadStream stream)
     if (act_s && *act_s) {
         if      (!std::strcmp(act_s, "gelu"))      act = 1;
         else if (!std::strcmp(act_s, "gelu_tanh")) act = 2;
+        else if (!std::strcmp(act_s, "lrelu"))     act = 3;
         else if (std::strcmp(act_s, "none") != 0)  return CDNA_NO(RAD_E_SCHEMA);
     }
     const char* dt = cdna_gets(a, "dtype");

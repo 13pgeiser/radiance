@@ -30,6 +30,7 @@ set(CDNA_UNITS
   "cdna_vae2d|"
   "cdna_attn_cross|"
   "cdna_lora|"
+  "cdna_filter_ops|"
   "cdna_hc_moe|"
   "cdna_hc_read|"
   "cdna_moe_w4nl|"

@@ -1749,6 +1749,8 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
                                      "no text"
         : opt_.shape_model         ? "this is a 3-D shape model: it serves /generate and generates "
                                      "no text"
+        : opt_.filter_model        ? "this is an image upscaler: it serves /v1/images/edits and "
+                                     "generates no text"
                                    : nullptr;
     if (!why) return std::nullopt;
     return error_response(err_not_implemented(why), peer, shape);
@@ -2049,6 +2051,8 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
             : opt_.audio_model ? "/v1/embeddings requires an embedding model; this one makes audio"
             : opt_.video_model ? "/v1/embeddings requires an embedding model; this one makes video"
             : opt_.shape_model ? "/v1/embeddings requires an embedding model; this one makes shapes"
+            : opt_.filter_model ? "/v1/embeddings requires an embedding model; this one upscales "
+                                  "pictures"
                                : "/v1/embeddings requires an embedding model; this one generates "
                                  "text"), req.peer);
 

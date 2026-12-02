@@ -1766,6 +1766,85 @@ typedef struct RadShapeGenDecl {
 
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d);
 
+/* ================================================================== the image filter */
+/* A program that turns a picture into another, `scale` times its size a side, by a network that
+ * reads pixels and writes pixels (a super-resolution model: ESRGAN's RRDBNet, SRVGGNet; or a
+ * restorer that samples, SeedVR2). There is no prompt. The core drives one pass kind
+ * (RadBatch::gen, RadFilterBatch), `steps` passes a tile:
+ *
+ *   RAD_GEN_PASS_FILTER  a `tile` x `tile` piece of the picture, RGB in [0, 1], through the
+ *                        network into `image_out`, `tile * scale` a side. A filter of several
+ *                        steps (a sampler: encode, denoise, decode) gets the same tile `steps`
+ *                        times, RadFilterBatch::step 0..steps-1, and keeps its state between
+ *                        them in its own buffers; the core reads `image_out` after the last.
+ *
+ * The picture is cut into tiles that overlap their neighbours by `halo` pixels on each side: the
+ * core keeps each result's centre, (tile - 2 halo) * scale a side, and stitches the centres
+ * edge to edge, so a picture of any size runs through buffers of a fixed size and the network
+ * sees `halo` pixels of context past every cut. Where a tile overhangs the picture the core
+ * repeats its edge pixels (a replicate pad), so every pass is a whole tile and the plugin's
+ * shapes never change. The network's receptive field past `halo` is what a seam can show; a
+ * plugin picks `halo` from it.
+ *
+ * A program declares exactly one of this, the generators, logits or pooled vectors. */
+enum { RAD_GEN_PASS_FILTER = 19 };
+
+/* How a filter's pass reads its tile (RadImageFilterDecl::input). */
+enum {
+    /* The tile is `tile` input pixels a side; the network makes tile * scale. */
+    RAD_FILTER_INPUT_NATIVE = 0,
+    /* The core resizes `tile / scale` input pixels up to `tile` (bicubic, torch's: a = -0.75, no
+     * corner alignment, the edge repeated) and the network maps tile -> tile, the result's size:
+     * a restorer of an already upsampled picture (Kandinsky ImageSR). */
+    RAD_FILTER_INPUT_PRESCALED = 1,
+};
+
+/* How the core joins a filter's tiles (RadImageFilterDecl::blend). */
+enum {
+    /* Tiles overlap by `halo` input pixels and each keeps its centre. */
+    RAD_FILTER_BLEND_CROP = 0,
+    /* Tiles overlap by `overlap` percent of an input tile and are averaged under a Hann window,
+     * flat along the picture's edges (a tile on the first row is 1 over its top half, ...). */
+    RAD_FILTER_BLEND_HANN = 1,
+};
+
+typedef struct RadImageFilterDecl {
+    const char* name;             /* "4x-ultrasharp" -- messages */
+    /* The output side over the input side: 1, 2, 4 or 8. The default when `scales` offers more. */
+    int32_t     scale;
+    /* A pass's tile side in pixels and the halo, both in input pixels for NATIVE; for PRESCALED
+     * `tile` is the network's side (the result's) and must be a multiple of every scale served.
+     * CROP needs tile > 2 halo. */
+    int32_t     tile;
+    int32_t     halo;
+    /* The largest picture a request may send, in input pixels (0: 16384 x 16384). */
+    int64_t     max_pixels;
+    /* A device f32 buffer of at least out^2 * 3 elements, out the pass's result side (tile * s
+     * for NATIVE at the largest scale s served, tile for PRESCALED). */
+    rad_buf     image_out;
+    /* The scales a request may ask for: bit s for scale s (1, 2, 4, 8). 0 is `scale` alone. The
+     * pass's RadFilterBatch::scale says which one it runs. */
+    uint32_t    scales;
+    int32_t     input;            /* RAD_FILTER_INPUT_* */
+    int32_t     blend;            /* RAD_FILTER_BLEND_* */
+    int32_t     overlap;          /* HANN: the overlap, 0..90 percent of an input tile */
+    /* Strength levels a request may pick, 0..levels-1 (0: none), and the default. The pass's
+     * RadFilterBatch::level carries the choice; the plugin gives it meaning (Kandinsky's
+     * "creativity": a timestep). */
+    int32_t     levels;
+    int32_t     default_level;
+    /* Passes a tile, 1..1024 (0: 1). RadFilterBatch::step numbers them; a sampling restorer
+     * draws its noise from RadFilterBatch::seed. */
+    int32_t     steps;
+    /* The most frames a pass carries, 1..1024 (0: 1): a restorer of short clips that runs a
+     * window of frames together (RadFilterBatch::n_frames, the frames stacked in `pixels` and
+     * `image_out`). The core sizes `image_out` and the pass's rows for this many. A filter of
+     * several frames serves a still as a clip of one frame. */
+    int32_t     max_frames;
+} RadImageFilterDecl;
+
+int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d);
+
 /* ================================================================== diagnostics */
 /* A plugin may annotate the graph dump. Free-form, printed under --debug-graph. */
 void rad_note(RadBuilder* b, const char* fmt, ...);
@@ -1964,6 +2043,12 @@ typedef struct RadArchProbe {
      * - every plugin predating the field - keeps the whole-message slot of today. A row whose entry
      * has no window loop keeps its whole slot whatever this says. */
     int32_t ar_slots_bounded;
+
+    /* ---- appended in ABI 49 (the image filter) */
+    /* Nonzero for an image filter (rad_declare_image_filter), which the engine sizes as it does a
+     * shape generator from `gen_rows` (a pass's pixels: a tile's, times max_frames). It keeps no
+     * KV. */
+    int32_t gen_filter;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

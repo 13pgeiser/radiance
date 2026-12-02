@@ -141,6 +141,7 @@ std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32
 }  /* namespace */
 
 HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+    if (deps_.filter) return handle_filter(req, edit);
     if (!deps_.images || !deps_.tok)
         return error_response(err_not_implemented(
             "the images API requires an image generation model; this one generates text"),

@@ -1430,6 +1430,12 @@ bool Builder::check_descending_01(const char* fn, const char* nm, const double* 
 }
 
 int Builder::declare_logits(rad_buf b) {
+    if (prog_.is_image_filter()) {
+        err(RAD_E_STATE, "declare_logits: this program already declared the image filter '%s'; "
+                         "a program generates text, embeds, makes images, audio, video or shapes, "
+                         "or filters pictures -- one of the seven", prog_.filt_name.c_str());
+        return RAD_E_STATE;
+    }
     if (finished_) { err(RAD_E_STATE, "declare_logits after declare finished"); return RAD_E_STATE; }
     if (b == RAD_NULL_HANDLE || (size_t)b >= prog_.buffers.size()) {
         err(RAD_E_INVAL, "declare_logits: %u is not a declared buffer", (unsigned)b);
@@ -1446,6 +1452,12 @@ int Builder::declare_logits(rad_buf b) {
  * shape: the core reads `n_seq` f32 rows from the device after every step, so the wrong dtype,
  * domain or too few rows is refused now rather than misread at the first request. */
 int Builder::declare_pooled(rad_buf b) {
+    if (prog_.is_image_filter()) {
+        err(RAD_E_STATE, "declare_pooled: this program already declared the image filter '%s'; "
+                         "a program generates text, embeds, makes images, audio, video or shapes, "
+                         "or filters pictures -- one of the seven", prog_.filt_name.c_str());
+        return RAD_E_STATE;
+    }
     if (finished_) { err(RAD_E_STATE, "declare_pooled after declare finished"); return RAD_E_STATE; }
     if (b == RAD_NULL_HANDLE || (size_t)b >= prog_.buffers.size()) {
         err(RAD_E_INVAL, "declare_pooled: %u is not a declared buffer", (unsigned)b);
@@ -1557,6 +1569,12 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
  * buffer too small for the largest picture). The strings are copied because the Program outlives
  * the plugin's declare-time storage. */
 int Builder::declare_generator(const RadGeneratorDecl* d) {
+    if (prog_.is_image_filter()) {
+        err(RAD_E_STATE, "declare_generator: this program already declared the image filter '%s'; "
+                         "a program generates text, embeds, makes images, audio, video or shapes, "
+                         "or filters pictures -- one of the seven", prog_.filt_name.c_str());
+        return RAD_E_STATE;
+    }
     if (finished_) { err(RAD_E_STATE, "declare_generator after declare finished"); return RAD_E_STATE; }
     if (!d) { err(RAD_E_INVAL, "declare_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
@@ -1685,6 +1703,12 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
 /* Validated at declare for the reason the image generator is: a buffer too small for the longest
  * window, or a window that never ends, would otherwise show at the first request. */
 int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
+    if (prog_.is_image_filter()) {
+        err(RAD_E_STATE, "declare_audio_generator: this program already declared the image filter '%s'; "
+                         "a program generates text, embeds, makes images, audio, video or shapes, "
+                         "or filters pictures -- one of the seven", prog_.filt_name.c_str());
+        return RAD_E_STATE;
+    }
     if (finished_) {
         err(RAD_E_STATE, "declare_audio_generator after declare finished");
         return RAD_E_STATE;
@@ -1850,6 +1874,12 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
  * the largest chunk or the longest soundtrack, or a geometry whose frame count does not follow
  * from its chunks, would otherwise show at the first request. */
 int Builder::declare_video_generator(const RadVideoGenDecl* d) {
+    if (prog_.is_image_filter()) {
+        err(RAD_E_STATE, "declare_video_generator: this program already declared the image filter '%s'; "
+                         "a program generates text, embeds, makes images, audio, video or shapes, "
+                         "or filters pictures -- one of the seven", prog_.filt_name.c_str());
+        return RAD_E_STATE;
+    }
     if (finished_) {
         err(RAD_E_STATE, "declare_video_generator after declare finished");
         return RAD_E_STATE;
@@ -2070,6 +2100,12 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
  * the picture's geometry, the sampler, the grid and the field's buffer, which the core reads back
  * after every query pass. */
 int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
+    if (prog_.is_image_filter()) {
+        err(RAD_E_STATE, "declare_shape_generator: this program already declared the image filter '%s'; "
+                         "a program generates text, embeds, makes images, audio, video or shapes, "
+                         "or filters pictures -- one of the seven", prog_.filt_name.c_str());
+        return RAD_E_STATE;
+    }
     if (finished_) {
         err(RAD_E_STATE, "declare_shape_generator after declare finished");
         return RAD_E_STATE;
@@ -2139,6 +2175,120 @@ int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
     /* As for the other generators: the Program is moved after declare; the name lives in
      * sgen_name. */
     prog_.shape_gen.name = nullptr;
+    return RAD_OK;
+}
+
+/* The image filter (rad_declare_image_filter): checked here rather than at the first request. */
+int Builder::declare_image_filter(const RadImageFilterDecl* d) {
+    if (finished_) {
+        err(RAD_E_STATE, "declare_image_filter after declare finished");
+        return RAD_E_STATE;
+    }
+    if (!d) { err(RAD_E_INVAL, "declare_image_filter: null declaration"); return RAD_E_INVAL; }
+    const char* nm = d->name && *d->name ? d->name : "(unnamed)";
+    if (prog_.is_image_filter()) {
+        err(RAD_E_STATE, "declare_image_filter: '%s' was already declared; '%s' is a second one",
+            prog_.filt_name.c_str(), nm);
+        return RAD_E_STATE;
+    }
+    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
+        prog_.is_pass_driven()) {
+        err(RAD_E_STATE, "declare_image_filter '%s': this program already declared %s; a "
+                         "program generates text, embeds, makes images, audio, video or shapes, "
+                         "or filters pictures -- one of the seven", nm,
+            prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
+                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output" : "a generator");
+        return RAD_E_STATE;
+    }
+    if (d->scale != 1 && d->scale != 2 && d->scale != 4 && d->scale != 8) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scale %d; 1, 2, 4 or 8", nm, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    const uint32_t scales = d->scales ? d->scales : (1u << d->scale);
+    if ((scales & ~((1u << 1) | (1u << 2) | (1u << 4) | (1u << 8))) || !(scales & (1u << d->scale))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scales 0x%x; bits 1, 2, 4 and 8 only, and the "
+                         "default scale %d among them", nm, (unsigned)d->scales, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    int32_t smax = 1;
+    for (int32_t sc : { 1, 2, 4, 8 }) if (scales & (1u << sc)) smax = sc;
+    if (d->input != RAD_FILTER_INPUT_NATIVE && d->input != RAD_FILTER_INPUT_PRESCALED) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': input %d is not a RAD_FILTER_INPUT_*", nm,
+            (int)d->input);
+        return RAD_E_INVAL;
+    }
+    if (d->blend != RAD_FILTER_BLEND_CROP && d->blend != RAD_FILTER_BLEND_HANN) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': blend %d is not a RAD_FILTER_BLEND_*", nm,
+            (int)d->blend);
+        return RAD_E_INVAL;
+    }
+    if (d->tile < 8 || d->tile > 4096 || d->halo < 0 ||
+        (d->blend == RAD_FILTER_BLEND_HANN && (d->overlap < 0 || d->overlap > 90))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a tile of %d pixels, halo %d, overlap %d%%; "
+                         "the tile 8..4096, the overlap 0..90", nm, (int)d->tile, (int)d->halo,
+            (int)d->overlap);
+        return RAD_E_INVAL;
+    }
+    for (int32_t sc : { 1, 2, 4, 8 }) {
+        if (!(scales & (1u << sc))) continue;
+        /* The input tile at this scale, in input pixels. */
+        const int32_t in_t = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile / sc : d->tile;
+        if ((d->input == RAD_FILTER_INPUT_PRESCALED && (d->tile % sc || in_t < 8)) ||
+            (d->blend == RAD_FILTER_BLEND_CROP && in_t <= 2 * d->halo)) {
+            err(RAD_E_INVAL, "declare_image_filter '%s': at scale %d an input tile of %d pixels "
+                             "with a halo of %d (a prescaled tile must divide by every scale into "
+                             "at least 8 pixels; a cropped one exceed twice its halo)", nm, (int)sc,
+                (int)in_t, (int)d->halo);
+            return RAD_E_INVAL;
+        }
+    }
+    if (d->levels < 0 || d->levels > 64 ||
+        (d->levels > 0 && (d->default_level < 0 || d->default_level >= d->levels)) ||
+        (d->levels == 0 && d->default_level != 0)) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': %d levels with default %d; 0..64 levels, the "
+                         "default one of them", nm, (int)d->levels, (int)d->default_level);
+        return RAD_E_INVAL;
+    }
+    if (d->max_pixels < 0) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': max_pixels %lld is negative", nm,
+            (long long)d->max_pixels);
+        return RAD_E_INVAL;
+    }
+    if (d->steps < 0 || d->steps > 1024 || d->max_frames < 0 || d->max_frames > 1024) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': %d steps and %d frames a pass; 0..1024 each "
+                         "(0: 1)", nm, (int)d->steps, (int)d->max_frames);
+        return RAD_E_INVAL;
+    }
+    const int64_t frames = d->max_frames > 0 ? d->max_frames : 1;
+    const int64_t px = (int64_t)d->tile * d->tile * frames;
+    if (prog_.ctx.max_tok < px) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a pass carries %lld rows and a tile is %lld "
+                         "pixels (%lld frames)", nm, (long long)prog_.ctx.max_tok, (long long)px,
+            (long long)frames);
+        return RAD_E_INVAL;
+    }
+    const rad_buf h = d->image_out;
+    if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': image_out %u is not a declared buffer", nm,
+            (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    const int64_t os = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile : (int64_t)d->tile * smax;
+    const int64_t out_n = os * os * 3 * frames;
+    const RadBufDecl& ob = prog_.buffers[h].decl;
+    if (ob.dtype != RAD_F32 || ob.domain != RAD_DOMAIN_DEVICE ||
+        decl_numel(ob.rank, ob.shape) < out_n) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': image_out '%s' must be a device f32 buffer "
+                         "of at least %lld elements", nm, prog_.buffers[h].name.c_str(),
+            (long long)out_n);
+        return RAD_E_INVAL;
+    }
+    prog_.filt_name = nm;
+    prog_.filter = *d;
+    prog_.filter.name = nullptr;   /* the name lives in filt_name, as for the generators */
+    prog_.filter.scales = scales;  /* 0 read as `scale` alone, made explicit */
+    prog_.filter.steps = d->steps > 0 ? d->steps : 1;
+    prog_.filter.max_frames = (int32_t)frames;
     return RAD_OK;
 }
 
@@ -3143,6 +3293,11 @@ int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_shape_generator(d);
+}
+
+int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_image_filter(d);
 }
 
 void rad_note(RadBuilder* b, const char* f, ...) {

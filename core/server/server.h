@@ -55,6 +55,7 @@ struct Deps {
     IAudioGen*        audio   = nullptr;   /* absent -> /v1/audio/speech is 501 */
     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
+    IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
@@ -156,6 +157,7 @@ struct ServerOptions {
      * endpoints answer 501 naming /generate. A shape made through /send is kept for /status for
      * as long as a video, as many at most. */
     bool        shape_model = false;
+    bool        filter_model = false;
     /* The decision protocol from the container's `decision.type`: "d1" serves /v1/systemone
      * (systemone.h), "clef" serves it through the head on the card (clef.h), "laya" through the
      * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h); empty
@@ -423,6 +425,7 @@ private:
 
     /* ------------------------------------------------------------------ images.cpp */
     HttpResponse handle_images(const HttpRequest& req, bool edit);
+    HttpResponse handle_filter(const HttpRequest& req, bool edit);
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);

@@ -1318,6 +1318,191 @@ int Checkpoint::open_sgm() {
     return RAD_OK;
 }
 
+/* ESRGAN's RRDBNet, the network behind Real-ESRGAN and most community upscalers (4x-UltraSharp,
+ * NMKD, ...), as one safetensors or torch.save file, under either of its two spellings:
+ *
+ *   BasicSR's   conv_first, body.N.rdb{1,2,3}.conv{1..5}, conv_body, conv_up{1,2,3}, conv_hr,
+ *               conv_last (Real-ESRGAN's releases; a `params_ema` or `params` wrapper dropped,
+ *               params_ema preferred, as Real-ESRGAN's loader does)
+ *   ESRGAN's    model.0, model.1.sub.N.RDB{1,2,3}.conv{1..5}.0, model.1.sub.<blocks> (the trunk's
+ *               closing conv), then the remaining model.K convolutions in order: the upsampling
+ *               ones, the high-resolution one and the last
+ *
+ * read as BasicSR's names under esrgan., the layout the `esrgan` plugin declares. The geometry is
+ * read off the tensors: the features and growth channels, the blocks, the upsampling steps and
+ * the input's channels (3, or 12 or 48 for the x2 and x1 models, which pixel_unshuffle the
+ * picture by 2 or 4 first), as esrgan.* keys. */
+static bool esrgan_names(const std::vector<std::string>& names) {
+    bool a = false, b = false, c = false, d = false;
+    for (std::string n : names) {
+        for (const char* p : { "params_ema.", "params." })
+            if (n.starts_with(p)) { n = n.substr(std::strlen(p)); break; }
+        a = a || n == "conv_first.weight";
+        b = b || n == "body.0.rdb1.conv1.weight";
+        c = c || n == "model.0.weight";
+        d = d || n == "model.1.sub.0.RDB1.conv1.0.weight";
+    }
+    return (a && b) || (c && d);
+}
+
+int Checkpoint::open_esrgan(bool torch) {
+    kind_ = SafeT;
+    if (torch) {
+        auto tz = std::make_unique<TorchZipFile>();
+        std::string why;
+        if (tz->open(path_, &why) < 0) {
+            RAD_ERR("%s: %s", path_.c_str(), why.c_str());
+            return RAD_E_FORMAT;
+        }
+        for (const TorchTensor& t : tz->tensors()) {
+            SrcTensor s;
+            s.name = t.name;
+            s.rad_dtype = t.dtype;
+            s.shape = t.shape;
+            s.data = t.data;
+            s.bytes = (int64_t)t.bytes;
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        }
+        torch_.push_back(std::move(tz));
+    } else {
+        RAD_TRY(add_shard(path_));
+    }
+    bool ema = false;
+    for (const SrcTensor& t : tensors_) ema = ema || t.name.starts_with("params_ema.");
+    /* The wrapper dropped; anything not a convolution's weight or bias is passed over. */
+    std::vector<SrcTensor> src;
+    for (const SrcTensor& t : tensors_) {
+        std::string n = t.name;
+        if (n.starts_with("params_ema.")) n = n.substr(11);
+        else if (n.starts_with("params.")) { if (ema) continue; n = n.substr(7); }
+        if (!(n.ends_with(".weight") || n.ends_with(".bias"))) continue;
+        SrcTensor v = t;
+        v.name = n;
+        src.push_back(std::move(v));
+    }
+    bool old = false;
+    for (const SrcTensor& t : src) old = old || t.name == "model.0.weight";
+    std::vector<SrcTensor> out;
+    auto put = [&](const SrcTensor& t, const std::string& name) {
+        SrcTensor v = t;
+        v.name = "esrgan." + name;
+        out.push_back(std::move(v));
+    };
+    int64_t blocks = 0;
+    if (old) {
+        for (const SrcTensor& t : src)
+            if (t.name.starts_with("model.1.sub.") && t.name.find(".RDB1.conv1.0.weight") != std::string::npos)
+                ++blocks;
+        std::vector<int> tail;     /* model.K, K > 1: the convolutions after the trunk */
+        for (const SrcTensor& t : src) {
+            const std::string& n = t.name;
+            const std::string sub = "model.1.sub.";
+            if (n.starts_with(sub)) {
+                const size_t d = n.find('.', sub.size());
+                const int i = std::atoi(n.substr(sub.size(), d - sub.size()).c_str());
+                const std::string rest = n.substr(d + 1);
+                if (i == blocks) { put(t, "conv_body." + rest); continue; }
+                /* RDB1.conv1.0.weight -> rdb1.conv1.weight */
+                if (rest.size() > 5 && rest.starts_with("RDB")) {
+                    std::string r = "rdb" + rest.substr(3);
+                    const size_t z = r.find(".0.");
+                    if (z == std::string::npos) continue;
+                    r.erase(z, 2);
+                    put(t, "body." + std::to_string(i) + "." + r);
+                }
+                continue;
+            }
+            if (n == "model.0.weight" || n == "model.0.bias") { put(t, "conv_first." + n.substr(8)); continue; }
+            if (n.starts_with("model.") && n.ends_with(".weight")) {
+                const int k = std::atoi(n.substr(6).c_str());
+                if (k > 1) tail.push_back(k);
+            }
+        }
+        std::sort(tail.begin(), tail.end());
+        if (tail.size() < 2) {
+            RAD_ERR("%s: an ESRGAN checkpoint without its high-resolution and last convolutions",
+                    path_.c_str());
+            return RAD_E_FORMAT;
+        }
+        for (size_t i = 0; i < tail.size(); ++i) {
+            const std::string to = i + 2 == tail.size() ? "conv_hr"
+                                 : i + 1 == tail.size() ? "conv_last"
+                                 : "conv_up" + std::to_string(i + 1);
+            for (const char* p : { ".weight", ".bias" })
+                for (const SrcTensor& t : src)
+                    if (t.name == "model." + std::to_string(tail[i]) + p) put(t, to + p);
+        }
+    } else {
+        for (const SrcTensor& t : src) {
+            put(t, t.name);
+            if (t.name.starts_with("body.") && t.name.ends_with(".rdb1.conv1.weight")) ++blocks;
+        }
+    }
+    tensors_.clear();
+    index_.clear();
+    for (SrcTensor& v : out) {
+        if (index_.count(v.name)) {
+            RAD_ERR("%s: '%s' is read from two tensors", path_.c_str(), v.name.c_str());
+            return RAD_E_FORMAT;
+        }
+        index_.emplace(v.name, tensors_.size());
+        tensors_.push_back(std::move(v));
+    }
+    const SrcTensor* first = find("esrgan.conv_first.weight");
+    const SrcTensor* c1 = find("esrgan.body.0.rdb1.conv1.weight");
+    const SrcTensor* last = find("esrgan.conv_last.weight");
+    if (!first || first->shape.size() != 4 || !c1 || c1->shape.size() != 4 || !last ||
+        last->shape.size() != 4 || blocks < 1) {
+        RAD_ERR("%s: not a complete RRDBNet (conv_first, body.0.rdb1.conv1 and conv_last)",
+                path_.c_str());
+        return RAD_E_FORMAT;
+    }
+    int64_t ups = 0;
+    while (find("esrgan.conv_up" + std::to_string(ups + 1) + ".weight")) ++ups;
+    const int64_t in_ch = first->shape[1];
+    const int64_t unshuffle = in_ch == 3 ? 1 : in_ch == 12 ? 2 : in_ch == 48 ? 4 : 0;
+    if (!unshuffle || last->shape[0] != 3 || (1ll << ups) < unshuffle) {
+        RAD_ERR("%s: an RRDBNet of %lld input and %lld output channels with %lld upsampling "
+                "steps; served are RGB in (3, or 12 / 48 pixel-unshuffled) and RGB out",
+                path_.c_str(), (long long)in_ch, (long long)last->shape[0], (long long)ups);
+        return RAD_E_UNSUPPORTED;
+    }
+    meta_.arch = "esrgan";
+    meta_.set("radiance.text", "none");   /* pixels in, pixels out: no vocab */
+    const size_t slash = path_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
+    meta_.kv("esrgan.scale", std::to_string((1ll << ups) / unshuffle));
+    meta_.kv("esrgan.unshuffle", std::to_string(unshuffle));
+    meta_.kv("esrgan.ups", std::to_string(ups));
+    meta_.kv("esrgan.feat", std::to_string(first->shape[0]));
+    meta_.kv("esrgan.grow", std::to_string(c1->shape[0]));
+    meta_.kv("esrgan.blocks", std::to_string(blocks));
+    meta_.kv("esrgan.in_ch", std::to_string(in_ch));
+    /* The typed dimensions, which every container carries: the trunk's, read as one "layer" a
+     * dense block of nf features in one head. Nothing reads them as a transformer's. */
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = blocks * 3;
+        m.n_embd = first->shape[0];
+        m.head_dim = m.n_embd;
+        m.n_head = m.n_head_kv = 1;
+        m.n_ff = c1->shape[0];
+        m.n_vocab = 1;
+        m.n_ctx_train = 512 * 512;
+        m.rms_eps = 1e-6f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: ESRGAN RRDBNet x%lld, %lld blocks of %lld features (growth %lld)%s",
+             path_.c_str(), (long long)((1ll << ups) / unshuffle), (long long)blocks,
+             (long long)first->shape[0], (long long)c1->shape[0],
+             unshuffle > 1 ? fmt(", the picture pixel-unshuffled by %lld first",
+                                 (long long)unshuffle).c_str() : "");
+    return RAD_OK;
+}
+
 int Checkpoint::open_safetensors(const std::string& path) {
     kind_ = SafeT;
     /* One shard, an index, or the directory holding either, as one namespace. */
@@ -1355,6 +1540,9 @@ int Checkpoint::open_safetensors(const std::string& path) {
                        t.name.starts_with("conditioner.embedders.1.model.transformer.resblocks.");
             }
             if (unet && bigg) return open_sgm();
+            std::vector<std::string> names;
+            for (const auto& t : probe.tensors()) names.push_back(t.name);
+            if (esrgan_names(names)) return open_esrgan(false);
         }
     } else {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
@@ -2470,8 +2658,26 @@ int Checkpoint::open(const std::string& path) {
         const size_t n = std::strlen(s);
         return path.size() > n && path.compare(path.size() - n, n, s) == 0;
     };
-    const bool is_file = gguf || ends(".safetensors") || ends("index.json");
+    const bool torch = ends(".pth") || ends(".pt");
+    const bool is_file = gguf || torch || ends(".safetensors") || ends("index.json");
     if (is_file) dir_ = slash == std::string::npos ? "." : path.substr(0, slash);
+    /* A lone torch.save file: an ESRGAN upscaler is the one model served from one. */
+    if (torch) {
+        TorchZipFile probe;
+        std::string why;
+        if (probe.open(path, &why) < 0) {
+            RAD_ERR("%s: %s", path.c_str(), why.c_str());
+            return RAD_E_FORMAT;
+        }
+        std::vector<std::string> names;
+        for (const TorchTensor& t : probe.tensors()) names.push_back(t.name);
+        if (!esrgan_names(names)) {
+            RAD_ERR("%s: a torch.save file is read only as an upscaler (ESRGAN's RRDBNet), "
+                    "and this one is not", path.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        return open_esrgan(true);
+    }
     return gguf ? open_gguf(path) : open_safetensors(path);
 }
 

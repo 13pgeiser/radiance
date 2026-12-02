@@ -2906,6 +2906,19 @@ SHAPE_FN(to_rgba8) {
 DEF_UNARY(gelu_tanh)
 DEF_UNARY(gelu_quick)
 SHAPE_ALIAS(scatter_add_rows, scatter_rows)
+DEF_BINARY(add_scaled)
+/* M counts output pixels: eight columns where M allows, and the input that unshuffles to them. */
+SHAPE_FN(pixel_unshuffle) {
+    const int64_t M = G("M"), C = G("C"), r = G("r");
+    if (M <= 0 || C <= 0 || r <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t Wo = cols_for(M, 1), Ho = Wo ? M / Wo : 0;
+    if (!Wo) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { Ho * r, Wo * r * C });                           /* x */
+    o.t(D, { Ho, Wo * C * r * r });                           /* y */
+    return o.finish("pixel_unshuffle", operand, out);
+}
 
 /* ================================================================== video generation
  *

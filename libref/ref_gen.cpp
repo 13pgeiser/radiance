@@ -1439,3 +1439,52 @@ int ref_flow_unipc_step(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* ------------------------------------------------------------------ add_scaled */
+/* y = rd(a + alpha b), the product and sum in f32: a residual added at a scale (ESRGAN's dense
+ * blocks add theirs at 0.2). y may be a or b. */
+int ref_add_scaled(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const float alpha = p_f32(a, "alpha", 1.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || rows_of(A, n) < rows || rows_of(B, n) < rows) return RAD_E_SHAPE;
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t ab = rowoff(A, r, n), as = laststride(A);
+        const int64_t bb = rowoff(B, r, n), bs = laststride(B);
+        const int64_t yb = rowoff(Y, r, n), ys = laststride(Y);
+        for (int64_t c = 0; c < n; ++c)
+            stt(Y, yb + c * ys, ldt(A, ab + c * as) + alpha * ldt(B, bb + c * bs));
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ pixel_unshuffle */
+/* torch's pixel_unshuffle on an image with its channels innermost: x [H, W * C] (rows at their
+ * own pitch), y [H / r, (W / r) * C r r], pixel (oy, ox) channel c r r + i r + j holding
+ * x[oy r + i, ox r + j, c]. A copy. H and W must be multiples of r. */
+int ref_pixel_unshuffle(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t C = p_int(a, "C", 0), r = p_int(a, "r", 0);
+    if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % C) return RAD_E_SHAPE;
+    const int64_t H = x->shape[0], W = x->shape[1] / C;
+    if (H <= 0 || W <= 0 || H % r || W % r) return RAD_E_SHAPE;
+    const int64_t Ho = H / r, Wo = W / r, Co = C * r * r;
+    if (rows_of(y, Wo * Co) != Ho) return RAD_E_SHAPE;
+    const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
+    REF_PAR_FOR(H * W * C)
+    for (int64_t oy = 0; oy < Ho; ++oy) {
+        const int64_t yb = rowoff(y, oy, Wo * Co);
+        for (int64_t ox = 0; ox < Wo; ++ox)
+            for (int64_t c = 0; c < C; ++c)
+                for (int64_t i = 0; i < r; ++i)
+                    for (int64_t j = 0; j < r; ++j)
+                        stt(y, yb + (ox * Co + (c * r + i) * r + j) * ys,
+                            ldt(x, (oy * r + i) * xr + ((ox * r + j) * C + c) * xs));
+    }
+    return RAD_OK;
+}

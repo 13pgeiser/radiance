@@ -517,10 +517,15 @@ public:
     RadShapeGenDecl shape_gen{};
     std::string     sgen_name;
     bool is_shape_generator() const { return shape_gen.max_lanes != 0; }
-    /* Driven by passes, not token steps: any generator. */
+    /* The declared image filter (rad_declare_image_filter); `scale` 0 when none. Its name points
+     * at `filt_name`. */
+    RadImageFilterDecl filter{};
+    std::string        filt_name;
+    bool is_image_filter() const { return filter.scale != 0; }
+    /* Driven by passes, not token steps: any generator, and the image filter. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator();
+               is_shape_generator() || is_image_filter();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan

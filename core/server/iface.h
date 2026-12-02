@@ -23,7 +23,8 @@ struct RadModelMeta;
 
 namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
-                struct ShapeRequest; struct ShapeGenInfo; }
+                struct ShapeRequest; struct ShapeGenInfo;
+                struct FilterRequest; struct FilterInfo; }
 namespace mm { struct Frame; struct Item; }
 namespace server {
 
@@ -792,6 +793,19 @@ public:
     virtual const gen::ShapeGenInfo& info() const = 0;
     /* Queue a request; refused at once, with `why`, when it can never run. */
     virtual int submit(std::unique_ptr<gen::ShapeRequest> r, std::string* why) = 0;
+    virtual int64_t queued() const = 0;
+    virtual int64_t running() const = 0;
+};
+
+/* The image filter (core/gen/filter_driver.h), for a model that turns a picture into a larger
+ * one: its scale and tiling (gen::FilterInfo) and its request queue. The server decodes the
+ * picture, queues it, and encodes the picture the ticket hands back. */
+class IImageFilter {
+public:
+    virtual ~IImageFilter() = default;
+    virtual const gen::FilterInfo& info() const = 0;
+    /* Queue a request; refused at once, with `why`, when it can never run. */
+    virtual int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) = 0;
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
 };
