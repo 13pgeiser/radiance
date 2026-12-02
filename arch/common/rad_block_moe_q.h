@@ -607,7 +607,7 @@ struct MoeQ {
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    void step(RadCtx* c, const RadBatch* batch, bool ext_scatter = false) const;
     /* A checkpoint inside the step (RadBatch::ckpt_cut): its token on the card, for the routed
      * GEMMs' `split` operand, while step() issues a step that is one pass; null otherwise. Each
      * expert's rows before the checkpoint are then a run of their own, as a step ending there
@@ -624,11 +624,12 @@ struct MoeQ {
     void step(RadCtx* c, const RadBatch* batch, const Beside& beside) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
-    void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr) const;
+    void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr,
+                   bool ext_scatter = false) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
-              const Beside* beside = nullptr) const;
+              const Beside* beside = nullptr, bool ext_scatter = false) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t rows) const {
@@ -2143,7 +2144,7 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                          const Beside* beside) const {
+                          const Beside* beside, bool ext_scatter) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -2206,6 +2207,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
     if (rfused || sfused) {
         /* the fused router wrote all five */
+    } else if (c.ext_router && ext_scatter) {
+        /* the caller already wrote ids, ew, sorted, eoff and ecnt */
     } else if (op_topk_scatter && rows <= topk_scatter_rows) {
         RAD_ISSUE_N(c_, op_topk_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
@@ -2463,7 +2466,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
     calib_dne.add(staging);
 }
 
-inline void MoeQ::step(RadCtx* c_, const RadBatch* batch) const {
+inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) const {
     vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
@@ -2482,7 +2485,7 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch) const {
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
     split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T);
+    step_rows(c_, T, nullptr, ext_scatter);
     split_tok = nullptr;
 }
 
@@ -2491,10 +2494,10 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
     step_rows(c_, batch->n_tok, &beside);
 }
 
-inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside) const {
+inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
-        pass(c_, T, r0, n, true, beside);
+        pass(c_, T, r0, n, true, beside, ext_scatter);
     }
     route_report(c_);
 }

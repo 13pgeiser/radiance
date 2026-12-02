@@ -153,10 +153,11 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         RadBuildCtx ctx = ernie55_ctx(rank, world);
         REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
 
-        /* 37 HCA + 6 DSA + 1 dense FFN + 42 MoE layers = 43 layers. */
-        CHECK_EQ(count_op(b, "hca_attn"), 37);
+        /* 37 HCA + 6 DSA + 1 dense FFN + 42 MoE layers = 43 layers (at TP3 with attn_shard=0,
+         * each trunk HCA/DSA layer also declares an M == 1 head-aliased op). */
+        CHECK_EQ(count_op(b, "hca_attn"), world == 3 ? 74 : 37);
         CHECK_EQ(count_op(b, "hca_compress"), 37);
-        CHECK_EQ(count_op(b, "mla_attn_sparse"), 6);
+        CHECK_EQ(count_op(b, "mla_attn_sparse"), world == 3 ? 12 : 6);
         CHECK_EQ(count_op(b, "dsa_token_score"), 6);
         CHECK_EQ(count_op(b, "dsa_token_select"), 6);
         CHECK_EQ(count_op(b, "situ_mul"), 85); /* 1 dense + 42 * (routed + shared) */
@@ -190,9 +191,10 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         CHECK(n_i8a8h > 500);
         CHECK_EQ(n_fp8a8, 0);
 
-        /* Trunk quantisers are had_quant_act_i8g (256); quant_act_fp8 is ONLY per-32 ue8m0 MXFP8
-         * for routed experts (2 per MoE layer = 84). */
-        CHECK(count_op(b, "had_quant_act_i8g") > 200);
+        /* Trunk quantisers are had_quant_act_i8g / gate_had_quant_i8g (256); quant_act_fp8 is
+         * ONLY per-32 ue8m0 MXFP8 for routed experts (2 per MoE layer = 84). */
+        CHECK(count_op(b, "had_quant_act_i8g") + count_op(b, "gate_had_quant_i8g") > 200);
+        CHECK(count_op(b, "gate_had_quant_i8g") > 0);
         CHECK_EQ(count_op(b, "quant_act_fp8"), 84);
         for (const RecOp& o : b.ops) {
             if (o.op == "quant_act_fp8") {
@@ -201,9 +203,10 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
             }
         }
 
-        /* P1 TP collectives: 0 at TP1; at TP>1, 1 embed all_reduce + 42 MoE latent all_reduce,
-         * and at TP3 (attention on ranks 0 and 1) the attention output's shared all_reduce. */
-        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 44 : world > 1 ? 43 : 0);
+        /* TP collectives: 0 at TP1; at TP>1, 1 embed all_reduce + 42 MoE latent all_reduce,
+         * and at TP3 (attention on ranks 0 and 1) the attention output's shared all_reduce plus
+         * 43 M == 1 head-alias part all_reduces. */
+        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 87 : world > 1 ? 43 : 0);
         CHECK_EQ(count_op(b, "all_gather"), 0);
 
         /* Check routed expert EP slice and base in layer 1. */
@@ -632,7 +635,8 @@ TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
             CHECK_EQ(count_op(b, "hca_compress"), 0);
             CHECK_EQ(count_op(b, "mla_attn_sparse"), 0);
             CHECK_EQ(count_op(b, "dsa_token_score"), 0);
-            CHECK_EQ(count_op(b, "fill"), 1);
+            /* 1 zero_y + 43 M == 1 head-alias part fills = 44 on attention-zero rank 2. */
+            CHECK_EQ(count_op(b, "fill"), 44);
             CHECK(find_w(b, "blk.1.attn_q_a.weight") == nullptr);
             CHECK(find_w(b, "blk.0.ffn_gate_up.weight") == nullptr);
             CHECK(find_w(b, "blk.1.ffn_gate_up_exps.342.weight") != nullptr);
@@ -642,8 +646,8 @@ TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
                 else                                                        CHECK(!kv.zero);
             }
         } else {
-            CHECK_EQ(count_op(b, "hca_attn"), 37);
-            CHECK_EQ(count_op(b, "mla_attn_sparse"), 6);
+            CHECK_EQ(count_op(b, "hca_attn"), 74);
+            CHECK_EQ(count_op(b, "mla_attn_sparse"), 12);
             CHECK_EQ(count_op(b, "fill"), 0);
             for (const RecKV& kv : b.kv_groups) {
                 CHECK(!kv.replicated);
@@ -673,22 +677,43 @@ TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
             CHECK_EQ(d0->d.shape[1], 7168);
             CHECK_EQ(d0->d.shard, (int)RAD_SHARD_COL);
         }
-        /* 1 embed_ar + 1 shared m.attn_ar + 42 MoE latent all_reduces = 44 declared; for decode
-         * (T <= 32), ar_mhc_post replaces the 44 m.attn_ar + mhc_post pairs (1 + 42 all_reduce). */
-        CHECK_EQ(count_op(b, "all_reduce"), 44);
+        /* 1 embed_ar + 1 shared m.attn_ar + 42 MoE latent all_reduces + 43 M == 1 head-alias
+         * part all_reduces = 87 declared. For T == 1 decode on rank < 2, aliased head weights
+         * issue 43 part all_reduces + 43 ar_mhc_post (1 + 42 exact reduces are absorbed). For
+         * T >= 2 (`{1, 1}` = 2 tokens), whole head weights run without part all_reduce. */
+        CHECK_EQ(count_op(b, "all_reduce"), 87);
         CHECK_EQ(count_op(b, "ar_mhc_post"), 2);
-
-        auto dec = kit(b, { 1, 1 }, {});
-        auto pre = kit(b, {}, { 32 });
-        auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, 3);
-        CHECK_PASSES(b, ctxs);
-        int ar_issued = 0, amp_issued = 0;
-        for (const RecIssue& is : ctxs[0]->issues) {
-            if (b.op_of(is.op)->op == "all_reduce") ++ar_issued;
-            if (b.op_of(is.op)->op == "ar_mhc_post") ++amp_issued;
+        if (rank < 2) {
+            const RecWeight* qup = find_w(b, "blk.0.attn_q_up.weight");
+            const RecWeight* qup1 = find_w(b, "blk.0.attn_q_up_1.weight");
+            const RecWeight* qb = find_w(b, "blk.7.attn_q_b.weight");
+            const RecWeight* qb1 = find_w(b, "blk.7.attn_q_b_1.weight");
+            const RecWeight* kvb1 = find_w(b, "blk.7.attn_kv_b_1.weight");
+            REQUIRE(qup && qup1 && qb && qb1 && kvb1);
+            CHECK_EQ(qup->d.shard, RAD_SHARD_NONE);
+            CHECK_EQ(qup1->d.shard, RAD_SHARD_ROW);
+            CHECK_EQ(qb->d.shard, RAD_SHARD_NONE);
+            CHECK_EQ(qb1->d.shard, RAD_SHARD_ROW);
+            CHECK_EQ(kvb1->d.shard, RAD_SHARD_ROW);
         }
-        CHECK_EQ(ar_issued, 43);
-        CHECK_EQ(amp_issued, 44);
+
+        auto dec1 = kit(b, { 1 }, {});
+        auto dec2 = kit(b, { 1, 1 }, {});
+        auto pre = kit(b, {}, { 32 });
+        auto ctxs = run_passes(b, ernie55::step, { dec1.get(), dec2.get(), pre.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs);
+        int ar_1 = 0, ar_2 = 0, amp_2 = 0;
+        for (const RecIssue& is : ctxs[0]->issues)
+            if (b.op_of(is.op)->op == "all_reduce") ++ar_1;
+        for (const RecIssue& is : ctxs[1]->issues) {
+            if (b.op_of(is.op)->op == "all_reduce") ++ar_2;
+            if (b.op_of(is.op)->op == "ar_mhc_post") ++amp_2;
+        }
+        /* T == 1: 1 embed_ar + 42 moe latent_ar + 43 head-alias part_ar = 86 (plus 44 ar_mhc_post). */
+        CHECK_EQ(ar_1, 86);
+        /* T >= 2: whole heads skip part_ar, leaving 1 embed_ar + 42 moe latent_ar = 43. */
+        CHECK_EQ(ar_2, 43);
+        CHECK_EQ(amp_2, 44);
     }
 }
 
@@ -912,12 +937,11 @@ TEST(ernie55_p1_quantized_head_comp_proj_and_router_declare_and_step) {
 }
 
 TEST(ernie55_trunk_shard_splits_the_shared_expert_over_the_world) {
-    /* --shard-trunk on: every rank takes its slice of the shared expert's intermediate -- whole
-     * IQ8R groups, the wide slices first, so 2048 cuts 768/768/512 at three ranks and 512 each at
-     * four -- and each MoE layer answers for the partial sums with one more all-reduce. fc2 stays
-     * whole: its input is the latent every rank holds whole, and a quantised GEMM reads its
-     * activation contiguously, so the shard stops at the expert. One rank has nothing to shard
-     * across, and declares the layer exactly as it did before the flag existed. */
+    /* --shard-trunk on: every rank takes its slice of the shared expert's intermediate AND fc2
+     * (`ffn_latent_out`) -- whole IQ8R groups, wide slices first, so 2048 cuts 768/768/512 at
+     * three ranks and 512 each at four -- folds both partials locally into w.out, and reduces
+     * w.out once per MoE layer (or fuses into ar_mhc_post at world == 3 for T <= 32). One rank has
+     * nothing to shard across, and declares the layer exactly as it did before the flag existed. */
     MetaKV mk = ernie55_meta();
     for (int world : { 1, 3, 4 }) {
         int64_t off[8] = { 0 }, n[8] = { 0 };
@@ -937,22 +961,22 @@ TEST(ernie55_trunk_shard_splits_the_shared_expert_over_the_world) {
             ctx.trunk_shard = 1;
             REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
 
-            /* The step's collectives: the embedding's, the attention's and the experts' latent,
-             * plus one per MoE layer (the 42 layers above layer 0) once the trunk is sharded. */
-            const int base_ar = world == 1 ? 0 : world == 3 ? 44 : 43;
+            /* The step's collectives: baseline (0 / 87 / 43), plus one per MoE layer (42 layers
+             * above layer 0) once the trunk is sharded. */
+            const int base_ar = world == 1 ? 0 : world == 3 ? 87 : 43;
             CHECK_EQ(count_op(b, "all_reduce"), base_ar + (world > 1 ? 42 : 0));
 
             const RecWeight* gu = find_w(b, "blk.1.ffn_gate_up_shexp.weight");
             const RecWeight* dn = find_w(b, "blk.1.ffn_down_shexp.weight");
             const RecWeight* fc2 = find_w(b, "blk.1.ffn_latent_out.weight");
             REQUIRE(gu && dn && fc2);
-            CHECK_EQ(fc2->d.shard, RAD_SHARD_NONE);
-            CHECK(!fc2->span_set);
             if (world == 1) {
                 CHECK_EQ(gu->d.shard, RAD_SHARD_NONE);
                 CHECK_EQ(dn->d.shard, RAD_SHARD_NONE);
+                CHECK_EQ(fc2->d.shard, RAD_SHARD_NONE);
                 CHECK(!gu->span_set);
                 CHECK(!dn->span_set);
+                CHECK(!fc2->span_set);
                 RadBuilder plain;
                 ernie55_encs(plain);
                 RadBuildCtx pctx = ernie55_ctx(rank, world);
@@ -984,21 +1008,27 @@ TEST(ernie55_trunk_shard_splits_the_shared_expert_over_the_world) {
                 CHECK(dn->span_set);
                 CHECK_EQ(dn->span_lo, off[rank]);
                 CHECK_EQ(dn->span_hi, off[rank] + n[rank]);
+                CHECK_EQ(fc2->d.shard, RAD_SHARD_COL);
+                CHECK(fc2->span_set);
+                CHECK_EQ(fc2->span_lo, off[rank]);
+                CHECK_EQ(fc2->span_hi, off[rank] + n[rank]);
             }
-            /* The layer's extra collective reduces the shared expert's partial and nothing else.
-             * It must not reach the layer's output buffer: that already holds the fc2 every rank
-             * computed identically, and an in-place all-reduce over it would multiply that by the
-             * world. */
+            /* The layer's extra collective reduces the folded layer output buffer (`y`) rather than
+             * `ernie_moe.shared_out`, and at world == 3 (T <= 32) ar_mhc_post absorbs it. */
             const auto ends = [](const std::string& s, const char* suf) {
                 const size_t n = std::strlen(suf);
                 return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
             };
-            int trunk_ar = 0;
+            int trunk_ar = 0, shexp_ar = 0;
             for (const RecOp& o : b.ops)
-                if (o.op == "all_reduce" && !o.reads.empty() && o.reads[0] <= b.bufs.size() &&
-                    ends(b.bufs[o.reads[0] - 1].name, "ernie_moe.shared_out"))
-                    ++trunk_ar;
-            CHECK_EQ(trunk_ar, world > 1 ? 42 : 0);
+                if (o.op == "all_reduce" && !o.reads.empty() && o.reads[0] <= b.bufs.size()) {
+                    const std::string& bn = b.bufs[o.reads[0] - 1].name;
+                    if (bn == "block_out") ++trunk_ar;
+                    if (ends(bn, "ernie_moe.shared_out")) ++shexp_ar;
+                }
+            CHECK_EQ(shexp_ar, 0);
+            /* block_out reduces: (world == 3 ? 1 from l0/attn : 0) + (world > 1 ? 42 MoE layers : 0). */
+            CHECK_EQ(trunk_ar, (world == 3 ? 1 : 0) + (world > 1 ? 42 : 0));
 
             /* Layer 0's dense MLP is sharded over the attention world, and rank 2 carries no
              * attention at all, so it declares none of it. */
@@ -1006,9 +1036,24 @@ TEST(ernie55_trunk_shard_splits_the_shared_expert_over_the_world) {
             if (world == 1 || rank < 2) REQUIRE(l0);
 
             auto dec = kit(b, { 1 }, {});
-            auto pre = kit(b, {}, { 32 });
+            auto pre = kit(b, {}, { 64 });
             auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, world);
             CHECK_PASSES(b, ctxs);
+            if (world == 3) {
+                int amp_dec = 0, y_ar_pre = 0;
+                for (const RecIssue& is : ctxs[0]->issues)
+                    if (b.op_of(is.op)->op == "ar_mhc_post") ++amp_dec;
+                for (const RecIssue& is : ctxs[1]->issues) {
+                    const RecOp* o = b.op_of(is.op);
+                    if (o->op == "all_reduce" && !o->reads.empty() &&
+                        b.bufs[o->reads[0] - 1].name == "block_out")
+                        ++y_ar_pre;
+                }
+                /* Decode T == 1: 43 attn (incl. l0) + 1 l0 ffn + 42 MoE ffn = 86 ar_mhc_post. */
+                CHECK_EQ(amp_dec, 86);
+                /* Prefill T == 64 (> 32): skips ar_mhc_post, emits 44 m.attn_ar + 42 MoE = 86. */
+                CHECK_EQ(y_ar_pre, 86);
+            }
         }
     }
 }

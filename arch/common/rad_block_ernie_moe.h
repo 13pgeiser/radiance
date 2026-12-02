@@ -253,7 +253,8 @@ struct ErnieMoe {
     Wire   w{};
     int    layer = 0;
     rad_weight w_router = 0, w_router_s = 0, w_bias = 0, w_scale = 0, w_lnorm = 0;
-    rad_op op_router = 0, op_router_cast = 0, op_topk = 0, op_add = 0;
+    rad_op op_router = 0, op_router_cast = 0, op_topk = 0, op_topk_scatter = 0, op_add = 0;
+    int64_t topk_scatter_rows = 0;
     bool   router_iq8r = false;
     ErnieGlu      shared{};
     LinearQ       fc1{}, fc2{};
@@ -573,9 +574,34 @@ struct ErnieMoe {
         mw.h = w.lat;
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
 
+        /* Single-token collaborative router+scatter fusion (M == 1): router_ernie_block_scatter
+         * runs all 8 waves across 512 experts and folds moe_scatter into the same workgroup
+         * (faster than separate launches at M=1; multi-row batches stay separate so router blocks
+         * fan across CUs). */
+        topk_scatter_rows = 0;
+        op_topk_scatter = 0;
+        const int64_t srows = std::min<int64_t>(moe.c.rows, 1);
+        if (!moe.scatter_inv && srows > 0 && rad_op_declared(b, "router_ernie_topk_scatter")) {
+            const int n_prot = moe.prot_list ? 1 : 0;
+            const RadParam ps[] = { RAD_RANGE("M", 1, srows),
+                                    RAD_INT("n_expert", S::kExperts),
+                                    RAD_INT("n_local", cfg.n_expert),
+                                    RAD_INT("top_k", S::kTopK),
+                                    RAD_INT("norm", 1),
+                                    RAD_STR("dtype", "f32"),
+                                    RAD_INT("expert_base", cfg.expert_base),
+                                    RAD_STR("protect", moe.prot_list) };
+            op_topk_scatter = rw(b, rad_decl_op(b, "router_ernie_topk_scatter", ps, 7 + n_prot,
+                                                RAD_WEIGHTS(w_bias, w_scale)),
+                                 { w.logits },
+                                 { w.moe.ids, w.moe.ew, w.moe.sorted, w.moe.eoff, w.moe.ecnt });
+            if (op_topk_scatter) topk_scatter_rows = srows;
+        }
+
         /* ---- latent_norm, its rotated int8 codes, fc2 back to 4096, plus the shared expert.
-         * Sharded, fc2 reads the same columns of the latent its shared expert took, so the two
-         * partials land in one buffer and one all-reduce finishes the layer. */
+         * Sharded, fc2 and the shared expert both split the 2048-wide dim on identical column
+         * slices [shard_off, shard_off + shard_n), sum their local partials into w.out first, and
+         * finish with one all-reduce of w.out. */
         {
             const char* nn = nm.f("blk.%d.ffn_latent_norm.weight", l);
             RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.latent_norm.weight", pre)));
@@ -584,26 +610,31 @@ struct ErnieMoe {
             if (!w_lnorm) return RAD_E_INVAL;
             RAD_ARCH_TRY(ln_nq.declare(b, g, w_lnorm, w.lat.x, w.ln, S::kLatent));
         }
-        RAD_ARCH_TRY(fc2.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), S::kEmbd, S::kLatent,
-                                 RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.ln, w.out));
+        if (shard_n) {
+            fc2.a_full_k = S::kLatent;
+            fc2.a_col_off = shard_off;
+        }
+        RAD_ARCH_TRY(fc2.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), S::kEmbd,
+                                 shard_n ? shard_n : S::kLatent,
+                                 shard_n ? RAD_SHARD_COL : RAD_SHARD_NONE, grp,
+                                 { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.ln, w.out, 0, {},
+                                 shard_off, shard_n ? shard_off + shard_n : 0));
         op_add = rw(b, RAD_OP(b, "add",
                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", S::kEmbd),
                                          RAD_STR("dtype", "bf16")),
                               RAD_NOWEIGHTS),
                     { w.out, w.sout }, { w.out });
         if (!op_add) return RAD_E_INVAL;
-        /* Sharded, `sout` holds this rank's part of the shared expert's output, so it -- and only
-         * it, since `out` already holds the fc2 every rank computed identically, and an in-place
-         * all-reduce of that would multiply it by the world -- is what the layer's one extra
-         * all-reduce reduces; the add below folds the summed partial into the layer's output.
-         * Exact, as every other collective this model runs is. */
-        if (shard_n) op_trunk_ar = GlmTp::reduce(b, g, w.sout, true);
+        /* Sharded, w.out holds this rank's fc2 partial and w.sout holds its shared-expert partial;
+         * op_add folds them locally before one collective reduces w.out (or callers fuse that
+         * collective with ffn_hc.write via ar_mhc_post at world == 3). Exact across every rank. */
+        if (shard_n) op_trunk_ar = GlmTp::reduce(b, g, w.out, true);
         return shard_n && !op_trunk_ar ? RAD_E_INVAL : RAD_OK;
     }
 
-    /* act.in -> out, overwriting out. In declaration order. */
-    void step(RadCtx* c, const RadBatch* batch) const {
+    /* act.in -> out, overwriting out. In declaration order. With `ar_taken`, skips op_trunk_ar so
+     * the caller can fuse the reduction into ar_mhc_post. */
+    void step(RadCtx* c, const RadBatch* batch, bool ar_taken = false) const {
         using S = ErnieFfnShape;
         const int64_t T = batch->n_tok;
         if (router_iq8r) {
@@ -615,21 +646,32 @@ struct ErnieMoe {
         } else {
             RAD_ISSUE_N(c, op_router, T, brows(w.in.x, T), RAD_W(w_router), brows(w.logits, T));
         }
-        RAD_ISSUE_N(c, op_topk, T, brows(w.logits, T), RAD_W(w_bias), RAD_W(w_scale),
-                    brows(w.moe.ids, T), brows(w.moe.ew, T));
+        const bool topk_fused = op_topk_scatter && T <= topk_scatter_rows;
+        if (!topk_fused)
+            RAD_ISSUE_N(c, op_topk, T, brows(w.logits, T), RAD_W(w_bias), RAD_W(w_scale),
+                        brows(w.moe.ids, T), brows(w.moe.ew, T));
         shared.step(c, T);
         fc1.step(c, w.in, w.lat.x, T);
         lat_q.step(c, T);
-        moe.step(c, batch);
+        if (topk_fused) {
+            const RadOperand ecnt = w.moe.ecnt_pitch > 0
+                ? brow_slice(w.moe.ecnt, layer, 1, w.moe.ecnt_pitch)
+                : brows(w.moe.ecnt, cfg.n_expert);
+            RAD_ISSUE_N(c, op_topk_scatter, T, brows(w.logits, T), RAD_W(w_bias), RAD_W(w_scale),
+                        brows(w.moe.ids, T), brows(w.moe.ew, T),
+                        brows(w.moe.sorted, T * S::kTopK), brows(w.moe.eoff, cfg.n_expert + 1),
+                        ecnt);
+        }
+        moe.step(c, batch, topk_fused);
         ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
         fc2.step(c, w.ln, w.out, T);
+        RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, S::kEmbd),
+                    brow_slice(w.sout, 0, T, S::kEmbd), brow_slice(w.out, 0, T, S::kEmbd));
         /* The shard's one collective, and as late as the layer allows: everything from the router
          * down is independent of its answer, so the ranks meet here instead of waiting on each
          * other earlier. */
-        if (op_trunk_ar)
-            RAD_ISSUE_N(c, op_trunk_ar, T * S::kEmbd, brows(w.sout, T), RAD_NONE);
-        RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, S::kEmbd),
-                    brow_slice(w.sout, 0, T, S::kEmbd), brow_slice(w.out, 0, T, S::kEmbd));
+        if (op_trunk_ar && !ar_taken)
+            RAD_ISSUE_N(c, op_trunk_ar, T * S::kEmbd, brows(w.out, T), RAD_NONE);
     }
 };
 

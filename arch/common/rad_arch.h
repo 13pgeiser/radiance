@@ -445,6 +445,15 @@ inline rad_weight decl_w(RadBuilder* b, const char* name, uint32_t dtype,
                     (int)row_parts.size());
 }
 
+/* Row-sliced zero-copy alias of `base` (rad_weight_alias), inheriting source/encoding while taking
+ * its own shard mode and row count at `row_off` along dim 0. */
+inline rad_weight decl_w_alias(RadBuilder* b, rad_weight base, const char* name, uint32_t dtype,
+                               std::initializer_list<int64_t> shape, int access, int shard,
+                               RadWeightGroup group, int64_t row_off) {
+    RadWeightDecl d = weight_decl(dtype, shape, access, shard, group, nullptr, 0);
+    return rad_weight_alias(b, base, name, &d, row_off);
+}
+
 /* A view: `planes` of the logical weight `source` (null: the weight named `name`), declared at
  * what they select: one plane's own dtype and extents, or for several planes the codes dtype and
  * the logical extents (RadWeightDecl::source, spec §4.3). A block-fp8 linear is one stored weight

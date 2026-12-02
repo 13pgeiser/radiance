@@ -222,9 +222,9 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         CHECK_EQ(taps->d.shape[1], 3 * 4096);
         CHECK_EQ(count_op(b, "mhc_contract"), 3);
 
-        /* Three more H+MoE layers: 40 hca_attn (37 trunk + 3 stages), the stages' at ratio 0 in
-         * the anchor form, no compressor; 45 latent MoE routers. */
-        CHECK_EQ(count_op(b, "hca_attn"), 40);
+        /* Three more H+MoE layers: 40 hca_attn (37 trunk + 3 stages, plus 37 M==1 trunk aliases at
+         * TP3), the stages' at ratio 0 in the anchor form, no compressor; 45 latent MoE routers. */
+        CHECK_EQ(count_op(b, "hca_attn"), world == 3 ? 77 : 40);
         CHECK_EQ(count_op(b, "hca_compress"), 37);
         CHECK_EQ(count_op(b, "router_ernie_topk"), 45);
         CHECK_EQ(count_op(b, "mhc_head"), 2);
@@ -254,10 +254,10 @@ TEST(ernie55_dspark_declares_the_block_drafter_its_taps_and_window_group) {
         CHECK_EQ(bound.size(), (size_t)3);
         for (int l : { 43, 44, 45 }) CHECK(std::count(bound.begin(), bound.end(), l) == 1);
 
-        /* Collectives: the trunk's 43, the query embedding's and the stages' three latent
-         * all-reduces; the walk's one gather. At TP3 the trunk's and the stages' attention
-         * outputs add one shared all-reduce each. */
-        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 49 : world > 1 ? 47 : 0);
+        /* Collectives: the trunk's 43 (plus 43 M==1 head-alias part_ar at TP3), the query
+         * embedding's and the stages' three latent all-reduces; the walk's one gather. At TP3 the
+         * trunk's and the stages' attention outputs add one shared all-reduce each. */
+        CHECK_EQ(count_op(b, "all_reduce"), world == 3 ? 92 : world > 1 ? 47 : 0);
         CHECK_EQ(count_op(b, "all_gather"), world > 1 ? 1 : 0);
 
         /* The stages' experts are this rank's expert-parallel window. */

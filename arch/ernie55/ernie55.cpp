@@ -340,9 +340,12 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
                                 &lay.attn_nq));
     const char* ap = nm.ckpt("%s.self_attn", pre);
     if (lay.dsa)
-        RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches));
-    else
-        RAD_ARCH_TRY(lay.hca.declare(b, nm, g, l, m.hca_cfg, m.hw, ap, &m.hca_caches));
+        RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches, m.calib.records(l)));
+    else {
+        ErnieHca::Config hcfg = m.hca_cfg;
+        hcfg.calib_gated = m.calib.records(l);
+        RAD_ARCH_TRY(lay.hca.declare(b, nm, g, l, hcfg, m.hw, ap, &m.hca_caches));
+    }
     // The ffn connection is declared after the attention's post: declaration order is liveness.
     RAD_ARCH_TRY(lay.attn_hc.declare_post(b));
     RAD_ARCH_TRY(connection(b, m, lay.ffn_hc, pre, "mlp", l,
@@ -942,12 +945,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.ffn_hc.write(c, T);
             }
         } else {
+            const bool take_ar = m.ar_post_l0 && l.moe.op_trunk_ar && T <= 32;
             l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
-            l.moe.step(c, batch);
+            l.moe.step(c, batch, take_ar);
             if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             if (l.cs_sff >= 0) m.calib.tap(c, (size_t)l.cs_sff, T);
             if (l.cs_ln >= 0) m.calib.tap(c, (size_t)l.cs_ln, T);
-            l.ffn_hc.write(c, T);
+            if (take_ar)
+                RAD_ISSUE_N(c, m.ar_post_l0, T, brows(m.y, T), brows(m.h1, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h0, T));
+            else
+                l.ffn_hc.write(c, T);
         }
         for (int t = 0; (m.draft || m.draft_calib) && !m.g.attn_zero && t < ErnieDspark::kTaps;
              ++t)
@@ -976,17 +984,16 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
-    /* The trunk this plugin can shard: layers 1..n split their expert's intermediate, so a rank
-     * stops reading two thirds of its gate_up and down whole (IQ8R: a code a weight and a u8
-     * scale per 256 of K), and a sharded step answers for the partial sums with one exact
-     * 4096-wide bf16 all-reduce per MoE layer. fc2 stays whole -- its input is the latent every
-     * rank holds whole, and a quantised GEMM will not read a rank's columns of it -- and layer
-     * 0's dense MLP is already split over the attention ranks with its sum riding the collective
-     * the attention branch pays, so neither enters the trade. */
+    /* The trunk this plugin can shard: layers 1..n split their shared expert's intermediate AND
+     * fc2 (`ffn_latent_out`) on identical 256-wide latent column slices (IQ8R: a code a weight and
+     * a u8 scale per 256 of K), fold the local partials together and pay one exact 4096-wide bf16
+     * all-reduce per MoE layer. Layer 0's dense MLP is already split over the attention ranks with
+     * its sum riding the collective the attention branch pays, so it does not enter the trade. */
     using F = ErnieFfnShape;
     const int64_t moe_layers = meta->n_layers > 1 ? meta->n_layers - 1 : 0;
     const int64_t weights = moe_layers * (2 * F::kSharedFF * F::kEmbd +   /* shared gate_up */
-                                          F::kEmbd * F::kSharedFF);        /* shared down */
+                                          F::kEmbd * F::kSharedFF +       /* shared down */
+                                          F::kEmbd * F::kLatent);         /* fc2_latent_proj */
     out->trunk_shard_ok = moe_layers > 0 ? 1 : 0;
     out->shard_bytes = weights + weights / F::kTrunkGroup;
     out->shard_ar_hops = (int32_t)moe_layers;
