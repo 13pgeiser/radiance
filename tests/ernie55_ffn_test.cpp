@@ -15,15 +15,36 @@ using S = ErnieFfnShape;
 
 namespace {
 
-void ernie_encs(RadBuilder& b, bool experts_mx = true) {
+/* IQR-V4's routed experts: the rotated computed trellis (u3 codes) at one f32 scale a row. */
+RadEncoding rad_enc_iqr(uint32_t codes = RAD_U3) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", codes, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 128;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+enum class Experts { mx, fp8, iqr };
+void ernie_encs(RadBuilder& b, Experts ex) {
     const auto iq8r = rad_enc_iq8r();
     const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
-    b.encs = { { "ffn_gate_up_exps", experts_mx ? mx : fp8 },
-               { "ffn_down_exps", experts_mx ? mx : fp8 },
+    const auto iqr = rad_enc_iqr();
+    const RadEncoding& e = ex == Experts::mx ? mx : ex == Experts::fp8 ? fp8 : iqr;
+    b.encs = { { "ffn_gate_up_exps", e },
+               { "ffn_down_exps", e },
                { "ffn_gate_up", iq8r },
                { "ffn_down", iq8r },
                { "ffn_latent", iq8r } };
+}
+void ernie_encs(RadBuilder& b, bool experts_mx = true) {
+    ernie_encs(b, experts_mx ? Experts::mx : Experts::fp8);
 }
 
 Geom ernie_geom(int world = 1, int rank = 0, int64_t max_tok = 256) {
@@ -96,12 +117,23 @@ struct MoeRig {
     ErnieMoe::Config cfg{};
     ErnieMoe::Wire w{};
     std::vector<ErnieMoe> layers;
-    int declare(RadBuilder* b, const Geom& geom, int n = 1, int64_t rows = 0, int reduce = -1) {
+    /* `probe`: the plugin's order -- layer 1's experts probed ahead of the wire, the arm taken
+     * from them and the probe handed to layer 1 (Config::probed). Otherwise `arm8` as given. */
+    MoeQ::Config probed{};
+    int declare(RadBuilder* b, const Geom& geom, int n = 1, int64_t rows = 0, int reduce = -1,
+                bool arm8 = false, bool probe = false) {
         g = geom;
         cfg.n_expert = S::kExperts / g.world;
         cfg.expert_base = (int64_t)g.rank * cfg.n_expert;
         cfg.reduce = reduce < 0 ? g.world > 1 : reduce != 0;
         cfg.rows = rows;
+        cfg.arm8 = arm8;
+        if (probe) {
+            RAD_ARCH_TRY(ErnieMoe::probe(b, nm, g, 1, cfg, nm.ckpt("model.layers.1.block_sparse_moe"),
+                                         &probed));
+            cfg.arm8 = ErnieMoe::int8_arm(probed);
+            cfg.probed = &probed;
+        }
         RAD_ARCH_TRY(in.declare(b, nm, g));
         w.in = in.act;
         w.out = in.out;
@@ -543,6 +575,107 @@ TEST(ernie_moe_takes_mxfp4_experts_only) {
     }
 }
 
+TEST(ernie_moe_int8_arm_reads_iqr_experts_against_rotated_int8_at_128) {
+    RadBuilder b;
+    ernie_encs(b, Experts::iqr);
+    MoeRig r;
+    REQUIRE_EQ(r.declare(&b, ernie_geom(), 1, 0, -1, false, true), RAD_OK);
+    CHECK(r.cfg.arm8);
+    CHECK(r.probed.expert_iqr && r.probed.expert_rot && !r.probed.expert_mx);
+    CHECK_EQ(r.probed.probed_layer, 1);
+    const std::vector<std::string> want = {
+        "rmsnorm", "had_quant_act_i8g",
+        "gemm_nt_f32", "router_ernie_topk",
+        "gemm_nt_q", "situ_mul", "had_quant_act_i8g", "gemm_nt_q",
+        "gemm_nt_q", "had_quant_act_i8g",                              /* fc1, its int8 codes */
+        "moe_scatter", "moe_gemm_q", "situ_mul", "had_quant_act_i8g", "moe_gemm_q", "moe_gather",
+        "rmsnorm", "had_quant_act_i8g", "gemm_nt_q", "add" };
+    CHECK_EQ(join(op_names(b)), join(want));
+    CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
+    const RecOp* q_lat = nth_op(b, "had_quant_act_i8g", 2);
+    const RecOp* q_eff = nth_op(b, "had_quant_act_i8g", 3);
+    CHECK_EQ(pint(q_lat, "n"), 2048);
+    CHECK_EQ(pint(q_lat, "group"), 128);
+    CHECK_EQ(pint(q_eff, "n"), 2048);
+    CHECK_EQ(pint(q_eff, "group"), 128);
+    CHECK_EQ(param(q_eff, "M")->ihi, 256 * 10);
+    for (int i = 0; i < 2; ++i) {
+        const RecOp* o = nth_op(b, "moe_gemm_q", i);
+        CHECK_EQ(pstr(o, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(o, "a_group"), 128);
+        CHECK_EQ(pint(o, "n_expert"), 512);
+    }
+    CHECK_EQ(find_b(b, "ernie_moe.latent.s8")->d.shape[1], 16);
+    CHECK_EQ(find_b(b, "ernie_moe.eff.s8")->d.shape[1], 16);
+    CHECK(find_b(b, "ernie_moe.latent.q") == nullptr);
+    CHECK(find_b(b, "ernie_moe.eff.q") == nullptr);
+    /* The probe's name map is the layer's: one map for the probed expert's gate_up. */
+    int maps = 0;
+    for (const RecMap& m : b.maps) maps += m.declared == nm_exp(0);
+    CHECK_EQ(maps, 1);
+    const RecWeight* w = find_w(b, nm_exp(0));
+    REQUIRE(w);
+    CHECK_EQ(w->d.dtype, (uint32_t)RAD_U3);
+}
+
+TEST(ernie_moe_int8_arm_steps_in_declaration_order_and_lint_clean_at_one_and_two_ranks) {
+    for (int world : { 1, 2 })
+        for (int64_t rows : { (int64_t)0, (int64_t)64 }) {
+            RadBuilder b;
+            ernie_encs(b, Experts::iqr);
+            MoeRig r;
+            REQUIRE_EQ(r.declare(&b, ernie_geom(world, world - 1), 2, rows, -1, false, true), RAD_OK);
+            g_moe = &r;
+            auto kits = step_kits(b);
+            for (const auto& k : kits) {
+                auto v = run_passes(b, moe_step, { k.get() }, world - 1, world);
+                CHECK_PASSES(b, v);
+                const std::vector<std::string> got = issued_ops(b, *v[0]);
+                const int64_t T = k->b.n_tok;
+                const int64_t passes = rows > 0 ? (T + rows - 1) / rows : 1;
+                const int ar = world > 1 ? 1 : 0;
+                CHECK_EQ((int64_t)got.size(), 2 + 2 * (2 + 4 + 2 + (6 + ar) * passes + 4));
+                if (rows == 0 && world == 1) CHECK_EQ(join(got), join(op_names(b)));
+            }
+        }
+}
+
+TEST(ernie_moe_one_arm_a_container) {
+    /* The MXFP8 arm refuses IQR experts, the int8 arm MXFP4 and block fp8 ones. */
+    {
+        RadBuilder b;
+        ernie_encs(b, Experts::iqr);
+        MoeRig r;
+        CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, ernie_geom()); }), RAD_E_DTYPE);
+    }
+    for (Experts ex : { Experts::mx, Experts::fp8 }) {
+        RadBuilder b;
+        ernie_encs(b, ex);
+        MoeRig r;
+        CHECK(stderr_of_rc([&] { return r.declare(&b, ernie_geom(), 1, 0, -1, true); }) != RAD_OK);
+    }
+    /* Probed MXFP4 keeps the MXFP8 arm, as before. */
+    {
+        RadBuilder b;
+        ernie_encs(b, Experts::mx);
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, ernie_geom(), 2, 0, -1, false, true), RAD_OK);
+        CHECK(!r.cfg.arm8);
+        CHECK_EQ(pstr(nth_op(b, "moe_gemm_q", 0), "dtype"), std::string("mxfp4a8"));
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 4);
+    }
+    /* A later layer in another arm's format is refused by name. */
+    {
+        RadBuilder b;
+        ernie_encs(b, Experts::iqr);
+        b.encs.insert(b.encs.begin(), { "blk.2.ffn_gate_up_exps", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32) });
+        b.encs.insert(b.encs.begin(), { "blk.2.ffn_down_exps", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32) });
+        MoeRig r;
+        CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, ernie_geom(), 2, 0, -1, false, true); }),
+                 RAD_E_DTYPE);
+    }
+}
+
 TEST(ernie_ffn_issues_every_op_with_the_operand_count_its_schema_declares) {
     const LoadedSchemas& lib = loaded_schemas();
     if (lib.ops.empty()) {
@@ -562,11 +695,13 @@ TEST(ernie_ffn_issues_every_op_with_the_operand_count_its_schema_declares) {
         auto v = run_passes(b, dense_step, ps);
         CHECK_EQ(count_against_schemas(b, v, &uncovered), 0);
     }
-    for (int world : { 1, 4 }) {
+    for (int world : { 1, 4, -2 }) {
         RadBuilder b;
-        ernie_encs(b);
+        const bool iqr = world < 0;
+        world = iqr ? -world : world;
+        ernie_encs(b, iqr ? Experts::iqr : Experts::mx);
         MoeRig r;
-        REQUIRE_EQ(r.declare(&b, ernie_geom(world, 0)), RAD_OK);
+        REQUIRE_EQ(r.declare(&b, ernie_geom(world, 0), 1, 0, -1, false, iqr), RAD_OK);
         g_moe = &r;
         auto kits = step_kits(b);
         std::vector<const Kit*> ps;
