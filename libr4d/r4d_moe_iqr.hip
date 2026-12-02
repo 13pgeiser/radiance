@@ -208,6 +208,46 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     for (uint32_t m = NR; m < kDotRows; ++m) v[m] = 0.0f;
 }
 
+/* One wave of a decode block finds run `jrun` inside [r0, rN) over `NPT` consecutive experts
+ * per lane (8 for n_expert <= 256, 16 up to kMaxExpert), storing {e, rs, re, nruns} in `s_sel`. */
+template <uint32_t NPT>
+__device__ __forceinline__ void moe_iqr_find_run(const int32_t* __restrict__ off,
+                                                 uint32_t n_expert, uint32_t live, uint32_t r0,
+                                                 uint32_t rN, uint32_t jrun, uint32_t lane,
+                                                 uint32_t* __restrict__ s_sel) {
+    uint32_t cv[NPT + 1];
+#pragma unroll
+    for (uint32_t k = 0; k <= NPT; ++k) {
+        const uint32_t x = lane * NPT + k;
+        const uint32_t o = x < n_expert ? (uint32_t)off[x] : live;
+        cv[k] = o < r0 ? r0 : o > rN ? rN : o;
+    }
+    uint32_t pm = 0;
+#pragma unroll
+    for (uint32_t k = 0; k < NPT; ++k) pm |= (cv[k] < cv[k + 1] ? 1u : 0u) << k;
+    const uint32_t cnt = (uint32_t)__builtin_popcount(pm);
+    const uint32_t inc = (uint32_t)wave_incl_scan_i32((int32_t)cnt, lane);
+    if (lane == kWave - 1) s_sel[3] = inc;
+    const uint32_t before = inc - cnt;
+    if (jrun >= before && jrun < before + cnt) {
+        /* the lane's (jrun - before)-th run: a search of its mask by halves */
+        uint32_t rem = jrun - before, pos = 0, bits = pm;
+#pragma unroll
+        for (uint32_t h = NPT / 2u; h; h >>= 1) {
+            const uint32_t c = (uint32_t)__builtin_popcount(bits & ((1u << h) - 1u));
+            const bool up = rem >= c;
+            rem -= up ? c : 0u;
+            pos += up ? h : 0u;
+            bits = up ? bits >> h : bits;
+        }
+        const uint32_t ex = lane * NPT + pos;
+        const uint32_t oa = (uint32_t)off[ex], ob = (uint32_t)off[ex + 1];
+        s_sel[0] = ex;
+        s_sel[1] = oa > r0 ? oa : r0;
+        s_sel[2] = ob < rN ? ob : rN;
+    }
+}
+
 /* KW waves across a tile's K, RTB tiles a block: a wide-K projection (gate_up) takes four waves a
  * tile, a narrow one (down, two or three 128-K blocks a rank) one wave a tile and four tiles a
  * block. MAP: the run-map grid, whose block serves NT token tiles of its run; PK: its entries are
@@ -272,55 +312,27 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
             if (re > rs + kRows * NT) re = rs + kRows * NT;
         }
     } else {
-        /* The (tile, run) grid. The block's first wave finds the run and the others take it from
-         * LDS after one barrier: each of its lanes holds kMaxExpert / 32 consecutive experts'
-         * offsets clamped to the tile's rows, so an expert's run meets the tile where its clamped
-         * bounds differ and those bounds are the run's rows there. The runs are numbered in expert
-         * order (a lane's own, then a running count over the lanes before it), and the lane holding
-         * run `jrun` hands over its expert and bounds. Offsets past the last expert read the last
-         * one's end: an empty run. */
-        constexpr uint32_t NPT = kMaxExpert / kWave;
-        static_assert(kMaxExpert % kWave == 0 && NPT <= 16, "a lane's experts in one mask");
+        /* The (tile, run) grid. Skip empty tail tiles (live <= r0) before touching off[0..n_expert)
+         * or taking an LDS barrier; only jrun == 0 zeroes their dropped rows. */
+        static_assert(kMaxExpert % kWave == 0 && (kMaxExpert / kWave) <= 16,
+                      "a lane's experts in one mask");
         const uint32_t r0 = (blockIdx.x / kRows) * kRows, jrun = blockIdx.x % kRows;
         if (r0 >= T) return;
+        const uint32_t live = (uint32_t)off[n_expert];
         const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
+        if (live <= r0) {
+            if (jrun == 0u) zero_rows(r0, rN);
+            return;
+        }
         if (wave == 0u) {
-            uint32_t cv[NPT + 1];
-#pragma unroll
-            for (uint32_t k = 0; k <= NPT; ++k) {
-                const uint32_t x = lane * NPT + k;
-                const uint32_t o = (uint32_t)off[x < n_expert ? x : n_expert];
-                cv[k] = o < r0 ? r0 : o > rN ? rN : o;
-            }
-            uint32_t pm = 0;
-#pragma unroll
-            for (uint32_t k = 0; k < NPT; ++k) pm |= (cv[k] < cv[k + 1] ? 1u : 0u) << k;
-            const uint32_t cnt = (uint32_t)__builtin_popcount(pm);
-            const uint32_t inc = (uint32_t)wave_incl_scan_i32((int32_t)cnt, lane);
-            if (lane == kWave - 1) s_sel[3] = inc;
-            const uint32_t before = inc - cnt;
-            if (jrun >= before && jrun < before + cnt) {
-                /* the lane's (jrun - before)-th run: a search of its mask by halves */
-                uint32_t rem = jrun - before, pos = 0, bits = pm;
-#pragma unroll
-                for (uint32_t h = NPT / 2u; h; h >>= 1) {
-                    const uint32_t c = (uint32_t)__builtin_popcount(bits & ((1u << h) - 1u));
-                    const bool up = rem >= c;
-                    rem -= up ? c : 0u;
-                    pos += up ? h : 0u;
-                    bits = up ? bits >> h : bits;
-                }
-                const uint32_t ex = lane * NPT + pos;
-                const uint32_t oa = (uint32_t)off[ex], ob = (uint32_t)off[ex + 1];
-                s_sel[0] = ex;
-                s_sel[1] = oa > r0 ? oa : r0;
-                s_sel[2] = ob < rN ? ob : rN;
-            }
+            if (n_expert <= 256u)
+                moe_iqr_find_run<8u>(off, n_expert, live, r0, rN, jrun, lane, s_sel);
+            else
+                moe_iqr_find_run<kMaxExpert / kWave>(off, n_expert, live, r0, rN, jrun, lane, s_sel);
         }
         lds_barrier();
         /* The tile's dropped slots, by one of its blocks. */
-        const uint32_t live = (uint32_t)off[n_expert];
-        if (jrun == 0 && live < rN) zero_rows(r0 > live ? r0 : live, rN);
+        if (jrun == 0u && live < rN) zero_rows(live, rN);
         if (jrun >= s_sel[3]) return;
         e = s_sel[0];
         rs = s_sel[1];
@@ -829,6 +841,7 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+    const bool rtb2 = (g.N % 32u) == 0u;
     if (g.map && g.packed) {
         /* the packed map's grid, the one form built with it (see moe_iqr_launch) */
         rc = R4D_NO(RAD_E_UNSUPPORTED);
@@ -840,7 +853,9 @@ int launch_form(const Launch& g, RadStream stream) {
                           g.run_tiles, g.inv_ft);
     }
     else if (g.map)                R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+    else if (dot_wide && rtb2)     R4D_MOEIQR_PAIRS(4u, 2u);
     else if (dot_wide)             R4D_MOEIQR_PAIRS(4u, 1u);
+    else if (wide_k && rtb2)       R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
     else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
