@@ -228,10 +228,11 @@ static const Flag g_flags[] = {
     "                                    --checkpoint-policy keeps for a --max-model-len session, plus\n"
     "                                    one, for each of --max-num-seqs, within an eighth of host\n"
     "                                    memory. N fixes the total; 0 keeps none" },
-    { "--checkpoint-dir",     "DIR",    "back checkpoint slots with an anonymous O_DIRECT sparse file\n"
-    "                                    in DIR instead of holding every slot in pinned host RAM.\n"
-    "                                    Only a 2-slot pinned staging ring uses host RAM; empty\n"
-    "                                    (default) keeps all slots in pinned host RAM" },
+    { "--checkpoint-dir",     "DIR",    "back checkpoint slots with a named sparse file\n"
+    "                                    radiance-ckpt-PID-N.bin in DIR instead of holding every\n"
+    "                                    slot in pinned host RAM. Only a 2-slot pinned staging ring\n"
+    "                                    uses host RAM; empty (default) keeps all slots in pinned\n"
+    "                                    host RAM" },
     { "--checkpoint-io",      "MODE",   "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
     "                                    or buffered (Linux page cache)" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },

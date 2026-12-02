@@ -46,6 +46,10 @@ public:
 
     /* RAD_OK, or a negative RAD_E_*. `flags` is the RAD_DIO_* set above. */
     int  open(const char* path, int flags);
+    /* Create a new visible named file at `path` (O_CREAT | O_EXCL | O_RDWR, plus O_DIRECT unless
+     * RAD_DIO_BUFFERED is set; falls back to buffered I/O when RAD_DIO_ALLOW_BUFFERED is set and
+     * the filesystem refuses O_DIRECT). */
+    int  open_named(const char* path, int flags);
     /* Open an anonymous unlinked temporary file inside `dir` (O_TMPFILE | O_RDWR | O_DIRECT,
      * falling back to an immediately-unlinked file if the filesystem rejects O_TMPFILE, and to
      * buffered I/O when RAD_DIO_ALLOW_BUFFERED is set and O_DIRECT is unsupported). Guarantees

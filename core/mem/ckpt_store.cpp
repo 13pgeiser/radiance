@@ -4,8 +4,12 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstring>
+#include <string>
+
+#include <unistd.h>
 
 namespace rad {
 
@@ -13,6 +17,16 @@ namespace {
 
 constexpr int     kIoThreads        = 4;
 constexpr int64_t kParallelMinBytes = 1 << 20;   /* 1 MiB: below this one pread/pwrite wins */
+
+std::atomic<uint64_t> g_ckpt_seq{0};
+
+std::string new_ckpt_file(const char* dir) {
+    std::string p(dir);
+    if (!p.empty() && p.back() != '/') p.push_back('/');
+    p += "radiance-ckpt-" + std::to_string((long long)::getpid()) + "-" +
+         std::to_string((unsigned long long)g_ckpt_seq.fetch_add(1)) + ".bin";
+    return p;
+}
 
 }  /* namespace */
 
@@ -46,17 +60,20 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
     const int dio_flags = RAD_DIO_WRITE |
                           (force_buffered ? RAD_DIO_BUFFERED
                                           : (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0));
-    const int frc = file_.open_tmpfile(dir, dio_flags);
+    std::string path = new_ckpt_file(dir);
+    const int frc = file_.open_named(path.c_str(), dio_flags);
     if (frc != RAD_OK) return frc;
 
     const int64_t stage_total = stride * (int64_t)staging_slots;
     staging_base_ = rad_dev_alloc(stage_total, RAD_MEM_HOST_PINNED);
     if (!staging_base_) {
         file_.close();
+        ::unlink(path.c_str());
         return RAD_E_NOMEM;
     }
     std::memset(staging_base_, 0, (size_t)stage_total);
 
+    disk_path_    = std::move(path);
     disk_mode_    = true;
     slot_bytes_   = slot_bytes;
     stride_bytes_ = stride;
@@ -120,6 +137,10 @@ void CheckpointStore::close() {
         staging_base_ = nullptr;
     }
     file_.close();
+    if (!disk_path_.empty()) {
+        ::unlink(disk_path_.c_str());
+        disk_path_.clear();
+    }
     bits_.clear();
     slots_.clear();
     write_queue_.clear();

@@ -3,10 +3,12 @@
  * Wraps two storage backends behind one fixed-slot bitmap allocator:
  *   - Memory mode (default, when --checkpoint-dir is unset): delegates directly to HostArena
  *     (all slots in pinned host RAM, zero overhead, zero background threads).
- *   - Disk mode (when --checkpoint-dir is set): backs slots with an anonymous sparse file
- *     (O_TMPFILE | O_RDWR | O_DIRECT via DirectFile) padded to 4096 B per slot, using a small
- *     pinned staging ring (default 2 slots) and a background writer thread with 4-thread parallel
- *     I/O for large slots. Only the staging ring counts against pinned host RAM.
+ *   - Disk mode (when --checkpoint-dir is set): backs slots with a visible named sparse file
+ *     (`radiance-ckpt-<PID>-<N>.bin`, O_CREAT | O_EXCL | O_RDWR | O_DIRECT via DirectFile) padded
+ *     to 4096 B per slot, unlinked cleanly on close() (and swept on startup if left behind by a
+ *     crash), using a small pinned staging ring (default 2 slots) and a background writer thread
+ *     with 4-thread parallel I/O for large slots. Only the staging ring counts against pinned
+ *     host RAM.
  *
  * Concurrency:
  *   - Memory mode is single-threaded (engine thread), matching HostArena.
@@ -25,6 +27,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -55,18 +58,20 @@ public:
     /* Memory mode: identical semantics to HostArena::open(). */
     int  open(int64_t slot_bytes, int64_t cap_bytes);
 
-    /* Disk mode: anonymous sparse file in `dir` holding `n_slots` slots of `slot_bytes` (padded
-     * on disk to DirectFile::alignment()), with `staging_slots` pinned staging buffers. When
-     * `force_buffered` is true, opens directly without O_DIRECT (Linux page cache, no warning). */
+    /* Disk mode: visible named sparse file (`radiance-ckpt-<PID>-<N>.bin`) in `dir` holding
+     * `n_slots` slots of `slot_bytes` (padded on disk to DirectFile::alignment()), with
+     * `staging_slots` pinned staging buffers. Unlinked on close(). When `force_buffered` is true,
+     * opens directly without O_DIRECT (Linux page cache, no warning). */
     int  open_disk(const char* dir, int64_t slot_bytes, int64_t n_slots,
                    int staging_slots = kDefaultStagingSlots, bool allow_buffered = true,
                    bool force_buffered = false);
 
     void close();
 
-    bool    enabled() const      { return disk_mode_ ? file_.is_open() : arena_.enabled(); }
-    bool    disk_mode() const    { return disk_mode_; }
-    bool    direct() const       { return disk_mode_ && file_.direct(); }
+    bool               enabled() const      { return disk_mode_ ? file_.is_open() : arena_.enabled(); }
+    bool               disk_mode() const    { return disk_mode_; }
+    bool               direct() const       { return disk_mode_ && file_.direct(); }
+    const std::string& disk_path() const    { return disk_path_; }
     int64_t slot_bytes() const   { return disk_mode_ ? slot_bytes_ : arena_.slot_bytes(); }
     int64_t stride_bytes() const { return disk_mode_ ? stride_bytes_ : arena_.slot_bytes(); }
     int64_t capacity() const     { return disk_mode_ ? cap_slots_ : arena_.capacity(); }
@@ -169,8 +174,9 @@ private:
     HostArena  arena_;
     bool       disk_mode_ = false;
 
-    DirectFile file_;
-    void*      staging_base_ = nullptr;
+    DirectFile  file_;
+    std::string disk_path_;
+    void*       staging_base_ = nullptr;
     int64_t    slot_bytes_   = 0;
     int64_t    stride_bytes_ = 0;
     int64_t    cap_slots_    = 0;

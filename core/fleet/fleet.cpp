@@ -3284,18 +3284,26 @@ int Fleet::run() {
         }
     }
 
-    /* Park files a process that died left in the disk tier: radiance-park-PID-N.bin (pageable
-     * chunks) and radiance-vmem-PID-N.bin (elastic ranges) of a PID that no longer runs. */
-    if (!fc_.disk_tier.empty()) {
+    /* Park and checkpoint files a process that died left in the disk tier or checkpoint dir:
+     * radiance-park-PID-N.bin (pageable chunks), radiance-vmem-PID-N.bin (elastic ranges), and
+     * radiance-ckpt-PID-N.bin (checkpoint snapshots) of a PID that no longer runs. */
+    {
         namespace fs = std::filesystem;
-        std::error_code ec;
-        for (const auto& f : fs::directory_iterator(fc_.disk_tier, ec)) {
-            const std::string n = f.path().filename().string();
-            long long pid = 0;
-            if ((std::sscanf(n.c_str(), "radiance-park-%lld-", &pid) == 1 ||
-                 std::sscanf(n.c_str(), "radiance-vmem-%lld-", &pid) == 1) && pid > 0 &&
-                kill((pid_t)pid, 0) != 0 && errno == ESRCH)
-                fs::remove(f.path(), ec);
+        std::set<std::string> sweep_dirs;
+        if (!fc_.disk_tier.empty()) sweep_dirs.insert(fc_.disk_tier);
+        for (const ModelEntry& e : fc_.models)
+            if (!e.cfg.checkpoint_dir.empty()) sweep_dirs.insert(e.cfg.checkpoint_dir);
+        for (const std::string& dir : sweep_dirs) {
+            std::error_code ec;
+            for (const auto& f : fs::directory_iterator(dir, ec)) {
+                const std::string n = f.path().filename().string();
+                long long pid = 0;
+                if ((std::sscanf(n.c_str(), "radiance-park-%lld-", &pid) == 1 ||
+                     std::sscanf(n.c_str(), "radiance-vmem-%lld-", &pid) == 1 ||
+                     std::sscanf(n.c_str(), "radiance-ckpt-%lld-", &pid) == 1) && pid > 0 &&
+                    kill((pid_t)pid, 0) != 0 && errno == ESRCH)
+                    fs::remove(f.path(), ec);
+            }
         }
     }
     struct sigaction sa {};

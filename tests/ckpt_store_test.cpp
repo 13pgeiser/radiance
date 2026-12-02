@@ -10,6 +10,7 @@
 #include "rad_internal.h"
 
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -173,6 +175,42 @@ TEST(disk_mode_round_trip_single_and_multi_slot_byte_exact) {
 
     rad_stream_destroy(stream);
     store.close();
+}
+
+TEST(disk_mode_creates_visible_named_file_and_unlinks_on_close) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), 8192, 2), RAD_OK);
+
+    const std::string path = store.disk_path();
+    REQUIRE(!path.empty());
+
+    /* File name must follow radiance-ckpt-<PID>-<N>.bin inside td.path. */
+    const std::string fname = std::filesystem::path(path).filename().string();
+    const std::string expected_prefix =
+        "radiance-ckpt-" + std::to_string((long long)::getpid()) + "-";
+    CHECK(fname.rfind(expected_prefix, 0) == 0);
+    CHECK(fname.size() > expected_prefix.size() + 4);
+    CHECK(fname.substr(fname.size() - 4) == ".bin");
+
+    long long parsed_pid = 0;
+    unsigned long long parsed_seq = 0;
+    CHECK_EQ(std::sscanf(fname.c_str(), "radiance-ckpt-%lld-%llu.bin", &parsed_pid, &parsed_seq), 2);
+    CHECK_EQ(parsed_pid, (long long)::getpid());
+
+    /* Visible on the filesystem while open. */
+    struct stat st{};
+    REQUIRE_EQ(::stat(path.c_str(), &st), 0);
+    CHECK(S_ISREG(st.st_mode));
+
+    /* Cleanly unlinked on close(). */
+    store.close();
+    CHECK(store.disk_path().empty());
+    errno = 0;
+    CHECK_EQ(::stat(path.c_str(), &st), -1);
+    CHECK_EQ(errno, ENOENT);
 }
 
 TEST(disk_mode_large_slot_parallel_io_round_trip) {
