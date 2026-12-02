@@ -2153,6 +2153,16 @@ static const RadOperandSpec oRouterErnie[] = {
     { "logits", RAD_OPD_IN, 0 }, { "bias", RAD_OPD_WEIGHT, 0 },
     { "scale", RAD_OPD_WEIGHT, 0 }, { "ids", RAD_OPD_OUT, 0 }, { "weights", RAD_OPD_OUT, 0 }
 };
+static const RadParamSpec pRouterErnieScatter[] = { P_INT("M"), P_INT("n_expert"),
+    P_INTO("n_local"), P_INT("top_k"), P_INT("norm"), P_STR("dtype"), P_INTO("expert_base"),
+    P_STRO("protect") };
+static const RadOperandSpec oRouterErnieScatter[] = {
+    { "logits", RAD_OPD_IN, 0 },        { "bias", RAD_OPD_WEIGHT, 0 },
+    { "scale", RAD_OPD_WEIGHT, 0 },     { "ids", RAD_OPD_OUT, 0 },
+    { "weights", RAD_OPD_OUT, 0 },      { "sorted_tok", RAD_OPD_OUT, 0 },
+    { "expert_offset", RAD_OPD_OUT, 0 }, { "expert_count", RAD_OPD_OUT, 0 },
+    { "inverse", RAD_OPD_OUT, 1 }
+};
 /* router_sigmoid_topk and moe_scatter as one op, with `ids` named once, and the `fill` of an
  * ungated shared arm's gate with 1 as an optional output. */
 static const RadParamSpec pRouterSigmoidScatter[] = { P_INT("M"), P_INT("n_expert"),
@@ -4248,6 +4258,9 @@ static const RadOpSchema kSchemas[] = {
            "Single-group sigmoid routing; correction bias selects experts, original scores weight them."),
     SCHEMA("router_ernie_topk", pRouterErnie, oRouterErnie,
            "ERNIE-5.5 dual-sigmoid split-feature routing with correction bias, normalization, and per-expert F32 scales."),
+    SCHEMA("router_ernie_topk_scatter", pRouterErnieScatter, oRouterErnieScatter,
+           "`router_ernie_topk` then `moe_scatter` over its ids, in one launch; with `inverse` "
+           "the sort is `moe_scatter_inv`. Bounded by M * top_k <= 1024."),
     SCHEMA("router_sigmoid_topk_scatter", pRouterSigmoidScatter, oRouterSigmoidScatter,
            "`router_sigmoid_topk` then `moe_scatter` over its ids, in one launch, and with `gate` "
            "present the ungated shared arm's `fill` of its gate with 1; with `inverse` the sort is "
@@ -5819,6 +5832,10 @@ static const RadConstraint cRouterErnie[] = { C_GE("M", 1),        C_LE("M", 655
                                               C_GE("n_expert", 1), C_LE("n_expert", 512),
                                               C_GE("top_k", 1),    C_LE("top_k", 32),
                                               C_IN("dtype", "f32") };
+static const RadConstraint cRouterErnieScatter[] = { C_GE("M", 1),        C_LE("M", 1024),
+                                                     C_GE("n_expert", 1), C_LE("n_expert", 512),
+                                                     C_GE("top_k", 1),    C_LE("top_k", 32),
+                                                     C_IN("dtype", "f32") };
 static const RadConstraint cRouterSigmoidGroup[] = { C_GE("M", 1),        C_LE("M", 65535),
                                                      C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                      C_GE("top_k", 1),    C_LE("top_k", 32),
@@ -10281,6 +10298,15 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cRouterErnie), NOTUNE,
   nullptr, nullptr, r4d_rad_router_ernie_topk, nullptr, nullptr, nullptr,
   r4d_shape_router_ernie_topk },
+{ "router_ernie_topk_scatter_f32", "router_ernie_topk_scatter", "moe",
+  "ERNIE-5.5 dual-sigmoid split-feature routing and the stable counting sort in one launch",
+  "experts <=512, top_k<=32, M*top_k<=1024",
+  "f32 logits [M, 2*n_expert], f32 bias/scale [n_expert] and weights [M, k]; i32 ids, sorted slots, offsets and counts",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cRouterErnieScatter), NOTUNE,
+  nullptr, nullptr, r4d_rad_router_ernie_topk_scatter, nullptr, nullptr, nullptr,
+  r4d_shape_router_ernie_topk_scatter, nullptr,
+  /* `router_ernie_topk` + `moe_scatter` (r4d_fuse.cpp). */
+  r4d_fuse_router_ernie_topk_scatter },
 { "router_sigmoid_topk_scatter_f32", "router_sigmoid_topk_scatter", "moe",
   "sigmoid correction-bias routing, the stable counting sort and the ungated shared gate in one "
   "launch", "single group, experts <=512, top_k<=32, M*top_k<=1024",
@@ -12818,6 +12844,7 @@ extern "C" int rad_kernel_chain(int i) {
         "l2_clip_bf16", "attn_res_mix_bf16",
         "act_mul_bf16", "gemm_nt_f32_bf16",
         "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32", "router_ernie_topk_f32",
+        "router_ernie_topk_scatter_f32",
         "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
         "sconv_res_bf16", "sconv_res_add_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",

@@ -390,6 +390,50 @@ int router_body(const RadArgs* a, RadStream stream) {
                     lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0], (int)lg.shape[0],
                     (int)ne, (int)k, norm, factor);
 }
+template <int OWN>
+__device__ __forceinline__ int router_ernie_row(const float* logits, const float* bias,
+                                                const float* scale, int* ids, float* weights,
+                                                long lp, long bp, long sp, long ip, long wp,
+                                                int r, int ne, int k, int norm, int lane) {
+    float p[OWN];
+    unsigned long long key[OWN];
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i, s = e < ne ? e : 0;
+        const float l0 = logits[(long)r * lp + s];
+        const float l1 = logits[(long)r * lp + ne + s];
+        p[i] = 1.0f / (1.0f + expf(-l0)) + 1.0f / (1.0f + expf(-l1));
+        key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
+    }
+    unsigned long long below = ~0ull, mine = 0;
+    for (int j = 0; j < k; ++j) {
+        unsigned long long best = 0;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const unsigned long long c = key[i] < below ? key[i] : 0ull;
+            best = c > best ? c : best;
+        }
+        best = router_wave_max(best);
+        if (lane == j) mine = best;
+        below = best;
+    }
+    const int e = mine ? (int)~(uint32_t)mine : 0;
+    float chosen = 0;
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const float v = __shfl(p[i], e & 31, 32);
+        if ((e >> 5) == i) chosen = v;
+    }
+    float total = 0;
+    for (int j = 0; j < k; ++j)
+        total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+    if (lane < k) {
+        const float base = norm ? chosen / (total + 1e-20f) : chosen;
+        ids[(long)r * ip + lane] = e;
+        weights[(long)r * wp + lane] = base * scale[(long)e * sp];
+    }
+    return e;
+}
 template <int OWN, class CH>
 __global__ void __launch_bounds__(128)
     router_ernie_wave_kernel(const float* logits, const float* bias, const float* scale, int* ids,
@@ -397,54 +441,40 @@ __global__ void __launch_bounds__(128)
                              int ne, int k, int norm) {
     if (CH::on) r4d_chain_wait();
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (r < m) {
-        float p[OWN];
-        unsigned long long key[OWN];
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) {
-            const int e = lane + 32 * i, s = e < ne ? e : 0;
-            const float l0 = logits[(long)r * lp + s];
-            const float l1 = logits[(long)r * lp + ne + s];
-            p[i] = 1.0f / (1.0f + expf(-l0)) + 1.0f / (1.0f + expf(-l1));
-            key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
-        }
-        unsigned long long below = ~0ull, mine = 0;
-        for (int j = 0; j < k; ++j) {
-            unsigned long long best = 0;
-#pragma unroll
-            for (int i = 0; i < OWN; ++i) {
-                const unsigned long long c = key[i] < below ? key[i] : 0ull;
-                best = c > best ? c : best;
-            }
-            best = router_wave_max(best);
-            if (lane == j) mine = best;
-            below = best;
-        }
-        const int e = mine ? (int)~(uint32_t)mine : 0;
-        float chosen = 0;
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) {
-            const float v = __shfl(p[i], e & 31, 32);
-            if ((e >> 5) == i) chosen = v;
-        }
-        float total = 0;
-        for (int j = 0; j < k; ++j)
-            total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
-        if (lane < k) {
-            const float base = norm ? chosen / (total + 1e-20f) : chosen;
-            ids[(long)r * ip + lane] = e;
-            weights[(long)r * wp + lane] = base * scale[(long)e * sp];
-        }
-    }
+    if (r < m)
+        (void)router_ernie_row<OWN>(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp, r, ne,
+                                    k, norm, lane);
     if (CH::on) r4d_chain_done();
 }
-template <class CH>
-__global__ void __launch_bounds__(256)
-    router_ernie_block_kernel(const float* logits, const float* bias, const float* scale, int* ids,
-                              float* weights, long lp, long bp, long sp, long ip, long wp, int ne,
-                              int k, int norm) {
+// router_ernie_topk then moe_scatter over its ids in one workgroup (M * top_k <= 1024).
+template <int OWN, uint32_t NW, bool INV, class CH = R4dUnchained>
+__global__ void __launch_bounds__(NW * 32)
+    router_ernie_scatter_kernel(const float* logits, const float* bias, const float* scale,
+                                int* ids, float* weights, int32_t* sorted, int32_t* off,
+                                int32_t* cnt, int32_t* inv, long lp, long bp, long sp, long ip,
+                                long wp, int m, int ne, int n_local, int k, int norm, int base,
+                                r4d_moesort::Protect prot) {
     if (CH::on) r4d_chain_wait();
-    const int r = (int)blockIdx.x, tid = (int)threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    __shared__ r4d_moesort::ScatterLds<NW> sl;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
+    for (int r = wave; r < m; r += (int)NW) {
+        const int e = router_ernie_row<OWN>(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp,
+                                            r, ne, k, norm, lane) -
+                      base;
+        if (lane < k)
+            sl.e[r * k + lane] =
+                e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+    }
+    lds_barrier();
+    r4d_moesort::scatter_small_place<NW, INV>(sorted, off, cnt, (uint32_t)(m * k),
+                                              (uint32_t)n_local, sl, inv);
+    if (CH::on) r4d_chain_done();
+}
+__device__ __forceinline__ int router_ernie_block_row(
+    const float* logits, const float* bias, const float* scale, int* ids, float* weights, long lp,
+    long bp, long sp, long ip, long wp, int r, int ne, int k, int norm, int tid, int lane,
+    int wid, unsigned long long (*s_best)[8], float* s_chosen) {
     const int e0 = tid, e1 = tid + 256;
     const int s0 = e0 < ne ? e0 : 0, s1 = e1 < ne ? e1 : 0;
     const float l00 = logits[(long)r * lp + s0];
@@ -456,8 +486,6 @@ __global__ void __launch_bounds__(256)
     const float p1 = 1.0f / (1.0f + expf(-l10)) + 1.0f / (1.0f + expf(-l11));
     const unsigned long long key1 = e1 < ne ? router_rank_key(p1 + bias[(long)s1 * bp], e1) : 0ull;
 
-    __shared__ unsigned long long s_best[32][8];
-    __shared__ float s_chosen[32];
     unsigned long long below = ~0ull;
     int mine_e = 0;
     for (int j = 0; j < k; ++j) {
@@ -485,6 +513,46 @@ __global__ void __launch_bounds__(256)
             weights[(long)r * wp + tid] = base * scale[(long)mine_e * sp];
         }
     }
+    return mine_e;
+}
+template <class CH>
+__global__ void __launch_bounds__(256)
+    router_ernie_block_kernel(const float* logits, const float* bias, const float* scale, int* ids,
+                              float* weights, long lp, long bp, long sp, long ip, long wp, int ne,
+                              int k, int norm) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ unsigned long long s_best[32][8];
+    __shared__ float s_chosen[32];
+    const int r = (int)blockIdx.x, tid = (int)threadIdx.x;
+    (void)router_ernie_block_row(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp, r, ne, k,
+                                 norm, tid, tid & 31, tid >> 5, s_best, s_chosen);
+    if (CH::on) r4d_chain_done();
+}
+// Collaborative single-row ERNIE router + scatter in one 256-thread workgroup (2 experts/thread).
+template <bool INV, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256)
+    router_ernie_block_scatter_kernel(const float* logits, const float* bias, const float* scale,
+                                      int* ids, float* weights, int32_t* sorted, int32_t* off,
+                                      int32_t* cnt, int32_t* inv, long lp, long bp, long sp,
+                                      long ip, long wp, int ne, int n_local, int k, int norm,
+                                      int base, r4d_moesort::Protect prot) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ r4d_moesort::ScatterLds<8u> sl;
+    __shared__ unsigned long long s_best[32][8];
+    __shared__ float s_chosen[32];
+    const int tid = (int)threadIdx.x;
+    for (int e = tid; e < n_local; e += 256) sl.cnt[e] = 0;
+    const int mine_e =
+        router_ernie_block_row(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp, 0, ne, k,
+                               norm, tid, tid & 31, tid >> 5, s_best, s_chosen) -
+        base;
+    if (tid < k)
+        sl.e[tid] =
+            mine_e >= 0 && mine_e < n_local ? r4d_moesort::sort_place(mine_e, (uint32_t)n_local, prot)
+                                            : -1;
+    lds_barrier();
+    r4d_moesort::scatter_small_place<8u, INV>(sorted, off, cnt, (uint32_t)k, (uint32_t)n_local, sl,
+                                              inv);
     if (CH::on) r4d_chain_done();
 }
 int router_ernie_body(const RadArgs* a, RadStream stream) {
@@ -625,6 +693,79 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
 #undef R4D_RSS
 #undef R4D_RSS_I
 }
+int router_ernie_scatter_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 8) return RAD_E_INVAL;
+    const auto &lg = a->t[0], &bias = a->t[1], &sc = a->t[2], &ids = a->t[3], &w = a->t[4];
+    const RadTensor *sorted = &a->t[5], *off = &a->t[6], *cnt = &a->t[7];
+    const RadTensor* inv = a->n_t > 8 ? r4d_opt(a, 8) : nullptr;
+    const long ne = r4d_geti_or(a, "n_expert", 0), k = r4d_geti_or(a, "top_k", 0);
+    const long nl = r4d_geti_or(a, "n_local", ne), base = r4d_geti_or(a, "expert_base", 0);
+    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || sc.dtype != RAD_F32 ||
+        ids.dtype != RAD_I32 || w.dtype != RAD_F32 || sorted->dtype != RAD_I32 ||
+        off->dtype != RAD_I32 || cnt->dtype != RAD_I32 || (inv && inv->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !lg.data || !bias.data || !sc.data ||
+        !ids.data || !w.data || !sorted->data || !off->data || !cnt->data || lg.rank != 2 ||
+        lg.shape[0] < 1 || lg.shape[1] != 2 * ne || bias.rank != 1 || bias.shape[0] != ne ||
+        sc.rank != 1 || sc.shape[0] != ne || ids.rank != 2 || w.rank != 2 ||
+        ids.shape[0] != lg.shape[0] || w.shape[0] != lg.shape[0] || ids.shape[1] != k ||
+        w.shape[1] != k || lg.stride[1] != 1 || ids.stride[1] != 1 || w.stride[1] != 1 ||
+        lg.stride[0] < 2 * ne || ids.stride[0] < k || w.stride[0] < k || bias.stride[0] < 1 ||
+        sc.stride[0] < 1)
+        return RAD_E_SHAPE;
+    const long m = lg.shape[0], T = m * k;
+    if (T > (long)r4d_moesort::kScatterSmall || nl < 1 || nl > ne || base < 0 || base + nl > ne ||
+        !r4d_contig(sorted) || !r4d_contig(off) || !r4d_contig(cnt) || r4d_numel(sorted) < T ||
+        r4d_numel(off) < nl + 1 || r4d_numel(cnt) < nl ||
+        (inv && (!r4d_contig(inv) || r4d_numel(inv) < T)))
+        return RAD_E_SHAPE;
+    r4d_moesort::Protect prot;
+    const int prc = r4d_moesort::protect_of(a, nl, &prot);
+    if (prc != RAD_OK) return prc;
+    const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const int nw = m <= 8 ? 8 : m <= 16 ? 16 : 32;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    if (m == 1) {
+#define R4D_REBS(INV)                                                                              \
+    return R4D_EMIT(stream,                                                                        \
+                    (chain ? router_ernie_block_scatter_kernel<INV, r4dchain>                      \
+                           : router_ernie_block_scatter_kernel<INV, R4dUnchained>),                \
+                    dim3(1), dim3(256), 0, (const float*)lg.data, (const float*)bias.data,         \
+                    (const float*)sc.data, (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, \
+                    (int32_t*)off->data, (int32_t*)cnt->data,                                      \
+                    inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
+                    sc.stride[0], ids.stride[0], w.stride[0], (int)ne, (int)nl, (int)k, norm,      \
+                    (int)base, prot)
+        if (inv) R4D_REBS(true);
+        R4D_REBS(false);
+#undef R4D_REBS
+    }
+#define R4D_RES_I(OWN, NW, INV)                                                                    \
+    return R4D_EMIT(stream,                                                                        \
+                    (chain ? router_ernie_scatter_kernel<OWN, NW, INV, r4dchain>                   \
+                           : router_ernie_scatter_kernel<OWN, NW, INV, R4dUnchained>),             \
+                    dim3(1), dim3((NW) * 32), 0, (const float*)lg.data, (const float*)bias.data,   \
+                    (const float*)sc.data, (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, \
+                    (int32_t*)off->data, (int32_t*)cnt->data,                                      \
+                    inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
+                    sc.stride[0], ids.stride[0], w.stride[0], (int)m, (int)ne, (int)nl, (int)k,    \
+                    norm, (int)base, prot)
+#define R4D_RES(OWN, NW)                                                                           \
+    do {                                                                                           \
+        if (inv) R4D_RES_I(OWN, NW, true);                                                         \
+        R4D_RES_I(OWN, NW, false);                                                                 \
+    } while (0)
+    if (ne <= 9 * 32) {
+        if (nw == 8) R4D_RES(9, 8u);
+        if (nw == 16) R4D_RES(9, 16u);
+        R4D_RES(9, 32u);
+    }
+    if (nw == 8) R4D_RES(16, 8u);
+    if (nw == 16) R4D_RES(16, 16u);
+    R4D_RES(16, 32u);
+#undef R4D_RES
+#undef R4D_RES_I
+}
 __global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
                                       float limit) {
     const long r = blockIdx.x;
@@ -747,6 +888,9 @@ extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
 }
 extern "C" int r4d_rad_router_ernie_topk(const RadArgs* a, RadStream stream) {
     return router_ernie_body(a, stream);
+}
+extern "C" int r4d_rad_router_ernie_topk_scatter(const RadArgs* a, RadStream stream) {
+    return router_ernie_scatter_body(a, stream);
 }
 extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {
     return router_scatter_body(a, stream);

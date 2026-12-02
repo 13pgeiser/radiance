@@ -731,6 +731,24 @@ extern "C" int r4d_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p,
                              opd((uint32_t)RAD_I32, M * k) };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_router_ernie_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    const int64_t nl = pi(p, n_p, "n_local", ne);
+    if (ne <= 0 || ne > 512 || k <= 0 || k > ne || nl <= 0 || nl > ne || M * k > 1024)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, 2 * ne),
+                             opd((uint32_t)RAD_F32, ne),
+                             opd((uint32_t)RAD_F32, ne),
+                             opd_idx(M, k, ne),
+                             opd(D, M, k),
+                             opd((uint32_t)RAD_I32, M * k),
+                             opd((uint32_t)RAD_I32, nl + 1),
+                             opd((uint32_t)RAD_I32, nl),
+                             opd((uint32_t)RAD_I32, M * k) };
+    R4D_PICK(l);
+}
 extern "C" int r4d_shape_dsa_pool(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), ratio = pi(p, n_p, "ratio");
     const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M * ratio, 2 * n),

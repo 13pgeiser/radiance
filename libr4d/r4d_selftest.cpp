@@ -24655,6 +24655,117 @@ static void moefuse_router(const Plugin& pl, int64_t rows, int mode, int iters,
               same);
 }
 
+/* router_ernie_topk_scatter against router_ernie_topk and moe_scatter at ERNIE-5.5's shape
+ * (512 experts, top 10, split-feature f32 logits, f32 bias and per-expert scale). `mode` 0
+ * random ranks, 1 tied ranks, 2 NaN rows, plus EP slice and inverse checks. */
+static void moefuse_ernie_router(const Plugin& pl, int64_t rows, int mode, int iters,
+                                 bool slice = false, bool inverse = false) {
+    const bool check = iters < 0;
+    if (iters == 0) iters = 200;
+    const char* what = "router_ernie_topk_scatter_f32";
+    const RadKernelInfo* fr = find(pl, what);
+    const RadKernelInfo* sr = find(pl, "router_ernie_topk_f32");
+    const RadKernelInfo* sc = find(pl, inverse ? "moe_scatter_inv_i32" : "moe_scatter_i32");
+    if (!fr || !sr || !sc) { ok(what, false, "a row is absent"); return; }
+    const int64_t ne = 512, k = 10, slots = rows * k;
+    const int64_t nl = slice ? 172 : ne, base = slice ? 172 : 0;
+    if (rows < 1 || slots > 1024) {
+        std::printf("  ernie router at M=%lld: past the sort's one workgroup (M <= 102); the "
+                    "separate launches serve\n", (long long)rows);
+        return;
+    }
+    std::vector<float> lg((size_t)(rows * 2 * ne)), bv((size_t)ne), sv((size_t)ne);
+    for (size_t i = 0; i < lg.size(); ++i) {
+        const int u = (int)(st_mix32((uint32_t)i * 7u + 13u + (uint32_t)rows) % 2001) - 1000;
+        lg[i] = mode == 1 ? (float)(u % 8) * 0.5f : (float)u / 200;
+    }
+    for (size_t i = 0; i < bv.size(); ++i) {
+        const int u = (int)(st_mix32((uint32_t)i * 3u + 101u) % 2001) - 1000;
+        bv[i] = mode == 1 ? (float)(u % 5) * 0.125f : (float)u / 2000;
+        sv[i] = 0.5f + (float)(st_mix32((uint32_t)i * 11u + 29u) % 1000) / 500.0f;
+    }
+    if (mode == 2)
+        for (int64_t r = 0; r < rows; r += 2) {
+            for (int64_t e = 0; e < 2 * ne; ++e) lg[(size_t)(r * 2 * ne + e)] = NAN;
+            for (int64_t j = 0; j < r % 5; ++j) {
+                const int64_t pick = (int64_t)(st_mix32((uint32_t)(r * 31 + j)) % (uint32_t)ne);
+                lg[(size_t)(r * 2 * ne + pick)] = 0.25f * (float)j;
+                lg[(size_t)(r * 2 * ne + ne + pick)] = 0.125f * (float)j;
+            }
+        }
+    const int n_out = inverse ? 6 : 5;
+    const size_t sz[6] = { (size_t)slots * 4 + 64, (size_t)slots * 4 + 64, (size_t)slots * 4 + 64,
+                           (size_t)(nl + 1) * 4 + 64, (size_t)nl * 4 + 64,
+                           (size_t)slots * 4 + 64 };
+    void* d_l = dalloc(lg.size() * 4);
+    void* d_b = dalloc(bv.size() * 4);
+    void* d_s = dalloc(sv.size() * 4);
+    void* o[2][6];
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 6; ++j) o[f][j] = dalloc(sz[j]);
+    if (!d_l || !d_b || !d_s) { ok(what, false, "allocation failed"); return; }
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 6; ++j)
+        if (!o[f][j]) { ok(what, false, "allocation failed"); return; }
+    st_memcpy(d_l, lg.data(), lg.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_b, bv.data(), bv.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_s, sv.data(), sv.size() * 4, hipMemcpyHostToDevice);
+    auto opds = [&](int f) {
+        return std::vector<RadTensor>{
+            T(d_l, RAD_F32, { rows, 2 * ne }), T(d_b, RAD_F32, { ne }), T(d_s, RAD_F32, { ne }),
+            T(o[f][0], RAD_I32, { rows, k }), T(o[f][1], RAD_F32, { rows, k }),
+            T(o[f][2], RAD_I32, { slots }), T(o[f][3], RAD_I32, { nl + 1 }),
+            T(o[f][4], RAD_I32, { nl }), T(o[f][5], RAD_I32, { slots }) };
+    };
+    std::vector<RadTensor> ch = opds(0), fu = opds(1);
+    if (!inverse) fu.pop_back();
+    std::vector<RadTensor> t_sel(ch.begin(), ch.begin() + 5);
+    std::vector<RadTensor> t_sort = { ch[3], ch[5], ch[6], ch[7] };
+    if (inverse) t_sort.push_back(ch[8]);
+    const char* prot = slice ? "3,71,170" : nullptr;
+    std::vector<RadParam> p_sel = { PI("M", rows), PI("n_expert", ne), PI("top_k", k), PI("norm", 1),
+                                    PS("dtype", "f32") };
+    std::vector<RadParam> p_sort = { PI("M", rows), PI("n_expert", nl), PI("top_k", k),
+                                     PI("expert_base", base) };
+    std::vector<RadParam> p_fu = { PI("M", rows), PI("n_expert", ne), PI("n_local", nl),
+                                   PI("top_k", k), PI("norm", 1), PS("dtype", "f32"),
+                                   PI("expert_base", base) };
+    if (prot) {
+        p_sort.push_back(PS("protect", prot));
+        p_fu.push_back(PS("protect", prot));
+    }
+    auto args = [](std::vector<RadTensor>& t, std::vector<RadParam>& p) {
+        RadArgs a{};
+        a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
+        return a;
+    };
+    RadArgs a_sel = args(t_sel, p_sel), a_sort = args(t_sort, p_sort), a_fu = args(fu, p_fu);
+    auto chain = [&]() {
+        int rc = sr->launch(&a_sel, nullptr);
+        if (rc == RAD_OK) rc = sc->launch(&a_sort, nullptr);
+        return rc;
+    };
+    auto fused = [&]() { return fr->launch(&a_fu, nullptr); };
+    for (int f = 0; f < 2; ++f) for (int j = 0; j < 6; ++j) st_memset(o[f][j], 0xa5, sz[j]);
+    const int orc = chain(), nrc = fused();
+    const bool ran = orc == RAD_OK && nrc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+    bool same = ran;
+    int first = -1;
+    for (int j = 0; j < n_out && ran; ++j)
+        if (fetch_bytes(o[0][j], sz[j]) != fetch_bytes(o[1][j], sz[j])) { same = false; if (first < 0) first = j; }
+    static const char* const kOut[6] = { "ids", "weights", "sorted", "offsets", "counts", "inverse" };
+    if (check) {
+        ok(fmt("router_ernie_topk_scatter at M=%lld%s%s%s: byte-identical to selection + sort",
+               (long long)rows, slice ? ", EP+protect" : "",
+               mode == 1 ? ", tied ranks" : mode == 2 ? ", NaN rows" : "",
+               inverse ? ", with inverse" : "").c_str(), same,
+           !ran ? fmt("rc %d / %d", orc, nrc) : same ? "" : fmt("%s differ", kOut[first]));
+        return;
+    }
+    if (!ran) { std::printf("--perfmoefuse: ernie router launch failed (rc %d / %d)\n", orc, nrc); return; }
+    const double us_old = st_time_us([&](int) { chain(); }, iters, nullptr);
+    const double us_new = st_time_us([&](int) { fused(); }, iters, nullptr);
+    fuse_line(slice ? "ernie router + EP scatter" : "ernie router + scatter", us_old, us_new, same);
+}
+
 /* moe_scatter_inv and moe_gather_inv against moe_scatter and moe_gather at GLM's shape (288 experts,
  * top 8, 4096 wide, f32 routing weights, the ungated shared arm folded in): the sort's three outputs,
  * the inverse against the table built from `sorted`, and the gathered rows, byte for byte. Each row
@@ -24774,6 +24885,7 @@ static void moefuse_perf(const Plugin& pl, int64_t rows, int iters) {
                            : "warm (back to back, mean)", iters);
     moefuse_router(pl, rows, 0, iters);
     moefuse_router(pl, rows, 0, iters, true);
+    moefuse_ernie_router(pl, rows, 0, iters, true);
     moefuse_gather(pl, rows, false, iters);
 }
 
@@ -40146,6 +40258,11 @@ static void device_phase(const Plugin& pl) {
         for (int64_t rows : { 1, 6, 8, 24, 33, 48, 128 })
             for (int mode : { 0, 1, 2 }) moefuse_router(pl, rows, mode, -1);
         for (int64_t rows : { 1, 48, 128 }) moefuse_router(pl, rows, 2, -1, true);
+    }
+    if (sel("router_ernie_topk_scatter_f32")) {
+        for (int64_t rows : { 1, 8, 14, 33, 102 })
+            for (int mode : { 0, 1, 2 }) moefuse_ernie_router(pl, rows, mode, -1, rows == 8);
+        for (int64_t rows : { 1, 8, 102 }) moefuse_ernie_router(pl, rows, 2, -1, true, true);
     }
     if (sel("moe_scatter_inv_i32") || sel("moe_gather_inv_bf16")) {
         /* 512 slots is moe_gather's self-scan bound, 1024 the sort's one workgroup. */
