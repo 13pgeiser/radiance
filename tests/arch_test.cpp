@@ -3131,6 +3131,233 @@ TEST(flashnext_trellis_gate_and_codebook_down_use_separate_activation_formats) {
     }
 }
 
+/* A BF16 trunk paired with IQR experts emits unrotated int8 codes from HyperConn for the routed
+ * expert arm without disturbing FP8-mode or unrotated/rotated INT8 trunks or rotated MTP blocks. */
+TEST(qwen4exp_bf16_trunk_iqr_bridge_preserves_fp8_and_int8_trunks) {
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U5, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[t].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+
+    RadEncoding tq4 = tq;
+    tq4.plane[0].dtype = RAD_U4;
+
+    RadEncoding w5{};
+    rad_enc_clear(&w5);
+    rad_enc_copy_str(w5.scheme, "affine");
+    rad_enc_add_plane(&w5, "codes", RAD_U5, 1, 1);
+    rad_enc_add_plane(&w5, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&w5, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&w5, "table", RAD_F32, 1, 32);
+    rad_enc_copy_str(w5.transform, "fwht128");
+
+    RadEncoding w4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    rad_enc_copy_str(w4.transform, "fwht128");
+
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    const RadEncoding i8_plain = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadEncoding i8_rot = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_rot.transform, "fwht128");
+    const RadEncoding fp8_mix = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    REQUIRE(rad_enc_valid(&tq) && rad_enc_valid(&tq4) && rad_enc_valid(&w5) &&
+            rad_enc_valid(&w4) && rad_enc_valid(&i8_plain) && rad_enc_valid(&i8_rot) &&
+            rad_enc_valid(&u2));
+
+    auto has_op_for_weight = [](const RadBuilder& b, const char* op_name, const char* w_substr) {
+        for (const RecOp& o : b.ops) {
+            if (o.op != op_name) continue;
+            for (rad_weight wi : o.w) {
+                if (!wi) continue;
+                const RecWeight& rw = b.weights[(size_t)wi - 1];
+                if (rw.name.find(w_substr) != std::string::npos) return true;
+            }
+        }
+        return false;
+    };
+    auto issued = [](const RadCtx& ctx, rad_op op) {
+        for (const RecIssue& is : ctx.issues)
+            if (is.op == op) return true;
+        return false;
+    };
+
+    /* 1. BF16 trunk + U5/W5NL IQR experts + W4 MTP routed experts + U4 rotated MTP dense linears
+     *    (blk.8 since qwen4exp_meta has 8 layers) + plain BF16 protected experts. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 2);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b;
+        b.encs = {
+            { "blk.1.ffn_gate_up_exps.3.weight", plain },
+            { "blk.1.ffn_down_exps.3.weight", plain },
+            { "blk.1.ffn_gate_up_exps.10.weight", plain },
+            { "blk.1.ffn_down_exps.10.weight", plain },
+            { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+            { "ffn_gate_up_exps", tq }, { "ffn_down_exps", w5 },
+            { "blk.8.attn_qg", tq4 }, { "blk.8.attn_k", tq4 },
+            { "blk.8.attn_v", tq4 }, { "blk.8.ffn_gate_up_shexp", tq4 },
+            { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix },
+            { "draft_head", u2 },
+            { "weight", plain },
+        };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.trunk_bf16);
+        CHECK(!m.trunk_i8);
+        CHECK(!m.trunk_rot);
+        CHECK_EQ(m.hccfg.codes_i8, 1);
+        CHECK(m.arm8);
+        CHECK(m.a_x.q8 != 0 && m.a_x.q8_fed && !m.a_x.q8_rot);
+        CHECK(m.a_hr.q8 != 0 && m.a_hr.q8_fed && m.a_hr.q8_rot);
+        CHECK_EQ(m.layers[0].mlp.fmt[0], 11);
+        CHECK_EQ(m.layers[0].mlp.fmt[1], 7);
+        CHECK_EQ(m.mtp.mlp.fmt[0], 2);
+        CHECK_EQ(m.mtp.mlp.fmt[1], 2);
+        CHECK(has_op_for_weight(b, "gemm_nt", "blk.0.ssm_inz.weight"));
+        CHECK(has_op_for_weight(b, "gemm_nt", "blk.3.attn_qg.weight"));
+        CHECK(has_op_for_weight(b, "gemm_nt_q", "blk.8.attn_qg.weight"));
+        CHECK(has_op_for_weight(b, "gemm_nt_q", "blk.8.ffn_gate_up_shexp.weight"));
+        CHECK(m.mtp.attn.qg.op_q != 0 && m.mtp.mlp.sh_gate_up.op_q != 0);
+        CHECK(count_op(b, "had_quant_act_i8g") > 0);
+
+        auto km = kit(b, {}, { 2 }, 4);
+        RadCtx run_trunk{ .b = &b, .batch = &km->b, .rank = 0, .world = 2 };
+        qwen4exp_fp8::step(&run_trunk, &km->b);
+        CHECK(run_trunk.step_fail.empty());
+        CHECK(lint_step(b, {&run_trunk}).empty());
+
+        km->b.phase = RAD_PHASE_DECODE;
+        km->out = { 0, 1 };
+        km->b.out_ids = km->out.data();
+        km->b.n_out = 2;
+        km->dout = { 1 };
+        km->b.draft_out_ids = km->dout.data();
+        km->b.n_draft_out = 1;
+        km->b.draft_pass = -1;
+        RadCtx run_hist{ .b = &b, .batch = &km->b, .rank = 0, .world = 2 };
+        qwen4exp_fp8::step(&run_hist, &km->b);
+        CHECK(run_hist.step_fail.empty());
+        CHECK(issued(run_hist, m.mtp.attn.qg.op_q));
+        CHECK(issued(run_hist, m.mtp.mlp.sh_gate_up.op_q));
+        auto kr = kit(b, {}, { 1 }, 6);
+        kr->b.phase = RAD_PHASE_DECODE;
+        kr->b.draft_pass = 2;
+        kr->b.n_draft_out = 0;
+        RadCtx run_round{ .b = &b, .batch = &kr->b, .rank = 0, .world = 2 };
+        qwen4exp_fp8::step(&run_round, &kr->b);
+        CHECK(run_round.step_fail.empty());
+        CHECK(issued(run_round, m.mtp.attn.qg.op_q));
+        CHECK(issued(run_round, m.mtp.mlp.sh_gate_up.op_q));
+        const auto lint_mtp = lint_step(b, {&run_trunk, &run_hist, &run_round});
+        for (const std::string& prob : lint_mtp) std::fprintf(stderr, "MTP lint: %s\n", prob.c_str());
+        CHECK(lint_mtp.empty());
+    }
+
+    /* 2. Unknown-trunk / FP8-fallback fixture preserves E4M3 codes (`codes_i8 == 0`) with W4
+     *    experts and hits IQR refusal (`RAD_E_UNSUPPORTED`) without switching `codes_i8` on. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 1);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b_ok;
+        b_ok.encs = { { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+                      { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 },
+                      { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+                      { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 } };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b_ok, &meta, &c), RAD_OK);
+        const auto& m_ok = qwen4exp_fp8::g_model[0];
+        CHECK(!m_ok.trunk_bf16);
+        CHECK(!m_ok.trunk_i8);
+        CHECK_EQ(m_ok.hccfg.codes_i8, 0);
+        CHECK(!m_ok.arm8);
+        CHECK_EQ(m_ok.a_x.q8, (rad_buf)0);
+
+        RadBuilder b_bad;
+        b_bad.encs = { { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+                       { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq },
+                       { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+                       { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 } };
+        const int rc_bad = stderr_of_rc([&] { return qwen4exp_fp8::declare(&b_bad, &meta, &c); });
+        CHECK_EQ(rc_bad, RAD_E_UNSUPPORTED);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].hccfg.codes_i8, 0);
+    }
+
+    /* 3. Unrotated INT8 trunk + IQR experts preserves `codes_i8 == 1`, `arm8`, and unrotated MTP. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 2);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b;
+        b.encs = {
+            { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+            { "ffn_gate_up_exps", tq }, { "ffn_down_exps", w5 },
+            { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+            { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 },
+            { "output.weight", plain },
+            { "ple_", plain },
+            { "weight", i8_plain },
+        };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.trunk_i8);
+        CHECK(!m.trunk_bf16);
+        CHECK(!m.trunk_rot);
+        CHECK_EQ(m.hccfg.codes_i8, 1);
+        CHECK(m.arm8);
+        CHECK(m.a_x.q8_fed && !m.a_x.q8_rot);
+        CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+        auto k = kit(b, { 1 }, {});
+        RadCtx run{}; run.b = &b; run.batch = &k->b;
+        qwen4exp_fp8::step(&run, &k->b);
+        CHECK(run.step_fail.empty());
+        CHECK(lint_step(b, {&run}).empty());
+    }
+
+    /* 4. Rotated INT8 trunk + IQR experts + rotated MTP stays unchanged. */
+    {
+        RadModelMeta meta = qwen4exp_meta();
+        RadBuildCtx c = build_ctx(0, 2);
+        c.max_tok = 64; c.max_seqs = 2; c.max_spec = 3; c.max_ctx = 4096;
+        RadBuilder b;
+        b.encs = {
+            { "blk.8.ffn_gate_up_exps", w4 }, { "blk.8.ffn_down_exps", w4 },
+            { "ffn_gate_up_exps", tq }, { "ffn_down_exps", w5 },
+            { "blk.8.attn_qg", tq4 }, { "blk.8.attn_k", tq4 },
+            { "blk.8.attn_v", tq4 }, { "blk.8.ffn_gate_up_shexp", tq4 },
+            { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix },
+            { "fc_hidden", fp8_mix }, { "fc_embedding", fp8_mix }, { "draft_head", u2 },
+            { "output.weight", plain },
+            { "ple_", plain },
+            { "weight", i8_rot },
+        };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.trunk_i8);
+        CHECK(!m.trunk_bf16);
+        CHECK(m.trunk_rot);
+        CHECK_EQ(m.hccfg.codes_i8, 1);
+        CHECK(m.arm8);
+        CHECK(m.a_x.q8_fed && m.a_x.q8_rot);
+        CHECK_EQ(m.layers[0].gdn.in.op_q, (rad_op)0);
+        CHECK_EQ(m.layers[3].attn.qg.op_q, (rad_op)0);
+        CHECK_EQ(m.mtp.attn.qg.op_q, (rad_op)0);
+        CHECK_EQ(m.mtp.mlp.sh_gate_up.op_q, (rad_op)0);
+        auto k = kit(b, { 1 }, {});
+        RadCtx run{}; run.b = &b; run.batch = &k->b;
+        qwen4exp_fp8::step(&run, &k->b);
+        CHECK(run.step_fail.empty());
+        CHECK(lint_step(b, {&run}).empty());
+    }
+}
+
 /* The MTP-only expert tap must see history rows even in chunks that would ordinarily
  * store only KV. When round 1 is needed it selects after, not before, the routed block. */
 TEST(flashnext_mtp_calibration_runs_the_history_rows_through_the_experts) {

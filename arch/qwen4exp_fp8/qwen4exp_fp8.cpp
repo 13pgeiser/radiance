@@ -165,6 +165,7 @@ struct Model {
     /* The trunk's linears are int8 (LinearQ::i8), as read from the first delta-net layer's input
      * projection before the activation buffers are declared. */
     bool           trunk_i8 = false;
+    bool           trunk_bf16 = false;
     /* The trunk's int8 linears are stored rotated (i8a8h), read from the same weight: every
      * reader of the block input then takes the rotated codes the connections write. */
     bool           trunk_rot = false;
@@ -800,9 +801,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * readers take had_quant_act_i8g's codes, one scale a 128 of K as the connections
              * write them. */
             RadEncoding enc{};
-            m.trunk_rot = m.trunk_i8 &&
-                          weight_enc(b, nm.f("blk.%lld.ssm_inz.weight", (long long)l), &enc) &&
-                          (linear_is_w8h(enc) || linear_is_wnh(enc));
+            const bool enc_known = weight_enc(b, nm.f("blk.%lld.ssm_inz.weight", (long long)l), &enc);
+            m.trunk_bf16 = g.w_bf16 ||
+                           (enc_known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+                            enc.plane[0].dtype == RAD_BF16);
+            m.trunk_rot = m.trunk_i8 && enc_known && (linear_is_w8h(enc) || linear_is_wnh(enc));
             if (m.trunk_rot && linear_w8h_group(enc) != RAD_SCALE_GROUP) {
                 fprintf(stderr, "radiance: qwen4exp: the trunk's rotated int8 linears keep a scale "
                                 "a %lld of K; the connections write the block input's codes at one "
@@ -868,7 +871,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
     if (m.span_on) m.hccfg.read_rows = m.piece_rows;
-    RAD_ARCH_TRY(m.a_x.declare_qs(b, nm, g, "x", g.n_embd, 0, m.trunk_i8));
+    const bool iqr_bf16_bridge = m.trunk_bf16 && m.moecfg.expert_iqr;
+    RAD_ARCH_TRY(m.a_x.declare_qs(b, nm, g, "x", g.n_embd, 0, m.trunk_i8 || iqr_bf16_bridge));
     /* The connections write int8 codes themselves when every reader of their codes is an int8
      * linear: the trunk's are, and the routed experts then read the rotated copy or the bf16
      * plane. When experts read the plain E4M3 codes, the connections keep those and the int8
@@ -880,7 +884,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * ones do not: under them the connections keep E4M3 codes, as for unrotated experts. */
     const bool exp8 = m.moecfg.expert_rot && !m.moecfg.expert_w5 && !m.moecfg.expert_w6 &&
                       (!m.moecfg.expert_nl || m.moecfg.expert_g64);
-    m.hccfg.codes_i8 = (m.trunk_i8 && (exp8 || m.moecfg.expert_bf16)) ? 1 : 0;
+    m.hccfg.codes_i8 = ((m.trunk_i8 || iqr_bf16_bridge) && (exp8 || m.moecfg.expert_bf16)) ? 1 : 0;
     m.a_x.q8_fed     = m.hccfg.codes_i8 != 0;
     m.arm8           = m.hccfg.codes_i8 != 0 && exp8;
     /* A rotated trunk and the routed experts read one pair: the connections write the block
@@ -1534,6 +1538,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * they must survive the round that produced them. */
         tw.attn = aw; tw.attn.x = m.b_mtp_hw;
         tw.mlp  = mw; tw.mlp.x  = m.b_mtp_hw;
+        /* With a BF16 trunk + IQR experts, HyperConn writes unrotated int8 codes for the routed
+         * arm; rotated MTP weights must quantise their own BF16 input instead of trusting q8_fed. */
+        if (m.trunk_bf16 && m.moecfg.expert_iqr) {
+            tw.attn.h.q8_fed = false;
+            tw.attn.h.q8_rot = false;
+            tw.mlp.h.q8_fed = false;
+            tw.mlp.h.q8_rot = false;
+        }
         /* The QSA wire is within-step scratch and a draft round is its own step, so the head
          * shares all of it. The QSA tail is per-layer state (`kv_qsa_tail`), not in the wire, and
          * declare() binds the head's layer to it like any other. */
