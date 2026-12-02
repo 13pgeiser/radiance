@@ -232,6 +232,8 @@ static const Flag g_flags[] = {
     "                                    in DIR instead of holding every slot in pinned host RAM.\n"
     "                                    Only a 2-slot pinned staging ring uses host RAM; empty\n"
     "                                    (default) keeps all slots in pinned host RAM" },
+    { "--checkpoint-io",      "MODE",   "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
+    "                                    or buffered (Linux page cache)" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--checkpoint-draft-window", nullptr, "keep a block drafter's own sliding-window KV in the checkpoint\n"
     "                                    slots of a model with linear state (no effect elsewhere), so\n"
@@ -1032,6 +1034,14 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--checkpoint-dir")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             c->checkpoint_dir = v;
+        }
+        else if (S("--checkpoint-io")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "direct") && std::strcmp(v, "buffered")) {
+                RAD_ERR("--checkpoint-io '%s' is not one of direct, buffered", v);
+                return RAD_E_INVAL;
+            }
+            c->checkpoint_io = v;
         }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
         else if (S("--checkpoint-draft-window")) c->checkpoint_draft_window = true;
@@ -1937,6 +1947,7 @@ const ShowRow kShow[] = {
           return c.checkpoint_slots < 0 ? std::string("auto") : num(c.checkpoint_slots); } },
     { "--checkpoint-dir",     [](const Config& c) {
           return or_none(c.checkpoint_dir, "none: pinned host RAM"); } },
+    { "--checkpoint-io",      [](const Config& c) { return c.checkpoint_io; } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--checkpoint-draft-window", [](const Config& c) { return onoff(c.checkpoint_draft_window); } },

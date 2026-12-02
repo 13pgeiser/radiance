@@ -1114,6 +1114,9 @@ struct Config {
      * instead of holding every slot in pinned host RAM. Only a 2-slot pinned staging ring counts
      * against host RAM; empty (default) keeps all slots in pinned host RAM. */
     std::string checkpoint_dir;
+    /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
+     * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
+    std::string checkpoint_io = "direct";
     bool    prefix_cache = true;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and

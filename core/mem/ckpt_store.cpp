@@ -34,7 +34,7 @@ int CheckpointStore::open(int64_t slot_bytes, int64_t cap_bytes) {
 }
 
 int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_slots,
-                               int staging_slots, bool allow_buffered) {
+                               int staging_slots, bool allow_buffered, bool force_buffered) {
     close();
     if (!dir || !*dir || slot_bytes <= 0 || n_slots <= 0 || staging_slots <= 0)
         return RAD_E_INVAL;
@@ -43,7 +43,9 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
     if (staging_slots > INT64_MAX / stride || n_slots > INT64_MAX / stride)
         return RAD_E_NOMEM;
 
-    const int dio_flags = RAD_DIO_WRITE | (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0);
+    const int dio_flags = RAD_DIO_WRITE |
+                          (force_buffered ? RAD_DIO_BUFFERED
+                                          : (allow_buffered ? RAD_DIO_ALLOW_BUFFERED : 0));
     const int frc = file_.open_tmpfile(dir, dio_flags);
     if (frc != RAD_OK) return frc;
 

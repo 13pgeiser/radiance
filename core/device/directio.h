@@ -32,6 +32,9 @@ enum {
      * silent buffered fallback makes the weight tier ~3x slower and is invisible in a profile.
      * For tests, which run on whatever /tmp is. */
     RAD_DIO_ALLOW_BUFFERED = 16,
+
+    /* Open directly without O_DIRECT (intentionally using the Linux page cache, no warning). */
+    RAD_DIO_BUFFERED = 32,
 };
 
 class DirectFile {

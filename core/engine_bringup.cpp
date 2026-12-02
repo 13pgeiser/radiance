@@ -5252,7 +5252,10 @@ int Engine::configure_kv() {
                     host_headroom_bytes());
                 if (!lockable_room(stage_bytes, 0, marg, false, &why))
                     return refuse_disk("staging ring does not fit in pinned host memory: " + why);
-                const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n);
+                const bool force_buffered = cfg_.checkpoint_io == "buffered";
+                const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n,
+                                                    CheckpointStore::kDefaultStagingSlots,
+                                                    /*allow_buffered=*/true, force_buffered);
                 if (drc != RAD_OK)
                     return refuse_disk(std::string("could not open disk checkpoint store: ") +
                                        rad_strerror(drc));

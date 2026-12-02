@@ -130,6 +130,16 @@ int DirectFile::open_tmpfile(const char* dir, int flags) {
         return fd2;
     };
 
+    if (flags & RAD_DIO_BUFFERED) {
+        fd_ = try_open(0);
+        direct_ = false;
+        if (fd_ < 0) {
+            RAD_ERR("directio: cannot open temporary file in %s: %s", dir, std::strerror(errno));
+            return RAD_E_IO;
+        }
+        return RAD_OK;
+    }
+
     fd_ = try_open(O_DIRECT);
     direct_ = fd_ >= 0;
 

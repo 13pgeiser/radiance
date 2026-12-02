@@ -440,22 +440,78 @@ TEST(kv_manager_checkpoint_save_and_restore_work_with_disk_staging_buffer) {
     store.close();
 }
 
+TEST(disk_mode_force_buffered_opens_without_o_direct_and_round_trips) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 10000;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 4,
+                               CheckpointStore::kDefaultStagingSlots,
+                               /*allow_buffered=*/false, /*force_buffered=*/true), RAD_OK);
+    CHECK(store.enabled());
+    CHECK(store.disk_mode());
+    CHECK(!store.direct());  /* explicitly buffered, never O_DIRECT */
+
+    int32_t s0 = store.alloc();
+    int32_t s1 = store.alloc();
+    REQUIRE(s0 >= 0 && s1 >= 0);
+
+    CheckpointStore::SaveHandle sh0, sh1;
+    REQUIRE_EQ(store.begin_save(s0, &sh0), RAD_OK);
+    fill_pattern(sh0.ptr, (size_t)kSlotBytes, 0xA1);
+    store.commit_save(sh0);
+
+    REQUIRE_EQ(store.begin_save(s1, &sh1), RAD_OK);
+    fill_pattern(sh1.ptr, (size_t)kSlotBytes, 0xB2);
+    store.commit_save(sh1);
+    store.drain();
+    CHECK_EQ(store.disk_writes(), 2ull);
+
+    CheckpointStore::RestoreHandle rh0, rh1;
+    REQUIRE_EQ(store.acquire_restore(s0, &rh0), RAD_OK);
+    CHECK(!rh0.from_staging);
+    CHECK(check_pattern(rh0.ptr, (size_t)kSlotBytes, 0xA1));
+    store.finish_restore(rh0);
+
+    REQUIRE_EQ(store.acquire_restore(s1, &rh1), RAD_OK);
+    CHECK(!rh1.from_staging);
+    CHECK(check_pattern(rh1.ptr, (size_t)kSlotBytes, 0xB2));
+    store.finish_restore(rh1);
+    CHECK_EQ(store.disk_reads(), 2ull);
+
+    store.close();
+}
+
 TEST(yaml_checkpoint_dir_key_parses_under_defaults_and_models) {
     const std::string yaml = R"(
 defaults:
   checkpoint-dir: /mnt/nvme/default-ckpts
+  checkpoint-io: buffered
 models:
   m1:
     model: /models/m1.rad
   m2:
     model: /models/m2.rad
     checkpoint-dir: /mnt/nvme/m2-ckpts
+    checkpoint-io: direct
 )";
     fleet::FleetConfig fc;
     REQUIRE_EQ(fleet::parse(yaml, "ckpt_store_test.yaml", &fc), RAD_OK);
     REQUIRE_EQ(fc.models.size(), 2u);
     CHECK_EQ(fc.models[0].cfg.checkpoint_dir, std::string("/mnt/nvme/default-ckpts"));
+    CHECK_EQ(fc.models[0].cfg.checkpoint_io, std::string("buffered"));
     CHECK_EQ(fc.models[1].cfg.checkpoint_dir, std::string("/mnt/nvme/m2-ckpts"));
+    CHECK_EQ(fc.models[1].cfg.checkpoint_io, std::string("direct"));
+
+    const std::string bad_yaml = R"(
+models:
+  m1:
+    model: /models/m1.rad
+    checkpoint-io: bogus
+)";
+    fleet::FleetConfig bad_fc;
+    CHECK_EQ(fleet::parse(bad_yaml, "bad_ckpt_io.yaml", &bad_fc), RAD_E_INVAL);
 }
 
 }  /* namespace */

@@ -838,9 +838,12 @@ int64_t Engine::release_host_spare() {
 
 int Engine::repin_host_spare(std::string* why) {
     if (!ck_released_.load()) return RAD_OK;
+    const bool force_buffered = cfg_.checkpoint_io == "buffered";
     const int rc = cfg_.checkpoint_dir.empty()
                        ? ck_store_.open(ck_slot_, ck_cap_)
-                       : ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), ck_slot_, ck_slots_);
+                       : ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), ck_slot_, ck_slots_,
+                                             CheckpointStore::kDefaultStagingSlots,
+                                             /*allow_buffered=*/true, force_buffered);
     if (rc != RAD_OK) {
         *why = "the checkpoint slots' " + humanb(ck_pinned_) + " of pinned host memory could not be pinned again";
         return RAD_E_NOMEM;
@@ -3522,8 +3525,10 @@ std::string Engine::engine_info() const {
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
-    if (!cfg_.checkpoint_dir.empty())
+    if (!cfg_.checkpoint_dir.empty()) {
         e["checkpoint_dir"]     = cfg_.checkpoint_dir;
+        e["checkpoint_io"]      = cfg_.checkpoint_io;
+    }
     e["deterministic"]          = cfg_.deterministic;
 
     Json devs = Json::array();

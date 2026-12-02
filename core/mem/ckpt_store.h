@@ -56,9 +56,11 @@ public:
     int  open(int64_t slot_bytes, int64_t cap_bytes);
 
     /* Disk mode: anonymous sparse file in `dir` holding `n_slots` slots of `slot_bytes` (padded
-     * on disk to DirectFile::alignment()), with `staging_slots` pinned staging buffers. */
+     * on disk to DirectFile::alignment()), with `staging_slots` pinned staging buffers. When
+     * `force_buffered` is true, opens directly without O_DIRECT (Linux page cache, no warning). */
     int  open_disk(const char* dir, int64_t slot_bytes, int64_t n_slots,
-                   int staging_slots = kDefaultStagingSlots, bool allow_buffered = true);
+                   int staging_slots = kDefaultStagingSlots, bool allow_buffered = true,
+                   bool force_buffered = false);
 
     void close();
 

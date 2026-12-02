@@ -673,6 +673,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-span-first", { "on" } },
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-dir", { "/tmp/ckpts" } },
+        { "--checkpoint-io", { "buffered" } },
         { "--checkpoint-policy", { "tip-only" } },
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
@@ -1484,6 +1485,34 @@ TEST(the_checkpoint_dir_flag_is_empty_by_default_and_parses_a_path) {
     const std::string log = stderr_of([&] { st = parse({ "--checkpoint-dir" }, &bad); });
     CHECK_EQ(st, (int)RAD_E_INVAL);
     CHECK(has(log, "--checkpoint-dir"));
+}
+
+TEST(the_checkpoint_io_flag_accepts_direct_or_buffered_and_refuses_others) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.checkpoint_io, std::string("direct"));
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--checkpoint-io") return r;
+        return diag::ConfigRow{};
+    };
+    CHECK_EQ(row(d).value, std::string("direct"));
+    CHECK_EQ(row(d).source, std::string("default"));
+
+    for (const char* ok : { "direct", "buffered" }) {
+        Config c;
+        CHECK_EQ(parse({ "--checkpoint-io", ok }, &c), RAD_OK);
+        CHECK_EQ(c.checkpoint_io, std::string(ok));
+        CHECK_EQ(row(c).value, std::string(ok));
+        CHECK_EQ(row(c).source, std::string("command line"));
+    }
+    for (const char* bad : { "mmap", "DIRECT", "Buffered", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--checkpoint-io", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--checkpoint-io"));
+    }
 }
 
 /* The request parser's ranges, enforced at startup: a default outside them would 400 every
