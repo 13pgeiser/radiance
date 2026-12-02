@@ -398,10 +398,12 @@ __global__ __launch_bounds__(kThreads) void r4dchain_binary(R4D_BIN_PARAMS) {
 // broadcast rule and `div`. Flat over the M x n extent: a vocoder's last stages are a few channels
 // over a million rows, which a workgroup a row would leave mostly idle. `y` may be `a` (an
 // in-place residual): each element is read before it is written, by the same thread.
+template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
     const float* __restrict__ a, const float* __restrict__ b, float* y, uint32_t n,
     uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, uint32_t b_step, float div,
     uint64_t total) {
+    if (CH::on) r4d_chain_wait();
     for (uint64_t t = (uint64_t)blockIdx.x * kThreads + threadIdx.x; t < total;
          t += (uint64_t)gridDim.x * kThreads) {
         const uint64_t m = t / n;
@@ -411,6 +413,7 @@ __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
         if (div != 1.0f) r = r / div;
         y[m * y_ld + i] = r;
     }
+    if (CH::on) r4d_chain_done();
 }
 
 // ref_add / ref_mul over int32 (a drafter's ids and positions), computed as libref computes them:
@@ -561,11 +564,12 @@ static __device__ __forceinline__ void multimax_st(uint16_t* p, uint32_t i, floa
     p[i] = f32_to_bf16(v);
 }
 
-template <class T>
+template <class T, class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads) void multimax_kernel(
     const T* x, const void* __restrict__ r_ptr, uint32_t r_dt,
     const void* __restrict__ t_ptr, uint32_t t_dt,
     T* y, uint32_t n, uint32_t x_ld, uint32_t y_ld) {
+    if (CH::on) r4d_chain_wait();
     auto ld4 = [](const void* p, uint32_t dt, int i) -> float {
         return dt == RAD_F32 ? ((const float*)p)[i] : bf16_to_f32(((const uint16_t*)p)[i]);
     };
@@ -584,6 +588,7 @@ __global__ __launch_bounds__(kThreads) void multimax_kernel(
         const float d3 = fmaxf(0.0f, v - r3);
         multimax_st(yr, i, v + t0 * d0 + t1 * d1 + t2 * d2 * d2 + t3 * d3 * d3);
     }
+    if (CH::on) r4d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- scale
@@ -1994,9 +1999,48 @@ extern "C" int r4d_logits_gemm_bf16(long a, long w, long c, int M, int K, int N,
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-// The column form; n_embd must be 4096 or 5120 and an activation row whole 16 bytes.
-extern "C" int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a_ld,
-                                         int c_ld, long stream) {
+// K = 256 (one 32-lane wave across 8-bf16 vectors): each wave independently sums C full
+// vocabulary columns through r4d_wave_sum with zero idle waves and no LDS.
+template <uint32_t C, class CH = R4dUnchained>
+__global__ __launch_bounds__(kThreads) void logits_gemm_cols_k256_kernel(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
+    uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
+    if (CH::on) r4d_chain_wait();
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t j0 = (blockIdx.x * kWaves + wave) * C;
+    if (j0 < N) {
+        const uint32_t k0 = lane * kLgVec;
+        for (uint32_t r0 = 0; r0 < M; r0 += kLgRows) {
+            const uint32_t nr = (M - r0) < kLgRows ? (M - r0) : kLgRows;
+            uint4 wv[C];
+#pragma unroll
+            for (uint32_t x = 0; x < C; ++x) {
+                const uint32_t col = j0 + x < N ? j0 + x : N - 1;
+                wv[x] = *(const uint4*)(w + (size_t)col * 256u + k0);
+            }
+            float wf[C][kLgVec];
+#pragma unroll
+            for (uint32_t x = 0; x < C; ++x) lg_widen8(wv[x], wf[x]);
+            for (uint32_t i = 0; i < nr; ++i) {
+                const uint4 av = *(const uint4*)(a + (size_t)(r0 + i) * a_ld + k0);
+                float af[kLgVec];
+                lg_widen8(av, af);
+#pragma unroll
+                for (uint32_t x = 0; x < C; ++x) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (uint32_t p = 0; p < kLgVec; ++p) s += af[p] * wf[x][p];
+                    const float sum = r4d_wave_sum(0.0f + s);
+                    if (lane == 0 && j0 + x < N) c[(size_t)(r0 + i) * c_ld + j0 + x] = sum;
+                }
+            }
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int N, int a_ld,
+                                       int c_ld, long stream, bool chain) {
     if (!a || !w || !c) return -1;
     if (M <= 0 || N <= 0) return -2;
     if (!a_ld) a_ld = K;
@@ -2004,7 +2048,15 @@ extern "C" int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, i
     if (a_ld % (int)kLgVec) return -3;
     const uint32_t per = kWaves * kLgCols;
     const dim3 grid(((uint32_t)N + per - 1) / per);
-    if (K == (int)(kLgKi * kThreads * kLgVec)) {
+    if (K == 256) {
+        constexpr uint32_t C256 = 8;
+        const dim3 g256(((uint32_t)N + kWaves * C256 - 1) / (kWaves * C256));
+        hipLaunchKernelGGL((chain ? logits_gemm_cols_k256_kernel<C256, r4dchain>
+                                  : logits_gemm_cols_k256_kernel<C256, R4dUnchained>),
+                           g256, dim3(kThreads), 0, (hipStream_t)stream, (const uint16_t*)a,
+                           (const uint16_t*)w, (float*)c, (uint32_t)M, (uint32_t)N,
+                           (uint32_t)a_ld, (uint32_t)c_ld);
+    } else if (K == (int)(kLgKi * kThreads * kLgVec)) {
         hipLaunchKernelGGL(logits_gemm_cols_kernel, grid, dim3(kThreads), 0, (hipStream_t)stream,
                            (const uint16_t*)a, (const uint16_t*)w, (float*)c, (uint32_t)M,
                            (uint32_t)N, (uint32_t)a_ld, (uint32_t)c_ld);
@@ -2018,6 +2070,12 @@ extern "C" int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, i
         return -3;
     }
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+// The column form; n_embd must be 256, 4096, or 5120 and an activation row whole 16 bytes.
+extern "C" int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a_ld,
+                                         int c_ld, long stream) {
+    return logits_gemm_bf16_cols_emit(a, w, c, M, K, N, a_ld, c_ld, stream, false);
 }
 
 // ============================================================== the plugin ABI entry points
@@ -2479,10 +2537,13 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
     if (f32) {
         const uint64_t total = (uint64_t)M * (uint64_t)n;
         const uint64_t blocks = std::min<uint64_t>((total + kThreads - 1) / kThreads, 65536u);
-        hipLaunchKernelGGL(binary_f32_kernel, dim3((uint32_t)blocks), dim3(kThreads), 0,
-                           (hipStream_t)s, (const float*)A->data, (const float*)B->data,
-                           (float*)Y->data, (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld,
-                           (uint32_t)y_ld, mul, 1u, (float)div, total);
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+        hipLaunchKernelGGL((chain && mul == 0 ? binary_f32_kernel<r4dchain>
+                                             : binary_f32_kernel<R4dUnchained>),
+                           dim3((uint32_t)blocks), dim3(kThreads), 0, (hipStream_t)s,
+                           (const float*)A->data, (const float*)B->data, (float*)Y->data,
+                           (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u,
+                           (float)div, total);
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
     if (div != 1.0) {
@@ -2658,14 +2719,18 @@ extern "C" int r4d_rad_multimax(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
 
     const dim3 grid((uint32_t)M, softcap_blocks_per_row((int)n));
+    const bool chain = leg_f32 && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (leg_f32) {
-        hipLaunchKernelGGL(multimax_kernel<float>, grid, dim3(kThreads), 0, (hipStream_t)s,
+        hipLaunchKernelGGL((chain ? multimax_kernel<float, r4dchain>
+                                  : multimax_kernel<float, R4dUnchained>),
+                           grid, dim3(kThreads), 0, (hipStream_t)s,
                            (const float*)x->data, r->data, r->dtype, t->data, t->dtype,
                            (float*)y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
     } else {
-        hipLaunchKernelGGL(multimax_kernel<uint16_t>, grid, dim3(kThreads), 0, (hipStream_t)s,
-                           (const uint16_t*)x->data, r->data, r->dtype, t->data, t->dtype,
-                           (uint16_t*)y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
+        hipLaunchKernelGGL((multimax_kernel<uint16_t, R4dUnchained>), grid, dim3(kThreads), 0,
+                           (hipStream_t)s, (const uint16_t*)x->data, r->data, r->dtype, t->data,
+                           t->dtype, (uint16_t*)y->data, (uint32_t)n, (uint32_t)x_ld,
+                           (uint32_t)y_ld);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -3157,7 +3222,8 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (!r4d_contig(w)) return R4D_NO(RAD_E_STRIDE);
     const long long n_vocab = r4d_geti_or(a, "n_vocab", r4d_dim(w, 0));
     const long long n_embd  = r4d_geti_or(a, "n_embd", r4d_dim(w, 1));
-    if (n_vocab <= 0 || (n_embd != 4096 && n_embd != 5120)) return R4D_NO(RAD_E_SHAPE);
+    if (n_vocab <= 0 || (n_embd != 256 && n_embd != 4096 && n_embd != 5120))
+        return R4D_NO(RAD_E_SHAPE);
     if (w->rank != 2 || w->shape[0] != n_vocab || w->shape[1] != n_embd)
         return R4D_NO(RAD_E_SHAPE);
     long long M = 0, My = 0;
@@ -3167,7 +3233,8 @@ extern "C" int r4d_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16) || x_ld % 8)
         return R4D_NO(RAD_E_ALIGN);
-    return r4d_logits_gemm_bf16_cols(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,
+    const bool chain = n_embd == 256 && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    return logits_gemm_bf16_cols_emit(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,
                                      (int)n_vocab, (int)x_ld, (int)y_ld,
-                                     (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+                                     (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }

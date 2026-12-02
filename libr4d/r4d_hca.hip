@@ -584,6 +584,11 @@ struct HcaSrc {
 
 } /* namespace */
 
+static int vha_rows_per_block(long M, long hd) {
+    if (M <= 2) return kVhaRowsSmall;
+    return (M <= 16 && hd < 512) ? 4 : kVhaRows;
+}
+
 extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
     const RadTensor* x   = r4d_opt(a, 0);
     const RadTensor* u   = r4d_opt(a, 1);
@@ -624,7 +629,7 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
                         x_rs, x_hs, (long)u->stride[0], (long)u->stride[1], (long)v->stride[0],
                         (long)v->stride[1], o_rs, o_hs);
 
-    const int rows_per_block = M <= 16 ? kVhaRowsSmall : kVhaRows;
+    const int rows_per_block = vha_rows_per_block(M, hd);
     const dim3 grid((unsigned)((hd + kVhaTile - 1) / kVhaTile),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
@@ -778,8 +783,9 @@ extern "C" int r4d_rad_vha_postmix_partial(const RadArgs* a, RadStream s) {
     const int st = vha_split_geom(a, x, u, part, false, nullptr, &M, &x_rs, &x_hs, &u_rs, &u_ds,
                                   &p_rs, &p_hs, &o_rs, &o_hs);
     if (st != RAD_OK) return st;
-    const int rows_per_block = M <= 16 ? kVhaRowsSmall : kVhaRows;
-    const dim3 grid((unsigned)((r4d_geti_or(a, "head_dim", 0) + kVhaHalf - 1) / kVhaHalf),
+    const long hd = (long)r4d_geti_or(a, "head_dim", 0);
+    const int rows_per_block = vha_rows_per_block(M, hd);
+    const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
 #define R4D_VHAP_L(K_)                                                       \
@@ -807,8 +813,9 @@ extern "C" int r4d_rad_vha_postmix_finish(const RadArgs* a, RadStream s) {
     const int st = vha_split_geom(a, x, v, part, true, out, &M, &x_rs, &x_hs, &v_rs, &v_ds,
                                   &p_rs, &p_hs, &o_rs, &o_hs);
     if (st != RAD_OK) return st;
-    const int rows_per_block = M <= 16 ? kVhaRowsSmall : kVhaRows;
-    const dim3 grid((unsigned)((r4d_geti_or(a, "head_dim", 0) + kVhaHalf - 1) / kVhaHalf),
+    const long hd = (long)r4d_geti_or(a, "head_dim", 0);
+    const int rows_per_block = vha_rows_per_block(M, hd);
+    const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
 #define R4D_VHAF_L(K_)                                                       \

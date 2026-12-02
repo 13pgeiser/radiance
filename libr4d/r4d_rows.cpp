@@ -6769,7 +6769,7 @@ static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
                                                  C_IN("dtype", "bf16") };
-static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "4096 5120"),
+static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 4096 5120"),
                                                  C_IN("dtype", "bf16") };
 /* The 8-bit head: n_embd on the 128 scale block, and no cap on M. The row relayouts the weight, so
  * it must cover the whole range; above a cap the bf16 projection would read the codes as bf16.
@@ -12824,6 +12824,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         "mhc_pre_bf16", "mhc_post_bf16", "moe_scatter_i32", "vha_postmix_bf16", "rmsnorm_p_bf16",
         "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",
+        "logits_gemm_bf16_cols", "add_f32", "multimax_f32", "cast_f32_bf16",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

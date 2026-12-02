@@ -22454,9 +22454,9 @@ static void logits_cols_check(const Plugin& pl, int64_t M, int64_t N, int iters 
         ok("logits_gemm_bf16_cols", false, "row absent");
         return;
     }
-    if (K != 4096 && K != 5120) {
+    if (K != 256 && K != 4096 && K != 5120) {
         ok(fmt("logits_gemm_bf16_cols n_embd=%lld", (long long)K).c_str(), false,
-           "the row serves n_embd 4096 and 5120");
+           "the row serves n_embd 256, 4096 and 5120");
         return;
     }
     const int64_t xp = K + 8;
@@ -40600,6 +40600,10 @@ static void device_phase(const Plugin& pl) {
                                  (int64_t)17 })
             logits_cols_check(pl, M, 2051, 0, 5120);
         logits_cols_check(pl, 8, 19360, 0, 5120);
+        for (const int64_t M : { (int64_t)1, (int64_t)2, (int64_t)6, (int64_t)8, (int64_t)9,
+                                 (int64_t)17 })
+            logits_cols_check(pl, M, 2051, 0, 256);
+        logits_cols_check(pl, 1, 67072, 0, 256);
     }
     /* The IQR head and embedding table, at their codes' width. */
     if (sel("logits_gemm_iqr") || sel("logit_rerank_iqr")) {
