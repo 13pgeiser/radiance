@@ -168,6 +168,14 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         if (mu.tier == Tier::VRAM && mu.slab_slot >= 0) {
             n_slab[(size_t)mu.slab_class] = std::max(n_slab[(size_t)mu.slab_class],
                                                      (int64_t)mu.slab_slot + 1);
+            /* Copyless-resident model (--copyless-residents): every movable expert keeps a host
+             * copy, resident or not. A resident's pool slot is seeded from the slab once at load
+             * (Mover::seed_host_copies), so its later demotion is a copyless drop (Mover::drop).
+             * Classic model (off): only non-resident (HostPinned) units get a pool slot below. */
+            if (cfg_.copyless_residents && mu.movable) {
+                us.pool_slot = n_pool[(size_t)mu.slab_class]++;
+                pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);
+            }
         } else if (mu.tier == Tier::VRAM) {
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
@@ -209,8 +217,14 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         /* Flex slots are added later by lend_from(), once the lender's memory is carved. */
         cp.n_fixed = slab_slots;
         cp.n_work = shadow + sc.n_stage;
-        cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0),
-                                      shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS);
+        /* Copyless-resident drops hold a slot ~1 step (no copy in flight, freed at the next
+         * retire), not the ~3 steps a D2H demotion does, so the turnover free slots are sized
+         * 1x shadow instead of RAD_PLACE_TURNOVER_SLOTS/SHADOW (5x). The rest is filled with
+         * residents, raising the hit rate. Classic model keeps the 3-step sizing. */
+        const int64_t turn_cap = cfg.copyless_residents
+                                     ? shadow
+                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS;
+        cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0), turn_cap);
         /* Under MoverConfig::turnover_adaptive the kept-free count starts at its floor: a fresh
          * placement fills what it can at once, and the first burst of swaps lands in the shadow
          * slots and these while balance() frees the rest. */
@@ -1449,6 +1463,33 @@ void Mover::count_flex() {
     flex_offered_.store(offered, std::memory_order_relaxed);
 }
 
+int Mover::seed_host_copies() {
+    if (!cfg_.copyless_residents) return RAD_OK;   /* classic model: nothing to seed */
+    /* After load, every resident movable unit holds its bytes in a slab slot but its host copy
+     * (the pool slot assigned at init) is still empty. Fill it once, so the first demotion is a
+     * copyless drop (drop) rather than a D2H. Copies are host-to-host here (the slab is the load
+     * destination, host memory on the test backend and device memory on a card); on a card the
+     * slab is device memory, so this is a one-time D2H per resident -- the same bytes the old
+     * steady-state demotions copied every swap, paid once instead of forever. */
+    int64_t n = 0, bytes = 0;
+    RadStream s = mover_ ? mover_ : compute_;
+    for (size_t u = 0; u < unit_.size(); ++u) {
+        const UnitState& us = unit_[(size_t)u];
+        if (us.pool_slot < 0 || us.slab_slot < 0 || us.klass < 0) continue;
+        const ClassPools& cp = pools_[(size_t)us.klass];
+        char* dst = (char*)cp.pool_base + us.pool_slot * cp.stride;
+        const char* src = cp.slot_ptr(us.slab_slot);
+        if (rad_memcpy_async(dst, src, us.bytes, s) < 0) return RAD_E_DEVICE;
+        ++n;
+        bytes += us.bytes;
+    }
+    if (n > 0 && s && rad_stream_sync(s) < 0) return RAD_E_DEVICE;
+    if (n > 0)
+        RAD_INFO("mover: seeded %lld resident host copies (%s) for copyless demotion",
+                 (long long)n, humanb(bytes).c_str());
+    return RAD_OK;
+}
+
 int Mover::drop(int32_t unit, HeatEngine* heat) {
     const int rec = free_move_record();
     if (rec < 0) { ++stats_.no_record; return RAD_E_FULL; }
@@ -1486,6 +1527,11 @@ int Mover::drop(int32_t unit, HeatEngine* heat) {
  * a pool slot of its own. Its pool slot has no reader: the unit is resident and the copy into the
  * slot waits on the gate. */
 int64_t Mover::donor_slot(size_t klass, int32_t layer, HeatEngine* heat) {
+    /* Copyless-resident model (--copyless-residents): every movable unit keeps its own pool slot
+     * for life (seeded at load if resident), so a demotion always takes a copyless drop. Donors
+     * would strip a resident's slot and force a later D2H -- the traffic this model removes -- so
+     * the donor path is disabled. Classic model (off): donors run as before. */
+    if (cfg_.copyless_residents) { (void)klass; (void)layer; (void)heat; return -1; }
     ClassPools& cp = pools_[klass];
     if (cp.n_donated >= cp.n_turn) return -1;
     DonorRank& d = donors_[klass];
@@ -1596,11 +1642,11 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     queue_move_copy(cp.slot_ptr(slot), src, us.bytes, rec);
     m.kind = Move::Kind::Promote;
     m.slab_slot = slot;
-    /* Into a lent slot the host copy stays: the loan can be recalled at any time, and a unit
-     * that kept its pool slot goes back by a change of address instead of needing a pool slot and
-     * a link copy just as the cache wants its memory. The quarantine then has no pool slot to
-     * free. Every pool unit keeps its slot on promotion: the pool is one cache, so the later demotion is a copyless drop for natives and deposits alike. */
-    m.pool_slot = cp.is_flex(slot) ? -1 : us.pool_slot;
+    /* Copyless-resident model (--copyless-residents): the unit keeps its pool slot (host copy)
+     * for life, so the later demotion is a copyless drop -- m.pool_slot = -1 means "keep it"
+     * (quarantine and retire only free/clear when it is >= 0), exactly as the lent-slot case.
+     * Classic model: a budgeted slot frees the source pool slot after quarantine. */
+    m.pool_slot = (cfg_.copyless_residents || cp.is_flex(slot)) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
     ++copying_[(size_t)unit];
@@ -2051,7 +2097,8 @@ int Mover::retire(HeatEngine* heat) {
             case Move::Kind::Promote:
                 us.slab_slot = m.slab_slot;
                 /* The source pool slot is freed after quarantine, unless the destination was
-                 * lent, in which case the unit keeps it (see promote_to). */
+                 * lent, in which case the unit keeps it (see promote_to). Under copyless the
+                 * unit keeps its pool slot for life, so m.pool_slot is -1 and this is a no-op. */
                 if (m.pool_slot >= 0) us.pool_slot = -1;
                 us.tier = Tier::VRAM;
                 us.site = Site::Device;
@@ -2152,7 +2199,8 @@ int Mover::retire(HeatEngine* heat) {
         /* A Stage record never gets here: it is freed as soon as it lands. */
         ClassPools& cp = pools_[(size_t)unit_[(size_t)m.unit].klass];
         if (m.kind == Move::Kind::Promote) {
-            /* Every promotion keeps its pool slot: pool_slot is -1, nothing to free. */
+            /* Every promotion keeps its pool slot: pool_slot is -1, nothing to free. Under
+             * classic, a budgeted promotion frees its source pool slot after quarantine. */
             if (m.pool_slot >= 0) cp.pool.add_free(m.pool_slot);
         }
         else if (m.kind == Move::Kind::Evict && m.pool_slot >= 0)

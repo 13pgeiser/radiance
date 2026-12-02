@@ -1019,6 +1019,12 @@ struct Config {
      * paces the step, so an accidental spill makes the server orders of magnitude slower. */
     bool    weights_disk_tier = false;
 
+    /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
+     * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
+     * planner charges both the slab and the host copy; the mover keeps the pool slot on promotion.
+     * Off by default (the classic overflow pool). --copyless-residents. */
+    bool    copyless_residents = false;
+
     std::string placement = "auto";    /* all_vram | layer_offload | expert_tiered | auto */
     /* --embedding-placement and --ngram-placement as given (see TablePlacement), and their
      * resolved values from Engine::plan before any rank plans (never Auto). The embedding defaults

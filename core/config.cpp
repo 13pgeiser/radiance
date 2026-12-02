@@ -195,6 +195,10 @@ static const Flag g_flags[] = {
     "                                    already order-independent and needs no pinning; note that\n"
     "                                    this does NOT make the engine bit-reproducible across\n"
     "                                    batch positions -- see spec §19" },
+    { "--copyless-residents", nullptr,  "keep a host copy of every movable expert for life (seeded\n"
+    "                                    at load), so a demotion is a copyless drop with no device-\n"
+    "                                    to-host traffic. The host pool must hold the whole expert\n"
+    "                                    plane. Off by default (classic overflow pool)" },
     { "--checkpoint-interval","N",      "linear-attention state checkpoint interval, in tokens" },
     { "--prefill-span",       "N",      "checkpoint intervals one step may carry of a prefill alone\n"
     "                                    in its step, from the prompt's second interval on (default\n"
@@ -992,6 +996,7 @@ int config_parse(int argc, char** argv, Config* c) {
             c->control_vector_variant = v;
         }
         else if (S("--deterministic"))         c->deterministic = true;
+        else if (S("--copyless-residents"))    c->copyless_residents = true;
         else if (S("--checkpoint-interval"))   { if (!num(0, INT64_MAX, &c->checkpoint_interval)) return RAD_E_INVAL; }
         else if (S("--prefill-span"))          { if (!num(1, INT32_MAX, &c->prefill_span)) return RAD_E_INVAL; }
         else if (S("--prefill-span-pass")) {
@@ -1936,6 +1941,7 @@ const ShowRow kShow[] = {
           return c.control_vector_slots > 0 ? num(c.control_vector_slots)
                                             : std::string("0 (one vector, found at startup)"); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
+    { "--copyless-residents", [](const Config& c) { return onoff(c.copyless_residents); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },
     { "--prefill-span-pass",  [](const Config& c) { return std::string(c.prefill_span_step ? "step" : "piece"); } },

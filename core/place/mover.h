@@ -322,6 +322,11 @@ struct MoverConfig {
     bool turnover_adaptive = false;
     int  turnover_floor = RAD_PLACE_SHADOW_SLOTS;
 
+    /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
+     * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
+     * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
+    bool copyless_residents = false;
+
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
      * an error. */
     std::string container_path;
@@ -459,6 +464,12 @@ public:
     /* The compute stream this rank issues on. Transfers are ordered against it and the
      * quarantine barrier is recorded on it; without one the mover refuses to move. */
     int bind_compute_stream(RadStream s);
+
+    /* One-time fill of every resident movable unit's host copy from its slab slot, run after the
+     * load phase has written the slabs and the compute stream is bound. Makes the resident's later
+     * demotion a copyless drop (drop) instead of a D2H: all movable experts are one category, each
+     * with a pool slot; residency is just whether they also hold a slab slot. */
+    int seed_host_copies();
 
     /* The mover's stream, to be shared by any subsystem moving bytes off the critical path. Each
      * HIP stream costs a hardware queue, and on RDNA4 a fourth one is expensive: on two R9700s

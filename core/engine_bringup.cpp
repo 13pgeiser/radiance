@@ -2626,8 +2626,17 @@ int Engine::plan() {
         auto overflow_mib = [&]() {
             std::vector<int64_t> over(ranks_.size(), 0);
             for (size_t i = 0; i < ranks_.size(); ++i) {
-                const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
-                int64_t diff = std::max<int64_t>(0, cap - rank_cfg_[i].vram_weights_mib * kMiB);
+                /* Copyless-resident model: every MOVABLE expert keeps a host copy for life,
+                 * so the rank's host demand is the WHOLE expert plane. Statics stay resident
+                 * in VRAM (not copied), and the host copy is IN ADDITION to the VRAM working
+                 * set -- so unlike the classic overflow we must NOT subtract vram_weights
+                 * here. Subtracting it caps `over` at (plane - vram) forever, which is why a
+                 * larger --host-pool-mib never helped: the per-rank share is min(over, pool)
+                 * and over was pinned below the plane. */
+                const int64_t host_need = cfg_.copyless_residents
+                                              ? wfs[i].experts
+                                              : facts[i].statics + expert_vram_floor(wfs[i], 0);
+                int64_t diff = std::max<int64_t>(0, host_need - (cfg_.copyless_residents ? 0 : rank_cfg_[i].vram_weights_mib * kMiB));
                 if (diff > 0 && cfg_.weights_disk_tier)
                     diff += file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
                 over[i] = (diff + kMiB - 1) / kMiB;
@@ -4520,6 +4529,9 @@ int Engine::load_weights() {
         /* The lent slots kept free for swaps follow the swaps asked for (mover.h): a rank that
          * holds nearly all its experts gets the idle ones back as residents. */
         mc.turnover_adaptive = true;
+        /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
+         * demotion is a copyless drop (no D2H). --copyless-residents. */
+        mc.copyless_residents = cfg_.copyless_residents;
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not
@@ -5839,6 +5851,11 @@ int Engine::start() {
          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
          * static plan, which may still stage file-tier weights on demand. */
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream()));
+
+        /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
+         * copyless drop rather than a D2H (all movable experts have a pool slot). After load and
+         * after the compute stream is bound, since the copy is ordered on a stream. */
+        RAD_TRY(r->mover.seed_host_copies());
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
          * arena level finds the region unlent, so that is the smallest pass it arms for. */

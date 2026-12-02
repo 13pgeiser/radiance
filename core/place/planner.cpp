@@ -733,11 +733,18 @@ int Planner::assign_expert_tiered(Plan* p) {
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
+        const bool copyless = in_.config && in_.config->copyless_residents;
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
-            if (k.residents < cap && k.used + mu.slot_bytes <= room) {
+            /* Copyless-resident model (--copyless-residents): a resident movable expert needs
+             * room for BOTH its slab slot (VRAM) and its host copy (pinned pool), so a demotion
+             * is a copyless drop. Charge both budgets; the copy is seeded from the slab once at
+             * load (Mover::seed_host_copies). Classic model (off): only the slab is charged. */
+            if (k.residents < cap && k.used + mu.slot_bytes <= room &&
+                (!copyless || fall.host_used + mu.slot_bytes <= fall.host_budget)) {
                 k.used += mu.slot_bytes;
+                if (copyless) fall.host_used += mu.slot_bytes;
                 ++k.residents;
                 mu.tier = Tier::VRAM;
                 mu.site = Site::Device;
