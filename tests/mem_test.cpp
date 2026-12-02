@@ -8344,6 +8344,38 @@ TEST(sweep_dead_leaves_a_shared_prefix_and_a_live_sequence_alone) {
     CHECK_EQ(y.f.pc.size(), 19ll);
 }
 
+/* Intact chat / windowed conversations whose deepest snapshot sits below the tip must neither
+ * have their cached tail reclaimed nor make repeat sweeps scan shared prefixes quadratically. */
+TEST(sweep_dead_preserves_intact_chat_with_snapshot_below_tip) {
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+    const auto victim = tok_run(36000, 320);
+    auto chat_a = tok_run(37000, 320);
+    auto chat_b = chat_a;
+    for (size_t i = 160; i < chat_b.size(); ++i) chat_b[i] += 13;
+
+    publish_hybrid(x, 1, victim, { 320 });
+    x.f.kv.free_sequence(1);
+    publish_hybrid(x, 2, chat_a, { 160 });
+    x.f.kv.free_sequence(2);
+    publish_hybrid(x, 3, chat_b, { 160 });
+    x.f.kv.free_sequence(3);
+
+    CHECK_EQ(x.f.pc.evict_lru(1), 1);
+    CHECK_EQ(x.f.pc.sweep_dead(), 19);
+    CHECK_EQ(x.f.pc.stats().ckpt_dead, 1ll);
+    CHECK_EQ(x.f.pc.size(), 30ll);   /* chat_a (20 blocks) + chat_b unique suffix (10 blocks) */
+
+    const auto rows = x.t.sessions();
+    REQUIRE_EQ(rows.size(), 2u);
+    for (const auto& row : rows) CHECK_EQ(row.n_tokens, 320);
+    CHECK_EQ(x.f.pc.lookup(chat_a, {}).n_linear_tokens, 160);
+    CHECK_EQ(x.f.pc.lookup(chat_b, {}).n_linear_tokens, 160);
+    CHECK_EQ(x.f.pc.sweep_dead(), 0);
+}
+
 /* Two conversations of 0.6 of the pool each, as the scheduler leaves them: A published and copied
  * to the host, B admitted by giving up A's VRAM under pressure, published, and the reserve's trim
  * run while B's sequence still holds its blocks (Scheduler::close_request publishes before it
