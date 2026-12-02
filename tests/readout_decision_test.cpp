@@ -196,6 +196,15 @@ TEST(a_readout_convert_without_its_plugin_or_mode_is_refused) {
                                 "--set", "decision.type=readout" }, engine_env(), &log, 300);
     CHECK(st2 != 0);
     CHECK(log.find("noncausal_full_attention") != std::string::npos);
+    /* Adjudex 0.8B v7's mode is refused by name (a per-request prefix length and a masked
+     * attention are not served). */
+    c["attention_mode"] = "block_bidirectional";
+    REQUIRE(tiny::write_text(ck + "/decision_config.json", c.dump(2)));
+    log.clear();
+    const int st3 = tiny::run({ RAD_E2E_CONVERT, ck, "-o", dir / "block.rad", "--arch", "readout",
+                                "--set", "decision.type=readout" }, engine_env(), &log, 300);
+    CHECK(st3 != 0);
+    CHECK(log.find("\"block_bidirectional\"") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

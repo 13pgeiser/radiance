@@ -244,8 +244,15 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
         return -1;
     };
     if (!c.is_object()) return bad("not an object");
-    if (c.value("attention_mode", std::string("causal")) != "noncausal_full_attention")
-        return bad("attention_mode is not noncausal_full_attention, the one mode served");
+    const std::string mode = c.value("attention_mode", std::string("causal"));
+    if (mode != "noncausal_full_attention") {
+        /* block_bidirectional (Adjudex 0.8B v7: the prefix up to the state reads itself both ways,
+         * the rest reads everything) needs a per-request prefix length and a masked attention that
+         * are not here; causal is no readout mode of these releases. */
+        const std::string why = "attention_mode is \"" + mode +
+                                "\", not noncausal_full_attention, the one mode served";
+        return bad(why.c_str());
+    }
     if (c.value("pooling", std::string("last")) != "last")
         return bad("pooling is not `last`, the one pooling served");
     if (c.contains("loop")) return bad("`loop` (question-block looping) is not served");
