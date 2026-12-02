@@ -632,6 +632,12 @@ int rad_weight_shard_span(RadBuilder* b, rad_weight w, int64_t lo, int64_t hi);
 int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, const int64_t* hi,
                                 const int64_t* total, int n);
 
+/* Zero-copy view of an already-declared whole single-part weight `base`, covering `d->shape[0]`
+ * rows starting at `row_off`. Shares `base`'s memory with no duplicate allocation; finish_layouts()
+ * verifies matching stored format and contiguous row-slice alignment. Additive export. */
+rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                            const RadWeightDecl* d, int64_t row_off);
+
 /* A whole weight read with its rows in another order: declared row i is the container's row
  * `order[i]` (element `order[i]` of a vector). `order` is a permutation of [0, n), n the declared
  * dim 0 (a vector's length). The loader copies the rows, so such a weight is never served from the

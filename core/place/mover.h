@@ -270,11 +270,7 @@ public:
      * skipped (residency_iface.h). */
     void publish(rad_weight w, void* ptr) { begin_transfer(w, ptr, nullptr); }
     void begin_transfer(rad_weight w, void* ptr, RadEvent ready);
-    void settle(rad_weight w) {
-        if ((size_t)w >= slot_.size()) return;
-        slot_[w].ready = nullptr;
-        ++epoch_;
-    }
+    void settle(rad_weight w);
 
 private:
     void note(rad_weight w) {
@@ -287,6 +283,8 @@ private:
     uint64_t                epoch_ = 1;
     std::vector<rad_weight> changed_;
     std::vector<uint8_t>    noted_;
+    std::vector<std::vector<rad_weight>> aliases_;
+    std::vector<int64_t>                 alias_off_;
 };
 
 /* ------------------------------------------------------------------ configuration */

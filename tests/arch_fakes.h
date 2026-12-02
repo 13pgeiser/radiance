@@ -486,6 +486,11 @@ extern "C" int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* 
     rw.row_order.assign(order, order + n);
     return RAD_OK;
 }
+extern "C" rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                                       const RadWeightDecl* d, int64_t row_off) {
+    (void)row_off;
+    return rad_decl_weight(b, name, d);
+}
 extern "C" int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
     if (!b || !share || n < 0) return RAD_E_INVAL;
     for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;

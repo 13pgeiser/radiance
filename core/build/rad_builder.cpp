@@ -267,6 +267,78 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
     return h;
 }
 
+rad_weight Builder::weight_alias(rad_weight base, const char* name, const RadWeightDecl* d,
+                                 int64_t row_off) {
+    if (finished_) return err(RAD_E_STATE, "weight_alias('%s') after declare finished", name ? name : "");
+    if (!name || !*name || !d) return err(RAD_E_INVAL, "weight_alias: null name or declaration");
+    if (base == 0 || base >= prog_.weights.size())
+        return err(RAD_E_INVAL, "weight_alias('%s'): invalid base weight handle", name);
+    std::string n = scoped(name);
+    if (weight_by_name_.count(n))
+        return err(RAD_E_DUPLICATE, "weight '%s' declared twice", n.c_str());
+
+    const WeightInfo& bw = prog_.weights[base];
+    if (bw.alias_of != 0)
+        return err(RAD_E_INVAL, "weight '%s': cannot alias '%s', which is already an alias",
+                   n.c_str(), bw.name.c_str());
+    if (bw.decl.shard != RAD_SHARD_NONE || bw.decl.n_row_parts > 1)
+        return err(RAD_E_INVAL, "weight '%s': base '%s' must be whole (RAD_SHARD_NONE, single part)",
+                   n.c_str(), bw.name.c_str());
+    if (d->shard == RAD_SHARD_COL || d->n_row_parts > 1)
+        return err(RAD_E_INVAL, "weight '%s': alias cannot be column-sharded or multi-part",
+                   n.c_str());
+    if (d->rank == 0 || d->rank != bw.decl.rank || d->dtype != bw.decl.dtype)
+        return err(RAD_E_SHAPE, "weight '%s': rank/dtype mismatches base '%s'",
+                   n.c_str(), bw.name.c_str());
+    for (uint32_t k = 1; k < d->rank; ++k)
+        if (d->shape[k] != bw.decl.shape[k])
+            return err(RAD_E_SHAPE, "weight '%s': trailing extent %u mismatches base '%s'",
+                       n.c_str(), k, bw.name.c_str());
+    int64_t numel = decl_numel(d->rank, d->shape);
+    if (numel == 0 || row_off < 0 || row_off + d->shape[0] > bw.decl.shape[0])
+        return err(RAD_E_SHAPE, "weight '%s': row span [%lld, +%lld) outside base '%s' (%lld rows)",
+                   n.c_str(), (long long)row_off, (long long)d->shape[0], bw.name.c_str(),
+                   (long long)bw.decl.shape[0]);
+
+    WeightInfo w;
+    w.name = n;
+    w.decl = *d;
+    w.logical_bytes = rad_dtype_bytes(d->dtype, numel);
+    if (w.logical_bytes == 0 && d->dtype < RAD_DT_PLUGIN_BASE)
+        return err(RAD_E_DTYPE, "weight '%s': dtype %u is not one the core can size",
+                   n.c_str(), d->dtype);
+    w.source    = bw.source;
+    w.enc       = bw.enc;
+    w.enc_known = bw.enc_known;
+    w.n_sel     = bw.n_sel;
+    for (int k = 0; k < w.n_sel; ++k) w.sel[k] = bw.sel[k];
+    w.widen     = bw.widen;
+    w.narrow    = bw.narrow;
+    int64_t vr = 0, vc = 0;
+    rad_enc_view(d->rank, d->shape, &vr, &vc);
+    for (int k = 0; k < w.n_sel; ++k) {
+        if (w.n_sel == 1) { w.sel_rows[k] = vr; w.sel_cols[k] = vc; }
+        else rad_enc_plane_dims(&w.enc.plane[w.sel[k]], vr, vc, &w.sel_rows[k], &w.sel_cols[k]);
+    }
+    const RadEncPlane& p0 = w.enc.plane[w.sel[0]];
+    const bool converted = w.widen || w.narrow;
+    w.identity     = true;
+    w.stored_dtype = converted ? d->dtype : p0.dtype;
+    w.stored_bytes = converted ? rad_dtype_bytes(d->dtype, vr * vc)
+                               : vr * rad_enc_row_bytes(p0.dtype, vc);
+    w.stored_rank  = d->rank;
+    for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+        w.stored_shape[i] = i < d->rank ? d->shape[i] : 0;
+    w.align         = bw.align;
+    w.alias_of      = base;
+    w.alias_row_off = row_off;
+
+    prog_.weights.push_back(std::move(w));
+    const rad_weight h = (rad_weight)(prog_.weights.size() - 1);
+    weight_by_name_.emplace(prog_.weights.back().name, h);
+    return h;
+}
+
 int Builder::lookup_source(const std::string& name, WeightSource* out) {
     if (!sources_) return RAD_E_NOTFOUND;
     auto it = source_cache_.find(name);
@@ -2453,6 +2525,13 @@ void Builder::finish_weight_uses() {
             w.last_use_op = o.index;
         }
     }
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        const WeightInfo& w = prog_.weights[h];
+        if (w.alias_of == 0 || w.alias_of >= prog_.weights.size() || w.first_use_op < 0) continue;
+        WeightInfo& bw = prog_.weights[w.alias_of];
+        if (bw.first_use_op < 0 || w.first_use_op < bw.first_use_op) bw.first_use_op = w.first_use_op;
+        if (w.last_use_op > bw.last_use_op) bw.last_use_op = w.last_use_op;
+    }
 }
 
 /* The weight layout pass (spec §4.3). Each kernel's layout hook, given the weight's encoding and
@@ -2628,6 +2707,51 @@ void Builder::finish_layouts() {
             err(RAD_E_SHAPE, "'%s' takes %d planes of '%s' as one weight, and the host kernels "
                              "reading it (%s) have no layout that joins them (abi/rad_planes.h)",
                 w.name.c_str(), w.n_sel, w.source.c_str(), unjoined[h].c_str());
+    }
+
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        WeightInfo& w = prog_.weights[h];
+        if (w.alias_of == 0 || w.alias_of >= prog_.weights.size()) continue;
+        const WeightInfo& base = prog_.weights[w.alias_of];
+        if (w.layout_tag != base.layout_tag || w.widen != base.widen || w.narrow != base.narrow) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' with layout '%s' vs base '%s'",
+                w.name.c_str(), base.name.c_str(),
+                w.layout_tag.empty() ? "(as it is)" : w.layout_tag.c_str(),
+                base.layout_tag.empty() ? "(as it is)" : base.layout_tag.c_str());
+            continue;
+        }
+        const int64_t b0 = base.decl.shape[0], a0 = w.decl.shape[0];
+        const bool row_tile_16 =
+            w.layout_tag == "r4d.i8h.w.frag64" || w.layout_tag == "r4d.i8.w.frag64" ||
+            w.layout_tag == "r4d.fp8.w.frag64" || w.layout_tag == "r4d.iq8r.s.t16" ||
+            w.layout_tag == "r4d.i8.s.t16";
+        if (!w.identity && !row_tile_16) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' under layout '%s', which is not row-contiguous",
+                w.name.c_str(), base.name.c_str(), w.layout_tag.c_str());
+            continue;
+        }
+        if (w.identity && (!base.row_order.empty() || w.n_sel != 1)) {
+            err(RAD_E_SHAPE, "weight '%s' cannot alias non-contiguous base '%s'",
+                w.name.c_str(), base.name.c_str());
+            continue;
+        }
+        if (row_tile_16 && (w.alias_row_off % 16 != 0 || a0 % 16 != 0)) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' [%lld, +%lld) under 16-row layout '%s', "
+                             "which requires 16-row alignment", w.name.c_str(), base.name.c_str(),
+                (long long)w.alias_row_off, (long long)a0, w.layout_tag.c_str());
+            continue;
+        }
+        if (b0 <= 0 || base.stored_bytes <= 0 || base.stored_bytes % b0 != 0) {
+            err(RAD_E_SHAPE, "weight '%s' base '%s' lacks uniform per-row stored bytes",
+                w.name.c_str(), base.name.c_str());
+            continue;
+        }
+        w.alias_byte_off = w.alias_row_off * (base.stored_bytes / b0);
+        if (w.alias_byte_off + w.stored_bytes > base.stored_bytes) {
+            err(RAD_E_SHAPE, "weight '%s' alias byte span [%lld, +%lld) exceeds base '%s' (%lld)",
+                w.name.c_str(), (long long)w.alias_byte_off, (long long)w.stored_bytes,
+                base.name.c_str(), (long long)base.stored_bytes);
+        }
     }
 }
 
@@ -2937,6 +3061,12 @@ int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, 
                                 const int64_t* total, int n) {
     if (!b) return RAD_E_INVAL;
     return B(b)->weight_shard_span_parts(w, lo, hi, total, n);
+}
+
+rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                            const RadWeightDecl* d, int64_t row_off) {
+    if (!b) return RAD_NULL_HANDLE;
+    return B(b)->weight_alias(base, name, d, row_off);
 }
 
 int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int64_t n) {

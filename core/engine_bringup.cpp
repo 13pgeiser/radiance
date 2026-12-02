@@ -4524,6 +4524,7 @@ int Engine::load_weights() {
 
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
+            if (w.alias_of > 0) continue;
             /* The planes' source: a container entry or the checkpoint tensors declare resolved,
              * giving the encoding and logical shape the share is cut in. With --weight-sidecar, a weight
              * sidecar's entry stands in for the container's of the same name (open_weight_sidecar);
@@ -4749,6 +4750,17 @@ int Engine::load_weights() {
                                           (uint8_t*)slot->ptr, dev, runs, staged, &total));
             ++n_loaded;
         }
+        for (size_t i = 1; i < r->program.weights.size(); ++i) {
+            WeightInfo& w = r->program.weights[i];
+            if (w.alias_of == 0 || w.alias_of >= r->program.weights.size()) continue;
+            const WeightInfo& bw = r->program.weights[w.alias_of];
+            w.tier = bw.tier;
+            w.site = bw.site;
+            w.slab_slot = bw.slab_slot;
+            w.ptr = bw.ptr ? (uint8_t*)bw.ptr + w.alias_byte_off : nullptr;
+            w.host_ptr = bw.host_ptr ? (uint8_t*)bw.host_ptr + w.alias_byte_off : nullptr;
+            r->mover.publish_mapped((rad_weight)i, w.ptr);
+        }
     }
 
     if (n_missing) {
@@ -4858,7 +4870,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
         };
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             const WeightInfo& w = r->program.weights[i];
-            if (w.tier == Tier::Mapped) continue;
+            if (w.tier == Tier::Mapped || w.alias_of > 0) continue;
             /* Where the weight is now: its residency, which follows the expert slab's moves (the
              * load gave every weight one). Never WeightInfo::ptr, which keeps the load's address:
              * a unit the park dropped from the slab no longer owns that slot. */

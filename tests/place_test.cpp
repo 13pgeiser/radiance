@@ -4912,4 +4912,49 @@ TEST(file_stage_reserve_budgets_zero_region_and_vram_floor_for_non_routed) {
     CHECK_EQ(file_stage_vram(dense), 0);
 }
 
+TEST(weight_alias_uses_no_extra_footprint_and_tracks_base_residency) {
+    Fixture f;
+    const rad_weight base = f.weight("blk.0.q_up", 4 * MiB, RAD_ACCESS_PER_TOKEN, 0, -1);
+    WeightInfo aw;
+    aw.name = "blk.0.q_up_shard";
+    aw.decl.dtype = RAD_U8;
+    aw.decl.rank = 1;
+    aw.decl.shape[0] = 2 * MiB;
+    aw.decl.access = RAD_ACCESS_PER_TOKEN;
+    aw.decl.shard = RAD_SHARD_ROW;
+    aw.decl.group = rad_group_layer(0);
+    aw.logical_bytes = 2 * MiB;
+    aw.stored_bytes = 2 * MiB;
+    aw.align = RAD_ALIGN_UNIT;
+    aw.alias_of = base;
+    aw.alias_row_off = 1 * MiB;
+    aw.alias_byte_off = 1 * MiB;
+    f.prog.weights.push_back(aw);
+    const rad_weight alias = (rad_weight)(f.prog.weights.size() - 1);
+    f.op("t_whole", {base}, false);
+    f.op("t_shard", {alias}, false);
+
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Ram, TablePlacement::Disk, false, false);
+    CHECK_EQ(wf.statics, align_up(4 * MiB, RAD_ALIGN_UNIT));
+
+    Config cfg = base_config();
+    cfg.placement = "all_vram";
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    CHECK_EQ(plan.weight[alias].bytes, 0);
+    CHECK_EQ(plan.weight[alias].unit, plan.weight[base].unit);
+
+    Residency res;
+    res.init(f.prog);
+    char dummy_buf[64] = {};
+    res.publish(base, dummy_buf);
+    const WeightSlot* bs = res.lookup(base);
+    const WeightSlot* as = res.lookup(alias);
+    REQUIRE(bs && as);
+    CHECK_EQ(as->ptr, (void*)(dummy_buf + 1 * MiB));
+    CHECK_EQ(as->generation, bs->generation);
+}
+
 RAD_TEST_MAIN()

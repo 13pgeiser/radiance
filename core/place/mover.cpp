@@ -54,6 +54,15 @@ int FileTier::read(uint64_t offset, int64_t bytes, void* dst, int64_t dst_cap) {
 void Residency::init(const Program& prog) {
     slot_.assign(prog.weights.size(), WeightSlot{});
     noted_.assign(prog.weights.size(), 0);
+    aliases_.assign(prog.weights.size(), {});
+    alias_off_.assign(prog.weights.size(), 0);
+    for (rad_weight w = 1; (size_t)w < prog.weights.size(); ++w) {
+        const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of > 0 && wi.alias_of < prog.weights.size()) {
+            aliases_[wi.alias_of].push_back(w);
+            alias_off_[w] = wi.alias_byte_off;
+        }
+    }
     changed_.clear();
     ++epoch_;
 }
@@ -67,8 +76,21 @@ void Residency::begin_transfer(rad_weight w, void* ptr, RadEvent ready) {
     slot_[w].ptr = ptr;
     slot_[w].ready = ready;
     ++slot_[w].generation;
-    ++epoch_;
     note(w);
+    for (rad_weight aw : aliases_[w]) {
+        slot_[aw].ptr = ptr ? (char*)ptr + alias_off_[aw] : nullptr;
+        slot_[aw].ready = ready;
+        ++slot_[aw].generation;
+        note(aw);
+    }
+    ++epoch_;
+}
+
+void Residency::settle(rad_weight w) {
+    if ((size_t)w >= slot_.size()) return;
+    slot_[w].ready = nullptr;
+    for (rad_weight aw : aliases_[w]) slot_[aw].ready = nullptr;
+    ++epoch_;
 }
 
 /* ------------------------------------------------------------------ the mover */

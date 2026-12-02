@@ -165,6 +165,12 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
             if (!dev) (*device_ok)[w] = 0u;
         }
     }
+    for (size_t w = 1; w < prog.weights.size(); ++w) {
+        const rad_weight bw = prog.weights[w].alias_of;
+        if (bw == 0 || bw >= host_ok->size()) continue;
+        if (!(*host_ok)[w]) (*host_ok)[bw] = 0u;
+        if (!(*device_ok)[w]) (*device_ok)[bw] = 0u;
+    }
 }
 
 /* Planner::build_units and pin_mapped replayed without a Plan, for the budget resolver that runs
@@ -187,6 +193,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
 
     for (rad_weight w = 1; (size_t)w < prog.weights.size(); ++w) {
         const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of > 0) continue;
         const int32_t layer = wi.decl.group.layer, expert = wi.decl.group.expert;
         size_t u;
         if (layer < 0) {
@@ -377,6 +384,7 @@ void Planner::build_units(const Program& prog, Plan* p) {
 
     for (rad_weight w = 1; (size_t)w < prog.weights.size(); ++w) {
         const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of > 0) continue;
         const int32_t layer = wi.decl.group.layer;
         const int32_t expert = wi.decl.group.expert;
 
@@ -981,6 +989,14 @@ void Planner::finish(const Program& prog, Plan* p) {
             p->totals.bytes[(int)mu.tier] += pl.bytes;
             if (mu.host_forced) p->forced_host_used += pl.bytes;
         }
+    }
+    for (size_t w = 1; w < prog.weights.size(); ++w) {
+        const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of == 0 || wi.alias_of >= prog.weights.size()) continue;
+        p->weight[w] = p->weight[wi.alias_of];
+        p->weight[w].bytes = 0;
+        p->weight[w].reason = "alias of whole weight";
+        p->unit_of_weight[w] = p->unit_of_weight[wi.alias_of];
     }
 }
 

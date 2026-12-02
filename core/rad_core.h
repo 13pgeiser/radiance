@@ -185,6 +185,11 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
+    /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
+     * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
+    rad_weight     alias_of = 0;
+    int64_t        alias_row_off = 0;
+    int64_t        alias_byte_off = 0;
 
     /* The view's source (RadWeightDecl::source and ::planes, spec §4.3). `enc` is the source's
      * encoding as the model holds it, or plain in the declared dtype when nothing is behind the

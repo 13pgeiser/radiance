@@ -109,6 +109,8 @@ public:
 
     /* The C surface, one method per rad_builder.h entry point. */
     rad_weight  decl_weight  (const char* name, const RadWeightDecl* d);
+    rad_weight  weight_alias (rad_weight base, const char* name, const RadWeightDecl* d,
+                              int64_t row_off);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);

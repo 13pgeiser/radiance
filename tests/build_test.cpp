@@ -2671,6 +2671,59 @@ TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
     }
 }
 
+TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16;
+    wd.rank = 2;
+    wd.shape[0] = 4096;
+    wd.shape[1] = 4096;
+    wd.access = RAD_ACCESS_PER_TOKEN;
+    wd.shard = RAD_SHARD_NONE;
+    wd.group = rad_group_layer(0);
+    const rad_weight whole = b.decl_weight("q_up", &wd);
+    REQUIRE(whole != 0);
+
+    RadWeightDecl ad = wd;
+    ad.shard = RAD_SHARD_ROW;
+    ad.shape[0] = 1536;
+    const rad_weight shard = b.weight_alias(whole, "q_up.shard", &ad, 1024);
+    REQUIRE(shard != 0);
+    CHECK(decl_gemm(b, whole) != 0);
+    {
+        const RadParam p[] = { RAD_RANGE("M", 1, 1), RAD_INT("N", 1536), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16") };
+        CHECK(b.decl_op("t_gemm", p, 4, &shard, 1) != 0);
+    }
+    CHECK_OK(b.finish());
+    const WeightInfo* sw = b.program().weight(shard);
+    REQUIRE(sw != nullptr);
+    CHECK_EQ(sw->alias_of, whole);
+    CHECK_EQ((long long)sw->alias_row_off, 1024LL);
+    CHECK_EQ((long long)sw->alias_byte_off, 1024LL * 4096LL * 2LL);
+
+    /* Column shard, stacked parts, chained alias, and out-of-range row span are refused. */
+    Builder bad(reg, make_meta(), make_ctx());
+    const rad_weight bw = bad.decl_weight("bw", &wd);
+    RadWeightDecl col = wd;
+    col.shard = RAD_SHARD_COL;
+    col.shape[1] = 2048;
+    CHECK_EQ(bad.weight_alias(bw, "bad_col", &col, 0), 0u);
+    CHECK_EQ(bad.weight_alias(bw, "bad_oob", &ad, 3000), 0u);
+    RadWeightDecl parts = wd;
+    parts.shard = RAD_SHARD_ROW;
+    parts.n_row_parts = 2;
+    parts.row_parts[0] = 512;
+    parts.row_parts[1] = 512;
+    parts.shape[0] = 1024;
+    CHECK_EQ(bad.weight_alias(bw, "bad_parts", &parts, 0), 0u);
+    const rad_weight ok_al = bad.weight_alias(bw, "ok_al", &ad, 0);
+    REQUIRE(ok_al != 0);
+    ad.shape[0] = 512;
+    CHECK_EQ(bad.weight_alias(ok_al, "bad_chain", &ad, 0), 0u);
+}
+
 RAD_TEST_MAIN()
 
 
