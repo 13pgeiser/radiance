@@ -11,6 +11,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cstring>
+#include <type_traits>
 
 #include "cdna_plugin.h"
 #include "cdna_common.h"
@@ -42,6 +43,7 @@ __device__ __forceinline__ uint4 widen8(uint4 w)
     return make_uint4(bf16x2_to_f16x2(w.x), bf16x2_to_f16x2(w.y), bf16x2_to_f16x2(w.z),
                       bf16x2_to_f16x2(w.w));
 }
+
 
 struct HeadQ {
     const uint8_t* joined_base;
@@ -154,8 +156,10 @@ __device__ __forceinline__ uint2 loadc8(const uint8_t* p)
  *
  * BM activation rows (32, 64 or 128) by 128 weight rows a block, four waves each a BM x 32 strip
  * (BM/16 x 2 16x16 tiles). K is staged through LDS 32 at a time; the next stage's global loads
- * are issued into registers before the current stage's MFMAs. A plain bf16 head runs the bf16 MFMA
- * (16x16x8, exact bf16 products: no f16 range limit); a quantised head decodes its codes to f16,
+ * are issued into registers before the current stage's MFMAs. A plain bf16 head runs the f16 MFMA
+ * (16x16x16, twice the 16x16x8 bf16 rate) on operands converted exactly to f16, and falls back to
+ * the bf16 MFMA for a block whose rows leave f16's exact range (emax8 / erange_bad in cdna_common.h; the
+ * products are exact either way, only the f32 summation order differs); a quantised head decodes its codes to f16,
  * applies the block scale in f32, and runs the f16 MFMA against the activation widened to f16.
  * Each lane reads 8 elements (16 bytes) of its row for 4 bf16 / 2 f16 MFMA steps, a permutation of
  * K within the stage that A and B share. */
@@ -165,7 +169,9 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
                  void* __restrict__ y, int M, int N, int K, int a_ld, int y_ld)
 {
     constexpr int KC  = 32;
-    constexpr int LP  = KC + 8;                        /* LDS row pitch in 16-bit elements (80 B) */
+    /* LDS rows of KC elements (64 bytes) unpadded, the four 16-byte chunks XOR-swizzled by
+     * row & 3 (an 80-byte pitch left the fragment reads 2-way bank conflicted on gfx908). */
+    constexpr int LP  = KC;
     constexpr int BN  = 128;
     constexpr int TM  = BM / 16;
     constexpr int NAC = (BM * 4 + kBlockThreads - 1) / kBlockThreads;   /* A 16-byte chunks a thread */
@@ -214,16 +220,26 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
             }
         }
     };
-    auto sstore = [&]() {
+    uint32_t ea[NAC], eb[2];                           /* plain head: row exponent maxima, see erange_bad */
+#pragma unroll
+    for (int i = 0; i < NAC; ++i) ea[i] = 0u;
+    eb[0] = eb[1] = 0u;
+    auto sstore = [&](auto f16c) {
+        constexpr bool F16 = decltype(f16c)::value;     /* stage f16 (WQ always does) */
 #pragma unroll
         for (int i = 0; i < NAC; ++i) {
             const int idx = i * kBlockThreads + tid;
-            if (idx < BM * 4) *(uint4*)&sA[(idx >> 2) * LP + (idx & 3) * 8] = WQ ? widen8(ra[i]) : ra[i];
+            if (!WQ && F16) ea[i] = emax8(ea[i], ra[i]);
+            if (idx < BM * 4) *(uint4*)&sA[(idx >> 2) * LP + (((idx & 3) ^ ((idx >> 2) & 3)) * 8)] = F16 ? widen8(ra[i]) : ra[i];
         }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int idx = i * kBlockThreads + tid;
             uint4 st = rb[i];
+            if (!WQ && F16) {
+                eb[i] = emax8(eb[i], rb[i]);
+                st = widen8(rb[i]);
+            }
             if (WQ) {
                 uint32_t w[4];
                 codes8_to_f16x4<ALU>(make_uint2(rb[i].x, rb[i].y), h.cdt, tbl, w);
@@ -235,60 +251,96 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
                            ((uint32_t)f32_to_f16(f16_to_f32((uint16_t)(w[j] >> 16)) * sc) << 16);
                 st = make_uint4(o[0], o[1], o[2], o[3]);
             }
-            *(uint4*)&sB[(idx >> 2) * LP + (idx & 3) * 8] = st;
+            *(uint4*)&sB[(idx >> 2) * LP + (((idx & 3) ^ ((idx >> 2) & 3)) * 8)] = st;
         }
     };
 
     v4float acc[TM][2];
+    auto run = [&](auto f16c) {
+        constexpr bool F16 = decltype(f16c)::value;
 #pragma unroll
-    for (int tm = 0; tm < TM; ++tm)
+        for (int tm = 0; tm < TM; ++tm)
 #pragma unroll
-        for (int tn = 0; tn < 2; ++tn) acc[tm][tn] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    if (WQ && !ALU) __syncthreads();                   /* the E4M3 table */
-    gload(0);
-    for (int k0 = 0; k0 < K; k0 += KC) {
-        __syncthreads();
-        sstore();
-        __syncthreads();
-        if (k0 + KC < K) gload(k0 + KC);
-        uint4 bf[2];
+            for (int tn = 0; tn < 2; ++tn) acc[tm][tn] = {0.0f, 0.0f, 0.0f, 0.0f};
+        gload(0);
+        for (int k0 = 0; k0 < K; k0 += KC) {
+            __syncthreads();
+            sstore(f16c);
+            __syncthreads();
+            if (k0 + KC < K) gload(k0 + KC);
+            /* The staging phase (load wait, convert, LDS store, barrier) at a raised priority and
+             * the MFMA run at the base one: a block's waves then reach the barrier sooner while the
+             * SIMD's other waves keep the MFMA pipe fed (+1-2%). */
+            if (!WQ) __builtin_amdgcn_s_setprio(0);
+            uint4 bf[2];
 #pragma unroll
-        for (int tn = 0; tn < 2; ++tn) bf[tn] = *(const uint4*)&sB[(wid * 32 + tn * 16 + r) * LP + 8 * g];
+            for (int tn = 0; tn < 2; ++tn) bf[tn] = *(const uint4*)&sB[(wid * 32 + tn * 16 + r) * LP + 8 * (g ^ (r & 3))];
 #pragma unroll
-        for (int tm = 0; tm < TM; ++tm) {
-            const uint4 af = *(const uint4*)&sA[(tm * 16 + r) * LP + 8 * g];
+            for (int tm = 0; tm < TM; ++tm) {
+                const uint4 af = *(const uint4*)&sA[(tm * 16 + r) * LP + 8 * (g ^ (r & 3))];
 #pragma unroll
-            for (int tn = 0; tn < 2; ++tn) {
-                if (WQ) {
-                    acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.x, af.y)),
-                                           __builtin_bit_cast(v4half, make_uint2(bf[tn].x, bf[tn].y)), acc[tm][tn]);
-                    acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.z, af.w)),
-                                           __builtin_bit_cast(v4half, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
-                } else {
-                    const uint32_t av[4] = { af.x, af.y, af.z, af.w };
-                    const uint32_t bv[4] = { bf[tn].x, bf[tn].y, bf[tn].z, bf[tn].w };
+                for (int tn = 0; tn < 2; ++tn) {
+                    if (F16) {
+                        acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.x, af.y)),
+                                               __builtin_bit_cast(v4half, make_uint2(bf[tn].x, bf[tn].y)), acc[tm][tn]);
+                        acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.z, af.w)),
+                                               __builtin_bit_cast(v4half, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
+                    } else {
+                        const uint32_t av[4] = { af.x, af.y, af.z, af.w };
+                        const uint32_t bv[4] = { bf[tn].x, bf[tn].y, bf[tn].z, bf[tn].w };
 #pragma unroll
-                    for (int s4 = 0; s4 < 4; ++s4)
-                        acc[tm][tn] = mfma_bf16(__builtin_bit_cast(v2short, av[s4]),
-                                                __builtin_bit_cast(v2short, bv[s4]), acc[tm][tn]);
+                        for (int s4 = 0; s4 < 4; ++s4)
+                            acc[tm][tn] = mfma_bf16(__builtin_bit_cast(v2short, av[s4]),
+                                                    __builtin_bit_cast(v2short, bv[s4]), acc[tm][tn]);
+                    }
                 }
             }
+            /* keeps the loop-carried copies of the next stage's loads (and their vmcnt wait) out of
+             * the MFMA run: 3-5% on the plain head's f16 pass */
+            if (!WQ) __builtin_amdgcn_sched_barrier(0);
+            if (!WQ) __builtin_amdgcn_s_setprio(2);
         }
+        if (!WQ) __builtin_amdgcn_s_setprio(0);
+    };
+
+    if (WQ && !ALU) __syncthreads();                   /* the E4M3 table */
+    if (WQ) {
+        run(std::true_type{});
+    } else {
+        /* A plain bf16 head runs the f16 MFMA (twice the bf16 rate on CDNA1) on operands converted
+         * exactly, and redoes the block with the bf16 MFMA when a row it read is out of f16's
+         * exact range (erange_bad). The four lanes of a row (tid & 3) hold its K slices. */
+        run(std::true_type{});
+        bool bad = false;
+#pragma unroll
+        for (int i = 0; i < NAC + 2; ++i) {
+            uint32_t m = i < NAC ? ea[i] : eb[i - NAC];
+            m = emax_pk(m, (uint32_t)__shfl_xor((int)m, 1));
+            m = emax_pk(m, (uint32_t)__shfl_xor((int)m, 2));
+            bad |= erange_bad(m);
+        }
+        if (__syncthreads_or(bad)) run(std::false_type{});
     }
 
+    /* Row pointers once a lane, each element a uniform offset from them; f32_to_bf16_nb. */
+    const int mr = m0 + 4 * g;
 #pragma unroll
     for (int tn = 0; tn < 2; ++tn) {
         const int n = n0 + wid * 32 + tn * 16 + r;
         if (n >= N) continue;
+        const long long base = (long long)mr * y_ld + n;
 #pragma unroll
         for (int tm = 0; tm < TM; ++tm)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const int m = m0 + tm * 16 + 4 * g + e;
-                if (m >= M) continue;
-                if (YF32) ((float*)y)[(long long)m * y_ld + n] = acc[tm][tn][e];
-                else      ((uint16_t*)y)[(long long)m * y_ld + n] = f32_to_bf16(acc[tm][tn][e]);
+                const int mo = tm * 16 + e;
+                if (mr + mo >= M) continue;
+                const float a = acc[tm][tn][e];
+                if (YF32) {
+                    ((float*)y)[base + (long long)mo * y_ld] = a;
+                } else {
+                    ((uint16_t*)y)[base + (long long)mo * y_ld] = f32_to_bf16_nb(a);
+                }
             }
     }
 }
@@ -456,8 +508,18 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
         if (wq) { if (alu) CDNA_MF(BMV, true, 1); else CDNA_MF(BMV, true, 0); }                 \
         else CDNA_MF(BMV, false, 0);                                                             \
     } while (0)
-        if (M <= 32) CDNA_MF_BM(32);
-        else if (M <= 64) CDNA_MF_BM(64);
+        /* The row tile: the smallest that holds M, then halved while the grid leaves the 120 CUs
+         * short of blocks (< 2 a CU for 128 -> 64, < 1 a CU for 64 -> 32). SDXL's M 2048, N 1280:
+         * 0.140 -> 0.120 ms; its M 154 cross-attention projections: 0.134 -> 0.095 ms. */
+        auto nblk = [&](int b) { return (long long)((N + 127) / 128) * ((M + b - 1) / b); };
+        int bm = M <= 32 ? 32 : M <= 64 ? 64 : 128;
+        if (bm == 128 && nblk(128) < 240) bm = 64;
+        if (bm == 64 && nblk(64) < 120) bm = 32;
+#ifdef CDNA_BM_TEST
+        if (const char* e = getenv("CDNA_BM")) bm = atoi(e);
+#endif
+        if (bm == 32) CDNA_MF_BM(32);
+        else if (bm == 64) CDNA_MF_BM(64);
         else CDNA_MF_BM(128);
 #undef CDNA_MF_BM
 #undef CDNA_MF

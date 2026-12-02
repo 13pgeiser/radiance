@@ -61,6 +61,11 @@ struct WScaleZero {
     int zdt;          /* -4 u4, -3 u2, -2 i8, -1 u8, 0 bf16, 1 f16, 2 f32 */
     int s_row_shift;  /* 0 for per-row (block[0]==1), 7 for 128-row blocks */
     int s_col_shift;  /* 7 for group 128, 8 for group 256 */
+    /* The w4 "szj" form (cdna_layout_gemm_nt_q_w4): one u32 a (group, row), group-major
+     * [ng][szj_ld], f16 scale low and the f16 of -(1024 + zero) high, in place of the scale and
+     * zero planes. */
+    const uint32_t* szj;
+    long long szj_ld;
 };
 
 /* Role names this reader needs, as the little-endian u64 of their first 8 bytes and the mask of
@@ -90,6 +95,7 @@ __device__ __forceinline__ bool ws_resolve_dev(WScaleZero& ws)
     constexpr uint64_t kScale  = 0x0000656c616373ull;          /* "scale\0" */
     constexpr uint64_t kScale1 = 0x00312e656c616373ull;        /* "scale.1\0" */
     constexpr uint64_t kZero   = 0x000000006f72657aull;        /* "zero\0" */
+    constexpr uint64_t kSzj    = 0x00000000006a7a73ull;        /* "szj\0" */
 #pragma unroll
     for (int i = 0; i < RAD_ENC_MAX_PLANES; ++i) {
         if (i >= n_planes) break;
@@ -97,7 +103,12 @@ __device__ __forceinline__ bool ws_resolve_dev(WScaleZero& ws)
         const uint64_t w = *(const uint64_t*)e.role;
         const uint32_t dt = e.dtype;
         const uint8_t* ptr = base + e.offset;
-        if (dev_role_is(w, kScale, 6)) {
+        if (dev_role_is(w, kSzj, 4)) {
+            ws.szj    = (const uint32_t*)ptr;
+            ws.szj_ld = e.cols;
+            ws.scale  = ptr;                                /* found: callers test scale */
+            ws.sdt    = 3;                                  /* no plain-plane fast path */
+        } else if (dev_role_is(w, kScale, 6)) {
             ws.scale       = ptr;
             ws.s_row_bytes = e.row_bytes;
             ws.s_row_shift = (e.block[0] == 128) ? 7 : 0;
@@ -128,6 +139,7 @@ __device__ __forceinline__ bool ws_resolve_dev(WScaleZero& ws)
 
 __device__ __forceinline__ float ws_scale_at(const WScaleZero& ws, int n, int g)
 {
+    if (ws.szj) return f16_to_f32((uint16_t)(ws.szj[(long long)g * ws.szj_ld + n] & 0xffffu));
     if (ws.sdt == -1) {
         const float s1 = (float)ws.scale[(long long)(n >> ws.s_row_shift) * ws.s_row_bytes + g];
         if (!ws.scale2) return s1;
@@ -149,6 +161,7 @@ __device__ __forceinline__ float ws_scale_at(const WScaleZero& ws, int n, int g)
 
 __device__ __forceinline__ int ws_zero_at(const WScaleZero& ws, int n, int g)
 {
+    if (ws.szj) return (int)((ws.szj[(long long)g * ws.szj_ld + n] >> 16) - 0xE400u);
     if (!ws.zero) return 0;
     const uint8_t* row = ws.zero + (long long)(n >> ws.s_row_shift) * ws.z_row_bytes;
     if (ws.zdt == -3) return (int)((row[g >> 2] >> ((g & 3) * 2)) & 0x03u);
@@ -553,7 +566,11 @@ __device__ __forceinline__ uint32_t w4_neg_zero_pair(int z)
 __device__ __forceinline__ void w4_scale_zero(const WScaleZero& ws, bool fast, int n, int grp,
                                               float* sc, int* z)
 {
-    if (fast) {
+    if (ws.szj) {
+        const uint32_t d = ws.szj[(long long)grp * ws.szj_ld + n];
+        *sc = f16_to_f32((uint16_t)(d & 0xffffu));
+        *z  = (int)((d >> 16) - 0xE400u);
+    } else if (fast) {
         *sc = f16_to_f32(*(const uint16_t*)(ws.scale + (long long)n * ws.s_row_bytes + grp * 2));
         const uint8_t* zr = ws.zero + (long long)n * ws.z_row_bytes;
         *z = (ws.zdt == -1) ? (int)zr[grp] : (int)((zr[grp >> 1] >> ((grp & 1) * 4)) & 0x0fu);
@@ -619,6 +636,21 @@ gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
             }
         }
 
+        /* The szj form: the R rows' (scale, zero) dwords of this group are adjacent, one 16-byte
+         * load for R = 4 (two scattered loads a row a step before: 594 -> 792 GB/s on Gemma 4's
+         * ffn_down at M = 1). */
+        uint32_t szd[R];
+        const bool szv = ws.szj != nullptr;
+        if (szv) {
+            const uint32_t* sp = ws.szj + (long long)grp * ws.szj_ld + n0;
+            if (R == 4 && n0 + 3 < N && (ws.szj_ld & 3) == 0) {
+                const uint4 v = *(const uint4*)sp;
+                szd[0] = v.x; szd[R > 1 ? 1 : 0] = v.y; szd[R > 2 ? 2 : 0] = v.z; szd[R > 3 ? 3 : 0] = v.w;
+            } else {
+#pragma unroll
+                for (int r = 0; r < R; ++r) szd[r] = (n0 + r < N) ? sp[r] : 0u;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const int n = n0 + r;
@@ -628,7 +660,12 @@ gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
                 __builtin_memcpy(q, &wv, sizeof(q));
                 float sc;
                 int z;
-                w4_scale_zero(ws, fast, n, grp, &sc, &z);
+                if (szv) {
+                    sc = f16_to_f32((uint16_t)(szd[r] & 0xffffu));
+                    z  = (int)((szd[r] >> 16) - 0xE400u);
+                } else {
+                    w4_scale_zero(ws, fast, n, grp, &sc, &z);
+                }
                 const uint32_t zz = w4_neg_zero_pair(z);
                 float p[MT];
 #pragma unroll
@@ -752,7 +789,28 @@ gemm_w4a16_mfma_small_kernel(const uint16_t* __restrict__ A, const uint8_t* __re
     const int g_hi = (g_lo + per < ng) ? (g_lo + per) : ng;
 
     v4float acc = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (w4_sz_fast(ws)) {
+    if (ws.szj) {
+        /* The hot path below with the szj form: a lane's (scale, zero) dword, 16 rows of a group
+         * adjacent. */
+        for (int grp0 = g_lo; grp0 < g_hi; grp0 += U) {
+            uint4 qv[U], av[U][4];
+            uint32_t d_raw[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int grp = (grp0 + u < g_hi) ? (grp0 + u) : grp0;
+                qv[u]    = *(const uint4*)(brow + (grp << 6));
+                d_raw[u] = ws.szj[(long long)grp * ws.szj_ld + nc];
+                w4_load_act<A_IS_BF16>(arow + (grp << 7), a_ok, av[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int grp = grp0 + u;
+                const int z = (int)((d_raw[u] >> 16) - 0xE400u);
+                const float sc = (grp < g_hi && n_ok) ? f16_to_f32((uint16_t)(d_raw[u] & 0xffffu)) : 0.0f;
+                acc += w4_mfma_group(qv[u], av[u], z) * sc;
+            }
+        }
+    } else if (w4_sz_fast(ws)) {
         /* Hot path: every load of U groups is issued, unpredicated, before any of them is used,
          * so one wave keeps U*(16 + 64) bytes a lane in flight with no waits in between. */
         const uint16_t* srow = (const uint16_t*)(ws.scale + (long long)nc * ws.s_row_bytes);
@@ -946,7 +1004,9 @@ gemm_w4a8i8_t128_kernel(const int8_t* __restrict__ A, const float* __restrict__ 
                         long long lda, long long ldas, long long ldb_bytes, long long ldy)
 {
     using namespace w4t;
-    constexpr int LDSW = BK + 16;
+    /* Unpadded BK-byte rows, 16-byte chunks XOR-swizzled by row & (CPR - 1): a BK + 16 pitch
+     * (144 bytes) left the ds_read_b128 fragment reads 2-way bank conflicted on gfx908. */
+    constexpr int LDSW = BK;
     constexpr int SPG  = 128 / BK;                   /* stages a group */
     constexpr int NA   = BM * BK / 16 / NT;          /* A 16-byte chunks a thread */
     constexpr int CPR  = BK / 16;                    /* A chunks a row */
@@ -1009,7 +1069,7 @@ gemm_w4a8i8_t128_kernel(const int8_t* __restrict__ A, const float* __restrict__ 
 #pragma unroll
         for (int i = 0; i < NA; ++i) {
             const int idx = i * NT + tid, row = idx / CPR, c = idx % CPR;
-            *(uint4*)(sA + row * LDSW + c * 16) = ra[i];
+            *(uint4*)(sA + row * LDSW + ((c ^ (row & (CPR - 1))) * 16)) = ra[i];
         }
         /* 32 codes, byte i holding k = 2i (low nibble) and 2i + 1, to 32 int8 in k order. */
 #pragma unroll
@@ -1026,9 +1086,9 @@ gemm_w4a8i8_t128_kernel(const int8_t* __restrict__ A, const float* __restrict__ 
                 o[2 * j]     = ((x0 | 0x80808080u) - zz) ^ 0x80808080u;   /* bytewise code - zero */
                 o[2 * j + 1] = ((x1 | 0x80808080u) - zz) ^ 0x80808080u;
             }
-            uint4* dst = (uint4*)(sB + col * LDSW + c * 32);
-            dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
-            dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+            const int sw = col & (CPR - 1);
+            *(uint4*)(sB + col * LDSW + (((2 * c) ^ sw) * 16))     = make_uint4(o[0], o[1], o[2], o[3]);
+            *(uint4*)(sB + col * LDSW + (((2 * c + 1) ^ sw) * 16)) = make_uint4(o[4], o[5], o[6], o[7]);
         }
         if ((st % SPG) == 0) {
             if (tid < BM)           sAs[tid] = s_pref;
@@ -1061,10 +1121,10 @@ gemm_w4a8i8_t128_kernel(const int8_t* __restrict__ A, const float* __restrict__ 
             int4 af[4], bf[TN];
 #pragma unroll
             for (int t = 0; t < 4; ++t)
-                af[t] = *(const int4*)(sA + (wm * 64 + t * 16 + r) * LDSW + kh * 64 + 16 * g);
+                af[t] = *(const int4*)(sA + (wm * 64 + t * 16 + r) * LDSW + (((4 * kh + g) ^ (r & (CPR - 1))) * 16));
 #pragma unroll
             for (int t = 0; t < TN; ++t)
-                bf[t] = *(const int4*)(sB + (wn * WTN + t * 16 + r) * LDSW + kh * 64 + 16 * g);
+                bf[t] = *(const int4*)(sB + (wn * WTN + t * 16 + r) * LDSW + (((4 * kh + g) ^ (r & (CPR - 1))) * 16));
 #pragma unroll
             for (int s4 = 0; s4 < 4; ++s4) {
 #pragma unroll
@@ -1090,16 +1150,18 @@ gemm_w4a8i8_t128_kernel(const int8_t* __restrict__ A, const float* __restrict__ 
         }
     }
 
+    const int mr = bm0 + wm * 64 + 4 * g;              /* row pointers once, uniform offsets */
 #pragma unroll
     for (int tn = 0; tn < TN; ++tn) {
         const int n = bn0 + wn * WTN + tn * 16 + r;
         if (n >= N) continue;
+        uint16_t* yp = Y + (long long)mr * ldy + n;
 #pragma unroll
         for (int tm = 0; tm < 4; ++tm)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const int m = bm0 + wm * 64 + tm * 16 + 4 * g + e;
-                if (m < M) Y[(long long)m * ldy + n] = f32_to_bf16(acc[tm][tn][e]);
+                const int mo = tm * 16 + e;
+                if (mr + mo < M) yp[(long long)mo * ldy] = f32_to_bf16_nb(acc[tm][tn][e]);
             }
     }
 }
@@ -1836,6 +1898,115 @@ extern "C" int cdna_relayout_gemm_nt_q_i8_rowmajor(const RadParam* p, int n_p, i
     return rad_planes_relayout(enc, sel, planes, n_planes, dst, dst_bytes);
 }
 
+
+/* ---- the w4 "szj" stored form of the (scale, zero) operand ------------------------------------
+ *
+ * For an f16 scale and an integer zero point (u2, u4 or u8) at group 128 a row: one u32 a (group,
+ * row), group-major [ng][N], the scale's f16 bits low and the f16 of -(1024 + zero) high (0xE400 |
+ * zero, exact). The w4 kernels read both from one dword, the decode GEMV a wave's four rows in one
+ * 16-byte load; two scattered loads a row a step (a 2-byte scale, a byte or nibble of zero) cost
+ * the GEMV more than its arithmetic (594 -> 792 GB/s, Gemma 4's ffn_down at M = 1). Lossless and
+ * derived only from the planes: the inverse below recovers them bit for bit. It takes 4 bytes a
+ * group where the planes took 2.5 (u4 zeros), ~2% of a w4 weight. Behind the same header and entry
+ * form as rad.planes, under its own tag since the bytes are not the planes'. */
+#define CDNA_W4_SZJ_TAG "cdna.w4.szj"
+
+static bool w4_szj_eligible(const RadEncoding* enc, const int* sel, const RadTensor* planes)
+{
+    const RadEncPlane& sc = enc->plane[sel[0]];
+    const RadEncPlane& zr = enc->plane[sel[1]];
+    if (sc.dtype != RAD_F16 || sc.block[0] != 1 || sc.block[1] != 128) return false;
+    if (zr.block[0] != 1 || zr.block[1] != 128) return false;
+    if (zr.dtype != RAD_U4 && zr.dtype != RAD_U8 && zr.dtype != RAD_U2) return false;
+    if (planes[0].rank != 2 || planes[1].rank != 2) return false;
+    return planes[0].shape[0] == planes[1].shape[0] && planes[0].shape[1] == planes[1].shape[1] &&
+           planes[0].dtype == RAD_F16 && planes[1].dtype == zr.dtype;
+}
+
+static int64_t w4_szj_data_off() { return rad_planes_round((int64_t)sizeof(RadPlanesHeader) + (int64_t)sizeof(RadPlanesEntry)); }
+
+static int64_t w4_szj_bytes(const RadTensor* planes)
+{
+    const int64_t N = planes[0].shape[0], ng = planes[0].shape[1];
+    return rad_planes_round(w4_szj_data_off() + N * ng * 4);
+}
+
+static int w4_szj_layout(const RadTensor* planes, RadLayout* out)
+{
+    if (!out) return RAD_E_SHAPE;
+    std::memset(out, 0, sizeof *out);
+    out->tag = CDNA_W4_SZJ_TAG;
+    out->dtype = planes[0].dtype;
+    out->rank = 1;
+    out->shape[0] = w4_szj_bytes(planes);
+    out->align = RAD_PLANES_ALIGN;
+    out->bytes = out->shape[0];
+    return RAD_OK;
+}
+
+static uint32_t w4_zero_get(const RadTensor& zp, int64_t n, int64_t g)
+{
+    const int64_t ng = zp.shape[1];
+    const uint8_t* row = (const uint8_t*)zp.data + n * rad_dtype_bytes(zp.dtype, ng);
+    if (zp.dtype == RAD_U8) return row[g];
+    if (zp.dtype == RAD_U4) return (row[g >> 1] >> ((g & 1) * 4)) & 0x0fu;
+    return (row[g >> 2] >> ((g & 3) * 2)) & 0x03u;                       /* RAD_U2 */
+}
+
+static int w4_szj_relayout(const RadEncoding* enc, const RadTensor* planes, void* dst, int64_t dst_bytes)
+{
+    const int64_t N = planes[0].shape[0], ng = planes[0].shape[1];
+    const int64_t bytes = w4_szj_bytes(planes), off = w4_szj_data_off();
+    if (!dst || dst_bytes < bytes || !planes[0].data || !planes[1].data) return RAD_E_SHAPE;
+    uint8_t* d = (uint8_t*)dst;
+    std::memset(d, 0, (size_t)off);
+    RadPlanesHeader h{};
+    h.magic = RAD_PLANES_MAGIC;
+    h.n_planes = 1;
+    std::memcpy(h.transform, enc->transform, RAD_ENC_STR);
+    h.bytes = bytes;
+    RadPlanesEntry e{};
+    std::strncpy(e.role, "szj", RAD_ENC_STR);
+    e.dtype = RAD_U32;
+    e.kind = RAD_PLANE_TILED;
+    e.block[0] = 1; e.block[1] = 128;
+    e.rows = ng; e.cols = N;
+    e.row_bytes = N * 4;
+    e.offset = off;
+    std::memcpy(d, &h, sizeof h);
+    std::memcpy(d + sizeof h, &e, sizeof e);
+    const uint16_t* sc = (const uint16_t*)planes[0].data;
+    uint32_t* t = (uint32_t*)(d + off);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t g = 0; g < ng; ++g)
+            t[g * N + n] = (uint32_t)sc[n * ng + g] | ((0xE400u | w4_zero_get(planes[1], n, g)) << 16);
+    if (bytes > off + N * ng * 4) std::memset(d + off + N * ng * 4, 0, (size_t)(bytes - off - N * ng * 4));
+    return RAD_OK;
+}
+
+static int w4_szj_unrelayout(const RadTensor* planes, const void* src, int64_t src_bytes)
+{
+    const int64_t N = planes[0].shape[0], ng = planes[0].shape[1];
+    if (!src || src_bytes < w4_szj_bytes(planes) || !planes[0].data || !planes[1].data) return RAD_E_SHAPE;
+    const uint32_t* t = (const uint32_t*)((const uint8_t*)src + w4_szj_data_off());
+    uint16_t* sc = (uint16_t*)planes[0].data;
+    const RadTensor& zp = planes[1];
+    const int64_t zrb = rad_dtype_bytes(zp.dtype, ng);
+    std::memset(zp.data, 0, (size_t)(N * zrb));
+    for (int64_t n = 0; n < N; ++n) {
+        uint8_t* row = (uint8_t*)zp.data + n * zrb;
+        for (int64_t g = 0; g < ng; ++g) {
+            const uint32_t v = t[g * N + n];
+            sc[n * ng + g] = (uint16_t)(v & 0xffffu);
+            const uint32_t z = (v >> 16) - 0xE400u;
+            if (zp.dtype == RAD_U8)      row[g] = (uint8_t)z;
+            else if (zp.dtype == RAD_U4) row[g >> 1] |= (uint8_t)((z & 0x0fu) << ((g & 1) * 4));
+            else                         row[g >> 2] |= (uint8_t)((z & 0x03u) << ((g & 3) * 2));
+        }
+    }
+    return RAD_OK;
+}
+
 extern "C" int cdna_layout_gemm_nt_q_w4(const RadParam* p, int n_p, int operand,
                                         const RadEncoding* enc, const int* sel,
                                         const RadTensor* planes, int n, RadLayout* out)
@@ -1873,6 +2044,7 @@ extern "C" int cdna_layout_gemm_nt_q_w4(const RadParam* p, int n_p, int operand,
         if (zr.dtype != RAD_U8 && zr.dtype != RAD_I8 && zr.dtype != RAD_U2 && zr.dtype != RAD_U4 &&
             zr.dtype != RAD_F16 && zr.dtype != RAD_BF16)
             return RAD_E_DTYPE;
+        if (w4_szj_eligible(enc, sel, planes)) return w4_szj_layout(planes, out);
         return rad_planes_layout(enc, sel, planes, n, out);
     }
     return RAD_E_UNSUPPORTED;
@@ -1885,7 +2057,21 @@ extern "C" int cdna_relayout_gemm_nt_q_w4(const RadParam* p, int n_p, int operan
 {
     (void)p; (void)n_p;
     if (operand != Q_BSCALE) return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (n_planes == 2 && w4_szj_eligible(enc, sel, planes))
+        return w4_szj_relayout(enc, planes, dst, dst_bytes);
     return rad_planes_relayout(enc, sel, planes, n_planes, dst, dst_bytes);
+}
+
+extern "C" int cdna_unrelayout_gemm_nt_q_w4(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const void* src, int64_t src_bytes,
+                                            const RadTensor* planes, int n_planes)
+{
+    (void)p; (void)n_p;
+    if (operand != Q_BSCALE) return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (n_planes == 2 && w4_szj_eligible(enc, sel, planes))
+        return w4_szj_unrelayout(planes, src, src_bytes);
+    return rad_planes_unrelayout(enc, sel, src, src_bytes, planes, n_planes);
 }
 
 /* ---- mxfp4a8 ---- */

@@ -586,11 +586,11 @@ if(TARGET spechub)
   target_link_libraries(spechub_wiring_test PRIVATE ${CMAKE_DL_LIBS})
   target_compile_definitions(spechub_wiring_test PRIVATE
     RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
-  if(RAD_HIP_FOUND)
-    get_target_property(_spechub_arch spechub HIP_ARCHITECTURES)
-    if(_spechub_arch)
-      target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
-    endif()
+  # The plugin's own answer: every target inherits HIP_ARCHITECTURES, so a HIP build whose targets
+  # spechub has no device rows for (gfx908 alone) would otherwise expect rows it never built.
+  get_target_property(_spechub_defs spechub COMPILE_DEFINITIONS)
+  if(_spechub_defs AND "RAD_SPECHUB_WITH_DEVICE=1" IN_LIST _spechub_defs)
+    target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
   endif()
   add_dependencies(spechub_wiring_test spechub)
   # spechub_device_test runs the plugin's device verify rows against their host rows on a card

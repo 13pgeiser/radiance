@@ -108,6 +108,15 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 
+# A GNU build-id on every binary: rad-kbench names its reference cache by the build-ids of a kernel
+# library and what it links, and caches nothing for a library that has none. GCC and most distros'
+# clang pass --build-id by default; a clang configured without ENABLE_LINKER_BUILD_ID does not.
+include(CheckLinkerFlag)
+check_linker_flag(CXX "-Wl,--build-id=sha1" RAD_LINKER_BUILD_ID)
+if(RAD_LINKER_BUILD_ID)
+  add_link_options(-Wl,--build-id=sha1)
+endif()
+
 # Before the ABI: its INSTALL_INTERFACE path uses CMAKE_INSTALL_INCLUDEDIR, which would otherwise
 # expand to nothing and silently export the wrong include directory.
 include(GNUInstallDirs)

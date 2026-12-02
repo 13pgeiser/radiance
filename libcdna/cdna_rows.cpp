@@ -600,7 +600,9 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
       ROW(cGemmQW4a16M64), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_w4a16_m64, nullptr,
-      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr },
+      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr,
+      cdna_unrelayout_gemm_nt_q_w4 },
+
     { "gemm_nt_q_w4a8i8_tiled", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 64x64 tiled GEMM for asymmetric 4-bit weight against per-group i8 activation",
       "M >= 1, group 128, K a multiple of 128",
@@ -608,7 +610,9 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_TILED,
       ROW(cGemmQW4a8i8), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_w4a8i8, nullptr,
-      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr },
+      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr,
+      cdna_unrelayout_gemm_nt_q_w4 },
+
     { "gemm_nt_q_w2a8_mfma", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 GEMM for 2-bit asymmetric draft head against quant_act_i8 activation",
       "M >= 1, group 128, K a multiple of 128",
@@ -616,7 +620,9 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
       ROW(cGemmQW2a8), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_w2a8, nullptr,
-      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr },
+      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr,
+      cdna_unrelayout_gemm_nt_q_w4 },
+
     { "gemm_nt_q_fp8a16_m16", "gemm_nt_q", "gemm",
       "bf16 activation against block-scaled E4M3 weight at decode heights (M <= 8)",
       "M <= 8, group 128, K a multiple of 128",
