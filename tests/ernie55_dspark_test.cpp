@@ -52,9 +52,25 @@ RadBuildCtx dspark_ctx(int rank = 0, int world = 1, int max_spec = 7, int64_t ma
     return c;
 }
 
-void dspark_encs(RadBuilder& b) {
+/* IQR-V4's routed experts: the rotated computed trellis (u3) at one f32 scale a row. */
+RadEncoding rad_enc_iqr() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", RAD_U3, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 128;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* `iqr`: every routed layer's experts, the drafter's stages included, as IQR's trellis. */
+void dspark_encs(RadBuilder& b, bool iqr = false) {
     const auto iq8r = rad_enc_iq8r();
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto mx = iqr ? rad_enc_iqr() : rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     const auto bf16 = rad_enc_plain(RAD_BF16);
     b.encs = {
         { "ffn_gate_up_exps", mx },
@@ -467,6 +483,38 @@ TEST(ernie55_dspark_lint_is_clean_over_trunk_context_and_query_passes) {
             check_schemas(b, ctxs);
         }
     }
+}
+
+/* The drafter's three stages share the trunk's routed arm: with IQR experts throughout they read
+ * rotated int8 at 128 like the trunk's layers, and the passes stay lint clean. */
+TEST(ernie55_dspark_stages_take_the_int8_arm_with_iqr_experts) {
+    MetaKV mk = dspark_meta();
+    for (int world : { 1, 2 }) {
+        const int rank = world - 1;
+        RadBuilder b;
+        dspark_encs(b, true);
+        RadBuildCtx ctx = dspark_ctx(rank, world);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
+        int routed = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "moe_gemm_q") {
+                CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+                ++routed;
+            }
+        CHECK_EQ(routed, 2 * (42 + 3));
+        auto trunk = kit(b, { 8, 8 }, { 33 });
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 2, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, world);
+        CHECK_PASSES(b, ctxs);
+    }
+    /* A drafter stage left MXFP4 under IQR trunk experts is refused. */
+    RadBuilder b;
+    dspark_encs(b, true);
+    b.encs.insert(b.encs.begin(), { "blk.44.ffn_gate_up_exps", rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32) });
+    RadBuildCtx ctx = dspark_ctx(0, 1);
+    CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }), RAD_E_DTYPE);
 }
 
 /* The stages rotate with plain RoPE at rope_theta 8e6 and no YaRN (rad_block_ernie_dspark.h,

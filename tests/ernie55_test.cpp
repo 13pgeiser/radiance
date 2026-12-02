@@ -41,13 +41,30 @@ RadBuildCtx ernie55_ctx(int rank = 0, int world = 1, int64_t max_tok = 256, int6
     return c;
 }
 
-void ernie55_encs(RadBuilder& b, bool block_fp8_trunk = false) {
+/* IQR-V4's routed experts: the rotated computed trellis at one f32 scale a row. */
+RadEncoding rad_enc_iqr(uint32_t codes) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", codes, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 128;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* `iqr`: the routed experts as IQR-V4's trellis, u3 gate_up and u4 down (a projection may take
+ * its own width), instead of the release's MXFP4. */
+void ernie55_encs(RadBuilder& b, bool block_fp8_trunk = false, bool iqr = false) {
     const auto trunk = block_fp8_trunk ? rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) : rad_enc_iq8r();
     const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     const auto bf16 = rad_enc_plain(RAD_BF16);
     b.encs = {
-        { "ffn_gate_up_exps", mx },
-        { "ffn_down_exps", mx },
+        { "ffn_gate_up_exps", iqr ? rad_enc_iqr(RAD_U3) : mx },
+        { "ffn_down_exps", iqr ? rad_enc_iqr(RAD_U4) : mx },
         { "attn_kv_a_rope", bf16 },
         { "attn_comp_proj", bf16 },
         { "attn_idx_wk", bf16 },
@@ -192,6 +209,59 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
             }
         }
     }
+}
+
+TEST(ernie55_serves_iqr_experts_on_the_int8_arm_at_tp1_tp2_and_tp3) {
+    MetaKV mk = ernie55_meta();
+    for (int world : { 1, 2, 3 }) {
+        const int rank = world - 1;
+        RadBuilder b;
+        ernie55_encs(b, false, true);
+        RadBuildCtx ctx = ernie55_ctx(rank, world);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(ernie55::models[0]->moe_cfg.arm8);
+        CHECK(ernie55::models[0]->moe_probe.expert_iqr);
+        /* No MXFP8 codes anywhere: the routed arm's two quantisers a layer are rotated int8 at
+         * one scale a 128, the trunk's at 256. */
+        CHECK_EQ(count_op(b, "quant_act_fp8"), 0);
+        int q128 = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "had_quant_act_i8g" && pint(&o, "group") == 128) ++q128;
+        CHECK_EQ(q128, 84);
+        int routed = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "moe_gemm_q") {
+                CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+                CHECK_EQ(pint(&o, "a_group"), 128);
+                ++routed;
+            }
+        CHECK_EQ(routed, 84);
+        int64_t base = 0, count = 0;
+        REQUIRE_EQ(ernie55::ep_split(rank, world, nullptr, &base, &count), RAD_OK);
+        const RecWeight* gu = find_w(b, "blk.1.ffn_gate_up_exps." + std::to_string(base) + ".weight");
+        const RecWeight* dn = find_w(b, "blk.42.ffn_down_exps." + std::to_string(base) + ".weight");
+        REQUIRE(gu && dn);
+        CHECK_EQ(gu->d.dtype, (uint32_t)RAD_U3);
+        CHECK_EQ(dn->d.dtype, (uint32_t)RAD_U4);
+        bool noted = false;
+        for (const std::string& n : b.notes) noted = noted || n.find("IQR trellis experts") != std::string::npos;
+        CHECK(noted);
+        auto dec = kit(b, { 1, 1 }, {});
+        auto pre = kit(b, {}, { 32, 32 });
+        auto mix = kit(b, { 1 }, { 17 });
+        auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get(), mix.get() }, rank, world);
+        CHECK_PASSES(b, ctxs);
+    }
+}
+
+TEST(ernie55_refuses_a_container_mixing_the_two_expert_arms) {
+    MetaKV mk = ernie55_meta();
+    RadBuilder b;
+    ernie55_encs(b, false, true);
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    b.encs.insert(b.encs.begin(), { "blk.30.ffn_gate_up_exps", mx });
+    RadBuildCtx ctx = ernie55_ctx(0, 2);
+    CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }), RAD_E_DTYPE);
 }
 
 TEST(ernie55_declares_and_runs_block_fp8_trunk) {

@@ -2,8 +2,9 @@
  * codes at group 256) and byte-exact OCP MXFP4 routed experts (data/recipes/ernie55-iq8r.recipe):
  * four mHC residual streams over 37 HCA layers (heavily compressed attention: one entry per 128
  * tokens plus a 128-token window) and 6 DSA layers (absorbed MLA over a token-level indexer's top
- * 2048 plus the window), a dense SiTU layer 0 and 42 latent MoE layers (512 MXFP4 experts at top 10
- * in a 2048-wide latent, W4A8 as Baidu trained them), and a multimax logit head.
+ * 2048 plus the window), a dense SiTU layer 0 and 42 latent MoE layers (512 experts at top 10 in a
+ * 2048-wide latent: the release's MXFP4, W4A8 as Baidu trained them, or IQR-V4's computed trellis
+ * re-quantised from it, data/recipes/ernie55-iqr-v4.recipe), and a multimax logit head.
  * With --num-speculative-tokens 7 the bundled DSpark drafter (model.mtp.*) proposes a block of
  * seven: three more H+MoE layers over the outputs of trunk layers 40, 41 and 42.
  * docs/ARCHITECTURES.md describes the model, its drafter and their traps.
@@ -80,6 +81,9 @@ struct Model {
     ErnieDsa::Caches dsa_caches{};
     ErnieDense::Wire fw{};
     ErnieMoe::Config moe_cfg{};
+    /* Layer 1's experts, probed before the wire: their format chooses the routed arm
+     * (ErnieMoe::Config::arm8) and layer 1 takes this probe (Config::probed). */
+    MoeQ::Config moe_probe{};
     ErnieMoe::Wire mw{};
     /* The hot-first split's router labels (ErnieMoe::Config::order), [layer][label]; empty when
      * the experts keep their numbering. */
@@ -712,6 +716,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 g.attn_world, world - 1, g.attn_world - 1);
     m.moe_cfg.rows = std::min<int64_t>(g.max_tok, 1024);
     m.moe_cfg.reduce = world > 1;
+    /* The routed arm: layer 1's experts (the first this rank owns) decide it before any wire is
+     * sized. MXFP4 (the release) reads MXFP8 codes; a form on the int8 grid (IQR-V4's trellis)
+     * reads rotated int8 codes at one scale a 128. Every other routed layer must match. */
+    RAD_ARCH_TRY(ErnieMoe::probe(b, nm, g, 1, m.moe_cfg, nm.ckpt("model.layers.1.block_sparse_moe"),
+                                 &m.moe_probe));
+    m.moe_cfg.arm8 = ErnieMoe::int8_arm(m.moe_probe);
+    m.moe_cfg.probed = &m.moe_probe;
     /* Probe the trunk's encoding from layer 1's latent-in projection. Supports IQ8R (group 256)
      * and the release's block-FP8 trunk (fp8_e4m3*bf16[128x128]); other formats are refused. */
     m.layers.resize(kLayers);
@@ -787,9 +798,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     RAD_ARCH_TRY(head(b, m));
     if (m.draft) RAD_ARCH_TRY(drafter(b, m));
-    rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, MXFP4 experts (%lld a rank) "
+    rad_note(b, "ERNIE-5.5-Flash: TP%d, 43 mHC layers, 37 HCA + 6 DSA, %s experts (%lld a rank) "
                 "under %s, %s",
-             world, (long long)m.moe_cfg.n_expert,
+             world,
+             !m.moe_cfg.arm8 ? "MXFP4" : m.moe_probe.expert_iqr ? "IQR trellis" : "int8-grid",
+             (long long)m.moe_cfg.n_expert,
              g.i8_group ? "an IQ8R trunk" : "a block-FP8 trunk",
              m.draft ? "the bundled DSpark drafter (block 7)" : "no drafter");
     return RAD_OK;
@@ -900,5 +913,5 @@ RAD_ARCH_CHAT_FORMAT(ernie55)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(ernie55, "ernie55", "", "0.1.0",
-                "ERNIE-5.5-Flash IQ8R trunk + MXFP4 experts, mHC/HCA/DSA, latent MoE")
+                "ERNIE-5.5-Flash IQ8R trunk + MXFP4 or IQR experts, mHC/HCA/DSA, latent MoE")
 #endif
