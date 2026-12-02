@@ -2091,4 +2091,182 @@ TEST(cast_v3_clamped_cos_soft_ramp_tgate_and_ood_whiten) {
     CHECK_EQ(rm.cv.cast_router_data.size(), (size_t) ((1 + R) * HD + 2 * R + 1 + HD));
 }
 
+TEST(cast_think_exit_by_effort_inheritance_fallback_validation_and_salt) {
+    constexpr int64_t D = 8, L = 4, R = 2, E = 2;
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l)
+        w.tensors.push_back({ "direction." + std::to_string(l), std::vector<float>((size_t) (E * D), 0.5f), E });
+
+    const char* kJsonBase = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]]
+        }
+    })";
+    const char* kJsonEffort = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit": {
+                "enabled": false,
+                "think_close_token": 248069,
+                "pid_gate_index": -1,
+                "ramp_tokens": 256,
+                "bias_start": 2.0,
+                "bias_max": 12.0,
+                "min_think_tokens": 1024,
+                "max_think_tokens": 8192
+            },
+            "think_exit_by_effort": {
+                "low":    { "enabled": true, "min_think_tokens": 256,  "max_think_tokens": 1024,  "reserve_output_tokens": 512 },
+                "medium": { "enabled": true, "min_think_tokens": 512,  "max_think_tokens": 3072,  "reserve_output_tokens": 1024 },
+                "high":   { "enabled": true, "min_think_tokens": 1536, "max_think_tokens": 8192,  "reserve_output_tokens": 2048 },
+                "xhigh":  { "enabled": true, "min_think_tokens": 2048, "max_think_tokens": 14336, "reserve_output_tokens": 2560, "bias_max": 16.0 }
+            }
+        }
+    })";
+    const char* kJsonBadKey = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit_by_effort": { "ultra": { "enabled": true } }
+        }
+    })";
+    const char* kJsonBadNested = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "think_exit_by_effort": { "low": { "enabled": true, "bias_start": 9.0, "bias_max": 4.0 } }
+        }
+    })";
+
+    const Loaded base_l = load(w, D, L, "cast-eff-base.gguf", kJsonBase, 1);
+    const Loaded eff_l  = load(w, D, L, "cast-eff-on.gguf",   kJsonEffort, 1);
+    REQUIRE_OK(base_l.rc);
+    REQUIRE_OK(eff_l.rc);
+
+    /* Base think_exit is disabled, yet has_think_exit() is true because effort overrides are active. */
+    CHECK(!eff_l.cv.cast_think_exit.enabled);
+    CHECK(eff_l.cv.has_think_exit());
+    /* Sampler-only: cast_salt MUST remain identical (zero KV prefix-cache invalidation). */
+    CHECK_EQ(base_l.cv.cast_salt, eff_l.cv.cast_salt);
+
+    /* Omitted fields inherit cleanly from base think_exit; overridden fields apply per effort. */
+    const auto& c_low   = eff_l.cv.think_exit_for_effort("low");
+    const auto& c_med   = eff_l.cv.think_exit_for_effort("MEDIUM"); /* case-insensitive */
+    const auto& c_high  = eff_l.cv.think_exit_for_effort("high");
+    const auto& c_xhigh = eff_l.cv.think_exit_for_effort("xhigh");
+    const auto& c_empty = eff_l.cv.think_exit_for_effort("");
+    const auto& c_unk   = eff_l.cv.think_exit_for_effort("unmapped");
+
+    CHECK(c_low.enabled && c_med.enabled && c_high.enabled && c_xhigh.enabled);
+    CHECK(!c_empty.enabled && !c_unk.enabled);
+    CHECK_EQ(c_low.think_close_token, 248069);   /* inherited */
+    CHECK_EQ(c_low.ramp_tokens, 256);            /* inherited */
+    CHECK_EQ(c_low.pid_gate_index, -1);          /* inherited */
+    CHECK_EQ(c_low.max_think_tokens, 1024);
+    CHECK_EQ(c_med.max_think_tokens, 3072);
+    CHECK_EQ(c_high.max_think_tokens, 8192);
+    CHECK_EQ(c_xhigh.max_think_tokens, 14336);
+    CHECK(std::fabs(c_xhigh.bias_max - 16.0f) < 1e-5f);
+    CHECK(std::fabs(c_low.bias_max - 12.0f) < 1e-5f); /* inherited */
+
+    /* At t_think=1200: low is already ramping, while high/xhigh are still below min_think_tokens. */
+    CHECK(rad::cast_think_exit_boost(c_low,   true, 1200, 0.0f, 1.0f, 1200, 16384) > 2.0f);
+    CHECK_EQ(rad::cast_think_exit_boost(c_high,  true, 1200, 0.0f, 1.0f, 1200, 16384), 0.0f);
+    CHECK_EQ(rad::cast_think_exit_boost(c_xhigh, true, 1200, 0.0f, 1.0f, 1200, 16384), 0.0f);
+    CHECK_EQ(rad::cast_think_exit_boost(c_empty, true, 9999, 0.0f, 1.0f, 9999, 16384), 0.0f);
+
+    /* Invalid effort keys and invalid nested values are refused. */
+    CHECK_EQ(load(w, D, L, "cast-eff-badkey.gguf", kJsonBadKey, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-eff-badval.gguf", kJsonBadNested, 1).rc, (int) RAD_E_INVAL);
+}
+
+TEST(cast_ttc_route_n_parsing_validation_and_salt_invariance) {
+    constexpr int64_t D = 8, L = 4, R = 3, E = 2;
+    GgufWriter w;
+    w.strs.push_back({ "general.architecture", "controlvector" });
+    w.strs.push_back({ "controlvector.model_hint", "qwen4exp" });
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t) D, 0.0f), 0 });
+    w.tensors.push_back({ "router.w",  std::vector<float>((size_t) (R * D), 0.25f), R });
+    for (int l = 1; l < L; ++l)
+        w.tensors.push_back({ "direction." + std::to_string(l),
+                              std::vector<float>((size_t) (E * D), 0.1f), E });
+
+    const char* kBaseJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "route_names": ["general_qa", "deep_reasoning", "code"],
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]]
+        }
+    })";
+    const char* kRouteNJson = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "route_names": ["general_qa", "deep_reasoning", "code"],
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [1, 3, 2]
+        }
+    })";
+    const char* kBadLen = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [1, 3]
+        }
+    })";
+    const char* kBadRange0 = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [0, 3, 1]
+        }
+    })";
+    const char* kBadRange17 = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 3],
+        "cast": {
+            "router_layer": 2, "n_routes": 3, "n_experts": 2,
+            "router_bias": [0.0, 0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1], [0, 1, 0]],
+            "ttc_route_n": [1, 17, 1]
+        }
+    })";
+
+    const Loaded b = load(w, D, L, "cast-trn-base.gguf", kBaseJson, 1);
+    const Loaded r = load(w, D, L, "cast-trn-ok.gguf", kRouteNJson, 1);
+    REQUIRE_OK(b.rc);
+    REQUIRE_OK(r.rc);
+    CHECK(!b.cv.has_cast_ttc_route_n());
+    CHECK(r.cv.has_cast_ttc_route_n());
+    REQUIRE_EQ(r.cv.cast_ttc_route_n.size(), 3u);
+    CHECK_EQ(r.cv.cast_ttc_route_n[0], 1);
+    CHECK_EQ(r.cv.cast_ttc_route_n[1], 3);
+    CHECK_EQ(r.cv.cast_ttc_route_n[2], 2);
+    /* Server-side TTC branch count metadata MUST NOT invalidate KV prefix-cache salt. */
+    CHECK_EQ(b.cv.cast_salt, r.cv.cast_salt);
+
+    /* Wrong length and out-of-range values are rejected cleanly. */
+    CHECK_EQ(load(w, D, L, "cast-trn-badlen.gguf", kBadLen, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-trn-bad0.gguf", kBadRange0, 1).rc, (int) RAD_E_INVAL);
+    CHECK_EQ(load(w, D, L, "cast-trn-bad17.gguf", kBadRange17, 1).rc, (int) RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()

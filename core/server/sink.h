@@ -112,6 +112,14 @@ public:
     int32_t progress_total() const    { return prog_total_.load(std::memory_order_acquire); }
     int32_t progress_cached() const   { return prog_cached_.load(std::memory_order_acquire); }
 
+    /* CAST prefill primary route decision published right after the prefill-last step
+     * (-2 = not yet observed / non-CAST, -1 = abstained / OOD, >= 0 = primary route index). */
+    void set_cast_route(int32_t route) {
+        cast_route_.store(route, std::memory_order_release);
+        notify();
+    }
+    int32_t cast_route() const { return cast_route_.load(std::memory_order_acquire); }
+
     /* ------------------------------------------------------------------ consumer: HTTP */
 
     /* Copies up to `max` tokens out and returns how many; never blocks. With `alts`, token i's
@@ -196,6 +204,7 @@ private:
     std::atomic<int32_t>  prog_done_{-1};
     std::atomic<int32_t>  prog_total_{0};
     std::atomic<int32_t>  prog_cached_{0};
+    std::atomic<int32_t>  cast_route_{-2};
     std::vector<SinkAlt>  alts_;                 /* [capacity * alt_w_], parallel to ring_ */
     std::vector<int32_t>  alt_n_;                /* [capacity] */
     int                   alt_w_ = 0;
@@ -239,6 +248,9 @@ inline void sink_drafts(void* s, int32_t n, int32_t accepted) {
 }
 inline void sink_embedding(void* s, const float* v, int64_t n) {
     if (s) static_cast<Sink*>(s)->set_embedding(v, n);
+}
+inline void sink_cast_route(void* s, int32_t route) {
+    if (s) static_cast<Sink*>(s)->set_cast_route(route);
 }
 
 }  /* namespace server */

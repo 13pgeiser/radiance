@@ -704,4 +704,88 @@ TEST(scheduler_max_in_flight_is_parsed_and_bounded) {
         "    model: /tmp/m.gguf\n"));
 }
 
+TEST(ttc_and_max_ttc_seqs_yaml_and_slot_sizing) {
+    /* Stock default: TTC off, max_ttc_seqs == 0, effective_slot_seqs() == max_seqs. */
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload(
+            "models:\n"
+            "  m:\n"
+            "    model: /tmp/m.gguf\n"
+            "    max-num-seqs: 8\n",
+            &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 1u);
+        const Config& c = fc.models[0].cfg;
+        CHECK(!c.ttc_enabled());
+        CHECK_EQ(c.max_seqs, 8);
+        CHECK_EQ(c.max_ttc_seqs, 0);
+        CHECK_EQ(c.effective_max_ttc_seqs(), 8);
+        CHECK_EQ(c.effective_slot_seqs(), 8);
+        CHECK(c.ttc.mode == TtcMode::Off);
+        CHECK_EQ(c.ttc.max_n, 1);
+    }
+
+    /* Auto max_ttc_seqs (0 -> 2 * max_seqs) when TTC is enabled without explicit max-ttc-seqs. */
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload(
+            "models:\n"
+            "  m:\n"
+            "    model: /tmp/m.gguf\n"
+            "    max-num-seqs: 8\n"
+            "    ttc-default-mode: auto\n"
+            "    ttc-max-n: 4\n",
+            &fc), RAD_OK);
+        const Config& c = fc.models[0].cfg;
+        CHECK(c.ttc_enabled());
+        CHECK_EQ(c.max_seqs, 8);
+        CHECK_EQ(c.max_ttc_seqs, 0);
+        CHECK_EQ(c.effective_max_ttc_seqs(), 16);
+        CHECK_EQ(c.effective_slot_seqs(), 16);
+        CHECK(c.ttc.mode == TtcMode::Auto);
+        CHECK_EQ(c.ttc.max_n, 4);
+        CHECK(c.ttc.elastic);
+        CHECK(c.ttc.early_cancel);
+    }
+
+    /* Explicit max-ttc-seqs + ttc-route-n YAML list + elastic/early-cancel toggles. */
+    {
+        fleet::FleetConfig fc;
+        CHECK_EQ(yload(
+            "models:\n"
+            "  m:\n"
+            "    model: /tmp/m.gguf\n"
+            "    max-num-seqs: 4\n"
+            "    max-ttc-seqs: 24\n"
+            "    ttc-default-mode: math\n"
+            "    ttc-max-n: 4\n"
+            "    ttc-elastic: false\n"
+            "    ttc-early-cancel: false\n"
+            "    ttc-route-n: [1, 3, 1, 2]\n",
+            &fc), RAD_OK);
+        const Config& c = fc.models[0].cfg;
+        CHECK(c.ttc_enabled());
+        CHECK_EQ(c.max_seqs, 4);
+        CHECK_EQ(c.max_ttc_seqs, 24);
+        CHECK_EQ(c.effective_max_ttc_seqs(), 24);
+        CHECK_EQ(c.effective_slot_seqs(), 24);
+        CHECK(c.ttc.mode == TtcMode::Math);
+        CHECK(!c.ttc.elastic);
+        CHECK(!c.ttc.early_cancel);
+        REQUIRE_EQ(c.ttc.route_n.size(), 4u);
+        CHECK_EQ(c.ttc.route_n[0], 1);
+        CHECK_EQ(c.ttc.route_n[1], 3);
+        CHECK_EQ(c.ttc.route_n[2], 1);
+        CHECK_EQ(c.ttc.route_n[3], 2);
+    }
+
+    /* Invalid TTC values (and removed thinking-based ttc-effort-n) are rejected cleanly. */
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-default-mode: bogus}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-max-n: 0}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-max-n: 17}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-route-n: [1, 99]}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-route-n: [0, 3]}\n"));
+    CHECK(refused("models:\n  m: {model: /tmp/m.gguf, ttc-effort-n: {low: 1}}\n"));
+}
+
 RAD_TEST_MAIN()

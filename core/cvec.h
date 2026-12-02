@@ -32,11 +32,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -286,6 +288,8 @@ struct ControlVector {
     std::vector<CastTokenGateConfig> cast_gates;                  /* K <= 4 commit-only Leaky-PID or soft-ramp token gates */
     std::vector<float>               cast_gate_tbl;               /* [80 + (per_gate_mu ? 2*stride : 1+stride) * gw] f32 */
     CastThinkExitConfig              cast_think_exit;             /* Stage-2 zero-KV </think> sampler exit (default off) */
+    std::map<std::string, CastThinkExitConfig> cast_think_exit_by_effort; /* optional low/medium/high/xhigh overrides */
+    std::vector<int>                 cast_ttc_route_n;            /* optional per-route TTC branch counts [n_routes], each 1..16 */
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
@@ -297,7 +301,25 @@ struct ControlVector {
         return has_cast() && (cast_ood_rank > 0 || cast_ood_whiten_mode > 0);
     }
     bool has_cast_gates() const { return has_cast() && !cast_gates.empty() && !cast_gate_tbl.empty(); }
-    bool has_think_exit() const { return has_cast() && cast_think_exit.enabled; }
+    bool has_cast_ttc_route_n() const { return has_cast() && !cast_ttc_route_n.empty(); }
+    bool has_think_exit() const {
+        if (!has_cast()) return false;
+        if (cast_think_exit.enabled) return true;
+        for (const auto& kv : cast_think_exit_by_effort)
+            if (kv.second.enabled) return true;
+        return false;
+    }
+    /* Resolve active Stage-2 </think> exit config for a request's `reasoning_effort` (case-insensitive).
+     * Falls back cleanly to base `cast_think_exit` when effort is empty or unmapped. */
+    const CastThinkExitConfig& think_exit_for_effort(const std::string& effort) const {
+        if (!effort.empty() && !cast_think_exit_by_effort.empty()) {
+            std::string lo = effort;
+            for (char& c : lo) c = (char) std::tolower((unsigned char) c);
+            const auto it = cast_think_exit_by_effort.find(lo);
+            if (it != cast_think_exit_by_effort.end()) return it->second;
+        }
+        return cast_think_exit;
+    }
     int64_t dir_width() const { return n_embd * (dir_streams > 1 ? dir_streams : 1); }
     int64_t cast_dir_width() const { return n_embd * (cast_dir_streams > 1 ? cast_dir_streams : 1); }
     int64_t cast_router_width() const {

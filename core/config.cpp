@@ -90,6 +90,18 @@ static const Flag g_flags[] = {
                                         "preempting the lowest-priority running request; 0\n"
                                         "(default 5000) falls back on the next step" },
     { "--max-num-seqs",       "N",      "the largest number of sequences one step may carry" },
+    { "--max-ttc-seqs",       "N",      "lightweight decode slot ceiling for parallel KV-shared TTC\n"
+                                        "branches (decoupled from --max-num-seqs KV reservation;\n"
+                                        "0 = auto: 2 x --max-num-seqs when TTC is enabled)" },
+    { "--ttc-default-mode",   "MODE",   "off (default) | auto | math | general -- native C++\n"
+                                        "KV-shared parallel Test-Time Compute mode" },
+    { "--ttc-max-n",          "N",      "default/ceiling branch count for native TTC (1..16; default 1)" },
+    { "--ttc-elastic",        "BOOL",   "true (default) | false -- dynamically clamp TTC N under live\n"
+                                        "scheduler concurrency and KV headroom" },
+    { "--ttc-early-cancel",   "BOOL",   "true (default) | false -- immediately cancel running sibling\n"
+                                        "branches once a strict math majority forms" },
+    { "--ttc-route-n",        "LIST",   "N0,N1,...: per-CAST-route branch counts (1..16 per route;\n"
+                                        "overrides .control-vector.json cast.ttc_route_n)" },
     { "--max-model-len",      "N",      "context bound; 0 takes the model's training context" },
     { "--rope-scaling",       "SPEC",   "yarn:FACTOR[:ORIG]: static YaRN over the container's own rotary\n"
                                         "keys, no reconvert (docs/YARN.md); none: off" },
@@ -793,6 +805,58 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--preempt-wait-ms"))       { if (!num(0, INT64_MAX, &c->preempt_wait_ms)) return RAD_E_INVAL; }
         else if (S("--max-num-seqs"))          { if (!num(1, INT64_MAX, &c->max_seqs)) return RAD_E_INVAL; }
+        else if (S("--max-ttc-seqs"))          { if (!num(0, 256, &c->max_ttc_seqs)) return RAD_E_INVAL; }
+        else if (S("--ttc-default-mode"))      {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "off" || lo == "none" || lo == "false" || lo == "0") c->ttc.mode = TtcMode::Off;
+            else if (lo == "auto")    c->ttc.mode = TtcMode::Auto;
+            else if (lo == "math")    c->ttc.mode = TtcMode::Math;
+            else if (lo == "general") c->ttc.mode = TtcMode::General;
+            else { RAD_ERR("--ttc-default-mode takes off, auto, math or general -- got '%s'", v); return RAD_E_INVAL; }
+        }
+        else if (S("--ttc-max-n"))             {
+            int64_t n = 1;
+            if (!num(1, 16, &n)) return RAD_E_INVAL;
+            c->ttc.max_n = (int)n;
+        }
+        else if (S("--ttc-elastic") || S("--ttc-early-cancel")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            bool on = false;
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  on = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") on = false;
+            else { RAD_ERR("%s takes true/false or on/off -- got '%s'", a.c_str(), v); return RAD_E_INVAL; }
+            if (S("--ttc-elastic")) c->ttc.elastic = on;
+            else                    c->ttc.early_cancel = on;
+        }
+        else if (S("--ttc-route-n"))           {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->ttc.route_n.clear();
+            const std::string all = v;
+            size_t at = 0;
+            while (at <= all.size()) {
+                const size_t end = std::min(all.find(',', at), all.size());
+                const std::string item = all.substr(at, end - at);
+                if (!item.empty()) {
+                    int64_t nv = 1;
+                    if (!parse_int("--ttc-route-n", item.c_str(), 1, 16, &nv))
+                        return RAD_E_INVAL;
+                    if (c->ttc.route_n.size() >= 16) {
+                        RAD_ERR("--ttc-route-n accepts at most 16 route entries");
+                        return RAD_E_INVAL;
+                    }
+                    c->ttc.route_n.push_back((int)nv);
+                }
+                at = end + 1;
+            }
+            if (c->ttc.route_n.empty()) {
+                RAD_ERR("--ttc-route-n requires at least one integer in [1, 16]");
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--max-model-len"))         { if (!num(0, INT64_MAX, &c->max_ctx)) return RAD_E_INVAL; }
         else if (S("--rope-scaling")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -1870,6 +1934,27 @@ const ShowRow kShow[] = {
           return c.long_prefill_token_threshold > 0 ? num(c.long_prefill_token_threshold)
                                                     : std::string("0 (off)"); } },
     { "--max-num-seqs",       [](const Config& c) { return num(c.max_seqs); } },
+    { "--max-ttc-seqs",       [](const Config& c) {
+          return c.max_ttc_seqs > 0 ? num(c.max_ttc_seqs)
+                                    : std::string("0 (auto: ") + num(c.effective_max_ttc_seqs()) + ")"; } },
+    { "--ttc-default-mode",   [](const Config& c) {
+          switch (c.ttc.mode) {
+              case TtcMode::Auto:    return std::string("auto");
+              case TtcMode::Math:    return std::string("math");
+              case TtcMode::General: return std::string("general");
+              default:               return std::string("off");
+          } } },
+    { "--ttc-max-n",          [](const Config& c) { return num(c.ttc.max_n); } },
+    { "--ttc-elastic",        [](const Config& c) { return onoff(c.ttc.elastic); } },
+    { "--ttc-early-cancel",   [](const Config& c) { return onoff(c.ttc.early_cancel); } },
+    { "--ttc-route-n",        [](const Config& c) {
+          if (c.ttc.route_n.empty()) return std::string("(from control vector / none)");
+          std::string s;
+          for (int n : c.ttc.route_n) {
+              if (!s.empty()) s += ",";
+              s += std::to_string(n);
+          }
+          return s; } },
     { "--max-model-len",      [](const Config& c) {
           return c.max_ctx ? num(c.max_ctx) : std::string("0 (the model's training context)"); } },
     { "--rope-scaling",       [](const Config& c) { return or_none(c.rope_scaling, "the checkpoint's own"); } },

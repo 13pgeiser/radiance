@@ -594,6 +594,7 @@ public:
     /* Per-engine CAST auto-routing runtime config and optional trace slot queue. */
     void    set_cast_config(const CastRuntimeConfig& cfg) { builder_.set_cast_config(cfg); }
     std::vector<int32_t> take_cast_route_slots() { return builder_.take_cast_route_slots(); }
+    std::vector<std::pair<int32_t, void*>> take_cast_route_events() { return builder_.take_cast_route_events(); }
     std::vector<int32_t> take_cond_proj_trace() { return builder_.take_cond_proj_trace(); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */

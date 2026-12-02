@@ -843,6 +843,8 @@ struct FakeScheduler : IScheduler {
     std::map<uint64_t, Sink*> sinks;     /* every issued id's sink */
     std::vector<std::thread> workers;
     std::atomic<uint64_t> next_id{1};
+    /* Optional simulated CAST prefill route published to each sink before token 0 (-2 = unset). */
+    int32_t cast_route = -2;
 
     ~FakeScheduler() override { join_all(); }
 
@@ -881,11 +883,13 @@ struct FakeScheduler : IScheduler {
         const int fst = fail_status;
         const char* fwhy = fail_why;
         const int32_t nd = drafts;
+        const int32_t cr = cast_route;
         std::vector<float> vec = embedding;
         if (embed_mark_length && !vec.empty()) vec[0] = (float)r.prompt.size();
-        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, np, embed, vec] {
+        workers.emplace_back([sink, cap, text, h, fst, fwhy, nd, cr, np, embed, vec] {
             sink_admitted(sink);
             sink_prompt_stats(sink, 8, 4);
+            if (cr != -2) sink_cast_route(sink, cr);
             if (embed) {
                 if (fst) { sink_fail(sink, fst, fwhy); return; }
                 if (!vec.empty()) sink_embedding(sink, vec.data(), (int64_t)vec.size());
@@ -963,6 +967,7 @@ struct FakeScheduler : IScheduler {
         Sink* s = sink(i);
         for (unsigned char c : bytes) s->push((int32_t)c);
     }
+    void set_cast_route(size_t i, int32_t route) { sink(i)->set_cast_route(route); }
     void finish(size_t i, Finish f) { sink(i)->finish(f); }
 
     /* After the server is gone: every id it was given was reaped exactly once, after its sink

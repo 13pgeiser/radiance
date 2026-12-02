@@ -23,6 +23,7 @@
 #include "metrics.h"
 #include "oai.h"
 #include "sink.h"
+#include "ttc.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -149,6 +150,9 @@ struct ServerOptions {
      * requests hold. */
     int64_t     queue_depth = 0;
     int64_t     max_seqs = 256;
+    /* Lightweight decode slot pool ceiling for native C++ KV-shared TTC (0 => auto). */
+    int64_t     max_ttc_seqs = 0;
+    TtcConfig   ttc{};
     int         retry_after_s = 1;
 
     int64_t     max_ctx = 0;
@@ -497,8 +501,31 @@ private:
     bool  pump(std::vector<Generation>& gens, const OaiRequest& r);
     bool  all_done(const std::vector<Generation>& gens) const;
 
-    HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r);
-    HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r);
+    HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                     std::vector<Generation>* pre_submitted = nullptr);
+    HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                      std::vector<Generation>* pre_submitted = nullptr);
+
+    /* Native C++ KV-shared parallel Test-Time Compute (server.cpp). */
+    struct TtcRunState;
+    static ChoiceOut ttc_build_choice(const OaiRequest& r, const Generation& g);
+    static int       ttc_pick_fallback_branch(const std::vector<TtcBranchSnapshot>& snaps,
+                                              const std::vector<Generation>& gens);
+    static std::vector<TtcJudgeCandidate> ttc_collect_candidates(
+        TtcMode mode, const std::vector<TtcBranchSnapshot>& snaps,
+        const std::vector<Generation>& gens);
+    int  ttc_start_judge(const OaiRequest& r, TtcMode mode,
+                         const std::vector<TtcJudgeCandidate>& candidates,
+                         OaiRequest* judge_req, std::vector<Generation>* judge_gens,
+                         ApiError* err);
+    HttpResponse ttc_route_coupled_completion(const HttpRequest& req, OaiRequest& r,
+                                              TtcResolved tr, int64_t eff_max_ttc_seqs);
+    HttpResponse ttc_blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                         const TtcResolved& tr,
+                                         std::vector<Generation>* pre_submitted = nullptr);
+    HttpResponse ttc_streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                          const TtcResolved& tr,
+                                          std::vector<Generation>* pre_submitted = nullptr);
 
     /* `quiet` says the request's line at the debug level: one of the many small passes a
      * realtime session makes, which its own lines account for. */

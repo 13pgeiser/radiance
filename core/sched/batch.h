@@ -30,6 +30,7 @@ struct CastRuntimeConfig {
     bool    reroute_on_think_close = false;
     bool    per_token_route        = false;
     int32_t post_tool_token        = -1;
+    bool    report_route_to_sink   = false; /* publish prefill route to Request::sink for route-coupled TTC */
 
     void sanitize() {
         think_after = std::max<int64_t>(0, think_after);
@@ -176,10 +177,23 @@ public:
         cast_cfg_ = cfg;
         cast_cfg_.sanitize();
         cast_route_slots_.clear();
+        cast_route_sinks_.clear();
     }
     std::vector<int32_t> take_cast_route_slots() {
         std::vector<int32_t> out;
         out.swap(cast_route_slots_);
+        return out;
+    }
+    std::vector<std::pair<int32_t, void*>> take_cast_route_events() {
+        std::vector<std::pair<int32_t, void*>> out;
+        const size_t n = cast_route_slots_.size();
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            void* sk = i < cast_route_sinks_.size() ? cast_route_sinks_[i] : nullptr;
+            out.push_back({ cast_route_slots_[i], sk });
+        }
+        cast_route_slots_.clear();
+        cast_route_sinks_.clear();
         return out;
     }
     std::vector<int32_t> take_cond_proj_trace() {
@@ -402,6 +416,7 @@ private:
     std::vector<Derived>  derived_;
     CastRuntimeConfig     cast_cfg_{};
     std::vector<int32_t>  cast_route_slots_;
+    std::vector<void*>    cast_route_sinks_;
     std::vector<int32_t>  cond_proj_trace_;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).

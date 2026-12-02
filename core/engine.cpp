@@ -1115,7 +1115,8 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
             return RAD_E_INVAL;
         }
     }
-    sc.max_seqs      = cfg_.max_seqs;
+    const int64_t slot_seqs = cfg_.effective_slot_seqs();
+    sc.max_seqs      = slot_seqs;
     sc.max_spec      = cfg_.n_spec;
     /* The real step bound, not the sizing declare's level: the sampler's planes must be the same
      * buffers in every declare of the program (plan_level compares them), and a step can sample
@@ -1135,9 +1136,9 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     RadBufDecl d{};
     d.dtype    = RAD_I32;
     d.rank     = 1;
-    d.shape[0] = cfg_.max_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
+    d.shape[0] = slot_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
     if (cfg_.max_tok > 0)
-        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, cfg_.max_seqs));
+        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, slot_seqs));
     d.kind     = RAD_BUF_PERSIST;
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
     return tok ? RAD_OK : RAD_E_STATE;
@@ -1813,24 +1814,35 @@ int Engine::step_loop() {
         }
 
         if (t_on) phase_mark(PH_SAVE);
-        /* Optional CAST routing trace (only active when RADIANCE_CAST_TRACE=1; zero sync otherwise). */
+        /* Optional CAST routing readback: active when RADIANCE_CAST_TRACE=1 or when router-coupled
+         * TTC (`ttc_route_n`) needs the prefill primary route published to Request::sink (zero sync
+         * otherwise). */
         if (cvec_.has_cast() && !cast_devs_.empty() && cast_devs_[0].seq_route) {
-            const std::vector<int32_t> trace_slots = sched_.take_cast_route_slots();
-            if (!trace_slots.empty() && !ranks_.empty() && ranks_[0] &&
+            const auto route_events = sched_.take_cast_route_events();
+            if (!route_events.empty() && !ranks_.empty() && ranks_[0] &&
                 rad_dev_set(ranks_[0]->device) >= 0) {
+                static const bool cast_trace_on = []() {
+                    const char* e = std::getenv("RADIANCE_CAST_TRACE");
+                    return e && *e && std::strcmp(e, "0") != 0;
+                }();
                 int32_t routes_h[kCastMaxSeqSlots];
                 float   ood_h[kCastMaxSeqSlots] = {};
-                const bool has_ood = cvec_.has_cast_ood() && cast_devs_[0].ood_dist != nullptr;
+                const bool has_ood = cast_trace_on && cvec_.has_cast_ood() &&
+                                     cast_devs_[0].ood_dist != nullptr;
                 const bool ok_r = rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
                                                    sizeof(routes_h), ranks_[0]->ctx.stream()) >= 0;
                 const bool ok_o = !has_ood ||
                                   rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
                                                    sizeof(ood_h), ranks_[0]->ctx.stream()) >= 0;
                 if (ok_r && ok_o && rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
-                    for (int32_t card : trace_slots) {
+                    for (const auto& ev : route_events) {
+                        const int32_t card = ev.first;
+                        void* const sink = ev.second;
                         if (card < 0 || card >= kCastMaxSeqSlots) continue;
                         const int32_t raw = routes_h[card];
                         const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
+                        if (sink) server::sink_cast_route(sink, rt1);
+                        if (!cast_trace_on) continue;
                         const int32_t rt2 = raw < 0 ? -1 : ((raw >> 4) & 0xF);
                         const int32_t cq  = raw < 0 ? 0  : ((raw >> 8) & 0x1FF);
                         const int32_t w2q = raw < 0 ? 0  : ((raw >> 17) & 0x7F);
@@ -2236,11 +2248,6 @@ int Engine::cast_pid_commit_step(const StepPlan& plan, const StepOut& so,
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
     think_exit_rows_.clear();
     if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
-    const CastThinkExitConfig& cfg = cvec_.cast_think_exit;
-    const float gate_u_max =
-        (cfg.pid_gate_index >= 0 && (size_t) cfg.pid_gate_index < cvec_.cast_gates.size())
-            ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
-            : 1.0f;
 
     auto prompt_closed = [](const Request* r) -> bool {
         if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
@@ -2257,6 +2264,15 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
         const Request* r = e.req;
         if (!r || !r->use_cast || !r->sp.reasoning.known() || prompt_closed(r)) continue;
+
+        /* Per-request reasoning_effort resolution: uses think_exit_by_effort[effort] when
+         * configured, falling back cleanly to base cast.think_exit. */
+        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(r->reasoning_effort);
+        if (!cfg.enabled) continue;
+        const float gate_u_max =
+            (cfg.pid_gate_index >= 0 && (size_t) cfg.pid_gate_index < cvec_.cast_gates.size())
+                ? cvec_.cast_gates[(size_t) cfg.pid_gate_index].u_max
+                : 1.0f;
 
         const int32_t close_tok = (cfg.think_close_token >= 0)
                                       ? cfg.think_close_token
@@ -3496,7 +3512,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
     } else {
-        RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        Config sched_cfg = cfg_;
+        sched_cfg.max_seqs = cfg_.effective_slot_seqs();
+        RAD_TRY(sched_.init(ranks_[0]->program, sched_cfg, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
         if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
     }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
@@ -3530,7 +3548,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
     loop_status_.store(RAD_OK, std::memory_order_release);
-    done_.reserve((size_t)cfg_.max_seqs);
+    done_.reserve((size_t)cfg_.effective_slot_seqs());
 
     rank_threads_.clear();
     producers_stopped_.store(false, std::memory_order_release);
@@ -4407,10 +4425,27 @@ int Engine::run_server() {
     o.api_key  = cfg_.api_key;
     o.local_hosts = cfg_.allow_hosts;
     o.trusted_proxies = cfg_.trusted_proxies;
-    o.max_seqs = cfg_.max_seqs;
+    o.max_seqs = cfg_.effective_slot_seqs();
+    o.max_ttc_seqs = cfg_.effective_max_ttc_seqs();
+    o.ttc = cfg_.ttc;
+    if (cvec_.has_cast()) {
+        o.ttc.route_names = cvec_.cast_route_names;
+        if (o.ttc.route_n.empty() && cvec_.has_cast_ttc_route_n()) {
+            o.ttc.route_n = cvec_.cast_ttc_route_n;
+            /* When the loaded CAST bundle activates route-coupled TTC without an explicit
+             * --ttc-default-mode, enable Auto mode so ttc_route_n drives branch counts cleanly. */
+            bool any_gt1 = false;
+            for (int rn : o.ttc.route_n) if (rn > 1) any_gt1 = true;
+            if (any_gt1) {
+                if (o.ttc.mode == TtcMode::Off) o.ttc.mode = TtcMode::Auto;
+                if (cfg_.max_ttc_seqs <= 0 && o.max_ttc_seqs <= cfg_.max_seqs)
+                    o.max_ttc_seqs = cfg_.max_seqs * 2;
+            }
+        }
+    }
     /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
      * floor of 8 keeps a small batch from refusing what it would queue. */
-    o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
+    o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, o.max_seqs);
     if (cfg_.max_n <= 0)
         decide("--max-n", std::to_string(o.max_n), "the larger of 8 and --max-num-seqs");
     o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;

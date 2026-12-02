@@ -790,6 +790,9 @@ struct Request {
      * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
      * ["refusal", "auto"] composes both. */
     bool                 use_cast = false;
+    /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") for per-effort
+     * Stage-2 zero-KV </think> exit resolution (empty => base think_exit). */
+    std::string          reasoning_effort;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
@@ -895,6 +898,18 @@ struct Request {
 
 /* --p2p: whether the collectives use the cards' peer access. */
 enum { RAD_P2P_AUTO = 0, RAD_P2P_ON = 1, RAD_P2P_OFF = 2 };
+
+/* Native C++ KV-shared parallel Test-Time Compute (TTC) mode (100% opt-in; Off by default). */
+enum class TtcMode : uint8_t { Off = 0, Auto = 1, Math = 2, General = 3 };
+
+struct TtcConfig {
+    TtcMode mode          = TtcMode::Off;
+    int     max_n         = 1;     /* 1..16; <= 1 disables static TTC unless overridden or route-coupled */
+    bool    elastic       = true;  /* clamp effective N under live scheduler & KV load */
+    bool    early_cancel  = true;  /* cancel running siblings once strict math majority forms */
+    std::vector<int>         route_n;     /* optional per-CAST-route branch counts [0..n_routes-1], each 1..16 */
+    std::vector<std::string> route_names; /* populated from active CAST bundle for X-TTC-Route telemetry */
+};
 
 struct Config {
     std::string model;                 /* path to the .rad, or a Hugging Face repo id (hf_model.h) */
@@ -1075,6 +1090,26 @@ struct Config {
      * the vector by name sees no extra entry. A client that can only choose a model sends nothing
      * else, and a gateway can allow or refuse the name. Needs --control-vector off or on. */
     std::string control_vector_variant;
+
+    /* --max-ttc-seqs N: lightweight decode slot pool ceiling decoupled from --max-num-seqs so
+     * parallel KV-shared TTC branches do not multiply prompt KV cache reservations. 0 = auto
+     * (2 * max_seqs when TTC is enabled, else max_seqs). */
+    int64_t   max_ttc_seqs = 0;
+    TtcConfig ttc{};
+
+    bool ttc_enabled() const {
+        if (ttc.mode != TtcMode::Off && ttc.max_n > 1) return true;
+        for (int n : ttc.route_n)
+            if (n > 1) return true;
+        return max_ttc_seqs > 0;
+    }
+    int64_t effective_max_ttc_seqs() const {
+        if (max_ttc_seqs > 0) return max_ttc_seqs;
+        return ttc_enabled() ? (max_seqs * 2) : max_seqs;
+    }
+    int64_t effective_slot_seqs() const {
+        return std::max(max_seqs, effective_max_ttc_seqs());
+    }
     int64_t checkpoint_interval = 2048;   /* linear-state checkpoints (spec §7.3) */
     /* Checkpoint intervals one step may carry of a prefill alone in its step, from an interval
      * boundary past the first (--prefill-span; 1 splits at every interval). The step's rows stay

@@ -1093,7 +1093,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.slot_base  = slot_base_;
     bc.world_size = cfg_.tp;
     bc.max_tok    = max_tok;
-    bc.max_seqs   = cfg_.max_seqs;
+    const int64_t slot_seqs = cfg_.effective_slot_seqs();
+    bc.max_seqs   = slot_seqs;
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
     bc.draft_head_off = cfg_.spec_ngram > 0 ? 1 : 0;
@@ -1254,6 +1255,8 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_gates              = std::move(cv.cast_gates);
             table.cast_gate_tbl           = std::move(cv.cast_gate_tbl);
             table.cast_think_exit         = cv.cast_think_exit;
+            table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
+            table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
             table.n_dirs            = cv.n_dirs;
             table.path              = file;
         } else {
@@ -1716,6 +1719,8 @@ int Engine::declare() {
             cfg.reroute_on_think_close = cvec_.cast_reroute_on_think_close;
             cfg.per_token_route = cvec_.cast_per_token_route;
             cfg.post_tool_token = cvec_.cast_post_tool_token;
+            cfg.report_route_to_sink =
+                !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
             cfg.sanitize();
             cast_cfg_ = cfg;
             if (cvec_.has_think_exit()) {
@@ -2079,7 +2084,7 @@ void Engine::probe_arena_levels() {
         return;
     }
     int64_t lo = 1;
-    const int64_t rows_min = cfg_.max_seqs * (1 + std::max(cfg_.n_spec, 0));
+    const int64_t rows_min = cfg_.effective_slot_seqs() * (1 + std::max(cfg_.n_spec, 0));
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
     std::vector<int64_t> want;

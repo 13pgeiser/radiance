@@ -24,7 +24,8 @@ struct DeriveInput {
     int64_t                  state_chunk = 1;            /* the resolved linear-state chunk length */
     int32_t                  conv_window = 1;            /* conv_width - 1 + max_spec */
     const CastRuntimeConfig* cast_cfg = nullptr;         /* per-engine CAST config (nullptr => defaults) */
-    std::vector<int32_t>*    cast_trace_slots = nullptr; /* per-engine optional trace slots (RADIANCE_CAST_TRACE=1) */
+    std::vector<int32_t>*    cast_trace_slots = nullptr; /* per-engine optional trace/route slots */
+    std::vector<void*>*      cast_trace_sinks = nullptr; /* parallel Request::sink pointers for route-coupled TTC */
     std::vector<int32_t>*    cond_proj_trace = nullptr;  /* packed (slot<<16)|card for conditional projection trace */
 };
 
