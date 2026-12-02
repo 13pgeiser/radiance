@@ -679,8 +679,10 @@ struct GateQuant {
     bool silu_only = false;
 
     /* act "situ" (ERNIE-5.5's SituAndMul): `op` is situ_mul over [gate|up] into the bf16 plane,
-     * and when not bf16/silu_only, `op_q` is quant_act_fp8 over it at the pair's group (and ue8m0
-     * for MXFP8 per-32 expert inputs). The constants are set before declare. */
+     * and when not bf16/silu_only, `op_q` quantises it at the pair's group: quant_act_fp8 into an
+     * E4M3 pair (ue8m0 for MXFP8 per-32 expert inputs), or into an int8 pair the model fed
+     * (ActQ::q8_fed), had_quant_act_i8g where those codes are rotated (an IQR or int8 routed arm)
+     * and quant_act_i8g where not. The constants are set before declare. */
     bool   situ = false;
     double situ_beta = 4.0, situ_linear_beta = 25.0;
 
@@ -711,11 +713,11 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     ungated = std::strcmp(act_name, "relu2") == 0;
     situ = std::strcmp(act_name, "situ") == 0;
     if (situ) {
-        if (!gate_up || !a.x || n <= 0 || clipped || rot || a.q8_fed ||
-            !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.q || !a.s))) {
+        if (!gate_up || !a.x || n <= 0 || clipped || rot || (a.q8_fed && a.ue8m0) ||
+            !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.cq() || !a.cs()))) {
             fprintf(stderr, "radiance: a SiTU gate is situ_mul over [gate|up] into the bf16 plane, "
-                            "then quant_act_fp8 into an E4M3 pair; unclamped, unrotated, positive "
-                            "betas\n");
+                            "then quant_act_fp8 into an E4M3 pair or the int8 quantiser into a fed "
+                            "int8 pair; unclamped, unrotated E4M3, positive betas\n");
             return RAD_E_INVAL;
         }
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
@@ -729,8 +731,9 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         op_q = 0;
         if (!op) return RAD_E_INVAL;
         if (bf16) return RAD_OK;
-        op_q = decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), g.dtype, a.ue8m0, a.x,
-                                 a.q, a.s);
+        const char* qn = a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g")
+                                  : "quant_act_fp8";
+        op_q = decl_quant_act_ex(b, qn, rows, n, a.cg(), g.dtype, a.ue8m0, a.x, a.cq(), a.cs());
         return op_q ? RAD_OK : RAD_E_INVAL;
     }
     if (ungated) {

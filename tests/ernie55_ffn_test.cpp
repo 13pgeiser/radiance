@@ -273,6 +273,53 @@ TEST(situ_gate_is_situ_mul_then_quant_act_fp8_at_the_pairs_group) {
              }), RAD_E_INVAL);
 }
 
+TEST(situ_gate_into_a_fed_int8_pair_is_situ_mul_then_the_int8_quantiser) {
+    for (bool rot : { true, false }) {
+        RadBuilder b;
+        Names nm;
+        Geom g = ernie_geom();
+        ActQ a{};
+        a.x = decl_b(&b, nm.f("ff"), RAD_BF16, { 640, 2048 });
+        REQUIRE_EQ(a.declare_qs(&b, nm, g, "ff", 2048, 640, true, false, 128), RAD_OK);
+        a.q8_fed = true;
+        a.q8_rot = rot;
+        CHECK(!a.q && !a.s);
+        const rad_buf gu = decl_b(&b, nm.f("gu"), RAD_BF16, { 640, 4096 });
+        GateQuant gq{};
+        REQUIRE_EQ(gq.declare(&b, g, gu, a, 2048, "situ", 640), RAD_OK);
+        REQUIRE_EQ(b.ops.size(), (size_t)2);
+        const RecOp* sm = &b.ops[0];
+        const RecOp* q = &b.ops[1];
+        CHECK_EQ(sm->op, std::string("situ_mul"));
+        CHECK(sm->writes == std::vector<rad_buf>{ a.x });
+        CHECK_EQ(q->op, std::string(rot ? "had_quant_act_i8g" : "quant_act_i8g"));
+        CHECK_EQ(pint(q, "group"), 128);
+        CHECK_EQ(param(q, "M")->ihi, 640);
+        CHECK(!is_param(q, "ue8m0"));
+        CHECK(q->reads == std::vector<rad_buf>{ a.x });
+        CHECK(q->writes == (std::vector<rad_buf>{ a.q8, a.s8 }));
+        RadCtx c;
+        c.b = &b;
+        gq.step(&c, gu, 200, 100, 50);
+        REQUIRE_EQ(c.issues.size(), (size_t)2);
+        CHECK_EQ(c.issues[1].opd[1].handle, a.q8);
+        CHECK_EQ(c.issues[1].opd[2].handle, a.s8);
+        CHECK_EQ(c.issues[1].opd[2].offset, 100 * 16);
+    }
+    /* No ue8m0 form exists for an int8 pair. */
+    RadBuilder b;
+    Names nm;
+    Geom g = ernie_geom();
+    ActQ a{};
+    a.x = decl_b(&b, nm.f("ff"), RAD_BF16, { 640, 2048 });
+    REQUIRE_EQ(a.declare_qs(&b, nm, g, "ff", 2048, 640, true, false, 128), RAD_OK);
+    a.q8_fed = a.q8_rot = a.ue8m0 = true;
+    const rad_buf gu = decl_b(&b, nm.f("gu"), RAD_BF16, { 640, 4096 });
+    GateQuant gq{};
+    CHECK_EQ(stderr_of_rc([&] { return gq.declare(&b, g, gu, a, 2048, "situ", 640); }),
+             RAD_E_INVAL);
+}
+
 TEST(ernie_dense_is_iq8r_gate_up_situ_had_quant_and_iq8r_down) {
     RadBuilder b;
     ernie_encs(b);
