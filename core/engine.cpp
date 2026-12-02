@@ -1259,17 +1259,25 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      *
      * Fill after the swaps: swaps are the policy's decisions, fills only use spare memory, and a
      * fill must not take a move record the next swap needs. The turnover slots stay free behind
-     * a staged pass as behind any other, since its swaps use them. */
-    std::vector<Swap> swaps;
-    if (r.heat.step(&swaps) < 0) return;
-    /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
-    r.mover.swap_demand((int64_t)swaps.size());
-    for (const Swap& s : swaps) {
-        /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
-         * a dropped proposal stays busy forever. */
-        if (r.mover.issue(s, &r.heat) < 0) r.heat.abandon(s);
+     * a staged pass as behind any other, since its swaps use them.
+     *
+     * Rate-limit the full heat sweep + balance during steady decode (every 2 steps, or whenever a
+     * histogram was observed on a warm-up boundary) so host scheduling does not scan thousands of
+     * units and re-balance unchanged slabs on every decode token. */
+    if (!rows.empty() || (step & 1) == 0) {
+        if ((step & 1) == 0) {
+            std::vector<Swap> swaps;
+            if (r.heat.step(&swaps) < 0) return;
+            /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
+            r.mover.swap_demand((int64_t)swaps.size());
+            for (const Swap& s : swaps) {
+                /* Contract: every proposed unit is busy until `issue` takes it or `abandon`
+                 * returns it; a dropped proposal stays busy forever. */
+                if (r.mover.issue(s, &r.heat) < 0) r.heat.abandon(s);
+            }
+        }
+        (void)r.mover.balance(&r.heat);
     }
-    (void)r.mover.balance(&r.heat);
 }
 
 /* ------------------------------------------------------------------ --expert-stats

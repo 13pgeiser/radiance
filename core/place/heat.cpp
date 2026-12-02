@@ -436,6 +436,7 @@ int HeatEngine::step(std::vector<Swap>* out) {
     if (!out) return RAD_E_INVAL;
     out->clear();
     if (!enabled_) return RAD_OK;
+    if (!warm()) { ++stats_.refused; return RAD_OK; }
     const int k = params_.moves_per_step;
     if (k <= 0) return RAD_OK;
 

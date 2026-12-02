@@ -1646,6 +1646,7 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
 
 int Mover::balance(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
+    bool touched = false;
 
     for (size_t c = 0; c < pools_.size(); ++c) {
         ClassPools& cp = pools_[c];
@@ -1685,6 +1686,7 @@ int Mover::balance(HeatEngine* heat) {
                 drained = true;
             }
             cp.strand_check = left;
+            if (drained) touched = true;
         }
 
         /* ---- The working reserve. Shadow and staging slots must stay free whatever the loan,
@@ -1763,11 +1765,14 @@ int Mover::balance(HeatEngine* heat) {
         }
         /* A drain and a fill in the same call fight: the fill would take the slots the drain is
          * trying to hand back. */
-        if (drained) continue;
+        if (drained) { touched = true; continue; }
 
         /* ---- Then fill every free slot past the working reserve and the turnover slots. */
-        RAD_TRY(fill(c, cp.slab.n_free() - cp.n_work - turn, heat));
+        const int64_t room = cp.slab.n_free() - cp.n_work - turn;
+        RAD_TRY(fill(c, room, heat));
+        if (room > 0) touched = true;
     }
+    if (!touched) return RAD_OK;
     count_flex();
     return flush_moves();
 }
