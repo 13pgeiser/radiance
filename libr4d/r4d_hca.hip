@@ -72,6 +72,87 @@ constexpr int kVhaTile = 16;
 constexpr int kVhaRows = 8;      /* rows a block at prefill: the mix is formed once for them */
 constexpr int kVhaRowsSmall = 1; /* a verify or decode step (M <= 16): a block a row */
 constexpr int kVhaThreads = 256;
+constexpr int kVhaRK = 17;       /* the f32 u/v stage's padded row stride: rank <= 16 */
+constexpr int kVhaXJ = 65;       /* the f32 x stage's row stride, one x column a row: head_dim's j */
+
+/* The decode form's kernel: the same block tiling as above, but every stage is f32 and converted
+ * ONCE on load, the mix widened back out of bf16 after the reference's rounding (lossless, so the
+ * bits are the block form's), and `x` staged transposed so both operands of the output's j-loop
+ * stream forward through LDS. HEADS/RANK are template parameters at the served shape (64/16 - the
+ * entry dispatches it there and nowhere else): with them runtime values, neither the rank-16 mix
+ * dot nor the 64-term output sum unrolls and every thread walks ~1000 DEPENDENT LDS loads (~65
+ * cycles each) - 43.7 us at M = 1, on 132 KB of traffic. Templatized, the loads overlap: 8.9 us
+ * (kbench, real weights, 2026-12-02; M = 2/4/8: 11.1/16.3/43.2 vs 50.3/59.3/89.1). The order of
+ * the arithmetic is untouched, so the bits are the block form's - selftest and libref agree. */
+template <int HEADS, int RANK>
+__global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
+    const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
+    int M, int rows_per_block, int heads, int hd, int rank,
+    long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
+    long o_rs, long o_hs) {
+    const int m0   = (int)blockIdx.y * rows_per_block;
+    const int col0 = (int)blockIdx.x * kVhaTile;
+    const int tid  = (int)threadIdx.x;
+
+    const int nh = HEADS > 0 ? HEADS : heads;   /* folded away when templated */
+    const int nr = RANK  > 0 ? RANK  : rank;
+
+    __shared__ float sm_u[64 * kVhaRK], sm_v[64 * kVhaRK];
+    __shared__ float sm_mix[64 * 64];
+    __shared__ float sm_x[kVhaTile * kVhaXJ];
+
+    const int n_uv = nh * nr;
+    for (int idx = tid; idx < n_uv; idx += kVhaThreads) {
+        const int h = idx / nr;
+        const int k = idx % nr;
+        sm_u[h * kVhaRK + k] = bf16_to_f32(u[(long)h * u_rs + (long)k * u_ds]);
+        sm_v[h * kVhaRK + k] = bf16_to_f32(v[(long)h * v_rs + (long)k * v_ds]);
+    }
+    __syncthreads();
+
+    const int n_mix = nh * nh;
+    for (int idx = tid; idx < n_mix; idx += kVhaThreads) {
+        const int i = idx / nh;
+        const int j = idx % nh;
+        float acc = (i == j) ? 1.0f : 0.0f;
+        const float* vp = sm_v + i * kVhaRK;
+        const float* up = sm_u + j * kVhaRK;
+#pragma unroll
+        for (int k = 0; k < nr; ++k)
+            acc += vp[k] * up[k];
+        sm_mix[idx] = bf16_to_f32(f32_to_bf16(acc)); /* the reference's rounding, kept */
+    }
+
+    const int n_x = nh * kVhaTile;
+    const int m_end = min(M, m0 + rows_per_block);
+    for (int m = m0; m < m_end; ++m) {
+        for (int idx = tid; idx < n_x; idx += kVhaThreads) {
+            const int j = idx / kVhaTile;
+            const int c = idx % kVhaTile;
+            sm_x[c * kVhaXJ + j] = (col0 + c < hd)
+                ? bf16_to_f32(x[(long)m * x_rs + (long)j * x_hs + col0 + c])
+                : 0.0f;
+        }
+
+        __syncthreads();
+
+        for (int idx = tid; idx < n_x; idx += kVhaThreads) {
+            const int i = idx / kVhaTile;
+            const int c = idx % kVhaTile;
+            if (col0 + c >= hd) continue;
+            const float* mp = sm_mix + i * nh;
+            const float* xp = sm_x + c * kVhaXJ;
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < nh; ++j)
+                acc += mp[j] * xp[j];
+            out[(long)m * o_rs + (long)i * o_hs + col0 + c] = f32_to_bf16(acc);
+        }
+
+        __syncthreads();
+    }
+}
 
 template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
@@ -656,7 +737,11 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
                        x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],                        \
                        (long)v->stride[0], (long)v->stride[1], o_rs, o_hs)
     if (chain) R4D_VHA_L(vha_postmix_kernel<r4dchain>);
-    else       R4D_VHA_L(vha_postmix_kernel<R4dUnchained>);
+    /* The served shape (64 heads, rank 16) takes the templated f32 form unchained, where the
+     * mix dots and the 64-term output sums unroll (kbench: 8.9 us vs 43.7 at M=1). The chain
+     * form must stay on the chain kernel: chain packets can only be fetched by r4dchain. */
+    else if (heads == 64 && rank == 16) R4D_VHA_L((vha_postmix_f32<64, 16>));
+    else                                R4D_VHA_L(vha_postmix_kernel<R4dUnchained>);
 #undef R4D_VHA_L
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
