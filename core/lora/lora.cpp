@@ -8,6 +8,7 @@
 #include "util/json.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <functional>
@@ -17,6 +18,7 @@
 #include <map>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace rad {
@@ -1135,12 +1137,12 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         info->modules.push_back(mi);
     }
 
-    /* ---- pack, pool by pool */
+    /* ---- pack, pool by pool (parallel across independent pools) */
     packed->resize((size_t)n_pools);
-    for (int32_t p = 0; p < n_pools; ++p) {
+    auto pack_pool = [&](int32_t p, std::string* perr) -> int {
         PackedSite& out = (*packed)[(size_t)p];
         out.pool = p;
-        if (!rep[(size_t)p]) continue;
+        if (!rep[(size_t)p]) return RAD_OK;
         const Site& s = *rep[(size_t)p];
         out.a.assign((size_t)(s.R * s.K_r), 0);
         out.b.assign((size_t)(s.N_r * s.R), 0);
@@ -1152,7 +1154,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             auto it = placed.find({ p, (int32_t)i });
             if (it != placed.end()) { am[i] = it->second; any = true; }
         }
-        if (!any) continue;
+        if (!any) return RAD_OK;
         out.empty = false;
         const int P = (int)s.part_total.size();
 
@@ -1162,7 +1164,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             const StTensor& A = *am[i]->A;
             const int64_t kc = A.shape[1];
             if (s.K_full > 0 ? kc != s.K_full : kc < s.k_lo + s.K_r)
-                return fail(err, RAD_E_SHAPE,
+                return fail(perr, RAD_E_SHAPE,
                             fmt("module %s: lora_A is %s; site '%s' expects [%lld, %s%lld]",
                                 am[i]->name.c_str(), shape_str(A.shape).c_str(), s.weight.c_str(),
                                 (long long)am[i]->rank, s.K_full > 0 ? "" : ">= ",
@@ -1188,7 +1190,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             }
             if (T[0] > 0) {
                 if (unknown == 0 && known != T[0])
-                    return fail(err, RAD_E_SHAPE, fmt("weight '%s': its sources' lora_B rows sum to "
+                    return fail(perr, RAD_E_SHAPE, fmt("weight '%s': its sources' lora_B rows sum to "
                                                       "%lld and the weight has %lld rows",
                                                       s.weight.c_str(), (long long)known,
                                                       (long long)T[0]));
@@ -1197,7 +1199,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             }
             std::vector<bool> want(n);
             for (size_t i = 0; i < n; ++i) want[i] = am[i] != nullptr;
-            const int st = segments_within(s, rows, want, &parts, err);
+            const int st = segments_within(s, rows, want, &parts, perr);
             if (st < 0) return st;
         } else {
             std::vector<std::vector<std::pair<int, int>>> all;
@@ -1233,14 +1235,14 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                 for (size_t i = 0; i < n; ++i)
                     if (am[i]) got += fmt("%s%s %lld rows", got.empty() ? "" : ", ",
                                           am[i]->name.c_str(), (long long)am[i]->B->shape[0]);
-                return fail(err, RAD_E_SHAPE,
+                return fail(perr, RAD_E_SHAPE,
                             fmt("weight '%s': %zu ways to lay its %zu sources over its %d row parts "
                                 "fit the adapter (%s); exactly one must", s.weight.c_str(),
                                 ok.size(), n, P, got.c_str()));
             }
             runs = ok[0].first;
             T = ok[0].second;
-            const int st = segments_runs(s, runs, T, &parts, err);
+            const int st = segments_runs(s, runs, T, &parts, perr);
             if (st < 0) return st;
         }
 
@@ -1255,7 +1257,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             }
             const int64_t b = am[i]->B->shape[0];
             if (all_known ? b != sum : false)
-                return fail(err, RAD_E_SHAPE, fmt("module %s: lora_B is %s; site '%s' expects "
+                return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; site '%s' expects "
                                                   "[%lld, %lld]", am[i]->name.c_str(),
                                                   shape_str(am[i]->B->shape).c_str(),
                                                   s.weight.c_str(), (long long)sum,
@@ -1266,7 +1268,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             while (i < n && s.sources[i].module != sp.module) ++i;
             if (i == n || !am[i]) continue;
             if (sp.src_hi > am[i]->B->shape[0])
-                return fail(err, RAD_E_SHAPE, fmt("module %s: lora_B is %s; this rank reads its rows "
+                return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; this rank reads its rows "
                                                   "[%lld, %lld)", am[i]->name.c_str(),
                                                   shape_str(am[i]->B->shape).c_str(),
                                                   (long long)sp.src_lo, (long long)sp.src_hi));
@@ -1303,12 +1305,39 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             for (int64_t row = sp.src_lo; row < sp.src_hi; ++row) {
                 const int64_t yr = sp.y_col + (row - sp.src_lo);
                 if (yr < 0 || yr >= s.N_r)
-                    return fail(err, RAD_E_STATE, fmt("weight '%s': a part lands outside y", s.weight.c_str()));
+                    return fail(perr, RAD_E_STATE, fmt("weight '%s': a part lands outside y", s.weight.c_str()));
                 for (int64_t j = 0; j < r; ++j)
                     out.b[(size_t)(yr * s.R + off[i] + j)] = elem_bf16(B, row * r + j);
                 out.scale[(size_t)yr] = am[i]->scale;
             }
         }
+        return RAD_OK;
+    };
+
+    std::vector<int> codes((size_t)n_pools, RAD_OK);
+    std::vector<std::string> errs((size_t)n_pools);
+    std::atomic<int32_t> next{ 0 };
+    std::atomic<int32_t> first_err{ n_pools };
+    auto worker = [&]() {
+        for (;;) {
+            const int32_t p = next.fetch_add(1, std::memory_order_relaxed);
+            if (p >= n_pools || p >= first_err.load(std::memory_order_relaxed)) return;
+            const int st = pack_pool(p, &errs[(size_t)p]);
+            if (st < 0) {
+                codes[(size_t)p] = st;
+                int32_t cur = first_err.load(std::memory_order_relaxed);
+                while (p < cur && !first_err.compare_exchange_weak(cur, p, std::memory_order_relaxed)) {}
+                return;
+            }
+        }
+    };
+    const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> th;
+    for (unsigned t = 1; t < hw && t < (size_t)n_pools; ++t) th.emplace_back(worker);
+    worker();
+    for (std::thread& t : th) t.join();
+    for (int32_t p = 0; p < n_pools; ++p) {
+        if (codes[(size_t)p] < 0) return fail(err, codes[(size_t)p], errs[(size_t)p]);
     }
     return RAD_OK;
 }
