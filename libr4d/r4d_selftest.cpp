@@ -32541,6 +32541,164 @@ static void gather_two_rank(const Plugin& pl, const std::vector<int>& devs, cons
     ok("2-rank all-gather fini ran", true);
 }
 
+struct ArMhcPost {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0, world = 3;
+    int64_t M_max = 32, n = 1024, hc = 4;
+    std::vector<int64_t> ms;
+    std::vector<std::vector<uint16_t>> x_in, h_in, x_out, out_got;
+    std::vector<std::vector<float>> post_in, comb_in;
+    void* inst = nullptr;
+    int rc_init = RAD_OK, rc_launch = RAD_OK;
+};
+
+static void ar_mhc_post_worker(ArMhcPost* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    std::vector<RadParam> ip = {
+        PI("M", t->M_max), PI("n", t->n), PI("hc", t->hc),
+        PI("world_size", t->world), PS("dtype", "bf16"), PI("wire", 0),
+    };
+    t->rc_init = t->row->init(ip.data(), (int)ip.size(), t->rank, t->world, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+
+    void *dx = nullptr, *dh = nullptr, *dpost = nullptr, *dcomb = nullptr, *dout = nullptr;
+    const size_t xb = (size_t)(t->M_max * t->n * 2);
+    const size_t hb = (size_t)(t->M_max * t->hc * t->n * 2);
+    const size_t pb = (size_t)(t->M_max * t->hc * 4);
+    const size_t cb = (size_t)(t->M_max * t->hc * t->hc * 4);
+    if (hipMalloc(&dx, xb) != hipSuccess || hipMalloc(&dh, hb) != hipSuccess ||
+        hipMalloc(&dpost, pb) != hipSuccess || hipMalloc(&dcomb, cb) != hipSuccess ||
+        hipMalloc(&dout, hb) != hipSuccess) {
+        t->rc_launch = RAD_E_NOMEM;
+    } else {
+        for (size_t s = 0; s < t->ms.size() && t->rc_launch == RAD_OK; ++s) {
+            const int64_t M = t->ms[s];
+            st_memcpy(dx, t->x_in[s].data(), (size_t)(M * t->n * 2), hipMemcpyHostToDevice);
+            st_memcpy(dh, t->h_in[s].data(), (size_t)(M * t->hc * t->n * 2), hipMemcpyHostToDevice);
+            st_memcpy(dpost, t->post_in[s].data(), (size_t)(M * t->hc * 4), hipMemcpyHostToDevice);
+            st_memcpy(dcomb, t->comb_in[s].data(), (size_t)(M * t->hc * t->hc * 4), hipMemcpyHostToDevice);
+            st_memset(dout, 0, (size_t)(M * t->hc * t->n * 2));
+
+            RadTensor ts[5] = {
+                T(dx, RAD_BF16, { M, t->n }),
+                T(dh, RAD_BF16, { M, t->hc * t->n }),
+                T(dpost, RAD_F32, { M, t->hc }),
+                T(dcomb, RAD_F32, { M, t->hc * t->hc }),
+                T(dout, RAD_BF16, { M, t->hc * t->n }),
+            };
+            std::vector<RadParam> lp = {
+                PI("M", M), PI("n", t->n), PI("hc", t->hc),
+                PI("world_size", t->world), PS("dtype", "bf16"), PI("wire", 0),
+                PI("chain", (s & 1) ? 1 : 0),
+            };
+            RadArgs a{};
+            a.t = ts; a.n_t = 5;
+            a.p = lp.data(); a.n_p = (int)lp.size();
+            a.instance = t->inst;
+            a.rank = t->rank;
+            a.world_size = t->world;
+            t->rc_launch = t->row->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            if (t->rc_launch == RAD_OK) {
+                t->x_out[s].resize((size_t)(M * t->n));
+                t->out_got[s].resize((size_t)(M * t->hc * t->n));
+                st_memcpy(t->x_out[s].data(), dx, (size_t)(M * t->n * 2), hipMemcpyDeviceToHost);
+                st_memcpy(t->out_got[s].data(), dout, (size_t)(M * t->hc * t->n * 2), hipMemcpyDeviceToHost);
+            }
+        }
+    }
+    for (void* p : { dx, dh, dpost, dcomb, dout }) if (p) st_free(p);
+}
+
+static void ar_mhc_post_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                             int world) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if ((int)devs.size() < world) {
+        skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
+    }
+    const bool host = std::strstr(name, "_host") != nullptr;
+    if (!host && !ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
+    const std::vector<int64_t> ms = { 1, 4, 8, 32 };
+    const int64_t n = 1024, hc = 4, M_max = 32;
+    std::vector<ArMhcPost> t((size_t)world);
+    for (int r = 0; r < world; ++r) {
+        ArMhcPost& x = t[(size_t)r];
+        x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = world;
+        x.M_max = M_max; x.n = n; x.hc = hc; x.ms = ms;
+        x.x_in.resize(ms.size()); x.h_in.resize(ms.size());
+        x.post_in.resize(ms.size()); x.comb_in.resize(ms.size());
+        x.x_out.resize(ms.size()); x.out_got.resize(ms.size());
+        for (size_t s = 0; s < ms.size(); ++s) {
+            const int64_t M = ms[s];
+            uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)(r + 1) * 1315423911ull) ^
+                          ((uint64_t)M * 2654435761ull) ^ ((uint64_t)s * 97ull);
+            auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+            x.x_in[s].resize((size_t)(M * n));
+            x.h_in[s].resize((size_t)(M * hc * n));
+            x.post_in[s].resize((size_t)(M * hc));
+            x.comb_in[s].resize((size_t)(M * hc * hc));
+            for (int64_t i = 0; i < M * n; ++i)
+                x.x_in[s][(size_t)i] = h_to_bf16(((int64_t)(rnd() % 2001) - 1000) / 512.0f);
+            for (int64_t i = 0; i < M * hc * n; ++i)
+                x.h_in[s][(size_t)i] = h_to_bf16(((int64_t)(rnd() % 2001) - 1000) / 512.0f);
+            for (int64_t i = 0; i < M * hc; ++i)
+                x.post_in[s][(size_t)i] = ((int64_t)(rnd() % 401) - 200) / 128.0f;
+            for (int64_t i = 0; i < M * hc * hc; ++i)
+                x.comb_in[s][(size_t)i] = ((int64_t)(rnd() % 201)) / 256.0f;
+        }
+    }
+    std::vector<std::thread> th;
+    for (int r = 0; r < world; ++r) th.emplace_back(ar_mhc_post_worker, &t[(size_t)r]);
+    for (std::thread& x : th) x.join();
+    bool up = true;
+    std::string rcs;
+    for (const ArMhcPost& a : t) {
+        up = up && a.rc_init == RAD_OK && a.rc_launch == RAD_OK;
+        rcs += std::to_string(a.rc_init) + "/" + std::to_string(a.rc_launch) + " ";
+    }
+    ok((std::string(name) + " init and launch across M=1,4,8,32").c_str(), up, rcs);
+    if (up) {
+        int64_t bad_x = 0, bad_out = 0;
+        for (size_t s = 0; s < ms.size(); ++s) {
+            const int64_t M = ms[s];
+            std::vector<uint16_t> x_ref((size_t)(M * n));
+            for (int64_t i = 0; i < M * n; ++i) {
+                float sum = 0.0f;
+                for (int r = 0; r < world; ++r) sum += h_bf16(t[(size_t)r].x_in[s][(size_t)i]);
+                x_ref[(size_t)i] = h_to_bf16(sum);
+            }
+            for (int r = 0; r < world; ++r) {
+                const ArMhcPost& a = t[(size_t)r];
+                for (int64_t i = 0; i < M * n; ++i)
+                    if (a.x_out[s][(size_t)i] != x_ref[(size_t)i]) ++bad_x;
+                for (int64_t m = 0; m < M; ++m) {
+                    for (int64_t k = 0; k < hc; ++k) {
+                        const float pk = a.post_in[s][(size_t)(m * hc + k)];
+                        for (int64_t c = 0; c < n; ++c) {
+                            float v = 0.0f;
+                            for (int64_t j = 0; j < hc; ++j)
+                                v += a.comb_in[s][(size_t)(m * hc * hc + j * hc + k)] *
+                                     h_bf16(a.h_in[s][(size_t)(m * hc * n + j * n + c)]);
+                            v += pk * h_bf16(x_ref[(size_t)(m * n + c)]);
+                            if (a.out_got[s][(size_t)(m * hc * n + k * n + c)] != h_to_bf16(v))
+                                ++bad_out;
+                        }
+                    }
+                }
+            }
+        }
+        ok((std::string(name) + " exact x fold and mhc_post output, bit for bit").c_str(),
+           bad_x == 0 && bad_out == 0,
+           "bad_x=" + std::to_string(bad_x) + " bad_out=" + std::to_string(bad_out));
+    }
+    if (row->fini) for (ArMhcPost& a : t) if (a.inst) row->fini(a.inst);
+}
+
 /* ------------------------------------------------------------------ the wide (3/4/8-rank) family */
 /* The wide kernels are templated on the world size; these cases run them at 3, 4 and 8 ranks (4
  * is the TP4 width, 8 the TP8 one). Checked: a rendezvous of `world`, a sum of 1 + 2 + .. + world
@@ -40941,6 +41099,14 @@ static void device_phase(const Plugin& pl) {
                  * with it, so they agree with each other at every size either could be given. */
                 ar_wide_pattern(pl, world == 8 ? devs8 : devs, n.c_str(), world);
             }
+        }
+    }
+    for (const char* base : { "ar_mhc_post_3rank", "ar_mhc_post_4rank" }) {
+        for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
+            if (!sel(n.c_str())) continue;
+            const int world = std::strstr(base, "4rank") ? 4 : 3;
+            if (!g_case) std::printf("\ncross-rank mhc_post, %d\n", world);
+            ar_mhc_post_case(pl, devs, n.c_str(), world);
         }
     }
     /* The four-rank two-shot's lane row and its host twin, plain and coded (ar_lane_forms). */

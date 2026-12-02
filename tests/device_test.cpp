@@ -2517,4 +2517,58 @@ TEST(granules_remapped_at_random_never_share_a_page) {
     rad_stream_destroy(s);
 }
 
+/* Played stretches interspersed with live dispatches (publish()) across ring laps, as a recorded
+ * decode pass interleaves tape_play with live table refreshes. Ordering must hold across every
+ * PlayRun::ring() <-> publish() handoff without stalling or staling arguments. */
+TEST(interleaved_tape_play_and_live_copies_stay_ordered_past_ring_laps) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) {
+        radtest::skip("tapes run on the AQL backend only");
+        return;
+    }
+    constexpr int64_t kWords = 64, kBytes = kWords * (int64_t)sizeof(uint32_t);
+    constexpr int kRounds = 1200;
+    Stream st;
+    REQUIRE(st.s);
+
+    DevBuf<uint32_t> src(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> tmp(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> dst(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> stage(kWords, RAD_MEM_HOST_PINNED);
+    DevBuf<uint32_t> back(kWords, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && tmp && dst && stage && back);
+
+    for (int64_t i = 0; i < kWords; ++i) stage[i] = (uint32_t)(0x4000u + i);
+    CHECK_OK(rad_memcpy_async(src, stage, kBytes, st.s));
+    CHECK_OK(rad_memset_async(tmp, 0, kBytes, st.s));
+    CHECK_OK(rad_memset_async(dst, 0, kBytes, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+
+    rad_dev_chain_infer(2);
+    CHECK_OK(rad::tape_begin());
+    for (int k = 0; k < 4; ++k) CHECK_OK(rad_memcpy_async(tmp, src, kBytes, st.s));
+    rad::RadTape t = rad::tape_end(true);
+    CHECK_OK(rad_stream_sync(st.s));
+    REQUIRE(t != nullptr);
+    const int nrec = rad::tape_len(t);
+    CHECK(nrec >= 4);
+    for (int i = 1; i < nrec; ++i)
+        if ((i & 1) == 0) rad::tape_set_overlap(t, i, true);
+
+    /* Alternate short played stretches with live dispatches (>5k packets, past one 4096-entry lap). */
+    for (int r = 0; r < kRounds; ++r) {
+        CHECK_OK(rad::tape_play(t, 0, nrec / 2));
+        CHECK_OK(rad_memcpy_async(dst, tmp, kBytes, st.s));
+        CHECK_OK(rad::tape_play(t, nrec / 2, nrec));
+        CHECK_OK(rad_memcpy_async(dst, tmp, kBytes, st.s));
+    }
+    CHECK_OK(rad_memcpy_async(back, dst, kBytes, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad::tape_destroy(t);
+    rad_dev_chain_infer(0);
+
+    int bad = 0;
+    for (int64_t i = 0; i < kWords; ++i) bad += (back[i] != stage[i]);
+    CHECK_EQ(bad, 0);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

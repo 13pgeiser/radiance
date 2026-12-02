@@ -1163,12 +1163,12 @@ inline void host_writes_out(Stream* s) {
 
 inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
     s->wr = idx + 1;
-    hsa_queue_store_write_index_relaxed(s->q, idx + 1);
     host_writes_out(s);                 /* the argument slot, in VRAM before the header */
     __atomic_store_n(reinterpret_cast<uint32_t*>(
                          static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
                          (idx & s->mask)),
                      (uint32_t)header | ((uint32_t)setup << 16), __ATOMIC_RELEASE);
+    hsa_queue_store_write_index_screlease(s->q, idx + 1);
     hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)idx);
 }
 
@@ -1501,7 +1501,7 @@ struct PlayRun {
         /* The chained records' argument slots (put) are VRAM the packets read as soon as they
          * are announced. */
         host_writes_out(s);
-        hsa_queue_store_write_index_relaxed(s->q, next);
+        hsa_queue_store_write_index_screlease(s->q, next);
         hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)(next - 1));
         unrung = 0;
     }
