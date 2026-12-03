@@ -151,6 +151,8 @@ set(R3D_UNITS
   # reduces, selects the top-k and sorts.
   "r3d_router_gemm_scatter|"
   "r3dh_router_gemm_scatter|"
+  # The grouped router, its counting sort and an ungated shared arm's gate fill, one launch, M = 1.
+  "r3dh_router_group_scatter|"
   # The routed slots' stable counting sort (the small form, one workgroup).
   "r3d_moe_scatter|"
   # Fold the expert outputs back to the token (the gather, and the inverse-table form).

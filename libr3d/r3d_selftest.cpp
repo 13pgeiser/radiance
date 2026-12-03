@@ -3477,6 +3477,146 @@ static void check_router_gemm_numerics() {
 #endif
 }
 
+/* The fused grouped router against its pair, by value: r3d_rad_router_sigmoid_group_topk then
+ * r3dh_rad_moe_scatter (the entry of the moe_scatter_halo row, which is r3dh_moe_sort.h's small
+ * form for n_expert <= 256), on identical inputs into separate output buffers. Every plane must be
+ * byte-identical, and the gate plane must be bf16 1.0, the fill the shared arm issues. */
+static void check_router_sigmoid_group_scatter_numerics() {
+    std::printf("== router_sigmoid_group_topk_scatter: the fused launch against the pair\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the grouped router is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "moe_router_sigmoid_group_topk_scatter")) k = r;
+    }
+    auto sel = (Launch)dlsym(g_h, "r3d_rad_router_sigmoid_group_topk");
+    auto srt = (Launch)dlsym(g_h, "r3dh_rad_moe_scatter");
+    if (!k || !k->launch || !sel || !srt) {
+        fail("the fused grouped router row or its pair is missing");
+        return;
+    }
+    struct Gc { long long ne, tk, ng, kg, norm, nl, base; double scale; int gate;
+                const char* prot; };
+    const Gc cases[] = {
+        { 128, 8, 8, 4, 1, 128, 0, 2.5, 1, "" },     /* Ling-3.0-tiny: 8 groups, topk_group 4 */
+        {  64, 8, 8, 2, 0,  64, 0, 1.0, 0, "" },
+        { 256, 8, 8, 4, 1, 256, 0, 2.5, 0, "" },
+        { 512, 8, 8, 4, 1, 256, 4, 2.5, 0, "0,3" },
+        { 512, 6, 4, 2, 1, 240, 0, 2.5, 0, "" },
+    };
+    int nc = 0, nfail = 0;
+    for (int ci = 0; ci < (int)(sizeof cases / sizeof cases[0]); ++ci) {
+        const Gc& c = cases[ci];
+        char name[192];
+        std::snprintf(name, sizeof name,
+                      "n_expert %lld, top_k %lld, n_group %lld, topk_group %lld, n_local %lld, "
+                      "base %lld, gate %d, protect \"%s\"",
+                      c.ne, c.tk, c.ng, c.kg, c.nl, c.base, c.gate, c.prot);
+        uint32_t st = 0x7A5E0000u + (uint32_t)(ci * 71 + 13);
+        auto rndf = [&]() {
+            st = st * 1664525u + 1013904223u;
+            return ((float)((st >> 8) & 0xffffu) / 65536.0f - 0.5f) * 4.0f;
+        };
+        std::vector<float> hlg((size_t)c.ne), hbi((size_t)c.ne);
+        for (auto& v : hlg) v = rndf();
+        for (auto& v : hbi) v = rndf() * 0.25f;
+
+        Dev dv;
+        void* lg = dv.put(hlg.data(), hlg.size() * 4);
+        void* bi = dv.put(hbi.data(), hbi.size() * 4);
+        const size_t nb_tk = (size_t)c.tk * 4, nb_off = (size_t)(c.nl + 1) * 4,
+                     nb_cnt = (size_t)c.nl * 4;
+        void* fI = dv.put(nullptr, nb_tk);   void* cI = dv.put(nullptr, nb_tk);
+        void* fW = dv.put(nullptr, nb_tk);   void* cW = dv.put(nullptr, nb_tk);
+        void* fST = dv.put(nullptr, nb_tk);  void* cST = dv.put(nullptr, nb_tk);
+        void* fOF = dv.put(nullptr, nb_off); void* cOF = dv.put(nullptr, nb_off);
+        void* fCN = dv.put(nullptr, nb_cnt); void* cCN = dv.put(nullptr, nb_cnt);
+        void* fG = c.gate ? dv.put(nullptr, 2) : nullptr;
+
+        RadTensor tf[8], tc[4], ts[4];
+        tf[0] = dense(lg, RAD_F32, 1, c.ne);
+        tf[1] = vec(bi, RAD_F32, c.ne);
+        tf[2] = dense(fI, RAD_I32, 1, c.tk);
+        tf[3] = dense(fW, RAD_F32, 1, c.tk);
+        tf[4] = vec(fST, RAD_I32, c.tk);
+        tf[5] = vec(fOF, RAD_I32, c.nl + 1);
+        tf[6] = vec(fCN, RAD_I32, c.nl);
+        tf[7] = c.gate ? vec(fG, RAD_BF16, 1) : RadTensor{};
+        tc[0] = dense(lg, RAD_F32, 1, c.ne);
+        tc[1] = vec(bi, RAD_F32, c.ne);
+        tc[2] = dense(cI, RAD_I32, 1, c.tk);
+        tc[3] = dense(cW, RAD_F32, 1, c.tk);
+        ts[0] = vec(cI, RAD_I32, c.tk);          /* the selection's ids, the sort's input */
+        ts[1] = vec(cST, RAD_I32, c.tk);
+        ts[2] = vec(cOF, RAD_I32, c.nl + 1);
+        ts[3] = vec(cCN, RAD_I32, c.nl);
+
+        const RadParam p[] = { pi("M", 1), pi("n_expert", c.ne), pi("top_k", c.tk),
+                               pi("n_group", c.ng), pi("topk_group", c.kg), pi("norm", c.norm),
+                               RadParam{ "route_scale", RAD_P_F64, 0, 0, nullptr, c.scale },
+                               ps("dtype", "f32"), pi("n_local", c.nl),
+                               pi("expert_base", c.base), ps("protect", c.prot) };
+        const int np = (int)(sizeof p / sizeof p[0]);
+        RadArgs fa{};
+        fa.t = tf; fa.n_t = 8; fa.p = p; fa.n_p = np;
+        const int rc = k->launch(&fa, nullptr);
+        RadArgs ca{};
+        ca.t = tc; ca.n_t = 4; ca.p = p; ca.n_p = np;
+        const int rc0 = sel(&ca, nullptr);
+        const RadParam sp[] = { pi("n_expert", c.nl), pi("top_k", c.tk),
+                                pi("expert_base", c.base), ps("protect", c.prot) };
+        RadArgs sa{};
+        sa.t = ts; sa.n_t = 4; sa.p = sp; sa.n_p = 4;
+        const int rc1 = srt(&sa, nullptr);
+        const int sy = (int)hipDeviceSynchronize();
+
+        int bad = 0;
+        if (rc != 0 || rc0 != 0 || rc1 != 0 || sy != 0) {
+            fail("%s: launches returned %d (fused), %d (selection), %d (sort), sync %d", name, rc,
+                 rc0, rc1, sy);
+            ++bad;
+        }
+        auto cmp = [&](const char* what, void* x, void* y, size_t bytes) {
+            std::vector<uint8_t> hx(bytes), hy(bytes);
+            if (hipMemcpy(hx.data(), x, bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(hy.data(), y, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                fail("%s: %s could not be read back", name, what);
+                return 1;
+            }
+            size_t i = 0;
+            while (i < bytes && hx[i] == hy[i]) ++i;
+            if (i == bytes) return 0;
+            fail("%s: %s differs at byte %zu of %zu (fused 0x%02x, pair 0x%02x)", name, what, i,
+                 bytes, hx[i], hy[i]);
+            return 1;
+        };
+        bad += cmp("ids", fI, cI, nb_tk);
+        bad += cmp("weights", fW, cW, nb_tk);
+        bad += cmp("sorted_tok", fST, cST, nb_tk);
+        bad += cmp("expert_offset", fOF, cOF, nb_off);
+        bad += cmp("expert_count", fCN, cCN, nb_cnt);
+        if (c.gate) {
+            uint16_t g = 0;
+            if (hipMemcpy(&g, fG, 2, hipMemcpyDeviceToHost) != hipSuccess) {
+                fail("%s: gate could not be read back", name);
+                ++bad;
+            } else if (g != f32_to_bf16(1.0f)) {
+                fail("%s: gate is 0x%04x, not bf16 1.0", name, (unsigned)g);
+                ++bad;
+            }
+        }
+        if (bad) ++nfail;
+        else ++nc;
+    }
+    if (nfail) fail("router_sigmoid_group_topk_scatter numerics: %d of %d cases differ", nfail,
+                    nc + nfail);
+    else ok("router_sigmoid_group_topk_scatter numerics: %d cases byte-identical", nc);
+#endif
+}
+
 /* The unfused chain for M = 17..64 at the fused row's own split: libr3d's m64 wave-matrix GEMM
  * (r3d_gemm_nt_bf16_m64_wmma, same split-K, f32 partials summed ascending, one narrowing) for the
  * router and, when present, the gate (N = 1), then router_topk_scatter over the logits. The fused
@@ -8885,6 +9025,7 @@ int main(int argc, char** argv) {
         check_moe_numerics();
         check_moe_i8a8_numerics();
         check_router_gemm_numerics();
+        check_router_sigmoid_group_scatter_numerics();
         check_router_gemm_m64_numerics();
         check_router_gemm_m16_numerics();
         check_moe_w4nl_numerics();

@@ -955,6 +955,9 @@ static const RadConstraint cRouterSigmoidGroup[] = { C_GE("M", 1),        C_LE("
                                                      C_GE("top_k", 1),    C_LE("top_k", 32),
                                                      C_GE("n_group", 1),  C_LE("n_group", 32),
                                                      C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGroupScatter[] = {
+    C_EQ("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+    C_LE("top_k", 32), C_GE("n_group", 1), C_LE("n_group", 32), C_IN("dtype", "f32") };
 static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_GE("n_expert", 1),
                                               C_GE("top_k", 1) };
 /* The vocabulary projection has no `dtype` constraint because its band carries no `dtype` key: the
@@ -1812,6 +1815,11 @@ ROW_DEV_NOTUNE("moe_router_topk_bf16", "router_topk", "moe",
     R3D_PRIO_ONLY + 10, cRouterGemmTopkScatterM64, NOTUNE, r3dh_rad_router_gemm_topk_scatter_init, r3dh_rad_router_gemm_topk_scatter_fini, r3dh_rad_router_gemm_topk_scatter, nullptr, nullptr, nullptr, nullptr, nullptr),
 
  
+ROW_DEV_NOTUNE("moe_router_sigmoid_group_topk_scatter", "router_sigmoid_group_topk_scatter", "moe",
+    "Group-limited sigmoid routing, the counting sort and an ungated shared arm's gate fill in one launch at M = 1",
+    "one launch; M = 1; n_expert <= 512, top_k <= 32, n_group 1..32, top_k <= 1024; gate optional; never chained",
+    "f32 logits/bias/weights, i32 ids/sorted_tok/expert_offset/expert_count; byte-identical to router_sigmoid_group_topk then moe_scatter (and to the gate's fill)",
+    R3D_PRIO_ONLY, cRouterSigmoidGroupScatter, r3dh_rad_router_sigmoid_group_topk_scatter, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 
 ROW_DEV_NOTUNE("moe_scatter_small", "moe_scatter", "moe",

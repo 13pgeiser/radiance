@@ -209,6 +209,8 @@ extern "C" int  r3dh_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s)
 extern "C" int  r3dh_rad_router_gemm_topk_scatter_init(const RadParam* p, int n_p, int rank, int world_size, void** out);
 extern "C" void r3dh_rad_router_gemm_topk_scatter_fini(void* instance);
 extern "C" int  r3dh_router_m64_sk(long long K, long long N);
+/* --- r3dh_router_group_scatter.hip: grouped select + counting sort + gate fill, one launch, M = 1. */
+extern "C" int r3dh_rad_router_sigmoid_group_topk_scatter(const RadArgs* a, RadStream s);
 int r3d_rad_mla_project(const RadArgs* a, RadStream s);
 int r3d_rad_mla_attn_paged(const RadArgs* a, RadStream s);
 int64_t r3d_rad_mla_attn_paged_scratch(const RadArgs* a);
