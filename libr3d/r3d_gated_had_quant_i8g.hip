@@ -106,6 +106,10 @@ extern "C" {
 int r3d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 3) return R3D_NO(RAD_E_INVAL);
+    /* The schema carries SiTU's caps for kernel_schema_sync; this kernel has no SiTU form, so a
+     * call that sets either is refused rather than silently ignoring it. */
+    if (r3d_getf(a, "gate_cap", 0.0) != 0.0 || r3d_getf(a, "up_cap", 0.0) != 0.0)
+        return R3D_NO(RAD_E_UNSUPPORTED);
     /* The schema's order: gate_up, q, scale, out_bf16. */
     const RadTensor* gu = r3d_opt(a, 0), *q = r3d_opt(a, 1), *sc = r3d_opt(a, 2),
                     *y = r3d_opt(a, 3);

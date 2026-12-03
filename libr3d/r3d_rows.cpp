@@ -173,6 +173,11 @@ static const RadOperandSpec oQuant[] = { { "x", RAD_OPD_IN, 0 }, { "q", RAD_OPD_
 
 static const RadParamSpec pGatedQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
                                             P_STRO("act") };
+/* gated_had_quant_i8g carries the SiTU caps (libr4d's fused arm; kernel_schema_sync keeps the
+ * families in step). The kernel refuses them when set: this plugin has no SiTU form. */
+static const RadParamSpec pGatedHadQuantI8g[] = { P_INT("M"), P_INT("n"), P_INT("group"),
+                                                  P_STR("dtype"), P_STRO("act"),
+                                                  P_F64O("gate_cap"), P_F64O("up_cap") };
 
  /* router_topk_scatter: the pair as one op -- logits, the selection (expert_ids, expert_w), and
   * the sort (sorted_tok, expert_offset, expert_count). */
@@ -802,7 +807,7 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("had_quant_act_i8g", pQuant, oQuantFp8,
            "A 128-wide block Hadamard, then per-group int8: the rotated form for the int8 trunk "
            "GEMMs, the codes row-major (the i8a8 dot2 GEMM reads stored order)."),
-    SCHEMA("gated_had_quant_i8g", pGatedQuant, oGatedQuant,
+    SCHEMA("gated_had_quant_i8g", pGatedHadQuantI8g, oGatedQuant,
            "A gated product (silu or sigmoid), a 128-wide block Hadamard, then per-group int8: the "
            "rotated int8 down projection, the codes row-major for the i8a8 dot2 GEMM."),
     SCHEMA("rmsnorm_quant_i8", pRmsQuantI8, oRmsQuantI8,

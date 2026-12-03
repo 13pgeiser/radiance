@@ -1760,6 +1760,17 @@ static const RadParamSpec pGatedQuantFp8[] = {
     { "dtype", RAD_P_STR, RAD_REQUIRED },
     P_STRO("act"),
 };
+/* gated_had_quant_i8g carries the SiTU caps (libr4d's fused arm; kernel_schema_sync keeps the
+ * families in step). The kernel refuses them when set: this plugin has no SiTU form. */
+static const RadParamSpec pGatedHadQuantI8g[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    P_STRO("act"),
+    P_F64O("gate_cap"),
+    P_F64O("up_cap"),
+};
 static const RadOperandSpec oGatedQuantFp8[] = {
     { "gate_up",  RAD_OPD_IN,  0 },
     { "q",        RAD_OPD_OUT, 0 },
@@ -1811,6 +1822,7 @@ static const RadParamSpec pGateQuantFp8[] = {
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
     P_STRO("act"),
+    P_INTO("x_groups"),  /* libr4d's multi-plane form; refused here when it is not 1. */
 };
 static const RadOperandSpec oGateQuantFp8[] = {
     { "gate",     RAD_OPD_IN,  0 },
@@ -3980,7 +3992,7 @@ static const RadOpSchema kSchemas[] = {
            "the rotation is a property of the quantised pair alone. Pairs with a weight stored at "
            "dtype w4a8h; substituting it for gated_quant_fp8, or the reverse, produces a model "
            "that runs and is wrong."),
-    SCHEMA("gated_had_quant_i8g", pGatedQuantFp8, oGatedQuantFp8,
+    SCHEMA("gated_had_quant_i8g", pGatedHadQuantI8g, oGatedQuantFp8,
            "gated_had_quant_fp8 at int8 codes: silu(a)*b or sigmoid(a)*b, a `group`-wide Hadamard "
            "and had_quant_act_i8g's quantiser, in one pass. `out_bf16` receives the UNROTATED "
            "product. Pairs only with an i8 weight stored rotated (dtype i8a8h); byte-identical "
