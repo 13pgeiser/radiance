@@ -3200,6 +3200,65 @@ TEST(mla_attn_sparse_combines_latent_rope_and_sink) {
     REQUIRE_EQ(run("mla_attn_sparse", a0), RAD_OK);
 }
 
+/* kv_dtype i8: the latent and rope row stored by kv_store into kv_store_i8's row (head_dim
+ * (L + R) / 2, a f16 scale a half) and read back by mla_attn_sparse gives the bf16 cache's answer
+ * to within the int8 rounding, the rope columns reading the second half's scale. A cache row of
+ * the wrong width, or i8 named over a bf16 cache, is refused. */
+TEST(mla_attn_sparse_reads_the_int8_latent_row) {
+    const int64_t M = 2, H = 3, L = 16, R = 8, bs = 4, pages = 3, max_sel = 6, hd = (L + R) / 2;
+    const float scale = 0.2f;
+    T q(RAD_BF16, {M, H, L}), qr(RAD_BF16, {M, H, R});
+    T kvb(RAD_BF16, {pages, 1, bs, L + R}), kv8(RAD_I8, {pages, 1, bs, 2 * hd + 4});
+    T src(RAD_BF16, {pages * bs, L + R}), sm(RAD_I32, {pages * bs});
+    T slots(RAD_I32, {M, max_sel}), len(RAD_I32, {M}), sinks(RAD_F32, {H});
+    T ob(RAD_BF16, {M, H, L}), o8(RAD_BF16, {M, H, L});
+    for (int64_t i = 0; i < M * H * L; ++i) st_dt(RAD_BF16, q.t.data, i, 0.1f * (float)((i % 9) - 4));
+    for (int64_t i = 0; i < M * H * R; ++i) st_dt(RAD_BF16, qr.t.data, i, 0.12f * (float)((i % 5) - 2));
+    /* The two halves at different magnitudes, so a wrong half's scale shows. */
+    for (int64_t t = 0; t < pages * bs; ++t) {
+        for (int64_t c = 0; c < L + R; ++c) {
+            const float v = (c < hd ? 0.05f : 0.4f) * (float)(((t * 7 + c * 3) % 13) - 6);
+            st_dt(RAD_BF16, src.t.data, t * (L + R) + c, v);
+            st_dt(RAD_BF16, kvb.t.data, t * (L + R) + c, v);
+        }
+        st_int(RAD_I32, sm.t.data, t, t);
+    }
+    /* k = the first half, v = the second: the plugin's two views of its 576-wide row. */
+    T k(RAD_BF16, {pages * bs, hd}), v(RAD_BF16, {pages * bs, hd});
+    k.t.data = src.t.data;
+    k.t.stride[0] = L + R;
+    v.t.data = (uint8_t*)src.t.data + hd * 2;
+    v.t.stride[0] = L + R;
+    A st;
+    st.t(k).t(v).t(sm).t(kv8).i("M", pages * bs).i("head_dim", hd).i("n_head_kv", 1)
+      .i("block_size", bs).s("kv_dtype", "i8");
+    REQUIRE_EQ(run("kv_store", st), RAD_OK);
+
+    slots.n({ 5, 0, 11, -1, 3, 7,   2, 9, 4, 1, 6, 10 });
+    len.n({ 6, 5 });
+    sinks.f({ 0.3f, -0.4f, 1.1f });
+    auto attend = [&](T& kv, T& out, const char* kvd) {
+        A a;
+        a.t(q).t(qr).t(kv).t(slots).t(len).t(sinks).t(out)
+         .i("M", M).i("heads", H).i("latent_dim", L).i("rope_dim", R)
+         .i("block_size", bs).d("scale", scale).s("dtype", "bf16").s("kv_dtype", kvd);
+        return run("mla_attn_sparse", a);
+    };
+    REQUIRE_EQ(attend(kvb, ob, "bf16"), RAD_OK);
+    REQUIRE_EQ(attend(kv8, o8, "i8"), RAD_OK);
+    float worst = 0.0f;
+    for (int64_t i = 0; i < M * H * L; ++i) {
+        const float d = std::fabs(o8.at(i) - ob.at(i));
+        worst = std::max(worst, d);
+        CHECK_NEAR(o8.at(i), ob.at(i), 0.02f + 0.02f * std::fabs(ob.at(i)));
+    }
+    CHECK(worst > 0.0f); /* the int8 cache was read, not the bf16 one */
+
+    T bad(RAD_I8, {pages, 1, bs, L + R});
+    CHECK_EQ(attend(bad, o8, "i8"), RAD_E_SHAPE);
+    CHECK_EQ(attend(kvb, o8, "i8"), RAD_E_DTYPE);
+}
+
 /* ================================================================== the numerics
  * Hand-written bit patterns, not round-trips: a round-trip through a broken pair of converters
  * passes. */

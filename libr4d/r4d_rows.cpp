@@ -2666,7 +2666,9 @@ ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
 ROW_DEV_NOTUNE("mla_attn_sparse_bf16", "mla_attn_sparse", "attn",
     "sparse causal absorbed MLA attention",
     "heads 1..64, latent_dim=512, rope_dim in {0,64}, block_size 1..256",
-    "bf16 q, kv & out, optional f32/bf16 sinks, fp32 online softmax",
+    "bf16 q & out; bf16 kv, or under kv_dtype i8 kv_store_i8's row (int8 codes and a f16 scale a "
+    "half, decoded at the load; the WMMA prefill form reads bf16 only); optional f32/bf16 sinks, "
+    "fp32 online softmax",
     R4D_PRIO_ONLY, cMlaAttnSparse, r4d_rad_mla_attn_sparse, r4d_rad_mla_attn_sparse_scratch, nullptr, nullptr, r4d_shape_mla_attn_sparse),
 
 /* The same rotation with one angle a (token, pair) and every head turned with it, at prefill row

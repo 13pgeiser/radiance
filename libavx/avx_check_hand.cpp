@@ -4803,12 +4803,53 @@ void ds41_cases(std::vector<Hand>& hs) {
     }
 }
 
+/* ================================================================== mla_attn_sparse at kv_dtype i8
+ *
+ * ERNIE-5.5's DSA latent cache under --kv-cache-dtype i8: kv_store_i8's row at head_dim
+ * (L + R) / 2, the L + R codes in order and then one f16 scale a half. The rope columns lie in the
+ * second half, so a reader that takes the first half's scale for them, or reads the codes as
+ * unsigned, disagrees. The halves' scales differ by a factor of 16 (powers of two, exact in f16).
+ */
+void mla_sparse_i8_cases(std::vector<Hand>& hs) {
+    const int64_t M = 3, H = 4, L = 32, R = 16, bs = 4, pages = 4, max_sel = 7;
+    const int64_t hd = (L + R) / 2, rowb = 2 * hd + 4;
+    std::vector<uint8_t> kv((size_t)(pages * bs * rowb));
+    for (int64_t t = 0; t < pages * bs; ++t) {
+        uint8_t* r = kv.data() + t * rowb;
+        for (int64_t c = 0; c < L + R; ++c)
+            r[c] = (uint8_t)(int8_t)(((t * 29 + c * 11) % 255) - 127);
+        const uint16_t s0 = 0x2400, s1 = 0x3000; /* 2^-6 and 2^-3 */
+        std::memcpy(r + 2 * hd, &s0, 2);
+        std::memcpy(r + 2 * hd + 2, &s1, 2);
+    }
+    for (int sink : { 0, 1 }) {
+        Hand h(sink ? "int8 latent row, rope in the second half, with a sink"
+                    : "int8 latent row, rope in the second half", "mla_attn_sparse", 2e-5);
+        h.dense(RAD_BF16, { M, H, L }, [](int64_t i) { return (float)((int)(i % 17) - 8) * 0.03f; })
+         .dense(RAD_BF16, { M, H, R }, [](int64_t i) { return (float)((int)(i % 7) - 3) * 0.05f; })
+         .raw(RAD_I8, { pages, 1, bs, rowb }, kv.data())
+         .dense(RAD_I32, { M, max_sel },
+                [](int64_t i) { const int64_t v[] = { 0, 5, 9, -1, 15, 3, 12,
+                                                      7, 7, 2, 14, 1, 99, 6,
+                                                      11, 4, 8, 13, 10, 0, 5 };
+                                return (float)v[i]; })
+         .idx({ 7, 5, 0 });
+        if (sink) h.dense(RAD_F32, { H }, [](int64_t i) { return 0.4f - 0.3f * (float)i; });
+        else      h.none();
+        h.dense(RAD_BF16, { M, H, L }, [](int64_t) { return 0.0f; }, true)
+         .pi("M", M).pi("heads", H).pi("latent_dim", L).pi("rope_dim", R).pi("block_size", bs)
+         .pf("scale", 0.125).ps("dtype", "bf16").ps("kv_dtype", "i8");
+        hs.push_back(std::move(h));
+    }
+}
+
 }  // namespace
 
 bool hand_cases(const Check& ck) {
     std::vector<Hand> hs;
     shape_cases(hs);
     mla_latent_cases(hs);
+    mla_sparse_i8_cases(hs);
     format_cases(hs);
     anchor_cases(hs);
     gdn_tree_cases(hs);

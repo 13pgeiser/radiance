@@ -380,6 +380,8 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
     if (kvd && *kvd) {
         if (!std::strcmp(kvd, "fp8_e4m3")) {
             if (kv->dtype != (uint32_t)RAD_F8E4M3) return RAD_E_DTYPE;
+        } else if (!std::strcmp(kvd, "i8")) {
+            if (kv->dtype != (uint32_t)RAD_I8) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "bf16")) {
             if (kv->dtype != (uint32_t)RAD_BF16) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "f32") || !std::strcmp(kvd, "fp32")) {
@@ -401,8 +403,15 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
     if (R > 0 && !parse_head_mat_f(qr, M, heads, R, &qr_rs, &qr_hs)) return RAD_E_SHAPE;
     if (!parse_head_mat_f(out, M, heads, L, &o_rs, &o_hs)) return RAD_E_SHAPE;
 
+    /* The int8 cache is kv_store_i8's row with head_dim (L + R) / 2: the token's L + R codes in
+     * order, then one f16 scale for each half (abi/rad_builder.h). Element c reads code c times
+     * its half's scale. */
+    const bool    i8  = kv->dtype == (uint32_t)RAD_I8;
+    const int64_t hd  = (L + R) / 2;
+    const int64_t row = i8 ? 2 * hd + 4 : L + R;
+    if (i8 && ((L + R) % 2 != 0 || kv->rank != 4 || kv->shape[3] != row)) return RAD_E_SHAPE;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
-        kv->shape[3] < L + R || kv->stride[3] != 1 || kv->stride[2] < L + R ||
+        kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
         return RAD_E_SHAPE;
     if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 ||
@@ -418,6 +427,13 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
     const int64_t sl_rs     = slots->stride[0], sl_cs = slots->stride[1];
     const int64_t ln_ds     = len->stride[0];
     const int64_t sk_ds     = sinks ? laststride(sinks) : 0;
+    auto kv_at = [&](int64_t kb, int64_t c) -> float {
+        if (!i8) return ldt(kv, kb + c);
+        const uint8_t* rowp = (const uint8_t*)kv->data + kb;
+        uint16_t       sc;
+        std::memcpy(&sc, rowp + 2 * hd + 2 * (c >= hd ? 1 : 0), sizeof sc);
+        return (float)(int8_t)rowp[c] * f16_to_f32(sc);
+    };
 
     REF_PAR_FOR(M * heads * L * 64)
     for (int64_t rh = 0; rh < M * heads; ++rh) {
@@ -439,10 +455,10 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
             if (sl < 0 || sl >= max_slots) continue;
             const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
             float dot = 0.0f;
-            for (int64_t c = 0; c < L; ++c) dot += ldt(q, qbase + c) * ldt(kv, kb + c);
+            for (int64_t c = 0; c < L; ++c) dot += ldt(q, qbase + c) * kv_at(kb, c);
             if (R > 0) {
                 for (int64_t c = 0; c < R; ++c)
-                    dot += ldt(qr, rbase + c) * ldt(kv, kb + L + c);
+                    dot += ldt(qr, rbase + c) * kv_at(kb, L + c);
             }
             const float sc = dot * scale;
             if (sc > mx) mx = sc;
@@ -466,7 +482,7 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
             const float w = ref_exp(scores[i] - mx);
             den += w;
             const int64_t kb = kv_off[i];
-            for (int64_t c = 0; c < L; ++c) acc[(size_t)c] += w * ldt(kv, kb + c);
+            for (int64_t c = 0; c < L; ++c) acc[(size_t)c] += w * kv_at(kb, c);
         }
         const float inv = 1.0f / den;
         for (int64_t c = 0; c < L; ++c) stt(out, obase + c, acc[(size_t)c] * inv);

@@ -33811,6 +33811,129 @@ static void dsa_token_select_case(const Plugin& pl) {
     }
 }
 
+/* mla_attn_sparse at kv_dtype i8 (ERNIE-5.5's DSA latent cache under --kv-cache-dtype i8):
+ * kv_store_i8's row at head_dim 288 -- the 512 latent and 64 rope codes in order, then a f16 scale
+ * a half -- against libref over the same bytes. Rows past the WMMA prefill threshold (M >= 64 at
+ * 64 heads) take the wave kernel here, which this covers too. Pitches are the engine's: 580-byte
+ * rows, pages a multiple of four bytes. */
+static void mla_attn_sparse_i8_case(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "mla_attn_sparse_bf16");
+    const RadKernelInfo* oracle = find_libref_row("mla_attn_sparse");
+    if (!r || !oracle) { ok("mla_attn_sparse i8", false, "kernel or oracle missing"); return; }
+    struct Case { const char* tag; int64_t M, heads, R, bs, max_sel; int sink_mode; bool use_scratch; };
+    const std::vector<Case> cases = {
+        { "ernie_tp2_decode_splitk", 5,  32, 64, 64, 2176, 1, true  },
+        { "decode_noscratch",        7,  8,  64, 4,  64,   2, false },
+        { "prefill_rows_64h",        80, 64, 64, 64, 512,  1, true  },
+        { "norope",                  9,  16, 0,  4,  96,   0, false },
+    };
+    const int64_t L = 512;
+    const double scale = 0.0625;
+    for (const auto& c : cases) {
+        const int64_t hd = (L + c.R) / 2, rowb = 2 * hd + 4;
+        const int64_t pages = std::max<int64_t>(4, (c.max_sel + c.bs - 1) / c.bs + 6);
+        const int64_t max_slots = pages * c.bs;
+        const int64_t kv_ps = c.bs * rowb + 16;
+        const int64_t q_rs = c.heads * L, qr_hs = c.R > 0 ? c.R : 1, qr_rs = c.heads * qr_hs;
+
+        std::vector<uint16_t> hq((size_t)(c.M * q_rs)), hqr((size_t)std::max<int64_t>(1, c.M * qr_rs));
+        std::vector<uint8_t> hkv((size_t)(pages * kv_ps), 0);
+        std::vector<int32_t> hsl((size_t)(c.M * c.max_sel)), hl((size_t)c.M);
+        std::vector<float> hsk((size_t)c.heads);
+        for (size_t i = 0; i < hq.size(); ++i)
+            hq[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)(i * 7919 + 3)) % 1001) - 500) / 2000.0f);
+        for (size_t i = 0; i < hqr.size(); ++i)
+            hqr[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)(i * 4211 + 5)) % 1001) - 500) / 2000.0f);
+        /* Each token's row quantised the way kv_store_i8 does it: a half's absmax / 127 as f16. */
+        for (int64_t pg = 0; pg < pages; ++pg)
+            for (int64_t t = 0; t < c.bs; ++t) {
+                uint8_t* row = hkv.data() + pg * kv_ps + t * rowb;
+                float v[1024];
+                for (int64_t d = 0; d < L + c.R; ++d)
+                    v[d] = (float)((int)(st_mix32((uint32_t)(pg * 613 + t * 53 + d)) % 1001) - 500) /
+                           (d < hd ? 2000.0f : 250.0f);
+                for (int half = 0; half < 2; ++half) {
+                    float am = 0.0f;
+                    for (int64_t d = 0; d < hd; ++d) am = std::max(am, std::fabs(v[half * hd + d]));
+                    const uint16_t sb = rad_f32_to_f16(am / 127.0f);
+                    const float sc = rad_f16_to_f32(sb);
+                    for (int64_t d = 0; d < hd; ++d) {
+                        const float qv = sc > 0.0f ? std::nearbyint(v[half * hd + d] / sc) : 0.0f;
+                        row[half * hd + d] = (uint8_t)(int8_t)std::min(127.0f, std::max(-127.0f, qv));
+                    }
+                    std::memcpy(row + 2 * hd + 2 * half, &sb, 2);
+                }
+            }
+        for (int64_t m = 0; m < c.M; ++m) {
+            hl[(size_t)m] = (int32_t)(m == 0 ? c.max_sel : 1 + (st_mix32((uint32_t)(m + 9)) % (uint32_t)c.max_sel));
+            for (int64_t k = 0; k < c.max_sel; ++k) {
+                int32_t sl = (int32_t)((m * 131 + k * 7) % (max_slots - 1));
+                if ((k % 19) == 5) sl = -1;
+                hsl[(size_t)(m * c.max_sel + k)] = sl;
+            }
+        }
+        for (int64_t h = 0; h < c.heads; ++h) hsk[(size_t)h] = -1.2f + 0.1f * (float)(h % 13);
+        std::vector<uint16_t> hskb((size_t)c.heads);
+        for (int64_t h = 0; h < c.heads; ++h) hskb[(size_t)h] = h_to_bf16(hsk[(size_t)h]);
+
+        RadTensor tq = T(hq.data(), RAD_BF16, { c.M, c.heads, L });
+        RadTensor tqr = T(hqr.data(), RAD_BF16, { c.M, c.heads, c.R > 0 ? c.R : 1 });
+        if (c.R == 0) absent(tqr);
+        RadTensor tkv = T(hkv.data(), RAD_I8, { pages, 1, c.bs, rowb });
+        tkv.stride[2] = rowb; tkv.stride[1] = c.bs * rowb; tkv.stride[0] = kv_ps;
+        RadTensor tsl = T(hsl.data(), RAD_I32, { c.M, c.max_sel });
+        RadTensor tl = T(hl.data(), RAD_I32, { c.M });
+        RadTensor tsk = c.sink_mode == 2 ? T(hskb.data(), RAD_BF16, { c.heads }) : T(hsk.data(), RAD_F32, { c.heads });
+        if (c.sink_mode == 0) absent(tsk);
+        std::vector<uint16_t> want((size_t)(c.M * q_rs)), got(want.size());
+        RadTensor to = T(want.data(), RAD_BF16, { c.M, c.heads, L });
+
+        void* dq = dalloc(hq.size() * 2); void* dqr = dalloc(hqr.size() * 2);
+        void* dkv = dalloc(hkv.size()); void* dsl = dalloc(hsl.size() * 4); void* dl = dalloc(hl.size() * 4);
+        void* dsk = dalloc((size_t)c.heads * 4); void* d_o = dalloc(got.size() * 2);
+        if (!dq || !dqr || !dkv || !dsl || !dl || !dsk || !d_o) {
+            ok("mla_attn_sparse i8 alloc", false, "hipMalloc failed");
+            dfree_all(); return;
+        }
+        st_memcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dqr, hqr.data(), hqr.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dkv, hkv.data(), hkv.size(), hipMemcpyHostToDevice);
+        st_memcpy(dsl, hsl.data(), hsl.size() * 4, hipMemcpyHostToDevice);
+        st_memcpy(dl, hl.data(), hl.size() * 4, hipMemcpyHostToDevice);
+        st_memcpy(dsk, c.sink_mode == 2 ? (const void*)hskb.data() : (const void*)hsk.data(),
+                  (size_t)c.heads * (c.sink_mode == 2 ? 2 : 4), hipMemcpyHostToDevice);
+
+        std::vector<RadParam> ps = {
+            PI("M", c.M), PI("heads", c.heads), PI("latent_dim", L), PI("rope_dim", c.R),
+            PI("block_size", c.bs), PF("scale", scale), PS("dtype", "bf16"), PS("kv_dtype", "i8"),
+        };
+        std::vector<RadTensor> ha = { tq, tqr, tkv, tsl, tl, tsk, to }, da = ha;
+        da[0].data = dq; if (c.R > 0) da[1].data = dqr; da[2].data = dkv; da[3].data = dsl;
+        da[4].data = dl; if (c.sink_mode) da[5].data = dsk; da[6].data = d_o;
+        RadArgs oa{ ha.data(), 7, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        RadArgs ga{ da.data(), 7, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
+        if (c.use_scratch && r->scratch) {
+            const int64_t sb = r->scratch(&ga);
+            if (sb > 0) { ga.scratch = dalloc((size_t)sb); ga.scratch_bytes = sb; }
+        }
+        const int orc = oracle->launch(&oa, nullptr);
+        const int drc = r->launch(&ga, nullptr);
+        const int sy = st_stream_sync(nullptr);
+        st_memcpy(got.data(), d_o, got.size() * 2, hipMemcpyDeviceToHost);
+        bool match = orc == RAD_OK && drc == RAD_OK && sy == 0;
+        float max_err = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const float w = h_bf16(want[i]), a = h_bf16(got[i]);
+            const float err = std::fabs(a - w);
+            max_err = std::max(max_err, err);
+            match = match && std::isfinite(a) && err <= 2e-3f + 0.015f * std::fabs(w);
+        }
+        ok(fmt("mla_attn_sparse i8 %s max_err=%.4g", c.tag, max_err).c_str(), match,
+           fmt("orc=%d drc=%d sy=%d", orc, drc, sy));
+        dfree_all();
+    }
+}
+
 static void mla_attn_sparse_case(const Plugin& pl) {
     const RadKernelInfo* r = find(pl, "mla_attn_sparse_bf16");
     const RadKernelInfo* oracle = find_libref_row("mla_attn_sparse");
@@ -36496,6 +36619,7 @@ static void device_phase(const Plugin& pl) {
             { "dsa_token_score_fp8", dsa_token_score_case },
             { "dsa_token_select_i32", dsa_token_select_case },
             { "mla_attn_sparse_bf16", mla_attn_sparse_case },
+            { "mla_attn_sparse_bf16", mla_attn_sparse_i8_case },
         });
         if (sel("mla_attn_paged_tile_bf16")) {
             for (int64_t h : { 8, 32 }) for (bool g : { false, true }) {

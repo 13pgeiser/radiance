@@ -854,6 +854,8 @@ AVX_KERNEL(mla_attn_sparse) {
     if (kvd && *kvd) {
         if (!std::strcmp(kvd, "fp8_e4m3")) {
             if (kv->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
+        } else if (!std::strcmp(kvd, "i8")) {
+            if (kv->dtype != RAD_I8) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "bf16")) {
             if (kv->dtype != RAD_BF16) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "f32") || !std::strcmp(kvd, "fp32")) {
@@ -872,8 +874,14 @@ AVX_KERNEL(mla_attn_sparse) {
     if (!parse_head_mat(q, M, heads, L, &q_rs, &q_hs)) return RAD_E_SHAPE;
     if (R > 0 && !parse_head_mat(qr, M, heads, R, &qr_rs, &qr_hs)) return RAD_E_SHAPE;
     if (!parse_head_mat(out, M, heads, L, &o_rs, &o_hs)) return RAD_E_SHAPE;
+    /* The int8 cache is kv_store_i8's row with head_dim (L + R) / 2: the token's L + R codes in
+     * order, then one f16 scale for each half (abi/rad_builder.h). */
+    const bool    i8  = kv->dtype == RAD_I8;
+    const int64_t hd  = (L + R) / 2;
+    const int64_t row = i8 ? 2 * hd + 4 : L + R;
+    if (i8 && ((L + R) % 2 != 0 || kv->rank != 4 || kv->shape[3] != row)) return RAD_E_SHAPE;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
-        kv->shape[3] < L + R || kv->stride[3] != 1 || kv->stride[2] < L + R ||
+        kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
         return RAD_E_SHAPE;
     if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 || slots->stride[1] < 1 ||
@@ -885,6 +893,17 @@ AVX_KERNEL(mla_attn_sparse) {
     const int64_t kv_ps = kv->stride[0], kv_ts = kv->stride[2];
     const int64_t sk_ds = sinks ? laststride(sinks) : 0;
     const int64_t W = L + R;
+    /* A key's first n elements as f32: decoded into `buf` for an int8 cache, else run_f32. */
+    auto key_f32 = [&](int64_t kb, int64_t n, float* buf) -> const float* {
+        if (!i8) return run_f32(kv, kb, n, buf);
+        const uint8_t* rp = (const uint8_t*)kv->data + kb;
+        uint16_t s0, s1;
+        std::memcpy(&s0, rp + 2 * hd, sizeof s0);
+        std::memcpy(&s1, rp + 2 * hd + 2, sizeof s1);
+        const float f0 = rad_f16_to_f32(s0), f1 = rad_f16_to_f32(s1);
+        for (int64_t c = 0; c < n; ++c) buf[c] = (float)(int8_t)rp[c] * (c < hd ? f0 : f1);
+        return buf;
+    };
 
     AVX_PARALLEL_FOR_IF(M * heads * L >= AVX_PAR_MIN / 64)
     for (int64_t rh = 0; rh < M * heads; ++rh) {
@@ -908,7 +927,7 @@ AVX_KERNEL(mla_attn_sparse) {
                 ((const int32_t*)slots->data)[r * slots->stride[0] + k * slots->stride[1]];
             if (sl < 0 || sl >= max_slots) continue;
             const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
-            const float* kf = run_f32(kv, kb, W, kr);
+            const float* kf = key_f32(kb, W, kr);
             float dot = vdot(qv, kf, L);
             if (R > 0) dot += vdot(qv + L, kf + L, R);
             const float sc = dot * scale;
@@ -929,7 +948,7 @@ AVX_KERNEL(mla_attn_sparse) {
         for (size_t i = 0; i < off.size(); ++i) {
             const float wgt = sc_exp(scores[i] - mx);
             den += wgt;
-            vaxpy(acc, wgt, run_f32(kv, off[i], L, kr), L);
+            vaxpy(acc, wgt, key_f32(off[i], L, kr), L);
         }
         const float inv = 1.0f / den;
         for (int64_t c = 0; c < L; ++c) acc[c] *= inv;

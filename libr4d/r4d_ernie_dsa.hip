@@ -12,6 +12,7 @@
 #include "r4d_fp8_wmma.h"
 #include "r4d_latent_mqa_wmma.h"
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -448,12 +449,14 @@ struct MlaSparseMeta {
     const uint16_t* q;
     const uint16_t* q_rope;
     const uint16_t* kv;
+    const int8_t*   kv8; /* kv_dtype i8: kv_store_i8's row (codes, then a f16 scale a half) */
     const int32_t*  slots;
     const int32_t*  len;
     const void*     sinks;
     void*           scratch;
     uint16_t*       out;
     int  rows, heads, bs, max_sel, splits;
+    int  hd;             /* kv_dtype i8: the half width, (latent_dim + rope_dim) / 2 */
     long max_slots;
     long q_r, q_h, qr_r, qr_h, o_r, o_h, kv_p, kv_t, sl_r, sl_c, ln_s, sk_s;
     float scale;
@@ -473,7 +476,24 @@ __device__ __forceinline__ void mla_load16_bf16(const uint16_t* p, float out[16]
     }
 }
 
-template <bool HAS_ROPE, bool HAS_SINK, bool SINK_BF16>
+/* Columns 16 * lane .. + 15 of an int8 cache row: four dword loads of signed codes, times the
+ * f16 scale of the half they lie in (hd is a multiple of 16, so a lane's 16 never straddle the
+ * halves). `row` is the token's row base, dword aligned (the launcher checks the pitches). */
+__device__ __forceinline__ float mla_i8_scale(const int8_t* row, int hd, int col) {
+    return __half2float(__ushort_as_half(*(const uint16_t*)(row + 2 * hd + (col >= hd ? 2 : 0))));
+}
+__device__ __forceinline__ void mla_load16_i8(const int8_t* row, int lane, int hd, float out[16]) {
+    const uint32_t* w = (const uint32_t*)(row + lane * 16);
+    const float     sc = mla_i8_scale(row, hd, lane * 16);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t x = w[k];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) out[4 * k + b] = (float)(int8_t)(x >> (8 * b)) * sc;
+    }
+}
+
+template <bool HAS_ROPE, bool HAS_SINK, bool SINK_BF16, bool KV_I8 = false>
 __global__ __launch_bounds__(128) void attend_mla_sparse(MlaSparseMeta m) {
     const int tid   = (int)threadIdx.x;
     const int wid   = tid >> 5;
@@ -504,13 +524,23 @@ __global__ __launch_bounds__(128) void attend_mla_sparse(MlaSparseMeta m) {
     for (int k = begin; k < end; ++k) {
         const long sl = (long)m.slots[(long)r * m.sl_r + (long)k * m.sl_c];
         if (sl < 0 || sl >= m.max_slots) continue;
-        const uint16_t* row = m.kv + (sl / m.bs) * m.kv_p + (sl % m.bs) * m.kv_t;
         float kv[16];
-        mla_load16_bf16(row + lane * 16, kv);
         float dot = 0.0f;
-        if (HAS_ROPE)
-            dot = rq0 * bf16_to_f32(row[kMlaD + lane * 2]) +
-                  rq1 * bf16_to_f32(row[kMlaD + lane * 2 + 1]);
+        if (KV_I8) {
+            const int8_t* row8 = m.kv8 + (sl / m.bs) * m.kv_p + (sl % m.bs) * m.kv_t;
+            mla_load16_i8(row8, lane, m.hd, kv);
+            if (HAS_ROPE) {
+                const float rs = mla_i8_scale(row8, m.hd, kMlaD + lane * 2);
+                dot = (rq0 * (float)row8[kMlaD + lane * 2] +
+                       rq1 * (float)row8[kMlaD + lane * 2 + 1]) * rs;
+            }
+        } else {
+            const uint16_t* row = m.kv + (sl / m.bs) * m.kv_p + (sl % m.bs) * m.kv_t;
+            mla_load16_bf16(row + lane * 16, kv);
+            if (HAS_ROPE)
+                dot = rq0 * bf16_to_f32(row[kMlaD + lane * 2]) +
+                      rq1 * bf16_to_f32(row[kMlaD + lane * 2 + 1]);
+        }
         for (int j = 0; j < 16; ++j) dot += qv[j] * kv[j];
         const float sc = r4d_wave_sum(dot) * m.scale;
         if (den == 0.0f) {
@@ -884,9 +914,11 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const float scale = (float)r4d_getf(a, "scale", 0.0);
     const char* kvd   = r4d_gets(a, "kv_dtype");
 
-    if (kvd && *kvd && std::strcmp(kvd, "bf16")) return R4D_NO(RAD_E_UNSUPPORTED);
+    const bool kv_i8 = kvd && !std::strcmp(kvd, "i8");
+    if (kvd && *kvd && std::strcmp(kvd, "bf16") && !kv_i8) return R4D_NO(RAD_E_UNSUPPORTED);
     if (R > 0 && !qr) return R4D_NO(RAD_E_INVAL);
-    if (!is_bf16(q) || !is_bf16(kv) || !is_bf16(out) || (R > 0 && !is_bf16(qr)) ||
+    if (kv_i8 ? kv->dtype != RAD_I8 : !is_bf16(kv)) return R4D_NO(RAD_E_DTYPE);
+    if (!is_bf16(q) || !is_bf16(out) || (R > 0 && !is_bf16(qr)) ||
         !is_i32(slots) || !is_i32(len) || (sinks && !is_f32(sinks) && !is_bf16(sinks)))
         return R4D_NO(RAD_E_DTYPE);
 
@@ -900,8 +932,17 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     if (R > 0 && !parse_head_mat_bf16(qr, M, heads, R, &qr_r, &qr_h)) return R4D_NO(RAD_E_SHAPE);
     if (!parse_head_mat_bf16(out, M, heads, L, &o_r, &o_h)) return R4D_NO(RAD_E_SHAPE);
 
+    /* kv_dtype i8: kv_store_i8's row at head_dim (L + R) / 2 -- the L + R codes in order, then a
+     * f16 scale a half -- read with dword loads, so the half width is whole lanes' 16 columns and
+     * every row starts on a dword. */
+    const long hd  = (L + R) / 2;
+    const long row = kv_i8 ? 2 * hd + 4 : L + R;
+    if (kv_i8 && (hd % 16 != 0 || kv->rank != 4 || kv->shape[3] != row ||
+                  (kv->stride[2] % 4) != 0 || (kv->stride[0] % 4) != 0 ||
+                  ((uintptr_t)kv->data & 3) != 0))
+        return R4D_NO(RAD_E_SHAPE);
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
-        kv->shape[3] < L + R || kv->stride[3] != 1 || kv->stride[2] < L + R ||
+        kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
         return R4D_NO(RAD_E_SHAPE);
     if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 ||
@@ -918,7 +959,9 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     MlaSparseMeta m{};
     m.q         = (const uint16_t*)q->data;
     m.q_rope    = (R > 0) ? (const uint16_t*)qr->data : nullptr;
-    m.kv        = (const uint16_t*)kv->data;
+    m.kv        = kv_i8 ? nullptr : (const uint16_t*)kv->data;
+    m.kv8       = kv_i8 ? (const int8_t*)kv->data : nullptr;
+    m.hd        = (int)hd;
     m.slots     = (const int32_t*)slots->data;
     m.len       = (const int32_t*)len->data;
     m.sinks     = sinks ? sinks->data : nullptr;
@@ -949,7 +992,7 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const bool sink_bf16 = sinks && is_bf16(sinks);
 
     /* A prefill chunk: one 64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
-    if (M >= r4d_lmqa::kMinRows && heads == r4d_lmqa::kHeads &&
+    if (!kv_i8 && M >= r4d_lmqa::kMinRows && heads == r4d_lmqa::kHeads &&
         (long)kv->shape[0] * bs <= INT_MAX &&
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
         r4d_lmqa::aligned16(kv->data, (long)kv->stride[0], (long)kv->stride[2]) &&
@@ -992,7 +1035,9 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
         constexpr bool HR = decltype(rp)::value;
         constexpr bool HS = decltype(hs)::value;
         constexpr bool SB = decltype(sb)::value;
-        const int rc = R4D_EMIT(s, (attend_mla_sparse<HR, HS, SB>), agrid, dim3(128), 0, m);
+        const int rc = kv_i8
+            ? R4D_EMIT(s, (attend_mla_sparse<HR, HS, SB, true>), agrid, dim3(128), 0, m)
+            : R4D_EMIT(s, (attend_mla_sparse<HR, HS, SB>), agrid, dim3(128), 0, m);
         if (rc != RAD_OK || splits <= 1) return rc;
         return R4D_EMIT(s, (merge_mla_sparse<HS, SB>), mgrid, dim3(128), 0, m);
     };

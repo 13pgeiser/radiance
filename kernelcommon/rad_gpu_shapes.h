@@ -764,7 +764,8 @@ extern "C" int RAD_SHAPES_FN(shape_mla_attn_sparse)(const RadParam* p, int n_p, 
     const RadOpdDesc list[] = {
         opd(DT, M, h, L),
         R > 0 ? opd(DT, M, h, R) : opd_none(),
-        opd(KV, pages, 1, bs, L + R),
+        /* kv_dtype i8: kv_store_i8's row, the L + R codes and a f16 scale a half. */
+        opd(KV, pages, 1, bs, KV == (uint32_t)RAD_I8 ? L + R + 4 : L + R),
         opd_idx(M, max_sel, pages * bs),
         opd_idx(M, 0, 0, max_sel),
         opd((uint32_t)RAD_F32, h),
