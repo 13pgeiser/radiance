@@ -139,7 +139,8 @@ struct ErnieHca {
     rad_op op_q_norm_p_1 = 0, op_q_rope_1 = 0, op_attn_1 = 0, op_o_rope_1 = 0;
     rad_op op_vha_partial_1 = 0, op_vha_finish_1 = 0, op_part_ar_1 = 0, op_fill_1 = 0;
     bool   wo_bf16 = false;
-    rad_op op_wo_q[kOGroups]{}, op_act_mul[kOGroups]{}, op_gate_hq[kOGroups]{};
+    rad_op op_wo_q = 0;
+    rad_op op_act_mul[kOGroups]{}, op_gate_hq[kOGroups]{};
 
     /* YaRN find_correction_dim for rotary_dim=64, original_max_position_embeddings=65536. */
     static void yarn_bounds(double theta, double* low_out, double* high_out) {
@@ -224,8 +225,8 @@ struct ErnieHca {
         }
         w->gate = decl_b(b, nm.f("hca.gate"), RAD_BF16, { T, w_odim });
         w->o_mix_act.x = w->o_mix;
-        RAD_ARCH_TRY(w->o_mix_act.declare_trunk(b, nm, g, "hca.o_mix", kOGroupIn, T * w_groups));
-        w->wo_tmp = decl_b(b, nm.f("hca.wo_tmp"), RAD_BF16, { T, kOGroupOut });
+        RAD_ARCH_TRY(w->o_mix_act.declare_trunk(b, nm, g, "hca.o_mix", w_groups * kOGroupIn, T));
+        w->wo_tmp = decl_b(b, nm.f("hca.wo_tmp"), RAD_BF16, { T * w_groups, kOGroupOut });
         w->gated.x = decl_b(b, nm.f("hca.gated"), RAD_BF16, { T, w_odim });
         RAD_ARCH_TRY(w->gated.declare_trunk(b, nm, g, "hca.gated", w_odim));
 
@@ -679,21 +680,22 @@ struct ErnieHca {
         const bool wo_i8 = w.o_mix_act.q8_fed;
         const bool use_gate_hq = w.gated.q8_fed && w.gated.q8_rot &&
                                  rad_op_declared(b, "gate_had_quant_i8g") != 0;
+        op_wo_q = rw(b,
+                     wo_i8 ? RAD_OP(b, "had_quant_act_i8g",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_qdim),
+                                               RAD_INT("group", w.o_mix_act.g8),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS)
+                           : RAD_OP(b, "quant_act_fp8",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_qdim),
+                                               RAD_INT("group", w.o_mix_act.group),
+                                               RAD_STR("dtype", "bf16"), RAD_INT("ue8m0", 1)),
+                                    RAD_NOWEIGHTS),
+                     { w.o_mix }, { w.o_mix_act.cq(), w.o_mix_act.cs() });
+        if (!op_wo_q) return RAD_E_INVAL;
+        if (head_alias) RAD_ARCH_TRY(rad_op_reads(b, op_wo_q, &w.o_mix_1, 1));
         for (int i = 0; i < og_count; ++i) {
             const int gi = og_base + i;
-            op_wo_q[i] = rw(b,
-                            wo_i8 ? RAD_OP(b, "had_quant_act_i8g",
-                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
-                                                      RAD_INT("group", w.o_mix_act.g8),
-                                                      RAD_STR("dtype", "bf16")),
-                                           RAD_NOWEIGHTS)
-                                  : RAD_OP(b, "quant_act_fp8",
-                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
-                                                      RAD_INT("group", w.o_mix_act.group),
-                                                      RAD_STR("dtype", "bf16"),
-                                                      RAD_INT("ue8m0", 1)),
-                                           RAD_NOWEIGHTS),
-                            { w.o_mix }, { w.o_mix_act.cq(), w.o_mix_act.cs() });
             const char* wnm = nm.f("blk.%d.attn_wo_a.%d.weight", l, gi);
             RAD_ARCH_TRY(map_rows(b, wnm, { { wo_src, (int)(gi * kOGroupOut), (int)kOGroupOut } }));
             wo_a[i].mapped = true;
@@ -722,7 +724,7 @@ struct ErnieHca {
                                                RAD_STR("dtype", "bf16"), RAD_STR("act", "sigmoid")),
                                     RAD_NOWEIGHTS),
                              { w.gate, w.wo_tmp }, { w.gated.cq(), w.gated.cs() });
-                if (!op_wo_q[i] || !op_gate_hq[i]) return RAD_E_INVAL;
+                if (!op_gate_hq[i]) return RAD_E_INVAL;
             } else {
                 op_act_mul[i] = rw(b,
                                    RAD_OP(b, "act_mul",
@@ -731,9 +733,8 @@ struct ErnieHca {
                                                      RAD_STR("dtype", "bf16")),
                                           RAD_NOWEIGHTS),
                                    { w.gate, w.wo_tmp }, { w.gated.x });
-                if (!op_wo_q[i] || !op_act_mul[i]) return RAD_E_INVAL;
+                if (!op_act_mul[i]) return RAD_E_INVAL;
             }
-            if (head_alias) RAD_ARCH_TRY(rad_op_reads(b, op_wo_q[i], &w.o_mix_1, 1));
         }
         if (!use_gate_hq) RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, local_odim));
         RAD_ARCH_TRY(o_proj.declare(b, nm, g, nm.f("blk.%d.attn_output", l), kEmbd, local_odim,
@@ -910,40 +911,43 @@ struct ErnieHca {
             return;
         }
         const int64_t wg = w.o_mix_act.cg();
-        /* Group i's rows start at i * T: the buffer holds groups * (the arena level's max_tok)
-         * rows, so the offset follows this step's rows, never the declared max_tok. */
+        const int64_t o_g0 = (head_sharded || use_alias) ? 0 : og_base;
+        RAD_ISSUE_N(ctx, op_wo_q, T,
+                    bcol(omix_b, (int64_t)o_g0 * kOGroupIn, local_qdim, T),
+                    brows(w.o_mix_act.cq(), T),
+                    brows(w.o_mix_act.cs(), T));
+        /* Group i's output slice starts at i * T: disjoint rows let haz_mark overlap all
+         * og_count GEMMs without an extra copy. */
         const int64_t T0 = T;
+        const int64_t ngs_in = kOGroupIn / wg;
         for (int i = 0; i < og_count; ++i) {
-            const int o_gi = (head_sharded || use_alias) ? i : (og_base + i);
-            RAD_ISSUE_N(ctx, op_wo_q[i], T,
-                        bcol(omix_b, (int64_t)o_gi * kOGroupIn, kOGroupIn, T),
-                        brow_slice(w.o_mix_act.cq(), i * T0, T, kOGroupIn),
-                        brow_slice(w.o_mix_act.cs(), i * T0, T, kOGroupIn / wg));
             RAD_ISSUE_N(ctx, wo_a[i].op, T,
-                        brow_slice(w.o_mix_act.cq(), i * T0, T, kOGroupIn),
-                        brow_slice(w.o_mix_act.cs(), i * T0, T, kOGroupIn / wg),
-                        RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws), brows(w.wo_tmp, T),
-                        RAD_NONE, RAD_NONE);
+                        bcol(w.o_mix_act.cq(), (int64_t)i * kOGroupIn, kOGroupIn, T),
+                        bcol(w.o_mix_act.cs(), (int64_t)i * ngs_in, ngs_in, T),
+                        RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws),
+                        brow_slice(w.wo_tmp, i * T0, T, kOGroupOut), RAD_NONE, RAD_NONE);
+        }
+        for (int i = 0; i < og_count; ++i) {
             if (op_gate_hq[i]) {
                 const int64_t gg = w.gated.g8;
                 const int64_t ngs = kOGroupOut / gg;
                 if (c.calib_gated)
                     RAD_ISSUE_N(ctx, op_gate_hq[i], T,
                                 bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
-                                brows(w.wo_tmp, T),
+                                brow_slice(w.wo_tmp, i * T0, T, kOGroupOut),
                                 bcol(w.gated.cq(), (int64_t)i * kOGroupOut, kOGroupOut, T),
                                 bcol(w.gated.cs(), (int64_t)i * ngs, ngs, T),
                                 bcol(w.gated.x, (int64_t)i * kOGroupOut, kOGroupOut, T));
                 else
                     RAD_ISSUE_N(ctx, op_gate_hq[i], T,
                                 bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
-                                brows(w.wo_tmp, T),
+                                brow_slice(w.wo_tmp, i * T0, T, kOGroupOut),
                                 bcol(w.gated.cq(), (int64_t)i * kOGroupOut, kOGroupOut, T),
                                 bcol(w.gated.cs(), (int64_t)i * ngs, ngs, T));
             } else {
                 RAD_ISSUE_N(ctx, op_act_mul[i], T,
                             bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
-                            brows(w.wo_tmp, T),
+                            brow_slice(w.wo_tmp, i * T0, T, kOGroupOut),
                             bcol(w.gated.x, (int64_t)i * kOGroupOut, kOGroupOut, T));
             }
         }

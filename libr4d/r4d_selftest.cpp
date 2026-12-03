@@ -20414,7 +20414,7 @@ static void mhc_check(const Plugin& pl, const char* name, int64_t rows, int64_t 
         } else if (desc.rank == 2 && !((is_pre || is_head) && i == 1) && !(projection && i == 1))
             shape[0] = rows;
         RadTensor ht = T(nullptr, desc.dtype, shape);
-        if (ht.rank == 2) ht.stride[0] += 5;
+        if (ht.rank == 2) ht.stride[0] += (query && eps_outside && i == 0) ? 0 : 5;
         if (paged && i == 4) ht.stride[0] = 2;
         if (paged && i == 5) ht.stride[0] = 160;
         const int64_t elements = ht.shape[0] * ht.stride[0];
@@ -20465,6 +20465,11 @@ static void mhc_check(const Plugin& pl, const char* name, int64_t rows, int64_t 
         st_memcpy(d, bytes[(size_t)i].data(), bytes[(size_t)i].size(), hipMemcpyHostToDevice);
         RadTensor dt = ht;
         dt.data = (char*)d + 128;
+        if (query && eps_outside && i == 0 && rows % 64 == 0) {
+            dt.shape[0] = rows / 64;
+            dt.shape[1] = 64 * ht.shape[1];
+            dt.stride[0] = dt.shape[1];
+        }
         host.push_back(ht);
         device.push_back(dt);
     }
@@ -40479,6 +40484,8 @@ static void device_phase(const Plugin& pl) {
     if (sel("dsa_query_fp8")) {
         for (int64_t rows : { 1, 32, 64, 128, 1056 })
             for (int pattern : { 0, 1, 2, 3 }) mhc_check(pl, "dsa_query_fp8", rows, 128, pattern);
+        for (int64_t rows : { 64, 128, 1024 })
+            mhc_check(pl, "dsa_query_fp8", rows, 128, 0, false, true);
     }
     if (sel("gemm_nt_f32_bf16")) {
         for (int64_t rows : { 1, 2, 4, 33 })
