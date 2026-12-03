@@ -41,11 +41,11 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 
 | Template | Releases |
 |---|---|
-| `meteor` | chiranko PKU-KCL-Meteor-v1.5-0.8B / 2B (f32 readout, text only) |
+| `meteor` | chiranko PKU-KCL-Meteor-v1.5-0.8B / 2B / 4B / 9B (f32 readout, text only) |
 | `glide` | fastino GLiDE-0.8B / 2B; pictures as image parts of the state (27B ships the tower) |
-| `adjudex` | newsbang Adjudex (4B v7, 9B v5), up to four pictures in `images`; 0.8B v7 (`attention_mode: block_bidirectional`) is refused at convert |
+| `adjudex` | newsbang Adjudex (4B v7, 9B v5, 27B v5), up to four pictures in `images`; 0.8B v7 (`attention_mode: block_bidirectional`) is refused at convert |
 | `glide` | fastino GLiDE-9B / 27B, with the `midloop` recurrent depth |
-| `pplx` | perplexity-ai pplx-decider-flash-v1.3 (joint_config protocol 4, separate layout, pictures in `images`; Locate not served; v1.2's protocol 3, every question inline in one sequence, is not) |
+| `pplx` | perplexity-ai pplx-decider-flash-v1.3 and pplx-decider-v1.3 (27B) (joint_config protocol 4, separate layout, pictures in `images`; Locate not served; v1.2's protocol 3, every question inline in one sequence, is not) |
 
 ## Image, Video, Audio & 3D Generation
 
