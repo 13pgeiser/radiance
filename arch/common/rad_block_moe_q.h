@@ -60,6 +60,14 @@
 namespace rad {
 namespace arch {
 
+/* R3D_T148 (ticket 148): the routed gate_up writes the down projection's int8 codes in its own
+ * epilogue -- one launch instead of moe_gemm_q + gated_had_quant_i8g. Unset or 0 = the pair. Read
+ * once, the shape r3dh_logits_vocab.hip:584 uses. */
+inline bool moe_gated_on() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T148"); return p && p[0] == '1'; }();
+    return on;
+}
+
 /* Most routing slots the sort serves in one workgroup, bounding `router_topk_scatter` (libr4d's
  * `kScatterSmall`). Fixed here so every rank decides identically at declare whether the op
  * exists. */
@@ -461,6 +469,8 @@ struct MoeQ {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_dn = 0, op_gather = 0;
+    rad_op op_gu_gated = 0;      /* ticket 148: moe_gemm_q_gated, issued on the steps inside gated_rows */
+    int64_t gated_rows = 0;      /* 0 = the switch is off or the layer is not eligible */
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
      * architecture asks for it by feeding `Wire::eff` int8 (ActQ::q8_fed with q8_rot); int8
@@ -1483,6 +1493,31 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
                                 c.swiglu_step != 0));
+    /* Ticket 148: the fused gate_up (ticket 148a's row) beside the pair. It serves the GEMV's band only
+     * (M <= 4: four sorted rows an expert), so step() picks it by rows and the pair keeps the rest; a
+     * library without the op, or a layer outside the conditions, keeps the pair alone. */
+    op_gu_gated = 0;
+    gated_rows = 0;
+    if (moe_gated_on() && !act_bf16() && ncls == 2 && gu == 2 && a8 && w.eff.q8_fed &&
+        w.eff.q8_rot && !down_codebook_fp8 && w.eff.cg() == RAD_SCALE_GROUP &&
+        c.n_ff_exp % 128 == 0 && !c.ungated && !c.situ && !c.swiglu_quant && !c.swiglu_step &&
+        std::strcmp(gact, "silu") == 0 && rad_op_declared(b, "moe_gemm_q_gated")) {
+        const int64_t hi = c.rows < 4 ? c.rows : 4;
+        const std::vector<rad_weight> tab = tables(w_gu, w_gus);
+        const RadParam pg[] = { RAD_RANGE("M", 1, hi), RAD_INT("N", gu * wq[0]),
+                                RAD_INT("K", g.n_embd), RAD_INT("n_expert", n_reg),
+                                RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
+                                RAD_STR("a_order", "token"), RAD_STR("dtype", edtype[0]),
+                                RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
+                                RAD_INT("parts", gu), RAD_INT("a_group", gin_g),
+                                RAD_STR("act", "silu") };
+        rad_op h = rad_decl_op(b, "moe_gemm_q_gated", pg, (int)(sizeof pg / sizeof *pg), tab.data(),
+                               (int)tab.size());
+        if (h) {
+            op_gu_gated = rw(b, h, {gin_q, gin_s, w.sorted, w.eoff}, {w.eff.cq(), w.eff.cs()});
+            if (op_gu_gated) gated_rows = hi;
+        }
+    }
     {
         const std::vector<rad_weight> tab = tables(w_dn, w_dns);
         const RadParam p4[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
@@ -2074,6 +2109,18 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
+    else if (gated_rows && rows <= gated_rows) {
+        /* Ticket 148: the fused gate_up writes the down projection's int8 pair itself, so the
+         * quantiser below is skipped. Only one of this arm and the pair is issued a step. */
+        const RadOperand o_[] = {
+            brow_slice(gin_q, r0, rows, g.n_embd),
+            brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+            RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
+            brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+            RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
+            brows(w.eff.cq(), rows * k), brows(w.eff.cs(), rows * k), sp };
+        rad_issue(c_, op_gu_gated, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+    }
     else if (ncls == 4) {
         /* `split` only where set, so every other step's operand list carries none. */
         const RadOperand o_[] = {
@@ -2101,7 +2148,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-    gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+    if (!(gated_rows && rows <= gated_rows))
+        gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* ticket 148 skips it */
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
