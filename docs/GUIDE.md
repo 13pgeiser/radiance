@@ -135,6 +135,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `draft-coupling` | `false` | Enable `plugin/spechub` maximal-coupling verification |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
+| `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `kv-resident` / `kv-host-tokens` | off | Host-authoritative KV streaming bounds ([`docs/KV-STREAMING.md`](KV-STREAMING.md)) |
 | `rope-scaling` | container | Runtime YaRN override: `yarn:FACTOR[:ORIG]` ([`docs/YARN.md`](YARN.md)) |

@@ -8206,6 +8206,86 @@ static void publish_hybrid(TierFixture& x, uint64_t id, const std::vector<int32_
     x.f.pc.begin_step();
 }
 
+/* --prefix-cache-save: a conversation in the host tier and its snapshot survive a save and a load
+ * into a fresh cache, byte for byte, under fresh session ids; the file is used once. A file from
+ * another identity, or one damaged in transit, is removed and leaves the cache cold. */
+static bool all_bytes(const void* p, int64_t n, unsigned char v) {
+    const unsigned char* b = static_cast<const unsigned char*>(p);
+    for (int64_t i = 0; i < n; ++i) if (b[i] != v) return false;
+    return true;
+}
+
+TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
+    const std::string path = "/tmp/rad_pcs_test_" + std::to_string(::getpid());
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(32000, 320);
+    publish_hybrid(x, 1, a, { 320 });                  /* 20 blocks, the tip snapshot */
+    auto next = a;                                     /* the next turn's prompt */
+    next.push_back(7);
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    for (int32_t s = 0; s < x.t.arena().capacity(); ++s)
+        std::memset(x.t.arena().at(s), 0xab, (size_t)x.t.arena().slot_bytes());
+    for (int32_t s = 0; s < x.f.ck.capacity(); ++s)
+        std::memset(x.f.ck.at(s), 0xcd, (size_t)x.f.ck.slot_bytes());
+
+    PrefixCache::FileStats st;
+    CHECK_OK(x.f.pc.save(path, "id-1", &x.f.ck, &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.sessions, 1ll);
+    CHECK(::access((path + ".tmp").c_str(), F_OK) != 0);
+
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_OK(y.f.pc.load(path, "id-1", &y.f.ck, &st));
+    CHECK(::access(path.c_str(), F_OK) != 0);         /* used once */
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.sessions, 1ll);
+    CHECK_EQ(y.f.pc.size(), 20ll);
+    CHECK_EQ(y.f.pc.resident(), 0ll);                  /* host only, no block taken */
+    CHECK_EQ(y.f.kv.pool_bytes_used(G_FULL), 0ll);
+    CHECK_EQ(y.f.pc.restorable_from(next, {}).size(), 20u);
+    CHECK_EQ(y.t.arena().used_slots(), 20ll);
+    for (int32_t s = 0; s < 20; ++s)
+        CHECK(all_bytes(y.t.arena().at(s), y.t.arena().slot_bytes(), 0xab));
+    CHECK_EQ(y.f.ck.used_slots(), 1ll);
+    CHECK(all_bytes(y.f.ck.at(0), y.f.ck.slot_bytes(), 0xcd));
+    const auto rows = y.t.sessions();
+    REQUIRE_EQ(rows.size(), 1u);
+    CHECK_EQ(rows[0].n_tokens, 320ll);
+    CHECK_EQ(rows[0].resume_tokens, 320ll);
+    CHECK(rows[0].id != 1);                            /* not an id this process hands out */
+    CHECK_EQ(y.f.pc.sweep_dead(), 0);                  /* sound: nothing to give up */
+
+    /* Another identity: removed, nothing loaded. */
+    CHECK_OK(x.f.pc.save(path, "id-1", &x.f.ck, &st));
+    TierFixture z;
+    CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_EQ(z.f.pc.load(path, "id-2", &z.f.ck, &st), RAD_E_FORMAT);
+    CHECK(::access(path.c_str(), F_OK) != 0);
+    CHECK_EQ(z.f.pc.size(), 0ll);
+
+    /* One byte flipped near the end (the session row's chain): the checksum refuses the whole
+     * file, including the entries and snapshot already read. */
+    CHECK_OK(x.f.pc.save(path, "id-1", &x.f.ck, &st));
+    FILE* f = std::fopen(path.c_str(), "r+b");
+    REQUIRE(f != nullptr);
+    std::fseek(f, -100, SEEK_END);
+    const int c = std::fgetc(f);
+    std::fseek(f, -100, SEEK_END);
+    std::fputc(c ^ 1, f);
+    std::fclose(f);
+    CHECK_EQ(z.f.pc.load(path, "id-1", &z.f.ck, &st), RAD_E_FORMAT);
+    CHECK_EQ(z.f.pc.size(), 0ll);
+    CHECK_EQ(z.t.arena().used_slots(), 0ll);
+    CHECK_EQ(z.f.ck.used_slots(), 0ll);
+    CHECK_EQ(z.t.sessions().size(), 0u);
+    CHECK_EQ(z.f.pc.load(path, "id-1", &z.f.ck, &st), RAD_E_NOTFOUND);
+}
+
 TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());

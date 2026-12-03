@@ -427,6 +427,33 @@ public:
      * session table (no tiers attached). */
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out);
+    /* ---------------- across a restart (--prefix-cache-save) ----------------
+     *
+     * A restart empties the cache, and every conversation that comes back after it is prefilled
+     * cold. save() writes what the host tier and the snapshot store hold to `path` once, at a
+     * graceful stop; load() reads it back at the next start, before any request, and unlinks it,
+     * so a file is used once. Nothing touches the file while the server runs, and a load never
+     * causes a write.
+     *
+     * Only entries with a landed host copy are written (the engine flushes waiting copies first),
+     * with the valid snapshots on their chains and the session rows that name them. A row served
+     * under a runtime LoRA adapter is left out, with its chain: the adapter's load uid is part of
+     * every block's key, and the next process loads adapters under new uids.
+     *
+     * `identity` names everything that decides whether the bytes are still valid (the model file,
+     * the engine build, the KV layout and its sizes); a file written under another one is
+     * unlinked and the server starts cold, as it does on a short file or a bad checksum. Clocks
+     * are saved as ages, so an entry is as old after a restart as before it (the downtime does
+     * not count toward --prefix-cache-ttl). `ck_store` is the engine's snapshot store: a slot
+     * there holds every rank's shard, like a host-tier slot. */
+    struct FileStats {
+        int64_t entries = 0, snapshots = 0, sessions = 0, bytes = 0;
+    };
+    int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
+             FileStats* out) const;
+    int load(const std::string& path, const std::string& identity, HostArena* ck_store,
+             FileStats* out);
+
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary (spec §7.1, §7.3). */

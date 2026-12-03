@@ -44,6 +44,8 @@
 #include <utility>
 #include <vector>
 #include <thread>
+
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -2650,6 +2652,78 @@ bool Engine::flush_copies() {
     return landed;
 }
 
+/* ------------------------------------------------------------------ --prefix-cache-save */
+/* Everything that decides whether saved bytes still mean what they meant: the container (path,
+ * size and change time, as table_share keys a file), the build, and the KV layout the slots were
+ * cut from. Any release starts cold: a kernel change can round the KV differently. Empty when
+ * the weights are not one file this can stat (a Hugging Face directory): then nothing is saved. */
+std::string Engine::prefix_file_identity() const {
+    struct stat st{};
+    char real[PATH_MAX];
+    if (!file_ || !::realpath(file_->path(), real) || ::stat(real, &st) != 0) return std::string();
+    std::string id = fmt("radiance %s; model %s %lld bytes, changed %lld.%09lld", RAD_VERSION, real,
+                         (long long)st.st_size, (long long)st.st_mtim.tv_sec,
+                         (long long)st.st_mtim.tv_nsec);
+    id += fmt("; %s %s; tp %d; kv %s, state %s; interval %lld", meta_.name ? meta_.name : "",
+              meta_.quant ? meta_.quant : "", cfg_.tp, cfg_.kv_cache_dtype.c_str(),
+              cfg_.state_cache_dtype.c_str(), (long long)geo_.checkpoint_interval);
+    for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+        id += fmt("; %s kind %d block %lld bytes %lld state %lld layers %lld", p.name.c_str(),
+                  p.kind, (long long)p.block_size, (long long)p.bytes_per_block,
+                  (long long)p.bytes_per_state, (long long)p.n_layers);
+    return id;
+}
+
+static void note_prefix_file(const char* did, const std::string& path,
+                             const PrefixCache::FileStats& st, int64_t block, uint64_t t0) {
+    RAD_INFO("prefix cache: %s %lld entries (%lld tokens), %lld snapshot(s) and %lld session(s), "
+             "%s in %.1f s (%s)", did, (long long)st.entries, (long long)(st.entries * block),
+             (long long)st.snapshots, (long long)st.sessions, humanb(st.bytes).c_str(),
+             (double)(rad_mono_ns() - t0) * 1e-9, path.c_str());
+}
+
+void Engine::prefix_file_load() {
+    if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
+    const std::string id = prefix_file_identity();
+    if (id.empty()) {
+        RAD_WARN("prefix cache: --prefix-cache-save needs a .rad container to tell a saved cache's "
+                 "model by; it is off for %s", cfg_.model.c_str());
+        return;
+    }
+    const uint64_t t0 = rad_mono_ns();
+    PrefixCache::FileStats st;
+    const auto lk = sched_.hold();   /* a session release from an HTTP thread waits */
+    const int rc = ranks_[0]->prefix.load(cfg_.prefix_cache_save, id, &ck_store_, &st);
+    if (rc == RAD_E_NOTFOUND) {
+        RAD_INFO("prefix cache: no %s to load, starting cold", cfg_.prefix_cache_save.c_str());
+    } else if (rc == RAD_OK) {
+        note_prefix_file("loaded", cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
+    } else if (rc != RAD_E_FORMAT) {
+        RAD_WARN("prefix cache: reading %s failed (%s), starting cold",
+                 cfg_.prefix_cache_save.c_str(), rad_strerror(rc));
+    }
+}
+
+/* After the step loop and every rank thread have stopped: what is still waiting for a host copy
+ * is copied first, so the last turns served are in the file too. */
+void Engine::prefix_file_save() {
+    if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
+    const std::string id = prefix_file_identity();
+    if (id.empty()) return;
+    const uint64_t t0 = rad_mono_ns();
+    if (rad_dev_set(ranks_[0]->device) < 0) return;
+    const auto lk = sched_.hold();
+    /* flush_copies lands at most 64 batches a call. */
+    while (ranks_[0]->tiers.writeback_waiting() && flush_copies()) {}
+    PrefixCache::FileStats st;
+    const int rc = ranks_[0]->prefix.save(cfg_.prefix_cache_save, id, &ck_store_, &st);
+    if (rc == RAD_OK)
+        note_prefix_file("saved", cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
+    else if (rc == RAD_E_UNSUPPORTED)
+        RAD_WARN("prefix cache: --prefix-cache-save without a host tier (--prefix-cache-mib) "
+                 "saves nothing");
+}
+
 /* Drop the sampler's per-request state for requests that reached a terminal state. The server
  * drains their text through the sink and calls reap(), which releases the Request; only the HTTP
  * thread knows when it has stopped writing. */
@@ -2948,6 +3022,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     if (const int xs = xstats_open(); xs < 0) return xs;
 
+    /* Before the step loop, so no request is admitted against a half-loaded cache. */
+    const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode();
+    if (serving) prefix_file_load();
+
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
@@ -2999,6 +3077,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     xstats_close();
     /* A step-loop error takes precedence over the transport's status. */
     const int ls = loop_status_.load(std::memory_order_acquire);
+    /* Only a clean stop: after an error the device or the cache may be in any state. */
+    if (serving && ls >= 0 && s >= 0)
+        prefix_file_save();
     return ls < 0 ? ls : s;
 }
 

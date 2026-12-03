@@ -784,6 +784,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
                 "                                    is wanted",
                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
+        opt_str("--prefix-cache-save", "FILE",
+                "keep the prefix cache across a graceful restart: on SIGTERM\n"
+                "                                    or an unload, write the host tier and the checkpoint slots\n"
+                "                                    to FILE; at start, load it if the model, build and KV\n"
+                "                                    layout match, then delete it. Nothing is written while\n"
+                "                                    serving. Needs --prefix-cache-mib",
+                &Config::prefix_cache_save, "off"),
 
         opt_custom("--lora", "ADAPTER",
                 "NAME=PATH: serve a LoRA adapter beside the base model\n"

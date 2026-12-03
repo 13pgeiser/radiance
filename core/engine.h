@@ -938,6 +938,11 @@ private:
     /* Issue and land every waiting host copy now. Called under the scheduler's lock by an
      * eviction that would otherwise erase what the copies cover. True when any landed. */
     bool flush_copies();
+    /* --prefix-cache-save: what a saved cache must match to be loaded, the load before the step
+     * loop starts, and the save after it stopped (PrefixCache::save). */
+    std::string prefix_file_identity() const;
+    void prefix_file_load();
+    void prefix_file_save();
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover

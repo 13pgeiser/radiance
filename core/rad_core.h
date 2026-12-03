@@ -1149,6 +1149,10 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* A file the host tier and the snapshot store are written to at a graceful stop and read back
+     * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
+     * touches it while the server runs (PrefixCache::save). */
+    std::string prefix_cache_save;
 
     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The
