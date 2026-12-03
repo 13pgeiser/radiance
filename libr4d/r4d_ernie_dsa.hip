@@ -447,7 +447,7 @@ static inline int mla_sparse_splits(long heads) {
 struct MlaSparseMeta {
     const uint16_t* q;
     const uint16_t* q_rope;
-    const uint16_t* kv;
+    const void*     kv;
     const int32_t*  slots;
     const int32_t*  len;
     const void*     sinks;
@@ -459,7 +459,7 @@ struct MlaSparseMeta {
     float scale;
 };
 
-__device__ __forceinline__ void mla_load16_bf16(const uint16_t* p, float out[16]) {
+__device__ __forceinline__ void mla_load16(const uint16_t* p, float out[16]) {
     if (((uintptr_t)p & 15u) == 0u) {
         const uint4* v = (const uint4*)p;
         const uint4 v0 = v[0], v1 = v[1];
@@ -473,7 +473,29 @@ __device__ __forceinline__ void mla_load16_bf16(const uint16_t* p, float out[16]
     }
 }
 
-template <bool HAS_ROPE, bool HAS_SINK, bool SINK_BF16>
+__device__ __forceinline__ void mla_load16(const uint8_t* p, float out[16]) {
+    if (((uintptr_t)p & 15u) == 0u) {
+        const uint4 a = *(const uint4*)p;
+        const uint32_t packed[4] = { a.x, a.y, a.z, a.w };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const v2f lo = r4d_fp8::e4m3_pk<false>(packed[j]),
+                      hi = r4d_fp8::e4m3_pk<true>(packed[j]);
+            out[4 * j]     = lo.x;
+            out[4 * j + 1] = lo.y;
+            out[4 * j + 2] = hi.x;
+            out[4 * j + 3] = hi.y;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) out[j] = r4d_fp8::e4m3(p[j]);
+    }
+}
+
+__device__ __forceinline__ float mla_elem(const uint16_t* p) { return bf16_to_f32(*p); }
+__device__ __forceinline__ float mla_elem(const uint8_t* p)  { return r4d_fp8::e4m3(*p); }
+
+template <typename K, bool HAS_ROPE, bool HAS_SINK, bool SINK_BF16>
 __global__ __launch_bounds__(128) void attend_mla_sparse(MlaSparseMeta m) {
     const int tid   = (int)threadIdx.x;
     const int wid   = tid >> 5;
@@ -489,7 +511,7 @@ __global__ __launch_bounds__(128) void attend_mla_sparse(MlaSparseMeta m) {
     const int end      = (int)((long)live * (split + 1) / m.splits);
 
     float qv[16];
-    mla_load16_bf16(m.q + (long)r * m.q_r + (long)h * m.q_h + lane * 16, qv);
+    mla_load16(m.q + (long)r * m.q_r + (long)h * m.q_h + lane * 16, qv);
     float rq0 = 0.0f, rq1 = 0.0f;
     if (HAS_ROPE) {
         const uint16_t* qp = m.q_rope + (long)r * m.qr_r + (long)h * m.qr_h + lane * 2;
@@ -501,16 +523,17 @@ __global__ __launch_bounds__(128) void attend_mla_sparse(MlaSparseMeta m) {
     float den       = 0.0f;
     float val[16]   = {};
 
+    const K* const kv_base = (const K*)m.kv;
     for (int k = begin; k < end; ++k) {
         const long sl = (long)m.slots[(long)r * m.sl_r + (long)k * m.sl_c];
         if (sl < 0 || sl >= m.max_slots) continue;
-        const uint16_t* row = m.kv + (sl / m.bs) * m.kv_p + (sl % m.bs) * m.kv_t;
+        const K* row = kv_base + (sl / m.bs) * m.kv_p + (sl % m.bs) * m.kv_t;
         float kv[16];
-        mla_load16_bf16(row + lane * 16, kv);
+        mla_load16(row + lane * 16, kv);
         float dot = 0.0f;
         if (HAS_ROPE)
-            dot = rq0 * bf16_to_f32(row[kMlaD + lane * 2]) +
-                  rq1 * bf16_to_f32(row[kMlaD + lane * 2 + 1]);
+            dot = rq0 * mla_elem(row + kMlaD + lane * 2) +
+                  rq1 * mla_elem(row + kMlaD + lane * 2 + 1);
         for (int j = 0; j < 16; ++j) dot += qv[j] * kv[j];
         const float sc = r4d_wave_sum(dot) * m.scale;
         if (den == 0.0f) {
@@ -610,10 +633,11 @@ __global__ __launch_bounds__(128) void merge_mla_sparse(MlaSparseMeta m) {
 }
 
 /* The prefill form's key list (r4d_latent_mqa_wmma.h): the row's first `length` slots. */
+template <typename K>
 struct MlaSparseSrc {
     struct Meta {
         r4d_lmqa::Common c;
-        const uint16_t*  kv;
+        const K*         kv;
         const int32_t*   slots;
         const int32_t*   len;
         int  bs, max_sel, max_slots;
@@ -624,7 +648,7 @@ struct MlaSparseSrc {
         row = M.slots + (long)r * M.sl_r;
         return min(max(M.len[(long)r * M.ln_s], 0), M.max_sel);
     }
-    __device__ const uint16_t* key(const Meta& M, int k) const {
+    __device__ const void* key(const Meta& M, int k) const {
         const int sl = row[(long)k * M.sl_c];
         if (sl < 0 || sl >= M.max_slots) return nullptr;
         return M.kv + (long)(sl / M.bs) * M.kv_p + (long)(sl % M.bs) * M.kv_t;
@@ -884,10 +908,12 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const float scale = (float)r4d_getf(a, "scale", 0.0);
     const char* kvd   = r4d_gets(a, "kv_dtype");
 
-    if (kvd && *kvd && std::strcmp(kvd, "bf16")) return R4D_NO(RAD_E_UNSUPPORTED);
+    const bool fp8_kv = kvd && !std::strcmp(kvd, "fp8_e4m3");
+    if (kvd && *kvd && !fp8_kv && std::strcmp(kvd, "bf16")) return R4D_NO(RAD_E_UNSUPPORTED);
     if (R > 0 && !qr) return R4D_NO(RAD_E_INVAL);
-    if (!is_bf16(q) || !is_bf16(kv) || !is_bf16(out) || (R > 0 && !is_bf16(qr)) ||
-        !is_i32(slots) || !is_i32(len) || (sinks && !is_f32(sinks) && !is_bf16(sinks)))
+    if (!is_bf16(q) || !(fp8_kv ? is_f8e4m3(kv) : is_bf16(kv)) || !is_bf16(out) ||
+        (R > 0 && !is_bf16(qr)) || !is_i32(slots) || !is_i32(len) ||
+        (sinks && !is_f32(sinks) && !is_bf16(sinks)))
         return R4D_NO(RAD_E_DTYPE);
 
     if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || L != kMlaD ||
@@ -918,7 +944,7 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     MlaSparseMeta m{};
     m.q         = (const uint16_t*)q->data;
     m.q_rope    = (R > 0) ? (const uint16_t*)qr->data : nullptr;
-    m.kv        = (const uint16_t*)kv->data;
+    m.kv        = kv->data;
     m.slots     = (const int32_t*)slots->data;
     m.len       = (const int32_t*)len->data;
     m.sinks     = sinks ? sinks->data : nullptr;
@@ -949,67 +975,80 @@ extern "C" int r4d_rad_mla_attn_sparse(const RadArgs* a, RadStream s) {
     const bool sink_bf16 = sinks && is_bf16(sinks);
 
     /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
+    const bool kv_ok = fp8_kv
+        ? r4d_lmqa::aligned8_b(kv->data, (long)kv->stride[0], (long)kv->stride[2])
+        : r4d_lmqa::aligned16(kv->data, (long)kv->stride[0], (long)kv->stride[2]);
     if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) &&
         (long)kv->shape[0] * bs <= INT_MAX &&
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
-        r4d_lmqa::aligned16(kv->data, (long)kv->stride[0], (long)kv->stride[2]) &&
-        (!has_rope || r4d_lmqa::aligned16(qr->data, qr_r, qr_h))) {
-        MlaSparseSrc::Meta w{};
-        w.c.q      = m.q;
-        w.c.q_rope = m.q_rope;
-        w.c.out    = m.out;
-        w.c.sinks  = m.sinks;
-        w.c.q_r    = q_r;  w.c.q_h  = q_h;
-        w.c.qr_r   = qr_r; w.c.qr_h = qr_h;
-        w.c.o_r    = o_r;  w.c.o_h  = o_h;
-        w.c.sk_s   = m.sk_s;
-        w.c.scale  = scale;
-        w.kv        = m.kv;
-        w.slots     = m.slots;
-        w.len       = m.len;
-        w.bs        = (int)bs;
-        w.max_sel   = m.max_sel;
-        w.max_slots = (int)m.max_slots;
-        w.kv_p = m.kv_p; w.kv_t = m.kv_t; w.sl_r = m.sl_r; w.sl_c = m.sl_c; w.ln_s = m.ln_s;
-        auto wl = [&](auto hh, auto rp, auto sk) -> int {
-            constexpr int HH = decltype(hh)::value, RP = decltype(rp)::value, SK = decltype(sk)::value;
-            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<MlaSparseSrc, HH, RP, SK>), dim3((unsigned)M),
-                            dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
+        kv_ok && (!has_rope || r4d_lmqa::aligned16(qr->data, qr_r, qr_h))) {
+        auto launch_wmma = [&](auto kv_t) -> int {
+            using K = decltype(kv_t);
+            constexpr bool kFp8 = std::is_same_v<K, uint8_t>;
+            typename MlaSparseSrc<K>::Meta w{};
+            w.c.q      = m.q;
+            w.c.q_rope = m.q_rope;
+            w.c.out    = m.out;
+            w.c.sinks  = m.sinks;
+            w.c.q_r    = q_r;  w.c.q_h  = q_h;
+            w.c.qr_r   = qr_r; w.c.qr_h = qr_h;
+            w.c.o_r    = o_r;  w.c.o_h  = o_h;
+            w.c.sk_s   = m.sk_s;
+            w.c.scale  = scale;
+            w.kv        = (const K*)m.kv;
+            w.slots     = m.slots;
+            w.len       = m.len;
+            w.bs        = (int)bs;
+            w.max_sel   = m.max_sel;
+            w.max_slots = (int)m.max_slots;
+            w.kv_p = m.kv_p; w.kv_t = m.kv_t; w.sl_r = m.sl_r; w.sl_c = m.sl_c; w.ln_s = m.ln_s;
+            auto wl = [&](auto hh, auto rp, auto sk) -> int {
+                constexpr int HH = decltype(hh)::value, RP = decltype(rp)::value, SK = decltype(sk)::value;
+                return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<MlaSparseSrc<K>, HH, RP, SK, kFp8>),
+                                dim3((unsigned)M), dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
+            };
+            auto wh = [&](auto rp, auto sk) -> int {
+                if (heads == 16) return wl(std::integral_constant<int, 16>{}, rp, sk);
+                if (heads == 32) return wl(std::integral_constant<int, 32>{}, rp, sk);
+                if (heads == 48) return wl(std::integral_constant<int, 48>{}, rp, sk);
+                return wl(std::integral_constant<int, 64>{}, rp, sk);
+            };
+            using R0 = std::integral_constant<int, 0>;
+            using R64 = std::integral_constant<int, 64>;
+            using S0 = std::integral_constant<int, 0>;
+            using S1 = std::integral_constant<int, 1>;
+            using S2 = std::integral_constant<int, 2>;
+            if (has_rope) return !has_sink ? wh(R64{}, S0{}) : sink_bf16 ? wh(R64{}, S2{}) : wh(R64{}, S1{});
+            return !has_sink ? wh(R0{}, S0{}) : sink_bf16 ? wh(R0{}, S2{}) : wh(R0{}, S1{});
         };
-        auto wh = [&](auto rp, auto sk) -> int {
-            if (heads == 16) return wl(std::integral_constant<int, 16>{}, rp, sk);
-            if (heads == 32) return wl(std::integral_constant<int, 32>{}, rp, sk);
-            if (heads == 48) return wl(std::integral_constant<int, 48>{}, rp, sk);
-            return wl(std::integral_constant<int, 64>{}, rp, sk);
-        };
-        using R0 = std::integral_constant<int, 0>;
-        using R64 = std::integral_constant<int, 64>;
-        using S0 = std::integral_constant<int, 0>;
-        using S1 = std::integral_constant<int, 1>;
-        using S2 = std::integral_constant<int, 2>;
-        if (has_rope) return !has_sink ? wh(R64{}, S0{}) : sink_bf16 ? wh(R64{}, S2{}) : wh(R64{}, S1{});
-        return !has_sink ? wh(R0{}, S0{}) : sink_bf16 ? wh(R0{}, S2{}) : wh(R0{}, S1{});
+        if (fp8_kv) return launch_wmma(uint8_t{});
+        return launch_wmma(uint16_t{});
     }
 
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
     const dim3 mgrid((unsigned)M, (unsigned)((heads + 3) / 4));
 
-    auto launch = [&](auto rp, auto hs, auto sb) -> int {
+    auto launch = [&](auto kv_t, auto rp, auto hs, auto sb) -> int {
+        using K = decltype(kv_t);
         constexpr bool HR = decltype(rp)::value;
         constexpr bool HS = decltype(hs)::value;
         constexpr bool SB = decltype(sb)::value;
-        const int rc = R4D_EMIT(s, (attend_mla_sparse<HR, HS, SB>), agrid, dim3(128), 0, m);
+        const int rc = R4D_EMIT(s, (attend_mla_sparse<K, HR, HS, SB>), agrid, dim3(128), 0, m);
         if (rc != RAD_OK || splits <= 1) return rc;
         return R4D_EMIT(s, (merge_mla_sparse<HS, SB>), mgrid, dim3(128), 0, m);
     };
 
-    if (has_rope) {
-        if (!has_sink) return launch(std::true_type{}, std::false_type{}, std::false_type{});
-        if (sink_bf16) return launch(std::true_type{}, std::true_type{}, std::true_type{});
-        return launch(std::true_type{}, std::true_type{}, std::false_type{});
-    } else {
-        if (!has_sink) return launch(std::false_type{}, std::false_type{}, std::false_type{});
-        if (sink_bf16) return launch(std::false_type{}, std::true_type{}, std::true_type{});
-        return launch(std::false_type{}, std::true_type{}, std::false_type{});
-    }
+    auto dispatch = [&](auto kv_t) -> int {
+        if (has_rope) {
+            if (!has_sink) return launch(kv_t, std::true_type{}, std::false_type{}, std::false_type{});
+            if (sink_bf16) return launch(kv_t, std::true_type{}, std::true_type{}, std::true_type{});
+            return launch(kv_t, std::true_type{}, std::true_type{}, std::false_type{});
+        } else {
+            if (!has_sink) return launch(kv_t, std::false_type{}, std::false_type{}, std::false_type{});
+            if (sink_bf16) return launch(kv_t, std::false_type{}, std::true_type{}, std::true_type{});
+            return launch(kv_t, std::false_type{}, std::true_type{}, std::false_type{});
+        }
+    };
+    if (fp8_kv) return dispatch(uint8_t{});
+    return dispatch(uint16_t{});
 }

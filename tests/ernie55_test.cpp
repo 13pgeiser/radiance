@@ -1159,4 +1159,28 @@ TEST(ernie55_attn_shard_splits_heads_over_attn_world_and_keeps_tp1_whole) {
     }
 }
 
+TEST(ernie55_fp8_kv_uses_e4m3_for_dsa_latent_and_bf16_for_hca) {
+    MetaKV mk = ernie55_meta();
+    RadArchProbe pb{};
+    REQUIRE_EQ(ernie55::probe(mk.meta(), &pb), RAD_OK);
+    CHECK_EQ(pb.kv_fp8_ok, 1);
+    for (int rank : { 0, 2 }) {
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(rank, 3);
+        ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        if (rank == 0) {
+            const RecOp* ma = find_op(b, "mla_attn_sparse");
+            const RecOp* ha = find_op(b, "hca_attn");
+            REQUIRE(ma && ha);
+            CHECK_EQ(pstr(ma, "kv_dtype"), std::string("fp8_e4m3"));
+            auto dec = kit(b, { 1 }, {});
+            auto pre = kit(b, {}, { 32 });
+            auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, 3);
+            CHECK_PASSES(b, ctxs);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

@@ -29,6 +29,7 @@
 #define R4D_LATENT_MQA_WMMA_H
 
 #include "r4d_common.h"
+#include "r4d_fp8_wmma.h"
 
 #include <hip/hip_runtime.h>
 
@@ -107,9 +108,16 @@ template <int KS, int kWaves> struct LdsKX<KS, kWaves, true> {
 /* Src: the op's key list for a row.
  *   typename Src::Meta              the launch's metadata, with a `Common c` member
  *   int  Src::init(const Meta&, r)  the row's key count (0: the row outputs zero)
- *   const uint16_t* Src::key(const Meta&, k)   key k's row, or null for a key that is skipped
- * Every key row is 16-byte aligned (the launcher checks), its first kD + ROPE dims contiguous. */
-template <class Src, int HEADS, int ROPE, int SINK /* 0 none, 1 f32, 2 bf16 */>
+ *   const void* Src::key(const Meta&, k)   key k's row, or null for a key that is skipped
+ * Every key row is 16-byte aligned for bf16 or 8-byte aligned for fp8_e4m3 (the launcher checks),
+ * with its first kD + ROPE dims contiguous. */
+template <bool HI>
+__device__ __forceinline__ uint32_t lmqa_e4m3x2_bf16(uint32_t w) {
+    const v2f f = r4d_fp8::e4m3_pk<HI>(w);
+    return (__float_as_uint(f.x) >> 16) | (__float_as_uint(f.y) & 0xffff0000u);
+}
+
+template <class Src, int HEADS, int ROPE, int SINK /* 0 none, 1 f32, 2 bf16 */, bool FP8_KV = false>
 __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename Src::Meta M) {
     using G = Geo<HEADS, ROPE>;
     constexpr int kWaves = G::kWaves, kThreads = G::kThreads;
@@ -165,12 +173,33 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
             if (idx < NIT) {
                 const int kp = idx & 7, ch = idx >> 3;
                 const int k = kt * 16 + 2 * kp;
-                const uint16_t* ra = k < total ? src.key(M, k) : nullptr;
-                const uint16_t* rb = k + 1 < total ? src.key(M, k + 1) : nullptr;
-                oka[j] = ra != nullptr;
-                okb[j] = rb != nullptr;
-                if (ra) pa[j] = *(const r4d_u32x4*)(ra + ch * 8);
-                if (rb) pb[j] = *(const r4d_u32x4*)(rb + ch * 8);
+                if constexpr (FP8_KV) {
+                    const uint8_t* ra = k < total ? (const uint8_t*)src.key(M, k) : nullptr;
+                    const uint8_t* rb = k + 1 < total ? (const uint8_t*)src.key(M, k + 1) : nullptr;
+                    oka[j] = ra != nullptr;
+                    okb[j] = rb != nullptr;
+                    if (ra) {
+                        const uint2 u = *(const uint2*)(ra + ch * 8);
+                        pa[j] = (r4d_u32x4){
+                            lmqa_e4m3x2_bf16<false>(u.x), lmqa_e4m3x2_bf16<true>(u.x),
+                            lmqa_e4m3x2_bf16<false>(u.y), lmqa_e4m3x2_bf16<true>(u.y)
+                        };
+                    }
+                    if (rb) {
+                        const uint2 u = *(const uint2*)(rb + ch * 8);
+                        pb[j] = (r4d_u32x4){
+                            lmqa_e4m3x2_bf16<false>(u.x), lmqa_e4m3x2_bf16<true>(u.x),
+                            lmqa_e4m3x2_bf16<false>(u.y), lmqa_e4m3x2_bf16<true>(u.y)
+                        };
+                    }
+                } else {
+                    const uint16_t* ra = k < total ? (const uint16_t*)src.key(M, k) : nullptr;
+                    const uint16_t* rb = k + 1 < total ? (const uint16_t*)src.key(M, k + 1) : nullptr;
+                    oka[j] = ra != nullptr;
+                    okb[j] = rb != nullptr;
+                    if (ra) pa[j] = *(const r4d_u32x4*)(ra + ch * 8);
+                    if (rb) pb[j] = *(const r4d_u32x4*)(rb + ch * 8);
+                }
             }
         }
     };
@@ -307,6 +336,11 @@ __global__ __launch_bounds__(wmma_threads(HEADS)) void latent_mqa_wmma(typename 
 /* 16-byte alignment of a pointer and of pitches in bf16 elements */
 inline bool aligned16(const void* p, long a = 0, long b = 0, long c = 0) {
     return ((uintptr_t)p & 15u) == 0 && (a * 2) % 16 == 0 && (b * 2) % 16 == 0 && (c * 2) % 16 == 0;
+}
+
+/* 8-byte alignment of a pointer and of pitches in 1-byte fp8_e4m3 elements */
+inline bool aligned8_b(const void* p, long a = 0, long b = 0, long c = 0) {
+    return ((uintptr_t)p & 7u) == 0 && a % 8 == 0 && b % 8 == 0 && c % 8 == 0;
 }
 
 } /* namespace r4d_lmqa */
