@@ -3036,6 +3036,7 @@ static const RadOperandSpec oLoraShrink[] = {
     { "slot",    RAD_OPD_IN,  0 },
     { "lora_a",  RAD_OPD_IN,  0 },
     { "t",       RAD_OPD_OUT, 0 },
+    { "r_scale", RAD_OPD_IN,  1 },
 };
 static const RadParamSpec pLoraExpand[] = {
     P_INT("M"),

@@ -810,6 +810,7 @@ struct PartRef {
     const std::string* ad_name = nullptr;
     double             weight = 1.0;
     int64_t            from_lo = 0, from_hi = 0, to_lo = 0;
+    int16_t            adapter_idx = 0;
 };
 
 struct Part {
@@ -872,12 +873,37 @@ int compose_biases(const KeyMap& km, const std::vector<Strength>& ads,
     return RAD_OK;
 }
 
+bool can_separate_scales(const KeyMap& km, const std::vector<Strength>& ads, int max_rank) {
+    if (ads.empty() || ads.size() > 16 || max_rank <= 0) return false;
+    std::unordered_map<std::string, int64_t> rank_sum;
+    bool any_placed = false;
+    for (const Strength& s : ads) {
+        if (!s.file) return false;
+        for (const FileModule& fm : s.file->modules()) {
+            std::string why;
+            const std::vector<Target> ts = km.resolve(fm.key, &why);
+            if (ts.empty()) continue;
+            if (fm.kind != FileModule::LORA || !fm.t[0] || fm.t[0]->shape.empty()) return false;
+            const int64_t r = fm.t[0]->shape[0];
+            if (r <= 0) return false;
+            any_placed = true;
+            for (const Target& t : ts) {
+                int64_t& sum = rank_sum[t.module];
+                sum += r;
+                if (sum > max_rank) return false;
+            }
+        }
+    }
+    return any_placed;
+}
+
 int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             std::map<std::string, Composite>* out, ComposeReport* rep, std::string* err) {
     out->clear();
     *rep = ComposeReport{};
     std::map<std::string, std::vector<PartRef>> by;
-    for (const Strength& s : ads) {
+    for (size_t ai = 0; ai < ads.size(); ++ai) {
+        const Strength& s = ads[ai];
         if (!s.file) return fail(err, RAD_E_INVAL, "adapter '" + s.name + "' is not open");
         for (const auto& [t, why] : s.file->skipped()) rep->skipped.push_back(s.name + ": " + t + ": " + why);
         if (s.weight == 0.0) continue;
@@ -886,7 +912,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             const std::vector<Target> ts = km.resolve(fm.key, &why);
             if (ts.empty()) { rep->unplaced.push_back(s.name + ": " + fm.key + ": " + why); continue; }
             for (const Target& t : ts)
-                by[t.module].push_back({ &fm, &s.name, s.weight, t.from_lo, t.from_hi, t.to_lo });
+                by[t.module].push_back({ &fm, &s.name, s.weight, t.from_lo, t.from_hi, t.to_lo, (int16_t)ai });
         }
     }
 
@@ -895,7 +921,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
     std::vector<int> err_codes(names.size(), RAD_OK);
     std::vector<std::string> errs(names.size());
     std::vector<double> kept(names.size(), 1.0);
-    std::vector<char> exact(names.size(), 1), exceeds_rank(names.size(), 0);
+    std::vector<char> exact(names.size(), 1), exceeds_rank(names.size(), 0), separable(names.size(), 0);
     std::atomic<size_t> next{ 0 };
     auto work = [&]() {
         for (size_t i; (i = next.fetch_add(1)) < names.size();) {
@@ -983,6 +1009,10 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                     c.rows = rows; c.K = K; c.r = R_sum;
                     c.B.assign((size_t)(rows * R_sum), 0.0f);
                     c.A.assign((size_t)(R_sum * K), 0.0f);
+                    if (ads.size() <= 16) {
+                        c.rank_adapter.assign((size_t)R_sum, (int16_t)-1);
+                        separable[i] = 1;
+                    }
                     int64_t o = 0;
                     for (size_t k = 0; k < refs.size(); ++k) {
                         const PartRef& pr = refs[k];
@@ -998,6 +1028,9 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                             for (int64_t j = 0; j < r; ++j)
                                 dstB[j] = (float)(elem(up, src_row + j) * sc);
                         }
+                        if (separable[i])
+                            std::fill(c.rank_adapter.begin() + o, c.rank_adapter.begin() + o + r,
+                                      pr.adapter_idx);
                         o += r;
                     }
                     continue;
@@ -1148,14 +1181,17 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
     for (unsigned t = 1; t < hw && t < names.size(); ++t) th.emplace_back(work);
     work();
     for (std::thread& t : th) t.join();
+    bool all_sep = !names.empty() && ads.size() <= 16;
     for (size_t i = 0; i < names.size(); ++i) {
         if (!errs[i].empty()) return fail(err, err_codes[i] < 0 ? err_codes[i] : RAD_E_SHAPE, errs[i]);
         ++rep->modules;
+        if (!separable[i]) all_sep = false;
         if (exceeds_rank[i] && rep->over_rank.empty()) rep->over_rank = names[i];
         /* Held exactly: side by side, or an operator whose rank fits (LoKr, LoHa within R). */
         if (exact[i] || kept[i] >= 0.9999) ++rep->exact;
         else if (kept[i] < rep->worst_kept) { rep->worst_kept = kept[i]; rep->worst_module = names[i]; }
     }
+    rep->scale_separable = all_sep;
     return RAD_OK;
 }
 
@@ -1186,6 +1222,7 @@ std::map<std::string, AdModule> as_modules(std::map<std::string, Composite>& c, 
         a.rank = x.r;
         a.alpha = (double)x.r;
         a.scale = 1.0f;
+        a.rank_adapter = x.rank_adapter.empty() ? nullptr : &x.rank_adapter;
         if (pcs.empty() || km.whole(name)) m[name] = a;
         for (size_t i = 0; i < pcs.size(); ++i) {
             StTensor& t = x.tPieces[i];

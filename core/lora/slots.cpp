@@ -147,6 +147,67 @@ int SlotTable::evict_idle(std::string* evicted) {
     return RAD_OK;
 }
 
+int SlotTable::reclaim_idle_slot(const std::string& name, const std::string& new_name,
+                                 int* slot, std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    *slot = -1;
+    for (const Slot& x : slots_) {
+        if (x.uid != 0 && x.name == new_name) {
+            if (err) *err = x.draining ? ("adapter '" + new_name + "' is being unloaded")
+                                       : ("adapter '" + new_name + "' is already loaded");
+            return x.draining ? RAD_E_STATE : RAD_E_INVAL;
+        }
+    }
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        Slot& x = slots_[i];
+        if (x.uid == 0 || x.name != name) continue;
+        if (x.draining || refs_.count(x.uid)) {
+            if (err) *err = "adapter '" + name + "' is currently in use";
+            return RAD_E_STATE;
+        }
+        *slot = (int)i;
+        free_slot(x, " for in-place r_scale update");
+        return RAD_OK;
+    }
+    if (err) *err = "no adapter named '" + name + "' is loaded";
+    return RAD_E_NOTFOUND;
+}
+
+int SlotTable::reserve_slot(int slot, const std::string& name, bool* cooling, std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    *cooling = false;
+    if (slot < 0 || (size_t)slot >= slots_.size()) {
+        if (err) *err = "invalid adapter slot";
+        return RAD_E_INVAL;
+    }
+    const uint64_t t = now();
+    for (const Slot& x : slots_) {
+        if (x.uid != 0 && x.name == name) {
+            if (!x.draining) {
+                if (err) *err = "an adapter named '" + name + "' is already loaded";
+                return RAD_E_INVAL;
+            }
+            const auto it = refs_.find(x.uid);
+            const int n = it == refs_.end() ? 0 : it->second;
+            if (err)
+                *err = fmt("an adapter named '%s' is being unloaded: %d request%s still use%s it",
+                           name.c_str(), n, n == 1 ? "" : "s", n == 1 ? "s" : "");
+            return RAD_E_STATE;
+        }
+    }
+    const Slot& x = slots_[(size_t)slot];
+    if (x.uid != 0) {
+        if (err) *err = fmt("adapter slot %d is already occupied", slot);
+        return RAD_E_FULL;
+    }
+    if (x.used && t < x.freed_at + kSlotCoolRounds) {
+        *cooling = true;
+        if (err) *err = "the free slot was unloaded a moment ago and a step on the card may still read it; retry";
+        return RAD_E_FULL;
+    }
+    return RAD_OK;
+}
+
 std::vector<std::string> SlotTable::names() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<std::string> out;

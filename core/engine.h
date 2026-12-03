@@ -363,6 +363,10 @@ public:
     int gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err);
     /* The adapter files a generator request may name: --lora's and those under --lora-dir. */
     std::vector<std::string> gen_lora_names() const;
+    /* Test hook: advance the step-loop epoch when serve() is not running so slot cooling completes. */
+    void test_advance_lora_epoch(uint64_t n = lora::kSlotCoolRounds) {
+        lora_epoch_.fetch_add(n, std::memory_order_acq_rel);
+    }
 private:
     /* A generator keeps explicitly loaded files and snapshots discovered files on a cache miss. */
     int gen_lora_start();
@@ -379,8 +383,23 @@ private:
     /* Every rank's packed bytes into `slot` of its pools, each rank on a stream of its own. */
     int lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>& packed,
                   std::string* err, const LoraReplacements* replacements = nullptr);
+    /* In-place per-rank scale update for `slot`: uploads ONLY `r_scale` (~350 KiB), leaving both
+     * `a` and `b` verbatim in VRAM. */
+    int lora_copy_r_scale(int slot, const std::vector<std::vector<std::vector<float>>>& r_scales,
+                          std::string* err);
+    struct LoraSlotState {
+        bool        valid = false;
+        std::string combo_key;     /* exact key published in lora_table_ */
+        /* Ordered (name, version) pairs of the full base set in VRAM (preserved across superset
+         * in-place r_scale updates so re-enabling a zeroed adapter hits the fast path again). */
+        std::vector<std::pair<std::string, uint64_t>> base_adapters;
+        /* Per-rank, per-pool rank->adapter index map [rank][pool][R] (~120 KiB total; 0 B of A/B). */
+        std::vector<std::vector<std::vector<int16_t>>> rank_adapter;
+        lora::ComposeReport report;
+    };
     bool                        lora_gen_ = false;
     std::unique_ptr<lora::KeyMap> lora_keys_;
+    std::vector<LoraSlotState>  lora_slot_state_;
     mutable std::mutex          lora_lib_mu_;
     struct AdapterEntry {
         std::string path;

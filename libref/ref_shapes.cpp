@@ -1778,6 +1778,7 @@ int ref_lora_shrink_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     o.t_idx({ M }, M > 1 ? S + 1 : S, -1, 0);                   /* slot, S = base */
     o.t((uint32_t)RAD_BF16, { S, R, K });                       /* lora_a */
     o.t((uint32_t)RAD_F32, { M, R });                           /* t */
+    o.skip();                                                   /* r_scale (optional) */
     return o.finish("lora_shrink", operand, out);
 }
 

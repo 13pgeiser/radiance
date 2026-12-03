@@ -347,7 +347,7 @@ struct LoraIssueSite {
  * [S, N] f32, persistent buffers, so the arena plan (and with it the KV budget) holds them. */
 struct LoraPool {
     std::string weight;
-    rad_buf     a = 0, b = 0, scale = 0;
+    rad_buf     a = 0, b = 0, scale = 0, r_scale = 0;
     int64_t     R = 0, K = 0, N = 0, S = 0;
 };
 /* The f32 intermediate t = A.x of one rank capacity R, one per lane (lane 1 runs beside lane 0). */

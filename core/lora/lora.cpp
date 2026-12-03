@@ -1147,6 +1147,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         out.a.assign((size_t)(s.R * s.K_r), 0);
         out.b.assign((size_t)(s.N_r * s.R), 0);
         out.scale.assign((size_t)s.N_r, 0.0f);
+        out.r_scale.assign((size_t)s.R, 0.0f);
         const size_t n = s.sources.size();
         std::vector<const AdModule*> am(n, nullptr);
         bool any = false;
@@ -1283,6 +1284,20 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             if (am[i]) used += am[i]->rank;
         }
         out.r_used = compact ? used : s.R;
+        out.r_scale.assign((size_t)s.R, 1.0f);
+        bool has_rank_adapter = false;
+        for (size_t i = 0; i < n; ++i)
+            if (am[i] && am[i]->rank_adapter && !am[i]->rank_adapter->empty()) { has_rank_adapter = true; break; }
+        if (has_rank_adapter) {
+            out.rank_adapter.assign((size_t)s.R, (int16_t)-1);
+            for (size_t i = 0; i < n; ++i) {
+                if (!am[i] || !am[i]->rank_adapter) continue;
+                const int64_t r = am[i]->rank;
+                const int64_t t0 = off[i];
+                for (int64_t j = 0; j < r && (size_t)j < am[i]->rank_adapter->size(); ++j)
+                    if (t0 + j < s.R) out.rank_adapter[(size_t)(t0 + j)] = (*am[i]->rank_adapter)[(size_t)j];
+            }
+        }
         for (size_t i = 0; i < n; ++i) {
             if (!am[i]) continue;
             const StTensor& A = *am[i]->A;
@@ -1340,6 +1355,39 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         if (codes[(size_t)p] < 0) return fail(err, codes[(size_t)p], errs[(size_t)p]);
     }
     return RAD_OK;
+}
+
+void fill_r_scale(const std::vector<int16_t>& rank_adapter, const std::vector<double>& weights,
+                  std::vector<float>* out) {
+    out->resize(rank_adapter.size());
+    for (size_t j = 0; j < rank_adapter.size(); ++j) {
+        const int16_t ai = rank_adapter[j];
+        (*out)[j] = (ai >= 0 && (size_t)ai < weights.size()) ? (float)weights[(size_t)ai] : 0.0f;
+    }
+}
+
+bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& slot_adapters,
+                         const std::vector<std::pair<std::string, uint64_t>>& req_adapters,
+                         const std::vector<double>& req_weights,
+                         std::vector<double>* out_weights, bool* exact) {
+    if (req_adapters.empty() || req_adapters.size() > slot_adapters.size() ||
+        req_adapters.size() != req_weights.size())
+        return false;
+    std::vector<double> mapped(slot_adapters.size(), 0.0);
+    for (size_t i = 0; i < req_adapters.size(); ++i) {
+        bool found = false;
+        for (size_t j = 0; j < slot_adapters.size(); ++j) {
+            if (slot_adapters[j] == req_adapters[i]) {
+                mapped[j] = req_weights[i];
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    if (out_weights) *out_weights = std::move(mapped);
+    if (exact) *exact = (slot_adapters.size() == req_adapters.size());
+    return true;
 }
 
 std::map<std::string, std::string> generator_placement_issues(

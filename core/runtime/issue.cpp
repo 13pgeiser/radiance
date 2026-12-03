@@ -693,8 +693,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         slot.rows = nc;
         RadOperand tv = RAD_B_N(t, 0, nc);
         if (rv < s.R) tv.cols = rv;
-        const RadOperand sh[5] = { x, a_s, slot, RAD_B(pool.a), tv };
-        int rc = issue_body((rad_op)sh_op, sh, 5, nc);
+        const RadOperand sh[6] = { x, a_s, slot, RAD_B(pool.a), tv,
+                                   pool.r_scale ? RAD_B(pool.r_scale) : RAD_NONE };
+        const int n_sh = (sh_op < program_->ops.size() && program_->ops[sh_op].schema &&
+                          program_->ops[sh_op].schema->n_operands >= 6) ? 6 : 5;
+        int rc = issue_body((rad_op)sh_op, sh, n_sh, nc);
         if (rc < 0) return rc;
         const RadOperand ex[5] = { tv, slot, RAD_B(pool.b), RAD_B(pool.scale), y };
         rc = issue_body((rad_op)ex_op, ex, 5, nc);

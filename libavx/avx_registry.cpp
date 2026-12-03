@@ -401,7 +401,7 @@ static const RadOperandSpec oGemmQBias[]  = { OPD("a"), OPD("a_scale"), WGT("b")
 static const RadParamSpec pLoraShrink[]   = { P_INT("M"), P_INT("K"), P_INT("R"), P_INT("S"),
                                               P_INTO("group"), P_STR("dtype") };
 static const RadOperandSpec oLoraShrink[] = { OPD("a"), OPD_O("a_scale"), OPD("slot"),
-                                              OPD("lora_a"), OUT("t") };
+                                              OPD("lora_a"), OUT("t"), OPD_O("r_scale") };
 static const RadParamSpec pLoraExpand[]   = { P_INT("M"), P_INT("N"), P_INT("R"), P_INT("S"),
                                               P_STR("dtype") };
 static const RadOperandSpec oLoraExpand[] = { OPD("t"), OPD("slot"), OPD("lora_b"), OPD("scale"),
