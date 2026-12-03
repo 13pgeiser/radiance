@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -3428,6 +3429,170 @@ std::string embeddings_body(const OaiRequest& r, const std::vector<std::vector<f
     out += std::to_string(u.prompt);
     out += "}}";
     return out;
+}
+
+/* ================================================================== classification */
+
+namespace {
+
+/* id2label's names in label order, or empty when the config does not number them 0..n-1. */
+std::vector<std::string> classifier_labels(const RadModelMeta* meta) {
+    std::vector<std::string> out;
+    if (!meta) return out;
+    for (int64_t i = 0;; ++i) {
+        const std::string k = "id2label." + std::to_string(i);
+        const char* v = rad_meta_gets(meta, k.c_str(), nullptr);
+        if (!v) break;
+        out.emplace_back(v);
+    }
+    return out;
+}
+
+}  /* namespace */
+
+bool is_classifier(const IEmbedder* embed) {
+    if (!embed || is_reranker(embed)) return false;
+    const RadModelMeta* meta = embed->metadata();
+    if (!meta || !std::strstr(rad_meta_gets(meta, "architectures", ""), "ForSequenceClassification"))
+        return false;
+    const int64_t n = (int64_t)classifier_labels(meta).size();
+    return n >= 1 && n == embed->dim();
+}
+
+void classify_probs(const IEmbedder* embed, bool use_activation, std::vector<float>* v) {
+    if (!use_activation || v->empty()) return;
+    const char* pt = embed && embed->metadata()
+                         ? rad_meta_gets(embed->metadata(), "problem_type", "") : "";
+    if (!std::strcmp(pt, "regression")) return;
+    if (!std::strcmp(pt, "multi_label_classification") || v->size() == 1) {
+        for (float& x : *v) x = (float)(1.0 / (1.0 + std::exp(-(double)x)));
+        return;
+    }
+    double mx = -std::numeric_limits<double>::infinity();
+    for (float x : *v) mx = std::max(mx, (double)x);
+    double sum = 0.0;
+    for (float x : *v) sum += std::exp((double)x - mx);
+    for (float& x : *v) x = (float)(std::exp((double)x - mx) / sum);
+}
+
+int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                           OaiRequest* out, ApiError* err) {
+    if (!is_classifier(d.embed)) {
+        *err = err_unsupported("model", "/classify requires a sequence classification model");
+        return RAD_E_UNSUPPORTED;
+    }
+    json b;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    /* vLLM's completion form. What would change the answer and is not served is refused by name;
+     * its defaults (no truncation, the tokenizer's special tokens, priority 0) are accepted. */
+    for (auto it = b.begin(); it != b.end(); ++it) {
+        const std::string& k = it.key();
+        if (k == "model" || k == "input" || k == "use_activation" || k == "user" ||
+            k == "request_id")
+            continue;
+        const json& v = it.value();
+        if (v.is_null()) continue;
+        if (k == "truncate_prompt_tokens") {
+            *err = err_unsupported(k, "this server never truncates a classification input; an "
+                                      "input longer than the model's maximum is refused");
+            return RAD_E_UNSUPPORTED;
+        }
+        if ((k == "add_special_tokens" && v.is_boolean() && v.get<bool>()) ||
+            (k == "priority" && v.is_number_integer() && v.get<int64_t>() == 0))
+            continue;
+        *err = err_unsupported(k, k == "messages"
+                                      ? "a classifier reads `input`, a string or a list of strings"
+                                      : "this classifier serves model, input and use_activation");
+        return RAD_E_UNSUPPORTED;
+    }
+    begin_request(out, Endpoint::Classify, "classify-", lim);
+    if (!read_model(b, lim, out, err) || !get_bool(b, "use_activation", &out->use_activation, err))
+        return RAD_E_INVAL;
+
+    /* vLLM's four forms: a string, a list of strings, one list of token ids, or a list of them.
+     * Ids are taken as given (no special tokens added), so a client can send what transformers'
+     * tokenizer made of a text. */
+    auto it = b.find("input");
+    const char* kForms = "expected a string, a nonempty list of strings, a list of token ids or a "
+                         "nonempty list of them";
+    if (it == b.end() || it->is_null()) { *err = err_bad("input", "is required"); return RAD_E_INVAL; }
+    std::vector<json> items;
+    if (it->is_string() || (it->is_array() && !it->empty() && it->front().is_number_integer()))
+        items.push_back(*it);
+    else if (it->is_array() && !it->empty())
+        for (const auto& t : *it) items.push_back(t);
+    else {
+        *err = err_bad("input", kForms);
+        return RAD_E_INVAL;
+    }
+
+    /* The model's own limit (max_position_embeddings), or max-model-len when that is lower. */
+    const RadModelMeta* meta = d.embed->metadata();
+    int64_t cap = meta->n_ctx_train;
+    if (lim.max_ctx > 0 && (cap <= 0 || lim.max_ctx < cap)) cap = lim.max_ctx;
+    for (size_t i = 0; i < items.size(); ++i) {
+        PromptInput p;
+        if (items[i].is_string()) {
+            p.text = items[i].get<std::string>();
+            /* The tokenizer's special tokens around the text, as transformers' tokenizer call adds
+             * them (embedding_input's rule). */
+            p.tokens = d.tok->encode(p.text, true, /*parse_special=*/true);
+        } else if (items[i].is_array() && !items[i].empty()) {
+            RAD_TRY(token_ids(items[i], "input", &p.tokens, err));
+            for (int32_t id : p.tokens)
+                if (meta->n_vocab > 0 && id >= meta->n_vocab) {
+                    *err = err_bad("input", "input " + std::to_string(i) + " holds token id " +
+                                                std::to_string(id) + ", past the vocabulary's " +
+                                                std::to_string(meta->n_vocab));
+                    return RAD_E_INVAL;
+                }
+        } else {
+            *err = err_bad("input", kForms);
+            return RAD_E_INVAL;
+        }
+        const int64_t n = (int64_t)p.tokens.size();
+        if (n == 0) { *err = err_bad("input", "input " + std::to_string(i) + " tokenised to nothing"); return RAD_E_INVAL; }
+        if (cap > 0 && n > cap) {
+            *err = err_bad("input", "This model's maximum context length is " + std::to_string(cap) +
+                                        " tokens. However, input " + std::to_string(i) + " contains " +
+                                        std::to_string(n) + " tokens. Please reduce the length of "
+                                        "the input; it is not truncated.");
+            err->code = "context_length_exceeded";
+            err->n_prompt_tokens = n;
+            err->n_ctx = cap;
+            return RAD_E_INVAL;
+        }
+        out->prompts.push_back(std::move(p));
+    }
+    return RAD_OK;
+}
+
+std::string classify_body(const OaiRequest& r, const IEmbedder* embed,
+                          const std::vector<std::vector<float>>& probs, const UsageOut& u) {
+    const std::vector<std::string> labels =
+        classifier_labels(embed ? embed->metadata() : nullptr);
+    json data = json::array();
+    for (size_t i = 0; i < probs.size(); ++i) {
+        const std::vector<float>& p = probs[i];
+        size_t top = 0;
+        for (size_t j = 1; j < p.size(); ++j)
+            if (p[j] > p[top]) top = j;
+        json row = {{"index", i}};
+        row["label"] = top < labels.size() ? json(labels[top]) : json(nullptr);
+        row["probs"] = p;
+        row["num_classes"] = p.size();
+        data.push_back(std::move(row));
+    }
+    return json({{"id", r.id},
+                 {"object", "list"},
+                 {"created", r.created},
+                 {"model", r.model},
+                 {"data", std::move(data)},
+                 {"usage", {{"prompt_tokens", u.prompt},
+                            {"total_tokens", u.prompt},
+                            {"completion_tokens", 0},
+                            {"prompt_tokens_details", nullptr}}}})
+        .dump();
 }
 
 std::string rerank_body(const OaiRequest& r, const std::vector<std::vector<float>>& scores,

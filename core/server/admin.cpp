@@ -6,7 +6,7 @@
  * None of these touch the step path (no admission, no Sink, no cancellation); each is answered on
  * the HTTP thread before it returns, so they are kept out of server.cpp.
  *
- * Deliberately absent, answering 404: vLLM's /pooling, /classify and /score,
+ * Deliberately absent, answering 404: vLLM's /pooling and /score,
  * /sleep, /wake_up and /is_sleeping (no sleep mode; weights
  * are placed once, spec §5), /invocations (a SageMaker envelope), stored Responses-API responses
  * (would need a conversation store), and llama-server's /slots and /lora-adapters (a runtime LoRA
@@ -409,6 +409,7 @@ json Server::capabilities() const {
     /* Laya runs on the embedding path, but answers /v1/systemone, not /v1/embeddings. */
     caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya";
     if (rerank) caps["rerank"] = true;
+    if (is_classifier(deps_.embed)) caps["classify"] = true;
     caps["image"]     = deps_.mm && deps_.mm->accepts(MediaKind::Image);
     caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);

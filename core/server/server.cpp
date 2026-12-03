@@ -109,6 +109,8 @@ void Server::register_routes() {
     router_.post("/v1/embeddings",       [this](const HttpRequest& q) { return handle_embeddings(q); });
     router_.post("/rerank", [this](const HttpRequest& q) { return handle_rerank(q); });
     router_.post("/v1/rerank", [this](const HttpRequest& q) { return handle_rerank(q); });
+    router_.post("/classify",    [this](const HttpRequest& q) { return handle_classify(q); });
+    router_.post("/v1/classify", [this](const HttpRequest& q) { return handle_classify(q); });
     router_.post("/v1/images/generations", [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_generate); });
     router_.post("/v1/images/edits",     [this](const HttpRequest& q) { return run_job(q, &Server::handle_image_edit); });
     router_.post("/v1/systemone",        [this](const HttpRequest& q) { return handle_systemone(q); });
@@ -472,8 +474,9 @@ HttpResponse Server::error_response(const ApiError& e, const std::string& peer, 
 void Server::log_admitted(const OaiRequest& r) const {
     int64_t n_prompt = 0;
     for (const auto& p : r.prompts) n_prompt += (int64_t)p.tokens.size();
-    const char* kind = r.endpoint == Endpoint::Chat     ? "chat"
-                       : r.endpoint == Endpoint::Rerank ? "rerank"
+    const char* kind = r.endpoint == Endpoint::Chat       ? "chat"
+                       : r.endpoint == Endpoint::Rerank   ? "rerank"
+                       : r.endpoint == Endpoint::Classify ? "classify"
                                                         : "completion";
     if (r.endpoint == Endpoint::Chat)
         RAD_INFO("req %s %s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
@@ -1837,16 +1840,27 @@ HttpResponse Server::handle_completion(const HttpRequest& req) {
     return serve(req, r);
 }
 
-HttpResponse Server::handle_embeddings(const HttpRequest& req) { return serve_pooled(req, false); }
+HttpResponse Server::handle_embeddings(const HttpRequest& req) {
+    return serve_pooled(req, Pooled::Embed);
+}
 
-HttpResponse Server::handle_rerank(const HttpRequest& req) { return serve_pooled(req, true); }
+HttpResponse Server::handle_rerank(const HttpRequest& req) { return serve_pooled(req, Pooled::Rerank); }
 
-/* Embedding and reranking programs both return one pooled row per whole input. Share their
- * admission, batching and cancellation; only embeddings truncate and normalize that row. */
-HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
+HttpResponse Server::handle_classify(const HttpRequest& req) {
+    return serve_pooled(req, Pooled::Classify);
+}
+
+/* Embedding, reranking and classification programs all return one pooled row per whole input.
+ * Share their admission, batching and cancellation; only embeddings truncate and normalize that
+ * row, and only classification turns it into probabilities. */
+HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
+    const bool rerank = kind == Pooled::Rerank, classify = kind == Pooled::Classify;
     if (!deps_.sched || !deps_.tok)
         return error_response(err_not_implemented("the server has no engine attached"),
                               req.peer);
+    if (classify && !is_classifier(deps_.embed))
+        return error_response(err_not_implemented(
+            "/classify requires a sequence classification model"), req.peer);
     /* Laya runs on the embedding path, but its pooled row is option logits, not a vector. */
     if (opt_.decision_type == "laya")
         return error_response(err_not_implemented("/v1/embeddings requires an embedding model; "
@@ -1867,8 +1881,9 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
 
     OaiRequest r;
     ApiError err;
-    const int parsed = rerank ? parse_rerank_request(req.body, odeps_, lim_, &r, &err)
-                              : parse_embeddings_request(req.body, odeps_, lim_, &r, &err);
+    const int parsed = rerank     ? parse_rerank_request(req.body, odeps_, lim_, &r, &err)
+                       : classify ? parse_classify_request(req.body, odeps_, lim_, &r, &err)
+                                  : parse_embeddings_request(req.body, odeps_, lim_, &r, &err);
     if (parsed < 0)
         return error_response(err, req.peer);
     r.peer = req.peer;
@@ -1968,6 +1983,8 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
                 return error_response(err_internal("the reranker returned a non-finite score"),
                                       req.peer);
             }
+        } else if (classify) {
+            classify_probs(deps_.embed, r.use_activation, &out);
         } else {
             double ss = 0.0;
             for (float x : out)
@@ -1982,8 +1999,9 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
     retire(gens);
     release(n_in);
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200,
-                                   rerank ? rerank_body(r, vecs, u) : embeddings_body(r, vecs, u));
+    return HttpResponse::json_body(200, rerank     ? rerank_body(r, vecs, u)
+                                        : classify ? classify_body(r, deps_.embed, vecs, u)
+                                                   : embeddings_body(r, vecs, u));
 }
 
 /* /v1/systemone (systemone.h): one engine request per question, each reading its answer

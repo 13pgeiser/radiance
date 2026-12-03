@@ -7153,6 +7153,117 @@ TEST(rerank_pair_context_includes_prefixes_and_accepts_the_exact_boundary) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
+/* ================================================================== /classify */
+
+namespace {
+/* A sequence classifier's config: three labels, one logit each in the pooled row. */
+struct ClassifierInfo final : IEmbedder {
+    const char* keys[5] = {"architectures", "problem_type", "id2label.0", "id2label.1",
+                           "id2label.2"};
+    const char* values[5] = {"ModernBertForSequenceClassification", "multi_label_classification",
+                             "neg", "neu", "pos"};
+    RadModelMeta meta{};
+    ClassifierInfo() {
+        meta.n_kv = 5;
+        meta.kv_key = keys;
+        meta.kv_val = values;
+        meta.n_vocab = 256;
+        meta.n_ctx_train = 16;
+    }
+    int64_t dim() const override { return 3; }
+    int64_t max_input() const override { return 16; }
+    const RadModelMeta* metadata() const override { return &meta; }
+};
+} // namespace
+
+TEST(classify_answers_vllms_shape_with_labels_probabilities_and_usage) {
+    ClassifierInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 4096;
+    }});
+    CHECK(json::parse(f.get("/server_info").body)["capabilities"]["classify"].get<bool>());
+    f.sched.embedding = {0.f, 2.f, -1.f};
+    for (const char* route : {"/classify", "/v1/classify"}) {
+        auto r = f.post(route, R"({"model":"m","input":[5,6,7]})");
+        f.sched.join_all();
+        REQUIRE_EQ(r.status, 200);
+        const auto b = json::parse(r.body);
+        CHECK_EQ(b["object"].get<std::string>(), "list");
+        CHECK(b["id"].get<std::string>().rfind("classify-", 0) == 0);
+        REQUIRE_EQ(b["data"].size(), (size_t)1);
+        const auto& d = b["data"][0];
+        CHECK_EQ(d["index"].get<int>(), 0);
+        CHECK_EQ(d["label"].get<std::string>(), "neu");
+        CHECK_EQ(d["num_classes"].get<int>(), 3);
+        /* multi_label_classification: a sigmoid each */
+        CHECK_NEAR(d["probs"][0].get<double>(), 0.5, 1e-6);
+        CHECK_NEAR(d["probs"][1].get<double>(), 1.0 / (1.0 + std::exp(-2.0)), 1e-6);
+        CHECK_NEAR(d["probs"][2].get<double>(), 1.0 / (1.0 + std::exp(1.0)), 1e-6);
+        CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(), 3);
+        CHECK_EQ(b["usage"]["total_tokens"].get<int>(), 3);
+    }
+    /* Several inputs answer in order; use_activation false gives the logits (the fake's first
+     * logit is the input's token count, one token a byte). */
+    f.sched.embed_mark_length = true;
+    auto r = f.post("/classify", R"({"input":["abcd","ab"],"use_activation":false})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    auto b = json::parse(r.body);
+    REQUIRE_EQ(b["data"].size(), (size_t)2);
+    CHECK_EQ(b["data"][0]["probs"][0].get<double>(), 4.0);
+    CHECK_EQ(b["data"][1]["probs"][0].get<double>(), 2.0);
+    CHECK_EQ(b["data"][1]["index"].get<int>(), 1);
+    CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(), 6);
+    /* Any other problem type with several labels: a softmax. */
+    f.sched.embed_mark_length = false;
+    info.values[1] = "single_label_classification";
+    r = f.post("/classify", R"({"input":"abc"})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    b = json::parse(r.body);
+    double sum = 0;
+    for (const auto& p : b["data"][0]["probs"]) sum += p.get<double>();
+    CHECK_NEAR(sum, 1.0, 1e-6);
+    CHECK_EQ(b["data"][0]["label"].get<std::string>(), "neu");
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(classify_refuses_long_inputs_and_unsupported_options_and_other_models) {
+    ClassifierInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 4096;
+    }});
+    f.sched.embedding = {0.f, 0.f, 0.f};
+    /* The model's 16 tokens fit; 17 are refused, never truncated. */
+    CHECK_EQ(f.post("/classify", json({{"input", std::string(16, 'a')}}).dump()).status, 200);
+    f.sched.join_all();
+    auto r = f.post("/classify", json({{"input", {"ok", std::string(17, 'a')}}}).dump());
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(json::parse(r.body)["error"]["code"].get<std::string>(), "context_length_exceeded");
+    for (const char* body :
+         {R"({"input":[]})", R"({"input":1})", R"({"input":["a",[]]})", R"({"input":[300]})",
+          R"({"input":"a","truncate_prompt_tokens":8})", R"({"input":"a","messages":[]})",
+          R"({"input":"a","use_activation":1})"})
+        CHECK_EQ(f.post("/classify", body).status, 400);
+    /* vLLM's defaults are accepted. */
+    CHECK_EQ(f.post("/classify", R"({"input":"a","add_special_tokens":true,"priority":0})").status,
+             200);
+    f.sched.join_all();
+    CHECK_EQ(f.srv->in_flight(), 0);
+    /* Not a classifier: an embedding model, a reranker, a generator. */
+    FakeEmbedder embedder;
+    Fixture e(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &embedder; }});
+    CHECK_EQ(e.post("/classify", R"({"input":"a"})").status, 501);
+    CHECK(!json::parse(e.get("/server_info").body)["capabilities"].contains("classify"));
+    RerankInfo reranker;
+    Fixture rr(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &reranker; }});
+    CHECK_EQ(rr.post("/classify", R"({"input":"a"})").status, 501);
+    Fixture generation;
+    CHECK_EQ(generation.post("/classify", R"({"input":"a"})").status, 501);
+}
+
 /* ------------------------------------------------------------------ control-vector slots */
 namespace {
 

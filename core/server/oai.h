@@ -61,7 +61,7 @@ std::string json_dump(const json& j);
 
 /* ================================================================== a parsed request */
 
-enum class Endpoint { Chat, Completion, Embedding, Rerank };
+enum class Endpoint { Chat, Completion, Embedding, Rerank, Classify };
 
 /* The API a chat request came in through, which decides the shape of its answer. Every shape is
  * parsed into the same chat request (Anthropic's is translated first, anthropic_to_chat) and
@@ -176,6 +176,8 @@ struct OaiRequest {
     std::vector<json> rerank_documents;
     int64_t top_n = 0;
     bool return_documents = true;
+    /* /classify: vLLM's `use_activation`; false answers the logits the model's pooled row holds. */
+    bool use_activation = true;
 
     /* `images_config`: which of the checkpoint's picture modes a request's pictures get, and the
      * sizes it states (Unlimited-OCR's gundam and base modes). 0 keeps the processor's choice
@@ -382,6 +384,18 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
 bool is_reranker(const IEmbedder* embed);
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                          OaiRequest* out, ApiError* err);
+/* A sequence classifier: an embedder whose config is a *ForSequenceClassification, not a
+ * reranker, with one id2label entry for each value of its pooled row (one logit a label). */
+bool is_classifier(const IEmbedder* embed);
+/* vLLM's /classify: `input` a string, a list of strings, a list of token ids or a list of them, one
+ * prompt each (ids taken as given), none longer than the
+ * model's max_position_embeddings (or max-model-len) and none truncated. */
+int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                           OaiRequest* out, ApiError* err);
+/* The probabilities a classifier's logits stand for, as transformers' loss reads them:
+ * sigmoid a label for problem_type multi_label_classification (and a single label), none for
+ * regression, softmax otherwise. In place; `use_activation` false leaves the logits. */
+void classify_probs(const IEmbedder* embed, bool use_activation, std::vector<float>* v);
 
 /* ================================================================== responses */
 
@@ -474,6 +488,10 @@ std::string embeddings_body(const OaiRequest& r, const std::vector<std::vector<f
                             const UsageOut& u);
 std::string rerank_body(const OaiRequest& r, const std::vector<std::vector<float>>& scores,
                         const UsageOut& u);
+/* vLLM's ClassificationResponse: per input its index, the id2label name of its largest value,
+ * every value in id2label's order, and the label count. */
+std::string classify_body(const OaiRequest& r, const IEmbedder* embed,
+                          const std::vector<std::vector<float>>& probs, const UsageOut& u);
 /* One model entry: what /v1/models lists and /v1/models/:id returns. */
 struct ModelCard {
     std::string id;

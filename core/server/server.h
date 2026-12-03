@@ -337,7 +337,10 @@ private:
     HttpResponse handle_infill(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
     HttpResponse handle_rerank(const HttpRequest& req);
-    HttpResponse serve_pooled(const HttpRequest& req, bool rerank);
+    HttpResponse handle_classify(const HttpRequest& req);
+    /* What a pooled row answers: an embedding, a rerank score, or a classifier's label logits. */
+    enum class Pooled { Embed, Rerank, Classify };
+    HttpResponse serve_pooled(const HttpRequest& req, Pooled kind);
     HttpResponse handle_systemone(const HttpRequest& req);
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
