@@ -401,7 +401,8 @@ int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
         for (float& x : B) x = (float)(x * s);
         out->N = N; out->K = K; out->r = r; out->rank_bound = r; out->low_rank = true;
         out->A = std::move(A); out->B = std::move(B);
-        out->energy = lowrank_energy(out->B, out->A, N, r, K);
+        /* Energy is computed lazily in truncate() / compose() only when SVD truncation is needed. */
+        out->energy = -1.0;
         return RAD_OK;
     }
 
@@ -603,7 +604,10 @@ void truncate(const Delta& d, int64_t r, std::vector<float>* B, std::vector<floa
     double tot = 0.0, top = 0.0;
     for (int64_t i = 0; i < l; ++i) tot += std::max(0.0, w[(size_t)i]);
     for (int64_t i = 0; i < r; ++i) top += std::max(0.0, w[(size_t)i]);
-    if (d.energy > 0.0) tot = std::max(tot, d.energy);
+    double energy = d.energy;
+    if (energy < 0.0 && d.low_rank && !d.B.empty() && !d.A.empty())
+        energy = lowrank_energy(d.B, d.A, N, d.r, K);
+    if (energy > 0.0) tot = std::max(tot, energy);
     if (kept) *kept = tot > 0.0 ? std::min(1.0, top / tot) : 1.0;
     B->assign((size_t)(N * r), 0.0f);
     A->assign((size_t)(r * K), 0.0f);
@@ -801,6 +805,13 @@ std::vector<Target> KeyMap::resolve(const std::string& key, std::string* why) co
 /* ================================================================== composition */
 namespace {
 
+struct PartRef {
+    const FileModule*  fm = nullptr;
+    const std::string* ad_name = nullptr;
+    double             weight = 1.0;
+    int64_t            from_lo = 0, from_hi = 0, to_lo = 0;
+};
+
 struct Part {
     std::shared_ptr<Delta> d;
     int64_t from_lo = 0, n = 0, to_lo = 0;
@@ -865,7 +876,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             std::map<std::string, Composite>* out, ComposeReport* rep, std::string* err) {
     out->clear();
     *rep = ComposeReport{};
-    std::map<std::string, std::vector<Part>> by;
+    std::map<std::string, std::vector<PartRef>> by;
     for (const Strength& s : ads) {
         if (!s.file) return fail(err, RAD_E_INVAL, "adapter '" + s.name + "' is not open");
         for (const auto& [t, why] : s.file->skipped()) rep->skipped.push_back(s.name + ": " + t + ": " + why);
@@ -874,29 +885,14 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             std::string why;
             const std::vector<Target> ts = km.resolve(fm.key, &why);
             if (ts.empty()) { rep->unplaced.push_back(s.name + ": " + fm.key + ": " + why); continue; }
-            auto d = std::make_shared<Delta>();
-            std::string e;
-            if (module_delta(fm, s.weight, d.get(), &e) < 0)
-                return fail(err, RAD_E_FORMAT, s.name + ": " + e);
-            for (const Target& t : ts) {
-                Part p;
-                p.d = d;
-                p.from_lo = t.from_lo;
-                p.n = (t.from_hi > 0 ? t.from_hi : d->N) - t.from_lo;
-                p.to_lo = t.to_lo;
-                if (p.n <= 0 || t.from_lo + p.n > d->N)
-                    return fail(err, RAD_E_SHAPE, fmt("%s: %s has %lld output rows; the base's alias "
-                                                      "takes rows [%lld, %lld) of it for %s",
-                                                      s.name.c_str(), fm.key.c_str(), (long long)d->N,
-                                                      (long long)t.from_lo, (long long)(t.from_lo + p.n),
-                                                      t.module.c_str()));
-                by[t.module].push_back(p);
-            }
+            for (const Target& t : ts)
+                by[t.module].push_back({ &fm, &s.name, s.weight, t.from_lo, t.from_hi, t.to_lo });
         }
     }
 
     std::vector<std::string> names;
     for (auto& [k, v] : by) { names.push_back(k); (*out)[k]; }
+    std::vector<int> err_codes(names.size(), RAD_OK);
     std::vector<std::string> errs(names.size());
     std::vector<double> kept(names.size(), 1.0);
     std::vector<char> exact(names.size(), 1), exceeds_rank(names.size(), 0);
@@ -904,8 +900,141 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
     auto work = [&]() {
         for (size_t i; (i = next.fetch_add(1)) < names.size();) {
             const std::string& mod = names[i];
-            const std::vector<Part>& ps = by.find(mod)->second;
+            const std::vector<PartRef>& refs = by.find(mod)->second;
             Composite& c = out->find(mod)->second;
+
+            /* Fast path: when every part landing on `mod` is pure LORA and their combined rank
+             * fits within `max_rank`, decode directly from safetensors into Composite::A/B with
+             * zero intermediate Delta allocations. */
+            bool all_lora = true;
+            for (const PartRef& pr : refs)
+                if (pr.fm->kind != FileModule::LORA) { all_lora = false; break; }
+            if (all_lora) {
+                struct LoraMeta { int64_t r = 0, K = 0, N = 0, n = 0; double scale = 1.0; };
+                std::vector<LoraMeta> lm(refs.size());
+                int64_t R_sum = 0, extent = 0;
+                bool ok_meta = true;
+                for (size_t k = 0; k < refs.size(); ++k) {
+                    const PartRef& pr = refs[k];
+                    const FileModule& fm = *pr.fm;
+                    double alpha = 0.0;
+                    const bool has_alpha = fm.alpha != nullptr;
+                    std::string e;
+                    if (has_alpha && scalar(fm.alpha, &alpha, &e) < 0) {
+                        err_codes[i] = RAD_E_FORMAT;
+                        errs[i] = *pr.ad_name + ": " + e;
+                        ok_meta = false;
+                        break;
+                    }
+                    int64_t r = 0, K_fm = 0, N_fm = 0, r2 = 0;
+                    if (as_matrix(fm.t[0], "down", &r, &K_fm, nullptr, &e) < 0 ||
+                        as_matrix(fm.t[1], "up", &N_fm, &r2, nullptr, &e) < 0) {
+                        err_codes[i] = RAD_E_FORMAT;
+                        errs[i] = *pr.ad_name + ": " + e;
+                        ok_meta = false;
+                        break;
+                    }
+                    if (!trailing_ones(fm.t[1]) || r2 != r) {
+                        err_codes[i] = RAD_E_FORMAT;
+                        errs[i] = *pr.ad_name + ": " + fmt("module %s: down %s and up %s are not one rank-%lld pair",
+                                                           fm.key.c_str(), shape_str(fm.t[0]->shape).c_str(),
+                                                           shape_str(fm.t[1]->shape).c_str(), (long long)r);
+                        ok_meta = false;
+                        break;
+                    }
+                    const int64_t pn = (pr.from_hi > 0 ? pr.from_hi : N_fm) - pr.from_lo;
+                    if (pn <= 0 || pr.from_lo + pn > N_fm) {
+                        err_codes[i] = RAD_E_SHAPE;
+                        errs[i] = fmt("%s: %s has %lld output rows; the base's alias takes rows [%lld, %lld) of it for %s",
+                                      pr.ad_name->c_str(), fm.key.c_str(), (long long)N_fm,
+                                      (long long)pr.from_lo, (long long)(pr.from_lo + pn), mod.c_str());
+                        ok_meta = false;
+                        break;
+                    }
+                    lm[k] = { r, K_fm, N_fm, pn, pr.weight * (has_alpha && r > 0 ? alpha / (double)r : 1.0) };
+                    R_sum += r;
+                    extent = std::max(extent, pr.to_lo + pn);
+                }
+                if (!ok_meta) continue;
+                if (R_sum <= max_rank) {
+                    int64_t rows = km.rows(mod), K = km.cols(mod);
+                    for (const KeyMap::Piece& pc : km.pieces(mod)) extent = std::max(extent, pc.lo + pc.n);
+                    if (rows < 0) rows = extent;
+                    if (K < 0) K = lm[0].K;
+                    bool shape_ok = true;
+                    for (size_t k = 0; k < refs.size(); ++k) {
+                        if (lm[k].K != K) {
+                            err_codes[i] = RAD_E_SHAPE;
+                            errs[i] = fmt("%s: an adapter's delta has %lld input columns, the base's module %lld",
+                                          mod.c_str(), (long long)lm[k].K, (long long)K);
+                            shape_ok = false;
+                            break;
+                        }
+                        if (refs[k].to_lo + lm[k].n > rows) {
+                            err_codes[i] = RAD_E_SHAPE;
+                            errs[i] = fmt("%s: an adapter's delta reaches row %lld of a module of %lld rows",
+                                          mod.c_str(), (long long)(refs[k].to_lo + lm[k].n), (long long)rows);
+                            shape_ok = false;
+                            break;
+                        }
+                    }
+                    if (!shape_ok) continue;
+                    exceeds_rank[i] = std::min({ rows, K, R_sum }) > max_rank;
+                    c.rows = rows; c.K = K; c.r = R_sum;
+                    c.B.assign((size_t)(rows * R_sum), 0.0f);
+                    c.A.assign((size_t)(R_sum * K), 0.0f);
+                    int64_t o = 0;
+                    for (size_t k = 0; k < refs.size(); ++k) {
+                        const PartRef& pr = refs[k];
+                        const StTensor& down = *pr.fm->t[0];
+                        const StTensor& up = *pr.fm->t[1];
+                        const int64_t r = lm[k].r, pn = lm[k].n;
+                        const double sc = lm[k].scale;
+                        float* dstA = &c.A[(size_t)(o * K)];
+                        for (int64_t idx = 0; idx < r * K; ++idx) dstA[idx] = elem(down, idx);
+                        for (int64_t row = 0; row < pn; ++row) {
+                            float* dstB = &c.B[(size_t)((pr.to_lo + row) * R_sum + o)];
+                            const int64_t src_row = (pr.from_lo + row) * r;
+                            for (int64_t j = 0; j < r; ++j)
+                                dstB[j] = (float)(elem(up, src_row + j) * sc);
+                        }
+                        o += r;
+                    }
+                    continue;
+                }
+            }
+
+            /* General path: decode deltas in parallel (for LoHa/LoKr/FULL or SVD-truncated stacks). */
+            std::vector<Part> ps;
+            ps.reserve(refs.size());
+            bool decode_ok = true;
+            for (const PartRef& pr : refs) {
+                auto d = std::make_shared<Delta>();
+                std::string e;
+                if (module_delta(*pr.fm, pr.weight, d.get(), &e) < 0) {
+                    err_codes[i] = RAD_E_FORMAT;
+                    errs[i] = *pr.ad_name + ": " + e;
+                    decode_ok = false;
+                    break;
+                }
+                Part p;
+                p.d = std::move(d);
+                p.from_lo = pr.from_lo;
+                p.n = (pr.from_hi > 0 ? pr.from_hi : p.d->N) - pr.from_lo;
+                p.to_lo = pr.to_lo;
+                if (p.n <= 0 || pr.from_lo + p.n > p.d->N) {
+                    err_codes[i] = RAD_E_SHAPE;
+                    errs[i] = fmt("%s: %s has %lld output rows; the base's alias "
+                                  "takes rows [%lld, %lld) of it for %s",
+                                  pr.ad_name->c_str(), pr.fm->key.c_str(), (long long)p.d->N,
+                                  (long long)pr.from_lo, (long long)(pr.from_lo + p.n), mod.c_str());
+                    decode_ok = false;
+                    break;
+                }
+                ps.push_back(std::move(p));
+            }
+            if (!decode_ok) continue;
+
             int64_t rows = km.rows(mod), K = km.cols(mod);
             int64_t extent = 0;
             for (const Part& p : ps) extent = std::max(extent, p.to_lo + p.n);
@@ -916,11 +1045,13 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             int64_t R = 0, bound = 0;
             for (const Part& p : ps) {
                 if (p.d->K != K) {
+                    err_codes[i] = RAD_E_SHAPE;
                     errs[i] = fmt("%s: an adapter's delta has %lld input columns, the base's module "
                                   "%lld", mod.c_str(), (long long)p.d->K, (long long)K);
                     break;
                 }
                 if (p.to_lo + p.n > rows) {
+                    err_codes[i] = RAD_E_SHAPE;
                     errs[i] = fmt("%s: an adapter's delta reaches row %lld of a module of %lld rows",
                                   mod.c_str(), (long long)(p.to_lo + p.n), (long long)rows);
                     break;
@@ -1018,7 +1149,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
     work();
     for (std::thread& t : th) t.join();
     for (size_t i = 0; i < names.size(); ++i) {
-        if (!errs[i].empty()) return fail(err, RAD_E_SHAPE, errs[i]);
+        if (!errs[i].empty()) return fail(err, err_codes[i] < 0 ? err_codes[i] : RAD_E_SHAPE, errs[i]);
         ++rep->modules;
         if (exceeds_rank[i] && rep->over_rank.empty()) rep->over_rank = names[i];
         /* Held exactly: side by side, or an operator whose rank fits (LoKr, LoHa within R). */

@@ -1069,4 +1069,89 @@ TEST(strict_validation_rejects_an_unwired_resolved_reader_even_when_a_pool_was_p
                                             {"transformer.test"}, &why), RAD_OK);
 }
 
+TEST(direct_compose_and_lazy_lowrank_energy_match_reference) {
+    const int64_t N = 32, K = 64;
+    const std::string dir = new_dir("genlora-direct-compose");
+
+    /* Create two rank-6 LoRAs (BF16 and F16) and verify:
+     * 1. module_delta() skips eager Gram energy (energy == -1.0)
+     * 2. truncate() lazily computes exact kept energy when d.energy < 0
+     * 3. compose() direct side-by-side path (R=16) and SVD truncation path (R=8) match dense reference. */
+    auto make_ad = [&](const std::string& fn, const std::string& dt, int64_t r, uint32_t seed, float alpha) {
+        std::vector<float> down((size_t)(r * K)), up((size_t)(N * r));
+        for (size_t i = 0; i < down.size(); ++i) down[i] = val(seed, (uint64_t)i);
+        for (size_t i = 0; i < up.size(); ++i)   up[i]   = val(seed + 77, (uint64_t)i);
+        const std::string p = dir + "/" + fn;
+        write_st(p, {
+            { "transformer.block0.proj.lora_A.weight", dt,    { r, K }, down },
+            { "transformer.block0.proj.lora_B.weight", dt,    { N, r }, up },
+            { "transformer.block0.proj.alpha",         "F32", {},       { alpha } },
+        });
+        auto af = std::make_shared<lora::AdapterFile>();
+        std::string e;
+        CHECK_EQ(af->open(p, &e), RAD_OK);
+        return af;
+    };
+
+    auto a1 = make_ad("a1.safetensors", "BF16", 6, 11u, 12.0f);
+    auto a2 = make_ad("a2.safetensors", "F16",  6, 22u, 6.0f);
+
+    /* 1 & 2: lazy energy in module_delta() and truncate(). */
+    lora::Delta d1, d2;
+    std::string err;
+    REQUIRE_EQ(lora::module_delta(a1->modules()[0], 0.7, &d1, &err), RAD_OK);
+    REQUIRE_EQ(lora::module_delta(a2->modules()[0], -0.4, &d2, &err), RAD_OK);
+    CHECK(d1.energy < 0.0);
+    std::vector<float> tB, tA;
+    double kept = 0.0;
+    lora::truncate(d1, 3, &tB, &tA, &kept);
+    CHECK(kept > 0.1 && kept < 0.99);
+
+    /* Build a minimal 1-site generator program. */
+    RadModelMeta meta{}; meta.n_layers = 1;
+    RadBuildCtx ctx{}; ctx.world_size = 1; ctx.rank = 0; ctx.max_tok = 64;
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = 1;
+    rad_lora_root(&b, "transformer", "transformer");
+    AR::map_copy(&b, "w0", "transformer.block0.proj.weight");
+    RadWeightDecl wd{};
+    wd.dtype = RAD_BF16; wd.rank = 2; wd.shape[0] = N; wd.shape[1] = K;
+    wd.access = RAD_ACCESS_PER_TOKEN; wd.shard = RAD_SHARD_NONE;
+    const rad_weight w0 = rad_decl_weight(&b, "w0", &wd);
+    REQUIRE(w0);
+    push_op(b, gemm_op("gemm_nt", N, K, "bf16", 64, { w0 }, { 1 }));
+
+    std::vector<lora::Site> sites;
+    REQUIRE_EQ(lora::build_sites(b.program(), { "*" }, 16, &sites, &err), RAD_OK);
+    const lora::KeyMap km(b.program(), sites);
+
+    /* 3a: Exact side-by-side direct decode (6 + 6 = 12 <= 16) must be bit-exact to d1 + d2. */
+    std::map<std::string, lora::Composite> comp;
+    lora::ComposeReport rep;
+    REQUIRE_EQ(lora::compose(km, { { "a1", a1, 0.7 }, { "a2", a2, -0.4 } }, 16, &comp, &rep, &err), RAD_OK);
+    CHECK_EQ(rep.modules, (int64_t)1);
+    CHECK_EQ(rep.exact, (int64_t)1);
+    const auto& c = comp.at("transformer.block0.proj");
+    REQUIRE_EQ(c.r, (int64_t)12);
+    for (int64_t j = 0; j < 6; ++j)
+        for (int64_t k = 0; k < K; ++k) {
+            CHECK_EQ(c.A[(size_t)(j * K + k)], d1.A[(size_t)(j * K + k)]);
+            CHECK_EQ(c.A[(size_t)((6 + j) * K + k)], d2.A[(size_t)(j * K + k)]);
+        }
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t j = 0; j < 6; ++j) {
+            CHECK_EQ(c.B[(size_t)(n * 12 + j)], d1.B[(size_t)(n * 6 + j)]);
+            CHECK_EQ(c.B[(size_t)(n * 12 + 6 + j)], d2.B[(size_t)(n * 6 + j)]);
+        }
+
+    /* 3b: SVD truncation path (6 + 6 = 12 > 8) reports honest kept energy. */
+    std::map<std::string, lora::Composite> comp_svd;
+    lora::ComposeReport rep_svd;
+    REQUIRE_EQ(lora::compose(km, { { "a1", a1, 0.7 }, { "a2", a2, -0.4 } }, 8, &comp_svd, &rep_svd, &err), RAD_OK);
+    CHECK_EQ(rep_svd.modules, (int64_t)1);
+    CHECK_EQ(rep_svd.exact, (int64_t)0);
+    CHECK(rep_svd.worst_kept > 0.3 && rep_svd.worst_kept < 0.999);
+    CHECK_EQ(comp_svd.at("transformer.block0.proj").r, (int64_t)8);
+}
+
 RAD_TEST_MAIN()

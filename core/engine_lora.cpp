@@ -685,6 +685,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
     }
     // reserve() only selects a free UID-zero slot under lora_mu_. Until publish(), any
     // snapshot/compose/copy failure leaves it unpublished and available to the next load.
+    const auto t_open0 = std::chrono::steady_clock::now();
     std::vector<lora::Strength> ss;
     for (size_t i = 0; i < uses.size(); ++i) {
         auto& source = sources[i];
@@ -694,12 +695,17 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         }
         ss.push_back({uses[i].name, source.file, uses[i].weight});
     }
+    const auto t_comp0 = std::chrono::steady_clock::now();
     const int rank = cfg_.lora.rank(true);
     std::map<std::string, lora::Composite> comp;
     lora::ComposeReport rep;
     RAD_TRY(lora::compose(*lora_keys_, ss, rank, &comp, &rep, err));
     std::map<std::string, std::vector<float>> biases;
     RAD_TRY(lora::compose_biases(*lora_keys_, ss, gen_bias_modules_, &rep.skipped, &biases, err));
+    /* Release safetensors snapshots before packing allocates the packed pools. */
+    ss.clear();
+    ss.shrink_to_fit();
+    for (auto& source : sources) source.file.reset();
     if (validate_only && (!rep.unplaced.empty() || !rep.skipped.empty())) {
         *err = "adapter combination is incompatible: " +
                (!rep.unplaced.empty() ? rep.unplaced.front() : rep.skipped.front());
@@ -710,7 +716,8 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
                (rep.unplaced.empty() ? std::string() : " (" + rep.unplaced[0] + ")");
         return RAD_E_NOTFOUND;
     }
-    const std::map<std::string, lora::AdModule> mods = lora::as_modules(comp, *lora_keys_);
+    const auto t_pack0 = std::chrono::steady_clock::now();
+    std::map<std::string, lora::AdModule> mods = lora::as_modules(comp, *lora_keys_);
     std::vector<std::vector<lora::PackedSite>> packed(ranks_.size());
     std::vector<lora::AdapterInfo> placement(ranks_.size());
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
@@ -723,8 +730,10 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         /* Pools past the last one a site names hold nothing (lora_declare's dropped GEMMs). */
         packed[ri].resize(ranks_[ri]->program.lora_pools.size());
     }
+    mods.clear();
     LoraReplacements replacements;
     RAD_TRY(gen_lora_prepare_replacements(comp, biases, &replacements, err));
+    comp.clear();
     if (validate_only) {
         std::vector<std::map<std::string, std::string>> issues;
         std::vector<std::set<std::string>> required_slices(ranks_.size());
@@ -754,7 +763,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         }
         return RAD_OK;
     }
+    const auto t_upload0 = std::chrono::steady_clock::now();
     RAD_TRY(lora_copy(sl, packed, err, &replacements));
+    const auto t_upload1 = std::chrono::steady_clock::now();
     /* The ranks each pool takes in this slot, before a pass can name the slot (the publish). */
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Program& P = ranks_[ri]->program;
@@ -764,7 +775,12 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
                 P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
     }
     lora_table_.publish(sl, key, "");
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto t_done = std::chrono::steady_clock::now();
+    const double ms        = std::chrono::duration<double, std::milli>(t_done - t0).count();
+    const double open_ms   = std::chrono::duration<double, std::milli>(t_comp0 - t_open0).count();
+    const double comp_ms   = std::chrono::duration<double, std::milli>(t_pack0 - t_comp0).count();
+    const double pack_ms   = std::chrono::duration<double, std::milli>(t_upload0 - t_pack0).count();
+    const double upload_ms = std::chrono::duration<double, std::milli>(t_upload1 - t_upload0).count();
     std::string n;
     if (!rep.unplaced.empty())
         n += fmt("%zu adapter module%s not on this model (%s)", rep.unplaced.size(),
@@ -777,8 +793,10 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
                  "delta (%s)", n.empty() ? "" : "; ", (long long)(rep.modules - rep.exact),
                  rep.modules - rep.exact == 1 ? "" : "s", rank, 100.0 * rep.worst_kept,
                  rep.worst_module.c_str());
-    RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms%s%s", sl, key.c_str(),
-             (long long)rep.modules, (long long)rep.exact, ms, n.empty() ? "" : "; ", n.c_str());
+    RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms "
+             "(open %.0f / compose %.0f / pack %.0f / upload %.0f ms)%s%s",
+             sl, key.c_str(), (long long)rep.modules, (long long)rep.exact, ms,
+             open_ms, comp_ms, pack_ms, upload_ms, n.empty() ? "" : "; ", n.c_str());
     if (note) *note = n;
     if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
         *err = "the combination's slot was taken back before the request could hold it; retry";
