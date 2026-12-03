@@ -262,7 +262,8 @@ struct Dec {
         }
     }
 
-    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
+    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live,
+                                     const Raw* prev = nullptr) {
         Raw r;
         constexpr size_t ub = 4u * LANE_BITS;
         constexpr uint32_t NDL = LANE_BITS / 32u;   /* the lane's dwords, where the segment is whole */
@@ -307,13 +308,19 @@ struct Dec {
             static_assert(!TR || (pbit(1) + F::L - B <= 32u && pbit(2) + F::L - B <= 32u &&
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
-            const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
-            const uint8_t* nbr = c.W + ((size_t)rp * c.nkb + kb) * ub;
+            if (!F::LM && prev) {
+                /* R3D_T103: the walk already loaded the tile this one continues from (never load-major). */
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) {
-                const int64_t at = F::LM ? lm_off_nd(NDL, pdw(e), lane)
-                                         : (int64_t)lane * (LANE_BITS / 8u) + 4 * (int64_t)pdw(e);
-                r.p[e] = live ? *(const uint32_t*)(nbr + at) : 0u;
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = prev->d[pdw(e)];
+            } else {
+                const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
+                const uint8_t* nbr = c.W + ((size_t)rp * c.nkb + kb) * ub;
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    const int64_t at = F::LM ? lm_off_nd(NDL, pdw(e), lane)
+                                             : (int64_t)lane * (LANE_BITS / 8u) + 4 * (int64_t)pdw(e);
+                    r.p[e] = live ? *(const uint32_t*)(nbr + at) : 0u;
+                }
             }
         } else {
             r.p[0] = 0u;

@@ -296,6 +296,121 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     if (CH::on) r3dh_chain_done();
 }
 
+/* R3D_T103: the same one-token GEMV over a PAIR of consecutive 16-row tiles (block b owns tiles 2b and 2b+1), so the second
+ * tile's trellis continuation is the dword of the first tile's lane segment this wave already loaded (r3dh_iqr_dec.h:279-291)
+ * instead of four strided global loads: 4 continuation loads per pair, not 8. Bits are the GEMV's own: tile 2b+1's rp is 2b for
+ * every run (run_tiles = 2^lrun/16 >= 16 is even, so an odd tile never opens a run), and prev->d[pdw(e)] is exactly the dword
+ * the load returns. Same units, same order: the output is bit-identical. */
+template <class F, uint32_t MT, uint32_t KW, class CH>
+__global__ __launch_bounds__(KW * kWave) __attribute__((amdgpu_waves_per_eu(R3DH_IQR_DEF_WAVES)))
+void iqr_walk_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                     uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld) {
+    using D = Dec<F, true>;
+    static_assert(D::MAD && F::LRB == 0 && F::SC == kRowF32 && MT == 1u,
+                  "the walk is the one-token computed trellis under one f32 scale a row");
+    __shared__ float s_red[2][KW][16 * MT];
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const Ctx c = c0;
+    const uint32_t rt = blockIdx.x * 2u;      /* the pair's first tile */
+
+    float acc[2][16][MT];
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j)
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q)
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) acc[j][q][m] = 0.0f;
+    float fsum[2][MT];
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j)
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) fsum[j][m] = 0.0f;
+    uint32_t nflush = 0;
+
+    typename D::Raw a = D::fetch(c, rt, wave, lane, wave < c.nkb);
+    typename D::Raw b = D::fetch(c, rt + 1u, wave, lane, wave < c.nkb, &a);
+    if (CH::on) r3dh_chain_wait();
+    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
+        uint32_t xv[MT];
+        float as[MT];
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) {
+            xv[m] = *(const uint32_t*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
+            as[m] = XS[(size_t)m * xs_ld + kb];
+        }
+        const float fs = fold_f32<F>(c, 0u, kb);
+        uint32_t h[16][4];
+#pragma unroll
+        for (uint32_t j = 0; j < 2; ++j) {
+            const typename D::Raw& cur = (j == 0u) ? a : b;
+            D::hashes(cur, c, h);
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) {
+                uint32_t xs[4];
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e)
+                    xs[e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
+                const float s = fs * as[m];
+                fsum[j][m] += s;
+                const int b0 = kRbBias - __builtin_amdgcn_sudot4(true, (int)xv[m], false, 0x7E7E7E7E, 0, false);
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q) {
+                    int d = b0;
+#pragma unroll
+                    for (uint32_t e = 0; e < 4; ++e)
+                        d = __builtin_amdgcn_sudot4(false, (int)h[q][e], true, (int)xs[e], d, false);
+                    acc[j][q][m] = fmaf(__int_as_float(d), s, acc[j][q][m]);
+                }
+            }
+        }
+        if (++nflush == kRbFlush) {
+#pragma unroll
+            for (uint32_t j = 0; j < 2; ++j)
+#pragma unroll
+                for (uint32_t m = 0; m < MT; ++m) {
+#pragma unroll
+                    for (uint32_t q = 0; q < 16; ++q)
+                        acc[j][q][m] = fmaf(-kRbBiasF, fsum[j][m], acc[j][q][m]);
+                    fsum[j][m] = 0.0f;
+                }
+            nflush = 0;
+        }
+        if (kb + KW < c.nkb) {
+            typename D::Raw an = D::fetch(c, rt, kb + KW, lane, true);
+            b = D::fetch(c, rt + 1u, kb + KW, lane, true, &an);
+            a = an;
+        }
+    }
+    float rv[2][MT];
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j)
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) {
+            float a16[16];
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) a16[q] = fmaf(-kRbBiasF, fsum[j][m], acc[j][q][m]);
+            rv[j][m] = red16(a16, lane);
+        }
+    if (lane < 16u) {
+#pragma unroll
+        for (uint32_t j = 0; j < 2; ++j)
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) s_red[j][wave][lane * MT + m] = rv[j][m];
+    }
+    __syncthreads();
+    if (tid < 32u * MT) {
+        const uint32_t j = tid / (16u * MT), t = tid % (16u * MT);
+        const uint32_t q = red16_row(t / MT), m = t % MT;
+        float v = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < KW; ++w) v += s_red[j][w][t];
+        v *= row_scale<F>(c, (rt + j) * 16u + q);
+        Y[(size_t)m * N + (rt + j) * 16u + q] = f32_to_bf16(v);
+    }
+    if (CH::on) r3dh_chain_done();
+}
+
 /* ---- the token tiles: a block a 16-row weight tile and up to four 16-token tiles (grid.y the
  * groups of 64 tokens), its KW waves across K. */
 template <class F, uint32_t KW, uint32_t NT, bool GATED, class CH>
@@ -516,6 +631,13 @@ inline uint32_t gemv_kw(uint32_t N) {
     return tiles * 4u >= want ? 4u : tiles * 8u >= want ? 8u : 16u;
 }
 
+/* R3D_T103: the M=1 GEMV over a pair of tiles, the odd one's trellis continuation taken from the even one's loaded
+ * segment (one load per pair instead of two). Unset or 0 = the single-tile GEMV, byte-identical to today. Read once. */
+inline bool iqr_walk_on() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T103"); return p && p[0] == '1'; }();
+    return on;
+}
+
 template <class F>
 int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
@@ -535,7 +657,18 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
     const uint32_t kwsel = g.kw ? (uint32_t)g.kw : kw_auto;   /* the `kw` axis */
     Operands gc = g;
     gc.chain = g.chain && M <= 64u;   /* r3dh_chain.h's decode heights */
+    /* R3D_T103: the pair walk needs a trellis under one f32 scale a row, a whole number of 16-row pairs, and the
+     * compiled register budget (the walker is not instantiated on the vgpr axis). */
+    constexpr bool kCanWalk = !F::LM && is_trellis(F::KIND) && F::LRB == 0 && F::SC == kRowF32;
+    const bool walk = kCanWalk && iqr_walk_on() && g.vgpr == 0 && N % 32u == 0u && c.run_tiles % 2u == 0u &&
+                      (kwsel == 4u || kwsel == 8u);
     if (M <= gemv_max<F>()) {
+#define R3DH_IQR_WALK(kw_)                                                                        \
+        rc = gc.chain                                                                              \
+           ? R3DH_EMIT(stream, (iqr_walk_kernel<F, 1u, kw_, r4dchain>), dim3(N / 32u),            \
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)                           \
+           : R3DH_EMIT(stream, (iqr_walk_kernel<F, 1u, kw_, HaloUnchained>), dim3(N / 32u),        \
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)
 #define R3DH_IQR_GV(mt_, kw_, vg_)                                                                \
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, vg_, false, r4dchain>), dim3(N / 16u), \
@@ -559,13 +692,16 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
             if (M != 1u) return R3DH_NO(RAD_E_SHAPE);
             if (kwsel == 4u) R3DH_IQR_GG(4u); else R3DH_IQR_GG(8u);
         } else
-        if (M == 1u) { if (kwsel == 4u) R3DH_IQR_GV_VG(1u, 4u); else if (kwsel == 8u) R3DH_IQR_GV_VG(1u, 8u); else R3DH_IQR_GV_VG(1u, 16u); }
+        if (M == 1u && walk) {
+            if constexpr (kCanWalk) { if (kwsel == 4u) R3DH_IQR_WALK(4u); else R3DH_IQR_WALK(8u); }
+        } else if (M == 1u) { if (kwsel == 4u) R3DH_IQR_GV_VG(1u, 4u); else if (kwsel == 8u) R3DH_IQR_GV_VG(1u, 8u); else R3DH_IQR_GV_VG(1u, 16u); }
         else if constexpr (gemv_max<F>() >= 2u) {
             const uint32_t kw2 = kwsel == 16u ? 8u : kwsel;
             if (kw2 == 4u) R3DH_IQR_GV_VG(2u, 4u); else R3DH_IQR_GV_VG(2u, 8u);
         }
 #undef R3DH_IQR_GG
 #undef R3DH_IQR_GV_VG
+#undef R3DH_IQR_WALK
 #undef R3DH_IQR_GV
     } else {
         /* Eight 16-token tiles a block where the row takes them: one decoded weight unit then
