@@ -585,7 +585,7 @@ extern "C" int r3dh_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) 
     g.m16 = m16 ? 1u : 0u;           g.mt = mt;
     g.cpb = (uint32_t)cpb;
     const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
-    const bool chain = false;   /* no spin-wait on this row */
+    const bool chain = r3dh_chain_moe_on() && r3dh_geti_or(a, "chain", 0) != 0;   /* M <= 64 is the row's own bound */
 
 /* The chained form (r3dh_chain.h) where the row resolved with `chain`. */
 #define R3DH_RG_L(OWN, NWV)                                                                     \

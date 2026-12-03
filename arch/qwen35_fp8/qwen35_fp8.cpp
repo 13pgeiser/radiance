@@ -94,6 +94,7 @@
 #include <arch/rad_block_vit.h>
 
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 namespace QWEN35_NS {
@@ -1970,6 +1971,18 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * Qwen3.6-35B-A3B on two R9700s measured a decode step of 10.27 / 11.77 / 12.35 ms at 1, 4 and
      * 8 sequences with them against 10.25 / 11.58 / 12.25 without. */
     out->chain_pays = RAD_CHAIN_ALWAYS;
+#endif
+#if QWEN35_MOE
+    /* Ticket 147: the routed build's MoE rows (moe_gemm_w4nl, the router) have chained forms now, so
+     * the step can chain whole; R3D_T147=1 asks the engine for it, unset keeps it off (the routed
+     * build measured 1-2 % slower half-chained, see the note above). */
+    {
+        static const bool t147 = [] {
+            const char* p = std::getenv("R3D_T147");
+            return p && p[0] && p[0] != '0';
+        }();
+        if (t147) out->chain_pays = RAD_CHAIN_ALWAYS;
+    }
 #endif
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "DFlash2")) {

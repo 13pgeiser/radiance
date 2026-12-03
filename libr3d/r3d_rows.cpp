@@ -1780,7 +1780,7 @@ ROW_DEV_NOTUNE("moe_router_topk_bf16", "router_topk", "moe",
   */
  ROW_DEV("moe_router_gemm_topk_scatter_upto64", "router_gemm_topk_scatter", "moe",
     "ONE launch for M = 1..64: the router GEMM (m16 dot2 phase to 16 rows, WMMA tiles above), then the last-arriving workgroup reduces them in ascending split order, runs the top-k selection and the counting sort; the shared expert's gate is one more column block",
-    "one launch; 1 <= M <= 64; K % 16; n_expert <= 512, top_k <= 32; M*top_k <= 1024; gate_b and gate together or not at all; an arrival counter per op instance; never chained",
+    "one launch; 1 <= M <= 64; K % 16; n_expert <= 512, top_k <= 32; M*top_k <= 1024; gate_b and gate together or not at all; an arrival counter per op instance; chained where the engine resolves the row with `chain` (ticket 147)",
     "M > 16: byte-identical to gemm_nt_bf16_m64_wmma at the same split-K (partial tiles summed ascending from 0) followed by router_topk_scatter; M <= 16: libhalo's m16 arithmetic, NOT gemm_nt_bf16_m16's",
     R3D_PRIO_ONLY + 10, cRouterGemmTopkScatterM64, NOTUNE, r3dh_rad_router_gemm_topk_scatter_init, r3dh_rad_router_gemm_topk_scatter_fini, r3dh_rad_router_gemm_topk_scatter, nullptr, nullptr, nullptr, nullptr, nullptr),
 
@@ -2756,9 +2756,10 @@ extern "C" int rad_kernel_chain(int i) {
         /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
         "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",
         /* moe GEMM over iqr weights (r3dh_moe_gemm_iqr.hip) */
-        "moe_gemm_iqr",
+        "moe_gemm_iqr", "moe_gemm_w4nl",   /* ticket 147: the routed w4nl decode GEMM */
         /* moe gather, sorted and inverse (r3dh_moe.hip) */
         "moe_gather_halo",
+        "moe_router_gemm_topk_scatter_upto64",   /* ticket 147: the router, M <= 64 */
         /* logit softcap (r3dh_model_act.hip) */
         "logit_softcap_bf16", "logit_softcap_f32",
         /* decode attention, h256 h128, gqa2/6/8 and the qrow form (r3d_attn_decode_h256.hip) */

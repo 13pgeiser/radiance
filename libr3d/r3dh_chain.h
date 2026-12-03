@@ -28,6 +28,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include "rad_abi.h"
+#include <cstdlib>
 
 /* A kernel template's chain parameter, for a kernel that brackets its own body: `r4dchain`
  * instantiates the chained form and puts the name the backend knows a chained kernel by into the
@@ -51,6 +52,12 @@ inline bool r3dh_chain_small(const RadArgs* a, long long rows_max = 64) {
     long long on = 0;
     if (!a || !rad_args_geti(a, "chain", &on) || !on || a->n_t < 1 || !a->t) return false;
     return a->t[0].rank >= 1 && a->t[0].shape[0] <= rows_max;
+}
+/* R3D_T147 (ticket 147): the routed rows' chained launches. Off unless the variable is set to a
+ * non-zero value; read once (the same shape as r3dh_logits_vocab.hip:584). */
+inline bool r3dh_chain_moe_on() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T147"); return p && p[0] && p[0] != '0'; }();
+    return on;
 }
 struct HaloChainScope {
     bool prev;
