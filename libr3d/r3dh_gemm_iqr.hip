@@ -400,7 +400,7 @@ inline uint32_t gemv_kw(uint32_t N) {
 }
 
 template <class F>
-int launch_form(const Operands& g, RadStream stream) {
+int launch_body(const Operands& g, RadStream stream) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
     const Ctx c = ctx_of(g);
     const int8_t* x = (const int8_t*)g.a->data;
@@ -472,6 +472,15 @@ int launch_form(const Operands& g, RadStream stream) {
 #undef R3DH_IQR_T
     }
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
+}
+
+/* ticket 105: R3D_T105 picks the load-major instantiation; the other is the one that always was. */
+template <class F>
+int launch_form(const Operands& g, RadStream stream) {
+    constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+    if (load_major(ff))
+        return launch_body<FormT<F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, true>>(g, stream);
+    return launch_body<F>(g, stream);
 }
 
 int iqr_launch(const RadArgs* a, RadStream stream) {

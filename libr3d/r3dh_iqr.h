@@ -47,7 +47,8 @@
  *     the unit above (rt - 1, or the run's last tile at a run's first, the run being tail-biting),
  *     so a row's state is the L bits starting at its own code in that stream, its code lowest.
  * A unit is 4 * lane_bits() bytes, and the codes plane is exactly N*K*B/8 bytes (N*K*B/(8V) for a
- * grid): a reorder of the stored bits.
+ * grid): a reorder of the stored bits. With R3D_T105=1 the same bits are stored in the load-major
+ * order of lm_off() (ticket 105).
  *
  * ---- the rest ------------------------------------------------------------------------------------
  *
@@ -61,6 +62,7 @@
  */
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 
 #if defined(__HIPCC__) || defined(__HIP__)
 #define R3DH_IQR_HD __host__ __device__
@@ -121,6 +123,33 @@ R3DH_IQR_HD constexpr int64_t unit_bytes(const Form& f) { return 4 * (int64_t)la
 R3DH_IQR_HD constexpr int64_t codes_bytes(const Form& f, int64_t N, int64_t K) {
     return (N / 16) * (K / 128) * unit_bytes(f);
 }
+/* ---- the load-major unit order (ticket 105, R3D_T105) -------------------------------------------
+ *
+ * R3D_T105=1 stores a unit's codes load-major: the 4-dword groups of each lane's segment first, group j of
+ * lane l at j*512 + l*16 bytes, then the ND % 4 tail dwords at 512*G + l*(4*t). Every weight load is then
+ * one contiguous 512 B (4 lines) instead of the unit's whole 10 lines (u5) / 8 (u4). The codes are the same
+ * dwords in another order, so no value, scale or sum order changes. Only a form whose lane segment is whole
+ * dwords can take it (every trellis form; a V=4 grid with an odd B keeps the segment order). Read once. */
+R3DH_IQR_HD constexpr bool lm_ok(const Form& f) { return lane_bits(f) % 32u == 0u; }
+R3DH_IQR_HD constexpr int64_t lm_off_nd(uint32_t nd, uint32_t q, uint32_t lane) {
+    const uint32_t g = nd / 4u, t = nd % 4u;
+    return q < 4u * g ? (int64_t)(q >> 2) * 512 + (int64_t)lane * 16 + (q & 3u) * 4
+                      : (int64_t)g * 512 + (int64_t)lane * (4u * t) + (q - 4u * g) * 4;
+}
+R3DH_IQR_HD constexpr int64_t lm_off(const Form& f, uint32_t q, uint32_t lane) {
+    return lm_off_nd(lane_bits(f) / 32u, q, lane);
+}
+/* Declared for the device pass too: the host functions that call it are parsed there (not emitted). */
+inline bool load_major(const Form& f);
+#ifndef __HIP_DEVICE_COMPILE__
+/* The switch: one cached getenv a process (the pattern at r3dh_logits_vocab.hip:584). The layout hook and
+ * the launch read it in the same process, so the stored order and the read order cannot disagree. */
+inline bool lm_layout() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T105"); return p && *p && *p != '0'; }();
+    return on;
+}
+inline bool load_major(const Form& f) { return lm_ok(f) && lm_layout(); }
+#endif
 R3DH_IQR_HD constexpr int64_t align256(int64_t b) { return (b + 255) / 256 * 256; }
 /* The codes plane is followed by 16 bytes a lane's last dword read may reach. */
 R3DH_IQR_HD constexpr int64_t aux_off(const Form& f, int64_t N, int64_t K) {

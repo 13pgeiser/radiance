@@ -10,6 +10,8 @@
  *   RAD_IQR_USE_HSIMD_PAR     1 for r4d (r4d_par + r4d_hsimd), 0 for scalar fallback
  *   RAD_IQR_WITH_VOCAB        1 for r4d/halo/r3dh (embed/logits/vocab/moe hooks)
  *   RAD_IQR_HALO_EMBED_CHECK  1 for halo/r3dh's extra embed_form checks, 0 for r4d
+ *   RAD_IQR_WITH_LOAD_MAJOR   1 for r3dh (ticket 105's load-major unit order, `load_major` /
+ *                             `lm_off` in r3dh_iqr.h); 0 or undefined elsewhere
  */
 #ifndef RAD_IQR_LAYOUT_H
 #define RAD_IQR_LAYOUT_H
@@ -305,6 +307,27 @@ void iqr_trellis_tile(const uint8_t* rows, int64_t rb, int B, int64_t nkb, uint8
 
 #endif
 
+#if defined(RAD_IQR_WITH_LOAD_MAJOR) && RAD_IQR_WITH_LOAD_MAJOR
+/* Ticket 105: a trellis weight's codes from lane-segment order to the load-major order (r3dh_iqr.h,
+ * lm_off), or back. A permutation of each unit's dwords: no bit, value or scale moves. */
+void interleave(const Form& f, uint8_t* d, int64_t units, bool inverse) {
+    const int64_t ub = unit_bytes(f);
+    const uint32_t nd = (uint32_t)(lane_bits(f) / 32u);
+    std::vector<uint8_t> tmp((size_t)ub);
+    for (int64_t u = 0; u < units; ++u) {
+        uint8_t* p = d + u * ub;
+        std::memcpy(tmp.data(), p, (size_t)ub);
+        for (uint32_t lane = 0; lane < 32u; ++lane)
+            for (uint32_t q = 0; q < nd; ++q) {
+                const size_t seg = (size_t)lane * (nd * 4u) + (size_t)q * 4u;
+                const size_t lmo = (size_t)lm_off(f, q, lane);
+                if (!inverse) std::memcpy(p + lmo, tmp.data() + seg, 4);
+                else          std::memcpy(p + seg, tmp.data() + lmo, 4);
+            }
+    }
+}
+#endif
+
 /* 16-row tiles a relayout thread takes: about 16 MiB of codes. */
 long long tiles_a_thread(const Form& f, long long K) {
     return std::max(1ll, ((long long)16 << 20) / std::max(1ll, (long long)(K / 128) * unit_bytes(f)));
@@ -461,6 +484,9 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
         }
     });
     if (bad != RAD_OK) return bad;
+#if defined(RAD_IQR_WITH_LOAD_MAJOR) && RAD_IQR_WITH_LOAD_MAJOR
+    if (load_major(f)) interleave(f, d, (g.N / 16) * g.nkb, false);
+#endif
     uint8_t* aux = d + aux_off(f, g.N, g.K);
     if (f.kind == kTable || f.kind == kGrid || is_trellis(f.kind)) {
         const long long n = f.kind == kTable ? entries
@@ -494,10 +520,20 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
     const int B = (int)f.bits;
     const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
     std::memset(v.codes->data, 0, (size_t)(rb * g.N));
+    const uint8_t* codes = s;
+#if defined(RAD_IQR_WITH_LOAD_MAJOR) && RAD_IQR_WITH_LOAD_MAJOR
+    std::vector<uint8_t> plain;
+    if (load_major(f)) {
+        plain.resize((size_t)codes_bytes(f, g.N, g.K));
+        std::memcpy(plain.data(), s, plain.size());
+        interleave(f, plain.data(), (g.N / 16) * g.nkb, true);   /* back to lane segments */
+        codes = plain.data();
+    }
+#endif
     par_for(g.N / 16, tiles_a_thread(f, g.K), [&](long long lo, long long hi) {
         for (long long rt = lo; rt < hi; ++rt)
             walk_tile(f, g.K, rt, [&](long long r, long long c, long long bit) {
-                put_bits((uint8_t*)v.codes->data + r * rb, c * B, get_bits(s, bit, B), B);
+                put_bits((uint8_t*)v.codes->data + r * rb, c * B, get_bits(codes, bit, B), B);
             });
     });
     const uint8_t* aux = s + aux_off(f, g.N, g.K);

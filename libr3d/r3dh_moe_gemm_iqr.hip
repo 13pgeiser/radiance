@@ -597,7 +597,7 @@ struct Launch {
 };
 
 template <class F>
-int launch_form(const Launch& g, RadStream stream) {
+int launch_body(const Launch& g, RadStream stream) {
     int rc;
 #define R3DH_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_)                                             \
     rc = R3DH_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_>),                   \
@@ -623,6 +623,15 @@ int launch_form(const Launch& g, RadStream stream) {
 #undef R3DH_MOEIQR_GO
 #undef R3DH_MOEIQR_E
     return rc;
+}
+
+/* ticket 105: R3D_T105 picks the load-major instantiation; the other is the one that always was. */
+template <class F>
+int launch_form(const Launch& g, RadStream stream) {
+    constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+    if (load_major(ff))
+        return launch_body<FormT<F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, true>>(g, stream);
+    return launch_body<F>(g, stream);
 }
 
 /* moe_gemm_q's operands (r4d_moe.hip's moe_gemm_launch): [0] a [1] a_scale [2] w [3] w_scale

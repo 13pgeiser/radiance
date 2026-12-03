@@ -34,9 +34,10 @@ using namespace r3dh_fp8;
 using namespace r3dh_iqr;
 
 template <uint32_t KIND_, uint32_t B_, uint32_t LV_ = 0, uint32_t L_ = 0, uint32_t LRB_ = 0,
-          uint32_t SC_ = kBf16>
+          uint32_t SC_ = kBf16, bool LM_ = false>
 struct FormT {
     static constexpr uint32_t KIND = KIND_, B = B_, LV = LV_, L = L_, LRB = LRB_, SC = SC_;
+    static constexpr bool LM = LM_;   /* ticket 105: the unit's codes are load-major (compile-time) */
     static constexpr uint32_t word() {
         return r3dh_iqr::word(Form{ KIND, B, LV, L, LRB, SC, 0 });
     }
@@ -264,9 +265,35 @@ struct Dec {
     __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
         Raw r;
         constexpr size_t ub = 4u * LANE_BITS;
+        constexpr uint32_t NDL = LANE_BITS / 32u;   /* the lane's dwords, where the segment is whole */
         const uint8_t* unit = c.W + ((size_t)rt * c.nkb + kb) * ub;
         if constexpr (ALIGNED) {
-            load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+            if constexpr (F::LM) {
+                /* ticket 105: the load-major unit, one 512-B group a load */
+                constexpr uint32_t G = NDL / 4u, T = NDL % 4u;
+#pragma unroll
+                for (uint32_t i = 0; i < ND; ++i) r.d[i] = 0u;
+                if (live) {
+#pragma unroll
+                    for (uint32_t j = 0; j < G; ++j) {
+                        const uint4 v = *(const uint4*)(unit + (size_t)j * 512 + (size_t)lane * 16);
+                        r.d[4u * j] = v.x; r.d[4u * j + 1u] = v.y; r.d[4u * j + 2u] = v.z;
+                        r.d[4u * j + 3u] = v.w;
+                    }
+                    const uint8_t* t = unit + (size_t)G * 512 + (size_t)lane * (4u * T);
+                    if constexpr (T == 3u) {
+                        const uint3 v = *(const uint3*)t;
+                        r.d[4u * G] = v.x; r.d[4u * G + 1u] = v.y; r.d[4u * G + 2u] = v.z;
+                    } else if constexpr (T == 2u) {
+                        const uint2 v = *(const uint2*)t;
+                        r.d[4u * G] = v.x; r.d[4u * G + 1u] = v.y;
+                    } else if constexpr (T == 1u) {
+                        r.d[4u * G] = *(const uint32_t*)t;
+                    }
+                }
+            } else {
+                load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+            }
         } else {
             const uint32_t off = lane * (LANE_BITS / 8u);   /* LANE_BITS is whole bytes */
             uint32_t w[ND];
@@ -281,10 +308,13 @@ struct Dec {
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
             const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
-            const uint32_t* up = (const uint32_t*)(c.W + ((size_t)rp * c.nkb + kb) * ub +
-                                                   (size_t)lane * (LANE_BITS / 8u));
+            const uint8_t* nbr = c.W + ((size_t)rp * c.nkb + kb) * ub;
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+            for (uint32_t e = 0; e < 4; ++e) {
+                const int64_t at = F::LM ? lm_off_nd(NDL, pdw(e), lane)
+                                         : (int64_t)lane * (LANE_BITS / 8u) + 4 * (int64_t)pdw(e);
+                r.p[e] = live ? *(const uint32_t*)(nbr + at) : 0u;
+            }
         } else {
             r.p[0] = 0u;
         }
