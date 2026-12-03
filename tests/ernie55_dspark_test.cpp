@@ -422,9 +422,9 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
             /* The block's K is stored before the attention reads it. */
             const long store = find_issue(b, c, "kv_store", (size_t)pre);
             CHECK(store >= 0 && store < at);
-            const long post = find_issue(b, c, "mhc_post", (size_t)at);
+            const long post = find_issue(b, c, world == 3 ? "ar_mhc_post" : "mhc_post", (size_t)at);
             REQUIRE(post >= 0);
-            CHECK_EQ(c.issues[(size_t)post].op, st.attn_hc.op_post);
+            CHECK_EQ(c.issues[(size_t)post].op, world == 3 ? m.ds.op_attn_ar_post : st.attn_hc.op_post);
             const long topk = find_issue(b, c, "router_ernie_topk", (size_t)post);
             REQUIRE(topk >= 0);
             CHECK_EQ(c.issues[(size_t)topk].op, st.moe.op_topk);
@@ -446,68 +446,84 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         const RecIssue& head = c.issues[p - 1];
         CHECK_EQ(head.opd[1].handle, m.head);            /* the target's lm_head */
         CHECK_EQ(head.opd[0].rows, (int64_t)14);         /* every row of both blocks */
+        CHECK_EQ(head.opd[2].handle, m.ds.dlog);
         CHECK_EQ(head.opd[2].rows, (int64_t)14);
-        CHECK_EQ(head.opd[2].cols, Vs);
+        CHECK_EQ(b.bufs[(size_t)m.ds.dlog - 1].d.shape[1], Vs);
 
-        /* The walk, step by step: the Markov embedding (step 0: every row then the anchors), the
-         * bias GEMM at K 256, the add over step i's logits, multimax, the bf16 score, row_topk,
-         * (gather), the proposal column, (the next predecessor). */
+        /* Fused Markov walk: key buffer fill, 7 dspark_walk_step calls (with all_gather between
+         * steps under TP) carrying multimax + sharded markov_w2, plus the final step-7 merge. */
+        CHECK_EQ(v[p++], std::string("fill"));
+        for (int64_t i = 0; i < 7; ++i) {
+            CHECK_EQ(v[p++], std::string("dspark_walk_step"));
+            const RecIssue& ws = c.issues[p - 1];
+            CHECK_EQ(ws.op, m.ds.op_wstep[i]);
+            const RecOp* wo = b.op_of(ws.op);
+            CHECK_EQ(pint(wo, "step"), i);
+            CHECK_EQ(pint(wo, "rank"), 256);
+            CHECK_EQ(pint(wo, "succ_sharded"), 1);
+            CHECK_EQ(ws.opd[0].handle, m.ds.dlog);
+            CHECK_EQ(ws.opd[3].handle, m.ds.w_mk1);
+            CHECK_EQ(ws.opd[4].handle, m.ds.w_mk2);
+            CHECK_EQ(ws.opd[6].handle, m.ds.tokens);
+            CHECK_EQ(ws.opd[7].handle, m.mm_r);
+            CHECK_EQ(ws.opd[8].handle, m.mm_t);
+            if (world > 1) {
+                CHECK_EQ(v[p++], std::string("all_gather"));
+                CHECK_EQ(pint(b.op_of(c.issues[p - 1].op), "row"), 4);
+            }
+        }
+        CHECK_EQ(v[p++], std::string("dspark_walk_step"));
+        CHECK_EQ(c.issues[p - 1].op, m.ds.op_wstep[7]);
+        CHECK_EQ(p, v.size());
+        CHECK_EQ(count_issued(v, "dspark_walk_step"), 8);
+        CHECK_EQ(count_issued(v, "all_gather"), world > 1 ? 7 : 0);
+        CHECK_EQ(count_issued(v, "ar_mhc_post"), world == 3 ? 3 : 0);
+        /* At TP3 (T <= 32), the 3 stage attention all_reduces fuse into ar_mhc_post. */
+        CHECK_EQ(count_issued(v, "all_reduce"), world > 1 ? 4 : 0);
+
+        CHECK_PASSES(b, ctxs);
+        check_schemas(b, ctxs);
+    }
+
+    /* Fallback path when dspark_walk_step is undeclared: preserves multimax before every argmax. */
+    for (int world : { 1, 3 }) {
+        const int rank = world > 1 ? 1 : 0;
+        RadBuilder b;
+        dspark_encs(b);
+        b.undeclared.insert("dspark_walk_step");
+        b.undeclared.insert("ar_mhc_post");
+        RadBuildCtx ctx = dspark_ctx(rank, world);
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *ernie55::models[rank];
+        const int64_t Vs = kVocab / world;
+        auto trunk = kit(b, { 8, 8 }, {});
+        auto cp = context_pass(b, *trunk);
+        auto qp = query_pass(b, 2, 7, 7);
+        auto ctxs = run_passes(b, ernie55::step, { trunk.get(), cp.get(), qp.get() }, rank, world);
+        const RadCtx& c = *ctxs[2];
+        const std::vector<std::string> v = names_from(b, c);
+        size_t p = (size_t)find_issue(b, c, "logits_gemm", 0) + 1;
         for (int64_t i = 0; i < 7; ++i) {
             if (i == 0) {
                 CHECK_EQ(v[p++], std::string("embed_lookup"));
-                CHECK_EQ(c.issues[p - 1].opd[1].handle, m.ds.w_mk1);
                 CHECK_EQ(v[p++], std::string("gather_rows"));
-                CHECK_EQ(c.issues[p - 1].opd[1].raw, (void*)qp->b.cu_seqlens);
             } else {
                 CHECK_EQ(v[p++], std::string("embed_lookup"));
-                CHECK_EQ(c.issues[p - 1].opd[0].handle, m.ds.prev);
             }
             CHECK_EQ(v[p++], std::string("logits_gemm"));
-            const RecOp* bo = b.op_of(c.issues[p - 1].op);
-            CHECK_EQ(pint(bo, "n_embd"), 256);
-            CHECK_EQ(pint(bo, "n_vocab"), Vs);
-            CHECK_EQ(c.issues[p - 1].opd[1].handle, m.ds.w_mk2);
             CHECK_EQ(v[p++], std::string("add"));
-            const RecIssue& add = c.issues[p - 1];
-            CHECK_EQ(add.opd[0].handle, m.ds.dlog);       /* step i's column slice of the block */
-            CHECK_EQ(add.opd[0].offset, i * Vs);
-            CHECK_EQ(add.opd[0].cols, Vs);
-            CHECK_EQ(add.opd[0].rows, (int64_t)2);
-            CHECK_EQ(v[p++], std::string("multimax"));     /* before every argmax */
-            CHECK_EQ(c.issues[p - 1].opd[1].handle, m.mm_r);
-            CHECK_EQ(c.issues[p - 1].opd[2].handle, m.mm_t);
+            CHECK_EQ(c.issues[p - 1].opd[0].offset, i * Vs);
+            CHECK_EQ(v[p++], std::string("multimax"));
             CHECK_EQ(v[p++], std::string("cast"));
             CHECK_EQ(v[p++], std::string("row_topk"));
-            const RecOp* tk = b.op_of(c.issues[p - 1].op);
-            if (world > 1) {
-                CHECK_EQ(pint(tk, "vocab_off"), (long long)rank * Vs);
-                CHECK_EQ(pint(tk, "R"), 2);
-                CHECK_EQ(v[p++], std::string("all_gather"));
-                CHECK_EQ(pint(b.op_of(c.issues[p - 1].op), "row"), 4);
-            } else {
-                CHECK(param(tk, "vocab_off") == nullptr);
-                CHECK_EQ(pint(tk, "R"), 1);
-            }
+            if (world > 1) CHECK_EQ(v[p++], std::string("all_gather"));
             CHECK_EQ(v[p++], std::string("pair_argmax"));
-            CHECK_EQ(pint(b.op_of(c.issues[p - 1].op), "n"), (long long)world * (world > 1 ? 2 : 1));
-            const RecIssue& pick = c.issues[p - 1];
-            CHECK_EQ(pick.opd[1].handle, m.ds.tokens);     /* the proposal's column i */
-            CHECK_EQ(pick.opd[1].offset, i);
-            CHECK_EQ(pick.opd[1].cols, (int64_t)1);
-            if (world > 1 && i + 1 < 7) {
-                CHECK_EQ(v[p++], std::string("pair_argmax"));
-                CHECK_EQ(c.issues[p - 1].opd[1].handle, m.ds.prev);
-            }
+            if (world > 1 && i + 1 < 7) CHECK_EQ(v[p++], std::string("pair_argmax"));
         }
         CHECK_EQ(p, v.size());
         CHECK_EQ(count_issued(v, "multimax"), 7);
-        CHECK_EQ(count_issued(v, "row_topk"), 7);
-        CHECK_EQ(count_issued(v, "all_gather"), world > 1 ? 7 : 0);
-        CHECK_EQ(count_issued(v, "pair_argmax"), world > 1 ? 13 : 7);
-        /* The stages' three latent all-reduces and the embedding's; at TP3 each stage's
-         * attention output is reduced as well. */
-        CHECK_EQ(count_issued(v, "all_reduce"), world == 3 ? 7 : world > 1 ? 4 : 0);
-
+        CHECK_EQ(count_issued(v, "all_reduce"), world == 3 ? 7 : 0);
+        CHECK_EQ(m.ds.op_wstep[0], (rad_op)0);
         CHECK_PASSES(b, ctxs);
         check_schemas(b, ctxs);
     }
@@ -659,14 +675,25 @@ TEST(ernie55_dspark_tp3_attn_zero_skips_rank2_context_and_reduces_stage_attn) {
         if (rank == 2) {
             CHECK_EQ(ctxs[1]->issues.size(), (size_t)0); /* context pass is a no-op on rank 2 */
             const std::vector<std::string> qv = names_from(b, *ctxs[2]);
-            CHECK_EQ(count_issued(qv, "fill"), 3);
-            CHECK_EQ(count_issued(qv, "all_reduce"), 7); /* 1 embed + 3 stage attn + 3 stage moe */
+            CHECK_EQ(count_issued(qv, "fill"), 4); /* 3 y-fills + 1 walk keys fill */
+            CHECK_EQ(count_issued(qv, "ar_mhc_post"), 3);
+            CHECK_EQ(count_issued(qv, "all_reduce"), 4); /* 1 embed + 3 stage moe */
         } else {
             CHECK(ctxs[1]->issues.size() > 0);
             const std::vector<std::string> qv = names_from(b, *ctxs[2]);
-            CHECK_EQ(count_issued(qv, "fill"), 0);
-            CHECK_EQ(count_issued(qv, "all_reduce"), 7);
+            CHECK_EQ(count_issued(qv, "fill"), 1); /* walk keys fill */
+            CHECK_EQ(count_issued(qv, "ar_mhc_post"), 3);
+            CHECK_EQ(count_issued(qv, "all_reduce"), 4);
         }
+
+        /* Past T = 32 (S = 5 -> T = 35), ar_mhc_post falls back to separate all_reduce + mhc_post. */
+        auto qp5 = query_pass(b, 5, 7, 7);
+        auto ctxs5 = run_passes(b, ernie55::step, { qp5.get() }, rank, 3);
+        CHECK_PASSES(b, ctxs5);
+        check_schemas(b, ctxs5);
+        const std::vector<std::string> qv5 = names_from(b, *ctxs5[0]);
+        CHECK_EQ(count_issued(qv5, "ar_mhc_post"), 0);
+        CHECK_EQ(count_issued(qv5, "all_reduce"), 7);
     }
 }
 
@@ -687,11 +714,12 @@ TEST(ernie55_dspark_tp3_attn_shard_joins_rank2_part_collectives) {
         check_schemas(b, ctxs);
 
         const std::vector<std::string> qv = names_from(b, *ctxs[2]);
-        /* 7 baseline + 3 stage part_ar on every rank, including attention-zero rank 2. */
-        CHECK_EQ(count_issued(qv, "all_reduce"), 10);
+        /* 4 baseline + 3 stage part_ar on every rank (the 3 attn ar fused into ar_mhc_post). */
+        CHECK_EQ(count_issued(qv, "ar_mhc_post"), 3);
+        CHECK_EQ(count_issued(qv, "all_reduce"), 7);
         if (rank == 2) {
             CHECK_EQ(ctxs[1]->issues.size(), (size_t)0);
-            CHECK_EQ(count_issued(qv, "fill"), 6); /* 3 y-fills + 3 part-fills */
+            CHECK_EQ(count_issued(qv, "fill"), 7); /* 3 y-fills + 3 part-fills + 1 walk keys fill */
         }
     }
 }

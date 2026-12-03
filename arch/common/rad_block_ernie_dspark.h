@@ -134,14 +134,15 @@ struct ErnieDspark {
     rad_weight w_hc_fn = 0, w_hc_scale = 0, w_hc_base = 0, w_norm = 0;
     rad_op     op_embed = 0, op_embed_ar = 0, op_expand = 0, op_contract = 0, op_norm = 0;
     rad_op     op_gather = 0, op_logits = 0, op_head_q = 0, op_head_cast = 0, op_attn_ar = 0,
-               op_zero_y = 0;
+               op_attn_ar_post = 0, op_zero_y = 0;
 
     /* ---- the walk */
     rad_buf    memb = 0, e = 0, bias = 0, lg = 0, lgb = 0, tidx = 0, tval = 0, pairs = 0,
-               gath = 0, prev = 0, tokens = 0;
+               gath = 0, prev = 0, wkeys = 0, wgath = 0, tokens = 0;
     rad_weight w_mk1 = 0, w_mk2 = 0;
     rad_op     op_mk_all = 0, op_mk_anc = 0, op_mk = 0, op_bias = 0, op_add = 0, op_mm = 0,
-               op_cast = 0, op_topk = 0, op_wgather = 0, op_pick = 0, op_prev = 0;
+               op_cast = 0, op_topk = 0, op_wgather = 0, op_pick = 0, op_prev = 0,
+               op_wfill = 0, op_wag = 0, op_wstep[kBlock + 1]{};
 
     /* The tap op the trunk issues after layer 40, 41 or 42: the mean of the stream row `h0`
      * (rows [T, 4 * 4096]) into a [T, 4096] column slice of the taps. */
@@ -351,29 +352,42 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         RAD_ARCH_TRY(feat.declare_trunk(b, nm, g, "dspark.feat", kTaps * kEmbd));
         if (!feat.cq() || !feat.cs()) return RAD_E_INVAL;
     }
+    const bool use_walk = !c.calib_history && rad_op_declared(b, "dspark_walk_step") != 0 &&
+                          kRank % 32 == 0 && kRank <= 512;
     if (!c.calib_history) {
         dh     = decl_b(b, nm.f("dspark.hidden"), RAD_BF16, { qrows, kEmbd });
         hs     = decl_b(b, nm.f("dspark.head_in"), RAD_BF16, { qrows, kEmbd });
-        dlog   = decl_b(b, nm.f("dspark.logits"), RAD_F32, { S, kBlock * Vs });
-        memb   = decl_b(b, nm.f("dspark.markov_rows"), RAD_BF16, { qrows, kRank });
-        e      = decl_b(b, nm.f("dspark.markov_prev"), RAD_BF16, { S, kRank });
-        bias   = decl_b(b, nm.f("dspark.markov_bias"), RAD_F32, { S, Vs });
-        lg     = decl_b(b, nm.f("dspark.score"), RAD_F32, { S, Vs });
-        lgb    = decl_b(b, nm.f("dspark.score_bf16"), RAD_BF16, { S, Vs });
-        tidx   = decl_b(b, nm.f("dspark.top_idx"), RAD_I32, { S, walk_r });
-        tval   = decl_b(b, nm.f("dspark.top_val"), RAD_F32, { S, walk_r });
-        pairs  = decl_b(b, nm.f("dspark.top_pairs"), RAD_F32, { S, walk_r * 2 });
-        if (g.world > 1) {
-            gath = decl_b(b, nm.f("dspark.top_gathered"), RAD_F32, { S, g.world * walk_r * 2 });
-            prev = decl_b(b, nm.f("dspark.prev"), RAD_I32, { S, 1 });
-            if (!gath || !prev) return RAD_E_INVAL;
-        } else {
-            prev = tidx;   /* R = 1: row_topk's id is the winner */
-        }
+        dlog   = decl_b(b, nm.f("dspark.logits"), RAD_F32,
+                        use_walk ? std::initializer_list<int64_t>{ qrows, Vs }
+                                 : std::initializer_list<int64_t>{ S, kBlock * Vs });
         tokens = decl_b(b, nm.f("dspark.tokens"), RAD_I32, { S, kBlock });
-        if (!dh || !hs || !dlog || !memb || !e || !bias || !lg || !lgb ||
-            !tidx || !tval || !pairs || !tokens)
-            return RAD_E_INVAL;
+        if (!dh || !hs || !dlog || !tokens) return RAD_E_INVAL;
+        if (use_walk) {
+            wkeys = decl_b(b, nm.f("dspark.walk_keys"), RAD_F32, { kBlock * S, 4 });
+            if (!wkeys) return RAD_E_INVAL;
+            if (g.world > 1) {
+                wgath = decl_b(b, nm.f("dspark.walk_gath"), RAD_F32, { kBlock * S, 4 * g.world });
+                if (!wgath) return RAD_E_INVAL;
+            }
+        } else {
+            memb   = decl_b(b, nm.f("dspark.markov_rows"), RAD_BF16, { qrows, kRank });
+            e      = decl_b(b, nm.f("dspark.markov_prev"), RAD_BF16, { S, kRank });
+            bias   = decl_b(b, nm.f("dspark.markov_bias"), RAD_F32, { S, Vs });
+            lg     = decl_b(b, nm.f("dspark.score"), RAD_F32, { S, Vs });
+            lgb    = decl_b(b, nm.f("dspark.score_bf16"), RAD_BF16, { S, Vs });
+            tidx   = decl_b(b, nm.f("dspark.top_idx"), RAD_I32, { S, walk_r });
+            tval   = decl_b(b, nm.f("dspark.top_val"), RAD_F32, { S, walk_r });
+            pairs  = decl_b(b, nm.f("dspark.top_pairs"), RAD_F32, { S, walk_r * 2 });
+            if (g.world > 1) {
+                gath = decl_b(b, nm.f("dspark.top_gathered"), RAD_F32, { S, g.world * walk_r * 2 });
+                prev = decl_b(b, nm.f("dspark.prev"), RAD_I32, { S, 1 });
+                if (!gath || !prev) return RAD_E_INVAL;
+            } else {
+                prev = tidx;   /* R = 1: row_topk's id is the winner */
+            }
+            if (!memb || !e || !bias || !lg || !lgb || !tidx || !tval || !pairs)
+                return RAD_E_INVAL;
+        }
     }
 
     /* ---------------------------------------------------------------- the context pass
@@ -418,6 +432,18 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     if (ErnieHca::split_of(g).out) {
         op_attn_ar = GlmTp::reduce(b, g, t.y, true);
         if (!op_attn_ar) return RAD_E_INVAL;
+        if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
+            const int64_t fuse_max = g.max_tok < 32 ? g.max_tok : 32;
+            op_attn_ar_post = rw(
+                b,
+                RAD_OP(b, "ar_mhc_post",
+                       RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
+                                  RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
+                                  RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
+                       RAD_NOWEIGHTS),
+                { t.y, t.h0, t.post, t.comb }, { t.y, t.h1 });
+            if (!op_attn_ar_post) return RAD_E_INVAL;
+        }
         if (g.attn_zero) {
             op_zero_y = rw(b, RAD_OP(b, "fill",
                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kEmbd),
@@ -470,7 +496,43 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     if (!op_contract || !op_norm || !op_gather || !op_logits) return RAD_E_INVAL;
 
     /* ---------------------------------------------------------------- the walk
-     * Declared once and issued per step, in issue order. */
+     * When dspark_walk_step is available, fuse markov_w1 lookup + markov_w2 matmul + residual add +
+     * multimax + full-vocab f32 argmax into one kernel per step (plus a 16-byte all_gather under
+     * TP). Otherwise run the unfused chain once per step. */
+    if (use_walk) {
+        op_wfill = rw(b,
+                      RAD_OP(b, "fill",
+                             RAD_PARAMS(RAD_RANGE("M", 1, kBlock * S), RAD_INT("n", 4),
+                                        RAD_STR("dtype", "f32"), RAD_F64("value", 0.0)),
+                             RAD_NOWEIGHTS),
+                      {}, { wkeys });
+        if (!op_wfill) return RAD_E_INVAL;
+        if (g.world > 1) {
+            op_wag = rw(b,
+                        RAD_OP(b, "all_gather",
+                               RAD_PARAMS(RAD_INT("world_size", g.world),
+                                          RAD_INT("numel", S * 4), RAD_STR("dtype", "f32"),
+                                          RAD_INT("row", 4)),
+                               RAD_NOWEIGHTS),
+                        { wkeys }, { wgath });
+            if (!op_wag) return RAD_E_INVAL;
+        }
+        for (int64_t l = 0; l <= kBlock; ++l) {
+            const rad_op wop = RAD_OP(
+                b, "dspark_walk_step",
+                RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("step", l), RAD_INT("steps", kBlock),
+                           RAD_INT("rank", kRank), RAD_INT("n_vocab", g.n_vocab_all),
+                           RAD_INT("N", Vs), RAD_INT("vocab_off", g.vocab_off),
+                           RAD_INT("world", g.world), RAD_INT("anchor_stride", kBlock),
+                           RAD_STR("dtype", "f32"), RAD_INT("form", 0),
+                           RAD_INT("succ_sharded", 1)),
+                RAD_WEIGHTS(w_mk1, w_mk2, t.mm_r, t.mm_t));
+            op_wstep[l] = g.world > 1 ? rw(b, wop, { dlog, wgath, wkeys }, { wkeys, tokens })
+                                      : rw(b, wop, { dlog, wkeys }, { wkeys, tokens });
+            if (!op_wstep[l]) return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
     auto embed_mk = [&](int64_t rows, rad_buf out) {
         return rw(b,
                   RAD_OP(b, "embed_lookup",
@@ -595,8 +657,13 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
                         brows(t.act.cs(), T));
             s.hca.step(c, batch);
         }
-        if (op_attn_ar) RAD_ISSUE_N(c, op_attn_ar, T * kEmbd, brows(t.y, T), RAD_NONE);
-        s.attn_hc.write(c, T);
+        if (op_attn_ar_post && T <= 32) {
+            RAD_ISSUE_N(c, op_attn_ar_post, T, brows(t.y, T), brows(t.h0, T), brows(t.post, T),
+                        brows(t.comb, T), brows(t.h1, T));
+        } else {
+            if (op_attn_ar) RAD_ISSUE_N(c, op_attn_ar, T * kEmbd, brows(t.y, T), RAD_NONE);
+            s.attn_hc.write(c, T);
+        }
         s.ffn_hc.read(c, T);
         RAD_ISSUE_N(c, s.ffn_norm, T, brows(t.x, T), RAD_W(s.ffn_gain), brows(t.act.x, T));
         RAD_ISSUE_N(c, s.ffn_quant, T, brows(t.act.x, T), brows(t.act.cq(), T),
@@ -632,6 +699,8 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_gather, R, brows(dh, T), praw(batch->out_ids, RAD_I32, R), brows(hs, R));
     /* [S, 7 * Vs] read as the head's [S * 7, Vs] rows. An IQ8R head quantises, projects to
      * bf16, then widens into that view; a bf16 head writes the view directly. */
+    const RadOperand logit_out =
+        op_wstep[0] ? brows(dlog, R) : RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs);
     if (t.head_q) {
         RAD_ISSUE_N(c, op_head_q, R, brow_slice(hs, 0, R, kEmbd),
                     brow_slice(head_act.q8, 0, R, kEmbd),
@@ -639,10 +708,33 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_logits, R, brow_slice(head_act.q8, 0, R, kEmbd),
                     brow_slice(head_act.s8, 0, R, kEmbd / RAD_I8_GROUP_WIDE), RAD_W(t.head_q->w),
                     RAD_W(t.head_q->ws), brow_slice(head_bf, 0, R, Vs), RAD_NONE, RAD_NONE);
-        RAD_ISSUE_N(c, op_head_cast, R, brows(head_bf, R),
-                    RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs));
+        RAD_ISSUE_N(c, op_head_cast, R, brows(head_bf, R), logit_out);
     } else {
-        RAD_ISSUE_N(c, op_logits, R, brows(hs, R), RAD_W(t.head), RAD_P_T2(rad_buf_ptr(c, dlog), RAD_F32, R, Vs));
+        RAD_ISSUE_N(c, op_logits, R, brows(hs, R), RAD_W(t.head), logit_out);
+    }
+
+    if (op_wstep[0]) {
+        const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
+        RAD_ISSUE_N(c, op_wfill, kBlock * smax, brows(wkeys, kBlock * smax));
+        const int64_t GW = 4 * g.world;
+        for (int64_t l = 0; l < kBlock; ++l) {
+            const int64_t r0 = l * smax;
+            const RadOperand prev_opd = l == 0 ? RAD_NONE
+                : (op_wag ? brow_slice(wgath, (l - 1) * smax, S, GW)
+                          : brow_slice(wkeys, (l - 1) * smax, S, 4));
+            RAD_ISSUE_N(c, op_wstep[l], S, brows(dlog, R), anchor, prev_opd, RAD_W(w_mk1),
+                        RAD_W(w_mk2), brow_slice(wkeys, r0, S, 4), brows(tokens, S),
+                        RAD_W(t.mm_r), RAD_W(t.mm_t));
+            if (op_wag)
+                RAD_ISSUE(c, op_wag, brow_slice(wkeys, r0, S, 4),
+                          brow_slice(wgath, r0, S, GW));
+        }
+        const RadOperand last_prev = op_wag
+            ? brow_slice(wgath, (kBlock - 1) * smax, S, GW)
+            : brow_slice(wkeys, (kBlock - 1) * smax, S, 4);
+        RAD_ISSUE_N(c, op_wstep[kBlock], S, brows(dlog, R), anchor, last_prev, RAD_W(w_mk1),
+                    RAD_W(w_mk2), RAD_NONE, brows(tokens, S), RAD_W(t.mm_r), RAD_W(t.mm_t));
+        return;
     }
 
     for (int64_t i = 0; i < kBlock; ++i) {

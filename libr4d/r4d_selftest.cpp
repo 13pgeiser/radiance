@@ -3778,9 +3778,12 @@ static void dspark_walk_case(const Plugin& pl) {
         if (total % w == 0) return total / w;
         return ((total + w - 1) / w + 127) / 128 * 128;
     };
-    struct C { int64_t V, R, S; int W; uint32_t seed; bool tie; };
+    struct C { int64_t V, R, S; int W; uint32_t seed; bool tie; bool use_mm = false; bool sharded = false; };
     const C cs[] = { { 3001, 256, 1, 1, 1, false }, { 3001, 256, 5, 2, 2, true }, { 3001, 64, 9, 4, 3, true },
-                     { 4096, 256, 8, 4, 4, false }, { 129280, 256, 3, 4, 5, true }, { 129280, 256, 1, 3, 6, false } };
+                     { 4096, 256, 8, 4, 4, false }, { 129280, 256, 3, 4, 5, true }, { 129280, 256, 1, 3, 6, false },
+                     { 3001, 256, 3, 3, 7, true, true, true } };
+    const float mm_r_vals[4] = { 1.0f, 3.0f, 0.5f, 4.0f };
+    const float mm_t_vals[4] = { -1.5f, -0.5f, -0.5f, 0.05f };
     for (const C& c : cs) {
         const int64_t V = c.V, R = c.R, S = c.S, steps = 5;
         const int W = c.W;
@@ -3811,7 +3814,16 @@ static void dspark_walk_case(const Plugin& pl) {
                 for (int64_t v = 0; v < V; ++v) {
                     float acc = 0.0f;
                     for (int64_t k = 0; k < R; ++k) acc = std::fma(u[(size_t)k], h_bf16(w2[(size_t)(v * R + k)]), acc);
-                    const float sc = row[v] + acc;
+                    const float acc_sum = row[v] + acc;
+                    float sc = acc_sum;
+                    if (c.use_mm) {
+                        const float d0 = std::max(0.0f, mm_r_vals[0] - acc_sum);
+                        const float d1 = std::max(0.0f, acc_sum - mm_r_vals[1]);
+                        const float d2 = std::max(0.0f, mm_r_vals[2] - acc_sum);
+                        const float d3 = std::max(0.0f, acc_sum - mm_r_vals[3]);
+                        sc = acc_sum + mm_t_vals[0] * d0 + mm_t_vals[1] * d1 + mm_t_vals[2] * d2 * d2 +
+                             mm_t_vals[3] * d3 * d3;
+                    }
                     if (std::isnan(sc)) continue;
                     if (!have || sc > best) { have = true; best = sc; tok = (int32_t)v; }
                 }
@@ -3821,28 +3833,42 @@ static void dspark_walk_case(const Plugin& pl) {
         }
         /* the card: shards, keys, the host gather */
         void* d_w1 = dalloc(w1.size() * 2);
-        void* d_w2 = dalloc(w2.size() * 2);
+        void* d_w2 = c.sharded ? nullptr : dalloc(w2.size() * 2);
         void* d_anc = dalloc(anc.size() * 4);
+        void* d_mm_r = c.use_mm ? dalloc(sizeof(mm_r_vals)) : nullptr;
+        void* d_mm_t = c.use_mm ? dalloc(sizeof(mm_t_vals)) : nullptr;
         const int64_t SL = R4D_DS41_WALK_SLOT;   /* f32 a key slot (16 bytes: the u64 key + padding) */
         void* d_g = dalloc((size_t)(S * W * SL) * 4);
-        std::vector<void*> d_lg((size_t)W), d_k((size_t)W), d_t((size_t)W);
+        std::vector<void*> d_lg((size_t)W), d_k((size_t)W), d_t((size_t)W), d_w2_sh((size_t)W, nullptr);
         std::vector<int64_t> beg((size_t)W), ext((size_t)W);
-        bool alloc_ok = d_w1 && d_w2 && d_anc && d_g;
+        bool alloc_ok = d_w1 && (c.sharded || d_w2) && d_anc && d_g && (!c.use_mm || (d_mm_r && d_mm_t));
         for (int k = 0; k < W; ++k) {
             const int64_t b0 = std::min(V, per(V, W) * k), e0 = std::min(V, b0 + per(V, W));
             beg[(size_t)k] = b0; ext[(size_t)k] = e0 - b0;
             d_lg[(size_t)k] = dalloc((size_t)(S * steps * std::max<int64_t>(1, ext[(size_t)k])) * 4);
             d_k[(size_t)k] = dalloc((size_t)(S * SL) * 4);
             d_t[(size_t)k] = dalloc((size_t)(S * steps) * 4);
+            if (c.sharded) {
+                d_w2_sh[(size_t)k] = dalloc((size_t)(std::max<int64_t>(1, ext[(size_t)k]) * R) * 2);
+                alloc_ok = alloc_ok && d_w2_sh[(size_t)k];
+            }
             alloc_ok = alloc_ok && d_lg[(size_t)k] && d_k[(size_t)k] && d_t[(size_t)k];
         }
-        const std::string nm = fmt("dspark_walk_step_f32 V %lld R %lld S %lld over %d rank(s)%s = the host walk",
-                                   (long long)V, (long long)R, (long long)S, W, c.tie ? ", a cross-shard tie" : "");
+        const std::string nm = fmt("dspark_walk_step_f32 V %lld R %lld S %lld over %d rank(s)%s%s%s = the host walk",
+                                   (long long)V, (long long)R, (long long)S, W, c.tie ? ", a cross-shard tie" : "",
+                                   c.use_mm ? ", multimax" : "", c.sharded ? ", succ_sharded" : "");
         if (!alloc_ok) { ok(nm.c_str(), false, "hipMalloc failed"); continue; }
         st_memcpy(d_w1, w1.data(), w1.size() * 2, hipMemcpyHostToDevice);
-        st_memcpy(d_w2, w2.data(), w2.size() * 2, hipMemcpyHostToDevice);
+        if (!c.sharded) st_memcpy(d_w2, w2.data(), w2.size() * 2, hipMemcpyHostToDevice);
+        if (c.use_mm) {
+            st_memcpy(d_mm_r, mm_r_vals, sizeof(mm_r_vals), hipMemcpyHostToDevice);
+            st_memcpy(d_mm_t, mm_t_vals, sizeof(mm_t_vals), hipMemcpyHostToDevice);
+        }
         st_memcpy(d_anc, anc.data(), anc.size() * 4, hipMemcpyHostToDevice);
         for (int k = 0; k < W; ++k) {
+            if (c.sharded && ext[(size_t)k] > 0)
+                st_memcpy(d_w2_sh[(size_t)k], w2.data() + beg[(size_t)k] * R,
+                          (size_t)(ext[(size_t)k] * R) * 2, hipMemcpyHostToDevice);
             std::vector<float> sh((size_t)(S * steps * std::max<int64_t>(1, ext[(size_t)k])));
             for (int64_t i = 0; i < S * steps; ++i)
                 for (int64_t j = 0; j < ext[(size_t)k]; ++j)
@@ -3862,16 +3888,22 @@ static void dspark_walk_case(const Plugin& pl) {
                         T(d_lg[(size_t)k], RAD_F32, { S * steps, std::max<int64_t>(1, ext[(size_t)k]) }),
                         T(d_anc, RAD_I32, { (int64_t)anc.size() }),
                         T(step > 0 ? d_g : nullptr, RAD_F32, { S, SL * W }),
-                        T(d_w1, RAD_BF16, { V, R }), T(d_w2, RAD_BF16, { V, R }),
+                        T(d_w1, RAD_BF16, { V, R }),
+                        T(c.sharded ? d_w2_sh[(size_t)k] : d_w2, RAD_BF16,
+                          { c.sharded ? std::max<int64_t>(1, ext[(size_t)k]) : V, R }),
                         T(step < steps ? d_k[(size_t)k] : nullptr, RAD_F32, { S, SL }),
                         T(d_t[(size_t)k], RAD_I32, { S, steps }),
                     };
+                    if (c.use_mm) {
+                        ts.push_back(T(d_mm_r, RAD_F32, { 4 }));
+                        ts.push_back(T(d_mm_t, RAD_F32, { 4 }));
+                    }
                     if (step == 0) absent(ts[2]);
                     if (step == steps) absent(ts[5]);
                     std::vector<RadParam> ps = { PI("M", S), PI("step", step), PI("steps", steps), PI("rank", R),
                                                  PI("n_vocab", V), PI("N", ext[(size_t)k]), PI("vocab_off", beg[(size_t)k]),
                                                  PI("world", W), PI("anchor_stride", steps), PS("dtype", "f32"),
-                                                 PI("form", form) };
+                                                 PI("form", form), PI("succ_sharded", c.sharded ? 1 : 0) };
                     RadArgs a;
                     std::memset(&a, 0, sizeof(a));
                     a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;

@@ -11,11 +11,12 @@
 static const RadParamSpec pDs41Walk[] = {
     P_INT("M"), P_INT("step"), P_INT("steps"), P_INT("rank"), P_INT("n_vocab"), P_INT("N"),
     P_INT("vocab_off"), P_INT("world"), P_INTO("anchor_stride"), P_STR("dtype"), P_INTO("form"),
+    P_INTO("succ_sharded"),
 };
 static const RadOperandSpec oDs41Walk[] = {
     { "logits", RAD_OPD_IN, 0 },     { "anchor", RAD_OPD_IN, 0 }, { "prev", RAD_OPD_IN, 1 },
     { "pred", RAD_OPD_WEIGHT, 0 },   { "succ", RAD_OPD_WEIGHT, 0 }, { "keys", RAD_OPD_INOUT, 1 },
-    { "tokens", RAD_OPD_OUT, 0 },
+    { "tokens", RAD_OPD_OUT, 0 },    { "mm_r", RAD_OPD_WEIGHT, 1 }, { "mm_t", RAD_OPD_WEIGHT, 1 },
 };
 static const RadConstraint cDs41Walk[] = {
     C_GE("M", 1), C_GE("steps", 1), C_GE("step", 0), C_GE("rank", 32), C_LE("rank", 512), C_DIV("rank", 32),
