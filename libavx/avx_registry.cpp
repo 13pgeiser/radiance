@@ -150,6 +150,19 @@ static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), 
                                            P_STR("dtype") };
 static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
 
+/* Raon_mHC (libref/ref_raon_mhc.cpp): the selector, chart and the two stream rewrites. `n`
+ * is the hidden width; the packed stream row is streams*n wide. */
+static const RadParamSpec pRaonMhcRoute[] = { P_INT("M"), P_INT("n"), P_INT("streams"),
+                                              P_STR("dtype"), P_F64("eps"), P_F64("post_factor") };
+static const RadOperandSpec oRaonMhcRoute[] = {
+    OPD("stream"), WGT("fn"), WGT("scale"), WGT("base"),
+    OUT("h_pre"), OUT("h_post"), OUT("h_res") };
+static const RadParamSpec pRaonMhcAgg[] = { P_INT("M"), P_INT("n"), P_INT("streams"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oRaonMhcAgg[] = { OPD("stream"), OPD("h_pre"), OUT("y") };
+static const RadOperandSpec oRaonMhcMix[] = { OPD("stream"), OPD("branch"), OPD("h_post"),
+                                              OPD("h_res"), OUT("out") };
+
 static const RadParamSpec pMtpEnter[]   = { P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"),
                                             P_STR("dtype"), P_F64O("wadd"), P_INTO("ngroup"),
                                             P_STRO("fc") };
@@ -822,6 +835,11 @@ static const RadParamSpec pGatedNorm[]   = { P_INT("M"), P_INT("channels"), P_F6
                                              P_STR("act") };
 static const RadOperandSpec oGatedNorm[] = { OPD("x"), OPD("z"), WGT("w"), OUT("o") };
 
+/* Raon Delta Attention (RDA) block: the erase/write V fold. */
+static const RadParamSpec pRdaVScale[]   = { P_INT("M"), P_INT("heads"), P_INT("head_v"),
+                                             P_STR("dtype") };
+static const RadOperandSpec oRdaVScale[] = { OPD("v"), OPD("beta"), OPD("delta"), OUT("o") };
+
 /* ---- collectives -------------------------------------------------------------------------- */
 static const RadParamSpec pAllReduce[]   = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"),
                                              P_INT("exact"), P_INTO("min_bytes"), P_INTO("hops"),
@@ -1311,6 +1329,19 @@ static const RadOpSchema kSchemas[] = {
   "h[s] += scale * v for negative `on`, over each of the hc streams. A zero flag is not read. "
   "Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` reads `v + (-sw - 1)` "
   "(-1 is `v` itself), contiguous f32." },
+{ "raon_mhc_route", ARR(pRaonMhcRoute), ARR(oRaonMhcRoute),
+  "Raon_mHC coefficients over one packed row of streams hidden copies: one rsqrt over the whole "
+  "row scales the selector GEMM (model dtype, rounded before the scale, training parity); the "
+  "fused fn rows are phi_pre|phi_post|phi_z, scale carries (a_pre, a_post, a_z, eta) and base "
+  "b_pre|b_post|b_z. h_pre/h_post are sigmoid gates on the first 2*streams columns, and the "
+  "remaining (streams-1)^2 columns reshape to a matrix whose Helmert chart point E = Q t Q^T "
+  "drives h_res = (1-gamma) I + gamma Phi with Phi = (B + E)/(1 + rho), rho clamping Phi to the "
+  "chart. All coefficients are f32." },
+{ "raon_mhc_agg", ARR(pRaonMhcAgg), ARR(oRaonMhcAgg),
+  "The block input of Raon_mHC: x = sum_c h_pre[c] * stream[c], read as f32, stored once." },
+{ "raon_mhc_mix", ARR(pRaonMhcAgg), ARR(oRaonMhcMix),
+  "The Raon_mHC write-back: stream' = h_res @ stream + h_post (*) branch, one rounding to the "
+  "model dtype." },
 { "mtp_enter", ARR(pMtpEnter), ARR(oMtpEnter),
   "MTP head entry: two norms, a per-sub-stream fc and a broadcast fc. `fc` names the two "
   "matrices' stored format; a host kernel reads them as the dense tensors it is handed." },
@@ -1684,6 +1715,8 @@ static const RadOpSchema kSchemas[] = {
 { "gdn_conv_recurrent_update_tree", ARR(pConvRecurrent), ARR(oConvRecurrentTree),
   "gdn_conv_update_tree followed by gdn_recurrent_update_tree, with q, k and v never written." },
 { "gdn_gated_rmsnorm", ARR(pGatedNorm), ARR(oGatedNorm), "gated RMS norm over a head." },
+{ "rda_v_scale", ARR(pRdaVScale), ARR(oRdaVScale),
+  "the RDA erase/write fold: v * exp(logsigmoid(beta + delta) - logsigmoid(beta))." },
 { "all_reduce", ARR(pAllReduce), ARR(oAllReduce),
   "sum across ranks, f32, ascending rank order." },
 { "all_gather", ARR(pAllGather), ARR(oAllGather), "gather every rank's shard." },
@@ -2239,6 +2272,16 @@ SIMPLE("avx_hc_write", "hc_write", "norm", "gated residual write: h[s] += inj[s]
 SIMPLE_CAPS("avx_hc_project", "hc_project", "norm",
             "control vector: project (on > 0) or add (on < 0) over hc streams", DT_FLOAT,
             L(hc_project), RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
+SIMPLE("avx_hc_project", "hc_project", "norm",
+       "control vector: h[s] -= scale * (h[s] . v) * v where the row's flag is on", DT_FLOAT,
+       L(hc_project)),
+SIMPLE("avx_raon_mhc_route", "raon_mhc_route", "norm",
+       "Raon_mHC: selector GEMM, the gates and the Helmert chart point of a packed stream row",
+       DT_FLOAT, L(raon_mhc_route)),
+SIMPLE("avx_raon_mhc_agg", "raon_mhc_agg", "norm",
+       "Raon_mHC block input: the h_pre-weighted sum of the streams", DT_FLOAT, L(raon_mhc_agg)),
+SIMPLE("avx_raon_mhc_mix", "raon_mhc_mix", "norm",
+       "Raon_mHC write-back: chart mixing plus the branch", DT_FLOAT, L(raon_mhc_mix)),
 ROWL("avx_mtp_enter", "mtp_enter", "norm",
      "MTP head entry: two norms, a per-sub-stream fc and a broadcast fc",
      DT_FLOAT ", or fc matrices of E4M3 / int8 codes with a scale plane, joined", L(mtp_enter),
@@ -2610,6 +2653,9 @@ SIMPLE("avx_gdn_conv_recurrent_update_tree", "gdn_conv_recurrent_update_tree", "
        DT_FLOAT, L(gdn_conv_recurrent_update_tree)),
 SIMPLE("avx_gdn_gated_rmsnorm", "gdn_gated_rmsnorm", "gdn", "gated RMS norm over a head", DT_FLOAT,
        L(gdn_gated_rmsnorm)),
+SIMPLE("avx_rda_v_scale", "rda_v_scale", "rda",
+       "RDA erase/write fold: v * exp(logsigmoid(beta + delta) - logsigmoid(beta))", DT_FLOAT,
+       L(rda_v_scale)),
 
 /* No init/fini on the collectives: unlike libref's (ref_collective_init sets up a cross-rank
  * rendezvous), these serve world_size 1 only, where both are copies (see avx_misc.cpp). */

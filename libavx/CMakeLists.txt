@@ -56,6 +56,7 @@ set(AVX_KERNEL_SRC
   avx_qsa.cpp
   avx_moe.cpp
   avx_gdn.cpp
+  avx_rda.cpp
   avx_ssd.cpp
   avx_sample.cpp
   avx_misc.cpp

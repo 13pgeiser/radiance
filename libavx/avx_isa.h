@@ -71,6 +71,7 @@ int         avx_par_force(int threads);
     /* ---- elementwise and norms */                                                              \
     X(rmsnorm)              X(rmsnorm_p)            X(rmsnorm_add)          X(hc_enter)           \
     X(hc_read)              X(hc_write)             X(hc_project)           X(mtp_enter)          \
+    X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
     X(multimax)             X(router_ernie_topk)                                                  \
@@ -140,6 +141,8 @@ int         avx_par_force(int threads);
     X(gdn_conv_prep)        X(gdn_conv_update)      X(gdn_kkt_solve)        X(gdn_chunk_scan)     \
     X(gdn_recurrent_update) X(gdn_conv_recurrent_update)                X(gdn_gated_rmsnorm)  \
     X(gdn_conv_update_tree) X(gdn_recurrent_update_tree) X(gdn_conv_recurrent_update_tree)        \
+    /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
+    X(rda_v_scale)                                                                                       \
     /* ---- collectives */                                                                        \
     X(all_reduce)           X(all_gather)                                                         \
     /* ---- image generation */                                                                   \

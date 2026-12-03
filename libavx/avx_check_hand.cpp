@@ -456,6 +456,28 @@ void shape_cases(std::vector<Hand>& hs) {
             hs.push_back(std::move(h));
         }
     }
+    /* ---- the Raon Delta Attention (RDA) fold over column slices of a fused [q|k|v] projection ----------------
+     * The RDA block passes v as a column of the conv output and o a column of its own buffer:
+     * the row stride is the projection's width and the bytes outside the view stand for the
+     * other columns, which must come back untouched. */
+    {
+        const int64_t M = 5, H = 3, D = 17;
+        for (const uint32_t dt : { RAD_BF16, RAD_F32 }) {
+            const int64_t W = 3 * H * D;    /* the [q|k|v] width */
+            const uint64_t seed = 210 + (dt == RAD_F32);
+            char name[96];
+            std::snprintf(name, sizeof name, "v and o are rank-2 column slices, row stride %lld (%s)",
+                          (long long)W, dt == RAD_BF16 ? "bf16" : "f32");
+            Hand h(name, "rda_v_scale", 1e-6);
+            h.view(dt, { M, H * D }, { W, 1 }, M * W, hfill(seed))
+             .dense(dt, { M, H }, hfill(seed + 1))
+             .dense(dt, { M, H }, hfill(seed + 2))
+             .view(dt, { M, H * D }, { W, 1 }, M * W, hfill(seed + 3), true)
+             .pi("M", M).pi("heads", H).pi("head_v", D)
+             .ps("dtype", dt == RAD_BF16 ? "bf16" : "f32");
+            hs.push_back(std::move(h));
+        }
+    }
     /* ---- the GDN decode convolution read past offset zero ---------------------------------- */
     {
         const int64_t S = 2, QL = 3, HG = 2, H = 2, K = 16, V = 16, WID = 4;

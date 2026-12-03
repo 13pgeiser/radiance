@@ -241,6 +241,19 @@ std::vector<Case> build_cases() {
                            HI("group", 32), HI("rotate", 1) });
         add("mtp_enter", { HI("M", 5), HI("n", 128), HI("hc", 4), HF("eps", 1e-6), HS("dtype", dt),
                            HF("wadd", 1), HI("ngroup", 4) });
+        /* Raon-1's mHC (ref_raon_mhc.cpp) at a checker geometry, in every dtype. */
+        add("raon_mhc_route", { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt),
+                                HF("eps", 1e-5), HF("post_factor", 2.0) });
+        add("raon_mhc_agg",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
+        add("raon_mhc_mix",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
+        /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
+        add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
+                                HF("eps", 1e-5), HF("post_factor", 2.0) },
+            EB(1, (4 + 17) * 10240, 2.0, 1));
+        add("raon_mhc_agg",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
+            EB(1, 4 * 10240 + 4 * 2560, 2.0, 1));
+        add("raon_mhc_mix",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
+            EB(1, 4 * 10240 + 4 * 2560 + 4 * 10240, 2.0, 1));
         add("ple_gate",  { HI("M", 5), HI("n", 128), HI("hc", 4), HF("eps", 1e-6), HS("dtype", dt),
                            HF("wadd", 1), HF("gate_eps", 1e-6) });
         add("ple_conv",  { HI("M", 9), HI("n", 128), HI("width", 4), HI("dilation", 2),
@@ -933,6 +946,17 @@ std::vector<Case> build_cases() {
     for (const char* act : { "silu", "sigmoid" })
         add("gdn_gated_rmsnorm", { HI("M", 12), HI("channels", 128), HF("eps", 1e-6),
                                    HS("act", act) });
+
+    /* Raon Delta Attention (RDA) erase/write fold. head_v 33 is not a multiple of the vector width, so
+     * the scalar tail runs; the second geometry is the released model's own (40 heads,
+     * head_v 128). */
+    for (const char* dt : { "f32", "bf16" }) {
+        const double w = std::strcmp(dt, "f32") == 0 ? 4.0 : 2.0;
+        add("rda_v_scale", { HI("M", 12), HI("heads", 5), HI("head_v", 33), HS("dtype", dt) },
+            EB(12, 5 * 33, w, 2));
+    }
+    add("rda_v_scale", { HI("M", 8), HI("heads", 40), HI("head_v", 128), HS("dtype", "bf16") },
+        EB(8, 40 * 128, 2.0, 2));
 
     /* Collectives at world_size 1, the only width libavx serves. */
     add("all_reduce", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("exact", 1),
