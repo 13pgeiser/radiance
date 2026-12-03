@@ -658,14 +658,7 @@ int Ctx::route_flush() {
 }
 
 int Ctx::route_report(int layer, const RadRouting* r) {
-    if (rec_ && r) {
-        tape_cut();
-        TapeStep st;
-        st.kind = kTapeRoute;
-        st.a = (int32_t)rec_->route.size();
-        rec_->route.emplace_back(layer, *r);
-        rec_->steps.push_back(st);
-    }
+    if (rec_ && r) rec_->route.emplace_back(layer, *r);
     return route_report_impl(layer, r, true);
 }
 
@@ -1365,24 +1358,44 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
 
 int Ctx::play_pass(PassTape& t) {
     const int l0 = lane_;
+    int play_a = -1, play_b = -1;
+    auto flush_play = [&]() -> int {
+        if (play_a >= play_b) return RAD_OK;
+        const int r = tape_play(t.dev, play_a, play_b);
+        if (r < 0) step_fail_ = fmt("a recorded pass could not be submitted: %s",
+                                    rad_dev_last_error());
+        play_a = play_b = -1;
+        return r;
+    };
     for (const TapeStep& st : t.steps) {
         int rc = RAD_OK;
         switch (st.kind) {
         case kTapePlay:
-            rc = tape_play(t.dev, st.a, st.b);
-            if (rc < 0) step_fail_ = fmt("a recorded pass could not be submitted: %s",
-                                         rad_dev_last_error());
+            if (play_a < 0) {
+                play_a = st.a;
+                play_b = st.b;
+            } else if (st.a == play_b) {
+                play_b = st.b;
+            } else {
+                rc = flush_play();
+                if (rc >= 0) { play_a = st.a; play_b = st.b; }
+            }
             break;
         case kTapeTable: {
             WeightTable& wt = wtabs_[(size_t)st.a];
             if (wt.full || !wt.pend.empty()) {
-                lane_ = st.lane;
-                rc = table_refresh((rad_op)st.b, st.opd, wt);
-                lane_ = l0;
+                rc = flush_play();
+                if (rc >= 0) {
+                    lane_ = st.lane;
+                    rc = table_refresh((rad_op)st.b, st.opd, wt);
+                    lane_ = l0;
+                }
             }
             break;
         }
         case kTapeHost: {
+            rc = flush_play();
+            if (rc < 0) break;
             TapeHost& th = t.host[(size_t)st.a];
             lane_ = st.lane;
             /* The join as the recording made it. The stretches played so far submitted the
@@ -1407,10 +1420,14 @@ int Ctx::play_pass(PassTape& t) {
             break;
         }
         case kTapeRoute:
-            rc = route_report_impl(t.route[(size_t)st.a].first, &t.route[(size_t)st.a].second,
-                                   false);
+            rc = flush_play();
+            if (rc >= 0)
+                rc = route_report_impl(t.route[(size_t)st.a].first, &t.route[(size_t)st.a].second,
+                                       false);
             break;
         case kTapeXp: {
+            rc = flush_play();
+            if (rc < 0) break;
             const TapeXp& p = t.xp[(size_t)st.a];
             lane_ = st.lane;
             rc = xp_ ? xp_predict_run(p.next, p.h, p.r0, p.rows, p.n_embd) : RAD_OK;
@@ -1418,22 +1435,39 @@ int Ctx::play_pass(PassTape& t) {
             break;
         }
         case kTapeXpMark:
+            rc = flush_play();
+            if (rc < 0) break;
             lane_ = st.lane;
             rc = xp_ ? xp_mark_run() : RAD_OK;
             lane_ = l0;
             break;
         case kTapeXpStep:
+            rc = flush_play();
+            if (rc < 0) break;
             lane_ = st.lane;
             rc = xp_ ? xp_step_run(st.a) : RAD_OK;
             lane_ = l0;
             break;
         case kTapeKvStage:
         case kTapeKvStageAfter:
+            rc = flush_play();
+            if (rc < 0) break;
             lane_ = st.lane;
             rc = kvstage_run(this, st.a, st.b, st.kind == kTapeKvStageAfter);
             lane_ = l0;
             break;
         }
+        if (rc < 0) {
+            if (step_status_ >= 0) step_status_ = rc;
+            return rc;
+        }
+    }
+    if (const int rc = flush_play(); rc < 0) {
+        if (step_status_ >= 0) step_status_ = rc;
+        return rc;
+    }
+    for (const auto& rp : t.route) {
+        const int rc = route_report_impl(rp.first, &rp.second, false);
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
             return rc;
