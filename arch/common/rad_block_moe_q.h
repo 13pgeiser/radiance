@@ -228,6 +228,15 @@ struct MoeQ {
          * the GEMMs squares rather than gates (GateQuant's "relu2"). The routed arm only: such a
          * family's shared expert is the caller's. */
         int     ungated = 0;
+
+        /* The situ product's caps (GateQuant's situ_beta/situ_linear_beta) when the model's
+         * differ from the defaults: 0 leaves the defaults in place. */
+        double  situ_gate_cap = 0.0, situ_up_cap = 0.0;
+        /* The shared arm's capped SiTU, independent of `situ`: its down is a plain linear that
+         * reads the bf16 plane (`silu_only`) or quantises it for itself even when the routed
+         * experts are quantised -- the routed arm's fused epilogue has no quantised situ form
+         * and serves with the caps dropped. */
+        int     shared_situ = 0;
         /* The router's input width when it is not the experts' (Nemotron-H's latent experts: the
          * router scores the full hidden state, the experts read a narrower projection of it, and
          * this block's Geom is the experts'). 0 means n_embd. With it the router reads
@@ -1188,14 +1197,18 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_INVAL;
         }
     }
-    for (int q = 0; q < ncls; ++q)
-        if (wq[q] % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP ||
-            (split && qlo[q] % RAD_SCALE_GROUP)) {
-            fprintf(stderr, "radiance: an expert is %lldx%lld per rank, which is not a whole number "
-                            "of %dx%d scale blocks\n",
-                    (long long)wq[q], (long long)g.n_embd, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
-            return RAD_E_INVAL;
-        }
+    /* The grouped GEMM reads a quantised expert in whole scale blocks, so a quantised width that is
+     * not a multiple of the group is refused by name. A plain bf16 expert reads no quantised scale grid
+     * (as the calibration tap below already exempts it), so any width is legal. */
+    if (!act_bf16())
+        for (int q = 0; q < ncls; ++q)
+            if (wq[q] % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP ||
+                (split && qlo[q] % RAD_SCALE_GROUP)) {
+                fprintf(stderr, "radiance: an expert is %lldx%lld per rank, which is not a whole number "
+                                "of %dx%d scale blocks\n",
+                        (long long)wq[q], (long long)g.n_embd, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+                return RAD_E_INVAL;
+            }
     /* A format's views: the codes view's dtype and planes (a codebook's table is selected with its
      * codes so the relayout sees it), and the scale view's -- bf16 per
      * (row, 128 of K) or per 128x128 tile for E4M3, or for the 64-group forms E4M3 per (row, 64 of
@@ -1366,6 +1379,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * (rad_linear.h: GateQuant). */
         Geom gx = g;
         gx.w_bf16 = true;
+        if (c.situ_gate_cap > 0) gq_exp.situ_beta = c.situ_gate_cap;
+        if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
         RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                     true, false, c.swiglu_limit, c.swiglu_step != 0));
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
@@ -1527,6 +1542,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
     ActQ down_eff = w.eff;
     if (down_codebook_fp8) down_eff.q8_fed = down_eff.q8_rot = false;
+    if (c.situ_gate_cap > 0) gq_exp.situ_beta = c.situ_gate_cap;
+    if (c.situ_up_cap > 0) gq_exp.situ_linear_beta = c.situ_up_cap;
     RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
                                 c.swiglu_step != 0));
@@ -1632,6 +1649,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     {w.h.x, w.sorted, w.eoff}, {b_pgu});
         Geom gx = g;
         gx.w_bf16 = true;
+        if (c.situ_gate_cap > 0) gq_prot.situ_beta = c.situ_gate_cap;
+        if (c.situ_up_cap > 0) gq_prot.situ_linear_beta = c.situ_up_cap;
         RAD_ARCH_TRY(gq_prot.declare(b, gx, b_pgu, pff, wp, gact, c.rows * c.top_k, true,
                                      false, c.swiglu_limit, c.swiglu_step != 0));
         op_pdn = rw(b, rad_decl_op(b, "moe_gemm",
@@ -1795,8 +1814,21 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                         c.shared_lo, c.shared_hi));
         /* An int8 down projection fed the int8 pair reads no bf16 plane, so none is written. */
         gq_sh.fuse_clamped = c.swiglu_quant != 0;
-        RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, c.situ ? "situ" : "silu",
-                                   c.rows, sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
+        /* The shared arm's product (`shared_situ`): the capped SiTU is the bf16 plane
+         * alone, so an int8 pair fed by something else has no codes the product would write. */
+        const char* const sact = (c.situ || c.shared_situ) ? "situ" : "silu";
+        if (c.shared_situ && w.sff.q8_fed) {
+            fprintf(stderr, "radiance: layer %d's shared expert asks the capped SiTU, whose "
+                            "product is the bf16 plane, but its int8 pair is fed by something "
+                            "else\n",
+                    l);
+            return RAD_E_INVAL;
+        }
+        gq_sh.silu_only = c.shared_situ;
+        if ((c.situ || c.shared_situ) && c.situ_gate_cap > 0) gq_sh.situ_beta = c.situ_gate_cap;
+        if ((c.situ || c.shared_situ) && c.situ_up_cap > 0) gq_sh.situ_linear_beta = c.situ_up_cap;
+        RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
+                                   sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which

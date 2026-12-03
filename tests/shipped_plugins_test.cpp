@@ -110,7 +110,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
         { "qwenimage21", "" },
         { "spark25", "" }, { "spark25", "w8a8_fwht128" }, { "sdxl", "" },
-        { "unlimitedocr", "" }, { "wan", "" } };
+        { "raon1mini", "" }, { "unlimitedocr", "" }, { "wan", "" } };
     std::set<std::pair<std::string, std::string>> got;
     for (const auto& [k, name] : keys) got.insert(k);
     if (got != want)

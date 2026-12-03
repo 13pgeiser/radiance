@@ -923,6 +923,29 @@ TEST(a_checkpoint_in_a_quantisation_the_import_refuses_says_why) {
     CHECK(has(r.log, "config group 'group_0' is in the format 'int-quantized'"));
 }
 
+/* The MX form the Raon-1 release ships (mxfp8, an e8m0 exponent per 32 of K): the checkpoint layer
+ * keeps the pairs as shipped for rad-convert, but no kernel decodes them and no plugin claims the
+ * architecture, so the engine refuses the checkpoint at startup, naming the form and the front
+ * door, before a kernel is chosen. */
+TEST(a_checkpoint_in_the_mx_fp8_form_is_refused_for_serving) {
+    tiny::TempDir d("e2e_mx");
+    REQUIRE(d.ok());
+    REQUIRE(tiny::write_qwen35(d.path, {}));
+    json c = json::parse(tiny::read_text(d / "config.json"));
+    c["architectures"] = { "Raon1MiniForCausalLM" };
+    c["model_type"] = "raon1_mini";
+    c["quantization_config"] = { { "quant_method", "mxfp8" }, { "weight_block_size", { 1, 32 } } };
+    REQUIRE(tiny::write_text(d / "config.json", c.dump(2)));
+    const Ran r = radiance(d.path, {}, {}, 120);
+    if (r.status == 0 || !has(r.log, "MXFP8"))
+        fprintf(stderr, "    exited %d:\n%s\n", r.status, tail(r.log, 20).c_str());
+    CHECK(r.status != 0);
+    CHECK(r.status != 124);
+    CHECK(has(r.log, "quantisation 'mxfp8' cannot be imported"));
+    CHECK(has(r.log, "it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K)"));
+    CHECK(has(r.log, "convert it with rad-convert"));
+}
+
 /* A checkpoint store larger than the host memory left is refused at startup by name, with its size
  * and the flag that sets it, rather than pinned into reclaim. Bounded by a timeout: a server that
  * came up would listen until it. */

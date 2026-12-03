@@ -93,6 +93,7 @@ struct RadBuilder {
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
     std::vector<RecBuf>    bufs;
+    std::set<std::string>  seen_bufs;   /* buffer names declared so far; a repeat is a duplicate */
     std::vector<RecOp>     ops;
     std::vector<RecMap>    maps;
     std::vector<RecKV>     kv_groups;
@@ -229,6 +230,11 @@ extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncodin
     return RAD_E_NOTFOUND;
 }
 extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {
+    if (name && b->seen_bufs.count(name)) {
+        fprintf(stderr, "radiance: buffer '%s' declared twice\n", name);
+        return RAD_NULL_HANDLE;
+    }
+    if (name) b->seen_bufs.insert(name);
     b->bufs.push_back({name, *d});
     return (rad_buf)b->bufs.size();
 }

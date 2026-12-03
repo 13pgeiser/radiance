@@ -81,6 +81,8 @@
 #include "../arch/krea2/krea2.cpp"
 /* Inkling 2's loop backbone, for its DFlash2 drafter. */
 #include "../arch/inkling2/inkling2.cpp"
+/* KRAFTON Raon-1-mini: the four-stream mHC trunk over the RDA/MLA schedule and the bf16-served MoE experts. */
+#include "../arch/raon1mini/raon1mini.cpp"
 
 /* ==================================================================== fixtures and helpers */
 namespace {
@@ -17089,4 +17091,90 @@ TEST(hyv3_bf16_serves_exl3i_experts_by_the_exl3_ops) {
         RadBuildCtx ctx = build_ctx();
         CHECK_EQ(stderr_of_rc([&] { return hyv3_bf16::declare(&b, &meta, &ctx); }), RAD_E_DTYPE);
     }
+}
+
+/* ==================================================================== raon1mini */
+namespace {
+/* File scope, as qwen35's k_keys: the meta's kv pointers outlive the function that fills them. */
+const char* raon1_keys[] = { "num_experts", "num_experts_per_token", "moe_intermediate_size",
+                             "raon_mhc_streams", "first_k_dense_replace", "moe_layer_freq",
+                             "q_lora_rank", "kv_lora_rank", "qk_nope_head_dim",
+                             "qk_rope_head_dim", "v_head_dim", "rda_config.mla_layers",
+                             "rda_config.rda_layers" };
+const char* raon1_vals[] = { "128", "6", "1088", "4", "1", "1", "576", "512", "128", "64",
+                             "128", "4 8 12 16 20 24 25",
+                             "1 2 3 5 6 7 9 10 11 13 14 15 17 18 19 21 22 23" };
+RadModelMeta raon1_meta() {
+    RadModelMeta meta{};
+    meta.arch_id  = "raon1mini";
+    meta.n_layers = 25;
+    meta.n_embd   = 2560;
+    meta.n_vocab  = 259840;
+    meta.rms_eps  = 1e-6f;
+    meta.n_kv     = (int)(sizeof(raon1_keys) / sizeof(raon1_keys[0]));
+    meta.kv_key   = raon1_keys;
+    meta.kv_val   = raon1_vals;
+    return meta;
+}
+}
+
+/* The release expanded to a plain bf16 container (data/recipes/raon-1-mini-bf16.recipe): the
+ * routed experts cast out of MXFP8, everything else already bf16. The 1088-wide experts need no
+ * padding -- a bf16 expert reads no quantised scale grid -- so the release width is served. */
+TEST(raon1mini_serves_the_release_as_a_bf16_container) {
+    RadModelMeta meta = raon1_meta();
+    RadArchProbe probe{};
+    CHECK_OK(raon1mini::probe(&meta, &probe));
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    const int rc = raon1mini::declare(&b, &meta, &ctx);
+    CHECK_EQ(rc, RAD_OK);
+    if (rc < 0) return;
+    const auto& m = *raon1mini::models[0];
+    REQUIRE_EQ(m.layers.size(), (size_t)25);
+    int mla = 0;
+    for (int l = 0; l < 25; ++l) mla += (int)m.layers[l].mla;
+    CHECK_EQ(mla, 7);
+    CHECK(m.layers[3].mla);
+    CHECK(!m.layers[0].mla);
+    CHECK(m.layers[0].dense.situ);
+    const auto& moe = m.layers[1].moe;
+    CHECK_EQ(moe.c.expert_bf16, 1);
+    CHECK_EQ(moe.c.expert_iqr, 0);
+    CHECK_EQ(moe.c.sigmoid_router, 1);
+    CHECK_EQ(moe.c.top_k, 6);
+    CHECK_EQ(moe.c.n_expert, 128);
+    CHECK_EQ(moe.c.n_ff_exp, 1088);     /* the release width, un-padded */
+    CHECK_EQ(moe.c.n_ff_shared, 1088);
+    /* The capped SiTU lives on the bf16 plane: the routed and the shared experts both keep it. */
+    CHECK_EQ(moe.c.situ, 1);
+    CHECK_EQ(moe.c.shared_situ, 1);
+    /* The absorbed MLA cache: one kv head a token, the 576-wide latent row the block stores
+     * whole, split at cw/2 -- the group's head_dim is half the row. */
+    CHECK_EQ(b.kv_groups[0].name, std::string("kv_mla"));
+    CHECK_EQ(b.kv_groups[0].d.n_head_kv, (int64_t)1);
+    CHECK_EQ(b.kv_groups[0].d.head_dim, (int64_t)288);
+    /* The MLA's wires are the absorbed set, declared once and shared by the seven MLA layers. */
+    CHECK(find_b(b, "mla_q_absorbed") != nullptr);
+    CHECK_EQ(find_b(b, "mla_q_absorbed")->d.shape[1], (int64_t)(40 * 512));
+    CHECK(find_b(b, "mla_value") != nullptr);
+    CHECK_EQ(find_b(b, "mla_value")->d.shape[1], (int64_t)(40 * 128));
+    /* A per-layer RDA buffer name embeds its layer: two RDA layers' qkv are distinct. */
+    CHECK(find_b(b, "blk.0.qkv") != nullptr);
+    CHECK(find_b(b, "blk.17.qkv") != nullptr);
+}
+
+/* The MLA block (rad_block_raon_mla.h) serves its projections as bf16; a container that stores
+ * them quantised is refused by name once the layer loop's name maps make the container names
+ * answerable. */
+TEST(raon1mini_refuses_a_quantised_mla_by_name) {
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    b.encs = { { "attn_q_a", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },  /* the quantised MLA */
+               { "", rad_enc_plain(RAD_BF16) } };
+    RadBuildCtx ctx = build_ctx();
+    CHECK_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
 }
