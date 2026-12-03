@@ -33,10 +33,16 @@
 #include "r3dh_fp8_wmma.h"
 #include "r3dh_iqr.h"
 #include "r3dh_iqr_dec.h"
+#include "r3dh_fwht.h"
+#include "r3dh_q8.h"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
 extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs*, RadStream);   /* r3dh_gated_quant.hip */
 
 namespace {
@@ -78,6 +84,78 @@ __device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
     return (lane & 1u) << 3 | (lane & 2u) << 1 | (lane & 4u) >> 1 | (lane & 8u) >> 3;
 }
 
+/* ---- the gated fold (gemm_nt_q_gated at i8a8h; libr4d's, r4d_gemm_iqr.hip)
+ *
+ * gate_up's GEMM with gated_had_quant_i8g's pass in its epilogue. A block computes one 16-column
+ * tile of the gated output: the gate rows' tile and the up rows' tile, each with the waves and K
+ * order of the plain kernel at the full weight's N, so their bf16 values are the plain kernel's.
+ * It writes silu(gate) * up, rounded as gated_quant_fp8_kernel rounds it, into the op's scratch
+ * (and `out_bf16`), and the last of a 128-column group's eight blocks to arrive rotates and
+ * quantises the group, a wave a token, as that kernel does: so the codes and scales are the
+ * pair's bytes. */
+struct GatedOut {
+    uint16_t* H;            /* [M][n] the bf16 product, scratch */
+    int8_t* Q;              /* [M][q_ld] int8 codes */
+    float* S;               /* [M][s_ld] a scale per (token, 128 columns) */
+    uint16_t* Yb;           /* [M][y_ld] the unrotated bf16 product, or null */
+    unsigned int* cnt;      /* an arrival counter per 128-column group, from iqr_gated_ctr */
+    uint32_t n, q_ld, s_ld, y_ld;
+};
+
+/* r3dh_gated_quant.hip's wave_max, verbatim: the unfused kernel's reduction. */
+__device__ __forceinline__ float gated_wave_max(float v) {
+    v = fmaxf(v, r3dh_xor_lane<16>(v));
+    v = fmaxf(v, r3dh_xor_lane<8>(v));
+    v = fmaxf(v, r3dh_xor_lane<4>(v));
+    v = fmaxf(v, r3dh_xor_lane<2>(v));
+    v = fmaxf(v, r3dh_xor_lane<1>(v));
+    return v;
+}
+
+/* Token m's gated value at column `col` from the gate and up rows' f32 sums (row scale applied). */
+__device__ __forceinline__ void gated_put(const GatedOut& go, uint32_t m, uint32_t col, float vg,
+                                          float vu) {
+    const float gv = bf16_to_f32(f32_to_bf16(vg));
+    const float a = gv / (1.0f + expf(-gv));
+    const uint16_t h = f32_to_bf16(a * bf16_to_f32(f32_to_bf16(vu)));
+    go.H[(size_t)m * go.n + col] = h;
+    if (go.Yb) go.Yb[(size_t)m * go.y_ld + col] = h;
+}
+
+/* After every thread's gated_put: the group's last arriver quantises it, NW waves. No block returns
+ * early: a chained kernel's every block must reach r3dh_chain_done (r3dh_chain.h). M <= 16, so
+ * the token loop is unrolled to a fixed pass count: the DPP exchanges (fwht, wave_max) must not
+ * sit in a loop body (miscompiles on gfx1102). */
+template <uint32_t NW>
+__device__ __forceinline__ void gated_tail(const GatedOut& go, uint32_t M) {
+    __shared__ unsigned int s_last;
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const uint32_t g = blockIdx.x / 8u;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0)
+        s_last = __hip_atomic_fetch_add(&go.cnt[g], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    if (s_last == 7u) {
+    if (tid == 0) __hip_atomic_store(&go.cnt[g], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __threadfence();
+#pragma unroll
+    for (uint32_t pass = 0; pass < (16u + NW - 1u) / NW; ++pass) {
+        const uint32_t m = wave + pass * NW;
+        if (m < M) {
+            const uint32_t c0 = g * 128u + lane * 4u;
+            float v[4];
+#pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) v[j] = bf16_to_f32(go.H[(size_t)m * go.n + c0 + j]);
+            r3dh_fwht_wave<(int)kBlock>(v, (int)lane);
+            const float mx = gated_wave_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+            const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+            if (lane == 0) go.S[(size_t)m * go.s_ld + g] = sc;
+            *(uint32_t*)(go.Q + (size_t)m * go.q_ld + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+        }
+    }    }
+}
+
 /* ---- the GEMV: one token, or two at 2 and 3 bits (libr4d's iqr_gemv_kernel, its computed
  * trellis under one f32 scale a row: each value's masked hash dotted with its column's activation
  * byte in every byte lane sums the value's bytes and multiplies in one instruction). */
@@ -89,19 +167,22 @@ __device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
  * it, measured on gfx1100 -- the allocator reads the floor as a target, not just a cap). */
 #define R3DH_IQR_DEF_WAVES 1
 
-template <class F, uint32_t MT, uint32_t KW, uint32_t VG, class CH>
-__global__ __launch_bounds__(KW * kWave) __attribute__((amdgpu_waves_per_eu(VG == 128u ? 12 : (VG == 192u ? 8 : R3DH_IQR_DEF_WAVES))))
+template <class F, uint32_t MT, uint32_t KW, uint32_t VG, bool GATED, class CH>
+__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) __attribute__((amdgpu_waves_per_eu(VG == 128u ? 12 : (VG == 192u ? 8 : R3DH_IQR_DEF_WAVES))))
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
-                     uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld) {
+                     uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld, GatedOut go) {
     using D = Dec<F, true>;
     static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || (F::SC == kBf16 && MT == 1)),
                   "the computed trellis under a scale a row, or a bf16 scale a (row, 128) at one token");
     constexpr bool ROWF = F::SC == kRowF32;
-    __shared__ float s_red[KW][16 * MT];
+    constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
+    __shared__ float s_red[NW][16 * MT];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const Ctx c = c0;
-    const uint32_t rt = blockIdx.x;
+    /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
+    const uint32_t half = GATED ? wave / KW : 0u, wv = GATED ? wave % KW : wave;
+    const uint32_t rt = blockIdx.x + half * (N / 32u);
 
     float acc[16][MT];
 #pragma unroll
@@ -115,11 +196,11 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 
     /* The weights are read-only: no predecessor writes them, so their first fetches go up before
      * the chain wait. X and XS are the predecessor's, so they are read after it. */
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb);
-    typename D::Raw nxt = D::fetch(c, rt, wave + KW, lane, wave + KW < c.nkb);
+    typename D::Raw cur = D::fetch(c, rt, wv, lane, wv < c.nkb);
+    typename D::Raw nxt = D::fetch(c, rt, wv + KW, lane, wv + KW < c.nkb);
     if (CH::on) r3dh_chain_wait();      /* weights are in flight; X and XS are read after it */
-    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb != wave && kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+    for (uint32_t kb = wv; kb < c.nkb; kb += KW) {
+        if (kb != wv && kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
         uint32_t xv[MT];
         float as[MT];
 #pragma unroll
@@ -191,7 +272,20 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         for (uint32_t m = 0; m < MT; ++m) s_red[wave][lane * MT + m] = rv[m];
     }
     __syncthreads();
-    if (tid < 16u * MT) {
+    if constexpr (GATED) {
+        if (tid < 16u * MT) {
+            const uint32_t q = red16_row(tid / MT), m = tid % MT;
+            float vg = 0.0f, vu = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < KW; ++w) vg += s_red[w][tid];
+#pragma unroll
+            for (uint32_t w = 0; w < KW; ++w) vu += s_red[KW + w][tid];
+            vg *= row_scale<F>(c, blockIdx.x * 16u + q);
+            vu *= row_scale<F>(c, (blockIdx.x + N / 32u) * 16u + q);
+            gated_put(go, m, blockIdx.x * 16u + q, vg, vu);
+        }
+        gated_tail<NW>(go, MT);
+    } else if (tid < 16u * MT) {
         const uint32_t q = red16_row(tid / MT), m = tid % MT;
         float v = 0.0f;
 #pragma unroll
@@ -204,11 +298,13 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 
 /* ---- the token tiles: a block a 16-row weight tile and up to four 16-token tiles (grid.y the
  * groups of 64 tokens), its KW waves across K. */
-template <class F, uint32_t KW, uint32_t NT, class CH>
-__global__ __launch_bounds__(KW * kWave)
+template <class F, uint32_t KW, uint32_t NT, bool GATED, class CH>
+__global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave)
 void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t M, uint32_t x_ld,
-                     uint32_t xs_ld) {
+                     uint32_t xs_ld, GatedOut go) {
+    static_assert(!GATED || NT == 1u, "the gated form serves one token tile");
+    constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
     if (CH::on) r3dh_chain_wait();
     using D = Dec<F>;
     static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || F::SC == kBf16),
@@ -216,13 +312,15 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     /* Under one f32 scale a row a unit's sums start biased and one fma folds them (BIAS); a bf16
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
-    __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
-    __shared__ float s_red[KW][NT][8u * kWave];
+    __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
+    __shared__ float s_red[NW][NT][8u * kWave];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
-    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const uint32_t wave0 = __builtin_amdgcn_readfirstlane(tid / kWave);
     const Ctx c = c0;
-    uint8_t* const tr = s_tr + wave * kTrBytes;
-    const uint32_t rt = blockIdx.x, row0 = rt * 16u;
+    uint8_t* const tr = s_tr + wave0 * kTrBytes;
+    /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
+    const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
+    const uint32_t rt = blockIdx.x + half * (N / 32u), row0 = rt * 16u;
     const uint32_t m0 = blockIdx.y * 16u * NT;
     const uint32_t mg = M - m0 < 16u * NT ? M - m0 : 16u * NT;
     /* Token tile j is the group's tokens 16 j .. 16 j + 15; a column past the group reads its last
@@ -306,9 +404,28 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     for (uint32_t j = 0; j < NT; ++j)
 #pragma unroll
         for (uint32_t t = 0; t < 8; ++t)
-            s_red[wave][j][t * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+            s_red[wave0][j][t * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
     __syncthreads();
-    if (wave == 0) {
+    if constexpr (GATED) {
+        if (wave0 == 0) {
+            const uint32_t h = lane >> 4, tj = lane & 15u;
+            const uint32_t row0u = (blockIdx.x + N / 32u) * 16u, row0g = blockIdx.x * 16u;
+            if (tj < M) {
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) {
+                    float ag = 0.0f, au = 0.0f;
+#pragma unroll
+                    for (uint32_t w = 0; w < KW; ++w) ag += s_red[w][0][t * kWave + lane];
+#pragma unroll
+                    for (uint32_t w = 0; w < KW; ++w) au += s_red[KW + w][0][t * kWave + lane];
+                    ag *= row_scale<F>(c, row0g + 2u * t + h);
+                    au *= row_scale<F>(c, row0u + 2u * t + h);
+                    gated_put(go, tj, row0g + 2u * t + h, ag, au);
+                }
+            }
+        }
+        gated_tail<NW>(go, M);
+    } else if (wave == 0) {
         const uint32_t h = lane >> 4;
         float rs[8];
 #pragma unroll
@@ -400,13 +517,14 @@ inline uint32_t gemv_kw(uint32_t N) {
 }
 
 template <class F>
-int launch_body(const Operands& g, RadStream stream) {
+int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
     const Ctx c = ctx_of(g);
     const int8_t* x = (const int8_t*)g.a->data;
     const float* xs = (const float*)g.as->data;
     uint16_t* y = (uint16_t*)g.y->data;
     const uint32_t a_ld = (uint32_t)g.a_ld, sa_ld = (uint32_t)g.sa_ld;
+    const GatedOut gz = go ? *go : GatedOut{};
     int rc = RAD_E_SHAPE;
     /* The K-split is chosen by occupancy: the 64a sweep measured the GEMV short of waves at
      * N = 5120 (3.3 against the 13 a 110-VGPR kernel fits), so four waves a tile once the tiles
@@ -420,20 +538,33 @@ int launch_body(const Operands& g, RadStream stream) {
     if (M <= gemv_max<F>()) {
 #define R3DH_IQR_GV(mt_, kw_, vg_)                                                                \
         rc = gc.chain                                                                              \
-           ? R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, vg_, r4dchain>), dim3(N / 16u),      \
-                       dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)                         \
-           : R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, vg_, HaloUnchained>), dim3(N / 16u), \
-                       dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)
+           ? R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, vg_, false, r4dchain>), dim3(N / 16u), \
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld, gz)                     \
+           : R3DH_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, vg_, false, HaloUnchained>), dim3(N / 16u), \
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld, gz)
         /* The macro's `vg_` must be a literal (the attribute's argument is a template value). */
 #define R3DH_IQR_GV_VG(mt_, kw_)                                                                  \
         if (g.vgpr == 128) R3DH_IQR_GV(mt_, kw_, 128u);                                            \
         else if (g.vgpr == 192) R3DH_IQR_GV(mt_, kw_, 192u);                                       \
         else R3DH_IQR_GV(mt_, kw_, 0u)
+        /* The gated fold (gated_launch): a block a 32-row gate/up pair, twice the waves; the default
+         * register budget only. */
+#define R3DH_IQR_GG(kw_)                                                                          \
+        rc = gc.chain                                                                              \
+           ? R3DH_EMIT(stream, (iqr_gemv_kernel<F, 1u, kw_, 0u, true, r4dchain>), dim3(N / 32u),  \
+                       dim3(2u * kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld, gz)                \
+           : R3DH_EMIT(stream, (iqr_gemv_kernel<F, 1u, kw_, 0u, true, HaloUnchained>), dim3(N / 32u), \
+                       dim3(2u * kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld, gz)
+        if (go) {
+            if (M != 1u) return R3DH_NO(RAD_E_SHAPE);
+            if (kwsel == 4u) R3DH_IQR_GG(4u); else R3DH_IQR_GG(8u);
+        } else
         if (M == 1u) { if (kwsel == 4u) R3DH_IQR_GV_VG(1u, 4u); else if (kwsel == 8u) R3DH_IQR_GV_VG(1u, 8u); else R3DH_IQR_GV_VG(1u, 16u); }
         else if constexpr (gemv_max<F>() >= 2u) {
             const uint32_t kw2 = kwsel == 16u ? 8u : kwsel;
             if (kw2 == 4u) R3DH_IQR_GV_VG(2u, 4u); else R3DH_IQR_GV_VG(2u, 8u);
         }
+#undef R3DH_IQR_GG
 #undef R3DH_IQR_GV_VG
 #undef R3DH_IQR_GV
     } else {
@@ -450,11 +581,21 @@ int launch_body(const Operands& g, RadStream stream) {
         const dim3 grid(N / 16u, (M + 16u * nt - 1u) / (16u * nt));
 #define R3DH_IQR_T(kw_, nt_)                                                                      \
         rc = gc.chain                                                                              \
-           ? R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, r4dchain>), grid, dim3(kw_ * kWave),  \
-                       0, c, x, xs, y, N, M, a_ld, sa_ld)                                         \
-           : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, HaloUnchained>), grid,               \
-                       dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld)
+           ? R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, r4dchain>), grid, dim3(kw_ * kWave), \
+                       0, c, x, xs, y, N, M, a_ld, sa_ld, gz)                                     \
+           : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, HaloUnchained>), grid,        \
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gz)
 #define R3DH_IQR_TK(nt_) do { if (wide) R3DH_IQR_T(4u, nt_); else R3DH_IQR_T(8u, nt_); } while (0)
+#define R3DH_IQR_TG(kw_)                                                                          \
+        rc = gc.chain                                                                              \
+           ? R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, 1u, true, r4dchain>), dim3(N / 32u, 1),   \
+                       dim3(2u * kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gz)             \
+           : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, 1u, true, HaloUnchained>), dim3(N / 32u, 1), \
+                       dim3(2u * kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gz)
+        if (go) {
+            if (nt != 1u) return R3DH_NO(RAD_E_SHAPE);
+            if (wide) R3DH_IQR_TG(4u); else R3DH_IQR_TG(8u);
+        } else
         switch (nt) {
             case 1u: R3DH_IQR_TK(1u); break;
             case 2u: R3DH_IQR_TK(2u); break;
@@ -468,6 +609,7 @@ int launch_body(const Operands& g, RadStream stream) {
             case 7u: R3DH_IQR_T(4u, 7u); break;
             default: R3DH_IQR_T(4u, 8u); break;
         }
+#undef R3DH_IQR_TG
 #undef R3DH_IQR_TK
 #undef R3DH_IQR_T
     }
@@ -476,24 +618,58 @@ int launch_body(const Operands& g, RadStream stream) {
 
 /* ticket 105: R3D_T105 picks the load-major instantiation; the other is the one that always was. */
 template <class F>
-int launch_form(const Operands& g, RadStream stream) {
+int launch_form(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     if (load_major(ff))
-        return launch_body<FormT<F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, true>>(g, stream);
-    return launch_body<F>(g, stream);
+        return launch_body<FormT<F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, true>>(g, stream, go);
+    return launch_body<F>(g, stream, go);
 }
 
-int iqr_launch(const RadArgs* a, RadStream stream) {
+int iqr_launch(const RadArgs* a, RadStream stream, const GatedOut* go = nullptr) {
     Operands g{};
     int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     const uint32_t kw = kernel_word(g.word);
 #define R3DH_IQR_F(k, b, lv, l, lrb, sc)                                                          \
     if (kw == FormT<k, b, lv, l, lrb, sc>::word())                                                \
-        return launch_form<FormT<k, b, lv, l, lrb, sc>>(g, stream);
+        return launch_form<FormT<k, b, lv, l, lrb, sc>>(g, stream, go);
     R3DH_IQR_FORMS(R3DH_IQR_F)
 #undef R3DH_IQR_F
     return R3DH_NO(RAD_E_UNSUPPORTED);
+}
+
+/* R3D_T111: fold gated_had_quant_i8g into the gated IQR GEMM's epilogue, as libr4d does: one
+ * kernel, the gate and up row tiles in one 32-row block, silu in situ, and the last of a
+ * 128-column group's eight blocks rotating and quantising it. Unset or 0 = the two launches the
+ * row was wired as (r3dh_gated_quant.hip). Read once. R3D_T111=1 fuses M == 1; =2 also M <= 16. */
+inline int fused_gated_mode() {
+    static const int mode = [] { const char* p = std::getenv("R3D_T111"); return p && (p[0] == '1' || p[0] == '2') ? p[0] - '0' : 0; }();
+    return mode;
+}
+/* 1 fuses the one-token GEMV arm only (the tile arm measured 1-4 % slower, 2 fuses it too). */
+inline bool fused_gated(long long M) { return fused_gated_mode() >= 2 || (fused_gated_mode() == 1 && M == 1); }
+
+/* The gated fold's arrival counters, one per 128-column group (libr4d's cap). libr3d has no keyed
+ * allocator; this is r3d_gdn_tree_fold.hip's ru_conv_ctr pattern: one block per stream, zeroed once
+ * at first use (hipMemset + hipDeviceSynchronize: HIP's null-stream memset is not waited for by a
+ * non-blocking stream), and every group's last arriver resets its own counter to 0. One block a
+ * stream is enough because a stream orders its own launches; two launches sharing a block must
+ * never overlap, and here they cannot (one stream, the chained form keeps that order). */
+constexpr unsigned kIqrGatedCtr = 8192;
+std::mutex g_iqr_gated_mu;
+std::map<RadStream, unsigned int*> g_iqr_gated;
+unsigned int* iqr_gated_ctr(RadStream s) {
+    std::lock_guard<std::mutex> lk(g_iqr_gated_mu);
+    if (auto it = g_iqr_gated.find(s); it != g_iqr_gated.end()) return it->second;
+    void* p = nullptr;
+    if (hipMalloc(&p, (size_t)kIqrGatedCtr * sizeof(unsigned int)) != hipSuccess) return nullptr;
+    if (hipMemset(p, 0, (size_t)kIqrGatedCtr * sizeof(unsigned int)) != hipSuccess ||
+        hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(p);
+        return nullptr;
+    }
+    g_iqr_gated.emplace(s, (unsigned int*)p);
+    return (unsigned int*)p;
 }
 
 /* gemm_nt_q_gated at i8a8h over an IQR [2n, K] gate_up plane: [0] a [1] a_scale [2] b [3] b_scale
@@ -522,6 +698,25 @@ int gated_launch(const RadArgs* a, RadStream stream) {
     RadArgs g = *a;
     g.t = t;
     g.n_t = 5;
+    if (fused_gated(M) && M <= 16 && N / 2 / kBlock <= kIqrGatedCtr && r3dh_geti_or(a, "vgpr", 0) == 0) {
+        const char* act = r3dh_gets(a, "act");
+        unsigned int* cnt = (!act || 0 == std::strcmp(act, "silu")) ? iqr_gated_ctr(stream) : nullptr;
+        if (cnt && q->dtype == RAD_I8 && sc->dtype == RAD_F32 && (!yb || yb->dtype == RAD_BF16)) {
+            const long long qp = r3dh_row_pitch(q), sp = r3dh_row_pitch(sc), yp = yb ? r3dh_row_pitch(yb) : 0;
+            if (qp < 0 || sp < 0 || yp < 0) return R3DH_NO(RAD_E_STRIDE);
+            GatedOut go{};
+            go.H = (uint16_t*)a->scratch;
+            go.Q = (int8_t*)q->data;
+            go.S = (float*)sc->data;
+            go.Yb = yb ? (uint16_t*)yb->data : nullptr;
+            go.cnt = cnt;
+            go.n = (uint32_t)(N / 2);
+            go.q_ld = (uint32_t)qp;
+            go.s_ld = (uint32_t)sp;
+            go.y_ld = (uint32_t)yp;
+            return iqr_launch(&g, stream, &go);
+        }
+    }
     int rc = iqr_launch(&g, stream);
     if (rc != RAD_OK) return rc;
     RadTensor u[4] = { y, *q, *sc, RadTensor{} };
