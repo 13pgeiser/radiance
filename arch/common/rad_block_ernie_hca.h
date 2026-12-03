@@ -139,8 +139,8 @@ struct ErnieHca {
     rad_op op_q_norm_p_1 = 0, op_q_rope_1 = 0, op_attn_1 = 0, op_o_rope_1 = 0;
     rad_op op_vha_partial_1 = 0, op_vha_finish_1 = 0, op_part_ar_1 = 0, op_fill_1 = 0;
     bool   wo_bf16 = false;
-    rad_op op_wo_q = 0;
-    rad_op op_act_mul[kOGroups]{}, op_gate_hq[kOGroups]{};
+    rad_op op_wo_q = 0, op_gate_hq_all = 0;
+    rad_op op_act_mul[kOGroups]{};
 
     /* YaRN find_correction_dim for rotary_dim=64, original_max_position_embeddings=65536. */
     static void yarn_bounds(double theta, double* low_out, double* high_out) {
@@ -707,25 +707,7 @@ struct ErnieHca {
             wo_bf16 = wo_a[i].bf16;
             if ((!wo_a[i].bf16 && wo_a[i].i8 != wo_i8) || wo_a[i].w4 || wo_a[i].iqr || wo_a[i].ggml)
                 return RAD_E_DTYPE;
-            if (use_gate_hq) {
-                op_gate_hq[i] =
-                    c.calib_gated
-                        ? rw(b,
-                             RAD_OP(b, "gate_had_quant_i8g",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupOut),
-                                               RAD_INT("group", w.gated.g8),
-                                               RAD_STR("dtype", "bf16"), RAD_STR("act", "sigmoid")),
-                                    RAD_NOWEIGHTS),
-                             { w.gate, w.wo_tmp }, { w.gated.cq(), w.gated.cs(), w.gated.x })
-                        : rw(b,
-                             RAD_OP(b, "gate_had_quant_i8g",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupOut),
-                                               RAD_INT("group", w.gated.g8),
-                                               RAD_STR("dtype", "bf16"), RAD_STR("act", "sigmoid")),
-                                    RAD_NOWEIGHTS),
-                             { w.gate, w.wo_tmp }, { w.gated.cq(), w.gated.cs() });
-                if (!op_gate_hq[i]) return RAD_E_INVAL;
-            } else {
+            if (!use_gate_hq) {
                 op_act_mul[i] = rw(b,
                                    RAD_OP(b, "act_mul",
                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupOut),
@@ -735,6 +717,26 @@ struct ErnieHca {
                                    { w.gate, w.wo_tmp }, { w.gated.x });
                 if (!op_act_mul[i]) return RAD_E_INVAL;
             }
+        }
+        if (use_gate_hq) {
+            const auto mk_ghq = [&](bool with_x) {
+                const rad_op h = og_count > 1
+                    ? RAD_OP(b, "gate_had_quant_i8g",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_odim),
+                                        RAD_INT("group", w.gated.g8), RAD_STR("dtype", "bf16"),
+                                        RAD_STR("act", "sigmoid"), RAD_INT("x_groups", og_count)),
+                             RAD_NOWEIGHTS)
+                    : RAD_OP(b, "gate_had_quant_i8g",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_odim),
+                                        RAD_INT("group", w.gated.g8), RAD_STR("dtype", "bf16"),
+                                        RAD_STR("act", "sigmoid")),
+                             RAD_NOWEIGHTS);
+                return with_x
+                    ? rw(b, h, { w.gate, w.wo_tmp }, { w.gated.cq(), w.gated.cs(), w.gated.x })
+                    : rw(b, h, { w.gate, w.wo_tmp }, { w.gated.cq(), w.gated.cs() });
+            };
+            op_gate_hq_all = mk_ghq(c.calib_gated);
+            if (!op_gate_hq_all) return RAD_E_INVAL;
         }
         if (!use_gate_hq) RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, local_odim));
         RAD_ARCH_TRY(o_proj.declare(b, nm, g, nm.f("blk.%d.attn_output", l), kEmbd, local_odim,
@@ -927,31 +929,24 @@ struct ErnieHca {
                         RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws),
                         brow_slice(w.wo_tmp, i * T0, T, kOGroupOut), RAD_NONE, RAD_NONE);
         }
-        for (int i = 0; i < og_count; ++i) {
-            if (op_gate_hq[i]) {
-                const int64_t gg = w.gated.g8;
-                const int64_t ngs = kOGroupOut / gg;
-                if (c.calib_gated)
-                    RAD_ISSUE_N(ctx, op_gate_hq[i], T,
-                                bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
-                                brow_slice(w.wo_tmp, i * T0, T, kOGroupOut),
-                                bcol(w.gated.cq(), (int64_t)i * kOGroupOut, kOGroupOut, T),
-                                bcol(w.gated.cs(), (int64_t)i * ngs, ngs, T),
-                                bcol(w.gated.x, (int64_t)i * kOGroupOut, kOGroupOut, T));
-                else
-                    RAD_ISSUE_N(ctx, op_gate_hq[i], T,
-                                bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
-                                brow_slice(w.wo_tmp, i * T0, T, kOGroupOut),
-                                bcol(w.gated.cq(), (int64_t)i * kOGroupOut, kOGroupOut, T),
-                                bcol(w.gated.cs(), (int64_t)i * ngs, ngs, T));
-            } else {
+        if (op_gate_hq_all) {
+            if (c.calib_gated)
+                RAD_ISSUE_N(ctx, op_gate_hq_all, T, brows(w.gate, T),
+                            brows(w.wo_tmp, (int64_t)og_count * T), brows(w.gated.cq(), T),
+                            brows(w.gated.cs(), T), brows(w.gated.x, T));
+            else
+                RAD_ISSUE_N(ctx, op_gate_hq_all, T, brows(w.gate, T),
+                            brows(w.wo_tmp, (int64_t)og_count * T), brows(w.gated.cq(), T),
+                            brows(w.gated.cs(), T));
+        } else {
+            for (int i = 0; i < og_count; ++i) {
                 RAD_ISSUE_N(ctx, op_act_mul[i], T,
                             bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
                             brow_slice(w.wo_tmp, i * T0, T, kOGroupOut),
                             bcol(w.gated.x, (int64_t)i * kOGroupOut, kOGroupOut, T));
             }
+            gated_quant.step(ctx, T);
         }
-        if (!op_gate_hq[0]) gated_quant.step(ctx, T);
         o_proj.step(ctx, w.gated, w.out, T);
     }
 };

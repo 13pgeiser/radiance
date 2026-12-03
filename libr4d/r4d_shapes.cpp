@@ -2473,14 +2473,17 @@ extern "C" int r4d_shape_gate_quant_fp8(const RadParam* p, int n_p, int operand,
     const int64_t M = pi(p, n_p, "M");
     const int64_t n = pi(p, n_p, "n");
     const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP);
+    const int64_t xg = pi(p, n_p, "x_groups", 1);
     const uint32_t D = dt_act(p, n_p, "dtype");
     if (g != R4D_I8_GROUP && g != R4D_I8_GROUP_WIDE) return RAD_E_UNSUPPORTED;
+    if (xg < 1 || n % xg != 0 || (xg > 1 && (n / xg) % g != 0)) return RAD_E_UNSUPPORTED;
     /* A row is a (token, head) pair: `M` is tokens * n_head and `n` is head_dim, so the gate is a
      * fixed stride inside the [q|gate] projection and the scale plane lands where the out
-     * projection reads it. In the engine the gate is a column slice; described flat. */
+     * projection reads it. In the engine the gate is a column slice; described flat. With
+     * x_groups > 1, x holds x_groups stacked [M, n/x_groups] planes from parallel group GEMMs. */
     const RadOpdDesc l[] = {
         opd(D, M, n),
-        opd(D, M, n),
+        opd(D, xg * M, n / xg),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd(D, M, n),

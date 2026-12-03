@@ -361,7 +361,8 @@ __global__ __launch_bounds__(1024) void r4dchain_gated_quant(R4D_GQ_PARAMS) {
 // early.
 #define R4D_GTQ_PARAMS const uint16_t* __restrict__ g, const uint16_t* __restrict__ x,           \
     uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n,         \
-    uint32_t nkb, uint32_t g_ld, uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld
+    uint32_t nkb, uint32_t g_ld, uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,    \
+    uint32_t x_grp_cols, size_t x_grp_stride
 template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1>
 __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
     const uint32_t row = blockIdx.x;
@@ -381,11 +382,14 @@ __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
             for (int j = 0; j < 4; ++j) v[b][j] = 0.0f;
             // One branch for all four columns; see norm_quant_row.
             if (c0[b] < n) {
+                const uint32_t xg_id = x_grp_stride ? (c0[b] / x_grp_cols) : 0u;
+                const uint32_t xg_col = x_grp_stride ? (c0[b] - xg_id * x_grp_cols) : c0[b];
+                const uint16_t* __restrict__ xg = xr + (size_t)xg_id * x_grp_stride;
                 uint16_t gb[4], xb[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     gb[j] = gr[c0[b] + j];
-                    xb[j] = xr[c0[b] + j];
+                    xb[j] = xg[xg_col + j];
                 }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -414,12 +418,14 @@ __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
 }
 template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void gate_quant_fp8_kernel(R4D_GTQ_PARAMS) {
-    gate_quant_fp8_body<ACT, I8, ROT, SUB>(g, x, y, q, s, n, nkb, g_ld, x_ld, y_ld, q_ld, s_ld);
+    gate_quant_fp8_body<ACT, I8, ROT, SUB>(g, x, y, q, s, n, nkb, g_ld, x_ld, y_ld, q_ld, s_ld,
+                                           x_grp_cols, x_grp_stride);
 }
 template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void r4dchain_gate_quant(R4D_GTQ_PARAMS) {
     r4d_chain_wait_vec();
-    gate_quant_fp8_body<ACT, I8, ROT, SUB>(g, x, y, q, s, n, nkb, g_ld, x_ld, y_ld, q_ld, s_ld);
+    gate_quant_fp8_body<ACT, I8, ROT, SUB>(g, x, y, q, s, n, nkb, g_ld, x_ld, y_ld, q_ld, s_ld,
+                                           x_grp_cols, x_grp_stride);
     r4d_chain_done();
 }
 #undef R4D_GTQ_PARAMS
@@ -988,7 +994,8 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
 static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, int n, int mode,
                                int g_ld, int x_ld, int y_ld, int q_ld, int s_ld,
                                RadStream stream, bool i8 = false, bool rot = false,
-                               bool wide = false, bool chain = false) {
+                               bool wide = false, bool chain = false, int x_grp_cols = 0,
+                               size_t x_grp_stride = 0) {
     int emit_rc = RAD_OK;
     if (!g || !x || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
@@ -997,7 +1004,7 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     if (wide && (!rot || n % (2 * (int)kGroup))) return -3;
     if (mode < 0 || mode > 2) return -5;
     if (!g_ld) g_ld = n;
-    if (!x_ld) x_ld = n;
+    if (!x_ld) x_ld = x_grp_stride ? x_grp_cols : n;
     if (!y_ld) y_ld = n;
     if (!q_ld) q_ld = n;
     const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
@@ -1011,7 +1018,7 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr), 0, (const uint16_t*)g,                    \
              (const uint16_t*)x, (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n,             \
              (uint32_t)nkb, (uint32_t)g_ld, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)q_ld,     \
-             (uint32_t)s_ld)
+             (uint32_t)s_ld, (uint32_t)(x_grp_stride ? x_grp_cols : n), x_grp_stride)
 /* The rotated int8 forms (128, or IQ8R's 256), plain or chained; else the E4M3 or plain int8 one. */
 #define R4D_GTQ_I(a, I)                                                                         \
     emit_rc = wide ? (ch ? R4D_GTQ_K((r4dchain_gate_quant<a, true, true, 2u>))                  \
@@ -1339,24 +1346,31 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
     const long long grp = r4d_geti_or(a, "group", g0);
     const bool wide = rot && grp == R4D_I8_GROUP_WIDE;
     if (grp != g0 && !wide) return R4D_NO(RAD_E_SHAPE);
-    if (K <= 0 || r4d_numel(x) % K) return R4D_NO(RAD_E_SHAPE);
+    const long long x_groups = r4d_geti_or(a, "x_groups", 1);
+    if (x_groups < 1 || K <= 0 || K % x_groups) return R4D_NO(RAD_E_SHAPE);
+    const long long xk = K / x_groups;
+    if (x_groups > 1 && (xk % grp)) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(x) % K) return R4D_NO(RAD_E_SHAPE);
     const long long M = r4d_numel(x) / K;
     if (M <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (x_groups > 1 && (x->rank != 2 || x->shape[0] != x_groups * M || x->shape[1] != xk))
+        return R4D_NO(RAD_E_SHAPE);
     const long long nkb = (K + grp - 1) / grp;
     if (r4d_numel(g) < M * K) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(q) < M * K || r4d_numel(sc) < M * nkb) return R4D_NO(RAD_E_SHAPE);
     if (y && r4d_numel(y) < M * K) return R4D_NO(RAD_E_SHAPE);
-    const long long gp = tq_pitch(g, K), xp = tq_pitch(x, K);
+    const long long gp = tq_pitch(g, K), xp = tq_pitch(x, xk);
     const long long qp = tq_pitch(q, K), sp = tq_pitch(sc, nkb);
     const long long yp = y ? tq_pitch(y, K) : 0;
     if (gp < 0 || xp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 1);                 /* sigmoid: gated attention */
     if (mode < 0 || mode > 2) return R4D_NO(RAD_E_UNSUPPORTED);
+    const size_t x_grp_stride = x_groups > 1 ? (size_t)M * (size_t)xp : 0;
     const int e = gate_quant_fp8_emit(r4d_addr(g), r4d_addr(x), y ? r4d_addr(y) : 0,
                                       r4d_addr(q), r4d_addr(sc), (int)M, (int)K, mode,
                                       (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,
                                       q->dtype == RAD_I8, rot, wide,
-                                      r4d_geti_or(a, "chain", 0) != 0);
+                                      r4d_geti_or(a, "chain", 0) != 0, (int)xk, x_grp_stride);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 

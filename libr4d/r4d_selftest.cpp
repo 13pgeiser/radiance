@@ -19083,6 +19083,72 @@ static void gate_had_case(const Plugin& pl, int64_t M, int64_t n) {
     ok(nm, same, same ? "" : "codes, scales or product differ");
 }
 
+static void gate_had_grouped_case(const Plugin& pl, int64_t M, int64_t xk, int64_t xg,
+                                  int64_t group) {
+    if (!sel("gate_had_quant_i8g")) return;
+    const int64_t n = xk * xg, nkb = n / group, xkb = xk / group;
+    char nm[128];
+    std::snprintf(nm, sizeof nm, "gate_had_quant_i8g x_groups=%lld matches split calls, M=%lld n=%lld",
+                  (long long)xg, (long long)M, (long long)n);
+    const RadKernelInfo* rh = find(pl, "gate_had_quant_i8g");
+    if (!rh) { ok(nm, false, "row absent"); return; }
+    uint32_t z = 0x7654321u + (uint32_t)(M * 13 + n);
+    auto rnd = [&](float span) {
+        z = z * 1664525u + 1013904223u;
+        return ((float)(z >> 8) / 16777216.0f * 2.0f - 1.0f) * span;
+    };
+    std::vector<uint16_t> hg((size_t)(M * n)), hx((size_t)(xg * M * xk));
+    for (auto& v : hg) v = h_to_bf16(rnd(6.0f));
+    for (auto& v : hx) v = h_to_bf16(rnd(3.0f));
+    void* d_g = dalloc(hg.size() * 2);
+    void* d_x = dalloc(hx.size() * 2);
+    void* d_q = dalloc((size_t)(M * n));
+    void* d_s = dalloc((size_t)(M * nkb) * 4);
+    void* d_y = dalloc((size_t)(M * n) * 2);
+    void* d_q2 = dalloc((size_t)(M * n));
+    void* d_s2 = dalloc((size_t)(M * nkb) * 4);
+    void* d_y2 = dalloc((size_t)(M * n) * 2);
+    if (!d_g || !d_x || !d_q || !d_s || !d_y || !d_q2 || !d_s2 || !d_y2) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_g, hg.data(), hg.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice);
+    auto run = [&](std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        const int rc = rh->launch(&a, (RadStream)nullptr);
+        return rc != RAD_OK ? rc : (st_stream_sync(nullptr) != hipSuccess ? -1000 : RAD_OK);
+    };
+    int e = run({ T(d_g, RAD_BF16, { M, n }), T(d_x, RAD_BF16, { xg * M, xk }),
+                  T(d_q, RAD_I8, { M, n }), T(d_s, RAD_F32, { M, nkb }),
+                  T(d_y, RAD_BF16, { M, n }) },
+                { PI("M", M), PI("n", n), PI("group", group), PS("dtype", "bf16"),
+                  PS("act", "sigmoid"), PI("x_groups", xg) });
+    for (int64_t i = 0; i < xg && e == RAD_OK; ++i) {
+        RadTensor tg = T((uint8_t*)d_g + i * xk * 2, RAD_BF16, { M, xk }); tg.stride[0] = n;
+        RadTensor tx = T((uint8_t*)d_x + i * M * xk * 2, RAD_BF16, { M, xk });
+        RadTensor tq = T((uint8_t*)d_q2 + i * xk, RAD_I8, { M, xk }); tq.stride[0] = n;
+        RadTensor ts = T((uint8_t*)d_s2 + i * xkb * 4, RAD_F32, { M, xkb }); ts.stride[0] = nkb;
+        RadTensor ty = T((uint8_t*)d_y2 + i * xk * 2, RAD_BF16, { M, xk }); ty.stride[0] = n;
+        e = run({ tg, tx, tq, ts, ty },
+                { PI("M", M), PI("n", xk), PI("group", group), PS("dtype", "bf16"),
+                  PS("act", "sigmoid") });
+    }
+    if (e != RAD_OK) { ok(nm, false, "rc " + std::to_string(e)); return; }
+    auto fetch = [](void* d, size_t b) {
+        std::vector<uint8_t> h(b);
+        st_memcpy(h.data(), d, b, hipMemcpyDeviceToHost);
+        return h;
+    };
+    const bool same = fetch(d_q, (size_t)(M * n)) == fetch(d_q2, (size_t)(M * n)) &&
+                      fetch(d_s, (size_t)(M * nkb) * 4) == fetch(d_s2, (size_t)(M * nkb) * 4) &&
+                      fetch(d_y, (size_t)(M * n) * 2) == fetch(d_y2, (size_t)(M * n) * 2);
+    ok(nm, same, same ? "" : "grouped codes, scales or product differ");
+}
+
 /* The V4 trunk's IQR planes for an [N, K] weight: a 2^16-state computed trellis of B-bit codes in
  * 256-row runs, one f32 scale a row (each its own, 7 significant bits), a power of two a 128-K block,
  * fwht128; random codes from `z`. */
@@ -41008,6 +41074,8 @@ static void device_phase(const Plugin& pl) {
 
     gate_had_case(pl, 37, 256);
     gate_had_case(pl, 4, 128);
+    gate_had_grouped_case(pl, 8, 1024, 4, 256);
+    gate_had_grouped_case(pl, 17, 1024, 8, 256);
     /* The fused quantisers are checked against the kernels they replace, gated on their own
      * rows. */
     if (sel("rmsnorm_quant_fp8") || sel("gated_quant_fp8") || sel("gate_quant_fp8") ||

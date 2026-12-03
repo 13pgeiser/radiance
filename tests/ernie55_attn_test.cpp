@@ -276,10 +276,17 @@ TEST(ernie_hca_declares_yarn_caches_grouped_wo_and_raw_used) {
     const RecIssue& attn_issue = ctx.issues[(size_t)ia];
     REQUIRE_EQ(attn_issue.opd.size(), (size_t)10);
     CHECK_EQ(attn_issue.opd[5].kind, RAD_OPK_RAW);
-    int n_wo_q = 0;
-    for (size_t i = (size_t)ia + 1; i < ops.size() && ops[i] != "swiglu_clamped"; ++i)
+    int n_wo_q = 0, n_gate_hq = 0;
+    for (size_t i = (size_t)ia + 1; i < ops.size() && ops[i] != "swiglu_clamped"; ++i) {
         n_wo_q += (ops[i] == "had_quant_act_i8g");
+        n_gate_hq += (ops[i] == "gate_had_quant_i8g");
+    }
     CHECK_EQ(n_wo_q, 1);
+    CHECK_EQ(n_gate_hq, 1);
+    CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 1);
+    const RecOp* ghq = find_op(b, "gate_had_quant_i8g");
+    REQUIRE(ghq != nullptr);
+    CHECK_EQ(pint(ghq, "x_groups"), 8);
 }
 
 TEST(ernie_hca_supports_ratio_zero_swa_fallback_and_refuses_bad_config) {

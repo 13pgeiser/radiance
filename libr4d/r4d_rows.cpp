@@ -1911,11 +1911,12 @@ static const RadOperandSpec oGemmNtQGated[] = {
  * (token, head) pair, so both sources are a fixed stride apart and the scale plane lands where the
  * out projection reads it. */
 static const RadParamSpec pGateQuantFp8[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "M",        RAD_P_INT, RAD_REQUIRED },
+    { "n",        RAD_P_INT, RAD_REQUIRED },
+    { "group",    RAD_P_INT, RAD_REQUIRED },
+    { "dtype",    RAD_P_STR, RAD_REQUIRED },
     P_STRO("act"),
+    P_INTO("x_groups"),
 };
 static const RadOperandSpec oGateQuantFp8[] = {
     { "gate",     RAD_OPD_IN,  0 },

@@ -193,10 +193,14 @@ TEST(ernie55_declares_43_layers_iq8r_trunk_mxfp4_experts_replicated_kv_and_head_
         CHECK_EQ(n_fp8a8, 0);
 
         /* Trunk quantisers are had_quant_act_i8g / gated_had_quant_i8g / gate_had_quant_i8g (256);
-         * quant_act_fp8 is ONLY per-32 ue8m0 MXFP8 for routed experts (2 per MoE layer = 84). */
-        CHECK(count_op(b, "had_quant_act_i8g") + count_op(b, "gated_had_quant_i8g") +
-              count_op(b, "gate_had_quant_i8g") > 200);
-        CHECK(count_op(b, "gate_had_quant_i8g") > 0);
+         * quant_act_fp8 is ONLY per-32 ue8m0 MXFP8 for routed experts (2 per MoE layer = 84).
+         * 37 had_quant_act_i8g (HCA wo_a) + 43 gated_had_quant_i8g + 43 gate_had_quant_i8g
+         * (1 coalesced per HCA layer + 6 DSA, plus 6 DSA M==1 aliases at TP3). */
+        const int64_t want_ghq = world == 3 ? 49 : 43;
+        CHECK_EQ(count_op(b, "had_quant_act_i8g") + count_op(b, "gated_had_quant_i8g") +
+                     count_op(b, "gate_had_quant_i8g"),
+                 80 + want_ghq);
+        CHECK_EQ(count_op(b, "gate_had_quant_i8g"), want_ghq);
         CHECK_EQ(count_op(b, "quant_act_fp8"), 84);
         for (const RecOp& o : b.ops) {
             if (o.op == "quant_act_fp8") {
