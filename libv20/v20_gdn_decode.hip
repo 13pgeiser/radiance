@@ -106,6 +106,7 @@ static uint32_t* get_conv_ctr(RadStream stream, const void* out) {
     return p;
 }
 
+
 /* ================================================================== device helpers */
 
 __device__ __forceinline__ int32_t ldg_i32(const int32_t* p) {
@@ -443,10 +444,19 @@ struct RuConvArgs {
     const int32_t*  cidx;
     int64_t         ci_stride;
     uint32_t*       ctr;
+    const int32_t*  par;
 };
 
-template <int CV, int NORM>
+__device__ __forceinline__ int ru_tree_parent(const int32_t* par, int bos, int t) {
+    if (t <= 0) return -1;
+    const int p = par ? ldg_i32(par + bos + t) : -2;
+    return (p < -1 || p >= t) ? (t - 1) : p;
+}
+
+template <int CV, int NORM, int TREE = 0>
 struct RuSmem {
+    static constexpr int kTmax = (TREE == 8) ? 8 : kRuTmax;
+    static constexpr int kCvt  = (TREE == 8) ? 8 : (TREE ? kRuTmax : kCuMaxT);
     float    sq[kGdnK];
     float    sk[kGdnK];
     float    sg_cur;
@@ -456,16 +466,30 @@ struct RuSmem {
     float    wmax[kRuWaves];
     uint32_t pair;
     int      cvlast;
-    uint16_t srot[NORM == 3 ? kRotB : 1][NORM == 3 ? kGdnV : 1];
-    uint16_t cvq[CV ? kCuMaxT * kGdnK : 1];
-    uint16_t cvk[CV ? kCuMaxT * kGdnK : 1];
-    uint16_t cvv[CV ? kCuMaxT * kGdnV : 1];
-    uint16_t cvh[CV ? (kGdnConvS - 1 + kCuMaxT) * 256 : 1];
-    float    sab[CV ? 2 * kCuMaxT : 1];
-    uint16_t szg[CV ? kCuMaxT * kGdnV : 1];
+    uint16_t srot[(NORM == 3 && !TREE) ? kRotB : 1][(NORM == 3 && !TREE) ? kGdnV : 1];
+    uint16_t cvq[CV ? kCvt * kGdnK : 1];
+    uint16_t cvk[CV ? kCvt * kGdnK : 1];
+    uint16_t cvv[CV ? kCvt * kGdnV : 1];
+    uint16_t cvh[CV ? (kGdnConvS - 1 + kCvt) * 256 : 1];
+    float    sab[CV ? 2 * kCvt : 1];
+    uint16_t szg[CV ? kCvt * kGdnV : 1];
+    /* Tree-verify low-rank Gram & ancestor workspace (1 element when TREE == 0). */
+    int32_t  spar[TREE ? kTmax : 1];
+    float    sgkk[TREE ? kTmax * kTmax : 1];
+    float    sgkq[TREE ? kTmax * kTmax : 1];
+    float    sks[TREE ? kTmax : 1];
+    float    sqs[TREE ? kTmax : 1];
+    float    sg[TREE ? kTmax : 1];
+    float    sbt[TREE ? kTmax : 1];
+    float    seg[TREE ? kTmax : 1];
+    float    scp[TREE ? kTmax : 1];
+    float    su[TREE ? kTmax * kGdnV : 1];
+    float    son[TREE ? kTmax * kGdnV : 1];
+    float    swq[TREE ? kTmax * kRuWaves : 1];
+    float    swm[TREE ? kTmax * kRuWaves : 1];
 };
 
-template <int ABF16, int NORM, int ANC, int SDT, int CV>
+template <int ABF16, int NORM, int ANC, int SDT, int CV, int TREE = 0>
 __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
     const uint16_t* __restrict__ q,
     const uint16_t* __restrict__ k,
@@ -487,8 +511,11 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
     const float* __restrict__ nw, float neps, int nact,
     int H, int Hg, float scale, float l2_eps, float sp_thr,
     RuConvArgs cv) {
+    static_assert(!TREE || (CV != 0 && ANC != 0), "TREE requires fused conv (CV) and anchor state");
+    constexpr int kTmax = (TREE == 8) ? 8 : kRuTmax;
+    constexpr int kCvt  = (TREE == 8) ? 8 : (TREE ? kRuTmax : kCuMaxT);
     using ST = typename RuStateType<SDT>::T;
-    __shared__ RuSmem<CV, NORM> s;
+    __shared__ RuSmem<CV, NORM, TREE> s;
 
     const int n    = (int)blockIdx.x;
     const int hv   = (int)blockIdx.y;
@@ -508,7 +535,7 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
     /* Uniform early exits BEFORE any state/conv_state writes or arrival counters. */
     if (empty && !ANC) return;
     if constexpr (CV != 0) {
-        if (!empty && T > kCuMaxT) return;
+        if (!empty && T > kCvt) return;
     }
 
     const int nacc = naccept ? ldg_i32(naccept + n) : 1;
@@ -599,6 +626,14 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
         for (int g_ = 0; g_ < 4; ++g_) {
             ru_store8<SDT>(dst + g_ * 32 + seg * 8, &h[g_ * 8]);
         }
+        if constexpr (TREE) {
+            if (!empty && tid == 0) {
+#pragma unroll
+                for (int t = 0; t < kTmax; ++t) {
+                    if (t < T) s.spar[t] = ru_tree_parent(cv.par, bos, t);
+                }
+            }
+        }
         __syncthreads();
         if (tid == 0) {
             fb0[kRuMarkOff] = (ST)1.0f;
@@ -643,13 +678,6 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
             }
             const float bs = gdn_load_bias(cv.b, cv.b_f32, (size_t)ch);
 
-            uint16_t cx[kCuMaxT];
-#pragma unroll
-            for (int t = 0; t < kCuMaxT; ++t) {
-                cx[t] = (t < T) ? (uint16_t)ldg_u16(xr + (size_t)t * (size_t)cv.xpitch + (size_t)ch)
-                                : 0u;
-            }
-
             uint16_t* sp = cv.cs + (size_t)cslot * (size_t)cv.cs_seq + (size_t)ch * (size_t)cv.cs_dim;
             if (tid < 256) spa = sp;
 
@@ -662,37 +690,92 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
                 win[i]   = bf16_to_f32(raw);
             }
 
+            if constexpr (TREE) {
+                float hw[kGdnConvS];
 #pragma unroll
-            for (int t = 0; t < kCuMaxT; ++t) {
-                if (t < T) {
-                    win[kGdnConvW - 1] = bf16_to_f32(cx[t]);
+                for (int i = 0; i < kGdnConvS; ++i) hw[i] = win[i];
+#pragma unroll 1
+                for (int t = 0; t < T; ++t) {
+                    const uint16_t cxt = (uint16_t)ldg_u16(xr + (size_t)t * (size_t)cv.xpitch + (size_t)ch);
+                    win[kGdnConvW - 1] = bf16_to_f32(cxt);
+                    int anc_t = s.spar[t], used_h = 0;
+#pragma unroll
+                    for (int i = 1; i <= kGdnConvS; ++i) {
+                        const uint16_t raw = (anc_t >= 0)
+                            ? (uint16_t)ldg_u16(xr + (size_t)anc_t * (size_t)cv.xpitch + (size_t)ch)
+                            : 0u;
+                        float hv_ = hw[kGdnConvS - 1];
+#pragma unroll
+                        for (int j = 1; j < kGdnConvS; ++j) hv_ = (used_h == j) ? hw[kGdnConvS - 1 - j] : hv_;
+                        win[kGdnConvW - 1 - i] = (anc_t >= 0) ? bf16_to_f32(raw) : hv_;
+                        if (anc_t >= 0) anc_t = s.spar[anc_t]; else ++used_h;
+                    }
                     float acc = bs;
 #pragma unroll
                     for (int i = 0; i < kGdnConvW; ++i) acc += wt[i] * win[i];
                     cv_dst[t * kGdnK] = f32_to_bf16(gdn_silu(acc));
-#pragma unroll
-                    for (int i = 0; i < kGdnConvW - 1; ++i) win[i] = win[i + 1];
                 }
-            }
-
-            if (tid < 256) {
+                if (tid < 256) {
 #pragma unroll
-                for (int i = 1; i < kGdnConvS; ++i) s.cvh[(i - 1) * 256 + tid] = chist[i];
+                    for (int i = 1; i < kGdnConvS; ++i) s.cvh[(i - 1) * 256 + tid] = chist[i];
+#pragma unroll 1
+                    for (int t = 0; t < T; ++t) {
+                        s.cvh[(kGdnConvS - 1 + t) * 256 + tid] =
+                            (uint16_t)ldg_u16(xr + (size_t)t * (size_t)cv.xpitch + (size_t)ch);
+                    }
+                } else {
+                    constexpr int kNh = kGdnConvW - 2;
 #pragma unroll
-                for (int t = 0; t < kCuMaxT; ++t) {
-                    if (t < T) s.cvh[(kGdnConvS - 1 + t) * 256 + tid] = cx[t];
+                    for (int i = 0; i < kNh; ++i) {
+                        if (i < cv.state_len_max) sp[(size_t)i * (size_t)cv.cs_tok] = chist[i + 1];
+                    }
+#pragma unroll 1
+                    for (int t = 0; t < T; ++t) {
+                        const int idx = t + kNh;
+                        if (idx < cv.state_len_max) {
+                            sp[(size_t)idx * (size_t)cv.cs_tok] =
+                                (uint16_t)ldg_u16(xr + (size_t)t * (size_t)cv.xpitch + (size_t)ch);
+                        }
+                    }
                 }
             } else {
-                /* V channels are exclusively owned by this V-head -> rewrite immediately. */
-                constexpr int kNh = kGdnConvW - 2;
+                uint16_t cx[kCvt];
 #pragma unroll
-                for (int i = 0; i < kNh; ++i) {
-                    if (i < cv.state_len_max) sp[(size_t)i * (size_t)cv.cs_tok] = chist[i + 1];
+                for (int t = 0; t < kCvt; ++t) {
+                    cx[t] = (t < T) ? (uint16_t)ldg_u16(xr + (size_t)t * (size_t)cv.xpitch + (size_t)ch)
+                                    : 0u;
                 }
 #pragma unroll
-                for (int t = 0; t < kCuMaxT; ++t) {
-                    const int idx = t + kNh;
-                    if (t < T && idx < cv.state_len_max) sp[(size_t)idx * (size_t)cv.cs_tok] = cx[t];
+                for (int t = 0; t < kCvt; ++t) {
+                    if (t < T) {
+                        win[kGdnConvW - 1] = bf16_to_f32(cx[t]);
+                        float acc = bs;
+#pragma unroll
+                        for (int i = 0; i < kGdnConvW; ++i) acc += wt[i] * win[i];
+                        cv_dst[t * kGdnK] = f32_to_bf16(gdn_silu(acc));
+#pragma unroll
+                        for (int i = 0; i < kGdnConvW - 1; ++i) win[i] = win[i + 1];
+                    }
+                }
+                if (tid < 256) {
+#pragma unroll
+                    for (int i = 1; i < kGdnConvS; ++i) s.cvh[(i - 1) * 256 + tid] = chist[i];
+#pragma unroll
+                    for (int t = 0; t < kCvt; ++t) {
+                        if (t < T) s.cvh[(kGdnConvS - 1 + t) * 256 + tid] = cx[t];
+                    }
+                } else {
+                    /* V channels are exclusively owned by this V-head -> rewrite immediately. */
+                    constexpr int kNh = kGdnConvW - 2;
+#pragma unroll
+                    for (int i = 0; i < kNh; ++i) {
+                        if (i < cv.state_len_max) sp[(size_t)i * (size_t)cv.cs_tok] = chist[i + 1];
+                    }
+#pragma unroll
+                    for (int t = 0; t < kCvt; ++t) {
+                        const int idx = t + kNh;
+                        if (t < T && idx < cv.state_len_max) sp[(size_t)idx * (size_t)cv.cs_tok] = cx[t];
+                    }
                 }
             }
         } else {
@@ -704,7 +787,7 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
             }
             if (zg) {
 #pragma unroll
-                for (int t = 0; t < kCuMaxT; ++t) {
+                for (int t = 0; t < kCvt; ++t) {
                     if (t < T) {
                         s.szg[t * kGdnV + lt] = (uint16_t)ldg_u16(
                             zg + (size_t)(bos + t) * (size_t)zg_pitch + (size_t)hv * (size_t)kGdnV + (size_t)lt);
@@ -722,8 +805,277 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
 
     const float alog = expf(a_log_h);
 
-    /* ---- Main recurrent token loop ---- */
-    for (int t = 0; t < T; ++t) {
+    /* ---- Tree-verify low-rank path (TREE != 0) ---- */
+    if constexpr (TREE) {
+        /* Gram pass:
+         *   - kTmax == 8 : 4 threads per (gi, gj) pair (tid in [0, 256)) -> 4x faster dot_lds!
+         *   - kTmax == 16: 1 thread  per (gi, gj) pair (tid in [0, 256)).
+         *   - tid in [256, 256+T) computes gates in parallel. */
+        constexpr int kTshift = (kTmax == 8) ? 3 : 4;
+        const int gidx  = (kTmax == 8) ? (tid >> 2) : tid;
+        const int gseg  = (kTmax == 8) ? (tid & 3)  : 0;
+        const int gi    = gidx >> kTshift;
+        const int gj    = gidx & (kTmax - 1);
+        const bool gpair = (tid < 256) && (gidx < kTmax * kTmax) && (gi < T) && (gj < T);
+        bool g_anc = false;
+        if (gpair) {
+            if (gi == gj) {
+                g_anc = true;
+            } else if (gi < gj) {
+                for (int b = s.spar[gj], n_ = 0; b >= 0 && n_ < kTmax; b = s.spar[b], ++n_) {
+                    if (b == gi) { g_anc = true; break; }
+                }
+            }
+        }
+        auto dot_lds_part = [](const uint16_t* a_, const uint16_t* b_, int e0, int e1) -> float {
+            float acc = 0.0f;
+#pragma unroll
+            for (int e = e0; e < e1; e += 8) {
+                const uint4 wa = *(const uint4*)(a_ + e);
+                const uint4 wb = *(const uint4*)(b_ + e);
+                const uint16_t* pa = (const uint16_t*)&wa;
+                const uint16_t* pb = (const uint16_t*)&wb;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) acc += bf16_to_f32(pa[d]) * bf16_to_f32(pb[d]);
+            }
+            return acc;
+        };
+        if constexpr (kTmax == 8) {
+            const int e0 = gseg * 32;
+            const int e1 = e0 + 32;
+            float akk = 0.0f, akq = 0.0f, aqq = 0.0f;
+            if (g_anc) {
+                akk = dot_lds_part(s.cvk + gi * kGdnK, s.cvk + gj * kGdnK, e0, e1);
+                akq = dot_lds_part(s.cvk + gi * kGdnK, s.cvq + gj * kGdnK, e0, e1);
+                if (gi == gj) aqq = dot_lds_part(s.cvq + gj * kGdnK, s.cvq + gj * kGdnK, e0, e1);
+            }
+            akk = v20_xor_sum<4>(akk);
+            akq = v20_xor_sum<4>(akq);
+            aqq = v20_xor_sum<4>(aqq);
+            if (gseg == 0 && gpair) {
+                if (g_anc) {
+                    s.sgkk[gidx] = akk;
+                    s.sgkq[gidx] = akq;
+                    if (gi == gj) {
+                        s.sks[gi] = 1.0f / sqrtf(akk + l2_eps);
+                        s.sqs[gi] = (1.0f / sqrtf(aqq + l2_eps)) * scale;
+                    }
+                } else {
+                    s.sgkk[gidx] = 0.0f;
+                    s.sgkq[gidx] = 0.0f;
+                }
+            }
+        } else {
+            if (g_anc) {
+                const float akk = dot_lds_part(s.cvk + gi * kGdnK, s.cvk + gj * kGdnK, 0, kGdnK);
+                s.sgkk[gidx] = akk;
+                s.sgkq[gidx] = dot_lds_part(s.cvk + gi * kGdnK, s.cvq + gj * kGdnK, 0, kGdnK);
+                if (gi == gj) {
+                    s.sks[gi] = 1.0f / sqrtf(akk + l2_eps);
+                    s.sqs[gi] = (1.0f / sqrtf(dot_lds_part(s.cvq + gj * kGdnK, s.cvq + gj * kGdnK, 0, kGdnK) + l2_eps)) * scale;
+                }
+            } else if (gpair) {
+                s.sgkk[gidx] = 0.0f;
+                s.sgkq[gidx] = 0.0f;
+            }
+        }
+        if (tid >= 256 && tid < 256 + T) {
+            const int gt = tid - 256;
+            const float gv = -alog * gdn_softplus(s.sab[gt] + dtb, sp_thr);
+            s.sg[gt]  = gv;
+            s.seg[gt] = expf(gv);
+            s.sbt[gt] = gdn_sigmoid(s.sab[T + gt]);
+        }
+        __syncthreads();
+
+        if (g_anc && gseg == 0) {
+            float acc = 0.0f;
+            for (int b = s.spar[gj], n_ = 0; b >= 0 && n_ < kTmax; b = s.spar[b], ++n_) {
+                if (b == gi) break;
+                acc += s.sg[b];
+            }
+            if (gi == gj) {
+                s.scp[gj] = expf(acc);
+                s.sgkq[gidx] = s.sgkq[gidx] * s.sks[gj] * s.sqs[gj];
+            } else {
+                const float c = expf(acc) * s.sks[gi];
+                s.sgkk[gidx] = c * s.sgkk[gidx] * s.sks[gj];
+                s.sgkq[gidx] = c * s.sgkq[gidx] * s.sqs[gj];
+            }
+        }
+        __syncthreads();
+
+        /* Pass 1: every row's u, anchor replay factors, pre-norm output, and wave sum-of-squares. */
+        for (int t = 0; t < T; ++t) {
+            float s0k = 0.0f, s0q = 0.0f;
+#pragma unroll
+            for (int g_ = 0; g_ < 4; ++g_) {
+                const int kb = g_ * 32 + seg * 8;
+                const uint4 wk = *(const uint4*)(s.cvk + t * kGdnK + kb);
+                const uint4 wq = *(const uint4*)(s.cvq + t * kGdnK + kb);
+                const uint16_t* pk = (const uint16_t*)&wk;
+                const uint16_t* pq = (const uint16_t*)&wq;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float hj = h[g_ * 8 + e];
+                    s0k = fmaf(hj, bf16_to_f32(pk[e]), s0k);
+                    s0q = fmaf(hj, bf16_to_f32(pq[e]), s0q);
+                }
+            }
+            s0k = v20_xor_sum<4>(s0k);
+            s0q = v20_xor_sum<4>(s0q);
+
+            const float ks = s.sks[t], qs = s.sqs[t];
+            const float gv = s.sg[t],  bt = s.sbt[t], eg = s.seg[t], cp = s.scp[t];
+            float spk = cp * (s0k * ks);
+            float spq = cp * (s0q * qs);
+            for (int a = s.spar[t], n_ = 0; a >= 0 && n_ < kTmax; a = s.spar[a], ++n_) {
+                const float ua = s.su[a * kGdnV + row];
+                spk += ua * s.sgkk[a * kTmax + t];
+                spq += ua * s.sgkq[a * kTmax + t];
+            }
+            const float vraw = bf16_to_f32(s.cvv[t * kGdnV + row]);
+            const float u    = (vraw - eg * spk) * bt;
+            const float on   = eg * spq + u * s.sgkq[t * (kTmax + 1)];
+            if (seg == 0) {
+                s.su[t * kGdnV + row]  = u;
+                s.son[t * kGdnV + row] = on;
+            }
+
+            ST* f  = fb  + (size_t)t * (size_t)kRuFstr;
+            ST* f0 = fb0 + (size_t)t * (size_t)kRuFstr;
+            ST* f2 = fb2 + (size_t)t * (size_t)kRuFstr;
+            if ((row & 31) == 0) {
+#pragma unroll
+                for (int g_ = 0; g_ < 4; ++g_) {
+                    const int kb = g_ * 32 + seg * 8;
+                    float kn[8];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) kn[e] = bf16_to_f32(s.cvk[t * kGdnK + kb + e]) * ks;
+                    const size_t koff = (size_t)grp * (size_t)kGdnK + (size_t)kb;
+                    ru_store8<SDT>(f + koff, kn);
+                    if (dup_f) {
+                        ru_store8<SDT>(f0 + koff, kn);
+                        ru_store8<SDT>(f2 + koff, kn);
+                    }
+                }
+                if (seg == 0) {
+                    const size_t goff = (size_t)(4 * kGdnK + kGdnV + 2 * grp);
+                    f[goff]     = (ST)gv;
+                    f[goff + 1] = (ST)bt;
+                    if (dup_f) {
+                        f0[goff]     = (ST)gv;
+                        f0[goff + 1] = (ST)bt;
+                        f2[goff]     = (ST)gv;
+                        f2[goff + 1] = (ST)bt;
+                    }
+                }
+            }
+            if (seg == 0) {
+                const size_t voff = (size_t)(4 * kGdnK + row);
+                f[voff] = (ST)vraw;
+                if (dup_f) {
+                    f0[voff] = (ST)vraw;
+                    f2[voff] = (ST)vraw;
+                }
+            }
+
+            float ss = (seg == 0) ? (on * on) : 0.0f;
+            ss = wave_sum(ss);
+            if (lane == 0) s.swq[t * kRuWaves + wave] = ss;
+        }
+        __syncthreads();
+
+        /* Pass 2: gated RMSNorm + bf16 store (+ 4x parallel across seg=0..3 when NORM >= 3). */
+        if constexpr (NORM >= 3) {
+            for (int t = seg; t < T; t += 4) {
+                const int tok = bos + t;
+                float tot = s.swq[t * kRuWaves + 0] + s.swq[t * kRuWaves + 1]
+                          + s.swq[t * kRuWaves + 2] + s.swq[t * kRuWaves + 3]
+                          + s.swq[t * kRuWaves + 4] + s.swq[t * kRuWaves + 5]
+                          + s.swq[t * kRuWaves + 6] + s.swq[t * kRuWaves + 7];
+                const float sc = 1.0f / sqrtf(tot * (1.0f / (float)kGdnV) + neps);
+                float on = s.son[t * kGdnV + row] * sc * nwr;
+                if (zg) on *= gdn_act(bf16_to_f32(s.szg[t * kGdnV + row]), nact);
+                const uint16_t ob = f32_to_bf16(on);
+                o[((size_t)tok * (size_t)H + (size_t)hv) * (size_t)kGdnV + (size_t)row] = ob;
+                s.son[t * kGdnV + row] = bf16_to_f32(ob);
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const int tok = bos + t;
+                float tot = s.swq[t * kRuWaves + 0] + s.swq[t * kRuWaves + 1]
+                          + s.swq[t * kRuWaves + 2] + s.swq[t * kRuWaves + 3]
+                          + s.swq[t * kRuWaves + 4] + s.swq[t * kRuWaves + 5]
+                          + s.swq[t * kRuWaves + 6] + s.swq[t * kRuWaves + 7];
+                const float sc = 1.0f / sqrtf(tot * (1.0f / (float)kGdnV) + neps);
+                float on = s.son[t * kGdnV + row] * sc * nwr;
+                if (zg) on *= gdn_act(bf16_to_f32(s.szg[t * kGdnV + row]), nact);
+                const uint16_t ob = f32_to_bf16(on);
+                const float ov    = bf16_to_f32(ob);
+                if (seg == 0) {
+                    o[((size_t)tok * (size_t)H + (size_t)hv) * (size_t)kGdnV + (size_t)row] = ob;
+                    s.son[t * kGdnV + row] = ov;
+                }
+                if (oq) {
+                    float mv = (seg == 0) ? fabsf(ov) : 0.0f;
+                    mv = wave_max(mv);
+                    if (lane == 0) s.swm[t * kRuWaves + wave] = mv;
+                }
+            }
+        }
+
+        /* Pass 3: quant epilogue (NORM 3 FWHT-128 i8, or NORM 1/2; NORM 4 runs shared tail). */
+        if constexpr (NORM != 4) {
+            if (oq) {
+                __syncthreads();
+                if constexpr (NORM == 3) {
+                    for (int t = wave; t < T; t += kRuWaves) {
+                        const int tok = bos + t;
+                        float rv[2] = {
+                            s.son[t * kGdnV + 2 * lane + 0],
+                            s.son[t * kGdnV + 2 * lane + 1]
+                        };
+                        v20_fwht128_wave64(rv, lane);
+                        float m = wave_max(fmaxf(fabsf(rv[0]), fabsf(rv[1])));
+                        const float qs = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 1.0f;
+                        if (lane == 0) os[(size_t)tok * (size_t)os_ld + (size_t)hv] = qs;
+                        const float inv = 1.0f / qs;
+                        int8_t* dst = (int8_t*)oq + (size_t)tok * (size_t)oq_pitch
+                                    + (size_t)hv * (size_t)kGdnV + (size_t)(2 * lane);
+                        dst[0] = f32_to_i8_sym_rtne(rv[0] * inv);
+                        dst[1] = f32_to_i8_sym_rtne(rv[1] * inv);
+                    }
+                } else if constexpr (NORM == 1 || NORM == 2) {
+                    for (int t = 0; t < T; ++t) {
+                        const int tok = bos + t;
+                        const float m01 = fmaxf(fmaxf(s.swm[t * kRuWaves + 0], s.swm[t * kRuWaves + 1]),
+                                                fmaxf(s.swm[t * kRuWaves + 2], s.swm[t * kRuWaves + 3]));
+                        const float m23 = fmaxf(fmaxf(s.swm[t * kRuWaves + 4], s.swm[t * kRuWaves + 5]),
+                                                fmaxf(s.swm[t * kRuWaves + 6], s.swm[t * kRuWaves + 7]));
+                        const float amax = fmaxf(m01, m23);
+                        const float top  = (NORM == 2) ? 127.0f : 448.0f;
+                        const float qs   = (amax > 0.0f) ? (amax * (1.0f / top)) : 1.0f;
+                        if (tid == 0) os[(size_t)tok * (size_t)os_ld + (size_t)hv] = qs;
+                        if (seg == 0) {
+                            const float ov  = s.son[t * kGdnV + row];
+                            const float inv = 1.0f / qs;
+                            const size_t qoff = (size_t)tok * (size_t)oq_pitch
+                                              + (size_t)hv * (size_t)kGdnV + (size_t)row;
+                            if constexpr (NORM == 2) {
+                                ((int8_t*)oq)[qoff] = f32_to_i8_sym_rtne(ov * inv);
+                            } else {
+                                oq[qoff] = f32_to_e4m3_rtne(ov * inv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---- Main recurrent token loop (chain path) ---- */
+    for (int t = 0; t < (TREE ? 0 : T); ++t) {
         const int tok = bos + t;
 
         /* Step 1: Wave 0 L2-norms q (* scale), Wave 1 L2-norms k, thread 128 computes g/eg/bt. */
@@ -1008,12 +1360,328 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
                 }
             }
 #pragma unroll
-            for (int t = 0; t < kCuMaxT; ++t) {
+            for (int t = 0; t < kCvt; ++t) {
                 const int idx = t + kNh;
                 if (t < T && idx < cv.state_len_max) {
                     spa[(size_t)idx * (size_t)cv.cs_tok] = s.cvh[(kNh + t) * 256 + tid];
                 }
             }
+        }
+    }
+}
+
+
+
+/* Helper: pack/unpack 2 fp16 values inside one uint32_t using native gfx906 half2 ops (0 scratch). */
+__device__ __forceinline__ float2 f16x2_to_f32x2(uint32_t pk) {
+    union { uint32_t u; _Float16 h[2]; } x{ pk };
+    return make_float2((float)x.h[0], (float)x.h[1]);
+}
+__device__ __forceinline__ uint32_t f32x2_to_f16x2(float a, float b) {
+    union { uint32_t u; _Float16 h[2]; } x;
+    x.h[0] = (_Float16)a;
+    x.h[1] = (_Float16)b;
+    return x.u;
+}
+__device__ __forceinline__ float dot_u4_sk(uint4 v, float eg, const float* sk) {
+    float2 p0 = f16x2_to_f32x2(v.x);
+    float2 p1 = f16x2_to_f32x2(v.y);
+    float2 p2 = f16x2_to_f32x2(v.z);
+    float2 p3 = f16x2_to_f32x2(v.w);
+    float d = 0.0f;
+    d = __builtin_fmaf(p0.x * eg, sk[0], d); d = __builtin_fmaf(p0.y * eg, sk[1], d);
+    d = __builtin_fmaf(p1.x * eg, sk[2], d); d = __builtin_fmaf(p1.y * eg, sk[3], d);
+    d = __builtin_fmaf(p2.x * eg, sk[4], d); d = __builtin_fmaf(p2.y * eg, sk[5], d);
+    d = __builtin_fmaf(p3.x * eg, sk[6], d); d = __builtin_fmaf(p3.y * eg, sk[7], d);
+    return d;
+}
+__device__ __forceinline__ uint4 upd_out_u4(uint4 v, float eg, float u, const float* sk, const float* sq, float& ov) {
+    float2 p0 = f16x2_to_f32x2(v.x);
+    float2 p1 = f16x2_to_f32x2(v.y);
+    float2 p2 = f16x2_to_f32x2(v.z);
+    float2 p3 = f16x2_to_f32x2(v.w);
+    float h0 = __builtin_fmaf(u, sk[0], p0.x * eg), h1 = __builtin_fmaf(u, sk[1], p0.y * eg);
+    float h2 = __builtin_fmaf(u, sk[2], p1.x * eg), h3 = __builtin_fmaf(u, sk[3], p1.y * eg);
+    float h4 = __builtin_fmaf(u, sk[4], p2.x * eg), h5 = __builtin_fmaf(u, sk[5], p2.y * eg);
+    float h6 = __builtin_fmaf(u, sk[6], p3.x * eg), h7 = __builtin_fmaf(u, sk[7], p3.y * eg);
+    ov = __builtin_fmaf(h0, sq[0], ov); ov = __builtin_fmaf(h1, sq[1], ov);
+    ov = __builtin_fmaf(h2, sq[2], ov); ov = __builtin_fmaf(h3, sq[3], ov);
+    ov = __builtin_fmaf(h4, sq[4], ov); ov = __builtin_fmaf(h5, sq[5], ov);
+    ov = __builtin_fmaf(h6, sq[6], ov); ov = __builtin_fmaf(h7, sq[7], ov);
+    return make_uint4(f32x2_to_f16x2(h0, h1), f32x2_to_f16x2(h2, h3),
+                      f32x2_to_f16x2(h4, h5), f32x2_to_f16x2(h6, h7));
+}
+
+/* Dedicated 0-spill V20_WAVES(2) (2 blocks/CU = 16 waves/CU on gfx906) fast kernel for the hot
+ * decode path (SDT == 1 FP16 state, NORM == 3 gated RMSNorm + FWHT-128 i8, CV in {1,2}, TREE == 0). */
+template <int ABF16, int CV>
+__global__ __launch_bounds__(kRuThr) V20_WAVES(2) void gdn_conv_recurrent_fast_f16_kernel(
+    const void* __restrict__ av, int64_t a_stride,
+    const void* __restrict__ bv, int64_t b_stride,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    _Float16* __restrict__ state,
+    int64_t st_slot, int64_t st_head,
+    uint16_t* __restrict__ o,
+    uint8_t* __restrict__ oq,
+    float* __restrict__ os,
+    int64_t oq_pitch, int64_t os_ld,
+    const int32_t* __restrict__ cu,
+    const int32_t* __restrict__ sidx, int64_t sidx_stride, int sidx_cols,
+    const int32_t* __restrict__ naccept,
+    const uint16_t* __restrict__ zg, int64_t zg_pitch,
+    const float* __restrict__ nw, float neps, int nact,
+    int H, int Hg, float scale, float l2_eps, float sp_thr,
+    RuConvArgs cv) {
+    struct FastSmem {
+        float    sq[kGdnK];
+        float    sk[kGdnK];
+        float    wsum[kRuWaves];
+        float    sg_cur, seg_cur, sbt_cur;
+        uint16_t srot[kRotB][kGdnV];
+        uint16_t cvq[kCuMaxT * kGdnK];
+        uint16_t cvk[kCuMaxT * kGdnK];
+        uint16_t cvv[kCuMaxT * kGdnV];
+        uint16_t cvh[(kGdnConvS - 1 + kCuMaxT) * 256];
+        float    sab[2 * kCuMaxT];
+        uint16_t szg[kCuMaxT * kGdnV];
+        int      cvlast;
+        uint32_t arrived;
+        int      si;
+    };
+    __shared__ FastSmem s;
+
+    const int n    = (int)blockIdx.x;
+    const int hv   = (int)blockIdx.y;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wave = tid / kWave;
+    const int row  = tid >> 2;
+    const int seg  = tid & 3;
+    const int G    = H / Hg;
+    const int hk   = hv / G;
+
+    const int bos   = ldg_i32(cu + n);
+    const int T     = ldg_i32(cu + n + 1) - bos;
+    const bool empty = (T <= 0);
+    if (empty || T > kCuMaxT) return;
+
+    const int nacc = naccept ? ldg_i32(naccept + n) : 1;
+
+    if (tid == 0) {
+        s.arrived = 0u;
+        const int rd  = (nacc > 0) ? (nacc - 1) : 0;
+        const int col = (rd < sidx_cols) ? rd : (sidx_cols - 1);
+        s.si = sidx ? ldg_i32(sidx + (size_t)n * (size_t)sidx_stride + (size_t)col) : n;
+    }
+    __syncthreads();
+    if (s.si < 0) return;
+
+    int cslot = 0;
+    if (!empty) {
+        cslot = cv.cidx ? ldg_i32(cv.cidx + (size_t)n * (size_t)cv.ci_stride) : n;
+        if (cslot < 0) return;
+    }
+
+    /* 1. Conv prologue FIRST (zero state VGPRs live!) */
+    if (!empty) {
+        using CWT = typename std::conditional<CV == 2, float, uint16_t>::type;
+        const CWT* const cw = (const CWT*)cv.w;
+        const int off = naccept ? (nacc - 1) : 0;
+        const uint16_t* const xr = cv.x + (size_t)bos * (size_t)cv.xpitch;
+
+        if (tid < 384) {
+            int ch;
+            uint16_t* cv_dst;
+            if (tid < 128)      { ch = hk * kGdnK + tid;                 cv_dst = s.cvq + tid; }
+            else if (tid < 256) { ch = (Hg + hk) * kGdnK + (tid - 128);  cv_dst = s.cvk + (tid - 128); }
+            else                { ch = 2 * Hg * kGdnK + hv * kGdnV + (tid - 256); cv_dst = s.cvv + (tid - 256); }
+
+            const float wt0 = gdn_load_tap<CWT>(cw, (size_t)ch * 4 + 0);
+            const float wt1 = gdn_load_tap<CWT>(cw, (size_t)ch * 4 + 1);
+            const float wt2 = gdn_load_tap<CWT>(cw, (size_t)ch * 4 + 2);
+            const float wt3 = gdn_load_tap<CWT>(cw, (size_t)ch * 4 + 3);
+            const float bs  = gdn_load_bias(cv.b, cv.b_f32, (size_t)ch);
+
+            uint16_t* sp = cv.cs + (size_t)cslot * (size_t)cv.cs_seq + (size_t)ch * (size_t)cv.cs_dim;
+            const uint16_t h0 = (uint16_t)ldg_u16(sp + (size_t)(off + 0) * (size_t)cv.cs_tok);
+            const uint16_t h1 = (uint16_t)ldg_u16(sp + (size_t)(off + 1) * (size_t)cv.cs_tok);
+            const uint16_t h2 = (uint16_t)ldg_u16(sp + (size_t)(off + 2) * (size_t)cv.cs_tok);
+            float w0 = bf16_to_f32(h0), w1 = bf16_to_f32(h1), w2 = bf16_to_f32(h2);
+
+            if (tid < 256) {
+                s.cvh[0 * 256 + tid] = h1;
+                s.cvh[1 * 256 + tid] = h2;
+            } else {
+                if (0 < cv.state_len_max) sp[(size_t)0 * (size_t)cv.cs_tok] = h1;
+                if (1 < cv.state_len_max) sp[(size_t)1 * (size_t)cv.cs_tok] = h2;
+            }
+#pragma unroll 1
+            for (int t = 0; t < T; ++t) {
+                const uint16_t cxt = (uint16_t)ldg_u16(xr + (size_t)t * (size_t)cv.xpitch + (size_t)ch);
+                const float w3 = bf16_to_f32(cxt);
+                const float acc = bs + wt0 * w0 + wt1 * w1 + wt2 * w2 + wt3 * w3;
+                cv_dst[t * kGdnK] = f32_to_bf16(gdn_silu(acc));
+                w0 = w1; w1 = w2; w2 = w3;
+                if (tid < 256) s.cvh[(2 + t) * 256 + tid] = cxt;
+                else if (2 + t < cv.state_len_max) sp[(size_t)(2 + t) * (size_t)cv.cs_tok] = cxt;
+            }
+        } else {
+            const int lt = tid - 384;
+            if (lt < 2 * T) {
+                s.sab[lt] = (lt < T)
+                    ? gdn_load_ab<ABF16>(av, (size_t)(bos + lt) * (size_t)a_stride + (size_t)hv)
+                    : gdn_load_ab<ABF16>(bv, (size_t)(bos + lt - T) * (size_t)b_stride + (size_t)hv);
+            }
+            if (zg) {
+#pragma unroll 1
+                for (int t = 0; t < T; ++t) {
+                    s.szg[t * kGdnV + lt] = (uint16_t)ldg_u16(
+                        zg + (size_t)(bos + t) * (size_t)zg_pitch + (size_t)hv * (size_t)kGdnV + (size_t)lt);
+                }
+            }
+        }
+    }
+
+    /* 2. Issue HBM2 state loads into 4 scalar uint4s (16 VGPRs, 0 scratch!) BEFORE barrier! */
+    uint4 hr0, hr1, hr2, hr3;
+    {
+        const _Float16* hp = state + (size_t)s.si * (size_t)st_slot + (size_t)hv * (size_t)st_head
+                           + (size_t)row * (size_t)kGdnK + (size_t)(seg * 8);
+        hr0 = *(const uint4*)(hp + 0);
+        hr1 = *(const uint4*)(hp + 32);
+        hr2 = *(const uint4*)(hp + 64);
+        hr3 = *(const uint4*)(hp + 96);
+    }
+    __syncthreads();
+    /* Signal arrival AFTER __syncthreads() so all 4 waves (tid 0..255) have finished reading old
+     * Q/K conv history from cv.cs before any sibling V-head can overwrite cv.cs. */
+    if (!empty && G > 1 && tid == 0) {
+        s.arrived = __hip_atomic_fetch_add(cv.ctr + (size_t)n * (size_t)Hg + (size_t)hk,
+                                           1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    }
+
+    const float alog = expf(ldg_f32(A_log + hv));
+    const float dtb  = ldg_f32(dt_bias + hv);
+    const float nwr  = nw ? ldg_f32(nw + row) : 1.0f;
+
+    /* 4. Main recurrent token loop */
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        const int tok = bos + t;
+        if (wave == 0) {
+            const uint16_t* qp = s.cvq + t * kGdnK + lane * 2;
+            const float q0 = bf16_to_f32(qp[0]);
+            const float q1 = bf16_to_f32(qp[1]);
+            const float sq = wave_sum(q0 * q0 + q1 * q1);
+            const float qs = (1.0f / sqrtf(sq + l2_eps)) * scale;
+            s.sq[lane * 2 + 0] = q0 * qs;
+            s.sq[lane * 2 + 1] = q1 * qs;
+        } else if (wave == 1) {
+            const uint16_t* kp = s.cvk + t * kGdnK + lane * 2;
+            const float k0 = bf16_to_f32(kp[0]);
+            const float k1 = bf16_to_f32(kp[1]);
+            const float sk = wave_sum(k0 * k0 + k1 * k1);
+            const float ks = 1.0f / sqrtf(sk + l2_eps);
+            s.sk[lane * 2 + 0] = k0 * ks;
+            s.sk[lane * 2 + 1] = k1 * ks;
+        } else if (tid == 128) {
+            const float ra = s.sab[t];
+            const float rb = s.sab[T + t];
+            const float g_ = -alog * gdn_softplus(ra + dtb, sp_thr);
+            s.sg_cur  = g_;
+            s.seg_cur = expf(g_);
+            s.sbt_cur = gdn_sigmoid(rb);
+        }
+        __syncthreads();
+
+        const float eg = s.seg_cur;
+        const float bt = s.sbt_cur;
+        const float* skp = s.sk + seg * 8;
+        const float* sqp = s.sq + seg * 8;
+        float dot = dot_u4_sk(hr0, eg, skp + 0)  + dot_u4_sk(hr1, eg, skp + 32)
+                  + dot_u4_sk(hr2, eg, skp + 64) + dot_u4_sk(hr3, eg, skp + 96);
+        dot = v20_xor_sum<4>(dot);
+        const float vraw = bf16_to_f32(s.cvv[t * kGdnV + row]);
+        const float u = (vraw - dot) * bt;
+
+        float ov = 0.0f;
+        hr0 = upd_out_u4(hr0, eg, u, skp + 0,  sqp + 0,  ov);
+        hr1 = upd_out_u4(hr1, eg, u, skp + 32, sqp + 32, ov);
+        hr2 = upd_out_u4(hr2, eg, u, skp + 64, sqp + 64, ov);
+        hr3 = upd_out_u4(hr3, eg, u, skp + 96, sqp + 96, ov);
+        ov = v20_xor_sum<4>(ov);
+
+        {
+            const int col = (t < sidx_cols) ? t : (sidx_cols - 1);
+            const int so  = sidx ? ldg_i32(sidx + (size_t)n * (size_t)sidx_stride + (size_t)col) : n;
+            if (so >= 0) {
+                _Float16* dst = state + (size_t)so * (size_t)st_slot + (size_t)hv * (size_t)st_head
+                              + (size_t)row * (size_t)kGdnK + (size_t)(seg * 8);
+                *(uint4*)(dst + 0)  = hr0;
+                *(uint4*)(dst + 32) = hr1;
+                *(uint4*)(dst + 64) = hr2;
+                *(uint4*)(dst + 96) = hr3;
+            }
+        }
+
+        const float sq_o = wave_sum((seg == 0) ? (ov * ov) : 0.0f);
+        if (lane == 0) s.wsum[wave] = sq_o;
+        __syncthreads();
+        const float tot = s.wsum[0] + s.wsum[1] + s.wsum[2] + s.wsum[3]
+                        + s.wsum[4] + s.wsum[5] + s.wsum[6] + s.wsum[7];
+        float on = ov * rsqrtf(tot * (1.0f / (float)kGdnV) + neps) * nwr;
+        if (zg) on *= gdn_act(bf16_to_f32(s.szg[t * kGdnV + row]), nact);
+        const uint16_t ob = f32_to_bf16(on);
+        if (seg == 0) o[((size_t)tok * (size_t)H + (size_t)hv) * (size_t)kGdnV + (size_t)row] = ob;
+
+        if (oq) {
+            const int tb = t & (kRotB - 1);
+            if (seg == 0) s.srot[tb][row] = ob;
+            if (tb == kRotB - 1 || t == T - 1) {
+                __syncthreads();
+                if (wave <= tb) {
+                    const int rtok = tok - tb + wave;
+                    float rv[2] = {
+                        bf16_to_f32(s.srot[wave][2 * lane + 0]),
+                        bf16_to_f32(s.srot[wave][2 * lane + 1])
+                    };
+                    v20_fwht128_wave64(rv, lane);
+                    float m = wave_max(fmaxf(fabsf(rv[0]), fabsf(rv[1])));
+                    const float qs = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 1.0f;
+                    if (lane == 0) os[(size_t)rtok * (size_t)os_ld + (size_t)hv] = qs;
+                    const float inv = 1.0f / qs;
+                    int8_t* dst = (int8_t*)oq + (size_t)rtok * (size_t)oq_pitch
+                                + (size_t)hv * (size_t)kGdnV + (size_t)(2 * lane);
+                    dst[0] = f32_to_i8_sym_rtne(rv[0] * inv);
+                    dst[1] = f32_to_i8_sym_rtne(rv[1] * inv);
+                }
+                if (t + 1 < T) __syncthreads();
+            }
+        } else if (t + 1 < T) {
+            __syncthreads();
+        }
+    }
+
+    if (G > 1) {
+        if (tid == 0) {
+            s.cvlast = (s.arrived == (uint32_t)(G - 1)) ? 1 : 0;
+            if (s.cvlast) {
+                __hip_atomic_store(cv.ctr + (size_t)n * (size_t)Hg + (size_t)hk,
+                                   0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        __syncthreads();
+        if (!s.cvlast) return;
+    }
+    if (tid < 256) {
+        const int ch = (tid < 128) ? (hk * kGdnK + tid) : ((Hg + hk) * kGdnK + (tid - 128));
+        uint16_t* spa = cv.cs + (size_t)cslot * (size_t)cv.cs_seq + (size_t)ch * (size_t)cv.cs_dim;
+        if (0 < cv.state_len_max) spa[(size_t)0 * (size_t)cv.cs_tok] = s.cvh[0 * 256 + tid];
+        if (1 < cv.state_len_max) spa[(size_t)1 * (size_t)cv.cs_tok] = s.cvh[1 * 256 + tid];
+#pragma unroll 1
+        for (int t = 0; t < T; ++t) {
+            if (2 + t < cv.state_len_max) spa[(size_t)(2 + t) * (size_t)cv.cs_tok] = s.cvh[(2 + t) * 256 + tid];
         }
     }
 }
@@ -1086,6 +1754,24 @@ static int launch_conv_recurrent(
     const dim3 grid((uint32_t)N, (uint32_t)H);
     const dim3 blk((uint32_t)kRuThr);
 
+    if (state_fp16 && norm_mode == 3 && !anc) {
+#define V20_CRF_LAUNCH(AB, CVC)                                                                    \
+        hipLaunchKernelGGL((gdn_conv_recurrent_fast_f16_kernel<AB, CVC>), grid, blk, 0, hs,        \
+                           av, a_stride, bv, b_stride,                                             \
+                           (const float*)alog, (const float*)dtb,                                  \
+                           (_Float16*)state, st_slot, st_head,                                     \
+                           (uint16_t*)o, (uint8_t*)oq, (float*)os, oq_pitch, os_ld,                \
+                           (const int32_t*)cu, (const int32_t*)sidx, sidx_stride, sidx_cols,       \
+                           (const int32_t*)nacc, (const uint16_t*)zg, zg_pitch,                    \
+                           (const float*)nw, neps, nact, H, Hg, scale, l2_eps, sp_thr, cv)
+#define V20_CRF_AB(CVC) do { if (ab_is_bf16) V20_CRF_LAUNCH(1, CVC); else V20_CRF_LAUNCH(0, CVC); } while (0)
+        if (w_f32) V20_CRF_AB(2);
+        else       V20_CRF_AB(1);
+#undef V20_CRF_AB
+#undef V20_CRF_LAUNCH
+        return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
+    }
+
 #define V20_CR_LAUNCH(AB, NM, ANCC, SDTC, CVC)                                                     \
     hipLaunchKernelGGL((gdn_recurrent_update_kernel<AB, NM, ANCC, SDTC, CVC>), grid, blk, 0, hs,   \
                        nullptr, nullptr, nullptr,                                                  \
@@ -1130,14 +1816,45 @@ static int launch_conv_recurrent(
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
 }
 
-/* Shared ABI entry point for gdn_conv_recurrent_update and gdn_conv_recurrent_update_had. */
+static int launch_conv_recurrent_tree(
+    const RuConvArgs& cv, bool w_f32,
+    const void* av, int64_t a_stride, const void* bv, int64_t b_stride, int ab_is_bf16,
+    const void* alog, const void* dtb,
+    void* state, int64_t st_slot, int64_t st_head,
+    void* o, void* oq, void* os, int64_t oq_pitch, int64_t os_ld,
+    const void* cu, const void* sidx, int64_t sidx_stride, int sidx_cols,
+    const void* nacc, const void* zg, int64_t zg_pitch, const void* nw,
+    float neps, int nact, int N, int H, int Hg,
+    float scale, float l2_eps, float sp_thr, int state_fp16, int norm_mode, bool tree_t8,
+    hipStream_t hs) {
+    const dim3 grid((uint32_t)N, (uint32_t)H);
+    const dim3 blk((uint32_t)kRuThr);
+
+#define V20_CRT_LAUNCH(AB, NM, SDTC, CVC, TT)                                                          hipLaunchKernelGGL((gdn_recurrent_update_kernel<AB, NM, 1, SDTC, CVC, TT>), grid, blk, 0, hs,                         nullptr, nullptr, nullptr,                                                                         av, a_stride, bv, b_stride,                                                                        (const float*)alog, (const float*)dtb,                                                             (RuStateType<SDTC>::T*)state, st_slot, st_head,                                                    (uint16_t*)o, (uint8_t*)oq, (float*)os, oq_pitch, os_ld,                                           (const int32_t*)cu, (const int32_t*)sidx, sidx_stride, sidx_cols,                                  (const int32_t*)nacc, (const uint16_t*)zg, zg_pitch,                                               (const float*)nw, neps, nact, H, Hg, scale, l2_eps, sp_thr, cv)
+#define V20_CRT_TT(AB, NM, SDTC, CVC)                                                                  do {                                                                                                   if (tree_t8) V20_CRT_LAUNCH(AB, NM, SDTC, CVC, 8);                                                 else         V20_CRT_LAUNCH(AB, NM, SDTC, CVC, 16);                                            } while (0)
+#define V20_CRT_NM(AB, SDTC, CVC)                                                                      do {                                                                                                   if (norm_mode == 4)      V20_CRT_TT(AB, 4, SDTC, CVC);                                             else if (norm_mode == 3) V20_CRT_TT(AB, 3, SDTC, CVC);                                             else if (norm_mode == 2) V20_CRT_TT(AB, 2, SDTC, CVC);                                             else                     V20_CRT_TT(AB, 1, SDTC, CVC);                                         } while (0)
+#define V20_CRT_AB(SDTC, CVC)                                                                          do {                                                                                                   if (ab_is_bf16) V20_CRT_NM(1, SDTC, CVC);                                                          else            V20_CRT_NM(0, SDTC, CVC);                                                      } while (0)
+#define V20_CRT_SDT(CVC)                                                                               do {                                                                                                   if (state_fp16) V20_CRT_AB(1, CVC);                                                                else            V20_CRT_AB(0, CVC);                                                            } while (0)
+
+    if (w_f32) V20_CRT_SDT(2);
+    else       V20_CRT_SDT(1);
+
+#undef V20_CRT_SDT
+#undef V20_CRT_AB
+#undef V20_CRT_NM
+#undef V20_CRT_TT
+#undef V20_CRT_LAUNCH
+    return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
+}
+
+/* Shared ABI entry point for gdn_conv_recurrent_update[_had][_tree]. */
 enum {
     OPD_CR_X = 0, OPD_CR_CW, OPD_CR_CB, OPD_CR_CSTATE, OPD_CR_CIDX, OPD_CR_A, OPD_CR_B,
     OPD_CR_ALOG, OPD_CR_DTB, OPD_CR_STATE, OPD_CR_SIDX, OPD_CR_NACC, OPD_CR_CU, OPD_CR_Z,
-    OPD_CR_NORMW, OPD_CR_O, OPD_CR_OQ, OPD_CR_OS
+    OPD_CR_NORMW, OPD_CR_O, OPD_CR_OQ, OPD_CR_OS, OPD_CR_PAR
 };
 
-static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream stream, bool had) {
+static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream stream, bool had, bool tree) {
     const RadTensor* x     = v20_opt(a, OPD_CR_X);
     const RadTensor* cw    = v20_opt(a, OPD_CR_CW);
     const RadTensor* cb    = v20_opt(a, OPD_CR_CB);
@@ -1198,7 +1915,7 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream stream, bool had
     if (v20_geti_or(a, "conv_width", kGdnConvW) != kGdnConvW) return V20_NO(RAD_E_UNSUPPORTED);
     const long long mql = cst->shape[2] - (kGdnConvW - 2);
     if (mql < 1) return V20_NO(RAD_E_SHAPE);
-    if (mql > kCuMaxT) return V20_NO(RAD_E_UNSUPPORTED);
+    if (mql > (tree ? kRuTmax : kCuMaxT)) return V20_NO(RAD_E_UNSUPPORTED);
 
     const long long xpitch = v20_row_pitch(x);
     if (xpitch < 0) return V20_NO(RAD_E_STRIDE);
@@ -1274,11 +1991,33 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream stream, bool had
     cv.cs_dim        = (int64_t)cst->stride[1];
     cv.cs_tok        = (int64_t)cst->stride[2];
     cv.state_len_max = (int)cst->shape[2];
+    const RadTensor* par = tree ? v20_opt(a, OPD_CR_PAR) : nullptr;
+    if (tree) {
+        if (!anc) return V20_NO(RAD_E_UNSUPPORTED);
+        if (!par) return V20_NO(RAD_E_INVAL);
+        if (par->dtype != RAD_I32 || !v20_contig(par)) return V20_NO(RAD_E_DTYPE);
+        if (v20_numel(par) < x->shape[0]) return V20_NO(RAD_E_SHAPE);
+    }
+
     cv.cidx          = (const int32_t*)cidx->data;
     cv.ci_stride     = (int64_t)cidx->stride[0];
     cv.ctr           = ctr;
+    cv.par           = par ? (const int32_t*)par->data : nullptr;
 
     const int norm_mode = wide ? 4 : (had ? 3 : ((oq && v20_is_i8(oq)) ? 2 : 1));
+    if (tree) {
+        return launch_conv_recurrent_tree(
+            cv, v20_is_f32(cw) != 0,
+            ta->data, (int64_t)a_stride, tb->data, (int64_t)b_stride, ab_is_bf16,
+            alog->data, dtb->data,
+            state->data, (int64_t)st_slot, (int64_t)st_head,
+            o->data, oq ? oq->data : nullptr, os ? os->data : nullptr,
+            (int64_t)oq_pitch, (int64_t)os_ld,
+            cu->data, sidx->data, (int64_t)sidx->stride[0], sidx_cols,
+            nacc ? nacc->data : nullptr, z->data, (int64_t)z_pitch, nw->data,
+            neps, nact, N, (int)H, (int)Hg, scale, l2_eps, thr,
+            v20_is_f16(state) ? 1 : 0, norm_mode, (mql <= 8 || x->shape[0] <= 8), (hipStream_t)stream);
+    }
     return launch_conv_recurrent(
         cv, v20_is_f32(cw) != 0,
         ta->data, (int64_t)a_stride, tb->data, (int64_t)b_stride, ab_is_bf16,
@@ -1512,9 +2251,17 @@ extern "C" int v20_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream) 
 /* ------------------------------------------------------------------ fused conv + recurrent */
 
 extern "C" int v20_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream stream) {
-    return gdn_conv_recurrent_entry(a, stream, false);
+    return gdn_conv_recurrent_entry(a, stream, false, false);
 }
 
 extern "C" int v20_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream stream) {
-    return gdn_conv_recurrent_entry(a, stream, true);
+    return gdn_conv_recurrent_entry(a, stream, true, false);
+}
+
+extern "C" int v20_rad_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStream stream) {
+    return gdn_conv_recurrent_entry(a, stream, false, true);
+}
+
+extern "C" int v20_rad_gdn_conv_recurrent_update_had_tree(const RadArgs* a, RadStream stream) {
+    return gdn_conv_recurrent_entry(a, stream, true, true);
 }

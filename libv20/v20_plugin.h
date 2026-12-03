@@ -95,6 +95,8 @@ int v20_rad_gdn_conv_update(const RadArgs*, RadStream);
 int v20_rad_gdn_recurrent_update(const RadArgs*, RadStream);
 int v20_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
 int v20_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
+int v20_rad_gdn_conv_recurrent_update_tree(const RadArgs*, RadStream);
+int v20_rad_gdn_conv_recurrent_update_had_tree(const RadArgs*, RadStream);
 
 /* --- Activation quantisation & GEMM / logits (v20_quant_i8.hip, v20_gemm_*.hip, v20_vocab_bf16.hip, v20_logits_i8.hip) --- */
 int v20_rad_quant_act_i8(const RadArgs*, RadStream);

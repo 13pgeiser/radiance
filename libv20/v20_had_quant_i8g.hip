@@ -203,7 +203,89 @@ __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
     float*    __restrict__ sr = s + (size_t)row * s_ld;
 
-    /* Pass 1: optional residual add (bf16 rounded and stored) + sum of squares. */
+    /* Fast single-read register-cached path for standard hidden sizes (ngrp in 2..4*kHalves,
+     * i.e. n <= 8192 for THR=512, 8B-aligned x & res): vectorizes pass 1 into 64-bit uint2 loads
+     * and keeps the BF16 post-residual values in <=8 VGPRs so pass 2 has ZERO global nr re-reads! */
+    constexpr uint32_t kHalves = THR >> 5;
+    const uint32_t hwave = tid >> 5;
+    const uint32_t hlane = tid & 31u;
+    const bool fast_vec = (ngrp >= 2u) && (ngrp <= 4u * kHalves) &&
+        ((((uintptr_t)xr) & 7u) == 0u) && (!RES || (((uintptr_t)rr) & 7u) == 0u) &&
+        (WF32 ? ((((uintptr_t)w) & 15u) == 0u) : ((((uintptr_t)w) & 7u) == 0u));
+
+    if (fast_vec) {
+        uint2 hcache[4];
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t gi = 0u; gi < 4u; ++gi) {
+            const uint32_t g = hwave + gi * kHalves;
+            if (g < ngrp) {
+                const uint32_t c0 = g * kGroup + hlane * 4u;
+                const uint2 xv = *(const uint2*)(xr + c0);
+                uint2 hv;
+                if constexpr (RES) {
+                    const uint2 rv = *(const uint2*)(rr + c0);
+                    const uint16_t h0 = f32_to_bf16(bf16_to_f32((uint16_t)(rv.x & 0xFFFFu)) + bf16_to_f32((uint16_t)(xv.x & 0xFFFFu)));
+                    const uint16_t h1 = f32_to_bf16(bf16_to_f32((uint16_t)(rv.x >> 16))     + bf16_to_f32((uint16_t)(xv.x >> 16)));
+                    const uint16_t h2 = f32_to_bf16(bf16_to_f32((uint16_t)(rv.y & 0xFFFFu)) + bf16_to_f32((uint16_t)(xv.y & 0xFFFFu)));
+                    const uint16_t h3 = f32_to_bf16(bf16_to_f32((uint16_t)(rv.y >> 16))     + bf16_to_f32((uint16_t)(xv.y >> 16)));
+                    hv.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                    hv.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+                    *(uint2*)(rr + c0) = hv;
+                } else {
+                    hv = xv;
+                }
+                hcache[gi] = hv;
+                const float f0 = bf16_to_f32((uint16_t)(hv.x & 0xFFFFu));
+                const float f1 = bf16_to_f32((uint16_t)(hv.x >> 16));
+                const float f2 = bf16_to_f32((uint16_t)(hv.y & 0xFFFFu));
+                const float f3 = bf16_to_f32((uint16_t)(hv.y >> 16));
+                ss = __builtin_fmaf(f0, f0, ss);
+                ss = __builtin_fmaf(f1, f1, ss);
+                ss = __builtin_fmaf(f2, f2, ss);
+                ss = __builtin_fmaf(f3, f3, ss);
+            }
+        }
+
+        const float rs = rsqrtf(block_sum<THR>(ss, lds) / (float)n + eps);
+
+#pragma unroll
+        for (uint32_t gi = 0u; gi < 4u; ++gi) {
+            const uint32_t g = hwave + gi * kHalves;
+            if (g < ngrp) {
+                const uint32_t c0 = g * kGroup + hlane * 4u;
+                const uint2 hv = hcache[gi];
+                const float x0 = bf16_to_f32((uint16_t)(hv.x & 0xFFFFu));
+                const float x1 = bf16_to_f32((uint16_t)(hv.x >> 16));
+                const float x2 = bf16_to_f32((uint16_t)(hv.y & 0xFFFFu));
+                const float x3 = bf16_to_f32((uint16_t)(hv.y >> 16));
+                float g0, g1, g2, g3;
+                if constexpr (WF32) {
+                    const float4 wv = *(const float4*)((const float*)w + c0);
+                    g0 = wv.x; g1 = wv.y; g2 = wv.z; g3 = wv.w;
+                } else {
+                    const uint2 wv = *(const uint2*)((const uint16_t*)w + c0);
+                    g0 = bf16_to_f32((uint16_t)(wv.x & 0xFFFFu));
+                    g1 = bf16_to_f32((uint16_t)(wv.x >> 16));
+                    g2 = bf16_to_f32((uint16_t)(wv.y & 0xFFFFu));
+                    g3 = bf16_to_f32((uint16_t)(wv.y >> 16));
+                }
+                const uint16_t o0 = f32_to_bf16(x0 * rs * (g0 + wadd));
+                const uint16_t o1 = f32_to_bf16(x1 * rs * (g1 + wadd));
+                const uint16_t o2 = f32_to_bf16(x2 * rs * (g2 + wadd));
+                const uint16_t o3 = f32_to_bf16(x3 * rs * (g3 + wadd));
+                if (yr) {
+                    yr[c0 + 0u] = o0; yr[c0 + 1u] = o1;
+                    yr[c0 + 2u] = o2; yr[c0 + 3u] = o3;
+                }
+                float v[4] = { bf16_to_f32(o0), bf16_to_f32(o1), bf16_to_f32(o2), bf16_to_f32(o3) };
+                had_quant_group_half32(v, qr, sr, g, hlane, q_align4 != 0);
+            }
+        }
+        return;
+    }
+
+    /* Generic fallback: arbitrary alignment / ngrp == 1 / n > 8192. */
     float ss = 0.0f;
     for (uint32_t i = tid; i < n; i += THR) {
         float v;
@@ -217,11 +299,8 @@ __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
         ss += v * v;
     }
 
-    /* block_sum issues __syncthreads(), publishing pass 1's residual stores to pass 2 and
-     * ensuring all pass-1 reads of x finish before pass 2 writes an aliased out_bf16. */
     const float rs = rsqrtf(block_sum<THR>(ss, lds) / (float)n + eps);
 
-    /* Pass 2: RMSNorm (rounded to bf16 first) -> optional unrotated out_bf16 -> FWHT-128 -> i8g. */
     if (ngrp == 1u) {
         if ((tid >> 6) == 0u) {
             const uint32_t lane = tid & (kWave - 1u);
@@ -242,9 +321,6 @@ __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
         return;
     }
 
-    const uint32_t hwave = tid >> 5;
-    const uint32_t hlane = tid & 31u;
-    constexpr uint32_t kHalves = THR >> 5;
     for (uint32_t g = hwave; g < ngrp; g += kHalves) {
         const uint32_t c0 = g * kGroup + hlane * 4u;
         float v[4];

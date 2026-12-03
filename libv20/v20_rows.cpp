@@ -507,6 +507,32 @@ static const RadOperandSpec oGdnConvRecurrentUpdateHad[] = {
     { "o_q", RAD_OPD_OUT, 0 },       { "o_scale", RAD_OPD_OUT, 0 },
 };
 
+static const RadOperandSpec oGdnConvRecurrentUpdateTree[] = {
+    { "x", RAD_OPD_IN, 0 },          { "conv_w", RAD_OPD_WEIGHT, 0 },
+    { "conv_b", RAD_OPD_WEIGHT, 1 }, { "conv_state", RAD_OPD_INOUT, 0 },
+    { "conv_idx", RAD_OPD_IN, 0 },   { "a", RAD_OPD_IN, 0 },
+    { "b", RAD_OPD_IN, 0 },          { "A_log", RAD_OPD_WEIGHT, 0 },
+    { "dt_bias", RAD_OPD_WEIGHT, 0 },{ "state", RAD_OPD_INOUT, 0 },
+    { "state_idx", RAD_OPD_IN, 0 },  { "num_accepted", RAD_OPD_IN, 0 },
+    { "cu", RAD_OPD_IN, 0 },         { "z", RAD_OPD_IN, 0 },
+    { "norm_w", RAD_OPD_WEIGHT, 0 }, { "o", RAD_OPD_OUT, 0 },
+    { "o_q", RAD_OPD_OUT, 1 },       { "o_scale", RAD_OPD_OUT, 1 },
+    { "spec_parent", RAD_OPD_IN, 0 },
+};
+
+static const RadOperandSpec oGdnConvRecurrentUpdateHadTree[] = {
+    { "x", RAD_OPD_IN, 0 },          { "conv_w", RAD_OPD_WEIGHT, 0 },
+    { "conv_b", RAD_OPD_WEIGHT, 1 }, { "conv_state", RAD_OPD_INOUT, 0 },
+    { "conv_idx", RAD_OPD_IN, 0 },   { "a", RAD_OPD_IN, 0 },
+    { "b", RAD_OPD_IN, 0 },          { "A_log", RAD_OPD_WEIGHT, 0 },
+    { "dt_bias", RAD_OPD_WEIGHT, 0 },{ "state", RAD_OPD_INOUT, 0 },
+    { "state_idx", RAD_OPD_IN, 0 },  { "num_accepted", RAD_OPD_IN, 0 },
+    { "cu", RAD_OPD_IN, 0 },         { "z", RAD_OPD_IN, 0 },
+    { "norm_w", RAD_OPD_WEIGHT, 0 }, { "o", RAD_OPD_OUT, 0 },
+    { "o_q", RAD_OPD_OUT, 0 },       { "o_scale", RAD_OPD_OUT, 0 },
+    { "spec_parent", RAD_OPD_IN, 0 },
+};
+
 static const RadParamSpec pGdnGatedRmsNorm[] = {
     P_INT("M"), P_INT("channels"), P_F64("eps"), P_STR("act"),
 };
@@ -633,6 +659,10 @@ static const RadOpSchema kSchemas[] = {
            "Fused GDN conv + recurrent delta-rule update + gated RMSNorm."),
     SCHEMA("gdn_conv_recurrent_update_had", pGdnConvRecurrentUpdateHad, oGdnConvRecurrentUpdateHad,
            "Fused GDN conv + recurrent update + gated RMSNorm + FWHT-128 i8g quant."),
+    SCHEMA("gdn_conv_recurrent_update_tree", pGdnConvRecurrentUpdate, oGdnConvRecurrentUpdateTree,
+           "Fused GDN conv + recurrent update over tree verify (anchor state, low-rank Gram)."),
+    SCHEMA("gdn_conv_recurrent_update_had_tree", pGdnConvRecurrentUpdateHad, oGdnConvRecurrentUpdateHadTree,
+           "Fused GDN conv + recurrent update over tree verify + FWHT-128 i8g quant."),
     SCHEMA("gdn_gated_rmsnorm", pGdnGatedRmsNorm, oGdnGatedRmsNorm,
            "GDN per-head gated RMSNorm (plain gain w, silu/sigmoid gate)."),
     SCHEMA("sample_argmax", pMVocab, oArgmax, "Greedy argmax per row."),
@@ -715,6 +745,10 @@ static const RadConstraint cArBf16P2p[] = { C_IN("dtype", "bf16"), C_EQ("world_s
                                             C_EQ("exact", 1), C_EQ("device.p2p", 1), C_GE("numel", 1) };
 static const RadConstraint cArBf16Host[]= { C_IN("dtype", "bf16"), C_EQ("world_size", 2),
                                             C_EQ("exact", 1), C_GE("numel", 1) };
+static const RadConstraint cArBf16Wht6P2p[]  = { C_IN("dtype", "bf16"), C_EQ("world_size", 2),
+                                                 C_EQ("exact", 0), C_EQ("device.p2p", 1), C_GE("numel", 1) };
+static const RadConstraint cArBf16Wht6Host[] = { C_IN("dtype", "bf16"), C_EQ("world_size", 2),
+                                                 C_EQ("exact", 0), C_GE("numel", 1) };
 static const RadConstraint cAgP2p[]     = { C_IN("dtype", "f32 u32 i32"), C_EQ("world_size", 2),
                                             C_EQ("device.p2p", 1), C_GE("numel", 1) };
 static const RadConstraint cAgHost[]    = { C_IN("dtype", "f32 u32 i32"), C_EQ("world_size", 2),
@@ -791,7 +825,7 @@ static const RadConstraint cGemmIqr[] = {
     C_GE("M", 1), C_GE("N", 16), C_GE("K", 128)
 };
 static const RadConstraint cGemmIqrGated[] = {
-    C_LE("M", 16), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", 128),
+    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", 128),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu")
 };
 static const RadConstraint cGemmW2A8[] = {
@@ -822,6 +856,10 @@ static const RadConstraint cGdnRecurrent[] = {
 static const RadConstraint cGdnConvRecurrent[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
     C_GE("q_len", 1), C_LE("q_len", 8)
+};
+static const RadConstraint cGdnConvRecurrentTree[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 16), C_IN("state_form", "anchor")
 };
 static const RadConstraint cGdnGatedNorm[] = {
     C_EQ("channels", 128)
@@ -1262,6 +1300,18 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGdnConvRecurrent), NOTUNE,
       nullptr, nullptr, v20_rad_gdn_conv_recurrent_update_had, nullptr, nullptr, nullptr, nullptr },
 
+    { "v20_gdn_conv_recurrent_update_tree", "gdn_conv_recurrent_update_tree", "gdn",
+      "wave64 fused GDN conv + tree-verify low-rank recurrent update + gated RMSNorm",
+      "conv_width=4, head_k=128, head_v=128, q_len in 1..16, anchor", "bf16 x + states + i32 spec_parent -> bf16 o",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGdnConvRecurrentTree), NOTUNE,
+      nullptr, nullptr, v20_rad_gdn_conv_recurrent_update_tree, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_gdn_conv_recurrent_update_had_tree", "gdn_conv_recurrent_update_had_tree", "gdn",
+      "wave64 fused GDN conv + tree-verify low-rank recurrent update + gated RMSNorm + FWHT-128 i8g quant",
+      "conv_width=4, head_k=128, head_v=128, q_len in 1..16, anchor", "bf16 x + states + i32 spec_parent -> bf16 o + i8 o_q + f32 o_scale",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cGdnConvRecurrentTree), NOTUNE,
+      nullptr, nullptr, v20_rad_gdn_conv_recurrent_update_had_tree, nullptr, nullptr, nullptr, nullptr },
+
     { "v20_gemm_bf16", "gemm_nt", "gemm",
       "wave64 bf16 GEMM (f32 accumulate, decode + tiled)",
       "dtype=bf16, any M, N, K", "bf16 a, b -> bf16 y",
@@ -1301,6 +1351,18 @@ static const RadKernelInfo kKernels[] = {
       "TP2 exact bf16 all-reduce over pinned host mailbox (f32 ascending rank order)",
       "world_size=2, dtype=bf16, exact=1", "bf16 x inout (optional y)",
       RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cArBf16Host), NOTUNE,
+      v20_ar_host_init, v20_ar_fini, v20_rad_all_reduce_bf16, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_all_reduce_bf16_wht6", "all_reduce", "ar",
+      "TP2 WHT-64 6-bit compressed bf16 all-reduce over P2P (falls back to exact below min_bytes)",
+      "world_size=2, dtype=bf16, exact=0, device.p2p=1", "bf16 x inout (optional y)",
+      RAD_DOMAIN_DEVICE, V20_PRIO, ROW(cArBf16Wht6P2p), NOTUNE,
+      v20_ar_init, v20_ar_fini, v20_rad_all_reduce_bf16, nullptr, nullptr, nullptr, nullptr },
+
+    { "v20_all_reduce_bf16_wht6_host", "all_reduce", "ar",
+      "TP2 WHT-64 6-bit compressed bf16 all-reduce over host mailbox",
+      "world_size=2, dtype=bf16, exact=0", "bf16 x inout (optional y)",
+      RAD_DOMAIN_DEVICE, V20_PRIO - 1, ROW(cArBf16Wht6Host), NOTUNE,
       v20_ar_host_init, v20_ar_fini, v20_rad_all_reduce_bf16, nullptr, nullptr, nullptr, nullptr },
 
     { "v20_all_gather_f32", "all_gather", "ar",

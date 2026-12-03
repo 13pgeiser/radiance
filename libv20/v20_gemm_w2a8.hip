@@ -190,7 +190,7 @@ __global__ __launch_bounds__(kStreamThreads) void w2a8_stream_nt_kernel(
  * KW=4 wave64s/block stride g = wave; g < G; g += 4 with private per-wave sA/sB (zero
  * __syncthreads inside the K loop, 1-step NT prefetch, vectorized ds_read_b64).
  * Cuts M=16 N=248320 K=5120 MTP draft head from 6.59 ms -> <1 ms. */
-constexpr int kW2M16Pad = 18; /* 16 dwords + 2 pad: 8B-aligned ds_read_b64 */
+constexpr int kW2M16Pad = 20; /* 16 dwords + 4 pad: 16B-aligned ds_read_b128 */
 
 template <int TM, int TN, int KW, bool ALIGNED16>
 __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
@@ -209,13 +209,14 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
         } k;
         float sRed[KW][TM][TN];
     };
-    __shared__ Shared smem;
+    __shared__ __align__(16) Shared smem;
 
     const int tid    = (int)threadIdx.x;
     const int wave   = tid >> 6;
     const int lane   = tid & (kWave - 1);
     const int tr     = lane >> 4;        /* 0..3 */
     const int tc     = lane & 15;        /* 0..15 */
+    const int m0     = (int)blockIdx.y * TM;
     const int n0     = (int)blockIdx.x * TN;
     const int a_row  = lane >> 2;        /* 0..15 */
     const int a_stp  = lane & 3;         /* 0..3 */
@@ -223,14 +224,14 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
     const int b_part = lane & 1;         /* 0..1 (8B = 32 u2 weights -> 8 dwords) */
     const int bn     = n0 + b_r0;
     const bool bn_ok = (bn < N);
-    const bool a_ok  = (a_row < TM && a_row < M);
-    const int8_t*  a_row_p = A + (size_t)a_row * a_ld + (size_t)a_stp * 16;
+    const bool a_ok  = (a_row < TM && (m0 + a_row) < M);
+    const int8_t*  a_row_p = A + (size_t)(a_ok ? (m0 + a_row) : 0) * a_ld + (size_t)a_stp * 16;
     const uint8_t* b_row_p = B + (size_t)bn * b_rb + (size_t)b_part * 8;
 
     float sa[MI];
 #pragma unroll
     for (int i = 0; i < MI; ++i) {
-        const int m = tr + i * 4;
+        const int m = m0 + tr + i * 4;
         sa[i] = (m < M) ? ldg_f32(AS + (size_t)m * sa_ld) : 0.0f;
     }
 
@@ -262,35 +263,34 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
         const int gn = g + KW;
         /* --- half 0 --- */
         if (a_row < TM) {
-            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 0]) = v20_u32x2{ av_cur.x, av_cur.y };
-            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 2]) = v20_u32x2{ av_cur.z, av_cur.w };
+            *(v20_u32x4*)(&smem.k.sA[wave][a_row][a_stp * 4]) = av_cur;
         }
         {
             uint32_t b0, b1, b2, b3;
             unpack_u2x16(bv_cur.x, b0, b1, b2, b3);
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x2{ b0, b1 };
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 2]) = v20_u32x2{ b2, b3 };
+            *(v20_u32x4*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x4{ b0, b1, b2, b3 };
             unpack_u2x16(bv_cur.y, b0, b1, b2, b3);
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x2{ b0, b1 };
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 6]) = v20_u32x2{ b2, b3 };
+            *(v20_u32x4*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x4{ b0, b1, b2, b3 };
         }
         av_cur = load_a(g, 1);
         bv_cur = load_b(g, 1);
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
 #pragma unroll 1
-        for (int kc = 0; kc < 16; kc += 2) {
-            v20_u32x2 bf[NJ];
+        for (int kc = 0; kc < 16; kc += 4) {
+            v20_u32x4 bf[NJ];
 #pragma unroll
             for (int j = 0; j < NJ; ++j)
-                bf[j] = *(const v20_u32x2*)(&smem.k.sB[wave][tc + j * 16][kc]);
+                bf[j] = *(const v20_u32x4*)(&smem.k.sB[wave][tc + j * 16][kc]);
 #pragma unroll
             for (int i = 0; i < MI; ++i) {
-                const v20_u32x2 af = *(const v20_u32x2*)(&smem.k.sA[wave][tr + i * 4][kc]);
+                const v20_u32x4 af = *(const v20_u32x4*)(&smem.k.sA[wave][tr + i * 4][kc]);
 #pragma unroll
                 for (int j = 0; j < NJ; ++j) {
                     sub[i][j] = sdot4_i8x4(af.x, bf[j].x, sub[i][j]);
                     sub[i][j] = sdot4_i8x4(af.y, bf[j].y, sub[i][j]);
+                    sub[i][j] = sdot4_i8x4(af.z, bf[j].z, sub[i][j]);
+                    sub[i][j] = sdot4_i8x4(af.w, bf[j].w, sub[i][j]);
                 }
             }
         }
@@ -298,17 +298,14 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
 
         /* --- half 1 --- */
         if (a_row < TM) {
-            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 0]) = v20_u32x2{ av_cur.x, av_cur.y };
-            *(v20_u32x2*)(&smem.k.sA[wave][a_row][a_stp * 4 + 2]) = v20_u32x2{ av_cur.z, av_cur.w };
+            *(v20_u32x4*)(&smem.k.sA[wave][a_row][a_stp * 4]) = av_cur;
         }
         {
             uint32_t b0, b1, b2, b3;
             unpack_u2x16(bv_cur.x, b0, b1, b2, b3);
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x2{ b0, b1 };
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 2]) = v20_u32x2{ b2, b3 };
+            *(v20_u32x4*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x4{ b0, b1, b2, b3 };
             unpack_u2x16(bv_cur.y, b0, b1, b2, b3);
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x2{ b0, b1 };
-            *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 6]) = v20_u32x2{ b2, b3 };
+            *(v20_u32x4*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x4{ b0, b1, b2, b3 };
         }
         if (gn < G) {
             av_cur = load_a(gn, 0);
@@ -317,18 +314,20 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
 #pragma unroll 1
-        for (int kc = 0; kc < 16; kc += 2) {
-            v20_u32x2 bf[NJ];
+        for (int kc = 0; kc < 16; kc += 4) {
+            v20_u32x4 bf[NJ];
 #pragma unroll
             for (int j = 0; j < NJ; ++j)
-                bf[j] = *(const v20_u32x2*)(&smem.k.sB[wave][tc + j * 16][kc]);
+                bf[j] = *(const v20_u32x4*)(&smem.k.sB[wave][tc + j * 16][kc]);
 #pragma unroll
             for (int i = 0; i < MI; ++i) {
-                const v20_u32x2 af = *(const v20_u32x2*)(&smem.k.sA[wave][tr + i * 4][kc]);
+                const v20_u32x4 af = *(const v20_u32x4*)(&smem.k.sA[wave][tr + i * 4][kc]);
 #pragma unroll
                 for (int j = 0; j < NJ; ++j) {
                     sub[i][j] = sdot4_i8x4(af.x, bf[j].x, sub[i][j]);
                     sub[i][j] = sdot4_i8x4(af.y, bf[j].y, sub[i][j]);
+                    sub[i][j] = sdot4_i8x4(af.z, bf[j].z, sub[i][j]);
+                    sub[i][j] = sdot4_i8x4(af.w, bf[j].w, sub[i][j]);
                 }
             }
         }
@@ -349,7 +348,7 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
         }
 #pragma unroll
         for (int i = 0; i < MI; ++i) {
-            const int m = tr + i * 4;
+            const int m = m0 + tr + i * 4;
             am[i] = (m < M) ? ldg_f32(ASUM + (size_t)g * mpad + m) : 0.0f;
         }
 #pragma unroll
@@ -373,13 +372,14 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void w2a8_m16_kw_kernel(
     __syncthreads();
 
     for (int idx = tid; idx < TM * TN; idx += KW * kWave) {
-        const int m  = idx / TN;
-        const int nl = idx - m * TN;
+        const int ml = idx / TN;
+        const int nl = idx - ml * TN;
+        const int m  = m0 + ml;
         const int n  = n0 + nl;
         if (m < M && n < N) {
             float v = 0.0f;
 #pragma unroll
-            for (int w = 0; w < KW; ++w) v = v + smem.sRed[w][m][nl];
+            for (int w = 0; w < KW; ++w) v = v + smem.sRed[w][ml][nl];
             Y[(size_t)m * y_ld + n] = f32_to_bf16(v);
         }
     }
@@ -593,8 +593,9 @@ extern "C" int v20_rad_gemm_w2a8(const RadArgs* a, RadStream stream) {
                 Ap, ASp, ASUMp, Bp, BSp, Yp, (int)M, (int)N, (int)G,
                 (int)a_ld, (int)sa_ld, (int)mpad, (int)b_rb, (int)y_ld);
         }
-    } else if (M <= 16) {
-        const dim3 grid((unsigned)((N + 31) / 32), 1u);
+    } else if (M <= 32) {
+        const unsigned gy = (M <= 16) ? 1u : (unsigned)((M + 15) / 16);
+        const dim3 grid((unsigned)((N + 31) / 32), gy);
         const dim3 block(4u * kWave);
 #define V20_W2_KW(TMV)                                                                            \
         do {                                                                                      \
