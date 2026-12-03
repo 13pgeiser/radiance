@@ -46,11 +46,11 @@ struct FactoredTrellis {
 };
 
 FactoredTrellis pack_factored_u4(const RadKernelInfo& row, int columns, int reduction,
-                                 const RadParam* params, int n_params, std::mt19937& random) {
+                                 const RadParam* params, int n_params, std::mt19937& random, int bits = 4) {
     const int groups = reduction / 128;
     RadEncoding encoding{};
     rad_enc_copy_str(encoding.scheme, "trellis"); rad_enc_copy_str(encoding.transform, "fwht128");
-    const int code_id = rad_enc_add_plane(&encoding, "codes", RAD_U4, 1, 1);
+    const int code_id = rad_enc_add_plane(&encoding, "codes", bits == 5 ? RAD_U5 : RAD_U4, 1, 1);
     const int scale_id = rad_enc_add_plane(&encoding, "scale", RAD_F32, 1, 0);
     const int table_id = rad_enc_add_table(&encoding, "trellis", RAD_I8, 65536, 1);
     encoding.plane[table_id].block[0] = 128; encoding.plane[table_id].block[1] = 1;
@@ -58,13 +58,13 @@ FactoredTrellis pack_factored_u4(const RadKernelInfo& row, int columns, int redu
     const int col_id = rad_enc_add_plane(&encoding, "scale.col", RAD_F32, 0, 128);
     uint32_t coefficients[]{0x9e3779b9u, 0x7f4a7c15u};
     auto table = make_mad_table(coefficients);
-    std::vector<uint8_t> codes(size_t(columns) * reduction * 4 / 8);
+    std::vector<uint8_t> codes(size_t(columns) * reduction * bits / 8);
     for (auto& byte : codes) byte = uint8_t(random());
     auto scale = [&]() { return float(1 + random() % 4093) / 3901.f; };
     std::vector<float> row_scales(columns), col_scales(groups);
     std::generate(row_scales.begin(), row_scales.end(), scale);
     std::generate(col_scales.begin(), col_scales.end(), scale);
-    RadTensor weight_planes[]{matrix(codes.data(), RAD_U4, columns, reduction), matrix(table.data(), RAD_I8, 65536, 1),
+    RadTensor weight_planes[]{matrix(codes.data(), bits == 5 ? RAD_U5 : RAD_U4, columns, reduction), matrix(table.data(), RAD_I8, 65536, 1),
                               matrix(coefficients, RAD_U32, 2, 1)};
     RadTensor scale_planes[]{matrix(row_scales.data(), RAD_F32, columns, 1), matrix(col_scales.data(), RAD_F32, 1, groups)};
     const int weight_ids[]{code_id, table_id, mad_id}, scale_ids[]{scale_id, col_id};
@@ -85,12 +85,12 @@ int lane_failures = 0, lane_cases = 0;
 constexpr float kLaneBoundDiv = 700.f;   /* about a quarter of the measured worst divisor (2917) */
 float lane_min_div = INFINITY;                  /* smallest divisor any factored element needed */
 
-void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false) {
+void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false, int kw = 0) {
     const int groups = lane ? 4 : 3, reduction = 128 * groups;   /* the lane kernels take K % 256 */
     const int columns = 2 * run, input_pitch = reduction + (lane ? 0 : 7), scale_pitch = groups + 2,
               out_pitch = columns + (lane ? 0 : 9);               /* a 16-byte activation pitch; y's row pitch is N */
     const RadParam params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", 16), RAD_INT("N", columns),
-                            RAD_INT("K", reduction), RAD_INT("group", 128)};
+                            RAD_INT("K", reduction), RAD_INT("group", 128), RAD_INT("kw", kw)};
     const uint32_t dtype = bits == 3 ? RAD_U3 : bits == 4 ? RAD_U4 : RAD_U5;
     RadEncoding encoding{};
     rad_enc_copy_str(encoding.scheme, "trellis"); rad_enc_copy_str(encoding.transform, "fwht128");
@@ -170,7 +170,7 @@ void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int
         tensors[4].rank = 3; tensors[4].shape[1] = columns / 16; tensors[4].shape[2] = 16;
         tensors[4].stride[1] = 16; tensors[4].stride[2] = 1;
     }
-    RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = params; args.n_p = 5;
+    RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = params; args.n_p = kw ? 6 : 5;
     check(row.launch(&args, stream), "launch");
     check(rad_memcpy_async(output.data(), result.data, output.size() * sizeof(uint16_t), stream), "download");
     check(rad_stream_sync(stream), "sync");
@@ -221,8 +221,9 @@ static constexpr int kBenchM[] = {1, 2, 4, 8, 16, 64, 128, 512};
 
 static double median_us(std::vector<double> values) { std::sort(values.begin(), values.end()); return values[values.size() / 2]; }
 
-/* microseconds per kBenchM entry for one row at (K, N) in the u4 run-128 factored form; -1 where the row refuses. */
-static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream, int reduction, int columns, bool gated = false) {
+/* microseconds per kBenchM entry for one row at (K, N) in the u4/u5 run-128 factored form; -1 where the row refuses.
+ * `kw` forces the K-wave axis (0 = the compiled-in rule), `decode_only` keeps M = 1 and 4, `bytes` reports the stored weight. */
+static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream, int reduction, int columns, bool gated = false, int bits = 4, int kw = 0, bool decode_only = false, size_t* bytes = nullptr) {
     constexpr int warmup = 3, iterations = 20, max_m = 512;
     const int groups = reduction / 128;
     std::vector<double> times(std::size(kBenchM), -1.0);
@@ -230,11 +231,12 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
     std::mt19937 random(11);
     FactoredTrellis ft;
     try {
-        ft = pack_factored_u4(row, columns, reduction, params, 5, random);
+        ft = pack_factored_u4(row, columns, reduction, params, 5, random, bits);
     } catch (const std::exception&) { return times; }
     const auto& weight = ft.weight;
     const auto& scales = ft.scales;
     const auto& layout = ft.layout;
+    if (bytes) *bytes = weight.size() + scales.size();
     /* >= 3 copies, enough that the rotated working set is over ~160 MB: every launch reads weights the L2 does not hold */
     const size_t stride = (weight.size() + 255) / 256 * 256;
     const int copies = std::max(3, int((size_t(160) << 20) / stride) + 1);
@@ -257,8 +259,9 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
         const int m = kBenchM[slot];
         if (m > 64 && std::strstr(row.name, "m64")) continue;      /* the m64 rows are the M <= 64 band */
         if (gated && m > 16) continue;                              /* the gated row is the M <= 16 band */
-        const RadParam launch_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128)};
-        const RadParam gated_launch_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128), RAD_STR("act", "silu")};
+        if (decode_only && m != 1 && m != 4) continue;
+        const RadParam launch_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128), RAD_INT("kw", kw)};
+        const RadParam gated_launch_params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", m), RAD_INT("N", columns), RAD_INT("K", reduction), RAD_INT("group", 128), RAD_STR("act", "silu"), RAD_INT("kw", kw)};
         bool refused = false;
         std::vector<double> samples;
         for (int step = 0; step < warmup + iterations && !refused; ++step) {
@@ -266,12 +269,12 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
             RadTensor tensors[7]{matrix(input.data, RAD_I8, m, reduction), matrix(input_scale.data, RAD_F32, m, groups),
                                  matrix(static_cast<uint8_t*>(packed.data) + (step % copies) * stride, layout[0].dtype, columns, reduction),
                                  matrix(packed_scale.data, layout[1].dtype, columns, reduction), matrix(result.data, RAD_BF16, m, columns)};
-            RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = launch_params; args.n_p = 5;
+            RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = launch_params; args.n_p = kw ? 6 : 5;
             if (gated) {
                 tensors[4] = matrix(gated_q.data, RAD_I8, m, columns / 2);
                 tensors[5] = matrix(gated_s.data, RAD_F32, m, columns / 256);
                 tensors[6] = matrix(gated_o.data, RAD_BF16, m, columns / 2);
-                args.p = gated_launch_params; args.n_p = 6;
+                args.p = gated_launch_params; args.n_p = kw ? 7 : 6;
                 args.scratch = gated_work.data; args.scratch_bytes = int64_t(gated_scratch.size());
             }
             if (timed >= 0) check(rad_event_record(begin[timed], stream), "record");
@@ -434,11 +437,44 @@ static void run_gated_bench(const KernelPlugin& library, const std::string& halo
     }
 }
 
+/* The 27B decode GEMV at M = 1 and 4, u5 on the gate_up/down/attn_o shapes and u4 on attn_qg/attn_kv, kw swept:
+ * the bench that chooses the M = 1 K-split by occupancy. GB/s is the true stored bytes over the median time. */
+static void run_gemv_bench(const KernelPlugin& library) {
+    RadStreamGuard queue;
+    const RadKernelInfo& gemv = dev_row(library, "gemm_nt_q_iqr_m64");
+    const RadKernelInfo& gated = dev_row(library, "gemm_nt_q_gated_iqr_m16", "gemm_nt_q_gated");
+    struct Shape { const char* name; int bits; int k; int n; };
+    const Shape shapes[]{{"gate_up", 5, 5120, 34816}, {"down", 5, 17408, 5120}, {"attn_o", 5, 5120, 5120},
+                         {"attn_qg", 4, 5120, 12288}, {"attn_kv", 4, 5120, 1024}};
+    for (const auto& shape : shapes) for (int kw : {0, 4, 8, 16}) {
+        size_t bytes = 0;
+        const auto times = bench_row(gemv, queue.stream, shape.k, shape.n, false, shape.bits, kw, true, &bytes);
+        for (size_t slot = 0; slot < std::size(kBenchM); ++slot) {
+            const int m = kBenchM[slot];
+            if (m != 1 && m != 4) continue;
+            if (times[slot] < 0) continue;
+            std::printf("gemv %s u%d K=%d N=%d M=%d kw=%d %.1f us %.0f GB/s\n", shape.name, shape.bits, shape.k, shape.n, m, kw,
+                        times[slot], bytes / times[slot] / 1e3);
+        }
+        std::fflush(stdout);
+    }
+    size_t bytes = 0;
+    const auto times = bench_row(gated, queue.stream, 5120, 34816, true, 5, 0, true, &bytes);
+    for (size_t slot = 0; slot < std::size(kBenchM); ++slot) {
+        const int m = kBenchM[slot];
+        if (m != 1 && m != 4) continue;
+        if (times[slot] < 0) continue;
+        std::printf("gemv gated_gate_up u5 K=%d N=%d M=%d kw=0 %.1f us %.0f GB/s\n", 5120, 34816, m, times[slot], bytes / times[slot] / 1e3);
+    }
+    std::fflush(stdout);
+}
+
 int main(int argc, char** argv) try {
     const bool catalogue = argc == 3 && !std::strcmp(argv[2], "--catalogue-only");
     const bool bench = (argc == 3 || argc == 4) && !std::strcmp(argv[2], "--bench");
-    if (argc != 2 && !catalogue && !bench) {
-        std::fprintf(stderr, "usage: %s path/to/libr3d.so [--catalogue-only | --bench [path/to/libhalo.so]]\n", argv[0]); return 2;
+    const bool gemv = argc == 3 && !std::strcmp(argv[2], "--gemv");
+    if (argc != 2 && !catalogue && !bench && !gemv) {
+        std::fprintf(stderr, "usage: %s path/to/libr3d.so [--catalogue-only | --bench [path/to/libhalo.so] | --gemv]\n", argv[0]); return 2;
     }
     std::string halo_path = argc == 4 ? argv[3] : std::string(argv[1]).substr(0, std::string(argv[1]).find_last_of('/') + 1) + "libhalo.so";
     KernelPlugin library;
@@ -469,6 +505,7 @@ int main(int argc, char** argv) try {
         check(rad_dev_set(device), "select visible gfx1100");
         RadStreamGuard queue;
         if (bench) { run_bench(library, halo_path); run_gated_bench(library, halo_path); return 0; }
+        if (gemv) { run_gemv_bench(library); return 0; }
         for (unsigned bits : {3u, 4u, 5u}) for (int run : {128, 256})
             for (bool grouped : {false, true}) for (int rows : {1, 5})
                 differential(row, queue.stream, bits, run, grouped, rows);
@@ -479,6 +516,9 @@ int main(int argc, char** argv) try {
                 for (int rows : {1, 2, 5, 16, 17, 64, 65, 130})
                     differential(lane_row, queue.stream, bits, run, grouped, rows, true);
             }
+            if (!std::strcmp(name, "gemm_nt_q_iqr_m64"))
+                for (int kw : {4, 8, 16}) for (unsigned bits : {4u, 5u}) for (bool grouped : {false, true})
+                    differential(lane_row, queue.stream, bits, 128, grouped, 1, true, kw);
         }
         std::printf("lane differential: %d/%d cases failed\n", lane_failures, lane_cases);
         std::printf("lane worst needed bound divisor %g (kLaneBoundDiv %g)\n", lane_min_div, kLaneBoundDiv);

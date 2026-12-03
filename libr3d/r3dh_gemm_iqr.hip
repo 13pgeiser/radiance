@@ -347,7 +347,7 @@ int operands(const RadArgs* a, Operands* g) {
     g->chain = r3dh_geti_or(a, "chain", 0) != 0;   /* used at decode heights (launch_form) */
     g->kw = (int)r3dh_geti_or(a, "kw", 0);
     g->vgpr = (int)r3dh_geti_or(a, "vgpr", 0);
-    if ((g->kw != 0 && g->kw != 4 && g->kw != 8) || (g->vgpr != 0 && g->vgpr != 128 && g->vgpr != 192))
+    if ((g->kw != 0 && g->kw != 4 && g->kw != 8 && g->kw != 16) || (g->vgpr != 0 && g->vgpr != 128 && g->vgpr != 192))
         return R3DH_NO(RAD_E_INVAL);
     if (!g->a || !g->as || !g->b || !g->bs || !g->y) return R3DH_NO(RAD_E_INVAL);
     if (!is_weight_dtype(g->b->dtype) || !is_scale_dtype(g->bs->dtype)) return R3DH_NO(RAD_E_DTYPE);
@@ -391,6 +391,14 @@ Ctx ctx_of(const Operands& g) {
 template <class F>
 constexpr uint32_t gemv_max() { return F::B <= 3u && F::SC == kRowF32 ? 2u : 1u; }
 
+/* Target waves a SIMD for the decode GEMV: 384 = 96 CUs x 4 SIMD on the 7900 XTX. The M = 1 K-split
+ * is the smallest wave count whose product with the 16-wide tiles reaches that, capped at 16. */
+constexpr uint32_t kGemvWaves = 6u;
+inline uint32_t gemv_kw(uint32_t N) {
+    const uint32_t want = 384u * kGemvWaves, tiles = N / 16u;
+    return tiles * 4u >= want ? 4u : tiles * 8u >= want ? 8u : 16u;
+}
+
 template <class F>
 int launch_form(const Operands& g, RadStream stream) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
@@ -400,12 +408,13 @@ int launch_form(const Operands& g, RadStream stream) {
     uint16_t* y = (uint16_t*)g.y->data;
     const uint32_t a_ld = (uint32_t)g.a_ld, sa_ld = (uint32_t)g.sa_ld;
     int rc = RAD_E_SHAPE;
-    /* Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights.
-     * (The T8 sweep raised this threshold to N >= 12288 for the 96-CU card and measured 1 % in
-     * the per-op profile, so it is not kept: what limits these rows is the trellis decode, not
-     * the wave count.) */
+    /* The K-split is chosen by occupancy: the 64a sweep measured the GEMV short of waves at
+     * N = 5120 (3.3 against the 13 a 110-VGPR kernel fits), so four waves a tile once the tiles
+     * alone carry the card and 8 or 16 on narrower weights. Only the M = 1 GEMV takes 16; the
+     * M = 2 form keeps 4 or 8. */
     const bool wide = N >= 2048u;
-    const uint32_t kwsel = g.kw ? (uint32_t)g.kw : (wide ? 4u : 8u);   /* the `kw` axis */
+    const uint32_t kw_auto = wide ? gemv_kw(N) : 8u;
+    const uint32_t kwsel = g.kw ? (uint32_t)g.kw : kw_auto;   /* the `kw` axis */
     Operands gc = g;
     gc.chain = g.chain && M <= 64u;   /* r3dh_chain.h's decode heights */
     if (M <= gemv_max<F>()) {
@@ -420,9 +429,10 @@ int launch_form(const Operands& g, RadStream stream) {
         if (g.vgpr == 128) R3DH_IQR_GV(mt_, kw_, 128u);                                            \
         else if (g.vgpr == 192) R3DH_IQR_GV(mt_, kw_, 192u);                                       \
         else R3DH_IQR_GV(mt_, kw_, 0u)
-        if (M == 1u) { if (kwsel == 4u) R3DH_IQR_GV_VG(1u, 4u); else R3DH_IQR_GV_VG(1u, 8u); }
+        if (M == 1u) { if (kwsel == 4u) R3DH_IQR_GV_VG(1u, 4u); else if (kwsel == 8u) R3DH_IQR_GV_VG(1u, 8u); else R3DH_IQR_GV_VG(1u, 16u); }
         else if constexpr (gemv_max<F>() >= 2u) {
-            if (kwsel == 4u) R3DH_IQR_GV_VG(2u, 4u); else R3DH_IQR_GV_VG(2u, 8u);
+            const uint32_t kw2 = kwsel == 16u ? 8u : kwsel;
+            if (kw2 == 4u) R3DH_IQR_GV_VG(2u, 4u); else R3DH_IQR_GV_VG(2u, 8u);
         }
 #undef R3DH_IQR_GV_VG
 #undef R3DH_IQR_GV

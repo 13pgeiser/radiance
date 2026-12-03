@@ -135,10 +135,10 @@ extern "C" int64_t r3dh_rad_gemm_iqr_scratch(const RadArgs*);
 extern "C" int r3dh_rad_layout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 extern "C" int r3dh_rad_relayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int r3dh_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
-inline constexpr int64_t kIqrKw[] = {0, 4, 8};
+inline constexpr int64_t kIqrKw[] = {0, 4, 8, 16};
 inline constexpr int64_t kIqrVgpr[] = {0, 128, 192};
 inline constexpr RadTunable tIqrGemv[] = {
-    {"kw", kIqrKw, 3, 0, "K-wave count a block: 0 = 4 at N >= 2048, else 8"},
+    {"kw", kIqrKw, 4, 0, "K-wave count a block: 0 = chosen from N, 4/8/16 force it"},
     {"vgpr", kIqrVgpr, 3, 0, "per-wave VGPR budget (the occupancy knob): 0 = the target's unconstrained allocation, 128 and 192 are caps (12 and 8 waves)"}};
 inline constexpr RadConstraint iqr_m64_constraints[]{
     {"dtype", RAD_C_IN, 0, "i8a8h"}, {"group", RAD_C_EQ, 128}, {"M", RAD_C_GE, 1}, {"M", RAD_C_LE, 64},
