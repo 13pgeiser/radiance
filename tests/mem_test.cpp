@@ -9163,6 +9163,24 @@ TEST(host_pool_split_distributes_by_overflow_and_skips_uniform_worlds) {
     CHECK(out[0] >= 49 && out[1] >= 49);
 }
 
+TEST(host_pool_headroom_distributes_leftover_to_overflowing_donors) {
+    /* Unused host-pool budget goes to overflowing ranks proportional to overflow, bounded by each
+     * rank's resident donor footprint so non-overflowing ranks stay at zero. */
+    std::vector<int64_t> host = { 24000, 24000, 200 };
+    const int64_t added = vram_budget_host_pool_headroom(
+        { 24000, 24000, 200 }, { 17000, 17000, 30000 }, 54000, &host);
+    CHECK_EQ(added, 5800ll);
+    CHECK_EQ(host[0] + host[1] + host[2], 54000ll);
+    CHECK(host[0] > 26800ll && host[1] > 26800ll);
+    CHECK_EQ(host[2], 200ll + (54000ll - 48200ll - (host[0] - 24000ll) - (host[1] - 24000ll)));
+
+    /* Donor cap bounds allocation even if total host pool is huge. */
+    std::vector<int64_t> small = { 1000, 0 };
+    CHECK_EQ(vram_budget_host_pool_headroom({ 1000, 0 }, { 500, 2000 }, 10000, &small), 500ll);
+    CHECK_EQ(small[0], 1500ll);
+    CHECK_EQ(small[1], 0ll);
+}
+
 TEST(reborn_entry_while_pending_doomed_survives_and_second_forget_clears_it) {
     /* (A) Entry forgotten while pending writeback, then reborn via note_used before report():
      * report() must resurrect it on Device with the new blocks and free the old host slot. */

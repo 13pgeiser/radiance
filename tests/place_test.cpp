@@ -4957,4 +4957,66 @@ TEST(weight_alias_uses_no_extra_footprint_and_tracks_base_residency) {
     CHECK_EQ(as->generation, bs->generation);
 }
 
+TEST(mover_uses_spare_host_pool_room_for_free_donor_slots) {
+    /* Spare pinned host-pool MiB past the overflow units becomes free pool slots on movable
+     * classes so initial-VRAM donors can demote without starving the pool. */
+    HeatFixture hf;
+    Pools pools;
+    Config c = hf.cfg;
+    c.host_pool_mib = 256;
+    c.vram_kv_mib = 16;
+    c.gpu_headroom_mib = 1;
+    CHECK_OK(pools.configure(c, /*vram_capacity=*/0, &rad_malloc_allocator(),
+                             &rad_malloc_allocator()));
+
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 0;
+    CHECK_OK(m.init(hf.f.prog, hf.plan, mc, &pools));
+    CHECK(pools.host_pinned().ok());
+
+    /* Pick an initial-VRAM unit (pool_slot < 0) and swap it against a pooled unit; with spare
+     * pool slots the demotion succeeds cleanly with zero starved_pool. */
+    HeatEngine h;
+    CHECK_OK(h.init(hf.plan, HeatParams{}));
+    const int32_t vram_u = hf.unit_of_expert(0);
+    const int32_t host_u = hf.unit_of_expert(7);
+    REQUIRE(h.tier(vram_u) == Tier::VRAM && h.tier(host_u) != Tier::VRAM);
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.begin_dispatch(0, &h));
+    h.set_busy(host_u, true);
+    h.set_busy(vram_u, true);
+    CHECK_OK(m.issue(Swap{ host_u, vram_u }, &h));
+    CHECK_EQ(m.stats().starved_pool, (uint64_t)0);
+    CHECK(m.stats().d2h_bytes > 0);
+    for (int d = 1; d < 16 && (h.busy(vram_u) || h.busy(host_u)); ++d) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(d, &h));
+    }
+    CHECK_EQ(m.stats().demotions, (uint64_t)1);
+    rad_stream_destroy(compute);
+}
+
+TEST(heat_layer_floor_protects_thin_layer_from_demotion) {
+    /* Layer 1 starts below floor (85% of mean 4.0 -> floor 3; 2 <= 3) while layer 0 has 6 > 3.
+     * Even if layer 1 holds the coldest expert (0 vs layer 0's 2.0), the victim comes from layer 0
+     * rather than stripping layer 1 further. */
+    TwoLayers t;
+    REQUIRE_EQ(t.build(6, 2), RAD_OK);
+    for (int e = 0; e < 6; ++e) t.heat(0, e, 2.0f);
+    t.heat(1, 7, 10.0f);
+    Swap s;
+    REQUIRE(t.h.pick(&s));
+    CHECK_EQ(s.promote, t.unit(1, 7));
+    CHECK(s.demote >= t.unit(0, 0) && s.demote <= t.unit(0, 5));
+    std::vector<Swap> sw;
+    CHECK_OK(t.h.step(&sw));
+    REQUIRE(!sw.empty());
+    CHECK_EQ(sw[0].promote, s.promote);
+    CHECK_EQ(sw[0].demote, s.demote);
+}
+
 RAD_TEST_MAIN()

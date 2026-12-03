@@ -180,6 +180,19 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         }
     }
 
+    /* Spare pinned host pool bytes past what every class initially holds become free slots on
+     * movable classes, so initial-VRAM donors can demote under active loans without starving the
+     * pool or bouncing off donor_slot. */
+    int64_t spare_host = 0;
+    if (budget_ && plan.dynamic) {
+        int64_t planned_pool = 0;
+        for (size_t c = 0; c < plan.classes.size(); ++c)
+            if (n_pool[c] > 0)
+                planned_pool += align_up(n_pool[c] * plan.classes[c].stride, RAD_ALIGN_UNIT);
+        spare_host = std::max<int64_t>(0, budget_->host_pinned().avail() - planned_pool -
+                                              RAD_ALIGN_UNIT);
+    }
+
     /* ---- allocate ------------------------------------------------------------------------- */
     int64_t total_shadow = 0, total_turn = 0, total_slab = 0, total_pool = 0;
     for (size_t c = 0; c < plan.classes.size(); ++c) {
@@ -207,7 +220,13 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         total_turn += cp.n_turn;
         cp.slab.init(slab_slots, sc.stride);
         total_slab += slab_slots;
-        total_pool += n_pool[c];
+        int64_t extra_pool = 0;
+        if (plan.dynamic && sc.movable && n_pool[c] > 0 && spare_host >= sc.stride) {
+            extra_pool = std::min<int64_t>(n_slab[c], spare_host / sc.stride);
+            spare_host = std::max<int64_t>(0, spare_host - extra_pool * sc.stride - RAD_ALIGN_UNIT);
+        }
+        const int64_t pool_slots = n_pool[c] + extra_pool;
+        total_pool += pool_slots;
         if (slab_slots > 0) {
             /* Tail padding: a kernel assembling a packed code window from a wide read may read a
              * few bytes past the last slot; without padding that runs off the allocation and
@@ -223,12 +242,12 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         for (int64_t s = n_slab[c]; s < slab_slots; ++s) cp.slab.add_free(s);
         total_shadow += shadow + sc.n_stage;
 
-        cp.pool.init(n_pool[c], sc.stride);
-        if (n_pool[c] > 0) {
-            cp.pool_base = reserve(sc.name.c_str(), n_pool[c] * sc.stride, RAD_MEM_HOST_PINNED);
+        cp.pool.init(pool_slots, sc.stride);
+        if (pool_slots > 0) {
+            cp.pool_base = reserve(sc.name.c_str(), pool_slots * sc.stride, RAD_MEM_HOST_PINNED);
             if (!cp.pool_base) {
                 RAD_ERR("mover: no pinned host memory for the '%s' pool: %lld slots of %s",
-                        sc.name.c_str(), (long long)n_pool[c], humanb(sc.stride).c_str());
+                        sc.name.c_str(), (long long)pool_slots, humanb(sc.stride).c_str());
                 return RAD_E_NOMEM;
             }
             /* The pool's base as the card addresses it (equal to the host address on a unified
@@ -243,6 +262,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
                 cp.pool_dev = cp.pool_base;
             }
         }
+        for (int64_t g = n_pool[c]; g < pool_slots; ++g) cp.pool.add_free(g);
         /* The pool free list starts empty: every pooled unit occupies its slot. The engine primes
          * off the shadow slots and then alternates, a promotion freeing the pool slot a demotion
          * needs.

@@ -624,4 +624,49 @@ bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64
     return true;
 }
 
+int64_t vram_budget_host_pool_headroom(const std::vector<int64_t>& overflow_mib,
+                                       const std::vector<int64_t>& donor_cap_mib,
+                                       int64_t total_host_mib, std::vector<int64_t>* host_mib) {
+    if (!host_mib || host_mib->size() != overflow_mib.size() ||
+        donor_cap_mib.size() != overflow_mib.size() || total_host_mib <= 0)
+        return 0;
+    const size_t n = overflow_mib.size();
+    int64_t sum = 0, over_sum = 0, cap_sum = 0;
+    std::vector<int64_t> cap(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        sum += std::max<int64_t>(0, (*host_mib)[i]);
+        if (overflow_mib[i] > 0 && donor_cap_mib[i] > 0) {
+            cap[i] = donor_cap_mib[i];
+            over_sum += overflow_mib[i];
+            cap_sum += cap[i];
+        }
+    }
+    const int64_t spare = std::min(total_host_mib - sum, cap_sum);
+    if (spare <= 0 || over_sum <= 0) return 0;
+
+    int64_t given = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (cap[i] <= 0) continue;
+        const int64_t add = std::min(cap[i], (int64_t)(((__int128)spare * overflow_mib[i]) / over_sum));
+        (*host_mib)[i] += add;
+        cap[i] -= add;
+        given += add;
+    }
+    int64_t rem = spare - given;
+    while (rem > 0) {
+        bool progressed = false;
+        for (size_t i = 0; i < n && rem > 0; ++i) {
+            if (cap[i] > 0) {
+                ++(*host_mib)[i];
+                --cap[i];
+                ++given;
+                --rem;
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+    return given;
+}
+
 }  /* namespace rad */

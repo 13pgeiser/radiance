@@ -2704,19 +2704,31 @@ int Engine::plan() {
         }
         /* Overflow-proportional host-pool re-split: when ranks hold unequal expert counts or
          * per-card VRAM, move host-pool room from ranks whose weights fit in VRAM to peers that
-         * overflow. */
+         * overflow. Any leftover budget inside --host-pool-mib funds spare donor pool slots so
+         * initial-VRAM experts can demote while loans occupy VRAM without starving the pool. */
         if (ranks_.size() > 1 && cfg_.host_pool_mib > 0 && cfg_.placement == "expert_tiered") {
             const std::vector<int64_t> over = overflow_mib();
+            const int64_t total_host = cfg_.host_pool_mib * (int64_t)ranks_.size();
             std::vector<int64_t> split;
-            if (vram_budget_host_pool_split(over, cfg_.host_pool_mib * (int64_t)ranks_.size(),
-                                            &split)) {
+            if (vram_budget_host_pool_split(over, total_host, &split)) {
+                std::vector<int64_t> donor_cap(ranks_.size(), 0);
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    if (over[i] <= 0) continue;
+                    const int64_t stat_mib = (facts[i].statics + kMiB - 1) / kMiB;
+                    donor_cap[i] = std::max<int64_t>(0, rank_cfg_[i].vram_weights_mib - stat_mib);
+                }
+                const int64_t spare_added =
+                    vram_budget_host_pool_headroom(over, donor_cap, total_host, &split);
                 std::string msg;
                 for (size_t i = 0; i < ranks_.size(); ++i) {
                     rank_cfg_[i].host_pool_mib = split[i];
                     if (split[i] == 0 && over[i] == 0) rank_cfg_[i].weights_disk_tier = false;
                     msg += fmt("%srank %zu %lld MiB", i ? ", " : "", i, (long long)split[i]);
                 }
-                RAD_INFO("host pool: re-split by per-rank overflow (%s)", msg.c_str());
+                RAD_INFO("host pool: re-split by per-rank overflow (%s%s)", msg.c_str(),
+                         spare_added > 0 ? fmt(", +%lld MiB donor headroom",
+                                               (long long)spare_added).c_str()
+                                         : "");
             }
         }
         /* Each rank's own ring, above every planned buffer, as the common one is placed above. */
