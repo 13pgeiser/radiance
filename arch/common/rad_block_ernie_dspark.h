@@ -107,11 +107,11 @@ struct ErnieDspark {
 
     /* One draft stage: model.mtp.i, the trunk's H+MoE layer without the compressor. */
     struct Stage {
-        ManifoldConn attn_hc{}, ffn_hc{};
-        rad_weight   attn_gain = 0, ffn_gain = 0;
-        rad_op       attn_norm = 0, attn_quant = 0, ffn_norm = 0, ffn_quant = 0;
-        ErnieHca     hca{};
-        ErnieMoe     moe{};
+        ManifoldConn  attn_hc{}, ffn_hc{};
+        rad_weight    attn_gain = 0, ffn_gain = 0;
+        NormQuantPair attn_nq{}, ffn_nq{};
+        ErnieHca      hca{};
+        ErnieMoe      moe{};
     };
 
     Geom    g{};
@@ -133,8 +133,9 @@ struct ErnieDspark {
     ActQ       head_act{};
     rad_weight w_hc_fn = 0, w_hc_scale = 0, w_hc_base = 0, w_norm = 0;
     rad_op     op_embed = 0, op_embed_ar = 0, op_expand = 0, op_contract = 0, op_norm = 0;
+    bool       expand_hc = false;
     rad_op     op_gather = 0, op_logits = 0, op_head_q = 0, op_head_cast = 0, op_attn_ar = 0,
-               op_attn_ar_post = 0, op_zero_y = 0;
+               op_attn_ar_post = 0, op_ffn_ar_post = 0, op_zero_y = 0;
 
     /* ---- the walk */
     rad_buf    memb = 0, e = 0, bias = 0, lg = 0, lgb = 0, tidx = 0, tval = 0, pairs = 0,
@@ -174,7 +175,7 @@ private:
     int connection(RadBuilder* b, Names& nm, ManifoldConn& hc, const char* pre, const char* kind,
                    int l, const ManifoldConn::Wire& w) const;
     int norm_quant(RadBuilder* b, Names& nm, const char* declared, const char* src, int l,
-                   rad_weight* gain, rad_op* norm, rad_op* q) const;
+                   rad_weight* gain, NormQuantPair* nq) const;
     rad_op rmsnorm(RadBuilder* b, int64_t rows, rad_weight w, rad_buf x, rad_buf y) const {
         return rw(b,
                   RAD_OP(b, "rmsnorm",
@@ -208,14 +209,11 @@ inline int ErnieDspark::connection(RadBuilder* b, Names& nm, ManifoldConn& hc, c
 }
 
 inline int ErnieDspark::norm_quant(RadBuilder* b, Names& nm, const char* declared, const char* src,
-                                   int l, rad_weight* gain, rad_op* norm, rad_op* q) const {
+                                   int l, rad_weight* gain, NormQuantPair* nq) const {
     RAD_ARCH_TRY(map_copy(b, declared, src));
     *gain = decl_w(b, declared, RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                    grp_layer(l));
-    if (!*gain) return RAD_E_INVAL;
-    *norm = rmsnorm(b, g.max_tok, *gain, t.x, t.act.x);
-    *q = decl_trunk_quant(b, g.max_tok, kEmbd, t.act);
-    return *norm && *q ? RAD_OK : RAD_E_INVAL;
+    return *gain ? nq->declare(b, g, *gain, t.x, t.act, kEmbd) : RAD_E_INVAL;
 }
 
 /* model.mtp.i at absolute layer base + i, in the trunk layer's order (declaration is liveness). */
@@ -228,7 +226,7 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
     if (!g.attn_zero)
         RAD_ARCH_TRY(norm_quant(b, nm, nm.f("blk.%d.attn_norm.weight", l),
                                 nm.ckpt("%s.input_layernorm.weight", pre), l, &s.attn_gain,
-                                &s.attn_norm, &s.attn_quant));
+                                &s.attn_nq));
     ErnieHca::Config hc{};
     hc.ratio = 0;
     hc.window = kWindow;
@@ -246,7 +244,7 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
                             { t.h1, t.x, t.y, t.h0, t.post, t.comb }));
     RAD_ARCH_TRY(norm_quant(b, nm, nm.f("blk.%d.ffn_norm.weight", l),
                             nm.ckpt("%s.post_attention_layernorm.weight", pre), l, &s.ffn_gain,
-                            &s.ffn_norm, &s.ffn_quant));
+                            &s.ffn_nq));
     ErnieMoe::Wire mw = t.mw;
     mw.in = t.act;
     mw.out = t.y;
@@ -422,27 +420,38 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                          RAD_WEIGHTS(t.token)),
                   {}, { t.x });
     op_embed_ar = GlmTp::reduce(b, g, t.x, true);
-    op_expand = rw(b,
-                   RAD_OP(b, "cast",
-                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kEmbd),
-                                     RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
-                          RAD_NOWEIGHTS),
-                   { t.x }, { t.h0 });
+    expand_hc = rad_op_declared(b, "hc_enter") != 0;
+    op_expand = expand_hc
+        ? rw(b,
+             RAD_OP(b, "hc_enter",
+                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kEmbd),
+                               RAD_INT("hc", kStreams), RAD_STR("dtype", g.dtype)),
+                    RAD_NOWEIGHTS),
+             { t.x }, { t.h0 })
+        : rw(b,
+             RAD_OP(b, "cast",
+                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kEmbd),
+                               RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
+                    RAD_NOWEIGHTS),
+             { t.x }, { t.h0 });
     if (!op_embed || (g.world > 1 && !op_embed_ar) || !op_expand) return RAD_E_INVAL;
     if (ErnieHca::split_of(g).out) {
         op_attn_ar = GlmTp::reduce(b, g, t.y, true);
         if (!op_attn_ar) return RAD_E_INVAL;
         if (g.world == 3 && rad_op_declared(b, "ar_mhc_post") != 0) {
             const int64_t fuse_max = g.max_tok < 32 ? g.max_tok : 32;
-            op_attn_ar_post = rw(
-                b,
-                RAD_OP(b, "ar_mhc_post",
-                       RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
-                                  RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
-                                  RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
-                       RAD_NOWEIGHTS),
-                { t.y, t.h0, t.post, t.comb }, { t.y, t.h1 });
-            if (!op_attn_ar_post) return RAD_E_INVAL;
+            auto decl_ar_post = [&](rad_buf h, rad_buf out) {
+                return rw(b,
+                          RAD_OP(b, "ar_mhc_post",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, fuse_max), RAD_INT("n", kEmbd),
+                                            RAD_INT("hc", kStreams), RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
+                                 RAD_NOWEIGHTS),
+                          { t.y, h, t.post, t.comb }, { t.y, out });
+            };
+            op_attn_ar_post = decl_ar_post(t.h0, t.h1);
+            op_ffn_ar_post = decl_ar_post(t.h1, t.h0);
+            if (!op_attn_ar_post || !op_ffn_ar_post) return RAD_E_INVAL;
         }
         if (g.attn_zero) {
             op_zero_y = rw(b, RAD_OP(b, "fill",
@@ -643,8 +652,12 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
     RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(t.token),
                 brows(t.x, T));
     if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * kEmbd, brows(t.x, T), RAD_NONE);
-    for (int i = 0; i < kStreams; ++i)
-        RAD_ISSUE_N(c, op_expand, T, brows(t.x, T), bcol(t.h0, i * kEmbd, kEmbd, T));
+    if (expand_hc) {
+        RAD_ISSUE_N(c, op_expand, T, brows(t.x, T), brows(t.h0, T));
+    } else {
+        for (int i = 0; i < kStreams; ++i)
+            RAD_ISSUE_N(c, op_expand, T, brows(t.x, T), bcol(t.h0, i * kEmbd, kEmbd, T));
+    }
     for (int i = 0; i < kStages; ++i) {
         const Stage& s = st[i];
         s.attn_hc.read(c, T);
@@ -652,9 +665,7 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             RAD_ISSUE_N(c, op_zero_y, T, brows(t.y, T));
             s.hca.step(c, batch);
         } else {
-            RAD_ISSUE_N(c, s.attn_norm, T, brows(t.x, T), RAD_W(s.attn_gain), brows(t.act.x, T));
-            RAD_ISSUE_N(c, s.attn_quant, T, brows(t.act.x, T), brows(t.act.cq(), T),
-                        brows(t.act.cs(), T));
+            s.attn_nq.step(c, T, s.attn_gain, t.x, t.act);
             s.hca.step(c, batch);
         }
         if (op_attn_ar_post && T <= 32) {
@@ -665,11 +676,14 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             s.attn_hc.write(c, T);
         }
         s.ffn_hc.read(c, T);
-        RAD_ISSUE_N(c, s.ffn_norm, T, brows(t.x, T), RAD_W(s.ffn_gain), brows(t.act.x, T));
-        RAD_ISSUE_N(c, s.ffn_quant, T, brows(t.act.x, T), brows(t.act.cq(), T),
-                    brows(t.act.cs(), T));
-        s.moe.step(c, batch);
-        s.ffn_hc.write(c, T);
+        s.ffn_nq.step(c, T, s.ffn_gain, t.x, t.act);
+        const bool ffn_take_ar = op_ffn_ar_post && s.moe.op_trunk_ar && T <= 32;
+        s.moe.step(c, batch, ffn_take_ar);
+        if (ffn_take_ar)
+            RAD_ISSUE_N(c, op_ffn_ar_post, T, brows(t.y, T), brows(t.h1, T), brows(t.post, T),
+                        brows(t.comb, T), brows(t.h0, T));
+        else
+            s.ffn_hc.write(c, T);
     }
 }
 

@@ -90,6 +90,7 @@ struct Model {
     /* IQ8R lm_head: gemm_nt_q over a self-quantised logit row, then cast to f32. Absent on a
      * bf16 head, which keeps logits_gemm. */
     bool head_iq8r = false;
+    bool expand_hc = false;
     LinearQ head_q{};
     ActQ head_act{};
     rad_buf head_bf16 = 0;
@@ -852,7 +853,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!m.zero_y) return RAD_E_INVAL;
         }
     }
-    m.expand = copy(b, g, m.x, m.h0);
+    m.expand_hc = rad_op_declared(b, "hc_enter") != 0;
+    m.expand = m.expand_hc
+        ? rw(b,
+             RAD_OP(b, "hc_enter",
+                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", kEmbd),
+                               RAD_INT("hc", kStreams), RAD_STR("dtype", g.dtype)),
+                    RAD_NOWEIGHTS),
+             { m.x }, { m.h0 })
+        : copy(b, g, m.x, m.h0);
+    if (!m.expand) return RAD_E_INVAL;
     for (int l = 0; l < kLayers; ++l) RAD_ARCH_TRY(layer(b, m, m.layers[l], l));
     /* Every rank keeps every paged cache whole when all ranks run attention (the trunk is
      * replicated); under attn_world < world (expert-only rank 2) mark all 5 paged groups zero on
@@ -893,8 +903,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * kEmbd, brows(m.x, T), RAD_NONE);
-    for (int i = 0; i < kStreams; ++i)
-        RAD_ISSUE_N(c, m.expand, T, brows(m.x, T), bcol(m.h0, i * kEmbd, kEmbd, T));
+    if (m.expand_hc) {
+        RAD_ISSUE_N(c, m.expand, T, brows(m.x, T), brows(m.h0, T));
+    } else {
+        for (int i = 0; i < kStreams; ++i)
+            RAD_ISSUE_N(c, m.expand, T, brows(m.x, T), bcol(m.h0, i * kEmbd, kEmbd, T));
+    }
     for (int i = 0; i < kLayers; ++i) {
         auto& l = m.layers[i];
         l.attn_hc.read(c, T);

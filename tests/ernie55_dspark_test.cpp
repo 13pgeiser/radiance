@@ -398,18 +398,19 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         const RadCtx& c = *ctxs[2];
         const std::vector<std::string> v = names_from(b, c);
 
-        /* Embedding (+ its exact all-reduce), four copies into the streams. */
+        /* Embedding (+ its exact all-reduce), broadcast into the four streams via hc_enter. */
         size_t p = 0;
         CHECK_EQ(v[p++], std::string("embed_lookup"));
         if (world > 1) CHECK_EQ(v[p++], std::string("all_reduce"));
-        for (int i = 0; i < 4; ++i) CHECK_EQ(v[p++], std::string("cast"));
-        /* Each stage: mhc_pre, input norm + codes, ..., the anchor-form hca_attn, ...,
-         * mhc_post, mhc_pre, post-attention norm + codes, the latent MoE, mhc_post. */
+        CHECK_EQ(v[p++], std::string("hc_enter"));
+        /* Each stage: mhc_pre, fused rmsnorm_had_quant_i8g, ..., the anchor-form hca_attn, ...,
+         * mhc_post, mhc_pre, fused rmsnorm_had_quant_i8g, the latent MoE, mhc_post. */
         for (int s = 0; s < 3; ++s) {
             const auto& st = m.ds.st[s];
             const long pre = find_issue(b, c, "mhc_pre", p);
             REQUIRE(pre >= 0);
             CHECK_EQ(c.issues[(size_t)pre].op, st.attn_hc.op_pre);
+            CHECK(find_issue(b, c, "rmsnorm_had_quant_i8g", (size_t)pre) >= 0);
             const long at = find_issue(b, c, "hca_attn", (size_t)pre);
             REQUIRE(at >= 0);
             const RecIssue& ai = c.issues[(size_t)at];
@@ -476,6 +477,8 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         CHECK_EQ(c.issues[p - 1].op, m.ds.op_wstep[7]);
         CHECK_EQ(p, v.size());
         CHECK_EQ(count_issued(v, "dspark_walk_step"), 8);
+        CHECK_EQ(count_issued(v, "hc_enter"), 1);
+        CHECK_EQ(count_issued(v, "rmsnorm_had_quant_i8g"), 12);
         CHECK_EQ(count_issued(v, "all_gather"), world > 1 ? 7 : 0);
         CHECK_EQ(count_issued(v, "ar_mhc_post"), world == 3 ? 3 : 0);
         /* At TP3 (T <= 32), the 3 stage attention all_reduces fuse into ar_mhc_post. */
@@ -492,6 +495,8 @@ TEST(ernie55_dspark_query_pass_runs_three_stages_and_the_walk_in_order) {
         dspark_encs(b);
         b.undeclared.insert("dspark_walk_step");
         b.undeclared.insert("ar_mhc_post");
+        b.undeclared.insert("hc_enter");
+        b.undeclared.insert("rmsnorm_had_quant_i8g");
         RadBuildCtx ctx = dspark_ctx(rank, world);
         REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
         const auto& m = *ernie55::models[rank];
