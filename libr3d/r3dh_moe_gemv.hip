@@ -18,6 +18,8 @@
 #include "r3dh_args.h"
 #include "r3dh_chain.h"
 #include "r3dh_emit.h"
+#include "r3dh_fwht.h"
+#include "r3dh_q8.h"
 #include "r3dh_fp8_wmma.h"
 #include "r3dh_wmma.h"
 
@@ -25,6 +27,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 
 namespace {
 
@@ -37,6 +41,10 @@ struct Route {
     const int32_t* off;
     uint16_t* Y;
     uint32_t T, N, n_expert, top_k, a_ld, as_ld, y_ld, a_group, a_sorted;
+    struct Gated148 {
+        uint16_t* H;  int8_t* Q;  float* S;  unsigned* cnt;
+        uint32_t  n, q_ld, s_ld;
+    } g;
 };
 /* One class of experts: entry e of the weight and scale tables (a pointer array where the
  * stride is 0, else a stacked plane), `w_ld` bytes a weight row, `s_ld` an E4M3 scale a row and
@@ -97,6 +105,43 @@ __device__ __forceinline__ void halve(float (&v)[16], uint32_t lane) {
     }
 }
 
+/* Ticket 148: gated_had_quant_i8g's rounding, absmax and code packing, copied from
+ * r3dh_gated_quant.hip:26-44 and :63-76 so the fused epilogue makes the pair's bytes. */
+__device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
+__device__ __forceinline__ uint16_t f2bf(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+__device__ __forceinline__ float gated_wave_max(float v) {
+    v = fmaxf(v, r3dh_xor_lane<16>(v)); v = fmaxf(v, r3dh_xor_lane<8>(v));
+    v = fmaxf(v, r3dh_xor_lane<4>(v));  v = fmaxf(v, r3dh_xor_lane<2>(v));
+    v = fmaxf(v, r3dh_xor_lane<1>(v));  return v;
+}
+/* One 128-column group of one sorted row, from the row's gate and up planes (this row's base
+ * pointers): silu(gate) * up rounded once, the 128-wide Hadamard, the int8 group. */
+__device__ __forceinline__ void gated_group(const uint16_t* __restrict__ cfg,
+                                            const uint16_t* __restrict__ cup, uint32_t g,
+                                            int8_t* __restrict__ q, float* __restrict__ s,
+                                            uint32_t row, uint32_t q_ld, uint32_t s_ld,
+                                            uint32_t lane) {
+    const uint32_t c0 = g * 128u + lane * 4u;
+    float v[4];
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+        const float gv = bf2f(cfg[c0 + j]);
+        const float a = gv / (1.0f + expf(-gv));
+        const uint16_t h = f2bf(a * bf2f(cup[c0 + j]));
+        v[j] = bf2f(h);
+    }
+    r3dh_fwht_wave<128>(v, (int)lane);
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    m = gated_wave_max(m);
+    const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+    if (lane == 0) s[(size_t)row * s_ld + g] = sc;
+    *(uint32_t*)(q + (size_t)row * q_ld + c0) =
+        q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+}
+
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ void levels(uint32_t nib, const Lv& t, h2& l01, h2& l23) {
@@ -109,16 +154,19 @@ __device__ __forceinline__ void levels(uint32_t nib, const Lv& t, h2& l01, h2& l
 
 /* Block (x, y): columns 128x.., sorted row y, which serves only where it opens its expert's
  * run; the block at y == live zeroes the rows past the live ones. */
+template <bool GATED>
 __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, const Cls& c1,
                                                const Lv& lv) {
     __shared__ __attribute__((aligned(16))) int8_t sa[kRows * kMaxK];
     __shared__ float ss[kRows * (kMaxK / 128)];
-    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u), wave = tid / kWave;
     const uint32_t y = blockIdx.y, n0 = blockIdx.x * (16u * kWaves) + (tid / kWave) * 16u;
     const uint32_t live = (uint32_t)R.off[R.n_expert];
     if (y >= live) {
-        if (y == live && n0 < R.N)
-            for (uint32_t i = live + (lane >> 4); i < R.T; i += 2u) R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
+        if constexpr (!GATED) {
+            if (y == live && n0 < R.N)
+                for (uint32_t i = live + (lane >> 4); i < R.T; i += 2u) R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
+        }
         return;
     }
     const uint32_t ex = expert_of(R.off, R.n_expert, y);
@@ -142,7 +190,8 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
     __syncthreads();
     if (n0 >= R.N) return;
     if (n0 >= c.n) {   /* a narrower class: its columns past n are zero */
-        for (uint32_t i = y + (lane >> 4); i < r1; i += 2u) R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
+        if constexpr (!GATED)
+            for (uint32_t i = y + (lane >> 4); i < r1; i += 2u) R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
         return;
     }
     bool vr[kRows];
@@ -204,16 +253,47 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
         ws0 = wn0;
         ws1 = wn1;
     }
-    if (lane >= 16u) return;
+    if constexpr (!GATED) {
+        if (lane >= 16u) return;
 #pragma unroll
-    for (uint32_t r = 0; r < kRows; ++r)
-        if (r < cnt) R.Y[(size_t)(y + r) * R.y_ld + n0 + col] = halo::f32_to_bf16(acc[r]);
+        for (uint32_t r = 0; r < kRows; ++r)
+            if (r < cnt) R.Y[(size_t)(y + r) * R.y_ld + n0 + col] = halo::f32_to_bf16(acc[r]);
+    } else {
+        const uint32_t groups = R.N / 2u / 128u, g = blockIdx.x % groups, half = blockIdx.x / groups;
+        if (lane < 16u)
+#pragma unroll
+            for (uint32_t r = 0; r < kRows; ++r)
+                if (r < cnt)
+                    R.g.H[(size_t)(y + r) * (2u * R.g.n) + half * R.g.n + g * 128u + 16u * wave + col] =
+                        halo::f32_to_bf16(acc[r]);
+        __threadfence();
+        __syncthreads();
+        __shared__ unsigned s_hit[kRows];
+        if (tid == 0)
+#pragma unroll
+            for (uint32_t r = 0; r < kRows; ++r)
+                s_hit[r] = r < cnt ? __hip_atomic_fetch_add(&R.g.cnt[(y + r) * groups + g], 1u,
+                                                            __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT)
+                                   : 0u;
+        __syncthreads();
+        if (wave != 0u) return;
+        __threadfence();
+#pragma unroll
+        for (uint32_t r = 0; r < kRows; ++r) {
+            if (r >= cnt || s_hit[r] != 1u) continue;
+            if (tid == 0) __hip_atomic_store(&R.g.cnt[(y + r) * groups + g], 0u, __ATOMIC_RELAXED,
+                                             __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence();
+            const uint16_t* cfg = R.g.H + (size_t)(y + r) * (2u * R.g.n);
+            gated_group(cfg, cfg + R.g.n, g, R.g.Q, R.g.S, y + r, R.g.q_ld, R.g.s_ld, lane);
+        }
+    }
 }
 
-template <class CH>
+template <class CH, bool GATED>
 __global__ __launch_bounds__(kWaves * kWave) void moe_w4nl_gemv_kernel(Route R, Cls c0, Cls c1, Lv lv) {
     if (CH::on) r3dh_chain_wait();
-    w4nl_gemv_body(R, c0, c1, lv);
+    w4nl_gemv_body<GATED>(R, c0, c1, lv);
     if (CH::on) r3dh_chain_done();
 }
 
@@ -249,6 +329,30 @@ bool lv_of(Lv* out) {
 }
 
 }  // namespace
+
+/* Ticket 148: one block a stream, zeroed once. Every group's last arriver resets its own counter,
+ * so a stream's launches can share the block; launches that share it must not overlap (one stream
+ * per rank orders them -- the same contract as ru_conv_ctr in r3d_gdn_tree_fold.hip). The arrival
+ * counters are the block's head, the gate|up cargo the 2 MiB after them. */
+constexpr unsigned kMaxGatedCtr = 16384;
+struct GatedBlk { unsigned* p; int dev; };
+static std::mutex g_gated_mu;
+static std::map<RadStream, GatedBlk> g_gated;
+static unsigned* gated_blk(RadStream s) {
+    std::lock_guard<std::mutex> lk(g_gated_mu);
+    if (auto it = g_gated.find(s); it != g_gated.end()) return it->second.p;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return nullptr;
+    const size_t bytes = (size_t)kMaxGatedCtr * 4u + (2u << 20);
+    void* p = nullptr;
+    if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+    if (hipMemset(p, 0, bytes) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(p);
+        return nullptr;
+    }
+    g_gated.emplace(s, GatedBlk{ (unsigned*)p, dev });
+    return (unsigned*)p;
+}
 
 /* The GEMV where it serves the call (w4nl64a8i8h, two classes, one part, every expert's run at
  * most four rows, K within the staging), else RAD_E_UNSUPPORTED with nothing launched. Operands
@@ -328,8 +432,103 @@ int r3dh_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
     R.a_group = (uint32_t)a_group;
     R.a_sorted = a_sorted ? 1u : 0u;
     const dim3 grid((unsigned)((N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)T), block(kWaves * kWave);
-    const int rc = chain ? R3DH_EMIT(stream, moe_w4nl_gemv_kernel<r4dchain>, grid, block, 0, R, cl[0], cl[1], lv)
-                         : R3DH_EMIT(stream, moe_w4nl_gemv_kernel<HaloUnchained>, grid, block, 0, R, cl[0], cl[1], lv);
+    const int rc = chain ? R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, false>), grid, block, 0, R, cl[0], cl[1], lv)
+                         : R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, false>), grid, block, 0, R, cl[0], cl[1], lv);
+    if (rc != RAD_OK) return rc;
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
+}
+
+/* moe_gemm_q_gated (ticket 148): the parts=2 stacked gate|up GEMV with gated_had_quant_i8g's pass
+ * in its epilogue -- silu(gate) * up, one 128-wide Hadamard, the int8 group -- writing the down
+ * projection's operand pair: q int8 [T, N/2] and an f32 scale per (row, 128). Operands as
+ * moe_gemm_q's [0..7], then [8] q and [9] scale; decode only (T <= kRows * top_k), else
+ * RAD_E_UNSUPPORTED with nothing launched. */
+extern "C" int r3dh_rad_moe_w4nl_gated(const RadArgs* a, RadStream stream) {
+    const char* wdt = r3dh_gets(a, "dtype");
+    if (!wdt || std::strcmp(wdt, "w4nl64a8i8h")) return RAD_E_UNSUPPORTED;
+    const RadTensor *A = r3dh_opt(a, 0), *As = r3dh_opt(a, 1), *sorted = r3dh_opt(a, 4),
+                    *off = r3dh_opt(a, 5), *Q = r3dh_opt(a, 8), *S = r3dh_opt(a, 9);
+    const RadTensor* Wc[2] = { r3dh_opt(a, 2), r3dh_opt(a, 6) };
+    const RadTensor* Wsc[2] = { r3dh_opt(a, 3), r3dh_opt(a, 7) };
+    if (!A || !As || !sorted || !off || !Q || !S || !Wc[0] || !Wsc[0] || !Wc[1] || !Wsc[1])
+        return RAD_E_UNSUPPORTED;
+    const char* act = r3dh_gets(a, "act");
+    if (act && std::strcmp(act, "silu")) return RAD_E_UNSUPPORTED;
+    const long long N0 = r3dh_geti_or(a, "N", 0), K0 = r3dh_geti_or(a, "K", 0);
+    const long long Nc[2] = { N0, r3dh_geti_or(a, "N_odd", N0) };
+    const long long Kc[2] = { K0, r3dh_geti_or(a, "K_odd", K0) };
+    const long long n_expert = r3dh_geti_or(a, "n_expert", 0), top_k = r3dh_geti_or(a, "top_k", 0);
+    const long long a_group = r3dh_geti_or(a, "a_group", 128);
+    if (r3dh_geti_or(a, "parts", 1) != 2 || r3dh_geti_or(a, "group", 128) != 128)
+        return RAD_E_UNSUPPORTED;
+    if (n_expert <= 0 || top_k <= 0 || (a_group != 128 && a_group != 256)) return RAD_E_UNSUPPORTED;
+    long long N = 0, K = 0;
+    for (int q = 0; q < 2; ++q) {
+        if (Nc[q] <= 0 || Kc[q] <= 0 || Nc[q] % 16 || Kc[q] % 128 || Kc[q] % a_group) return RAD_E_UNSUPPORTED;
+        N = Nc[q] > N ? Nc[q] : N;
+        K = Kc[q] > K ? Kc[q] : K;
+    }
+    /* stacked gate|up with no pad part, and whole 128-column quantiser groups in each half */
+    if (Nc[0] != Nc[1] || Nc[0] != N0 || (N0 / 2) % 128) return RAD_E_UNSUPPORTED;
+    if (K > (long long)kMaxK) return RAD_E_UNSUPPORTED;
+    if (A->dtype != RAD_I8 || As->dtype != RAD_F32 || Q->dtype != RAD_I8 || S->dtype != RAD_F32 ||
+        sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return RAD_E_UNSUPPORTED;
+    long long T = 0, M = 0, Ms = 0, Tq = 0, Ts = 0;
+    const long long q_ld = r3dh_rows_pitch(Q, N0 / 2, &Tq);
+    const long long s_ld = r3dh_rows_pitch(S, N0 / 2 / 128, &Ts);
+    const long long a_ld = r3dh_rows_pitch(A, K, &M);
+    const long long as_ld = r3dh_rows_pitch(As, K / a_group, &Ms);
+    T = Tq;
+    if (q_ld < 0 || Tq <= 0 || s_ld < 0 || Tq != Ts || a_ld < 0 || a_ld % 16 || M <= 0 ||
+        as_ld < 0 || Ms < M)
+        return RAD_E_UNSUPPORTED;
+    /* the GEMV's own band: every expert's run is at most a token's top_k rows */
+    if (T > (long long)kRows * top_k) return RAD_E_UNSUPPORTED;
+    if (r3dh_numel(sorted) < T || r3dh_numel(off) < n_expert + 1) return RAD_E_UNSUPPORTED;
+    const char* ord = r3dh_gets(a, "a_order");
+    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
+    if (ord && !a_sorted && std::strcmp(ord, "token")) return RAD_E_UNSUPPORTED;
+    if (M < (a_sorted ? T : (T + top_k - 1) / top_k) || !r3dh_aligned(A->data, 16))
+        return RAD_E_UNSUPPORTED;
+    if (T * (N0 / 2 / 128) > (long long)kMaxGatedCtr) return RAD_E_UNSUPPORTED;
+    if (T * N0 * 2 > (long long)(2u << 20)) return RAD_E_UNSUPPORTED;
+    Lv lv;
+    if (!lv_of(&lv)) return RAD_E_UNSUPPORTED;
+    Cls cl[2]{};
+    for (int q = 0; q < 2; ++q) {
+        const long long cnt = (n_expert + 1 - q) / 2;
+        long long wld = 0, sld = 0;
+        if (tab_of(Wc[q], (uint32_t)R3DH_DT_MOEW4, 4, cnt, Nc[q], Kc[q], &cl[q].w, &cl[q].w_s0, &wld) != RAD_OK ||
+            tab_of(Wsc[q], RAD_F8E4M3, 8, cnt, Nc[q], Kc[q] / 64, &cl[q].s, &cl[q].s_s0, &sld) != RAD_OK ||
+            wld % 2)
+            return RAD_E_UNSUPPORTED;
+        cl[q].w_ld = (uint32_t)(wld / 2);
+        cl[q].s_ld = (uint32_t)(Kc[q] / 64);
+        cl[q].n = (uint32_t)Nc[q];
+        cl[q].k = (uint32_t)Kc[q];
+    }
+    unsigned* blk = gated_blk(stream);
+    if (!blk) return RAD_E_UNSUPPORTED;
+    Route R{};
+    R.A = (const int8_t*)A->data;
+    R.As = (const float*)As->data;
+    R.sorted = (const int32_t*)sorted->data;
+    R.off = (const int32_t*)off->data;
+    R.T = (uint32_t)T;
+    R.N = (uint32_t)N;
+    R.n_expert = (uint32_t)n_expert;
+    R.top_k = (uint32_t)top_k;
+    R.a_ld = (uint32_t)a_ld;
+    R.as_ld = (uint32_t)as_ld;
+    R.a_group = (uint32_t)a_group;
+    R.a_sorted = a_sorted ? 1u : 0u;
+    R.g = Route::Gated148{ (uint16_t*)(blk + kMaxGatedCtr), (int8_t*)Q->data, (float*)S->data, blk,
+                           (uint32_t)(N0 / 2), (uint32_t)q_ld, (uint32_t)s_ld };
+    const dim3 grid((unsigned)((N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)T), block(kWaves * kWave);
+    const bool chain = r3dh_geti_or(a, "chain", 0) != 0;
+    const int rc = chain ? R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, true>), grid, block, 0, R, cl[0], cl[1], lv)
+                         : R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, true>), grid, block, 0, R, cl[0], cl[1], lv);
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }

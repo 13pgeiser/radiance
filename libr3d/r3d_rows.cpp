@@ -160,6 +160,28 @@ static const RadOperandSpec oGemmBias[] = { { "a", RAD_OPD_IN, 0 },
 /* `a_group` is an int8 activation's scale group, which no row here reads: the dtypes this library
  * serves take E4M3 or int4 activations, and the op's schema is one for every library. */
 
+/* moe_gemm_q_gated (ticket 148): the grouped gate_up GEMM with gated_had_quant_i8g's pass in its
+ * epilogue. `w` / `w_scale` / `w_odd` / `w_odd_scale` are moe_gemm_q's tables; `parts` is 2 and the
+ * columns [0, N/2) are gate, [N/2, N) up. Output is the down projection's operand pair: int8 codes
+ * [T, N/2] and an f32 scale per (row, 128), byte-identical to moe_gemm_q + gated_had_quant_i8g. */
+static const RadOperandSpec oMoeGemmQGated[] = { { "a", RAD_OPD_IN, 0 },
+                                                 { "a_scale", RAD_OPD_IN, 1 },
+                                                 { "w", RAD_OPD_WTAB, 0 },
+                                                 { "w_scale", RAD_OPD_WTAB, 0 },
+                                                 { "sorted_tok", RAD_OPD_IN, 0 },
+                                                 { "expert_offset", RAD_OPD_IN, 0 },
+                                                 { "w_odd", RAD_OPD_WTAB, 0 },
+                                                 { "w_odd_scale", RAD_OPD_WTAB, 0 },
+                                                 { "q", RAD_OPD_OUT, 0 },
+                                                 { "scale", RAD_OPD_OUT, 0 },
+                                                 { "split", RAD_OPD_IN, 1 } };
+static const RadParamSpec pMoeGemmQGated[] = { P_INT("M"), P_INT("N"), P_INT("K"),
+                                               P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
+                                               P_STR("a_order"), P_STR("dtype"),
+                                               P_INTO("N_odd"), P_INTO("K_odd"),
+                                               P_INTO("parts"), P_INTO("a_group"),
+                                               P_STRO("act") };
+
 /* moe_gemm_q dtype w4a8: the grouped int4 GEMM (r3d_moe_gemm_w4a8.hip) is a row of the moe_gemm_q
  * op above (two's-complement int4 experts, a bf16 scale per (row, 128 of K), bf16 out; the int8 or
  * E4M3 activation arm is picked by `a`'s dtype). It reuses moe_gemm_q's ten-operand parity schema. */
@@ -904,6 +926,11 @@ static const RadConstraint cMoeGemmI8A8[] = {
  * a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and 256). */
 static const RadConstraint cMoeGemmW4nl[] = { C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128),
     C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1), C_EQ("group", 128),
+    C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128), C_LE("a_group", 256) };
+/* moe_gemm_q_gated at w4nl: moe_gemm_w4nl's GEMV band (four sorted rows an expert, so M <= 4). */
+static const RadConstraint cMoeGemmW4nlGated[] = {
+    C_GE("M", 1), C_LE("M", 4), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1),
+    C_LE("n_expert", 65536), C_GE("top_k", 1), C_EQ("group", 128),
     C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_GE("a_group", 128), C_LE("a_group", 256) };
 static const RadConstraint cMoeGemmW4A4[] = { C_IN("dtype", "w4a4"), C_GE("n_expert", 1),
                                                 C_GE("top_k", 1) };
@@ -1886,6 +1913,14 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "libhalo's moe_gemm_w4a8i8 launches: a GEMV up to four rows an expert, the 16-row (tile, run) decode grid or the run-aligned / uniform 32-row prefill forms by the band; K % 128 and K % a_group, N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
     "libhalo's moe_gemm_w4a8i8 planes: row-major nibble codes (permuted for the staging) of the w4nl table, E4M3 scale per (row, 64 or 32 of K) under the fixed 2^-13; int8 a with an f32 a_scale per (row, a_group of K); bf16 y in sorted order; every level exact in f16, the sums exact in f32, the fold as the reference",
     R3D_PRIO_ONLY, cMoeGemmW4nl, r3dh_rad_moe_gemm_w4a8i8, r3dh_rad_moe_gemm_w4a8_scratch, r3dh_rad_layout_moe_w4, r3dh_rad_relayout_moe_w4, nullptr, r3dh_rad_unrelayout_moe_w4),
+  /* moe_gemm_q_gated at w4nl: the parts=2 gate_up GEMV with silu, the 128-wide Hadamard and the int8
+   * group in its epilogue (ticket 148). Declared beside the pair; 148b issues it on the steps inside
+   * the row's M band and the pair on the others. */
+  ROW_DEV_NOTUNE("moe_gemm_w4nl_gated", "moe_gemm_q_gated", "moe",
+    "The grouped codebook-int4 gate_up GEMM with gated_had_quant_i8g in its epilogue: silu(gate) * up, one 128-wide Hadamard, and the int8 group the down projection reads, one launch instead of two",
+    "one block a (128 output columns, first sorted row of a run), eight waves of 16 columns, the K order and fold of moe_gemm_w4nl's GEMV; the gate half's block and the up half's block hand the group over through the op's per-stream cargo and an arrival counter, and the second composes and codes it; M <= 4 (four sorted rows an expert); K % 128 and K % a_group, a_group 128 or 256, N/2 % 128",
+    "libhalo's moe_gemm_w4a8i8 planes (moe_gemm_w4nl's), int8 a with an f32 a_scale per (row, a_group); q int8 [T, N/2] and scale f32 [T, N/256], byte-identical to moe_gemm_w4nl + gated_had_quant_i8g below each expert's live rows",
+    R3D_PRIO_ONLY, cMoeGemmW4nlGated, r3dh_rad_moe_w4nl_gated, nullptr, r3dh_rad_layout_moe_w4, r3dh_rad_relayout_moe_w4, nullptr, r3dh_rad_unrelayout_moe_w4),
    /* ------------------------------------------------------------------ r3d_moe_gemm_w4a4.hip
    *
    * The grouped int4xint4 GEMM: the two's-complement int4 weight AND int4 activation, one 128-block

@@ -185,6 +185,7 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w4a16asym_m64")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w5a16_m64")
                          || 0 == std::strcmp(k->name, "moe_gemm_w4nl")
+                         || 0 == std::strcmp(k->name, "moe_gemm_w4nl_gated")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_m16")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_iq8r_halo_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_i8a8_halo_m16")
@@ -202,7 +203,8 @@ static void check_table() {
                 fail("row '%s' lacks its packed weight hooks", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
                    || (k->relayout && !k->layout)
-                   || (k->unrelayout && 0 != std::strcmp(k->name, "moe_gemm_w4nl"))) {
+                   || (k->unrelayout && 0 != std::strcmp(k->name, "moe_gemm_w4nl") &&
+                       0 != std::strcmp(k->name, "moe_gemm_w4nl_gated"))) {
             fail("row '%s' declares a layout hook; libr3d stores weights in order", k->name);
         }
         if (!k->computes || !*k->computes || !k->shape || !*k->shape || !k->dtypes ||
@@ -8376,6 +8378,134 @@ static void check_moe_w4nl_numerics() {
                 fail("%s: %lld/%lld bit-identical, %lld one ulp off, %lld worse", what, exact, tot,
                      off1, worse);
         }
+        for (void* d : c.dev) (void)hipFree(d);
+    }
+
+    /* Ticket 148: moe_gemm_w4nl_gated (148a's row) against the same case's pair -- moe_gemm_w4nl at
+     * parts=2 into c.t[8], then gated_had_quant_i8g -- over the cases that fit the fused row's band
+     * (N % 256 == 0 so the gate half is whole 128-column groups, and M <= 4). */
+    using namespace moenum;
+    auto fused = (int (*)(const RadArgs*, RadStream))dlsym(g_h, "r3dh_rad_moe_w4nl_gated");
+    auto gq = (int (*)(const RadArgs*, RadStream))dlsym(g_h, "r3dh_rad_gated_had_quant_i8g");
+    const RadOpSchema* sg = find_schema("moe_gemm_q_gated");
+    if (!fused || !gq || !sg) {
+        fail("moe_gemm_w4nl_gated: entry point or schema missing");
+        return;
+    }
+    /* The GEMV is the w4nl64a8i8h plane (the fused entry refuses w4nl32a8i8h, as the pair's GEMV
+     * does); the cases with a 32-wide weight-scale group are the WMMA form's and are skipped. The
+     * extra M=4 case exercises four sorted rows an expert, the row's whole band. */
+    std::vector<W4nlSpec> gcs;
+    for (const W4nlSpec& sp : cs)
+        if (sp.G == 64 && sp.N % 256 == 0 && sp.M <= 4) gcs.push_back(sp);
+    gcs.push_back(W4nlSpec{ 4, 1024, 2048, 8, 8, 64, 128, "token", 0xA148u });
+    /* A served-band case: 16 experts, one sorted row each, so the pair's own dispatch takes the GEMV
+     * too (2T <= 3NE) and the two arms run the same gate|up arithmetic -- the isolated comparison. */
+    gcs.push_back(W4nlSpec{ 2, 1024, 2048, 16, 8, 64, 128, "token", 0xA149u });
+    for (const W4nlSpec& sp : gcs) {
+        char what[96];
+        std::snprintf(what, sizeof what, "moe_gemm_w4nl_gated N %lld K %lld NE %lld G %lld AG %lld %s",
+                      sp.N, sp.K, sp.NE, sp.G, sp.AG, sp.order);
+        Case c;
+        W4nlHost H;
+        if (build_w4nl_case(c, s, sp, &H)) { fail("%s: the case did not build", what); continue; }
+        const long long T = sp.M * sp.TK, N = sp.N, n = N / 2, G = n / 128;
+        /* The pair is the same case's parts=2 form; the fused row is handed it unchanged. */
+        for (int i = 0; i < c.n_p; ++i)
+            if (!std::strcmp(c.p[i].key, "parts")) c.p[i].ival = 2;
+        Dev dv;
+        void* dq1 = dv.put(nullptr, (size_t)(T * n));
+        void* dsc1 = dv.put(nullptr, (size_t)(T * G) * 4);
+        void* dq2 = dv.put(nullptr, (size_t)(T * n));
+        void* dsc2 = dv.put(nullptr, (size_t)(T * G) * 4);
+        RadArgs pa{};
+        pa.t = c.t; pa.n_t = 10; pa.p = c.p; pa.n_p = c.n_p;
+        RadTensor gt[3] = { c.t[8], dense(dq1, RAD_I8, T, n), dense(dsc1, RAD_F32, T, G) };
+        std::vector<RadParam> gp = { pi("M", T), pi("n", n), pi("group", 128),
+                                     ps("dtype", "bf16"), ps("act", "silu") };
+        RadArgs ga{ gt, 3, gp.data(), (int)gp.size(), nullptr, 0, nullptr, 0, 1 };
+        int rc = launch(&pa, nullptr);
+        if (rc == RAD_OK) rc = gq(&ga, nullptr);
+        (void)hipDeviceSynchronize();
+        if (rc != RAD_OK) {
+            fail("%s: the pair returned %d", what, rc);
+            for (void* d : c.dev) (void)hipFree(d);
+            continue;
+        }
+        std::vector<RadParam> fp;
+        for (int i = 0; i < c.n_p; ++i) fp.push_back(c.p[i]);
+        fp.push_back(ps("act", "silu"));
+        RadTensor ft[11];
+        for (int i = 0; i < 8; ++i) ft[i] = c.t[i];
+        ft[8] = dense(dq2, RAD_I8, T, n);
+        ft[9] = dense(dsc2, RAD_F32, T, G);
+        ft[10] = RadTensor{};
+        RadArgs fa{ ft, 11, fp.data(), (int)fp.size(), nullptr, 0, nullptr, 0, 1 };
+        const int rc2 = fused(&fa, nullptr);
+        (void)hipDeviceSynchronize();
+        if (rc2 != RAD_OK) {
+            fail("%s: the fused row returned %d", what, rc2);
+            for (void* d : c.dev) (void)hipFree(d);
+            continue;
+        }
+        const long long live = H.off[sp.NE];
+        std::vector<int8_t> hq1((size_t)(T * n)), hq2((size_t)(T * n));
+        std::vector<float> hsc1((size_t)(T * G)), hsc2((size_t)(T * G));
+        (void)hipMemcpy(hq1.data(), dq1, hq1.size(), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(hq2.data(), dq2, hq2.size(), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(hsc1.data(), dsc1, hsc1.size() * 4, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(hsc2.data(), dsc2, hsc2.size() * 4, hipMemcpyDeviceToHost);
+        long long bad_row = -1, bad_off = -1;
+        int bad_a = 0, bad_b = 0;
+        const char* bad_what = nullptr;
+        for (long long r = 0; r < live && bad_row < 0; ++r) {
+            for (long long i = 0; i < n; ++i)
+                if (hq1[(size_t)(r * n + i)] != hq2[(size_t)(r * n + i)]) {
+                    bad_row = r; bad_off = i; bad_what = "q";
+                    bad_a = (unsigned char)hq1[(size_t)(r * n + i)];
+                    bad_b = (unsigned char)hq2[(size_t)(r * n + i)];
+                    break;
+                }
+            if (bad_row >= 0) break;
+            const unsigned char* b1 = (const unsigned char*)(hsc1.data() + (size_t)r * G);
+            const unsigned char* b2 = (const unsigned char*)(hsc2.data() + (size_t)r * G);
+            for (long long i = 0; i < G * 4; ++i)
+                if (b1[i] != b2[i]) {
+                    bad_row = r; bad_off = i; bad_what = "scale"; bad_a = b1[i]; bad_b = b2[i];
+                    break;
+                }
+        }
+        hipStream_t hs = nullptr;
+        (void)hipStreamCreate(&hs);
+        auto timeit = [&](bool pair) {
+            for (int i = 0; i < 20; ++i) {
+                if (pair) { launch(&pa, (RadStream)hs); gq(&ga, (RadStream)hs); }
+                else fused(&fa, (RadStream)hs);
+            }
+            (void)hipStreamSynchronize(hs);
+            hipEvent_t e0, e1;
+            hipEventCreate(&e0); hipEventCreate(&e1);
+            hipEventRecord(e0, hs);
+            for (int i = 0; i < 200; ++i) {
+                if (pair) { launch(&pa, (RadStream)hs); gq(&ga, (RadStream)hs); }
+                else fused(&fa, (RadStream)hs);
+            }
+            hipEventRecord(e1, hs);
+            (void)hipEventSynchronize(e1);
+            float ms = 0.f;
+            (void)hipEventElapsedTime(&ms, e0, e1);
+            hipEventDestroy(e0); hipEventDestroy(e1);
+            return 1000.0 * (double)ms / 200.0;
+        };
+        const double t_pair = timeit(true), t_fused = timeit(false);
+        (void)hipStreamDestroy(hs);
+        if (bad_row >= 0)
+            fail("%s: first differing byte at row %lld, %s offset %lld (%02x vs %02x), pair "
+                 "%.1f us, fused %.1f us", what, bad_row, bad_what, bad_off, bad_a, bad_b, t_pair,
+                 t_fused);
+        else
+            ok("%s: q and scale byte-identical over %lld rows (%zu bytes), pair %.1f us, fused %.1f us",
+               what, live, (size_t)(live * (n + G * 4)), t_pair, t_fused);
         for (void* d : c.dev) (void)hipFree(d);
     }
 #endif
