@@ -487,6 +487,8 @@ int TokEncoder::build(const VocabBuild& b, const std::vector<int32_t>& special) 
                     return RAD_E_UNSUPPORTED;
                 }
             }
+            if (s.kind == RAD_PRE_DIGIT_GROUPS3)
+                RAD_TRY(compile(s.arg0, "DigitGroups3 split", &st.re));
             if (s.kind == RAD_PRE_BYTELEVEL) {
                 bytelevel = true;
                 if (s.flags & 2) RAD_TRY(compile(k_gpt2_pattern, "ByteLevel", &st.re));
@@ -591,7 +593,7 @@ int Vocab::load(VocabBuild b) {
     for (const VocabStep& s : b_.steps) {
         const uint32_t k = s.kind;
         if ((k >= RAD_NORM_NFC && k <= RAD_NORM_PRECOMPILED) ||
-            (k >= RAD_PRE_BYTELEVEL && k <= RAD_PRE_ADDED_NORMALIZED) ||
+            (k >= RAD_PRE_BYTELEVEL && k <= RAD_PRE_DIGIT_GROUPS3) ||
             (k >= RAD_DEC_BYTELEVEL && k <= RAD_DEC_BYTE_FALLBACK))
             continue;
         RAD_ERR("vocab: %s is not implemented", step_describe(s).c_str());
@@ -888,6 +890,9 @@ std::string step_describe(const VocabStep& s) {
                                 : fmt("Digits(individual=%d)", (s.flags & 1) ? 1 : 0);
         case RAD_PRE_BYTE_FALLBACK: return "ByteFallback";
         case RAD_PRE_END_OF_WORD:   return fmt("EndOfWordSuffix('%s')", s.arg0.c_str());
+        case RAD_PRE_DIGIT_GROUPS3:
+            return fmt("DigitGroups3(split '%s' + the digit runs its gaps leave, grouped from the right)",
+                       s.arg0.c_str());
         case RAD_PRE_ADDED_NORMALIZED:
             return fmt("AddedNormalized('%s' = %lld)", s.arg0.c_str(), (long long)s.iarg);
         case RAD_DEC_BYTELEVEL:     return "decode ByteLevel";
@@ -1141,6 +1146,58 @@ void apply_digits_group(Pieces& p, uint32_t flags, int64_t group, EncodeScratch&
     }
     p.spans.swap(sc.next);
     p.canonical = true;
+}
+
+/* The digit-run pass of RAD_PRE_DIGIT_GROUPS3. The step's split -- the Split without its digit
+ * alternative, run Isolated so the matches and the gaps between them are both pieces -- has
+ * just run, and the gaps that are runs of \p{N} are cut into a first group of N mod 3 (3 when
+ * N is a multiple of 3), then groups of three: the digit runs grouped from the right, what the
+ * digit alternative \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) says under leftmost-first. The cut
+ * is exact because no other top-level alternative of the original Split matches a digit (the
+ * property of every pattern that ships the rule), so the digit runs are exactly the gaps and
+ * no match can contain one. The \p{N} test reads the same Unicode tables the pattern compiler
+ * ran the split with. A span that is not pure \p{N} is left whole rather than mis-grouped. */
+void apply_digit_groups3(Pieces& p) {
+    std::vector<TokSpan> next;
+    next.reserve(p.spans.size());
+    for (const TokSpan& s : p.spans) {
+        if (s.end == s.begin) continue;
+        const std::string_view v = p.at(s);
+        std::vector<size_t> cp;              /* the start byte of every codepoint in the span */
+        bool digits = true;
+        for (size_t i = 0; i < v.size(); ) {
+            const unsigned char b = (unsigned char)v[i];
+            const size_t len = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+            if (i + len > v.size()) { digits = false; break; }
+            const uint32_t c = len == 1 ? b
+                : len == 2 ? ((b & 0x1F) << 6) | ((unsigned char)v[i + 1] & 0x3F)
+                : len == 3 ? ((b & 0x0F) << 12) | ((unsigned char)v[i + 1] & 0x3F) << 6 |
+                             ((unsigned char)v[i + 2] & 0x3F)
+                :             ((b & 0x07) << 18) | ((unsigned char)v[i + 1] & 0x3F) << 12 |
+                             ((unsigned char)v[i + 2] & 0x3F) << 6 |
+                             ((unsigned char)v[i + 3] & 0x3F);
+            cp.push_back(i);
+            size_t lo = 0, hi = ucd::k_gc_runs_n;
+            while (hi - lo > 1) {
+                const size_t mid = (lo + hi) / 2;
+                if (ucd::k_gc_runs[mid].first <= c) lo = mid; else hi = mid;
+            }
+            const uint8_t g = ucd::k_gc_runs[lo].gc;
+            if (g != ucd::Nd && g != ucd::Nl && g != ucd::No) digits = false;
+            i += len;
+        }
+        const size_t n = cp.size();
+        if (!digits || n < 2) { next.push_back(s); continue; }
+        const size_t k = n % 3 ? (size_t)(n % 3) : 3;
+        for (size_t a = 0, step = k; a < n; a += step, step = 3) {
+            const size_t b = std::min(a + step, n);
+            /* The last group ends at the span's end, not at cp[b]: b is n there, past the
+             * vector, and the bytes it would read are uninitialised heap. */
+            const uint32_t end = b == n ? (uint32_t)v.size() : (uint32_t)cp[b];
+            next.push_back({ s.begin + (uint32_t)cp[a], s.begin + end });
+        }
+    }
+    p.spans.swap(next);
 }
 
 void rebuild(Pieces& p, const std::vector<std::string>& words) {
@@ -1516,6 +1573,13 @@ int encode_normalized(const Vocab& v, const TokEncoder& e, std::vector<int32_t>&
         switch (st.step.kind) {
             case RAD_PRE_SPLIT:
                 apply_split(p, *st.re, (int)st.step.iarg, (st.step.flags & 1) != 0, sc);
+                break;
+            case RAD_PRE_DIGIT_GROUPS3:
+                /* Isolated, no invert, always: the emitter produces the step only for an
+                 * Isolated, non-inverted Split, and the digit runs live in the gaps only
+                 * there. */
+                apply_split(p, *st.re, TOK_SPLIT_ISOLATED, false, sc);
+                apply_digit_groups3(p);
                 break;
             case RAD_PRE_BYTELEVEL:
                 apply_bytelevel(p, st, (int)k == e.defer_bytelevel, sc);

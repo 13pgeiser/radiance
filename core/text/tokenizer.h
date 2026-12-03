@@ -72,6 +72,11 @@ inline bool step_is_norm(uint32_t k) { return k >= 1  && k < 32; }
 inline bool step_is_pre (uint32_t k) { return k >= 32 && k < 64; }
 inline bool step_is_dec (uint32_t k) { return k >= 64 && k < 96; }
 
+/* RAD_PRE_DIGIT_GROUPS3's arg0 is the Split without its digit alternative, so the step
+ * compiles it like any other Split's pattern (spec §12). The two accepted spellings of the
+ * alternative itself live in tokenizer_json.cpp, where the shape that takes a Split to the
+ * step is recognized. */
+
 /* Everything the tokeniser needs, in a form that can be built, inspected, written and read.
  *
  * The engine copies this out of the mmapped .rad instead of binding to it, so rad-convert and the
