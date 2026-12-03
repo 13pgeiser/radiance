@@ -1244,6 +1244,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
             meta_.set("retrieval.type", role);
         }
     }
+    if (meta_.arch == "raon1mini") RAD_TRY(raon_mhc_fuse());
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
@@ -1755,6 +1756,24 @@ void Checkpoint::detect_import() {
             import_why_ = "ParoQuant's M2XFP4 here is not format m2xfp4 with 32-element groups, "
                           "8-element subgroups and rotation groups of 128, which is the one this "
                           "reads";
+    } else if (qm == "mxfp8") {
+        /* The MXFP8 weight form, read by the Fp8Mx reader: `X.weight` E4M3 [N, K] beside
+         * `X.weight_scale_inv` U8 [N, K/32], an e8m0 exponent byte per 1x32 group along K.
+         * `activation_scheme` states how activations quantise (dynamic here) -- weights only are
+         * read. The weight side is only stated in quantization_config, where weight_block_size
+         * is the MX group: [1, 32]. */
+        if (fp8_br_ == 1 && fp8_bc_ == 32) {
+            import_ = Import::Fp8Mx;
+            /* No kernel decodes e4m3 against an e8m0 exponent plane, so the engine refuses the
+             * checkpoint at startup through import_refusal (engine_bringup's load_plugins). The
+             * checkpoint layer keeps the pairs as shipped for rad-convert, which re-quantises
+             * them into a served form. */
+            import_why_ = "it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K), which no "
+                          "kernel serves; convert it with rad-convert, which re-quantises it "
+                          "into a served form";
+        } else
+            import_why_ = "mxfp8 without the MX form's [1, 32] weight_block_size is not one "
+                          "this reads";
     }
     /* Rename the tool's quantization_config: plugins read that key as the served format
      * (qwen35_fp8 checks quant_method is "fp8"), while an imported checkpoint states each weight's
@@ -1842,12 +1861,27 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
          * experts are I8 [N, K/2], two e2m1 codes a byte (element 2j in the low nibble),
          * and their `.scale` is e8m0 [N, K/32] -- the logical width is twice the packed
          * one, `fp4_e2m1*e8m0[1x32]`. A tensor without a `.scale` (norms, biases, tables)
-         * is not this form. */
+         * is not this form. The plain MX form (Raon-1) names the same exponent plane
+         * `X.weight_scale_inv` and ships it as U8; it reads here too, retagged to e8m0,
+         * and its [N, K/32] planes take the per-row [1, 32] block arm below. */
         std::string base;
         if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* w = find(base + ".weight");
+        if (!w) return RAD_E_NOTFOUND;
         const SrcTensor* e = find(base + ".scale");
-        if (!w || !e) return RAD_E_NOTFOUND;
+        if (!e) {
+            const SrcTensor* s = find(base + ".weight_scale_inv");
+            if (!s) return RAD_E_NOTFOUND;
+            if (s->rad_dtype == RAD_U8 && w->rad_dtype == RAD_F8E4M3) {
+                /* The MX plane is an e8m0 exponent byte; read as plain U8 it would
+                 * multiply by the exponent's integer (~127x) instead of 2^(s - 127). */
+                SrcTensor x = *s;
+                x.rad_dtype = RAD_E8M0;
+                sliced_.push_back(std::move(x));
+                e = &sliced_.back();
+            } else
+                e = s;
+        }
         if (e->rad_dtype != RAD_E8M0 || e->shape.size() != 2)
             return refuse(RAD_E_FORMAT, "'" + e->name + "' is not the e8m0 scale plane of '" +
                                         w->name + "'");
@@ -4384,6 +4418,104 @@ int Checkpoint::bailingmoe3_layouts() {
             std::vector<float> v;
             RAD_TRY(whole(t, v));
             RAD_TRY(add(fmt("blk.%lld.%s", (long long)l, shd[q]), t->shape, std::move(v)));
+        }
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::raon_mhc_fuse() {
+    /* The Raon-1 release ships each mHC site unfused -- phi_pre [s, s*n], phi_post [s, s*n],
+     * res.phi_z [m, s*n] (m = (s-1)^2), the three scalars alpha_pre/alpha_post/res.alpha_z,
+     * res.eta, and b_pre [s], b_post [s], res.b_z [m] -- while the plugin declares and the
+     * GGUF export ships the fused triple the route op reads: fn [2s+m, s*n] row-stacked
+     * pre|post|z, scale(4) f32 = (alpha_pre, alpha_post, alpha_z, eta), base(2s+m) f32 =
+     * b_pre|b_post|b_z. Row order settles the orientation question the oracle's
+     * einsum("bij,bjc->bic") answers for the chart: fn multiplies the flat streams left. */
+    const int64_t n_layer = meta_.m.n_layers;
+    const int64_t n = meta_.m.n_embd;
+    int64_t s = 4;
+    if (const char* v = meta_.get("raon_mhc_streams")) {
+        char* end = nullptr;
+        errno = 0;
+        const long long x = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0' || errno != 0) {
+            RAD_ERR("raon_mhc_streams: '%s' is not a whole number", v);
+            return RAD_E_FORMAT;
+        }
+        s = x;
+    }
+    if (n_layer < 1 || n_layer > 4096 || n < 1 || s < 1 || s > 16) return RAD_E_FORMAT;
+    const int64_t m = (s - 1) * (s - 1), sel = 2 * s + m, sn = s * n;
+
+    auto whole = [&](const SrcTensor* t, std::vector<float>& dst) -> int {
+        dst.resize((size_t) t->numel());
+        return piece_f32(*t, 0, t->numel(), dst.data());
+    };
+    auto add = [&](const std::string& name, std::vector<int64_t> shape,
+                   std::vector<float>&& v) -> int {
+        if (index_.count(name)) return RAD_OK;   /* the source already spells it */
+        SrcTensor t;
+        t.name      = name;
+        t.rad_dtype = RAD_F32;
+        t.shape     = std::move(shape);
+        t.owned     = std::move(v);
+        t.data      = t.owned.data();
+        t.bytes     = (int64_t)(t.owned.size() * sizeof(float));
+        index_.emplace(t.name, tensors_.size());
+        tensors_.push_back(std::move(t));
+        return RAD_OK;
+    };
+    auto one = [&](const SrcTensor* t, float* out) -> int {
+        return piece_f32(*t, 0, 1, out);
+    };
+
+    for (int64_t l = 0; l < n_layer; ++l) {
+        for (const char* site : { "self_attn_raon_mhc", "mlp_raon_mhc" }) {
+            const std::string pfx = fmt("model.layers.%lld.%s", (long long)l, site);
+            const std::string dst = fmt("blk.%lld.hc_%s", (long long)l,
+                                        site[0] == 's' ? "attn" : "ffn");
+            const SrcTensor* pp = find(pfx + ".phi_pre");
+            if (!pp) continue;                                   /* GGUF: already fused */
+            const SrcTensor* qp = find(pfx + ".phi_post");
+            const SrcTensor* pz = find(pfx + ".res.phi_z");
+            const SrcTensor* ap = find(pfx + ".alpha_pre");
+            const SrcTensor* aq = find(pfx + ".alpha_post");
+            const SrcTensor* az = find(pfx + ".res.alpha_z");
+            const SrcTensor* et = find(pfx + ".res.eta");
+            const SrcTensor* bp = find(pfx + ".b_pre");
+            const SrcTensor* bq = find(pfx + ".b_post");
+            const SrcTensor* bz = find(pfx + ".res.b_z");
+            if (!qp || !pz || !ap || !aq || !az || !et || !bp || !bq || !bz) return RAD_E_FORMAT;
+            if (pp->shape != std::vector<int64_t>{ s, sn } ||
+                qp->shape != std::vector<int64_t>{ s, sn } ||
+                pz->shape != std::vector<int64_t>{ m, sn } ||
+                bp->shape != std::vector<int64_t>{ s } ||
+                bq->shape != std::vector<int64_t>{ s } ||
+                bz->shape != std::vector<int64_t>{ m })
+                return RAD_E_SHAPE;
+            std::vector<float> f3, q3, z3, fnv;
+            RAD_TRY(whole(pp, f3));
+            RAD_TRY(whole(qp, q3));
+            RAD_TRY(whole(pz, z3));
+            fnv.reserve((size_t) sel * sn);
+            fnv.insert(fnv.end(), f3.begin(), f3.end());
+            fnv.insert(fnv.end(), q3.begin(), q3.end());
+            fnv.insert(fnv.end(), z3.begin(), z3.end());
+            RAD_TRY(add(dst + "_fn.weight", { sel, sn }, std::move(fnv)));
+            float sc[4] = { 0.f, 0.f, 0.f, 0.f };
+            RAD_TRY(one(ap, &sc[0]));
+            RAD_TRY(one(aq, &sc[1]));
+            RAD_TRY(one(az, &sc[2]));
+            RAD_TRY(one(et, &sc[3]));
+            RAD_TRY(add(dst + "_scale.weight", { 4 }, std::vector<float>(sc, sc + 4)));
+            std::vector<float> b3, base;
+            RAD_TRY(whole(bp, b3));
+            base.insert(base.end(), b3.begin(), b3.end());
+            RAD_TRY(whole(bq, b3));
+            base.insert(base.end(), b3.begin(), b3.end());
+            RAD_TRY(whole(bz, b3));
+            base.insert(base.end(), b3.begin(), b3.end());
+            RAD_TRY(add(dst + "_base.weight", { sel }, std::move(base)));
         }
     }
     return RAD_OK;

@@ -3881,6 +3881,75 @@ TEST(a_bailing_gguf_must_promise_a_walkable_layer_count) {
     REQUIRE_EQ(ck5.open(deep_rank), RAD_E_FORMAT);
 }
 
+TEST(raon_mhc_fuses_the_release_selectors_into_the_plugin_triple) {
+    /* The MXFP8 release ships each site unfused; the import rebuilds the fused fn/scale/base
+     * the plugin declares (s = 2, hidden 3: phi [2,6] pre/post, [1,6] z, sel = 5). Element i
+     * is tag + (i % 64), so a fused row identifies its source row. */
+    const std::string cfg = "{\"model_type\":\"raon1_mini\",\"hidden_size\":3,"
+                            "\"num_hidden_layers\":1,\"raon_mhc_streams\":2}";
+    const std::string p = "model.layers.0.self_attn_raon_mhc.";
+    const std::string dir = write_checkpoint({
+        bf16(p + "phi_pre", { 2, 6 }, 100), bf16(p + "phi_post", { 2, 6 }, 150),
+        bf16(p + "res.phi_z", { 1, 6 }, 200),
+        bf16(p + "alpha_pre", {}, 7), bf16(p + "alpha_post", {}, 8),
+        bf16(p + "res.alpha_z", {}, 9), cache_scale_f32(p + "res.eta", 1.5f),
+        bf16(p + "b_pre", { 2 }, 40), bf16(p + "b_post", { 2 }, 44),
+        bf16(p + "res.b_z", { 1 }, 60),
+    }, cfg);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    const SrcTensor* fn = ck.find("blk.0.hc_attn_fn.weight");
+    REQUIRE(fn != nullptr);
+    REQUIRE((fn->shape == std::vector<int64_t>{ 5, 6 }));
+    const float want[5][6] = { { 100, 101, 102, 103, 104, 105 },
+                               { 106, 107, 108, 109, 110, 111 },
+                               { 150, 151, 152, 153, 154, 155 },
+                               { 156, 157, 158, 159, 160, 161 },
+                               { 200, 201, 202, 203, 204, 205 } };
+    int bad = 0;
+    for (int r = 0; r < 5; ++r)
+        for (int c = 0; c < 6; ++c)
+            bad += rad_load_f32(fn->data, RAD_F32, (int64_t)(r * 6 + c)) != want[r][c];
+    CHECK_EQ(bad, 0);
+    const SrcTensor* sc = ck.find("blk.0.hc_attn_scale.weight");
+    REQUIRE(sc != nullptr);
+    REQUIRE(sc->shape == std::vector<int64_t>{ 4 });
+    CHECK(rad_load_f32(sc->data, RAD_F32, 0) == 7.f);
+    CHECK(rad_load_f32(sc->data, RAD_F32, 1) == 8.f);
+    CHECK(rad_load_f32(sc->data, RAD_F32, 2) == 9.f);
+    CHECK(rad_load_f32(sc->data, RAD_F32, 3) == 1.5f);
+    const SrcTensor* base = ck.find("blk.0.hc_attn_base.weight");
+    REQUIRE(base != nullptr);
+    REQUIRE(base->shape == std::vector<int64_t>{ 5 });
+    const float bwant[5] = { 40, 41, 44, 45, 60 };
+    for (int i = 0; i < 5; ++i)
+        CHECK(rad_load_f32(base->data, RAD_F32, i) == bwant[i]);
+    /* The absent mlp site builds nothing and refuses nothing. */
+    CHECK(ck.find("blk.0.hc_ffn_fn.weight") == nullptr);
+    /* A source that already spells the triple (the GGUF export) is walked and left alone. */
+    const std::string fused = write_checkpoint({ bf16("blk.0.hc_attn_fn.weight", { 5, 6 }, 1) }, cfg);
+    Checkpoint ck2;
+    REQUIRE_EQ(ck2.open(fused), RAD_OK);
+    REQUIRE(ck2.find("blk.0.hc_attn_fn.weight") != nullptr);
+    CHECK(ck2.find("blk.0.hc_attn_base.weight") == nullptr);   /* nothing was invented */
+    /* A stream count that is not a whole number or past the cap refuses the container. */
+    const std::string junk = write_checkpoint({ bf16(p + "phi_pre", { 2, 6 }, 100) },
+        "{\"model_type\":\"raon1_mini\",\"hidden_size\":3,\"num_hidden_layers\":1,"
+        "\"raon_mhc_streams\":\"two\"}");
+    Checkpoint ck3;
+    CHECK_EQ(ck3.open(junk), RAD_E_FORMAT);
+    const std::string wide = write_checkpoint({ bf16(p + "phi_pre", { 2, 6 }, 100) },
+        "{\"model_type\":\"raon1_mini\",\"hidden_size\":3,\"num_hidden_layers\":1,"
+        "\"raon_mhc_streams\":40}");
+    Checkpoint ck4;
+    CHECK_EQ(ck4.open(wide), RAD_E_FORMAT);
+    /* Half a site is a broken container, not a container to invent parts for. */
+    const std::string half = write_checkpoint({ bf16(p + "phi_pre", { 2, 6 }, 100),
+                                                bf16(p + "phi_post", { 2, 6 }, 150) }, cfg);
+    Checkpoint ck5;
+    CHECK_EQ(ck5.open(half), RAD_E_FORMAT);
+}
+
 /* pack_of inverts unpack for the native-layout types: any bytes as blocks, unpacked into their
  * planes and packed again, come back unchanged (every bit pattern is a valid block of these
  * types: codes, scales and signs are copied, never interpreted). */
@@ -4164,6 +4233,140 @@ TEST(a_deepseek_v4_release_is_imported_as_fp8_blocks_and_mxfp4_experts) {
 
     REQUIRE_EQ(ckpt_resolve(ck, prog, "n", false, &w, &why), RAD_OK);
     CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+}
+
+/* ---------------------------------------------------------------- KRAFTON Raon-1's release form
+ *
+ * quant_method mxfp8 with weight_block_size [1,32]: the routed experts `X.weight` F8_E4M3 beside
+ * `X.weight_scale_inv` U8 [N, K/32] (e8m0 exponent bytes, read as plain U8 they would scale by the
+ * integer); every other arm (attention, shared expert, router, norms) ships BF16. No kernel decodes
+ * the MX form, so the checkpoint layer keeps the pairs as shipped for rad-convert and the engine
+ * refuses the checkpoint for serving (import_refusal, printed at plugin load). */
+namespace {
+
+const char* kRaonConfig =
+    "{\"architectures\":[\"Raon1MiniForCausalLM\"],\"model_type\":\"raon1_mini\","
+    "\"quantization_config\":{\"quant_method\":\"mxfp8\",\"activation_scheme\":\"dynamic\","
+    "\"weight_block_size\":[1,32]},"
+    "\"hidden_size\":64,\"num_hidden_layers\":1}";
+
+/* The same exponents as e8m0() but stored as raw U8 bytes, as compressed-tensors ships them. */
+T u8_exponents(const std::string& name, std::vector<int64_t> shape, int seed) {
+    T t{ name, "U8", shape, {} };
+    int64_t n = 1;
+    for (int64_t s : shape) n *= s;
+    static const uint8_t pick[] = { 127, 120, 131, 0, 254, 111, 126, 128, 1 };
+    for (int64_t i = 0; i < n; ++i) t.bytes.push_back(pick[(size_t)((i + seed) % 9)]);
+    return t;
+}
+
+}  /* namespace */
+
+TEST(b_raon_mxfp8_experts_are_imported_with_e8m0_exponent_planes) {
+    const int64_t N = 64, K = 96;
+    const T gate = e4m3_codes("l.moe.experts.0.gate_proj.weight", { N, K }, 5),
+            gs = u8_exponents("l.moe.experts.0.gate_proj.weight_scale_inv", { N, K / 32 }, 2),
+            up = e4m3_codes("l.moe.experts.0.up_proj.weight", { N, K }, 13),
+            us = u8_exponents("l.moe.experts.0.up_proj.weight_scale_inv", { N, K / 32 }, 7);
+    const std::string dir = write_checkpoint({ gate, gs, up, us,
+                                               bf16("l.input_layernorm.weight", { 4 }, 1.0f),
+                                               bf16("l.mlp.gate_proj.weight", { 8, 8 }, 0.5f) },
+                                             kRaonConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK(ck.imports() == Checkpoint::Import::Fp8Mx);
+    /* The MX form is read for rad-convert but refused for serving: the refusal names the form and
+     * the front door, and the engine prints it at plugin load. */
+    CHECK(ck.import_refusal().find("it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K)") !=
+          std::string::npos);
+    CHECK(ck.import_refusal().find("convert it with rad-convert") != std::string::npos);
+    CHECK_EQ(ck.fp8_block_rows(), (int64_t)1);
+    CHECK_EQ(ck.fp8_block_cols(), (int64_t)32);
+    CHECK(ck.meta().get("quantization_config.quant_method") == nullptr);
+    CHECK(ck.meta().get("imported_quantization_config.quant_method") != nullptr);
+    /* As shipped, not rewritten: the codes stay F8_E4M3 and the exponent planes stay beside them. */
+    REQUIRE(ck.find("l.moe.experts.0.gate_proj.weight") != nullptr);
+    REQUIRE(ck.find("l.moe.experts.0.gate_proj.weight_scale_inv") != nullptr);
+    CHECK(ck.find("l.moe.experts.0.gate_proj.weight")->rad_dtype == RAD_F8E4M3);
+    CHECK(ck.find("l.moe.experts.0.gate_proj.weight_scale_inv")->rad_dtype == RAD_U8);
+
+    Program prog;
+    prog.name_map.push_back(map("gu", RAD_MAP_CONCAT, { "l.moe.experts.0.gate_proj.weight",
+                                                       "l.moe.experts.0.up_proj.weight" }));
+    prog.name_map.push_back(map("ln", RAD_MAP_COPY, { "l.input_layernorm.weight" }));
+    prog.name_map.push_back(map("mlp", RAD_MAP_COPY, { "l.mlp.gate_proj.weight" }));
+    CkptWeight w;
+    std::string why;
+
+    /* gate and up joined by rows: fp8_e4m3*e8m0[1x32], codes and exponents the shipped bytes */
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "gu", false, &w, &why), RAD_OK);
+    REQUIRE(w.trivial);
+    CHECK_EQ(w.rows, 2 * N);
+    CHECK_EQ(w.cols, K);
+    REQUIRE_EQ(w.enc.n_planes, 2);
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_F8E4M3);
+    CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_E8M0);
+    CHECK_EQ(w.enc.plane[1].block[0], (int64_t)1);
+    CHECK_EQ(w.enc.plane[1].block[1], (int64_t)32);
+    CHECK(rad_enc_valid(&w.enc));
+    std::unordered_set<std::string> hit;
+    CHECK(ckpt_reads_any(w, { "l.moe.experts.0.gate_proj.weight_scale_inv",
+                              "l.moe.experts.0.up_proj.weight_scale_inv" }, &hit));
+    CHECK_EQ(hit.size(), (size_t)2);
+    std::vector<uint8_t> cp((size_t)(2 * N * K)), sp((size_t)(2 * N * K / 32));
+    REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 2 * N, cp.data(), &why), RAD_OK);
+    REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, 2 * N, sp.data(), &why), RAD_OK);
+    CHECK_EQ(std::memcmp(cp.data(), gate.bytes.data(), gate.bytes.size()), 0);
+    CHECK_EQ(std::memcmp(cp.data() + gate.bytes.size(), up.bytes.data(), up.bytes.size()), 0);
+    CHECK_EQ(std::memcmp(sp.data(), gs.bytes.data(), gs.bytes.size()), 0);
+    CHECK_EQ(std::memcmp(sp.data() + gs.bytes.size(), us.bytes.data(), us.bytes.size()), 0);
+    /* Every value exact in f32: code times 2^(e - 127), the expansion Raon's own reference states. */
+    std::vector<float> f((size_t)(2 * N * K));
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 2 * N, f.data(), &why), RAD_OK);
+    int64_t bad = 0;
+    for (int64_t r = 0; r < 2 * N; ++r) {
+        const T& c = r < N ? gate : up;
+        const T& s = r < N ? gs : us;
+        const int64_t rr = r % N;
+        for (int64_t k = 0; k < K; ++k)
+            if (f[(size_t)(r * K + k)] !=
+                e4m3_at(c, rr * K + k) * e8m0_at(s, rr * (K / 32) + k / 32)) ++bad;
+    }
+    CHECK_EQ(bad, (int64_t)0);
+
+    /* Arms the release left BF16 read plain beside the imported ones. */
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "ln", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "mlp", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+}
+
+/* The MX form's refusal, word for word: it names the form and the front door, one line, and the
+ * engine prints it at startup (engine_bringup's load_plugins) before a kernel is chosen. */
+TEST(b_raon_mxfp8_refusal_names_the_form_and_the_front_door) {
+    const T gate = e4m3_codes("l.moe.experts.0.gate_proj.weight", { 16, 96 }, 5),
+            gs = u8_exponents("l.moe.experts.0.gate_proj.weight_scale_inv", { 16, 3 }, 2);
+    const std::string dir = write_checkpoint({ gate, gs }, kRaonConfig);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK(ck.imports() == Checkpoint::Import::Fp8Mx);
+    CHECK(ck.import_refusal() ==
+          std::string("it is MXFP8 (e4m3 codes, an e8m0 exponent per 32 of K), which no kernel "
+                      "serves; convert it with rad-convert, which re-quantises it into a served "
+                      "form"));
+}
+
+/* mxfp8 stating a 128x128 block is not the MX form: it stays refused by name, never half-read. */
+TEST(b_raon_mxfp8_without_the_mx_block_is_refused) {
+    const std::string cfg =
+        "{\"architectures\":[\"Raon1MiniForCausalLM\"],\"model_type\":\"raon1_mini\","
+        "\"quantization_config\":{\"quant_method\":\"mxfp8\",\"weight_block_size\":[128,128]},"
+        "\"hidden_size\":64,\"num_hidden_layers\":1}";
+    const std::string dir = write_checkpoint({ e4m3_codes("l.e.weight", { 64, 96 }, 1) }, cfg);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK(ck.imports() == Checkpoint::Import::None);
+    CHECK(ck.import_refusal().find("mxfp8") != std::string::npos);
 }
 
 /* A row range of a block-scaled FP8 tensor (DeepSeek-V4.1's grouped output projection read one

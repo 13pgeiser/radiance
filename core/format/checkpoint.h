@@ -203,13 +203,17 @@ public:
      * `X.scale` (DeepSeek's spelling of the scale plane), and routed experts as `X.weight` I8
      * [N, K/2] (two e2m1 codes a byte, element 2j in the low nibble) with `X.scale` e8m0
      * [N, K/32]: `fp4_e2m1*e8m0[1x32]` byte for byte, as Quark's MXFP4.
-     * An unreadable form of these stays None, with the reason in import_refusal(). The
+     * The same enum also reads the plain MX form (quant_method mxfp8, weight_block_size [1, 32],
+     * Raon-1 mini release): `X.weight` E4M3 [N, K] beside `X.weight_scale_inv` U8 [N, K/32],
+     * an e8m0 exponent byte per 1x32 group along K -- the pair `fp8_e4m3*e8m0[1x32]`. It is read
+     * (the pairs stay as shipped for rad-convert) but no kernel serves it, so import_refusal()
+     * carries that and the engine refuses the checkpoint at startup. The
      * quantization_config keys are then renamed `imported_quantization_config.*`, since they
      * describe the tool, not a served format. */
     /* PerTensor: hf_quant_config.json's per-tensor parameter groups (Inkling 2's release), which
      * decide each tensor's form and take precedence over config.json's quantization_config. */
-    enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
-                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx };
+    enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4, Nvfp4, CtFp8,
+                        ModelOpt, PerTensor, Gguf, Fp8Mx };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */
@@ -264,6 +268,13 @@ private:
      * the shared experts re-spelled under the block's mlp.shared_experts prefix. The routed
      * stacks stay where the reader's fastest-first flip leaves them. */
     int bailingmoe3_layouts();
+
+    /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
+     * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
+     * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the
+     * b's, and spell the results under the plugin's ckpt names; a source that already spells
+     * them (the GGUF export) is left alone. */
+    int raon_mhc_fuse();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
