@@ -627,7 +627,7 @@ void Builder::fill_tune_instances() {
 }
 
 rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
-                        const rad_weight* w, int n_w) {
+                        const rad_weight* w, int n_w, bool optional) {
     if (finished_) return err(RAD_E_STATE, "decl_op('%s') after declare finished", opname ? opname : "");
     if (!opname || !*opname) return err(RAD_E_INVAL, "decl_op: null op name");
     if (n_p < 0 || n_w < 0) return err(RAD_E_INVAL, "decl_op('%s'): negative count", opname);
@@ -768,6 +768,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
         return RAD_NULL_HANDLE;
     }
 
+    const size_t misses_before = prog_.misses.size();
+    const int64_t scratch_before = prog_.scratch_bytes;
     if (ref_) {
         const size_t at = prog_.ops.size();
         if (at >= ref_->ops.size() || ref_->ops[at].op != oi.op)
@@ -813,14 +815,34 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
                                     "kernel was chosen and runs with the real one", at, opname,
                        moved.c_str(), oi.base.str().c_str(), rb.str().c_str());
         oi.bands = ref_->ops[at].bands;
+        oi.optional_declined = ref_->ops[at].optional_declined;
     } else {
         resolve_bands(oi);
     }
 
     rad_op h = (rad_op)prog_.ops.size();
-    bool resolved = true;
+    bool resolved = !oi.optional_declined;
     for (const Band& b : oi.bands)
         if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) resolved = false;
+    if (optional && resolved && !ref_ && !reg_.no_device_code()) {
+        for (const Band& b : oi.bands) {
+            const bool dev_real = b.dom[RAD_DOMAIN_DEVICE] && b.dom[RAD_DOMAIN_DEVICE].row &&
+                                  !b.dom[RAD_DOMAIN_DEVICE].row->reference;
+            if (dev_real) continue;
+            const bool host_real = b.dom[RAD_DOMAIN_HOST] && b.dom[RAD_DOMAIN_HOST].row &&
+                                   !b.dom[RAD_DOMAIN_HOST].row->reference;
+            if (!host_real || oi.weights.empty()) { resolved = false; break; }
+        }
+    }
+    if (optional && !resolved) {
+        prog_.misses.resize(misses_before);
+        prog_.scratch_bytes = scratch_before;
+        for (Band& b : oi.bands)
+            for (int d = 0; d < RAD_N_DOMAINS; ++d) b.dom[d] = Resolved{};
+        oi.weights.clear();
+        oi.weight_opd.clear();
+        oi.optional_declined = true;
+    }
 
     prog_.ops.push_back(std::move(oi));
     op_bufs_.emplace_back();
@@ -2745,7 +2767,13 @@ int rad_bind_layer_kv(RadBuilder* b, int layer, rad_kvgroup g) {
 rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* params, int n_params,
                    const rad_weight* weights, int n_weights) {
     if (!b) return RAD_NULL_HANDLE;
-    return B(b)->decl_op(op, params, n_params, weights, n_weights);
+    return B(b)->decl_op(op, params, n_params, weights, n_weights, false);
+}
+
+rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params, int n_params,
+                            const rad_weight* weights, int n_weights) {
+    if (!b) return RAD_NULL_HANDLE;
+    return B(b)->decl_op(op, params, n_params, weights, n_weights, true);
 }
 
 int rad_op_resolved(RadBuilder* b, rad_op h) {

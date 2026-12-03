@@ -263,6 +263,11 @@ extern "C" rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* par
     return r.resolved ? (rad_op)b->ops.size() : RAD_NULL_HANDLE;
 }
 
+extern "C" rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params,
+                                       int n_params, const rad_weight* weights, int n_weights) {
+    return rad_decl_op(b, op, params, n_params, weights, n_weights);
+}
+
 extern "C" int rad_op_reads(RadBuilder* b, rad_op h, const rad_buf* bufs, int n) {
     if (!h) return RAD_E_INVAL;
     RecOp& r = b->ops[h - 1];

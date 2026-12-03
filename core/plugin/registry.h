@@ -206,6 +206,7 @@ public:
      * that select without serving (rad-convert's recipe check, rad-kbench, constraint tests) see
      * every row, as on the serving machine. */
     void set_no_device_code(bool v) { set_->no_device_code = v; }
+    bool no_device_code() const { return set_->no_device_code; }
     /* Measured facts about the ranks' devices, for constraints on "device." keys (rad_types.h).
      * Set before the first selection by whoever chose the devices; without a fact, a kernel
      * constrained on it is not selected. */

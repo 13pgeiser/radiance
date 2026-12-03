@@ -559,6 +559,12 @@ int rad_bind_layer_kv(RadBuilder* b, int layer, rad_kvgroup g);
 rad_op rad_decl_op(RadBuilder* b, const char* op,
                    const RadParam* params, int n_params,
                    const rad_weight* weights, int n_weights);
+/* Optional fusion probe: identical to rad_decl_op when every band resolves cleanly for the active
+ * backend, and otherwise returns RAD_NULL_HANDLE without recording fatal device holes so the
+ * caller can emit its unfused fallback. Additive export. */
+rad_op rad_decl_op_optional(RadBuilder* b, const char* op,
+                            const RadParam* params, int n_params,
+                            const rad_weight* weights, int n_weights);
 
 /* Convenience wrappers so a declare function reads like a list of what the model does.
  *   rad_op h = RAD_OP(b, "gemm_w4a8_nt",
@@ -571,7 +577,8 @@ rad_op rad_decl_op(RadBuilder* b, const char* op,
 #define RAD_WEIGHTS(...)  ((const rad_weight[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
-#define RAD_OP(b, op, ...) rad_decl_op((b), (op), __VA_ARGS__)
+#define RAD_OP(b, op, ...)     rad_decl_op((b), (op), __VA_ARGS__)
+#define RAD_OP_OPT(b, op, ...) rad_decl_op_optional((b), (op), __VA_ARGS__)
 
 /* An op's buffer operands. rad_decl_op names only weights, which placement moves; the buffer
  * planner needs liveness, i.e. which ops read and write which buffers. A transient with no

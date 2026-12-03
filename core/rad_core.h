@@ -298,6 +298,10 @@ struct OpInfo {
      * follow): recorded unresolved and never handed to the plugin, so it is never issued and the
      * reference-kernel gate does not count it. */
     bool                  lora_declined = false;
+    /* Declined at declare because an optional op probe (rad_decl_op_optional / RAD_OP_OPT) did not
+     * resolve cleanly on the active device: recorded unresolved and never handed to the plugin, so
+     * it is never issued and the reference-kernel gate does not count it. */
+    bool                  optional_declined = false;
 };
 
 struct KVGroupInfo {
