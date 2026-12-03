@@ -67,6 +67,9 @@ int ref_mhc_contract       (const RadArgs*, RadStream);
 int ref_mhc_mix            (const RadArgs*, RadStream);
 int ref_mhc_collapse       (const RadArgs*, RadStream);
 int ref_kda_update         (const RadArgs*, RadStream);
+/* Raon Delta Attention (RDA) block (arch/common/rad_block_raon_rda.h): the recurrence is kda_update's;
+ * the erase/write V fold is RDA's own. */
+int ref_rda_v_scale        (const RadArgs*, RadStream);
 int ref_ssd_update         (const RadArgs*, RadStream);
 int ref_hc_read            (const RadArgs*, RadStream);
 int ref_hc_write           (const RadArgs*, RadStream);
@@ -82,6 +85,9 @@ int ref_posemb_resample    (const RadArgs*, RadStream);
 int ref_window_order       (const RadArgs*, RadStream);
 int ref_attn_res_mix      (const RadArgs*, RadStream);
 int ref_situ_mul          (const RadArgs*, RadStream);
+int ref_raon_mhc_route    (const RadArgs*, RadStream);
+int ref_raon_mhc_agg      (const RadArgs*, RadStream);
+int ref_raon_mhc_mix      (const RadArgs*, RadStream);
 int ref_lili_cand          (const RadArgs*, RadStream);
 int ref_lili_attn          (const RadArgs*, RadStream);
 int ref_lili_factor        (const RadArgs*, RadStream);
@@ -421,6 +427,9 @@ REF_SHAPE_FN(ref_posemb_resample);
 REF_SHAPE_FN(ref_window_order);
 REF_SHAPE_FN(ref_attn_res_mix);
 REF_SHAPE_FN(ref_situ_mul);
+REF_SHAPE_FN(ref_raon_mhc_route);
+REF_SHAPE_FN(ref_raon_mhc_agg);
+REF_SHAPE_FN(ref_raon_mhc_mix);
 REF_SHAPE_FN(ref_lili_cand);
 REF_SHAPE_FN(ref_lili_attn);
 REF_SHAPE_FN(ref_lili_factor);
@@ -657,6 +666,8 @@ REF_SHAPE_FN(ref_gdn_conv_update_tree);
 REF_SHAPE_FN(ref_gdn_recurrent_update_tree);
 REF_SHAPE_FN(ref_gdn_conv_recurrent_update_tree);
 REF_SHAPE_FN(ref_gdn_gated_rmsnorm);
+
+REF_SHAPE_FN(ref_rda_v_scale);
 
 REF_SHAPE_FN(ref_all_reduce);
 REF_SHAPE_FN(ref_all_gather);

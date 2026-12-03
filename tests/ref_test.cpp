@@ -2442,7 +2442,7 @@ TEST(op_vocabulary) {
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
         "swiglu_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
-        "kda_update", "ssd_update",
+        "kda_update", "ssd_update", "rda_v_scale",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
         "seg_softmax_pool",
         "seg_mean_bf16_sum",
@@ -2550,6 +2550,8 @@ TEST(op_vocabulary) {
         "lili_cand", "lili_attn", "lili_factor", "lili_walk",
         /* Block attention residuals and SiTU (Inkling 2). */
         "attn_res_mix", "situ_mul", "l2_clip",
+        /* Raon-1's multi-stream residual (Raon_mHC). */
+        "raon_mhc_route", "raon_mhc_agg", "raon_mhc_mix",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
         "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
@@ -3702,6 +3704,113 @@ TEST(op_attn_res_mix) {
     A z2; z2.t(S).t(C).tnull().t(Q).tnull().t(Y).i("M", M).i("n", n).i("n_state", MB + 1)
            .i("n_query", nQ).s("dtype", "f32").d("eps", eps);
     CHECK_EQ(run("attn_res_mix", z2), RAD_E_SHAPE);
+}
+
+/* Raon_mHC (ref_raon_mhc.cpp): the selector route's Helmert chart against an fp64 reference, and
+ * the two stream rewrites against their definitions. */
+TEST(op_raon_mhc) {
+    const int64_t M = 2, n = 5, s = 4, hn = s * n, nm = s - 1, m = nm * nm, sel = 2 * s + m;
+    const double eps = 1e-5, pf = 2.0;
+    std::vector<float> st((size_t)(M * hn)), wsel((size_t)(sel * hn));
+    std::vector<float> a_pre(1, 1.3f), b_pre((size_t)s), a_post(1, -0.7f), b_post((size_t)s);
+    std::vector<float> a_z(1, 0.9f), b_z((size_t)m), eta(1, -0.6f);
+    auto frand = [&]() { return std::sin(0.41f * (float)(rand() % 97)) * 0.5f; };
+    for (auto& v : st) v = frand();
+    for (auto& v : wsel) v = 0.05f * frand();
+    for (int64_t i = 0; i < s; ++i) { b_pre[i] = 0.1f * (float)i - 0.15f; b_post[i] = 0.2f - 0.05f * (float)i; }
+    for (int64_t i = 0; i < m; ++i) b_z[i] = 0.07f * (float)i - 0.1f;
+
+    T S(RAD_F32, { M, hn }); S.f(st);
+    T FN(RAD_F32, { sel, hn }); FN.f(wsel);
+    std::vector<float> sc = { 1.3f, -0.7f, 0.9f, -0.6f };
+    std::vector<float> bs((size_t)sel);
+    for (int64_t i = 0; i < s; ++i) { bs[i] = b_pre[i]; bs[s + i] = b_post[i]; }
+    for (int64_t i = 0; i < m; ++i) bs[2 * s + i] = b_z[i];
+    T SC(RAD_F32, { 4 }); SC.f(sc);
+    T BS(RAD_F32, { sel }); BS.f(bs);
+    T HP(RAD_F32, { M, s }), HO(RAD_F32, { M, s }), HR(RAD_F32, { M, s, s });
+    A a; a.t(S).t(FN).t(SC).t(BS).t(HP).t(HO).t(HR)
+         .i("M", M).i("n", n).i("streams", s).s("dtype", "f32").d("eps", eps).d("post_factor", pf);
+    CHECK_OK(run("raon_mhc_route", a));
+
+    /* fp64 reference for one row, mirroring the oracle formulas. */
+    const double q[4][3] = { { 0.70710678118654752, 0.40824829046386302, 0.28867513459481288 },
+                             { -0.70710678118654752, 0.40824829046386302, 0.28867513459481288 },
+                             { 0.0, -0.81649658092772603, 0.28867513459481288 },
+                             { 0.0, 0.0, -0.86602540378443871 } };
+    const double gam = 1.0 / (1.0 + std::exp(0.6));  /* sigmoid(-0.6) */
+    for (int64_t r = 0; r < M; ++r) {
+        double msq = 0, z[17];
+        for (int64_t i = 0; i < hn; ++i) msq += (double)st[r * hn + i] * st[r * hn + i];
+        const double inv = 1.0 / std::sqrt(msq / hn + eps);
+        for (int64_t k = 0; k < sel; ++k) {
+            double acc = 0;
+            for (int64_t i = 0; i < hn; ++i) acc += (double)st[r * hn + i] * wsel[k * hn + i];
+            z[k] = acc * inv;
+        }
+        for (int64_t c = 0; c < s; ++c) {
+            const double tp = 1.3 * z[c] + b_pre[c], to = -0.7 * z[s + c] + b_post[c];
+            CHECK_NEAR(HP.at(r * s + c), 1.0 / (1.0 + std::exp(-tp)), 1e-6);
+            CHECK_NEAR(HO.at(r * s + c), pf / (1.0 + std::exp(-to)), 1e-6);
+        }
+        double tz[3][3], e[4][4];
+        for (int64_t p = 0; p < 3; ++p)
+            for (int64_t qq = 0; qq < 3; ++qq)
+                tz[p][qq] = 0.9 * z[2 * s + p * 3 + qq] + b_z[p * 3 + qq];
+        double rho = 0.0;
+        for (int64_t i = 0; i < 4; ++i)
+            for (int64_t j = 0; j < 4; ++j) {
+                double acc = 0;
+                for (int64_t p = 0; p < 3; ++p)
+                    for (int64_t t2 = 0; t2 < 3; ++t2) acc += q[i][p] * tz[p][t2] * q[j][t2];
+                e[i][j] = acc;
+            }
+        for (int64_t i = 0; i < 4; ++i)
+            for (int64_t j = 0; j < 4; ++j) {
+                const double B = 0.5 * ((i == j) ? 1.25 : 0.25), v = -e[i][j] / B;
+                if (v > rho) rho = v;
+            }
+        for (int64_t i = 0; i < 4; ++i)
+            for (int64_t j = 0; j < 4; ++j) {
+                const double B = 0.5 * ((i == j) ? 1.25 : 0.25);
+                const double phi = B + e[i][j] / (1.0 + rho);
+                CHECK_NEAR(HR.at(r * 16 + i * 4 + j),
+                           (1.0 - gam) * (i == j ? 1.0 : 0.0) + gam * phi, 1e-5);
+            }
+    }
+
+    /* agg: the h_pre-weighted sum; mix: chart mixing plus branch injection. Expected values use
+     * the route's own coefficients, exactly as the block wires them. */
+    T Y(RAD_F32, { M, n });
+    A g; g.t(S).t(HP).t(Y).i("M", M).i("n", n).i("streams", s).s("dtype", "f32");
+    CHECK_OK(run("raon_mhc_agg", g));
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t k = 0; k < n; ++k) {
+            double acc = 0;
+            for (int64_t c = 0; c < s; ++c) acc += (double)HP.at(r * s + c) * st[r * hn + c * n + k];
+            CHECK_NEAR(Y.at(r * n + k), acc, 1e-6);
+        }
+
+    std::vector<float> br((size_t)(M * n));
+    for (auto& v : br) v = 0.3f * frand();
+    T BR(RAD_F32, { M, n }); BR.f(br);
+    T OUT(RAD_F32, { M, hn });
+    A x; x.t(S).t(BR).t(HO).t(HR).t(OUT).i("M", M).i("n", n).i("streams", s).s("dtype", "f32");
+    CHECK_OK(run("raon_mhc_mix", x));
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t i = 0; i < s; ++i)
+            for (int64_t k = 0; k < n; ++k) {
+                double acc = 0;
+                for (int64_t j = 0; j < s; ++j)
+                    acc += (double)HR.at(r * 16 + i * 4 + j) * st[r * hn + j * n + k];
+                acc += (double)HO.at(r * s + i) * br[r * n + k];
+                CHECK_NEAR(OUT.at(r * hn + i * n + k), acc, 1e-5);
+            }
+
+    /* A stream count of 1 has no chart. */
+    A bad; bad.t(S).t(FN).t(SC).t(BS).t(HP).t(HO).t(HR)
+             .i("M", M).i("n", n).i("streams", 1).s("dtype", "f32").d("eps", eps).d("post_factor", pf);
+    CHECK_EQ(run("raon_mhc_route", bad), RAD_E_SHAPE);
 }
 
 /* Gemma's gated FFN, on paper: silu_mul's fused layout (gate the first half, up the second) but the
@@ -8304,6 +8413,123 @@ TEST(op_gdn_gated_rmsnorm) {
     const float sc = 1.0f / std::sqrt(12.5f);
     CHECK_NEAR(o.at(0), 3.0f * sc * 0.5f, 1e-6);
     CHECK_NEAR(o.at(1), 4.0f * sc * 0.5f, 1e-6);
+}
+
+/* ================================================================== Raon Delta Attention (RDA) */
+/* rda_v_scale applies the oracle's erase/write fold (arch/common/rad_block_raon_rda.h) as a
+ * fp32 scale of v: o = v * exp(logsigmoid(beta + delta) - logsigmoid(beta)), in the log-domain
+ * form. The reference is an fp64 evaluation of that formula, and the kernel's ONE rounding is
+ * checked directly: the f32 output must be the fp32 product of the operand and the fp32 scale
+ * to the bit, the bf16 output that product rounded once by the ABI's rounder. */
+namespace {
+double logsig64(double x) {
+    return x >= 0 ? -std::log1p(std::exp(-x)) : x - std::log1p(std::exp(x));
+}
+/* The kernel's fp32 scale: libref's order, double transcendentals rounded once to float each. */
+float logsig32(float x) {
+    return x >= 0.0f ? -ref_log1p(ref_exp(-x)) : x - ref_log1p(ref_exp(x));
+}
+}
+
+TEST(op_rda_v_scale) {
+    /* Delta zero: write gate equals erase gate, the scale is exactly 1 and the row passes
+     * through to the bit. */
+    T v0(RAD_F32, {2, 4}); v0.f({1.5f, -2.25f, 0.75f, 0.0f});
+    T b0(RAD_F32, {2, 2}); b0.f({0.7f, -1.3f, 2.0f, 0.0f});
+    T d0(RAD_F32, {2, 2}); d0.f({0.0f, 0.0f, 0.0f, 0.0f});
+    T o0(RAD_F32, {2, 4});
+    A a0; a0.t(v0).t(b0).t(d0).t(o0).i("M", 2).i("heads", 2).i("head_v", 2).s("dtype", "f32");
+    CHECK_OK(run("rda_v_scale", a0));
+    CHECK_EQ(o0.at(0), v0.at(0));
+    CHECK_EQ(o0.at(1), v0.at(1));
+    CHECK_EQ(o0.at(2), v0.at(2));
+    CHECK_EQ(o0.at(3), v0.at(3));
+
+    /* One hand-computed element: beta 0, delta 1. */
+    T v1(RAD_F32, {1, 1}); v1.f({2.0f});
+    T b1(RAD_F32, {1, 1}); b1.f({0.0f});
+    T d1(RAD_F32, {1, 1}); d1.f({1.0f});
+    T o1(RAD_F32, {1, 1});
+    A a1; a1.t(v1).t(b1).t(d1).t(o1).i("M", 1).i("heads", 1).i("head_v", 1).s("dtype", "f32");
+    CHECK_OK(run("rda_v_scale", a1));
+    CHECK_NEAR(o1.at(0), (float)(2.0 * std::exp(logsig64(1.0) - logsig64(0.0))), 1e-6);
+
+    /* Random f32 parity at the released geometry, 40 heads x 128: row 0 drawn, row 1 beta very
+     * negative (both sides of the log-sigmoid's branch, delta zero and not), row 2 beta large
+     * positive, where the two logs are near zero and their difference is not. */
+    const int64_t M = 3, H = 40, D = 128, W = H * D;
+    uint32_t rng = 0x5EED1u;
+    auto rnd = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (float)((int)(rng >> 9) % 2001 - 1000) / 128.0f;
+    };
+    std::vector<float> vv((size_t)M * W), bv((size_t)M * H), dv((size_t)M * H);
+    for (auto& x : vv) x = rnd() * 5.0f;
+    for (int64_t h = 0; h < H; ++h) {
+        bv[h]      = rnd() * 3.0f;
+        dv[h]      = rnd() * 3.0f;
+        bv[H + h]  = -30.0f + 0.25f * rnd();
+        dv[H + h]  = (h % 2 ? 0.0f : 1.5f * rnd());
+        bv[2 * H + h] = 25.0f;
+        dv[2 * H + h] = rnd();
+    }
+    T v(RAD_F32, {M, W}); v.f(vv);
+    T beta(RAD_F32, {M, H}); beta.f(bv);
+    T delta(RAD_F32, {M, H}); delta.f(dv);
+    T o(RAD_F32, {M, W});
+    A a; a.t(v).t(beta).t(delta).t(o).i("M", M).i("heads", H).i("head_v", D).s("dtype", "f32");
+    CHECK_OK(run("rda_v_scale", a));
+    double worst = 0.0;
+    int bad = 0;
+    for (int64_t r = 0; r < M; ++r)
+        for (int64_t h = 0; h < H; ++h) {
+            const float b = beta.at(r * H + h), d = delta.at(r * H + h);
+            const double want = std::exp(logsig64(b + d) - logsig64(b));
+            const float scale32 = ref_exp(logsig32(b + d) - logsig32(b));
+            for (int64_t i = 0; i < D; ++i) {
+                const int64_t e = r * W + h * D + i;
+                if (o.at(e) != v.at(e) * scale32) ++bad;   /* one rounding, to the bit */
+                const double rel = std::fabs((double)o.at(e) - want * v.at(e)) /
+                                   std::max({1.0, std::fabs((double)o.at(e))});
+                if (rel > worst) worst = rel;
+            }
+        }
+    CHECK_EQ(bad, 0);
+    CHECK(worst < 1e-5);    /* vs the fp64 formula, f32's own precision */
+
+    /* bf16 output: the fp32 product rounded once, by the ABI's rounder. */
+    std::vector<float> vbv((size_t)W), bbv((size_t)H), dbv((size_t)H);
+    for (auto& x : vbv) x = rnd() * 3.0f;
+    for (auto& x : bbv) x = rnd() * 4.0f;
+    for (auto& x : dbv) x = rnd() * 4.0f;
+    T vb(RAD_BF16, {1, W}); vb.f(vbv);
+    T bb(RAD_BF16, {1, H}); bb.f(bbv);
+    T db(RAD_BF16, {1, H}); db.f(dbv);
+    T ob(RAD_BF16, {1, W});
+    A ab; ab.t(vb).t(bb).t(db).t(ob).i("M", 1).i("heads", H).i("head_v", D).s("dtype", "bf16");
+    CHECK_OK(run("rda_v_scale", ab));
+    double worst16 = 0.0;
+    int bad16 = 0;
+    for (int64_t h = 0; h < H; ++h) {
+        const float b = bb.at(h), d = db.at(h);    /* the stored bf16, exact in f32 */
+        const double want = std::exp(logsig64(b + d) - logsig64(b));
+        const float scale32 = ref_exp(logsig32(b + d) - logsig32(b));
+        for (int64_t i = 0; i < D; ++i) {
+            const int64_t e = h * D + i;
+            if (ob.at(e) != bf16_to_f32(f32_to_bf16(vb.at(e) * scale32))) ++bad16;
+            const double rel = std::fabs((double)ob.at(e) - want * vb.at(e)) /
+                               std::max({1.0, std::fabs((double)ob.at(e))});
+            if (rel > worst16) worst16 = rel;
+        }
+    }
+    CHECK_EQ(bad16, 0);
+    CHECK(worst16 < 6e-3);    /* the bf16 tolerance the checker holds this family to */
+
+    /* An output short of the described extent is a shape refusal, not a partial write. */
+    T osm(RAD_F32, {M, W - 1});
+    A aosm; aosm.t(v).t(beta).t(delta).t(osm).i("M", M).i("heads", H).i("head_v", D)
+               .s("dtype", "f32");
+    CHECK_EQ(run("rda_v_scale", aosm), RAD_E_SHAPE);
 }
 
 /* ================================================================== collectives */
@@ -13568,6 +13794,10 @@ std::vector<Geo> geometries() {
                                .d("up_cap", 25.0)),
         G("attn_res_mix", "M", 3, a.i("M", R).i("n", 8).i("n_state", 2).i("n_query", 2)
                                    .s("dtype", "f32").d("eps", 1e-6)),
+        G("raon_mhc_route", "M", 3, a.i("M", R).i("n", 8).i("streams", 4).s("dtype", "f32")
+                                    .d("eps", 1e-5).d("post_factor", 2.0)),
+        G("raon_mhc_agg", "M", 3, a.i("M", R).i("n", 8).i("streams", 4).s("dtype", "f32")),
+        G("raon_mhc_mix", "M", 3, a.i("M", R).i("n", 8).i("streams", 4).s("dtype", "f32")),
         G("lili_walk", "M", 2, a.i("M", R).i("steps", 3).i("k", 2).i("n", 8).s("dtype", "f32")
                                 .d("eps", 1e-4).d("scale", 8.0)),
         G("layernorm", "M", 3, a.i("M", R).i("n", 8).d("eps", 1e-6).s("dtype", "f32")),
@@ -13797,6 +14027,7 @@ std::vector<Geo> geometries() {
                                                         .i("head_v", 8).i("conv_width", 4)
                                                         .i("n_head_k", 1).i("n_head_v", 2)),
         G("gdn_gated_rmsnorm", "M", 3, a.i("M", R).i("channels", 8).d("eps", 1e-6).s("act", "silu")),
+        G("rda_v_scale", "M", 3, a.i("M", R).i("heads", 2).i("head_v", 8).s("dtype", "bf16")),
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),

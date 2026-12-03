@@ -209,6 +209,17 @@ static const RadOperandSpec oGridEmbedCpe[] = { INOUT("x"), WGT("table"), OPD("c
 /* SiTU's gated product over a fused gate_up (ref_elementwise.cpp). A cap of 0 is no softcap. */
 static const RadParamSpec pSituMul[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("gate_cap"),
                                          P_F64O("up_cap") };
+/* Raon_mHC (ref_raon_mhc.cpp). `n` is the hidden width; the packed stream row is streams*n wide. */
+static const RadParamSpec pRaonMhcRoute[] = { P_INT("M"), P_INT("n"), P_INT("streams"),
+                                              P_STR("dtype"), P_F64("eps"), P_F64("post_factor") };
+static const RadOperandSpec oRaonMhcRoute[] = {
+    OPD("stream"), WGT("fn"), WGT("scale"), WGT("base"),
+    OUT("h_pre"), OUT("h_post"), OUT("h_res") };
+static const RadParamSpec pRaonMhcAgg[] = { P_INT("M"), P_INT("n"), P_INT("streams"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oRaonMhcAgg[] = { OPD("stream"), OPD("h_pre"), OUT("y") };
+static const RadOperandSpec oRaonMhcMix[] = { OPD("stream"), OPD("branch"), OPD("h_post"),
+                                              OPD("h_res"), OUT("out") };
 /* Block attention residuals (ref_attn_res.cpp). states may be absent at n_state 0. */
 static const RadParamSpec pAttnResMix[] = { P_INT("M"), P_INT("n"), P_INT("n_state"),
                                             P_INT("n_query"), P_STR("dtype"), P_F64("eps") };
@@ -969,6 +980,11 @@ static const RadParamSpec pGatedNorm[] = { P_INT("M"), P_INT("channels"), P_F64(
                                            P_STR("act") };
 static const RadOperandSpec oGatedNorm[] = { OPD("x"), OPD("z"), WGT("w"), OUT("o") };
 
+/* Raon Delta Attention (RDA) block: the erase/write V fold. */
+static const RadParamSpec pRdaVScale[]   = { P_INT("M"), P_INT("heads"), P_INT("head_v"),
+                                             P_STR("dtype") };
+static const RadOperandSpec oRdaVScale[] = { OPD("v"), OPD("beta"), OPD("delta"), OUT("o") };
+
 /* ---- collectives -------------------------------------------------------------------------- */
 static const RadParamSpec pAllReduce[] = { P_INT("world_size"), P_INT("numel"), P_STR("dtype"),
                                            P_INT("exact"), P_INTO("min_bytes"),
@@ -1614,6 +1630,19 @@ static const RadOpSchema kSchemas[] = {
   "SiTU, Inkling 2's expert activation, over a fused gate_up with the gate in the first half: "
   "y = gcap * tanh(g / gcap) * sigmoid(g) * ucap * tanh(u / ucap), the sigmoid on the raw gate. "
   "A cap of 0 leaves that side uncapped." },
+{ "raon_mhc_route", ARR(pRaonMhcRoute), ARR(oRaonMhcRoute),
+  "Raon_mHC coefficients over one packed row of streams hidden copies: one rsqrt over the whole "
+  "row scales the selector GEMM (model dtype, rounded before the scale, training parity); the "
+  "fused fn rows are phi_pre|phi_post|phi_z, scale carries (a_pre, a_post, a_z, eta) and base "
+  "b_pre|b_post|b_z. h_pre/h_post are sigmoid gates on the first 2*streams columns, and the "
+  "remaining (streams-1)^2 columns reshape to a matrix whose Helmert chart point E = Q t Q^T "
+  "drives h_res = (1-gamma) I + gamma Phi with Phi = (B + E)/(1 + rho), rho clamping Phi to the "
+  "chart. All coefficients are f32." },
+{ "raon_mhc_agg", ARR(pRaonMhcAgg), ARR(oRaonMhcAgg),
+  "The block input of Raon_mHC: x = sum_c h_pre[c] * stream[c], read as f32, stored once." },
+{ "raon_mhc_mix", ARR(pRaonMhcAgg), ARR(oRaonMhcMix),
+  "The Raon_mHC write-back: stream' = h_res @ stream + h_post (x) branch, one rounding to the "
+  "model dtype." },
 { "attn_res_mix", ARR(pAttnResMix), ARR(oAttnResMix),
   "Block attention residuals: a softmax over depth. Row t's values are the n_state planes "
   "states[i][t] and cur[t] (+ addend[t]), each rms-normalised without a gain; query q scores each "
@@ -2315,6 +2344,14 @@ static const RadOpSchema kSchemas[] = {
   "gdn_conv_update_tree followed by gdn_recurrent_update_tree, with q, k and v never written." },
 { "gdn_gated_rmsnorm", ARR(pGatedNorm), ARR(oGatedNorm),
   "o = x * rsqrt(mean_channels(x^2) + eps) * w * act(z). `act` is \"silu\" or \"sigmoid\"." },
+
+{ "rda_v_scale", ARR(pRdaVScale), ARR(oRdaVScale),
+  "RDA erase/write fold: o = v * exp(logsigmoid(beta + delta) - logsigmoid(beta)). "
+  "One row per token: v is [M, heads * head_v], beta the raw b_proj row and delta the raw "
+  "rda_w_proj row, one value per (token, head). The write gate is sigmoid(beta + delta), the "
+  "erase gate sigmoid(beta), and the oracle applies their ratio as a fp32 scale of v before the "
+  "kda_update recurrence, in the log-domain form shown, everything fp32 and the rounding to the "
+  "activation dtype on the store only. No weights." },
 
 { "all_reduce", ARR(pAllReduce), ARR(oAllReduce),
   "Sum across ranks, f32, IN ASCENDING RANK ORDER so every rank gets the same bits. world_size 1 "
@@ -3021,6 +3058,15 @@ SIMPLE("ref_posemb_resample", "posemb_resample", "elem",
        ref_posemb_resample),
 SIMPLE("ref_situ_mul", "situ_mul", "elem", "SiTU gated product over a fused gate_up", DT_FLOAT,
        ref_situ_mul),
+SIMPLE("ref_raon_mhc_route", "raon_mhc_route", "norm",
+       "Raon_mHC selector: RMS-scaled GEMM, gates, Helmert chart mixing", DT_FLOAT,
+       ref_raon_mhc_route),
+SIMPLE("ref_raon_mhc_agg", "raon_mhc_agg", "norm",
+       "Raon_mHC block input: gate-weighted sum of the residual streams", DT_FLOAT,
+       ref_raon_mhc_agg),
+SIMPLE("ref_raon_mhc_mix", "raon_mhc_mix", "norm",
+       "Raon_mHC write-back: chart mixing plus branch injection into every stream", DT_FLOAT,
+       ref_raon_mhc_mix),
 SIMPLE("ref_attn_res_mix", "attn_res_mix", "norm",
        "block attention residuals: a depth softmax over rms-normed states", DT_ANY,
        ref_attn_res_mix),
@@ -3404,6 +3450,10 @@ SIMPLE("ref_gdn_conv_recurrent_update_tree", "gdn_conv_recurrent_update_tree", "
        DT_FLOAT, ref_gdn_conv_recurrent_update_tree),
 SIMPLE("ref_gdn_gated_rmsnorm", "gdn_gated_rmsnorm", "gdn", "gated RMS norm over a head", DT_FLOAT,
        ref_gdn_gated_rmsnorm),
+
+SIMPLE("ref_rda_v_scale", "rda_v_scale", "rda",
+       "RDA erase/write fold: v * exp(logsigmoid(beta + delta) - logsigmoid(beta))",
+       DT_FLOAT, ref_rda_v_scale),
 
 ROW("ref_all_reduce", "all_reduce", "ar", "sum across ranks, f32, ascending rank order", DT_FLOAT,
     nullptr, 0, ref_collective_init, ref_collective_fini, ref_all_reduce, ref_all_reduce_scratch),

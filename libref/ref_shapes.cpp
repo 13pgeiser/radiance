@@ -3344,6 +3344,22 @@ int ref_gdn_gated_rmsnorm_shape(const RadParam* p, int n_p, int operand, RadOpdD
     return o.finish("gdn_gated_rmsnorm", operand, out);
 }
 
+/* Raon Delta Attention (RDA) block: one row per token. v is a [M, heads*head_v] slice of the conv
+ * output, beta the raw b_proj row and delta the raw rda_w_proj row, one value per head. */
+int ref_rda_v_scale_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t H = gi(p, n_p, "heads", 0);
+    const int64_t D = gi(p, n_p, "head_v", 0);
+    if (M <= 0 || H <= 0 || D <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t Dt = act_dt(p, n_p);
+    Opd o;
+    o.t(Dt, { M, H * D });   /* v */
+    o.t(Dt, { M, H });       /* beta */
+    o.t(Dt, { M, H });       /* delta */
+    o.t(Dt, { M, H * D });   /* o */
+    return o.finish("rda_v_scale", operand, out);
+}
+
 /* ================================================================== collectives */
 
 int ref_all_reduce_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -5085,4 +5101,46 @@ int ref_router_scored_topk_vl_shape(const RadParam* p, int n_p, int operand, Rad
     o.t_idx({ M, k }, ne, -1, 0);                              /* ids */
     o.t(D, { M, k });                                          /* weights */
     return o.finish("router_scored_topk_vl", operand, out);
+}
+
+/* Raon_mHC (ref_raon_mhc.cpp). The fused selector layout the GGUF ships: fn rows
+ * phi_pre|phi_post|phi_z (2*streams + (streams-1)^2 of streams*n width), scale (a_pre, a_post,
+ * a_z, eta) and base (b_pre|b_post|b_z). */
+int ref_raon_mhc_route_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t s = gi(p, n_p, "streams", 4), hn = s * n, m = (s - 1) * (s - 1);
+    Opd o;
+    o.t(D, { M, hn });          /* stream */
+    o.t(D, { 2 * s + m, hn });  /* fn */
+    o.t((uint32_t)RAD_F32, { 4 });              /* scale */
+    o.t((uint32_t)RAD_F32, { 2 * s + m });      /* base  */
+    o.t((uint32_t)RAD_F32, { M, s });           /* h_pre  */
+    o.t((uint32_t)RAD_F32, { M, s });           /* h_post */
+    o.t((uint32_t)RAD_F32, { M, s, s });        /* h_res  */
+    return o.finish("raon_mhc_route", operand, out);
+}
+
+int ref_raon_mhc_agg_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t s = gi(p, n_p, "streams", 4);
+    Opd o;
+    o.t(D, { M, s * n });                    /* stream */
+    o.t((uint32_t)RAD_F32, { M, s });        /* h_pre */
+    o.t(D, { M, n });                        /* y */
+    return o.finish("raon_mhc_agg", operand, out);
+}
+
+int ref_raon_mhc_mix_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t s = gi(p, n_p, "streams", 4);
+    Opd o;
+    o.t(D, { M, s * n });                    /* stream (pre) */
+    o.t(D, { M, n });                        /* branch */
+    o.t((uint32_t)RAD_F32, { M, s });        /* h_post */
+    o.t((uint32_t)RAD_F32, { M, s, s });     /* h_res */
+    o.t(D, { M, s * n });                    /* out (post) */
+    return o.finish("raon_mhc_mix", operand, out);
 }

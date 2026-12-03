@@ -564,7 +564,7 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
         const int64_t  n  = o.span[i];
 
         double worst = 0, scale = 0, hv = 0, dv = 0, sum = 0, hsum = 0;
-        int64_t at = -1, nbad = 0;
+        int64_t at = -1, nbad = 0, hnan = 0, dnan = 0;
         int64_t badix[4] = { -1, -1, -1, -1 };
         double x = 0, y = 0;
         if (!elem(hp, dt, 0, &x)) {
@@ -586,6 +586,10 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
             scale = std::max(scale, std::fabs(y));
             if (std::isfinite(y)) sum += y;
             if (std::isfinite(x)) hsum += x;
+            /* A NaN pair compares equal and an amax/sum skips it, so an operand riddled with NaN
+             * is otherwise invisible here. Count both sides. */
+            if (std::isnan(x)) ++hnan;
+            if (std::isnan(y)) ++dnan;
             if (fp8 && hp[k] != dp[k]) {
                 const int da = (int)(hp[k] & 0x7Fu) - (int)(dp[k] & 0x7Fu);
                 if (((hp[k] ^ dp[k]) & 0x80u) == 0 && (da == 1 || da == -1)) { ++ulp1; continue; }
@@ -644,10 +648,13 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
         /* The one-code-step count is always printed, so absorbed differences stay visible. */
         const std::string u1 = ulp1 ? fmt("  %lld at one fp8 code step", (long long)ulp1)
                                     : std::string();
+        const std::string ns = (hnan || dnan) ? fmt("  nan h=%lld d=%lld", (long long)hnan,
+                                                    (long long)dnan)
+                                              : std::string();
         line += fmt("  opd%d %-6s %-22s n=%-9lld amax %.4g sum %.6g [%.5g %.5g %.5g %.5g]%s"
-                    "  rel %.4g%s%s%s\n",
+                    "  rel %.4g%s%s%s%s\n",
                     i, rad_dtype_name(dt), tensor_shape_str(o.ht[i]).c_str(), (long long)n, scale,
-                    sum, f[0], f[1], f[2], f[3], rows.c_str(), rel, u1.c_str(),
+                    sum, f[0], f[1], f[2], f[3], rows.c_str(), rel, u1.c_str(), ns.c_str(),
                     rel > o.tol ? "  <-- MISMATCH" : "", at_s.c_str());
     }
 
