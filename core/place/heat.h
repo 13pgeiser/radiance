@@ -47,17 +47,17 @@ struct HeatParams {
 
     /* Promote only when the candidate beats the victim by this ratio, so the two ends of the
      * ranking do not trade places on noise. */
-    float hysteresis = 1.50f;
+    float hysteresis = 1.25f;
 
     /* The additive half of the guard, in activations. It stops a swap against a zero-heat victim,
-     * where any ratio passes, and filters single-step routing spikes that drive readmit churn. */
-    float min_gain = 2.50f;
+     * where any ratio passes; see the U-shaped traffic note: raising this past ~1.5 delays warm
+     * promotions and turns async swaps into synchronous streamed misses on decode. */
+    float min_gain = 1.50f;
 
     /* Per-layer minimum residency floor as a fraction of the class's mean resident units per
      * active layer (`layer_floor_frac < 1.0`). Prevents skewed early layers from stripping flatter
-     * deep layers down to the point where they miss on every decode token and overflow the
-     * prefill stager's ring. */
-    float layer_floor_frac = 0.85f;
+     * deep layers down to the point where they overflow the prefill stager's ring. */
+    float layer_floor_frac = 0.80f;
 
     /* Swaps step() may propose per slab class each step, after every layer is credited. The value
      * and its reason are at RAD_PLACE_MOVES_PER_STEP, which also sizes the free slots a swap lands
