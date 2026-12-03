@@ -737,14 +737,20 @@ int Planner::assign_expert_tiered(Plan* p) {
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
-            /* Copyless-resident model (--copyless-residents): a resident movable expert needs
-             * room for BOTH its slab slot (VRAM) and its host copy (pinned pool), so a demotion
-             * is a copyless drop. Charge both budgets; the copy is seeded from the slab once at
-             * load (Mover::seed_host_copies). Classic model (off): only the slab is charged. */
-            if (k.residents < cap && k.used + mu.slot_bytes <= room &&
-                (!copyless || fall.host_used + mu.slot_bytes <= fall.host_budget)) {
+            /* Copyless-resident model (--copyless-residents): a resident's host copy is
+             * best-effort-funded. The pool is this model's second tier - cold units live there,
+             * and an eviction there is a blocking file read inside a dispatch - so a copy that
+             * would evict placement must not be taken: the unit keeps FULL residency (slab
+             * only), MoveUnit::copy stays false, and its demotion runs the classic path (D2H,
+             * donor first). Funded units demote as a copyless drop; Mover::init allocates pool
+             * slots from these same flags, so the two cannot drift. Classic model (off): only
+             * the slab is charged, exactly as before. */
+            if (k.residents < cap && k.used + mu.slot_bytes <= room) {
                 k.used += mu.slot_bytes;
-                if (copyless) fall.host_used += mu.slot_bytes;
+                if (copyless && fall.host_used + mu.slot_bytes <= fall.host_budget) {
+                    mu.copy = true;
+                    fall.host_used += mu.slot_bytes;
+                }
                 ++k.residents;
                 mu.tier = Tier::VRAM;
                 mu.site = Site::Device;

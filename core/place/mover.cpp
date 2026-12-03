@@ -168,11 +168,13 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         if (mu.tier == Tier::VRAM && mu.slab_slot >= 0) {
             n_slab[(size_t)mu.slab_class] = std::max(n_slab[(size_t)mu.slab_class],
                                                      (int64_t)mu.slab_slot + 1);
-            /* Copyless-resident model (--copyless-residents): every movable expert keeps a host
-             * copy, resident or not. A resident's pool slot is seeded from the slab once at load
-             * (Mover::seed_host_copies), so its later demotion is a copyless drop (Mover::drop).
-             * Classic model (off): only non-resident (HostPinned) units get a pool slot below. */
-            if (cfg_.copyless_residents && mu.movable) {
+            /* Copyless-resident model (--copyless-residents): only a FUNDED copy claims a pool
+             * slot (MoveUnit::copy, set by the planner); an unfunded resident keeps full
+             * residency without a slot, and seed_host_copies / the classic demote path key on
+             * this same predicate. Classic model (off): only non-resident (HostPinned) units
+             * get a pool slot below. The planner sets the flags and the mover counts slots from
+             * them, so the two cannot drift into a weights-pool overrun. */
+            if (cfg_.copyless_residents && mu.copy) {
                 us.pool_slot = n_pool[(size_t)mu.slab_class]++;
                 pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);
             }
@@ -1527,11 +1529,10 @@ int Mover::drop(int32_t unit, HeatEngine* heat) {
  * a pool slot of its own. Its pool slot has no reader: the unit is resident and the copy into the
  * slot waits on the gate. */
 int64_t Mover::donor_slot(size_t klass, int32_t layer, HeatEngine* heat) {
-    /* Copyless-resident model (--copyless-residents): every movable unit keeps its own pool slot
-     * for life (seeded at load if resident), so a demotion always takes a copyless drop. Donors
-     * would strip a resident's slot and force a later D2H -- the traffic this model removes -- so
-     * the donor path is disabled. Classic model (off): donors run as before. */
-    if (cfg_.copyless_residents) { (void)klass; (void)layer; (void)heat; return -1; }
+    /* Copyless-resident model (--copyless-residents): a funded copy never needs a donor slot (its
+     * demotion is a drop, its recall an address change), so donors are reached only by units that
+     * own no funded copy - the unfunded residents the planner declined to seed and the classic
+     * model's own demotions. Both take a donor exactly as the classic model does. */
     ClassPools& cp = pools_[klass];
     if (cp.n_donated >= cp.n_turn) return -1;
     DonorRank& d = donors_[klass];
@@ -1642,11 +1643,16 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
     queue_move_copy(cp.slot_ptr(slot), src, us.bytes, rec);
     m.kind = Move::Kind::Promote;
     m.slab_slot = slot;
-    /* Copyless-resident model (--copyless-residents): the unit keeps its pool slot (host copy)
-     * for life, so the later demotion is a copyless drop -- m.pool_slot = -1 means "keep it"
-     * (quarantine and retire only free/clear when it is >= 0), exactly as the lent-slot case.
-     * Classic model: a budgeted slot frees the source pool slot after quarantine. */
-    m.pool_slot = (cfg_.copyless_residents || cp.is_flex(slot)) ? -1 : us.pool_slot;
+    /* Copyless-resident model (--copyless-residents): a funded copy (MoveUnit::copy, seeded at
+     * load) and a unit's own placement copy (a unit that came from the pool tier: the slot is
+     * already its budgeted one, keeping it costs nothing) are kept for life, so the later
+     * demotion is a copyless drop -- m.pool_slot = -1 means "keep it" (quarantine and retire only
+     * free/clear when it is >= 0), exactly as the lent-slot case. An UNFUNDED resident recalled
+     * over its host copy is released like the classic model: it stays unfunded, and its next
+     * demotion is a classic D2H. */
+    const bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
+                                                       plan_->units[(size_t)unit].tier != Tier::VRAM);
+    m.pool_slot = (keep_copy || cp.is_flex(slot)) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
     ++copying_[(size_t)unit];
