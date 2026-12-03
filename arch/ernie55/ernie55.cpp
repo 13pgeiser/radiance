@@ -638,7 +638,10 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
     g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;
-    g.kv_dtype = "bf16";
+    /* The DSA layers' latent cache: bf16, or the int8 row under --kv-cache-dtype i8 (kv_store_i8,
+     * read by mla_attn_sparse); every other cache (HCA windows and compressed state, the DSA
+     * index, the drafter's) keeps its own dtype. */
+    g.kv_dtype = rad_dtype_name(rad_kv_cache_dtype(ctx, RAD_BF16));
     g.wire_exact = !ctx->tp_wire_lossy;
     g.wire_min_bytes = ctx->tp_wire_min_bytes;
     g.i8_group = RAD_I8_GROUP_WIDE;
@@ -689,9 +692,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     if (ctx->max_spec > 0) RAD_ARCH_TRY(draft_config(meta, ctx, tap_at));
-    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) {
-        fprintf(stderr, "radiance: ernie55: --kv-cache-dtype %s; this plugin serves its caches in "
-                        "bf16 only\n",
+    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8) {
+        fprintf(stderr, "radiance: ernie55: --kv-cache-dtype %s; this plugin serves its DSA "
+                        "latent cache in bf16 or i8 only\n",
                 rad_dtype_name(ctx->kv_dtype));
         return RAD_E_UNSUPPORTED;
     }

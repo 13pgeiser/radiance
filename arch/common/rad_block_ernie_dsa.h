@@ -181,7 +181,7 @@ struct ErnieDsa {
             if (!out_caches->latent) {
                 RadKVGroupDecl d{};
                 d.kind = RAD_KV_FULL;
-                d.dtype = RAD_BF16;
+                d.dtype = rad_dtype_parse(g.kv_dtype); /* bf16, or the int8 row under i8 */
                 d.n_head_kv = 1;
                 d.head_dim = (kLatent + kRope) / 2;
                 out_caches->latent = rad_decl_kv_group(b, nm.f("kv_dsa_latent"), &d);
@@ -190,7 +190,7 @@ struct ErnieDsa {
                                   RAD_PARAMS(RAD_RANGE("M", 1, T),
                                              RAD_INT("head_dim", (kLatent + kRope) / 2),
                                              RAD_INT("n_head_kv", 1), RAD_INT("block_size", kKvBlock),
-                                             RAD_STR("kv_dtype", "bf16")),
+                                             RAD_STR("kv_dtype", g.kv_dtype)),
                                   RAD_NOWEIGHTS),
                         {}, {}))
                     return RAD_E_INVAL;
@@ -307,7 +307,7 @@ struct ErnieDsa {
         if (!out_caches->latent) {
             RadKVGroupDecl d{};
             d.kind = RAD_KV_FULL;
-            d.dtype = RAD_BF16;
+            d.dtype = rad_dtype_parse(g.kv_dtype); /* bf16, or the int8 row under i8 */
             d.n_head_kv = 1;
             d.head_dim = (kLatent + kRope) / 2; /* row 576 = 2 * 288 */
             out_caches->latent = rad_decl_kv_group(b, nm.f("kv_dsa_latent"), &d);
@@ -321,7 +321,7 @@ struct ErnieDsa {
                                            RAD_INT("head_dim", (kLatent + kRope) / 2),
                                            RAD_INT("n_head_kv", 1),
                                            RAD_INT("block_size", kKvBlock),
-                                           RAD_STR("kv_dtype", "bf16")),
+                                           RAD_STR("kv_dtype", g.kv_dtype)),
                                 RAD_NOWEIGHTS),
                          { w.kv_mqa }, {});
         if (!op_kv_store || rad_kv_block_size(b, out_caches->latent) != kKvBlock)
@@ -460,7 +460,7 @@ struct ErnieDsa {
                                        RAD_INT("latent_dim", kLatent), RAD_INT("rope_dim", kRope),
                                        RAD_INT("block_size", kKvBlock),
                                        RAD_F64("scale", 1.0 / 16.0), RAD_STR("dtype", "bf16"),
-                                       RAD_STR("kv_dtype", "bf16")),
+                                       RAD_STR("kv_dtype", g.kv_dtype)),
                             RAD_WEIGHTS(w_sink)),
                      { w.q_abs, w.q_pe, w.slots, w.length }, { w.lat_out });
         op_expand = rw(b,

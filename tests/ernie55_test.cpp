@@ -254,6 +254,65 @@ TEST(ernie55_serves_iqr_experts_on_the_int8_arm_at_tp1_tp2_and_tp3) {
     }
 }
 
+/* --kv-cache-dtype i8: the six DSA layers' latent cache is kv_store_i8's row at head_dim 288 (the
+ * 576-wide latent and rope row as two halves, a f16 scale each), stored and read at i8; every
+ * other cache keeps its dtype -- the HCA windows bf16, the DSA index u8 -- and a dtype the plugin
+ * does not serve is refused. Ranks: TP1, TP2 and TP3's attention-free rank 2. */
+TEST(ernie55_serves_an_int8_dsa_latent_cache_under_kv_dtype_i8) {
+    MetaKV mk = ernie55_meta();
+    for (int world : { 1, 2, 3 }) {
+        const int rank = world - 1;
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(rank, world);
+        ctx.kv_dtype = RAD_I8;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const RecKV* lat = nullptr;
+        for (const RecKV& k : b.kv_groups) {
+            if (k.name == "kv_dsa_latent") lat = &k;
+            if (k.name == "kv_hca_raw") CHECK_EQ(k.d.dtype, (uint32_t)RAD_BF16);
+            if (k.name == "kv_dsa_index") CHECK_EQ(k.d.dtype, (uint32_t)RAD_U8);
+        }
+        REQUIRE(lat);
+        CHECK_EQ(lat->d.dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(lat->d.head_dim, 288);
+        int store_i8 = 0, store_bf16 = 0, attn_i8 = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op == "kv_store") {
+                const std::string kd = pstr(&o, "kv_dtype");
+                if (pint(&o, "head_dim") == 288) {
+                    CHECK_EQ(kd, std::string("i8"));
+                    ++store_i8;
+                } else {
+                    CHECK_EQ(kd, std::string("bf16"));
+                    ++store_bf16;
+                }
+            }
+            if (o.op == "mla_attn_sparse") {
+                CHECK_EQ(pstr(&o, "kv_dtype"), std::string("i8"));
+                ++attn_i8;
+            }
+        }
+        CHECK(store_i8 >= 1);
+        CHECK(store_bf16 >= 1);
+        if (rank == 2 && world == 3) CHECK_EQ(attn_i8, 0); /* rank 2 carries no attention */
+        else CHECK_EQ(attn_i8, 6);
+        auto dec = kit(b, { 1, 1 }, {});
+        auto pre = kit(b, {}, { 32, 32 });
+        auto mix = kit(b, { 1 }, { 17 });
+        auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get(), mix.get() }, rank, world);
+        CHECK_PASSES(b, ctxs);
+    }
+    {
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(0, 1);
+        ctx.kv_dtype = RAD_F8E4M3;
+        CHECK_EQ(stderr_of_rc([&] { return ernie55::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+}
+
 TEST(ernie55_refuses_a_container_mixing_the_two_expert_arms) {
     MetaKV mk = ernie55_meta();
     RadBuilder b;
