@@ -555,6 +555,49 @@ extern "C" int halo_shape_hc_project(const RadParam* p, int n_p, int operand, Ra
     HALO_PICK(l);
 }
 
+/* Raon_mHC's selector and the two stream rewrites (halo_raon_bf16.hip): the packed streams row
+ * is streams*n wide, and the gates and chart matrix are the selector's f32 outputs, one row
+ * per token. */
+extern "C" int halo_shape_raon_mhc_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t sel = 2 * s + (s - 1) * (s - 1);
+    const RadOpdDesc l[] = {
+        opd(D, M, n * s), opd(D, sel, n * s), opd((uint32_t)RAD_F32, 4),
+        opd((uint32_t)RAD_F32, sel), opd((uint32_t)RAD_F32, M, s),
+        opd((uint32_t)RAD_F32, M, s), opd((uint32_t)RAD_F32, M, s * s),
+    };
+    HALO_PICK(l);
+}
+
+extern "C" int halo_shape_raon_mhc_agg(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n * s), opd((uint32_t)RAD_F32, M, s), opd(D, M, n) };
+    HALO_PICK(l);
+}
+
+extern "C" int halo_shape_raon_mhc_mix(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, n * s), opd(D, M, n), opd((uint32_t)RAD_F32, M, s),
+        opd((uint32_t)RAD_F32, M, s * s), opd(D, M, n * s),
+    };
+    HALO_PICK(l);
+}
+
+/* rda_v_scale (halo_raon_bf16.hip): one scale per (row, head) over the head_v run; beta and
+ * delta are the raw b_proj / rda_w_proj rows, f32. */
+extern "C" int halo_shape_rda_v_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), H = pi(p, n_p, "heads"), D = pi(p, n_p, "head_v");
+    const uint32_t V = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(V, M, H * D), opd((uint32_t)RAD_F32, M, H), opd((uint32_t)RAD_F32, M, H), opd(V, M, H * D),
+    };
+    HALO_PICK(l);
+}
+
 /* hc_write's operands with the all-reduce in front; `y` is also the message. */
 extern "C" int halo_shape_ar_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return halo_shape_hc_write(p, n_p, operand, out);

@@ -597,8 +597,39 @@ static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), 
 static const RadOperandSpec oHcProject[] = {
     { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
 };
+/* Raon-1's multi-stream residual (libref/ref_raon_mhc.cpp): the selector's chart and gates stay
+ * f32, the packed stream row is streams*n wide, and `raon_mhc_mix` takes `raon_mhc_agg`'s
+ * parameters. */
+static const RadParamSpec pRaonMhcRoute[] = { P_INT("M"), P_INT("n"), P_INT("streams"),
+                                              P_STR("dtype"), P_F64("eps"), P_F64("post_factor") };
+static const RadOperandSpec oRaonMhcRoute[] = {
+    { "stream", RAD_OPD_IN, 0 }, { "fn", RAD_OPD_WEIGHT, 0 }, { "scale", RAD_OPD_WEIGHT, 0 },
+    { "base", RAD_OPD_WEIGHT, 0 }, { "h_pre", RAD_OPD_OUT, 0 }, { "h_post", RAD_OPD_OUT, 0 },
+    { "h_res", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pRaonMhcAgg[] = { P_INT("M"), P_INT("n"), P_INT("streams"),
+                                            P_STR("dtype") };
+static const RadOperandSpec oRaonMhcAgg[] = {
+    { "stream", RAD_OPD_IN, 0 }, { "h_pre", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
+};
+static const RadOperandSpec oRaonMhcMix[] = {
+    { "stream", RAD_OPD_IN, 0 }, { "branch", RAD_OPD_IN, 0 }, { "h_post", RAD_OPD_IN, 0 },
+    { "h_res", RAD_OPD_IN, 0 }, { "out", RAD_OPD_OUT, 0 },
+};
+/* Raon Delta Attention (RDA) block: the erase/write V fold. */
+static const RadParamSpec pRdaVScale[]   = { P_INT("M"), P_INT("heads"), P_INT("head_v"),
+                                             P_STR("dtype") };
+static const RadOperandSpec oRdaVScale[] = {
+    { "v", RAD_OPD_IN, 0 }, { "beta", RAD_OPD_IN, 0 }, { "delta", RAD_OPD_IN, 0 },
+    { "o", RAD_OPD_OUT, 0 },
+};
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+/* Raon_mHC's selector and the two stream rewrites share the band: the arch block refuses
+ * streams outside 2..8, and the kernels are generic over n. */
+static const RadConstraint cRaonMhc[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 2), C_LE("streams", 8), C_IN("dtype", "bf16"),
 };
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
@@ -3780,6 +3811,21 @@ static const RadOpSchema kSchemas[] = {
            "0 is neither read nor written, so an unprojected request's stream is the stock "
            "model's. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` "
            "reads `v + (-sw - 1)` (-1 is `v` itself), contiguous f32."),
+    SCHEMA("raon_mhc_route", pRaonMhcRoute, oRaonMhcRoute,
+           "Raon_mHC coefficients over one packed row of streams hidden copies: one rsqrt over the whole "
+           "row scales the selector GEMM (model dtype, rounded before the scale, training parity); the "
+           "fused fn rows are phi_pre|phi_post|phi_z, scale carries (a_pre, a_post, a_z, eta) and base "
+           "b_pre|b_post|b_z. h_pre/h_post are sigmoid gates on the first 2*streams columns, and the "
+           "remaining (streams-1)^2 columns reshape to a matrix whose Helmert chart point E = Q t Q^T "
+           "drives h_res = (1-gamma) I + gamma Phi with Phi = (B + E)/(1 + rho), rho clamping Phi to the "
+           "chart. All coefficients are f32."),
+    SCHEMA("raon_mhc_agg", pRaonMhcAgg, oRaonMhcAgg,
+           "The block input of Raon_mHC: x = sum_c h_pre[c] * stream[c], read as f32, stored once."),
+    SCHEMA("raon_mhc_mix", pRaonMhcAgg, oRaonMhcMix,
+           "The Raon_mHC write-back: stream' = h_res @ stream + h_post (*) branch, one rounding to "
+           "the model dtype."),
+    SCHEMA("rda_v_scale", pRdaVScale, oRdaVScale,
+           "the RDA erase/write fold: v * exp(logsigmoid(beta + delta) - logsigmoid(beta))."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -5356,6 +5402,10 @@ static const RadConstraint cKdaUpdate[] = {
     C_GE("M", 1),          C_GE("heads", 1),    C_LE("heads", 65535),
     C_EQ("head_k", 128),   C_EQ("head_v", 128), C_IN("mode", "prefill verify"),
     C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRdaVScale[] = {
+    C_GE("M", 1), C_GE("heads", 1),  C_LE("heads", 65535),
+    C_GE("head_v", 1), C_LE("head_v", 65535), C_IN("dtype", "bf16"),
 };
 /* Mamba-2 at a 128-wide state (four registers a lane) and heads in rows of 16 (four waves of four
  * rows): Nemotron-H's 64. */
@@ -9216,6 +9266,42 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr, halo_rad_hc_project, nullptr, nullptr, nullptr,
   halo_shape_hc_project, nullptr, nullptr,
   RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD },
+
+/* ---------------------------------------------------------------- Raon-1 -----------------
+ * halo_raon_bf16.hip: the multi-stream residual's selector and two stream rewrites and the RDA
+ * erase/write fold, the device twins of the host forms (libref/ref_raon_mhc.cpp,
+ * libref/ref_rda.cpp). */
+{ "raon_mhc_route_bf16", "raon_mhc_route", "norm",
+  "the selector: the RMS-scaled GEMM over the wide row, the gates and the Helmert chart point",
+  "any M, any n, streams 2..8",
+  "bf16 stream and selector, f32 scale and base, f32 gates and chart",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY, ROW(cRaonMhc), NOTUNE,
+  nullptr, nullptr, halo_rad_raon_mhc_route, nullptr, nullptr, nullptr,
+  halo_shape_raon_mhc_route },
+
+{ "raon_mhc_agg_bf16", "raon_mhc_agg", "norm",
+  "the block input: the h_pre-weighted sum of the streams, one rounding at the store",
+  "any M, any n, streams 2..8",
+  "bf16 stream and output, f32 gates",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY, ROW(cRaonMhc), NOTUNE,
+  nullptr, nullptr, halo_rad_raon_mhc_agg, nullptr, nullptr, nullptr,
+  halo_shape_raon_mhc_agg },
+
+{ "raon_mhc_mix_bf16", "raon_mhc_mix", "norm",
+  "the write-back: chart mixing plus the branch into every stream, one rounding at the store",
+  "any M, any n, streams 2..8",
+  "bf16 stream, branch and output, f32 coefficients",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY, ROW(cRaonMhc), NOTUNE,
+  nullptr, nullptr, halo_rad_raon_mhc_mix, nullptr, nullptr, nullptr,
+  halo_shape_raon_mhc_mix },
+
+{ "rda_v_scale_bf16", "rda_v_scale", "rda",
+  "the erase/write fold: v times the write-over-erase sigmoid ratio, per (row, head)",
+  "any M, heads 1..65535, head_v 1..65535",
+  "bf16 v and output, f32 beta and delta",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY, ROW(cRdaVScale), NOTUNE,
+  nullptr, nullptr, halo_rad_rda_v_scale, nullptr, nullptr, nullptr,
+  halo_shape_rda_v_scale },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",

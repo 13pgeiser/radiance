@@ -153,6 +153,7 @@ set(HALO_UNITS
   "halo_qsa_work_bf16|"
   "halo_quant_act_fp8|"
   "halo_quant_act_i8|"
+  "halo_raon_bf16|"
   "halo_rmsnorm_had_quant_i8|"
   "halo_rmsnorm_quant_i8|"
   "halo_router_gemm_scatter|"

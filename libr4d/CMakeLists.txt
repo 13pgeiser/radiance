@@ -127,6 +127,9 @@ set(R4D_UNITS
   "r4d_hca|"
   "r4d_ernie_dsa|"
   "r4d_kda|"
+  # Raon-1's multi-stream residual (the two stream rewrites) and the RDA erase/write fold, the
+  # host forms' device twins (r4d_raon_bf16.hip).
+  "r4d_raon_bf16|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   "r4d_ssd|"
   "r4d_ngram_ids|"
