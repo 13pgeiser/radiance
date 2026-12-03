@@ -335,10 +335,12 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
     const char* pre = nm.ckpt("model.layers.%d", l);
     RAD_ARCH_TRY(connection(b, m, lay.attn_hc, pre, "self_attention", l,
                             { m.h0, m.x, m.y, m.h1, m.post, m.comb }));
-    if (!g.attn_zero)
+    if (!g.attn_zero) {
         RAD_ARCH_TRY(norm_quant(b, m, nm.f("blk.%d.attn_norm.weight", l),
                                 nm.ckpt("%s.input_layernorm.weight", pre), l, &lay.attn_gain,
                                 &lay.attn_nq));
+        RAD_ARCH_TRY(lay.attn_hc.declare_pre_nq(b, lay.attn_gain, m.act));
+    }
     const char* ap = nm.ckpt("%s.self_attn", pre);
     if (lay.dsa)
         RAD_ARCH_TRY(lay.sparse.declare(b, nm, g, l, m.dw, ap, &m.dsa_caches, m.calib.records(l)));
@@ -351,10 +353,12 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, int l) {
     RAD_ARCH_TRY(lay.attn_hc.declare_post(b));
     RAD_ARCH_TRY(connection(b, m, lay.ffn_hc, pre, "mlp", l,
                             { m.h1, m.x, m.y, m.h0, m.post, m.comb }));
-    if (!(l == 0 && g.attn_zero))
+    if (!(l == 0 && g.attn_zero)) {
         RAD_ARCH_TRY(norm_quant(b, m, nm.f("blk.%d.ffn_norm.weight", l),
                                 nm.ckpt("%s.post_attention_layernorm.weight", pre), l, &lay.ffn_gain,
                                 &lay.ffn_nq));
+        RAD_ARCH_TRY(lay.ffn_hc.declare_pre_nq(b, lay.ffn_gain, m.act));
+    }
     if (l == 0)
         RAD_ARCH_TRY(lay.dense.declare(b, nm, g, l, m.fw, nm.ckpt("%s.mlp", pre)));
     else
@@ -911,15 +915,20 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     for (int i = 0; i < kLayers; ++i) {
         auto& l = m.layers[i];
-        l.attn_hc.read(c, T);
         if (m.zero_y) {
+            l.attn_hc.read(c, T);
             RAD_ISSUE_N(c, m.zero_y, T, brows(m.y, T));
             if (l.dsa)
                 l.sparse.step(c, batch);
             else
                 l.hca.step(c, batch);
         } else {
-            l.attn_nq.step(c, T, l.attn_gain, m.x, m.act);
+            if (l.attn_hc.op_pre_nq) {
+                l.attn_hc.read_nq(c, T, l.attn_gain, m.act);
+            } else {
+                l.attn_hc.read(c, T);
+                l.attn_nq.step(c, T, l.attn_gain, m.x, m.act);
+            }
             if (l.dsa)
                 l.sparse.step(c, batch);
             else
@@ -942,12 +951,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
             if (m.attn_ar) RAD_ISSUE_N(c, m.attn_ar, T * kEmbd, brows(m.y, T), RAD_NONE);
             l.attn_hc.write(c, T);
         }
-        l.ffn_hc.read(c, T);
         if (i == 0) {
             if (m.zero_y) {
+                l.ffn_hc.read(c, T);
                 RAD_ISSUE_N(c, m.zero_y, T, brows(m.y, T));
             } else {
-                l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
+                if (l.ffn_hc.op_pre_nq) {
+                    l.ffn_hc.read_nq(c, T, l.ffn_gain, m.act);
+                } else {
+                    l.ffn_hc.read(c, T);
+                    l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
+                }
                 l.dense.step(c, batch);
                 if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             }
@@ -961,7 +975,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
         } else {
             const bool take_ar = m.ar_post_l0 && l.moe.op_trunk_ar && T <= 32;
-            l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
+            if (l.ffn_hc.op_pre_nq) {
+                l.ffn_hc.read_nq(c, T, l.ffn_gain, m.act);
+            } else {
+                l.ffn_hc.read(c, T);
+                l.ffn_nq.step(c, T, l.ffn_gain, m.x, m.act);
+            }
             l.moe.step(c, batch, take_ar);
             if (l.cs_ffn >= 0) m.calib.tap(c, (size_t)l.cs_ffn, T);
             if (l.cs_sff >= 0) m.calib.tap(c, (size_t)l.cs_sff, T);

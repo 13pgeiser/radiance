@@ -488,6 +488,28 @@ extern "C" int r4d_shape_mhc_pre(const RadParam* p, int n_p, int operand, RadOpd
         opd((uint32_t)RAD_F32, M, hc), opd((uint32_t)RAD_F32, M, hc * hc) };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_mhc_pre_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                       RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t g = pi(p, n_p, "group", R4D_I8_GROUP_WIDE);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (n != 4096 || hc != 4 || (g != R4D_I8_GROUP && g != R4D_I8_GROUP_WIDE))
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),
+        opd((uint32_t)RAD_F32, hc * (hc + 2), hc * n),
+        opd((uint32_t)RAD_F32, 3),
+        opd((uint32_t)RAD_F32, hc * (hc + 2)),
+        opd((uint32_t)RAD_F32, n),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, M, hc),
+        opd((uint32_t)RAD_F32, M, hc * hc),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, n / g),
+        opd(D, M, n),
+    };
+    R4D_PICK(l);
+}
 /* The partial matrix: per chunk the hc*(hc+2) coefficient partials and the sum of squares, padded to
  * a multiple of four floats (docs/OPS.md). */
 static int64_t mhc_part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }

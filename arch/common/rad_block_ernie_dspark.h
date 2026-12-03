@@ -223,10 +223,12 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
     const char* pre = nm.ckpt("model.mtp.%d", i);
     RAD_ARCH_TRY(connection(b, nm, s.attn_hc, pre, "self_attention", l,
                             { t.h0, t.x, t.y, t.h1, t.post, t.comb }));
-    if (!g.attn_zero)
+    if (!g.attn_zero) {
         RAD_ARCH_TRY(norm_quant(b, nm, nm.f("blk.%d.attn_norm.weight", l),
                                 nm.ckpt("%s.input_layernorm.weight", pre), l, &s.attn_gain,
                                 &s.attn_nq));
+        RAD_ARCH_TRY(s.attn_hc.declare_pre_nq(b, s.attn_gain, t.act));
+    }
     ErnieHca::Config hc{};
     hc.ratio = 0;
     hc.window = kWindow;
@@ -245,6 +247,7 @@ inline int ErnieDspark::declare_stage(RadBuilder* b, Names& nm, int i) {
     RAD_ARCH_TRY(norm_quant(b, nm, nm.f("blk.%d.ffn_norm.weight", l),
                             nm.ckpt("%s.post_attention_layernorm.weight", pre), l, &s.ffn_gain,
                             &s.ffn_nq));
+    RAD_ARCH_TRY(s.ffn_hc.declare_pre_nq(b, s.ffn_gain, t.act));
     ErnieMoe::Wire mw = t.mw;
     mw.in = t.act;
     mw.out = t.y;
@@ -660,12 +663,17 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
     }
     for (int i = 0; i < kStages; ++i) {
         const Stage& s = st[i];
-        s.attn_hc.read(c, T);
         if (op_zero_y) {
+            s.attn_hc.read(c, T);
             RAD_ISSUE_N(c, op_zero_y, T, brows(t.y, T));
             s.hca.step(c, batch);
         } else {
-            s.attn_nq.step(c, T, s.attn_gain, t.x, t.act);
+            if (s.attn_hc.op_pre_nq) {
+                s.attn_hc.read_nq(c, T, s.attn_gain, t.act);
+            } else {
+                s.attn_hc.read(c, T);
+                s.attn_nq.step(c, T, s.attn_gain, t.x, t.act);
+            }
             s.hca.step(c, batch);
         }
         if (op_attn_ar_post && T <= 32) {
@@ -675,8 +683,12 @@ inline void ErnieDspark::run_stages(RadCtx* c, const RadBatch* batch, int64_t T)
             if (op_attn_ar) RAD_ISSUE_N(c, op_attn_ar, T * kEmbd, brows(t.y, T), RAD_NONE);
             s.attn_hc.write(c, T);
         }
-        s.ffn_hc.read(c, T);
-        s.ffn_nq.step(c, T, s.ffn_gain, t.x, t.act);
+        if (s.ffn_hc.op_pre_nq) {
+            s.ffn_hc.read_nq(c, T, s.ffn_gain, t.act);
+        } else {
+            s.ffn_hc.read(c, T);
+            s.ffn_nq.step(c, T, s.ffn_gain, t.x, t.act);
+        }
         const bool ffn_take_ar = op_ffn_ar_post && s.moe.op_trunk_ar && T <= 32;
         s.moe.step(c, batch, ffn_take_ar);
         if (ffn_take_ar)

@@ -6,6 +6,8 @@
 #include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_fwht.h"
+#include "r4d_q8.h"
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -216,6 +218,74 @@ __global__ __launch_bounds__(128) void mhc_partial_vec_kernel(const uint16_t* h,
                             if (first_j + q == mix) out.pad(first + r, mix, chunk);
                         }
                     }
+            }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+// Prefill partials: load the 2048-column chunk of `h` once into LDS for R rows, then let one
+// wave handle each coefficient j = 0..mix in mhc_partial_vec_kernel's exact order.
+// Cuts HBM/cache reads of `h` from 7x to 1x and `fn` by 2x while halving VGPRs per thread.
+template <class Out, int R, class CH = R4dUnchained>
+__global__ __launch_bounds__(800) void mhc_partial_lds_kernel(const uint16_t* h, const float* fn,
+                                                              Out out, int mix, int chunk0, long hp,
+                                                              long fp, long rows) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ uint2 sh[R][512];
+    constexpr int kNT = 800;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int chunk = chunk0 + (int)blockIdx.y;
+    const long first = (long)blockIdx.x * R;
+    for (int idx = tid; idx < R * 256; idx += kNT) {
+        const int r = idx >> 8, qcol = idx & 255;
+        if (first + r < rows)
+            reinterpret_cast<uint4*>(sh[r])[qcol] = *reinterpret_cast<const uint4*>(
+                h + (first + r) * hp + (long)chunk * 2048 + qcol * 8);
+    }
+    __syncthreads();
+    if (wave <= mix) {
+        const int j = wave;
+        const float* __restrict__ fnj = j < mix ? (fn + (long)j * fp + (long)chunk * 2048) : nullptr;
+        float acc[R][4]{};
+        for (int t = 0; t < 16; ++t) {
+            const int lcol = t * 128 + lane * 4;
+            float w[4];
+            if (fnj) {
+                const float4 v = *reinterpret_cast<const float4*>(fnj + lcol);
+                w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (first + r < rows) {
+                    const uint2 hv = sh[r][t * 32 + lane];
+                    const float v[4] = { bf16_to_f32((uint16_t)hv.x),
+                                         bf16_to_f32((uint16_t)(hv.x >> 16)),
+                                         bf16_to_f32((uint16_t)hv.y),
+                                         bf16_to_f32((uint16_t)(hv.y >> 16)) };
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+                        acc[r][u] += v[u] * (j == mix ? v[u] : w[u]);
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (first + r < rows) {
+                float c[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    float a = acc[r][u];
+                    a += __shfl_down(a, 4, 32);
+                    a += __shfl_down(a, 2, 32);
+                    a += __shfl_down(a, 1, 32);
+                    c[u] = a;
+                }
+                const float e0 = c[0] + c[2], e1 = c[1] + c[3], f = e0 + e1;
+                const float s1 = __shfl(f, 8, 32), s2 = __shfl(f, 16, 32),
+                            s3 = __shfl(f, 24, 32);
+                if (!lane) {
+                    *out.at(first + r, j, chunk) = f + s1 + s2 + s3;
+                    if (j == mix) out.pad(first + r, mix, chunk);
+                }
             }
     }
     if (CH::on) r4d_chain_done();
@@ -494,6 +564,17 @@ int emit_partials(RadStream stream, const RadTensor& h, const RadTensor& fn, Out
                              hc * n % kChunkCols == 0;
     if (vec_aligned && rows >= 1) {
         const int mix = hc * (hc + 2), groups = (mix + 4) / 4;
+        if (rows >= 32 && mix == 24 && ((uintptr_t)h.data & 15) == 0 && h.stride[0] % 8 == 0) {
+            constexpr int R = 8;
+            const dim3 grid((unsigned)((rows + R - 1) / R), (unsigned)count);
+            return chain
+                       ? R4D_EMIT(stream, (mhc_partial_lds_kernel<Out, R, r4dchain>), grid,
+                                  dim3(800), 0, (const uint16_t*)h.data, (const float*)fn.data, out,
+                                  mix, chunk0, (long)h.stride[0], (long)fn.stride[0], rows)
+                       : R4D_EMIT(stream, (mhc_partial_lds_kernel<Out, R, R4dUnchained>), grid,
+                                  dim3(800), 0, (const uint16_t*)h.data, (const float*)fn.data, out,
+                                  mix, chunk0, (long)h.stride[0], (long)fn.stride[0], rows);
+        }
 #define MHC_VEC(RR, K_)                                                                            \
     do {                                                                                           \
         const long items = (long)count * groups * ((rows + RR - 1) / RR);                          \
@@ -744,8 +825,170 @@ int head_body(const RadArgs* a, RadStream stream) {
                     (const float*)b.data, (uint16_t*)x.data, n, hc, eps, heps, eps_outside,
                     (long)h.stride[0], (long)fn.stride[0], (long)x.stride[0]);
 }
+
+// Fused mhc_pre finish + rmsnorm_had_quant_i8g at ERNIE-5.5 / GLM's shape (n = 4096, hc = 4):
+// collapses `h` into an 8 KiB LDS row instead of round-tripping through DRAM, runs RMS norm in the
+// exact THR == 256 partition (`r4d_wave_sum` + 8-wave `lds`), writes optional `out_bf16`, applies
+// FWHT128, and emits int8 codes + scales (SUB = 2 for IQ8R group 256, SUB = 1 for group 128).
+template <uint32_t SUB, bool WF32, class In, class CH = R4dUnchained>
+__global__ __launch_bounds__(256) void mhc_pre_glm_nq_kernel(
+    const uint16_t* __restrict__ h, const float* __restrict__ scale,
+    const float* __restrict__ base, const void* __restrict__ gain, float* __restrict__ post,
+    float* __restrict__ comb, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
+    float* __restrict__ qs, int iterations, float eps, float heps, int eps_outside,
+    float norm_eps, float wadd, long hp, long pp, long cp, long yp, long qp, long qsp, In in) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ float spre[4], lds[8];
+    __shared__ uint4 sx_u4[1024];
+    uint16_t* const sx = reinterpret_cast<uint16_t*>(sx_u4);
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    const long row = blockIdx.x;
+    if (tid < 32) {
+        const float pre =
+            glm_warp_mix(tid, row, scale, base, post, comb, iterations, eps, heps, eps_outside,
+                         pp, cp, in);
+        if (tid < 4) spre[tid] = pre;
+    }
+    __syncthreads();
+    const float pre[4] = { spre[0], spre[1], spre[2], spre[3] };
+    const uint16_t* __restrict__ hr = h + row * hp;
+    if (((uintptr_t)hr & 15) == 0) {
+        for (int i = tid * 8; i < 4096; i += 256 * 8) {
+            float v[8] = {};
+            for (int j = 0; j < 4; ++j) {
+                const uint4 qv = *reinterpret_cast<const uint4*>(hr + (long)j * 4096 + i);
+                const uint32_t wv[4] = { qv.x, qv.y, qv.z, qv.w };
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    v[e] += pre[j] * bf16_to_f32((uint16_t)(wv[e >> 1] >> (16 * (e & 1))));
+            }
+            uint32_t o[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                o[e] = (uint32_t)f32_to_bf16(v[2 * e]) |
+                       ((uint32_t)f32_to_bf16(v[2 * e + 1]) << 16);
+            *reinterpret_cast<uint4*>(sx + i) = uint4{ o[0], o[1], o[2], o[3] };
+        }
+    } else {
+        for (int i = tid; i < 4096; i += 256) {
+            float v = 0;
+            for (int j = 0; j < 4; ++j) v += pre[j] * bf16_to_f32(hr[(long)j * 4096 + i]);
+            sx[i] = f32_to_bf16(v);
+        }
+    }
+    __syncthreads();
+
+    float ss = 0.0f;
+    for (uint32_t i0 = (uint32_t)tid; i0 < 4096u; i0 += 1024u) {
+#pragma unroll
+        for (uint32_t u = 0; u < 4u; ++u) {
+            const float v = bf16_to_f32(sx[i0 + u * 256u]);
+            ss += v * v;
+        }
+    }
+    const float wsum = r4d_wave_sum(ss);
+    if (!lane) lds[wave] = wsum;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += lds[w];
+    const float rs = rsqrtf(tot / 4096.0f + norm_eps);
+
+    uint16_t* __restrict__ yr = y ? y + row * yp : nullptr;
+    uint8_t* __restrict__ qr = q + row * qp;
+    float* __restrict__ sr = qs + row * qsp;
+    const uint32_t nkb = SUB == 2 ? 16u : 32u;
+    for (uint32_t kb = (uint32_t)wave; kb < nkb; kb += 8u) {
+        float v[SUB][4];
+        uint32_t c0[SUB];
+#pragma unroll
+        for (uint32_t b = 0; b < SUB; ++b) {
+            c0[b] = (kb * SUB + b) * 128u + (uint32_t)lane * 4u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float gj = WF32 ? ((const float*)gain)[c0[b] + j]
+                                      : bf16_to_f32(((const uint16_t*)gain)[c0[b] + j]);
+                const uint16_t hv =
+                    f32_to_bf16(bf16_to_f32(sx[c0[b] + j]) * rs * (gj + wadd));
+                if (yr) yr[c0[b] + j] = hv;
+                v[b][j] = bf16_to_f32(hv);
+            }
+            r4d_fwht_wave<128>(v[b], lane);
+        }
+        float m = 0.0f;
+#pragma unroll
+        for (uint32_t b = 0; b < SUB; ++b)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[b][j]));
+        m = r4d_wave_max(m);
+        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        if (lane == 0) sr[kb] = sc;
+        const float inv = 1.0f / sc;
+#pragma unroll
+        for (uint32_t b = 0; b < SUB; ++b)
+            *(uint32_t*)(qr + c0[b]) = q8_pack4<true>(v[b][0], v[b][1], v[b][2], v[b][3], inv);
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+int pre_nq_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 10) return RAD_E_INVAL;
+    int n, hc;
+    if (!geometry(a, &n, &hc) || n != 4096 || hc != 4) return RAD_E_SHAPE;
+    long iters;
+    float eps, heps;
+    if (!coefficients(a, &iters, &eps, &heps)) return RAD_E_SHAPE;
+    const long grp = r4d_geti_or(a, "group", 256);
+    if (grp != 128 && grp != 256) return RAD_E_SHAPE;
+    const float norm_eps = (float)r4d_getf(a, "norm_eps", (double)eps);
+    const float wadd = (float)r4d_getf(a, "wadd", 0.0);
+    if (!std::isfinite(norm_eps) || norm_eps <= 0.0f || !std::isfinite(wadd)) return RAD_E_SHAPE;
+    const auto &h = a->t[0], &fn = a->t[1], &s = a->t[2], &b = a->t[3], &g = a->t[4];
+    const auto &x = a->t[5], &p = a->t[6], &c = a->t[7], &q = a->t[8], &qs = a->t[9];
+    const RadTensor* y = (a->n_t >= 11 && a->t[10].data) ? &a->t[10] : nullptr;
+    if (h.rank != 2 || h.shape[0] < 1 || h.shape[0] > 65535) return RAD_E_SHAPE;
+    const long rows = h.shape[0];
+    if (!matrix(h, RAD_BF16, rows, hc * n) || !matrix(fn, RAD_F32, hc * (hc + 2), hc * n) ||
+        !vector(s, 3) || !vector(b, hc * (hc + 2)) || !matrix(x, RAD_BF16, rows, n) ||
+        !matrix(p, RAD_F32, rows, hc) || !matrix(c, RAD_F32, rows, hc * hc) ||
+        !matrix(q, RAD_I8, rows, n) || !matrix(qs, RAD_F32, rows, n / grp))
+        return RAD_E_SHAPE;
+    if (!g.data || (g.dtype != RAD_F32 && g.dtype != RAD_BF16) || g.rank != 1 ||
+        g.shape[0] != n || g.stride[0] != 1)
+        return RAD_E_SHAPE;
+    if (y && !matrix(*y, RAD_BF16, rows, n)) return RAD_E_SHAPE;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+    const int chunks = hc * n / kChunkCols;
+    const InX in{ (uint16_t*)x.data, (long)x.stride[0], chunks };
+    const int rc = emit_partials(stream, h, fn, in, n, hc, 0, chunks, rows, chain);
+    if (rc < 0) return rc;
+    const int eps_outside = (int)(r4d_geti_or(a, "eps_outside", 0) != 0);
+    const bool wide = grp == 256;
+    const bool wf32 = g.dtype == RAD_F32;
+    uint16_t* const yp = y ? (uint16_t*)y->data : nullptr;
+    const long ystride = y ? (long)y->stride[0] : 0;
+#define MHC_FNQ(SUB_, WF_, CH_)                                                                    \
+    R4D_EMIT(stream, (mhc_pre_glm_nq_kernel<SUB_, WF_, InX, CH_>), dim3((unsigned)rows),           \
+             dim3(256), 0, (const uint16_t*)h.data, (const float*)s.data, (const float*)b.data,    \
+             (const void*)g.data, (float*)p.data, (float*)c.data, yp, (uint8_t*)q.data,            \
+             (float*)qs.data, (int)iters, eps, heps, eps_outside, norm_eps, wadd,                  \
+             (long)h.stride[0], (long)p.stride[0], (long)c.stride[0], ystride, (long)q.stride[0],  \
+             (long)qs.stride[0], in)
+    if (wide) {
+        if (wf32) return chain ? MHC_FNQ(2u, true, r4dchain) : MHC_FNQ(2u, true, R4dUnchained);
+        return chain ? MHC_FNQ(2u, false, r4dchain) : MHC_FNQ(2u, false, R4dUnchained);
+    } else {
+        if (wf32) return chain ? MHC_FNQ(1u, true, r4dchain) : MHC_FNQ(1u, true, R4dUnchained);
+        return chain ? MHC_FNQ(1u, false, r4dchain) : MHC_FNQ(1u, false, R4dUnchained);
+    }
+#undef MHC_FNQ
+}
 }
 extern "C" int r4d_rad_mhc_pre(const RadArgs* a, RadStream stream) { return pre_body(a, stream); }
+extern "C" int r4d_rad_mhc_pre_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    return pre_nq_body(a, stream);
+}
 extern "C" int r4d_rad_mhc_pre_partial(const RadArgs* a, RadStream stream) {
     return partial_body(a, stream);
 }

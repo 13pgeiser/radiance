@@ -693,6 +693,17 @@ static const RadOperandSpec oMhcPre[] = {
     {"base", RAD_OPD_WEIGHT, 0}, {"x", RAD_OPD_OUT, 0}, {"post", RAD_OPD_OUT, 0},
     {"comb", RAD_OPD_OUT, 0},
 };
+static const RadParamSpec pMhcPreNq[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
+    P_F64("hc_eps"), P_INTO("eps_outside"), P_INTO("norm_eps"), P_INT("group"),
+    P_F64("wadd"), P_STR("dtype"),
+};
+static const RadOperandSpec oMhcPreNq[] = {
+    {"h", RAD_OPD_IN, 0}, {"fn", RAD_OPD_WEIGHT, 0}, {"scale", RAD_OPD_WEIGHT, 0},
+    {"base", RAD_OPD_WEIGHT, 0}, {"gain", RAD_OPD_WEIGHT, 0}, {"x", RAD_OPD_OUT, 0},
+    {"post", RAD_OPD_OUT, 0}, {"comb", RAD_OPD_OUT, 0}, {"q", RAD_OPD_OUT, 0},
+    {"q_scale", RAD_OPD_OUT, 0}, {"out_bf16", RAD_OPD_OUT, 1},
+};
 static const RadParamSpec pMhcPrePartial[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("chunk"), P_INT("first"), P_INT("chunks"),
     P_STR("dtype"),
@@ -4168,6 +4179,10 @@ static const RadOpSchema kSchemas[] = {
            "h[s] = x for each of the hc streams -- the wide residual stream's first value."),
     SCHEMA("mhc_pre", pMhcPre, oMhcPre,
            "Whole-residual RMS-scaled projection, sigmoid gates and Sinkhorn mixing; coefficients f32."),
+    SCHEMA("mhc_pre_rmsnorm_had_quant_i8g", pMhcPreNq, oMhcPreNq,
+           "mhc_pre (at GLM/ERNIE n=4096, hc=4) with the subsequent rmsnorm_had_quant_i8g fused "
+           "into the collapse pass (`x` holds partials scratch; `out_bf16`, `q`, `q_scale` match "
+           "rmsnorm_had_quant_i8g over mhc_pre's collapsed output bit-for-bit)."),
     SCHEMA("mhc_pre_partial", pMhcPrePartial, oMhcPrePartial,
            "mhc_pre's projection over chunks [first, first+chunks) of `chunk` residual columns: "
            "per chunk the hc*(hc+2) coefficient partials and the sum of squares, zero-padded to "
@@ -5686,6 +5701,11 @@ static const RadConstraint cMhcPre[] = {
     C_GE("M", 1),          C_LE("M", 65535),      C_GE("n", 1),
     C_LE("n", 16384),      C_GE("hc", 2),         C_LE("hc", 8),
     C_IN("dtype", "bf16"), C_GE("iterations", 1), C_LE("iterations", 256),
+};
+static const RadConstraint cMhcPreNq[] = {
+    C_GE("M", 1),          C_LE("M", 65535),      C_EQ("n", 4096),
+    C_EQ("hc", 4),         C_IN("dtype", "bf16"), C_GE("iterations", 1),
+    C_LE("iterations", 256),
 };
 static const RadConstraint cDsaPool[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("ratio", 4),
                                           C_IN("dtype", "bf16") };
@@ -9486,6 +9506,13 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPre), NOTUNE,
   nullptr, nullptr, r4d_rad_mhc_pre, nullptr, nullptr, nullptr,
   r4d_shape_mhc_pre },
+{ "mhc_pre_rmsnorm_had_quant_i8g", "mhc_pre_rmsnorm_had_quant_i8g", "norm",
+  "mhc_pre fused with rmsnorm_had_quant_i8g at n=4096, hc=4",
+  "M 1..65535, n 4096, hc 4, group 128 or 256, iterations 1..256",
+  "bf16 activation, f32/bf16 gain, int8 rotated codes and f32 scales",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPreNq), NOTUNE,
+  nullptr, nullptr, r4d_rad_mhc_pre_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_shape_mhc_pre_rmsnorm_had_quant_i8g },
 { "mhc_pre_partial_bf16", "mhc_pre_partial", "norm", "mHC projection partials of a chunk range",
   "n 4096, hc 4, chunk 2048 (GLM)", "bf16 activation, f32 weights and partials",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMhcPrePartial), NOTUNE,
@@ -12859,7 +12886,7 @@ extern "C" int rad_kernel_chain(int i) {
         "sconv_res_bf16", "sconv_res_add_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
-        "mhc_pre_bf16", "mhc_post_bf16", "moe_scatter_i32", "vha_postmix_bf16", "rmsnorm_p_bf16",
+        "mhc_pre_bf16", "mhc_pre_rmsnorm_had_quant_i8g", "mhc_post_bf16", "moe_scatter_i32", "vha_postmix_bf16", "rmsnorm_p_bf16",
         "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",
         "logits_gemm_bf16_cols", "add_f32", "multimax_f32", "cast_f32_bf16",
     };

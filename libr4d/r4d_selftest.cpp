@@ -24476,6 +24476,113 @@ static void mhcpre_perf(const Plugin& pl, int64_t rows, int iters) {
          us_post < 0 ? "" : cmp(fetch(d_out, out_bytes), post_ref));
 }
 
+static void mhc_pre_nq_case(const Plugin& pl, int64_t rows, int64_t grp, bool bf16_gain,
+                            bool with_bf16) {
+    if (!sel("mhc_pre_rmsnorm_had_quant_i8g")) return;
+    const char* nm_row = grp == 256 ? "rmsnorm_had_quant_iq8r" : "rmsnorm_had_quant_i8g";
+    char nm[160];
+    std::snprintf(nm, sizeof nm,
+                  "mhc_pre_rmsnorm_had_quant_i8g == mhc_pre + %s M=%lld grp=%lld gain=%s out=%d",
+                  nm_row, (long long)rows, (long long)grp, bf16_gain ? "bf16" : "f32",
+                  with_bf16 ? 1 : 0);
+    const RadKernelInfo* rf = find(pl, "mhc_pre_rmsnorm_had_quant_i8g");
+    const RadKernelInfo* rp = find(pl, "mhc_pre_bf16");
+    const RadKernelInfo* rq = find(pl, nm_row);
+    if (!rf || !rp || !rq) { ok(nm, false, "row absent"); return; }
+
+    const int64_t n = 4096, hc = 4, W = hc * n, mix = hc * (hc + 2), nkb = n / grp;
+    uint32_t z = 0x9e3779b9u + (uint32_t)(rows * 17 + grp + (bf16_gain ? 3 : 0));
+    auto rnd = [&](float s) {
+        z = z * 1664525u + 1013904223u;
+        return ((float)(z >> 8) / 16777216.0f * 2.0f - 1.0f) * s;
+    };
+    std::vector<uint16_t> hv((size_t)(rows * W)), hgb((size_t)n);
+    std::vector<float> fv((size_t)(mix * W)), sv = { 0.7f, 0.9f, 1.1f }, bv((size_t)mix), hgf((size_t)n);
+    for (auto& v : hv) v = h_to_bf16(rnd(1.5f));
+    for (auto& v : fv) v = rnd(0.01f);
+    for (size_t i = 0; i < bv.size(); ++i) bv[i] = (float)((int)(i % 7) - 3) * 0.25f;
+    for (int64_t i = 0; i < n; ++i) {
+        hgf[(size_t)i] = 0.8f + 0.4f * rnd(1.0f);
+        hgb[(size_t)i] = h_to_bf16(hgf[(size_t)i]);
+    }
+    void* d_h = dalloc(hv.size() * 2);
+    void* d_f = dalloc(fv.size() * 4);
+    void* d_s = dalloc(12);
+    void* d_b = dalloc(bv.size() * 4);
+    void* d_g = dalloc((size_t)n * (bf16_gain ? 2 : 4));
+    void* d_x1 = dalloc((size_t)(rows * n * 2));
+    void* d_p1 = dalloc((size_t)(rows * hc * 4));
+    void* d_c1 = dalloc((size_t)(rows * hc * hc * 4));
+    void* d_y1 = dalloc((size_t)(rows * n * 2));
+    void* d_q1 = dalloc((size_t)(rows * n));
+    void* d_s1 = dalloc((size_t)(rows * nkb * 4));
+    void* d_x2 = dalloc((size_t)(rows * n * 2));
+    void* d_p2 = dalloc((size_t)(rows * hc * 4));
+    void* d_c2 = dalloc((size_t)(rows * hc * hc * 4));
+    void* d_y2 = dalloc((size_t)(rows * n * 2));
+    void* d_q2 = dalloc((size_t)(rows * n));
+    void* d_s2 = dalloc((size_t)(rows * nkb * 4));
+    if (!d_h || !d_f || !d_s || !d_b || !d_g || !d_x1 || !d_p1 || !d_c1 || !d_y1 || !d_q1 ||
+        !d_s1 || !d_x2 || !d_p2 || !d_c2 || !d_y2 || !d_q2 || !d_s2) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_h, hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_f, fv.data(), fv.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_s, sv.data(), 12, hipMemcpyHostToDevice);
+    st_memcpy(d_b, bv.data(), bv.size() * 4, hipMemcpyHostToDevice);
+    if (bf16_gain) st_memcpy(d_g, hgb.data(), hgb.size() * 2, hipMemcpyHostToDevice);
+    else           st_memcpy(d_g, hgf.data(), hgf.size() * 4, hipMemcpyHostToDevice);
+    st_memset(d_q1, 0xaa, (size_t)(rows * n));
+    st_memset(d_s1, 0xaa, (size_t)(rows * nkb * 4));
+    st_memset(d_y1, 0xaa, (size_t)(rows * n * 2));
+
+    auto run = [&](const RadKernelInfo* r, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        const int rc = r->launch(&a, nullptr);
+        return rc != RAD_OK ? rc : (st_stream_sync(nullptr) != hipSuccess ? -1000 : RAD_OK);
+    };
+    const RadTensor th = T(d_h, RAD_BF16, { rows, W }), tf = T(d_f, RAD_F32, { mix, W }),
+                    ts = T(d_s, RAD_F32, { 3 }), tb = T(d_b, RAD_F32, { mix }),
+                    tg = T(d_g, bf16_gain ? RAD_BF16 : RAD_F32, { n });
+    std::vector<RadTensor> af = { th, tf, ts, tb, tg, T(d_x1, RAD_BF16, { rows, n }),
+                                  T(d_p1, RAD_F32, { rows, hc }),
+                                  T(d_c1, RAD_F32, { rows, hc * hc }),
+                                  T(d_q1, RAD_I8, { rows, n }),
+                                  T(d_s1, RAD_F32, { rows, nkb }) };
+    if (with_bf16) af.push_back(T(d_y1, RAD_BF16, { rows, n }));
+    std::vector<RadParam> pf = { PI("M", rows), PI("n", n), PI("hc", hc), PI("iterations", 20),
+                                 PF("eps", 1e-6), PF("hc_eps", 1e-6), PI("eps_outside", 1),
+                                 PI("group", grp), PF("wadd", 0.0), PS("dtype", "bf16") };
+    int e = run(rf, af, pf);
+    if (e == RAD_OK)
+        e = run(rp, { th, tf, ts, tb, T(d_x2, RAD_BF16, { rows, n }),
+                      T(d_p2, RAD_F32, { rows, hc }), T(d_c2, RAD_F32, { rows, hc * hc }) },
+                { PI("M", rows), PI("n", n), PI("hc", hc), PI("iterations", 20),
+                  PF("eps", 1e-6), PF("hc_eps", 1e-6), PI("eps_outside", 1), PS("dtype", "bf16") });
+    if (e == RAD_OK) {
+        std::vector<RadTensor> aq = { T(d_x2, RAD_BF16, { rows, n }), RadTensor{}, tg,
+                                      T(d_q2, RAD_I8, { rows, n }), T(d_s2, RAD_F32, { rows, nkb }) };
+        if (with_bf16) aq.push_back(T(d_y2, RAD_BF16, { rows, n }));
+        e = run(rq, aq, { PI("M", rows), PI("n", n), PF("eps", 1e-6), PI("group", grp),
+                          PF("wadd", 0.0), PS("dtype", "bf16") });
+    }
+    if (e != RAD_OK) { ok(nm, false, "rc " + std::to_string(e)); return; }
+    auto fetch = [](void* d, size_t b) {
+        std::vector<uint8_t> v(b);
+        st_memcpy(v.data(), d, b, hipMemcpyDeviceToHost);
+        return v;
+    };
+    const bool same = fetch(d_p1, (size_t)(rows * hc * 4)) == fetch(d_p2, (size_t)(rows * hc * 4)) &&
+                      fetch(d_c1, (size_t)(rows * hc * hc * 4)) == fetch(d_c2, (size_t)(rows * hc * hc * 4)) &&
+                      fetch(d_q1, (size_t)(rows * n)) == fetch(d_q2, (size_t)(rows * n)) &&
+                      fetch(d_s1, (size_t)(rows * nkb * 4)) == fetch(d_s2, (size_t)(rows * nkb * 4)) &&
+                      (!with_bf16 || fetch(d_y1, (size_t)(rows * n * 2)) == fetch(d_y2, (size_t)(rows * n * 2)));
+    ok(nm, same, same ? "" : "fused mhc_pre+rmsnorm_had_quant outputs differ");
+}
+
 /* router_sigmoid_topk's wave-per-row select against libref's: the ids exactly and the weights to
  * a relative 1e-5 (the card's expf and the host's may differ in the last place), with the pitches
  * filled, so an overrun or a missed slot shows. Logits, bias and outputs are pitched, the bias
@@ -40516,6 +40623,12 @@ static void device_phase(const Plugin& pl) {
         /* The vector forms on 16-byte rows against the scalar forms on pitched rows, at the
          * decode, verify and prefill row counts. */
         for (int64_t rows : { 1, 6, 48, 128, 2048 }) mhcpre_perf(pl, rows, -1);
+    }
+    if (sel("mhc_pre_rmsnorm_had_quant_i8g")) {
+        for (int64_t rows : { 1, 7, 8, 33 })
+            mhc_pre_nq_case(pl, rows, 256, false, true);
+        mhc_pre_nq_case(pl, 8, 256, true, false);
+        mhc_pre_nq_case(pl, 8, 128, false, true);
     }
     if (sel("mhc_pre_partial_bf16") || sel("mhc_pre_finish_bf16")) {
         for (int world : { 2, 4, 8 })
