@@ -393,7 +393,7 @@ constexpr uint32_t gemv_max() { return F::B <= 3u && F::SC == kRowF32 ? 2u : 1u;
 
 /* Target waves a SIMD for the decode GEMV: 384 = 96 CUs x 4 SIMD on the 7900 XTX. The M = 1 K-split
  * is the smallest wave count whose product with the 16-wide tiles reaches that, capped at 16. */
-constexpr uint32_t kGemvWaves = 6u;
+constexpr uint32_t kGemvWaves = 3u;   /* 12-03 pinned-clock sweep: kw=4 best at N>=5120 (down 76.2 vs 79.0 us at kw=8) */
 inline uint32_t gemv_kw(uint32_t N) {
     const uint32_t want = 384u * kGemvWaves, tiles = N / 16u;
     return tiles * 4u >= want ? 4u : tiles * 8u >= want ? 8u : 16u;
