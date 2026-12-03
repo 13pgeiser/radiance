@@ -37625,13 +37625,12 @@ static void dsa_token_select_case(const Plugin& pl) {
     dlclose(ref);
 }
 
-static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_attn_sparse_bf16",
-                                 bool fp8_kv = false) {
-    const RadKernelInfo* r = find(pl, row_name);
+static void mla_attn_sparse_case(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "mla_attn_sparse_bf16");
     void* ref = nullptr;
     const RadKernelInfo* oracle = open_ref_op(&ref, "mla_attn_sparse");
     if (!r || !oracle) {
-        ok(row_name, false, "kernel or oracle missing");
+        ok("mla_attn_sparse_bf16", false, "kernel or oracle missing");
         if (ref) dlclose(ref);
         return;
     }
@@ -37667,10 +37666,9 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
         const int64_t sl_rs = c.max_sel + 7;
         const int64_t o_rs = q_rs, o_hs = q_hs;
 
-        const size_t kv_eb = fp8_kv ? 1 : 2;
         std::vector<uint8_t> hq((size_t)(c.M * q_rs) * 2 + 256, 0xa5);
         std::vector<uint8_t> hqr((size_t)(c.R > 0 ? c.M * qr_rs * 2 : 16) + 256, 0xa5);
-        std::vector<uint8_t> hkv((size_t)(pages * kv_ps) * kv_eb + 256, 0xa5);
+        std::vector<uint8_t> hkv((size_t)(pages * kv_ps) * 2 + 256, 0xa5);
         std::vector<uint8_t> hsl((size_t)(c.M * sl_rs) * 4 + 256, 0xa5);
         std::vector<uint8_t> hl((size_t)(c.M * 2) * 4 + 256, 0xa5);
         std::vector<uint8_t> hsk((size_t)(c.heads * 2) * 4 + 256, 0xa5);
@@ -37684,8 +37682,7 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
         if (c.R == 0) absent(tqr);
         else if (c.flat) tqr.stride[0] = qr_rs;
         else { tqr.stride[1] = qr_hs; tqr.stride[0] = qr_rs; }
-        RadTensor tkv = T(hkv.data() + 128, fp8_kv ? RAD_F8E4M3 : RAD_BF16,
-                          { pages, 1, c.bs, L + c.R });
+        RadTensor tkv = T(hkv.data() + 128, RAD_BF16, { pages, 1, c.bs, L + c.R });
         tkv.stride[2] = kv_ts; tkv.stride[1] = c.bs * kv_ts; tkv.stride[0] = kv_ps;
         RadTensor tsl = T(hsl.data() + 128, RAD_I32, { c.M, c.max_sel }); tsl.stride[0] = sl_rs;
         RadTensor tl  = T(hl.data() + 128, RAD_I32, { c.M }); tl.stride[0] = 2;
@@ -37720,13 +37717,8 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
         for (int64_t p = 0; p < pages; ++p)
             for (int64_t t = 0; t < c.bs; ++t)
                 for (int64_t d = 0; d < L + c.R; ++d) {
-                    const uint32_t seed = (uint32_t)(p * 613 + t * 53 + d);
-                    if (fp8_kv) {
-                        ((uint8_t*)tkv.data)[p * kv_ps + t * kv_ts + d] = st_rand_e4m3(seed);
-                    } else {
-                        const float v = (float)((int)(st_mix32(seed) % 1001) - 500) / 2000.0f;
-                        ((uint16_t*)tkv.data)[p * kv_ps + t * kv_ts + d] = h_to_bf16(v);
-                    }
+                    const float v = (float)((int)(st_mix32((uint32_t)(p * 613 + t * 53 + d)) % 1001) - 500) / 2000.0f;
+                    ((uint16_t*)tkv.data)[p * kv_ps + t * kv_ts + d] = h_to_bf16(v);
                 }
         if (c.sink_mode)
             for (int64_t h = 0; h < c.heads; ++h) {
@@ -37739,7 +37731,7 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
         void* dkv = dalloc(hkv.size()); void* dsl = dalloc(hsl.size()); void* dl = dalloc(hl.size());
         void* dsk = c.sink_mode ? dalloc(hsk.size()) : nullptr; void* d_o = dalloc(ho.size());
         if (!dq || (c.R > 0 && !dqr) || !dkv || !dsl || !dl || (c.sink_mode && !dsk) || !d_o) {
-            ok(fmt("%s alloc", row_name).c_str(), false, "hipMalloc failed");
+            ok("mla_attn_sparse_bf16 alloc", false, "hipMalloc failed");
             dfree_all(); dlclose(ref); return;
         }
         st_memcpy(dq, hq.data(), hq.size(), hipMemcpyHostToDevice);
@@ -37753,7 +37745,6 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
         std::vector<RadParam> ps = {
             PI("M", c.M), PI("heads", c.heads), PI("latent_dim", L), PI("rope_dim", c.R),
             PI("block_size", c.bs), PF("scale", scale), PS("dtype", "bf16"),
-            PS("kv_dtype", fp8_kv ? "fp8_e4m3" : "bf16"),
         };
         std::vector<RadTensor> ha = { tq, tqr, tkv, tsl, tl, tsk, to }, da = ha;
         da[0].data = (char*)dq + 128;
@@ -37795,7 +37786,7 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
         bool guards = true;
         for (size_t j = 0; j < got.size(); ++j)
             if (!written[j]) guards = guards && got[j] == 0xa5;
-        ok(fmt("%s %s max_err=%.4g", row_name, c.tag, max_err).c_str(),
+        ok(fmt("mla_attn_sparse_bf16 %s max_err=%.4g", c.tag, max_err).c_str(),
            match && guards, fmt("orc=%d drc=%d sy=%d guards=%d", orc, drc, sy, (int)guards));
 
         if (c.bit_id) {
@@ -37826,7 +37817,7 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
                     for (int64_t d = 0; d < L; ++d)
                         bit_diff += sgot[(size_t)(h * o_hs + d)] != ((const uint16_t*)(got.data() + 128))[m * o_rs + h * o_hs + d];
             }
-            ok(fmt("%s verify row bit-identical to M=1 decode", row_name).c_str(), bit_diff == 0,
+            ok("mla_attn_sparse_bf16 verify row bit-identical to M=1 decode", bit_diff == 0,
                fmt("%lld bf16 diffs", (long long)bit_diff));
         }
 
@@ -37834,12 +37825,11 @@ static void mla_attn_sparse_case(const Plugin& pl, const char* row_name = "mla_a
             std::vector<RadTensor> ba_t = da;
             absent(ba_t[1]);
             RadArgs ba1{ ba_t.data(), 7, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
-            ok(fmt("%s rejects rope_dim=64 with null q_rope", row_name).c_str(),
+            ok("mla_attn_sparse_bf16 rejects rope_dim=64 with null q_rope",
                r->launch(&ba1, nullptr) == RAD_E_INVAL);
             std::vector<RadParam> bps = ps; bps[3] = PI("rope_dim", 32);
             RadArgs ba2{ da.data(), 7, bps.data(), (int)bps.size(), nullptr, 0, nullptr };
-            ok(fmt("%s rejects rope_dim=32", row_name).c_str(),
-               r->launch(&ba2, nullptr) == RAD_E_SHAPE);
+            ok("mla_attn_sparse_bf16 rejects rope_dim=32", r->launch(&ba2, nullptr) == RAD_E_SHAPE);
         }
         dfree_all();
     }
@@ -40826,8 +40816,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("dsa_index_store_fp8")) dsa_index_store_case(pl);
     if (sel("dsa_token_score_fp8")) dsa_token_score_case(pl);
     if (sel("dsa_token_select_i32")) dsa_token_select_case(pl);
-    if (sel("mla_attn_sparse_bf16")) mla_attn_sparse_case(pl, "mla_attn_sparse_bf16", false);
-    if (sel("mla_attn_sparse_fp8"))  mla_attn_sparse_case(pl, "mla_attn_sparse_fp8",  true);
+    if (sel("mla_attn_sparse_bf16")) mla_attn_sparse_case(pl);
     /* The op's prefill row on the same family: prefill shapes, rows past tables their holes name,
      * tile cuts that gather several sequences, a cache block a chunk does not align to (24), and
      * the M floor below which the registry routes a launch to the decode row. */

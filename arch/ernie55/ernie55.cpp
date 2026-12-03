@@ -684,7 +684,7 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
     g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;
-    g.kv_dtype = ctx->kv_dtype == RAD_F8E4M3 ? "fp8_e4m3" : "bf16";
+    g.kv_dtype = "bf16";
     g.wire_exact = !ctx->tp_wire_lossy;
     g.wire_min_bytes = ctx->tp_wire_min_bytes;
     g.trunk_shard = (ctx->calib_dir && *ctx->calib_dir) ? 0 : ctx->trunk_shard;
@@ -744,9 +744,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     if (ctx->max_spec > 0)       RAD_ARCH_TRY(draft_config(meta, ctx, tap_at, true));
     else if (draft_calib_on)     RAD_ARCH_TRY(draft_config(meta, ctx, tap_at, false));
-    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3) {
+    if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) {
         fprintf(stderr, "radiance: ernie55: --kv-cache-dtype %s; this plugin serves its caches in "
-                        "bf16 or fp8_e4m3\n",
+                        "bf16 only\n",
                 rad_dtype_name(ctx->kv_dtype));
         return RAD_E_UNSUPPORTED;
     }
@@ -1048,7 +1048,6 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         (hca_layers * ErnieHca::kVhaRank * ErnieHca::kHeadDim +
          dsa_layers * ErnieDsa::kVhaRank * ErnieDsa::kVHead) * (int64_t)sizeof(float);
     out->attn_shard_groups = (int32_t)ErnieHca::kOGroups;
-    out->kv_fp8_ok = 1;
     out->draft_depth = 0;
     out->draft_depth_fixed = 0;
     const long long block = cfg(meta, "dspark_block_size", 0);
