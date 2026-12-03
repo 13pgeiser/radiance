@@ -862,14 +862,15 @@ extern "C" int r4d_shape_mla_attn_sparse(const RadParam* p, int n_p, int operand
     const uint32_t KV = (kv_s && *kv_s) ? dt_of(kv_s) : DT;
     const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), L = pi(p, n_p, "latent_dim"),
                   R = pi(p, n_p, "rope_dim"), bs = pi(p, n_p, "block_size");
-    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1)
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1 ||
+        (KV == (uint32_t)RAD_I8 && (L + R) % 2 != 0))
         return RAD_E_UNSUPPORTED;
     const int64_t max_sel = std::max<int64_t>(16, bs * 2);
     const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
     const RadOpdDesc list[] = {
         opd(DT, M, h, L),
         R > 0 ? opd(DT, M, h, R) : opd_none(),
-        opd(KV, pages, 1, bs, L + R),
+        opd(KV, pages, 1, bs, L + R + (KV == (uint32_t)RAD_I8 ? 4 : 0)),
         opd_idx(M, max_sel, pages * bs),
         opd_idx(M, 0, 0, max_sel),
         opd((uint32_t)RAD_F32, h),

@@ -1158,7 +1158,8 @@ int ref_mla_attn_sparse_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0),
                   L = gi(p, n_p, "latent_dim", 0), R = gi(p, n_p, "rope_dim", 0),
                   bs = gi(p, n_p, "block_size", 0);
-    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1)
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1 ||
+        (KV == (uint32_t)RAD_I8 && (L + R) % 2 != 0))
         return RAD_E_UNSUPPORTED;
     const int64_t max_sel = std::max<int64_t>(16, bs * 2);
     const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
@@ -1166,7 +1167,7 @@ int ref_mla_attn_sparse_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     o.t(DT, { M, h, L });
     if (R > 0) o.t(DT, { M, h, R });
     else o.skip();
-    o.t(KV, { pages, 1, bs, L + R });
+    o.t(KV, { pages, 1, bs, L + R + (KV == (uint32_t)RAD_I8 ? 4 : 0) });
     o.t_idx({ M, max_sel }, pages * bs, -1, 0);
     o.t_idx({ M }, 0, max_sel, 0);
     o.t(RAD_F32, { h });

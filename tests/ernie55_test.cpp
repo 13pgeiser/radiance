@@ -1159,4 +1159,41 @@ TEST(ernie55_attn_shard_splits_heads_over_attn_world_and_keeps_tp1_whole) {
     }
 }
 
+TEST(ernie55_i8_kv_uses_int8_for_dsa_latent_and_bf16_for_hca) {
+    MetaKV mk = ernie55_meta();
+    RadArchProbe pb{};
+    REQUIRE_EQ(ernie55::probe(mk.meta(), &pb), RAD_OK);
+    CHECK_EQ(pb.kv_fp8_ok, 0);
+    for (int rank : { 0, 2 }) {
+        RadBuilder b;
+        ernie55_encs(b);
+        RadBuildCtx ctx = ernie55_ctx(rank, 3);
+        ctx.kv_dtype = RAD_I8;
+        REQUIRE_EQ(ernie55::declare(&b, mk.meta(), &ctx), RAD_OK);
+        bool saw_dsa_lat = false, saw_hca_raw = false;
+        for (const RecKV& g : b.kv_groups) {
+            if (g.name == "kv_dsa_latent") { CHECK_EQ(g.d.dtype, (uint32_t)RAD_I8);   saw_dsa_lat = true; }
+            if (g.name == "kv_hca_raw")    { CHECK_EQ(g.d.dtype, (uint32_t)RAD_BF16); saw_hca_raw = true; }
+        }
+        CHECK(saw_dsa_lat && saw_hca_raw);
+        if (rank == 0) {
+            const RecOp* ma = find_op(b, "mla_attn_sparse");
+            const RecOp* ha = find_op(b, "hca_attn");
+            REQUIRE(ma && ha);
+            CHECK_EQ(pstr(ma, "kv_dtype"), std::string("i8"));
+            int dsa_stores = 0, hca_stores = 0;
+            for (const RecOp& o : b.ops) {
+                if (o.op != "kv_store") continue;
+                if (pint(&o, "head_dim") == 288) { CHECK_EQ(pstr(&o, "kv_dtype"), std::string("i8")); ++dsa_stores; }
+                else { CHECK_EQ(pstr(&o, "kv_dtype"), std::string("bf16")); ++hca_stores; }
+            }
+            CHECK(dsa_stores > 0 && hca_stores > 0);
+            auto dec = kit(b, { 1 }, {});
+            auto pre = kit(b, {}, { 32 });
+            auto ctxs = run_passes(b, ernie55::step, { dec.get(), pre.get() }, rank, 3);
+            CHECK_PASSES(b, ctxs);
+        }
+    }
+}
+
 RAD_TEST_MAIN()
