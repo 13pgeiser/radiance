@@ -454,6 +454,17 @@ static bool i8v_takes(int M, int K, int a_ld, const void* A) {
     return M <= I8V_MAX_M && K <= I8V_MAX_K && (a_ld % 16) == 0 && ((uintptr_t)A % 16) == 0;
 }
 
+/* 156: the o_proj / GDN out-proj sweep. Unset or 0 keeps the law; read once a process. */
+static bool t156_shape(int K, int N) { return K == 4096 && N == 2048; }
+static int t156_sk(void) {
+    static const int v = [] { const char* p = std::getenv("R3D_T156"); return p ? std::atoi(p) : 0; }();
+    return v;
+}
+static int t156_tpb(void) {
+    static const int v = [] { const char* p = std::getenv("R3D_T156_TPB"); return p ? std::atoi(p) : 0; }();
+    return v;
+}
+
 template <int SB>
 static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
@@ -464,7 +475,12 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
      * eight waves' worth by i8v_takes, so the block stays within 16 waves). */
     const int need = (M * (K / 16) + WAVE * stg - 1) / (WAVE * stg);
     const int want = need > I8V_BLOCK_WAVES ? need : I8V_BLOCK_WAVES;
-    const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
+    int tpb = (want + SK - 1) / SK;
+    if (t156_shape(K, N)) {
+        const int v = t156_tpb();
+        if (v >= 1 && v * SK <= 16 && v * SK >= need) tpb = v;
+    }
+    const int waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
     const size_t smem = (size_t)M * K + (SK > 1 ? (size_t)waves * 16 * MR * 4 : 0);
@@ -544,6 +560,9 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
         if (sk_want > 0) {
             if (16 % sv) sv = 1;
             while (sv > 1 && (K / sb) % sv) sv /= 2;
+        } else if (t156_shape(K, N)) {
+            const int v = t156_sk();
+            if (v >= 1 && v <= 16 && (K / sb) % v == 0) sv = v;
         }
         const int rc = sb == 256
             ? i8v_launch<256>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain)
