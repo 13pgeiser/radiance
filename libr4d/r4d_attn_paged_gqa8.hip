@@ -304,14 +304,18 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     }
 #endif
 
-    /* `a->chain`: the chained forms (r4d_chain.h) of the attention kernel and of the merge,
-     * including the gated merge under R4D_ATTN_GQ_CHAIN=1. */
+    /* `chain`: the chained forms (r4d_chain.h) of the attention kernel and of the merge, including
+     * the gated merge under R4D_ATTN_GQ_CHAIN=1. The two-rank gated row
+     * (attn_decode_ghq_h256_gqa12_i8) also carries the sparse prefill's launches of up to max_tok
+     * rows, so it chains at decode heights only (r4d_chain_rows_ok); the four-rank gqa6 rows and
+     * the rows without a gate chain wherever they are asked to. */
+    const bool chain = a->chain && (!gq || G8_GQA != 12 || r4d_chain_rows_ok(r4d_q_total(*a)));
 #define G8_LAUNCH_K(K_, NW, OPT_)                                                              \
     emit_rc = R4D_EMIT(stream, (K_<NW, G8_D_TILE, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP,        \
                                    G8_D_OPT | OPT_ | XOPT>),                                   \
                        dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, *a, splits)
 #define G8_LAUNCH(NW, OPT_)                                                                    \
-    do { if (a->chain) G8_LAUNCH_K(r4dchain_attn_decode, NW, OPT_);                            \
+    do { if (chain) G8_LAUNCH_K(r4dchain_attn_decode, NW, OPT_);                            \
          else          G8_LAUNCH_K(r4d_attn_decode_kernel, NW, OPT_); } while (0)
     /* One-wave workgroups stage V as codes (O_V8): same conversion count, half the LDS. The int8
      * cache stages V widened (the kernel drops O_V8 under it). */
@@ -337,11 +341,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     // segment count fits a wave, else the general LDS-tree form. Both give identical bytes.
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
     if (gq) {
-        /* GQ 3: rotated int8 codes, GQ 2: int8 codes, GQ 1: E4M3; see R4DGateQuant. `a->chain`
+        /* GQ 3: rotated int8 codes, GQ 2: int8 codes, GQ 1: E4M3; see R4DGateQuant. `chain`
          * (the gated rows chain only under R4D_ATTN_GQ_CHAIN=1, r4d_rows.cpp): the chained forms
          * over the same bodies. */
 #define G8_GQ_VEC(PF, GQV)                                                                     \
-        (a->chain                                                                              \
+        (chain                                                                                 \
          ? R4D_EMIT(stream,                                                                    \
                     (r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF, G8_D_JPB, 0, GQV, ROT>), \
                     dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
@@ -351,7 +355,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                     dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
                     G8_D_TILE, *gq))
 #define G8_GQ_GEN(PF, GQV)                                                                     \
-        (a->chain                                                                              \
+        (chain                                                                                 \
          ? R4D_EMIT(stream, (r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF, 0, GQV, ROT>),   \
                     dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, \
                     *gq)                                                                       \

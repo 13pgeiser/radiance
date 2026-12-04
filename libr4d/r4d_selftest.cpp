@@ -3889,7 +3889,7 @@ static void dspark_walk_case(const Plugin& pl) {
  * `rot` is `attn_decode_ghq_h256_gqa12_<kv>` against the attention and `gate_had_quant_i8g`: int8
  * codes behind the width-128 Hadamard, in both merge forms. */
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
-                              int kvq = 0, bool rot = false, int nq = 12) {
+                              int kvq = 0, bool rot = false, int nq = 12, bool chain = false) {
     const std::string kvs = bf16 ? "bf16kv" : kvq == 1 ? "fp8v4" : kvq == 2 ? "k6v4"
                           : kvq == 3 ? "i8" : "fp8kv";
     /* `nq` 8 and 4 are Qwen4-35B-A3B's 4-token-page units (one or two ranks, and four); 12 is
@@ -3900,7 +3900,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     const std::string pair = "attn_decode_" + geometry + kvs;
     if (!sel(fold.c_str())) return;
     const std::string name = fold + " is byte-identical to the pair at " +
-                             std::to_string((long long)S) + " rows" + (i8 ? ", int8 codes" : "");
+                             std::to_string((long long)S) + " rows" + (i8 ? ", int8 codes" : "") +
+                             (chain ? ", chained forms" : "");
     const uint32_t cdt = i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
     const RadKernelInfo* rk = find(pl, fold.c_str());
     const RadKernelInfo* ra = find(pl, pair.c_str());
@@ -4019,6 +4020,9 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
         std::vector<RadParam> ps = pa;
         ps.push_back(PI("group", 128));
         ps.push_back(PS("act", "sigmoid"));
+        /* The fold's chained kernels (R4D_ATTN_GQ_CHAIN) against the plain pair: a launch from here
+         * carries no chain record, so this checks their arithmetic, not their wait. */
+        if (chain) ps.push_back(PI("chain", 1));
         run_case(rk, ts, ps);
     }
 
@@ -34315,6 +34319,7 @@ static void device_phase(const Plugin& pl) {
             attn_gq_fold_case(pl, n, true, true);
             attn_gq_fold_case(pl, n, false, true, 3, true);
             attn_gq_fold_case(pl, n, true, true, 0, true);
+            attn_gq_fold_case(pl, n, false, true, 3, true, 12, true);
         }
         for (const int64_t S : { 1, 4, 16 })
             for (const int64_t ql : { 1, 5, 8 }) {

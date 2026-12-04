@@ -5393,13 +5393,17 @@ extern "C" int rad_kernel_chain(int i) {
      * (R4D_ATTN_GQ_CHAIN=1): the attention kernel's chained form (the plain rows' own) and the
      * gated merge's (r4d_attn_decode_h256_gqa6.hip, the full acquire). Off, both launches keep
      * their barrier bits: two dispatch gaps a full-attention layer, 24 a verify pass at four
-     * ranks, plus the head's. */
+     * ranks, plus the head's. At two ranks, the sparse form over the int8 cache: Flash-Next's
+     * verify pass issues it in every attention layer from 1025 tokens of context on, and plain it
+     * is the one launch of that pass that keeps its barrier (the other caches' rows stay out: the
+     * bf16 one's launch can take the prefill form). */
     if (r4d_attn_gq_chain_on()) {
         static const char* const kGated[] = {
             "attn_decode_gq_h256_gqa6_bs4_bf16kv",  "attn_decode_gq_h256_gqa6_bs4_i8",
             "attn_decode_gq_h256_gqa6_bs4_i4r",     "attn_decode_gq_h256_gqa6_bs4_i6r",
             "attn_decode_ghq_h256_gqa6_bs4_bf16kv", "attn_decode_ghq_h256_gqa6_bs4_i8",
             "attn_decode_ghq_h256_gqa6_bs4_i4r",    "attn_decode_ghq_h256_gqa6_bs4_i6r",
+            "attn_decode_ghq_h256_gqa12_i8",
         };
         for (const char* p : kGated)
             if (std::strcmp(k->name, p) == 0) return 2;
