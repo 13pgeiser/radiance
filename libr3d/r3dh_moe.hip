@@ -23,7 +23,8 @@
 // scratch. Both are stable, so both give the same bytes.
 //
 // moe_gather: a column a thread (gather_kernel), a wave per token with 16 B a lane
-// (gather_wide_kernel) past the self-scan bound, and the inverse permutation either built in the
+// (gather_wide_kernel) past the self-scan bound, and in the small band behind R3D_T155 (ticket 155),
+// and the inverse permutation either built in the
 // kernel itself (T <= kGatherSelfT), by two prepass kernels in scratch, or handed in
 // (moe_gather_inv). Every form sums a token's slots in ascending slot order with the same f32
 // arithmetic, so all of them are bit-identical; r3dh_selftest checks them against each other.
@@ -189,7 +190,8 @@ __global__ void gather_scatter_kernel(const int32_t* __restrict__ sorted,
  * two narrows), so the bits match.
  *
  * Architecture-neutral, and it ports as it stands: the slot broadcast is readlane (available on
- * both parts), not a WMMA fragment or an LDS tile. */
+ * both parts), not a WMMA fragment or an LDS tile (the R3D_T155 self-band path adds a small LDS
+ * slot table, as gather_kernel has had all along). */
 constexpr uint32_t kGatherWideSlots = 16;      /* top_k at most this: the slots live in registers */
 constexpr uint32_t kGatherWideCols  = 8;       /* columns a lane, one sixteen-byte load */
 static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
@@ -200,18 +202,37 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
     uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
     const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
-    uint32_t sh_ld, uint32_t sg_ld, int sig) {
+    uint32_t sh_ld, uint32_t sg_ld, int sig, const int32_t* __restrict__ sorted, uint32_t T) {
     const uint32_t lane = threadIdx.x % kWave;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
     const uint32_t t = blockIdx.x * NW + wave;
     const uint32_t c = (blockIdx.y * kWave + lane) * kGatherWideCols;
+    /* R3D_T155: without a given inverse (the small band) build the block's slot rows as
+     * gather_kernel does, from `sorted`: slot j of token t is the i with sorted[i] == t*top_k + j,
+     * and an unclaimed slot stays -1 (dropped). One table for the block's NW tokens, so the scan is
+     * shared; `sorted` is a kernel argument, so its barriers are block-uniform. */
+    __shared__ int32_t s_tab[NW * kGatherWideSlots];
+    if (sorted) {
+        for (uint32_t j = threadIdx.x; j < NW * kGatherWideSlots; j += NW * kWave)
+            s_tab[j] = -1;
+        __syncthreads();
+        for (uint32_t i = threadIdx.x; i < T; i += NW * kWave) {
+            const int32_t f = sorted[i];
+            if (f < 0) continue;
+            const uint32_t rel = (uint32_t)f / top_k - blockIdx.x * NW;
+            const uint32_t sl  = (uint32_t)f % top_k;
+            if (rel < NW && sl < kGatherWideSlots) s_tab[rel * kGatherWideSlots + sl] = (int32_t)i;
+        }
+        __syncthreads();
+    }
     /* No barrier below, so a wave past the last token simply leaves. */
     if (t >= M) return;
 
     /* Every lane takes part (a lane past the last column leaves only afterwards), since values are
      * read off any lane. */
     const uint32_t jl = lane < top_k ? lane : 0u;
-    const int32_t  il = inv[(size_t)t * top_k + jl];
+    const int32_t  il = sorted ? s_tab[wave * kGatherWideSlots + jl]
+                               : inv[(size_t)t * top_k + jl];
     const int32_t  wl = (int32_t)ew[(size_t)t * ew_ld + jl];
     int32_t si[kGatherWideSlots];
     float   sw[kGatherWideSlots];
@@ -278,6 +299,13 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
  * thread), 2 gather_wide_kernel (a wave per token). The rule takes 2 past the self-scan bound where
  * the shape allows; an impossible pin is refused. Both are bit-identical (r3dh_selftest). */
 static int g_moe_gather_pin = 0;
+
+/* R3D_T155 (ticket 155): let the wide 16-byte form serve the small (self-scan) band where decode
+ * lives. Unset or 0 keeps gather_kernel everywhere it serves today; read once. */
+static bool moe_gather_w8() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T155"); return p && p[0] && p[0] != '0'; }();
+    return on;
+}
 
 }  /* namespace r3dh_moe */
 
@@ -449,7 +477,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     auto al16 = [](const void* p, long long ld) {
         return ((uintptr_t)p % 16) == 0 && ld % (long long)kGatherWideCols == 0;
     };
-    const bool wide_ok = ew->dtype == RAD_BF16 && !small &&
+    const bool wide_ok = ew->dtype == RAD_BF16 && (!small || moe_gather_w8()) &&
                          top_k <= (long long)kGatherWideSlots &&
                          n % (long long)kGatherWideCols == 0 && al16(ye->data, ye_ld) &&
                          al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
@@ -467,7 +495,8 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
                                   (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
                                   sh ? (const uint16_t*)sh->data : nullptr,
                                   sh ? (const uint16_t*)sg->data : nullptr,
-                                  (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
+                                  (uint32_t)sh_ld, (uint32_t)sg_ld, sig,
+                                  self ? (const int32_t*)sorted->data : nullptr, (uint32_t)T);
         if (rc2 != RAD_OK) return rc2;
         R3DH_MOE_CHK();
         return RAD_OK;
