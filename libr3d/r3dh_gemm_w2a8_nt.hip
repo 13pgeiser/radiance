@@ -9,6 +9,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace {
@@ -46,13 +47,40 @@ __device__ __forceinline__ v8i mmai8(v4i a, v4i b, v8i c) {
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
 }
 
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_nontemporal_load)
+#    define R3D_W2A8_HAS_NT 1
+#  endif
+#endif
+#ifndef R3D_W2A8_HAS_NT
+#  define R3D_W2A8_HAS_NT 0
+#endif
+
+/* R3D_T128: one 16-byte weight read, streamed once (the row's `nt` axis) or ordinary. The builtin
+ * wants a native vector, not HIP's class (r3d_vocab_bf16.hip:268-286). */
+template <bool NT>
+__device__ __forceinline__ uint4 ldw4(const unsigned* p) {
+#if R3D_W2A8_HAS_NT
+    if constexpr (NT) {
+        typedef unsigned int v4u __attribute__((ext_vector_type(4)));
+        const v4u t = __builtin_nontemporal_load((const v4u*)p);
+        uint4 r;
+        __builtin_memcpy(&r, &t, 16);
+        return r;
+    }
+#else
+    (void)NT;
+#endif
+    return *(const uint4*)p;
+}
+
 /* The lane's eight dwords of (tile t, group kb): (lh = 0, d = 0..3) and (lh = 1, d = 0..3), each
- * run contiguous, so two 16-byte loads. */
+ * run contiguous, so two 16-byte loads. `stream` is the row's `nt` axis (R3D_T128). */
 __device__ __forceinline__ void loadW2(const unsigned* __restrict__ Wq, int t, int kb, int lane,
-                                       int kpb, uint4& lo, uint4& hi) {
+                                       int kpb, uint4& lo, uint4& hi, bool stream) {
   const size_t base = ((size_t)(t * kpb + kb) * WAVE32 + (lane & 15)) * 4;
-  lo = *(const uint4*)(Wq + base);
-  hi = *(const uint4*)(Wq + base + 64);
+  if (stream) { lo = ldw4<true>(Wq + base);  hi = ldw4<true>(Wq + base + 64); }
+  else        { lo = ldw4<false>(Wq + base); hi = ldw4<false>(Wq + base + 64); }
 }
 
 /* One k step's weight fragment: the lane's two dwords at d = u/2, sixteen 2-bit fields
@@ -81,7 +109,7 @@ template <int MT, int NPW>
 __device__ __forceinline__ void r3dh_gemm_w2a8_kernel_body(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int NT) {
   extern __shared__ float red[];
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
@@ -127,7 +155,7 @@ __device__ __forceinline__ void r3dh_gemm_w2a8_kernel_body(
       }
       uint4 wlo[NPW], whi[NPW];
 #pragma unroll
-      for (int j = 0; j < NPW; j++) loadW2(Wq, tt[j], kb, lane, kpb, wlo[j], whi[j]);
+      for (int j = 0; j < NPW; j++) loadW2(Wq, tt[j], kb, lane, kpb, wlo[j], whi[j], NT != 0);
       v8i g_acc[NPW][MT];
 #pragma unroll
       for (int u = 0; u < 8; u++) {
@@ -203,14 +231,14 @@ __global__ __launch_bounds__(R3DH_W2A8_BOUNDS(MT, NPW))
 void r3dh_gemm_w2a8_kernel(
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int NT) {
     if (CH::on) r3dh_chain_wait();
-    r3dh_gemm_w2a8_kernel_body<MT, NPW>(A, Ascale, Wq, Ws, C, M, K, N, WV, SK);
+    r3dh_gemm_w2a8_kernel_body<MT, NPW>(A, Ascale, Wq, Ws, C, M, K, N, WV, SK, NT);
     if (CH::on) r3dh_chain_done();
 }
 
 static void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
-                           int WV, int SK, int MB, int NPW, long stream) {
+                           int WV, int SK, int MB, int NPW, int NT, long stream) {
   if (M < 1 || M > R3DH_GEMM_W2A8_MAX_M)
     throw std::runtime_error("r4d gemm_w2a8_nt: M out of range");
   if (N % 16) throw std::runtime_error("r4d gemm_w2a8_nt: N must be a multiple of 16");
@@ -233,7 +261,7 @@ static void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M,
   auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
 #define LAUNCH2(MT, NP) hipLaunchKernelGGL((r3dh_chain_flag() ? r3dh_gemm_w2a8_kernel<MT, NP, r4dchain> : r3dh_gemm_w2a8_kernel<MT, NP, HaloUnchained>), \
-    grid, block, smem, st, Ap, Sp, Wp, Zp, Cp, M, K, N, WV, SK)
+    grid, block, smem, st, Ap, Sp, Wp, Zp, Cp, M, K, N, WV, SK, NT)
 #define LAUNCH2_MB4(NP) switch (MB) { \
     case 1: LAUNCH2(1, NP); break; \
     case 2: LAUNCH2(2, NP); break; \
@@ -262,6 +290,14 @@ static void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M,
 }
 
 static int r3dh_gemm_w2a8_nt_max_m(void) { return R3DH_GEMM_W2A8_MAX_M; }
+
+/* R3D_T128: the row declares an `nt` axis (r3d_rows.cpp:1971, default 1) that has never reached
+ * this kernel; the draft head streams 357.5 MB a call through L2/MALL for nothing. Unset or 0 =
+ * the plain loads every build has run. Read once. */
+static bool t128_stream() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T128"); return p && p[0] == '1'; }();
+    return on;
+}
 }  // namespace
 
 // ============================================================== the plugin ABI entry points
@@ -283,6 +319,7 @@ extern "C" int r3dh_rad_gemm_w2a8(const RadArgs* a, RadStream s) {
         gemm_w2a8_impl(r3dh_addr(g.a), r3dh_addr(g.ascale), r3dh_addr(g.b),
                        r3dh_addr(g.bscale), r3dh_addr(g.y),
                        (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb, c.npw,
+                       (int)(t128_stream() ? c.nt : 0),
                        (long)(uintptr_t)s));
     return RAD_OK;
 }
