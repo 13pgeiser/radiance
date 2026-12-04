@@ -145,9 +145,10 @@ struct Weight {
 
 using Dev = RadDevPool;
 
-/* gemm_nt_ggml (bf16 out) or logits_gemm_ggml (f32 out) at M rows; returns the output bits. */
+/* gemm_nt_ggml (bf16 out) or logits_gemm_ggml (f32 out) at M rows; returns the output bits. `chain`: the
+ * chained form (r4d_chain.h), which finds no engine record here and so does not wait. */
 std::vector<uint8_t> gemm(const RadKernelInfo* kg, const Weight& W, const std::vector<uint16_t>& x,
-                          int M, bool logits, RadStream s) {
+                          int M, bool logits, RadStream s, bool chain = false) {
     Dev d;
     const int N = W.N, K = W.K, ob = logits ? 4 : 2;
     void* dw = d.put(W.w.data(), W.w.size(), s);
@@ -159,6 +160,7 @@ std::vector<uint8_t> gemm(const RadKernelInfo* kg, const Weight& W, const std::v
     if (logits) { p.push_back(RAD_INT("n_vocab", N)); p.push_back(RAD_INT("n_embd", K)); }
     else { p.push_back(RAD_INT("N", N)); p.push_back(RAD_INT("K", K)); }
     p.push_back(RAD_STR("dtype", "bf16"));
+    if (chain) p.push_back(RAD_INT("chain", 1));
     RadArgs a{};
     a.t = t;
     a.n_t = 3;
@@ -211,8 +213,10 @@ void band(const RadKernelInfo* kg, const Weight& W, bool logits, RadStream s) {
     const auto g48 = gemm(kg, W, x, 48, logits, s);
     check(W, x, g48, 48, logits);
     for (int M : { 1, 8, 17 }) {
-        const auto g = gemm(kg, W, x, M, logits, s);
-        CHECK(std::memcmp(g.data(), g48.data(), g.size()) == 0);
+        for (bool chain : { false, true }) {   /* the chained form: the plain form's bits */
+            const auto g = gemm(kg, W, x, M, logits, s, chain);
+            CHECK(std::memcmp(g.data(), g48.data(), g.size()) == 0);
+        }
     }
 }
 
@@ -274,6 +278,18 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
     std::vector<uint16_t> y((size_t)T * N);
     REQUIRE_OK(rad_memcpy_async(y.data(), dy, y.size() * 2, s));
     REQUIRE_OK(rad_stream_sync(s));
+    {   /* the chained form into a second output: the plain form's bits */
+        void* dy2 = d.put(nullptr, (size_t)T * N * 2, s);
+        t[4] = rad_tensor_2d(dy2, RAD_BF16, T, N);
+        p.push_back(RAD_INT("chain", 1));
+        a.p = p.data();
+        a.n_p = p.size();
+        REQUIRE_OK(km->launch(&a, s));
+        std::vector<uint16_t> yc((size_t)T * N);
+        REQUIRE_OK(rad_memcpy_async(yc.data(), dy2, yc.size() * 2, s));
+        REQUIRE_OK(rad_stream_sync(s));
+        CHECK(yc == y);
+    }
     int rows = 0;
     for (int e = 0; e < ne; ++e) {
         if (off[e + 1] == off[e]) continue;

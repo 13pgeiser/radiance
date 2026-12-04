@@ -17,6 +17,7 @@
 // blocks 2h, 2h+1 (68 bytes) and hands the other half its k-half words. An int8 becomes bf16 by a
 // magic-number float (2^23 + v + 128, minus 2^23 + 128), exact.
 #include "r4d.h"
+#include "r4d_chain.h"
 #include "r4d_emit.h"
 
 #include <hip/hip_bf16.h>
@@ -209,10 +210,13 @@ __device__ __forceinline__ void tile_out(float (*sP)[16][16], const v8f& acc, in
     }
 }
 
-template <int MT, int MR, typename OT>
+/* CH `r4dchain`: the chained form (r4d_chain.h), here and in the two kernels below; no block of
+ * these returns before its add. */
+template <int MT, int MR, typename OT, class CH>
 __global__ __launch_bounds__(KW * 32) void iq2w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
     static_assert(MT == 1, "one 16-row token tile a launch");
+    if (CH::on) r4d_chain_wait();
     __shared__ float sP[KW][16][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -223,14 +227,17 @@ __global__ __launch_bounds__(KW * 32) void iq2w_kernel(const uint8_t* __restrict
     v8f acc = iq2w_tile<MR>(W + (size_t)(n0 + c) * (K >> 8) * 66,
                             c < M ? x + (size_t)c * x_ld : nullptr, K, wave % kw, kw, h);
     tile_out<OT>(sP, acc, wave, kw, c, h, M, [&](int r) { return y + (size_t)r * y_ld; }, n0, live);
+    if (CH::on) r4d_chain_done();
 }
 
 /* moe_gemm_ggml over IQ2_XXS experts: block (tile, slot) takes the slot-th expert that has rows, in
  * passes of 16 of its sorted rows. a row reads a[row(i)] (a_order), a dropped slot a row of zeros. */
+template <class CH>
 __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __restrict__ W,
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
+    if (CH::on) r4d_chain_wait();
     __shared__ float sP[KW][16][16];
     __shared__ int s_e;
     const int lane = threadIdx.x & 31;
@@ -257,7 +264,10 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
     }
     __syncthreads();
     const int e = s_e;
-    if (e < 0) return;
+    if (e < 0) {   /* block-uniform: a slot past the experts with rows still adds once */
+        if (CH::on) r4d_chain_done();
+        return;
+    }
     int r0 = off[e], r1 = off[e + 1];
     r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
     r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
@@ -279,6 +289,7 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
         tile_out<__hip_bfloat16>(sP, acc, wave, kw, c, h, Mp, [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 
@@ -292,9 +303,10 @@ __device__ __forceinline__ v4f dec8_q8(unsigned lo, unsigned hi) {   // 8 int8 (
     u4 o; o.x = bf_pair(lo, 0); o.y = bf_pair(lo, 2); o.z = bf_pair(hi, 0); o.w = bf_pair(hi, 2);
     return __builtin_bit_cast(v4f, o);
 }
-template <int MT, int MR, typename OT>
+template <int MT, int MR, typename OT, class CH>
 __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
+    if (CH::on) r4d_chain_wait();
     __shared__ float sP[KW][MT][16][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -381,10 +393,11 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
         if constexpr (sizeof(OT) == 4) y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = sum;
         else y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* Rows in passes of 16 (one 16-row token tile a launch): the weight is read once a pass. */
-template <typename OT>
+template <typename OT, class CH>
 int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y, long y_ld, int M,
            int N, int K, RadStream s) {
     const int tpb = iq2 ? 8 / (K / 256 >= 8 ? 8 : K / 256 >= 4 ? 4 : K / 256 >= 2 ? 2 : 1) : 1;
@@ -394,7 +407,7 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
         const __hip_bfloat16* xp = x + (size_t)m0 * x_ld;
         OT* yp = y + (size_t)m0 * y_ld;
         int rc;
-#define GW_L(KER, MR) R4D_EMIT(s, (KER<1, MR, OT>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
+#define GW_L(KER, MR) R4D_EMIT(s, (KER<1, MR, OT, CH>), g, b, 0, w, xp, x_ld, yp, y_ld, Mp, N, K)
         if (iq2) rc = Mp == 1 ? GW_L(iq2w_kernel, 1) : Mp <= 2 ? GW_L(iq2w_kernel, 2) : Mp <= 4 ? GW_L(iq2w_kernel, 4) : GW_L(iq2w_kernel, 8);
         else     rc = Mp == 1 ? GW_L(q8w_kernel, 1) : Mp <= 2 ? GW_L(q8w_kernel, 2) : Mp <= 4 ? GW_L(q8w_kernel, 4) : GW_L(q8w_kernel, 8);
 #undef GW_L
@@ -405,16 +418,21 @@ int launch(int iq2, const uint8_t* w, const __hip_bfloat16* x, long x_ld, OT* y,
 }  // namespace
 
 /* 1 when the shape is not served here (the caller runs its own kernel), else RAD_OK or an error.
- * w_ld: the weight's row bytes, which must be the blocks' (K / qk * block bytes). */
+ * w_ld: the weight's row bytes, which must be the blocks' (K / qk * block bytes). `chain`: the
+ * chained forms (r4d_chain.h). */
 extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const void* x, long long x_ld,
-                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s) {
+                                  void* y, long long y_ld, int f32out, int M, int N, int K, RadStream s,
+                                  int chain) {
     if (M < 1 || N < 16 || N % 16 || K < 256) return 1;
     if (iq2 ? (K % 256 || w_ld != (long long)(K / 256) * 66) : (K % 128 || w_ld != (long long)(K / 32) * 34)) return 1;
     if (((uintptr_t)w & 3u) || ((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
     const uint8_t* wb = (const uint8_t*)w;
     const __hip_bfloat16* xb = (const __hip_bfloat16*)x;
-    if (f32out) return launch(iq2, wb, xb, (long)x_ld, (float*)y, (long)y_ld, M, N, K, s);
-    return launch(iq2, wb, xb, (long)x_ld, (__hip_bfloat16*)y, (long)y_ld, M, N, K, s);
+#define GW_CH(OT) (chain ? launch<OT, r4dchain>(iq2, wb, xb, (long)x_ld, (OT*)y, (long)y_ld, M, N, K, s) \
+                        : launch<OT, R4dUnchained>(iq2, wb, xb, (long)x_ld, (OT*)y, (long)y_ld, M, N, K, s))
+    if (f32out) return GW_CH(float);
+    return GW_CH(__hip_bfloat16);
+#undef GW_CH
 }
 
 /* moe_gemm_ggml over IQ2_XXS experts in the decode band; 1 = not served. W: experts back to back
@@ -422,14 +440,16 @@ extern "C" int r4d_ggml_wmma_gemm(int iq2, const void* w, long long w_ld, const 
 extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long long w_ld, long long w_es,
                                  const void* x, long long x_ld, const int32_t* sorted, const int32_t* off,
                                  int T, int ne, int top_k, int a_sorted, int AR, void* y, long long y_ld,
-                                 int N, int K, RadStream s) {
+                                 int N, int K, RadStream s, int chain) {
     if (T < 1 || ne < 1 || N < 16 || N % 16 || K < 256 || K % 256) return 1;
     if (w_ld != (long long)(K / 256) * 66) return 1;
     if (((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
     const int L = ne < T ? ne : T;
     const int nb = K / 256, tpb = 8 / (nb >= 8 ? 8 : nb >= 4 ? 4 : nb >= 2 ? 2 : 1);
     const dim3 g((unsigned)((N / 16 + tpb - 1) / tpb), (unsigned)L), b(KW * 32);
-    return R4D_EMIT(s, iq2w_moe_kernel, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es,
-                    (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,
-                    (__hip_bfloat16*)y, (long)y_ld, N, K);
+#define GW_MOE(CH) R4D_EMIT(s, iq2w_moe_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
+                           (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,     \
+                           (__hip_bfloat16*)y, (long)y_ld, N, K)
+    return chain ? GW_MOE(r4dchain) : GW_MOE(R4dUnchained);
+#undef GW_MOE
 }

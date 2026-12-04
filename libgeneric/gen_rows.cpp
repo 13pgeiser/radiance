@@ -1,5 +1,6 @@
 /* gen_rows.cpp -- kernel table, schemas, and plugin exports for libgeneric. */
 #include "gen_plugin.h"
+#include <cstdlib>
 #include "rad_abi_layout.h"
 #include "rad_op_schemas.h"
 #include "rad_plugin.h"
@@ -2049,5 +2050,13 @@ extern "C" int rad_kernel_chain(int i) {
     };
     for (int k = 0; k < NELEM(kChained); ++k)
         if (!strcmp(n, kChained[k])) return 2;
+    /* DeepSeek V4.1's decode pass, behind its opt-in (RADIANCE_DS41_CHAIN=1, deepseek41.cpp), as
+     * libr4d's kChainedDs41: rows other plugins issue too, not yet measured chained in their steps.
+     * shortcut: an environment gate, move the rows into kChained once every plugin issuing them is measured. */
+    static const bool ds41 = [] {
+        const char* s = std::getenv("RADIANCE_DS41_CHAIN");
+        return s && !strcmp(s, "1");
+    }();
+    if (ds41 && (!strcmp(n, "mhc_post_bf16") || !strcmp(n, "mhc_contract_bf16"))) return 2;
     return 0;
 }

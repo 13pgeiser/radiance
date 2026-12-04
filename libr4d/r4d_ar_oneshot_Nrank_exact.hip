@@ -13,6 +13,7 @@
 //
 // The IPC helpers live in r4d_ar_oneshot_2rank_exact.hip; this unit links beside it.
 #include "r4d.h"
+#include "r4d_chain.h"
 #include <cstring>
 #include "r4d_ar_wide.h"
 #include "r4d_ar_hc.h"      // the gather and hc write words, shared with the two-rank fused forms
@@ -40,7 +41,9 @@ __device__ __forceinline__ int4 ar_vsum(const int4* const* __restrict__ src, int
   return o;
 }
 
-template <typename T, int LANES, int WS>
+// CH `r4dchain`: the chained form (r4d_chain.h), its wait before the sequence take so a block of
+// the next launch on the instance never starts ahead of this one's; no block returns early.
+template <typename T, int LANES, int WS, class CH>
 __global__ void r4d_ar_oneshot_wide_exact_kernel(
     const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,
     const int4* __restrict__ my_base,
@@ -51,6 +54,7 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
   // The reduce holds WS source words live per output word, so the 2x unroll spills at ws=8.
   constexpr int RU = (WS <= 4) ? 2 : 1;
 
+  if (CH::on) r4d_chain_wait();
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
@@ -110,6 +114,7 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
     }
     for (; k < end; k += nt) out4[k] = ar_vsum<T, LANES, WS>(src, k);
   }
+  if (CH::on) r4d_chain_done();
 }
 
 // The same one-shot with the gated residual write as its epilogue, bf16 only. `y` is the message
@@ -283,7 +288,7 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
                            long my_flags, long seq_ctrs, long slot_stride16, long inp, long out,
                            long n_elem, long dtype, long rank, long stream_i, long nblocks,
                            long nthreads, long drain, long acq, long pub, long gate,
-                           long gate_ctr) {
+                           long gate_ctr, long chain) {
   constexpr int NPEERS = WS - 1;
   static_assert(NPEERS <= R4D_AR_WIDE_MAX_PEERS, "npeers exceeds the peer bundle bound");
 
@@ -334,16 +339,19 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   }
 
   hipStream_t st = (hipStream_t)stream_i;
-#define R4D_AR_WIDE_LAUNCH(T, LN)                                                     \
-  r4d_ar_oneshot_wide_exact_kernel<T, LN, WS><<<nb, nt, 0, st>>>(                     \
+#define R4D_AR_WIDE_LK(T, LN, CH_)                                                    \
+  r4d_ar_oneshot_wide_exact_kernel<T, LN, WS, CH_><<<nb, nt, 0, st>>>(                \
       (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,      \
       (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,        \
       (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr)
+#define R4D_AR_WIDE_LAUNCH(T, LN)                                                     \
+  do { if (chain) R4D_AR_WIDE_LK(T, LN, r4dchain); else R4D_AR_WIDE_LK(T, LN, R4dUnchained); } while (0)
   if (dtype == 0) R4D_AR_WIDE_LAUNCH(__hip_bfloat16, 8);
   else if (dtype == 1) R4D_AR_WIDE_LAUNCH(__half, 8);
   else if (dtype == 2) R4D_AR_WIDE_LAUNCH(float, 4);
   else throw std::runtime_error("all_reduce: bad dtype");
 #undef R4D_AR_WIDE_LAUNCH
+#undef R4D_AR_WIDE_LK
 }
 
 // Three ranks: the same kernel at WS=3; nothing in it assumes a power of two. Needed for 3-card
@@ -353,12 +361,12 @@ void r4d_ar_oneshot_3rank_exact(long peer_scratch0, long peer_scratch1,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub) {
+                                long pub, long chain) {
   const long ps[2] = {peer_scratch0, peer_scratch1};
   const long pf[2] = {peer_flags0, peer_flags1};
   /* No link gate at three ranks: the row answers 1, the engine releases by barrier. */
   ar_wide_launch<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L, chain);
 }
 
 void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -370,7 +378,7 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr, 0L);
 }
 
 void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -387,7 +395,7 @@ void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                       peer_flags4, peer_flags5, peer_flags6};
   /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
   ar_wide_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L, 0L);
 }
 
 // ar_wide_launch's checks plus the fused write's two shape rules.

@@ -3,12 +3,20 @@
  * projects in parallel before one workgroup per token forms the Sinkhorn matrix.
  * Mixing weights are declared f32; activations are bf16, coefficients stay f32. */
 #include <hip/hip_runtime.h>
+#include "gen_chain.h"
 #include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 
 namespace {
+
+/* GEN_EMIT of a kernel template's chained instantiation (gen_chain.h) when `chain`, else its
+ * plain one: the kernel is spelled with CH for its last parameter. */
+#define GEN_CH_EMIT(chain, ...)                                                                    \
+    ((chain) ? [&] { using CH = r4dchain; return GEN_EMIT(__VA_ARGS__); }()                        \
+             : [&] { using CH = GenUnchained; return GEN_EMIT(__VA_ARGS__); }())
+
 __device__ float warp_sum(float v) {
     for (int d = 16; d; d >>= 1) v += __shfl_down(v, d, 32);
     return v;
@@ -374,9 +382,10 @@ __global__ __launch_bounds__(256) void mhc_pre_glm_wide_kernel(
     }
 }
 
-__global__ void mhc_post_kernel(const uint16_t* x, const uint16_t* h, const float* post,
-                                const float* comb, uint16_t* out, int n, int hc, long xp, long hp,
-                                long pp, long cp, long op) {
+#define GEN_MHC_POST_PARAMS                                                                        \
+    const uint16_t* x, const uint16_t* h, const float* post, const float* comb, uint16_t* out,     \
+    int n, int hc, long xp, long hp, long pp, long cp, long op
+__device__ __forceinline__ void mhc_post_run(GEN_MHC_POST_PARAMS) {
     const long r = blockIdx.y;
     const int q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= n * hc) return;
@@ -387,12 +396,20 @@ __global__ void mhc_post_kernel(const uint16_t* x, const uint16_t* h, const floa
     v += post[r * pp + k] * bf16_to_f32(x[r * xp + i]);
     out[r * op + q] = f32_to_bf16(v);
 }
+template <class CH>
+__global__ void mhc_post_kernel(GEN_MHC_POST_PARAMS) {
+    if (CH::on) gen_chain_wait_vec();
+    mhc_post_run(x, h, post, comb, out, n, hc, xp, hp, pp, cp, op);
+    if (CH::on) gen_chain_done();
+}
+#undef GEN_MHC_POST_PARAMS
 
 // mhc_post at four streams, eight columns of every output stream a thread: each input word is
 // loaded once instead of once per output stream. Every output keeps mhc_post_kernel's order.
-__global__ void mhc_post_vec_kernel(const uint16_t* x, const uint16_t* h, const float* post,
-                                    const float* comb, uint16_t* out, int n, long xp, long hp,
-                                    long pp, long cp, long op) {
+#define GEN_MHC_POST_VEC_PARAMS                                                                    \
+    const uint16_t* x, const uint16_t* h, const float* post, const float* comb, uint16_t* out,     \
+    int n, long xp, long hp, long pp, long cp, long op
+__device__ __forceinline__ void mhc_post_vec_run(GEN_MHC_POST_VEC_PARAMS) {
     const long r = blockIdx.y;
     const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (i >= n) return;
@@ -428,9 +445,17 @@ __global__ void mhc_post_vec_kernel(const uint16_t* x, const uint16_t* h, const 
         *reinterpret_cast<uint4*>(out + r * op + (long)k * n + i) = uint4{ o[0], o[1], o[2], o[3] };
     }
 }
+template <class CH>
+__global__ void mhc_post_vec_kernel(GEN_MHC_POST_VEC_PARAMS) {
+    if (CH::on) gen_chain_wait_vec();
+    mhc_post_vec_run(x, h, post, comb, out, n, xp, hp, pp, cp, op);
+    if (CH::on) gen_chain_done();
+}
+#undef GEN_MHC_POST_VEC_PARAMS
 
-__global__ void mhc_contract_kernel(const uint16_t* h, uint16_t* x, int n, int hc, long hp,
-                                    long xp) {
+#define GEN_MHC_CONTRACT_PARAMS                                                                    \
+    const uint16_t* h, uint16_t* x, int n, int hc, long hp, long xp
+__device__ __forceinline__ void mhc_contract_run(GEN_MHC_CONTRACT_PARAMS) {
     const long r = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -438,6 +463,13 @@ __global__ void mhc_contract_kernel(const uint16_t* h, uint16_t* x, int n, int h
     for (int j = 0; j < hc; ++j) v += bf16_to_f32(h[r * hp + j * n + i]);
     x[r * xp + i] = f32_to_bf16(v / (float)hc);
 }
+template <class CH>
+__global__ void mhc_contract_kernel(GEN_MHC_CONTRACT_PARAMS) {
+    if (CH::on) gen_chain_wait_vec();
+    mhc_contract_run(h, x, n, hc, hp, xp);
+    if (CH::on) gen_chain_done();
+}
+#undef GEN_MHC_CONTRACT_PARAMS
 
 bool matrix(const RadTensor& t, uint32_t dt, long rows, long cols) {
     return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols &&
@@ -604,16 +636,19 @@ int post_body(const RadArgs* a, RadStream stream) {
     const auto aligned = [](const RadTensor& t) {
         return ((uintptr_t)t.data & 15) == 0 && t.stride[0] % 8 == 0;
     };
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows);
     if (hc == 4 && n % 8 == 0 && aligned(x) && aligned(h) && aligned(o))
-        return GEN_EMIT(stream, mhc_post_vec_kernel, dim3((n / 8 + 255) / 256, (unsigned)rows),
-                        dim3(256), 0, (const uint16_t*)x.data, (const uint16_t*)h.data,
-                        (const float*)p.data, (const float*)c.data, (uint16_t*)o.data, n,
-                        (long)x.stride[0], (long)h.stride[0], (long)p.stride[0], (long)c.stride[0],
-                        (long)o.stride[0]);
-    return GEN_EMIT(stream, mhc_post_kernel, dim3((n * hc + 255) / 256, (unsigned)rows), dim3(256),
-                    0, (const uint16_t*)x.data, (const uint16_t*)h.data, (const float*)p.data,
-                    (const float*)c.data, (uint16_t*)o.data, n, hc, (long)x.stride[0],
-                    (long)h.stride[0], (long)p.stride[0], (long)c.stride[0], (long)o.stride[0]);
+        return GEN_CH_EMIT(chain, stream, mhc_post_vec_kernel<CH>,
+                           dim3((n / 8 + 255) / 256, (unsigned)rows), dim3(256), 0,
+                           (const uint16_t*)x.data, (const uint16_t*)h.data, (const float*)p.data,
+                           (const float*)c.data, (uint16_t*)o.data, n, (long)x.stride[0],
+                           (long)h.stride[0], (long)p.stride[0], (long)c.stride[0],
+                           (long)o.stride[0]);
+    return GEN_CH_EMIT(chain, stream, mhc_post_kernel<CH>,
+                       dim3((n * hc + 255) / 256, (unsigned)rows), dim3(256), 0,
+                       (const uint16_t*)x.data, (const uint16_t*)h.data, (const float*)p.data,
+                       (const float*)c.data, (uint16_t*)o.data, n, hc, (long)x.stride[0],
+                       (long)h.stride[0], (long)p.stride[0], (long)c.stride[0], (long)o.stride[0]);
 }
 int contract_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 2) return RAD_E_INVAL;
@@ -623,9 +658,10 @@ int contract_body(const RadArgs* a, RadStream stream) {
     if (h.rank != 2 || h.shape[0] < 1 || h.shape[0] > 65535) return RAD_E_SHAPE;
     const long rows = h.shape[0];
     if (!matrix(h, RAD_BF16, rows, hc * n) || !matrix(x, RAD_BF16, rows, n)) return RAD_E_SHAPE;
-    return GEN_EMIT(stream, mhc_contract_kernel, dim3((n + 255) / 256, (unsigned)rows), dim3(256),
-                    0, (const uint16_t*)h.data, (uint16_t*)x.data, n, hc, (long)h.stride[0],
-                    (long)x.stride[0]);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows);
+    return GEN_CH_EMIT(chain, stream, mhc_contract_kernel<CH>,
+                       dim3((n + 255) / 256, (unsigned)rows), dim3(256), 0, (const uint16_t*)h.data,
+                       (uint16_t*)x.data, n, hc, (long)h.stride[0], (long)x.stride[0]);
 }
 
 // ERNIE-5.5 learned mHC output contraction (SPEC §3):

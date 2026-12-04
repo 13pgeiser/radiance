@@ -11169,11 +11169,12 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
     if (!dq || !dwc || !ob || !of) { ok(nm.c_str(), false, "alloc"); return; }
     RadTensor tq = T(dq, RAD_BF16, { M, H * D });
     tq.stride[0] = qr;
-    auto run = [&](void* cc, void* out, bool f8) {
+    auto run = [&](void* cc, void* out, bool f8, bool chain = false) {
         std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("dim", D), PI("window", win),
                                      PI("ratio", ratio), PI("topk", topk), PF("scale", 0.0441941738),
                                      PS("dtype", "bf16") };
         if (f8) ps.push_back(PS("latent_format", "e4m3_e4m3_16"));
+        if (chain) ps.push_back(PI("chain", 1));
         return launch(r, { tq, T(dwc, RAD_BF16, { nwbt, 1, bs, D }), T(dwbt, RAD_I32, { 1, nwbt }),
                            T(dwu, RAD_I32, { 1 }),
                            f8 ? T(cc, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio })
@@ -11190,6 +11191,17 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
     const int64_t bad = differ(yf, yb);
     ok((nm + ": the bf16 cache's bits").c_str(), bad == 0 && nz > 0,
        fmt("%lld of %lld differ, %lld nonzero", (long long)bad, (long long)yb.size(), (long long)nz));
+    /* The chained forms (the row's `chain` at up to 32 rows): no engine record here, so the wait
+     * passes; both caches, the plain form's bits. */
+    if (M <= 32) {
+        st_memset(ob, 0xff, yb.size() * 2);          /* NaN: an output nobody writes shows */
+        st_memset(of, 0xff, yb.size() * 2);
+        const int cb = run(c.b, ob, false, true), cf = run(c.f, of, true, true);
+        const int64_t badc = cb == RAD_OK && cf == RAD_OK
+                                 ? differ(down_bf16(ob, yb.size()), yb) + differ(down_bf16(of, yb.size()), yb) : -1;
+        ok((nm + ": the chained forms' bits").c_str(), badc == 0,
+           fmt("rc %d / %d, %lld differ", cb, cf, (long long)badc));
+    }
 }
 
 /* index_score at M rows of H index heads over NE compressed keys. */
@@ -11209,10 +11221,11 @@ void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio) {
     const std::string nm = fmt("ds41 index_score E4M3 keys: M %lld, %lld heads, ratio %lld",
                                (long long)M, (long long)H, (long long)ratio);
     if (!dq || !dw || !sb || !sf) { ok(nm.c_str(), false, "alloc"); return; }
-    auto run = [&](void* kc, void* sc, bool f8) {
+    auto run = [&](void* kc, void* sc, bool f8, bool chain = false) {
         std::vector<RadParam> ps = { PI("M", M), PI("heads", H), PI("dim", D), PI("ratio", ratio),
                                      PI("width", NE), PF("wscale", 0.125), PS("dtype", "bf16") };
         if (f8) ps.push_back(PS("key_format", "e4m3_ue8m0_32"));
+        if (chain) ps.push_back(PI("chain", 1));
         return launch(r, { T(dq, RAD_BF16, { M, H * D }), T(dw, RAD_BF16, { M, H }),
                            f8 ? T(kc, RAD_F8E4M3, { NE, 1, ratio, c.eb / ratio })
                               : T(kc, RAD_BF16, { NE, 1, ratio, D / ratio }),
@@ -11227,6 +11240,16 @@ void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio) {
     const int64_t bad = differ(yf, yb);
     ok((nm + ": the bf16 cache's bits").c_str(), bad == 0 && fin > 0,
        fmt("%lld of %lld differ, %lld finite nonzero", (long long)bad, (long long)yb.size(), (long long)fin));
+    /* the chained forms, as in attn_case */
+    if (M <= 32) {
+        st_memset(sb, 0xff, yb.size() * 4);
+        st_memset(sf, 0xff, yb.size() * 4);
+        const int cb = run(c.b, sb, false, true), cf = run(c.f, sf, true, true);
+        const int64_t badc = cb == RAD_OK && cf == RAD_OK
+                                 ? differ(down_f32(sb, yb.size()), yb) + differ(down_f32(sf, yb.size()), yb) : -1;
+        ok((nm + ": the chained forms' bits").c_str(), badc == 0,
+           fmt("rc %d / %d, %lld differ", cb, cf, (long long)badc));
+    }
 }
 }  // namespace kvf8
 

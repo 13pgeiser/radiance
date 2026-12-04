@@ -336,13 +336,14 @@ void halo_ar_gather_2rank(long peer_scratch, long my_scratch, long peer_flags, l
 // [block][source rank]; seq_ctrs is 2 * max_blocks words, a handshake and a slot-parity counter
 // per block of capacity (halo_ar_seq.h).
 // Three ranks is the same kernel at WS=3; the wide family does not need a power of two. The
-// two-shot serves 3 too, with shards one word uneven where the message does not divide.
+// two-shot serves 3 too, with shards one word uneven where the message does not divide. `chain` is
+// libr4d's (a chained form); libhalo has none and its row never chains, so it is ignored here.
 void halo_ar_oneshot_3rank_exact(long peer_scratch0, long peer_scratch1,
                                 long peer_flags0, long peer_flags1,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub);
+                                long pub, long chain = 0);
 void halo_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_flags0, long peer_flags1, long peer_flags2,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,

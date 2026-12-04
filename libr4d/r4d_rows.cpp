@@ -5229,6 +5229,13 @@ static int r4d_attn_gq_chain_on(void) {
 extern "C" int rad_kernel_chain(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
+    /* RADIANCE_R4D_CHAIN_SKIP=row,row: rows kept plain for one run, to measure a row's chained
+     * form against its plain one without a rebuild. */
+    if (const char* skip = std::getenv("RADIANCE_R4D_CHAIN_SKIP")) {
+        const size_t n = std::strlen(k->name);
+        for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
+            if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
+    }
     static const char* const kChained[] = {
         "gemm_w4a8_nt_m64", "qkv_norm_rope_bf16",
         "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
@@ -5410,6 +5417,38 @@ extern "C" int rad_kernel_chain(int i) {
     static const char* const kChainedHostTwins[] = { "ar_hc_write_host", "ar_gather_hc_write_host" };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
+    /* DeepSeek V4.1's decode pass, behind its opt-in (RADIANCE_DS41_CHAIN=1, deepseek41.cpp). The
+     * rows have chained forms, but several are shared with plugins that chain always (the mHC rows,
+     * the scored router), whose steps have not been measured with them chained. mhc_post and
+     * mhc_contract are libgeneric's rows, opted in there (gen_rows.cpp).
+     * shortcut: an environment gate, move a row into kChained once every plugin issuing it is measured. */
+    static const bool ds41 = [] {
+        const char* s = std::getenv("RADIANCE_DS41_CHAIN");
+        return s && !std::strcmp(s, "1");
+    }();
+    static const char* const kChainedDs41[] = {
+        /* the GGML-coded weights: the linears, the lm_head and the embedding. Not the routed
+         * experts (moe_gemm_ggml_qk256_gemv, _qk32_gemv), though their launch has chained forms:
+         * with them chained one stream on 3x R9700 at tp 3 lost what the rest gained (50.1 against
+         * 52.4 tokens a second, 54.0 against 54.8 under RADIANCE_R4D_MOE_LIVE), their blocks
+         * launched ahead slowing the kernels in front. */
+        "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
+        "logits_gemm_ggml_qk32_gemv", "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32",
+        /* the elementwise rows of a layer and of the pass's ends */
+        "token_map_i32", "stream_gate_add_bf16", "ds41_rope_rows_bf16", "quant_roundtrip_fp8_bf16",
+        "quant_roundtrip_fp4_bf16", "mhc_mix_bf16", "mhc_collapse_bf16", "softmax_pool_bf16",
+        "entry_store_bf16", "router_scored_topk_f32", "router_scored_topk_vl_f32",
+        "embed_lookup_planes_bf16", "rmsnorm_rope_roundtrip_fp8_bf16",
+        "rmsnorm_rope_roundtrip_fp4_bf16", "rope_rows_roundtrip_fp8_bf16",
+        "rope_rows_roundtrip_fp4_bf16", "mhc_collapse_rmsnorm_bf16",
+        "mhc_post_collapse_rmsnorm_bf16",
+        /* the sparse attention, its indexer, and the three-rank one-shot all-reduce */
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_score_d128_bf16", "ds41_index_candidates",
+        "ds41_index_topk", "ar_oneshot_3rank_exact",
+    };
+    if (ds41)
+        for (const char* p : kChainedDs41)
+            if (std::strcmp(k->name, p) == 0) return 2;
     return 0;
 }
 
