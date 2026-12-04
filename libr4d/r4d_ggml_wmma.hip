@@ -23,6 +23,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 typedef float v4f __attribute__((ext_vector_type(4)));
@@ -230,8 +231,9 @@ __global__ __launch_bounds__(KW * 32) void iq2w_kernel(const uint8_t* __restrict
     if (CH::on) r4d_chain_done();
 }
 
-/* moe_gemm_ggml over IQ2_XXS experts: block (tile, slot) takes the slot-th expert that has rows, in
- * passes of 16 of its sorted rows. a row reads a[row(i)] (a_order), a dropped slot a row of zeros. */
+/* moe_gemm_ggml over IQ2_XXS experts: block (tile, y) takes the y-th expert that has rows and every
+ * gridDim.y-th after it, each in passes of 16 of its sorted rows. a row reads a[row(i)] (a_order), a
+ * dropped slot a row of zeros. gridDim.y = min(ne, T), a slot a block, is one expert a block. */
 template <class CH>
 __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __restrict__ W,
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
@@ -242,52 +244,51 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
     __shared__ int s_e;
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
-    if (wave == 0) {   /* the blockIdx.y-th expert with rows */
-        int cnt = 0, found = -1;
-        const int target = (int)blockIdx.y;
-        for (int base = 0; base < ne && found < 0; base += 32) {
-            const int e = base + lane;
-            bool live = false;
-            if (e < ne) {
-                int a = off[e], b = off[e + 1];
-                a = a < 0 ? 0 : (a > T ? T : a);
-                b = b < a ? a : (b > T ? T : b);
-                live = b > a;
-            }
-            const unsigned bal = (unsigned)__ballot(live);
-            const int rank = __builtin_popcount(bal & ((1u << lane) - 1u));
-            const unsigned fb = (unsigned)__ballot(live && cnt + rank == target);
-            if (fb) found = base + __ffs(fb) - 1;
-            cnt += __builtin_popcount(bal);
-        }
-        if (lane == 0) s_e = found;
-    }
-    __syncthreads();
-    const int e = s_e;
-    if (e < 0) {   /* block-uniform: a slot past the experts with rows still adds once */
-        if (CH::on) r4d_chain_done();
-        return;
-    }
-    int r0 = off[e], r1 = off[e + 1];
-    r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
-    r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
     const int c = lane & 15, h = lane >> 4;
     const int kw = iq2w_kw(K), tile = blockIdx.x * (KW / kw) + wave / kw;
     const bool live = tile * 16 < N;
     const int n0 = (live ? tile : 0) * 16;
-    const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
-    const uint8_t* row = we + (size_t)(n0 + c) * (K >> 8) * 66;
-    for (int p0 = r0; p0 < r1; p0 += 16) {
-        const int Mp = r1 - p0 < 16 ? r1 - p0 : 16;
-        const __hip_bfloat16* xr = nullptr;
-        if (c < Mp) {
-            const int i = p0 + c, flat = sorted[i];
-            const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
-            if (tok >= 0 && tok < AR) xr = x + (size_t)tok * x_ld;
+    const int L = ne < T ? ne : T;   /* the experts that can have rows */
+    for (int target = (int)blockIdx.y; target < L; target += (int)gridDim.y) {
+        if (wave == 0) {   /* the target-th expert with rows */
+            int cnt = 0, found = -1;
+            for (int base = 0; base < ne && found < 0; base += 32) {
+                const int e = base + lane;
+                bool has = false;
+                if (e < ne) {
+                    int a = off[e], b = off[e + 1];
+                    a = a < 0 ? 0 : (a > T ? T : a);
+                    b = b < a ? a : (b > T ? T : b);
+                    has = b > a;
+                }
+                const unsigned bal = (unsigned)__ballot(has);
+                const int rank = __builtin_popcount(bal & ((1u << lane) - 1u));
+                const unsigned fb = (unsigned)__ballot(has && cnt + rank == target);
+                if (fb) found = base + __ffs(fb) - 1;
+                cnt += __builtin_popcount(bal);
+            }
+            if (lane == 0) s_e = found;
         }
-        const v8f acc = iq2w_tile<8>(row, xr, K, wave % kw, kw, h);
-        tile_out<__hip_bfloat16>(sP, acc, wave, kw, c, h, Mp, [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
         __syncthreads();
+        const int e = s_e;
+        if (e < 0) break;   /* block-uniform: past the experts with rows; the block still adds once */
+        int r0 = off[e], r1 = off[e + 1];
+        r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
+        r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
+        const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
+        const uint8_t* row = we + (size_t)(n0 + c) * (K >> 8) * 66;
+        for (int p0 = r0; p0 < r1; p0 += 16) {
+            const int Mp = r1 - p0 < 16 ? r1 - p0 : 16;
+            const __hip_bfloat16* xr = nullptr;
+            if (c < Mp) {
+                const int i = p0 + c, flat = sorted[i];
+                const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
+                if (tok >= 0 && tok < AR) xr = x + (size_t)tok * x_ld;
+            }
+            const v8f acc = iq2w_tile<8>(row, xr, K, wave % kw, kw, h);
+            tile_out<__hip_bfloat16>(sP, acc, wave, kw, c, h, Mp, [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
+            __syncthreads();   /* also before wave 0 names the block's next expert */
+        }
     }
     if (CH::on) r4d_chain_done();
 }
@@ -446,7 +447,23 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
     if (((uintptr_t)x & 15u) || (x_ld & 7)) return 1;
     const int L = ne < T ? ne : T;
     const int nb = K / 256, tpb = 8 / (nb >= 8 ? 8 : nb >= 4 ? 4 : nb >= 2 ? 2 : 1);
-    const dim3 g((unsigned)((N / 16 + tpb - 1) / tpb), (unsigned)L), b(KW * 32);
+    const unsigned gx = (unsigned)((N / 16 + tpb - 1) / tpb);
+    /* RADIANCE_R4D_MOE_LIVE=n (n >= 1), opt-in: with fewer rows than experts (T < ne, a decode step)
+     * most of the L slots find no expert with rows (one chat on a 156-expert rank of three: 2.2 of 6
+     * live, the other slots' blocks a quarter of the launch's time), so n rows of blocks walk the
+     * experts that have rows instead: the same tiles of the same experts, the same bits. The grid
+     * keeps 256 blocks where it had them, so a short N still fills the card. T >= ne keeps a slot a
+     * block.
+     * shortcut: an environment switch, measured on one box (3x R9700, tp 3); make it the grid once
+     * other shapes and an expert streamed from the host (the block's later experts wait for it) are. */
+    static const int walk = [] { const char* e = std::getenv("RADIANCE_R4D_MOE_LIVE"); return e ? std::atoi(e) : 0; }();
+    unsigned gy = (unsigned)L;
+    if (walk > 0 && T < ne) {
+        const unsigned fill = (gx + 255u) / gx;
+        gy = fill > (unsigned)walk ? fill : (unsigned)walk;
+        if (gy > (unsigned)L) gy = (unsigned)L;
+    }
+    const dim3 g(gx, gy), b(KW * 32);
 #define GW_MOE(CH) R4D_EMIT(s, iq2w_moe_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                            (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,     \
                            (__hip_bfloat16*)y, (long)y_ld, N, K)
