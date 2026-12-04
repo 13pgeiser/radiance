@@ -128,6 +128,7 @@ struct ArInst {
     long slot_bytes = 0;      /* per-slot capacity, 16-byte aligned                  */
     long slot16     = 0;      /* the same in 16-byte words                           */
     long max_numel  = 0;      /* the declared bound the sizing was computed from     */
+    long window     = 0;      /* elements an entry carries per launch (ar_window_elems) */
     int  whole      = 1;      /* its slot holds a whole message; 0: one window (ar_gates) */
     int  esize      = 2;
     int  dtype      = 0;      /* libr4d code: 0 bf16, 1 fp16, 2 fp32                 */
@@ -414,6 +415,10 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     const long long cap_numel = whole || max_numel * in->esize <= kSlotCapBytes
                                     ? max_numel : kSlotCapBytes / in->esize;
     in->slot_bytes = align16((long)cap_numel * in->esize);
+    /* The window is what the slot was sized for, fixed here: the slot itself may grow below (the
+     * two-rank coded form, the weighted two-shot's shard pair), and a window read back from the
+     * grown slot would carry a shard pair wider than the slot it grew to. */
+    in->window = (long)cap_numel;
     /* A two-rank bf16 slot over P2P also holds the coded form of its largest message (the fused
      * writes' coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128
      * more than the message. */
@@ -1025,12 +1030,15 @@ static int ar_setup(const RadArgs* a, ArCall* c, int shard_nb) {
  * a window's launch is what two consecutive all-reduces already are, per-launch parity included.
  * Whole-message 16-byte alignment survives the split: a full window is whole words, so is what is
  * left over. */
-static inline long ar_slot_elems(const ArInst* in) { return in->slot_bytes / in->esize; }
-/* A window is exactly one slot. Rounding it down to a whole group would invent a size no kernel
- * asked for and would refuse a message sitting exactly at the instance's declared bound - that is
- * a legal message (5376 elements is one), and the kernels' group tiling already handles a partial
- * tail. */
-static inline long ar_window_elems(const ArInst* in) { return ar_slot_elems(in); }
+/* A window is what build() sized the slot for: the declared bound for a whole-message instance,
+ * the cap for a windowed one. Not slot_bytes / esize: build() grows the slot after that for the
+ * two-rank coded form and for the weighted two-shot's longest shard pair, and a window that grew
+ * with it would ask for a shard pair the grown slot does not hold (a rank holding over half the
+ * weight: one fast card beside three x4 ones gives 0.7 / 0.1 / 0.1 / 0.1). Rounding it down to a
+ * whole group would invent a size no kernel asked for and would refuse a message sitting exactly at
+ * the instance's declared bound - that is a legal message (5376 elements is one), and the kernels'
+ * group tiling already handles a partial tail. */
+static inline long ar_window_elems(const ArInst* in) { return in->window; }
 
 /* ------------------------------------------------------------------ all-gather
  *
