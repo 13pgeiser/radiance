@@ -32391,7 +32391,7 @@ static void ar_two_rank(const Plugin& pl, const std::vector<int>& devs, const ch
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
 
     /* 8192 fp32 elements: whole 16-byte pushes, small enough to exercise the handshake rather
      * than the link. */
@@ -32521,7 +32521,7 @@ static void ar_two_rank_sweep(const Plugin& pl, const std::vector<int>& devs, co
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
     std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
     ta.join();
@@ -32546,7 +32546,7 @@ static void ar_two_rank_late(const Plugin& pl, const std::vector<int>& devs, con
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     pl.pin_late_push(1);
     ArSweep a{ row, 0, devs[0] }, b{ row, 1, devs[1] };
     std::thread ta(ar_sweep_worker, &a), tb(ar_sweep_worker, &b);
@@ -32575,7 +32575,7 @@ static void ar_two_rank_gate(const Plugin& pl, const std::vector<int>& devs, con
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     /* What the row's own gate answers, asked of the plugin rather than repeated here: a row that
      * names no windowed init is served the whole message even to a model that asked for windows. */
     const int want_on = pl.ar_init_windows(row->init) ? 0 : 1;
@@ -32766,7 +32766,7 @@ static void gather_two_rank(const Plugin& pl, const std::vector<int>& devs, cons
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
 
     const int64_t numel = 8192;   /* the sampler's own message at 4 rows and 1024 candidates */
     ArThread a{ row, 0, devs[0], numel }, b{ row, 1, devs[1], numel };
@@ -33059,7 +33059,7 @@ static void ar_wide_rank(const Plugin& pl, const std::vector<int>& devs, const c
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, world) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     const int64_t numel = 8192;
     const std::string w = std::to_string(world);
     std::vector<ArThread> t;
@@ -33355,7 +33355,7 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, world) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     using Run = ArPatternRun;
     /* The three-rank list walks the UNEVEN split (words % 3 of 0, 1 and 2); the four- and
      * eight-rank rows cannot be given one -- cArTsExact4/cArTsExact8/cArTi8Ts4 constrain numel so
@@ -33438,7 +33438,7 @@ static void ar_wide_weighted(const Plugin& pl, const std::vector<int>& devs, con
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if ((int)devs.size() < W) { skip(name, "needs 8 gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, W)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, W) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     /* bf16: 72 elements are 9 words, 8 are one; 8256 is 1032 words, 4196352 is 524544. Without
      * weights the words must divide by eight. */
     const std::vector<ArPatternRun> uneven = {
@@ -34047,7 +34047,7 @@ static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const 
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
     if ((int)devs.size() < 4) { skip(name, "needs 4 gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 4)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 4) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     struct Run { bool coded; int pat; const char* dtype; std::vector<int64_t> sizes; int oop; };
     /* 1024: one wave a shard; 1055744: 1031 waves, an odd split over the blocks; 524352: bf16
      * outside the coded form; 46137344: the feed-forward reduce at an 8192-token chunk. */
@@ -34183,7 +34183,7 @@ static void ar_wide_ti8(const Plugin& pl, const std::vector<int>& devs, const ch
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, world) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     /* 32768 is under the 128 KiB floor and 65544 is not whole groups (at four ranks, not whole
      * SHARD groups -- the 4-rank wire tiles numel by 128): both exact. The rest are
      * lossy: 65536 sits ON the floor (2048 groups, % 3 = 2), then 2048 x 2048 / 2049 / 2050 rows
@@ -34258,6 +34258,10 @@ static void gather_wide_rank(const Plugin& pl, const std::vector<int>& devs, con
     if (!row) { ok(name, false, "row absent"); return; }
     if ((int)devs.size() < world) {
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
+        return;
+    }
+    if (!std::strstr(name, "_host") && !ar_peer_path_ok(devs, world)) {
+        skip(name, "no peer path between the cards (device.p2p)");
         return;
     }
     const int64_t numel = 8192;   /* the sampler's own message at 4 rows and 1024 candidates */
@@ -34564,7 +34568,7 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
         skip(name, (std::string("needs ") + std::to_string(world) + " gfx1201 cards").c_str());
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, world) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     struct Shape { int64_t M, n, hc, top_k; const char* act; bool scratch; };
     std::vector<Shape> shapes;
     if (!want_gather) {
@@ -34762,7 +34766,7 @@ static void ar_hc_forms_case(const Plugin& pl, const std::vector<int>& devs, con
     const std::string nm = std::string(name) + " register form";
     if (!row) { ok(nm.c_str(), false, "row absent"); return; }
     if (devs.size() < 2) { skip(nm.c_str(), "needs 2 gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !nm.ends_with("_host")) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
     if (!pl.pin_ar_form || !pl.pin_late_push) { skip(nm.c_str(), "no r4d_ar_form_pin"); return; }
     struct Arm { const char* act; };
     const std::vector<Arm> arms = want_gather ? std::vector<Arm>{ { nullptr }, { "none" } }
@@ -34900,7 +34904,7 @@ static void ar_hc_coded_case(const Plugin& pl, const std::vector<int>& devs, con
     const std::string nm = std::string(name) + " coded form";
     if (!row) { ok(nm.c_str(), false, "row absent"); return; }
     if (devs.size() < 2) { skip(nm.c_str(), "needs 2 gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2)) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !nm.ends_with("_host")) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
     if (!pl.pin_late_push) { skip(nm.c_str(), "no r4d_ar_late_push_pin"); return; }
     if (!pl.pin_ar_stages) { skip(nm.c_str(), "no r4d_ar_coded_stages_pin"); return; }
     struct Shape { int64_t M, n, hc; int pat; bool scratch; const char* act; };
@@ -35162,7 +35166,7 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
         skip(name, world == 4 ? "needs 4 gfx1201 cards" : "needs 2 gfx1201 cards");
         return;
     }
-    if (!ar_peer_path_ok(devs, world)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, world) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     /* Only the four-rank P2P row ends the engine's link hold; the host twin and the two-rank rows
      * leave it alone. */
     const bool releases = world == 4 && !nm_ends_with(name, "_host");
