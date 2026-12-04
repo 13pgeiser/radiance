@@ -20782,8 +20782,10 @@ static void ds_mr_perf(const Plugin& pl, const char* mlist, int iters, const cha
  * lowrank 256, its up group 64) and at Qwen3.8-Flash-Next's (n 2560, lowrank 320). The E4M3 scales are powers of
  * two, so every code times its scale is exact in bf16 and the two rows multiply the same values;
  * they differ only in how they sum, and in the bf16 rounding of d and of the gates that a different
- * order can move by a unit. x is held to a tolerance of that size (at Flash-Next's shape, where the
- * E4M3 row's fused path is the served one, it lands within 4e-2 of max|x| and 1.1e-3 rms), the inject gains likewise, and
+ * order can move by a unit. Each row's x is held to the formula on the host (libref's rounding, sums
+ * in double) over a sample of rows, and to the other row's x, at a tolerance of that size (libhalo's
+ * general path, a different summation again, lands within 4e-2 of max|x| and 1.1e-3 rms of the
+ * fused one), the inject gains likewise, and
  * the E4M3 row's int8 twin and rotated twin to the host quantiser and had_quant_act_i8g over the x
  * it wrote, as hc_read_i8 holds them at Flash-Next's shape. The row counts cover each decode form
  * (up to 16 rows, up to 64) and the prefill form (one slice, and a ragged one). */
@@ -20862,8 +20864,7 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
         };
         get(out[pass].x, d_x, xb); get(out[pass].inj, d_inj, ib); get(out[pass].q, d_q, qb);
         get(out[pass].qs, d_qs, sb); get(out[pass].rq, d_rq, qb); get(out[pass].rs, d_rs, sb);
-        if (!f8) continue;
-        /* The E4M3 run's twins, from the x it left in d_x (the bf16 run overwrites it next). */
+        /* Each row's rotated twin, from the x it left in d_x. */
         const RadKernelInfo* rh = find(pl, "had_quant_act_i8g");
         void* d_q2 = dalloc(qb), *d_s2 = dalloc(sb);
         std::vector<RadTensor> th = { T(d_x, RAD_BF16, { M, n }), T(d_q2, RAD_I8, { M, n }),
@@ -20878,14 +20879,18 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
         std::vector<uint8_t> q2(qb), s2(sb);
         st_memcpy(q2.data(), d_q2, qb, hipMemcpyDeviceToHost);
         st_memcpy(s2.data(), d_s2, sb, hipMemcpyDeviceToHost);
-        if (q2 != out[0].rq || s2 != out[0].rs) {
-            ok(nm.c_str(), false, "the rotated twin differs from had_quant_act_i8g over x");
+        if (q2 != out[pass].rq || s2 != out[pass].rs) {
+            ok(nm.c_str(), false, fmt("%s: the rotated twin differs from had_quant_act_i8g over x", r->name));
             return;
         }
     }
-    const int64_t miss = i8_code_misses((const uint16_t*)out[0].x.data(), n,
-                                        (const int8_t*)out[0].q.data(), n,
-                                        (const float*)out[0].qs.data(), nkb, M, n);
+    const int64_t miss0 = i8_code_misses((const uint16_t*)out[0].x.data(), n,
+                                         (const int8_t*)out[0].q.data(), n,
+                                         (const float*)out[0].qs.data(), nkb, M, n);
+    const int64_t miss1 = i8_code_misses((const uint16_t*)out[1].x.data(), n,
+                                         (const int8_t*)out[1].q.data(), n,
+                                         (const float*)out[1].qs.data(), nkb, M, n);
+    const int64_t miss = miss0 + miss1;
     auto cmp = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, double* rel,
                   double* rms) {
         const uint16_t* pa = (const uint16_t*)a.data();
@@ -20905,9 +20910,71 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
     double xrel = 0, xrms = 0, irel = 0, irms = 0;
     cmp(out[0].x, out[1].x, &xrel, &xrms);
     cmp(out[0].inj, out[1].inj, &irel, &irms);
-    ok(nm.c_str(), xrel <= 5e-2 && xrms <= 2.5e-3 && irel <= 1e-2 && miss == 0,
-       fmt("x: max %.2e of max|x|, rms %.2e; inj: max %.2e, rms %.2e; %lld int8 codes off",
-           xrel, xrms, irel, irms, (long long)miss));
+    /* Both rows against the formula on the host (libref's hc_read: N, d and the gates rounded to
+     * bf16, sums in double) over up to 48 rows spread through the call. */
+    const int64_t nref = std::min<int64_t>(M, 48);
+    std::vector<uint8_t> rx((size_t)(nref * n * 2)), ri((size_t)(nref * hc * 2));
+    std::vector<uint8_t> sx[2], si[2];
+    for (int k = 0; k < 2; ++k) { sx[k].resize(rx.size()); si[k].resize(ri.size()); }
+    {
+        std::vector<float> N((size_t)HN), d((size_t)lr);
+        auto rb = [](double v) { return h_bf16(h_to_bf16((float)v)); };
+        auto sig = [](double v) { return 1.0 / (1.0 + std::exp(-v)); };
+        for (int64_t t = 0; t < nref; ++t) {
+            const int64_t m = nref > 1 ? t * (M - 1) / (nref - 1) : 0;
+            for (int64_t c = 0; c < hc; ++c) {
+                double ss = 0.0;
+                for (int64_t i = 0; i < n; ++i) {
+                    const double v = h_bf16(hh[(size_t)(m * HN + c * n + i)]);
+                    ss += v * v;
+                }
+                const float sc = 1.0f / std::sqrt((float)(ss / (double)n) + 1e-6f);
+                for (int64_t i = 0; i < n; ++i) {
+                    const int64_t j = c * n + i;
+                    N[(size_t)j] = (float)rb(h_bf16(hh[(size_t)(m * HN + j)]) * sc * (wg[(size_t)j] + 1.0f));
+                }
+            }
+            for (int64_t j = 0; j < lr; ++j) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < HN; ++i) acc += (double)N[(size_t)i] * h_bf16(downb[(size_t)(j * HN + i)]);
+                acc /= (double)hc;
+                d[(size_t)j] = (float)rb(acc * sig(acc));
+            }
+            uint16_t* xo = (uint16_t*)rx.data() + t * n;
+            for (int64_t i = 0; i < n; ++i) {
+                double acc = 0.0;
+                for (int64_t c = 0; c < hc; ++c) {
+                    const int64_t row = c * n + i;
+                    double gv = 0.0;
+                    for (int64_t j = 0; j < lr; ++j) gv += (double)d[(size_t)j] * h_bf16(upb[(size_t)(row * lr + j)]);
+                    acc += rb(sig(gv)) * N[(size_t)row];
+                }
+                xo[i] = h_to_bf16((float)(acc / (double)hc));
+            }
+            uint16_t* io = (uint16_t*)ri.data() + t * hc;
+            for (int64_t c = 0; c < hc; ++c) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < HN; ++i) acc += (double)N[(size_t)i] * h_bf16(injw[(size_t)(c * HN + i)]);
+                io[c] = h_to_bf16((float)(2.0 * sig(acc / (double)hc)));
+            }
+            for (int k = 0; k < 2; ++k) {
+                std::memcpy(sx[k].data() + t * n * 2, out[k].x.data() + m * n * 2, (size_t)(n * 2));
+                std::memcpy(si[k].data() + t * hc * 2, out[k].inj.data() + m * hc * 2, (size_t)(hc * 2));
+            }
+        }
+    }
+    double fr[2][4];
+    for (int k = 0; k < 2; ++k) {
+        cmp(sx[k], rx, &fr[k][0], &fr[k][1]);
+        cmp(si[k], ri, &fr[k][2], &fr[k][3]);
+    }
+    bool good = xrel <= 5e-2 && xrms <= 2.5e-3 && irel <= 1e-2 && miss == 0;
+    for (int k = 0; k < 2; ++k) good = good && fr[k][0] <= 5e-2 && fr[k][1] <= 2.5e-3 && fr[k][2] <= 1e-2;
+    ok(nm.c_str(), good,
+       fmt("x: max %.2e of max|x|, rms %.2e; inj: max %.2e, rms %.2e; %lld int8 codes off; "
+           "against the host formula, e4m3 x %.2e / %.2e inj %.2e, bf16 x %.2e / %.2e inj %.2e",
+           xrel, xrms, irel, irms, (long long)miss, fr[0][0], fr[0][1], fr[0][2], fr[1][0],
+           fr[1][1], fr[1][2]));
 }
 
 static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form) {
