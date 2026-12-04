@@ -158,6 +158,14 @@ int     halo_rad_attn_prefill_h128_gqa2w_bf16 (const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa2w_fp8   (const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa2w_bf16  (const RadArgs*, RadStream);
 int64_t halo_rad_attn_decode_h128_gqa2w_scratch(const RadArgs*);
+/* A DFlash2 drafter's sliding window (halo_attn_paged_h128_gqa8w.hip): head_dim 128, 8 queries
+ * per KV head, paged block 16, window >= 1; the bf16 and int8 caches. */
+int     halo_rad_attn_prefill_h128_gqa8w_bf16(const RadArgs*, RadStream);
+int     halo_rad_attn_prefill_h128_gqa8w_i8  (const RadArgs*, RadStream);
+int     halo_rad_attn_decode_h128_gqa8w_bf16 (const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+int     halo_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 /* attn_paged_qrow on the split-KV decode kernel: the h256/gqa2 decode with q at its own pitch, and
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (HaloArgs::kv_rep). */
 int     halo_rad_attn_qrow_decode_h256_gqa2_fp8   (const RadArgs*, RadStream);

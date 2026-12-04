@@ -699,6 +699,25 @@ static const RadConstraint cAttnPrefillH128Gqa2wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* A DFlash2 drafter's sliding window: head_dim 128, 8 queries per kv head
+ * (halo_attn_paged_h128_gqa8w.hip; RadixArk/Qwen4-35B-A3B-Dflash2, 16 over 2, window 2048). Decode
+ * is q_len <= 8 (q_len*gqa <= 64, the drafter's block), prefill takes the rest. */
+static const RadConstraint cAttnDecodeH128Gqa8wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128Gqa8wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128Gqa8wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Eight queries per KV head, at both head widths (halo_attn_paged_gqa8.hip). q_len <= 8 is
  * `q_len * gqa <= 64` at gqa 8: a decode workgroup holds 64 rows, each query position claims gqa
  * of them. As on the gqa6 leg, it is also the decode/prefill bucket boundary (spec §2.2). */
@@ -2836,6 +2855,31 @@ ROW_DEV("attn_decode_h128_gqa2w_bf16kv", "attn_paged", "attn",
     D_28,
     D_12,
     HALO_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa2wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, halo_rad_attn_decode_h128_gqa2w_bf16, halo_rad_attn_decode_h128_gqa2w_scratch, nullptr, nullptr, halo_shape_attn_paged),
+
+/* A DFlash2 drafter's window (RadixArk/Qwen4-35B-A3B-Dflash2): head_dim 128, gqa 8, window >= 1. */
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa8w_i8", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 8 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
+    D_3,
+    HALO_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa8wI8, halo_rad_attn_prefill_h128_gqa8w_i8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa8w_bf16kv", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 8 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
+    "bf16 query, bf16 kv cache, bf16 out",
+    HALO_PRIO_ATTN_PREFILL, cAttnPrefillH128Gqa8wBf16, halo_rad_attn_prefill_h128_gqa8w_bf16, nullptr, nullptr, nullptr, halo_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
+    D_21,
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
+    D_2,
+    HALO_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wI8, ROW(tAttnSplit), nullptr, nullptr, nullptr, halo_rad_attn_decode_h128_gqa8w_i8, halo_rad_attn_decode_h128_gqa8w_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
+    D_21,
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
+    D_12,
+    HALO_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, halo_rad_attn_decode_h128_gqa8w_bf16, halo_rad_attn_decode_h128_gqa8w_scratch, nullptr, nullptr, halo_shape_attn_paged),
 /* The same decode under attn_paged_qrow, reading q at its own row pitch: Gemma 4 31B's sliding
  * layers read q in the fused q|k|v row. It outranks the windowed qrow rows (HALO_PRIO_ONLY) in its
  * band, as attn_paged's does, since it takes 0.26-0.71 of their time there; above q_len 32 the

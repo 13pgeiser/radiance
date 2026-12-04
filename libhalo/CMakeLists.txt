@@ -56,6 +56,7 @@ set(HALO_UNITS
   "halo_attn_paged_h128_gqa2w|"
   "halo_attn_paged_h128_gqa4|"
   "halo_attn_paged_h128_gqa7|"
+  "halo_attn_paged_h128_gqa8w|"
   "halo_attn_paged_h256_gqa12|"
   "halo_attn_paged_h256_gqa2|"
   "halo_attn_paged_h256_gqa4|"

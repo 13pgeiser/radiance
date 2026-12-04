@@ -34186,6 +34186,13 @@ static void device_phase(const Plugin& pl) {
             { "attn_prefill_h128_gqa8w_bf16kv", 128, 8, 64, "bf16", 2048, 4096 },
             { "attn_decode_h128_gqa8w_i8", 128, 8, 8, "i8", 2048, 4096 },
             { "attn_decode_h128_gqa8w_bf16kv", 128, 8, 1, "bf16", 2048, 4096 },
+            /* ...the other cache at each decode width, and a history inside the window (the
+             * drafter's first blocks after a short prompt). */
+            { "attn_decode_h128_gqa8w_i8", 128, 8, 1, "i8", 2048, 4096 },
+            { "attn_decode_h128_gqa8w_bf16kv", 128, 8, 8, "bf16", 2048, 4096 },
+            { "attn_decode_h128_gqa8w_i8", 128, 8, 8, "i8", 2048, 700 },
+            { "attn_prefill_h128_gqa8w_i8", 128, 8, 100, "i8", 2048, 1000 },
+            { "attn_prefill_h128_gqa8w_bf16kv", 128, 8, 100, "bf16", 2048, 1000 },
             { "attn_prefill_h128_gqa2_bf16kv", 128, 2, 64, "bf16", 0, 256 },
             { "attn_decode_h128_gqa2_i8", 128, 2, 1, "i8", 0, 256 },
             { "attn_decode_h128_gqa2_bf16kv", 128, 2, 1, "bf16", 0, 256 },
