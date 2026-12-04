@@ -2914,6 +2914,30 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     CHECK_EQ(m.stats().stage_layers, (uint64_t)2);
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
 
+    /* A looped trunk starts a layer again after the next one: its copies were given back, so the
+     * pass asks for the op tables to be refreshed before the layer reads, and stages nothing. */
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK_OK(st.before_op(2, compute, &resync));
+    CHECK_OK(st.after_op(2, compute));
+    CHECK_OK(st.before_op(4, compute, &resync));      /* moe1: layer 0 home, nothing staged */
+    CHECK(!resync);
+    CHECK(at_home(p0));
+    CHECK_OK(st.after_op(4, compute));
+    CHECK_OK(st.before_op(2, compute, &resync));      /* moe0 again */
+    CHECK(resync);
+    CHECK(at_home(p0));
+    CHECK(in_ring(p1));
+    CHECK_OK(st.after_op(2, compute));
+    CHECK_OK(st.before_op(4, compute, &resync));      /* moe1 again: still at its copies */
+    CHECK(!resync);
+    CHECK(in_ring(p1));
+    CHECK_OK(st.after_op(4, compute));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home(p0));
+    CHECK(at_home(p1));
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+
     /* A pass that ends after its first op leaves nothing published at a copy. */
     CHECK(st.begin_pass(&b));
     CHECK_OK(st.before_op(0, compute, &resync));
