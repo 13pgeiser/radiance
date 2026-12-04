@@ -26,8 +26,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -266,7 +268,14 @@ public:
     void free_slots(const std::vector<int32_t>& ids);
     int64_t free_slots_count() const;
 
+    /* Register/unregister a wakeup callback invoked whenever free_slots() returns slots to the
+     * arena. Callers MUST unregister before destroying any state referenced by the callback. */
+    uint64_t add_wake(std::function<void()> fn);
+    void     remove_wake(uint64_t id);
+
 private:
+    void close_locked();
+
     struct RankSlab {
         int     device = -1;
         void*   base = nullptr;
@@ -279,6 +288,9 @@ private:
     int64_t free_count_ = 0;
     int64_t cursor_ = 0;
     int64_t cap_bytes_per_card_ = 0;
+    std::mutex wake_mu_;
+    uint64_t next_wake_id_ = 1;
+    std::vector<std::pair<uint64_t, std::function<void()>>> wakes_;
 };
 
 class ParcelPool;
@@ -300,6 +312,14 @@ struct KVParcel {
     std::shared_ptr<P2PParcelArena> p2p_arena;
     ParcelLayout p2p_target_layout;
     bool is_p2p() const { return p2p_arena != nullptr; }
+    /* Return any P2P staging slots held directly by this parcel immediately once decode has
+     * finished scattering them (idempotent; safe before ~KVParcel()). */
+    void release_p2p_slots() {
+        if (p2p_arena && !slots.empty()) {
+            p2p_arena->free_slots(slots);
+            slots.clear();
+        }
+    }
     /* The prefix ends at `n_tokens`, where the snapshot stands; the blocks are those of
      * [first_token, n_tokens), both whole entries. The consumer says where its own cache stops
      * holding the prompt, so a conversation's next turn carries only what the turn added, not the

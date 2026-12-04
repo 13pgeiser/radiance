@@ -1946,6 +1946,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * a restore waits one step, once, instead of being cut. */
         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
         const RestoreResult rr = pc_->restore(r, whole_only);
+        /* Once handoff_import() is done with the parcel (imported == true), drop Request's hold
+         * immediately so P2P staging slots and the host snapshot slot return to their pools as
+         * soon as Engine::import_hold_ drains (one step), rather than staying pinned for the
+         * entire decode generation. */
+        if (r.parcel_in && r.parcel_in->imported) r.parcel_in.reset();
         if (rr == RestoreResult::Declined) {
             s.restore_waited = true;
             admit_next_step_ = true;

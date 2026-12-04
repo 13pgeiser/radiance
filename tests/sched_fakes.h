@@ -75,6 +75,12 @@ __attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { return RAD_OK
 __attribute__((weak)) int  rad_event_sync(RadEvent) { return RAD_OK; }
 
 }  /* extern "C" */
+
+namespace rad {
+/* Stubbed for the same reason as rad_dev_set above: P2PParcelArena saves/restores dev_current()
+ * and must not pull dispatch.cpp.o into sched_test. */
+__attribute__((weak)) int dev_current() { return 0; }
+}
 #endif  /* SCHED_FAKES_KV_ONLY */
 
 /* ================================================================== fake core/mem */

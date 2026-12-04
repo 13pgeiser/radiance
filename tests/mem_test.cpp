@@ -9598,4 +9598,30 @@ TEST(p2p_parcel_arena_and_take_p2p_fallback) {
     CHECK_EQ(p2p->free_slots_count(), 4);
     CHECK_EQ(pool->stats().in_use_bytes, 0);
     CHECK_EQ(pool->stats().parcels, 0);
+
+    /* Explicit release_p2p_slots() frees VRAM slots immediately (before ~KVParcel()) and fires
+     * registered wake callbacks; remove_wake() stops further callbacks cleanly. */
+    {
+        int wakes = 0;
+        const uint64_t wid = p2p->add_wake([&] { ++wakes; });
+        REQUIRE(wid != 0);
+        auto p3 = pool->take_p2p(dec, 0, 32);
+        REQUIRE(p3 != nullptr);
+        CHECK_EQ(p2p->free_slots_count(), 2);
+        p3->release_p2p_slots();
+        CHECK_EQ(p2p->free_slots_count(), 4);
+        CHECK_EQ(wakes, 1);
+        /* Idempotent second call does not double-free or spuriously wake. */
+        p3->release_p2p_slots();
+        CHECK_EQ(p2p->free_slots_count(), 4);
+        CHECK_EQ(wakes, 1);
+        p2p->remove_wake(wid);
+        p3.reset();
+        auto p4 = pool->take_p2p(dec, 0, 16);
+        REQUIRE(p4 != nullptr);
+        p4.reset();
+        CHECK_EQ(wakes, 1);
+    }
+    CHECK_EQ(p2p->free_slots_count(), 4);
+    CHECK_EQ(pool->stats().in_use_bytes, 0);
 }

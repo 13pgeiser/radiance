@@ -1,6 +1,7 @@
 /* parcel.cpp -- see parcel.h. */
 #include "mem/parcel.h"
 
+#include "device/device.h"
 #include "rad_device.h"
 #include "rad_internal.h"
 
@@ -137,7 +138,7 @@ int P2PParcelArena::open(const std::vector<int>& devices,
                          const std::vector<int64_t>& rank_entry_bytes,
                          int64_t bytes_per_card) {
     std::lock_guard<std::mutex> lk(mu_);
-    close();
+    close_locked();
     if (devices.empty() || devices.size() != rank_entry_bytes.size() || bytes_per_card <= 0)
         return RAD_E_INVAL;
     int64_t max_eb = 0;
@@ -149,6 +150,7 @@ int P2PParcelArena::open(const std::vector<int>& devices,
     const int64_t cap = bytes_per_card / max_eb;
     if (cap <= 0) return RAD_E_INVAL;
 
+    const int prev_dev = dev_current();
     ranks_.resize(devices.size());
     int st = RAD_OK;
     {
@@ -164,7 +166,6 @@ int P2PParcelArena::open(const std::vector<int>& devices,
             if (!ranks_[r].base) { st = RAD_E_NOMEM; break; }
         }
     }
-    if (!devices.empty()) (void)rad_dev_set(devices[0]);
     if (st != RAD_OK) {
         for (RankSlab& rk : ranks_) {
             if (rk.base) {
@@ -173,10 +174,11 @@ int P2PParcelArena::open(const std::vector<int>& devices,
                 rk.base = nullptr;
             }
         }
-        if (!devices.empty()) (void)rad_dev_set(devices[0]);
         ranks_.clear();
+        if (prev_dev >= 0) (void)rad_dev_set(prev_dev);
         return st;
     }
+    if (prev_dev >= 0) (void)rad_dev_set(prev_dev);
     cap_slots_ = cap;
     free_count_ = cap;
     cursor_ = 0;
@@ -186,13 +188,22 @@ int P2PParcelArena::open(const std::vector<int>& devices,
 }
 
 void P2PParcelArena::close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    close_locked();
+}
+
+void P2PParcelArena::close_locked() {
+    const int prev_dev = dev_current();
+    bool switched = false;
     for (RankSlab& rk : ranks_) {
         if (rk.base) {
             (void)rad_dev_set(rk.device);
+            switched = true;
             rad_dev_free(rk.base, RAD_MEM_DEVICE);
             rk.base = nullptr;
         }
     }
+    if (switched && prev_dev >= 0) (void)rad_dev_set(prev_dev);
     ranks_.clear();
     used_.clear();
     cap_slots_ = 0;
@@ -230,13 +241,38 @@ bool P2PParcelArena::alloc_runs(int64_t n, std::vector<int32_t>* out) {
 
 void P2PParcelArena::free_slots(const std::vector<int32_t>& ids) {
     if (ids.empty()) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    for (int32_t id : ids) {
-        if (id >= 0 && id < cap_slots_ && used_[(size_t)id]) {
-            used_[(size_t)id] = 0;
-            ++free_count_;
+    bool freed = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int32_t id : ids) {
+            if (id >= 0 && id < cap_slots_ && used_[(size_t)id]) {
+                used_[(size_t)id] = 0;
+                ++free_count_;
+                freed = true;
+            }
         }
     }
+    if (freed) {
+        std::lock_guard<std::mutex> wlk(wake_mu_);
+        for (auto& kv : wakes_)
+            if (kv.second) kv.second();
+    }
+}
+
+uint64_t P2PParcelArena::add_wake(std::function<void()> fn) {
+    if (!fn) return 0;
+    std::lock_guard<std::mutex> wlk(wake_mu_);
+    const uint64_t id = next_wake_id_++;
+    wakes_.emplace_back(id, std::move(fn));
+    return id;
+}
+
+void P2PParcelArena::remove_wake(uint64_t id) {
+    if (id == 0) return;
+    std::lock_guard<std::mutex> wlk(wake_mu_);
+    wakes_.erase(std::remove_if(wakes_.begin(), wakes_.end(),
+                                [id](const auto& kv) { return kv.first == id; }),
+                 wakes_.end());
 }
 
 int64_t P2PParcelArena::free_slots_count() const {

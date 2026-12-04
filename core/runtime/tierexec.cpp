@@ -1,5 +1,6 @@
 #include "runtime/tierexec.h"
 
+#include "device/device.h"
 #include "mem/parcel.h"
 #include "rad_internal.h"
 
@@ -619,6 +620,12 @@ int TierExec::quiesce() {
     return rad_stream_sync(stream_);
 }
 
+int TierExec::quiesce_restore() {
+    if (!enabled_ || !ev_restore_) return RAD_OK;
+    RAD_TRY(rad_dev_set(device_));
+    return rad_event_sync(ev_restore_);
+}
+
 /* Block ids are shared across ranks (one block table indexes every shard), so only the leader
  * chooses and reserves them; its allocator is the one the prefix cache (rank 0's) references.
  * Followers write into the ids they are handed.
@@ -723,6 +730,9 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
             break;
         if ((st = rad_event_record(ring_ev_[ri], stream_)) != RAD_OK) break;
         ring_used_[ri] = true;
+        /* Peer PCIe posted writes land in decode VRAM bypassing decode's L2; bump the host epoch
+         * explicitly so the upcoming blit from p2p_in always acquires at system scope. */
+        if (p2p_in) rad_dev_host_wrote();
         for (int64_t b = 0; b < c && st == RAD_OK; b += max_batch_) {
             const int64_t cc = std::min<int64_t>(max_batch_, c - b);
             if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice,

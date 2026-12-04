@@ -138,6 +138,9 @@ public:
     /* Waits until everything this rank enqueued has landed. Used before a block is given back on a
      * failure path, where a late in-flight copy would overwrite its next owner's writes. */
     int quiesce();
+    /* Waits only for the most recent issue_restore() event (ev_restore_) on this rank, without
+     * blocking behind unrelated Mover or writeback transfers queued on the shared stream. */
+    int quiesce_restore();
 
     /* ---------------- restore ----------------
      *
