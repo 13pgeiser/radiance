@@ -2821,7 +2821,18 @@ int main(int argc, char** argv) {
                     sa.size() == sb.size()) {
                     for (size_t k = 0; k < sa.size(); ++k)
                         if (sa[k].shape != sb[k].shape) {
-                            for (int64_t c : { (int64_t)2048, (int64_t)16384 })
+                            /* RAD_KBENCH_CTXS=512,1024,... replaces the 2048/16384 pair (context-crossover sweeps). */
+                            std::vector<int64_t> cl = { 2048, 16384 };
+                            if (const char* ev = std::getenv("RAD_KBENCH_CTXS"); ev && *ev) {
+                                cl.clear();
+                                for (const char* q = ev; *q;) {
+                                    char* e = nullptr; const long long v = std::strtoll(q, &e, 10);
+                                    if (e == q) break;
+                                    if (v > 0) cl.push_back((int64_t)v);
+                                    q = (*e == ',') ? e + 1 : e;
+                                }
+                            }
+                            for (int64_t c : cl)
                                 if (c <= sweep_max_ctx) ctxs.push_back(c);
                             break;
                         }

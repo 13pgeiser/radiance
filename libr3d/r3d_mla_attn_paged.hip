@@ -67,14 +67,31 @@ struct PagedMeta {
     int rows, heads, seqs, blocks, bs, pages, splits;
     float scale;
     int prefetch;
+    int thr;   /* R3D_T144C: below this many live tokens a row uses half the splits (0 = always all) */
 };
+
+/* R3D_T144C=1: the 32-split arm, chosen per row by its live context (the selector). R3D_T144_SPLITS=1 keeps the
+ * unconditional arm. Both size the scratch for 32 splits. */
+static bool t144c() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T144C"); return p && p[0] && p[0] != '0'; }();
+    return on;
+}
 
 static bool splits32() {
     static const bool on = [] {
         const char* p = std::getenv("R3D_T144_SPLITS");
         return p && p[0] && p[0] != '0';
     }();
-    return on;
+    return on || t144c();
+}
+
+/* The crossover from the 2026-12-04 sweep (ling-3.0-tiny, 512..16384 tokens, two base runs each): the 32-split arm
+ * wins from 1024 live tokens at M = 1 (-12%) and M = 4 (-3%), from 2048 at M >= 5 (-2..-7%), loses below, and at
+ * M = 2 never wins (+1.3% at 16k). A row below its threshold keeps the 16-split law (half the splits). */
+static int ctx_thr(long rows) {
+    if (!t144c() || rows > kPagedRows) return 0;
+    if (rows == 2 || rows == 3) return 1 << 30;
+    return rows <= 4 ? 1024 : 2048;
 }
 
 int paged_splits(long heads) {
@@ -159,8 +176,15 @@ void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ q
     const int s = paged_seq(cu, m.seqs, r);
     const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
     const int live = std::min(std::max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
-    const int begin = (int)((long)live * split / m.splits),
-              end = (int)((long)live * (split + 1) / m.splits);
+    /* R3D_T144C: the 32-split arm wins only at long context; a short row keeps the 16-split law's half and
+     * the other splits write an empty partial (den 0, which merge_paged skips). */
+    const int eff = (m.thr > 0 && m.splits > 1 && live < m.thr) ? (m.splits + 1) / 2 : m.splits;
+    if (split >= eff) {
+        if (!lane) scratch[(((long)r * m.heads + head) * m.splits + split) * PART + D + 1] = 0.f;
+        return;
+    }
+    const int begin = (int)((long)live * split / eff),
+              end = (int)((long)live * (split + 1) / eff);
     float query[16], value[16] = {};
     load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
     const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
@@ -389,7 +413,7 @@ int paged_body(const RadArgs* a, RadStream stream) {
                        kv.stride[0], kv.stride[2],    bt.stride[0],       bt.stride[1],
                        o.stride[0],  o.stride[1],     gate ? (long)gate->stride[0] : 0L,
                        (int)q.shape[0], (int)heads,  (int)su.shape[0],   (int)bt.shape[1],
-                       (int)bs,      (int)kv.shape[0], splits,           scale, prefetch };
+                       (int)bs,      (int)kv.shape[0], splits,           scale, prefetch, ctx_thr(q.shape[0]) };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
     (void)hipGetLastError();
     if (m.rows > kPagedRows)
