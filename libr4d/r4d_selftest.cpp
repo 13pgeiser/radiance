@@ -37522,6 +37522,12 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_prefill_h128_gqa2w_bf16kv", 128, 2, 64, "bf16",     1024, 2048);
     attn_numeric_case(pl, "attn_decode_h128_gqa2w_i8",   128, 2,  1, "i8", 1024, 2048);
     attn_numeric_case(pl, "attn_decode_h128_gqa2w_bf16kv",  128, 2,  8, "bf16",     1024, 2048);
+    /* A DFlash2 drafter's window: head_dim 128, gqa 8, window 2048, over a history past it; the
+     * decode at the drafter's block of 8. */
+    attn_numeric_case(pl, "attn_prefill_h128_gqa8w_i8",  128, 8, 64, "i8", 2048, 4096);
+    attn_numeric_case(pl, "attn_prefill_h128_gqa8w_bf16kv", 128, 8, 64, "bf16",     2048, 4096);
+    attn_numeric_case(pl, "attn_decode_h128_gqa8w_i8",   128, 8,  8, "i8", 2048, 4096);
+    attn_numeric_case(pl, "attn_decode_h128_gqa8w_bf16kv",  128, 8,  1, "bf16",     2048, 4096);
     attn_numeric_case(pl, "attn_prefill_h128_gqa2_bf16kv", 128, 2, 64, "bf16",     0, 256);
     attn_numeric_case(pl, "attn_decode_h128_gqa2_i8",   128, 2,  1, "i8", 0, 256);
     attn_numeric_case(pl, "attn_decode_h128_gqa2_bf16kv",  128, 2,  1, "bf16",     0, 256);

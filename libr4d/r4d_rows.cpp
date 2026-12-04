@@ -4924,6 +4924,25 @@ static const RadConstraint cAttnPrefillH128Gqa2wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* A DFlash2 drafter's sliding window: head_dim 128, 8 queries per kv head
+ * (r4d_attn_paged_h128_gqa8w.hip; RadixArk/Qwen4-35B-A3B-Dflash2, 16 over 2, window 2048). Decode
+ * is q_len <= 8 (q_len*gqa <= 64, the drafter's block), prefill takes the rest. */
+static const RadConstraint cAttnDecodeH128Gqa8wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128Gqa8wI8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128Gqa8wBf16[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Eight queries per KV head, at both head widths (r4d_attn_paged_gqa8.hip). q_len <= 8 is
  * `q_len * gqa <= 64` at gqa 8: a decode workgroup holds 64 rows, each query position claims gqa
  * of them. As on the gqa6 leg, it is also the decode/prefill bucket boundary (spec §2.2). */
@@ -8387,6 +8406,45 @@ R4D_TREE_H256G6_ROW("bf16kv", cAttnTreeDecodeBf16, r4d_rad_attn_tree_decode_h256
   RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH128Gqa2wBf16), ROW(tAttnSplit), nullptr,
   nullptr, nullptr, r4d_rad_attn_decode_h128_gqa2w_bf16, r4d_rad_attn_decode_h128_gqa2w_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
+{ "attn_prefill_h128_gqa8w_i8", "attn_paged", "attn",
+  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 8 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa8wI8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa8w_i8, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "attn_prefill_h128_gqa8w_bf16kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 8 queries per kv head, paged block 16, varlen, window >= 1 from the launch argument",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa8wBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa8w_bf16, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
+  "paged causal attention with a sliding window, split-KV (decode / verify)",
+  "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the "
+  "launch argument",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128Gqa8wI8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_i8, r4d_rad_attn_decode_h128_gqa8w_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
+  "paged causal attention with a sliding window, split-KV (decode / verify)",
+  "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the "
+  "launch argument",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128Gqa8wBf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_rad_attn_decode_h128_gqa8w_scratch,
   nullptr, nullptr,
   r4d_shape_attn_paged },
 /* The same decode under attn_paged_qrow, reading q at its own row pitch: Gemma 4 31B's sliding

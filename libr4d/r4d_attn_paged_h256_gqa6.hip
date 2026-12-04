@@ -281,11 +281,13 @@ extern "C" int r4d_rad_attn_prefill_h256_bf16(const RadArgs* a, RadStream s) {
  * tokens deep and more past it) can give a shorter query more splits (at gqa 6 and 16384 tokens, 5
  * rows a sequence need 1.67x the band bound 6's). The laws are closed forms, so the sweep is cheap. */
 // Per-geometry byte counts over the shared partial layout, so one sweep serves all.
-// which: 0 = h256/gqa6, 1 = h128/gqa4, 2 = h256/gqa2 (Gemma 4 windowed).
+// which: 0 = h256/gqa6, 1 = h128/gqa4, 2 = h256/gqa2 (Gemma 4 windowed), 3 = h128/gqa2
+// windowed (Gemma 3), 4 = h128/gqa8 windowed (a DFlash2 drafter).
 static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 1) return (int64_t)r4d_attn_decode_h128_gqa4_scratch_bytes(r);
     if (which == 2) return (int64_t)r4d_attn_decode_h256_gqa2_scratch_bytes(r);
     if (which == 3) return (int64_t)r4d_attn_decode_h128_gqa2w_scratch_bytes(r);
+    if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -453,6 +455,29 @@ extern "C" int r4d_rad_attn_decode_h128_gqa2w_bf16(const RadArgs* a, RadStream s
     int rc = decode_common(a, &r, 128, 3);
     if (rc != RAD_OK) return rc;
     return r4d_attn_decode_h128_gqa2w_bf16kv(&r, (hipStream_t)s);
+}
+
+/* A DFlash2 drafter's sliding window (head_dim 128, gqa 8, window 2048) decode; its prefill entry
+ * points are in r4d_attn_paged_h128_gqa8w.hip. */
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs* a) {
+    return decode_scratch(a, 128, 4);
+}
+
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs* a) {
+    return decode_scratch(a, 128, 4, 260);
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa8w_i8(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 4, 260);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h128_gqa8w_i8kv(&r, (hipStream_t)s);
+}
+
+extern "C" int r4d_rad_attn_decode_h128_gqa8w_bf16(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = decode_common(a, &r, 128, 4);
+    if (rc != RAD_OK) return rc;
+    return r4d_attn_decode_h128_gqa8w_bf16kv(&r, (hipStream_t)s);
 }
 
 /* The same decode under attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld), the sliding
