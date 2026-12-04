@@ -61,6 +61,7 @@ set(HALO_UNITS
   "halo_attn_paged_h256_gqa4|"
   "halo_attn_paged_h256_gqa6|"
   "halo_attn_paged_h256_gqa6_bs4|"
+  "halo_attn_paged_h256_gqa8_bs4|"
   "halo_attn_paged_window|"
   "halo_attn_rel|"
   "halo_attn_vit_h72_bf16|"

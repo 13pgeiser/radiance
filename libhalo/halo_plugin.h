@@ -478,6 +478,21 @@ int     halo_rad_attn_prefill_h128_gqa8_bf16(const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa8_fp8  (const RadArgs*, RadStream);
 int     halo_rad_attn_decode_h128_gqa8_bf16 (const RadArgs*, RadStream);
 int64_t halo_rad_attn_decode_h128_gqa8_scratch(const RadArgs*);
+/* Eight queries per KV head, head_dim 256, paged block 4 (Qwen4-35B-A3B's QSA layers at one or
+ * two ranks): the gqa8 body under the `_bs4` tag (halo_attn_paged_h256_gqa8_bs4.hip), the bf16
+ * and int8 caches, plain and with the gate and quantiser in the merge. */
+int     halo_rad_attn_prefill_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t halo_rad_attn_prefill_h256_gqa8_bs4_scratch(const RadArgs*);
+int     halo_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_gq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h256_gqa8_bs4_scratch(const RadArgs*);
+int     halo_rad_attn_prefill_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t halo_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs*);
+int     halo_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     halo_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t halo_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 /* ONE query a KV head, head_dim 128 -- plain MHA, the Unlimited-OCR decoder (10 over 10). Both
  * legs from the generic body instantiated at ratio 1 (halo_attn_paged_h128_gqa1.hip). */
 int     halo_rad_attn_prefill_h128_gqa1_fp8 (const RadArgs*, RadStream);
