@@ -8458,11 +8458,18 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
         if (!pin_long || pins.empty()) pins.assign(1, 4);
     }
     struct Proj { const char* what; int64_t n0, n1, k0, k1, parts, run; bool srt; };
-    static const Proj kProj[] = { { "gate_up 768:512 x 2560", 768, 512, 2560, 2560, 2, 128, false },
-                                  { "down 2560 x 384:256", 2560, 2560, 384, 256, 1, 256, true } };
+    static const Proj kFlash[] = { { "gate_up 768:512 x 2560", 768, 512, 2560, 2560, 2, 128, false },
+                                   { "down 2560 x 384:256", 2560, 2560, 384, 256, 1, 256, true } };
+    /* R4D_PERF_IQR_SHAPE=qwen4: Qwen4-35B-A3B's experts instead (gate_up 1024 x 2048 in two parts,
+     * down 2048 x 512, every expert the same). */
+    static const Proj kQwen4[] = { { "gate_up 1024 x 2048", 1024, 1024, 2048, 2048, 2, 128, false },
+                                   { "down 2048 x 512", 2048, 2048, 512, 512, 1, 256, true } };
+    const char* shp = std::getenv("R4D_PERF_IQR_SHAPE");
+    const Proj* kProj = shp && !std::strcmp(shp, "qwen4") ? kQwen4 : kFlash;
     static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
     for (const int B : { 3, 4, 5 })
-        for (const Proj& P : kProj) {
+        for (int pi = 0; pi < 2; ++pi) {
+            const Proj& P = kProj[pi];
             if (onlyB && B != onlyB) continue;
             if (onlyP >= 0 && (int)(&P - kProj) != onlyP) continue;
             const int64_t Nc[2] = { P.n0, P.n1 }, Kc[2] = { P.k0, P.k1 };
@@ -8509,7 +8516,13 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                     break;
                 }
                 /* every expert its own bytes: one plane a class, an entry a 256-aligned stride */
-                const size_t wb = (wq.size() + 255) / 256 * 256, sb = (wsc.size() + 255) / 256 * 256;
+                /* R4D_PERF_IQR_SPREAD_MIB: an expert's codes every that many MiB, the class spread
+                 * over as much memory as a served model's experts are (TLB reach) */
+                const size_t spread = std::getenv("R4D_PERF_IQR_SPREAD_MIB")
+                                          ? (size_t)std::atoll(std::getenv("R4D_PERF_IQR_SPREAD_MIB")) << 20 : 0;
+                const size_t wb = std::max((wq.size() + 255) / 256 * 256, spread),
+                             sb = std::max((wsc.size() + 255) / 256 * 256,
+                                           std::getenv("R4D_PERF_IQR_SPREAD_SC") ? spread : (size_t)0);
                 uint8_t* dw = (uint8_t*)dalloc(wb * (size_t)cnt);
                 uint8_t* dsc = (uint8_t*)dalloc(sb * (size_t)cnt);
                 if (!dw || !dsc) { good = false; break; }
@@ -20836,8 +20849,40 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
         return;
     }
     struct FreeGuard { ~FreeGuard() { dfree_all(); } } guard;
+    /* R4D_PERF_HC_ITERS: time each row too, over 16 copies of the mixers in turn (read cold, as a
+     * decode step reads them), and print the times. */
+    const int perf_it = std::getenv("R4D_PERF_HC_ITERS") ? std::atoi(std::getenv("R4D_PERF_HC_ITERS")) : 0;
     struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs; };
     Out out[2];
+    for (int pass = 0; pass < 2 && perf_it > 0; ++pass) {
+        const bool f8 = pass == 0;
+        const RadKernelInfo* r = f8 ? r8 : rb;
+        const int kCopies = std::getenv("R4D_PERF_HC_COPIES") ? std::atoi(std::getenv("R4D_PERF_HC_COPIES")) : 16;
+        std::vector<void*> cd(kCopies), cu(kCopies);
+        for (int c = 0; c < kCopies; ++c) {
+            cd[c] = f8 ? dput(down) : dput(downb);
+            cu[c] = f8 ? dput(up) : dput(upb);
+        }
+        std::vector<RadArgs> as(kCopies);
+        std::vector<std::vector<RadTensor>> tss(kCopies);
+        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr),
+            PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1),
+            PI("group", grp), PI("rotate", 1), PS("mix", f8 ? "e4m3" : "bf16") };
+        for (int c = 0; c < kCopies; ++c) {
+            tss[c] = { T(d_h, RAD_BF16, { M, HN }), T(d_w, RAD_F32, { HN }),
+                       T(cd[c], f8 ? RAD_F8E4M3 : RAD_BF16, { lr, HN }),
+                       T(cu[c], f8 ? RAD_F8E4M3 : RAD_BF16, { HN, lr }),
+                       T(d_iw, RAD_BF16, { hc, HN }), T(d_x, RAD_BF16, { M, n }),
+                       T(d_inj, RAD_BF16, { M, hc }), T(d_q, RAD_I8, { M, n }),
+                       T(d_qs, RAD_F32, { M, nkb }), T(d_rq, RAD_I8, { M, n }),
+                       T(d_rs, RAD_F32, { M, nkb }) };
+            as[c] = make_args(tss[c], ps, r);
+        }
+        const double us = st_bench_loop(perf_it, kCopies, nullptr, [&](int c) { (void)r->launch(&as[c], nullptr); });
+        const double mb = f8 ? (double)(down.size() + up.size()) / 1e6 : (double)(downb.size() + upb.size()) * 2 / 1e6;
+        std::printf("    %s n %lld lowrank %lld M=%lld: %.1f us a call, %.0f GB/s of mixers\n", r->name,
+                    (long long)n, (long long)lr, (long long)M, us, mb * 1e3 / us);
+    }
     for (int pass = 0; pass < 2; ++pass) {               /* 0: E4M3 mixers, 1: bf16 */
         const bool f8 = pass == 0;
         const RadKernelInfo* r = f8 ? r8 : rb;
