@@ -12,8 +12,9 @@ library, chosen by the rows, not the name. `rad_plugin_open` declines a machine 
 topology lists no gfx11 card (a process without `/dev/kfd` sees none), so in an installation that
 also carries libr4d the tools, which resolve kernels without the engine's code-object check, never
 lay an RDNA4 container's weights out for libr3d. The kernels are not ports of libr4d's: gfx11 has no
-bf16 pack and no VOPD, and a different integer instruction set, so every arithmetic path is its
-own. The matrix work splits by dtype: the bf16/f16 GEMM rows (the m64 band and the prefill-tiled
+bf16 pack and a different integer instruction set, so every arithmetic path is its own. gfx11 does
+dual-issue VALU pairs (VOPD, wave32 only: LLVM forms the `v_dual_*` words itself, `r3d_common.h:7-8`),
+but `v_dot4_i32_iu8` and `v_mad_u32_u24` are not pairable, so the integer dot loops gain nothing from it. The matrix work splits by dtype: the bf16/f16 GEMM rows (the m64 band and the prefill-tiled
 form) and every MoE GEMM row run on the 16x16x16 wave-matrix (WMMA) builtins retiled onto a 16x128
 block tile, as do the quantised m64 prefill rows; the integer rows (an int8 activation against
 int8/int4/int2 weights) and the one-to-sixteen-row GEMMs run the dot2 path,
@@ -174,7 +175,7 @@ Every feature RDNA3 lacks is emulated in software:
 | fp8 convert (`v_cvt_pk_f16_fp8`) | e4m3 bit maths in [`r3d_codecs.h`](r3d_codecs.h); the tiled rows' decode is a 256-entry f16 LDS table, the `impl` arms a per-byte ALU formula |
 | bf16 pack (`v_cvt_pk_bf16_f32`, RDNA4) | two adds plus a `v_perm_b32` |
 | vector f64 | soft-float at 1:64 (sets the sampler's draw path, the [Numerics](#numerics) divergence table) |
-| transposed loads, VOPD (`global_load_tr_b128`, `ds_read_b64_tr_b16`) | transposes in registers |
+| transposed loads (`global_load_tr_b128`, `ds_read_b64_tr_b16`) | transposes in registers |
 
 **LLVM single-buffers LDS** and drains before a dependent read unless told otherwise: the dot2
 rows have nothing to overlap a load with, so the plain barrier is the one they need, while the
