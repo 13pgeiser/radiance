@@ -851,7 +851,9 @@ Ctx ctx_of(const Operands& g) {
     c.nkb = (uint32_t)g.nkb;
     const Form f = form(g.word);
     c.run_tiles = is_trellis(f.kind) ? (1u << f.lrun) / 16u : 1u;
-    c.wide_cont = wide_cont_on && is_trellis(f.kind) ? 1u : 0u;
+    /* R3D_T64BT: the wide continuation load only on the tile (M >= 2) path, where 64b wins at M = 4 and loses at M = 1. */
+    static const bool wide_tile_on = [] { const char* p = std::getenv("R3D_T64BT"); return p && p[0] == '1'; }();
+    c.wide_cont = (wide_cont_on || (wide_tile_on && g.M >= 2)) && is_trellis(f.kind) ? 1u : 0u;
     c.self_cont = self_cont_on && is_trellis(f.kind) && c.run_tiles == 1u ? 1u : 0u;
     return c;
 }
@@ -933,6 +935,11 @@ inline bool iqr_walk_on() {
     static const bool on = [] { const char* p = std::getenv("R3D_T103"); return p && p[0] == '1'; }();
     return on;
 }
+/* R3D_T103U4: the walk only on 4-bit forms (B == 4: attn_qg -5.5%, attn_kv -2%); the 5-bit form loses with it. */
+inline bool iqr_walk_u4_on() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T103U4"); return p && p[0] == '1'; }();
+    return on;
+}
 
 /* R3D_T117: raise a GEMV wave's priority while it issues its weight and activation loads, so a
  * wave that is loading is served ahead of one in the trellis decode. Unset or 0 = today's code.
@@ -974,7 +981,7 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
     /* R3D_T103: the pair walk needs a trellis under one f32 scale a row, a whole number of 16-row pairs, and the
      * compiled register budget (the walker is not instantiated on the vgpr axis). */
     constexpr bool kCanWalk = !F::LM && is_trellis(F::KIND) && F::LRB == 0 && F::SC == kRowF32;
-    const bool walk = kCanWalk && iqr_walk_on() && g.vgpr == 0 && N % 32u == 0u && c.run_tiles % 2u == 0u &&
+    const bool walk = kCanWalk && (iqr_walk_on() || (iqr_walk_u4_on() && F::B == 4u)) && g.vgpr == 0 && N % 32u == 0u && c.run_tiles % 2u == 0u &&
                       (kwsel == 4u || kwsel == 8u);
     if (M <= gemv_max<F>()) {
         c.saddr = saddr_units();
