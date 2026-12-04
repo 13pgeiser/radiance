@@ -410,7 +410,10 @@ int Mover::bind_compute_stream(RadStream s) {
      * on the same CP pipe (R9700, measured). Which pipe each queue gets changes when another
      * model's queues are created or first used, so a model can turn slow after a neighbour runs
      * and stay slow until the process exits. Sharing the stream costs the copy overlap. */
-    static const bool share = std::getenv("RADIANCE_MOVER_SHARE") != nullptr;
+    static const bool share = [] {
+        const char* v = std::getenv("RADIANCE_MOVER_SHARE");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
     if (share && mover_ != s) {
         if (mover_) {
             RAD_TRY(rad_stream_sync(mover_));
