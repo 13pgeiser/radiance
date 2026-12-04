@@ -191,6 +191,45 @@ TEST(a_chained_kernel_sees_a_shared_value_the_launch_in_front_wrote) {
     rad_dev_chain_infer(0);
 }
 
+TEST(a_chained_kernel_sees_a_shared_value_the_launch_in_front_wrote__stress) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("launches chain on the AQL backend only");
+    if (!std::getenv("RAD_CHAIN_STRESS")) SKIP("set RAD_CHAIN_STRESS=pairs,blocks,runs (run with --host-kargs)");
+    unsigned pairs = 400, blocks = 256, runs = 1;
+    std::sscanf(std::getenv("RAD_CHAIN_STRESS"), "%u,%u,%u", &pairs, &blocks, &runs);
+    Stream st;
+    DevBuf<unsigned> x(64 * sizeof(unsigned), RAD_MEM_DEVICE);
+    DevBuf<unsigned> seen((int64_t)pairs * blocks * sizeof(unsigned), RAD_MEM_DEVICE);
+    REQUIRE(x && seen);
+    std::vector<unsigned> got((size_t)pairs * blocks);
+    for (unsigned run = 0; run < runs; ++run)
+    for (int fenced = 0; fenced < 2; ++fenced) {
+        /* 2: the packets go unfenced, as an engine whose libraries fence in the kernel issues
+         * them. 1: they keep the packet processor's fences, and the readers must see the same. */
+        rad_dev_chain_infer(fenced ? 1 : 2);
+        CHECK_OK(rad_memset_async(x, 0, 64 * sizeof(unsigned), st.s));
+        CHECK_OK(rad_memset_async(seen, 0, (int64_t)pairs * blocks * sizeof(unsigned), st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        void* gate = nullptr;
+        REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+        REQUIRE(rad_gate_room(st.s) >= (int64_t)2 * pairs);
+        CHECK_OK(rad::aql::chain_probe(st.s, x, seen, pairs, blocks));
+        CHECK_OK(rad_gate_open(gate));
+        CHECK_OK(rad_stream_sync(st.s));
+        CHECK_OK(rad_memcpy_async(got.data(), seen, (int64_t)pairs * blocks * sizeof(unsigned), st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        int64_t stale = 0;
+        for (unsigned i = 0; i < pairs; ++i)
+            for (unsigned b = 0; b < blocks; ++b) {
+                const bool bad = got[(size_t)i * blocks + b] != i + 1u;
+                stale += bad;
+                if (bad && stale <= 6) std::printf("  stale pair %u block %u got %u want %u\n", i, b, got[(size_t)i * blocks + b], i + 1u);
+            }
+        std::printf("stress run %u fenced=%d pairs=%u blocks=%u stale=%lld\n", run, fenced, pairs, blocks, (long long)stale);
+        CHECK_EQ(stale, 0);
+    }
+    rad_dev_chain_infer(0);
+}
+
 /* A chained launch reads its own arguments and its chain record from a slot of the argument ring
  * that the host wrote and that another launch read a lap of the ring ago; the L2 still holds what
  * that launch read. Only a system-scope acquire of the packet processor's makes the card forget

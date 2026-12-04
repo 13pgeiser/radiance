@@ -1310,7 +1310,11 @@ inline bool chain_bare(const Stream* s) {
         return e && *e == '1';
     }();
     if (keep || s->agent_only || rad_dev_chain_unfenced() == 0) return false;
-    return s->hdp != nullptr || G().dev[(size_t)s->ord].host_kargs;
+    /* Arguments in host memory: not bare. The slot is read by the kernel's prologue, before its
+     * wait, through the scalar data cache (the record, then every argument), and only the packet's
+     * acquire empties that cache before the launch reads; the wait's own s_dcache_inv comes too
+     * late for them. Without it a launch read a lap-old slot (reports/181). */
+    return s->hdp != nullptr;
 }
 
 /* Collectives on a shared card.
