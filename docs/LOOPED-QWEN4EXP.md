@@ -1,10 +1,10 @@
 # Looped depth for Qwen3.8-Flash-Next (qwen4exp) in Radiance
 
-Status: implemented, CPU-tested (libref formulas, the arch declare and step lint at 1 to 4 ranks, the converter's self-check) and run on two cards (section 5: depth 1 and depth 2 without the adapter reproduce stock token for token; with the adapter, the author's paired evaluation at the 24K budget reproduces: the same answers where both arms finish, in 27 to 48% fewer thinking tokens, so more items finish inside the budget). Off by default: with `RADIANCE_Q4X_LOOP_DEPTH` unset the plugin declares and issues the stock program.
+Status: implemented, CPU-tested (libref formulas, the arch declare and step lint at 1 to 4 ranks, the converter's self-check) and run on two cards (section 5: depth 1 and depth 2 without the adapter reproduce stock token for token; with the adapter, the release's paired evaluation at the 24K budget reproduces: the same answers where both arms finish, in 27 to 48% fewer thinking tokens, so more items finish inside the budget). Off by default: with `RADIANCE_Q4X_LOOP_DEPTH` unset the plugin declares and issues the stock program.
 
 Sources (read as data, math reimplemented here, nothing copied):
-- Reference `looped_qwen38_flash.py` (HCWorkspaceEntry, HCCrossPassMixer, LoRAPair, `forward`) of the adapter's author.
-- Adapter `alesha-pro/Looped-Qwen3.8-Flash-Next`, `ckpt_final.safetensors` (268 MB fp32, 863 tensors) and `ckpt_final.json`. The author's quality claims are theirs; section 5 reproduces their 24K-budget table on this build.
+- Reference `looped_qwen38_flash.py` (HCWorkspaceEntry, HCCrossPassMixer, LoRAPair, `forward`) from the adapter's release (alesha-pro/Strata, branch `feat/looped-qwen4exp`).
+- Adapter `alesha-pro/Looped-Qwen3.8-Flash-Next`, `ckpt_final.safetensors` (268 MB fp32, 863 tensors) and `ckpt_final.json`. The quality claims are the release authors'; section 5 reproduces their 24K-budget table on this build.
 - The DeepSeek V4.1 looped depth of this tree ([LOOPED-DEPTH.md](LOOPED-DEPTH.md)): the Entry prep op, the LoRA kernels and MoeQ's shared-expert hook are reused.
 
 ## 1. What runs, per token
@@ -17,7 +17,7 @@ pass 1:    for i in 0..15:  x = mixer_i(x, s0);  x = L(16+i)(x)  with the core L
 L32..L47   coda, once; the coda LoRA on its first eight layers, L32..L39
 hyper-connection read-out, logits
 ```
-Two passes only (`RADIANCE_Q4X_LOOP_DEPTH=2`, the author's evaluated profile: T = 2, omega 0; the checkpoint was trained to more, with per-pass gate tables: p_idx 0, rem_idx 0 are the ones two passes use). Depth 3 and up is refused: every further pass needs KV planes of its own and an Entry reading the previous pass.
+Two passes only (`RADIANCE_Q4X_LOOP_DEPTH=2`, the release's evaluated profile: T = 2, omega 0; the checkpoint was trained to more, with per-pass gate tables: p_idx 0, rem_idx 0 are the ones two passes use). Depth 3 and up is refused: every further pass needs KV planes of its own and an Entry reading the previous pass.
 
 ## 2. Exact math (f32 inside, one rounding to bf16)
 
@@ -79,9 +79,9 @@ First GPU run (2026-12-04, two cards at tp 2, the IQR v4 container, i8 KV, three
 - The two prompts sent together do not reproduce between loads of stock itself (their steps batch by arrival), and on the exact wire one of three stock loads departed from the other two on two single prompts; depth 2 matched the majority. Neither is the loop's.
 - With the adapter the answers are sane (arithmetic, code, a summary of the long prompt, two thinking prompts), a little differently worded than stock's.
 
-The author's paired evaluation (2026-12-04; the same container and cards, 8 sequences of 32768 tokens, 8 requests at a time). Their smaller table: `max_tokens` 24576, thinking suites sampled at temperature 1.0, top_p 0.95, top_k 20, HumanEval+ direct greedy without thinking; GPQA-Diamond and LiveCodeBench v6 on 50 and 40 items drawn once, the same for both arms. Graders written for this evaluation and checked against the pass flags the author published with their outputs (AIME 60 of 60, GPQA 395 of 396, LiveCodeBench 347 of 350, HumanEval+ 652 of 656); generated code runs in a bubblewrap jail. "Author" is their own FP8 run on the same items, cut at the same budget.
+The release's paired evaluation, rerun here (2026-12-04; the same container and cards, 8 sequences of 32768 tokens, 8 requests at a time). Their smaller table: `max_tokens` 24576, thinking suites sampled at temperature 1.0, top_p 0.95, top_k 20, HumanEval+ direct greedy without thinking; GPQA-Diamond and LiveCodeBench v6 on 50 and 40 items drawn once, the same for both arms. Graders written for this evaluation and checked against the pass flags the release publishes with its outputs (AIME 60 of 60, GPQA 395 of 396, LiveCodeBench 347 of 350, HumanEval+ 652 of 656); generated code runs in a bubblewrap jail. "Release" is the release's own FP8 run on the same items, cut at the same budget.
 
-| suite | items | stock | depth 2 + adapter | won / lost | mean tokens | cut by the budget | author, same items |
+| suite | items | stock | depth 2 + adapter | won / lost | mean tokens | cut by the budget | release (FP8), same items |
 |---|---|---|---|---|---|---|---|
 | LiveCodeBench v6 | 40 | 24 (60.0%) | 29 (72.5%) | 6 / 1 | 13079 to 9169 (-29.9%) | 15 to 9 | 22 to 28, -31.5% |
 | AIME 2025 | 30 | 23 (76.7%) | 26 (86.7%) | 5 / 2 | 12816 to 10091 (-21.3%) | 7 to 3 | 19 to 24, -26.3% |
@@ -89,13 +89,13 @@ The author's paired evaluation (2026-12-04; the same container and cards, 8 sequ
 | HumanEval+ direct | 164 | 136 (82.9%) | 135 (82.3%) | 3 / 4 | 243 to 214 (-11.7%) | 0 to 0 | 138 to 131, -12.0% |
 
 - What reproduces is the shorter thinking. Where both arms finish inside the budget the answers are as good (AIME 22 and 21 of 22, GPQA 41 and 41 of 41, LiveCodeBench 24 and 23 of 25) in 26.6%, 48.5% and 48.2% fewer tokens. All 15 items the looped arm won on the three thinking suites are ones stock was still thinking on at 24576 tokens; an output cut inside its thinking counts as failed in both arms.
-- So at a fixed budget the looped model passes more (15 won, 3 lost of 120; exact sign test p = 0.0075), and at a budget neither arm reaches the two should score alike, which is what the author's own 65536-token table shows (GPQA level, AIME down one item, LiveCodeBench up).
+- So at a fixed budget the looped model passes more (15 won, 3 lost of 120; exact sign test p = 0.0075), and at a budget neither arm reaches the two should score alike, which is what the release's own 65536-token table shows (GPQA level, AIME down one item, LiveCodeBench up).
 - All tokens generated: 1.33M to 0.95M (-28.6%). The shorter thinking pays for the slower step: the three thinking suites took 2466 s stock and 2320 s looped at 8 requests at a time.
-- HumanEval+ direct has no thinking to shorten and is level. Its counts follow the author's grader, which fails the 20 tasks whose test file is 128 KiB or more; graded in full it is 155 and 154 of 164.
-- Small samples at temperature 1.0, one run an arm: a suite alone settles nothing (each suite's own sign test is at p = 0.125 or more). This build is the 4-bit container, the author's is FP8; stock's scores sit within an item or two of theirs.
+- HumanEval+ direct has no thinking to shorten and is level. Its counts follow the release's grader, which fails the 20 tasks whose test file is 128 KiB or more; graded in full it is 155 and 154 of 164.
+- Small samples at temperature 1.0, one run an arm: a suite alone settles nothing (each suite's own sign test is at p = 0.125 or more). This build is the 4-bit container, the release's is FP8; stock's scores sit within an item or two of theirs.
 
 Open:
-- The full suites at the author's 65536 budget (their headline table), HumanEval+ with thinking, and a second run an arm for the spread.
+- The full suites at the release's 65536 budget (their headline table), HumanEval+ with thinking, and a second run an arm for the spread.
 - Speed: the second core pass alone costs 0.79x; the adapter's kernels (17 mixes, the LoRA sites of 24 layers) and the unfused forms they force take it to 0.63x, which is where to look first.
 - MTP draft acceptance with the adapter (section 6) is not measured apart from the step time.
 
