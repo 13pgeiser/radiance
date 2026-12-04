@@ -4961,7 +4961,7 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
+        "hc_read_e4m3", "hc_read_bf16", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
