@@ -2,9 +2,13 @@
 
 Looped (recurrent) depth runs a band of middle layers twice a token, the second time through a small trained adapter, and reads out through the last layers as usual. The base weights stay as they are; the adapter is a weight sidecar of about 67 MB. Off by default: with `RADIANCE_DS41_LOOP_DEPTH` unset (or 1) the plugin declares and issues the stock program, op for op.
 
+Why: to get the intelligence of DeepSeek's official FP4 weights from a 2-bit container. That release is the model's full precision: DeepSeek publishes no higher-precision version (its routed experts, most of the model, are FP4). On three 32 GB cards with 256 GB of RAM, an IQ2_XXS container (277 GB) fits and a 4-bit one (435 GB as IQ4_NL) does not. The loop costs the 67 MB sidecar and some speed, not memory for bigger weights.
+
+The technique and the adapter come from the adapter's release, not from this port; its authors ran it on vLLM.
+
 Sources (read as data, math reimplemented here, nothing copied):
 - The reference vLLM plugin `jasontitus/mlx-stq-trainer/vllm_loop` (DESIGN.md, `dsv41_loop/math_ops.py`, `plugin.py`).
-- The adapter `sliderforthewin/Looped-DeepSeek-V4.1-Flash` (MIT). Its root is the R5-A step-300 checkpoint; `checkpoints/r5a-000250` is the author's pick for 1.75-bit weights with LoopCD.
+- The adapter `sliderforthewin/Looped-DeepSeek-V4.1-Flash` (MIT). Its root is the R5-A step-300 checkpoint; `checkpoints/r5a-000250` is its authors' pick for 1.75-bit weights with LoopCD. They report LiveCodeBench v6 (33 problems, 32K cap) stock 25 of 33 against looped 28 of 33 on the official FP4 weights, in 27% fewer tokens.
 
 
 ## 1. What runs, per token
@@ -34,7 +38,7 @@ out   = a + tanh(gs_p) * (s_hat - a) + gm_p * delta          gs,gm: [4,5120]
 ```
 If gs == gm == 0 everywhere, out = a bit for bit. Pass slot = min(p, passes-1). (`delta_rms_match` is false for R5-A.)
 
-**LoopCD** (per token, stream): `pushed = s + ω(s - ref);  out = pushed * rms(s)/rms(pushed)`; ref = the previous pass (`prev`, default) or pass 0 (`first`). ω = 0 is the identity. The adapter's author uses ω = 0.3 for very small quants.
+**LoopCD** (per token, stream): `pushed = s + ω(s - ref);  out = pushed * rms(s)/rms(pushed)`; ref = the previous pass (`prev`, default) or pass 0 (`first`). ω = 0 is the identity. The adapter's authors use ω = 0.3 to rescue a 1.75-bit quant.
 
 **LoRA** (rank 16, scale alpha/r = 2.0, A [in,16], B [16,out], fp32 in the adapter): `y += (2.0 * ((x_f32 @ A) @ B)).to(bf16)`. Core layers 24-35: active on passes ≥ 1 only. Coda layers 36-39: active iff T > 1. Eight sites per layer:
 
@@ -129,9 +133,21 @@ On CPU, no model needed:
 - `engine_e2e_test`: an added sidecar entry is served.
 - `ds41_loop_adapter_test` (`slow`): the generated sidecars against numpy sums of the original safetensors. It reads the two sidecars from outside the tree and skips where they are absent.
 
-On three R9700 cards, an IQ4_NL container:
+On three R9700 cards at TP3, an IQ2_XXS container of DeepSeek-V4.1-Flash-1017:
 - Depth 1, and depth 2 with the `--zero` adapter, reproduce stock token for token.
-- LiveCodeBench v6, the author's 33 problems, 32K-token cap: stock 21 of 33; depth 2 with the step-300 adapter 25 of 33; depth 2 with the step-250 adapter and LoopCD ω 0.3, 18 of 33. Most gaps are problems one arm finishes inside the cap and the other does not. One run an arm, so this is a sanity check, not a measurement.
+- LiveCodeBench v6, the release's 33 problems (Medium and Hard), 32K-token cap, temperature 1.0, one request at a time, one run an arm:
+
+| Arm | Passed | Hit the 32K cap | Mean tokens | Wall time |
+|---|---|---|---|---|
+| stock | 21 of 33 | 10 | 20,369 | 20.7 h |
+| depth 2, step-300 adapter | 25 of 33 | 6 | 17,244 (−15%) | 23.0 h |
+| depth 2, step-250 adapter + LoopCD ω 0.3 | 18 of 33 | 13 | 19,829 (−3%) | 25.5 h |
+
+- Shorter thinking: where stock and depth 2 both finish inside the cap (20 problems), depth 2 uses 28% fewer tokens, and 32% fewer on the 17 both solve.
+- That is where the gain comes from. Depth 2 solves 8 problems stock does not, and stock ran out of budget on 7 of them. Stock solves 4 that depth 2 does not, and depth 2 ran out on 3 of those.
+- Each token costs more (the core runs twice), so the 33 problems took 11% longer end to end despite the fewer tokens.
+- Against the official weights: looped IQ2_XXS passes 25 of 33. That is what the release reports for stock on the official FP4 weights, and stock IQ2_XXS passes 21. The runs used different harnesses (the release's stock ran on a hosted provider), so this says the loop closes most or all of the 2-bit gap on this benchmark, not that the two are equal.
+- 33 problems and one run an arm make this a sanity check, not a measurement.
 
 ## 6. Limits and open points
 
@@ -139,4 +155,4 @@ On three R9700 cards, an IQ4_NL container:
 - The Entry matmuls run in bf16 with f32 accumulation; the reference keeps fp32 there.
 - The uneven shared-expert width split at TP4 (768/512/512/512) is mirrored when slicing w1/w3's B and w2's A; the reference pads to 2560 at TP4 (vLLM's layout differs).
 - No reference implementation runs on AMD cards, so correctness rests on the zero-adapter identity, the per-op tests and the benchmark outcome.
-- The adapter is single-author with a small evaluation.
+- The adapter comes from one release with a small evaluation.
