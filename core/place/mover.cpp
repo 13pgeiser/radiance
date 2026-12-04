@@ -428,6 +428,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     return RAD_OK;
 }
 
+bool Mover::shares_compute_stream() { return mover_mode() != MoverMode::Own; }
+
 int Mover::bind_compute_stream(RadStream s, int device) {
     if (!s) return RAD_E_INVAL;
     compute_ = s;

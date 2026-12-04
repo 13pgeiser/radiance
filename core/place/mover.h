@@ -472,6 +472,11 @@ public:
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream
      * waits on; gate the two rather than add a queue. */
     RadStream transfer_stream() const { return mover_; }
+    /* True when RADIANCE_MOVER_SHARE is set (1 or dma): bind_compute_stream then destroys the
+     * mover's own stream and transfer_stream() becomes the compute stream. A subsystem that would
+     * borrow the stream before that bind, and must not issue on the step's stream, takes its own
+     * stream instead; the queue count stays the same, since the mover's is gone. */
+    static bool shares_compute_stream();
 
     ResidencyTable* residency() { return &res_; }
     /* For Tier::Mapped weights, which live in the container mapping the load phase holds: the

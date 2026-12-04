@@ -5307,14 +5307,18 @@ int Engine::configure_kv() {
                     /* Configure on the rank's own device (rad_dev_alloc uses the current one; a
                      * cross-card pointer fails as an opaque device error). The stream is the
                      * mover's: a fourth hardware queue costs an RDNA4 card 65% of its decode
-                     * step (Mover::transfer_stream). */
+                     * step (Mover::transfer_stream). Under RADIANCE_MOVER_SHARE the mover
+                     * destroys its stream when start() binds it to the compute stream, so the
+                     * tier opens its own, in the queue the mover gives up. */
                     RAD_TRY(rad_dev_set(r->device));
                     if (r->tierx.configure(reg_.get(), &r->kv, &T, cg,
                                            max_batch, max_copy, max_chain,
                                            /*leader=*/&r == &ranks_[0],
                                            r->device,
                                            entry_off[(size_t)(&r - &ranks_[0])],
-                                           /*shared=*/r->mover.transfer_stream())
+                                           /*shared=*/Mover::shares_compute_stream()
+                                               ? nullptr
+                                               : r->mover.transfer_stream())
                             != RAD_OK) {
                         all = false;
                         break;
