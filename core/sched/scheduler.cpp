@@ -1087,7 +1087,11 @@ int Scheduler::cancel(uint64_t id) {
 /* ------------------------------------------------------------------ the copy out of a prefill */
 
 void Scheduler::export_end(SchedReq& s) {
-    if (!s.exporting) return;
+    s.export_cursor = -1;
+    if (!s.exporting) {
+        if (s.req && s.req->parcel_out) ++s.export_gen;
+        return;
+    }
     s.exporting = false;
     ++s.export_gen;
     n_exporting_.fetch_sub(1, std::memory_order_acq_rel);
@@ -1098,29 +1102,31 @@ void Scheduler::take_exports(std::vector<ExportDue>* out) {
     std::lock_guard<std::mutex> lk(mu_);
     for (ExportDue& d : exports_) out->push_back(std::move(d));
     exports_.clear();
+    n_export_due_.store(0, std::memory_order_release);
 }
 
-bool Scheduler::export_live_locked(uint64_t id, uint32_t gen) const {
+bool Scheduler::export_live_locked(uint64_t id, uint32_t gen, bool is_final) const {
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return false;
     const SchedReq& s = *reqs_[(size_t)it->second];
-    return s.req && s.exporting && s.export_gen == gen && s.req->state == ReqState::Running;
+    if (!s.req || s.export_gen != gen || s.req->state != ReqState::Running) return false;
+    return is_final ? s.exporting : true;
 }
 
-bool Scheduler::begin_export_locked(uint64_t id, uint32_t gen) {
-    if (!export_live_locked(id, gen)) return false;
+bool Scheduler::begin_export_locked(uint64_t id, uint32_t gen, bool is_final) {
+    if (!export_live_locked(id, gen, is_final)) return false;
     SchedReq& s = *reqs_[(size_t)by_id_.find(id)->second];
     s.export_copy = true;
     return true;
 }
 
-void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced) {
+void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced, bool is_final) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return;
     SchedReq& s = *reqs_[(size_t)it->second];
     if (!s.req) return;
-    if (!export_live_locked(id, gen)) {
+    if (!export_live_locked(id, gen, is_final)) {
         /* Cancelled or failed while the copy was in flight: once the copy has landed or been
          * fenced, release the deferred blocks and slot. Behind a failed fence they stay held. */
         if (fenced && s.export_copy) {
@@ -1131,6 +1137,20 @@ void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced
         return;
     }
     if (fenced) s.export_copy = false;
+    if (!is_final) {
+        /* Intermediate streaming chunk: on success the request keeps prefilling subsequent chunks;
+         * on failure mark the parcel failed and close the prefill request cleanly. */
+        if (status < 0) {
+            if (s.req->parcel_out) {
+                s.req->parcel_out->stream_failed.store(true, std::memory_order_release);
+                s.req->parcel_out->state.store(status, std::memory_order_release);
+            }
+            close_request(s, ReqState::Failed, "handoff", /*defer_free=*/!fenced, /*publish=*/true,
+                          status, "a streamed prefill chunk could not be copied out for the handoff");
+            wake();
+        }
+        return;
+    }
     if (status >= 0) {
         s.req->parcel_out->state.store(KVParcel::Ready, std::memory_order_release);
         close_request(s, ReqState::Finished, "handoff", /*defer_free=*/!fenced);
@@ -3805,22 +3825,45 @@ int Scheduler::commit(StepResult& res) {
             /* The client hung up: the blocks go back now (spec §14). */
             close_request(s, ReqState::Cancelled, "cancelled", carried);
         } else if (r.parcel_out && e.is_prefill) {
-            /* The prompt is computed: from here the request only holds its blocks until the
-             * engine has copied them out (take_exports, finish_export). A chunk short of the
-             * prompt's end changes nothing. */
-            if (r.n_computed >= (int64_t)r.prompt.size() && !s.exporting &&
-                (int64_t)r.prompt.size() != r.parcel_out->n_tokens) {
+            KVParcel& p = *r.parcel_out;
+            const int64_t bt = p.layout.block_tokens;
+            const bool done = r.n_computed >= (int64_t)r.prompt.size();
+            if (done && !s.exporting && (int64_t)r.prompt.size() != p.n_tokens) {
                 /* The parcel was taken for another prefix than the prompt that came with it. */
                 close_request(s, ReqState::Failed, "handoff", carried, true, RAD_E_INVAL,
                               "its parcel is for another prefix than its prompt");
-            } else if (r.n_computed >= (int64_t)r.prompt.size() && !s.exporting) {
+            } else if (done && !s.exporting) {
+                if (s.export_cursor < 0) s.export_cursor = p.first_entry();
                 s.exporting = true;
                 n_exporting_.fetch_add(1, std::memory_order_acq_rel);
                 ExportDue d;
                 d.id = r.id;
                 d.gen = s.export_gen;
                 d.parcel = r.parcel_out;
+                d.from_entry = s.export_cursor;
+                d.to_entry = p.end_entry();
+                d.is_final = true;
+                s.export_cursor = p.end_entry();
                 exports_.push_back(std::move(d));
+                n_export_due_.fetch_add(1, std::memory_order_acq_rel);
+            } else if (!done && !s.exporting && p.p2p_streaming && bt > 0 &&
+                       !p.stream_failed.load(std::memory_order_relaxed)) {
+                /* Intermediate prefill chunk finished: enqueue its newly completed immutable KV
+                 * entries for async P2P streaming while the next prefill chunk computes. */
+                if (s.export_cursor < 0) s.export_cursor = p.first_entry();
+                const int64_t completed_end = std::min(r.n_computed / bt, p.end_entry());
+                if (completed_end > s.export_cursor) {
+                    ExportDue d;
+                    d.id = r.id;
+                    d.gen = s.export_gen;
+                    d.parcel = r.parcel_out;
+                    d.from_entry = s.export_cursor;
+                    d.to_entry = completed_end;
+                    d.is_final = false;
+                    s.export_cursor = completed_end;
+                    exports_.push_back(std::move(d));
+                    n_export_due_.fetch_add(1, std::memory_order_acq_rel);
+                }
             }
         } else if (r.max_tokens > 0 && (int64_t)r.output.size() >= r.max_tokens) {
             r.output.resize((size_t)r.max_tokens);

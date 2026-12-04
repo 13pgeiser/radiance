@@ -280,6 +280,47 @@ int64_t P2PParcelArena::free_slots_count() const {
     return free_count_;
 }
 
+bool P2PStreamSink::push(P2PStreamChunk&& c) {
+    WakeFn wake;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (closed_) {
+            if (c.parcel && c.parcel->p2p_arena && !c.slots.empty())
+                c.parcel->p2p_arena->free_slots(c.slots);
+            c.slots.clear();
+            return false;
+        }
+        queue_.push_back(std::move(c));
+        pending_.store((int64_t)queue_.size(), std::memory_order_release);
+        wake = wake_;
+    }
+    if (wake) wake();
+    return true;
+}
+
+void P2PStreamSink::take_all(std::vector<P2PStreamChunk>* out) {
+    if (!out) return;
+    out->clear();
+    std::lock_guard<std::mutex> lk(mu_);
+    out->swap(queue_);
+    pending_.store(0, std::memory_order_release);
+}
+
+void P2PStreamSink::close() {
+    std::vector<P2PStreamChunk> dropped;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        closed_ = true;
+        dropped.swap(queue_);
+        pending_.store(0, std::memory_order_release);
+    }
+    for (P2PStreamChunk& c : dropped) {
+        if (c.parcel && c.parcel->p2p_arena && !c.slots.empty())
+            c.parcel->p2p_arena->free_slots(c.slots);
+        c.slots.clear();
+    }
+}
+
 KVParcel::~KVParcel() {
     if (pool_) pool_->give_back(*this);
 }
@@ -319,6 +360,7 @@ std::shared_ptr<KVParcel> ParcelPool::take(int64_t first_token, int64_t n_tokens
     p->layout = layout_;
     p->first_token = first_token;
     p->n_tokens = n_tokens;
+    p->tail_first_entry = first_token / bt;
     p->slots.reserve((size_t)n);
     while ((int64_t)p->slots.size() < n) {
         int32_t got = 0;
@@ -357,16 +399,21 @@ std::shared_ptr<KVParcel> ParcelPool::take_p2p(const ParcelLayout& want, int64_t
     if (n == 0 && !snap) return nullptr;
     if (snap && snaps_.full()) return nullptr;
 
+    const bool streaming = want.p2p_stream_sink && want.p2p_arena->capacity_slots() >= 2;
     std::vector<int32_t> p2p_slots;
-    if (n > 0 && !want.p2p_arena->alloc_runs(n, &p2p_slots)) return nullptr;
+    if (!streaming && n > 0 && !want.p2p_arena->alloc_runs(n, &p2p_slots)) return nullptr;
 
     auto p = std::make_shared<KVParcel>();
     p->layout = layout_;
     p->p2p_arena = want.p2p_arena;
+    p->p2p_stream_sink = want.p2p_stream_sink;
     p->p2p_target_layout = want;
-    p->p2p_target_layout.p2p_arena.reset();   /* avoid self-cycle / extra ref */
+    p->p2p_target_layout.p2p_arena.reset();       /* avoid self-cycle / extra ref */
+    p->p2p_target_layout.p2p_stream_sink.reset();
+    p->p2p_streaming = streaming;
     p->first_token = first_token;
     p->n_tokens = n_tokens;
+    p->tail_first_entry = first_token / bt;
     p->slots = std::move(p2p_slots);
     if (snap) {
         p->snap_slot = snaps_.alloc();

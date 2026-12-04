@@ -705,6 +705,8 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     Sink sink(16);
     Request rq;
     rq.prompt.assign(in.tokens.begin(), in.tokens.begin() + at);
+    if (parcel->p2p_streaming)
+        parcel->stream_prompt = std::make_shared<const std::vector<int32_t>>(rq.prompt);
     rq.max_tokens = 1;
     rq.sp.temp = 0.0f;
     /* The prefill end keeps a snapshot where it stopped, so the conversation's next turn resumes

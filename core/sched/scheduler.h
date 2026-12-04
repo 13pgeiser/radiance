@@ -170,6 +170,7 @@ struct SchedReq {
     bool     exporting = false;
     bool     export_copy = false;
     uint32_t export_gen = 0;
+    int64_t  export_cursor = -1;     /* next entry index to stream out (-1 -> parcel.first_entry()) */
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -272,16 +273,21 @@ public:
         uint64_t id = 0;
         uint32_t gen = 0;
         std::shared_ptr<KVParcel> parcel;
+        int64_t  from_entry = 0;     /* inclusive entry index */
+        int64_t  to_entry = 0;       /* exclusive entry index */
+        bool     is_final = true;    /* false for intermediate P2P streaming chunks */
     };
     void take_exports(std::vector<ExportDue>* out);
-    bool export_live_locked(uint64_t id, uint32_t gen) const;
+    bool export_live_locked(uint64_t id, uint32_t gen, bool is_final = true) const;
     /* Under hold(): as export_live_locked, and marks the sequence's blocks and state slots held
      * by an in-flight copy until finish_export() lands (so a concurrent cancel defers freeing them
      * and preemption leaves the sequence alone). */
-    bool begin_export_locked(uint64_t id, uint32_t gen);
-    void finish_export(uint64_t id, uint32_t gen, int status, bool fenced = true);
+    bool begin_export_locked(uint64_t id, uint32_t gen, bool is_final = true);
+    void finish_export(uint64_t id, uint32_t gen, int status, bool fenced = true,
+                       bool is_final = true);
     /* Requests waiting in that state, for the idle loop: it keeps turning while there are any. */
     int  exporting() const { return n_exporting_.load(std::memory_order_acquire); }
+    int  exports_pending() const { return n_export_due_.load(std::memory_order_acquire); }
     /* The prompt tail a prefix hit leaves to be recomputed so a windowed block drafter has
      * context (draft_refill_); 0 when no drafter needs it. Fixed at init. */
     int64_t draft_refill() const { return draft_refill_; }
@@ -860,6 +866,7 @@ private:
      * wait now. */
     std::vector<ExportDue> exports_;
     std::atomic<int> n_exporting_{0};
+    std::atomic<int> n_export_due_{0};
     /* Ends that wait (the copy is done, the blocks were taken, the request closed). */
     void export_end(SchedReq& s);
     /* StepResult's counts for the step being committed: the ids whose prompt it completed, and the

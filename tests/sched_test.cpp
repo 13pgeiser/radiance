@@ -7963,6 +7963,72 @@ TEST(a_prefill_only_request_holds_its_blocks_for_the_copy_out_and_generates_noth
     CHECK_OK(f.sch.reap(id));
 }
 
+TEST(a_streaming_p2p_prefill_emits_intermediate_chunks_while_continuing_prefill) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+
+    auto parcel = parcel_for(512);
+    parcel->p2p_streaming = true;
+    server::Sink sink(16);
+    auto r = f.request(512, 64);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+
+    /* Chunk 1 (tokens 0..256 -> entries 0..16): emits an intermediate ExportDue (is_final=false)
+     * while the request stays running for chunk 2. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    CHECK_EQ(f.sch.find(id)->n_computed, 256);
+    CHECK_EQ(f.sch.exporting(), 0);
+    CHECK_EQ(f.sch.exports_pending(), 1);
+
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK(!due[0].is_final);
+    CHECK_EQ(due[0].from_entry, 0);
+    CHECK_EQ(due[0].to_entry, 16);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/false));
+    }
+
+    /* Chunk 2 (tokens 256..512) MUST be schedulable while chunk 1's copy (export_copy=true) is
+     * actively in flight! */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(12);
+    CHECK_EQ(f.sch.find(id)->n_computed, 512);
+    CHECK_EQ(f.sch.exporting(), 1);
+
+    /* Chunk 1 copy lands -> clears export_copy without closing the request. */
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/false);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK(!sink.done());
+
+    /* Chunk 2 (final, entries 16..32, is_final=true) completes and marks the parcel Ready. */
+    due.clear();
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK(due[0].is_final);
+    CHECK_EQ(due[0].from_entry, 16);
+    CHECK_EQ(due[0].to_entry, 32);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/true));
+    }
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/true);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(parcel->state.load(), (int)KVParcel::Ready);
+    CHECK(sink.done());
+    CHECK_EQ(f.sch.exporting(), 0);
+    CHECK_OK(f.sch.reap(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+}
+
 /* A request that stops waiting for its copy any other way leaves a parcel nobody may read: a
  * cancel marks it so at once and gives the blocks back, and the engine's late report of the copy
  * (which may still have been running) changes nothing, because the wait it began on is over. */

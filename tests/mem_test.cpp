@@ -9625,3 +9625,93 @@ TEST(p2p_parcel_arena_and_take_p2p_fallback) {
     CHECK_EQ(p2p->free_slots_count(), 4);
     CHECK_EQ(pool->stats().in_use_bytes, 0);
 }
+
+TEST(p2p_stream_sink_and_bounded_streaming_parcel) {
+    /* A 4-slot P2P staging arena with a P2PStreamSink accepts a 16-entry (256-token) prompt
+     * without allocating slots upfront: chunks allocate/recycle slots on demand, and closing the
+     * sink automatically returns any undrained chunks' slots to the arena. */
+    auto p2p = std::make_shared<P2PParcelArena>();
+    CHECK_OK(p2p->open({ 0, 0 }, { 256, 256 }, 1024));
+    CHECK_EQ(p2p->capacity_slots(), 4);
+
+    int wakes = 0;
+    auto sink = std::make_shared<P2PStreamSink>([&] { ++wakes; });
+
+    ParcelLayout pre;
+    pre.slot_bytes = 512;
+    pre.block_tokens = 16;
+    pre.snap_bytes = 64;
+    pre.sig = 0x1234;
+    pre.base_sig = 0x5678;
+    pre.container_sig = 0x9999;
+
+    ParcelLayout dec = pre;
+    dec.tp = 2;
+    dec.p2p_arena = p2p;
+    dec.p2p_stream_sink = sink;
+
+    auto pool = std::make_shared<ParcelPool>();
+    CHECK_OK(pool->open(pre, 2048, 2));
+
+    auto p = pool->take_p2p(dec, 0, 256);   /* 16 entries > 4-slot arena! */
+    REQUIRE(p != nullptr);
+    CHECK(p->is_p2p());
+    CHECK(p->p2p_streaming);
+    CHECK_EQ(p->n_entries(), 16);
+    CHECK_EQ(p->first_entry(), 0);
+    CHECK_EQ(p->end_entry(), 16);
+    CHECK_EQ((long long)p->slots.size(), 0);
+    CHECK_EQ(p2p->free_slots_count(), 4);
+    CHECK_EQ(pool->stats().in_use_bytes, 64);
+
+    /* Simulate double-buffered streaming of 2-slot chunks through the 4-slot arena. */
+    auto prompt = std::make_shared<const std::vector<int32_t>>(256, 7);
+    p->stream_prompt = prompt;
+    for (int c = 0; c < 2; ++c) {
+        std::vector<int32_t> s;
+        REQUIRE(p2p->alloc_runs(2, &s));
+        P2PStreamChunk ch;
+        ch.parcel = p;
+        ch.from_entry = c * 2;
+        ch.to_entry = (c + 1) * 2;
+        ch.slots = std::move(s);
+        ch.prompt = prompt;
+        CHECK(sink->push(std::move(ch)));
+    }
+    CHECK(sink->pending());
+    CHECK_EQ(wakes, 2);
+    CHECK_EQ(p2p->free_slots_count(), 0);
+    /* Ring is full until decode drains: backpressure returns false cleanly. */
+    {
+        std::vector<int32_t> bp;
+        CHECK(!p2p->alloc_runs(2, &bp));
+    }
+    std::vector<P2PStreamChunk> got;
+    sink->take_all(&got);
+    CHECK_EQ((long long)got.size(), 2);
+    CHECK(!sink->pending());
+    for (auto& ch : got) p2p->free_slots(ch.slots);
+    got.clear();
+    CHECK_EQ(p2p->free_slots_count(), 4);
+
+    /* Push one chunk and close the sink without draining -> slots must be freed automatically. */
+    {
+        std::vector<int32_t> s;
+        REQUIRE(p2p->alloc_runs(2, &s));
+        P2PStreamChunk ch{ p, 6, 8, std::move(s), prompt };
+        CHECK(sink->push(std::move(ch)));
+        CHECK_EQ(p2p->free_slots_count(), 2);
+        sink->close();
+        CHECK_EQ(p2p->free_slots_count(), 4);
+
+        /* Pushing after close returns false and immediately frees the chunk's slots. */
+        std::vector<int32_t> s2;
+        REQUIRE(p2p->alloc_runs(2, &s2));
+        P2PStreamChunk ch2{ p, 8, 10, std::move(s2), prompt };
+        CHECK(!sink->push(std::move(ch2)));
+        CHECK_EQ(p2p->free_slots_count(), 4);
+    }
+    p.reset();
+    CHECK_EQ(pool->stats().in_use_bytes, 0);
+    CHECK_EQ(pool->stats().parcels, 0);
+}

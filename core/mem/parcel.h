@@ -35,6 +35,7 @@
 namespace rad {
 
 class P2PParcelArena;
+class P2PStreamSink;
 
 /* What fixes the meaning of a parcel's bytes. Two engines whose `geom_matches` holds share the
  * same architecture, vocabulary, tensor-parallel width, cache dtypes, speculation state shape and
@@ -84,7 +85,8 @@ struct ParcelLayout {
     int32_t  tp = 1;
     bool     mixed_quant = false;
     std::vector<int> devices;              /* physical device ordinal per rank */
-    std::shared_ptr<P2PParcelArena> p2p_arena;  /* optional decode-side VRAM staging for P2P push */
+    std::shared_ptr<P2PParcelArena> p2p_arena;      /* optional decode-side VRAM staging for P2P push */
+    std::shared_ptr<P2PStreamSink>  p2p_stream_sink; /* optional decode-side receiver for chunk streaming */
     std::vector<int64_t> rank_ck_off;
     std::vector<int64_t> rank_ck_bytes;
     std::vector<PagedGroup> paged_groups;
@@ -294,6 +296,38 @@ private:
 };
 
 class ParcelPool;
+struct KVParcel;
+
+/* One completed prefill chunk pushed directly into decode VRAM via P2P while prefill continues.
+ * Decode scatters `slots` locally in HBM into its PrefixCache and immediately frees `slots` back
+ * to `parcel->p2p_arena`, keeping VRAM staging bounded for arbitrarily long prompts. */
+struct P2PStreamChunk {
+    std::shared_ptr<KVParcel> parcel;
+    int64_t from_entry = 0;          /* inclusive entry index */
+    int64_t to_entry = 0;            /* exclusive entry index */
+    std::vector<int32_t> slots;      /* to_entry - from_entry slot ids in parcel->p2p_arena */
+    std::shared_ptr<const std::vector<int32_t>> prompt;
+};
+
+/* Thread-safe handoff queue from prefill engine(s) to one decode engine's step loop. */
+class P2PStreamSink {
+public:
+    using WakeFn = std::function<void()>;
+    explicit P2PStreamSink(WakeFn wake) : wake_(std::move(wake)) {}
+    ~P2PStreamSink() { close(); }
+
+    bool push(P2PStreamChunk&& c);
+    void take_all(std::vector<P2PStreamChunk>* out);
+    bool pending() const { return pending_.load(std::memory_order_acquire) > 0; }
+    void close();
+
+private:
+    mutable std::mutex mu_;
+    std::vector<P2PStreamChunk> queue_;
+    std::atomic<int64_t> pending_{0};
+    WakeFn wake_;
+    bool closed_ = false;
+};
 
 struct KVParcel {
     enum : int { Filling = 0, Ready = 1 };   /* state; negative is the error that ended it */
@@ -310,6 +344,7 @@ struct KVParcel {
      * Prefill writes directly into decode VRAM via P2P posted writes (using `p2p_target_layout`
      * when TP=1 -> TP=W slicing on the fly); decode restores locally from HBM. */
     std::shared_ptr<P2PParcelArena> p2p_arena;
+    std::shared_ptr<P2PStreamSink>  p2p_stream_sink;
     ParcelLayout p2p_target_layout;
     bool is_p2p() const { return p2p_arena != nullptr; }
     /* Return any P2P staging slots held directly by this parcel immediately once decode has
@@ -320,20 +355,32 @@ struct KVParcel {
             slots.clear();
         }
     }
+    /* When true, intermediate prefill chunks are allocated on demand from `p2p_arena`, pushed over
+     * P2P while subsequent chunks compute, and drained into decode PrefixCache via `p2p_stream_sink`
+     * (recycling staging slots immediately). Only `[tail_first_entry, end_entry())` stay in `slots`
+     * for final `handoff_import`. */
+    bool p2p_streaming = false;
+    int64_t tail_first_entry = 0;
+    std::shared_ptr<const std::vector<int32_t>> stream_prompt;
+    std::atomic<bool> stream_failed{false};
+    std::atomic<bool> export_failed_counted{false};
+    std::atomic<int64_t> streamed_entries{0};
+    std::atomic<int64_t> streamed_chunks{0};
     /* The prefix ends at `n_tokens`, where the snapshot stands; the blocks are those of
      * [first_token, n_tokens), both whole entries. The consumer says where its own cache stops
      * holding the prompt, so a conversation's next turn carries only what the turn added, not the
      * history both ends already hold. */
     int64_t first_token = 0;
     int64_t n_tokens = 0;
-    /* Slot of entry first_entry() + i in the pool's block arena (or p2p_arena when is_p2p()).
-     * Consecutive where the arena had a run, so a batch crosses the link in one copy per run. */
+    /* Slot of entry tail_first_entry + i in the pool's block arena (or p2p_arena when is_p2p()).
+     * For non-streaming parcels tail_first_entry == first_entry(); for streaming P2P parcels,
+     * entries [first_entry(), tail_first_entry) were already streamed to decode PrefixCache. */
     std::vector<int32_t> slots;
     int32_t snap_slot = -1;          /* in the pool's snapshot arena; -1 with no state to carry */
 
-    int64_t n_entries() const { return (int64_t)slots.size(); }
     int64_t first_entry() const { return layout.block_tokens > 0 ? first_token / layout.block_tokens : 0; }
-    int64_t end_entry() const { return first_entry() + n_entries(); }
+    int64_t end_entry() const { return layout.block_tokens > 0 ? n_tokens / layout.block_tokens : 0; }
+    int64_t n_entries() const { return std::max<int64_t>(0, end_entry() - first_entry()); }
     HostArena* arena() const;        /* the host block arena, or null when is_p2p() */
     void* snapshot() const;          /* snap_bytes of pinned memory, or null */
     int64_t bytes() const { return n_entries() * layout.slot_bytes + (snap_slot >= 0 ? layout.snap_bytes : 0); }

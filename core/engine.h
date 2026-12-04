@@ -318,42 +318,45 @@ private:
     ParcelLayout parcel_layout_;
     std::shared_ptr<ParcelPool> parcel_pool_;
     std::shared_ptr<P2PParcelArena> p2p_parcel_arena_;
+    std::shared_ptr<P2PStreamSink>  p2p_stream_sink_;
     /* What the pool pins: its blocks and a snapshot a parcel (host_pinned_bytes). */
     int64_t handoff_host_bytes_ = 0;
     /* Lazily enabled (pre_dev, dec_dev) peer pairs for direct P2P VRAM handoff. */
     std::mutex p2p_peers_mu_;
     std::vector<std::pair<int, int>> p2p_peers_ok_;
     bool enable_handoff_p2p(const ParcelLayout& want);
-    /* Prefill-only requests whose prompt is computed, oldest first; the front one is copied into
-     * its parcel by the tiers' pump (tier_tick), one at a time as every copy out is. */
+    /* Prefill-only requests (or intermediate streaming chunks) queued for copy out, oldest first;
+     * the front one is copied into its parcel by the tiers' pump (tier_tick). */
     struct Export {
         uint64_t id = 0;
         uint32_t gen = 0;
         std::shared_ptr<KVParcel> parcel;
-        uint64_t t0 = 0;        /* when its prompt's last step was committed */
+        int64_t  from_entry = 0;
+        int64_t  to_entry = 0;
+        bool     is_final = true;
+        std::vector<int32_t> chunk_slots;   /* allocated on demand for p2p_streaming */
+        uint64_t t0 = 0;                    /* when this chunk/prompt step was committed */
+        uint64_t wait_t0 = 0;               /* backpressure wait start if p2p_arena full */
     };
     std::deque<Export> exports_;
     std::vector<Scheduler::ExportDue> export_due_;
-    /* Starts the front export's copy; false when none went out (nothing waits, or the ones that
-     * did were stale or could not be planned and were ended). */
+    /* Starts the front export's copy; false when none went out (nothing waits, backpressure wait,
+     * or the ones that did were stale or could not be planned and were ended). */
     bool export_issue(TierPump& P);
-    /* Under the scheduler's lock: the jobs of one export, every entry of the prefix from the
-     * sequence's own block tables, and its state saved into the parcel on the compute streams.
-     * `*queued` once a stream was given a write into the parcel, whatever is returned. */
+    /* Under the scheduler's lock: the jobs of one export (or streaming chunk), and on the final
+     * chunk its state saved into the parcel on the compute streams. */
     int  export_plan_locked(const Export& x, std::vector<TierJob>* jobs, bool* queued);
     void export_finish(TierPump& P);
-    /* The front export failed with writes into its parcel still queued, on the transfer streams
-     * (a rank's copy) or, with `compute`, on the compute streams too (its snapshot). The parcel's
-     * memory goes back to the pool once its request has ended, so the streams stop first, as
-     * before a failed tier copy's slots go back (report_tier_jobs). Returns false when a stream
-     * did not stop: the parcel stays out of the pool (parcel_kept_) and the sequence's KV blocks
-     * stay held behind the failed fence. */
     bool export_fence(bool compute);
     std::vector<std::shared_ptr<KVParcel>> parcel_kept_;
     /* The decode end, at admission, under the scheduler's lock (installed in restore_fn): what
      * the request's parcel holds and this engine's cache does not becomes cache entries and a
      * snapshot here. Whole or nothing: a prefix handed over in part resumes nowhere. */
     void handoff_import(const Request& req);
+    /* Drain completed intermediate P2P streaming chunks into decode PrefixCache and immediately
+     * recycle their P2P staging slots back to p2p_parcel_arena_. */
+    void drain_stream_imports_locked();
+    void drain_stream_imports();
     /* Parcels whose scatter may still be queued: held until the step that reads them commits, so
      * a request cancelled right after its admission cannot return slots a copy still reads. */
     std::vector<std::shared_ptr<KVParcel>> import_hold_;
@@ -362,6 +365,7 @@ private:
     bool import_mixed_noted_ = false;
     bool import_asym_noted_ = false;
     bool import_p2p_noted_ = false;
+    bool import_stream_noted_ = false;
     std::atomic<bool> take_warned_{false};
     std::atomic<bool> take_mixed_warned_{false};
     std::atomic<bool> take_p2p_noted_{false};
