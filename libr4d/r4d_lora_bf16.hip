@@ -961,9 +961,14 @@ static int z_fan(int64_t base, int64_t S, int64_t M, int64_t tile) {
 /* The split's arrival counters, one block a (device, `t`). They cannot live in the scratch: other
  * ops write the arena between two of ours and the counters must be zero at entry. Each lane's `t`
  * is its own buffer and the lora rows are ordered on their lane (not concurrent), so two launches
- * that could overlap never share a block; the reducer leaves every counter zero. A block too small
- * for a launch is replaced by a larger one and the old one is kept, since a recorded pass may
- * still name it. */
+ * that could overlap never share a block; the reducer leaves every counter zero. `t` is a
+ * transient buffer, at another address on each arena level, so a (device, `t`) is made once a
+ * level, in whichever pass first runs a split there: often a decode pass being recorded, which is
+ * why making one must leave nothing on the stream (shrink_ctr). A block too small for a launch is
+ * replaced by a larger one and the old one is kept, since a recorded pass may still name it; that
+ * keeps its plays right, but the pointer is a kernel argument, so the pass's next audit would
+ * refuse the new one. No model reaches it: n is at most the op's band (rows / 16 * ceil(R / 16)
+ * * 16), under the first block's 4096 for the adapters served. */
 /* Every block made for a (device, t), the current one last; all of them go when the memory `t`
  * lives in is freed (r4d_keyed.h). */
 struct ShrinkBlocks { std::vector<unsigned*> all; int64_t cap = 0; };
@@ -996,16 +1001,32 @@ static void shrink_freed(const char* lo, const char* hi) {
 static unsigned* shrink_ctr(const void* t, int64_t n, RadStream stream) {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return nullptr;
-    std::lock_guard<std::mutex> lk(g_shrink_mu);
-    ShrinkBlocks& b = g_shrink[std::make_pair(dev, static_cast<const char*>(t))];
-    if (!b.all.empty() && b.cap >= n) return b.all.back();
-    int64_t cap = !b.all.empty() ? 2 * b.cap : 4096;
+    (void)stream;
+    const auto key = std::make_pair(dev, static_cast<const char*>(t));
+    int64_t cap = 4096;
+    {
+        std::lock_guard<std::mutex> lk(g_shrink_mu);
+        const ShrinkBlocks& b = g_shrink[key];
+        if (!b.all.empty() && b.cap >= n) return b.all.back();
+        if (!b.all.empty()) cap = 2 * b.cap;
+    }
     while (cap < n) cap *= 2;
     void* p = nullptr;
     if (hipMalloc(&p, (size_t)cap * sizeof(unsigned)) != hipSuccess) return nullptr;
-    /* On the launch's own stream, so the zeros land before the kernel that counts on them. */
-    if (hipMemsetAsync(p, 0, (size_t)cap * sizeof(unsigned), (hipStream_t)stream) != hipSuccess)
+    /* Zeroed before this returns and never on the launch's stream: a stream op here is a record
+     * the first recording of a pass holds and its next issue does not, which the core's audit of a
+     * recorded pass refuses (Ctx::run_pass). As r4d::keyed_block, lock not held while it waits. */
+    if (hipMemset(p, 0, (size_t)cap * sizeof(unsigned)) != hipSuccess ||
+        hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(p);
         return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_shrink_mu);
+    ShrinkBlocks& b = g_shrink[key];
+    if (!b.all.empty() && b.cap >= n) {     /* another launch made this key's block meanwhile */
+        (void)hipFree(p);
+        return b.all.back();
+    }
     b.all.push_back((unsigned*)p);
     b.cap = cap;
     return (unsigned*)p;
