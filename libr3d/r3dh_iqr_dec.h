@@ -50,6 +50,7 @@ struct Ctx {
     const int8_t* tab;      /* the form's table, staged in LDS */
     uint32_t N, nkb;
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
+    bool saddr = false;     /* R3D_T109: unit loads take an SGPR base + a 32-bit VGPR offset */
 };
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 16 of padding. gfx11's
@@ -292,6 +293,10 @@ struct Dec {
                         r.d[4u * G] = *(const uint32_t*)t;
                     }
                 }
+            } else if (c.saddr) {
+                uint32_t o = lane * (LANE_BITS / 8u);   /* 32-bit: the saddr form (R3D_T109) */
+                asm volatile("" : "+v"(o));             /* LICM must not widen it to a 64-bit add */
+                load_dw<ND>(r.d, unit + o, live);
             } else {
                 load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
             }

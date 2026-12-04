@@ -801,6 +801,13 @@ Ctx ctx_of(const Operands& g) {
 template <class F>
 constexpr uint32_t gemv_max() { return F::B <= 3u && F::SC == kRowF32 ? 2u : 1u; }
 
+/* R3D_T109: the decode GEMV's unit loads take an SGPR base plus a 32-bit VGPR offset (the saddr form)
+ * instead of a 64-bit address pair. Unset or 0 = today's code. Read once. */
+inline bool saddr_units() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T109"); return p && p[0] == '1'; }();
+    return on;
+}
+
 /* Target waves a SIMD for the decode GEMV: 384 = 96 CUs x 4 SIMD on the 7900 XTX. The M = 1 K-split
  * is the smallest wave count whose product with the 16-wide tiles reaches that, capped at 16. */
 constexpr uint32_t kGemvWaves = 3u;   /* 12-03 pinned-clock sweep: kw=4 best at N>=5120 (down 76.2 vs 79.0 us at kw=8) */
@@ -819,7 +826,7 @@ inline bool iqr_walk_on() {
 template <class F>
 int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
-    const Ctx c = ctx_of(g);
+    Ctx c = ctx_of(g);
     const int8_t* x = (const int8_t*)g.a->data;
     const float* xs = (const float*)g.as->data;
     uint16_t* y = (uint16_t*)g.y->data;
@@ -841,6 +848,7 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
     const bool walk = kCanWalk && iqr_walk_on() && g.vgpr == 0 && N % 32u == 0u && c.run_tiles % 2u == 0u &&
                       (kwsel == 4u || kwsel == 8u);
     if (M <= gemv_max<F>()) {
+        c.saddr = saddr_units();
 #define R3DH_IQR_WALK(kw_)                                                                        \
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_walk_kernel<F, 1u, kw_, r4dchain>), dim3(N / 32u),            \

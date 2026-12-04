@@ -8,7 +8,10 @@
 #include "r3d.h"
 #include "r3d_args.h"
 #include "r3d_plugin.h"
+#include <cstdlib>
 extern "C" int r3dh_rad_had_quant_act_i8g(const RadArgs*, RadStream);
+/* The fold writing the rotated int8 codes itself (r3dh_gdn_recurrent_update.hip): one launch. */
+extern "C" int r3dh_rad_gdn_conv_recurrent_update_rot(const RadArgs*, RadStream);
 
 namespace {
 
@@ -28,9 +31,18 @@ int64_t gdn_conv_had_scratch_impl(const RadArgs* a)
     return T * H * V * 2;
 }
 
+long long grp_of(const RadArgs* a) { return a ? r3d_geti_or(a, "group", 128) : 0; }
+
 template <bool Tree>
 int gdn_conv_had_impl(const RadArgs* a, RadStream s)
 {
+    /* R3D_T163=1: the fold writes the rotated int8 codes itself, one launch instead of the pair
+     * (the plain step only). Read once (the r3dh_logits_vocab.hip pattern); unset or 0 keeps
+     * today's code path. The fold's epilogue rotates one head's 128 values in a wave (one
+     * workgroup per head), so a 256-wide group -- one scale over two heads -- still needs the
+     * separate quantiser. */
+    static const bool rot = [] { const char* p = std::getenv("R3D_T163"); return p && p[0] && p[0] != '0'; }();
+    const bool fold_rot = !Tree && rot && grp_of(a) == 128;
     constexpr int kLastOpd = Tree ? OPD_HAD_PAR : OPD_HAD_OS;
     if (!a || a->n_t < kLastOpd + 1) return R3D_NO(RAD_E_INVAL);
     const long long grp = r3d_geti_or(a, "group", 128);
@@ -51,7 +63,9 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
 
     RadArgs u = *a;
     u.t = t;
-    u.n_t = Tree ? (OPD_HAD_PAR + 1) : (OPD_HAD_O + 1);
+    /* codes only when the fold writes them itself; otherwise the update writes the bf16 `o` and
+     * nothing else, and the separate quantiser below produces them. */
+    u.n_t = Tree ? (OPD_HAD_PAR + 1) : fold_rot ? (OPD_HAD_OS + 1) : (OPD_HAD_O + 1);
     if (!r3d_p(o) || o->dtype != RAD_BF16) {
         const long long T = r3d_geti_or(a, "q_len", 0);
         const long long H = r3d_geti_or(a, "n_head_v", 0);
@@ -67,6 +81,8 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
         sc.stride[0] = H * V; sc.stride[1] = V; sc.stride[2] = 1;
         t[OPD_HAD_O] = sc;
     }
+
+    if (fold_rot) return r3dh_rad_gdn_conv_recurrent_update_rot(&u, s);
 
     const int rc = Tree ? r3d_rad_gdn_conv_recurrent_update_tree(&u, s)
                         : r3dh_rad_gdn_conv_recurrent_update(&u, s);

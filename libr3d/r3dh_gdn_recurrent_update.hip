@@ -113,7 +113,8 @@ static bool ru_anchor() {
 // interleaved). So the threshold is 0: no launch takes the hint.
 #define RU_NT_MB 0
 
-// `oq_i8` picks the folded quantiser's codes: E4M3 (0) or int8 (1); see the kernel's epilogue.
+// `oq_i8` picks the folded quantiser's codes: E4M3 (0), int8 (1), or rotated int8 (2, the
+// had_quant_act_i8g contract: int8 codes of the 128-wide FWHT of each row); see the epilogue.
 static int ru_update_launch(
     const void* q, const void* k, const void* v, const void* a, const void* b,
     long ab_stride, int ab_is_bf16, const void* A_log, const void* dt_bias, void* state,
@@ -155,8 +156,9 @@ static int ru_update_launch(
        else if (vs == 2) RU_LAUNCH(AB, 0, 2, NTC, ANCC, 0, SDTC);                             \
        else              RU_LAUNCH(AB, 0, 1, NTC, ANCC, 0, SDTC); } while (0)
 #define RU_PICKNM(AB, NTC, ANCC, SDTC)                                                        \
-  do { if (oq_i8) RU_LAUNCH(AB, 2, 1, NTC, ANCC, 0, SDTC);                                    \
-       else       RU_LAUNCH(AB, 1, 1, NTC, ANCC, 0, SDTC); } while (0)
+  do { if (oq_i8 == 2) RU_LAUNCH(AB, 3, 1, NTC, ANCC, 0, SDTC);                              \
+       else if (oq_i8) RU_LAUNCH(AB, 2, 1, NTC, ANCC, 0, SDTC);                               \
+       else            RU_LAUNCH(AB, 1, 1, NTC, ANCC, 0, SDTC); } while (0)
 #define RU_PICKAB(NTC, ANCC, SDTC)                                                            \
   do { if (ab_is_bf16) { if (nm0) RU_PICKNM(1, NTC, ANCC, SDTC);                              \
                          else     RU_PICKV(1, NTC, ANCC, SDTC); }                             \
@@ -290,8 +292,9 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
   const dim3 grid(N, H, 1), blk(RU_V * 2);
 #define RC_LAUNCH(NTC, ANCC, SDTC)                                                            \
-  do { if (oq_i8) RC_LAUNCH_NM(2, NTC, ANCC, SDTC); else RC_LAUNCH_NM(1, NTC, ANCC, SDTC); }    \
-  while (0)
+  do { if (oq_i8 == 2) RC_LAUNCH_NM(3, NTC, ANCC, SDTC);                                      \
+       else if (oq_i8) RC_LAUNCH_NM(2, NTC, ANCC, SDTC);                                      \
+       else            RC_LAUNCH_NM(1, NTC, ANCC, SDTC); } while (0)
 #define RC_LAUNCH_NM(NM, NTC, ANCC, SDTC) \
   do { if (chain) RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, r4dchain); \
        else       RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, HaloUnchained); } while (0)
@@ -439,7 +442,9 @@ enum { OPD_CR_X = 0, OPD_CR_CW, OPD_CR_CB, OPD_CR_CSTATE, OPD_CR_CIDX, OPD_CR_A,
        OPD_CR_ALOG, OPD_CR_DTB, OPD_CR_STATE, OPD_CR_SIDX, OPD_CR_NACC, OPD_CR_CU, OPD_CR_Z,
        OPD_CR_NORMW, OPD_CR_O, OPD_CR_OQ, OPD_CR_OS };
 
-extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s) {
+/* `rot` selects the rotated int8 codes of the out projection (had_quant_act_i8g) when the caller
+ * passed int8 `oq`; 0 keeps the plain fold's own quantiser choice (E4M3 or int8). */
+static int cr_update_main(const RadArgs* a, RadStream s, int rot) {
     if (gdn_dims_ok() != RAD_OK) return R3DH_NO(RAD_E_SHAPE);
     const RadTensor* x     = r3dh_opt(a, OPD_CR_X);
     const RadTensor* cw    = r3dh_opt(a, OPD_CR_CW);
@@ -541,5 +546,17 @@ extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
         os ? (long)r3dh_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0],
         nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
         (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
-        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0, r3dh_geti_or(a, "chain", 0) != 0);
+        oq && oq->dtype == RAD_I8 ? (rot ? 2 : 1) : 0, anc != 0,
+        r3dh_geti_or(a, "chain", 0) != 0);
+}
+
+extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s) {
+    return cr_update_main(a, s, 0);
+}
+
+/* The same fold writing the rotated int8 codes the served 27B's out projection takes, so the
+ * caller needs one launch instead of the update plus had_quant_act_i8g. Operand order is the
+ * plain row's (OPD_CR_*), which is slot for slot the `_had` shim's OPD_HAD_*. */
+extern "C" int r3dh_rad_gdn_conv_recurrent_update_rot(const RadArgs* a, RadStream s) {
+    return cr_update_main(a, s, 1);
 }

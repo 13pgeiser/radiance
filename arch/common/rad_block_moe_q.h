@@ -462,6 +462,11 @@ struct MoeQ {
     rad_op  op_sigmoid_scatter = 0;
     int64_t sigmoid_scatter_rows = 0;
     bool    sigmoid_scatter_gate = false;
+    /* `router_sigmoid_group_topk_scatter` (ticket 154, R3D_T154): the grouped selection, the sort
+     * and the ungated shared arm's gate fill in one launch, M = 1. */
+    rad_op  op_group_scatter = 0;
+    int64_t group_scatter_rows = 0;
+    bool    group_scatter_gate = false;
     /* The rotated re-quantisation of the block input, declared only when `expert_rot` is set and
      * the caller does not already write `w.hr`. */
     rad_op op_hq = 0;
@@ -1917,6 +1922,43 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
 
+    /* A grouped router's selection, sort and gate fill as one op (ticket 154, R3D_T154). Declared
+     * here for the same reason as the block above: it writes `w.sgate` ahead of `op_sgate`'s
+     * declared index, which is safe only with `sgate` out of the sharing pool. M = 1 only; every
+     * other pass falls back to the pair. `scatter_inv` has no fused form. */
+    static const bool t154 = [] { const char* p = std::getenv("R3D_T154"); return p && p[0] != '0'; }();
+    if (t154 && c.sigmoid_router && c.n_group > 1 && !glm_router.masked() && !scatter_inv &&
+        rad_op_declared(b, "router_sigmoid_group_topk_scatter")) {
+        group_scatter_rows = 1;
+        const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine &&
+                          !std::strcmp(g.dtype, "bf16");
+        if (gate && !sgate_concurrent) {
+            fprintf(stderr, "radiance: layer %d: the fused group selection writes the shared gate "
+                            "ahead of its declared writer, which needs `sgate` out of the sharing "
+                            "pool, and it is not\n", l);
+            return RAD_E_STATE;
+        }
+        const RadParam sp[] = {
+            RAD_INT("M", 1), RAD_INT("n_expert", c.n_expert_all), RAD_INT("top_k", c.top_k),
+            RAD_INT("n_group", c.n_group), RAD_INT("topk_group", c.topk_group),
+            RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
+            RAD_STR("dtype", "f32"), RAD_INT("n_local", c.n_expert),
+            RAD_INT("expert_base", c.expert_base), RAD_STR("protect", prot_list),
+        };
+        const int n_sp = (int)(sizeof(sp) / sizeof(sp[0])) - (prot_list ? 0 : 1);
+        op_group_scatter = rad_decl_op(b, "router_sigmoid_group_topk_scatter", sp, n_sp,
+                                       &glm_router.correction, 1);
+        if (op_group_scatter) {
+            const rad_buf rd[1] = { w.logits };
+            rad_buf wr[6] = { w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
+            int n_wr = 5;
+            if (gate) wr[n_wr++] = w.sgate;
+            rad_op_reads (b, op_group_scatter, rd, 1);
+            rad_op_writes(b, op_group_scatter, wr, n_wr);
+        }
+        group_scatter_gate = op_group_scatter && gate;
+    }
+
     if (g.world > 1 && !c.no_reduce) {
         const auto all_reduce = [&](const char* dtype, rad_buf buffer) {
             return decl_all_reduce(b, g, buffer, g.n_embd, g.max_tok, dtype);
@@ -2033,8 +2075,15 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
-    if (sfused) {
-        glm_router.project(c_, r0, rows, r0);
+    const bool gfused = op_group_scatter && rows <= group_scatter_rows;
+    if (gfused || sfused) glm_router.project(c_, r0, rows, r0);
+    if (gfused) {
+        RAD_ISSUE_N(c_, op_group_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
+                    RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
+                    brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows * k),
+                    brows(w.eoff, ne + 1), ecnt,
+                    group_scatter_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE);
+    } else if (sfused) {
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
                     brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows * k),
@@ -2059,7 +2108,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
-    if (rfused || sfused) {
+    if (rfused || sfused || gfused) {
         /* the fused router wrote all five */
     } else if (op_topk_scatter && rows <= topk_scatter_rows) {
         RAD_ISSUE_N(c_, op_topk_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -2101,7 +2150,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
     if (sh_first)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate) ||
+                      (gfused && group_scatter_gate));
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
@@ -2146,7 +2196,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     }
     if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate) ||
+                      (gfused && group_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!(gated_rows && rows <= gated_rows))
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* ticket 148 skips it */
