@@ -62,6 +62,20 @@ struct Lv { uint32_t v[4]; };
 __device__ __forceinline__ const uint8_t* tab_at(const void* const* t, uint64_t s0, uint32_t i) {
     return s0 == 0 ? (const uint8_t*)t[i] : (const uint8_t*)t + (size_t)i * s0;
 }
+/* Ticket 159: a packed-plane element through an address-space-1 pointer, the form of
+ * r3dh_moe_gemm_q.hip:152-157. It lowers to global_load_* with no generic-address translation and
+ * does not count on the LDS wait counter, which a flat load does (r3dh_moe_gemm_q.hip:152-155).
+ * GL = false is today's load, statement for statement. */
+template <bool GL>
+__device__ __forceinline__ uint32_t ld32(const uint32_t* p) {
+    if constexpr (GL) return *(const __attribute__((address_space(1))) uint32_t*)p;
+    else return *p;
+}
+template <bool GL>
+__device__ __forceinline__ uint32_t ldu16(const uint16_t* p) {
+    if constexpr (GL) return *(const __attribute__((address_space(1))) uint16_t*)p;
+    else return *p;
+}
 /* Field by field: indexing a Cls[2] by the expert's parity would put both in scratch. */
 __device__ __forceinline__ Cls pick(const Cls& c0, const Cls& c1, uint32_t ex) {
     const bool o = (ex & 1u) != 0u;
@@ -154,7 +168,7 @@ __device__ __forceinline__ void levels(uint32_t nib, const Lv& t, h2& l01, h2& l
 
 /* Block (x, y): columns 128x.., sorted row y, which serves only where it opens its expert's
  * run; the block at y == live zeroes the rows past the live ones. */
-template <bool GATED, uint32_t WV>
+template <bool GATED, uint32_t WV, bool GL = false>
 __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, const Cls& c1,
                                                const Lv& lv) {
     __shared__ __attribute__((aligned(16))) int8_t sa[kRows * kMaxK];
@@ -207,12 +221,21 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
     const uint32_t nkb = K / 128u;
     auto fetch = [&](uint32_t kb, uint32_t (&d)[16]) {
 #pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) d[q] = *(const uint32_t*)(wl + (size_t)q * c.w_ld + kb * 64u);
+        for (uint32_t q = 0; q < 16; ++q)
+            d[q] = ld32<GL>((const uint32_t*)(wl + (size_t)q * c.w_ld + kb * 64u));
     };
     /* the scales' E4M3 times kW4G64Scale * kMoeF16Fix (2^-13 * 2^16), as the WMMA form folds */
     auto scale = [&](uint32_t kb, float& w0, float& w1) {
-        w0 = r3dh_fp8::e4m3(sl[2u * kb]) * 8.0f;
-        w1 = r3dh_fp8::e4m3(sl[2u * kb + 1u]) * 8.0f;
+        if constexpr (GL) {
+            /* the two E4M3 group scales as one 16-bit read (little-endian: low byte first), the
+             * single flat_load_d16_b16 the compiler already merges the old pair into */
+            const uint32_t sb = ldu16<GL>((const uint16_t*)(sl + 2u * kb));
+            w0 = r3dh_fp8::e4m3(sb & 0xFFu) * 8.0f;
+            w1 = r3dh_fp8::e4m3(sb >> 8) * 8.0f;
+        } else {
+            w0 = r3dh_fp8::e4m3(sl[2u * kb]) * 8.0f;
+            w1 = r3dh_fp8::e4m3(sl[2u * kb + 1u]) * 8.0f;
+        }
     };
     float acc[kRows];
 #pragma unroll
@@ -290,10 +313,10 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
     }
 }
 
-template <class CH, bool GATED, uint32_t WV>
+template <class CH, bool GATED, uint32_t WV, bool GL = false>
 __global__ __launch_bounds__(WV * kWave) void moe_w4nl_gemv_kernel(Route R, Cls c0, Cls c1, Lv lv) {
     if (CH::on) r3dh_chain_wait();
-    w4nl_gemv_body<GATED, WV>(R, c0, c1, lv);
+    w4nl_gemv_body<GATED, WV, GL>(R, c0, c1, lv);
     if (CH::on) r3dh_chain_done();
 }
 
@@ -438,14 +461,22 @@ int r3dh_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
     const uint32_t wv = t150 == 64 ? 4u : t150 == 32 ? 2u : kWaves;
     const dim3 grid((unsigned)((N + 16 * wv - 1) / (16 * wv)), (unsigned)T), block(wv * kWave);
     int rc;
-    #define R3DH_MOE_GEMV_GO(wv_, ch_)                                                             \
-        R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<ch_, false, wv_>), grid, block, 0, R, cl[0], cl[1], lv)
+    /* R3D_T159 (ticket 159): the weight codes and scales through global-space pointers. Unset or 0
+     * is today's generic load path. Read once (the shape of r3dh_logits_vocab.hip:584). */
+    static const bool t159 = [] {
+        const char* p = std::getenv("R3D_T159");
+        return p && p[0] && p[0] != '0';
+    }();
+    #define R3DH_MOE_GEMV_GO(wv_, ch_, gl_)                                                        \
+        R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<ch_, false, wv_, gl_>), grid, block, 0, R, cl[0], cl[1], lv)
+    #define R3DH_MOE_GEMV_WV(ch_, gl_)                                                             \
+        (wv == 4u ? R3DH_MOE_GEMV_GO(4u, ch_, gl_)                                                 \
+         : wv == 2u ? R3DH_MOE_GEMV_GO(2u, ch_, gl_) : R3DH_MOE_GEMV_GO(8u, ch_, gl_))
     if (chain)
-        rc = wv == 4u ? R3DH_MOE_GEMV_GO(4u, r4dchain)
-           : wv == 2u ? R3DH_MOE_GEMV_GO(2u, r4dchain) : R3DH_MOE_GEMV_GO(8u, r4dchain);
+        rc = t159 ? R3DH_MOE_GEMV_WV(r4dchain, true) : R3DH_MOE_GEMV_WV(r4dchain, false);
     else
-        rc = wv == 4u ? R3DH_MOE_GEMV_GO(4u, HaloUnchained)
-           : wv == 2u ? R3DH_MOE_GEMV_GO(2u, HaloUnchained) : R3DH_MOE_GEMV_GO(8u, HaloUnchained);
+        rc = t159 ? R3DH_MOE_GEMV_WV(HaloUnchained, true) : R3DH_MOE_GEMV_WV(HaloUnchained, false);
+    #undef R3DH_MOE_GEMV_WV
     #undef R3DH_MOE_GEMV_GO
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
