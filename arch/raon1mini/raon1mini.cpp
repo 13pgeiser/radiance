@@ -14,7 +14,7 @@
  *   rad_block_mlp_q.h       MlpQ              the lead layer's dense SiTU MLP
  *   rad_block_moe_q.h       MoeQ              the 24 routed layers, sigmoid router, 1 shared
  *
- * This plugin serves the released checkpoint in three containers. As a plain bf16 container
+ * This plugin serves the released checkpoint in four containers. As a plain bf16 container
  * (the release's own numbers, the baseline the quantised containers are measured against): the
  * bf16 recipe (data/recipes/raon-1-mini-bf16.recipe) casts the routed experts out of the
  * release's MXFP8 -- exact, an e4m3 code at an e8m0 power-of-two scale is a bf16 number -- and
@@ -34,6 +34,14 @@
  * there -- GateQuant has no quantised SiTU form, the codes feed the down GEMM -- so the caps
  * (4.0 / 25.0) live where the product stays the bf16 plane: the lead layer's dense MLP and the
  * shared expert, which keep them in every container, their down projections reading the plane.
+ * As the IQR-V4 EXPERTS container (raon-1-mini-experts-iqr-v4.recipe) the same 1152-padded
+ * checkpoint stores the experts' gate|up and down projections as the computed trellis of the
+ * same rotated-int8 grid -- a tail-biting 2^16-state trellis down each column, four bits a
+ * weight under one f32 scale a row and one a 128-K block (the `trellis.mad` constants plane,
+ * rad_block_moe_q.h's format 11) -- fitted by GPTQ against the calibration Hessians. The block
+ * decodes the trellis where the grouped GEMM reads it (moe_gemm_q, libr4d's moe_gemm_iqr), at
+ * i8a8h over the same rotated int8 activations as the IQ8_R container: the wire's `hr` and
+ * `eff` int8 pairs serve both, and nothing in the step changes.
  *
  * This file declares the buffers the blocks share, places the blocks and issues the step's
  * order. Declaration order is liveness (the buffer plan takes lifetimes from it) and the issue
@@ -292,9 +300,10 @@ static int buffers(RadBuilder* b, Model* m) {
      * block's producers write into the planes this declares -- the gated quantiser the product
      * (gated_had_quant_i8g where a loaded library resolves it, the silu_mul + had_quant_act_i8g
      * chain otherwise), its own had_quant_act_i8g the experts' input, from the norm's bf16 row.
-     * Declared only when the probe saw the rotated int8 experts; the bf16 container's wire is
-     * the one it always was. */
-    if (m->moe_src[1].cfg.expert_i8) {
+     * Both the IQ8_R grid and the IQR-V4 computed trellis serve i8a8h over the same rotated int8
+     * activations, so the pairs are declared for either; the bf16 container's wire is the one it
+     * always was. */
+    if (m->moe_src[1].cfg.expert_i8 || m->moe_src[1].cfg.expert_iqr) {
         mw.eff.q8 = decl_b(b, nm.f("expert_ff.q8"), RAD_I8, { T * kTopK, m->exp_ff });
         mw.eff.s8 = decl_b(b, nm.f("expert_ff.s8"), RAD_F32, { T * kTopK, scale_groups(m->exp_ff) });
         mw.eff.q8_fed = mw.eff.q8_rot = true;
@@ -452,7 +461,7 @@ static int layer(RadBuilder* b, Model* m, int l) {
          * block's own had_quant_act_i8g over the norm's row) and `eff`'s codes, which the block's
          * gated quantiser writes (gated_had_quant_i8g where a loaded library resolves it, the
          * silu_mul + had_quant_act_i8g chain otherwise) -- declared by this file when the probe
-         * saw the rotated int8 experts. */
+         * saw an IQR expert, the IQ8_R grid or the computed trellis. */
         RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m->mw, m->moe_src[l], false, false));
     }
     return RAD_OK;

@@ -17236,3 +17236,89 @@ TEST(raon1mini_serves_the_routed_experts_at_rotated_int8) {
      * the dense one. */
     CHECK_EQ(count_op(b, "situ_mul"), 25);
 }
+
+/* data/recipes/raon-1-mini-experts-iqr-v4.recipe's encodings: the routed experts' gate|up and
+ * down projections as IQR-V4 -- the computed trellis of the same rotated-int8 grid (u4 codes of a
+ * tail-biting 2^16-state trellis, the trellis.mad constants, one f32 scale a row times one a
+ * 128-K block, fwht128; rad_block_moe_q.h's format 11), the trunk, the dense MLP and the shared
+ * expert plain bf16 as the checkpoint stores them. The trellis serves i8a8h over the same rotated
+ * int8 activations as the IQ8_R container, so the wire's hr and eff int8 pairs are declared for
+ * it too; the down projection reads K = the container's padded width, a whole number of the
+ * GEMM's 128 activation scale groups, so the 1152 pad the IQ8_R recipe needs is the one this
+ * takes (the kernel's K bound is a_group, the 128 the block passes, not 256). */
+TEST(raon1mini_serves_the_routed_experts_as_iqr_v4_trellis) {
+    RadModelMeta meta = raon1_meta();
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;          /* tcq_rows: a run of 128 weight rows */
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&tq));
+    RadBuilder b;
+    b.encs = { { "ffn_gate_up_exps", tq },  /* the declared per-expert names */
+               { "ffn_down_exps", tq },
+               { "moe.experts", tq },       /* the checkpoint names: layer 1's down's width */
+               { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    const auto& m = *raon1mini::models[0];
+    const auto& moe = m.layers[1].moe;
+    CHECK_EQ(moe.c.expert_iqr, 1);
+    CHECK_EQ(moe.c.expert_i8, 0);
+    CHECK_EQ(moe.c.expert_bf16, 0);
+    CHECK_EQ(moe.c.expert_rot, 1);
+    CHECK_EQ(moe.c.n_ff_exp, 1152);     /* the container's padded width, served */
+    CHECK_EQ(moe.c.n_ff_shared, 1088);  /* the shared expert is unpadded */
+    /* The capped SiTU stays where the product is bf16: the shared expert keeps it in every
+     * container, the routed experts run plain SiLU into their rotated codes. */
+    CHECK_EQ(moe.c.situ, 0);
+    CHECK_EQ(moe.c.shared_situ, 1);
+    /* The experts' input and the gated product's rotated codes, one pair shared by the layers,
+     * declared for the trellis arm as for the IQ8_R one. */
+    const rad_buf hq = (rad_buf)buf_named(b, "moe_hr.q8");
+    const rad_buf fq = (rad_buf)buf_named(b, "expert_ff.q8");
+    REQUIRE(hq != 0);
+    REQUIRE(fq != 0);
+    int gu = 0, dn = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(&o, "a_group"), (int)128);
+        const bool token = pstr(&o, "a_order") == "token";
+        CHECK(in(o.reads, token ? hq : fq));
+        (token ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 24);
+    CHECK_EQ(dn, 24);
+    /* The codes' view at the stored width with the trellis's constants, the scale's f32 at the
+     * weight's extents: one per expert per projection per layer (24 layers x 128 experts x 2). */
+    int codes = 0, scales = 0;
+    for (const RecWeight& w : b.weights) {
+        if (!w.d.planes) continue;
+        if (std::string(w.d.planes) == "codes,trellis,trellis.mad") {
+            CHECK(w.name.find("_exps.") != std::string::npos);
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_U4);   /* the stored width, not a promoted one */
+            ++codes;
+        } else if (std::string(w.d.planes) == "scale,scale.col") {
+            CHECK(w.name.size() > 6 && w.name.compare(w.name.size() - 6, 6, ".scale") == 0);
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_F32);
+            ++scales;
+        }
+    }
+    CHECK_EQ(codes, 24 * 128 * 2);
+    CHECK_EQ(scales, codes);
+    /* The routed arm's input, the block's own rotated quantiser over the norm's row; and the
+     * gated product, fused in the fake. One each, a layer -- the same producers as the IQ8_R
+     * container, since the trellis reads the same rotated int8 activations. */
+    CHECK_EQ(count_op(b, "had_quant_act_i8g"), 24);
+    CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 24);
+    /* The shared expert's product stays bf16 behind its capped SiTU: one situ_mul a layer, plus
+     * the dense one. */
+    CHECK_EQ(count_op(b, "situ_mul"), 25);
+}
