@@ -82,16 +82,24 @@ one: the 31B's is 409 MiB at two ranks, so 8192 MiB and 16 sequences pin 20.8 Gi
 counts all of it in what it reports as pinned (`Engine::host_pinned_bytes`) and in the host room
 its tables are placed against at bring-up.
 
-Two engines exchange parcels only when their **layouts** are equal (`ParcelLayout`): slot and
-snapshot sizes and a signature over the architecture, dimensions, vocabulary, resolved rotary
-scaling, tensor-parallel width, each rank's window in a slot, each cached group's fragment on each
-rank, both cache dtypes, and the stateful/windowed checkpoint layout. By default the container's path and name must also match; with
+Two engines exchange parcels when their **layouts** match (`ParcelLayout::matches`). In the symmetric
+case their slot and snapshot sizes and full layout signature are equal (covering architecture,
+dimensions, vocabulary, resolved rotary scaling, tensor-parallel width, each rank's window in a slot,
+each cached group's fragment on each rank, both cache dtypes, and the stateful/windowed checkpoint
+layout). Asymmetric **`TP=1` prefill → `TP=W` decode** is also supported (`ParcelLayout::can_slice_to`):
+when the TP-invariant base signature matches and every paged, recurrent, windowed, and conv group's
+decode shards partition the `TP=1` prefill layout (including multi-part stacked `[Q|K|V]` depthwise-conv
+channels and `conv_slots_pre <= conv_slots_dec` zero-padding when the decode end enables more
+speculative lookahead slots), each decode rank scatters only its head/channel slice via 2D strided
+device copies (`TierExec::SliceMap`) and slices the checkpoint snapshot into its own per-rank store
+(`slice_parcel_snapshot`). By default the container's path and name must also match; with
 `--handoff-mixed-quant` (`handoff-mixed-quant: true` on the decode end), two distinct containers of
-the same base model can pair (disaggregated quantization — e.g. `IQ8R` prefill on R9700 feeding
-rotated `i4`/`i3` or `IQ3R-V4` decode on MI60). Incompatible geometry, vocabulary or cache dtypes
-are still refused before the prefill end computes anything. Note that in multi-turn conversations
-under mixed quantization, each end caches its own computed tokens (§3.4), so a later turn's prefill
-computes previous assistant turns through the prefill weights rather than the decode weights.
+the same base model can pair (disaggregated quantization — e.g. `1× R9700 IQ8R` prefill feeding
+`2× MI60` rotated `i4`/`i3` or `IQ3R-V4` decode). Incompatible geometry, vocabulary, layer counts (e.g.
+an MTP shared-KV decode container paired with a non-MTP prefill container), or cache dtypes are still
+refused before the prefill end computes anything. Note that in multi-turn conversations under mixed
+quantization, each end caches its own computed tokens (§3.4), so a later turn's prefill computes
+previous assistant turns through the prefill weights rather than the decode weights.
 
 ### 3.2 The prefill end
 

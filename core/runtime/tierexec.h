@@ -118,8 +118,21 @@ public:
      * leader chooses every block first, recalling the loan for the whole chain at once; a chain
      * the pool cannot hold is cut where the reservation ran out and the rest left unstarted.
      * `ok[i]` is whether job i was fully enqueued on this rank. */
+    /* Asymmetric TP handoff (TP=1 prefill -> TP=W decode): maps each cached group of this rank
+     * into its head slice inside the producer's TP=1 host slot. Null on the normal same-TP path. */
+    struct SliceMap {
+        int64_t pre_slot_bytes = 0;
+        struct Group {
+            int64_t pre_group_off = 0;
+            int64_t pre_layer_bytes = 0;
+            int64_t slice_off = 0;
+        };
+        std::vector<Group> groups;       /* parallel to TierExec's cached groups (gi_) */
+    };
+
     int  issue_restore(std::vector<TierJob>& jobs, RadStream compute, std::vector<char>* ok,
-                       HostArena* from = nullptr, bool reserved = false);
+                       HostArena* from = nullptr, bool reserved = false,
+                       const SliceMap* slice = nullptr);
     /* Leader only: the block ids of a restore, chosen and reserved ahead of issue_restore, which
      * is then told `reserved` and takes the jobs as they stand (the ones past a cut carry no
      * ids). With the ids in hand every rank's enqueue is independent of the others, and a caller
@@ -211,7 +224,7 @@ private:
      * `first` of `order`. To host when `out` (the replicated window from the leader only), from
      * host otherwise. */
     int  copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out,
-                   const HostArena& arena);
+                   const HostArena& arena, const SliceMap* slice = nullptr);
     /* Whether this rank gathers group `gi` for a copy out: its own groups always, a replicated
      * one as the leader or to verify. */
     bool gathers(const GroupInfo& gi) const {

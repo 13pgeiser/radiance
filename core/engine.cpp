@@ -3120,7 +3120,7 @@ std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tok
     if (!parcel_pool_ || !parcel_layout_.valid()) return nullptr;
     if (!parcel_layout_.matches(want, want.mixed_quant)) {
         hand_.import_refused.fetch_add(1);
-        if (parcel_layout_.geom_matches(want)) {
+        if (parcel_layout_.compatible_with(want)) {
             if (!take_mixed_warned_.exchange(true)) {
                 RAD_WARN("handoff: the prefill and decode ends serve different containers with the "
                          "same architecture, vocabulary and KV/state layout; set --handoff-mixed-quant "
@@ -3130,12 +3130,14 @@ std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tok
             }
         } else if (!take_warned_.exchange(true)) {
             RAD_WARN("handoff: a decode end asked for a parcel of another layout than this "
-                     "prefill end's (%s a slot for %lld tokens and %s of state, here %s, %lld "
-                     "and %s): the two ends must match on architecture, vocabulary, --tp, "
-                     "cache dtypes, rotary scaling and state layout. Its prompts are computed "
-                     "on the decode end. Said once.",
+                     "prefill end's (TP=%d %s a slot for %lld tokens and %s of state, here TP=%d "
+                     "%s, %lld and %s): the two ends must match on architecture, vocabulary, "
+                     "cache dtypes, rotary scaling and state layout (same --tp, or TP=1 prefill "
+                     "-> TP=N decode). Its prompts are computed on the decode end. Said once.",
+                     (int)want.tp,
                      humanb(want.slot_bytes).c_str(), (long long)want.block_tokens,
                      humanb(want.snap_bytes).c_str(),
+                     (int)parcel_layout_.tp,
                      humanb(parcel_layout_.slot_bytes).c_str(),
                      (long long)parcel_layout_.block_tokens,
                      humanb(parcel_layout_.snap_bytes).c_str());
@@ -3339,17 +3341,20 @@ void Engine::handoff_import(const Request& req) {
     Rank& lead = *ranks_[0];
     PrefixCache& pc = lead.prefix;
     if (!lead.tierx.enabled() || !pc.enabled() ||
-        !parcel_layout_.matches(p.layout, cfg_.handoff_mixed_quant) || !p.arena()) {
+        !p.layout.matches(parcel_layout_, cfg_.handoff_mixed_quant) || !p.arena()) {
         hand_.import_refused.fetch_add(1);
         if (!import_warned_) {
             import_warned_ = true;
             RAD_WARN("handoff: a parcel of another layout than this engine's was not taken in "
-                     "(%s a slot for %lld tokens and %s of state, here %s, %lld and %s): the two "
-                     "ends must match on architecture, vocabulary, --tp, cache dtypes and "
-                     "speculation (and serve the same container unless --handoff-mixed-quant is "
-                     "set). Its prompt is computed here. Said once.",
+                     "(TP=%d %s a slot for %lld tokens and %s of state, here TP=%d %s, %lld and "
+                     "%s): the two ends must match on architecture, vocabulary, cache dtypes and "
+                     "state layout (same --tp, or TP=1 prefill -> TP=N decode, and the same "
+                     "container unless --handoff-mixed-quant is set). Its prompt is computed here. "
+                     "Said once.",
+                     (int)p.layout.tp,
                      humanb(p.layout.slot_bytes).c_str(), (long long)p.layout.block_tokens,
                      humanb(p.layout.snap_bytes).c_str(),
+                     (int)parcel_layout_.tp,
                      humanb(parcel_layout_.slot_bytes).c_str(),
                      (long long)parcel_layout_.block_tokens,
                      humanb(parcel_layout_.snap_bytes).c_str());
@@ -3360,6 +3365,14 @@ void Engine::handoff_import(const Request& req) {
         import_mixed_noted_ = true;
         RAD_INFO("handoff: disaggregated quantization active -- taking prefixes from another "
                  "container with matching architecture, vocabulary and KV/state layout");
+    }
+    if (!p.layout.geom_matches(parcel_layout_) && !import_asym_noted_) {
+        import_asym_noted_ = true;
+        RAD_INFO("handoff: asymmetric parcel slicing active (TP=%d prefill -> TP=%d decode, "
+                 "slot %s -> %s, snap %s -> %s)",
+                 (int)p.layout.tp, (int)parcel_layout_.tp,
+                 humanb(p.layout.slot_bytes).c_str(), humanb(parcel_layout_.slot_bytes).c_str(),
+                 humanb(p.layout.snap_bytes).c_str(), humanb(parcel_layout_.snap_bytes).c_str());
     }
     /* The chain is keyed by the tokens and by whatever else changes what a block holds (an
      * adapter, a control vector, a picture). The prefill end computed plain text. */
@@ -3380,7 +3393,8 @@ void Engine::handoff_import(const Request& req) {
     }
     const BlockHash key = pc.prefix_key(req.prompt, kNoMedia, p.n_tokens);
     const bool want_snap = p.has_snapshot && p.snapshot() && ck_store_.enabled() &&
-                           ck_store_.slot_bytes() == p.layout.snap_bytes && !pc.has_checkpoint(key);
+                           ck_store_.slot_bytes() == parcel_layout_.snap_bytes &&
+                           !pc.has_checkpoint(key);
     if (at.empty() && !want_snap) return;          /* this engine already holds all of it */
 
     /* Room, first as a restore makes it: entries with a landed host copy leave VRAM, then pending
@@ -3485,19 +3499,36 @@ void Engine::handoff_import(const Request& req) {
          * R9700s, 907 entries of the 31B: about 65 ms of a 98 ms import). A follower works on
          * its own copy of the jobs, since the leader's pass edits them (a cut, the started
          * marks); what is kept afterwards is the leader's. */
+        std::vector<TierExec::SliceMap> slices;
+        if (p.layout.tp != parcel_layout_.tp) {
+            slices.resize(ranks_.size());
+            for (size_t r = 0; r < ranks_.size(); ++r) {
+                slices[r].pre_slot_bytes = p.layout.slot_bytes;
+                slices[r].groups.resize(parcel_layout_.paged_groups.size());
+                for (size_t gi = 0; gi < parcel_layout_.paged_groups.size(); ++gi) {
+                    const ParcelLayout::PagedGroup& pg = p.layout.paged_groups[gi];
+                    const ParcelLayout::PagedGroup& dg = parcel_layout_.paged_groups[gi];
+                    slices[r].groups[gi].pre_group_off   = pg.pre_group_off;
+                    slices[r].groups[gi].pre_layer_bytes = pg.total_layer_bytes;
+                    slices[r].groups[gi].slice_off       = dg.rank_layer_off[r];
+                }
+            }
+        }
         std::vector<std::vector<char>> mine(ranks_.size());
         std::vector<std::vector<TierJob>> theirs(ranks_.size());
         std::vector<std::thread> side;
         for (size_t i = 1; i < ranks_.size(); ++i) {
             theirs[i] = jobs;
-            side.emplace_back([this, i, &theirs, &mine, &p] {
+            const TierExec::SliceMap* sm = slices.empty() ? nullptr : &slices[i];
+            side.emplace_back([this, i, &theirs, &mine, &p, sm] {
                 EngineScope es(owner_, cfg_.served_model_name.c_str());
                 (void)ranks_[i]->tierx.issue_restore(theirs[i], ranks_[i]->ctx.stream(), &mine[i],
-                                                     p.arena(), /*reserved=*/true);
+                                                     p.arena(), /*reserved=*/true, sm);
             });
         }
         (void)lead.tierx.issue_restore(jobs, lead.ctx.stream(), &mine[0], p.arena(),
-                                       /*reserved=*/true);
+                                       /*reserved=*/true,
+                                       slices.empty() ? nullptr : &slices[0]);
         for (std::thread& t : side) t.join();
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
         std::vector<char> ok(jobs.size(), 1);
@@ -3523,21 +3554,26 @@ void Engine::handoff_import(const Request& req) {
         const int64_t took = pc.import_entries(req.prompt, kNoMedia, at, blocks);
         p.imported_entries = took;
         hand_.import_entries.fetch_add(took);
-        hand_.import_bytes.fetch_add(took * p.layout.slot_bytes);
+        hand_.import_bytes.fetch_add(took * parcel_layout_.slot_bytes);
     }
 
     /* The state at the prefix's end, into a slot of this engine's store: the bytes are a store
      * slot's already (KVManager::checkpoint_save_to), every rank's shard where this engine's
-     * restore reads it. Without every entry in front of it no hit reaches it. */
+     * restore reads it (or sliced/adapted from a TP=1 / narrower-conv-window parcel). Without
+     * every entry in front of it no hit reaches it. */
     const uint64_t t_snap = rad_mono_ns();
     bool snapped = false;
     if (want_snap && whole) {
         int32_t slot = -1;
         if (pc_iface_->reserve_checkpoint(req, p.n_tokens, &slot) == RAD_OK && slot >= 0 &&
             ck_store_.at(slot)) {
-            copy_wide(ck_store_.at(slot), p.snapshot(), (size_t)p.layout.snap_bytes);
+            if (p.layout.geom_matches(parcel_layout_)) {
+                copy_wide(ck_store_.at(slot), p.snapshot(), (size_t)p.layout.snap_bytes);
+            } else {
+                slice_parcel_snapshot(ck_store_.at(slot), parcel_layout_, p.snapshot(), p.layout);
+            }
             pc_iface_->commit_checkpoint(req, p.n_tokens);
-            hand_.import_bytes.fetch_add(p.layout.snap_bytes);
+            hand_.import_bytes.fetch_add(parcel_layout_.snap_bytes);
             snapped = true;
         }
     }

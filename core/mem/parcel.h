@@ -40,20 +40,171 @@ namespace rad {
  * and model name); matching across different containers (disaggregated quantization) requires
  * explicit opt-in (`mixed_quant` / --handoff-mixed-quant). */
 struct ParcelLayout {
+    /* Per-group logical layout for asymmetric TP slicing (TP=1 prefill -> TP=W decode) and
+     * conv-window width adaptation (e.g. prefill n_spec=0 -> decode n_spec=3). Exact same-TP,
+     * same-spec pairs skip slicing entirely via geom_matches(). */
+    struct PagedGroup {
+        int64_t n_layers = 0;
+        int64_t block_size = 0;
+        int64_t per_head_bytes = 0;     /* layer_bytes_per_block / n_head_kv */
+        int64_t total_layer_bytes = 0;  /* logical TP=1 layer_bytes_per_block */
+        bool    replicated = false;     /* every rank holds all heads identically */
+        int64_t pre_group_off = 0;      /* byte offset inside a TP=1 slot */
+        std::vector<int64_t> rank_layer_off;    /* byte offset inside total_layer_bytes per rank */
+        std::vector<int64_t> rank_layer_bytes;  /* this rank's layer_bytes_per_block */
+    };
+    struct SnapGroup {
+        int32_t kind = 0;               /* RAD_KV_LINEAR, RAD_KV_CONV, or RAD_KV_WINDOW */
+        int64_t n_layers = 0;
+        int64_t conv_width = 0;         /* RAD_KV_CONV: kernel width */
+        int64_t conv_slots = 0;         /* RAD_KV_CONV: rolling window entries (width-1 + n_spec) */
+        int64_t elem_bytes = 0;         /* RAD_KV_CONV: dtype element bytes */
+        int64_t window_blocks = 0;      /* RAD_KV_WINDOW (win_snap): number of window blocks */
+        int64_t total_layer_bytes = 0;  /* logical TP=1 layer bytes (state or window block) */
+        bool    replicated = false;
+        bool    drafter = false;
+        /* RAD_KV_CONV stacked channel parts per rank (from the conv1d weight's row_parts, e.g.
+         * Qwen3.5/3.8 GDN [q|k|v] = {k_dim, k_dim, v_dim}). Empty on sharded conv => refuse slice. */
+        std::vector<int64_t> conv_parts;
+        std::vector<int64_t> rank_off;          /* byte offset inside rank r's checkpoint shard */
+        std::vector<int64_t> rank_layer_bytes;  /* rank r's layer_bytes_per_state / block */
+    };
+
     int64_t  slot_bytes = 0;     /* one entry: TierExec::SlotLayout::slot_bytes */
     int64_t  block_tokens = 0;   /* tokens an entry covers: PrefixCache::block_size */
     int64_t  snap_bytes = 0;     /* one snapshot, every rank's shard; 0 with no state to carry */
     uint64_t sig = 0;
+    uint64_t base_sig = 0;       /* TP- and conv_slots-invariant model/vocab/dtype/rope signature */
     uint64_t container_sig = 0;  /* container path + model name */
+    int32_t  tp = 1;
     bool     mixed_quant = false;
+    std::vector<int64_t> rank_ck_off;
+    std::vector<int64_t> rank_ck_bytes;
+    std::vector<PagedGroup> paged_groups;
+    std::vector<SnapGroup>  snap_groups;
 
     bool geom_matches(const ParcelLayout& o) const {
         return slot_bytes == o.slot_bytes && block_tokens == o.block_tokens &&
                snap_bytes == o.snap_bytes && sig == o.sig;
     }
-    bool matches(const ParcelLayout& o, bool allow_mixed = false) const {
-        return geom_matches(o) &&
-               (allow_mixed || container_sig == o.container_sig);
+    /* Directional compatibility: `this` (prefill producer) can be sliced/adapted into `dec`
+     * (decode consumer). Supports:
+     *   - TP=1 prefill -> TP=W decode (head slicing for paged KV, linear state, window snaps, and
+     *     multi-part [q|k|v] channel slicing for sharded conv state), and
+     *   - prefill conv_slots <= decode conv_slots (e.g. prefill n_spec=0 -> decode n_spec>0,
+     *     zero-padding the unused trailing speculative slots) at same TP or TP=1 -> TP=W. */
+    bool can_slice_to(const ParcelLayout& dec) const {
+        if (!valid() || !dec.valid()) return false;
+        if (base_sig == 0 || base_sig != dec.base_sig || block_tokens != dec.block_tokens)
+            return false;
+        const bool same_tp = (tp == dec.tp);
+        if (!(same_tp || (tp == 1 && dec.tp > 1))) return false;
+        if ((int32_t)rank_ck_off.size() != tp || (int32_t)rank_ck_bytes.size() != tp ||
+            (int32_t)dec.rank_ck_off.size() != dec.tp ||
+            (int32_t)dec.rank_ck_bytes.size() != dec.tp)
+            return false;
+        if (paged_groups.size() != dec.paged_groups.size() ||
+            snap_groups.size() != dec.snap_groups.size())
+            return false;
+        if (same_tp && slot_bytes != dec.slot_bytes) return false;
+        for (size_t i = 0; i < paged_groups.size(); ++i) {
+            const PagedGroup& pg = paged_groups[i];
+            const PagedGroup& dg = dec.paged_groups[i];
+            if (pg.n_layers != dg.n_layers || pg.block_size != dg.block_size ||
+                pg.per_head_bytes <= 0 || pg.per_head_bytes != dg.per_head_bytes ||
+                pg.total_layer_bytes <= 0 || pg.total_layer_bytes != dg.total_layer_bytes)
+                return false;
+            if ((int32_t)dg.rank_layer_off.size() != dec.tp ||
+                (int32_t)dg.rank_layer_bytes.size() != dec.tp)
+                return false;
+            if (!same_tp) {
+                int64_t sum = 0;
+                for (int32_t r = 0; r < dec.tp; ++r) {
+                    const int64_t rb = dg.rank_layer_bytes[(size_t)r];
+                    const int64_t ro = dg.rank_layer_off[(size_t)r];
+                    if (rb < 0 || ro < 0 || rb % pg.per_head_bytes != 0 ||
+                        ro % pg.per_head_bytes != 0 || ro + rb > pg.total_layer_bytes)
+                        return false;
+                    if (dg.replicated && (rb != pg.total_layer_bytes || ro != 0)) return false;
+                    sum += rb;
+                }
+                if (!dg.replicated && sum != pg.total_layer_bytes) return false;
+            }
+        }
+        for (size_t i = 0; i < snap_groups.size(); ++i) {
+            const SnapGroup& pg = snap_groups[i];
+            const SnapGroup& dg = dec.snap_groups[i];
+            if (pg.kind != dg.kind || pg.n_layers != dg.n_layers ||
+                pg.drafter != dg.drafter || pg.window_blocks != dg.window_blocks)
+                return false;
+            if ((int32_t)pg.rank_off.size() != tp || (int32_t)pg.rank_layer_bytes.size() != tp ||
+                (int32_t)dg.rank_off.size() != dec.tp ||
+                (int32_t)dg.rank_layer_bytes.size() != dec.tp)
+                return false;
+            if (pg.kind == RAD_KV_CONV) {
+                if (pg.conv_width != dg.conv_width || pg.elem_bytes <= 0 ||
+                    pg.elem_bytes != dg.elem_bytes || pg.conv_slots <= 0 ||
+                    dg.conv_slots < pg.conv_slots)
+                    return false;
+                const int64_t pre_cb = pg.conv_slots * pg.elem_bytes;
+                const int64_t dec_cb = dg.conv_slots * dg.elem_bytes;
+                if (pg.total_layer_bytes <= 0 || pg.total_layer_bytes % pre_cb != 0) return false;
+                const int64_t pre_ch = pg.total_layer_bytes / pre_cb;
+                if (same_tp) {
+                    for (int32_t r = 0; r < dec.tp; ++r) {
+                        const int64_t pb = pg.rank_layer_bytes[(size_t)r];
+                        const int64_t db = dg.rank_layer_bytes[(size_t)r];
+                        if (pb % pre_cb != 0 || db % dec_cb != 0 || pb / pre_cb != db / dec_cb)
+                            return false;
+                    }
+                } else if (dg.replicated) {
+                    for (int32_t r = 0; r < dec.tp; ++r)
+                        if (dg.rank_layer_bytes[(size_t)r] != pre_ch * dec_cb) return false;
+                } else {
+                    if (dg.conv_parts.empty()) return false;
+                    int64_t rank_ch = 0;
+                    for (int64_t c : dg.conv_parts) {
+                        if (c <= 0) return false;
+                        rank_ch += c;
+                    }
+                    if (rank_ch * dec.tp != pre_ch) return false;
+                    for (int32_t r = 0; r < dec.tp; ++r)
+                        if (dg.rank_layer_bytes[(size_t)r] != rank_ch * dec_cb) return false;
+                }
+            } else {
+                if (pg.total_layer_bytes <= 0) return false;
+                if (same_tp) {
+                    if (pg.total_layer_bytes != dg.total_layer_bytes) return false;
+                    for (int32_t r = 0; r < dec.tp; ++r)
+                        if (pg.rank_layer_bytes[(size_t)r] != dg.rank_layer_bytes[(size_t)r])
+                            return false;
+                } else {
+                    int64_t sum = 0;
+                    bool all_full = true;
+                    for (int32_t r = 0; r < dec.tp; ++r) {
+                        const int64_t rb = dg.rank_layer_bytes[(size_t)r];
+                        if (rb < 0 || rb > pg.total_layer_bytes) return false;
+                        if (rb != pg.total_layer_bytes) all_full = false;
+                        sum += rb;
+                    }
+                    if (dg.kind == RAD_KV_WINDOW) {
+                        if (dg.replicated ? !all_full : (sum != pg.total_layer_bytes)) return false;
+                    } else {
+                        /* RAD_KV_LINEAR: either sharded cleanly across ranks (sum == total) or
+                         * replicated identically on every rank (all_full). */
+                        if (sum != pg.total_layer_bytes && !all_full) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    bool compatible_with(const ParcelLayout& dec) const {
+        return geom_matches(dec) || can_slice_to(dec);
+    }
+    bool matches(const ParcelLayout& dec, bool allow_mixed = false) const {
+        return compatible_with(dec) &&
+               (allow_mixed || container_sig == dec.container_sig);
     }
     bool operator==(const ParcelLayout& o) const {
         return geom_matches(o) && container_sig == o.container_sig;
@@ -61,6 +212,11 @@ struct ParcelLayout {
     bool operator!=(const ParcelLayout& o) const { return !(*this == o); }
     bool valid() const { return slot_bytes > 0 && block_tokens > 0; }
 };
+
+/* Slice/adapt a producer parcel's snapshot (`src`, layout `pre`) into the consumer's checkpoint
+ * slot (`dst`, layout `dec`). Caller must ensure `pre.can_slice_to(dec)` (or `geom_matches`). */
+void slice_parcel_snapshot(void* dst, const ParcelLayout& dec,
+                           const void* src, const ParcelLayout& pre);
 
 class ParcelPool;
 

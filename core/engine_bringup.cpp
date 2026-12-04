@@ -5394,6 +5394,11 @@ int Engine::configure_kv() {
                     mix_s(rope.type);
                     mix_d(rope.factor);
                     mix_d(rope.orig);
+                    /* TP- and conv_slots-invariant base signature for asymmetric TP slicing
+                     * (TP=1 prefill -> TP=W decode) and prefill n_spec=0 -> decode n_spec>0. */
+                    uint64_t base_sig = sig;
+                    auto mix_bi = [&](int64_t v) { mix_into(base_sig, &v, sizeof v); };
+                    mix_bi(tc.block_tokens);
                     mix_i((int64_t)ranks_.size());
                     mix_i(layout.rep_bytes);
                     for (size_t i = 0; i < ranks_.size(); ++i) {
@@ -5420,6 +5425,186 @@ int Engine::configure_kv() {
                             mix_i(gp ? (gp->zero ? 1 : 0) + (gp->replicated ? 2 : 0) : -1);
                         }
                     }
+
+                    /* Build structured per-group descriptors (parallel to TierExec::gi_ and
+                     * KVManager::checkpoint_copy_at) for TP=1 -> TP=W slicing. */
+                    parcel_layout_ = ParcelLayout{};
+                    parcel_layout_.tp = (int32_t)ranks_.size();
+                    parcel_layout_.rank_ck_off.resize(ranks_.size());
+                    parcel_layout_.rank_ck_bytes.resize(ranks_.size());
+                    for (size_t i = 0; i < ranks_.size(); ++i) {
+                        parcel_layout_.rank_ck_off[i]   = ranks_[i]->kv.checkpoint_rank_off();
+                        parcel_layout_.rank_ck_bytes[i] = ranks_[i]->kv.checkpoint_bytes();
+                    }
+                    /* 1. Cached paged groups (same filter & order as TierExec::configure). */
+                    std::vector<int32_t> paged_cg;
+                    for (int32_t g : cg) {
+                        const KVGroupPlan* p0 = ranks_[0]->kv.plan(g);
+                        if (!p0 || !p0->paged() || p0->streamed()) continue;
+                        paged_cg.push_back(g);
+                    }
+                    /* Pre-compute TP=1 slot offsets (replicated first, then non-replicated). */
+                    std::vector<int64_t> pre_g_off(paged_cg.size(), 0);
+                    {
+                        int64_t off = 0;
+                        for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
+                            const KVGroupPlan* p0 = ranks_[0]->kv.plan(paged_cg[idx]);
+                            if (p0 && p0->replicated && !p0->zero) {
+                                pre_g_off[idx] = off;
+                                off += p0->n_layers * p0->layer_bytes_per_block();
+                            }
+                        }
+                        for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
+                            const KVGroupPlan* p0 = ranks_[0]->kv.plan(paged_cg[idx]);
+                            if (p0 && !p0->replicated && !p0->zero) {
+                                pre_g_off[idx] = off;
+                                off += p0->n_layers * p0->layer_bytes_per_block();
+                            }
+                        }
+                    }
+                    for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
+                        const int32_t g = paged_cg[idx];
+                        const KVGroupPlan* p0 = ranks_[0]->kv.plan(g);
+                        ParcelLayout::PagedGroup pg;
+                        pg.n_layers = p0->n_layers;
+                        pg.block_size = p0->block_size;
+                        pg.pre_group_off = pre_g_off[idx];
+                        bool rep = false;
+                        for (size_t r = 0; r < ranks_.size(); ++r) {
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
+                            if (pr && pr->replicated) rep = true;
+                        }
+                        pg.replicated = rep;
+                        pg.rank_layer_off.assign(ranks_.size(), 0);
+                        pg.rank_layer_bytes.assign(ranks_.size(), 0);
+                        int64_t run_off = 0;
+                        for (size_t r = 0; r < ranks_.size(); ++r) {
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
+                            const int64_t lb = (pr && !pr->zero) ? pr->layer_bytes_per_block() : 0;
+                            pg.rank_layer_bytes[r] = lb;
+                            pg.rank_layer_off[r] = rep ? 0 : run_off;
+                            if (!rep) run_off += lb;
+                            if (pg.per_head_bytes == 0 && lb > 0 &&
+                                (size_t)g < ranks_[r]->program.kv_groups.size()) {
+                                const int64_t nh = ranks_[r]->program.kv_groups[(size_t)g].decl.n_head_kv;
+                                if (nh > 0 && lb % nh == 0) pg.per_head_bytes = lb / nh;
+                            }
+                        }
+                        pg.total_layer_bytes = rep ? pg.rank_layer_bytes[0] : run_off;
+                        mix_bi(pg.n_layers);
+                        mix_bi(pg.block_size);
+                        mix_bi(pg.per_head_bytes);
+                        mix_bi(pg.total_layer_bytes);
+                        parcel_layout_.paged_groups.push_back(std::move(pg));
+                    }
+                    /* 2. Snapshot groups (stateful first, then win_snap; matches KVManager::checkpoint_copy_at). */
+                    if (ck_slot_bytes > 0) {
+                        std::vector<int64_t> rk_off(ranks_.size(), 0);
+                        const size_t np = ranks_[0]->kv.plans().size();
+                        for (size_t g = 1; g < np; ++g) {
+                            const KVGroupPlan& p0 = ranks_[0]->kv.plans()[g];
+                            if (!p0.stateful()) continue;
+                            ParcelLayout::SnapGroup sg;
+                            sg.kind = p0.kind;
+                            sg.n_layers = p0.n_layers;
+                            sg.conv_slots = p0.conv_slots;
+                            sg.drafter = p0.drafter;
+                            sg.rank_off.assign(ranks_.size(), 0);
+                            sg.rank_layer_bytes.assign(ranks_.size(), 0);
+                            int64_t sum_lb = 0;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
+                                const int64_t lb = pr.layer_bytes_per_state();
+                                sg.rank_off[r] = rk_off[r];
+                                sg.rank_layer_bytes[r] = lb;
+                                rk_off[r] += pr.n_layers * lb;
+                                sum_lb += lb;
+                            }
+                            if (p0.kind == RAD_KV_CONV &&
+                                g < ranks_[0]->program.kv_groups.size()) {
+                                const KVGroupInfo& ki = ranks_[0]->program.kv_groups[g];
+                                sg.conv_width = ki.decl.conv_width;
+                                sg.elem_bytes = rad_dtype_bytes(ki.decl.dtype, 1);
+                                const int64_t r0_ch = ki.decl.n_head_kv * ki.decl.head_dim;
+                                const int layer0 = ki.layers.empty() ? -1 : ki.layers[0];
+                                if (layer0 >= 0 && r0_ch > 0 && sg.conv_width > 0) {
+                                    for (size_t wi = 1; wi < ranks_[0]->program.weights.size(); ++wi) {
+                                        const WeightInfo& w = ranks_[0]->program.weights[wi];
+                                        if (w.decl.group.layer != layer0 ||
+                                            w.decl.group.expert >= 0 ||
+                                            w.decl.rank != 2 ||
+                                            w.decl.shape[0] != r0_ch ||
+                                            w.decl.shape[1] != sg.conv_width)
+                                            continue;
+                                        if (w.decl.shard == RAD_SHARD_NONE) {
+                                            sg.replicated = true;
+                                        } else if (w.decl.shard == RAD_SHARD_ROW) {
+                                            std::vector<int64_t> parts;
+                                            if (w.decl.n_row_parts > 0) {
+                                                for (int pi = 0; pi < w.decl.n_row_parts; ++pi)
+                                                    parts.push_back(w.decl.row_parts[pi]);
+                                            } else {
+                                                parts.push_back(r0_ch);
+                                            }
+                                            int64_t psum = 0;
+                                            for (int64_t c : parts) psum += c;
+                                            bool all_eq = true;
+                                            for (size_t r = 1; r < ranks_.size(); ++r)
+                                                if (sg.rank_layer_bytes[r] != sg.rank_layer_bytes[0])
+                                                    all_eq = false;
+                                            if (psum == r0_ch && all_eq) sg.conv_parts = std::move(parts);
+                                        }
+                                        break;
+                                    }
+                                }
+                                sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
+                            } else {
+                                sg.total_layer_bytes = sum_lb;
+                            }
+                            mix_bi((int64_t)sg.kind);
+                            mix_bi(sg.n_layers);
+                            mix_bi(sg.conv_width);
+                            mix_bi(sg.elem_bytes);
+                            mix_bi(sg.drafter ? 1 : 0);
+                            parcel_layout_.snap_groups.push_back(std::move(sg));
+                        }
+                        for (size_t g = 1; g < np; ++g) {
+                            const KVGroupPlan& p0 = ranks_[0]->kv.plans()[g];
+                            bool any_win = false;
+                            bool rep = false;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
+                                if (pr.win_snap && !pr.zero && pr.n_layers > 0) any_win = true;
+                                if (pr.replicated) rep = true;
+                            }
+                            if (!any_win) continue;
+                            ParcelLayout::SnapGroup sg;
+                            sg.kind = RAD_KV_WINDOW;
+                            sg.n_layers = p0.n_layers;
+                            sg.window_blocks = p0.window_blocks;
+                            sg.drafter = p0.drafter;
+                            sg.replicated = rep;
+                            sg.rank_off.assign(ranks_.size(), 0);
+                            sg.rank_layer_bytes.assign(ranks_.size(), 0);
+                            int64_t sum_lb = 0;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
+                                const int64_t lb = (pr.win_snap && !pr.zero) ? pr.layer_bytes_per_block() : 0;
+                                sg.rank_off[r] = rk_off[r];
+                                sg.rank_layer_bytes[r] = lb;
+                                rk_off[r] += pr.window_blocks * pr.n_layers * lb;
+                                sum_lb += lb;
+                            }
+                            sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
+                            mix_bi((int64_t)sg.kind);
+                            mix_bi(sg.n_layers);
+                            mix_bi(sg.window_blocks);
+                            mix_bi(sg.total_layer_bytes);
+                            mix_bi(sg.drafter ? 1 : 0);
+                            parcel_layout_.snap_groups.push_back(std::move(sg));
+                        }
+                    }
+
                     uint64_t c_sig = 1469598103934665603ull;
                     auto mix_cs = [&](const std::string& v) {
                         mix_into(c_sig, v.data(), v.size());
@@ -5432,6 +5617,7 @@ int Engine::configure_kv() {
                     parcel_layout_.block_tokens  = tc.block_tokens;
                     parcel_layout_.snap_bytes    = ck_slot_bytes;
                     parcel_layout_.sig           = sig;
+                    parcel_layout_.base_sig      = base_sig;
                     parcel_layout_.container_sig = c_sig;
                     parcel_layout_.mixed_quant   = cfg_.handoff_mixed_quant;
                     if (cfg_.handoff_pool_mib > 0) {

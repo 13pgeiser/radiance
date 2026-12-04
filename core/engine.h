@@ -355,6 +355,7 @@ private:
     bool import_warned_ = false;
     bool import_room_warned_ = false;
     bool import_mixed_noted_ = false;
+    bool import_asym_noted_ = false;
     std::atomic<bool> take_warned_{false};
     std::atomic<bool> take_mixed_warned_{false};
     struct HandoffCounters {

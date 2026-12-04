@@ -418,7 +418,7 @@ bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* wha
 }
 
 int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out,
-                        const HostArena& arena) {
+                        const HostArena& arena, const SliceMap* slice) {
     int64_t k = 0;
     while (k < n) {
         const int32_t s0 = order[first + (size_t)k]->host_slot;
@@ -440,6 +440,21 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
             if (st == RAD_OK && own_bytes_ > 0)
                 st = rad_memcpy_2d_async(host + slot_off_, slot_bytes_, dev + rep_bytes_,
                                          entry_bytes_, own_bytes_, run, stream_);
+        } else if (slice) {
+            /* Asymmetric TP restore (TP=1 parcel -> TP=W decode): copy this rank's head slice of
+             * every (group, layer) directly from the TP=1 host slot into device staging. */
+            for (size_t gidx = 0; gidx < gi_.size() && st == RAD_OK; ++gidx) {
+                const GroupInfo& gi = gi_[gidx];
+                if (gi.zero) continue;
+                const SliceMap::Group& sg = slice->groups[gidx];
+                for (int64_t l = 0; l < gi.n_layers && st == RAD_OK; ++l) {
+                    const int64_t src_off = sg.pre_group_off + l * sg.pre_layer_bytes + sg.slice_off;
+                    const int64_t dst_off = gi.off + l * gi.frag;
+                    st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
+                                             host + src_off, slice->pre_slot_bytes,
+                                             gi.frag, run, stream_);
+                }
+            }
         } else {
             if (rep_bytes_ > 0)
                 st = rad_memcpy_2d_async(dev, entry_bytes_, host, slot_bytes_, rep_bytes_, run,
@@ -594,10 +609,14 @@ void TierExec::unreserve(std::vector<TierJob>& jobs) {
 }
 
 int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
-                            std::vector<char>* ok, HostArena* from, bool reserved) {
+                            std::vector<char>* ok, HostArena* from, bool reserved,
+                            const SliceMap* slice) {
     ok->assign(jobs.size(), 0);
     if (!enabled_ || jobs.empty()) return RAD_OK;
-    if (from && (!from->enabled() || from->slot_bytes() != slot_bytes_)) return RAD_E_SHAPE;
+    if (slice && (!from || slice->groups.size() != gi_.size() || slice->pre_slot_bytes <= 0))
+        return RAD_E_SHAPE;
+    const int64_t want_slot = slice ? slice->pre_slot_bytes : slot_bytes_;
+    if (from && (!from->enabled() || from->slot_bytes() != want_slot)) return RAD_E_SHAPE;
     const HostArena& arena = from ? *from : tiers_->arena();
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
     TIER_TRY(device_init(), "building the transfer staging");
@@ -653,7 +672,7 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
         ring_used_[ri] = true;
         for (int64_t b = 0; b < c && st == RAD_OK; b += max_batch_) {
             const int64_t cc = std::min<int64_t>(max_batch_, c - b);
-            if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena)) != RAD_OK)
+            if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice)) != RAD_OK)
                 break;
             for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)

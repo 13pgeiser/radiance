@@ -7,6 +7,7 @@
 #include "rad_test.h"
 
 #include "mem/kv.h"
+#include "mem/parcel.h"
 #include "kvstream/bringup.h"
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
@@ -9381,5 +9382,133 @@ TEST(kvstream_store_destructor_releases_host_mirror) {
             CHECK_EQ(a.frees, 1);
         }
         CHECK_EQ(a.frees, 1);
+    }
+}
+
+TEST(parcel_asymmetric_tp1_to_tp2_slicing_and_conv_padding) {
+    /* Synthetic hybrid model mirroring Qwen3.8: 2 paged layers (4 KV heads -> 2 per rank),
+     * 2 linear state layers (4 V heads -> 2 per rank), and 2 conv layers with [Q|K|V] stacked
+     * channel parts {2, 2, 4} (total 8 channels -> {1, 1, 2} = 4 per rank), plus prefill
+     * n_spec=0 (conv_slots=3) -> decode n_spec=3 (conv_slots=6). */
+    ParcelLayout pre{};
+    pre.tp = 1;
+    pre.block_tokens = 16;
+    pre.base_sig = 0x123456789abcdef0ull;
+    pre.sig = 0x1111ull;
+    pre.container_sig = 0xaaaaull;
+    pre.slot_bytes = 2 * 4 * 16; /* 2 layers * 4 heads * 16 B/head */
+    {
+        ParcelLayout::PagedGroup pg;
+        pg.n_layers = 2; pg.block_size = 16; pg.per_head_bytes = 16;
+        pg.total_layer_bytes = 64; pg.pre_group_off = 0;
+        pg.rank_layer_off = { 0 }; pg.rank_layer_bytes = { 64 };
+        pre.paged_groups.push_back(pg);
+    }
+    /* Linear state: 2 layers, 4 heads * 4 B = 16 B/layer -> 32 B total. */
+    /* Conv state: 2 layers, 8 ch * 3 slots * 2 B = 48 B/layer -> 96 B total. */
+    pre.rank_ck_off = { 0 };
+    pre.rank_ck_bytes = { 32 + 96 };
+    pre.snap_bytes = 32 + 96;
+    {
+        ParcelLayout::SnapGroup sg;
+        sg.kind = RAD_KV_LINEAR; sg.n_layers = 2; sg.total_layer_bytes = 16;
+        sg.rank_off = { 0 }; sg.rank_layer_bytes = { 16 };
+        pre.snap_groups.push_back(sg);
+    }
+    {
+        ParcelLayout::SnapGroup sg;
+        sg.kind = RAD_KV_CONV; sg.n_layers = 2; sg.conv_width = 4; sg.conv_slots = 3;
+        sg.elem_bytes = 2; sg.total_layer_bytes = 48;
+        sg.conv_parts = { 2, 2, 4 };
+        sg.rank_off = { 32 }; sg.rank_layer_bytes = { 48 };
+        pre.snap_groups.push_back(sg);
+    }
+
+    ParcelLayout dec{};
+    dec.tp = 2;
+    dec.block_tokens = 16;
+    dec.base_sig = pre.base_sig;
+    dec.sig = 0x2222ull;
+    dec.container_sig = 0xbbbbull; /* different container (mixed quant) */
+    dec.mixed_quant = true;
+    dec.slot_bytes = 2 * 4 * 16;
+    {
+        ParcelLayout::PagedGroup dg;
+        dg.n_layers = 2; dg.block_size = 16; dg.per_head_bytes = 16;
+        dg.total_layer_bytes = 64;
+        dg.rank_layer_off = { 0, 32 }; dg.rank_layer_bytes = { 32, 32 };
+        dec.paged_groups.push_back(dg);
+    }
+    /* Decode rank shard: linear 2*8 = 16 B, conv 2*(4 ch * 6 slots * 2 B) = 96 B -> 112 B/rank. */
+    dec.rank_ck_off = { 0, 112 };
+    dec.rank_ck_bytes = { 112, 112 };
+    dec.snap_bytes = 224;
+    {
+        ParcelLayout::SnapGroup sg;
+        sg.kind = RAD_KV_LINEAR; sg.n_layers = 2; sg.total_layer_bytes = 16;
+        sg.rank_off = { 0, 0 }; sg.rank_layer_bytes = { 8, 8 };
+        dec.snap_groups.push_back(sg);
+    }
+    {
+        ParcelLayout::SnapGroup sg;
+        sg.kind = RAD_KV_CONV; sg.n_layers = 2; sg.conv_width = 4; sg.conv_slots = 6;
+        sg.elem_bytes = 2; sg.total_layer_bytes = 96;
+        sg.conv_parts = { 1, 1, 2 }; /* per-rank [Q_r | K_r | V_r] */
+        sg.rank_off = { 16, 16 }; sg.rank_layer_bytes = { 48, 48 };
+        dec.snap_groups.push_back(sg);
+    }
+
+    CHECK(!pre.geom_matches(dec));
+    CHECK(pre.can_slice_to(dec));
+    CHECK(!dec.can_slice_to(pre));                 /* directional: TP=2 -> TP=1 refused */
+    CHECK(!pre.matches(dec, /*allow_mixed=*/false));
+    CHECK(pre.matches(dec, /*allow_mixed=*/true));
+
+    /* Unknown conv_parts on sharded conv must be refused safely. */
+    ParcelLayout bad = dec;
+    bad.snap_groups[1].conv_parts.clear();
+    CHECK(!pre.can_slice_to(bad));
+
+    /* Populate TP=1 snapshot with distinct tagged uint16 values and verify exact slicing. */
+    std::vector<uint8_t> src((size_t)pre.snap_bytes, 0);
+    std::vector<uint8_t> dst((size_t)dec.snap_bytes, 0xcc);
+    /* Linear bytes: layer l, head h, byte b -> (uint8_t)(l*64 + h*16 + b + 1). */
+    for (int l = 0; l < 2; ++l)
+        for (int h = 0; h < 4; ++h)
+            for (int b = 0; b < 4; ++b)
+                src[(size_t)(l * 16 + h * 4 + b)] = (uint8_t)(l * 64 + h * 16 + b + 1);
+    /* Conv uint16: layer l, ch c (0..7 = Q0,Q1,K0,K1,V0,V1,V2,V3), slot s (0..2) -> 0x100*(l+1) + 0x10*c + s + 1. */
+    uint16_t* sconv = reinterpret_cast<uint16_t*>(src.data() + 32);
+    for (int l = 0; l < 2; ++l)
+        for (int c = 0; c < 8; ++c)
+            for (int s = 0; s < 3; ++s)
+                sconv[l * 24 + c * 3 + s] = (uint16_t)(0x100 * (l + 1) + 0x10 * c + s + 1);
+
+    slice_parcel_snapshot(dst.data(), dec, src.data(), pre);
+
+    /* Verify linear slices on rank 0 (heads 0..1) and rank 1 (heads 2..3). */
+    for (int r = 0; r < 2; ++r)
+        for (int l = 0; l < 2; ++l)
+            for (int h = 0; h < 2; ++h)
+                for (int b = 0; b < 4; ++b)
+                    CHECK_EQ(dst[(size_t)(r * 112 + l * 8 + h * 4 + b)],
+                             (uint8_t)(l * 64 + (r * 2 + h) * 16 + b + 1));
+
+    /* Verify [Q|K|V] conv channel slices + trailing zero-padding on slots 3..5:
+     * rank 0 channels map to TP=1 channels {0 (Q0), 2 (K0), 4 (V0), 5 (V1)};
+     * rank 1 channels map to TP=1 channels {1 (Q1), 3 (K1), 6 (V2), 7 (V3)}. */
+    const int map_ch[2][4] = { { 0, 2, 4, 5 }, { 1, 3, 6, 7 } };
+    for (int r = 0; r < 2; ++r) {
+        const uint16_t* dconv = reinterpret_cast<const uint16_t*>(dst.data() + r * 112 + 16);
+        for (int l = 0; l < 2; ++l) {
+            for (int dc = 0; dc < 4; ++dc) {
+                const int sc = map_ch[r][dc];
+                for (int s = 0; s < 3; ++s)
+                    CHECK_EQ(dconv[l * 24 + dc * 6 + s],
+                             (uint16_t)(0x100 * (l + 1) + 0x10 * sc + s + 1));
+                for (int s = 3; s < 6; ++s)
+                    CHECK_EQ(dconv[l * 24 + dc * 6 + s], (uint16_t)0);
+            }
+        }
     }
 }
