@@ -1,0 +1,54 @@
+# qwen4moe-iq8r.recipe -- Qwen4-35B-A3B (qwen4_moe, served by the qwen4exp plugins) from its bf16
+# checkpoint with an IQ8R trunk and int8 experts: no calibration data is read.
+#
+#   rad-convert <Qwen4-35B-A3B checkpoint> --recipe data/recipes/qwen4moe-iq8r.recipe \
+#       --max-ctx 262144 --max-tok 4096 -o qwen4-35b-iq8r.rad
+#
+# The release ships its tokenizer as tiktoken plus a Python encoder; the checkpoint reader takes the
+# tokenizer.json and the Jinja template from its tokenizer-compat/ directory. The template takes the
+# efforts xhigh, high, low and off; the server turns none and minimal into thinking off itself, and
+# reasoning-effort-map can send other spellings (medium=high) to one of the four.
+# --max-ctx / --max-tok only bound the declare: at the native 1M context and 8192 rows the QSA score
+# plane would be 8 GiB, which the declare refuses; the container serves any context.
+#
+#   - Every trunk linear (attention q/gate, k, v and output, the delta net's qkv/z and output, the
+#     shared expert's gate/up; the MTP layer's too) as int8 codes with one bf16 scale per (row, 128 of
+#     K), each 128 of K rotated by the unnormalised Hadamard (`transform=fwht128`): the connections
+#     write the block input's rotated codes at one scale a 128 (qwen4exp refuses IQ8R's 256 there).
+#     Round to nearest with a scale search, as q36-35b-a3b-iq8r.recipe.
+#   - The 256 routed experts of every layer as int8 on the same rotated grid with one bf16 scale per
+#     (row, 128 of K): an expert is 512 columns, 128 a rank on four cards, so the groups stay whole.
+#     The shared expert's down projection takes the experts' 128.
+#   - The connections' mixing matrices and the MTP head's fc matrices as E4M3 rows (lowrank is 256:
+#     down takes a scale every 128 columns, up four a row of 64), as Flash-Next's recipes do them.
+#   - The n-gram table (160 million rows of 128) E4M3 at ONE fixed scale: the table streams, so an
+#     absmax over it cannot be taken a block of rows at a time. 0.005126953125 is the value
+#     Qwen4-35B-A3B-FP8 ships in its own ngram_embedding.weight_scale.
+#   - The lm_head int8 unrotated with a bf16 scale per (row, 128) (logits_gemm_i8).
+#   - The MTP head's 2-bit copy of the lm_head (u2 codes, an f16 scale and a u8 zero a group of 128),
+#     which the draft rounds read in place of the full head.
+#   - The router, the shared expert's gate, the delta net's a/b projections, the norms, the QSA
+#     indexer's and the PLE's projections, the embedding and the vision tower stay bf16.
+
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+blk.*.ffn_gate_up_exps.*.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_exps.*.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=64 scale=f32
+mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight              rtn  codes=fp8_e4m3 group=128 scale=f32
+
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16
