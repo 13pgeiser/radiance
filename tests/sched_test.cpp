@@ -8029,6 +8029,104 @@ TEST(a_streaming_p2p_prefill_emits_intermediate_chunks_while_continuing_prefill)
     CHECK_EQ(f.kv.free_blocks(0), free0);
 }
 
+TEST(a_streaming_p2p_prefill_under_kv_pressure_pauses_instead_of_deadlocking) {
+    /* Regression test for PR #56: when a streaming prefill holds export_copy=true while its next
+     * chunk hits KV exhaustion (ensure_from < 0) or preempt_until runs, the scheduler must pause
+     * without spinning forever under mu_ and without freeing KV blocks while the copy is live. */
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+
+    auto parcel = parcel_for(512);
+    parcel->p2p_streaming = true;
+    server::Sink sink(16);
+    auto r = f.request(512, 64);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+
+    /* Chunk 1 finishes and begins its async P2P copy (export_copy = true). */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/false));
+    }
+
+    /* Exhaust all remaining KV blocks externally (simulating loan / concurrent pressure) so chunk 2
+     * fails ensure_from() while export_copy == true. */
+    std::vector<int32_t> held = std::move(f.kv.freelist[0]);
+    f.kv.freelist[0].clear();
+    REQUIRE(!held.empty());
+    CHECK_EQ(f.kv.free_blocks(0), 0);
+
+    /* Must pause cleanly (returning nullptr) instead of deadlocking inside step() or preempt_until(). */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 0);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+
+    /* Release held blocks and land chunk 1's copy -> chunk 2 completes cleanly. */
+    f.kv.freelist[0] = std::move(held);
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/false);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(12);
+    due.clear();
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK(due[0].is_final);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/true));
+    }
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/true);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_OK(f.sch.reap(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+}
+
+TEST(a_streaming_p2p_prefill_aborts_immediately_on_stream_failed) {
+    /* When decode marks stream_failed=true on an early chunk, prefill must abort on the next
+     * commit instead of burning compute on the remaining chunks of the prompt. */
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+
+    auto parcel = parcel_for(768);
+    parcel->p2p_streaming = true;
+    server::Sink sink(16);
+    auto r = f.request(768, 64);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+
+    /* Chunk 1 (0..256) completes. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+
+    /* Decode reports failure before chunk 2 (256..512) commits. */
+    parcel->stream_failed.store(true, std::memory_order_release);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(12);
+
+    /* Request failed immediately at 512/768 (chunk 3 never computed) and blocks are returned. */
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+    CHECK_EQ(parcel->state.load(), (int)RAD_E_FULL);
+    CHECK(sink.done());
+    CHECK_OK(f.sch.reap(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+}
+
 /* A request that stops waiting for its copy any other way leaves a parcel nobody may read: a
  * cancel marks it so at once and gives the blocks back, and the engine's late report of the copy
  * (which may still have been running) changes nothing, because the wait it began on is over. */

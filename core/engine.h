@@ -321,9 +321,10 @@ private:
     std::shared_ptr<P2PStreamSink>  p2p_stream_sink_;
     /* What the pool pins: its blocks and a snapshot a parcel (host_pinned_bytes). */
     int64_t handoff_host_bytes_ = 0;
-    /* Lazily enabled (pre_dev, dec_dev) peer pairs for direct P2P VRAM handoff. */
+    /* Lazily enabled (pre_dev, dec_dev) peer pairs and P2P arena wake registrations. */
     std::mutex p2p_peers_mu_;
     std::vector<std::pair<int, int>> p2p_peers_ok_;
+    std::vector<std::pair<std::weak_ptr<P2PParcelArena>, uint64_t>> p2p_arena_wakes_;
     bool enable_handoff_p2p(const ParcelLayout& want);
     /* Prefill-only requests (or intermediate streaming chunks) queued for copy out, oldest first;
      * the front one is copied into its parcel by the tiers' pump (tier_tick). */
@@ -657,6 +658,7 @@ private:
     int                           unpark_with(std::string* why, int64_t* left);
     int                           drain_streams();
     int                           drain_tier_streams();
+    int                           drain_restore_events();
     int                           report_tier_jobs(std::vector<TierJob>& jobs,
                                                    const std::vector<char>& ok, uint64_t now);
     void                          issue_planned_copy(TierPump& P);

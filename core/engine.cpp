@@ -105,6 +105,22 @@ int Engine::drain_tier_streams() {
     return status;
 }
 
+int Engine::drain_restore_events() {
+    const int device = dev_current();
+    int status = RAD_OK;
+    for (auto& rank : ranks_) {
+        const int rc = rank->tierx.quiesce_restore();
+        if (rc < 0) {
+            RAD_ERR("KV handoff restore: rank %d restore event did not complete: %s", rank->index,
+                    rad_strerror(rc));
+            if (status >= 0) status = rc;
+        }
+    }
+    if (device >= 0 && rad_dev_set(device) < 0 && status >= 0) status = RAD_E_DEVICE;
+    if (status < 0) memory_fence_status_.store(status, std::memory_order_release);
+    return status;
+}
+
 int Engine::report_tier_jobs(std::vector<TierJob>& jobs, const std::vector<char>& ok,
                              uint64_t now) {
     /* A failed restore may have written a follower's shard even when the leader failed first.
@@ -781,6 +797,12 @@ Engine::Readback::~Readback() {
 
 Engine::~Engine() {
     if (p2p_stream_sink_) p2p_stream_sink_->close();
+    {
+        std::lock_guard<std::mutex> lk(p2p_peers_mu_);
+        for (auto& pr : p2p_arena_wakes_)
+            if (auto a = pr.first.lock()) a->remove_wake(pr.second);
+        p2p_arena_wakes_.clear();
+    }
     /* A destructor cannot retain ownership for a retry. Do not unwind through allocations
      * the device might still use: the established device-fault policy is a process restart. */
     if (!producers_stopped() || drain_streams() < 0)
@@ -3199,6 +3221,20 @@ bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
         for (int32_t dr = 0; dr < want.tp; ++dr)
             if (!ensure_pair(pre_dev, want.devices[(size_t)dr])) return false;
     }
+    /* Register a wake callback on decode's P2P arena once so prefill wakes immediately when
+     * decode recycles staging slots instead of polling under backpressure. Unregistered in
+     * ~Engine() before sched_ is destroyed. */
+    bool have_wake = false;
+    for (auto it = p2p_arena_wakes_.begin(); it != p2p_arena_wakes_.end(); ) {
+        auto a = it->first.lock();
+        if (!a) { it = p2p_arena_wakes_.erase(it); continue; }
+        if (a.get() == want.p2p_arena.get()) { have_wake = true; break; }
+        ++it;
+    }
+    if (!have_wake) {
+        const uint64_t wid = want.p2p_arena->add_wake([this] { sched_.wake(); });
+        if (wid != 0) p2p_arena_wakes_.emplace_back(want.p2p_arena, wid);
+    }
     return true;
 }
 
@@ -3326,20 +3362,20 @@ int Engine::export_plan_locked(const Export& x, std::vector<TierJob>* jobs, bool
 }
 
 bool Engine::export_issue(TierPump& P) {
+    auto count_export_fail = [&](KVParcel* p) {
+        if (!p || !p->export_failed_counted.exchange(true, std::memory_order_acq_rel))
+            hand_.export_failed.fetch_add(1);
+    };
     while (!exports_.empty()) {
         Export& x = exports_.front();
         if (x.parcel && x.parcel->p2p_streaming) {
             if (x.parcel->stream_failed.load(std::memory_order_acquire)) {
-                if (!x.is_final) {
-                    if (!x.chunk_slots.empty() && x.parcel->p2p_arena) {
-                        x.parcel->p2p_arena->free_slots(x.chunk_slots);
-                        x.chunk_slots.clear();
-                    }
-                    exports_.pop_front();
-                    continue;
+                if (!x.chunk_slots.empty() && x.parcel->p2p_arena) {
+                    x.parcel->p2p_arena->free_slots(x.chunk_slots);
+                    x.chunk_slots.clear();
                 }
-                sched_.finish_export(x.id, x.gen, RAD_E_FULL, /*fenced=*/true, /*is_final=*/true);
-                hand_.export_failed.fetch_add(1);
+                count_export_fail(x.parcel.get());
+                sched_.finish_export(x.id, x.gen, RAD_E_FULL, /*fenced=*/true, x.is_final);
                 exports_.pop_front();
                 continue;
             }
@@ -3347,6 +3383,17 @@ bool Engine::export_issue(TierPump& P) {
             if (n_chunk > 0 && x.chunk_slots.empty()) {
                 if (!x.parcel->p2p_arena ||
                     !x.parcel->p2p_arena->alloc_runs(n_chunk, &x.chunk_slots)) {
+                    /* Drop cancelled/preempted requests immediately so they never stall later
+                     * exports on ring backpressure. */
+                    bool still_live = true;
+                    {
+                        const auto lk = sched_.hold();
+                        still_live = sched_.export_live_locked(x.id, x.gen, x.is_final);
+                    }
+                    if (!still_live) {
+                        exports_.pop_front();
+                        continue;
+                    }
                     const uint64_t now = rad_mono_ns();
                     if (x.wait_t0 == 0) x.wait_t0 = now;
                     /* Backpressure: wait for decode to drain an earlier chunk and recycle staging
@@ -3355,8 +3402,8 @@ bool Engine::export_issue(TierPump& P) {
                     RAD_WARN("handoff: P2P streaming timed out waiting for %lld staging slot(s) "
                              "on decode card(s)", (long long)n_chunk);
                     x.parcel->stream_failed.store(true, std::memory_order_release);
+                    count_export_fail(x.parcel.get());
                     sched_.finish_export(x.id, x.gen, RAD_E_FULL, /*fenced=*/true, x.is_final);
-                    if (x.is_final) hand_.export_failed.fetch_add(1);
                     exports_.pop_front();
                     continue;
                 }
@@ -3460,8 +3507,8 @@ bool Engine::export_issue(TierPump& P) {
             x.parcel->p2p_arena->free_slots(x.chunk_slots);
             x.chunk_slots.clear();
         }
-        if (x.is_final) hand_.export_failed.fetch_add(1);
-        else if (x.parcel) x.parcel->stream_failed.store(true, std::memory_order_release);
+        if (x.parcel && !x.is_final) x.parcel->stream_failed.store(true, std::memory_order_release);
+        count_export_fail(x.parcel.get());
         sched_.finish_export(x.id, x.gen, st, fenced, x.is_final);
         exports_.pop_front();
     }
@@ -3487,8 +3534,13 @@ void Engine::export_finish(TierPump& P) {
     if (exports_.empty()) return;
     Export x = std::move(exports_.front());
     exports_.pop_front();
+    auto count_export_fail = [&](KVParcel* p) {
+        if (!p || !p->export_failed_counted.exchange(true, std::memory_order_acq_rel))
+            hand_.export_failed.fetch_add(1);
+    };
     const int64_t chunk_n = std::max<int64_t>(0, x.to_entry - x.from_entry);
     if (!x.is_final) {
+        int fin_st = res > 0 ? RAD_OK : (res < 0 ? res : RAD_E_DEVICE);
         if (res > 0 && x.parcel && x.parcel->p2p_stream_sink && !x.chunk_slots.empty()) {
             hand_.export_bytes.fetch_add(chunk_n * x.parcel->layout.slot_bytes);
             x.parcel->streamed_entries.fetch_add(chunk_n, std::memory_order_relaxed);
@@ -3501,16 +3553,20 @@ void Engine::export_finish(TierPump& P) {
             sc.prompt = x.parcel->stream_prompt;
             if (!x.parcel->p2p_stream_sink->push(std::move(sc))) {
                 x.parcel->stream_failed.store(true, std::memory_order_release);
+                count_export_fail(x.parcel.get());
+                fin_st = RAD_E_FULL;
             }
         } else {
             if (fenced && !x.chunk_slots.empty() && x.parcel && x.parcel->p2p_arena) {
                 x.parcel->p2p_arena->free_slots(x.chunk_slots);
                 x.chunk_slots.clear();
             }
-            if (res <= 0 && x.parcel)
+            if (res <= 0 && x.parcel) {
                 x.parcel->stream_failed.store(true, std::memory_order_release);
+                count_export_fail(x.parcel.get());
+            }
         }
-        sched_.finish_export(x.id, x.gen, res > 0 ? RAD_OK : res, fenced, /*is_final=*/false);
+        sched_.finish_export(x.id, x.gen, fin_st, fenced, /*is_final=*/false);
         return;
     }
 
@@ -3526,7 +3582,7 @@ void Engine::export_finish(TierPump& P) {
         hand_.export_bytes.fetch_add(tail_bytes);
         hand_.export_ns.fetch_add((int64_t)x.parcel->export_ns);
     } else {
-        hand_.export_failed.fetch_add(1);
+        count_export_fail(x.parcel.get());
     }
     /* When the request was cancelled while the copy ran, finish_export clears export_copy and
      * lets sweep_deferred() return its deferred KV blocks and slot once the copy has landed. */
@@ -3574,15 +3630,36 @@ void Engine::drain_stream_imports_locked() {
     PrefixCache& pc = lead.prefix;
     static const std::vector<MMContentKey> kNoMedia;
 
+    struct LaunchedChunk {
+        P2PStreamChunk ch;
+        std::vector<int64_t> at;
+        std::vector<TierJob> jobs;
+        std::vector<std::vector<char>> mine;
+    };
+    std::vector<LaunchedChunk> launched;
+    launched.reserve(chunks.size());
+    /* Earliest from_entry already launched in this batch per parcel (not yet indexed in pc). */
+    std::vector<std::pair<const KVParcel*, int64_t>> batch_from;
+    auto floor_for = [&](const KVParcel* p, int64_t from_e) {
+        for (const auto& pr : batch_from)
+            if (pr.first == p) return std::min(pr.second, from_e);
+        return from_e;
+    };
+    auto note_batch = [&](const KVParcel* p, int64_t from_e) {
+        for (auto& pr : batch_from)
+            if (pr.first == p) { pr.second = std::min(pr.second, from_e); return; }
+        batch_from.emplace_back(p, from_e);
+    };
+    auto recycle_chunk = [](P2PStreamChunk& c) {
+        if (c.parcel && c.parcel->p2p_arena && !c.slots.empty()) {
+            c.parcel->p2p_arena->free_slots(c.slots);
+            c.slots.clear();
+        }
+    };
+
     for (P2PStreamChunk& ch : chunks) {
-        auto recycle = [&] {
-            if (ch.parcel && ch.parcel->p2p_arena && !ch.slots.empty()) {
-                ch.parcel->p2p_arena->free_slots(ch.slots);
-                ch.slots.clear();
-            }
-        };
         if (!ch.parcel || !ch.parcel->p2p_arena || !ch.prompt || ch.slots.empty()) {
-            recycle();
+            recycle_chunk(ch);
             continue;
         }
         KVParcel& p = *ch.parcel;
@@ -3593,7 +3670,7 @@ void Engine::drain_stream_imports_locked() {
             (int64_t)ch.slots.size() != (ch.to_entry - ch.from_entry) ||
             ch.to_entry * pc.block_size() > (int64_t)ch.prompt->size()) {
             p.stream_failed.store(true, std::memory_order_release);
-            recycle();
+            recycle_chunk(ch);
             continue;
         }
         if (!import_stream_noted_) {
@@ -3603,12 +3680,24 @@ void Engine::drain_stream_imports_locked() {
                      humanb(p.p2p_arena->cap_bytes_per_card()).c_str());
         }
 
+        const int64_t chain_floor = floor_for(&p, ch.from_entry);
         std::vector<int64_t> all_at, at;
-        pc.absent(*ch.prompt, kNoMedia, ch.to_entry, &all_at);
-        for (int64_t b : all_at)
-            if (b >= ch.from_entry && b < ch.to_entry) at.push_back(b);
+        auto scan_absent = [&]() -> bool {
+            all_at.clear();
+            at.clear();
+            pc.absent(*ch.prompt, kNoMedia, ch.to_entry, &all_at);
+            if (!all_at.empty() && all_at.front() < chain_floor) return false;
+            for (int64_t b : all_at)
+                if (b >= ch.from_entry && b < ch.to_entry) at.push_back(b);
+            return true;
+        };
+        if (!scan_absent()) {
+            p.stream_failed.store(true, std::memory_order_release);
+            recycle_chunk(ch);
+            continue;
+        }
         if (at.empty()) {
-            recycle();
+            recycle_chunk(ch);
             continue;
         }
 
@@ -3620,17 +3709,27 @@ void Engine::drain_stream_imports_locked() {
         }
         if (need > 0) {
             (void)pc.evict_for(*ch.prompt, kNoMedia, need);
+            if (!scan_absent()) {
+                p.stream_failed.store(true, std::memory_order_release);
+                recycle_chunk(ch);
+                continue;
+            }
+            if (at.empty()) {
+                recycle_chunk(ch);
+                continue;
+            }
             need = (int64_t)at.size() - pc.restore_room();
         }
         if (need > 0) {
             p.stream_failed.store(true, std::memory_order_release);
-            recycle();
+            recycle_chunk(ch);
             continue;
         }
 
         constexpr int kRounds = 3;
         std::vector<TierJob> jobs;
         size_t got = 0;
+        bool chain_broken = false;
         for (int round = 0; round < kRounds; ++round) {
             jobs.assign(at.size(), TierJob{});
             for (size_t i = 0; i < at.size(); ++i) {
@@ -3648,52 +3747,75 @@ void Engine::drain_stream_imports_locked() {
             int64_t freed = pc.trim_for(*ch.prompt, kNoMedia, lack);
             if (freed < lack) freed += pc.evict_for(*ch.prompt, kNoMedia, lack - freed);
             if (freed <= 0) break;
+            if (!scan_absent()) { chain_broken = true; break; }
+            if (at.empty()) { got = 0; jobs.clear(); break; }
         }
-        if (got < jobs.size()) {
+        if (chain_broken || (!jobs.empty() && got < jobs.size())) {
             p.stream_failed.store(true, std::memory_order_release);
-            recycle();
+            recycle_chunk(ch);
+            continue;
+        }
+        if (jobs.empty()) {
+            recycle_chunk(ch);
             continue;
         }
 
+        /* Enqueue fast local HBM scatter on each decode rank without spawning per-chunk OS
+         * threads; all chunks in this batch share one ev_restore_ sync below. */
         const P2PParcelArena* p2p_in = p.p2p_arena.get();
         std::vector<std::vector<char>> mine(ranks_.size());
-        std::vector<std::vector<TierJob>> theirs(ranks_.size());
-        std::vector<std::thread> side;
-        for (size_t i = 1; i < ranks_.size(); ++i) {
-            theirs[i] = jobs;
-            side.emplace_back([this, i, &theirs, &mine, p2p_in] {
-                EngineScope es(owner_, cfg_.served_model_name.c_str());
-                (void)ranks_[i]->tierx.issue_restore(theirs[i], ranks_[i]->ctx.stream(), &mine[i],
-                                                     nullptr, /*reserved=*/true, nullptr,
-                                                     p2p_in, (int)i);
-            });
-        }
         (void)lead.tierx.issue_restore(jobs, lead.ctx.stream(), &mine[0], nullptr,
                                        /*reserved=*/true, nullptr, p2p_in, 0);
-        for (std::thread& t : side) t.join();
+        for (size_t i = 1; i < ranks_.size(); ++i) {
+            std::vector<TierJob> copy_jobs = jobs;
+            (void)ranks_[i]->tierx.issue_restore(copy_jobs, ranks_[i]->ctx.stream(), &mine[i],
+                                                 nullptr, /*reserved=*/true, nullptr,
+                                                 p2p_in, (int)i);
+        }
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
 
-        /* Wait for the fast local HBM scatter on decode's transfer streams (~0.1 ms/2K chunk) so
-         * the P2P staging slots can be safely recycled immediately for the next prefill chunk. */
-        const int ds = drain_tier_streams();
-        std::vector<char> ok(jobs.size(), ds >= 0 ? 1 : 0);
-        for (size_t r = 0; r < ranks_.size(); ++r)
-            for (size_t i = 0; i < ok.size(); ++i)
-                ok[i] = ok[i] && i < mine[r].size() && mine[r][i];
-        bool failed = (ds < 0);
-        for (char g : ok) failed = failed || !g;
-        if (failed) {
-            (void)lead.tierx.release_jobs(jobs, ok);
+        note_batch(&p, ch.from_entry);
+        LaunchedChunk lc;
+        lc.ch = std::move(ch);
+        lc.at = std::move(at);
+        lc.jobs = std::move(jobs);
+        lc.mine = std::move(mine);
+        launched.push_back(std::move(lc));
+    }
+
+    if (launched.empty()) return;
+
+    /* Wait once for ev_restore_ across all decode ranks (~0.1 ms, independent of unrelated
+     * Mover / writeback transfers on the shared stream) before indexing and recycling slots. */
+    const int ds = drain_restore_events();
+    for (LaunchedChunk& lc : launched) {
+        KVParcel& p = *lc.ch.parcel;
+        if (ds < 0) {
+            /* Unfenced GPU scatter: never free reserved blocks or staging slots while any rank's
+             * transfer might still read/write them. */
             p.stream_failed.store(true, std::memory_order_release);
-            if (ds >= 0) recycle();
             continue;
         }
-        std::vector<std::vector<int32_t>> blocks(at.size());
-        for (size_t i = 0; i < jobs.size(); ++i) blocks[i] = std::move(jobs[i].blocks);
-        const int64_t took = pc.import_entries(*ch.prompt, kNoMedia, at, blocks);
+        bool failed = false;
+        for (size_t r = 0; r < ranks_.size() && !failed; ++r) {
+            for (size_t i = 0; i < lc.jobs.size(); ++i) {
+                if (i >= lc.mine[r].size() || !lc.mine[r][i]) { failed = true; break; }
+            }
+        }
+        if (failed) {
+            /* ev_restore_ completed on all ranks (ds >= 0): safe to release ALL reserved blocks
+             * (none are imported) and recycle staging slots. */
+            lead.tierx.unreserve(lc.jobs);
+            p.stream_failed.store(true, std::memory_order_release);
+            recycle_chunk(lc.ch);
+            continue;
+        }
+        std::vector<std::vector<int32_t>> blocks(lc.at.size());
+        for (size_t i = 0; i < lc.jobs.size(); ++i) blocks[i] = std::move(lc.jobs[i].blocks);
+        const int64_t took = pc.import_entries(*lc.ch.prompt, kNoMedia, lc.at, blocks);
         hand_.import_entries.fetch_add(took);
         hand_.import_bytes.fetch_add(took * parcel_layout_.slot_bytes);
-        recycle();
+        recycle_chunk(lc.ch);
     }
 }
 
@@ -3918,17 +4040,32 @@ void Engine::handoff_import(const Request& req) {
         for (size_t r = 0; r < ranks_.size(); ++r)
             for (size_t i = 0; i < ok.size(); ++i)
                 ok[i] = ok[i] && i < mine[r].size() && mine[r][i];
-        /* A scatter may be queued against this parcel's slots until the step that reads the
-         * blocks has run. */
-        import_hold_.push_back(req.parcel_in);
         /* A rank that failed may have left another's scatter queued against the same ids, so
          * none goes back before every rank's transfer has stopped (report_tier_jobs). Where one
          * does not stop, the ids stay taken and nothing of the parcel is used. */
         bool failed = false;
         for (char g : ok) failed = failed || !g;
-        if (failed && (drain_tier_streams() < 0 || lead.tierx.release_jobs(jobs, ok) < 0)) {
-            hand_.import_failed.fetch_add(1);
-            return;
+        if (failed) {
+            import_hold_.push_back(req.parcel_in);
+            if (drain_tier_streams() < 0 || lead.tierx.release_jobs(jobs, ok) < 0) {
+                hand_.import_failed.fetch_add(1);
+                return;
+            }
+        } else if (p.p2p_streaming) {
+            /* Streaming P2P tail: wait for the fast local HBM scatter (~0.1 ms) and immediately
+             * recycle tail staging slots back to P2PParcelArena (waking prefill right away)
+             * instead of pinning the ring until the decode step finishes. */
+            if (drain_restore_events() >= 0) {
+                p.release_p2p_slots();
+            } else {
+                import_hold_.push_back(req.parcel_in);
+                hand_.import_failed.fetch_add(1);
+                return;
+            }
+        } else {
+            /* A scatter may be queued against this parcel's slots until the step that reads the
+             * blocks has run. */
+            import_hold_.push_back(req.parcel_in);
         }
         for (size_t i = 0; i < jobs.size(); ++i) {
             if (ok[i]) blocks[i] = std::move(jobs[i].blocks);

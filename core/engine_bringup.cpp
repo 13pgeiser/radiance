@@ -5662,16 +5662,19 @@ int Engine::configure_kv() {
                                      (long long)cfg_.handoff_p2p_mib, rad_strerror(ps));
                         } else {
                             p2p_parcel_arena_ = p2p;
-                            p2p_stream_sink_ = std::make_shared<P2PStreamSink>([this] { sched_.wake(); });
+                            const bool stream_ok = p2p->capacity_slots() >= 2;
+                            if (stream_ok)
+                                p2p_stream_sink_ = std::make_shared<P2PStreamSink>([this] { sched_.wake(); });
                             parcel_layout_.p2p_arena = p2p;
                             parcel_layout_.p2p_stream_sink = p2p_stream_sink_;
                             RAD_INFO("handoff: P2P VRAM staging opened on decode card(s) -- %s a "
-                                     "card (%lld tokens in %lld slots of %s a rank; chunk streaming "
-                                     "enabled)",
+                                     "card (%lld tokens in %lld slots of %s a rank; %s)",
                                      humanb(p2p->cap_bytes_per_card()).c_str(),
                                      (long long)(p2p->capacity_slots() * tc.block_tokens),
                                      (long long)p2p->capacity_slots(),
-                                     humanb(rk_eb.empty() ? 0 : rk_eb[0]).c_str());
+                                     humanb(rk_eb.empty() ? 0 : rk_eb[0]).c_str(),
+                                     stream_ok ? "chunk streaming enabled"
+                                               : "non-streaming, <2 slots");
                         }
                     }
                 }

@@ -281,20 +281,18 @@ int64_t P2PParcelArena::free_slots_count() const {
 }
 
 bool P2PStreamSink::push(P2PStreamChunk&& c) {
-    WakeFn wake;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (closed_) {
-            if (c.parcel && c.parcel->p2p_arena && !c.slots.empty())
-                c.parcel->p2p_arena->free_slots(c.slots);
-            c.slots.clear();
-            return false;
-        }
-        queue_.push_back(std::move(c));
-        pending_.store((int64_t)queue_.size(), std::memory_order_release);
-        wake = wake_;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (closed_) {
+        if (c.parcel && c.parcel->p2p_arena && !c.slots.empty())
+            c.parcel->p2p_arena->free_slots(c.slots);
+        c.slots.clear();
+        return false;
     }
-    if (wake) wake();
+    queue_.push_back(std::move(c));
+    pending_.store((int64_t)queue_.size(), std::memory_order_release);
+    /* Invoke wake_ under mu_ so close() clearing wake_ under mu_ guarantees no concurrent call
+     * can outlive Engine::~Engine() / Scheduler destruction. */
+    if (wake_) wake_();
     return true;
 }
 
@@ -311,6 +309,7 @@ void P2PStreamSink::close() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         closed_ = true;
+        wake_ = nullptr;
         dropped.swap(queue_);
         pending_.store(0, std::memory_order_release);
     }

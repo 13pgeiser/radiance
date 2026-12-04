@@ -828,7 +828,17 @@ int Scheduler::preempt_until(const std::function<bool()>& enough) {
     std::lock_guard<std::mutex> lk(mu_);
     int n = 0;
     while (!running_.empty() && !enough()) {
-        preempt_back();
+        size_t victim = running_.size();
+        for (size_t k = running_.size(); k-- > 0; ) {
+            if (!reqs_[(size_t)running_[k]]->export_copy) { victim = k; break; }
+        }
+        if (victim == running_.size()) break;   /* every running sequence has an export copy in flight */
+        if (victim + 1 < running_.size()) {
+            const int32_t vslot = running_[victim];
+            running_.erase(running_.begin() + (ptrdiff_t)victim);
+            running_.push_back(vslot);
+        }
+        if (!preempt_back()) break;
         ++n;
     }
     return n;
@@ -2801,6 +2811,7 @@ const RadBatch* Scheduler::step(int* status) {
             for (size_t k = running_.size(); k-- > i; ) {
                 if (!reqs_[(size_t)running_[k]]->export_copy) { victim_idx = k; break; }
             }
+            const bool no_victim = (victim_idx == running_.size());
             const bool last = victim_idx == i;
             bool other_export_copy = false;
             if (last) {
@@ -2811,16 +2822,17 @@ const RadBatch* Scheduler::step(int* status) {
                     }
                 }
             }
-            const bool has_export_copy = last && other_export_copy;
+            const bool has_export_copy = no_victim || (last && other_export_copy);
             if (!kv_->can_ever_fit(r.n_computed + want) || (last && i == 0 && !has_export_copy)) {
                 /* §17: either no pool could serve this length, or the request runs alone and
-                 * still cannot grow. Fail the request rather than deadlock. */
+                 * still cannot grow. Fail the request rather than deadlock; defer block release if
+                 * a streaming P2P copy is currently reading from this sequence's KV blocks. */
                 RAD_WARN("request %llu failed: the KV pool cannot hold %lld tokens%s",
                          (unsigned long long)r.id, (long long)(r.n_computed + want),
                          kv_->can_ever_fit(r.n_computed + want)
                              ? " and nothing else is left to preempt"
                              : " at any occupancy");
-                close_request(s, ReqState::Failed, "kv_exhausted", false, true, RAD_E_FULL,
+                close_request(s, ReqState::Failed, "kv_exhausted", s.export_copy, true, RAD_E_FULL,
                               "the KV pool cannot hold it");
                 failed = true;
                 break;
@@ -3846,23 +3858,31 @@ int Scheduler::commit(StepResult& res) {
                 s.export_cursor = p.end_entry();
                 exports_.push_back(std::move(d));
                 n_export_due_.fetch_add(1, std::memory_order_acq_rel);
-            } else if (!done && !s.exporting && p.p2p_streaming && bt > 0 &&
-                       !p.stream_failed.load(std::memory_order_relaxed)) {
-                /* Intermediate prefill chunk finished: enqueue its newly completed immutable KV
-                 * entries for async P2P streaming while the next prefill chunk computes. */
-                if (s.export_cursor < 0) s.export_cursor = p.first_entry();
-                const int64_t completed_end = std::min(r.n_computed / bt, p.end_entry());
-                if (completed_end > s.export_cursor) {
-                    ExportDue d;
-                    d.id = r.id;
-                    d.gen = s.export_gen;
-                    d.parcel = r.parcel_out;
-                    d.from_entry = s.export_cursor;
-                    d.to_entry = completed_end;
-                    d.is_final = false;
-                    s.export_cursor = completed_end;
-                    exports_.push_back(std::move(d));
-                    n_export_due_.fetch_add(1, std::memory_order_acq_rel);
+            } else if (!done && !s.exporting && p.p2p_streaming && bt > 0) {
+                if (p.stream_failed.load(std::memory_order_acquire)) {
+                    /* An earlier streamed chunk failed on decode: fail immediately instead of
+                     * computing the rest of a prompt whose parcel can no longer succeed. */
+                    p.state.store(RAD_E_FULL, std::memory_order_release);
+                    close_request(s, ReqState::Failed, "handoff_stream_failed",
+                                  carried || s.export_copy, true, RAD_E_FULL,
+                                  "streaming P2P handoff failed on decode");
+                } else {
+                    /* Intermediate prefill chunk finished: enqueue its newly completed immutable KV
+                     * entries for async P2P streaming while the next prefill chunk computes. */
+                    if (s.export_cursor < 0) s.export_cursor = p.first_entry();
+                    const int64_t completed_end = std::min(r.n_computed / bt, p.end_entry());
+                    if (completed_end > s.export_cursor) {
+                        ExportDue d;
+                        d.id = r.id;
+                        d.gen = s.export_gen;
+                        d.parcel = r.parcel_out;
+                        d.from_entry = s.export_cursor;
+                        d.to_entry = completed_end;
+                        d.is_final = false;
+                        s.export_cursor = completed_end;
+                        exports_.push_back(std::move(d));
+                        n_export_due_.fetch_add(1, std::memory_order_acq_rel);
+                    }
                 }
             }
         } else if (r.max_tokens > 0 && (int64_t)r.output.size() >= r.max_tokens) {
