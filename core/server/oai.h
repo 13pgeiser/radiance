@@ -388,8 +388,8 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
  * reranker, with one id2label entry for each value of its pooled row (one logit a label). */
 bool is_classifier(const IEmbedder* embed);
 /* vLLM's /classify: `input` a string, a list of strings, a list of token ids or a list of them, one
- * prompt each (ids taken as given), none longer than the
- * model's max_position_embeddings (or max-model-len) and none truncated. */
+ * prompt each (ids taken as given), none longer than the model's max_position_embeddings (or
+ * max-model-len) and none truncated. */
 int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                            OaiRequest* out, ApiError* err);
 /* The probabilities a classifier's logits stand for, as transformers' loss reads them:

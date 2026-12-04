@@ -3453,7 +3453,8 @@ std::vector<std::string> classifier_labels(const RadModelMeta* meta) {
 bool is_classifier(const IEmbedder* embed) {
     if (!embed || is_reranker(embed)) return false;
     const RadModelMeta* meta = embed->metadata();
-    if (!meta || !std::strstr(rad_meta_gets(meta, "architectures", ""), "ForSequenceClassification"))
+    if (!meta) return false;
+    if (!std::strstr(rad_meta_gets(meta, "architectures", ""), "ForSequenceClassification"))
         return false;
     const int64_t n = (int64_t)classifier_labels(meta).size();
     return n >= 1 && n == embed->dim();
@@ -3515,7 +3516,10 @@ int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiL
     auto it = b.find("input");
     const char* kForms = "expected a string, a nonempty list of strings, a list of token ids or a "
                          "nonempty list of them";
-    if (it == b.end() || it->is_null()) { *err = err_bad("input", "is required"); return RAD_E_INVAL; }
+    if (it == b.end() || it->is_null()) {
+        *err = err_bad("input", "is required");
+        return RAD_E_INVAL;
+    }
     std::vector<json> items;
     if (it->is_string() || (it->is_array() && !it->empty() && it->front().is_number_integer()))
         items.push_back(*it);
@@ -3551,12 +3555,16 @@ int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiL
             return RAD_E_INVAL;
         }
         const int64_t n = (int64_t)p.tokens.size();
-        if (n == 0) { *err = err_bad("input", "input " + std::to_string(i) + " tokenised to nothing"); return RAD_E_INVAL; }
+        if (n == 0) {
+            *err = err_bad("input", "input " + std::to_string(i) + " tokenised to nothing");
+            return RAD_E_INVAL;
+        }
         if (cap > 0 && n > cap) {
-            *err = err_bad("input", "This model's maximum context length is " + std::to_string(cap) +
-                                        " tokens. However, input " + std::to_string(i) + " contains " +
-                                        std::to_string(n) + " tokens. Please reduce the length of "
-                                        "the input; it is not truncated.");
+            *err = err_bad("input", "This model's maximum context length is " +
+                                        std::to_string(cap) + " tokens. However, input " +
+                                        std::to_string(i) + " contains " + std::to_string(n) +
+                                        " tokens. Please reduce the length of the input; it is "
+                                        "not truncated.");
             err->code = "context_length_exceeded";
             err->n_prompt_tokens = n;
             err->n_ctx = cap;

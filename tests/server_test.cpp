@@ -7229,7 +7229,7 @@ TEST(classify_answers_vllms_shape_with_labels_probabilities_and_usage) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
-TEST(classify_refuses_long_inputs_and_unsupported_options_and_other_models) {
+TEST(classify_refuses_long_inputs_unsupported_options_nonfinite_logits_and_other_models) {
     ClassifierInfo info;
     Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
         d.embed = &info;
@@ -7250,6 +7250,10 @@ TEST(classify_refuses_long_inputs_and_unsupported_options_and_other_models) {
     /* vLLM's defaults are accepted. */
     CHECK_EQ(f.post("/classify", R"({"input":"a","add_special_tokens":true,"priority":0})").status,
              200);
+    f.sched.join_all();
+    /* A non-finite logit fails the request rather than answering null probabilities. */
+    f.sched.embedding = {0.f, std::numeric_limits<float>::quiet_NaN(), 0.f};
+    CHECK_EQ(f.post("/classify", R"({"input":"a"})").status, 500);
     f.sched.join_all();
     CHECK_EQ(f.srv->in_flight(), 0);
     /* Not a classifier: an embedding model, a reranker, a generator. */

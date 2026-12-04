@@ -477,7 +477,7 @@ void Server::log_admitted(const OaiRequest& r) const {
     const char* kind = r.endpoint == Endpoint::Chat       ? "chat"
                        : r.endpoint == Endpoint::Rerank   ? "rerank"
                        : r.endpoint == Endpoint::Classify ? "classify"
-                                                        : "completion";
+                                                          : "completion";
     if (r.endpoint == Endpoint::Chat)
         RAD_INFO("req %s %s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
@@ -1844,7 +1844,9 @@ HttpResponse Server::handle_embeddings(const HttpRequest& req) {
     return serve_pooled(req, Pooled::Embed);
 }
 
-HttpResponse Server::handle_rerank(const HttpRequest& req) { return serve_pooled(req, Pooled::Rerank); }
+HttpResponse Server::handle_rerank(const HttpRequest& req) {
+    return serve_pooled(req, Pooled::Rerank);
+}
 
 HttpResponse Server::handle_classify(const HttpRequest& req) {
     return serve_pooled(req, Pooled::Classify);
@@ -1984,6 +1986,12 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
                                       req.peer);
             }
         } else if (classify) {
+            if (!std::all_of(out.begin(), out.end(), [](float x) { return std::isfinite(x); })) {
+                retire(gens);
+                release(n_in);
+                return error_response(err_internal("the classifier returned a non-finite logit"),
+                                      req.peer);
+            }
             classify_probs(deps_.embed, r.use_activation, &out);
         } else {
             double ss = 0.0;
