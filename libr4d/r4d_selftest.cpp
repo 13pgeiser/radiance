@@ -20777,6 +20777,139 @@ static void ds_mr_perf(const Plugin& pl, const char* mlist, int iters, const cha
  * codes' dtype, must be had_quant_act_i8g's over it byte for byte. Row counts reach
  * the per-row kernels, decode tiles and prefill tile; the null stream takes the unfused path, a
  * real one the fused finishers. `form` pins one kernel family where exported (0: the rule). */
+/* The gated residual's read over E4M3 mixers against the same read over bf16 ones: hc_read_e4m3
+ * against hc_read_bf16 over the same weights, at Qwen4-35B-A3B's shape (n 2048, four streams,
+ * lowrank 256, its up group 64) and at Qwen3.8-Flash-Next's (n 2560, lowrank 320). The E4M3 scales are powers of
+ * two, so every code times its scale is exact in bf16 and the two rows multiply the same values;
+ * they differ only in how they sum, and in the bf16 rounding of d and of the gates that a different
+ * order can move by a unit. x is held to a tolerance of that size (at Flash-Next's shape, where the
+ * E4M3 row's fused path is the served one, it lands within 4e-2 of max|x| and 1.1e-3 rms), the inject gains likewise, and
+ * the E4M3 row's int8 twin and rotated twin to the host quantiser and had_quant_act_i8g over the x
+ * it wrote, as hc_read_i8 holds them at Flash-Next's shape. The row counts cover each decode form
+ * (up to 16 rows, up to 64) and the prefill form (one slice, and a ragged one). */
+static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
+    const RadKernelInfo* r8 = find(pl, "hc_read_e4m3");
+    const RadKernelInfo* rb = find(pl, "hc_read_bf16");
+    const std::string nm = fmt("hc_read_e4m3 against hc_read_bf16 at n %lld, lowrank %lld, M=%lld",
+                               (long long)n, (long long)lr, (long long)M);
+    if (!r8 || !rb) { skip(nm.c_str(), "row absent"); return; }
+    const int64_t hc = 4, HN = hc * n, grp = 128, nkb = n / grp;
+    const int64_t dg = r4d_hc8::down_group(HN), ug = r4d_hc8::up_group(lr);
+    const int64_t dld = r4d_hc8::row_bytes(HN, dg), uld = r4d_hc8::row_bytes(lr, ug);
+    StXorShift64 rnd(0x2545F4914F6CDD1Dull ^ (uint64_t)M);
+    std::vector<uint16_t> hh((size_t)(M * HN));
+    for (auto& v : hh) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    std::vector<float> wg((size_t)HN);
+    for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    /* Codes as hc_read_i8's; scales 2^-9 to 2^-6, so a weight is 3e-5 to 3.5. */
+    auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld, std::vector<uint16_t>& dec) {
+        std::vector<uint8_t> b((size_t)(rows * ld), 0);
+        dec.assign((size_t)(rows * K), 0);
+        for (int64_t r0 = 0; r0 < rows; ++r0) {
+            uint8_t* row = b.data() + r0 * ld;
+            float* sc = (float*)(row + K);
+            for (int64_t g = 0; g < K / G; ++g) sc[g] = std::ldexp(1.0f, -6 - (int)(rnd() % 4));
+            for (int64_t k = 0; k < K; ++k) {
+                row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+                dec[(size_t)(r0 * K + k)] = h_to_bf16(h_e4m3(row[k]) * sc[k / G]);
+            }
+        }
+        return b;
+    };
+    std::vector<uint16_t> downb, upb;
+    std::vector<uint8_t> down = plane(lr, HN, dg, dld, downb);
+    std::vector<uint8_t> up   = plane(HN, lr, ug, uld, upb);
+    std::vector<uint16_t> injw((size_t)(hc * HN));
+    for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+    const size_t xb = (size_t)(M * n * 2), ib = (size_t)(M * hc * 2), qb = (size_t)(M * n),
+                 sb = (size_t)(M * nkb * 4);
+    void* d_h = dput(hh), *d_w = dput(wg), *d_dn = dput(down), *d_up = dput(up);
+    void* d_dnb = dput(downb), *d_upb = dput(upb), *d_iw = dput(injw);
+    void* d_x = dalloc(xb), *d_inj = dalloc(ib), *d_q = dalloc(qb), *d_qs = dalloc(sb);
+    void* d_rq = dalloc(qb), *d_rs = dalloc(sb);
+    if (!d_h || !d_w || !d_dn || !d_up || !d_dnb || !d_upb || !d_iw || !d_x || !d_inj || !d_q ||
+        !d_qs || !d_rq || !d_rs) {
+        ok(nm.c_str(), false, "hipMalloc failed");
+        dfree_all();
+        return;
+    }
+    struct FreeGuard { ~FreeGuard() { dfree_all(); } } guard;
+    struct Out { std::vector<uint8_t> x, inj, q, qs, rq, rs; };
+    Out out[2];
+    for (int pass = 0; pass < 2; ++pass) {               /* 0: E4M3 mixers, 1: bf16 */
+        const bool f8 = pass == 0;
+        const RadKernelInfo* r = f8 ? r8 : rb;
+        std::vector<RadTensor> ts = { T(d_h,  RAD_BF16,   { M, HN }), T(d_w,  RAD_F32,    { HN }),
+            f8 ? T(d_dn, RAD_F8E4M3, { lr, HN }) : T(d_dnb, RAD_BF16, { lr, HN }),
+            f8 ? T(d_up, RAD_F8E4M3, { HN, lr }) : T(d_upb, RAD_BF16, { HN, lr }),
+            T(d_iw, RAD_BF16,   { hc, HN }), T(d_x,  RAD_BF16,   { M, n }),
+            T(d_inj, RAD_BF16,  { M, hc }), T(d_q,  RAD_I8,     { M, n }),
+            T(d_qs, RAD_F32,    { M, nkb }), T(d_rq, RAD_I8,     { M, n }),
+            T(d_rs, RAD_F32,    { M, nkb }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr),
+            PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1),
+            PI("group", grp), PI("rotate", 1), PS("mix", f8 ? "e4m3" : "bf16") };
+        RadArgs a = make_args(ts, ps, r);
+        st_memset(d_x, 0, xb); st_memset(d_q, 0, qb); st_memset(d_qs, 0, sb);
+        st_memset(d_rq, 0, qb); st_memset(d_rs, 0, sb); st_memset(d_inj, 0, ib);
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+            ok(nm.c_str(), false, fmt("%s rc=%d", r->name, rc));
+            return;
+        }
+        auto get = [&](std::vector<uint8_t>& v, void* d, size_t b) {
+            v.resize(b); st_memcpy(v.data(), d, b, hipMemcpyDeviceToHost);
+        };
+        get(out[pass].x, d_x, xb); get(out[pass].inj, d_inj, ib); get(out[pass].q, d_q, qb);
+        get(out[pass].qs, d_qs, sb); get(out[pass].rq, d_rq, qb); get(out[pass].rs, d_rs, sb);
+        if (!f8) continue;
+        /* The E4M3 run's twins, from the x it left in d_x (the bf16 run overwrites it next). */
+        const RadKernelInfo* rh = find(pl, "had_quant_act_i8g");
+        void* d_q2 = dalloc(qb), *d_s2 = dalloc(sb);
+        std::vector<RadTensor> th = { T(d_x, RAD_BF16, { M, n }), T(d_q2, RAD_I8, { M, n }),
+                                      T(d_s2, RAD_F32, { M, nkb }) };
+        std::vector<RadParam> ph = { PI("M", M), PI("n", n), PI("group", grp), PS("dtype", "bf16") };
+        RadArgs ah = make_args(th, ph);
+        if (!rh || !d_q2 || !d_s2 || rh->launch(&ah, nullptr) != RAD_OK ||
+            st_stream_sync(nullptr) != hipSuccess) {
+            ok(nm.c_str(), false, "had_quant_act_i8g did not run");
+            return;
+        }
+        std::vector<uint8_t> q2(qb), s2(sb);
+        st_memcpy(q2.data(), d_q2, qb, hipMemcpyDeviceToHost);
+        st_memcpy(s2.data(), d_s2, sb, hipMemcpyDeviceToHost);
+        if (q2 != out[0].rq || s2 != out[0].rs) {
+            ok(nm.c_str(), false, "the rotated twin differs from had_quant_act_i8g over x");
+            return;
+        }
+    }
+    const int64_t miss = i8_code_misses((const uint16_t*)out[0].x.data(), n,
+                                        (const int8_t*)out[0].q.data(), n,
+                                        (const float*)out[0].qs.data(), nkb, M, n);
+    auto cmp = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, double* rel,
+                  double* rms) {
+        const uint16_t* pa = (const uint16_t*)a.data();
+        const uint16_t* pb = (const uint16_t*)b.data();
+        const size_t cnt = a.size() / 2;
+        double mx = 0.0, dmax = 0.0, ss = 0.0, sd = 0.0;
+        for (size_t i = 0; i < cnt; ++i) {
+            const double va = h_bf16(pa[i]), vb = h_bf16(pb[i]), d = std::fabs(va - vb);
+            mx = std::max(mx, std::fabs(vb));
+            dmax = std::max(dmax, d);
+            ss += vb * vb;
+            sd += d * d;
+        }
+        *rel = mx > 0.0 ? dmax / mx : (dmax > 0.0 ? 1.0 : 0.0);
+        *rms = ss > 0.0 ? std::sqrt(sd / ss) : (sd > 0.0 ? 1.0 : 0.0);
+    };
+    double xrel = 0, xrms = 0, irel = 0, irms = 0;
+    cmp(out[0].x, out[1].x, &xrel, &xrms);
+    cmp(out[0].inj, out[1].inj, &irel, &irms);
+    ok(nm.c_str(), xrel <= 5e-2 && xrms <= 2.5e-3 && irel <= 1e-2 && miss == 0,
+       fmt("x: max %.2e of max|x|, rms %.2e; inj: max %.2e, rms %.2e; %lld int8 codes off",
+           xrel, xrms, irel, irms, (long long)miss));
+}
+
 static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form) {
     const RadKernelInfo* r = find(pl, "hc_read_e4m3");
     if (!r) { skip("hc_read_e4m3 int8 codes", "row absent"); return; }
@@ -36633,6 +36766,12 @@ static void device_phase(const Plugin& pl) {
         /* The 48-row tile (33 to 48 rows) against the 64-row tile at the same rows. */
         for (int64_t m : { 33, 40, 47, 48 })
             for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 2);
+    }
+    if (sel("hc_read_mixers")) {
+        if (!g_case) std::printf("\nthe gated residual's read over E4M3 mixers against bf16 ones, "
+                                 "at Qwen4-35B-A3B's and Flash-Next's shapes\n");
+        for (int64_t m : { 1, 2, 7, 16, 17, 33, 64, 65, 300, 1024, 1500 }) hc_read_mixers(pl, m, 2048, 256);
+        for (int64_t m : { 1, 16, 33, 300, 1500 }) hc_read_mixers(pl, m, 2560, 320);
     }
     if (sel("hc_read_bf16")) {
         if (!g_case) std::printf("\nthe gated residual's read over bf16 mixing matrices at the "
