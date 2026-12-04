@@ -114,7 +114,21 @@ __device__ __forceinline__ void r3dh_chain_acquire() {
     asm volatile("s_dcache_inv" ::: "memory");
 }
 
-__device__ __forceinline__ void r3dh_chain_wait() {
+/* R3D_T169 (ticket 169, PATHS.md §5 #69): the 8 bytes before the record say whether this launch's chained
+ * forms read the record once a block. One uniform scalar load, in the record's own cache line. */
+__device__ __forceinline__ bool r3dh_chain_once() {
+    const unsigned long long* f =
+        (const unsigned long long*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() + RAD_CHAIN_FLAG_OFF);
+    return *f == RAD_CHAIN_FLAG_ONCE;
+}
+/* This block's counter pointer: written by the wait, read by the completion, so nothing is held in a register
+ * across the body. 0 = this launch carries no record. */
+__device__ __forceinline__ unsigned long long** r3dh_chain_ctr_slot() {
+    __shared__ unsigned long long* ctr;
+    return &ctr;
+}
+
+__device__ __forceinline__ void r3dh_chain_wait_plain() {
     const HaloChainRec* r = r3dh_chain_rec();
     if (!r) return;
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
@@ -135,12 +149,47 @@ __device__ __forceinline__ void r3dh_chain_wait() {
 }
 
 // After the block's last write: release, then one add a block.
-__device__ __forceinline__ void r3dh_chain_done() {
+__device__ __forceinline__ void r3dh_chain_done_plain() {
     const HaloChainRec* r = r3dh_chain_rec();
     if (!r) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+/* R3D_T169: one thread of the block reads the record; every other wave reads one uniform flag word. The block's
+ * barrier count is the same as the plain form's (one in the wait, one in the completion), and the counter add is
+ * still exactly one a block. */
+__device__ __forceinline__ void r3dh_chain_wait() {
+    if (!r3dh_chain_once()) { r3dh_chain_wait_plain(); return; }
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+        const HaloChainRec* r = r3dh_chain_rec();          /* the block's only record read */
+        unsigned long long* ctr = r ? r->ctr : nullptr;
+        *r3dh_chain_ctr_slot() = ctr;
+        if (ctr) {
+            const unsigned long long target = r->target;
+            int n = 0;
+            while (__hip_atomic_load(ctr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
+                if (n < R3DH_CHAIN_FAST) {
+                    __builtin_amdgcn_s_sleep(1);
+                    ++n;
+                } else {
+                    __builtin_amdgcn_s_sleep(R3DH_CHAIN_SLOW);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    r3dh_chain_acquire();
+}
+__device__ __forceinline__ void r3dh_chain_done() {
+    if (!r3dh_chain_once()) { r3dh_chain_done_plain(); return; }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+        unsigned long long* ctr = *r3dh_chain_ctr_slot();
+        if (ctr) __hip_atomic_fetch_add(ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
 }
 #endif  /* __HIP__ */

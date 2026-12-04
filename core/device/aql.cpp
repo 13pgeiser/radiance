@@ -637,15 +637,24 @@ struct Stream {
     char*           bounce = nullptr;         /* pinned, for pageable copies */
     std::mutex      bounce_mu;
     /* Chained launches (RadKernelChainFn): the completion counter every block of a chained kernel
-     * adds 1 to (in the slot after the argument ring), the blocks of chained kernels issued so
-     * far, and whether the last packet on the queue was a chained kernel. */
+     * adds 1 to, the blocks of chained kernels issued so far, and whether the last packet on the
+     * queue was a chained kernel. */
     uint64_t*       chain_ctr = nullptr;
-    /* Whether launches on this queue may chain. A chained kernel's blocks add to the counter that
-     * follows the argument ring, and a chained prologue waiting on an earlier packet spins on it;
-     * with the ring in pinned host memory every one of those adds and spins crosses the link, so
-     * chaining is off there (RADIANCE_AQL_HOST_CHAIN=1 forces it back on). What that costs is only
-     * the launch overlap chained launches buy: a row plays unchained and correct, a few
-     * microseconds later. */
+    /* `chain_ctr`'s own VRAM block, where the argument ring is in host memory and the counter
+     * cannot follow it (the CPU has no BAR mapping to write there); null when the counter sits in
+     * the ring's last slot, which the host writes directly. */
+    void*           chain_ctr_mem = nullptr;
+    /* A copy engine has just written the counter's zero (hsa_amd_memory_async_copy may leave a
+     * stale line behind for a plain read), so the first chained launch on this queue takes a
+     * system-scope acquire: that empties the L2 and the kernel reads the zero from VRAM. */
+    bool            chain_ctr_cold = false;
+    /* Whether launches on this queue may chain. A chained kernel's blocks add to the counter and a
+     * chained prologue waiting on an earlier packet spins on it; with the ring in pinned host
+     * memory the counter is a small VRAM block instead, so those adds and spins stay on the card.
+     * Chaining stays off in that layout all the same: every block still reads its chain record out
+     * of the host slot, and that measured twice the step time on a 27B decode (see a_stream_create).
+     * RADIANCE_AQL_HOST_CHAIN=1 turns it on there. What turning it off costs is only the launch
+     * overlap chained launches buy: a row plays unchained and correct, a few microseconds later. */
     bool            chain_ok = false;
     uint64_t        chain_issued = 0;
     /* The blocks issued before the last packet that depends on what precedes it: what a chained
@@ -1302,7 +1311,10 @@ inline int acquire_scope(Stream* s, uint64_t idx, bool forced, bool* asked) {
  * The acquire also held the launch until the slot the host had just written was in VRAM
  * (host_writes_out). Without that flush a bare chained launch stopped a server: a chained
  * card-side copy on a card's second queue never finished. So a card whose arguments are in VRAM
- * and that gives no flush register keeps the acquire on its chained launches.
+ * and that gives no flush register keeps the acquire on its chained launches. A card whose
+ * argument ring is in pinned host memory keeps it too: without it the card may serve the chain
+ * record out of a stale L2 line of the slot it lapped, find no record, and play unchained behind
+ * a launch it had to wait for (8 readers of 102400 stale in a probe on a 7900 XTX).
  * RADIANCE_AQL_CHAIN_FENCE=1 keeps it on every chained launch, to rule this out. */
 inline bool chain_bare(const Stream* s) {
     static const bool keep = [] {
@@ -1342,13 +1354,65 @@ inline bool card_shared(const Stream* s) {
 /* The chain record of a chained launch (RadKernelChainFn) at `slot`: wait for the first `target`
  * chained blocks issued on `s`. `on` false writes a record no kernel accepts. */
 inline void chain_record(Stream* s, char* slot, bool on, uint64_t target) {
+    /* R3D_T169 (ticket 169): whether the chained forms may read this record once a block. Read once. */
+    static const bool once = [] {
+        const char* p = std::getenv("R3D_T169");
+        return p && p[0] == '1';
+    }();
     uint64_t rec[4];
     rec[0] = on ? RAD_CHAIN_MAGIC : 0;
     rec[1] = target;
     rec[2] = (uint64_t)(uintptr_t)s->chain_ctr;
     rec[3] = rec[0] ^ rec[1] ^ rec[2] ^ RAD_CHAIN_CHECK;
     std::memcpy(slot + RAD_CHAIN_KARG_OFF, rec, sizeof rec);
+    const uint64_t flag = on && once ? RAD_CHAIN_FLAG_ONCE : 0;
+    std::memcpy(slot + RAD_CHAIN_FLAG_OFF, &flag, sizeof flag);
 }
+/* A pinned 64 bytes of zero, the source of the copy that clears a counter the host cannot write.
+ * Allocated once, allowed to every card; the process keeps it as long as its cards. */
+void* chain_zero_src() {
+    static void* z = [] {
+        void* p = nullptr;
+        if (!G().has_host_fine) return (void*)nullptr;
+        if (hsa_amd_memory_pool_allocate(G().host_fine, 64, 0, &p) != HSA_STATUS_SUCCESS)
+            return (void*)nullptr;
+        for (const Dev& d : G().dev)
+            hsa_amd_agents_allow_access(1, &d.agent, nullptr, p);
+        std::memset(p, 0, 64);
+        _mm_sfence();
+        note_alloc(p, 64, -1);
+        return p;
+    }();
+    return z;
+}
+
+/* Put the chain counter back to 0 before anything is launched at it. The host writes it where it
+ * is VRAM behind the BAR, and writes nothing where the ring is host memory: there the counter is
+ * VRAM the CPU cannot address, so the copy engine puts the zero there and the host waits for its
+ * completion. That wait orders every launch that follows: no chained prologue can read the counter
+ * before the reset has landed, since none is submitted until this returns. */
+int chain_ctr_clear(Stream* s, const Dev& d) {
+    if (!d.host_kargs) {
+        *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
+        return RAD_OK;
+    }
+    void* src = chain_zero_src();
+    if (!src) return RAD_E_NOMEM;
+    hsa_signal_t sig{};
+    if (hsa_signal_create(1, 0, nullptr, &sig) != HSA_STATUS_SUCCESS) return RAD_E_DEVICE;
+    if (hsa_amd_memory_async_copy(s->chain_ctr, d.agent, src, G().cpu, sizeof(uint64_t),
+                                  0, nullptr, sig) != HSA_STATUS_SUCCESS) {
+        hsa_signal_destroy(sig);
+        return RAD_E_DEVICE;
+    }
+    hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
+    const int64_t v = hsa_signal_load_scacquire(sig);
+    hsa_signal_destroy(sig);
+    if (v < 0) return RAD_E_DEVICE;
+    s->chain_ctr_cold = true;
+    return RAD_OK;
+}
+
 inline uint64_t blocks_of(const hsa_kernel_dispatch_packet_t* p) {
     auto n = [](uint32_t g, uint16_t b) { return b ? (uint64_t)((g + b - 1u) / b) : 1u; };
     return n(p->grid_size_x, p->workgroup_size_x) * n(p->grid_size_y, p->workgroup_size_y) *
@@ -1356,6 +1420,7 @@ inline uint64_t blocks_of(const hsa_kernel_dispatch_packet_t* p) {
 }
 static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_REC_BYTES <= kKargSlot,
               "the chain record sits in an argument slot's tail, past every kernel's arguments");
+static_assert(RAD_CHAIN_FLAG_OFF >= kKargMax && RAD_CHAIN_FLAG_OFF + 8 <= RAD_CHAIN_KARG_OFF, "the once-a-block flag sits between the arguments and the record");
 
 int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
             uint64_t* out_idx = nullptr) {
@@ -1443,7 +1508,9 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
         s->ride.handle = 0;
     }
     bool asked = false;
-    const int acq = acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0, &asked);
+    const int acq = acquire_scope(s, idx,
+                                  (fence & kFenceAcquireSystem) != 0 ||
+                                      (chain && s->chain_ctr_cold), &asked);
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
      * the bit, since its completion must cover everything before it. */
@@ -1458,6 +1525,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     s->chain_frontier = s->chain_issued;
     s->frontier_open = !keep;
     if (chain) s->chain_issued += blocks_of(p);
+    if (chain) s->chain_ctr_cold = false;
     s->prev_chained = chain;
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
     s->peer_inflight = keep ? t_peer : s->peer_inflight || t_peer;
@@ -1580,7 +1648,9 @@ struct PlayRun {
             }
         }
         bool asked = false;
-        const int acq = acquire_scope(s, idx, (r.fence & kFenceAcquireSystem) != 0, &asked);
+        const int acq = acquire_scope(s, idx,
+                                      (r.fence & kFenceAcquireSystem) != 0 ||
+                                          (chain && s->chain_ctr_cold), &asked);
         int rel = (r.fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
         if (rel < rel_min) rel = rel_min;
         /* A dispatch carrying a record keeps the bit: its completion must cover everything before
@@ -1613,6 +1683,7 @@ struct PlayRun {
             s->frontier_open = !ordered;
         }
         if (chain) s->chain_issued += blocks_of(p);
+        if (chain) s->chain_ctr_cold = false;
         s->prev_chained = chain;
         s->plain_inflight = ordered ? !chain : s->plain_inflight || !chain;
         s->peer_inflight = ordered ? r.peer != 0 : s->peer_inflight || r.peer != 0;
@@ -1863,6 +1934,10 @@ void stream_close(Stream* s) {
     note_free(s->bounce);
     hsa_amd_memory_pool_free(s->karg);
     hsa_amd_memory_pool_free(s->bounce);
+    if (s->chain_ctr_mem) {
+        note_free(s->chain_ctr_mem);
+        hsa_amd_memory_pool_free(s->chain_ctr_mem);
+    }
     s->magic = 0;
     delete s;
 }
@@ -1894,7 +1969,11 @@ int a_stream_create(RadStream* out, int high_priority) {
             r->plain_inflight = false;
             r->peer_inflight = false;
             r->ride.handle = 0;
-            *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
+            if (chain_ctr_clear(r, d) != RAD_OK) {
+                stream_close(r);
+                device_set_error("rad_stream_create: the chain counter could not be cleared");
+                return RAD_E_DEVICE;
+            }
             _mm_sfence();
             {
                 std::lock_guard<std::mutex> lk(g_queue_slot_mu);
@@ -1933,9 +2012,44 @@ int a_stream_create(RadStream* out, int high_priority) {
     }
     s->karg = static_cast<char*>(ka);
     s->hdp = d.host_kargs ? nullptr : d.hdp_flush;
-    s->chain_ctr = reinterpret_cast<uint64_t*>(s->karg + (size_t)(s->mask + 1) * kKargSlot);
-    *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
+    if (d.host_kargs) {
+        /* The ring's last slot (where the counter sits on a large-BAR card) goes unused: the CPU
+         * cannot write VRAM behind a small BAR, so the counter gets its own block on the card.
+         * hsa_amd_memory_pool_allocate aligns at least 2^12, past the 64 bytes the counter wants;
+         * only the agent is allowed access, deliberately, so a host store to it faults here rather
+         * than corrupting a counter the card reads. */
+        void* cp = nullptr;
+        if (hsa_amd_memory_pool_allocate(d.vram, 64, 0, &cp) != HSA_STATUS_SUCCESS ||
+            hsa_amd_agents_allow_access(1, &d.agent, nullptr, cp) != HSA_STATUS_SUCCESS) {
+            if (cp) hsa_amd_memory_pool_free(cp);
+            hsa_amd_memory_pool_free(ka);
+            hsa_queue_destroy(s->q);
+            device_set_error("rad_stream_create: the chain counter could not be placed in VRAM");
+            return RAD_E_DEVICE;
+        }
+        s->chain_ctr = static_cast<uint64_t*>(cp);
+        s->chain_ctr_mem = cp;
+        note_alloc(cp, 64, -1);
+    } else {
+        s->chain_ctr = reinterpret_cast<uint64_t*>(s->karg + (size_t)(s->mask + 1) * kKargSlot);
+    }
+    if (chain_ctr_clear(s.get(), d) != RAD_OK) {
+        hsa_amd_memory_pool_free(ka);
+        if (s->chain_ctr_mem) {
+            note_free(s->chain_ctr_mem);
+            hsa_amd_memory_pool_free(s->chain_ctr_mem);
+        }
+        hsa_queue_destroy(s->q);
+        device_set_error("rad_stream_create: the chain counter could not be cleared");
+        return RAD_E_DEVICE;
+    }
     {
+        /* Chained launches stay off where the ring is in host memory: with the counter in VRAM the
+         * adds and spins are cheap, but every block of a chained kernel still reads its 32-byte
+         * record out of the host slot, twice (wait and done), and measured over the link that is
+         * worth more than the launch overlap it buys: Qwen3.6-27B IQ4R, 7900 XTX, code decode 21.5
+         * tok/s chained against 41.9 unchained (large BAR, chained: 45.6). RADIANCE_AQL_HOST_CHAIN=1
+         * forces it on for measurement. */
         const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
         s->chain_ok = !d.host_kargs || (hc && hc[0] == '1');
     }
@@ -1944,6 +2058,10 @@ int a_stream_create(RadStream* out, int high_priority) {
     if (hsa_amd_memory_pool_allocate(G().host_fine, kBounceBytes, 0, &bb) != HSA_STATUS_SUCCESS ||
         hsa_amd_agents_allow_access(1, &d.agent, nullptr, bb) != HSA_STATUS_SUCCESS) {
         hsa_amd_memory_pool_free(ka);
+        if (s->chain_ctr_mem) {
+            note_free(s->chain_ctr_mem);
+            hsa_amd_memory_pool_free(s->chain_ctr_mem);
+        }
         hsa_queue_destroy(s->q);
         device_set_error("rad_stream_create: no pinned bounce buffer");
         return RAD_E_NOMEM;

@@ -575,6 +575,13 @@ typedef int  (*RadKernelChainFn)(int i);
 #define RAD_CHAIN_REC_BYTES 32
 #define RAD_CHAIN_MAGIC     0x3130434e48434452ull   /* "RDCHCN01" */
 #define RAD_CHAIN_CHECK     0x9e3779b97f4a7c15ull
+/* The 8 bytes before the record (RAD_CHAIN_REC_BYTES at RAD_CHAIN_KARG_OFF). Free: a kernel's arguments stop at
+ * kKargMax (core/device/aql.cpp:558 refuses more), and the record starts at 992 of a 1024-byte slot. 1 = the
+ * launch's chained forms may read the record once a block and keep the counter pointer for the completion
+ * (libr3d/r3dh_chain.h, R3D_T169); 0 = every wave reads the record at both ends, as before. Written by the engine
+ * with the record (core/device/aql.cpp chain_record). */
+#define RAD_CHAIN_FLAG_OFF  984
+#define RAD_CHAIN_FLAG_ONCE 1ull
 
 /* Optional promise about kernel `i` of rad_kernel_at: nonzero means it is a collective. Its
  * launches exchange data with the other ranks' cards, so the interconnect carries their bytes

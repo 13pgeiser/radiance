@@ -108,12 +108,14 @@ An idle link reads 2.5 GT/s in `lspci`, and that is normal. If one card measures
 under load, the PCIe power state of its root port is stuck one level down, and a reboot clears it.
 
 With Resizable BAR off (or a slot window too small for VRAM) the backend keeps kernel arguments in
-pinned host memory and turns chained launches off, because a chained kernel's completion counter sits
-in that same host memory, so every block's add and every waiting prologue's spin would cross the
-link. Two variables force each back on for testing, and both cost launch rate, so unset them when
-serving: `RADIANCE_AQL_HOST_KARGS=1` keeps kernel arguments in host memory even where the BAR is
-large (reproducing a small-BAR card on a large-BAR one), and `RADIANCE_AQL_HOST_CHAIN=1` lets
-chained launches run there anyway.
+pinned host memory. Chained launches could run there — the completion counter every block adds to
+has its own small VRAM block, so the adds and spins stay on the card — but they are still off by
+default: every block of a chained kernel also reads its 32-byte chain record out of the host slot
+(twice: the wait and the completion), and that measured 21.5 tok/s against 41.9 on a 27B decode here,
+so the launch overlap does not pay for the link. Two variables force the test paths on, and both cost
+launch rate, so unset them when serving: `RADIANCE_AQL_HOST_KARGS=1` keeps kernel arguments in host
+memory even where the BAR is large (reproducing a small-BAR card on a large-BAR one), and
+`RADIANCE_AQL_HOST_CHAIN=1` lets chained launches run there anyway.
 
 ## 6. Power limit and undervolt
 
