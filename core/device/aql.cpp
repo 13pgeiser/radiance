@@ -2175,6 +2175,7 @@ struct Event {
     Sig*       cur = nullptr;           /* the latest record; null before the first */
     bool       local = false;           /* RAD_EVENT_LOCAL: the record releases card-wide */
     bool       host = false;            /* RAD_EVENT_HOST_WAIT: the host may synchronise on it */
+    bool       sys = false;             /* RAD_EVENT_ACQUIRE_SYSTEM: waits acquire at system scope */
     std::mutex mu;
 };
 
@@ -2189,6 +2190,7 @@ int a_event_create(RadEvent* out, unsigned flags) {
     if (!e) return RAD_E_NOMEM;
     e->local = (flags & RAD_EVENT_LOCAL) != 0;
     e->host = (flags & RAD_EVENT_HOST_WAIT) != 0;
+    e->sys = (flags & RAD_EVENT_ACQUIRE_SYSTEM) != 0;
     *out = (RadEvent)e;
     return RAD_OK;
 }
@@ -2274,10 +2276,10 @@ int a_event_wait(RadStream rs, RadEvent re) {
     std::lock_guard<std::mutex> lk(e->mu);
     if (!e->cur) return RAD_OK;               /* never recorded: nothing to wait for */
     uint64_t idx = 0;
-    /* A producer on this card wrote through the shared L2, so agent scope suffices; another card
-     * or the host needs system scope. */
-    const int acq = e->cur->agent.handle == s->agent.handle ? HSA_FENCE_SCOPE_AGENT
-                                                            : HSA_FENCE_SCOPE_SYSTEM;
+    /* A producer on this card wrote through the shared L2, so agent scope suffices; another card,
+     * the host or a DMA engine (RAD_EVENT_ACQUIRE_SYSTEM) needs system scope. */
+    const int acq = !e->sys && e->cur->agent.handle == s->agent.handle ? HSA_FENCE_SCOPE_AGENT
+                                                                       : HSA_FENCE_SCOPE_SYSTEM;
     RAD_TRY(barrier(s, e->cur->h, hsa_signal_t{0}, acq, HSA_FENCE_SCOPE_NONE, &idx));
     e->cur->waiters.emplace_back(s->id, idx);
     return RAD_OK;

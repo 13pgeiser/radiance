@@ -30,10 +30,14 @@ extern "C" int rad_event_create_local(RadEvent* out);
  * RAD_EVENT_HOST_WAIT records complete with an interrupt a host thread can block on; without it
  * records complete silently and only a stream can wait on them. rad_event_create is
  * RAD_EVENT_HOST_WAIT, rad_event_create_local is RAD_EVENT_LOCAL alone, and rad_event_sync refuses
- * an event made without RAD_EVENT_HOST_WAIT. */
+ * an event made without RAD_EVENT_HOST_WAIT. RAD_EVENT_ACQUIRE_SYSTEM makes every wait on the
+ * event acquire at system scope, for an event a DMA list completes (rad_event_dma): the engine
+ * writes past the L2, which may still hold the destination's previous bytes, and an agent-scope
+ * acquire would let the waiting stream read them. */
 enum : unsigned {
-    RAD_EVENT_LOCAL     = 1u,
-    RAD_EVENT_HOST_WAIT = 2u,
+    RAD_EVENT_LOCAL          = 1u,
+    RAD_EVENT_HOST_WAIT      = 2u,
+    RAD_EVENT_ACQUIRE_SYSTEM = 4u,
 };
 extern "C" int rad_event_create_as(RadEvent* out, unsigned flags);
 /* The host has just written memory that a kernel issued after this call reads, with no host wait
