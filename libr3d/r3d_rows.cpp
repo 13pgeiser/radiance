@@ -2791,7 +2791,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* iqr GEMM, m64 and the gated m16 (r3dh_gemm_iqr.hip) */
         "gemm_nt_q_iqr_m64", "gemm_nt_q_gated_iqr_m16",
         /* moe GEMM over iqr weights (r3dh_moe_gemm_iqr.hip) */
-        "moe_gemm_iqr", "moe_gemm_w4nl",   /* ticket 147: the routed w4nl decode GEMM */
+        "moe_gemm_iqr", "moe_gemm_w4nl", "moe_gemm_w4nl_gated",   /* ticket 147: the routed w4nl decode GEMM */
         /* moe gather, sorted and inverse (r3dh_moe.hip) */
         "moe_gather_halo",
         "moe_router_gemm_topk_scatter_upto64",   /* ticket 147: the router, M <= 64 */

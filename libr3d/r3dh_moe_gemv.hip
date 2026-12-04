@@ -526,7 +526,7 @@ extern "C" int r3dh_rad_moe_w4nl_gated(const RadArgs* a, RadStream stream) {
     R.g = Route::Gated148{ (uint16_t*)(blk + kMaxGatedCtr), (int8_t*)Q->data, (float*)S->data, blk,
                            (uint32_t)(N0 / 2), (uint32_t)q_ld, (uint32_t)s_ld };
     const dim3 grid((unsigned)((N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)T), block(kWaves * kWave);
-    const bool chain = r3dh_geti_or(a, "chain", 0) != 0;
+    const bool chain = r3dh_chain_moe_on() && r3dh_geti_or(a, "chain", 0) != 0 && T <= 64;   /* as moe_gemm_w4nl (ticket 147) */
     const int rc = chain ? R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, true>), grid, block, 0, R, cl[0], cl[1], lv)
                          : R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, true>), grid, block, 0, R, cl[0], cl[1], lv);
     if (rc != RAD_OK) return rc;
