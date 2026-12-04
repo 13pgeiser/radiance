@@ -1957,9 +1957,11 @@ struct DenseQ {
     /* This rank's rows [lo, hi) of a RAD_SHARD_ROW weight where the even shard is the wrong cut: a
      * KV head replicated over ranks (Geom::kv_off), the same rows on every rank that shares it.
      * Call after declare(), whose N is already hi - lo. The fp8 scale plane takes the span in its
-     * 128-row blocks; the MXFP4 planes are one row a weight row, as in LinearQ. */
+     * 128-row blocks; the MXFP4 planes and a rotated int8 weight's scale (declare_w8h: [N][K/g8])
+     * are one row a weight row, as in LinearQ. */
     int span(RadBuilder* b, int64_t lo, int64_t hi) const {
         RAD_ARCH_TRY(rad_weight_shard_span(b, w, lo, hi));
+        if (w8h) return rad_weight_shard_span(b, s, lo, hi);
         if (mx) {
             RAD_ARCH_TRY(rad_weight_shard_span(b, s, lo, hi));
             return rad_weight_shard_span(b, ref, lo, hi);
