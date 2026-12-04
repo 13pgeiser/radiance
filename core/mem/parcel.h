@@ -114,10 +114,17 @@ struct ParcelLayout {
                 pg.per_head_bytes <= 0 || pg.per_head_bytes != dg.per_head_bytes ||
                 pg.total_layer_bytes <= 0 || pg.total_layer_bytes != dg.total_layer_bytes)
                 return false;
-            if ((int32_t)dg.rank_layer_off.size() != dec.tp ||
+            if ((int32_t)pg.rank_layer_off.size() != tp ||
+                (int32_t)pg.rank_layer_bytes.size() != tp ||
+                (int32_t)dg.rank_layer_off.size() != dec.tp ||
                 (int32_t)dg.rank_layer_bytes.size() != dec.tp)
                 return false;
-            if (!same_tp) {
+            if (same_tp) {
+                if (pg.replicated != dg.replicated ||
+                    pg.rank_layer_off != dg.rank_layer_off ||
+                    pg.rank_layer_bytes != dg.rank_layer_bytes)
+                    return false;
+            } else {
                 int64_t sum = 0;
                 for (int32_t r = 0; r < dec.tp; ++r) {
                     const int64_t rb = dg.rank_layer_bytes[(size_t)r];
@@ -181,18 +188,23 @@ struct ParcelLayout {
                 } else {
                     int64_t sum = 0;
                     bool all_full = true;
+                    bool all_eq = true;
+                    const int64_t r0b = dg.rank_layer_bytes[0];
                     for (int32_t r = 0; r < dec.tp; ++r) {
                         const int64_t rb = dg.rank_layer_bytes[(size_t)r];
                         if (rb < 0 || rb > pg.total_layer_bytes) return false;
                         if (rb != pg.total_layer_bytes) all_full = false;
+                        if (rb != r0b) all_eq = false;
                         sum += rb;
                     }
                     if (dg.kind == RAD_KV_WINDOW) {
                         if (dg.replicated ? !all_full : (sum != pg.total_layer_bytes)) return false;
                     } else {
-                        /* RAD_KV_LINEAR: either sharded cleanly across ranks (sum == total) or
-                         * replicated identically on every rank (all_full). */
-                        if (sum != pg.total_layer_bytes && !all_full) return false;
+                        /* RAD_KV_LINEAR: either evenly sharded monotonically across ranks
+                         * (all_eq && sum == total) or replicated identically on every rank
+                         * (all_full). Uneven remainder_place splits reorder head offsets across
+                         * ranks and are refused safely rather than sliced monotonically. */
+                        if (!(all_full || (all_eq && sum == pg.total_layer_bytes))) return false;
                     }
                 }
             }

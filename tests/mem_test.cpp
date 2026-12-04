@@ -9469,6 +9469,34 @@ TEST(parcel_asymmetric_tp1_to_tp2_slicing_and_conv_padding) {
     bad.snap_groups[1].conv_parts.clear();
     CHECK(!pre.can_slice_to(bad));
 
+    /* Uneven RAD_KV_LINEAR head splits (e.g. remainder_place TP=1 -> TP=3) must be refused safely
+     * because monotonic slicing would misalign reordered heads. */
+    {
+        ParcelLayout dec3 = dec;
+        dec3.tp = 3;
+        dec3.rank_ck_off = { 0, 100, 200 };
+        dec3.rank_ck_bytes = { 100, 100, 100 };
+        dec3.paged_groups[0].rank_layer_off = { 0, 16, 32 };
+        dec3.paged_groups[0].rank_layer_bytes = { 16, 16, 32 };
+        dec3.snap_groups[0].rank_off = { 0, 0, 0 };
+        dec3.snap_groups[0].rank_layer_bytes = { 5, 5, 6 }; /* sum == 16, uneven! */
+        dec3.snap_groups[1].replicated = true;
+        dec3.snap_groups[1].rank_off = { 16, 16, 16 };
+        dec3.snap_groups[1].rank_layer_bytes = { 96, 96, 96 };
+        CHECK(!pre.can_slice_to(dec3));
+    }
+
+    /* Same-TP layout mismatch in per-rank paged sharding must be refused safely. */
+    {
+        ParcelLayout dec_same_a = dec;
+        ParcelLayout dec_same_b = dec;
+        dec_same_b.paged_groups[0].rank_layer_off = { 32, 0 };
+        CHECK(!dec_same_a.can_slice_to(dec_same_b));
+        dec_same_b = dec;
+        dec_same_b.paged_groups[0].replicated = true;
+        CHECK(!dec_same_a.can_slice_to(dec_same_b));
+    }
+
     /* Populate TP=1 snapshot with distinct tagged uint16 values and verify exact slicing. */
     std::vector<uint8_t> src((size_t)pre.snap_bytes, 0);
     std::vector<uint8_t> dst((size_t)dec.snap_bytes, 0xcc);
