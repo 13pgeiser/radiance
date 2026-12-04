@@ -17,7 +17,9 @@
  * `out_bf16` receives the UNROTATED norm output and may alias `residual`: the group pass reads
  * the sum from LDS, never from `residual`.
  *
- * One workgroup (8 or 32 waves, see kFold) a row. Pass one stores the (rounded) residual sum in LDS and folds the
+ * One workgroup (8 or 32 waves, see kFold) a row; with T180 (`R3D_T180=1`, no residual, decode heights)
+ * nsplit workgroups share the row, each recomputing pass one (same order, same bits) and taking every
+ * nsplit-th wave-slice of the groups. Pass one stores the (rounded) residual sum in LDS and folds the
  * sum of squares (the first 256 threads, as above); wave w then takes groups w, w+NW, ...: four contiguous columns a lane, the norm
  * output, the rotation and the codes. The gain is read four columns at once, so `w` must be 16-byte
  * (f32) or 8-byte (bf16) aligned. The group loop exchanges lanes through ds_bpermute (__shfl_xor),
@@ -31,6 +33,7 @@
 #include "r3d_fwht.h"
 #include "r3dh_chain.h"
 #include <cstdint>
+#include <cstdlib>
 
 #define R3D_BARRIER() __syncthreads(); asm volatile("" ::: "memory");
 
@@ -158,12 +161,14 @@ __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8
     const uint16_t* __restrict__ x, uint16_t* res, const void* __restrict__ w,
     uint8_t* __restrict__ q, float* __restrict__ S, uint16_t* yo, uint32_t n, uint32_t ngrp,
     float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld,
-    uint32_t s_ld) {
+    uint32_t s_ld, uint32_t nsplit) {
     if (CH::on) r3dh_chain_wait();
     extern __shared__ uint16_t ybuf[];
     __shared__ float l2[NW];
     constexpr uint32_t kWaves = NW, kPre = kPreCols / (kHad * SUB) / NW;
-    const uint32_t row = blockIdx.x;
+    /* nsplit blocks a row: every one of them recomputes pass one (same code, same order -> the
+     * same ss/s2 bits; the row is L2-hot) and takes every nsplit-th wave-slice of the groups. */
+    const uint32_t row = blockIdx.x / nsplit, part = blockIdx.x % nsplit;
     const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
     uint16_t* rr = RES ? res + (size_t)row * r_ld : nullptr;
     uint16_t* yr = yo ? yo + (size_t)row * y_ld : nullptr;
@@ -172,7 +177,7 @@ __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8
     float gpre[kPre][SUB][kVpl];
 #pragma unroll
     for (uint32_t it = 0; it < kPre; ++it) {
-        const uint32_t g = wv + it * kWaves;
+        const uint32_t g = part * kWaves + wv + it * kWaves * nsplit;
         if (g < ngrp) {
 #pragma unroll
             for (uint32_t h = 0; h < SUB; ++h)
@@ -221,10 +226,10 @@ __global__ __launch_bounds__(NW * kWave) R3D_WAVES(NW) void rmsnorm_had_quant_i8
     float* sr = S + (size_t)row * s_ld;
 #pragma unroll
     for (uint32_t it = 0; it < kPre; ++it) {
-        const uint32_t g = wv + it * kWaves;
+        const uint32_t g = part * kWaves + wv + it * kWaves * nsplit;
         if (g < ngrp) norm_group<true, SUB>(ybuf, gpre[it], s2, wadd, g, lane, yr, qr, sr);
     }
-    for (uint32_t g = wv + kPre * kWaves; g < ngrp; g += kWaves) {
+    for (uint32_t g = part * kWaves + wv + kPre * kWaves * nsplit; g < ngrp; g += kWaves * nsplit) {
         float gw[SUB][kVpl];
 #pragma unroll
         for (uint32_t h = 0; h < SUB; ++h)
@@ -297,7 +302,22 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
         return cu;
     }();
     const bool wide = 2 * M <= 3LL * ncu;
-    dim3 grid((unsigned)M), blk((wide ? kMaxWaves : kFold / kWave) * kWave);
+    /* T180: spread a decode row's group pass over several blocks. Every block of the row recomputes
+     * pass one in full (same code and fold order, so the same `ss`/`s2` bits; the row is n*2 B,
+     * L2-hot), then takes every nsplit-th wave-slice of the groups. The group pass is elementwise
+     * once `s2` is known, so no byte moves. Refused where another block could see a write: with the
+     * residual (only block 0 may write `res`, and the other blocks read it) and where `out_bf16`
+     * may overlap `x`. Default off, `R3D_T180=1` turns it on. */
+    static const bool t180 = [] { const char* e = std::getenv("R3D_T180"); return e && e[0] == '1'; }();
+    uint32_t nsplit = 1;
+    if (t180 && !RS && M <= 8 && wide) {
+        const size_t xb = (size_t)xptr, xe = xb + (size_t)M * (size_t)xp * sizeof(uint16_t);
+        const size_t yb = (size_t)yptr, ye = yb + (size_t)M * (size_t)yp * sizeof(uint16_t);
+        const bool yov = yptr && yb < xe && xb < ye;
+        const uint32_t want = 4;
+        if (!yov && G >= (long long)want) nsplit = want;
+    }
+    dim3 grid((unsigned)(M * (long long)nsplit)), blk((wide ? kMaxWaves : kFold / kWave) * kWave);
     /* the chained form (r3dh_chain.h) where the row resolved with `chain`, at decode heights: libhalo's rule (`chain && hi8 && M <= 64`), every row of this op is rotated */
     const bool chain = r3d_geti_or(a, "chain", 0) != 0 && M <= 64;
 #define RHQ(WF_, RS_) do { if (chain) RHQC(WF_, RS_, r4dchain); else RHQC(WF_, RS_, HaloUnchained); } while (0)
@@ -313,7 +333,7 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
     R3D_KLAUNCH_S(R3D_KNAME(rmsnorm_had_quant_i8g_kernel<WF_, RS_, NW_, SUB_, CH_>), grid, blk, lds, \
                   (hipStream_t)s, xptr, rptr, wv, qptr, sptr, yptr, (uint32_t)n, (uint32_t)G,    \
                   eps, wadd, (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)qp,             \
-                  (uint32_t)sp)
+                  (uint32_t)sp, (uint32_t)nsplit)
     if (WF) {
         if (RS) RHQ(true, true); else RHQ(true, false);
     } else {
