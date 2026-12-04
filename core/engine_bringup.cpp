@@ -5692,7 +5692,7 @@ int Engine::start() {
         /* The mover orders every transfer against the kernels reading its slot via an event on the
          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
          * static plan, which may still stage file-tier weights on demand. */
-        RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream()));
+        RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream(), r->ctx.device()));
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
          * arena level finds the region unlent, so that is the smallest pass it arms for. */

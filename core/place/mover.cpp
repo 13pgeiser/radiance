@@ -6,6 +6,7 @@
  */
 #include "mover.h"
 #include "../device/device.h"
+#include "../runtime/wtab.h"
 
 #include <algorithm>
 #include <cmath>
@@ -73,11 +74,36 @@ void Residency::begin_transfer(rad_weight w, void* ptr, RadEvent ready) {
 }
 
 /* ------------------------------------------------------------------ the mover */
+namespace {
+
+/* RADIANCE_MOVER_SHARE: unset, empty or 0 keeps the mover's own stream; dma shares the compute
+ * stream and sends copies out of pinned host memory to the DMA engine; any other value shares the
+ * compute stream for every copy. */
+enum class MoverMode { Own, Share, Dma };
+
+MoverMode mover_mode() {
+    static const MoverMode m = [] {
+        const char* v = std::getenv("RADIANCE_MOVER_SHARE");
+        if (!v || !*v || std::strcmp(v, "0") == 0) return MoverMode::Own;
+        return std::strcmp(v, "dma") == 0 ? MoverMode::Dma : MoverMode::Share;
+    }();
+    return m;
+}
+
+/* A move's event. Under dma a DMA list may complete it, writing past the L2, so a wait on it must
+ * acquire at system scope (RAD_EVENT_ACQUIRE_SYSTEM). */
+unsigned move_event_flags() {
+    return RAD_EVENT_LOCAL | (mover_mode() == MoverMode::Dma ? RAD_EVENT_ACQUIRE_SYSTEM : 0u);
+}
+
+}  /* namespace */
+
 Mover::~Mover() {
     /* Drain the stream first: its queued gate waits, event records and copies refer to the
      * events and memory freed below. */
     if (mover_) {
         (void)flush_moves();
+        (void)dma_wait_on_stream();
         rad_stream_sync(mover_);
         if (!mover_shared_) rad_stream_destroy(mover_);
     }
@@ -379,7 +405,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
      * set would only grow. The floor lets a one-shadow plan still hold a swap. */
     const int64_t n_records = std::max<int64_t>(2 * (total_shadow + total_turn), 4);
     moves_.assign((size_t)n_records, Move{});
-    for (Move& m : moves_) RAD_TRY(rad_event_create_local(&m.ev));
+    for (Move& m : moves_) RAD_TRY(rad_event_create_as(&m.ev, move_event_flags()));
 
     /* ---- publish the initial addresses ------------------------------------------------------ */
     res_.init(prog);
@@ -401,19 +427,18 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     return RAD_OK;
 }
 
-int Mover::bind_compute_stream(RadStream s) {
+int Mover::bind_compute_stream(RadStream s, int device) {
     if (!s) return RAD_E_INVAL;
     compute_ = s;
+    device_ = device;
     /* RADIANCE_MOVER_SHARE=1: the mover's copies run on the compute stream itself. On its own
      * queue the mover waits at a barrier for the compute queue's gate nearly all the time, and a
      * compute queue parked on an unmet barrier adds about 18 us to every dispatch of a busy queue
      * on the same CP pipe (R9700, measured). Which pipe each queue gets changes when another
      * model's queues are created or first used, so a model can turn slow after a neighbour runs
-     * and stay slow until the process exits. Sharing the stream costs the copy overlap. */
-    static const bool share = [] {
-        const char* v = std::getenv("RADIANCE_MOVER_SHARE");
-        return v && *v && std::strcmp(v, "0") != 0;
-    }();
+     * and stay slow until the process exits. Sharing the stream costs the copy overlap, which
+     * RADIANCE_MOVER_SHARE=dma wins back for copies out of pinned host memory (dma_copy). */
+    const bool share = mover_mode() != MoverMode::Own;
     if (share && mover_ != s) {
         if (mover_) {
             RAD_TRY(rad_stream_sync(mover_));
@@ -422,6 +447,14 @@ int Mover::bind_compute_stream(RadStream s) {
         mover_ = s;
         mover_shared_ = true;
         RAD_INFO("mover: copies run on the compute stream (RADIANCE_MOVER_SHARE)");
+    }
+    if (mover_mode() == MoverMode::Dma && !mover_dma_) {
+        mover_dma_ = device >= 0 && rad_xp_supported(device) != 0;
+        if (mover_dma_)
+            RAD_INFO("mover: copies out of pinned host memory go to the DMA engine (RADIANCE_MOVER_SHARE=dma)");
+        else
+            RAD_WARN("mover: RADIANCE_MOVER_SHARE=dma, but device %d has no prefetch DMA queue; "
+                     "every copy runs on the compute stream", device);
     }
     return RAD_OK;
 }
@@ -588,10 +621,19 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
     }
     if (!src) return RAD_E_STATE;
 
-    RAD_TRY(rad_event_wait(mover_, gate_));
-    dev_page_invalidate(dst, us.bytes);
-    RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
-    RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
+    if (mover_dma_ && us.tier == Tier::HostPinned) {
+        /* Now, not at the next flush: the slot is published below, and the run phase waits on
+         * the event from then on. A file-tier source stays on the stream: the ring's reuse
+         * check above syncs the stream, which does not wait for the engine. */
+        dev_page_invalidate(dst, us.bytes);
+        const RadCopySeg seg{ src, dst, us.bytes };
+        RAD_TRY(dma_copy(&seg, &rec, 1));
+    } else {
+        RAD_TRY(rad_event_wait(mover_, gate_));
+        dev_page_invalidate(dst, us.bytes);
+        RAD_TRY(rad_memcpy_async(dst, src, us.bytes, mover_));
+        RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
+    }
 
     Move& m = moves_[(size_t)rec];
     m.state = Move::State::Copying;
@@ -1349,7 +1391,8 @@ int Mover::lend_from(int lender, const std::vector<LoanStrip>& strips) {
      * used. */
     const size_t had = moves_.size();
     moves_.resize(had + (size_t)n_new);
-    for (size_t i = had; i < moves_.size(); ++i) RAD_TRY(rad_event_create_local(&moves_[i].ev));
+    for (size_t i = had; i < moves_.size(); ++i)
+        RAD_TRY(rad_event_create_as(&moves_[i].ev, move_event_flags()));
 
     RAD_INFO("mover: %lld slots can be lent out of the %s (%s), filled as it lends them",
              (long long)n_new, lender_name(lender),
@@ -1793,6 +1836,7 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     /* No copy may still be writing a slot: drain the mover's stream, then retire to publish
      * promotions that landed in slots about to be taken back. */
     RAD_TRY(flush_moves());
+    RAD_TRY(dma_wait_on_stream());
     RAD_TRY(rad_stream_sync(mover_));
     RAD_TRY(retire(heat));
     /* Drain quarantine too: the slots owed to the donors below come back through it (see
@@ -1908,6 +1952,7 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
     if (pools_.empty()) return RAD_OK;
     if (!compute_ || !mover_) return RAD_OK;   /* nothing ever moved: the slab is as loaded */
     RAD_TRY(flush_moves());
+    RAD_TRY(dma_wait_on_stream());
     RAD_TRY(rad_stream_sync(mover_));
     RAD_TRY(retire(heat));
     RAD_TRY(rad_stream_sync(compute_));
@@ -1993,6 +2038,33 @@ void Mover::queue_move_copy(void* dst, const void* src, int64_t bytes, int rec) 
  * kernels. The list yields to the link's collectives, like the prefill stager's. */
 int Mover::flush_moves() {
     if (move_segs_.empty()) return RAD_OK;
+    /* Under dma, promotions (pinned pool to slab) go to the engine. Demotions and migrations read
+     * the slab, where a copy kernel's writes may still sit in the L2, and the engine reads memory
+     * past it: they stay on the stream. */
+    if (mover_dma_) {
+        dma_segs_.clear();
+        dma_recs_.clear();
+        size_t keep = 0;
+        for (size_t i = 0; i < move_segs_.size(); ++i) {
+            if (moves_[(size_t)move_recs_[i]].kind == Move::Kind::Promote) {
+                dma_segs_.push_back(move_segs_[i]);
+                dma_recs_.push_back(move_recs_[i]);
+            } else {
+                move_segs_[keep] = move_segs_[i];
+                move_recs_[keep] = move_recs_[i];
+                ++keep;
+            }
+        }
+        move_segs_.resize(keep);
+        move_recs_.resize(keep);
+        const int dr = dma_copy(dma_segs_.data(), dma_recs_.data(), (int)dma_segs_.size());
+        if (dr < 0) {
+            move_segs_.clear();
+            move_recs_.clear();
+            return dr;
+        }
+        if (move_segs_.empty()) return RAD_OK;
+    }
     int rc = rad_memcpy_list_async(move_segs_.data(), (int)move_segs_.size(), RAD_COPY_YIELD,
                                    mover_);
     for (int32_t rec : move_recs_) {
@@ -2002,6 +2074,89 @@ int Mover::flush_moves() {
     move_segs_.clear();
     move_recs_.clear();
     return rc;
+}
+
+/* RADIANCE_MOVER_SHARE=dma. Each move's event gets a completion word (rad_event_dma) that one
+ * weight-table patch on the compute stream sets to 1; the patch dispatch also completes a ride, so
+ * it covers every launch before it, as the gate does. Each move is a list on the card's prefetch
+ * DMA queue: wait for the ride, copy, write 0 to the word. The compute stream waits on the event
+ * only where the run phase reads the slot, and no second compute queue sits on a barrier.
+ *
+ * Batches of at most kWtabPatch, one patch and one ride each: the ride must complete behind the
+ * patch that arms every word its lists will clear, or a list could write its 0 before the 1. A
+ * move the engine does not take (no ride spare, a tape recording, a full ring) is copied on the
+ * compute stream and its event recorded there, as under RADIANCE_MOVER_SHARE=1. */
+int Mover::dma_copy(const RadCopySeg* segs, const int32_t* recs, int n) {
+    for (int at = 0; at < n; at += kWtabPatch) {
+        const int k = std::min(n - at, kWtabPatch);
+        const int took = dma_batch(segs + at, recs + at, k);
+        for (int i = took; i < k; ++i) {
+            const RadCopySeg& c = segs[at + i];
+            RAD_TRY(rad_memcpy_async(c.dst, c.src, c.bytes, compute_));
+            RAD_TRY(rad_event_record(moves_[(size_t)recs[at + i]].ev, compute_));
+        }
+    }
+    return RAD_OK;
+}
+
+/* How many moves from the front of the batch the engine took. */
+int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k) {
+    static std::atomic<bool> said{false};
+    auto refuse = [&](const char* why) {
+        if (!said.exchange(true))
+            RAD_INFO("mover: a DMA batch went to the compute stream instead (%s; first of possibly many)", why);
+    };
+    uint32_t* word[kWtabPatch];
+    /* Before the ride: a refused event leaves nothing pending on the stream. Events already
+     * given a fresh word are recorded again by the fallback. */
+    for (int i = 0; i < k; ++i)
+        if (rad_event_dma(moves_[(size_t)recs[i]].ev, compute_, &word[i]) < 0) {
+            refuse("no completion word");
+            return 0;
+        }
+    void* mark = nullptr;
+    if (rad_ride(compute_, &mark) < 0 || !mark) {
+        refuse("another ride is pending on the compute stream");
+        return 0;
+    }
+    WtabPatch arm;
+    arm.n = (uint32_t)k;
+    for (int i = 0; i < k; ++i) {
+        arm.dst[i] = (void**)(void*)word[i];
+        arm.val[i] = (void*)(uintptr_t)1;
+    }
+    if (wtab_patch(arm, compute_) < 0) {
+        /* The ride is still pending: it completes on the next dispatch, the fallback's copy. */
+        rad_ride_release(mark, compute_, 1);
+        refuse("the arming patch failed");
+        return 0;
+    }
+    int took = 0;
+    for (; took < k; ++took) {
+        const uint64_t src = (uint64_t)(uintptr_t)segs[took].src;
+        const uint64_t dst = (uint64_t)(uintptr_t)segs[took].dst;
+        const uint64_t bytes = (uint64_t)segs[took].bytes;
+        /* No yield: the compute stream waits on this copy, and a link hold's release is behind
+         * that wait. */
+        if (rad_xp_list(device_, mark, 1, &src, &dst, &bytes, word[took], 0, RAD_XP_NO_YIELD) != RAD_OK) {
+            refuse("the DMA ring refused a list");
+            break;
+        }
+    }
+    /* Handed to a list, the backend holds the mark until the engine is past its poll; never
+     * handed over, it is reusable once the patch it rode on has run. */
+    if (took > 0) rad_ride_release(mark, nullptr, 0);
+    else rad_ride_release(mark, compute_, 0);
+    return took;
+}
+
+/* A copy the engine took is not on the stream: have the stream wait for each one in flight, so a
+ * sync after this covers them too. */
+int Mover::dma_wait_on_stream() {
+    if (!mover_dma_) return RAD_OK;
+    for (const Move& m : moves_)
+        if (m.state == Move::State::Copying && m.ev) RAD_TRY(rad_event_wait(compute_, m.ev));
+    return RAD_OK;
 }
 
 int Mover::retire(HeatEngine* heat) {

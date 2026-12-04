@@ -460,7 +460,7 @@ public:
 
     /* The compute stream this rank issues on. Transfers are ordered against it and the
      * quarantine barrier is recorded on it; without one the mover refuses to move. */
-    int bind_compute_stream(RadStream s);
+    int bind_compute_stream(RadStream s, int device = -1);
 
     /* The mover's stream, to be shared by any subsystem moving bytes off the critical path. Each
      * HIP stream costs a hardware queue, and on RDNA4 a fourth one is expensive: on two R9700s
@@ -810,6 +810,16 @@ private:
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
     bool      mover_shared_ = false;   /* mover_ is compute_ (RADIANCE_MOVER_SHARE) */
+    /* RADIANCE_MOVER_SHARE=dma: copies out of pinned host memory go to the card's prefetch DMA
+     * queue (dma_copy), which waits for the compute stream itself, so the copies overlap compute
+     * without a second compute queue. */
+    bool      mover_dma_ = false;
+    int       device_ = -1;
+    std::vector<RadCopySeg> dma_segs_;
+    std::vector<int32_t>    dma_recs_;
+    int  dma_copy(const RadCopySeg* segs, const int32_t* recs, int n);
+    int  dma_batch(const RadCopySeg* segs, const int32_t* recs, int k);
+    int  dma_wait_on_stream();
     RadEvent  gate_ = nullptr;          /* recorded on compute, waited on by the mover stream */
     std::vector<RadCopySeg> stage_segs_;   /* stage_units' list, kept so a layer allocates nothing */
     struct StagePick { const char* src; int32_t u; int64_t bytes, need; char* dst; };
