@@ -721,7 +721,8 @@ inline uint32_t host_v_perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
     uint32_t out = 0u;
     for (int j = 0; j < 4; ++j) {
         const uint32_t s = (sel >> (8 * j)) & 0xFFu;
-        const uint8_t b  = (s < 8u) ? bytes[s] : 0u;
+        CHECK(s < 8u);
+        const uint8_t b  = bytes[s];
         out |= (uint32_t)b << (8 * j);
     }
     return out;
@@ -866,7 +867,97 @@ void test_table_t3() {
     };
     CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc6, sel_w, pl_w6, 2, dev_w.data(), lw.bytes) == RAD_E_FORMAT);
 
-    std::printf("[PASS] test_table_t3 (t3_pack32/unpack32, v_perm_b32 LUT, relayout round-trip, bounds)\n");
+    /* Malformed table plane shape or dtype must be rejected with RAD_E_SHAPE before touching data. */
+    {
+        int8_t short_tbl[4] = { -127, -40, 40, 127 };
+        const RadTensor pl_bad_shape[2] = {
+            make_tensor_2d(codes.data(), RAD_U3, N, K),
+            make_tensor_2d(short_tbl, RAD_I8, 1, 4),
+        };
+        RadLayout lbad{};
+        CHECK(v20_rad_layout_iqr(params, 4, 2, &enc, sel_w, pl_bad_shape, 2, &lbad) == RAD_E_SHAPE);
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_bad_shape, 2, dev_w.data(), lw.bytes) == RAD_E_SHAPE);
+
+        uint16_t bf16_tbl[8] = {};
+        const RadTensor pl_bad_dtype[2] = {
+            make_tensor_2d(codes.data(), RAD_U3, N, K),
+            make_tensor_2d(bf16_tbl, RAD_BF16, 1, 8),
+        };
+        CHECK(v20_rad_layout_iqr(params, 4, 2, &enc, sel_w, pl_bad_dtype, 2, &lbad) == RAD_E_SHAPE);
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_bad_dtype, 2, dev_w.data(), lw.bytes) == RAD_E_SHAPE);
+    }
+
+    /* LUT entry == -128 must be rejected when referenced, and accepted when unused. */
+    {
+        int8_t tbl_m128[8] = { -128, -79, -45, -14, 14, 45, 79, 127 };
+        std::vector<uint8_t> codes_no0((size_t)N * rb, 0);
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t c = 0; c < K; ++c)
+                rad_store_bits(codes_no0.data() + r * rb, 3, c, 1u + (uint32_t)((r + c) % 7));
+        const RadTensor pl_used[2] = {
+            make_tensor_2d(codes.data(), RAD_U3, N, K),
+            make_tensor_2d(tbl_m128, RAD_I8, 1, 8),
+        };
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_used, 2, dev_w.data(), lw.bytes) == RAD_E_FORMAT);
+
+        const RadTensor pl_unused[2] = {
+            make_tensor_2d(codes_no0.data(), RAD_U3, N, K),
+            make_tensor_2d(tbl_m128, RAD_I8, 1, 8),
+        };
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_unused, 2, dev_w.data(), lw.bytes) == RAD_OK);
+    }
+
+    /* Valid 7-entry symmetric LUT (codes strictly in 0..6) round-trips and zero-pads byte 7. */
+    {
+        const RadEncoding enc7 = make_table3_enc(7, true);
+        int8_t tbl7[7] = { -127, -75, -35, 0, 35, 75, 127 };
+        std::vector<uint8_t> codes7((size_t)N * rb, 0);
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t c = 0; c < K; ++c)
+                rad_store_bits(codes7.data() + r * rb, 3, c, (uint32_t)((r * 13 + c * 7) % 7));
+        const RadTensor pl7[2] = {
+            make_tensor_2d(codes7.data(), RAD_U3, N, K),
+            make_tensor_2d(tbl7, RAD_I8, 1, 7),
+        };
+        std::vector<uint8_t> dev7((size_t)lw.bytes, 0xAA);
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc7, sel_w, pl7, 2, dev7.data(), lw.bytes) == RAD_OK);
+        const uint8_t* aux7 = dev7.data() + aux_off(f_t3, N, K);
+        CHECK(std::memcmp(aux7, tbl7, 7) == 0);
+        CHECK(aux7[7] == 0u);
+
+        std::vector<uint8_t> back7((size_t)N * rb, 0);
+        int8_t tbl7_back[7] = {};
+        const RadTensor pl7_back[2] = {
+            make_tensor_2d(back7.data(), RAD_U3, N, K),
+            make_tensor_2d(tbl7_back, RAD_I8, 1, 7),
+        };
+        CHECK(v20_rad_unrelayout_iqr(params, 4, 2, &enc7, sel_w, dev7.data(), lw.bytes, pl7_back, 2) == RAD_OK);
+        CHECK(back7 == codes7);
+        CHECK(std::memcmp(tbl7_back, tbl7, 7) == 0);
+    }
+
+    /* Unrotated dtype="i8a8" (rot=false) also round-trips bit-exactly. */
+    {
+        const RadEncoding enc_norot = make_table3_enc(8, false);
+        const RadParam params_norot[4] = {
+            p_int("N", N), p_int("K", K), p_int("group", 128), p_str("dtype", "i8a8"),
+        };
+        RadLayout lw_nr{};
+        CHECK(v20_rad_layout_iqr(params_norot, 4, 2, &enc_norot, sel_w, pl_w, 2, &lw_nr) == RAD_OK);
+        std::vector<uint8_t> dev_nr((size_t)lw_nr.bytes, 0);
+        CHECK(v20_rad_relayout_iqr(params_norot, 4, 2, &enc_norot, sel_w, pl_w, 2, dev_nr.data(), lw_nr.bytes) == RAD_OK);
+        std::vector<uint8_t> back_nr((size_t)N * rb, 0);
+        int8_t tbl_nr[8] = {};
+        const RadTensor pl_nr_back[2] = {
+            make_tensor_2d(back_nr.data(), RAD_U3, N, K),
+            make_tensor_2d(tbl_nr, RAD_I8, 1, 8),
+        };
+        CHECK(v20_rad_unrelayout_iqr(params_norot, 4, 2, &enc_norot, sel_w, dev_nr.data(), lw_nr.bytes, pl_nr_back, 2) == RAD_OK);
+        CHECK(back_nr == codes);
+        CHECK(std::memcmp(tbl_nr, gauss_tbl, 8) == 0);
+    }
+
+    std::printf("[PASS] test_table_t3 (t3_pack32/unpack32, v_perm_b32 LUT, relayout round-trip, bounds, aux validation)\n");
 }
 
 }  /* namespace */

@@ -284,6 +284,8 @@ int weight_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* s
     if (!enc_dims(*v->codes, g->N, kc)) return RAD_E_SHAPE;
     if (is_trellis(f->kind) && g->N % ((long long)1 << f->lrun)) return RAD_E_SHAPE;
     if (f->kind == kZero && !enc_dims(*v->aux, g->N, g->nkb)) return RAD_E_SHAPE;
+    if (f->kind == kTable && (v->aux->dtype != RAD_I8 || !enc_dims(*v->aux, 1, *entries)))
+        return RAD_E_SHAPE;
     return RAD_OK;
 }
 
@@ -470,6 +472,7 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
         }
         std::atomic<int> bad{ RAD_OK };
         par_for(g.N / 16, tiles_a_thread(f, g.K), [&](long long lo, long long hi) {
+            bool local_bad = false;
             for (long long rt = lo; rt < hi; ++rt) {
                 const uint8_t* rows = c0p + rt * 16 * rb;
                 for (long long kb = 0; kb < g.nkb; ++kb) {
@@ -480,11 +483,13 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
                             const uint8_t* src12 = grp + kl * 12;
                             uint32_t w0, w1, w2;
                             if (is_tbl) {
-                                if (bad_mask != 0u) {
+                                if (bad_mask != 0u && !local_bad) {
                                     for (int i = 0; i < 32; ++i) {
                                         const uint32_t c = (uint32_t)rad_load_bits(src12, 3, i);
-                                        if ((bad_mask >> c) & 1u)
-                                            bad.store(RAD_E_FORMAT, std::memory_order_relaxed);
+                                        if ((bad_mask >> c) & 1u) {
+                                            local_bad = true;
+                                            break;
+                                        }
                                     }
                                 }
                                 t3_pack32(src12, w0, w1, w2);
@@ -499,6 +504,7 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
                     }
                 }
             }
+            if (local_bad) bad.store(RAD_E_FORMAT, std::memory_order_relaxed);
         });
         if (bad.load(std::memory_order_relaxed) != RAD_OK) return RAD_E_FORMAT;
         if (is_tbl) {
