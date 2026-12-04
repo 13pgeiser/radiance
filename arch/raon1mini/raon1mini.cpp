@@ -54,6 +54,7 @@
 #include <arch/rad_block_raon_mhc.h>
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
+#include "dflash2.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -110,6 +111,15 @@ struct Model {
     MoeQ::Wire mw{};
     rad_weight token = 0, head = 0, final_gain = 0;
     rad_op embed = 0, expand = 0, contract = 0, norm = 0, gather = 0, head_op = 0;
+    /* ---- the DFlash2 drafter (arch/raon1mini/dflash2.h), declared only when the container
+     * carries one (draft.architectures names it) and the deployment speculates: the four mHC
+     * streams of each tapped layer, copied by the trunk into `taps.src`, read by the drafter's
+     * context pass as the fc's twenty columns. */
+    bool        have_df2 = false;
+    Dflash2     df2{};
+    Dflash2::Wire df2w{};
+    RaonTaps    taps{};
+    rad_kvgroup kv_draft = 0;
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
@@ -618,6 +628,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(buffers(b, &m));
     RAD_ARCH_TRY(kv_groups(b, &m));
+    /* The drafter's taps, only when the container carries the drafter and the deployment
+     * speculates: the four streams of each tapped layer, 400 MiB at a 2048-token chunk and five
+     * tapped layers. Declared before the layers' buffers: the planner takes lifetimes in
+     * declaration order, so a layer temporary must not share a tap row. `cast` does the copy
+     * into a column slice (libr4d/r4d_rows.cpp). */
+    if (ctx->max_spec > 0) {
+        m.taps.n = m.taps.read(meta, g.n_layer);
+        if (m.taps.n > 0) RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.h0));
+    }
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.norm.weight")));
@@ -661,6 +680,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              RAD_INT("n_embd", kEmb), RAD_STR("dtype", "bf16")),
                   RAD_WEIGHTS(m.head)),
            { m.logit_input }, { m.logits });
+    /* ---- the DFlash2 drafter (arch/raon1mini/dflash2.h), at absolute layers 25.. of its own
+     * KV group. Declared last so its buffers cannot overlap trunk temporaries; `taps.n` is
+     * non-zero only when the container carries the drafter and max_spec is positive. */
+    if (m.taps.n > 0) {
+        RAD_ARCH_TRY(declare_raon_dflash2(&m.df2, &m.df2w, &m.kv_draft, b, nm, meta, ctx, g,
+                                          m.taps, (int)g.n_layer, m.token, m.head));
+        m.have_df2 = true;
+    }
     rad_note(b, "Raon-1-mini: single rank, 25 mHC layers, 18 RDA + 7 gated NoPE-MLA, 128-expert "
                 "top-6 sigmoid MoE with one shared expert and capped SiTU products");
     return RAD_OK;
@@ -669,6 +696,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 /* ------------------------------------------------------------------ step */
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
+    /* A drafter pass runs only the drafter: positive is the query pass, proposing the whole
+     * block at once, and negative the context pass, turning the tokens the trunk just committed
+     * into the drafter's own K and V. Zero is a trunk step. */
+    if (batch->draft_pass != 0) {
+        if (!m.have_df2) {
+            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
+                             "container has no `draft.` block, or declare ran at max_spec 0");
+            return;
+        }
+        if (batch->draft_pass > 0) m.df2.step(c, batch);
+        else                       m.df2.context(c, batch);
+        return;
+    }
     const int64_t T = batch->n_tok;
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.x, T));
     for (int i = 0; i < kStreams; ++i)
@@ -689,6 +729,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else
             lay.moe.step(c, batch);
         lay.ffn_hc.write(c, T);
+        /* The drafter's taps, after the layer: its four streams as the layer leaves them (the
+         * state entering the next), copied into their column slices before the next layer's
+         * write rewrites the row. */
+        m.taps.issue(c, m.h0, T, l, kEmb);
     }
     RAD_ISSUE_N(c, m.contract, T, brows(m.h0, T), brows(m.x, T));
     RAD_ISSUE_N(c, m.norm, T, brows(m.x, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
@@ -710,6 +754,13 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->kv_fp8_ok = 0;
     /* Probing a prefill divergence at M > 16 with the chained form in the ring: chain off. */
     out->chain_pays = RAD_CHAIN_NONE;
+    /* The DFlash2 drafter (arch/raon1mini/dflash2.h) proposes block_size - 1 drafts a pass,
+     * fixed: its block is both the denoised positions and the proposal width. */
+    if (raon_draft_is_dflash2(meta)) {
+        const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
+        out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
+        out->draft_depth_fixed = 1;
+    }
     return RAD_OK;
 }
 }  // namespace raon1mini

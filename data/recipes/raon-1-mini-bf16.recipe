@@ -20,5 +20,5 @@
 *blk.*.ffn_gate_up_exps.*.weight   cast dtype=bf16
 *blk.*.ffn_down_exps.*.weight      cast dtype=bf16
 
-*blk.*.hc_attn_fn.weight             cast dtype=bf16
-*blk.*.hc_ffn_fn.weight              cast dtype=bf16
+*blk.*.hc_attn.fn                        cast dtype=bf16
+*blk.*.hc_ffn.fn                         cast dtype=bf16

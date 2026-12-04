@@ -907,4 +907,95 @@ TEST(the_glm53_iqr_v4_recipe_decides_the_model_it_was_written_for) {
         kept(n);
 }
 
+/* The Raon-1-mini DFlash2 container (data/recipes/raon-1-mini-df2-i8.recipe): the trunk is the
+ * full-iq8r recipe's rotated int8, the drafter's linears the same rotated grid (the densest the
+ * shared DFlash2 block issues — a bf16 linear is not a GEMM it runs, and block fp8 is retired),
+ * with an int8 draft head and the downs' int8 exception. An IQ4R-V4 drafter (the linears on the
+ * computed trellis) is deliberately deferred: the host reference kernels join no trellis GEMM,
+ * so its dry-run resolves only against a GPU build. The trunk's head stays where the parent
+ * recipe keeps it, and the selector, the convolution kernels and the norms match no rule. */
+TEST(the_raon1mini_dflash2_recipes_decide_the_trunk_and_the_drafter) {
+    std::string dir = __FILE__;
+    dir = dir.substr(0, dir.find_last_of('/')) + "/../data/recipes";
+
+    auto load = [&](const char* file, Recipe& r) {
+        std::ifstream in(dir + "/" + file);
+        REQUIRE(in.good());
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string why;
+        REQUIRE_EQ(r.add_text(text, file, &why), RAD_OK);
+    };
+    const char* kept[] = { "dflash.hidden_norm.weight", "dflash.norm.weight",
+                           "dflash.blk.2.input_layernorm.weight",
+                           "dflash.blk.2.post_attention_layernorm.weight",
+                           "dflash.blk.2.attention_conv.base_kernel",
+                           "dflash.blk.2.attention_conv.kernel_projection.weight",
+                           "dflash.blk.2.mlp_conv.base_kernel",
+                           "dflash.blk.2.mlp_conv.kernel_projection.weight",
+                           "dflash.candidate_selector.hidden_projection.weight",
+                           "dflash.candidate_selector.predecessor_codebook",
+                           "dflash.candidate_selector.successor_codebook",
+                           "output.weight", "token_embd.weight" };
+
+    struct Case { const char* file; const char* fc_codes; const char* fc_rows;
+                  const char* kv_rows; const char* head_codes; };
+    const Case cases[] = {
+        { "raon-1-mini-df2-i8.recipe", "i8", "128", "128", "i8" } };
+    for (const Case& c : cases) {
+        Recipe r;
+        load(c.file, r);
+        CHECK_EQ(r.rules().size(), (size_t)19);
+
+        /* The trunk, the full-iq8r recipe's rules: rotated int8, round to nearest with a scale
+         * search, the experts' padded names too. */
+        const char* trunk[] = { "blk.0.attn_qkv.weight", "blk.3.attn_forget_a.weight",
+                                "blk.3.attn_gate.weight", "blk.3.attn_output.weight",
+                                "blk.0.ffn_gate_up.weight", "blk.0.ffn_down.weight",
+                                "blk.7.ffn_gate_up_shexp.weight",
+                                "blk.7.ffn_gate_up_exps.5.weight", "blk.7.ffn_down_exps.5.weight" };
+        for (const char* n : trunk) {
+            const RecipeRule* m = r.match(n);
+            REQUIRE(m != nullptr);
+            CHECK_EQ(m->quantizer, std::string("rtn"));
+            CHECK(has_opt(m, "codes", "i8"));
+            CHECK(has_opt(m, "group", "128"));
+            CHECK(has_opt(m, "transform", "fwht128"));
+        }
+
+        /* The drafter's linears: fc and the layers' q, o and gate_up at c.fc_rows-row runs (128
+         * for the int8 recipe's scale groups), k and v at c.kv_rows, the downs' int8 exception. */
+        const char* linears[] = { "dflash.fc.weight", "dflash.blk.0.attn_q.weight",
+                                  "dflash.blk.4.attn_q.weight", "dflash.blk.4.attn_output.weight",
+                                  "dflash.blk.0.ffn_gate_up.weight",
+                                  "dflash.blk.4.ffn_gate_up.weight" };
+        for (const char* n : linears) {
+            const RecipeRule* m = r.match(n);
+            REQUIRE(m != nullptr);
+            CHECK(has_opt(m, "codes", c.fc_codes));
+        }
+        /* The row runs: the scale group on the int8 grid. */
+        CHECK(has_opt(r.match("dflash.fc.weight"), "group", c.fc_rows));
+        for (const char* n : { "dflash.blk.0.attn_k.weight", "dflash.blk.4.attn_v.weight" }) {
+            const RecipeRule* m = r.match(n);
+            REQUIRE(m != nullptr);
+            CHECK(has_opt(m, "codes", c.fc_codes));
+            CHECK(has_opt(m, "group", c.kv_rows));
+        }
+        const RecipeRule* dn = r.match("dflash.blk.2.ffn_down.weight");
+        REQUIRE(dn != nullptr);
+        CHECK_EQ(dn->quantizer, std::string("rtn"));
+        CHECK(has_opt(dn, "codes", "i8"));
+        CHECK(has_opt(dn, "transform", "fwht128"));
+
+        /* The draft head: the trunk's table under the block's name, its own grid. */
+        const RecipeRule* dh = r.match("dflash.draft_head.weight");
+        REQUIRE(dh != nullptr);
+        CHECK_EQ(dh->quantizer, std::string("rtn"));
+        CHECK(has_opt(dh, "codes", c.head_codes));
+
+        /* Kept as the checkpoint ships them. */
+        for (const char* n : kept) CHECK(r.match(n) == nullptr);
+    }
+}
+
 RAD_TEST_MAIN()

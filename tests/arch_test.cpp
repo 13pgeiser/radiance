@@ -17237,6 +17237,187 @@ TEST(raon1mini_serves_the_routed_experts_at_rotated_int8) {
     CHECK_EQ(count_op(b, "situ_mul"), 25);
 }
 
+/* KRAFTON's DFlash2 speculator (Raon-1-mini-DFlash2) merged under `draft.` the way
+ * rad-convert --draft-model writes it: five sliding-window layers at 2560 (20 heads / 5 kv x
+ * 128, ffn 8192), a block of 8, a 2048-token window, the grouped convolution of kernel 2 in
+ * groups of 16, the candidate selector of rank 256 over 16 candidates -- and an fc over the
+ * trunk's four mHC streams at the five tapped layers, target_feature_size 51200 = 5 x 4 x 2560. */
+MetaKV with_raon_dflash2(MetaKV k) {
+    k.set("draft.architectures", "DFlash2DraftModel")
+     .set("draft.num_hidden_layers", "5")
+     .set("draft.head_dim", "128")
+     .set("draft.num_attention_heads", "20")
+     .set("draft.num_key_value_heads", "5")
+     .set("draft.hidden_size", "2560")
+     .set("draft.intermediate_size", "8192")
+     .set("draft.rms_norm_eps", "1e-05")
+     .set("draft.rope_theta", "10000000")
+     .set("draft.vocab_size", "259840")
+     .set("draft.dflash_config.target_layer_ids", "1 6 11 16 21")
+     .set("draft.dflash_config.target_streams_per_layer", "4")
+     .set("draft.dflash_config.target_feature_size", "51200")
+     .set("draft.dflash_config.target_embedding_size", "2560")
+     .set("draft.dflash_config.block_size", "8")
+     .set("draft.dflash_config.mask_token_id", "259839")
+     .set("draft.dflash_config.selector_rank", "256")
+     .set("draft.dflash_config.selector_top_k", "16")
+     .set("draft.dflash_config.conv_kernel_size", "2")
+     .set("draft.dflash_config.conv_group_size", "16")
+     .set("draft.dflash_config.use_swa", "1")
+     .set("draft.dflash_config.swa_window_size", "2048");
+    return k;
+}
+
+/* The drafter, declared when the container carries one and the deployment speculates (spec
+ * §2.4): its five layers at absolute 25.. of its own windowed KV group, its fc over the twenty
+ * tap columns the trunk's four mHC streams of layers 1 6 11 16 21 give it, its draft head the
+ * trunk's own head, and the draft pass a step runs on its own. */
+TEST(raon1mini_serves_the_dflash2_drafter) {
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()));
+    RadArchProbe probe{};
+    CHECK_OK(raon1mini::probe(mk.meta(), &probe));
+    CHECK_EQ(probe.draft_depth, 7);           /* the block's 8 positions minus the anchor */
+    CHECK_EQ(probe.draft_depth_fixed, 1);     /* one forward proposes the whole block */
+
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = spec_ctx(0, 1, 7);
+    REQUIRE_EQ(raon1mini::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const auto& m = *raon1mini::models[0];
+    CHECK(m.have_df2);
+    /* The taps, as the checkpoint lists them. */
+    CHECK_EQ(m.taps.n, 5);
+    static const int want_layers[] = { 1, 6, 11, 16, 21 };
+    for (int t = 0; t < 5; ++t) CHECK_EQ(m.taps.layer[t], want_layers[t]);
+    /* The tap buffer: the tapped layers' four streams each, twenty columns of 2560 a token,
+     * bf16 at the fc's width. */
+    const RecBuf* src = find_b(b, "dflash_src");
+    CHECK(src != nullptr);
+    if (src) {
+        CHECK_EQ(src->d.shape[1], (int64_t)(5 * 4 * 2560));
+        CHECK_EQ(src->d.dtype, (uint32_t)RAD_BF16);
+    }
+    /* The fc takes the taps' twenty columns; the drafter's geometry is its own. */
+    const RecWeight* fc = find_w(b, "dflash.fc.weight");
+    CHECK(fc != nullptr);
+    if (fc) CHECK_EQ(fc->d.shape[1], (int64_t)(5 * 4 * 2560));
+    /* The drafter's own KV group: 5 kv heads x 128, recycled below the 2048-token window. */
+    const RecKV* kv = nullptr;
+    for (const auto& g : b.kv_groups)
+        if (g.name == "kv_draft") kv = &g;
+    CHECK(kv != nullptr);
+    if (kv) {
+        CHECK_EQ(kv->d.kind, RAD_KV_WINDOW);
+        CHECK_EQ(kv->d.n_head_kv, (int64_t)5);
+        CHECK_EQ(kv->d.head_dim, (int64_t)128);
+        CHECK_EQ(kv->d.window, (int64_t)2048);
+    }
+    /* The draft head: the trunk's own head under the block's name, the candidates rescored
+     * against it. */
+    CHECK(find_w(b, "dflash.draft_head.weight") != nullptr);
+    /* The drafter declaration the core drives: depth 7, block 8, the mask from dflash_config. */
+    CHECK(b.drafter_name == "dflash2");
+    CHECK_EQ(b.drafter.kind, RAD_DRAFT_BLOCK);
+    CHECK_EQ(b.drafter.depth, 7);
+    CHECK_EQ(b.drafter.block, 8);
+    CHECK_EQ(b.drafter.mask_token, 259839);
+    CHECK(noted(b, "DFlash2 drafter"));
+    CHECK(noted(b, "25 mHC layers"));
+}
+
+/* No speculation (max_spec 0): the container carries the drafter, but the deployment does not
+ * ask for drafts, so nothing of it is declared -- the trunk serves alone, as before. */
+TEST(raon1mini_declares_no_drafter_when_the_deployment_does_not_speculate) {
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()));
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK(!raon1mini::models[0]->have_df2);
+    CHECK(find_b(b, "dflash_src") == nullptr);
+    CHECK(b.drafter_name.empty());
+}
+
+/* A drafter trained on a different target's residual -- two streams a tapped layer where this
+ * trunk carries four -- names an fc whose columns carry other layers' streams. The plugin
+ * refuses it by name. */
+TEST(raon1mini_refuses_a_dflash2_drafter_trained_on_another_residual) {
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()))
+                     .set("draft.dflash_config.target_streams_per_layer", "2");
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = spec_ctx(0, 1, 7);
+    CHECK_EQ(stderr_of_rc([&] { return raon1mini::declare(&b, mk.meta(), &ctx); }),
+             RAD_E_UNSUPPORTED);
+}
+
+/* Every engine step with the DFlash2 drafter behind the trunk lints no worse than the trunk
+ * alone: decode, a prefill chunk, a mixed step and a verify step, the drafter's context and
+ * query passes behind the verify (block 8, seven drafts). The taps copy all four streams of the
+ * tapped layers into their columns on every trunk pass. The RDA block carries a pre-existing
+ * lint residue (its conv and scale temporaries are declared after the qkv row they read, which
+ * may share bytes with it under the planner's declaration-order liveness); the drafter adds
+ * nothing to it, and its own passes are clean.
+ *
+ * (Full lint cleanliness of the RDA trunk is a separate fix in rad_block_raon_rda.h: this
+ * drafter work must not be the one that takes it on.)
+ *
+ * The drafter's context and query passes follow the verify that wrote the tap buffer, so they
+ * are linted behind it, as one pass sequence, and must report no findings beyond the verify
+ * pass's own residue. */
+TEST(raon1mini_steps_lint_clean_with_the_dflash2_drafter) {
+    /* The baseline: four trunk passes on the trunk alone, no drafter. */
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    auto k1 = kit(b, { 1, 1, 1, 1 }, {}), k2 = kit(b, {}, { 32, 32 }),
+         k3 = kit(b, { 1, 8 }, { 6 }), k4 = kit(b, std::vector<int>(4, 8), {});
+    const auto v = run_passes(b, raon1mini::step, { k1.get(), k2.get(), k3.get(), k4.get() }, 0, 1);
+    CHECK(steps_ok(v));
+    const size_t baseline = report_lint(lint_step(b, view(v)));
+    /* And with the drafter: the same four passes lint to no more findings, the taps' cast
+     * writing all twenty columns on each one. */
+    MetaKV mk = with_raon_dflash2(MetaKV(raon1_meta()));
+    RadBuilder d;
+    d.encs = b.encs;
+    d.shapes = b.shapes;
+    RadBuildCtx dctx = spec_ctx(0, 1, 7);
+    REQUIRE_EQ(raon1mini::declare(&d, mk.meta(), &dctx), RAD_OK);
+    auto d1 = kit(d, { 1, 1, 1, 1 }, {}), d2 = kit(d, {}, { 32, 32 }),
+         d3 = kit(d, { 1, 8 }, { 6 }), d4 = kit(d, std::vector<int>(4, 8), {});
+    const auto dv = run_passes(d, raon1mini::step, { d1.get(), d2.get(), d3.get(), d4.get() },
+                               0, 1);
+    CHECK(steps_ok(dv));
+    CHECK(report_lint(lint_step(d, view(dv))) <= baseline);
+    for (const auto& c : dv)
+        CHECK_EQ(count_writes_to(d, *c, buf_named(d, "dflash_src")), 20);
+    /* Behind the verify, the drafter runs its two passes: the context pass turns the verified
+     * tokens into the drafter's K and V, the query pass proposes the whole block. */
+    const auto ver = kit(d, std::vector<int>(4, 8), {});
+    const auto ctxp = context_pass(d, *ver);
+    const auto qry = query_pass(d, 4, 8, 7);
+    const auto cv = run_passes(d, raon1mini::step, { ver.get(), ctxp.get(), qry.get() }, 0, 1);
+    CHECK(steps_ok(cv));
+    /* The drafter's passes lint clean behind the verify that fed them: the context pass reads
+     * the tap buffer the verify's trunk pass wrote, so the three-pass sequence is linted as one
+     * and must report no findings beyond the verify pass's own residue. */
+    const size_t ver_residue =
+        report_lint(lint_step(d, std::vector<const RadCtx*> { cv[0].get() }));
+    CHECK_EQ(report_lint(lint_step(d, view(cv))), ver_residue);
+    /* The query pass runs only the drafter, proposing the whole block. */
+    CHECK_EQ(count_issued(issued_ops(d, *cv[2]), "dflash_select"), 1);
+}
+
 /* data/recipes/raon-1-mini-experts-iqr-v4.recipe's encodings: the routed experts' gate|up and
  * down projections as IQR-V4 -- the computed trellis of the same rotated-int8 grid (u4 codes of a
  * tail-biting 2^16-state trellis, the trellis.mad constants, one f32 scale a row times one a
