@@ -86,8 +86,8 @@ constexpr float kLaneBoundDiv = 700.f;   /* about a quarter of the measured wors
 float lane_min_div = INFINITY;                  /* smallest divisor any factored element needed */
 
 static int g_lane_groups = 4;   /* 139a: 16 makes K = 2048, two split-K slices */
-void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false, int kw = 0) {
-    const int groups = lane ? g_lane_groups : 3, reduction = 128 * groups;   /* the lane kernels take K % 256 */
+void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false, int kw = 0, int kgrow = 0) {
+    const int groups = kgrow ? kgrow : (lane ? g_lane_groups : 3), reduction = 128 * groups;   /* the lane kernels take K % 256 */
     const int columns = 2 * run, input_pitch = reduction + (lane ? 0 : 7), scale_pitch = groups + 2,
               out_pitch = columns + (lane ? 0 : 9);               /* a 16-byte activation pitch; y's row pitch is N */
     const RadParam params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", 16), RAD_INT("N", columns),
@@ -544,6 +544,7 @@ int main(int argc, char** argv) try {
                 for (int rows : {17, 33, 48, 64})
                     differential(lane_row, queue.stream, bits, run, grouped, rows, true);
                 g_lane_groups = 4;
+                for (int rows : {1, 2}) differential(lane_row, queue.stream, 4u, 128, true, rows, true, 0, 8);
             }
             if (!std::strcmp(name, "gemm_nt_q_iqr_m64"))
                 for (int kw : {4, 8, 16}) for (unsigned bits : {4u, 5u}) for (bool grouped : {false, true})

@@ -105,6 +105,7 @@ struct GatedOut {
     uint16_t* Yb;           /* [M][y_ld] the unrotated bf16 product, or null */
     unsigned int* cnt;      /* an arrival counter per 128-column group, from iqr_gated_ctr */
     uint32_t n, q_ld, s_ld, y_ld;
+    float* SK = nullptr;    /* R3D_T114: the striped GEMV's K-part partials (never set with a gated fold) */
 };
 
 /* r3dh_gated_quant.hip's wave_max, verbatim: the unfused kernel's reduction. */
@@ -160,6 +161,16 @@ __device__ __forceinline__ void gated_tail(const GatedOut& go, uint32_t M) {
         }
     }    }
 }
+/* 114: the striped (stream-K) M=1 form. R3D_T114 = the number of K parts: 0 (unset) = the old launch, 2 or 3 =
+ * that many blocks a row tile. Read once, as R3DH_VOCAB_GEMV is (r3dh_logits_vocab.hip:584). Whether it pays on a
+ * shape is what the ticket measures; a default-on rule is a later ticket's, from these numbers. */
+static int iqr_parts_switch() {
+    static const int v = [] { const char* p = std::getenv("R3D_T114"); return p ? std::atoi(p) : 0; }();
+    return (v == 2 || v == 3) ? v : 0;
+}
+/* The parts pool: file scope, grown only, so a call never syncs the stream (r3d_gemm_w4a16_nt_m64.hip:443-450). */
+static float* s_iqr_parts = nullptr;
+static size_t s_iqr_parts_sz = 0;
 
 /* ---- the GEMV: one token, or two at 2 and 3 bits (libr4d's iqr_gemv_kernel, its computed
  * trellis under one f32 scale a row: each value's masked hash dotted with its column's activation
@@ -172,13 +183,14 @@ __device__ __forceinline__ void gated_tail(const GatedOut& go, uint32_t M) {
  * it, measured on gfx1100 -- the allocator reads the floor as a target, not just a cap). */
 #define R3DH_IQR_DEF_WAVES 1
 
-template <class F, uint32_t MT, uint32_t KW, uint32_t VG, bool GATED, class CH>
+template <class F, uint32_t MT, uint32_t KW, uint32_t VG, bool GATED, class CH, uint32_t PART = 1u>
 __global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave) __attribute__((amdgpu_waves_per_eu(VG == 128u ? 12 : (VG == 192u ? 8 : R3DH_IQR_DEF_WAVES))))
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld, GatedOut go) {
     using D = Dec<F, true>;
     static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || (F::SC == kBf16 && MT == 1)),
                   "the computed trellis under a scale a row, or a bf16 scale a (row, 128) at one token");
+    static_assert(PART == 1u || (MT == 1u && !GATED), "the striped form is the one-token, ungated form");
     constexpr bool ROWF = F::SC == kRowF32;
     constexpr uint32_t NW = (GATED ? 2u : 1u) * KW;
     __shared__ float s_red[NW][16 * MT];
@@ -188,6 +200,8 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave / KW : 0u, wv = GATED ? wave % KW : wave;
     const uint32_t rt = blockIdx.x + half * (N / 32u);
+    const uint32_t part = PART == 1u ? 0u : blockIdx.y;
+    const uint32_t k0 = part * KW, kstep = KW * PART;
 
     float acc[16][MT];
 #pragma unroll
@@ -202,13 +216,13 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     /* The weights are read-only: no predecessor writes them, so their first fetches go up before
      * the chain wait. X and XS are the predecessor's, so they are read after it. */
     if (c.prio) prio_hi();
-    typename D::Raw cur = D::fetch(c, rt, wv, lane, wv < c.nkb, nullptr, c.nt);
-    typename D::Raw nxt = D::fetch(c, rt, wv + KW, lane, wv + KW < c.nkb, nullptr, c.nt);
+    typename D::Raw cur = D::fetch(c, rt, k0 + wv, lane, k0 + wv < c.nkb, nullptr, c.nt);
+    typename D::Raw nxt = D::fetch(c, rt, k0 + wv + kstep, lane, k0 + wv + kstep < c.nkb, nullptr, c.nt);
     if (c.prio) prio_lo();
     if (CH::on) r3dh_chain_wait();      /* weights are in flight; X and XS are read after it */
-    for (uint32_t kb = wv; kb < c.nkb; kb += KW) {
+    for (uint32_t kb = k0 + wv; kb < c.nkb; kb += kstep) {
         if (c.prio) prio_hi();
-        if (kb != wv && kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true, nullptr, c.nt);
+        if (kb != k0 + wv && kb + kstep < c.nkb) nxt = D::fetch(c, rt, kb + kstep, lane, true, nullptr, c.nt);
         uint32_t xv[MT];
         float as[MT];
 #pragma unroll
@@ -300,7 +314,24 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
         for (uint32_t w = 0; w < KW; ++w) v += s_red[w][tid];
         v *= row_scale<F>(c, rt * 16u + q);
-        Y[(size_t)m * N + rt * 16u + q] = f32_to_bf16(v);
+        if constexpr (PART == 1u) Y[(size_t)m * N + rt * 16u + q] = f32_to_bf16(v);
+        else go.SK[(size_t)(rt * PART + part) * 16u + q] = v;   /* pre-narrow: the merge sums then narrows */
+    }
+    if (CH::on) r3dh_chain_done();
+}
+
+/* 114: the striped M=1 GEMV's parts, summed in fixed part order (0 first) and narrowed once. One thread an output;
+ * a block never returns early, so the chained form's done() stays one a block. */
+template <class CH>
+__global__ void iqr_gemv_merge_kernel(const float* __restrict__ SK, uint16_t* __restrict__ Y,
+                                      uint32_t N, uint32_t parts) {
+    if (CH::on) r3dh_chain_wait();
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N) {
+        const uint32_t rt = idx >> 4u, q = idx & 15u;
+        float v = 0.0f;
+        for (uint32_t p = 0; p < parts; ++p) v += SK[(size_t)(rt * parts + p) * 16u + q];
+        Y[idx] = f32_to_bf16(v);
     }
     if (CH::on) r3dh_chain_done();
 }
@@ -884,6 +915,27 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
         c.saddr = saddr_units();
         c.prio = prio_on();   /* R3D_T117: the GEMV only */
         c.nt = nt_units();
+        /* 114: the striped form. kw forced to 4 -- the point is many one-wave blocks, not a tall block -- and only
+         * when neither tune axis pins the launch, so 47b/64a's axes keep their meaning. Every part must own a whole
+         * wave of K units, so a shape with nkb < parts*4 keeps the old launch. */
+        const uint32_t want = (uint32_t)iqr_parts_switch();
+        const uint32_t parts = (M == 1u && g.vgpr == 0 && g.kw == 0 && want > 1u &&
+                                (uint32_t)c.nkb >= want * 4u) ? want : 1u;
+        float* sk = nullptr;
+        if (parts > 1u) {
+            const size_t bytes = (size_t)(N / 16u) * parts * 16u * sizeof(float);
+            if (bytes > s_iqr_parts_sz) {
+                if (s_iqr_parts) hipFree(s_iqr_parts);
+                if (hipMalloc(&s_iqr_parts, bytes) != hipSuccess) return R3DH_NO(RAD_E_DEVICE);
+                s_iqr_parts_sz = bytes;
+            }
+            sk = s_iqr_parts;
+        }
+        GatedOut gk = gz;   /* R3D_T114: the partials pool rides in the gated-fold argument slot, unused by the plain GEMV */
+        gk.SK = sk;
+#define R3DH_IQR_GVP(pt_, ch_)                                                                    \
+        rc = R3DH_EMIT(stream, (iqr_gemv_kernel<F, 1u, 4u, 0u, false, ch_, pt_>), dim3(N / 16u, pt_), \
+                       dim3(4u * kWave), 0, c, x, xs, y, N, a_ld, sa_ld, gk)
 #define R3DH_IQR_WALK(kw_)                                                                        \
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_walk_kernel<F, 1u, kw_, r4dchain>), dim3(N / 32u),            \
@@ -917,12 +969,20 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
         } else
         if (M == 1u && walk) {
             if constexpr (kCanWalk) { if (kwsel == 4u) R3DH_IQR_WALK(4u); else R3DH_IQR_WALK(8u); }
+        } else if (M == 1u && parts > 1u) {
+            /* R3D_T114: only where no other M = 1 switch (T110, T103's walk) already owns the launch */
+            if (parts == 2u) { if (gc.chain) R3DH_IQR_GVP(2u, r4dchain); else R3DH_IQR_GVP(2u, HaloUnchained); }
+            else { if (gc.chain) R3DH_IQR_GVP(3u, r4dchain); else R3DH_IQR_GVP(3u, HaloUnchained); }
+            rc = gc.chain
+               ? R3DH_EMIT(stream, (iqr_gemv_merge_kernel<r4dchain>), dim3((N + 255u) / 256u), dim3(256), 0, sk, y, N, parts)
+               : R3DH_EMIT(stream, (iqr_gemv_merge_kernel<HaloUnchained>), dim3((N + 255u) / 256u), dim3(256), 0, sk, y, N, parts);
         } else if (M == 1u) { if (kwsel == 4u) R3DH_IQR_GV_VG(1u, 4u); else if (kwsel == 8u) R3DH_IQR_GV_VG(1u, 8u); else R3DH_IQR_GV_VG(1u, 16u); }
         else if constexpr (gemv_max<F>() >= 2u) {
             const uint32_t kw2 = kwsel == 16u ? 8u : kwsel;
             if (kw2 == 4u) R3DH_IQR_GV_VG(2u, 4u); else R3DH_IQR_GV_VG(2u, 8u);
         }
 #undef R3DH_IQR_GG
+#undef R3DH_IQR_GVP
 #undef R3DH_IQR_GV_VG
 #undef R3DH_IQR_WALK
 #undef R3DH_IQR_GV
