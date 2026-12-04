@@ -659,7 +659,8 @@ int acquire_at_least(const CacheKey& k, ArInst** out, int row_window, int model_
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (CacheSlot& s : g_cache)
-            if (s.key.rank == k.rank && s.key.world == k.world && s.key.dtype == k.dtype &&
+            if (s.key.group == k.group && s.key.rank == k.rank && s.key.world == k.world &&
+                s.key.dtype == k.dtype &&
                 s.key.host == k.host && s.key.whole == k.whole && s.key.numel >= k.numel && s.in) {
                 ++s.refs;
                 *out = s.in;

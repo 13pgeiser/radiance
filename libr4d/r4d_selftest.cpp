@@ -33003,6 +33003,48 @@ static void ar_mhc_post_case(const Plugin& pl, const std::vector<int>& devs, con
     if (row->fini) for (ArMhcPost& a : t) if (a.inst) row->fini(a.inst);
 }
 
+/* Two engines in one process, each its own tensor-parallel group, declaring the same mhc_post
+ * tuple: each group's ranks must rendezvous with their own and get their own instance. The mHC
+ * init reuses any cached instance at least as wide (acquire_at_least), so this is the case that
+ * reaches it with a second group live. */
+static void ar_mhc_group_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                              int world) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row || !row->init) return;
+    if ((int)devs.size() < world) return;
+    const bool host = std::strstr(name, "_host") != nullptr;
+    if (!host && !ar_peer_path_ok(devs, world)) return;
+    const int64_t n = 1024, hc = 4;
+    void* inst[2][R4D_MAX_RANKS] = {};
+    int rc[2][R4D_MAX_RANKS] = {};
+    for (int g = 0; g < 2; ++g) {
+        std::vector<std::thread> th;
+        for (int r = 0; r < world; ++r)
+            th.emplace_back([&, g, r] {
+                if (st_set_device(devs[(size_t)r]) != hipSuccess) { rc[g][r] = RAD_E_DEVICE; return; }
+                /* The second group declares a narrower message, which the first group's instance
+                 * would hold: only the group can keep them apart. */
+                std::vector<RadParam> ip = {
+                    PI("M", g ? 16 : 32), PI("n", n), PI("hc", hc), PI("world_size", world),
+                    PS("dtype", "bf16"), PI("wire", 0), PI("tp_group", 1000 + g),
+                };
+                rc[g][r] = row->init(ip.data(), (int)ip.size(), r, world, &inst[g][r]);
+            });
+        for (std::thread& x : th) x.join();
+    }
+    bool up = true, apart = true;
+    for (int r = 0; r < world; ++r) {
+        up = up && rc[0][r] == RAD_OK && rc[1][r] == RAD_OK;
+        apart = apart && inst[0][r] != inst[1][r];
+    }
+    ok((std::string(name) + " two tp groups in one process: each group gets its own instance").c_str(),
+       up && apart, up ? "group 1 was handed group 0's instance" : "init failed");
+    if (row->fini)
+        for (int g = 0; g < 2; ++g)
+            for (int r = 0; r < world; ++r)
+                if (inst[g][r]) row->fini(inst[g][r]);
+}
+
 /* ------------------------------------------------------------------ the wide (3/4/8-rank) family */
 /* The wide kernels are templated on the world size; these cases run them at 3, 4 and 8 ranks (4
  * is the TP4 width, 8 the TP8 one). Checked: a rendezvous of `world`, a sum of 1 + 2 + .. + world
@@ -41473,6 +41515,7 @@ static void device_phase(const Plugin& pl) {
             const int world = std::strstr(base, "4rank") ? 4 : 3;
             if (!g_case) std::printf("\ncross-rank mhc_post, %d\n", world);
             ar_mhc_post_case(pl, devs, n.c_str(), world);
+            ar_mhc_group_case(pl, devs, n.c_str(), world);
         }
     }
     /* The four-rank two-shot's lane row and its host twin, plain and coded (ar_lane_forms). */
