@@ -3958,12 +3958,15 @@ static void dspark_walk_case(const Plugin& pl) {
  * `rot` is `attn_decode_ghq_h256_gqa12_<kv>` against the attention and `gate_had_quant_i8g`: int8
  * codes behind the width-128 Hadamard, in both merge forms. */
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
-                              int kvq = 0, bool rot = false) {
+                              int kvq = 0, bool rot = false, int nq = 12) {
     const std::string kvs = bf16 ? "bf16kv" : kvq == 1 ? "fp8v4" : kvq == 2 ? "k6v4"
                           : kvq == 3 ? "i8" : "fp8kv";
-    const std::string fold = (rot ? "attn_decode_ghq_h256_gqa12_" : "attn_decode_gq_h256_gqa12_")
-                           + kvs;
-    const std::string pair = "attn_decode_h256_gqa12_" + kvs;
+    /* `nq` 8 and 4 are Qwen4-35B-A3B's 4-token-page units (one or two ranks, and four); 12 is
+     * Flash-Next's. The generalisation over the ratio follows zihaomu's in Radiance PR #802. */
+    const std::string geometry = nq == 8 ? "h256_gqa8_bs4_" : nq == 4 ? "h256_gqa4_bs4_"
+                                                                        : "h256_gqa12_";
+    const std::string fold = (rot ? "attn_decode_ghq_" : "attn_decode_gq_") + geometry + kvs;
+    const std::string pair = "attn_decode_" + geometry + kvs;
     if (!sel(fold.c_str())) return;
     const std::string name = fold + " is byte-identical to the pair at " +
                              std::to_string((long long)S) + " rows" + (i8 ? ", int8 codes" : "");
@@ -3973,7 +3976,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     const RadKernelInfo* rg = find(pl, rot ? "gate_had_quant_i8g" : "gate_quant_fp8");
     if (!rk || !ra || !rg) { ok(name.c_str(), false, "row absent"); return; }
 
-    const int64_t nq = 12, nkv = 1, hd = 256, bs = 4, nb = 96, maxb = 40;
+    const int64_t nkv = 1, hd = 256, bs = 4, nb = 96, maxb = 40;
     uint32_t st = 0x2545f491u ^ (uint32_t)S;
     auto rnd = [&](float span) {
         st = st * 1664525u + 1013904223u;
@@ -37417,6 +37420,41 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i6r",  256, 6,  1,   "i6r", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i6r",  256, 6,  4,   "i6r", 0, 4096, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i6r",  256, 6,  10,  "i6r", 0, 2048, 4);
+    /* ...Qwen4-35B-A3B's QSA layers over 4-token pages: gqa 4 (four ranks) and gqa 8 (one or two),
+     * every cache: a prefill, a long prefill that takes the KV split, a decode row and a full verify
+     * block (q_len * gqa = 64). */
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_bf16kv", 256, 4, 100, "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_bf16kv", 256, 4, 64,  "bf16", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_bf16kv",  256, 4, 1,   "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_bf16kv",  256, 4, 16,  "bf16", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_i8", 256, 4, 100, "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_i8", 256, 4, 64,  "i8", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_i8",  256, 4, 1,   "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_i8",  256, 4, 16,  "i8", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_i4r", 256, 4, 100, "i4r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_i4r", 256, 4, 64,  "i4r", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_i4r",  256, 4, 1,   "i4r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_i4r",  256, 4, 16,  "i4r", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_i6r", 256, 4, 100, "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bs4_i6r", 256, 4, 64,  "i6r", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_i6r",  256, 4, 1,   "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bs4_i6r",  256, 4, 16,  "i6r", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_bf16kv", 256, 8, 100, "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_bf16kv", 256, 8, 64,  "bf16", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_bf16kv",  256, 8, 1,   "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_bf16kv",  256, 8, 8,  "bf16", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i8", 256, 8, 100, "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i8", 256, 8, 64,  "i8", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i8",  256, 8, 1,   "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i8",  256, 8, 8,  "i8", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i4r", 256, 8, 100, "i4r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i4r", 256, 8, 64,  "i4r", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i4r",  256, 8, 1,   "i4r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i4r",  256, 8, 8,  "i4r", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i6r", 256, 8, 100, "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa8_bs4_i6r", 256, 8, 64,  "i6r", 0, 9000, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i6r",  256, 8, 1,   "i6r", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa8_bs4_i6r",  256, 8, 8,  "i6r", 0, 2048, 4);
     attn_numeric_case(pl, "attn_prefill_h256_gqa8_i8",      256, 8,  100, "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8",       256, 8,  1,   "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8",       256, 8,  8,   "i8", 0, 2048);
@@ -37549,6 +37587,14 @@ static void device_phase(const Plugin& pl) {
     attn_verify_sweep(pl, "attn_decode_h128_gqa16_i8",  16, "i8");
     attn_verify_sweep(pl, "attn_decode_h128_gqa8_bf16kv",   8, "bf16");
     /* The E4M3 quantiser in the merge, over the int8 cache (--kv-cache-dtype i8) and bf16. */
+    /* ...and on Qwen4-35B-A3B's 4-token-page units, gqa 8 and 4, both merge forms, plain and
+     * rotated int8 codes, over the bf16 and i8 caches. */
+    for (int g : { 8, 4 })
+        for (int sequences : { 3, 40 })
+            for (bool rotated : { false, true }) {
+                attn_gq_fold_case(pl, sequences, true, rotated, 0, rotated, g);
+                attn_gq_fold_case(pl, sequences, false, rotated, 3, rotated, g);
+            }
     attn_gq_fold_case(pl, 3, false, false, 3);
     attn_gq_fold_case(pl, 24, false, false, 3);
     attn_gq_fold_case(pl, 3, true);
