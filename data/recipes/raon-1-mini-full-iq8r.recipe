@@ -1,0 +1,48 @@
+# raon-1-mini-full-iq8r.recipe -- KRAFTON Raon-1-mini fully rotated-int8 (IQ8_R): the trunk of
+# raon-1-mini-trunk-iq8r AND the routed experts of raon-1-mini-experts-iq8r in one container.
+# Served by arch/raon1mini.
+#
+#   python3 tools/pad_tp.py <Raon-1-mini MXFP8 checkpoint> <padded> --moe-ffn 1152
+#   python3 tools/pad_verify.py <Raon-1-mini MXFP8 checkpoint> <padded>
+#   rad-convert <padded> --recipe data/recipes/raon-1-mini-full-iq8r.recipe --max-spec 0 \
+#       -o raon-1-mini-full-iq8r.rad
+#
+# Every quantisable linear -- trunk (RDA and MLA projections, the lead dense MLP, every layer's
+# shared gate_up) and routed experts -- becomes int8 codes in -127..127 in the 128-wide
+# Hadamard domain, one bf16 scale per (row, 128 of K), read against int8 activations rotated
+# the same way (transform=fwht128, group=128). Round to nearest with a scale search; no
+# calibration data is read. The checkpoint must be padded to 1152 (tools/pad_tp.py --moe-ffn:
+# zero rows of gate and up, zero columns of down -- exact) so every expert row count tiles the
+# 128-column scale groups; the release's 1088 tiles none.
+#
+# Kept bf16 -- a weight no rule matches is copied as the container stores it:
+#   - the RDA keep-list: the beta and rda_delta rank-40 projections, and the forget
+#     down-projection (attn_forget_b, K = 128 is not a 128 block);
+#   - the MLA q_nope / q_rope (K = q_lora = 576 is not a 128 block), the kv_b (not a GEMM),
+#     and the q/kv latent projections (attn_q_a, attn_kv_a: N = 576 rows is not a 128 block, so
+#     the i8a8 prefill tile matches neither and the host-only band parks them on the mapped
+#     tier);
+#   - the shared expert's down (K is not a 128 block at the release width and stays bf16 in
+#     both parent recipes);
+#   - the norms, the mHC scale/base, the router and its bias, the embedding, the head.
+#
+# The mHC fused fn planes stay bf16: they feed the raon_mhc_route kernel, which reads a bf16
+# plane (the import rebuilds them as f32; the cast below restores the declared bf16 exactly).
+# The capped SiTU stays on the bf16 plane the shared/dense down GEMMs read; the routed experts
+# run plain SiLU into their rotated codes, the shared expert keeps its caps.
+
+# ---- trunk (as raon-1-mini-trunk-iq8r) ----
+blk.*.attn_qkv.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_forget_a.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_gate.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_gate_up.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_down.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# ---- routed experts (as raon-1-mini-experts-iq8r; replaces that recipe's cast rules) ----
+*blk.*.ffn_gate_up_exps.*.weight   rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_exps.*.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+*blk.*.hc_attn.fn                  cast dtype=bf16
+*blk.*.hc_ffn.fn                   cast dtype=bf16
