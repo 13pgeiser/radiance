@@ -461,7 +461,7 @@ void iqr_walk_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 
 /* ---- the token tiles: a block a 16-row weight tile and up to four 16-token tiles (grid.y the
  * groups of 64 tokens), its KW waves across K. */
-template <class F, uint32_t KW, uint32_t NT, bool GATED, class CH>
+template <class F, uint32_t KW, uint32_t NT, bool GATED, class CH, bool TL = false>
 __global__ __launch_bounds__((GATED ? 2u : 1u) * KW * kWave)
 void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t M, uint32_t x_ld,
@@ -479,7 +479,10 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     __shared__ float s_red[NW][NT][8u * kWave];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave0 = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const Ctx c = c0;
+    Ctx c = c0;
+    /* The GEMV-only switches are constants here (the tile's fetch is a plain load); a runtime
+     * branch on them in this loop cost the plain tile 8-12 %. */
+    c.saddr = false; c.prio = false; c.nt = false; c.self_cont = 0u;
     uint8_t* const tr = s_tr + wave0 * kTrBytes;
     /* Gated, waves KW and up take the up rows' tile, n rows below the gate rows'. */
     const uint32_t half = GATED ? wave0 / KW : 0u, wave = GATED ? wave0 % KW : wave0;
@@ -533,7 +536,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         for (uint32_t j = 0; j < NT; ++j) {
             if (j * 16u < mg) {
                 v8i_t raw = v8i_t(BIAS ? kRbBias : 0);
-                if (__builtin_expect(go.teal != 0, 0)) {   /* issue 123: TEAL gate, its own loop so the plain tile's WMMA chain is untouched */
+                if constexpr (TL) {   /* issue 123: TEAL gate, its own instantiation so the plain tile's loop carries no branch */
 #pragma unroll
                     for (uint32_t ks = 0; ks < 8; ++ks) {
                         union { v4i_t v; signed char b8[16]; } bf;
@@ -1105,11 +1108,16 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
         if (!wide && nt > 4u) nt = 4u;
         const dim3 grid(N / 16u, (M + 16u * nt - 1u) / (16u * nt));
 #define R3DH_IQR_T(kw_, nt_)                                                                      \
-        rc = gc.chain                                                                              \
+        rc = teal ? (gc.chain                                                                      \
+           ? R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, r4dchain, true>), grid, dim3(kw_ * kWave), \
+                       0, c, x, xs, y, N, M, a_ld, sa_ld, gt)                                     \
+           : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, HaloUnchained, true>), grid,  \
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gt))                 \
+           : (gc.chain                                                                             \
            ? R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, r4dchain>), grid, dim3(kw_ * kWave), \
                        0, c, x, xs, y, N, M, a_ld, sa_ld, gt)                                     \
            : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, HaloUnchained>), grid,        \
-                       dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gt)
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gt))
 #define R3DH_IQR_TK(nt_) do { if (wide) R3DH_IQR_T(4u, nt_); else R3DH_IQR_T(8u, nt_); } while (0)
 #define R3DH_IQR_TG(kw_)                                                                          \
         rc = gc.chain                                                                              \
