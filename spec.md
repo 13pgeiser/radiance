@@ -911,13 +911,27 @@ The mover runs on its own stream; each dispatch's swap copies go to the card's D
 list, and the compute stream waits on the mover's events. No transfer involves a host
 synchronisation, so placement changes without serialising the step.
 
-`RADIANCE_MOVER_SHARE=1` runs the mover's copies on the compute stream instead. On R9700, a
-queue waiting at a barrier for an event slows every dispatch of a busy queue on the same CP pipe
-by about 18 us, and the mover's queue waits on the compute gate nearly all the time. Queues are
+#### Mover on the compute stream
+
+`RADIANCE_MOVER_SHARE=1` runs the mover's copies on the compute stream instead of its own. Unset
+or `0` keeps the separate stream.
+
+*Why.* Before each copy the mover waits for the compute stream's gate (`rad_event_wait(mover_,
+gate_)`), so a copy never lands in a slot a running kernel still reads. Compute runs ahead, so the
+mover's queue spends nearly all its time parked on that wait, an unmet barrier-AND packet. On
+R9700, a compute queue parked on an unmet barrier adds about 18 us to every dispatch of a busy
+queue on the same CP pipe; idle queues and queues on the other pipe cost nothing. Queues are
 placed on pipes in the order they are created and first used, so another model's queues, in this
-process or another, can put the mover beside the decode queue; the model then runs at about half
-speed until the process exits. Sharing the stream removes the waiting queue at the cost of the
-copy overlap (about 7 % at 4 streams on GLM-5.3-Flash tp4). Unset or `0` keeps the separate stream.
+process or another, can put the mover beside the decode queue. Decode issues hundreds of small
+dispatches per token, and the model then runs at about half speed until the process exits.
+
+*Why sharing helps.* On the compute stream the copies are queued in order with the kernels, and
+that order already gives the gate's guarantee. No second queue is left parked on a barrier, so
+pipe placement no longer matters.
+
+*Cost.* Copies no longer overlap compute: about 7 % at 4 streams on GLM-5.3-Flash tp4 (131 to 136
+tok/s against 145 fresh), against a halving without it. Waiting for the gate on the host, or
+issuing the copies on the DMA engine, would keep the overlap without a parked compute queue.
 
 **Dynamic re-placement.** The heat engine (`core/place/heat.h`) accumulates heat on conditional
 weights from the routing histograms, decays each layer's heat once per step, and promotes and
