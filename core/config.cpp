@@ -58,6 +58,12 @@ static const Flag g_flags[] = {
                                         "lossy wire: rotated 6-bit at 2 ranks, tiered int8 at 3\n"
                                         "and 4, none at 8" },
     { "--tp-wire-min-kb",     "N",      "smallest all-reduce, in KiB, the lossy wire is used for" },
+    { "--ar-slots",           "MODE",   "full (default) | bounded -- an all-reduce row whose entry\n"
+                                        "folds a message through its scratch slot in windows is served\n"
+                                        "one window of slot instead of one for its largest message;\n"
+                                        "rows whose entries cannot keep the whole-message slot. The\n"
+                                        "messages and the results do not change; this VRAM sits\n"
+                                        "outside the engine's budget, which is why it is asked for" },
     { "--shard-trunk",        "MODE",   "auto (default) | on | off -- shard replicated shared expert\n"
                                         "across ranks (auto weighs bytes saved vs collectives; off when drafting)" },
     { "--shard-attn",         "MODE",   "auto (default) | on | off -- shard attention heads across\n"
@@ -767,6 +773,12 @@ int config_parse(int argc, char** argv, Config* c) {
             if      (!std::strcmp(v, "on"))  c->weight_prefetch = true;
             else if (!std::strcmp(v, "off")) c->weight_prefetch = false;
             else { RAD_ERR("--weight-prefetch takes on or off, not '%s'", v); return RAD_E_INVAL; }
+        }
+        else if (S("--ar-slots")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (!std::strcmp(v, "full"))    c->ar_windowed = false;
+            else if (!std::strcmp(v, "bounded")) c->ar_windowed = true;
+            else { RAD_ERR("--ar-slots takes full or bounded, not '%s'", v); return RAD_E_INVAL; }
         }
         else if (S("--p2p")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -1874,6 +1886,8 @@ const ShowRow kShow[] = {
     { "--tp-attn-split",      [](const Config& c) { return std::string(c.tp_attn_rows ? "rows" : "heads"); } },
     { "--weight-prefetch",    [](const Config& c) { return onoff(c.weight_prefetch); } },
     { "--tp-wire-min-kb",     [](const Config& c) { return num(c.tp_wire_min_kb); } },
+    { "--ar-slots",           [](const Config& c) {
+          return std::string(c.ar_windowed ? "bounded" : "full"); } },
     { "--p2p",                [](const Config& c) {
           return std::string(c.p2p == RAD_P2P_ON ? "on" : c.p2p == RAD_P2P_OFF ? "off" : "auto"); } },
     { "--max-num-batched-tokens", [](const Config& c) { return num(c.max_tok); } },

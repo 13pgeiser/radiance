@@ -468,15 +468,19 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
     if (!k->init) { r.instance = nullptr; return RAD_OK; }
 
     void* inst = nullptr;
-    /* The parameters init reads: the frozen geometry, plus the engine's tensor-parallel group when
-     * one is set. The extended copy lives as long as the instance, as the frozen geometry does,
-     * since an init may keep pointers into what it was handed. */
+    /* The parameters init reads: the frozen geometry, plus what this engine is - its
+     * tensor-parallel group, and whether it serves bounded all-reduce scratch. Both are per engine
+     * and neither is an op's to declare: one process serves several models, and a model that asked
+     * for neither must not be answered for. The extended copy lives as long as the instance, as the
+     * frozen geometry does, since an init may keep pointers into what it was handed. */
     const Geometry* g = &r.geom;
-    if (tp_group_ >= 0) {
+    if (tp_group_ >= 0 || ar_windowed_) {
         std::lock_guard<std::mutex> lk(mu_);
         init_geoms_.push_back(r.geom);
-        init_geoms_.back().set_i("tp_group", tp_group_);
-        g = &init_geoms_.back();
+        Geometry& x = init_geoms_.back();
+        if (tp_group_ >= 0) x.set_i("tp_group", tp_group_);
+        if (ar_windowed_)   x.set_i("ar_windowed", 1);
+        g = &x;
     }
     const int st = k->init(g->params(), g->n_params(), rank, world_size, &inst);
     if (st < 0) {

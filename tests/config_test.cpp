@@ -647,6 +647,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--model-revision", { "v1.2" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
+        { "--ar-slots", { "bounded" } },
         { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },

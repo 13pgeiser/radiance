@@ -128,6 +128,7 @@ struct ArInst {
     long slot_bytes = 0;      /* per-slot capacity, 16-byte aligned                  */
     long slot16     = 0;      /* the same in 16-byte words                           */
     long max_numel  = 0;      /* the declared bound the sizing was computed from     */
+    int  whole      = 1;      /* its slot holds a whole message; 0: one window (ar_gates) */
     int  esize      = 2;
     int  dtype      = 0;      /* libr4d code: 0 bf16, 1 fp16, 2 fp32                 */
     int  max_blocks = 0;      /* what the flag array was sized for; a hard bound      */
@@ -374,9 +375,10 @@ long kSeqWords(long nbw) { return 2L * nbw + 32; }
  * (r4d_ar_link_wake, r4d_ar_seq.h), on a line of its own. */
 constexpr long kWakeBytes = 64;
 
-/* The most a windowed row's slot holds. Big enough for a full decode step of a wide model in any
- * dtype, small enough that the pool is kilobytes rather than the largest message it may be asked
- * to carry: at a 4096-token chunk the difference on a 5120-wide residual is 40 MiB a slot. */
+/* The most a windowed instance's slot holds - ar_gates says which instances are windowed. Big
+ * enough for a full decode step of a wide model in any dtype, small enough that the pool is
+ * kilobytes rather than the largest message it may be asked to carry: at a 4096-token chunk the
+ * difference on a 5120-wide residual is 40 MiB a slot. */
 constexpr long long kSlotCapBytes = 4LL << 20;
 
 /* Build the world. `max_numel` is the largest message any launch on this instance carries.
@@ -391,7 +393,7 @@ constexpr long long kSlotCapBytes = 4LL << 20;
  * Cost: at a 4096-token chunk on a 5120-wide residual, 40 MiB a slot and 80 MiB for the pair. One
  * set serves every op with the same (rank, world, dtype, bound); see the cache below. */
 int build(ArInst* in, long long group, int rank, int world, long long max_numel, int dtype_code,
-          int host, int whole) {
+          int host, int whole, int row_window, int model_window) {
     if (world < 2 || world > R4D_MAX_RANKS) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
@@ -403,11 +405,12 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     in->dtype = dtype_code;
     in->esize = r4d_ar_esize(dtype_code);
     in->max_numel = (long)max_numel;
-    /* A row that windows (see the windowing inits) pays for one window instead of for the largest
-     * message its pool may ever carry: that is the standing VRAM the engine's budget cannot see.
-     * The declared bound is untouched - it is the acceptance bound, checked at every entry - and a
-     * whole-message row gets a slot that holds it, as before. my_stage and locpack scale with the
-     * slot, so they shrink with it. */
+    in->whole = whole;
+    /* A windowed instance (both gates of ar_gates above) pays for one window instead of for the
+     * largest message its pool may ever carry: that is the standing VRAM the engine's budget cannot
+     * see. The declared bound is untouched - it is the acceptance bound, checked at every entry - and
+     * a whole-message instance gets a slot that holds it, as before. my_stage and locpack scale with
+     * the slot, so they shrink with it. */
     const long long cap_numel = whole || max_numel * in->esize <= kSlotCapBytes
                                     ? max_numel : kSlotCapBytes / in->esize;
     in->slot_bytes = align16((long)cap_numel * in->esize);
@@ -533,16 +536,19 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     in->my_stage   = stg;
     /* One census line per built instance: the full declared bound, the slot it pays for, and
      * everything this card allocated for it. The pool is invisible to the engine's VRAM
-     * budget; this is the only place its full cost is visible at once. */
+     * budget; this is the only place its full cost is visible at once. `row` and `model` are
+     * the two gates behind `whole` (see ar_init) - a row whose entry folds a message through a
+     * slot in windows, and the model asking to be served those slots - so a line reads on its own:
+     * whole=1 row=1 says the model did not ask, whole=1 row=0 says this row cannot. */
     std::fprintf(stderr,
                  "[r4d] ar instance: world=%d dtype=%d host=%d bound_elems=%lld slot_MiB=%.2f "
-                 "device_MiB=%.2f whole=%d\n",
+                 "device_MiB=%.2f whole=%d row=%d model=%d\n",
                  world, dtype_code, host, max_numel, in->slot_bytes / 1048576.0,
                  ((host ? 0L : (long)nslots * in->slot_bytes + (flag_words + 2L * maxb) * 4L +
                                     kWakeBytes) +
                   kSeqWords(maxb) * 4L +
                   (in->dtype != 2 ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0L) + stg) /
-                     1048576.0, whole);
+                     1048576.0, whole, row_window, model_window);
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */
 
     Rendezvous& rv = rv_for(group);
@@ -618,7 +624,11 @@ struct CacheSlot {
 std::mutex             g_cache_mu;
 std::vector<CacheSlot> g_cache;
 
-int acquire(const CacheKey& k, ArInst** out) {
+/* `row_window` and `model_window` are the two gates the caller resolved (see ar_init). They are not
+ * part of the key: what an instance is made of follows from `whole` alone, and splitting the cache by
+ * how it came to be would hand two models that agree on `whole` two copies of one buffer. They are
+ * carried to build() so the census line can say which gate kept a whole-message slot. */
+int acquire(const CacheKey& k, ArInst** out, int row_window, int model_window) {
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (CacheSlot& s : g_cache)
@@ -629,7 +639,8 @@ int acquire(const CacheKey& k, ArInst** out) {
      * rank has one declare thread, so no two builders race for one key. */
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
-    int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host, k.whole);
+    int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host, k.whole, row_window,
+                   model_window);
     if (rc != RAD_OK) { delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -639,7 +650,7 @@ int acquire(const CacheKey& k, ArInst** out) {
     return RAD_OK;
 }
 
-int acquire_at_least(const CacheKey& k, ArInst** out) {
+int acquire_at_least(const CacheKey& k, ArInst** out, int row_window, int model_window) {
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (CacheSlot& s : g_cache)
@@ -650,7 +661,7 @@ int acquire_at_least(const CacheKey& k, ArInst** out) {
                 return RAD_OK;
             }
     }
-    return acquire(k, out);
+    return acquire(k, out, row_window, model_window);
 }
 
 void release(ArInst* in) {
@@ -682,7 +693,29 @@ void release(ArInst* in) {
 
 /* ------------------------------------------------------------------ init / fini */
 
-static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, int whole,
+/* Whether an instance holds a whole message, and which gate said so.
+ *
+ * Two gates, and both have to say "window". `row_window` is the row's answer: an entry that folds a
+ * message through the slot in pieces asks to be given one window, and a row says so by naming one of
+ * the windowing inits below - the only thing it can say at that point, since init is not told which
+ * row resolved. `ar_windowed` is the model's: the core appends it to init's parameters from the
+ * model's `--ar-slots`, because a row being able is not a reason to change a deployment that was
+ * measured as it is, and a model asking is no reason to window a row whose entry cannot. A model that
+ * says nothing - and any caller that passes no such parameter, which is what every test of this file
+ * was until the option existed - is served what it was served before it did. */
+struct ArSlotGates {
+    int whole;        /* the instance holds the whole message: what the cache keys on */
+    int row_window;   /* the row's entry carries a message through a bounded slot */
+    int model_window; /* the model asked to be served bounded slots */
+};
+
+static ArSlotGates ar_gates(const RadParam* p, int n_p, int row_window) {
+    const int model_window = pgeti_hi(p, n_p, "ar_windowed", 0) != 0;
+    ArSlotGates g{ (row_window && model_window) ? 0 : 1, row_window ? 1 : 0, model_window ? 1 : 0 };
+    return g;
+}
+
+static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, int row_window,
                    void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
@@ -701,7 +734,9 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, in
 
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, dt, numel, host, whole }, &in);
+    const ArSlotGates g = ar_gates(p, n_p, row_window);
+    int rc = acquire(CacheKey{ group, rank, world, dt, numel, host, g.whole }, &in, g.row_window,
+                     g.model_window);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -713,28 +748,29 @@ extern "C" void r4d_ar8_test_settings(const R4DAr8Settings* s) {
 }
 
 extern "C" int r4d_rad_ar_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_init(p, n_p, rank, world, 0, 1, out);
+    return ar_init(p, n_p, rank, world, 0, 0, out);
 }
 extern "C" int r4d_rad_ar_host_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_init(p, n_p, rank, world, 1, 1, out);
+    return ar_init(p, n_p, rank, world, 1, 0, out);
 }
 
-/* A row opts into a windowed slot by naming this as its init. The engine calls the selected row's
- * init (abi/rad_abi.h: "after selection"), so the row is the only thing that can say this, and it
- * is the only thing asked: a row that names any other init is served a whole-message instance, as
- * it is today. Which entries may stand behind one is listed by `r4d_ar_row_decl_ok`, at the foot of
- * this file, and the row table is checked against it at open. */
+/* A row opts its entry in by naming this as its init - the row's gate, and only that: the instance is
+ * bounded as well only when the model asks for bounded slots (`--ar-slots`, ar_gates above). The
+ * engine calls the selected row's init (abi/rad_abi.h: "after selection"), so the row is the only
+ * thing that can say this, and it is the only thing asked: a row that names any other init is served
+ * a whole-message instance, as it is today. Which entries may stand behind one is listed by
+ * `r4d_ar_row_decl_ok`, at the foot of this file, and the row table is checked against it at open. */
 extern "C" int r4d_rad_ar_win_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_init(p, n_p, rank, world, 0, 0, out);
+    return ar_init(p, n_p, rank, world, 0, 1, out);
 }
 extern "C" int r4d_rad_ar_win_host_init(const RadParam* p, int n_p, int rank, int world,
                                         void** out) {
-    return ar_init(p, n_p, rank, world, 1, 0, out);
+    return ar_init(p, n_p, rank, world, 1, 1, out);
 }
 
 /* The fused all-reduce + norm declares `M` (range) and `n` instead of `numel`; the bound is
  * M * n, over the same world and buffers. */
-static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host, int whole,
+static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host, int row_window,
                          void** out) {
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
@@ -742,14 +778,16 @@ static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int ho
 
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, whole }, &in);
+    const ArSlotGates g = ar_gates(p, n_p, row_window);
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, g.whole }, &in,
+                     g.row_window, g.model_window);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
 }
 
-static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host, int whole,
-                     void** out) {
+static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host, int row_window,
+                      void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -757,23 +795,23 @@ static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host,
     if (ws_param != world) return RAD_E_SHAPE;
     if (world != 2) return RAD_E_SHAPE;   /* the handshake is one peer flag per block */
 
-    return ar_mn_acquire(p, n_p, rank, world, host, whole, out);
+    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
 }
 
 extern "C" int r4d_rad_ar_ln_win_init(const RadParam* p, int n_p, int rank, int world,
                                       void** out) {
-    return ar_ln_init(p, n_p, rank, world, 0, 0, out);
+    return ar_ln_init(p, n_p, rank, world, 0, 1, out);
 }
 extern "C" int r4d_rad_ar_ln_win_host_init(const RadParam* p, int n_p, int rank, int world,
                                            void** out) {
-    return ar_ln_init(p, n_p, rank, world, 1, 0, out);
+    return ar_ln_init(p, n_p, rank, world, 1, 1, out);
 }
 extern "C" int r4d_rad_ar_ln_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_ln_init(p, n_p, rank, world, 0, 1, out);
+    return ar_ln_init(p, n_p, rank, world, 0, 0, out);
 }
 extern "C" int r4d_rad_ar_ln_host_init(const RadParam* p, int n_p, int rank, int world,
                                        void** out) {
-    return ar_ln_init(p, n_p, rank, world, 1, 1, out);
+    return ar_ln_init(p, n_p, rank, world, 1, 0, out);
 }
 
 /* The four-rank ar_hc_write, ar_gather_hc_write and ar_rmsnorm_quant_i8 (the norm declares no
@@ -781,8 +819,8 @@ extern "C" int r4d_rad_ar_ln_host_init(const RadParam* p, int n_p, int rank, int
  * the bounds agree. Either way is safe on one stream: every wide kernel advances the instance's seq
  * counters once per all-reduce and writes only its (parity, source) slot (r4d_ar_wide.h), so ops on
  * one instance interleave in any order all ranks share. Exact wire only; `wire` 6 is refused. */
-static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int host, int whole,
-                           void** out) {
+static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int host,
+                           int row_window, void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -791,32 +829,33 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
     if (world != 4) return RAD_E_SHAPE;   /* the peer bundle is compiled for four */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
-    return ar_mn_acquire(p, n_p, rank, world, host, whole, out);
+    return ar_mn_acquire(p, n_p, rank, world, host, row_window, out);
 }
 
 extern "C" int r4d_rad_ar_hc_wide_win_init(const RadParam* p, int n_p, int rank, int world,
                                             void** out) {
-    return ar_hc_wide_init(p, n_p, rank, world, 0, 0, out);
+    return ar_hc_wide_init(p, n_p, rank, world, 0, 1, out);
 }
 extern "C" int r4d_rad_ar_hc_wide_win_host_init(const RadParam* p, int n_p, int rank, int world,
                                                 void** out) {
-    return ar_hc_wide_init(p, n_p, rank, world, 1, 0, out);
+    return ar_hc_wide_init(p, n_p, rank, world, 1, 1, out);
 }
 extern "C" int r4d_rad_ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world,
                                        void** out) {
-    return ar_hc_wide_init(p, n_p, rank, world, 0, 1, out);
+    return ar_hc_wide_init(p, n_p, rank, world, 0, 0, out);
 }
 extern "C" int r4d_rad_ar_hc_wide_host_init(const RadParam* p, int n_p, int rank, int world,
                                             void** out) {
-    return ar_hc_wide_init(p, n_p, rank, world, 1, 1, out);
+    return ar_hc_wide_init(p, n_p, rank, world, 1, 0, out);
 }
 
 /* The four-rank mHC collectives (`ar_mhc_post` and `ar_mhc_post_collapse_rmsnorm`): accept wire 0
  * (exact, device or host) and wire 6 (ti8, device P2P only with n >= 128 and n % 32 == 0). Shares
  * the ArInst cache key with r4d_rad_ar_hc_wide_init and r4d_rad_ar_init, freeing via
- * r4d_rad_ar_fini. */
+ * r4d_rad_ar_fini. No windowing init yet: its entry has no row loop to carry a message through, so
+ * both inits below answer the row's gate with 0 and these instances are whole for any model. */
 static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int host,
-                            int whole, void** out) {
+                            int row_window, void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -837,8 +876,9 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
+    const ArSlotGates g = ar_gates(p, n_p, row_window);
     int rc = acquire_at_least(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host,
-                                          whole }, &in);
+                                          g.whole }, &in, g.row_window, g.model_window);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -846,16 +886,24 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
 extern "C" int r4d_rad_ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world,
                                         void** out) {
-    return ar_mhc_wide_init(p, n_p, rank, world, 0, 1, out);
+    return ar_mhc_wide_init(p, n_p, rank, world, 0, 0, out);
 }
 extern "C" int r4d_rad_ar_mhc_wide_host_init(const RadParam* p, int n_p, int rank, int world,
                                              void** out) {
-    return ar_mhc_wide_init(p, n_p, rank, world, 1, 1, out);
+    return ar_mhc_wide_init(p, n_p, rank, world, 1, 0, out);
 }
 
 extern "C" void r4d_rad_ar_fini(void* instance) {
     /* One fini per successful init; the instance is shared, so the last release frees it. */
     release((ArInst*)instance);
+}
+
+/* Whether an instance's slot holds a whole message (1) or one window (0). The census line says the
+ * same at build; this says it about the instance a caller was actually given, which is what a test
+ * of the two gates has to read - the bytes cannot tell the two apart, and two models in one process
+ * can be served differently for one tuple. */
+extern "C" int r4d_ar_instance_whole(const void* instance) {
+    return instance ? ((const ArInst*)instance)->whole : -1;
 }
 
 /* ------------------------------------------------------------------ launch helpers */
@@ -2658,12 +2706,17 @@ int r4d_ar_traffic_rank(int rank, long long* to, int cap, long long* routes, int
  * `r4d_rad_ar_ln_had_quant_i8` push their message in one piece, so their rows are served a slot that
  * holds it whole. A new window joins this list with its loop; `ar-window-audit.py` says so when they
  * part company. */
+/* Whether an init is one of the windowed ones - the row's half of the two gates. Named on its own
+ * because what a row asked is what a test asserts its instance against (r4d_ar_instance_whole);
+ * `r4d_ar_row_decl_ok` is the pair check and asks it too, so the list lives here once. */
+extern "C" int r4d_ar_init_windows(RadInitFn init) {
+    return init == r4d_rad_ar_win_init         || init == r4d_rad_ar_win_host_init ||
+           init == r4d_rad_ar_ln_win_init      || init == r4d_rad_ar_ln_win_host_init ||
+           init == r4d_rad_ar_hc_wide_win_init || init == r4d_rad_ar_hc_wide_win_host_init;
+}
+
 extern "C" int r4d_ar_row_decl_ok(RadInitFn init, RadLaunchFn launch) {
-    const int asks_to_window =
-        init == r4d_rad_ar_win_init         || init == r4d_rad_ar_win_host_init ||
-        init == r4d_rad_ar_ln_win_init      || init == r4d_rad_ar_ln_win_host_init ||
-        init == r4d_rad_ar_hc_wide_win_init || init == r4d_rad_ar_hc_wide_win_host_init;
-    if (!asks_to_window) return 1;   /* a whole-message instance: the slot holds the message */
+    if (!r4d_ar_init_windows(init)) return 1;   /* a whole-message instance: the slot holds the message */
     return launch == r4d_rad_ar_oneshot_2rank_exact || launch == r4d_rad_ar_oneshot_3rank_exact ||
            launch == r4d_rad_ar_oneshot_4rank_exact || launch == r4d_rad_ar_twoshot_4rank_exact ||
            launch == r4d_rad_ar_rmsnorm_quant_fp8 || launch == r4d_rad_ar_rmsnorm_had_quant_i8g ||

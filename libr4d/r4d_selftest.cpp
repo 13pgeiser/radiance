@@ -167,6 +167,10 @@ struct Plugin {
     void (*pin_ar_form)(int) = nullptr;
     int (*record)(const void**, int) = nullptr;
     void (*ar8_settings)(const R4DAr8Settings*) = nullptr;
+    /* The two gates on a bounded all-reduce slot, read from the plugin rather than restated here:
+     * what a row asked (its init) and what an instance is (its slot). r4d_ar_entry.hip. */
+    int (*ar_init_windows)(RadInitFn) = nullptr;
+    int (*ar_instance_whole)(const void*) = nullptr;
 };
 
 /* The eight-rank two-shot's settings (r4d_ar8_test_settings) with one of them changed for one scope
@@ -242,6 +246,8 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "r4d_ar_form_pin", &pl->pin_ar_form);
     okall &= sym(pl->h, "r4d_record_dispatches", &pl->record);
     okall &= sym(pl->h, "r4d_ar8_test_settings", &pl->ar8_settings);
+    okall &= sym(pl->h, "r4d_ar_init_windows", &pl->ar_init_windows);
+    okall &= sym(pl->h, "r4d_ar_instance_whole", &pl->ar_instance_whole);
     ScopedAr8::apply = pl->ar8_settings;
     return okall;
 }
@@ -685,6 +691,14 @@ static RadParam PF(const char* k, double v) {
     RadParam p; std::memset(&p, 0, sizeof(p));
     p.key = k; p.kind = RAD_P_F64; p.dval = v; return p;
 }
+
+/* The model's half of the bounded all-reduce scratch: the core appends this parameter to init's
+ * parameters when the model serves `ar-slots: bounded` (core/plugin/select.cpp). Every all-reduce
+ * fixture here stands for a model that asked, because a fixture that did not would be served
+ * whole-message instances and would pass while testing one window - which is exactly how this file
+ * tested nothing at all for as long as the slot existed. `ar_two_rank_gate` is the case for the
+ * other point of the gate, and it passes no parameter. */
+static void ask_ar_windows(std::vector<RadParam>& ps) { ps.push_back(PI("ar_windowed", 1)); }
 
 /* Bytes per element for the dtypes this file allocates. Local because the core's rad_dtype_bytes
  * is not linkable from here (r4d_plugin.h). */
@@ -32344,6 +32358,7 @@ static void ar_worker(ArThread* t) {
     std::vector<RadParam> ps = {
         PI("world_size", t->world), PI("numel", t->numel), PS("dtype", "fp32"), PI("exact", 1),
     };
+    ask_ar_windows(ps);
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
 
@@ -32431,8 +32446,16 @@ constexpr int kArSweepRounds = 32;
 struct ArSweep {
     const RadKernelInfo* row;
     int rank, dev;
+    /* The fixture's own two gates, for `ar_two_rank_gate`: whether this model asked for bounded
+     * slots, and how many rounds to run (the gate case is about the instance, not about 32 rounds
+     * of back-to-back launches). `whole_seen` is what the instance says it holds, read after init. */
+    int ask = 1;
+    int rounds = kArSweepRounds;
+    /* Reads back what the instance says it holds (the plugin's, not a restatement); -1 unread. */
+    int (*whole)(const void*) = nullptr;
     void* inst = nullptr;
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+    int whole_seen = -1;
     int64_t bad = 0;
     int world = 2;
 };
@@ -32444,8 +32467,10 @@ static void ar_sweep_worker(ArSweep* t) {
     std::vector<RadParam> ps = {
         PI("world_size", t->world), PI("numel", most), PS("dtype", "fp32"), PI("exact", 1),
     };
+    if (t->ask) ask_ar_windows(ps);
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
+    t->whole_seen = t->whole ? t->whole(t->inst) : -1;
     /* Rank r contributes (r + 1) * v, so a launch with value v sums to (1 + 2 + .. + world) * v. */
     const float tri = (float)(t->world * (t->world + 1) / 2);
 
@@ -32458,7 +32483,7 @@ static void ar_sweep_worker(ArSweep* t) {
             return;
         }
     }
-    for (int round = 0; round < kArSweepRounds && t->rc_launch == RAD_OK; ++round) {
+    for (int round = 0; round < t->rounds && t->rc_launch == RAD_OK; ++round) {
         for (int j = 0; j < kArSweepN; ++j) {
             const size_t bytes = (size_t)kArSweepNumel[j] * 4;
             const float v = (float)(round * kArSweepN + j + 1);
@@ -32540,6 +32565,65 @@ static void ar_two_rank_late(const Plugin& pl, const std::vector<int>& devs, con
     if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
 }
 
+/* The model's gate on bounded all-reduce scratch (`ar-slots: bounded`) - the half a row cannot set
+ * for itself. One tuple: the same row, world, dtype and bound past the slot, served to a model that
+ * did not ask and to one that did. The first instance holds the whole message and folds it in one
+ * window; the second holds one window and folds the same bytes in several. Both must be exact, and
+ * the two must disagree about what they hold - a parameter that reached nothing would leave every
+ * other case here quietly testing one window, and that is what this case is for. */
+static void ar_two_rank_gate(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "fewer than two gfx1201 cards"); return; }
+    if (!ar_peer_path_ok(devs, 2)) { skip(name, "no peer path between the cards (device.p2p)"); return; }
+    /* What the row's own gate answers, asked of the plugin rather than repeated here: a row that
+     * names no windowed init is served the whole message even to a model that asked for windows. */
+    const int want_on = pl.ar_init_windows(row->init) ? 0 : 1;
+    ArSweep off[2] = { ArSweep{ row, 0, devs[0] }, ArSweep{ row, 1, devs[1] } };
+    ArSweep on[2]  = { ArSweep{ row, 0, devs[0] }, ArSweep{ row, 1, devs[1] } };
+    for (int i = 0; i < 2; ++i) {
+        off[i].ask = 0;
+        on[i].ask = 1;
+        off[i].rounds = on[i].rounds = 3;   /* the instance is the subject, not the 32 rounds */
+        off[i].whole = on[i].whole = pl.ar_instance_whole;
+    }
+    /* Both ranks at once, as every other cross-rank case: init rendezvouses with the peer. */
+    auto run = [](ArSweep& x, ArSweep& y) {
+        std::thread tx(ar_sweep_worker, &x), ty(ar_sweep_worker, &y);
+        tx.join();
+        ty.join();
+    };
+    run(off[0], off[1]);
+    run(on[0], on[1]);
+    ok("all-reduce, the same tuple asked for and not asked for: both initialise",
+       off[0].rc_init == RAD_OK && off[1].rc_init == RAD_OK &&
+           on[0].rc_init == RAD_OK && on[1].rc_init == RAD_OK,
+       "rc " + std::to_string(off[0].rc_init) + "/" + std::to_string(off[1].rc_init) + " and " +
+       std::to_string(on[0].rc_init) + "/" + std::to_string(on[1].rc_init));
+    if (off[0].rc_init != RAD_OK || off[1].rc_init != RAD_OK ||
+        on[0].rc_init != RAD_OK || on[1].rc_init != RAD_OK) return;
+    ok("all-reduce, both gates: the model that did not ask holds the whole message, the one that "
+       "asked holds one window",
+       off[0].whole_seen == 1 && off[1].whole_seen == 1 &&
+           on[0].whole_seen == want_on && on[1].whole_seen == want_on,
+       "not asked " + std::to_string(off[0].whole_seen) + "/" + std::to_string(off[1].whole_seen) +
+       ", asked " + std::to_string(on[0].whole_seen) + "/" + std::to_string(on[1].whole_seen) +
+       ", expected 1/1 and " + std::to_string(want_on) + "/" + std::to_string(want_on) +
+       " (1 a whole message, 0 one window)");
+    ok("all-reduce, the same messages through the whole-message instance and the windowed one, every "
+       "sum exact on both ranks",
+       off[0].rc_launch == RAD_OK && off[1].rc_launch == RAD_OK &&
+           on[0].rc_launch == RAD_OK && on[1].rc_launch == RAD_OK &&
+           off[0].bad + off[1].bad + on[0].bad + on[1].bad == 0,
+       std::to_string(off[0].bad + off[1].bad + on[0].bad + on[1].bad) + " elements wrong");
+    if (row->fini) {
+        row->fini(off[0].inst);
+        row->fini(off[1].inst);
+        row->fini(on[0].inst);
+        row->fini(on[1].inst);
+    }
+}
+
 /* ------------------------------------------------------------------ the two-rank all-gather */
 /* The payload is what the vocab-parallel sampler gathers: (u32 global token id, f32 logit) pairs.
  * A token id's bit pattern read as f32 is a denormal, so an all-gather emulated by an all-reduce
@@ -32551,6 +32635,7 @@ static void gather_worker(ArThread* t) {
         PI("world_size", t->world), PI("numel", t->numel), PS("dtype", "f32"),
     };
     if (t->row_elems > 0) ps.push_back(PI("row", t->row_elems));
+    ask_ar_windows(ps);
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
 
@@ -32776,6 +32861,7 @@ static void ar_mhc_post_worker(ArMhcPost* t) {
         PI("M", t->M_max), PI("n", t->n), PI("hc", t->hc),
         PI("world_size", t->world), PS("dtype", "bf16"), PI("wire", 0),
     };
+    ask_ar_windows(ip);
     t->rc_init = t->row->init(ip.data(), (int)ip.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
 
@@ -33078,6 +33164,7 @@ static void ar_pattern_worker(ArPattern* t) {
         PI("world_size", t->world), PI("numel", most), PS("dtype", t->dtype), PI("exact", 1),
     };
     if (t->overlap) ps.push_back(PI("overlap", 1));
+    ask_ar_windows(ps);
     /* Ranks sharing a card each take a non-blocking stream (one stream would serialise ranks that
      * wait for each other) and 8 blocks, so all eight ranks' blocks are resident at once. */
     hipStream_t st = nullptr;
@@ -33487,6 +33574,7 @@ static void ar8_perf_worker(Ar8Perf* t) {
     std::vector<RadParam> ip = {
         PI("world_size", t->world), PI("numel", most), PS("dtype", t->dtype), PI("exact", 1),
     };
+    ask_ar_windows(ip);
     for (size_t j = 0; j < t->rows.size() && t->rc_init == RAD_OK; ++j)
         t->rc_init = t->rows[j]->init(ip.data(), (int)ip.size(), t->rank, t->world, &inst[j]);
     void *in = nullptr, *out = nullptr, *csrc = nullptr, *cdst = nullptr, *tlbuf = nullptr;
@@ -34018,6 +34106,7 @@ static void ar_ti8_worker(ArTi8* t) {
         PI("world_size", t->world), PI("numel", most), PS("dtype", "bf16"), PI("exact", 0),
         PI("min_bytes", 131072),
     };
+    ask_ar_windows(ps);
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
     void* buf = nullptr;
@@ -34338,6 +34427,7 @@ static void ar_hc_worker(ArHc* t) {
                                  PI("hc", t->hc), PS("dtype", "bf16"), PI("wire", 0) };
     if (gather) ps.push_back(PI("top_k", t->top_k));
     if (t->act) ps.push_back(PS("act", t->act));
+    ask_ar_windows(ps);
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
 
@@ -34951,6 +35041,7 @@ static void ar_q8_worker(ArQ8* t) {
     const int64_t M = t->M, K = t->K;
     std::vector<RadParam> ps = { PI("world_size", t->world), PI("M", M), PI("n", K), PF("eps", 1e-6),
                                  PS("dtype", "bf16"), PF("wadd", 0.0) };
+    ask_ar_windows(ps);
     t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, t->world, &t->inst);
     if (t->rc_init != RAD_OK) return;
     /* The tuned point arrives as a parameter of the launch, as the core appends it. */
@@ -41346,6 +41437,7 @@ static void device_phase(const Plugin& pl) {
                     ar_two_rank(pl, devs, n.c_str());
                     ar_two_rank_sweep(pl, devs, n.c_str());
                     ar_two_rank_late(pl, devs, n.c_str());
+                    ar_two_rank_gate(pl, devs, n.c_str());
                 } else {
                     gather_two_rank(pl, devs, n.c_str());
                 }

@@ -1074,6 +1074,10 @@ int Engine::load_plugins() {
         slot_base_ = base;
         reg_->set_tp_group(base);
     }
+    /* The model's half of the bounded all-reduce scratch (--ar-slots). Per engine, like the group
+     * above: two models on one box may answer differently, and the rows that can use it are the
+     * kernel library's to name. */
+    reg_->set_ar_windowed(cfg_.ar_windowed ? 1 : 0);
     /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic). */
     Ctx::set_traffic_source(nullptr);
     for (const Plugin& pl : reg_->plugins()) {

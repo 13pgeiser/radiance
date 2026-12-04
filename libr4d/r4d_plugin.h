@@ -586,8 +586,10 @@ int  r4d_rad_ar_twoshot_8rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_3rank_ti8  (const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */
-/* A row whose entry windows a message through the slot names one of these as its init; every other
- * row is served a slot that holds its whole message, as it always was. r4d_ar_entry.hip. */
+/* A row whose entry windows a message through the slot names one of these as its init - the row's
+ * half of the decision. The slot is bounded only when the model asks for bounded slots too
+ * (--ar-slots bounded); a model that says nothing is served slots that hold whole messages, as it
+ * always was. r4d_ar_entry.hip. */
 int  r4d_rad_ar_win_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_win_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_hc_wide_win_init(const RadParam*, int, int rank, int world, void** out);
@@ -597,6 +599,11 @@ int  r4d_rad_ar_hc_wide_win_host_init(const RadParam*, int, int rank, int world,
 /* Whether a row's (init, entry) pair is one the all-reduce code can serve: a windowed init only
  * with an entry that windows. r4d_rows.cpp checks the table against this at open. */
 int  r4d_ar_row_decl_ok(RadInitFn, RadLaunchFn);
+/* Whether an init is one of the windowed ones - the row's half of the gates, on its own so a test
+ * can state what its instance should be. And what an instance is: 1 its slot holds a whole message,
+ * 0 one window. r4d_ar_entry.hip. */
+int  r4d_ar_init_windows(RadInitFn);
+int  r4d_ar_instance_whole(const void* instance);
 int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
