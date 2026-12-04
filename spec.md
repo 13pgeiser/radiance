@@ -911,6 +911,14 @@ The mover runs on its own stream; each dispatch's swap copies go to the card's D
 list, and the compute stream waits on the mover's events. No transfer involves a host
 synchronisation, so placement changes without serialising the step.
 
+`RADIANCE_MOVER_SHARE=1` runs the mover's copies on the compute stream instead. On R9700, a
+queue waiting at a barrier for an event slows every dispatch of a busy queue on the same CP pipe
+by about 18 us, and the mover's queue waits on the compute gate nearly all the time. Queues are
+placed on pipes in the order they are created and first used, so another model's queues, in this
+process or another, can put the mover beside the decode queue; the model then runs at about half
+speed until the process exits. Sharing the stream removes the waiting queue at the cost of the
+copy overlap (about 7 % at 4 streams on GLM-5.3-Flash tp4). Unset or `0` keeps the separate stream.
+
 **Dynamic re-placement.** The heat engine (`core/place/heat.h`) accumulates heat on conditional
 weights from the routing histograms, decays each layer's heat once per step, and promotes and
 demotes against a hysteresis ratio and a minimum gain, up to 64 swaps per slab class per step
