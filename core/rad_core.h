@@ -1180,6 +1180,7 @@ struct Config {
      * Both ends need the host tier's transfer (--prefix-cache-mib): a handoff is the tiers'
      * gather on one engine and scatter on the other. */
     int64_t     handoff_pool_mib = 0;
+    int64_t     handoff_p2p_mib = 0;
     std::string prefill_model;
     int64_t     handoff_min_tokens = 1024;
     bool        handoff_mixed_quant = false;

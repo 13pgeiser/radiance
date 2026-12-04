@@ -32,6 +32,8 @@
 
 namespace rad {
 
+class P2PParcelArena;
+
 /* What fixes the meaning of a parcel's bytes. Two engines whose `geom_matches` holds share the
  * same architecture, vocabulary, tensor-parallel width, cache dtypes, speculation state shape and
  * per-rank KV/snapshot layout, which is all a slot and a snapshot depend on; `sig` folds in
@@ -50,6 +52,7 @@ struct ParcelLayout {
         int64_t total_layer_bytes = 0;  /* logical TP=1 layer_bytes_per_block */
         bool    replicated = false;     /* every rank holds all heads identically */
         int64_t pre_group_off = 0;      /* byte offset inside a TP=1 slot */
+        std::vector<int64_t> rank_group_off;    /* byte offset inside rank r's TierExec staging slot */
         std::vector<int64_t> rank_layer_off;    /* byte offset inside total_layer_bytes per rank */
         std::vector<int64_t> rank_layer_bytes;  /* this rank's layer_bytes_per_block */
     };
@@ -78,6 +81,8 @@ struct ParcelLayout {
     uint64_t container_sig = 0;  /* container path + model name */
     int32_t  tp = 1;
     bool     mixed_quant = false;
+    std::vector<int> devices;              /* physical device ordinal per rank */
+    std::shared_ptr<P2PParcelArena> p2p_arena;  /* optional decode-side VRAM staging for P2P push */
     std::vector<int64_t> rank_ck_off;
     std::vector<int64_t> rank_ck_bytes;
     std::vector<PagedGroup> paged_groups;
@@ -230,6 +235,52 @@ struct ParcelLayout {
 void slice_parcel_snapshot(void* dst, const ParcelLayout& dec,
                            const void* src, const ParcelLayout& pre);
 
+/* Decode-side VRAM staging arena for direct GPU-to-GPU P2P KV handoff.
+ *
+ * Each decode rank owns one contiguous RAD_MEM_DEVICE slab sized in slots of that rank's
+ * TierExec entry_bytes; a shared free-list hands out slot indices across all decode ranks in
+ * contiguous runs. The prefill engine writes directly into these slots via PCIe P2P posted writes
+ * (either 1D contiguous for same-TP, or 2D strided slicing for TP=1 -> TP=W), and the decode
+ * engine scatters them locally at HBM bandwidth with zero PCIe traffic on its step thread. */
+class P2PParcelArena {
+public:
+    ~P2PParcelArena() { close(); }
+
+    int  open(const std::vector<int>& devices, const std::vector<int64_t>& rank_entry_bytes,
+              int64_t bytes_per_card);
+    void close();
+
+    bool    enabled() const { return cap_slots_ > 0 && !ranks_.empty(); }
+    int     tp() const { return (int)ranks_.size(); }
+    int     rank_device(int r) const { return (r >= 0 && r < tp()) ? ranks_[(size_t)r].device : -1; }
+    int64_t rank_entry_bytes(int r) const { return (r >= 0 && r < tp()) ? ranks_[(size_t)r].entry_bytes : 0; }
+    int64_t capacity_slots() const { return cap_slots_; }
+    int64_t cap_bytes_per_card() const { return cap_bytes_per_card_; }
+    void*   rank_at(int r, int32_t slot) const {
+        if (r < 0 || r >= tp() || slot < 0 || slot >= cap_slots_) return nullptr;
+        const RankSlab& rk = ranks_[(size_t)r];
+        return rk.base ? (char*)rk.base + (int64_t)slot * rk.entry_bytes : nullptr;
+    }
+
+    bool alloc_runs(int64_t n, std::vector<int32_t>* out);
+    void free_slots(const std::vector<int32_t>& ids);
+    int64_t free_slots_count() const;
+
+private:
+    struct RankSlab {
+        int     device = -1;
+        void*   base = nullptr;
+        int64_t entry_bytes = 0;
+    };
+    mutable std::mutex mu_;
+    std::vector<RankSlab> ranks_;
+    std::vector<uint8_t>  used_;
+    int64_t cap_slots_ = 0;
+    int64_t free_count_ = 0;
+    int64_t cursor_ = 0;
+    int64_t cap_bytes_per_card_ = 0;
+};
+
 class ParcelPool;
 
 struct KVParcel {
@@ -243,23 +294,30 @@ struct KVParcel {
     ~KVParcel();
 
     ParcelLayout layout;
+    /* When non-null, `slots` index this decode-side P2P VRAM arena instead of `pool_->blocks()`.
+     * Prefill writes directly into decode VRAM via P2P posted writes (using `p2p_target_layout`
+     * when TP=1 -> TP=W slicing on the fly); decode restores locally from HBM. */
+    std::shared_ptr<P2PParcelArena> p2p_arena;
+    ParcelLayout p2p_target_layout;
+    bool is_p2p() const { return p2p_arena != nullptr; }
     /* The prefix ends at `n_tokens`, where the snapshot stands; the blocks are those of
      * [first_token, n_tokens), both whole entries. The consumer says where its own cache stops
      * holding the prompt, so a conversation's next turn carries only what the turn added, not the
      * history both ends already hold. */
     int64_t first_token = 0;
     int64_t n_tokens = 0;
-    /* Slot of entry first_entry() + i in the pool's block arena. Consecutive where the arena had a
-     * run, so a batch crosses the link in one strided copy per run. */
+    /* Slot of entry first_entry() + i in the pool's block arena (or p2p_arena when is_p2p()).
+     * Consecutive where the arena had a run, so a batch crosses the link in one copy per run. */
     std::vector<int32_t> slots;
     int32_t snap_slot = -1;          /* in the pool's snapshot arena; -1 with no state to carry */
 
     int64_t n_entries() const { return (int64_t)slots.size(); }
     int64_t first_entry() const { return layout.block_tokens > 0 ? first_token / layout.block_tokens : 0; }
     int64_t end_entry() const { return first_entry() + n_entries(); }
-    HostArena* arena() const;        /* the block arena the slots index */
+    HostArena* arena() const;        /* the host block arena, or null when is_p2p() */
     void* snapshot() const;          /* snap_bytes of pinned memory, or null */
     int64_t bytes() const { return n_entries() * layout.slot_bytes + (snap_slot >= 0 ? layout.snap_bytes : 0); }
+    int64_t host_bytes() const { return (is_p2p() ? 0 : n_entries() * layout.slot_bytes) + (snap_slot >= 0 ? layout.snap_bytes : 0); }
 
     /* Producer to consumer. `has_snapshot` is written before `state` turns Ready and read only
      * after, as are the timings. */
@@ -296,6 +354,11 @@ public:
      * pool has no room for all of it: a prefix handed over in part resumes nowhere on a model with
      * state. Any thread. */
     std::shared_ptr<KVParcel> take(int64_t first_token, int64_t n_tokens);
+    /* Like take(), but allocates KV block slots from the consumer's P2P VRAM arena (`want.p2p_arena`)
+     * while keeping only the snapshot slot in host memory. Returns null without incrementing
+     * `refused` when the P2P arena is temporarily full, so the caller can fall back to take(). */
+    std::shared_ptr<KVParcel> take_p2p(const ParcelLayout& want, int64_t first_token,
+                                       int64_t n_tokens);
 
     HostArena& blocks() { return blocks_; }
     HostArena& snaps()  { return snaps_; }

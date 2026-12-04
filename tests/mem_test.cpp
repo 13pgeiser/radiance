@@ -9540,3 +9540,62 @@ TEST(parcel_asymmetric_tp1_to_tp2_slicing_and_conv_padding) {
         }
     }
 }
+
+TEST(p2p_parcel_arena_and_take_p2p_fallback) {
+    /* P2PParcelArena allocates per-rank device slabs (on host backend under unit env) and hands
+     * out slot runs across ranks; ParcelPool::take_p2p borrows KV slots from it while keeping
+     * snapshot slots in host memory and releasing both on destruction. */
+    auto p2p = std::make_shared<P2PParcelArena>();
+    CHECK_OK(p2p->open({ 0, 0 }, { 256, 256 }, 1024));
+    CHECK(p2p->enabled());
+    CHECK_EQ(p2p->tp(), 2);
+    CHECK_EQ(p2p->capacity_slots(), 4);
+    CHECK_EQ(p2p->free_slots_count(), 4);
+    CHECK(p2p->rank_at(0, 0) != nullptr);
+    CHECK(p2p->rank_at(1, 3) != nullptr);
+    CHECK(p2p->rank_at(0, 4) == nullptr);
+
+    ParcelLayout pre;
+    pre.slot_bytes = 512;
+    pre.block_tokens = 16;
+    pre.snap_bytes = 64;
+    pre.sig = 0x1234;
+    pre.base_sig = 0x5678;
+    pre.container_sig = 0x9999;
+
+    ParcelLayout dec = pre;
+    dec.tp = 2;
+    dec.p2p_arena = p2p;
+
+    auto pool = std::make_shared<ParcelPool>();
+    CHECK_OK(pool->open(pre, 2048, 2));
+    CHECK_EQ(pool->stats().in_use_bytes, 0);
+
+    {
+        auto p1 = pool->take_p2p(dec, 0, 48);   /* 3 slots out of 4 */
+        REQUIRE(p1 != nullptr);
+        CHECK(p1->is_p2p());
+        CHECK(p1->arena() == nullptr);
+        CHECK(p1->snapshot() != nullptr);
+        CHECK_EQ(p1->n_entries(), 3);
+        CHECK_EQ(p2p->free_slots_count(), 1);
+        /* Host pool in_use_bytes counts only the snapshot, not the VRAM KV slots. */
+        CHECK_EQ(pool->stats().in_use_bytes, 64);
+
+        /* Asking for 2 more slots overflows P2P arena -> returns null cleanly without incrementing
+         * host pool refused counter so caller can fall back to host take(). */
+        auto p2 = pool->take_p2p(dec, 0, 32);
+        CHECK(p2 == nullptr);
+        CHECK_EQ(pool->stats().refused, 0);
+
+        auto p2_host = pool->take(0, 32);
+        REQUIRE(p2_host != nullptr);
+        CHECK(!p2_host->is_p2p());
+        CHECK(p2_host->arena() != nullptr);
+        CHECK_EQ(pool->stats().in_use_bytes, 64 + 2 * 512 + 64);
+    }
+    /* Both parcels destroyed -> all P2P VRAM slots and host pool bytes reclaimed. */
+    CHECK_EQ(p2p->free_slots_count(), 4);
+    CHECK_EQ(pool->stats().in_use_bytes, 0);
+    CHECK_EQ(pool->stats().parcels, 0);
+}

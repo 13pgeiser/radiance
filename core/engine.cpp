@@ -3115,6 +3115,54 @@ bool Engine::handoff_range(const std::vector<int32_t>& prompt, int64_t* from, in
     return true;
 }
 
+bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
+    if (!want.p2p_arena || !want.p2p_arena->enabled()) return false;
+    if ((int32_t)parcel_layout_.devices.size() != parcel_layout_.tp ||
+        (int32_t)want.devices.size() != want.tp ||
+        want.p2p_arena->tp() != want.tp)
+        return false;
+    const bool same_tp = (parcel_layout_.tp == want.tp);
+    if (same_tp) {
+        for (int32_t r = 0; r < want.tp; ++r) {
+            if ((size_t)r >= ranks_.size()) return false;
+            if (want.p2p_arena->rank_entry_bytes(r) != ranks_[(size_t)r]->tierx.entry_bytes())
+                return false;
+        }
+    } else if (parcel_layout_.tp == 1 && want.tp > 1) {
+        if (parcel_layout_.paged_groups.size() != want.paged_groups.size()) return false;
+        for (size_t gi = 0; gi < want.paged_groups.size(); ++gi) {
+            if (parcel_layout_.paged_groups[gi].rank_group_off.empty() ||
+                (int32_t)want.paged_groups[gi].rank_group_off.size() != want.tp ||
+                (int32_t)want.paged_groups[gi].rank_layer_off.size() != want.tp ||
+                (int32_t)want.paged_groups[gi].rank_layer_bytes.size() != want.tp)
+                return false;
+        }
+    } else {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(p2p_peers_mu_);
+    auto ensure_pair = [&](int pre_dev, int dec_dev) -> bool {
+        if (pre_dev < 0 || dec_dev < 0 || pre_dev == dec_dev) return false;
+        for (const auto& pr : p2p_peers_ok_)
+            if (pr.first == pre_dev && pr.second == dec_dev) return true;
+        if (dev_peer_access(pre_dev, dec_dev) != 1) return false;
+        if (rad_dev_enable_peer(pre_dev, dec_dev) != RAD_OK) return false;
+        p2p_peers_ok_.emplace_back(pre_dev, dec_dev);
+        return true;
+    };
+    if (same_tp) {
+        for (int32_t r = 0; r < want.tp; ++r)
+            if (!ensure_pair(parcel_layout_.devices[(size_t)r], want.devices[(size_t)r]))
+                return false;
+    } else {
+        const int pre_dev = parcel_layout_.devices[0];
+        for (int32_t dr = 0; dr < want.tp; ++dr)
+            if (!ensure_pair(pre_dev, want.devices[(size_t)dr])) return false;
+    }
+    return true;
+}
+
 std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tokens,
                                               const ParcelLayout& want) {
     if (!parcel_pool_ || !parcel_layout_.valid()) return nullptr;
@@ -3144,6 +3192,17 @@ std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tok
         }
         return nullptr;
     }
+    if (enable_handoff_p2p(want)) {
+        if (auto p = parcel_pool_->take_p2p(want, first_token, n_tokens)) {
+            if (!take_p2p_noted_.exchange(true)) {
+                RAD_INFO("handoff: direct GPU-to-GPU P2P VRAM push active (TP=%d prefill -> "
+                         "TP=%d decode, %s/card decode staging)",
+                         (int)parcel_layout_.tp, (int)want.tp,
+                         humanb(want.p2p_arena->cap_bytes_per_card()).c_str());
+            }
+            return p;
+        }
+    }
     return parcel_pool_->take(first_token, n_tokens);
 }
 
@@ -3168,7 +3227,7 @@ int Engine::export_plan_locked(const Export& x, std::vector<TierJob>* jobs, bool
     KVParcel& p = *x.parcel;
     Rank& lead = *ranks_[0];
     const PrefixCache& pc = lead.prefix;
-    if (p.layout != parcel_layout_ || !p.arena()) return RAD_E_SHAPE;
+    if (p.layout != parcel_layout_ || (!p.arena() && !p.p2p_arena)) return RAD_E_SHAPE;
     const std::vector<int32_t>& cg = pc.cached_groups();
     const int64_t n = p.n_entries(), e0 = p.first_entry();
     if (n < 0 || cg.empty() || p.end_entry() * pc.block_size() != p.n_tokens) return RAD_E_INVAL;
@@ -3249,10 +3308,50 @@ bool Engine::export_issue(TierPump& P) {
             }
         }
         if (st == RAD_OK) {
+            std::vector<TierExec::P2PPush> p2p_push;
+            if (x.parcel->is_p2p()) {
+                const ParcelLayout& dec = x.parcel->p2p_target_layout;
+                P2PParcelArena* pa = x.parcel->p2p_arena.get();
+                p2p_push.resize(ranks_.size());
+                if (parcel_layout_.tp == dec.tp) {
+                    for (size_t i = 0; i < ranks_.size(); ++i) {
+                        TierExec::P2PPush::Target t;
+                        t.arena = pa;
+                        t.dec_rank = (int)i;
+                        t.dec_entry_bytes = pa->rank_entry_bytes((int)i);
+                        p2p_push[i].targets.push_back(std::move(t));
+                    }
+                } else {
+                    /* Asymmetric TP=1 -> TP=W: rank 0 slices and pushes directly into each decode
+                     * rank's VRAM slab via 2D strided P2P posted writes. */
+                    for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                        TierExec::P2PPush::Target t;
+                        t.arena = pa;
+                        t.dec_rank = dr;
+                        t.dec_entry_bytes = pa->rank_entry_bytes(dr);
+                        for (size_t gi = 0; gi < dec.paged_groups.size(); ++gi) {
+                            const ParcelLayout::PagedGroup& pg = parcel_layout_.paged_groups[gi];
+                            const ParcelLayout::PagedGroup& dg = dec.paged_groups[gi];
+                            const int64_t dlb = dg.rank_layer_bytes[(size_t)dr];
+                            if (dlb <= 0) continue;
+                            TierExec::P2PPush::Group g;
+                            g.pre_group_off   = pg.rank_group_off[0];
+                            g.pre_layer_bytes = pg.total_layer_bytes;
+                            g.pre_slice_off   = dg.rank_layer_off[(size_t)dr];
+                            g.dec_group_off   = dg.rank_group_off[(size_t)dr];
+                            g.dec_layer_bytes = dlb;
+                            g.n_layers        = dg.n_layers;
+                            t.groups.push_back(g);
+                        }
+                        p2p_push[0].targets.push_back(std::move(t));
+                    }
+                }
+            }
             P.copy_st.assign(ranks_.size(), 0);
             for (size_t i = 0; i < ranks_.size(); ++i) {
+                const TierExec::P2PPush* pp = p2p_push.empty() ? nullptr : &p2p_push[i];
                 const int cs = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream(),
-                                                           x.parcel->arena());
+                                                           x.parcel->arena(), pp);
                 if (cs < 0) P.copy_st[i] = cs;
             }
             if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
@@ -3341,7 +3440,8 @@ void Engine::handoff_import(const Request& req) {
     Rank& lead = *ranks_[0];
     PrefixCache& pc = lead.prefix;
     if (!lead.tierx.enabled() || !pc.enabled() ||
-        !p.layout.matches(parcel_layout_, cfg_.handoff_mixed_quant) || !p.arena()) {
+        !p.layout.matches(parcel_layout_, cfg_.handoff_mixed_quant) ||
+        (!p.arena() && !p.p2p_arena)) {
         hand_.import_refused.fetch_add(1);
         if (!import_warned_) {
             import_warned_ = true;
@@ -3373,6 +3473,12 @@ void Engine::handoff_import(const Request& req) {
                  (int)p.layout.tp, (int)parcel_layout_.tp,
                  humanb(p.layout.slot_bytes).c_str(), humanb(parcel_layout_.slot_bytes).c_str(),
                  humanb(p.layout.snap_bytes).c_str(), humanb(parcel_layout_.snap_bytes).c_str());
+    }
+    if (p.is_p2p() && !import_p2p_noted_) {
+        import_p2p_noted_ = true;
+        RAD_INFO("handoff: direct P2P VRAM import active (local HBM scatter on %zu decode rank(s), "
+                 "%s/card staging)", ranks_.size(),
+                 humanb(p.p2p_arena->cap_bytes_per_card()).c_str());
     }
     /* The chain is keyed by the tokens and by whatever else changes what a block holds (an
      * adapter, a control vector, a picture). The prefill end computed plain text. */
@@ -3500,7 +3606,8 @@ void Engine::handoff_import(const Request& req) {
          * its own copy of the jobs, since the leader's pass edits them (a cut, the started
          * marks); what is kept afterwards is the leader's. */
         std::vector<TierExec::SliceMap> slices;
-        if (p.layout.tp != parcel_layout_.tp) {
+        const P2PParcelArena* p2p_in = p.is_p2p() ? p.p2p_arena.get() : nullptr;
+        if (!p2p_in && p.layout.tp != parcel_layout_.tp) {
             slices.resize(ranks_.size());
             for (size_t r = 0; r < ranks_.size(); ++r) {
                 slices[r].pre_slot_bytes = p.layout.slot_bytes;
@@ -3520,15 +3627,17 @@ void Engine::handoff_import(const Request& req) {
         for (size_t i = 1; i < ranks_.size(); ++i) {
             theirs[i] = jobs;
             const TierExec::SliceMap* sm = slices.empty() ? nullptr : &slices[i];
-            side.emplace_back([this, i, &theirs, &mine, &p, sm] {
+            side.emplace_back([this, i, &theirs, &mine, &p, sm, p2p_in] {
                 EngineScope es(owner_, cfg_.served_model_name.c_str());
                 (void)ranks_[i]->tierx.issue_restore(theirs[i], ranks_[i]->ctx.stream(), &mine[i],
-                                                     p.arena(), /*reserved=*/true, sm);
+                                                     p.arena(), /*reserved=*/true, sm,
+                                                     p2p_in, p2p_in ? (int)i : -1);
             });
         }
         (void)lead.tierx.issue_restore(jobs, lead.ctx.stream(), &mine[0], p.arena(),
                                        /*reserved=*/true,
-                                       slices.empty() ? nullptr : &slices[0]);
+                                       slices.empty() ? nullptr : &slices[0],
+                                       p2p_in, p2p_in ? 0 : -1);
         for (std::thread& t : side) t.join();
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
         std::vector<char> ok(jobs.size(), 1);

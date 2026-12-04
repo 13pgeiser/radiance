@@ -796,6 +796,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    memory for computed prompts on their way to the model\n"
                 "                                    that generates from them. 0 is off",
                 &Config::handoff_pool_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int_z("--handoff-p2p-mib", "N",
+                "disaggregated prefill, the decode end: N MiB per decode card\n"
+                "                                    of VRAM staging for direct GPU-to-GPU P2P KV handoff\n"
+                "                                    (posted writes from prefill into decode VRAM). 0 is off",
+                &Config::handoff_p2p_mib, 0, INT32_MAX, "0 (off)"),
         opt_int("--handoff-min-tokens", "N",
                 "disaggregated prefill: the shortest prefix handed over\n"
                 "                                    (default 1024); a shorter prompt is computed where it\n"

@@ -33,6 +33,8 @@
 #pragma once
 #include "mem/kv.h"
 #include "mem/kvtier.h"
+
+namespace rad { class P2PParcelArena; }
 #include "plugin/registry.h"
 #include "rad_core.h"
 
@@ -96,12 +98,37 @@ public:
      * follower consulting the policy itself would find records already pending and silently move
      * nothing, corrupting KV on one card only. */
 
+    /* Direct GPU-to-GPU P2P posted-write push targets for disaggregated prefill export.
+     * Each target names one decode rank's VRAM slab inside a P2PParcelArena. Empty `groups`
+     * copies the full contiguous staging entry (symmetric TP); non-empty `groups` slices
+     * each (group, layer) via 2D strided P2P writes (asymmetric TP=1 -> TP=W). */
+    struct P2PPush {
+        struct Group {
+            int64_t pre_group_off = 0;
+            int64_t pre_layer_bytes = 0;
+            int64_t pre_slice_off = 0;
+            int64_t dec_group_off = 0;
+            int64_t dec_layer_bytes = 0;
+            int64_t n_layers = 0;
+        };
+        struct Target {
+            P2PParcelArena* arena = nullptr;
+            int             dec_rank = 0;
+            int64_t         dec_entry_bytes = 0;
+            std::vector<Group> groups;
+        };
+        std::vector<Target> targets;
+    };
+
+    int64_t entry_bytes() const { return entry_bytes_; }
+
     /* ---------------- copy on idle ----------------
      *
      * Enqueues a batch of WriteBack jobs on this rank, ordered after everything `compute` had been
      * given; `copy_state` says when it has landed. One batch at a time: the engine issues the next
      * only after this one reports, so the staging and index buffers are reused without a wait. */
-    int  issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into = nullptr);
+    int  issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into = nullptr,
+                    const P2PPush* p2p_out = nullptr);
     /* 1 when nothing is out or the last batch has landed, 0 while it is in flight, negative when
      * the transfer stream reported an error. Taking the answer clears it. */
     int  copy_state();
@@ -132,7 +159,8 @@ public:
 
     int  issue_restore(std::vector<TierJob>& jobs, RadStream compute, std::vector<char>* ok,
                        HostArena* from = nullptr, bool reserved = false,
-                       const SliceMap* slice = nullptr);
+                       const SliceMap* slice = nullptr,
+                       const P2PParcelArena* p2p_in = nullptr, int p2p_rank = -1);
     /* Leader only: the block ids of a restore, chosen and reserved ahead of issue_restore, which
      * is then told `reserved` and takes the jobs as they stand (the ones past a cut carry no
      * ids). With the ids in hand every rank's enqueue is independent of the others, and a caller
@@ -224,7 +252,9 @@ private:
      * `first` of `order`. To host when `out` (the replicated window from the leader only), from
      * host otherwise. */
     int  copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out,
-                   const HostArena& arena, const SliceMap* slice = nullptr);
+                   const HostArena* arena, const SliceMap* slice = nullptr,
+                   const P2PPush* p2p_out = nullptr,
+                   const P2PParcelArena* p2p_in = nullptr, int p2p_rank = -1);
     /* Whether this rank gathers group `gi` for a copy out: its own groups always, a replicated
      * one as the leader or to verify. */
     bool gathers(const GroupInfo& gi) const {
@@ -232,7 +262,8 @@ private:
     }
     /* The hash of one entry as the slot holds it: the replicated window, then this rank's own. */
     uint64_t entry_sum(const char* slot) const;
-    int  enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into);
+    int  enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
+                      const P2PPush* p2p_out);
 
     bool      enabled_ = false;
     bool      leader_ = false;   /* this rank chooses block ids; the others follow */

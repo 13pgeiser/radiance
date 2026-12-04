@@ -317,8 +317,13 @@ private:
      * configured. The pool is the prefill end's (--handoff-pool-mib), fixed at bring-up. */
     ParcelLayout parcel_layout_;
     std::shared_ptr<ParcelPool> parcel_pool_;
+    std::shared_ptr<P2PParcelArena> p2p_parcel_arena_;
     /* What the pool pins: its blocks and a snapshot a parcel (host_pinned_bytes). */
     int64_t handoff_host_bytes_ = 0;
+    /* Lazily enabled (pre_dev, dec_dev) peer pairs for direct P2P VRAM handoff. */
+    std::mutex p2p_peers_mu_;
+    std::vector<std::pair<int, int>> p2p_peers_ok_;
+    bool enable_handoff_p2p(const ParcelLayout& want);
     /* Prefill-only requests whose prompt is computed, oldest first; the front one is copied into
      * its parcel by the tiers' pump (tier_tick), one at a time as every copy out is. */
     struct Export {
@@ -356,8 +361,10 @@ private:
     bool import_room_warned_ = false;
     bool import_mixed_noted_ = false;
     bool import_asym_noted_ = false;
+    bool import_p2p_noted_ = false;
     std::atomic<bool> take_warned_{false};
     std::atomic<bool> take_mixed_warned_{false};
+    std::atomic<bool> take_p2p_noted_{false};
     struct HandoffCounters {
         std::atomic<int64_t> exports{0}, export_failed{0}, export_bytes{0}, export_ns{0};
         std::atomic<int64_t> imports{0}, import_entries{0}, import_bytes{0}, import_ns{0};

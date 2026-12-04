@@ -1,5 +1,6 @@
 #include "runtime/tierexec.h"
 
+#include "mem/parcel.h"
 #include "rad_internal.h"
 
 #include <algorithm>
@@ -418,50 +419,85 @@ bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* wha
 }
 
 int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out,
-                        const HostArena& arena, const SliceMap* slice) {
+                        const HostArena* arena, const SliceMap* slice,
+                        const P2PPush* p2p_out,
+                        const P2PParcelArena* p2p_in, int p2p_rank) {
     int64_t k = 0;
     while (k < n) {
         const int32_t s0 = order[first + (size_t)k]->host_slot;
         int64_t run = 1;
         while (k + run < n && order[first + (size_t)(k + run)]->host_slot == s0 + run) ++run;
-        char* host = (char*)arena.at(s0);
-        if (!host) return RAD_E_STATE;
         char* dev = (char*)stage_ + k * entry_bytes_;
         int st = RAD_OK;
-        if (out) {
-            /* The replicated window is the leader's to write; a verifying follower keeps its own
-             * gather beside the copy, indexed by the job's place in the pass. */
-            if (rep_bytes_ > 0 && leader_)
-                st = rad_memcpy_2d_async(host, slot_bytes_, dev, entry_bytes_, rep_bytes_, run,
-                                         stream_);
-            if (st == RAD_OK && verify_rep_ && vrep_)
-                st = rad_memcpy_2d_async(vrep_ + (int64_t)(first + (size_t)k) * rep_bytes_,
-                                         rep_bytes_, dev, entry_bytes_, rep_bytes_, run, stream_);
-            if (st == RAD_OK && own_bytes_ > 0)
-                st = rad_memcpy_2d_async(host + slot_off_, slot_bytes_, dev + rep_bytes_,
-                                         entry_bytes_, own_bytes_, run, stream_);
-        } else if (slice) {
-            /* Asymmetric TP restore (TP=1 parcel -> TP=W decode): copy this rank's head slice of
-             * every (group, layer) directly from the TP=1 host slot into device staging. */
-            for (size_t gidx = 0; gidx < gi_.size() && st == RAD_OK; ++gidx) {
-                const GroupInfo& gi = gi_[gidx];
-                if (gi.zero) continue;
-                const SliceMap::Group& sg = slice->groups[gidx];
-                for (int64_t l = 0; l < gi.n_layers && st == RAD_OK; ++l) {
-                    const int64_t src_off = sg.pre_group_off + l * sg.pre_layer_bytes + sg.slice_off;
-                    const int64_t dst_off = gi.off + l * gi.frag;
-                    st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
-                                             host + src_off, slice->pre_slot_bytes,
-                                             gi.frag, run, stream_);
+        if (out && p2p_out) {
+            /* Direct GPU-to-GPU P2P posted-write push into each decode rank's VRAM slab. */
+            for (const P2PPush::Target& t : p2p_out->targets) {
+                if (!t.arena) return RAD_E_STATE;
+                char* dst = (char*)t.arena->rank_at(t.dec_rank, s0);
+                if (!dst) return RAD_E_STATE;
+                if (t.groups.empty()) {
+                    if (entry_bytes_ > 0)
+                        st = rad_memcpy_async(dst, dev, run * entry_bytes_, stream_);
+                } else {
+                    for (const P2PPush::Group& g : t.groups) {
+                        if (g.dec_layer_bytes <= 0 || g.n_layers <= 0) continue;
+                        for (int64_t l = 0; l < g.n_layers && st == RAD_OK; ++l) {
+                            const int64_t src_off = g.pre_group_off + l * g.pre_layer_bytes +
+                                                    g.pre_slice_off;
+                            const int64_t dst_off = g.dec_group_off + l * g.dec_layer_bytes;
+                            st = rad_memcpy_2d_async(dst + dst_off, t.dec_entry_bytes,
+                                                     dev + src_off, entry_bytes_,
+                                                     g.dec_layer_bytes, run, stream_);
+                        }
+                        if (st != RAD_OK) break;
+                    }
                 }
+                if (st != RAD_OK) break;
             }
+        } else if (!out && p2p_in) {
+            /* Local HBM VRAM-to-VRAM copy from this decode rank's P2P staging slab into stage_. */
+            char* src = (char*)p2p_in->rank_at(p2p_rank, s0);
+            if (!src) return RAD_E_STATE;
+            if (entry_bytes_ > 0)
+                st = rad_memcpy_async(dev, src, run * entry_bytes_, stream_);
         } else {
-            if (rep_bytes_ > 0)
-                st = rad_memcpy_2d_async(dev, entry_bytes_, host, slot_bytes_, rep_bytes_, run,
-                                         stream_);
-            if (st == RAD_OK && own_bytes_ > 0)
-                st = rad_memcpy_2d_async(dev + rep_bytes_, entry_bytes_, host + slot_off_,
-                                         slot_bytes_, own_bytes_, run, stream_);
+            char* host = arena ? (char*)arena->at(s0) : nullptr;
+            if (!host) return RAD_E_STATE;
+            if (out) {
+                /* The replicated window is the leader's to write; a verifying follower keeps its own
+                 * gather beside the copy, indexed by the job's place in the pass. */
+                if (rep_bytes_ > 0 && leader_)
+                    st = rad_memcpy_2d_async(host, slot_bytes_, dev, entry_bytes_, rep_bytes_, run,
+                                             stream_);
+                if (st == RAD_OK && verify_rep_ && vrep_)
+                    st = rad_memcpy_2d_async(vrep_ + (int64_t)(first + (size_t)k) * rep_bytes_,
+                                             rep_bytes_, dev, entry_bytes_, rep_bytes_, run, stream_);
+                if (st == RAD_OK && own_bytes_ > 0)
+                    st = rad_memcpy_2d_async(host + slot_off_, slot_bytes_, dev + rep_bytes_,
+                                             entry_bytes_, own_bytes_, run, stream_);
+            } else if (slice) {
+                /* Asymmetric TP restore (TP=1 parcel -> TP=W decode): copy this rank's head slice of
+                 * every (group, layer) directly from the TP=1 host slot into device staging. */
+                for (size_t gidx = 0; gidx < gi_.size() && st == RAD_OK; ++gidx) {
+                    const GroupInfo& gi = gi_[gidx];
+                    if (gi.zero) continue;
+                    const SliceMap::Group& sg = slice->groups[gidx];
+                    for (int64_t l = 0; l < gi.n_layers && st == RAD_OK; ++l) {
+                        const int64_t src_off = sg.pre_group_off + l * sg.pre_layer_bytes + sg.slice_off;
+                        const int64_t dst_off = gi.off + l * gi.frag;
+                        st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
+                                                 host + src_off, slice->pre_slot_bytes,
+                                                 gi.frag, run, stream_);
+                    }
+                }
+            } else {
+                if (rep_bytes_ > 0)
+                    st = rad_memcpy_2d_async(dev, entry_bytes_, host, slot_bytes_, rep_bytes_, run,
+                                             stream_);
+                if (st == RAD_OK && own_bytes_ > 0)
+                    st = rad_memcpy_2d_async(dev + rep_bytes_, entry_bytes_, host + slot_off_,
+                                             slot_bytes_, own_bytes_, run, stream_);
+            }
         }
         if (st != RAD_OK) return st;
         k += run;
@@ -471,28 +507,36 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
 
 /* ------------------------------------------------------------------ copy on idle */
 
-int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into) {
+int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
+                         const P2PPush* p2p_out) {
     if (!enabled_ || jobs.empty()) return RAD_OK;
-    /* A foreign arena is addressed with this rank's windows, so its slots must be the tiers'. */
-    if (into && (!into->enabled() || into->slot_bytes() != slot_bytes_)) return RAD_E_SHAPE;
+    if (p2p_out) {
+        if (p2p_out->targets.empty()) return RAD_E_INVAL;
+        for (const P2PPush::Target& t : p2p_out->targets)
+            if (!t.arena || !t.arena->enabled()) return RAD_E_SHAPE;
+    } else if (into && (!into->enabled() || into->slot_bytes() != slot_bytes_)) {
+        return RAD_E_SHAPE;
+    }
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
     TIER_TRY(device_init(), "building the transfer staging");
-    const int st = enqueue_copy(jobs, compute, into);
+    const int st = enqueue_copy(jobs, compute, into, p2p_out);
     /* Drain a partly enqueued copy before its host slots are freed by the report, or a queued
      * transfer would land on the slot's next owner. */
     if (st != RAD_OK) (void)rad_stream_sync(stream_);
     return st;
 }
 
-int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into) {
-    const HostArena& arena = into ? *into : tiers_->arena();
+int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
+                           const P2PPush* p2p_out) {
+    const HostArena* arena = p2p_out ? nullptr : (into ? into : &tiers_->arena());
     order_.clear();
     for (TierJob& j : jobs) if (!j.blocks.empty()) order_.push_back(&j);
     const int64_t n = (int64_t)order_.size();
     if (n > copy_idx_) return RAD_E_INVAL;
     /* Check every id before any launch: a gather over an unbacked id faults the whole card. */
     for (TierJob* j : order_)
-        if (!blocks_backed(j->blocks, "copy to host")) return RAD_E_STATE;
+        if (!blocks_backed(j->blocks, p2p_out ? "P2P copy to decode" : "copy to host"))
+            return RAD_E_STATE;
 
     /* Stream-ordered after everything given to compute, including the step that wrote these. */
     TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the copy after the step");
@@ -510,15 +554,17 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
                  "the block-index upload");
         for (int64_t s = 0; s < n; s += max_batch_) {
             const int64_t c = std::min<int64_t>(max_batch_, n - s);
-            for (size_t gidx = 0; gidx < gi_.size(); ++gidx)
-                for (int64_t l = 0; l < gi_[gidx].n_layers && gathers(gi_[gidx]); ++l)
+            for (size_t gidx = 0; gidx < gi_.size(); ++gidx) {
+                const bool do_gather = p2p_out ? !gi_[gidx].zero : gathers(gi_[gidx]);
+                for (int64_t l = 0; l < gi_[gidx].n_layers && do_gather; ++l)
                     TIER_TRY(run_rows(gi_[gidx].gather, /*scatter=*/false, gi_[gidx], l, stage_,
                                       idx_dev_ + (int64_t)gidx * n + s, c),
                              "the gather out of the pool");
-            TIER_TRY(copy_runs(order_, (size_t)s, c, /*out=*/true, arena),
-                     "the copy to host memory");
+            }
+            TIER_TRY(copy_runs(order_, (size_t)s, c, /*out=*/true, arena, nullptr, p2p_out),
+                     p2p_out ? "the P2P copy to decode VRAM" : "the copy to host memory");
         }
-        st_.bytes_out += n * (leader_ ? entry_bytes_ : own_bytes_);
+        st_.bytes_out += n * ((p2p_out || leader_) ? entry_bytes_ : own_bytes_);
     }
 
     TIER_TRY(rad_event_record(ev_copy_, stream_), "marking the copy");
@@ -526,7 +572,7 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
     ++st_.passes;
     st_.jobs += (int64_t)jobs.size();
     /* A parcel's slots are not the tiers': copy_state would hash the wrong arena. */
-    if (verify_ && !into) {
+    if (verify_ && !into && !p2p_out) {
         int64_t ord = 0;
         for (const TierJob& j : jobs) {
             const bool moved = !j.blocks.empty();
@@ -610,14 +656,21 @@ void TierExec::unreserve(std::vector<TierJob>& jobs) {
 
 int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
                             std::vector<char>* ok, HostArena* from, bool reserved,
-                            const SliceMap* slice) {
+                            const SliceMap* slice,
+                            const P2PParcelArena* p2p_in, int p2p_rank) {
     ok->assign(jobs.size(), 0);
     if (!enabled_ || jobs.empty()) return RAD_OK;
-    if (slice && (!from || slice->groups.size() != gi_.size() || slice->pre_slot_bytes <= 0))
-        return RAD_E_SHAPE;
-    const int64_t want_slot = slice ? slice->pre_slot_bytes : slot_bytes_;
-    if (from && (!from->enabled() || from->slot_bytes() != want_slot)) return RAD_E_SHAPE;
-    const HostArena& arena = from ? *from : tiers_->arena();
+    if (p2p_in) {
+        if (!p2p_in->enabled() || p2p_rank < 0 || p2p_rank >= p2p_in->tp() ||
+            p2p_in->rank_entry_bytes(p2p_rank) != entry_bytes_)
+            return RAD_E_SHAPE;
+    } else {
+        if (slice && (!from || slice->groups.size() != gi_.size() || slice->pre_slot_bytes <= 0))
+            return RAD_E_SHAPE;
+        const int64_t want_slot = slice ? slice->pre_slot_bytes : slot_bytes_;
+        if (from && (!from->enabled() || from->slot_bytes() != want_slot)) return RAD_E_SHAPE;
+    }
+    const HostArena* arena = p2p_in ? nullptr : (from ? from : &tiers_->arena());
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
     TIER_TRY(device_init(), "building the transfer staging");
     const size_t ng = gi_.size();
@@ -646,9 +699,9 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
 
     order_.clear();
     for (size_t i = 0; i < m; ++i) order_.push_back(&jobs[i]);
-    if (!from)
+    if (!from && !p2p_in && arena)
         for (size_t i = 0; i < m; ++i)
-            verify_check(jobs[i].key, (const char*)arena.at(jobs[i].host_slot));
+            verify_check(jobs[i].key, (const char*)arena->at(jobs[i].host_slot));
 
     /* From here a failure leaves blocks partly overwritten. Mark jobs started first, so report()
      * drops a failed started job instead of trusting its host copy. The compute stream waits on
@@ -672,7 +725,8 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
         ring_used_[ri] = true;
         for (int64_t b = 0; b < c && st == RAD_OK; b += max_batch_) {
             const int64_t cc = std::min<int64_t>(max_batch_, c - b);
-            if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice)) != RAD_OK)
+            if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice,
+                                nullptr, p2p_in, p2p_rank)) != RAD_OK)
                 break;
             for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
                 for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)

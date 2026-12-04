@@ -2206,6 +2206,8 @@ int Engine::plan() {
                     entry, ng, TierExec::sizes(entry, ctx, bs, cfg_.handoff_pool_mib > 0));
                 f.staging += tier;
                 lazy += tier;
+                if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0)
+                    f.staging += cfg_.handoff_p2p_mib << 20;
             }
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
@@ -5430,9 +5432,11 @@ int Engine::configure_kv() {
                      * KVManager::checkpoint_copy_at) for TP=1 -> TP=W slicing. */
                     parcel_layout_ = ParcelLayout{};
                     parcel_layout_.tp = (int32_t)ranks_.size();
+                    parcel_layout_.devices.resize(ranks_.size());
                     parcel_layout_.rank_ck_off.resize(ranks_.size());
                     parcel_layout_.rank_ck_bytes.resize(ranks_.size());
                     for (size_t i = 0; i < ranks_.size(); ++i) {
+                        parcel_layout_.devices[i]       = ranks_[i]->device;
                         parcel_layout_.rank_ck_off[i]   = ranks_[i]->kv.checkpoint_rank_off();
                         parcel_layout_.rank_ck_bytes[i] = ranks_[i]->kv.checkpoint_bytes();
                     }
@@ -5443,22 +5447,23 @@ int Engine::configure_kv() {
                         if (!p0 || !p0->paged() || p0->streamed()) continue;
                         paged_cg.push_back(g);
                     }
-                    /* Pre-compute TP=1 slot offsets (replicated first, then non-replicated). */
-                    std::vector<int64_t> pre_g_off(paged_cg.size(), 0);
-                    {
+                    /* Pre-compute per-rank TierExec staging offsets (replicated first, then own). */
+                    std::vector<std::vector<int64_t>> rk_g_off(
+                        ranks_.size(), std::vector<int64_t>(paged_cg.size(), 0));
+                    for (size_t r = 0; r < ranks_.size(); ++r) {
                         int64_t off = 0;
                         for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
-                            const KVGroupPlan* p0 = ranks_[0]->kv.plan(paged_cg[idx]);
-                            if (p0 && p0->replicated && !p0->zero) {
-                                pre_g_off[idx] = off;
-                                off += p0->n_layers * p0->layer_bytes_per_block();
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(paged_cg[idx]);
+                            if (pr && pr->replicated && !pr->zero) {
+                                rk_g_off[r][idx] = off;
+                                off += pr->n_layers * pr->layer_bytes_per_block();
                             }
                         }
                         for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
-                            const KVGroupPlan* p0 = ranks_[0]->kv.plan(paged_cg[idx]);
-                            if (p0 && !p0->replicated && !p0->zero) {
-                                pre_g_off[idx] = off;
-                                off += p0->n_layers * p0->layer_bytes_per_block();
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(paged_cg[idx]);
+                            if (pr && !pr->replicated && !pr->zero) {
+                                rk_g_off[r][idx] = off;
+                                off += pr->n_layers * pr->layer_bytes_per_block();
                             }
                         }
                     }
@@ -5468,7 +5473,10 @@ int Engine::configure_kv() {
                         ParcelLayout::PagedGroup pg;
                         pg.n_layers = p0->n_layers;
                         pg.block_size = p0->block_size;
-                        pg.pre_group_off = pre_g_off[idx];
+                        pg.pre_group_off = rk_g_off[0][idx];
+                        pg.rank_group_off.resize(ranks_.size(), 0);
+                        for (size_t r = 0; r < ranks_.size(); ++r)
+                            pg.rank_group_off[r] = rk_g_off[r][idx];
                         bool rep = false;
                         for (size_t r = 0; r < ranks_.size(); ++r) {
                             const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
@@ -5640,6 +5648,28 @@ int Engine::configure_kv() {
                                  humanb(slot_bytes).c_str(), (long long)tc.block_tokens,
                                  (long long)(ck_slot_bytes > 0 ? parcels : 0),
                                  humanb(ck_slot_bytes).c_str());
+                    }
+                    if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0) {
+                        std::vector<int64_t> rk_eb(ranks_.size(), 0);
+                        for (size_t i = 0; i < ranks_.size(); ++i)
+                            rk_eb[i] = ranks_[i]->tierx.entry_bytes();
+                        auto p2p = std::make_shared<P2PParcelArena>();
+                        const int ps = p2p->open(parcel_layout_.devices, rk_eb,
+                                                 cfg_.handoff_p2p_mib << 20);
+                        if (ps != RAD_OK) {
+                            RAD_WARN("--handoff-p2p-mib %lld: could not open P2P VRAM staging "
+                                     "(%s); falling back to pinned host parcels",
+                                     (long long)cfg_.handoff_p2p_mib, rad_strerror(ps));
+                        } else {
+                            p2p_parcel_arena_ = p2p;
+                            parcel_layout_.p2p_arena = p2p;
+                            RAD_INFO("handoff: P2P VRAM staging opened on decode card(s) -- %s a "
+                                     "card (%lld tokens in %lld slots of %s a rank)",
+                                     humanb(p2p->cap_bytes_per_card()).c_str(),
+                                     (long long)(p2p->capacity_slots() * tc.block_tokens),
+                                     (long long)p2p->capacity_slots(),
+                                     humanb(rk_eb.empty() ? 0 : rk_eb[0]).c_str());
+                        }
                     }
                 }
             }

@@ -1,6 +1,7 @@
 /* parcel.cpp -- see parcel.h. */
 #include "mem/parcel.h"
 
+#include "rad_device.h"
 #include "rad_internal.h"
 
 #include <cstring>
@@ -132,11 +133,122 @@ void slice_parcel_snapshot(void* dst, const ParcelLayout& dec,
     }
 }
 
+int P2PParcelArena::open(const std::vector<int>& devices,
+                         const std::vector<int64_t>& rank_entry_bytes,
+                         int64_t bytes_per_card) {
+    std::lock_guard<std::mutex> lk(mu_);
+    close();
+    if (devices.empty() || devices.size() != rank_entry_bytes.size() || bytes_per_card <= 0)
+        return RAD_E_INVAL;
+    int64_t max_eb = 0;
+    for (int64_t eb : rank_entry_bytes) {
+        if (eb < 0) return RAD_E_INVAL;
+        if (eb > max_eb) max_eb = eb;
+    }
+    if (max_eb <= 0) return RAD_E_INVAL;
+    const int64_t cap = bytes_per_card / max_eb;
+    if (cap <= 0) return RAD_E_INVAL;
+
+    ranks_.resize(devices.size());
+    int st = RAD_OK;
+    {
+        /* Owner 0 keeps shared P2P staging out of single-engine VMem paging so peer GPUs enabled
+         * via rad_dev_enable_peer can write to it directly via PCIe P2P. */
+        EngineScope unpaged(0, "");
+        for (size_t r = 0; r < devices.size(); ++r) {
+            ranks_[r].device = devices[r];
+            ranks_[r].entry_bytes = rank_entry_bytes[r];
+            if (rank_entry_bytes[r] <= 0) continue;
+            if (rad_dev_set(devices[r]) != RAD_OK) { st = RAD_E_DEVICE; break; }
+            ranks_[r].base = rad_dev_alloc(cap * rank_entry_bytes[r], RAD_MEM_DEVICE);
+            if (!ranks_[r].base) { st = RAD_E_NOMEM; break; }
+        }
+    }
+    if (!devices.empty()) (void)rad_dev_set(devices[0]);
+    if (st != RAD_OK) {
+        for (RankSlab& rk : ranks_) {
+            if (rk.base) {
+                (void)rad_dev_set(rk.device);
+                rad_dev_free(rk.base, RAD_MEM_DEVICE);
+                rk.base = nullptr;
+            }
+        }
+        if (!devices.empty()) (void)rad_dev_set(devices[0]);
+        ranks_.clear();
+        return st;
+    }
+    cap_slots_ = cap;
+    free_count_ = cap;
+    cursor_ = 0;
+    cap_bytes_per_card_ = cap * max_eb;
+    used_.assign((size_t)cap, 0);
+    return RAD_OK;
+}
+
+void P2PParcelArena::close() {
+    for (RankSlab& rk : ranks_) {
+        if (rk.base) {
+            (void)rad_dev_set(rk.device);
+            rad_dev_free(rk.base, RAD_MEM_DEVICE);
+            rk.base = nullptr;
+        }
+    }
+    ranks_.clear();
+    used_.clear();
+    cap_slots_ = 0;
+    free_count_ = 0;
+    cursor_ = 0;
+    cap_bytes_per_card_ = 0;
+}
+
+bool P2PParcelArena::alloc_runs(int64_t n, std::vector<int32_t>* out) {
+    out->clear();
+    if (n <= 0) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cap_slots_ <= 0 || n > free_count_) return false;
+    out->reserve((size_t)n);
+    int64_t pos = cursor_;
+    int64_t scanned = 0;
+    while ((int64_t)out->size() < n && scanned < cap_slots_) {
+        if (!used_[(size_t)pos]) {
+            used_[(size_t)pos] = 1;
+            out->push_back((int32_t)pos);
+        }
+        ++pos;
+        if (pos == cap_slots_) pos = 0;
+        ++scanned;
+    }
+    if ((int64_t)out->size() < n) {
+        for (int32_t id : *out) used_[(size_t)id] = 0;
+        out->clear();
+        return false;
+    }
+    free_count_ -= n;
+    cursor_ = pos;
+    return true;
+}
+
+void P2PParcelArena::free_slots(const std::vector<int32_t>& ids) {
+    if (ids.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int32_t id : ids) {
+        if (id >= 0 && id < cap_slots_ && used_[(size_t)id]) {
+            used_[(size_t)id] = 0;
+            ++free_count_;
+        }
+    }
+}
+
+int64_t P2PParcelArena::free_slots_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return free_count_;
+}
+
 KVParcel::~KVParcel() {
     if (pool_) pool_->give_back(*this);
 }
 
-HostArena* KVParcel::arena() const { return pool_ ? &pool_->blocks() : nullptr; }
+HostArena* KVParcel::arena() const { return (pool_ && !p2p_arena) ? &pool_->blocks() : nullptr; }
 
 void* KVParcel::snapshot() const {
     return pool_ && snap_slot >= 0 ? pool_->snaps().at(snap_slot) : nullptr;
@@ -192,15 +304,59 @@ std::shared_ptr<KVParcel> ParcelPool::take(int64_t first_token, int64_t n_tokens
     p->pool_ = shared_from_this();
     ++st_.taken;
     ++st_.parcels;
-    st_.in_use_bytes += p->bytes();
+    st_.in_use_bytes += p->host_bytes();
+    return p;
+}
+
+std::shared_ptr<KVParcel> ParcelPool::take_p2p(const ParcelLayout& want, int64_t first_token,
+                                               int64_t n_tokens) {
+    if (!want.p2p_arena || !want.p2p_arena->enabled()) return nullptr;
+    std::lock_guard<std::mutex> lk(mu_);
+    const int64_t bt = layout_.block_tokens;
+    if (!blocks_.enabled() || n_tokens <= 0 || first_token < 0 || first_token > n_tokens ||
+        n_tokens % bt != 0 || first_token % bt != 0)
+        return nullptr;
+    const int64_t n = (n_tokens - first_token) / bt;
+    const bool snap = layout_.snap_bytes > 0;
+    if (n == 0 && !snap) return nullptr;
+    if (snap && snaps_.full()) return nullptr;
+
+    std::vector<int32_t> p2p_slots;
+    if (n > 0 && !want.p2p_arena->alloc_runs(n, &p2p_slots)) return nullptr;
+
+    auto p = std::make_shared<KVParcel>();
+    p->layout = layout_;
+    p->p2p_arena = want.p2p_arena;
+    p->p2p_target_layout = want;
+    p->p2p_target_layout.p2p_arena.reset();   /* avoid self-cycle / extra ref */
+    p->first_token = first_token;
+    p->n_tokens = n_tokens;
+    p->slots = std::move(p2p_slots);
+    if (snap) {
+        p->snap_slot = snaps_.alloc();
+        if (p->snap_slot < 0) {
+            p->p2p_arena->free_slots(p->slots);
+            p->slots.clear();
+            return nullptr;
+        }
+    }
+    p->pool_ = shared_from_this();
+    ++st_.taken;
+    ++st_.parcels;
+    st_.in_use_bytes += p->host_bytes();
     return p;
 }
 
 void ParcelPool::give_back(KVParcel& p) {
     std::lock_guard<std::mutex> lk(mu_);
-    st_.in_use_bytes -= p.bytes();
+    st_.in_use_bytes -= p.host_bytes();
     --st_.parcels;
-    for (int32_t s : p.slots) blocks_.free(s);
+    if (p.p2p_arena) {
+        p.p2p_arena->free_slots(p.slots);
+        p.p2p_arena.reset();
+    } else {
+        for (int32_t s : p.slots) blocks_.free(s);
+    }
     if (p.snap_slot >= 0) snaps_.free(p.snap_slot);
     p.slots.clear();
     p.snap_slot = -1;
