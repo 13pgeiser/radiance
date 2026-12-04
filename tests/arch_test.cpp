@@ -2071,6 +2071,92 @@ TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     CHECK_EQ(qwen4exp_fp8::pass_key(&ctx, &batch, used), (uint64_t)0);
 }
 
+TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
+    static const char* q4m_keys[] = {
+        "model_type", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "mtp_num_hidden_layers", "rope_parameters.mrope_interleaved",
+        "rope_parameters.mrope_section",
+    };
+    static const char* q4m_vals[] = {
+        "qwen4_moe", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "128",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "1", "true",
+        "11 11 10",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b";
+    meta.quant       = "";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(q4m_keys) / sizeof(q4m_keys[0]));
+    meta.kv_key      = q4m_keys;
+    meta.kv_val      = q4m_vals;
+
+    for (const int world : { 1, 2, 4 }) {
+        RadBuildCtx build = build_ctx(0, world);
+        build.max_tok = 64; build.max_seqs = 2; build.max_spec = 3; build.max_ctx = 65536;
+        RadBuilder graph;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_OK);
+
+        /* Verify PLE n-gram table shape: 160,003,584 x 128 on layer 1 (ple_layer_ids: [2]). */
+        bool found_ple = false;
+        for (const auto& w : graph.weights) {
+            if (w.name == "blk.1.ple_ngram.weight") {
+                found_ple = true;
+                CHECK_EQ(w.d.shape[0], (int64_t)160003584);
+                CHECK_EQ(w.d.shape[1], (int64_t)128);
+            }
+        }
+        CHECK(found_ple);
+
+        /* Verify pass_key produces non-zero uniform prefill keys for gqa 8 (TP1/TP2) and gqa 4 (TP4). */
+        rad_kvgroup kv_full = 0;
+        for (size_t i = 0; i < graph.kv_groups.size(); ++i)
+            if (graph.kv_groups[i].name.find("kv_attn") != std::string::npos) {
+                kv_full = (rad_kvgroup)(i + 1);
+                break;
+            }
+        REQUIRE(kv_full != 0);
+        RadCtx ctx{};
+        RadKVGroupBatch group{};
+        group.group = kv_full;
+        RadBatch batch{};
+        batch.phase = RAD_PHASE_PREFILL;
+        batch.n_tok = 64; batch.n_seq = 1; batch.max_q_len = 64;
+        batch.max_ctx_len = 1024; batch.n_kv_groups = 1; batch.kv = &group;
+        int32_t used[1] = { 2304 };
+        const uint64_t key = qwen4exp_fp8::pass_key(&ctx, &batch, used);
+        CHECK(key != 0);
+        used[0] = 3072;
+        CHECK(qwen4exp_fp8::pass_key(&ctx, &batch, used) != key);
+    }
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);

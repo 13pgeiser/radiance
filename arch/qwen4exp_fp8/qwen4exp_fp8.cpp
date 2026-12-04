@@ -1633,8 +1633,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         dd.proposal_pitch = kDraftTopR;   /* the pick is column 0; see kDraftTopR */
         dd.mask_token     = -1;
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
-        rad_note(b, "MTP head: one gated-attention layer with 512 routed experts over the wide "
-                    "stream, %d serial draft round(s)", ctx->max_spec);
+        rad_note(b, "MTP head: one gated-attention layer with %lld routed experts over the wide "
+                    "stream, %d serial draft round(s)", (long long)m.moecfg.n_expert_all, ctx->max_spec);
     } else if (nextn > 0) {
         rad_note(b, "the checkpoint's `mtp.` head is not loaded: this deployment does not "
                     "speculate");
@@ -2021,8 +2021,11 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
         has_full_attention = true;
     }
     if (!has_full_attention) return 1 | sel;
-    if (m.g.head_dim != 256 || (m.g.gqa() != 6 && m.g.gqa() != 12) || !m.kv_full ||
-        !used_max_h || !batch->kv || batch->n_kv_groups <= 0)
+    /* gqa 4 and 8 are Qwen4-35B-A3B's (TP4, TP1/2): their 4-token-page prefill launches the same
+     * NWARPS * 16 / gqa query block as 6 and 12 (r4d_attn_paged_gqa8.hip), so the key below holds. */
+    if (m.g.head_dim != 256 ||
+        (m.g.gqa() != 4 && m.g.gqa() != 6 && m.g.gqa() != 8 && m.g.gqa() != 12) ||
+        !m.kv_full || !used_max_h || !batch->kv || batch->n_kv_groups <= 0)
         return 0;
 
     int group = -1;
