@@ -304,6 +304,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         if (out->arch == "inkling2loop") out->arch = "inkling2";
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
+        /* Qwen4-35B-A3B (`qwen4_moe`) is Qwen4-Exp at a smaller geometry (256 experts of 512,
+         * hidden 2048, 40 layers); every dimension is read from the config, so qwen4exp_fp8 serves it. */
+        if (out->arch == "qwen4moe") out->arch = "qwen4exp";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
