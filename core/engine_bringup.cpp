@@ -823,7 +823,10 @@ WeightSourceFn Engine::sources() const {
  * stored. Refused at open: a file that is not a container, a sidecar written from a container of
  * another size or architecture, an entry the container does not hold or holds at another rank or
  * shape, a routed expert's entry (experts sit at a fixed stride the container's own expert
- * directory addresses). Empty (the default): no second file, the container answers alone. */
+ * directory addresses). Empty (the default): no second file, the container answers alone.
+ * A sidecar that states sidecar.added_entries (rad-sidecar --add) also serves entries the container
+ * lacks, as weights a plugin declares beyond it; one that replaces nothing is not bound to the
+ * container's size. */
 int Engine::open_weight_sidecar() {
     side_.reset();
     if (cfg_.weight_sidecar.empty()) return RAD_OK;
@@ -835,13 +838,9 @@ int Engine::open_weight_sidecar() {
     }
     auto side = std::make_unique<RadFile>();
     RAD_TRY(side->open(path));
-    int64_t of_bytes = -1;
-    if (!side->get_i("sidecar.container_bytes", &of_bytes) || of_bytes != file_->size()) {
-        RAD_ERR("--weight-sidecar %s: it was written from a container of %lld bytes, and %s holds %lld; "
-                "a sidecar serves only the container rad-sidecar read", path, (long long)of_bytes,
-                cfg_.model.c_str(), (long long)file_->size());
-        return RAD_E_FORMAT;
-    }
+    int64_t of_bytes = -1, adds = 0;
+    const bool bound = side->get_i("sidecar.container_bytes", &of_bytes) && of_bytes == file_->size();
+    side->get_i("sidecar.added_entries", &adds);
     const std::string a_side = side->str(side->header().arch_id), a_main = file_->str(file_->header().arch_id);
     if (a_side != a_main) {
         RAD_ERR("--weight-sidecar %s: its architecture is '%s', the container's '%s'", path,
@@ -852,16 +851,33 @@ int Engine::open_weight_sidecar() {
         RAD_ERR("--weight-sidecar %s holds no entries", path);
         return RAD_E_FORMAT;
     }
-    int64_t bytes = 0, replaced = 0;
+    int64_t bytes = 0, replaced = 0, added = 0, added_bytes = 0, n_replaced = 0;
     std::map<std::string, int> forms;
     for (int64_t i = 0; i < side->entry_count(); ++i) {
         const RadFileEntry& s = side->entry(i);
         const std::string name = side->str(s.name);
         const RadFileEntry* m = file_->find(name);
+        if (!m && adds > 0) {
+            if (s.expert >= 0 || !rad_enc_valid(&side->encoding(s))) {
+                RAD_ERR("--weight-sidecar %s: added '%s' is an expert's or carries a malformed encoding", path,
+                        name.c_str());
+                return RAD_E_FORMAT;
+            }
+            ++added;
+            added_bytes += (int64_t)s.bytes;
+            continue;
+        }
         if (!m) {
             RAD_ERR("--weight-sidecar %s: '%s' is not an entry of %s", path, name.c_str(), cfg_.model.c_str());
             return RAD_E_NOTFOUND;
         }
+        if (!bound) {
+            RAD_ERR("--weight-sidecar %s: it was written from a container of %lld bytes, and %s holds %lld; "
+                    "a sidecar serves only the container rad-sidecar read", path, (long long)of_bytes,
+                    cfg_.model.c_str(), (long long)file_->size());
+            return RAD_E_FORMAT;
+        }
+        ++n_replaced;
         bool same = s.rank == m->rank;
         for (uint32_t k = 0; same && k < s.rank && k < RAD_MAX_RANK; ++k) same = s.shape[k] == m->shape[k];
         if (!same) {
@@ -889,8 +905,11 @@ int Engine::open_weight_sidecar() {
     std::string fl;
     for (const auto& [f, n] : forms) fl += fmt("%s%d x %s", fl.empty() ? "" : ", ", n, f.c_str());
     RAD_INFO("weight sidecar: %lld entries, %s in place of the container's %s, read from %s "
-             "(--weight-sidecar): %s", (long long)side->entry_count(), humanb(bytes).c_str(),
+             "(--weight-sidecar): %s", (long long)n_replaced, humanb(bytes).c_str(),
              humanb(replaced).c_str(), path, fl.c_str());
+    if (added)
+        RAD_INFO("weight sidecar: %lld entries the container lacks, %s, added (sidecar.added_entries)",
+                 (long long)added, humanb(added_bytes).c_str());
     side_ = std::move(side);
     return RAD_OK;
 }

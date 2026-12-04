@@ -19,6 +19,10 @@ int r4d_rad_ds41_vit_rope2d(const RadArgs* a, RadStream stream);
 int r4d_rad_ds41_pack3x3(const RadArgs* a, RadStream stream);
 int r4d_rad_ds41_span_rows(const RadArgs* a, RadStream stream);
 int r4d_rad_embed_lookup_planes(const RadArgs* a, RadStream stream);
+/* Looped depth's Entry and LoopCD (r4d_ds41_loop.hip). */
+int r4d_rad_ds41_loop_entry_prep(const RadArgs* a, RadStream stream);
+int r4d_rad_ds41_loop_entry_mix(const RadArgs* a, RadStream stream);
+int r4d_rad_ds41_loop_cd(const RadArgs* a, RadStream stream);
 /* The fused chains (one launch each, byte-identical to the chain r4d_fuse.cpp declares). */
 int r4d_rad_rmsnorm_rope_roundtrip(const RadArgs* a, RadStream stream);
 int r4d_rad_rope_rows_roundtrip(const RadArgs* a, RadStream stream);
@@ -40,6 +44,9 @@ int r4d_shape_ds41_vit_rope2d(const RadParam* p, int n_p, int operand, RadOpdDes
 int r4d_shape_ds41_pack3x3(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_ds41_span_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_embed_lookup_planes(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_ds41_loop_entry_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_ds41_loop_entry_mix(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_ds41_loop_cd(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_rmsnorm_rope_roundtrip(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_rope_rows_roundtrip(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_mhc_collapse_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);

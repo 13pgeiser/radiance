@@ -409,10 +409,11 @@ std::vector<Case> build_cases() {
     for (int M : { 1, 9, 65 }) {
         for (const char* dt : { "f32", "bf16", "f16", "fp8_e4m3", "i8" })
             for (int K : { 256, 1000 })
-                add("lora_shrink", { HI("M", M), HI("K", K), HI("R", 48), HI("S", 4),
-                                     HI("group", 128), HS("dtype", dt) }, 0, 2.0 * M * 48 * K);
+                for (const char* op : { "lora_shrink", "lora_shrink_w" })
+                    add(op, { HI("M", M), HI("K", K), HI("R", 48), HI("S", 4),
+                              HI("group", 128), HS("dtype", dt) }, 0, 2.0 * M * 48 * K);
         for (const char* dt : { "f32", "bf16", "f16" })
-            for (const char* op : { "lora_expand", "lora_expand_mm" })
+            for (const char* op : { "lora_expand", "lora_expand_mm", "lora_expand_w" })
                 add(op, { HI("M", M), HI("N", 645), HI("R", 48), HI("S", 4), HS("dtype", dt) }, 0,
                     2.0 * M * 645 * 48);
     }
@@ -1408,6 +1409,12 @@ std::vector<Case> build_cases() {
         add("mhc_mix", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("iterations", 20),
                          HF("eps", 1e-5), HF("hc_eps", 1e-6), HS("dtype", dt) });
         add("mhc_collapse", { HI("M", 3), HI("n", 129), HI("hc", 4), HS("dtype", dt) });
+        add("ds41_loop_entry_prep", { HI("M", 3), HI("n", 129), HI("hc", 4), HF("eps", 1e-6),
+                                      HS("dtype", dt) });
+        add("ds41_loop_entry_mix", { HI("M", 3), HI("n", 129), HI("hc", 4), HS("dtype", dt) });
+        for (double om : { 0.0, 0.3 })
+            add("ds41_loop_cd", { HI("M", 3), HI("n", 129), HI("hc", 4), HF("eps", 1e-6),
+                                  HF("omega", om), HS("dtype", dt) });
         for (const char* score : { "sigmoid", "sqrtsoftplus", "softmax" })
             add("router_scored_topk",
                 { HI("M", 5), HI("n_expert", 256), HI("top_k", 6), HI("norm", 1),

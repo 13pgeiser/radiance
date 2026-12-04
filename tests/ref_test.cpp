@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -904,6 +905,116 @@ TEST(token_map_and_stream_gate_add) {
                 CHECK(std::fabs(out.at(m * hc * n + s * n + i) -
                                 (h.at(m * hc * n + s * n + i) + gate * v.at(m * n + i))) < 1e-5);
         }
+}
+
+/* DeepSeek-V4.1 looped depth (docs/LOOPED-DEPTH.md §2): Entry's prep and mix and LoopCD against
+ * the formulas in double over the bf16 values the op reads, on random rows at several M and n (the
+ * model's n = 5120 among them), hc = 4. Each output is one rounding of an f32 value, so the bound
+ * is a bf16 ulp of the result plus f32 slack on the terms; stats (f32, never rounded to bf16) are
+ * held to 1e-4 relative. Then the two identities: zero gates give a, omega 0 gives s, bit for bit. */
+namespace {
+double loop_rms(const T& x, int64_t r, int64_t n, int64_t hc, double scale = 1.0) {
+    double ss = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double v = x.at((r / hc) * hc * n + (r % hc) * n + i) * scale;
+        ss += v * v;
+    }
+    return std::sqrt(ss / (double)n + 1e-6);
+}
+void loop_fill(T& x, int64_t count, std::mt19937& g, double sd) {
+    std::normal_distribution<float> nd(0.0f, (float)sd);
+    for (int64_t i = 0; i < count; ++i) x.set(i, nd(g));
+}
+uint16_t bits16(const T& x, int64_t i) { return reinterpret_cast<const uint16_t*>(x.t.data)[i]; }
+}
+
+TEST(ds41_loop_entry_and_cd_match_the_formulas_in_double) {
+    const int64_t hc = 4;
+    const int64_t shapes[][2] = { {1, 8}, {3, 64}, {2, 300}, {1, 5120}, {3, 5120} };
+    std::mt19937 g(1234);
+    for (const auto& sh : shapes) {
+        const int64_t M = sh[0], n = sh[1], R = M * hc, W = M * hc * n;
+        T a(RAD_BF16, {M, hc * n}), s(RAD_BF16, {M, hc * n}), ref(RAD_BF16, {M, hc * n});
+        T pair(RAD_BF16, {R, 2 * n}), st(RAD_F32, {R, 3}), delta(RAD_BF16, {R, n});
+        T tg(RAD_F32, {hc, n}), gm(RAD_F32, {hc, n}), out(RAD_BF16, {M, hc * n});
+        T cd(RAD_BF16, {M, hc * n});
+        loop_fill(a, W, g, 1.0); loop_fill(s, W, g, 3.0); loop_fill(delta, R * n, g, 1.0);
+        loop_fill(gm, hc * n, g, 0.1);
+        std::uniform_real_distribution<float> ud(-0.9f, 0.9f);
+        for (int64_t i = 0; i < hc * n; ++i) tg.set(i, ud(g));
+        for (int64_t i = 0; i < W; ++i) ref.set(i, s.at(i) + 0.5f * a.at(i));
+
+        A p; p.t(a).t(s).t(pair).t(st).i("M", M).i("n", n).i("hc", hc).d("eps", 1e-6)
+            .s("dtype", "bf16");
+        REQUIRE_EQ(run("ds41_loop_entry_prep", p), RAD_OK);
+        A m; m.t(a).t(s).t(delta).t(tg).t(gm).t(st).t(out).i("M", M).i("n", n).i("hc", hc)
+            .s("dtype", "bf16");
+        REQUIRE_EQ(run("ds41_loop_entry_mix", m), RAD_OK);
+        const double om = 0.3;
+        A c; c.t(s).t(ref).t(cd).i("M", M).i("n", n).i("hc", hc).d("eps", 1e-6).d("omega", om)
+            .s("dtype", "bf16");
+        REQUIRE_EQ(run("ds41_loop_cd", c), RAD_OK);
+
+        int bad = 0;
+        for (int64_t r = 0; r < R; ++r) {
+            const int64_t base = (r / hc) * hc * n + (r % hc) * n, j = r % hc;
+            const double ra = loop_rms(a, r, n, hc), rs = loop_rms(s, r, n, hc);
+            const double rns = loop_rms(s, r, n, hc, 1.0 / rs);
+            CHECK(std::fabs(st.at(r * 3) - ra) <= 1e-4 * ra);
+            CHECK(std::fabs(st.at(r * 3 + 1) - rs) <= 1e-4 * rs);
+            CHECK(std::fabs(st.at(r * 3 + 2) - rns) <= 1e-4 * rns);
+            double pss = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                const double sv = s.at(base + i), p2 = sv + om * (sv - ref.at(base + i));
+                pss += p2 * p2;
+            }
+            const double kcd = rs / std::sqrt(pss / (double)n + 1e-6);
+            for (int64_t i = 0; i < n; ++i) {
+                const double av = a.at(base + i), sv = s.at(base + i), ns = sv / rs, na = av / ra;
+                const double shat = ns * (ra / rns), d = delta.at(r * n + i);
+                const double t = tg.at(j * n + i), gg = gm.at(j * n + i);
+                const double want = av + t * (shat - av) + gg * d;
+                const double tol = std::ldexp(std::fabs(want), -8) +
+                                   1e-5 * (std::fabs(av) + std::fabs(shat) + std::fabs(d));
+                bad += std::fabs(out.at(base + i) - want) > tol;
+                bad += std::fabs(pair.at(r * 2 * n + i) - ns) > std::ldexp(std::fabs(ns), -8) + 1e-6;
+                bad += std::fabs(pair.at(r * 2 * n + n + i) - na) > std::ldexp(std::fabs(na), -8) + 1e-6;
+                const double p2 = (sv + om * (sv - ref.at(base + i))) * kcd;
+                bad += std::fabs(cd.at(base + i) - p2) >
+                       std::ldexp(std::fabs(p2), -8) + 1e-5 * (std::fabs(sv) + 1.0);
+            }
+        }
+        if (bad) fprintf(stderr, "    M %lld n %lld: %d outputs off\n", (long long)M, (long long)n, bad);
+        CHECK_EQ(bad, 0);
+    }
+}
+
+TEST(ds41_loop_zero_gates_and_zero_omega_are_bit_identities) {
+    const int64_t hc = 4, M = 2, n = 5120, R = M * hc, W = M * hc * n;
+    std::mt19937 g(99);
+    T a(RAD_BF16, {M, hc * n}), s(RAD_BF16, {M, hc * n}), ref(RAD_BF16, {M, hc * n});
+    T pair(RAD_BF16, {R, 2 * n}), st(RAD_F32, {R, 3}), delta(RAD_BF16, {R, n});
+    T tg(RAD_F32, {hc, n}), gm(RAD_F32, {hc, n}), out(RAD_BF16, {M, hc * n});
+    T cd(RAD_BF16, {M, hc * n});
+    loop_fill(a, W, g, 2.0); loop_fill(s, W, g, 5.0); loop_fill(ref, W, g, 5.0);
+    loop_fill(delta, R * n, g, 1.0);
+    a.set(7, -0.0f); a.set(8, 0.0f); s.set(9, -0.0f);     /* the signed zeros survive too */
+    A p; p.t(a).t(s).t(pair).t(st).i("M", M).i("n", n).i("hc", hc).d("eps", 1e-6)
+        .s("dtype", "bf16");
+    REQUIRE_EQ(run("ds41_loop_entry_prep", p), RAD_OK);
+    A m; m.t(a).t(s).t(delta).t(tg).t(gm).t(st).t(out).i("M", M).i("n", n).i("hc", hc)
+        .s("dtype", "bf16");
+    REQUIRE_EQ(run("ds41_loop_entry_mix", m), RAD_OK);
+    A c; c.t(s).t(ref).t(cd).i("M", M).i("n", n).i("hc", hc).d("eps", 1e-6).d("omega", 0.0)
+        .s("dtype", "bf16");
+    REQUIRE_EQ(run("ds41_loop_cd", c), RAD_OK);
+    int diff_a = 0, diff_s = 0;
+    for (int64_t i = 0; i < W; ++i) {
+        diff_a += bits16(out, i) != bits16(a, i);
+        diff_s += bits16(cd, i) != bits16(s, i);
+    }
+    CHECK_EQ(diff_a, 0);
+    CHECK_EQ(diff_s, 0);
 }
 
 /* gemm_nt_ggml over native blocks of every type it reads: each weight row dequantised as
@@ -2387,6 +2498,7 @@ TEST(op_vocabulary) {
 
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
         "mtp_enter",
+        "ds41_loop_entry_prep", "ds41_loop_entry_mix", "ds41_loop_cd",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
         "swiglu_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
@@ -2420,7 +2532,7 @@ TEST(op_vocabulary) {
         "dequant", "dequant_w4",
         "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
-        "lora_shrink", "lora_expand", "lora_expand_mm",
+        "lora_shrink", "lora_expand", "lora_expand_mm", "lora_shrink_w", "lora_expand_w",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
         "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
@@ -13161,6 +13273,8 @@ std::vector<Geo> geometries() {
         G("lora_shrink", "M", 3, a.i("M", R).i("K", 40).i("R", 8).i("S", 2).s("dtype", "f32")),
         G("lora_expand", "M", 3, a.i("M", R).i("N", 20).i("R", 8).i("S", 2).s("dtype", "f32")),
         G("lora_expand_mm", "M", 3, a.i("M", R).i("N", 20).i("R", 8).i("S", 2).s("dtype", "f32")),
+        G("lora_shrink_w", "M", 3, a.i("M", R).i("K", 40).i("R", 8).i("S", 2).s("dtype", "f32")),
+        G("lora_expand_w", "M", 3, a.i("M", R).i("N", 20).i("R", 8).i("S", 2).s("dtype", "f32")),
         G("attn_paged", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2).i("block_size", 4)
                                     .i("causal", 1).i("window", 0).s("q_dtype", "f32")
                                     .s("kv_dtype", "f32").i("n_head", 4).i("ctx", 9)),
@@ -13355,6 +13469,11 @@ std::vector<Geo> geometries() {
         G("mhc_mix", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).i("iterations", 20).d("eps", 1e-5)
                              .d("hc_eps", 1e-6).s("dtype", "f32")),
         G("mhc_collapse", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).s("dtype", "f32")),
+        G("ds41_loop_entry_prep", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6)
+                                          .s("dtype", "bf16")),
+        G("ds41_loop_entry_mix", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).s("dtype", "bf16")),
+        G("ds41_loop_cd", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("omega", 0.3)
+                                  .s("dtype", "bf16")),
         G("mhc_head", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("hc_eps", 1e-6)
                               .i("eps_outside", 1).s("dtype", "f32")),
         G("kda_update", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 8)

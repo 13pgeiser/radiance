@@ -179,6 +179,8 @@ REF_OP_DECL(ref_lora_expand_mm);
 REF_OP_DECL(ref_embed_lookup);
 REF_OP_DECL(ref_embed_lookup_q);
 REF_OP_DECL(ref_logits_gemm);
+REF_OP_DECL(ref_lora_shrink_w);   /* lora_a a weight operand */
+REF_OP_DECL(ref_lora_expand_w);   /* lora_b a weight operand */
 
 /* ---- attention */
 REF_OP_DECL(ref_attn_paged);
@@ -417,6 +419,14 @@ REF_OP_DECL(ref_timestep_embed_f64);
 REF_OP_DECL(ref_flow_unipc_step);
 
 REF_OP_DECL(ref_attn_dense_ref);
+
+/* DeepSeek-V4.1 looped depth: Entry and LoopCD (ref_mhc.cpp) */
+int ref_ds41_loop_entry_prep(const RadArgs*, RadStream);
+int ref_ds41_loop_entry_mix(const RadArgs*, RadStream);
+int ref_ds41_loop_cd(const RadArgs*, RadStream);
+REF_SHAPE_FN(ref_ds41_loop_entry_prep);
+REF_SHAPE_FN(ref_ds41_loop_entry_mix);
+REF_SHAPE_FN(ref_ds41_loop_cd);
 
 /* ERNIE-5.5 ops */
 REF_OP_DECL(ref_mhc_head);

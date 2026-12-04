@@ -470,6 +470,38 @@ SHAPE_FN(mhc_collapse) {
     return Opd().t(D, {M, hc * n}).f32({M, hc}).t(D, {M, n}).finish("mhc_collapse", operand, out);
 }
 
+/* DeepSeek-V4.1 looped depth. The stats rms values are drawn in (0, 1): positive, as a norm is. */
+int ref_ds41_loop_entry_prep_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 1) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, {M, hc * n}); o.t(D, {M, hc * n}); o.t(D, {M * hc, 2 * n});
+    o.t((uint32_t)RAD_F32, {M * hc, 3});
+    return o.finish("ds41_loop_entry_prep", operand, out);
+}
+
+int ref_ds41_loop_entry_mix_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 1) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, {M, hc * n}); o.t(D, {M, hc * n}); o.t(D, {M * hc, n});
+    o.t((uint32_t)RAD_F32, {hc, n}); o.t((uint32_t)RAD_F32, {hc, n});
+    o.t_fill((uint32_t)RAD_F32, {M * hc, 3}, (uint32_t)RAD_FILL_SIGMOID, 0);
+    o.t(D, {M, hc * n});
+    return o.finish("ds41_loop_entry_mix", operand, out);
+}
+
+int ref_ds41_loop_cd_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 1) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, {M, hc * n}); o.t(D, {M, hc * n}); o.t(D, {M, hc * n});
+    return o.finish("ds41_loop_cd", operand, out);
+}
+
 SHAPE_FN(mhc_head) {
     int64_t M, n, hc;
     if (!mhc_geom(p, n_p, &M, &n, &hc)) return RAD_E_UNSUPPORTED;
@@ -1279,6 +1311,14 @@ SHAPE_FN(lora_expand) {
 }
 
 SHAPE_ALIAS(lora_expand_mm, lora_expand)
+
+int ref_lora_shrink_w_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return ref_lora_shrink_shape(p, n_p, operand, out);
+}
+
+int ref_lora_expand_w_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return ref_lora_expand_shape(p, n_p, operand, out);
+}
 
 /* ================================================================== attention
  *

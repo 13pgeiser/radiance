@@ -77,6 +77,42 @@ extern "C" int r4d_shape_mhc_collapse(const RadParam* p, int n_p, int operand, R
     R4D_PICK(l);
 }
 
+/* Looped depth: libref's ref_ds41_loop_*_shape; the stats rms values drawn in (0, 1). */
+extern "C" int r4d_shape_ds41_loop_entry_prep(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    if (M <= 0 || n <= 0 || hc < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, hc * n), opd(D, M, hc * n), opd(D, M * hc, 2 * n),
+                             opd((uint32_t)RAD_F32, M * hc, 3) };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_ds41_loop_entry_mix(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    if (M <= 0 || n <= 0 || hc < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, hc * n),                              /* a */
+        opd(D, M, hc * n),                              /* s */
+        opd(D, M * hc, n),                              /* delta */
+        opd((uint32_t)RAD_F32, hc, n),                  /* tanh_gs */
+        opd((uint32_t)RAD_F32, hc, n),                  /* gm */
+        in_unit(opd((uint32_t)RAD_F32, M * hc, 3)),     /* stats */
+        opd(D, M, hc * n),                              /* out */
+    };
+    R4D_PICK(l);
+}
+
+extern "C" int r4d_shape_ds41_loop_cd(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    if (M <= 0 || n <= 0 || hc < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, hc * n), opd(D, M, hc * n), opd(D, M, hc * n) };
+    R4D_PICK(l);
+}
+
 extern "C" int r4d_shape_softmax_pool(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), ratio = pi(p, n_p, "ratio");
     if (M <= 0 || n < 1 || ratio < 1 || ratio > 64) return RAD_E_UNSUPPORTED;

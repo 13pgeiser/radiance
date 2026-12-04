@@ -832,9 +832,9 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_
                 ${GEN_DIR}/gen_vit_muse.hip ${GEN_DIR}/gen_vision_cold.hip ${GEN_DIR}/gen_ple_conv_bf16.hip
                 ${GEN_DIR}/gen_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${GEN_DIR}/gen_attn_res.hip ${GEN_DIR}/gen_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
-                ${R4D_DIR}/r4d_ds41_walk.hip)
+                ${R4D_DIR}/r4d_ds41_walk.hip ${R4D_DIR}/r4d_ds41_loop.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
+                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr ds41loop)
 # Shared compiler discovery and build helper for r4d_emu and halo_emu.
 set(RAD_EMU_NATIVE_CLANG OFF)
 set(RAD_EMU_CXX "")
@@ -940,7 +940,7 @@ rad_add_emu_suite(r4d_emu
   TESTS       ${R4D_EMU_TESTS}
   OUT_BUILT   R4D_EMU_BUILT)
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr ds41loop)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -953,7 +953,7 @@ if(R4D_EMU_BUILT)
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_f32 r4d_emu_mhc
                        r4d_emu_kda r4d_emu_mla r4d_emu_moefuse r4d_emu_kvres
                        r4d_emu_dsa r4d_emu_lili r4d_emu_vit r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
-                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr
+                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr r4d_emu_ds41loop
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
   set_tests_properties(r4d_emu_ds41walk PROPERTIES LABELS "r4d_emu" TIMEOUT 900)
@@ -1250,6 +1250,12 @@ if(TARGET rad-kbench AND TARGET libref AND EXISTS ${CMAKE_SOURCE_DIR}/data/kerne
     RESOURCE_LOCK kbench_memory
     PROCESSORS 4
     ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};OMP_WAIT_POLICY=passive")
+endif()
+
+# ds41_loop_adapter_test reads the looped-depth adapter sidecars (2 x 67 MB) from outside the tree
+# (docs/LOOPED-DEPTH.md §3) and skips where they are absent: `slow`, out of the inner loop.
+if(TEST ds41_loop_adapter_test)
+  set_property(TEST ds41_loop_adapter_test APPEND PROPERTY LABELS slow)
 endif()
 
 # Model-local device kernels are checked on the actual engine queue against libref.

@@ -538,6 +538,45 @@ struct MoeQ {
     rad_op op_sgate = 0;
     rad_op op_combine = 0; /* BF16 inputs, FP32 addition, one BF16 rounding */
     rad_op op_moe_ar = 0, op_shared_ar = 0;
+    /* ---- Optional shared-expert LoRA (DeepSeek-V4.1 looped depth, docs/LOOPED-DEPTH.md §3).
+     *
+     * Off unless the caller sets `sh_lora.a1` before declare; then nothing below is declared or
+     * issued and the block is byte-for-byte what it was. With it, three sites, each
+     * y += scale * ((x @ A) @ B) as `lora_shrink_w` (t = x A^T, f32) and `lora_expand_w`
+     * (y = bf16(y + scale * t B^T), f32 accumulate, one rounding), single slot S = 1:
+     *
+     *   site   x (bf16)                  lora_a (A^T)           lora_b (B^T)            y
+     *   w1     h.x  [T, n_embd]          a1 [r, n_embd]         b1 [n_ff_shared, r]     sgu[:, 0:n)
+     *   w3     h.x  [T, n_embd]          a3 [r, n_embd]         b3 [n_ff_shared, r]     sgu[:, n:2n)
+     *   w2     sff.x [T, n_ff_shared]    a2 [r, n_ff_shared]    b2 [n_embd, r]          sout
+     *
+     * w1/w3 land on the gate_up output before SwiGLU, w2 on the shared output before the gather
+     * and any all-reduce. All six are bf16 weights the caller declares (rank 2, as above; the
+     * lora ops read [S, R, K] / [S, N, R] and S = 1 is the same bytes). Under TP, n_ff_shared is
+     * this rank's width [shared_lo, shared_hi): b1/b3 carry those rows of B^T and a2 those
+     * columns of A^T (the slices of ffn_gate_up_shexp / ffn_down_shexp); a1, a3, b2 are whole.
+     * Each rank's w2 delta is then a partial sum over its columns, which the block's existing
+     * all-reduce completes: (sum_r x_r A_r) B = sum_r x_r A_r B.
+     *
+     * The caller also hands three buffers, shareable with its other LoRA sites: `slot` i32
+     * [>= max_tok] (0 = adapter on that row, -1 = off), `scale` f32 [1, >= max(n_embd,
+     * n_ff_shared)] (the adapter's alpha / r, 2.0), `t` f32 [>= Config::rows, r] scratch.
+     * Requires the external-input form (Src::norm null: `h.x` is the caller's bf16 normed input,
+     * read before the gather overwrites it) and a `Wire::sff.x` plane, which the block then always
+     * writes; the IQR gated fold (op_sh_gated) is not used, since it leaves no gate_up output.
+     *
+     * `sh_lora_on` gates the issues per step (or per pass of the same layer): a looped layer runs
+     * its MoE once with it false and once true. Off, step() issues exactly the hook-free ops. */
+    struct SharedLora {
+        rad_weight a1 = 0, b1 = 0, a3 = 0, b3 = 0, a2 = 0, b2 = 0;
+        rad_buf    slot = 0, scale = 0, t = 0;
+        int64_t    r = 0;
+    };
+    SharedLora sh_lora{};
+    mutable bool sh_lora_on = false;
+    rad_op op_lsh[3] = {}, op_lex[3] = {};   /* w1, w3, w2 */
+    int  declare_shared_lora(RadBuilder* b);
+    void shared_lora(RadCtx* c, int site, int64_t r0, int64_t rows) const;
     rad_op op_ar = 0, op_add = 0;
     bool   ar_out = false;
     /* Which wires the consumer of this block's all-reduce takes. Set before declare; see
@@ -1730,7 +1769,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.q8));
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.s8));
         }
-        if (!w.sff.q || sh_limit>0 || (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8)))
+        /* The shared LoRA's w2 site reads the bf16 product, so with it the plane is written. */
+        const bool sff_x = sh_lora.a1 ||
+                           (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8));
+        if (!w.sff.q || sh_limit>0 || sff_x)
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sout));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sgate));
@@ -1746,13 +1788,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         /* An int8 down projection fed the int8 pair reads no bf16 plane, so none is written. */
         gq_sh.fuse_clamped = c.swiglu_quant != 0;
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, c.situ ? "situ" : "silu",
-                                   c.rows, sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
-                                   false, sh_limit, c.swiglu_step != 0));
+                                   c.rows, sff_x, false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
          * stays declared for longer steps, other encodings and a clamped product. */
-        if (sh_limit <= 0 && !c.situ && sh_gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.sff.q8_fed &&
-            w.sff.q8_rot)
+        if (!sh_lora.a1 && sh_limit <= 0 && !c.situ && sh_gate_up.iqr && w.h.q8_fed &&
+            w.h.q8_rot && w.sff.q8_fed && w.sff.q8_rot)
             op_sh_gated = decl_gated_fold_iqr(
                 b, c.rows, sh_gate_up.N, sh_gate_up.K, sh_gate_up.w, sh_gate_up.ws,
                 { w.h.q8, w.h.s8 },
@@ -1764,6 +1805,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      { shared_down },
                                      w.sff, w.sout, c.rows, {},
                                      c.shared_lo, c.shared_hi));
+        if (sh_lora.a1) RAD_ARCH_TRY(declare_shared_lora(b));
         /* The shared gate, replicated like the router so every rank computes the same gate. One
          * output column: the skinny GEMM kernel clamps its N tile rather than masking, so N = 1 is
          * legal. An ungated arm (shared_ungated) fills the gate with 1 instead. */
@@ -1954,6 +1996,59 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
     else
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
+    if (sh_lora_on && op_lsh[0]) {
+        shared_lora(c_, 0, r0, rows);
+        shared_lora(c_, 1, r0, rows);
+    }
+}
+
+/* The shared LoRA's sites (see SharedLora): w1 and w3 onto this pass's gate and up halves of
+ * `sgu`, w2 onto `sout`. `t` is pass-relative, every other operand step-tall. */
+inline int MoeQ::declare_shared_lora(RadBuilder* b) {
+    const SharedLora& L = sh_lora;
+    if (!ext_in || !w.h.x || !w.sff.x || !L.b1 || !L.a3 || !L.b3 || !L.a2 || !L.b2 || !L.slot ||
+        !L.scale || !L.t || L.r <= 0) {
+        fprintf(stderr, "radiance: layer %d: the shared-expert LoRA needs the external-input form, a "
+                        "bf16 Wire::sff.x, all six weights, slot, scale and t buffers and a rank\n",
+                layer);
+        return RAD_E_INVAL;
+    }
+    const int64_t nff = c.n_ff_shared;
+    const int64_t K[3] = { g.n_embd, g.n_embd, nff }, N[3] = { nff, nff, g.n_embd };
+    const rad_weight A[3] = { L.a1, L.a3, L.a2 }, B[3] = { L.b1, L.b3, L.b2 };
+    const rad_buf X[3] = { w.h.x, w.h.x, w.sff.x }, Y[3] = { w.sgu, w.sgu, w.sout };
+    RAD_ARCH_TRY(rad_buf_concurrent(b, L.t));   /* written beside the routed GEMMs, as sgu */
+    for (int i = 0; i < 3; ++i) {
+        op_lsh[i] = rw(b, RAD_OP(b, "lora_shrink_w",
+                          RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("K", K[i]),
+                                     RAD_INT("R", L.r), RAD_INT("S", 1), RAD_STR("dtype", g.dtype)),
+                          RAD_WEIGHTS(A[i])),
+                      { X[i], L.slot }, { L.t });
+        op_lex[i] = rw(b, RAD_OP(b, "lora_expand_w",
+                          RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", N[i]),
+                                     RAD_INT("R", L.r), RAD_INT("S", 1), RAD_STR("dtype", g.dtype)),
+                          RAD_WEIGHTS(B[i])),
+                      { L.t, L.slot, L.scale, Y[i] }, { Y[i] });
+        if (!op_lsh[i] || !op_lex[i]) {
+            fprintf(stderr, "radiance: layer %d: no kernel serves the shared-expert LoRA's "
+                            "lora_shrink_w / lora_expand_w\n", layer);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    return RAD_OK;
+}
+
+inline void MoeQ::shared_lora(RadCtx* c_, int i, int64_t r0, int64_t rows) const {
+    const int64_t nff = c.n_ff_shared, K = i < 2 ? g.n_embd : nff;
+    const RadOperand slot = brow_slice(sh_lora.slot, r0, rows, 1);
+    const RadOperand t = brows(sh_lora.t, rows);
+    const RadOperand y = i < 2 ? bcol_at(w.sgu, r0, 2 * nff, i * nff, nff, rows)
+                               : brow_slice(w.sout, r0, rows, g.n_embd);
+    const rad_weight A[3] = { sh_lora.a1, sh_lora.a3, sh_lora.a2 };
+    const rad_weight B[3] = { sh_lora.b1, sh_lora.b3, sh_lora.b2 };
+    RAD_ISSUE_N(c_, op_lsh[i], rows, brow_slice(i < 2 ? w.h.x : w.sff.x, r0, rows, K), RAD_NONE,
+                slot, RAD_W(A[i]), t);
+    RAD_ISSUE_N(c_, op_lex[i], rows, t, slot, RAD_W(B[i]), RAD_B(sh_lora.scale), y);
 }
 
 /* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
@@ -2116,6 +2211,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (sh_dn_first && sh_lora_on && op_lsh[2]) shared_lora(c_, 2, r0, rows);
     if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
@@ -2156,6 +2252,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
     if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (shared && !sh_dn_first && sh_lora_on && op_lsh[2]) shared_lora(c_, 2, r0, rows);
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {

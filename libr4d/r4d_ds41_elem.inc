@@ -111,6 +111,10 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
     C_GE("hc", 2), C_LE("hc", 8),    C_IN("dtype", "bf16"),
 };
 
+/* Looped depth's Entry and LoopCD (r4d_ds41_loop.hip); the schemas are abi/rad_op_schemas.h's. */
+static const RadConstraint cDs41Loop[] = { C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1),
+                                           C_IN("dtype", "bf16") };
+
 #elif defined(R4D_DS41_ROWS)
 
 /* ---------------------------------- DeepSeek-V4.1's elem ops (r4d_ds41_elem.hip) -------------
@@ -150,6 +154,23 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
   "bf16 h, f32 fn, scale, base, pre, post and comb", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cDs41MhcMix), NOTUNE, nullptr, nullptr, r4d_rad_mhc_mix, r4d_rad_mhc_mix_scratch, nullptr,
   nullptr, r4d_shape_mhc_mix },
+{ "ds41_loop_entry_prep_bf16", "ds41_loop_entry_prep", "norm",
+  "looped-depth Entry: rms-normed pair [s/rms(s), a/rms(a)] and the row rms values",
+  "any M and n, hc >= 1; a workgroup a (token, stream) row", "bf16 a, s and pair, f32 stats",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41Loop), NOTUNE,
+  nullptr, nullptr, r4d_rad_ds41_loop_entry_prep, nullptr, nullptr, nullptr,
+  r4d_shape_ds41_loop_entry_prep },
+{ "ds41_loop_entry_mix_bf16", "ds41_loop_entry_mix", "norm",
+  "looped-depth Entry: a + tanh_gs (s_hat - a) + gm delta, a bit for bit at zero gates",
+  "any M and n, hc >= 1; a thread a column", "bf16 a, s, delta and out, f32 tanh_gs, gm and stats",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41Loop), NOTUNE,
+  nullptr, nullptr, r4d_rad_ds41_loop_entry_mix, nullptr, nullptr, nullptr,
+  r4d_shape_ds41_loop_entry_mix },
+{ "ds41_loop_cd_bf16", "ds41_loop_cd", "norm",
+  "looped-depth LoopCD: s + omega (s - ref), rescaled to rms(s); omega 0 copies s",
+  "any M and n, hc >= 1; a workgroup a (token, stream) row", "bf16 s, ref and out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41Loop), NOTUNE,
+  nullptr, nullptr, r4d_rad_ds41_loop_cd, nullptr, nullptr, nullptr, r4d_shape_ds41_loop_cd },
 { "mhc_collapse_bf16", "mhc_collapse", "norm", "x = sum over streams of pre[j] h[j]",
   "any M and n, hc 2..8; eight columns a thread on 16-byte rows", "bf16 h and x, f32 pre",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41MhcCollapse), NOTUNE,

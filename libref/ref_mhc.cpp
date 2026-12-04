@@ -328,3 +328,122 @@ int ref_mhc_head(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* ================================================================== DeepSeek-V4.1 looped depth
+ * Entry and LoopCD (docs/LOOPED-DEPTH.md §2). A row is one (token, stream): stream j of token t is
+ * columns [j*n, (j+1)*n) of the [M, hc*n] operands, and row r = t*hc + j of the [M*hc, ...] ones.
+ * rms(x) = sqrt(mean(x^2) + eps) over a row; f32 throughout, each output rounded once. */
+namespace {
+struct LoopRows {
+    int64_t n, hc;
+    float at(const RadTensor& x, int64_t r, int64_t i) const {   /* [M, hc*n] at row r, column i */
+        return ldt(&x, rowoff(&x, r / hc, hc * n) + ((r % hc) * n + i) * laststride(&x));
+    }
+    int64_t off(const RadTensor& x, int64_t r, int64_t i) const {
+        return rowoff(&x, r / hc, hc * n) + ((r % hc) * n + i) * laststride(&x);
+    }
+    float rms(const RadTensor& x, int64_t r, float eps) const {
+        float ss = 0;
+        for (int64_t i = 0; i < n; ++i) { const float v = at(x, r, i); ss += v * v; }
+        return std::sqrt(ss / (float)n + eps);
+    }
+};
+}
+
+/* pair[r] = [s/rms(s), a/rms(a)] (ns then na); stats[r] = {rms(a), rms(s), rms(ns)}, ns in f32. */
+int ref_ds41_loop_entry_prep(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    const float eps = p_f32(a, "eps", 0);
+    if (L.n <= 0 || L.hc < 1 || !std::isfinite(eps) || eps <= 0.0f) return RAD_E_SHAPE;
+    const auto &x = a->t[0], &s = a->t[1], &pair = a->t[2], &st = a->t[3];
+    if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
+    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !matrix(pair, R, 2 * n) ||
+        !matrix(st, R, 3) || st.dtype != RAD_F32)
+        return RAD_E_SHAPE;
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < R; ++r) {
+        const float ra = L.rms(x, r, eps), rs = L.rms(s, r, eps);
+        const int64_t pb = rowoff(&pair, r, 2 * n), ps = laststride(&pair);
+        float ss = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const float ns = L.at(s, r, i) / rs;
+            ss += ns * ns;
+            stt(&pair, pb + i * ps, ns);
+            stt(&pair, pb + (n + i) * ps, L.at(x, r, i) / ra);
+        }
+        const int64_t sb = rowoff(&st, r, 3), sst = laststride(&st);
+        stt(&st, sb, ra);
+        stt(&st, sb + sst, rs);
+        stt(&st, sb + 2 * sst, std::sqrt(ss / (float)n + eps));
+    }
+    return RAD_OK;
+}
+
+/* out = a + (tanh_gs[j]*(s_hat - a) + gm[j]*delta), s_hat = (s/rms(s)) * (rms(a)/rms(ns)), the rms
+ * values from stats. Where the bracket is zero (both gates zero) a is stored as read, so zero
+ * gates give a bit for bit (a -0 included). out may alias a. */
+int ref_ds41_loop_entry_mix(const RadArgs* a, RadStream) {
+    if (!have(a, 7)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    if (L.n <= 0 || L.hc < 1) return RAD_E_SHAPE;
+    const auto &x = a->t[0], &s = a->t[1], &d = a->t[2], &tg = a->t[3], &gm = a->t[4];
+    const auto &st = a->t[5], &y = a->t[6];
+    if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
+    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !matrix(d, R, n) ||
+        !matrix(tg, L.hc, n) || tg.dtype != RAD_F32 || !matrix(gm, L.hc, n) ||
+        gm.dtype != RAD_F32 || !matrix(st, R, 3) || st.dtype != RAD_F32 ||
+        !matrix(y, M, L.hc * n))
+        return RAD_E_SHAPE;
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < R; ++r) {
+        const int64_t sb = rowoff(&st, r, 3), sst = laststride(&st), j = r % L.hc;
+        const float ra = ldt(&st, sb), rs = ldt(&st, sb + sst), rns = ldt(&st, sb + 2 * sst);
+        const float k = ra / rns;
+        const int64_t db = rowoff(&d, r, n), ds = laststride(&d);
+        const int64_t gb = rowoff(&tg, j, n), gs = laststride(&tg);
+        const int64_t mb = rowoff(&gm, j, n), ms = laststride(&gm);
+        for (int64_t i = 0; i < n; ++i) {
+            const float av = L.at(x, r, i), sh = (L.at(s, r, i) / rs) * k;
+            const float u = ldt(&tg, gb + i * gs) * (sh - av) + ldt(&gm, mb + i * ms) * ldt(&d, db + i * ds);
+            stt(&y, L.off(y, r, i), u == 0.0f ? av : av + u);
+        }
+    }
+    return RAD_OK;
+}
+
+/* pushed = s + omega*(s - ref); out = pushed * (rms(s)/rms(pushed)). omega 0 copies s. out may
+ * alias s. */
+int ref_ds41_loop_cd(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    const float eps = p_f32(a, "eps", 0), om = p_f32(a, "omega", 0);
+    if (L.n <= 0 || L.hc < 1 || !std::isfinite(eps) || eps <= 0.0f || !std::isfinite(om))
+        return RAD_E_SHAPE;
+    const auto &s = a->t[0], &ref = a->t[1], &y = a->t[2];
+    if (s.rank != 2 || s.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = s.shape[0], R = M * L.hc, n = L.n;
+    if (!matrix(s, M, L.hc * n) || !matrix(ref, M, L.hc * n) || !matrix(y, M, L.hc * n))
+        return RAD_E_SHAPE;
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < R; ++r) {
+        if (om == 0.0f) {
+            for (int64_t i = 0; i < n; ++i) stt(&y, L.off(y, r, i), L.at(s, r, i));
+            continue;
+        }
+        const float rs = L.rms(s, r, eps);
+        float ss = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const float sv = L.at(s, r, i), p = sv + om * (sv - L.at(ref, r, i));
+            ss += p * p;
+        }
+        const float k = rs / std::sqrt(ss / (float)n + eps);
+        for (int64_t i = 0; i < n; ++i) {
+            const float sv = L.at(s, r, i), p = sv + om * (sv - L.at(ref, r, i));
+            stt(&y, L.off(y, r, i), p * k);
+        }
+    }
+    return RAD_OK;
+}

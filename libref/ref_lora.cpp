@@ -146,3 +146,7 @@ int ref_lora_expand(const RadArgs* a, RadStream) { return lora_expand_impl(a, fa
 /* lora_expand with t rounded to bf16; the order of the sum is free, so j ascending is one of the
  * answers it allows. */
 int ref_lora_expand_mm(const RadArgs* a, RadStream) { return lora_expand_impl(a, true); }
+
+/* The weight-operand forms: the operand's role differs, its bytes do not. */
+int ref_lora_shrink_w(const RadArgs* a, RadStream s) { return ref_lora_shrink(a, s); }
+int ref_lora_expand_w(const RadArgs* a, RadStream s) { return lora_expand_impl(a, false); }

@@ -517,6 +517,115 @@ AVX_KERNEL(mhc_collapse) {
     return RAD_OK;
 }
 
+/* DeepSeek-V4.1 looped depth's Entry and LoopCD: libref's ref_mhc.cpp loops, scalar and in the
+ * same order, so every level gives libref's bits (a few launches a step; nothing to vectorise for). */
+namespace {
+struct LoopRows {
+    int64_t n, hc;
+    int64_t off(const RadTensor& x, int64_t r, int64_t i) const {
+        return rowoff(&x, r / hc, hc * n) + ((r % hc) * n + i) * laststride(&x);
+    }
+    float at(const RadTensor& x, int64_t r, int64_t i) const { return ldt(&x, off(x, r, i)); }
+    float rms(const RadTensor& x, int64_t r, float eps) const {
+        float ss = 0;
+        for (int64_t i = 0; i < n; ++i) { const float v = at(x, r, i); ss += v * v; }
+        return std::sqrt(ss / (float)n + eps);
+    }
+};
+}
+
+AVX_KERNEL(ds41_loop_entry_prep) {
+    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    const float eps = p_f32(a, "eps", 0);
+    if (L.n <= 0 || L.hc < 1 || !std::isfinite(eps) || eps <= 0.0f) return RAD_E_SHAPE;
+    const auto &x = a->t[0], &s = a->t[1], &pair = a->t[2], &st = a->t[3];
+    if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
+    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !matrix(pair, R, 2 * n) ||
+        !matrix(st, R, 3) || st.dtype != RAD_F32)
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(R * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < R; ++r) {
+        const float ra = L.rms(x, r, eps), rs = L.rms(s, r, eps);
+        const int64_t pb = rowoff(&pair, r, 2 * n), ps = laststride(&pair);
+        float ss = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const float ns = L.at(s, r, i) / rs;
+            ss += ns * ns;
+            stt(&pair, pb + i * ps, ns);
+            stt(&pair, pb + (n + i) * ps, L.at(x, r, i) / ra);
+        }
+        const int64_t sb = rowoff(&st, r, 3), sst = laststride(&st);
+        stt(&st, sb, ra);
+        stt(&st, sb + sst, rs);
+        stt(&st, sb + 2 * sst, std::sqrt(ss / (float)n + eps));
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(ds41_loop_entry_mix) {
+    if (!rad_args_have(a, 7)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    if (L.n <= 0 || L.hc < 1) return RAD_E_SHAPE;
+    const auto &x = a->t[0], &s = a->t[1], &d = a->t[2], &tg = a->t[3], &gm = a->t[4];
+    const auto &st = a->t[5], &y = a->t[6];
+    if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
+    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !matrix(d, R, n) ||
+        !matrix(tg, L.hc, n) || tg.dtype != RAD_F32 || !matrix(gm, L.hc, n) ||
+        gm.dtype != RAD_F32 || !matrix(st, R, 3) || st.dtype != RAD_F32 ||
+        !matrix(y, M, L.hc * n))
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(R * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < R; ++r) {
+        const int64_t sb = rowoff(&st, r, 3), sst = laststride(&st), j = r % L.hc;
+        const float ra = ldt(&st, sb), rs = ldt(&st, sb + sst), rns = ldt(&st, sb + 2 * sst);
+        const float k = ra / rns;
+        const int64_t db = rowoff(&d, r, n), ds = laststride(&d);
+        const int64_t gb = rowoff(&tg, j, n), gs = laststride(&tg);
+        const int64_t mb = rowoff(&gm, j, n), ms = laststride(&gm);
+        for (int64_t i = 0; i < n; ++i) {
+            const float av = L.at(x, r, i), sh = (L.at(s, r, i) / rs) * k;
+            const float u = ldt(&tg, gb + i * gs) * (sh - av) + ldt(&gm, mb + i * ms) * ldt(&d, db + i * ds);
+            stt(&y, L.off(y, r, i), u == 0.0f ? av : av + u);
+        }
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(ds41_loop_cd) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    const float eps = p_f32(a, "eps", 0), om = p_f32(a, "omega", 0);
+    if (L.n <= 0 || L.hc < 1 || !std::isfinite(eps) || eps <= 0.0f || !std::isfinite(om))
+        return RAD_E_SHAPE;
+    const auto &s = a->t[0], &ref = a->t[1], &y = a->t[2];
+    if (s.rank != 2 || s.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = s.shape[0], R = M * L.hc, n = L.n;
+    if (!matrix(s, M, L.hc * n) || !matrix(ref, M, L.hc * n) || !matrix(y, M, L.hc * n))
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(R * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < R; ++r) {
+        if (om == 0.0f) {
+            for (int64_t i = 0; i < n; ++i) stt(&y, L.off(y, r, i), L.at(s, r, i));
+            continue;
+        }
+        const float rs = L.rms(s, r, eps);
+        float ss = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const float sv = L.at(s, r, i), p = sv + om * (sv - L.at(ref, r, i));
+            ss += p * p;
+        }
+        const float k = rs / std::sqrt(ss / (float)n + eps);
+        for (int64_t i = 0; i < n; ++i) {
+            const float sv = L.at(s, r, i), p = sv + om * (sv - L.at(ref, r, i));
+            stt(&y, L.off(y, r, i), p * k);
+        }
+    }
+    return RAD_OK;
+}
+
 AVX_KERNEL(kda_update) {
     if (!a || a->n_t < 13) return RAD_E_INVAL;
     for (int i = 0; i < 10; ++i)

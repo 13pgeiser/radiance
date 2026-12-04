@@ -35,6 +35,9 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `mhc_collapse_rmsnorm` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `h`, `pre` → `x`; `w`w → `y` (device-only: mhc_collapse then rmsnorm, x rounded before the norm reads it) |
 | `mhc_post_collapse_rmsnorm` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`, `h`, `post`, `comb` → `out`; `pre` → `xc`; `w`w → `y` (device-only: mhc_post, mhc_collapse over out, rmsnorm over xc; each rounded before the next reads it; out must not alias h) |
 | `mhc_head` | `M`(range) `n` `hc` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x` |
+| `ds41_loop_entry_prep` | `M`(range) `n` `hc` `eps`:f64 `dtype` | `a`, `s` → `pair`, `stats` (a row a (token, stream): pair [M*hc, 2n] = [s/rms(s), a/rms(a)], stats f32 [M*hc, 3] = rms(a), rms(s), rms(ns)) |
+| `ds41_loop_entry_mix` | `M`(range) `n` `hc` `dtype` | `a`, `s`, `delta`, `tanh_gs`w, `gm`w, `stats` → `out` (a + tanh_gs*(s_hat - a) + gm*delta; zero gates give a bit for bit) |
+| `ds41_loop_cd` | `M`(range) `n` `hc` `eps`:f64 `omega`:f64 `dtype` | `s`, `ref` → `out` (pushed = s + omega(s - ref), out = pushed*rms(s)/rms(pushed); omega 0 copies s) |
 | `hc_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`, `w`w, `mix_down`w, `mix_up`w, `inject_w`w? → `x`, `inj`?, `q`?, `scale`?, `rq`?, `rscale`? |
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `hc_project` | `M`(range) `n` `hc` `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
@@ -136,6 +139,8 @@ Dense, quantised, trellis (`exl3i`), GGML and batched matrix multiplications.
 | `lora_shrink` | `M`(range) `K` `R` `S` `group`/opt `dtype` | `a`, `a_scale`?, `slot`, `lora_a` → `t` |
 | `lora_expand` | `M`(range) `N` `R` `S` `dtype` | `t`, `slot`, `lora_b`, `scale`, `y`:inout |
 | `lora_expand_mm` | `M`(range) `N` `R` `S` `dtype` | `t`, `slot`, `lora_b`, `scale`, `y`:inout |
+| `lora_shrink_w` | `M`(range) `K` `R` `S` `group`/opt `dtype` | `a`, `a_scale`?, `slot`, `lora_a`w → `t` (lora_shrink over a weight the model declares, [S*R, K]) |
+| `lora_expand_w` | `M`(range) `N` `R` `S` `dtype` | `t`, `slot`, `lora_b`w, `scale`, `y`:inout (lora_expand over a weight the model declares, [S*N, R]) |
 | `kv_len_trim` | `trim` `max_seqs` | `seqused`, `tail` → `out` |
 | `prefetch` | `bytes` `blocks`/opt | `w`w |
 

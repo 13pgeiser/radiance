@@ -192,6 +192,8 @@ set(R4D_UNITS
   "r4d_keyed|"
   # DeepSeek-V4.1-Flash: the elementwise and small ops, and the sparse attention and its indexer.
   "r4d_ds41_elem|"
+  # Looped depth's Entry and LoopCD (docs/LOOPED-DEPTH.md).
+  "r4d_ds41_loop|"
   "r4d_ds41_sparse|"
   # gemm_nt_ggml / logits_gemm_ggml's decode band in the multi-row form (every weight block dequantised once for
   # all the call's rows, the stock kernel's bits), taken at the shapes of the measured table where it is faster.
