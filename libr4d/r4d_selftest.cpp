@@ -3436,7 +3436,7 @@ static void scatter_protect_at(const RadKernelInfo* rs, int64_t M, int64_t nl, i
  * elsewhere. r4d_moe_gather_pin_form pins each (1 column per thread, 2 wave per token), and every
  * form must write the column-per-thread bytes: with and without the shared arm, under both gates,
  * with dropped slots, at a width ending inside a column group, and at Qwen3.8-Flash-Next's
- * 2048-token chunk on a rank of four (also timed). A decode step (under the cap), a top_k past the
+ * 2048-token chunk on a rank of four and Qwen4-35B-A3B's (both also timed). A decode step (under the cap), a top_k past the
  * wide form's registers, and a width not tiled by sixteen-byte pieces must refuse the wide pin.
  * `wide` says whether the shape takes the wide form. */
 struct MoeGatherShape { int64_t M, n, k; const char* act; bool wide; };
@@ -3601,6 +3601,7 @@ static void moe_gather_case(const Plugin& pl) {
         {  100,  512, 20, "sigmoid", false },   /* top_k past the wide form's registers */
         {  100,  260, 10, nullptr,   false },   /* a width sixteen-byte pieces do not tile */
         { 2048, 2560, 10, "sigmoid", true  },   /* Qwen3.8-Flash-Next's chunk, timed */
+        { 2048, 2048,  8, "sigmoid", true  },   /* Qwen4-35B-A3B's chunk, timed */
     };
     for (const MoeGatherShape& sh : kSh) moe_gather_at(pl, r, sh);
     // HYV3's TP1 shared combine is the unity-gate form. Preserve the routed BF16 narrow
