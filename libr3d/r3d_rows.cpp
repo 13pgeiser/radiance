@@ -1478,6 +1478,12 @@ int r3dh_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream);
 extern "C" int r3d_fuse_ar_rmsnorm_quant_fp8(const RadParam*, int, uint64_t, int, RadFuseStep*);
 extern "C" int r3d_fuse_ar_gather_hc_write(const RadParam*, int, uint64_t, int, RadFuseStep*);
 
+/* 137: R3D_T137 puts the native M<=16 row (§ PATHS.md #37) in front of libhalo's three copies so the
+ * tuner and the cache can reach its `impl` axis; unset, the table is what it always was. Read once. */
+static int t137_native_prio() {
+    static const bool on = [] { const char* e = std::getenv("R3D_T137"); return e && *e && *e != '0'; }();
+    return on ? R3D_PRIO_GEMM_M16 + 16 : R3D_PRIO_GEMM_M16;
+}
 /* Compact row-definition macros (100% identical RadKernelInfo expansion). */
 #define D_0 "any payload -- the bytes are moved, never summed, so the (u32 id, f32 logit) pairs the vocab-parallel sampler gathers survive intact"
 #define D_1 "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)"
@@ -1686,7 +1692,7 @@ ROW_DEV("gemm_nt_bf16_m16", "gemm_nt", "gemm",
     "a[M,K] @ b[N,K]^T for the decode and verify heights, f32 accumulate, one narrowing at the store",
     "M <= 16; a wave a run of N columns, one output element a lane, k ascending in pairs; split-K over scratch with the partials reduced in split order; a ragged K runs the scalar tail at sk=1",
     "bf16 a, b and y, fp32 accumulation; the pair is folded into the accumulator by one rounding, so about 0.3% of a long-K output lands one bf16 store ulp from the reference's, and no output is further. bf16 reaches the dot as f16, exact over f16's normal range, which every checkpoint's weights and activations live inside",
-    R3D_PRIO_GEMM_M16, cGemmM16, tGemmM16, NELEM(tGemmM16), gemm_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_bf16_m16, [](const RadArgs* a) -> int64_t { return gemm_scratch(a->p, a->n_p); }, nullptr, nullptr, r3d_shape_gemm_nt),
+    t137_native_prio(), cGemmM16, tGemmM16, NELEM(tGemmM16), gemm_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_bf16_m16, [](const RadArgs* a) -> int64_t { return gemm_scratch(a->p, a->n_p); }, nullptr, nullptr, r3d_shape_gemm_nt),
 
 /* ------------------------------------------------------------------ r3d_gemm_f16_nt_m16.hip
  *
