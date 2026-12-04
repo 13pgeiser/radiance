@@ -827,6 +827,7 @@ int operands(const RadArgs* a, Operands* g) {
 
 Ctx ctx_of(const Operands& g) {
     static const bool self_cont_on = [] { const char* p = std::getenv("R3D_T104"); return p && p[0] == '1'; }();
+    static const bool wide_cont_on = [] { const char* p = std::getenv("R3D_T64B"); return p && p[0] == '1'; }();
     Ctx c{};
     c.W = (const uint8_t*)g.b->data;
     c.S = (const uint8_t*)g.bs->data;
@@ -834,6 +835,7 @@ Ctx ctx_of(const Operands& g) {
     c.nkb = (uint32_t)g.nkb;
     const Form f = form(g.word);
     c.run_tiles = is_trellis(f.kind) ? (1u << f.lrun) / 16u : 1u;
+    c.wide_cont = wide_cont_on && is_trellis(f.kind) ? 1u : 0u;
     c.self_cont = self_cont_on && is_trellis(f.kind) && c.run_tiles == 1u ? 1u : 0u;
     return c;
 }

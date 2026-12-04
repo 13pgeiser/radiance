@@ -53,6 +53,7 @@ struct Ctx {
     bool saddr = false;     /* R3D_T109: unit loads take an SGPR base + a 32-bit VGPR offset */
     bool prio = false;      /* R3D_T117: the GEMV brackets its load issue in s_setprio 1/0 */
     bool nt = false;        /* R3D_T108: the GEMV streams its weight units once (slc dlc) */
+    uint32_t wide_cont = 0;      /* R3D_T64B: the continuation dwords arrive as one wide segment load of the neighbour tile */
     uint32_t self_cont = 0;      /* 1: the run is one 16-row tile, so a column's continuation is in the lane's own segment (R3D_T104) */
 };
 
@@ -371,6 +372,16 @@ struct Dec {
                  * lane's own segment this fetch has just loaded (load_dw zeroes d when !live). */
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e) r.p[e] = r.d[pdw(e)];
+            } else if (!F::LM && c.wide_cont != 0u) {
+                /* R3D_T64B: the neighbour tile's lane segment as one load_dw<ND>. Keep the whole segment load:
+                 * with four dwords used, the compiler narrows it back to b32 loads otherwise. */
+                const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
+                uint32_t t[ND];
+                load_dw<ND>(t, c.W + ((size_t)rp * c.nkb + kb) * ub + (size_t)lane * (LANE_BITS / 8u), live);
+#pragma unroll
+                for (uint32_t i = 0; i < ND; ++i) asm volatile("" : "+v"(t[i]));
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = t[pdw(e)];
             } else {
                 const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
                 const uint8_t* nbr = c.W + ((size_t)rp * c.nkb + kb) * ub;
