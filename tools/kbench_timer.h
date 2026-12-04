@@ -68,6 +68,7 @@ struct TimedCase {
     std::vector<TimedOperand> opd;
     void*   scratch = nullptr;
     int64_t scratch_bytes = 0;
+    void*   instance = nullptr;   /* R3D_T168: the row's per-instance state (init's out); null = today's path */
     /* Device allocations (rad_dev_alloc, RAD_MEM_DEVICE) the timer frees once the case is timed. */
     std::vector<void*> frees;
     int64_t held = 0;                /* their bytes, against the timer's budget */

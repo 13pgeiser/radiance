@@ -208,6 +208,35 @@ BenchInfo finish_timing(kb::DeviceTimer* timer, std::vector<Row>& rows, int64_t 
     return b;
 }
 
+/* R3D_T168=1: a timed case carries the per-instance state the engine would give its row, so
+ * rad-kbench times the form that serves (a rope row reads its cached ladder; a row that refuses
+ * without state, e.g. the fused router, <r3d_router_gemm_scatter.hip:602>, is timed at all).
+ * Unset or 0: exactly the old path (no init, a.instance null). */
+static bool bench_instance_on() {
+    static const bool on = [] {
+        const char* p = std::getenv("R3D_T168");
+        return p && p[0] != '\0' && std::strcmp(p, "0") != 0;
+    }();
+    return on;
+}
+static std::vector<std::pair<RadFiniFn, void*>>& bench_instances() {
+    static std::vector<std::pair<RadFiniFn, void*>> v;
+    return v;
+}
+/* The row's instance as the engine sets it up (one rank); null when the switch is off, the row has
+ * no init/fini, or init refuses (a refused or empty instance leaves today's path). */
+static void* bench_instance(const RadKernelInfo* k, const RadParam* p, int n_p) {
+    if (!bench_instance_on() || !k || !k->init || !k->fini) return nullptr;
+    void* inst = nullptr;
+    if (k->init(p, n_p, 0, 1, &inst) != RAD_OK || !inst) return nullptr;
+    bench_instances().emplace_back(k->fini, inst);
+    return inst;
+}
+static void bench_instances_fini() {
+    for (auto& e : bench_instances()) e.first(e.second);
+    bench_instances().clear();
+}
+
 /* The census of each kernel library, read from the registry rather than the run (see LibRow), so
  * it also covers a library that serves nothing in this container. */
 std::vector<LibRow> census(const Registry& reg, const std::string& ref_name) {
@@ -1864,6 +1893,7 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             }
             tc.opd.push_back(std::move(d));
         }
+        tc.instance = bench_instance(row->info, g.params(), g.n_params());
         timing_id = handover_to_timer(std::move(tc), dom, stream, dev, scr, host_scratch,
                                       o_.timer, &ph_, timer_, &host_case, &host_timed);
     }
@@ -2161,6 +2191,7 @@ int Replay::finish() {
     BenchInfo bench;
     if (o_.bench)
         bench = finish_timing(timer_.get(), rows_, host_footprint_, o_.timer.footprint >= 0);
+    bench_instances_fini();
     timer_.reset();
     for (auto& [k2, d] : dcache_) if (d.base) rad_dev_free(d.base, RAD_MEM_DEVICE);
     dcache_.clear();
@@ -3543,6 +3574,7 @@ int main(int argc, char** argv) {
                         }
                         tc.opd.push_back(std::move(d));
                     }
+                    tc.instance = bench_instance(r.row->info, g.params(), g.n_params());
                     timing_id = handover_to_timer(std::move(tc), dom, stream, dev, dev_scratch,
                                                   scratch_a, topts, &ph, timer, &host_case,
                                                   &host_pending);
@@ -3778,6 +3810,7 @@ int main(int argc, char** argv) {
     BenchInfo binfo;
     if (bench)
         binfo = finish_timing(timer.get(), report_rows, host_footprint, topts.footprint >= 0);
+    bench_instances_fini();
     timer.reset();
     print_summary(st, timing_only, nm);
     print_row_coverage(census(reg, ref_name), report_rows);

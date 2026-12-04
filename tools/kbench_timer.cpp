@@ -106,6 +106,7 @@ RadArgs args_of(const TimedCase& c, std::vector<RadTensor>& t) {
     a.scratch_bytes = c.scratch_bytes;
     a.rank = 0;
     a.world_size = 1;
+    a.instance = c.instance;   /* R3D_T168 */
     return a;
 }
 
