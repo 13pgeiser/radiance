@@ -2206,8 +2206,14 @@ int Engine::plan() {
                     entry, ng, TierExec::sizes(entry, ctx, bs, cfg_.handoff_pool_mib > 0));
                 f.staging += tier;
                 lazy += tier;
-                if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0)
+                if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0) {
                     f.staging += cfg_.handoff_p2p_mib << 20;
+                    if (cfg_.handoff_p2p_mib >= 16 && probe.checkpoint_bytes() > 0) {
+                        const int64_t sb = probe.checkpoint_bytes();
+                        const int64_t nsnap = std::min<int64_t>(4, std::max<int64_t>(2, (128LL << 20) / sb));
+                        f.staging += nsnap * sb;
+                    }
+                }
             }
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
@@ -5665,6 +5671,35 @@ int Engine::configure_kv() {
                             const bool stream_ok = p2p->capacity_slots() >= 2;
                             if (stream_ok)
                                 p2p_stream_sink_ = std::make_shared<P2PStreamSink>([this] { sched_.wake(); });
+                            if (cfg_.handoff_p2p_mib >= 16 && parcel_layout_.snap_bytes > 0) {
+                                std::vector<int64_t> rk_ck(ranks_.size(), 0);
+                                std::vector<RadStream> rk_st(ranks_.size(), nullptr);
+                                int64_t max_ck = 0;
+                                for (size_t i = 0; i < ranks_.size(); ++i) {
+                                    rk_ck[i] = ranks_[i]->kv.checkpoint_bytes();
+                                    rk_st[i] = ranks_[i]->ctx.stream();
+                                    if (rk_ck[i] > max_ck) max_ck = rk_ck[i];
+                                }
+                                if (max_ck > 0) {
+                                    int64_t want_snaps = std::min<int64_t>(
+                                        4, std::max<int64_t>(2, (128LL << 20) / max_ck));
+                                    int ss = p2p->open_snaps(rk_ck, want_snaps, rk_st);
+                                    if (ss == RAD_E_NOMEM && want_snaps > 1)
+                                        ss = p2p->open_snaps(rk_ck, 1, rk_st);
+                                    if (ss == RAD_OK) {
+                                        RAD_INFO("handoff: P2P VRAM snapshot staging opened on "
+                                                 "decode card(s) -- %s a card (%lld slot(s) of %s "
+                                                 "a rank; direct GPU-to-GPU GDN/window handoff)",
+                                                 humanb(p2p->snap_bytes_per_card()).c_str(),
+                                                 (long long)p2p->capacity_snaps(),
+                                                 humanb(rk_ck[0]).c_str());
+                                    } else {
+                                        RAD_WARN("handoff: could not open P2P VRAM snapshot "
+                                                 "staging (%s); snapshots will cross via host RAM",
+                                                 rad_strerror(ss));
+                                    }
+                                }
+                            }
                             parcel_layout_.p2p_arena = p2p;
                             parcel_layout_.p2p_stream_sink = p2p_stream_sink_;
                             RAD_INFO("handoff: P2P VRAM staging opened on decode card(s) -- %s a "

@@ -1,5 +1,6 @@
 /* kv.cpp -- see kv.h. */
 #include "mem/kv.h"
+#include "mem/parcel.h"
 
 #include "kvstream/carve.h"
 #include "kvstream/plan.h"
@@ -1780,6 +1781,209 @@ int KVManager::checkpoint_save_to(const int32_t* state_slots, int n_slots, void*
     if (!slot_base || checkpoint_bytes_ <= 0) return RAD_E_INVAL;
     return checkpoint_copy_at((char*)slot_base + ck_rank_off_, state_slots, n_slots, -1,
                               /*save=*/true, s, win);
+}
+
+int KVManager::checkpoint_save_to_raw(const int32_t* state_slots, int n_slots, void* dst,
+                                      RadStream s, const std::vector<int32_t>* win) {
+    if (!dst || checkpoint_bytes_ <= 0) return RAD_E_INVAL;
+    return checkpoint_copy_at((char*)dst, state_slots, n_slots, -1, /*save=*/true, s, win);
+}
+
+int KVManager::checkpoint_restore_from_raw(const int32_t* state_slots, int n_slots, const void* src,
+                                           RadStream s, const std::vector<int32_t>* win) {
+    if (!src || checkpoint_bytes_ <= 0) return RAD_E_INVAL;
+    return checkpoint_copy_at(const_cast<char*>((const char*)src), state_slots, n_slots, -1,
+                              /*save=*/false, s, win);
+}
+
+int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_slots,
+                                             int32_t pre_rank, const ParcelLayout& pre,
+                                             const ParcelLayout& dec, const P2PParcelArena& p2p,
+                                             int32_t p2p_snap_slot, RadStream s,
+                                             const std::vector<int32_t>* win) {
+    if (!state_slots || n_slots < (int)plans_.size() || !p2p.snaps_enabled() ||
+        p2p_snap_slot < 0 || pre_rank < 0 || pre_rank >= pre.tp || !pre.can_slice_to(dec) ||
+        p2p.tp() != dec.tp)
+        return RAD_E_INVAL;
+    const bool same_tp = (pre.tp == dec.tp);
+    if (!same_tp && pre_rank != 0) return RAD_E_INVAL;
+
+    size_t gi = 0;
+    /* Pass 1: stateful groups (RAD_KV_LINEAR, RAD_KV_CONV) in plans_ order. */
+    for (size_t g = 0; g < plans_.size(); ++g) {
+        const KVGroupPlan& p = plans_[g];
+        if (!p.stateful()) continue;
+        if (gi >= dec.snap_groups.size()) return RAD_E_STATE;
+        const ParcelLayout::SnapGroup& pg = pre.snap_groups[gi];
+        const ParcelLayout::SnapGroup& dg = dec.snap_groups[gi];
+        ++gi;
+
+        const int32_t slot = state_slots[g];
+        if (slot < 0) return RAD_E_STATE;
+        char* st = (char*)state_ptr((int32_t)g, 0, slot);
+        if (!st || p.n_layers <= 0) return RAD_E_STATE;
+        const int64_t nl = p.n_layers;
+        const int64_t spitch = p.layer_stride();
+
+        if (dg.kind == RAD_KV_CONV) {
+            const int64_t pre_cb = pg.conv_slots * pg.elem_bytes;
+            const int64_t dec_cb = dg.conv_slots * dg.elem_bytes;
+            const int64_t pad_cb = dec_cb - pre_cb;
+            if (same_tp) {
+                char* dst = (char*)p2p.snap_at(pre_rank, p2p_snap_slot);
+                if (!dst) return RAD_E_INVAL;
+                dst += dg.rank_off[(size_t)pre_rank];
+                const int64_t pb = pg.rank_layer_bytes[(size_t)pre_rank];
+                const int64_t db = dg.rank_layer_bytes[(size_t)pre_rank];
+                const int64_t nch = pb / pre_cb;
+                if (pad_cb == 0) {
+                    const int cs = rad_memcpy_2d_async(dst, db, st, spitch, db, nl, s);
+                    if (cs < 0) return cs;
+                } else {
+                    for (int64_t l = 0; l < nl; ++l) {
+                        const int cs = rad_memcpy_2d_async(dst + l * db, dec_cb,
+                                                           st + l * spitch, pre_cb,
+                                                           pre_cb, nch, s);
+                        if (cs < 0) return cs;
+                    }
+                }
+            } else {
+                const int64_t pre_ch = pg.total_layer_bytes / pre_cb;
+                for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                    char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
+                    if (!dst) return RAD_E_INVAL;
+                    dst += dg.rank_off[(size_t)dr];
+                    const int64_t db = dg.rank_layer_bytes[(size_t)dr];
+                    if (dg.replicated) {
+                        if (pad_cb == 0) {
+                            const int cs = rad_memcpy_2d_async(dst, db, st, spitch, db, nl, s);
+                            if (cs < 0) return cs;
+                        } else {
+                            for (int64_t l = 0; l < nl; ++l) {
+                                const int cs = rad_memcpy_2d_async(dst + l * db, dec_cb,
+                                                                   st + l * spitch, pre_cb,
+                                                                   pre_cb, pre_ch, s);
+                                if (cs < 0) return cs;
+                            }
+                        }
+                    } else if (pad_cb == 0) {
+                        int64_t part_base = 0;
+                        int64_t dst_ch = 0;
+                        for (int64_t c_p : dg.conv_parts) {
+                            const int64_t src_ch = part_base + (int64_t)dr * c_p;
+                            const int cs = rad_memcpy_2d_async(dst + dst_ch * dec_cb, db,
+                                                               st + src_ch * pre_cb, spitch,
+                                                               c_p * pre_cb, nl, s);
+                            if (cs < 0) return cs;
+                            part_base += (int64_t)dec.tp * c_p;
+                            dst_ch += c_p;
+                        }
+                    } else {
+                        for (int64_t l = 0; l < nl; ++l) {
+                            char* sl = st + l * spitch;
+                            char* dl = dst + l * db;
+                            int64_t part_base = 0;
+                            int64_t dst_ch = 0;
+                            for (int64_t c_p : dg.conv_parts) {
+                                const int64_t src_ch = part_base + (int64_t)dr * c_p;
+                                const int cs = rad_memcpy_2d_async(dl + dst_ch * dec_cb, dec_cb,
+                                                                   sl + src_ch * pre_cb, pre_cb,
+                                                                   pre_cb, c_p, s);
+                                if (cs < 0) return cs;
+                                part_base += (int64_t)dec.tp * c_p;
+                                dst_ch += c_p;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            /* RAD_KV_LINEAR */
+            if (same_tp) {
+                char* dst = (char*)p2p.snap_at(pre_rank, p2p_snap_slot);
+                if (!dst) return RAD_E_INVAL;
+                dst += dg.rank_off[(size_t)pre_rank];
+                const int64_t db = dg.rank_layer_bytes[(size_t)pre_rank];
+                if (db > 0) {
+                    const int cs = rad_memcpy_2d_async(dst, db, st, spitch, db, nl, s);
+                    if (cs < 0) return cs;
+                }
+            } else {
+                const int64_t pb = pg.total_layer_bytes;
+                int64_t sum = 0;
+                for (int32_t dr = 0; dr < dec.tp; ++dr) sum += dg.rank_layer_bytes[(size_t)dr];
+                const bool is_rep = (sum != pb);
+                int64_t slice_off = 0;
+                for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                    char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
+                    if (!dst) return RAD_E_INVAL;
+                    dst += dg.rank_off[(size_t)dr];
+                    const int64_t db = dg.rank_layer_bytes[(size_t)dr];
+                    const int64_t ro = is_rep ? 0 : slice_off;
+                    if (db > 0) {
+                        const int cs = rad_memcpy_2d_async(dst, db, st + ro, spitch, db, nl, s);
+                        if (cs < 0) return cs;
+                    }
+                    if (!is_rep) slice_off += db;
+                }
+            }
+        }
+    }
+
+    /* Pass 2: window-snapshot groups (RAD_KV_WINDOW) in plans_ order. */
+    if (window_ck_bytes_ > 0) {
+        if (!win) return RAD_E_INVAL;
+        size_t wi = 0;
+        for (size_t g = 0; g < plans_.size(); ++g) {
+            const KVGroupPlan& p = plans_[g];
+            if (!p.win_snap) continue;
+            const size_t row0 = wi;
+            wi += (size_t)p.window_blocks;
+            if (p.zero || p.n_layers <= 0) continue;
+            if (gi >= dec.snap_groups.size() || wi > win->size() || !p.base) return RAD_E_STATE;
+            const ParcelLayout::SnapGroup& dg = dec.snap_groups[gi];
+            ++gi;
+            const int64_t lb = p.layer_bytes_per_block();
+            const int64_t nl = p.n_layers;
+            const int64_t spitch = p.layer_stride();
+            if (same_tp) {
+                char* dst = (char*)p2p.snap_at(pre_rank, p2p_snap_slot);
+                if (!dst) return RAD_E_INVAL;
+                dst += dg.rank_off[(size_t)pre_rank];
+                const int64_t db = dg.rank_layer_bytes[(size_t)pre_rank];
+                for (int64_t j = 0; j < p.window_blocks; ++j) {
+                    const int32_t b = (*win)[row0 + (size_t)j];
+                    if (b < 0) continue;
+                    if (b >= p.n_blocks) return RAD_E_STATE;
+                    const char* dev = (const char*)p.base + (int64_t)b * lb;
+                    const int cs = rad_memcpy_2d_async(dst + j * nl * db, db, dev, spitch, db, nl, s);
+                    if (cs < 0) return cs;
+                }
+            } else {
+                int64_t slice_off = 0;
+                for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                    char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
+                    if (!dst) return RAD_E_INVAL;
+                    dst += dg.rank_off[(size_t)dr];
+                    const int64_t db = dg.rank_layer_bytes[(size_t)dr];
+                    const int64_t ro = dg.replicated ? 0 : slice_off;
+                    if (db > 0) {
+                        for (int64_t j = 0; j < p.window_blocks; ++j) {
+                            const int32_t b = (*win)[row0 + (size_t)j];
+                            if (b < 0) continue;
+                            if (b >= p.n_blocks) return RAD_E_STATE;
+                            const char* dev = (const char*)p.base + (int64_t)b * lb;
+                            const int cs = rad_memcpy_2d_async(dst + j * nl * db, db,
+                                                               dev + ro, spitch, db, nl, s);
+                            if (cs < 0) return cs;
+                        }
+                    }
+                    if (!dg.replicated) slice_off += db;
+                }
+            }
+        }
+    }
+    return RAD_OK;
 }
 
 int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots,

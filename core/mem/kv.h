@@ -33,6 +33,9 @@
 
 namespace rad {
 
+struct ParcelLayout;
+class P2PParcelArena;
+
 /* ------------------------------------------------------------------ group sizing */
 /* Layer bundling compared with vLLM. vLLM splits a hybrid model's layers into equal-sized groups
  * and pads each bundle to a multiple of that size with real memory: on a 48 linear / 16 full /
@@ -641,6 +644,19 @@ public:
      * store whole, so the bytes need no second form. */
     int checkpoint_save_to(const int32_t* state_slots, int n_slots, void* slot_base, RadStream s,
                            const std::vector<int32_t>* win = nullptr);
+    /* Direct raw save/restore for a single rank's checkpoint shard (no ck_rank_off_ added), used
+     * for direct GPU-to-GPU P2P VRAM snapshot handoff and local HBM restore. */
+    int checkpoint_save_to_raw(const int32_t* state_slots, int n_slots, void* dst, RadStream s,
+                               const std::vector<int32_t>* win = nullptr);
+    int checkpoint_restore_from_raw(const int32_t* state_slots, int n_slots, const void* src,
+                                    RadStream s, const std::vector<int32_t>* win = nullptr);
+    /* Push this prefill rank's recurrent/conv/window state directly into decode VRAM P2P snapshot
+     * slab(s), handling both same-TP (including wider decode conv lookahead slots) and TP=1 -> TP=W
+     * asymmetric slicing with zero host RAM bounce. */
+    int checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_slots, int32_t pre_rank,
+                                      const ParcelLayout& pre, const ParcelLayout& dec,
+                                      const P2PParcelArena& p2p, int32_t p2p_snap_slot,
+                                      RadStream s, const std::vector<int32_t>* win = nullptr);
     int64_t checkpoint_rank_off() const { return ck_rank_off_; }
 
     /* ---------------- the checkpoint stage ----------------

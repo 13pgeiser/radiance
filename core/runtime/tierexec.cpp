@@ -844,6 +844,16 @@ int TierExec::release_jobs(std::vector<TierJob>& jobs, const std::vector<char>& 
     return RAD_OK;
 }
 
+int TierExec::copy_d2h_async(void* host_dst, const void* dev_src, int64_t bytes, RadEvent done_ev) {
+    if (!enabled_ || !host_dst || !dev_src || bytes <= 0 || !done_ev) return RAD_E_INVAL;
+    TIER_TRY(rad_dev_set(device_), "selecting the rank device");
+    TIER_TRY(device_init(), "building the transfer staging");
+    rad_dev_host_wrote();
+    TIER_TRY(rad_memcpy_async(host_dst, dev_src, bytes, stream_), "persisting P2P snapshot to host");
+    TIER_TRY(rad_event_record(done_ev, stream_), "marking P2P snapshot persistence");
+    return RAD_OK;
+}
+
 bool TierExec::plan_promote(const BlockHash& key, TierJob* out) {
     if (!enabled_ || !leader_) return false;
     return tiers_->plan_promote(key, out);

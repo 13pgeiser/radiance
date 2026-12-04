@@ -9715,3 +9715,194 @@ TEST(p2p_stream_sink_and_bounded_streaming_parcel) {
     CHECK_EQ(pool->stats().in_use_bytes, 0);
     CHECK_EQ(pool->stats().parcels, 0);
 }
+
+TEST(p2p_snapshot_ring_and_sliced_save_restore) {
+    /* Verify P2PParcelArena snapshot slab lifecycle + KVManager direct P2P snapshot push/restore
+     * matches CPU slice_parcel_snapshot byte-for-byte across TP=1 -> TP=2 (linear + stacked
+     * [Q|K|V] conv with wider decode conv_slots zero-padding). */
+    RadStream st = nullptr;
+    REQUIRE_OK(rad_stream_create(&st, 0));
+
+    /* Build TP=1 prefill KVManager: 1 linear group (2 layers, 4 heads, 4x4 f32 = 256 B/layer)
+     * and 1 conv group (2 layers, [Q=4, K=4, V=8] = 16 ch, conv_width=4 -> 3 slots, f32 = 192 B/layer). */
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(null_group());
+    {
+        KVGroupInfo k;
+        k.name = "lin";
+        k.decl.kind = RAD_KV_LINEAR;
+        k.decl.dtype = RAD_F32;
+        k.decl.n_head_kv = 4;
+        k.decl.state_dim[0] = 4;
+        k.decl.state_dim[1] = 4;
+        k.layers = { 0, 1 };
+        groups.push_back(k);
+    }
+    {
+        KVGroupInfo k;
+        k.name = "conv";
+        k.decl.kind = RAD_KV_CONV;
+        k.decl.dtype = RAD_F32;
+        k.decl.n_head_kv = 16;   /* total channels: Q=4, K=4, V=8 */
+        k.decl.head_dim = 1;
+        k.decl.conv_width = 4;   /* conv_width = 4 -> conv_slots = 3 */
+        k.layers = { 0, 1 };
+        groups.push_back(k);
+    }
+    const int32_t id_lin = 1;
+    const int32_t id_conv = 2;
+    Config cfg = small_config();
+    cfg.max_seqs = 2;
+    cfg.max_ctx = 64;
+    cfg.n_spec = 0;
+    Pools pools;
+    REQUIRE_OK(configure_pools(pools, cfg));
+    KVManager pre_kv;
+    REQUIRE_OK(pre_kv.configure(groups, cfg, pools.kv()));
+    REQUIRE_OK(pre_kv.add_sequence(1));
+    REQUIRE_OK(pre_kv.ensure(1, 16));
+
+    /* Fill deterministic non-zero bytes into rank 0 prefill linear & conv state slots. */
+    std::vector<int32_t> slots(pre_kv.plans().size(), -1);
+    slots[(size_t)id_lin]  = pre_kv.state_slot(1, id_lin);
+    slots[(size_t)id_conv] = pre_kv.state_slot(1, id_conv);
+    REQUIRE(slots[(size_t)id_lin] >= 0 && slots[(size_t)id_conv] >= 0);
+
+    const KVGroupPlan* pl_lin  = pre_kv.plan(id_lin);
+    const KVGroupPlan* pl_conv = pre_kv.plan(id_conv);
+    const int64_t pre_lin_lb  = pl_lin->layer_bytes_per_state();   /* 256 */
+    const int64_t pre_conv_lb = pl_conv->layer_bytes_per_state();  /* 16 * 3 * 4 = 192 */
+    CHECK_EQ(pre_lin_lb, 256ll);
+    CHECK_EQ(pre_conv_lb, 192ll);
+
+    std::vector<uint8_t> lin_src((size_t)(2 * pre_lin_lb));
+    for (size_t i = 0; i < lin_src.size(); ++i) lin_src[i] = (uint8_t)(0x21 + (i * 7) % 211);
+    std::vector<uint8_t> conv_src((size_t)(2 * pre_conv_lb));
+    for (size_t i = 0; i < conv_src.size(); ++i) conv_src[i] = (uint8_t)(0x53 + (i * 11) % 197);
+    for (int l = 0; l < 2; ++l) {
+        REQUIRE_OK(rad_memcpy_async(pre_kv.state_ptr(id_lin, l, slots[(size_t)id_lin]),
+                                    lin_src.data() + l * pre_lin_lb, pre_lin_lb, st));
+        REQUIRE_OK(rad_memcpy_async(pre_kv.state_ptr(id_conv, l, slots[(size_t)id_conv]),
+                                    conv_src.data() + l * pre_conv_lb, pre_conv_lb, st));
+    }
+    REQUIRE_OK(rad_stream_sync(st));
+
+    /* Build TP=1 -> TP=2 ParcelLayouts (decode has wider conv_slots=5 via n_spec=2). */
+    const int64_t dec_lin_lb  = 128;              /* 2 heads * 4 * 4 * 4 */
+    const int64_t dec_conv_lb = 8 * 5 * 4;        /* (2+2+4)=8 ch * 5 slots * 4 B = 160 */
+    const int64_t pre_snap_b  = 2 * pre_lin_lb + 2 * pre_conv_lb;
+    const int64_t dec_rk_b    = 2 * dec_lin_lb + 2 * dec_conv_lb;
+
+    ParcelLayout pre;
+    pre.tp = 1;
+    pre.slot_bytes = 512;
+    pre.block_tokens = 16;
+    pre.snap_bytes = pre_snap_b;
+    pre.rank_ck_off = { 0 };
+    pre.sig = 0x11;
+    pre.base_sig = 0x22;
+    pre.container_sig = 0x33;
+    {
+        ParcelLayout::SnapGroup sg;
+        sg.kind = RAD_KV_LINEAR;
+        sg.n_layers = 2;
+        sg.total_layer_bytes = pre_lin_lb;
+        sg.rank_off = { 0 };
+        sg.rank_layer_bytes = { pre_lin_lb };
+        pre.snap_groups.push_back(sg);
+
+        ParcelLayout::SnapGroup cg;
+        cg.kind = RAD_KV_CONV;
+        cg.n_layers = 2;
+        cg.conv_width = 4;
+        cg.conv_slots = 3;
+        cg.elem_bytes = 4;
+        cg.total_layer_bytes = pre_conv_lb;
+        cg.rank_off = { 2 * pre_lin_lb };
+        cg.rank_layer_bytes = { pre_conv_lb };
+        pre.snap_groups.push_back(cg);
+    }
+
+    ParcelLayout dec = pre;
+    dec.tp = 2;
+    dec.snap_bytes = 2 * dec_rk_b;
+    dec.rank_ck_off = { 0, dec_rk_b };
+    dec.snap_groups[0].rank_off = { 0, 0 };
+    dec.snap_groups[0].rank_layer_bytes = { dec_lin_lb, dec_lin_lb };
+    dec.snap_groups[1].conv_slots = 5;
+    dec.snap_groups[1].conv_parts = { 2, 2, 4 };
+    dec.snap_groups[1].rank_off = { 2 * dec_lin_lb, 2 * dec_lin_lb };
+    dec.snap_groups[1].rank_layer_bytes = { dec_conv_lb, dec_conv_lb };
+    REQUIRE(pre.can_slice_to(dec));
+
+    /* Reference CPU host snapshot via checkpoint_save_to_raw + slice_parcel_snapshot. */
+    std::vector<uint8_t> pre_host((size_t)pre_snap_b, 0xCC);
+    REQUIRE_OK(pre_kv.checkpoint_save_to_raw(slots.data(), (int)slots.size(), pre_host.data(), st));
+    REQUIRE_OK(rad_stream_sync(st));
+    std::vector<uint8_t> dec_ref((size_t)dec.snap_bytes, 0xEE);
+    slice_parcel_snapshot(dec_ref.data(), dec, pre_host.data(), pre);
+
+    /* Open P2PParcelArena with 2 snap slots, zero-initialized on `st`. */
+    auto p2p = std::make_shared<P2PParcelArena>();
+    REQUIRE_OK(p2p->open({ 0, 0 }, { 256, 256 }, 1024));
+    REQUIRE_OK(p2p->open_snaps({ dec_rk_b, dec_rk_b }, 2, { st, st }));
+    CHECK(p2p->snaps_enabled());
+    CHECK_EQ(p2p->capacity_snaps(), 2ll);
+    CHECK_EQ(p2p->free_snaps_count(), 2ll);
+
+    const int32_t s0 = p2p->alloc_snap();
+    const int32_t s1 = p2p->alloc_snap();
+    CHECK(s0 >= 0 && s1 >= 0 && s0 != s1);
+    CHECK_EQ(p2p->alloc_snap(), -1);
+    CHECK_EQ(p2p->free_snaps_count(), 0ll);
+
+    /* Push via checkpoint_save_to_p2p_sliced into s0 and verify byte-exact equality vs CPU ref! */
+    REQUIRE_OK(pre_kv.checkpoint_save_to_p2p_sliced(slots.data(), (int)slots.size(), /*pre_rank=*/0,
+                                                   pre, dec, *p2p, s0, st));
+    REQUIRE_OK(rad_stream_sync(st));
+    for (int r = 0; r < 2; ++r) {
+        std::vector<uint8_t> got((size_t)dec_rk_b, 0xAA);
+        REQUIRE_OK(rad_memcpy_async(got.data(), p2p->snap_at(r, s0), dec_rk_b, st));
+        REQUIRE_OK(rad_stream_sync(st));
+        CHECK_EQ(std::memcmp(got.data(), dec_ref.data() + dec.rank_ck_off[(size_t)r],
+                             (size_t)dec_rk_b), 0);
+    }
+
+    /* Verify checkpoint_restore_from_raw roundtrip on pre_kv. */
+    REQUIRE_OK(pre_kv.add_sequence(2));
+    REQUIRE_OK(pre_kv.ensure(2, 16));
+    std::vector<int32_t> slots2(pre_kv.plans().size(), -1);
+    slots2[(size_t)id_lin]  = pre_kv.state_slot(2, id_lin);
+    slots2[(size_t)id_conv] = pre_kv.state_slot(2, id_conv);
+    REQUIRE_OK(pre_kv.checkpoint_restore_from_raw(slots2.data(), (int)slots2.size(),
+                                                  pre_host.data(), st));
+    std::vector<uint8_t> roundtrip((size_t)pre_snap_b, 0);
+    REQUIRE_OK(pre_kv.checkpoint_save_to_raw(slots2.data(), (int)slots2.size(),
+                                             roundtrip.data(), st));
+    REQUIRE_OK(rad_stream_sync(st));
+    CHECK_EQ(std::memcmp(roundtrip.data(), pre_host.data(), (size_t)pre_snap_b), 0);
+
+    /* Verify KVParcel::release_p2p_snap() + ~KVParcel() atomic single-release + wake. */
+    int wakes = 0;
+    const uint64_t wid = p2p->add_wake([&] { ++wakes; });
+    {
+        KVParcel kp;
+        kp.p2p_arena = p2p;
+        kp.p2p_snap_slot.store(s0, std::memory_order_release);
+        kp.release_p2p_snap();
+        CHECK_EQ(p2p->free_snaps_count(), 1ll);
+        CHECK_EQ(wakes, 1);
+        kp.release_p2p_snap(); /* idempotent */
+        CHECK_EQ(p2p->free_snaps_count(), 1ll);
+        CHECK_EQ(wakes, 1);
+    }
+    {
+        KVParcel kp2;
+        kp2.p2p_arena = p2p;
+        kp2.p2p_snap_slot.store(s1, std::memory_order_release);
+    } /* destructor releases s1 */
+    CHECK_EQ(p2p->free_snaps_count(), 2ll);
+    CHECK_EQ(wakes, 2);
+    p2p->remove_wake(wid);
+    rad_stream_destroy(st);
+}

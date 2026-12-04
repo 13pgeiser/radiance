@@ -252,6 +252,12 @@ public:
 
     int  open(const std::vector<int>& devices, const std::vector<int64_t>& rank_entry_bytes,
               int64_t bytes_per_card);
+    /* Open per-rank unpaged VRAM snapshot slabs alongside the KV ring so GDN/recurrent/window
+     * checkpoints can cross directly over PCIe P2P without bouncing through host RAM on the TTFT
+     * critical path. If `streams` is non-empty, each rank's slab is zero-initialized once on its
+     * stream so wider decode conv lookahead slots remain zero. */
+    int  open_snaps(const std::vector<int64_t>& rank_snap_bytes, int64_t max_snaps,
+                    const std::vector<RadStream>& streams = {});
     void close();
 
     bool    enabled() const { return cap_slots_ > 0 && !ranks_.empty(); }
@@ -265,6 +271,21 @@ public:
         const RankSlab& rk = ranks_[(size_t)r];
         return rk.base ? (char*)rk.base + (int64_t)slot * rk.entry_bytes : nullptr;
     }
+
+    bool    snaps_enabled() const { return cap_snaps_ > 0 && !snap_ranks_.empty(); }
+    int64_t capacity_snaps() const { return cap_snaps_; }
+    int64_t snap_bytes_per_card() const { return snap_bytes_per_card_; }
+    int64_t rank_snap_bytes(int r) const {
+        return (r >= 0 && r < (int)snap_ranks_.size()) ? snap_ranks_[(size_t)r].entry_bytes : 0;
+    }
+    void*   snap_at(int r, int32_t slot) const {
+        if (r < 0 || r >= (int)snap_ranks_.size() || slot < 0 || slot >= cap_snaps_) return nullptr;
+        const RankSlab& rk = snap_ranks_[(size_t)r];
+        return rk.base ? (char*)rk.base + (int64_t)slot * rk.entry_bytes : nullptr;
+    }
+    int32_t alloc_snap();
+    void    free_snap(int32_t slot);
+    int64_t free_snaps_count() const;
 
     bool alloc_runs(int64_t n, std::vector<int32_t>* out);
     void free_slots(const std::vector<int32_t>& ids);
@@ -290,6 +311,12 @@ private:
     int64_t free_count_ = 0;
     int64_t cursor_ = 0;
     int64_t cap_bytes_per_card_ = 0;
+    std::vector<RankSlab> snap_ranks_;
+    std::vector<uint8_t>  snap_used_;
+    int64_t cap_snaps_ = 0;
+    int64_t snap_free_count_ = 0;
+    int64_t snap_cursor_ = 0;
+    int64_t snap_bytes_per_card_ = 0;
     std::mutex wake_mu_;
     uint64_t next_wake_id_ = 1;
     std::vector<std::pair<uint64_t, std::function<void()>>> wakes_;
@@ -354,6 +381,14 @@ struct KVParcel {
             p2p_arena->free_slots(slots);
             slots.clear();
         }
+    }
+    /* Direct P2P VRAM snapshot slot in `p2p_arena` (-1 when snapshot travelled through host RAM).
+     * Atomically exchanged on release so ~KVParcel() and explicit release can never double-free. */
+    std::atomic<int32_t> p2p_snap_slot{-1};
+    bool p2p_snap_ready = false;
+    void release_p2p_snap() {
+        const int32_t s = p2p_snap_slot.exchange(-1, std::memory_order_acq_rel);
+        if (s >= 0 && p2p_arena) p2p_arena->free_snap(s);
     }
     /* When true, intermediate prefill chunks are allocated on demand from `p2p_arena`, pushed over
      * P2P while subsequent chunks compute, and drained into decode PrefixCache via `p2p_stream_sink`

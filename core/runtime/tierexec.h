@@ -189,6 +189,10 @@ public:
      * back and returns its status (report_pass's rule). The ids are every rank's, so the caller
      * stops the other ranks' transfers first (Engine::drain_tier_streams). */
     int  release_jobs(std::vector<TierJob>& jobs, const std::vector<char>& ok);
+    /* Enqueue an async device-to-host copy on this rank's transfer stream (initializing the
+     * stream on demand) and record `done_ev` after it. Used to persist P2P VRAM snapshots into
+     * the decode PrefixCache checkpoint store off the TTFT critical path. */
+    int  copy_d2h_async(void* host_dst, const void* dev_src, int64_t bytes, RadEvent done_ev);
     /* The tiers' slot size, which a foreign arena's must equal. */
     int64_t slot_bytes() const { return slot_bytes_; }
     /* Leader only. Gives back a failed restore's blocks and reports every job to the policy.

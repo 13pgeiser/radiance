@@ -67,6 +67,7 @@ Engine::Engine(Config cfg)
  * ordered after it. */
 int Engine::drain_streams() {
     drain_export_pump();
+    drain_p2p_snaps();
     const int device = dev_current();
     int status = RAD_OK;
     for (auto& rank : ranks_) {
@@ -810,6 +811,82 @@ Engine::ExportEvents::~ExportEvents() {
     if (switched && prev >= 0) (void)rad_dev_set(prev);
 }
 
+Engine::P2PSnapPending::~P2PSnapPending() {
+    const int prev = dev_current();
+    bool switched = false;
+    for (size_t i = 0; i < d2h_ev.size(); ++i) {
+        if (!d2h_ev[i]) continue;
+        if (i < d2h_dev.size() && d2h_dev[i] >= 0) {
+            (void)rad_dev_set(d2h_dev[i]);
+            switched = true;
+        }
+        rad_event_destroy(d2h_ev[i]);
+    }
+    if (switched && prev >= 0) (void)rad_dev_set(prev);
+}
+
+void Engine::poll_p2p_snaps_locked() {
+    if (p2p_snap_pending_.empty()) return;
+    const int prev = dev_current();
+    bool switched = false;
+    for (auto it = p2p_snap_pending_.begin(); it != p2p_snap_pending_.end(); ) {
+        bool all_done = true;
+        for (size_t i = 0; i < it->second.d2h_ev.size(); ++i) {
+            if (!it->second.d2h_ev[i]) continue;
+            if (i < it->second.d2h_dev.size() && it->second.d2h_dev[i] >= 0) {
+                (void)rad_dev_set(it->second.d2h_dev[i]);
+                switched = true;
+            }
+            if (rad_event_query(it->second.d2h_ev[i]) == 0) {
+                all_done = false;
+                break;
+            }
+        }
+        if (all_done) it = p2p_snap_pending_.erase(it);
+        else ++it;
+    }
+    if (switched && prev >= 0) (void)rad_dev_set(prev);
+}
+
+void Engine::fence_p2p_snap_locked(int32_t ck_slot) {
+    auto it = p2p_snap_pending_.find(ck_slot);
+    if (it == p2p_snap_pending_.end()) return;
+    const int prev = dev_current();
+    bool switched = false;
+    for (size_t i = 0; i < it->second.d2h_ev.size(); ++i) {
+        if (!it->second.d2h_ev[i]) continue;
+        if (i < it->second.d2h_dev.size() && it->second.d2h_dev[i] >= 0) {
+            (void)rad_dev_set(it->second.d2h_dev[i]);
+            switched = true;
+        }
+        (void)rad_event_sync(it->second.d2h_ev[i]);
+    }
+    if (switched && prev >= 0) (void)rad_dev_set(prev);
+    p2p_snap_pending_.erase(it);
+}
+
+void Engine::drain_p2p_snaps() {
+    std::unordered_map<int32_t, P2PSnapPending> pending;
+    {
+        const auto lk = sched_.hold();
+        pending.swap(p2p_snap_pending_);
+    }
+    if (pending.empty()) return;
+    const int prev = dev_current();
+    bool switched = false;
+    for (auto& kv : pending) {
+        for (size_t i = 0; i < kv.second.d2h_ev.size(); ++i) {
+            if (!kv.second.d2h_ev[i]) continue;
+            if (i < kv.second.d2h_dev.size() && kv.second.d2h_dev[i] >= 0) {
+                (void)rad_dev_set(kv.second.d2h_dev[i]);
+                switched = true;
+            }
+            (void)rad_event_sync(kv.second.d2h_ev[i]);
+        }
+    }
+    if (switched && prev >= 0) (void)rad_dev_set(prev);
+}
+
 Engine::~Engine() {
     export_pump_stop();
     if (p2p_stream_sink_) p2p_stream_sink_->close();
@@ -1417,6 +1494,7 @@ int Engine::step_loop() {
                 idle = 0;
                 continue;
             }
+            if (!p2p_snap_pending_.empty() && idle > 20) idle = 20;
             /* A park waits here once the tiers' copies have landed, before the idle work that
              * would touch the card (the loan's fills). */
             if (hold_req_.load(std::memory_order_acquire) && !(pump_ && !pump_->copy.empty())) {
@@ -1544,13 +1622,30 @@ int Engine::step_loop() {
                                 (unsigned long long)e.seq, (int)e.ctx_len);
                         return RAD_E_STATE;
                     }
+                    auto pit = p2p_snap_pending_.find(e.ckpt_restore);
+                    const bool use_p2p_snap =
+                        pit != p2p_snap_pending_.end() && pit->second.parcel &&
+                        pit->second.parcel->p2p_arena &&
+                        pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire) >= 0;
+                    const int32_t p2p_slot = use_p2p_snap
+                        ? pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire)
+                        : -1;
+                    if (use_p2p_snap) {
+                        import_hold_.push_back(pit->second.parcel);
+                        rad_dev_host_wrote();
+                    }
                     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                         auto& rk = ranks_[ri];
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                        const int s = rk->kv.checkpoint_restore(ckpt_slots_.data(),
-                                                                (int)ckpt_slots_.size(),
-                                                                e.ckpt_restore, rk->ctx.stream(),
-                                                                &ckpt_win_);
+                        const int s = use_p2p_snap
+                            ? rk->kv.checkpoint_restore_from_raw(
+                                  ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                  pit->second.parcel->p2p_arena->snap_at((int)ri, p2p_slot),
+                                  rk->ctx.stream(), &ckpt_win_)
+                            : rk->kv.checkpoint_restore(ckpt_slots_.data(),
+                                                        (int)ckpt_slots_.size(),
+                                                        e.ckpt_restore, rk->ctx.stream(),
+                                                        &ckpt_win_);
                         if (s < 0) {
                             RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
                                     "rank %d: %s", (unsigned long long)e.seq,
@@ -2059,7 +2154,8 @@ int Engine::save_checkpoints() {
                 }
                 /* A checkpoint inside the step is in the stage already (rad_ckpt_snap) and goes
                  * to the host slot from there in one copy; one at the chunk's end is copied from
-                 * the live slots. */
+                 * the live slots. Fence any async P2P snapshot persistence still writing this slot. */
+                fence_p2p_snap_locked(e.ckpt_slot);
                 const bool inside = e.ckpt_tok + 1 < e.n_tokens && !ck_stage_off_.empty();
                 for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                     auto& rk = ranks_[ri];
@@ -2609,6 +2705,10 @@ void Engine::tier_tick() {
         return;
     }
     if (p2p_stream_sink_ && p2p_stream_sink_->pending()) drain_stream_imports();
+    if (!p2p_snap_pending_.empty()) {
+        const auto lk = sched_.hold();
+        poll_p2p_snaps_locked();
+    }
 
     TierPump& P = *pump_;
     const uint64_t now = rad_mono_ns();
@@ -2655,17 +2755,48 @@ void Engine::tier_tick() {
                          !lead.kv.window_rows(d.id, d.parcel->n_tokens, &ckpt_win_))) {
                         snap_err = RAD_E_STATE;
                     } else {
-                        for (auto& rk : ranks_) {
-                            if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                            snap_queued = true;
-                            snap_err = rk->kv.checkpoint_save_to(ckpt_slots_.data(),
-                                                                 (int)ckpt_slots_.size(),
-                                                                 d.parcel->snapshot(),
-                                                                 rk->ctx.stream(), &ckpt_win_);
-                            if (snap_err < 0) break;
+                        int32_t ps = -1;
+                        if (d.parcel->is_p2p() && d.parcel->p2p_arena &&
+                            d.parcel->p2p_arena->snaps_enabled())
+                            ps = d.parcel->p2p_arena->alloc_snap();
+                        if (ps >= 0) {
+                            d.parcel->p2p_snap_slot.store(ps, std::memory_order_release);
+                            const bool exact = parcel_layout_.geom_matches(d.parcel->p2p_target_layout);
+                            const bool asym = parcel_layout_.tp != d.parcel->p2p_target_layout.tp;
+                            for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                                if (asym && ri > 0) break;
+                                auto& rk = ranks_[ri];
+                                if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                                snap_queued = true;
+                                snap_err = exact
+                                    ? rk->kv.checkpoint_save_to_raw(
+                                          ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                          d.parcel->p2p_arena->snap_at((int)ri, ps),
+                                          rk->ctx.stream(), &ckpt_win_)
+                                    : rk->kv.checkpoint_save_to_p2p_sliced(
+                                          ckpt_slots_.data(), (int)ckpt_slots_.size(), (int32_t)ri,
+                                          parcel_layout_, d.parcel->p2p_target_layout,
+                                          *d.parcel->p2p_arena, ps, rk->ctx.stream(), &ckpt_win_);
+                                if (snap_err < 0) break;
+                            }
+                            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+                            if (snap_err == RAD_OK) {
+                                d.parcel->has_snapshot = true;
+                                d.parcel->p2p_snap_ready = true;
+                            }
+                        } else {
+                            for (auto& rk : ranks_) {
+                                if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                                snap_queued = true;
+                                snap_err = rk->kv.checkpoint_save_to(ckpt_slots_.data(),
+                                                                     (int)ckpt_slots_.size(),
+                                                                     d.parcel->snapshot(),
+                                                                     rk->ctx.stream(), &ckpt_win_);
+                                if (snap_err < 0) break;
+                            }
+                            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+                            if (snap_err == RAD_OK) d.parcel->has_snapshot = true;
                         }
-                        if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-                        if (snap_err == RAD_OK) d.parcel->has_snapshot = true;
                     }
                 }
             }
@@ -4272,14 +4403,59 @@ void Engine::handoff_import(const Request& req) {
         int32_t slot = -1;
         if (pc_iface_->reserve_checkpoint(req, p.n_tokens, &slot) == RAD_OK && slot >= 0 &&
             ck_store_.at(slot)) {
-            if (p.layout.geom_matches(parcel_layout_)) {
-                copy_wide(ck_store_.at(slot), p.snapshot(), (size_t)p.layout.snap_bytes);
+            fence_p2p_snap_locked(slot);
+            const int32_t ps = p.p2p_snap_ready
+                ? p.p2p_snap_slot.load(std::memory_order_acquire)
+                : -1;
+            if (ps >= 0 && p.p2p_arena && p.p2p_arena->snaps_enabled()) {
+                P2PSnapPending pend;
+                pend.parcel = req.parcel_in;
+                pend.d2h_ev.assign(ranks_.size(), nullptr);
+                pend.d2h_dev.assign(ranks_.size(), -1);
+                int dst = RAD_OK;
+                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                    auto& rk = ranks_[ri];
+                    const int64_t bytes = rk->kv.checkpoint_bytes();
+                    if (bytes <= 0) continue;
+                    pend.d2h_dev[ri] = rk->device;
+                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                    if (rad_event_create(&pend.d2h_ev[ri]) != RAD_OK) {
+                        pend.d2h_ev[ri] = nullptr;
+                        dst = RAD_E_DEVICE;
+                        break;
+                    }
+                    dst = rk->tierx.copy_d2h_async(
+                        (char*)ck_store_.at(slot) + rk->kv.checkpoint_rank_off(),
+                        p.p2p_arena->snap_at((int)ri, ps), bytes, pend.d2h_ev[ri]);
+                    if (dst < 0) break;
+                }
+                if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+                if (dst == RAD_OK) {
+                    if (!import_p2p_snap_noted_) {
+                        import_p2p_snap_noted_ = true;
+                        RAD_INFO("handoff: direct P2P VRAM snapshot active (local HBM restore + "
+                                 "async host persistence on %zu decode rank(s), %s/card snap ring)",
+                                 ranks_.size(),
+                                 humanb(p.p2p_arena->snap_bytes_per_card()).c_str());
+                    }
+                    import_hold_.push_back(req.parcel_in);
+                    p2p_snap_pending_[slot] = std::move(pend);
+                    pc_iface_->commit_checkpoint(req, p.n_tokens);
+                    hand_.import_bytes.fetch_add(parcel_layout_.snap_bytes);
+                    snapped = true;
+                } else {
+                    (void)drain_tier_streams();
+                }
             } else {
-                slice_parcel_snapshot(ck_store_.at(slot), parcel_layout_, p.snapshot(), p.layout);
+                if (p.layout.geom_matches(parcel_layout_)) {
+                    copy_wide(ck_store_.at(slot), p.snapshot(), (size_t)p.layout.snap_bytes);
+                } else {
+                    slice_parcel_snapshot(ck_store_.at(slot), parcel_layout_, p.snapshot(), p.layout);
+                }
+                pc_iface_->commit_checkpoint(req, p.n_tokens);
+                hand_.import_bytes.fetch_add(parcel_layout_.snap_bytes);
+                snapped = true;
             }
-            pc_iface_->commit_checkpoint(req, p.n_tokens);
-            hand_.import_bytes.fetch_add(parcel_layout_.snap_bytes);
-            snapped = true;
         }
     }
     const uint64_t t1 = rad_mono_ns();

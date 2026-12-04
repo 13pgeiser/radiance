@@ -187,6 +187,74 @@ int P2PParcelArena::open(const std::vector<int>& devices,
     return RAD_OK;
 }
 
+int P2PParcelArena::open_snaps(const std::vector<int64_t>& rank_snap_bytes, int64_t max_snaps,
+                               const std::vector<RadStream>& streams) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (ranks_.empty() || rank_snap_bytes.size() != ranks_.size() || max_snaps <= 0)
+        return RAD_E_INVAL;
+    if (!streams.empty() && streams.size() != ranks_.size()) return RAD_E_INVAL;
+    int64_t max_sb = 0;
+    for (int64_t sb : rank_snap_bytes) {
+        if (sb < 0) return RAD_E_INVAL;
+        if (sb > max_sb) max_sb = sb;
+    }
+    if (max_sb <= 0) return RAD_E_INVAL;
+
+    const int prev_dev = dev_current();
+    for (RankSlab& rk : snap_ranks_) {
+        if (rk.base) {
+            (void)rad_dev_set(rk.device);
+            rad_dev_free(rk.base, RAD_MEM_DEVICE);
+            rk.base = nullptr;
+        }
+    }
+    snap_ranks_.assign(ranks_.size(), RankSlab{});
+    int st = RAD_OK;
+    {
+        EngineScope unpaged(0, "");
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            snap_ranks_[r].device = ranks_[r].device;
+            snap_ranks_[r].entry_bytes = rank_snap_bytes[r];
+            if (rank_snap_bytes[r] <= 0) continue;
+            if (rad_dev_set(ranks_[r].device) != RAD_OK) { st = RAD_E_DEVICE; break; }
+            const int64_t bytes = max_snaps * rank_snap_bytes[r];
+            snap_ranks_[r].base = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+            if (!snap_ranks_[r].base) { st = RAD_E_NOMEM; break; }
+            if (!streams.empty() && streams[r]) {
+                if (rad_memset_async(snap_ranks_[r].base, 0, bytes, streams[r]) != RAD_OK ||
+                    rad_stream_sync(streams[r]) != RAD_OK) {
+                    st = RAD_E_DEVICE;
+                    break;
+                }
+            }
+        }
+    }
+    if (st != RAD_OK) {
+        for (RankSlab& rk : snap_ranks_) {
+            if (rk.base) {
+                (void)rad_dev_set(rk.device);
+                rad_dev_free(rk.base, RAD_MEM_DEVICE);
+                rk.base = nullptr;
+            }
+        }
+        snap_ranks_.clear();
+        snap_used_.clear();
+        cap_snaps_ = 0;
+        snap_free_count_ = 0;
+        snap_cursor_ = 0;
+        snap_bytes_per_card_ = 0;
+        if (prev_dev >= 0) (void)rad_dev_set(prev_dev);
+        return st;
+    }
+    if (prev_dev >= 0) (void)rad_dev_set(prev_dev);
+    cap_snaps_ = max_snaps;
+    snap_free_count_ = max_snaps;
+    snap_cursor_ = 0;
+    snap_bytes_per_card_ = max_snaps * max_sb;
+    snap_used_.assign((size_t)max_snaps, 0);
+    return RAD_OK;
+}
+
 void P2PParcelArena::close() {
     std::lock_guard<std::mutex> lk(mu_);
     close_locked();
@@ -195,6 +263,14 @@ void P2PParcelArena::close() {
 void P2PParcelArena::close_locked() {
     const int prev_dev = dev_current();
     bool switched = false;
+    for (RankSlab& rk : snap_ranks_) {
+        if (rk.base) {
+            (void)rad_dev_set(rk.device);
+            switched = true;
+            rad_dev_free(rk.base, RAD_MEM_DEVICE);
+            rk.base = nullptr;
+        }
+    }
     for (RankSlab& rk : ranks_) {
         if (rk.base) {
             (void)rad_dev_set(rk.device);
@@ -204,12 +280,55 @@ void P2PParcelArena::close_locked() {
         }
     }
     if (switched && prev_dev >= 0) (void)rad_dev_set(prev_dev);
+    snap_ranks_.clear();
+    snap_used_.clear();
+    cap_snaps_ = 0;
+    snap_free_count_ = 0;
+    snap_cursor_ = 0;
+    snap_bytes_per_card_ = 0;
     ranks_.clear();
     used_.clear();
     cap_slots_ = 0;
     free_count_ = 0;
     cursor_ = 0;
     cap_bytes_per_card_ = 0;
+}
+
+int32_t P2PParcelArena::alloc_snap() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cap_snaps_ <= 0 || snap_free_count_ <= 0) return -1;
+    for (int64_t i = 0; i < cap_snaps_; ++i) {
+        const int64_t pos = (snap_cursor_ + i) % cap_snaps_;
+        if (!snap_used_[(size_t)pos]) {
+            snap_used_[(size_t)pos] = 1;
+            --snap_free_count_;
+            snap_cursor_ = (pos + 1) % cap_snaps_;
+            return (int32_t)pos;
+        }
+    }
+    return -1;
+}
+
+void P2PParcelArena::free_snap(int32_t slot) {
+    bool freed = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot >= 0 && slot < cap_snaps_ && snap_used_[(size_t)slot]) {
+            snap_used_[(size_t)slot] = 0;
+            ++snap_free_count_;
+            freed = true;
+        }
+    }
+    if (freed) {
+        std::lock_guard<std::mutex> wlk(wake_mu_);
+        for (auto& kv : wakes_)
+            if (kv.second) kv.second();
+    }
+}
+
+int64_t P2PParcelArena::free_snaps_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return snap_free_count_;
 }
 
 bool P2PParcelArena::alloc_runs(int64_t n, std::vector<int32_t>* out) {
@@ -321,6 +440,7 @@ void P2PStreamSink::close() {
 }
 
 KVParcel::~KVParcel() {
+    release_p2p_snap();
     if (pool_) pool_->give_back(*this);
 }
 

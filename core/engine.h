@@ -382,12 +382,32 @@ private:
     /* Parcels whose scatter may still be queued: held until the step that reads them commits, so
      * a request cancelled right after its admission cannot return slots a copy still reads. */
     std::vector<std::shared_ptr<KVParcel>> import_hold_;
+    /* Decode-side P2P VRAM snapshots currently persisting asynchronously to ck_store_ (keyed by
+     * decode checkpoint slot). While an entry is here, step 0 restores directly from local HBM
+     * (p2p_arena->snap_at) instead of waiting on host RAM; once all ranks' d2h_ev complete, the
+     * entry is removed and ~KVParcel() returns p2p_snap_slot to P2PParcelArena. */
+    struct P2PSnapPending {
+        std::shared_ptr<KVParcel> parcel;
+        std::vector<RadEvent>     d2h_ev;
+        std::vector<int>          d2h_dev;
+        P2PSnapPending() = default;
+        P2PSnapPending(P2PSnapPending&&) = default;
+        P2PSnapPending& operator=(P2PSnapPending&&) = default;
+        P2PSnapPending(const P2PSnapPending&) = delete;
+        P2PSnapPending& operator=(const P2PSnapPending&) = delete;
+        ~P2PSnapPending();
+    };
+    std::unordered_map<int32_t, P2PSnapPending> p2p_snap_pending_;
+    void poll_p2p_snaps_locked();
+    void fence_p2p_snap_locked(int32_t ck_slot);
+    void drain_p2p_snaps();
     bool import_warned_ = false;
     bool import_room_warned_ = false;
     bool import_mixed_noted_ = false;
     bool import_asym_noted_ = false;
     bool import_p2p_noted_ = false;
     bool import_stream_noted_ = false;
+    bool import_p2p_snap_noted_ = false;
     std::atomic<bool> take_warned_{false};
     std::atomic<bool> take_mixed_warned_{false};
     std::atomic<bool> take_p2p_noted_{false};
