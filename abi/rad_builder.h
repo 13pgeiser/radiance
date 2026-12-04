@@ -1895,6 +1895,17 @@ typedef struct RadArchProbe {
     int64_t attn_shard_ar_bytes;
     int32_t attn_shard_ar_hops;
     int32_t attn_shard_groups;
+
+    /* ---- appended with bounded all-reduce scratch */
+    /* Nonzero when this model asks for its all-reduce rows to be served through a bounded scratch
+     * slot by default. The block builds those rows and knows its own pool: the slot is sized by the
+     * widest message its tuples could ever carry, not by any message that arrives, and on a box that
+     * serves several models that is a different answer per model - one model trades the bytes for
+     * expert residency, another's widest tuple is anchored by a row with no window loop and would pay
+     * the pool for nothing. The engine zeroes this probe before asking, so a plugin that says nothing
+     * - every plugin predating the field - keeps the whole-message slot of today. A row whose entry
+     * has no window loop keeps its whole slot whatever this says. */
+    int32_t ar_slots_bounded;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

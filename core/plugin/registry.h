@@ -318,11 +318,12 @@ public:
      * parameter, so a collective's ranks rendezvous only with their own engine's; unset (-1), as
      * for the tools, no parameter is added. */
     void set_tp_group(long long g) { tp_group_ = g; }
-    /* Whether this registry's engine serves bounded all-reduce scratch (--ar-slots bounded). Set,
-     * init_instance adds it to every kernel's init parameters as `ar_windowed`. That parameter is a
-     * model's half of the decision and only that: the other half belongs to the row, which opts in
-     * by naming an init that sizes a bounded slot. Unset - the default, and what the tools get -
-     * adds no parameter, so every kernel is served what it was before the option existed. */
+    /* Whether this registry's engine serves bounded all-reduce scratch, from the model's own answer
+     * (RadArchProbe::ar_slots_bounded, resolved in engine_bringup). init_instance adds it to every
+     * kernel's init parameters as `ar_windowed`. That parameter is a model's half of the decision and
+     * only that: the other half belongs to the row, which opts in by naming an init that sizes a
+     * bounded slot. Unset - the default, and what the tools get - adds no parameter, so every kernel
+     * is served what it was before the option existed. */
     void set_ar_windowed(int on) { ar_windowed_ = on; }
     void fini_instances();
     size_t n_instances() const;
@@ -377,7 +378,7 @@ private:
 
     Geometry device_facts_;
     long long tp_group_ = -1;
-    int       ar_windowed_ = 0;   /* --ar-slots bounded; see set_ar_windowed */
+    int       ar_windowed_ = 0;   /* the model asked; see set_ar_windowed */
 
     int  stage_(const std::string& path, Staged* out);
     int  commit_(Staged& s, int order);

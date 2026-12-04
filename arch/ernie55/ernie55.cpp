@@ -1048,6 +1048,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         (hca_layers * ErnieHca::kVhaRank * ErnieHca::kHeadDim +
          dsa_layers * ErnieDsa::kVhaRank * ErnieDsa::kVHead) * (int64_t)sizeof(float);
     out->attn_shard_groups = (int32_t)ErnieHca::kOGroups;
+    /* Every all-reduce row this block builds carries its message through the slot in windows, and
+     * this model's pool is the largest consumer of peer scratch on the cards it runs on: at batch
+     * 2816 across four ranks it is 1364 MiB a card, sized by the widest message the tuples could
+     * carry and not by any message that arrives. Bounded, that VRAM goes back to expert residency
+     * (+369 units resident at boot, hit +2.4 pp, decode +10% as served, +13.6% with copyless
+     * residents, prefill unchanged). A model that leaves this zero is served the slots it has
+     * always been served. */
+    out->ar_slots_bounded = 1;
     out->draft_depth = 0;
     out->draft_depth_fixed = 0;
     const long long block = cfg(meta, "dspark_block_size", 0);

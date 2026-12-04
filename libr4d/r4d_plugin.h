@@ -588,7 +588,7 @@ int  r4d_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */
 /* A row whose entry windows a message through the slot names one of these as its init - the row's
  * half of the decision. The slot is bounded only when the model asks for bounded slots too
- * (--ar-slots bounded); a model that says nothing is served slots that hold whole messages, as it
+ * from the model's own probe; a model that says nothing is served slots that hold whole messages, as it
  * always was. r4d_ar_entry.hip. */
 int  r4d_rad_ar_win_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_win_init(const RadParam*, int, int rank, int world, void** out);

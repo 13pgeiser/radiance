@@ -693,7 +693,7 @@ static RadParam PF(const char* k, double v) {
 }
 
 /* The model's half of the bounded all-reduce scratch: the core appends this parameter to init's
- * parameters when the model serves `ar-slots: bounded` (core/plugin/select.cpp). Every all-reduce
+ * parameters when the model asks for bounded scratch (core/plugin/select.cpp). Every all-reduce
  * fixture here stands for a model that asked, because a fixture that did not would be served
  * whole-message instances and would pass while testing one window - which is exactly how this file
  * tested nothing at all for as long as the slot existed. `ar_two_rank_gate` is the case for the
@@ -32565,7 +32565,7 @@ static void ar_two_rank_late(const Plugin& pl, const std::vector<int>& devs, con
     if (row->fini) { row->fini(a.inst); row->fini(b.inst); }
 }
 
-/* The model's gate on bounded all-reduce scratch (`ar-slots: bounded`) - the half a row cannot set
+/* The model's gate on bounded all-reduce scratch (`ar_windowed` in init) - the half a row cannot set
  * for itself. One tuple: the same row, world, dtype and bound past the slot, served to a model that
  * did not ask and to one that did. The first instance holds the whole message and folds it in one
  * window; the second holds one window and folds the same bytes in several. Both must be exact, and

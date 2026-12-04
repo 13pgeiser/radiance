@@ -1074,10 +1074,18 @@ int Engine::load_plugins() {
         slot_base_ = base;
         reg_->set_tp_group(base);
     }
-    /* The model's half of the bounded all-reduce scratch (--ar-slots). Per engine, like the group
-     * above: two models on one box may answer differently, and the rows that can use it are the
-     * kernel library's to name. */
-    reg_->set_ar_windowed(cfg_.ar_windowed ? 1 : 0);
+    /* Whether this engine serves bounded all-reduce scratch is the model's answer, not a key: the
+     * block that builds the rows knows whether its pool is worth bounding
+     * (RadArchProbe::ar_slots_bounded), and a model that says nothing - every model whose rows have
+     * no window loop, and every plugin predating the field - is served the whole-message slots it has
+     * always been served. Per engine, like the group above: two models on one box answer differently,
+     * and a row that cannot window still declines on its own whatever its model asked for. */
+    RadArchProbe probe{};
+    (void)rad_tools_probe(plugins_, meta_, &probe, cfg_.image_gen_max_pixels,
+                          cfg_.image_gen_max_refs);
+    reg_->set_ar_windowed(probe.ar_slots_bounded ? 1 : 0);
+    if (probe.ar_slots_bounded)
+        RAD_INFO("ar scratch: bounded slots, a wider message through them in windows (this model asks)");
     /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic). */
     Ctx::set_traffic_source(nullptr);
     for (const Plugin& pl : reg_->plugins()) {

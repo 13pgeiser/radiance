@@ -239,7 +239,8 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
  * see the shard trade test below -- so only its size moved.) */
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)184);
+    /* The bounded-all-reduce field is the latest append; the size moved with it. */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);

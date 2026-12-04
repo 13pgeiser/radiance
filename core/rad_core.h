@@ -914,13 +914,6 @@ struct Config {
      * collectives (RadBuildCtx::weight_prefetch_off), for an engine that shares its cards with
      * another server, where the second lane's read costs a queue switch every decode step. */
     bool  weight_prefetch = true;
-    /* --ar-slots full|bounded: whether an all-reduce row whose entry folds a message through a
-     * scratch slot in windows is served that window's slot instead of one for its largest message
-     * (Registry::set_ar_windowed, the `ar_windowed` init parameter). The rows that can are named by
-     * the kernel library, so this is the model's half of the decision and a row naming an entry that
-     * cannot is served a whole-message slot whatever this says. That scratch is invisible to the
-     * engine's VRAM budget, which is why freeing it has to be a model's choice and not a default. */
-    bool  ar_windowed = false;        /* --ar-slots bounded */
     /* --row-prefetch: read a host gather's table rows on the mapped tier ahead of or beside its
      * kernel (runtime/rowprefetch.h); CtxDesc::row_prefetch. */
     bool  row_prefetch = true;
