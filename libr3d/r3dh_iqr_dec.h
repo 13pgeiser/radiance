@@ -53,6 +53,7 @@ struct Ctx {
     bool saddr = false;     /* R3D_T109: unit loads take an SGPR base + a 32-bit VGPR offset */
     bool prio = false;      /* R3D_T117: the GEMV brackets its load issue in s_setprio 1/0 */
     bool nt = false;        /* R3D_T108: the GEMV streams its weight units once (slc dlc) */
+    uint32_t self_cont = 0;      /* 1: the run is one 16-row tile, so a column's continuation is in the lane's own segment (R3D_T104) */
 };
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 16 of padding. gfx11's
@@ -360,10 +361,16 @@ struct Dec {
             static_assert(!TR || (pbit(1) + F::L - B <= 32u && pbit(2) + F::L - B <= 32u &&
                                   pbit(3) + F::L - B <= 32u),
                           "a column's continuation in one dword");
+            static_assert(F::LM || pdw(3) < ND, "the continuation dwords lie in the lane segment");
             if (!F::LM && prev) {
                 /* R3D_T103: the walk already loaded the tile this one continues from (never load-major). */
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e) r.p[e] = prev->d[pdw(e)];
+            } else if (!F::LM && c.self_cont != 0u) {
+                /* R3D_T104: the run is one 16-row tile, so rp == rt: a column's continuation is the dword of the
+                 * lane's own segment this fetch has just loaded (load_dw zeroes d when !live). */
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = r.d[pdw(e)];
             } else {
                 const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
                 const uint8_t* nbr = c.W + ((size_t)rp * c.nkb + kb) * ub;

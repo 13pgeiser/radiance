@@ -531,6 +531,17 @@ int main(int argc, char** argv) try {
                 for (int kw : {4, 8, 16}) for (unsigned bits : {4u, 5u}) for (bool grouped : {false, true})
                     differential(lane_row, queue.stream, bits, 128, grouped, 1, true, kw);
         }
+        /* 104: a run of one 16-row tile (lrun = 4). The old decoder is correct for it too (rp wraps to
+         * rt), so this block must pass with the switch off; R3D_T104 only moves p[] into the registers.
+         * The generic gemm_nt_q_iqr row is not exercised here: its own layout hook
+         * (r3d_iqr_layout.cpp) stores runs of 128/256 with N % 128, a format this lane decoder does
+         * not read -- only the lane rows below run r3dh_iqr_dec. */
+        for (const char* name : {"gemm_nt_q_iqr_m64", "gemm_nt_q_iqr_tiled"}) {
+            const auto& lane_row = library.row(name);
+            for (unsigned bits : {4u, 5u}) for (bool grouped : {false, true})
+                for (int rows : {1, 5, 17, 65})
+                    differential(lane_row, queue.stream, bits, 16, grouped, rows, true);
+        }
         std::printf("lane differential: %d/%d cases failed\n", lane_failures, lane_cases);
         std::printf("lane worst needed bound divisor %g (kLaneBoundDiv %g)\n", lane_min_div, kLaneBoundDiv);
         if (lane_failures) throw std::runtime_error(std::to_string(lane_failures) + " of "
