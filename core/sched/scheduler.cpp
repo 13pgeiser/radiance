@@ -4541,8 +4541,12 @@ SchedMetrics Scheduler::metrics_locked() const {
                m.prefix_released = pc_->released();
                m.prefix_ckpt_released = pc_->ckpt_released();
                m.prefix_held_tokens = pc_->held_tokens(); }
+    /* What the cache served, not what it advertised: a hit the admission could only resume below
+     * is a prefill, and hit_cut_tokens counts exactly that difference. */
+    const int64_t served = m.attn_cached_tokens > m.hit_cut_tokens
+        ? m.attn_cached_tokens - m.hit_cut_tokens : 0;
     m.attn_hit_rate = m.prompt_tokens
-        ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;
+        ? (float)((double)served / (double)m.prompt_tokens) : 0.0f;
     m.linear_hit_rate = m.prompt_tokens
         ? (float)((double)m.linear_cached_tokens / (double)m.prompt_tokens) : 0.0f;
     m.draft_acceptance = draft_.acceptance();

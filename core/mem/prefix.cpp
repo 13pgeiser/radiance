@@ -695,7 +695,16 @@ void PrefixCache::begin_step() {
 
 int64_t PrefixCache::sweep_dead() {
     dead_pending_ = false;
-    if (!enabled_ || !has_linear_ || !tiers_ || block_size_ <= 0) return 0;
+    if (!sweeps_dead()) return 0;
+    /* A sweep retires the snapshots past what a lookup can reach, and each of those is its
+     * session's deepest for the moment it goes: it must not arm the sweep it is part of. The body
+     * has one way out, below. */
+    const bool was_sweeping = sweeping_;
+    sweeping_ = true;
+    /* The sessions whose deepest snapshot went since the last sweep. Taken and cleared here, so a
+     * row is walked whole once, and a sweep that finds nothing still consumed nothing else. */
+    std::unordered_set<uint64_t> lost;
+    lost.swap(tip_lost_);
     /* Only rows that lost a cached block can have dead tail entries/checkpoints past reach: intact
      * chat or windowed-attention rows often keep their deepest snapshot below the tip while all
      * blocks remain cached. Scan once to collect damaged rows and hash their reachable prefixes,
@@ -710,11 +719,15 @@ int64_t PrefixCache::sweep_dead() {
     tiers_->for_each_session([&](uint64_t id, const std::vector<BlockHash>& chain) {
         size_t reach = 0;
         while (reach < chain.size() && map_.count(chain[reach])) ++reach;
-        if (reach == chain.size()) return;
+        /* Intact, and still a loss when the snapshot that let a lookup reach its end went: no
+         * block is missing, so nothing above shows it, and every block past the deepest snapshot
+         * left is unreachable. `reach` is the whole chain, so the release below cuts from its end
+         * down to what a snapshot still resumes from. */
+        const bool intact = (reach == chain.size());
+        if (intact && lost.count(id) == 0) return;
         damaged.push_back({ id, chain, static_cast<int64_t>(reach) });
         for (size_t i = 0; i < reach; ++i) owners.emplace(chain[i], 0);
     });
-    if (damaged.empty()) return 0;
     if (!owners.empty()) {
         tiers_->for_each_session([&](uint64_t, const std::vector<BlockHash>& chain) {
             for (const BlockHash& h : chain) {
@@ -774,6 +787,7 @@ int64_t PrefixCache::sweep_dead() {
         if (kept == resume && resume > 0 && resume < n)
             tiers_->cut_session(row.id, resume, resume * block_size_);
     }
+    sweeping_ = was_sweeping;
     stats_.dead += gone;
     stats_.ckpt_dead += ck_gone;
     if (gone || ck_gone)
@@ -1194,6 +1208,16 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
 
 void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it) {
     if (it == ck_by_prefix_.end()) return;
+    /* A session's deepest valid snapshot is what let a lookup reach its chain's end. Taking it is
+     * a loss nothing else recorded: the blocks are still resident and still indexed, so a lookup
+     * goes on advertising them while no resume point covers them, and the next turn prefills what
+     * the cache said it had. The store's own LRU takes tips (reserve_checkpoint, store_full), so
+     * this is not a corner; it arms the sweep that gives the tail up. Was it shallower, a deeper
+     * snapshot would still reach it; was it never committed, it was never handed out. */
+    if (!sweeping_ && sweeps_dead() && it->second.valid && is_tip(it->second)) {
+        tip_lost_.insert(it->second.session);
+        dead_pending_ = true;
+    }
     /* The tiers record the slot for the session view and must stop naming it before it is reused. */
     if (tiers_) tiers_->release_snapshot(it->first);
     if (it->second.slot >= 0) kv_->free_checkpoint(it->second.slot);

@@ -8239,6 +8239,79 @@ TEST(sweep_dead_keeps_what_a_lower_snapshot_resumes_from) {
     CHECK_EQ(x.f.pc.size(), 10ll);
 }
 
+/* A tip snapshot the store's own LRU takes is a loss in its own right. Every block above the
+ * deepest snapshot a session still holds can be resumed by nothing, yet they stayed resident and
+ * indexed and a lookup went on advertising them: the cache promised a hit the next turn paid a
+ * prefill for. No block was lost by an eviction, so nothing armed a sweep — retiring a session's
+ * deepest snapshot arms one now, and the next begin_step runs it. */
+TEST(sweep_dead_takes_the_tail_a_retired_tip_snapshot_left) {
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/1);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+    const auto a = tok_run(32200, 320);
+    publish_hybrid(x, 1, a, { 320 });                  /* 20 blocks, one snapshot: its tip */
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(x.f.pc.size(), 20ll);
+
+    /* Another session's checkpoint finds the single slot full and takes the least recently used
+     * snapshot of the store, which is this session's only one — its tip. */
+    const std::vector<BlockHash> hb = chain_of(tok_run(32300, 64));
+    BlockHash other = hb[3];
+    other.lo ^= 0x5eedull;
+    x.f.pc.begin_step();
+    int32_t s2 = -1;
+    CHECK_OK(x.f.pc.reserve_checkpoint(2, 64, other, &s2));
+    CHECK_EQ(x.f.pc.stats().ckpt_lru, 1ll);
+
+    /* No block went with it: the whole chain is still resident, still advertising its blocks, and
+     * no snapshot is left to resume from. */
+    CHECK_EQ(x.f.pc.size(), 20ll);
+    CHECK(x.f.pc.lookup(a, {}).n_attn_tokens > 0);
+    CHECK_EQ(x.f.pc.lookup(a, {}).checkpoint_slot, -1);
+
+    /* The step after it gives up what no snapshot reaches: all of it. */
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.size(), 0ll);
+    CHECK_EQ(x.f.pc.stats().dead, 20ll);
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_attn_tokens, 0);
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
+}
+
+/* The same loss on the other family of snapshots. On a model whose windowed attention groups are
+ * not prefix-cached, a hit resumes only from a window snapshot; a tip snapshot the store's LRU
+ * takes leaves just as dead a tail, and the sweep has to hear about it the same way. */
+TEST(sweep_dead_takes_the_tail_a_retired_window_snapshot_left) {
+    TierFixture x;
+    x.f.cfg.checkpoint_slots = 1;
+    auto groups = hybrid_groups(/*with_linear=*/false);
+    groups.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 2 }, 64));
+    CHECK_OK(x.f.build_groups(groups));
+    CHECK(x.f.kv.has_window_snapshot());
+    CHECK_OK(x.t.configure(tier_config(1 << 20, 1024)));
+    x.f.pc.set_tiers(&x.t);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+    const auto a = tok_run(32400, 320);
+    publish_hybrid(x, 1, a, { 320 });                  /* 20 blocks, one snapshot: its tip */
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(x.f.pc.size(), 20ll);
+
+    const std::vector<BlockHash> hb = chain_of(tok_run(32500, 64));
+    BlockHash other = hb[3];
+    other.lo ^= 0x5eedull;
+    x.f.pc.begin_step();
+    int32_t s2 = -1;
+    CHECK_OK(x.f.pc.reserve_checkpoint(2, 64, other, &s2));
+    CHECK_EQ(x.f.pc.stats().ckpt_lru, 1ll);
+
+    /* No window snapshot left means no hit at all, whatever the blocks: the step gives them up. */
+    CHECK_EQ(x.f.pc.size(), 20ll);
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.size(), 0ll);
+    CHECK_EQ(x.f.pc.stats().dead, 20ll);
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_attn_tokens, 0);
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
+}
+
 /* A sound row (its end held, a snapshot right there) is left as it is: nothing past its snapshot. */
 TEST(sweep_dead_leaves_a_sound_conversation_alone) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
