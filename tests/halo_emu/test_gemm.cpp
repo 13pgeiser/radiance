@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -326,6 +327,14 @@ static void mxd_case(int64_t M, int64_t N, int64_t K, bool ablk, int ks) {
     ok(tag + " == nt_m64 sk=1 slices", d == 0, std::to_string(d) + " differ");
 }
 
+/* R3D_T174: the switch libhalo's i8v_launch reads; off, the case that needs the guard is skipped (the
+ * unguarded binary aborts on it — see the report). The cached-env idiom: libr3d/r3dh_logits_vocab.hip:584. */
+static bool t174_on() {
+    static const bool on = [] { const char* e = std::getenv("R3D_T174");
+                                return e && e[0] && e[0] != '0'; }();
+    return on;
+}
+
 int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     if (only.empty() || only == "fp8") {
@@ -346,6 +355,7 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "i8") {
         fp8_case(100, 256, 384, true);
         fp8_case(520, 1024, 384, true);
+        if (t174_on()) fp8_case(8, 2816, 8192, true);   /* Gemma 4 26B down at 2 seqs x MTP d3: 8 x 8192 B of staging */
     }
     if (only.empty() || only == "mx") {
         mx_case(100, 272, 640, true);

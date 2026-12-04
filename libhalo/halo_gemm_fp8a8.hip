@@ -1083,6 +1083,14 @@ __global__ __launch_bounds__(512) void halo_gemm_i8v_kernel(
     if constexpr (CH::on) halo_chain_done();
 }
 
+/* R3D_T174=1: decline a GEMV staging that cannot fit, as libr3d's copy of this kernel does
+ * (libr3d/r3dh_gemm_i8a8.hip:470-475). Unset or 0: the old launch, byte for byte. */
+static bool i8v_lds_fits() {
+    static const bool on = [] { const char* e = std::getenv("R3D_T174");
+                                return e && e[0] && e[0] != '0'; }();
+    return on;
+}
+
 /* Whether the GEMV serves a launch: a few rows, the activation small enough to stage (eight waves
  * of STG loads cover it), 16-byte rows. */
 static bool i8v_takes(int M, int K, int a_ld, const void* A) {
@@ -1103,6 +1111,10 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
     const size_t smem = (size_t)M * K + (SK > 1 ? (size_t)waves * 16 * MR * 4 : 0);
+    /* The staging is M x K bytes of LDS: at M 8, K 8192 that is 64 KiB before the split partials, over
+     * gfx11's workgroup limit, and the launch comes back a device error. Decline so i8_gemm falls
+     * through to the LDS-tiled kernel, which stages nothing (report 62:5-11). */
+    if (i8v_lds_fits() && smem >= 64u * 1024u) return -1;
     const int rotf = 1;
 #define I8VG(MR_, CH_) hipLaunchKernelGGL((halo_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
