@@ -533,18 +533,24 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         for (uint32_t j = 0; j < NT; ++j) {
             if (j * 16u < mg) {
                 v8i_t raw = v8i_t(BIAS ? kRbBias : 0);
+                if (__builtin_expect(go.teal != 0, 0)) {   /* issue 123: TEAL gate, its own loop so the plain tile's WMMA chain is untouched */
 #pragma unroll
-                for (uint32_t ks = 0; ks < 8; ++ks) {
-                    union { v4i_t v; signed char b8[16]; } bf;
-                    bf.v = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
-                    if (go.teal) {   /* issue 123: TEAL gate -- zero the small rotated codes */
+                    for (uint32_t ks = 0; ks < 8; ++ks) {
+                        union { v4i_t v; signed char b8[16]; } bf;
+                        bf.v = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
 #pragma unroll
                         for (int e = 0; e < 16; ++e) {
                             const int m = bf.b8[e] < 0 ? -bf.b8[e] : bf.b8[e];
                             if (m < (int)go.teal) bf.b8[e] = 0;
                         }
+                        raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, bf.v, raw, false);
                     }
-                    raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, bf.v, raw, false);
+                } else {
+#pragma unroll
+                    for (uint32_t ks = 0; ks < 8; ++ks) {
+                        const v4i_t b = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
+                        raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, b, raw, false);
+                    }
                 }
                 const float as = XS[(size_t)tok[j] * xs_ld + kb];
                 if constexpr (BIAS) {
