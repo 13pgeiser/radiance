@@ -292,6 +292,9 @@ public:
          * can hit it: every entry and, where the model resumes from state, the snapshot. */
         int64_t imports = 0, import_entries = 0, import_bytes = 0, import_ns = 0;
         int64_t import_refused = 0, import_short = 0, import_failed = 0;
+        int64_t p2p_stream_chunks_out = 0, p2p_stream_chunks_in = 0;
+        int64_t p2p_backpressure_ns = 0;
+        int64_t p2p_ring_cap_slots = 0, p2p_ring_free_slots = 0;
         ParcelPool::Stats pool;
     };
     HandoffStats handoff_stats() const;
@@ -326,8 +329,15 @@ private:
     std::vector<std::pair<int, int>> p2p_peers_ok_;
     std::vector<std::pair<std::weak_ptr<P2PParcelArena>, uint64_t>> p2p_arena_wakes_;
     bool enable_handoff_p2p(const ParcelLayout& want);
+    /* Per-rank compute completion events recorded on step_loop right after a prefill chunk (and
+     * any final snapshot save) so the async export pump thread never touches ctx.stream(). */
+    struct ExportEvents {
+        std::vector<RadEvent> ev;
+        std::vector<int>      dev;
+        ~ExportEvents();
+    };
     /* Prefill-only requests (or intermediate streaming chunks) queued for copy out, oldest first;
-     * the front one is copied into its parcel by the tiers' pump (tier_tick). */
+     * drained continuously on export_thread_ while GPU prefill runs the next chunk. */
     struct Export {
         uint64_t id = 0;
         uint32_t gen = 0;
@@ -335,20 +345,31 @@ private:
         int64_t  from_entry = 0;
         int64_t  to_entry = 0;
         bool     is_final = true;
+        bool     snap_queued = false;       /* at least one rank enqueued a snapshot save */
+        int      snap_err = 0;
+        std::shared_ptr<ExportEvents> ready_ev;
         std::vector<int32_t> chunk_slots;   /* allocated on demand for p2p_streaming */
         uint64_t t0 = 0;                    /* when this chunk/prompt step was committed */
-        uint64_t wait_t0 = 0;               /* backpressure wait start if p2p_arena full */
     };
-    std::deque<Export> exports_;
     std::vector<Scheduler::ExportDue> export_due_;
-    /* Starts the front export's copy; false when none went out (nothing waits, backpressure wait,
-     * or the ones that did were stale or could not be planned and were ended). */
-    bool export_issue(TierPump& P);
-    /* Under the scheduler's lock: the jobs of one export (or streaming chunk), and on the final
-     * chunk its state saved into the parcel on the compute streams. */
-    int  export_plan_locked(const Export& x, std::vector<TierJob>* jobs, bool* queued);
-    void export_finish(TierPump& P);
-    bool export_fence(bool compute);
+    std::mutex                        tierx_mu_;   /* serializes TierExec issue_copy / issue_restore across step_loop and export_thread_ */
+    std::mutex                        export_q_mu_;
+    std::condition_variable           export_q_cv_;
+    std::condition_variable           export_done_cv_;
+    std::deque<Export>                export_q_;
+    std::vector<std::shared_ptr<ExportEvents>> export_ev_pool_;
+    std::atomic<int64_t>              export_inflight_{0};
+    bool                              export_stop_ = false;
+    std::thread                       export_thread_;
+    void export_pump_start();
+    void export_pump_stop();
+    void drain_export_pump();
+    void notify_export_pump();
+    void export_pump_loop();
+    void export_run_one(Export& x);
+    /* Under the scheduler's lock: plan KV writeback jobs for one export (or streaming chunk). */
+    int  export_plan_kv_locked(const Export& x, std::vector<TierJob>* jobs);
+    bool export_fence_async(const Export& x, bool wait_snap);
     std::vector<std::shared_ptr<KVParcel>> parcel_kept_;
     /* The decode end, at admission, under the scheduler's lock (installed in restore_fn): what
      * the request's parcel holds and this engine's cache does not becomes cache entries and a
@@ -374,6 +395,8 @@ private:
         std::atomic<int64_t> exports{0}, export_failed{0}, export_bytes{0}, export_ns{0};
         std::atomic<int64_t> imports{0}, import_entries{0}, import_bytes{0}, import_ns{0};
         std::atomic<int64_t> import_refused{0}, import_short{0}, import_failed{0};
+        std::atomic<int64_t> p2p_stream_chunks_out{0}, p2p_stream_chunks_in{0};
+        std::atomic<int64_t> p2p_backpressure_ns{0};
     } hand_;
     /* serve()'s startup stall watch, released when the server listens (run_server) or the KL
      * mode starts (run_kld). */

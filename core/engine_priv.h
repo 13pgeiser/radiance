@@ -105,13 +105,6 @@ struct TierPump {
     std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
     int64_t              max_copy = 0;
     int                  slow_budget = 0;   /* capacity drops one plan may make */
-    /* The batch out is a handoff's copy into its parcel (Engine::export_issue), not the tiers':
-     * its jobs have no record, so it is never reported to them. `export_result` is 0 while it is
-     * in flight, then 1 or a negative status until tier_tick ends the request; flush_copies,
-     * which runs under the scheduler's lock, lands it and leaves the ending to the next tick. */
-    bool                 exporting = false;
-    int                  export_result = 0;
-    bool                 export_fenced = true;
 };
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step

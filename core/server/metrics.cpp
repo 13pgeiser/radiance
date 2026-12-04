@@ -665,6 +665,30 @@ std::string Metrics::render() const {
                         "prefill's start until the request that generates from it is done.", L,
                         (double)h.pool_in_use_bytes);
             }
+            if (h.p2p_stream_chunks_out > 0 || h.p2p_stream_chunks_in > 0 ||
+                h.p2p_backpressure_ns > 0 || h.p2p_ring_cap_slots > 0) {
+                w.help("radiance:handoff_p2p_stream_chunks_total",
+                       "Disaggregated prefill: intermediate KV chunks streamed over P2P VRAM "
+                       "(end=\"prefill\" pushed, end=\"decode\" scattered and recycled).",
+                       "counter");
+                w.out += "radiance:handoff_p2p_stream_chunks_total" + out + ' ' +
+                         num((double)h.p2p_stream_chunks_out) + '\n';
+                w.out += "radiance:handoff_p2p_stream_chunks_total" + in + ' ' +
+                         num((double)h.p2p_stream_chunks_in) + '\n';
+                w.counter("radiance:handoff_p2p_backpressure_seconds_total",
+                          "Disaggregated prefill: time the prefill export pump waited for free "
+                          "slots in decode's P2P VRAM staging ring.", L,
+                          (double)h.p2p_backpressure_ns * 1e-9);
+                if (h.p2p_ring_cap_slots > 0) {
+                    w.gauge("radiance:handoff_p2p_ring_cap_slots",
+                            "Disaggregated prefill: total KV staging slots per decode card in the "
+                            "P2P VRAM ring (--handoff-p2p-mib).", L,
+                            (double)h.p2p_ring_cap_slots);
+                    w.gauge("radiance:handoff_p2p_ring_free_slots",
+                            "Disaggregated prefill: currently free KV staging slots in the P2P "
+                            "VRAM ring.", L, (double)h.p2p_ring_free_slots);
+                }
+            }
         }
         w.counter("radiance:prefix_restore_cuts_total",
                   "Restores from the host tier the pool could not hold whole, even after giving "

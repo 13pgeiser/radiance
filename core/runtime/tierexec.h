@@ -128,7 +128,7 @@ public:
      * given; `copy_state` says when it has landed. One batch at a time: the engine issues the next
      * only after this one reports, so the staging and index buffers are reused without a wait. */
     int  issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into = nullptr,
-                    const P2PPush* p2p_out = nullptr);
+                    const P2PPush* p2p_out = nullptr, RadEvent compute_ev = nullptr);
     /* 1 when nothing is out or the last batch has landed, 0 while it is in flight, negative when
      * the transfer stream reported an error. Taking the answer clears it. */
     int  copy_state();
@@ -266,7 +266,7 @@ private:
     /* The hash of one entry as the slot holds it: the replicated window, then this rank's own. */
     uint64_t entry_sum(const char* slot) const;
     int  enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
-                      const P2PPush* p2p_out);
+                      const P2PPush* p2p_out, RadEvent compute_ev);
 
     bool      enabled_ = false;
     bool      leader_ = false;   /* this rank chooses block ids; the others follow */

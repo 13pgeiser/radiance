@@ -509,7 +509,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
 /* ------------------------------------------------------------------ copy on idle */
 
 int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
-                         const P2PPush* p2p_out) {
+                         const P2PPush* p2p_out, RadEvent compute_ev) {
     if (!enabled_ || jobs.empty()) return RAD_OK;
     if (p2p_out) {
         if (p2p_out->targets.empty()) return RAD_E_INVAL;
@@ -520,7 +520,7 @@ int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAren
     }
     TIER_TRY(rad_dev_set(device_), "selecting the rank device");
     TIER_TRY(device_init(), "building the transfer staging");
-    const int st = enqueue_copy(jobs, compute, into, p2p_out);
+    const int st = enqueue_copy(jobs, compute, into, p2p_out, compute_ev);
     /* Drain a partly enqueued copy before its host slots are freed by the report, or a queued
      * transfer would land on the slot's next owner. */
     if (st != RAD_OK) (void)rad_stream_sync(stream_);
@@ -528,7 +528,7 @@ int TierExec::issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAren
 }
 
 int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
-                           const P2PPush* p2p_out) {
+                           const P2PPush* p2p_out, RadEvent compute_ev) {
     const HostArena* arena = p2p_out ? nullptr : (into ? into : &tiers_->arena());
     order_.clear();
     for (TierJob& j : jobs) if (!j.blocks.empty()) order_.push_back(&j);
@@ -539,9 +539,15 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
         if (!blocks_backed(j->blocks, p2p_out ? "P2P copy to decode" : "copy to host"))
             return RAD_E_STATE;
 
-    /* Stream-ordered after everything given to compute, including the step that wrote these. */
-    TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the copy after the step");
-    TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the copy after the step");
+    /* Stream-ordered after everything given to compute, including the step that wrote these.
+     * When `compute_ev` was pre-recorded on the step thread, wait on it directly so an async
+     * export pump thread never touches the compute stream. */
+    if (compute_ev) {
+        TIER_TRY(rad_event_wait(stream_, compute_ev), "ordering the copy after the step");
+    } else {
+        TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the copy after the step");
+        TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the copy after the step");
+    }
 
     if (n > 0) {
         const int64_t ng = (int64_t)gi_.size();
@@ -735,6 +741,36 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
         if (p2p_in) rad_dev_host_wrote();
         for (int64_t b = 0; b < c && st == RAD_OK; b += max_batch_) {
             const int64_t cc = std::min<int64_t>(max_batch_, c - b);
+            if (p2p_in) {
+                /* Direct zero-bounce scatter from p2p_in into decode's KV pool when slots form
+                 * <=4 contiguous runs (normal sequential or single-wraparound allocation), cutting
+                 * decode HBM traffic in half compared to bouncing through stage_. */
+                struct P2PRun { int64_t k, len; int32_t s0; };
+                P2PRun runs[4];
+                int n_runs = 0;
+                for (int64_t k = 0; k < cc && n_runs <= 4; ) {
+                    const int32_t s0 = order_[s + (size_t)(b + k)]->host_slot;
+                    int64_t r = 1;
+                    while (k + r < cc &&
+                           order_[s + (size_t)(b + k + r)]->host_slot == s0 + (int32_t)r)
+                        ++r;
+                    if (n_runs < 4) runs[n_runs] = { k, r, s0 };
+                    ++n_runs;
+                    k += r;
+                }
+                if (n_runs <= 4) {
+                    for (int rr = 0; rr < n_runs && st == RAD_OK; ++rr) {
+                        void* p2p_base = p2p_in->rank_at(p2p_rank, runs[rr].s0);
+                        if (!p2p_base) { st = RAD_E_INVAL; break; }
+                        for (size_t gidx = 0; gidx < ng && st == RAD_OK; ++gidx)
+                            for (int64_t l = 0; l < gi_[gidx].n_layers && st == RAD_OK && !gi_[gidx].zero; ++l)
+                                st = run_rows(gi_[gidx].scatter, /*scatter=*/true, gi_[gidx], l,
+                                              p2p_base, d + (int64_t)gidx * c + b + runs[rr].k,
+                                              runs[rr].len);
+                    }
+                    continue;
+                }
+            }
             if ((st = copy_runs(order_, s + (size_t)b, cc, /*out=*/false, arena, slice,
                                 nullptr, p2p_in, p2p_rank)) != RAD_OK)
                 break;

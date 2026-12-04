@@ -44,6 +44,10 @@ struct HandoffCounters {
      * computed here. */
     int64_t imports = 0, import_entries = 0, import_bytes = 0, import_ns = 0;
     int64_t import_refused = 0, import_short = 0, import_failed = 0;
+    /* Chunk-level P2P streaming telemetry. */
+    int64_t p2p_stream_chunks_out = 0, p2p_stream_chunks_in = 0;
+    int64_t p2p_backpressure_ns = 0;
+    int64_t p2p_ring_cap_slots = 0, p2p_ring_free_slots = 0;
 };
 
 /* ------------------------------------------------------------------ primitives */
