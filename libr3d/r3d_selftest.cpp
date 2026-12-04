@@ -9013,6 +9013,13 @@ static void router_perf_main(long long M)
     }
 }
 
+/* 175: R3D_T175=<elements> times 200 back-to-back 2-rank all-reduce launches at that fp32 message size
+ * (2560 elements = 10 KiB, the 27B's bf16 5120-wide residual). Unset or 0: the check is unchanged. */
+static const long long kArBench = [] {
+    const char* p = std::getenv("R3D_T175");
+    return p && *p ? std::atoll(p) : 0LL;
+}();
+
 /* ------------------------------------------------------------------ the two-rank all-reduce
  * The collective rows need a peer, so no single-process row loop can run them (they have no operand
  * description and the loop skips them). This runs the exact two-rank all-reduce the way the engine
@@ -9077,6 +9084,25 @@ static void ar_rank_worker(ArRank* t) {
         for (long long i = 0; i < t->numel; ++i)
             if (got[(size_t)i] != (float)(3 * (1 + i % 7) * (round + 1))) ++t->bad;
     }
+    if (kArBench > 0 && t->rc_launch == RAD_OK) {
+        hipEvent_t e0 = nullptr, e1 = nullptr;
+        hipEventCreate(&e0); hipEventCreate(&e1);
+        hipEventRecord(e0, st);
+        RadTensor ts[2] = { vec(din.p, RAD_F32, t->numel), vec(dout.p, RAD_F32, t->numel) };
+        RadArgs ab{};
+        ab.t = ts; ab.n_t = 2; ab.p = p.data(); ab.n_p = (int)p.size();
+        ab.instance = t->inst; ab.rank = t->rank; ab.world_size = 2;
+        for (int i = 0; i < 200; ++i) t->rc_launch = t->row->launch(&ab, (RadStream)st);
+        hipEventRecord(e1, st);
+        hipEventSynchronize(e1);
+        float ms = 0.f;
+        hipEventElapsedTime(&ms, e0, e1);
+        const double us = 1000.0 * (double)ms / 200.0;
+        std::printf("  ar_bench %-28s numel=%lld rank=%d calls=200 us=%.2f MB_per_s=%.1f\n",
+                    t->row->name, t->numel, t->rank, us,
+                    us > 0.0 ? (double)t->numel * 4.0 / us : 0.0);
+        hipEventDestroy(e0); hipEventDestroy(e1);
+    }
 }
 #endif
 
@@ -9115,7 +9141,7 @@ static void check_ar_two_rank() {
         r0.row = r1.row = row; r0.rank = 0; r1.rank = 1;
         r0.dev = devs[0]; r1.dev = devs[1];
         r0.one_card = r1.one_card = one_card;
-        r0.numel = r1.numel = 8192;
+        const long long numel = kArBench > 0 ? kArBench : 8192; r0.numel = r1.numel = numel;
         std::thread ta(ar_rank_worker, &r0), tb(ar_rank_worker, &r1);
         ta.join(); tb.join();
         if (r0.rc_init != RAD_OK || r1.rc_init != RAD_OK) {
