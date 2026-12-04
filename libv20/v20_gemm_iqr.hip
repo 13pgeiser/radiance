@@ -560,13 +560,14 @@ __device__ __forceinline__ void unpack_i2x16_packed(uint32_t w, uint32_t& d0, ui
     d3 = (((w >> 6u) & kM2) + kB2) ^ kS8;
 }
 
-/* Unpack 32 i3_pack32-encoded signed 3-bit weights from 3 planar dwords (1.156 VALU/wt, 0 perm):
- *   d[0..7] = 8 consecutive signed int8x4 dwords covering 32 columns. */
+/* Unpack 32 planar 3-bit weights from 3 dwords into 8 consecutive signed int8x4 dwords:
+ *   - IS_TABLE == false (kSigned i3): bias-subtract + sign flip (1.156 VALU/wt, 0 perm).
+ *   - IS_TABLE == true  (kTable  t3): single-op v_perm_b32 LUT lookup (0.906 VALU/wt, 8 entries). */
+template <bool IS_TABLE = false>
 __device__ __forceinline__ void unpack_i3x32_packed(uint32_t w0, uint32_t w1, uint32_t w2,
-                                                    uint32_t (&d)[8]) {
+                                                    uint32_t (&d)[8],
+                                                    uint32_t tbl_lo = 0u, uint32_t tbl_hi = 0u) {
     constexpr uint32_t kM3 = 0x07070707u;
-    constexpr uint32_t kB3 = 0x7C7C7C7Cu;
-    constexpr uint32_t kS8 = 0x80808080u;
     const uint32_t u0 =  w0        & kM3;
     const uint32_t u1 = (w0 >> 3u) & kM3;
     const uint32_t u2 = ((w0 >> 6u) & 0x03030303u) | ((w1 << 2u) & 0x04040404u);
@@ -575,14 +576,27 @@ __device__ __forceinline__ void unpack_i3x32_packed(uint32_t w0, uint32_t w1, ui
     const uint32_t u5 = ((w1 >> 7u) & 0x01010101u) | ((w2 << 1u) & 0x06060606u);
     const uint32_t u6 = (w2 >> 2u) & kM3;
     const uint32_t u7 = (w2 >> 5u) & kM3;
-    d[0] = (u0 + kB3) ^ kS8;
-    d[1] = (u1 + kB3) ^ kS8;
-    d[2] = (u2 + kB3) ^ kS8;
-    d[3] = (u3 + kB3) ^ kS8;
-    d[4] = (u4 + kB3) ^ kS8;
-    d[5] = (u5 + kB3) ^ kS8;
-    d[6] = (u6 + kB3) ^ kS8;
-    d[7] = (u7 + kB3) ^ kS8;
+    if constexpr (IS_TABLE) {
+        d[0] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u0);
+        d[1] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u1);
+        d[2] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u2);
+        d[3] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u3);
+        d[4] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u4);
+        d[5] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u5);
+        d[6] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u6);
+        d[7] = __builtin_amdgcn_perm(tbl_hi, tbl_lo, u7);
+    } else {
+        constexpr uint32_t kB3 = 0x7C7C7C7Cu;
+        constexpr uint32_t kS8 = 0x80808080u;
+        d[0] = (u0 + kB3) ^ kS8;
+        d[1] = (u1 + kB3) ^ kS8;
+        d[2] = (u2 + kB3) ^ kS8;
+        d[3] = (u3 + kB3) ^ kS8;
+        d[4] = (u4 + kB3) ^ kS8;
+        d[5] = (u5 + kB3) ^ kS8;
+        d[6] = (u6 + kB3) ^ kS8;
+        d[7] = (u7 + kB3) ^ kS8;
+    }
 }
 
 
@@ -1528,13 +1542,16 @@ __global__ __launch_bounds__(kSgnTileThreads) V20_WAVES(2) void iqr_s2_tiled_ker
  * One block owns one 16-row tile (rt = blockIdx.x) with KW wave64s striding across kb.
  * Every weight load is a 100% contiguous 256B (4 exact 64B cache lines) NT transaction,
  * with 1-step software prefetch across kb + KW. */
-template <uint32_t MT, uint32_t KW, bool A_ALIGN16>
+template <uint32_t MT, uint32_t KW, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(KW * kWave) void iqr_s3_decode_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, uint32_t M, uint32_t nkb,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     __shared__ float s_red[KW][16u * MT];
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
 
     const uint32_t tid  = (uint32_t)threadIdx.x;
     const uint32_t lane = tid & (kWave - 1u);
@@ -1567,7 +1584,7 @@ __global__ __launch_bounds__(KW * kWave) void iqr_s3_decode_kernel(
         }
 
         uint32_t wd[8];
-        unpack_i3x32_packed(cw0, cw1, cw2, wd);
+        unpack_i3x32_packed<IS_TABLE>(cw0, cw1, cw2, wd, tbl_lo, tbl_hi);
 
         const float sb = (kl == 0u)
             ? bf16_to_f32((uint16_t)ldg_u16(S + ((size_t)rt * nkb + kb) * 16u + r))
@@ -1620,13 +1637,16 @@ __global__ __launch_bounds__(KW * kWave) void iqr_s3_decode_kernel(
 /* Zero-dynamic-LDS 2-tile/wave64 (32-row) decode for kSigned i3 (M = 2..4):
  * Each wave64 loads A[MT, 32] once from L1 (broadcast across 16 rows/tile x 2 tiles = 32-way
  * A reuse!), 1-step prefetches both 768B tiles, and eliminates inner-loop xor_sum via linearity. */
-template <uint32_t MT, bool A_ALIGN16>
+template <uint32_t MT, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(256) V20_WAVES(4) void iqr_s3_decode_nr2_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, uint32_t M, uint32_t N, uint32_t nkb,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     __shared__ float s_red[4][32u * MT];
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
 
     const uint32_t tid   = (uint32_t)threadIdx.x;
     const uint32_t lane  = tid & (kWave - 1u);
@@ -1679,8 +1699,15 @@ __global__ __launch_bounds__(256) V20_WAVES(4) void iqr_s3_decode_nr2_kernel(
         }
 
         uint32_t wda[8], wdb[8];
-        unpack_i3x32_packed(cw0a, cw1a, cw2a, wda);
-        unpack_i3x32_packed(cw0b, cw1b, cw2b, wdb);
+        if constexpr (IS_TABLE) {
+            uint32_t vlo = tbl_lo;
+            asm volatile("" : "+v"(vlo));
+            unpack_i3x32_packed<true>(cw0a, cw1a, cw2a, wda, vlo, tbl_hi);
+            unpack_i3x32_packed<true>(cw0b, cw1b, cw2b, wdb, vlo, tbl_hi);
+        } else {
+            unpack_i3x32_packed<false>(cw0a, cw1a, cw2a, wda, 0u, 0u);
+            unpack_i3x32_packed<false>(cw0b, cw1b, cw2b, wdb, 0u, 0u);
+        }
 
         const float sb0 = ok0 ? bf16_to_f32((uint16_t)ldg_u16(S + ((size_t)rt0 * nkb + kb) * 16u + r)) : 0.0f;
         const float sb1 = ok1 ? bf16_to_f32((uint16_t)ldg_u16(S + ((size_t)rt1 * nkb + kb) * 16u + r)) : 0.0f;
@@ -1748,16 +1775,19 @@ __global__ __launch_bounds__(256) V20_WAVES(4) void iqr_s3_decode_nr2_kernel(
  *     (2) Unpacks W directly in registers (zero sB LDS round-trip, zero __syncthreads inside K-loop!).
  *   - ds_read_b128 from sA[kw][m][kl*8] is 100% broadcast across 16 rows with 0 bank conflicts.
  *   - ~64 VGPRs, 4.7 KiB LDS -> V20_WAVES(3), 0 VGPR spills. */
-template <uint32_t MT, bool A_ALIGN16>
+template <uint32_t MT, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(256) V20_WAVES(3) void iqr_s3_decode_nr2_sa_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, uint32_t M, uint32_t N, uint32_t nkb,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(MT == 8u || MT == 16u, "MT must be 8 or 16");
     const uint32_t m_base = (uint32_t)blockIdx.y * MT;
     if (m_base >= M) return;
     const uint32_t m_rem = (M - m_base < MT) ? (M - m_base) : MT;
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
     union Shared {
         struct {
             __align__(16) uint32_t sA[4][MT][36];
@@ -1822,8 +1852,15 @@ __global__ __launch_bounds__(256) V20_WAVES(3) void iqr_s3_decode_nr2_sa_kernel(
         const float sb1 = ok1 ? bf16_to_f32((MT <= 8u) ? cs1 : (uint16_t)ldg_u16(S + ((size_t)rt1 * nkb + kb) * 16u + r)) : 0.0f;
 
         uint32_t wda[8], wdb[8];
-        unpack_i3x32_packed(cw0a, cw1a, cw2a, wda);
-        unpack_i3x32_packed(cw0b, cw1b, cw2b, wdb);
+        if constexpr (IS_TABLE) {
+            uint32_t vlo = tbl_lo;
+            asm volatile("" : "+v"(vlo));
+            unpack_i3x32_packed<true>(cw0a, cw1a, cw2a, wda, vlo, tbl_hi);
+            unpack_i3x32_packed<true>(cw0b, cw1b, cw2b, wdb, vlo, tbl_hi);
+        } else {
+            unpack_i3x32_packed<false>(cw0a, cw1a, cw2a, wda, 0u, 0u);
+            unpack_i3x32_packed<false>(cw0b, cw1b, cw2b, wdb, 0u, 0u);
+        }
 
         /* Wave64 lockstep barrier (orders sA writes before sA reads). */
         __builtin_amdgcn_wave_barrier();
@@ -1931,17 +1968,20 @@ __global__ __launch_bounds__(256) V20_WAVES(3) void iqr_s3_decode_nr2_sa_kernel(
  *   - TN=32, KW=4: 26.1 KiB LDS (2 blk/CU = 8 waves/CU),  V20_WAVES(2), half the A traffic. */
 constexpr uint32_t kS3M16Pad = 34u; /* 32 dwords + 2 pad: 8B-aligned, 0-conflict ds_read_b64 */
 
-template <uint32_t TM, uint32_t TN, uint32_t KW, bool A_ALIGN16>
+template <uint32_t TM, uint32_t TN, uint32_t KW, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(KW * kWave) V20_WAVES((TM == 8u && TN == 16u) ? 4 : (TN == 16u ? 3 : 2)) void iqr_s3_m16_kw_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, uint32_t M, uint32_t N, uint32_t nkb,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(TM == 8u || TM == 16u, "TM must be 8 or 16");
     static_assert(TN == 16u || TN == 32u, "TN must be 16 or 32");
     static_assert(KW == 2u || KW == 4u, "KW must be 2 or 4");
     constexpr uint32_t MI = TM / 4u;
     constexpr uint32_t NJ = TN / 16u;
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
 
     union Shared {
         struct {
@@ -2007,7 +2047,7 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES((TM == 8u && TN == 16u) ? 4 :
 #pragma unroll
         for (uint32_t j = 0; j < NJ; ++j) {
             uint32_t wd[8];
-            unpack_i3x32_packed(w0_cur[j], w1_cur[j], w2_cur[j], wd);
+            unpack_i3x32_packed<IS_TABLE>(w0_cur[j], w1_cur[j], w2_cur[j], wd, tbl_lo, tbl_hi);
             *(v20_u32x2*)(&smem.k.sB[wave][j * 16u + br][kl * 8u + 0u]) = v20_u32x2{ wd[0], wd[1] };
             *(v20_u32x2*)(&smem.k.sB[wave][j * 16u + br][kl * 8u + 2u]) = v20_u32x2{ wd[2], wd[3] };
             *(v20_u32x2*)(&smem.k.sB[wave][j * 16u + br][kl * 8u + 4u]) = v20_u32x2{ wd[4], wd[5] };
@@ -2103,15 +2143,18 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES((TM == 8u && TN == 16u) ? 4 :
  *   - Cooperative LDS scales (sSA[TM], sSB[64]) + pointer-increment addressing cut VGPRs to
  *     <= 62 (V20_WAVES(4), Occupancy=4, 0 spills!) for TM in {16, 32} (27.0 TOPS at M=32) and
  *     102 (V20_WAVES(2), Occupancy=2, 0 spills!) with 4x4 quarter-tile for TM=64 (29.0 TOPS). */
-template <uint32_t TM, bool A_ALIGN16, bool B_NT>
+template <uint32_t TM, bool A_ALIGN16, bool B_NT, bool IS_TABLE = false>
 __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM == 16u) ? 4 : ((TM <= 48u) ? 3 : 2)) void iqr_s3_tiled_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, uint32_t M, uint32_t N, uint32_t nkb,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(TM == 16u || TM == 32u || TM == 48u || TM == 64u, "TM must be 16, 32, 48, or 64");
     constexpr uint32_t MI = TM / 16u;
     constexpr uint32_t kS3Pad16 = 36u;
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
 
     __shared__ __align__(16) uint32_t sA[TM][kS3Pad16];
     __shared__ __align__(16) uint32_t sB[kIqrTN][kS3Pad16];
@@ -2190,7 +2233,7 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM == 16u) ? 4 : ((TM <
         else if (is_sb) sSB[tid - TM] = bf16_to_f32((uint16_t)sc_raw);
         if (tile_live) {
             uint32_t wd[8];
-            unpack_i3x32_packed(w0_cur, w1_cur, w2_cur, wd);
+            unpack_i3x32_packed<IS_TABLE>(w0_cur, w1_cur, w2_cur, wd, tbl_lo, tbl_hi);
             *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x4{ wd[0], wd[1], wd[2], wd[3] };
             *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x4{ wd[4], wd[5], wd[6], wd[7] };
         } else {
@@ -2361,17 +2404,20 @@ static bool get_iqr_splitk_ws(hipStream_t stream, const void* out, size_t need_f
  *     V20_WAVES(2) + 4x4 quarter-tile for TM=64, 0 VGPR spills).
  *   - Last arriving split-K WG reduces partials in fixed s=0..split_k-1 order (bit-deterministic)
  *     via coherent L2 volatile reads (GLC on gfx906) and resets its counter to 0. */
-template <uint32_t TM, bool A_ALIGN16, bool B_NT>
+template <uint32_t TM, bool A_ALIGN16, bool B_NT, bool IS_TABLE = false>
 __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM == 48u) ? 3 : 2)) void iqr_s3_tiled_splitk_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, float* __restrict__ partials, uint32_t* __restrict__ counters,
     uint32_t M, uint32_t N, uint32_t nkb, uint32_t split_k,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(TM == 16u || TM == 32u || TM == 48u || TM == 64u, "TM must be 16, 32, 48, or 64");
     constexpr uint32_t TN = 64u;
     constexpr uint32_t MI = TM / 16u;
     constexpr uint32_t kS3Pad16 = 36u;
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
 
     __shared__ __align__(16) uint32_t sA[TM][kS3Pad16];
     __shared__ __align__(16) uint32_t sB[TN][kS3Pad16];
@@ -2426,14 +2472,17 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
     const bool sa_ok    = is_sa && (m0 + tid < M);
     const uint32_t sb_c = is_sb ? (n0 + (tid - TM)) : 0u;
     const bool sb_ok    = is_sb && (sb_c < N);
-    const float* asp    = AS + (size_t)(sa_ok ? (m0 + tid) : 0u) * sa_ld + kb_begin;
-    const uint16_t* sp  = S + ((size_t)(sb_ok ? (sb_c / 16u) : 0u) * nkb + kb_begin) * 16u + (sb_ok ? (sb_c & 15u) : 0u);
+    /* Unified scale pointer (1 VGPR pair + 1 raw VGPR instead of 2 pairs + 2 regs -> 0 spills!) */
+    const uintptr_t sc_ptr0 = is_sa
+        ? (uintptr_t)(AS + (size_t)(sa_ok ? (m0 + tid) : 0u) * sa_ld + kb_begin)
+        : (uintptr_t)(S + ((size_t)(sb_ok ? (sb_c / 16u) : 0u) * nkb + kb_begin) * 16u + (sb_ok ? (sb_c & 15u) : 0u));
+    const uintptr_t sc_step = is_sa ? sizeof(float) : (16u * sizeof(uint16_t));
+    uintptr_t sc_ptr = sc_ptr0;
 
     uint32_t w0_cur = 0u, w1_cur = 0u, w2_cur = 0u;
     v20_u32x4 ac0{ 0u, 0u, 0u, 0u };
     v20_u32x4 ac1{ 0u, 0u, 0u, 0u };
-    float sa_raw = 0.0f;
-    uint16_t sb_raw = 0u;
+    uint32_t sc_raw = 0u;
 
     if (kb_begin < kb_end) {
         if (tile_live) {
@@ -2443,18 +2492,18 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
         }
         if (a0_ok) ac0 = load_i8x16<A_ALIGN16, false>(ap0);
         if constexpr (TM > 32u) { if (a1_ok) ac1 = load_i8x16<A_ALIGN16, false>(ap1); }
-        if (sa_ok) sa_raw = ldg_f32(asp);
-        if (sb_ok) sb_raw = (uint16_t)ldg_u16(sp);
+        if (sa_ok)      sc_raw = ldg_u32((const uint32_t*)sc_ptr);
+        else if (sb_ok) sc_raw = (uint32_t)(uint16_t)ldg_u16((const uint16_t*)sc_ptr);
     }
 
     for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
         if (a_row_base < TM) *(v20_u32x4*)(&sA[a_row_base][a_stp * 4u]) = ac0;
         if constexpr (TM > 32u) { if (a_row_base + 32u < TM) *(v20_u32x4*)(&sA[a_row_base + 32u][a_stp * 4u]) = ac1; }
-        if (is_sa) sSA[tid] = sa_raw;
-        if (is_sb) sSB[tid - TM] = bf16_to_f32(sb_raw);
+        if (is_sa)      sSA[tid] = __uint_as_float(sc_raw);
+        else if (is_sb) sSB[tid - TM] = bf16_to_f32((uint16_t)sc_raw);
         if (tile_live) {
             uint32_t wd[8];
-            unpack_i3x32_packed(w0_cur, w1_cur, w2_cur, wd);
+            unpack_i3x32_packed<IS_TABLE>(w0_cur, w1_cur, w2_cur, wd, tbl_lo, tbl_hi);
             *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x4{ wd[0], wd[1], wd[2], wd[3] };
             *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x4{ wd[4], wd[5], wd[6], wd[7] };
         } else {
@@ -2467,8 +2516,7 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
             wp  += 192u;
             ap0 += kBlock;
             if constexpr (TM > 32u) ap1 += kBlock;
-            asp += 1u;
-            sp  += 16u;
+            sc_ptr += sc_step;
             if (tile_live) {
                 w0_cur = B_NT ? __builtin_nontemporal_load(wp +   0u) : ldg_u32(wp +   0u);
                 w1_cur = B_NT ? __builtin_nontemporal_load(wp +  64u) : ldg_u32(wp +  64u);
@@ -2476,8 +2524,8 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
             }
             if (a0_ok) ac0 = load_i8x16<A_ALIGN16, false>(ap0);
             if constexpr (TM > 32u) { if (a1_ok) ac1 = load_i8x16<A_ALIGN16, false>(ap1); }
-            if (sa_ok) sa_raw = ldg_f32(asp);
-            if (sb_ok) sb_raw = (uint16_t)ldg_u16(sp);
+            if (sa_ok)      sc_raw = ldg_u32((const uint32_t*)sc_ptr);
+            else if (sb_ok) sc_raw = (uint32_t)(uint16_t)ldg_u16((const uint16_t*)sc_ptr);
         }
 
         if constexpr (TM == 32u) {
@@ -2591,7 +2639,7 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
  *     V20_WAVES(2) + 4x4 quarter-tile for TM=64, 0 VGPR spills).
  *   - Optional SPLIT_K eliminates 60-CU wave-quantization tail on N=17408 (272->544 WGs) and
  *     N=34816 (544->1088 WGs): last split reduces FP32 gate/up -> BF16 SiLU*up -> g_part -> FWHT-128. */
-template <uint32_t TM, bool A_ALIGN16, bool SPLIT_K>
+template <uint32_t TM, bool A_ALIGN16, bool SPLIT_K, bool IS_TABLE = false>
 __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM == 48u) ? 3 : 2)) void iqr_s3_tiled_gated_fwht_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
@@ -2599,10 +2647,13 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
     float* __restrict__ sk_part, uint32_t* __restrict__ sk_ctr,
     uint16_t* __restrict__ g_part, uint32_t* __restrict__ g_ctr,
     uint32_t M, uint32_t n_half, uint32_t nkb, uint32_t split_k,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t q_ld, uint32_t qs_ld, uint32_t o_ld, int q_align4) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t q_ld, uint32_t qs_ld, uint32_t o_ld, int q_align4,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(TM == 16u || TM == 32u || TM == 48u || TM == 64u, "TM must be 16, 32, 48, or 64");
     constexpr uint32_t MI = TM / 16u;
     constexpr uint32_t kS3Pad16 = 36u;
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
 
     __shared__ __align__(16) uint32_t sA[TM][kS3Pad16];
     __shared__ __align__(16) uint32_t sB[kIqrTN][kS3Pad16];
@@ -2684,7 +2735,7 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
         if (is_sb) sSB[tid - TM] = bf16_to_f32(sb_raw);
         {
             uint32_t wd[8];
-            unpack_i3x32_packed(w0_cur, w1_cur, w2_cur, wd);
+            unpack_i3x32_packed<IS_TABLE>(w0_cur, w1_cur, w2_cur, wd, tbl_lo, tbl_hi);
             *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 0u]) = v20_u32x4{ wd[0], wd[1], wd[2], wd[3] };
             *(v20_u32x4*)(&sB[wave * 16u + br][kl * 8u + 4u]) = v20_u32x4{ wd[4], wd[5], wd[6], wd[7] };
         }
@@ -2878,14 +2929,17 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES((TM <= 32u) ? 4 : ((TM =
  *   - Half the VGPRs of NR=2 -> high occupancy (V20_WAVES(4..6)), 0 VGPR spills.
  *   - When SPLIT_K == true, gridDim.y splits K across blocks; last arriving split reduces in fixed
  *     s=0..split_k-1 order via coherent L2 volatile reads and resets its counter to 0. */
-template <uint32_t MT, uint32_t KW, bool A_ALIGN16, bool SPLIT_K>
+template <uint32_t MT, uint32_t KW, bool A_ALIGN16, bool SPLIT_K, bool IS_TABLE = false>
 __global__ __launch_bounds__(KW * kWave) V20_WAVES((MT <= 2u) ? 6 : ((MT <= 4u) ? 5 : 4)) void iqr_s3_decode_nr1_sa_splitk_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, float* __restrict__ partials, uint32_t* __restrict__ counters,
     uint32_t M, uint32_t N, uint32_t nkb, uint32_t split_k,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(MT == 2u || MT == 4u || MT == 8u, "MT must be 2, 4, or 8");
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
     union Shared {
         struct {
             __align__(16) uint32_t sA[KW][MT][36];
@@ -2943,7 +2997,7 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES((MT <= 2u) ? 6 : ((MT <= 4u) 
 
         const float sb = bf16_to_f32(csp);
         uint32_t wd[8];
-        unpack_i3x32_packed(cw0, cw1, cw2, wd);
+        unpack_i3x32_packed<IS_TABLE>(cw0, cw1, cw2, wd, tbl_lo, tbl_hi);
 
         __builtin_amdgcn_wave_barrier();
 
@@ -3049,15 +3103,18 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES((MT <= 2u) ? 6 : ((MT <= 4u) 
  *     and the 8th arriving block runs v20_fwht128_half32 + i8 quant directly across its 8 half-waves!
  *   - Eliminates 64 extra kernel launches + M*N BF16 HBM2 scratch traffic per step! */
 
-template <uint32_t MT, bool A_ALIGN16>
+template <uint32_t MT, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(256) V20_WAVES((MT <= 4u) ? 4 : ((MT <= 8u) ? 3 : 2)) void iqr_s3_gated_fwht_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ S,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint8_t* __restrict__ Q, float* __restrict__ QS, uint16_t* __restrict__ O,
     float* __restrict__ partials, uint32_t* __restrict__ counters,
     uint32_t M, uint32_t n_half, uint32_t nkb,
-    uint32_t a_ld, uint32_t sa_ld, uint32_t q_ld, uint32_t qs_ld, uint32_t o_ld, int q_align4) {
+    uint32_t a_ld, uint32_t sa_ld, uint32_t q_ld, uint32_t qs_ld, uint32_t o_ld, int q_align4,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(MT == 2u || MT == 4u || MT == 8u || MT == 16u, "MT in {2,4,8,16}");
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    if constexpr (IS_TABLE) { tbl_lo = TBL[0]; tbl_hi = TBL[1]; }
     union Shared {
         struct {
             __align__(16) uint32_t sA[4][MT][36];
@@ -3120,8 +3177,15 @@ __global__ __launch_bounds__(256) V20_WAVES((MT <= 4u) ? 4 : ((MT <= 8u) ? 3 : 2
         const float sb1 = bf16_to_f32(cs1);
 
         uint32_t wda[8], wdb[8];
-        unpack_i3x32_packed(cw0a, cw1a, cw2a, wda);
-        unpack_i3x32_packed(cw0b, cw1b, cw2b, wdb);
+        if constexpr (IS_TABLE) {
+            uint32_t vlo = tbl_lo;
+            asm volatile("" : "+v"(vlo));
+            unpack_i3x32_packed<true>(cw0a, cw1a, cw2a, wda, vlo, tbl_hi);
+            unpack_i3x32_packed<true>(cw0b, cw1b, cw2b, wdb, vlo, tbl_hi);
+        } else {
+            unpack_i3x32_packed<false>(cw0a, cw1a, cw2a, wda, 0u, 0u);
+            unpack_i3x32_packed<false>(cw0b, cw1b, cw2b, wdb, 0u, 0u);
+        }
 
         __builtin_amdgcn_wave_barrier();
 
@@ -3250,7 +3314,7 @@ __global__ __launch_bounds__(256) V20_WAVES((MT <= 4u) ? 4 : ((MT <= 8u) ? 3 : 2
     }
 }
 
-template <uint32_t B>
+template <uint32_t B, bool IS_TABLE = false>
 int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, const float* AS,
                         uint16_t* Y, uint32_t M, uint32_t N, uint32_t nkb,
                         uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld, hipStream_t st) {
@@ -3372,7 +3436,11 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
                 W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
         }
     } else {
-        static_assert(B == 3u, "kSigned supports B in {2, 3, 4}");
+        static_assert(B == 3u, "kSigned/kTable fast path supports B in {2, 3, 4}");
+        constexpr Form kT3Form{ kTable, 3u, 0u, 0u, 0u, kBf16, 0u, 0u };
+        const uint32_t* TBL = IS_TABLE
+            ? (const uint32_t*)(W + aux_off(kT3Form, (int64_t)N, (int64_t)K))
+            : nullptr;
         if (M <= 8u && M >= 2u && N <= 8192u && nkb >= 12u && !(M > 4u && N >= 5120u && nkb >= 48u)) {
             /* NR=1 wave-private sA-LDS (+ Split-K for N <= 5120): kills 60-CU tail effect on
              * attn_k/v (N=512), ffn_down/ssm_out/attn_out (N=5120), attn_qg (6144), ssm_inz (8192). */
@@ -3391,12 +3459,12 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
 #define V20_S3_NR1_SA(MT_, KW_, SKB_)                                                             \
             do {                                                                                  \
                 const dim3 grid(n_tiles, split_k);                                                \
-                if (a_al16) iqr_s3_decode_nr1_sa_splitk_kernel<MT_, KW_, true, SKB_>              \
+                if (a_al16) iqr_s3_decode_nr1_sa_splitk_kernel<MT_, KW_, true, SKB_, IS_TABLE>    \
                     <<<grid, dim3((KW_) * kWave), 0, st>>>(                                       \
-                        W, BS, A, AS, Y, sk_p, sk_c, M, N, nkb, split_k, a_ld, sa_ld, y_ld);      \
-                else iqr_s3_decode_nr1_sa_splitk_kernel<MT_, KW_, false, SKB_>                    \
+                        W, BS, A, AS, Y, sk_p, sk_c, M, N, nkb, split_k, a_ld, sa_ld, y_ld, TBL); \
+                else iqr_s3_decode_nr1_sa_splitk_kernel<MT_, KW_, false, SKB_, IS_TABLE>          \
                     <<<grid, dim3((KW_) * kWave), 0, st>>>(                                       \
-                        W, BS, A, AS, Y, sk_p, sk_c, M, N, nkb, split_k, a_ld, sa_ld, y_ld);      \
+                        W, BS, A, AS, Y, sk_p, sk_c, M, N, nkb, split_k, a_ld, sa_ld, y_ld, TBL); \
             } while (0)
             if (split_k > 1u) {
                 if (M <= 2u)      V20_S3_NR1_SA(2u, 2u, true);
@@ -3413,10 +3481,10 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
                 const dim3 grid(((N / 16u) + 1u) / 2u);
 #define V20_S3_NR2(MT_)                                                                           \
                 do {                                                                              \
-                    if (a_al16) iqr_s3_decode_nr2_kernel<MT_, true><<<grid, dim3(256u), 0, st>>>( \
-                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);                           \
-                    else iqr_s3_decode_nr2_kernel<MT_, false><<<grid, dim3(256u), 0, st>>>(       \
-                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);                           \
+                    if (a_al16) iqr_s3_decode_nr2_kernel<MT_, true, IS_TABLE><<<grid, dim3(256u), 0, st>>>( \
+                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);                      \
+                    else iqr_s3_decode_nr2_kernel<MT_, false, IS_TABLE><<<grid, dim3(256u), 0, st>>>( \
+                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);                      \
                 } while (0)
                 if (M <= 2u) V20_S3_NR2(2u);
                 else         V20_S3_NR2(4u);
@@ -3426,10 +3494,10 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
                 const bool use_kw2 = (nkb < 8u);
 #define V20_S3_DEC(MT_, KW_)                                                                      \
                 do {                                                                              \
-                    if (a_al16) iqr_s3_decode_kernel<MT_, KW_, true><<<grid, dim3(KW_ * kWave), 0, st>>>( \
-                        W, BS, A, AS, Y, M, nkb, a_ld, sa_ld, y_ld);                              \
-                    else iqr_s3_decode_kernel<MT_, KW_, false><<<grid, dim3(KW_ * kWave), 0, st>>>( \
-                        W, BS, A, AS, Y, M, nkb, a_ld, sa_ld, y_ld);                              \
+                    if (a_al16) iqr_s3_decode_kernel<MT_, KW_, true, IS_TABLE><<<grid, dim3(KW_ * kWave), 0, st>>>( \
+                        W, BS, A, AS, Y, M, nkb, a_ld, sa_ld, y_ld, TBL);                         \
+                    else iqr_s3_decode_kernel<MT_, KW_, false, IS_TABLE><<<grid, dim3(KW_ * kWave), 0, st>>>( \
+                        W, BS, A, AS, Y, M, nkb, a_ld, sa_ld, y_ld, TBL);                         \
                 } while (0)
 #define V20_S3_DEC_M(MT_)                                                                         \
                 do { if (use_kw2) V20_S3_DEC(MT_, 2u); else V20_S3_DEC(MT_, 4u); } while (0)
@@ -3442,24 +3510,24 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
         } else if (M <= 8u) {
             if (nkb >= 8u && N >= 1024u) {
                 const dim3 grid(((N / 16u) + 1u) / 2u);
-                if (a_al16) iqr_s3_decode_nr2_sa_kernel<8u, true><<<grid, dim3(256u), 0, st>>>(
-                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
-                else iqr_s3_decode_nr2_sa_kernel<8u, false><<<grid, dim3(256u), 0, st>>>(
-                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+                if (a_al16) iqr_s3_decode_nr2_sa_kernel<8u, true, IS_TABLE><<<grid, dim3(256u), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);
+                else iqr_s3_decode_nr2_sa_kernel<8u, false, IS_TABLE><<<grid, dim3(256u), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);
             } else {
                 const dim3 grid((N + 15u) / 16u, 1u);
-                if (a_al16) iqr_s3_m16_kw_kernel<8u, 16u, 4u, true><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
-                else iqr_s3_m16_kw_kernel<8u, 16u, 4u, false><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+                if (a_al16) iqr_s3_m16_kw_kernel<8u, 16u, 4u, true, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);
+                else iqr_s3_m16_kw_kernel<8u, 16u, 4u, false, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);
             }
         } else if (M <= 64u && N <= 1024u) {
             const uint32_t gy = (M + 15u) / 16u;
             const dim3 grid((N + 15u) / 16u, gy);
-            if (a_al16) iqr_s3_m16_kw_kernel<16u, 16u, 4u, true><<<grid, dim3(4u * kWave), 0, st>>>(
-                W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
-            else iqr_s3_m16_kw_kernel<16u, 16u, 4u, false><<<grid, dim3(4u * kWave), 0, st>>>(
-                W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);
+            if (a_al16) iqr_s3_m16_kw_kernel<16u, 16u, 4u, true, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);
+            else iqr_s3_m16_kw_kernel<16u, 16u, 4u, false, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);
         } else {
             const uint32_t tm = (M <= 16u) ? 16u : ((M <= 32u) ? 32u : ((M <= 48u) ? 48u : 64u));
             const uint32_t gx = (N + kIqrTN - 1u) / kIqrTN;
@@ -3484,20 +3552,20 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
             do {                                                                                  \
                 if (use_sk) {                                                                     \
                     const dim3 grid(gx, gy, split_k);                                             \
-                    if (a_al16) iqr_s3_tiled_splitk_kernel<TM_, true, true><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
-                        W, BS, A, AS, Y, sk_partials, sk_counters, M, N, nkb, split_k, a_ld, sa_ld, y_ld); \
-                    else iqr_s3_tiled_splitk_kernel<TM_, false, true><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
-                        W, BS, A, AS, Y, sk_partials, sk_counters, M, N, nkb, split_k, a_ld, sa_ld, y_ld); \
+                    if (a_al16) iqr_s3_tiled_splitk_kernel<TM_, true, true, IS_TABLE><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                        W, BS, A, AS, Y, sk_partials, sk_counters, M, N, nkb, split_k, a_ld, sa_ld, y_ld, TBL); \
+                    else iqr_s3_tiled_splitk_kernel<TM_, false, true, IS_TABLE><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                        W, BS, A, AS, Y, sk_partials, sk_counters, M, N, nkb, split_k, a_ld, sa_ld, y_ld, TBL); \
                 } else {                                                                          \
                     const dim3 grid(gx, gy);                                                      \
-                    if (a_al16 && b_nt) iqr_s3_tiled_kernel<TM_, true, true><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
-                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);                           \
-                    else if (a_al16) iqr_s3_tiled_kernel<TM_, true, false><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
-                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);                           \
-                    else if (b_nt) iqr_s3_tiled_kernel<TM_, false, true><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
-                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);                           \
-                    else iqr_s3_tiled_kernel<TM_, false, false><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
-                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld);                           \
+                    if (a_al16 && b_nt) iqr_s3_tiled_kernel<TM_, true, true, IS_TABLE><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);                      \
+                    else if (a_al16) iqr_s3_tiled_kernel<TM_, true, false, IS_TABLE><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);                      \
+                    else if (b_nt) iqr_s3_tiled_kernel<TM_, false, true, IS_TABLE><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);                      \
+                    else iqr_s3_tiled_kernel<TM_, false, false, IS_TABLE><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                        W, BS, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, TBL);                      \
                 }                                                                                 \
             } while (0)
             if (tm == 16u)      V20_S3_TILED_LAUNCH(16u);
@@ -3516,7 +3584,10 @@ int iqr_dispatch_form(const uint8_t* W, const uint8_t* S, const int8_t* A, const
                       uint32_t a_ld, uint32_t sa_ld, uint32_t y_ld, hipStream_t st) {
     if constexpr (F::KIND == kSigned) {
         (void)run_tiles;
-        return iqr_dispatch_signed<F::B>(W, S, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, st);
+        return iqr_dispatch_signed<F::B, false>(W, S, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, st);
+    } else if constexpr (F::KIND == kTable && F::B == 3u) {
+        (void)run_tiles;
+        return iqr_dispatch_signed<3u, true>(W, S, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, st);
     } else {
         if (M <= 4u) {
             const dim3 grid(N / 16u);
@@ -4070,9 +4141,15 @@ extern "C" int v20_rad_gemm_iqr_gated(const RadArgs* a, RadStream stream) {
     uint16_t* Op  = v20_has(O) ? (uint16_t*)v20_wp(O) : nullptr;
     const int q_align4 = (v20_aligned(Qp, 4) && ((q_ld % 4) == 0)) ? 1 : 0;
 
-    /* Fast single-kernel fused path for kSigned i3 (M in 2..256): eliminates BF16 scratch round-trip
-     * and the separate iqr_gated_epilogue_kernel launch across all 64 FFN layers! */
-    if (kw == IqrFormT<kSigned, 3u, 0u, 0u, 0u, kBf16>::kWord && M >= 2 && M <= 8) {
+    /* Fast single-kernel fused path for kSigned i3 and kTable t3 (M in 2..256): eliminates BF16
+     * scratch round-trip and the separate iqr_gated_epilogue_kernel launch across all FFN layers! */
+    const bool is_s3 = (kw == IqrFormT<kSigned, 3u, 0u, 0u, 0u, kBf16>::kWord);
+    const bool is_t3 = (kw == IqrFormT<kTable,  3u, 0u, 0u, 0u, kBf16>::kWord);
+    constexpr Form kT3Form{ kTable, 3u, 0u, 0u, 0u, kBf16, 0u, 0u };
+    const uint32_t* TBL = is_t3
+        ? (const uint32_t*)(Wp + aux_off(kT3Form, (int64_t)N, (int64_t)K))
+        : nullptr;
+    if ((is_s3 || is_t3) && M >= 2 && M <= 8) {
         const uint32_t mt = (M <= 2) ? 2u : ((M <= 4) ? 4u : 8u);
         float* g_part = nullptr;
         uint32_t* g_ctr = nullptr;
@@ -4080,26 +4157,29 @@ extern "C" int v20_rad_gemm_iqr_gated(const RadArgs* a, RadStream stream) {
                               &g_part, &g_ctr)) {
             const bool a_al16 = ((((uintptr_t)Ap) & 15u) == 0u) && ((a_ld & 15u) == 0u);
             const dim3 grid((uint32_t)(n_half / 16));
-#define V20_S3_GATED_FUSED(MT_)                                                                   \
+#define V20_S3_GATED_FUSED_T(MT_, IST_)                                                           \
             do {                                                                                  \
-                if (a_al16) iqr_s3_gated_fwht_kernel<MT_, true><<<grid, dim3(256u), 0, st>>>(     \
+                if (a_al16) iqr_s3_gated_fwht_kernel<MT_, true, IST_><<<grid, dim3(256u), 0, st>>>( \
                     Wp, (const uint16_t*)Sp, Ap, ASp, Qp, QSp, Op, g_part, g_ctr,                 \
                     (uint32_t)M, (uint32_t)n_half, (uint32_t)nkb,                                 \
                     (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)q_ld, (uint32_t)qs_ld,             \
-                    (uint32_t)o_ld, q_align4);                                                    \
-                else iqr_s3_gated_fwht_kernel<MT_, false><<<grid, dim3(256u), 0, st>>>(           \
+                    (uint32_t)o_ld, q_align4, TBL);                                               \
+                else iqr_s3_gated_fwht_kernel<MT_, false, IST_><<<grid, dim3(256u), 0, st>>>(     \
                     Wp, (const uint16_t*)Sp, Ap, ASp, Qp, QSp, Op, g_part, g_ctr,                 \
                     (uint32_t)M, (uint32_t)n_half, (uint32_t)nkb,                                 \
                     (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)q_ld, (uint32_t)qs_ld,             \
-                    (uint32_t)o_ld, q_align4);                                                    \
+                    (uint32_t)o_ld, q_align4, TBL);                                               \
             } while (0)
+#define V20_S3_GATED_FUSED(MT_)                                                                   \
+            do { if (is_t3) V20_S3_GATED_FUSED_T(MT_, true); else V20_S3_GATED_FUSED_T(MT_, false); } while (0)
             if (M <= 2)      V20_S3_GATED_FUSED(2u);
             else if (M <= 4) V20_S3_GATED_FUSED(4u);
             else             V20_S3_GATED_FUSED(8u);
 #undef V20_S3_GATED_FUSED
+#undef V20_S3_GATED_FUSED_T
             return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
         }
-    } else if (kw == IqrFormT<kSigned, 3u, 0u, 0u, 0u, kBf16>::kWord && M >= 9 && M <= 256) {
+    } else if ((is_s3 || is_t3) && M >= 9 && M <= 256) {
         const uint32_t tm = (M <= 16) ? 16u : ((M <= 32) ? 32u : ((M <= 48) ? 48u : 64u));
         const uint32_t gx = (uint32_t)(n_half / 32);
         const uint32_t gy = ((uint32_t)M + tm - 1u) / tm;
@@ -4122,19 +4202,21 @@ extern "C" int v20_rad_gemm_iqr_gated(const RadArgs* a, RadStream stream) {
             uint32_t* g_ctr   = ws_c + ((split_k > 1u) ? n_tiles : 0u);
             const bool a_al16 = ((((uintptr_t)Ap) & 15u) == 0u) && ((a_ld & 15u) == 0u);
             const dim3 grid(gx, gy, split_k);
-#define V20_S3_TILED_GATED(TM_, SK_)                                                              \
+#define V20_S3_TILED_GATED_T(TM_, SK_, IST_)                                                      \
             do {                                                                                  \
-                if (a_al16) iqr_s3_tiled_gated_fwht_kernel<TM_, true, SK_><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                if (a_al16) iqr_s3_tiled_gated_fwht_kernel<TM_, true, SK_, IST_><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
                     Wp, (const uint16_t*)Sp, Ap, ASp, Qp, QSp, Op, sk_part, sk_ctr, g_part, g_ctr, \
                     (uint32_t)M, (uint32_t)n_half, (uint32_t)nkb, split_k,                        \
                     (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)q_ld, (uint32_t)qs_ld,             \
-                    (uint32_t)o_ld, q_align4);                                                    \
-                else iqr_s3_tiled_gated_fwht_kernel<TM_, false, SK_><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
+                    (uint32_t)o_ld, q_align4, TBL);                                               \
+                else iqr_s3_tiled_gated_fwht_kernel<TM_, false, SK_, IST_><<<grid, dim3(kIqrTileThreads), 0, st>>>( \
                     Wp, (const uint16_t*)Sp, Ap, ASp, Qp, QSp, Op, sk_part, sk_ctr, g_part, g_ctr, \
                     (uint32_t)M, (uint32_t)n_half, (uint32_t)nkb, split_k,                        \
                     (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)q_ld, (uint32_t)qs_ld,             \
-                    (uint32_t)o_ld, q_align4);                                                    \
+                    (uint32_t)o_ld, q_align4, TBL);                                               \
             } while (0)
+#define V20_S3_TILED_GATED(TM_, SK_)                                                              \
+            do { if (is_t3) V20_S3_TILED_GATED_T(TM_, SK_, true); else V20_S3_TILED_GATED_T(TM_, SK_, false); } while (0)
             if (split_k > 1u) {
                 if (tm == 16u)      V20_S3_TILED_GATED(16u, true);
                 else if (tm == 32u) V20_S3_TILED_GATED(32u, true);
@@ -4147,6 +4229,7 @@ extern "C" int v20_rad_gemm_iqr_gated(const RadArgs* a, RadStream stream) {
                 else                V20_S3_TILED_GATED(64u, false);
             }
 #undef V20_S3_TILED_GATED
+#undef V20_S3_TILED_GATED_T
             return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);
         }
     }

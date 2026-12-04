@@ -712,12 +712,170 @@ void test_kernel_parity() {
                 tiled_mismatches, max_rel_l2_stream, max_bf16_ulp_stream);
 }
 
+/* ================================================================== Test 4: kTable B=3 (t3) */
+
+inline uint32_t host_v_perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
+    uint8_t bytes[8];
+    for (int i = 0; i < 4; ++i) bytes[i]     = (uint8_t)((lo >> (8 * i)) & 0xFFu);
+    for (int i = 0; i < 4; ++i) bytes[4 + i] = (uint8_t)((hi >> (8 * i)) & 0xFFu);
+    uint32_t out = 0u;
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t s = (sel >> (8 * j)) & 0xFFu;
+        const uint8_t b  = (s < 8u) ? bytes[s] : 0u;
+        out |= (uint32_t)b << (8 * j);
+    }
+    return out;
+}
+
+inline void host_unpack_t3x32_packed(uint32_t w0, uint32_t w1, uint32_t w2,
+                                     uint32_t tbl_lo, uint32_t tbl_hi, uint32_t (&d)[8]) {
+    constexpr uint32_t kM3 = 0x07070707u;
+    const uint32_t u0 =  w0        & kM3;
+    const uint32_t u1 = (w0 >> 3u) & kM3;
+    const uint32_t u2 = ((w0 >> 6u) & 0x03030303u) | ((w1 << 2u) & 0x04040404u);
+    const uint32_t u3 = (w1 >> 1u) & kM3;
+    const uint32_t u4 = (w1 >> 4u) & kM3;
+    const uint32_t u5 = ((w1 >> 7u) & 0x01010101u) | ((w2 << 1u) & 0x06060606u);
+    const uint32_t u6 = (w2 >> 2u) & kM3;
+    const uint32_t u7 = (w2 >> 5u) & kM3;
+    d[0] = host_v_perm_b32(tbl_hi, tbl_lo, u0);
+    d[1] = host_v_perm_b32(tbl_hi, tbl_lo, u1);
+    d[2] = host_v_perm_b32(tbl_hi, tbl_lo, u2);
+    d[3] = host_v_perm_b32(tbl_hi, tbl_lo, u3);
+    d[4] = host_v_perm_b32(tbl_hi, tbl_lo, u4);
+    d[5] = host_v_perm_b32(tbl_hi, tbl_lo, u5);
+    d[6] = host_v_perm_b32(tbl_hi, tbl_lo, u6);
+    d[7] = host_v_perm_b32(tbl_hi, tbl_lo, u7);
+}
+
+RadEncoding make_table3_enc(int64_t entries, bool rot) {
+    RadEncoding e{};
+    std::snprintf(e.scheme, sizeof(e.scheme), "affine");
+    if (rot) std::snprintf(e.transform, sizeof(e.transform), "fwht128");
+    e.n_planes = 3;
+    std::snprintf(e.plane[0].role, sizeof(e.plane[0].role), "codes");
+    e.plane[0].kind     = RAD_PLANE_TILED;
+    e.plane[0].dtype    = RAD_U3;
+    e.plane[0].block[0] = 1;
+    e.plane[0].block[1] = 1;
+    std::snprintf(e.plane[1].role, sizeof(e.plane[1].role), "table");
+    e.plane[1].kind      = RAD_PLANE_TABLE;
+    e.plane[1].dtype     = RAD_I8;
+    e.plane[1].extent[0] = 1;
+    e.plane[1].extent[1] = entries;
+    std::snprintf(e.plane[2].role, sizeof(e.plane[2].role), "scale");
+    e.plane[2].kind     = RAD_PLANE_TILED;
+    e.plane[2].dtype    = RAD_BF16;
+    e.plane[2].block[0] = 1;
+    e.plane[2].block[1] = 128;
+    return e;
+}
+
+void test_table_t3() {
+    const int8_t gauss_tbl[8] = { -127, -79, -45, -14, 14, 45, 79, 127 };
+    uint32_t tbl_lo = 0u, tbl_hi = 0u;
+    std::memcpy(&tbl_lo, gauss_tbl + 0, 4);
+    std::memcpy(&tbl_hi, gauss_tbl + 4, 4);
+
+    auto check_t3 = [&](const uint8_t src[12]) {
+        uint32_t w0 = 0, w1 = 0, w2 = 0;
+        t3_pack32(src, w0, w1, w2);
+        uint8_t back[12];
+        t3_unpack32(w0, w1, w2, back);
+        CHECK(std::memcmp(src, back, 12) == 0);
+        uint32_t d[8];
+        host_unpack_t3x32_packed(w0, w1, w2, tbl_lo, tbl_hi, d);
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t c   = rad_load_bits(src, 3, i);
+            const int expected = (int)gauss_tbl[c];
+            const int got      = (int)(int8_t)((d[i >> 2] >> (8 * (i & 3))) & 0xFFu);
+            CHECK(got == expected);
+        }
+    };
+    for (uint32_t c = 0; c < 8u; ++c) {
+        uint8_t all[12] = {};
+        for (int i = 0; i < 32; ++i) rad_store_bits(all, 3, i, c);
+        check_t3(all);
+        for (int pos = 0; pos < 32; ++pos) {
+            uint8_t one[12] = {};
+            rad_store_bits(one, 3, pos, c);
+            check_t3(one);
+        }
+    }
+    for (int it = 0; it < 50000; ++it) {
+        uint8_t buf[12];
+        uint32_t r0 = rng_u32(), r1 = rng_u32(), r2 = rng_u32();
+        std::memcpy(buf + 0, &r0, 4);
+        std::memcpy(buf + 4, &r1, 4);
+        std::memcpy(buf + 8, &r2, 4);
+        check_t3(buf);
+    }
+
+    /* Relayout / unrelayout bit-exact round-trip + aux_off table check. */
+    const int64_t N = 48, K = 256, G = K / 128, rb = (K * 3) / 8;
+    std::vector<uint8_t> codes((size_t)N * rb);
+    for (uint8_t& b : codes) b = (uint8_t)(rng_u32() & 0xFFu);
+    std::vector<uint16_t> scales((size_t)N * G);
+    for (uint16_t& s : scales) s = rad_f32_to_bf16(((float)(int)(rng_u32() % 2001) - 1000.0f) * 2e-4f);
+    int8_t tbl_in[8];
+    std::memcpy(tbl_in, gauss_tbl, 8);
+
+    const RadEncoding enc = make_table3_enc(8, true);
+    const RadParam params[4] = {
+        p_int("N", N), p_int("K", K), p_int("group", 128), p_str("dtype", "i8a8h"),
+    };
+    const int sel_w[2] = { 0, 1 };
+    const int sel_s[1] = { 2 };
+    const RadTensor pl_w[2] = {
+        make_tensor_2d(codes.data(), RAD_U3, N, K),
+        make_tensor_2d(tbl_in, RAD_I8, 1, 8),
+    };
+    const RadTensor pl_s[1] = { make_tensor_2d(scales.data(), RAD_BF16, N, G) };
+
+    RadLayout lw{}, ls{};
+    CHECK(v20_rad_layout_iqr(params, 4, 2, &enc, sel_w, pl_w, 2, &lw) == RAD_OK);
+    CHECK(v20_rad_layout_iqr(params, 4, 3, &enc, sel_s, pl_s, 1, &ls) == RAD_OK);
+
+    std::vector<uint8_t> dev_w((size_t)lw.bytes), dev_s((size_t)ls.bytes);
+    CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_w, 2, dev_w.data(), lw.bytes) == RAD_OK);
+    CHECK(v20_rad_relayout_iqr(params, 4, 3, &enc, sel_s, pl_s, 1, dev_s.data(), ls.bytes) == RAD_OK);
+
+    const Form f_t3{ kTable, 3u, 0u, 0u, 0u, kBf16, 0u, 0u };
+    CHECK(std::memcmp(dev_w.data() + aux_off(f_t3, N, K), gauss_tbl, 8) == 0);
+
+    std::vector<uint8_t> codes_back((size_t)N * rb, 0);
+    std::vector<uint16_t> scales_back((size_t)N * G, 0);
+    int8_t tbl_back[8] = {};
+    const RadTensor pl_w_back[2] = {
+        make_tensor_2d(codes_back.data(), RAD_U3, N, K),
+        make_tensor_2d(tbl_back, RAD_I8, 1, 8),
+    };
+    const RadTensor pl_s_back[1] = { make_tensor_2d(scales_back.data(), RAD_BF16, N, G) };
+    CHECK(v20_rad_unrelayout_iqr(params, 4, 2, &enc, sel_w, dev_w.data(), lw.bytes, pl_w_back, 2) == RAD_OK);
+    CHECK(v20_rad_unrelayout_iqr(params, 4, 3, &enc, sel_s, dev_s.data(), ls.bytes, pl_s_back, 1) == RAD_OK);
+    CHECK(codes_back == codes);
+    CHECK(scales_back == scales);
+    CHECK(std::memcmp(tbl_back, gauss_tbl, 8) == 0);
+
+    /* Out-of-range code >= entries must be rejected with RAD_E_FORMAT. */
+    const RadEncoding enc6 = make_table3_enc(6, true);
+    int8_t tbl6[6] = { -127, -60, -20, 20, 60, 127 };
+    const RadTensor pl_w6[2] = {
+        make_tensor_2d(codes.data(), RAD_U3, N, K),
+        make_tensor_2d(tbl6, RAD_I8, 1, 6),
+    };
+    CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc6, sel_w, pl_w6, 2, dev_w.data(), lw.bytes) == RAD_E_FORMAT);
+
+    std::printf("[PASS] test_table_t3 (t3_pack32/unpack32, v_perm_b32 LUT, relayout round-trip, bounds)\n");
+}
+
 }  /* namespace */
 
 int main() {
     test_swar_exhaustive();
     test_relayout_all();
     test_kernel_parity();
+    test_table_t3();
     std::printf("ALL v20_signed_iqr_test CHECKS PASSED!\n");
     return 0;
 }

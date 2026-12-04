@@ -413,11 +413,12 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
     const int64_t cb = codes_bytes(f, g.N, g.K);
     std::memset(d + cb, 0, (size_t)(bytes - cb));
 
-    /* Dedicated MI60 (gfx906) packed layouts for signed kSigned B in {2, 3, 4}:
-     *   - B=4: row-major [N, K/2], i4_pack8 per dword (bias ^8 + low/high nibble split)
-     *   - B=2: row-major [N, K/4], i2_pack16 per dword (bias ^2 + 4x4 2-bit transpose)
-     *   - B=3: 16x128 tile-SOA [N/16][nkb][3][64] u32 (768B/tile, 3x256B contiguous NT loads) */
-    if (f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) {
+    /* Dedicated MI60 (gfx906) packed layouts for kSigned B in {2, 3, 4} and kTable B=3:
+     *   - kSigned B=4: row-major [N, K/2], i4_pack8 per dword (bias ^8 + low/high nibble split)
+     *   - kSigned B=2: row-major [N, K/4], i2_pack16 per dword (bias ^2 + 4x4 2-bit transpose)
+     *   - kSigned/kTable B=3: 16x128 tile-SOA [N/16][nkb][3][64] u32 (768B/tile, 3x256B NT loads) */
+    if ((f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) ||
+        (f.kind == kTable && f.bits == 3u)) {
         const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
         const uint8_t* c0p = (const uint8_t*)v.codes->data;
         if (f.bits == 4u) {
@@ -456,8 +457,18 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
             });
             return RAD_OK;
         }
-        /* B == 3 */
+        /* B == 3 (kSigned i3 or kTable t3) */
         if (rb != (g.K * 3) / 8) return RAD_E_SHAPE;
+        const bool is_tbl = (f.kind == kTable);
+        uint8_t bad_mask  = 0u;
+        if (is_tbl) {
+            if (!v.aux || !v.aux->data || entries < 2 || entries > 8) return RAD_E_SHAPE;
+            const int8_t* tbl = (const int8_t*)v.aux->data;
+            for (int c = 0; c < 8; ++c) {
+                if ((int64_t)c >= entries || tbl[c] < -127) bad_mask |= (uint8_t)(1u << c);
+            }
+        }
+        std::atomic<int> bad{ RAD_OK };
         par_for(g.N / 16, tiles_a_thread(f, g.K), [&](long long lo, long long hi) {
             for (long long rt = lo; rt < hi; ++rt) {
                 const uint8_t* rows = c0p + rt * 16 * rb;
@@ -466,8 +477,20 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
                     for (int r = 0; r < 16; ++r) {
                         const uint8_t* grp = rows + r * rb + kb * 48ll;
                         for (int kl = 0; kl < 4; ++kl) {
+                            const uint8_t* src12 = grp + kl * 12;
                             uint32_t w0, w1, w2;
-                            i3_pack32(grp + kl * 12, w0, w1, w2);
+                            if (is_tbl) {
+                                if (bad_mask != 0u) {
+                                    for (int i = 0; i < 32; ++i) {
+                                        const uint32_t c = (uint32_t)rad_load_bits(src12, 3, i);
+                                        if ((bad_mask >> c) & 1u)
+                                            bad.store(RAD_E_FORMAT, std::memory_order_relaxed);
+                                    }
+                                }
+                                t3_pack32(src12, w0, w1, w2);
+                            } else {
+                                i3_pack32(src12, w0, w1, w2);
+                            }
                             const int lane = r * 4 + kl;
                             tile[0   + lane] = w0;
                             tile[64  + lane] = w1;
@@ -477,6 +500,10 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
                 }
             }
         });
+        if (bad.load(std::memory_order_relaxed) != RAD_OK) return RAD_E_FORMAT;
+        if (is_tbl) {
+            std::memcpy(d + aux_off(f, g.N, g.K), v.aux->data, (size_t)entries);
+        }
         return RAD_OK;
     }
 
@@ -644,7 +671,8 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
     const int B        = (int)f.bits;
     const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
 
-    if (f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) {
+    if ((f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) ||
+        (f.kind == kTable && f.bits == 3u)) {
         uint8_t* dst = (uint8_t*)v.codes->data;
         if (f.bits == 4u) {
             if (rb != g.K / 2) return RAD_E_SHAPE;
@@ -682,8 +710,10 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
             });
             return RAD_OK;
         }
-        /* B == 3 */
+        /* B == 3 (kSigned i3 or kTable t3) */
         if (rb != (g.K * 3) / 8) return RAD_E_SHAPE;
+        const bool is_tbl = (f.kind == kTable);
+        if (is_tbl && (!v.aux || !v.aux->data || entries < 2 || entries > 8)) return RAD_E_SHAPE;
         par_for(g.N / 16, tiles_a_thread(f, g.K), [&](long long lo, long long hi) {
             for (long long rt = lo; rt < hi; ++rt) {
                 uint8_t* rows = dst + rt * 16 * rb;
@@ -693,13 +723,21 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
                         uint8_t* grp = rows + r * rb + kb * 48ll;
                         for (int kl = 0; kl < 4; ++kl) {
                             const int lane = r * 4 + kl;
-                            i3_unpack32(tile[0 + lane], tile[64 + lane], tile[128 + lane],
-                                        grp + kl * 12);
+                            if (is_tbl) {
+                                t3_unpack32(tile[0 + lane], tile[64 + lane], tile[128 + lane],
+                                            grp + kl * 12);
+                            } else {
+                                i3_unpack32(tile[0 + lane], tile[64 + lane], tile[128 + lane],
+                                            grp + kl * 12);
+                            }
                         }
                     }
                 }
             }
         });
+        if (is_tbl) {
+            std::memcpy(v.aux->data, s + aux_off(f, g.N, g.K), (size_t)entries);
+        }
         return RAD_OK;
     }
 

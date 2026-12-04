@@ -153,7 +153,8 @@ V20_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
 /* Built GEMM forms for Vega 20:
  *   - MAD Trellis (IQ*-V4) across B in 2..7, L in {15,16}, lrb = 0, under kRowF32, kBf16, and
  *     kE4m3Tensor scales (any trellis run length lrun >= 4 via runtime arg).
- *   - Signed rotated integer quants (kSigned) across B in {2, 3, 4} under kBf16 scales. */
+ *   - Signed rotated integer quants (kSigned) across B in {2, 3, 4} under kBf16 scales.
+ *   - 8-entry int8 LUT rotated 3-bit quant (kTable, B=3) under kBf16 scales (v_perm_b32 unpack). */
 #define V20_IQR_FORMS(X)                                                                          \
     X(kTrellisMad, 2, 0, 16, 0, kRowF32)     X(kTrellisMad, 3, 0, 16, 0, kRowF32)                 \
     X(kTrellisMad, 4, 0, 16, 0, kRowF32)     X(kTrellisMad, 5, 0, 16, 0, kRowF32)                 \
@@ -166,7 +167,7 @@ V20_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 4, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 5, 0, 16, 0, kE4m3Tensor)             \
     X(kTrellisMad, 6, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 7, 0, 16, 0, kE4m3Tensor)             \
     X(kSigned, 2, 0, 0, 0, kBf16)            X(kSigned, 3, 0, 0, 0, kBf16)                        \
-    X(kSigned, 4, 0, 0, 0, kBf16)
+    X(kSigned, 4, 0, 0, 0, kBf16)            X(kTable, 3, 0, 0, 0, kBf16)
 
 V20_IQR_HD constexpr bool is_signed_rowmajor(const Form& f) {
     return f.kind == kSigned && (f.bits == 2u || f.bits == 4u) && f.scale == kBf16;
@@ -315,6 +316,52 @@ V20_IQR_HD inline void i3_unpack32(uint32_t w0, uint32_t w1, uint32_t w2, uint8_
                               | (((w2 >> (8 * col)) & 0xFFu) << 16);
         for (int t = 0; t < 8; ++t) {
             c[4 * t + col] = ((lane24 >> (3 * t)) & 7u) ^ 4u;
+        }
+    }
+    for (int i = 0; i < 12; ++i) dst[i] = 0u;
+    for (int i = 0; i < 32; ++i) {
+        const int bit = i * 3;
+        const int by  = bit >> 3;
+        const int sh  = bit & 7;
+        const uint32_t v = c[i] << sh;
+        dst[by] |= (uint8_t)(v & 0xFFu);
+        if (sh + 3 > 8) dst[by + 1] |= (uint8_t)((v >> 8) & 0xFFu);
+    }
+}
+
+/* Table-indexed kTable B=3 (RAD_U3 + 8-entry int8 LUT) 32-code planar packing:
+ * Identical planar lane24 bit layout to i3_pack32 without the signed ^4 bias flip, so device
+ * unpack maps each 4-byte index dword u in [0..7] directly via single-op v_perm_b32(tbl_hi, tbl_lo, u). */
+V20_IQR_HD inline void t3_pack32(const uint8_t src[12], uint32_t& w0, uint32_t& w1, uint32_t& w2) {
+    uint32_t u[32];
+    for (int i = 0; i < 32; ++i) {
+        const int bit = i * 3;
+        const int by  = bit >> 3;
+        const int sh  = bit & 7;
+        uint32_t v = src[by];
+        if (sh + 3 > 8) v |= (uint32_t)src[by + 1] << 8;
+        u[i] = (v >> sh) & 7u;
+    }
+    w0 = 0u; w1 = 0u; w2 = 0u;
+    for (int col = 0; col < 4; ++col) {
+        const uint32_t lane24 = (u[ 0 + col] <<  0) | (u[ 4 + col] <<  3)
+                              | (u[ 8 + col] <<  6) | (u[12 + col] <<  9)
+                              | (u[16 + col] << 12) | (u[20 + col] << 15)
+                              | (u[24 + col] << 18) | (u[28 + col] << 21);
+        w0 |= ((lane24 >>  0) & 0xFFu) << (8 * col);
+        w1 |= ((lane24 >>  8) & 0xFFu) << (8 * col);
+        w2 |= ((lane24 >> 16) & 0xFFu) << (8 * col);
+    }
+}
+
+V20_IQR_HD inline void t3_unpack32(uint32_t w0, uint32_t w1, uint32_t w2, uint8_t dst[12]) {
+    uint32_t c[32];
+    for (int col = 0; col < 4; ++col) {
+        const uint32_t lane24 = ((w0 >> (8 * col)) & 0xFFu)
+                              | (((w1 >> (8 * col)) & 0xFFu) <<  8)
+                              | (((w2 >> (8 * col)) & 0xFFu) << 16);
+        for (int t = 0; t < 8; ++t) {
+            c[4 * t + col] = (lane24 >> (3 * t)) & 7u;
         }
     }
     for (int i = 0; i < 12; ++i) dst[i] = 0u;
