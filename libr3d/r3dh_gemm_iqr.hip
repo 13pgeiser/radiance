@@ -22,6 +22,13 @@
 // and the gated fold; libhalo's minimal IQR-V4 port serves the computed trellis under one f32 scale
 // a row (r3dh_iqr.h's R3DH_IQR_FORMS), the trunk form of IQR-V4.
 //
+// One schedule was measured and dropped here: 51a's single-buffer unit pipeline (one LDS tile a
+// wave, the next unit decoded while this unit's WMMAs run) won 6-13 % on the direct bench at
+// M = 2..16 but cost ~1.0 ms/step on every e2e category, so it is not in this tree
+// (reports/51a-iqr-tile-single-buffer.md). Its narrow-shape rows are no evidence either way:
+// 5120x1024 at M = 1 is the GEMV arm (gemv_max<F>() is 1 for these forms), not this kernel, and
+// at KW = 8 the M = 2 and M = 8 tile lines were 7 % and 6 % faster.
+//
 // Every product is the one libr4d's tiles compute from the same int8 values (the unit's int32 sums
 // biased so one fma folds them, flushed every kRbFlush units, the waves' partials summed through LDS
 // in ascending order): the output is the product within f32 rounding.
