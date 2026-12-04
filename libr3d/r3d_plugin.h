@@ -125,6 +125,8 @@ extern "C" {
 
 /* --- r3d_model_bf16.hip --- */
 int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
+/* --- r3d_qk_norm_rope_head.hip --- (R3D_T158) */
+int r3d_rad_qk_norm_rope  (const RadArgs* a, RadStream s);
 /* rope / rope_rows / rope_mc: the per-instance frequency ladder, built once at declare. */
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_attn_vit(const RadArgs* a, RadStream s);   /* r3dh_attn_vit_h72.hip */

@@ -1231,6 +1231,15 @@ static const RadConstraint cMinistralRope128[] = { C_EQ("head_dim", 128), C_IN("
 static const RadConstraint cQkNormRope[] = {
     C_LE("head_dim", 1024), C_DIV("head_dim", 2),
 };
+/* T158: the per-head qk_norm_rope row is declared with an M no geometry reaches unless R3D_T158 is
+ * set when the plugin loads, so the default selection stays libgeneric's qk_norm_rope_bf16. */
+static long long t158_min_m() {
+    const char* e = std::getenv("R3D_T158");
+    return (e && *e && *e != '0') ? 1 : (1LL << 62);
+}
+static const RadConstraint cQkNormRopeHead[] = {
+    C_GE("M", t158_min_m()), C_LE("head_dim", 1024), C_DIV("head_dim", 32),
+};
 static const RadConstraint cAttnDenseH128[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
 };
@@ -1507,6 +1516,12 @@ ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "head_dim 128, 1/2/4/8 query heads per KV head",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_dense_h128),
+
+ROW_DEV_NOTUNE("qk_norm_rope_head_bf16", "qk_norm_rope", "attn",
+    "per-head RMS norm of q and k (and optionally v, unit gain) with neox rotary on q and k, in place; matches only with R3D_T158 set (T158), so libgeneric's qk_norm_rope_bf16 serves by default",
+    "one 32-lane block a (token, head) on a dim3(M, n_norm) grid; head_dim a multiple of 32 up to 1024, rotary_dim / 2 a multiple of 32; any other call (another mode, sections) goes to libgeneric's launch",
+    "bf16 qkv, bf16 or f32 gains, i32 or f32 positions, f32 arithmetic, the norm rounded before the rotation: byte-identical to qk_norm_rope_bf16",
+    R3D_PRIO_ONLY, cQkNormRopeHead, r3d_rad_qk_norm_rope),
 
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",

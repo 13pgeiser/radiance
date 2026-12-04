@@ -4580,6 +4580,164 @@ static void check_qk_norm_rope_gate_numerics() {
 #endif
 }
 
+/* ---- qk_norm_rope, the per-head kernel against libgeneric's, by value --------------------------
+ * The head kernel is libgeneric's MODE-0 body on a dim3(M, n_norm) grid; the schedule changes and the
+ * bytes must not. For each geometry: launch with R3D_T158 unset into A, with it set into B, and call
+ * libgeneric's gen_rad_qk_norm_rope directly into C, then memcmp A/B and B/C. One mode "blocks" case must take
+ * the fallback and still match libgeneric's. */
+static void check_qk_norm_rope_head_numerics() {
+    std::printf("== qk_norm_rope: the per-head kernel against libgeneric's, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: qk_norm_rope is not run");
+#else
+    using namespace moenum;
+    auto fn   = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope");
+    if (!fn) { fail("r3d_rad_qk_norm_rope is missing"); return; }
+    std::string gpath(g_plugin);
+    const size_t gslash = gpath.find_last_of('/');
+    gpath = (gslash == std::string::npos ? std::string() : gpath.substr(0, gslash + 1)) + "libgeneric.so";
+    void* gh = dlopen(gpath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!gh) { skip("no libgeneric at %s (%s)", gpath.c_str(), dlerror()); return; }
+    auto halo = (Launch)dlsym(gh, "gen_rad_qk_norm_rope");
+    if (!halo) { fail("gen_rad_qk_norm_rope is missing from libgeneric"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+
+    const char* saved = std::getenv("R3D_T158");
+    const bool had = saved != nullptr;
+    const std::string saved_s = had ? saved : "";
+    const long long M = 5;
+    uint32_t st = 0x9E37u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    auto pf = [](const char* k, double v) { return RadParam{ k, RAD_P_F64, 0, 0, nullptr, v }; };
+
+    struct Case { long long hd, rot, nh, nkv; int vn; bool bf16w; };
+    const Case cases[] = {
+        {  64,  64,  4, 2, 0, false }, { 128, 128,  4, 2, 0, true  },
+        { 256, 256, 16, 8, 0, false }, { 256, 128, 16, 8, 0, false },
+        { 256, 256, 16, 8, 1, false }, { 512, 128, 16, 8, 0, false },
+    };
+    int ncmp = 0;
+    for (const Case& c : cases) {
+        const long long width = (c.nh + 2 * c.nkv) * c.hd;
+        std::vector<uint16_t> x((size_t)(M * width));
+        for (auto& v : x) v = f32_to_bf16(rnd() * 6.0f);
+        std::vector<float> wf((size_t)c.hd);
+        std::vector<uint16_t> wb((size_t)c.hd);
+        for (long long i = 0; i < c.hd; ++i) {
+            wf[(size_t)i] = rnd();
+            wb[(size_t)i] = f32_to_bf16(rnd());
+        }
+        std::vector<int32_t> posv((size_t)M);
+        for (long long m = 0; m < M; ++m) posv[(size_t)m] = (int32_t)m;
+
+        char what[128];
+        std::snprintf(what, sizeof what,
+                      "qk_norm_rope head_dim %lld rotary_dim %lld v_norm %d %s gain",
+                      c.hd, c.rot, c.vn, c.bf16w ? "bf16" : "f32");
+        Dev dv;
+        void* qa = dv.put(x.data(), x.size() * 2);
+        void* qb = dv.put(x.data(), x.size() * 2);
+        void* qc = dv.put(x.data(), x.size() * 2);
+        void* pd = dv.put(posv.data(), posv.size() * 4);
+        void* gd = c.bf16w ? dv.put(wb.data(), wb.size() * 2)
+                           : dv.put(wf.data(), wf.size() * 4);
+        const uint32_t gdt = c.bf16w ? RAD_BF16 : RAD_F32;
+        const std::vector<RadParam> pp = {
+            pi("M", M), pi("head_dim", c.hd), pi("n_head", c.nh), pi("n_head_kv", c.nkv),
+            pi("rotary_dim", c.rot), pi("v_norm", c.vn), pf("theta", 10000.0),
+            pf("eps", 1e-6), pf("scale", 1.0), pf("wadd", 0.0),
+        };
+        auto call = [&](Launch f, void* qd) -> int {
+            RadTensor t[4] = {};
+            t[0] = dense(qd, RAD_BF16, M, width);
+            t[1] = vec(pd, RAD_I32, M);
+            t[2] = vec(gd, gdt, c.hd);
+            t[3] = vec(gd, gdt, c.hd);
+            RadArgs a{ t, 4, pp.data(), (int)pp.size(), nullptr, 0, nullptr, 0, 1 };
+            return f(&a, nullptr);
+        };
+        unsetenv("R3D_T158");
+        int rc = call(fn, qa);
+        setenv("R3D_T158", "1", 1);
+        if (!rc) rc = call(fn, qb);
+        if (!rc) rc = call(halo, qc);
+        unsetenv("R3D_T158");
+        hipDeviceSynchronize();
+        if (rc) { fail("%s: a launch returned %d", what, rc); continue; }
+
+        std::vector<uint16_t> ha(x.size()), hb(x.size()), hc(x.size());
+        hipMemcpy(ha.data(), qa, x.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(hb.data(), qb, x.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(hc.data(), qc, x.size() * 2, hipMemcpyDeviceToHost);
+        long long d1 = -1, d2 = -1;
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (d1 < 0 && ha[i] != hb[i]) d1 = (long long)i;
+            if (d2 < 0 && hb[i] != hc[i]) d2 = (long long)i;
+        }
+        if (d1 >= 0)
+            fail("%s: off != on at element %lld (%04x vs %04x)", what, d1, ha[(size_t)d1],
+                 hb[(size_t)d1]);
+        else { ok("%s: off == on", what); ++ncmp; }
+        if (d2 >= 0)
+            fail("%s: on != libgeneric at element %lld (%04x vs %04x)", what, d2, hb[(size_t)d2],
+                 hc[(size_t)d2]);
+        else { ok("%s: on == libgeneric", what); ++ncmp; }
+    }
+
+    /* mode "blocks" is outside the head kernel: the shim must call libgeneric and match it. */
+    {
+        const long long hd = 64, nh = 4, nkv = 2, rot = 64;
+        const long long width = (nh + 2 * nkv) * hd;
+        std::vector<uint16_t> x((size_t)(M * width));
+        for (auto& v : x) v = f32_to_bf16(rnd() * 6.0f);
+        std::vector<float> wf((size_t)hd);
+        for (auto& v : wf) v = rnd();
+        std::vector<int32_t> pv((size_t)(2 * M));
+        for (long long i = 0; i < 2 * M; ++i) pv[(size_t)i] = (int32_t)(i % M);
+        Dev dv;
+        void* qa = dv.put(x.data(), x.size() * 2);
+        void* qb = dv.put(x.data(), x.size() * 2);
+        void* pd = dv.put(pv.data(), pv.size() * 4);
+        void* gd = dv.put(wf.data(), wf.size() * 4);
+        RadParam pp[] = { pi("M", M), pi("head_dim", hd), pi("n_head", nh),
+                          pi("n_head_kv", nkv), pi("rotary_dim", rot), ps("mode", "blocks"),
+                          ps("sections", "16 16"), pf("theta", 10000.0), pf("eps", 1e-6),
+                          pf("scale", 1.0), pf("wadd", 0.0), pi("v_norm", 0) };
+        auto call = [&](Launch f, void* qd) -> int {
+            RadTensor t[4] = {};
+            t[0] = dense(qd, RAD_BF16, M, width);
+            t[1] = dense(pd, RAD_I32, 2, M);
+            t[2] = vec(gd, RAD_F32, hd);
+            t[3] = vec(gd, RAD_F32, hd);
+            RadArgs a{ t, 4, pp, (int)(sizeof(pp) / sizeof(pp[0])), nullptr, 0, nullptr, 0, 1 };
+            return f(&a, nullptr);
+        };
+        setenv("R3D_T158", "1", 1);
+        int rc = call(fn, qa);
+        if (!rc) rc = call(halo, qb);
+        unsetenv("R3D_T158");
+        hipDeviceSynchronize();
+        if (rc) fail("qk_norm_rope blocks fallback: a launch returned %d", rc);
+        else {
+            std::vector<uint16_t> ha(x.size()), hb(x.size());
+            hipMemcpy(ha.data(), qa, x.size() * 2, hipMemcpyDeviceToHost);
+            hipMemcpy(hb.data(), qb, x.size() * 2, hipMemcpyDeviceToHost);
+            long long d = -1;
+            for (size_t i = 0; i < x.size(); ++i)
+                if (ha[i] != hb[i]) { d = (long long)i; break; }
+            if (d >= 0)
+                fail("qk_norm_rope blocks fallback != libgeneric at element %lld (%04x vs %04x)", d,
+                     ha[(size_t)d], hb[(size_t)d]);
+            else { ok("qk_norm_rope blocks fallback == libgeneric"); ++ncmp; }
+        }
+    }
+    std::printf("   %d comparisons\n", ncmp);
+    if (had) setenv("R3D_T158", saved_s.c_str(), 1); else unsetenv("R3D_T158");
+#endif
+}
+
 /* ---- qk_norm_rope_gate_kv_store_i8, byte for byte against the two-launch chain ---------------
  * The fused row against qk_norm_rope_gate and then kv_store_i8 on its k_out, both on the device:
  * q, k, the gate and the whole cache must agree to the byte. The slots include a negative one, one
@@ -9065,6 +9223,7 @@ int main(int argc, char** argv) {
         check_gated_had_g128_numerics();
         check_had_quant_head_shaped();
         check_qk_norm_rope_gate_numerics();
+        check_qk_norm_rope_head_numerics();
         check_gdn_conv_recurrent_had_numerics();
         check_gdn_conv_recurrent_tree_numerics();
         check_gdn_conv_recurrent_had_tree_numerics();
