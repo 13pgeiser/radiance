@@ -413,7 +413,14 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
     const uint32_t wgm = wave / WGN, wgn = wave % WGN;
     /* With ES the x axis is (tile, run) with run minor, so a tile's blocks, which share activation
      * rows, land on neighbouring CUs. */
-    const uint32_t jrun = ES ? (blockIdx.x % FM) : 0u;
+    /* The run map's grid (a prefill chunk) runs the column groups along x and the map's entries
+     * along y, so the blocks resident at once cover every column group of a few runs: with the
+     * entries along x they all wrote one column slice of many sorted rows, and at a power-of-two
+     * row pitch (Qwen4-35B-A3B's 2048-wide rows) those writes met the same memory channels. The
+     * row and decode grids keep the entries along x. */
+    const uint32_t bx = map ? blockIdx.y : blockIdx.x, by = map ? blockIdx.x : blockIdx.y;
+    const uint32_t gy = map ? gridDim.x : gridDim.y;
+    const uint32_t jrun = ES ? (bx % FM) : 0u;
 
     /* The block's rows and, where the prologue knows it, its expert. With the map (the run-aligned
      * form) entry `blockIdx.x` is (expert, first row) and the block serves only that run, up to the
@@ -421,12 +428,12 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
     uint32_t r0, rN;
     bool tail = false;
     if constexpr (ES) {
-        r0 = (blockIdx.x / FM) * FM;
+        r0 = (bx / FM) * FM;
         if (r0 >= T) return;
         rN = (r0 + FM < T) ? (r0 + FM) : T;
     } else if (map) {
-        if (blockIdx.x >= map[0]) return;
-        const uint32_t* ent = map + 1 + 2 * blockIdx.x;
+        if (bx >= map[0]) return;
+        const uint32_t* ent = map + 1 + 2 * bx;
         r0 = ent[1];
         tail = ent[0] == kMapTail;
         rN = (r0 + FM < T) ? (r0 + FM) : T;
@@ -436,13 +443,13 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
             rN = (r0 + FM < al_end) ? (r0 + FM) : al_end;
         }
     } else {
-        r0 = blockIdx.x * FM;
+        r0 = bx * FM;
         if (r0 >= T) return;
         rN = (r0 + FM < T) ? (r0 + FM) : T;
     }
 
     /* The column groups a block covers in turn (HC above). */
-    const uint32_t hcn = HC == 1u ? 1u : (N / FN + gridDim.y - 1u) / gridDim.y;
+    const uint32_t hcn = HC == 1u ? 1u : (N / FN + gy - 1u) / gy;
 
     /* The map's tail block: it owns no run, only the rows past the live count (dropped slots, or
      * protected experts' rows their own GEMM writes afterwards). No LDS, so it leaves at once. */
@@ -450,7 +457,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
         const uint32_t live = (uint32_t)off[n_expert];
 #pragma unroll 1
         for (uint32_t h = 0; h < hcn; ++h) {
-            const uint32_t n0 = (blockIdx.y * hcn + h) * FN;
+            const uint32_t n0 = (by * hcn + h) * FN;
             for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
                 for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
                     Y[(size_t)r * y_ld + n0 + c] = 0;
@@ -519,7 +526,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
      * still a race). With the map the tail entry owns them; the row grid has no such block, so it
      * zeroes them here (see the per-column-group pass below, which the aligned form's halves need). */
     if constexpr (ES) {
-        const uint32_t n0 = blockIdx.y * FN;
+        const uint32_t n0 = by * FN;
         if (jrun == 0)
             for (uint32_t r = (r0 > live ? r0 : live); r < rN; ++r)
                 for (uint32_t c = tid; c < FN && n0 + c < N; c += NTHR)
@@ -594,7 +601,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
             rs_end = (uint32_t)off[e_sel + 1];
         }
     } else if (map) {
-        e_sel = map[1 + 2 * blockIdx.x];
+        e_sel = map[1 + 2 * bx];
     } else {
         uint32_t lo = 0, hi = n_expert;
         while (lo + 1 < hi) {
@@ -629,7 +636,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
      * tokens are shared. */
 #pragma unroll 1
     for (uint32_t hcol = 0; hcol < hcn; ++hcol) {
-        const uint32_t n0 = (blockIdx.y * hcn + hcol) * FN;
+        const uint32_t n0 = (by * hcn + hcol) * FN;
         if (n0 >= N) break;
         const uint32_t part = n0 / fy, j0 = n0 - part * fy;
 
@@ -1411,7 +1418,9 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     const uint32_t* map = (g_moe_prefill_form != 3 && n_expert <= (long long)kMaxExpert &&
                           a->scratch && a->scratch_bytes >= mapneed)
                              ? (const uint32_t*)a->scratch : nullptr;
+    /* With the run map the kernel takes its entry from y and its column group from x. */
     auto go = [&](auto kern, dim3 grid, dim3 block, const uint32_t* m) {
+        if (m) grid = dim3(grid.y, grid.x, grid.z);
         return HALO_EMIT(stream, kern, grid, block, 0,
                          (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
                          (const int32_t*)sorted->data, (const int32_t*)off->data,
