@@ -152,8 +152,18 @@ extern "C" int halo_rad_quant_act_i8(const RadArgs* args, RadStream stream) {
   long long M = 0, K = 0;
   const int rc = halo_rows_of(x, &M, &K);
   if (rc != RAD_OK) return HALO_NO(rc);
+  // The row is the op's `n` (x is [M, n], docs/OPS.md), not x's last axis: a buffer may carry more
+  // axes (the delta net's output is [T, heads, head_v]), and folding those into M quantised each
+  // head on its own scale and wrote M scales past a one-per-row plane. libref and libavx read `n`.
+  const long long n = halo_geti_or(args, "n", 0);
+  if (n > 0 && n != K) {
+    if ((M * K) % n) return HALO_NO(RAD_E_SHAPE);
+    M = M * K / n;
+    K = n;
+  }
   if (K % 16) return HALO_NO(RAD_E_SHAPE);          // a k step is sixteen bytes of one row
   if (halo_numel(q) != M * K) return HALO_NO(RAD_E_SHAPE);
+  if (halo_numel(sc) < M) return HALO_NO(RAD_E_SHAPE);      // one scale a row
 
   const int thr = halo_act_threads((int)M, (int)K);   // the workgroup width, from M
 

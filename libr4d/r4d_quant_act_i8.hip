@@ -150,8 +150,18 @@ extern "C" int r4d_rad_quant_act_i8(const RadArgs* args, RadStream stream) {
   long long M = 0, K = 0;
   const int rc = r4d_rows_of(x, &M, &K);
   if (rc != RAD_OK) return R4D_NO(rc);
+  // The row is the op's `n` (x is [M, n], docs/OPS.md), not x's last axis: a buffer may carry more
+  // axes (the delta net's output is [T, heads, head_v]), and folding those into M quantised each
+  // head on its own scale and wrote M scales past a one-per-row plane. libref and libavx read `n`.
+  const long long n = r4d_geti_or(args, "n", 0);
+  if (n > 0 && n != K) {
+    if ((M * K) % n) return R4D_NO(RAD_E_SHAPE);
+    M = M * K / n;
+    K = n;
+  }
   if (K % 16) return R4D_NO(RAD_E_SHAPE);          // a k step is sixteen bytes of one row
   if (r4d_numel(q) != M * K) return R4D_NO(RAD_E_SHAPE);
+  if (r4d_numel(sc) < M) return R4D_NO(RAD_E_SHAPE);      // one scale a row
 
   const int thr = r4d_act_threads((int)M, (int)K);   // the workgroup width, from M
 

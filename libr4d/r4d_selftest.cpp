@@ -39166,6 +39166,14 @@ static void device_phase(const Plugin& pl) {
                 run_case(r, ts, ps);
                 absent(ts[3]);                           /* the plain form, without the row sums */
                 run_case(r, ts, ps);
+                /* A row held as [M, heads, 128] (the delta net's output): the row is `n`, not the
+                 * last axis, so one scale a row of K, not one a head. */
+                std::vector<RadTensor> t3 = {
+                    T(nullptr, RAD_BF16, { M, K / 128, 128 }), T(nullptr, RAD_I8, { M, K }),
+                    T(nullptr, RAD_F32,  { M }),               T(nullptr, RAD_F32, { 0 }),
+                };
+                absent(t3[3]);
+                run_case(r, t3, ps);
             }
         }
         if (sel("had_quant_act_i8")) {
