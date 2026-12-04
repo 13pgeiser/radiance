@@ -12,7 +12,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 |---|---|---|
 | `arch/qwen35_bf16`, `qwen35_fp8`, `qwen35_w8a8` | `qwen35` | Qwen3.5 / 3.8 dense (27B etc.), hybrid GDN + full attention, M-RoPE vision/video, DFlash2 drafter, control vectors |
 | `arch/qwen35moe_fp8`, `qwen35moe_w8a8` | `qwen35moe` | Qwen3.5 / 3.6 MoE (35B-A3B), hybrid GDN + MoE, vision, MTP drafter |
-| `arch/qwen4exp_fp8` | `qwen4exp` | Qwen3.8-Flash-Next MoE, QSA sparse attention ([`docs/QSA.md`](QSA.md)), IQR-V4 / W4-W6 experts, PLE n-gram table, vision, MTP drafter |
+| `arch/qwen4exp_fp8` | `qwen4exp`, `qwen4_moe` | Qwen3.8-Flash-Next MoE and Qwen4-35B-A3B (the same architecture at hidden 2048, 40 layers, 256 experts; `model_type: qwen4_moe` maps to `qwen4exp`; QSA on 4-token pages at 4, 6, 8 and 12 queries a KV head, so any of TP1/2/4), QSA sparse attention ([`docs/QSA.md`](QSA.md)), IQR-V4 / W4-W6 / int8 experts, PLE n-gram table, vision, MTP drafter |
 | `plugin/qwen35_exl3` | `qwen35`, `qwen35moe` (`exl3i`) | Qwen3.5 dense & MoE with EXL3-V3 trellis linears (`mad` codebook, `plugin/exl3i`, RDNA4), MTP, vision |
 | `arch/qwen3vl` | `qwen3vl` | Qwen3-VL dense (e.g. 32B W4A8) with DeepStack vision features & M-RoPE |
 | `arch/gemma3` | `gemma3` | Gemma 3 & TranslateGemma 27B (BF16 / IQ8R / W4A8, DFlash2) |
