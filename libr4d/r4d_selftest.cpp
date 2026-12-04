@@ -33003,6 +33003,189 @@ static void ar_mhc_post_case(const Plugin& pl, const std::vector<int>& devs, con
     if (row->fini) for (ArMhcPost& a : t) if (a.inst) row->fini(a.inst);
 }
 
+/* The two-rank all-reduce fused with the fp8 / rotated-int8 norm-quant junction
+ * (ar_rmsnorm_quant_fp8, ar_rmsnorm_had_quant_i8g, ar_rmsnorm_had_quant_iq8r), against the chain it
+ * replaces: the exact all-reduce (the f32 ascending-rank fold rounded once to bf16), then the
+ * single-rank row over that sum on the first card. The fused row's norm half is that row's device
+ * function, so every byte it leaves must match: the codes, the scales, the bf16 norm output and the
+ * residual. Exact wire only; heights at decode and past the bounded slot, where the entry carries
+ * the message in windows of whole rows. */
+struct ArJq {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0;
+    int64_t M = 0, K = 0, grp = 128;
+    bool res = false, out = false;
+    uint32_t qdt = RAD_I8;
+    const std::vector<uint16_t>* r_in = nullptr;
+    const std::vector<uint16_t>* w = nullptr;
+    std::vector<uint16_t> x_in, r_out, y_out;
+    std::vector<uint8_t> q_out;
+    std::vector<float> s_out;
+    void* inst = nullptr;
+    int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
+};
+
+static void ar_jq_worker(ArJq* t) {
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; return; }
+    const int64_t M = t->M, K = t->K, nkb = K / t->grp;
+    std::vector<RadParam> ps = { PI("world_size", 2), PI("M", M), PI("n", K), PF("eps", 1e-6),
+                                 PS("dtype", "bf16"), PF("wadd", 0.0), PI("group", t->grp),
+                                 PI("wire", 0) };
+    ask_ar_windows(ps);
+    t->rc_init = t->row->init(ps.data(), (int)ps.size(), t->rank, 2, &t->inst);
+    if (t->rc_init != RAD_OK) return;
+    void *x = nullptr, *r = nullptr, *w = nullptr, *q = nullptr, *s = nullptr, *y = nullptr;
+    const size_t xb = (size_t)(M * K * 2);
+    if (hipMalloc(&x, xb) != hipSuccess || hipMalloc(&r, xb) != hipSuccess ||
+        hipMalloc(&w, (size_t)K * 2) != hipSuccess || hipMalloc(&q, (size_t)(M * K)) != hipSuccess ||
+        hipMalloc(&s, (size_t)(M * nkb) * 4) != hipSuccess || hipMalloc(&y, xb) != hipSuccess) {
+        t->rc_launch = RAD_E_NOMEM;
+    } else {
+        st_memcpy(x, t->x_in.data(), xb, hipMemcpyHostToDevice);
+        st_memcpy(r, t->r_in->data(), xb, hipMemcpyHostToDevice);
+        st_memcpy(w, t->w->data(), (size_t)K * 2, hipMemcpyHostToDevice);
+        std::vector<RadTensor> ts = { T(x, RAD_BF16, { M, K }), T(r, RAD_BF16, { M, K }),
+                                      T(w, RAD_BF16, { K }), T(q, t->qdt, { M, K }),
+                                      T(s, RAD_F32, { M, nkb }), T(y, RAD_BF16, { M, K }) };
+        if (!t->res) absent(ts[1]);
+        if (!t->out) absent(ts[5]);
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        a.instance = t->inst;
+        a.rank = t->rank;
+        a.world_size = 2;
+        t->rc_launch = t->row->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        t->r_out.resize((size_t)(M * K)); t->y_out.resize((size_t)(M * K));
+        t->q_out.resize((size_t)(M * K)); t->s_out.resize((size_t)(M * nkb));
+        st_memcpy(t->r_out.data(), r, xb, hipMemcpyDeviceToHost);
+        st_memcpy(t->y_out.data(), y, xb, hipMemcpyDeviceToHost);
+        st_memcpy(t->q_out.data(), q, (size_t)(M * K), hipMemcpyDeviceToHost);
+        st_memcpy(t->s_out.data(), s, (size_t)(M * nkb) * 4, hipMemcpyDeviceToHost);
+    }
+    for (void* p : { x, r, w, q, s, y }) if (p) st_free(p);
+}
+
+static void ar_junction_quant_case(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const bool fp8 = std::strstr(name, "_fp8") != nullptr;
+    const bool iq8r = std::strstr(name, "_iq8r") != nullptr;
+    const RadKernelInfo* row = find(pl, name);
+    const RadKernelInfo* rq = find(pl, fp8 ? "rmsnorm_quant_fp8"
+                                           : iq8r ? "rmsnorm_had_quant_iq8r" : "rmsnorm_had_quant_i8g");
+    if (!row || !rq) { ok(name, false, "row absent"); return; }
+    if (devs.size() < 2) { skip(name, "needs 2 gfx1201 cards"); return; }
+    const size_t nl = std::strlen(name);
+    const bool host = nl > 5 && std::strcmp(name + nl - 5, "_host") == 0;
+    if (!host && !ar_peer_path_ok(devs, 2)) {
+        skip(name, "no peer path between the cards (device.p2p)");
+        return;
+    }
+    const int64_t grp = iq8r ? 256 : 128;
+    const uint32_t qdt = fp8 ? RAD_F8E4M3 : RAD_I8;
+    const std::string nm(name);
+    /* 600 and 1100 rows of 4096 are past the slot (2097152 bf16 elements: 512 rows a window), so
+     * they run two and three windows, the last one partial. */
+    for (const int64_t M : { (int64_t)1, (int64_t)8, (int64_t)64, (int64_t)600, (int64_t)1100 }) {
+        const int64_t K = 4096, nkb = K / grp;
+        std::vector<uint16_t> hr((size_t)(M * K)), hw((size_t)K);
+        for (int64_t i = 0; i < M; ++i)
+            for (int64_t c = 0; c < K; ++c)
+                hr[(size_t)(i * K + c)] = h_to_bf16(0.019f * (float)((i * 13 + c * 29) % 67) - 0.6f);
+        for (int64_t c = 0; c < K; ++c) hw[(size_t)c] = h_to_bf16(0.004f * (float)((c * 19) % 51) - 0.1f);
+        std::vector<std::vector<uint16_t>> hx(2, std::vector<uint16_t>((size_t)(M * K)));
+        for (int r = 0; r < 2; ++r)
+            for (int64_t i = 0; i < M; ++i)
+                for (int64_t c = 0; c < K; ++c) {
+                    const float m = std::ldexp(1.0f, (int)((c / 384) % 6) - 3);
+                    const float v = m * (0.037f * (float)((i * 29 + c * 13 + r * 17) % 71) - 1.3f);
+                    hx[(size_t)r][(size_t)(i * K + c)] =
+                        h_to_bf16(c == (i * 37 + r * 11) % K ? v * 19.0f : v);
+                }
+        std::vector<uint16_t> xsum((size_t)(M * K));
+        for (int64_t i = 0; i < M * K; ++i)
+            xsum[(size_t)i] = h_to_bf16(h_bf16(hx[0][(size_t)i]) + h_bf16(hx[1][(size_t)i]));
+
+        /* the norm alone with its bf16 output, the junction with it, the junction without it */
+        for (const int form : { 0, 1, 2 }) {
+            const bool res = form > 0, out = form < 2;
+            const std::string at = " M=" + std::to_string(M) + " n=" + std::to_string(K) +
+                                   (form == 0 ? ", plain" : form == 1 ? ", junction"
+                                                                     : ", junction, no bf16 out");
+            st_set_device(devs[0]);
+            const size_t xb = (size_t)(M * K * 2);
+            void* d_x = dalloc(xb); void* d_r = dalloc(xb); void* d_w = dalloc((size_t)K * 2);
+            void* d_q = dalloc((size_t)(M * K)); void* d_s = dalloc((size_t)(M * nkb) * 4);
+            void* d_y = dalloc(xb);
+            if (!d_x || !d_r || !d_w || !d_q || !d_s || !d_y) {
+                ok((nm + at + " alloc").c_str(), false, "hipMalloc failed");
+                return;
+            }
+            st_memcpy(d_x, xsum.data(), xb, hipMemcpyHostToDevice);
+            st_memcpy(d_r, hr.data(), xb, hipMemcpyHostToDevice);
+            st_memcpy(d_w, hw.data(), (size_t)K * 2, hipMemcpyHostToDevice);
+            const std::vector<RadParam> pn = { PI("M", M), PI("n", K), PF("eps", 1e-6),
+                                               PS("dtype", "bf16"), PF("wadd", 0.0), PI("group", grp) };
+            const int rc = launch_row(rq, { T(d_x, RAD_BF16, { M, K }),
+                                            res ? T(d_r, RAD_BF16, { M, K }) : T(nullptr, RAD_BF16, {}),
+                                            T(d_w, RAD_BF16, { K }), T(d_q, qdt, { M, K }),
+                                            T(d_s, RAD_F32, { M, nkb }),
+                                            out ? T(d_y, RAD_BF16, { M, K }) : T(nullptr, RAD_BF16, {}) },
+                                      pn);
+            if (rc != RAD_OK) {
+                ok((nm + at + ": the single-rank chain").c_str(), false, "rc=" + std::to_string(rc));
+                continue;
+            }
+            std::vector<uint16_t> want_r((size_t)(M * K)), want_y((size_t)(M * K));
+            std::vector<uint8_t> want_q((size_t)(M * K));
+            std::vector<float> want_s((size_t)(M * nkb));
+            st_memcpy(want_r.data(), d_r, xb, hipMemcpyDeviceToHost);
+            st_memcpy(want_y.data(), d_y, xb, hipMemcpyDeviceToHost);
+            st_memcpy(want_q.data(), d_q, (size_t)(M * K), hipMemcpyDeviceToHost);
+            st_memcpy(want_s.data(), d_s, (size_t)(M * nkb) * 4, hipMemcpyDeviceToHost);
+
+            std::vector<ArJq> t(2);
+            std::vector<std::thread> th;
+            for (int r = 0; r < 2; ++r) {
+                ArJq& x = t[(size_t)r];
+                x.row = row; x.rank = r; x.dev = devs[(size_t)r];
+                x.M = M; x.K = K; x.grp = grp; x.res = res; x.out = out; x.qdt = qdt;
+                x.r_in = &hr; x.w = &hw; x.x_in = hx[(size_t)r];
+                th.emplace_back(ar_jq_worker, &x);
+            }
+            for (std::thread& x : th) x.join();
+            st_set_device(devs[0]);
+            bool up = true;
+            std::string rcs;
+            for (const ArJq& x : t) {
+                up = up && x.rc_init == RAD_OK && x.rc_launch == RAD_OK;
+                rcs += std::to_string(x.rc_init) + "/" + std::to_string(x.rc_launch) + " ";
+            }
+            ok((nm + at + " init and launch").c_str(), up, "init/launch rc " + rcs);
+            if (!up) {
+                if (row->fini) for (ArJq& x : t) if (x.inst) row->fini(x.inst);
+                continue;
+            }
+            int64_t br = 0, by = 0, bq = 0, bs = 0;
+            for (const ArJq& x : t) {
+                for (int64_t i = 0; i < M * K; ++i) {
+                    if (res) br += x.r_out[(size_t)i] != want_r[(size_t)i];
+                    if (out) by += x.y_out[(size_t)i] != want_y[(size_t)i];
+                    bq += x.q_out[(size_t)i] != want_q[(size_t)i];
+                }
+                for (int64_t i = 0; i < M * nkb; ++i)
+                    bs += std::memcmp(&x.s_out[(size_t)i], &want_s[(size_t)i], 4) != 0;
+            }
+            ok((nm + at + ": every rank holds the bytes of the all-reduce and the single-rank row").c_str(),
+               br == 0 && by == 0 && bq == 0 && bs == 0,
+               "residual " + std::to_string(br) + ", bf16 out " + std::to_string(by) + ", codes " +
+                   std::to_string(bq) + ", scales " + std::to_string(bs) + " differ");
+            if (row->fini) for (ArJq& x : t) if (x.inst) row->fini(x.inst);
+        }
+    }
+}
+
 /* Two engines in one process, each its own tensor-parallel group, declaring the same mhc_post
  * tuple: each group's ranks must rendezvous with their own and get their own instance. The mHC
  * init reuses any cached instance at least as wide (acquire_at_least), so this is the case that
@@ -41563,12 +41746,16 @@ static void device_phase(const Plugin& pl) {
     };
     skip_pair("ar_oneshot_2rank_wht6", "lossy wire: needs a tolerance harness, not a smoke test");
     skip_pair("ar_ln_had_quant_i8", "two-rank fusion: needs the same harness as the wht6 wire");
-    /* Also skipped: the norm half is rmsnorm_quant_fp8's device function, checked there, and the
-     * handshake and reduced sum need a peer rank. */
-    skip_pair("ar_rmsnorm_quant_fp8", "two-rank fusion: needs a peer rank");
-    /* The same for its rotated int8 twin, whose norm half is rmsnorm_had_quant_i8g's. */
-    skip_pair("ar_rmsnorm_had_quant_i8g", "two-rank fusion: needs a peer rank");
-    skip_pair("ar_rmsnorm_had_quant_iq8r", "two-rank fusion: needs a peer rank");
+    /* The fp8 and rotated-int8 junctions, against the all-reduce and their single-rank rows. */
+    for (const char* base : { "ar_rmsnorm_quant_fp8", "ar_rmsnorm_had_quant_i8g",
+                              "ar_rmsnorm_had_quant_iq8r" }) {
+        for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
+            if (!sel(n.c_str())) continue;
+            if (!g_case) std::printf("\ncross-rank, fused with the fp8 / rotated int8 junction\n");
+            std::printf("  %s\n", n.c_str());
+            ar_junction_quant_case(pl, devs, n.c_str());
+        }
+    }
     /* And its bf16 form (ar_rmsnorm), whose norm half is the same device function unquantised. */
     skip_pair("ar_rmsnorm_bf16", "two-rank fusion: needs a peer rank");
 
