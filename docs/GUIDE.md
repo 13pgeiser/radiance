@@ -246,13 +246,13 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_KERNELS`: comma/colon-separated kernel library precedence (overridden by `server.kernels`).
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
-  - `RADIANCE_MOVER_SHARE`: `1` runs the weight mover's copies on the compute stream. Set it on multi-model fleets or when several Radiance processes share cards (see Troubleshooting). Unset or `0` keeps the mover on its own stream.[^mover-share]
+  - `RADIANCE_MOVER_SHARE`: `1` runs the weight mover's copies on the compute stream. `dma` also shares the compute stream but sends the copies to the card's DMA engine, which keeps them overlapping compute; without a DMA queue it behaves as `1`. Set one of them on multi-model fleets or when several Radiance processes share cards (see Troubleshooting). Unset or `0` keeps the mover on its own stream. Measured on R9700 only.[^mover-share]
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.
 - **Troubleshooting:**
   - *Unresolved ops at startup:* Check `RADIANCE_HOME`, run `rad-info --plugins`, and verify your GPU target matches a built kernel library (`libr4d` for `gfx12`, `libhalo`/`libr3d` for `gfx11`).
   - *OOM / host pin failure:* Check the startup memory ledger, lower `max-num-seqs`, `max-model-len`, `host-pool-mib` or `prefix-cache-mib`, or switch `kv-cache-dtype` to `i8`/`i6r`/`i4r`.
   - *Refused legacy container:* Block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant 1.x containers are refused by name; use IQ8R, IQR-V4, EXL3-V3, BF16 or GGUF containers.
-  - *A model slows to about half speed after another model runs, until restart:* Set `RADIANCE_MOVER_SHARE=1`. The mover's own queue waits at a barrier nearly all the time, and on R9700 a waiting queue on the same CP pipe as the decode queue adds about 18 us per dispatch; another model's queues can move it there.[^mover-share] Startup logs `mover: copies run on the compute stream` on each rank when it is on.
+  - *A model slows to about half speed after another model runs, until restart:* Set `RADIANCE_MOVER_SHARE=dma` (or `1`). The mover's own queue waits at a barrier nearly all the time, and on R9700 a waiting queue on the same CP pipe as the decode queue adds about 18 us per dispatch; another model's queues can move it there.[^mover-share] Startup logs `mover: copies run on the compute stream` on each rank when it is on, and under `dma` also `mover: stage and swap copies go to the DMA engine`.
   - *Self-measurement:* Set `diagnose: /tmp/diag` under a model entry to run the built-in benchmark/parity suite ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
 
 [^mover-share]: Why the mover's own queue slows decode, why sharing the compute stream avoids it, and what it costs: [`spec.md` §5.4, Mover on the compute stream](../spec.md#mover-on-the-compute-stream).

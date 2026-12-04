@@ -40,7 +40,7 @@ services:
     # starts.
     environment:
       RADIANCE_API_KEY: ${RADIANCE_API_KEY:?set RADIANCE_API_KEY in .env}
-      # 1: the weight mover's copies run on the compute stream (see .env.example and
+      # 1 or dma: the weight mover's copies run on the compute stream or its DMA engine (see .env.example and
       # spec.md section 5.4, "Mover on the compute stream").
       RADIANCE_MOVER_SHARE: "${RADIANCE_MOVER_SHARE:-0}"
       # The card the fleet runs on, by index.
