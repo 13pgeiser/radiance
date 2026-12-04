@@ -202,13 +202,13 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     /* The weights are read-only: no predecessor writes them, so their first fetches go up before
      * the chain wait. X and XS are the predecessor's, so they are read after it. */
     if (c.prio) prio_hi();
-    typename D::Raw cur = D::fetch(c, rt, wv, lane, wv < c.nkb);
-    typename D::Raw nxt = D::fetch(c, rt, wv + KW, lane, wv + KW < c.nkb);
+    typename D::Raw cur = D::fetch(c, rt, wv, lane, wv < c.nkb, nullptr, c.nt);
+    typename D::Raw nxt = D::fetch(c, rt, wv + KW, lane, wv + KW < c.nkb, nullptr, c.nt);
     if (c.prio) prio_lo();
     if (CH::on) r3dh_chain_wait();      /* weights are in flight; X and XS are read after it */
     for (uint32_t kb = wv; kb < c.nkb; kb += KW) {
         if (c.prio) prio_hi();
-        if (kb != wv && kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+        if (kb != wv && kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true, nullptr, c.nt);
         uint32_t xv[MT];
         float as[MT];
 #pragma unroll
@@ -840,6 +840,13 @@ inline bool prio_on() {
     return on;
 }
 
+/* R3D_T108: the decode GEMV's weight units are read once a token, so stream them (slc dlc) instead
+ * of caching them. Unset or 0 = the plain loads every other IQR row keeps. Read once. */
+inline bool nt_units() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T108"); return p && p[0] == '1'; }();
+    return on;
+}
+
 template <class F>
 int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
@@ -867,6 +874,7 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
     if (M <= gemv_max<F>()) {
         c.saddr = saddr_units();
         c.prio = prio_on();   /* R3D_T117: the GEMV only */
+        c.nt = nt_units();
 #define R3DH_IQR_WALK(kw_)                                                                        \
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_walk_kernel<F, 1u, kw_, r4dchain>), dim3(N / 32u),            \

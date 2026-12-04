@@ -52,6 +52,7 @@ struct Ctx {
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
     bool saddr = false;     /* R3D_T109: unit loads take an SGPR base + a 32-bit VGPR offset */
     bool prio = false;      /* R3D_T117: the GEMV brackets its load issue in s_setprio 1/0 */
+    bool nt = false;        /* R3D_T108: the GEMV streams its weight units once (slc dlc) */
 };
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 16 of padding. gfx11's
@@ -89,7 +90,50 @@ __device__ __forceinline__ uint32_t pack4(uint32_t p01, uint32_t p23) {
     return __builtin_amdgcn_perm(p23, p01, 0x05040100u);
 }
 
-template <uint32_t N>
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_nontemporal_load)
+#    define R3D_IQR_NT 1
+#  endif
+#endif
+#ifndef R3D_IQR_NT
+#  define R3D_IQR_NT 0
+#endif
+
+/* R3D_T108: a 16-byte weight read, streamed once (slc dlc) when NT, else ordinary. The builtin
+ * wants a native vector, not HIP's class (r3d_vocab_bf16.hip:268-285). */
+template <bool NT>
+__device__ __forceinline__ uint4 ld4w(const uint8_t* p) {
+#if R3D_IQR_NT
+    if constexpr (NT) {
+        typedef unsigned int v4u __attribute__((ext_vector_type(4)));
+        const v4u t = __builtin_nontemporal_load((const v4u*)p);
+        uint4 r;
+        __builtin_memcpy(&r, &t, 16);
+        return r;
+    }
+#else
+    (void)NT;
+#endif
+    return *(const uint4*)p;
+}
+
+template <bool NT>
+__device__ __forceinline__ uint2 ld2w(const uint8_t* p) {
+#if R3D_IQR_NT
+    if constexpr (NT) {
+        typedef unsigned int v2u __attribute__((ext_vector_type(2)));
+        const v2u t = __builtin_nontemporal_load((const v2u*)p);
+        uint2 r;
+        __builtin_memcpy(&r, &t, 8);
+        return r;
+    }
+#else
+    (void)NT;
+#endif
+    return *(const uint2*)p;
+}
+
+template <uint32_t N, bool NT = false>
 __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool live) {
 #pragma unroll
     for (uint32_t i = 0; i < N; ++i) d[i] = 0u;
@@ -97,14 +141,14 @@ __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool
     uint32_t i = 0;
 #pragma unroll
     for (; i + 4u <= N; i += 4u) {
-        const uint4 v = *(const uint4*)(p + 4 * i);
+        const uint4 v = ld4w<NT>(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z; d[i + 3] = v.w;
     }
     if constexpr (N % 4u == 3u) {
-        const uint3 v = *(const uint3*)(p + 4 * i);
+        const uint3 v = *(const uint3*)(p + 4 * i);   /* no 12-byte streamed form */
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z;
     } else if constexpr (N % 4u == 2u) {
-        const uint2 v = *(const uint2*)(p + 4 * i);
+        const uint2 v = ld2w<NT>(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y;
     } else if constexpr (N % 4u == 1u) {
         d[i] = *(const uint32_t*)(p + 4 * i);
@@ -265,7 +309,7 @@ struct Dec {
     }
 
     __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live,
-                                     const Raw* prev = nullptr) {
+                                     const Raw* prev = nullptr, bool nt = false) {
         Raw r;
         constexpr size_t ub = 4u * LANE_BITS;
         constexpr uint32_t NDL = LANE_BITS / 32u;   /* the lane's dwords, where the segment is whole */
@@ -299,12 +343,14 @@ struct Dec {
                 asm volatile("" : "+v"(o));             /* LICM must not widen it to a 64-bit add */
                 load_dw<ND>(r.d, unit + o, live);
             } else {
-                load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+                if (nt) load_dw<ND, true>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+                else    load_dw<ND, false>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
             }
         } else {
             const uint32_t off = lane * (LANE_BITS / 8u);   /* LANE_BITS is whole bytes */
             uint32_t w[ND];
-            load_dw<ND>(w, unit + (off & ~3u), live);
+            if (nt) load_dw<ND, true>(w, unit + (off & ~3u), live);
+            else    load_dw<ND, false>(w, unit + (off & ~3u), live);
             const uint32_t sh = (off & 3u) * 8u;
 #pragma unroll
             for (uint32_t i = 0; i < ND; ++i)
