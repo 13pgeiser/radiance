@@ -809,6 +809,7 @@ private:
 
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
+    bool      mover_shared_ = false;   /* mover_ is compute_ (RADIANCE_MOVER_SHARE) */
     RadEvent  gate_ = nullptr;          /* recorded on compute, waited on by the mover stream */
     std::vector<RadCopySeg> stage_segs_;   /* stage_units' list, kept so a layer allocates nothing */
     struct StagePick { const char* src; int32_t u; int64_t bytes, need; char* dst; };

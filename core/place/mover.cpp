@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <queue>
@@ -78,7 +79,7 @@ Mover::~Mover() {
     if (mover_) {
         (void)flush_moves();
         rad_stream_sync(mover_);
-        rad_stream_destroy(mover_);
+        if (!mover_shared_) rad_stream_destroy(mover_);
     }
     for (Move& m : moves_) if (m.ev) rad_event_destroy(m.ev);
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
@@ -403,6 +404,22 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
 int Mover::bind_compute_stream(RadStream s) {
     if (!s) return RAD_E_INVAL;
     compute_ = s;
+    /* RADIANCE_MOVER_SHARE=1: the mover's copies run on the compute stream itself. On its own
+     * queue the mover waits at a barrier for the compute queue's gate nearly all the time, and a
+     * compute queue parked on an unmet barrier adds about 18 us to every dispatch of a busy queue
+     * on the same CP pipe (R9700, measured). Which pipe each queue gets changes when another
+     * model's queues are created or first used, so a model can turn slow after a neighbour runs
+     * and stay slow until the process exits. Sharing the stream costs the copy overlap. */
+    static const bool share = std::getenv("RADIANCE_MOVER_SHARE") != nullptr;
+    if (share && mover_ != s) {
+        if (mover_) {
+            RAD_TRY(rad_stream_sync(mover_));
+            rad_stream_destroy(mover_);
+        }
+        mover_ = s;
+        mover_shared_ = true;
+        RAD_INFO("mover: copies run on the compute stream (RADIANCE_MOVER_SHARE)");
+    }
     return RAD_OK;
 }
 
