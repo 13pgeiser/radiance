@@ -586,6 +586,17 @@ int  r4d_rad_ar_twoshot_8rank_exact(const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_3rank_ti8  (const RadArgs*, RadStream);
 int  r4d_rad_ar_twoshot_4rank_ti8  (const RadArgs*, RadStream);
 /* The fused all-reduce + norm shares the IPC set, so it shares init/fini. */
+/* A row whose entry windows a message through the slot names one of these as its init; every other
+ * row is served a slot that holds its whole message, as it always was. r4d_ar_entry.hip. */
+int  r4d_rad_ar_win_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_ln_win_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_hc_wide_win_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_win_host_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_ln_win_host_init(const RadParam*, int, int rank, int world, void** out);
+int  r4d_rad_ar_hc_wide_win_host_init(const RadParam*, int, int rank, int world, void** out);
+/* Whether a row's (init, entry) pair is one the all-reduce code can serve: a windowed init only
+ * with an entry that windows. r4d_rows.cpp checks the table against this at open. */
+int  r4d_ar_row_decl_ok(RadInitFn, RadLaunchFn);
 int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);

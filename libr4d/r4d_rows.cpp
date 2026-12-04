@@ -9664,7 +9664,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_TWOSHOT,
   ROW(cArTsExact4), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr,
+  r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
 /* The row above at `overlap` 1: the same entry point and the same arithmetic, a narrow launch
@@ -9679,7 +9679,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "and to the wide row",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_TWOSHOT + 1,
   ROW(cArTsExact4Lane), ROW(tArTs4Lane), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr,
+  r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_twoshot_4rank_exact, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
 { "ar_twoshot_8rank_exact", "all_reduce", "ar",
@@ -9735,7 +9735,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 / fp16 / fp32 payload, fp32 accumulate, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArExact), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr,
+  r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
 { "ar_oneshot_2rank_wht6", "all_reduce", "ar",
@@ -9755,7 +9755,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 / fp16 / fp32 payload, fp32 accumulate, bit-identical across ranks and to the wide row",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT + 1,
   ROW(cArExactLane), ROW(tArLane), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr,
+  r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_2rank_exact, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
 { "ar_oneshot_2rank_wht6_lane", "all_reduce", "ar",
@@ -9787,7 +9787,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArExact3), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr,
+  r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_3rank_exact, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 { "ar_oneshot_4rank_exact", "all_reduce", "ar",
   "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake",
@@ -9796,7 +9796,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "bf16 / fp16 / fp32 payload, fp32 accumulate in ascending rank order, bit-identical across ranks",
   RAD_DOMAIN_DEVICE, R4D_PRIO_AR_ONESHOT,
   ROW(cArExact4), ROW(tAr), nullptr,
-  r4d_rad_ar_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_4rank_exact, nullptr, nullptr, nullptr,
+  r4d_rad_ar_win_init, r4d_rad_ar_fini, r4d_rad_ar_oneshot_4rank_exact, nullptr, nullptr, nullptr,
   r4d_shape_all_reduce },
 
 { "ar_oneshot_8rank_exact", "all_reduce", "ar",
@@ -11115,7 +11115,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "rounded to bf16 as the standalone exact all-reduce stores it",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cArRmsNormQuantI8), ROW(tAr), nullptr,
-  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8 },
+  r4d_rad_ar_ln_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8 },
 
 /* Its quant_act_i8g twin: the two-rank kernel with rmsnorm_quant_i8g's epilogue. No four-rank
  * form yet; a four-rank caller finds no row and issues the all-reduce apart. */
@@ -11128,7 +11128,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "to bf16 as the standalone exact all-reduce stores it",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cArRmsNormQuantI8g), ROW(tAr), nullptr,
-  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8g },
+  r4d_rad_ar_ln_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8g },
 
 /* Its arithmetic is the four-rank exact all-reduce's fold followed by the two-rank form's
  * junction, each the code those two run, in every form (one-shot, tail, split). r4d_selftest's
@@ -11146,7 +11146,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "rounded to bf16 as the standalone exact all-reduce stores it",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cArRmsNormQuantI84), ROW(tArQ84), nullptr,
-  r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr,
+  r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_i8_4rank, nullptr, nullptr,
   nullptr, nullptr },
 
 { "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm", "norm",
@@ -11260,7 +11260,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "standalone all-reduce of the SAME wire stores it -- byte-identical to the pair it replaces",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cArRmsNormQuantFp8), ROW(tAr), nullptr,
-  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr,
+  r4d_rad_ar_ln_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr,
   r4d_shape_ar_rmsnorm_quant_fp8, nullptr,
   /* `all_reduce` + `rmsnorm_quant_fp8`, both wires (r4d_fuse.cpp). */
   r4d_fuse_ar_rmsnorm_quant_fp8 },
@@ -11295,7 +11295,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "rmsnorm_had_quant_i8g's over the same norm output",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cArRmsNormHadQuantI8g), ROW(tAr), nullptr,
-  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_rad_ar_ln_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_ar_rmsnorm_had_quant_i8g },
 
 { "ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_i8g", "quant",
@@ -11307,7 +11307,7 @@ R4D_ROT_ATTN_ROWS(i6r, I6r, "6")
   "rmsnorm_had_quant_iq8r's over the same norm output",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cArRmsNormHadQuantIq8r), ROW(tAr), nullptr,
-  r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+  r4d_rad_ar_ln_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_ar_rmsnorm_had_quant_i8g },
 
 { "ar_hc_write", "ar_hc_write", "norm",
@@ -12583,8 +12583,22 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
  * than asking a runtime, which open must not initialise. Unlike libr3d and libhalo, libr4d stays
  * loaded where no card is listed at all (no topology, or a container given no /dev/kfd): it is
  * the library rad-convert lays containers out for, and the host-only tests open it, on machines
- * with no card. It declines only where KFD lists a card and none is gfx12. */
+ * with no card. It declines only where KFD lists a card and none is gfx12, and where the row table
+ * declares an all-reduce slot its entries cannot fill. */
 extern "C" int rad_plugin_open(void) {
+    /* One check, and it covers every row in the table - the derived host twins included, since
+     * rad_kernel_at walks them. A row that asks for a bounded all-reduce slot must name an entry that
+     * windows: at runtime nothing would notice a wrong answer (the message would simply be written past
+     * the slot, into the next peer's), so it is checked here, where the table and the code can still
+     * be compared. A row that asks for nothing is served today's buffers and passes. */
+    for (int i = 0; i < rad_kernel_count(); i++) {
+        const RadKernelInfo* k = rad_kernel_at(i);
+        if (!k || r4d_ar_row_decl_ok(k->init, k->launch)) continue;
+        std::fprintf(stderr, "[r4d] row '%s' names a windowed all-reduce slot and its entry does "
+                             "not window\n", k->name);
+        return RAD_E_INVAL;
+    }
+
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_OK;
@@ -12637,6 +12651,14 @@ RadInitFn host_init_for(RadInitFn f) {
     if (f == r4d_rad_ar_ln_init)       return r4d_rad_ar_ln_host_init;
     if (f == r4d_rad_ar_hc_wide_init)  return r4d_rad_ar_hc_wide_host_init;
     if (f == r4d_rad_ar_mhc_wide_init) return r4d_rad_ar_mhc_wide_host_init;
+    /* A row that windows is a collective too, and its twin windows the same way - the entry is the
+     * same function over a mailbox in host memory - so the twin keeps its windowed class. Left out
+     * of this map, the twin would be built with the device init and fail to initialise, which drops
+     * the row from selection: the machine without P2P loses the collective instead of slow-pathing
+     * it. plugin_test checks that resolution (its `*_host` band expectations). */
+    if (f == r4d_rad_ar_win_init)         return r4d_rad_ar_win_host_init;
+    if (f == r4d_rad_ar_ln_win_init)      return r4d_rad_ar_ln_win_host_init;
+    if (f == r4d_rad_ar_hc_wide_win_init) return r4d_rad_ar_hc_wide_win_host_init;
     return nullptr;
 }
 
@@ -12929,7 +12951,10 @@ extern "C" int rad_kernel_collective(int i) {
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr || k->init == r4d_rad_ar_host_init ||
                       k->init == r4d_rad_ar_ln_host_init || k->init == r4d_rad_ar_hc_wide_host_init ||
-                      k->init == r4d_rad_ar_mhc_wide_host_init;
+                      k->init == r4d_rad_ar_mhc_wide_host_init ||
+                      k->init == r4d_rad_ar_win_host_init ||
+                      k->init == r4d_rad_ar_ln_win_host_init ||
+                      k->init == r4d_rad_ar_hc_wide_win_host_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it

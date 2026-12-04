@@ -32412,8 +32412,16 @@ static void ar_two_rank(const Plugin& pl, const std::vector<int>& devs, const ch
  * scratch slots as a whole (per-block slots would let one launch push into bytes the previous one
  * is still reducing; r4d_ar_seq.h). Nothing synchronises between launches and each has its own
  * values and output, so a shared slot shows as a wrong sum and a counter mismatch as a hang. The
- * sizes give 11, 4 and 7 blocks under the default block rule. */
-static const int64_t kArSweepNumel[] = { 65536, 8192, 40000, 65536, 12000, 24576, 65536, 8192 };
+ * sizes give 11, 4 and 7 blocks under the default block rule.
+ *
+ * The last two are past the bounded slot (r4d_ar_entry.hip, kSlotCapBytes): at fp32 the slot holds
+ * 1048576 elements, so 1048580 splits into a full window and a 4-element one and 1200000 into a
+ * full window and 151424. That is the only way this suite can reach the window loop at all, since
+ * the bound a row declares is only an upper limit and a launch may ask for any message up to it.
+ * A row whose instance is whole-message sized sees one window at any of these sizes and is
+ * unchanged by them. */
+static const int64_t kArSweepNumel[] = { 65536, 8192, 40000, 65536, 12000, 24576, 65536, 8192,
+                                         1048580, 1200000 };
 constexpr int kArSweepN = (int)(sizeof(kArSweepNumel) / sizeof(kArSweepNumel[0]));
 /* Rounds of the sweep with new values each, so every slot is reused many times; a reader served a
  * slot's previous contents (a stale cached line, a flag seen before its bytes) yields a wrong sum,
@@ -35038,7 +35046,13 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
                              { 5, 5376, 0, 1 }, { 8, 5376, 0, 1 }, { 8, 5376, 0, 2 },
                              { 16, 5376, 0, 2 }, { 33, 5376, 0, 1 }, { 64, 5376, 0, 1 },
                              { 64, 5376, 0, 2 }, { 97, 5376, 0, 2 }, { 64, 2816, 0, 1 },
-                             { 8, 2816, 0, 2 } };
+                             { 8, 2816, 0, 2 },
+                             /* Past the bounded slot (r4d_ar_entry.hip, kSlotCapBytes): at bf16 a
+                              * slot holds 2097152 elements, so 401 rows of 5376 split into a full
+                              * window and 58624. Nothing else in this suite asks a bounded row for
+                              * more than one window, and a declared bound is only an upper limit,
+                              * so this is legal without changing any row. */
+                             { 401, 5376, 0 }, { 401, 5376, 0, 2 } };
     const std::string nm(name);
     for (const Shape& sh : shapes) {
         if (world == 2 && (sh.tail || sh.sp)) continue;
@@ -35161,6 +35175,7 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
             }
             if (ran) {
                 int64_t bx = 0, br = 0, by = 0, bq = 0, bs = 0, nz = 0;
+                int64_t first_row = -1;   /* the first row left without the reference's scale */
                 for (const ArQ8& x : t) {
                     /* With `sp` the launch leaves x and the bf16 output alone, and at 1 the
                      * residual only on the rows this rank owns: [a, a + na), M split evenly in
@@ -35177,8 +35192,13 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
                         if (!sh.sp) by += x.y_out[(size_t)i] != want_y[(size_t)i];
                         bq += x.q_out[(size_t)i] != want_q[(size_t)i];
                     }
+                    int64_t sfirst = -1;
                     for (int64_t i = 0; i < M * SK; ++i)
-                        bs += std::memcmp(&x.s_out[(size_t)i], &want_s[(size_t)i], 4) != 0;
+                        if (std::memcmp(&x.s_out[(size_t)i], &want_s[(size_t)i], 4) != 0) {
+                            ++bs;
+                            if (sfirst < 0) sfirst = i;
+                        }
+                    if (sfirst >= 0 && first_row < 0) first_row = sfirst / SK;
                 }
                 for (int64_t i = 0; i < M * K; ++i) nz += want_q[(size_t)i] != 0;
                 char d[200];
@@ -35186,6 +35206,9 @@ static void ar_rmsnorm_quant_i8_wide_case(const Plugin& pl, const std::vector<in
                               "codes %lld, scales %lld differ; %lld of %lld codes nonzero", world,
                               (long long)bx, (long long)br, (long long)by, (long long)bq,
                               (long long)bs, (long long)nz, (long long)(M * K));
+                if (bs)
+                    std::snprintf(d + std::strlen(d), sizeof d - std::strlen(d),
+                                  "; first scale missing from row %lld", (long long)first_row);
                 ok((nm + at + ": every rank holds the bytes of the all-reduce and the "
                            "single-rank junction").c_str(),
                    bx == 0 && br == 0 && by == 0 && bq == 0 && bs == 0 && nz > M * K / 2, d);
@@ -41342,6 +41365,15 @@ static void device_phase(const Plugin& pl) {
                 ar_wide_pattern(pl, world == 8 ? devs8 : devs, n.c_str(), world);
             }
         }
+    }
+    /* The two-rank one-shot's lane row is that same entry under the `overlap 1` capability and has
+     * no host twin, so the pairs above never name it and it would report as a coverage hole. It is
+     * bounded like its wide sibling, so its messages reach the window loop through the same
+     * byte-exact oracle. */
+    if (sel("ar_oneshot_2rank_exact_lane")) {
+        if (!g_case) std::printf("\ncross-rank, beside compute (overlap 1)\n");
+        std::printf("  ar_oneshot_2rank_exact_lane\n");
+        ar_two_rank_sweep(pl, devs, "ar_oneshot_2rank_exact_lane");
     }
     for (const char* base : { "ar_mhc_post_3rank", "ar_mhc_post_4rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {

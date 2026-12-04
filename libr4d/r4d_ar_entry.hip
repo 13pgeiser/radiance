@@ -374,6 +374,11 @@ long kSeqWords(long nbw) { return 2L * nbw + 32; }
  * (r4d_ar_link_wake, r4d_ar_seq.h), on a line of its own. */
 constexpr long kWakeBytes = 64;
 
+/* The most a windowed row's slot holds. Big enough for a full decode step of a wide model in any
+ * dtype, small enough that the pool is kilobytes rather than the largest message it may be asked
+ * to carry: at a 4096-token chunk the difference on a 5120-wide residual is 40 MiB a slot. */
+constexpr long long kSlotCapBytes = 4LL << 20;
+
 /* Build the world. `max_numel` is the largest message any launch on this instance carries.
  *
  * One sizing rule for the whole family: a slot holds a full message. The one-shots need exactly
@@ -386,7 +391,7 @@ constexpr long kWakeBytes = 64;
  * Cost: at a 4096-token chunk on a 5120-wide residual, 40 MiB a slot and 80 MiB for the pair. One
  * set serves every op with the same (rank, world, dtype, bound); see the cache below. */
 int build(ArInst* in, long long group, int rank, int world, long long max_numel, int dtype_code,
-          int host) {
+          int host, int whole) {
     if (world < 2 || world > R4D_MAX_RANKS) return RAD_E_SHAPE;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     if (max_numel <= 0) return RAD_E_INVAL;
@@ -398,20 +403,13 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     in->dtype = dtype_code;
     in->esize = r4d_ar_esize(dtype_code);
     in->max_numel = (long)max_numel;
-    /* R4D_AR_SLOT_MAX_MIB: cap the per-slot capacity (and with it my_stage and locpack, which
-     * scale with it) below the declared message bound. The slots then hold a window of the
-     * largest message, not all of it; entries whose message exceeds the window carry it in
-     * row windows, one launch per window - each window is exactly what two consecutive
-     * all-reduces already are, and every rank sees the same M, so the windows align by
-     * construction. The declared bound (max_numel) stays what it was: it is the runtime
-     * acceptance bound, checked at every entry. Unset, slots are sized for the whole
-     * message, as before. Measured on the tp4 serving box: each 1024 tokens of declared
-     * bound costs ~0.46 MiB a card of fine-grained VRAM OUTSIDE the engine's VRAM budget. */
-    long long cap_numel = max_numel;
-    if (const char* e = std::getenv("R4D_AR_SLOT_MAX_MIB")) {
-        const long long cap_elems = std::atoll(e) * (1LL << 20) / in->esize;
-        if (cap_elems > 0 && cap_elems < cap_numel) cap_numel = cap_elems;
-    }
+    /* A row that windows (see the windowing inits) pays for one window instead of for the largest
+     * message its pool may ever carry: that is the standing VRAM the engine's budget cannot see.
+     * The declared bound is untouched - it is the acceptance bound, checked at every entry - and a
+     * whole-message row gets a slot that holds it, as before. my_stage and locpack scale with the
+     * slot, so they shrink with it. */
+    const long long cap_numel = whole || max_numel * in->esize <= kSlotCapBytes
+                                    ? max_numel : kSlotCapBytes / in->esize;
     in->slot_bytes = align16((long)cap_numel * in->esize);
     /* A two-rank bf16 slot over P2P also holds the coded form of its largest message (the fused
      * writes' coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128
@@ -538,13 +536,13 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
      * budget; this is the only place its full cost is visible at once. */
     std::fprintf(stderr,
                  "[r4d] ar instance: world=%d dtype=%d host=%d bound_elems=%lld slot_MiB=%.2f "
-                 "device_MiB=%.2f\n",
+                 "device_MiB=%.2f whole=%d\n",
                  world, dtype_code, host, max_numel, in->slot_bytes / 1048576.0,
                  ((host ? 0L : (long)nslots * in->slot_bytes + (flag_words + 2L * maxb) * 4L +
                                     kWakeBytes) +
                   kSeqWords(maxb) * 4L +
                   (in->dtype != 2 ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0L) + stg) /
-                     1048576.0);
+                     1048576.0, whole);
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */
 
     Rendezvous& rv = rv_for(group);
@@ -595,14 +593,19 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
  *
  * The rendezvous stays symmetric because every rank declares the same graph in the same order:
  * the Nth all-reduce misses the cache on every rank or on none. */
+/* `whole` is part of what an instance is, not a sizing detail: a row that carries a message in one
+ * slot cannot use a slot bounded below that message, and a row that windows one through it needs no
+ * more than a window. A row is `whole` unless its init says otherwise, so a row that knows nothing
+ * of this is sized for its bound, exactly as it has always been. */
 struct CacheKey {
     long long group;          /* the tensor-parallel group: another engine's ranks never share */
     int       rank, world, dtype;
     long long numel;
     int       host;
+    int       whole;
     bool operator==(const CacheKey& o) const {
         return group == o.group && rank == o.rank && world == o.world && dtype == o.dtype &&
-               numel == o.numel && host == o.host;
+               numel == o.numel && host == o.host && whole == o.whole;
     }
 };
 
@@ -626,7 +629,7 @@ int acquire(const CacheKey& k, ArInst** out) {
      * rank has one declare thread, so no two builders race for one key. */
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
-    int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host);
+    int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host, k.whole);
     if (rc != RAD_OK) { delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -641,7 +644,7 @@ int acquire_at_least(const CacheKey& k, ArInst** out) {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (CacheSlot& s : g_cache)
             if (s.key.rank == k.rank && s.key.world == k.world && s.key.dtype == k.dtype &&
-                s.key.host == k.host && s.key.numel >= k.numel && s.in) {
+                s.key.host == k.host && s.key.whole == k.whole && s.key.numel >= k.numel && s.in) {
                 ++s.refs;
                 *out = s.in;
                 return RAD_OK;
@@ -679,7 +682,8 @@ void release(ArInst* in) {
 
 /* ------------------------------------------------------------------ init / fini */
 
-static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, int whole,
+                   void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -697,7 +701,7 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, vo
 
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, dt, numel, host }, &in);
+    int rc = acquire(CacheKey{ group, rank, world, dt, numel, host, whole }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -709,15 +713,28 @@ extern "C" void r4d_ar8_test_settings(const R4DAr8Settings* s) {
 }
 
 extern "C" int r4d_rad_ar_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_init(p, n_p, rank, world, 0, out);
+    return ar_init(p, n_p, rank, world, 0, 1, out);
 }
 extern "C" int r4d_rad_ar_host_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_init(p, n_p, rank, world, 1, out);
+    return ar_init(p, n_p, rank, world, 1, 1, out);
+}
+
+/* A row opts into a windowed slot by naming this as its init. The engine calls the selected row's
+ * init (abi/rad_abi.h: "after selection"), so the row is the only thing that can say this, and it
+ * is the only thing asked: a row that names any other init is served a whole-message instance, as
+ * it is today. Which entries may stand behind one is listed by `r4d_ar_row_decl_ok`, at the foot of
+ * this file, and the row table is checked against it at open. */
+extern "C" int r4d_rad_ar_win_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return ar_init(p, n_p, rank, world, 0, 0, out);
+}
+extern "C" int r4d_rad_ar_win_host_init(const RadParam* p, int n_p, int rank, int world,
+                                        void** out) {
+    return ar_init(p, n_p, rank, world, 1, 0, out);
 }
 
 /* The fused all-reduce + norm declares `M` (range) and `n` instead of `numel`; the bound is
  * M * n, over the same world and buffers. */
-static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host,
+static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int host, int whole,
                          void** out) {
     const long long M = pgeti_hi(p, n_p, "M", 0);
     const long long K = pgeti_hi(p, n_p, "n", 0);
@@ -725,13 +742,14 @@ static int ar_mn_acquire(const RadParam* p, int n_p, int rank, int world, int ho
 
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host }, &in);
+    int rc = acquire(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host, whole }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
 }
 
-static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host, int whole,
+                     void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -739,15 +757,23 @@ static int ar_ln_init(const RadParam* p, int n_p, int rank, int world, int host,
     if (ws_param != world) return RAD_E_SHAPE;
     if (world != 2) return RAD_E_SHAPE;   /* the handshake is one peer flag per block */
 
-    return ar_mn_acquire(p, n_p, rank, world, host, out);
+    return ar_mn_acquire(p, n_p, rank, world, host, whole, out);
 }
 
+extern "C" int r4d_rad_ar_ln_win_init(const RadParam* p, int n_p, int rank, int world,
+                                      void** out) {
+    return ar_ln_init(p, n_p, rank, world, 0, 0, out);
+}
+extern "C" int r4d_rad_ar_ln_win_host_init(const RadParam* p, int n_p, int rank, int world,
+                                           void** out) {
+    return ar_ln_init(p, n_p, rank, world, 1, 0, out);
+}
 extern "C" int r4d_rad_ar_ln_init(const RadParam* p, int n_p, int rank, int world, void** out) {
-    return ar_ln_init(p, n_p, rank, world, 0, out);
+    return ar_ln_init(p, n_p, rank, world, 0, 1, out);
 }
 extern "C" int r4d_rad_ar_ln_host_init(const RadParam* p, int n_p, int rank, int world,
                                        void** out) {
-    return ar_ln_init(p, n_p, rank, world, 1, out);
+    return ar_ln_init(p, n_p, rank, world, 1, 1, out);
 }
 
 /* The four-rank ar_hc_write, ar_gather_hc_write and ar_rmsnorm_quant_i8 (the norm declares no
@@ -755,7 +781,7 @@ extern "C" int r4d_rad_ar_ln_host_init(const RadParam* p, int n_p, int rank, int
  * the bounds agree. Either way is safe on one stream: every wide kernel advances the instance's seq
  * counters once per all-reduce and writes only its (parity, source) slot (r4d_ar_wide.h), so ops on
  * one instance interleave in any order all ranks share. Exact wire only; `wire` 6 is refused. */
-static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int host,
+static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int host, int whole,
                            void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
@@ -765,23 +791,32 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
     if (world != 4) return RAD_E_SHAPE;   /* the peer bundle is compiled for four */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
-    return ar_mn_acquire(p, n_p, rank, world, host, out);
+    return ar_mn_acquire(p, n_p, rank, world, host, whole, out);
 }
 
+extern "C" int r4d_rad_ar_hc_wide_win_init(const RadParam* p, int n_p, int rank, int world,
+                                            void** out) {
+    return ar_hc_wide_init(p, n_p, rank, world, 0, 0, out);
+}
+extern "C" int r4d_rad_ar_hc_wide_win_host_init(const RadParam* p, int n_p, int rank, int world,
+                                                void** out) {
+    return ar_hc_wide_init(p, n_p, rank, world, 1, 0, out);
+}
 extern "C" int r4d_rad_ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world,
                                        void** out) {
-    return ar_hc_wide_init(p, n_p, rank, world, 0, out);
+    return ar_hc_wide_init(p, n_p, rank, world, 0, 1, out);
 }
 extern "C" int r4d_rad_ar_hc_wide_host_init(const RadParam* p, int n_p, int rank, int world,
                                             void** out) {
-    return ar_hc_wide_init(p, n_p, rank, world, 1, out);
+    return ar_hc_wide_init(p, n_p, rank, world, 1, 1, out);
 }
 
 /* The four-rank mHC collectives (`ar_mhc_post` and `ar_mhc_post_collapse_rmsnorm`): accept wire 0
  * (exact, device or host) and wire 6 (ti8, device P2P only with n >= 128 and n % 32 == 0). Shares
  * the ArInst cache key with r4d_rad_ar_hc_wide_init and r4d_rad_ar_init, freeing via
  * r4d_rad_ar_fini. */
-static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int host,
+                            int whole, void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -802,7 +837,8 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     ArInst* in = nullptr;
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    int rc = acquire_at_least(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host }, &in);
+    int rc = acquire_at_least(CacheKey{ group, rank, world, 0 /* bf16 */, M * K, host,
+                                          whole }, &in);
     if (rc != RAD_OK) return rc;
     *out = in;
     return RAD_OK;
@@ -810,11 +846,11 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
 extern "C" int r4d_rad_ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world,
                                         void** out) {
-    return ar_mhc_wide_init(p, n_p, rank, world, 0, out);
+    return ar_mhc_wide_init(p, n_p, rank, world, 0, 1, out);
 }
 extern "C" int r4d_rad_ar_mhc_wide_host_init(const RadParam* p, int n_p, int rank, int world,
                                              void** out) {
-    return ar_mhc_wide_init(p, n_p, rank, world, 1, out);
+    return ar_mhc_wide_init(p, n_p, rank, world, 1, 1, out);
 }
 
 extern "C" void r4d_rad_ar_fini(void* instance) {
@@ -935,20 +971,17 @@ static int ar_setup(const RadArgs* a, ArCall* c, int shard_nb) {
     return RAD_OK;
 }
 
-/* Window rows for R4D_AR_SLOT_MAX_MIB-capped slots: when a message exceeds one slot the entry
- * carries it once per window. Every rank sees the same M (the rows are replicated across the
- * TP world), so the windows align by construction; a window's launch is exactly what two
- * consecutive all-reduces already are, per-launch parity included. Whole-message 16-byte
- * alignment splits across windows: a whole and a full window are both whole words, so the
- * remainder is too. */
+/* The window an entry carries per launch, for slots capped below the declared bound: one window
+ * per launch, in row order - rows are the unit because a row cannot be split. Every rank sees the
+ * same M (the rows are replicated across the TP world), so the windows align by construction, and
+ * a window's launch is what two consecutive all-reduces already are, per-launch parity included.
+ * Whole-message 16-byte alignment survives the split: a full window is whole words, so is what is
+ * left over. */
 static inline long ar_slot_elems(const ArInst* in) { return in->slot_bytes / in->esize; }
-/* A window is the slot, nothing less and nothing more. Rounding it down to a whole 512-element
- * group (as an earlier revision did) invents a size the kernel never asked for: a message exactly
- * at the instance's declared bound stops fitting its own slot (M=1 n=5376 is the case the row
- * matrix caught), and rows cannot be split below one row, so the entry refuses work it has always
- * accepted. The group tiling inside the kernels is per message, not per window: they already
- * handle a partial tail, and lengths that are not whole groups are legal messages today (a
- * 5376-element reduce is one). */
+/* A window is exactly one slot. Rounding it down to a whole group would invent a size no kernel
+ * asked for and would refuse a message sitting exactly at the instance's declared bound - that is
+ * a legal message (5376 elements is one), and the kernels' group tiling already handles a partial
+ * tail. */
 static inline long ar_window_elems(const ArInst* in) { return ar_slot_elems(in); }
 
 /* ------------------------------------------------------------------ all-gather
@@ -994,10 +1027,6 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
     const int adm = r4d_ar_gather_admit(x, y, in->world, in->max_numel, in->esize, row, &dpitch, &spitch);
     if (adm != RAD_OK) return adm;
     const long n = (long)r4d_numel(x);
-    /* A gather writes the whole input into one slot: with R4D_AR_SLOT_MAX_MIB set it refuses
-     * rather than overrun the capped slot. (The gather's windowing is a follow-up; nothing on
-     * this box's rows reaches a capped slot today, and this check is the loud guarantee.) */
-    if (n > ar_slot_elems(in)) return RAD_E_SHAPE;
 
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
@@ -1261,12 +1290,13 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (c.in->world != 4) return RAD_E_SHAPE;
     const ArInst* in = c.in;
-    /* R4D_AR_SLOT_MAX_MIB windowing: the selection (two-shot vs one-shot) and the sizes are
-     * per window; the early link-release is a single-window optimization, since its promise is
-     * that nothing of this message's remains on the link. */
+    /* Per window: the two-shot/one-shot choice and every size below are decided per window. The
+     * early link-release goes to the window that ends the message, and to no other: its promise is
+     * that nothing of this message remains on the link, which only the last window's kernel can
+     * make. The windows run one after another on one stream, so the hold cannot be dropped while
+     * an earlier one is still pushing. */
     const long wcap = ar_window_elems(in), esz = in->esize;
     if (wcap <= 0) return RAD_E_SHAPE;
-    const int multi = c.numel > wcap;
     for (long off = 0; off < c.numel; off += wcap) {
         const long n = c.numel - off < wcap ? c.numel - off : wcap;
         const long inp = c.inp + off * esz, out = c.out + off * esz;
@@ -1288,7 +1318,7 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
             int nb = cfgv.nblocks > 0 ? cfgv.nblocks
                                       : nb_for_shard(ts_sh_max, in->nb_cap > 24 ? 24 : in->nb_cap);
             if (nb > in->max_blocks) nb = in->max_blocks;
-            const long gate = link_gate(a), early = (in->host || multi) ? 0L : gate;
+            const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
             traffic_twoshot(in, n, weights, kTrTwoShot);
             R4D_TRY("ar_oneshot_4rank_exact (two-shot)",
                 r4d_ar_twoshot_4rank_exact_w(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1305,7 +1335,7 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
          * itself once the peers' pushes have landed (the kernel after the handshake is local VRAM
          * traffic); through the host mailbox the reduce reads the bytes across the link, so early
          * stays 0 and the engine releases by barrier. */
-        const long gate = link_gate(a), early = (in->host || multi) ? 0L : gate;
+        const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
         traffic_all(in, n, kTrOneShot);
         R4D_TRY("ar_oneshot_4rank_exact",
             r4d_ar_oneshot_4rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1325,7 +1355,6 @@ extern "C" int r4d_rad_ar_oneshot_8rank_exact(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (c.in->world != 8) return RAD_E_SHAPE;
     const ArInst* in = c.in;
-    if (c.numel > ar_slot_elems(in)) return RAD_E_SHAPE;   /* capped slot, refuse */
     traffic_all(c.in, c.numel, kTrOneShot);
     R4D_TRY("ar_oneshot_8rank_exact",
         r4d_ar_oneshot_8rank_exact(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1384,13 +1413,12 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
     const ArInst* in = c.in;
     const long wcap = ar_window_elems(in), esz = in->esize;
     if (wcap <= 0) return RAD_E_SHAPE;
-    const int multi = c.numel > wcap;
     for (long off = 0; off < c.numel; off += wcap) {
         const long n = c.numel - off < wcap ? c.numel - off : wcap;
         const long inp = c.inp + off * esz, out = c.out + off * esz;
         /* The message must shard evenly in whole 16-byte words and 2*shard must fit the slot.
          * Weighted shards (ar4_settle) are uneven anyway, and the slot was sized for the
-         * longest. Per window: a capped slot is exactly what makes big messages fit. */
+         * longest. Both tests are per window. */
         const int* weights = ar8_weights_for(in, n);
         const long words16 = n * in->esize / 16;
         if (!weights && words16 % in->world) return RAD_E_SHAPE;
@@ -1405,7 +1433,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
         const bool lane = r4d_geti_or(a, "overlap", 0) == 1;
         if (!weights && lane && r4d_geti_or(a, "coded", 1) != 0 &&
             r4d_ar_twoshot_coded_ok(n, in->dtype, 4, in->slot16)) {
-            const long gate = link_gate(a), early = (in->host || multi) ? 0L : gate;
+            const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
             traffic_twoshot(in, n, nullptr, kTrCoded, 122, 160);
             R4D_TRY("ar_twoshot_4rank_exact (coded)",
                 r4d_ar_twoshot_4rank_exact_coded(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1419,7 +1447,7 @@ extern "C" int r4d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
         }
         /* The kernel ends the hold after its second handshake (its reduce is fused with the phase-2
          * push); through the host mailbox early stays 0 and the engine releases by barrier. */
-        const long gate = link_gate(a), early = (in->host || multi) ? 0L : gate;
+        const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
         traffic_twoshot(in, n, weights, kTrTwoShot);
         R4D_TRY("ar_twoshot_4rank_exact",
             r4d_ar_twoshot_4rank_exact_w(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1579,7 +1607,6 @@ extern "C" int r4d_rad_ar_ln_had_quant_i8(const RadArgs* a, RadStream s) {
     for (uint32_t i = 0; i + 1 < x->rank; ++i) M *= x->shape[i];
     if (M < 1 || K < 1) return RAD_E_SHAPE;
     if (M * K > in->max_numel) return RAD_E_SHAPE;
-    if (M * K > ar_slot_elems(in)) return RAD_E_SHAPE;   /* capped slot, refuse (see gather) */
 
     const long long had  = r4d_geti_or(a, "group", 0);
     const int       wire = (int)r4d_geti_or(a, "wire", 0);
@@ -1731,9 +1758,8 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
 
-    /* R4D_AR_SLOT_MAX_MIB windowing: whole rows per window (the norm and the wire's chunks
-     * tile rows); the fit tests and the block count are per window, as they are per
-     * message. Offsets run in each operand's own dtype. */
+    /* Per window: the norm and the wire's chunks tile rows, so the fit tests and the block count
+     * answer per window exactly as they do per message. Offsets run in each operand's own dtype. */
     const long wcap = ar_window_elems(in);
     if (wcap <= 0) return RAD_E_SHAPE;
     long rows_w = M;
@@ -1759,10 +1785,10 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
                   in->peer_flags[0], in->my_flags, in->my_seq,
                   in->slot16,
                   r4d_addr(x) + r0 * K * rad_dtype_bytes(x->dtype, 1),
-                  rs ? r4d_addr(rs) + r0 * K * rad_dtype_bytes(rs->dtype, 1) : 0L,
+                  rs ? r4d_addr(rs) + r0 * rp * rad_dtype_bytes(rs->dtype, 1) : 0L,
                   r4d_addr(w),
-                  ob ? r4d_addr(ob) + r0 * K * rad_dtype_bytes(ob->dtype, 1) : 0L,
-                  r4d_addr(q) + r0 * K, r4d_addr(sc) + r0 * nkb * 4, (int)mm, (int)K, eps, wadd,
+                  ob ? r4d_addr(ob) + r0 * yp * rad_dtype_bytes(ob->dtype, 1) : 0L,
+                  r4d_addr(q) + r0 * qp, r4d_addr(sc) + r0 * sp * 4, (int)mm, (int)K, eps, wadd,
                   w_f32, (int)rp, (int)yp, (int)qp, (int)sp,
                   (long)(uintptr_t)s, nbw, nthreads, cfgv.drain, cfgv.acq, wire,
                   in->locpack, in->slot_bytes / 2, in->my_stage, (int)grp,
@@ -1772,10 +1798,10 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
                   in->peer_flags[0], in->my_flags, in->my_seq,
                   in->slot16,
                   r4d_addr(x) + r0 * K * rad_dtype_bytes(x->dtype, 1),
-                  rs ? r4d_addr(rs) + r0 * K * rad_dtype_bytes(rs->dtype, 1) : 0L,
+                  rs ? r4d_addr(rs) + r0 * rp * rad_dtype_bytes(rs->dtype, 1) : 0L,
                   r4d_addr(w),
-                  ob ? r4d_addr(ob) + r0 * K * rad_dtype_bytes(ob->dtype, 1) : 0L,
-                  r4d_addr(q) + r0 * K, r4d_addr(sc) + r0 * nkb * 4, (int)mm, (int)K, eps, wadd,
+                  ob ? r4d_addr(ob) + r0 * yp * rad_dtype_bytes(ob->dtype, 1) : 0L,
+                  r4d_addr(q) + r0 * qp, r4d_addr(sc) + r0 * sp * 4, (int)mm, (int)K, eps, wadd,
                   w_f32, (int)rp, (int)yp, (int)qp, (int)sp,
                   (long)(uintptr_t)s, nbw, nthreads, cfgv.drain, cfgv.acq, wire,
                   in->locpack, in->slot_bytes / 2, wpo ? r4d_addr(wpo) : 0, in->my_stage);
@@ -1855,6 +1881,7 @@ struct ArQ8Args {
     const RadTensor *x = nullptr, *rs = nullptr, *w = nullptr, *q = nullptr, *sc = nullptr;
     const RadTensor *ob = nullptr, *wp = nullptr, *sl = nullptr;
     long long M = 0, K = 0, yp = 0, rp = 0;
+    long long skb = 1;   /* scales a row: one, or K/128 at quant_act_i8g's grid */
 };
 
 static int ar_q8_args(const RadArgs* a, const ArInst* in, ArQ8Args* o, bool grp = false) {
@@ -1885,6 +1912,7 @@ static int ar_q8_args(const RadArgs* a, const ArInst* in, ArQ8Args* o, bool grp 
     if (xp != K || yp < 0 || rp < 0) return RAD_E_STRIDE;   /* x is the message: tight */
     if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_INVAL;
     o->M = M; o->K = K; o->yp = yp; o->rp = rp;
+    o->skb = grp ? K / 128 : 1;
     return RAD_OK;
 }
 
@@ -1900,8 +1928,8 @@ static int rad_ar_rmsnorm_quant_i8(const RadArgs* a, RadStream s, bool grp) {
 
     R4dArCfg cfgv;
     r4d_cfg_ar(a, &cfgv);
-    /* R4D_AR_SLOT_MAX_MIB windowing: whole rows per window (the norm tiles rows), offsets in
-     * each operand's own dtype. */
+    /* Per window. Windows are whole rows (a row cannot be split, and the norm works row by
+     * row); offsets run in each operand's own dtype. */
     const long wcap = ar_window_elems(in);
     if (wcap <= 0) return RAD_E_SHAPE;
     long rows_w = M;
@@ -1917,11 +1945,11 @@ static int rad_ar_rmsnorm_quant_i8(const RadArgs* a, RadStream s, bool grp) {
             in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
             in->slot16,
             r4d_addr(v.x) + r0 * K * 2,
-            v.rs ? r4d_addr(v.rs) + r0 * K * rad_dtype_bytes(v.rs->dtype, 1) : 0L,
+            v.rs ? r4d_addr(v.rs) + r0 * v.rp * rad_dtype_bytes(v.rs->dtype, 1) : 0L,
             r4d_addr(v.w), r4d_addr(v.wp), r4d_addr(v.sl),
             v.sl ? (v.sl->dtype == RAD_F32) : 0,
-            v.ob ? r4d_addr(v.ob) + r0 * K * rad_dtype_bytes(v.ob->dtype, 1) : 0L,
-            r4d_addr(v.q) + r0 * K, r4d_addr(v.sc) + r0 * (grp ? K / 128 : 1) * 4, (int)mm,
+            v.ob ? r4d_addr(v.ob) + r0 * v.yp * rad_dtype_bytes(v.ob->dtype, 1) : 0L,
+            r4d_addr(v.q) + r0 * K, r4d_addr(v.sc) + r0 * v.skb * 4, (int)mm,
             (int)K, (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0),
             v.w->dtype == RAD_F32, (int)v.rp, (int)v.yp, (long)(uintptr_t)s, nblocks, cfgv.drain,
             cfgv.acq, grp ? 1 : 0, in->my_stage, r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0);
@@ -1978,13 +2006,13 @@ extern "C" int r4d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs* a, RadStream s) 
     if (sp < 0 || sp > 2) return RAD_E_INVAL;
     /* The junction after the last handshake is local, so either form releases there. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
-    /* R4D_AR_SLOT_MAX_MIB windowing: whole rows per window; the tail form is per window too
-     * (it requires >= 5 rows). The early link-release stays a single-window optimization. */
+    /* Per window, whole rows. The tail form is chosen per window too (it needs at least 5 rows);
+     * the early link-release goes to the window that carries the last row, the only one after
+     * which nothing of the message is left on the link. */
     const long wcap = ar_window_elems(in);
     if (wcap <= 0) return RAD_E_SHAPE;
     long rows_w = v.M;
     if (v.M * v.K > wcap) { rows_w = wcap / v.K; if (rows_w < 1) return RAD_E_SHAPE; }
-    const int multi = (v.M * v.K > wcap) ? 1 : 0;
     for (long r0 = 0; r0 < v.M; r0 += rows_w) {
         const long long mm = v.M - r0 < rows_w ? v.M - r0 : rows_w;
         int nbw = nblocks;
@@ -1992,18 +2020,21 @@ extern "C" int r4d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs* a, RadStream s) 
         if (nbw < 1) nbw = 1;
         int tnbw = tail_nbt;
         if (mm < 5) tnbw = 0;
-        const long ew = multi ? 0L : early;
+        const long ew = (r0 + mm < v.M) ? 0L : early;   /* the window with the last row */
         const int e = r4d_ar_rmsnorm_quant_i8_4rank(
             in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
             in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
             in->my_scratch, in->my_flags, in->my_seq, in->slot16,
             r4d_addr(v.x) + r0 * v.K * 2,
-            v.rs ? r4d_addr(v.rs) + r0 * v.K * rad_dtype_bytes(v.rs->dtype, 1) : 0L,
+            v.rs ? r4d_addr(v.rs) + r0 * v.rp * rad_dtype_bytes(v.rs->dtype, 1) : 0L,
             r4d_addr(v.w), v.wp ? r4d_addr(v.wp) : 0L, r4d_addr(v.sl),
             v.sl ? (v.sl->dtype == RAD_F32) : 0,
-            v.ob ? r4d_addr(v.ob) + r0 * v.K * rad_dtype_bytes(v.ob->dtype, 1) : 0L,
+            v.ob ? r4d_addr(v.ob) + r0 * v.yp * rad_dtype_bytes(v.ob->dtype, 1) : 0L,
             r4d_addr(v.q) + r0 * v.K,
-            r4d_addr(v.sc) + r0 * (v.K / 128 ? v.K / 128 : 1) * 4,
+            /* One window's rows begin at row `r0` of every operand. `skb` is that operand's row
+             * length as the parser checked it: one f32 a scale here, K/128 at the grouped grid.
+             * The residual and the norm output take their own pitches for the same reason. */
+            r4d_addr(v.sc) + r0 * v.skb * 4,
             (int)mm, (int)v.K, (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0),
             v.w->dtype == RAD_F32, (int)v.rp, (int)v.yp, (int)in->rank, (long)(uintptr_t)s, nbw,
             cfgv.drain, cfgv.acq, cfgv.pub, ew, ew ? in->gate_ctr : 0L, tail_ctr, tnbw,
@@ -2114,7 +2145,6 @@ extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
-    if (rows * n > ar_slot_elems(in)) return RAD_E_SHAPE;   /* capped slot, refuse (see gather) */
 
     auto mat = [](const RadTensor& t, uint32_t dt, long r, long c) {
         return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c &&
@@ -2208,7 +2238,6 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
-    if (rows * n > ar_slot_elems(in)) return RAD_E_SHAPE;   /* capped slot, refuse (see gather) */
 
     auto mat = [](const RadTensor& t, uint32_t dt, long r, long c) {
         return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c &&
@@ -2322,7 +2351,6 @@ static int ar_gather_hc_write_args(const RadArgs* a, const ArInst* in, GatherHcW
     const long long top_k = r4d_geti_or(a, "top_k", 0);
     if (M < 1 || n < 1 || hc < 1 || hc > 8 || top_k < 1) return RAD_E_SHAPE;
     if (M * n > in->max_numel) return RAD_E_SHAPE;
-    if (M * n > ar_slot_elems(in)) return RAD_E_SHAPE;   /* capped slot, refuse (see gather) */
     if (n % 8) return RAD_E_SHAPE;
     if (inj->shape[0] < M || inj->shape[1] != hc) return RAD_E_SHAPE;
     if (h->shape[0] < M || h->shape[1] != hc * n) return RAD_E_SHAPE;
@@ -2491,7 +2519,6 @@ static int ar_hc_write_args(const RadArgs* a, const ArInst* in, HcWriteArgs* o) 
     const long long hc = r4d_geti_or(a, "hc", 0);
     if (M < 1 || n < 1 || hc < 1 || hc > 8) return RAD_E_SHAPE;
     if (M * n > in->max_numel) return RAD_E_SHAPE;
-    if (M * n > ar_slot_elems(in)) return RAD_E_SHAPE;   /* capped slot, refuse (see gather) */
     if (n % 8) return RAD_E_SHAPE;
     if (inj->shape[0] < M || inj->shape[1] != hc) return RAD_E_SHAPE;
     if (h->shape[0] < M || h->shape[1] != hc * n) return RAD_E_SHAPE;
@@ -2616,4 +2643,30 @@ int r4d_ar_traffic_rank(int rank, long long* to, int cap, long long* routes, int
     }
     if (uncounted) *uncounted = g_ar_uncounted[rank].load(std::memory_order_relaxed);
     return kTrRoutes;
+}
+
+/* The one check of a row's all-reduce declaration, which r4d_rows.cpp runs over the whole table at
+ * open. A row may ask for a bounded slot - by naming one of the windowed inits - only if the entry it
+ * names carries a message in windows, and nothing else can tell the two apart: the engine asks the
+ * row, not the entry, and at runtime a wrong answer is silent - the entry pushes its whole message
+ * into a slot made for one window, over the next peer's slot. Both halves are named here, beside the
+ * functions they name, so a table claiming more than the code does cannot load. Leaving a row
+ * unmarked is the safe direction: it is served today's buffers and says nothing.
+ *
+ * The entries are exactly those that reach a loop over `ar_window_elems` - in their own body or in a
+ * helper of this file. Two entries that look like they belong here do not: `r4d_rad_ar_rmsnorm` and
+ * `r4d_rad_ar_ln_had_quant_i8` push their message in one piece, so their rows are served a slot that
+ * holds it whole. A new window joins this list with its loop; `ar-window-audit.py` says so when they
+ * part company. */
+extern "C" int r4d_ar_row_decl_ok(RadInitFn init, RadLaunchFn launch) {
+    const int asks_to_window =
+        init == r4d_rad_ar_win_init         || init == r4d_rad_ar_win_host_init ||
+        init == r4d_rad_ar_ln_win_init      || init == r4d_rad_ar_ln_win_host_init ||
+        init == r4d_rad_ar_hc_wide_win_init || init == r4d_rad_ar_hc_wide_win_host_init;
+    if (!asks_to_window) return 1;   /* a whole-message instance: the slot holds the message */
+    return launch == r4d_rad_ar_oneshot_2rank_exact || launch == r4d_rad_ar_oneshot_3rank_exact ||
+           launch == r4d_rad_ar_oneshot_4rank_exact || launch == r4d_rad_ar_twoshot_4rank_exact ||
+           launch == r4d_rad_ar_rmsnorm_quant_fp8 || launch == r4d_rad_ar_rmsnorm_had_quant_i8g ||
+           launch == r4d_rad_ar_rmsnorm_quant_i8 || launch == r4d_rad_ar_rmsnorm_quant_i8g ||
+           launch == r4d_rad_ar_rmsnorm_quant_i8_4rank;
 }
