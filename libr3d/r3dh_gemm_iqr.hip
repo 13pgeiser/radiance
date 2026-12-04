@@ -562,12 +562,189 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     if (CH::on) r3dh_chain_done();
 }
 
+/* ---- 139a: the narrow band (16 < M <= 64), split over K. The tile kernel above makes every wave
+ * read its own B fragments from global memory (L2): at 64 tokens that is 8 KiB of activation a
+ * 1 KiB weight unit, which caps it near 56 TOPS. Here a block is MW waves, each one 16-row weight
+ * tile over the block's whole K slice; the NT token tiles of the activation are staged once a
+ * 128-K unit into LDS (double buffered, one barrier a unit) and every wave reads its fragments
+ * from there. Blocks over z take K slices of whole 128-K units; each writes its f32 partial
+ * (before the row scale) to the scratch, and nar_reduce sums the slices in ascending z, scales and
+ * rounds. gated by R3D_T139A / R3D_T139a, default off. */
+constexpr uint32_t kNarPitch = 144;   /* LDS bytes a token row: 128 + 16, 16-byte aligned, conflict free */
+bool t139a_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("R3D_T139A");
+        if (!e || !*e) e = std::getenv("R3D_T139a");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+static int nar_env(const char* k, int d) { const char* e = std::getenv(k); return e && *e ? std::atoi(e) : d; }
+constexpr uint32_t kNarMaxSplit = 8, kNarMinUnits = 8;
+inline uint32_t nar_mw() { return (uint32_t)nar_env("R3D_T139_MW", 4); }
+/* Slices a block count short of the card's waves: blocks = N / (16 MW), want ~ 3 blocks a CU. The
+ * split has to stay under the partials' round trip, so it is zero once the weight alone fills it. */
+inline uint32_t nar_split(uint32_t N, uint32_t K, uint32_t* per) {
+    const uint32_t nkb = K / kBlock, blocks = N / (16u * nar_mw());
+    const uint32_t want = (uint32_t)nar_env("R3D_T139_WANT", 288);
+    uint32_t s = nar_env("R3D_T139_KS", 0) ? (uint32_t)nar_env("R3D_T139_KS", 0) : (blocks >= want ? 1u : (want + blocks - 1u) / blocks);
+    s = std::min(s, std::min(kNarMaxSplit, std::max(1u, nkb / kNarMinUnits)));
+    *per = (nkb + s - 1u) / s;
+    return (nkb + *per - 1u) / *per;
+}
+
+template <class F, uint32_t MW, uint32_t NT, class CH>
+__global__ __launch_bounds__(MW * kWave)
+void iqr_nar_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                    uint16_t* __restrict__ Y, float* __restrict__ P, uint32_t N, uint32_t M,
+                    uint32_t x_ld, uint32_t xs_ld, uint32_t per) {
+    if (CH::on) r3dh_chain_wait();
+    using D = Dec<F>;
+    static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || F::SC == kBf16), "as iqr_tile_kernel");
+    constexpr bool BIAS = F::SC == kRowF32;
+    constexpr uint32_t FN = NT * 16u, kChunks = FN * 8u, kPer = (kChunks + MW * kWave - 1u) / (MW * kWave);
+    __shared__ __attribute__((aligned(16))) uint8_t s_tr[MW * kTrBytes];
+    __shared__ __attribute__((aligned(16))) uint8_t s_x[2][FN * kNarPitch];
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const Ctx c = c0;
+    uint8_t* const tr = s_tr + wave * kTrBytes;
+    const uint32_t rt = blockIdx.x * MW + wave, row0 = rt * 16u;
+    const uint32_t kbeg = blockIdx.z * per, kend = min(c.nkb, kbeg + per);
+    uint32_t tok[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t tj = j * 16u + (lane & 15u);
+        tok[j] = tj < M ? tj : M - 1u;
+    }
+    /* the staging: chunk q = tid + p MW 32 is 16 bytes of token row q / 8, byte (q % 8) 16 */
+    const int8_t* xs_src[kPer];
+    uint32_t xs_dst[kPer];
+#pragma unroll
+    for (uint32_t p = 0; p < kPer; ++p) {
+        const uint32_t q = tid + p * MW * kWave, r = q / 8u;
+        const uint32_t tk = r < M ? r : M - 1u;
+        xs_src[p] = X + (size_t)tk * x_ld + (q % 8u) * 16u;
+        xs_dst[p] = r * kNarPitch + (q % 8u) * 16u;
+    }
+    uint4 pre[kPer];
+#pragma unroll
+    for (uint32_t p = 0; p < kPer; ++p)
+        if (tid + p * MW * kWave < kChunks) pre[p] = *(const uint4*)(xs_src[p] + (size_t)kbeg * kBlock);
+#pragma unroll
+    for (uint32_t p = 0; p < kPer; ++p)
+        if (tid + p * MW * kWave < kChunks) *(uint4*)(s_x[0] + xs_dst[p]) = pre[p];
+    v8f_t out[NT];
+    float corr[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) { out[j] = v8f_t(0.0f); corr[j] = 0.0f; }
+    uint32_t nflush = 0;
+    typename D::Raw cur = D::fetch(c, rt, kbeg, lane, true), nxt;
+    __syncthreads();
+    uint32_t buf = 0;
+    for (uint32_t kb = kbeg; kb < kend; ++kb) {
+        const bool more = kb + 1u < kend;
+        if (more) {
+            nxt = D::fetch(c, rt, kb + 1u, lane, true);
+#pragma unroll
+            for (uint32_t p = 0; p < kPer; ++p)
+                if (tid + p * MW * kWave < kChunks) pre[p] = *(const uint4*)(xs_src[p] + (size_t)(kb + 1u) * kBlock);
+        }
+        uint32_t w[16];
+        D::rows(cur, c, 1.0f, w);
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) *(uint32_t*)(tr + q * kTrPitch + 4u * lane) = w[q];
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+        v4i_t a[8];
+#pragma unroll
+        for (uint32_t ks = 0; ks < 8; ++ks)
+            a[ks] = *(const v4i_t*)(tr + (lane & 15u) * kTrPitch + ks * 16u);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+        const float sbw = BIAS ? fold_f32<F>(c, row0, kb) : 0.0f;
+        float wsr[8];
+        if constexpr (!BIAS) {
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t) wsr[t] = fold_f32<F>(c, row0 + 2u * t + (lane >> 4), kb);
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            v8i_t raw = v8i_t(BIAS ? kRbBias : 0);
+            const uint8_t* bp = s_x[buf] + (j * 16u + (lane & 15u)) * kNarPitch;
+#pragma unroll
+            for (uint32_t ks = 0; ks < 8; ++ks) {
+                const v4i_t b = *(const v4i_t*)(bp + ks * 16u);
+                raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, b, raw, false);
+            }
+            const float as = XS[(size_t)tok[j] * xs_ld + kb];
+            if constexpr (BIAS) {
+                const float sb = sbw * as;
+                corr[j] += sb;
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) out[j][t] = __builtin_fmaf(__int_as_float(raw[t]), sb, out[j][t]);
+            } else {
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) out[j][t] = __builtin_fmaf((float)raw[t], wsr[t] * as, out[j][t]);
+            }
+        }
+        if (BIAS && ++nflush == kRbFlush) {
+#pragma unroll
+            for (uint32_t j = 0; j < NT; ++j) {
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t) out[j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+                corr[j] = 0.0f;
+            }
+            nflush = 0;
+        }
+        if (more) {
+#pragma unroll
+            for (uint32_t p = 0; p < kPer; ++p)
+                if (tid + p * MW * kWave < kChunks) *(uint4*)(s_x[buf ^ 1u] + xs_dst[p]) = pre[p];
+        }
+        __syncthreads();
+        buf ^= 1u;
+        cur = nxt;
+    }
+    /* partial a (z, token, row), the biased fold's remainder taken off, row scale left to the reduce */
+    const uint32_t h = lane >> 4;
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t tj = j * 16u + (lane & 15u);
+        if (tj >= M) continue;
+        if (!P) {
+            uint16_t* yr = Y + (size_t)tj * N + row0;
+#pragma unroll
+            for (uint32_t t = 0; t < 8; ++t)
+                yr[2u * t + h] = f32_to_bf16(__builtin_fmaf(-kRbBiasF, corr[j], out[j][t]) * row_scale<F>(c, row0 + 2u * t + h));
+            continue;
+        }
+        float* pr = P + ((size_t)blockIdx.z * M + tj) * N + row0;
+#pragma unroll
+        for (uint32_t t = 0; t < 8; ++t) pr[2u * t + h] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+    }
+    if (CH::on) r3dh_chain_done();
+}
+
+template <class F>
+__global__ __launch_bounds__(256)
+void iqr_nar_reduce(Ctx c, const float* __restrict__ P, uint16_t* __restrict__ Y, uint32_t N, uint32_t n, uint32_t ks) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    float a = 0.0f;
+    for (uint32_t z = 0; z < ks; ++z) a += P[(size_t)z * n + i];
+    Y[i] = f32_to_bf16(a * row_scale<F>(c, i % N));
+}
+
 struct Operands {
     const RadTensor *a, *as, *b, *bs, *y;
     long long M, N, K, nkb, a_ld, sa_ld;
     uint32_t word;
     bool chain;   /* the chained forms (r3dh_chain.h): the engine resolved the row with chain = 1 */
     int kw, vgpr; /* the GEMV's tune axes (both 0 = the compiled-in rule) */
+    void* scratch; long long scratch_bytes;   /* 139a: the split partials */
 };
 
 int operands(const RadArgs* a, Operands* g) {
@@ -577,6 +754,7 @@ int operands(const RadArgs* a, Operands* g) {
     g->bs = r3dh_opt(a, 3);
     g->y = r3dh_opt(a, 4);
     g->chain = r3dh_geti_or(a, "chain", 0) != 0;   /* used at decode heights (launch_form) */
+    g->scratch = a->scratch; g->scratch_bytes = a->scratch_bytes;
     g->kw = (int)r3dh_geti_or(a, "kw", 0);
     g->vgpr = (int)r3dh_geti_or(a, "vgpr", 0);
     if ((g->kw != 0 && g->kw != 4 && g->kw != 8 && g->kw != 16) || (g->vgpr != 0 && g->vgpr != 128 && g->vgpr != 192))
@@ -709,6 +887,30 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
          * 64. Measured on the 27B: -6 % on the prefill IQR rows, much less than the halved
          * decode count suggests, so the LDS/WMMA path, not the decode, is most of their time.
          * Shares and cuts are as they were, so each output's sum keeps its order. */
+        if (M > 16u && M <= 64u && t139a_on() && N % (16u * nar_mw()) == 0u) {
+            uint32_t per = 0;
+            const uint32_t ks = nar_split(N, (uint32_t)g.K, &per);
+            const long long need = (long long)ks * M * N * 4;
+            const uint32_t ntn = (M + 15u) / 16u;
+            if (ks == 1u || (g.scratch && g.scratch_bytes >= need)) {
+                float* P = ks == 1u ? nullptr : (float*)g.scratch;
+                const dim3 gr(N / (16u * nar_mw()), 1, ks);
+#define R3DH_NAR(mw_, nt_)                                                                        \
+                rc = gc.chain                                                                      \
+                   ? R3DH_EMIT(stream, (iqr_nar_kernel<F, mw_, nt_, r4dchain>), gr, dim3(mw_ * kWave), 0, \
+                               c, x, xs, y, P, N, M, a_ld, sa_ld, per)                            \
+                   : R3DH_EMIT(stream, (iqr_nar_kernel<F, mw_, nt_, HaloUnchained>), gr, dim3(mw_ * kWave), 0, \
+                               c, x, xs, y, P, N, M, a_ld, sa_ld, per)
+#define R3DH_NAR_NT(mw_) do { if (ntn == 2u) R3DH_NAR(mw_, 2u); else if (ntn == 3u) R3DH_NAR(mw_, 3u); else R3DH_NAR(mw_, 4u); } while (0)
+                if (nar_mw() == 8u) R3DH_NAR_NT(8u); else R3DH_NAR_NT(4u);
+#undef R3DH_NAR_NT
+#undef R3DH_NAR
+                if (rc == RAD_OK && ks > 1u)
+                    rc = R3DH_EMIT(stream, iqr_nar_reduce<F>, dim3((M * N + 255u) / 256u), dim3(256), 0, c,
+                                   (const float*)P, y, N, M * N, ks);
+                return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
+            }
+        }
         uint32_t nt = (M + 15u) / 16u;
         if (nt > 8u) nt = 8u;
         /* Eight waves of eight token tiles is 8 x (8 x 8 x 32 f32 + 2.3 KiB) = 84 KiB of LDS,
@@ -868,7 +1070,14 @@ int gated_launch(const RadArgs* a, RadStream stream) {
 
 extern "C" int r3dh_rad_gemm_iqr_m64(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
 extern "C" int r3dh_rad_gemm_iqr_tiled(const RadArgs* a, RadStream s) { return iqr_launch(a, s); }
-extern "C" int64_t r3dh_rad_gemm_iqr_scratch(const RadArgs*) { return 0; }
+extern "C" int64_t r3dh_rad_gemm_iqr_scratch(const RadArgs* a) {
+    if (!t139a_on()) return 0;
+    const long long M = r3dh_geti_or(a, "M", 0), N = r3dh_geti_or(a, "N", 0), K = r3dh_geti_or(a, "K", 0);
+    if (M <= 16 || M > 64 || N < 128 || K < 256 || N % (16 * nar_mw())) return 0;
+    uint32_t per = 0;
+    const uint32_t ks = nar_split((uint32_t)N, (uint32_t)K, &per);
+    return ks > 1u ? (int64_t)align256((long long)ks * M * N * 4) : 0;
+}
 extern "C" int r3dh_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) { return gated_launch(a, s); }
 extern "C" int64_t r3dh_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
     const long long M = r3dh_geti_or(a, "M", 0), N = r3dh_geti_or(a, "N", 0);

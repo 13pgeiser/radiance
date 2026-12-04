@@ -85,8 +85,9 @@ int lane_failures = 0, lane_cases = 0;
 constexpr float kLaneBoundDiv = 700.f;   /* about a quarter of the measured worst divisor (2917) */
 float lane_min_div = INFINITY;                  /* smallest divisor any factored element needed */
 
+static int g_lane_groups = 4;   /* 139a: 16 makes K = 2048, two split-K slices */
 void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int run, bool grouped, int rows, bool lane = false, int kw = 0) {
-    const int groups = lane ? 4 : 3, reduction = 128 * groups;   /* the lane kernels take K % 256 */
+    const int groups = lane ? g_lane_groups : 3, reduction = 128 * groups;   /* the lane kernels take K % 256 */
     const int columns = 2 * run, input_pitch = reduction + (lane ? 0 : 7), scale_pitch = groups + 2,
               out_pitch = columns + (lane ? 0 : 9);               /* a 16-byte activation pitch; y's row pitch is N */
     const RadParam params[]{RAD_STR("dtype", "i8a8h"), RAD_INT("M", 16), RAD_INT("N", columns),
@@ -170,7 +171,10 @@ void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int
         tensors[4].rank = 3; tensors[4].shape[1] = columns / 16; tensors[4].shape[2] = 16;
         tensors[4].stride[1] = 16; tensors[4].stride[2] = 1;
     }
+    std::vector<uint8_t> nar_scratch(size_t(8) << 20);   /* 139a: split partials */
+    DeviceBuffer nar_work(nar_scratch, stream);
     RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = params; args.n_p = kw ? 6 : 5;
+    args.scratch = nar_work.data; args.scratch_bytes = int64_t(nar_scratch.size());
     check(row.launch(&args, stream), "launch");
     check(rad_memcpy_async(output.data(), result.data, output.size() * sizeof(uint16_t), stream), "download");
     check(rad_stream_sync(stream), "sync");
@@ -217,7 +221,7 @@ void differential(const RadKernelInfo& row, RadStream stream, unsigned bits, int
 }
 }
 
-static constexpr int kBenchM[] = {1, 2, 4, 8, 16, 64, 128, 512};
+static constexpr int kBenchM[] = {1, 2, 4, 8, 16, 17, 24, 32, 48, 64, 128, 512};
 
 static double median_us(std::vector<double> values) { std::sort(values.begin(), values.end()); return values[values.size() / 2]; }
 
@@ -253,6 +257,8 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
     std::vector<uint16_t> gated_out(size_t(16) * columns / 2);
     std::vector<uint8_t> gated_scratch(gated ? size_t(16) * columns * 2 + 256 : 1);
     DeviceBuffer gated_q(gated_codes, stream), gated_s(gated_scales, stream), gated_o(gated_out, stream), gated_work(gated_scratch, stream);
+    std::vector<uint8_t> nar_scratch(size_t(64) << 20);   /* 139a: split partials for the M <= 64 band */
+    DeviceBuffer nar_work(nar_scratch, stream);
     RadEvent begin[iterations], end[iterations];
     for (int i = 0; i < iterations; ++i) { check(rad_event_create(&begin[i]), "event"); check(rad_event_create(&end[i]), "event"); }
     for (size_t slot = 0; slot < std::size(kBenchM); ++slot) {
@@ -270,6 +276,7 @@ static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream,
                                  matrix(static_cast<uint8_t*>(packed.data) + (step % copies) * stride, layout[0].dtype, columns, reduction),
                                  matrix(packed_scale.data, layout[1].dtype, columns, reduction), matrix(result.data, RAD_BF16, m, columns)};
             RadArgs args{}; args.t = tensors; args.n_t = 7; args.p = launch_params; args.n_p = kw ? 6 : 5;
+            args.scratch = nar_work.data; args.scratch_bytes = int64_t(nar_scratch.size());
             if (gated) {
                 tensors[4] = matrix(gated_q.data, RAD_I8, m, columns / 2);
                 tensors[5] = matrix(gated_s.data, RAD_F32, m, columns / 256);
@@ -387,7 +394,7 @@ static void run_bench(const KernelPlugin& library, const std::string& halo_path)
         halo.open_or_throw(halo_path.c_str(), false);
         halo_rows[0] = &dev_row(halo, "gemm_iqr_nt_m64"); halo_rows[1] = &dev_row(halo, "gemm_iqr_tiled");
     } catch (const std::exception& error) { std::fprintf(stderr, "no libhalo leg (%s): %s\n", halo_path.c_str(), error.what()); halo_rows[0] = halo_rows[1] = nullptr; }
-    const int shapes[4][2]{{5120, 5120}, {5120, 17408}, {5120, 1024}, {17408, 5120}};   /* K, N */
+    const int shapes[5][2]{{5120, 5120}, {5120, 17408}, {5120, 1024}, {17408, 5120}, {5120, 34816}};   /* K, N */
     std::puts("K N M old_us new_us halo_us new/halo   [m64=.. tiled=.. halo_m64=.. halo_tiled=..]");
     for (const auto& shape : shapes) {
         std::vector<double> times[3];
@@ -515,6 +522,10 @@ int main(int argc, char** argv) try {
                 if (grouped && bits == 3) continue;   /* libhalo builds the bf16 form from 4 bits */
                 for (int rows : {1, 2, 5, 16, 17, 64, 65, 130})
                     differential(lane_row, queue.stream, bits, run, grouped, rows, true);
+                g_lane_groups = 16;
+                for (int rows : {17, 33, 48, 64})
+                    differential(lane_row, queue.stream, bits, run, grouped, rows, true);
+                g_lane_groups = 4;
             }
             if (!std::strcmp(name, "gemm_nt_q_iqr_m64"))
                 for (int kw : {4, 8, 16}) for (unsigned bits : {4u, 5u}) for (bool grouped : {false, true})
