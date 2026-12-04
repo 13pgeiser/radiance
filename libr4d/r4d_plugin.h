@@ -468,6 +468,20 @@ int64_t r4d_rad_attn_decode_h256_gqa6_scratch(const RadArgs*);
  * kernel; see attn_decode_gq_h256_gqa6_fp8kv. */
 int     r4d_rad_attn_decode_gq_h256_gqa6_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_decode_ghq_h256_gqa6_bf16(const RadArgs*, RadStream);
+/* Eight queries per KV head, head_dim 256, paged block 4 (Qwen4-35B-A3B's QSA layers): the
+ * gqa8 body under the `8_bs4` stem, the bf16 and int8 caches. */
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 /* The fp8_v4 and k6_v4 caches on both: prefill, decode, and decode with the gate and quantiser in
  * the merge (R4D_ATTN_V4 in r4d_attn_paged_gqa8.hip). */
 /* The i8 cache on the same two (gqa 12, and gqa 6 at 4-token pages) and at gqa 8 with 16-token

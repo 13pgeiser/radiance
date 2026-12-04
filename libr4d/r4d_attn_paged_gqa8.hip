@@ -59,7 +59,12 @@ using std::max;
 #endif
 #define GQ_JOIN_(a, b, c) a##b##c
 #define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
-#define GQ_SYM(pre, suf)  GQ_JOIN(pre, R4D_ATTN_GQA, suf)
+/* The stem pasted into the names: the ratio, unless a unit at the same ratio and another page
+ * size names itself (r4d_attn_paged_h256_gqa8_bs4.hip: `8_bs4`) so both units link. */
+#ifndef GQ_NAME
+#define GQ_NAME R4D_ATTN_GQA
+#endif
+#define GQ_SYM(pre, suf)  GQ_JOIN(pre, GQ_NAME, suf)
 
 #define G8_GQA         R4D_ATTN_GQA
 /* KV page size in tokens; the kernel body is generic in it, so an including unit may override.
