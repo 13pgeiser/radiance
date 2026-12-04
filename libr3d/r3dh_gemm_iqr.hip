@@ -817,6 +817,13 @@ inline bool saddr_units() {
     return on;
 }
 
+/* Ticket 110: 43b's geometry on the IQR GEMV — one wave a 16-row tile over all of K (KW = 1).
+ * Off by default; `R3D_T110=1` enables it. See issues/110-43b-geometry-iqr-gemv.medium.md. */
+inline bool r3d_t110() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T110"); return p && p[0] == '1'; }();
+    return on;
+}
+
 /* Target waves a SIMD for the decode GEMV: 384 = 96 CUs x 4 SIMD on the 7900 XTX. The M = 1 K-split
  * is the smallest wave count whose product with the 16-wide tiles reaches that, capped at 16. */
 constexpr uint32_t kGemvWaves = 3u;   /* 12-03 pinned-clock sweep: kw=4 best at N>=5120 (down 76.2 vs 79.0 us at kw=8) */
@@ -903,6 +910,8 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
         if (go) {
             if (M != 1u) return R3DH_NO(RAD_E_SHAPE);
             if (kwsel == 4u) R3DH_IQR_GG(4u); else R3DH_IQR_GG(8u);
+        } else if (M == 1u && N >= 34816u && F::SC == kRowF32 && r3d_t110()) {
+            R3DH_IQR_GV_VG(1u, 1u);
         } else
         if (M == 1u && walk) {
             if constexpr (kCanWalk) { if (kwsel == 4u) R3DH_IQR_WALK(4u); else R3DH_IQR_WALK(8u); }
