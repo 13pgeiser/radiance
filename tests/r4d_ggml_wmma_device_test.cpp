@@ -220,25 +220,22 @@ void band(const RadKernelInfo* kg, const Weight& W, bool logits, RadStream s) {
     }
 }
 
-/* moe_gemm_ggml over 64 IQ2_XXS experts, 8 tokens at top 9 (a speculative verify of depth 7), a
+/* moe_gemm_ggml over ne IQ2_XXS experts, 8 tokens at top 9 (a speculative verify of depth 7), a
  * dropped slot among them: every output row is the gemm's row for its token and expert, bit for
- * bit, and the dropped slot's row is zeros. */
-void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStream s) {
-    const int ne = 64, top_k = 9, tok = 8, T = tok * top_k;
-    std::vector<Weight> ex;
-    std::vector<uint8_t> all;
-    for (int e = 0; e < ne; ++e) {
-        ex.emplace_back(true, N, K, 0x900u + (unsigned)e);
-        all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
-    }
-    const long long rb = ex[0].rb;
-    const auto x = acts(tok, K, 0x77u);
+ * bit, and the dropped slot's row is the gemm's for a row of zeros: zeros, or with `bad` the NaN a
+ * zero times an Inf or NaN block scale is. `bad`: such scales in the dropped slot's expert, and 36
+ * tokens at top 8 that all take the last expert (three passes of its rows). */
+void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStream s, int ne = 64, bool bad = false) {
+    const int top_k = bad ? 8 : 9, tok = bad ? 36 : 8, T = tok * top_k;
+    auto x = acts(tok, K, 0x77u);
+    x.resize((size_t)(tok + 1) * K, 0);   /* a last row of zeros: what a dropped slot multiplies */
     std::mt19937 g(5);
     std::vector<std::vector<int>> by(ne);
     for (int t = 0; t < tok; ++t) {
         std::vector<int> p(ne);
         for (int i = 0; i < ne; ++i) p[i] = i;
         std::shuffle(p.begin(), p.end(), g);
+        if (bad) std::swap(p[0], *std::find(p.begin(), p.end(), ne - 1));
         for (int j = 0; j < top_k; ++j) by[p[j]].push_back(t * top_k + j);
     }
     std::vector<int32_t> sorted, off(ne + 1, 0);
@@ -248,8 +245,20 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
     }
     off[ne] = (int32_t)sorted.size();
     const int dropped = 3;
-    const int32_t dropped_flat = sorted[dropped];
     sorted[dropped] = -1;
+    std::vector<Weight> ex;
+    std::vector<uint8_t> all;
+    for (int e = 0; e < ne; ++e) {
+        ex.emplace_back(true, N, K, 0x900u + (unsigned)e);
+        if (bad && off[e] <= dropped && dropped < off[e + 1])
+            for (int n = 0; n < N; ++n) {
+                if (n % 3 == 0) continue;
+                static const uint16_t nf[] = { 0x7c00, 0xfc00, 0x7e01, 0xfe55 };
+                std::memcpy(&ex.back().w[(size_t)n * ex.back().rb + (size_t)(n % (K / 256)) * 66], &nf[n % 4], 2);
+            }
+        all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
+    }
+    const long long rb = ex[0].rb;
     Dev d;
     void* dw = d.put(all.data(), all.size(), s);
     void* dx = d.put(x.data(), x.size() * 2, s);
@@ -293,19 +302,20 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
     int rows = 0;
     for (int e = 0; e < ne; ++e) {
         if (off[e + 1] == off[e]) continue;
-        const auto ge = gemm(kg, ex[e], x, tok, false, s);
+        const auto ge = gemm(kg, ex[e], x, tok + 1, false, s);
         for (int i = off[e]; i < off[e + 1]; ++i) {
             const uint16_t* yr = &y[(size_t)i * N];
             if (i == dropped) {
-                CHECK(std::all_of(yr, yr + N, [](uint16_t v) { return v == 0; }));
+                CHECK(std::memcmp(yr, &ge[(size_t)tok * N * 2], (size_t)N * 2) == 0);
+                CHECK(std::all_of(yr, yr + N, [](uint16_t v) { return v == 0; }) == !bad);
                 continue;
             }
             CHECK(std::memcmp(yr, &ge[(size_t)(sorted[i] / top_k) * N * 2], (size_t)N * 2) == 0);
             ++rows;
         }
     }
-    (void)dropped_flat;
-    fprintf(stderr, "    moe iq2_xxs N=%d K=%d: %d rows equal the gemm's\n", N, K, rows);
+    fprintf(stderr, "    moe iq2_xxs N=%d K=%d, %d experts%s: %d rows equal the gemm's\n", N, K, ne,
+            bad ? ", Inf and NaN scales" : "", rows);
 }
 
 /* A decode step's routing as one rank of three sees it: `tok` tokens at top_k over 3 * ne experts,
@@ -426,6 +436,7 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     fprintf(stderr, "    RADIANCE_R4D_MOE_LIVE=%s\n", walk ? walk : "(unset: a slot a block)");
     moe_rank(m256, g256, 4608, 5120, s);
     moe_rank(m256, g256, 1024, 2560, s);
+    moe(m256, g256, 64, 512, s, 1000, true);   /* a wave fills several words of the experts' bits */
 }
 
 RAD_TEST_MAIN()
