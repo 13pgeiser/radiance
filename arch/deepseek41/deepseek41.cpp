@@ -318,8 +318,11 @@ struct Layer {
      * norm_a, issued for that post_f (so before this layer's Engram-free tap and mix_a). */
     rad_op pcn_f = 0, pcn_a = 0;
     /* The four-rank fused form of pcn_a (ar_post_collapse_norm). Zero where the world is not
-     * four. Declared beside pcn_a; the step takes it only while the row count is inside its cap. */
+     * four (or three, opted in: ar_pcn_world). Declared beside pcn_a; the step takes it only
+     * while the row count is inside its cap. */
     rad_op ar_pcn_a = 0;
+    /* The same form for pcn_f at three ranks, opted in: the attention's all-reduce with it. */
+    rad_op ar_pcn_f = 0;
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, post_f = 0;
     MoeQ moe{};
@@ -471,6 +474,10 @@ struct Model {
      * the tower keeps vision_config in its metadata but carries neither, and serves text. */
     bool vl = false;
     int n_stage = 0;
+    /* RADIANCE_DS41_AR_PCN3=1: the fused all-reduce + post + collapse at three ranks too
+     * (ar_pcn_world). Unset, the program at every world is the stock one.
+     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
+    bool ar_pcn3 = false;
 };
 static std::unique_ptr<Model> models[MAX_RANKS];
 /* A sizing declare's model (RadBuildCtx::shape_probe): the core declares again at smaller step sizes
@@ -808,17 +815,24 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
  * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
 static constexpr int64_t kArPcnMaxRows = 32;
 
+/* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
+ * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
+static bool ar_pcn_world(const Model& m) {
+    return m.g.world == 4 || (m.g.world == 3 && m.ar_pcn3 && m.g.wire_exact);
+}
+
 /* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
- * is the exact sum, wire 6 the tiered int8 one. Zero where the world is not four, or the shape is
- * outside the kernel's. The plain post_collapse_norm stays declared beside it and is what runs
- * when this one is not taken. */
+ * is the exact sum, wire 6 the tiered int8 one. Zero where the world is not ar_pcn_world's, or the
+ * shape is outside the kernel's. The plain post_collapse_norm stays declared beside it and is what
+ * runs when this one is not taken. */
 static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, int wire,
                                     rad_weight w, rad_buf in, rad_buf h, rad_buf post, rad_buf comb,
                                     rad_buf out, rad_buf pre, rad_buf x, rad_buf y) {
-    if (m.g.world != 4 || rows < 1 || m.c.n_embd < 16 || m.c.n_embd > 16384 ||
+    if (!ar_pcn_world(m) || rows < 1 || m.c.n_embd < 16 || m.c.n_embd > 16384 ||
         (m.c.n_embd % 16) != 0 || m.c.hc < 2 || m.c.hc > 8)
         return 0;
-    if (wire == 6 && (m.g.wire_exact || m.c.n_embd < 128 || (m.c.n_embd % 32) != 0))
+    if (wire == 6 && (m.g.world != 4 || m.g.wire_exact || m.c.n_embd < 128 ||
+                      (m.c.n_embd % 32) != 0))
         return 0;
     if (wire == 0 && ar_wide_write_rows(m.g) < 1) return 0;
     const int64_t ar_rows = std::min<int64_t>(rows, kArPcnMaxRows);
@@ -1272,10 +1286,18 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (l > 0 && !L.e_ids)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
-        if (l > 0 && !L.e_ids && m.g.world == 4)
+        if (l > 0 && !L.e_ids && ar_pcn_world(m))
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
+    } else if (l > 0 && !L.e_ids && m.g.world == 3 && ar_pcn_world(m)) {
+        /* The fused form is a collective: every rank launches that kernel or none does. So three
+         * ranks' attention-zero rank declares it too, with the attention norm's gain it otherwise
+         * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
+         * for col_a on the steps that take it (col_a stays for the wider ones). */
+        L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
+        L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post, m.comb,
+                                           m.h0, m.pre_f, m.xcol, m.xn);
     }
     if (!L.cn_a && !L.pcn_a) L.col_a = op(b, "mhc_collapse", hcp, {}, { m.h0, m.pre_f }, { m.xcol });
     if (m.zero) {
@@ -1525,6 +1547,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     L.ffn_norm = w("blk.%d.ffn_norm.weight", RAD_F32, { D });
     L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
                                  m.act.x);
+    /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
+     * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
+     * Not at four ranks, whose program stays the stock one. */
+    if (L.pcn_f && L.ar_attn && g.world == 3)
+        L.ar_pcn_f = ar_post_collapse_norm(b, m, T, 0, L.ffn_norm, m.attn_out, m.h0, m.post,
+                                           m.comb, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f) L.cn_f = collapse_norm(b, m, T, L.ffn_norm, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f && !L.cn_f) {
         L.col_f = op(b, "mhc_collapse", hcp, {}, { m.h1, m.pre_a }, { m.xcol });
@@ -2091,6 +2119,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
+    if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
@@ -2250,11 +2279,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
      * prefill still reduces on its own and the plain post_collapse_norm runs. */
-    if (m.g.world == 4) {
+    if (ar_pcn_world(m)) {
         for (size_t i = 0; i + 1 < m.layers.size(); ++i) {
             if (!m.layers[i + 1].ar_pcn_a) continue;
             m.layers[i].moe.ar_out = true;
             m.layers[i].moe.ar_out_take = kArOutExact;
+            /* Off four ranks no shared rule hands the sum over (ar_exact_write_takes), so the
+             * block is told the step's own bound. */
+            if (m.g.world != 4) m.layers[i].moe.ar_out_rows = kArPcnMaxRows;
         }
     }
     m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
@@ -2580,7 +2612,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (L.cn_a)
                 RAD_ISSUE_N(x, L.cn_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                             RAD_W(L.attn_norm), brows(m.xn, T));
-            else if (L.col_a)   /* 0 under pcn_a: issued for the previous post_f */
+            /* 0 under pcn_a: issued for the previous post_f. The attention-zero rank's fused
+             * form (three ranks, opted in) has collapsed already on the steps that took it. */
+            else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= kArPcnMaxRows))
                 RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         };
         col_a();
@@ -2802,8 +2836,14 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (late) mix_a();
             lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
         }
-        if (L.ar_attn) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
-        if (L.pcn_f)   /* post_a, col_f and norm_f in one */
+        /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows). */
+        const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
+        if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
+        if (ar_f)
+            RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                        brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                        RAD_W(L.ffn_norm), brows(m.act.x, T));
+        else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
             RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
                         RAD_W(L.ffn_norm), brows(m.act.x, T));

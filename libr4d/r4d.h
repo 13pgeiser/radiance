@@ -804,6 +804,15 @@ int  r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long peer_scra
                           float mult, int rank, long stream, int nblocks, int drain, int acq,
                           int pub, long gate, long gate_ctr, long tail_ctr, int tail_nbt,
                           int chain);
+// The same at three ranks (two peers): the fold is the three-rank one-shot's, ascending rank.
+int  r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                          long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
+                          long slot_stride16, long x, long h, long hp, long post, long ptp,
+                          long comb, long cbp, long out, long op, long pre, long pp, long pst,
+                          long xc, long xc_ld, long w, int w_f32, long y, long y_ld, int M, int n,
+                          int hc, float eps, float wadd, float mult, int rank, long stream,
+                          int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
+                          long tail_ctr, int tail_nbt, int chain);
 
 // ---- sampling ----------------------------------------------------------------------------------
 //

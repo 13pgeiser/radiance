@@ -29,11 +29,13 @@ struct Ds41Meta {
     RadModelMeta meta{};
     /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
      * tower's weights. `dspark`: one DSpark stage (blk.3) proposing blocks of 3, fed from layers
-     * 1 and 2. */
-    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false) {
-        const std::string ratios = "0," + std::to_string(r) + "," + std::to_string(r);
+     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4). */
+    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3) {
+        std::string ratios = "0";
+        for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
+        const std::string layers = std::to_string(n_layer);
         const std::pair<const char*, const char*> kv[] = {
-            { "deepseek41.block_count", "3" },
+            { "deepseek41.block_count", layers.c_str() },
             { "deepseek41.embedding_length", "256" },
             { "deepseek41.attention.head_count", "4" },
             { "deepseek41.attention.key_length", "512" },
@@ -70,7 +72,7 @@ struct Ds41Meta {
         }
         for (size_t i = 0; i < k.size(); ++i) { kp.push_back(k[i].c_str()); vp.push_back(v[i].c_str()); }
         meta.arch_id = "deepseek41";
-        meta.n_layers = 3;
+        meta.n_layers = n_layer;
         meta.n_embd = 256;
         meta.n_head = 4;
         meta.n_head_kv = 1;
@@ -450,3 +452,143 @@ TEST(ds41_sizing_declares_with_the_drafter_keep_its_query_planes) {
 }
 
 RAD_TEST_MAIN()
+
+/* ==================================================================== opt-in decode switches */
+namespace {
+
+/* A declare of the 4-layer model (kv and index source at layer 1) on `rank` of `world`, and a decode
+ * and a prefill step over it. */
+struct StepRun {
+    RadBuilder b;
+    int rc = RAD_OK;
+    std::unique_ptr<Kit> dec, pre;
+    std::vector<std::unique_ptr<RadCtx>> steps;
+    StepRun(int rank, int world) {
+        Ds41Meta dm(2, false, false, 4);
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) { std::fprintf(stderr, "%s", err.c_str()); return; }
+        dec = kit(b, { 1, 1 }, {});
+        pre = kit(b, {}, { 8 }, 0);
+        steps = run_passes(b, deepseek41::step, { dec.get(), pre.get() }, rank, world);
+    }
+    uint64_t hash() const { return graph_hash(b) ^ issue_hash(b, steps, { dec.get(), pre.get() }); }
+};
+
+}  // namespace
+
+/* RADIANCE_DS41_AR_PCN3, the fused all-reduce + post + collapse at three ranks. Unset or not 1,
+ * every world declares and issues the stock program, and at 1 every world but three still does. At
+ * 1 on three ranks the fused op is declared on the layers a four-rank declare has it on, on every
+ * rank (a collective: the attention-zero rank launches it too); the layer before each hands it its
+ * MoE all-reduce on every step inside the fused row cap, so such a step issues one launch a fused
+ * layer fewer (two on the attention-zero rank, whose post and collapse it also is), and a wider
+ * prefill issues the stock ops. Every layer's attention all-reduce goes the same way into the
+ * ffn side's post + collapse + norm, on every rank: one more launch a layer fewer. */
+TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
+    struct Pcn3Env {
+        explicit Pcn3Env(const char* v) {
+            if (v) setenv("RADIANCE_DS41_AR_PCN3", v, 1);
+            else unsetenv("RADIANCE_DS41_AR_PCN3");
+        }
+        ~Pcn3Env() { unsetenv("RADIANCE_DS41_AR_PCN3"); }
+    };
+    const std::string fused = "ar_mhc_post_collapse_rmsnorm", plain = "mhc_post_collapse_rmsnorm";
+
+    /* four ranks: where the fused op is declared, and that the variable changes nothing there */
+    bool tp4[4] = {};
+    uint64_t hash4[2] = {};
+    for (int on = 0; on < 2; ++on) {
+        Pcn3Env env(on ? "1" : nullptr);
+        Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
+        mk.set("deepseek41.expert_count", "16");
+        mk.m.n_expert = 16;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 4);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        hash4[on] = graph_hash(b);
+        const auto& m = *deepseek41::models[0];
+        for (int l = 0; l < 4; ++l) {
+            tp4[l] = m.layers[(size_t)l].ar_pcn_a != 0;
+            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, (int64_t)0);
+        }
+    }
+    CHECK_EQ(hash4[0], hash4[1]);
+    CHECK(!tp4[0] && tp4[1] && tp4[2] && tp4[3]);
+
+    for (int world : { 1, 3 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t stock = 0;
+            std::vector<std::string> stock_dec, stock_wide;
+            int stock_ar = 0;
+            {
+                Pcn3Env env(nullptr);
+                StepRun s(rank, world);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                stock = s.hash();
+                stock_dec = issued_ops(s.b, *s.steps[0]);
+                stock_ar = count_issued(stock_dec, "all_reduce");
+                CHECK_EQ(count_op(s.b, fused), 0);
+                auto wide = kit(s.b, {}, { 40 }, 0);
+                const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
+                CHECK(steps_ok(ws));
+                stock_wide = issued_ops(s.b, *ws[0]);
+            }
+            {
+                Pcn3Env env("0");
+                StepRun s(rank, world);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                CHECK_EQ(s.hash(), stock);
+            }
+            Pcn3Env env("1");
+            StepRun s(rank, world);
+            REQUIRE_EQ(s.rc, RAD_OK);
+            CHECK(steps_ok(s.steps));
+            if (world != 3) { CHECK_EQ(s.hash(), stock); continue; }
+            CHECK(s.hash() != stock);
+            const auto& m = *deepseek41::models[rank];
+            int n_fused = 0, n_f = 0;
+            for (int l = 0; l < 4; ++l) {
+                const bool has = m.layers[(size_t)l].ar_pcn_a != 0;
+                CHECK_EQ(has, tp4[l]);
+                n_fused += has;
+                CHECK(m.layers[(size_t)l].ar_pcn_f != 0);
+                n_f += m.layers[(size_t)l].ar_pcn_f != 0;
+                const bool hands = l + 1 < 4 && tp4[l + 1];
+                CHECK_EQ(m.layers[(size_t)l].moe.ar_out, hands);
+                CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows,
+                         (int64_t)(hands ? deepseek41::kArPcnMaxRows : 0));
+            }
+            /* the decode step and the 8-row prefill: inside the cap */
+            for (const auto& c : s.steps) {
+                const auto got = issued_ops(s.b, *c);
+                CHECK_EQ(count_issued(got, fused), n_fused + n_f);
+                if (c == s.steps[0]) {
+                    CHECK_EQ(count_issued(got, "all_reduce"), stock_ar - n_fused - n_f);
+                    /* pcn_a's plain form goes with ar_pcn_a (the attention-zero rank has none:
+                     * its post and collapse go), pcn_f's with ar_pcn_f on every rank */
+                    CHECK_EQ(count_issued(got, plain),
+                             count_issued(stock_dec, plain) - (m.zero ? 0 : n_fused) - n_f);
+                    for (const char* gone : { "mhc_post", "mhc_collapse" })
+                        CHECK_EQ(count_issued(got, gone),
+                                 count_issued(stock_dec, gone) - (m.zero ? n_fused : 0));
+                    CHECK_EQ(got.size(),
+                             stock_dec.size() - (size_t)(m.zero ? 2 : 1) * n_fused - (size_t)n_f);
+                }
+            }
+            /* 40 rows: past the cap, so the MoE block reduces and the plain op runs, as stock */
+            auto wide = kit(s.b, {}, { 40 }, 0);
+            const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
+            CHECK(steps_ok(ws));
+            CHECK(issued_ops(s.b, *ws[0]) == stock_wide);
+        }
+    }
+}

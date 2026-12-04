@@ -882,18 +882,18 @@ extern "C" int RAD_AR_FN(rad_ar_hc_wide_host_init)(const RadParam* p, int n_p, i
 /* The four-rank mHC collectives (`ar_mhc_post` and `ar_mhc_post_collapse_rmsnorm`): accept wire 0
  * (exact, device or host) and wire 6 (ti8, device P2P only with n >= 128 and n % 32 == 0). Shares
  * the ArInst cache key with r4d_rad_ar_hc_wide_init and r4d_rad_ar_init, freeing via
- * r4d_rad_ar_fini. */
+ * r4d_rad_ar_fini. Three ranks take the exact wire only (ar_mhc_post_collapse_rmsnorm_3rank). */
 static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 4) return RAD_E_SHAPE;
+    if (world != 3 && world != 4) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
-        if (host) return RAD_E_UNSUPPORTED;
+        if (host || world != 4) return RAD_E_UNSUPPORTED;
         const long long n = pgeti_hi(p, n_p, "n", 0);
         if (n < 128 || (n % 32) != 0) return RAD_E_SHAPE;
     }
@@ -2246,12 +2246,13 @@ static int mhc_tail_nbt(const RadArgs* a, const RAD_AR_CFG_T& cfgv, const ArInst
     return nbt < 1 ? 0 : nbt;
 }
 
-/* Four ranks, wire 0 exact or wire 6 tiered-int8: `all_reduce` of `x` fused with
- * `mhc_post_collapse_rmsnorm` (r4d_ar_mhc_pcn.hip) on an instance from r4d_rad_ar_mhc_wide_init. */
+/* Four ranks, wire 0 exact or wire 6 tiered-int8, or three ranks, wire 0: `all_reduce` of `x`
+ * fused with `mhc_post_collapse_rmsnorm` (r4d_ar_mhc_pcn.hip) on an instance from
+ * r4d_rad_ar_mhc_wide_init. */
 extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
-    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->world != 3 && in->world != 4) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 9 || !a->t) return RAD_E_INVAL;
 
@@ -2304,6 +2305,7 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
     const int chain = RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && RAD_AR_FN(chain_rows_ok)(rows) ? 1 : 0;
 
     if (wire == 6) {
+        if (in->world != 4) return RAD_E_UNSUPPORTED;
         int nbt = 0;
         const int chk = mhc_ti8_nbt(cfgv, in, rows * n, n, rows, &nbt);
         if (chk != RAD_OK) return chk;
@@ -2327,17 +2329,24 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
-    const int e = RAD_AR_FN(ar_mhc_pcn_4rank)(
-        in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
-        in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
-        in->slot16, RAD_AR_FN(addr)(&xi), RAD_AR_FN(addr)(&h), (long)h.stride[0], RAD_AR_FN(addr)(&po),
-        (long)po.stride[0], RAD_AR_FN(addr)(&cb), (long)cb.stride[0], RAD_AR_FN(addr)(&o), (long)o.stride[0],
-        RAD_AR_FN(addr)(&pre), (long)pre.stride[0], (long)pre.stride[1], RAD_AR_FN(addr)(&xc),
-        (long)xc.stride[0], RAD_AR_FN(addr)(&w), w.dtype == RAD_F32 ? 1 : 0, RAD_AR_FN(addr)(&y), (long)y_ld,
-        (int)rows, (int)n, (int)hc, (float)RAD_AR_FN(getf)(a, "eps", 1e-6),
-        (float)RAD_AR_FN(getf)(a, "wadd", 0.0), (float)RAD_AR_FN(getf)(a, "mult", 1.0), (int)in->rank,
-        (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,
-        early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain);
+#define RAD_AMP_REST                                                                               \
+        in->my_scratch, in->my_flags, in->my_seq,                                                  \
+        in->slot16, RAD_AR_FN(addr)(&xi), RAD_AR_FN(addr)(&h), (long)h.stride[0],                  \
+        RAD_AR_FN(addr)(&po), (long)po.stride[0], RAD_AR_FN(addr)(&cb), (long)cb.stride[0],        \
+        RAD_AR_FN(addr)(&o), (long)o.stride[0], RAD_AR_FN(addr)(&pre), (long)pre.stride[0],        \
+        (long)pre.stride[1], RAD_AR_FN(addr)(&xc), (long)xc.stride[0], RAD_AR_FN(addr)(&w),        \
+        w.dtype == RAD_F32 ? 1 : 0, RAD_AR_FN(addr)(&y), (long)y_ld,                               \
+        (int)rows, (int)n, (int)hc, (float)RAD_AR_FN(getf)(a, "eps", 1e-6),                        \
+        (float)RAD_AR_FN(getf)(a, "wadd", 0.0), (float)RAD_AR_FN(getf)(a, "mult", 1.0),            \
+        (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,         \
+        early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
+    const int e = in->world == 3
+        ? RAD_AR_FN(ar_mhc_pcn_3rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
+                                      in->peer_flags[1], RAD_AMP_REST)
+        : RAD_AR_FN(ar_mhc_pcn_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                      in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                      RAD_AMP_REST);
+#undef RAD_AMP_REST
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }

@@ -1083,6 +1083,33 @@ TEST(libr4d_resolves_the_fused_all_reduce_junction_at_two_and_four_ranks) {
     CHECK_EQ(band_names(bands(4)), "4:ar_rmsnorm_quant_i8_4rank_host ");
 }
 
+/* The fused all-reduce + mHC post, collapse and norm resolves at three ranks on the exact wire
+ * only (its host-mailbox twin without peer access): a three-rank ask for the lossy wire has no
+ * row, so its caller keeps the pair. Four ranks keep their own row. */
+TEST(libr4d_resolves_the_fused_mhc_collapse_at_three_ranks_on_the_exact_wire_only) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    auto bands = [&](int world, int wire) {
+        Geometry g;
+        g.set_i("n", 4096);
+        g.set_i("hc", 4);
+        g.set_f("eps", 1e-6);
+        g.set_i("world_size", world);
+        g.set_s("dtype", "bf16");
+        g.set_i("wire", wire);
+        return r.build_bands("ar_mhc_post_collapse_rmsnorm", "M", 1, 32, g);
+    };
+    r.set_device_fact(RAD_FACT_P2P, 1);
+    CHECK_EQ(band_names(bands(3, 0)), "32:ar_mhc_post_collapse_rmsnorm_3rank ");
+    CHECK(band_names(bands(4, 0)).find("3rank") == std::string::npos);
+    CHECK(band_names(bands(4, 0)).find("ar_mhc_post_collapse_rmsnorm_4rank") != std::string::npos);
+    for (const Band& b : bands(3, 6)) CHECK(!b.dom[RAD_DOMAIN_DEVICE]);
+    r.set_device_fact(RAD_FACT_P2P, 0);
+    CHECK_EQ(band_names(bands(3, 0)), "32:ar_mhc_post_collapse_rmsnorm_3rank_host ");
+}
+
 /* The vision tower's attention resolves as rad_block_vit.h declares it: head_dim 72, no
  * `window`. `window` is optional in attn_dense's schema and a constraint on an absent key does
  * not hold, so a row constraining it is unreachable for a caller that omits it. rad-kbench cannot
