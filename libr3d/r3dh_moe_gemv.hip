@@ -154,13 +154,13 @@ __device__ __forceinline__ void levels(uint32_t nib, const Lv& t, h2& l01, h2& l
 
 /* Block (x, y): columns 128x.., sorted row y, which serves only where it opens its expert's
  * run; the block at y == live zeroes the rows past the live ones. */
-template <bool GATED>
+template <bool GATED, uint32_t WV>
 __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, const Cls& c1,
                                                const Lv& lv) {
     __shared__ __attribute__((aligned(16))) int8_t sa[kRows * kMaxK];
     __shared__ float ss[kRows * (kMaxK / 128)];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u), wave = tid / kWave;
-    const uint32_t y = blockIdx.y, n0 = blockIdx.x * (16u * kWaves) + (tid / kWave) * 16u;
+    const uint32_t y = blockIdx.y, n0 = blockIdx.x * (16u * WV) + (tid / kWave) * 16u;
     const uint32_t live = (uint32_t)R.off[R.n_expert];
     if (y >= live) {
         if constexpr (!GATED) {
@@ -174,7 +174,7 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
     const uint32_t r1 = (uint32_t)R.off[ex + 1u], cnt = r1 - y;
     const Cls c = pick(c0, c1, ex);
     const uint32_t K = c.k, nsc = (K + R.a_group - 1u) / R.a_group;
-    for (uint32_t i = tid; i < cnt * (K / 16u); i += kWaves * kWave) {
+    for (uint32_t i = tid; i < cnt * (K / 16u); i += WV * kWave) {
         const uint32_t r = i / (K / 16u), o = i % (K / 16u);
         const int32_t f = R.sorted[y + r];
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
@@ -182,7 +182,7 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
             v = *(const uint4*)(R.A + (size_t)(R.a_sorted ? y + r : (uint32_t)f / R.top_k) * R.a_ld + o * 16u);
         *(uint4*)(sa + r * K + o * 16u) = v;
     }
-    for (uint32_t i = tid; i < cnt * nsc; i += kWaves * kWave) {
+    for (uint32_t i = tid; i < cnt * nsc; i += WV * kWave) {
         const uint32_t r = i / nsc, j = i % nsc;
         const int32_t f = R.sorted[y + r];
         ss[i] = f >= 0 ? R.As[(size_t)(R.a_sorted ? y + r : (uint32_t)f / R.top_k) * R.as_ld + j] : 0.f;
@@ -290,10 +290,10 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
     }
 }
 
-template <class CH, bool GATED>
-__global__ __launch_bounds__(kWaves * kWave) void moe_w4nl_gemv_kernel(Route R, Cls c0, Cls c1, Lv lv) {
+template <class CH, bool GATED, uint32_t WV>
+__global__ __launch_bounds__(WV * kWave) void moe_w4nl_gemv_kernel(Route R, Cls c0, Cls c1, Lv lv) {
     if (CH::on) r3dh_chain_wait();
-    w4nl_gemv_body<GATED>(R, c0, c1, lv);
+    w4nl_gemv_body<GATED, WV>(R, c0, c1, lv);
     if (CH::on) r3dh_chain_done();
 }
 
@@ -431,9 +431,22 @@ int r3dh_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
     R.y_ld = (uint32_t)y_ld;
     R.a_group = (uint32_t)a_group;
     R.a_sorted = a_sorted ? 1u : 0u;
-    const dim3 grid((unsigned)((N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)T), block(kWaves * kWave);
-    const int rc = chain ? R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, false>), grid, block, 0, R, cl[0], cl[1], lv)
-                         : R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, false>), grid, block, 0, R, cl[0], cl[1], lv);
+    /* R3D_T150: columns a block owns = 16 * WV. Unset/0 = 128 (the old path, byte-identical); 64 and 32 are
+     * idea 50's rows-per-workgroup axis (llama.cpp mmvq rows_per_block, ggml-vulkan rm_id) on this kernel.
+     * Read once, as r3dh_logits_vocab.hip:584 does. */
+    static const long t150 = [] { const char* e = std::getenv("R3D_T150"); return e ? std::strtol(e, nullptr, 10) : 0L; }();
+    const uint32_t wv = t150 == 64 ? 4u : t150 == 32 ? 2u : kWaves;
+    const dim3 grid((unsigned)((N + 16 * wv - 1) / (16 * wv)), (unsigned)T), block(wv * kWave);
+    int rc;
+    #define R3DH_MOE_GEMV_GO(wv_, ch_)                                                             \
+        R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<ch_, false, wv_>), grid, block, 0, R, cl[0], cl[1], lv)
+    if (chain)
+        rc = wv == 4u ? R3DH_MOE_GEMV_GO(4u, r4dchain)
+           : wv == 2u ? R3DH_MOE_GEMV_GO(2u, r4dchain) : R3DH_MOE_GEMV_GO(8u, r4dchain);
+    else
+        rc = wv == 4u ? R3DH_MOE_GEMV_GO(4u, HaloUnchained)
+           : wv == 2u ? R3DH_MOE_GEMV_GO(2u, HaloUnchained) : R3DH_MOE_GEMV_GO(8u, HaloUnchained);
+    #undef R3DH_MOE_GEMV_GO
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }
@@ -527,8 +540,8 @@ extern "C" int r3dh_rad_moe_w4nl_gated(const RadArgs* a, RadStream stream) {
                            (uint32_t)(N0 / 2), (uint32_t)q_ld, (uint32_t)s_ld };
     const dim3 grid((unsigned)((N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)T), block(kWaves * kWave);
     const bool chain = r3dh_chain_moe_on() && r3dh_geti_or(a, "chain", 0) != 0 && T <= 64;   /* as moe_gemm_w4nl (ticket 147) */
-    const int rc = chain ? R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, true>), grid, block, 0, R, cl[0], cl[1], lv)
-                         : R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, true>), grid, block, 0, R, cl[0], cl[1], lv);
+    const int rc = chain ? R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, true, kWaves>), grid, block, 0, R, cl[0], cl[1], lv)
+                         : R3DH_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, true, kWaves>), grid, block, 0, R, cl[0], cl[1], lv);
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }
