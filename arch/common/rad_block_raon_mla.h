@@ -73,17 +73,21 @@ struct RaonMlaBF16 {
         int64_t knvw() const { return nope + v; }              /* per-head kv_b row width, 256 */
     };
 
-    /* Activation buffers, declared once by the plugin and shared by every layer of this kind. */
+    /* Activation buffers, declared once by the plugin and shared by every layer of this kind.
+     * `h` (the normed input, then the o output) and `value` (the expanded, then gated, values)
+     * are ActQ so the int8 latent / gate / output projections can self-quantise the bf16 plane
+     * the norm and the expand/gate write (q8_fed false); in the bf16 recipe only the plane is
+     * read, as before. */
     struct Wire {
         rad_buf x     = 0;   /* [max_tok, n_embd]          the residual stream */
-        rad_buf h     = 0;   /* [max_tok, n_embd]          normed input, then the o output */
+        ActQ  h       = {};  /* [max_tok, n_embd]          normed input, then the o output */
         rad_buf qlat  = 0;   /* [max_tok, q_lora]          q_a out, then normed in place */
         rad_buf kflat = 0;   /* [max_tok, kv_lora + pe]    kv_a out: latent | shared pe */
         rad_buf qn    = 0;   /* [max_tok, heads*nope]      q_b's nope rows */
         rad_buf qpe   = 0;   /* [max_tok, heads*pe]        q_b's pe rows (never rotated) */
         rad_buf q_lat = 0;   /* [max_tok, heads*kv_lora]   absorbed query */
         rad_buf attn  = 0;   /* [max_tok, heads*kv_lora]   attention context (latent) */
-        rad_buf value = 0;   /* [max_tok, heads*v]         expanded values, then gated */
+        ActQ  value   = {};  /* [max_tok, heads*v]         expanded values, then gated */
         rad_buf gate  = 0;   /* [max_tok, heads*v]         g_proj out, then sigmoid in place */
     };
 
@@ -112,14 +116,20 @@ struct RaonMlaBF16 {
      * check -- never asked for before the ops exist. */
     static constexpr int64_t kBlock = 16;
 
-    rad_weight w_norm = 0, w_q_a = 0, w_q_a_norm = 0, w_q_nope = 0, w_q_pe = 0;
-    rad_weight w_kv_a = 0, w_kv_a_norm = 0, w_kv_b = 0, w_gate = 0, w_o = 0;
+    rad_weight w_norm = 0, w_q_a_norm = 0, w_q_nope = 0, w_q_pe = 0;
+    rad_weight w_kv_a_norm = 0, w_kv_b = 0;
 
-    rad_op op_q_a = 0, op_q_a_norm = 0, op_q_nope = 0, op_q_pe = 0;
-    rad_op op_kv_a = 0, op_kv_norm = 0, op_store = 0;
+    rad_op op_q_a_norm = 0, op_q_nope = 0, op_q_pe = 0;
+    rad_op op_kv_norm = 0, op_store = 0;
     rad_op op_absorb = 0, op_attn = 0, op_expand = 0;
-    rad_op op_sigmoid = 0, op_gate = 0, op_ggemm = 0;
-    rad_op op_o = 0, op_ar = 0, op_add = 0;
+    rad_op op_sigmoid = 0, op_gate = 0;
+    rad_op op_ar = 0, op_add = 0;
+    /* The q latent, kv latent, gate and output projections are encoding-driven (LinearQ): the
+     * released checkpoint ships them bf16, so the bf16 recipe serves them unchanged, but a
+     * rotated-int8 (IQ8_R) recipe quantises them, reading the normed input and the gated values
+     * self-quantising from the bf16 plane. The q_nope / q_rope projections stay bf16 (their
+     * K = q_lora = 576 is not a 256 block) and ride the raw GEMMs below. */
+    LinearQ lq_q_a{}, lq_kv_a{}, lq_gate{}, lq_out{};
     NormBF16 nq{};
     bool ar_out = false;
 
@@ -155,9 +165,10 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
 
     /* ---- weights, [out, in] as checkpoints have them. The q_b projections row-shard by head
      * (their rows are head-major blocks); the latent projections q_a, kv_a are full-width and
-     * replicated; o_proj column-shards with the partial-sum all-reduce. */
+     * replicated; o_proj column-shards with the partial-sum all-reduce. The q latent, kv latent,
+     * gate and output projections are encoding-driven (LinearQ): their name maps are made by
+     * lq_*.declare below, so they have no map_copy here. */
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l),     src.norm));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_a.weight", l),      src.q_a));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_a_norm.weight", l), src.q_a_norm));
     /* q_b stores one head-major [nope | pe] row per head (out_features heads*qk); the two GEMMs
      * read row windows of it. Successive ROWS maps for one name extend it in call order
@@ -177,16 +188,13 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
     };
     RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), c.nope, c.pe));
     RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, c.nope));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_kv_a.weight", l),     src.kv_a));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_kv_a_norm.weight", l), src.kv_a_norm));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_kv_b.weight", l),     src.kv_b));
-    if (c.gate) RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_gate.weight", l), src.gate));
-    RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_output.weight", l),   src.o));
 
     w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_F32, {g.n_embd},
                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
-    const LinearBF16 q_a = decl_linear_bf16(b, g, nm.f("blk.%d.attn_q_a.weight", l),
-                                            {c.q_lora, g.n_embd}, RAD_SHARD_NONE, grp);
+    RAD_ARCH_TRY(lq_q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), c.q_lora, g.n_embd,
+                                RAD_SHARD_NONE, grp, {src.q_a}, w.h, w.qlat));
     /* The gain vectors are shared across heads and tiny: replicated. */
     w_q_a_norm = decl_w(b, nm.f("blk.%d.attn_q_a_norm.weight", l), RAD_F32, {c.q_lora},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
@@ -194,31 +202,26 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
                                                {c.heads * c.nope, c.q_lora}, RAD_SHARD_ROW, grp);
     const LinearBF16 q_pe = decl_linear_bf16(b, g, nm.f("blk.%d.attn_q_rope.weight", l),
                                              {c.heads * c.pe, c.q_lora}, RAD_SHARD_ROW, grp);
-    const LinearBF16 kv_a = decl_linear_bf16(b, g, nm.f("blk.%d.attn_kv_a.weight", l),
-                                             {cw, g.n_embd}, RAD_SHARD_NONE, grp);
+    RAD_ARCH_TRY(lq_kv_a.declare(b, nm, g, nm.f("blk.%d.attn_kv_a", l), cw, g.n_embd,
+                                 RAD_SHARD_NONE, grp, {src.kv_a}, w.h, w.kflat));
     w_kv_a_norm = decl_w(b, nm.f("blk.%d.attn_kv_a_norm.weight", l), RAD_F32, {lat},
                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
     /* kv_b is not a GEMM's weight: mla_project reads its per-head [k_nope | v] row windows as
      * the absorb's and the expand's projection (as bailing_hybrid's kv_b). */
     w_kv_b = decl_w(b, nm.f("blk.%d.attn_kv_b.weight", l), RAD_BF16,
                     {c.heads * c.knvw(), lat}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
-    const LinearBF16 gt = c.gate ? decl_linear_bf16(b, g, nm.f("blk.%d.attn_gate.weight", l),
-                                                    {v_dim, g.n_embd}, RAD_SHARD_ROW, grp)
-                                 : LinearBF16{};
-    const LinearBF16 out = decl_linear_bf16(b, g, nm.f("blk.%d.attn_output.weight", l),
-                                            {g.n_embd, v_dim}, RAD_SHARD_COL, grp);
-    w_q_a = q_a.w; w_q_nope = q_nope.w; w_q_pe = q_pe.w; w_kv_a = kv_a.w; w_gate = gt.w;
-    w_o = out.w;
+    if (c.gate)
+        RAD_ARCH_TRY(lq_gate.declare(b, nm, g, nm.f("blk.%d.attn_gate", l), v_dim, g.n_embd,
+                                     RAD_SHARD_ROW, grp, {src.gate}, w.h, w.gate));
+    RAD_ARCH_TRY(lq_out.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, v_dim,
+                                RAD_SHARD_COL, grp, {src.o}, w.value, w.h.x));
+    w_q_nope = q_nope.w; w_q_pe = q_pe.w;
     if (!w_norm || !w_q_a_norm || !w_kv_a_norm || !w_kv_b) return RAD_E_INVAL;
 
-    /* The input norm is the shared bf16 fold (its `add_out`/`ar_in` mirror AttnGatedBF16). */
-    RAD_ARCH_TRY(nq.declare(b, g, w_norm, w.x, w.h, fold, ar_in));
+    /* The input norm is the shared bf16 fold (its `add_out`/`ar_in` mirror AttnGatedBF16); it
+     * writes the normed plane w.h.x, which the int8 latent / gate projections self-quantise. */
+    RAD_ARCH_TRY(nq.declare(b, g, w_norm, w.x, w.h.x, fold, ar_in));
 
-    op_q_a = rw(b, RAD_OP(b, "gemm_nt",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", c.q_lora),
-                               RAD_INT("K", g.n_embd), RAD_STR("dtype", q_a.dtype)),
-                    RAD_WEIGHTS(w_q_a)),
-               {w.h}, {w.qlat});
     /* Latent norm: gain-plus-one (wadd), the MLA epsilon from the config, NOT g.eps. In place,
      * safe as every row-local norm (the scale is computed before the row is written). */
     op_q_a_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -238,11 +241,6 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
                      RAD_WEIGHTS(w_q_pe)),
                  {w.qlat}, {w.qpe});
 
-    op_kv_a = rw(b, RAD_OP(b, "gemm_nt",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cw),
-                                RAD_INT("K", g.n_embd), RAD_STR("dtype", kv_a.dtype)),
-                     RAD_WEIGHTS(w_kv_a)),
-                {w.h}, {w.kflat});
     /* The normed latent overwrites its own columns of the cache row (the read is a column view at
      * issue); the pe tail is NOT normed (the oracle does not norm k_pe). */
     op_kv_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -269,17 +267,6 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
                                         RAD_STR("mode", "absorb"), RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(w_kv_b)),
                    {w.qn}, {w.q_lat});
-    if (c.gate) {
-        /* g_proj reads the normed input (w.h before op_o overwrites it); ordering is by operands:
-         * op_ggemm reads w.h written by op_norm, op_o writes w.h, so the graph puts the gate GEMM
-         * before the output GEMM. */
-        op_ggemm = rw(b, RAD_OP(b, "gemm_nt",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", v_dim),
-                                           RAD_INT("K", g.n_embd), RAD_STR("dtype", gt.dtype)),
-                                RAD_WEIGHTS(w_gate)),
-                     {w.h}, {w.gate});
-        if (!op_ggemm) return RAD_E_INVAL;
-    }
     /* No gate operand: the kernel's is a head scalar, this model's is a per-channel column of
      * logits applied to the expanded values (see the header); RAD_NONE keeps the slot absent. */
     op_attn = rw(b, RAD_OP(b, "mla_attn_paged",
@@ -295,7 +282,7 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
                                         RAD_INT("head_dim", c.v), RAD_INT("latent_dim", lat),
                                         RAD_STR("mode", "expand"), RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(w_kv_b)),
-                   {w.attn}, {w.value});
+                   {w.attn}, {w.value.x});
     if (!op_store || !op_absorb || !op_attn || !op_expand) return RAD_E_INVAL;
 
     const int64_t block = rad_kv_block_size(b, kv);
@@ -318,22 +305,16 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", v_dim),
                                     RAD_STR("dtype", g.dtype)),
                          RAD_NOWEIGHTS),
-                     {w.value, w.gate}, {w.value});
+                     {w.value.x, w.gate}, {w.value.x});
     }
 
-    op_o = rw(b, RAD_OP(b, "gemm_nt",
-                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
-                             RAD_INT("K", v_dim), RAD_STR("dtype", out.dtype)),
-                  RAD_WEIGHTS(w_o)),
-              {w.value}, {w.h});
-
     if (g.world > 1)
-        op_ar = decl_all_reduce(b, g, w.h);
+        op_ar = decl_all_reduce(b, g, w.h.x);
     if (add_out)
-        op_add = add_op(b, g.max_tok, g.n_embd, g.dtype, w.x, w.h, w.x);
+        op_add = add_op(b, g.max_tok, g.n_embd, g.dtype, w.x, w.h.x, w.x);
 
-    return op_q_a && op_q_a_norm && op_q_nope && op_q_pe && op_kv_a && op_kv_norm &&
-                   op_store && op_o && (!c.gate || (op_ggemm && op_gate && op_sigmoid))
+    return op_q_a_norm && op_q_nope && op_q_pe && op_kv_norm && op_store &&
+                   (!c.gate || (op_gate && op_sigmoid))
                ? RAD_OK
                : RAD_E_INVAL;
 }
@@ -347,11 +328,11 @@ inline void RaonMlaBF16::step(RadCtx* ctx, const RadBatch* batch) const {
     const int64_t  cw    = c.cw();
 
     nq.step(ctx, T);
-    RAD_ISSUE(ctx, op_q_a,      brows(w.h, T),    RAD_W(w_q_a),      brows(w.qlat, T));
+    lq_q_a.step(ctx, w.h, w.qlat, T);
     RAD_ISSUE(ctx, op_q_a_norm, brows(w.qlat, T), RAD_W(w_q_a_norm), brows(w.qlat, T));
     RAD_ISSUE(ctx, op_q_nope,   brows(w.qlat, T), RAD_W(w_q_nope),   brows(w.qn, T));
     RAD_ISSUE(ctx, op_q_pe,     brows(w.qlat, T), RAD_W(w_q_pe),     brows(w.qpe, T));
-    RAD_ISSUE(ctx, op_kv_a,     brows(w.h, T),    RAD_W(w_kv_a),     brows(w.kflat, T));
+    lq_kv_a.step(ctx, w.h, w.kflat, T);
     /* The norm reads and rewrites the leading kv_lora columns of the 576-wide cache row. */
     RAD_ISSUE_N(ctx, op_kv_norm, T,
                 bcol(w.kflat, 0, c.kv_lora, T), RAD_W(w_kv_a_norm),
@@ -367,18 +348,18 @@ inline void RaonMlaBF16::step(RadCtx* ctx, const RadBatch* batch) const {
                 praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                 RAD_NONE,
                 brows(w.attn, T));
-    RAD_ISSUE_N(ctx, op_expand, T, brows(w.attn, T), RAD_W(w_kv_b), brows(w.value, T));
+    RAD_ISSUE_N(ctx, op_expand, T, brows(w.attn, T), RAD_W(w_kv_b), brows(w.value.x, T));
 
     if (c.gate) {
-        RAD_ISSUE(ctx, op_ggemm,   brows(w.h, T),     RAD_W(w_gate),   brows(w.gate, T));
+        lq_gate.step(ctx, w.h, w.gate, T);
         RAD_ISSUE(ctx, op_sigmoid, brows(w.gate, T),  brows(w.gate, T));
-        RAD_ISSUE(ctx, op_gate,    brows(w.value, T), brows(w.gate, T), brows(w.value, T));
+        RAD_ISSUE(ctx, op_gate,    brows(w.value.x, T), brows(w.gate, T), brows(w.value.x, T));
     }
 
-    RAD_ISSUE(ctx, op_o, brows(w.value, T), RAD_W(w_o), brows(w.h, T));
+    lq_out.step(ctx, w.value, w.h.x, T);
     if (op_ar && !(ar_out && ar_wire_is_exact(g, T)))
-        RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-    if (op_add) RAD_ISSUE(ctx, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+        RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
+    if (op_add) RAD_ISSUE(ctx, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
 }
 
 }  /* namespace arch */

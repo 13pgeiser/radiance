@@ -78,8 +78,11 @@ struct RdaState {
                    *bias = nullptr, *norm = nullptr;
     };
     struct Wire {
-        rad_buf qkv = 0, conv = 0, vsc = 0, a = 0, beta = 0, beta_r = 0, delta = 0, gate = 0,
-                out = 0;
+        rad_buf qkv = 0, conv = 0, vsc = 0, a = 0, beta = 0, beta_r = 0, delta = 0, gate = 0;
+        /* The recurrent output. An ActQ (not a rad_buf) so the layer's o_proj can serve it
+         * self-quantising: the core writes the bf16 plane, the int8 o_proj quantises its own
+         * input from that plane. In the bf16 recipe the plane only is read, unchanged. */
+        ActQ out = {};
     };
     Geom g{};
     Config c{};
@@ -101,7 +104,7 @@ struct RdaState {
             g.max_spec > 31 || !std::isfinite(c.lower) || c.lower >= 0 || !std::isfinite(c.norm_eps) ||
             c.norm_eps <= 0 || !w.qkv || !w.conv || !w.vsc || !w.a || !w.beta || !w.beta_r ||
             !w.delta ||
-            !w.gate || !w.out || w.qkv == w.conv || w.conv == w.vsc || !src.q_conv || !src.k_conv ||
+            !w.gate || !w.out.x || w.qkv == w.conv || w.conv == w.vsc || !src.q_conv || !src.k_conv ||
             !src.v_conv || !src.alog || !src.bias || !src.norm)
             return RAD_E_INVAL;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, st));
@@ -161,7 +164,7 @@ struct RdaState {
                            RAD_STR("dtype", "bf16"),
                            RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate")),
                        RAD_WEIGHTS(alog, bias)),
-                { w.conv, w.vsc, w.a, w.beta_r }, { w.out });
+                { w.conv, w.vsc, w.a, w.beta_r }, { w.out.x });
             if (verify)
                 op_verify = op;
             else
@@ -172,7 +175,7 @@ struct RdaState {
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", c.dim),
                                        RAD_F64("eps", c.norm_eps), RAD_STR("act", "sigmoid")),
                             RAD_WEIGHTS(norm)),
-                     { w.out, w.gate }, { w.out });
+                     { w.out.x, w.gate }, { w.out.x });
         return op_conv && op_vscale && op_beta && op_verify && op_prefill && op_norm
                    ? RAD_OK
                    : RAD_E_INVAL;
@@ -207,16 +210,20 @@ struct RdaState {
                         brows(w.a, rows), brows(w.beta_r, rows), RAD_W(alog), RAD_W(bias),
                         kv_cache(state, layer),
                         praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch), cu, accepted,
-                        init, brows(w.out, rows));
+                        init, brows(w.out.x, rows));
         }
-        RAD_ISSUE_N(ctx, op_norm, T, brows(w.out, T), brows(w.gate, T), RAD_W(norm),
-                    brows(w.out, T));
+        RAD_ISSUE_N(ctx, op_norm, T, brows(w.out.x, T), brows(w.gate, T), RAD_W(norm),
+                    brows(w.out.x, T));
     }
 };
 
 struct RaonRda {
     struct Wire {
-        rad_buf input = 0, decay_low = 0, out = 0;
+        /* The normalised input the eight projections read. An ActQ so the int8 ones (q/k/v,
+         * forget-up, gate, output) either read the norm's fed codes or quantise the plane
+         * themselves; in the bf16 recipe it is a plain bf16 plane, as before. */
+        ActQ input = {};
+        rad_buf decay_low = 0, out = 0;
         RdaState::Wire core{};
     };
     Geom g{};
@@ -232,14 +239,14 @@ struct RaonRda {
                 rad_kvgroup state, rad_kvgroup history) {
         g = geom;
         w = wire;
-        /* All eight projections are bf16 in the released checkpoint (everything but the
-         * routed experts); with w_bf16, LinearQ::declare refuses a quantised one by name.
-         * TODO: relax the all-bf16 restriction -- the keep-list is A_log, dt_bias, the norm,
-         * the conv taps and the beta/rda_delta rank-40 projections. */
-        Geom bg = g;
-        bg.w_bf16 = true;
-        if (!b || !prefix || g.n_embd <= 0 || g.world > 1 || !w.input || !w.decay_low ||
-            !w.out || w.input == w.out)
+        /* The eight projections are encoding-driven (LinearQ): the released checkpoint ships
+         * them bf16, so the bf16 recipe serves them unchanged, but a rotated-int8 (IQ8_R)
+         * recipe quantises the q/k/v, forget-up, gate and output projections. The keep-list --
+         * A_log, dt_bias, the norm, the conv taps and the beta/rda_delta rank projections, plus
+         * the forget-down (K = 128, not a 256 block) -- stays bf16. The input is the normed
+         * ActQ; the core output is an ActQ the o_proj self-quantises from. */
+        if (!b || !prefix || g.n_embd <= 0 || g.world > 1 || !w.input.x || !w.decay_low ||
+            !w.out || w.input.x == w.out)
             return RAD_E_INVAL;
         const int64_t width = cfg.heads * cfg.dim, heads = cfg.heads, hidden = g.n_embd;
         const auto group = grp_layer(layer);
@@ -248,34 +255,35 @@ struct RaonRda {
             a.x = x;
             return a;
         };
-        const auto input = act(w.input);
         RAD_ARCH_TRY(qkv.declare(
-            b, nm, bg, nm.f("blk.%d.attn_qkv", layer), 3 * width, hidden, RAD_SHARD_ROW, group,
+            b, nm, g, nm.f("blk.%d.attn_qkv", layer), 3 * width, hidden, RAD_SHARD_ROW, group,
             { nm.ckpt("%s.q_proj.weight", prefix), nm.ckpt("%s.k_proj.weight", prefix),
               nm.ckpt("%s.v_proj.weight", prefix) },
-            input, w.core.qkv, 0, { width, width, width }));
-        RAD_ARCH_TRY(beta.declare(b, nm, bg, nm.f("blk.%d.attn_beta", layer), heads, hidden,
+            w.input, w.core.qkv, 0, { width, width, width }));
+        RAD_ARCH_TRY(beta.declare(b, nm, g, nm.f("blk.%d.attn_beta", layer), heads, hidden,
                                   RAD_SHARD_ROW, group, { nm.ckpt("%s.b_proj.weight", prefix) },
-                                  input, w.core.beta));
-        RAD_ARCH_TRY(delta.declare(b, nm, bg, nm.f("blk.%d.attn_rda_delta", layer), heads, hidden,
+                                  w.input, w.core.beta));
+        RAD_ARCH_TRY(delta.declare(b, nm, g, nm.f("blk.%d.attn_rda_delta", layer), heads, hidden,
                                    RAD_SHARD_ROW, group,
-                                   { nm.ckpt("%s.rda_w_proj.weight", prefix) }, input, w.core.delta));
+                                   { nm.ckpt("%s.rda_w_proj.weight", prefix) }, w.input,
+                                   w.core.delta));
         /* Both low-rank down-projections before the up-projection, in step() as here: the
          * five reads of the input share one ordered point of a recorded pass. */
-        RAD_ARCH_TRY(decay_a.declare(b, nm, bg, nm.f("blk.%d.attn_forget_a", layer), cfg.rank,
+        RAD_ARCH_TRY(decay_a.declare(b, nm, g, nm.f("blk.%d.attn_forget_a", layer), cfg.rank,
                                      hidden, RAD_SHARD_NONE, group,
-                                     { nm.ckpt("%s.f_a_proj.weight", prefix) }, input, w.decay_low));
-        RAD_ARCH_TRY(gate.declare(b, nm, bg, nm.f("blk.%d.attn_gate", layer), width, hidden,
+                                     { nm.ckpt("%s.f_a_proj.weight", prefix) }, w.input,
+                                     w.decay_low));
+        RAD_ARCH_TRY(gate.declare(b, nm, g, nm.f("blk.%d.attn_gate", layer), width, hidden,
                                   RAD_SHARD_ROW, group, { nm.ckpt("%s.g_proj.weight", prefix) },
-                                  input, w.core.gate));
-        RAD_ARCH_TRY(decay_b.declare(b, nm, bg, nm.f("blk.%d.attn_forget_b", layer), width,
+                                  w.input, w.core.gate));
+        RAD_ARCH_TRY(decay_b.declare(b, nm, g, nm.f("blk.%d.attn_forget_b", layer), width,
                                      cfg.rank, RAD_SHARD_ROW, group,
                                      { nm.ckpt("%s.f_b_proj.weight", prefix) },
                                      act(w.decay_low), w.core.a));
-        RAD_ARCH_TRY(core.declare(b, nm, bg, layer, state, history, cfg, w.core, src));
-        RAD_ARCH_TRY(output.declare(b, nm, bg, nm.f("blk.%d.attn_output", layer), hidden, width,
+        RAD_ARCH_TRY(core.declare(b, nm, g, layer, state, history, cfg, w.core, src));
+        RAD_ARCH_TRY(output.declare(b, nm, g, nm.f("blk.%d.attn_output", layer), hidden, width,
                                     RAD_SHARD_COL, group, { nm.ckpt("%s.o_proj.weight", prefix) },
-                                    act(w.core.out), w.out));
+                                    w.core.out, w.out));
         return RAD_OK;
     }
     void step(RadCtx* ctx, const RadBatch* batch) const {
@@ -285,15 +293,14 @@ struct RaonRda {
             a.x = x;
             return a;
         };
-        const auto input = act(w.input);
-        qkv.step(ctx, input, w.core.qkv, T);
-        beta.step(ctx, input, w.core.beta, T);
-        delta.step(ctx, input, w.core.delta, T);
-        decay_a.step(ctx, input, w.decay_low, T);
-        gate.step(ctx, input, w.core.gate, T);
+        qkv.step(ctx, w.input, w.core.qkv, T);
+        beta.step(ctx, w.input, w.core.beta, T);
+        delta.step(ctx, w.input, w.core.delta, T);
+        decay_a.step(ctx, w.input, w.decay_low, T);
+        gate.step(ctx, w.input, w.core.gate, T);
         decay_b.step(ctx, act(w.decay_low), w.core.a, T);
         core.step(ctx, batch);
-        output.step(ctx, act(w.core.out), w.out, T);
+        output.step(ctx, w.core.out, w.out, T);
     }
 };
 }

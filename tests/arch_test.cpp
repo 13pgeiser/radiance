@@ -17167,14 +17167,18 @@ TEST(raon1mini_serves_the_release_as_a_bf16_container) {
     CHECK(find_b(b, "blk.17.qkv") != nullptr);
 }
 
-/* The MLA block (rad_block_raon_mla.h) serves its projections as bf16; a container that stores
- * them quantised is refused by name once the layer loop's name maps make the container names
- * answerable. */
-TEST(raon1mini_refuses_a_quantised_mla_by_name) {
+/* The MLA block (rad_block_raon_mla.h) serves its latent / gate / output projections through
+ * LinearQ, so a container that stores them on the rotated-int8 (IQ8R) grid exactly as
+ * data/recipes/raon-1-mini-trunk-iq8r.recipe states it -- int8 codes rotated by fwht128 with a
+ * bf16 scale per [1 x 128] of K, the group every kernel library serves -- is served from the
+ * matching plane: the plugin no longer refuses a quantised MLA by name. */
+TEST(raon1mini_serves_a_quantised_mla) {
     RadModelMeta meta = raon1_meta();
     RadBuilder b;
-    b.encs = { { "attn_q_a", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },  /* the quantised MLA */
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    b.encs = { { "attn_q_a", iq8r },  /* the quantised MLA latent projection */
                { "", rad_enc_plain(RAD_BF16) } };
     RadBuildCtx ctx = build_ctx();
-    CHECK_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
+    CHECK_OK(raon1mini::declare(&b, &meta, &ctx));
 }

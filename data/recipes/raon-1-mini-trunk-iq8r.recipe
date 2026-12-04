@@ -1,0 +1,51 @@
+# raon-1-mini-trunk-iq8r.recipe -- KRAFTON Raon-1-mini with a rotated-int8 (IQ8_R) TRUNK,
+# the routed experts kept bf16 (another branch quantises them; this container still packs the
+# bf16-expert release). Served by arch/raon1mini.
+#
+#   rad-convert <Raon-1-mini MXFP8 checkpoint> \
+#       --recipe data/recipes/raon-1-mini-trunk-iq8r.recipe --max-spec 0 -o raon-1-mini-trunk-iq8r.rad
+#
+# The trunk -- everything but the routed experts -- is rotated int8: every quantisable linear
+# becomes int8 codes in -127..127 in the 128-wide Hadamard domain, one bf16 scale per
+# (row, 128 of K), read against int8 activations rotated the same way
+# (transform=fwht128, group=128). Round to nearest with a scale search; no calibration data is
+# read. The activation pairs are the int8 pair only (the linears read the codes; the SiTU
+# products keep the caps in the bf16 plane, so a down projection that is int8 quantises its own
+# input from the plane).
+#
+# Quantised (IQ8_R):
+#   RDA layers (18): the q/k/v projection (attn_qkv), the forget up-projection (attn_forget_a),
+#     the gate (attn_gate) and the output (attn_output).
+#   MLA layers (7): the gate (attn_gate) and the output (attn_output). attn_gate and attn_output
+#     are named identically in both families and both are K-2560/K-5120, so one rule a name
+#     covers both.
+#   The lead layer's dense MLP (blk.0 ffn_gate_up, ffn_down) and every layer's shared-expert
+#     gate_up.
+#
+# Kept bf16 -- a weight no rule matches is copied as the container stores it (the routed experts
+# and the mHC fn planes are cast out of MXFP8 / f32 exactly as raon-1-mini-bf16.recipe does):
+#   - the routed experts (the bf16 release this branch can still pack);
+#   - the RDA keep-list: the beta and rda_delta rank-40 projections, and the forget
+#     down-projection (attn_forget_b, K = 128 is not a 128 block);
+#   - the MLA q_nope / q_rope (K = q_lora = 576 is not a 128 block), the kv_b (not a GEMM),
+#     and the q/kv latent projections (attn_q_a, attn_kv_a: N = 576 rows is not a 128 block, so
+#     the i8a8 prefill tile matches neither and the host-only band parks them on the mapped tier);
+#   - the shared expert's down (K = 1088 is not a 128 block);
+#   - the norms, the mHC scale/base, the router and its bias, the embedding, the head.
+#
+# The mHC fused fn planes stay bf16: they feed the raon_mhc_route kernel, which reads a bf16
+# plane, and quantising them is a core-kernel change outside this branch.
+
+blk.*.attn_qkv.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_forget_a.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_gate.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_gate_up.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_down.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+*blk.*.ffn_gate_up_exps.*.weight   cast dtype=bf16
+*blk.*.ffn_down_exps.*.weight      cast dtype=bf16
+
+*blk.*.hc_attn.fn                  cast dtype=bf16
+*blk.*.hc_ffn.fn                   cast dtype=bf16

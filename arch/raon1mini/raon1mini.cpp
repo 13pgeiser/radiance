@@ -14,11 +14,13 @@
  *   rad_block_mlp_q.h       MlpQ              the lead layer's dense SiTU MLP
  *   rad_block_moe_q.h       MoeQ              the 24 routed layers, sigmoid router, 1 shared
  *
- * This plugin serves the released checkpoint as a plain bf16 container. The release quantises
- * only the routed experts, as MXFP8; the bf16 recipe (data/recipes/raon-1-mini-bf16.recipe)
- * casts them out -- exact, an e4m3 code at an e8m0 power-of-two scale is a bf16 number -- and
- * every other tensor is already bf16. The dense, shared and MLA linears and the routed experts
- * all read the bf16 plane, so their activation pairs declare no codes (Geom::w_bf16). The
+ * This plugin serves the released checkpoint as a plain bf16 container, and (with the
+ * raon-1-mini-trunk-iq8r recipe) with a rotated-int8 trunk: the RDA and MLA projections, the
+ * dense and shared MLP linears read their trunk linears' encodings (LinearQ, encoding-driven)
+ * and the shared activation planes carry the int8 pair only when the recipe quantises the trunk
+ * (Geom::w_bf16 stays the default for the bf16 container). The routed experts stay as the
+ * container stores them: MXFP8 in the release (the bf16 recipe casts them out -- exact, an e4m3
+ * code at an e8m0 power-of-two scale is a bf16 number), bf16 in the iq8r-trunk recipe. The
  * capped SiTU is the bf16 plane only (GateQuant has no quantised form), so the dense, the shared
  * and the routed experts all keep the caps, their down projections reading the plane.
  *
@@ -219,12 +221,16 @@ static int buffers(RadBuilder* b, Model* m) {
     m->logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     RAD_ARCH_TRY(rad_declare_logits(b, m->logits));
     m->act.x = decl_b(b, nm.f("normalized"), RAD_BF16, { T, kEmb });
-    RAD_ARCH_TRY(m->act.declare_qs(b, nm, g, "normalized", kEmb));
+    /* The trunk's activation codes: rotated int8 (IQ8R, one scale per (row, 128)) when the recipe
+     * quantises the trunk, nothing for a bf16 trunk (declare_qs honours g.w_bf16). */
+    RAD_ARCH_TRY(m->act.declare_qs(b, nm, g, "normalized", kEmb, 0, true, false));
     /* The MLA's activations: `h` doubles as the branch output (the o output), so the layer's
-     * mHC write reads it straight out of m->y. */
+     * mHC write reads it straight out of m->y. `h` and `value` are ActQ so the int8 latent / gate
+     * / output projections self-quantise their bf16 planes. */
     auto& aw = m->aw;
     aw.x = m->x;
-    aw.h = m->y;
+    aw.h.x = m->y;
+    RAD_ARCH_TRY(aw.h.declare_qs(b, nm, g, "mla_norm", kEmb, 0, true, false));
     auto bf = [&](const char* n, int64_t width) {
         return decl_b(b, nm.f("%s", n), RAD_BF16, { T, width });
     };
@@ -237,7 +243,8 @@ static int buffers(RadBuilder* b, Model* m) {
     aw.qpe = bf("mla_q_pe", kHeads * kNPe);                /* [T, H*64]  q_b's pe rows (unrotated) */
     aw.q_lat = bf("mla_q_absorbed", kHeads * kKV);         /* [T, H*512] the absorbed query */
     aw.attn = bf("mla_attn", kHeads * kKV);                /* [T, H*512] the latent attention ctx */
-    aw.value = bf("mla_value", kHeads * kV);               /* [T, H*128] expanded values, then gate */
+    aw.value.x = bf("mla_value", kHeads * kV);              /* [T, H*128] expanded values, then gate */
+    RAD_ARCH_TRY(aw.value.declare_qs(b, nm, g, "mla_value", kHeads * kV, 0, true, false));
     aw.gate = bf("mla_gate", kHeads * kV);                 /* [T, H*128] g_proj out, sigmoid in place */
     /* The lead layer's dense MLP (SiTU). Its norm writes into, and its down projection overwrites
      * with the branch output, `h.x` -- so `h.x` is m->y, the layer's mHC branch slot. The norm's
@@ -248,14 +255,14 @@ static int buffers(RadBuilder* b, Model* m) {
     dw.h.x = m->y;
     dw.gate_up = bf("dense_gate_up", 2 * kDenseFF);
     dw.ffn.x = bf("dense_ffn", kDenseFF);
-    RAD_ARCH_TRY(dw.h.declare_qs(b, nm, g, "dense_norm", kEmb));
-    RAD_ARCH_TRY(dw.ffn.declare_qs(b, nm, g, "dense_ffn", kDenseFF));
+    RAD_ARCH_TRY(dw.h.declare_qs(b, nm, g, "dense_norm", kEmb, 0, true, false));
+    RAD_ARCH_TRY(dw.ffn.declare_qs(b, nm, g, "dense_ffn", kDenseFF, 0, true, false));
     /* The routed layers: one wire, one set of planes, shared by every MoE layer. As the dense
      * one, the block's norm writes into -- and its delta overwrites -- `h.x` = m->y. */
     auto& mw = m->mw;
     mw.x = m->x;
     mw.h.x = m->y;
-    RAD_ARCH_TRY(mw.h.declare_qs(b, nm, g, "moe_norm", kEmb));
+    RAD_ARCH_TRY(mw.h.declare_qs(b, nm, g, "moe_norm", kEmb, 0, true, false));
     mw.logits = decl_b(b, nm.f("router_logits"), RAD_F32, { T, kExperts });
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, kTopK });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, kTopK });
@@ -275,7 +282,7 @@ static int buffers(RadBuilder* b, Model* m) {
     mw.sff.x = bf("shared_ff", m->sh_ff);
     /* The shared expert keeps the capped SiTU in every container (MoeQ's `shared_situ`): its
      * down is a plain linear that reads the bf16 plane. */
-    RAD_ARCH_TRY(mw.sff.declare_qs(b, nm, g, "shared_ff", m->sh_ff));
+    RAD_ARCH_TRY(mw.sff.declare_qs(b, nm, g, "shared_ff", m->sh_ff, 0, true, false));
     mw.sout = bf("shared_out", kEmb);
     mw.sgate = bf("shared_one", 1);
     return RAD_OK;
@@ -368,7 +375,9 @@ static int layer(RadBuilder* b, Model* m, int l) {
         if (!gain) return RAD_E_INVAL;
         RAD_ARCH_TRY(lay.norm.declare(b, g, gain, m->x, m->act, g.n_embd, 0, 0, 0));
         RaonRda::Wire rw;
-        rw.input = m->act.x;
+        /* The normed plane, as an ActQ: the int8 trunk projections self-quantise it (a bf16
+         * trunk reads the x plane only, unchanged). */
+        rw.input = m->act;
         /* f_a's output feeds f_b, whose weights are bf16: one bf16 rounding, exactly what the
          * reference's bf16 matmul produces. Declared bf16 so the skinny gemm rows write and read
          * it in their own dtype -- they used to reinterpret an f32 plane as bf16 pairs. */
@@ -383,7 +392,11 @@ static int layer(RadBuilder* b, Model* m, int l) {
         rw.core.beta_r = bf("beta_rounded", kHeads);
         rw.core.delta = decl_b(b, nm.f("blk.%d.rda_delta", l), RAD_F32, { T, kHeads });
         rw.core.gate = bf("gate", kWidth);
-        rw.core.out = bf("rda_out", kWidth);
+        /* The core's out plane, as an ActQ: the int8 output projection self-quantises it (a bf16
+         * trunk reads the x plane only, unchanged). */
+        rw.core.out.x = bf("rda_out", kWidth);
+        RAD_ARCH_TRY(rw.core.out.declare_qs(b, nm, g, nm.f("blk.%d.rda_out", l), kWidth, 0, true,
+                                            false));
         RdaState::Src s{ .q_conv = nm.ckpt("%s.self_attn.q_conv1d.weight", pre),
                          .k_conv = nm.ckpt("%s.self_attn.k_conv1d.weight", pre),
                          .v_conv = nm.ckpt("%s.self_attn.v_conv1d.weight", pre),
@@ -529,6 +542,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const MoeQ::Src& s1 = m.moe_src[1];
         m.exp_ff = lastdim(nm.ckpt("%s.%lld.%s.weight", s1.experts, (int64_t)0, s1.expert_down));
         m.sh_ff = lastdim(nm.ckpt("%s.down_proj.weight", s1.shared));
+        /* The builder's tensor shapes win; a recipe-side builder answers none of them, and the
+         * config the checkpoint ships carries the padded width just as truthfully. */
+        if (!m.exp_ff) m.exp_ff = cfg(meta, "moe_intermediate_size", 0);
+        if (!m.sh_ff) m.sh_ff = cfg(meta, "moe_intermediate_size", 0);
         if (!m.exp_ff) m.exp_ff = kExpFF;
         if (!m.sh_ff) m.sh_ff = kExpFF;
         for (int l = 1; l < kLayers; ++l) {
@@ -566,29 +583,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize(kLayers);
     for (int l = 0; l < kLayers; ++l) {
         RAD_ARCH_TRY(layer(b, &m, l));
-    }
-    /* The MLA block (rad_block_raon_mla.h) serves its projections as bf16 (decl_linear_bf16);
-     * a container that stores them quantised needs the block's LinearQ form, which does not
-     * exist yet -- refuse it by name rather than serve the MLA layers from the wrong plane.
-     * After the layer loop, whose name maps make the container names answerable: before them
-     * the builder has no map and answers nothing, which is not the same as quantised. A
-     * not-found falls to the engine's wide default (rad_build.h: a weight with no source reads
-     * plain in its declared dtype), never to the refusal's wrong-branch label. */
-    for (int l = 0; l < kLayers; ++l) {
-        if (!m.mla_mask[l]) continue;
-        RadEncoding enc{};
-        const bool answered = weight_enc(b, nm.f("blk.%d.attn_q_a.weight", l), &enc);
-        const bool wide = !answered ||
-                          (rad_enc_is(&enc, "plain") && enc.plane[0].dtype == RAD_BF16) ||
-                          rad_enc_is(&enc, "bf16x12");
-        if (!wide) {
-            fprintf(stderr, "radiance: raon1mini: layer %d's MLA projections are %s; this "
-                            "build's MLA block serves them as bf16 only (the block's LinearQ "
-                            "form is a later pass)\n",
-                    l, rad_enc_is(&enc, "plain") ? "bf16-wide" : "quantised");
-            return RAD_E_UNSUPPORTED;
-        }
-        break;
     }
     /* The tail: the four streams mean into one row (mhc_contract), the final RMS norm, the
      * gather to the output rows and the head. */
