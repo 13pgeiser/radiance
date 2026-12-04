@@ -225,9 +225,9 @@ static constexpr int kBenchM[] = {1, 2, 4, 8, 16, 17, 24, 32, 48, 64, 128, 512};
 
 static double median_us(std::vector<double> values) { std::sort(values.begin(), values.end()); return values[values.size() / 2]; }
 
-/* microseconds per kBenchM entry for one row at (K, N) in the u4/u5 run-128 factored form; -1 where the row refuses.
+/* microseconds per kBenchM entry for one row at (K, N) in the u4/u5 factored form at `run` rows a trellis run (128 unless the caller asks); -1 where the row refuses.
  * `kw` forces the K-wave axis (0 = the compiled-in rule), `decode_only` keeps M = 1 and 4, `bytes` reports the stored weight. */
-static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream, int reduction, int columns, bool gated = false, int bits = 4, int kw = 0, bool decode_only = false, size_t* bytes = nullptr) {
+static std::vector<double> bench_row(const RadKernelInfo& row, RadStream stream, int reduction, int columns, bool gated = false, int bits = 4, int kw = 0, bool decode_only = false, size_t* bytes = nullptr, int run = 128) {
     constexpr int warmup = 3, iterations = 20, max_m = 512;
     const int groups = reduction / 128;
     std::vector<double> times(std::size(kBenchM), -1.0);
@@ -474,6 +474,24 @@ static void run_gemv_bench(const KernelPlugin& library) {
         std::printf("gemv gated_gate_up u5 K=%d N=%d M=%d kw=0 %.1f us %.0f GB/s\n", 5120, 34816, m, times[slot], bytes / times[slot] / 1e3);
     }
     std::fflush(stdout);
+    /* 104b: a run of one 16-row tile (lrun = 4, the layout a tcq_rows=16 requant would store) against
+     * the shipped 128-row run, on the two dense 27B shapes. R3D_T104 selects the decoder arm: run this
+     * bench once per switch state. kw = 0 is the rule, i.e. 4 at N=34816 and 8 at N=5120. */
+    for (const auto& shape : shapes) {
+        if (std::strcmp(shape.name, "gate_up") && std::strcmp(shape.name, "down")) continue;
+        for (int run : {128, 16}) {
+            size_t bytes = 0;
+            const auto times = bench_row(gemv, queue.stream, shape.k, shape.n, false, shape.bits, 0, true, &bytes, run);
+            for (size_t slot = 0; slot < std::size(kBenchM); ++slot) {
+                const int m = kBenchM[slot];
+                if (m != 1 && m != 4) continue;
+                if (times[slot] < 0) continue;
+                std::printf("gemv_cont %s u%d K=%d N=%d M=%d run=%d %.1f us %.0f GB/s\n", shape.name, shape.bits,
+                            shape.k, shape.n, m, run, times[slot], bytes / times[slot] / 1e3);
+            }
+            std::fflush(stdout);
+        }
+    }
 }
 
 int main(int argc, char** argv) try {
