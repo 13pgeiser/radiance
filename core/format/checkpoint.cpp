@@ -4530,38 +4530,130 @@ int Checkpoint::bailingmoe3_layouts() {
 }
 
 int Checkpoint::qwen4exp_layouts() {
+    /* The delta net's value heads. llama.cpp's converter stores them in ggml's tiled order, so that
+     * ggml_repeat pairs value head p with key head p % Hk: GGUF head r*Hk + k is the release's
+     * head k*R + r (R = Hv / Hk). The kernels pair value head hv with key head hv / R, the
+     * release's grouped order, and nothing downstream reorders, so every value-indexed tensor is
+     * regrouped here (before A_log is derived from ssm_a below): the value rows of attn_qkv and
+     * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias, and the
+     * columns of ssm_out. A row is whole blocks in any ggml type, so the row moves are byte
+     * moves; ssm_out's columns move only where a head's columns are whole blocks (Q8_0 and the
+     * other 32-wide types at a 128-wide head), and a type whose block spans heads is refused
+     * rather than re-quantised. */
+    {
+        int64_t hk = 0, hv = 0, inner = 0;
+        const bool have = gguf_.get_i64("qwen4exp.ssm.group_count", &hk) &&
+                          gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv) &&
+                          gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        if (have && (hk <= 0 || hv <= 0 || hv % hk || inner <= 0 || inner % hv)) {
+            RAD_ERR("qwen4exp: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
+                    "not describe whole value heads over whole key groups", (long long)hk,
+                    (long long)hv, (long long)inner);
+            return RAD_E_FORMAT;
+        }
+        if (have && hv > hk) {
+            const int64_t R = hv / hk, dv = inner / hv;
+            std::vector<int64_t> P((size_t)hv);           /* GGUF head p -> grouped head P[p] */
+            for (int64_t k = 0; k < hk; ++k)
+                for (int64_t r = 0; r < R; ++r) P[(size_t)(r * hk + k)] = k * R + r;
+            /* Regroup `hv` units of `unit` bytes from byte `base` of each of `outer` stretches
+             * `pitch` bytes apart. */
+            auto regroup = [&](SrcTensor& t, int64_t outer, int64_t pitch, int64_t base,
+                               int64_t unit) -> int {
+                if (unit <= 0 || outer <= 0 || (outer - 1) * pitch + base + hv * unit > t.bytes) {
+                    RAD_ERR("%s: %lld bytes do not hold %lld value heads of %lld bytes", t.name.c_str(),
+                            (long long)t.bytes, (long long)hv, (long long)unit);
+                    return RAD_E_FORMAT;
+                }
+                const uint8_t* src = (const uint8_t*)t.data;
+                std::vector<uint8_t> raw(src, src + t.bytes);
+                for (int64_t o = 0; o < outer; ++o)
+                    for (int64_t p = 0; p < hv; ++p)
+                        std::memcpy(raw.data() + o * pitch + base + P[(size_t)p] * unit,
+                                    src + o * pitch + base + p * unit, (size_t)unit);
+                t.owned_raw = std::move(raw);
+                t.data      = t.owned_raw.data();
+                return RAD_OK;
+            };
+            auto tensor = [&](const std::string& name) -> SrcTensor* {
+                auto it = index_.find(name);
+                return it == index_.end() ? nullptr : &tensors_[it->second];
+            };
+            /* The value rows: the last `inner` rows of a [rows, ...] tensor (all of them for the
+             * gate and the per-head vectors, where `inner` is hv rows of one value each). */
+            auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
+                const int64_t n = t.shape.empty() ? 0 : t.shape[0];
+                if (n < vrows || n <= 0 || t.bytes % n) {
+                    RAD_ERR("%s: %lld rows, but %lld value rows were expected", t.name.c_str(),
+                            (long long)n, (long long)vrows);
+                    return RAD_E_FORMAT;
+                }
+                const int64_t rb = t.bytes / n;
+                return regroup(t, 1, t.bytes, (n - vrows) * rb, vrows / hv * rb);
+            };
+            for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+                const std::string p = fmt("blk.%lld.", (long long)l);
+                SrcTensor* out = tensor(p + "ssm_out.weight");
+                if (!out) continue;                          /* a full-attention layer */
+                for (const char* n : { "attn_qkv.weight", "ssm_conv1d.weight", "attn_gate.weight" })
+                    if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, inner));
+                for (const char* n : { "ssm_alpha.weight", "ssm_beta.weight", "ssm_a", "ssm_dt.bias" })
+                    if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, hv));
+                /* ssm_out [n_embd, inner]: each row's head h is its columns [h*dv, (h+1)*dv). */
+                const GgufDtype* gd = out->rad_dtype != RAD_DT_INVALID ? nullptr
+                                                                        : gguf_dtype(out->ggml);
+                const int64_t eb = out->rad_dtype != RAD_DT_INVALID
+                                       ? (int64_t)rad_dtype_bits(out->rad_dtype) / 8 : 0;
+                const int64_t n = out->shape.size() == 2 ? out->shape[0] : 0;
+                if (n <= 0 || out->shape[1] != inner || (!gd && eb <= 0) ||
+                    (gd && (gd->blck <= 0 || dv % gd->blck))) {
+                    RAD_ERR("%s is %s; its value heads (%lld columns each) are not whole blocks, so "
+                            "regrouping them from llama.cpp's tiled order would need a "
+                            "re-quantisation, which rad-convert does not do",
+                            out->name.c_str(), gd ? gd->name : "an unexpected shape",
+                            (long long)dv);
+                    return RAD_E_FORMAT;
+                }
+                const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
+                RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+            }
+        }
+    }
+
     /* The PLE hash's three constants are metadata arrays in llama.cpp's GGUF: multipliers (i64,
      * ngram wide), per-head vocabulary sizes (i64, heads wide) and their prefix-sum offsets. The
      * plugin declares them as int64 weights because the hash kernel reads them as weights, so
      * synthesize the tensors here. They are a few hundred bytes and are written into the container
-     * like any other plane. */
+     * like any other plane. A GGUF without them (a stripped conversion, or a test fixture) simply
+     * has no PLE layer; the delta net's A_log below is still recovered. */
     std::vector<int64_t> layers, mult, vsz, off;
-    if (!gguf_.get_i64s("qwen4exp.ple.layers", &layers)) return RAD_OK;
-    if (!gguf_.get_i64s("qwen4exp.ple.layer_multipliers", &mult) ||
-        !gguf_.get_i64s("qwen4exp.ple.head_vocab_sizes", &vsz) ||
-        !gguf_.get_i64s("qwen4exp.ple.head_offsets", &off) ||
-        mult.empty() || vsz.empty() || off.empty() || vsz.size() != off.size())
-        return RAD_E_FORMAT;
-    auto add = [&](const std::string& name, std::vector<int64_t> shape,
-                   const std::vector<int64_t>& v) {
-        if (index_.count(name)) return;
-        SrcTensor s;
-        s.name      = name;
-        s.rad_dtype = RAD_I64;
-        s.shape     = std::move(shape);
-        s.owned_i64 = v;
-        s.data      = s.owned_i64.data();
-        s.bytes     = (int64_t)(s.owned_i64.size() * sizeof(int64_t));
-        index_.emplace(s.name, tensors_.size());
-        tensors_.push_back(std::move(s));
-    };
-    for (const int64_t l : layers) {
-        if (l < 0 || l >= meta_.m.n_layers) return RAD_E_FORMAT;
-        add(fmt("blk.%lld.ple_mult", (long long)l), { (int64_t)mult.size() }, mult);
-        add(fmt("blk.%lld.ple_vocab_sizes", (long long)l), { (int64_t)vsz.size() }, vsz);
-        add(fmt("blk.%lld.ple_offsets", (long long)l), { (int64_t)off.size() }, off);
-        /* The arrays are the same for every PLE layer; this family has one. */
-        break;
+    if (gguf_.get_i64s("qwen4exp.ple.layers", &layers)) {
+        if (!gguf_.get_i64s("qwen4exp.ple.layer_multipliers", &mult) ||
+            !gguf_.get_i64s("qwen4exp.ple.head_vocab_sizes", &vsz) ||
+            !gguf_.get_i64s("qwen4exp.ple.head_offsets", &off) ||
+            mult.empty() || vsz.empty() || off.empty() || vsz.size() != off.size())
+            return RAD_E_FORMAT;
+        auto add = [&](const std::string& name, std::vector<int64_t> shape,
+                       const std::vector<int64_t>& v) {
+            if (index_.count(name)) return;
+            SrcTensor s;
+            s.name      = name;
+            s.rad_dtype = RAD_I64;
+            s.shape     = std::move(shape);
+            s.owned_i64 = v;
+            s.data      = s.owned_i64.data();
+            s.bytes     = (int64_t)(s.owned_i64.size() * sizeof(int64_t));
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        };
+        for (const int64_t l : layers) {
+            if (l < 0 || l >= meta_.m.n_layers) return RAD_E_FORMAT;
+            add(fmt("blk.%lld.ple_mult", (long long)l), { (int64_t)mult.size() }, mult);
+            add(fmt("blk.%lld.ple_vocab_sizes", (long long)l), { (int64_t)vsz.size() }, vsz);
+            add(fmt("blk.%lld.ple_offsets", (long long)l), { (int64_t)off.size() }, off);
+            /* The arrays are the same for every PLE layer; this family has one. */
+            break;
+        }
     }
 
     /* The delta net's A_log: llama.cpp stores `ssm_a = -exp(A_log)`; the kernels form

@@ -57,6 +57,9 @@ struct SrcTensor {
     /* The int64 form of an owned tensor: metadata arrays the GGUF carries without a tensor (the
      * PLE hash constants). `data` points here and `rad_dtype` is RAD_I64 when non-empty. */
     std::vector<int64_t> owned_i64;
+    /* A source tensor's own bytes rearranged at load time, its type unchanged (the qwen4exp
+     * GGUF's value heads regrouped, whole blocks moved). `data` points here when non-empty. */
+    std::vector<uint8_t> owned_raw;
     /* GPTQ-packed (auto_gptq's layout, shared by AutoRound's `auto_round:auto_gptq` export):
      * `data` is the qweight's int32 words [K * bits / 32, N], each packing 32 / bits codes along K
      * from the low bits up, unsigned with zero point 2^(bits-1). The tensor described is the

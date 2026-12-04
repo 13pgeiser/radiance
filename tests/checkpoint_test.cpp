@@ -2751,6 +2751,122 @@ TEST(a_slice_of_a_stacked_gguf_block_tensor_is_imported_as_its_planes) {
     for (int k = 0; k < w.enc.n_planes; ++k) CHECK(got[(size_t)k] == want[(size_t)k]);
 }
 
+/* llama.cpp stores the delta net's value heads tiled (GGUF head r*Hk + k is the release's k*R + r);
+ * qwen4exp_layouts regroups every value-indexed tensor into the release's grouped order, which the
+ * kernels' hv / R pairing reads. Hk = 2, Hv = 6 (R = 3, the release's ratio), 32-wide heads so
+ * ssm_out's Q8_0 columns move as whole blocks. Each source byte is distinct, so the check is that
+ * grouped head h holds exactly GGUF head (h % R) * Hk + h / R's bytes, everything else untouched,
+ * and that A_log is derived from the regrouped ssm_a. */
+TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
+    const int64_t hk = 2, hv = 6, R = 3, dk = 32, dv = 32, H = 64;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    std::vector<GTensor> ts = {
+        q8("blk.0.attn_qkv.weight", conv, H, 1),
+        q8("blk.0.attn_gate.weight", inner, H, 2),
+        q8("blk.0.ssm_out.weight", H, inner, 3),
+        f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4),
+        f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+        f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+        f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+        f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+    };
+    for (int64_t i = 0; i < hv; ++i) {                 /* -exp(A_log): every entry negative */
+        const float v = -1.0f - (float)i;
+        std::memcpy(ts.back().bytes.data() + i * 4, &v, 4);
+    }
+    const std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, (double)H, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, (double)hv, {} },
+        { "qwen4exp.ssm.inner_size", 4, (double)inner, {} },
+        { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+    };
+    const std::string path = fresh_dir() + "/qwen4exp-vheads.gguf";
+    write_gguf(path, kvs, ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+
+    auto src = [&](const char* name) -> const GTensor* {
+        for (const GTensor& t : ts) if (t.name == name) return &t;
+        return nullptr;
+    };
+    /* `outer` stretches `pitch` apart, each with hv units of `unit` bytes from `base`. */
+    auto check = [&](const char* name, int64_t outer, int64_t pitch, int64_t base, int64_t unit) {
+        const GTensor* gp = src(name);
+        REQUIRE(gp != nullptr);
+        const GTensor& g = *gp;
+        const SrcTensor* t = ck.find(name);
+        REQUIRE(t != nullptr);
+        REQUIRE_EQ(t->bytes, (int64_t)g.bytes.size());
+        const uint8_t* got = (const uint8_t*)t->data;
+        std::vector<uint8_t> want = g.bytes;
+        for (int64_t o = 0; o < outer; ++o)
+            for (int64_t h = 0; h < hv; ++h) {
+                const int64_t p = (h % R) * hk + h / R;
+                std::memcpy(want.data() + o * pitch + base + h * unit,
+                            g.bytes.data() + o * pitch + base + p * unit, (size_t)unit);
+            }
+        CHECK(std::memcmp(got, want.data(), want.size()) == 0);
+        CHECK(std::memcmp(got, g.bytes.data(), g.bytes.size()) != 0);
+    };
+    const int64_t q8row = H / 32 * 34;
+    check("blk.0.attn_qkv.weight", 1, 0, 2 * hk * dk * q8row, dv * q8row);
+    check("blk.0.attn_gate.weight", 1, 0, 0, dv * q8row);
+    check("blk.0.ssm_out.weight", H, inner / 32 * 34, 0, dv / 32 * 34);
+    check("blk.0.ssm_alpha.weight", 1, 0, 0, H * 4);
+    check("blk.0.ssm_beta.weight", 1, 0, 0, H * 4);
+    check("blk.0.ssm_conv1d.weight", 1, 0, 2 * hk * dk * 16, dv * 16);
+    check("blk.0.ssm_dt.bias", 1, 0, 0, 4);
+    check("blk.0.ssm_a", 1, 0, 0, 4);
+    /* A_log from the regrouped ssm_a: grouped head h is GGUF head (h % R) * Hk + h / R. */
+    const SrcTensor* al = ck.find("blk.0.ssm_a_log");
+    REQUIRE(al != nullptr);
+    for (int64_t h = 0; h < hv; ++h) {
+        const int64_t p = (h % R) * hk + h / R;
+        CHECK_EQ(((const float*)al->data)[h], std::log(1.0f + (float)p));
+    }
+
+    /* A K-quant ssm_out (Hv = 8 heads of 32 columns under one 256-wide super-block a row) cannot
+     * move a head's columns as bytes: refused, not re-quantised. */
+    const std::vector<GKv> kkvs = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, (double)H, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, 8, {} },
+        { "qwen4exp.ssm.inner_size", 4, 256, {} },
+        { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+    };
+    GTensor kout{ "blk.0.ssm_out.weight", 12, { 256, (uint64_t)H }, {} };
+    kout.bytes.assign((size_t)(H * 144), 0);
+    const std::string kpath = fresh_dir() + "/qwen4exp-vheads-q4k.gguf";
+    write_gguf(kpath, kkvs, { kout });
+    Checkpoint ck2;
+    CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
+}
+
 TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     const std::string path = fresh_dir() + "/hyv3.gguf";
     const std::vector<GKv> kvs = {
