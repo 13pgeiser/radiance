@@ -112,6 +112,7 @@ struct GatedOut {
     uint16_t* Yb;           /* [M][y_ld] the unrotated bf16 product, or null */
     unsigned int* cnt;      /* an arrival counter per 128-column group, from iqr_gated_ctr */
     uint32_t n, q_ld, s_ld, y_ld;
+    uint32_t teal = 0;      /* R3D_T123: the plain tile kernel's code cut (never set with a gated fold) */
     float* SK = nullptr;    /* R3D_T114: the striped GEMV's K-part partials (never set with a gated fold) */
 };
 
@@ -534,8 +535,16 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                 v8i_t raw = v8i_t(BIAS ? kRbBias : 0);
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8; ++ks) {
-                    const v4i_t b = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
-                    raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, b, raw, false);
+                    union { v4i_t v; signed char b8[16]; } bf;
+                    bf.v = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
+                    if (go.teal) {   /* issue 123: TEAL gate -- zero the small rotated codes */
+#pragma unroll
+                        for (int e = 0; e < 16; ++e) {
+                            const int m = bf.b8[e] < 0 ? -bf.b8[e] : bf.b8[e];
+                            if (m < (int)go.teal) bf.b8[e] = 0;
+                        }
+                    }
+                    raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, bf.v, raw, false);
                 }
                 const float as = XS[(size_t)tok[j] * xs_ld + kb];
                 if constexpr (BIAS) {
@@ -847,6 +856,50 @@ Ctx ctx_of(const Operands& g) {
     return c;
 }
 
+/* issue 123 (the TEAL accuracy gate): R3D_T123 = the code cut; 0 = the old path, numerics unchanged. */
+int teal_cut() {
+    static const int cut = [] { const char* s = std::getenv("R3D_T123"); return s ? std::atoi(s) : 0; }();
+    return cut;
+}
+/* The achieved sparsity, once a (K, N), appended to /tmp/opencode/123-sparsity.log by steps 9-10.
+ * The count runs on the card: the engine's activation buffers are not HIP-tracked, so a host
+ * hipMemcpy from one faults inside libamdhip64 (issue 123, seen at the first prefill shape). */
+__global__ void teal_zero_kernel(const int8_t* __restrict__ x, long long ld, int K, int M, int cut,
+                                 unsigned long long* out) {
+    unsigned long long z = 0;
+    for (int r = blockIdx.x; r < M; r += gridDim.x) {
+        const int8_t* row = x + (long long)r * ld;
+        for (int c = (int)threadIdx.x; c < K; c += (int)blockDim.x) {
+            const int v = row[c];
+            if (v > -cut && v < cut) ++z;
+        }
+    }
+    if (z) atomicAdd(out, z);
+}
+void teal_count(const Operands& g, int cut, RadStream stream) {
+    static long long seen[16][2] = {};
+    static int n = 0;
+    for (int i = 0; i < n; ++i)
+        if (seen[i][0] == g.K && seen[i][1] == g.N) return;
+    if (n >= 16) return;
+    seen[n][0] = g.K; seen[n][1] = g.N; ++n;
+    static unsigned long long* cnt = nullptr;
+    if (!cnt && hipMalloc(&cnt, sizeof(*cnt)) != hipSuccess) return;
+    const unsigned long long zero = 0;
+    if (hipMemcpy(cnt, &zero, sizeof zero, hipMemcpyHostToDevice) != hipSuccess) return;
+    const int nb = g.M < 1024 ? (int)g.M : 1024;
+    teal_zero_kernel<<<nb, 256, 0, (hipStream_t)stream>>>(
+        (const int8_t*)g.a->data, g.a_ld, (int)g.K, (int)g.M, cut, cnt);
+    if (hipStreamSynchronize((hipStream_t)stream) != hipSuccess) return;
+    unsigned long long z = 0;
+    if (hipMemcpy(&z, cnt, sizeof z, hipMemcpyDeviceToHost) != hipSuccess) return;
+    if (FILE* f = std::fopen("/tmp/opencode/123-sparsity.log", "a")) {
+        std::fprintf(f, "teal cut=%d K=%lld N=%lld M=%lld zero=%.4f\n", cut, g.K, g.N, g.M,
+                     (double)z / (double)(g.M * g.K));
+        std::fclose(f);
+    }
+}
+
 /* libr4d's measurement: the GEMV wins at one token on every width and at two on 2- and 3-bit
  * codes; from there the tile. */
 template <class F>
@@ -906,6 +959,9 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
     const uint32_t a_ld = (uint32_t)g.a_ld, sa_ld = (uint32_t)g.sa_ld;
     const GatedOut gz = go ? *go : GatedOut{};
     int rc = RAD_E_SHAPE;
+    const int teal = teal_cut();
+    GatedOut gt = gz;   /* R3D_T123: the TEAL cut rides in the gated-fold argument slot of the plain tile launch */
+    gt.teal = (uint32_t)teal;
     /* The K-split is chosen by occupancy: the 64a sweep measured the GEMV short of waves at
      * N = 5120 (3.3 against the 13 a 110-VGPR kernel fits), so four waves a tile once the tiles
      * alone carry the card and 8 or 16 on narrower weights. Only the M = 1 GEMV takes 16; the
@@ -1034,9 +1090,9 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
 #define R3DH_IQR_T(kw_, nt_)                                                                      \
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, r4dchain>), grid, dim3(kw_ * kWave), \
-                       0, c, x, xs, y, N, M, a_ld, sa_ld, gz)                                     \
+                       0, c, x, xs, y, N, M, a_ld, sa_ld, gt)                                     \
            : R3DH_EMIT(stream, (iqr_tile_kernel<F, kw_, nt_, false, HaloUnchained>), grid,        \
-                       dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gz)
+                       dim3(kw_ * kWave), 0, c, x, xs, y, N, M, a_ld, sa_ld, gt)
 #define R3DH_IQR_TK(nt_) do { if (wide) R3DH_IQR_T(4u, nt_); else R3DH_IQR_T(8u, nt_); } while (0)
 #define R3DH_IQR_TG(kw_)                                                                          \
         rc = gc.chain                                                                              \
@@ -1065,6 +1121,7 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
 #undef R3DH_IQR_TK
 #undef R3DH_IQR_T
     }
+    if (teal > 0 && rc == RAD_OK) teal_count(g, teal, stream);
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }
 
