@@ -990,9 +990,13 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
         if (parts > 1u) {
             const size_t bytes = (size_t)(N / 16u) * parts * 16u * sizeof(float);
             if (bytes > s_iqr_parts_sz) {
+                /* The pointer is a launch argument, so a regrow between a pass's recording and its replay makes the
+                 * replay differ ("arguments differ at byte 39"). First allocation is 16 MiB (N = 1.3M at 3 parts),
+                 * so the pool never moves for any real model. */
+                const size_t want_bytes = bytes > ((size_t)16 << 20) ? bytes : ((size_t)16 << 20);
                 if (s_iqr_parts) hipFree(s_iqr_parts);
-                if (hipMalloc(&s_iqr_parts, bytes) != hipSuccess) return R3DH_NO(RAD_E_DEVICE);
-                s_iqr_parts_sz = bytes;
+                if (hipMalloc(&s_iqr_parts, want_bytes) != hipSuccess) return R3DH_NO(RAD_E_DEVICE);
+                s_iqr_parts_sz = want_bytes;
             }
             sk = s_iqr_parts;
         }
