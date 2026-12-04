@@ -197,7 +197,7 @@ constexpr uint32_t kGatherWideCols  = 8;       /* columns a lane, one sixteen-by
 static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
 
 template <uint32_t NW>
-__global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
+__device__ __forceinline__ void gather_wide_body(
     const uint16_t* __restrict__ ye, const uint16_t* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
     uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
@@ -291,6 +291,20 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
         o[q] = (uint32_t)lo | ((uint32_t)hi << 16);
     }
     *(uint4*)(y + (size_t)t * y_ld + c) = make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+/* The chained form (r3dh_chain.h), bracketed like gather_kernel: every block waits once and adds
+ * once, the early returns living in the body above. */
+template <uint32_t NW, class CH = HaloUnchained>
+__global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
+    const uint16_t* __restrict__ ye, const uint16_t* __restrict__ ew,
+    const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
+    const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
+    uint32_t sh_ld, uint32_t sg_ld, int sig, const int32_t* __restrict__ sorted, uint32_t T) {
+    if (CH::on) r3dh_chain_wait();
+    gather_wide_body<NW>(ye, ew, inv, y, M, n, top_k, ye_ld, ew_ld, y_ld, sh, sg, sh_ld, sg_ld, sig, sorted, T);
+    if (CH::on) r3dh_chain_done();
 }
 
 /* ================================================================== the plugin entries */
@@ -488,7 +502,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
         constexpr uint32_t NW = 8;
         const unsigned gw =
             (unsigned)((n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
-        const int rc2 = R3DH_EMIT(s, (gather_wide_kernel<NW>),
+        const int rc2 = R3DH_EMIT(s, (r3dh_chain_flag() ? gather_wide_kernel<NW, r4dchain> : gather_wide_kernel<NW, HaloUnchained>),
                                   dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
                                   (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
                                   (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
