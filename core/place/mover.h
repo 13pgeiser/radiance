@@ -815,10 +815,11 @@ private:
      * without a second compute queue. */
     bool      mover_dma_ = false;
     int       device_ = -1;
+    RadEvent  wb_ = nullptr;           /* recorded at system scope: writes the L2 back for the engine */
     std::vector<RadCopySeg> dma_segs_;
     std::vector<int32_t>    dma_recs_;
-    int  dma_copy(const RadCopySeg* segs, const int32_t* recs, int n);
-    int  dma_batch(const RadCopySeg* segs, const int32_t* recs, int k);
+    int  dma_copy(const RadCopySeg* segs, const int32_t* recs, int n, bool reads_card);
+    int  dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, bool reads_card);
     int  dma_wait_on_stream();
     RadEvent  gate_ = nullptr;          /* recorded on compute, waited on by the mover stream */
     std::vector<RadCopySeg> stage_segs_;   /* stage_units' list, kept so a layer allocates nothing */

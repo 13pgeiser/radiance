@@ -111,6 +111,7 @@ Mover::~Mover() {
     for (RadEvent e : lead_) if (e) rad_event_destroy(e);
     for (RadEvent e : win_ev_) if (e) rad_event_destroy(e);
     if (gate_) rad_event_destroy(gate_);
+    if (wb_) rad_event_destroy(wb_);
     /* Only what this object allocated; a Pool reservation belongs to the Pool. */
     if (owns_memory_) {
         for (ClassPools& c : pools_) {
@@ -450,8 +451,10 @@ int Mover::bind_compute_stream(RadStream s, int device) {
     }
     if (mover_mode() == MoverMode::Dma && !mover_dma_) {
         mover_dma_ = device >= 0 && rad_xp_supported(device) != 0;
+        /* Not RAD_EVENT_LOCAL: its record releases at system scope. */
+        if (mover_dma_ && rad_event_create_as(&wb_, 0) < 0) mover_dma_ = false;
         if (mover_dma_)
-            RAD_INFO("mover: copies out of pinned host memory go to the DMA engine (RADIANCE_MOVER_SHARE=dma)");
+            RAD_INFO("mover: stage and swap copies go to the DMA engine (RADIANCE_MOVER_SHARE=dma)");
         else
             RAD_WARN("mover: RADIANCE_MOVER_SHARE=dma, but device %d has no prefetch DMA queue; "
                      "every copy runs on the compute stream", device);
@@ -627,7 +630,7 @@ int Mover::start_stage(int32_t unit, int64_t slab_slot) {
          * check above syncs the stream, which does not wait for the engine. */
         dev_page_invalidate(dst, us.bytes);
         const RadCopySeg seg{ src, dst, us.bytes };
-        RAD_TRY(dma_copy(&seg, &rec, 1));
+        RAD_TRY(dma_copy(&seg, &rec, 1, false));
     } else {
         RAD_TRY(rad_event_wait(mover_, gate_));
         dev_page_invalidate(dst, us.bytes);
@@ -2038,32 +2041,16 @@ void Mover::queue_move_copy(void* dst, const void* src, int64_t bytes, int rec) 
  * kernels. The list yields to the link's collectives, like the prefill stager's. */
 int Mover::flush_moves() {
     if (move_segs_.empty()) return RAD_OK;
-    /* Under dma, promotions (pinned pool to slab) go to the engine. Demotions and migrations read
-     * the slab, where a copy kernel's writes may still sit in the L2, and the engine reads memory
-     * past it: they stay on the stream. */
+    /* Under dma every swap copy goes to the engine. Demotions and migrations read the slab, where a
+     * copy kernel's writes may still sit in the L2: the batch writes it back first (dma_batch). */
     if (mover_dma_) {
-        dma_segs_.clear();
-        dma_recs_.clear();
-        size_t keep = 0;
-        for (size_t i = 0; i < move_segs_.size(); ++i) {
-            if (moves_[(size_t)move_recs_[i]].kind == Move::Kind::Promote) {
-                dma_segs_.push_back(move_segs_[i]);
-                dma_recs_.push_back(move_recs_[i]);
-            } else {
-                move_segs_[keep] = move_segs_[i];
-                move_recs_[keep] = move_recs_[i];
-                ++keep;
-            }
-        }
-        move_segs_.resize(keep);
-        move_recs_.resize(keep);
-        const int dr = dma_copy(dma_segs_.data(), dma_recs_.data(), (int)dma_segs_.size());
-        if (dr < 0) {
-            move_segs_.clear();
-            move_recs_.clear();
-            return dr;
-        }
-        if (move_segs_.empty()) return RAD_OK;
+        bool reads_card = false;
+        for (int32_t rec : move_recs_)
+            if (moves_[(size_t)rec].kind != Move::Kind::Promote) reads_card = true;
+        const int dr = dma_copy(move_segs_.data(), move_recs_.data(), (int)move_segs_.size(), reads_card);
+        move_segs_.clear();
+        move_recs_.clear();
+        return dr;
     }
     int rc = rad_memcpy_list_async(move_segs_.data(), (int)move_segs_.size(), RAD_COPY_YIELD,
                                    mover_);
@@ -2086,10 +2073,10 @@ int Mover::flush_moves() {
  * patch that arms every word its lists will clear, or a list could write its 0 before the 1. A
  * move the engine does not take (no ride spare, a tape recording, a full ring) is copied on the
  * compute stream and its event recorded there, as under RADIANCE_MOVER_SHARE=1. */
-int Mover::dma_copy(const RadCopySeg* segs, const int32_t* recs, int n) {
+int Mover::dma_copy(const RadCopySeg* segs, const int32_t* recs, int n, bool reads_card) {
     for (int at = 0; at < n; at += kWtabPatch) {
         const int k = std::min(n - at, kWtabPatch);
-        const int took = dma_batch(segs + at, recs + at, k);
+        const int took = dma_batch(segs + at, recs + at, k, reads_card);
         for (int i = took; i < k; ++i) {
             const RadCopySeg& c = segs[at + i];
             RAD_TRY(rad_memcpy_async(c.dst, c.src, c.bytes, compute_));
@@ -2100,7 +2087,7 @@ int Mover::dma_copy(const RadCopySeg* segs, const int32_t* recs, int n) {
 }
 
 /* How many moves from the front of the batch the engine took. */
-int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k) {
+int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, bool reads_card) {
     static std::atomic<bool> said{false};
     auto refuse = [&](const char* why) {
         if (!said.exchange(true))
@@ -2114,6 +2101,12 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k) {
             refuse("no completion word");
             return 0;
         }
+    /* The engine reads memory past the L2: a source on this card is written back first, by a
+     * system-scope release ahead of the patch the ride completes on. */
+    if (reads_card && rad_event_record(wb_, compute_) < 0) {
+        refuse("the L2 write-back failed");
+        return 0;
+    }
     void* mark = nullptr;
     if (rad_ride(compute_, &mark) < 0 || !mark) {
         refuse("another ride is pending on the compute stream");
@@ -2161,11 +2154,15 @@ int Mover::dma_wait_on_stream() {
 
 int Mover::retire(HeatEngine* heat) {
     RAD_TRY(flush_moves());
+    RadEvent landed = nullptr;   /* a swap copy that landed, for the acquire below */
     for (Move& m : moves_) {
         if (m.state != Move::State::Copying) continue;
         const int q = rad_event_query(m.ev);
         if (q < 0) return RAD_E_DEVICE;
         if (q == 0) continue;
+        if (m.kind == Move::Kind::Promote || m.kind == Move::Kind::Demote ||
+            m.kind == Move::Kind::Migrate)
+            landed = m.ev;
 
         --copying_[(size_t)m.unit];
         UnitState& us = unit_[(size_t)m.unit];
@@ -2254,6 +2251,12 @@ int Mover::retire(HeatEngine* heat) {
         republish(m.unit);
         m.state = Move::State::Published;
     }
+
+    /* Under dma a swap copy is republished above with no wait on the compute stream, and the engine
+     * wrote past the L2, which may still hold the bytes the destination had before. One wait on a
+     * landed copy's event (RAD_EVENT_ACQUIRE_SYSTEM, already signalled, so it does not hold the
+     * stream) acquires at system scope ahead of every kernel that reads the new addresses. */
+    if (mover_dma_ && landed) RAD_TRY(rad_event_wait(compute_, landed));
 
     /* Quarantine, as a separate pass. Kernels issued in earlier layers may still name the freed
      * slot. Re-recording the move's event on the compute stream is the barrier: when it signals,
