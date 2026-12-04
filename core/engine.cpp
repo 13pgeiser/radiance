@@ -2948,6 +2948,24 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     if (const int xs = xstats_open(); xs < 0) return xs;
 
+    /* R3D_T166: the routing handoff has four readers -- the heat engine, the prefill stager, the
+     * file stager and --expert-stats. With all four off (the shipped MoE serve: --placement
+     * all_vram) nobody reads a histogram, so Ctx::route_report can skip the report and its tape
+     * cut. Unset or 0: nothing here runs and the old path is untouched. */
+    static const bool t166 = [] { const char* p = std::getenv("R3D_T166"); return p && p[0] == '1'; }();
+    if (t166) {
+        for (auto& r : ranks_) {
+            const bool keep = r->heat.enabled() || r->stager.enabled() || r->fstager.enabled() ||
+                              xstats_ != nullptr;
+            r->ctx.set_route_keep(keep);
+            if (r->index == 0)
+                RAD_INFO("routing reports: %s (heat engine %s, prefill stager %s, file stager %s, "
+                         "--expert-stats %s)", keep ? "kept" : "off, nothing reads them",
+                         r->heat.enabled() ? "on" : "off", r->stager.enabled() ? "on" : "off",
+                         r->fstager.enabled() ? "on" : "off", xstats_ ? "on" : "off");
+        }
+    }
+
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);

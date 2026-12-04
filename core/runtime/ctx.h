@@ -327,6 +327,11 @@ public:
 
     /* ---------------------------------------------------------- routing (spec §5.5) */
     int route_report(int layer, const RadRouting* r);
+    /* R3D_T166: whether this context keeps the routing handoff. False only where the engine found
+     * no reader (heat engine, both stagers, --expert-stats); route_report then returns at once and
+     * the recorded pass gets no cut for it. True by default, so every other caller and every test
+     * keeps the old path. */
+    void set_route_keep(bool k) { route_keep_ = k; }
     /* Layer `layer`'s row of the card-side histogram, when it holds `n_expert` counts; null
      * otherwise. A report naming this row is taken in place (see rad_route_counts). */
     int32_t* route_counts(int layer, int64_t n_expert) const {
@@ -913,6 +918,7 @@ private:
 
     std::vector<RouteSlot> route_;
     int64_t                route_n_expert_ = 0;
+    bool                   route_keep_ = true;   /* R3D_T166: see set_route_keep */
     /* route_counts_device has said once that a layer's counts are a transient buffer. */
     mutable bool           route_transient_noted_ = false;
     /* A bank is one step's histograms for every layer: [kRouteBanks][n_layer][n_expert] in pinned

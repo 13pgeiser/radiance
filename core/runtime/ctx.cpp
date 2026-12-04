@@ -658,6 +658,11 @@ int Ctx::route_flush() {
 }
 
 int Ctx::route_report(int layer, const RadRouting* r) {
+    /* R3D_T166: where nothing reads the handoff (no heat engine, no stager, no --expert-stats),
+     * the report is host bookkeeping nobody asks for, and its tape cut is a stretch boundary the
+     * play pays for every step. Off only when the switch is set AND the engine found no reader. */
+    static const bool t166 = [] { const char* p = std::getenv("R3D_T166"); return p && p[0] == '1'; }();
+    if (t166 && !route_keep_) return RAD_OK;
     if (rec_ && r) {
         tape_cut();
         TapeStep st;
