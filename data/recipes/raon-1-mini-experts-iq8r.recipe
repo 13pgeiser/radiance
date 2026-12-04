@@ -1,0 +1,37 @@
+# raon-1-mini-experts-iq8r.recipe -- KRAFTON Raon-1-mini from its MXFP8 release, the routed
+# experts' gate|up and down projections at plain IQR (rotated int8), everything else as the
+# bf16 path stores it. Served by arch/raon1mini.
+#
+#   python3 tools/pad_tp.py <Raon-1-mini MXFP8 checkpoint> <padded> --moe-ffn 1152
+#   python3 tools/pad_verify.py <Raon-1-mini MXFP8 checkpoint> <padded>
+#   rad-convert <padded> --recipe data/recipes/raon-1-mini-experts-iq8r.recipe --max-spec 0 \
+#       -o raon-1-mini-experts-iq8r.rad
+#
+# The experts' down projection reads K in 128-column scale groups, and the release's 1088
+# columns tile none of them, so the checkpoint is padded first (tools/pad_tp.py --moe-ffn 1152:
+# zero rows of the experts' gate and up, zero columns of their down and of the wide shared
+# expert -- exact, the padded components compute 0 and down's zero columns read 0; the MXFP8
+# weight_scale_inv pair travels, and the checkpoint's moe_intermediate_size is rewritten to
+# 1152). pad_verify.py byte-checks the padded tree against the release before conversion.
+#
+# The rules: the routed experts' two declared projections quantised to rotated int8 -- codes in
+# -127..127 with a bf16 scale per (row, 128 of K), each 128 of K rotated by the unnormalised
+# Hadamard (`transform=fwht128`), round to nearest with a scale search -- served at i8a8h: the
+# grouped GEMM reads them against int8 codes of the experts' input the block's rotating
+# quantiser writes (had_quant_act_i8g, moe_gemm_q), and the gated product is quantised the same
+# way (gated_had_quant_i8g where a loaded library resolves it, the silu_mul +
+# had_quant_act_i8g chain otherwise). The input is the release's MXFP8 dequantised, which is
+# exact: an e4m3 code at an e8m0 (power-of-two) exponent is a bf16 number.
+#
+# Everything else keeps the checkpoint's own encoding, bf16 -- the trunk (attention, RDA/MLA,
+# mHC, norms, the router), the dense MLP, the shared expert and the embedding. The capped SiTU
+# stays on the bf16 plane the block's down projections read there; the routed experts' product
+# is plain SiLU at this container, whose codes feed the down GEMM. The fused mHC fn planes,
+# which the import rebuilds as f32 from the release's bf16, are cast back to the declared bf16
+# -- exact, the values are bf16 already.
+
+*blk.*.ffn_gate_up_exps.*.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_exps.*.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+*blk.*.hc_attn.fn                  cast dtype=bf16
+*blk.*.hc_ffn.fn                   cast dtype=bf16

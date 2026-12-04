@@ -14,15 +14,26 @@
  *   rad_block_mlp_q.h       MlpQ              the lead layer's dense SiTU MLP
  *   rad_block_moe_q.h       MoeQ              the 24 routed layers, sigmoid router, 1 shared
  *
- * This plugin serves the released checkpoint as a plain bf16 container, and (with the
- * raon-1-mini-trunk-iq8r recipe) with a rotated-int8 trunk: the RDA and MLA projections, the
- * dense and shared MLP linears read their trunk linears' encodings (LinearQ, encoding-driven)
- * and the shared activation planes carry the int8 pair only when the recipe quantises the trunk
- * (Geom::w_bf16 stays the default for the bf16 container). The routed experts stay as the
- * container stores them: MXFP8 in the release (the bf16 recipe casts them out -- exact, an e4m3
- * code at an e8m0 power-of-two scale is a bf16 number), bf16 in the iq8r-trunk recipe. The
- * capped SiTU is the bf16 plane only (GateQuant has no quantised form), so the dense, the shared
- * and the routed experts all keep the caps, their down projections reading the plane.
+ * This plugin serves the released checkpoint in three containers. As a plain bf16 container
+ * (the release's own numbers, the baseline the quantised containers are measured against): the
+ * bf16 recipe (data/recipes/raon-1-mini-bf16.recipe) casts the routed experts out of the
+ * release's MXFP8 -- exact, an e4m3 code at an e8m0 power-of-two scale is a bf16 number -- and
+ * every other tensor is already bf16; the linears read the bf16 planes (Geom::w_bf16). As the
+ * rotated-int8 TRUNK container (raon-1-mini-trunk-iq8r.recipe): the RDA and MLA projections and
+ * the dense and shared MLP linears read their trunk linears' encodings (LinearQ,
+ * encoding-driven) and the shared activation planes carry the int8 pair only when the recipe
+ * quantises the trunk; the routed experts stay bf16, and the capped SiTU is the bf16 plane only
+ * (GateQuant has no quantised form), so the dense, the shared and the routed experts all keep
+ * the caps, their down projections reading the plane. As the rotated-int8 EXPERTS container
+ * (raon-1-mini-experts-iq8r.recipe) the checkpoint is first padded to 1152 (tools/pad_tp.py
+ * --moe-ffn: zero rows of gate and up, zero columns of down -- exact, the padded components
+ * compute 0 and down's zero columns read 0), the release width 1088 tiling no 128-column scale
+ * group, and the experts' gate|up and down projections are stored rotated int8, served at
+ * i8a8h: the block quantises the experts' input (had_quant_act_i8g, into the wire's `hr` pair)
+ * and the gated product (gated_had_quant_i8g, into `eff`'s). The product must be plain SiLU
+ * there -- GateQuant has no quantised SiTU form, the codes feed the down GEMM -- so the caps
+ * (4.0 / 25.0) live where the product stays the bf16 plane: the lead layer's dense MLP and the
+ * shared expert, which keep them in every container, their down projections reading the plane.
  *
  * This file declares the buffers the blocks share, places the blocks and issues the step's
  * order. Declaration order is liveness (the buffer plan takes lifetimes from it) and the issue
@@ -277,6 +288,20 @@ static int buffers(RadBuilder* b, Model* m) {
     /* The routed experts' product pair, the bf16 plane (the capped SiTU lives there); the down
      * projection reads it. One row per routed expert, T * top_k rows a step. */
     RAD_ARCH_TRY(mw.eff.declare_qs(b, nm, g, "expert_ff", m->exp_ff, T * kTopK));
+    /* The IQR container's int8 pairs: declare_qs declares nothing under the bf16 trunk, so the
+     * block's producers write into the planes this declares -- the gated quantiser the product
+     * (gated_had_quant_i8g where a loaded library resolves it, the silu_mul + had_quant_act_i8g
+     * chain otherwise), its own had_quant_act_i8g the experts' input, from the norm's bf16 row.
+     * Declared only when the probe saw the rotated int8 experts; the bf16 container's wire is
+     * the one it always was. */
+    if (m->moe_src[1].cfg.expert_i8) {
+        mw.eff.q8 = decl_b(b, nm.f("expert_ff.q8"), RAD_I8, { T * kTopK, m->exp_ff });
+        mw.eff.s8 = decl_b(b, nm.f("expert_ff.s8"), RAD_F32, { T * kTopK, scale_groups(m->exp_ff) });
+        mw.eff.q8_fed = mw.eff.q8_rot = true;
+        mw.hr.q8 = decl_b(b, nm.f("moe_hr.q8"), RAD_I8, { T, kEmb });
+        mw.hr.s8 = decl_b(b, nm.f("moe_hr.s8"), RAD_F32, { T, scale_groups(kEmb) });
+        mw.hr.q8_fed = mw.hr.q8_rot = true;
+    }
     mw.edn = bfr("expert_down", T * kTopK, kEmb);
     mw.sgu = bf("shared_gate_up", 2 * m->sh_ff);
     mw.sff.x = bf("shared_ff", m->sh_ff);
@@ -421,6 +446,13 @@ static int layer(RadBuilder* b, Model* m, int l) {
         lay.dense.situ_up_cap = m->situ_up;
         RAD_ARCH_TRY(lay.dense.declare(b, nm, g, 0, m->dw, s, false, false));
     } else {
+        /* The routed experts' IQR arm rides the model's own geometry: it is unset here (the
+         * Geom default), so the block's norm writes the E4M3 pair it always did and the expert
+         * plane's E4M3 pair sits unused beside the i8 one. The i8 pairs are the wire's `hr` (the
+         * block's own had_quant_act_i8g over the norm's row) and `eff`'s codes, which the block's
+         * gated quantiser writes (gated_had_quant_i8g where a loaded library resolves it, the
+         * silu_mul + had_quant_act_i8g chain otherwise) -- declared by this file when the probe
+         * saw the rotated int8 experts. */
         RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m->mw, m->moe_src[l], false, false));
     }
     return RAD_OK;
@@ -449,7 +481,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         { "vocab_size", meta->n_vocab, kVocab },
         { "num_experts", cfg(meta, "num_experts", 0), kExperts },
         { "num_experts_per_token", cfg(meta, "num_experts_per_token", 0), kTopK },
-        { "moe_intermediate_size", cfg(meta, "moe_intermediate_size", 0), kExpFF },
         { "raon_mhc_streams", cfg(meta, "raon_mhc_streams", 0), kStreams },
         { "first_k_dense_replace", cfg(meta, "first_k_dense_replace", 0), 1 },
         { "moe_layer_freq", cfg(meta, "moe_layer_freq", 0), 1 },
@@ -465,6 +496,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     s.what, (long long)s.got, (long long)s.want);
             return RAD_E_UNSUPPORTED;
         }
+    /* The experts' intermediate: the release's 1088, or zero-padded up to a multiple of 128
+     * (tools/pad_tp.py --moe-ffn) for the routed experts' IQR container, whose down projection
+     * reads K in 128-column scale groups; the release width itself tiles none. What is served is
+     * the container's own width, probed from layer 1's down projections below. */
+    {
+        const int64_t moe_ff = cfg(meta, "moe_intermediate_size", 0);
+        if (moe_ff != kExpFF && (moe_ff < kExpFF || moe_ff % RAD_SCALE_GROUP)) {
+            fprintf(stderr, "radiance: raon1mini: the checkpoint's moe_intermediate_size is "
+                            "%lld; this plugin serves the Raon-1-mini geometry (1088), or that "
+                            "zero-padded to a multiple of 128 for the rotated int8 expert arm\n",
+                    (long long)moe_ff);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     if (ctx->max_spec > 31) {
         fprintf(stderr, "radiance: raon1mini: --num-speculative-tokens %d; the RDA verify pass "
                         "takes at most 32 rows a sequence\n",
@@ -507,12 +552,39 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The routed layers, probed before any buffer is sized (their encodings settle the planes).
      * The SiTU flags below are set when the container's format is known. */
     m.moe_src.resize(kLayers);
+    /* The experts' intermediate, read from layer 1's down projections before the first probe:
+     * a bf16 container reads no quantised scale grid, so the stored width is the served width
+     * (the raw release stores 1088, the IQR container the zero-padded one tools/pad_tp.py
+     * writes). The probe below checks the width against the container's scale grid, so seeding
+     * it with the release constant would refuse a padded container it is about to serve. The
+     * builder answers from the recipe at convert, the container at load; a synthetic builder
+     * with no model answers unknown and we keep the release width. */
+    {
+        auto lastdim = [&](const char* src) -> int64_t {
+            int64_t shp[RAD_MAX_RANK] = {};
+            RadEncoding enc{};
+            uint32_t rank = 0;
+            if (rad_weight_encoding(b, src, &enc, shp, &rank) != 0 || rank < 2) return 0;
+            return shp[rank - 1];
+        };
+        const int64_t cfg_ff = cfg(meta, "moe_intermediate_size", 0);
+        const MoeQ::Src s1 = moe_source(nm, 1);
+        m.exp_ff = lastdim(nm.ckpt("%s.%lld.%s.weight", s1.experts, (int64_t)0, s1.expert_down));
+        m.sh_ff = lastdim(nm.ckpt("%s.down_proj.weight", s1.shared));
+        /* The builder's tensor shapes win; a recipe-side builder answers none of them, and the
+         * config the checkpoint ships carries the padded width just as truthfully. */
+        if (!m.exp_ff) m.exp_ff = cfg_ff;
+        if (!m.sh_ff) m.sh_ff = cfg_ff;
+        if (!m.exp_ff) m.exp_ff = kExpFF;
+        if (!m.sh_ff) m.sh_ff = kExpFF;
+    }
     for (int l = 1; l < kLayers; ++l) {
         auto& s = m.moe_src[l];
         s = moe_source(nm, l);
         s.cfg.n_expert = s.cfg.n_expert_all = kExperts;
         s.cfg.top_k = kTopK;
-        s.cfg.n_ff_exp = s.cfg.n_ff_shared = kExpFF;
+        s.cfg.n_ff_exp = m.exp_ff;
+        s.cfg.n_ff_shared = m.sh_ff;
         s.cfg.rows = g.max_tok;
         s.cfg.sigmoid_router = 1;
         /* The shared expert is ungated (the oracle's forward: `out = out + shared(flat)`):
@@ -526,36 +598,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         s.cfg.router_fuse = 1;
         RAD_ARCH_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     }
-    /* The experts' intermediate, read from layer 1's down projections after the names are
-     * mapped: a bf16 container reads no quantised scale grid, so the stored width is the served
-     * width (the raw release stores 1088). The builder answers from the recipe at convert, the
-     * container at load; a synthetic builder with no model answers unknown and we keep the
-     * release width. */
-    {
-        auto lastdim = [&](const char* src) -> int64_t {
-            int64_t shp[RAD_MAX_RANK] = {};
-            RadEncoding enc{};
-            uint32_t rank = 0;
-            if (rad_weight_encoding(b, src, &enc, shp, &rank) != 0 || rank < 2) return 0;
-            return shp[rank - 1];
-        };
-        const MoeQ::Src& s1 = m.moe_src[1];
-        m.exp_ff = lastdim(nm.ckpt("%s.%lld.%s.weight", s1.experts, (int64_t)0, s1.expert_down));
-        m.sh_ff = lastdim(nm.ckpt("%s.down_proj.weight", s1.shared));
-        /* The builder's tensor shapes win; a recipe-side builder answers none of them, and the
-         * config the checkpoint ships carries the padded width just as truthfully. */
-        if (!m.exp_ff) m.exp_ff = cfg(meta, "moe_intermediate_size", 0);
-        if (!m.sh_ff) m.sh_ff = cfg(meta, "moe_intermediate_size", 0);
-        if (!m.exp_ff) m.exp_ff = kExpFF;
-        if (!m.sh_ff) m.sh_ff = kExpFF;
-        for (int l = 1; l < kLayers; ++l) {
-            m.moe_src[(size_t)l].cfg.n_ff_exp = m.exp_ff;
-            m.moe_src[(size_t)l].cfg.n_ff_shared = m.sh_ff;
-        }
-    }
     /* The capped SiTU lives on the bf16 plane the down GEMM reads (GateQuant has no quantised
      * form): the routed experts keep the caps where their container stores them wide (the bf16
-     * arm), and the shared expert keeps them in every container (MoeQ's `shared_situ`). */
+     * arm), and run plain SiLU at the IQR container, whose product is the down GEMM's rotated
+     * codes. The shared expert keeps the caps in every container (MoeQ's `shared_situ`). */
     for (int l = 1; l < kLayers; ++l) {
         MoeQ::Config& c = m.moe_src[(size_t)l].cfg;
         c.situ = (c.expert_bf16 || c.expert_ggml) ? 1 : 0;

@@ -17182,3 +17182,57 @@ TEST(raon1mini_serves_a_quantised_mla) {
     RadBuildCtx ctx = build_ctx();
     CHECK_OK(raon1mini::declare(&b, &meta, &ctx));
 }
+
+/* data/recipes/raon-1-mini-experts-iq8r.recipe's encodings: the routed experts' gate|up and down
+ * projections rotated int8 at a bf16 scale per (row, 128 of K), the trunk, the dense MLP and the
+ * shared expert plain bf16 as the checkpoint stores them. The experts' width is the container's
+ * own: the release's 1088 zero-padded to a multiple of 128 (tools/pad_tp.py --moe-ffn), which the
+ * builder answers from layer 1's down projections -- the release's own width tiles no scale
+ * group, so the unpadded container keeps it. */
+TEST(raon1mini_serves_the_routed_experts_at_rotated_int8) {
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8.transform, "fwht128");
+    b.encs = { { "ffn_gate_up_exps", i8 },  /* the declared per-expert names */
+               { "ffn_down_exps", i8 },
+               { "moe.experts", i8 },       /* the checkpoint names: layer 1's down's width */
+               { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    const auto& m = *raon1mini::models[0];
+    const auto& moe = m.layers[1].moe;
+    CHECK_EQ(moe.c.expert_i8, 1);
+    CHECK_EQ(moe.c.expert_bf16, 0);
+    CHECK_EQ(moe.c.n_ff_exp, 1152);     /* the container's padded width, served */
+    CHECK_EQ(moe.c.n_ff_shared, 1088);  /* the shared expert is unpadded */
+    /* The capped SiTU stays where the product is bf16: the shared expert keeps it in every
+     * container, the routed experts run plain SiLU into their rotated codes. */
+    CHECK_EQ(moe.c.situ, 0);
+    CHECK_EQ(moe.c.shared_situ, 1);
+    /* The experts' input and the gated product's rotated codes, one pair shared by the layers. */
+    const rad_buf hq = (rad_buf)buf_named(b, "moe_hr.q8");
+    const rad_buf fq = (rad_buf)buf_named(b, "expert_ff.q8");
+    REQUIRE(hq != 0);
+    REQUIRE(fq != 0);
+    int gu = 0, dn = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(&o, "a_group"), (int)128);
+        const bool token = pstr(&o, "a_order") == "token";
+        CHECK(in(o.reads, token ? hq : fq));
+        (token ? gu : dn) += 1;
+    }
+    CHECK_EQ(gu, 24);
+    CHECK_EQ(dn, 24);
+    /* The routed arm's input, the block's own rotated quantiser over the norm's row; and the
+     * gated product, fused in the fake (gated_had_quant_i8g; the silu_mul + had_quant_act_i8g
+     * chain where a loaded library leaves it). One each, a layer. */
+    CHECK_EQ(count_op(b, "had_quant_act_i8g"), 24);
+    CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 24);
+    /* The shared expert's product stays bf16 behind its capped SiTU: one situ_mul a layer, plus
+     * the dense one. */
+    CHECK_EQ(count_op(b, "situ_mul"), 25);
+}

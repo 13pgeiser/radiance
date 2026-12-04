@@ -10,18 +10,15 @@
 # exactly a bf16 number -- the cast moves the value to a wider exponent field and rounds nothing
 # -- and every other tensor is already bf16, copied as it is.
 #
-# The rules: the three routed-expert families cast out of MXFP8, and the fused mHC fn planes,
-# which the import rebuilds as f32 from the release's bf16, back to the declared bf16 at
-# nearest even -- exact, the values are bf16 already. Everything else keeps the checkpoint's
-# own encoding: a weight no rule matches is copied as it is. bf16 reads no scale grid, so no
-# rule carries a group.
+# The rules: the routed experts' two declared projections cast out of MXFP8 -- the plugin
+# declares them as the stacked gate|up and the down, one name a checkpoint expert -- and the
+# fused mHC fn planes, which the import rebuilds as f32 from the release's bf16, back to the
+# declared bf16 at nearest even -- exact, the values are bf16 already. Everything else keeps the
+# checkpoint's own encoding: a weight no rule matches is copied as it is. bf16 reads no scale
+# grid, so no rule carries a group.
 
-*blk.*.ffn_gate_exps.weight          cast dtype=bf16
-*blk.*.ffn_up_exps.weight            cast dtype=bf16
-*blk.*.ffn_down_exps.weight          cast dtype=bf16
-*blk.*.ffn_gate_exps.*.weight        cast dtype=bf16
-*blk.*.ffn_up_exps.*.weight          cast dtype=bf16
-*blk.*.ffn_down_exps.*.weight        cast dtype=bf16
+*blk.*.ffn_gate_up_exps.*.weight   cast dtype=bf16
+*blk.*.ffn_down_exps.*.weight      cast dtype=bf16
 
 *blk.*.hc_attn_fn.weight             cast dtype=bf16
 *blk.*.hc_ffn_fn.weight              cast dtype=bf16
