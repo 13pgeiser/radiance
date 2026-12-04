@@ -176,11 +176,11 @@ void vocab_case(const RadKernelInfo& row, RadStream stream, int M) {
                 throw std::runtime_error("logits_gemm_vocab_iqr mismatch");
             }
         }
-    if (M == 1) {
+    if (M <= 4) {
         double maxerr = 0.0;
         for (int v = 0; v < V; ++v)
             maxerr = std::max(maxerr, std::fabs(double(logits[(size_t)v]) - ref[(size_t)v]));
-        std::fprintf(stderr, "vocab M=1 max|got-ref|/rms = %.3g\n", maxerr / rms);
+        std::fprintf(stderr, "vocab M=%d max|got-ref|/rms = %.3g\n", M, maxerr / rms);
     }
 }
 
@@ -266,8 +266,10 @@ int main(int argc, char** argv) try {
         embed_case(row, queue.stream, 64, 128, 1.0f);
         std::printf("passed 3 embed_lookup_iqr cases on %s\n", props.name);
         vocab_case(vrow, queue.stream, 1);
+        vocab_case(vrow, queue.stream, 2);
+        vocab_case(vrow, queue.stream, 4);
         vocab_case(vrow, queue.stream, 40);
-        std::printf("passed 2 logits_gemm_vocab_iqr cases on %s\n", props.name);
+        std::printf("passed 4 logits_gemm_vocab_iqr cases on %s\n", props.name);
         return 0;
     }
     std::fprintf(stderr, "skipped: no visible gfx1100 device\n");

@@ -450,6 +450,112 @@ void vocab_gemv_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __re
     }
 }
 
+/* ---- 2 to 4 tokens: the one-token GEMV above with MT activation columns a lane (43b's note,
+ * iqr_gemv_kernel's MT). The decoded weight unit is shared by every column, so the weight
+ * traffic is the one-token kernel's and only the dots multiply. */
+template <class F, uint32_t MT>
+__device__ __forceinline__ void vocab_gemv_mt(const Head& h, const Cls& cl, uint32_t bx,
+                                             const int8_t* __restrict__ XH, const int8_t* __restrict__ XL,
+                                             const float* __restrict__ XS, float* __restrict__ out,
+                                             uint32_t c_ld, uint32_t nb) {
+    using D = HeadDec<F::B>;
+    constexpr uint32_t B = F::B, L = 16, CB = 16u * B, ND = D::ND;
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t wrow0 = bx * kMW * 16u + wave * 16u;
+    if (wrow0 >= cl.N) return;                       /* no block barrier below */
+    const uint32_t arow = wrow0 / 16u, nkb = h.nkb, K = nkb * kBlock;
+    Ctx c{};
+    c.W = cl.W; c.S = cl.S; c.N = cl.N; c.nkb = nkb; c.run_tiles = 256u / 16u;
+    constexpr Form fm{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+    const uint32_t* const ab = (const uint32_t*)(c.W + aux_off(fm, c.N, (int64_t)nkb * kBlock));
+    const uint32_t mA = ab[0], mB = ab[1];
+    float acc[16][MT];
+#pragma unroll
+    for (uint32_t q = 0; q < 16; ++q)
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) acc[q][m] = 0.0f;
+    typename D::Raw cur = D::fetch(c.W, nkb, arow, 0, lane, true), nxt;
+    for (uint32_t kb = 0; kb < nkb; ++kb) {
+        if (kb + 1u < nkb) nxt = D::fetch(c.W, nkb, arow, kb + 1u, lane, true);
+        const float fs = fold_f32<F>(c, wrow0, kb);
+        uint32_t xhe[MT][4], xle[MT][4];
+        int bh[MT], bl[MT];
+        float ws[MT];
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) {
+            const uint32_t tj = m < nb ? m : nb - 1u;   /* a column past the pass reads its last token */
+            const uint32_t xh = *(const uint32_t*)(XH + (size_t)tj * K + kb * kBlock + 4u * lane);
+            const uint32_t xl = *(const uint32_t*)(XL + (size_t)tj * K + kb * kBlock + 4u * lane);
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e) {
+                xhe[m][e] = __builtin_amdgcn_perm(0u, xh, e * 0x01010101u);
+                xle[m][e] = __builtin_amdgcn_perm(0u, xl, e * 0x01010101u);
+            }
+            bh[m] = -__builtin_amdgcn_sudot4(true, (int)xh, false, 0x7E7E7E7E, 0, false);
+            bl[m] = -__builtin_amdgcn_sudot4(true, (int)xl, false, 0x7E7E7E7E, 0, false);
+            ws[m] = fs * XS[(size_t)tj * nkb + kb];
+        }
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) {
+            uint32_t hh[4];
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e) {
+                const uint32_t pos = e * CB + q * B, own = CB - q * B;
+                const uint32_t st = L <= own ? field<ND>(cur.d, pos, L)
+                                             : field<ND>(cur.d, pos, own) |
+                                                   ((cur.p[e] >> ((e * CB) & 31u)) & ((1u << (L - own)) - 1u)) << own;
+                hh[e] = (__umul24(st, mA) + mB) & 0x3F3F3F3Fu;
+            }
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) {
+                int dh = bh[m], dl = bl[m];
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) {
+                    dh = __builtin_amdgcn_sudot4(false, (int)hh[e], true, (int)xhe[m][e], dh, false);
+                    dl = __builtin_amdgcn_sudot4(false, (int)hh[e], true, (int)xle[m][e], dl, false);
+                }
+                acc[q][m] = fmaf((float)((dh << 7) + dl), ws[m], acc[q][m]);
+            }
+        }
+        cur = nxt;
+    }
+    float rv[MT];
+#pragma unroll
+    for (uint32_t m = 0; m < MT; ++m) {
+        float a16[16];
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) a16[q] = acc[q][m];
+        rv[m] = red16(a16, lane);        /* lane l < 16: the wave's sum of acc[red16_row(l)][m] */
+    }
+    if (lane < 16u) {
+        const uint32_t row = wrow0 + 15u - red16_row(lane);   /* decoded row q is tile row 15 - q */
+        const size_t o = (size_t)(cl.row0 + row) * c_ld;
+        const float rs = ((const float*)cl.S)[row];
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m)
+            if (m < nb) out[o + m] = rv[m] * rs;
+    }
+}
+
+/* One kernel symbol a rung, the bit width chosen inside as in vocab_gemv_kernel. */
+template <uint32_t MT>
+__global__ __launch_bounds__(kMW * kWave)
+void vocab_gemv_mt_kernel(Head h, const int8_t* __restrict__ XH, const int8_t* __restrict__ XL,
+                          const float* __restrict__ XS, float* __restrict__ out, uint32_t c_ld,
+                          uint32_t nb) {
+    Cls cl = h.c[0];
+#pragma unroll
+    for (uint32_t i = 1; i < kMaxClass; ++i)
+        if (i < h.n && blockIdx.x >= h.c[i].blk0) cl = h.c[i];
+    const uint32_t bx = blockIdx.x - cl.blk0;
+    switch (cl.bits) {
+#define R3DH_VOCAB_MCASE(b) case b: vocab_gemv_mt<VF<b>, MT>(h, cl, bx, XH, XL, XS, out, c_ld, nb); break;
+        R3DH_VOCAB_BITS(R3DH_VOCAB_MCASE)
+#undef R3DH_VOCAB_MCASE
+        default: break;
+    }
+}
+
 struct Operands {
     const RadTensor* x = nullptr;
     const RadTensor* y = nullptr;
@@ -582,8 +688,12 @@ extern "C" int r3dh_rad_logits_gemm_vocab(const RadArgs* a, RadStream s) {
         const uint32_t ld = stage ? mp : (uint32_t)c_ld;
         int e;
         static const bool pin_off = [] { const char* p = std::getenv("R3DH_VOCAB_GEMV"); return p && p[0] == '0'; }();
+        static const bool t124 = [] { const char* p = std::getenv("R3D_T124"); return p && p[0] && p[0] != '0'; }();
         if (nb == 1u && stage && !pin_off) {
             e = R3DH_EMIT(s, vocab_gemv_kernel, grid, dim3(kMW * kWave), 0, h, ph, pl, ps, po, ld);
+        } else if (t124 && !pin_off && stage && nb == 2u) {
+            /* MT=4 spills (256 VGPR, 28 spilled), so only the 2-token rung is served; nb 3..16 stay on the tile. */
+            e = R3DH_EMIT(s, (vocab_gemv_mt_kernel<2u>), grid, dim3(kMW * kWave), 0, h, ph, pl, ps, po, ld, nb);
         } else {
 #define R3DH_VOCAB_GO(nt_, st_)                                                                   \
         e = R3DH_EMIT(s, (vocab_tile_kernel<nt_, kMW, st_>), grid, dim3(kMW * kWave), 0, h, ph, pl, \
