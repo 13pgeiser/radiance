@@ -209,8 +209,8 @@ struct MoeQ {
         int     swiglu_quant = 0;
         /* A shared arm without its sigmoid gate: the gate plane is filled with 1. */
         int     shared_ungated = 0;
-        /* At TP1 the caller may fill the ungated arm's ones plane once for the whole step,
-         * rather than each layer/pass filling the same plane again. */
+        /* The caller may fill the ungated arm's ones plane once for the whole step, rather than
+         * each layer/pass filling the same plane again. */
         int     shared_one_external = 0;
         /* Add the already-rounded routed and shared BF16 outputs in FP32, then round to BF16.
          * At TP1 the ungated gather preserves both roundings; TP>1 reduces each arm separately
@@ -546,6 +546,13 @@ struct MoeQ {
     /* A consumer that takes this block's exact all-reduce on every step of at most this many
      * rows, whatever the world (deepseek41's three-rank fused collapse); 0: none. */
     int64_t ar_out_rows = 0;
+    /* Above 0: on a step of at most this many rows the shared arm's first stage and the caller's
+     * Beside work are issued behind the router's projection, ahead of its selection, instead of
+     * behind the routed gate_up. For a routed gate_up that fills the card on its own (the coded
+     * experts at decode), where that work only queued behind it while the router's small
+     * launches left the card idle. The same ops on the same operands, in another order; only
+     * with the separate sigmoid router. 0 (every other caller): the order pass() describes. */
+    int64_t sh_router_rows = 0;
 
     /* Reads the stored expert format from layer `l`'s first expert's gate_up encoding into `cfg`
      * (expert_w4, expert_rot, ...). That name map is declared here and skipped by declare(). Called
@@ -831,7 +838,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                          src.shared)) return RAD_E_INVAL;
     const bool shared = c.n_ff_shared > 0 && (src.shared || src.shared_mlp_gate);
     if (shared && c.shared_ungated && src.shared_gate) return RAD_E_INVAL;
-    if (c.shared_one_external && (!shared || !c.shared_ungated || !w.sgate || g.world != 1))
+    if (c.shared_one_external && (!shared || !c.shared_ungated || !w.sgate))
         return RAD_E_INVAL;
     if (c.shared_fp32_combine && (!shared || !w.moe || std::strcmp(g.dtype, "bf16"))) {
         fprintf(stderr, "radiance: layer %d requests an FP32 shared/routed combine without its "
@@ -1941,8 +1948,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                               bool gate_done) const {
     /* `gate_done`: the fused router already wrote this pass's gate. A separate FP32 combine
-     * reads no ones plane. At TP1 an ungated folded gather does, unless the caller prepared the
-     * whole step's ones plane once (shared_one_external). */
+     * reads no ones plane. An ungated folded gather does, unless the caller prepared the whole
+     * step's ones plane once (shared_one_external). */
     if (!gate_done && c.shared_ungated) {
         if (gfold && !c.shared_one_external)
             RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.sgate, r0, rows, 1));
@@ -2002,6 +2009,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+    const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sfused &&
+                           !(glm_router.masked() && vl_mask_);
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -2013,7 +2022,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     } else if (c.sigmoid_router) {
         if (glm_router.masked() && vl_mask_)
             glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask_ + r0, RAD_I32, rows));
-        else
+        else if (sh_router) {
+            glm_router.project(c_, r0, rows, r0);
+            shared_up(c_, T, r0, rows);
+            if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
+            glm_router.select(c_, rows, r0);
+        } else
             glm_router.step(c_, r0, rows, r0);
     } else if (c.ext_router) {
         /* the caller wrote ids and ew for the whole step */
@@ -2068,7 +2082,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* The routed GEMMs' `split` (split_tok), on a pass that is the whole step. */
     const bool split_on = split_tok && r0 == 0 && rows == T;
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
-    if (sh_first)
+    if (sh_first && !sh_router)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
@@ -2101,10 +2115,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             brows(w.egu, rows * k), sp };
         rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     }
-    if (shared && !sh_first)
+    if (shared && !sh_first && !sh_router)
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
-    if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
+    if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
     gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of

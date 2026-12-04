@@ -400,6 +400,9 @@ struct IqrQOp {
     int64_t K  = 0;
 };
 
+/* RADIANCE_DS41_STEP_TRIM's bits (Model::trim). */
+enum { kTrimShRouter = 1, kTrimRouteTable = 2, kTrimOnes = 4 };
+
 struct Model {
     Names nm{};
     Geom g{};
@@ -478,6 +481,12 @@ struct Model {
      * (ar_pcn_world). Unset, the program at every world is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
     bool ar_pcn3 = false;
+    /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
+     * which changes a byte of the output. Unset or 0, the program is the stock one.
+     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
+    int trim = 0;
+    /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
+    rad_op shared_one = 0;
 };
 static std::unique_ptr<Model> models[MAX_RANKS];
 /* A sizing declare's model (RadBuildCtx::shape_probe): the core declares again at smaller step sizes
@@ -1055,14 +1064,24 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, c.top_k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, c.top_k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { c.n_expert + 1 });
-    /* Persistent, not transient: the routing counts are what the file stager reads at each routed
-     * layer's first expert op (Ctx::route_counts_device), and a transient buffer moves with the
-     * arena level and shares its bytes by liveness (no declared op reads it after the experts), so
-     * the core refuses it and the stager reads every routed layer's file-tier experts whole on
-     * every step -- on DeepSeek-V4.1 IQ3_XXS at tp 2 the whole 48.7 GiB a rank on disk per decode
-     * step instead of the experts the step routes. One buffer every layer's router rewrites, read
-     * at each layer's trigger in stream order, as glm5next shares its own. */
-    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
+    if ((m.trim & kTrimRouteTable) && !m.dsp.on) {
+        /* The model's routing table (rad_route_table): each layer's router writes its own row at
+         * the model's expert count, so its report copies nothing. Not with the drafter, whose
+         * stages report as layers past the trunk from a wire of their own. */
+        mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_layer, c.n_expert },
+                         RAD_BUF_PERSIST);
+        DS_TRY(rad_route_table(b, mw.ecnt));
+        mw.ecnt_pitch = c.n_expert;
+    } else {
+        /* Persistent, not transient: the routing counts are what the file stager reads at each routed
+         * layer's first expert op (Ctx::route_counts_device), and a transient buffer moves with the
+         * arena level and shares its bytes by liveness (no declared op reads it after the experts), so
+         * the core refuses it and the stager reads every routed layer's file-tier experts whole on
+         * every step -- on DeepSeek-V4.1 IQ3_XXS at tp 2 the whole 48.7 GiB a rank on disk per decode
+         * step instead of the experts the step routes. One buffer every layer's router rewrites, read
+         * at each layer's trigger in stream order, as glm5next shares its own. */
+        mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
+    }
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
     mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * c.n_ff });
     mw.eff.x = bf("expert_ff", { T * c.top_k, c.n_ff });
@@ -1577,9 +1596,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
+    s.cfg.shared_one_external = m.shared_one != 0;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
+    /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
+     * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
+     * row cap is the decode bound here too. */
+    if (m.trim & kTrimShRouter) L.moe.sh_router_rows = kArPcnMaxRows;
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
     return RAD_OK;
 }
@@ -2120,6 +2144,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
@@ -2203,6 +2228,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.pre1 = op(b, "fill", { RAD_RANGE("M", 1, T), RAD_INT("n", 1), RAD_STR("dtype", "f32"),
                              RAD_F64("value", 1.0) },
                 {}, {}, { m.pre_f });
+    /* Every layer's shared arm reads the same ones plane and nothing else writes it, so one
+     * fill serves the step (MoeQ::Config::shared_one_external). A rank without shared width has
+     * no arm. */
+    if ((m.trim & kTrimOnes) && g.n_ff > 0)
+        m.shared_one = op(b, "fill", { RAD_RANGE("M", 1, T), RAD_INT("n", 1),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("value", 1.0) },
+                          {}, {}, { m.mw.sgate });
     m.rope_a = op(b, "rope_table",
                   { RAD_RANGE("M", 1, T), RAD_INT("rot", c.rope), RAD_F64("theta", c.theta),
                     RAD_F64("scale", 1.0), RAD_STR("dtype", "f32") },
@@ -2531,6 +2563,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.expand, T, brows(m.xcol, T), bcol(m.h0, i * D, D, T));
     RAD_ISSUE_N(x, m.pre0, T, brows(m.pre_f, T));
     RAD_ISSUE_N(x, m.pre1, T, bcol(m.pre_f, 0, 1, T));
+    if (m.shared_one) RAD_ISSUE_N(x, m.shared_one, T, brows(m.mw.sgate, T));
     RAD_ISSUE_N(x, m.rope_a, T, pos, brows(m.cs_a, g.max_ctx));
     RAD_ISSUE_N(x, m.rope_b_step, T, pos, brows(m.cs_b, g.max_ctx));
     if (m.tok_map)
