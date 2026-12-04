@@ -9486,12 +9486,16 @@ TEST(parcel_asymmetric_tp1_to_tp2_slicing_and_conv_padding) {
         CHECK(!pre.can_slice_to(dec3));
     }
 
-    /* Same-TP layout mismatch in per-rank paged sharding must be refused safely. */
+    /* General M -> N slicing handles permuted rank offsets when fully covered, while rejecting
+     * uncovered head intervals or inconsistent replicated flags safely. */
     {
         ParcelLayout dec_same_a = dec;
         ParcelLayout dec_same_b = dec;
         dec_same_b.paged_groups[0].rank_layer_off = { 32, 0 };
-        CHECK(!dec_same_a.can_slice_to(dec_same_b));
+        CHECK(dec_same_a.can_slice_to(dec_same_b));
+        ParcelLayout dec_gap = dec;
+        dec_gap.paged_groups[0].rank_layer_off = { 0, 0 };
+        CHECK(!dec_gap.can_slice_to(dec_same_a));
         dec_same_b = dec;
         dec_same_b.paged_groups[0].replicated = true;
         CHECK(!dec_same_a.can_slice_to(dec_same_b));
@@ -9799,6 +9803,7 @@ TEST(p2p_snapshot_ring_and_sliced_save_restore) {
     pre.block_tokens = 16;
     pre.snap_bytes = pre_snap_b;
     pre.rank_ck_off = { 0 };
+    pre.rank_ck_bytes = { pre_snap_b };
     pre.sig = 0x11;
     pre.base_sig = 0x22;
     pre.container_sig = 0x33;
@@ -9827,9 +9832,11 @@ TEST(p2p_snapshot_ring_and_sliced_save_restore) {
     dec.tp = 2;
     dec.snap_bytes = 2 * dec_rk_b;
     dec.rank_ck_off = { 0, dec_rk_b };
+    dec.rank_ck_bytes = { dec_rk_b, dec_rk_b };
     dec.snap_groups[0].rank_off = { 0, 0 };
     dec.snap_groups[0].rank_layer_bytes = { dec_lin_lb, dec_lin_lb };
     dec.snap_groups[1].conv_slots = 5;
+    dec.snap_groups[1].total_layer_bytes = 2 * dec_conv_lb;
     dec.snap_groups[1].conv_parts = { 2, 2, 4 };
     dec.snap_groups[1].rank_off = { 2 * dec_lin_lb, 2 * dec_lin_lb };
     dec.snap_groups[1].rank_layer_bytes = { dec_conv_lb, dec_conv_lb };
@@ -9905,4 +9912,124 @@ TEST(p2p_snapshot_ring_and_sliced_save_restore) {
     CHECK_EQ(wakes, 2);
     p2p->remove_wake(wid);
     rad_stream_destroy(st);
+}
+
+TEST(parcel_general_m_to_n_heterogeneous_tp_slicing) {
+    /* Verify arbitrary M -> N heterogeneous TP slicing:
+     *   - TP=2 -> TP=3 (uneven 4-head split [2, 2] -> [2, 1, 1] with explicit rank_layer_off)
+     *   - TP=3 -> TP=2 (reverse direction: [2, 1, 1] -> [2, 2])
+     *   - TP=2 -> TP=4 (2 -> 4 expansion with multi-part [Q=4, K=4, V=8] conv + conv_slots 3 -> 5)
+     *   - Undeclared uneven RAD_KV_LINEAR without rank_layer_off is still safely refused. */
+    auto make_layout = [](int32_t tp, const std::vector<int64_t>& head_counts,
+                          const std::vector<int64_t>& head_offs,
+                          const std::vector<std::vector<int64_t>>& conv_parts,
+                          int64_t conv_slots, bool set_lin_offs) {
+        ParcelLayout L;
+        L.tp = tp;
+        L.slot_bytes = 512;
+        L.block_tokens = 16;
+        L.sig = (uint64_t)(0x1000 + tp * 17 + conv_slots);
+        L.base_sig = 0xCAFEBABEull;
+        L.container_sig = 0x1111ull;
+
+        /* Paged group: 2 layers, 4 global heads, 16 B/head = 64 B total/layer */
+        ParcelLayout::PagedGroup pg;
+        pg.n_layers = 2;
+        pg.block_size = 16;
+        pg.per_head_bytes = 16;
+        pg.total_layer_bytes = 64;
+        pg.rank_group_off.assign((size_t)tp, 0);
+        pg.rank_host_off.assign((size_t)tp, 0);
+        pg.rank_layer_off.resize((size_t)tp);
+        pg.rank_layer_bytes.resize((size_t)tp);
+        for (int32_t r = 0; r < tp; ++r) {
+            pg.rank_layer_off[(size_t)r] = head_offs[(size_t)r] * 16;
+            pg.rank_layer_bytes[(size_t)r] = head_counts[(size_t)r] * 16;
+        }
+        L.paged_groups.push_back(pg);
+
+        /* Linear snap group: 2 layers, 4 global heads, 8 B/head = 32 B total/layer */
+        ParcelLayout::SnapGroup lg;
+        lg.kind = RAD_KV_LINEAR;
+        lg.n_layers = 2;
+        lg.total_layer_bytes = 32;
+        lg.rank_off.assign((size_t)tp, 0);
+        lg.rank_layer_bytes.resize((size_t)tp);
+        if (set_lin_offs) lg.rank_layer_off.resize((size_t)tp);
+        for (int32_t r = 0; r < tp; ++r) {
+            lg.rank_layer_bytes[(size_t)r] = head_counts[(size_t)r] * 8;
+            if (set_lin_offs) lg.rank_layer_off[(size_t)r] = head_offs[(size_t)r] * 8;
+        }
+
+        /* Conv snap group: 2 layers, total [Q=4, K=4, V=8] = 16 ch, elem=4 B */
+        const int64_t cb = conv_slots * 4;
+        ParcelLayout::SnapGroup cg;
+        cg.kind = RAD_KV_CONV;
+        cg.n_layers = 2;
+        cg.conv_width = 4;
+        cg.conv_slots = conv_slots;
+        cg.elem_bytes = 4;
+        cg.total_layer_bytes = 16 * cb;
+        cg.rank_conv_parts = conv_parts;
+        cg.rank_off.resize((size_t)tp);
+        cg.rank_layer_bytes.resize((size_t)tp);
+
+        L.rank_ck_off.resize((size_t)tp);
+        L.rank_ck_bytes.resize((size_t)tp);
+        int64_t ck_off = 0;
+        for (int32_t r = 0; r < tp; ++r) {
+            int64_t rch = 0;
+            for (int64_t c : conv_parts[(size_t)r]) rch += c;
+            cg.rank_layer_bytes[(size_t)r] = rch * cb;
+            cg.rank_off[(size_t)r] = 2 * lg.rank_layer_bytes[(size_t)r];
+            L.rank_ck_off[(size_t)r] = ck_off;
+            L.rank_ck_bytes[(size_t)r] = 2 * lg.rank_layer_bytes[(size_t)r] + 2 * cg.rank_layer_bytes[(size_t)r];
+            ck_off += L.rank_ck_bytes[(size_t)r];
+        }
+        L.snap_bytes = ck_off;
+        L.snap_groups.push_back(lg);
+        L.snap_groups.push_back(cg);
+        return L;
+    };
+
+    const ParcelLayout tp1 = make_layout(1, {4}, {0}, {{4, 4, 8}}, 3, true);
+    const ParcelLayout tp2 = make_layout(2, {2, 2}, {0, 2}, {{2, 2, 4}, {2, 2, 4}}, 3, true);
+    const ParcelLayout tp3 = make_layout(3, {2, 1, 1}, {0, 2, 3}, {{2, 2, 4}, {1, 1, 2}, {1, 1, 2}}, 5, true);
+    const ParcelLayout tp4 = make_layout(4, {1, 1, 1, 1}, {0, 1, 2, 3}, {{1, 1, 2}, {1, 1, 2}, {1, 1, 2}, {1, 1, 2}}, 5, true);
+    const ParcelLayout tp3_no_offs = make_layout(3, {2, 1, 1}, {0, 2, 3}, {{2, 2, 4}, {1, 1, 2}, {1, 1, 2}}, 5, false);
+
+    CHECK(tp2.can_slice_to(tp3));
+    CHECK(tp3.can_slice_to(tp4));
+    CHECK(tp2.can_slice_to(tp4));
+    CHECK(tp1.can_slice_to(tp3));
+    /* Reverse direction (conv_slots 5 -> 3 refused, 3 -> 3 accepted). */
+    CHECK(!tp3.can_slice_to(tp2));
+    const ParcelLayout tp3_s3 = make_layout(3, {2, 1, 1}, {0, 2, 3}, {{2, 2, 4}, {1, 1, 2}, {1, 1, 2}}, 3, true);
+    CHECK(tp3_s3.can_slice_to(tp2));
+    /* Uneven RAD_KV_LINEAR without explicit rank_layer_off is still safely refused. */
+    CHECK(!tp2.can_slice_to(tp3_no_offs));
+    /* Single-part TP=1 conv promotion must verify total channel sum (reject mismatches!). */
+    const ParcelLayout tp1_bad_conv = make_layout(1, {4}, {0}, {{12}}, 3, true);
+    CHECK(!tp1_bad_conv.can_slice_to(tp2));
+    CHECK(!tp2.can_slice_to(tp1_bad_conv));
+
+    /* Byte-exact roundtrip verification: TP=1 -> TP=2 -> TP=3 (conv_slots 3 -> 5) must equal
+     * direct TP=1 -> TP=3 byte-for-byte! */
+    std::vector<uint8_t> buf1((size_t)tp1.snap_bytes);
+    for (size_t i = 0; i < buf1.size(); ++i) buf1[i] = (uint8_t)(0x17 + (i * 13) % 223);
+
+    std::vector<uint8_t> buf2((size_t)tp2.snap_bytes, 0xCC);
+    std::vector<uint8_t> buf3_via2((size_t)tp3.snap_bytes, 0xDD);
+    std::vector<uint8_t> buf3_direct((size_t)tp3.snap_bytes, 0xEE);
+    slice_parcel_snapshot(buf2.data(), tp2, buf1.data(), tp1);
+    slice_parcel_snapshot(buf3_via2.data(), tp3, buf2.data(), tp2);
+    slice_parcel_snapshot(buf3_direct.data(), tp3, buf1.data(), tp1);
+    CHECK_EQ(std::memcmp(buf3_via2.data(), buf3_direct.data(), (size_t)tp3.snap_bytes), 0);
+
+    /* And TP=1 -> TP=3(s3) -> TP=2 must equal TP=1 -> TP=2 byte-for-byte! */
+    std::vector<uint8_t> buf3s3((size_t)tp3_s3.snap_bytes, 0xAA);
+    std::vector<uint8_t> buf2_via3((size_t)tp2.snap_bytes, 0xBB);
+    slice_parcel_snapshot(buf3s3.data(), tp3_s3, buf1.data(), tp1);
+    slice_parcel_snapshot(buf2_via3.data(), tp2, buf3s3.data(), tp3_s3);
+    CHECK_EQ(std::memcmp(buf2_via3.data(), buf2.data(), (size_t)tp2.snap_bytes), 0);
 }

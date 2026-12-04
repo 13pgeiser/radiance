@@ -691,20 +691,106 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     if (!h.range(in.tokens, &from, &at) || at <= 0 || at >= (int64_t)in.tokens.size() || from > at)
         return nullptr;
 
-    std::shared_ptr<void> held;
-    Server* pre = deps_.front->partner(h.prefill_model, &held);
-    if (!pre || pre == this || !pre->deps_.handoff.take || !pre->deps_.sched) return nullptr;
-    std::shared_ptr<KVParcel> parcel = pre->deps_.handoff.take(from, at, h.layout());
-    if (!parcel) {
+    std::vector<Front::PartnerCandidate> cands;
+    deps_.front->partner_candidates(h.prefill_model, &cands);
+    cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const Front::PartnerCandidate& c) {
+        return !c.server || c.server == this || !c.server->deps_.handoff.take ||
+               !c.server->deps_.sched;
+    }), cands.end());
+    if (cands.empty()) return nullptr;
+
+    struct InflightGuard {
+        Server* s = nullptr;
+        std::shared_ptr<void> lease; /* keeps `s` alive until AFTER handoff_inflight_ decrements */
+        ~InflightGuard() { reset(); }
+        void assign(Server* p, std::shared_ptr<void> hold) {
+            reset();
+            s = p;
+            lease = std::move(hold);
+            if (s) s->handoff_inflight_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        void reset() {
+            if (s) {
+                s->handoff_inflight_.fetch_sub(1, std::memory_order_acq_rel);
+                s = nullptr;
+            }
+            lease.reset();
+        }
+    } inflight;
+
+    std::vector<int32_t> prefix(in.tokens.begin(), in.tokens.begin() + at);
+    {
+        /* Serialize candidate ranking + inflight reservation so simultaneous requests arriving on
+         * different HTTP threads see each other's chosen replica immediately (no thundering herd). */
+        std::lock_guard<std::mutex> pick_lk(handoff_pick_mu_);
+        if (cands.size() > 1) {
+            const size_t n = cands.size();
+            const uint64_t rr = handoff_rr_.fetch_add(1, std::memory_order_relaxed);
+            struct Ranked {
+                size_t  idx;
+                int64_t hit;
+                int64_t busy;
+                size_t  tie;
+            };
+            std::vector<Ranked> order;
+            order.reserve(n);
+            int64_t min_busy = INT64_MAX;
+            for (size_t i = 0; i < n; ++i) {
+                const int64_t b = cands[i].busy + cands[i].server->handoff_inflight();
+                if (b < min_busy) min_busy = b;
+                int64_t hit = 0;
+                if (cands[i].server->deps_.handoff.probe_prefix)
+                    hit = cands[i].server->deps_.handoff.probe_prefix(prefix);
+                order.push_back({ i, hit, b, (i + n - (size_t)(rr % n)) % n });
+            }
+            std::sort(order.begin(), order.end(), [min_busy](const Ranked& a, const Ranked& b) {
+                /* Prefer a replica with a cached prefix hit unless it is more than 1 request busier
+                 * than the least-loaded peer; otherwise pick least-busy with round-robin tie-break. */
+                const int64_t ah = (a.hit > 0 && a.busy <= min_busy + 1) ? a.hit : 0;
+                const int64_t bh = (b.hit > 0 && b.busy <= min_busy + 1) ? b.hit : 0;
+                if (ah != bh) return ah > bh;
+                if (a.busy != b.busy) return a.busy < b.busy;
+                return a.tie < b.tie;
+            });
+            std::vector<Front::PartnerCandidate> sorted;
+            sorted.reserve(n);
+            for (const Ranked& rk : order) sorted.push_back(std::move(cands[rk.idx]));
+            cands.swap(sorted);
+        }
+        inflight.assign(cands[0].server, cands[0].held);
+    }
+
+    Server* pre = nullptr;
+    std::string chosen_name;
+    std::shared_ptr<KVParcel> parcel;
+    const ParcelLayout want = h.layout();
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+        Front::PartnerCandidate& c = cands[ci];
+        if (ci > 0) inflight.assign(c.server, c.held);
+        parcel = c.server->deps_.handoff.take(from, at, want);
+        if (parcel) {
+            pre = c.server;
+            chosen_name = c.name.empty() ? h.prefill_model : c.name;
+            break;
+        }
+    }
+    if (!parcel || !pre) {
+        /* Release inflight counter BEFORE dropping candidate leases in cands.clear(). */
+        inflight.reset();
+        cands.clear();
         RAD_DEBUG("req %s: no parcel for a %lld-token prefix from '%s' (its pool is full, or its "
                   "layout is not this model's); the prompt is computed here", r.id.c_str(),
                   (long long)at, h.prefill_model.c_str());
         return nullptr;
     }
+    /* Release unused candidate leases immediately before submitting/waiting on `pre` (`inflight`
+     * retains the chosen replica's lease past `handoff_inflight_` decrement on exit). */
+    cands.clear();
+    deps_.front->note_partner_use(chosen_name);
 
     Sink sink(16);
     Request rq;
-    rq.prompt.assign(in.tokens.begin(), in.tokens.begin() + at);
+    rq.prompt = std::move(prefix);
     if (parcel->p2p_streaming)
         parcel->stream_prompt = std::make_shared<const std::vector<int32_t>>(rq.prompt);
     rq.max_tokens = 1;
@@ -733,12 +819,12 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     if (parcel->state.load(std::memory_order_acquire) != KVParcel::Ready) {
         RAD_DEBUG("req %s: the prefill of its %lld-token prefix on '%s' did not finish (%s); the "
                   "prompt is computed here", r.id.c_str(), (long long)at,
-                  h.prefill_model.c_str(), sink.why() ? sink.why() : "cancelled");
+                  chosen_name.c_str(), sink.why() ? sink.why() : "cancelled");
         return nullptr;
     }
     RAD_DEBUG("req %s: %lld of %zu prompt tokens computed on '%s' in %.1f ms (%.1f ms of it the "
               "copy out: tokens %lld on, %s)", r.id.c_str(), (long long)at, in.tokens.size(),
-              h.prefill_model.c_str(), (double)sink.age_ns() * 1e-6,
+              chosen_name.c_str(), (double)sink.age_ns() * 1e-6,
               (double)parcel->export_ns * 1e-6, (long long)from, humanb(parcel->bytes()).c_str());
     (void)t0;
     return parcel;

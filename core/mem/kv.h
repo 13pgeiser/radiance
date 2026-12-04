@@ -150,6 +150,8 @@ struct KVGroupPlan {
      * group once, in a window at its front that rank 0 writes and every rank reads
      * (TierExec::slot_layout). The pool is carved as for any group. */
     bool        replicated = false;
+    int64_t     head_off = -1;         /* rad_kv_group_head_span; -1 when unset */
+    int64_t     n_head_all = -1;       /* global head count across all ranks; -1 when unset */
     int64_t     n_states = 0;          /* LINEAR/CONV: n_seq_states * state_copies */
     /* Physical slots per logical state: 1, or 2 under speculation. A verify runs 1 + n_spec
      * tokens through the recurrence before acceptance is known; libr4d keeps the committed state

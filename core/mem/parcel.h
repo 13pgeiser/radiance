@@ -37,6 +37,53 @@ namespace rad {
 class P2PParcelArena;
 class P2PStreamSink;
 
+/* One contiguous sub-slice mapping bytes from a prefill rank's layer into a decode rank's layer.
+ * Used for arbitrary heterogeneous M -> N tensor-parallel handoff slicing (paged KV, recurrent
+ * state, sliding-window snapshots, and multi-part stacked conv channels). */
+struct ParcelSliceSpan {
+    int32_t pre_rank = 0;
+    int64_t pre_off = 0;   /* offset inside prefill rank's layer (or channel index for conv) */
+    int64_t dec_off = 0;   /* offset inside decode rank's layer (or channel index for conv) */
+    int64_t len = 0;       /* span length (bytes, or channels for conv) */
+};
+
+/* Intersect a decode rank's logical interval [d_lo, d_lo + d_len) against all prefill ranks'
+ * intervals [pre_off[r], pre_off[r] + pre_len[r]). When prefill ranks overlap (e.g. replicated
+ * heads), deterministically sources each sub-interval from the lowest covering prefill rank so
+ * concurrent prefill ranks write strictly disjoint ranges on decode. Returns false if any sub-
+ * range of [d_lo, d_lo + d_len) is uncovered. */
+inline bool parcel_intersect_intervals(const std::vector<int64_t>& pre_off,
+                                       const std::vector<int64_t>& pre_len,
+                                       int64_t d_lo, int64_t d_len,
+                                       std::vector<ParcelSliceSpan>* out = nullptr) {
+    if (out) out->clear();
+    if (d_len <= 0) return true;
+    if (d_lo < 0 || pre_off.size() != pre_len.size() || pre_off.empty()) return false;
+    const int64_t d_hi = d_lo + d_len;
+    int64_t cur = d_lo;
+    while (cur < d_hi) {
+        int32_t best_r = -1;
+        int64_t best_p_lo = 0, best_p_hi = 0;
+        for (size_t r = 0; r < pre_off.size(); ++r) {
+            if (pre_len[r] <= 0 || pre_off[r] < 0) continue;
+            const int64_t p_lo = pre_off[r];
+            const int64_t p_hi = p_lo + pre_len[r];
+            if (p_lo <= cur && cur < p_hi) {
+                best_r = (int32_t)r;
+                best_p_lo = p_lo;
+                best_p_hi = p_hi;
+                break; /* lowest covering rank wins deterministically */
+            }
+        }
+        if (best_r < 0) return false;
+        const int64_t take = std::min(d_hi, best_p_hi) - cur;
+        if (take <= 0) return false;
+        if (out) out->push_back({ best_r, cur - best_p_lo, cur - d_lo, take });
+        cur += take;
+    }
+    return true;
+}
+
 /* What fixes the meaning of a parcel's bytes. Two engines whose `geom_matches` holds share the
  * same architecture, vocabulary, tensor-parallel width, cache dtypes, speculation state shape and
  * per-rank KV/snapshot layout, which is all a slot and a snapshot depend on; `sig` folds in
@@ -45,22 +92,25 @@ class P2PStreamSink;
  * and model name); matching across different containers (disaggregated quantization) requires
  * explicit opt-in (`mixed_quant` / --handoff-mixed-quant). */
 struct ParcelLayout {
-    /* Per-group logical layout for asymmetric TP slicing (TP=1 prefill -> TP=W decode) and
-     * conv-window width adaptation (e.g. prefill n_spec=0 -> decode n_spec=3). Exact same-TP,
-     * same-spec pairs skip slicing entirely via geom_matches(). */
+    /* Per-group logical layout for general heterogeneous TP slicing (arbitrary M -> N prefill to
+     * decode, including uneven remainder_place splits) and conv-window width adaptation (e.g.
+     * prefill n_spec=0 -> decode n_spec=3). Exact same-TP, same-spec pairs skip slicing entirely
+     * via geom_matches(). */
     struct PagedGroup {
         int64_t n_layers = 0;
         int64_t block_size = 0;
         int64_t per_head_bytes = 0;     /* layer_bytes_per_block / n_head_kv */
         int64_t total_layer_bytes = 0;  /* logical TP=1 layer_bytes_per_block */
         bool    replicated = false;     /* every rank holds all heads identically */
-        int64_t pre_group_off = 0;      /* byte offset inside a TP=1 slot */
+        int64_t pre_group_off = 0;      /* rank 0 byte offset inside a host slot (compat) */
+        std::vector<int64_t> rank_host_off;     /* byte offset inside a host slot per rank */
         std::vector<int64_t> rank_group_off;    /* byte offset inside rank r's TierExec staging slot */
         std::vector<int64_t> rank_layer_off;    /* byte offset inside total_layer_bytes per rank */
         std::vector<int64_t> rank_layer_bytes;  /* this rank's layer_bytes_per_block */
     };
     struct SnapGroup {
         int32_t kind = 0;               /* RAD_KV_LINEAR, RAD_KV_CONV, or RAD_KV_WINDOW */
+        int32_t group_idx = -1;         /* KVManager plan index (or -1 if unspecified) */
         int64_t n_layers = 0;
         int64_t conv_width = 0;         /* RAD_KV_CONV: kernel width */
         int64_t conv_slots = 0;         /* RAD_KV_CONV: rolling window entries (width-1 + n_spec) */
@@ -70,11 +120,161 @@ struct ParcelLayout {
         bool    replicated = false;
         bool    drafter = false;
         /* RAD_KV_CONV stacked channel parts per rank (from the conv1d weight's row_parts, e.g.
-         * Qwen3.5/3.8 GDN [q|k|v] = {k_dim, k_dim, v_dim}). Empty on sharded conv => refuse slice. */
+         * Qwen3.5/3.8 GDN [q|k|v] = {k_dim, k_dim, v_dim}). When `rank_conv_parts` is populated
+         * (sized tp), it carries exact per-rank part sizes (supporting uneven splits); otherwise
+         * `conv_parts` applies uniformly to every rank. */
         std::vector<int64_t> conv_parts;
+        std::vector<std::vector<int64_t>> rank_conv_parts;
         std::vector<int64_t> rank_off;          /* byte offset inside rank r's checkpoint shard */
+        std::vector<int64_t> rank_layer_off;    /* byte offset inside total_layer_bytes per rank */
         std::vector<int64_t> rank_layer_bytes;  /* rank r's layer_bytes_per_state / block */
     };
+
+    /* Resolve effective per-rank byte offsets inside `total_layer_bytes` for a LINEAR/WINDOW
+     * SnapGroup. Uses explicit `rank_layer_off` when populated; otherwise infers monotonic offsets
+     * for replicated or evenly sharded groups (refusing uneven RAD_KV_LINEAR without explicit
+     * head offsets so undeclared remainder_place splits are never mis-sliced). */
+    static bool snap_effective_offs(const SnapGroup& g, int32_t tp_n, std::vector<int64_t>* offs) {
+        offs->assign((size_t)tp_n, 0);
+        if ((int32_t)g.rank_layer_bytes.size() != tp_n || g.total_layer_bytes <= 0) return false;
+        if ((int32_t)g.rank_layer_off.size() == tp_n) {
+            for (int32_t r = 0; r < tp_n; ++r) {
+                const int64_t ro = g.rank_layer_off[(size_t)r];
+                const int64_t rb = g.rank_layer_bytes[(size_t)r];
+                if (ro < 0 || rb < 0 || ro + rb > g.total_layer_bytes) return false;
+                (*offs)[(size_t)r] = ro;
+            }
+            return true;
+        }
+        int64_t sum = 0;
+        bool all_full = true, all_eq = true;
+        const int64_t r0 = g.rank_layer_bytes[0];
+        for (int32_t r = 0; r < tp_n; ++r) {
+            const int64_t rb = g.rank_layer_bytes[(size_t)r];
+            if (rb < 0 || rb > g.total_layer_bytes) return false;
+            if (rb != g.total_layer_bytes) all_full = false;
+            if (rb != r0) all_eq = false;
+            sum += rb;
+        }
+        if (g.replicated || all_full) {
+            if (!all_full) return false;
+            return true; /* all zeros */
+        }
+        if (g.kind == RAD_KV_LINEAR && !all_eq) return false;
+        if (sum != g.total_layer_bytes) return false;
+        int64_t off = 0;
+        for (int32_t r = 0; r < tp_n; ++r) {
+            (*offs)[(size_t)r] = off;
+            off += g.rank_layer_bytes[(size_t)r];
+        }
+        return true;
+    }
+
+    /* Resolve effective per-rank stacked channel parts `out[r][p]` and per-part total channels
+     * `part_totals[p]` for a RAD_KV_CONV SnapGroup. */
+    static bool conv_effective_parts(const SnapGroup& g, int32_t tp_n,
+                                     std::vector<std::vector<int64_t>>* out,
+                                     std::vector<int64_t>* part_totals) {
+        out->clear();
+        part_totals->clear();
+        if (g.elem_bytes <= 0 || g.conv_slots <= 0 || (int32_t)g.rank_layer_bytes.size() != tp_n)
+            return false;
+        const int64_t cb = g.conv_slots * g.elem_bytes;
+        int64_t tot_ch = 0;
+        if (g.replicated) {
+            if (g.rank_layer_bytes[0] <= 0 || g.rank_layer_bytes[0] % cb != 0) return false;
+            tot_ch = g.rank_layer_bytes[0] / cb;
+            for (int32_t r = 1; r < tp_n; ++r)
+                if (g.rank_layer_bytes[(size_t)r] != g.rank_layer_bytes[0]) return false;
+        } else {
+            for (int32_t r = 0; r < tp_n; ++r) {
+                if (g.rank_layer_bytes[(size_t)r] < 0 || g.rank_layer_bytes[(size_t)r] % cb != 0)
+                    return false;
+                tot_ch += g.rank_layer_bytes[(size_t)r] / cb;
+            }
+        }
+        if (tot_ch <= 0) return false;
+        out->resize((size_t)tp_n);
+        if ((int32_t)g.rank_conv_parts.size() == tp_n && !g.rank_conv_parts[0].empty()) {
+            const size_t np = g.rank_conv_parts[0].size();
+            for (int32_t r = 0; r < tp_n; ++r) {
+                if (g.rank_conv_parts[(size_t)r].size() != np) return false;
+                if (g.rank_layer_bytes[(size_t)r] % cb != 0) return false;
+                int64_t rsum = 0;
+                for (int64_t c : g.rank_conv_parts[(size_t)r]) {
+                    if (c < 0) return false;
+                    rsum += c;
+                }
+                if (rsum != g.rank_layer_bytes[(size_t)r] / cb) return false;
+                (*out)[(size_t)r] = g.rank_conv_parts[(size_t)r];
+            }
+            part_totals->assign(np, 0);
+            for (size_t p = 0; p < np; ++p) {
+                if (g.replicated) {
+                    (*part_totals)[p] = (*out)[0][p];
+                    for (int32_t r = 1; r < tp_n; ++r)
+                        if ((*out)[(size_t)r][p] != (*part_totals)[p]) return false;
+                } else {
+                    for (int32_t r = 0; r < tp_n; ++r) (*part_totals)[p] += (*out)[(size_t)r][p];
+                }
+            }
+        } else if (g.replicated || tp_n == 1) {
+            std::vector<int64_t> parts = !g.conv_parts.empty() ? g.conv_parts : std::vector<int64_t>{ tot_ch };
+            int64_t psum = 0;
+            for (int64_t c : parts) { if (c < 0) return false; psum += c; }
+            if (psum != tot_ch) return false;
+            for (int32_t r = 0; r < tp_n; ++r) {
+                if (g.rank_layer_bytes[(size_t)r] != tot_ch * cb) return false;
+                (*out)[(size_t)r] = parts;
+            }
+            *part_totals = parts;
+        } else {
+            if (g.conv_parts.empty()) return false;
+            const size_t np = g.conv_parts.size();
+            int64_t rsum = 0;
+            for (int64_t c : g.conv_parts) { if (c <= 0) return false; rsum += c; }
+            if (rsum * tp_n != tot_ch) return false;
+            part_totals->assign(np, 0);
+            for (size_t p = 0; p < np; ++p) (*part_totals)[p] = g.conv_parts[p] * tp_n;
+            for (int32_t r = 0; r < tp_n; ++r) {
+                if (g.rank_layer_bytes[(size_t)r] != rsum * cb) return false;
+                (*out)[(size_t)r] = g.conv_parts;
+            }
+        }
+        int64_t check_tot = 0;
+        for (int64_t t : *part_totals) check_tot += t;
+        return check_tot == tot_ch;
+    }
+
+    /* Align effective conv parts across prefill and decode, validating channel totals when
+     * promoting a single-part TP=1 or replicated side to match a multi-part stacked side. */
+    static bool conv_align_parts(const SnapGroup& pg, int32_t pre_tp,
+                                 const SnapGroup& dg, int32_t dec_tp,
+                                 std::vector<std::vector<int64_t>>* pp,
+                                 std::vector<std::vector<int64_t>>* dp,
+                                 std::vector<int64_t>* tot) {
+        std::vector<int64_t> ptot, dtot;
+        if (!conv_effective_parts(pg, pre_tp, pp, &ptot) ||
+            !conv_effective_parts(dg, dec_tp, dp, &dtot))
+            return false;
+        auto sum_v = [](const std::vector<int64_t>& v) {
+            int64_t s = 0;
+            for (int64_t x : v) s += x;
+            return s;
+        };
+        if ((*pp)[0].size() == 1 && (*dp)[0].size() > 1 && (pre_tp == 1 || pg.replicated)) {
+            if (sum_v(dtot) != ptot[0]) return false;
+            for (auto& v : *pp) v = dtot;
+            ptot = dtot;
+        } else if ((*dp)[0].size() == 1 && (*pp)[0].size() > 1 && (dec_tp == 1 || dg.replicated)) {
+            if (sum_v(ptot) != dtot[0]) return false;
+            for (auto& v : *dp) v = ptot;
+            dtot = ptot;
+        }
+        if (ptot != dtot) return false;
+        if (tot) *tot = std::move(ptot);
+        return true;
+    }
 
     int64_t  slot_bytes = 0;     /* one entry: TierExec::SlotLayout::slot_bytes */
     int64_t  block_tokens = 0;   /* tokens an entry covers: PrefixCache::block_size */
@@ -96,18 +296,15 @@ struct ParcelLayout {
         return slot_bytes == o.slot_bytes && block_tokens == o.block_tokens &&
                snap_bytes == o.snap_bytes && sig == o.sig;
     }
-    /* Directional compatibility: `this` (prefill producer) can be sliced/adapted into `dec`
-     * (decode consumer). Supports:
-     *   - TP=1 prefill -> TP=W decode (head slicing for paged KV, linear state, window snaps, and
-     *     multi-part [q|k|v] channel slicing for sharded conv state), and
-     *   - prefill conv_slots <= decode conv_slots (e.g. prefill n_spec=0 -> decode n_spec>0,
-     *     zero-padding the unused trailing speculative slots) at same TP or TP=1 -> TP=W. */
+    /* Directional compatibility: `this` (prefill producer, TP=M) can be sliced/adapted into `dec`
+     * (decode consumer, TP=N) for arbitrary M >= 1, N >= 1 (including 1->2, 1->3, 1->4, 2->3,
+     * 2->4, 4->2, uneven remainder_place head splits, partial KV replication, multi-part [q|k|v]
+     * conv slicing, and prefill conv_slots <= decode conv_slots zero-padding). */
     bool can_slice_to(const ParcelLayout& dec) const {
         if (!valid() || !dec.valid()) return false;
         if (base_sig == 0 || base_sig != dec.base_sig || block_tokens != dec.block_tokens)
             return false;
-        const bool same_tp = (tp == dec.tp);
-        if (!(same_tp || (tp == 1 && dec.tp > 1))) return false;
+        if (tp <= 0 || dec.tp <= 0) return false;
         if ((int32_t)rank_ck_off.size() != tp || (int32_t)rank_ck_bytes.size() != tp ||
             (int32_t)dec.rank_ck_off.size() != dec.tp ||
             (int32_t)dec.rank_ck_bytes.size() != dec.tp)
@@ -115,7 +312,6 @@ struct ParcelLayout {
         if (paged_groups.size() != dec.paged_groups.size() ||
             snap_groups.size() != dec.snap_groups.size())
             return false;
-        if (same_tp && slot_bytes != dec.slot_bytes) return false;
         for (size_t i = 0; i < paged_groups.size(); ++i) {
             const PagedGroup& pg = paged_groups[i];
             const PagedGroup& dg = dec.paged_groups[i];
@@ -128,23 +324,22 @@ struct ParcelLayout {
                 (int32_t)dg.rank_layer_off.size() != dec.tp ||
                 (int32_t)dg.rank_layer_bytes.size() != dec.tp)
                 return false;
-            if (same_tp) {
-                if (pg.replicated != dg.replicated ||
-                    pg.rank_layer_off != dg.rank_layer_off ||
-                    pg.rank_layer_bytes != dg.rank_layer_bytes)
+            for (int32_t r = 0; r < tp; ++r) {
+                const int64_t rb = pg.rank_layer_bytes[(size_t)r];
+                const int64_t ro = pg.rank_layer_off[(size_t)r];
+                if (rb < 0 || ro < 0 || rb % pg.per_head_bytes != 0 ||
+                    ro % pg.per_head_bytes != 0 || ro + rb > pg.total_layer_bytes)
                     return false;
-            } else {
-                int64_t sum = 0;
-                for (int32_t r = 0; r < dec.tp; ++r) {
-                    const int64_t rb = dg.rank_layer_bytes[(size_t)r];
-                    const int64_t ro = dg.rank_layer_off[(size_t)r];
-                    if (rb < 0 || ro < 0 || rb % pg.per_head_bytes != 0 ||
-                        ro % pg.per_head_bytes != 0 || ro + rb > pg.total_layer_bytes)
-                        return false;
-                    if (dg.replicated && (rb != pg.total_layer_bytes || ro != 0)) return false;
-                    sum += rb;
-                }
-                if (!dg.replicated && sum != pg.total_layer_bytes) return false;
+            }
+            for (int32_t r = 0; r < dec.tp; ++r) {
+                const int64_t rb = dg.rank_layer_bytes[(size_t)r];
+                const int64_t ro = dg.rank_layer_off[(size_t)r];
+                if (rb < 0 || ro < 0 || rb % pg.per_head_bytes != 0 ||
+                    ro % pg.per_head_bytes != 0 || ro + rb > pg.total_layer_bytes)
+                    return false;
+                if (dg.replicated && (rb != pg.total_layer_bytes || ro != 0)) return false;
+                if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes, ro, rb))
+                    return false;
             }
         }
         for (size_t i = 0; i < snap_groups.size(); ++i) {
@@ -162,59 +357,39 @@ struct ParcelLayout {
                     pg.elem_bytes != dg.elem_bytes || pg.conv_slots <= 0 ||
                     dg.conv_slots < pg.conv_slots)
                     return false;
-                const int64_t pre_cb = pg.conv_slots * pg.elem_bytes;
-                const int64_t dec_cb = dg.conv_slots * dg.elem_bytes;
-                if (pg.total_layer_bytes <= 0 || pg.total_layer_bytes % pre_cb != 0) return false;
-                const int64_t pre_ch = pg.total_layer_bytes / pre_cb;
-                if (same_tp) {
-                    for (int32_t r = 0; r < dec.tp; ++r) {
-                        const int64_t pb = pg.rank_layer_bytes[(size_t)r];
-                        const int64_t db = dg.rank_layer_bytes[(size_t)r];
-                        if (pb % pre_cb != 0 || db % dec_cb != 0 || pb / pre_cb != db / dec_cb)
-                            return false;
+                std::vector<std::vector<int64_t>> pp, dp;
+                std::vector<int64_t> ptot;
+                if (!conv_align_parts(pg, tp, dg, dec.tp, &pp, &dp, &ptot))
+                    return false;
+                const size_t np = ptot.size();
+                for (size_t p = 0; p < np; ++p) {
+                    std::vector<int64_t> p_off((size_t)tp, 0), p_len((size_t)tp, 0);
+                    int64_t po = 0;
+                    for (int32_t pr = 0; pr < tp; ++pr) {
+                        p_off[(size_t)pr] = pg.replicated ? 0 : po;
+                        p_len[(size_t)pr] = pp[(size_t)pr][p];
+                        if (!pg.replicated) po += p_len[(size_t)pr];
                     }
-                } else if (dg.replicated) {
-                    for (int32_t r = 0; r < dec.tp; ++r)
-                        if (dg.rank_layer_bytes[(size_t)r] != pre_ch * dec_cb) return false;
-                } else {
-                    if (dg.conv_parts.empty()) return false;
-                    int64_t rank_ch = 0;
-                    for (int64_t c : dg.conv_parts) {
-                        if (c <= 0) return false;
-                        rank_ch += c;
+                    int64_t doff = 0;
+                    for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                        const int64_t d_lo = dg.replicated ? 0 : doff;
+                        const int64_t d_len = dp[(size_t)dr][p];
+                        if (!parcel_intersect_intervals(p_off, p_len, d_lo, d_len)) return false;
+                        if (!dg.replicated) doff += d_len;
                     }
-                    if (rank_ch * dec.tp != pre_ch) return false;
-                    for (int32_t r = 0; r < dec.tp; ++r)
-                        if (dg.rank_layer_bytes[(size_t)r] != rank_ch * dec_cb) return false;
                 }
             } else {
-                if (pg.total_layer_bytes <= 0) return false;
-                if (same_tp) {
-                    if (pg.total_layer_bytes != dg.total_layer_bytes) return false;
-                    for (int32_t r = 0; r < dec.tp; ++r)
-                        if (pg.rank_layer_bytes[(size_t)r] != dg.rank_layer_bytes[(size_t)r])
-                            return false;
-                } else {
-                    int64_t sum = 0;
-                    bool all_full = true;
-                    bool all_eq = true;
-                    const int64_t r0b = dg.rank_layer_bytes[0];
-                    for (int32_t r = 0; r < dec.tp; ++r) {
-                        const int64_t rb = dg.rank_layer_bytes[(size_t)r];
-                        if (rb < 0 || rb > pg.total_layer_bytes) return false;
-                        if (rb != pg.total_layer_bytes) all_full = false;
-                        if (rb != r0b) all_eq = false;
-                        sum += rb;
-                    }
-                    if (dg.kind == RAD_KV_WINDOW) {
-                        if (dg.replicated ? !all_full : (sum != pg.total_layer_bytes)) return false;
-                    } else {
-                        /* RAD_KV_LINEAR: either evenly sharded monotonically across ranks
-                         * (all_eq && sum == total) or replicated identically on every rank
-                         * (all_full). Uneven remainder_place splits reorder head offsets across
-                         * ranks and are refused safely rather than sliced monotonically. */
-                        if (!(all_full || (all_eq && sum == pg.total_layer_bytes))) return false;
-                    }
+                if (pg.total_layer_bytes <= 0 || pg.total_layer_bytes != dg.total_layer_bytes)
+                    return false;
+                std::vector<int64_t> p_offs, d_offs;
+                if (!snap_effective_offs(pg, tp, &p_offs) ||
+                    !snap_effective_offs(dg, dec.tp, &d_offs))
+                    return false;
+                for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                    if (!parcel_intersect_intervals(p_offs, pg.rank_layer_bytes,
+                                                    d_offs[(size_t)dr],
+                                                    dg.rank_layer_bytes[(size_t)dr]))
+                        return false;
                 }
             }
         }

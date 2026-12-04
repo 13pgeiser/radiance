@@ -1076,6 +1076,27 @@ int Builder::kv_group_replicated(rad_kvgroup h) {
     return RAD_OK;
 }
 
+int Builder::kv_group_head_span(rad_kvgroup h, int64_t head_off, int64_t n_head_all) {
+    if (finished_) {
+        err(RAD_E_STATE, "kv_group_head_span after declare finished");
+        return RAD_E_STATE;
+    }
+    if (h == 0 || h >= prog_.kv_groups.size()) {
+        err(RAD_E_INVAL, "kv_group_head_span: %u is not a declared KV group", (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    if (head_off < 0 || n_head_all <= 0 ||
+        head_off + prog_.kv_groups[h].decl.n_head_kv > n_head_all) {
+        err(RAD_E_INVAL, "kv group '%s': invalid head span [%lld, +%lld) / %lld",
+            prog_.kv_groups[h].name.c_str(), (long long)head_off,
+            (long long)prog_.kv_groups[h].decl.n_head_kv, (long long)n_head_all);
+        return RAD_E_INVAL;
+    }
+    prog_.kv_groups[h].head_off = head_off;
+    prog_.kv_groups[h].n_head_all = n_head_all;
+    return RAD_OK;
+}
+
 /* ================================================================== name map */
 int Builder::decl_name_map(const RadNameMap* m) {
     if (finished_) { err(RAD_E_STATE, "decl_name_map after declare finished"); return RAD_E_STATE; }
@@ -2817,6 +2838,11 @@ int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_replicated(g);
+}
+
+int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_head_span(g, head_off, n_head_all);
 }
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {

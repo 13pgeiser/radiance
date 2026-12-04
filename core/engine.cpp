@@ -2762,9 +2762,7 @@ void Engine::tier_tick() {
                         if (ps >= 0) {
                             d.parcel->p2p_snap_slot.store(ps, std::memory_order_release);
                             const bool exact = parcel_layout_.geom_matches(d.parcel->p2p_target_layout);
-                            const bool asym = parcel_layout_.tp != d.parcel->p2p_target_layout.tp;
                             for (size_t ri = 0; ri < ranks_.size(); ++ri) {
-                                if (asym && ri > 0) break;
                                 auto& rk = ranks_[ri];
                                 if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                                 snap_queued = true;
@@ -2835,7 +2833,10 @@ void Engine::tier_tick() {
 
             if (d.parcel && d.parcel->p2p_streaming && d.parcel->p2p_arena) {
                 const int64_t cap = d.parcel->p2p_arena->capacity_slots();
-                const int64_t max_sub = std::min<int64_t>(std::max<int64_t>(1, cap / 2),
+                /* Cap sub-chunks at cap/4 (when cap >= 8) so multiple DP prefill producers share
+                 * one decode P2P ring simultaneously without backpressure stalls. */
+                const int64_t ring_share = cap >= 8 ? (cap / 4) : std::max<int64_t>(1, cap / 2);
+                const int64_t max_sub = std::min<int64_t>(ring_share,
                                                           std::max<int64_t>(1, P.max_copy));
                 int64_t cur = d.from_entry;
                 while (d.to_entry - cur > max_sub) {
@@ -3403,23 +3404,32 @@ bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
         want.p2p_arena->tp() != want.tp)
         return false;
     const bool same_tp = (parcel_layout_.tp == want.tp);
-    if (same_tp) {
+    bool exact_paged = same_tp && parcel_layout_.paged_groups.size() == want.paged_groups.size();
+    if (exact_paged) {
         for (int32_t r = 0; r < want.tp; ++r) {
-            if ((size_t)r >= ranks_.size()) return false;
-            if (want.p2p_arena->rank_entry_bytes(r) != ranks_[(size_t)r]->tierx.entry_bytes())
-                return false;
+            if ((size_t)r >= ranks_.size() ||
+                want.p2p_arena->rank_entry_bytes(r) != ranks_[(size_t)r]->tierx.entry_bytes()) {
+                exact_paged = false;
+                break;
+            }
         }
-    } else if (parcel_layout_.tp == 1 && want.tp > 1) {
+        for (size_t gi = 0; gi < want.paged_groups.size() && exact_paged; ++gi) {
+            const auto& pg = parcel_layout_.paged_groups[gi];
+            const auto& dg = want.paged_groups[gi];
+            if (pg.replicated != dg.replicated || pg.rank_layer_off != dg.rank_layer_off ||
+                pg.rank_layer_bytes != dg.rank_layer_bytes)
+                exact_paged = false;
+        }
+    }
+    if (!exact_paged) {
         if (parcel_layout_.paged_groups.size() != want.paged_groups.size()) return false;
         for (size_t gi = 0; gi < want.paged_groups.size(); ++gi) {
-            if (parcel_layout_.paged_groups[gi].rank_group_off.empty() ||
+            if ((int32_t)parcel_layout_.paged_groups[gi].rank_group_off.size() != parcel_layout_.tp ||
                 (int32_t)want.paged_groups[gi].rank_group_off.size() != want.tp ||
                 (int32_t)want.paged_groups[gi].rank_layer_off.size() != want.tp ||
                 (int32_t)want.paged_groups[gi].rank_layer_bytes.size() != want.tp)
                 return false;
         }
-    } else {
-        return false;
     }
 
     std::lock_guard<std::mutex> lk(p2p_peers_mu_);
@@ -3432,15 +3442,75 @@ bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
         p2p_peers_ok_.emplace_back(pre_dev, dec_dev);
         return true;
     };
-    if (same_tp) {
-        for (int32_t r = 0; r < want.tp; ++r)
-            if (!ensure_pair(parcel_layout_.devices[(size_t)r], want.devices[(size_t)r]))
-                return false;
+    const bool exact_snap = parcel_layout_.geom_matches(want);
+    std::vector<std::pair<int32_t, int32_t>> needed;
+    auto add_pair = [&](int32_t pr, int32_t dr) {
+        for (const auto& kv : needed) if (kv.first == pr && kv.second == dr) return;
+        needed.emplace_back(pr, dr);
+    };
+    std::vector<ParcelSliceSpan> spans;
+    if (exact_paged) {
+        for (int32_t r = 0; r < want.tp; ++r) add_pair(r, r);
     } else {
-        const int pre_dev = parcel_layout_.devices[0];
-        for (int32_t dr = 0; dr < want.tp; ++dr)
-            if (!ensure_pair(pre_dev, want.devices[(size_t)dr])) return false;
+        for (size_t gi = 0; gi < want.paged_groups.size(); ++gi) {
+            const auto& pg = parcel_layout_.paged_groups[gi];
+            const auto& dg = want.paged_groups[gi];
+            for (int32_t dr = 0; dr < want.tp; ++dr) {
+                if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes,
+                                                dg.rank_layer_off[(size_t)dr],
+                                                dg.rank_layer_bytes[(size_t)dr], &spans))
+                    return false;
+                for (const ParcelSliceSpan& sp : spans) add_pair(sp.pre_rank, dr);
+            }
+        }
     }
+    /* Whenever snapshots take the sliced P2P path (!geom_matches, including same-TP conv padding
+     * where replicated snap groups are pushed by rank 0 to all decode ranks), enable every
+     * (pre_rank, dec_rank) pair that exchanges snapshot bytes. */
+    if (!exact_snap && parcel_layout_.snap_groups.size() == want.snap_groups.size()) {
+        for (size_t gi = 0; gi < want.snap_groups.size(); ++gi) {
+            const auto& pg = parcel_layout_.snap_groups[gi];
+            const auto& dg = want.snap_groups[gi];
+            if (dg.kind == RAD_KV_CONV) {
+                std::vector<std::vector<int64_t>> pp, dp;
+                std::vector<int64_t> ptot;
+                if (ParcelLayout::conv_align_parts(pg, parcel_layout_.tp, dg, want.tp,
+                                                   &pp, &dp, &ptot)) {
+                    for (size_t part = 0; part < ptot.size(); ++part) {
+                        std::vector<int64_t> po((size_t)parcel_layout_.tp, 0), pl((size_t)parcel_layout_.tp, 0);
+                        int64_t cur = 0;
+                        for (int32_t pr = 0; pr < parcel_layout_.tp; ++pr) {
+                            po[(size_t)pr] = pg.replicated ? 0 : cur;
+                            pl[(size_t)pr] = pp[(size_t)pr][part];
+                            if (!pg.replicated) cur += pl[(size_t)pr];
+                        }
+                        int64_t doff = 0;
+                        for (int32_t dr = 0; dr < want.tp; ++dr) {
+                            const int64_t dl = dp[(size_t)dr][part];
+                            if (parcel_intersect_intervals(po, pl, dg.replicated ? 0 : doff, dl, &spans))
+                                for (const ParcelSliceSpan& sp : spans) add_pair(sp.pre_rank, dr);
+                            if (!dg.replicated) doff += dl;
+                        }
+                    }
+                }
+            } else {
+                std::vector<int64_t> po, doffs;
+                if (ParcelLayout::snap_effective_offs(pg, parcel_layout_.tp, &po) &&
+                    ParcelLayout::snap_effective_offs(dg, want.tp, &doffs)) {
+                    for (int32_t dr = 0; dr < want.tp; ++dr) {
+                        if (parcel_intersect_intervals(po, pg.rank_layer_bytes, doffs[(size_t)dr],
+                                                       dg.rank_layer_bytes[(size_t)dr], &spans))
+                            for (const ParcelSliceSpan& sp : spans) add_pair(sp.pre_rank, dr);
+                    }
+                }
+            }
+        }
+    }
+    if (needed.empty()) return false;
+    for (const auto& kv : needed)
+        if (!ensure_pair(parcel_layout_.devices[(size_t)kv.first],
+                         want.devices[(size_t)kv.second]))
+            return false;
     /* Register a wake callback on decode's P2P arena once so prefill wakes immediately when
      * decode recycles staging slots instead of polling under backpressure. Unregistered in
      * ~Engine() before sched_ is destroyed. */
@@ -3780,7 +3850,16 @@ void Engine::export_run_one(Export& x) {
             const ParcelLayout& dec = x.parcel->p2p_target_layout;
             P2PParcelArena* pa = x.parcel->p2p_arena.get();
             p2p_push.resize(ranks_.size());
-            if (parcel_layout_.tp == dec.tp) {
+            bool exact_paged = (parcel_layout_.tp == dec.tp) &&
+                               (parcel_layout_.paged_groups.size() == dec.paged_groups.size());
+            for (size_t gi = 0; gi < dec.paged_groups.size() && exact_paged; ++gi) {
+                const auto& pg = parcel_layout_.paged_groups[gi];
+                const auto& dg = dec.paged_groups[gi];
+                if (pg.replicated != dg.replicated || pg.rank_layer_off != dg.rank_layer_off ||
+                    pg.rank_layer_bytes != dg.rank_layer_bytes)
+                    exact_paged = false;
+            }
+            if (exact_paged) {
                 for (size_t i = 0; i < ranks_.size(); ++i) {
                     TierExec::P2PPush::Target t;
                     t.arena = pa;
@@ -3789,28 +3868,41 @@ void Engine::export_run_one(Export& x) {
                     p2p_push[i].targets.push_back(std::move(t));
                 }
             } else {
-                /* Asymmetric TP=1 -> TP=W: rank 0 slices and pushes directly into each decode
-                 * rank's VRAM slab via 2D strided P2P posted writes. */
-                for (int32_t dr = 0; dr < dec.tp; ++dr) {
-                    TierExec::P2PPush::Target t;
-                    t.arena = pa;
-                    t.dec_rank = dr;
-                    t.dec_entry_bytes = pa->rank_entry_bytes(dr);
-                    for (size_t gi = 0; gi < dec.paged_groups.size(); ++gi) {
-                        const ParcelLayout::PagedGroup& pg = parcel_layout_.paged_groups[gi];
-                        const ParcelLayout::PagedGroup& dg = dec.paged_groups[gi];
-                        const int64_t dlb = dg.rank_layer_bytes[(size_t)dr];
-                        if (dlb <= 0) continue;
-                        TierExec::P2PPush::Group g;
-                        g.pre_group_off   = pg.rank_group_off[0];
-                        g.pre_layer_bytes = pg.total_layer_bytes;
-                        g.pre_slice_off   = dg.rank_layer_off[(size_t)dr];
-                        g.dec_group_off   = dg.rank_group_off[(size_t)dr];
-                        g.dec_layer_bytes = dlb;
-                        g.n_layers        = dg.n_layers;
-                        t.groups.push_back(g);
+                /* Arbitrary heterogeneous M -> N TP slicing: each prefill rank `pr` pushes its
+                 * exact disjoint byte intervals directly into each overlapping decode rank `dr`'s
+                 * VRAM staging slab via 2D strided P2P posted writes. */
+                std::vector<ParcelSliceSpan> spans;
+                for (size_t pr = 0; pr < ranks_.size(); ++pr) {
+                    for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                        TierExec::P2PPush::Target t;
+                        t.arena = pa;
+                        t.dec_rank = dr;
+                        t.dec_entry_bytes = pa->rank_entry_bytes(dr);
+                        for (size_t gi = 0; gi < dec.paged_groups.size(); ++gi) {
+                            const ParcelLayout::PagedGroup& pg = parcel_layout_.paged_groups[gi];
+                            const ParcelLayout::PagedGroup& dg = dec.paged_groups[gi];
+                            const int64_t dlb = dg.rank_layer_bytes[(size_t)dr];
+                            if (dlb <= 0) continue;
+                            if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes,
+                                                            dg.rank_layer_off[(size_t)dr], dlb,
+                                                            &spans))
+                                continue;
+                            for (const ParcelSliceSpan& sp : spans) {
+                                if (sp.pre_rank != (int32_t)pr) continue;
+                                TierExec::P2PPush::Group g;
+                                g.pre_group_off   = pg.rank_group_off[pr];
+                                g.pre_layer_bytes = pg.rank_layer_bytes[pr];
+                                g.pre_slice_off   = sp.pre_off;
+                                g.dec_group_off   = dg.rank_group_off[(size_t)dr];
+                                g.dec_layer_bytes = dlb;
+                                g.dec_slice_off   = sp.dec_off;
+                                g.slice_bytes     = sp.len;
+                                g.n_layers        = dg.n_layers;
+                                t.groups.push_back(g);
+                            }
+                        }
+                        if (!t.groups.empty()) p2p_push[pr].targets.push_back(std::move(t));
                     }
-                    p2p_push[0].targets.push_back(std::move(t));
                 }
             }
         }
@@ -3818,6 +3910,10 @@ void Engine::export_run_one(Export& x) {
         {
             std::lock_guard<std::mutex> tlk(tierx_mu_);
             for (size_t i = 0; i < ranks_.size(); ++i) {
+                if (!p2p_push.empty() && p2p_push[i].targets.empty()) {
+                    copy_st[i] = 2;
+                    continue;
+                }
                 const TierExec::P2PPush* pp = p2p_push.empty() ? nullptr : &p2p_push[i];
                 RadEvent cev = (x.ready_ev && i < x.ready_ev->ev.size()) ? x.ready_ev->ev[i] : nullptr;
                 const int cs = ranks_[i]->tierx.issue_copy(jobs, nullptr, x.parcel->arena(), pp, cev);
@@ -3826,7 +3922,17 @@ void Engine::export_run_one(Export& x) {
         }
         bool good = true;
         for (size_t i = 0; i < ranks_.size(); ++i) {
-            if (copy_st[i] == 0) copy_st[i] = ranks_[i]->tierx.wait_copy();
+            if (copy_st[i] == 2) {
+                if (snap_active && x.ready_ev && i < x.ready_ev->ev.size() && x.ready_ev->ev[i]) {
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[i]->device);
+                    const int es = rad_event_sync(x.ready_ev->ev[i]);
+                    copy_st[i] = es < 0 ? es : 1;
+                } else {
+                    copy_st[i] = 1;
+                }
+            } else if (copy_st[i] == 0) {
+                copy_st[i] = ranks_[i]->tierx.wait_copy();
+            }
             if (copy_st[i] < 0) good = false;
         }
         if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
@@ -4156,8 +4262,8 @@ void Engine::handoff_import(const Request& req) {
             RAD_WARN("handoff: a parcel of another layout than this engine's was not taken in "
                      "(TP=%d %s a slot for %lld tokens and %s of state, here TP=%d %s, %lld and "
                      "%s): the two ends must match on architecture, vocabulary, cache dtypes and "
-                     "state layout (same --tp, or TP=1 prefill -> TP=N decode, and the same "
-                     "container unless --handoff-mixed-quant is set). Its prompt is computed here. "
+                     "state layout (same --tp, or heterogeneous TP=M prefill -> TP=N decode, and the "
+                     "same container unless --handoff-mixed-quant is set). Its prompt is computed here. "
                      "Said once.",
                      (int)p.layout.tp,
                      humanb(p.layout.slot_bytes).c_str(), (long long)p.layout.block_tokens,
@@ -4316,17 +4422,44 @@ void Engine::handoff_import(const Request& req) {
          * marks); what is kept afterwards is the leader's. */
         std::vector<TierExec::SliceMap> slices;
         const P2PParcelArena* p2p_in = p.is_p2p() ? p.p2p_arena.get() : nullptr;
-        if (!p2p_in && p.layout.tp != parcel_layout_.tp) {
+        bool need_host_slice = !p2p_in && (p.layout.tp != parcel_layout_.tp ||
+                                           p.layout.slot_bytes != parcel_layout_.slot_bytes);
+        if (!p2p_in && !need_host_slice && p.layout.paged_groups.size() == parcel_layout_.paged_groups.size()) {
+            for (size_t gi = 0; gi < parcel_layout_.paged_groups.size(); ++gi) {
+                const auto& pg = p.layout.paged_groups[gi];
+                const auto& dg = parcel_layout_.paged_groups[gi];
+                if (pg.replicated != dg.replicated || pg.rank_layer_off != dg.rank_layer_off ||
+                    pg.rank_layer_bytes != dg.rank_layer_bytes) {
+                    need_host_slice = true;
+                    break;
+                }
+            }
+        }
+        if (need_host_slice) {
             slices.resize(ranks_.size());
+            std::vector<ParcelSliceSpan> spans;
             for (size_t r = 0; r < ranks_.size(); ++r) {
                 slices[r].pre_slot_bytes = p.layout.slot_bytes;
                 slices[r].groups.resize(parcel_layout_.paged_groups.size());
                 for (size_t gi = 0; gi < parcel_layout_.paged_groups.size(); ++gi) {
                     const ParcelLayout::PagedGroup& pg = p.layout.paged_groups[gi];
                     const ParcelLayout::PagedGroup& dg = parcel_layout_.paged_groups[gi];
-                    slices[r].groups[gi].pre_group_off   = pg.pre_group_off;
-                    slices[r].groups[gi].pre_layer_bytes = pg.total_layer_bytes;
-                    slices[r].groups[gi].slice_off       = dg.rank_layer_off[r];
+                    const int64_t dlb = dg.rank_layer_bytes[r];
+                    if (dlb <= 0) continue;
+                    if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes,
+                                                    dg.rank_layer_off[r], dlb, &spans))
+                        continue;
+                    for (const ParcelSliceSpan& sp : spans) {
+                        TierExec::SliceMap::Piece pc_sp;
+                        pc_sp.pre_group_off = (size_t)sp.pre_rank < pg.rank_host_off.size()
+                            ? pg.rank_host_off[(size_t)sp.pre_rank]
+                            : pg.pre_group_off;
+                        pc_sp.pre_layer_bytes = pg.rank_layer_bytes[(size_t)sp.pre_rank];
+                        pc_sp.pre_slice_off   = sp.pre_off;
+                        pc_sp.dec_slice_off   = sp.dec_off;
+                        pc_sp.bytes           = sp.len;
+                        slices[r].groups[gi].pieces.push_back(pc_sp);
+                    }
                 }
             }
         }
@@ -5156,10 +5289,18 @@ int Engine::run_server() {
             d.handoff.range = [this](const std::vector<int32_t>& prompt, int64_t* from,
                                      int64_t* to) { return handoff_range(prompt, from, to); };
         }
-        if (parcel_pool_)
+        if (parcel_pool_) {
             d.handoff.take = [this](int64_t from, int64_t to, const ParcelLayout& want) {
                 return parcel_take(from, to, want);
             };
+            d.handoff.probe_prefix = [this](const std::vector<int32_t>& prompt) -> int64_t {
+                if (ranks_.empty() || !ranks_[0]->prefix.enabled() || prompt.empty()) return 0;
+                static const std::vector<MMContentKey> kNoMedia;
+                const auto lk = sched_.hold();
+                const CacheHit hit = ranks_[0]->prefix.lookup(prompt, kNoMedia);
+                return ranks_[0]->kv.checkpoint_bytes() > 0 ? hit.n_linear_tokens : hit.n_attn_tokens;
+            };
+        }
     }
     d.tok   = &tok_bridge;
     d.grammar = &grammar_bridge;

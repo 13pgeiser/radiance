@@ -312,6 +312,10 @@ struct KVGroupInfo {
      * it cannot stream and must hold every sequence's context while a sibling streams. */
     bool            dense_read = false;
     bool            replicated = false; /* rad_kv_group_replicated: the same bytes on every rank */
+    /* rad_kv_group_head_span: this rank's logical head offset inside `n_head_all` global heads
+     * (-1 when not declared by an older arch plugin; falls back to monotonic prefix-sum). */
+    int64_t         head_off = -1;
+    int64_t         n_head_all = -1;
     /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
      * Set at declare (Builder::finish_kv_groups). */
     bool            drafter = false;

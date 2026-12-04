@@ -756,4 +756,37 @@ TEST(handoff_mixed_quant_fleet_config_parses) {
     CHECK(fc.models[1].cfg.handoff_mixed_quant);
 }
 
+TEST(dp_prefill_virtual_pool_fleet_config_parses_and_rejects_self) {
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(
+        "models:\n"
+        "  pre0:\n"
+        "    model: /tmp/pre.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  pre1:\n"
+        "    model: /tmp/pre.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  pre-pool:\n"
+        "    pool: [pre0, pre1]\n"
+        "  dec:\n"
+        "    model: /tmp/dec.rad\n"
+        "    prefill-model: pre-pool\n",
+        &fc), RAD_OK);
+    REQUIRE_EQ(fc.virtuals.size(), (size_t)1);
+    REQUIRE_EQ(fc.models.size(), (size_t)3);
+    CHECK_EQ(fc.models[2].cfg.prefill_model, std::string("pre-pool"));
+
+    /* A virtual pool containing the decode model itself must be rejected. */
+    CHECK(refused(
+        "models:\n"
+        "  pre0:\n"
+        "    model: /tmp/pre.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  bad-pool:\n"
+        "    pool: [pre0, dec]\n"
+        "  dec:\n"
+        "    model: /tmp/dec.rad\n"
+        "    prefill-model: bad-pool\n"));
+}
+
 RAD_TEST_MAIN()

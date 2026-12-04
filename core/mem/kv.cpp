@@ -248,6 +248,8 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
             p.bytes_per_state = 0;
         }
         p.replicated = g.replicated && p.paged() && !g.zero;
+        p.head_off = g.head_off;
+        p.n_head_all = g.n_head_all;
         plans_.push_back(std::move(p));
     }
     bundling_ = compare_bundling(bundles);
@@ -1805,10 +1807,9 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
         p2p_snap_slot < 0 || pre_rank < 0 || pre_rank >= pre.tp || !pre.can_slice_to(dec) ||
         p2p.tp() != dec.tp)
         return RAD_E_INVAL;
-    const bool same_tp = (pre.tp == dec.tp);
-    if (!same_tp && pre_rank != 0) return RAD_E_INVAL;
 
     size_t gi = 0;
+    std::vector<ParcelSliceSpan> spans;
     /* Pass 1: stateful groups (RAD_KV_LINEAR, RAD_KV_CONV) in plans_ order. */
     for (size_t g = 0; g < plans_.size(); ++g) {
         const KVGroupPlan& p = plans_[g];
@@ -1829,102 +1830,78 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
             const int64_t pre_cb = pg.conv_slots * pg.elem_bytes;
             const int64_t dec_cb = dg.conv_slots * dg.elem_bytes;
             const int64_t pad_cb = dec_cb - pre_cb;
-            if (same_tp) {
-                char* dst = (char*)p2p.snap_at(pre_rank, p2p_snap_slot);
-                if (!dst) return RAD_E_INVAL;
-                dst += dg.rank_off[(size_t)pre_rank];
-                const int64_t pb = pg.rank_layer_bytes[(size_t)pre_rank];
-                const int64_t db = dg.rank_layer_bytes[(size_t)pre_rank];
-                const int64_t nch = pb / pre_cb;
-                if (pad_cb == 0) {
-                    const int cs = rad_memcpy_2d_async(dst, db, st, spitch, db, nl, s);
-                    if (cs < 0) return cs;
-                } else {
-                    for (int64_t l = 0; l < nl; ++l) {
-                        const int cs = rad_memcpy_2d_async(dst + l * db, dec_cb,
-                                                           st + l * spitch, pre_cb,
-                                                           pre_cb, nch, s);
-                        if (cs < 0) return cs;
-                    }
+            std::vector<std::vector<int64_t>> pp, dp;
+            std::vector<int64_t> ptot;
+            if (!ParcelLayout::conv_align_parts(pg, pre.tp, dg, dec.tp, &pp, &dp, &ptot))
+                return RAD_E_STATE;
+            const size_t np = ptot.size();
+            int64_t pre_ch_cur = 0;
+            std::vector<int64_t> dec_ch_cur((size_t)dec.tp, 0);
+            for (size_t part = 0; part < np; ++part) {
+                std::vector<int64_t> p_off((size_t)pre.tp, 0), p_len((size_t)pre.tp, 0);
+                int64_t po = 0;
+                for (int32_t pr = 0; pr < pre.tp; ++pr) {
+                    p_off[(size_t)pr] = pg.replicated ? 0 : po;
+                    p_len[(size_t)pr] = pp[(size_t)pr][part];
+                    if (!pg.replicated) po += p_len[(size_t)pr];
                 }
-            } else {
-                const int64_t pre_ch = pg.total_layer_bytes / pre_cb;
+                int64_t doff = 0;
                 for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                    const int64_t d_lo = dg.replicated ? 0 : doff;
+                    const int64_t d_len = dp[(size_t)dr][part];
+                    if (!dg.replicated) doff += d_len;
+                    if (d_len <= 0) continue;
+                    if (!parcel_intersect_intervals(p_off, p_len, d_lo, d_len, &spans))
+                        return RAD_E_STATE;
                     char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
                     if (!dst) return RAD_E_INVAL;
                     dst += dg.rank_off[(size_t)dr];
                     const int64_t db = dg.rank_layer_bytes[(size_t)dr];
-                    if (dg.replicated) {
+                    for (const ParcelSliceSpan& sp : spans) {
+                        if (sp.pre_rank != pre_rank) continue;
+                        const int64_t src_ch = pre_ch_cur + sp.pre_off;
+                        const int64_t dst_ch = dec_ch_cur[(size_t)dr] + sp.dec_off;
                         if (pad_cb == 0) {
-                            const int cs = rad_memcpy_2d_async(dst, db, st, spitch, db, nl, s);
+                            const int cs = rad_memcpy_2d_async(
+                                dst + dst_ch * dec_cb, db,
+                                st + src_ch * pre_cb, spitch,
+                                sp.len * pre_cb, nl, s);
                             if (cs < 0) return cs;
                         } else {
                             for (int64_t l = 0; l < nl; ++l) {
-                                const int cs = rad_memcpy_2d_async(dst + l * db, dec_cb,
-                                                                   st + l * spitch, pre_cb,
-                                                                   pre_cb, pre_ch, s);
+                                const int cs = rad_memcpy_2d_async(
+                                    dst + l * db + dst_ch * dec_cb, dec_cb,
+                                    st + l * spitch + src_ch * pre_cb, pre_cb,
+                                    pre_cb, sp.len, s);
                                 if (cs < 0) return cs;
-                            }
-                        }
-                    } else if (pad_cb == 0) {
-                        int64_t part_base = 0;
-                        int64_t dst_ch = 0;
-                        for (int64_t c_p : dg.conv_parts) {
-                            const int64_t src_ch = part_base + (int64_t)dr * c_p;
-                            const int cs = rad_memcpy_2d_async(dst + dst_ch * dec_cb, db,
-                                                               st + src_ch * pre_cb, spitch,
-                                                               c_p * pre_cb, nl, s);
-                            if (cs < 0) return cs;
-                            part_base += (int64_t)dec.tp * c_p;
-                            dst_ch += c_p;
-                        }
-                    } else {
-                        for (int64_t l = 0; l < nl; ++l) {
-                            char* sl = st + l * spitch;
-                            char* dl = dst + l * db;
-                            int64_t part_base = 0;
-                            int64_t dst_ch = 0;
-                            for (int64_t c_p : dg.conv_parts) {
-                                const int64_t src_ch = part_base + (int64_t)dr * c_p;
-                                const int cs = rad_memcpy_2d_async(dl + dst_ch * dec_cb, dec_cb,
-                                                                   sl + src_ch * pre_cb, pre_cb,
-                                                                   pre_cb, c_p, s);
-                                if (cs < 0) return cs;
-                                part_base += (int64_t)dec.tp * c_p;
-                                dst_ch += c_p;
                             }
                         }
                     }
                 }
+                pre_ch_cur += pp[(size_t)pre_rank][part];
+                for (int32_t dr = 0; dr < dec.tp; ++dr) dec_ch_cur[(size_t)dr] += dp[(size_t)dr][part];
             }
         } else {
-            /* RAD_KV_LINEAR */
-            if (same_tp) {
-                char* dst = (char*)p2p.snap_at(pre_rank, p2p_snap_slot);
+            /* RAD_KV_LINEAR: arbitrary M -> N */
+            std::vector<int64_t> p_offs, d_offs;
+            if (!ParcelLayout::snap_effective_offs(pg, pre.tp, &p_offs) ||
+                !ParcelLayout::snap_effective_offs(dg, dec.tp, &d_offs))
+                return RAD_E_STATE;
+            for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                const int64_t db = dg.rank_layer_bytes[(size_t)dr];
+                if (db <= 0) continue;
+                if (!parcel_intersect_intervals(p_offs, pg.rank_layer_bytes,
+                                                d_offs[(size_t)dr], db, &spans))
+                    return RAD_E_STATE;
+                char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
                 if (!dst) return RAD_E_INVAL;
-                dst += dg.rank_off[(size_t)pre_rank];
-                const int64_t db = dg.rank_layer_bytes[(size_t)pre_rank];
-                if (db > 0) {
-                    const int cs = rad_memcpy_2d_async(dst, db, st, spitch, db, nl, s);
+                dst += dg.rank_off[(size_t)dr];
+                for (const ParcelSliceSpan& sp : spans) {
+                    if (sp.pre_rank != pre_rank) continue;
+                    const int cs = rad_memcpy_2d_async(dst + sp.dec_off, db,
+                                                       st + sp.pre_off, spitch,
+                                                       sp.len, nl, s);
                     if (cs < 0) return cs;
-                }
-            } else {
-                const int64_t pb = pg.total_layer_bytes;
-                int64_t sum = 0;
-                for (int32_t dr = 0; dr < dec.tp; ++dr) sum += dg.rank_layer_bytes[(size_t)dr];
-                const bool is_rep = (sum != pb);
-                int64_t slice_off = 0;
-                for (int32_t dr = 0; dr < dec.tp; ++dr) {
-                    char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
-                    if (!dst) return RAD_E_INVAL;
-                    dst += dg.rank_off[(size_t)dr];
-                    const int64_t db = dg.rank_layer_bytes[(size_t)dr];
-                    const int64_t ro = is_rep ? 0 : slice_off;
-                    if (db > 0) {
-                        const int cs = rad_memcpy_2d_async(dst, db, st + ro, spitch, db, nl, s);
-                        if (cs < 0) return cs;
-                    }
-                    if (!is_rep) slice_off += db;
                 }
             }
         }
@@ -1939,46 +1916,46 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
             if (!p.win_snap) continue;
             const size_t row0 = wi;
             wi += (size_t)p.window_blocks;
-            if (p.zero || p.n_layers <= 0) continue;
+            if (p.zero || p.n_layers <= 0) {
+                if (gi < pre.snap_groups.size() && pre.snap_groups[gi].kind == RAD_KV_WINDOW &&
+                    (pre.snap_groups[gi].group_idx < 0
+                         ? pre.snap_groups[gi].rank_layer_bytes[(size_t)pre_rank] == 0
+                         : pre.snap_groups[gi].group_idx == (int32_t)g))
+                    ++gi;
+                continue;
+            }
             if (gi >= dec.snap_groups.size() || wi > win->size() || !p.base) return RAD_E_STATE;
+            const ParcelLayout::SnapGroup& pg = pre.snap_groups[gi];
             const ParcelLayout::SnapGroup& dg = dec.snap_groups[gi];
             ++gi;
+            std::vector<int64_t> p_offs, d_offs;
+            if (!ParcelLayout::snap_effective_offs(pg, pre.tp, &p_offs) ||
+                !ParcelLayout::snap_effective_offs(dg, dec.tp, &d_offs))
+                return RAD_E_STATE;
             const int64_t lb = p.layer_bytes_per_block();
             const int64_t nl = p.n_layers;
             const int64_t spitch = p.layer_stride();
-            if (same_tp) {
-                char* dst = (char*)p2p.snap_at(pre_rank, p2p_snap_slot);
+            for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                const int64_t db = dg.rank_layer_bytes[(size_t)dr];
+                if (db <= 0) continue;
+                if (!parcel_intersect_intervals(p_offs, pg.rank_layer_bytes,
+                                                d_offs[(size_t)dr], db, &spans))
+                    return RAD_E_STATE;
+                char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
                 if (!dst) return RAD_E_INVAL;
-                dst += dg.rank_off[(size_t)pre_rank];
-                const int64_t db = dg.rank_layer_bytes[(size_t)pre_rank];
-                for (int64_t j = 0; j < p.window_blocks; ++j) {
-                    const int32_t b = (*win)[row0 + (size_t)j];
-                    if (b < 0) continue;
-                    if (b >= p.n_blocks) return RAD_E_STATE;
-                    const char* dev = (const char*)p.base + (int64_t)b * lb;
-                    const int cs = rad_memcpy_2d_async(dst + j * nl * db, db, dev, spitch, db, nl, s);
-                    if (cs < 0) return cs;
-                }
-            } else {
-                int64_t slice_off = 0;
-                for (int32_t dr = 0; dr < dec.tp; ++dr) {
-                    char* dst = (char*)p2p.snap_at(dr, p2p_snap_slot);
-                    if (!dst) return RAD_E_INVAL;
-                    dst += dg.rank_off[(size_t)dr];
-                    const int64_t db = dg.rank_layer_bytes[(size_t)dr];
-                    const int64_t ro = dg.replicated ? 0 : slice_off;
-                    if (db > 0) {
-                        for (int64_t j = 0; j < p.window_blocks; ++j) {
-                            const int32_t b = (*win)[row0 + (size_t)j];
-                            if (b < 0) continue;
-                            if (b >= p.n_blocks) return RAD_E_STATE;
-                            const char* dev = (const char*)p.base + (int64_t)b * lb;
-                            const int cs = rad_memcpy_2d_async(dst + j * nl * db, db,
-                                                               dev + ro, spitch, db, nl, s);
-                            if (cs < 0) return cs;
-                        }
+                dst += dg.rank_off[(size_t)dr];
+                for (const ParcelSliceSpan& sp : spans) {
+                    if (sp.pre_rank != pre_rank) continue;
+                    for (int64_t j = 0; j < p.window_blocks; ++j) {
+                        const int32_t b = (*win)[row0 + (size_t)j];
+                        if (b < 0) continue;
+                        if (b >= p.n_blocks) return RAD_E_STATE;
+                        const char* dev = (const char*)p.base + (int64_t)b * lb;
+                        const int cs = rad_memcpy_2d_async(dst + j * nl * db + sp.dec_off, db,
+                                                           dev + sp.pre_off, spitch,
+                                                           sp.len, nl, s);
+                        if (cs < 0) return cs;
                     }
-                    if (!dg.replicated) slice_off += db;
                 }
             }
         }

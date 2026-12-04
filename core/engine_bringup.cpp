@@ -5479,32 +5479,52 @@ int Engine::configure_kv() {
                         ParcelLayout::PagedGroup pg;
                         pg.n_layers = p0->n_layers;
                         pg.block_size = p0->block_size;
-                        pg.pre_group_off = rk_g_off[0][idx];
-                        pg.rank_group_off.resize(ranks_.size(), 0);
-                        for (size_t r = 0; r < ranks_.size(); ++r)
-                            pg.rank_group_off[r] = rk_g_off[r][idx];
                         bool rep = false;
                         for (size_t r = 0; r < ranks_.size(); ++r) {
                             const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
                             if (pr && pr->replicated) rep = true;
                         }
                         pg.replicated = rep;
+                        pg.rank_group_off.resize(ranks_.size(), 0);
+                        pg.rank_host_off.resize(ranks_.size(), 0);
+                        for (size_t r = 0; r < ranks_.size(); ++r) {
+                            pg.rank_group_off[r] = rk_g_off[r][idx];
+                            pg.rank_host_off[r] = rep
+                                ? rk_g_off[0][idx]
+                                : layout.own_off[r] + (rk_g_off[r][idx] - layout.rep_bytes);
+                        }
+                        pg.pre_group_off = pg.rank_host_off[0];
                         pg.rank_layer_off.assign(ranks_.size(), 0);
                         pg.rank_layer_bytes.assign(ranks_.size(), 0);
-                        int64_t run_off = 0;
+                        bool all_span = true;
+                        int64_t span_n_head_all = -1;
                         for (size_t r = 0; r < ranks_.size(); ++r) {
                             const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
                             const int64_t lb = (pr && !pr->zero) ? pr->layer_bytes_per_block() : 0;
                             pg.rank_layer_bytes[r] = lb;
-                            pg.rank_layer_off[r] = rep ? 0 : run_off;
-                            if (!rep) run_off += lb;
                             if (pg.per_head_bytes == 0 && lb > 0 &&
                                 (size_t)g < ranks_[r]->program.kv_groups.size()) {
                                 const int64_t nh = ranks_[r]->program.kv_groups[(size_t)g].decl.n_head_kv;
                                 if (nh > 0 && lb % nh == 0) pg.per_head_bytes = lb / nh;
                             }
+                            if (!pr || pr->head_off < 0 || pr->n_head_all <= 0) all_span = false;
+                            else if (span_n_head_all < 0) span_n_head_all = pr->n_head_all;
+                            else if (span_n_head_all != pr->n_head_all) all_span = false;
                         }
-                        pg.total_layer_bytes = rep ? pg.rank_layer_bytes[0] : run_off;
+                        if (all_span && pg.per_head_bytes > 0 && span_n_head_all > 0) {
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
+                                pg.rank_layer_off[r] = rep ? 0 : pr->head_off * pg.per_head_bytes;
+                            }
+                            pg.total_layer_bytes = span_n_head_all * pg.per_head_bytes;
+                        } else {
+                            int64_t run_off = 0;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                pg.rank_layer_off[r] = rep ? 0 : run_off;
+                                if (!rep) run_off += pg.rank_layer_bytes[r];
+                            }
+                            pg.total_layer_bytes = rep ? pg.rank_layer_bytes[0] : run_off;
+                        }
                         mix_bi(pg.n_layers);
                         mix_bi(pg.block_size);
                         mix_bi(pg.per_head_bytes);
@@ -5536,20 +5556,29 @@ int Engine::configure_kv() {
                             }
                             if (p0.kind == RAD_KV_CONV &&
                                 g < ranks_[0]->program.kv_groups.size()) {
-                                const KVGroupInfo& ki = ranks_[0]->program.kv_groups[g];
-                                sg.conv_width = ki.decl.conv_width;
-                                sg.elem_bytes = rad_dtype_bytes(ki.decl.dtype, 1);
-                                const int64_t r0_ch = ki.decl.n_head_kv * ki.decl.head_dim;
-                                const int layer0 = ki.layers.empty() ? -1 : ki.layers[0];
-                                if (layer0 >= 0 && r0_ch > 0 && sg.conv_width > 0) {
-                                    for (size_t wi = 1; wi < ranks_[0]->program.weights.size(); ++wi) {
-                                        const WeightInfo& w = ranks_[0]->program.weights[wi];
+                                const KVGroupInfo& ki0 = ranks_[0]->program.kv_groups[g];
+                                sg.conv_width = ki0.decl.conv_width;
+                                sg.elem_bytes = rad_dtype_bytes(ki0.decl.dtype, 1);
+                                const int layer0 = ki0.layers.empty() ? -1 : ki0.layers[0];
+                                std::vector<std::vector<int64_t>> rk_parts(ranks_.size());
+                                bool all_parts_ok = (layer0 >= 0 && sg.conv_width > 0);
+                                for (size_t r = 0; r < ranks_.size() && all_parts_ok; ++r) {
+                                    if (g >= ranks_[r]->program.kv_groups.size()) {
+                                        all_parts_ok = false;
+                                        break;
+                                    }
+                                    const KVGroupInfo& kir = ranks_[r]->program.kv_groups[g];
+                                    const int64_t r_ch = kir.decl.n_head_kv * kir.decl.head_dim;
+                                    bool found = false;
+                                    for (size_t wi = 1; wi < ranks_[r]->program.weights.size(); ++wi) {
+                                        const WeightInfo& w = ranks_[r]->program.weights[wi];
                                         if (w.decl.group.layer != layer0 ||
                                             w.decl.group.expert >= 0 ||
                                             w.decl.rank != 2 ||
-                                            w.decl.shape[0] != r0_ch ||
+                                            w.decl.shape[0] != r_ch ||
                                             w.decl.shape[1] != sg.conv_width)
                                             continue;
+                                        found = true;
                                         if (w.decl.shard == RAD_SHARD_NONE) {
                                             sg.replicated = true;
                                         } else if (w.decl.shard == RAD_SHARD_ROW) {
@@ -5558,22 +5587,52 @@ int Engine::configure_kv() {
                                                 for (int pi = 0; pi < w.decl.n_row_parts; ++pi)
                                                     parts.push_back(w.decl.row_parts[pi]);
                                             } else {
-                                                parts.push_back(r0_ch);
+                                                parts.push_back(r_ch);
                                             }
                                             int64_t psum = 0;
                                             for (int64_t c : parts) psum += c;
-                                            bool all_eq = true;
-                                            for (size_t r = 1; r < ranks_.size(); ++r)
-                                                if (sg.rank_layer_bytes[r] != sg.rank_layer_bytes[0])
-                                                    all_eq = false;
-                                            if (psum == r0_ch && all_eq) sg.conv_parts = std::move(parts);
+                                            if (psum == r_ch) rk_parts[r] = std::move(parts);
+                                            else all_parts_ok = false;
+                                        } else {
+                                            all_parts_ok = false;
                                         }
                                         break;
                                     }
+                                    if (!found) all_parts_ok = false;
+                                }
+                                if (all_parts_ok && !sg.replicated && !rk_parts[0].empty()) {
+                                    sg.rank_conv_parts = rk_parts;
+                                    bool all_eq = true;
+                                    for (size_t r = 1; r < ranks_.size(); ++r)
+                                        if (rk_parts[r] != rk_parts[0]) all_eq = false;
+                                    if (all_eq) sg.conv_parts = rk_parts[0];
                                 }
                                 sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
                             } else {
-                                sg.total_layer_bytes = sum_lb;
+                                /* RAD_KV_LINEAR: use explicit rad_kv_group_head_span if declared
+                                 * on every rank (supporting uneven remainder_place & partial rep). */
+                                bool all_span = true;
+                                int64_t per_h = 0, nh_all = -1;
+                                for (size_t r = 0; r < ranks_.size(); ++r) {
+                                    const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
+                                    if (pr.head_off < 0 || pr.n_head_all <= 0) all_span = false;
+                                    else if (nh_all < 0) nh_all = pr.n_head_all;
+                                    else if (nh_all != pr.n_head_all) all_span = false;
+                                    if (per_h == 0 && sg.rank_layer_bytes[r] > 0 &&
+                                        g < ranks_[r]->program.kv_groups.size()) {
+                                        const int64_t nh = ranks_[r]->program.kv_groups[g].decl.n_head_kv;
+                                        if (nh > 0 && sg.rank_layer_bytes[r] % nh == 0)
+                                            per_h = sg.rank_layer_bytes[r] / nh;
+                                    }
+                                }
+                                if (all_span && per_h > 0 && nh_all > 0) {
+                                    sg.rank_layer_off.assign(ranks_.size(), 0);
+                                    for (size_t r = 0; r < ranks_.size(); ++r)
+                                        sg.rank_layer_off[r] = ranks_[r]->kv.plans()[g].head_off * per_h;
+                                    sg.total_layer_bytes = nh_all * per_h;
+                                } else {
+                                    sg.total_layer_bytes = sum_lb;
+                                }
                             }
                             mix_bi((int64_t)sg.kind);
                             mix_bi(sg.n_layers);
@@ -5594,6 +5653,7 @@ int Engine::configure_kv() {
                             if (!any_win) continue;
                             ParcelLayout::SnapGroup sg;
                             sg.kind = RAD_KV_WINDOW;
+                            sg.group_idx = (int32_t)g;
                             sg.n_layers = p0.n_layers;
                             sg.window_blocks = p0.window_blocks;
                             sg.drafter = p0.drafter;
@@ -5601,6 +5661,8 @@ int Engine::configure_kv() {
                             sg.rank_off.assign(ranks_.size(), 0);
                             sg.rank_layer_bytes.assign(ranks_.size(), 0);
                             int64_t sum_lb = 0;
+                            bool all_span = true;
+                            int64_t per_h = 0, nh_all = -1;
                             for (size_t r = 0; r < ranks_.size(); ++r) {
                                 const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
                                 const int64_t lb = (pr.win_snap && !pr.zero) ? pr.layer_bytes_per_block() : 0;
@@ -5608,8 +5670,22 @@ int Engine::configure_kv() {
                                 sg.rank_layer_bytes[r] = lb;
                                 rk_off[r] += pr.window_blocks * pr.n_layers * lb;
                                 sum_lb += lb;
+                                if (pr.head_off < 0 || pr.n_head_all <= 0) all_span = false;
+                                else if (nh_all < 0) nh_all = pr.n_head_all;
+                                else if (nh_all != pr.n_head_all) all_span = false;
+                                if (per_h == 0 && lb > 0 && g < ranks_[r]->program.kv_groups.size()) {
+                                    const int64_t nh = ranks_[r]->program.kv_groups[g].decl.n_head_kv;
+                                    if (nh > 0 && lb % nh == 0) per_h = lb / nh;
+                                }
                             }
-                            sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
+                            if (all_span && per_h > 0 && nh_all > 0) {
+                                sg.rank_layer_off.assign(ranks_.size(), 0);
+                                for (size_t r = 0; r < ranks_.size(); ++r)
+                                    sg.rank_layer_off[r] = rep ? 0 : ranks_[r]->kv.plans()[g].head_off * per_h;
+                                sg.total_layer_bytes = nh_all * per_h;
+                            } else {
+                                sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
+                            }
                             mix_bi((int64_t)sg.kind);
                             mix_bi(sg.n_layers);
                             mix_bi(sg.window_blocks);

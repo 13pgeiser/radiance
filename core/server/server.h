@@ -109,6 +109,9 @@ struct Deps {
         std::function<ParcelLayout()> layout;
         std::function<std::shared_ptr<KVParcel>(int64_t from, int64_t to,
                                                 const ParcelLayout& want)> take;
+        /* Optional prefill-side prefix-cache hit probe (tokens matched) used by DP prefill pool
+         * routing to send multi-turn follow-ups to the replica that already caches the prefix. */
+        std::function<int64_t(const std::vector<int32_t>& prompt)> probe_prefix;
         /* For /metrics, either end. */
         std::function<HandoffCounters()> stats;
     };
@@ -505,6 +508,10 @@ private:
      * prompt computed here. */
     std::shared_ptr<KVParcel> handoff_prefill(const OaiRequest& r, size_t p,
                                               const std::function<bool()>* gone);
+    int64_t handoff_inflight() const { return handoff_inflight_.load(std::memory_order_acquire); }
+    std::atomic<uint64_t> handoff_rr_{0};
+    std::atomic<int64_t>  handoff_inflight_{0};
+    std::mutex            handoff_pick_mu_;
     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
                                       ApiShape shape = ApiShape::OpenAI, const char* field = "n");
     void  release(int64_t n);

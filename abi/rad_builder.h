@@ -668,6 +668,12 @@ int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g);
  * Additive export. */
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g);
 
+/* Record the logical head range [head_off, head_off + n_head_kv) out of `n_head_all` global
+ * heads that this rank owns for KV/recurrent group `g`. Used by heterogeneous TP handoff slicing
+ * (arbitrary M -> N and uneven remainder_place splits) so each rank's true logical offset is
+ * known without assuming monotonic even sharding. Additive export. */
+int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all);
+
 /* The group is read over its whole history every decode step (an indexer's block keys), so it
  * cannot stream. While a sibling group streams, its carve holds every sequence's full context
  * rather than the split's share, as the sibling's host mirror holds --max-num-seqs sequences.

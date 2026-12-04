@@ -50,7 +50,7 @@ prompts is the complaint. It is off unless configured, and a one-engine deployme
 |---|---|
 | Process model | One process, two `Engine`s of the same container, as two models of a fleet ([MULTIMODEL.md](MULTIMODEL.md)). Nothing crosses a process boundary. |
 | What crosses | What the prefix cache holds of a prompt: its cache entries (every cached KV group's blocks) and one snapshot of the state no block holds (recurrent state, a sliding window). §3 |
-| Through what | Pinned host memory by default, which every card of the process addresses (§4). With `--handoff-p2p-mib N` (`handoff-p2p-mib: N`) on the decode end, KV blocks bypass host RAM and stream chunk-by-chunk directly from prefill VRAM into per-rank decode VRAM staging via PCIe P2P posted writes (including 2D strided slicing on `TP=1 -> TP=W`) on a dedicated async export pump thread (`Engine::export_thread_`) while subsequent prefill chunks compute; decode scatters each arriving chunk directly from the P2P staging ring into its KV pool (zero-bounce fast path when slots form ≤4 contiguous runs) and immediately recycles the staging slots, so even a small P2P ring streams arbitrarily long prompts concurrently without stalling `step_loop` or falling back to host RAM. Streaming metrics are exposed on `/metrics` as `radiance:handoff_p2p_stream_chunks_total`, `radiance:handoff_p2p_backpressure_seconds_total`, `radiance:handoff_p2p_ring_cap_slots`, and `radiance:handoff_p2p_ring_free_slots`. |
+| Through what | Pinned host memory by default, which every card of the process addresses (§4). With `--handoff-p2p-mib N` (`handoff-p2p-mib: N`) on the decode end, both KV blocks and recurrent/windowed GDN state snapshots bypass host RAM: KV blocks stream chunk-by-chunk directly from prefill VRAM into per-rank decode VRAM staging via PCIe P2P posted writes (including general heterogeneous `M -> N` TP slicing) on a dedicated async export pump thread (`Engine::export_thread_`) while subsequent prefill chunks compute; decode scatters each arriving chunk directly from the P2P staging ring into its KV pool (zero-bounce fast path when slots form ≤4 contiguous runs) and immediately recycles the staging slots, so even a small P2P ring streams arbitrarily long prompts concurrently without stalling `step_loop` or falling back to host RAM. On the final chunk, recurrent/windowed snapshots are written directly from prefill VRAM into a per-decode-rank P2P snapshot slot, restored straight into decode HBM for step 0 without a host round-trip, and persisted asynchronously into `ck_store_` for future prefix-cache hits. Streaming metrics are exposed on `/metrics` as `radiance:handoff_p2p_stream_chunks_total`, `radiance:handoff_p2p_backpressure_seconds_total`, `radiance:handoff_p2p_ring_cap_slots`, and `radiance:handoff_p2p_ring_free_slots`. |
 | Why not card to card | The host path costs a prompt little: 0.11 s on a 4.4 s prefill of 14.5K tokens (§6.1). What it costs is on the decode end, whose step thread enqueues the copy in (§6.3). A peer copy into blocks the decode end reserved beforehand would take that off its step loop, and needs one engine's kernels to address the other's pool. Not built; §7. |
 | Where the prompt is cut | On the decode end's chunk quantum, short of the prompt's end by the token a logit comes from and by a windowed block drafter's window (§3.3). The decode end computes the rest. |
 | Who decides | The decode end, per request: it asks only for what its own cache does not hold, and only when the trip saves it at least `handoff-min-tokens` of prefill (§3.3). |
@@ -86,13 +86,15 @@ Two engines exchange parcels when their **layouts** match (`ParcelLayout::matche
 case their slot and snapshot sizes and full layout signature are equal (covering architecture,
 dimensions, vocabulary, resolved rotary scaling, tensor-parallel width, each rank's window in a slot,
 each cached group's fragment on each rank, both cache dtypes, and the stateful/windowed checkpoint
-layout). Asymmetric **`TP=1` prefill → `TP=W` decode** is also supported (`ParcelLayout::can_slice_to`):
-when the TP-invariant base signature matches and every paged, recurrent, windowed, and conv group's
-decode shards partition the `TP=1` prefill layout (including multi-part stacked `[Q|K|V]` depthwise-conv
+layout). General heterogeneous **`TP=M` prefill → `TP=N` decode** is also supported (`ParcelLayout::can_slice_to`,
+including `1→2`, `1→3`, `1→4`, `2→3`, `2→4`, `3→2`, `4→2`, uneven remainder placement, and partial
+replication): when the TP-invariant base signature matches and every paged, recurrent, windowed, and
+conv group's prefill shards cover the decode shards (including multi-part stacked `[Q|K|V]` depthwise-conv
 channels and `conv_slots_pre <= conv_slots_dec` zero-padding when the decode end enables more
-speculative lookahead slots), each decode rank scatters only its head/channel slice via 2D strided
-device copies (`TierExec::SliceMap`) and slices the checkpoint snapshot into its own per-rank store
-(`slice_parcel_snapshot`). By default the container's path and name must also match; with
+speculative lookahead slots), each overlapping `(prefill_rank, decode_rank)` pair transfers only its
+head/channel intersection via 2D strided device copies (`TierExec::P2PPush` / `TierExec::SliceMap`)
+and slices the checkpoint snapshot directly into each decode rank (`checkpoint_save_to_p2p_sliced` /
+`slice_parcel_snapshot`). By default the container's path and name must also match; with
 `--handoff-mixed-quant` (`handoff-mixed-quant: true` on the decode end), two distinct containers of
 the same base model can pair (disaggregated quantization — e.g. `1× R9700 IQ8R` prefill feeding
 `2× MI60` rotated `i4`/`i3` or `IQ3R-V4` decode). Incompatible geometry, vocabulary, layer counts (e.g.
@@ -221,7 +223,11 @@ handoff, and so what lets either be tested end to end without a card.
 
 `Server::submit_all` is where every completion's requests are built. With `prefill-model` set, each
 prompt first goes through `Server::handoff_prefill`: ask the engine for a range, lease the prefill
-model from the front (`Front::partner`, which waits for it to load as a request would), take a
+model from the front (`Front::partner` for a single model, or `Front::partner_candidates` when
+`prefill-model` names a virtual pool of multiple data-parallel prefill replicas — e.g. `DP=2`
+independent `TP=1` prefillers feeding one shared `TP=2` decode engine), pick the replica with the
+longest local prefix-cache hit (breaking ties by fewest active handoffs, then round-robin) with
+automatic failover across healthy members if one replica cannot take a parcel or fails, take a
 parcel, submit the prefix there, wait for it to finish, and hand the parcel to every choice of the
 prompt. Plain text only: an adapter, a control vector or media changes what a block holds, and
 such a request is computed where it is generated.

@@ -109,6 +109,8 @@ public:
             int64_t pre_slice_off = 0;
             int64_t dec_group_off = 0;
             int64_t dec_layer_bytes = 0;
+            int64_t dec_slice_off = 0;
+            int64_t slice_bytes = 0;   /* 0 => dec_layer_bytes */
             int64_t n_layers = 0;
         };
         struct Target {
@@ -148,14 +150,19 @@ public:
      * leader chooses every block first, recalling the loan for the whole chain at once; a chain
      * the pool cannot hold is cut where the reservation ran out and the rest left unstarted.
      * `ok[i]` is whether job i was fully enqueued on this rank. */
-    /* Asymmetric TP handoff (TP=1 prefill -> TP=W decode): maps each cached group of this rank
-     * into its head slice inside the producer's TP=1 host slot. Null on the normal same-TP path. */
+    /* Asymmetric TP handoff (arbitrary M -> N prefill -> decode): maps each cached group of this
+     * rank into one or more head sub-slices inside the producer's host slot. Null on same-TP. */
     struct SliceMap {
         int64_t pre_slot_bytes = 0;
-        struct Group {
+        struct Piece {
             int64_t pre_group_off = 0;
             int64_t pre_layer_bytes = 0;
-            int64_t slice_off = 0;
+            int64_t pre_slice_off = 0;
+            int64_t dec_slice_off = 0;
+            int64_t bytes = 0;
+        };
+        struct Group {
+            std::vector<Piece> pieces;
         };
         std::vector<Group> groups;       /* parallel to TierExec's cached groups (gi_) */
     };

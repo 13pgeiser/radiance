@@ -441,14 +441,16 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                         st = rad_memcpy_async(dst, dev, run * entry_bytes_, stream_);
                 } else {
                     for (const P2PPush::Group& g : t.groups) {
-                        if (g.dec_layer_bytes <= 0 || g.n_layers <= 0) continue;
+                        const int64_t width = g.slice_bytes > 0 ? g.slice_bytes : g.dec_layer_bytes;
+                        if (width <= 0 || g.n_layers <= 0) continue;
                         for (int64_t l = 0; l < g.n_layers && st == RAD_OK; ++l) {
                             const int64_t src_off = g.pre_group_off + l * g.pre_layer_bytes +
                                                     g.pre_slice_off;
-                            const int64_t dst_off = g.dec_group_off + l * g.dec_layer_bytes;
+                            const int64_t dst_off = g.dec_group_off + l * g.dec_layer_bytes +
+                                                    g.dec_slice_off;
                             st = rad_memcpy_2d_async(dst + dst_off, t.dec_entry_bytes,
                                                      dev + src_off, entry_bytes_,
-                                                     g.dec_layer_bytes, run, stream_);
+                                                     width, run, stream_);
                         }
                         if (st != RAD_OK) break;
                     }
@@ -477,18 +479,22 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
                     st = rad_memcpy_2d_async(host + slot_off_, slot_bytes_, dev + rep_bytes_,
                                              entry_bytes_, own_bytes_, run, stream_);
             } else if (slice) {
-                /* Asymmetric TP restore (TP=1 parcel -> TP=W decode): copy this rank's head slice of
-                 * every (group, layer) directly from the TP=1 host slot into device staging. */
+                /* Asymmetric TP restore (arbitrary M -> N parcel -> decode): copy this rank's
+                 * head sub-slices of every (group, layer) directly from the host slot into staging. */
                 for (size_t gidx = 0; gidx < gi_.size() && st == RAD_OK; ++gidx) {
                     const GroupInfo& gi = gi_[gidx];
                     if (gi.zero) continue;
                     const SliceMap::Group& sg = slice->groups[gidx];
-                    for (int64_t l = 0; l < gi.n_layers && st == RAD_OK; ++l) {
-                        const int64_t src_off = sg.pre_group_off + l * sg.pre_layer_bytes + sg.slice_off;
-                        const int64_t dst_off = gi.off + l * gi.frag;
-                        st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
-                                                 host + src_off, slice->pre_slot_bytes,
-                                                 gi.frag, run, stream_);
+                    for (const SliceMap::Piece& pc : sg.pieces) {
+                        if (pc.bytes <= 0) continue;
+                        for (int64_t l = 0; l < gi.n_layers && st == RAD_OK; ++l) {
+                            const int64_t src_off = pc.pre_group_off + l * pc.pre_layer_bytes +
+                                                    pc.pre_slice_off;
+                            const int64_t dst_off = gi.off + l * gi.frag + pc.dec_slice_off;
+                            st = rad_memcpy_2d_async(dev + dst_off, entry_bytes_,
+                                                     host + src_off, slice->pre_slot_bytes,
+                                                     pc.bytes, run, stream_);
+                        }
                     }
                 }
             } else {
