@@ -1183,8 +1183,8 @@ static const RadConstraint cSampleCand[]  = { C_GE("n_cand", 1), C_LE("n_cand", 
 static const RadConstraint cGemmQW2A8[]  = { C_IN("dtype", "w2a8"), C_EQ("group", R3D_FP8_BLOCK),
                                              C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128),
                                              C_GE("N", 1) };
-/* libhalo's skinny w2a8 row (r3dh_gemm_w2a8_nt.hip): the fragment-order grid, any M up to the shim's bound. Capped at 64 rows so the tiled row keeps the prefill-sized heights. */
-static const RadConstraint cGemmW2A8Halo[] = { C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "w2a8"), C_GE("M", 1), C_LE("M", 64) };
+/* libhalo's skinny w2a8 row (r3dh_gemm_w2a8_nt.hip): the fragment-order grid, any M up to the shim's bound (R3DH_GEMM_W2A8_MAX_M). One row owns every height of a head: a head declares one op over M 1..max_seqs and a weight is stored once, so a cap here would split the head's bands between this row's fragment layout and the tiled row's as-is layout (declare conflict at max-num-seqs > 64 with speculation). */
+static const RadConstraint cGemmW2A8Halo[] = { C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "w2a8"), C_GE("M", 1), C_LE("M", 32768) };
 
 /* The packed-code grids at the heights gemm_nt_q_w2a8_m16 declines. The grid is the container's --
  * one scale and one zero per `group` of codes on a {1, group} plane -- so `group` is the block, and
@@ -2319,7 +2319,7 @@ ROW_DEV_NOTUNE("gemm_nt_q_w2a8_tiled", "gemm_nt_q", "gemm",
 
 ROW_DEV("gemm_nt_q_w2a8_halo", "gemm_nt_q", "gemm",
     "skinny GEMM with a 2-bit weight and an 8-bit activation: the MTP draft head's vocabulary projection (libhalo's gemm_w2a8_nt)",
-    "N a multiple of 16; K divisible by SK*128; M <= 64; the weight pre-permuted into fragment order, one packed block per 128 K, the zero folded into the int8 fragment bytes so no a_sum is read",
+    "N a multiple of 16; K divisible by SK*128; M <= 32768; the weight pre-permuted into fragment order, one packed block per 128 K, the zero folded into the int8 fragment bytes so no a_sum is read",
     "int8 A with an f32 per-row scale, unsigned 2-bit W with an f16 scale and integer zero per 128 K, bf16 C, int32 accumulate per group",
     R3D_PRIO_VOCAB_M1 + 15, cGemmW2A8Halo, ROW(tHaloGemmSkinny), halo_gemm_tune_valid, nullptr, nullptr, r3dh_rad_gemm_w2a8, nullptr, r3dh_rad_layout_w2a8, r3dh_rad_relayout_w2a8, nullptr),
 
