@@ -637,6 +637,14 @@ extern "C" void r3d_cfg_moe_q(const RadArgs* a, R3dMoeQCfg* out) {
     out->vgpr = TUNE(a, tMoeGemmQ, "vgpr");
     out->acc = TUNE(a, tMoeGemmQ, "acc");
 }
+/* The split-KV segment count of the decode rows (read by r3dh_attn_args.h's split_of). 0 is
+ * the split law (r3dh_decode_splits, r3d_attn_decode_h256.hip:1186), which reads num_seqs and
+ * max_ctx at issue; fixed counts are for rad-tune. Same list as libhalo's tAttnSplit. */
+static const int64_t kAttnSplits[] = { 0, 8, 16, 32, 64 };
+static const RadTunable tAttnSplit[] = {
+    { "splits", kAttnSplits, NELEM(kAttnSplits), 0,
+      "split-KV segments per sequence; 0 = the split law" },
+};
 extern "C" void r3d_cfg_split(const RadArgs* a, R3dSplitCfg* out) {
     out->splits = TUNE(a, tGemmM16, "sk");
 }
@@ -2128,17 +2136,21 @@ ROW_DEV_NOTUNE("attn_paged_fp8_prefill", "attn_paged", "attn",
  * Paged split-KV decode at head_dim 256 over the int8 cache (kv_store_i8's row, 2 * head_dim + 4
  * bytes a token). Ported from libhalo's decode body; the wave-matrix tile walk is libhalo's.
  */
-ROW_DEV_NOTUNE("attn_decode_h256_gqa6_i8", "attn_paged", "attn",
+ROW_DEV("attn_decode_h256_gqa6_i8", "attn_paged", "attn",
     "paged causal attention, split-KV (decode / speculative verify)",
     "head_dim 256, 6 queries per kv head, paged block 16, q_len*gqa <= 64 (q_len <= 10), no window; the partials are f16 and sized by the scratch hook from n_head, max_seqs and max_ctx",
     D_3,
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G6I8, r3d_rad_attn_decode_h256_i8, r3d_rad_attn_decode_h256_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G6I8,
+    ROW(tAttnSplit), nullptr,
+    r3d_rad_attn_decode_h256_i8, r3d_rad_attn_decode_h256_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
-ROW_DEV_NOTUNE("attn_decode_h256_gqa8_i8", "attn_paged", "attn",
+ROW_DEV("attn_decode_h256_gqa8_i8", "attn_paged", "attn",
     "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
     "head_dim 256, 8 queries per kv head, paged block 16, q_len*gqa <= 64 (q_len <= 8), no window; the same body as attn_decode_h256_gqa6_i8 at gqa 8",
     D_3,
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8I8, r3d_rad_attn_decode_h256_gqa8_i8, r3d_rad_attn_decode_h256_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8I8,
+    ROW(tAttnSplit), nullptr,
+    r3d_rad_attn_decode_h256_gqa8_i8, r3d_rad_attn_decode_h256_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_i8", "attn_paged", "attn",
     D_5,
@@ -2158,11 +2170,13 @@ ROW_DEV_NOTUNE("attn_prefill_h256_gqa8_bf16kv", "attn_paged", "attn",
     "bf16 query, bf16 kv cache, bf16 out",
     R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G8Bf16, r3d_rad_attn_prefill_h256_gqa8_bf16, r3d_rad_attn_prefill_h256_gqa8_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
 
-ROW_DEV_NOTUNE("attn_decode_h256_gqa8_bf16kv", "attn_paged", "attn",
+ROW_DEV("attn_decode_h256_gqa8_bf16kv", "attn_paged", "attn",
     "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
     "head_dim 256, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
     D_7,
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Bf16, r3d_rad_attn_decode_h256_gqa8_bf16, r3d_rad_attn_decode_h256_gqa8_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Bf16,
+    ROW(tAttnSplit), nullptr,
+    r3d_rad_attn_decode_h256_gqa8_bf16, r3d_rad_attn_decode_h256_gqa8_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
 
 ROW_DEV_NOTUNE("attn_decode_h256_gqa2_i8", "attn_paged", "attn",
     "paged causal attention with a sliding window, split-KV (decode / verify)",

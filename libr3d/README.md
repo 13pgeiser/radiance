@@ -71,7 +71,7 @@ The table groups the rows by family; `r3d_rows.cpp` and `r3d.h` hold the full se
 | `collective` | libhalo's multi-card rows, `r3dh_` renamed: `all_reduce` and `all_gather` over P2P IPC scratch as one-shot (2, 3, 4 and 8 ranks; the 2-rank `wht6` payload) and two-shot (3, 4 and 8 ranks; the `ti8` int8 junction) forms plus their narrow `_lane` launches, and the fused junctions `ar_rmsnorm_quant_i8`, `ar_rmsnorm_quant_i8g`, `ar_ln_had_quant_i8`, `ar_rmsnorm_quant_fp8`, `ar_rmsnorm_had_quant_i8g`, `ar_rmsnorm_post_quant_fp8`, `ar_hc_write` and `ar_gather_hc_write` (four-rank takes when the world is 4). Every row constrains `device.p2p` and has a `_host` twin (the same kernel and op over a pinned-host mailbox) for rigs without peer access; each collective is never concurrent, and none has a shape description (a peer is needed), so the selftest's row loop skips them |
 
 The table holds 283 rows over 126 schemas (with generic ops delegated to `libgeneric`); `r3d_selftest` checks every schema slot for slot against
-the `libref.so` beside the plugin. Eighty-seven rows carry tune axes (see
+the `libref.so` beside the plugin. Ninety rows carry tune axes (see
 [Tunable params](#tunable-params)); the rest are single-implementation.
 
 There are two int8 activation rows because the reference has two ops and they are not
@@ -98,6 +98,7 @@ measures the arms a tuned default never reaches.
 | `kw`, `vgpr` | `gemm_nt_q_iqr_m64`, `gemm_nt_q_gated_iqr_m16` | the decode GEMV's K-wave count (0 = by N: 4, 8 or 16 to keep the GEMV near the card's wave limit, 8 below N 2048) and its per-wave VGPR budget (0 = the target's unconstrained allocation, which reproduces the pre-axis object; 128 and 192 are a 12- and 8-wave floor on gfx11) |
 | `acc` | `moe_gemm_bf16`, `moe_gemm_q_e4m3` (arm 2 only), `gemm_nt_q_w4a16asym_m64` / `gemm_nt_q_w5a16_m64` | 0 = f32 accumulate (the default); 1 = the 16-bit-accumulate WMMA form. A precision knob, not a speed one: no throughput gain, a documented low-precision mode (the [wave-matrix builtins](#what-the-family-provides-and-what-it-lacks)) |
 | `sk` | the m16 and m64 GEMM rows | the split-K count |
+| `splits` | `attn_decode_h256_gqa6_i8`, `attn_decode_h256_gqa8_i8`, `attn_decode_h256_gqa8_bf16kv` | split-KV segments per sequence; 0 = the split law (192 workgroups at one or two waves, 128 above that, floored by the context's tiles); fixed counts are for `rad-tune` |
 | `wv` | the m16 and m64 GEMM rows | waves per workgroup |
 | `nt` | the m16 and m64 GEMM rows | the streaming-load form of the weight fetch |
 | `mb` | the m64 GEMM rows | the m-block (row-tile) count per workgroup |

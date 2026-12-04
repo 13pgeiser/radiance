@@ -4,6 +4,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 struct HaloArgs {
     const void*  q;             // (num_seqs*q_len, q_heads, head_dim)  bf16
     const void*  kv;            // (num_blocks, kv_heads, block_size, 2*head_dim)  fp8 e4m3 or bf16
@@ -231,9 +232,17 @@ static inline int fill_paged_row(const RadArgs* a, HaloArgs* r, int expect_head_
     return RAD_OK;
 }
 
-/* The decode rows declare a `splits` axis; its default is 0, which is that same law. */
+/* The decode rows declare a `splits` axis; its default is 0, which is that same law.
+ *
+ * R3D_T142 gates the tuned read (read once, cached): unset or 0 runs the law, which is what every
+ * earlier build ran. libhalo reads the same axis through halo_cfg_split (halo_attn_args.h:168-172);
+ * the law itself was ported verbatim (r3d_attn_decode_h256.hip:1172-1226). */
 static inline int split_of(const RadArgs* a) {
-    (void)a; return 0;  /* libr3d rows have no split tunable: libhalo's law */
+    static const bool on = [] { const char* p = std::getenv("R3D_T142");
+                                return p && p[0] == '1'; }();
+    if (!on) return 0;
+    const int sp = (int)r3dh_geti_or(a, "splits", 0);
+    return sp > 0 ? sp : 0;
 }
 
 
