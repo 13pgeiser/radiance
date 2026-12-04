@@ -35,6 +35,7 @@
 #define RAD_BLOCK_GDN_Q_H
 
 #include "rad_linear.h"
+#include "rad_lora_hook.h"
 
 #include <cmath>
 #include <cstring>
@@ -170,7 +171,7 @@ struct GdnQ {
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
         return pieces && pieces->cu && pieces->cuts(batch->n_tok) &&
                batch->n_tok <= 2 * pieces->rows && (ext_in || pieces->in_ready) && !op_add &&
-               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL;
+               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL && !lora.active();
     }
     /* Whether a step of T rows issues the all-reduce itself, asked by a caller before taking it
      * over; and that all-reduce over rows [r0, r0 + rows) of the output. */
@@ -182,6 +183,13 @@ struct GdnQ {
     /* Set before declare: the `overlap` issue_ar's collective is declared at, 0 for none. */
     int    ar_overlap = 0;
     rad_op op_ar_ov = 0;
+
+    /* Optional LoRA (rad_lora_hook.h), off unless `lora.prefix` is set before declare: sites qkv
+     * and z on the in-projection's two parts, a and b on the a|b projection, out on the out
+     * projection's partial sum. Only on the whole-step path; with it set the piece paths are not
+     * taken. */
+    LoraHook lora{};
+    LoraSite ls_qkv{}, ls_z{}, ls_a{}, ls_b{}, ls_out{};
     /* Set before declare for plain bf16 / bf16x12 trunks: fuses qkv|a|b into ssm_in, keeps z in
      * ssm_z, declares weights via decl_linear_bf16, and uses exact-wire ar_rmsnorm. */
     bool       bf16_pack = false;
@@ -395,6 +403,30 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.ab));
     }
+    if (lora.active()) {
+        /* B rows cut as the base rows are: [q|k|v] by part, z by V head, a and b by V head. */
+        LoraCut qkv = lora_even(RAD_SHARD_ROW), z = lora_even(RAD_SHARD_ROW), ab = z;
+        qkv.np = 3; qkv.parts[0] = qkv.parts[1] = cfg.k_dim(); qkv.parts[2] = v_dim;
+        if (cfg.uneven()) {
+            const int64_t kl = cfg.k_first * cfg.head_k, vl = cfg.v_first * cfg.head_v;
+            const int64_t ka = cfg.n_head_k_all * cfg.head_k, va = cfg.n_head_v_all * cfg.head_v;
+            qkv.n = 3;      /* the parts above, each at its span */
+            const int64_t lo[3] = { kl, kl, vl }, hi[3] = { kl + cfg.k_dim(), kl + cfg.k_dim(), vl + v_dim };
+            const int64_t tot[3] = { ka, ka, va };
+            for (int i = 0; i < 3; ++i) { qkv.lo[i] = lo[i]; qkv.hi[i] = hi[i]; qkv.tot[i] = tot[i]; }
+            z = lora_span(RAD_SHARD_ROW, vl, vl + v_dim);
+            ab = lora_span(RAD_SHARD_ROW, cfg.v_first, cfg.v_first + cfg.n_head_v);
+        }
+        const LoraCut whole{};
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "qkv", g.n_embd, conv_dim, whole, qkv, w.h.x, w.in.x,
+                                  g.max_tok, &ls_qkv));
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "z", g.n_embd, v_dim, whole, z, w.h.x, w.in.x,
+                                  g.max_tok, &ls_z));
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "a", g.n_embd, cfg.n_head_v, whole, ab, w.h.x, w.ab,
+                                  g.max_tok, &ls_a));
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "b", g.n_embd, cfg.n_head_v, whole, ab, w.h.x, w.ab,
+                                  g.max_tok, &ls_b));
+    }
 
     /* ---- the chunked path. As in the bf16 block, except `a` and `b_gate` are views of `ab`. */
     op_conv_prep = rw(b, RAD_OP(b, "gdn_conv_prep",
@@ -512,6 +544,13 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                              RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
                              cfg.uneven() ? cfg.v_first * cfg.head_v + v_dim : 0));
+    if (lora.active()) {
+        const int64_t vl = cfg.v_first * cfg.head_v;
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "out", v_dim, g.n_embd,
+                                  cfg.uneven() ? lora_span(RAD_SHARD_COL, vl, vl + v_dim)
+                                               : lora_even(RAD_SHARD_COL),
+                                  LoraCut{}, w.o.x, w.h.x, g.max_tok, &ls_out));
+    }
 
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
@@ -671,6 +710,13 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         in.step(c, w.h, w.in.x, T);
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     }
+    if (lora.on) {
+        const RadOperand x = brows(w.h.x, T);
+        lora_issue(c, lora, ls_qkv, x, bcol(w.in.x, 0, conv_dim, T), 0, T);
+        lora_issue(c, lora, ls_z, x, bcol(w.in.x, conv_dim, v_dim, T), 0, T);
+        lora_issue(c, lora, ls_a, x, bcol(w.ab, 0, H, T), 0, T);
+        lora_issue(c, lora, ls_b, x, bcol(w.ab, H, H, T), 0, T);
+    }
 
     /* Each path runs over its own run of sequences. The step is sorted decode-first: decode rows
      * are sequences [0, D) with tokens [0, DT), prefill chunks are [D, S) with the rest. A pure
@@ -758,7 +804,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     /* The output a piece at a time where the caller takes the all-reduce that way (ArPieces): the
      * gated norm, quantiser and out projection are per row, so a pure prefill step can finish them
      * a piece at a time and hand off each piece's reduction behind it. */
-    const bool cut = !own_ar && pieces && pieces->cuts(T) && D == 0 && P > 0 && !op_add;
+    const bool cut = !own_ar && pieces && pieces->cuts(T) && D == 0 && P > 0 && !op_add &&
+                     !lora.active();
     /* A checkpoint inside the step (RadBatch::ckpt_cut): the convolution, solve and scan run over
      * [0, cut) and [cut, T) as two pieces, each the chunk of those rows (the state handed on
      * through the cache, the second piece's context its first row's position, as ArPieces' pieces
@@ -840,6 +887,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     }
 
     out.step(c, w.o, w.h.x, T);
+    lora_issue(c, lora, ls_out, brows(w.o.x, T), brows(w.h.x, T), 0, T);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));

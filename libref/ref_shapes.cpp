@@ -502,6 +502,18 @@ int ref_ds41_loop_cd_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     return o.finish("ds41_loop_cd", operand, out);
 }
 
+/* The Entry form: every operand present. */
+int ref_loop_mix_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    if (M <= 0 || n <= 0 || hc < 1) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, {M, hc * n}); o.t(D, {M, hc * n}); o.t(D, {M, hc * n});
+    o.t((uint32_t)RAD_F32, {hc, n}); o.t((uint32_t)RAD_F32, {hc, n}); o.t((uint32_t)RAD_F32, {hc, n});
+    o.t(D, {M, hc * n});
+    return o.finish("loop_mix", operand, out);
+}
+
 SHAPE_FN(mhc_head) {
     int64_t M, n, hc;
     if (!mhc_geom(p, n_p, &M, &n, &hc)) return RAD_E_UNSUPPORTED;

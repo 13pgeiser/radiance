@@ -1017,6 +1017,69 @@ TEST(ds41_loop_zero_gates_and_zero_omega_are_bit_identities) {
     CHECK_EQ(diff_s, 0);
 }
 
+/* loop_mix, the looped Qwen4-Exp adapter's Entry (s present) and mixer (s absent), against the
+ * formula in double; delta laid out as x, [M, hc*n]. In place over x, then zero
+ * gates give x bit for bit. */
+TEST(loop_mix_matches_the_formula_and_zero_gates_are_identity) {
+    const int64_t hc = 4;
+    std::mt19937 g(77);
+    for (const int64_t n : { 8, 300, 2560 })
+        for (const bool with_s : { true, false }) {
+            const int64_t M = 3, R = M * hc, W = M * hc * n;
+            T x(RAD_BF16, {M, hc * n}), s(RAD_BF16, {M, hc * n}), d(RAD_BF16, {M, hc * n});
+            T cx(RAD_F32, {hc, n}), cd(RAD_F32, {hc, n}), cs(RAD_F32, {hc, n});
+            T out(RAD_BF16, {M, hc * n});
+            loop_fill(x, W, g, 1.0); loop_fill(s, W, g, 3.0); loop_fill(d, W, g, 1.0);
+            loop_fill(cx, hc * n, g, 0.1); loop_fill(cd, hc * n, g, 0.1); loop_fill(cs, hc * n, g, 0.1);
+            const auto args = [&](A& a, const T& xin, const T& o) -> A& {
+                a.t(xin);
+                if (with_s) a.t(s); else a.tnull();
+                a.t(d).t(cx).t(cd);
+                if (with_s) a.t(cs); else a.tnull();
+                return a.t(o).i("M", M).i("n", n).i("hc", hc).d("eps", 1e-6).s("dtype", "bf16");
+            };
+            A m;
+            REQUIRE_EQ(run("loop_mix", args(m, x, out)), RAD_OK);
+            int bad = 0;
+            for (int64_t r = 0; r < R; ++r) {
+                const int64_t base = (r / hc) * hc * n + (r % hc) * n, j = r % hc;
+                const double k = loop_rms(x, r, n, hc) / loop_rms(s, r, n, hc);
+                for (int64_t i = 0; i < n; ++i) {
+                    const double xv = x.at(base + i), dv = d.at(base + i);
+                    const double sh = with_s ? s.at(base + i) * k : 0.0;
+                    const double want = xv + cx.at(j * n + i) * xv + cd.at(j * n + i) * dv +
+                                        (with_s ? cs.at(j * n + i) * sh : 0.0);
+                    const double tol = std::ldexp(std::fabs(want), -8) +
+                                       1e-5 * (std::fabs(xv) + std::fabs(sh) + std::fabs(dv));
+                    bad += std::fabs(out.at(base + i) - want) > tol;
+                }
+            }
+            if (bad) fprintf(stderr, "    n %lld s %d: %d outputs off\n", (long long)n, (int)with_s, bad);
+            CHECK_EQ(bad, 0);
+            if (with_s) {       /* Entry as the model issues it: written over s */
+                T so(RAD_BF16, {M, hc * n});
+                for (int64_t i = 0; i < W; ++i) so.set(i, s.at(i));
+                A al;
+                al.t(x).t(so).t(d).t(cx).t(cd).t(cs).t(so).i("M", M).i("n", n).i("hc", hc).d("eps", 1e-6)
+                    .s("dtype", "bf16");
+                REQUIRE_EQ(run("loop_mix", al), RAD_OK);
+                int off = 0;
+                for (int64_t i = 0; i < W; ++i) off += bits16(so, i) != bits16(out, i);
+                CHECK_EQ(off, 0);
+            }
+
+            T before(RAD_BF16, {M, hc * n});
+            x.set(7, -0.0f); x.set(8, 0.0f);
+            for (int64_t i = 0; i < W; ++i) before.set(i, x.at(i));
+            for (int64_t i = 0; i < hc * n; ++i) { cx.set(i, 0.0f); cd.set(i, 0.0f); cs.set(i, 0.0f); }
+            A zm;
+            REQUIRE_EQ(run("loop_mix", args(zm, x, x)), RAD_OK);
+            int diff = 0;
+            for (int64_t i = 0; i < W; ++i) diff += bits16(x, i) != bits16(before, i);
+            CHECK_EQ(diff, 0);
+        }
+}
+
 /* gemm_nt_ggml over native blocks of every type it reads: each weight row dequantised as
  * llama.cpp's dequantize_row_<type> does, dotted in f32 in index order, so the product equals a
  * dot over those dequantised values bit for bit -- and the logical f32 form of the same weight
@@ -2498,7 +2561,7 @@ TEST(op_vocabulary) {
 
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
         "mtp_enter",
-        "ds41_loop_entry_prep", "ds41_loop_entry_mix", "ds41_loop_cd",
+        "ds41_loop_entry_prep", "ds41_loop_entry_mix", "ds41_loop_cd", "loop_mix",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
         "swiglu_clamped", "router_sigmoid_topk", "router_ernie_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
@@ -13474,6 +13537,7 @@ std::vector<Geo> geometries() {
         G("ds41_loop_entry_mix", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).s("dtype", "bf16")),
         G("ds41_loop_cd", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("omega", 0.3)
                                   .s("dtype", "bf16")),
+        G("loop_mix", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).s("dtype", "bf16")),
         G("mhc_head", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("hc_eps", 1e-6)
                               .i("eps_outside", 1).s("dtype", "f32")),
         G("kda_update", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 8)

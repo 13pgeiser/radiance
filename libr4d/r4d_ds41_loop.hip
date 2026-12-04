@@ -5,14 +5,16 @@
 //                         s_hat = (s/rms(s)) * (rms(a)/rms(ns)), a where the bracket is zero
 //   ds41_loop_cd          pushed = s + omega*(s - ref), out = pushed * (rms(s)/rms(pushed));
 //                         omega 0 copies s
+//   loop_mix              out = x + (cx[j]*x + cd[j]*delta + cs[j]*(s/rms(s))*rms(x)), x where the
+//                         bracket is zero; s and cs absent together (the looped Qwen4-Exp mixer)
 //
 // A row r is one (token t, stream j), r = t*hc + j: columns [j*n, (j+1)*n) of the [M, hc*n]
 // operands, row r of the [M*hc, ...] ones. rms(x) = sqrt(mean(x^2) + eps). f32 throughout, each
 // output rounded once (RNE). libref/ref_mhc.cpp is the oracle; only the order of a row's sum of
 // squares differs (a thread's strided partial, a wave butterfly, then the waves in order).
 //
-// prep and cd: one 256-thread workgroup a row (grid-strided). mix: one thread a column, a grid row
-// a row, no reduction.
+// prep, cd and loop_mix: one 256-thread workgroup a row (grid-strided). mix: one thread a column,
+// a grid row a row, no reduction.
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_common.h"
@@ -124,6 +126,41 @@ __global__ __launch_bounds__(kLoopT) void loop_cd_kernel(
     }
 }
 
+__global__ __launch_bounds__(kLoopT) void loop_mix_kernel(
+    const uint16_t* x, long long xld, const uint16_t* s, long long sld,
+    const uint16_t* __restrict__ d, long long dld, const float* __restrict__ cx,
+    const float* __restrict__ cd, const float* __restrict__ cs, uint16_t* out, long long old,
+    int n, int hc, long long R, float eps) {
+    __shared__ float lds[kLoopW];
+    for (long long r = blockIdx.x; r < R; r += gridDim.x) {
+        const long long t = r / hc, j = r % hc, c0 = j * (long long)n;
+        const uint16_t* xr = x + t * xld + c0;
+        float k = 0.0f;
+        if (s) {   /* uniform across the grid: every thread takes the same branch */
+            const uint16_t* sr = s + t * sld + c0;
+            float sx = 0.0f, ss = 0.0f;
+            for (int i = (int)threadIdx.x; i < n; i += kLoopT) {
+                const float a = bf16_to_f32(xr[i]), b = bf16_to_f32(sr[i]);
+                sx += a * a;
+                ss += b * b;
+            }
+            sx = loop_block_sum(sx, lds);
+            ss = loop_block_sum(ss, lds);
+            k = sqrtf(sx / (float)n + eps) / sqrtf(ss / (float)n + eps);
+        }
+        const uint16_t* dr = d + t * dld + c0;
+        uint16_t* orow = out + t * old + c0;
+        for (int i = (int)threadIdx.x; i < n; i += kLoopT) {
+            const long long c = c0 + i;
+            const uint16_t xb = xr[i];
+            const float xv = bf16_to_f32(xb);
+            float u = cx[c] * xv + cd[c] * bf16_to_f32(dr[i]);
+            if (s) u += cs[c] * (bf16_to_f32(s[t * sld + c]) * k);
+            orow[i] = u == 0.0f ? xb : f32_to_bf16(xv + u);   /* zero gates: x's own bits */
+        }
+    }
+}
+
 bool loop_geom(const RadArgs* a, long long* n, long long* hc) {
     *n = r4d_geti_or(a, "n", 0);
     *hc = r4d_geti_or(a, "hc", 0);
@@ -212,4 +249,35 @@ extern "C" int r4d_rad_ds41_loop_cd(const RadArgs* a, RadStream stream) {
                              (const uint16_t*)r4d_addr(s), sld, (const uint16_t*)r4d_addr(ref), rld,
                              (uint16_t*)r4d_addr(y), yld, (int)n, (int)hc, R, (float)eps,
                              (float)om));
+}
+
+/* x [M, hc*n] bf16, s [M, hc*n] bf16 or absent, delta [M, hc*n] bf16, cx, cd [hc, n] f32, cs
+ * [hc, n] f32 (absent with s) -> out [M, hc*n] bf16 (may alias x or s). */
+extern "C" int r4d_rad_loop_mix(const RadArgs* a, RadStream stream) {
+    const RadTensor *x = r4d_opt(a, 0), *s = r4d_opt(a, 1), *d = r4d_opt(a, 2),
+                    *cx = r4d_opt(a, 3), *cd = r4d_opt(a, 4), *cs = r4d_opt(a, 5),
+                    *y = r4d_opt(a, 6);
+    if (!x || !d || !cx || !cd || !y || !s != !cs) return R4D_NO(RAD_E_INVAL);
+    long long n, hc;
+    const double eps = r4d_getf(a, "eps", 0.0);
+    if (!loop_geom(a, &n, &hc) || !(eps > 0.0)) return R4D_NO(RAD_E_SHAPE);
+    if (!bf16s({ x, d, y }) || (s && !bf16s({ s }))) return R4D_NO(RAD_E_DTYPE);
+    for (const RadTensor* g : { cx, cd, cs }) {
+        if (!g) continue;
+        if (g->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        if (!r4d_contig(g) || r4d_numel(g) != hc * n) return R4D_NO(RAD_E_SHAPE);
+    }
+    long long M = 0, Ms = 0, My = 0, Md = 0;
+    const long long xld = r4d_rows_pitch(x, hc * n, &M);
+    const long long sld = s ? r4d_rows_pitch(s, hc * n, &Ms) : 0;
+    const long long yld = r4d_rows_pitch(y, hc * n, &My), dld = r4d_rows_pitch(d, hc * n, &Md);
+    if (xld < 0 || sld < 0 || yld < 0 || dld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M < 1 || (s && Ms != M) || My != M || Md != M) return R4D_NO(RAD_E_SHAPE);
+    const long long R = M * hc;
+    return launched(R4D_EMIT(stream, loop_mix_kernel, dim3(grid_rows(R)), dim3(kLoopT), 0,
+                             (const uint16_t*)r4d_addr(x), xld,
+                             s ? (const uint16_t*)r4d_addr(s) : nullptr, sld,
+                             (const uint16_t*)r4d_addr(d), dld, (const float*)r4d_addr(cx),
+                             (const float*)r4d_addr(cd), cs ? (const float*)r4d_addr(cs) : nullptr,
+                             (uint16_t*)r4d_addr(y), yld, (int)n, (int)hc, R, (float)eps));
 }

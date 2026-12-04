@@ -427,6 +427,9 @@ int ref_ds41_loop_cd(const RadArgs*, RadStream);
 REF_SHAPE_FN(ref_ds41_loop_entry_prep);
 REF_SHAPE_FN(ref_ds41_loop_entry_mix);
 REF_SHAPE_FN(ref_ds41_loop_cd);
+/* Looped Qwen4-Exp: the Entry and the cross-pass mixer as one op (ref_mhc.cpp) */
+int ref_loop_mix(const RadArgs*, RadStream);
+REF_SHAPE_FN(ref_loop_mix);
 
 /* ERNIE-5.5 ops */
 REF_OP_DECL(ref_mhc_head);

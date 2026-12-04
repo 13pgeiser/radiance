@@ -171,6 +171,11 @@ static const RadConstraint cDs41Loop[] = { C_GE("M", 1), C_GE("n", 1), C_GE("hc"
   "any M and n, hc >= 1; a workgroup a (token, stream) row", "bf16 s, ref and out",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41Loop), NOTUNE,
   nullptr, nullptr, r4d_rad_ds41_loop_cd, nullptr, nullptr, nullptr, r4d_shape_ds41_loop_cd },
+{ "loop_mix_bf16", "loop_mix", "norm",
+  "looped Qwen4-Exp Entry and mixer: x + cx x + cd delta + cs rms-matched s, x bit for bit at zero",
+  "any M and n, hc >= 1; a workgroup a (token, stream) row", "bf16 x, s, delta and out, f32 cx, cd "
+  "and cs", RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41Loop), NOTUNE,
+  nullptr, nullptr, r4d_rad_loop_mix, nullptr, nullptr, nullptr, r4d_shape_loop_mix },
 { "mhc_collapse_bf16", "mhc_collapse", "norm", "x = sum over streams of pre[j] h[j]",
   "any M and n, hc 2..8; eight columns a thread on 16-byte rows", "bf16 h and x, f32 pre",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDs41MhcCollapse), NOTUNE,

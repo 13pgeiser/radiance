@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <random>
 #include <vector>
 
@@ -172,6 +173,66 @@ void cd_in_place(int64_t M, int64_t n) {
     if (!ok) ++failures;
 }
 
+/* loop_mix (the looped Qwen4-Exp Entry and mixer) in place over x, as the model runs the mixer:
+ * with s (Entry) and without, against the formula in double; Entry again written over s, as the
+ * model runs it, gives the same bits; then zero gates give x bit for bit. */
+void loop_mix(int64_t M, int64_t n, bool with_s) {
+    const int64_t W = kHc * n, R = M * kHc;
+    std::vector<uint16_t> x((size_t)(M * W)), s((size_t)(M * W)), delta((size_t)(M * W));
+    std::vector<float> cx((size_t)W), cdv((size_t)W), cs((size_t)W);
+    fill(x, 1.0); fill(s, 3.0); fill(delta, 1.0);
+    std::normal_distribution<float> nd(0.0f, 0.1f);
+    for (int64_t i = 0; i < W; ++i) { cx[(size_t)i] = nd(rng); cdv[(size_t)i] = nd(rng); cs[(size_t)i] = nd(rng); }
+    const std::vector<uint16_t> x0 = x;
+    RadTensor none{};
+    Params pp; pp.i("M", M); pp.i("n", n); pp.i("hc", kHc); pp.d("eps", 1e-6); pp.str("dtype", "bf16");
+    const auto run = [&](float* gx, float* gd, float* gs, uint16_t* out = nullptr) {
+        return launch(r4d_rad_loop_mix,
+                      { tens(x.data(), RAD_BF16, M, W, W),
+                        with_s ? tens(s.data(), RAD_BF16, M, W, W) : none,
+                        tens(delta.data(), RAD_BF16, M, W, W), tens(gx, RAD_F32, kHc, n, n),
+                        tens(gd, RAD_F32, kHc, n, n), with_s ? tens(gs, RAD_F32, kHc, n, n) : none,
+                        tens(out ? out : x.data(), RAD_BF16, M, W, W) }, pp);
+    };
+    int rc = run(cx.data(), cdv.data(), cs.data());
+    int bad = 0;
+    for (int64_t r = 0; rc == RAD_OK && r < R; ++r) {
+        const int64_t b = (r / kHc) * W + (r % kHc) * n, j = r % kHc;
+        double sx = 0, ss = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            sx += bf(x0[(size_t)(b + i)]) * bf(x0[(size_t)(b + i)]);
+            ss += bf(s[(size_t)(b + i)]) * bf(s[(size_t)(b + i)]);
+        }
+        const double k = std::sqrt(sx / n + 1e-6) / std::sqrt(ss / n + 1e-6);
+        for (int64_t i = 0; i < n; ++i) {
+            const size_t g = (size_t)(j * n + i);
+            const double xv = bf(x0[(size_t)(b + i)]), d = bf(delta[(size_t)(b + i)]);
+            const double sh = with_s ? bf(s[(size_t)(b + i)]) * k : 0.0;
+            const double want = xv + cx[g] * xv + cdv[g] * d + (with_s ? cs[g] * sh : 0.0);
+            const double tol = std::ldexp(std::fabs(want), -8) + 1e-5 * (std::fabs(xv) + std::fabs(sh) + std::fabs(d));
+            bad += std::fabs(bf(x[(size_t)(b + i)]) - want) > tol;
+        }
+    }
+    const std::vector<uint16_t> res = x;
+    x = x0;
+    bool alias = true;
+    if (with_s && rc == RAD_OK) {
+        std::vector<uint16_t> so = s;
+        rc = run(cx.data(), cdv.data(), cs.data(), s.data());
+        alias = s == res;
+        s = so;
+    }
+    x[7] = 0x8000; x[8] = 0;
+    const std::vector<uint16_t> z0 = x;
+    std::vector<float> zero((size_t)W, 0.0f);
+    if (rc == RAD_OK) rc = run(zero.data(), zero.data(), zero.data());
+    const bool ok = rc == RAD_OK && !bad && alias && x == z0;
+    std::printf("  loop_mix M %lld n %4lld %s: rc %d, %d off, over s %s, zero gates %s  %s\n", (long long)M,
+                (long long)n, with_s ? "entry" : "mixer", rc, bad, alias ? "==" : "!=",
+                x == z0 ? "==" : "!=", ok ? "PASS" : "FAIL");
+    if (!ok) ++failures;
+}
+
 }  // namespace
 
 int main() {
@@ -183,6 +244,10 @@ int main() {
     check(3, 5120, 20480 + 64);
     identities(2, 5120);
     cd_in_place(2, 300);
+    for (bool with_s : { true, false }) {
+        loop_mix(3, 300, with_s);
+        loop_mix(2, 2560, with_s);   /* Qwen4-Exp's stream width */
+    }
     std::printf("ds41 loop: %d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

@@ -14,6 +14,14 @@ namespace {
 bool matrix(const RadTensor& t, int64_t rows, int64_t cols) {
     return t.data && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols;
 }
+/* [rows, cols] over any leading dims: the looped-depth ops' [M*hc, n] planes, which a caller may
+ * declare [M, hc, n] so the same bytes read as [M, hc*n] rows elsewhere (rowoff walks them). */
+bool rows_of(const RadTensor& t, int64_t rows, int64_t cols) {
+    if (!t.data || t.rank < 2 || t.shape[t.rank - 1] != cols) return false;
+    int64_t r = 1;
+    for (uint32_t i = 0; i + 1 < t.rank; ++i) r *= t.shape[i];
+    return r == rows;
+}
 
 int64_t part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }
 
@@ -359,7 +367,7 @@ int ref_ds41_loop_entry_prep(const RadArgs* a, RadStream) {
     const auto &x = a->t[0], &s = a->t[1], &pair = a->t[2], &st = a->t[3];
     if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
     const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
-    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !matrix(pair, R, 2 * n) ||
+    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !rows_of(pair, R, 2 * n) ||
         !matrix(st, R, 3) || st.dtype != RAD_F32)
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
@@ -443,6 +451,43 @@ int ref_ds41_loop_cd(const RadArgs* a, RadStream) {
         for (int64_t i = 0; i < n; ++i) {
             const float sv = L.at(s, r, i), p = sv + om * (sv - L.at(ref, r, i));
             stt(&y, L.off(y, r, i), p * k);
+        }
+    }
+    return RAD_OK;
+}
+
+/* The looped Qwen4-Exp adapter's Entry and cross-pass mixer (docs/LOOPED-QWEN4EXP.md), one op:
+ *   out = x + (cx[j]*x + cd[j]*delta + cs[j]*(s/rms(s))*rms(x))
+ * per (token, stream) row; s and cs are absent together (the mixer), and their term is then 0.
+ * Where the bracket is zero x is stored as read, so zero gates give x bit for bit. out may alias x
+ * or s: a row's rms values are taken before any of it is written. */
+int ref_loop_mix(const RadArgs* a, RadStream) {
+    if (!a || !a->t || a->n_t < 7) return RAD_E_INVAL;      /* s and cs may be absent */
+    for (const int i : { 0, 2, 3, 4, 6 }) if (!rad_arg_in(a, i)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    const float eps = p_f32(a, "eps", 0);
+    if (L.n <= 0 || L.hc < 1 || !std::isfinite(eps) || eps <= 0.0f) return RAD_E_SHAPE;
+    const auto present = [](const RadTensor& t) { return t.data && t.dtype != RAD_DT_INVALID; };
+    const auto &x = a->t[0], &s = a->t[1], &d = a->t[2], &cx = a->t[3], &cd = a->t[4];
+    const auto &cs = a->t[5], &y = a->t[6];
+    const bool hs = present(s);
+    if (hs != present(cs)) return RAD_E_INVAL;
+    if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
+    const auto gate = [&](const RadTensor& t) { return matrix(t, L.hc, n) && t.dtype == RAD_F32; };
+    if (!matrix(x, M, L.hc * n) || (hs && !matrix(s, M, L.hc * n)) || !matrix(d, M, L.hc * n) ||
+        !gate(cx) || !gate(cd) || (hs && !gate(cs)) || !matrix(y, M, L.hc * n))
+        return RAD_E_SHAPE;
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < R; ++r) {
+        const int64_t j = r % L.hc;
+        const float k = hs ? L.rms(x, r, eps) / L.rms(s, r, eps) : 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            const float xv = L.at(x, r, i);
+            float u = ldt(&cx, rowoff(&cx, j, n) + i * laststride(&cx)) * xv +
+                      ldt(&cd, rowoff(&cd, j, n) + i * laststride(&cd)) * L.at(d, r, i);
+            if (hs) u += ldt(&cs, rowoff(&cs, j, n) + i * laststride(&cs)) * (L.at(s, r, i) * k);
+            stt(&y, L.off(y, r, i), u == 0.0f ? xv : xv + u);
         }
     }
     return RAD_OK;

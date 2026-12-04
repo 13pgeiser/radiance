@@ -1412,6 +1412,7 @@ std::vector<Case> build_cases() {
         add("ds41_loop_entry_prep", { HI("M", 3), HI("n", 129), HI("hc", 4), HF("eps", 1e-6),
                                       HS("dtype", dt) });
         add("ds41_loop_entry_mix", { HI("M", 3), HI("n", 129), HI("hc", 4), HS("dtype", dt) });
+        add("loop_mix", { HI("M", 3), HI("n", 129), HI("hc", 4), HF("eps", 1e-6), HS("dtype", dt) });
         for (double om : { 0.0, 0.3 })
             add("ds41_loop_cd", { HI("M", 3), HI("n", 129), HI("hc", 4), HF("eps", 1e-6),
                                   HF("omega", om), HS("dtype", dt) });

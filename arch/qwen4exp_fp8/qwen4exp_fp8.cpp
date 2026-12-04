@@ -135,6 +135,58 @@ constexpr int64_t kPrefetchBlocksVerify = 32;
  * takes the memory from the connection's own. */
 constexpr int64_t kRouterPrefetchBytes = (int64_t)4 << 20;
 
+/* ------------------------------------------------------------------ looped depth
+ * docs/LOOPED-QWEN4EXP.md. The core, layers [lo, hi), runs twice a step: pass 0 as stock, pass 1
+ * from Entry (the anchor, the stream before layer lo, and pass 0's output s0) with a cross-pass
+ * mixer in front of each core layer, a KV state of its own (each core layer's virtual layer id,
+ * Loop::vid) and the adapter's LoRA; the coda [hi, n) runs once, its first `coda` layers with
+ * their LoRA. Depth 1 is the
+ * stock model, op for op. Without an adapter pass 1 starts from the anchor and runs bare.
+ * shortcut: the knobs are environment variables read at declare, as deepseek41's looped depth;
+ * promote them to the ABI once the experiment holds. */
+constexpr int64_t kLoopRank = 16, kLoopMixRank = 128, kLoopSteps = 16;
+struct Loop {
+    int     depth = 1;
+    /* shortcut: the adapter's core (its loop_config core_start, core_end), fixed; read it from the
+     * adapter's config to serve another. */
+    int64_t lo = 16, hi = 32;
+    int64_t coda = 8;           /* the adapter's coda_lora_layers: LoRA on [hi, hi + coda) */
+    bool    lora = false;
+    int     vbase = 0;          /* pass 1's KV layer ids: vbase + (l - lo) */
+    int  vid(int64_t l) const { return vbase + (int)(l - lo); }
+    bool core(int64_t l) const { return depth > 1 && l >= lo && l < hi; }
+    bool hooked(int64_t l) const { return lora && l >= lo && l < hi + coda; }
+};
+static int read_loop(Loop& lp, int64_t n_layer, int64_t ple_layer) {
+    if (const char* s = std::getenv("RADIANCE_Q4X_LOOP_DEPTH")) {
+        char* e = nullptr;
+        const long v = std::strtol(s, &e, 10);
+        if (e == s || *e || v < 1 || v > 2) {
+            fprintf(stderr, "radiance: qwen4exp: RADIANCE_Q4X_LOOP_DEPTH '%s' is not 1 or 2\n", s);
+            return RAD_E_INVAL;
+        }
+        lp.depth = (int)v;
+    }
+    if (lp.depth < 2) return RAD_OK;
+    const char* ad = std::getenv("RADIANCE_Q4X_LOOP_ADAPTER");
+    lp.lora = ad && *ad && std::strcmp(ad, "0") != 0;
+    if (lp.hi - lp.lo != kLoopSteps || lp.lo < 1 || lp.hi + lp.coda > n_layer) {
+        fprintf(stderr, "radiance: qwen4exp: loop core %lld:%lld does not fit %lld layers\n",
+                (long long)lp.lo, (long long)lp.hi, (long long)n_layer);
+        return RAD_E_UNSUPPORTED;
+    }
+    /* The reference asserts the n-gram embedding is in the prelude: pass 1 must not add it again. */
+    if (ple_layer >= lp.lo && ple_layer < lp.hi) {
+        fprintf(stderr, "radiance: qwen4exp: the PLE layer %lld is inside the loop core\n",
+                (long long)ple_layer);
+        return RAD_E_UNSUPPORTED;
+    }
+    /* Past the MTP head's id. Relies on the head being one layer at n_layer with a cache of its
+     * own (not rad_drafter_shared_kv), and on every virtual id sharing its group with trunk layers. */
+    lp.vbase = (int)n_layer + 1;
+    return RAD_OK;
+}
+
 struct Layer {
     int          full = 0;
     HyperConn    hc_mix;     /* in front of the attention or the delta net */
@@ -264,6 +316,20 @@ struct Model {
 
     std::vector<Layer> layers;
 
+    /* ---- looped depth (Loop). Index 0 of the per-step arrays is Entry, i + 1 the mixer in front
+     * of core layer lo + i. `tall` [T, 128 * 17] f32 is every one's projection of the pass-0
+     * output and anchor, made once at Entry (one lora_shrink_w over `pair`) and read through pass
+     * 1, so it is live for the whole step. */
+    Loop       loop{};
+    int64_t    lp_nmax = 0;
+    rad_buf    lp_anchor = 0, lp_pair = 0, lp_stats = 0, lp_tall = 0, lp_delta = 0;
+    rad_buf    lp_slot = 0, lp_scale = 0, lp_t = 0;
+    rad_op     lp_slot_op = 0, lp_scale_op = 0, lp_save = 0, lp_load = 0, lp_prep = 0,
+               lp_shrink = 0, lp_zero = 0;
+    rad_op     lp_expand[kLoopSteps + 1] = {}, lp_mix[kLoopSteps + 1] = {};
+    rad_weight lp_a = 0, lp_cs = 0;
+    rad_weight lp_b[kLoopSteps + 1] = {}, lp_cx[kLoopSteps + 1] = {}, lp_cd[kLoopSteps + 1] = {};
+
     rad_weight w_tok = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0, op_gather = 0, op_logits = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
@@ -346,6 +412,66 @@ static void block_slice(int64_t nb, int world, int64_t place, int64_t* lo, int64
     const int64_t b0 = place * base + std::min<int64_t>(place, extra);
     *lo = b0 * RAD_SCALE_GROUP;
     *hi = (b0 + base + (place < extra ? 1 : 0)) * RAD_SCALE_GROUP;
+}
+
+/* ------------------------------------------------------------------ looped depth: declare */
+static rad_op loop_copy(RadBuilder* b, int64_t T, int64_t n, rad_buf from, rad_buf to) {
+    return rw(b, RAD_OP(b, "cast",
+                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", n), RAD_STR("from", "bf16"),
+                                   RAD_STR("to", "bf16")),
+                        RAD_NOWEIGHTS),
+              {from}, {to});
+}
+
+/* Entry (docs/LOOPED-QWEN4EXP.md section 2), behind the core where pass 0 ends:
+ *   pair  = [s0/rms(s0) | anchor/rms(anchor)] a stream        ds41_loop_entry_prep
+ *   tall  = pair (as [T, 2 HN]) @ loop.a^T                    one lora_shrink_w, R = 128 * 17
+ *   delta = tall[:, 0:128] @ loop.entry.b^T                   fill 0, lora_expand_w
+ *   h     = anchor + (cx anchor + cd delta + cs s0_hat)       loop_mix
+ * and mixer i, in front of core layer lo + i in pass 1, on columns 128 (i + 1) of the same `tall`:
+ *   h     = h + (cx h + cd delta_i)                           loop_mix without s.
+ * The converter folds the norm weights, the stream order and the gates (loop.a, cx, cd, cs).
+ * Without an adapter Entry is the anchor. */
+static int loop_declare_entry(RadBuilder* b, Model& m, int64_t T, int64_t HN) {
+    if (!m.loop.lora) return (m.lp_load = loop_copy(b, T, HN, m.lp_anchor, m.b_h)) ? RAD_OK : RAD_E_INVAL;
+    const int64_t hc = m.hccfg.hc, n = m.g.n_embd, R = kLoopMixRank * (kLoopSteps + 1);
+    m.lp_prep = rw(b, RAD_OP(b, "ds41_loop_entry_prep",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", n), RAD_INT("hc", hc),
+                                        RAD_F64("eps", 1e-6), RAD_STR("dtype", "bf16")),
+                             RAD_NOWEIGHTS),
+                   {m.lp_anchor, m.b_h}, {m.lp_pair, m.lp_stats});
+    m.lp_shrink = rw(b, RAD_OP(b, "lora_shrink_w",
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("K", 2 * HN), RAD_INT("R", R),
+                                          RAD_INT("S", 1), RAD_STR("dtype", "bf16")),
+                               RAD_WEIGHTS(m.lp_a)),
+                     {m.lp_pair, m.lp_slot}, {m.lp_tall});
+    m.lp_zero = rw(b, RAD_OP(b, "fill",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", HN),
+                                        RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                             RAD_NOWEIGHTS),
+                   {}, {m.lp_delta});
+    bool ok = m.lp_prep && m.lp_shrink && m.lp_zero;
+    for (int64_t i = 0; i <= kLoopSteps; ++i) {
+        m.lp_expand[i] = rw(b, RAD_OP(b, "lora_expand_w",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", HN),
+                                                 RAD_INT("R", kLoopMixRank), RAD_INT("S", 1),
+                                                 RAD_STR("dtype", "bf16")),
+                                      RAD_WEIGHTS(m.lp_b[i])),
+                            {m.lp_tall, m.lp_slot, m.lp_scale, m.lp_delta}, {m.lp_delta});
+        const RadParam mp[] = { RAD_RANGE("M", 1, T), RAD_INT("n", n), RAD_INT("hc", hc),
+                                RAD_F64("eps", 1e-6), RAD_STR("dtype", "bf16") };
+        const rad_weight mw[] = { m.lp_cx[i], m.lp_cd[i], m.lp_cs };
+        m.lp_mix[i] = i == 0
+            ? rw(b, rad_decl_op(b, "loop_mix", mp, 5, mw, 3), {m.lp_anchor, m.b_h, m.lp_delta}, {m.b_h})
+            : rw(b, rad_decl_op(b, "loop_mix", mp, 5, mw, 2), {m.b_h, m.lp_delta}, {m.b_h});
+        ok = ok && m.lp_expand[i] && m.lp_mix[i];
+    }
+    if (!ok) {
+        fprintf(stderr, "radiance: qwen4exp: no kernel serves looped depth's Entry or mixers "
+                        "(ds41_loop_entry_prep, lora_shrink_w / lora_expand_w, fill, loop_mix)\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
 }
 
 /* The DFlash2 drafter: its geometry, KV group, buffers and block. qwen35_fp8's declare_dflash2,
@@ -1006,6 +1132,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.b_h   = decl_b(b, nm.f("h_wide"), g.act_dtype, {T, HN});
     m.a_x.x = decl_b(b, nm.f("x"),      g.act_dtype, {T, g.n_embd});
+    RAD_ARCH_TRY(read_loop(m.loop, g.n_layer, m.ple_layer));
+    if (m.loop.depth > 1) {
+        const int64_t hc = m.hccfg.hc;
+        m.lp_anchor = decl_b(b, nm.f("loop_anchor"), g.act_dtype, {T, HN});
+        if (m.loop.lora) {
+            /* The widest LoRA output: Entry's and the mixers' HN, the q|gate rows, [q|k|v]. */
+            m.lp_nmax = std::max<int64_t>(std::max<int64_t>(HN, 2 * q_dim),
+                                          std::max<int64_t>(conv_dim, m.moecfg.n_expert_all));
+            /* [T, hc, 2n]: prep's [T*hc, 2n] rows, the shrink's [T, 2*HN] row. */
+            m.lp_pair  = decl_b(b, nm.f("loop_pair"), g.act_dtype, {T, hc, 2 * g.n_embd});
+            m.lp_stats = decl_b(b, nm.f("loop_stats"), RAD_F32, {T * hc, 3});
+            m.lp_tall  = decl_b(b, nm.f("loop_t_all"), RAD_F32, {T, kLoopMixRank * (kLoopSteps + 1)});
+            m.lp_delta = decl_b(b, nm.f("loop_delta"), g.act_dtype, {T, HN});
+            m.lp_slot  = decl_b(b, nm.f("loop_lora_slot"), RAD_I32, {T});
+            m.lp_scale = decl_b(b, nm.f("loop_lora_scale"), RAD_F32, {1, m.lp_nmax});
+            m.lp_t     = decl_b(b, nm.f("loop_lora_t"), RAD_F32, {T, kLoopRank});
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.lp_tall));
+        }
+    }
     if (ctx->shape_probe) {
         m.span_on   = g_model[rad_build_slot(ctx)].span_on;
         m.pipe_on   = g_model[rad_build_slot(ctx)].pipe_on;
@@ -1318,6 +1463,49 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          RAD_NOWEIGHTS),
                      {}, {m.b_rope_cs = decl_b(b, nm.f("rope_cs"), RAD_F32,
                                                {rope_table_rows(g), m.n_rot})});
+    /* Looped depth's adapter (docs/LOOPED-QWEN4EXP.md): every LoRA row on slot 0 at scale 1 (the
+     * converter folds the scale and the per-pass gates into B), then Entry's and the mixers'
+     * weights, all replicated. */
+    if (m.loop.lora) {
+        RadEncoding probe{};
+        if (!weight_enc(b, "loop.a", &probe)) {
+            fprintf(stderr, "radiance: qwen4exp: RADIANCE_Q4X_LOOP_ADAPTER is set and no loop.a is "
+                            "served: give the adapter sidecar as weight-sidecar: "
+                            "(docs/LOOPED-QWEN4EXP.md)\n");
+            return RAD_E_NOTFOUND;
+        }
+        m.lp_slot_op = rw(b, RAD_OP(b, "iota",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("start", 0),
+                                               RAD_INT("step", 0)),
+                                    RAD_NOWEIGHTS),
+                          {}, {m.lp_slot});
+        m.lp_scale_op = rw(b, RAD_OP(b, "fill",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", m.lp_nmax),
+                                                RAD_STR("dtype", "f32"), RAD_F64("value", 1.0)),
+                                     RAD_NOWEIGHTS),
+                           {}, {m.lp_scale});
+        const int64_t hc = m.hccfg.hc, n = g.n_embd;
+        auto aw = [&](const std::string& s, uint32_t dt, int64_t d0, int64_t d1) -> rad_weight {
+            if (map_copy(b, s.c_str(), s.c_str()) != RAD_OK) return 0;
+            return decl_w(b, s.c_str(), dt, {d0, d1}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                          grp_model());
+        };
+        m.lp_a  = aw("loop.a", RAD_BF16, kLoopMixRank * (kLoopSteps + 1), 2 * HN);
+        m.lp_cs = aw("loop.entry.cs", RAD_F32, hc, n);
+        bool ok = m.lp_slot_op && m.lp_scale_op && m.lp_a && m.lp_cs;
+        for (int64_t i = 0; i <= kLoopSteps; ++i) {
+            const std::string s = i == 0 ? "loop.entry" : "loop.mix." + std::to_string(i - 1);
+            m.lp_b[i]  = aw(s + ".b", RAD_BF16, HN, kLoopMixRank);
+            m.lp_cx[i] = aw(s + ".cx", RAD_F32, hc, n);
+            m.lp_cd[i] = aw(s + ".cd", RAD_F32, hc, n);
+            ok = ok && m.lp_b[i] && m.lp_cx[i] && m.lp_cd[i];
+        }
+        if (!ok) {
+            fprintf(stderr, "radiance: qwen4exp: the loop adapter's Entry and mixer weights or the "
+                            "slot and scale fills were refused\n");
+            return RAD_E_INVAL;
+        }
+    }
 
     AttnGatedQ::Wire aw{};
     aw.x = m.b_h; aw.h = m.a_x; aw.qg = m.b_qg; aw.k = m.b_k; aw.v = m.b_v;
@@ -1363,8 +1551,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
+    if (m.loop.depth > 1 && (m.calib.on || m.moecfg.calib)) {
+        fprintf(stderr, "radiance: qwen4exp: looped depth does not record calibration\n");
+        return RAD_E_UNSUPPORTED;
+    }
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
+        /* Looped depth's LoRA: the core's layers (on in pass 1) and the coda's first (always). */
+        if (m.loop.hooked(l)) {
+            LoraHook H{};
+            H.prefix = "blk." + std::to_string(l) + ".loop.";
+            H.r = kLoopRank; H.slot = m.lp_slot; H.scale = m.lp_scale; H.t = m.lp_t;
+            lay.attn.lora = H; lay.gdn.lora = H; lay.mlp.lora = H;
+        }
         lay.full = is_full_attention(l, interval) ? 1 : 0;
         lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = pipe_overlap;
 
@@ -1542,6 +1741,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         lay.mlp.ar_out_take = lay.hc_ffn.ar_take();
         lay.mlp.hr_in = fcfg.rotate != 0;
+        if (lay.mlp.lora.active() && m.moecfg.n_ff_shared > 0) {
+            /* The shared expert's three sites (MoeQ::SharedLora): w1 / w3 B rows and w2 A columns
+             * at this rank's width, as ffn_gate_up_shexp / ffn_down_shexp are cut. */
+            const int64_t nff = m.moecfg.n_ff_shared, r = kLoopRank;
+            const int64_t flo = m.moecfg.shared_hi ? m.moecfg.shared_lo : g.rank * nff;
+            const LoraCut rows = lora_span(RAD_SHARD_ROW, flo, flo + nff);
+            const LoraCut cols = lora_span(RAD_SHARD_COL, flo, flo + nff);
+            const std::string& P = lay.mlp.lora.prefix;
+            MoeQ::SharedLora& S = lay.mlp.sh_lora;
+            S.a1 = lora_weight(b, g, P + "shexp_w1.lora_a", r, g.n_embd, (int)l, LoraCut{});
+            S.b1 = lora_weight(b, g, P + "shexp_w1.lora_b", nff, r, (int)l, rows);
+            S.a3 = lora_weight(b, g, P + "shexp_w3.lora_a", r, g.n_embd, (int)l, LoraCut{});
+            S.b3 = lora_weight(b, g, P + "shexp_w3.lora_b", nff, r, (int)l, rows);
+            S.a2 = lora_weight(b, g, P + "shexp_w2.lora_a", r, nff, (int)l, cols);
+            S.b2 = lora_weight(b, g, P + "shexp_w2.lora_b", g.n_embd, r, (int)l, LoraCut{});
+            S.slot = m.lp_slot; S.scale = m.lp_scale; S.t = m.lp_t; S.r = r;
+            if (!S.a1 || !S.b1 || !S.a3 || !S.b3 || !S.a2 || !S.b2) {
+                fprintf(stderr, "radiance: qwen4exp: layer %lld: the loop adapter's shared-expert "
+                                "LoRA weights were refused\n", (long long)l);
+                return RAD_E_INVAL;
+            }
+        }
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
         /* The write behind the block takes its gather where it can, declared after the block so
@@ -1585,6 +1806,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(m.calib.site(b, g, l, o_stem, o_lin, ao.x, ko, ko * g.world));
             }
         }
+
+        /* Looped depth: pass 1's own KV state for a core layer (its virtual id, in the same
+         * groups); the anchor behind the prelude; Entry and the mixers behind the core, where
+         * pass 0 ends. */
+        if (m.loop.core(l)) {
+            const int v = m.loop.vid(l);
+            if (lay.full) {
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, v, m.kv_full));
+                if (lay.qsa.on()) {
+                    RAD_ARCH_TRY(rad_bind_layer_kv(b, v, m.qsacfg.kv_tail));
+                    RAD_ARCH_TRY(rad_bind_layer_kv(b, v, m.kv_qsa_bkey));
+                }
+            } else {
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, v, m.kv_state));
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, v, m.kv_conv));
+            }
+        }
+        if (m.loop.depth > 1 && l + 1 == m.loop.lo &&
+            !(m.lp_save = loop_copy(b, T, HN, m.b_h, m.lp_anchor)))
+            return RAD_E_INVAL;
+        if (m.loop.depth > 1 && l + 1 == m.loop.hi) RAD_ARCH_TRY(loop_declare_entry(b, m, T, HN));
     }
 
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
@@ -1912,6 +2154,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.piece_rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
+    if (m.loop.depth > 1) return false;     /* looped depth runs the trunk serially */
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
@@ -2092,6 +2335,34 @@ struct QsaSide {
     static void at(void* u, int) { ((QsaSide*)u)->one(); }
 };
 
+/* Looped depth's mixer i (0: Entry) over the step's T rows (loop_declare_entry). */
+static void loop_mix(RadCtx* c, const Model& m, int64_t T, int i) {
+    const int64_t HN = m.hccfg.hc * m.g.n_embd;
+    RAD_ISSUE_N(c, m.lp_zero, T, brows(m.lp_delta, T));
+    RAD_ISSUE_N(c, m.lp_expand[i], T, bcol(m.lp_tall, kLoopMixRank * i, kLoopMixRank, T),
+                brows(m.lp_slot, T), RAD_W(m.lp_b[i]), bcol(m.lp_scale, 0, HN, 1),
+                brows(m.lp_delta, T));
+    if (i == 0)
+        RAD_ISSUE_N(c, m.lp_mix[0], T, brows(m.lp_anchor, T), brows(m.b_h, T), brows(m.lp_delta, T),
+                    RAD_W(m.lp_cx[0]), RAD_W(m.lp_cd[0]), RAD_W(m.lp_cs), brows(m.b_h, T));
+    else
+        RAD_ISSUE_N(c, m.lp_mix[i], T, brows(m.b_h, T), RAD_NONE, brows(m.lp_delta, T),
+                    RAD_W(m.lp_cx[i]), RAD_W(m.lp_cd[i]), RAD_NONE, brows(m.b_h, T));
+}
+
+/* Entry, where pass 0 ends: the stream becomes pass 1's input (loop_declare_entry). */
+static void loop_entry(RadCtx* c, const Model& m, int64_t T) {
+    if (!m.loop.lora) {
+        RAD_ISSUE_N(c, m.lp_load, T, brows(m.lp_anchor, T), brows(m.b_h, T));
+        return;
+    }
+    RAD_ISSUE_N(c, m.lp_prep, T, brows(m.lp_anchor, T), brows(m.b_h, T), brows(m.lp_pair, T),
+                brows(m.lp_stats, T * m.hccfg.hc));
+    RAD_ISSUE_N(c, m.lp_shrink, T, brows(m.lp_pair, T), RAD_NONE, brows(m.lp_slot, T),
+                RAD_W(m.lp_a), brows(m.lp_tall, T));
+    loop_mix(c, m, T, 0);
+}
+
 /* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
  * other where step_pipelined's conditions do not hold. */
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
@@ -2111,12 +2382,23 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
 
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+    if (m.loop.lora) {
+        RAD_ISSUE_N(c, m.lp_slot_op, T, brows(m.lp_slot, T));
+        RAD_ISSUE_N(c, m.lp_scale_op, 1, brows(m.lp_scale, 1));
+    }
 
     /* The pass's first full-attention layer with an indexer makes what every such layer shares of
      * its step (QsaIndexer::step, `first`). */
     bool qsa_first = true;
-    for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
-        const Layer& l = m.layers[(size_t)li];
+    /* Layer li on looped depth's pass `pass`: pass 1 of a core layer reads and writes its virtual
+     * layer's KV state (Loop::vid); the LoRA is on there and on the coda. */
+    const auto run = [&](int64_t li, int pass) {
+        Layer& lw = m.layers[(size_t)li];
+        const Layer& l = lw;
+        const bool lon = m.loop.hooked(li) && (li >= m.loop.hi || pass > 0);
+        l.attn.lora.on = l.gdn.lora.on = l.mlp.lora.on = l.mlp.sh_lora_on = lon;
+        const bool virt = pass > 0 && m.loop.core(li);
+        if (virt) lw.attn.layer = lw.qsa.layer = lw.gdn.layer = m.loop.vid(li);
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) m.ple.step(c, batch);
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */
@@ -2162,6 +2444,23 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         /* The request's control vector, on the stream the write just finished. */
         l.proj.step(c, batch, 0, T);
         dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
+        if (virt) lw.attn.layer = lw.qsa.layer = lw.gdn.layer = (int)li;
+    };
+    const int64_t n_layer = (int64_t)m.layers.size();
+    if (m.loop.depth < 2) {
+        for (int64_t li = 0; li < n_layer; ++li) run(li, 0);
+    } else {
+        /* The prelude, the anchor, the core (pass 0), Entry, the core again behind a mixer a layer
+         * (pass 1; the step-shared indexer work is pass 0's), the coda. */
+        for (int64_t li = 0; li < m.loop.lo; ++li) run(li, 0);
+        RAD_ISSUE_N(c, m.lp_save, T, brows(m.b_h, T), brows(m.lp_anchor, T));
+        for (int64_t li = m.loop.lo; li < m.loop.hi; ++li) run(li, 0);
+        loop_entry(c, m, T);
+        for (int64_t li = m.loop.lo; li < m.loop.hi; ++li) {
+            if (m.loop.lora) loop_mix(c, m, T, (int)(li - m.loop.lo) + 1);
+            run(li, 1);
+        }
+        for (int64_t li = m.loop.hi; li < n_layer; ++li) run(li, 0);
     }
     m.calib.after_step(c, T);
 }

@@ -12888,6 +12888,165 @@ TEST(flashnext_steps_lint_clean_at_one_two_and_four_ranks) {
         }
 }
 
+/* Looped depth (docs/LOOPED-QWEN4EXP.md) on Flash-Next's 48 layers, 32 experts. */
+namespace {
+MetaKV q4_forty() {
+    MetaKV k = q4_small();
+    std::string types;
+    for (int l = 0; l < 48; ++l) types += l % 4 == 3 ? "full_attention " : "linear_attention ";
+    types.pop_back();
+    k.set("layer_types", types.c_str());
+    k.m.n_layers = 48;
+    return k;
+}
+struct LoopEnv {
+    LoopEnv(const char* depth, bool adapter) {
+        if (depth) setenv("RADIANCE_Q4X_LOOP_DEPTH", depth, 1);
+        if (adapter) setenv("RADIANCE_Q4X_LOOP_ADAPTER", "1", 1);
+    }
+    ~LoopEnv() { unsetenv("RADIANCE_Q4X_LOOP_DEPTH"); unsetenv("RADIANCE_Q4X_LOOP_ADAPTER"); }
+};
+/* The engine steps flashnext_steps_lint_clean_at_one_two_and_four_ranks runs. */
+void loop_lint(RadBuilder& b, int rank, int world) {
+    for (const auto& k : { kit(b, { 1, 1, 1, 1 }, {}), kit(b, {}, { 64, 64 }, 9000),
+                           kit(b, { 1, 4 }, { 6 }, 300) }) {
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, world);
+        CHECK_PASSES(b, v);
+    }
+    const auto ver = kit(b, std::vector<int>(4, 4), {});
+    const auto his = history_pass(b, *ver);
+    const auto r2 = round_pass(b, 4, 2), r3 = round_pass(b, 4, 3);
+    const auto v = run_passes(b, qwen4exp_fp8::step, { ver.get(), his.get(), r2.get(), r3.get() },
+                              rank, world);
+    CHECK_PASSES(b, v);
+}
+}  /* namespace */
+
+/* Off is stock: depth 1 (unset or spelled) declares the same program, with no loop op in it and no
+ * layer bound past the MTP head's. A depth that is not 1 or 2, and a model the core 16:32 does not
+ * fit, are refused. */
+TEST(flashnext_looped_depth_one_declares_the_stock_program) {
+    MetaKV mk = q4_forty();
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadBuilder b0, b1;
+    b0.encs = b1.encs = { { "draft_head", u2_head() } };
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b0, mk.meta(), &ctx), RAD_OK);
+    const uint64_t h0 = graph_hash(b0);     /* before the next declare frees the names it points at */
+    {
+        LoopEnv e("1", false);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b1, mk.meta(), &ctx), RAD_OK);
+    }
+    CHECK_EQ(h0, graph_hash(b1));
+    CHECK_EQ(count_op(b0, "loop_mix"), 0);
+    CHECK_EQ(count_op(b0, "lora_shrink_w"), 0);
+    for (const auto& [l, g] : b0.binds) CHECK(l <= 48);
+
+    for (const char* bad : { "0", "3", "two" }) {
+        LoopEnv e(bad, false);
+        RadBuilder b;
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }), RAD_E_INVAL);
+    }
+    LoopEnv e("2", false);
+    MetaKV small = q4_small();
+    RadBuilder b;
+    CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, small.meta(), &ctx); }),
+             RAD_E_UNSUPPORTED);
+}
+
+/* Depth 2 with no adapter: a decode step is the stock step with the core's issues twice, a copy of
+ * the hidden state in front of the core (the anchor) and one behind pass 0 (Entry with every gate
+ * zero is the anchor), and pass 1 on KV layers of its own, 49..64, bound to the layers' groups.
+ * Every engine step lints clean. */
+TEST(flashnext_looped_depth_two_runs_the_core_twice_on_its_own_kv_layers) {
+    MetaKV mk = q4_forty();
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadBuilder b1, b2;
+    b1.encs = b2.encs = { { "draft_head", u2_head() } };
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b1, mk.meta(), &ctx), RAD_OK);
+    const auto k1 = kit(b1, { 1, 1 }, {});
+    const auto v1 = run_passes(b1, qwen4exp_fp8::step, { k1.get() });      /* on its own declare */
+    const std::vector<std::string> s1 = issued_ops(b1, *v1[0]);
+    LoopEnv e("2", false);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b2, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b2, "loop_mix"), 0);
+    CHECK_EQ(count_op(b2, "lora_shrink_w"), 0);
+    CHECK_EQ(count_op(b2, "cast"), count_op(b1, "cast") + 2);
+
+    std::set<int> bound1, bound2;
+    for (const auto& [l, g] : b1.binds) bound1.insert(l);
+    for (const auto& [l, g] : b2.binds) bound2.insert(l);
+    CHECK_EQ(bound2.size(), bound1.size() + 16);
+    for (int l = 49; l <= 64; ++l) CHECK(bound2.count(l) == 1);
+    /* 4 full layers at three groups each (the cache, the indexer's tail and block keys) and 12
+     * linear ones at two (state, convolution). */
+    CHECK_EQ(b2.binds.size() - b1.binds.size(), (size_t)(4 * 3 + 12 * 2));
+
+    const auto k2 = kit(b2, { 1, 1 }, {});
+    const auto v2 = run_passes(b2, qwen4exp_fp8::step, { k2.get() });
+    const std::vector<std::string> s2 = issued_ops(b2, *v2[0]);
+    REQUIRE(s2.size() > s1.size() + 2);
+    const size_t core = s2.size() - s1.size() - 2;
+    bool found = false;
+    for (size_t a = 0; a + core <= s1.size() && !found; ++a) {
+        std::vector<std::string> want(s1.begin(), s1.begin() + (long)a);
+        want.push_back("cast");
+        want.insert(want.end(), s1.begin() + (long)a, s1.begin() + (long)(a + core));
+        want.push_back("cast");
+        want.insert(want.end(), s1.begin() + (long)a, s1.end());
+        found = want == s2;
+    }
+    CHECK(found);
+
+    std::set<int> kv_layers;
+    for (const RecIssue& i : v2[0]->issues)
+        for (const RadOperand& o : i.opd)
+            if (o.kind == RAD_OPK_KV) kv_layers.insert((int)o.offset);
+    for (int l = 0; l < 48; ++l) CHECK(kv_layers.count(l) == 1);
+    for (int l = 49; l <= 64; ++l) CHECK(kv_layers.count(l) == 1);
+    CHECK_EQ(kv_layers.size(), (size_t)64);
+
+    loop_lint(b2, 0, 1);
+}
+
+/* Depth 2 with the adapter, at one to four ranks (three cuts the delta net's heads unevenly): Entry and the sixteen mixers are declared,
+ * a trunk step issues each once, the LoRA sites run on the core's pass 1 and on the coda's first
+ * eight layers only, and
+ * every engine step lints clean. Without the sidecar the declare is refused. */
+TEST(flashnext_looped_depth_two_with_the_adapter_lints_clean) {
+    MetaKV mk = q4_forty();
+    LoopEnv e("2", true);
+    {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_NOTFOUND);
+    }
+    for (int world : { 1, 2, 3, 4 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() }, { "loop.", rad_enc_plain(RAD_BF16) } };
+            RadBuildCtx ctx = q4_ctx(rank, world);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+            CHECK_EQ(count_op(b, "loop_mix"), 17);
+            CHECK_EQ(count_op(b, "ds41_loop_entry_prep"), 1);
+
+            const auto k = kit(b, { 1, 1 }, {});
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, rank, world);
+            CHECK_EQ(issues_of(b, *v[0], "loop_mix").size(), (size_t)17);
+            CHECK_EQ(issues_of(b, *v[0], "ds41_loop_entry_prep").size(), (size_t)1);
+            /* Every shrink is followed by its expand, except Entry's, which feeds 17 of them. */
+            const size_t shrinks = issues_of(b, *v[0], "lora_shrink_w").size();
+            CHECK_EQ(issues_of(b, *v[0], "lora_expand_w").size(), shrinks - 1 + 17);
+            if (world == 1) {
+                /* 24 adapted layers (16 core in pass 1, 8 of the 16 coda): 6 full with q, k, v, o and 18
+                 * linear with qkv, z, a, b, out; the router and the shared expert's three on each. */
+                CHECK_EQ(shrinks, (size_t)(1 + 6 * 4 + 18 * 5 + 24 * 4));
+            }
+            loop_lint(b, rank, world);
+        }
+}
+
 /* --draft-suffix: the verify window is widened to 7 drafts (`max_spec` 7: the delta-net fold serves 8
  * query rows) while the head still drafts 3 rounds. A suffix step is an eight-row verify, then the
  * head's history pass over all eight rows (round 1 on the last) and rounds 2 and 3; the head's own

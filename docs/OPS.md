@@ -35,9 +35,10 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `mhc_collapse_rmsnorm` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `h`, `pre` → `x`; `w`w → `y` (device-only: mhc_collapse then rmsnorm, x rounded before the norm reads it) |
 | `mhc_post_collapse_rmsnorm` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`, `h`, `post`, `comb` → `out`; `pre` → `xc`; `w`w → `y` (device-only: mhc_post, mhc_collapse over out, rmsnorm over xc; each rounded before the next reads it; out must not alias h) |
 | `mhc_head` | `M`(range) `n` `hc` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x` |
-| `ds41_loop_entry_prep` | `M`(range) `n` `hc` `eps`:f64 `dtype` | `a`, `s` → `pair`, `stats` (a row a (token, stream): pair [M*hc, 2n] = [s/rms(s), a/rms(a)], stats f32 [M*hc, 3] = rms(a), rms(s), rms(ns)) |
+| `ds41_loop_entry_prep` | `M`(range) `n` `hc` `eps`:f64 `dtype` | `a`, `s` → `pair`, `stats` (a row a (token, stream): pair [M*hc, 2n], or with leading dims as [M, hc, 2n], = [s/rms(s), a/rms(a)], stats f32 [M*hc, 3] = rms(a), rms(s), rms(ns)) |
 | `ds41_loop_entry_mix` | `M`(range) `n` `hc` `dtype` | `a`, `s`, `delta`, `tanh_gs`w, `gm`w, `stats` → `out` (a + tanh_gs*(s_hat - a) + gm*delta; zero gates give a bit for bit) |
 | `ds41_loop_cd` | `M`(range) `n` `hc` `eps`:f64 `omega`:f64 `dtype` | `s`, `ref` → `out` (pushed = s + omega(s - ref), out = pushed*rms(s)/rms(pushed); omega 0 copies s) |
+| `loop_mix` | `M`(range) `n` `hc` `eps`:f64 `dtype` | `x`, `s`?, `delta`, `cx`w, `cd`w, `cs`w? → `out` (the looped Qwen4-Exp Entry and mixer: x + cx*x + cd*delta + cs*(s/rms(s))*rms(x), delta laid out as x; s and cs absent together; zero gates give x bit for bit) |
 | `hc_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`, `w`w, `mix_down`w, `mix_up`w, `inject_w`w? → `x`, `inj`?, `q`?, `scale`?, `rq`?, `rscale`? |
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `hc_project` | `M`(range) `n` `hc` `scale`:f64 `dtype` | `h`:inout, `v`, `on` |

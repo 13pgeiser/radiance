@@ -20,6 +20,7 @@
 #define RAD_BLOCK_ATTN_GATED_Q_H
 
 #include "rad_linear.h"
+#include "rad_lora_hook.h"
 
 #include <cstring>
 
@@ -253,6 +254,13 @@ struct AttnGatedQ {
         return qsa_reach(batch) <= qsa_exact_to ? kQsaUnread : kQsaOnce;
     }
 
+    /* Optional LoRA (rad_lora_hook.h), off unless `lora.prefix` is set before declare: sites q (the
+     * interleaved q|gate rows), k, v and o (the out projection's partial sum). Only on the
+     * whole-step path; with it set the piece paths are not taken. An attention-zero rank declares
+     * none. */
+    LoraHook lora{};
+    LoraSite ls_q{}, ls_k{}, ls_v{}, ls_o{};
+
     /* Set before declare for plain bf16 / bf16x12 trunks: declares weights and ops in the bf16
      * block's order via decl_linear_bf16 and uses exact-wire ar_rmsnorm. */
     bool       bf16_pack = false;
@@ -262,7 +270,7 @@ struct AttnGatedQ {
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
         const int64_t T = batch->n_tok;
         const RadKVGroupBatch* kvb = kv_batch(batch, kv);
-        return pieces && pieces->in_ready && pieces->cu && pieces->cuts(T) &&
+        return !lora.active() && pieces && pieces->in_ready && pieces->cu && pieces->cuts(T) &&
                T <= 2 * pieces->rows && !op_add && !op_fill && op_gq && !op_sig && !qsa_sel &&
                batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL &&
                !(T <= fused_rows) && batch->positions && !rope_mixed(batch) &&
@@ -453,6 +461,18 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     RAD_ARCH_TRY(vp.declare(b, nm, g, nm.f("blk.%d.attn_v", l), kv_dim, g.n_embd,
                             RAD_SHARD_ROW, grp_layer(l), { src.v }, w.h, w.v,
                             0, {}, kv_span_lo, kv_span_hi));
+    if (lora.active()) {
+        const LoraCut qc = a_spanned ? lora_span(RAD_SHARD_ROW, qg_span_lo, qg_span_hi)
+                                     : lora_even(RAD_SHARD_ROW);
+        const LoraCut kc = kv_spanned ? lora_span(RAD_SHARD_ROW, kv_span_lo, kv_span_hi)
+                                      : lora_even(RAD_SHARD_ROW);
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "q", g.n_embd, qg_dim, LoraCut{}, qc, w.h.x, w.qg,
+                                  g.max_tok, &ls_q));
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "k", g.n_embd, kv_dim, LoraCut{}, kc, w.h.x, w.k,
+                                  g.max_tok, &ls_k));
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "v", g.n_embd, kv_dim, LoraCut{}, kc, w.h.x, w.v,
+                                  g.max_tok, &ls_v));
+    }
 
     /* The fused prologue (qk norms + rope + q|gate split) is a probe; the four unfused ops below
      * are declared either way and run when it does not resolve. Its schema takes a precomputed
@@ -719,6 +739,11 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), { src.o }, w.attn, w.h.x,
                            0, {}, o_span_lo, o_span_hi));
+    if (lora.active())
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "o", q_dim, g.n_embd,
+                                  a_spanned ? lora_span(RAD_SHARD_COL, o_span_lo, o_span_hi)
+                                            : lora_even(RAD_SHARD_COL),
+                                  LoraCut{}, w.attn.x, w.h.x, g.max_tok, &ls_o));
     return declare_out(b, add_out);
 }
 
@@ -792,6 +817,8 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
     kp.step(c, w.h, w.k, T);
     vp.step(c, w.h, w.v, T);
+    lora_issue(c, lora, ls_k, brows(w.h.x, T), brows(w.k, T), 0, T);
+    lora_issue(c, lora, ls_v, brows(w.h.x, T), brows(w.v, T), 0, T);
     RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
     store_cache(c, kvb, slot, T);
@@ -893,6 +920,12 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         qg.step(c, w.h, w.qg, T);
         kp.step(c, w.h, w.k,  T);
         vp.step(c, w.h, w.v,  T);
+    }
+    if (lora.on) {
+        const RadOperand x = brows(w.h.x, T);
+        lora_issue(c, lora, ls_q, x, brows(w.qg, T), 0, T);
+        lora_issue(c, lora, ls_k, x, brows(w.k, T), 0, T);
+        lora_issue(c, lora, ls_v, x, brows(w.v, T), 0, T);
     }
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);
@@ -999,7 +1032,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * attention and out projection can finish a piece's rows and hand off its reduction while the
      * next piece's attention runs. Each piece is launched as a step of the piece's width would
      * launch it. */
-    if (gated && !own_ar && pieces && pieces->cuts(T) && !op_add) {
+    if (gated && !own_ar && pieces && pieces->cuts(T) && !op_add && !lora.active()) {
         const int64_t chunk = qsa_gq_rows();
         const int64_t qw = g.q_dim(), hd = g.head_dim;
         for (int64_t p0 = 0; p0 < T; p0 += pieces->rows) {
@@ -1187,6 +1220,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, o.op, brows(w.attn.x, T), RAD_W(o.w), brows(w.h.x, T));
     else
         o.step(c, w.attn, w.h.x, T);
+    lora_issue(c, lora, ls_o, brows(w.attn.x, T), brows(w.h.x, T), 0, T);
     if (op_pf) prefetch_beside(c, op_pf, pf_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
     if (own_ar && op_ar &&
         !(bf16_pack ? (ar_out && ar_wire_is_exact(g, T)) : ar_taken(g, T, ar_out, ar_out_take)))

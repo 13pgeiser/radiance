@@ -10,6 +10,13 @@ namespace {
 bool matrix(const RadTensor& t, int64_t r, int64_t c) {
     return t.data && t.rank == 2 && t.shape[0] == r && t.shape[1] == c;
 }
+/* r rows of c over any leading dims, for planes declared [M, hc, n]. */
+bool rows_of(const RadTensor& t, int64_t r, int64_t c) {
+    if (!t.data || t.rank < 2 || t.shape[t.rank - 1] != c) return false;
+    int64_t k = 1;
+    for (uint32_t i = 0; i + 1 < t.rank; ++i) k *= t.shape[i];
+    return k == r;
+}
 float dot(const float* x, const float* y, int64_t n) {
     vf acc = vf_zero();
     int64_t i = 0;
@@ -542,7 +549,7 @@ AVX_KERNEL(ds41_loop_entry_prep) {
     const auto &x = a->t[0], &s = a->t[1], &pair = a->t[2], &st = a->t[3];
     if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
     const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
-    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !matrix(pair, R, 2 * n) ||
+    if (!matrix(x, M, L.hc * n) || !matrix(s, M, L.hc * n) || !rows_of(pair, R, 2 * n) ||
         !matrix(st, R, 3) || st.dtype != RAD_F32)
         return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(R * n >= AVX_PAR_MIN)
@@ -621,6 +628,39 @@ AVX_KERNEL(ds41_loop_cd) {
         for (int64_t i = 0; i < n; ++i) {
             const float sv = L.at(s, r, i), p = sv + om * (sv - L.at(ref, r, i));
             stt(&y, L.off(y, r, i), p * k);
+        }
+    }
+    return RAD_OK;
+}
+
+/* The looped Qwen4-Exp adapter's Entry and mixer: libref's loop, scalar and in the same order. */
+AVX_KERNEL(loop_mix) {
+    if (!a || !a->t || a->n_t < 7) return RAD_E_INVAL;      /* s and cs may be absent */
+    for (const int i : { 0, 2, 3, 4, 6 }) if (!rad_arg_in(a, i)) return RAD_E_INVAL;
+    const LoopRows L{ p_int(a, "n", 0), p_int(a, "hc", 0) };
+    const float eps = p_f32(a, "eps", 0);
+    if (L.n <= 0 || L.hc < 1 || !std::isfinite(eps) || eps <= 0.0f) return RAD_E_SHAPE;
+    const auto present = [](const RadTensor& t) { return t.data && t.dtype != RAD_DT_INVALID; };
+    const auto &x = a->t[0], &s = a->t[1], &d = a->t[2], &cx = a->t[3], &cd = a->t[4];
+    const auto &cs = a->t[5], &y = a->t[6];
+    const bool hs = present(s);
+    if (hs != present(cs)) return RAD_E_INVAL;
+    if (x.rank != 2 || x.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = x.shape[0], R = M * L.hc, n = L.n;
+    const auto gate = [&](const RadTensor& t) { return matrix(t, L.hc, n) && t.dtype == RAD_F32; };
+    if (!matrix(x, M, L.hc * n) || (hs && !matrix(s, M, L.hc * n)) || !matrix(d, M, L.hc * n) ||
+        !gate(cx) || !gate(cd) || (hs && !gate(cs)) || !matrix(y, M, L.hc * n))
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(R * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < R; ++r) {
+        const int64_t j = r % L.hc;
+        const float k = hs ? L.rms(x, r, eps) / L.rms(s, r, eps) : 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            const float xv = L.at(x, r, i);
+            float u = ldt(&cx, rowoff(&cx, j, n) + i * laststride(&cx)) * xv +
+                      ldt(&cd, rowoff(&cd, j, n) + i * laststride(&cd)) * L.at(d, r, i);
+            if (hs) u += ldt(&cs, rowoff(&cs, j, n) + i * laststride(&cs)) * (L.at(s, r, i) * k);
+            stt(&y, L.off(y, r, i), u == 0.0f ? xv : xv + u);
         }
     }
     return RAD_OK;

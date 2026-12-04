@@ -49,6 +49,7 @@
 
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
+#include "rad_lora_hook.h"
 #include "rad_device.h"
 
 #include <cstdio>
@@ -574,6 +575,12 @@ struct MoeQ {
     };
     SharedLora sh_lora{};
     mutable bool sh_lora_on = false;
+    /* Optional router LoRA (rad_lora_hook.h, the looped Qwen4-Exp adapter's mlp.gate), off unless
+     * `lora.prefix` is set before declare: y = the bf16 logits, after the router GEMM and before
+     * the top-k. Only on the plain gemm_nt router; while `lora.on` the fused router is not taken
+     * (its logits never reach the top-k as a separate tensor). */
+    LoraHook lora{};
+    LoraSite ls_router{};
     rad_op op_lsh[3] = {}, op_lex[3] = {};   /* w1, w3, w2 */
     int  declare_shared_lora(RadBuilder* b);
     void shared_lora(RadCtx* c, int site, int64_t r0, int64_t rows) const;
@@ -1076,6 +1083,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                       RAD_WEIGHTS(w_router)),
                   {w.h.x}, {w.logits});
+    if (lora.active())
+        RAD_ARCH_TRY(lora_declare(b, g, lora, l, "router", g.n_embd, c.n_expert_all, LoraCut{},
+                                  LoraCut{}, w.h.x, w.logits, c.rows, &ls_router));
     op_topk = rw(b, RAD_OP(b, "router_topk",
                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert_all),
                                RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
@@ -2091,7 +2101,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                                              : brows(w.ecnt, ne);
     /* The fused router when it resolved and the pass fits: router, topk + scatter and (with
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
-    const bool rfused = op_router_fused && rows <= router_fused_rows;
+    const bool rfused = op_router_fused && rows <= router_fused_rows && !lora.on;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
@@ -2115,9 +2125,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
                     router_fused_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE);
-    else
+    else {
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
+        lora_issue(c_, lora, ls_router, brow_slice(w.h.x, r0, rows, g.n_embd),
+                   brow_slice(w.logits, r0, rows, ne_all), r0, rows);
+    }
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
     if (rfused || sfused) {
         /* the fused router wrote all five */
