@@ -72,9 +72,15 @@ using std::max;
 #ifndef G8_UNION
 #define G8_UNION 0
 #endif
-#define GQ_JOIN_(a, b, c) a##b##c
-#define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
-#define GQ_SYM(pre, suf)  GQ_JOIN(pre, HALO_ATTN_GQA, suf)
+/* A unit that instantiates a ratio a second time at another page size tags its entry points
+ * (`_bs4`: halo_rad_attn_decode_h256_gqa8_bs4_bf16), so the two units link side by side. Empty by
+ * default: every other unit's names are unchanged. As libr4d/r4d_attn_paged_gqa8.hip. */
+#ifndef G8_SYM_TAG
+#define G8_SYM_TAG
+#endif
+#define GQ_JOIN_(a, b, c, d) a##b##c##d
+#define GQ_JOIN(a, b, c, d)  GQ_JOIN_(a, b, c, d)
+#define GQ_SYM(pre, suf)     GQ_JOIN(pre, HALO_ATTN_GQA, G8_SYM_TAG, suf)
 
 #define G8_GQA         HALO_ATTN_GQA
 /* KV page size in tokens; the kernel body is generic in it, so an including unit may override.
