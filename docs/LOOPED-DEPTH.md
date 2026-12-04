@@ -10,6 +10,7 @@ Sources (read as data, math reimplemented here, nothing copied):
 - The reference vLLM plugin `jasontitus/mlx-stq-trainer/vllm_loop` (DESIGN.md, `dsv41_loop/math_ops.py`, `plugin.py`).
 - The adapter `sliderforthewin/Looped-DeepSeek-V4.1-Flash` (MIT). Its root is the R5-A step-300 checkpoint; `checkpoints/r5a-000250` is its authors' pick for 1.75-bit weights with LoopCD. They report LiveCodeBench v6 (33 problems, 32K cap) stock 25 of 33 against looped 28 of 33 on the official FP4 weights, in 27% fewer tokens.
 
+The Qwen3.8-Flash-Next port reuses the Entry prep op, the LoRA kernels and MoeQ's shared-expert hook: [LOOPED-QWEN4EXP.md](LOOPED-QWEN4EXP.md).
 
 ## 1. What runs, per token
 
