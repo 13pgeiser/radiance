@@ -154,7 +154,7 @@ V20_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
  *   - MAD Trellis (IQ*-V4) across B in 2..7, L in {15,16}, lrb = 0, under kRowF32, kBf16, and
  *     kE4m3Tensor scales (any trellis run length lrun >= 4 via runtime arg).
  *   - Signed rotated integer quants (kSigned) across B in {2, 3, 4} under kBf16 scales.
- *   - 8-entry int8 LUT rotated 3-bit quant (kTable, B=3) under kBf16 scales (v_perm_b32 unpack). */
+ *   - Int8 LUT rotated 3-bit / 4-bit quants (kTable, B={3,4}) under kBf16 scales (v_perm_b32 unpack). */
 #define V20_IQR_FORMS(X)                                                                          \
     X(kTrellisMad, 2, 0, 16, 0, kRowF32)     X(kTrellisMad, 3, 0, 16, 0, kRowF32)                 \
     X(kTrellisMad, 4, 0, 16, 0, kRowF32)     X(kTrellisMad, 5, 0, 16, 0, kRowF32)                 \
@@ -167,10 +167,12 @@ V20_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 4, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 5, 0, 16, 0, kE4m3Tensor)             \
     X(kTrellisMad, 6, 0, 16, 0, kE4m3Tensor) X(kTrellisMad, 7, 0, 16, 0, kE4m3Tensor)             \
     X(kSigned, 2, 0, 0, 0, kBf16)            X(kSigned, 3, 0, 0, 0, kBf16)                        \
-    X(kSigned, 4, 0, 0, 0, kBf16)            X(kTable, 3, 0, 0, 0, kBf16)
+    X(kSigned, 4, 0, 0, 0, kBf16)            X(kTable, 3, 0, 0, 0, kBf16)                         \
+    X(kTable, 4, 0, 0, 0, kBf16)
 
 V20_IQR_HD constexpr bool is_signed_rowmajor(const Form& f) {
-    return f.kind == kSigned && (f.bits == 2u || f.bits == 4u) && f.scale == kBf16;
+    return ((f.kind == kSigned && (f.bits == 2u || f.bits == 4u)) ||
+            (f.kind == kTable && f.bits == 4u)) && f.scale == kBf16;
 }
 
 V20_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {
@@ -270,6 +272,37 @@ V20_IQR_HD constexpr uint32_t i4_unpack8(uint32_t w) {
     const uint32_t u  = c0 | (c1 << 4) | (c2 << 8) | (c3 << 12)
                       | (c4 << 16) | (c5 << 20) | (c6 << 24) | (c7 << 28);
     return u ^ 0x88888888u;
+}
+
+/* Table-indexed kTable B=4 (RAD_U4 + 16-entry int8 LUT) dword packing (8 unsigned indices c0..c7):
+ * Packs (a = c_j, b = c_{j+4}) into byte j as:
+ *   byte_j = (a & 7) | ((b & 7) << 3) | ((a & 8) << 3) | ((b & 8) << 4)
+ * Exploits gfx906 v_perm_b32's hardware rule (selector >= 13 -> 0xFF) so 16-entry LUT unpack of
+ * 8 weights into two signed int8x4 dwords takes only 11 VALU ops (1.375 VALU/wt, 4 table words):
+ *   s0_lo =  w        & 0x47474747u;  s0_hi = s0_lo ^ 0x40404040u;
+ *   b_lo  = v_perm_b32(t1, t0, s0_lo) & v_perm_b32(t3, t2, s0_hi);
+ *   s1_lo = (w >> 3u) & 0x17171717u;  s1_hi = s1_lo ^ 0x10101010u;
+ *   b_hi  = v_perm_b32(t1, t0, s1_lo) & v_perm_b32(t3, t2, s1_hi); */
+V20_IQR_HD constexpr uint32_t t4_pack8(uint32_t x) {
+    uint32_t w = 0u;
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t a = (x >> (4 * j)) & 0xFu;
+        const uint32_t b = (x >> (4 * (j + 4))) & 0xFu;
+        const uint32_t by = (a & 7u) | ((b & 7u) << 3) | ((a & 8u) << 3) | ((b & 8u) << 4);
+        w |= by << (8 * j);
+    }
+    return w;
+}
+
+V20_IQR_HD constexpr uint32_t t4_unpack8(uint32_t w) {
+    uint32_t x = 0u;
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t by = (w >> (8 * j)) & 0xFFu;
+        const uint32_t a  = (by & 7u) | ((by >> 3) & 8u);
+        const uint32_t b  = ((by >> 3) & 7u) | ((by >> 4) & 8u);
+        x |= (a << (4 * j)) | (b << (4 * (j + 4)));
+    }
+    return x;
 }
 
 /* Signed kSigned B=2 (RAD_I2) dword packing (16 two's-complement 2-bit codes c0..c15):

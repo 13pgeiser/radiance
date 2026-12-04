@@ -538,13 +538,29 @@ __global__ __launch_bounds__(kIqrTileThreads) V20_WAVES(2) void iqr_tiled_kernel
  *                M>16 TM=64 KC=128).
  */
 
-/* Unpack 8 i4_pack8-encoded signed 4-bit weights (0.875 VALU/wt, 0 perm, 0 cross-byte carry):
- *   b_lo = [c0, c1, c2, c3], b_hi = [c4, c5, c6, c7] as exact signed int8x4. */
-__device__ __forceinline__ void unpack_i4x8_packed(uint32_t w, uint32_t& b_lo, uint32_t& b_hi) {
-    const uint32_t u0 =  w        & 0x0F0F0F0Fu;
-    const uint32_t u1 = (w >> 4u) & 0x0F0F0F0Fu;
-    b_lo = (u0 + 0x78787878u) ^ 0x80808080u;
-    b_hi = (u1 + 0x78787878u) ^ 0x80808080u;
+/* Unpack 8 packed 4-bit weights into two signed int8x4 dwords:
+ *   - IS_TABLE == false (kSigned i4): bias-subtract + sign flip (0.875 VALU/wt, 0 perm).
+ *   - IS_TABLE == true  (kTable  t4): 16-entry int8 LUT via v_perm_b32 (1.375 VALU/wt, 4 words);
+ *     relies on gfx906 v_perm_b32 returning 0xFF for selector bytes >= 13 so a single AND merges
+ *     [0..7] and [8..15] LUT lookups with zero branches and zero extra masks. */
+template <bool IS_TABLE = false>
+__device__ __forceinline__ void unpack_i4x8_packed(uint32_t w, uint32_t& b_lo, uint32_t& b_hi,
+                                                   uint32_t t0 = 0u, uint32_t t1 = 0u,
+                                                   uint32_t t2 = 0u, uint32_t t3 = 0u) {
+    if constexpr (IS_TABLE) {
+        const uint32_t s0_lo =  w        & 0x47474747u;
+        const uint32_t s0_hi =  s0_lo    ^ 0x40404040u;
+        b_lo = __builtin_amdgcn_perm(t1, t0, s0_lo) & __builtin_amdgcn_perm(t3, t2, s0_hi);
+        const uint32_t s1_lo = (w >> 3u) & 0x17171717u;
+        const uint32_t s1_hi =  s1_lo    ^ 0x10101010u;
+        b_hi = __builtin_amdgcn_perm(t1, t0, s1_lo) & __builtin_amdgcn_perm(t3, t2, s1_hi);
+    } else {
+        (void)t0; (void)t1; (void)t2; (void)t3;
+        const uint32_t u0 =  w        & 0x0F0F0F0Fu;
+        const uint32_t u1 = (w >> 4u) & 0x0F0F0F0Fu;
+        b_lo = (u0 + 0x78787878u) ^ 0x80808080u;
+        b_hi = (u1 + 0x78787878u) ^ 0x80808080u;
+    }
 }
 
 /* Unpack 16 i2_pack16-encoded signed 2-bit weights (0.9375 VALU/wt, 0 perm, 0 cross-byte carry):
@@ -618,12 +634,17 @@ constexpr int kSgnTilePad          = 18;  /* 16 dwords + 2 pad: 8B-aligned ds_re
 /* Zero-LDS, zero-barrier 2-row/wave64 NT streaming decode for kSigned i4 (M = 1, or MT*K > 32 KiB):
  * 1-step HBM2 weight prefetch + 16B load_i8x16 + linearity (zero inner-loop lane shuffles;
  * single 64-lane wave reduction at epilogue). 0 spills. */
-template <int MT, bool A_ALIGN16>
+template <int MT, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(kSgnStreamThreads) void iqr_s4_stream_nt_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ BS,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int y_ld) {
+    int a_ld, int sa_ld, int y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
+    const uint32_t t0 = IS_TABLE ? TBL[0] : 0u;
+    const uint32_t t1 = IS_TABLE ? TBL[1] : 0u;
+    const uint32_t t2 = IS_TABLE ? TBL[2] : 0u;
+    const uint32_t t3 = IS_TABLE ? TBL[3] : 0u;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (kWave - 1);
     const int wave = tid >> 6;
@@ -673,10 +694,10 @@ __global__ __launch_bounds__(kSgnStreamThreads) void iqr_s4_stream_nt_kernel(
         for (int h = 0; h < 2; ++h) {
             uint32_t w00, w01, w02, w03;
             uint32_t w10, w11, w12, w13;
-            unpack_i4x8_packed(bw0[2 * h + 0], w00, w01);
-            unpack_i4x8_packed(bw0[2 * h + 1], w02, w03);
-            unpack_i4x8_packed(bw1[2 * h + 0], w10, w11);
-            unpack_i4x8_packed(bw1[2 * h + 1], w12, w13);
+            unpack_i4x8_packed<IS_TABLE>(bw0[2 * h + 0], w00, w01, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw0[2 * h + 1], w02, w03, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw1[2 * h + 0], w10, w11, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw1[2 * h + 1], w12, w13, t0, t1, t2, t3);
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 const int mr = (m < M) ? m : (M - 1);
@@ -726,13 +747,18 @@ __global__ __launch_bounds__(kSgnStreamThreads) void iqr_s4_stream_nt_kernel(
 /* Single-stage LDS-cached NT streaming decode for kSigned i4 (M = 2..4, MT*K <= 32 KiB):
  * Caches A[MT, K] once per 16-row block (1 barrier), uses 16B ds_read_b128 + 1-step HBM2
  * weight prefetch + linearity (zero inner-loop lane shuffles) + <=64 VGPRs (0 spills). */
-template <int MT, bool A_ALIGN16>
+template <int MT, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(kSgnLdsThreads) void iqr_s4_stream_nt_lds_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ BS,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int y_ld) {
+    int a_ld, int sa_ld, int y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     extern __shared__ __align__(16) v20_u32x4 sA4[];
+    const uint32_t t0 = IS_TABLE ? TBL[0] : 0u;
+    const uint32_t t1 = IS_TABLE ? TBL[1] : 0u;
+    const uint32_t t2 = IS_TABLE ? TBL[2] : 0u;
+    const uint32_t t3 = IS_TABLE ? TBL[3] : 0u;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (kWave - 1);
     const int wave = tid >> 6;
@@ -792,10 +818,10 @@ __global__ __launch_bounds__(kSgnLdsThreads) void iqr_s4_stream_nt_lds_kernel(
         for (int h = 0; h < 2; ++h) {
             uint32_t w00, w01, w02, w03;
             uint32_t w10, w11, w12, w13;
-            unpack_i4x8_packed(bw0[2 * h + 0], w00, w01);
-            unpack_i4x8_packed(bw0[2 * h + 1], w02, w03);
-            unpack_i4x8_packed(bw1[2 * h + 0], w10, w11);
-            unpack_i4x8_packed(bw1[2 * h + 1], w12, w13);
+            unpack_i4x8_packed<IS_TABLE>(bw0[2 * h + 0], w00, w01, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw0[2 * h + 1], w02, w03, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw1[2 * h + 0], w10, w11, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw1[2 * h + 1], w12, w13, t0, t1, t2, t3);
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 const v20_u32x4 av = sA4[m * K16 + s_off + h];
@@ -847,15 +873,20 @@ __global__ __launch_bounds__(kSgnLdsThreads) void iqr_s4_stream_nt_lds_kernel(
  *   - TN = 16, KW = 4: 9.2 KiB LDS (6 blk/CU), 52 VGPRs, fills all 60 CUs even at N = 512.
  *   - TN = 32, KW = 4: 13.8 KiB LDS (4 blk/CU = 16 waves/CU), 63 VGPRs, 0 spills. */
 
-template <int TM, int TN, int KW, bool A_ALIGN16>
+template <int TM, int TN, int KW, bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void iqr_s4_m16_kw_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ BS,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int y_ld) {
+    int a_ld, int sa_ld, int y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     static_assert(TM == 8 || TM == 16, "TM must be 8 or 16");
     static_assert(TN == 16 || TN == 32, "TN must be 16 or 32");
     static_assert(KW == 2 || KW == 4, "KW must be 2 or 4");
+    const uint32_t t0 = IS_TABLE ? TBL[0] : 0u;
+    const uint32_t t1 = IS_TABLE ? TBL[1] : 0u;
+    const uint32_t t2 = IS_TABLE ? TBL[2] : 0u;
+    const uint32_t t3 = IS_TABLE ? TBL[3] : 0u;
     constexpr int MI = TM / 4;
     constexpr int NJ = TN / 16;
 
@@ -932,19 +963,19 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void iqr_s4_m16_kw_kernel(
         }
         if constexpr (TN == 32) {
             uint32_t lo, hi;
-            unpack_i4x8_packed(b32_cur.x, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.x, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b32_cur.y, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.y, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 2]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b32_cur.z, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.z, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b32_cur.w, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.w, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 6]) = v20_u32x2{ lo, hi };
         } else {
             uint32_t lo, hi;
-            unpack_i4x8_packed(b16_cur.x, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b16_cur.x, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 4 + 0]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b16_cur.y, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b16_cur.y, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 4 + 2]) = v20_u32x2{ lo, hi };
         }
         /* Prefetch half 1 while waiting/computing half 0 */
@@ -978,19 +1009,19 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void iqr_s4_m16_kw_kernel(
         }
         if constexpr (TN == 32) {
             uint32_t lo, hi;
-            unpack_i4x8_packed(b32_cur.x, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.x, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 0]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b32_cur.y, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.y, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 2]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b32_cur.z, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.z, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 4]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b32_cur.w, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b32_cur.w, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 8 + 6]) = v20_u32x2{ lo, hi };
         } else {
             uint32_t lo, hi;
-            unpack_i4x8_packed(b16_cur.x, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b16_cur.x, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 4 + 0]) = v20_u32x2{ lo, hi };
-            unpack_i4x8_packed(b16_cur.y, lo, hi);
+            unpack_i4x8_packed<IS_TABLE>(b16_cur.y, lo, hi, t0, t1, t2, t3);
             *(v20_u32x2*)(&smem.k.sB[wave][b_r0][b_part * 4 + 2]) = v20_u32x2{ lo, hi };
         }
         /* Prefetch next group (g + KW, half 0) before half 1 compute */
@@ -1066,14 +1097,19 @@ __global__ __launch_bounds__(KW * kWave) V20_WAVES(4) void iqr_s4_m16_kw_kernel(
 
 /* Prefill tiled kernel for kSigned i4 (M > 32): TM=64, TN=64, KC=64, 1-step software-pipelined
  * global prefetch overlapped with vectorized ds_read_b64 sdot4 compute, V20_WAVES(2), 0 spills. */
-template <bool A_ALIGN16>
+template <bool A_ALIGN16, bool IS_TABLE = false>
 __global__ __launch_bounds__(kSgnTileThreads) V20_WAVES(2) void iqr_s4_tiled_m64_kernel(
     const uint8_t* __restrict__ W, const uint16_t* __restrict__ BS,
     const int8_t* __restrict__ A, const float* __restrict__ AS,
     uint16_t* __restrict__ Y, int M, int N, int G,
-    int a_ld, int sa_ld, int y_ld) {
+    int a_ld, int sa_ld, int y_ld,
+    const uint32_t* __restrict__ TBL = nullptr) {
     __shared__ __align__(8) uint32_t sA[64][kSgnTilePad];
     __shared__ __align__(8) uint32_t sB[kSgnTN][kSgnTilePad];
+    const uint32_t t0 = IS_TABLE ? TBL[0] : 0u;
+    const uint32_t t1 = IS_TABLE ? TBL[1] : 0u;
+    const uint32_t t2 = IS_TABLE ? TBL[2] : 0u;
+    const uint32_t t3 = IS_TABLE ? TBL[3] : 0u;
 
     const int tid    = (int)threadIdx.x;
     const int tr     = tid >> 4;
@@ -1118,8 +1154,8 @@ __global__ __launch_bounds__(kSgnTileThreads) V20_WAVES(2) void iqr_s4_tiled_m64
         *(v20_u32x2*)(&sA[st_row][st_stp * 4 + 2]) = v20_u32x2{ av_cur.z, av_cur.w };
         {
             uint32_t b0, b1, b2, b3;
-            unpack_i4x8_packed(bw_cur.x, b0, b1);
-            unpack_i4x8_packed(bw_cur.y, b2, b3);
+            unpack_i4x8_packed<IS_TABLE>(bw_cur.x, b0, b1, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw_cur.y, b2, b3, t0, t1, t2, t3);
             *(v20_u32x2*)(&sB[st_row][st_stp * 4 + 0]) = v20_u32x2{ b0, b1 };
             *(v20_u32x2*)(&sB[st_row][st_stp * 4 + 2]) = v20_u32x2{ b2, b3 };
         }
@@ -1150,8 +1186,8 @@ __global__ __launch_bounds__(kSgnTileThreads) V20_WAVES(2) void iqr_s4_tiled_m64
         *(v20_u32x2*)(&sA[st_row][st_stp * 4 + 2]) = v20_u32x2{ av_cur.z, av_cur.w };
         {
             uint32_t b0, b1, b2, b3;
-            unpack_i4x8_packed(bw_cur.x, b0, b1);
-            unpack_i4x8_packed(bw_cur.y, b2, b3);
+            unpack_i4x8_packed<IS_TABLE>(bw_cur.x, b0, b1, t0, t1, t2, t3);
+            unpack_i4x8_packed<IS_TABLE>(bw_cur.y, b2, b3, t0, t1, t2, t3);
             *(v20_u32x2*)(&sB[st_row][st_stp * 4 + 0]) = v20_u32x2{ b0, b1 };
             *(v20_u32x2*)(&sB[st_row][st_stp * 4 + 2]) = v20_u32x2{ b2, b3 };
         }
@@ -3323,6 +3359,10 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
     const size_t K     = (size_t)nkb * kBlock;
 
     if constexpr (B == 4u) {
+        constexpr Form kT4Form{ kTable, 4u, 0u, 0u, 0u, kBf16, 0u, 0u };
+        const uint32_t* TBL = IS_TABLE
+            ? (const uint32_t*)(W + aux_off(kT4Form, (int64_t)N, (int64_t)K))
+            : nullptr;
         if (M <= 4u) {
             const uint32_t mt = (M == 1u) ? 1u : (M <= 2u ? 2u : 4u);
             const size_t lds_bytes = (size_t)mt * K;
@@ -3331,10 +3371,10 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
                 const dim3 block(kSgnLdsThreads);
 #define V20_S4_LDS(MTV)                                                                           \
                 do {                                                                              \
-                    if (a_al16) iqr_s4_stream_nt_lds_kernel<MTV, true><<<grid, block, lds_bytes, st>>>( \
-                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld); \
-                    else iqr_s4_stream_nt_lds_kernel<MTV, false><<<grid, block, lds_bytes, st>>>( \
-                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld); \
+                    if (a_al16) iqr_s4_stream_nt_lds_kernel<MTV, true, IS_TABLE><<<grid, block, lds_bytes, st>>>( \
+                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL); \
+                    else iqr_s4_stream_nt_lds_kernel<MTV, false, IS_TABLE><<<grid, block, lds_bytes, st>>>( \
+                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL); \
                 } while (0)
                 if (M <= 2u) V20_S4_LDS(2);
                 else         V20_S4_LDS(4);
@@ -3344,10 +3384,10 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
                 const dim3 block(kSgnStreamThreads);
 #define V20_S4_STRM(MTV)                                                                          \
                 do {                                                                              \
-                    if (a_al16) iqr_s4_stream_nt_kernel<MTV, true><<<grid, block, 0, st>>>(       \
-                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld); \
-                    else iqr_s4_stream_nt_kernel<MTV, false><<<grid, block, 0, st>>>(             \
-                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld); \
+                    if (a_al16) iqr_s4_stream_nt_kernel<MTV, true, IS_TABLE><<<grid, block, 0, st>>>( \
+                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL); \
+                    else iqr_s4_stream_nt_kernel<MTV, false, IS_TABLE><<<grid, block, 0, st>>>(   \
+                        W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL); \
                 } while (0)
                 if (M == 1u)      V20_S4_STRM(1);
                 else if (M <= 2u) V20_S4_STRM(2);
@@ -3357,38 +3397,38 @@ int iqr_dispatch_signed(const uint8_t* W, const uint8_t* S, const int8_t* A, con
         } else if (M <= 8u) {
             if (N <= 2048u) {
                 const dim3 grid((N + 15u) / 16u, 1u);
-                if (a_al16) iqr_s4_m16_kw_kernel<8, 16, 4, true><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
-                else iqr_s4_m16_kw_kernel<8, 16, 4, false><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
+                if (a_al16) iqr_s4_m16_kw_kernel<8, 16, 4, true, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
+                else iqr_s4_m16_kw_kernel<8, 16, 4, false, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
             } else {
                 const dim3 grid((N + 31u) / 32u, 1u);
-                if (a_al16) iqr_s4_m16_kw_kernel<8, 32, 4, true><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
-                else iqr_s4_m16_kw_kernel<8, 32, 4, false><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
+                if (a_al16) iqr_s4_m16_kw_kernel<8, 32, 4, true, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
+                else iqr_s4_m16_kw_kernel<8, 32, 4, false, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
             }
         } else if (M <= 32u || (M <= 64u && N <= 2048u)) {
             const uint32_t gy = (M + 15u) / 16u;
             if (N <= 2048u) {
                 const dim3 grid((N + 15u) / 16u, gy);
-                if (a_al16) iqr_s4_m16_kw_kernel<16, 16, 4, true><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
-                else iqr_s4_m16_kw_kernel<16, 16, 4, false><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
+                if (a_al16) iqr_s4_m16_kw_kernel<16, 16, 4, true, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
+                else iqr_s4_m16_kw_kernel<16, 16, 4, false, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
             } else {
                 const dim3 grid((N + 31u) / 32u, gy);
-                if (a_al16) iqr_s4_m16_kw_kernel<16, 32, 4, true><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
-                else iqr_s4_m16_kw_kernel<16, 32, 4, false><<<grid, dim3(4u * kWave), 0, st>>>(
-                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
+                if (a_al16) iqr_s4_m16_kw_kernel<16, 32, 4, true, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
+                else iqr_s4_m16_kw_kernel<16, 32, 4, false, IS_TABLE><<<grid, dim3(4u * kWave), 0, st>>>(
+                    W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
             }
         } else {
             const dim3 grid((N + (uint32_t)kSgnTN - 1u) / (uint32_t)kSgnTN, (M + 63u) / 64u);
-            if (a_al16) iqr_s4_tiled_m64_kernel<true><<<grid, dim3(kSgnTileThreads), 0, st>>>(
-                W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
-            else iqr_s4_tiled_m64_kernel<false><<<grid, dim3(kSgnTileThreads), 0, st>>>(
-                W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld);
+            if (a_al16) iqr_s4_tiled_m64_kernel<true, IS_TABLE><<<grid, dim3(kSgnTileThreads), 0, st>>>(
+                W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
+            else iqr_s4_tiled_m64_kernel<false, IS_TABLE><<<grid, dim3(kSgnTileThreads), 0, st>>>(
+                W, BS, A, AS, Y, (int)M, (int)N, (int)nkb, (int)a_ld, (int)sa_ld, (int)y_ld, TBL);
         }
     } else if constexpr (B == 2u) {
         if (M <= 4u) {
@@ -3585,9 +3625,9 @@ int iqr_dispatch_form(const uint8_t* W, const uint8_t* S, const int8_t* A, const
     if constexpr (F::KIND == kSigned) {
         (void)run_tiles;
         return iqr_dispatch_signed<F::B, false>(W, S, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, st);
-    } else if constexpr (F::KIND == kTable && F::B == 3u) {
+    } else if constexpr (F::KIND == kTable && (F::B == 3u || F::B == 4u)) {
         (void)run_tiles;
-        return iqr_dispatch_signed<3u, true>(W, S, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, st);
+        return iqr_dispatch_signed<F::B, true>(W, S, A, AS, Y, M, N, nkb, a_ld, sa_ld, y_ld, st);
     } else {
         if (M <= 4u) {
             const dim3 grid(N / 16u);

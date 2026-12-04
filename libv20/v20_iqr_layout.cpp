@@ -415,30 +415,58 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
     const int64_t cb = codes_bytes(f, g.N, g.K);
     std::memset(d + cb, 0, (size_t)(bytes - cb));
 
-    /* Dedicated MI60 (gfx906) packed layouts for kSigned B in {2, 3, 4} and kTable B=3:
-     *   - kSigned B=4: row-major [N, K/2], i4_pack8 per dword (bias ^8 + low/high nibble split)
+    /* Dedicated MI60 (gfx906) packed layouts for kSigned B in {2, 3, 4} and kTable B in {3, 4}:
+     *   - kSigned/kTable B=4: row-major [N, K/2], i4_pack8 / t4_pack8 per dword
      *   - kSigned B=2: row-major [N, K/4], i2_pack16 per dword (bias ^2 + 4x4 2-bit transpose)
      *   - kSigned/kTable B=3: 16x128 tile-SOA [N/16][nkb][3][64] u32 (768B/tile, 3x256B NT loads) */
     if ((f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) ||
-        (f.kind == kTable && f.bits == 3u)) {
+        (f.kind == kTable && (f.bits == 3u || f.bits == 4u))) {
         const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
         const uint8_t* c0p = (const uint8_t*)v.codes->data;
         if (f.bits == 4u) {
             if (rb != g.K / 2) return RAD_E_SHAPE;
+            const bool is_tbl = (f.kind == kTable);
+            uint16_t bad_mask = 0u;
+            if (is_tbl) {
+                if (!v.aux || !v.aux->data || entries < 2 || entries > 16) return RAD_E_SHAPE;
+                const int8_t* tbl = (const int8_t*)v.aux->data;
+                for (int c = 0; c < 16; ++c) {
+                    if ((int64_t)c >= entries || tbl[c] < -127) bad_mask |= (uint16_t)(1u << c);
+                }
+            }
             const long long ndw_row     = g.K / 8;
             const long long rows_per_th = std::max(1ll, ((long long)16 << 20) / std::max(1ll, rb));
+            std::atomic<int> bad{ RAD_OK };
             par_for(g.N, rows_per_th, [&](long long lo, long long hi) {
+                bool local_bad = false;
                 for (long long r = lo; r < hi; ++r) {
                     const uint8_t* srow = c0p + r * rb;
                     uint8_t* drow       = d + r * rb;
                     for (long long j = 0; j < ndw_row; ++j) {
                         uint32_t w;
                         std::memcpy(&w, srow + j * 4, 4);
-                        w = i4_pack8(w);
+                        if (is_tbl) {
+                            if (bad_mask != 0u && !local_bad) {
+                                for (int i = 0; i < 8; ++i) {
+                                    if ((bad_mask >> ((w >> (4 * i)) & 0xFu)) & 1u) {
+                                        local_bad = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            w = t4_pack8(w);
+                        } else {
+                            w = i4_pack8(w);
+                        }
                         std::memcpy(drow + j * 4, &w, 4);
                     }
                 }
+                if (local_bad) bad.store(RAD_E_FORMAT, std::memory_order_relaxed);
             });
+            if (bad.load(std::memory_order_relaxed) != RAD_OK) return RAD_E_FORMAT;
+            if (is_tbl) {
+                std::memcpy(d + aux_off(f, g.N, g.K), v.aux->data, (size_t)entries);
+            }
             return RAD_OK;
         }
         if (f.bits == 2u) {
@@ -678,10 +706,12 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
     const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
 
     if ((f.kind == kSigned && (f.bits == 2u || f.bits == 3u || f.bits == 4u)) ||
-        (f.kind == kTable && f.bits == 3u)) {
+        (f.kind == kTable && (f.bits == 3u || f.bits == 4u))) {
         uint8_t* dst = (uint8_t*)v.codes->data;
         if (f.bits == 4u) {
             if (rb != g.K / 2) return RAD_E_SHAPE;
+            const bool is_tbl = (f.kind == kTable);
+            if (is_tbl && (!v.aux || !v.aux->data || entries < 2 || entries > 16)) return RAD_E_SHAPE;
             const long long ndw_row     = g.K / 8;
             const long long rows_per_th = std::max(1ll, ((long long)16 << 20) / std::max(1ll, rb));
             par_for(g.N, rows_per_th, [&](long long lo, long long hi) {
@@ -691,11 +721,14 @@ int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Plane
                     for (long long j = 0; j < ndw_row; ++j) {
                         uint32_t w;
                         std::memcpy(&w, srow + j * 4, 4);
-                        w = i4_unpack8(w);
+                        w = is_tbl ? t4_unpack8(w) : i4_unpack8(w);
                         std::memcpy(drow + j * 4, &w, 4);
                     }
                 }
             });
+            if (is_tbl) {
+                std::memcpy(v.aux->data, s + aux_off(f, g.N, g.K), (size_t)entries);
+            }
             return RAD_OK;
         }
         if (f.bits == 2u) {

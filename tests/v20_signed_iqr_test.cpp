@@ -960,6 +960,241 @@ void test_table_t3() {
     std::printf("[PASS] test_table_t3 (t3_pack32/unpack32, v_perm_b32 LUT, relayout round-trip, bounds, aux validation)\n");
 }
 
+/* ================================================================== Test 5: kTable B=4 (t4) */
+
+inline uint32_t host_v_perm_b32_hw(uint32_t hi, uint32_t lo, uint32_t sel) {
+    uint8_t bytes[8];
+    for (int i = 0; i < 4; ++i) bytes[i]     = (uint8_t)((lo >> (8 * i)) & 0xFFu);
+    for (int i = 0; i < 4; ++i) bytes[4 + i] = (uint8_t)((hi >> (8 * i)) & 0xFFu);
+    uint32_t out = 0u;
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t s = (sel >> (8 * j)) & 0xFFu;
+        CHECK(s < 8u || s >= 13u); /* t4 never relies on sign-ext/zero selectors 8..12 */
+        uint8_t b = 0xFFu;
+        if (s < 8u) b = bytes[s];
+        else if (s >= 8u && s < 12u) b = (bytes[2 * (s - 8u) + 1] & 0x80u) ? 0xFFu : 0x00u;
+        else if (s == 12u) b = 0x00u;
+        else b = 0xFFu; /* gfx906 ISA: selector >= 13 -> 0xFF */
+        out |= (uint32_t)b << (8 * j);
+    }
+    return out;
+}
+
+inline void host_unpack_t4x8_packed(uint32_t w, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
+                                    uint32_t& b_lo, uint32_t& b_hi) {
+    const uint32_t s0_lo =  w        & 0x47474747u;
+    const uint32_t s0_hi =  s0_lo    ^ 0x40404040u;
+    b_lo = host_v_perm_b32_hw(t1, t0, s0_lo) & host_v_perm_b32_hw(t3, t2, s0_hi);
+    const uint32_t s1_lo = (w >> 3u) & 0x17171717u;
+    const uint32_t s1_hi =  s1_lo    ^ 0x10101010u;
+    b_hi = host_v_perm_b32_hw(t1, t0, s1_lo) & host_v_perm_b32_hw(t3, t2, s1_hi);
+}
+
+RadEncoding make_table4_enc(int64_t entries, bool rot) {
+    RadEncoding e{};
+    std::snprintf(e.scheme, sizeof(e.scheme), "affine");
+    if (rot) std::snprintf(e.transform, sizeof(e.transform), "fwht128");
+    e.n_planes = 3;
+    std::snprintf(e.plane[0].role, sizeof(e.plane[0].role), "codes");
+    e.plane[0].kind     = RAD_PLANE_TILED;
+    e.plane[0].dtype    = RAD_U4;
+    e.plane[0].block[0] = 1;
+    e.plane[0].block[1] = 1;
+    std::snprintf(e.plane[1].role, sizeof(e.plane[1].role), "table");
+    e.plane[1].kind      = RAD_PLANE_TABLE;
+    e.plane[1].dtype     = RAD_I8;
+    e.plane[1].extent[0] = 1;
+    e.plane[1].extent[1] = entries;
+    std::snprintf(e.plane[2].role, sizeof(e.plane[2].role), "scale");
+    e.plane[2].kind     = RAD_PLANE_TILED;
+    e.plane[2].dtype    = RAD_BF16;
+    e.plane[2].block[0] = 1;
+    e.plane[2].block[1] = 128;
+    return e;
+}
+
+void test_table_t4() {
+    const int8_t gauss16[16] = {
+        -127, -97, -75, -58, -43, -30, -18, -6,
+           6,  18,  30,  43,  58,  75,  97, 127,
+    };
+    uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+    std::memcpy(&t0, gauss16 +  0, 4);
+    std::memcpy(&t1, gauss16 +  4, 4);
+    std::memcpy(&t2, gauss16 +  8, 4);
+    std::memcpy(&t3, gauss16 + 12, 4);
+
+    auto check_t4 = [&](uint32_t x) {
+        const uint32_t w = t4_pack8(x);
+        CHECK(t4_unpack8(w) == x);
+        uint32_t b_lo = 0, b_hi = 0;
+        host_unpack_t4x8_packed(w, t0, t1, t2, t3, b_lo, b_hi);
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t c = (x >> (4 * i)) & 0xFu;
+            const uint32_t dw = (i < 4) ? b_lo : b_hi;
+            const int got = (int)(int8_t)((dw >> (8 * (i & 3))) & 0xFFu);
+            CHECK(got == (int)gauss16[c]);
+        }
+    };
+    /* Exhaustive all-pairs (c_j, c_{j+4}) across all 16x16 combinations + 100k random dwords. */
+    for (uint32_t a = 0; a < 16u; ++a) {
+        for (uint32_t b = 0; b < 16u; ++b) {
+            const uint32_t x = a | (a << 4) | (a << 8) | (a << 12)
+                             | (b << 16) | (b << 20) | (b << 24) | (b << 28);
+            check_t4(x);
+        }
+    }
+    for (int it = 0; it < 100000; ++it) check_t4(rng_u32());
+
+    /* Relayout / unrelayout bit-exact round-trip + row-major scale check + aux_off table check. */
+    const int64_t N = 48, K = 256, G = K / 128, rb = K / 2;
+    std::vector<uint8_t> codes((size_t)(N * rb));
+    for (uint8_t& b : codes) b = (uint8_t)(rng_u32() & 0xFFu);
+    std::vector<uint16_t> scales((size_t)(N * G));
+    for (uint16_t& s : scales) s = rad_f32_to_bf16(((float)(int)(rng_u32() % 2001) - 1000.0f) * 2e-4f);
+    int8_t tbl_in[16];
+    std::memcpy(tbl_in, gauss16, 16);
+
+    const RadEncoding enc = make_table4_enc(16, true);
+    const RadParam params[4] = {
+        p_int("N", N), p_int("K", K), p_int("group", 128), p_str("dtype", "i8a8h"),
+    };
+    const int sel_w[2] = { 0, 1 };
+    const int sel_s[1] = { 2 };
+    const RadTensor pl_w[2] = {
+        make_tensor_2d(codes.data(), RAD_U4, N, K),
+        make_tensor_2d(tbl_in, RAD_I8, 1, 16),
+    };
+    const RadTensor pl_s[1] = { make_tensor_2d(scales.data(), RAD_BF16, N, G) };
+
+    RadLayout lw{}, ls{};
+    CHECK(v20_rad_layout_iqr(params, 4, 2, &enc, sel_w, pl_w, 2, &lw) == RAD_OK);
+    CHECK(v20_rad_layout_iqr(params, 4, 3, &enc, sel_s, pl_s, 1, &ls) == RAD_OK);
+    const Form f_t4{ kTable, 4u, 0u, 0u, 0u, kBf16, 0u, 0u };
+    CHECK(is_signed_rowmajor(f_t4));
+    CHECK(lw.dtype == (V20_DT_IQR_W | word(f_t4)));
+    CHECK(ls.dtype == (V20_DT_IQR_S | word(f_t4)));
+
+    std::vector<uint8_t> dev_w((size_t)lw.bytes), dev_s((size_t)ls.bytes);
+    CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_w, 2, dev_w.data(), lw.bytes) == RAD_OK);
+    CHECK(v20_rad_relayout_iqr(params, 4, 3, &enc, sel_s, pl_s, 1, dev_s.data(), ls.bytes) == RAD_OK);
+    CHECK(std::memcmp(dev_w.data() + aux_off(f_t4, N, K), gauss16, 16) == 0);
+    /* Row-major scale check: row 1 group 0 is directly at offset G*2. */
+    CHECK(std::memcmp(dev_s.data(), scales.data(), (size_t)(N * G * 2)) == 0);
+
+    std::vector<uint8_t> codes_back((size_t)(N * rb), 0);
+    std::vector<uint16_t> scales_back((size_t)(N * G), 0);
+    int8_t tbl_back[16] = {};
+    const RadTensor pl_w_back[2] = {
+        make_tensor_2d(codes_back.data(), RAD_U4, N, K),
+        make_tensor_2d(tbl_back, RAD_I8, 1, 16),
+    };
+    const RadTensor pl_s_back[1] = { make_tensor_2d(scales_back.data(), RAD_BF16, N, G) };
+    CHECK(v20_rad_unrelayout_iqr(params, 4, 2, &enc, sel_w, dev_w.data(), lw.bytes, pl_w_back, 2) == RAD_OK);
+    CHECK(v20_rad_unrelayout_iqr(params, 4, 3, &enc, sel_s, dev_s.data(), ls.bytes, pl_s_back, 1) == RAD_OK);
+    CHECK(codes_back == codes);
+    CHECK(scales_back == scales);
+    CHECK(std::memcmp(tbl_back, gauss16, 16) == 0);
+
+    /* Out-of-range code >= entries rejected with RAD_E_FORMAT. */
+    const RadEncoding enc12 = make_table4_enc(12, true);
+    int8_t tbl12[12] = { -127, -90, -60, -40, -20, -5, 5, 20, 40, 60, 90, 127 };
+    const RadTensor pl_w12[2] = {
+        make_tensor_2d(codes.data(), RAD_U4, N, K),
+        make_tensor_2d(tbl12, RAD_I8, 1, 12),
+    };
+    CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc12, sel_w, pl_w12, 2, dev_w.data(), lw.bytes) == RAD_E_FORMAT);
+
+    /* Entry == -128 rejected when used, accepted when unused. */
+    {
+        int8_t tbl_m128[16];
+        std::memcpy(tbl_m128, gauss16, 16);
+        tbl_m128[0] = -128;
+        const RadTensor pl_used[2] = {
+            make_tensor_2d(codes.data(), RAD_U4, N, K),
+            make_tensor_2d(tbl_m128, RAD_I8, 1, 16),
+        };
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_used, 2, dev_w.data(), lw.bytes) == RAD_E_FORMAT);
+
+        std::vector<uint8_t> codes_no0((size_t)(N * rb), 0);
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t c = 0; c < K; ++c)
+                rad_store_bits(codes_no0.data() + r * rb, 4, c, 1u + (uint32_t)((r + c) % 15));
+        const RadTensor pl_unused[2] = {
+            make_tensor_2d(codes_no0.data(), RAD_U4, N, K),
+            make_tensor_2d(tbl_m128, RAD_I8, 1, 16),
+        };
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc, sel_w, pl_unused, 2, dev_w.data(), lw.bytes) == RAD_OK);
+    }
+
+    /* Malformed table plane shape/dtype rejected with RAD_E_SHAPE. */
+    {
+        RadLayout lbad{};
+        const RadTensor pl_bad_shape[2] = {
+            make_tensor_2d(codes.data(), RAD_U4, N, K),
+            make_tensor_2d(tbl_in, RAD_I8, 1, 4),
+        };
+        CHECK(v20_rad_layout_iqr(params, 4, 2, &enc, sel_w, pl_bad_shape, 2, &lbad) == RAD_E_SHAPE);
+        const RadTensor pl_bad_dt[2] = {
+            make_tensor_2d(codes.data(), RAD_U4, N, K),
+            make_tensor_2d(tbl_in, RAD_BF16, 1, 16),
+        };
+        CHECK(v20_rad_layout_iqr(params, 4, 2, &enc, sel_w, pl_bad_dt, 2, &lbad) == RAD_E_SHAPE);
+    }
+
+    /* Valid 15-entry symmetric LUT (codes in 0..14) round-trips and zero-pads byte 15. */
+    {
+        const RadEncoding enc15 = make_table4_enc(15, true);
+        int8_t tbl15[15] = { -127, -96, -72, -52, -36, -22, -10, 0, 10, 22, 36, 52, 72, 96, 127 };
+        std::vector<uint8_t> codes15((size_t)(N * rb), 0);
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t c = 0; c < K; ++c)
+                rad_store_bits(codes15.data() + r * rb, 4, c, (uint32_t)((r * 13 + c * 7) % 15));
+        const RadTensor pl15[2] = {
+            make_tensor_2d(codes15.data(), RAD_U4, N, K),
+            make_tensor_2d(tbl15, RAD_I8, 1, 15),
+        };
+        std::vector<uint8_t> dev15((size_t)lw.bytes, 0xAAu);
+        CHECK(v20_rad_relayout_iqr(params, 4, 2, &enc15, sel_w, pl15, 2, dev15.data(), lw.bytes) == RAD_OK);
+        const uint8_t* aux15 = dev15.data() + aux_off(f_t4, N, K);
+        CHECK(std::memcmp(aux15, tbl15, 15) == 0);
+        CHECK(aux15[15] == 0u);
+
+        std::vector<uint8_t> back15((size_t)(N * rb), 0);
+        int8_t tbl15_back[15] = {};
+        const RadTensor pl15_back[2] = {
+            make_tensor_2d(back15.data(), RAD_U4, N, K),
+            make_tensor_2d(tbl15_back, RAD_I8, 1, 15),
+        };
+        CHECK(v20_rad_unrelayout_iqr(params, 4, 2, &enc15, sel_w, dev15.data(), lw.bytes, pl15_back, 2) == RAD_OK);
+        CHECK(back15 == codes15);
+        CHECK(std::memcmp(tbl15_back, tbl15, 15) == 0);
+    }
+
+    /* Unrotated dtype="i8a8" (rot=false) also round-trips bit-exactly. */
+    {
+        const RadEncoding enc_nr = make_table4_enc(16, false);
+        const RadParam params_nr[4] = {
+            p_int("N", N), p_int("K", K), p_int("group", 128), p_str("dtype", "i8a8"),
+        };
+        RadLayout lw_nr{};
+        CHECK(v20_rad_layout_iqr(params_nr, 4, 2, &enc_nr, sel_w, pl_w, 2, &lw_nr) == RAD_OK);
+        std::vector<uint8_t> dev_nr((size_t)lw_nr.bytes, 0);
+        CHECK(v20_rad_relayout_iqr(params_nr, 4, 2, &enc_nr, sel_w, pl_w, 2, dev_nr.data(), lw_nr.bytes) == RAD_OK);
+        std::vector<uint8_t> back_nr((size_t)(N * rb), 0);
+        int8_t tbl_nr[16] = {};
+        const RadTensor pl_nr_back[2] = {
+            make_tensor_2d(back_nr.data(), RAD_U4, N, K),
+            make_tensor_2d(tbl_nr, RAD_I8, 1, 16),
+        };
+        CHECK(v20_rad_unrelayout_iqr(params_nr, 4, 2, &enc_nr, sel_w, dev_nr.data(), lw_nr.bytes, pl_nr_back, 2) == RAD_OK);
+        CHECK(back_nr == codes);
+        CHECK(std::memcmp(tbl_nr, gauss16, 16) == 0);
+    }
+
+    std::printf("[PASS] test_table_t4 (t4_pack8/unpack8, 11-op v_perm_b32 LUT, relayout round-trip, bounds, aux validation)\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -967,6 +1202,7 @@ int main() {
     test_relayout_all();
     test_kernel_parity();
     test_table_t3();
+    test_table_t4();
     std::printf("ALL v20_signed_iqr_test CHECKS PASSED!\n");
     return 0;
 }
