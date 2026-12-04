@@ -52,8 +52,8 @@ namespace rad {
 namespace arch {
 
 struct RaonMlaBF16 {
-    /* Geometry of the attention. Values are the released config's (config.json, verified
-     * 2026-11-28): heads 40, qk_nope 128, qk_pe 64, v 128, q_lora 576, kv_lora 512, eps 1e-6.
+    /* Geometry of the attention. Values are the released config's (config.json):
+     * heads 40, qk_nope 128, qk_pe 64, v 128, q_lora 576, kv_lora 512, eps 1e-6.
      * The architecture pins them from the checkpoint; the block declares shapes from the struct,
      * never from Geom's head_dim, which describes the rotary-era dense blocks and would be wrong
      * here (qk 192 / v 128 split). */

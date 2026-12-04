@@ -1,7 +1,7 @@
 /* Raon Delta Attention (RDA): the ops specific to the Raon1MiniRDA block
  * (arch/common/rad_block_raon_rda.h). The recurrence itself is kda_update's, with the oracle's
  * bounded-sigmoid decay branch; what RDA adds over KDA is the erase/write gate, which the HF
- * oracle (oracle/modeling_raon1_mini.py, Raon1MiniRDA) realises as a fp32 scale of v before the
+ * oracle (modeling_raon1_mini.py, Raon1MiniRDA) realises as a fp32 scale of v before the
  * recurrence, and that is this file's op. */
 #include "ref_common.h"
 #include "ref_ops.h"

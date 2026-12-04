@@ -3354,8 +3354,8 @@ int ref_rda_v_scale_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const uint32_t Dt = act_dt(p, n_p);
     Opd o;
     o.t(Dt, { M, H * D });   /* v */
-    o.t(Dt, { M, H });       /* beta */
-    o.t(Dt, { M, H });       /* delta */
+    o.t(RAD_F32, { M, H });  /* beta: f32 raw; rda_v_scale reads the f32 plane */
+    o.t(RAD_F32, { M, H });  /* delta: ditto */
     o.t(Dt, { M, H * D });   /* o */
     return o.finish("rda_v_scale", operand, out);
 }

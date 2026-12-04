@@ -299,9 +299,6 @@ extern "C" int r4d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     rc = cfg_for(a, g.K, g.M, 16, BR_FLAT, &c, (g.N + 15) / 16);  /* "K divisible by SK*16" */
     if (rc != RAD_OK) return rc;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    if (g.M > 16) std::fprintf(stderr, "[r4d] gemm_nt probe: M=%lld K=%lld N=%lld lda=%lld ldc=%lld wv=%d sk=%d mb=%d chain=%d f32=%d\n",
-                               (long long)g.M, (long long)g.K, (long long)g.N, (long long)g.lda,
-                               (long long)g.ldc, c.wv, c.sk, c.mb, (int)chain, (int)f32_c);
     if (chain && r4d_bf16_gemm_chunk_rows_lda(g.M, g.N, g.K, g.lda, c.mb * 16, c.wv * 16) < g.M)
       return R4D_NO(RAD_E_UNSUPPORTED);
     R4D_TRY("gemm_bf16_nt_m64",

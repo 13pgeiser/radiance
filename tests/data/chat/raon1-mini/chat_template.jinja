@@ -1,5 +1,5 @@
 {#- Text-only ChatML SFT protocol for raon-1-mini. -#}
-{%- set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else false %}
+{%- set preserve_thinking = preserve_thinking if preserve_thinking is defined else true %}
 {%- macro render_content(content, is_system_content=false) %}
     {%- if content is string %}
         {{- content }}
@@ -103,7 +103,7 @@
             {%- set content = thinking_parts[1].lstrip('\n') %}
         {%- endif %}
         {{- '<|im_start|>assistant\n' }}
-        {%- set preserve_reasoning = (not truncate_history_thinking) or (loop.index0 > ns.last_query_index) %}
+        {%- set preserve_reasoning = preserve_thinking or (loop.index0 > ns.last_query_index) %}
         {%- if message.loss is defined and message.loss is false %}
             {{- render_assistant_body(message, content, reasoning_content, preserve_reasoning) }}
         {%- else %}

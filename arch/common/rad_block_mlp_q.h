@@ -64,8 +64,8 @@ struct MlpQ {
      * (GateQuant::fuse_clamped). */
     bool swiglu_quant = false;
     /* Set before declare: the product is the capped SiTU (Raon-1's dense layers and shared
-     * experts, docs/OPS.md): `situ_mul` over the bf16 plane with `situ_gate_cap` /
-     * `situ_up_cap`. GateQuant has no quantised situ form, so a situ product is the bf16
+     * experts): `situ_mul` over the bf16 plane (docs/OPS.md, `gate_cap`/`up_cap` params).
+     * GateQuant has no quantised situ form, so a situ product is the bf16
      * plane only (silu_only), the fused gated folds are off, and a down projection that
      * reads codes (an int8 fed its codes) must get them from elsewhere. */
     bool   situ = false;

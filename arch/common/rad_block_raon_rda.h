@@ -8,8 +8,8 @@
  *
  * ============================== WHAT DIFFERS FROM KIMI DELTA ATTENTION (KDA) ==============
  *
- * rad_block_glm_kda.h (GLM-5.3) is the shape template. Three differences against the HF
- * oracle (oracle/modeling_raon1_mini.py, Raon1MiniRDA):
+ * rad_block_glm_kda.h (GLM-5.3) is the shape template. Three differences against the
+ * released modeling_raon1_mini.py (Raon1MiniRDA):
  *
  *   Erase/write gate. The template's KDA has a plain beta. RDA's write gate is
  *   sigmoid(beta_raw + rda_delta) and its erase gate sigmoid(beta_raw); the oracle
@@ -26,18 +26,18 @@
  *   log_alpha = -5.0 * sigmoid(exp(A_log) * (decay + dt_bias)) and the recurrence
  *   multiplies the state by exp(log_alpha). kda_update's bounded branch is exactly
  *   this formula; the -softplus branch (gate_lower_bound None in the HF code) is not
- *   implemented anywhere in-tree and must not be added for this model. PLAN's warning
- *   about llama.cpp's build_rda_gate describing -softplus is resolved here toward HF.
+ *   implemented anywhere in-tree and must not be added for this model. Where llama.cpp's
+ *   build_rda_gate describes -softplus, this block follows the HF oracle instead.
  *
  *   Output gate. KDA's gated RMS norm uses the same op (gdn_gated_rmsnorm) with
  *   act = "sigmoid" instead of "silu", and the oracle's rms_norm_eps (1e-5) instead
  *   of the geometry's eps: out = rmsnorm(out) * gain * sigmoid(gate), fp32, one
  *   rounding, then o_proj.
  *
- * ============================== ROUNGING DEVIATIONS, MEASURED AT PARITY ====================
+ * ============================== ROUNDING DEVIATIONS, MEASURED AT PARITY ====================
  *
  * The oracle rounds three intermediates to the activation dtype that kda_update does
- * not, and the parity test measures whether they matter:
+ * not; they were measured not to move the served tokens:
  *   - q/k after L2 normalisation (and q's head_dim^-0.5 scale): kda_update normalises
  *     in fp32 from the bf16 operand and never rounds the normalised head;
  *   - beta after sigmoid: the oracle stores bf16(sigmoid(beta_raw)) and the
@@ -118,7 +118,7 @@ struct RdaState {
         RAD_ARCH_TRY(map_copy(b, nn, src.norm));
         taps = decl_w(b, tn, RAD_BF16, { 3 * width, c.width }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
                       grp_layer(l), 0, { width, width, width });
-        /* A_log and dt_bias stay f32 (PLAN quant.6 keep-list); the norm gain too. */
+        /* A_log and dt_bias stay f32 (the IQ8_R recipes' keep-list); the norm gain too. */
         alog =
             decl_w(b, an, RAD_F32, { c.heads }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
         bias = decl_w(b, bn, RAD_F32, { width }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));

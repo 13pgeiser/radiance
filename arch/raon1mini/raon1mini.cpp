@@ -3,8 +3,7 @@
  * Raon_mHC residual streams over 18 RDA (Raon Delta Attention) and 7 gated NoPE-MLA layers,
  * 128 experts at top-6 under sigmoid routing with a selection-only correction bias and one
  * gated shared expert, capped SiTU products in the experts and the lead layer's dense MLP,
- * every other weight served as the container stores it. docs/ARCHITECTURES.md describes the
- * model and its traps.
+ * every other weight served as the container stores it.
  *
  * The blocks live in arch/common (installed as <arch/...>), one a file:
  *
@@ -66,7 +65,7 @@
 namespace raon1mini {
 using namespace rad::arch;
 
-/* The released geometry (config.json, verified 2026-11-28): 25 layers, hidden 2560, 40 heads,
+/* The released geometry (config.json): 25 layers, hidden 2560, 40 heads,
  * head dim 128, vocab 259840, the lead layer dense at 12032, MLA q_lora 576 / kv_lora 512 /
  * qk 128+64 / v 128, 128 experts at top-6 of 1088 with one shared, four mHC streams. The
  * 1-based layer mask is read from the checkpoint's rda_config (the load assert lives in
@@ -466,12 +465,11 @@ static int layer(RadBuilder* b, Model* m, int l) {
         RAD_ARCH_TRY(lay.dense.declare(b, nm, g, 0, m->dw, s, false, false));
     } else {
         /* The routed experts' IQR arm rides the model's own geometry: it is unset here (the
-         * Geom default), so the block's norm writes the E4M3 pair it always did and the expert
-         * plane's E4M3 pair sits unused beside the i8 one. The i8 pairs are the wire's `hr` (the
-         * block's own had_quant_act_i8g over the norm's row) and `eff`'s codes, which the block's
-         * gated quantiser writes (gated_had_quant_i8g where a loaded library resolves it, the
-         * silu_mul + had_quant_act_i8g chain otherwise) -- declared by this file when the probe
-         * saw an IQR expert, the IQ8_R grid or the computed trellis. */
+         * Geom default), so the block's norm stays plain -- a bf16 x plane, no E4M3 pair. The
+         * i8 pairs are the wire's `hr` (the block's own had_quant_act_i8g over the norm's row)
+         * and `eff`'s codes, which the block's gated quantiser writes (gated_had_quant_i8g
+         * where a loaded library resolves it, the silu_mul + had_quant_act_i8g chain
+         * otherwise). */
         RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, m->mw, m->moe_src[l], false, false));
     }
     return RAD_OK;
@@ -574,10 +572,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The experts' intermediate, read from layer 1's down projections before the first probe:
      * a bf16 container reads no quantised scale grid, so the stored width is the served width
      * (the raw release stores 1088, the IQR container the zero-padded one tools/pad_tp.py
-     * writes). The probe below checks the width against the container's scale grid, so seeding
-     * it with the release constant would refuse a padded container it is about to serve. The
-     * builder answers from the recipe at convert, the container at load; a synthetic builder
-     * with no model answers unknown and we keep the release width. */
+     * writes). Seeding the probe with the release constant instead would refuse a padded
+     * container it is about to serve. The builder answers from the recipe at convert, the
+     * container at load; a synthetic builder with no model answers unknown and we keep the
+     * release width. */
     {
         auto lastdim = [&](const char* src) -> int64_t {
             int64_t shp[RAD_MAX_RANK] = {};

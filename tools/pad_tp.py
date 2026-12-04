@@ -19,7 +19,8 @@ What is padded and why it is exact (fp32-accumulated, zero terms add nothing):
               [E, hidden, ffe] gains zero columns on the input axis. Per-expert 2-D naming
               (Raon/DeepSeek, moe.experts.N.{gate,up,down}_proj.weight) pads rows/columns the same
               way, with the MXFP8 weight_scale_inv pair travelling along (zero codes, zero e8m0
-              bytes, K axis ffe/32) and the wide shared expert padded too. Rewrites
+              bytes; the scale pads along whichever axis tracks ffe) and the wide shared expert
+              padded too. Rewrites
               text_config.moe_intermediate_size when the key exists.
 Everything with n_embd as its only width (norms, embeddings, lm_head) is untouched. config.json is
 rewritten with the new counts and an explicit head_dim. Dummies go LAST, as tcclaviger's vLLM tp_padding
@@ -172,7 +173,9 @@ def main():
             # rows, down [hidden, ffe] zero columns on the input axis -- silu(0)*0 = 0 and the
             # padded rows meet zero columns. The MXFP8 pair travels with the weight: codes are
             # the same zero rows/columns, the e8m0 scales the same zero bytes (byte 0 is
-            # 2^-127; a zero code scales to zero), the scale's K axis is ffe/32. The shared
+            # 2^-127; a zero code scales to zero). The scale follows whichever axis of its
+            # weight tracks ffe: down's is [hidden, ffe/32] (one byte per 32 of K), gate/up's
+            # is [ffe, hidden/32] and pads rows. The shared
             # expert ships wide, so it carries no scale pair.
             down, scale = mr.group(2) == "down", mr.group(3) == "weight_scale_inv"
             if mr.group(1) == "shared_experts" and scale: return None, None
