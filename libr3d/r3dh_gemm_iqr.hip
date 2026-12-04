@@ -84,6 +84,11 @@ __device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
     return (lane & 1u) << 3 | (lane & 2u) << 1 | (lane & 4u) >> 1 | (lane & 8u) >> 3;
 }
 
+/* R3D_T117: `s_setprio` takes an immediate, never an SGPR (r3d_attn_paged_h128.hip:87), so each
+ * call is a literal: 1 = this wave is served first by the SPI, 0 = the default. One SALU inst. */
+__device__ __forceinline__ void prio_hi() { __builtin_amdgcn_s_setprio(1); }
+__device__ __forceinline__ void prio_lo() { __builtin_amdgcn_s_setprio(0); }
+
 /* ---- the gated fold (gemm_nt_q_gated at i8a8h; libr4d's, r4d_gemm_iqr.hip)
  *
  * gate_up's GEMM with gated_had_quant_i8g's pass in its epilogue. A block computes one 16-column
@@ -196,10 +201,13 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 
     /* The weights are read-only: no predecessor writes them, so their first fetches go up before
      * the chain wait. X and XS are the predecessor's, so they are read after it. */
+    if (c.prio) prio_hi();
     typename D::Raw cur = D::fetch(c, rt, wv, lane, wv < c.nkb);
     typename D::Raw nxt = D::fetch(c, rt, wv + KW, lane, wv + KW < c.nkb);
+    if (c.prio) prio_lo();
     if (CH::on) r3dh_chain_wait();      /* weights are in flight; X and XS are read after it */
     for (uint32_t kb = wv; kb < c.nkb; kb += KW) {
+        if (c.prio) prio_hi();
         if (kb != wv && kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
         uint32_t xv[MT];
         float as[MT];
@@ -208,6 +216,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             xv[m] = *(const uint32_t*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
             as[m] = XS[(size_t)m * xs_ld + kb];
         }
+        if (c.prio) prio_lo();
         uint32_t h[16][4];
         D::hashes(cur, c, h);
         if constexpr (!ROWF) {
@@ -823,6 +832,14 @@ inline bool iqr_walk_on() {
     return on;
 }
 
+/* R3D_T117: raise a GEMV wave's priority while it issues its weight and activation loads, so a
+ * wave that is loading is served ahead of one in the trellis decode. Unset or 0 = today's code.
+ * Read once, as r3dh_logits_vocab.hip:584 does. */
+inline bool prio_on() {
+    static const bool on = [] { const char* p = std::getenv("R3D_T117"); return p && p[0] == '1'; }();
+    return on;
+}
+
 template <class F>
 int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullptr) {
     const uint32_t N = (uint32_t)g.N, M = (uint32_t)g.M;
@@ -849,6 +866,7 @@ int launch_body(const Operands& g, RadStream stream, const GatedOut* go = nullpt
                       (kwsel == 4u || kwsel == 8u);
     if (M <= gemv_max<F>()) {
         c.saddr = saddr_units();
+        c.prio = prio_on();   /* R3D_T117: the GEMV only */
 #define R3DH_IQR_WALK(kw_)                                                                        \
         rc = gc.chain                                                                              \
            ? R3DH_EMIT(stream, (iqr_walk_kernel<F, 1u, kw_, r4dchain>), dim3(N / 32u),            \

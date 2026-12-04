@@ -51,6 +51,7 @@ struct Ctx {
     uint32_t N, nkb;
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
     bool saddr = false;     /* R3D_T109: unit loads take an SGPR base + a 32-bit VGPR offset */
+    bool prio = false;      /* R3D_T117: the GEMV brackets its load issue in s_setprio 1/0 */
 };
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 16 of padding. gfx11's
