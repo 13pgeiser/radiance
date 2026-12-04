@@ -359,7 +359,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                            Model& m, int base_layer) {
     Names& nm = m.nm;
     Geom   dg{};
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2"));
+    /* kv_repl_ok: the block reads its k and v at Geom::kv_off, so the drafter's two KV heads are
+     * replicated at a world above two, as the trunk's are. */
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
 
     Dflash2::Config dc{};
     dc.n_taps   = m.n_taps;
