@@ -139,6 +139,7 @@ set(R3D_UNITS
   "r3dh_fused_quant_fp8|"
   "r3dh_rmsnorm_quant_i8|"
   "r3dh_hc_bf16|"
+  "r3dh_qsa_score_bf16|"
   "r3dh_logits_gemm_bf16|"
   "r3dh_moe|"
   "r3d_gdn_conv_recurrent_update_had|"

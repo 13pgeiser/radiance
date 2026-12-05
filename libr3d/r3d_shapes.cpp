@@ -121,6 +121,29 @@ int r3d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     R3D_PICK(list);
 }
 
+/* The QSA block score. The block-key store's height is the KV pool's page count, which the
+ * runtime decides, so `blocks` gives the widest a table entry can address: a bound, not the plan.
+ * Table entries are page ids. */
+int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t n  = gi(p, n_p, "n", 0);
+    const int64_t h  = gi(p, n_p, "heads", 0);
+    const int64_t nb = gi(p, n_p, "blocks", 0);
+    const int64_t s  = gi(p, n_p, "seqs", 1);
+    if (n <= 0 || h <= 0 || nb <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, h * n),
+        opd(D, nb, n),                 /* the store, bounded by the blocks one query can address */
+        /* Page ids, which must index the store: the ABI default (the previous operand) fits. */
+        opd_idx(s, nb, 0),
+        opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
+        opd_idx(s, 1, nb + 1),         /* complete blocks per sequence, at most nb */
+        opd((uint32_t)RAD_F32, M, nb),
+    };
+    R3D_PICK(list);
+}
+
 /* The two-pass form. `b` is optional and passed: the biased form covers strictly more code. */
 int r3d_shape_layernorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);

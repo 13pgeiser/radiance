@@ -322,11 +322,14 @@ int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s);
 /* --- r3dh_hc_bf16.hip (libhalo's kernel, r3dh_ renamed): the gated residual's enter and write. */
 int r3d_rad_hc_enter(const RadArgs* a, RadStream s);
 int r3d_rad_hc_write(const RadArgs* a, RadStream s);
+/* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
+int r3d_rad_qsa_score(const RadArgs* a, RadStream s);
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_enter        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_write        (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_qsa_score       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_layernorm       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_add             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mul             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
