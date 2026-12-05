@@ -85,7 +85,10 @@ Quantises a subset of plain weights from an existing `.rad` into a small sidecar
 
 ```sh
 rad-sidecar model.rad -o sidecar.rad --recipe sidecar.recipe
+rad-sidecar model.rad -o adapter.rad --add extra.safetensors   # tensors the container lacks, as stored
 ```
+
+`--add FILE` (repeatable) writes every plain bf16/f16/f32 tensor of a `.safetensors` under its own name, a weight a plugin declares beyond the container's, such as an out-of-tree architecture's adapter. The engine serves such added entries; a sidecar that replaces nothing is not bound to the container it was written from.
 
 ---
 
