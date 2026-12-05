@@ -891,6 +891,26 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     if (f.harmony()) {
         if (!has_rf && !req.require_call) return RAD_OK;
         try {
+            if (!has_rf) {
+                bool any_tool = false;
+                for (const auto& tool : tools) {
+                    if (!chat_function_tool(tool)) continue;
+                    const auto& fn = tool.at("function");
+                    const std::string name = fn.at("name");
+                    if (!req.only_tool.empty() && name != req.only_tool) continue;
+                    any_tool = true;
+                    break;
+                }
+                if (!any_tool) {
+                    out->text.clear();
+                    if (why)
+                        *why = req.only_tool.empty()
+                                   ? "a tool call is required, but there are no callable tools"
+                                   : "the requested tool '" + req.only_tool +
+                                         "' is not among the declared tools";
+                    return RAD_E_INVAL;
+                }
+            }
             out->text = build_grammar([&](const common_grammar_builder& b) {
                 for (const auto& tool : tools) {
                     if (!chat_function_tool(tool)) continue;
@@ -907,7 +927,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 G analysis = seq({ lit("<|channel|>analysis<|message|>"), until_end, lit("<|end|>"),
                                    lit("<|start|>assistant") });
                 G prefix = rep(analysis, 0, -1);
-                G constraint = opt(seq({ lit(" "), opt(lit("<|constrain|>")), lit("json") }));
+                G constraint = opt(alt({ seq({ opt(lit(" ")), lit("<|constrain|>json") }),
+                                         lit(" json") }));
                 if (has_rf) {
                     b.add_rule("response-format",
                                b.add_schema("response-format-schema", *req.json_schema));
@@ -931,10 +952,11 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     G call = seq({ alt({ hdr_role, hdr_chan }), leaf(sch) });
                     choices.push_back(rule_ref(b.add_rule("tool-" + name, render(call))));
                 }
-                if (choices.empty()) return;
+                if (choices.empty()) throw std::runtime_error("no callable tools match the request");
                 b.add_rule("root", render(seq({ prefix, alt(std::move(choices)) })));
             });
         } catch (const std::exception& e) {
+            out->text.clear();
             if (why) *why = std::string("the request's schema cannot be constrained: ") + e.what();
             return RAD_E_INVAL;
         }

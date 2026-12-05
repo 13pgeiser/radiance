@@ -3654,6 +3654,7 @@ struct ReplyStream::Impl {
     uint16_t    hds = 0;
     std::string hhold;
     std::string hhdr;
+    std::string hcall_ws;
     size_t      hcall_at = 0;
 
     void harmony_init() {
@@ -3664,6 +3665,7 @@ struct ReplyStream::Impl {
         hds = 0;
         hhold.clear();
         hhdr.clear();
+        hcall_ws.clear();
         /* Handle continuation prompts that already opened a channel in generation_prompt. */
         const std::string& gp = P.opt.generation_prompt;
         const size_t last_start = gp.rfind("<|start|>");
@@ -3711,8 +3713,23 @@ struct ReplyStream::Impl {
             break;
         case HCh::ToolCall:
             if (!msg.calls.empty()) {
-                touch(2);
-                msg.calls.back().arguments.append(p, n);
+                ReplyCall& c = msg.calls.back();
+                if (c.arguments.empty()) {
+                    /* Hold leading whitespace until the first non-whitespace argument byte arrives
+                     * so an empty/whitespace-only call can normalize to "{}" before anything is
+                     * streamed (preventing corrupt " }" JSON and sent_a > arguments.size()). */
+                    size_t i = 0;
+                    while (i < n && is_ws((unsigned char)p[i])) ++i;
+                    hcall_ws.append(p, i);
+                    if (i == n) break;
+                    touch(2);
+                    c.arguments.append(hcall_ws);
+                    hcall_ws.clear();
+                    c.arguments.append(p + i, n - i);
+                } else {
+                    touch(2);
+                    c.arguments.append(p, n);
+                }
             }
             break;
         case HCh::Drop:
@@ -3722,6 +3739,7 @@ struct ReplyStream::Impl {
 
     void harmony_close_call(bool on_eof) {
         if (hch != HCh::ToolCall || msg.calls.empty() || msg.calls.back().closed) return;
+        hcall_ws.clear();
         ReplyCall& c = msg.calls.back();
         size_t a = 0, b = c.arguments.size();
         while (a < b && is_ws((unsigned char)c.arguments[a])) ++a;
@@ -3750,6 +3768,7 @@ struct ReplyStream::Impl {
     }
 
     void harmony_open_channel(std::string_view hdr, size_t start_pos) {
+        hcall_ws.clear();
         /* Extract recipient (`to=NAME`) and the final `<|channel|>NAME` in the header.
          * Handles both:
          *   ` to=functions.foo<|channel|>commentary <|constrain|>json`
@@ -3993,11 +4012,13 @@ ReplyHeld ReplyStream::held() const {
     const size_t lhold = m.st == St::OpenPeekArg ? 0 : m.lhold.size();
     h.delimiter = m.hold.size() + lhold + m.val.held() + m.content.held_other() +
                   (m.msg.reasoning.size() - m.sent_r) + (m.msg.content.size() - m.sent_c) +
-                  (m.msg.calls.empty() ? 0 : m.msg.calls.back().arguments.size() - m.sent_a) +
+                  (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
+                       ? 0
+                       : m.msg.calls.back().arguments.size() - m.sent_a) +
                   m.srun.size() + m.qtail.size() + m.hhold.size() +
                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
                        ? m.fh.size() : 0);
-    h.space = m.content.held_space() + m.think_pend.size();
+    h.space = m.content.held_space() + m.think_pend.size() + m.hcall_ws.size();
     h.structure = m.att.size() + m.name.size() + m.vheld.size() + m.val.held_container() +
                   m.jhi.size() + m.hhdr.size() +
                   (m.fr == ReplyStream::Impl::Fr::EnvHead || m.fr == ReplyStream::Impl::Fr::EnvTail

@@ -17854,3 +17854,59 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
 
     restore_env();
 }
+
+TEST(qwen4exp_dflash2_replicated_layers_mark_kv_and_skip_sharding) {
+    struct EnvGuard {
+        bool had = false;
+        std::string saved;
+        EnvGuard() {
+            if (const char* p = std::getenv("RADIANCE_DF2_REPL")) {
+                had = true;
+                saved = p;
+            }
+        }
+        ~EnvGuard() {
+            if (had) ::setenv("RADIANCE_DF2_REPL", saved.c_str(), 1);
+            else ::unsetenv("RADIANCE_DF2_REPL");
+        }
+    } env_guard;
+
+    /* n_embd=2048 enables DFlash2 layer replication at world > 1; draft has 6 Q heads (indivisible
+     * by world=4), which must succeed when layers are replicated and mark kv_draft replicated. */
+    MetaKV mk = with_dflash2(q4_small());
+    mk.set("draft.num_attention_heads", "6")
+      .set("draft.num_key_value_heads", "2")
+      .set("draft.intermediate_size", "1024");
+    RadModelMeta meta = *mk.meta();
+    meta.n_embd = 2048;
+
+    ::unsetenv("RADIANCE_DF2_REPL");
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 4, 64, 4, 7, 200000);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+        bool found_draft_kv = false;
+        for (const auto& kv : b.kv_groups) {
+            if (kv.name.find("kv_draft") != std::string::npos) {
+                found_draft_kv = true;
+                CHECK(kv.replicated);
+                CHECK_EQ(kv.d.n_head_kv, 2LL);
+            }
+        }
+        CHECK(found_draft_kv);
+        const auto& dfg = qwen4exp_fp8::g_model[0].df.g;
+        CHECK_EQ(dfg.n_head, 6LL);
+        CHECK_EQ(dfg.n_head_kv, 2LL);
+        CHECK_EQ(dfg.n_ff, 1024LL);
+        CHECK_EQ(dfg.kv_off, 0LL);
+    }
+
+    /* With RADIANCE_DF2_REPL=0, sharded drafter must refuse world=4 over 6 draft Q heads. */
+    ::setenv("RADIANCE_DF2_REPL", "0", 1);
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 4, 64, 4, 7, 200000);
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }),
+                 (int)RAD_E_INVAL);
+    }
+}

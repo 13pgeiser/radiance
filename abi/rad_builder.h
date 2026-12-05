@@ -551,7 +551,8 @@ typedef struct RadKVGroupDecl {
  * from the dtype's default formula); 0 keeps rad_kv_row_elems(). RAD_KV_LINEAR never takes this
  * path: there state_dim is the state's geometry. Additive; prebuilt plugins leave it zero. */
 static inline int64_t rad_kv_group_row_elems(const RadKVGroupDecl* d) {
-    if (d && d->kind != RAD_KV_LINEAR && d->state_dim[0] > 0) return d->state_dim[0];
+    if (!d) return 0;
+    if (d->kind != RAD_KV_LINEAR && d->state_dim[0] > 0) return d->state_dim[0];
     return rad_kv_row_elems(d->dtype, d->head_dim);
 }
 

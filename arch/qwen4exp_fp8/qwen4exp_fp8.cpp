@@ -381,22 +381,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                            Model& m, int base_layer) {
     Names& nm = m.nm;
     Geom   dg{};
-    /* kv_repl_ok: the block reads its k and v at Geom::kv_off, so the drafter's two KV heads are
-     * replicated at a world above two, as the trunk's are. */
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
-
     Dflash2::Config dc{};
     {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
-        if (repl_ok && dg.world > 1 && dg.n_embd <= 2048) {
-            dc.repl_layers = true;
-            dg.n_head      = dg.n_head_all;
-            dg.n_head_kv   = dg.n_head_kv_all;
-            dg.kv_off      = 0;
-            dg.n_ff        = dg.n_ff * dg.world;
-        }
+        if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) dc.repl_layers = true;
     }
+    /* Decide layer replication before drafter_geom() so TP worlds where heads/FFN are not
+     * divisible (e.g. TP=3) succeed when layers are replicated; kv_repl_ok still handles sharded
+     * TP > n_head_kv_all when RADIANCE_DF2_REPL=0 or n_embd > 2048. */
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true, dc.repl_layers));
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
     dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
@@ -443,6 +437,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     /* The window bounds the cache: the drafter's 2048-token window, not the context length. */
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
+    if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_draft));
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;

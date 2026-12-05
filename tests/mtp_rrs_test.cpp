@@ -1984,4 +1984,41 @@ TEST(suffix_steps_beside_adaptive_depth_chains_emit_the_target_law) {
     CHECK(worst > 8.0);
 }
 
+TEST(draft_depth_tracks_rounds_past_eight) {
+    CHECK_EQ((int)DraftDepthCfg::kCalRounds, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+    CHECK(RAD_MTP_COUPLE_MAX_ROUNDS >= 15);
+
+    DraftDepthRow r{};
+    for (int round = 1; round <= RAD_MTP_COUPLE_MAX_ROUNDS; ++round)
+        draft_depth_observe(&r, round, 0.9);
+    CHECK_EQ(r.seen, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+    for (int i = 0; i < RAD_MTP_COUPLE_MAX_ROUNDS; ++i)
+        CHECK(std::fabs((double)r.s[i] - 0.9) < 1e-5);
+
+    const double c8  = draft_depth_conf(r, 8);
+    const double c12 = draft_depth_conf(r, 12);
+    const double c15 = draft_depth_conf(r, 15);
+    CHECK(std::fabs(c8  - std::pow(0.9,  8)) < 1e-4);
+    CHECK(std::fabs(c12 - std::pow(0.9, 12)) < 1e-4);
+    CHECK(std::fabs(c15 - std::pow(0.9, 15)) < 1e-4);
+
+    /* Online calibration must update buckets past round 8 (j = 10..15, m > 8). */
+    DraftDepthCfg cfg{};
+    cfg.on = true;
+    DraftDepthOnline on{};
+    draft_depth_online_begin(cfg, &on);
+    draft_depth_online_chain(cfg, &on, /*depth=*/RAD_MTP_COUPLE_MAX_ROUNDS,
+                             /*rule_depth=*/0, /*accepted=*/12,
+                             r.s, RAD_MTP_COUPLE_MAX_ROUNDS);
+    double sum_round_12 = 0.0, sum_round_15 = 0.0;
+    for (int t = 0; t < 3; ++t) {
+        for (int k = 0; k < DraftDepthOnline::kK; ++k) {
+            sum_round_12 += on.cn[t][12][k];
+            sum_round_15 += on.cn[t][15][k];
+        }
+    }
+    CHECK(sum_round_12 > 0.0);
+    CHECK(sum_round_15 > 0.0);
+}
+
 RAD_TEST_MAIN()

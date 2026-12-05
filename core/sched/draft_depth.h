@@ -93,7 +93,7 @@ struct DraftDepthCfg {
      * each is consumed once), so given the past the rule is one with constants. Never x_j, never
      * a target output of the step. (Two requests served with one seed share those coordinates;
      * the same caveat as --draft-calib online.) */
-    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = 8, kJumps = 4 };
+    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = RAD_MTP_COUPLE_MAX_ROUNDS, kJumps = 4 };
     bool   load      = false;
     int    load_from = 5;        /* the fewest drafting rows of a load-aware step */
     int    load_min  = 2;        /* rounds a load-aware step always runs and drafts it never cuts */
@@ -167,7 +167,7 @@ inline void draft_depth_observe(DraftDepthRow* r, int round, double s) {
     r->seen = round;
     if (s < 0.0) { r->lawless = true; return; }
     r->conf *= s;
-    if (round >= 1 && round <= 8) r->s[round - 1] = (float)s;
+    if (round >= 1 && round <= RAD_MTP_COUPLE_MAX_ROUNDS) r->s[round - 1] = (float)s;
 }
 
 /* Whether round `j` (>= 2) runs for this row, given every statistic up to round
@@ -194,7 +194,7 @@ inline bool draft_depth_go(const DraftDepthCfg& c, DraftDepthRow* r, int j) {
 /* conf(m) of a row whose first `m` rounds were observed. */
 inline double draft_depth_conf(const DraftDepthRow& r, int m) {
     double c = 1.0;
-    for (int i = 0; i < m && i < 8 && i < r.seen; ++i) c *= (double)r.s[i];
+    for (int i = 0; i < m && i < RAD_MTP_COUPLE_MAX_ROUNDS && i < r.seen; ++i) c *= (double)r.s[i];
     return c;
 }
 
@@ -479,7 +479,8 @@ inline void draft_depth_online_chain(const DraftDepthCfg& c, DraftDepthOnline* o
         const double y = verified && accepted >= j ? 1.0 : 0.0;
         for (int t = 0; t < 3; ++t) {
             const int m = j - 2 + t;
-            if (m > n_s || m > 8) continue;                 /* that round's statistic was not kept */
+            /* that round's statistic was not kept */
+            if (m > n_s || m > RAD_MTP_COUPLE_MAX_ROUNDS) continue;
             if (t == 0 && rule_cut ? rule_depth < j : !verified) continue;
             double conf = 1.0;
             for (int i = 0; i < m; ++i) conf *= (double)s[i];
