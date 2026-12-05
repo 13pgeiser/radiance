@@ -1043,6 +1043,41 @@ static const RadConstraint cAttnDecodeH256G6I8[] = {
     C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
+/* The rotated int4 / int6 caches (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h) at the dense Qwen3.5 /
+ * 3.8 geometry arch/qwen35_fp8 declares under them: head_dim 256, 6 queries a KV head, 4-token
+ * pages. libr4d's cAttnDecodeH256G6Bs4I4r / I6r. */
+static const RadConstraint cAttnDecodeH256G6Bs4I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnDecodeH256G6Bs4I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+};
+/* The gated-attention prologue with the rotated store folded in (Qwen3.5-class models store K
+ * through it, never through kv_store). */
+static const RadConstraint cQkNormRopeGateKvI4r[] = {
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 64),
+    C_GE("block_size", 1), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cQkNormRopeGateKvI6r[] = {
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 64),
+    C_GE("block_size", 1), C_IN("kv_dtype", "i6r"),
+};
+static const RadConstraint cAttnPrefillH256G6Bs4I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnPrefillH256G6Bs4I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+};
+/* Their store: a head is one wave's, so head_dim 64, 128 or 256 (libr4d's cKvStoreI4r / I6r). */
+static const RadConstraint cKvStoreI4r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
+                                             C_LE("head_dim", 256), C_IN("kv_dtype", "i4r") };
+static const RadConstraint cKvStoreI6r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
+                                             C_LE("head_dim", 256), C_IN("kv_dtype", "i6r") };
+
 /* attn_decode_h256_gqa8_i8: libhalo's cAttnDecodeH256G8I8 (causal or not; the verify width is q_len <= 8). */
 static const RadConstraint cAttnDecodeH256G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
@@ -2214,6 +2249,54 @@ ROW_DEV_NOTUNE("attn_decode_h256_gqa6_i8", "attn_paged", "attn",
     "head_dim 256, 6 queries per kv head, paged block 16, q_len*gqa <= 64 (q_len <= 10), no window; the partials are f16 and sized by the scratch hook from n_head, max_seqs and max_ctx",
     D_3,
     R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G6I8, r3d_rad_attn_decode_h256_i8, r3d_rad_attn_decode_h256_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa6_bs4_i4r", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 10), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
+    "bf16 query (rotated at load), i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G6Bs4I4r, r3d_rad_attn_decode_h256_gqa6_i4r, r3d_rad_attn_decode_h256_gqa6_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa6_bs4_i6r", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 10), no window; the partials are f16, in the rotated basis, and sized by the scratch hook from n_head, max_seqs and max_ctx",
+    "bf16 query (rotated at load), i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), bf16 out (the merge un-rotates), f16 partials",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G6Bs4I6r, r3d_rad_attn_decode_h256_gqa6_i6r, r3d_rad_attn_decode_h256_gqa6_i6r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bs4_i4r", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 6 queries per kv head, paged block 4, varlen; the query rotated in its load, O un-rotated before the store",
+    "bf16 query, i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G6Bs4I4r, r3d_rad_attn_prefill_h256_gqa6_i4r, r3d_rad_attn_prefill_h256_gqa6_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa6_bs4_i6r", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 6 queries per kv head, paged block 4, varlen; the query rotated in its load, O un-rotated before the store",
+    "bf16 query, i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G6Bs4I6r, r3d_rad_attn_prefill_h256_gqa6_i6r, r3d_rad_attn_prefill_h256_gqa6_i6r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_i4r", "qk_norm_rope_gate_kv_store", "attn",
+    "qk_norm_rope_gate, and kv_store into a rotated-int4 paged cache from the same launch",
+    "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [n_blocks, kv_heads, block_size, head_dim+4], one slot a row; a negative or out-of-range slot stores nothing",
+    "bf16 in and out (libgeneric's qk_norm_rope_gate bytes), 4-bit K and V rotated with f16 scales, i32 slot mapping; kv_store_i4r's bytes",
+    R3D_PRIO_ONLY, cQkNormRopeGateKvI4r, r3d_rad_qk_norm_rope_gate_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_i6r", "qk_norm_rope_gate_kv_store", "attn",
+    "qk_norm_rope_gate, and kv_store into a rotated-int6 paged cache from the same launch",
+    "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [n_blocks, kv_heads, block_size, 3*head_dim/2+4], one slot a row; a negative or out-of-range slot stores nothing",
+    "bf16 in and out (libgeneric's qk_norm_rope_gate bytes), 6-bit K and V rotated with f16 scales, i32 slot mapping; kv_store_i6r's bytes",
+    R3D_PRIO_ONLY, cQkNormRopeGateKvI6r, r3d_rad_qk_norm_rope_gate_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("kv_store_i4r", "kv_store", "attn",
+    "rotate and quantise k and v into a paged rotated-int4 cache, two waves a token and head",
+    "cache exactly [n_blocks, kv_heads, block_size, head_dim+4]; head_dim 64, 128 or 256; a negative or out-of-range slot stores nothing",
+    "bf16 k / v, K and V rotated (signed Hadamard) to 4-bit midrise codes with one f16 scale each per token and head (abi/rad_kv_i4r.h, rad_kv_i4r_quant's bytes), i32 slot mapping",
+    R3D_PRIO_ONLY, cKvStoreI4r, r3d_rad_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("kv_store_i6r", "kv_store", "attn",
+    "rotate and quantise k and v into a paged rotated-int6 cache, two waves a token and head",
+    "cache exactly [n_blocks, kv_heads, block_size, 1.5*head_dim+4]; head_dim 64, 128 or 256; a negative or out-of-range slot stores nothing",
+    "bf16 k / v, K and V rotated (signed Hadamard) to 6-bit midrise codes with one f16 scale each per token and head (abi/rad_kv_i4r.h, rad_kvr_quant's bytes), i32 slot mapping",
+    R3D_PRIO_ONLY, cKvStoreI6r, r3d_rad_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("attn_decode_h256_gqa8_i8", "attn_paged", "attn",
     "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",

@@ -390,6 +390,18 @@ int r3d_rad_gemm_nt_q_gated  (const RadArgs* a, RadStream s);
 /* --- r3d_attn_decode_h256.hip: the paged split-KV decode at head_dim 256 over the int8 cache. */
 int     r3d_rad_attn_decode_h256_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_i8_scratch(const RadArgs* a);
+/* The rotated int4 / int6 caches (kv-cache-dtype i4r, i6r): h256 gqa6 decode at 4-token pages
+ * (r3d_attn_decode_h256.hip) and their store (r3d_kv_store_i4r.hip). */
+int     r3d_rad_attn_decode_h256_gqa6_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa6_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa6_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa6_i6r_scratch(const RadArgs* a);
+int     r3d_rad_kv_store_i4r                     (const RadArgs* a, RadStream s);
+int     r3d_rad_qk_norm_rope_gate_kv_store_i4r   (const RadArgs* a, RadStream s);   /* both widths */
+int     r3d_rad_attn_prefill_h256_gqa6_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa6_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa6_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa6_i6r_scratch(const RadArgs* a);
 
 /* ...over a tree verify (attn_paged_tree): the ninth operand is spec_parent, causal only. */
 int     r3d_rad_attn_tree_decode_h256_i8        (const RadArgs* a, RadStream s);

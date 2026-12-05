@@ -40,6 +40,7 @@
 #include "r3d_codecs.h"
 #include "rad_planes.h"   /* the joined scale+zero plane, for the row no shape hook can describe */
 #include "r3d_plugin.h"   /* the entry points */
+#include "rad_kv_i4r.h"   /* the rotated caches' host codec: the store's bytes and the oracle's reads */
 #include "r3dh_args.h"    /* libhalo's moe_gemm_w4a8i8 stored form: kW4nlTable, kW4G64Scale, R3DH_DT_MOEW4 */
 #include "../tests/selftest_util.h"
 
@@ -6974,6 +6975,326 @@ static void check_attn_decode_h256_i8() {
 #endif
 }
 
+/* ---- the rotated int4 / int6 caches (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h) -------------
+ * (a) kv_store_i4r / _i6r against the host codec: every byte of every written row equal to
+ * rad_kvr_put's on the same bf16 inputs (the sign table, the transform's order, the scale search,
+ * the nibble and high-pair packing), every other byte untouched; head_dim 64, 128, 256, a pad slot
+ * and one past the cache. (b) attn_decode / attn_prefill h256 gqa6 bs4 over a cache the codec
+ * wrote, against a host mirror in double that reads K and V back through rad_kvr_get (the model's
+ * basis): the query's rotation and the output's un-rotation are the kernels' own. Contexts 100 and
+ * 2500 (one and several split-KV segments). K carries a few large channels, the case the rotation
+ * is for. Honours RADIANCE_KV_I4R_ROTATE as the codec does; the attention rows serve only the
+ * default (both rotated) and are skipped otherwise. */
+static void check_kv_i4r() {
+    std::printf("== kv_store and attention over the rotated i4r / i6r caches, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: the rotated caches are not run");
+#else
+    using namespace moenum;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    auto store = (Launch)dlsym(g_h, "r3d_rad_kv_store_i4r");
+    if (!store) { fail("r3d_rad_kv_store_i4r is missing"); return; }
+    const int rot = rad_kv_i4r_rot_mask();
+    for (int bits : { 4, 6 })
+    for (const long long hd : { 64LL, 128LL, 256LL }) {
+        const char* dts = bits == 6 ? "i6r" : "i4r";
+        const uint32_t cdt = bits == 6 ? RAD_I6R : RAD_I4R;
+        const long long kvh = 2, bs = 4, nb = 4, rowb = rad_kvr_row_bytes(hd, bits), lane = kvh * hd;
+        const std::vector<int32_t> slots = { 0, 7, 13, -1, (int32_t)(nb * bs), 9 };
+        const long long T = (long long)slots.size();
+        StXorShift32 rnd(0x2545f491u + (uint32_t)hd + 977u * (uint32_t)bits);
+        auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+        std::vector<uint16_t> hk((size_t)(T * lane)), hv((size_t)(T * lane));
+        for (long long i = 0; i < T * lane; ++i) {
+            const long long d = i % hd;
+            const float big = (d == 5 || d == hd / 2 + 5 || d == hd - 3) ? 20.0f : 1.0f;
+            hk[(size_t)i] = f32_to_bf16(draw(2.0f) * big);
+            hv[(size_t)i] = f32_to_bf16(draw(2000.0f));
+        }
+        const size_t cbytes = (size_t)(nb * kvh * bs * rowb);
+        Dev dv;
+        RadTensor t[4] = {};
+        t[0] = dense(dv.put_vec(hk), RAD_BF16, T, lane);
+        t[1] = dense(dv.put_vec(hv), RAD_BF16, T, lane);
+        t[2] = vec(dv.put(slots.data(), slots.size() * 4), RAD_I32, T);
+        const std::vector<uint8_t> init(cbytes, 0x7f);
+        t[3].data = dv.put(init.data(), cbytes); t[3].dtype = cdt; t[3].rank = 4;
+        t[3].shape[0] = nb; t[3].shape[1] = kvh; t[3].shape[2] = bs; t[3].shape[3] = rowb;
+        t[3].stride[0] = kvh * bs * rowb; t[3].stride[1] = bs * rowb; t[3].stride[2] = rowb;
+        t[3].stride[3] = 1;
+        const RadParam p[] = { pi("M", T), pi("head_dim", hd), pi("n_head_kv", kvh),
+                               pi("block_size", bs), ps("kv_dtype", dts) };
+        const int rc = launch_nosync(store, t, 4, p, 5);
+        hipDeviceSynchronize();
+        char what[96];
+        std::snprintf(what, sizeof(what), "kv_store_%s head_dim %lld (%s)", dts, hd, rad_kv_i4r_rot_name(rot));
+        if (rc) { fail("%s: the launch returned %d", what, rc); continue; }
+        std::vector<uint8_t> got(cbytes), want(cbytes, 0x7f);
+        hipMemcpy(got.data(), t[3].data, cbytes, hipMemcpyDeviceToHost);
+        for (long long tk = 0; tk < T; ++tk) {
+            const int32_t sl = slots[(size_t)tk];
+            if (sl < 0 || sl / bs >= nb) continue;
+            for (long long h = 0; h < kvh; ++h) {
+                uint8_t row[RAD_KV_I4R_MAX_HD * 3 / 2 + 4];
+                float x[RAD_KV_I4R_MAX_HD];
+                for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(hk[(size_t)(tk * lane + h * hd + d)]);
+                rad_kvr_put(row, (int)hd, bits, 0, x);
+                for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(hv[(size_t)(tk * lane + h * hd + d)]);
+                rad_kvr_put(row, (int)hd, bits, 1, x);
+                std::memcpy(&want[(size_t)((((sl / bs) * kvh + h) * bs + sl % bs) * rowb)], row, (size_t)rowb);
+            }
+        }
+        long long bad = 0, first = -1;
+        for (size_t i = 0; i < cbytes; ++i)
+            if (got[i] != want[i]) { if (first < 0) first = (long long)i; ++bad; }
+        if (bad) fail("%s: %lld bytes differ, first at %lld (row offset %lld of %lld)", what, bad, first,
+                      first % rowb, rowb);
+        else ok("%s: the host codec's bytes", what);
+    }
+
+    /* (c) qk_norm_rope_gate_kv_store_i4r / _i6r: q, k and the gate byte for byte against
+     * libgeneric's qk_norm_rope_gate (the prologue gfx11 runs for the other caches) on the same
+     * inputs, and the cache against the host codec over that k and v. Slots include a negative one
+     * and one past the cache; the cache starts as 0xA5 so an unwritten byte is checked too. */
+    {
+        std::string gpath = g_plugin;
+        const size_t sl_ = gpath.rfind('/');
+        gpath = (sl_ == std::string::npos ? std::string() : gpath.substr(0, sl_ + 1)) + "libgeneric.so";
+        void* gh = dlopen(gpath.c_str(), RTLD_NOW | RTLD_LOCAL);
+        auto pro = gh ? (Launch)dlsym(gh, "gen_rad_qk_norm_rope_gate") : nullptr;
+        auto fused = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate_kv_store_i4r");
+        if (!pro || !fused) {
+            fail("qk_norm_rope_gate_kv_store_i4r: %s", !fused ? "the entry point is missing"
+                                                         : "libgeneric's qk_norm_rope_gate is not beside it");
+        } else {
+            const long long nkv = 2, bs = 4, nb = 3, M = 8, rows_tab = 128;
+            const int32_t slots[8] = { 0, 9, -1, 11, 5, 100, 2, 7 };
+            StXorShift32 rnd(0x7A11u);
+            auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+            for (int bits : { 4, 6 })
+            for (const long long hd : { 64LL, 128LL, 256LL })
+            for (const long long nq : { 0LL, 8LL }) {
+                const char* dts = bits == 6 ? "i6r" : "i4r";
+                const long long rt = hd / 4, hlf = rt / 2, qgw = nq * 2 * hd, kw = nkv * hd;
+                const long long rowb = rad_kvr_row_bytes(hd, bits);
+                const size_t nbytes = (size_t)(nb * nkv * bs * rowb);
+                char what[112];
+                std::snprintf(what, sizeof(what), "qk_norm_rope_gate_kv_store_%s head_dim %lld, n_head %lld", dts, hd, nq);
+                std::vector<uint16_t> qg((size_t)(M * qgw)), k((size_t)(M * kw)), v((size_t)(M * kw));
+                for (auto& x : qg) x = f32_to_bf16(draw(6.0f));
+                for (auto& x : k)  x = f32_to_bf16(draw(6.0f));
+                for (auto& x : v)  x = f32_to_bf16(draw(4.0f));
+                std::vector<float> wq((size_t)hd), wk((size_t)hd), tab((size_t)(rows_tab * rt));
+                for (auto& x : wq) x = draw(1.0f);
+                for (auto& x : wk) x = draw(1.0f);
+                for (long long r = 0; r < rows_tab; ++r)
+                    for (long long i = 0; i < hlf; ++i) {
+                        const float ang = (float)(r + 1) * (0.37f / (float)(i + 1));
+                        tab[(size_t)(r * rt + i)] = cosf(ang);
+                        tab[(size_t)(r * rt + hlf + i)] = sinf(ang);
+                    }
+                std::vector<int32_t> pos((size_t)M);
+                for (long long m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)((m * 37 + 5) % rows_tab);
+                std::vector<uint16_t> oq[2], ok_[2], og[2];
+                std::vector<uint8_t> cache;
+                int rcs[2] = { -1, -1 };
+                for (int one = 0; one < 2; ++one) {
+                    Dev dv;
+                    RadTensor t[12] = {};
+                    if (nq) {
+                        t[0] = dense(dv.put_vec(qg), RAD_BF16, M, qgw);
+                        t[4] = vec(dv.put_vec(wq), RAD_F32, hd);
+                        t[6] = dense(dv.put(nullptr, (size_t)(M * nq * hd) * 2), RAD_BF16, M, nq * hd);
+                        t[8] = dense(dv.put(nullptr, (size_t)(M * nq * hd) * 2), RAD_BF16, M, nq * hd);
+                    }
+                    t[1] = dense(dv.put_vec(k), RAD_BF16, M, kw);
+                    t[2] = dense(dv.put_vec(tab), RAD_F32, rows_tab, rt);
+                    t[3] = vec(dv.put_vec(pos), RAD_I32, M);
+                    t[5] = vec(dv.put_vec(wk), RAD_F32, hd);
+                    t[7] = dense(dv.put(nullptr, (size_t)(M * kw) * 2), RAD_BF16, M, kw);
+                    t[9]  = dense(dv.put_vec(v), RAD_BF16, M, kw);
+                    t[10] = vec(dv.put(slots, sizeof slots), RAD_I32, M);
+                    const std::vector<uint8_t> init(nbytes, 0xA5);
+                    t[11].data = dv.put(init.data(), nbytes);
+                    t[11].dtype = bits == 6 ? RAD_I6R : RAD_I4R; t[11].rank = 4;
+                    t[11].shape[0] = nb; t[11].shape[1] = nkv; t[11].shape[2] = bs; t[11].shape[3] = rowb;
+                    t[11].stride[0] = nkv * bs * rowb; t[11].stride[1] = bs * rowb; t[11].stride[2] = rowb;
+                    t[11].stride[3] = 1;
+                    const RadParam pr[] = { pi("M", M), pi("head_dim", hd), pi("n_head", nq),
+                                            pi("n_head_kv", nkv), pi("rot", rt), ps("q_dtype", "bf16"),
+                                            st_pf("eps", 1e-6), st_pf("wadd", 1.0),
+                                            pi("block_size", bs), ps("kv_dtype", dts) };
+                    rcs[one] = one ? launch_nosync(fused, t, 12, pr, 10) : launch_nosync(pro, t, 9, pr, 8);
+                    hipDeviceSynchronize();
+                    ok_[one].assign((size_t)(M * kw), 0);
+                    oq[one].assign((size_t)(M * nq * hd), 0);
+                    og[one].assign((size_t)(M * nq * hd), 0);
+                    hipMemcpy(ok_[one].data(), t[7].data, ok_[one].size() * 2, hipMemcpyDeviceToHost);
+                    if (nq) {
+                        hipMemcpy(oq[one].data(), t[6].data, oq[one].size() * 2, hipMemcpyDeviceToHost);
+                        hipMemcpy(og[one].data(), t[8].data, og[one].size() * 2, hipMemcpyDeviceToHost);
+                    }
+                    if (one) {
+                        cache.assign(nbytes, 0);
+                        hipMemcpy(cache.data(), t[11].data, nbytes, hipMemcpyDeviceToHost);
+                    }
+                }
+                if (rcs[0] || rcs[1]) {
+                    fail("%s: launches returned %d (libgeneric) and %d (fused)", what, rcs[0], rcs[1]);
+                    continue;
+                }
+                long long bq = 0, bk = 0, bg = 0;
+                for (size_t i = 0; i < ok_[0].size(); ++i) bk += ok_[0][i] != ok_[1][i];
+                for (size_t i = 0; i < oq[0].size(); ++i) bq += oq[0][i] != oq[1][i];
+                for (size_t i = 0; i < og[0].size(); ++i) bg += og[0][i] != og[1][i];
+                std::vector<uint8_t> want(nbytes, 0xA5);
+                for (long long m = 0; m < M; ++m) {
+                    const int32_t sl = slots[m];
+                    if (sl < 0 || sl / bs >= nb) continue;
+                    for (long long h = 0; h < nkv; ++h) {
+                        uint8_t row[RAD_KV_I4R_MAX_HD * 3 / 2 + 4];
+                        float x[RAD_KV_I4R_MAX_HD];
+                        for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(ok_[0][(size_t)(m * kw + h * hd + d)]);
+                        rad_kvr_put(row, (int)hd, bits, 0, x);
+                        for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(v[(size_t)(m * kw + h * hd + d)]);
+                        rad_kvr_put(row, (int)hd, bits, 1, x);
+                        std::memcpy(&want[(size_t)((((sl / bs) * nkv + h) * bs + sl % bs) * rowb)], row, (size_t)rowb);
+                    }
+                }
+                long long bc = 0, first = -1;
+                for (size_t i = 0; i < nbytes; ++i)
+                    if (cache[i] != want[i]) { if (first < 0) first = (long long)i; ++bc; }
+                if (bq || bk || bg || bc)
+                    fail("%s: %lld q, %lld k, %lld gate values and %lld cache bytes differ (first cache byte %lld)",
+                         what, bq, bk, bg, bc, first);
+                else ok("%s: q, k, gate (libgeneric's) and the cache (the host codec's) byte for byte", what);
+            }
+        }
+        if (gh) dlclose(gh);
+    }
+
+    if (rot != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) {
+        skip("RADIANCE_KV_I4R_ROTATE=%s: the attention rows serve only the default", rad_kv_i4r_rot_name(rot));
+        return;
+    }
+    struct CaseR { const char* row; int bits; long long q_len; };
+    static const CaseR cases[] = {
+        { "attn_decode_h256_gqa6_bs4_i4r", 4, 1 },  { "attn_decode_h256_gqa6_bs4_i4r", 4, 4 },
+        { "attn_decode_h256_gqa6_bs4_i4r", 4, 10 },
+        { "attn_decode_h256_gqa6_bs4_i6r", 6, 1 },  { "attn_decode_h256_gqa6_bs4_i6r", 6, 4 },
+        { "attn_decode_h256_gqa6_bs4_i6r", 6, 10 },
+        /* q_len 12 over context 2500 is a short chunk over a long context: the split-KV path. */
+        { "attn_prefill_h256_gqa6_bs4_i4r", 4, 12 }, { "attn_prefill_h256_gqa6_bs4_i4r", 4, 33 },
+        { "attn_prefill_h256_gqa6_bs4_i4r", 4, 70 },
+        { "attn_prefill_h256_gqa6_bs4_i6r", 6, 12 }, { "attn_prefill_h256_gqa6_bs4_i6r", 6, 33 },
+        { "attn_prefill_h256_gqa6_bs4_i6r", 6, 70 },
+    };
+    for (const CaseR& cs : cases) {
+        const RadKernelInfo* k = nullptr;
+        for (int i = 0; i < rows(); ++i)
+            if (row_at(i) && !std::strcmp(row_at(i)->name, cs.row)) k = row_at(i);
+        if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const int bits = cs.bits;
+        const char* dts = bits == 6 ? "i6r" : "i4r";
+        const long long hd = 256, gqa = 6, nkv = 2, nh = nkv * gqa, bs = 4, ql = cs.q_len,
+                        row = rad_kvr_row_bytes(hd, bits);
+        const float scale = 1.0f / std::sqrt((float)hd);
+        for (const long long ctx : { 100LL, 2500LL }) {
+            if (ql > ctx) continue;
+            const long long nb = (ctx + bs - 1) / bs;
+            StXorShift32 rnd(0x6A7Eu + (uint32_t)(bits * 131 + ql * 7 + ctx));
+            auto draw = [&](float amp) { return amp * ((float)(rnd() & 0xffff) / 32768.0f - 1.0f); };
+            std::vector<uint16_t> q((size_t)(ql * nh * hd));
+            for (auto& v : q) v = f32_to_bf16(draw(1.5f));
+            /* The cache through the codec, and what it reads back (model basis, double). */
+            std::vector<uint8_t> kv((size_t)(nb * nkv * bs * row));
+            std::vector<double> kx((size_t)(nb * bs * nkv * hd)), vx(kx.size());
+            for (long long s = 0; s < nb * bs; ++s)
+                for (long long h = 0; h < nkv; ++h) {
+                    float x[256], y[256];
+                    uint8_t* r = kv.data() + (size_t)(((s / bs) * nkv + h) * bs + s % bs) * row;
+                    for (long long d = 0; d < hd; ++d)
+                        x[d] = bf16_to_f32(f32_to_bf16(draw(1.0f) * ((d % 37) == 5 ? 12.0f : 1.0f)));
+                    rad_kvr_put(r, (int)hd, bits, 0, x);
+                    for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(f32_to_bf16(draw(1.0f)));
+                    rad_kvr_put(r, (int)hd, bits, 1, x);
+                    rad_kvr_get(r, (int)hd, bits, 0, y);
+                    for (long long d = 0; d < hd; ++d) kx[(size_t)((s * nkv + h) * hd + d)] = y[d];
+                    rad_kvr_get(r, (int)hd, bits, 1, y);
+                    for (long long d = 0; d < hd; ++d) vx[(size_t)((s * nkv + h) * hd + d)] = y[d];
+                }
+            /* The block table permutes the pages, so the device cache is the host's reindexed. */
+            std::vector<int32_t> bt((size_t)nb), su = { (int32_t)ctx };
+            for (long long b = 0; b < nb; ++b) bt[(size_t)b] = (int32_t)((b * 37 + 5) % nb);
+            std::vector<uint8_t> dkv(kv.size());
+            const size_t page = (size_t)(nkv * bs * row);
+            for (long long b = 0; b < nb; ++b)
+                std::memcpy(dkv.data() + (size_t)bt[(size_t)b] * page, kv.data() + (size_t)b * page, page);
+            std::vector<double> ref((size_t)(ql * nh * hd));
+            for (long long r = 0; r < ql; ++r)
+                for (long long h = 0; h < nh; ++h) {
+                    const long long kh = h / gqa, last = ctx - ql + r;
+                    std::vector<double> sc((size_t)(last + 1));
+                    double mx = -1e300;
+                    for (long long j = 0; j <= last; ++j) {
+                        double d = 0;
+                        for (long long e = 0; e < hd; ++e)
+                            d += (double)bf16_to_f32(q[(size_t)((r * nh + h) * hd + e)]) * kx[(size_t)((j * nkv + kh) * hd + e)];
+                        sc[(size_t)j] = d * (double)scale;
+                        mx = std::max(mx, sc[(size_t)j]);
+                    }
+                    double sum = 0;
+                    std::vector<double> acc((size_t)hd, 0.0);
+                    for (long long j = 0; j <= last; ++j) {
+                        const double w = std::exp(sc[(size_t)j] - mx);
+                        sum += w;
+                        for (long long e = 0; e < hd; ++e) acc[(size_t)e] += w * vx[(size_t)((j * nkv + kh) * hd + e)];
+                    }
+                    for (long long e = 0; e < hd; ++e) ref[(size_t)((r * nh + h) * hd + e)] = acc[(size_t)e] / sum;
+                }
+            std::vector<RadParam> p = { pi("q_len", ql), pi("head_dim", hd), pi("gqa", gqa),
+                                        pi("block_size", bs), pi("causal", 1), pi("window", 0),
+                                        pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
+                                        ps("q_dtype", "bf16"), ps("kv_dtype", dts),
+                                        RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale } };
+            char what[128];
+            RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
+            std::snprintf(what, sizeof(what), "%s, q_len %lld, context %lld%s", cs.row, ql, ctx,
+                          bytes > 0 ? ", split-KV" : "");
+            if (bytes < 0 || (bytes == 0 && std::strncmp(cs.row, "attn_prefill_", 13))) {
+                fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
+                continue;
+            }
+            Dev dv;
+            RadTensor t[8] = {};
+            t[0].data = dv.put_vec(q); t[0].dtype = RAD_BF16; t[0].rank = 3;
+            t[0].shape[0] = ql; t[0].shape[1] = nh; t[0].shape[2] = hd;
+            t[0].stride[0] = nh * hd; t[0].stride[1] = hd; t[0].stride[2] = 1;
+            t[7] = t[0]; t[7].data = dv.put(nullptr, q.size() * 2);
+            t[1].data = dv.put_vec(dkv); t[1].dtype = bits == 6 ? RAD_I6R : RAD_I4R; t[1].rank = 4;
+            t[1].shape[0] = nb; t[1].shape[1] = nkv; t[1].shape[2] = bs; t[1].shape[3] = row;
+            t[1].stride[0] = nkv * bs * row; t[1].stride[1] = bs * row; t[1].stride[2] = row;
+            t[1].stride[3] = 1;
+            t[2] = dense(dv.put_vec(bt), RAD_I32, 1, nb);
+            t[3] = vec(dv.put(su.data(), 4), RAD_I32, 1);
+            RadArgs a{ t, 8, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
+            a.scratch = bytes > 0 ? dv.put(nullptr, (size_t)bytes) : nullptr;
+            a.scratch_bytes = bytes;
+            const int rc = k->launch(&a, nullptr);
+            hipDeviceSynchronize();
+            if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
+            auto got = StDevScope::get_vec<uint16_t>(t[7].data, q.size());
+            /* the q was untouched (the prefill rotates it into out, not in place) */
+            auto q2 = StDevScope::get_vec<uint16_t>(t[0].data, q.size());
+            if (q2 != q) { fail("%s: the launch wrote the query", what); continue; }
+            compare(what, ref, got, 5e-3);
+        }
+    }
+#endif
+}
+
 /* ---- attn_paged_qrow_tree, by value against libref's attn_paged_tree -------------------------------
  * The same windowed h256 gqa2 kernel with the TREE mask: spec_parent is -2 for an ordinary causal
  * row, else its parent's index within the verify block (-1 the root). Two things are checked.
@@ -8722,7 +9043,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--halo") && i + 1 < argc) g_halo_path = argv[++i];
         else if (!std::strcmp(argv[i], "--rgrow") && i + 1 < argc) g_rgrow = argv[++i];
         else if (!std::strcmp(argv[i], "--help")) {
-            std::printf("usage: r3d_selftest <path>/libr3d.so [--case <row>|ar_two_rank]\n");
+            std::printf("usage: r3d_selftest <path>/libr3d.so [--case <row>|ar_two_rank|kv_i4r]\n");
             return 0;
         } else if (!path) path = argv[i];
     }
@@ -8776,6 +9097,7 @@ int main(int argc, char** argv) {
         check_rope_axial_numerics();
     check_attn_depth();
     check_attn_decode_h256_i8();
+    check_kv_i4r();
         check_attn_qrow_tree_numerics();
         check_i8a8_numerics();
         check_qk_norm_rope_gate_kv_store_i8_numerics();
@@ -8831,6 +9153,12 @@ int main(int argc, char** argv) {
      * one-card protocol test needs ten runs, not ten full selftests). */
     if (!std::strcmp(g_case, "ar_two_rank")) {
         check_ar_two_rank();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
+    /* --case kv_i4r: the rotated caches' store and attention checks alone. */
+    if (!std::strcmp(g_case, "kv_i4r")) {
+        check_kv_i4r();
         dlclose(h);
         return g_fail ? 1 : 0;
     }
