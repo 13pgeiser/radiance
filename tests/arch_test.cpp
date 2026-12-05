@@ -15009,6 +15009,41 @@ TEST(the_rotated_expert_gate_runs_its_chain_where_gated_had_quant_fp8_is_not_ser
     CHECK(pairs >= 8);
 }
 
+/* Where no loaded kernel plugin declares hc_write_read (e.g. libhalo on Strix Halo, libr3d, or
+ * CPU-only), HyperConn::declare_wread must not ask the builder for it (which would fail declare
+ * with RAD_E_NOSCHEMA); instead op_wread stays 0 and decode runs unfused hc_write + hc_read. */
+TEST(qwen4exp_skips_hc_write_read_when_no_plugin_declares_it) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding fp8_mix = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+    {
+        RadBuilder b;
+        b.encs = { { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(count_op(b, "hc_write_read") > 0);
+        const auto k = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+        CHECK_PASSES(b, v);
+        CHECK(!issues_of(b, *v[0], "hc_write_read").empty());
+    }
+    {
+        RadBuilder b;
+        b.encs = { { "_hc_down.weight", fp8_mix }, { "_hc_up.weight", fp8_mix } };
+        b.undeclared.insert("hc_write_read");
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        CHECK_EQ(count_op(b, "hc_write_read"), 0);
+        const auto k = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+        CHECK_PASSES(b, v);
+        CHECK(issues_of(b, *v[0], "hc_write_read").empty());
+        CHECK(!issues_of(b, *v[0], "hc_write").empty());
+        CHECK(!issues_of(b, *v[0], "hc_read").empty());
+    }
+}
+
 /* What each plugin's probe tells the engine before declare: a drafter's depth (an MTP head's
  * operating point, a block drafter's trained block, fixed), an encoder's pooling window and audio
  * budget, a generator's widest pass. */
