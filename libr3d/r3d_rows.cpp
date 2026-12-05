@@ -1594,12 +1594,12 @@ ROW_DEV_NOTUNE("quant_act_i8g_bf16", "quant_act_i8g", "quant",
 /* qk_norm_rope_gate{,_kv_store_{bf16,i8}} live in libgeneric/gen_qk_norm_rope_gate.hip. */
 
 
-/* Reads its weight's stored bytes; libr3d stores weights in order. */
+/* Reads its weight's stored bytes, whatever form the weight's GEMM gave them (RAD_LAYOUT_ANY). */
 ROW_DEV("prefetch", "prefetch", "misc",
     "read a weight's leading bytes, 16 a lane over 64 workgroups, so the next kernel streaming the weight finds them in the 64 MB on-die cache; meant for a second lane beside a collective",
-    "any weight; `bytes` clamped to what the tensor states",
+    "any weight, any stored form; `bytes` clamped to what the tensor states",
     "any",
-    R3D_PRIO_ONLY, cPrefetch, ROW(tPrefetch), nullptr, nullptr, nullptr, r3d_rad_prefetch, nullptr, nullptr, nullptr, nullptr, nullptr),
+    R3D_PRIO_ONLY, cPrefetch, ROW(tPrefetch), nullptr, nullptr, nullptr, r3d_rad_prefetch, nullptr, r3d_rad_layout_any, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("had_quant_act_fp8_bf16", "had_quant_act_fp8", "quant",
     "a 128-wide block Hadamard, then per-group E4M3: the rotation shrinks the group maximum",
