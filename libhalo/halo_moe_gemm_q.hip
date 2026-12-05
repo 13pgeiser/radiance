@@ -1125,7 +1125,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
 template <int W4, bool ES, uint32_t NTL, uint32_t WGN, uint32_t HC, uint32_t FKP, uint32_t MTP = 2,
           uint32_t WMP = 1, class CH = HaloUnchained>
 __global__ __launch_bounds__((ES ? 1u : MTP / WMP) * WGN * kWave)
-__attribute__((amdgpu_waves_per_eu(!ES && MTP >= 4u && W4 != 3 ? MTP / WMP * WGN / 2u : 1u)))
+__attribute__((amdgpu_waves_per_eu(!ES && MTP >= 4u && W4 != 3 ? (W4 == 5 && NTL == 4u && WMP == 1u ? 6u : MTP / WMP * WGN / 2u) : 1u)))
 void moe_gemm_q_kernel(
     const uint8_t* __restrict__ Aq, const float* __restrict__ As,
     const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
@@ -1610,7 +1610,23 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                         dim3(gx, W4 == 0 ? 1u : (unsigned)(N / (2 * kPrefillCols))),
                         dim3(2 * kAT * kWave), map);
             } else if (wide_n) {
-                if (map)
+                if constexpr (W4 == 5) {
+                    if (map && K >= 8 * (long long)kFK) {
+                        /* Long-K rotated int8 (e.g. gate/up K=2048): 64-col tile with 1 M-tile per
+                         * wave (kPD=2, 19.2 KB LDS -> 3 blocks/WGP vs 1 for the 128-col WMP=2 tile),
+                         * walking 4 column groups (256 cols) per block to amortize run-map/token
+                         * setup and keep A hot in L1/L2 across column groups. */
+                        const unsigned gy_gu = (ny >= 4u && (ny & 3u) == 0u) ? (ny / 4u) : ny;
+                        rc = go(&moe_gemm_q_kernel<5, false, 4, 2, 2, kFK, kAT, 1>, dim3(gx, gy_gu),
+                                dim3(2 * kAT * kWave), map);
+                    } else if (map) {
+                        rc = go(&moe_gemm_q_kernel<5, false, 8, 4, 1, kFK, kAT, 2>, dim3(gx, nyw),
+                                dim3(2 * kAT * kWave), map);
+                    } else {
+                        rc = go(&moe_gemm_q_kernel<5, false, 8, 4, 1, kFK>, dim3(nrow, nyw),
+                                dim3(8 * kWave), map);
+                    }
+                } else if (map)
                     rc = go(&moe_gemm_q_kernel<W4, false, 8, 4, 1, kFK, kAT, 2>, dim3(gx, nyw),
                             dim3(2 * kAT * kWave), map);
                 else
