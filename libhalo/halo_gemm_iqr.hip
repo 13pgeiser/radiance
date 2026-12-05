@@ -213,12 +213,18 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     /* Under one f32 scale a row a unit's sums start biased and one fma folds them (BIAS); a bf16
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
-    __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
-    __shared__ float s_red[KW][NT][8u * kWave];
+    /* Overlap the per-wave trellis staging tile (s_tr) with the epilogue reduction buffer (s_red),
+     * reducing KR token tiles at a time. At KW=4, NT=8 this cuts LDS from 42 KiB (1 block/WGP,
+     * 1 wave/SIMD) to 9.2 KiB (up to 7 blocks/WGP on gfx1151, VGPR-limited at 216 VGPRs). */
+    constexpr uint32_t KR = NT >= 2u ? 2u : 1u;
+    __shared__ __attribute__((aligned(16))) union {
+        uint8_t tr[KW * kTrBytes];
+        float red[KW][KR][8u * kWave];
+    } smem;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const Ctx c = c0;
-    uint8_t* const tr = s_tr + wave * kTrBytes;
+    uint8_t* const tr = smem.tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
     const uint32_t m0 = blockIdx.y * 16u * NT;
     const uint32_t mg = M - m0 < 16u * NT ? M - m0 : 16u * NT;
@@ -273,13 +279,17 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) {
             if (j * 16u < mg) {
+                const float as = ldg_dw(XS + (size_t)tok[j] * xs_ld + kb);
+                const int8_t* const xj = xrow[j] + kb * kBlock;
+                v4i_t bcur = ldg_dw((const v4i_t*)xj);
                 v8i_t raw = v8i_t(BIAS ? kRbBias : 0);
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8; ++ks) {
-                    const v4i_t b = ldg_dw((const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u));
-                    raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, b, raw, false);
+                    v4i_t bnxt;
+                    if (ks + 1u < 8u) bnxt = ldg_dw((const v4i_t*)(xj + (ks + 1u) * 16u));
+                    raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, bcur, raw, false);
+                    if (ks + 1u < 8u) bcur = bnxt;
                 }
-                const float as = ldg_dw(XS + (size_t)tok[j] * xs_ld + kb);
                 if constexpr (BIAS) {
                     const float sb = sbw * as;
                     corr[j] += sb;
@@ -304,28 +314,41 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         }
         cur = nxt;
     }
-#pragma unroll
-    for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-        for (uint32_t t = 0; t < 8; ++t)
-            s_red[wave][j][t * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
-    __syncthreads();
+    const uint32_t h = lane >> 4;
+    float rs[8];
     if (wave == 0) {
-        const uint32_t h = lane >> 4;
-        float rs[8];
 #pragma unroll
         for (uint32_t t = 0; t < 8; ++t) rs[t] = row_scale<F>(c, row0 + 2u * t + h);
+    }
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
-            const uint32_t tj = j * 16u + (lane & 15u);
-            if (tj >= mg) continue;
-            uint16_t* yr = Y + (size_t)(m0 + tj) * N + row0;
+    for (uint32_t j0 = 0; j0 < NT; j0 += KR) {
+        __syncthreads();
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) {
-                float a = 0.0f;
+        for (uint32_t dj = 0; dj < KR; ++dj) {
+            const uint32_t j = j0 + dj;
+            if (j < NT) {
 #pragma unroll
-                for (uint32_t w = 0; w < KW; ++w) a += s_red[w][j][t * kWave + lane];
-                yr[2u * t + h] = f32_to_bf16(a * rs[t]);
+                for (uint32_t t = 0; t < 8; ++t)
+                    smem.red[wave][dj][t * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+            }
+        }
+        __syncthreads();
+        if (wave == 0) {
+#pragma unroll
+            for (uint32_t dj = 0; dj < KR; ++dj) {
+                const uint32_t j = j0 + dj;
+                if (j < NT) {
+                    const uint32_t tj = j * 16u + (lane & 15u);
+                    if (tj >= mg) continue;
+                    uint16_t* yr = Y + (size_t)(m0 + tj) * N + row0;
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t) {
+                        float a = 0.0f;
+#pragma unroll
+                        for (uint32_t w = 0; w < KW; ++w) a += smem.red[w][dj][t * kWave + lane];
+                        yr[2u * t + h] = f32_to_bf16(a * rs[t]);
+                    }
+                }
             }
         }
     }
