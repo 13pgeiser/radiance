@@ -12895,6 +12895,56 @@ TEST(flashnext_steps_lint_clean_at_one_two_and_four_ranks) {
  * the same ops by name, the same number of times, as the head's step at its own window does: only row
  * counts differ, and round 3 of a deployment whose head declared more rounds than it runs carries one
  * `cast` more (its hidden state on to a round 4 the core does not issue; a few microseconds). */
+TEST(qwen4exp_dflash2_replicates_two_kv_heads_at_four_ranks) {
+    MetaKV mk = q4_small();
+    const char* keys[][2] = {
+        { "draft.architectures", "[\"DFlash2DraftModel\"]" },
+        { "draft.num_hidden_layers", "5" },
+        { "draft.hidden_size", "2560" },
+        { "draft.head_dim", "128" },
+        { "draft.num_attention_heads", "16" },
+        { "draft.num_key_value_heads", "2" },
+        { "draft.intermediate_size", "6144" },
+        { "draft.rms_norm_eps", "1e-6" },
+        { "draft.rope_theta", "10000000" },
+        { "draft.rope_parameters.rope_theta", "10000000" },
+        { "draft.is_causal", "1" },
+        { "draft.use_sliding_window", "1" },
+        { "draft.sliding_window", "2048" },
+        { "draft.vocab_size", "248320" },
+        { "draft.dflash_config.block_size", "8" },
+        { "draft.dflash_config.mask_token_id", "248077" },
+        { "draft.dflash_config.conv_kernel_size", "2" },
+        { "draft.dflash_config.conv_group_size", "16" },
+        { "draft.dflash_config.selector_rank", "256" },
+        { "draft.dflash_config.selector_top_k", "16" },
+        { "draft.dflash_config.target_layer_ids", "1 3 5 7" },
+    };
+    for (const auto& p : keys) mk.set(p[0], p[1]);
+    const RadModelMeta& meta = *mk.meta();
+    const RadEncoding i8 = fwht_enc(RAD_I8);
+
+    /* Two KV heads over four ranks: ranks 0,1 read head 0 and 2,3 head 1, each at its own
+     * kv_off. The drafter's w8h scale plane has one entry a weight row, so the k/v scale span is
+     * the same 128 rows as the weight -- not [off/128, off/128 + 1). */
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.encs = { { "dflash.blk.", i8 }, { "dflash.fc.", i8 },
+                   { "dflash.draft_head.", rad_enc_affine(RAD_I8, RAD_F16, 1, 128) } };
+        RadBuildCtx ctx = q4_ctx(rank, 4);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+        CHECK_EQ(b.drafter.depth, ctx.max_spec);
+        for (const char* n : { "dflash.blk.0.attn_k.scale", "dflash.blk.0.attn_v.scale" }) {
+            const RecWeight* s = find_w(b, n);
+            REQUIRE(s != nullptr);
+            CHECK(s->span_set);
+            CHECK_EQ(s->span_lo, (int64_t)(rank / 2) * 128);
+            CHECK_EQ(s->span_hi, (int64_t)(rank / 2) * 128 + 128);
+        }
+    }
+}
+
 TEST(flashnext_a_suffix_step_issues_the_heads_ops_over_eight_rows_and_lints_clean) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();

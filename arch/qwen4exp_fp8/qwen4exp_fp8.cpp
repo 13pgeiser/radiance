@@ -359,7 +359,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                            Model& m, int base_layer) {
     Names& nm = m.nm;
     Geom   dg{};
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2"));
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", true));
 
     Dflash2::Config dc{};
     dc.n_taps   = m.n_taps;

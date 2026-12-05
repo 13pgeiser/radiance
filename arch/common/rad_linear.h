@@ -1964,6 +1964,9 @@ struct DenseQ {
             RAD_ARCH_TRY(rad_weight_shard_span(b, s, lo, hi));
             return rad_weight_shard_span(b, ref, lo, hi);
         }
+        /* Every w8h form declares its scale plane with one entry a weight row (the group is
+         * along K), unlike the block-fp8 plane's one entry a 128-row block. */
+        if (w8h) return rad_weight_shard_span(b, s, lo, hi);
         if (lo % RAD_SCALE_GROUP || hi % RAD_SCALE_GROUP) {
             fprintf(stderr, "radiance: a row span [%lld, %lld) is not whole %d-row scale blocks\n",
                     (long long)lo, (long long)hi, RAD_SCALE_GROUP);
