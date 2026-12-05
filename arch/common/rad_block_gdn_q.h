@@ -153,6 +153,9 @@ struct GdnQ {
     bool ar_out = false;
     /* Which wires that consumer takes (ArOut, rad_linear.h); set before declare. */
     int  ar_out_take = kArOutNorm;
+    /* Set by the architecture: every sequence of a step is a whole prompt, so the chunked scan
+     * starts each from a zero state rather than the cache's. */
+    bool fresh_state = false;
 
     /* `fold`: the previous block left its delta in `w.h.x` for this norm to add. `add_out`: the
      * next block will not add, so this one issues the trailing add. See rad_linear.h. */
@@ -595,7 +598,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE(c, op_scan,
                       brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
                       brows(w.gdec, T), brows(w.beta, T),
-                      kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                      fresh_state ? RAD_NONE : kv_cache(kv_state, layer),
+                      praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                       brows(w.o.x, T), kv_cache(kv_state, layer),
                       praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
             RAD_ISSUE_N(c, op_gnorm, PT,
@@ -810,7 +814,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_scan,
                   brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
                   brows(w.gdec, T), brows(w.beta, T),
-                  kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                  fresh_state ? RAD_NONE : kv_cache(kv_state, layer),
+                  praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                   brows(w.o.x, T), kv_cache(kv_state, layer),
                   praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
         }
