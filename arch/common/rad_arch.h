@@ -352,14 +352,15 @@ struct CalibExperts {
     /* One file per expert, `<stem>.<global expert>`, where stem is the packed weight's name minus
      * `.weight`; libquant looks for it before the pooled `<stem>`. A never-routed expert's file
      * has `rows` 0. */
-    bool write(const char* stem, int64_t expert_base, uint32_t domain, int rank) const {
+    bool write(const char* dir, const char* stem, int64_t expert_base, uint32_t domain,
+               int rank) const {
         std::vector<float> h((size_t)(k * k));
         bool ok = true;
         for (int64_t e = 0; e < ne; ++e) {
             unpack(e, h.data());
             char what[256];
             std::snprintf(what, sizeof what, "%s.%lld", stem, (long long)(expert_base + e));
-            ok = calib_write_host(h.data(), k, rows[(size_t)e], what, domain, rank) && ok;
+            ok = calib_write_host_to(dir, h.data(), k, rows[(size_t)e], what, domain, rank) && ok;
         }
         return ok;
     }
