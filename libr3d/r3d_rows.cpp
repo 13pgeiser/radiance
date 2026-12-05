@@ -1445,6 +1445,10 @@ static const RadConstraint cHaloArTi8Ts4Lane[] = {
     C_EQ("overlap", 1), C_P2P,
 };
 
+static const RadConstraint cHcPlain[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+
 static const RadConstraint cHaloArRmsNormQuantFp8[] = {
     C_DIV("n", 8), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
@@ -2683,6 +2687,18 @@ ROW_DEV("ar_rmsnorm_post_quant_fp8", "ar_rmsnorm_post_quant_fp8", "quant",
     "exactly 2 ranks, the exact wire; n a multiple of 8 and x unpitched; group 128; a block owns whole rows; the residual is required",
     "bf16 in, E4M3 out with an f32 scale per (row, 128 columns); x receives the reduced sum",
     R3D_PRIO_ONLY, cHaloArRmsNormQuantFp8, ROW(tHaloAr), nullptr, r3dh_rad_ar_ln_init, r3dh_rad_ar_fini, r3dh_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("hc_enter_bf16", "hc_enter", "norm",
+    "hc identical copies of x into the wide residual stream",
+    "any M, any n, hc 2..8",
+    "bf16 in and out",
+    R3D_PRIO_ONLY, cHcPlain, r3d_rad_hc_enter, nullptr, nullptr, nullptr, r3d_shape_hc_enter),
+
+ROW_DEV_NOTUNE("hc_write_bf16", "hc_write", "norm",
+    "h[s] += inj[s] * y, in place on the unnormed stream",
+    "any M, any n, hc 2..8",
+    "bf16 throughout",
+    R3D_PRIO_ONLY, cHcPlain, r3d_rad_hc_write, nullptr, nullptr, nullptr, r3d_shape_hc_write),
 
 ROW_DEV("ar_hc_write", "ar_hc_write", "norm",
     "the two-rank all-reduce and the gated residual's write that always follows it, in one kernel: h[s] += inj[s] * y over the reduced y",

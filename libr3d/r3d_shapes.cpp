@@ -104,6 +104,23 @@ int r3d_shape_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     R3D_PICK(list);
 }
 
+/* The gated residual's enter (hc identical copies of x) and its write (h[s] += inj[s] * y). */
+int r3d_shape_hc_enter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, hc * n) };
+    R3D_PICK(list);
+}
+
+int r3d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const uint32_t D = act_dt(p, n_p);
+    /* `inj` is a gain in (0, 2), twice a sigmoid, so it is drawn in (0, 1) rather than as a
+     * normal: the op's gains are small and data-dependent. */
+    const RadOpdDesc list[] = { opd(D, M, n), in_unit(opd(D, M, hc)), opd(D, M, hc * n) };
+    R3D_PICK(list);
+}
+
 /* The two-pass form. `b` is optional and passed: the biased form covers strictly more code. */
 int r3d_shape_layernorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
