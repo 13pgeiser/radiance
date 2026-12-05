@@ -14846,8 +14846,8 @@ TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
 }
 
 /* --calib-dir over an int8 trunk records two inputs a layer from the codes its GEMMs read (the
- * mixer's input and its output projection's), named by the container's weights, at one rank; over
- * two ranks the codes are a rank's part and the declare refuses. */
+ * mixer's input and its output projection's), named by the container's weights, and the lm_head's
+ * bf16 input, at one rank; over two ranks the codes are a rank's part and the declare refuses. */
 TEST(qwen4exp_records_the_trunks_inputs_from_its_int8_codes_at_one_rank) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
@@ -14865,14 +14865,22 @@ TEST(qwen4exp_records_the_trunks_inputs_from_its_int8_codes_at_one_rank) {
     REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
     const auto& m = qwen4exp_fp8::g_model[0];
     REQUIRE(m.calib.on);
-    CHECK_EQ(m.calib.sites.size(), 2 * m.layers.size());
-    int grams = 0;
+    /* Two inputs a layer, then the lm_head's (output.input): the last connection's bf16 output,
+     * so its Gram alone is bf16. Quantised experts take no expert tap. */
+    CHECK_EQ(m.calib.sites.size(), 2 * m.layers.size() + 1);
+    REQUIRE_EQ(m.cs_head, (int)(2 * m.layers.size()));
+    CHECK_EQ(m.calib.sites[(size_t)m.cs_head].stem, std::string("output.input"));
+    CHECK_EQ(m.calib.sites[(size_t)m.cs_head].linears, std::string("output"));
+    CHECK(!m.moecfg.calib);
+    int grams = 0, bf16_grams = 0;
     for (const RecOp& o : b.ops)
         if (o.op == "gram_accum") {
-            CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8"));
+            if (pstr(&o, "dtype") == "bf16") ++bf16_grams;
+            else CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8"));
             ++grams;
         }
-    CHECK_EQ(grams, (int)(2 * m.layers.size()));
+    CHECK_EQ(bf16_grams, 1);
+    CHECK_EQ(grams, (int)(2 * m.layers.size() + 1));
     for (size_t l = 0; l < m.layers.size(); ++l) {
         const auto& lay = m.layers[l];
         REQUIRE(lay.cs_in >= 0);
@@ -14890,6 +14898,55 @@ TEST(qwen4exp_records_the_trunks_inputs_from_its_int8_codes_at_one_rank) {
     ctx2.calib_dir = "/nonexistent/calib";
     ctx2.calib_tokens = 4096;
     CHECK_EQ(qwen4exp_fp8::declare(&b2, &meta, &ctx2), RAD_E_UNSUPPORTED);
+}
+
+/* --calib-dir over a bf16 container also records the routed experts' Grams (gate_up, the pooled
+ * down and one per expert) into that directory after --calib-corpus's token count, and the
+ * lm_head's input; --calib-layers limits the expert taps, and a run that stops short of the last
+ * layer records no head input. */
+TEST(qwen4exp_calib_dir_records_routed_expert_and_head_grams_over_a_bf16_container) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    {
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        ctx.calib_dir = "/nonexistent/calib";
+        ctx.calib_tokens = 4096;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.moecfg.calib);
+        CHECK_EQ(m.moecfg.calib_out, std::string("/nonexistent/calib"));
+        CHECK_EQ(m.moecfg.calib_rows_target, 4096LL);
+        CHECK_EQ(std::string(m.moecfg.calib_out_dir()), std::string("/nonexistent/calib"));
+        for (const auto& lay : m.layers) {
+            CHECK_EQ(lay.mlp.c.calib, 1);
+            CHECK(lay.mlp.op_gram_gu != 0);
+            CHECK(lay.mlp.op_gram_dn != 0);
+            CHECK(lay.mlp.op_gram_dne != 0);
+        }
+        REQUIRE(m.calib.on);
+        REQUIRE(m.cs_head >= 0);
+        CHECK_EQ(m.calib.sites[(size_t)m.cs_head].stem, std::string("output.input"));
+    }
+    {
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        ctx.calib_dir = "/nonexistent/calib";
+        ctx.calib_tokens = 4096;
+        ctx.calib_layer_lo = 1;
+        ctx.calib_layer_hi = 2;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.moecfg.calib);
+        REQUIRE(m.layers.size() > 2);
+        for (size_t l = 0; l < m.layers.size(); ++l) {
+            CHECK_EQ(m.layers[l].mlp.c.calib, l == 1 ? 1 : 0);
+            CHECK_EQ(m.layers[l].mlp.op_gram_gu != 0, l == 1);
+        }
+        CHECK_EQ(m.cs_head, -1);
+    }
 }
 
 /* A trunk stored rotated (int8 /fwht128) and the routed experts read one pair: each connection's
