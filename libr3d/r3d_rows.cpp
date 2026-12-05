@@ -2296,6 +2296,18 @@ ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_i6r", "qk_norm_rope_gate_kv_store", "
     "bf16 in and out (libgeneric's qk_norm_rope_gate bytes), 6-bit K and V rotated with f16 scales, i32 slot mapping; kv_store_i6r's bytes",
     R3D_PRIO_ONLY, cQkNormRopeGateKvI6r, r3d_rad_qk_norm_rope_gate_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_streamed_i4r", "qk_norm_rope_gate_kv_store_streamed", "attn",
+    "qk_norm_rope_gate, and kv_store_streamed_i4r (host mirror always, resident ring slot too) from the same launch",
+    "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [slots, kv_heads, block_size, head_dim+4], mirror [blocks, the same row pitch], one slot a row; a negative slot stores nothing",
+    "bf16 in and out (libgeneric's qk_norm_rope_gate bytes), rotated-int4 mirror and ring (kv_store_i4r's bytes), i32 slot mapping and residency map",
+    R3D_PRIO_ONLY, cQkNormRopeGateKvI4r, r3d_rad_qk_norm_rope_gate_kv_store_streamed_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("qk_norm_rope_gate_kv_store_streamed_i6r", "qk_norm_rope_gate_kv_store_streamed", "attn",
+    "qk_norm_rope_gate, and kv_store_streamed_i6r (host mirror always, resident ring slot too) from the same launch",
+    "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [slots, kv_heads, block_size, 3*head_dim/2+4], mirror [blocks, the same row pitch], one slot a row; a negative slot stores nothing",
+    "bf16 in and out (libgeneric's qk_norm_rope_gate bytes), rotated-int6 mirror and ring (kv_store_i6r's bytes), i32 slot mapping and residency map",
+    R3D_PRIO_ONLY, cQkNormRopeGateKvI6r, r3d_rad_qk_norm_rope_gate_kv_store_streamed_i4r, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("kv_store_i4r", "kv_store", "attn",
     "rotate and quantise k and v into a paged rotated-int4 cache, two waves a token and head",
     "cache exactly [n_blocks, kv_heads, block_size, head_dim+4]; head_dim 64, 128 or 256; a negative or out-of-range slot stores nothing",
@@ -2307,6 +2319,18 @@ ROW_DEV_NOTUNE("kv_store_i6r", "kv_store", "attn",
     "cache exactly [n_blocks, kv_heads, block_size, 1.5*head_dim+4]; head_dim 64, 128 or 256; a negative or out-of-range slot stores nothing",
     "bf16 k / v, K and V rotated (signed Hadamard) to 6-bit midrise codes with one f16 scale each per token and head (abi/rad_kv_i4r.h, rad_kvr_quant's bytes), i32 slot mapping",
     R3D_PRIO_ONLY, cKvStoreI6r, r3d_rad_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("kv_store_streamed_i4r", "kv_store_streamed", "attn",
+    "kv_store_i4r into the host KV tier: the host mirror's block always, the resident ring slot too",
+    "cache exactly [slots, kv_heads, block_size, head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
+    "bf16 k / v, rotated-int4 mirror and ring (kv_store_i4r's bytes), i32 slot mapping and residency map",
+    R3D_PRIO_ONLY, cKvStoreI4r, r3d_rad_kv_store_streamed_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("kv_store_streamed_i6r", "kv_store_streamed", "attn",
+    "kv_store_i6r into the host KV tier: the host mirror's block always, the resident ring slot too",
+    "cache exactly [slots, kv_heads, block_size, 1.5*head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
+    "bf16 k / v, rotated-int6 mirror and ring (kv_store_i6r's bytes), i32 slot mapping and residency map",
+    R3D_PRIO_ONLY, cKvStoreI6r, r3d_rad_kv_store_streamed_i4r, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("attn_decode_h256_gqa8_i8", "attn_paged", "attn",
     "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",

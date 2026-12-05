@@ -6985,6 +6985,49 @@ static void check_attn_decode_h256_i8() {
  * 2500 (one and several split-KV segments). K carries a few large channels, the case the rotation
  * is for. Honours RADIANCE_KV_I4R_ROTATE as the codec does; the attention rows serve only the
  * default (both rotated) and are skipped otherwise. */
+#ifdef RAD_HAVE_HIP
+/* The streamed forms of the rotated stores (kv_store_streamed_*, the host KV tier): the same launch
+ * with the cache operand at `at` swapped for a two-slot ring, then the residency map and the host
+ * mirror [nb, row pitch]. Block 0 is resident in slot 1, block 2 in slot 0, block 1 nowhere, any
+ * further block in slot 5 (past the ring: stores nothing). The mirror must hold `want` (the plain
+ * cache's bytes, `fill` where nothing was stored) and each ring slot its block's bytes or `fill`. */
+static void check_kvr_streamed(moenum::Launch fn, const RadTensor* t, int at, const RadParam* p, int np,
+                               const std::vector<uint8_t>& want, long long nb, long long kvh,
+                               long long bs, long long rowb, uint32_t cdt, uint8_t fill,
+                               const char* what) {
+    using namespace moenum;
+    const long long brow = kvh * bs * rowb, slots = 2;
+    std::vector<int32_t> res((size_t)nb);
+    for (long long b = 0; b < nb; ++b) res[(size_t)b] = b == 0 ? 1 : b == 1 ? -1 : b == 2 ? 0 : 5;
+    Dev dv;
+    std::vector<RadTensor> tt(t, t + at);
+    const std::vector<uint8_t> rinit((size_t)(slots * brow), fill), hinit((size_t)(nb * brow), fill);
+    RadTensor ring{};
+    ring.data = dv.put(rinit.data(), rinit.size()); ring.dtype = cdt; ring.rank = 4;
+    ring.shape[0] = slots; ring.shape[1] = kvh; ring.shape[2] = bs; ring.shape[3] = rowb;
+    ring.stride[0] = brow; ring.stride[1] = bs * rowb; ring.stride[2] = rowb; ring.stride[3] = 1;
+    tt.push_back(ring);
+    tt.push_back(vec(dv.put(res.data(), res.size() * 4), RAD_I32, nb));
+    tt.push_back(dense(dv.put(hinit.data(), hinit.size()), RAD_U8, nb, brow));
+    const int rc = launch_nosync(fn, tt.data(), (int)tt.size(), p, np);
+    hipDeviceSynchronize();
+    if (rc) { fail("%s, streamed: the launch returned %d", what, rc); return; }
+    std::vector<uint8_t> mir(hinit.size()), rg(rinit.size());
+    hipMemcpy(mir.data(), tt[at + 2].data, mir.size(), hipMemcpyDeviceToHost);
+    hipMemcpy(rg.data(), tt[at].data, rg.size(), hipMemcpyDeviceToHost);
+    long long bm = 0, br = 0;
+    for (size_t i = 0; i < mir.size(); ++i) bm += mir[i] != want[i];
+    for (long long r = 0; r < slots; ++r) {
+        long long b = -1;
+        for (long long j = 0; j < nb; ++j) if (res[(size_t)j] == r) b = j;
+        for (long long i = 0; i < brow; ++i)
+            br += rg[(size_t)(r * brow + i)] != (b < 0 ? fill : want[(size_t)(b * brow + i)]);
+    }
+    if (bm || br) fail("%s, streamed: %lld mirror and %lld ring bytes differ", what, bm, br);
+    else ok("%s, streamed: the mirror and the resident ring slots hold the plain store's bytes", what);
+}
+#endif
+
 static void check_kv_i4r() {
     std::printf("== kv_store and attention over the rotated i4r / i6r caches, by value\n");
 #ifndef RAD_HAVE_HIP
@@ -6995,6 +7038,8 @@ static void check_kv_i4r() {
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
     auto store = (Launch)dlsym(g_h, "r3d_rad_kv_store_i4r");
     if (!store) { fail("r3d_rad_kv_store_i4r is missing"); return; }
+    auto store_st = (Launch)dlsym(g_h, "r3d_rad_kv_store_streamed_i4r");
+    if (!store_st) { fail("r3d_rad_kv_store_streamed_i4r is missing"); return; }
     const int rot = rad_kv_i4r_rot_mask();
     for (int bits : { 4, 6 })
     for (const long long hd : { 64LL, 128LL, 256LL }) {
@@ -7053,6 +7098,7 @@ static void check_kv_i4r() {
         if (bad) fail("%s: %lld bytes differ, first at %lld (row offset %lld of %lld)", what, bad, first,
                       first % rowb, rowb);
         else ok("%s: the host codec's bytes", what);
+        check_kvr_streamed(store_st, t, 3, p, 6, want, nb, kvh, bs, rowb, cdt, 0x7f, what);
     }
 
     /* (c) qk_norm_rope_gate_kv_store_i4r / _i6r: q, k and the gate byte for byte against
@@ -7066,7 +7112,8 @@ static void check_kv_i4r() {
         void* gh = dlopen(gpath.c_str(), RTLD_NOW | RTLD_LOCAL);
         auto pro = gh ? (Launch)dlsym(gh, "gen_rad_qk_norm_rope_gate") : nullptr;
         auto fused = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate_kv_store_i4r");
-        if (!pro || !fused) {
+        auto fused_st = (Launch)dlsym(g_h, "r3d_rad_qk_norm_rope_gate_kv_store_streamed_i4r");
+        if (!pro || !fused || !fused_st) {
             fail("qk_norm_rope_gate_kv_store_i4r: %s", !fused ? "the entry point is missing"
                                                          : "libgeneric's qk_norm_rope_gate is not beside it");
         } else {
@@ -7101,6 +7148,7 @@ static void check_kv_i4r() {
                 std::vector<uint16_t> oq[2], ok_[2], og[2];
                 std::vector<uint8_t> cache;
                 int rcs[2] = { -1, -1 };
+                /* the streamed form runs over the fused launch's inputs, once its want is known */
                 for (int one = 0; one < 2; ++one) {
                     Dev dv;
                     RadTensor t[12] = {};
@@ -7141,6 +7189,26 @@ static void check_kv_i4r() {
                     if (one) {
                         cache.assign(nbytes, 0);
                         hipMemcpy(cache.data(), t[11].data, nbytes, hipMemcpyDeviceToHost);
+                        /* the inputs live until this scope ends, so the streamed launch runs here
+                         * against the host codec's bytes for the prologue's k, computed the same way
+                         * as `want` below */
+                        std::vector<uint8_t> w2(nbytes, 0xA5);
+                        for (long long m = 0; m < M; ++m) {
+                            const int32_t sl = slots[m];
+                            if (sl < 0 || sl / bs >= nb) continue;
+                            for (long long h = 0; h < nkv; ++h) {
+                                uint8_t row[RAD_KV_I4R_MAX_HD * 3 / 2 + 4];
+                                float x[RAD_KV_I4R_MAX_HD];
+                                for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(ok_[1][(size_t)(m * kw + h * hd + d)]);
+                                rad_kvr_put(row, (int)hd, bits, 0, x);
+                                for (long long d = 0; d < hd; ++d) x[d] = bf16_to_f32(v[(size_t)(m * kw + h * hd + d)]);
+                                rad_kvr_put(row, (int)hd, bits, 1, x);
+                                std::memcpy(&w2[(size_t)((((sl / bs) * nkv + h) * bs + sl % bs) * rowb)], row, (size_t)rowb);
+                            }
+                        }
+                        if (rcs[1] == 0)
+                            check_kvr_streamed(fused_st, t, 11, pr, 11, w2, nb, nkv, bs, rowb,
+                                               t[11].dtype, 0xA5, what);
                     }
                 }
                 if (rcs[0] || rcs[1]) {
