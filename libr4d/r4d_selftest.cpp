@@ -8791,6 +8791,40 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                     std::sort(one.begin(), one.end());
                     for (int q = 0; q < 5; ++q) tv[q] = one[(size_t)(q * iters + iters / 2)];
                 }
+                /* R4D_PERF_IQR_COLD: launches one at a time, each after a 256 MiB copy that evicts
+                 * the last-level cache (32 MiB on gfx1151), timed by events around the launch
+                 * alone: the weights read from DRAM, as a decode step reads a layer's experts.
+                 * Back to back, `routings` routings in turn still leave part of the experts in
+                 * that cache (Qwen4-35B-A3B's down at 64 routings: 30 us back to back, 52 cold,
+                 * and about 60 in the engine). */
+                if (std::getenv("R4D_PERF_IQR_COLD")) {
+                    const size_t eb = (size_t)256 << 20;
+                    void* e0 = nullptr;
+                    void* e1 = nullptr;
+                    hip_ck(hipMalloc(&e0, eb), "hipMalloc", __LINE__);
+                    hip_ck(hipMalloc(&e1, eb), "hipMalloc", __LINE__);
+                    hipEvent_t ea, eb2;
+                    st_ev_create(&ea);
+                    st_ev_create(&eb2);
+                    std::vector<double> one;
+                    for (int i = 0; i < 5 * iters; ++i) {
+                        hip_ck(hipMemcpyAsync(i % 2 ? e1 : e0, i % 2 ? e0 : e1, eb, hipMemcpyDeviceToDevice,
+                                              nullptr), "hipMemcpyAsync", __LINE__);
+                        st_ev_record(ea, nullptr);
+                        (void)r->launch(&aR[(size_t)(i % rot)], (RadStream) nullptr);
+                        st_ev_record(eb2, nullptr);
+                        st_ev_sync(eb2);
+                        float ms = 0.0f;
+                        st_ev_elapsed(&ms, ea, eb2);
+                        one.push_back(1000.0 * ms);
+                    }
+                    st_ev_destroy(ea);
+                    st_ev_destroy(eb2);
+                    (void)hipFree(e0);
+                    (void)hipFree(e1);
+                    std::sort(one.begin(), one.end());
+                    for (int q = 0; q < 5; ++q) tv[q] = one[(size_t)(q * iters + iters / 2)];
+                }
                 std::sort(tv, tv + 5);
                 const double us = tv[2];
                 /* the last launch's output (routing (iters - 1) % rot), hashed */
