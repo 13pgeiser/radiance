@@ -5432,6 +5432,16 @@ extern "C" int rad_kernel_chain(int i) {
         for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
             if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
     }
+    /* RADIANCE_MOE_SCATTER_CHAIN=1: moe_scatter's small form chains (scatter_small_kernel<.., r4dchain>,
+     * one workgroup; the general form's three kernels stay plain). A model with a separate router issues
+     * it between the router and the routed experts, a MoE layer at a time.
+     * shortcut: an environment gate, move the rows into kChained once every plugin issuing them is measured. */
+    static const bool scat = [] {
+        const char* s = std::getenv("RADIANCE_MOE_SCATTER_CHAIN");
+        return s && !std::strcmp(s, "1");
+    }();
+    if (scat && (!std::strcmp(k->name, "moe_scatter_i32") || !std::strcmp(k->name, "moe_scatter_inv_i32")))
+        return 2;
     static const char* const kChained[] = {
         "gemm_w4a8_nt_m64", "qkv_norm_rope_bf16",
         "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
