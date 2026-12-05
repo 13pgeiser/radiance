@@ -113,6 +113,7 @@ struct GatedOut {
     unsigned int* cnt;      /* an arrival counter per 128-column group, from iqr_gated_ctr */
     uint32_t n, q_ld, s_ld, y_ld;
     uint32_t teal = 0;      /* R3D_T123: the plain tile kernel's code cut (never set with a gated fold) */
+    uint32_t pad_ = 0;      /* explicit: the launch arguments are compared byte for byte by the tape */
     float* SK = nullptr;    /* R3D_T114: the striped GEMV's K-part partials (never set with a gated fold) */
 };
 

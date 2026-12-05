@@ -53,6 +53,7 @@ struct Ctx {
     bool saddr = false;     /* R3D_T109: unit loads take an SGPR base + a 32-bit VGPR offset */
     bool prio = false;      /* R3D_T117: the GEMV brackets its load issue in s_setprio 1/0 */
     bool nt = false;        /* R3D_T108: the GEMV streams its weight units once (slc dlc) */
+    uint8_t pad_ = 0;            /* explicit: the launch arguments are compared byte for byte by the tape */
     uint32_t wide_cont = 0;      /* R3D_T64B: the continuation dwords arrive as one wide segment load of the neighbour tile */
     uint32_t self_cont = 0;      /* 1: the run is one 16-row tile, so a column's continuation is in the lane's own segment (R3D_T104) */
 };
