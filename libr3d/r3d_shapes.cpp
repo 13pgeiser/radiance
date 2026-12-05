@@ -104,6 +104,44 @@ int r3d_shape_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     R3D_PICK(list);
 }
 
+/* hc_read's eleven operands (kernelcommon/rad_gpu_shapes.h's shape_hc_read): `inject` defaults on
+ * and `group` off; with `group` the fp8 twin of the block input and its scales, and with `rotate`
+ * as well the rotated twin. */
+int r3d_shape_hc_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const int64_t lr = gi(p, n_p, "lowrank", 0);
+    const int64_t inject = gi(p, n_p, "inject", 1);
+    const int64_t group  = gi(p, n_p, "group", 0);
+    const int64_t rotate = gi(p, n_p, "rotate", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t HN = hc * n;
+    const RadOpdDesc list[] = {
+        opd(D, M, HN),
+        opd((uint32_t)RAD_F32, HN),
+        opd(D, lr, HN),
+        opd(D, HN, lr),
+        inject ? opd(D, hc, HN) : opd_none(),
+        opd(D, M, n),
+        inject ? opd(D, M, hc) : opd_none(),
+        group > 0 ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
+        group > 0 ? opd((uint32_t)RAD_F32, M, n / (group > 0 ? group : 1)) : opd_none(),
+        group > 0 && rotate ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
+        group > 0 && rotate ? opd((uint32_t)RAD_F32, M, n / group) : opd_none(),
+    };
+    R3D_PICK(list);
+}
+
+/* The MTP head's entry (rad_gpu_shapes.h's shape_mtp_enter): both gains f32, the two square fc
+ * matrices in the activation dtype. */
+int r3d_shape_mtp_enter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = { opd(D, M, hc * n), opd(D, M, n),
+                                opd((uint32_t)RAD_F32, hc * n), opd((uint32_t)RAD_F32, n),
+                                opd(D, n, n), opd(D, n, n), opd(D, M, hc * n) };
+    R3D_PICK(list);
+}
+
 /* The two-pass form. `b` is optional and passed: the biased form covers strictly more code. */
 int r3d_shape_layernorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);

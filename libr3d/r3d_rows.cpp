@@ -1445,6 +1445,25 @@ static const RadConstraint cHaloArTi8Ts4Lane[] = {
     C_EQ("overlap", 1), C_P2P,
 };
 
+/* hc_read and mtp_enter: libhalo's constraints (r3dh_hc_fp8.h sets the E4M3 row geometry). */
+static const RadConstraint cHcRead[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
+    C_GE("lowrank", 1), C_LE("group", 128), C_LE("inject", 1), C_IN("dtype", "bf16"),
+    C_IN("mix", "bf16"),
+};
+static const RadConstraint cHcReadE4m3[] = {
+    C_GE("M", 1), C_DIV("n", 512), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
+    C_DIV("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128), C_LE("inject", 1),
+    C_IN("dtype", "bf16"), C_IN("mix", "e4m3"),
+};
+static const RadConstraint cMtpEnter[] = {
+    C_GE("M", 1), C_GE("n", 128), C_LE("n", 5734), C_GE("hc", 2), C_LE("hc", 4),
+    C_IN("dtype", "bf16"), C_IN("fc", "bf16"),
+};
+static const RadConstraint cMtpEnterE4m3[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_LE("n", 5734), C_GE("hc", 2), C_LE("hc", 4),
+    C_IN("dtype", "bf16"), C_IN("fc", "e4m3"),
+};
 static const RadConstraint cHaloArRmsNormQuantFp8[] = {
     C_DIV("n", 8), C_EQ("group", R3D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
@@ -2684,6 +2703,31 @@ ROW_DEV("ar_rmsnorm_post_quant_fp8", "ar_rmsnorm_post_quant_fp8", "quant",
     "bf16 in, E4M3 out with an f32 scale per (row, 128 columns); x receives the reduced sum",
     R3D_PRIO_ONLY, cHaloArRmsNormQuantFp8, ROW(tHaloAr), nullptr, r3dh_rad_ar_ln_init, r3dh_rad_ar_fini, r3dh_rad_ar_rmsnorm_quant_fp8, nullptr, nullptr, nullptr, nullptr),
 
+ROW_DEV_NOTUNE("mtp_enter_bf16", "mtp_enter", "norm",
+    "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
+    "any M, n 128..5734, hc 2..4",
+    "bf16 activations and fc, f32 gains",
+    R3D_PRIO_ONLY, cMtpEnter, r3d_rad_mtp_enter, r3d_rad_mtp_enter_scratch, nullptr, nullptr, r3d_shape_mtp_enter),
+
+ROW_DEV_NOTUNE("mtp_enter_e4m3", "mtp_enter", "norm",
+    "the MTP head's entry with fc_hidden and fc_embedding stored as E4M3 rows: half the bytes of the two square matrices every draft round reads",
+    "any M, n a multiple of 128 up to 5734, hc 2..4",
+    "bf16 activations, E4M3 fc rows with f32 128-column group scales in each row's tail, f32 gains",
+    R3D_PRIO_ONLY, cMtpEnterE4m3, r3d_rad_mtp_enter, r3d_rad_mtp_enter_scratch, r3dh_rad_layout_mtp_e4m3, r3dh_rad_relayout_mtp_e4m3, r3d_shape_mtp_enter, r3dh_rad_unrelayout_mtp_e4m3),
+
+ROW_DEV_NOTUNE("hc_read_bf16", "hc_read", "norm",
+    "grouped rmsnorm, the low-rank read gate, the stream mean, the per-branch write gains and the fp8 twin of the block input -- in two launches",
+    "any M; n a multiple of 128 and at most 7552; hc 2..4; any lowrank; group 0 or 128",
+    "bf16 stream and mixing matrices, f32 gain, bf16 out, E4M3 + f32 scale for the optional twin",
+    R3D_PRIO_ONLY, cHcRead, r3d_rad_hc_read, r3d_rad_hc_read_scratch, nullptr, nullptr, r3d_shape_hc_read),
+
+ROW_DEV_NOTUNE("hc_read_e4m3", "hc_read", "norm",
+    "hc_read with the two mixing matrices stored as E4M3 rows -- half their bytes, the largest weight stream a decode step reads after the experts -- in the same two launches",
+    "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; group 0 or 128",
+    "bf16 stream, E4M3 mixing matrices with f32 scales in each row (128-column groups for mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
+    R3D_PRIO_ONLY, cHcReadE4m3, r3d_rad_hc_read, r3d_rad_hc_read_scratch, r3dh_rad_layout_hc_e4m3, r3dh_rad_relayout_hc_e4m3, r3d_shape_hc_read, r3dh_rad_unrelayout_hc_e4m3),
+
+
 ROW_DEV("ar_hc_write", "ar_hc_write", "norm",
     "the two-rank all-reduce and the gated residual's write that always follows it, in one kernel: h[s] += inj[s] * y over the reduced y",
     "exactly 2 ranks; n a multiple of 8 and y unpitched, because y is the message and a block pushes it as 16B words; the stream pitch a multiple of 8; hc 2..8; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs M*n to be a multiple of 64",
@@ -2918,6 +2962,9 @@ extern "C" int rad_kernel_chain(int i) {
         "had_quant_act_i8g_halo", "gated_had_quant_i8g_g128_bf16",
         /* the gdn conv recurrent update (r3dh_gdn_recurrent_update.hip) */
         "gdn_conv_recurrent_update_k128_v128", "gdn_conv_recurrent_update_had_k128_v128_bf16",
+        /* the gated residual's read and the MTP head's entry (r3dh_hc_read.hip, r3dh_mtp_enter.hip),
+         * as libhalo lists them */
+        "hc_read_e4m3", "hc_read_bf16", "mtp_enter_bf16", "mtp_enter_e4m3",
         /* the attention prologue (r3d_rope_table.hip) */
         "rope_table_f32",
         /* the norm and gate quantisers (r3d_rmsnorm_had_quant_i8g.hip, r3d_gate_had_quant_i8g.hip) */ "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_iq8r", "gate_had_quant_i8g_bf16", "gate_had_quant_iq8r",

@@ -321,6 +321,20 @@ int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hc_read         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_mtp_enter       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+/* hc_read and mtp_enter, ported from libhalo (r3dh_hc_read.hip, r3dh_mtp_enter.hip), and their
+ * E4M3 weight hooks (r3dh_hc_layout.cpp). */
+int     r3d_rad_hc_read            (const RadArgs* a, RadStream s);
+int64_t r3d_rad_hc_read_scratch    (const RadArgs* a);
+int     r3d_rad_mtp_enter          (const RadArgs* a, RadStream s);
+int64_t r3d_rad_mtp_enter_scratch  (const RadArgs* a);
+int r3dh_rad_layout_hc_e4m3   (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int r3dh_rad_relayout_hc_e4m3 (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int r3dh_rad_unrelayout_hc_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int r3dh_rad_layout_mtp_e4m3  (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int r3dh_rad_relayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int r3dh_rad_unrelayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 int r3d_shape_layernorm       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_add             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mul             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
