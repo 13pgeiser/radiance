@@ -1035,3 +1035,35 @@ extern "C" int GQ_SYM(r3d_rad_attn_prefill_h256_gqa, _bf16)(const RadArgs* a, Ra
     G8_SPLIT(256, a, &r);
     return g8_prefill_launch<256, G8_P_OPT_256, 1>(&r, (hipStream_t)s);
 }
+
+/* ---- 12 queries per KV head over a 4-token page (Qwen3.8 Flash Next), spelled out: the gqa 8
+ * section above is welded to G8_GQA and G8_BLOCK_SIZE, so these four entries name 12 and 4 where a
+ * copy of its g8_prefill_launch would read the macros. */
+static int g12_prefill_launch(const HaloArgs* a, hipStream_t s, int kvp) {
+    if (a->head_dim != 256 || a->block_size != 4) return -1;
+    if (a->q_heads / a->kv_heads != 12) return -2;
+    return kvp ? r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 256, 12, 4, 1, G8_P_OPT_256>(a, s)
+               : r3dh_prefill_launch<G8_P_NWARPS, G8_P_TILE, 256, 12, 4, 0, G8_P_OPT_256 | O_KVI8>(a, s);
+}
+
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa12_i8_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, 12>(a, 516);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa12_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged_row(a, &r, 256, 516);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 256, 12>((a), &r);
+    return g12_prefill_launch(&r, (hipStream_t)s, 0);
+}
+
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa12_bf16_scratch(const RadArgs* a) {
+    return r3dh_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, 12>(a);
+}
+extern "C" int r3d_rad_attn_prefill_h256_gqa12_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = fill_paged(a, &r, 256);
+    if (rc != RAD_OK) return rc;
+    r3dh_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, 256, 12>((a), &r);
+    return g12_prefill_launch(&r, (hipStream_t)s, 1);
+}

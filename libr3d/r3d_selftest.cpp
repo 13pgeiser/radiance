@@ -6719,7 +6719,7 @@ static void check_attn_decode_h256_i8() {
     using namespace moenum;
     auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
-    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; };
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; long long bs = 16; };
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
         { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
@@ -6745,6 +6745,17 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa8_bf16kv", 8, 8, 0, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 20, 1, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 60, 1, nullptr, true },
+        /* Qwen3.8 Flash Next's gqa 12 over a 4-token page, int8 and bf16 caches, plain and gated. */
+        { "attn_decode_h256_gqa12_i8", 12, 1, 1, "attn_decode_ghq_h256_gqa12_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_i8", 12, 5, 1, "attn_decode_ghq_h256_gqa12_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_i8", 12, 5, 0, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_i8", 12, 20, 1, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_i8", 12, 60, 1, nullptr, false, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_bf16kv", 12, 1, 1, "attn_decode_ghq_h256_gqa12_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_bf16kv", 12, 5, 1, "attn_decode_ghq_h256_gqa12_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa12_bf16kv", 12, 5, 0, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_bf16kv", 12, 20, 1, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa12_bf16kv", 12, 60, 1, nullptr, true, 0, 256, 4 },
         /* Gemma 4's sliding layers: head_dim 256, gqa 2, window 1024 (context 2500 reaches past it, 100 does not), the bf16 and int8 caches, plain and q-pitched rows. */
         { "attn_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
@@ -6801,7 +6812,7 @@ static void check_attn_decode_h256_i8() {
         }
         bool gq_ok = true;
         char gq_msg[256] = {};
-        const long long hd = cs.hd, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len,
+        const long long hd = cs.hd, nkv = 2, nh = nkv * cs.gqa, bs = cs.bs, ql = cs.q_len,
                          row = cs.bf ? 2 * hd : 2 * hd + 4;
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {

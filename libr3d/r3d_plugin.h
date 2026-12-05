@@ -411,6 +411,17 @@ int64_t r3d_rad_attn_prefill_h256_i8_scratch     (const RadArgs* a);
 int     r3d_rad_attn_prefill_h256_gqa8_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_prefill_h256_gqa8_i8_scratch(const RadArgs* a);
 
+/* --- 12 queries per KV head over a 4-token page (Qwen3.8 Flash Next), the gqa 8 bodies at that
+     ratio: decode q_len <= 5, prefill causal any q_len. */
+int     r3d_rad_attn_decode_h256_gqa12_i8         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa12_i8_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa12_bf16       (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa12_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa12_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa12_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa12_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa12_bf16_scratch(const RadArgs* a);
+
 /* --- the bf16-cache forms of the gqa 6 decode and prefill rows (r3d_attn_decode_h256.hip, r3d_attn_prefill_h256.hip). */
 int     r3d_rad_attn_decode_h256_bf16         (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h256_bf16_scratch (const RadArgs* a);
@@ -454,6 +465,10 @@ int     r3d_rad_attn_decode_ghq_h256_gqa6_i8        (const RadArgs* a, RadStream
 int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i8_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa12_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa12_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa12_bf16        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa12_bf16_scratch(const RadArgs* a);
 
 /* --- r3d_attn_paged_h128.hip: the paged attention, banded on q_len. The decode kernel is
  * split-KV over the cache with one head group per workgroup; the prefill kernel stages a 16-token
