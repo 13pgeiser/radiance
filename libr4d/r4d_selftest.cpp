@@ -4485,6 +4485,169 @@ static UselOut usel_run(const Plugin& pl, const UselWork& w, const std::vector<u
     return out;
 }
 
+/* QSA's prefill form at gqa 8 (Qwen4-35B-A3B's QSA layers: 16 query heads over 2, 4-token pages),
+ * on the gated rows with the rotated int8 merge, bf16 and int8 caches. A prefill chunk issues the
+ * sparse attention a query row at a time (q_len 1, a 513-page selection a row); past 63 rows
+ * libhalo serves it in groups of rows over the union of their pages (g8_union_launch), and a
+ * selection pitch past 520 hands it back to the per-row form. So the same selections at pitch 513
+ * and at pitch 600 are the two forms, and they must agree within rounding (a row's softmax runs in
+ * union order there). The queries are sharp (usel_sharp_q's idea): head h of row r is 3.3 times one
+ * key's K of its KV head, so a softmax that sees that key gives its V. `outside` 0 picks one of the
+ * row's own keys; 1 a key it must not read (a later token of its partial page, or a page its group
+ * neighbour lists and it does not): a form that masks wrong reads that key and differs. */
+static void attn_qsa_union_gqa8_case(const Plugin& pl) {
+    struct RowCase { const char* rn; bool i8; bool rot; };
+    static const RowCase kRows[] = {
+        { "attn_decode_ghq_h256_gqa8_bs4_bf16kv", false, true  },
+        { "attn_decode_ghq_h256_gqa8_bs4_i8",     true,  true  },
+        { "attn_decode_gq_h256_gqa8_bs4_bf16kv",  false, false },
+        { "attn_decode_gq_h256_gqa8_bs4_i8",      true,  false },
+    };
+    for (const RowCase& rc_ : kRows) {
+        const char* rn = rc_.rn;
+        const bool i8 = rc_.i8, rot = rc_.rot;
+        if (!sel(rn) && !sel("attn_qsa_union_gqa8")) continue;
+        const RadKernelInfo* r = find(pl, rn);
+        if (!r) { skip(rn, "row absent"); continue; }
+        /* rowb: a token's row of one KV head in bytes (K then V; int8 adds the two f16 scales) */
+        const int64_t nq = 16, nkv = 2, hd = 256, bs = 4, rowb = i8 ? 2 * hd + 4 : 4 * hd;
+        for (const int64_t NR : { 64, 300, 1000 }) {
+            const int64_t ctx = 3000;
+            const UselWork w = usel_work(NR, ctx, 0, (uint32_t)NR);
+            /* The cache: every (page, kv head, token) row bounded random; int8 codes with small f16
+             * scales. kf(): a key's K as the kernel reads it. */
+            std::vector<uint8_t> kv((size_t)(w.pages * nkv * bs * rowb));
+            for (size_t i = 0; i < kv.size(); i += (i8 ? 1 : 2)) {
+                const uint32_t x = st_mix32((uint32_t)i ^ 0x2468ace1u);
+                if (i8) kv[i] = (uint8_t)(int8_t)((int)(x % 255u) - 127);
+                else { const uint16_t b = h_to_bf16((((float)(x & 0xffffffu) / 16777215.0f) * 2.0f - 1.0f) * 1.5f);
+                       std::memcpy(&kv[i], &b, 2); }
+            }
+            auto rowp = [&](int64_t page, int64_t h, int64_t t) { return &kv[(size_t)(((page * nkv + h) * bs + t) * rowb)]; };
+            if (i8)
+                for (int64_t pg = 0; pg < w.pages; ++pg)
+                    for (int64_t h = 0; h < nkv; ++h)
+                        for (int64_t t = 0; t < bs; ++t) {
+                            const _Float16 ks = (_Float16)(0.012f), vs = (_Float16)(0.01f);
+                            std::memcpy(rowp(pg, h, t) + 2 * hd, &ks, 2);
+                            std::memcpy(rowp(pg, h, t) + 2 * hd + 2, &vs, 2);
+                        }
+            auto kf = [&](int64_t page, int64_t h, int64_t t, int64_t e) -> float {
+                const uint8_t* rp = rowp(page, h, t);
+                if (i8) { _Float16 sc; std::memcpy(&sc, rp + 2 * hd, 2); return (float)(int8_t)rp[e] * (float)sc; }
+                uint16_t b; std::memcpy(&b, rp + 2 * e, 2); return h_bf16(b);
+            };
+            for (int outside = 0; outside < 2; ++outside) {
+                std::vector<uint16_t> hq((size_t)(NR * nq * hd), 0), hqg((size_t)(NR * nq * 2 * hd));
+                for (size_t i = 0; i < hqg.size(); ++i) hqg[i] = st_rand_bf16((uint32_t)i ^ 0x13579bdfu);
+                for (int64_t row = 0; row < NR; ++row) {
+                    const int32_t used = w.used[(size_t)row];
+                    const int64_t n = (used + 3) / 4, last = used - 4 * (n - 1);
+                    const int32_t* tb = &w.table[(size_t)(row * w.W)];
+                    for (int64_t h = 0; h < nq; ++h) {
+                        const uint32_t rnd = st_mix32((uint32_t)(row * nq + h) ^ 0x5eed1234u);
+                        int64_t page = -1, slot = 0;
+                        if (used > 0 && !outside) {
+                            const int64_t k = (h % 3 == 0) ? used - 1 : (int64_t)(rnd % (uint32_t)used);
+                            page = tb[k / 4]; slot = k % 4;
+                        } else if (used > 0) {
+                            if (h % 2 == 0 && last < 4) { page = tb[n - 1]; slot = last; }
+                            else {
+                                const int64_t mate = (row ^ 1) < NR ? (row ^ 1) : row;
+                                const int64_t nm = (w.used[(size_t)mate] + 3) / 4;
+                                for (int64_t j = (int64_t)(rnd % 97u); j < nm && page < 0; ++j) {
+                                    const int32_t cand = w.table[(size_t)(mate * w.W + j)];
+                                    if (std::find(tb, tb + n, cand) == tb + n) page = cand;
+                                }
+                                slot = (int64_t)(rnd >> 8) % 4;
+                            }
+                        }
+                        for (int64_t e = 0; e < hd; ++e)
+                            hq[(size_t)((row * nq + h) * hd + e)] =
+                                page < 0 ? st_rand_bf16((uint32_t)((row * nq + h) * hd + e))
+                                         : h_to_bf16(kf(page, h / (nq / nkv), slot, e) * 3.3f);
+                    }
+                }
+                UselOut out[2];
+                for (int form = 0; form < 2; ++form) {        /* 0: pitch 513 (union), 1: 600 (per row) */
+                    const int64_t W = form ? 600 : w.W;
+                    std::vector<int32_t> tab((size_t)(NR * W), -1);
+                    for (int64_t row = 0; row < NR; ++row)
+                        std::copy(&w.table[(size_t)(row * w.W)], &w.table[(size_t)(row * w.W)] + w.W, &tab[(size_t)(row * W)]);
+                    const size_t ob = (size_t)(NR * nq * hd) * 2, q8b = (size_t)(NR * nq * hd);
+                    const size_t sb = (size_t)(NR * nq * (hd / 128)) * 4;
+                    void* d_q = dput(hq), *d_qg = dput(hqg), *d_c = dput(kv), *d_o = dalloc(ob);
+                    void* d_q8 = dalloc(q8b), *d_s = dalloc(sb);
+                    RadTensor gate = T((uint8_t*)d_qg + hd * 2, RAD_BF16, { NR, nq, hd });
+                    gate.stride[0] = nq * 2 * hd;
+                    gate.stride[1] = 2 * hd;
+                    std::vector<RadTensor> ts = { T(d_q, RAD_BF16, { NR, nq, hd }),
+                        i8 ? T(d_c, RAD_I8, { w.pages, nkv, bs, rowb }) : T(d_c, RAD_BF16, { w.pages, nkv, bs, 2 * hd }),
+                        TI32({ NR, W }, tab), TI32({ NR }, w.used), RadTensor{}, RadTensor{}, RadTensor{},
+                        T(d_o, RAD_BF16, { NR, nq * hd }), gate,
+                        T(d_q8, rot ? RAD_I8 : RAD_F8E4M3, { NR, nq * hd }),
+                        T(d_s, RAD_F32, { NR, nq * hd / 128 }) };
+                    std::vector<RadParam> ps = { PI("q_len", 1), PI("head_dim", hd), PI("gqa", nq / nkv),
+                        PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+                        PS("kv_dtype", i8 ? "i8" : "bf16"), PI("n_head", nq), PI("max_seqs", NR),
+                        PI("max_ctx", W * bs), PI("group", 128), PS("act", "sigmoid") };
+                    RadArgs a = make_args(ts, ps);
+                    if (r->scratch) {
+                        const int64_t need = r->scratch(&a);
+                        if (need > 0) {
+                            a.scratch = dalloc((size_t)need);
+                            a.scratch_bytes = need;
+                            const std::vector<uint8_t> ones((size_t)need, 0xff);
+                            st_memcpy(a.scratch, ones.data(), (size_t)need, hipMemcpyHostToDevice);
+                        }
+                    }
+                    out[form].rc = r->launch(&a, nullptr);
+                    if (st_stream_sync(nullptr) != hipSuccess) out[form].rc = -997;
+                    out[form].o.resize(ob); out[form].q.resize(q8b);
+                    st_memcpy(out[form].o.data(), d_o, ob, hipMemcpyDeviceToHost);
+                    st_memcpy(out[form].q.data(), d_q8, q8b, hipMemcpyDeviceToHost);
+                    dfree_all();
+                }
+                const std::string what = fmt("%s: the union form against the per-row form at %lld rows, "
+                                             "queries that single out a key %s", rn, (long long)NR,
+                                             outside ? "the row must not read" : "of the row's own");
+                if (out[0].rc != RAD_OK || out[1].rc != RAD_OK) {
+                    ok(what.c_str(), false, fmt("rc=%d, %d", out[0].rc, out[1].rc));
+                    continue;
+                }
+                double worst = 0.0;
+                int64_t live = 0, qdiff = 0;
+                for (int64_t rh = 0; rh < NR * nq; ++rh) {
+                    float top = 0.0f, dm = 0.0f;
+                    for (int64_t e = 0; e < hd; ++e) {
+                        uint16_t ua, ub;
+                        std::memcpy(&ua, &out[0].o[(size_t)(rh * hd + e) * 2], 2);
+                        std::memcpy(&ub, &out[1].o[(size_t)(rh * hd + e) * 2], 2);
+                        const float fa = h_bf16(ua), fb = h_bf16(ub);
+                        top = std::max(top, std::max(std::fabs(fa), std::fabs(fb)));
+                        dm = std::max(dm, std::fabs(fa - fb));
+                        live += ua != 0;
+                    }
+                    if (top > 0.0f) worst = std::max(worst, (double)dm / (double)top);
+                }
+                for (size_t i = 0; i < out[0].q.size(); ++i) {
+                    if (rot) {
+                        const int d = (int)(int8_t)out[0].q[i] - (int)(int8_t)out[1].q[i];
+                        qdiff += d > 1 || d < -1;
+                    } else {
+                        const float fa = h_e4m3(out[0].q[i]), fb = h_e4m3(out[1].q[i]);
+                        const float tol = std::max(8.0f, 0.15f * std::max(std::fabs(fa), std::fabs(fb)));
+                        qdiff += std::fabs(fa - fb) > tol;
+                    }
+                }
+                ok(what.c_str(), worst < 2e-2 && qdiff == 0 && live > 0,
+                   fmt("largest difference %.2e of its (row, head)'s magnitude; %lld %s codes off; "
+                       "%lld non-zero", worst, (long long)qdiff, rot ? "int8" : "E4M3", (long long)live));
+            }
+        }
+    }
+}
+
 /* The two forms on usel_sharp_q's queries, the plain row: any (row, head) whose outputs differ by
  * more than rounding has read a key it should not, or missed one. */
 static void usel_sharp_check(const Plugin& pl, const UselWork& w, const std::vector<uint16_t>& kv,
@@ -34577,6 +34740,7 @@ static void device_phase(const Plugin& pl) {
         attn_usel_case(pl, 300, 9000);
         attn_usel_case(pl, 300, 1500);
     }
+    attn_qsa_union_gqa8_case(pl);
     if (sel("attn_vit_h72_bf16")) {
         if (const RadKernelInfo* r = require_row(pl, "attn_vit_h72_bf16")) {
             const int64_t total = 64, heads = 4, hd = 72;

@@ -11,13 +11,16 @@
 //
 // gfx1151: both bands -- the split-KV decode leg comes from the generic body too. The bf16 and
 // int8 caches only (no fp8_v4 / k6_v4: Qwen4's plugin offers neither). The fused gate+quantise
-// rows beside their unfused pair (attn_paged_gate_quant, attn_paged_gate_had_quant). Not the QSA
-// union prefill form (G8_UNION): its row grouping is measured at gqa 12 only.
+// rows beside their unfused pair (attn_paged_gate_quant, attn_paged_gate_had_quant), and the QSA
+// prefill form over groups of query rows (G8_UNION, g8_union_launch) on both caches: seven rows a
+// group, 56 of the 64-row workgroup (eight rows' selections could outgrow its LDS hash).
 #define HALO_ATTN_GQA  8
 #define HALO_ATTN_H128 0
 #define HALO_ATTN_H64  0
 #define G8_BLOCK_SIZE  4
 #define G8_SYM_TAG     _bs4
 #define HALO_ATTN_GQ   1
+#define G8_UNION       1
+#define G8_UNION_R     7
 
 #include "halo_attn_paged_gqa8.hip"
