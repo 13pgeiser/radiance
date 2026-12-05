@@ -3993,3 +3993,22 @@ TEST(glm_plugin_declines_a_machine_with_only_another_familys_cards) {
     CHECK_EQ(check(root.c_str()), (int)RAD_OK);
     dlclose(h);
 }
+
+TEST(glm5next_probe_guards_enc_merge_overflow) {
+    const RadModelMeta empty{};
+    MetaKV ok(empty);
+    ok.set("vision_config.model_type", "glm5_next_vision")
+      .set("vision_config.spatial_merge_size", "2");
+    RadArchProbe p{};
+    CHECK_OK(glm5next::probe(ok.meta(), &p));
+    CHECK_EQ(p.enc_merge, 4);
+
+    for (const char* bad : { "3037000500", "9223372036854775807" }) {
+        MetaKV ov(empty);
+        ov.set("vision_config.model_type", "glm5_next_vision")
+          .set("vision_config.spatial_merge_size", bad);
+        RadArchProbe q{};
+        CHECK_OK(glm5next::probe(ov.meta(), &q));
+        CHECK_EQ(q.enc_merge, 0);
+    }
+}

@@ -2578,7 +2578,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     (void)dflash_probe(meta, out);
     if (Gemma4Vision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.pooling_kernel_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     return RAD_OK;
 }

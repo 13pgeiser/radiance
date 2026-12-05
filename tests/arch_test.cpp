@@ -15058,6 +15058,102 @@ TEST(the_probes_size_what_declare_needs) {
     }
 }
 
+/* Vision-capable Qwen probes report enc_merge = spatial_merge_size^2 when the tower is present
+ * (including alongside a drafter), 0 without a tower, and 0 rather than overflow on huge inputs.
+ * The existing Gemma 4 k * k sites apply the same overflow bound. */
+TEST(qwen_vision_probes_report_enc_merge_and_guard_overflow) {
+    using ProbeFn = int (*)(const RadModelMeta*, RadArchProbe*);
+    const ProbeFn qwen_probes[] = {
+        qwen4exp_fp8::probe,  qwen35_bf16::probe,  qwen35_fp8::probe,
+        qwen35moe_fp8::probe, qwen35_w8a8::probe,  qwen35moe_w8a8::probe,
+    };
+    const RadModelMeta empty{};
+    for (ProbeFn fn : qwen_probes) {
+        {   /* vision present: 2x2 -> 4, 3x3 -> 9 */
+            MetaKV mk(empty);
+            mk.set("vision_config.depth", "4").set("vision_config.spatial_merge_size", "2");
+            RadArchProbe p{};
+            CHECK_OK(fn(mk.meta(), &p));
+            CHECK_EQ(p.enc_merge, 4);
+
+            mk.set("vision_config.spatial_merge_size", "3");
+            RadArchProbe p3{};
+            CHECK_OK(fn(mk.meta(), &p3));
+            CHECK_EQ(p3.enc_merge, 9);
+        }
+        {   /* vision absent: stays 0 even if spatial_merge_size is set */
+            MetaKV mk(empty);
+            mk.set("vision_config.spatial_merge_size", "2");
+            RadArchProbe p{};
+            CHECK_OK(fn(mk.meta(), &p));
+            CHECK_EQ(p.enc_merge, 0);
+        }
+        {   /* vision + DFlash2 drafter: early return must not skip enc_merge */
+            MetaKV mk(empty);
+            mk.set("vision_config.depth", "4")
+              .set("vision_config.spatial_merge_size", "2")
+              .set("draft.architectures", "DFlash2")
+              .set("draft.dflash_config.block_size", "8");
+            RadArchProbe p{};
+            CHECK_OK(fn(mk.meta(), &p));
+            CHECK_EQ(p.draft_depth, 7);
+            CHECK_EQ(p.draft_depth_fixed, 1);
+            CHECK_EQ(p.enc_merge, 4);
+        }
+        {   /* non-positive and overflowing merge values stay 0 */
+            for (const char* bad : { "0", "-2", "3037000500", "9223372036854775807" }) {
+                MetaKV mk(empty);
+                mk.set("vision_config.depth", "4").set("vision_config.spatial_merge_size", bad);
+                RadArchProbe p{};
+                CHECK_OK(fn(mk.meta(), &p));
+                CHECK_EQ(p.enc_merge, 0);
+            }
+        }
+    }
+    {   /* vision + MTP drafter across qwen4exp and qwen35 (dense and MoE) */
+        MetaKV q4(empty);
+        q4.set("vision_config.depth", "4")
+          .set("vision_config.spatial_merge_size", "2")
+          .set("qwen4exp.mtp_num_hidden_layers", "1");
+        RadArchProbe p4{};
+        CHECK_OK(qwen4exp_fp8::probe(q4.meta(), &p4));
+        CHECK_EQ(p4.draft_depth, 3);
+        CHECK_EQ(p4.enc_merge, 4);
+
+        MetaKV q35(empty);
+        q35.set("vision_config.depth", "4")
+           .set("vision_config.spatial_merge_size", "2")
+           .set("qwen35.nextn_predict_layers", "1");
+        RadArchProbe pd{}, pm{};
+        CHECK_OK(qwen35_fp8::probe(q35.meta(), &pd));
+        CHECK_EQ(pd.draft_depth, 5);
+        CHECK_EQ(pd.enc_merge, 4);
+        CHECK_OK(qwen35moe_fp8::probe(q35.meta(), &pm));
+        CHECK_EQ(pm.draft_depth, 3);
+        CHECK_EQ(pm.enc_merge, 4);
+    }
+    {   /* Gemma 4 vision probes guard pooling_kernel_size^2 overflow */
+        const ProbeFn g4_probes[] = { gemma4_bf16::probe, gemma4::probe, embgemma2::probe };
+        for (ProbeFn fn : g4_probes) {
+            MetaKV ok(empty);
+            ok.set("vision_config.model_type", "gemma4_vision")
+              .set("vision_config.pooling_kernel_size", "3");
+            RadArchProbe p{};
+            CHECK_OK(fn(ok.meta(), &p));
+            CHECK_EQ(p.enc_merge, 9);
+
+            for (const char* bad : { "3037000500", "9223372036854775807" }) {
+                MetaKV ov(empty);
+                ov.set("vision_config.model_type", "gemma4_vision")
+                  .set("vision_config.pooling_kernel_size", bad);
+                RadArchProbe q{};
+                CHECK_OK(fn(ov.meta(), &q));
+                CHECK_EQ(q.enc_merge, 0);
+            }
+        }
+    }
+}
+
 /* ==================================================================== rad_arch.h's helpers */
 
 /* The vocabulary split, swept: every rank's slice starts where the previous ends, the slices sum
