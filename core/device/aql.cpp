@@ -1981,6 +1981,11 @@ int a_stream_create(RadStream* out, int high_priority) {
         return RAD_E_DEVICE;
     }
     s->mask = s->q->size - 1;
+    /* The queue may arrive with packets in it: a tool that intercepts queue creation can submit
+     * its own first (rocprofv3 counter collection and thread trace put a PM4 packet at index 0).
+     * Packets written from index 0 would then land in consumed slots and never run. */
+    s->wr = hsa_queue_load_write_index_relaxed(s->q);
+    s->rd = hsa_queue_load_read_index_scacquire(s->q);
     if (want_cp_profiler()) {
         hsa_amd_profiling_set_profiler_enabled(s->q, 1);
         s->profiler = true;
