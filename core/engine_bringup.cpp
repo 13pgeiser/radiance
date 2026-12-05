@@ -1114,7 +1114,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.calib_tokens   = calib_ ? calib_->n_tokens() : calib_tokens_;
     bc.gen_max_pixels = cfg_.image_gen_max_pixels;
     bc.gen_max_refs   = cfg_.image_gen_max_refs;
-    bc.state_dtype = cfg_.state_cache_dtype == "f16" ? RAD_F16 : 0;
+    bc.state_dtype = cfg_.state_cache_dtype == "f16sr" ? ((uint32_t)RAD_F16 | RAD_STATE_DTYPE_SR_BIT)
+                   : cfg_.state_cache_dtype == "f16"   ? (uint32_t)RAD_F16
+                   : 0u;
     bc.draft_coupling = cfg_.draft_coupling ? 1 : 0;
     bc.tp_wire_min_bytes = cfg_.tp_wire_min_kb * 1024;
     bc.expert_file_tier = cfg_.weights_disk_tier ? 1 : 0;
@@ -1402,16 +1404,22 @@ int Engine::declare() {
     }
     /* Likewise an f16 recurrent state: a plugin that does not say it declares one would keep f32
      * under a flag that promised half the state memory. */
-    if (cfg_.state_cache_dtype == "f16") {
+    if (cfg_.state_cache_dtype == "f16" || cfg_.state_cache_dtype == "f16sr") {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         if (!pb.state_f16_ok) {
-            RAD_ERR("--state-cache-dtype f16: the '%s' plugin does not declare its recurrent state "
-                    "at f16 for this model (f32 does)", plugins_.arch_plugin.c_str());
+            RAD_ERR("--state-cache-dtype %s: the '%s' plugin does not declare its recurrent state "
+                    "at f16 for this model (f32 does)",
+                    cfg_.state_cache_dtype.c_str(), plugins_.arch_plugin.c_str());
             return RAD_E_UNSUPPORTED;
         }
-        RAD_INFO("recurrent state cache: f16 (--state-cache-dtype), half the state memory; lossy, "
-                 "the generated text differs from f32");
+        if (cfg_.state_cache_dtype == "f16sr")
+            RAD_INFO("recurrent state cache: f16 with deterministic stochastic rounding "
+                     "(--state-cache-dtype f16sr), half the state memory; lossy, "
+                     "the generated text differs from f32");
+        else
+            RAD_INFO("recurrent state cache: f16 (--state-cache-dtype), half the state memory; lossy, "
+                     "the generated text differs from f32");
     }
     /* Resolved here, not at argument parsing: the plugin states its drafter's depth, and it is
      * selected only once the container is open. Every consumer of `n_spec` (buffer sizing, kernel

@@ -699,10 +699,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "DeepSeek-V4.1's compressed latent and index keys, exact",
                 parse_kv_cache_dtype, [](const Config& c) { return c.kv_cache_dtype; }),
         opt_str_enum("--state-cache-dtype", "T",
-                "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
+                "f32 (default) | f16 | f16sr -- the recurrent state cache (delta net):\n"
                 "f16 halves the state pool, its checkpoints and its traffic,\n"
-                "and is lossy; the qwen35 plugins serve it",
-                &Config::state_cache_dtype, { "f32", "f16" }, "f32 or f16"),
+                "and is lossy; f16sr adds deterministic Philox stochastic rounding\n"
+                "on f16 state stores to reduce long-horizon quantization drift;\n"
+                "the quantized qwen35 plugins serve both",
+                &Config::state_cache_dtype, { "f32", "f16", "f16sr" }, "f32, f16 or f16sr"),
         opt_int_z("--kv-resident", "N",
                 "stream the sparse attention group's KV from host memory,\n"
                 "                                    keeping N tokens of it in a VRAM ring (0, the default, is\n"

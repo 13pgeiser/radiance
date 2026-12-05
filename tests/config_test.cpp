@@ -1050,6 +1050,8 @@ TEST(the_state_cache_dtype_is_f32_or_f16) {
     Config c;
     CHECK_EQ(parse({ "--state-cache-dtype", "f16" }, &c), RAD_OK);
     CHECK_EQ(c.state_cache_dtype, std::string("f16"));
+    CHECK_EQ(parse({ "--state-cache-dtype", "f16sr" }, &c), RAD_OK);
+    CHECK_EQ(c.state_cache_dtype, std::string("f16sr"));
     CHECK_EQ(parse({ "--state-cache-dtype", "f32" }, &c), RAD_OK);
     CHECK_EQ(c.state_cache_dtype, std::string("f32"));
     CHECK_EQ(parse({ "--state-cache-dtype", "bf16" }, &c), RAD_E_INVAL);

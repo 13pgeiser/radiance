@@ -11,6 +11,7 @@
 #include "r3dh_fp8_wmma.h"
 #include "r3dh_gdn_conv_tap.h"
 #include "r3dh_q8.h"
+#include "rad_philox.h"
 
 #define RU_K   128
 #define RU_V   128
@@ -59,6 +60,27 @@ __device__ __forceinline__ void ru_store8(typename ru_state<SDT>::T* p, const fl
             *(q + 1) = *(const ru_f4*)(d + 4);
         }
     }
+}
+
+template <int NT, int SDT>
+__device__ __forceinline__ void ru_store8_sr(typename ru_state<SDT>::T* p, const float* d,
+                                             int sr, uint64_t sr_seed, uint32_t smix,
+                                             uint32_t hv, uint32_t row, uint32_t k_group)
+{
+    if constexpr (SDT) {
+        if (sr) {
+            uint16_t r[8];
+            rad_philox_u16x8(sr_seed, smix, hv, row, k_group, r);
+            typedef uint16_t ru_u16x8 __attribute__((ext_vector_type(8)));
+            ru_u16x8 t;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) t[e] = rad_f32_to_f16_sr(d[e], r[e]);
+            if (NT) __builtin_nontemporal_store(t, (ru_u16x8*)p);
+            else    *(ru_u16x8*)p = t;
+            return;
+        }
+    }
+    ru_store8<NT, SDT>(p, d);
 }
 
 __device__ __forceinline__ float ru_softplus(float x, float thr)
@@ -286,7 +308,7 @@ __device__ __forceinline__ void ru_conv_rewrite(unsigned short* sp, const unsign
   oq_pitch, long os_ld, const int* __restrict__ cu, const int* __restrict__ sidx, long        \
   sidx_stride, const int* __restrict__ naccept, const unsigned short* __restrict__ zg,        \
   long zg_pitch, const float* __restrict__ nw, float neps, int nact, int H, int Hg, float     \
-  scale, float sp_thr, const RuConv cv
+  scale, float sp_thr, const RuConv cv, int sr, uint64_t sr_seed, uint32_t sr_hoff
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG = 0, int SDT = 0,
           int CV = 0, bool TREE = false>
 __device__ __forceinline__ void ru_update_body(RU_PARAMS)
@@ -510,18 +532,67 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
     }
     // Publish the advanced anchor, then barrier: every replay read above must complete before the
-    // token loop overwrites the factor block with this step's factors.
+    // token loop overwrites the factor block with this step's factors. Read group 0 of the last
+    // replayed input factor only when SR is enabled, matching libref bit-for-bit with zero sr=0 cost.
+    uint32_t smix = 0u;
+    if constexpr (SDT) {
+      if (sr) {
+        if (nacc > 0) {
+          const ST* flast = fr + (size_t)(nacc - 1) * RU_FSTR;
+          smix = rad_gdn_sr_mix4((float)flast[4 * RU_K + RU_V],
+                                 (float)flast[4 * RU_K + RU_V + 1],
+                                 (float)flast[0], (float)flast[4 * RU_K], (uint32_t)nacc);
+        } else {
+          smix = rad_gdn_sr_mix4(0.0f, 0.0f, 0.0f, 0.0f, 0u);
+        }
+      }
+    }
+    const uint32_t gh = (uint32_t)hv + sr_hoff;
     const size_t rowoff = (size_t)hv * st_head + (size_t)row * RU_K + k0;
     ST* p  = state + (size_t)(RU_ANC_MARK ? sa2 : sa1) * st_slot + rowoff;
     ST* p0 = state + (size_t)sa0 * st_slot + rowoff;
     ST* p2 = state + (size_t)sa2 * st_slot + rowoff;
+    if constexpr (SDT) {
+      if (sr) {
+        typedef uint16_t ru_u16x8 __attribute__((ext_vector_type(8)));
 #pragma unroll
-    for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p + j, &h[j]);
-    if (dup_a && !RU_ANC_MARK) {
+        for (int j = 0; j < RU_HK; j += 8) {
+          uint16_t r[8];
+          rad_philox_u16x8(sr_seed, smix, gh, (uint32_t)row, (uint32_t)((k0 + j) >> 3), r);
+          ru_u16x8 t;
 #pragma unroll
-      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p0 + j, &h[j]);
+          for (int e = 0; e < 8; ++e) t[e] = rad_f32_to_f16_sr(h[j + e], r[e]);
+          if (NT) __builtin_nontemporal_store(t, (ru_u16x8*)(p + j));
+          else    *(ru_u16x8*)(p + j) = t;
+          if (dup_a && !RU_ANC_MARK) {
+            if (NT) {
+              __builtin_nontemporal_store(t, (ru_u16x8*)(p0 + j));
+              __builtin_nontemporal_store(t, (ru_u16x8*)(p2 + j));
+            } else {
+              *(ru_u16x8*)(p0 + j) = t;
+              *(ru_u16x8*)(p2 + j) = t;
+            }
+          }
+        }
+      } else {
 #pragma unroll
-      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p2 + j, &h[j]);
+        for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p + j, &h[j]);
+        if (dup_a && !RU_ANC_MARK) {
+#pragma unroll
+          for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p0 + j, &h[j]);
+#pragma unroll
+          for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p2 + j, &h[j]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p + j, &h[j]);
+      if (dup_a && !RU_ANC_MARK) {
+#pragma unroll
+        for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p0 + j, &h[j]);
+#pragma unroll
+        for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p2 + j, &h[j]);
+      }
     }
     ru_barrier<TREE>();
     // Stamp after the barrier: every thread read fb's marker at the top, and stamping earlier
@@ -1025,10 +1096,13 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       // `>= 0`, not `> 0`: a negative slot is padding and 0 is a real slot (a single-sequence
       // decode's only slot), as for the read above.
       if (so >= 0) {
+        const uint32_t smix = (SDT && sr) ? rad_gdn_sr_mix(ra, rb, (uint32_t)t + 1u) : 0u;
         ST* p = state + (size_t)so * st_slot + (size_t)hv * st_head
               + (size_t)row * RU_K + k0;
 #pragma unroll
-        for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p + j, &h[j]);
+        for (int j = 0; j < RU_HK; j += 8)
+          ru_store8_sr<NT, SDT>(p + j, &h[j], sr, sr_seed, smix, (uint32_t)hv + sr_hoff,
+                                (uint32_t)row, (uint32_t)((k0 + j) >> 3));
       }
     }
   }

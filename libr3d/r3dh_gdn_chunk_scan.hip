@@ -29,6 +29,7 @@
 #include "r3dh_common.h"
 #include "r3dh_gdn_args.h"
 #include "r3dh_gdn_wmma.h"
+#include "rad_philox.h"
 // Barriers are lds_barrier(): __syncthreads() fences all address spaces, so the barrier after the
 // global O store would wait on s_wait_storecnt_dscnt 0x0.
 //
@@ -167,7 +168,7 @@ __global__ __launch_bounds__(NTHR) void r3dh_gdn_chunk_scan_kernel(
     const typename cs_state<SDT>::T* __restrict__ h0, unsigned short* __restrict__ o,
     typename cs_state<SDT>::T* __restrict__ ht, const int* __restrict__ cu,
     const int* __restrict__ sidx, long sidx_stride, long st_slot, long st_head,
-    int H, int Hg, float scale)
+    int H, int Hg, float scale, int sr, uint64_t sr_seed, uint32_t sr_hoff)
 {
   __shared__ Smem s;
   const int bv = blockIdx.x, hv = blockIdx.y, nq = blockIdx.z;
@@ -566,15 +567,34 @@ __global__ __launch_bounds__(NTHR) void r3dh_gdn_chunk_scan_kernel(
     for (int u = 0; u < BV / NW; ++u)
       *(float4*)(p + (wu + NW * u) * KD + lane * 4) = *(const float4*)&F[wu + NW * u][lane * 4];
   } else {
+    const int slen = te - tb;
+    const uint32_t smix = sr
+        ? (slen > 0 ? rad_gdn_sr_mix(gcs[(size_t)(te - 1) * H + hv],
+                                     beta[(size_t)(te - 1) * H + hv], (uint32_t)slen)
+                    : rad_gdn_sr_mix(0.0f, 0.0f, 0u))
+        : 0u;
     const int r0 = tid >> 4, c = (tid & 15) * 8;
 #pragma unroll
     for (int u = 0; u < BV * 16 / NTHR; ++u) {
-      const float* d = &F[r0 + (NTHR / 16) * u][c];
+      const int row_l = r0 + (NTHR / 16) * u;
+      const float* d = &F[row_l][c];
       const float4 a = *(const float4*)d, b = *(const float4*)(d + 4);
-      union { uint4 w; _Float16 h[8]; } x;
-      x.h[0] = (_Float16)a.x; x.h[1] = (_Float16)a.y; x.h[2] = (_Float16)a.z; x.h[3] = (_Float16)a.w;
-      x.h[4] = (_Float16)b.x; x.h[5] = (_Float16)b.y; x.h[6] = (_Float16)b.z; x.h[7] = (_Float16)b.w;
-      *(uint4*)(p + (r0 + (NTHR / 16) * u) * KD + c) = x.w;
+      if (sr) {
+        uint16_t r[8];
+        rad_philox_u16x8(sr_seed, smix, (uint32_t)hv + sr_hoff, (uint32_t)(v0 + row_l),
+                         (uint32_t)(c >> 3), r);
+        union { uint4 w; uint16_t h[8]; } x;
+        x.h[0] = rad_f32_to_f16_sr(a.x, r[0]); x.h[1] = rad_f32_to_f16_sr(a.y, r[1]);
+        x.h[2] = rad_f32_to_f16_sr(a.z, r[2]); x.h[3] = rad_f32_to_f16_sr(a.w, r[3]);
+        x.h[4] = rad_f32_to_f16_sr(b.x, r[4]); x.h[5] = rad_f32_to_f16_sr(b.y, r[5]);
+        x.h[6] = rad_f32_to_f16_sr(b.z, r[6]); x.h[7] = rad_f32_to_f16_sr(b.w, r[7]);
+        *(uint4*)(p + row_l * KD + c) = x.w;
+      } else {
+        union { uint4 w; _Float16 h[8]; } x;
+        x.h[0] = (_Float16)a.x; x.h[1] = (_Float16)a.y; x.h[2] = (_Float16)a.z; x.h[3] = (_Float16)a.w;
+        x.h[4] = (_Float16)b.x; x.h[5] = (_Float16)b.y; x.h[6] = (_Float16)b.z; x.h[7] = (_Float16)b.w;
+        *(uint4*)(p + row_l * KD + c) = x.w;
+      }
     }
   }
 }
@@ -583,12 +603,13 @@ __global__ __launch_bounds__(NTHR) void r3dh_gdn_chunk_scan_kernel(
 // it the cache is indexed by row. `st_slot` and `st_head` are the cache strides in elements, which
 // may exceed H*V*K when a caller pads its slots (vLLM pads to the attention page size). Pass
 // sidx = null and strides 0 for the packed [N, H, V, K] layout.
-extern "C" int r3dh_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
+static int r3dh_gdn_chunk_scan_launch(
     const void* q, const void* k, const void* v, const void* A, const void* g,
     const void* beta, const void* h0, void* o, void* ht, const void* cu,
     const void* ssm_state_indices, long indices_stride, long state_slot_stride,
     long state_head_stride,
-    int N, int H, int Hg, int K, int V, int bt, float scale, int state_fp16, void* stream)
+    int N, int H, int Hg, int K, int V, int bt, float scale, int state_fp16,
+    int sr, uint64_t sr_seed, uint32_t sr_hoff, void* stream)
 {
   if (K != KD || V != VD || bt != BT) return -1;
   // hq = hv / (H / Hg) truncates: H not a multiple of Hg would silently map v heads to the wrong
@@ -604,7 +625,7 @@ extern "C" int r3dh_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
       (const unsigned short*)A, (const float*)g, (const float*)beta,                       \
       (const cs_state<SDTC>::T*)h0, (unsigned short*)o, (cs_state<SDTC>::T*)ht,            \
       (const int*)cu, (const int*)ssm_state_indices, (indices_stride > 0 ? indices_stride : 1),  \
-      st_slot, st_head, H, Hg, scale)
+      st_slot, st_head, H, Hg, scale, sr, sr_seed, sr_hoff)
 #define CS_PICK(SDTC)                                                                      \
   do { if (h0 && ht) CS_LAUNCH(SDTC, true, true);                                          \
        else if (h0)  CS_LAUNCH(SDTC, true, false);                                         \
@@ -614,6 +635,18 @@ extern "C" int r3dh_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
 #undef CS_PICK
 #undef CS_LAUNCH
   return (int)hipGetLastError();
+}
+
+extern "C" int r3dh_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
+    const void* q, const void* k, const void* v, const void* A, const void* g,
+    const void* beta, const void* h0, void* o, void* ht, const void* cu,
+    const void* ssm_state_indices, long indices_stride, long state_slot_stride,
+    long state_head_stride,
+    int N, int H, int Hg, int K, int V, int bt, float scale, int state_fp16, void* stream)
+{
+  return r3dh_gdn_chunk_scan_launch(q, k, v, A, g, beta, h0, o, ht, cu, ssm_state_indices,
+                                    indices_stride, state_slot_stride, state_head_stride,
+                                    N, H, Hg, K, V, bt, scale, state_fp16, 0, 0, 0, stream);
 }
 
 // Packed-layout entry point for the out-of-tree vLLM caller: one state per batch row,
@@ -713,12 +746,16 @@ extern "C" int r3dh_rad_gdn_chunk_scan(const RadArgs* a, RadStream s) {
 
     const float scale = (float)r3dh_getf(a, "scale", 1.0);
     const int state_fp16 = st_dt == RAD_F16;
+    const int sr = r3dh_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0;
+    const uint64_t sr_seed = (uint64_t)r3dh_geti_or(a, "sr_seed", 0);
+    const uint32_t sr_hoff = (uint32_t)r3dh_geti_or(a, "sr_head_offset", 0);
 
-    return R3DH_RAW(r3dh_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
+    return R3DH_RAW(r3dh_gdn_chunk_scan_launch(
         q->data, k->data, v->data, A->data, g->data, bt->data,
         h0 ? h0->data : nullptr, o->data, ht ? ht->data : nullptr, cu->data,
         sidx ? sidx->data : nullptr, sidx && sidx->rank >= 2 ? (long)sidx->stride[0] : 1,
         (long)st_slot, (long)st_head,
-        N, (int)H, (int)Hg, (int)K, (int)V, (int)bt_chunk, scale, state_fp16, s));
+        N, (int)H, (int)Hg, (int)K, (int)V, (int)bt_chunk, scale, state_fp16,
+        sr, sr_seed, sr_hoff, s));
 }
 

@@ -10535,20 +10535,37 @@ TEST(qwen35_fp8_gdn_state_is_f32_unless_the_deployment_asks_f16) {
     RadArchProbe pb{};
     CHECK_OK(qwen35_fp8::probe(mk.meta(), &pb));
     CHECK_EQ(pb.state_f16_ok, 1);
-    for (uint32_t want : { (uint32_t)0, (uint32_t)RAD_F16 }) {
+    for (uint32_t want : { (uint32_t)0, (uint32_t)RAD_F16,
+                           (uint32_t)(RAD_F16 | RAD_STATE_DTYPE_SR_BIT) }) {
         RadBuilder b;
         RadBuildCtx ctx = build_ctx();
         ctx.state_dtype = want;
         const int rc = stderr_of_rc([&] { return qwen35_fp8::declare(&b, mk.meta(), &ctx); });
         REQUIRE_EQ(rc, RAD_OK);
+        const bool is_f16 = rad_state_dtype_base(want) == RAD_F16;
+        const bool is_sr  = is_f16 && rad_state_dtype_sr(want);
         int n = 0;
         for (const RecKV& g : b.kv_groups)
             if (g.name == "kv_gdn_state") {
                 ++n;
-                CHECK_EQ(g.d.dtype, want == RAD_F16 ? RAD_F16 : RAD_F32);
+                CHECK_EQ(g.d.dtype, is_f16 ? RAD_F16 : RAD_F32);
             }
         CHECK_EQ(n, 1);
-        CHECK_EQ(noted(b, "GDN state cache f16"), want == RAD_F16);
+        CHECK_EQ(noted(b, "GDN state cache f16"), is_f16);
+        CHECK_EQ(noted(b, "GDN state cache f16sr"), is_sr);
+        int n_rec = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "gdn_recurrent_update" && o.op != "gdn_recurrent_update_tree" &&
+                o.op != "gdn_chunk_scan" && o.op != "gdn_conv_recurrent_update" &&
+                o.op != "gdn_conv_recurrent_update_had" &&
+                o.op != "gdn_conv_recurrent_update_tree" &&
+                o.op != "gdn_conv_recurrent_update_had_tree")
+                continue;
+            ++n_rec;
+            const RecParam* srp = param(&o, "stochastic_round");
+            CHECK_EQ(srp ? srp->ival : 0ll, is_sr ? 1ll : 0ll);
+        }
+        CHECK(n_rec > 0);
     }
 }
 

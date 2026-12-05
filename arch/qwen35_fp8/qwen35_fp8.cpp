@@ -538,8 +538,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #if QWEN35_BF16
     sd.dtype        = RAD_F32;
 #else
-    sd.dtype        = ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
-    if (sd.dtype == RAD_F16) rad_note(b, "GDN state cache f16 (--state-cache-dtype f16)");
+    sd.dtype        = rad_state_dtype_base(ctx->state_dtype) == RAD_F16 ? RAD_F16 : RAD_F32;
+    gc.state_sr     = (sd.dtype == RAD_F16) && rad_state_dtype_sr(ctx->state_dtype);
+    if (sd.dtype == RAD_F16)
+        rad_note(b, gc.state_sr ? "GDN state cache f16sr (--state-cache-dtype f16sr)"
+                                : "GDN state cache f16 (--state-cache-dtype f16)");
 #endif
     sd.n_head_kv    = gc.n_head_v;
     sd.state_dim[0] = gc.head_v;

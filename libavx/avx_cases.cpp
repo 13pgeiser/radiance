@@ -861,15 +861,43 @@ std::vector<Case> build_cases() {
     add("gdn_chunk_scan", { HI("M", 16), HI("head_k", 32), HI("head_v", 32), HI("chunk", 8),
                             HF("scale", 0.176), HI("state_fp16", 0),
                             HI("n_head_k", 2), HI("n_head_v", 2), HI("n_seq", 2) });
-    for (const char* op : { "gdn_recurrent_update", "gdn_recurrent_update_tree" })
+    add("gdn_chunk_scan", { HI("M", 16), HI("head_k", 32), HI("head_v", 32), HI("chunk", 8),
+                            HF("scale", 0.176), HI("state_fp16", 1), HI("stochastic_round", 1),
+                            HI("sr_seed", 7), HI("sr_head_offset", 3),
+                            HI("n_head_k", 2), HI("n_head_v", 2), HI("n_seq", 2) });
+    for (const char* op : { "gdn_recurrent_update", "gdn_recurrent_update_tree" }) {
         add(op, { HI("q_len", 2), HI("head_k", 32), HI("head_v", 32), HI("n_head_v", 2),
                   HF("scale", 0.176), HF("eps", 1e-6), HF("l2_eps", 1e-6), HF("softplus_thr", 20.0),
                   HS("act", "silu"), HI("state_fp16", 0), HI("n_head_k", 2), HI("n_seq", 2) });
-    for (const char* op : { "gdn_conv_recurrent_update", "gdn_conv_recurrent_update_tree" })
+        add(op, { HI("q_len", 2), HI("head_k", 32), HI("head_v", 32), HI("n_head_v", 2),
+                  HF("scale", 0.176), HF("eps", 1e-6), HF("l2_eps", 1e-6), HF("softplus_thr", 20.0),
+                  HS("act", "silu"), HI("state_fp16", 1), HI("stochastic_round", 1),
+                  HI("sr_seed", 7), HI("sr_head_offset", 3), HI("n_head_k", 2), HI("n_seq", 2) });
+    }
+    add("gdn_recurrent_update", { HI("q_len", 2), HI("head_k", 32), HI("head_v", 32), HI("n_head_v", 2),
+                                  HF("scale", 0.176), HF("eps", 1e-6), HF("l2_eps", 1e-6),
+                                  HF("softplus_thr", 20.0), HS("act", "silu"),
+                                  HS("state_form", "anchor"), HI("state_fp16", 1),
+                                  HI("stochastic_round", 1), HI("sr_seed", 7),
+                                  HI("sr_head_offset", 3), HI("n_head_k", 2), HI("n_seq", 2) });
+    for (const char* op : { "gdn_conv_recurrent_update", "gdn_conv_recurrent_update_tree" }) {
         add(op, { HI("q_len", 2), HI("head_k", 32), HI("head_v", 32), HI("conv_width", 4),
                   HI("n_head_v", 2), HF("scale", 0.176), HF("eps", 1e-6), HF("l2_eps", 1e-6),
                   HF("softplus_thr", 20.0), HS("act", "silu"), HI("state_fp16", 0),
                   HI("n_head_k", 2), HI("n_seq", 2) });
+        add(op, { HI("q_len", 2), HI("head_k", 32), HI("head_v", 32), HI("conv_width", 4),
+                  HI("n_head_v", 2), HF("scale", 0.176), HF("eps", 1e-6), HF("l2_eps", 1e-6),
+                  HF("softplus_thr", 20.0), HS("act", "silu"), HI("state_fp16", 1),
+                  HI("stochastic_round", 1), HI("sr_seed", 7), HI("sr_head_offset", 3),
+                  HI("n_head_k", 2), HI("n_seq", 2) });
+    }
+    add("gdn_conv_recurrent_update", { HI("q_len", 2), HI("head_k", 32), HI("head_v", 32),
+                                       HI("conv_width", 4), HI("n_head_v", 2),
+                                       HF("scale", 0.176), HF("eps", 1e-6), HF("l2_eps", 1e-6),
+                                       HF("softplus_thr", 20.0), HS("act", "silu"),
+                                       HS("state_form", "anchor"), HI("state_fp16", 1),
+                                       HI("stochastic_round", 1), HI("sr_seed", 7),
+                                       HI("sr_head_offset", 3), HI("n_head_k", 2), HI("n_seq", 2) });
     for (const char* act : { "silu", "sigmoid" })
         add("gdn_gated_rmsnorm", { HI("M", 12), HI("channels", 128), HF("eps", 1e-6),
                                    HS("act", act) });

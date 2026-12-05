@@ -70,9 +70,10 @@ void r3dh_gdn_recurrent_update_kernel(const unsigned short* __restrict__ q,
                                      long zg_pitch,
                                      const float* __restrict__ nw, float neps, int nact,
                                      int H, int Hg, float scale, float sp_thr,
-                                     const RuConv cv) {
+                                     const RuConv cv, int sr, uint64_t sr_seed,
+                                     uint32_t sr_hoff) {
     if (CH::on) r3dh_chain_wait();
-    ru_update_body<ABF16, NORM, VS, NT, ANC, STG, SDT, CV, false>(q, k, v, av, bv, ab_stride, A_log, dt_bias, state, st_slot, st_head, o, oq, os, oq_pitch, os_ld, cu, sidx, sidx_stride, naccept, zg, zg_pitch, nw, neps, nact, H, Hg, scale, sp_thr, cv);
+    ru_update_body<ABF16, NORM, VS, NT, ANC, STG, SDT, CV, false>(q, k, v, av, bv, ab_stride, A_log, dt_bias, state, st_slot, st_head, o, oq, os, oq_pitch, os_ld, cu, sidx, sidx_stride, naccept, zg, zg_pitch, nw, neps, nact, H, Hg, scale, sp_thr, cv, sr, sr_seed, sr_hoff);
     if (CH::on) r3dh_chain_done();
 }
 
@@ -122,7 +123,7 @@ static int ru_update_launch(
     const void* ssm_state_indices, long indices_stride, const void* num_accepted,
     const void* z_gate, long z_pitch, const void* norm_weight, float norm_eps, int norm_act,
     int N, int H, int Hg, int K, int V, float scale, float softplus_thr, int state_fp16,
-    void* stream, int oq_i8, bool anc)
+    void* stream, int oq_i8, bool anc, int sr, uint64_t sr_seed, uint32_t sr_hoff)
 {
   if (K != RU_K || V != RU_V) return -1;
   if (H % Hg) return -2;
@@ -149,7 +150,7 @@ static int ru_update_launch(
                      (const int*)cu, (const int*)ssm_state_indices,                          \
                      indices_stride, (const int*)num_accepted,                                \
                      (const unsigned short*)z_gate, z_pitch, (const float*)norm_weight, norm_eps,      \
-                     norm_act, H, Hg, scale, softplus_thr, RuConv{})
+                     norm_act, H, Hg, scale, softplus_thr, RuConv{}, sr, sr_seed, sr_hoff)
 #define RU_PICKV(AB, NTC, ANCC, SDTC)                                                         \
   do { if (vs == 4)      RU_LAUNCH(AB, 0, 4, NTC, ANCC, 0, SDTC);                             \
        else if (vs == 2) RU_LAUNCH(AB, 0, 2, NTC, ANCC, 0, SDTC);                             \
@@ -214,7 +215,7 @@ extern "C" int r3dh_gdn_recurrent_update_k128_v128_bf16_fp32state(
                           state_slot_stride, state_head_stride, o, oq, os, oq_pitch, os_ld, cu,
                           ssm_state_indices, indices_stride, num_accepted, z_gate, z_pitch,
                           norm_weight, norm_eps, norm_act, N, H, Hg, K, V, scale, softplus_thr,
-                          state_fp16, stream, 0, ru_anchor());
+                          state_fp16, stream, 0, ru_anchor(), 0, 0, 0);
 }
 
 // ============================================================== the folded convolution
@@ -281,7 +282,8 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     long sidx_stride, const void* nacc, const void* z,
                                     long z_pitch, const void* nw, float neps, int nact, int N,
                                     int H, int Hg, float scale, float thr, int state_fp16,
-                                    RadStream stream, int oq_i8, bool anc, bool chain = false) {
+                                    RadStream stream, int oq_i8, bool anc, bool chain,
+                                    int sr, uint64_t sr_seed, uint32_t sr_hoff) {
   if (anc && sidx_stride < 6) return RAD_E_SHAPE;
   if (anc && sidx_stride * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
@@ -303,7 +305,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                      (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
                      (const int*)sidx, sidx_stride, (const int*)nacc,                          \
                      (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
-                     scale, thr, cv)
+                     scale, thr, cv, sr, sr_seed, sr_hoff)
 #define RC_PICKNT(ANCC, SDTC) \
   do { if (nt) RC_LAUNCH(1, ANCC, SDTC); else RC_LAUNCH(0, ANCC, SDTC); } while (0)
 #define RC_PICKANC(SDTC) \
@@ -427,7 +429,10 @@ extern "C" int r3dh_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
         nacc ? nacc->data : nullptr, z ? z->data : nullptr, (long)z_row,
         nw ? nw->data : nullptr,
         neps, nact, N, (int)H, (int)Hg, (int)K, (int)V, scale, thr, sfp16, s,
-        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0));
+        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0,
+        r3dh_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0,
+        (uint64_t)r3dh_geti_or(a, "sr_seed", 0),
+        (uint32_t)r3dh_geti_or(a, "sr_head_offset", 0)));
 }
 
 
@@ -541,5 +546,8 @@ extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
         os ? (long)r3dh_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0],
         nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
         (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
-        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0, r3dh_geti_or(a, "chain", 0) != 0);
+        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0, r3dh_geti_or(a, "chain", 0) != 0,
+        r3dh_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0,
+        (uint64_t)r3dh_geti_or(a, "sr_seed", 0),
+        (uint32_t)r3dh_geti_or(a, "sr_head_offset", 0));
 }

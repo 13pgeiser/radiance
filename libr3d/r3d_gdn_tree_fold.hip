@@ -63,7 +63,7 @@ void r3d_gdn_recurrent_update_kernel(RU_PARAMS)
   ru_update_body<ABF16, NORM, VS, NT, ANC, STG, SDT, CV, TREE>(
       q, k, v, av, bv, ab_stride, A_log, dt_bias, state, st_slot, st_head, o, oq, os, oq_pitch,
       os_ld, cu, sidx, sidx_stride, naccept, zg, zg_pitch, nw, neps, nact, H, Hg, scale, sp_thr,
-      cv);
+      cv, sr, sr_seed, sr_hoff);
   if (CH::on) r3dh_chain_done();
 }
 #undef RU_PARAMS
@@ -125,7 +125,9 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                                          const void* nacc, const void* z, long z_pitch,
                                          const void* nw, float neps, int nact, int N, int H,
                                          int Hg, float scale, float thr, int state_fp16,
-                                         RadStream stream, int oq_i8, bool chain) {
+                                         RadStream stream, int oq_i8, bool chain,
+                                         int sr, uint64_t sr_seed,
+                                         uint32_t sr_hoff) {
   if (sidx_stride < 6) return RAD_E_SHAPE;
   if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
@@ -140,7 +142,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                      (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
                      (const int*)sidx, sidx_stride, (const int*)nacc,                          \
                      (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
-                     scale, thr, cv)
+                     scale, thr, cv, sr, sr_seed, sr_hoff)
 #define RT_LAUNCH(NM, NTC, SDTC)                                                              \
   do { if (chain) RT_LAUNCH_CH(NM, NTC, SDTC, r4dchain);                                       \
        else       RT_LAUNCH_CH(NM, NTC, SDTC, HaloUnchained); } while (0)
@@ -308,7 +310,10 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
             nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
             (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
             wide ? 3 : had ? 2 : oq && oq->dtype == RAD_I8 ? 1 : 0,
-            r3dh_geti_or(a, "chain", 0) != 0);
+            r3dh_geti_or(a, "chain", 0) != 0,
+            r3dh_geti_or(a, "stochastic_round", 0) != 0 ? 1 : 0,
+            (uint64_t)r3dh_geti_or(a, "sr_seed", 0),
+            (uint32_t)r3dh_geti_or(a, "sr_head_offset", 0));
     }
     return R3DH_NO(RAD_E_UNSUPPORTED);
 }

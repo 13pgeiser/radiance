@@ -989,7 +989,7 @@ struct Config {
      * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
      * would always resolve to bf16 and only add another name. */
     std::string kv_cache_dtype = "bf16";
-    std::string state_cache_dtype = "f32";   /* --state-cache-dtype: f32 | f16 */
+    std::string state_cache_dtype = "f32";   /* --state-cache-dtype: f32 | f16 | f16sr */
     /* --kv-resident N: tokens of the sparse attention group's context its VRAM ring holds
      * (docs/KV-STREAMING.md). 0 is off; a ring that covers `max_seqs x max_ctx` streams nothing; a
      * ring below kStreamFloorTokens or one decode step's selection is raised to it. */

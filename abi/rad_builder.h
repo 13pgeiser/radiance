@@ -218,10 +218,13 @@ typedef struct RadBuildCtx {
     int      tp_attn_rows;
 
     /* ---- appended in ABI 27 (recurrent state at f16) */
-    /* RAD_F16 from --state-cache-dtype f16: the recurrent state caches (RAD_KV_LINEAR groups) are
-     * stored at f16 instead of the plugin's f32, which halves the state pool, its checkpoints and
-     * its traffic and changes the generated text. 0 (the zero-initialised default) is the
-     * plugin's own width. The engine sets it only for a plugin whose probe has
+    /* RAD_F16 from --state-cache-dtype f16, or (RAD_F16 | RAD_STATE_DTYPE_SR_BIT) from
+     * --state-cache-dtype f16sr: the recurrent state caches (RAD_KV_LINEAR groups) are stored at
+     * f16 instead of the plugin's f32, which halves the state pool, its checkpoints and its
+     * traffic and changes the generated text. When RAD_STATE_DTYPE_SR_BIT is set, plugins enable
+     * deterministic Philox stochastic rounding on f16 recurrent state writes. Plugins should read
+     * this field through rad_state_dtype_base() and rad_state_dtype_sr(). 0 (the zero-initialised
+     * default) is the plugin's own width. The engine sets it only for a plugin whose probe has
      * RadArchProbe::state_f16_ok and refuses the flag otherwise.
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
@@ -348,6 +351,19 @@ static inline int rad_build_slot(const RadBuildCtx* c) { return c->slot_base + c
  * does not draft by prompt lookup alone. */
 static inline int rad_ctx_draft_head(const RadBuildCtx* ctx) {
     return ctx && ctx->max_spec > 0 && !ctx->draft_head_off;
+}
+
+/* Flag bit carried in RadBuildCtx::state_dtype for --state-cache-dtype f16sr (deterministic
+ * Philox stochastic rounding on f16 recurrent state stores). Plain --state-cache-dtype f16
+ * leaves the bit clear so older plugins comparing `state_dtype == RAD_F16` stay unaffected. */
+#define RAD_STATE_DTYPE_SR_BIT 0x80000000u
+
+static inline uint32_t rad_state_dtype_base(uint32_t state_dtype) {
+    return state_dtype & ~RAD_STATE_DTYPE_SR_BIT;
+}
+
+static inline int rad_state_dtype_sr(uint32_t state_dtype) {
+    return (state_dtype & RAD_STATE_DTYPE_SR_BIT) != 0;
 }
 
 /* ================================================================== control vectors */

@@ -641,7 +641,8 @@ extern "C" int RAD_FUSE_FN(fuse_gdn_conv_recurrent_update)(const RadParam* p, in
          .mirror_opt(p, n_p, "n_head_v").mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "eps")
          .mirror_opt(p, n_p, "l2_eps").mirror_opt(p, n_p, "softplus_thr")
          .mirror_opt(p, n_p, "act").mirror_opt(p, n_p, "state_fp16")
-         .mirror_opt(p, n_p, "state_form");
+         .mirror_opt(p, n_p, "state_form").mirror_opt(p, n_p, "stochastic_round")
+         .mirror_opt(p, n_p, "sr_seed").mirror_opt(p, n_p, "sr_head_offset");
         /* q, k, v, a, b, A_log, dt_bias, state, state_idx, num_accepted, cu, z, norm_w, o, o_q,
          * o_scale */
         return s.wire({ RAD_FUSE_TMP(0), RAD_FUSE_TMP(1), RAD_FUSE_TMP(2), 5, 6, 7, 8, 9, 10, 11,
