@@ -2846,7 +2846,7 @@ std::string Fleet::reload() {
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals)
-        front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members);
+        front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members, false, v.balance);
     for (const VirtualEntry& v : fc_.virtuals)
         if (!std::any_of(nf.virtuals.begin(), nf.virtuals.end(),
                          [&](const VirtualEntry& w) { return w.name == v.name; }) &&
@@ -3542,7 +3542,7 @@ int Fleet::run() {
     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
      * too, and a virtual name of its own loads nothing until a request routes through it. */
     for (const VirtualEntry& v : fc_.virtuals)
-        front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members);
+        front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members, false, v.balance);
     front_.set_demand([this](const std::string& n) { demand(n); });
     /* The guarded routes wake models only for callers their own handlers would admit: the same
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */

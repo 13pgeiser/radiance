@@ -62,9 +62,9 @@ const Replaced kReplaced[] = {
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
 const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
-/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
- * (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards" };
+/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool, balance and
+ * cards (read_model_keys). */
+const char* const kModelFleetKeys[] = { "aliases", "pool", "balance", "priority", "pin", "ttl", "flex", "park", "cards" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
 
@@ -520,6 +520,9 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
             if (is_defaults && k == "pool")
                 return fail(it.node, "pool: names the models one virtual id routes among; it "
                                      "cannot be a default");
+            if (is_defaults && k == "balance")
+                return fail(it.node, "balance: belongs to a virtual id beside its pool:; it "
+                                     "cannot be a default");
             if (is_defaults && k == "cards")
                 return fail(it.node, "cards under defaults would pin every model; the top-level "
                                      "cards: names the cards the fleet uses");
@@ -560,8 +563,12 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
             }
             continue;
         }
+        if (o.key == "balance") {
+            if (int s = boolean(o, &v.balance); s < 0) return s;
+            continue;
+        }
         return fail(o.node, o.path + " belongs to a model; '" + ent.key + "' names a pool, so it "
-                                     "is a virtual id and takes only aliases: and pool:");
+                                     "is a virtual id and takes only aliases:, pool: and balance:");
     }
     if (v.members.empty())
         return fail(ent.node, ent.path + ": a pooled entry names no pool to route among");
@@ -595,6 +602,9 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         return RAD_OK;
     }
     if (k == "pin") return boolean(it, &e->pin);
+    if (k == "balance")
+        return fail(it.node, it.path + " shares a virtual id's requests among its pool:, and " +
+                                 e->name + " names no pool:");
     if (k == "cards") {
         e->cards.clear();
         if (scalar(it.node) && str(it.node.val()) == "all") return RAD_OK;
@@ -1052,7 +1062,11 @@ void print_reference(FILE* to) {
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
         "                                       goes to whichever listed model is resident;\n"
         "                                       when none is, the list is a preference order\n"
-        "                                       for what to load. Takes only aliases: beside it\n"
+        "                                       for what to load. Takes only aliases: and\n"
+        "                                       balance: beside it\n"
+        "    balance: true|false                with pool: the resident member with the fewest\n"
+        "                                       requests in flight answers, the earlier listed on\n"
+        "                                       a tie (false: the earliest resident one answers)\n"
         "    priority: N                        higher keeps VRAM and takes flex from lower\n"
         "    pin: true|false                    never leaves VRAM\n"
         "    cards: all | [N, ...]              the cards this model may be placed on (all)\n"

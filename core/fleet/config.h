@@ -92,13 +92,16 @@ struct Group {
 
 /* A virtual model id (docs/MULTIMODEL.md 8.5): a `models:` entry with `pool:` and no `model:`
  * file. It configures no engine -- requests that name it route to whichever pooled model is
- * resident, in pool order, and ask the first one failure is not holding to load when none is. The
+ * resident, in pool order (the least busy with `balance: true`), and ask the first one failure is not holding to load when none is. The
  * Front routes it (server/front.h add with members); the scheduler never loads, parks or evicts
  * it. */
 struct VirtualEntry {
     std::string              name;
     std::vector<std::string> aliases;
     std::vector<std::string> members;  /* the pool, in preference order: the front is preferred */
+    /* balance: true -- resident members share requests, the least busy answering (the front on a
+     * tie); false keeps the preference order for resident members too. */
+    bool                     balance = false;
 };
 
 struct FleetConfig {

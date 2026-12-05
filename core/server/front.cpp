@@ -261,7 +261,8 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 }
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, const std::vector<std::string>& members, bool cvec_names) {
+                bool required, const std::vector<std::string>& members, bool cvec_names,
+                bool balance) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -272,6 +273,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->wait_ms = wait_ms;
             p->required = required;
             p->members = members;
+            p->balance = balance;
             p->cvec_names = cvec_names;
             changed_.notify_all();
             return;
@@ -282,6 +284,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->wait_ms = wait_ms;
     e->required = required;
     e->members = members;
+    e->balance = balance;
     e->cvec_names = cvec_names;
     entries_.push_back(std::move(e));
 }
@@ -534,14 +537,25 @@ Front::Entry* Front::resolve(const std::string& model) {
 
 Front::Entry* Front::routed_locked(Entry* e) const {
     if (!e || e->members.empty()) return e;
+    /* The first open member in the list takes the request. With `balance`, open members share
+     * the load instead: the one with the fewest responses in flight takes it (quiet leases --
+     * dashboard reads, probes -- are not load), the earlier in the list on a tie, so an idle pool
+     * still answers from its front. lease() takes the lease under the same lock, so a burst
+     * spreads instead of every request reading the same count. */
+    Entry* open = nullptr;
     Entry* loading = nullptr;
     for (const std::string& m : e->members)
         for (auto& p : entries_) {
             if (p->removed || p->name != m) continue;
-            if (p->state == State::Open) return p.get();
+            if (p->state == State::Open &&
+                (!open ||
+                 (e->balance &&
+                  (p->leases - p->quiet_leases) < (open->leases - open->quiet_leases))))
+                open = p.get();
             if (!loading && p->state == State::Loading) loading = p.get();
             break;
         }
+    if (open) return open;
     if (loading) return loading;
     /* Nothing serves it yet: demand asks the first preference failure does not hold; when all
      * are within their retry window, name the first anyway, so the refusal can carry its

@@ -94,15 +94,17 @@ public:
      * `required` models must be open for /health to answer 200 (pinned and preloaded ones).
      * Non-empty `members` instead makes the name a virtual id (docs/MULTIMODEL.md §8.5): it
      * configures no engine and is never open, loaded or leased itself. Requests naming it route
-     * to whichever member is open, in the order listed; while none is, they join a member
-     * already loading, or ask the first member that failure is not holding to load, and wait,
+     * to whichever member is open, in the order listed -- or, with `balance`, to the open member
+     * with the fewest responses in flight, the earlier listed on a tie; while none is, they join
+     * a member already loading, or ask the first member that failure is not holding to load, and wait,
      * exactly as if that member had been named. Its card in /v1/models reports the member it
      * currently routes to. Members are looked up when a request routes, so they may be added
      * after the virtual name; the list may also clear again (a reload that turned the name back
      * into a model passes empty members), in the same lock hold as the registration.
      * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false);
+             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
+             bool balance = false);
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -240,6 +242,7 @@ private:
          * front is preferred). Empty members means an ordinary model. The entry keeps no
          * server, state or lease of its own -- routing reads the members. */
         std::vector<std::string> members;
+        bool                     balance = false;   /* virtual: open members share by load */
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */

@@ -552,6 +552,52 @@ TEST(a_virtual_id_follows_the_pool_preference_order) {
     CHECK(demanded.empty());
 }
 
+/* With balance, co-resident members share the load: a request goes to the open member with the
+ * fewest responses in flight, so a second copy of a model on another card takes requests while the
+ * first is busy; on a tie (an idle pool) the front of the pool still answers. */
+TEST(a_balanced_virtual_id_routes_to_its_least_busy_open_member) {
+    Fixture gpu0(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "embed-gpu0"; }});
+    Fixture gpu1(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "embed-gpu1"; }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    front.add("embed-gpu0", {}, 300, false);
+    front.add("embed-gpu1", {}, 300, false);
+    front.add("embed", {}, 300, false, {"embed-gpu0", "embed-gpu1"}, false, /*balance=*/true);
+    front.add("embed-ordered", {}, 300, false, {"embed-gpu0", "embed-gpu1"});
+    REQUIRE(lf.start());
+    front.attach("embed-gpu0", {}, gpu0.srv.get());
+    front.attach("embed-gpu1", {}, gpu1.srv.get());
+    auto answered_by = [&](httplib::Client& c) {
+        auto r = c.Post("/v1/completions", comp_body("embed"), "application/json");
+        return r && r->status == 200 ? json::parse(r->body, nullptr, false).value("model", "")
+                                     : std::string("(failed)");
+    };
+
+    /* Idle: the front of the pool answers. */
+    httplib::Client client = lf.client(10);
+    CHECK_EQ(answered_by(client), "embed-gpu0");
+
+    /* A request that never finishes holds gpu0 (its client gives up after a second): the next
+     * request goes to gpu1, which is idle. A pool without balance still routes to its front,
+     * busy or not (a virtual id's activity is the member it routes to). */
+    gpu0.sched.reply = "abcdefgh";
+    gpu0.sched.hang = true;
+    std::thread holder([&] {
+        httplib::Client c = lf.client(1);
+        (void)answered_by(c);
+    });
+    REQUIRE(eventually([&] { return front.activity("embed-gpu0").leases == 1; }));
+    CHECK_EQ(front.activity("embed").leases, 0);
+    CHECK_EQ(front.activity("embed-ordered").leases, 1);
+    CHECK_EQ(answered_by(client), "embed-gpu1");
+    holder.join();
+
+    /* Both idle again: back to the front. */
+    REQUIRE(eventually([&] { return front.activity("embed-gpu0").leases == 0; }));
+    gpu0.sched.hang = false;
+    CHECK_EQ(answered_by(client), "embed-gpu0");
+}
+
 /* A request that joined a member loading follows the handover: whichever member opens first
  * answers it (§8.5), and it is never left waiting on the one that lost the race. */
 TEST(a_request_joins_a_loading_member_and_follows_the_first_to_open) {
