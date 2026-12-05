@@ -102,7 +102,8 @@ public:
      * into a model passes empty members), in the same lock hold as the registration.
      * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false);
+             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
+             const std::string& declared_caps = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -113,7 +114,8 @@ public:
     void remove(const std::string& name);
     /* The model's aliases, wait, health requirement and slots change (hot reload). */
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, bool cvec_names = false);
+                bool required, bool cvec_names = false, const std::string& declared_caps = {},
+                bool reconfigured = false);
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -124,7 +126,7 @@ public:
     void set_metrics(std::function<std::string()> f) { fleet_metrics_ = std::move(f); }
 
     /* What the model does (Server::capabilities_json), from when it last opened: it stays known
-     * while the model is parked, when its server cannot be asked. Empty before its first load. */
+     * after unload. Before the first load, return any capabilities declared in the fleet file. */
     std::string capabilities(const std::string& name) const;
 
     /* The fleet is loading it. */
@@ -242,6 +244,8 @@ private:
         std::vector<std::string> members;
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
+        std::string              declared_caps;     /* capabilities configured before first load */
+        const std::string& card_caps() const { return caps.empty() ? declared_caps : caps; }
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;

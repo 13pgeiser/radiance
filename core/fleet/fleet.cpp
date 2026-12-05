@@ -2826,11 +2826,12 @@ std::string Fleet::reload() {
             /* Empty members: a name a reload turned back into a model loses its routing in the
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
-                       e.cfg.control_vector_slots > 0);
+                       e.cfg.control_vector_slots > 0, e.capabilities);
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
-        if (m->entry.args != e.args || m->entry.cards != e.cards) {
+        const bool reconfigured = m->entry.args != e.args || m->entry.cards != e.cards;
+        if (reconfigured) {
             if (!unload(*m, fc_.drain_timeout_ms, "its configuration changed"))
                 return "model " + m->entry.name + ": device fence prevents reconfiguration";
             RAD_INFO("model %s: reconfigured", e.name.c_str());
@@ -2842,7 +2843,7 @@ std::string Fleet::reload() {
             m->entry = e;
         }
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
-                      e.cfg.control_vector_slots > 0);
+                      e.cfg.control_vector_slots > 0, e.capabilities, reconfigured);
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals)
@@ -3536,7 +3537,7 @@ int Fleet::run() {
     for (const ModelEntry& e : fc_.models) {
         const bool required = e.pin || fc_.models.size() == 1;
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
-                   e.cfg.control_vector_slots > 0);
+                   e.cfg.control_vector_slots > 0, e.capabilities);
         if (required) preload.push_back(e.name);
     }
     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries

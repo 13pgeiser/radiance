@@ -73,6 +73,7 @@ struct ModelEntry {
      * fleet's. Not part of `args`: it decides where the engine runs, not how it is configured. */
     std::vector<int>         cards;
     int64_t                  ttl_ms   = 0;     /* idle time before parking; 0 = never */
+    std::string              capabilities;  /* cold model card, encoded as JSON */
     FlexSpec                 flex;
     ParkSpec                 park;
 

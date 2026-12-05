@@ -261,7 +261,8 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 }
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, const std::vector<std::string>& members, bool cvec_names) {
+                bool required, const std::vector<std::string>& members, bool cvec_names,
+                const std::string& declared_caps) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -271,8 +272,10 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->aliases = aliases;
             p->wait_ms = wait_ms;
             p->required = required;
+            if (p->members.empty() != members.empty()) p->caps.clear();
             p->members = members;
             p->cvec_names = cvec_names;
+            p->declared_caps = declared_caps;
             changed_.notify_all();
             return;
         }
@@ -283,11 +286,13 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->required = required;
     e->members = members;
     e->cvec_names = cvec_names;
+    e->declared_caps = declared_caps;
     entries_.push_back(std::move(e));
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
-                   int64_t wait_ms, bool required, bool cvec_names) {
+                   int64_t wait_ms, bool required, bool cvec_names,
+                   const std::string& declared_caps, bool reconfigured) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -295,6 +300,8 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->wait_ms = wait_ms;
             p->required = required;
             p->cvec_names = cvec_names;
+            p->declared_caps = declared_caps;
+            if (reconfigured) p->caps.clear();
         }
 }
 
@@ -415,7 +422,7 @@ std::string Front::capabilities(const std::string& name) const {
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             Entry* t = routed_locked(p.get());
-            return t ? t->caps : std::string();
+            return t ? t->card_caps() : std::string();
         }
     return std::string();
 }
@@ -1105,6 +1112,8 @@ HttpResponse Front::models(const HttpRequest& q) {
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
                              {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                if (rt && id.find(':') == std::string::npos && !rt->card_caps().empty())
+                    card["capabilities"] = json::parse(rt->card_caps());
                 if (isv) {
                     card["virtual"] = true;
                     if (rt) card["routes_to"] = rt->name;
@@ -1135,7 +1144,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes; };
+                 State st; bool virt = false; std::string routes, caps; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1148,10 +1157,13 @@ HttpResponse Front::models(const HttpRequest& q) {
                 if (Entry* t = routed_locked(p.get())) {
                     r.st = t->state;
                     r.routes = t->name;
+                    r.caps = t->card_caps();
                 } else
                     r.st = State::Cold;
             } else if (p->state == State::Open)
                 r.hold = lease_quiet(p.get());
+            else
+                r.caps = p->card_caps();
             rows.push_back(std::move(r));
         }
     }
@@ -1184,6 +1196,7 @@ HttpResponse Front::models(const HttpRequest& q) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
                 card["state"] = state_name(row.st);
+                if (!row.caps.empty()) card["capabilities"] = json::parse(row.caps);
                 if (row.virt) {
                     card["virtual"] = true;
                     if (!row.routes.empty()) card["routes_to"] = row.routes;

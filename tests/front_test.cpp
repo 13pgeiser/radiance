@@ -344,6 +344,46 @@ TEST(metrics_from_several_models_declare_each_family_once) {
 }
 
 
+TEST(model_cards_report_declared_and_learnt_capabilities_without_waking_models) {
+    Fixture model;
+    DemandLog demand;
+    LoopbackFront lf;
+    Front& front = lf.front;
+    demand.wire(front);
+    const json configured = {{"video_generation", true}, {"video_max_frames", 345}};
+    front.add("test-model", {"alias"}, 100, false, {}, false, configured.dump());
+    front.add("pool", {}, 100, false, {"test-model"});
+    front.add("unknown", {}, 100, false);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto check_cold = [&](const json& expected) {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list && list->status == 200);
+        const json data = json::parse(list->body)["data"];
+        for (const char* id : {"test-model", "alias", "pool"}) {
+            const json* card = find_card(data, id);
+            REQUIRE(card);
+            CHECK_EQ(card->value("state", ""), "cold");
+            CHECK(card->contains("capabilities") && (*card)["capabilities"] == expected);
+            const auto detail = client.Get(std::string("/v1/models/") + id);
+            REQUIRE(detail && detail->status == 200);
+            const json one = json::parse(detail->body);
+            CHECK(one.contains("capabilities") && one["capabilities"] == expected);
+        }
+        const json* unknown = find_card(data, "unknown");
+        REQUIRE(unknown);
+        CHECK(!unknown->contains("capabilities"));
+        CHECK(demand.empty());
+    };
+    check_cold(configured);
+    front.attach("test-model", {"alias"}, model.srv.get());
+    REQUIRE(front.detach("test-model", 100));
+    check_cold(json::parse(model.srv->capabilities_json()));
+    const json replacement = {{"embedding", true}};
+    front.update("test-model", {"alias"}, 100, false, false, replacement.dump(), true);
+    check_cold(replacement);
+}
+
 /* Exercise the public routes: both cards and collection reads retain the server while they
  * inspect it, but only a request for work changes its idle clock and use count. */
 TEST(model_discovery_does_not_restart_the_idle_clock) {
@@ -389,6 +429,54 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
     CHECK_EQ(after_work.uses, before.uses + 1);
     CHECK(after_work.last_used_ns >= before.last_used_ns);
     CHECK_EQ(after_work.leases, 0);
+}
+
+TEST(discovery_keeps_declared_limits_after_parking_and_unloading) {
+    FakeImageGen image;
+    image.inf.max_refs = 0;
+    image.inf.max_tokens = 768;
+    Fixture model(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "painter";
+        d.images = &image;
+    }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demands;
+    demands.wire(front);
+    front.add("painter", {}, 100, false);
+    front.add("gallery", {"gallery-alias"}, 100, false, {"painter"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    auto check = [&](const char* state, const json& expected) {
+        const auto listing = client.Get("/v1/models");
+        REQUIRE(listing && listing->status == 200);
+        const json data = json::parse(listing->body)["data"];
+        for (const char* id : {"painter", "gallery", "gallery-alias"}) {
+            const json* listed = find_card(data, id);
+            REQUIRE(listed);
+            CHECK_EQ(listed->value("state", ""), state);
+            const auto detail = client.Get(std::string("/v1/models/") + id);
+            REQUIRE(detail && detail->status == 200);
+            const json card = json::parse(detail->body);
+            for (const json* item : {listed, &card}) {
+                CHECK_EQ(item->contains("capabilities"), !expected.is_null());
+                if (!expected.is_null()) CHECK(item->at("capabilities") == expected);
+            }
+        }
+        CHECK(demands.empty());
+        CHECK_EQ(front.activity("painter").uses, 0);
+    };
+    check("cold", nullptr);
+    front.attach("painter", {}, model.srv.get());
+    const json caps = json::parse(model.srv->capabilities_json());
+    CHECK(caps.value("image_generation", false));
+    check("resident", caps);
+    REQUIRE(front.detach("painter", 0));
+    front.set_parked("painter", true);
+    check("parked", caps);
+    front.set_parked("painter", false);
+    check("cold", caps);
 }
 
 /* A virtual id (§8.5) is not a model: it routes to whichever member answers, refuses reads

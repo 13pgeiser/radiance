@@ -16,6 +16,7 @@
 #include "fleet/config.h"
 #include "fleet/policy.h"
 #include "plugin/registry.h"
+#include "util/json.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -59,6 +60,21 @@ TEST(one_model_is_an_engine_config) {
     CHECK_EQ(m.cfg.served_model_name, "qwen");
     CHECK_EQ(m.cfg.given.at("--tp"), "models.qwen.tp");
     CHECK_EQ(m.cfg.given.at("--served-model-name"), "models.qwen");
+}
+
+TEST(cold_card_capabilities_are_typed_and_specific_to_the_model) {
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload("models:\n  video:\n    model: /models/video.rad\n"
+                     "    capabilities:\n      video_generation: true\n"
+                     "      video_max_frames: 345\n      video_max_ref_videos: 0\n"
+                     "  unknown:\n    model: /models/unknown.rad\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    const Json caps = Json::parse(fc.models[0].capabilities);
+    CHECK(caps["video_generation"].is_boolean() && caps["video_generation"].get<bool>());
+    CHECK_EQ(caps["video_max_frames"].get<int64_t>(), 345);
+    CHECK_EQ(caps["video_max_ref_videos"].get<int64_t>(), 0);
+    CHECK(fc.models[1].capabilities.empty());
+    CHECK(refused("models: {a: {model: /a.rad, capabilities: true}}\n"));
 }
 
 TEST(server_and_memory_keys_reach_every_model) {

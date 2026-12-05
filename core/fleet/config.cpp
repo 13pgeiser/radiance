@@ -62,9 +62,10 @@ const Replaced kReplaced[] = {
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
 const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
-/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
- * (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards" };
+/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, capabilities,
+ * pool and cards (read_model_keys). */
+const char* const kModelFleetKeys[] = { "aliases", "capabilities", "pool", "priority", "pin",
+                                      "ttl", "flex", "park", "cards" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
 
@@ -517,6 +518,8 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
         const std::string& k = it.key;
         if (in(kModelFleetKeys, k)) {
             if (is_defaults && k == "aliases") return fail(it.node, "aliases name one model; they cannot be a default");
+            if (is_defaults && k == "capabilities")
+                return fail(it.node, "capabilities describe one model; they cannot be a default");
             if (is_defaults && k == "pool")
                 return fail(it.node, "pool: names the models one virtual id routes among; it "
                                      "cannot be a default");
@@ -586,6 +589,12 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
             if (!scalar(n) || null_val(n)) return fail(n, it.path + " entries are names");
             e->aliases.push_back(str(n.val()));
         }
+        return RAD_OK;
+    }
+    if (k == "capabilities") {
+        if (!it.node.is_map()) return fail(it.node, it.path + " takes a mapping of capability names");
+        const Json caps = to_json(it.node);
+        e->capabilities = caps.empty() ? std::string() : caps.dump();
         return RAD_OK;
     }
     if (k == "priority") {
@@ -1049,6 +1058,7 @@ void print_reference(FILE* to) {
         "\nmodels:\n"
         "  NAME:                                the model id requests name\n"
         "    aliases: [NAME, ...]               more ids for this model\n"
+        "    capabilities: {KEY: VALUE, ...}    what its card reports before it first opens\n"
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
         "                                       goes to whichever listed model is resident;\n"
         "                                       when none is, the list is a preference order\n"
