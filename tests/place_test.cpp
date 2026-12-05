@@ -1472,6 +1472,7 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     CHECK_EQ(m.stats().ssd_units, (uint64_t)(2 * L * 2));
     CHECK_EQ(m.stats().ssd_preads, (uint64_t)(2 * L * 3));
     rad_stream_sync(m.transfer_stream());
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -1748,6 +1749,7 @@ TEST(the_file_stager_reads_a_layer_with_the_counts_its_own_router_wrote) {
     CHECK_OK(wf.end_pass(s));
 
     rad_stream_sync(m.transfer_stream());
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -1877,6 +1879,7 @@ TEST(a_full_pool_gives_back_its_coldest_unit_and_the_stager_reads_it_again) {
 
     rad_stream_sync(m.transfer_stream());
     rad_stream_sync(s);
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -1990,6 +1993,7 @@ TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
 
     rad_stream_sync(m.transfer_stream());
     rad_stream_sync(s);
+    (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
 }
@@ -2060,6 +2064,7 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
     }
     for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) CHECK(!h.busy(u));
 
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -2133,7 +2138,10 @@ struct LoanRig {
         planned = resident_count(h, hf.plan);
         return RAD_OK;
     }
-    ~LoanRig() { if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); } }
+    ~LoanRig() {
+        (void)m.detach_compute();
+        if (compute) { rad_stream_sync(compute); rad_stream_destroy(compute); }
+    }
 
     /* One dispatch as the engine runs it: retire, the step's work, then the loan's fill. */
     int dispatch() {
@@ -2786,6 +2794,7 @@ TEST(mover_prefetches_staged_units_against_the_declared_order) {
     CHECK(m.stats().starved_slab >= 1);
     CHECK((int64_t)p.prefetch.size() > RAD_PLACE_STAGE_RING);
 
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -2870,6 +2879,7 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
             CHECK(m.residency()->lookup(w)->ptr == before[w]);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
     rad_event_destroy(done);
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -3023,6 +3033,7 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     CHECK(at_home(p1));
     /* The copies are the mover stream's, and the region is this test's. */
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -3144,6 +3155,7 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
     CHECK(ran_ahead);
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -3298,6 +3310,7 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     for (int l = 0; l < kL; ++l) CHECK(at_home(l));
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -4493,6 +4506,7 @@ TEST(a_cold_fill_spreads_the_loan_over_the_layers) {
     CHECK_EQ(after[0] + after[1] + after[2] + after[3], planned + (int)expect);
     CHECK(spread(after) <= 1);
     CHECK_OK(rad_stream_sync(compute));
+    (void)m.detach_compute();
     rad_stream_destroy(compute);
 }
 
@@ -4582,6 +4596,7 @@ TEST(a_mover_gives_back_every_event_and_device_byte) {
             }
             CHECK(m.stats().prefetched > 0);
             CHECK_OK(rad_stream_sync(compute));
+            (void)m.detach_compute();
             rad_stream_destroy(compute);
         }
         {

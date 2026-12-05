@@ -560,6 +560,16 @@ if(RAD_HIP_FOUND)
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endforeach()
+  # The mover's card tests again with the mover on the compute stream (RADIANCE_MOVER_SHARE=1)
+  # and with its copies on the DMA engine (dma): the mode is read once a process.
+  foreach(mode 1 dma)
+    add_test(NAME place_test_card_share_${mode} COMMAND place_test -perf_)
+    set_tests_properties(place_test_card_share_${mode} PROPERTIES
+      LABELS gpu
+      SKIP_RETURN_CODE 77
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_MOVER_SHARE=${mode}")
+  endforeach()
 endif()
 
 # glm_device_test holds the GLM plugin's fused device rows to libr4d's chains byte for byte on a
