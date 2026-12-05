@@ -609,6 +609,7 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
          * whole assistant turn, which opens with text already in the prompt. A lazy grammar's
          * root starts at its trigger (e.g. `<tool_call>`) and would fail on that prefix. */
         spec.prefix = sp.grammar_lazy ? std::string() : sp.grammar_prefix;
+        spec.program = sp.grammar_program;
         RAD_TRY(resolve_triggers(*vocab_, sp.grammar_triggers, &spec.trigger_words,
                                  &spec.trigger_tokens, err));
         RAD_TRY(grammar_create(spec, *vocab_, &st.grammar, err));
