@@ -598,15 +598,30 @@ int64_t PrefixCache::import_entries(const std::vector<int32_t>& tokens,
                                     const std::vector<MMContentKey>& mm,
                                     const std::vector<int64_t>& at,
                                     const std::vector<std::vector<int32_t>>& blocks) {
-    if (!enabled_ || at.empty() || at.size() != blocks.size()) return 0;
-    const int64_t n_chain = at.back() + 1;
-    if (n_chain * block_size_ > (int64_t)tokens.size()) return 0;
-    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_chain);
-    const uint64_t now = rad_mono_ns();
     auto give_back = [&](const std::vector<int32_t>& ids) {
+        if (!kv_) return;
         for (size_t k = 0; k < entry_groups_.size() && k < ids.size(); ++k)
             if (ids[k] >= 0) kv_->release_block(entry_groups_[k], ids[k]);
     };
+    auto give_back_all = [&]() {
+        for (const auto& ids : blocks) give_back(ids);
+    };
+    if (!enabled_ || block_size_ <= 0 || at.empty() || at.size() != blocks.size()) {
+        give_back_all();
+        return 0;
+    }
+    const int64_t max_entries = (int64_t)tokens.size() / block_size_;
+    int64_t max_b = -1;
+    for (int64_t b : at) {
+        if (b < 0 || b >= max_entries) {
+            give_back_all();
+            return 0;
+        }
+        if (b > max_b) max_b = b;
+    }
+    const int64_t n_chain = max_b + 1;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_chain);
+    const uint64_t now = rad_mono_ns();
     int64_t took = 0;
     std::vector<Entry*> made;
     made.reserve(at.size());

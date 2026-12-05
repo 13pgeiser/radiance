@@ -1882,10 +1882,12 @@ static bool want_cp_profiler() {
 
 void set_profiling_enabled(bool on) {
     g_cp_profiler.store(on, std::memory_order_release);
-    const bool en = want_cp_profiler();
     std::lock_guard<std::mutex> lk(G().streams_mu);
+    const bool en = want_cp_profiler();
     for (Stream* s : G().streams) {
-        if (s && s->q && s->profiler != en) {
+        if (!s || !s->q) continue;
+        std::lock_guard<Stream> qlk(*s);
+        if (s->profiler != en) {
             hsa_amd_profiling_set_profiler_enabled(s->q, en ? 1 : 0);
             s->profiler = en;
         }
@@ -1939,33 +1941,40 @@ int a_stream_create(RadStream* out, int high_priority) {
             if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
         }
         if (r) {
-            std::lock_guard<Stream> qlk(*r);
-            /* Every packet it held has completed (a_stream_destroy drained it), so its counters
-             * start over; its packet indices keep counting, as the queue's own do. A new id, so
-             * nothing recorded against the previous owner's id reaches this queue. */
-            r->agent_only = false;
-            r->epoch = 0;
-            r->last_sys_acq = -(int64_t)kQueuePackets;
-            r->chain_issued = 0;
-            r->chain_frontier = 0;
-            r->frontier_open = false;
-            r->prev_chained = false;
-            r->plain_inflight = false;
-            r->peer_inflight = false;
-            r->ride.handle = 0;
-            *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
-            _mm_sfence();
             {
-                std::lock_guard<std::mutex> lk(g_queue_slot_mu);
-                const uint32_t slot = r->id % kMaxQueues;
-                r->id = g_queue_gen[slot]++ * kMaxQueues + slot;
-                g_queue_id_at[slot].store(r->id, std::memory_order_release);
-                g_queue_by_id[slot].store(r->q, std::memory_order_release);
+                std::lock_guard<Stream> qlk(*r);
+                /* Every packet it held has completed (a_stream_destroy drained it), so its counters
+                 * start over; its packet indices keep counting, as the queue's own do. A new id, so
+                 * nothing recorded against the previous owner's id reaches this queue. */
+                r->agent_only = false;
+                r->epoch = 0;
+                r->last_sys_acq = -(int64_t)kQueuePackets;
+                r->chain_issued = 0;
+                r->chain_frontier = 0;
+                r->frontier_open = false;
+                r->prev_chained = false;
+                r->plain_inflight = false;
+                r->peer_inflight = false;
+                r->ride.handle = 0;
+                *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
+                _mm_sfence();
+                {
+                    std::lock_guard<std::mutex> lk(g_queue_slot_mu);
+                    const uint32_t slot = r->id % kMaxQueues;
+                    r->id = g_queue_gen[slot]++ * kMaxQueues + slot;
+                    g_queue_id_at[slot].store(r->id, std::memory_order_release);
+                    g_queue_by_id[slot].store(r->q, std::memory_order_release);
+                }
             }
-            const bool prof = want_cp_profiler();
-            if (r->profiler != prof) {
-                hsa_amd_profiling_set_profiler_enabled(r->q, prof ? 1 : 0);
-                r->profiler = prof;
+            {
+                /* Maintain lock order G().streams_mu -> *r against set_profiling_enabled(). */
+                std::lock_guard<std::mutex> slk(G().streams_mu);
+                std::lock_guard<Stream> qlk(*r);
+                const bool prof = want_cp_profiler();
+                if (r->profiler != prof) {
+                    hsa_amd_profiling_set_profiler_enabled(r->q, prof ? 1 : 0);
+                    r->profiler = prof;
+                }
             }
             *out = (RadStream)r;
             return RAD_OK;
@@ -2042,6 +2051,11 @@ int a_stream_create(RadStream* out, int high_priority) {
     g_queue_by_id[slot].store(s->q, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(G().streams_mu);
+        const bool prof = want_cp_profiler();
+        if (s->profiler != prof) {
+            hsa_amd_profiling_set_profiler_enabled(s->q, prof ? 1 : 0);
+            s->profiler = prof;
+        }
         G().streams.push_back(s.get());
     }
     *out = (RadStream)s.release();

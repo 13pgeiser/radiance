@@ -2368,6 +2368,25 @@ TEST(a_parcels_entries_become_cache_entries_the_lookup_hits) {
 
     CHECK_EQ(f.pc.evict_lru(8), 5ll);
     CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+
+    /* Early-return error paths in import_entries() must release all caller-reserved blocks instead
+     * of leaking them (mismatched sizes, negative entry index, out-of-range entry index). */
+    {
+        std::vector<int32_t> bad;
+        REQUIRE_EQ(f.kv.reserve_blocks(g, 2, &bad), 2ll);
+        CHECK_EQ(f.pc.import_entries(prompt, {}, { 0 }, { { bad[0] }, { bad[1] } }), 0ll);
+        CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+
+        bad.clear();
+        REQUIRE_EQ(f.kv.reserve_blocks(g, 1, &bad), 1ll);
+        CHECK_EQ(f.pc.import_entries(prompt, {}, { -1 }, { { bad[0] } }), 0ll);
+        CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+
+        bad.clear();
+        REQUIRE_EQ(f.kv.reserve_blocks(g, 1, &bad), 1ll);
+        CHECK_EQ(f.pc.import_entries(prompt, {}, { 100 }, { { bad[0] } }), 0ll);
+        CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+    }
 }
 
 /* What the decode end asks its cache before a handoff: how far a prompt's chain runs and how many

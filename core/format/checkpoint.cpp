@@ -4787,18 +4787,21 @@ int Checkpoint::raon_mhc_fuse() {
                 pz->shape != std::vector<int64_t>{ m, sn } ||
                 bp->shape != std::vector<int64_t>{ s } ||
                 bq->shape != std::vector<int64_t>{ s } ||
-                bz->shape != std::vector<int64_t>{ m })
+                bz->shape != std::vector<int64_t>{ m } ||
+                ap->numel() < 1 || aq->numel() < 1 || az->numel() < 1 || et->numel() < 1)
                 return RAD_E_SHAPE;
+            /* Materialize all three fused vectors before calling add() (which push_backs into
+             * tensors_ and may invalidate the raw SrcTensor* pointers above). */
             std::vector<float> fnv, base;
             fnv.reserve((size_t)(sel * sn));
             RAD_TRY(cat_f32({ pp, qp, pz }, fnv));
-            RAD_TRY(add(dst + "_fn.weight", { sel, sn }, std::move(fnv)));
             std::vector<float> sc(4, 0.f);
             const SrcTensor* scs[4] = { ap, aq, az, et };
             for (int i = 0; i < 4; ++i) RAD_TRY(piece_f32(*scs[i], 0, 1, &sc[i]));
-            RAD_TRY(add(dst + "_scale.weight", { 4 }, std::move(sc)));
             base.reserve((size_t)sel);
             RAD_TRY(cat_f32({ bp, bq, bz }, base));
+            RAD_TRY(add(dst + "_fn.weight", { sel, sn }, std::move(fnv)));
+            RAD_TRY(add(dst + "_scale.weight", { 4 }, std::move(sc)));
             RAD_TRY(add(dst + "_base.weight", { sel }, std::move(base)));
         }
     }

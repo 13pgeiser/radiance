@@ -184,7 +184,11 @@ struct SchedReq {
      * preemption skips the sequence until finish_export() reports the copy landed or fenced. */
     bool     exporting = false;
     bool     export_copy = false;
+    bool     export_snap_copy = false; /* final GPU snapshot copy queued in tier_tick() */
+    bool     export_busy() const { return export_copy || export_snap_copy; }
     uint32_t export_gen = 0;
+    uint32_t export_copy_gen = 0;      /* generation that owns export_copy */
+    uint32_t export_snap_gen = 0;      /* generation that owns export_snap_copy */
     int64_t  export_cursor = -1;     /* next entry index to stream out (-1 -> parcel.first_entry()) */
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
@@ -298,6 +302,12 @@ public:
      * by an in-flight copy until finish_export() lands (so a concurrent cancel defers freeing them
      * and preemption leaves the sequence alone). */
     bool begin_export_locked(uint64_t id, uint32_t gen, bool is_final = true);
+    /* Under hold(): pins a live exporting sequence's state/window slots before queuing its final
+     * GPU snapshot copy on ctx.stream() (cleared only when finish_export(..., is_final=true)
+     * lands or fences, independent of intermediate streaming chunk completions). */
+    bool begin_export_snap_locked(uint64_t id, uint32_t gen);
+    /* Release only the final snapshot pin (when an export aborts before begin_export_locked). */
+    void finish_export_snap(uint64_t id, uint32_t gen, bool fenced = true);
     void finish_export(uint64_t id, uint32_t gen, int status, bool fenced = true,
                        bool is_final = true);
     /* Requests waiting in that state, for the idle loop: it keeps turning while there are any. */
@@ -1113,7 +1123,8 @@ private:
     static void    init_draft_plan(StepPlan& p, int draft_pass, int tok_shift, int n_spec, size_t reserve);
     static StepEntry make_draft_entry(const Request* rq, uint64_t seq, int32_t slot, int32_t card,
                                       int32_t n_tokens, int32_t ctx_len);
-    bool preempt_back();                                      /* true: the victim published its prefix */
+    enum class PreemptResult { Skipped, Preempted, PreemptedPublished };
+    PreemptResult preempt_back();
     bool publish_prefix(SchedReq& s);
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
      * of every running prefill, and one block of headroom per runner. Admitting it against only

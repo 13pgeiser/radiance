@@ -1245,29 +1245,32 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     return RAD_OK;
 }
 
-/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). */
+/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). Uses host
+ * steady_clock around a warmed, synced copy so it works even with CP event profiling disabled. */
 static int64_t measure_mem_bw(int device) {
     const int64_t bytes = 256LL << 20;
     if (rad_dev_set(device) < 0) return 0;
     void* src = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
     void* dst = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
     RadStream s = 0;
-    RadEvent e0 = 0, e1 = 0;
     int64_t bw = 0;
-    if (src && dst && rad_stream_create(&s, 0) >= 0 && rad_event_create(&e0) >= 0 &&
-        rad_event_create(&e1) >= 0) {
+    if (src && dst && rad_stream_create(&s, 0) >= 0) {
         rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
         if (rad_stream_sync(s) >= 0) {
-            rad_event_record(e0, s);
-            rad_memcpy_async(dst, src, bytes, s);
-            rad_event_record(e1, s);
-            float ms = 0.f;
-            if (rad_event_sync(e1) >= 0 && rad_event_elapsed_ms(e0, e1, &ms) >= 0 && ms > 0.f)
-                bw = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
+            double best_s = 0.0;
+            for (int it = 0; it < 3; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (rad_memcpy_async(dst, src, bytes, s) < 0 || rad_stream_sync(s) < 0) {
+                    best_s = 0.0;
+                    break;
+                }
+                const double sec = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (sec > 0.0 && (best_s == 0.0 || sec < best_s)) best_s = sec;
+            }
+            if (best_s > 0.0) bw = (int64_t)(2.0 * (double)bytes / best_s);
         }
     }
-    if (e1) rad_event_destroy(e1);
-    if (e0) rad_event_destroy(e0);
     if (s) rad_stream_destroy(s);
     if (dst) rad_dev_free(dst, RAD_MEM_DEVICE);
     if (src) rad_dev_free(src, RAD_MEM_DEVICE);
@@ -5742,7 +5745,9 @@ int Engine::configure_kv() {
                     }
                     mix_s(cfg_.kv_cache_dtype);
                     mix_s(cfg_.state_cache_dtype);
-                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_, "");
+                    mix_s(cfg_.checkpoint_dtype);
+                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_,
+                                                           cfg_.rope_scaling.c_str());
                     mix_s(rope.type);
                     mix_d(rope.factor);
                     mix_d(rope.orig);
@@ -5761,6 +5766,8 @@ int Engine::configure_kv() {
                         for (const KVGroupPlan& p : ranks_[i]->kv.plans()) {
                             if (!p.stateful() && !p.win_snap) continue;
                             mix_i((int64_t)p.kind);
+                            mix_i((int64_t)p.dtype);
+                            mix_i((int64_t)p.ck_dtype);
                             mix_i(p.n_layers);
                             mix_i(p.conv_slots);
                             mix_i(p.bytes_per_state);

@@ -199,6 +199,23 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         for (size_t c = 0; c < plan.classes.size(); ++c)
             if (n_pool[c] > 0)
                 planned_pool += align_up(n_pool[c] * plan.classes[c].stride, RAD_ALIGN_UNIT);
+        /* Subtract pinned host buffers that init() allocates below for the file tier (stage_,
+         * windows_, zero_region_) so extra_pool never starves --weights-disk-tier. */
+        int64_t widest_ssd = 0;
+        for (const MoveUnit& mu : plan.units) {
+            if (mu.tier != Tier::SSD || mu.slab_class < 0 ||
+                (size_t)mu.slab_class >= plan.classes.size())
+                continue;
+            widest_ssd = std::max(widest_ssd, plan.classes[(size_t)mu.slab_class].stride);
+        }
+        const int64_t stage_stride = FileTier::direct_align(widest_ssd);
+        if (cfg.stage_slots > 0 && stage_stride > 0)
+            planned_pool += align_up((int64_t)cfg.stage_slots * stage_stride, RAD_ALIGN_UNIT);
+        if (plan.file_stage_vram > 0) {
+            planned_pool += align_up((int64_t)RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES,
+                                     RAD_ALIGN_UNIT);
+            planned_pool += align_up((int64_t)RAD_PLACE_FILE_ZERO_BYTES, RAD_ALIGN_UNIT);
+        }
         spare_host = std::max<int64_t>(0, budget_->host_pinned().avail() - planned_pool -
                                               RAD_ALIGN_UNIT);
     }

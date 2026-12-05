@@ -161,6 +161,7 @@ private:
     struct SlotMeta {
         int32_t in_flight_buf   = -1;
         int     active_restores = 0;   /* active acquire_restore()..finish_restore() holders */
+        bool    save_building   = false; /* between begin_save() and commit_save()/abort_save() */
         bool    doomed          = false;
         bool    write_failed    = false;
     };
