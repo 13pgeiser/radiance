@@ -745,34 +745,42 @@ int64_t PrefixCache::sweep_dead() {
                 ++ck_gone;
             }
         }
+        /* Blocks [resume, reach) are cached. When full-attention tail preservation is active and a
+         * valid checkpoint exists (resume > 0), keep [resume, reach) so a later hybrid hit reuses
+         * those full-attention blocks while replaying linear state from `resume`. */
         int64_t kept = reach;     /* blocks [0, kept) of the row are what is left of it */
-        for (int64_t b = reach; b > resume;) {
-            --b;
-            const BlockHash& h = row.chain[static_cast<size_t>(b)];
-            auto oit = owners.find(h);
-            if (oit != owners.end() && oit->second > 1) break;
-            auto it = map_.find(h);
-            if (it != map_.end()) {
-                Entry& e = it->second;
-                if (e.in_lru && (shared_with_live(e) || held_.count(h) > 0)) break;
-                if (e.in_lru) {
-                    lru_.erase(e.lru);
-                    e.in_lru = false;
-                    release_blocks(e);
+        if (resume < reach && !(preserve_tail_attn_ && resume > 0)) {
+            for (int64_t b = reach; b > resume;) {
+                --b;
+                const BlockHash& h = row.chain[static_cast<size_t>(b)];
+                auto oit = owners.find(h);
+                if (oit != owners.end() && oit->second > 1) break;
+                auto it = map_.find(h);
+                if (it != map_.end()) {
+                    Entry& e = it->second;
+                    if (e.in_lru && (shared_with_live(e) || held_.count(h) > 0)) break;
+                    if (e.in_lru) {
+                        lru_.erase(e.lru);
+                        e.in_lru = false;
+                        release_blocks(e);
+                    }
+                    tiers_->forget(h);
+                    map_.erase(it);
+                    kept = b;
+                    ++gone;
+                } else {
+                    kept = b;
                 }
-                tiers_->forget(h);
-                map_.erase(it);
-                kept = b;
-                ++gone;
-            } else {
-                kept = b;
             }
         }
-        /* Cut the row to what it can still resume from. Not when something live stopped the
-         * walk above it, nor to nothing: a row with no snapshot left still says, in the session
-         * view, that its conversation will restart. */
-        if (kept == resume && resume > 0 && resume < n)
+        /* Cut the row to what it can still reuse. Not when something live stopped the walk above
+         * it, nor to nothing: a row with no snapshot left still says, in the session view, that
+         * its conversation will restart. */
+        if (preserve_tail_attn_ && resume > 0) {
+            if (reach < n) tiers_->cut_session(row.id, reach, reach * block_size_);
+        } else if (kept == resume && resume > 0 && resume < n) {
             tiers_->cut_session(row.id, resume, resume * block_size_);
+        }
     }
     stats_.dead += gone;
     stats_.ckpt_dead += ck_gone;

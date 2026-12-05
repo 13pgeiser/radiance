@@ -1125,7 +1125,7 @@ bool KVManager::can_ever_fit(int64_t n_tokens) const {
 bool KVManager::can_grow(uint64_t id, int64_t n_tokens) const {
     const Seq* s = find(id);
     if (!s) return false;
-    if (n_tokens <= s->n_tokens) return true;
+    if (n_tokens <= 0) return true;
     for (size_t g = 0; g < plans_.size(); ++g) {
         const auto& p = plans_[g];
         if (p.paged()) {
@@ -1143,7 +1143,7 @@ bool KVManager::can_grow(uint64_t id, int64_t n_tokens) const {
             if (need < 0) need = 0;
             /* ensure() takes one copy-on-write block for a partially filled block; include it
              * here so the gate does not admit a sequence that then has to steal from another. */
-            if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+            if (n_tokens > s->n_tokens && s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
                 const int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size() &&
                     refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1)
@@ -1537,12 +1537,37 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
     if (waiting_for_fleet) *waiting_for_fleet = false;
     Seq* s = find(id);
     if (!s) return RAD_E_NOTFOUND;
-    if (n_tokens <= s->n_tokens) return RAD_OK;
-    if (keep_from < 0 || keep_from > s->n_tokens) keep_from = s->n_tokens;
+    if (n_tokens <= 0) return RAD_OK;
+    if (n_tokens <= s->n_tokens) {
+        /* A hybrid replay adopts full-attention prefix blocks past its linear resume position,
+         * so s->n_tokens may already exceed n_tokens while stateful groups still need state slots
+         * or non-cached paged groups (e.g. windows) still need blocks. Only skip when every group
+         * already satisfies n_tokens. */
+        bool need_any = false;
+        for (size_t g = 0; g < plans_.size(); ++g) {
+            const auto& p = plans_[g];
+            if (p.stateful() && s->state[g] < 0) { need_any = true; break; }
+            if (p.paged()) {
+                const int64_t first = s->first_block_pos[g] / p.block_size;
+                const int64_t want = s->win[g].set
+                    ? window_table_len(p, s->win[g], n_tokens) - first
+                    : ceil_div(n_tokens, p.block_size) - first;
+                if ((int64_t)s->blocks[g].size() < want) { need_any = true; break; }
+            }
+        }
+        if (!need_any) return RAD_OK;
+    }
 
     /* Pass 0: recycle what the window has slid past. It only frees, so it cannot fail, and the
-     * check below sees the freed blocks. */
-    recycle_window(s, keep_from);
+     * check below sees the freed blocks. When n_tokens <= s->n_tokens (hybrid replay with
+     * adopted full-attention blocks past the linear resume point), never recycle from s->n_tokens
+     * (which lies past the current replay chunk and would drop seeded window blocks). */
+    if (keep_from < 0) {
+        if (n_tokens > s->n_tokens) recycle_window(s, s->n_tokens);
+    } else {
+        const int64_t kf = std::min(keep_from, std::min(n_tokens, s->n_tokens));
+        recycle_window(s, kf);
+    }
 
     /* Pass 1: check every group before touching any, so a failure leaves the sequence as it
      * was. */
@@ -1558,7 +1583,7 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
             if (need[g] < 0) need[g] = 0;
             /* Copy-on-write: the partial block is the only one a write reaches; if it is shared,
              * it needs one extra block. */
-            if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+            if (n_tokens > s->n_tokens && s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
                 int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size()
                     && refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1) need[g] += 1;
@@ -1583,7 +1608,7 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
         const auto& p = plans_[g];
         if (p.paged()) {
             int64_t first = s->first_block_pos[g] / p.block_size;
-            if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+            if (n_tokens > s->n_tokens && s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
                 int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size()) {
                     int32_t old = s->blocks[g][(size_t)bi];
@@ -1612,7 +1637,7 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
             grab_state((int32_t)g, &s->state[g]);
         }
     }
-    s->n_tokens = n_tokens;
+    if (n_tokens > s->n_tokens) s->n_tokens = n_tokens;
     return RAD_OK;
 }
 

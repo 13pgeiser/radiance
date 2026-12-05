@@ -838,9 +838,15 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                 if (has_win)
                     kvgeom_.slots_ring((int)gi, gv.bt, gv.bt_n, first, (int64_t)e.ctx_len,
                                        e.n_tokens, win, g.h_slot + t);
-                else
+                else {
                     kvgeom_.slots((int)gi, gv.bt, gv.bt_n, first, (int64_t)e.ctx_len,
                                   e.n_tokens, g.h_slot + t);
+                    if (e.attn_cached > e.ctx_len && gi < 64 &&
+                        (e.attn_cached_mask & (uint64_t{1} << gi)) != 0) {
+                        const int32_t skip = std::min<int32_t>(e.n_tokens, e.attn_cached - e.ctx_len);
+                        std::fill(g.h_slot + t, g.h_slot + t + skip, -1);
+                    }
+                }
                 /* Restage relative to what the card holds (BtMirror). The same sequence in the
                  * same row keeps entries below the first changed one and below the end of both
                  * old and new tables, so a decode step stages nothing or one appended block. A

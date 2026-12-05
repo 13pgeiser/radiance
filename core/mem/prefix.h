@@ -386,6 +386,10 @@ public:
      * release(); trim and evict_lru still take them. Idempotent per request. */
     void hold(uint64_t req, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm);
     void release(uint64_t req);
+    /* When true (hybrid models preserving full-attention prefix KV past the deepest linear-state
+     * checkpoint), sweep_dead() keeps cached blocks [resume, reach) intact whenever a valid
+     * snapshot exists (resume > 0). */
+    void set_preserve_tail_attn(bool on) { preserve_tail_attn_ = on; }
     /* Start of a step's admissions. Snapshots the previous step's lookups handed out have been
      * read by its forward by now, and the ones it reserved have been saved into (the engine
      * issues the save before the next step is planned); until this call they keep their slots
@@ -563,6 +567,7 @@ private:
     std::vector<int32_t> per_;            /* blocks of groups_[i] an entry holds */
     std::vector<int32_t> entry_groups_;   /* the group of each of an entry's blocks */
     bool        has_linear_ = false;
+    bool        preserve_tail_attn_ = false;
 
     mutable std::unordered_map<BlockHash, Entry, BlockHashHash> map_;
     mutable std::list<BlockHash> lru_;    /* front = oldest; resident entries only */

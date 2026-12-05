@@ -1994,19 +1994,25 @@ TEST(a_prefix_hit_starts_the_request_at_the_last_usable_checkpoint) {
      * tokens without naming a snapshot would continue from whatever the slot last held. */
     CHECK_EQ(f.sch.plan().e[0].ckpt_restore, 3);
 
-    /* The hit is claimed, not merely counted: the sequence adopted the cache's 16 blocks, which
-     * cost the pool nothing since the cache already held them, then allocated only the 16 new
-     * blocks its 256-token chunk needs. An unadopted hit would attend to blocks it does not own. */
+    /* The hit is claimed, not merely counted: the sequence adopts ALL 19 cached full-attention
+     * blocks (304 tokens) -- including the 3 blocks (48 tokens) above the linear checkpoint -- so
+     * those blocks cost the pool nothing and only the 13 new blocks for [304, 512) are allocated.
+     * Replay tokens [256, 304) receive slot_mapping == -1 so shared CoW prefix blocks are never
+     * overwritten. */
     CHECK_EQ((int)f.kv.block_table(a, 0).size(), 32);
-    CHECK_EQ(f.kv.block_table(a, 0)[0], f.pc.seeded[0][0]);
-    CHECK_EQ(f.kv.free_blocks(0), free_before - 16);
+    for (int i = 0; i < 19; ++i)
+        CHECK_EQ(f.kv.block_table(a, 0)[(size_t)i], f.pc.seeded[0][(size_t)i]);
+    CHECK_EQ(f.kv.free_blocks(0), free_before - 13);
+    for (int t = 0; t < 48; ++t) CHECK_EQ(b->kv[0].slot_mapping[t], -1);
+    for (int t = 48; t < 256; ++t) CHECK(b->kv[0].slot_mapping[t] >= 0);
 
     SchedMetrics m = f.sch.metrics();
     CHECK_EQ(m.prompt_tokens, 1000);
     CHECK_EQ(m.attn_cached_tokens, 304);     /* what the block cache matched */
     CHECK_EQ(m.linear_cached_tokens, 256);   /* what was actually skipped */
+    CHECK_EQ(m.attn_preserved_replay_tokens, 48);
     CHECK_EQ(m.checkpoints_written, 1);
-    /* The checkpoint shortfall: the 48 cached tokens above the snapshot are computed again. */
+    /* The checkpoint shortfall: the 48 cached tokens above the snapshot are replayed on linear. */
     CHECK_EQ(m.hit_cut_tokens, 48);
     CHECK_EQ(m.hit_cut_no_snapshot, 0);
     CHECK_EQ(m.hit_cut_resumed_below, 0);    /* within an interval: a turn's ordinary tail */
@@ -2092,6 +2098,253 @@ TEST(a_hit_resuming_far_below_its_blocks_is_counted_as_cut) {
     CHECK_EQ(m.hit_cut_resumed_below, 1);
     CHECK_EQ(m.hit_cut_no_snapshot, 0);
     CHECK_EQ(m.hit_cut_tokens, 528);
+    CHECK_EQ(m.attn_preserved_replay_tokens, 528);
+}
+
+/* Multi-chunk linear replay between hybrid checkpoints preserves ALL adopted full-attention prefix
+ * KV blocks across every replay chunk: zero duplicate blocks are allocated while ctx_len <
+ * attn_cached, shared CoW blocks receive slot_mapping == -1 so they are never overwritten, and
+ * normal allocation/writes resume seamlessly once replay crosses attn_cached. */
+TEST(hybrid_multi_chunk_replay_preserves_full_attention_blocks_across_chunks) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    f.pc.seed(784);       /* 49 blocks */
+    f.pc.lin = 256;       /* checkpoint at 16 blocks; 33 blocks (528 tokens) preserved */
+    f.pc.src = 3;
+    const int64_t free_before = f.kv.free_blocks(0);
+
+    const uint64_t a = f.submit(1000, 8);
+
+    /* Chunk 1: [256, 512) -- completely inside preserved full-attention prefix [0, 784). */
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(b1->ctx_lens[0], 256);
+    CHECK_EQ(b1->n_tok, 256);
+    CHECK_EQ(f.kv.free_blocks(0), free_before);          /* 0 new blocks allocated! */
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 49);
+    for (int i = 0; i < 49; ++i)
+        CHECK_EQ(f.kv.block_table(a, 0)[(size_t)i], f.pc.seeded[0][(size_t)i]);
+    for (int t = 0; t < 256; ++t) CHECK_EQ(b1->kv[0].slot_mapping[t], -1);
+    CHECK(b1->kv[1].slot_mapping[0] >= 0);               /* linear state slot allocated */
+    f.commit_plain();
+
+    /* Chunk 2: [512, 768) -- still completely inside preserved full-attention prefix. */
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 != nullptr);
+    CHECK_EQ(b2->ctx_lens[0], 512);
+    CHECK_EQ(b2->n_tok, 256);
+    CHECK_EQ(f.kv.free_blocks(0), free_before);          /* still 0 new blocks! */
+    for (int t = 0; t < 256; ++t) CHECK_EQ(b2->kv[0].slot_mapping[t], -1);
+    f.commit_plain();
+
+    /* Chunk 3: [768, 960) -- crosses attn_cached=784 at offset 16 (aligned to quantum 64 for the
+     * tail checkpoint at 960); allocates only 11 new blocks for [784, 960)! */
+    const RadBatch* b3 = f.sch.step();
+    REQUIRE(b3 != nullptr);
+    CHECK_EQ(b3->ctx_lens[0], 768);
+    CHECK_EQ(b3->n_tok, 192);
+    CHECK_EQ(f.kv.free_blocks(0), free_before - 11);     /* only [784, 960) = 11 blocks */
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 60);
+    for (int t = 0; t < 16; ++t) CHECK_EQ(b3->kv[0].slot_mapping[t], -1);
+    for (int t = 16; t < 192; ++t) CHECK(b3->kv[0].slot_mapping[t] >= 0);
+    f.commit_plain();
+
+    /* Chunk 4: [960, 1000) -- prompt tail, past attn_cached=784; allocates 3 blocks. */
+    const RadBatch* b4 = f.sch.step();
+    REQUIRE(b4 != nullptr);
+    CHECK_EQ(b4->ctx_lens[0], 960);
+    CHECK_EQ(b4->n_tok, 40);
+    CHECK_EQ(f.kv.free_blocks(0), free_before - 14);     /* total 14 new blocks vs 47 without preservation */
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 63);
+    for (int t = 0; t < 40; ++t) CHECK(b4->kv[0].slot_mapping[t] >= 0);
+    f.commit_plain();
+
+    /* Decode step 1: [1000, 1001) -- normal decode writes valid slot. */
+    const RadBatch* b5 = f.sch.step();
+    REQUIRE(b5 != nullptr);
+    CHECK_EQ(b5->ctx_lens[0], 1000);
+    CHECK_EQ(b5->n_tok, 1);
+    CHECK(b5->kv[0].slot_mapping[0] >= 0);
+    f.commit_plain();
+
+    /* Metrics and clean refcount teardown on cancel. */
+    CHECK_EQ(f.sch.metrics().attn_preserved_replay_tokens, 528);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_EQ(f.kv.free_blocks(0), free_before);
+}
+
+/* On a hybrid model carrying BOTH a cached FULL group (group 0) and a non-cached WINDOW group
+ * (group 3, snapshotted at the checkpoint), replay between checkpoints skips KV writes ONLY for
+ * the adopted FULL group while still writing every token of the WINDOW group. */
+TEST(hybrid_windowed_model_preserves_full_attention_and_writes_window_during_replay) {
+    Fixture f;
+    f.build(4096, 64, 512, 4096, /*windowed=*/true);
+    const int32_t swa = 3;
+    f.prog.kv_groups[(size_t)swa].decl.window = 512;
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+    f.kv.snap = { swa };
+    f.pc.groups = { 0 };
+    CHECK_OK(f.start());
+    f.pc.seed(304);       /* 19 blocks in group 0; prompt=300 clamps attn_adopt to 288 (18 blks) */
+    f.pc.lin = 256;
+    f.pc.src = 3;
+    const int64_t free0_before = f.kv.free_blocks(0);
+
+    const uint64_t a = f.submit(300, 8);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->ctx_lens[0], 256);
+    CHECK_EQ(b->n_tok, 44);
+    /* Group 0 adopted 18 blocks (288 tokens) and allocated only 1 new block for [288, 300). */
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 19);
+    CHECK_EQ(f.kv.free_blocks(0), free0_before - 1);
+    CHECK((f.sch.plan().e[0].attn_cached_mask & (uint64_t{1} << 0)) != 0);
+    CHECK((f.sch.plan().e[0].attn_cached_mask & (uint64_t{1} << swa)) == 0);
+    for (int t = 0; t < 32; ++t) CHECK_EQ(b->kv[0].slot_mapping[t], -1);
+    for (int t = 32; t < 44; ++t) CHECK(b->kv[0].slot_mapping[t] >= 0);
+    /* Group 3 (WINDOW, not in cached_groups) writes ALL 44 tokens normally. */
+    for (int t = 0; t < 44; ++t) CHECK(b->kv[swa].slot_mapping[t] >= 0);
+    CHECK_EQ(f.sch.metrics().attn_preserved_replay_tokens, 32);
+    f.commit_plain();
+}
+
+/* Hybrid programs declaring a page-indexed KV writer (qsa_work / qsa_block_key / entry_store)
+ * cannot mask writes with slot_mapping = -1, so full-attention tail preservation past the linear
+ * checkpoint is automatically disabled to prevent in-place CoW block corruption. */
+TEST(hybrid_page_indexed_kv_writer_disables_full_attention_tail_preservation) {
+    Fixture f;
+    f.build();
+    OpInfo qsa{};
+    qsa.op = "qsa_work";
+    f.prog.ops.push_back(qsa);
+    CHECK_OK(f.start());
+    CHECK(!f.pc.preserve_tail_attn);
+    f.pc.seed(784);       /* 49 blocks */
+    f.pc.lin = 256;       /* checkpoint at 16 blocks */
+    f.pc.src = 3;
+    const int64_t free_before = f.kv.free_blocks(0);
+
+    const uint64_t a = f.submit(1000, 8);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(b1->ctx_lens[0], 256);
+    CHECK_EQ(b1->n_tok, 256);
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 32);
+    CHECK_EQ(f.kv.free_blocks(0), free_before - 16);
+    for (int t = 0; t < 256; ++t) CHECK(b1->kv[0].slot_mapping[t] >= 0);
+    CHECK_EQ(f.sch.metrics().attn_preserved_replay_tokens, 0);
+    f.commit_plain();
+}
+
+/* Under --prefix-resume exact, off-grid full-attention prefix KV past the linear checkpoint is
+ * NOT adopted so replay recomputes the exact cold-prefill chunk shapes bit-identically. */
+TEST(hybrid_exact_prefix_resume_does_not_preserve_off_grid_tail_attention) {
+    Fixture f;
+    f.build();
+    f.cfg.prefix_exact = true;
+    CHECK_OK(f.start());
+    CHECK(!f.pc.preserve_tail_attn);
+    f.pc.seed(784);       /* 49 blocks */
+    f.pc.lin = 256;       /* checkpoint at 16 blocks */
+    f.pc.src = 3;
+    const int64_t free_before = f.kv.free_blocks(0);
+
+    const uint64_t a = f.submit(1000, 8);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(b1->ctx_lens[0], 256);
+    CHECK_EQ(b1->n_tok, 256);
+    CHECK_EQ((int)f.kv.block_table(a, 0).size(), 32);
+    CHECK_EQ(f.kv.free_blocks(0), free_before - 16);
+    for (int t = 0; t < 256; ++t) CHECK(b1->kv[0].slot_mapping[t] >= 0);
+    CHECK_EQ(f.sch.metrics().attn_preserved_replay_tokens, 0);
+    f.commit_plain();
+}
+
+/* ADV_HIST preserves host-staged slot_mapping == -1 on the `aux` host-known lead rows (so shared
+ * CoW prefix blocks are never overwritten by a serial drafter history pass) while still rewriting
+ * verified rows j >= aux from block_tables. */
+TEST(adv_hist_preserves_host_staged_negative_slot_mapping_on_lead_rows) {
+    alignas(64) char slab[4096];
+    std::memset(slab, 0, sizeof(slab));
+
+    int32_t* tok   = reinterpret_cast<int32_t*>(slab + 0);
+    int32_t* pos   = reinterpret_cast<int32_t*>(slab + 64);
+    int32_t* ctx   = reinterpret_cast<int32_t*>(slab + 128);
+    int32_t* out   = reinterpret_cast<int32_t*>(slab + 192);
+    int32_t* sid   = reinterpret_cast<int32_t*>(slab + 256);
+    int32_t* cu    = reinterpret_cast<int32_t*>(slab + 320);
+    int32_t* qlen  = reinterpret_cast<int32_t*>(slab + 384);
+    int32_t* row   = reinterpret_cast<int32_t*>(slab + 448); /* 4 * pitch=1 */
+    int32_t* slots = reinterpret_cast<int32_t*>(slab + 512);
+    int32_t* used  = reinterpret_cast<int32_t*>(slab + 576);
+    int32_t* bt    = reinterpret_cast<int32_t*>(slab + 640);
+    int32_t* first = reinterpret_cast<int32_t*>(slab + 768);
+    AdvGroup* grp  = reinterpret_cast<AdvGroup*>(slab + 832);
+
+    tok[0] = 101; tok[1] = 102; tok[2] = 0; tok[3] = 0;
+    out[0] = 5;
+    sid[0] = 0;
+    cu[0]  = 0;
+    qlen[0] = 4;
+    row[0] = 1; /* dev flag */
+    row[1] = 0; /* rtok */
+    row[2] = 0; /* rout */
+    row[3] = 2; /* aux = 2 host-known lead rows */
+    slots[0] = -1;
+    slots[1] = -1;
+    slots[2] = 999;
+    slots[3] = 999;
+    bt[0] = 7;  /* block 0 -> positions [0, 16) */
+    bt[1] = 11; /* block 1 -> positions [16, 32) */
+    first[0] = 0;
+
+    grp[0].block_size = 16;
+    grp[0].paged = 1;
+    grp[0].pitch = 4;
+    grp[0].slot_off = 512;
+    grp[0].used_off = 576;
+    grp[0].bt_off = 640;
+    grp[0].first_off = 768;
+    grp[0].ring = 0;
+
+    StepSlot st{};
+    st.head = 17; /* base = 17 - 1 - 2 = 14; last = 2 + 1 = 3 */
+    st.acc = 1;
+    const int32_t sampled[4] = { 201, 202, 203, 204 };
+
+    AdvanceArgs a{};
+    a.mode = ADV_HIST;
+    a.n_seq = 1;
+    a.n_groups = 1;
+    a.slab = slab;
+    a.tok_off = 0;
+    a.pos_off = 64;
+    a.ctx_off = 128;
+    a.out_off = 192;
+    a.sid_off = 256;
+    a.cu_off = 320;
+    a.q_off = 384;
+    a.row_off = 448;
+    a.row_pitch = 1;
+    a.grp_off = 832;
+    a.st = &st;
+    a.src = sampled;
+    a.shared_kv = 0;
+
+    adv_row(a, 0);
+
+    CHECK_EQ(ctx[0], 14);
+    CHECK_EQ(used[0], 18);          /* base(14) + last(3) + 1 = 18 */
+    CHECK_EQ(slots[0], -1);         /* lead row 0 preserved */
+    CHECK_EQ(slots[1], -1);         /* lead row 1 preserved */
+    CHECK_EQ(slots[2], 11 * 16 + 0);/* pos 16 -> block 11, off 0 */
+    CHECK_EQ(slots[3], 11 * 16 + 1);/* pos 17 -> block 11, off 1 */
+    CHECK_EQ(pos[0], 14);
+    CHECK_EQ(pos[1], 15);
+    CHECK_EQ(pos[2], 16);
+    CHECK_EQ(pos[3], 17);
 }
 
 /* A restore that came back cut is counted once, by the admission it served: a request refused

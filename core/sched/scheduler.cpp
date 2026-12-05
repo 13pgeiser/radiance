@@ -118,6 +118,17 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     has_linear_state_ = false;
     for (const auto& g : kvgeom_.g) if (!g.paged) has_linear_state_ = true;
+    has_page_indexed_kv_writer_ = false;
+    for (const OpInfo& op : prog.ops) {
+        if (op.op == "qsa_work" || op.op == "qsa_block_key" || op.op == "entry_store" ||
+            op.op == "hca_compress" || op.op == "dsa_pool") {
+            has_page_indexed_kv_writer_ = true;
+            break;
+        }
+    }
+    if (cfg_.prefix_cache && pc_)
+        pc_->set_preserve_tail_attn(has_linear_state_ && geo_.checkpoints() && !geo_.exact &&
+                                    !has_page_indexed_kv_writer_);
 
     /* R-SWA: which groups carry runtime per-sequence windows, and the W they arm a sequence
      * with. Empty unless the engine declared one (KVManager::declare_runtime_window), so a model
@@ -672,6 +683,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.ckpt_src = -1;
     s.hit_attn = 0;
     s.hit_owed = false;
+    s.hit_cut = SchedReq::HitCut::None;
+    s.attn_cached = 0;
+    s.attn_cached_mask = 0;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
     s.restore_waited = false;
@@ -946,6 +960,8 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * up mid-answer is likely to ask for that prefix again. */
     if (publish) (void)publish_prefix(s);
 
+    s.attn_cached = 0;
+    s.attn_cached_mask = 0;
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     /* The control-vector slot may be written again once no request can reach a step: this one is
      * done with it. A step already issued keeps reading the block, and a write waits for the
@@ -1775,6 +1791,8 @@ bool Scheduler::preempt_back() {
     drop_card(s);
     r.n_computed = 0;
     r.n_cached = 0;
+    s.attn_cached = 0;
+    s.attn_cached_mask = 0;
     r.n_accepted = 0;
     r.state = ReqState::Preempted;
     s.preempted_us = mono_us();
@@ -1850,6 +1868,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (r.n_computed == 0) {
         s.ckpt_src = -1;
         s.hit_attn = 0;
+        s.attn_cached = 0;
+        s.attn_cached_mask = 0;
         s.hit_owed = true;
         s.hit_cut = SchedReq::HitCut::None;
     }
@@ -1966,20 +1986,54 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         /* Claim the cached blocks; otherwise the sequence would skip those tokens and attend to
          * blocks it does not own. adopt() takes a whole block multiple, which `reuse` is: a whole
          * number of blocks, or a checkpoint position (on the interval, or on a quantum boundary at
-         * a prompt's tail per plan_chunk), both block multiples by geometry.h. */
+         * a prompt's tail per plan_chunk), both block multiples by geometry.h.
+         *
+         * On a hybrid model whose prefix hit landed between linear-state checkpoints
+         * (`h.n_attn_tokens > reuse` with a valid checkpoint slot), preserve and adopt ALL valid
+         * full-attention prefix KV blocks up to `attn_adopt` instead of discarding them back to
+         * `reuse`. The linear layers still replay from `reuse`, while BatchBuilder sets
+         * `slot_mapping = -1` for adopted full-attention groups across `[reuse, attn_adopt)` so
+         * shared CoW prefix blocks are never overwritten and no duplicate blocks are allocated. */
+        int32_t attn_adopt = reuse;
+        uint64_t attn_mask = 0;
         if (reuse > 0) {
             const std::vector<int32_t>& cg = pc_->cached_groups();
+            if (has_linear_state_ && geo_.checkpoints() && !geo_.exact &&
+                !has_page_indexed_kv_writer_ && h.checkpoint_slot >= 0 &&
+                reuse == h.n_linear_tokens && h.n_attn_tokens > reuse && !r.embed &&
+                !cg.empty() && hit_blocks_.size() == cg.size()) {
+                int64_t entry_bs = 1;
+                int32_t max_blk_tok = std::min<int32_t>(h.n_attn_tokens, last);
+                for (size_t i = 0; i < cg.size(); ++i) {
+                    if (cg[i] < 0 || cg[i] >= 64 || (size_t)cg[i] >= kvgeom_.g.size()) {
+                        entry_bs = 0;
+                        break;
+                    }
+                    const int64_t bs = kvgeom_.g[(size_t)cg[i]].block_size;
+                    if (bs <= 0) { entry_bs = 0; break; }
+                    entry_bs = std::lcm(entry_bs, bs);
+                    const int64_t avail = (int64_t)hit_blocks_[i].size() * bs;
+                    if (avail < max_blk_tok) max_blk_tok = (int32_t)avail;
+                }
+                if (entry_bs > 0) {
+                    const int32_t aligned = (int32_t)((max_blk_tok / entry_bs) * entry_bs);
+                    if (aligned > reuse) attn_adopt = aligned;
+                }
+            }
             for (size_t i = 0; i < cg.size() && i < hit_blocks_.size(); ++i) {
-                int64_t nb = reuse / kvgeom_.g[(size_t)cg[i]].block_size;
+                int64_t nb = attn_adopt / kvgeom_.g[(size_t)cg[i]].block_size;
                 if ((int64_t)hit_blocks_[i].size() > nb) hit_blocks_[i].resize((size_t)nb);
-                if (kv_->adopt(r.id, cg[i], hit_blocks_[i], reuse) < 0) {
+                if (kv_->adopt(r.id, cg[i], hit_blocks_[i], attn_adopt) < 0) {
                     /* Return what earlier groups adopted, or the recompute would write its KV
                      * into the cache's own blocks. */
                     kv_->preempt(r.id);
                     reuse = 0;
+                    attn_adopt = 0;
+                    attn_mask = 0;
                     s.hit_cut = SchedReq::HitCut::Adopt;
                     break;
                 }
+                if (cg[i] >= 0 && cg[i] < 64) attn_mask |= (uint64_t{1} << cg[i]);
             }
             /* The windowed groups start at the floor of the window behind the hit, in fresh
              * blocks the entry's restore fills from the snapshot. */
@@ -1997,6 +2051,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                              (long long)nf);
                 kv_->preempt(r.id);
                 reuse = 0;
+                attn_adopt = 0;
+                attn_mask = 0;
                 s.hit_cut = SchedReq::HitCut::Adopt;
             }
         }
@@ -2014,6 +2070,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
 
         r.n_computed = reuse;
         r.n_cached = reuse;
+        s.attn_cached = (attn_adopt > reuse) ? attn_adopt : 0;
+        s.attn_cached_mask = (attn_adopt > reuse) ? attn_mask : 0;
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
         s.hit_attn = h.n_attn_tokens;
@@ -2047,7 +2105,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                            pc_->evict(kEvictBlocks) > 0) {}
                 };
                 drain();
-                if (!fresh_prefill_can_fit(s) && r.n_computed > 0) {
+                if (!fresh_prefill_can_fit(s) && (r.n_computed > 0 || s.attn_cached > 0)) {
                     undo_hit(s);
                     drain();
                 }
@@ -2057,7 +2115,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                     return RAD_E_NOMEM;
                 }
             } else {
-                if (s.ckpt_src >= 0) undo_hit(s);
+                if (s.ckpt_src >= 0 || s.attn_cached > r.n_computed) undo_hit(s);
                 if (cfg_.prefix_cache) pc_->hold(r);
                 room_wait_ = true;
                 return kAdmitWait;
@@ -2123,7 +2181,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * and reuse it for another sequence, so a later attempt would restore someone else's
          * recurrent state. Giving the hit back costs a lookup. An attention-only hit holds only
          * refcounted blocks and is kept. */
-        if (s.ckpt_src >= 0) undo_hit(s);
+        if (s.ckpt_src >= 0 || s.attn_cached > r.n_computed) undo_hit(s);
         /* What the restore brought back stays for the next attempt (IPrefixCache::hold). */
         if (cfg_.prefix_cache) pc_->hold(r);
         return rc;
@@ -2136,6 +2194,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             m_.attn_cached_tokens += s.hit_attn;
             m_.linear_cached_tokens += r.n_cached;
             if (s.hit_attn > r.n_cached) m_.hit_cut_tokens += s.hit_attn - r.n_cached;
+            if (s.attn_cached > r.n_cached)
+                m_.attn_preserved_replay_tokens += s.attn_cached - r.n_cached;
             if (s.restore_cut) ++m_.prefix_restore_cuts;
             switch (s.hit_cut) {
                 case SchedReq::HitCut::NoSnapshot: ++m_.hit_cut_no_snapshot; break;
@@ -2171,6 +2231,8 @@ void Scheduler::undo_hit(SchedReq& s) {
     r.n_cached = 0;
     s.ckpt_src = -1;
     s.hit_attn = 0;
+    s.attn_cached = 0;
+    s.attn_cached_mask = 0;
 }
 
 /* The cap a drafter refill puts on a prefix hit (draft_refill_): the hit ends one window before the
@@ -2245,12 +2307,37 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
         const CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr);
-        int64_t hit = h.n_attn_tokens;
-        if (geo_.checkpoints() && h.n_linear_tokens < hit) hit = h.n_linear_tokens;
-        if (geo_.exact && hit > 0) hit = geo_.grid_floor(hit);
+        int64_t reuse = h.n_attn_tokens;
+        if (geo_.checkpoints() && h.n_linear_tokens < reuse) reuse = h.n_linear_tokens;
         const int64_t last = target - 1;
-        if (hit > last) hit = last;
-        if (hit < 0) hit = 0;
+        if (reuse > last) reuse = last;
+        if (reuse < 0) reuse = 0;
+        if (geo_.exact && reuse > 0 &&
+            !(geo_.checkpoints() && h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens))
+            reuse = geo_.grid_floor(reuse);
+        if (reuse > 0 && has_linear_state_ && h.checkpoint_slot < 0) reuse = 0;
+        const bool win_hit = geo_.checkpoints() && kv_->has_window_snapshot() && reuse > 0 &&
+                             h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens;
+        if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) reuse = 0;
+        int64_t hit = reuse;
+        if (reuse > 0 && has_linear_state_ && geo_.checkpoints() && !geo_.exact &&
+            !has_page_indexed_kv_writer_ && h.checkpoint_slot >= 0 &&
+            reuse == h.n_linear_tokens && h.n_attn_tokens > reuse && !r.embed) {
+            const std::vector<int32_t>& cg = pc_->cached_groups();
+            int64_t entry_bs = 1;
+            for (int32_t g : cg) {
+                if (g < 0 || g >= 64 || (size_t)g >= kvgeom_.g.size()) { entry_bs = 0; break; }
+                const int64_t bs = kvgeom_.g[(size_t)g].block_size;
+                if (bs <= 0) { entry_bs = 0; break; }
+                entry_bs = std::lcm(entry_bs, bs);
+            }
+            if (!cg.empty() && entry_bs > 0) {
+                const int64_t prompt_last = std::max<int64_t>(0, (int64_t)r.prompt.size() - 1);
+                const int64_t cap_attn = std::min<int64_t>(h.n_attn_tokens, prompt_last);
+                const int64_t aligned = (cap_attn / entry_bs) * entry_bs;
+                if (aligned > hit) hit = aligned;
+            }
+        }
         if (!enough(hit)) return false;
     }
 
@@ -2756,6 +2843,8 @@ const RadBatch* Scheduler::step(int* status) {
          * sequence after this, and restoring it again on a later chunk would rewind it. */
         e.ckpt_restore = s.ckpt_src;
         s.ckpt_src = -1;
+        e.attn_cached = s.attn_cached;
+        e.attn_cached_mask = s.attn_cached_mask;
         /* The checkpoint is the state after the chunk's token at `ckpt`: its last, where the split
          * put the interval boundary there, or inside it for a window snapshot (plan_chunk). */
         if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
@@ -2925,6 +3014,8 @@ const RadBatch* Scheduler::step(int* status) {
              * restoring again on a later chunk would rewind the recurrence to the hit. */
             e.ckpt_restore = s.ckpt_src;
             s.ckpt_src = -1;
+            e.attn_cached = s.attn_cached;
+            e.attn_cached_mask = s.attn_cached_mask;
             if (s.pending_ckpt > 0)
                 reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
             s.entry = (int32_t)plan_.e.size();
@@ -4027,6 +4118,8 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         m.seq        = r.id;
         m.slot       = e.slot;
         m.card       = e.card;
+        m.attn_cached      = e.attn_cached;
+        m.attn_cached_mask = e.attn_cached_mask;
         m.hist_row   = (int32_t)(base + (hs - e.ctx_len));
         m.hist_n     = (int32_t)hist_n;
         /* The shared head's one row sits where the card's acceptance puts it; the host stages
@@ -4081,6 +4174,8 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
         const int32_t ctx_len = (int32_t)(round == 0 ? m.hist_pos
                                                      : m.base_pos + (serial_shared_ ? 0 : round - 1));
         StepEntry e = make_draft_entry(rq, m.seq, m.slot, m.card, round == 0 ? m.hist_n : 1, ctx_len);
+        e.attn_cached      = m.attn_cached;
+        e.attn_cached_mask = m.attn_cached_mask;
         e.conv_cursor    = 0;
         e.draft          = nullptr;
         e.n_draft        = 0;
@@ -4215,6 +4310,8 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         d.seq      = e.seq;
         d.slot     = e.slot;
         d.card     = e.card;
+        d.attn_cached      = e.attn_cached;
+        d.attn_cached_mask = e.attn_cached_mask;
         d.ctx_len  = e.ctx_len;
         d.n_tokens = e.n_tokens;
         d.n_spec   = e.produces_token && !e.is_prefill ? e.n_spec : 0;
@@ -4330,6 +4427,8 @@ const RadBatch* Scheduler::block_context(int step) {
          * and needs none: this pass reads no token ids and the builder stages it as padding. */
         if (!rq && !d.mirror) return nullptr;
         StepEntry e = make_draft_entry(rq, d.seq, d.slot, d.card, d.n_tokens, d.ctx_len);
+        e.attn_cached      = d.attn_cached;
+        e.attn_cached_mask = d.attn_cached_mask;
         /* A tree verify's rows are restaged on the card from its accepted path (ADV_CTXTREE):
          * only that path is context, each node at its committed position. Not a placeholder,
          * whose blocks may already be free. */

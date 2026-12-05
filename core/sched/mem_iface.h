@@ -201,6 +201,9 @@ struct IPrefixCache {
     }
     /* A step's admissions begin; the last step's lookup results have been consumed. */
     virtual void begin_step() {}
+    /* Tell the cache whether full-attention prefix blocks past the deepest linear-state
+     * checkpoint should be preserved by dead-tail sweeping. */
+    virtual void set_preserve_tail_attn(bool on) { (void)on; }
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
      * after restore(), so the restored chain is not moved out again before the next attempt. */
     virtual void hold(const Request&) {}
@@ -593,6 +596,7 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
+    void set_preserve_tail_attn(bool on) override { m->set_preserve_tail_attn(on); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id);
         m->hold(r.id, r.prompt, mm_);

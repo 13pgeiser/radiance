@@ -159,6 +159,10 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* Preserved full-attention prefix KV boundary (tokens) adopted past the linear checkpoint
+     * boundary, and the bitmask of KV groups adopted up to `attn_cached`. */
+    int32_t  attn_cached = 0;
+    uint64_t attn_cached_mask = 0;
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -670,6 +674,10 @@ private:
      * meta.n_layers; drafter layers bind from `base_layer` up) that the cache does not index and
      * no checkpoint slot carries? Unlike a drafter hole, recomputing the tail cannot repair it;
      * every hit is refused (admit_one). */
+    /* True when any declared op writes paged KV via block tables rather than slot_mapping
+     * (qsa_work / qsa_block_key / entry_store): those writers do not honor slot_mapping = -1,
+     * so full-attention prefix KV past a linear checkpoint cannot be preserved by masking slots. */
+    bool          has_page_indexed_kv_writer_ = false;
     bool          hit_holes_trunk_ = false;
     /* The end-of-generation ids, sorted and unique (set_eog), and a lookup in them. */
     std::vector<int32_t> eog_;
@@ -888,6 +896,8 @@ private:
         /* The furthest position round 1 can write at: the verify step's last position, reached
          * when every draft is accepted. The card knows the real one; this bounds it. */
         int64_t        base_pos = 0;
+        int32_t        attn_cached = 0;
+        uint64_t       attn_cached_mask = 0;
     };
     std::vector<SerialSeq> serial_;
     StepPlan            serial_plan_;
@@ -903,6 +913,8 @@ private:
         int32_t        ctx_len = 0;
         int32_t        n_tokens = 0;
         int32_t        n_spec = 0;        /* the trunk entry's drafts: a tree verify when > 0 */
+        int32_t        attn_cached = 0;
+        uint64_t       attn_cached_mask = 0;
         int64_t        base_pos = 0;      /* the anchor's position: the sequence's next one */
         bool           can_draft = false;
         /* On the card: the anchor's position is the card's, and `base_pos` the furthest it can

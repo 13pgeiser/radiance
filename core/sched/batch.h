@@ -39,6 +39,11 @@ struct StepEntry {
     /* Snapshot this entry resumes from, or -1. Set only on the first step after a prefix hit; the
      * adopted blocks cover attention only, so this is the sole carrier of the recurrent state. */
     int32_t ckpt_restore = -1;
+    /* Preserved full-attention prefix KV boundary (tokens) and bitmask of adopted KV groups whose
+     * slots in [ctx_len, attn_cached) skip KV-cache writes (slot_mapping = -1) during linear-only
+     * replay between hybrid checkpoints, leaving shared CoW prefix blocks untouched. */
+    int32_t  attn_cached = 0;
+    uint64_t attn_cached_mask = 0;
     const int32_t* draft = nullptr;   /* the drafter's proposal, appended after the committed tail */
     int32_t n_draft = 0;
     /* A tree drafter's proposal (rad_drafter_tree): draft_parent[j] is the parent of draft[j] as a

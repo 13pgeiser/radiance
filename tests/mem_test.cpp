@@ -9046,6 +9046,138 @@ TEST(a_restore_plan_follows_the_requests_slot_salt) {
     CHECK(b.restore_plan(via(6, 0x3333), 0).empty());
 }
 
+/* Hybrid linear-only replay: when full-attention blocks are adopted past the linear resume point
+ * (s->n_tokens == 384), ensure(id, 320, 256) and can_grow(id, 257) still allocate/check stateful
+ * slots without losing adopted blocks or shrinking s->n_tokens. */
+TEST(kv_ensure_after_larger_adopt_allocates_state_and_preserves_blocks) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
+    const std::vector<int32_t> toks = tok_run(101, 400);
+    publish(f, /*id=*/1, toks, 384);
+    f.kv.free_sequence(1);
+
+    std::vector<std::vector<int32_t>> hit;
+    const CacheHit ch = f.pc.lookup(toks, {}, &hit);
+    REQUIRE_EQ(ch.n_attn_tokens, 384);
+    REQUIRE_EQ((int)hit[0].size(), 24);
+
+    const int32_t g_full = f.pc.cached_groups()[0];
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.adopt(2, g_full, hit[0], 384));
+    int n_stateful = 0;
+    for (const auto& p : f.kv.plans())
+        if (p.stateful()) {
+            ++n_stateful;
+            CHECK_EQ(f.kv.state_slot(2, p.index), -1);
+        }
+    REQUIRE(n_stateful > 0);
+    const int64_t free_after_adopt = f.kv.free_blocks(g_full);
+
+    CHECK(f.kv.can_grow(2, 257));
+    CHECK_OK(f.kv.ensure(2, 320, 256));
+    /* Stateful groups received slots while 0 new full-attention blocks were allocated. */
+    for (const auto& p : f.kv.plans())
+        if (p.stateful()) CHECK(f.kv.state_slot(2, p.index) >= 0);
+    CHECK_EQ(f.kv.free_blocks(g_full), free_after_adopt);
+    REQUIRE_EQ((int)f.kv.block_table(2, g_full).size(), 24);
+    for (int i = 0; i < 24; ++i)
+        CHECK_EQ(f.kv.block_table(2, g_full)[(size_t)i], hit[0][(size_t)i]);
+
+    /* Growing past 384 allocates only the 1 new block for [384, 400). */
+    CHECK_OK(f.kv.ensure(2, 400, 320));
+    CHECK_EQ(f.kv.free_blocks(g_full), free_after_adopt - 1);
+    CHECK_EQ((int)f.kv.block_table(2, g_full).size(), 25);
+    f.kv.free_sequence(2);
+    CHECK_EQ(f.kv.free_blocks(g_full), free_after_adopt);
+
+    /* 0-token ensure / can_grow remain no-ops on stateful models even with 0 free state slots. */
+    {
+        CHECK_OK(f.kv.add_sequence(10));
+        CHECK_OK(f.kv.ensure(10, 0));
+        for (const auto& p : f.kv.plans())
+            if (p.stateful()) CHECK_EQ(f.kv.state_slot(10, p.index), -1);
+        CHECK(f.kv.can_grow(10, 0));
+        f.kv.free_sequence(10);
+    }
+
+    /* Fixed-window group with adopted full-attention blocks past n_tokens: 2-arg ensure(id, 512)
+     * (keep_from = -1) must NOT recycle seeded window blocks from s->n_tokens (1024). */
+    {
+        std::vector<KVGroupInfo> g = hybrid_groups(/*with_linear=*/true);
+        g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 6 }, 128)); /* group 3 */
+        Config cfg = small_config();
+        cfg.max_ctx = 2048;
+        cfg.max_seqs = 4;
+        Pools p;
+        CHECK_OK(configure_pools(p, cfg, 16 << 20));
+        KVManager kv;
+        CHECK_OK(kv.configure(g, cfg, p.kv()));
+
+        CHECK_OK(kv.add_sequence(1));
+        CHECK_OK(kv.ensure(1, 1024));
+        const std::vector<int32_t> full_blks = kv.block_table(1, G_FULL);
+        REQUIRE_EQ((int)full_blks.size(), 64);
+
+        CHECK_OK(kv.add_sequence(2));
+        CHECK_OK(kv.adopt(2, G_FULL, full_blks, 1024));
+        CHECK_OK(kv.seed_window(2, 256));
+        CHECK_EQ(kv.first_block_pos(2, 3), 128ll);
+        CHECK_EQ((int)kv.block_table(2, 3).size(), 8);
+
+        /* Default keep_from = -1: must NOT drop seeded blocks or rebase first_block_pos > 512. */
+        CHECK_OK(kv.ensure(2, 512));
+        CHECK(kv.first_block_pos(2, 3) <= 128ll);
+        CHECK((int)kv.block_table(2, 3).size() >= 24);
+        CHECK(kv.state_slot(2, G_GDN) >= 0);
+
+        /* Explicit keep_from = 256 clamps cleanly to min(keep_from, n_tokens, s->n_tokens). */
+        CHECK_OK(kv.add_sequence(3));
+        CHECK_OK(kv.adopt(3, G_FULL, full_blks, 1024));
+        CHECK_OK(kv.seed_window(3, 256));
+        CHECK_OK(kv.ensure(3, 512, 256));
+        CHECK_EQ(kv.first_block_pos(3, 3), 128ll);
+        CHECK_EQ((int)kv.block_table(3, 3).size(), 24);
+        kv.free_sequence(3);
+        kv.free_sequence(2);
+        kv.free_sequence(1);
+    }
+}
+
+/* Hybrid tail preservation in sweep_dead(): with set_preserve_tail_attn(true) and a valid
+ * checkpoint (resume > 0), sweep_dead() keeps cached blocks [resume, reach) intact when the tip
+ * past them is lost, while a snapshotless session (resume == 0) is still swept. */
+TEST(sweep_dead_preserves_tail_attention_when_checkpoint_exists) {
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    x.f.pc.set_preserve_tail_attn(true);
+    const auto prompt = tok_run(9300, 80);   /* 4 blocks (64 tokens) + tail */
+    publish(x.f, 1, prompt, 64);
+    const auto ch = chain_of(prompt);
+    ckpt_at(x.f, 1, ch, 16);                 /* checkpoint at block 1 (16 tokens) */
+    x.f.kv.free_sequence(1);
+
+    /* Evict tip block 3 (only 1 block) with no host copy -> reach = 3, resume = 1. */
+    CHECK_EQ(x.f.pc.evict_lru(1), 1);
+    CHECK_EQ(x.f.pc.sweep_dead(), 0);
+    const CacheHit h = x.f.pc.lookup(prompt, {});
+    CHECK_EQ(h.n_attn_tokens, 48);
+    CHECK_EQ(h.n_linear_tokens, 16);
+    CHECK(h.checkpoint_slot >= 0);
+
+    /* A snapshotless session (resume == 0) is still swept cleanly. */
+    {
+        TierFixture x2;
+        CHECK_OK(x2.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        x2.f.pc.set_preserve_tail_attn(true);
+        const auto prompt2 = tok_run(9400, 80);
+        publish(x2.f, 2, prompt2, 64);
+        x2.f.kv.free_sequence(2);
+        CHECK_EQ(x2.f.pc.evict_lru(1), 1);
+        CHECK(x2.f.pc.sweep_dead() >= 3);
+        const CacheHit h2 = x2.f.pc.lookup(prompt2, {});
+        CHECK_EQ(h2.n_attn_tokens, 0);
+    }
+}
+
 RAD_TEST_MAIN()
 
 /* A streamed-only op exists only when the architecture's capability table says it can stream AND

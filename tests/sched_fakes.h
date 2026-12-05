@@ -284,8 +284,8 @@ struct FakeKV : IKVManager {
     bool can_grow(uint64_t id, int64_t n) const override {
         auto it = seqs.find(id);
         if (it == seqs.end()) return false;
+        if (n <= 0) return true;
         const Seq& q = it->second;
-        if (n <= q.n) return true;
         for (size_t i = 0; i < gs.size(); ++i) {
             if (geom.g[i].paged) {
                 int64_t need = rows_for((int)i, n) - (int64_t)q.blocks[i].size();
@@ -462,6 +462,8 @@ struct FakePC : IPrefixCache {
         restores_whole.push_back(whole_only);
         return whole_only && decline_whole ? RestoreResult::Declined : restore_result;
     }
+    bool preserve_tail_attn = false;
+    void set_preserve_tail_attn(bool on) override { preserve_tail_attn = on; }
 
     mutable int64_t lookups = 0;
     /* Lookups that only probe (no blocks asked for) and carried a cap: the preempted-prefill gate's

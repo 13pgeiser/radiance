@@ -95,6 +95,9 @@ struct SchedMetricsCommon {
     int64_t hit_cut_tokens = 0;
     int64_t prefix_restore_cuts = 0;
     int64_t checkpoints_written = 0;
+    /* Full-attention prefix tokens whose cached blocks were preserved past the linear checkpoint
+     * boundary during hybrid replay (avoiding duplicate block allocation and KV-store writes). */
+    int64_t attn_preserved_replay_tokens = 0;
 
     /* Exact cumulative token counts. */
     int64_t prefill_tokens = 0;

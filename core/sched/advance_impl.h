@@ -62,7 +62,7 @@ RAD_ADV_FN int32_t adv_slot(const AdvanceArgs& a, const AdvGroup& e, int i, int3
  * row index, since siblings share a depth (ADV_TRUNK), and a context row the tree rejected stores
  * nowhere (-1, ADV_CTXTREE). */
 RAD_ADV_FN void adv_groups(const AdvanceArgs& a, int i, int32_t k, int32_t base, int32_t n,
-                           int32_t len = -1, const int32_t* at = nullptr) {
+                           int32_t len = -1, const int32_t* at = nullptr, int32_t slot_from = 0) {
     const AdvGroup* G = reinterpret_cast<const AdvGroup*>(a.slab + a.grp_off);
     const int32_t* pos = adv_i32(a, a.pos_off);
     for (int g = 0; g < a.n_groups; ++g) {
@@ -79,7 +79,8 @@ RAD_ADV_FN void adv_groups(const AdvanceArgs& a, int i, int32_t k, int32_t base,
         adv_i32(a, e.used_off)[i] = (int32_t)used;
         if (!e.paged) continue;
         int32_t* slot = adv_i32(a, e.slot_off);
-        for (int32_t j = 0; j < n; ++j) {
+        const int32_t j0 = slot_from > 0 ? slot_from : 0;
+        for (int32_t j = j0; j < n; ++j) {
             const int32_t p = at ? at[j] : pos[k + j];
             slot[k + j] = p >= 0 ? adv_slot(a, e, i, p) : -1;
         }
@@ -270,7 +271,9 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
          * this sequence (stale rounds, or another request's K and V). Earlier rows then count
          * lower than their positions, but nothing reads their output, and every row's K and V
          * still store at its own position's slot. */
-        adv_groups(a, i, k, base, n, last + 1);
+        /* Preserve host-staged slot_mapping for the `aux` host-known lead rows (including -1
+         * masks for shared CoW full-attention prefix blocks); only rewrite verified rows >= aux. */
+        adv_groups(a, i, k, base, n, last + 1, nullptr, aux);
         return;
     }
     case ADV_ROUND: {
