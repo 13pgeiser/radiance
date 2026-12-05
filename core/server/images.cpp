@@ -436,8 +436,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             r.images.push_back(std::move(f));
         }
         if (have_mask) {
-            if (info.refs_fit_output || info.vit_ref_area > 0)
-                return error_response(err_unsupported("mask", "masks are not supported for instruction edits"), req.peer);
+            if (!(info.cond_opts & RAD_GEN_COND_INPAINT))
+                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0
+                    ? "masks are not supported for instruction edits"
+                    : "this model does not support masked edits"), req.peer);
             std::string why;
             if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
                                       &r.mask, &why) < 0)
@@ -529,7 +531,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->scheduler = r.scheduler;
     g->seed = r.seed;
     g->previews = r.previews;
-    g->cond_opts = r.rebalance;
+    g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0);
     if (body.contains("ref_boost")) {
         if (!edit || !info.refs_fit_output)
             return error_response(err_unsupported("ref_boost", "this model has no reference boost"),

@@ -113,11 +113,13 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
     fixed_  = prog.gen_str.sigmas;
     kv_     = kv;
     table_  = DiscreteTable{};
-    if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_REBALANCE_PRESET)) {
+    if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_INPAINT |
+                                      RAD_GEN_COND_REBALANCE_PRESET)) {
         RAD_ERR("image generator: '%s' declares conditioning options 0x%x, and this engine knows "
-                "only RAD_GEN_COND_REBALANCE (0x%x) and its preset (0x%x)",
+                "only RAD_GEN_COND_REBALANCE (0x%x), RAD_GEN_COND_INPAINT (0x%x) and the rebalance "
+                "preset (0x%x)",
                 decl_.name ? decl_.name : "", (unsigned)decl_.cond_opts, (unsigned)RAD_GEN_COND_REBALANCE,
-                (unsigned)RAD_GEN_COND_REBALANCE_PRESET);
+                (unsigned)RAD_GEN_COND_INPAINT, (unsigned)RAD_GEN_COND_REBALANCE_PRESET);
         return RAD_E_UNSUPPORTED;
     }
     if (discrete()) {
@@ -266,7 +268,7 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                        r->scheduler >= RAD_GEN_SCHED_COUNT))
         return no("the sampler or scheduler is not one this model serves");
     if ((uint32_t)r->cond_opts & ~decl_.cond_opts)
-        return no("a conditioning option (rebalance) this model does not serve");
+        return no("a conditioning option (rebalance or a mask) this model does not serve");
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
     auto j = std::make_unique<Job>();
     j->n_branch = nb;

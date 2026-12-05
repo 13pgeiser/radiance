@@ -543,6 +543,10 @@ typedef struct RadGenBatch {
 enum {
     RAD_GEN_COND_REBALANCE = 1,  /* the conditioning at the plugin's fixed rebalance gains (the
                                   * request field `rebalance`; Krea 2: its text taps) */
+    RAD_GEN_COND_INPAINT = 2,    /* a masked edit: the COND pass encodes the picture being
+                                  * repainted, and DENOISE carries RAD_GEN_F_INPAINT. A plugin
+                                  * declares it in RadGeneratorDecl::cond_opts to take masks.
+                                  * Additive; RAD_ABI_VERSION does not move. */
     /* which of the plugin's rebalance presets, beside RAD_GEN_COND_REBALANCE: 0 its default
      * gains, Krea 2: 1 balanced, 2 detail, 3 subtle (arch/krea2). A plugin declares these bits in
      * RadGeneratorDecl::cond_opts when it has presets. */
