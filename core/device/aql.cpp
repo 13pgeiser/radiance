@@ -2176,6 +2176,7 @@ struct Event {
     bool       local = false;           /* RAD_EVENT_LOCAL: the record releases card-wide */
     bool       host = false;            /* RAD_EVENT_HOST_WAIT: the host may synchronise on it */
     bool       sys = false;             /* RAD_EVENT_ACQUIRE_SYSTEM: waits acquire at system scope */
+    bool       dma = false;             /* `cur` is a rad_event_dma word nothing has completed yet */
     std::mutex mu;
 };
 
@@ -2257,6 +2258,7 @@ int a_event_record(RadEvent re, RadStream rs) {
         return rc;
     }
     record_adopt(e, g);
+    { std::lock_guard<std::mutex> lk(e->mu); e->dma = false; }
     return RAD_OK;
 }
 
@@ -3459,6 +3461,17 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
     Sig* in = (Sig*)mark;
     DmaQueue* lane = dma_queue_open(ord);
     std::lock_guard<std::mutex> lk(dq->mu);
+    const bool yields = n > 0 && lane && lane->ever_held && lane->gate.handle && !(flags & RAD_XP_NO_YIELD);
+    if (flags & RAD_XP_NO_WAIT) {
+        /* The whole list, its wrap padding included (at most one packet's worth, since a list is
+         * far smaller than the ring), must fit now: refused before a dword is written. */
+        uint64_t need = (in ? 6 : 0) + (yields ? 6 : 0) + (done ? 4 : 0) + 4 + 6;
+        for (int i = 0; i < n; ++i) need += 7 * ((bytes[i] + kSdmaMaxCopy - 1) / kSdmaMaxCopy);
+        if (dq->w + need * 4 - (dq->seen = dma_read(dq)) > kDmaRingBytes) {
+            device_set_error("rad_xp_list: the DMA ring has no room for the list");
+            return RAD_E_FULL;
+        }
+    }
     int rc = RAD_OK;
     if (in) {
         const uint64_t ia = sig_value_addr(in);
@@ -3476,8 +3489,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
             in->xp_dev.store(ord, std::memory_order_release);
         }
     }
-    if (rc == RAD_OK && n > 0 && lane && lane->ever_held && lane->gate.handle &&
-        !(flags & RAD_XP_NO_YIELD)) {
+    if (rc == RAD_OK && yields) {
         const uint64_t ga = (uint64_t)lane->gate.handle + offsetof(amd_signal_t, value);
         const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                    (uint32_t)ga, (uint32_t)(ga >> 32), 0u, 1u /* the low bit */,
@@ -3532,8 +3544,34 @@ int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     hsa_signal_silent_store_relaxed(g->h, 1);
     g->agent = s->agent;
     record_adopt(e, g);
+    { std::lock_guard<std::mutex> lk(e->mu); e->dma = true; }
     *word = (uint32_t*)(uintptr_t)sig_value_addr(g);
     return RAD_OK;
+}
+
+/* rad_event_dma_complete: the copy went elsewhere, so no list will write the word's 0. A barrier
+ * packet carrying the word's own signal as its completion signal takes it from 1 to 0 when the
+ * packet completes, in stream order behind the copy and behind an arm already queued, without
+ * adopting a new signal: the word goes back to the pool like any other once a later record
+ * retires it. Refused for an event whose word was already completed, which would go below 0. */
+int a_event_dma_complete(RadEvent re, RadStream rs) {
+    Event* e = ev_of(re);
+    Stream* s = ours(rs);
+    if (!e || !s) { device_set_error("rad_event_dma_complete: null or foreign argument"); return RAD_E_INVAL; }
+    if (capturing()) {
+        device_set_error("rad_event_dma_complete: a tape cannot record it; pause the tape");
+        return RAD_E_STATE;
+    }
+    std::lock_guard<std::mutex> lk(e->mu);
+    if (!e->cur || !e->dma) {
+        device_set_error("rad_event_dma_complete: the event has no DMA word outstanding");
+        return RAD_E_STATE;
+    }
+    const int rel = e->local ? HSA_FENCE_SCOPE_AGENT : HSA_FENCE_SCOPE_SYSTEM;
+    uint64_t idx = 0;
+    const int rc = barrier(s, hsa_signal_t{0}, e->cur->h, HSA_FENCE_SCOPE_NONE, rel, &idx);
+    if (rc == RAD_OK) e->dma = false;
+    return rc;
 }
 
 int64_t a_xp_behind(int ord) {
@@ -4866,6 +4904,11 @@ bool ride_reusable(void* token) {
     return reusable(g);
 }
 
+int64_t signals_made() {
+    std::lock_guard<std::mutex> lk(pool().mu);
+    return (int64_t)pool().by_handle.size();
+}
+
 int chain_probe(void* stream, unsigned* x, unsigned* seen, unsigned pairs, unsigned blocks) {
     if (!ours(stream) || !x || !seen) return RAD_E_INVAL;
     for (unsigned i = 0; i < pairs; ++i)
@@ -4989,6 +5032,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;
         g_aql.event_dma = a_event_dma;
+        g_aql.event_dma_complete = a_event_dma_complete;
         return &g_aql;
     }();
     return b;
@@ -5206,6 +5250,7 @@ namespace rad {
 namespace aql {
 /* A build without the AQL backend hands out no ride and launches no chain. */
 bool ride_reusable(void*) { return false; }
+int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }

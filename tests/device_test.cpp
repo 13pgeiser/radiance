@@ -1538,6 +1538,113 @@ TEST(a_dma_event_reads_pending_until_its_list_has_copied) {
     rad_event_destroy(ev);
 }
 
+namespace {
+/* The mover's DMA protocol (RADIANCE_MOVER_SHARE=dma) for one copy on `st`: a system-scope release
+ * (an event without RAD_EVENT_LOCAL), a fresh word, a ride on the next dispatch, the list, then a
+ * wait on the event that acquires at system scope. */
+void dma_copy_protocol(RadStream st, RadEvent wb, RadEvent ev, void* pad, const void* src, void* dst,
+                       int64_t n) {
+    CHECK_OK(rad_event_record(wb, st));
+    uint32_t* word = nullptr;
+    REQUIRE_EQ(rad_event_dma(ev, st, &word), RAD_OK);
+    void* mark = nullptr;
+    REQUIRE_EQ(rad_ride(st, &mark), RAD_OK);
+    CHECK_OK(rad_memset_async(pad, 1, 256, st));
+    const uint64_t s64 = (uint64_t)(uintptr_t)src, d64 = (uint64_t)(uintptr_t)dst, n64 = (uint64_t)n;
+    REQUIRE_EQ(rad_xp_list(0, mark, 1, &s64, &d64, &n64, word, 0, RAD_XP_NO_YIELD | RAD_XP_NO_WAIT),
+               RAD_OK);
+    rad_ride_release(mark, nullptr, 0);
+    CHECK_OK(rad_event_wait(st, ev));
+}
+}  // namespace
+
+/* The DMA protocol is coherent with the L2 both ways, as memcpy_list_async_is_ordered_against_the_l2
+ * _both_ways is for the generic list. Inbound: the destination's old bytes are in the L2 (a kernel
+ * wrote and read them), the engine writes past it, and a kernel after the wait must read the new
+ * bytes, and a dirty old line must not be written back over them later. Outbound: a kernel's
+ * writes, still dirty in the L2, must reach the engine. */
+TEST(the_dma_event_protocol_is_ordered_against_the_l2_both_ways) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    const int64_t n = 4 << 20;
+    Stream st;
+    DevBuf<uint8_t> src(n, RAD_MEM_HOST_PINNED), back(n, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> a(n, RAD_MEM_DEVICE), b(n, RAD_MEM_DEVICE), pad(256, RAD_MEM_DEVICE);
+    REQUIRE(src && back && a && b && pad);
+    RadEvent wb = nullptr, ev = nullptr;
+    REQUIRE_EQ(rad_event_create_as(&wb, 0), RAD_OK);
+    REQUIRE_EQ(rad_event_create_as(&ev, RAD_EVENT_LOCAL | RAD_EVENT_ACQUIRE_SYSTEM), RAD_OK);
+    int stale = 0, lost = 0, overwritten = 0;
+    for (int r = 0; r < 12; ++r) {
+        fill(src, n, 0x2000u + (uint32_t)r);
+        CHECK_OK(rad_memset_async(a, 0x40 + r, n, st.s));        /* dirty in the L2 */
+        CHECK_OK(rad_memcpy_async(b, a, n, st.s));               /* a's lines read into the L2 */
+        dma_copy_protocol(st.s, wb, ev, pad, src, a, n);
+        CHECK_OK(rad_memcpy_async(b, a, n, st.s));               /* must read the list's bytes */
+        CHECK_OK(rad_memcpy_async(back, b, n, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        stale += std::memcmp(back, src, (size_t)n) != 0;
+        /* Evict what the L2 still holds of `a` by streaming another buffer through it, then read
+         * `a` again: an old dirty line written back late would show here. */
+        CHECK_OK(rad_memset_async(b, 0x11, n, st.s));
+        CHECK_OK(rad_memcpy_async(back, a, n, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        overwritten += std::memcmp(back, src, (size_t)n) != 0;
+
+        CHECK_OK(rad_memset_async(b, 0x80 + r, n, st.s));        /* dirty in the L2 */
+        dma_copy_protocol(st.s, wb, ev, pad, b, back, n);
+        CHECK_OK(rad_stream_sync(st.s));
+        for (int64_t i = 0; i < n; i += 4093)
+            if (back[i] != (uint8_t)(0x80 + r)) { ++lost; break; }
+    }
+    CHECK_EQ(stale, 0);
+    CHECK_EQ(overwritten, 0);
+    CHECK_EQ(lost, 0);
+    rad_event_destroy(ev);
+    rad_event_destroy(wb);
+}
+
+/* A word no list will complete (the copy went to the stream instead) is completed in stream order
+ * by rad_event_dma_complete: the event reads done only after the stream got there, and the signal
+ * goes back to the pool, so a run of such fallbacks does not grow it. A second completion of the
+ * same word is refused rather than taking it below 0. */
+TEST(an_abandoned_dma_word_completes_in_stream_order_and_returns_to_the_pool) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    Stream st;
+    DevBuf<uint8_t> pad(256, RAD_MEM_DEVICE);
+    REQUIRE(pad);
+    RadEvent ev = nullptr;
+    REQUIRE_EQ(rad_event_create_as(&ev, RAD_EVENT_LOCAL | RAD_EVENT_ACQUIRE_SYSTEM), RAD_OK);
+    for (int it = 0; it < 64; ++it) {          /* warm the pool */
+        uint32_t* word = nullptr;
+        REQUIRE_EQ(rad_event_dma(ev, st.s, &word), RAD_OK);
+        CHECK_OK(rad_event_dma_complete(ev, st.s));
+    }
+    CHECK_OK(rad_stream_sync(st.s));
+    const int64_t made = rad::aql::signals_made();
+    for (int it = 0; it < 2000; ++it) {
+        void* gate = nullptr;
+        const bool gated = it % 100 == 0;
+        if (gated) REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+        uint32_t* word = nullptr;
+        REQUIRE_EQ(rad_event_dma(ev, st.s, &word), RAD_OK);
+        CHECK_OK(rad_memset_async(pad, (int)(it & 0xff), 256, st.s));   /* the fallback copy */
+        CHECK_OK(rad_event_dma_complete(ev, st.s));
+        CHECK_EQ(rad_event_dma_complete(ev, st.s), RAD_E_STATE);
+        if (gated) {
+            CHECK_EQ(rad_event_query(ev), 0);
+            CHECK_OK(rad_gate_open(gate));
+            CHECK_OK(rad_stream_sync(st.s));
+            CHECK_EQ(rad_event_query(ev), 1);
+        }
+    }
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_EQ(rad_event_query(ev), 1);
+    CHECK(rad::aql::signals_made() - made < 256);
+    rad_event_destroy(ev);
+}
+
 /* A host wait on a stream at a closed gate could only end when the waiting thread opened it, so it
  * is refused with RAD_E_STATE instead of hanging, and works again once the gate is open. */
 TEST(a_host_wait_on_a_gated_stream_is_refused_not_a_deadlock) {

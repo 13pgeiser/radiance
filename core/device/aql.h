@@ -71,6 +71,8 @@ void set_next_fence(uint8_t f);
 
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
+/* Signals the pool has ever made, live or free: bounded under a workload that recycles them. */
+int64_t signals_made();
 
 /* `pairs` launches of two chained kernels onto `stream`, one behind the other: the first stores
  * i + 1 over the 64 words at `x`; the second loads x[0] the way a kernel loads a value all its
