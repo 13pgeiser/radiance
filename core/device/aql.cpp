@@ -3512,10 +3512,11 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
     return rc;
 }
 
-/* rad_event_dma: a fresh signal for the event, at 0. The caller arms it with a 1 written in stream
- * order: a host store could land ahead of a wait still queued for the previous copy, and an event
- * record completes by reaching 0, the value the wait looks for. A fresh signal each time keeps two
- * uses from sharing one word. */
+/* rad_event_dma: a fresh signal for the event, at 1, so the event reads pending from the moment it
+ * is adopted: a query between this call and the caller's arm must not report a copy that has not
+ * run. The caller still arms it with a 1 written in stream order, and the list writes the 0 that
+ * completes it. A fresh signal each time keeps two uses from sharing one word, so this store
+ * cannot overtake a wait still queued for an earlier copy. */
 int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     if (!word) { device_set_error("rad_event_dma: null word"); return RAD_E_INVAL; }
     if (capturing()) {
@@ -3528,7 +3529,7 @@ int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     if (!e || !s) { device_set_error("rad_event_dma: null or foreign argument"); return RAD_E_INVAL; }
     Sig* g = sig_get(e->host);
     if (!g) { device_set_error("rad_event_dma: no signal could be made"); return RAD_E_DEVICE; }
-    hsa_signal_silent_store_relaxed(g->h, 0);
+    hsa_signal_silent_store_relaxed(g->h, 1);
     g->agent = s->agent;
     record_adopt(e, g);
     *word = (uint32_t*)(uintptr_t)sig_value_addr(g);

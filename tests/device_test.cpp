@@ -1486,6 +1486,58 @@ TEST(a_dma_lists_mark_stays_out_of_the_pool_until_the_engine_has_read_it) {
     rad_ride_release(first, nullptr, 0);
 }
 
+/* A DMA-completed event reads pending from rad_event_dma on, through the list's poll, until the
+ * list has copied and written its 0. A caller that queries it between its adoption and the
+ * stream-order arm (the mover's retire) must not see a copy that has not run. The stream is held
+ * at a gate, so neither the arm's dispatch nor the list has run while the event is queried, and the
+ * loop takes enough fresh signals for the pool to hand back used ones. */
+TEST(a_dma_event_reads_pending_until_its_list_has_copied) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    constexpr int64_t kBytes = 64 << 10;
+    Stream st, rd;
+    DevBuf<uint8_t> src(kBytes, RAD_MEM_HOST_PINNED), dst(kBytes, RAD_MEM_DEVICE),
+                    back(kBytes, RAD_MEM_HOST_PINNED), pad(256, RAD_MEM_DEVICE);
+    REQUIRE(src && dst && back && pad);
+    RadEvent ev = nullptr;
+    REQUIRE_EQ(rad_event_create_as(&ev, RAD_EVENT_LOCAL | RAD_EVENT_ACQUIRE_SYSTEM), RAD_OK);
+    for (int it = 0; it < 48; ++it) {
+        for (int64_t i = 0; i < kBytes; ++i) src.p[i] = (uint8_t)(i * 7 + it * 13 + 1);
+        CHECK_OK(rad_memset_async(dst, 0, kBytes, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+
+        void* gate = nullptr;
+        REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+        uint32_t* word = nullptr;
+        REQUIRE_EQ(rad_event_dma(ev, st.s, &word), RAD_OK);
+        CHECK_EQ(rad_event_query(ev), 0);
+        void* mark = nullptr;
+        REQUIRE_EQ(rad_ride(st.s, &mark), RAD_OK);
+        CHECK_OK(rad_memset_async(pad, 1, 256, st.s));       /* the dispatch the ride completes on */
+        const uint64_t s64 = (uint64_t)(uintptr_t)src.p, d64 = (uint64_t)(uintptr_t)dst.p,
+                       n64 = (uint64_t)kBytes;
+        REQUIRE_EQ(rad_xp_list(0, mark, 1, &s64, &d64, &n64, word, 0, RAD_XP_NO_YIELD), RAD_OK);
+        rad_ride_release(mark, nullptr, 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        int early = 0;
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2))
+            early |= rad_event_query(ev) != 0;
+        CHECK_EQ(early, 0);
+
+        CHECK_OK(rad_gate_open(gate));
+        bool done = false;
+        while (!done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+            done = rad_event_query(ev) == 1;
+        CHECK(done);
+        CHECK_OK(rad_event_wait(rd.s, ev));
+        CHECK_OK(rad_memcpy_async(back, dst, kBytes, rd.s));
+        CHECK_OK(rad_stream_sync(rd.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        CHECK_EQ(std::memcmp(back.p, src.p, kBytes), 0);
+    }
+    rad_event_destroy(ev);
+}
+
 /* A host wait on a stream at a closed gate could only end when the waiting thread opened it, so it
  * is refused with RAD_E_STATE instead of hanging, and works again once the gate is open. */
 TEST(a_host_wait_on_a_gated_stream_is_refused_not_a_deadlock) {

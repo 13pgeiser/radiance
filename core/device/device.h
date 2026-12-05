@@ -144,7 +144,8 @@ extern "C" void* rad_link_gate(RadStream s);
  * (rad_dev_alloc_uncached): the engine writes it and kernels read it, so no cache may hold a
  * slot's previous contents. */
 /* An event a DMA list completes instead of a dispatch. `*word` is its completion word, for
- * rad_xp_list to write 0 to as the list's `done`; the caller arms it with a 1 in stream order (the
+ * rad_xp_list to write 0 to as the list's `done`. It starts at 1, so rad_event_query reports the
+ * event pending until the list has run; the caller still arms it with a 1 in stream order (the
  * weight table's patch dispatch). `rad_event_wait(s, ev)` then holds `s` on the device until the
  * copy has landed. The caller waits for the previous copy before arming the next, so an older 0
  * cannot release a later wait. RAD_E_STATE while a tape records: the caller re-runs it with the
