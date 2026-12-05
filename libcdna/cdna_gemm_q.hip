@@ -247,6 +247,100 @@ gemm_i8a8_gemv_kernel(const int8_t* __restrict__ A, const float* __restrict__ As
     }
 }
 
+/* The GEMV for small N (out_proj, the shared expert, attention's k/v): the block's 16 sixteen-lane
+ * groups are COLS columns times KS = 16 / COLS slices of K, so the grid is N / COLS blocks instead
+ * of N / 16 and every SIMD has waves in flight. A lane group runs gemm_i8a8_gemv_kernel's loop on its
+ * slice (ng / KS groups, all loaded before any is used), reduces by cdna_xor_sum<16>, and the
+ * slices' partials are summed in ascending order. KS = 1 is gemm_i8a8_gemv_kernel's arithmetic. */
+template <int GROUP, int MT, int COLS, bool ROT = true>
+__global__ void __launch_bounds__(kBlock)
+gemm_i8a8_gemv_sk_kernel(const int8_t* __restrict__ A, const float* __restrict__ Ascale,
+                         const int8_t* __restrict__ B, WScaleZero ws,
+                         uint16_t* __restrict__ Y, int M, int N, int K,
+                         long long lda, long long ldas, long long ldb, long long ldy)
+{
+    constexpr int KS = 16 / COLS;
+    constexpr int PASSES = GROUP / 128;
+    constexpr int CH = MT == 1 ? 8 : MT == 2 ? 4 : 2;   /* groups in flight: ~80-100 VGPRs */
+    __shared__ float part[KS][COLS][MT];
+    const int tid = (int)threadIdx.x;
+    const int lg = tid >> 4, klane = tid & 15;
+    const int cl = lg % COLS, sl = lg / COLS;
+    const int n = (int)blockIdx.x * COLS + cl;
+    const bool live = n < N;
+    if (!ws_resolve_dev(ws)) return;
+    const int ng = K / GROUP, per = ng / KS, g_lo = sl * per;
+    const int8_t* brow = B + (long long)(live ? n : 0) * ldb;
+    const int rot = ROT ? (int)(blockIdx.x % (unsigned)per) : 0;
+
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+    for (int g0 = 0; g0 < per; g0 += CH) {
+        uint2 bvs[CH][PASSES], avs[CH][PASSES][MT];
+        float bsc[CH], asc[CH][MT];
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            /* Blocks start at different groups of their rows: the rows are a power of two
+             * apart, and starting together they all hit the same channels first. */
+            int gi = g0 + c + rot;
+            if (gi >= per) gi -= per;
+            const int grp = g_lo + gi;
+            if (g0 + c < per) {
+#pragma unroll
+                for (int p = 0; p < PASSES; ++p)
+                    bvs[c][p] = *(const uint2*)(brow + grp * GROUP + p * 128 + klane * 8);
+                bsc[c] = ws_scale_at(ws, live ? n : 0, grp);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m < M) {
+#pragma unroll
+                        for (int p = 0; p < PASSES; ++p)
+                            avs[c][p][m] = *(const uint2*)(A + (long long)m * lda + grp * GROUP + p * 128 + klane * 8);
+                        asc[c][m] = Ascale[(long long)m * ldas + grp];
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            if (g0 + c >= per) break;
+            int32_t g_acc[MT];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) g_acc[m] = 0;
+#pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m < M) {
+                        int32_t t = sdot4_i8(avs[c][p][m].x, bvs[c][p].x, g_acc[m]);
+                        g_acc[m]  = sdot4_i8(avs[c][p][m].y, bvs[c][p].y, t);
+                    }
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+                if (m < M) acc[m] += (float)g_acc[m] * (asc[c][m] * bsc[c]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = cdna_xor_sum<16>(acc[m]);
+        if (klane == 0) part[sl][cl][m] = v;
+    }
+    __syncthreads();
+    if (tid < COLS * MT) {
+        const int c = tid / MT, m = tid % MT;
+        const int nn = (int)blockIdx.x * COLS + c;
+        if (m < M && nn < N) {
+            float v = part[0][c][m];
+#pragma unroll
+            for (int t = 1; t < KS; ++t) v += part[t][c][m];
+            Y[(long long)m * ldy + nn] = f32_to_bf16(v);
+        }
+    }
+}
+
 template <int GROUP>
 __global__ void __launch_bounds__(kBlock)
 gemm_i8a8_skinny_mfma_kernel(const int8_t* __restrict__ A, const float* __restrict__ Ascale,
@@ -1702,6 +1796,44 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_m16(const RadArgs* a, RadStream stream)
     if (ldas < 0 || mas < g.M) return CDNA_NO(RAD_E_SHAPE);
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    /* Small N at few rows: split K inside the block until the grid has ~4 blocks a CU. */
+    if (g.M <= 4 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8) &&
+        g.N < 16 * 480) {
+        const long long ng = g.K / g.group;
+        /* Measured on the MI100 (cold weights): 4 columns a block (4 K slices) for N 512..2048 at
+         * K >= 2048, 8 at N 4096 or at short K; above ~7.7k columns the plain kernel is as fast. */
+        int cols = (g.N >= 4096 || ng < 8) ? 8 : 4;
+        while (cols < 16 && ng % (16 / cols) != 0) cols *= 2;
+        if (cols < 16) {
+            const dim3 grid((unsigned)((g.N + cols - 1) / cols)), block(kBlock);
+#define LAUNCH_SK(GRPV, MTV, CV)                                                                  \
+    CDNA_KLAUNCH(CDNA_KNAME((gemm_i8a8_gemv_sk_kernel<GRPV, MTV, CV>)), grid, block, s,           \
+                 (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),                      \
+                 (const int8_t*)cdna_p(g.b), ws, (uint16_t*)cdna_p(g.y),                          \
+                 (int)g.M, (int)g.N, (int)g.K, g.lda, ldas, g.K, g.ldc)
+#define LAUNCH_SK_C(GRPV, MTV)                                                                    \
+    do {                                                                                          \
+        switch (cols) {                                                                           \
+            case 8: LAUNCH_SK(GRPV, MTV, 8); break;                                               \
+            case 4: LAUNCH_SK(GRPV, MTV, 4); break;                                               \
+            case 2: LAUNCH_SK(GRPV, MTV, 2); break;                                               \
+            default: LAUNCH_SK(GRPV, MTV, 1); break;                                              \
+        }                                                                                         \
+    } while (0)
+#define LAUNCH_SK_M(GRPV)                                                                         \
+    do {                                                                                          \
+        if (g.M == 1) LAUNCH_SK_C(GRPV, 1);                                                       \
+        else if (g.M == 2) LAUNCH_SK_C(GRPV, 2);                                                  \
+        else LAUNCH_SK_C(GRPV, 4);                                                                \
+    } while (0)
+            if (g.group == 128) LAUNCH_SK_M(128);
+            else                LAUNCH_SK_M(256);
+#undef LAUNCH_SK_M
+#undef LAUNCH_SK_C
+#undef LAUNCH_SK
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
+    }
     if (g.M <= 16 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8)) {
         const dim3 grid((unsigned)((g.N + 15) / 16)), block(kBlock);
 #define LAUNCH_I8_GEMV(GRPV, MTV)                                                                 \

@@ -85,7 +85,7 @@ __device__ __forceinline__ void hq_resolve_dev(HeadQ& h)
             h.scale       = ptr;
             h.scale_row   = e.row_bytes;
             h.s_row_shift = (e.block[0] == 128) ? 7 : 0;
-            h.s_col_shift = (e.block[1] == 256) ? 8 : 7;
+            h.s_col_shift = (e.block[1] == 256) ? 8 : (e.block[1] == 64) ? 6 : 7;
             if      (e.dtype == RAD_BF16) h.sdt = 0;
             else if (e.dtype == RAD_F16)  h.sdt = 1;
             else                          h.sdt = 2;
@@ -572,7 +572,7 @@ bool enc_scaled_rows(const RadEncoding* enc, const int* sel, int n)
     const RadEncPlane& c = enc->plane[sel[0]];
     const RadEncPlane& sc = enc->plane[sel[1]];
     const bool valid_sblock = (sc.block[0] == 128 || sc.block[0] == 1) &&
-                              (sc.block[1] == 128 || sc.block[1] == 256);
+                              (sc.block[1] == 64 || sc.block[1] == 128 || sc.block[1] == 256);
     return c.kind == RAD_PLANE_TILED && c.block[0] == 1 && c.block[1] == 1 &&
            (c.dtype == RAD_F8E4M3 || c.dtype == RAD_I8) && sc.kind == RAD_PLANE_TILED &&
            valid_sblock && float_scale_dt(sc.dtype);
@@ -631,6 +631,89 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
                            : e == -3 ? RAD_E_STRIDE : e == -5 ? RAD_E_ALIGN : RAD_E_DEVICE);
 }
 
+
+/* ------------------------------------------------------------------ logit_rerank
+ *
+ * The exact half of a coarse top-R: each row's R candidate ids (global; `voff` is this rank's
+ * first row) rescored against the head logits_gemm reads, then sorted descending, ties to the
+ * lower id, a pad (-1, -inf) last. One block a row, the four waves over the candidates; a lane
+ * takes 8 columns at a time, k ascending in its own stripe. */
+constexpr int kRerankWaves = 4;
+constexpr int kRerankMaxR  = 32;
+
+__global__ void __launch_bounds__(kRerankWaves * 64)
+logit_rerank_kernel(const uint16_t* __restrict__ X, long long ldx, const int* __restrict__ IN,
+                    const uint16_t* __restrict__ Wbf, long long ldw, HeadQ h,
+                    int* __restrict__ OI, float* __restrict__ OV, float* __restrict__ OP,
+                    int R, int K, long long voff, long long nv)
+{
+    __shared__ float s_sc[kRerankMaxR];
+    __shared__ int   s_id[kRerankMaxR];
+    hq_resolve_dev(h);
+    const int m = (int)blockIdx.x, lane = (int)threadIdx.x & 63, wv = (int)threadIdx.x >> 6;
+    const uint16_t* xr = X + (long long)m * ldx;
+    for (int r = wv; r < R; r += kRerankWaves) {
+        const int gid = IN[(long long)m * R + r];
+        const long long loc = (long long)gid - voff;
+        const bool own = gid >= 0 && loc >= 0 && loc < nv;
+        float acc = 0.0f;
+        if (own) {
+            for (int k = lane * 8; k < K; k += 64 * 8) {
+                const uint4 xv = *(const uint4*)(xr + k);
+                const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
+                float wf[8];
+                if (h.joined_base) {
+                    const uint2 c = *(const uint2*)(h.codes + loc * h.code_row + k);
+                    const uint32_t cw[2] = { c.x, c.y };
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t b = (cw[j >> 2] >> (8 * (j & 3))) & 0xffu;
+                        wf[j] = h.cdt ? (float)(int8_t)b : e4m3_to_f32((uint8_t)b);
+                    }
+                    const float sc = scale_at(h, (int)loc, k);
+                    float part = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        part = fmaf(wf[j], bf16_to_f32((uint16_t)(xw[j >> 1] >> (16 * (j & 1)))), part);
+                    acc = fmaf(part, sc, acc);
+                } else {
+                    const uint4 wv4 = *(const uint4*)(Wbf + loc * ldw + k);
+                    const uint32_t ww[4] = { wv4.x, wv4.y, wv4.z, wv4.w };
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        acc = fmaf(bf16_to_f32((uint16_t)(ww[j >> 1] >> (16 * (j & 1)))),
+                                   bf16_to_f32((uint16_t)(xw[j >> 1] >> (16 * (j & 1)))), acc);
+                }
+            }
+            acc = wave_sum(acc);
+        }
+        if (lane == 0) { s_sc[r] = own ? acc : -INFINITY; s_id[r] = own ? gid : -1; }
+    }
+    __syncthreads();
+    const int t = (int)threadIdx.x;
+    if (t >= R) return;
+    const float v = s_sc[t];
+    const int id = s_id[t];
+    int rank = 0;
+    for (int j = 0; j < R; ++j) {
+        if (j == t) continue;
+        const int ij = s_id[j];
+        const float vj = s_sc[j];
+        bool before;
+        if (id < 0)      before = ij >= 0 || j < t;
+        else if (ij < 0) before = false;
+        else             before = vj > v || (vj == v && (ij < id || (ij == id && j < t)));
+        rank += before;
+    }
+    const long long o = (long long)m * R + rank;
+    OI[o] = id;
+    OV[o] = v;
+    if (OP) {
+        __builtin_memcpy(OP + 2 * o, &id, sizeof id);
+        OP[2 * o + 1] = v;
+    }
+}
+
 }  // namespace
 
 extern "C" int cdna_rad_logits_gemm_bf16(const RadArgs* a, RadStream s)
@@ -665,4 +748,86 @@ extern "C" int cdna_layout_logits_head(const RadParam* p, int n_p, int operand,
     if (n < 2 || operand != 1) return RAD_E_UNSUPPORTED;
     if (!enc_scaled_rows(enc, sel, n)) return RAD_E_DTYPE;
     return rad_planes_layout(enc, sel, planes, n, out);
+}
+
+extern "C" int cdna_rad_logit_rerank(const RadArgs* a, RadStream s)
+{
+    const RadTensor* x   = cdna_opt(a, 0);
+    const RadTensor* w   = cdna_opt(a, 1);
+    const RadTensor* in  = cdna_opt(a, 2);
+    const RadTensor* idx = cdna_opt(a, 3);
+    const RadTensor* val = cdna_opt(a, 4);
+    const RadTensor* pr  = cdna_opt(a, 5);
+    if (!x || !w || !in || !idx || !val || !x->data || !w->data) return CDNA_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || in->dtype != RAD_I32 || idx->dtype != RAD_I32 ||
+        val->dtype != RAD_F32 || (pr && pr->data && pr->dtype != RAD_F32))
+        return CDNA_NO(RAD_E_DTYPE);
+    const long long K  = cdna_geti_or(a, "n_embd", 0);
+    const long long NV = cdna_geti_or(a, "n_vocab", 0);
+    const long long R  = cdna_geti_or(a, "R", 0);
+    const long long voff = cdna_geti_or(a, "vocab_off", 0);
+    if (K < 8 || K % 8 || NV < 1 || R < 1 || R > kRerankMaxR) return CDNA_NO(RAD_E_SHAPE);
+    long long M = 0;
+    const long long ldx = cdna_rows_pitch(x, K, &M);
+    if (ldx < K || M < 1 || ldx % 8) return CDNA_NO(RAD_E_STRIDE);
+    if (cdna_numel(in) < M * R || cdna_numel(idx) < M * R || cdna_numel(val) < M * R)
+        return CDNA_NO(RAD_E_SHAPE);
+    if (pr && pr->data && cdna_numel(pr) < M * R * 2) return CDNA_NO(RAD_E_SHAPE);
+    if (!cdna_contig(in) || !cdna_contig(idx) || !cdna_contig(val) || !cdna_contig(w) ||
+        (pr && pr->data && !cdna_contig(pr)))
+        return CDNA_NO(RAD_E_STRIDE);
+    if (!cdna_aligned(x->data, 16) || !cdna_aligned(w->data, 16)) return CDNA_NO(RAD_E_ALIGN);
+    HeadQ h;
+    std::memset(&h, 0, sizeof h);
+    const uint16_t* wbf = nullptr;
+    if (w->dtype == RAD_BF16) {
+        if (cdna_numel(w) < NV * K) return CDNA_NO(RAD_E_SHAPE);
+        wbf = (const uint16_t*)w->data;
+    } else if (w->dtype == RAD_I8 || w->dtype == RAD_F8E4M3) {
+        if (K % 128) return CDNA_NO(RAD_E_SHAPE);
+        h.joined_base = (const uint8_t*)w->data;
+    } else {
+        return CDNA_NO(RAD_E_DTYPE);
+    }
+    CDNA_KLAUNCH(logit_rerank_kernel, dim3((unsigned)M), dim3(kRerankWaves * 64), (hipStream_t)s,
+                 (const uint16_t*)x->data, ldx, (const int*)in->data, wbf, K, h,
+                 (int*)idx->data, (float*)val->data,
+                 pr && pr->data ? (float*)pr->data : (float*)nullptr, (int)R, (int)K, voff, NV);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
+/* The head GEMM over any joined E4M3/int8 scaled-rows matrix, for the ops that carry such matrices
+ * beside other work (hc_read's mixing matrices, mtp_enter's fc): y[M, N] = x[M, K] @ w[N, K]^T,
+ * f32 (y_f32) or bf16 out. */
+int cdna_joined_gemm(const void* x, long long ldx, const void* joined, void* y, long long ldy,
+                     int M, int N, int K, int y_f32, RadStream s)
+{
+    HeadQ h;
+    std::memset(&h, 0, sizeof h);
+    h.joined_base = (const uint8_t*)joined;
+    const int e = y_f32
+        ? gemm_launch<true>((long)(uintptr_t)x, (long)(uintptr_t)joined, (long)(uintptr_t)y, M, N, K,
+                            (int)ldx, (int)ldy, 1, 0, 0, (long)(uintptr_t)s, &h, 1)
+        : gemm_launch<false>((long)(uintptr_t)x, (long)(uintptr_t)joined, (long)(uintptr_t)y, M, N, K,
+                             (int)ldx, (int)ldy, 1, 0, 0, (long)(uintptr_t)s, &h, 1);
+    return e == 0 ? RAD_OK : e == -5 ? RAD_E_ALIGN : e == -3 ? RAD_E_STRIDE : e == -2 ? RAD_E_SHAPE
+                                                                                : RAD_E_INVAL;
+}
+
+/* The scaled-rows layout check for an operand of another op (hc_read's mix matrices at 2 and 3,
+ * mtp_enter's fc at 4 and 5): the head's joined form, at those operand slots. */
+int cdna_layout_scaled_rows(int operand, int opd_a, int opd_b, const RadEncoding* enc,
+                            const int* sel, const RadTensor* planes, int n, RadLayout* out)
+{
+    if (n < 2 || (operand != opd_a && operand != opd_b)) return RAD_E_UNSUPPORTED;
+    if (!enc_scaled_rows(enc, sel, n)) return RAD_E_DTYPE;
+    return rad_planes_layout(enc, sel, planes, n, out);
+}
+
+int cdna_relayout_scaled_rows(int operand, int opd_a, int opd_b, const RadEncoding* enc,
+                              const int* sel, const RadTensor* planes, int n_planes, void* dst,
+                              int64_t dst_bytes)
+{
+    if (operand != opd_a && operand != opd_b) return RAD_E_UNSUPPORTED;
+    return rad_planes_relayout(enc, sel, planes, n_planes, dst, dst_bytes);
 }

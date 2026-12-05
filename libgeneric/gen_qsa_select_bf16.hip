@@ -34,6 +34,17 @@ constexpr int kBins    = 256;
 /* One thread per bin for the parallel threshold scan. */
 static_assert(kThreads == kBins, "the bin scan gives one bin to one thread");
 
+/* This file's waves are 32 lanes (kWave). On a wave64 part (CDNA) a hardware wave holds two of
+ * them, and __ballot returns both halves: keep this 32-lane group's own bits, as the lane
+ * arithmetic below expects. */
+__device__ __forceinline__ unsigned long long gen_half_ballot(bool pred) {
+    const unsigned long long m = __ballot(pred);
+#if defined(__HIP_DEVICE_COMPILE__)  /* the host-side emulators are wave32 and lack the builtin */
+    if (__builtin_amdgcn_wavefrontsize() == 64) return (m >> (threadIdx.x & 32u)) & 0xffffffffull;
+#endif
+    return m;
+}
+
 /* Key cache, gated on the launch width.
  *
  * Five passes read every key (four radix digits and the emit). Staging the keys in LDS once makes
@@ -116,8 +127,9 @@ __device__ __forceinline__ void counts_before(const uint32_t* wsum, int lane, in
     static_assert(NW <= kWave, "a wave count a lane");
     const uint32_t c   = lane < NW ? wsum[lane] : 0u;
     const uint32_t inc = gen_wave_prefix_u32(c, lane);
-    const int      w   = __builtin_amdgcn_readfirstlane(wave);
-    *before = (uint32_t)__builtin_amdgcn_readlane((int)(inc - c), w);
+    /* A shuffle within the 32-lane group, not readfirstlane/readlane: on a wave64 part the upper
+     * half's `wave` differs from the lower half's. */
+    *before = (uint32_t)__shfl((int)(inc - c), wave, 32);
     *total  = (uint32_t)__builtin_amdgcn_readlane((int)inc, NW - 1);
 }
 
@@ -232,7 +244,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
 
         /* High entries take slots from the running output count, ties from the count of ties
          * already taken. */
-        const unsigned long long mh = __ballot(hi), me = __ballot(eq);
+        const unsigned long long mh = gen_half_ballot(hi), me = gen_half_ballot(eq);
         const uint32_t rh = (uint32_t)__popcll(mh & ((1ull << lane) - 1ull));
         const uint32_t re = (uint32_t)__popcll(me & ((1ull << lane) - 1ull));
         if (lane == 0) wsum[wave] = (uint32_t)__popcll(mh);
@@ -519,7 +531,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 const uint32_t k = i < cnt ? lkey[i] : 0u;
                 const bool hi = i < cnt && k > T;
                 const bool eq = i < cnt && k == T;
-                const unsigned long long mh = __ballot(hi), me = __ballot(eq);
+                const unsigned long long mh = gen_half_ballot(hi), me = gen_half_ballot(eq);
                 if (lane == 0) {
                     wsum[wave]  = (uint32_t)__popcll(mh);
                     wsum2[wave] = (uint32_t)__popcll(me);
@@ -601,7 +613,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                     const uint32_t k = b < n ? keyof<Signed>(sc[b], tb[b]) : 0u;
                     const bool abv = k != 0u && (k >> kWideShift) > B;
                     const bool inb = k != 0u && (k >> kWideShift) == B;
-                    const unsigned long long ma = __ballot(abv), mi = __ballot(inb);
+                    const unsigned long long ma = gen_half_ballot(abv), mi = gen_half_ballot(inb);
                     if (lane == 0) {
                         wsum[wave]  = (uint32_t)__popcll(ma);
                         wsum2[wave] = (uint32_t)__popcll(mi);
@@ -678,7 +690,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                     const uint32_t k = i < nin ? mkey[i] : 0u;
                     const bool hi = i < nin && k > T;
                     const bool eq = i < nin && k == T;
-                    const unsigned long long mh = __ballot(hi), me = __ballot(eq);
+                    const unsigned long long mh = gen_half_ballot(hi), me = gen_half_ballot(eq);
                     if (lane == 0) {
                         wsum[wave]  = (uint32_t)__popcll(mh);
                         wsum2[wave] = (uint32_t)__popcll(me);
@@ -724,7 +736,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         const bool hi = k != 0u && (n <= topk || k > T);
         const bool eq = k != 0u && n > topk && k == T;
 
-        const unsigned long long mh = __ballot(hi), me = __ballot(eq);
+        const unsigned long long mh = gen_half_ballot(hi), me = gen_half_ballot(eq);
         const uint32_t rh = (uint32_t)__popcll(mh & ((1ull << lane) - 1ull));
         const uint32_t re = (uint32_t)__popcll(me & ((1ull << lane) - 1ull));
         if (lane == 0) wsum[wave] = (uint32_t)__popcll(mh);
@@ -1066,7 +1078,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
         const int32_t  v   = t < nchunk ? cc[(size_t)m * kParWMax + t] : 0;
         const uint32_t cnt = (uint32_t)(v & ~kParOver);
         const uint32_t inc = gen_wave_prefix_u32(cnt, lane);
-        const unsigned long long ov = __ballot(t < nchunk && (v & kParOver) != 0);
+        const unsigned long long ov = gen_half_ballot(t < nchunk && (v & kParOver) != 0);
         if (t < nchunk) sh_off[t] = (int)(inc - cnt);
         if (t == nchunk - 1) { sh_off[nchunk] = (int)inc; sh_tot = inc; }
         if (t == 0) sh_over = ov != 0ull ? 1u : 0u;

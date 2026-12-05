@@ -1529,14 +1529,29 @@ int Engine::declare() {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         cfg_.n_spec = pb.draft_depth > 0 ? pb.draft_depth : 0;
-        if (cfg_.n_spec > 0)
+        /* On the MI100 (gfx908, libcdna's target) a serial draft head runs at depth 1: each deeper
+         * draft costs a draft pass and a verify row that acceptance did not repay. Qwen4-35B-A3B
+         * w4nl64-i8: depth 1 90 tok/s, 2 79, 3 74, 4 49. A block drafter's depth is its trained
+         * block (draft_depth_fixed) and stays. */
+        bool mi100 = false;
+        if (!ranks_.empty()) {
+            RadDeviceProps p{};
+            mi100 = rad_dev_props(ranks_[0]->device, &p) >= 0 && std::strcmp(p.arch, "gfx908") == 0;
+        }
+        const bool mi100_cap = mi100 && !pb.draft_depth_fixed && cfg_.n_spec > 1;
+        if (mi100_cap) cfg_.n_spec = 1;
+        if (mi100_cap)
+            RAD_INFO("speculation: depth 1, the operating point of a serial draft head on the MI100 "
+                     "(--num-speculative-tokens N overrides it)");
+        else if (cfg_.n_spec > 0)
             RAD_INFO("speculation: depth %d, this drafter's own operating point "
                      "(--num-speculative-tokens N overrides it)", cfg_.n_spec);
         else
             RAD_INFO("speculation: off -- this container carries no draft head");
         decide("--num-speculative-tokens", std::to_string(cfg_.n_spec),
-               cfg_.n_spec > 0 ? "the depth the drafter in this container states as its operating point"
-                               : "this container carries no draft head");
+               mi100_cap ? "a serial draft head's operating point on the MI100"
+               : cfg_.n_spec > 0 ? "the depth the drafter in this container states as its operating point"
+                                 : "this container carries no draft head");
     }
     /* Chained launches pay where a step's kernels have chained forms and cost where a chained
      * kernel sits between plain ones, which take the barrier bit on both sides of it. On two
