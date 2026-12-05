@@ -29277,6 +29277,322 @@ static void qsa_block_key_yarn_case(const Plugin& pl) {
     ok(what, passed && worst <= 1.0, fmt("worst %.3g of the bf16 + f32 bound", worst));
 }
 
+/* qsa_work_bkey_tail, against a host f64 oracle covering the three unfused stages:
+ *   - mixed batch with permuted state slots, ring = 7 (ring != ratio), straddling blocks,
+ *     a 4-row decode inside the alias-free bound (tail updated in-place), a wider chunk above
+ *     it (tail untouched so a trailing qsa_tail_store owns it), and a 3-token prompt with no
+ *     completing block;
+ *   - NeoX (plain and chained, n = 128 and n = 256, plus wide W >= 16), M-RoPE (contiguous
+ *     sections + 1-column text fallback), and IM-RoPE (interleaved sections). */
+static void qsa_work_bkey_tail_case(const Plugin& pl) {
+    const char* what = "qsa_work_bkey_tail vs f64 oracle (NeoX, M-RoPE, IM-RoPE, plain + chain)";
+    const RadKernelInfo* r = require_row(pl, "qsa_work_bkey_tail_bf16", what); if (!r) return;
+
+    const int64_t ratio = 4, ring = 7, seqs = 4, btw = 64, slots = 9;
+    const int32_t cuh[5] = { 0, 22, 25, 29, 32 };
+    const int64_t NT = cuh[4];
+    const int32_t sxh[4] = { 5, 0, 8, 3 };
+    const int64_t start[4] = { 11, 60, 130, 0 };
+    const double eps = 1e-6, theta = 10000000.0, rscale = 1.0, wadd = 1.0;
+
+    auto run_one = [&](int64_t n, int64_t rot, const char* mode, const char* sections,
+                       int s0, int s1, int s2, bool with_rope, bool chained, int64_t W_min,
+                       std::string* why) -> bool {
+        std::vector<uint16_t> kh((size_t)(NT * n));
+        std::vector<int32_t>  ph((size_t)NT);
+        std::vector<int32_t>  rh((size_t)(3 * NT));
+        for (int64_t s = 0, t = 0; s < seqs; ++s) {
+            for (int64_t i = 0; t < cuh[s + 1]; ++i, ++t) {
+                ph[(size_t)t] = (int32_t)(start[s] + i);
+                rh[(size_t)(0 * NT + t)] = ph[(size_t)t] + (int32_t)(s * 5);
+                rh[(size_t)(1 * NT + t)] = ph[(size_t)t] + 19 + (int32_t)((t * 3) % 11);
+                rh[(size_t)(2 * NT + t)] = ph[(size_t)t] + 43 + (int32_t)((t * 7) % 13);
+                for (int64_t d = 0; d < n; ++d) {
+                    float v = (float)(((t * 37 + d * 11) % 97) - 48) / 53.0f;
+                    if (d % 31 == 0) v *= 5.0f;
+                    kh[(size_t)(t * n + d)] = h_to_bf16(v);
+                }
+            }
+        }
+        std::vector<uint16_t> th((size_t)(slots * ring * n));
+        for (int64_t sl = 0; sl < slots; ++sl)
+            for (int64_t row = 0; row < ring; ++row)
+                for (int64_t d = 0; d < n; ++d)
+                    th[(size_t)((sl * ring + row) * n + d)] =
+                        h_to_bf16(-0.5f - (float)(sl % 4) * 0.25f + (float)row / 16.0f -
+                                  (float)(d % 7) / 32.0f);
+        std::vector<float> wh((size_t)n);
+        for (int64_t d = 0; d < n; ++d) wh[(size_t)d] = 0.1f + (float)((d * 7) % 13) / 40.0f;
+
+        const int64_t pages = 48;
+        std::vector<int32_t> bth((size_t)(seqs * btw), -1);
+        int32_t next_pg = 1;
+        struct Item { int64_t s, b; int32_t pg; int32_t bp[3]; };
+        std::vector<Item> items;
+        for (int64_t s = 0; s < seqs; ++s) {
+            const int64_t t0 = cuh[s], t1 = cuh[s + 1];
+            const int64_t p0 = ph[(size_t)t0], p1 = ph[(size_t)(t1 - 1)];
+            const int64_t lo = p0 / ratio, hi = (p1 + 1) / ratio - 1;
+            for (int64_t b = lo; b <= hi; ++b) {
+                const int32_t pg = (b == lo + 1 && s == 0) ? -1 : next_pg++;
+                bth[(size_t)(s * btw + b)] = pg;
+                Item it{ s, b, pg, { 0, 0, 0 } };
+                const int64_t first = b * ratio;
+                if (with_rope) {
+                    for (int c = 0; c < 3; ++c)
+                        it.bp[c] = (int32_t)(first >= p0
+                            ? rh[(size_t)(c * NT + t0 + (first - p0))]
+                            : first + (rh[(size_t)t0] - p0));
+                } else {
+                    it.bp[0] = (int32_t)first;
+                }
+                items.push_back(it);
+            }
+        }
+        const int64_t W_ = std::max(W_min, (NT + ratio - 1) / ratio + seqs);
+
+        /* Host oracle for tail state and block-key cache. */
+        std::vector<uint16_t> want_state = th;
+        for (int64_t s = 0; s < seqs; ++s) {
+            const int64_t t0 = cuh[s], t1 = cuh[s + 1];
+            if (t1 - t0 > ring - ratio + 1) continue;
+            const int64_t sl = sxh[s];
+            for (int64_t t = t0; t < t1; ++t) {
+                const int64_t row = ph[(size_t)t] % ring;
+                for (int64_t d = 0; d < n; ++d)
+                    want_state[(size_t)((sl * ring + row) * n + d)] = kh[(size_t)(t * n + d)];
+            }
+        }
+        const uint16_t kFill = h_to_bf16(-7.0f);
+        std::vector<uint16_t> cache_init((size_t)(pages * n), kFill);
+        std::vector<double>   want_cache((size_t)(pages * n), (double)h_bf16(kFill));
+        std::vector<bool>     page_written((size_t)pages, false);
+        const int mode_id = !std::strcmp(mode, "mrope") ? 2
+                          : !std::strcmp(mode, "imrope") ? 3 : 0;
+        for (const Item& it : items) {
+            if (it.pg < 0) continue;
+            page_written[(size_t)it.pg] = true;
+            const int64_t t0 = cuh[it.s], p0 = ph[(size_t)t0], sl = sxh[it.s];
+            std::vector<double> mean((size_t)n);
+            for (int64_t d = 0; d < n; ++d) {
+                float acc = 0.0f;
+                for (int64_t j = 0; j < ratio; ++j) {
+                    const int64_t q = it.b * ratio + j;
+                    const uint16_t raw = q >= p0
+                        ? kh[(size_t)((t0 + (q - p0)) * n + d)]
+                        : th[(size_t)((sl * ring + (q % ring)) * n + d)];
+                    acc += h_bf16(raw);
+                }
+                mean[(size_t)d] = (double)h_bf16(h_to_bf16(acc / (float)ratio));
+            }
+            double ss = 0.0;
+            for (int64_t d = 0; d < n; ++d) ss += mean[(size_t)d] * mean[(size_t)d];
+            const double inv = 1.0 / std::sqrt(ss / (double)n + eps);
+            std::vector<double> nz((size_t)n);
+            for (int64_t d = 0; d < n; ++d)
+                nz[(size_t)d] = mean[(size_t)d] * inv * (wadd + wh[(size_t)d]);
+            for (int64_t d = 0; d < n; ++d) {
+                double res = nz[(size_t)d];
+                if (d < rot) {
+                    const int64_t half = rot / 2;
+                    const bool first = d < half;
+                    const int64_t pt = first ? d + half : d - half;
+                    const int64_t ci = first ? d : d - half;
+                    int comp = 0;
+                    if (with_rope) {
+                        if (mode_id == 3) {
+                            if (ci % 3 == 1 && ci < 3 * s1) comp = 1;
+                            else if (ci % 3 == 2 && ci < 3 * s2) comp = 2;
+                        } else if (mode_id == 2) {
+                            comp = ci < s0 ? 0 : (ci < s0 + s1 ? 1 : 2);
+                        }
+                    }
+                    const double iv = 1.0 / std::pow(theta, (double)(2 * ci) / (double)rot);
+                    const double ang = ((double)it.bp[comp] / rscale) * iv;
+                    const double cs = std::cos(ang), sn = std::sin(ang);
+                    res = first ? (nz[(size_t)d] * cs - nz[(size_t)pt] * sn)
+                                : (nz[(size_t)pt] * sn + nz[(size_t)d] * cs);
+                }
+                want_cache[(size_t)(it.pg * n + d)] = res;
+            }
+        }
+
+        void* d_k  = dput(kh);
+        void* d_p  = dput(ph);
+        void* d_cu = dalloc(sizeof cuh);
+        void* d_tl = dput(th);
+        void* d_sx = dalloc(sizeof sxh);
+        void* d_bt = dput(bth);
+        void* d_w  = dput(wh);
+        void* d_rp = with_rope ? dput(rh) : nullptr;
+        void* d_pg = dalloc((size_t)W_ * 4);
+        void* d_bp = dalloc((size_t)(W_ * (with_rope ? 3 : 1)) * 4);
+        void* d_nc = dalloc((size_t)seqs * 4);
+        void* d_ca = dput(cache_init);
+        st_memcpy(d_cu, cuh, sizeof cuh, hipMemcpyHostToDevice);
+        st_memcpy(d_sx, sxh, sizeof sxh, hipMemcpyHostToDevice);
+
+        RadTensor bp_t = with_rope ? T(d_bp, RAD_I32, { W_, 3 }) : T(d_bp, RAD_I32, { W_ });
+        std::vector<RadTensor> ts = {
+            T(d_k,  RAD_BF16, { NT, n }),
+            T(d_p,  RAD_I32,  { NT }),
+            T(d_cu, RAD_I32,  { seqs + 1 }),
+            T(d_tl, RAD_BF16, { slots, 1, ring, n }),
+            T(d_sx, RAD_I32,  { seqs, 1 }),
+            T(d_bt, RAD_I32,  { seqs, btw }),
+            T(d_w,  RAD_F32,  { n }),
+            T(d_rp, RAD_I32,  { 3, NT }),
+            T(d_pg, RAD_I32,  { W_ }),
+            bp_t,
+            T(d_nc, RAD_I32,  { seqs }),
+            T(d_ca, RAD_BF16, { pages, n }),
+        };
+        std::vector<RadParam> ps = {
+            PI("M", NT), PI("n", n), PI("ratio", ratio), PI("ring", ring),
+            PI("seqs", seqs), PI("work", W_), PI("rotary_dim", rot),
+            PF("eps", eps), PF("theta", theta), PF("scale", rscale), PF("wadd", wadd),
+            PS("dtype", "bf16"), PS("mode", mode),
+        };
+        if (sections) ps.push_back(PS("sections", sections));
+        if (chained)  ps.push_back(PI("chain", 1));
+        RadArgs a = make_args(ts, ps);
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) { *why = "launch rc=" + std::to_string(rc); return false; }
+
+        auto got_pg = dget<int32_t>(d_pg, (size_t)W_);
+        auto got_bp = dget<int32_t>(d_bp, (size_t)(W_ * (with_rope ? 3 : 1)));
+        auto got_nc = dget<int32_t>(d_nc, (size_t)seqs);
+        auto got_tl = dget<uint16_t>(d_tl, th.size());
+        auto got_ca = dget<uint16_t>(d_ca, cache_init.size());
+
+        for (int64_t s = 0; s < seqs; ++s) {
+            const int32_t wnc = (int32_t)((ph[(size_t)(cuh[s + 1] - 1)] + 1) / ratio);
+            if (got_nc[(size_t)s] != wnc) { *why = "nc mismatch"; return false; }
+        }
+        const int ncomp = with_rope ? 3 : 1;
+        for (int64_t w = 0; w < W_; ++w) {
+            const int32_t wpg = w < (int64_t)items.size() ? items[(size_t)w].pg : -1;
+            if (got_pg[(size_t)w] != wpg) { *why = "page mismatch"; return false; }
+            for (int c = 0; c < ncomp; ++c) {
+                const int32_t wbp = w < (int64_t)items.size() ? items[(size_t)w].bp[c] : 0;
+                if (got_bp[(size_t)(w * ncomp + c)] != wbp) { *why = "bpos mismatch"; return false; }
+            }
+        }
+        if (got_tl != want_state) { *why = "tail state mismatch"; return false; }
+
+        double num = 0.0, den = 0.0;
+        for (int64_t p = 0; p < pages; ++p) {
+            for (int64_t d = 0; d < n; ++d) {
+                const size_t idx = (size_t)(p * n + d);
+                if (!page_written[(size_t)p]) {
+                    if (got_ca[idx] != kFill) { *why = "untouched page overwritten"; return false; }
+                    continue;
+                }
+                const double diff = (double)h_bf16(got_ca[idx]) - want_cache[idx];
+                num += diff * diff;
+                den += want_cache[idx] * want_cache[idx];
+            }
+        }
+        const double rel = den > 0.0 ? std::sqrt(num / den) : -1.0;
+        if (!(rel >= 0.0 && rel < 0.01)) { *why = fmt("rel_l2 %.3e", rel); return false; }
+        return true;
+    };
+
+    std::string why;
+    bool pass = true;
+    pass = pass && run_one(128, 64, "neox",   nullptr,     0,  0,  0, false, false, 0,  &why);
+    pass = pass && run_one(128, 64, "neox",   nullptr,     0,  0,  0, false, true,  0,  &why);
+    pass = pass && run_one(128, 64, "neox",   nullptr,     0,  0,  0, false, false, 20, &why);
+    pass = pass && run_one(256, 64, "neox",   nullptr,     0,  0,  0, false, true,  0,  &why);
+    pass = pass && run_one(128, 64, "mrope",  "11 11 10", 11, 11, 10, true,  false, 0,  &why);
+    pass = pass && run_one(128, 64, "mrope",  "11 11 10", 11, 11, 10, false, true,  0,  &why);
+    pass = pass && run_one(128, 64, "imrope", "11 11 10", 11, 11, 10, true,  true,  0,  &why);
+    ok(what, pass, pass ? "neox/mrope/imrope n=128,256 plain+chain ok" : why);
+}
+
+/* qsa_work_bkey_tail with YaRN, against yarn_ref across 512K block-aligned positions. */
+static void qsa_work_bkey_tail_yarn_case(const Plugin& pl) {
+    const char* what = "qsa_work_bkey_tail YaRN vs double YaRN through 524284";
+    const RadKernelInfo* r = require_row(pl, "qsa_work_bkey_tail_bf16", what); if (!r) return;
+
+    static const int32_t yblk[] = { 0, 4, 4096, 262140, 262144, 500000, 524284 };
+    const int64_t seqs = (int64_t)(sizeof yblk / sizeof yblk[0]);
+    const int64_t n = 128, ratio = 4, ring = 7, rot = 64, NT = seqs * ratio;
+    const int64_t btw = 524284 / ratio + 1, pages = seqs * 2 + 2, W_ = seqs * 2;
+
+    std::vector<uint16_t> kh((size_t)(NT * n), h_to_bf16(1.0f));
+    std::vector<int32_t>  ph((size_t)NT), cuh((size_t)(seqs + 1)), sxh((size_t)seqs);
+    std::vector<int32_t>  bth((size_t)(seqs * btw), -1);
+    for (int64_t s = 0; s < seqs; ++s) {
+        cuh[(size_t)s] = (int32_t)(s * ratio);
+        sxh[(size_t)s] = (int32_t)s;
+        for (int64_t j = 0; j < ratio; ++j) ph[(size_t)(s * ratio + j)] = yblk[s] + (int32_t)j;
+        bth[(size_t)(s * btw + yblk[s] / ratio)] = (int32_t)(s * 2 + 1);
+    }
+    cuh[(size_t)seqs] = (int32_t)NT;
+
+    std::vector<uint16_t> th((size_t)(seqs * ring * n), h_to_bf16(0.0f));
+    std::vector<float>    wh((size_t)n, 1.0f);
+    std::vector<uint16_t> ca((size_t)(pages * n), h_to_bf16(0.0f));
+
+    void* d_k  = dput(kh);
+    void* d_p  = dput(ph);
+    void* d_cu = dput(cuh);
+    void* d_tl = dput(th);
+    void* d_sx = dput(sxh);
+    void* d_bt = dput(bth);
+    void* d_w  = dput(wh);
+    void* d_pg = dalloc((size_t)W_ * 4);
+    void* d_bp = dalloc((size_t)W_ * 4);
+    void* d_nc = dalloc((size_t)seqs * 4);
+    void* d_ca = dput(ca);
+
+    std::vector<RadTensor> ts = {
+        T(d_k,  RAD_BF16, { NT, n }),
+        T(d_p,  RAD_I32,  { NT }),
+        T(d_cu, RAD_I32,  { seqs + 1 }),
+        T(d_tl, RAD_BF16, { seqs, 1, ring, n }),
+        T(d_sx, RAD_I32,  { seqs, 1 }),
+        T(d_bt, RAD_I32,  { seqs, btw }),
+        T(d_w,  RAD_F32,  { n }),
+        T(nullptr, RAD_I32, { 3, NT }),
+        T(d_pg, RAD_I32,  { W_ }),
+        T(d_bp, RAD_I32,  { W_ }),
+        T(d_nc, RAD_I32,  { seqs }),
+        T(d_ca, RAD_BF16, { pages, n }),
+    };
+    std::vector<RadParam> ps = {
+        PI("M", NT), PI("n", n), PI("ratio", ratio), PI("ring", ring),
+        PI("seqs", seqs), PI("work", W_), PI("rotary_dim", rot),
+        PF("eps", 0), PF("theta", 1e7), PF("scale", 1), PF("wadd", 0), PS("dtype", "bf16"),
+        PF("yarn_factor", 2), PF("yarn_low", yarn_low(rot)), PF("yarn_high", yarn_high(rot)),
+        PF("yarn_magnitude", kYarnMag), PI("chain", 1),
+    };
+    RadArgs a = make_args(ts, ps);
+    bool passed = r->launch(&a, nullptr) == RAD_OK;
+    st_stream_sync(nullptr);
+    auto got = dget<uint16_t>(d_ca, ca.size());
+    double worst = 0.0;
+    for (int64_t s = 0; s < seqs; ++s) {
+        const int64_t pg = s * 2 + 1;
+        for (int64_t i = 0; i < n; ++i) {
+            double want = 1.0, tol = 0.0;
+            if (i < rot) {
+                const YarnRef y = yarn_ref(yblk[s], (int)(i % (rot / 2)), (int)rot, 1e7, 2.0,
+                                           yarn_low(rot), yarn_high(rot), kYarnMag);
+                want = i < rot / 2 ? y.c - y.s : y.c + y.s;
+                tol  = 2.0 * y.tol;
+            }
+            tol += std::fabs(want) * 0x1p-8 + 1e-6;
+            const double have = h_bf16(got[(size_t)(pg * n + i)]);
+            passed = passed && std::isfinite(have);
+            worst = std::max(worst, std::fabs(have - want) / tol);
+        }
+    }
+    ok(what, passed && worst <= 1.0, fmt("worst %.3g of the bf16 + f32 bound", worst));
+}
+
 /* gram_accum, against an f64 host Gram of the same dequantised bytes.
  *
  * The accumulate is what matters: a corpus is many launches into one buffer. So `h` is seeded with
@@ -38233,6 +38549,12 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe QSA compressed key, against the formula it implements\n");
         qsa_block_key_case(pl);
         qsa_block_key_yarn_case(pl);
+    }
+
+    if (sel("qsa_work_bkey_tail_bf16")) {
+        if (!g_case) std::printf("\nthe fused QSA key-side pass, against the formula it implements\n");
+        qsa_work_bkey_tail_case(pl);
+        qsa_work_bkey_tail_yarn_case(pl);
     }
 
     if (sel("logit_softcap_bf16")) {

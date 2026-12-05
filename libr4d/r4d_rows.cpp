@@ -1880,6 +1880,15 @@ static const RadConstraint cQsaScore[] = {
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
 };
 
+/* Fused QSA key-side pass (work list + block key + bounded tail store): one thread per dim at
+ * n = 128 or 256, ratio fixed at 4, even rotary_dim <= n. No bound on seqs for the same reason
+ * as qsa_work and qsa_score. */
+static const RadConstraint cQsaWorkBkeyTail[] = {
+    C_DIV("n", 128), C_GE("n", 128), C_LE("n", 256), C_EQ("ratio", 4), C_GE("ring", 4),
+    C_GE("work", 1), C_DIV("rotary_dim", 2), C_GE("rotary_dim", 0), C_LE("rotary_dim", 256),
+    C_IN("dtype", "bf16"),
+};
+
 /* The head dim is bounded by the LDS row the block reduction needs, and the rotary width by the
  * neox pairing (`rot/2` apart, so even and inside the head). The bounds are the kernel's. */
 
@@ -4696,6 +4705,15 @@ ROW_DEV_NOTUNE("qsa_score_bf16", "qsa_score", "attn",
     "bf16 queries and block keys, an i32 page-id table, f32 scores; a negative table entry scores -inf and not zero",
     R4D_PRIO_ONLY, cQsaScore, r4d_rad_qsa_score, nullptr, nullptr, nullptr, r4d_shape_qsa_score),
 
+/* Fused QSA key-side pass: work list, mean/RMSNorm/RoPE block key, and bounded alias-free tail
+ * store in one launch, eliminating the staging plane round-trip and two dispatch barriers. */
+ROW_DEV_NOTUNE("qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
+    "fused QSA indexer key side: work list, mean/RMSNorm/RoPE block key, and bounded tail store",
+    "n 128 or 256, ratio 4, ring >= 4, even rotary_dim <= n, mode neox/mrope/imrope, optional YaRN",
+    "bf16 raw keys and tail state, f32 or bf16 gain, i32 tables, bf16 block-key cache",
+    R4D_PRIO_ONLY, cQsaWorkBkeyTail, r4d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr,
+    r4d_shape_qsa_work_bkey_tail),
+
 /* The only query-independent piece of QSA, hence a kernel of its own: a block key is fixed once
  * its tokens exist, so it is built when the last arrives and read by every later query. */
 
@@ -5515,7 +5533,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the
          * norm-rope-gate producers in front of the selection and of the attention */
-        "qsa_score_bf16",
+        "qsa_score_bf16", "qsa_work_bkey_tail_bf16",
         "qsa_select_i32", "qk_norm_rope_gate",
         /* Inkling 2's: SiTU and the fused 128-group norm in front of its chained int8 GEMMs (121
          * a verify pass, each of which left a packet-processor gap: tp 2, depth 7, one stream

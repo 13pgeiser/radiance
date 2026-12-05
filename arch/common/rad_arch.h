@@ -1742,16 +1742,23 @@ inline RadOperand rope_posmc(const Geom& g, const RadBatch* b, int64_t T) {
 inline bool rope_mixed(const RadBatch* b) { return b->rope_pos && b->rope_mixed; }
 
 /* A rotary op declared with the geometry's YaRN coefficients appended. Without YaRN the
- * parameters are passed unchanged, so op identities and tune keys do not change. */
+ * parameters are passed unchanged, so op identities and tune keys do not change. When `optional`
+ * is true, the op is declared via RAD_OP_OPT so an unsupported geometry or backend leaves no
+ * device hole. */
 inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
-                          const RadParam* params, int n, const rad_weight* weights, int nw) {
-    if (g.yarn.factor == 0.0f) return rad_decl_op(b, name, params, n, weights, nw);
+                          const RadParam* params, int n, const rad_weight* weights, int nw,
+                          bool optional = false) {
+    auto emit = [&](const RadParam* p, int np) {
+        return optional ? rad_decl_op_optional(b, name, p, np, weights, nw)
+                        : rad_decl_op(b, name, p, np, weights, nw);
+    };
+    if (g.yarn.factor == 0.0f) return emit(params, n);
     std::vector<RadParam> p(params, params + n);
     p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
     p.push_back(RAD_F64("yarn_low", g.yarn.low));
     p.push_back(RAD_F64("yarn_high", g.yarn.high));
     p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
-    return rad_decl_op(b, name, p.data(), (int)p.size(), weights, nw);
+    return emit(p.data(), (int)p.size());
 }
 
 /* Reads a model's rotary scaling into `g.rope_scale` and `g.yarn`. Every architecture calls it
