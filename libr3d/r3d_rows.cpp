@@ -1477,6 +1477,12 @@ static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
 
+/* The control vector's projection (r3dh_hc_bf16.hip): a bf16 stream, one unit f32 direction for
+ * every stream, an int32 switch per row. */
+static const RadConstraint cHcProject[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+
 static const RadConstraint cQsaScore[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 1), C_LE("heads", 8),
     C_GE("blocks", 1), C_IN("dtype", "bf16"),
@@ -2777,6 +2783,12 @@ ROW_DEV_NOTUNE("hc_write_bf16", "hc_write", "norm",
     "any M, any n, hc 2..8",
     "bf16 throughout",
     R3D_PRIO_ONLY, cHcPlain, r3d_rad_hc_write, nullptr, nullptr, nullptr, r3d_shape_hc_write),
+
+ROW_DEV_NOTUNE("hc_project_bf16", "hc_project", "norm",
+    "control vector: project (on > 0) or add (on < 0) over hc streams",
+    "any M, any n, hc 1..8",
+    "bf16 stream, f32 direction, i32 switch",
+    R3D_PRIO_ONLY, cHcProject, r3d_rad_hc_project, nullptr, nullptr, nullptr, r3d_shape_hc_project, nullptr, nullptr, RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 
 ROW_DEV("ar_hc_write", "ar_hc_write", "norm",
     "the two-rank all-reduce and the gated residual's write that always follows it, in one kernel: h[s] += inj[s] * y over the reduced y",

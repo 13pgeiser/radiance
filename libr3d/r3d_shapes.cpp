@@ -121,6 +121,19 @@ int r3d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     R3D_PICK(list);
 }
 
+/* hc_project's three: the bf16 stream (in place), the layer's unit f32 direction, and the int32
+ * per-row switch. The switch is an index domain: 0 or 1. */
+int r3d_shape_hc_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, hc * n),                                  /* h, in place */
+        opd((uint32_t) RAD_F32, n),                         /* v */
+        opd_idx(M, 1, 1, 0),                                /* on: 0 or 1 */
+    };
+    R3D_PICK(list);
+}
+
 /* The QSA block score. The block-key store's height is the KV pool's page count, which the
  * runtime decides, so `blocks` gives the widest a table entry can address: a bound, not the plan.
  * Table entries are page ids. */

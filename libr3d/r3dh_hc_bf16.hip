@@ -8,7 +8,8 @@
 //
 // `hc_enter` starts the stream (the embedding lookup's result copied into every sub-stream), and
 // `hc_write` adds a block's gated product back into every sub-stream, in place on the unnormed
-// stream. `hc_read` and `hc_project` are not ported.
+// stream. `hc_project` is the control vector's projection over the streams. `hc_read` is not
+// ported.
 //
 // Returns a negative code instead of throwing, for the reason given in r3dh_gemm_fp8a8.hip.
 #include "r3dh_chain.h"
@@ -79,6 +80,53 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
     hc_write_kernel_body(y, inj, h, rows, n, hc, yrow, irow, hrow);
     if (CH::on) r3dh_chain_done();
 }
+
+/* ============================================================== hc_project
+ *
+ * The control vector (core/cvec.h): h[s] -= scale * (h[s] . v) * v for each of the hc streams of a
+ * row whose `on` flag is 1 -- llama.cpp's `--cvec-mode project`, issued after a layer's write into
+ * the stream. ONE direction for every stream: the dot is per stream, against the same v. One
+ * workgroup per (row, stream), and a zero flag is not read and not written, so an unprojected
+ * request's stream is the stock model's.
+ *
+ * A nonzero flag also names the row's direction and mode: positive `sw` projects along the n
+ * floats at `v + (sw - 1)` (1 is `v` itself), negative `sw` adds `scale * d` with `d` at
+ * `v + (-sw - 1)` (-1 is `v` itself). With control-vector slots each row of one launch reads its
+ * own slot's block of the table, and projection and additive rows may share one launch. */
+__global__ __launch_bounds__(kThreads)
+void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
+                       const int32_t* __restrict__ on, long rows, long n, long hrow, float scale) {
+    const long r = blockIdx.y;
+    if (r >= rows) return;
+    const int32_t sw = on[r];
+    if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
+    unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
+    if (sw < 0) {
+        const float* __restrict__ d = v + (-(long)sw - 1);
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
+        return;
+    }
+    const float* __restrict__ d = v + ((long)sw - 1); /* this row's direction */
+
+    float acc = 0.0f;
+    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
+    /* A wave sums itself and the waves meet in LDS, at kWave 32: the shuttle is the wave's own
+     * width here, not the 64 a 64-wide __shfl_down would assume but gfx12 does not run. */
+    __shared__ float s_g[kWaves];
+    const float w = r3dh_wave_sum(acc);
+    if ((threadIdx.x % kWave) == 0) s_g[threadIdx.x / kWave] = w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float g = 0.0f;
+        for (int k = 0; k < kWaves; ++k) g += s_g[k];
+        s_g[0] = g * scale;
+    }
+    __syncthreads();
+
+    const float g = s_g[0];
+    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
+}
 }  // namespace
 
 enum { HCE_X = 0, HCE_H };
@@ -141,4 +189,28 @@ extern "C" int r3d_rad_hc_write(const RadArgs* a, RadStream stream) {
                                                                   : R3DH_HCW(HaloUnchained);
 #undef R3DH_HCW
     return erc;
+}
+
+enum { HCP_H = 0, HCP_V, HCP_ON };
+
+/* The control vector's projection. `v` is one layer's unit direction, [n], used for EVERY stream
+ * (the dot is per stream against the same direction): a [hc, n] table is refused here rather than
+ * read as one direction a stream, which is what a per-stream offset would silently do. */
+extern "C" int r3d_rad_hc_project(const RadArgs* a, RadStream stream) {
+    const RadTensor* h  = r3dh_opt(a, HCP_H);
+    const RadTensor* v  = r3dh_opt(a, HCP_V);
+    const RadTensor* on = r3dh_opt(a, HCP_ON);
+    if (!h || !v || !on) return R3DH_NO(RAD_E_INVAL);
+    R3DH_DT(h, RAD_BF16); R3DH_DT(v, RAD_F32); R3DH_DT(on, RAD_I32);
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    long long vrows = 0, onrows = 0;
+    if (r3dh_rows_pitch(v, n, &vrows) < 0 || vrows != 1) return R3DH_NO(RAD_E_STRIDE);
+    if (r3dh_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return R3DH_NO(RAD_E_STRIDE);
+
+    return R3DH_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
+                    0, (unsigned short*)h->data, (const float*)v->data,
+                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow,
+                    (float)r3dh_getf(a, "scale", 1.0));
 }
