@@ -17854,3 +17854,191 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
 
     restore_env();
 }
+
+/* DFlash2 guards gated_had_quant_i8g and qkv_norm_rope_kv_store preconditions and probes both
+ * through RAD_OP_OPT so unsupported shapes or missing device kernels leave zero mandatory misses
+ * (zero Program::device_holes). */
+TEST(dflash2_optional_op_probes_guard_unsupported_shapes_and_leave_no_holes) {
+    /* Unsupported kv_dtype (f8e4m3): qkv_norm_rope_kv_store is skipped completely. */
+    {
+        MetaKV mk = with_dflash2(q4_small());
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        ctx.max_spec = 7;
+        ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }),
+                   RAD_OK);
+        int qkr_ops = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "qkv_norm_rope_kv_store") ++qkr_ops;
+        CHECK_EQ(qkr_ops, 0);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].df.op_qkr[0], RAD_NULL_HANDLE);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].df.op_cqkr[0], RAD_NULL_HANDLE);
+    }
+
+    /* Rotated int8 drafter with supported bf16/i8 KV: both gated_had_quant_i8g and
+     * qkv_norm_rope_kv_store (query + context) are probed with RAD_OP_OPT, and when refused by
+     * the backend they fall back cleanly with zero non-optional misses. */
+    RadEncoding iq8r{};
+    rad_enc_clear(&iq8r);
+    rad_enc_copy_str(iq8r.scheme, "affine");
+    rad_enc_add_plane(&iq8r, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&iq8r, "scale", RAD_U8, 1, rad::arch::RAD_I8_GROUP_WIDE);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&iq8r));
+
+    for (bool use_256 : { false, true }) {
+        for (bool refuse : { false, true }) {
+            MetaKV mk = with_dflash2(q4_small());
+            RadBuilder b;
+            const RadEncoding denc = use_256 ? iq8r : fwht_enc(RAD_I8);
+            b.encs = { { "draft_head", u2_head() }, { "dflash.fc", denc }, { "dflash.blk.", denc } };
+            if (refuse) {
+                b.refuse.insert("gated_had_quant_i8g");
+                b.refuse.insert("qkv_norm_rope_kv_store");
+            }
+            RadBuildCtx ctx = q4_ctx(0, 1);
+            ctx.max_spec = 7;
+            ctx.kv_dtype = use_256 ? RAD_I8 : RAD_BF16;
+            REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }),
+                       RAD_OK);
+
+            int ghq_ops = 0, qkr_ops = 0, mandatory_misses = 0;
+            for (const RecOp& o : b.ops) {
+                if (o.op == "gated_had_quant_i8g") {
+                    ++ghq_ops;
+                    CHECK(o.optional);
+                }
+                if (o.op == "qkv_norm_rope_kv_store") {
+                    ++qkr_ops;
+                    CHECK(o.optional);
+                }
+                if (!o.resolved && !o.optional) ++mandatory_misses;
+            }
+            CHECK_EQ(ghq_ops, 1);
+            CHECK(qkr_ops > 0);
+            CHECK_EQ(mandatory_misses, 0);
+            const auto& df = qwen4exp_fp8::g_model[0].df;
+            if (refuse) {
+                CHECK_EQ(df.op_act_q, RAD_NULL_HANDLE);
+                CHECK_EQ(df.op_qkr[0], RAD_NULL_HANDLE);
+                CHECK_EQ(df.op_cqkr[0], RAD_NULL_HANDLE);
+            } else {
+                CHECK(df.op_act_q != RAD_NULL_HANDLE);
+                CHECK(df.op_qkr[0] != RAD_NULL_HANDLE);
+                CHECK(df.op_cqkr[0] != RAD_NULL_HANDLE);
+            }
+        }
+    }
+
+    /* Non-bf16 activation dtype skips gated_had_quant_i8g and qkv_norm_rope_kv_store. */
+    {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() },
+                   { "dflash.fc", fwht_enc(RAD_I8) },
+                   { "dflash.blk.", fwht_enc(RAD_I8) } };
+        rad::arch::Names nm;
+        rad::arch::Geom g{};
+        g.n_layer     = 1;
+        g.n_embd      = 512;
+        g.n_head      = 4;
+        g.n_head_all  = 4;
+        g.n_head_kv   = 2;
+        g.n_head_kv_all = 2;
+        g.head_dim    = 128;
+        g.n_ff        = 512;
+        g.n_ff_all    = 512;
+        g.n_vocab     = 1024;
+        g.n_vocab_all = 1024;
+        g.max_tok     = 32;
+        g.max_seqs    = 2;
+        g.max_ctx     = 256;
+        g.world       = 1;
+        g.rank        = 0;
+        g.eps         = 1e-6f;
+        g.theta       = 1e6f;
+        g.rope_scale  = 1.0f;
+        g.act_dtype   = RAD_F16;
+        g.dtype       = "f16";
+        g.kv_dtype    = "f16";
+
+        RadKVGroupDecl kd{};
+        kd.kind      = RAD_KV_FULL;
+        kd.dtype     = RAD_F16;
+        kd.n_head_kv = g.n_head_kv;
+        kd.head_dim  = g.head_dim;
+        const rad_kvgroup kv = rad_decl_kv_group(&b, "kv_draft", &kd);
+        REQUIRE(kv != RAD_NULL_HANDLE);
+
+        const rad_weight tok = rad::arch::decl_w(&b, "token_embd.weight", RAD_F16,
+                                                 { g.n_vocab, g.n_embd },
+                                                 RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                                                 rad::arch::grp_model());
+        rad::arch::Dflash2::Config dc{};
+        dc.n_taps   = 1;
+        dc.block    = 4;
+        dc.taps     = 2;
+        dc.group    = 16;
+        dc.sel_rank = 32;
+        dc.sel_topk = 4;
+        dc.act_i8   = true;
+        dc.act_g8   = 128;
+
+        const int64_t qr = g.max_seqs * dc.block;
+        const int64_t sr = g.max_seqs * dc.steps();
+        const int64_t qd = g.n_head * g.head_dim;
+        const int64_t kvd = g.n_head_kv * g.head_dim;
+        rad::arch::Dflash2::Wire w{};
+        w.src     = rad::arch::decl_b(&b, "df_src", g.act_dtype, { g.max_tok, g.n_embd });
+        w.c       = rad::arch::decl_b(&b, "df_c", g.act_dtype, { g.max_tok, g.n_embd });
+        w.ck      = rad::arch::decl_b(&b, "df_ck", g.act_dtype, { g.max_tok, kvd });
+        w.cv      = rad::arch::decl_b(&b, "df_cv", g.act_dtype, { g.max_tok, kvd });
+        w.x       = rad::arch::decl_b(&b, "df_x", g.act_dtype, { qr, g.n_embd });
+        w.h       = rad::arch::decl_b(&b, "df_h", g.act_dtype, { qr, g.n_embd });
+        w.h2      = rad::arch::decl_b(&b, "df_h2", g.act_dtype, { qr, g.n_embd });
+        w.coef    = rad::arch::decl_b(&b, "df_coef", g.act_dtype, { qr, dc.coef_dim(g.n_embd) });
+        w.q       = rad::arch::decl_b(&b, "df_q", g.act_dtype, { qr, qd });
+        w.k       = rad::arch::decl_b(&b, "df_k", g.act_dtype, { qr, kvd });
+        w.v       = rad::arch::decl_b(&b, "df_v", g.act_dtype, { qr, kvd });
+        w.attn    = rad::arch::decl_b(&b, "df_attn", g.act_dtype, { qr, qd });
+        w.gate_up = rad::arch::decl_b(&b, "df_gate_up", g.act_dtype, { qr, 2 * g.n_ff });
+        w.ffn     = rad::arch::decl_b(&b, "df_ffn", g.act_dtype, { qr, g.n_ff });
+        w.srcq    = rad::arch::decl_b(&b, "df_srcq", RAD_I8, { g.max_tok, g.n_embd });
+        w.srcs    = rad::arch::decl_b(&b, "df_srcs", RAD_F32, { g.max_tok, g.n_embd / 128 });
+        w.cq      = rad::arch::decl_b(&b, "df_cq", RAD_I8, { g.max_tok, g.n_embd });
+        w.cs      = rad::arch::decl_b(&b, "df_cs", RAD_F32, { g.max_tok, g.n_embd / 128 });
+        w.h2q     = rad::arch::decl_b(&b, "df_h2q", RAD_I8, { qr, g.n_embd });
+        w.h2s     = rad::arch::decl_b(&b, "df_h2s", RAD_F32, { qr, g.n_embd / 128 });
+        w.atq     = rad::arch::decl_b(&b, "df_atq", RAD_I8, { qr, qd });
+        w.ats     = rad::arch::decl_b(&b, "df_ats", RAD_F32, { qr, qd / 128 });
+        w.ffq     = rad::arch::decl_b(&b, "df_ffq", RAD_I8, { qr, g.n_ff });
+        w.ffs     = rad::arch::decl_b(&b, "df_ffs", RAD_F32, { qr, g.n_ff / 128 });
+        w.sel_h   = rad::arch::decl_b(&b, "df_selh", g.act_dtype, { sr, g.n_embd });
+        w.hp      = rad::arch::decl_b(&b, "df_hp", g.act_dtype, { sr, dc.sel_rank });
+        w.dq      = rad::arch::decl_b(&b, "df_dq", RAD_I8, { sr, g.n_embd });
+        w.ds      = rad::arch::decl_b(&b, "df_ds", RAD_F32, { sr, 1 });
+        w.dsum    = rad::arch::decl_b(&b, "df_dsum", RAD_F32, { g.n_embd / 128, 16 });
+        w.dlog    = rad::arch::decl_b(&b, "df_dlog", g.act_dtype, { sr, g.n_vocab });
+        w.cand    = rad::arch::decl_b(&b, "df_cand", RAD_I32, { sr, dc.sel_topk });
+        w.unary   = rad::arch::decl_b(&b, "df_unary", RAD_F32, { sr, dc.sel_topk });
+        w.tokens  = rad::arch::decl_b(&b, "dflash_tokens", RAD_I32, { g.max_seqs, dc.steps() });
+
+        rad::arch::Dflash2 df;
+        REQUIRE_EQ(stderr_of_rc([&] {
+            return df.declare(&b, nm, g, dc, 0, kv, tok, "draft", "lm_head.weight", w);
+        }), RAD_OK);
+
+        int ghq_ops = 0, qkr_ops = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op == "gated_had_quant_i8g") ++ghq_ops;
+            if (o.op == "qkv_norm_rope_kv_store") ++qkr_ops;
+        }
+        CHECK_EQ(ghq_ops, 0);
+        CHECK_EQ(qkr_ops, 0);
+        CHECK_EQ(df.op_act_q, RAD_NULL_HANDLE);
+        CHECK_EQ(df.op_qkr[0], RAD_NULL_HANDLE);
+        CHECK_EQ(df.op_cqkr[0], RAD_NULL_HANDLE);
+    }
+}

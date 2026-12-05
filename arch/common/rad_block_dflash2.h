@@ -677,8 +677,9 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_qh2 = dflash_decl_quant(b, qop, qrows, g.n_embd, qgr, g.dtype, w.h2,   w.h2q, w.h2s);
     op_qat = dflash_decl_quant(b, qop, qrows, qd,       qgr, g.dtype, w.attn, w.atq, w.ats);
     op_qff = dflash_decl_quant(b, qop, qrows, g.n_ff,   qgr, g.dtype, w.ffn,  w.ffq, w.ffs);
-    if (cfg.act_i8 && rad_op_declared(b, "gated_had_quant_i8g")) {
-        op_act_q = rw(b, RAD_OP(b, "gated_had_quant_i8g",
+    if (cfg.act_i8 && (qgr == 128 || qgr == 256) && !std::strcmp(g.dtype, "bf16") &&
+        g.n_ff % qgr == 0 && rad_op_declared(b, "gated_had_quant_i8g")) {
+        op_act_q = rw(b, RAD_OP_OPT(b, "gated_had_quant_i8g",
                            RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
                                       RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
                                       RAD_STR("act", "silu")),
@@ -773,20 +774,20 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * two rmsnorms, the two ropes and kv_store (docs/OPS.md), which stay declared beside it for
      * a library that does not. No YaRN (the fold takes none). */
     {
-        /* Only for a shape a library serves: an op declared for one that resolves to no device
-         * kernel is a hole that refuses startup (Program::device_holes), whether or not it is
-         * issued, so the block asks within libr4d's span for the fold (head_dim 256 to 512 in
-         * steps of 256, bf16 rows, either cache). Qwen3.8's DFlash2 drafter (head_dim 128) keeps
-         * the chain. */
+        /* Probe only shapes the fused kernel serves (head_dim 128, 256 or 512, bf16 rows, bf16
+         * or i8 KV cache) and use RAD_OP_OPT so libraries without a matching device kernel
+         * decline cleanly without recording fatal Program::device_holes(). */
+        const bool kv_ok = g.kv_dtype &&
+                           (!std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8"));
         const bool fold_shape = (g.head_dim == 128 ||
                                  (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
-                                !std::strcmp(g.dtype, "bf16");
+                                !std::strcmp(g.dtype, "bf16") && kv_ok;
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const int64_t bsz = rad_kv_block_size(b, kv);
             for (int64_t l = 0; l < g.n_layer; ++l) {
                 const int i = (int)l;
-                op_qkr[i] = RAD_OP(b, "qkv_norm_rope_kv_store",
+                op_qkr[i] = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
                                           RAD_INT("n_head", g.n_head),
                                           RAD_INT("n_head_kv", g.n_head_kv),
@@ -806,7 +807,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
              * `q_w` as k's norm, neither read), the context rows' slots. */
             for (int64_t l = 0; op_qkr[0] && l < g.n_layer; ++l) {
                 const int i = (int)l;
-                op_cqkr[i] = RAD_OP(b, "qkv_norm_rope_kv_store",
+                op_cqkr[i] = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                                 RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
                                            RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
                                            RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
