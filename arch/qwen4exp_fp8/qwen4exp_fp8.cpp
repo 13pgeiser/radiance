@@ -362,6 +362,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2"));
 
     Dflash2::Config dc{};
+    {
+        const char* re = std::getenv("RADIANCE_DF2_REPL");
+        const bool repl_ok = !(re && re[0] == '0' && !re[1]);
+        if (repl_ok && dg.world > 1 && dg.n_embd <= 2048) {
+            dc.repl_layers = true;
+            dg.n_head      = dg.n_head_all;
+            dg.n_head_kv   = dg.n_head_kv_all;
+            dg.n_ff        = dg.n_ff * dg.world;
+        }
+    }
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
     dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
