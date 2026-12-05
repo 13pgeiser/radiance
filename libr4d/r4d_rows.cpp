@@ -5231,6 +5231,16 @@ static int r4d_attn_gq_chain_on(void) {
     return on;
 }
 
+/* R4D_LORA_CHAIN=1 (read once a process): the tiled LoRA rows chain (rad_kernel_chain below).
+ * Unset, they stay plain, as before. */
+static int r4d_lora_chain_on(void) {
+    static const int on = [] {
+        const char* e = std::getenv("R4D_LORA_CHAIN");
+        return e && e[0] == '1' && e[1] == 0 ? 1 : 0;
+    }();
+    return on;
+}
+
 /* Which rows can chain (RadKernelChainFn, rad_abi.h): every kernel their launch emits has a
  * chained form (r4d_chain.h) the launch selects from the `chain` parameter. A row joins this list
  * only once all of its kernels have one.
@@ -5415,6 +5425,20 @@ extern "C" int rad_kernel_chain(int i) {
             "attn_decode_ghq_h256_gqa6_bs4_i4r",    "attn_decode_ghq_h256_gqa6_bs4_i6r",
         };
         for (const char* p : kGated)
+            if (std::strcmp(k->name, p) == 0) return 2;
+    }
+    /* The tiled LoRA pair, opt-in (R4D_LORA_CHAIN=1): a looped model's adapter issues a shrink and
+     * an expand behind each targeted projection, 438 launches a verify pass of looped Qwen3.8-
+     * Flash-Next at tp 2, each behind a barrier bit while plain. Their chained forms (r4d_lora_bf16
+     * .hip) wait in the prologue with the full acquire. The shrink rows' scalar fallback (f16 / f32
+     * activations, a group inside a step) and steps over kR4dChainMaxRows launch the plain form,
+     * which keeps its barrier (only kernels named r4dchain* are chained). */
+    if (r4d_lora_chain_on()) {
+        static const char* const kLora[] = {
+            "lora_shrink_wmma", "lora_shrink_wmma_q", "lora_expand_tiled",
+            "lora_shrink_w_wmma", "lora_expand_w_tiled",
+        };
+        for (const char* p : kLora)
             if (std::strcmp(k->name, p) == 0) return 2;
     }
     /* The host-mailbox twins (host_twins, --p2p off) of the two-rank fused writes: the same

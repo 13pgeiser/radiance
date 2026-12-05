@@ -58,6 +58,7 @@
 #include "r4d_keyed.h"
 #include "r4d_plugin.h"
 #include "r4d_launch.h"
+#include "r4d_chain.h"
 #include "rad_plugin.h"
 
 namespace r4d_lora {
@@ -375,7 +376,7 @@ __device__ __forceinline__ lr_v8f wmma_bf16(lr_v8s a, lr_v8s b, lr_v8f c) {
  * stored; a WMMA's output column depends on that column of B alone, so it cannot reach the rows
  * that are stored. */
 template <int ADT, bool VX, bool VA>
-__global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArgs T) {
+__device__ __forceinline__ void lora_shrink_wmma_body(const ShrinkTArgs& T) {
     __shared__ float red[kShWaves][kShJT * kShMT];      /* [wave][j][m] */
     __shared__ int sh_slot[kShMT], sh_list[kShMT];
     __shared__ int sh_n;
@@ -481,6 +482,16 @@ __global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArg
     }
 }
 
+/* The kernel, plain or chained (r4d_chain.h; R4D_LORA_CHAIN=1, r4d_rows.cpp). The body's returns
+ * are block-uniform, so every block reaches r4d_chain_done once, after its last store (the K
+ * split's reducer resets its counter before it). The arithmetic is the body's either way. */
+template <int ADT, bool VX, bool VA, class CH = R4dUnchained>
+__global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArgs T) {
+    if (CH::on) r4d_chain_wait();
+    lora_shrink_wmma_body<ADT, VX, VA>(T);
+    if (CH::on) r4d_chain_done();
+}
+
 /* Expand, one block a (128 columns, 32 rows, z), 8 waves: wave w owns rows 4w..4w+3 and lane l
  * columns 4l..4l+3, sixteen outputs a thread. B[s]'s slab [128 columns][32 j] is staged as f32
  * (a bf16 widens exactly) and t's [32 rows][32 j] beside it; every output runs the scalar row's
@@ -488,7 +499,7 @@ __global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArg
  * zero and only its own rows are written back: a row of another slot accumulates against zeros it
  * never stores. V: B is dense, 16-byte aligned and R a multiple of 8, so 16-byte loads. */
 template <int YDT, bool V>
-__global__ __launch_bounds__(kExThreads) void lora_expand_tiled_kernel(ExpandTArgs T) {
+__device__ __forceinline__ void lora_expand_tiled_body(const ExpandTArgs& T) {
     __shared__ float bs[kExJC][kExNT];
     __shared__ float ts[kExJC][kExMT];
     __shared__ int ex_slot[kExMT], ex_list[kExMT];
@@ -595,6 +606,14 @@ __global__ __launch_bounds__(kExThreads) void lora_expand_tiled_kernel(ExpandTAr
             }
         }
     }
+}
+
+/* The kernel, plain or chained, as lora_shrink_wmma_kernel: the body's returns are block-uniform. */
+template <int YDT, bool V, class CH = R4dUnchained>
+__global__ __launch_bounds__(kExThreads) void lora_expand_tiled_kernel(ExpandTArgs T) {
+    if (CH::on) r4d_chain_wait();
+    lora_expand_tiled_body<YDT, V>(T);
+    if (CH::on) r4d_chain_done();
 }
 
 /* lora_expand_mm: the same delta on the WMMA, t rounded to bf16, for the passes whose rows are
@@ -1033,24 +1052,34 @@ static unsigned* shrink_ctr(const void* t, int64_t n, RadStream stream) {
 }
 
 template <int ADT, bool VX, bool VA>
-static void launch_shrink_wmma(const ShrinkTArgs& P, dim3 grid, RadStream stream) {
+static void launch_shrink_wmma(const ShrinkTArgs& P, dim3 grid, bool chain, RadStream stream) {
     (void)stream;
-    R4D_KLAUNCH(R4D_KNAME(lora_shrink_wmma_kernel<ADT, VX, VA>), grid, dim3(kShThreads),
-                (hipStream_t)stream, P);
+    if (chain) {
+        R4D_KLAUNCH(R4D_KNAME(lora_shrink_wmma_kernel<ADT, VX, VA, r4dchain>), grid,
+                    dim3(kShThreads), (hipStream_t)stream, P);
+    } else {
+        R4D_KLAUNCH(R4D_KNAME(lora_shrink_wmma_kernel<ADT, VX, VA>), grid, dim3(kShThreads),
+                    (hipStream_t)stream, P);
+    }
 }
 template <int ADT>
-static void launch_shrink_wmma_v(const ShrinkTArgs& P, dim3 grid, bool vx, bool va,
+static void launch_shrink_wmma_v(const ShrinkTArgs& P, dim3 grid, bool vx, bool va, bool chain,
                                  RadStream stream) {
-    if (vx && va)  launch_shrink_wmma<ADT, true, true>(P, grid, stream);
-    else if (vx)   launch_shrink_wmma<ADT, true, false>(P, grid, stream);
-    else if (va)   launch_shrink_wmma<ADT, false, true>(P, grid, stream);
-    else           launch_shrink_wmma<ADT, false, false>(P, grid, stream);
+    if (vx && va)  launch_shrink_wmma<ADT, true, true>(P, grid, chain, stream);
+    else if (vx)   launch_shrink_wmma<ADT, true, false>(P, grid, chain, stream);
+    else if (va)   launch_shrink_wmma<ADT, false, true>(P, grid, chain, stream);
+    else           launch_shrink_wmma<ADT, false, false>(P, grid, chain, stream);
 }
 template <int YDT, bool V>
-static void launch_expand_tiled(const ExpandTArgs& P, dim3 grid, RadStream stream) {
+static void launch_expand_tiled(const ExpandTArgs& P, dim3 grid, bool chain, RadStream stream) {
     (void)stream;
-    R4D_KLAUNCH(R4D_KNAME(lora_expand_tiled_kernel<YDT, V>), grid, dim3(kExThreads),
-                (hipStream_t)stream, P);
+    if (chain) {
+        R4D_KLAUNCH(R4D_KNAME(lora_expand_tiled_kernel<YDT, V, r4dchain>), grid,
+                    dim3(kExThreads), (hipStream_t)stream, P);
+    } else {
+        R4D_KLAUNCH(R4D_KNAME(lora_expand_tiled_kernel<YDT, V>), grid, dim3(kExThreads),
+                    (hipStream_t)stream, P);
+    }
 }
 
 template <int YDT, bool V>
@@ -1129,11 +1158,13 @@ int r4d_rad_lora_shrink_wmma(const RadArgs* a, RadStream stream) {
     const bool vx = P.a_cs == 1 && xa % 16 == 0 && P.a_rs % (adt == kBF16 ? 8 : 16) == 0;
     const bool va = P.la_s2 == 1 && pa % 16 == 0 && P.la_s1 % 8 == 0 && P.la_s0 % 8 == 0;
     const dim3 grid((unsigned)(pl.jt * pl.ks), (unsigned)rt, (unsigned)T.Z);
+    /* The chained form when the core asks (a chained row, R4D_LORA_CHAIN) and the step is short. */
+    const bool ch = rad_args_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     switch (adt) {
-        case kBF16: launch_shrink_wmma_v<kBF16>(T, grid, vx, va, stream); break;
-        case kE4M3: launch_shrink_wmma_v<kE4M3>(T, grid, vx, va, stream); break;
-        case kE5M2: launch_shrink_wmma_v<kE5M2>(T, grid, vx, va, stream); break;
-        default:    launch_shrink_wmma_v<kI8>(T, grid, vx, va, stream);   break;
+        case kBF16: launch_shrink_wmma_v<kBF16>(T, grid, vx, va, ch, stream); break;
+        case kE4M3: launch_shrink_wmma_v<kE4M3>(T, grid, vx, va, ch, stream); break;
+        case kE5M2: launch_shrink_wmma_v<kE5M2>(T, grid, vx, va, ch, stream); break;
+        default:    launch_shrink_wmma_v<kI8>(T, grid, vx, va, ch, stream);   break;
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1167,13 +1198,14 @@ int r4d_rad_lora_expand_tiled(const RadArgs* a, RadStream stream) {
     const bool v = P.lb_s2 == 1 && (uintptr_t)P.lb % 16 == 0 && P.lb_s1 % 8 == 0 &&
                    P.lb_s0 % 8 == 0 && P.R % 8 == 0;
     const dim3 grid((unsigned)nt, (unsigned)rt, (unsigned)T.Z);
+    const bool ch = rad_args_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     switch (ydt) {
-        case kBF16: v ? launch_expand_tiled<kBF16, true>(T, grid, stream)
-                      : launch_expand_tiled<kBF16, false>(T, grid, stream); break;
-        case kF16:  v ? launch_expand_tiled<kF16, true>(T, grid, stream)
-                      : launch_expand_tiled<kF16, false>(T, grid, stream);  break;
-        default:    v ? launch_expand_tiled<kF32, true>(T, grid, stream)
-                      : launch_expand_tiled<kF32, false>(T, grid, stream);  break;
+        case kBF16: v ? launch_expand_tiled<kBF16, true>(T, grid, ch, stream)
+                      : launch_expand_tiled<kBF16, false>(T, grid, ch, stream); break;
+        case kF16:  v ? launch_expand_tiled<kF16, true>(T, grid, ch, stream)
+                      : launch_expand_tiled<kF16, false>(T, grid, ch, stream);  break;
+        default:    v ? launch_expand_tiled<kF32, true>(T, grid, ch, stream)
+                      : launch_expand_tiled<kF32, false>(T, grid, ch, stream);  break;
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
