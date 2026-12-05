@@ -8680,13 +8680,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                     break;
                 }
                 /* every expert its own bytes: one plane a class, an entry a 256-aligned stride */
-                /* R4D_PERF_IQR_SPREAD_MIB: an expert's codes every that many MiB, the class spread
-                 * over as much memory as a served model's experts are (TLB reach) */
-                const size_t spread = std::getenv("R4D_PERF_IQR_SPREAD_MIB")
-                                          ? (size_t)std::atoll(std::getenv("R4D_PERF_IQR_SPREAD_MIB")) << 20 : 0;
-                const size_t wb = std::max((wq.size() + 255) / 256 * 256, spread),
-                             sb = std::max((wsc.size() + 255) / 256 * 256,
-                                           std::getenv("R4D_PERF_IQR_SPREAD_SC") ? spread : (size_t)0);
+                const size_t wb = (wq.size() + 255) / 256 * 256, sb = (wsc.size() + 255) / 256 * 256;
                 uint8_t* dw = (uint8_t*)dalloc(wb * (size_t)cnt);
                 uint8_t* dsc = (uint8_t*)dalloc(sb * (size_t)cnt);
                 if (!dw || !dsc) { good = false; break; }
@@ -21021,7 +21015,7 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
     for (int pass = 0; pass < 2 && perf_it > 0; ++pass) {
         const bool f8 = pass == 0;
         const RadKernelInfo* r = f8 ? r8 : rb;
-        const int kCopies = std::getenv("R4D_PERF_HC_COPIES") ? std::atoi(std::getenv("R4D_PERF_HC_COPIES")) : 16;
+        constexpr int kCopies = 16;
         std::vector<void*> cd(kCopies), cu(kCopies);
         for (int c = 0; c < kCopies; ++c) {
             cd[c] = f8 ? dput(down) : dput(downb);
