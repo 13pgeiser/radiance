@@ -286,7 +286,8 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
      * is behind that wait would deadlock (docs/KV-STREAMING.md §6.1). */
     if (rad_xp_list(c->device(), mark, (int)s.len.size(), s.src.data(), s.dst.data(), s.len.data(),
                     word, 0, RAD_XP_NO_YIELD) != RAD_OK)
-        return abandon();
+        fatal("kv streaming: the DMA queue failed a list part way (%s); exiting for restart",
+              rad_dev_last_error());
     g_pipe.inflight = layer;
     g_pipe.group = group;
     g_pipe.mark = mark;

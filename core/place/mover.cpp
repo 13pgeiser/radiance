@@ -2171,11 +2171,17 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
          * collective has held the link, and the expert prefetch runs only at tp 1, where none
          * does. No wait: a ring without room for the list refuses it before writing anything,
          * and it and the moves after it go to the compute stream. */
-        if (rad_xp_list(device_, mark, 1, &src, &dst, &bytes, word[took], 0,
-                        RAD_XP_NO_YIELD | RAD_XP_NO_WAIT) != RAD_OK) {
-            refuse("the DMA queue refused a list");
+        const int xr = rad_xp_list(device_, mark, 1, &src, &dst, &bytes, word[took], 0,
+                                   RAD_XP_NO_YIELD | RAD_XP_NO_WAIT);
+        if (xr == RAD_E_FULL) {
+            refuse("the DMA ring is full");
             break;
         }
+        /* Any other refusal may come after part of the list was written, and that part may still
+         * write the word: it is not the mover's to complete. */
+        if (xr != RAD_OK)
+            fatal("mover: the DMA queue failed a list part way (%s); exiting for restart",
+                  rad_dev_last_error());
     }
     /* Handed to a list, the backend holds the mark until the engine is past its poll; never
      * handed over, it is reusable once the patch it rode on has run. */

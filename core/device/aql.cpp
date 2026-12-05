@@ -2226,12 +2226,13 @@ Sig* record_arm(Event* e, Stream* s, int* rel) {
 
 /* The record carrying `g` is enqueued: it becomes the event's latest, and the previous signal
  * retires to the pool. */
-void record_adopt(Event* e, Sig* g) {
+void record_adopt(Event* e, Sig* g, bool dma = false) {
     Sig* old = nullptr;
     {
         std::lock_guard<std::mutex> lk(e->mu);
         old = e->cur;
         e->cur = g;
+        e->dma = dma;
     }
     if (old) sig_retire(old);
 }
@@ -2258,7 +2259,6 @@ int a_event_record(RadEvent re, RadStream rs) {
         return rc;
     }
     record_adopt(e, g);
-    { std::lock_guard<std::mutex> lk(e->mu); e->dma = false; }
     return RAD_OK;
 }
 
@@ -3466,8 +3466,11 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
         /* The whole list, its wrap padding included (at most one packet's worth, since a list is
          * far smaller than the ring), must fit now: refused before a dword is written. */
         uint64_t need = (in ? 6 : 0) + (yields ? 6 : 0) + (done ? 4 : 0) + 4 + 6;
-        for (int i = 0; i < n; ++i) need += 7 * ((bytes[i] + kSdmaMaxCopy - 1) / kSdmaMaxCopy);
-        if (dq->w + need * 4 - (dq->seen = dma_read(dq)) > kDmaRingBytes) {
+        const uint64_t cap = kDmaRingBytes / 4;
+        for (int i = 0; i < n && need <= cap; ++i)
+            need += 7 * (bytes[i] / kSdmaMaxCopy + (bytes[i] % kSdmaMaxCopy != 0));
+        dq->seen = dma_read(dq);
+        if (need > cap || need * 4 > kDmaRingBytes - (dq->w - dq->seen)) {
             device_set_error("rad_xp_list: the DMA ring has no room for the list");
             return RAD_E_FULL;
         }
@@ -3543,8 +3546,7 @@ int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     if (!g) { device_set_error("rad_event_dma: no signal could be made"); return RAD_E_DEVICE; }
     hsa_signal_silent_store_relaxed(g->h, 1);
     g->agent = s->agent;
-    record_adopt(e, g);
-    { std::lock_guard<std::mutex> lk(e->mu); e->dma = true; }
+    record_adopt(e, g, /*dma=*/true);
     *word = (uint32_t*)(uintptr_t)sig_value_addr(g);
     return RAD_OK;
 }
@@ -3563,7 +3565,8 @@ int a_event_dma_complete(RadEvent re, RadStream rs) {
         return RAD_E_STATE;
     }
     std::lock_guard<std::mutex> lk(e->mu);
-    if (!e->cur || !e->dma) {
+    /* At 1 the word is still the caller's: a list it was handed may already have written 0. */
+    if (!e->cur || !e->dma || hsa_signal_load_scacquire(e->cur->h) != 1) {
         device_set_error("rad_event_dma_complete: the event has no DMA word outstanding");
         return RAD_E_STATE;
     }
