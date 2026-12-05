@@ -3496,8 +3496,12 @@ static void check_router_sigmoid_group_scatter_numerics() {
         const RadKernelInfo* r = row_at(i);
         if (r && r->name && !std::strcmp(r->name, "moe_router_sigmoid_group_topk_scatter")) k = r;
     }
-    auto sel = (Launch)dlsym(g_h, "r3d_rad_router_sigmoid_group_topk");
     auto srt = (Launch)dlsym(g_h, "r3dh_rad_moe_scatter");
+    std::string gpath(g_plugin);
+    const size_t gslash = gpath.find_last_of('/');
+    gpath = (gslash == std::string::npos ? std::string() : gpath.substr(0, gslash + 1)) + "libgeneric.so";
+    void* gh = dlopen(gpath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    auto sel = gh ? (Launch)dlsym(gh, "gen_rad_router_sigmoid_group_topk") : nullptr;
     if (!k || !k->launch || !sel || !srt) {
         fail("the fused grouped router row or its pair is missing");
         return;
