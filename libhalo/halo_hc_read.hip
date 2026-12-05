@@ -672,28 +672,36 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
     float* __restrict__ P, long pslice, int pw, int rows, int HN) {
     __shared__ __attribute__((aligned(16))) float red[8 * 8 * 32];
-    const int ct = blockIdx.x, s = blockIdx.y;
+    /* The K slice on x: consecutive blocks read consecutive spans of the same rows. With the
+     * column tile there they read one span of rows a power of two apart (bf16 rows are HN * 2
+     * bytes), all on the same memory channels. */
+    const int ct = blockIdx.y, s = blockIdx.x;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
     const int sub0 = s * SPS;
     const uint8_t* wrow = down + (long)(ct * 16 + col) * dld;
     const float* wsc = (const float*)(wrow + HN);
     const bool live = col < rows;
-    const uint16_t* np = Nf + (long)(live ? col : 0) * HN + wave * 16;
+    const uint16_t* np = Nf + (long)(live ? col : 0) * HN;
 
+    /* bf16: wave w takes the slice's k from w * SPS * 16 on, sixteen a step, so the span of a row
+     * a wave reads is contiguous (SPS * 32 bytes), where the waves sixteen k apart left each load
+     * a 32-byte piece of sixteen rows' lines (26.0 against 32.7 us at Qwen4-35B-A3B's 8192 x 256).
+     * E4M3 keeps the waves interleaved (15.5 against 16.8 us): its rows are half as long. */
     typedef typename HcfFrag<BF>::t frag_t;
     uint4 cw[SPS], cw2[SPS], a0[SPS], a1[SPS];
     float cs[SPS];
 #pragma unroll
     for (int i = 0; i < SPS; ++i) {
-        const long k = (long)(sub0 + i) * kHcfSub;
+        const long k = BF ? (long)sub0 * kHcfSub + (wave * SPS + i) * 16
+                          : (long)(sub0 + i) * kHcfSub + wave * 16;
         if constexpr (BF) {                        /* sixteen bf16 weights, no scale */
-            const uint4* wp = (const uint4*)(wrow + (k + wave * 16) * 2);
+            const uint4* wp = (const uint4*)(wrow + k * 2);
             cw[i] = wp[0];
             cw2[i] = wp[1];
             cs[i] = 1.0f;
         } else {
-            cw[i] = *(const uint4*)(wrow + k + wave * 16);
-            cs[i] = wsc[sub0 + i] * 256.0f;
+            cw[i] = *(const uint4*)(wrow + k);
+            cs[i] = wsc[k / kHcfSub] * 256.0f;
         }
         a0[i] = *(const uint4*)(np + k);
         a1[i] = *(const uint4*)(np + k + 8);
@@ -1487,7 +1495,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
      * with `chain`. */
     const bool chain = halo_geti_or(a, "chain", 0) != 0;
     if (dec1) {
-        const dim3 dgrid((unsigned)(lr / 16), (unsigned)S);
+        const dim3 dgrid((unsigned)S, (unsigned)(lr / 16));
 #define HCF_DEC1(SPS_, CH_) hcf_down_dec1_kernel<SPS_, CH_, BF><<<dgrid, 256, 0, st>>>( \
             Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
         if (chain) {
