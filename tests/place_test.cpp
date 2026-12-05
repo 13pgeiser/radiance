@@ -2016,6 +2016,14 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
     const rad_weight hw = hf.plan.units[(size_t)hot].weights.front();
     void* before = m.residency()->lookup(hw)->ptr;
     const uint32_t gen_before = m.residency()->lookup(hw)->generation;
+    /* The bytes, not only the bookkeeping, arrive: a pattern in the pooled copy must read back from
+     * the promoted slot through the card, where a copy that bypasses the L2 (RADIANCE_MOVER_SHARE
+     * =dma) would leave the slot's previous bytes visible without its acquire. */
+    REQUIRE(h.tier(hot) == Tier::HostPinned);
+    constexpr int64_t kCheck = 64 << 10;
+    std::vector<uint8_t> want((size_t)kCheck);
+    for (int64_t i = 0; i < kCheck; ++i) want[(size_t)i] = (uint8_t)(i * 31 + 7);
+    std::memcpy(before, want.data(), (size_t)kCheck);
 
     /* Every pooled expert is wanted. Each iteration is a whole dispatch (retire, observe, decide,
      * issue), as a real caller runs it; slot supply only turns over if all four repeat.
@@ -2063,6 +2071,14 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
         work.run(compute);
     }
     for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) CHECK(!h.busy(u));
+
+    uint8_t* got = (uint8_t*)rad_dev_alloc(kCheck, RAD_MEM_HOST_PINNED);
+    REQUIRE(got != nullptr);
+    std::memset(got, 0, (size_t)kCheck);
+    CHECK_OK(rad_memcpy_async(got, m.residency()->lookup(hw)->ptr, kCheck, compute));
+    CHECK_OK(rad_stream_sync(compute));
+    CHECK_EQ(std::memcmp(got, want.data(), (size_t)kCheck), 0);
+    rad_dev_free(got, RAD_MEM_HOST_PINNED);
 
     (void)m.detach_compute();
     rad_stream_destroy(compute);
