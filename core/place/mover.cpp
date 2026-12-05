@@ -468,7 +468,7 @@ int Mover::bind_compute_stream(RadStream s, int device) {
     if (mover_mode() == MoverMode::Dma && !mover_dma_) {
         mover_dma_ = device >= 0 && rad_xp_supported(device) != 0;
         /* Not RAD_EVENT_LOCAL: its record releases at system scope. */
-        if (mover_dma_ && rad_event_create_as(&wb_, 0) < 0) mover_dma_ = false;
+        if (mover_dma_ && !wb_ && rad_event_create_as(&wb_, 0) < 0) mover_dma_ = false;
         if (mover_dma_)
             RAD_INFO("mover: stage and swap copies go to the DMA engine (RADIANCE_MOVER_SHARE=dma)");
         else
@@ -2085,8 +2085,9 @@ int Mover::flush_moves() {
  * Batches of at most kWtabPatch, one patch and one ride each: the ride must complete behind the
  * patch that arms every word its lists will clear, or a list could write its 0 before the 1. A
  * move the engine does not take (no ride spare, a tape recording, a DMA queue kDmaBehindMax lists
- * behind) is copied on the compute stream and its event recorded there, as under
- * RADIANCE_MOVER_SHARE=1.
+ * behind, a ring without room for its list) is copied on the compute stream, as under
+ * RADIANCE_MOVER_SHARE=1: its event is recorded there, or, if it was given a word, the word is
+ * completed there behind the copy (rad_event_dma_complete).
  *
  * A fallback that cannot be queued leaves a move with no copy and an event nothing completes, and
  * the segments are gone: the process exits for a restart rather than run on with a slot that was
@@ -2119,7 +2120,7 @@ int Mover::dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* wo
         if (!said.exchange(true))
             RAD_INFO("mover: a DMA batch went to the compute stream instead (%s; first of possibly many)", why);
     };
-    /* Before anything is armed: a full ring would make rad_xp_list wait on the host. */
+    /* Before anything is armed: the soft limit (kDmaBehindMax). */
     if (rad_xp_behind(device_) + k > kDmaBehindMax) {
         refuse("the DMA queue is too far behind");
         return 0;
