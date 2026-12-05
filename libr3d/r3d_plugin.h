@@ -377,6 +377,7 @@ int r3d_shape_gemm_nt_q_mxfp4a8(const RadParam* p, int n_p, int operand, RadOpdD
 extern "C" int r3d_shape_silu_mul          (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8     (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_ghq_i8 (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_ghq_bf16(const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_tree   (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8_tree(const RadParam*, int, int, RadOpdDesc*);

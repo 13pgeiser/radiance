@@ -2432,7 +2432,7 @@ ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa12_bf16kv", "attn_paged_gate_had_quant",
     "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
     "attn_decode_h256_gqa12_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
     "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
-    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G12Bf16, r3d_rad_attn_decode_ghq_h256_gqa12_bf16, r3d_rad_attn_decode_ghq_h256_gqa12_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_i8),
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G12Bf16, r3d_rad_attn_decode_ghq_h256_gqa12_bf16, r3d_rad_attn_decode_ghq_h256_gqa12_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_bf16),
 
 /* The QSA indexer's score. One workgroup per query, one wave per block: a lane owns n/32 consecutive
  * dims of the query heads and the block key, so a head's dot product is one wave reduction and the
