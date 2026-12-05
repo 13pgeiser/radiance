@@ -97,14 +97,31 @@ struct Engine::Rank {
     int32_t   n_eog = 0;
 };
 
-/* The tiers' work in flight (Engine::tier_tick): one copy batch per rank's transfer stream at a
- * time. Each rank's result is kept until all ranks have one, so a landed rank is not polled again
- * and a failure is not lost. */
+/* The tiers' work in flight (Engine::tier_tick): one copy batch and at most one async host-tier
+ * restore per rank's transfer stream at a time. Each rank's result is kept until all ranks have
+ * one, so a landed rank is not polled again and a failure is not lost. `restore`, `restore_done`,
+ * `restore_completed_ids`, and writes to `restore_active` are serialized under the scheduler mutex
+ * so cancellation from HTTP threads and completion polling on the step loop cannot race. */
 struct TierPump {
     std::vector<TierJob> copy;
     std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
     int64_t              max_copy = 0;
     int                  slow_budget = 0;   /* capacity drops one plan may make */
+
+    struct PendingRestore {
+        uint64_t              req_id = 0;
+        uint64_t              t0_ns = 0;
+        RestoreResult         plan_res = RestoreResult::Whole;
+        bool                  cancelled = false;
+        std::vector<TierJob>  jobs;
+        std::vector<char>     enqueued_ok;
+        std::vector<int>      rank_st;   /* per rank: 0 in flight, 1 landed, negative failed */
+        std::vector<uint64_t> waiters;   /* secondary warm requests parked behind this restore */
+    };
+    std::atomic<bool>                            restore_active{false};
+    PendingRestore                               restore;
+    std::unordered_map<uint64_t, RestoreResult>  restore_done;
+    std::vector<uint64_t>                        restore_completed_ids;
 };
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step

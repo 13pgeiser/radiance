@@ -9,8 +9,11 @@
  *     when it was issued (including the step that wrote the blocks) and signals an event the
  *     engine polls between steps. The engine keeps building steps meanwhile and the scheduler
  *     lock is not held;
- *   - a restore in makes the compute stream wait for it, so the step reading the restored blocks
- *     runs after they land.
+ *   - a restore in runs on the transfer stream and signals `ev_restore_`. When `compute` is
+ *     non-null (legacy synchronous-stream mode), `compute` waits on `ev_restore_`; when `compute`
+ *     is null (non-blocking async mode), the caller polls `restore_state()` between steps and
+ *     admits the restoring request only after DMA lands, so already-resident compute steps never
+ *     stall on the transfer stream.
  *
  * Transfer shape. A paged pool is layer-major: layer l of group g owns
  * `[base + l*layer_stride, + layer_stride)` and a block in it is at
@@ -108,11 +111,16 @@ public:
 
     /* ---------------- restore ----------------
      *
-     * Enqueues a chain of ToDevice jobs in chain order and makes `compute` wait for them. The
-     * leader chooses every block first, recalling the loan for the whole chain at once; a chain
-     * the pool cannot hold is cut where the reservation ran out and the rest left unstarted.
-     * `ok[i]` is whether job i was fully enqueued on this rank. */
+     * Enqueues a chain of ToDevice jobs in chain order on the transfer stream. When `compute` is
+     * non-null, makes `compute` wait on `ev_restore_`. When `compute` is null, returns without
+     * stalling `compute`; the caller polls `restore_state()` and rebinds/admits only after
+     * `ev_restore_` signals. The leader chooses every block first, recalling the loan for the
+     * whole chain at once; a chain the pool cannot hold is cut where the reservation ran out and
+     * the rest left unstarted. `ok[i]` is whether job i was fully enqueued on this rank. */
     int  issue_restore(std::vector<TierJob>& jobs, RadStream compute, std::vector<char>* ok);
+    /* 1 when nothing is restoring or the last async restore has landed, 0 while it is in flight,
+     * negative when the transfer stream reported an error. Taking a terminal answer clears it. */
+    int  restore_state();
     /* Leader only. Gives back a failed restore's blocks and reports every job to the policy.
      * `now_ns` is the pass time; a promotion counts as a use. */
     int report_pass(std::vector<TierJob>& jobs, const std::vector<char>& ok, uint64_t now_ns);
@@ -229,6 +237,7 @@ private:
     RadEvent  ev_copy_ = nullptr;     /* the last copy out, landed */
     RadEvent  ev_restore_ = nullptr;  /* the last restore, landed */
     bool      copy_out_ = false;
+    bool      restore_out_ = false;
     /* Transfer stream. Each stream costs a hardware queue, and a fourth queue costs this card 65% of
      * its decode step, so the tier borrows the expert mover's maintenance stream
      * (Mover::transfer_stream) when there is one. `own_stream_` tells close() whether to destroy it. */

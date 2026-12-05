@@ -932,6 +932,9 @@ private:
     /* The tiers' per-iteration work: collect a landed copy, start the next, make room in a full
      * arena. Never waits on the device; the scheduler's lock covers only the bookkeeping. */
     void tier_tick();
+    /* Poll any in-flight async host-tier restore; finalize & rebind once every rank's DMA has
+     * landed. Caller MUST hold the scheduler mutex. Returns true if a restore completed. */
+    bool poll_restore_locked();
     /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;

@@ -221,6 +221,8 @@ void TierExec::release_device() {
     if (ev_compute_) { rad_event_destroy(ev_compute_); ev_compute_ = nullptr; }
     if (ev_copy_)    { rad_event_destroy(ev_copy_);    ev_copy_ = nullptr; }
     if (ev_restore_) { rad_event_destroy(ev_restore_); ev_restore_ = nullptr; }
+    copy_out_ = false;
+    restore_out_ = false;
 }
 
 /* Builds the device side on first use, never at bringup (same rule as Ctx::lane_init()). Built
@@ -624,19 +626,44 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     for (size_t i = 0; i < done; ++i) (*ok)[i] = 1;
     st_.bytes_in += (int64_t)done * entry_bytes_;
 
-    /* The reading step waits on the device; if the event cannot be enqueued, fall back to a host
-     * wait. */
-    if (rad_event_record(ev_restore_, stream_) != RAD_OK ||
-        rad_event_wait(compute, ev_restore_) != RAD_OK) {
-        const int fence = rad_stream_sync(stream_);
-        if (fence < 0) {
-            std::fill(ok->begin(), ok->end(), 0);
-            return fence;
+    /* Record completion on the transfer stream. When `compute` is non-null, order `compute` after
+     * it; when `compute` is null (non-blocking async restore), leave `compute` untouched and let
+     * the caller poll `restore_state()` before rebinding and admitting the request. If the event
+     * cannot be enqueued, fall back to a stream sync so nothing hangs. */
+    if (compute) {
+        if (rad_event_record(ev_restore_, stream_) != RAD_OK ||
+            rad_event_wait(compute, ev_restore_) != RAD_OK) {
+            const int fence = rad_stream_sync(stream_);
+            if (fence < 0) {
+                std::fill(ok->begin(), ok->end(), 0);
+                return fence;
+            }
+        }
+    } else {
+        if (rad_event_record(ev_restore_, stream_) == RAD_OK) {
+            restore_out_ = true;
+        } else {
+            const int fence = rad_stream_sync(stream_);
+            restore_out_ = false;
+            if (fence < 0) {
+                std::fill(ok->begin(), ok->end(), 0);
+                return fence;
+            }
         }
     }
     ++st_.passes;
     st_.jobs += (int64_t)m;
     return st;
+}
+
+int TierExec::restore_state() {
+    if (!restore_out_) return 1;
+    (void)rad_dev_set(device_);
+    const int q = rad_event_query(ev_restore_);
+    if (q == 0) return 0;
+    restore_out_ = false;
+    if (q < 0) warn_once("the restore into the pool", q);
+    return q > 0 ? 1 : q;
 }
 
 /* ------------------------------------------------------------------ the report */

@@ -458,6 +458,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                             (long long)pool_tokens_);
     }
     n_deferred_ = 0;
+    n_restoring_ = 0;
+    restore_done_ids_.reserve((size_t)cfg.max_seqs * 4 + 64);
     closed_ = false;
     closed_status_ = RAD_E_STATE;
 
@@ -672,6 +674,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.ckpt_src = -1;
     s.hit_attn = 0;
     s.hit_owed = false;
+    s.hit_cut = SchedReq::HitCut::None;
+    s.restoring = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
     s.restore_waited = false;
@@ -946,6 +950,14 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * up mid-answer is likely to ask for that prefix again. */
     if (publish) (void)publish_prefix(s);
 
+    if (s.restoring) {
+        s.restoring = false;
+        if (n_restoring_ > 0) --n_restoring_;
+        ++m_.prefix_restores_cancelled;
+    }
+    /* Always cancel any pending or completed restore state (even if poll_restores() already
+     * cleared s.restoring before cancel arrived). */
+    if (cfg_.prefix_cache && pc_) pc_->cancel_restore(s.req->id);
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     /* The control-vector slot may be written again once no request can reach a step: this one is
      * done with it. A step already issued keeps reading the block, and a write waits for the
@@ -1801,6 +1813,12 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                          int64_t mixed_target_shares) {
     idle_refuse_ = false;
     room_wait_ = false;
+    if (s.restoring) {
+        /* Async host-tier KV restore is still in flight (poll_restores() at step start did not
+         * report completion yet): do not run overdue eviction or block ready peers behind it. */
+        admit_next_step_ = true;
+        return kAdmitWait;
+    }
     Request& r = *s.req;
 
     /* A REQUEST THAT WAS PREEMPTED WAITS FOR ROOM FOR THE WHOLE RECOMPUTE, plus one block of
@@ -1819,12 +1837,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * Put leaked slots back, then admit. A recompute the empty pool cannot hold is
              * failed below (spec §17) rather than left in kAdmitWait, which parks the engine.
              * A request this pass has just admitted is not in running_ yet, and it runs. */
-            if (!preempted_can_prefill(s) && running_.empty() && took_.empty())
+            if (!preempted_can_prefill(s) && running_.empty() && took_.empty() &&
+                !restore_busy())
                 (void)kv_->release_idle_states();
         }
         if (!preempted_can_prefill(s)) {
-            if (!(running_.empty() && took_.empty() && preempt_wait_overdue(s) &&
-                  kv_->can_ever_fit(s.seq_len())))
+            if (!(running_.empty() && took_.empty() && !restore_busy() &&
+                  preempt_wait_overdue(s) && kv_->can_ever_fit(s.seq_len())))
                 return kAdmitWait;
         }
     }
@@ -1872,6 +1891,25 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * a restore waits one step, once, instead of being cut. */
         const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
         const RestoreResult rr = pc_->restore(r, whole_only);
+        if (rr == RestoreResult::Pending) {
+            if (!s.restoring) {
+                s.restoring = true;
+                ++n_restoring_;
+                ++m_.prefix_restores_async;
+            }
+            /* Pin the full known prefix chain (both already-resident blocks and off-device /
+             * mid-promotion keys) so lending drop_clean cannot evict the resident prefix while
+             * the tail restores — or evict newly restored keys before admission runs. */
+            pc_->hold(r);
+            admit_next_step_ = true;
+            RAD_DEBUG("admit %llu: waiting for async host-tier KV restore",
+                      (unsigned long long)r.id);
+            return kAdmitWait;
+        }
+        if (s.restoring) {
+            s.restoring = false;
+            if (n_restoring_ > 0) --n_restoring_;
+        }
         if (rr == RestoreResult::Declined) {
             s.restore_waited = true;
             admit_next_step_ = true;
@@ -2033,7 +2071,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * (spec §17) like the preempted path, rather than waiting forever. */
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
-            else if (running_.empty() && took_.empty()) {
+            else if (running_.empty() && took_.empty() && !restore_busy()) {
                 /* Nothing is running, so the next step will not free a block or a slot. The
                  * rounds above reclaim at most kEvictRounds x kEvictBlocks entries, less than a
                  * long prompt needs from a cache that fills a large pool (a 370K-token prompt is
@@ -2158,6 +2196,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
+    /* Sequence now owns its adopted KV references; drop any temporary restore/refusal hold. */
+    if (cfg_.prefix_cache && pc_) pc_->release(r);
     ++m_.admitted;
     return RAD_OK;
 }
@@ -2335,6 +2375,19 @@ const RadBatch* Scheduler::step(int* status) {
     step_decode_tok_ = 0;
     mixed_target_prefill_planned_ = 0;
     mixed_target_prefill_continues_ = false;
+    if (cfg_.prefix_cache && pc_) {
+        restore_done_ids_.clear();
+        (void)pc_->poll_restores(&restore_done_ids_);
+        for (uint64_t done_id : restore_done_ids_) {
+            auto it = by_id_.find(done_id);
+            if (it == by_id_.end()) continue;
+            SchedReq& sr = *reqs_[(size_t)it->second];
+            if (sr.restoring) {
+                sr.restoring = false;
+                if (n_restoring_ > 0) --n_restoring_;
+            }
+        }
+    }
 
     /* A preempted prefill waits for the whole-recompute gate so it cannot loop. That wait is
      * bounded here, for every overdue preempted request, not only the queue head: a head that
@@ -2352,7 +2405,8 @@ const RadBatch* Scheduler::step(int* status) {
     bool overdue = false;
     for (int32_t slot : waiting_) {
         const SchedReq& s = *reqs_[(size_t)slot];
-        if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
+        if (s.req && s.req->state == ReqState::Preempted && !s.restoring &&
+            preempt_wait_overdue(s)) {
             overdue = true;
             break;
         }
@@ -2364,7 +2418,8 @@ const RadBatch* Scheduler::step(int* status) {
             bool fit = false;
             for (int32_t slot : waiting_) {
                 SchedReq& s = *reqs_[(size_t)slot];
-                if (!s.req || s.req->state != ReqState::Preempted || !preempt_wait_overdue(s))
+                if (!s.req || s.req->state != ReqState::Preempted || s.restoring ||
+                    !preempt_wait_overdue(s))
                     continue;
                 if (preempted_can_prefill(s)) { fit = true; break; }
             }
@@ -2389,7 +2444,8 @@ const RadBatch* Scheduler::step(int* status) {
             int32_t waiter = -1;
             for (int32_t slot : waiting_) {
                 const SchedReq& s = *reqs_[(size_t)slot];
-                if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
+                if (s.req && s.req->state == ReqState::Preempted && !s.restoring &&
+                    preempt_wait_overdue(s)) {
                     waiter = slot;           /* waiting_ is sorted: the first is the one ahead */
                     break;
                 }
@@ -2830,7 +2886,7 @@ const RadBatch* Scheduler::step(int* status) {
              * the GPU idles). A refusal that is only a wait for a deferred restore
              * (admit_next_step_) still waits. */
             if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && s.req) {
+                !restore_busy() && !admit_next_step_ && s.req) {
                 idle_refuse_ = false;
                 RAD_WARN("request %llu failed: its prompt of %zu tokens does not fit the KV "
                          "cache with nothing running (%s); a larger cache (gpu memory, "
@@ -2847,7 +2903,9 @@ const RadBatch* Scheduler::step(int* status) {
              * same victim was forced off and re-admitted 26 times in 16 s while the overdue request
              * waited. */
             if (as == kAdmitWait) {
-                if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) break;
+                if (!s.restoring && s.req->state == ReqState::Preempted &&
+                    preempt_wait_overdue(s))
+                    break;
                 /* A fresh prompt waiting for room holds the queue behind it: shorter requests
                  * admitted past it would keep taking the room it waits for, and nothing ages a
                  * waiting fresh request the way an overdue preempted one is aged. */
@@ -2866,7 +2924,8 @@ const RadBatch* Scheduler::step(int* status) {
              * Eviction that reached its work bound while progressing gets another pass. */
             if (as < 0 && admission_failure_ == AdmissionFailure::Capacity &&
                 s.req && s.req->state != ReqState::Preempted && running_.empty() &&
-                took_.empty() && plan_.e.empty() && !admit_next_step_ && n_deferred_ == 0) {
+                took_.empty() && plan_.e.empty() && !restore_busy() && !admit_next_step_ &&
+                n_deferred_ == 0) {
                 if (!reclaimed_idle_states) {
                     reclaimed_idle_states = true;
                     if (kv_->release_idle_states() > 0) continue;
@@ -2885,7 +2944,8 @@ const RadBatch* Scheduler::step(int* status) {
              * next step, and failing them lost two of ten preempted requests under KV pressure
              * once their prompts were published at the preemption (1. 11. 2026). */
             if (as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && admission_failure_ != AdmissionFailure::ExternalCapacity &&
+                !restore_busy() && !admit_next_step_ &&
+                admission_failure_ != AdmissionFailure::ExternalCapacity &&
                 s.req && s.req->state == ReqState::Preempted &&
                 preempt_wait_overdue(s)) {
                 RAD_WARN("request %llu failed: overdue preempted prefill could not be admitted "
@@ -4484,6 +4544,7 @@ SchedMetrics Scheduler::metrics_locked() const {
             if (sl >= 0 && sl < SchedMetrics::MAX_LORA_SLOTS) ++m.loras[sl].running;
         }
     m.queue_depth = (int64_t)waiting_.size();
+    m.restoring = n_restoring_;
     m.preempted_waiting = 0;
     /* Items asked for and not yet encoded, the ones being encoded now among them. */
     m.encode_pending = (int64_t)enc_want_.size() + enc_active_;

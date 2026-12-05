@@ -5784,6 +5784,8 @@ struct TransferCase {
     /* The key cache at 8-token blocks: an entry is one attention block and two key blocks, and
      * the slot, the staging entry and the jobs all go by the entry's blocks. */
     bool mixed = false;
+    /* Issue restore with compute == nullptr and poll restore_state() instead of ordering compute. */
+    bool async_restore = false;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
@@ -5922,15 +5924,26 @@ static void run_transfer(const TransferCase& tc) {
     std::vector<char> ok(up.size(), 1);
     for (int r = 0; r < world; ++r) {
         std::vector<char> mine;
-        CHECK_OK(x[(size_t)r]->issue_restore(up, compute[(size_t)r], &mine));
+        RadStream wait_s = tc.async_restore ? nullptr : compute[(size_t)r];
+        CHECK_OK(x[(size_t)r]->issue_restore(up, wait_s, &mine));
         for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
     }
     for (char c : ok) CHECK(c);
+    if (tc.async_restore) {
+        for (int r = 0; r < world; ++r) {
+            int st = 0;
+            for (int spin = 0; spin < 20000 && (st = x[(size_t)r]->restore_state()) == 0; ++spin)
+                usleep(100);
+            CHECK_EQ(st, 1);
+            CHECK_EQ(x[(size_t)r]->restore_state(), 1);
+        }
+    }
     x[0]->report_pass(up, ok, 0);
     for (const TierJob& j : up) CHECK_OK(f.pc.rebind(j.key, j.blocks));
     /* The reading step waits on the device, not the host: drain the compute stream as a reader
-     * would. */
-    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+     * would. For async_restore, compute was never touched. */
+    if (!tc.async_restore)
+        for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
 
     REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
     const std::vector<std::vector<int32_t>> now = hit;
@@ -5956,6 +5969,16 @@ TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {
 TEST(each_rank_restores_its_own_window_of_a_shared_slot) {
     run_transfer({ 2, /*fragment=*/false });
     run_transfer({ 2, /*fragment=*/true });
+}
+TEST(async_host_tier_restore_without_compute_wait_is_byte_identical) {
+    for (int world : { 1, 2 })
+        for (bool fragment : { false, true }) {
+            TransferCase tc;
+            tc.world = world;
+            tc.fragment = fragment;
+            tc.async_restore = true;
+            run_transfer(tc);
+        }
 }
 /* An entry over groups at different block sizes moves as its blocks: one attention block and two
  * key-cache blocks a slot, each through its own staging window, and every byte comes back. With a
@@ -9044,6 +9067,185 @@ TEST(a_restore_plan_follows_the_requests_slot_salt) {
         for (const BlockHash& k : two) CHECK(h != k);
     CHECK(b.restore_plan(via(5, 0), 0).empty());
     CHECK(b.restore_plan(via(6, 0x3333), 0).empty());
+}
+
+/* Async restore race: if an off-device entry is forgotten/expired and republished in VRAM by
+ * another sequence while its async promote is in flight, PrefixCache::rebind() returns
+ * RAD_E_STATE without overwriting or leaking the live reborn entry's blocks. */
+TEST(prefix_cache_rebind_rejects_reborn_resident_entry_without_leaking_blocks) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9100, 48);   /* 2 full blocks (32 tokens) + tail */
+    publish(x.f, 1, prompt, 32);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);
+
+    const std::vector<BlockHash> ch = chain_of(prompt);
+    REQUIRE(ch.size() >= 2);
+    TierJob j;
+    REQUIRE(x.t.plan_promote(ch[0], &j));
+    std::vector<int32_t> reserved;
+    REQUIRE_EQ(x.f.kv.reserve_blocks(G_FULL, 1, &reserved), 1);
+    j.blocks = reserved;
+    j.started = true;
+
+    /* While promotion is pending, key is cleared/forgotten and republished under fresh blocks. */
+    x.f.pc.clear();
+    publish(x.f, 2, prompt, 32);
+    x.f.kv.free_sequence(2);
+    std::vector<std::vector<int32_t>> reborn_blocks;
+    CHECK_EQ(x.f.pc.lookup(prompt, {}, &reborn_blocks).n_attn_tokens, 32);
+    REQUIRE_EQ((int)reborn_blocks[0].size(), 2);
+    const int32_t reborn_blk0 = reborn_blocks[0][0];
+    const int64_t free_before = x.f.kv.free_blocks(G_FULL);
+
+    /* Promotion finishes: IdleTiers transitions record to reborn Device blocks; rebind() sees
+     * e.in_lru == true and refuses to overwrite reborn_blk0. */
+    x.t.report(j, true, 100);
+    CHECK_EQ(x.f.pc.rebind(j.key, j.blocks), RAD_E_STATE);
+
+    /* Caller releases redundant reservation without forgetting the reborn tier record. */
+    x.f.kv.release_block(G_FULL, j.blocks[0]);
+    CHECK_EQ(x.f.kv.free_blocks(G_FULL), free_before + 1);
+
+    std::vector<std::vector<int32_t>> after_blocks;
+    CHECK_EQ(x.f.pc.lookup(prompt, {}, &after_blocks).n_attn_tokens, 32);
+    CHECK_EQ(after_blocks[0][0], reborn_blk0);
+    CHECK(!x.t.doomed(ch[0]));
+
+    /* Clearing the cache now returns every block with zero leaks. */
+    x.f.pc.clear();
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
+}
+
+/* PrefixCache::has_off_device_prefix() returns true for both idle host-tier entries AND entries
+ * whose promotion is currently in flight (!in_lru && !resident_off_device), preventing a second
+ * request sharing that prefix from bypassing the pending restore and cold-prefilling. */
+TEST(prefix_cache_has_off_device_prefix_detects_in_flight_promotion) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9200, 48);
+    publish(x.f, 1, prompt, 32);
+    x.f.kv.free_sequence(1);
+    CHECK(!x.f.pc.has_off_device_prefix(prompt, {}));
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+
+    const std::vector<BlockHash> ch = chain_of(prompt);
+    TierJob j0, j1;
+    REQUIRE(x.t.plan_promote(ch[0], &j0));
+    REQUIRE(x.t.plan_promote(ch[1], &j1));
+    /* Both keys are now pending: restorable_from() is empty, yet has_off_device_prefix() stays true. */
+    CHECK(x.f.pc.restorable_from(prompt, {}).empty());
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+}
+
+/* sweep_dead() must never erase or forget an off-device entry currently mid-promotion. */
+TEST(sweep_dead_skips_in_flight_promotion_entries) {
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true));
+    const auto prompt = tok_run(9400, 64);   /* 3 blocks (48 tokens) + tail */
+    publish(x.f, 1, prompt, 48);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 3);
+
+    const auto ch = chain_of(prompt);
+    /* Put block 1 mid-promotion: sweep_dead must stop there and keep block 1 & block 0. */
+    TierJob j1;
+    REQUIRE(x.t.plan_promote(ch[1], &j1));
+    /* Drop block 2 off-device so tip is missing (reach = 2, resume = 0). */
+    x.f.pc.drop_offdevice(ch[2]);
+    CHECK_EQ(x.f.pc.sweep_dead(), 0);
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+    CHECK(!x.t.doomed(ch[1]));
+}
+
+/* PrefixCache::hold() on an uncached prompt must not leave an empty non-partial entry that blocks
+ * subsequent hold_keys(); and repeated hold_keys() calls must union keys without releasing
+ * previously pinned keys (preventing drop_clean ping-pong across multi-step restores). */
+TEST(prefix_cache_hold_empty_and_hold_keys_union_prevent_drop_clean_ping_pong) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9500, 64);   /* 3 full blocks (48 tokens) + tail */
+    const auto cold   = tok_run(9900, 64);   /* not in cache */
+    publish(x.f, 1, prompt, 48);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    const auto ch = chain_of(prompt);
+    REQUIRE(ch.size() >= 3);
+
+    /* (1) Empty hold() on an uncached prompt must not shadow a later hold_keys() for req 10. */
+    x.f.pc.hold(10, cold, {});
+    x.f.pc.hold_keys(10, { ch[0] });
+    CHECK_EQ(x.f.pc.drop_clean(), 2);   /* ch[1] & ch[2] drop, ch[0] stays pinned */
+    CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 16);
+    x.f.pc.release(10);
+
+    /* (2) Repeated partial hold_keys() calls union keys instead of releasing earlier ones. */
+    publish(x.f, 2, prompt, 48);
+    x.f.kv.free_sequence(2);
+    copy_now(x.t);
+    x.f.pc.hold_keys(11, { ch[0] });
+    x.f.pc.hold_keys(11, { ch[1] });
+    CHECK_EQ(x.f.pc.drop_clean(), 1);   /* only ch[2] drops; both ch[0] and ch[1] stay pinned */
+    CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 32);
+    x.f.pc.release(11);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);   /* releasing req 11 unpins both ch[0] and ch[1] */
+
+    /* (3) Pre-existing full-chain hold() over a shorter prefix [ch[0]] must still union newly
+     * restored deeper blocks via hold_keys(req, {ch[1], ch[2]}) so drop_clean() keeps all three
+     * pinned without ping-ponging. */
+    {
+        TierFixture x2;
+        CHECK_OK(x2.build());
+        const auto p3 = tok_run(9600, 64); /* 3 blocks */
+        const auto c3 = chain_of(p3);
+        REQUIRE(c3.size() >= 3);
+        publish(x2.f, 1, p3, 16);          /* only c3[0] in cache initially */
+        x2.f.kv.free_sequence(1);
+        x2.f.pc.hold(12, p3, {});          /* full-chain hold currently pins only {c3[0]} */
+
+        publish(x2.f, 2, p3, 48);          /* c3[1], c3[2] enter cache later */
+        x2.f.kv.free_sequence(2);
+        copy_now(x2.t);
+        x2.f.pc.hold_keys(12, { c3[1], c3[2] });
+        CHECK_EQ(x2.f.pc.drop_clean(), 0); /* all 3 blocks stay pinned! */
+        CHECK_EQ(x2.f.pc.lookup(p3, {}).n_attn_tokens, 48);
+        x2.f.pc.release(12);
+        CHECK_EQ(x2.f.pc.drop_clean(), 3);
+    }
+
+    /* (4) release_session() must preserve off-device held entries and mid-promotion entries (and
+     * their checkpoints) under kept_live rather than dooming an active async restore. */
+    {
+        TierFixture x3;
+        CHECK_OK(x3.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        const auto p4 = tok_run(9700, 64); /* 3 blocks: 16, 32, 48 */
+        const auto c4 = chain_of(p4);
+        REQUIRE(c4.size() >= 3);
+        publish(x3.f, 1, p4, 48);
+        ckpt_at(x3.f, 1, c4, 32);
+        x3.f.kv.free_sequence(1);
+        copy_now(x3.t);
+        CHECK_EQ(x3.f.pc.drop_clean(), 3);
+
+        /* Hold c4[0] off-device (req 20) and put c4[1] mid-promotion; c4[2] is unheld idle. */
+        x3.f.pc.hold_keys(20, { c4[0] });
+        TierJob j1;
+        REQUIRE(x3.t.plan_promote(c4[1], &j1));
+
+        SessionRelease sr{};
+        CHECK_OK(x3.f.pc.release_session("", 1, 0, &sr));
+        CHECK_EQ(sr.entries, 1ll);      /* only unheld idle c4[2] dropped */
+        CHECK_EQ(sr.kept_live, 2ll);    /* held c4[0] and mid-promotion c4[1] kept */
+        CHECK_EQ(sr.snapshots, 0ll);    /* checkpoint at c4[1] (pos 32) preserved */
+        CHECK(!x3.t.doomed(c4[0]));
+        CHECK(!x3.t.doomed(c4[1]));
+        x3.f.pc.release(20);
+    }
 }
 
 RAD_TEST_MAIN()

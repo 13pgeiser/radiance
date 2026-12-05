@@ -10938,3 +10938,322 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
 }
+
+/* ================================================================== async host-tier restores */
+/* Non-blocking async host-tier KV restore: a parked restoring request does not stall already-
+ * resident decoding requests, and is admitted on the first step after DMA signals completion. */
+TEST(async_host_tier_restore_does_not_block_running_decodes) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t dec = f.submit(32, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(dec)->state, (int)ReqState::Running);
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    /* Two decode steps run while `warm` is parked awaiting host-tier DMA. */
+    for (int s = 0; s < 2; ++s) {
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), 1u);
+        CHECK_EQ(f.sch.plan().e[0].req->id, dec);
+        CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.restoring, 1);
+        CHECK_EQ(m.prefix_restores_async, 1);
+        f.commit_plain();
+    }
+    CHECK(f.pc.poll_calls >= 2);
+
+    /* DMA signals completion: `warm` admits immediately on the very next step alongside `dec`. */
+    f.pc.complete_async_restore(warm, RestoreResult::Whole);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.restoring, 0);
+    CHECK_EQ(m.prefix_restores_async, 1);
+    f.commit_plain();
+}
+
+/* A parked restoring request does not head-of-line block cold or resident requests behind it. */
+TEST(async_host_tier_restore_does_not_hol_block_resident_requests) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    const uint64_t cold = f.submit(32, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e[0].req->id, cold);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    f.pc.complete_async_restore(warm, RestoreResult::Cut);
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 1);
+    f.commit_plain();
+}
+
+/* Cancelling a request mid-restore cleans up scheduler state, notifies the tier executor, and
+ * never admits the request later. */
+TEST(async_host_tier_restore_cancellation_cleans_up_state_and_metrics) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    /* Step 1 parks `warm` on an idle engine without failing idle admission. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    CHECK_EQ(f.sch.metrics().prefix_restores_async, 1);
+
+    /* Cancel mid-restore. */
+    f.sch.cancel(warm);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Cancelled);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.restoring, 0);
+    CHECK_EQ(m.prefix_restores_cancelled, 1);
+    REQUIRE_EQ(f.pc.cancelled_restores.size(), 1u);
+    CHECK_EQ(f.pc.cancelled_restores[0], warm);
+    CHECK(f.sch.step() == nullptr);
+}
+
+/* On an idle engine, waiting for an async host-tier restore does not trigger idle-admission
+ * failure; once DMA completes, the request admits cleanly. */
+TEST(async_host_tier_restore_on_idle_engine_admits_on_completion) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    CHECK_EQ(f.sch.metrics().prefix_restores_async, 1);
+
+    f.pc.complete_async_restore(warm, RestoreResult::Whole);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e[0].req->id, warm);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    f.commit_plain();
+}
+
+/* Even when max_in_flight blocks a newly-restored request from being admitted on the step its
+ * DMA finishes, poll_restores() clears its restoring state and metrics().restoring immediately. */
+TEST(async_host_tier_restore_clears_restoring_metric_even_when_admission_is_capped) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(16, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().running, 1);
+
+    const uint64_t b = f.submit(64, 4);
+    f.pc.pending_restore_ids.insert(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+
+    /* Cap admission to 1 (a is already running), then complete b's restore: b stays Waiting,
+     * yet metrics().restoring drops to 0 on the very step poll_restores() reports completion. */
+    CHECK_OK(f.sch.set_max_in_flight(1));
+    f.pc.complete_async_restore(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+    /* Raising the cap admits b immediately on the next step. */
+    CHECK_OK(f.sch.set_max_in_flight(2));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().running, 2);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    (void)a;
+}
+
+/* On an idle engine, a cold request queued behind a parked async host-tier restore (whose
+ * reserved blocks temporarily leave no room) must stay Waiting rather than failing with
+ * admission_capacity / idle_admission. */
+TEST(cold_request_behind_in_flight_async_restore_waits_instead_of_failing_idle_capacity) {
+    for (int gate = 0; gate < 2; ++gate) {
+        Fixture f;
+        f.build(/*blocks=*/10, /*states=*/64);
+        f.cfg.prefill_room_gate = (gate != 0);
+        CHECK_OK(f.start());
+
+        /* Warm request A parks on async restore; simulate its restore reserving 8 of 10 blocks. */
+        const uint64_t a = f.submit(64, 4);
+        const uint64_t b = f.submit(64, 4);   /* needs 4 blocks, only 2 free while A restores */
+        f.pc.pending_restore_ids.insert(a);
+        std::vector<int32_t> held;
+        for (int i = 0; i < 8; ++i) held.push_back(f.kv.grab(0));
+
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.metrics().restoring, 1);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+        /* Release simulated restore reservation and complete A; both requests run cleanly. */
+        for (int32_t blk : held) f.kv.release(0, blk);
+        f.pc.complete_async_restore(a);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+        f.commit_plain();
+    }
+}
+
+/* Secondary warm waiters parked behind an active restore clear their restoring bit when the
+ * primary restore finishes or is cancelled, even if admission capacity prevents immediate entry. */
+TEST(secondary_warm_waiter_clears_restoring_when_primary_restore_finishes_or_cancels) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+
+    const uint64_t r0 = f.submit(16, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+
+    const uint64_t a = f.submit(64, 4);
+    const uint64_t b = f.submit(64, 4);
+    f.pc.pending_restore_ids.insert(a);
+    f.pc.pending_restore_ids.insert(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 2);
+
+    /* Cap admission to 1 (r0 is running), cancel A, and report secondary waiter B released by
+     * poll_restores (as Engine::poll_restore_locked does via PendingRestore::waiters). */
+    CHECK_OK(f.sch.set_max_in_flight(1));
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.pc.pending_restore_ids.erase(b);
+    f.pc.newly_completed_ids.push_back(b);
+
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    /* Cancelling B now must NOT falsely increment prefix_restores_cancelled. */
+    const int64_t cancel_before = f.sch.metrics().prefix_restores_cancelled;
+    CHECK_OK(f.sch.cancel(b));
+    CHECK_EQ(f.sch.metrics().prefix_restores_cancelled, cancel_before);
+    (void)r0;
+}
+
+TEST(overdue_preempted_restoring_does_not_preempt_decoders_or_block_peers) {
+    /* Small pool: 20 blocks (320 tokens) so a 160-token overdue preempted request A (earlier
+     * arrival -> ahead_of(A, V)) and a 160-token decoder V cannot both fit at once without
+     * A's prefix hit. While A is parked on an async host-tier restore (s.restoring == true), V
+     * must admit without head-of-line blocking and keep decoding with zero forced preemptions. */
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.preempt_wait_ms = 0;   /* overdue immediately once preempted */
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+
+    /* Step once so overdue preempted A starts an async host-tier restore and parks (restoring=1). */
+    f.pc.pending_restore_ids.insert(a);
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(f.sch.metrics().restoring, 1);
+
+    /* Submit younger 160-token decoder V behind overdue restoring A: A must NOT head-of-line
+     * block V, and V must admit immediately. */
+    const uint64_t v = f.submit(160, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    /* Step again while V is actively decoding and overdue A (ahead_of(A, V)) is still restoring
+     * with no lookup credit yet: zero forced preemptions, V keeps decoding! */
+    const RadBatch* s2 = f.sch.step();
+    REQUIRE(s2 != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().preempt_forced, (int64_t)0);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    /* Completing A's async restore clears restoring metric immediately on the next step. */
+    f.pc.complete_async_restore(a);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    f.commit_plain();
+}
+
+/* When a primary restoring request cancels mid-flight, its transfer-stream DMA may still hold
+ * reserved KV blocks until the stream drains (pc->restore_active() == true while n_restoring_ ==
+ * 0). On an otherwise idle engine, a cold request waiting behind it must park rather than fail
+ * with RAD_E_NOMEM, and admit cleanly once the cancelled restore drains and frees its blocks. */
+TEST(cancelled_in_flight_restore_does_not_fail_cold_waiter_on_idle_engine) {
+    Fixture f;
+    f.build(/*blocks=*/16, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 4);
+    f.pc.pending_restore_ids.insert(a);
+    f.pc.restore_in_flight = true;
+    /* Simulate A's in-flight restore DMA holding 10 reserved blocks out of 16. */
+    std::vector<int32_t> reserved;
+    for (int i = 0; i < 10; ++i) reserved.push_back(f.kv.grab(0));
+
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(f.sch.metrics().restoring, 1);
+
+    /* Cancel A while its DMA is still draining (n_restoring_ drops to 0, restore_in_flight stays
+     * true), and submit a 160-token cold request B (needs 11 blocks; fits the 16-block pool once
+     * the 10 reserved blocks return, does not fit the 6 currently free blocks). */
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    const uint64_t b = f.submit(160, 4);
+
+    /* Step while engine is idle and restore_active() is still true: B must stay Waiting (not
+     * Failed!). */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+    /* Now A's cancelled DMA drains and returns its 10 reserved blocks. */
+    for (int32_t blk : reserved) f.kv.release(0, blk);
+    f.pc.restore_in_flight = false;
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    f.commit_plain();
+}

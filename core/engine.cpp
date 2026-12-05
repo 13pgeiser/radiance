@@ -1360,9 +1360,11 @@ int Engine::step_loop() {
                 if (const int rc = release_deferred_quietly(); rc < 0) return fail_loop(rc);
             }
             tier_tick();
-            /* A park waits here once the tiers' copies have landed, before the idle work that
-             * would touch the card (the loan's fills). */
-            if (hold_req_.load(std::memory_order_acquire) && !(pump_ && !pump_->copy.empty())) {
+            /* A park waits here once the tiers' copies and async restores have landed, before the
+             * idle work that would touch the card (the loan's fills). */
+            const bool tier_busy = pump_ && (!pump_->copy.empty() ||
+                                             pump_->restore_active.load(std::memory_order_acquire));
+            if (hold_req_.load(std::memory_order_acquire) && !tier_busy) {
                 hold_point(&step_watch);
                 continue;
             }
@@ -1370,9 +1372,11 @@ int Engine::step_loop() {
             loan_tick(/*idle=*/true);
             xflex_tick(/*busy=*/false);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
-             * lengthens, up to 20 ms, which the periodic idle work above tolerates. Polling at
-             * 1 ms woke an idle engine a thousand times a second. */
-            if (idle < 200) ++idle;
+             * lengthens, up to 20 ms, which the periodic idle work above tolerates. While an async
+             * host-tier restore is in flight on an otherwise idle engine, keep the poll short so
+             * admission happens as soon as DMA signals. */
+            if (pump_ && pump_->restore_active.load(std::memory_order_acquire)) idle = 1;
+            else if (idle < 200) ++idle;
             sched_.wait_idle(woke, std::chrono::microseconds(idle * 100));
             continue;
         }
@@ -2522,6 +2526,85 @@ void Engine::arena_tick(uint64_t now_ns) {
 }
 
 /* ------------------------------------------------------------------ the idle-tier tick */
+/* Poll the in-flight async host-tier restore under the scheduler lock and rebind its blocks once
+ * every rank's transfer event signals. Returns true when the restore transitions to finished. */
+bool Engine::poll_restore_locked() {
+    if (!pump_ || !pump_->restore_active.load(std::memory_order_relaxed) ||
+        ranks_.empty() || !ranks_[0]->tierx.enabled())
+        return false;
+    TierPump& P = *pump_;
+    TierPump::PendingRestore& R = P.restore;
+    Rank& lead = *ranks_[0];
+    bool all = true, all_ok = true;
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        if (R.rank_st[i] == 0) R.rank_st[i] = ranks_[i]->tierx.restore_state();
+        if (R.rank_st[i] == 0) all = false;
+        else if (R.rank_st[i] < 0) all_ok = false;
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+    if (!all) return false;
+
+    const uint64_t now = rad_mono_ns();
+    std::vector<char> final_ok(R.jobs.size(), 0);
+    for (size_t i = 0; i < R.jobs.size(); ++i)
+        final_ok[i] = (all_ok && i < R.enqueued_ok.size() && R.enqueued_ok[i]) ? 1 : 0;
+
+    RestoreResult final_res = all_ok ? R.plan_res : RestoreResult::Cut;
+    std::vector<BlockHash> held_keys;
+    const int rep = report_tier_jobs(R.jobs, final_ok, now);
+    if (rep < 0) {
+        final_res = RestoreResult::Cut;
+    } else {
+        PrefixCache& pc = lead.prefix;
+        const std::vector<int32_t>& cg = pc.entry_groups();
+        held_keys.reserve(R.jobs.size());
+        bool drained = false;
+        for (size_t i = 0; i < R.jobs.size(); ++i) {
+            TierJob& j = R.jobs[i];
+            if (!final_ok[i]) { final_res = RestoreResult::Cut; continue; }
+            const int rb = pc.rebind(j.key, j.blocks);
+            if (rb == RAD_OK) {
+                held_keys.push_back(j.key);
+            } else if (rb == RAD_E_STATE) {
+                /* Key was republished in VRAM by another sequence while the restore was in flight:
+                 * release our redundant reservations and keep the live reborn tier record intact. */
+                if (!drained) {
+                    if (drain_tier_streams() < 0) { final_res = RestoreResult::Cut; break; }
+                    drained = true;
+                }
+                for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
+                    if (j.blocks[k] >= 0) lead.kv.release_block(cg[k], j.blocks[k]);
+                held_keys.push_back(j.key);
+            } else {
+                /* No entry to land in: release the reserved blocks and forget the tier record,
+                 * which would otherwise release them later from under their next owner. */
+                if (!drained) {
+                    if (drain_tier_streams() < 0) { final_res = RestoreResult::Cut; break; }
+                    drained = true;
+                }
+                for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
+                    if (j.blocks[k] >= 0) lead.kv.release_block(cg[k], j.blocks[k]);
+                lead.tiers.forget(j.key);
+            }
+        }
+    }
+    lead.tiers.note_restore((int64_t)(now - R.t0_ns));
+    const uint64_t done_id = R.req_id;
+    const bool cancelled = R.cancelled;
+    std::vector<uint64_t> waiters = std::move(R.waiters);
+    P.restore = {};
+    P.restore_active.store(false, std::memory_order_release);
+    if (!cancelled) {
+        if (!held_keys.empty()) lead.prefix.hold_keys(done_id, held_keys);
+        P.restore_done[done_id] = final_res;
+        P.restore_completed_ids.push_back(done_id);
+    }
+    /* Always release secondary warm waiters so Scheduler::step() clears their restoring bit
+     * even if admission is capped or the primary request was cancelled mid-restore. */
+    for (uint64_t wid : waiters) P.restore_completed_ids.push_back(wid);
+    return true;
+}
+
 /* Runs every iteration, busy or idle. A host copy is reported once its event signals, so the
  * first tick after it lands collects it and hands out the next; a slower clock would only delay
  * releasing a finished conversation's VRAM. When the host tier has refused a copy for lack of
@@ -2535,6 +2618,14 @@ void Engine::tier_tick() {
     if (!pump_ || !lead.tierx.enabled()) return;
     TierPump& P = *pump_;
     const uint64_t now = rad_mono_ns();
+
+    /* ---- an async restore that has landed on every rank is rebound ------------------------- */
+    bool restore_landed = false;
+    if (P.restore_active.load(std::memory_order_acquire)) {
+        const auto lk = sched_.hold();
+        restore_landed = poll_restore_locked();
+    }
+    if (restore_landed) sched_.wake();
 
     /* ---- a copy that has landed on every rank is reported ---------------------------------- */
     if (!P.copy.empty()) {
@@ -2554,7 +2645,8 @@ void Engine::tier_tick() {
                 for (size_t i = 1; i < ranks_.size(); ++i)
                     for (const TierJob& j : P.copy) {
                         uint64_t sum = 0;
-                        if (ranks_[i]->tierx.take_replicated_sum(j.key, &sum) && good)
+                        if (ranks_[i]->tierx.take_replicated_sum(j.key, &sum) && good &&
+                            !lead.tiers.doomed(j.key))
                             (void)lead.tierx.verify_replicated(j, (int)i, sum);
                     }
             }
@@ -2570,7 +2662,8 @@ void Engine::tier_tick() {
     }
 
     /* ---- the next copy ---------------------------------------------------------------------- */
-    if (P.copy.empty() && lead.tiers.writeback_waiting()) {
+    if (P.copy.empty() && !P.restore_active.load(std::memory_order_acquire) &&
+        lead.tiers.writeback_waiting()) {
         {
             const auto lk = sched_.hold();
             lead.tiers.plan_writeback(P.max_copy, &P.copy);
@@ -2584,12 +2677,16 @@ void Engine::tier_tick() {
      * slab slot) it stays in VRAM, and a request needing room takes it through trim. Snapshots
      * are already in host memory. Stragglers with no host copy coming go too (PrefixCache::
      * drop_clean): a few thousand such tokens near the top of the pool would otherwise hold the
-     * whole loan at zero until the server restarts. */
+     * whole loan at zero until the server restarts. Freshly rebound blocks are pinned via
+     * PrefixCache::hold_keys until admission, so drop_clean skips only those while continuing to
+     * release unrelated clean entries; skip only while an async restore is actively in flight. */
     if (lending_) {
         int64_t ceiling = 0;
         for (auto& r : ranks_) ceiling = std::max(ceiling, r->mover.loan_ceiling(Mover::kLendKV));
         const auto lk = sched_.hold();
-        if (lead.kv.loan_tokens() < ceiling) (void)lead.prefix.drop_clean(ceiling);
+        if (!P.restore_active.load(std::memory_order_acquire) &&
+            lead.kv.loan_tokens() < ceiling)
+            (void)lead.prefix.drop_clean(ceiling);
     }
 
     /* ---- capacity ---------------------------------------------------------------------------- */
@@ -2618,6 +2715,11 @@ void Engine::expire_tick(uint64_t now_ns) {
 bool Engine::flush_copies() {
     if (!pump_ || !ranks_[0]->tierx.enabled()) return false;
     TierPump& P = *pump_;
+    const bool restoring = P.restore_active.load(std::memory_order_acquire);
+    /* Copies and restores share each rank's transfer stream. If an async restore is active, still
+     * land any copy already enqueued ahead of it (ev_copy_ was recorded before issue_restore()),
+     * but never plan or issue new writebacks until the restore finishes. */
+    if (restoring && P.copy.empty()) return false;
     Rank& lead = *ranks_[0];
     bool landed = false;
     const uint64_t t0 = rad_mono_ns();
@@ -2642,7 +2744,7 @@ bool Engine::flush_copies() {
             P.copy.clear();
             landed = landed || good;
         }
-        if (!lead.tiers.writeback_waiting()) break;
+        if (restoring || !lead.tiers.writeback_waiting()) break;
         lead.tiers.plan_writeback(P.max_copy, &P.copy);
         if (P.copy.empty()) break;
         issue_planned_copy(P);
@@ -2806,16 +2908,40 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     if (ranks_[0]->tierx.enabled()) {
         auto* b = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
         /* Called inside Scheduler::step() under its lock, which makes touching the cache and rank
-         * 0's manager safe; nothing here may call back into the scheduler. */
+         * 0's manager safe; nothing here may call back into the scheduler.
+         *
+         * Host-tier restores run asynchronously on each rank's transfer stream without stalling
+         * the compute stream: the requesting sequence parks in Scheduler::admit_one() while
+         * already-resident decode requests keep stepping, and is admitted on the first step after
+         * every rank's DMA completion event signals. */
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
+            if (!pump_) return RestoreResult::Whole;
+            const uint64_t salt = b->salt_id;
+            TierPump& P = *pump_;
+            auto done_it = P.restore_done.find(req.id);
+            if (done_it != P.restore_done.end()) {
+                const RestoreResult rr = done_it->second;
+                P.restore_done.erase(done_it);
+                /* If extreme pressure trimmed part of the chain back off-device before admission
+                 * ran, re-enter planning instead of proceeding with a degraded hit. */
+                if (!(rr == RestoreResult::Whole && b->has_restorable(req, salt)))
+                    return rr;
+            }
+            if (P.restore_active.load(std::memory_order_relaxed)) {
+                if (P.restore.req_id == req.id) return RestoreResult::Pending;
+                /* Do not hold up cold or already-resident requests behind another request's
+                 * in-flight DMA restore. */
+                if (!b->has_restorable(req, salt)) return RestoreResult::Whole;
+                auto& w = P.restore.waiters;
+                if (std::find(w.begin(), w.end(), req.id) == w.end()) w.push_back(req.id);
+                return RestoreResult::Pending;
+            }
             const uint64_t t0 = rad_mono_ns();
-            PrefixCache& pc = ranks_[0]->prefix;
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
              * list cannot hold would otherwise come back only as far as it reaches. One block
              * table serves every rank, so what rank 0's cache gives up is room on every rank. */
             RestoreResult res = RestoreResult::Whole;
-            const std::vector<BlockHash> want = b->restore_plan(
-                req, cvec_salt_for(req.sp.use_control_vector), whole_only, &res);
+            const std::vector<BlockHash> want = b->restore_plan(req, salt, whole_only, &res);
             if (want.empty()) return res;
             /* The whole chain in one restore. With 4-token blocks a long conversation is tens of
              * thousands of entries; batched, it is one launch per (group, layer) per staging batch
@@ -2833,31 +2959,61 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             std::vector<char> ok(jobs.size(), 1);
             for (auto& r : ranks_) {
                 std::vector<char> mine;
-                (void)r->tierx.issue_restore(jobs, r->ctx.stream(), &mine);
-                for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
+                (void)r->tierx.issue_restore(jobs, /*compute=*/nullptr, &mine);
+                for (size_t i = 0; i < ok.size(); ++i)
+                    ok[i] = ok[i] && i < mine.size() && mine[i];
             }
-            /* Back to rank 0's device: the admission continues by growing rank 0's pool. */
+            /* Back to rank 0's device: the admission continues on rank 0's pool. */
             if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-            if (report_tier_jobs(jobs, ok, rad_mono_ns()) < 0)
-                return RestoreResult::Cut;
-            /* Rebind every entry that came back, not only the leading run: the tiers already
-             * marked each resident at its new blocks. A job's blocks are one per entry slot. */
-            const std::vector<int32_t>& cg = pc.entry_groups();
-            for (size_t i = 0; i < jobs.size(); ++i) {
-                TierJob& j = jobs[i];
-                if (!ok[i]) { res = RestoreResult::Cut; continue; }
-                const int rb = pc.rebind(j.key, j.blocks);
-                if (rb != RAD_OK) {
-                    /* No entry to land in: release the reserved blocks and forget the tier record,
-                     * which would otherwise release them later from under their next owner. */
-                    if (drain_tier_streams() < 0) return RestoreResult::Cut;
-                    for (size_t k = 0; k < cg.size() && k < j.blocks.size(); ++k)
-                        if (j.blocks[k] >= 0) ranks_[0]->kv.release_block(cg[k], j.blocks[k]);
-                    ranks_[0]->tiers.forget(j.key);
-                }
+            P.restore = {};
+            P.restore.req_id = req.id;
+            P.restore.t0_ns = t0;
+            P.restore.plan_res = res;
+            P.restore.cancelled = false;
+            P.restore.jobs = std::move(jobs);
+            P.restore.enqueued_ok = std::move(ok);
+            P.restore.rank_st.assign(ranks_.size(), 0);
+            P.restore_active.store(true, std::memory_order_release);
+            /* Poll once immediately: synchronous backends (and m == 0 cuts) finish here
+             * without parking the request for an extra step. */
+            (void)poll_restore_locked();
+            done_it = P.restore_done.find(req.id);
+            if (done_it != P.restore_done.end()) {
+                const RestoreResult rr = done_it->second;
+                P.restore_done.erase(done_it);
+                auto& ids = P.restore_completed_ids;
+                ids.erase(std::remove(ids.begin(), ids.end(), req.id), ids.end());
+                return rr;
             }
-            ranks_[0]->tiers.note_restore((int64_t)(rad_mono_ns() - t0));
-            return res;
+            return RestoreResult::Pending;
+        };
+        b->poll_restores_fn = [this](std::vector<uint64_t>* completed_ids) -> bool {
+            const bool landed = poll_restore_locked();
+            if (pump_ && !pump_->restore_completed_ids.empty()) {
+                if (completed_ids) {
+                    completed_ids->insert(completed_ids->end(),
+                                          pump_->restore_completed_ids.begin(),
+                                          pump_->restore_completed_ids.end());
+                }
+                pump_->restore_completed_ids.clear();
+                return true;
+            }
+            return landed;
+        };
+        b->cancel_restore_fn = [this](uint64_t req_id) {
+            if (!pump_) return;
+            TierPump& P = *pump_;
+            if (P.restore_active.load(std::memory_order_relaxed)) {
+                if (P.restore.req_id == req_id) P.restore.cancelled = true;
+                auto& w = P.restore.waiters;
+                w.erase(std::remove(w.begin(), w.end(), req_id), w.end());
+            }
+            P.restore_done.erase(req_id);
+            auto& ids = P.restore_completed_ids;
+            ids.erase(std::remove(ids.begin(), ids.end(), req_id), ids.end());
+        };
+        b->restore_active_fn = [this]() -> bool {
+            return pump_ && pump_->restore_active.load(std::memory_order_acquire);
         };
         /* An eviction that would lose an entry waits for its copy instead. Called by the prefix
          * cache binding under the scheduler's lock when dropping already-copied entries did not

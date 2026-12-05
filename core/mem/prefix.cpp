@@ -605,6 +605,21 @@ void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
 
 /* ------------------------------------------------------------------ idle session tiers */
 
+bool PrefixCache::has_off_device_prefix(const std::vector<int32_t>& tokens,
+                                        const std::vector<MMContentKey>& mm) const {
+    if (!enabled_ || !tiers_ || tokens.empty() || block_size_ <= 0) return false;
+    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+    if (n_full <= 0) return false;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    for (int64_t b = 0; b < n_full; ++b) {
+        auto it = map_.find(hs[(size_t)b]);
+        if (it == map_.end()) break;
+        if (!same_tokens(it->second, tokens.data() + b * block_size_)) break;
+        if (!it->second.in_lru) return true;
+    }
+    return false;
+}
+
 std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& tokens,
                                                     const std::vector<MMContentKey>& mm,
                                                     int64_t fit, bool* cut) const {
@@ -754,7 +769,9 @@ int64_t PrefixCache::sweep_dead() {
             auto it = map_.find(h);
             if (it != map_.end()) {
                 Entry& e = it->second;
-                if (e.in_lru && (shared_with_live(e) || held_.count(h) > 0)) break;
+                if (held_.count(h) > 0) break;
+                if (e.in_lru && shared_with_live(e)) break;
+                if (!e.in_lru && !tiers_->resident_off_device(h)) break;
                 if (e.in_lru) {
                     lru_.erase(e.lru);
                     e.in_lru = false;
@@ -789,18 +806,20 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
     for (int32_t b : blocks) if (b < 0) return RAD_E_INVAL;
     /* The reservation's reference becomes the cache's: KVManager::reserve_block left each block at
      * refcount one with no sequence attached, and the cache's release path frees it from now on.
-     * No extra retain. */
+     * No extra retain. If another sequence republished this key in VRAM while the restore was in
+     * flight (`e.in_lru` is already true), leave the live resident blocks intact and report
+     * RAD_E_STATE so the caller releases its redundant reservations without forgetting the reborn
+     * tier record. */
     Entry& e = it->second;
+    if (e.in_lru) return RAD_E_STATE;
     e.blocks = blocks;
     for (size_t k = 0; k < entry_groups_.size(); ++k)
         kv_->cache_reserved_block(entry_groups_[k], blocks[k]);
-    if (!e.in_lru) {
-        /* A restore is a use: a request is about to hit it. */
-        e.used_ns = rad_mono_ns();
-        lru_.push_back(key);
-        e.lru = std::prev(lru_.end());
-        e.in_lru = true;
-    }
+    /* A restore is a use: a request is about to hit it. */
+    e.used_ns = rad_mono_ns();
+    lru_.push_back(key);
+    e.lru = std::prev(lru_.end());
+    e.in_lru = true;
     return RAD_OK;
 }
 
@@ -1226,7 +1245,11 @@ void PrefixCache::unindex_ckpt(uint64_t session, const BlockHash& key) {
 
 void PrefixCache::hold(uint64_t req, const std::vector<int32_t>& tokens,
                        const std::vector<MMContentKey>& mm) {
-    if (!enabled_ || !tiers_ || tokens.empty() || holds_.count(req)) return;
+    if (!enabled_ || !tiers_ || tokens.empty()) return;
+    if (holds_.count(req)) {
+        if (!holds_partial_.count(req)) return;
+        release(req);
+    }
     const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
     const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
     std::vector<BlockHash>& mine = holds_[req];
@@ -1237,9 +1260,34 @@ void PrefixCache::hold(uint64_t req, const std::vector<int32_t>& tokens,
         mine.push_back(hs[(size_t)b]);
         ++held_[hs[(size_t)b]];
     }
+    if (mine.empty()) holds_.erase(req);
+}
+
+void PrefixCache::hold_keys(uint64_t req, const std::vector<BlockHash>& keys) {
+    if (!enabled_ || !tiers_ || keys.empty()) return;
+    /* Union newly restored keys into any existing hold for `req` (whether partial or full)
+     * without unholding earlier keys or downgrading a full hold's classification. This ensures
+     * keys that entered the cache after an earlier full-chain hold() still stay pinned against
+     * drop_clean() until admission runs. */
+    const bool had_full = holds_.count(req) && !holds_partial_.count(req);
+    std::vector<BlockHash>& mine = holds_[req];
+    std::unordered_set<BlockHash, BlockHashHash> seen(mine.begin(), mine.end());
+    mine.reserve(mine.size() + keys.size());
+    for (const BlockHash& h : keys) {
+        if (map_.find(h) == map_.end()) continue;
+        if (!seen.insert(h).second) continue;
+        mine.push_back(h);
+        ++held_[h];
+    }
+    if (mine.empty()) {
+        holds_.erase(req);
+    } else if (!had_full) {
+        holds_partial_.insert(req);
+    }
 }
 
 void PrefixCache::release(uint64_t req) {
+    holds_partial_.erase(req);
     auto it = holds_.find(req);
     if (it == holds_.end()) return;
     for (const BlockHash& h : it->second) {
@@ -1349,10 +1397,12 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
             auto it = map_.find(h);
             if (it != map_.end()) {
                 Entry& e = it->second;
-                /* A sequence reads it, or a waiting request restored it and holds it against
-                 * drop_clean: releasing would free nothing and lose the entry under them. Its
+                /* A sequence reads it, a waiting request holds it against drop_clean (in VRAM or
+                 * while restoring from host RAM), or an async promotion is currently in flight:
+                 * releasing would free nothing or race the active DMA restore under them. Its
                  * snapshot stays with it; that request most likely resumes from it. */
-                if (e.in_lru && (shared_with_live(e) || held_.count(h) > 0)) {
+                if (held_.count(h) > 0 || (e.in_lru && shared_with_live(e)) ||
+                    (!e.in_lru && !tiers_->resident_off_device(h))) {
                     ++out->kept_live;
                     if (live_upto == 0) live_upto = b + 1;
                     continue;

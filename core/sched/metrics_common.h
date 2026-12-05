@@ -94,6 +94,11 @@ struct SchedMetricsCommon {
     int64_t hit_cut_resumed_below = 0;
     int64_t hit_cut_tokens = 0;
     int64_t prefix_restore_cuts = 0;
+    /* Non-blocking async host-tier restores: currently parked requests, total async restores
+     * parked, and parked restores cancelled before admission. */
+    int32_t restoring = 0;
+    int64_t prefix_restores_async = 0;
+    int64_t prefix_restores_cancelled = 0;
     int64_t checkpoints_written = 0;
 
     /* Exact cumulative token counts. */

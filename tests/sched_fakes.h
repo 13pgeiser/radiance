@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef SCHED_FAKES_KV_ONLY
@@ -457,10 +458,49 @@ struct FakePC : IPrefixCache {
     std::vector<bool> restores_whole;     /* each call's whole_only */
     bool decline_whole = false;           /* a whole_only restore is declined */
     RestoreResult restore_result = RestoreResult::Whole;   /* any other restore */
+    std::unordered_set<uint64_t> pending_restore_ids;
+    std::unordered_map<uint64_t, RestoreResult> completed_restores;
+    std::vector<uint64_t> newly_completed_ids;
+    std::vector<uint64_t> cancelled_restores;
+    bool restore_in_flight = false;
+    int64_t poll_calls = 0;
+
+    void complete_async_restore(uint64_t id, RestoreResult r = RestoreResult::Whole) {
+        pending_restore_ids.erase(id);
+        completed_restores[id] = r;
+        newly_completed_ids.push_back(id);
+    }
+    bool restore_active() const override {
+        return restore_in_flight || !pending_restore_ids.empty();
+    }
     RestoreResult restore(const Request& r, bool whole_only) override {
         restores.push_back(r.id);
         restores_whole.push_back(whole_only);
+        auto it = completed_restores.find(r.id);
+        if (it != completed_restores.end()) {
+            const RestoreResult res = it->second;
+            completed_restores.erase(it);
+            return res;
+        }
+        if (pending_restore_ids.count(r.id)) return RestoreResult::Pending;
         return whole_only && decline_whole ? RestoreResult::Declined : restore_result;
+    }
+    bool poll_restores(std::vector<uint64_t>* completed_ids = nullptr) override {
+        ++poll_calls;
+        const bool had = !newly_completed_ids.empty();
+        if (completed_ids && had)
+            completed_ids->insert(completed_ids->end(),
+                                  newly_completed_ids.begin(), newly_completed_ids.end());
+        newly_completed_ids.clear();
+        return had || !completed_restores.empty();
+    }
+    void cancel_restore(uint64_t id) override {
+        cancelled_restores.push_back(id);
+        pending_restore_ids.erase(id);
+        completed_restores.erase(id);
+        newly_completed_ids.erase(
+            std::remove(newly_completed_ids.begin(), newly_completed_ids.end(), id),
+            newly_completed_ids.end());
     }
 
     mutable int64_t lookups = 0;

@@ -184,9 +184,10 @@ struct IKVManager {
 
 /* ------------------------------------------------------------------ the prefix cache */
 /* What IPrefixCache::restore did: brought back every entry the tiers hold for the prompt (or there
- * were none), brought back part of them because the pool could not hold the chain, or, asked for
- * the whole chain only, left it on the host. */
-enum class RestoreResult : uint8_t { Whole, Cut, Declined };
+ * were none), brought back part of them because the pool could not hold the chain, left it on the
+ * host when asked for the whole chain only (Declined), or started/observed an async transfer on
+ * the transfer stream so the request should park without stalling compute (Pending). */
+enum class RestoreResult : uint8_t { Whole, Cut, Declined, Pending };
 
 struct IPrefixCache {
     virtual ~IPrefixCache() = default;
@@ -199,6 +200,19 @@ struct IPrefixCache {
         (void)whole_only;
         return RestoreResult::Whole;
     }
+    /* Poll any in-flight async host-tier restores and finalize those whose DMA has landed.
+     * Appends the request ids of any newly completed restores to `completed_ids` (if non-null) so
+     * the scheduler can clear their restoring state even if they are not immediately admitted.
+     * Returns true if any restore transitioned to ready. */
+    virtual bool poll_restores(std::vector<uint64_t>* completed_ids = nullptr) {
+        (void)completed_ids;
+        return false;
+    }
+    /* Notify the tier executor that a parked request disconnected/cancelled mid-restore. */
+    virtual void cancel_restore(uint64_t req_id) { (void)req_id; }
+    /* True while an async host-tier restore is still in flight on the transfer stream (including
+     * a cancelled restore whose DMA has not yet drained and released its reserved blocks). */
+    virtual bool restore_active() const { return false; }
     /* A step's admissions begin; the last step's lookup results have been consumed. */
     virtual void begin_step() {}
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
@@ -561,8 +575,24 @@ struct PCBinding final : IPrefixCache {
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
     std::function<RestoreResult(const Request&, bool whole_only)> restore_fn;
+    std::function<bool(std::vector<uint64_t>*)>                   poll_restores_fn;
+    std::function<void(uint64_t)>                                 cancel_restore_fn;
+    std::function<bool()>                                         restore_active_fn;
     RestoreResult restore(const Request& r, bool whole_only) override {
         return restore_fn ? restore_fn(r, whole_only) : RestoreResult::Whole;
+    }
+    bool poll_restores(std::vector<uint64_t>* completed_ids = nullptr) override {
+        return poll_restores_fn ? poll_restores_fn(completed_ids) : false;
+    }
+    void cancel_restore(uint64_t req_id) override {
+        if (cancel_restore_fn) cancel_restore_fn(req_id);
+    }
+    bool restore_active() const override {
+        return restore_active_fn ? restore_active_fn() : false;
+    }
+    bool has_restorable(const Request& r, uint64_t salt) const {
+        media_keys(r, &mm_, salt);
+        return m->has_off_device_prefix(r.prompt, mm_);
     }
     /* The entries restore_fn brings back, in chain order: the whole chain if the pool can be made
      * to hold it, otherwise cut (PrefixCache::restorable_from). Room is made as evict() makes it,
