@@ -1703,6 +1703,7 @@ TEST(a_no_wait_dma_list_is_refused_when_the_ring_is_full) {
     const auto t2 = std::chrono::steady_clock::now();
     while (rad_xp_behind(0) > 0 && std::chrono::steady_clock::now() - t2 < std::chrono::seconds(10))
         std::this_thread::yield();
+    CHECK_EQ(rad_xp_behind(0), (int64_t)0);   /* nothing outstanding when the buffers go */
 }
 
 /* A host wait on a stream at a closed gate could only end when the waiting thread opened it, so it
