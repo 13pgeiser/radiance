@@ -917,6 +917,38 @@ int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdD
     };
     R3D_PICK(list);
 }
+/* The same over a bf16 cache (the gqa 8 page-4 bf16kv ghq entry; #860 adds the same for gqa 12): a token's row is 2 * head_dim elements
+ * in the activation dtype, as r3d_shape_attn_paged_tree's. */
+int r3d_shape_attn_paged_ghq_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "q_len", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 16);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    const int64_t S   = 1;
+    int64_t ctx = gi(p, n_p, "ctx", 0);
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+    const int64_t ng = scale_groups(hd, gi(p, n_p, "group", 128));
+    const uint32_t Q = act_dt(p, n_p);
+
+    const RadOpdDesc list[] = {
+        opd(Q,  S * M, nh, hd),                                 /* q */
+        opd(Q,  max_blocks, kvh, bs, 2 * hd),                   /* kv_cache */
+        opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table */
+        opd_idx(S, 0, ctx),                                     /* seqused */
+        opd_none(),                                             /* k_descale */
+        opd_none(),                                             /* v_descale */
+        opd_none(),                                             /* cu_seqlens */
+        opd(Q,  S * M, nh, hd),                                 /* out */
+        opd(Q,  S * M, nh, hd),                                 /* gate */
+        opd((uint32_t)RAD_I8, S * M, nh, hd),                   /* q8 */
+        opd((uint32_t)RAD_F32, S * M, nh, ng)                   /* q8_scale */
+    };
+    R3D_PICK(list);
+}
 /* The absorbed MLA projection (r3d_mla_project.hip): a[M, heads, head_dim|latent] against the
  * shared [heads, 2*head_dim, latent] weight, absorb or expand. */
 int r3d_shape_mla_project(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

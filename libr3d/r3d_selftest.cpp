@@ -6719,7 +6719,7 @@ static void check_attn_decode_h256_i8() {
     using namespace moenum;
     auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
-    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; };
+    struct Case8 { const char* row; long long gqa, q_len, causal; const char* ghq; bool bf; long long window = 0; long long hd = 256; long long bs = 16; };
     static const Case8 cases[] = {
         { "attn_decode_h256_gqa6_i8", 6, 1, 1, "attn_decode_ghq_h256_gqa6_i8" },
         { "attn_decode_h256_gqa6_i8", 6, 4, 1, "attn_decode_ghq_h256_gqa6_i8" },
@@ -6745,6 +6745,46 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h256_gqa8_bf16kv", 8, 8, 0, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 20, 1, nullptr, true },
         { "attn_prefill_h256_gqa8_bf16kv", 8, 60, 1, nullptr, true },
+        /* Gemma 4's sliding layers: head_dim 256, gqa 2, window 1024 (context 2500 reaches past it, 100 does not), the bf16 and int8 caches, plain and q-pitched rows. */
+        { "attn_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
+        { "attn_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
+        { "attn_decode_h256_gqa2_bf16kv", 2, 32, 1, nullptr, true, 1024 },
+        { "attn_decode_h256_gqa2_bf16kv", 2, 4, 1, nullptr, true, 0 },
+        { "attn_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
+        { "attn_decode_h256_gqa2_i8", 2, 32, 1, nullptr, false, 1024 },
+        /* The DFlash2 drafter's int8 cache: head_dim 128, gqa 4, window 0 and 1024 (libhalo's attn_numeric_case "i8" 0/256 and 8/1024/2048), causal and not (the oracle windows causal rows only). */
+        { "attn_decode_h128_gqa4_i8", 4, 1, 1, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa4_i8", 4, 8, 1, nullptr, false, 1024, 128 },
+        { "attn_decode_h128_gqa4_i8", 4, 5, 0, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa4_i8", 4, 8, 0, nullptr, false, 0, 128 },
+        { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
+        { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
+        { "attn_qrow_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
+        { "attn_qrow_decode_h256_gqa2_i8", 2, 32, 1, nullptr, false, 1024 },
+        /* libhalo's windowed kernels: Gemma 4's full layers (head_dim 512, gqa 8, no window, q_len 1..9: the scalar kernel) and its sliding layers above the decode band (head_dim 256, gqa 2, window 1024, q_len 40: the wave-matrix kernel). */
+        { "attn_window_h512_gqa8_bf16kv", 8, 1, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa8_bf16kv", 8, 5, 1, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa8_bf16kv", 8, 8, 0, nullptr, true, 0, 512 },
+        { "attn_window_h512_gqa8_i8kv", 8, 1, 1, nullptr, false, 0, 512 },
+        { "attn_window_h512_gqa8_i8kv", 8, 9, 1, nullptr, false, 0, 512 },
+        { "attn_qrow_h512_gqa8_i8kv", 8, 5, 1, nullptr, false, 0, 512 },
+        { "attn_window_h256_gqa2_bf16kv", 2, 40, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa2_bf16kv", 2, 40, 1, nullptr, true, 1024, 256 },
+        { "attn_qrow_h256_gqa2_i8kv", 2, 1, 1, nullptr, false, 1024, 256 },
+        { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 1024, 256 },
+        { "attn_qrow_h256_gqa2_i8kv", 2, 40, 1, nullptr, false, 0, 256 },
+        /* Qwen4-35B-A3B's gqa 8 over a 4-token page, the same set at q_len <= 8. */
+        { "attn_decode_h256_gqa8_bs4_i8", 8, 1, 1, "attn_decode_ghq_h256_gqa8_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_i8", 8, 8, 1, "attn_decode_ghq_h256_gqa8_bs4_i8", false, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_i8", 8, 8, 0, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_i8", 8, 20, 1, nullptr, false, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_i8", 8, 60, 1, nullptr, false, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_bf16kv", 8, 1, 1, "attn_decode_ghq_h256_gqa8_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_bf16kv", 8, 8, 1, "attn_decode_ghq_h256_gqa8_bs4_bf16kv", true, 0, 256, 4 },
+        { "attn_decode_h256_gqa8_bs4_bf16kv", 8, 8, 0, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_bf16kv", 8, 20, 1, nullptr, true, 0, 256, 4 },
+        { "attn_prefill_h256_gqa8_bs4_bf16kv", 8, 60, 1, nullptr, true, 0, 256, 4 },
         /* Gemma 4's sliding layers: head_dim 256, gqa 2, window 1024 (context 2500 reaches past it, 100 does not), the bf16 and int8 caches, plain and q-pitched rows. */
         { "attn_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
@@ -6801,7 +6841,7 @@ static void check_attn_decode_h256_i8() {
         }
         bool gq_ok = true;
         char gq_msg[256] = {};
-        const long long hd = cs.hd, nkv = 2, nh = nkv * cs.gqa, bs = 16, ql = cs.q_len,
+        const long long hd = cs.hd, nkv = 2, nh = nkv * cs.gqa, bs = cs.bs, ql = cs.q_len,
                          row = cs.bf ? 2 * hd : 2 * hd + 4;
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {
@@ -8829,6 +8869,12 @@ int main(int argc, char** argv) {
 
     /* The two-rank all-reduce is a check, not a row: --case ar_two_rank runs it alone (the
      * one-card protocol test needs ten runs, not ten full selftests). */
+    /* --case attn_h256: the by-value h256 attention set alone. */
+    if (!std::strcmp(g_case, "attn_h256")) {
+        check_attn_decode_h256_i8();
+        dlclose(h);
+        return g_fail ? 1 : 0;
+    }
     if (!std::strcmp(g_case, "ar_two_rank")) {
         check_ar_two_rank();
         dlclose(h);

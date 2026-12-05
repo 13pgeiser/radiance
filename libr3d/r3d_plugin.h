@@ -368,6 +368,7 @@ int r3d_shape_gemm_nt_q_mxfp4a8(const RadParam* p, int n_p, int operand, RadOpdD
 extern "C" int r3d_shape_silu_mul          (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8     (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_ghq_i8 (const RadParam*, int, int, RadOpdDesc*);
+extern "C" int r3d_shape_attn_paged_ghq_bf16(const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged        (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_tree   (const RadParam*, int, int, RadOpdDesc*);
 extern "C" int r3d_shape_attn_paged_i8_tree(const RadParam*, int, int, RadOpdDesc*);
@@ -448,6 +449,19 @@ int     r3d_rad_attn_decode_ghq_h256_gqa6_i8        (const RadArgs* a, RadStream
 int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i8_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_ghq_h256_gqa8_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch(const RadArgs* a);
+/* gqa 8 over a 4-token page (Qwen4-35B-A3B) */
+int     r3d_rad_attn_decode_h256_gqa8_bs4_i8         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa8_bs4_bf16       (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_bs4_bf16      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a);
 
 /* --- r3d_attn_paged_h128.hip: the paged attention, banded on q_len. The decode kernel is
  * split-KV over the cache with one head group per workgroup; the prefill kernel stages a 16-token

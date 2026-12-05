@@ -1648,6 +1648,66 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs* a, RadStream 
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
 }
 
+#ifndef A_BS4
+#define A_BS4 4
+#endif
+/* ---- 8 queries per KV head over a 4-token page (Qwen4-35B-A3B: 16 heads over 2), the gqa 8
+ * entries above at a 4-token page: q_len * gqa <= 64, so the verify width is q_len <= 8. The gqa 8 rows
+ * above are at the 16-token page. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, A_I8_ROW);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}
+
+/* The bf16 cache at 12 queries per KV head: a token's row is 2 * 256 elements (decode_common's
+ * default, row 0), KVP 1. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_bs4_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+/* ghq has no libr3d gqa 8 bf16 twin: the ghq i8 body over the bf16 cache (common without a row,
+ * launch KVP 1). */
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s, &gq);
+}
+
 /* ---- Gemma 4's sliding-window layers: head_dim 256, 2 queries per KV head, paged block 16, window a launch
  * argument (0 = full attention), q_len * gqa <= 64 (q_len <= 32). WIN = 1 picks the windowed split law and
  * compiles the window walk in. libhalo's entries are halo_attn_paged_h256_gqa2.hip:124-187; the bf16 and

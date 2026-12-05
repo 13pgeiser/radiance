@@ -1127,6 +1127,33 @@ static const RadConstraint cAttnDecodeGhqH256G8I8[] = {
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+/* gqa 8 over a 4-token page (Qwen4-35B-A3B's QSA pages): decode q_len <= 8, prefill causal. */
+static const RadConstraint cAttnPrefillH256G8Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH256G8Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH256G8Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH256G8Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeGqH256G8Bs4I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGqH256G8Bs4Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 4),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16) };
 static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
@@ -2361,6 +2388,42 @@ ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa8_i8", "attn_paged_gate_had_quant", "att
     "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
     R3D_PRIO_ATTN_DECODE, cAttnDecodeGhqH256G8I8, r3d_rad_attn_decode_ghq_h256_gqa8_i8, r3d_rad_attn_decode_ghq_h256_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_i8),
 
+ROW_DEV_NOTUNE("attn_decode_h256_gqa8_bs4_i8", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 8 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 8), no window",
+    D_3,
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Bs4I8, r3d_rad_attn_decode_h256_gqa8_bs4_i8, r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa8_bs4_i8", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 8 queries per kv head, paged block 4, varlen",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G8Bs4I8, r3d_rad_attn_prefill_h256_gqa8_bs4_i8, r3d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa8_bs4_bf16kv", "attn_paged", "attn",
+    "paged causal attention, query-tiled (prefill / chunked prefill)",
+    "head_dim 256, 8 queries per kv head, paged block 4, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R3D_PRIO_ATTN_PREFILL, cAttnPrefillH256G8Bs4Bf16, r3d_rad_attn_prefill_h256_gqa8_bs4_bf16, r3d_rad_attn_prefill_h256_gqa8_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_h256_gqa8_bs4_bf16kv", "attn_paged", "attn",
+    "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+    "head_dim 256, 8 queries per kv head, paged block 4, q_len*gqa <= 64 (q_len <= 8), no window",
+    D_7,
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeH256G8Bs4Bf16, r3d_rad_attn_decode_h256_gqa8_bs4_bf16, r3d_rad_attn_decode_h256_gqa8_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa8_bs4_i8", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_h256_gqa8_bs4_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G8Bs4I8, r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8, r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_i8),
+
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa8_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_h256_gqa8_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGqH256G8Bs4Bf16, r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16, r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch, nullptr, nullptr, r3d_shape_attn_paged_ghq_bf16),
+
 ROW_DEV_NOTUNE("mla_project_bf16", "mla_project", "attn",
     "per-head absorbed MLA projections",
     "head_dim 128 or 256, latent_dim=512; pitched tensors",
@@ -2910,6 +2973,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa2_bf16kv", "attn_decode_h256_gqa2_i8",
         "attn_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_i8",
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
+        "attn_decode_h256_gqa8_bs4_bf16kv", "attn_decode_h256_gqa8_bs4_i8",
         "attn_decode_h128_gqa4_bf16kv", "attn_decode_h128_gqa4_i8",
         "attn_qrow_decode_h256_gqa2_bf16kv", "attn_qrow_decode_h256_gqa2_i8",
         /* the h512 qrow window at row counts <= 64 (r3dh_attn_window.hip) */
