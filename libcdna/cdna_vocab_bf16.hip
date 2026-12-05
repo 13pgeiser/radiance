@@ -358,9 +358,15 @@ logits_skinny_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict_
      *     16 vocabulary rows per block.
      *   - All `MT` query rows (1..16) are accumulated in registers simultaneously from one weight
      *     read, then reduced across the 16 lanes of the DPP row by `cdna_xor_sum<16>`. */
-    constexpr int STEPS = MT * (kChunkK / 8);
+    /* The activation is staged U chunks of 128 at a time and a lane's U weight loads (one a
+     * chunk) are issued together before any of them is used: one 8-byte load between two
+     * barriers left the int8 head at ~480 GB/s. A lane still sums its chunks in k order, so
+     * the result is the one-chunk-a-step kernel's bit for bit. */
+    constexpr int U     = 8;
+    constexpr int KCH   = kChunkK * U;
+    constexpr int STEPS = MT * (KCH / 8);
 
-    __shared__ __align__(16) uint16_t sX[MT * kChunkK];
+    __shared__ __align__(16) uint16_t sX[MT * KCH];
     __shared__ __align__(16) uint16_t sTbl[CDNA_E4M3_TBL];
     if (WQ && !ALU) cdna_e4m3_f16_init(sTbl, (int)threadIdx.x, kBlockThreads);
     const uint16_t* const tbl = (WQ && !ALU) ? sTbl : (const uint16_t*)nullptr;
@@ -373,16 +379,17 @@ logits_skinny_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict_
     const bool live  = (n < N);
     if (WQ) hq_resolve_dev(h);
 
-    const uint16_t* wrow = w + (long long)(live ? n : N - 1) * K;
+    const int nr = live ? n : N - 1;
+    const uint16_t* wrow = w + (long long)nr * K;
     const int nsteps = M < MT ? M : MT;
     float acc[MT];
 #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
     const int kc = klane * 8;
-    for (int k0 = 0; k0 < K; k0 += kChunkK) {
+    for (int k0 = 0; k0 < K; k0 += KCH) {
         for (int j = (int)threadIdx.x; j < STEPS; j += kBlockThreads) {
-            const int r = j / (kChunkK / 8), c8 = j % (kChunkK / 8);
+            const int r = j / (KCH / 8), c8 = j % (KCH / 8);
             const int k = k0 + c8 * 8;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (r < nsteps && k + 8 <= K) {
@@ -392,34 +399,52 @@ logits_skinny_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict_
                 for (int e = 0; e < 8 && k + e < K; ++e) tmp[e] = x[(long long)r * x_ld + k + e];
                 __builtin_memcpy(&v, tmp, 16);
             }
-            *(uint4*)&sX[srow(r, c8, kChunkK)] = widen8(v);
+            *(uint4*)&sX[srow(r, c8, KCH)] = widen8(v);
+        }
+
+        /* Every chunk's weights (clamped in K, so no load is branched around) before the barrier. */
+        uint2 cw[U];
+        uint4 bw[U];
+        float sc[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            int k = k0 + u * kChunkK + kc;
+            k = k < K ? k : K - 8;
+            sc[u] = 1.0f;
+            if (WQ) {
+                cw[u] = loadc8<NT>(h.codes + (long long)nr * h.code_row + k);
+                sc[u] = scale_at(h, nr, k);
+            } else {
+                bw[u] = loadw8<NT>(wrow + k);
+            }
         }
         __syncthreads();
 
-        if (live && k0 + kc < K) {
-            uint32_t w0, w1, w2, w3;
-            float sc = 1.0f;
-            if (WQ) {
-                const uint8_t* cp = h.codes + (long long)n * h.code_row + k0 + kc;
-                sc = scale_at(h, n, k0 + kc);
-                uint32_t q[4];
-                codes8_to_f16x4<ALU>(loadc8<NT>(cp), h.cdt, tbl, q);
-                w0 = q[0]; w1 = q[1]; w2 = q[2]; w3 = q[3];
-            } else {
-                const uint4 wv = loadw8<NT>(wrow + k0 + kc);
-                w0 = bf16x2_to_f16x2(wv.x); w1 = bf16x2_to_f16x2(wv.y);
-                w2 = bf16x2_to_f16x2(wv.z); w3 = bf16x2_to_f16x2(wv.w);
-            }
+        if (live) {
 #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                if (m < nsteps) {
-                    const int s = srow_pair(m, kc, kChunkK);
-                    float p = 0.0f;
-                    p = dot2_f16x2(*(const uint32_t*)&sX[s],     w0, p);
-                    p = dot2_f16x2(*(const uint32_t*)&sX[s + 2], w1, p);
-                    p = dot2_f16x2(*(const uint32_t*)&sX[s + 4], w2, p);
-                    p = dot2_f16x2(*(const uint32_t*)&sX[s + 6], w3, p);
-                    acc[m] += WQ ? (p * sc) : p;
+            for (int u = 0; u < U; ++u) {
+                const int kk = u * kChunkK + kc;
+                if (k0 + kk >= K) break;
+                uint32_t w0, w1, w2, w3;
+                if (WQ) {
+                    uint32_t q[4];
+                    codes8_to_f16x4<ALU>(cw[u], h.cdt, tbl, q);
+                    w0 = q[0]; w1 = q[1]; w2 = q[2]; w3 = q[3];
+                } else {
+                    w0 = bf16x2_to_f16x2(bw[u].x); w1 = bf16x2_to_f16x2(bw[u].y);
+                    w2 = bf16x2_to_f16x2(bw[u].z); w3 = bf16x2_to_f16x2(bw[u].w);
+                }
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m < nsteps) {
+                        const int s = srow_pair(m, kk, KCH);
+                        float p = 0.0f;
+                        p = dot2_f16x2(*(const uint32_t*)&sX[s],     w0, p);
+                        p = dot2_f16x2(*(const uint32_t*)&sX[s + 2], w1, p);
+                        p = dot2_f16x2(*(const uint32_t*)&sX[s + 4], w2, p);
+                        p = dot2_f16x2(*(const uint32_t*)&sX[s + 6], w3, p);
+                        acc[m] += WQ ? (p * sc[u]) : p;
+                    }
                 }
             }
         }

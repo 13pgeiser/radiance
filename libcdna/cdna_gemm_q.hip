@@ -585,22 +585,22 @@ __device__ __forceinline__ bool w4_sz_fast(const WScaleZero& ws)
     return ws.sdt == 1 && (ws.zdt == -4 || ws.zdt == -1) && ws.s_row_shift == 0 && ws.zero != nullptr;
 }
 
-template <int MT, int R, int KV, bool A_IS_BF16, int WPE = 4>
-__global__ void __launch_bounds__(kBlock) __attribute__((amdgpu_waves_per_eu(WPE)))
-gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict__ B_u4,
-                       WScaleZero ws, uint16_t* __restrict__ Y,
-                       int M, int N, int K, long long lda, long long ldb_bytes, long long ldy)
+/* The GEMV body for one (scale, zero) form. SZJ is the form every w4 weight libcdna lays out
+ * itself carries; the general readers stay in their own copy so they don't bloat the hot loop
+ * (3.5K instructions and 63 VGPRs with them inlined, ~600 and 43 without: +5-9% GB/s). */
+template <int MT, int R, int KV, bool A_IS_BF16, bool SZJ>
+__device__ __forceinline__ void
+w4a16_gemv_body(const uint16_t* __restrict__ A, const uint8_t* __restrict__ B_u4,
+                const WScaleZero& ws, uint16_t* __restrict__ Y,
+                int M, int N, int K, long long lda, long long ldb_bytes, long long ldy, int n0)
 {
     static_assert(KV == 8 || KV == 16 || KV == 32, "KV is 8, 16 or 32 codes a lane");
     constexpr int KW = KV / 8;                 /* u32 words of codes a lane a row a step */
     using WT = typename W4Vec<KW>::T;
 
     const int lane = (int)threadIdx.x & (kWave - 1);
-    const int wid  = (int)threadIdx.x / kWave;
-    const int n0   = ((int)blockIdx.x * kWaves + wid) * R;
-    if (n0 >= N) return;
-    if (!ws_resolve_dev(ws)) return;
-    const bool fast = w4_sz_fast(ws);
+    const bool fast = !SZJ && w4_sz_fast(ws);
+    const bool szj_vec4 = SZJ && (ws.szj_ld & 3) == 0;
 
     float acc[MT][R];
 #pragma unroll
@@ -613,6 +613,17 @@ gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
         if (k >= K) break;                      /* K % 128 == 0, so only the tail step diverges */
         const int grp = k >> 7;
 
+        /* The R rows' codes first, ahead of the branches below: issued after them, the loads
+         * landed in their own block and the scheduler ran them one row at a time, each behind a
+         * vmcnt(0) (+5-8% at M=1 with all four in flight). Rows past N re-read row N-1 and are
+         * never stored. */
+        WT wv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int n = n0 + r < N ? n0 + r : N - 1;
+            wv[r] = *(const WT*)(B_u4 + (long long)n * ldb_bytes + (k >> 1));
+        }
+
         /* Activation slice: a[m][w][j] = f16 pair (a_{8w+j}, a_{8w+j+4}). */
         uint32_t a[MT][KW][4];
 #pragma unroll
@@ -620,7 +631,7 @@ gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
 #pragma unroll
             for (int w = 0; w < KW; ++w) {
                 uint4 v = {0u, 0u, 0u, 0u};
-                if (m < M) {
+                if (MT == 1 || m < M) {                 /* M >= 1 always */
                     v = *(const uint4*)(A + (long long)m * lda + k + 8 * w);
                     if constexpr (A_IS_BF16) {
                         v.x = bf16x2_to_f16x2(v.x);
@@ -640,10 +651,10 @@ gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
          * load for R = 4 (two scattered loads a row a step before: 594 -> 792 GB/s on Gemma 4's
          * ffn_down at M = 1). */
         uint32_t szd[R];
-        const bool szv = ws.szj != nullptr;
-        if (szv) {
+        constexpr bool szv = SZJ;
+        if constexpr (szv) {
             const uint32_t* sp = ws.szj + (long long)grp * ws.szj_ld + n0;
-            if (R == 4 && n0 + 3 < N && (ws.szj_ld & 3) == 0) {
+            if (R == 4 && szj_vec4 && n0 + 3 < N) {
                 const uint4 v = *(const uint4*)sp;
                 szd[0] = v.x; szd[R > 1 ? 1 : 0] = v.y; szd[R > 2 ? 2 : 0] = v.z; szd[R > 3 ? 3 : 0] = v.w;
             } else {
@@ -653,14 +664,13 @@ gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
         }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const int n = n0 + r;
-            if (n < N) {
-                const WT wv = *(const WT*)(B_u4 + (long long)n * ldb_bytes + (k >> 1));
+            const int n = n0 + r < N ? n0 + r : N - 1;
+            {
                 uint32_t q[KW];
-                __builtin_memcpy(q, &wv, sizeof(q));
+                __builtin_memcpy(q, &wv[r], sizeof(q));
                 float sc;
                 int z;
-                if (szv) {
+                if constexpr (szv) {
                     sc = f16_to_f32((uint16_t)(szd[r] & 0xffffu));
                     z  = (int)((szd[r] >> 16) - 0xE400u);
                 } else {
@@ -694,6 +704,22 @@ gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict
                 Y[(long long)m * ldy + n0 + r] = f32_to_bf16(v);
         }
     }
+}
+
+template <int MT, int R, int KV, bool A_IS_BF16, int WPE = 4>
+__global__ void __launch_bounds__(kBlock) __attribute__((amdgpu_waves_per_eu(WPE)))
+gemm_w4a16_gemv_kernel(const uint16_t* __restrict__ A, const uint8_t* __restrict__ B_u4,
+                       WScaleZero ws, uint16_t* __restrict__ Y,
+                       int M, int N, int K, long long lda, long long ldb_bytes, long long ldy)
+{
+    const int wid = (int)threadIdx.x / kWave;
+    const int n0  = ((int)blockIdx.x * kWaves + wid) * R;
+    if (n0 >= N) return;
+    if (!ws_resolve_dev(ws)) return;
+    if (ws.szj)
+        w4a16_gemv_body<MT, R, KV, A_IS_BF16, true>(A, B_u4, ws, Y, M, N, K, lda, ldb_bytes, ldy, n0);
+    else
+        w4a16_gemv_body<MT, R, KV, A_IS_BF16, false>(A, B_u4, ws, Y, M, N, K, lda, ldb_bytes, ldy, n0);
 }
 
 /* ---- M=1..16 decode / verify GEMM for w4a16_asym on the matrix cores -----------------------
