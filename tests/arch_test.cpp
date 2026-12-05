@@ -14542,10 +14542,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5e4aa781dd0a8265ull);
+            qwen4exp_fp8::step, 3, {}, 0x2d0e4aa75199cb6full);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0x4c0ee9dc540c7a66ull);
+            nullptr, 3, { "ar_hc_write" }, 0x87c1a5dc400bdfccull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14557,7 +14557,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5e4aa781dd0a8265ull);
+            qwen4exp_fp8::step, 3, {}, 0x2d0e4aa75199cb6full);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -15780,11 +15780,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x881ba494c03cf58cull, 0xb168a4c58f8d8de4ull },
-        { "qwen4exp_fp8", 2, 0, 0xbffe09779e2ef4bdull, 0xd6a934ef994f1d61ull },
-        { "qwen4exp_fp8", 2, 1, 0xf46b5a266ae4adc4ull, 0x5c2748da0ce70561ull },
-        { "qwen4exp_fp8", 4, 0, 0x99d61a3674d165d9ull, 0xb73c5153743fe511ull },
-        { "qwen4exp_fp8", 4, 3, 0x3406b7110ef6eec3ull, 0xd20c858b21e7bfa3ull },
+        { "qwen4exp_fp8", 1, 0, 0xd905e3fa36f33348ull, 0xe77702acd822908full },
+        { "qwen4exp_fp8", 2, 0, 0x7acb43d844e60f50ull, 0xb7042465aec4b7daull },
+        { "qwen4exp_fp8", 2, 1, 0xee3ce6365babc2e3ull, 0x248a3b7077e50802ull },
+        { "qwen4exp_fp8", 4, 0, 0x6d6937131571c8eaull, 0x159173f8eed1f43aull },
+        { "qwen4exp_fp8", 4, 3, 0x32d29f96801ac604ull, 0xcbe121612e96cc20ull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
@@ -17853,4 +17853,294 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
     }
 
     restore_env();
+}
+
+/* Qwen4-Exp's output_hc collapses only the rows that produce logits when no DFlash2 tap reads
+ * the final layer: skip output_hc on zero-output prefill chunks, gather the wide stream first on
+ * sparse chunks (0 < n_out < T), and bypass the post-mixer gather on identity decode/verify steps
+ * (n_out == T, !score_only) while preserving buffer liveness for logits and MTP passes. */
+TEST(qwen4exp_tail_skips_unused_output_hc_and_identity_gather) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuilder b;
+    declare_qwen4exp(b, meta, 0, 1, 64, 4, 3, 200000);
+    const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+    REQUIRE(m.have_mtp);
+    CHECK(!m.has_tail_tap);
+    CHECK(m.b_h_out != 0);
+    CHECK(m.op_gather_h != 0);
+
+    struct Tail {
+        int     n_mix = 0, n_gh = 0, n_g = 0, n_log = 0;
+        int64_t mix_n = 0;
+        rad_buf mix_in = 0, mix_out = 0, log_in = 0;
+    };
+    auto inspect = [&](const RadCtx& ctx) {
+        Tail t{};
+        for (const RecIssue& is : ctx.issues) {
+            if (is.op == m.mixer.op_read) {
+                ++t.n_mix;
+                t.mix_n   = is.n;
+                t.mix_in  = is.opd[0].handle;
+                t.mix_out = is.opd[5].handle;
+            } else if (is.op == m.op_gather_h) {
+                ++t.n_gh;
+            } else if (is.op == m.op_gather) {
+                ++t.n_g;
+            } else if (is.op == m.op_logits) {
+                ++t.n_log;
+                t.log_in = is.opd[0].handle;
+            }
+        }
+        return t;
+    };
+
+    /* 1. Middle prefill chunk (n_out == 0): skips output_hc, both gathers, and lm_head. */
+    {
+        auto k = kit(b, {}, { 32 });
+        k->b.n_out   = 0;
+        k->b.out_ids = nullptr;
+        RadCtx c_mid = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_mid);
+        CHECK_EQ(t.n_mix, 0);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_log, 0);
+        CHECK_LINT(b, &c_mid);
+
+        auto kh = history_pass(b, *k);
+        kh->b.n_draft_out   = 0;
+        kh->b.draft_out_ids = nullptr;
+        RadCtx c_hist = step_qwen4exp(b, &kh->b, 0, 1, /*check_ok=*/true);
+        CHECK_LINT(b, &c_mid, &c_hist);
+    }
+
+    /* 2. Sparse prefill chunk (0 < n_out < T): gathers wide rows into b_h_out, runs output_hc on
+     *    n_out rows directly into b_hout, and skips the post-mixer gather. */
+    {
+        auto k = kit(b, {}, { 32 });
+        REQUIRE_EQ(k->b.n_out, (int64_t)1);
+        RadCtx c_sp = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_sp);
+        CHECK_EQ(t.n_gh, 1);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)1);
+        CHECK_EQ(t.mix_in, m.b_h_out);
+        CHECK_EQ(t.mix_out, m.b_hout);
+        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_sp);
+
+        auto kh = history_pass(b, *k);
+        auto kr = round_pass(b, 1, 2);
+        RadCtx c_hist  = step_qwen4exp(b, &kh->b, 0, 1, /*check_ok=*/true);
+        RadCtx c_round = step_qwen4exp(b, &kr->b, 0, 1, /*check_ok=*/true);
+        CHECK_LINT(b, &c_sp, &c_hist, &c_round);
+    }
+
+    /* 3. Identity decode/verify step (n_out == T, RAD_PHASE_DECODE) and single-token step:
+     *    bypasses op_gather and passes a_x.x directly to op_logits, lint-clean with MTP. */
+    {
+        auto k = kit(b, { 4, 4 }, {});
+        REQUIRE_EQ(k->b.n_tok, (int64_t)8);
+        REQUIRE_EQ(k->b.n_out, (int64_t)8);
+        RadCtx c_dec = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_dec);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)8);
+        CHECK_EQ(t.mix_in, m.b_h);
+        CHECK_EQ(t.mix_out, m.a_x.x);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.a_x.x);
+        CHECK_LINT(b, &c_dec);
+
+        auto kh = history_pass(b, *k);
+        auto kr = round_pass(b, 2, 2);
+        RadCtx c_hist  = step_qwen4exp(b, &kh->b, 0, 1, /*check_ok=*/true);
+        RadCtx c_round = step_qwen4exp(b, &kr->b, 0, 1, /*check_ok=*/true);
+        CHECK_LINT(b, &c_dec, &c_hist, &c_round);
+    }
+    {
+        auto k = kit(b, {}, { 1 });
+        REQUIRE_EQ(k->b.n_tok, (int64_t)1);
+        REQUIRE_EQ(k->b.n_out, (int64_t)1);
+        RadCtx c_one = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_one);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)1);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.a_x.x);
+        CHECK_LINT(b, &c_one);
+    }
+
+    /* 4. score_only keeps op_gather so b_hout still holds the gathered rows. */
+    {
+        auto k = kit(b, { 1, 1 }, {});
+        k->b.score_only = 1;
+        RadCtx c_sc = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_sc);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 1);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_sc);
+    }
+
+    /* 5. Non-decode n_out == T > 1 keeps op_gather rather than assuming identity out_ids. */
+    {
+        auto k = kit(b, {}, { 8 });
+        k->out = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        k->b.n_out   = 8;
+        k->b.out_ids = k->out.data();
+        RadCtx c_all = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        const Tail t = inspect(c_all);
+        CHECK_EQ(t.n_mix, 1);
+        CHECK_EQ(t.mix_n, (int64_t)8);
+        CHECK_EQ(t.n_gh, 0);
+        CHECK_EQ(t.n_g, 1);
+        CHECK_EQ(t.n_log, 1);
+        CHECK_EQ(t.log_in, m.b_hout);
+        CHECK_LINT(b, &c_all);
+    }
+}
+
+/* DFlash2 taps on interior layers still allow sparse and zero-output output_hc elision; a tap
+ * on the final layer keeps the full output_hc read and emits the tail tap, and both lint clean
+ * through the drafter's context and query passes. */
+TEST(qwen4exp_tail_respects_dflash2_taps_and_lints_clean) {
+    /* 1. Interior taps ("1 3 5" on 8 layers): sparse/skip output_hc and identity bypass active. */
+    {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        RadBuilder b;
+        declare_qwen4exp(b, *mk.meta(), 0, 1, 64, 4, 7, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.have_df);
+        CHECK(!m.has_tail_tap);
+        CHECK(m.op_gather_h != 0);
+
+        auto k_sp  = kit(b, {}, { 16 });
+        auto k_ctx = context_pass(b, *k_sp);
+        auto k_qry = query_pass(b, 1, 8, 7);
+        const auto v_sp = run_passes(b, qwen4exp_fp8::step,
+                                     { k_sp.get(), k_ctx.get(), k_qry.get() });
+        CHECK_PASSES(b, v_sp);
+        int n_gh = 0, n_mix = 0, n_g = 0, n_tap = 0;
+        int64_t mix_n = 0;
+        for (const RecIssue& is : v_sp[0]->issues) {
+            if (is.op == m.op_gather_h)   ++n_gh;
+            if (is.op == m.mixer.op_read) { ++n_mix; mix_n = is.n; }
+            if (is.op == m.op_gather)     ++n_g;
+            if (is.op == m.op_tap)        ++n_tap;
+        }
+        CHECK_EQ(n_gh, 1);
+        CHECK_EQ(n_mix, 1);
+        CHECK_EQ(mix_n, (int64_t)1);
+        CHECK_EQ(n_g, 0);
+        CHECK_EQ(n_tap, 3);
+
+        auto k_ver   = kit(b, { 8 }, {});
+        auto k_vctx  = context_pass(b, *k_ver);
+        auto k_vqry  = query_pass(b, 1, 8, 7);
+        const auto v_dec = run_passes(b, qwen4exp_fp8::step,
+                                      { k_ver.get(), k_vctx.get(), k_vqry.get() });
+        CHECK_PASSES(b, v_dec);
+        n_gh = n_mix = n_g = n_tap = 0;
+        rad_buf log_in = 0;
+        for (const RecIssue& is : v_dec[0]->issues) {
+            if (is.op == m.op_gather_h)   ++n_gh;
+            if (is.op == m.mixer.op_read) ++n_mix;
+            if (is.op == m.op_gather)     ++n_g;
+            if (is.op == m.op_tap)        ++n_tap;
+            if (is.op == m.op_logits)     log_in = is.opd[0].handle;
+        }
+        CHECK_EQ(n_gh, 0);
+        CHECK_EQ(n_mix, 1);
+        CHECK_EQ(n_g, 0);
+        CHECK_EQ(n_tap, 3);
+        CHECK_EQ(log_in, m.a_x.x);
+    }
+
+    /* 2. Tail tap on the final layer ("1 3 7" on 8 layers): preserves full output_hc on prefill
+     *    and emits the final-layer tap into dflash_src. */
+    {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        mk.set("draft.dflash_config.target_layer_ids", "1 3 7");
+        RadBuilder b;
+        declare_qwen4exp(b, *mk.meta(), 0, 1, 64, 4, 7, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.have_df);
+        CHECK(m.has_tail_tap);
+        CHECK_EQ(m.b_h_out, (rad_buf)0);
+        CHECK_EQ(m.op_gather_h, (rad_op)0);
+
+        /* Zero-output prefill still runs full output_hc and writes all 3 taps. */
+        {
+            auto k = kit(b, {}, { 16 });
+            k->b.n_out   = 0;
+            k->b.out_ids = nullptr;
+            RadCtx c_mid = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+            int n_mix = 0, n_tap = 0, n_g = 0, n_log = 0;
+            int64_t mix_n = 0;
+            for (const RecIssue& is : c_mid.issues) {
+                if (is.op == m.mixer.op_read) { ++n_mix; mix_n = is.n; }
+                if (is.op == m.op_tap)        ++n_tap;
+                if (is.op == m.op_gather)     ++n_g;
+                if (is.op == m.op_logits)     ++n_log;
+            }
+            CHECK_EQ(n_mix, 1);
+            CHECK_EQ(mix_n, (int64_t)16);
+            CHECK_EQ(n_tap, 3);
+            CHECK_EQ(n_g, 0);
+            CHECK_EQ(n_log, 0);
+            CHECK_LINT(b, &c_mid);
+        }
+
+        /* Sparse prefill runs full output_hc, all 3 taps, and op_gather; lints with DFlash2. */
+        {
+            auto k_sp  = kit(b, {}, { 16 });
+            auto k_ctx = context_pass(b, *k_sp);
+            auto k_qry = query_pass(b, 1, 8, 7);
+            const auto v_sp = run_passes(b, qwen4exp_fp8::step,
+                                         { k_sp.get(), k_ctx.get(), k_qry.get() });
+            CHECK_PASSES(b, v_sp);
+            int n_mix = 0, n_tap = 0, n_g = 0;
+            int64_t mix_n = 0;
+            for (const RecIssue& is : v_sp[0]->issues) {
+                if (is.op == m.mixer.op_read) { ++n_mix; mix_n = is.n; }
+                if (is.op == m.op_tap)        ++n_tap;
+                if (is.op == m.op_gather)     ++n_g;
+            }
+            CHECK_EQ(n_mix, 1);
+            CHECK_EQ(mix_n, (int64_t)16);
+            CHECK_EQ(n_tap, 3);
+            CHECK_EQ(n_g, 1);
+        }
+
+        /* Identity decode still emits all 3 taps, bypasses op_gather, and lints with DFlash2. */
+        {
+            auto k_ver  = kit(b, { 8 }, {});
+            auto k_vctx = context_pass(b, *k_ver);
+            auto k_vqry = query_pass(b, 1, 8, 7);
+            const auto v_dec = run_passes(b, qwen4exp_fp8::step,
+                                          { k_ver.get(), k_vctx.get(), k_vqry.get() });
+            CHECK_PASSES(b, v_dec);
+            int n_mix = 0, n_tap = 0, n_g = 0;
+            rad_buf log_in = 0;
+            for (const RecIssue& is : v_dec[0]->issues) {
+                if (is.op == m.mixer.op_read) ++n_mix;
+                if (is.op == m.op_tap)        ++n_tap;
+                if (is.op == m.op_gather)     ++n_g;
+                if (is.op == m.op_logits)     log_in = is.opd[0].handle;
+            }
+            CHECK_EQ(n_mix, 1);
+            CHECK_EQ(n_tap, 3);
+            CHECK_EQ(n_g, 0);
+            CHECK_EQ(log_in, m.a_x.x);
+        }
+    }
 }

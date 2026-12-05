@@ -230,7 +230,7 @@ struct Model {
      * with an int8 row. */
     bool    arm8 = false;
 
-    rad_buf b_hout = 0, b_logits = 0;
+    rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
      * the deployment speculates, since its ~2.5 GiB of weights would otherwise be loaded and never
@@ -280,7 +280,8 @@ struct Model {
     std::vector<Layer> layers;
 
     rad_weight w_tok = 0, w_lm_head = 0;
-    rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0, op_gather = 0, op_logits = 0;
+    rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
+    rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
     bool   qsa_defer = false;
@@ -308,6 +309,7 @@ struct Model {
     enum { MAX_TAPS = 8 };
     int      n_taps = 0;
     int      tap_layer[MAX_TAPS] = {};
+    bool     has_tail_tap = false;
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
 };
@@ -1310,6 +1312,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
                 g.n_layer, m.tap_layer, Model::MAX_TAPS);
             if (m.n_taps > 0) {
+                for (int t = 0; t < m.n_taps; ++t)
+                    if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
                 m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                    {T, (int64_t)m.n_taps * g.n_embd});
                 m.op_tap = rw(b, RAD_OP(b, "pool_rows",
@@ -1726,6 +1730,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 
+    /* ---- sparse prefill gather of the wide stream before output_hc.
+     *
+     * When no DFlash2 tap reads the final layer's output, a chunk with 0 < n_out < T gathers only
+     * the sampled rows from `h_wide` into `hc_out_gather` and runs `output_hc` directly into
+     * `hout`, skipping both the unused mixer rows and the post-mixer gather. */
+    if (!m.has_tail_tap) {
+        m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {g.max_logit_rows, HN});
+        if (!m.b_h_out) return RAD_E_INVAL;
+        m.op_gather_h = rw(b, RAD_OP(b, "gather_rows",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                         RAD_INT("n", HN), RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS),
+                           {m.b_h}, {m.b_h_out});
+        if (!m.op_gather_h) return RAD_E_INVAL;
+    }
+
     /* ---- the 97th connection: no write half, no fp8 copy. It produces the bf16 hidden state the
      * lm_head reads; its `hc_norm` takes the place of a final norm (the checkpoint has no
      * `model.language_model.norm.weight`). */
@@ -1746,6 +1766,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                : nm.ckpt("model.language_model.hyper_connection_mixer."
                                          "input_mix_weight_up.weight");
         RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
+    }
+    if (m.op_gather_h) {
+        /* Sparse prefill runs output_hc from hc_out_gather directly into hout. */
+        RAD_ARCH_TRY(rad_op_reads (b, m.mixer.op_read, &m.b_h_out, 1));
+        RAD_ARCH_TRY(rad_op_writes(b, m.mixer.op_read, &m.b_hout, 1));
     }
 
     /* ---- the issue order of a decode step's small launches (AttnGatedQ::kv_first_rows,
@@ -1801,6 +1826,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         RAD_WEIGHTS(m.w_lm_head)),
                     {m.b_hout}, {m.b_logits});
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
+    /* op_logits reads a_x.x directly when op_gather is bypassed on identity decode steps. */
+    RAD_ARCH_TRY(rad_op_reads(b, m.op_logits, &m.a_x.x, 1));
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
      *
@@ -2373,14 +2400,52 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
     else                 step_serial(c, batch, m, pcu);
 
-    m.mixer.read_pieces(c, T);
+    /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
+     * DFlash2 tap reads the final layer. Skip output_hc when no rows are sampled, gather the
+     * wide stream first on sparse chunks (0 < n_out < T), and bypass the post-mixer gather on
+     * identity decode/verify steps where out_ids is [0, T). */
+    const bool sparse_tail =
+        !m.has_tail_tap && m.op_gather_h && batch->n_out > 0 && batch->n_out < T;
+    const bool skip_mixer = !m.has_tail_tap && batch->n_out <= 0;
+    const bool tail_identity =
+        batch->n_out == T && !batch->score_only &&
+        (T == 1 || batch->phase == RAD_PHASE_DECODE);
+
+    rad_buf logits_in = m.b_hout;
+    if (sparse_tail) {
+        const int64_t HN = m.hccfg.hc * g.n_embd;
+        RAD_ISSUE_N(c, m.op_gather_h, batch->n_out,
+                    brows(m.b_h, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.b_h_out, batch->n_out));
+        const int64_t piece  = m.mixer.c.read_rows;
+        const int64_t step_n = (piece > 0 && batch->n_out > piece) ? piece : batch->n_out;
+        for (int64_t r0 = 0; r0 < batch->n_out; r0 += step_n) {
+            const int64_t rn = (batch->n_out - r0) < step_n ? (batch->n_out - r0) : step_n;
+            RAD_ISSUE_N(c, m.mixer.op_read, rn,
+                        brow_slice(m.b_h_out, r0, rn, HN),
+                        RAD_W(m.mixer.w_norm), RAD_W(m.mixer.w_down), RAD_W(m.mixer.w_up),
+                        RAD_NONE,
+                        brow_slice(m.b_hout, r0, rn, g.n_embd),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+        }
+    } else if (!skip_mixer) {
+        m.mixer.read_pieces(c, T);
+        if (m.has_tail_tap && !m.layers.empty())
+            issue_taps(c, m, (int64_t)m.layers.size() - 1, T);
+        if (batch->n_out > 0) {
+            if (tail_identity) {
+                logits_in = m.a_x.x;
+            } else {
+                RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                            brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                            brows(m.b_hout, batch->n_out));
+            }
+        }
+    }
 
     if (batch->n_out > 0) {
-        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                    brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
-                    brows(m.b_hout, batch->n_out));
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
+                    brows(logits_in, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
     }
 }
