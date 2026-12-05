@@ -4152,6 +4152,12 @@ ROW_DEV_NOTUNE("hc_read_e4m3", "hc_read", "norm",
     "bf16 stream, E4M3 mixing matrices with f32 scales in each row (128-column groups for mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_read, r4d_rad_unrelayout_hc_e4m3),
 
+ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
+    "the previous connection's hc_write folded into hc_read_bf16's first launch: one launch fewer a connection at decode",
+    "any M; n a multiple of 128 and at most 7552; hc 2..4; any lowrank; group 0 or 128",
+    "as hc_read_bf16, plus bf16 inj_prev",
+    R4D_PRIO_ONLY, cHcRead, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, nullptr, nullptr, r4d_shape_hc_write_read),
+
 ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
     "the previous connection's hc_write folded into hc_read_e4m3's first launch: one launch fewer a connection at decode",
     "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; group 0 or 128",
@@ -5499,7 +5505,8 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
+        "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */

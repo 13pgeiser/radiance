@@ -22127,6 +22127,144 @@ static void mtp_enter_check(const Plugin& pl, int64_t M, bool f8, bool flat, int
     dfree_all();
 }
 
+/* The bf16 gated residual's chained kernels and fused hc_write_read_bf16: compare unfused
+ * hc_write_bf16 + hc_read_bf16 (plain and chained) against hc_write_read_bf16 (plain and chained)
+ * on a real stream. Every pass must produce byte-identical h, x, inj, q, qs, rq, rqs; chain=1 must
+ * dispatch distinct kernel pointers from chain=0; and at M <= 8, hc_write_read_bf16 must fold the
+ * write into kernel A (two dispatches, not three). */
+static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M, int64_t n,
+                                    int64_t lr, bool i8) {
+    const std::string nm = fmt("hc_write_read_bf16 and bf16 hc chain at n %lld, lr %lld, M=%lld, %s",
+                               (long long)n, (long long)lr, (long long)M, i8 ? "int8" : "E4M3");
+    const RadKernelInfo* rw  = find(pl, "hc_write_bf16");
+    const RadKernelInfo* rr  = find(pl, "hc_read_bf16");
+    const RadKernelInfo* rwr = find(pl, "hc_write_read_bf16");
+    if (!rw || !rr || !rwr) { skip(nm.c_str(), "row absent"); return; }
+    const int64_t hc = 4, HN = hc * n, grp = 128, nkb = n / grp;
+    StXorShift64 rnd(0x9E3779B97F4A7C15ull ^ (uint64_t)M ^ ((uint64_t)n << 16) ^ (i8 ? 1u : 0u));
+    std::vector<uint16_t> h_init((size_t)(M * HN)), y_prev((size_t)(M * n)), injp((size_t)(M * hc));
+    for (auto& v : h_init) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    for (auto& v : y_prev) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 500.0f);
+    for (auto& v : injp)   v = h_to_bf16(0.2f + 1.6f * (float)(rnd() % 1000) / 1000.0f);
+    std::vector<float> wg((size_t)HN);
+    for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    std::vector<uint16_t> down((size_t)(lr * HN)), up((size_t)(HN * lr)), injw((size_t)(hc * HN));
+    for (auto& v : down) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 4000.0f);
+    for (auto& v : up)   v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 4000.0f);
+    for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+
+    const size_t hb = h_init.size() * 2, xb = y_prev.size() * 2, ib = injp.size() * 2,
+                 qb = (size_t)(M * n), sb = (size_t)(M * nkb * 4);
+    void* d_h = dalloc(hb), *d_x = dalloc(xb), *d_injp = dput(injp), *d_w = dput(wg);
+    void* d_dn = dput(down), *d_up = dput(up), *d_iw = dput(injw);
+    void* d_inj = dalloc(ib), *d_q = dalloc(qb), *d_qs = dalloc(sb);
+    void* d_rq = dalloc(qb), *d_rs = dalloc(sb);
+    struct FreeGuard { ~FreeGuard() { dfree_all(); } } guard;
+    if (!d_h || !d_x || !d_injp || !d_w || !d_dn || !d_up || !d_iw || !d_inj || !d_q || !d_qs ||
+        !d_rq || !d_rs) {
+        ok(nm.c_str(), false, "hipMalloc failed");
+        return;
+    }
+
+    const uint32_t qdt = i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
+    std::vector<RadTensor> tw = { T(d_x, RAD_BF16, { M, n }), T(d_injp, RAD_BF16, { M, hc }),
+                                  T(d_h, RAD_BF16, { M, HN }) };
+    std::vector<RadTensor> tr = { T(d_h, RAD_BF16, { M, HN }), T(d_w, RAD_F32, { HN }),
+                                  T(d_dn, RAD_BF16, { lr, HN }), T(d_up, RAD_BF16, { HN, lr }),
+                                  T(d_iw, RAD_BF16, { hc, HN }), T(d_x, RAD_BF16, { M, n }),
+                                  T(d_inj, RAD_BF16, { M, hc }), T(d_q, qdt, { M, n }),
+                                  T(d_qs, RAD_F32, { M, nkb }), T(d_rq, qdt, { M, n }),
+                                  T(d_rs, RAD_F32, { M, nkb }) };
+    std::vector<RadTensor> twr = tr;
+    twr.push_back(T(d_injp, RAD_BF16, { M, hc }));
+
+    struct Out {
+        std::vector<uint8_t> h, x, inj, q, qs, rq, rs;
+        std::vector<const void*> fns;
+        int nd = 0;
+    };
+    Out out[4];
+    for (int pass = 0; pass < 4; ++pass) {
+        const bool fused = pass >= 2;
+        const bool chain = (pass & 1) != 0;
+        st_memcpy(d_h, h_init.data(), hb, hipMemcpyHostToDevice);
+        st_memcpy(d_x, y_prev.data(), xb, hipMemcpyHostToDevice);
+        st_memset(d_inj, 0, ib); st_memset(d_q, 0, qb); st_memset(d_qs, 0, sb);
+        st_memset(d_rq, 0, qb);  st_memset(d_rs, 0, sb);
+
+        std::vector<RadParam> pw = { PI("M", M), PI("n", n), PI("hc", hc), PS("dtype", "bf16") };
+        std::vector<RadParam> pr = { PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr),
+            PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1),
+            PI("group", grp), PI("rotate", 1), PS("mix", "bf16") };
+        if (chain) { pw.push_back(PI("chain", 1)); pr.push_back(PI("chain", 1)); }
+
+        const void* fns[16] = {};
+        if (pl.record) pl.record(fns, 16);
+        int rc = RAD_OK;
+        if (!fused) {
+            RadArgs aw_a = make_args(tw, pw, rw);
+            RadArgs ar_a = make_args(tr, pr, rr);
+            rc = rw->launch(&aw_a, (RadStream)hs);
+            if (rc == RAD_OK) rc = rr->launch(&ar_a, (RadStream)hs);
+        } else {
+            RadArgs awr_a = make_args(twr, pr, rwr);
+            rc = rwr->launch(&awr_a, (RadStream)hs);
+        }
+        const int nd = pl.record ? pl.record(nullptr, 0) : 0;
+        if (rc != RAD_OK || st_stream_sync(hs) != hipSuccess) {
+            ok(nm.c_str(), false, fmt("pass %d rc=%d", pass, rc));
+            return;
+        }
+        out[pass].nd = nd;
+        out[pass].fns.assign(fns, fns + (nd < 16 ? nd : 16));
+        auto get = [&](std::vector<uint8_t>& v, void* d, size_t b) {
+            v.resize(b); st_memcpy(v.data(), d, b, hipMemcpyDeviceToHost);
+        };
+        get(out[pass].h, d_h, hb);   get(out[pass].x, d_x, xb);     get(out[pass].inj, d_inj, ib);
+        get(out[pass].q, d_q, qb);   get(out[pass].qs, d_qs, sb);   get(out[pass].rq, d_rq, qb);
+        get(out[pass].rs, d_rs, sb);
+    }
+
+    auto nf16 = [](const std::vector<uint8_t>& v) {
+        int64_t c = 0;
+        const uint16_t* p = (const uint16_t*)v.data();
+        for (size_t i = 0; i < v.size() / 2; ++i) c += (p[i] & 0x7f80u) == 0x7f80u;
+        return c;
+    };
+    auto nf32 = [](const std::vector<uint8_t>& v) {
+        int64_t c = 0;
+        const float* p = (const float*)v.data();
+        for (size_t i = 0; i < v.size() / 4; ++i) c += !std::isfinite(p[i]);
+        return c;
+    };
+    std::string bad;
+    for (int p = 0; p < 4; ++p) {
+        if (nf16(out[p].h) || nf16(out[p].x) || nf16(out[p].inj) || nf32(out[p].qs) || nf32(out[p].rs))
+            bad += fmt(" non-finite(p%d)", p);
+    }
+    for (int p = 1; p < 4; ++p) {
+        if (out[p].h != out[0].h)     bad += fmt(" h(p%d)", p);
+        if (out[p].x != out[0].x)     bad += fmt(" x(p%d)", p);
+        if (out[p].inj != out[0].inj) bad += fmt(" inj(p%d)", p);
+        if (out[p].q != out[0].q)     bad += fmt(" q(p%d)", p);
+        if (out[p].qs != out[0].qs)   bad += fmt(" qs(p%d)", p);
+        if (out[p].rq != out[0].rq)   bad += fmt(" rq(p%d)", p);
+        if (out[p].rs != out[0].rs)   bad += fmt(" rs(p%d)", p);
+    }
+    if (pl.record) {
+        if (out[1].fns == out[0].fns) bad += " unfused-chain-same-fn";
+        if (out[3].fns == out[2].fns) bad += " fused-chain-same-fn";
+        if (M <= 8 && (out[2].nd != 2 || out[3].nd != 2))
+            bad += fmt(" fused-nd(%d,%d!=2)", out[2].nd, out[3].nd);
+    }
+    int64_t nz = 0;
+    for (uint8_t v : out[0].q) nz += v != 0;
+    ok(nm.c_str(), bad.empty() && nz > (int64_t)qb / 2,
+       bad.empty() ? fmt("byte-identical across plain/chained/fused (%d->%d dispatches), %lld nz codes",
+                         out[0].nd, out[2].nd, (long long)nz)
+                   : bad);
+}
+
 /* The gated residual's read at a prefill chunk: hc_read_e4m3 at Qwen3.8-Flash-Next's shape (n
  * 2560, four streams, lowrank 320, inject gains, the fp8 twin and its rotated twin). Several
  * launches at prefill, so also a harness for libr4d/isa/trace.sh. Random codes, small positive
@@ -38886,6 +39024,19 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe gated residual's read over bf16 mixing matrices at the "
                                  "prefill tile, every form against the decode tiles'\n");
         for (int64_t m : { 300, 700, 2048 }) hc_prefill(pl, m, 0, false, false);
+    }
+    if (sel("hc_write_read_bf16") || sel("hc_read_bf16") || sel("hc_write_bf16")) {
+        if (!g_case) std::printf("\nthe bf16 gated residual's chained kernels and hc_write_read_bf16\n");
+        hipStream_t hs = nullptr;
+        if (hipStreamCreate(&hs) == hipSuccess) {
+            for (int64_t m : { 1, 4, 8, 9, 16 })
+                for (bool i8 : { false, true }) hc_bf16_wread_and_chain(pl, hs, m, 2048, 256, i8);
+            for (int64_t m : { 1, 4 })
+                hc_bf16_wread_and_chain(pl, hs, m, 384, 64, false);
+            (void)hipStreamDestroy(hs);
+        } else {
+            ok("hc_write_read_bf16 stream", false, "hipStreamCreate failed");
+        }
     }
 
     if (sel("moe_gemm_w4a8")) {

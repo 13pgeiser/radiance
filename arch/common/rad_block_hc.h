@@ -416,22 +416,23 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
 }
 
 /* Declared right after this connection's read, so the previous connection's gains stay live up to
- * it in declaration order. A connection without a write half, or an unresolved op, leaves
- * op_wread 0 and the pair runs unfused. */
+ * it in declaration order. A connection without a write half, a backend without `hc_write_read`,
+ * or an unresolved op leaves op_wread 0 and the pair runs unfused. */
 inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows) {
-    if (!c.inject || !mix_e4m3 || !inj_prev_ || inj_prev_ == w.inj || rows < 1) return RAD_OK;
+    if (!c.inject || !inj_prev_ || inj_prev_ == w.inj || rows < 1) return RAD_OK;
+    if (!rad_op_declared(b, "hc_write_read")) return RAD_OK;
     if (rows > g.max_tok) rows = g.max_tok;
     if (c.read_rows > 0 && rows > c.read_rows) rows = c.read_rows;
     const rad_weight wts[4] = { w_norm, w_down, w_up, w_inj };
-    op_wread = RAD_OP(b, "hc_write_read",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                 RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
-                                 RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                                 RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
-                                 RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
-                                 RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
-                                 RAD_STR("mix", "e4m3")),
-                      wts, 4);
+    op_wread = RAD_OP_OPT(b, "hc_write_read",
+                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                     RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
+                                     RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                                     RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
+                                     RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
+                                     RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+                                     RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
+                          wts, 4);
     if (!op_wread) return RAD_OK;
     const rad_buf rd[3] = { w.h, w.x.x, inj_prev_ };
     rad_buf wr[7];

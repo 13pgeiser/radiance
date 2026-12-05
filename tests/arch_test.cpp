@@ -14542,10 +14542,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5e4aa781dd0a8265ull);
+            qwen4exp_fp8::step, 3, {}, 0xba17b74edc85a1e6ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0x4c0ee9dc540c7a66ull);
+            nullptr, 3, { "ar_hc_write" }, 0x91231d9d40a8cddbull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14557,7 +14557,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x5e4aa781dd0a8265ull);
+            qwen4exp_fp8::step, 3, {}, 0xba17b74edc85a1e6ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -15780,11 +15780,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x881ba494c03cf58cull, 0xb168a4c58f8d8de4ull },
-        { "qwen4exp_fp8", 2, 0, 0xbffe09779e2ef4bdull, 0xd6a934ef994f1d61ull },
-        { "qwen4exp_fp8", 2, 1, 0xf46b5a266ae4adc4ull, 0x5c2748da0ce70561ull },
-        { "qwen4exp_fp8", 4, 0, 0x99d61a3674d165d9ull, 0xb73c5153743fe511ull },
-        { "qwen4exp_fp8", 4, 3, 0x3406b7110ef6eec3ull, 0xd20c858b21e7bfa3ull },
+        { "qwen4exp_fp8", 1, 0, 0xf6cf759883953ffbull, 0x12f5a066bc44bc34ull },
+        { "qwen4exp_fp8", 2, 0, 0x378b07e1359c187cull, 0xd6a934ef994f1d61ull },
+        { "qwen4exp_fp8", 2, 1, 0x98c8ee6495201725ull, 0x5c2748da0ce70561ull },
+        { "qwen4exp_fp8", 4, 0, 0x9e1c231ac1e0b4a4ull, 0xb73c5153743fe511ull },
+        { "qwen4exp_fp8", 4, 3, 0xeb5e066c0d781236ull, 0xd20c858b21e7bfa3ull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
@@ -17853,4 +17853,36 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
     }
 
     restore_env();
+}
+
+TEST(qwen4exp_bf16_hc_declares_and_issues_hc_write_read) {
+    MetaKV q4s = q4_small();
+    RadBuilder b;
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, q4s.meta(), &ctx), RAD_OK);
+    int wreads = 0, bf16_wreads = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "hc_write_read") continue;
+        ++wreads;
+        if (pstr(&o, "mix") == "bf16") ++bf16_wreads;
+    }
+    CHECK(wreads > 0);
+    CHECK_EQ(bf16_wreads, wreads);
+
+    const auto dec = kit(b, { 1, 1 }, {});
+    const auto v = run_passes(b, qwen4exp_fp8::step, { dec.get() });
+    CHECK_PASSES(b, v);
+    const auto ops = issued_ops(b, *v[0]);
+    CHECK(std::count(ops.begin(), ops.end(), "hc_write_read") > 0);
+
+    /* Without hc_write_read resolved, declare succeeds and step falls back to hc_write + hc_read. */
+    RadBuilder bf;
+    bf.refuse.insert("hc_write_read");
+    REQUIRE_EQ(qwen4exp_fp8::declare(&bf, q4s.meta(), &ctx), RAD_OK);
+    const auto decf = kit(bf, { 1, 1 }, {});
+    const auto vf = run_passes(bf, qwen4exp_fp8::step, { decf.get() });
+    CHECK_PASSES(bf, vf);
+    const auto opsf = issued_ops(bf, *vf[0]);
+    CHECK_EQ(std::count(opsf.begin(), opsf.end(), "hc_write_read"), 0);
+    CHECK(std::count(opsf.begin(), opsf.end(), "hc_write") > 0);
 }
