@@ -788,12 +788,18 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
     const float* agp = gain + kc + ak;
     const int last = LR * (KT / 16) - 1;
 
+    /* krot: the block's first k tile. Blocks a row tile apart start nk / 16 tiles apart and wrap,
+     * so the blocks in flight read different spans of rows a power of two apart (h's rows, and
+     * bf16 W_down's, are 16 KiB at Qwen4-35B-A3B) rather than one span all on the same memory
+     * channels. A block's sum runs in its own fixed order. */
+    const int nk = n / KT;
+    const int krot = (int)((blockIdx.x * (unsigned)max(nk / 16, 1)) % (unsigned)nk);
     halo_u32x4 rh0, rh1, rb[NBC], rb2[BF ? NBC : 1];
     float rbs[NBC];
     /* A chunk is sixteen codes and their group's scale, or sixteen bf16 weights. */
 #define HCF_PFLOAD(KT_)                                                                            \
     do {                                                                                           \
-        const int k0 = (KT_) * KT;                                                                 \
+        const int k0 = (((KT_) + krot) % nk) * KT;                                                 \
         rh0 = arow ? *(const halo_u32x4*)(ahp + k0) : (halo_u32x4)0u;                              \
         rh1 = arow ? *(const halo_u32x4*)(ahp + k0 + 8) : (halo_u32x4)0u;                          \
         for (int i = 0; i < NBC; ++i) {                                                            \
@@ -820,14 +826,14 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
         for (int i = 0; i < TPW; ++i) acc[r2][i] = (v8f)(0.0f);
     float ip[kHcfMaxHc] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
-    const int nk = n / KT;
     for (int kt = 0; kt < nk; ++kt) {
+        const int kx = ((kt + krot) % nk) * KT;          /* this tile's k */
         __syncthreads();
         {
             const uint32_t hw[8] = { rh0.x, rh0.y, rh0.z, rh0.w, rh1.x, rh1.y, rh1.z, rh1.w };
             float g[16];
 #pragma unroll
-            for (int e = 0; e < 16; ++e) g[e] = agp[kt * KT + e];
+            for (int e = 0; e < 16; ++e) g[e] = agp[kx + e];
             float nv[16];
             uint32_t ad[8];
 #pragma unroll
@@ -843,7 +849,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
                 for (int cc = 0; cc < kHcfMaxHc; ++cc)
                     if (cc < hc) {
                         /* injw is small and stays in L2; loaded here rather than prefetched. */
-                        const uint16_t* ipp = injw + (long)cc * HN + kc + kt * KT + ak;
+                        const uint16_t* ipp = injw + (long)cc * HN + kc + kx + ak;
                         const halo_u32x4 i0 = ((const halo_u32x4*)ipp)[0], i1 = ((const halo_u32x4*)ipp)[1];
                         const uint32_t iw[8] = { i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w };
                         float t = ip[cc];
