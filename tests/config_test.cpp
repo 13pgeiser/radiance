@@ -1695,7 +1695,7 @@ TEST(the_transport_flags_reach_their_fields_and_hold_their_floors) {
     Config c;
     CHECK_EQ(parse({ "--http-threads", "16", "--read-timeout", "10", "--write-timeout", "120",
                      "--keep-alive-timeout", "30", "--max-body-mib", "64", "--retry-after", "5",
-                     "--no-cors" }, &c), RAD_OK);
+                     "--no-cors", "--strict-api" }, &c), RAD_OK);
     CHECK_EQ(c.http_threads, 16);
     CHECK_EQ(c.http_read_timeout_s, 10);
     CHECK_EQ(c.http_write_timeout_s, 120);
@@ -1703,6 +1703,7 @@ TEST(the_transport_flags_reach_their_fields_and_hold_their_floors) {
     CHECK_EQ(c.http_max_body_mib, 64ll);
     CHECK_EQ(c.retry_after_s, 5);
     CHECK(!c.cors);
+    CHECK(c.strict_api);
 
     /* The transport keeps at least four workers, so fewer is refused, not ignored. */
     CHECK_EQ(parse({ "--http-threads", "2" }, &c), RAD_E_INVAL);
@@ -1962,7 +1963,7 @@ TEST(usage_names_every_flag_it_documents) {
                            "--presence-penalty", "--dry-sequence-breakers",
                            "--chat-template-kwargs", "--reasoning-format", "--max-n",
                            "--max-queued-requests", "--max-stop-strings", "--http-threads",
-                           "--max-body-mib", "--no-cors", "--image-max-pixels", "--video-fps",
+                           "--max-body-mib", "--no-cors", "--strict-api", "--image-max-pixels", "--video-fps",
                            "--max-source-pixels", "--download-dir" })
         CHECK(has(text, f));
     CHECK(has(text, std::string("Default ") + draft_window_name(kDraftWindowDefault)));

@@ -2172,4 +2172,108 @@ TEST(gbnf_rejects_overlong_surrogate_and_out_of_range_utf8) {
     }
 }
 
+TEST(grammar_from_choice_and_regex_lower_to_valid_gbnf) {
+    auto bv = bpe_like(97, 800);
+    REQUIRE(bv != nullptr);
+
+    /* Choice grammar admits exact members and rejects non-members. */
+    {
+        std::string gbnf, err;
+        REQUIRE_EQ(grammar_from_choice({ "alpha", "beta-2", "say \"hi\"" }, &gbnf, &err), RAD_OK);
+        auto check_str = [&](const std::string& s, bool expect_ok) {
+            std::unique_ptr<GbnfGrammar> g;
+            std::string e;
+            REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, false, {}, {}, &g, &e), RAD_OK);
+            const int rc = g->accept_str(s);
+            if (expect_ok) {
+                CHECK_OK(rc);
+                CHECK(g->complete());
+            } else {
+                CHECK(rc < 0 || !g->complete());
+            }
+        };
+        check_str("alpha", true);
+        check_str("beta-2", true);
+        check_str("say \"hi\"", true);
+        check_str("alph", false);
+        check_str("gamma", false);
+    }
+
+    /* Regex grammar admits matching strings and rejects non-matching strings. */
+    {
+        std::string gbnf, err;
+        REQUIRE_EQ(grammar_from_regex("^(?:ok|err)-[0-9]{2,3}$", &gbnf, &err), RAD_OK);
+        auto check_str = [&](const std::string& s, bool expect_ok) {
+            std::unique_ptr<GbnfGrammar> g;
+            std::string e;
+            REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, false, {}, {}, &g, &e), RAD_OK);
+            const int rc = g->accept_str(s);
+            if (expect_ok) {
+                CHECK_OK(rc);
+                CHECK(g->complete());
+            } else {
+                CHECK(rc < 0 || !g->complete());
+            }
+        };
+        check_str("ok-42", true);
+        check_str("err-999", true);
+        check_str("ok-7", false);
+        check_str("ok-1234", false);
+        check_str("bad-42", false);
+    }
+
+    /* Unsupported / malformed regexes fail closed with negative status. */
+    {
+        std::string gbnf, err;
+        CHECK(grammar_from_regex("", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("(unclosed", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("(?=lookahead)a", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("(a)\\1", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("[z-a]", &gbnf, &err) < 0);
+        CHECK(grammar_from_choice({}, &gbnf, &err) < 0);
+        /* Unknown ASCII alphabetic escapes must fail closed rather than becoming literals. */
+        CHECK(grammar_from_regex("\\h", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\e", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\a", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\G", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\K", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\\Qabc\\E", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("[\\h]", &gbnf, &err) < 0);
+        /* Invalid Unicode scalar escapes / overlong UTF-8 must be rejected. */
+        CHECK(grammar_from_regex("\\ud800", &gbnf, &err) < 0);
+        CHECK(grammar_from_regex("\xc0\xaf", &gbnf, &err) < 0);
+        CHECK(grammar_from_choice({ "\xed\xa0\x80" }, &gbnf, &err) < 0);
+    }
+
+    /* Escaped caret inside character class must match literal '^', NOT negate the class;
+     * real negated class [^a] still negates; [\b] matches backspace 0x08; escaped UTF-8 works. */
+    {
+        auto check_regex = [&](const std::string& pat, const std::string& s, bool expect_ok) {
+            std::string gbnf, err;
+            REQUIRE_EQ(grammar_from_regex(pat, &gbnf, &err), RAD_OK);
+            std::unique_ptr<GbnfGrammar> g;
+            REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, false, {}, {}, &g, &err), RAD_OK);
+            const int rc = g->accept_str(s);
+            if (expect_ok) {
+                CHECK_OK(rc);
+                CHECK(g->complete());
+            } else {
+                CHECK(rc < 0 || !g->complete());
+            }
+        };
+        check_regex("[\\^a]", "^", true);
+        check_regex("[\\^a]", "a", true);
+        check_regex("[\\^a]", "b", false);
+        check_regex("[\\^]", "^", true);
+        check_regex("[\\^]", "a", false);
+        check_regex("[^a]", "b", true);
+        check_regex("[^a]", "^", true);
+        check_regex("[^a]", "a", false);
+        check_regex("[\\b]", std::string(1, '\x08'), true);
+        check_regex("[\\b]", "b", false);
+        check_regex("\\\xc3\xa9", "\xc3\xa9", true);
+        check_regex("\\\xc3\xa9", "e", false);
+    }
+}
+
 RAD_TEST_MAIN()

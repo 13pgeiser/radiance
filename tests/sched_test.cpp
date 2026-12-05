@@ -10938,3 +10938,77 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
 }
+
+/* step_next() must keep issue-ahead active for stop_token_ids and for steps strictly below the
+ * min_tokens boundary, pausing only on the single transition step where min_tokens becomes met. */
+TEST(step_next_keeps_pipelining_with_stop_token_ids_and_pauses_only_at_min_tokens_boundary) {
+    Fixture f;
+    CHECK_OK(f.start());
+
+    auto req = f.request(16, 16);
+    req->sp.stop_token_ids = { 99 };
+    req->sp.min_tokens = 3;
+    const uint64_t id = f.add(std::move(req));
+
+    /* Prefill (output.size() == 0, produces token 0 -> 1 < 3): issue-ahead allowed! */
+    REQUIRE(f.sch.step() != nullptr);
+    f.sch.find(id)->speculation_fixed = true;
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(5);
+    f.sch.promote_next();
+
+    /* Step 1 (output.size() == 1, produces token 1 -> 2 < 3): issue-ahead allowed! */
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(5);
+    f.sch.promote_next();
+
+    /* Step 2 (output.size() == 2, produces token 2 -> 3 == min_tokens): single boundary pause! */
+    CHECK(f.sch.step_next() == nullptr);
+    f.commit_plain(5);
+
+    /* Step 3 (output.size() == 3 >= min_tokens, stop_token_ids still non-empty): pipelining
+     * resumes immediately! */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(5);
+    f.sch.promote_next();
+    f.commit_plain(99);   /* stop_token_id terminates cleanly at commit */
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(id)->finish_reason, std::string("stop"));
+}
+
+/* When a grammar forces a per-request stop_token_id before min_tokens, Engine::collect_step does
+ * not set eos=1 and Scheduler::commit must keep generating until min_tokens is reached, then stop
+ * once the stop_token_id appears at pos >= min_tokens. */
+TEST(min_tokens_with_grammar_and_stop_token_ids_does_not_stop_early) {
+    Fixture f;
+    CHECK_OK(f.start());
+
+    auto req = f.request(16, 16);
+    req->sp.min_tokens = 3;
+    req->sp.stop_token_ids = { 42 };
+    req->sp.grammar = "root ::= \"x\"+\n";
+    const uint64_t id = f.add(std::move(req));
+
+    /* Output index 0 (< 3): stop_token_id 42 emitted with eos=0 -> must keep Running. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(42, 0));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(id)->output.size(), 1u);
+
+    /* Output index 1, 2: normal tokens keep Running. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(7, 0));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(7, 0));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(id)->output.size(), 3u);
+
+    /* Output index 3 (>= 3): stop_token_id 42 terminates cleanly with finish_reason="stop". */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(42, 1));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(id)->finish_reason, std::string("stop"));
+    CHECK_EQ(f.sch.find(id)->output.size(), 4u);
+    CHECK_EQ(f.sch.find(id)->output.back(), 42);
+}

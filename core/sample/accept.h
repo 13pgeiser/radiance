@@ -81,4 +81,24 @@ inline int32_t accept_cut_at_eog(const int32_t* out, int32_t n_accepted, IsEog&&
     return n_accepted;
 }
 
+/* Host-only post-ADV_ACCEPT cut for per-request `stop_token_ids` once `min_tokens` is reached.
+ * Run AFTER `accept_cut_at_eog()` (whose output stays in `StepOut::card_acc` / `card_token` to
+ * preserve exact parity with device `ADV_ACCEPT`, which knows only global EOG tokens). */
+inline int32_t accept_cut_at_stop_ids(const int32_t* out, int32_t n_accepted, int64_t base_out,
+                                      int64_t min_tokens, const int32_t* stop_ids,
+                                      size_t n_stop_ids, bool* stop_hit = nullptr) {
+    if (stop_hit) *stop_hit = false;
+    if (!out || !stop_ids || n_stop_ids == 0 || n_accepted < 0) return n_accepted;
+    for (int32_t j = 0; j <= n_accepted; ++j) {
+        if (base_out + j < min_tokens) continue;
+        for (size_t k = 0; k < n_stop_ids; ++k) {
+            if (stop_ids[k] == out[j]) {
+                if (stop_hit) *stop_hit = true;
+                return j;
+            }
+        }
+    }
+    return n_accepted;
+}
+
 }  /* namespace rad */

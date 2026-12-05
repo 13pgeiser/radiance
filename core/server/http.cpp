@@ -776,7 +776,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         return true;
     };
 
-    auto bridge = [&router, fill_peers, api_key, key_ok](const httplib::Request& hreq, std::string body,
+    auto bridge = [&router, fill_peers, api_key, key_ok, cors](const httplib::Request& hreq, std::string body,
                             httplib::Response& hres, std::vector<FormPart> form = {}) {
         HttpRequest req;
         /* HEAD is GET without the body, which httplib leaves off the wire. */
@@ -794,6 +794,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
         HttpResponse res = router.dispatch(std::move(req));
         apply(res, hres);
+        if (cors && hres.has_header("X-Radiance-Ignored-Fields"))
+            hres.set_header("Access-Control-Expose-Headers", "X-Radiance-Ignored-Fields");
 
         if (!res.streaming()) {
             hres.set_content(std::move(res.body), res.content_type);

@@ -3255,12 +3255,18 @@ bool Scheduler::is_eog(int32_t id) const {
     return std::binary_search(eog_.begin(), eog_.end(), id);
 }
 
+static bool req_has_stop_token_id(const Request& r, int32_t id) {
+    for (int32_t s : r.sp.stop_token_ids)
+        if (s == id) return true;
+    return false;
+}
+
 /* Whether the step just issued likely ends every request it carries: its token and accepted drafts
  * can reach each request's max_tokens, or its drafts hold an end-of-generation id (unless
- * ignore_eos). A step issued ahead behind it would verify nothing, yet the card would run its
- * forward pass and drafter passes, and a request arriving as the reply ends (a client's next turn)
- * would wait behind them, about a decode step of TTFT. A wrong guess costs one step built after
- * the commit instead of before it. */
+ * ignore_eos) or a per-request stop token id (once min_tokens is met). A step issued ahead behind
+ * it would verify nothing, yet the card would run its forward pass and drafter passes, and a
+ * request arriving as the reply ends (a client's next turn) would wait behind them, about a decode
+ * step of TTFT. A wrong guess costs one step built after the commit instead of before it. */
 bool Scheduler::ends_every_request() const {
     for (const StepEntry& e : plan_.e) {
         if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) return false;
@@ -3269,9 +3275,12 @@ bool Scheduler::ends_every_request() const {
         const Request& r = *s.req;
         const int32_t n_drafts = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
         if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 + n_drafts >= r.max_tokens) continue;
-        if (r.ignore_eos || n_drafts == 0) return false;
+        if (n_drafts == 0) return false;
         bool end = false;
-        for (int32_t k = 0; k < n_drafts && !end; ++k) end = is_eog(e.draft[k]);
+        for (int32_t k = 0; k < n_drafts && !end; ++k) {
+            if ((int64_t)r.output.size() + k < (int64_t)r.sp.min_tokens) continue;
+            end = (!r.ignore_eos && is_eog(e.draft[k])) || req_has_stop_token_id(r, e.draft[k]);
+        }
         if (!end) return false;
     }
     return !plan_.e.empty();
@@ -3315,6 +3324,12 @@ const RadBatch* Scheduler::step_next_locked() {
          * that cannot rewind decides at commit whether the next step may speculate; one that can,
          * or no grammar, keeps its answer. */
         if (!e.produces_token || !r.speculation_fixed) return nullptr;
+        /* Only pause issue-ahead on the single boundary step where an active `min_tokens` gate
+         * transitions to inactive so the sampler stages the exact post-commit count without
+         * disabling pipelining on every earlier or later decode step. */
+        if (r.sp.min_tokens > 0 && (int64_t)r.output.size() < (int64_t)r.sp.min_tokens &&
+            (int64_t)r.output.size() + 1 + e.n_spec >= (int64_t)r.sp.min_tokens)
+            return nullptr;
         /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
          * is likely to continue it; its next step is built after the commit, where the lookup can
          * read the committed end (a step issued ahead is made on the card from the head's drafts). */
@@ -3471,9 +3486,11 @@ int Scheduler::commit(StepResult& res) {
             continue;
         }
 
-        /* `ignore_eos` drops the token's termination and nothing else: max_tokens and the stop
-         * strings below still end the request. See Request::ignore_eos. */
+        /* `ignore_eos` drops the token's termination and nothing else: max_tokens, stop_token_ids
+         * and the stop strings below still end the request. See Request::ignore_eos. */
+        const int64_t out_before = (int64_t)r.output.size();
         bool eos = res.eos && res.eos[i] && !r.ignore_eos;
+        bool stop_tok_hit = false;
 
         bool overflowed = false;
         /* A token whose requested logprobs could not be computed (TokenLogprobs::token -1) fails
@@ -3513,7 +3530,10 @@ int Scheduler::commit(StepResult& res) {
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
             } else if (e.produces_token && res.token) {
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
+                const int64_t pos_idx = (int64_t)r.output.size();
                 r.output.push_back(res.token[i]);
+                if (pos_idx >= (int64_t)r.sp.min_tokens && req_has_stop_token_id(r, res.token[i]))
+                    stop_tok_hit = true;
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i]] : nullptr;
@@ -3562,10 +3582,13 @@ int Scheduler::commit(StepResult& res) {
             /* `j` is the token's place in the step's emission: its logprobs row is the entry's
              * j-th, when the request asked for them. */
             auto emit = [&](int32_t t, int32_t j) {
-                if (room <= 0) return;
+                if (room <= 0 || stop_tok_hit) return;
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
+                const int64_t pos_idx = (int64_t)r.output.size();
                 r.output.push_back(t);
+                if (pos_idx >= (int64_t)r.sp.min_tokens && req_has_stop_token_id(r, t))
+                    stop_tok_hit = true;
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i] + j] : nullptr;
@@ -3670,6 +3693,11 @@ int Scheduler::commit(StepResult& res) {
         /* A request the next step carries finishes now but keeps its blocks, which that step
          * writes; its commit finds the request not running and returns them. */
         const bool carried = next_open_ && s.entry_next >= 0;
+
+        if (r.sp.min_tokens > 0 && out_before < (int64_t)r.sp.min_tokens &&
+            (int64_t)r.output.size() <= (int64_t)r.sp.min_tokens && r.sp.grammar.empty())
+            eos = false;
+        if (stop_tok_hit) eos = true;
 
         /* Finish. emit() already stops at max_tokens, so the resize below is a backstop: a >=
          * test that can only be == is easy to break quietly later. */

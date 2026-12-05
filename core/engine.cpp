@@ -1891,6 +1891,8 @@ int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
     const StepPlan& plan = sched_.plan();
     so.token.assign(plan.e.size(), 0);
     so.accepted.assign(plan.e.size(), 0);
+    so.card_token.assign(plan.e.size(), 0);
+    so.card_acc.assign(plan.e.size(), 0);
     so.eos.assign(plan.e.size(), 1);
     if (plan.e.empty()) return RAD_OK;
     RAD_TRY(rad_event_sync(step_end_));
@@ -2246,6 +2248,8 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
     const StepPlan& plan = sched_.plan();
     so.token.assign(plan.e.size(), 0);
     so.accepted.assign(plan.e.size(), 0);
+    so.card_token.assign(plan.e.size(), 0);
+    so.card_acc.assign(plan.e.size(), 0);
     so.eos.assign(plan.e.size(), 0);
     so.lp.clear();
     so.path.clear();
@@ -2310,15 +2314,27 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
                 RAD_TRY(accept_greedy(e.draft, e.n_spec, &so.rows[(size_t)so.first_row[i]], out,
                                       &acc));
 
-            /* Truncated at the first end-of-generation token, so `accepted` and `token` (which
-             * drive the KV rollback, the conv cursor and the emitted text) say how far the step
-             * really got. */
-            acc = accept_cut_at_eog(out, acc,
-                                    [&](int32_t t) { return vocab_ && vocab_->is_eog(t); });
+            /* Cut at the first model EOG first to match device ADV_ACCEPT (which checks only
+             * global vocab_->eog()), recording card_acc/card_token for drafter parity verification.
+             * Then apply host-only per-request stop_token_ids truncation for active requests once
+             * min_tokens is satisfied so a matched draft stop token ends the request cleanly
+             * without tripping card/host parity or prematurely cutting before min_tokens. */
+            auto is_eog = [&](int32_t t) { return vocab_ && vocab_->is_eog(t); };
+            acc = accept_cut_at_eog(out, acc, is_eog);
+            so.card_acc[i]   = acc;
+            so.card_token[i] = out[acc];
+
+            bool stop_hit = false;
+            if (e.req && !e.req->sp.stop_token_ids.empty() && sched_.running(e.seq)) {
+                acc = accept_cut_at_stop_ids(out, acc, (int64_t)e.req->output.size(),
+                                             (int64_t)e.req->sp.min_tokens,
+                                             e.req->sp.stop_token_ids.data(),
+                                             e.req->sp.stop_token_ids.size(), &stop_hit);
+            }
 
             so.accepted[i] = acc;
             so.token[i]    = out[acc];
-            so.eos[i]      = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+            so.eos[i]      = (is_eog(so.token[i]) || stop_hit) ? 1 : 0;
             if (tree) {
                 if (so.path.empty()) so.path.assign(plan.e.size() * RAD_SCHED_MAX_SPEC, 0);
                 for (int32_t t = 0; t < acc; ++t) so.path[i * RAD_SCHED_MAX_SPEC + t] = path[t];
@@ -2354,8 +2370,19 @@ int Engine::collect_step(const RadBatch* b, StepOut& so) {
                     }
             continue;
         }
-        so.token[i] = so.rows[(size_t)so.first_row[i]];
-        so.eos[i]   = vocab_ && vocab_->is_eog(so.token[i]) ? 1 : 0;
+        so.token[i]      = so.rows[(size_t)so.first_row[i]];
+        so.card_acc[i]   = 0;
+        so.card_token[i] = so.token[i];
+        {
+            bool is_stop = vocab_ && vocab_->is_eog(so.token[i]);
+            if (!is_stop && e.req && !e.req->sp.stop_token_ids.empty() &&
+                sched_.running(e.seq) &&
+                (int64_t)e.req->output.size() >= (int64_t)e.req->sp.min_tokens) {
+                for (int32_t sid : e.req->sp.stop_token_ids)
+                    if (sid == so.token[i]) { is_stop = true; break; }
+            }
+            so.eos[i] = is_stop ? 1 : 0;
+        }
         if (e.req && e.req->sp.n_probs >= 0)
             RAD_TRY(row_logprobs(so, so.first_row[i], so.token[i]));
         /* Advance the grammar on every rank: each builds the mask for its own vocabulary shard from
@@ -3847,6 +3874,7 @@ int Engine::run_server() {
     o.queue_depth     = cfg_.max_queued_requests;      /* 0: the server's 8 x max_seqs */
     o.max_stops       = cfg_.max_stop_strings;
     o.max_stop_bytes  = cfg_.max_stop_bytes;
+    o.strict_api      = cfg_.strict_api;
     o.default_template_kwargs = cfg_.chat_template_kwargs;
     o.reasoning_format = cfg_.reasoning_format;
     o.n_threads       = server::idle_workers(cfg_.http_threads);

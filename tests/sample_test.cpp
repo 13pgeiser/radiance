@@ -3688,6 +3688,121 @@ TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
     CHECK_EQ(accept_cut_at_eog(e2, 3, is_eog), 2);
     CHECK_EQ(accept_cut_at_eog(e3, 3, is_eog), 3);
     CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
+
+    /* Host-only stop_token_ids cut runs after EOG-only accept_cut_at_eog (preserving ADV_ACCEPT
+     * card_acc/card_token parity) and respects min_tokens per output position. */
+    const int32_t stop_ids[1] = { 42 };
+    const int32_t s_out[4]    = { 42, 7, 42, 8 };
+    const int32_t card_acc    = accept_cut_at_eog(s_out, 3, is_eog);
+    CHECK_EQ(card_acc, 3);
+    bool hit = false;
+    /* base_out=0, min_tokens=2: pos 0 (42) is skipped (< 2); cuts at pos 2 (42 >= 2). */
+    CHECK_EQ(accept_cut_at_stop_ids(s_out, card_acc, /*base_out=*/0, /*min_tokens=*/2,
+                                    stop_ids, 1, &hit), 2);
+    CHECK(hit);
+    /* base_out=5, min_tokens=2: cuts immediately at pos 0 (5 >= 2), while card_acc stays 3. */
+    CHECK_EQ(accept_cut_at_stop_ids(s_out, card_acc, /*base_out=*/5, /*min_tokens=*/2,
+                                    stop_ids, 1, &hit), 0);
+    CHECK(hit);
+    /* No match when all positions are below min_tokens. */
+    CHECK_EQ(accept_cut_at_stop_ids(s_out, card_acc, /*base_out=*/0, /*min_tokens=*/10,
+                                    stop_ids, 1, &hit), 3);
+    CHECK(!hit);
+}
+
+TEST(min_tokens_suppresses_eog_and_stop_token_ids_until_threshold) {
+    /* 16-token vocab: token 15 is EOG, token 14 is per-request stop_token_id. */
+    SimpleVocab v;
+    for (int i = 0; i < 15; ++i) v.add(std::string(1, (char)('a' + i)), false);
+    v.add("<eos>", true);
+
+    HostChain ch(16, 2, 0);
+    NEED_CHAIN(ch)
+    ch.s.attach_vocab(&v);
+
+    /* Logits strongly favor EOG (15), then stop_token_id (14), then normal token (3). */
+    std::vector<float> lg(16, -5.0f);
+    lg[15] = 10.0f;
+    lg[14] = 8.0f;
+    lg[3]  = 4.0f;
+
+    SamplingParams sp = greedy_params();
+    sp.min_tokens = 2;
+    sp.stop_token_ids = { 14 };
+
+    /* Output length 0 (< 2): both EOG (15) and stop_token_id (14) are suppressed -> picks 3. */
+    Request r = make_req(1, { 0 }, sp);
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 3);
+
+    /* Output length 1 (< 2): still suppressed -> picks 3. */
+    r.output.push_back(3);
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 3);
+
+    /* Output length 2 (>= 2): suppression lifts -> picks EOG (15). */
+    r.output.push_back(3);
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 15);
+
+    /* Grammar interaction: if a completed grammar admits ONLY EOG (15), suppress_unless_empty
+     * restores EOG so the row does not become all `-inf`. */
+    SamplingParams sp_g = greedy_params();
+    sp_g.min_tokens = 5;
+    sp_g.grammar = "root ::= \"a\"\n";
+    Request rg = make_req(2, { 0 }, sp_g);
+    std::string gerr;
+    REQUIRE_EQ(ch.s.begin_request(rg.id, sp_g, &gerr), RAD_OK);
+    REQUIRE_EQ(ch.s.accept_token(rg.id, 0), RAD_OK); /* consumed "a"; now ONLY EOG (15) is valid */
+    rg.output.push_back(0);
+    CHECK_OK(ch.step({ &rg }, lg, &tok));
+    CHECK_EQ(tok[0], 15);
+    ch.s.end_request(rg.id);
+}
+
+/* Under vocab_parallel(), suppress_unless_empty() checks global mask_full_ across all ranks:
+ * (1) When rank 0 holds only EOG while rank 1 holds an admissible non-EOG token, rank 0 must
+ *     clear its local EOG bit instead of falsely restoring it.
+ * (2) When the grammar completes and only EOG (on rank 0) remains admissible globally, rank 0
+ *     must restore its local EOG bit so the merged row stays valid. */
+TEST(min_tokens_suppress_unless_empty_vocab_parallel_tracks_global_mask) {
+    Registry reg;
+    (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+
+    SimpleVocab v;
+    v.add("<eos>", true);                       /* token 0 -> rank 0 */
+    for (int i = 1; i < 64; ++i) {
+        if (i == 33) v.add("a", false);         /* token 33 -> rank 1 */
+        else         v.add("t" + std::to_string(i), false);
+    }
+
+    Sampler s0;
+    SamplerConfig cfg;
+    cfg.n_vocab = 64; cfg.n_vocab_local = 32; cfg.max_seqs = 2; cfg.world_size = 2;
+    cfg.rank = 0; cfg.vocab_off = 0; cfg.max_hist = 16; cfg.max_candidates = 8;
+    CHECK_OK(declare_sampler_only(reg, s0, cfg));
+    s0.attach_vocab(&v);
+
+    SamplingParams sp = greedy_params();
+    sp.min_tokens = 2;
+    sp.grammar = "root ::= \"a\"?\n";
+    Request r = make_req(7, { 1 }, sp);
+    std::string gerr;
+    REQUIRE_EQ(s0.begin_request(r.id, sp, &gerr), RAD_OK);
+
+    /* Before "a": token 0 (rank 0, EOG) and token 33 (rank 1, "a") are globally admissible.
+     * Rank 0 must suppress EOG (bit 0 == 0) because token 33 on rank 1 keeps mask_full_ non-empty. */
+    CHECK_OK(s0.build_step({ &r }));
+    CHECK_EQ(s0.staged_mask(0)[0], 0u);
+
+    /* After accepting "a" (token 33): ONLY EOG (token 0, rank 0) is admissible globally.
+     * Rank 0 must restore bit 0 == 1 so the row never becomes all `-inf`. */
+    REQUIRE_EQ(s0.accept_token(r.id, 33), RAD_OK);
+    r.output.push_back(33);
+    CHECK_OK(s0.build_step({ &r }));
+    CHECK_EQ(s0.staged_mask(0)[0], 1u);
+    s0.end_request(r.id);
 }
 
 RAD_TEST_MAIN()

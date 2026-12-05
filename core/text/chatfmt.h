@@ -212,6 +212,7 @@ std::string chat_format_describe(const ChatFormat& f);
 struct ChatGrammarRequest {
     const Json* tools = nullptr;        /* the request's tools, or null */
     const Json* json_schema = nullptr;  /* a response format's schema, or null */
+    const std::string* raw_grammar = nullptr; /* caller GBNF wrapped behind reasoning/envelope */
     std::string generation_prompt;
     bool        parallel_tool_calls = true;
     bool        extract_reasoning = true;  /* reasoning_format != "none" */

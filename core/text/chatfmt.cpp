@@ -837,14 +837,19 @@ G optspace(const std::string& tag) {
     return seq(std::move(parts));
 }
 
-/* The reasoning block as the vendored generator builds it. */
-G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks) {
+/* The reasoning block as the vendored generator builds it. When `trailing_space` is true,
+ * optional whitespace is permitted immediately after `reasoning_close` (only when a reasoning
+ * block was actually emitted, never when the optional block is skipped). */
+G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks,
+                 bool trailing_space = false) {
     const std::string end = trim_ws(f.reasoning_close);
+    G close_tag = trailing_space ? seq({ optspace(f.reasoning_close), space() })
+                                 : optspace(f.reasoning_close);
     if (!breaks.empty()) {
         std::vector<std::string> stops{ end };
         stops.insert(stops.end(), breaks.begin(), breaks.end());
         G unclosed = seq({ wrap(leaf(until_pattern(stops))), eps() });
-        G closed = seq({ wrap(leaf(until_pattern({ end }))), optspace(f.reasoning_close) });
+        G closed = seq({ wrap(leaf(until_pattern({ end }))), close_tag });
         if (!f.reasoning_open.empty())
             return opt(alt({ seq({ optspace(f.reasoning_open), unclosed }),
                              seq({ optspace(f.reasoning_open), closed }) }));
@@ -852,8 +857,8 @@ G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks) {
     }
     if (!f.reasoning_open.empty())
         return opt(seq({ optspace(f.reasoning_open), wrap(leaf(until_pattern({ end }))),
-                         optspace(f.reasoning_close) }));
-    return opt(seq({ wrap(leaf(until_pattern({ end }))), optspace(f.reasoning_close) }));
+                         close_tag }));
+    return opt(seq({ wrap(leaf(until_pattern({ end }))), close_tag }));
 }
 
 }  /* namespace */
@@ -870,6 +875,11 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     const ojson& tools = req.tools ? *req.tools : none;
     const bool has_tools = f.has_tools() && tools.is_array() && !tools.empty();
     const bool has_rf = req.json_schema && req.json_schema->is_object() && !req.json_schema->empty();
+    const bool has_raw = req.raw_grammar && !req.raw_grammar->empty();
+    if (has_raw && (has_rf || has_tools)) {
+        if (why) *why = "a custom grammar cannot be combined with tools or a JSON schema";
+        return RAD_E_INVAL;
+    }
     if (req.require_call && (has_rf || !has_tools)) {
         if (why)
             *why = has_rf ? "a required tool call and a response format cannot both be the "
@@ -877,7 +887,90 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                           : "a tool call is required, but there are no tools this format can call";
         return RAD_E_INVAL;
     }
-    if (!has_rf && !(has_tools && !f.triggers.empty())) return RAD_OK;
+    if (!has_rf && !has_raw && !(has_tools && !f.triggers.empty())) return RAD_OK;
+
+    /* Prefix every GBNF rule identifier in a caller-supplied grammar so it can be embedded under
+     * this format's reply wrapper (generation prompt + reasoning block + message envelope)
+     * without colliding with any generated rule name (`root`, `space`, `reasoning`, etc.).
+     * Matches GbnfParser's comment (`#` terminated by `\r` or `\n`, including inside `{...}`) and
+     * enforces a hard output byte cap so large raw grammars cannot amplify memory before compile. */
+    static constexpr size_t kMaxRawGrammarBytes = 4u * 1024u * 1024u;
+    if (has_raw && req.raw_grammar->size() > kMaxRawGrammarBytes) {
+        if (why) *why = "grammar exceeds maximum size of 4 MiB";
+        return RAD_E_INVAL;
+    }
+    auto prefix_gbnf_rules = [](const std::string& src, const char* prefix, std::string* dst_out) -> bool {
+        auto is_word = [](char c) {
+            return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+                   ('0' <= c && c <= '9') || c == '-';
+        };
+        std::string dst;
+        dst.reserve(std::min<size_t>(src.size() + 64, kMaxRawGrammarBytes));
+        const size_t n = src.size();
+        size_t i = 0;
+        while (i < n) {
+            if (dst.size() > kMaxRawGrammarBytes) return false;
+            const char c = src[i];
+            if (c == '#') {
+                while (i < n && src[i] != '\n' && src[i] != '\r') {
+                    dst.push_back(src[i++]);
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '"') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char sc = src[i++];
+                    dst.push_back(sc);
+                    if (sc == '\\' && i < n) dst.push_back(src[i++]);
+                    else if (sc == '"') break;
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '[') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char cc = src[i++];
+                    dst.push_back(cc);
+                    if (cc == '\\' && i < n) dst.push_back(src[i++]);
+                    else if (cc == ']') break;
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '<') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char tc = src[i++];
+                    dst.push_back(tc);
+                    if (tc == '>') break;
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '{') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char qc = src[i++];
+                    dst.push_back(qc);
+                    if (qc == '#') {
+                        while (i < n && src[i] != '\n' && src[i] != '\r') {
+                            dst.push_back(src[i++]);
+                            if (dst.size() > kMaxRawGrammarBytes) return false;
+                        }
+                    } else if (qc == '}') {
+                        break;
+                    }
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (is_word(c)) {
+                dst += prefix;
+                while (i < n && is_word(src[i])) {
+                    dst.push_back(src[i++]);
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else {
+                dst.push_back(src[i++]);
+            }
+        }
+        if (dst.size() > kMaxRawGrammarBytes) return false;
+        *dst_out = std::move(dst);
+        return true;
+    };
 
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
     std::vector<std::string> breaks;
@@ -923,6 +1016,40 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 root.push_back(alt({ seq({ lit("```json"), space(), rule_ref("response-format"), space(),
                                            lit("```") }),
                                      rule_ref("response-format") }));
+                b.add_rule("root", render(seq(std::move(root))));
+                return;
+            }
+            if (has_raw) {
+                /* Wrap a caller-supplied GBNF (guided_choice / guided_regex / guided_grammar /
+                 * structured_outputs) behind the format's generation prompt, optional reasoning
+                 * block, and message/content frame without injecting arbitrary leading whitespace
+                 * around the caller's exact root rule.
+                 *
+                 * When the generation prompt already closes a reasoning block (e.g. Qwen3 with
+                 * enable_thinking=false: `<|im_start|>assistant\n<think>\n\n</think>\n\n`) or when
+                 * reasoning extraction is disabled, keep the full generation_prompt verbatim so
+                 * prefix replay succeeds and constrain the reply directly from the end of the prompt. */
+                std::string gp = req.generation_prompt;
+                const std::string rclose = trim_ws(f.reasoning_close);
+                const bool gp_closed_reasoning =
+                    f.has_reasoning() && !rclose.empty() && gp.find(rclose) != std::string::npos;
+                const bool wrap_reasoning =
+                    f.has_reasoning() && req.extract_reasoning && !gp_closed_reasoning;
+                if (wrap_reasoning && !f.reasoning_open.empty()) {
+                    const size_t at = gp.find(f.reasoning_open);
+                    if (at != std::string::npos) gp = gp.substr(0, at);
+                }
+                std::vector<G> root{ gp.empty() ? eps() : lit(gp) };
+                const std::string ans_open = f.message_open + f.content_open;
+                if (wrap_reasoning) {
+                    ChatFormat rf = f;
+                    if (!f.message_open.empty() && !f.reasoning_open.empty())
+                        rf.reasoning_open = f.message_open + f.reasoning_open;
+                    root.push_back(reasoning_expr(rf, breaks, /*trailing_space=*/ans_open.empty()));
+                }
+                if (!ans_open.empty()) root.push_back(opt(seq({ space(), lit(ans_open) })));
+                root.push_back(rule_ref("user-grammar-root"));
+                if (!f.content_close.empty()) root.push_back(opt(lit(f.content_close)));
                 b.add_rule("root", render(seq(std::move(root))));
                 return;
             }
@@ -1062,7 +1189,18 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         if (why) *why = e.what();
         return RAD_E_INVAL;
     }
-    out->lazy = !has_rf && !req.require_call;
+    if (has_raw) {
+        std::string prefixed;
+        if (!prefix_gbnf_rules(*req.raw_grammar, "user-grammar-", &prefixed)) {
+            if (why) *why = "grammar expands past maximum size of 4 MiB";
+            *out = ChatGrammar{};
+            return RAD_E_INVAL;
+        }
+        if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+        out->text += prefixed;
+        if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+    }
+    out->lazy = !has_rf && !has_raw && !req.require_call;
     if (out->lazy) out->trigger_words = f.triggers;
     return RAD_OK;
 }

@@ -341,6 +341,7 @@ struct ChatRender {
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
+    bool        grammar_raw  = false;        /* true when caller-supplied GBNF bypassed template wrapping */
     std::vector<SamplingParams::GrammarTrigger> grammar_triggers;
     std::vector<std::string> additional_stops;
 

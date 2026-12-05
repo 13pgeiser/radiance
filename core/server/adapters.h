@@ -650,7 +650,13 @@ public:
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
+        out->grammar_raw       = false;
         out->grammar_triggers.clear();
+
+        if (!opt.grammar.empty() && (calls || doc)) {
+            if (why) *why = "a custom grammar cannot be combined with tools or a JSON schema";
+            return RAD_E_INVAL;
+        }
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
          * generation prompt and the call options -- all fixed for this deployment's format --
@@ -711,6 +717,36 @@ public:
             out->grammar_lazy = g.lazy;
             for (const std::string& w : g.trigger_words)
                 out->grammar_triggers.push_back({ kTriggerWord, w });
+        } else if (!opt.grammar.empty() && (p.grammar.empty() || p.grammar == opt.grammar)) {
+            /* Caller supplied a raw GBNF / regex / choice grammar without tools or JSON schema.
+             * When the model's reply format uses a reasoning block or message/content frame,
+             * wrap the grammar through `chat_format_grammar()` so the model can think normally
+             * and emit the constrained answer in `content` (with `generation_prompt` replayed
+             * as `grammar_prefix`, just like `response_format`). On plain formats with no
+             * reasoning or framing, pass it through verbatim and flag `grammar_raw` so
+             * `generation_prompt` is not replayed onto a reply-only grammar. */
+            const bool need_wrap =
+                (f.has_reasoning() && opt.reasoning_format != "none") ||
+                !f.message_open.empty() || !f.content_open.empty();
+            if (need_wrap) {
+                ChatGrammarRequest gq;
+                gq.raw_grammar       = &opt.grammar;
+                gq.generation_prompt = p.generation_prompt;
+                gq.extract_reasoning = opt.reasoning_format != "none";
+                ChatGrammar g;
+                std::string gerr;
+                if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
+                    if (why) *why = "the grammar for this request could not be built: " + gerr;
+                    return RAD_E_INVAL;
+                }
+                out->grammar      = std::move(g.text);
+                out->grammar_lazy = false;
+                out->grammar_raw  = false;
+            } else {
+                out->grammar      = opt.grammar;
+                out->grammar_lazy = false;
+                out->grammar_raw  = true;
+            }
         } else {
             out->grammar      = std::move(p.grammar);
             out->grammar_lazy = p.grammar_lazy;

@@ -166,6 +166,9 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     couple_ = cfg.draft_coupling;
     trav_ = cfg.draft_coupling && cfg.draft_verify_traversal;
     if (cfg_.n_vocab_local <= 0) cfg_.n_vocab_local = cfg_.n_vocab / cfg_.world_size;
+    min_tok_scratch_.reserve(256);
+    cleared_local_.reserve(256);
+    cleared_full_.reserve(256);
 
     /* The staged mask covers this rank's shard; the grammar's covers the whole vocabulary.
      * `sample_mask` indexes its bitmask from bit zero over `n_vocab_local`, so handing rank 1 the
@@ -484,6 +487,19 @@ static bool ngram_ban_on(const SamplingParams& sp) {
     return sp.ngram_ban_n > 0;
 }
 
+void Sampler::attach_vocab(const VocabView* v) {
+    vocab_ = v;
+    eog_ids_.clear();
+    if (!v) return;
+    const int32_t n = v->n_tokens();
+    for (int32_t id = 0; id < n; ++id)
+        if (v->is_eog(id)) eog_ids_.push_back(id);
+    const size_t min_cap = 256 + eog_ids_.size();
+    min_tok_scratch_.reserve(min_cap);
+    cleared_local_.reserve(min_cap);
+    cleared_full_.reserve(min_cap);
+}
+
 int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     auto refuse = [&](const char* what, int st) {
         if (why) *why = what;
@@ -563,8 +579,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                                  "sample_temp (over the candidates, for temperature last)");
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
-    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0, op_mask_,
-                                 "sample_mask");
+    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0 ||
+                                 sp.min_tokens > 0, op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
         if (why) *why = std::string("no kernel resolved for '") + missing + "'";
@@ -1067,9 +1083,28 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
+            if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
+
+            /* `min_tokens`: suppress EOG and per-request `stop_token_ids` while fewer than
+             * `min_tokens` tokens have been generated. Preserves the row if a grammar mask leaves
+             * only EOG admissible so the row never becomes all `-inf`. */
+            if (sp.min_tokens > 0 && (n_out + dk) < (int64_t)sp.min_tokens) {
+                if (sp.stop_token_ids.empty()) {
+                    if (!eog_ids_.empty()) suppress_unless_empty(p, row, eog_ids_);
+                } else if (eog_ids_.empty()) {
+                    suppress_unless_empty(p, row, sp.stop_token_ids);
+                } else {
+                    min_tok_scratch_.clear();
+                    min_tok_scratch_.reserve(eog_ids_.size() + sp.stop_token_ids.size());
+                    min_tok_scratch_.insert(min_tok_scratch_.end(), eog_ids_.begin(), eog_ids_.end());
+                    min_tok_scratch_.insert(min_tok_scratch_.end(), sp.stop_token_ids.begin(),
+                                            sp.stop_token_ids.end());
+                    suppress_unless_empty(p, row, min_tok_scratch_);
+                }
+            }
+
             if (budget && think.inside() && think.body >= sp.thinking_budget)
                 force_close(p, row, sp.reasoning.close);
-            if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
 
             if (want_lp) {
                 /* Temperature the candidate value carries: early and late, each counted only
@@ -1132,12 +1167,82 @@ void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int
     uint32_t* dst = mask_stage_ + row * mask_words_;
     if (!(p.flags & RAD_SP_MASK)) {
         std::memset(dst, 0xff, (size_t)mask_words_ * 4);
+        if (vocab_parallel()) std::fill(mask_full_.begin(), mask_full_.end(), ~0u);
         p.mask_row = (int32_t)row;
         p.flags |= RAD_SP_MASK;
     }
     for (int32_t id : ids) {
+        if (id < 0 || id >= cfg_.n_vocab) continue;
         const int64_t at = (int64_t)id - cfg_.vocab_off;
         if (at >= 0 && at < cfg_.n_vocab_local) dst[at >> 5] &= ~(1u << (uint32_t)(at & 31));
+        if (vocab_parallel() && (size_t)(id >> 5) < mask_full_.size())
+            mask_full_[(size_t)(id >> 5)] &= ~(1u << (uint32_t)(id & 31));
+    }
+}
+
+void Sampler::suppress_unless_empty(DeviceSampleParams& p, int64_t row,
+                                    const std::vector<int32_t>& ids) {
+    if (ids.empty() || cfg_.n_vocab <= 0) return;
+
+    const bool had_mask = (p.flags & RAD_SP_MASK) != 0;
+    uint32_t* dst = mask_stage_ + row * mask_words_;
+
+    auto has_any_bit = [](const uint32_t* words, int64_t n_bits) -> bool {
+        if (n_bits <= 0) return false;
+        const int64_t full = n_bits >> 5;
+        for (int64_t w = 0; w < full; ++w)
+            if (words[w] != 0u) return true;
+        const uint32_t rem = (uint32_t)(n_bits & 31);
+        if (rem) {
+            const uint32_t tail_mask = (1u << rem) - 1u;
+            if ((words[full] & tail_mask) != 0u) return true;
+        }
+        return false;
+    };
+
+    if (!had_mask) {
+        /* When unmasked, check if suppressing `ids` would mask every token in the vocabulary. */
+        suppress(p, row, ids);
+        const bool ok = vocab_parallel()
+            ? has_any_bit(mask_full_.data(), cfg_.n_vocab)
+            : has_any_bit(dst, cfg_.n_vocab_local);
+        if (!ok) {
+            p.flags &= ~RAD_SP_MASK;
+            p.mask_row = -1;
+        }
+        return;
+    }
+
+    /* Existing mask (grammar / suppress_tokens): test whether clearing `ids` leaves at least one
+     * admissible token; if not, restore the masked bits so the row stays valid. */
+    cleared_local_.clear();
+    cleared_full_.clear();
+
+    for (int32_t id : ids) {
+        if (id < 0 || id >= cfg_.n_vocab) continue;
+        const int64_t at = (int64_t)id - cfg_.vocab_off;
+        if (at >= 0 && at < cfg_.n_vocab_local) {
+            const uint32_t bit = 1u << (uint32_t)(at & 31);
+            if (dst[at >> 5] & bit) {
+                dst[at >> 5] &= ~bit;
+                cleared_local_.push_back((int32_t)at);
+            }
+        }
+        if (vocab_parallel() && (size_t)(id >> 5) < mask_full_.size()) {
+            const uint32_t bit = 1u << (uint32_t)(id & 31);
+            if (mask_full_[(size_t)(id >> 5)] & bit) {
+                mask_full_[(size_t)(id >> 5)] &= ~bit;
+                cleared_full_.push_back(id);
+            }
+        }
+    }
+
+    const bool ok = vocab_parallel()
+        ? has_any_bit(mask_full_.data(), cfg_.n_vocab)
+        : has_any_bit(dst, cfg_.n_vocab_local);
+    if (!ok) {
+        for (int32_t at : cleared_local_) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
+        for (int32_t id : cleared_full_)  mask_full_[(size_t)(id >> 5)] |= 1u << (uint32_t)(id & 31);
     }
 }
 

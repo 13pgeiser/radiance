@@ -183,6 +183,10 @@ struct OaiRequest {
      * (mm::ImageMode::Default). */
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
 
+    /* Unrecognized top-level request JSON keys ignored under lenient mode (default), reported
+     * back to the caller in the X-Radiance-Ignored-Fields HTTP response header. */
+    std::vector<std::string> ignored_fields;
+
     int  n_choices() const { return (int)prompts.size() * n; }
 };
 
@@ -270,7 +274,14 @@ struct OaiLimits {
     std::map<std::string, std::string> default_template_kwargs;
     /* "auto" returns reasoning as reasoning_content; "none" leaves it inline in content. */
     std::string reasoning_format = "auto";
+    /* --strict-api: reject unrecognized request JSON keys with HTTP 400 instead of ignoring them
+     * and reporting them in X-Radiance-Ignored-Fields. Default false for cross-client compatibility. */
+    bool        strict_api = false;
 };
+
+/* Format unrecognized request field names into a sanitized, bounded comma-separated value
+ * suitable for the X-Radiance-Ignored-Fields HTTP response header. */
+std::string format_ignored_fields_header(const std::vector<std::string>& fields);
 
 /* What a request says about thinking, in any of its three spellings: `effort` when it names a
  * non-empty reasoning effort (top-level or in chat_template_kwargs), `thinking` when it says

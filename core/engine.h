@@ -480,6 +480,11 @@ private:
         std::vector<float>    lg;         /* the first row's logits, at -vv */
         std::vector<int32_t>  token;      /* [n_seq] */
         std::vector<int32_t>  accepted;   /* [n_seq] */
+        /* Card-side EOG-only acceptance and final token before per-request stop_token_ids
+         * truncation, matching device ADV_ACCEPT so finish_{serial,block}_drafter keep exact
+         * card/host parity when a matched draft triggers a host-only per-request stop token. */
+        std::vector<int32_t>  card_token; /* [n_seq] */
+        std::vector<int32_t>  card_acc;   /* [n_seq] */
         std::vector<uint8_t>  eos;        /* [n_seq] */
         /* [n_rows] each sampled row's logprobs, for the rows of requests that asked for them;
          * empty on a step with none. */

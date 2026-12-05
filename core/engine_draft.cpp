@@ -855,11 +855,11 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+            if (S.acc != so.card_acc[i] || S.tok[0] != so.card_token[i]) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the draft passes ran from "
                         "the card's", drafter_.name, S.acc, S.tok[0],
-                        (unsigned long long)e.seq, so.accepted[i], so.token[i]);
+                        (unsigned long long)e.seq, so.card_acc[i], so.card_token[i]);
                 return RAD_E_STATE;
             }
         }
@@ -1191,11 +1191,11 @@ int Engine::finish_block_drafter(const StepOut& so) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+            if (S.acc != so.card_acc[i] || S.tok[0] != so.card_token[i]) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the query pass ran from the "
                         "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,
-                        so.accepted[i], so.token[i]);
+                        so.card_acc[i], so.card_token[i]);
                 sched_.block_end();
                 return RAD_E_STATE;
             }

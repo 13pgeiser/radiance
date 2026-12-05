@@ -160,6 +160,7 @@ struct ServerOptions {
     int         max_n = 8;
     int64_t     max_stops = 64;
     int64_t     max_stop_bytes = 4096;
+    bool        strict_api = false;         /* --strict-api: 400 on unrecognized fields */
 
     bool        supports_logprobs = false;
     /* Deployment default for `reasoning_effort`; empty for the template's own. See

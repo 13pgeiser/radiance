@@ -43,6 +43,7 @@ struct Server::Generation {
     size_t      emitted = 0;         /* streaming: text already handed to the delta stream */
     std::vector<int32_t> tokens;     /* llama-server's native shape: the ids generated */
     size_t      tokens_sent = 0;     /* ...and how many of them a stream chunk carried */
+    int64_t     n_tokens_seen = 0;   /* generated tokens observed from the sink before current */
     int32_t     progress_sent = -1;  /* streaming: the prompt_progress last sent, -1 for none */
     bool        retired = false;     /* reap() has been said for this id, at most once */
 };

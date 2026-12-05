@@ -1328,6 +1328,15 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_flag("--no-cors", "send no CORS headers, so a page on another origin cannot read the API",
                 &Config::cors, false,
                 [](const Config& c) { return std::string(c.cors ? "not given: CORS headers sent" : "no CORS headers"); }),
+        opt_flag("--strict-api",
+                "reject unrecognized request JSON fields with HTTP 400 instead of\n"
+                "                                    ignoring them and reporting them in X-Radiance-Ignored-Fields",
+                &Config::strict_api, true,
+                [](const Config& c) {
+                    return std::string(c.strict_api
+                                           ? "on: unrecognized request fields return 400"
+                                           : "off: unrecognized fields ignored and reported in X-Radiance-Ignored-Fields");
+                }),
 
         opt_opt_i("--image-min-pixels", "N", "an image is resized to at least N pixels (default: the container's)",
                 &Config::image_min_pixels, 1, INT64_MAX, "the container's"),
