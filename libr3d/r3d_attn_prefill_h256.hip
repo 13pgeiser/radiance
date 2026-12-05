@@ -1032,30 +1032,37 @@ extern "C" int r3d_rad_attn_prefill_h256_i8(const RadArgs* a, RadStream s) {
  * arch/qwen35_fp8 declares under them: a token's row is 260 or 388 bytes. The body rotates the
  * query as it loads it and un-rotates O before it stores it (O_I4R, r3d_kv_i4r.h), so q and out stay
  * in the model's basis. Only the default rotation (K and V) is served. */
-template <int BITS>
+template <int GQA, int BITS>
 static int prefill_rot(const RadArgs* a, RadStream s) {
     if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
     HaloArgs r;
     int rc = fill_paged_row(a, &r, 256, BITS == 6 ? 388 : 260);
     if (rc != RAD_OK) return rc;
     if (r.head_dim != A_HEAD_DIM || r.block_size != 4) return R3DH_NO(RAD_E_SHAPE);
-    if (r.q_heads / r.kv_heads != A_GQA) return R3DH_NO(RAD_E_SHAPE);
-    P_SPLIT(a, &r);
-    return r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA, 4, 0,
+    if (r.q_heads / r.kv_heads != GQA) return R3DH_NO(RAD_E_SHAPE);
+    r3dh_prefill_split_setup<P_NWARPS, P_TILE, A_HEAD_DIM, GQA>(a, &r);
+    return r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, GQA, 4, 0,
                                P_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R)>(&r, (hipStream_t)s);
 }
-extern "C" int64_t r3d_rad_attn_prefill_h256_gqa6_i4r_scratch(const RadArgs* a) {
-    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>(a, 260);
+/* gqa 4 and 8 on the same tile (24 warps, 48 rows: 12 and 6 positions), as libr4d's rotated
+ * gqa4 / gqa8 prefill rows. */
+#define P_ROT_ENTRIES(G)                                                                        \
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa##G##_i4r_scratch(const RadArgs* a) {          \
+    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, G>(a, 260);                       \
+}                                                                                               \
+extern "C" int64_t r3d_rad_attn_prefill_h256_gqa##G##_i6r_scratch(const RadArgs* a) {          \
+    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, G>(a, 388);                       \
+}                                                                                               \
+extern "C" int r3d_rad_attn_prefill_h256_gqa##G##_i4r(const RadArgs* a, RadStream s) {         \
+    return prefill_rot<G, 4>(a, s);                                                             \
+}                                                                                               \
+extern "C" int r3d_rad_attn_prefill_h256_gqa##G##_i6r(const RadArgs* a, RadStream s) {         \
+    return prefill_rot<G, 6>(a, s);                                                             \
 }
-extern "C" int64_t r3d_rad_attn_prefill_h256_gqa6_i6r_scratch(const RadArgs* a) {
-    return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>(a, 388);
-}
-extern "C" int r3d_rad_attn_prefill_h256_gqa6_i4r(const RadArgs* a, RadStream s) {
-    return prefill_rot<4>(a, s);
-}
-extern "C" int r3d_rad_attn_prefill_h256_gqa6_i6r(const RadArgs* a, RadStream s) {
-    return prefill_rot<6>(a, s);
-}
+P_ROT_ENTRIES(4)
+P_ROT_ENTRIES(6)
+P_ROT_ENTRIES(8)
+#undef P_ROT_ENTRIES
 
 /* The bf16 cache: a token's row is 2 * 256 = 512 elements (fill_paged's default). KVP 1 is
  * libhalo's halo_rad_attn_prefill_h256_bf16. */

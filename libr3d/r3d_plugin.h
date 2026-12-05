@@ -408,6 +408,30 @@ int     r3d_rad_attn_prefill_h256_gqa6_i4r        (const RadArgs* a, RadStream s
 int64_t r3d_rad_attn_prefill_h256_gqa6_i4r_scratch(const RadArgs* a);
 int     r3d_rad_attn_prefill_h256_gqa6_i6r        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_prefill_h256_gqa6_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa4_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa4_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa4_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa4_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa4_i4r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa4_i4r_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa4_i6r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa4_i6r_scratch (const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa4_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa4_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa4_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa4_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa8_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_h256_gqa8_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h256_gqa8_i6r_scratch(const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_i4r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i4r_scratch (const RadArgs* a);
+int     r3d_rad_attn_decode_ghq_h256_gqa8_i6r         (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_ghq_h256_gqa8_i6r_scratch (const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_i4r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_i4r_scratch(const RadArgs* a);
+int     r3d_rad_attn_prefill_h256_gqa8_i6r        (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_prefill_h256_gqa8_i6r_scratch(const RadArgs* a);
 
 /* ...over a tree verify (attn_paged_tree): the ninth operand is spec_parent, causal only. */
 int     r3d_rad_attn_tree_decode_h256_i8        (const RadArgs* a, RadStream s);

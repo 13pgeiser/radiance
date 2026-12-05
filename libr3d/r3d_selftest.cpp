@@ -6979,7 +6979,7 @@ static void check_attn_decode_h256_i8() {
  * (a) kv_store_i4r / _i6r against the host codec: every byte of every written row equal to
  * rad_kvr_put's on the same bf16 inputs (the sign table, the transform's order, the scale search,
  * the nibble and high-pair packing), every other byte untouched; head_dim 64, 128, 256, a pad slot
- * and one past the cache. (b) attn_decode / attn_prefill h256 gqa6 bs4 over a cache the codec
+ * and one past the cache. (b) attn_decode / attn_prefill h256 gqa4/6/8 bs4 over a cache the codec
  * wrote, against a host mirror in double that reads K and V back through rad_kvr_get (the model's
  * basis): the query's rotation and the output's un-rotation are the kernels' own. Contexts 100 and
  * 2500 (one and several split-KV segments). K carries a few large channels, the case the rotation
@@ -7253,7 +7253,7 @@ static void check_kv_i4r() {
     if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
     /* `ghq`: the gated row on the same inputs plus a gate, against the plain row then
      * gate_had_quant_i8g over its out; every output byte must agree. */
-    struct CaseR { const char* row; int bits; long long q_len; const char* ghq = nullptr; };
+    struct CaseR { const char* row; int bits; long long q_len; const char* ghq = nullptr; long long gqa = 6; };
     static const CaseR cases[] = {
         { "attn_decode_h256_gqa6_bs4_i4r", 4, 1, "attn_decode_ghq_h256_gqa6_bs4_i4r" },
         { "attn_decode_h256_gqa6_bs4_i4r", 4, 4, "attn_decode_ghq_h256_gqa6_bs4_i4r" },
@@ -7266,6 +7266,16 @@ static void check_kv_i4r() {
         { "attn_prefill_h256_gqa6_bs4_i4r", 4, 70 },
         { "attn_prefill_h256_gqa6_bs4_i6r", 6, 12 }, { "attn_prefill_h256_gqa6_bs4_i6r", 6, 33 },
         { "attn_prefill_h256_gqa6_bs4_i6r", 6, 70 },
+        /* gqa 4 and 8 (libr4d's rotated gqa4 / gqa8 rows; Qwen4-35B-A3B is 8): the widest verify
+         * each takes, and a prefill each side of the tile's position count. */
+        { "attn_decode_h256_gqa4_bs4_i4r", 4, 1, "attn_decode_ghq_h256_gqa4_bs4_i4r", 4 },
+        { "attn_decode_h256_gqa4_bs4_i6r", 6, 16, "attn_decode_ghq_h256_gqa4_bs4_i6r", 4 },
+        { "attn_decode_h256_gqa8_bs4_i4r", 4, 1, "attn_decode_ghq_h256_gqa8_bs4_i4r", 8 },
+        { "attn_decode_h256_gqa8_bs4_i6r", 6, 1, "attn_decode_ghq_h256_gqa8_bs4_i6r", 8 },
+        { "attn_decode_h256_gqa8_bs4_i6r", 6, 8, "attn_decode_ghq_h256_gqa8_bs4_i6r", 8 },
+        { "attn_prefill_h256_gqa4_bs4_i4r", 4, 12, nullptr, 4 }, { "attn_prefill_h256_gqa4_bs4_i6r", 6, 33, nullptr, 4 },
+        { "attn_prefill_h256_gqa8_bs4_i4r", 4, 12, nullptr, 8 }, { "attn_prefill_h256_gqa8_bs4_i6r", 6, 33, nullptr, 8 },
+        { "attn_prefill_h256_gqa8_bs4_i6r", 6, 70, nullptr, 8 },
     };
     for (const CaseR& cs : cases) {
         const RadKernelInfo* k = nullptr;
@@ -7280,7 +7290,7 @@ static void check_kv_i4r() {
         }
         const int bits = cs.bits;
         const char* dts = bits == 6 ? "i6r" : "i4r";
-        const long long hd = 256, gqa = 6, nkv = 2, nh = nkv * gqa, bs = 4, ql = cs.q_len,
+        const long long hd = 256, gqa = cs.gqa, nkv = 2, nh = nkv * gqa, bs = 4, ql = cs.q_len,
                         row = rad_kvr_row_bytes(hd, bits);
         const float scale = 1.0f / std::sqrt((float)hd);
         for (const long long ctx : { 100LL, 2500LL }) {
@@ -7346,7 +7356,8 @@ static void check_kv_i4r() {
             RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
             const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
             std::snprintf(what, sizeof(what), "%s, q_len %lld, context %lld%s%s", cs.row, ql, ctx,
-                          bytes > 0 ? ", split-KV" : "", ctx > 100 ? ", chained" : "");
+                          bytes > 0 ? ", split-KV" : "",
+                          ctx > 100 && std::strstr(cs.row, "decode") ? ", chained" : "");
             if (bytes < 0 || (bytes == 0 && std::strncmp(cs.row, "attn_prefill_", 13))) {
                 fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
                 continue;

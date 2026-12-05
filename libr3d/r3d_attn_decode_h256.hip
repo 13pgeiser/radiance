@@ -1569,28 +1569,35 @@ extern "C" int r3d_rad_attn_decode_h256_i8(const RadArgs* a, RadStream s) {
 #define A_BS4          4
 #define A_I4R_ROW    260   /* 256 + 4 */
 #define A_I6R_ROW    388   /* 1.5 * 256 + 4 */
-template <int BITS>
+/* The same body serves gqa 4 and 8 (libr4d's rotated gqa4 / gqa8 rows, Qwen4-35B-A3B's 8 over 1
+ * on QSA pages): the rotation is per head, so only the head grouping changes. */
+template <int GQA, int BITS>
 static int decode_rot(const RadArgs* a, RadStream s) {
     if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
     HaloArgs r;
-    const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT>(
+    const int rc = decode_common<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT>(
         a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW);
     if (rc != RAD_OK) return rc;
-    return decode_launch<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
+    return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
         &r, (hipStream_t)s);
 }
-extern "C" int64_t r3d_rad_attn_decode_h256_gqa6_i4r_scratch(const RadArgs* a) {
-    return decode_scratch<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT>(a, A_I4R_ROW);
+#define A_ROT_ENTRIES(G)                                                                        \
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(const RadArgs* a) {           \
+    return decode_scratch<A_HEAD_DIM, G, A_BS4, R3DH_D_OPT>(a, A_I4R_ROW);                      \
+}                                                                                               \
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(const RadArgs* a) {           \
+    return decode_scratch<A_HEAD_DIM, G, A_BS4, R3DH_D_OPT>(a, A_I6R_ROW);                      \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_h256_gqa##G##_i4r(const RadArgs* a, RadStream s) {          \
+    return decode_rot<G, 4>(a, s);                                                              \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_h256_gqa##G##_i6r(const RadArgs* a, RadStream s) {          \
+    return decode_rot<G, 6>(a, s);                                                              \
 }
-extern "C" int64_t r3d_rad_attn_decode_h256_gqa6_i6r_scratch(const RadArgs* a) {
-    return decode_scratch<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT>(a, A_I6R_ROW);
-}
-extern "C" int r3d_rad_attn_decode_h256_gqa6_i4r(const RadArgs* a, RadStream s) {
-    return decode_rot<4>(a, s);
-}
-extern "C" int r3d_rad_attn_decode_h256_gqa6_i6r(const RadArgs* a, RadStream s) {
-    return decode_rot<6>(a, s);
-}
+A_ROT_ENTRIES(4)
+A_ROT_ENTRIES(6)
+A_ROT_ENTRIES(8)
+#undef A_ROT_ENTRIES
 
 /* The bf16 cache: a token's row is 2 * 256 = 512 elements, decode_common's default (row 0).
  * KVP 1 is libhalo's halo_attn_decode_h256_gqa6_bf16kv. */
@@ -1788,31 +1795,36 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs* a, RadStream 
 /* attn_paged_gate_had_quant over the rotated caches at h256 / gqa 6 / 4-token pages: the rotated
  * decode above, its merge un-rotating each row and then finishing it with the gate and
  * gate_had_quant_i8g's codes, as the i8 ghq rows do. */
-template <int BITS>
+template <int GQA, int BITS>
 static int decode_ghq_rot(const RadArgs* a, RadStream s) {
     if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
     HaloArgs r;
-    const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT>(
+    const int rc = decode_common<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT>(
         a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW);
     if (rc != RAD_OK) return rc;
     HaloGateQuant gq{};
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
-    return decode_launch<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
+    return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
         &r, (hipStream_t)s, &gq);
 }
-extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i4r_scratch(const RadArgs* a) {
-    return r3d_rad_attn_decode_h256_gqa6_i4r_scratch(a);
+#define A_GHQ_ROT_ENTRIES(G)                                                                    \
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i4r_scratch(const RadArgs* a) {       \
+    return r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(a);                                    \
+}                                                                                               \
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i6r_scratch(const RadArgs* a) {       \
+    return r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(a);                                    \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa##G##_i4r(const RadArgs* a, RadStream s) {      \
+    return decode_ghq_rot<G, 4>(a, s);                                                          \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa##G##_i6r(const RadArgs* a, RadStream s) {      \
+    return decode_ghq_rot<G, 6>(a, s);                                                          \
 }
-extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i6r_scratch(const RadArgs* a) {
-    return r3d_rad_attn_decode_h256_gqa6_i6r_scratch(a);
-}
-extern "C" int r3d_rad_attn_decode_ghq_h256_gqa6_i4r(const RadArgs* a, RadStream s) {
-    return decode_ghq_rot<4>(a, s);
-}
-extern "C" int r3d_rad_attn_decode_ghq_h256_gqa6_i6r(const RadArgs* a, RadStream s) {
-    return decode_ghq_rot<6>(a, s);
-}
+A_GHQ_ROT_ENTRIES(4)
+A_GHQ_ROT_ENTRIES(6)
+A_GHQ_ROT_ENTRIES(8)
+#undef A_GHQ_ROT_ENTRIES
 
 /* ---- Gemma 4's sliding-window layers: head_dim 256, 2 queries per KV head, paged block 16, window a launch
  * argument (0 = full attention), q_len * gqa <= 64 (q_len <= 32). WIN = 1 picks the windowed split law and
