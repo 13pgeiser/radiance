@@ -1036,6 +1036,20 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
 
     halo_u32x4 rc[PFD][LPT];
     float rsv[PFD][SPT];
+    /* PREB: bf16 rows read in place, one column tile a wave (32 waves): the wave's whole tile of
+     * W_up (LR / 16 fragments) is loaded before d is formed, as the E4M3 form stages its first
+     * quarters, so the weight stream starts with the launch rather than after the prologue. */
+    constexpr bool PREB = PLANE && BF && DSUM && TPW == 1;
+    halo_u32x4 pb[PREB ? LR / 16 : 1][2];
+    if constexpr (PREB) {
+        const int R = wave * 16 + col;
+        const uint16_t* ur = Up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * LR;
+#pragma unroll
+        for (int kk = 0; kk < LR / 16; ++kk) {
+            pb[kk][0] = ((const halo_u32x4*)(ur + kk * 16))[0];
+            pb[kk][1] = ((const halo_u32x4*)(ur + kk * 16))[1];
+        }
+    }
     if constexpr (!PLANE) {
 #pragma unroll
         for (int f = 0; f < PFD; ++f)
@@ -1052,14 +1066,36 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
             uint32_t w0 = 0u, w1 = 0u;
             if (m < rows) {
                 const float* pp = P + (long)m * pw + jj;
-                float4 t[kHcfDecS];
-#pragma unroll
-                for (int s = 0; s < kHcfDecS; ++s)
-                    t[s] = s < ns ? *(const float4*)(pp + (long)s * pslice) : make_float4(0.f, 0.f, 0.f, 0.f);
+                /* Under PREB, keep the slice loop rolled in chunks of 4 so the wave stays under
+                 * 192 VGPRs at 1024 threads (no scratch spill beside pb[LR/16][2]); summation
+                 * order is unchanged. */
                 float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                if constexpr (PREB) {
+#pragma unroll 1
+                    for (int s0 = 0; s0 < ns; s0 += 4) {
+                        float4 t[4];
 #pragma unroll
-                for (int s = 0; s < kHcfDecS; ++s)
-                    if (s < ns) { v[0] += t[s].x; v[1] += t[s].y; v[2] += t[s].z; v[3] += t[s].w; }
+                        for (int k = 0; k < 4; ++k) {
+                            const int s = s0 + k;
+                            t[k] = s < ns ? *(const float4*)(pp + (long)s * pslice)
+                                          : make_float4(0.f, 0.f, 0.f, 0.f);
+                        }
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            if (s0 + k < ns) {
+                                v[0] += t[k].x; v[1] += t[k].y; v[2] += t[k].z; v[3] += t[k].w;
+                            }
+                    }
+                } else {
+                    float4 t[kHcfDecS];
+#pragma unroll
+                    for (int s = 0; s < kHcfDecS; ++s)
+                        t[s] = s < ns ? *(const float4*)(pp + (long)s * pslice)
+                                      : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                    for (int s = 0; s < kHcfDecS; ++s)
+                        if (s < ns) { v[0] += t[s].x; v[1] += t[s].y; v[2] += t[s].z; v[3] += t[s].w; }
+                }
                 uint32_t dv[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -1086,6 +1122,26 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
     for (int rt = 0; rt < RT; ++rt)
 #pragma unroll
         for (int i = 0; i < TPW; ++i) acc[rt][i] = (v8f)(0.0f);
+    if constexpr (PREB) {
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < LR / 16; ++kk) {
+            frag_t a[RT];
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                const uint16_t* ap = dA + (rt * 16 + col) * dp + kk * 16;
+                union { uint4 w[2]; frag_t f; } u;
+                u.w[0] = ((const uint4*)ap)[0];
+                u.w[1] = ((const uint4*)ap)[1];
+                a[rt] = u.f;
+            }
+            union { halo_u32x4 w[2]; frag_t f; } b;
+            b.w[0] = pb[kk][0];
+            b.w[1] = pb[kk][1];
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) acc[rt][0] = halo::mma(a[rt], b.f, acc[rt][0]);
+        }
+    } else
     if constexpr (PLANE) {
         /* The weights' fragments straight from the f16 plane (hcf_plane_kernel's), in L2: rows
          * of the group's tiles, sixteen k a load pair, the WMMAs chained with no scale. */
@@ -1533,13 +1589,17 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     const size_t smem = std::max(stage, (size_t)((BF ? 16 : BM) * hc * 128 * 2));
     const dim3 ugrid((unsigned)((rows + BM - 1) / BM), (unsigned)(n / 128));
     if (BF && dec1) {
-        /* d summed from the partials in the kernel, as below, over W_up's rows in place. */
+        /* d summed from the partials in the kernel, as below, over W_up's rows in place. At
+         * lowrank 256, 32 waves, each loading its whole tile of W_up before d (the kernel's PREB:
+         * 24.4 against 36.1 us at Qwen4-35B-A3B's shape); at 320 that tile (160 VGPRs) does not
+         * fit a 1024-thread block's registers and 16 waves stream it (40 against 43 us). */
+        constexpr int UNW = LR <= 256 ? 32 : 16;
         if (chain)
-            hcf_upmix_kernel<1, 4, LR, true, 16, true, r4dchain, true><<<ugrid, 512, smem, st>>>(
+            hcf_upmix_kernel<1, 4, LR, true, UNW, true, r4dchain, true><<<ugrid, UNW * 32, smem, st>>>(
                 nullptr, P, pslice, pw, S, upp, uld, Upl, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp,
                 qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
         else
-            hcf_upmix_kernel<1, 4, LR, true, 16, true, HaloUnchained, true><<<ugrid, 512, smem, st>>>(
+            hcf_upmix_kernel<1, 4, LR, true, UNW, true, HaloUnchained, true><<<ugrid, UNW * 32, smem, st>>>(
                 nullptr, P, pslice, pw, S, upp, uld, Upl, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp,
                 qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
         return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
