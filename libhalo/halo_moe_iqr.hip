@@ -158,7 +158,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A = ab[0], Bc = ab[1];
+    const uint32_t A = ldg_dw(ab), Bc = ldg_dw(ab + 1);
     float acc[NR][16], fsum[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -167,22 +167,30 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
     }
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
+    /* A tile of one wave (KW 1) reads its units from its own offset round: at the tile pitch, a
+     * power of two (Qwen4-35B-A3B's down: four 1 KiB units, 4 KiB a tile), every wave in flight
+     * otherwise asks for the same offset and the reads camp on a few channels (a cold layer's
+     * down: 52 against 44 us; a plain read of the pattern, 32 against 24). */
+    const uint32_t rot = KW == 1u ? rt % c.nkb : 0u;
+    auto kx = [&](uint32_t k) { const uint32_t r = k + rot; return r >= c.nkb ? r - c.nkb : r; };
+    typename D::Raw cur = D::fetch(c, rt, kx(kph), lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m)
-        xc[m] = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
-    for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+        xc[m] = kph < c.nkb ? ldg_dw((const uint32_t*)(xrow[m] + kx(kph) * kBlock + 4u * lane)) : 0u;
+    for (uint32_t kq = kph; kq < c.nkb; kq += KW) {
+        const uint32_t kb = kx(kq);
+        if (kq + KW < c.nkb) {
+            const uint32_t kn = kx(kq + KW);
+            nxt = D::fetch(c, rt, kn, lane, true);
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m)
-                xn[m] = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
+                xn[m] = ldg_dw((const uint32_t*)(xrow[m] + kn * kBlock + 4u * lane));
         }
         uint32_t xs[NR][4];
         float s[NR];
         int b0[NR];
-        const float fb = cf[kb];
+        const float fb = ldg_dw(cf + kb);
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
 #pragma unroll
@@ -413,6 +421,8 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         float v[kDotRows];
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
+        /* the rows' scale asked for ahead of the run, not a round trip after it */
+        const float rsq = pad ? 0.0f : row_scale<F>(c, row0 + red16_row(lane));
         if (!pad) {
             if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
             else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
@@ -430,7 +440,7 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         const uint32_t m = lane >> 4, q = red16_row(lane);
         if (m < nrows)
             Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
-                f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+                f32_to_bf16(!pad && dok[m] ? o * rsq : 0.0f);
         return;
     }
 
