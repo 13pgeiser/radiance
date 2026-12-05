@@ -281,19 +281,41 @@ struct FakeKV : IKVManager {
             if (geom.g[i].paged && rows_for((int)i, n) > total[i]) return false;
         return true;
     }
+    bool model_window_seq_cap = false;
+    int64_t step_max_tok = 0;
+    bool can_grow_group(uint64_t id, int32_t g, int64_t n) const override {
+        auto it = seqs.find(id);
+        if (it == seqs.end()) return false;
+        if (g < 0 || (size_t)g >= gs.size()) return true;
+        const Seq& q = it->second;
+        if (n <= q.n) return true;
+        const KVGeom::G& e = geom.g[(size_t)g];
+        if (e.paged) {
+            int64_t want = 0;
+            if (model_window_seq_cap && e.kind == RAD_KV_WINDOW && e.window > 0) {
+                const int64_t first = first_block_pos(id, g) / e.block_size;
+                want = (n + e.block_size - 1) / e.block_size - first;
+                const int64_t wb = (e.window + e.block_size - 1) / e.block_size + 1;
+                const int64_t sb = step_max_tok > 0
+                    ? (step_max_tok + e.block_size - 1) / e.block_size : 0;
+                const int64_t cap = wb + sb + 1;
+                if (want > cap) want = cap;
+            } else {
+                want = rows_for(g, n);
+            }
+            const int64_t need = want - (int64_t)q.blocks[(size_t)g].size();
+            if (need > 0 && need > (int64_t)freelist[(size_t)g].size()) return false;
+        } else if (q.state[(size_t)g] < 0 && state_free[(size_t)g].empty()) {
+            return false;
+        }
+        return true;
+    }
     bool can_grow(uint64_t id, int64_t n) const override {
         auto it = seqs.find(id);
         if (it == seqs.end()) return false;
-        const Seq& q = it->second;
-        if (n <= q.n) return true;
-        for (size_t i = 0; i < gs.size(); ++i) {
-            if (geom.g[i].paged) {
-                int64_t need = rows_for((int)i, n) - (int64_t)q.blocks[i].size();
-                if (need > 0 && need > (int64_t)freelist[i].size()) return false;
-            } else if (!geom.g[i].paged && q.state[i] < 0 && state_free[i].empty()) {
-                return false;
-            }
-        }
+        if (n <= it->second.n) return true;
+        for (size_t i = 0; i < gs.size(); ++i)
+            if (!can_grow_group(id, (int32_t)i, n)) return false;
         return true;
     }
     /* IKVManager::release_idle_states. A test leaks a slot by clearing state_free; the next idle
@@ -464,6 +486,33 @@ struct FakePC : IPrefixCache {
     }
 
     mutable int64_t lookups = 0;
+    /* Optional per-request prefix-hit override for cache-aware admission tests. */
+    std::function<int32_t(const Request&)> probe_fn;
+    std::function<int64_t(const Request&, int32_t)> probe_unshared_fn;
+    uint64_t gen = 0;
+    int64_t  probe_blocks_per_call = 1;
+    bool     probe_truncate_if_lt = false;
+    int32_t probe_hit(const Request& r, int64_t max_blocks,
+                      int64_t* hashed_out,
+                      bool* truncated,
+                      int64_t* unshared_hit_out) const override {
+        const int32_t h = probe_fn ? probe_fn(r) : attn;
+        const int64_t blk = probe_blocks_per_call > 0 ? probe_blocks_per_call : 1;
+        if (max_blocks > 0 && probe_truncate_if_lt && h > 0 && blk > max_blocks) {
+            const int32_t trunc_h = (int32_t)std::min<int64_t>(h, max_blocks * 16);
+            if (hashed_out) *hashed_out = max_blocks;
+            if (truncated) *truncated = true;
+            if (unshared_hit_out)
+                *unshared_hit_out = probe_unshared_fn ? probe_unshared_fn(r, trunc_h) : trunc_h;
+            return trunc_h;
+        }
+        if (hashed_out) *hashed_out = h > 0 ? blk : 1;
+        if (truncated) *truncated = false;
+        if (unshared_hit_out)
+            *unshared_hit_out = probe_unshared_fn ? probe_unshared_fn(r, h) : h;
+        return h;
+    }
+    uint64_t cache_generation() const override { return gen; }
     /* Lookups that only probe (no blocks asked for) and carried a cap: the preempted-prefill gate's
      * credit under a drafter refill. */
     mutable int64_t capped_probes = 0;

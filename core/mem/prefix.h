@@ -284,6 +284,26 @@ public:
                     std::vector<std::vector<int32_t>>* blocks_out = nullptr,
                     const HitCap* cap = nullptr, uint64_t session = 0) const;
 
+    /* Side-effect-free prefix hit probe for cache-aware admission ordering: returns reusable
+     * tokens (clamped to the deepest linear checkpoint when recurrent state is cached) without
+     * mutating LRU order, statistics, or checkpoint ownership, and with zero heap allocations.
+     * `max_blocks > 0` caps the number of blocks hashed (setting `*truncated = true` when stopped
+     * early on a continuing hit); `*hashed_out` receives the number of blocks hashed;
+     * `*unshared_hit_out` receives the subset of the returned reusable tokens currently held
+     * unshared by the prefix cache (refcount == 1, so adopting them removes them from
+     * `unshared_tokens()`). */
+    int32_t probe_hit_tokens(const std::vector<int32_t>& tokens,
+                             const std::vector<MMContentKey>& mm,
+                             int64_t max_blocks = 0,
+                             int64_t* hashed_out = nullptr,
+                             bool* truncated = nullptr,
+                             int64_t* unshared_hit_out = nullptr) const;
+    /* Monotonic removal/invalidation generation counter bumped whenever cached blocks or
+     * checkpoints are evicted, trimmed, dropped, expired, retired, released, or cleared.
+     * Additive inserts/rebinds/commits do not bump this counter because they cannot shorten any
+     * previously probed prefix hit, keeping memoized probe hits safe lower bounds under load. */
+    uint64_t cache_generation() const { return gen_; }
+
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
     int insert(uint64_t session,
@@ -599,6 +619,7 @@ private:
         return std::find(reserved_.begin(), reserved_.end(), h) != reserved_.end();
     }
     mutable uint64_t clock_ = 0;
+    uint64_t         gen_   = 1;
     std::unique_ptr<CheckpointPolicy> policy_;
     int64_t drafter_floor_ = 0;
     mutable Stats stats_;

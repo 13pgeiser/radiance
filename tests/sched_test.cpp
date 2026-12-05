@@ -10938,3 +10938,1034 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
 }
+
+TEST(cache_aware_admission_protects_warm_prefix_and_respects_priority_and_threshold) {
+    /* 1. Below threshold: strict FIFO preserved, zero probes performed. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/256, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 2;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        /* Hold 1 slot busy with 16 tokens (1/100 = 1% util < 70%). */
+        const uint64_t busy = f.submit(16, 16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(5);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        /* Queue cold then warm while util is low (< 70%), cap at 1 new admission (max_in_flight=2). */
+        const uint64_t cold = f.submit(32, 4);
+        const uint64_t warm = f.submit(32, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm ? 16 : 0; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, 0);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 0);
+        f.commit_plain(5);
+        (void)busy;
+    }
+
+    /* 2. Above threshold (>= 70% KV util): warm request queued behind cold request at same
+     *    priority is admitted first, protecting its cached prefix from cold eviction. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        /* Seed 4 blocks (64 tokens) in prefix cache + run 1 holder consuming 11 blocks = 15/20 = 75% util. */
+        f.pc.seed(64);
+        const uint64_t holder = f.submit(176, 16);
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t cold = f.submit(80, 4);
+        const uint64_t warm = f.submit(80, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm ? 64 : 0; };
+        f.pc.attn = 64;
+        f.pc.lin  = 64;
+        f.pc.src  = 1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+        CHECK_EQ(f.sch.find(warm)->n_cached, 64);
+        CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, 0);
+        CHECK(f.sch.metrics().cache_aware_probes >= 2);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+        f.commit_plain(7);
+        (void)holder;
+    }
+
+    /* 3. Cross-priority invariant: a warm lower-priority request NEVER bypasses a cold
+     *    higher-priority request, even above threshold. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(192, 16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t hi_cold = f.submit(32, 4, /*prio=*/10);
+        const uint64_t lo_warm = f.submit(32, 4, /*prio=*/0);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == lo_warm ? 16 : 0; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(hi_cold)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(lo_warm)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 0);
+        f.commit_plain(7);
+        (void)holder;
+    }
+}
+
+TEST(cache_aware_admission_never_starves_cold_waiters) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+    f.cfg.max_seqs = 4;
+    f.cfg.prefix_cache = true;
+    f.cfg.cache_aware_window = 8;
+    f.cfg.cache_aware_threshold = 0.50;
+    f.cfg.cache_aware_max_skips = 2;
+    CHECK_OK(f.start());
+
+    const uint64_t holder = f.submit(192, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(9);
+    CHECK_OK(f.sch.set_max_in_flight(2));
+
+    f.pc.seed(16);
+    f.pc.lin = 16;
+    f.pc.src = 1;
+    const uint64_t cold = f.submit(32, 1);
+    const uint64_t w1   = f.submit(32, 1);
+    const uint64_t w2   = f.submit(32, 1);
+    const uint64_t w3   = f.submit(32, 1);
+    f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == cold ? 0 : 16; };
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+    f.commit_plain(9);
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w2)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().cache_aware_reorders, 2);
+    f.commit_plain(9);
+
+    /* Step 3: cold hit cache_aware_max_skips (2) -> pinned to strict FIFO front. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(w3)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().cache_aware_reorders, 2);
+    f.commit_plain(9);
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w3)->state, (int)ReqState::Running);
+    f.commit_plain(9);
+    (void)holder;
+}
+
+TEST(cache_aware_admission_falls_back_to_fifo_when_promoted_warm_cannot_fit) {
+    for (int gate = 0; gate < 2; ++gate) {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = (gate != 0);
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.50;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(224, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        const uint64_t cold_a = f.submit(32, 4);
+        const uint64_t warm_b = f.submit(160, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 16 : 0; };
+        f.pc.attn = 16;
+        f.pc.lin  = 16;
+        f.pc.src  = 1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+        (void)holder;
+    }
+}
+
+TEST(cache_aware_admission_skips_probes_when_full_and_does_not_allocate) {
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 2;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 8;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        const uint64_t h1 = f.submit(192, 32);
+        const uint64_t h2 = f.submit(16, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_EQ(f.sch.metrics().running, 2);
+
+        const uint64_t w1 = f.submit(32, 4);
+        const uint64_t w2 = f.submit(32, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == w2 ? 16 : 0; };
+
+        for (int step = 0; step < 5; ++step) {
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(7);
+        }
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, 0);
+        (void)h1; (void)h2; (void)w1;
+    }
+
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 8;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(240, 32);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        const uint64_t c1 = f.submit(80, 4);
+        const uint64_t c2 = f.submit(80, 4);
+        const uint64_t w1 = f.submit(80, 4);
+        const uint64_t w2 = f.submit(80, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            if (r.id == w2) return 32;
+            if (r.id == w1) return 16;
+            return 0;
+        };
+        f.pc.committed.reserve(64);
+        f.pc.holds.reserve(64);
+        f.pc.releases.reserve(64);
+        f.pc.restores.reserve(64);
+        f.pc.restores_whole.reserve(64);
+
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        const int64_t probes_before = f.sch.metrics().cache_aware_probes;
+
+        g_allocs = 0;
+        g_counting = true;
+        const RadBatch* b = f.sch.step();
+        g_counting = false;
+
+        REQUIRE(b != nullptr);
+        CHECK(f.sch.metrics().cache_aware_probes >= probes_before + 4);
+        CHECK_EQ(g_allocs, 0L);
+        (void)holder; (void)c1; (void)c2; (void)w1;
+    }
+}
+
+TEST(cache_aware_promoted_failure_releases_pure_attention_blocks_and_holds) {
+    /* Part A: promoted warm B fails room_wait_ and releases pure-attention adoption & hold. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.50;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(192, 32);
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        f.pc.seed(64);
+        f.pc.held = 128; /* 64 warm_b own + 64 other unshared so warm_b passes can_plausibly_fit */
+
+        const uint64_t cold_a  = f.submit(16, 4);
+        const uint64_t cold_a2 = f.submit(80, 4);
+        const uint64_t warm_b  = f.submit(128, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 64 : 0; };
+        f.pc.attn = 64;
+        f.pc.lin  = 0;
+        f.pc.src  = -1;
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(cold_a2)->state, (int)ReqState::Waiting);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.find(warm_b)->n_computed, 0);
+        CHECK_EQ(f.sch.find(warm_b)->n_cached, 0);
+        CHECK(!f.kv.has_sequence(warm_b));
+        CHECK(std::find(f.pc.releases.begin(), f.pc.releases.end(), warm_b) != f.pc.releases.end());
+        f.commit_plain(7);
+        (void)holder;
+    }
+
+    /* Part B: Rising-hit 3-element window [O(0), E(64), Y(96)] -> [Y, E, O] on pure-attention
+     * with prefill_room_gate: Y admits, middle entry E (orig_idx == k == 1, yet ahead of O!)
+     * adopts its 64-tok prefix and hits room_wait_. E MUST be classified as promoted and released
+     * so O is never blocked/failed. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.cfg.cache_aware_max_skips = 3;
+        CHECK_OK(f.start());
+
+        f.pc.seed(96);
+        f.pc.held = 192; /* 96 own + 96 other unshared so e_mid passes can_plausibly_fit before y_top takes blocks */
+        const uint64_t holder = f.submit(128, 16);
+        f.pc.attn = 0;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        const uint64_t o_old = f.submit(96, 4);
+        const uint64_t e_mid = f.submit(176, 4);
+        const uint64_t y_top = f.submit(96, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            if (r.id == y_top) return 96;
+            if (r.id == e_mid) return 64;
+            return 0;
+        };
+        f.pc.attn = 64;
+
+        const size_t rel_before = f.pc.releases.size();
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(y_top)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(e_mid)->state, (int)ReqState::Waiting);
+        CHECK_EQ((int)f.sch.find(o_old)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.find(e_mid)->n_computed, 0);
+        CHECK(!f.kv.has_sequence(e_mid));
+        bool released_e = false;
+        for (size_t i = rel_before; i < f.pc.releases.size(); ++i)
+            if (f.pc.releases[i] == e_mid) released_e = true;
+        CHECK(released_e);
+        f.commit_plain(7);
+        (void)holder;
+    }
+}
+
+TEST(cache_aware_window_does_not_tear_down_post_window_waiter) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.max_seqs = 6;
+    f.cfg.prefix_cache = true;
+    f.cfg.prefill_room_gate = true;
+    f.cfg.cache_aware_window = 2;
+    f.cfg.cache_aware_threshold = 0.50;
+    CHECK_OK(f.start());
+
+    const uint64_t holder = f.submit(112, 32);
+    f.pc.attn = 0;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(7);
+    f.pc.seed(64);
+
+    const uint64_t c1     = f.submit(16, 4);
+    const uint64_t w1     = f.submit(16, 4);
+    const uint64_t post_w = f.submit(160, 4);
+    f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == w1 ? 16 : 0; };
+    f.pc.attn = 64;
+    f.pc.lin  = 0;
+    f.pc.src  = -1;
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(w1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(c1)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(post_w)->state, (int)ReqState::Waiting);
+    CHECK(std::find(f.pc.holds.begin(), f.pc.holds.end(), post_w) != f.pc.holds.end());
+    CHECK(std::find(f.pc.releases.begin(), f.pc.releases.end(), post_w) == f.pc.releases.end());
+    CHECK_EQ(f.sch.find(post_w)->n_computed, 64);
+    f.commit_plain(7);
+    (void)holder;
+}
+
+TEST(cache_aware_window_uses_held_blocks_on_elastic_pool_and_handles_shared_prefix_runners) {
+    /* (A) Elastic/lending pool: 20/100 blocks held (20% real utilisation < 70% threshold), while
+     * 60 free blocks are lent (`unbacked = 60`, so `free_blocks` is only 20/100 -> naive
+     * `1 - free/total` would falsely read 80%). Window MUST stay OFF and keep strict FIFO. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/2048);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(304, 16); /* holds 20 blocks (20% of 100) */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        f.kv.unbacked = 60; /* 60 free blocks lent -> free_blocks() == 20, held_blocks() == 20 */
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t cold_a = f.submit(32, 4);
+        const uint64_t warm_b = f.submit(128, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 96 : 0; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 0);
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, 0);
+        f.commit_plain(7);
+        (void)holder;
+    }
+
+    /* (B) Shared-prefix concurrent runners: 2 runners share a 60-block system prompt plus 5
+     * private blocks each -> 70/100 physical blocks held (70% >= threshold, 30 free). Naive
+     * block_table sum would double-count the 60 shared blocks (132 > 100) and suppress promotion;
+     * mirroring fresh_prefill_can_fit() promotes warm_b cleanly! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        f.pc.seed(960); /* 60 shared prefix blocks */
+        f.pc.attn = 960;
+        f.pc.lin  = 960;
+        f.pc.src  = 1;
+        const uint64_t r1 = f.submit(1040, 16); /* adopts 60 shared + 5 private */
+        const uint64_t r2 = f.submit(1040, 16); /* adopts same 60 shared + 5 private */
+        for (int s = 0; s < 4 && (f.sch.find(r1)->n_computed < 1040 || f.sch.find(r2)->n_computed < 1040); ++s) {
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(7);
+        }
+        CHECK_EQ(f.kv.held_blocks(0), 70ll);
+        CHECK_EQ(f.kv.available_blocks(0), 30ll);
+        CHECK_OK(f.sch.set_max_in_flight(3));
+
+        const uint64_t cold_a = f.submit(128, 4);
+        const uint64_t warm_b = f.submit(1120, 4); /* 60 shared + 10 fresh <= 30 - 2 headroom */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 960 : 0; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+        f.commit_plain(7);
+        (void)r1;
+        (void)r2;
+    }
+
+    /* (C) Memoized probes survive unchanged cache_generation across steps and re-probe once
+     * cache_generation advances on eviction. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(240, 16); /* 15/20 = 75%, 5 blocks free */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        /* Both waiters need > 4 blocks so prefill_room_gate keeps them Waiting while admission
+         * runs apply_cache_aware_window() on each step. */
+        f.pc.gen = 1;
+        const uint64_t w1 = f.submit(128, 4);
+        const uint64_t w2 = f.submit(128, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == w2 ? 32 : 0; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        const int64_t probes_after_1 = f.sch.metrics().cache_aware_probes;
+        CHECK_EQ(probes_after_1, 2ll);
+
+        /* Second step at same generation: zero new probes! */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, probes_after_1);
+
+        /* Advance generation (simulating eviction): re-probes both waiters once. */
+        f.pc.gen = 2;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_EQ(f.sch.metrics().cache_aware_probes, probes_after_1 + 2);
+        (void)holder;
+        (void)w1;
+    }
+
+    /* (D) prefill_room_gate = false fallback (`as < 0`): promoted warm candidate fails
+     * ensure_admission (e.g., stale inflated probe hit) -> releases tentative attempt and falls
+     * back to FIFO in the same step so older small waiter admits immediately. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/32, /*max_tok=*/512, /*max_ctx=*/1024);
+        f.cfg.max_seqs = 3;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = false;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(240, 16); /* 15/20 = 75%, 5 blocks free */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const uint64_t small_a = f.submit(32, 4);  /* needs 2 blocks -> fits! */
+        const uint64_t big_b   = f.submit(240, 4); /* probe claims 208-tok hit (needs 3 <= 5-1=4 ->
+                                                    * passes can_plausibly_fit), but lookup misses (0)
+                                                    * -> ensure_admission fails with RAD_E_FULL and 0 evictions! */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == big_b ? 208 : 0; };
+        f.pc.attn = 0;
+        f.pc.lin  = 0;
+        f.pc.src  = -1;
+
+        const int64_t evicts_before = f.pc.evict_calls;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(small_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(big_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, evicts_before);
+        f.commit_plain(7);
+        (void)holder;
+    }
+
+    /* (E) Zero double-counting & zero wasted evictions (Opus P1 / Neon P1-2):
+     * Pool = 1000 blocks, runner holds 450, unshared prefix cache holds 450 (250 Warm_B +
+     * 200 Warm_C -> 900/1000 = 90%, available == 100). Warm_B needs 600 total -> 351 fresh,
+     * exceeding actual post-adopt headroom (100 + 200 - 1 = 299). Warm_B must NOT be promoted
+     * and must NOT evict Warm_C; Cold_A (40 blocks) admits cleanly with evict_calls == 0.
+     * Also verify that even if a promoted warm candidate slips past the probe gate (e.g. via
+     * stale/truncated probe), admit_one(..., promoted=true) performs 0 evictions before rolling
+     * back and falling back to Cold_A. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/1000, /*states=*/32, /*max_tok=*/16384, /*max_ctx=*/32768,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        const uint64_t runner = f.submit(7200, 16); /* 450 blocks */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+        /* Seed 450 unshared cached blocks (250 Warm_B + 200 Warm_C) -> 900 held, 100 free. */
+        f.pc.seed(450 * 16);
+        f.pc.held = 450 * 16;
+        CHECK_EQ(f.kv.held_blocks(0), 900ll);
+        CHECK_EQ(f.kv.available_blocks(0), 100ll);
+
+        const uint64_t cold_a = f.submit(624, 4);   /* 40 blocks -> fits in 100 free with 0 evictions */
+        const uint64_t warm_b = f.submit(9600, 4);  /* 600 blocks, 250 cached -> 351 fresh > 299 */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 250 * 16 : 0; };
+        f.pc.attn = 250 * 16;
+
+        const int64_t evicts_before = f.pc.evict_calls;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, evicts_before);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 0);
+        f.commit_plain(7);
+        (void)runner;
+    }
+
+    /* (E2) Even when a promoted candidate enters admit_one(promoted=true) under prefill_room_gate
+     * (e.g. probe claimed a larger hit than lookup actually adopted), promoted_reclaim_can_help()
+     * aborts BEFORE calling pc_->evict(), preserving unrelated prefix caches and falling back
+     * to Cold_A with evict_calls == 0. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        const uint64_t runner = f.submit(60 * 16 - 1, 16); /* 60 blocks */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+        f.pc.seed(15 * 16);       /* 15 unshared blocks -> 75/100 = 75%, 25 free */
+        f.pc.held = 15 * 16;
+
+        const uint64_t cold_a = f.submit(10 * 16, 4);  /* 11 blocks -> fits in 25 free */
+        const uint64_t warm_b = f.submit(50 * 16, 4);  /* 51 blocks total; probe claims 40-block hit
+                                                        * (11 fresh <= 25 - 1 -> promoted!), but
+                                                        * lookup adopts only 5 blocks -> needs 46 >
+                                                        * 25 + 15 - 1 = 39 -> 0 evictions! */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 40 * 16 : 0; };
+        f.pc.probe_unshared_fn = [](const Request&, int32_t) -> int64_t { return 0; };
+        f.pc.attn = 5 * 16;
+
+        const int64_t evicts_before = f.pc.evict_calls;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, evicts_before);
+        f.commit_plain(7);
+        (void)runner;
+    }
+
+    /* (F) Reduced-budget truncation on long warm prompts (> 1024 blocks, Neon P1-1):
+     * Cold_A at window front consumes 1 block (leaving 1023 < 1024). Warm_B has > 1024 cached
+     * blocks, so its probe truncates at 1023 blocks with a verified hit (16,368 tokens > 0).
+     * Warm_B MUST still be promoted ahead of Cold_A instead of being dropped from the window! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/3000, /*states=*/32, /*max_tok=*/32768, /*max_ctx=*/65536,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        const uint64_t holder = f.submit(1500 * 16 - 1, 16); /* 1500 blocks */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        f.pc.probe_blocks_per_call = 1200; /* > 1023 remaining budget -> truncates! */
+        f.pc.probe_truncate_if_lt  = true;
+        f.pc.seed(1200 * 16);              /* 1500 + 1200 = 2700/3000 = 90%, 300 free */
+        f.pc.attn = 1200 * 16;
+
+        const uint64_t cold_a = f.submit(64, 4);
+        const uint64_t warm_b = f.submit(1200 * 16 + 32, 4); /* 1200 cached + 3 fresh */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            return r.id == warm_b ? 1200 * 16 : 0;
+        };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.metrics().cache_aware_reorders, 1);
+        f.commit_plain(7);
+        (void)holder;
+    }
+
+    /* (G) Windowed hybrid (Neon P0-1):
+     *   (G1) When a window group has advanced first_block_pos > 0 and RAD_KV_FULL needs eviction
+     *        in ensure_admission (prefill_room_gate = false), promoted_reclaim_can_help() must
+     *        subtract first_block_pos so warm_b is NOT falsely aborted/failed on an idle engine.
+     *   (G2) When a non-cached RAD_KV_WINDOW group is saturated under prefill_room_gate = true,
+     *        promoted_reclaim_can_help() must return false with 0 wasted RAD_KV_FULL evictions. */
+    {
+        /* (G1) */
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = false;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.kv.snap = { 1 };
+        f.pc.groups = { 0 };
+        CHECK_OK(f.start());
+        CHECK_OK(f.sch.set_max_in_flight(1));
+
+        /* Window group 1 has only 8 free blocks left (92 held) and first_block_pos = 16*16 (16
+         * blocks below the window), so a 20-block prompt needs only 4 window blocks (<= 8 free),
+         * whereas ignoring first_block_pos would falsely demand 20 > 8 window blocks! FULL group 0
+         * has 98 blocks in cache (2 free) so warm_b needs eviction in ensure_admission. */
+        f.pc.seed(98 * 16);
+        f.pc.held = 98 * 16;
+        f.pc.attn = 16 * 16;
+        f.pc.lin  = 16 * 16;
+        f.pc.src  = 0;
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 50;
+        f.kv.first_pos[1] = 16 * 16;
+        std::vector<int32_t> held_win;
+        for (int i = 0; i < 92; ++i) held_win.push_back(f.kv.grab(1));
+
+        const uint64_t cold_a = f.submit(32, 4);
+        const uint64_t warm_b = f.submit(20 * 16, 4);
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 16 * 16 : 0; };
+        f.pc.probe_unshared_fn = [](const Request&, int32_t h) -> int64_t { return h; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+        for (int32_t blk : held_win) f.kv.release(1, blk);
+    }
+    {
+        /* (G2) Saturated non-cached RAD_KV_WINDOW group under prefill_room_gate = true:
+         * runner is decoding mid-block (needs 0 new window blocks) leaving only 1 free window
+         * block; cold_a (15 tokens -> 1 window block) fits cleanly with 0 evictions, while
+         * promoted warm_b needs >1 window blocks. promoted_reclaim_can_help() must return false
+         * with 0 wasted RAD_KV_FULL evictions, fall back to cold_a, and keep warm_b Waiting. */
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        f.kv.snap = { 1 };   /* window group 1 rides in checkpoint snapshot */
+        f.pc.groups = { 0 }; /* only FULL group 0 is prefix-cached */
+        CHECK_OK(f.start());
+
+        /* Runner uses 10 FULL blocks + 10 window blocks; after commit n_computed=161 (mid-block
+         * 11, so runner needs 0 extra window blocks for its next token). */
+        const uint64_t runner = f.submit(160, 16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        /* Seed 70 unshared FULL blocks (81/100 = 81% util, 19 free FULL blocks) and leave only
+         * 1 free block in window group 1. */
+        f.pc.seed(70 * 16);
+        f.pc.held = 70 * 16;
+        f.pc.attn = 16 * 16;
+        f.pc.lin  = 16 * 16;
+        f.pc.src  = 0;
+        std::vector<int32_t> held_win;
+        while (f.kv.available_blocks(1) > 1) held_win.push_back(f.kv.grab(1));
+
+        const uint64_t cold_a = f.submit(15, 4);      /* 16 tok -> 1 FULL + 1 window -> fits! */
+        const uint64_t warm_b = f.submit(20 * 16, 4); /* 16 cached FULL + 5 fresh FULL, but needs
+                                                       * >1 window blocks -> impossible! */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 16 * 16 : 0; };
+        f.pc.probe_unshared_fn = [](const Request&, int32_t h) -> int64_t { return h; };
+
+        const int64_t ev0 = f.pc.evict_calls;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, ev0);
+        f.commit_plain(7);
+        for (int32_t blk : held_win) f.kv.release(1, blk);
+        (void)runner;
+    }
+
+    /* (H) Idle-engine promoted fallback (Neon P0-2): when running_.empty() and promoted warm_b
+     * cannot fit (e.g. unbacked elastic cap holds available_blocks below warm_b's need while
+     * cold_a fits), admit_one(promoted=true) must NOT run idle drain() or fail warm_b; it must
+     * incur 0 evictions, keep warm_b Waiting, and admit cold_a in the same step. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+        CHECK_OK(f.sch.set_max_in_flight(1));
+
+        /* Seed 75 unshared cached blocks (75% util, 25 free) and mark 20 blocks unbacked so only
+         * 5 blocks are available without eviction, while can_ever_fit(50*16) is true. */
+        f.pc.seed(75 * 16);
+        f.pc.held = 10 * 16;   /* only 10 blocks reclaimable -> 5 + 10 = 15 max headroom */
+        f.kv.unbacked = 20;
+
+        const uint64_t cold_a = f.submit(4 * 16, 4);    /* needs 5 blocks -> fits in 5 available */
+        const uint64_t warm_b = f.submit(60 * 16, 4);   /* probe claims 50-block hit (11 fresh <=
+                                                         * 5+10 -> promoted!), lookup adopts only 5
+                                                         * blocks -> needs 56 > 15 -> impossible! */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 50 * 16 : 0; };
+        f.pc.probe_unshared_fn = [](const Request&, int32_t) -> int64_t { return 0; };
+        f.pc.attn = 5 * 16;
+
+        const int64_t ev0 = f.pc.evict_calls;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting); /* NOT Failed! */
+        CHECK_EQ(f.pc.evict_calls, ev0);                                  /* 0 wasted evictions! */
+        f.commit_plain(7);
+    }
+
+    /* (I) Shared-prefix probe_unshared_cached refresh across adopt() (Neon P1-1):
+     * Warm_B1 and Warm_B2 both share prefix P (40 blocks) beside unrelated cache C (30 blocks).
+     * Step 1 probes both at gen=1 (unshared=40) and admits Warm_B1 into 30 free blocks (leaving 9
+     * free; P refcount 1->2 so pc->held drops from 70 to 30 while cache_generation stays 1).
+     * Because adopt() bumps kv_ref_gen_, Step 2 re-probes Warm_B2 (seeing unshared=0) instead of
+     * using stale unshared=40 (which would falsely compute other_reclaimable = max(0, 30-40) = 0),
+     * so Warm_B2 evicts C and is promoted ahead of Cold_A! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        /* 70 cached blocks (first 40 = shared P, tail 30 = unrelated C) -> 70% util, 30 free. */
+        f.pc.seed(70 * 16);
+        f.pc.attn = 40 * 16;
+        f.pc.held = 70 * 16;
+        f.pc.gen  = 1;
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 30;
+
+        const uint64_t cold_a  = f.submit(5 * 16, 4);
+        const uint64_t warm_b1 = f.submit(60 * 16, 4); /* 40 cached + 21 fresh */
+        const uint64_t warm_b2 = f.submit(60 * 16, 4); /* 40 cached + 21 fresh */
+        bool p_shared = false;
+        f.pc.probe_fn = [&](const Request& r) -> int32_t {
+            return (r.id == warm_b1 || r.id == warm_b2) ? 40 * 16 : 0;
+        };
+        f.pc.probe_unshared_fn = [&](const Request& r, int32_t h) -> int64_t {
+            return (r.id == warm_b1 || r.id == warm_b2) ? (p_shared ? 0 : h) : 0;
+        };
+
+        /* Step 1: cap=1 so only Warm_B1 admits first; both B1 & B2 are probed at gen=1. */
+        CHECK_OK(f.sch.set_max_in_flight(1));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(warm_b1)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b2)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+
+        /* Warm_B1 now shares P (refcount == 2), so pc->held drops from 70 to 30 (only C) while
+         * cache_generation stays 1! Allow a 2nd runner. */
+        p_shared = true;
+        f.pc.held = 30 * 16;
+        CHECK_OK(f.sch.set_max_in_flight(2));
+
+        const int64_t probes_before = f.sch.metrics().cache_aware_probes;
+        REQUIRE(f.sch.step() != nullptr);
+        /* Warm_B2 MUST have been re-probed (kv_ref_gen_ bumped on B1's adopt) and promoted ahead
+         * of Cold_A! */
+        CHECK(f.sch.metrics().cache_aware_probes > probes_before);
+        CHECK_EQ((int)f.sch.find(warm_b2)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+    }
+
+    /* (J) Promoted 0-reuse fast-exit AND un-snapshotted drafter window rebasing (Neon P1-1):
+     *   (J1) When a promoted candidate's actual lookup yields reuse == 0 (e.g. cache miss or
+     *        seed_window failure), admit_one(promoted=true) exits immediately with 0 evictions
+     *        and falls back to FIFO even if it would otherwise fit cold!
+     *   (J2) An un-snapshotted drafter window group (`layers >= n_layers`, have==0, first_pos==0,
+     *        reuse=40 blocks >> window) must rebase first_block_pos inside
+     *        promoted_reclaim_can_help() and NOT false-reject promotion. */
+    {
+        /* (J1) */
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+        CHECK_OK(f.sch.set_max_in_flight(1));
+
+        f.pc.seed(75 * 16);
+        f.pc.held = 75 * 16;
+        const uint64_t cold_a = f.submit(5 * 16, 4);
+        const uint64_t warm_b = f.submit(10 * 16, 4); /* fits cold in 25 free, but probe hit vanished */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 8 * 16 : 0; };
+        f.pc.probe_unshared_fn = [](const Request&, int32_t h) -> int64_t { return h; };
+        f.pc.attn = 0;
+
+        const int64_t ev0 = f.pc.evict_calls;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, ev0);
+        f.commit_plain(7);
+    }
+    {
+        /* (J2) Un-snapshotted sliding-window drafter group (drafter=true, layer == n_layers):
+         * window=64 (wb=5), max_tok=256 (sb=16) -> window_seq_cap = 5 + 16 + 1 = 22 blocks.
+         * FULL group 0 has 95 cached blocks (5 free -> needs eviction for warm_b's 11 fresh
+         * blocks); drafter window group 1 has avail == 22 (exactly window_seq_cap) while warm_b's
+         * reuse is 40 blocks (> 22). can_grow_group() caps at window_seq_cap (22 <= 22), so
+         * warm_b is promoted and admitted. */
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/256, /*max_ctx=*/4096,
+                /*windowed=*/true, /*linear=*/false);
+        f.prog.kv_groups[1].drafter = true;
+        f.prog.kv_groups[1].layers = { (int32_t)f.prog.meta.n_layers };
+        f.prog.kv_groups[1].decl.window = 64;
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 100, 32);
+        f.kv.model_window_seq_cap = true;
+        f.kv.step_max_tok = f.cfg.max_tok;
+        f.pc.groups = { 0 };
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+        CHECK_OK(f.sch.set_max_in_flight(1));
+
+        f.pc.seed(95 * 16);
+        f.pc.held = 95 * 16;
+        f.pc.attn = 40 * 16;
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 50;
+        std::vector<int32_t> held_dw;
+        for (int i = 0; i < 78; ++i) held_dw.push_back(f.kv.grab(1)); /* 22 free == window_seq_cap */
+
+        const uint64_t cold_a = f.submit(4 * 16, 4);
+        const uint64_t warm_b = f.submit(50 * 16, 4); /* 40 cached + 10 fresh */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 40 * 16 : 0; };
+        f.pc.probe_unshared_fn = [](const Request&, int32_t h) -> int64_t { return h; };
+
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+        for (int32_t blk : held_dw) f.kv.release(1, blk);
+    }
+    {
+        /* (J3) Same un-snapshotted drafter window as (J2), but avail = 21 == window_seq_cap - 1:
+         * FULL group 0 is short, yet KVManager::can_grow() on the drafter window group will
+         * fail (22 > 21) regardless of how much FULL prefix cache is evicted.
+         * promoted_reclaim_can_help() delegates to can_grow_group(), sees the window shortfall,
+         * aborts with 0 evictions, and falls back to FIFO so cold_a (needs only 5 blocks) runs. */
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/256, /*max_ctx=*/4096,
+                /*windowed=*/true, /*linear=*/false);
+        f.prog.kv_groups[1].drafter = true;
+        f.prog.kv_groups[1].layers = { (int32_t)f.prog.meta.n_layers };
+        f.prog.kv_groups[1].decl.window = 64;
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 100, 32);
+        f.kv.model_window_seq_cap = true;
+        f.kv.step_max_tok = f.cfg.max_tok;
+        f.pc.groups = { 0 };
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+        CHECK_OK(f.sch.set_max_in_flight(1));
+
+        f.pc.seed(95 * 16);
+        f.pc.held = 95 * 16;
+        f.pc.attn = 40 * 16;
+        f.pc.evict_frees = true;
+        f.pc.evict_grant = 50;
+        std::vector<int32_t> held_dw;
+        for (int i = 0; i < 79; ++i) held_dw.push_back(f.kv.grab(1)); /* 21 free == cap - 1 */
+
+        const uint64_t cold_a = f.submit(4 * 16, 4);
+        const uint64_t warm_b = f.submit(50 * 16, 4); /* 40 cached + 10 fresh */
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 40 * 16 : 0; };
+        f.pc.probe_unshared_fn = [](const Request&, int32_t h) -> int64_t { return h; };
+
+        const int64_t ev0 = f.pc.evict_calls;
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.pc.evict_calls, ev0); /* zero wasted evictions */
+        f.commit_plain(7);
+        for (int32_t blk : held_dw) f.kv.release(1, blk);
+    }
+
+    /* (K) Deferred free_kv() via mid-step cancel() bumps kv_ref_gen_ (Neon P1-2):
+     * Runner R1 shares prefix P (40 blocks); Step 2 probes & memoizes Warm_B (gen=1, unshared=0)
+     * while R1 is running. Cancelling R1 while Step 2 is open marks R1 pending_free=true so
+     * commit() releases R1 through Scheduler::free_kv(). Because free_kv() bumps kv_ref_gen_,
+     * Step 3 re-probes Warm_B (seeing unshared=40) instead of reusing stale unshared=0! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/100, /*states=*/32, /*max_tok=*/2048, /*max_ctx=*/4096,
+                /*windowed=*/false, /*linear=*/false);
+        f.cfg.max_seqs = 4;
+        f.cfg.prefix_cache = true;
+        f.cfg.prefill_room_gate = true;
+        f.cfg.cache_aware_window = 4;
+        f.cfg.cache_aware_threshold = 0.70;
+        CHECK_OK(f.start());
+
+        /* 75 cached blocks (40 shared P + 35 unrelated C) -> 75% util, 25 free. */
+        f.pc.seed(75 * 16);
+        f.pc.attn = 40 * 16;
+        f.pc.held = 35 * 16; /* P is about to be shared with r1 */
+        f.pc.gen  = 1;
+
+        const uint64_t r1 = f.submit(60 * 16, 16); /* adopts P (40) + 21 fresh -> 4 free */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+
+        /* Submit Cold_A (needs 10 -> does not fit in 4 free) and Warm_B (needs 40 cached + 10
+         * fresh -> does not fit yet while unshared=0 and held=0). Step 2 runs r1 and probes +
+         * memoizes Warm_B at gen=1, unshared=0. */
+        f.pc.held = 0;
+        const uint64_t cold_a = f.submit(10 * 16, 4);
+        const uint64_t warm_b = f.submit(50 * 16, 4);
+        bool r1_freed = false;
+        f.pc.probe_fn = [&](const Request& r) -> int32_t { return r.id == warm_b ? 40 * 16 : 0; };
+        f.pc.probe_unshared_fn = [&](const Request& r, int32_t h) -> int64_t {
+            return r.id == warm_b ? (r1_freed ? h : 0) : 0;
+        };
+
+        REQUIRE(f.sch.step() != nullptr);
+        const int64_t probes_after_s2 = f.sch.metrics().cache_aware_probes;
+        CHECK(probes_after_s2 >= 2);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Waiting);
+
+        /* Cancel r1 while Step 2 is open -> pending_free=true -> commit() calls free_kv(r1)! */
+        CHECK_OK(f.sch.cancel(r1));
+        f.commit_plain(7);
+        r1_freed = true;
+        f.pc.held = 40 * 16; /* P is now unshared (refcount 2 -> 1), gen is STILL 1! */
+        CHECK_OK(f.sch.set_max_in_flight(1));
+
+        REQUIRE(f.sch.step() != nullptr);
+        /* Warm_B MUST have been re-probed (kv_ref_gen_ bumped by free_kv) and promoted! */
+        CHECK(f.sch.metrics().cache_aware_probes > probes_after_s2);
+        CHECK_EQ((int)f.sch.find(warm_b)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(cold_a)->state, (int)ReqState::Waiting);
+        f.commit_plain(7);
+    }
+}

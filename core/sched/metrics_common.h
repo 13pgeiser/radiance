@@ -44,6 +44,10 @@ struct SchedMetricsCommon {
     int64_t mixed_step_target_steps = 0;
     int64_t mixed_step_target_misses = 0;
     int64_t mixed_step_target_prefill_cap = 0;
+    /* --cache-aware-window: prefix-cache probes performed on queued requests and admissions where
+     * a warm request was promoted ahead of an earlier waiter under high KV pool utilisation. */
+    int64_t cache_aware_probes = 0;
+    int64_t cache_aware_reorders = 0;
 
     /* Runtime LoRA, by slot index (the names ride the same index: rad::Engine::lora_names()).
      * What has completed under each slot, and what runs there now. The scheduler counts rows;

@@ -952,6 +952,14 @@ struct Config {
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
+    /* --cache-aware-window / --cache-aware-threshold / --cache-aware-max-skips:
+     * Under high KV pool utilisation (>= threshold), reorder up to the first N same-priority,
+     * non-preempted waiting requests by deepest prefix-cache hit first so warm turns adopt cached
+     * prefixes before cold prefills trigger an eviction cliff. A waiter bypassed
+     * `cache_aware_max_skips` times is pinned back to strict FIFO front (zero starvation). */
+    int64_t cache_aware_window = 0;         /* 0 = off; >1 enables cache-aware admission window */
+    double  cache_aware_threshold = 0.70;   /* KV pool utilisation in [0, 1] to engage window */
+    int64_t cache_aware_max_skips = 4;      /* max bypasses per waiter before forced FIFO front */
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
     /* --rope-scaling: "yarn:FACTOR[:ORIG]" writes YaRN over the checkpoint's own rotary keys (the

@@ -485,6 +485,18 @@ bool parse_lora_targets(const char*, const char* v, Config* c, ParseCtx*) {
     return true;
 }
 
+bool parse_cache_aware_window(const char* f, const char* v, Config* c, ParseCtx*) {
+    int64_t n = 0;
+    if (!parse_int(f, v, 0, 256, &n)) return false;
+    if (n == 1) {
+        RAD_ERR("--cache-aware-window 1 is a no-op (a single-request window cannot reorder); "
+                "give 0 (off) or a value in [2, 256]");
+        return false;
+    }
+    c->cache_aware_window = n;
+    return true;
+}
+
 bool parse_draft_min_accept(const char* f, const char* v, Config* c, ParseCtx*) {
     double d = 0;
     if (!parse_num(f, v, &d)) return false;
@@ -665,6 +677,23 @@ const std::vector<ConfigOpt>& config_opts() {
                 "recompute gate before reclaiming cache blocks and\n"
                 "preempting the lowest-priority running request; 0\n"
                 "(default 5000) falls back on the next step", &Config::preempt_wait_ms, 0, INT64_MAX),
+        opt_custom("--cache-aware-window", "N",
+                "reorder up to the first N same-priority waiting requests by\n"
+                "deepest prefix-cache hit when KV pool utilisation reaches\n"
+                "--cache-aware-threshold; 0 (default) is off, otherwise [2, 256]",
+                parse_cache_aware_window,
+                [](const Config& c) {
+                    return c.cache_aware_window > 0 ? std::to_string(c.cache_aware_window)
+                                                    : std::string("0 (off)");
+                }),
+        opt_prob("--cache-aware-threshold", "F",
+                "KV pool utilisation in [0, 1] at which --cache-aware-window\n"
+                "engages to protect cached prefixes (default 0.7)",
+                &Config::cache_aware_threshold, "a fraction"),
+        opt_int("--cache-aware-max-skips", "N",
+                "maximum cache-aware bypasses a waiting request may incur\n"
+                "before returning to strict FIFO front (default 4)",
+                &Config::cache_aware_max_skips, 1, 1024),
         opt_int("--max-num-seqs", "N", "the largest number of sequences one step may carry",
                 &Config::max_seqs, 1, INT64_MAX),
         opt_int_z("--max-model-len", "N", "context bound; 0 takes the model's training context",

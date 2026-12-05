@@ -90,6 +90,11 @@ struct IKVManager {
     /* Whether `seq` can be grown to `n_tokens` without taking blocks from another sequence.
      * A sequence the manager does not know is not a refusal: the caller adds it first. */
     virtual bool can_grow(uint64_t seq, int64_t n_tokens) const = 0;
+    /* Per-group counterpart of can_grow(), checking one group with the manager's exact rules. */
+    virtual bool can_grow_group(uint64_t seq, int32_t group, int64_t n_tokens) const {
+        (void)group;
+        return can_grow(seq, n_tokens);
+    }
     /* Return state slots no running sequence holds, and any slot neither free nor held.
      * The caller guarantees nothing is running. A slot held by a zeroed or forgotten sequence
      * would otherwise keep an overdue preempted prefill waiting forever (spec §17). Returns
@@ -213,6 +218,24 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
+    /* Side-effect-free probe returning reusable prefix tokens for cache-aware admission window
+     * ordering. Must not touch LRU order, stats, or checkpoint ownership. `max_blocks > 0` caps
+     * blocks hashed (setting `*truncated = true` if stopped early on a continuing hit);
+     * `*hashed_out` receives blocks hashed; `*unshared_hit_out` receives the unshared subset of
+     * the returned hit (so headroom estimates never double-count the candidate's own blocks). */
+    virtual int32_t  probe_hit(const Request& r, int64_t max_blocks = 0,
+                               int64_t* hashed_out = nullptr,
+                               bool* truncated = nullptr,
+                               int64_t* unshared_hit_out = nullptr) const {
+        (void)r; (void)max_blocks;
+        if (hashed_out) *hashed_out = 0;
+        if (truncated) *truncated = false;
+        if (unshared_hit_out) *unshared_hit_out = 0;
+        return 0;
+    }
+    /* Monotonic cache invalidation generation (0 = unversioned / always re-probe). Bumped on
+     * removals/evictions/retirements so cached probe hits remain safe lower bounds across inserts. */
+    virtual uint64_t cache_generation() const { return 0; }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
      * session's tip, so a refill-capped hit has one to end on (PrefixCache::set_drafter_floor). */
@@ -450,6 +473,9 @@ struct KVBinding final : IKVManager {
     int  preempt(uint64_t s) override               { return m->preempt(s); }
     bool can_ever_fit(int64_t n) const override     { return m->can_ever_fit(n); }
     bool can_grow(uint64_t s, int64_t n) const override { return m->can_grow(s, n); }
+    bool can_grow_group(uint64_t s, int32_t g, int64_t n) const override {
+        return m->can_grow_group(s, g, n);
+    }
     int  release_idle_states() override                 { return m->release_idle_states(); }
     const std::vector<int32_t>& block_table(uint64_t s, int32_t g) const override {
         return m->block_table(s, g);
@@ -558,6 +584,15 @@ struct PCBinding final : IPrefixCache {
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
+    int32_t probe_hit(const Request& r, int64_t max_blocks,
+                      int64_t* hashed_out,
+                      bool* truncated,
+                      int64_t* unshared_hit_out) const override {
+        media_keys(r, &mm_, salt_id);
+        return m->probe_hit_tokens(r.prompt, mm_, max_blocks, hashed_out, truncated,
+                                   unshared_hit_out);
+    }
+    uint64_t cache_generation() const override { return m->cache_generation(); }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
     std::function<RestoreResult(const Request&, bool whole_only)> restore_fn;

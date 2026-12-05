@@ -2524,6 +2524,87 @@ TEST(prefix_cache_holds_a_reference_on_every_indexed_block) {
     CHECK_EQ(f.kv.free_blocks(G_FULL), before + 2);
 }
 
+TEST(prefix_cache_probe_hit_tokens_is_side_effect_free_and_generation_tracks_mutations) {
+    Fixture f(/*with_linear=*/false);
+    const uint64_t g0 = f.pc.cache_generation();
+    CHECK(g0 >= 1);
+
+    auto a = tok_run(100, 48);
+    auto b = tok_run(500, 48);
+    CHECK_EQ(f.pc.probe_hit_tokens(tok_run(999, 48), {}), 0);
+    CHECK_EQ(f.pc.cache_generation(), g0);
+    CHECK_EQ(f.pc.stats().lookups, 0);
+
+    /* Additive insert() does NOT bump cache_generation() (cached probe hits stay valid lower
+     * bounds across inserts without step-thread re-probe thrashing). While seq 1 holds `a`, its
+     * blocks have refcount > 1 so `unshared_hit_out` is 0; after free_sequence(1) it becomes 32. */
+    publish(f, 1, a, 48);
+    publish(f, 2, b, 48);
+    int64_t unshared = -1;
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}, 0, nullptr, nullptr, &unshared), 32);
+    CHECK_EQ(unshared, 0ll);
+    f.kv.free_sequence(1);
+    f.kv.free_sequence(2);
+    CHECK_EQ(f.pc.cache_generation(), g0);
+
+    const auto st0 = f.pc.stats();
+    /* Probe a (which is older in LRU than b) and verify stats and generation did not change. */
+    int64_t hashed = 0;
+    bool trunc = false;
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}, /*max_blocks=*/0, &hashed, &trunc, &unshared), 32);
+    CHECK_EQ(hashed, 2ll);
+    CHECK(!trunc);
+    CHECK_EQ(unshared, 32ll);
+    /* max_blocks cap stops early and reports truncation cleanly. */
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}, /*max_blocks=*/1, &hashed, &trunc, &unshared), 16);
+    CHECK_EQ(hashed, 1ll);
+    CHECK(trunc);
+    CHECK_EQ(unshared, 16ll);
+    CHECK_EQ(f.pc.probe_hit_tokens(b, {}), 32);
+    CHECK_EQ(f.pc.probe_hit_tokens(tok_run(999, 48), {}, 0, &hashed, &trunc), 0);
+    CHECK_EQ(hashed, 1ll);
+    CHECK(!trunc);
+    CHECK_EQ(f.pc.cache_generation(), g0);
+    const auto st1 = f.pc.stats();
+    CHECK_EQ(st1.lookups, st0.lookups);
+    CHECK_EQ(st1.block_hits, st0.block_hits);
+    CHECK_EQ(st1.block_misses, st0.block_misses);
+
+    /* Probing a must NOT have promoted a ahead of b in LRU: evicting 3 blocks drops a, keeps b,
+     * and advances cache_generation. */
+    CHECK_EQ(f.pc.evict_lru(3), 3ll);
+    const uint64_t g1 = f.pc.cache_generation();
+    CHECK(g1 > g0);
+    CHECK_EQ(f.pc.probe_hit_tokens(a, {}), 0);
+    CHECK_EQ(f.pc.probe_hit_tokens(b, {}), 32);
+
+    /* Hybrid linear-state lockstep checkpoint cursor: returns deepest valid checkpoint position
+     * without allocating or touching stats, reports unshared tokens strictly up to that checkpoint
+     * (excluding extra unshared blocks past it), and bumps cache_generation on retirement. */
+    {
+        Fixture fh(/*with_linear=*/true, /*ckpt_slots=*/2);
+        const auto p = tok_run(700, 96); /* 5 usable blocks (80 tokens); checkpoints at 32 & 64 */
+        publish(fh, 1, p, 80);
+        const auto ch = chain_of(p);
+        ckpt_at(fh, 1, ch, 32);
+        ckpt_at(fh, 1, ch, 64);
+        fh.kv.free_sequence(1);
+        const uint64_t gh0 = fh.pc.cache_generation();
+        int64_t hunshared = -1;
+        CHECK_EQ(fh.pc.probe_hit_tokens(p, {}, 0, nullptr, nullptr, &hunshared), 64);
+        CHECK_EQ(hunshared, 64ll);   /* blocks 0..3 only; block 4 past ckpt 64 is NOT counted */
+        CHECK_EQ(fh.pc.probe_hit_tokens(p, {}, /*max_blocks=*/3, &hashed, &trunc, &hunshared), 32);
+        CHECK(trunc);
+        CHECK_EQ(hunshared, 32ll);
+        CHECK_EQ(fh.pc.cache_generation(), gh0);
+
+        /* Clearing retires checkpoints and bumps cache_generation. */
+        fh.pc.clear();
+        CHECK(fh.pc.cache_generation() > gh0);
+        CHECK_EQ(fh.pc.probe_hit_tokens(p, {}), 0);
+    }
+}
+
 /* The cache reports the context it holds, which distinguishes a full KV pool from a leaking one:
  * the pool counts every held block, and on a conversational server most of a full pool is
  * finished turns kept for reuse. */
@@ -9234,4 +9315,76 @@ TEST(kvstream_store_destructor_releases_host_mirror) {
         }
         CHECK_EQ(a.frees, 1);
     }
+}
+
+/* KVManager::can_grow_group() must match KVManager::can_grow() per group, including fixed-window
+ * window_seq_cap on an un-snapshotted window group after adopting FULL blocks. */
+TEST(kv_can_grow_group_matches_can_grow_window_seq_cap) {
+    Fixture f;
+    f.cfg.vram_kv_mib = 8;
+    f.cfg.max_seqs = 4;
+    f.cfg.max_ctx = 4096;
+    f.cfg.max_tok = 256;
+    f.cfg.checkpoint_slots = 0;
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(null_group());
+    {
+        KVGroupInfo k;
+        k.name = "full";
+        k.decl.kind = RAD_KV_FULL;
+        k.decl.dtype = RAD_BF16;
+        k.decl.n_head_kv = 2;
+        k.decl.head_dim = 8;
+        k.block_size = 16;
+        k.layers = { 0, 1 };
+        groups.push_back(k);
+    }
+    {
+        KVGroupInfo w;
+        w.name = "draft_win";
+        w.decl.kind = RAD_KV_WINDOW;
+        w.decl.window = 64; /* window_blocks = 5, step_blocks = 16 -> window_seq_cap = 22 */
+        w.decl.dtype = RAD_BF16;
+        w.decl.n_head_kv = 2;
+        w.decl.head_dim = 8;
+        w.block_size = 16;
+        w.drafter = true;
+        w.layers = { 2 };
+        groups.push_back(w);
+    }
+    CHECK_OK(f.build_groups(groups));
+
+    const int32_t G_WIN = 2;
+    const int64_t win_cap = 5 + 16 + 1; /* 22 */
+    CHECK(f.kv.total_blocks(G_WIN) >= win_cap);
+
+    /* Sequence 1 adopts 40 FULL blocks (640 tokens) with 0 blocks in G_WIN. */
+    std::vector<int32_t> adopted;
+    CHECK_EQ(f.kv.reserve_blocks(G_FULL, 40, &adopted), 40);
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.adopt(1, G_FULL, adopted, 40 * 16));
+    for (int32_t b : adopted) f.kv.release_block(G_FULL, b);
+
+    /* Drain G_WIN down to exactly win_cap free blocks: both can_grow_group and can_grow pass. */
+    std::vector<int32_t> held_win;
+    const int64_t drain_to_cap = f.kv.available_blocks(G_WIN) - win_cap;
+    REQUIRE(drain_to_cap >= 0);
+    if (drain_to_cap > 0)
+        CHECK_EQ(f.kv.reserve_blocks(G_WIN, drain_to_cap, &held_win), drain_to_cap);
+    CHECK_EQ(f.kv.available_blocks(G_WIN), win_cap);
+    CHECK(f.kv.can_grow_group(1, G_FULL, 40 * 16 + 1));
+    CHECK(f.kv.can_grow_group(1, G_WIN, 40 * 16 + 1));
+    CHECK(f.kv.can_grow(1, 40 * 16 + 1));
+
+    /* Reserve 1 more block in G_WIN (avail == win_cap - 1): G_WIN fails while G_FULL still passes. */
+    int32_t extra = -1;
+    CHECK_OK(f.kv.reserve_block(G_WIN, &extra));
+    held_win.push_back(extra);
+    CHECK_EQ(f.kv.available_blocks(G_WIN), win_cap - 1);
+    CHECK(f.kv.can_grow_group(1, G_FULL, 40 * 16 + 1));
+    CHECK(!f.kv.can_grow_group(1, G_WIN, 40 * 16 + 1));
+    CHECK(!f.kv.can_grow(1, 40 * 16 + 1));
+
+    for (int32_t b : held_win) f.kv.release_block(G_WIN, b);
+    f.kv.free_sequence(1);
 }

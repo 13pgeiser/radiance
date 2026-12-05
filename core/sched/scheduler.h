@@ -159,6 +159,17 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* Number of times a younger request jumped ahead of this waiter via --cache-aware-window.
+     * Once this reaches cfg_.cache_aware_max_skips, the request is pinned at strict FIFO front so
+     * no waiting request can ever be starved. */
+    int32_t  cache_skips = 0;
+    /* Memoized prefix probe result for the last observed IPrefixCache::cache_generation() and
+     * scheduler-local KV refcount generation (warm entries refresh unshared_hit when live sharing
+     * changes via adopt/preempt/free_sequence; cold entries stay memoized across ref changes). */
+    uint64_t probe_gen             = 0;
+    uint64_t probe_ref_gen         = 0;
+    int32_t  probe_hit_cached      = 0;
+    int32_t  probe_unshared_cached = 0;
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
     int64_t  seq_len() const {
@@ -1041,16 +1052,46 @@ private:
     bool preempt_wait_overdue(const SchedReq& s) const;
     /* Give blocks back from the prefix cache until the pool has headroom again. */
     void trim_prefix_cache();
+    /* Maximum utilisation in [0, 1] across cached paged KV groups (or all paged groups when none
+     * cached), computed from held_blocks / total_blocks so elastic/lending pools read accurately. */
+    double cached_kv_utilisation() const;
+    /* Reorder up to the first cfg_.cache_aware_window eligible same-priority, non-preempted
+     * waiting requests by deepest prefix-cache hit when KV pool utilisation >= threshold.
+     * Returns the reordered range (empty if no reorder occurred). */
+    struct CacheWindowResult {
+        size_t start = 0;
+        size_t end   = 0;
+        bool   active() const { return end > start; }
+    };
+    CacheWindowResult apply_cache_aware_window();
     /* RAD_OK, or a negative status when the request cannot be admitted now, nor anything behind
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
     int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0,
-                   int64_t mixed_target_shares = 0);
+                   int64_t mixed_target_shares = 0, bool promoted = false);
+    /* Whether evicting currently unshared prefix-cache blocks can plausibly let promoted
+     * candidate `s` fit `target_tokens` (used before eviction loops so an impossible promoted
+     * candidate never wipes unrelated prefix caches before rolling back to FIFO). */
+    bool promoted_reclaim_can_help(const SchedReq& s, int64_t target_tokens,
+                                   bool include_runners) const;
+    bool is_cached_group(int32_t g) const;
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;
     /* The queue positions one step's admission took, kept to reuse the allocation. */
     std::vector<size_t> took_;
+    /* Pre-reserved scratch for --cache-aware-window so the step path allocates nothing. */
+    struct CacheWindowEntry {
+        int32_t  slot     = -1;
+        int32_t  hit      = 0;
+        uint32_t orig_idx = 0;
+    };
+    std::vector<CacheWindowEntry> cache_win_;
+    std::vector<int64_t>          cache_runners_extra_;
+    std::vector<int32_t>          admitted_slots_;
+    /* Monotonic counter bumped whenever any sequence adopts, preempts, or frees KV blocks so
+     * warm waiters refresh memoized `probe_unshared_cached` when block sharing changes. */
+    uint64_t                      kv_ref_gen_ = 1;
     /* A step's prefill entries while step() moves its decode entries first; reserved at init,
      * since std::stable_partition would take a temporary buffer from the allocator every step. */
     std::vector<StepEntry> part_;

@@ -454,6 +454,9 @@ public:
 
     /* Whether `seq` can grow to `n_tokens` without taking blocks from another sequence. */
     bool can_grow(uint64_t seq, int64_t n_tokens) const;
+    /* Per-group counterpart of can_grow(), using the exact same window_seq_cap, runtime-window,
+     * CoW, and stateful-slot checks for one group. */
+    bool can_grow_group(uint64_t seq, int32_t group, int64_t n_tokens) const;
     /* Drop the state slot of every sequence holding no tokens and put back any slot neither free
      * nor held. The scheduler calls this only when nothing is running or just admitted
      * (IKVManager::release_idle_states). */
@@ -741,6 +744,7 @@ private:
     /* The table length a runtime-windowed sequence needs to hold `n_tokens`: the reference's
      * blocks, then the ring's up to its whole span. */
     static int64_t window_table_len(const KVGroupPlan& p, const SeqWindow& w, int64_t n_tokens);
+    bool can_grow_group(const Seq& s, size_t g, int64_t n_tokens) const;
 
     std::vector<KVGroupPlan> plans_;
     std::vector<std::vector<int32_t>> free_blocks_;   /* per group */

@@ -464,6 +464,11 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     /* Everything the step path touches is reserved here, so a step never calls the allocator. */
     plan_.e.reserve((size_t)cfg.max_seqs);
     part_.reserve((size_t)cfg.max_seqs);
+    took_.reserve((size_t)cfg.max_seqs);
+    admitted_slots_.reserve((size_t)cfg.max_seqs);
+    if (cfg.cache_aware_window > 1) cache_win_.reserve((size_t)cfg.cache_aware_window);
+    cache_runners_extra_.assign(kvgeom_.g.size(), 0);
+    kv_ref_gen_ = 1;
     running_.reserve((size_t)cfg.max_seqs);
     waiting_.reserve((size_t)cfg.max_seqs * 4 + 64);
     free_slots_.reserve((size_t)cfg.max_seqs);
@@ -482,7 +487,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 
 void Scheduler::fini() {
     for (auto& s : reqs_)
-        if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
+        if (s && s->req && (s->running || s->pending_free)) {
+            kv_->free_sequence(s->req->id);
+            ++kv_ref_gen_;
+        }
     builder_.fini();
     reqs_.clear();
     free_slots_.clear();
@@ -676,6 +684,11 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * release and its restore would be cut. */
     s.restore_waited = false;
     s.restore_cut = false;
+    s.cache_skips = 0;
+    s.probe_gen = 0;
+    s.probe_ref_gen = 0;
+    s.probe_hit_cached = 0;
+    s.probe_unshared_cached = 0;
     s.req->state = ReqState::Waiting;
 
     /* The step path appends to `output`, so its capacity is settled here, on the arrival thread.
@@ -978,6 +991,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
          * sequence and a state slot; asking first avoids relying on free_sequence() being
          * idempotent. */
         kv_->free_sequence(s.req->id);
+        ++kv_ref_gen_;
     }
     if (!defer_free) drop_card(s);
     s.running = false;
@@ -1100,6 +1114,7 @@ void Scheduler::release_locked(SchedReq& s) {
 
 void Scheduler::free_kv(SchedReq& s) {
     kv_->free_sequence(s.req->id);
+    ++kv_ref_gen_;
     drop_card(s);
 }
 
@@ -1772,6 +1787,7 @@ bool Scheduler::preempt_back() {
      * the blocks back (the newest entries last). */
     const bool published = publish_prefix(s);
     kv_->preempt(r.id);
+    ++kv_ref_gen_;
     drop_card(s);
     r.n_computed = 0;
     r.n_cached = 0;
@@ -1787,6 +1803,11 @@ bool Scheduler::preempt_back() {
     r.n_draft = 0;
     r.draft = nullptr;
     s.running = false;
+    s.cache_skips = 0;
+    s.probe_gen = 0;
+    s.probe_ref_gen = 0;
+    s.probe_hit_cached = 0;
+    s.probe_unshared_cached = 0;
 
     running_.pop_back();
     queue_insert(waiting_, slot);   /* original arrival -> the front of its priority class */
@@ -1794,11 +1815,302 @@ bool Scheduler::preempt_back() {
     return published;
 }
 
+double Scheduler::cached_kv_utilisation() const {
+    if (!kv_) return 0.0;
+    double worst = 0.0;
+    auto check_group = [&](int32_t g) {
+        if (g < 0 || (size_t)g >= kvgeom_.g.size() || !kvgeom_.g[(size_t)g].paged) return;
+        const int64_t tot = kv_->total_blocks(g);
+        if (tot <= 0) return;
+        const int64_t held = std::clamp<int64_t>(kv_->held_blocks(g), 0, tot);
+        const double util = (double)held / (double)tot;
+        if (util > worst) worst = util;
+    };
+    if (pc_ && !pc_->cached_groups().empty()) {
+        for (int32_t g : pc_->cached_groups()) check_group(g);
+    } else {
+        for (int32_t g = 0; g < (int32_t)kvgeom_.g.size(); ++g) check_group(g);
+    }
+    return worst;
+}
+
+static bool has_unencoded_media(const SchedReq& s) {
+    if (!s.req || !s.req->media) return false;
+    for (const mm::Placed& p : s.req->media->items)
+        if (p.item && !p.item->encoded) return true;
+    return false;
+}
+
+Scheduler::CacheWindowResult Scheduler::apply_cache_aware_window() {
+    CacheWindowResult res;
+    if (cfg_.cache_aware_window <= 1 || !cfg_.prefix_cache || !pc_ || waiting_.size() <= 1)
+        return res;
+    /* Do not promote requests when admission will zero every prefix hit. */
+    if (hit_holes_trunk_ ||
+        (hit_needs_window_ && !(geo_.checkpoints() && kv_ && kv_->has_window_snapshot())))
+        return res;
+    if (cached_kv_utilisation() < cfg_.cache_aware_threshold)
+        return res;
+
+    const size_t max_scan = (size_t)cfg_.cache_aware_window * 2;
+
+    /* Skip leading media-unready fresh waiters without side effects so they keep their place
+     * waiting on the encoder without disabling the window or accumulating skips. Never skip a
+     * preempted request: preempted recomputes keep strict priority. Cap the scan so a deep backlog
+     * of unencoded media requests stays O(window). */
+    size_t win_start = 0;
+    while (win_start < waiting_.size() && win_start < max_scan) {
+        const SchedReq& sw = *reqs_[(size_t)waiting_[win_start]];
+        if (!sw.req || sw.req->state != ReqState::Waiting || sw.req->n_computed != 0)
+            return res;
+        if (!has_unencoded_media(sw)) break;
+        ++win_start;
+    }
+    if (win_start >= max_scan || win_start + 1 >= waiting_.size()) return res;
+
+    const int64_t max_skips = std::max<int64_t>(1, cfg_.cache_aware_max_skips);
+    const SchedReq& s0 = *reqs_[(size_t)waiting_[win_start]];
+    if (s0.cache_skips >= max_skips) return res;
+
+    const int prio0 = s0.req->priority;
+    const size_t limit = std::min<size_t>(waiting_.size(), win_start + (size_t)cfg_.cache_aware_window);
+    size_t win_end = win_start + 1;
+    while (win_end < limit) {
+        const SchedReq& sk = *reqs_[(size_t)waiting_[win_end]];
+        if (!sk.req || sk.req->state != ReqState::Waiting || sk.req->n_computed != 0 ||
+            sk.req->priority != prio0 || sk.cache_skips >= max_skips ||
+            has_unencoded_media(sk))
+            break;
+        ++win_end;
+    }
+    if (win_end - win_start <= 1) return res;
+
+    const uint64_t gen = pc_->cache_generation();
+    constexpr size_t  kMaxNewProbesPerStep   = 32;
+    constexpr int64_t kMaxProbeBlocksPerStep = 1024;
+    size_t  new_probes  = 0;
+    int64_t blocks_left = kMaxProbeBlocksPerStep;
+
+    /* Mirror fresh_prefill_can_fit(): precompute each FULL paged group's additional blocks still
+     * needed by running (and already-taken) sequences without double-counting shared prefixes.
+     * Subtract each candidate's own unshared prefix hit from `held_cache_tok` so we never
+     * double-count the candidate's own blocks as both `credit` and `reclaimable`. */
+    const int64_t held_cache_tok = pc_->held_tokens();
+    if (kv_) {
+        for (size_t gi = 0; gi < kvgeom_.g.size(); ++gi) {
+            const KVGeom::G& g = kvgeom_.g[gi];
+            if (g.kind != RAD_KV_FULL || !g.paged || g.block_size <= 0 ||
+                kv_->total_blocks((int32_t)gi) <= 0) {
+                cache_runners_extra_[gi] = 0;
+                continue;
+            }
+            int64_t extra = 0;
+            for (int32_t rs : running_) {
+                const SchedReq& rr = *reqs_[(size_t)rs];
+                if (rr.req) extra += blocks_still_needed(*rr.req, (int32_t)gi, g.block_size);
+            }
+            cache_runners_extra_[gi] = extra;
+        }
+    }
+    auto can_plausibly_fit = [&](const SchedReq& sk, int32_t hit_tok,
+                                 int64_t unshared_hit_tok) -> bool {
+        if (!kv_ || !sk.req) return true;
+        if (!kv_->can_ever_fit(sk.seq_len() + 1)) return false;
+        for (size_t gi = 0; gi < kvgeom_.g.size(); ++gi) {
+            const KVGeom::G& g = kvgeom_.g[gi];
+            if (!g.paged) {
+                /* Evicting paged prefix cache cannot free a stateful slot. */
+                if (kv_->pool_bytes((int32_t)gi) > 0 &&
+                    kv_->pool_bytes_used((int32_t)gi) >= kv_->pool_bytes((int32_t)gi))
+                    return false;
+                continue;
+            }
+            if (g.kind != RAD_KV_FULL || g.block_size <= 0) continue;
+            if (kv_->total_blocks((int32_t)gi) <= 0) continue;
+            const bool cached_g = is_cached_group((int32_t)gi);
+            int64_t credit = cached_g ? (int64_t)hit_tok : 0;
+            if (credit > 0 && geo_.exact && !geo_.checkpoints())
+                credit = geo_.grid_floor(credit);
+            HitCap rcap;
+            if (credit > 0 && refill_cap(*sk.req, &rcap)) {
+                const int64_t c = std::min<int64_t>(credit, rcap.tokens);
+                if (credit > c && credit - c <= rcap.max_give_back)
+                    credit = (c / g.block_size) * g.block_size;
+            }
+            const int64_t need_tok = std::max<int64_t>(1, sk.seq_len() + 1 - credit);
+            const int64_t cand_fresh = (need_tok + g.block_size - 1) / g.block_size;
+            const int64_t other_reclaimable =
+                cached_g ? std::max<int64_t>(0, (held_cache_tok - unshared_hit_tok) / g.block_size)
+                         : 0;
+            const int64_t headroom =
+                kv_->available_blocks((int32_t)gi) + other_reclaimable - cache_runners_extra_[gi];
+            if (cand_fresh > headroom) return false;
+        }
+        return true;
+    };
+
+    cache_win_.clear();
+    bool needs_reorder = false;
+    int32_t min_seen = INT32_MAX;
+    int32_t max_seen = -1;
+    size_t probed_end = win_start;
+    for (size_t i = win_start; i < win_end; ++i) {
+        const int32_t slot = waiting_[i];
+        SchedReq& sk = *reqs_[(size_t)slot];
+        int32_t hit = 0;
+        int64_t unshared_hit = 0;
+        bool truncated = false;
+        if (gen != 0 && sk.probe_gen == gen &&
+            (sk.probe_hit_cached == 0 || sk.probe_ref_gen == kv_ref_gen_)) {
+            hit = sk.probe_hit_cached;
+            unshared_hit = sk.probe_unshared_cached;
+        } else {
+            if (new_probes >= kMaxNewProbesPerStep || blocks_left <= 0) break;
+            const int64_t req_budget = blocks_left;
+            int64_t hashed = 0;
+            hit = pc_->probe_hit(*sk.req, req_budget, &hashed, &truncated, &unshared_hit);
+            ++m_.cache_aware_probes;
+            ++new_probes;
+            blocks_left -= std::max<int64_t>(1, hashed);
+            /* If this probe was cut short by the step's block budget:
+             * - Never memoize the truncated lower bound (a later step may probe deeper).
+             * - If the verified lower bound does NOT strictly beat every earlier waiter already
+             *   in `cache_win_`, stop extending the window so we never misrank a truncated waiter
+             *   below an untruncated peer.
+             * - If it DOES strictly beat every earlier peer (e.g. a long warm prompt after a cold
+             *   FIFO head), include it so it is promoted instead of letting the cold head evict it,
+             *   and stop extending after it. */
+            if (truncated && hit <= max_seen) break;
+            if (gen != 0 && !truncated) {
+                sk.probe_gen = gen;
+                sk.probe_ref_gen = kv_ref_gen_;
+                sk.probe_hit_cached = hit;
+                sk.probe_unshared_cached = (int32_t)std::min<int64_t>(unshared_hit, INT32_MAX);
+            }
+        }
+        /* Do not promote a younger candidate that cannot possibly fit alongside running_. For a
+         * truncated lower-bound probe, check feasibility at its full prompt upper bound so a
+         * genuinely full-hit long prompt is not spuriously dropped; `admit_one(..., promoted)`
+         * guards against any wasted eviction if its actual post-adopt fit falls short. */
+        const int32_t fit_hit =
+            truncated ? (int32_t)std::min<int64_t>(std::max<int64_t>(0, sk.seq_len() - 1), INT32_MAX)
+                      : hit;
+        const int32_t eff_hit =
+            (i > win_start && hit > 0 && !can_plausibly_fit(sk, fit_hit, unshared_hit)) ? 0 : hit;
+        if (eff_hit > min_seen) needs_reorder = true;
+        if (eff_hit < min_seen) min_seen = eff_hit;
+        if (eff_hit > max_seen) max_seen = eff_hit;
+        cache_win_.push_back(CacheWindowEntry{ slot, eff_hit, (uint32_t)(i - win_start) });
+        probed_end = i + 1;
+        if (truncated) break;
+    }
+    if (!needs_reorder || cache_win_.size() <= 1) return res;
+
+    /* Use std::sort with original window index tie-breaker (zero heap allocation, unlike
+     * std::stable_sort which invokes get_temporary_buffer / operator new). */
+    std::sort(cache_win_.begin(), cache_win_.end(),
+              [](const CacheWindowEntry& a, const CacheWindowEntry& b) {
+                  if (a.hit != b.hit) return a.hit > b.hit;
+                  return a.orig_idx < b.orig_idx;
+              });
+    res.start = win_start;
+    res.end   = probed_end;
+    for (size_t i = 0; i < cache_win_.size(); ++i)
+        waiting_[win_start + i] = cache_win_[i].slot;
+    return res;
+}
+
+bool Scheduler::is_cached_group(int32_t g) const {
+    if (!pc_) return false;
+    for (int32_t cg : pc_->cached_groups())
+        if (cg == g) return true;
+    return false;
+}
+
+bool Scheduler::promoted_reclaim_can_help(const SchedReq& s, int64_t target_tokens,
+                                          bool include_runners) const {
+    if (!kv_ || !s.req) return false;
+    const Request& r = *s.req;
+    /* By the time this runs inside admit_one(), adopt() has already pinned `r`'s own prefix
+     * blocks (refcount >= 2), so `pc_->held_tokens()` excludes them and counts only OTHER
+     * unshared blocks that `pc_->evict()` could actually reclaim. */
+    const int64_t other_held_tok = (cfg_.prefix_cache && pc_) ? pc_->held_tokens() : 0;
+    bool any_cached_short = false;
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const KVGeom::G& gg = kvgeom_.g[g];
+        const bool cached_g = gg.paged && is_cached_group((int32_t)g);
+        if (!cached_g) {
+            /* Evicting paged prefix cache cannot fix a shortage in a stateful or non-cached group.
+             * Delegate to KVManager::can_grow_group() so window_seq_cap, runtime-window sizing,
+             * CoW partial blocks, and stateful slots match fresh_prefill_can_fit() / ensure()
+             * identically. */
+            if (!gg.paged) {
+                const int64_t n = include_runners ? (r.n_computed + 1) : target_tokens;
+                if (kv_->has_sequence(r.id) && !kv_->can_grow_group(r.id, (int32_t)g, n))
+                    return false;
+                if (include_runners) {
+                    for (int32_t slot : running_) {
+                        const SchedReq& rs = *reqs_[(size_t)slot];
+                        if (rs.req && &rs != &s &&
+                            !kv_->can_grow_group(rs.req->id, (int32_t)g, rs.req->n_computed + 1))
+                            return false;
+                    }
+                }
+                continue;
+            }
+            if (kv_->total_blocks((int32_t)g) <= 0 || gg.block_size <= 0) continue;
+            if (include_runners && gg.kind != RAD_KV_FULL) {
+                if (kv_->has_sequence(r.id) &&
+                    !kv_->can_grow_group(r.id, (int32_t)g, r.n_computed + 1))
+                    return false;
+                for (int32_t slot : running_) {
+                    const SchedReq& rs = *reqs_[(size_t)slot];
+                    if (rs.req && &rs != &s &&
+                        !kv_->can_grow_group(rs.req->id, (int32_t)g, rs.req->n_computed + 1))
+                        return false;
+                }
+                continue;
+            }
+            if (!include_runners) {
+                if (kv_->has_sequence(r.id) &&
+                    !kv_->can_grow_group(r.id, (int32_t)g, target_tokens))
+                    return false;
+                continue;
+            }
+            /* Non-cached RAD_KV_FULL with include_runners: fall through to whole-prompt + runners
+             * check below with reclaimable = 0. */
+        }
+        if (kv_->total_blocks((int32_t)g) <= 0 || gg.block_size <= 0) continue;
+        const int64_t avail = kv_->available_blocks((int32_t)g);
+        /* Match KVManager::ensure() Pass 1: window groups advance first_block_pos via seed_window
+         * and recycle_window, so block_table holds only blocks from `first` onward. */
+        const int64_t first = kv_->first_block_pos(r.id, (int32_t)g) / gg.block_size;
+        const int64_t want  = (target_tokens + gg.block_size - 1) / gg.block_size - first;
+        int64_t need = want - (int64_t)kv_->block_table(r.id, (int32_t)g).size();
+        if (need < 0) need = 0;
+        if (include_runners) {
+            auto beside = [&](int32_t slot) {
+                const SchedReq& rs = *reqs_[(size_t)slot];
+                if (!rs.req || &rs == &s) return;
+                need += blocks_still_needed(*rs.req, (int32_t)g, gg.block_size);
+            };
+            for (int32_t slot : running_) beside(slot);
+            for (size_t i : took_) beside(waiting_[i]);
+        }
+        const int64_t reclaimable = cached_g ? (other_held_tok / gg.block_size) : 0;
+        if (need > avail + reclaimable) return false;
+        if (cached_g && need > avail) any_cached_short = true;
+    }
+    /* If no cached group actually needs eviction yet the gate/ensure failed, the shortage is in a
+     * non-cached resource (e.g. stateful slot, window group, or flex cap) that eviction cannot fix. */
+    return any_cached_short;
+}
+
 /* ------------------------------------------------------------------ admission */
 /* Admission checks the KV budget before a request enters running; a request admitted without the
  * blocks to run would be preempted on its first step, a full recompute for nothing. */
 int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
-                         int64_t mixed_target_shares) {
+                         int64_t mixed_target_shares, bool promoted) {
     idle_refuse_ = false;
     room_wait_ = false;
     Request& r = *s.req;
@@ -1976,11 +2288,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                     /* Return what earlier groups adopted, or the recompute would write its KV
                      * into the cache's own blocks. */
                     kv_->preempt(r.id);
+                    ++kv_ref_gen_;
                     reuse = 0;
                     s.hit_cut = SchedReq::HitCut::Adopt;
                     break;
                 }
             }
+            if (reuse > 0) ++kv_ref_gen_;
             /* The windowed groups start at the floor of the window behind the hit, in fresh
              * blocks the entry's restore fills from the snapshot. */
             const int seeded = (reuse > 0 && win_hit) ? kv_->seed_window(r.id, reuse) : RAD_OK;
@@ -1996,6 +2310,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                              (unsigned long long)r.id, (long long)reuse, rad_strerror(seeded),
                              (long long)nf);
                 kv_->preempt(r.id);
+                ++kv_ref_gen_;
                 reuse = 0;
                 s.hit_cut = SchedReq::HitCut::Adopt;
             }
@@ -2017,6 +2332,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.ckpt_src = (reuse > 0 && reuse == h.n_linear_tokens &&
                       (has_linear_state_ || win_hit)) ? h.checkpoint_slot : -1;
         s.hit_attn = h.n_attn_tokens;
+        /* A promoted (non-FIFO-head) candidate whose actual prefix hit vanished (e.g. cache miss,
+         * adopt/seed_window failure, or window/snapshot clamp) must fall back to FIFO immediately
+         * with zero evictions rather than jumping ahead as a 0-hit cold prefill. */
+        if (promoted && r.n_computed == 0) return RAD_E_FULL;
     }
 
     /* A fresh prefill is admitted only when its WHOLE prompt plus one decode position fits
@@ -2024,8 +2343,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
      * admission below only reserves this chunk; without this gate a long prompt can reach 100%
      * and then be preempted at the first decode step, wasting the entire prefill. */
     if (cfg_.prefill_room_gate && r.state != ReqState::Preempted && (int64_t)r.n_computed < (int64_t)r.prompt.size()) {
+        /* A promoted (non-FIFO-head) candidate must never wipe unrelated prefix caches when it
+         * still cannot fit after reclaiming all other unshared cache blocks. */
+        const bool may_evict = !promoted ||
+                               fresh_prefill_can_fit(s) ||
+                               promoted_reclaim_can_help(s, s.seq_len() + 1, /*include_runners=*/true);
         int rounds = 0;
-        while (!fresh_prefill_can_fit(s) && rounds < kEvictRounds &&
+        while (may_evict && !fresh_prefill_can_fit(s) && rounds < kEvictRounds &&
                cfg_.prefix_cache && pc_ && pc_->evict(kEvictBlocks) > 0)
             ++rounds;
         if (!fresh_prefill_can_fit(s)) {
@@ -2033,7 +2357,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * (spec §17) like the preempted path, rather than waiting forever. */
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
-            else if (running_.empty() && took_.empty()) {
+            else if (!promoted && running_.empty() && took_.empty()) {
                 /* Nothing is running, so the next step will not free a block or a slot. The
                  * rounds above reclaim at most kEvictRounds x kEvictBlocks entries, less than a
                  * long prompt needs from a cache that fills a large pool (a 370K-token prompt is
@@ -2113,6 +2437,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 admission_reclaim_pending_ = true;
                 break;
             }
+            if (promoted && rounds == 0 &&
+                !promoted_reclaim_can_help(s, r.n_computed + want, /*include_runners=*/false))
+                break;
             if (!cfg_.prefix_cache || !pc_ || pc_->evict(kEvictBlocks) <= 0) break;
             ++rounds;
         }
@@ -2166,7 +2493,10 @@ void Scheduler::undo_hit(SchedReq& s) {
     Request& r = *s.req;
     /* preempt(), not free_sequence(): the sequence stays known to the manager at zero tokens,
      * where a fresh attempt starts. */
-    if (kv_->has_sequence(r.id)) kv_->preempt(r.id);
+    if (kv_->has_sequence(r.id)) {
+        kv_->preempt(r.id);
+        ++kv_ref_gen_;
+    }
     r.n_computed = 0;
     r.n_cached = 0;
     s.ckpt_src = -1;
@@ -2777,10 +3107,54 @@ const RadBatch* Scheduler::step(int* status) {
     if (!preempted_here && !hold_prefill) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
-         * after the walk rather than cut at its front. */
+         * after the walk rather than cut at its front. Only probe/reorder the cache-aware window
+         * when an admission can actually proceed this step. */
+        const bool can_admit = !waiting_.empty() &&
+                               !free_cards_.empty() &&
+                               (int64_t)running_.size() < admit_cap &&
+                               (int64_t)plan_.e.size() < admit_cap &&
+                               budget > 0 &&
+                               !(cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty());
+        CacheWindowResult cache_win = can_admit ? apply_cache_aware_window() : CacheWindowResult{};
+        bool cache_win_active = cache_win.active();
         took_.clear();
+        admitted_slots_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
+        /* True iff `sl` sits ahead of an earlier ready peer in `cache_win_` (some later entry
+         * `cache_win_[j]` with `j > k` has `orig_idx < cache_win_[k].orig_idx`, which is both
+         * necessary and sufficient for `sl` to move behind an older peer when FIFO order is
+         * restored). Unmoved middle waiters, demoted front waiters, and post-window or preempted
+         * requests return false and are never torn down. */
+        auto is_promoted = [&](int32_t sl) -> bool {
+            if (!cache_win_active) return false;
+            for (size_t k = 0; k < cache_win_.size(); ++k) {
+                if (cache_win_[k].slot != sl) continue;
+                const uint32_t oi = cache_win_[k].orig_idx;
+                for (size_t j = k + 1; j < cache_win_.size(); ++j)
+                    if (cache_win_[j].orig_idx < oi) return true;
+                return false;
+            }
+            return false;
+        };
+        auto release_promoted_attempt = [&](SchedReq& ps) {
+            if (!ps.req) return;
+            if (ps.req->n_computed > 0 || kv_->has_sequence(ps.req->id)) undo_hit(ps);
+            if (kv_->has_sequence(ps.req->id)) {
+                kv_->free_sequence(ps.req->id);
+                ++kv_ref_gen_;
+            }
+            if (cfg_.prefix_cache && pc_) pc_->release(*ps.req);
+        };
+        auto restore_fifo_fallback = [&]() -> bool {
+            if (!cache_win_active || !took_.empty()) return false;
+            const size_t sort_end = std::min(waiting_.size(), cache_win.end);
+            std::sort(waiting_.begin(), waiting_.begin() + (ptrdiff_t)sort_end,
+                      [&](int32_t a, int32_t b) { return ahead_of(a, b); });
+            cache_win_active = false;
+            at = 0;
+            return true;
+        };
         while (at < waiting_.size() &&
                (int64_t)running_.size() < admit_cap &&
                (int64_t)plan_.e.size() < admit_cap && budget > 0) {
@@ -2822,15 +3196,17 @@ const RadBatch* Scheduler::step(int* status) {
                         admit_cap - (int64_t)plan_.e.size() - 1,
                         (int64_t)free_cards_.size() - 1))
                 : 0;
+            const bool prev_restore_waited = s.restore_waited;
+            const bool promoted = is_promoted(slot);
             const int as = admit_one(s, budget, areserve,
-                                     std::max<int64_t>(0, mixed_target_shares));
+                                     std::max<int64_t>(0, mixed_target_shares), promoted);
             /* An idle engine that cannot start this request will not be able to on the next
              * step either: nothing is running to free a block or a slot. Fail it and ask the
              * next, instead of returning an empty plan forever (every waiter stays Waiting,
              * the GPU idles). A refusal that is only a wait for a deferred restore
              * (admit_next_step_) still waits. */
-            if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && s.req) {
+            if (!promoted && idle_refuse_ && as < 0 && running_.empty() && took_.empty() &&
+                plan_.e.empty() && !admit_next_step_ && s.req) {
                 idle_refuse_ = false;
                 RAD_WARN("request %llu failed: its prompt of %zu tokens does not fit the KV "
                          "cache with nothing running (%s); a larger cache (gpu memory, "
@@ -2850,8 +3226,18 @@ const RadBatch* Scheduler::step(int* status) {
                 if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) break;
                 /* A fresh prompt waiting for room holds the queue behind it: shorter requests
                  * admitted past it would keep taking the room it waits for, and nothing ages a
-                 * waiting fresh request the way an overdue preempted one is aged. */
-                if (room_wait_) break;
+                 * waiting fresh request the way an overdue preempted one is aged. If a younger
+                 * warm request was promoted ahead of an older peer and does not fit, release any
+                 * tentative adoption/hold and fall back to FIFO in the same step so an older
+                 * waiter that does fit is never stalled. */
+                if (room_wait_) {
+                    if (promoted) {
+                        s.restore_waited = prev_restore_waited;
+                        release_promoted_attempt(s);
+                        if (restore_fifo_fallback()) continue;
+                    }
+                    break;
+                }
                 ++at;
                 continue;
             }
@@ -2864,7 +3250,7 @@ const RadBatch* Scheduler::step(int* status) {
              * fence. Otherwise an idle, fresh head has no actor that can repair a shortage:
              * reclaim idle state slots once, then fail it through normal ownership cleanup.
              * Eviction that reached its work bound while progressing gets another pass. */
-            if (as < 0 && admission_failure_ == AdmissionFailure::Capacity &&
+            if (!promoted && as < 0 && admission_failure_ == AdmissionFailure::Capacity &&
                 s.req && s.req->state != ReqState::Preempted && running_.empty() &&
                 took_.empty() && plan_.e.empty() && !admit_next_step_ && n_deferred_ == 0) {
                 if (!reclaimed_idle_states) {
@@ -2895,7 +3281,17 @@ const RadBatch* Scheduler::step(int* status) {
                               "overdue preempted prefill could not be admitted on an idle engine");
                 continue;
             }
-            if (as < 0) break;                     /* head of line: do not admit behind it */
+            if (as < 0) {
+                /* If a promoted younger request failed admission, release any tentative prefix
+                 * adoption / hold before moving it behind older waiters, and if nothing was
+                 * admitted yet, fall back to canonical FIFO order in the same step. */
+                if (promoted) {
+                    s.restore_waited = prev_restore_waited;
+                    release_promoted_attempt(s);
+                    if (restore_fifo_fallback()) continue;
+                }
+                break;                     /* head of line: do not admit behind it */
+            }
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
                 capped_at = (int32_t)plan_.e.size();
                 capped_full = admit_full_;
@@ -2938,13 +3334,43 @@ const RadBatch* Scheduler::step(int* status) {
             ++at;
         }
         if (!took_.empty()) {
-            for (size_t i : took_) queue_insert(running_, waiting_[i]);
+            for (size_t i : took_) {
+                const int32_t slot = waiting_[i];
+                reqs_[(size_t)slot]->cache_skips = 0;
+                admitted_slots_.push_back(slot);
+                queue_insert(running_, slot);
+            }
             size_t w = 0, k = 0;
             for (size_t i = 0; i < waiting_.size(); ++i) {
                 if (k < took_.size() && took_[k] == i) { ++k; continue; }
                 waiting_[w++] = waiting_[i];
             }
             waiting_.resize(w);
+        }
+        if (cache_win_active) {
+            /* Charge each bypassed still-waiting ready same-priority peer in `cache_win_` one skip
+             * so no request can starve behind continuous warm arrivals, then restore canonical
+             * FIFO order. Iterating `cache_win_` directly is O(|admitted| * W); any admitted or
+             * closed entry fails the `ReqState::Waiting` check. */
+            for (int32_t adm_slot : admitted_slots_) {
+                const SchedReq& adm = *reqs_[(size_t)adm_slot];
+                if (!adm.req) continue;
+                bool jumped = false;
+                for (const CacheWindowEntry& ce : cache_win_) {
+                    SchedReq& ws = *reqs_[(size_t)ce.slot];
+                    if (!ws.req || ws.req->state != ReqState::Waiting || ws.req->n_computed != 0 ||
+                        has_unencoded_media(ws))
+                        continue;
+                    if (ws.req->priority == adm.req->priority && ws.arrival < adm.arrival) {
+                        ++ws.cache_skips;
+                        jumped = true;
+                    }
+                }
+                if (jumped) ++m_.cache_aware_reorders;
+            }
+            const size_t sort_end = std::min(waiting_.size(), cache_win.end);
+            std::sort(waiting_.begin(), waiting_.begin() + (ptrdiff_t)sort_end,
+                      [&](int32_t a, int32_t b) { return ahead_of(a, b); });
         }
     }
 

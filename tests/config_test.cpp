@@ -654,6 +654,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--long-prefill-token-threshold", { "1024" } },
         { "--prefill-room-gate", { "off" } },
         { "--preempt-wait-ms", { "5000" } },
+        { "--cache-aware-window", { "8" } },
+        { "--cache-aware-threshold", { "0.75" } },
+        { "--cache-aware-max-skips", { "4" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
         { "--gpu-memory-mib", { "16384" } }, { "--gpu-headroom-mib", { "128" } },
@@ -2021,6 +2024,19 @@ TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
     Config c;
     CHECK_EQ(parse({ "--api-key-env", "RAD_TEST_EMPTY_API_KEY" }, &c), RAD_E_INVAL);
     unsetenv("RAD_TEST_EMPTY_API_KEY");
+}
+
+TEST(cache_aware_window_rejects_noop_one_and_accepts_bounds) {
+    CHECK_EQ(parse_fresh({ "--cache-aware-window", "1" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--cache-aware-window", "-1" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--cache-aware-window", "257" }), RAD_E_INVAL);
+    Config c0, c2, cmax;
+    CHECK_EQ(parse({ "--cache-aware-window", "0" }, &c0), RAD_OK);
+    CHECK_EQ(c0.cache_aware_window, 0);
+    CHECK_EQ(parse({ "--cache-aware-window", "2" }, &c2), RAD_OK);
+    CHECK_EQ(c2.cache_aware_window, 2);
+    CHECK_EQ(parse({ "--cache-aware-window", "256" }, &cmax), RAD_OK);
+    CHECK_EQ(cmax.cache_aware_window, 256);
 }
 
 RAD_TEST_MAIN()
