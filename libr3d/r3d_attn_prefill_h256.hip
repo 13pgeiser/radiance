@@ -1044,8 +1044,8 @@ static int prefill_rot(const RadArgs* a, RadStream s) {
     return r3dh_prefill_launch<P_NWARPS, P_TILE, A_HEAD_DIM, GQA, 4, 0,
                                P_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R)>(&r, (hipStream_t)s);
 }
-/* gqa 4 and 8 on the same tile (24 warps, 48 rows: 12 and 6 positions), as libr4d's rotated
- * gqa4 / gqa8 prefill rows. */
+/* gqa 4, 8 and 12 on the same tile (24 warps, 48 rows: 12, 6 and 4 positions), as libr4d's
+ * rotated gqa4 / gqa8 / gqa12 prefill rows. */
 #define P_ROT_ENTRIES(G)                                                                        \
 extern "C" int64_t r3d_rad_attn_prefill_h256_gqa##G##_i4r_scratch(const RadArgs* a) {          \
     return r3dh_prefill_scratch<P_NWARPS, P_TILE, A_HEAD_DIM, G>(a, 260);                       \
@@ -1062,6 +1062,7 @@ extern "C" int r3d_rad_attn_prefill_h256_gqa##G##_i6r(const RadArgs* a, RadStrea
 P_ROT_ENTRIES(4)
 P_ROT_ENTRIES(6)
 P_ROT_ENTRIES(8)
+P_ROT_ENTRIES(12)   /* 48 rows a tile: 4 positions */
 #undef P_ROT_ENTRIES
 
 /* The bf16 cache: a token's row is 2 * 256 = 512 elements (fill_paged's default). KVP 1 is

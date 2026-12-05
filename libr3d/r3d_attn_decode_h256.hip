@@ -1569,8 +1569,9 @@ extern "C" int r3d_rad_attn_decode_h256_i8(const RadArgs* a, RadStream s) {
 #define A_BS4          4
 #define A_I4R_ROW    260   /* 256 + 4 */
 #define A_I6R_ROW    388   /* 1.5 * 256 + 4 */
-/* The same body serves gqa 4 and 8 (libr4d's rotated gqa4 / gqa8 rows, Qwen4-35B-A3B's 8 over 1
- * on QSA pages): the rotation is per head, so only the head grouping changes. */
+/* The same body serves gqa 4, 8 and 12 (libr4d's rotated gqa4 / gqa8 / gqa12 rows: Qwen4-35B-A3B's
+ * 8 over 1 on QSA pages, Flash-Next's 12): the rotation is per head, so only the head grouping
+ * changes. */
 template <int GQA, int BITS>
 static int decode_rot(const RadArgs* a, RadStream s) {
     if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
@@ -1597,6 +1598,7 @@ extern "C" int r3d_rad_attn_decode_h256_gqa##G##_i6r(const RadArgs* a, RadStream
 A_ROT_ENTRIES(4)
 A_ROT_ENTRIES(6)
 A_ROT_ENTRIES(8)
+A_ROT_ENTRIES(12)   /* Qwen3.8 Flash Next: 48 query heads over 4 KV heads, q_len <= 5 */
 #undef A_ROT_ENTRIES
 
 /* The bf16 cache: a token's row is 2 * 256 = 512 elements, decode_common's default (row 0).
@@ -1824,6 +1826,7 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa##G##_i6r(const RadArgs* a, RadSt
 A_GHQ_ROT_ENTRIES(4)
 A_GHQ_ROT_ENTRIES(6)
 A_GHQ_ROT_ENTRIES(8)
+A_GHQ_ROT_ENTRIES(12)
 #undef A_GHQ_ROT_ENTRIES
 
 /* ---- Gemma 4's sliding-window layers: head_dim 256, 2 queries per KV head, paged block 16, window a launch

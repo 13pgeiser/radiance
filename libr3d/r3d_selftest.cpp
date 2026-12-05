@@ -6979,7 +6979,7 @@ static void check_attn_decode_h256_i8() {
  * (a) kv_store_i4r / _i6r against the host codec: every byte of every written row equal to
  * rad_kvr_put's on the same bf16 inputs (the sign table, the transform's order, the scale search,
  * the nibble and high-pair packing), every other byte untouched; head_dim 64, 128, 256, a pad slot
- * and one past the cache. (b) attn_decode / attn_prefill h256 gqa4/6/8 bs4 over a cache the codec
+ * and one past the cache. (b) attn_decode / attn_prefill h256 gqa4/6/8/12 bs4 over a cache the codec
  * wrote, against a host mirror in double that reads K and V back through rad_kvr_get (the model's
  * basis): the query's rotation and the output's un-rotation are the kernels' own. Contexts 100 and
  * 2500 (one and several split-KV segments). K carries a few large channels, the case the rotation
@@ -7276,6 +7276,14 @@ static void check_kv_i4r() {
         { "attn_prefill_h256_gqa4_bs4_i4r", 4, 12, nullptr, 4 }, { "attn_prefill_h256_gqa4_bs4_i6r", 6, 33, nullptr, 4 },
         { "attn_prefill_h256_gqa8_bs4_i4r", 4, 12, nullptr, 8 }, { "attn_prefill_h256_gqa8_bs4_i6r", 6, 33, nullptr, 8 },
         { "attn_prefill_h256_gqa8_bs4_i6r", 6, 70, nullptr, 8 },
+        /* gqa 12 (Flash-Next): q_len <= 5 at decode, and a prefill each side of the tile's four
+         * positions. */
+        { "attn_decode_h256_gqa12_i4r", 4, 1, "attn_decode_ghq_h256_gqa12_i4r", 12 },
+        { "attn_decode_h256_gqa12_i4r", 4, 5, "attn_decode_ghq_h256_gqa12_i4r", 12 },
+        { "attn_decode_h256_gqa12_i6r", 6, 1, "attn_decode_ghq_h256_gqa12_i6r", 12 },
+        { "attn_decode_h256_gqa12_i6r", 6, 5, "attn_decode_ghq_h256_gqa12_i6r", 12 },
+        { "attn_prefill_h256_gqa12_i4r", 4, 3, nullptr, 12 }, { "attn_prefill_h256_gqa12_i4r", 4, 33, nullptr, 12 },
+        { "attn_prefill_h256_gqa12_i6r", 6, 12, nullptr, 12 }, { "attn_prefill_h256_gqa12_i6r", 6, 70, nullptr, 12 },
     };
     for (const CaseR& cs : cases) {
         const RadKernelInfo* k = nullptr;
