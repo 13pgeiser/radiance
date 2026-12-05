@@ -101,7 +101,7 @@ All fleet admin endpoints require loopback access or a valid API key:
 
 - A model's `tp` and `cards` assignment is fixed per YAML entry (a `tp: 2` entry will not dynamically shrink to `tp: 1` when one card is busy).
 - Changing `server.host`, `server.port`, `cards`, or `memory.queue-reserve` requires a process restart; `POST /admin/reload` updates `models:`, `defaults:`, `groups:` and tunable `scheduler:` keys.
-- A model can drop to about half its decode speed after another model on the same cards serves a request, in this process or another one, and stay slow until the process exits. Set `RADIANCE_MOVER_SHARE=dma` in the server's environment to avoid it. `1` also avoids it, at the cost of the overlap of weight copies with compute. Measured on R9700 only.[^mover-share]
+- A model can drop to about half its decode speed after another model on the same cards serves a request, in this process or another one, and stay slow until the process exits. Set `RADIANCE_MOVER_SHARE=dma` in the server's environment to avoid it. `1` also avoids it, at the cost of the overlap of weight copies with compute. With a host prefix-cache tier, its copies out can still bring the slowdown back while one is pending. Measured on R9700 only.[^mover-share]
 - In-flight requests are drained up to `scheduler.drain-timeout` before a model is evicted or unloaded.
 
 [^mover-share]: Cause, fix and cost: [`spec.md` §5.4, Mover on the compute stream](../spec.md#mover-on-the-compute-stream). Setting it: [`GUIDE.md`, Environment Variables](GUIDE.md#5-operations-security--troubleshooting).

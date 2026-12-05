@@ -246,7 +246,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_KERNELS`: comma/colon-separated kernel library precedence (overridden by `server.kernels`).
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
-  - `RADIANCE_MOVER_SHARE`: `1` runs the weight mover's copies on the compute stream. `dma` also shares the compute stream but sends the copies to the card's DMA engine, which keeps them overlapping compute; without a DMA queue it behaves as `1`. Set one of them on multi-model fleets or when several Radiance processes share cards (see Troubleshooting). Unset or `0` keeps the mover on its own stream. Measured on R9700 only.[^mover-share]
+  - `RADIANCE_MOVER_SHARE`: `1` runs the weight mover's copies on the compute stream. `dma` also shares the compute stream but sends stage and swap copies out of pinned memory to the card's DMA engine, which keeps those overlapping compute; pageable and file-tier stages and the prefill stager stay on the compute stream, and without a DMA queue it behaves as `1`. With `--prefix-cache-mib` set, the KV tiers' copies to the host can still cause the slowdown briefly. Set one of them on multi-model fleets or when several Radiance processes share cards (see Troubleshooting). Unset or `0` keeps the mover on its own stream. Measured on R9700 only.[^mover-share]
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.
 - **Troubleshooting:**
   - *Unresolved ops at startup:* Check `RADIANCE_HOME`, run `rad-info --plugins`, and verify your GPU target matches a built kernel library (`libr4d` for `gfx12`, `libhalo`/`libr3d` for `gfx11`).

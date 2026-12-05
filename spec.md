@@ -915,7 +915,7 @@ synchronisation, so placement changes without serialising the step.
 
 `RADIANCE_MOVER_SHARE=1` runs the mover's copies on the compute stream instead of its own.
 `RADIANCE_MOVER_SHARE=dma` also shares the compute stream, but sends the copies to the card's DMA
-engine. Unset or `0` keeps the separate stream.
+engine. Unset or `0` keeps the separate stream; any other value is reported and also keeps it.
 
 *Why.* Before each copy the mover waits for the compute stream's gate (`rad_event_wait(mover_,
 gate_)`), so a copy never lands in a slot a running kernel still reads. Compute runs ahead, so the
@@ -927,8 +927,12 @@ process or another, can put the mover beside the decode queue. Decode issues hun
 dispatches per token, and the model then runs at about half speed until the process exits.
 
 *Why sharing helps.* On the compute stream the copies are queued in order with the kernels, and
-that order already gives the gate's guarantee. No second queue is left parked on a barrier, so
-pipe placement no longer matters.
+that order already gives the gate's guarantee. The mover leaves no queue parked on a barrier, so
+its pipe placement no longer matters. The KV tiers' transfer stream, which borrows the mover's
+stream when it has one, then opens its own (`TierExec`), and each copy out to the host tier makes
+it wait for the compute stream at the copy's issue: while one is pending, that queue sits on a
+barrier, so with `--prefix-cache-mib` set the slowdown can return for the steps a copy out waits
+behind.
 
 *Cost.* Under `1` copies no longer overlap compute: about 7 % at 4 streams on GLM-5.3-Flash tp4
 (131 to 136 tok/s against 145 fresh), against a halving without it.
@@ -936,22 +940,27 @@ pipe placement no longer matters.
 *Copies on the DMA engine.* Under `dma` stage and swap copies go to the card's prefetch DMA queue
 (`rad_xp_list`), and the engine itself waits for the compute stream, so the copies overlap compute
 again without a second compute queue. Per batch of up to 40 moves, each move's event gets a
-completion word (`rad_event_dma`); one weight-table patch on the compute stream sets the words to
-1 and completes a ride (`rad_ride`), so it covers every launch before it, as the gate does; each
-move is then a list that waits for the ride, copies, and writes its word to 0. The engine reads and
-writes memory past the L2, so a batch that reads the slab (a demotion or migration) first records
-a system-scope release, waits on these events acquire at system scope
-(`RAD_EVENT_ACQUIRE_SYSTEM`), and a retire that republishes a landed swap copy issues one
-system-scope acquire before the kernels that read the new addresses. File-tier stages stay on the
-stream. A batch the engine does not take (no prefetch DMA queue, another ride pending, a tape
-recording, a full ring) runs on the compute stream as under `1`, and the first such batch is
-logged. On the same GLM test, `dma` runs at 142 to 144 tok/s at 4 streams before and after a swap,
-and greedy output is byte-identical to the separate stream.
+completion word (`rad_event_dma`), which reads pending from the start; one weight-table patch on
+the compute stream sets the words to 1 and completes a ride (`rad_ride`), so it covers every launch
+before it, as the gate does; each move is then a list that waits for the ride, copies, and writes
+its word to 0. The engine reads and writes memory past the L2, so every batch first records a
+system-scope release (a source's pending writes and a destination's dirty lines reach memory
+before the copy), waits on these events acquire at system scope (`RAD_EVENT_ACQUIRE_SYSTEM`), and
+a retire after a landed copy issues one system-scope acquire on each compute lane before the
+kernels that read it. Pageable and file-tier stages and the prefill stager stay on the stream. A
+batch the engine does not take (no prefetch DMA queue, another ride pending, a tape recording, a
+DMA queue 512 lists behind) runs on the compute stream as under `1`, and the first such batch is
+logged; a fallback copy that cannot be queued either ends the process for a restart. Drains before
+memory leaves the card (unload, park, teardown) make the compute stream wait for the copies in
+flight first. On the same GLM test, `dma` runs at 142 to 144 tok/s at 4 streams before and after
+a swap, and greedy single-stream output is byte-identical to the separate stream.
 
 *Scope.* The slowdown and both remedies were measured on R9700 (gfx1201) only. Pipe placement and
 the cost of a parked queue belong to the card's scheduler firmware and the driver, so other cards
 may differ. `dma` needs the AQL backend and a card with a prefetch DMA queue; elsewhere it logs a
-warning and behaves as `1`.
+warning and behaves as `1`, except that waits on the mover's events still acquire at system scope.
+It shares that queue with the expert prefetch, whose lists yield to a link hold; that is sound
+only because the expert prefetch runs at tp 1, where no collective holds the link.
 
 **Dynamic re-placement.** The heat engine (`core/place/heat.h`) accumulates heat on conditional
 weights from the routing histograms, decays each layer's heat once per step, and promotes and
