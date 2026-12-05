@@ -190,7 +190,11 @@ static void check_table() {
                          || 0 == std::strcmp(k->name, "gemm_nt_q_i8a8_halo_m16")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_i8a8_halo_tiled")
                          || 0 == std::strcmp(k->name, "gemm_nt_q_w2a8_halo");
-        if (is_moe_gemm_iqr_row(k->name)) {
+        if (0 == std::strcmp(k->name, "prefetch")) {
+            /* Reads the stored bytes whatever their form: a layout hook (RAD_LAYOUT_ANY) only. */
+            if (!k->layout || k->relayout || k->unrelayout)
+                fail("row 'prefetch' should declare only its any-form layout hook");
+        } else if (is_moe_gemm_iqr_row(k->name)) {
             if (!k->layout || !k->relayout || !k->unrelayout)
                 fail("row '%s' lacks its packed expert hooks", k->name);
         } else if (is_dense_iqr_row(k->name) || is_expert_iqr_row(k->name)) {
