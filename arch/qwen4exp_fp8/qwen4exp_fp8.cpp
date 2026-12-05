@@ -185,6 +185,8 @@ struct Model {
     /* --calib-dir over the int8 trunk: the Hessian of each mixer linear's input, from the codes its
      * GEMM reads (rad_calib_full.h). */
     CalibFull      calib;
+    /* The lm_head input's site in `calib` (output.input), -1 when this run records none. */
+    int            cs_head = -1;
     HyperConn::Config hccfg{};
     QsaIndexer::Config qsacfg{};
     QsaIndexer::Wire   qsaw{};
@@ -1760,6 +1762,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          "input_mix_weight_up.weight");
         RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
     }
+    /* The lm_head's input for GPTQ: that connection's bf16 output, every row of the step (the head
+     * reads the gathered ones), recorded by rank 0 when the run covers the last layer. */
+    if (m.calib.on && m.calib.hi == g.n_layer) {
+        m.cs_head = (int)m.calib.sites.size();
+        RAD_ARCH_TRY(m.calib.site(b, g, -1, "output.input", "output", m.a_x.x, g.n_embd, g.n_embd));
+    }
 
     /* ---- the issue order of a decode step's small launches (AttnGatedQ::kv_first_rows,
      * MoeQ::sh_down_first_lo): at decode and verify heights the k and v projections go in
@@ -2334,7 +2342,6 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
     wflush();
-    m.calib.after_step(c, T);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -2388,6 +2395,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     else                 step_serial(c, batch, m, pcu);
 
     m.mixer.read_pieces(c, T);
+    /* A calibration run's step ends here, after the head's input is written (a calibration run is
+     * never pipelined: see pipelined()). */
+    if (m.cs_head >= 0) m.calib.tap(c, (size_t)m.cs_head, T);
+    m.calib.after_step(c, T);
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,
