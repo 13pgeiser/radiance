@@ -200,6 +200,10 @@ static void check_table() {
             const bool vocab = !std::strcmp(k->name, "logits_gemm_vocab_iqr");
             if (!k->layout || !k->relayout || vocab != (k->unrelayout != nullptr))
                 fail("row '%s' lacks its packed weight hooks", k->name);
+        } else if (!std::strcmp(k->name, "hc_read_e4m3") || !std::strcmp(k->name, "mtp_enter_e4m3")) {
+            /* libhalo's E4M3 mixing / fc weights (r3dh_hc_layout.cpp): a reversible row geometry. */
+            if (!k->layout || !k->relayout || !k->unrelayout)
+                fail("row '%s' lacks its E4M3 weight hooks", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
                    || (k->relayout && !k->layout)
                    || (k->unrelayout && 0 != std::strcmp(k->name, "moe_gemm_w4nl"))) {
