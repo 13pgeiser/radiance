@@ -2550,6 +2550,15 @@ SHAPE_FN(sample_minp)    { return cand_shape(p, n_p, operand, "sample_minp", fal
 SHAPE_FN(sample_typical) { return cand_shape(p, n_p, operand, "sample_typical", false, out); }
 SHAPE_FN(sample_xtc)     { return cand_shape(p, n_p, operand, "sample_xtc", false, out); }
 SHAPE_FN(sample_pick)    { return cand_shape(p, n_p, operand, "sample_pick", true, out); }
+SHAPE_FN(sample_reject) {
+    const int64_t M = G("M"), nc = G("n_cand");
+    if (M <= 0 || nc <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.idx({ M, nc }, nc).f32({ M, nc });
+    sample_params(o, M, 0, 0);
+    o.idx({ M }, nc).f32({ M }).f32({ M, nc }).idx({ M, nc }, nc).i32({ M });
+    return o.finish("sample_reject", operand, out);
+}
 
 /* sample_merge_topk is declined: `gathered` packs (u32 id, f32 logit) by bit pattern and
  * `world_size` is not a parameter. */

@@ -61,6 +61,8 @@
  *   sample_typical     M(range) n_cand    cand_idx, cand_val, params      -> cand_idx, cand_val
  *   sample_xtc         M(range) n_cand    cand_idx, cand_val, params      -> cand_idx, cand_val
  *   sample_pick        M(range) n_cand    cand_idx, cand_val, params      -> token
+ *   sample_reject      M(range) n_cand    cand_idx, cand_val, params, draft_tok, draft_q,
+ *                                         draft_probs?, draft_idx?        -> token (inout)
  *   sample_merge_topk  M(range) n_cand    gathered, params                -> cand_idx, cand_val
  *   sample_logprobs    M(range) n_vocab k vocab_off?   logits, params     -> stats
  *
@@ -141,6 +143,33 @@ class Sampler {
 public:
     Sampler() = default;
     ~Sampler();
+
+    /* Optional exact stochastic rejection sampling proposals for the upcoming build_step (cleared
+     * automatically at the end of build_step / build_greedy; empty => zero overhead, uses
+     * sample_pick). For zero-sync GPU execution where target cand_idx ordering is unknown on host,
+     * supply a token-ID-indexed draft shortlist via (draft_idx, draft_probs, draft_k). When
+     * draft_idx is null and draft_probs is non-null, draft_probs[0..max_candidates) must align
+     * with cand_idx. When draft_probs is null, rejection is enabled only for deterministic
+     * point-mass proposals (draft_q >= 1.0); stochastic rows without draft_probs fall back to
+     * exact target sampling. */
+    struct RejectRow {
+        int32_t        row         = -1;
+        int32_t        draft_tok   = -1;
+        float          draft_q     = 0.0f;
+        const float*   draft_probs = nullptr;
+        const int32_t* draft_idx   = nullptr;
+        int32_t        draft_k     = 0;
+    };
+    void set_reject_rows(const std::vector<RejectRow>& rows) {
+        reject_rows_ = rows;
+    }
+    bool has_reject() const {
+        return reject_ && op_reject_ != RAD_NULL_HANDLE && buf_rej_tok_ != RAD_NULL_HANDLE &&
+               buf_rej_q_ != RAD_NULL_HANDLE && buf_rej_idx_ != RAD_NULL_HANDLE &&
+               buf_rej_probs_ != RAD_NULL_HANDLE && rej_tok_stage_ != nullptr &&
+               rej_q_stage_ != nullptr && rej_idx_stage_ != nullptr &&
+               rej_probs_stage_ != nullptr;
+    }
 
     /* ---------------------------------------------------------- declare phase */
 
@@ -305,6 +334,7 @@ private:
     rad_op op_typical_   = RAD_NULL_HANDLE;
     rad_op op_xtc_       = RAD_NULL_HANDLE;
     rad_op op_pick_      = RAD_NULL_HANDLE;
+    rad_op op_reject_    = RAD_NULL_HANDLE;
     rad_op op_argmax_    = RAD_NULL_HANDLE;
     rad_op op_allgather_ = RAD_NULL_HANDLE;
     rad_op op_merge_     = RAD_NULL_HANDLE;   /* the candidate merge, under tensor parallel */
@@ -313,6 +343,19 @@ private:
     rad_buf buf_trav_    = RAD_NULL_HANDLE;   /* [rows, 2] i32: parent row (-1 root), draft token */
     int32_t* trav_stage_ = nullptr;           /* pinned, 2 words a sampled row */
     bool    trav_        = false;
+    std::vector<RejectRow> reject_rows_;
+    bool     reject_           = false;          /* allocated only when cfg_.max_spec > 0 */
+    rad_buf  buf_rej_tok_      = RAD_NULL_HANDLE;/* [rows] i32: draft_tok (-1 for bonus/fallback) */
+    rad_buf  buf_rej_q_        = RAD_NULL_HANDLE;/* [rows] f32: scalar q(draft_tok) (<=0 fallback) */
+    rad_buf  buf_rej_idx_      = RAD_NULL_HANDLE;/* [rows, ncand] i32: optional draft shortlist ids */
+    rad_buf  buf_rej_probs_    = RAD_NULL_HANDLE;/* [rows, ncand] f32: optional draft q(y) */
+    int32_t* rej_tok_stage_    = nullptr;
+    float*   rej_q_stage_      = nullptr;
+    int32_t* rej_idx_stage_    = nullptr;
+    float*   rej_probs_stage_  = nullptr;
+    bool     any_reject_       = false;
+    bool     any_reject_probs_ = false;
+    bool     any_reject_idx_   = false;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
 

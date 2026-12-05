@@ -743,6 +743,8 @@ SIMPLE("avx_sample_mask", "sample_mask", "sample", "grammar bitmask application"
        L(sample_mask)),
 SIMPLE("avx_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        L(sample_pick)),
+SIMPLE("avx_sample_reject", "sample_reject", "sample",
+       "exact stochastic rejection sampling with residual resampling", DT_FLOAT, L(sample_reject)),
 SIMPLE("avx_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, L(sample_argmax)),
 SIMPLE("avx_sample_logprobs", "sample_logprobs", "sample", "the raw distribution's summary",
        DT_FLOAT, L(sample_logprobs)),

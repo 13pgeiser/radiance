@@ -1030,6 +1030,164 @@ __global__ __launch_bounds__(kThreads) void pick_kernel(
     if constexpr (CH::on) gen_chain_done();
 }
 
+// ---------------------------------------------------------------------------- sample_reject
+// Exact stochastic rejection sampling over the candidate set (overwrite-only post-op behind
+// sample_pick): for rows with a valid proposal, accepts draft_tok[m] with probability
+// min(1, p(x) / q(x)), and on rejection resamples from normalize(max(0, p - q)). Rows without a
+// valid proposal (or greedy rows) return immediately and leave tok[m] untouched. Parallel max +
+// exp staging into LDS (up to 1024 candidates) with ordered FP64 accumulation on thread 0 stays
+// token-identical to libref except at measure-zero CDF ties.
+__global__ __launch_bounds__(kThreads) void reject_kernel(
+    const int32_t* __restrict__ ci, const float* __restrict__ cv, const SP* __restrict__ sp,
+    const int32_t* __restrict__ draft_tok, const float* __restrict__ draft_q,
+    const float* __restrict__ draft_probs, const int32_t* __restrict__ draft_idx,
+    int32_t* __restrict__ tok,
+    uint32_t n_cand, uint32_t n_draft_cand, uint32_t ci_ld, uint32_t cv_ld,
+    uint32_t dp_ld, uint32_t di_ld) {
+    __shared__ float red[kWaves];
+    __shared__ double sh_w[1024];
+    __shared__ int32_t sh_di[1024];
+    __shared__ float sh_dp[1024];
+
+    const uint32_t m = blockIdx.x;
+    const SP p = sp[m];
+    if (p.flags & SP_GREEDY) return;
+    const int32_t x = draft_tok[m];
+    const float qx_f = draft_q[m];
+    const bool has_draft  = (x >= 0) && isfinite(qx_f) && (qx_f > 0.0f);
+    const bool has_full_q = (draft_probs != nullptr);
+    const bool det_q      = (!has_full_q && qx_f >= 1.0f);
+    if (!has_draft || !(has_full_q || det_q)) return;
+
+    const int32_t* __restrict__ oi = ci + (size_t)m * ci_ld;
+    const float*   __restrict__ ov = cv + (size_t)m * cv_ld;
+    const float*   __restrict__ op = draft_probs ? (draft_probs + (size_t)m * dp_ld) : nullptr;
+    const int32_t* __restrict__ od = draft_idx   ? (draft_idx   + (size_t)m * di_ld) : nullptr;
+
+    float mx = -INFINITY;
+    for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+        if (oi[i] >= 0) {
+            const float v = ov[i];
+            if (isfinite(v)) mx = fmaxf(mx, v);
+        }
+    }
+    mx = block_max(mx, red);
+    if (!isfinite(mx)) { if (threadIdx.x == 0) tok[m] = -1; return; }
+
+    const bool staged_w = n_cand <= 1024u;
+    const bool staged_d = (od != nullptr && op != nullptr && n_draft_cand <= 1024u);
+    if (staged_w) {
+        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+            const float v = ov[i];
+            sh_w[i] = (oi[i] >= 0 && isfinite(v)) ? exp((double)v - (double)mx) : 0.0;
+        }
+    }
+    if (staged_d) {
+        for (uint32_t k = threadIdx.x; k < n_draft_cand; k += kThreads) {
+            sh_di[k] = od[k];
+            sh_dp[k] = op[k];
+        }
+    }
+    if (staged_w || staged_d) __syncthreads();
+    if (threadIdx.x != 0) return;
+
+    auto weight_of = [&](uint32_t i) -> double {
+        if (staged_w) return sh_w[i];
+        const float v = ov[i];
+        return (oi[i] >= 0 && isfinite(v)) ? exp((double)v - (double)mx) : 0.0;
+    };
+
+    double sum = 0.0;
+    int32_t last_valid = -1;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const int32_t id = oi[i];
+        if (id < 0) continue;
+        const float v = ov[i];
+        if (!isfinite(v)) continue;
+        last_valid = id;
+        sum += weight_of(i);
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) { tok[m] = last_valid; return; }
+
+    auto draw_from_p = [&](double u) -> int32_t {
+        double c = u * sum;
+        int32_t last = last_valid;
+        for (uint32_t i = 0; i < n_cand; ++i) {
+            const int32_t id = oi[i];
+            if (id < 0) continue;
+            const double w = weight_of(i);
+            if (w > 0.0) {
+                last = id;
+                c -= w;
+                if (c < 0.0) return id;
+            }
+        }
+        return last;
+    };
+
+    double p_x = 0.0;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        if (oi[i] == x) p_x += weight_of(i) / sum;
+    }
+    const double qx = ((double)qx_f > 1.0) ? 1.0 : (double)qx_f;
+    const double u_acc = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_ACCEPT, p.pos);
+    if (p_x >= qx || u_acc * qx < p_x) {
+        tok[m] = x;
+        return;
+    }
+
+    auto lookup_q = [&](uint32_t i, int32_t id) -> double {
+        if (!op) return 0.0;
+        if (od) {
+            double q = 0.0;
+            for (uint32_t k = 0; k < n_draft_cand; ++k) {
+                const int32_t dk = staged_d ? sh_di[k] : od[k];
+                if (dk == id) {
+                    const float qf = staged_d ? sh_dp[k] : op[k];
+                    if (isfinite(qf) && qf > 0.0f) q += (double)qf;
+                }
+            }
+            return q;
+        }
+        const float qf = op[i];
+        return (isfinite(qf) && qf > 0.0f) ? (double)qf : 0.0;
+    };
+
+    const double u_res = (double)uniform01(p.seed ^ RAD_SAMPLE_KEY_RESID, p.pos);
+    double resid = 0.0;
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const int32_t id = oi[i];
+        if (id < 0 || id == x) continue;
+        const double w = weight_of(i);
+        if (!(w > 0.0)) continue;
+        const double pj = w / sum;
+        const double rj = pj - lookup_q(i, id);
+        if (rj > 0.0) resid += rj;
+    }
+
+    if (resid > 0.0 && isfinite(resid)) {
+        double c = u_res * resid;
+        int32_t last_r = -1;
+        int32_t chosen = -1;
+        for (uint32_t i = 0; i < n_cand; ++i) {
+            const int32_t id = oi[i];
+            if (id < 0 || id == x) continue;
+            const double w = weight_of(i);
+            if (!(w > 0.0)) continue;
+            const double pj = w / sum;
+            const double rj = pj - lookup_q(i, id);
+            if (rj > 0.0) {
+                last_r = id;
+                c -= rj;
+                if (c < 0.0) { chosen = id; break; }
+            }
+        }
+        tok[m] = chosen >= 0 ? chosen : last_r;
+    } else {
+        tok[m] = draw_from_p(u_res);
+    }
+}
+
 // ---------------------------------------------------------------------------- sample_merge_topk
 __device__ __forceinline__ void merge_topk_body(
     const uint32_t* __restrict__ gt, const SP* __restrict__ sp,
@@ -1217,6 +1375,26 @@ static int gen_sample_pick_f32(long cand_idx, long cand_val, long params, long t
                              dim3((uint32_t)M), dim3(kThreads), lds, (const int32_t*)cand_idx,
                              (const float*)cand_val, (const SP*)params, (int32_t*)tok,
                              (uint32_t)n_cand, (uint32_t)ci_ld, (uint32_t)cv_ld));
+}
+
+static int gen_sample_reject_f32(long cand_idx, long cand_val, long params,
+                                 long draft_tok, long draft_q, long draft_probs, long draft_idx,
+                                 long tok, int M, int n_cand, int n_draft_cand,
+                                 int ci_ld, int cv_ld, int dp_ld, int di_ld, long stream) {
+    if (!cand_idx || !cand_val || !params || !draft_tok || !draft_q || !tok)
+        return GEN_NO(RAD_E_INVAL);
+    if (draft_idx && !draft_probs) return GEN_NO(RAD_E_INVAL);
+    if (M <= 0 || n_cand <= 0) return GEN_NO(RAD_E_SHAPE);
+    if (!ci_ld) ci_ld = n_cand;
+    if (!cv_ld) cv_ld = n_cand;
+    return stage_rc(gen_emit((RadStream)(uintptr_t)stream, reject_kernel,
+                             dim3((uint32_t)M), dim3(kThreads), 0u,
+                             (const int32_t*)cand_idx, (const float*)cand_val, (const SP*)params,
+                             (const int32_t*)draft_tok, (const float*)draft_q,
+                             (const float*)draft_probs, (const int32_t*)draft_idx,
+                             (int32_t*)tok, (uint32_t)n_cand, (uint32_t)n_draft_cand,
+                             (uint32_t)ci_ld, (uint32_t)cv_ld,
+                             (uint32_t)dp_ld, (uint32_t)di_ld));
 }
 
 static int gen_sample_merge_topk_f32(long gathered, long params, long cand_idx, long cand_val,
@@ -1480,6 +1658,55 @@ extern "C" int gen_rad_sample_pick(const RadArgs* a, RadStream s) {
     return gen_sample_pick_f32(gen_addr(ci), gen_addr(cv), gen_addr(pr), gen_addr(tok),
                                (int)M, (int)n_cand, (int)ci_ld, (int)cv_ld,
                                (long)(uintptr_t)s, ch);
+}
+
+/* ------------------------------------------------------------------ reject */
+extern "C" int gen_rad_sample_reject(const RadArgs* a, RadStream s) {
+    const RadTensor* ci  = gen_opt(a, 0);
+    const RadTensor* cv  = gen_opt(a, 1);
+    const RadTensor* pr  = gen_opt(a, 2);
+    const RadTensor* dt  = gen_opt(a, 3);
+    const RadTensor* dq  = gen_opt(a, 4);
+    const RadTensor* dp  = gen_opt(a, 5);
+    const RadTensor* di  = gen_opt(a, 6);
+    const RadTensor* tok = gen_opt(a, 7);
+    if (!ci || !cv || !dt || !dq || !tok) return GEN_NO(RAD_E_INVAL);
+    if (di && !dp) return GEN_NO(RAD_E_INVAL);
+    if (ci->dtype != RAD_I32 || dt->dtype != RAD_I32 || tok->dtype != RAD_I32 ||
+        (di && di->dtype != RAD_I32))
+        return GEN_NO(RAD_E_DTYPE);
+    GEN_NEED(dt_f32(cv));
+    GEN_NEED(dt_f32(dq));
+    if (dp) GEN_NEED(dt_f32(dp));
+    if (!gen_contig(dt) || !gen_contig(dq) || !gen_contig(tok)) return GEN_NO(RAD_E_STRIDE);
+
+    long long M = 0, n_cand = 0, ci_ld = 0, cv_ld = 0;
+    GEN_NEED(cand_of(a, ci, cv, &M, &n_cand, &ci_ld, &cv_ld));
+    if (gen_numel(dt) < M || gen_numel(dq) < M || gen_numel(tok) < M) return GEN_NO(RAD_E_SHAPE);
+    long long n_draft_cand = 0, dp_ld = 0, di_ld = 0, Mp = 0, Md = 0;
+    if (di) {
+        n_draft_cand = di->rank >= 2 ? di->shape[di->rank - 1] : 0;
+        if (n_draft_cand <= 0 || n_draft_cand > 4096) return GEN_NO(RAD_E_SHAPE);
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_draft_cand) return GEN_NO(RAD_E_SHAPE);
+        di_ld = gen_rows_pitch(di, n_draft_cand, &Md);
+        dp_ld = gen_rows_pitch(dp, n_draft_cand, &Mp);
+        if (di_ld < 0 || dp_ld < 0) return GEN_NO(RAD_E_STRIDE);
+        if (Md < M || Mp < M) return GEN_NO(RAD_E_SHAPE);
+    } else if (dp) {
+        n_draft_cand = n_cand;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_cand) return GEN_NO(RAD_E_SHAPE);
+        dp_ld = gen_rows_pitch(dp, n_cand, &Mp);
+        if (dp_ld < 0) return GEN_NO(RAD_E_STRIDE);
+        if (Mp < M) return GEN_NO(RAD_E_SHAPE);
+    }
+    GEN_NEED(params_ok(pr, M));
+    return gen_sample_reject_f32(gen_addr(ci), gen_addr(cv), gen_addr(pr),
+                                 gen_addr(dt), gen_addr(dq),
+                                 dp ? gen_addr(dp) : 0, di ? gen_addr(di) : 0,
+                                 gen_addr(tok), (int)M, (int)n_cand, (int)n_draft_cand,
+                                 (int)ci_ld, (int)cv_ld,
+                                 (int)(dp ? dp_ld : 0), (int)(di ? di_ld : 0),
+                                 (long)(uintptr_t)s);
 }
 
 /* ------------------------------------------------------------------ merge_topk */

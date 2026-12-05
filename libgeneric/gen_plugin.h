@@ -205,6 +205,7 @@ int gen_rad_sample_minp(const RadArgs* a, RadStream s);
 int gen_rad_sample_typical(const RadArgs* a, RadStream s);
 int gen_rad_sample_xtc(const RadArgs* a, RadStream s);
 int gen_rad_sample_pick(const RadArgs* a, RadStream s);
+int gen_rad_sample_reject(const RadArgs* a, RadStream s);
 int gen_rad_sample_merge_topk(const RadArgs* a, RadStream s);
 int gen_shape_sample_penalties(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_dry(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -215,6 +216,7 @@ int gen_shape_sample_argmax(const RadParam* p, int n_p, int operand, RadOpdDesc*
 int gen_shape_sample_logprobs(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_narrow(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_pick(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_sample_reject(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* --- gen_audio.hip --- */
 int gen_rad_encoder_layernorm(const RadArgs* a, RadStream s);

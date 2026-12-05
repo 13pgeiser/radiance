@@ -893,7 +893,7 @@ std::vector<Case> build_cases() {
     /* sample_merge_topk has no table case: libref cannot describe its packed (id, logit) words
      * (ref_shapes.cpp), so avx_check_hand.cpp builds them. */
     for (const char* op : { "sample_topp", "sample_minp", "sample_typical", "sample_xtc",
-                            "sample_pick" })
+                            "sample_pick", "sample_reject" })
         add(op, { HI("M", 5), HI("n_cand", 12) });
 
     /* The drafter's walk: every step after the first reads its predecessor from the walk. Rank 64

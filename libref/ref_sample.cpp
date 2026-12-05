@@ -624,6 +624,176 @@ int ref_sample_pick(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ sample_reject */
+/* Exact stochastic rejection sampling over the candidate set (post-op behind sample_pick):
+ * for rows with a valid proposal (draft_tok >= 0, draft_q > 0, and either draft_probs present or
+ * deterministic draft_q >= 1), accepts draft_tok[m] with probability min(1, p(x) / q(x)) and on
+ * rejection resamples from normalize(max(0, p - q)). Greedy rows and rows without a valid
+ * proposal leave token[m] untouched so sample_pick's exact draw is preserved bit-for-bit. */
+int ref_sample_reject(const RadArgs* a, RadStream) {
+    if (!a || !a->t || a->n_t < 8 || !a->t[0].data || !a->t[1].data || !a->t[2].data ||
+        !a->t[3].data || !a->t[4].data || !a->t[7].data)
+        return RAD_E_INVAL;
+    const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2];
+    const RadTensor *dt = &a->t[3], *dq = &a->t[4];
+    const RadTensor *dp = a->t[5].data ? &a->t[5] : nullptr;
+    const RadTensor *di = a->t[6].data ? &a->t[6] : nullptr;
+    const RadTensor *tok = &a->t[7];
+    if (di && !dp) return RAD_E_INVAL;
+    if (ci->dtype != RAD_I32 || dt->dtype != RAD_I32 || tok->dtype != RAD_I32 ||
+        (di && di->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
+    if (n_cand <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(ci) / n_cand;
+    if (M <= 0 || numel(cv) < M * n_cand || numel(dt) < M || numel(dq) < M || numel(tok) < M)
+        return RAD_E_SHAPE;
+    int64_t n_draft_cand = 0;
+    if (di) {
+        n_draft_cand = di->rank >= 2 ? di->shape[di->rank - 1] : 0;
+        if (n_draft_cand <= 0 || n_draft_cand > 4096 ||
+            numel(di) < M * n_draft_cand || numel(dp) < M * n_draft_cand)
+            return RAD_E_SHAPE;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_draft_cand) return RAD_E_SHAPE;
+    } else if (dp) {
+        n_draft_cand = n_cand;
+        if (numel(dp) < M * n_cand) return RAD_E_SHAPE;
+        if (dp->rank >= 2 && dp->shape[dp->rank - 1] != n_cand) return RAD_E_SHAPE;
+    }
+    const RadSampleParams* rp = nullptr;
+    RAD_REF_TRY(param_rows(pr, M, &rp));
+
+    for (int64_t m = 0; m < M; ++m) {
+        if (rp[m].flags & RAD_SP_GREEDY) continue;
+        const int64_t x = ld_int(dt->dtype, dt->data, offlin(dt, m));
+        const float qx_f = ldt(dq, offlin(dq, m));
+        const bool has_draft  = (x >= 0) && std::isfinite(qx_f) && (qx_f > 0.0f);
+        const bool has_full_q = (dp != nullptr);
+        const bool det_q      = (!has_full_q && qx_f >= 1.0f);
+        if (!has_draft || !(has_full_q || det_q)) continue;
+
+        const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
+        const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
+        const int64_t pb = dp ? rowoff(dp, m, n_draft_cand) : 0;
+        const int64_t ps = dp ? laststride(dp) : 1;
+        const int64_t db = di ? rowoff(di, m, n_draft_cand) : 0;
+        const int64_t ds = di ? laststride(di) : 1;
+
+        float mx = -INFINITY;
+        for (int64_t i = 0; i < n_cand; ++i) {
+            if (ld_int(ci->dtype, ci->data, ib + i * is) < 0) continue;
+            const float v = ldt(cv, vb + i * vs);
+            if (!std::isfinite(v)) continue;
+            if (v > mx) mx = v;
+        }
+        if (!std::isfinite(mx)) {
+            st_int(tok->dtype, tok->data, offlin(tok, m), -1);
+            continue;
+        }
+
+        double sum = 0.0;
+        int64_t last_valid = -1;
+        for (int64_t i = 0; i < n_cand; ++i) {
+            const int64_t id = ld_int(ci->dtype, ci->data, ib + i * is);
+            if (id < 0) continue;
+            const float v = ldt(cv, vb + i * vs);
+            if (!std::isfinite(v)) continue;
+            last_valid = id;
+            sum += std::exp((double)v - (double)mx);
+        }
+        if (!(sum > 0.0) || !std::isfinite(sum)) {
+            st_int(tok->dtype, tok->data, offlin(tok, m), last_valid);
+            continue;
+        }
+
+        auto draw_from_p = [&](double u) -> int64_t {
+            double c = u * sum;
+            int64_t last = last_valid;
+            for (int64_t i = 0; i < n_cand; ++i) {
+                const int64_t id = ld_int(ci->dtype, ci->data, ib + i * is);
+                if (id < 0) continue;
+                const float v = ldt(cv, vb + i * vs);
+                if (!std::isfinite(v)) continue;
+                const double w = std::exp((double)v - (double)mx);
+                if (w > 0.0) {
+                    last = id;
+                    c -= w;
+                    if (c < 0.0) return id;
+                }
+            }
+            return last;
+        };
+
+        double p_x = 0.0;
+        for (int64_t i = 0; i < n_cand; ++i) {
+            if (ld_int(ci->dtype, ci->data, ib + i * is) != x) continue;
+            const float v = ldt(cv, vb + i * vs);
+            if (!std::isfinite(v)) continue;
+            p_x += std::exp((double)v - (double)mx) / sum;
+        }
+
+        const double qx = ((double)qx_f > 1.0) ? 1.0 : (double)qx_f;
+        const double u_acc = (double)rad_sample_uniform01(rp[m].seed ^ RAD_SAMPLE_KEY_ACCEPT,
+                                                          rp[m].pos);
+        if (p_x >= qx || u_acc * qx < p_x) {
+            st_int(tok->dtype, tok->data, offlin(tok, m), x);
+            continue;
+        }
+
+        auto lookup_q = [&](int64_t i, int64_t id) -> double {
+            if (!dp) return 0.0;
+            if (di) {
+                double q = 0.0;
+                for (int64_t k = 0; k < n_draft_cand; ++k) {
+                    if (ld_int(di->dtype, di->data, db + k * ds) == id) {
+                        const float qf = ldt(dp, pb + k * ps);
+                        if (std::isfinite(qf) && qf > 0.0f) q += (double)qf;
+                    }
+                }
+                return q;
+            }
+            const float qf = ldt(dp, pb + i * ps);
+            return (std::isfinite(qf) && qf > 0.0f) ? (double)qf : 0.0;
+        };
+
+        const double u_res = (double)rad_sample_uniform01(rp[m].seed ^ RAD_SAMPLE_KEY_RESID,
+                                                          rp[m].pos);
+        double resid = 0.0;
+        for (int64_t i = 0; i < n_cand; ++i) {
+            const int64_t id = ld_int(ci->dtype, ci->data, ib + i * is);
+            if (id < 0 || id == x) continue;
+            const float v = ldt(cv, vb + i * vs);
+            if (!std::isfinite(v)) continue;
+            const double pj = std::exp((double)v - (double)mx) / sum;
+            const double rj = pj - lookup_q(i, id);
+            if (rj > 0.0) resid += rj;
+        }
+
+        if (resid > 0.0 && std::isfinite(resid)) {
+            double c = u_res * resid;
+            int64_t last_r = -1;
+            int64_t chosen = -1;
+            for (int64_t i = 0; i < n_cand; ++i) {
+                const int64_t id = ld_int(ci->dtype, ci->data, ib + i * is);
+                if (id < 0 || id == x) continue;
+                const float v = ldt(cv, vb + i * vs);
+                if (!std::isfinite(v)) continue;
+                const double pj = std::exp((double)v - (double)mx) / sum;
+                const double rj = pj - lookup_q(i, id);
+                if (rj > 0.0) {
+                    last_r = id;
+                    c -= rj;
+                    if (c < 0.0) { chosen = id; break; }
+                }
+            }
+            st_int(tok->dtype, tok->data, offlin(tok, m), chosen >= 0 ? chosen : last_r);
+        } else {
+            st_int(tok->dtype, tok->data, offlin(tok, m), draw_from_p(u_res));
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ sample_argmax */
 /* Greedy, ties to the lower token id, as in top-k selection, so greedy and top-1 agree. */
 int ref_sample_argmax(const RadArgs* a, RadStream) {

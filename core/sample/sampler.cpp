@@ -217,6 +217,20 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
      * exempts that column. The ban op indexes it by the sampled row, not by mask_row. */
     buf_ngram_wl_ = decl("sampler.ngram_wl", RAD_U32, rows, mask_words_, RAD_BUF_PERSIST);
     buf_mask_   = decl("sampler.mask", RAD_U32, rows, mask_words_, RAD_BUF_PERSIST);
+    reject_ = cfg_.max_spec > 0;
+    if (reject_) {
+        RadBufDecl d{};
+        d.dtype    = RAD_F32;
+        d.rank     = 1;
+        d.shape[0] = rows;
+        d.kind     = RAD_BUF_PERSIST;
+        d.domain   = RAD_DOMAIN_DEVICE;
+        buf_rej_q_     = rad_decl_buffer(b, "sampler.rej_q", &d);
+        d.dtype        = RAD_I32;
+        buf_rej_tok_   = rad_decl_buffer(b, "sampler.rej_tok", &d);
+        buf_rej_idx_   = decl("sampler.rej_idx", RAD_I32, rows, ncand, RAD_BUF_PERSIST);
+        buf_rej_probs_ = decl("sampler.rej_probs", RAD_F32, rows, ncand, RAD_BUF_PERSIST);
+    }
     /* The coupled state plane, one row per sampled position, PERSIST because an upload fills it
      * before the run phase issues anything. A round's state belongs to the verify row that
      * follows it, so it rides the sampler's row array. */
@@ -249,6 +263,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
 
     if (!buf_params_ || !buf_params_late_ || !buf_hist_ || !buf_brk_ || !buf_ngram_ ||
         !buf_ngram_wl_ || !buf_mask_ ||
+        (reject_ && (!buf_rej_tok_ || !buf_rej_q_ || !buf_rej_idx_ || !buf_rej_probs_)) ||
         !buf_cand_i_ || !buf_cand_v_ || !buf_lp_ ||
         (vocab_parallel() && (!buf_pairs_ || !buf_gather_ || !buf_lp_g_))) {
         RAD_ERR("sampler: a staging buffer failed to declare");
@@ -301,6 +316,7 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     op_typical_   = op_cand("sample_typical");
     op_xtc_       = op_cand("sample_xtc");
     op_pick_      = op_cand("sample_pick");
+    if (reject_) op_reject_ = op_cand("sample_reject");
     /* The coupled verify, over the candidate plane the pick read. A row with no bound state keeps
      * the pick's token; a step with no bound row does not issue it. */
     if (couple_) {
@@ -396,6 +412,14 @@ int Sampler::stage_alloc() {
     ngram_stage_  = (int32_t*)rad_dev_alloc(rows * 2 * 4, RAD_MEM_HOST_PINNED);
     ngram_wl_stage_ = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     mask_stage_   = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
+    if (reject_) {
+        rej_tok_stage_   = (int32_t*)rad_dev_alloc(rows * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        rej_q_stage_     = (float*)rad_dev_alloc(rows * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
+        rej_idx_stage_   = (int32_t*)rad_dev_alloc(rows * cfg_.max_candidates * (int64_t)sizeof(int32_t),
+                                                   RAD_MEM_HOST_PINNED);
+        rej_probs_stage_ = (float*)rad_dev_alloc(rows * cfg_.max_candidates * (int64_t)sizeof(float),
+                                                 RAD_MEM_HOST_PINNED);
+    }
     /* The coupled rows, pinned: uploaded every coupled step, and a pageable source would turn the
      * async copy into a staged one with a host bounce (spec §8). */
     if (couple_)
@@ -419,11 +443,16 @@ int Sampler::stage_alloc() {
     }
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
-        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ || (couple_ && !couple_stage_) ||
-        (trav_ && !trav_stage_)) {
+        !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ ||
+        (reject_ && (!rej_tok_stage_ || !rej_q_stage_ || !rej_idx_stage_ || !rej_probs_stage_)) ||
+        (couple_ && !couple_stage_) || (trav_ && !trav_stage_)) {
+        const int64_t rej_bytes = reject_
+            ? rows * ((int64_t)sizeof(int32_t) + (int64_t)sizeof(float) +
+                      cfg_.max_candidates * ((int64_t)sizeof(int32_t) + (int64_t)sizeof(float)))
+            : 0;
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
-                               mask_words_ * 8 + 8)).c_str());
+                               mask_words_ * 8 + 8) + rej_bytes).c_str());
         stage_free();
         return RAD_E_NOMEM;
     }
@@ -439,6 +468,14 @@ void Sampler::stage_free() {
     if (ngram_stage_)    rad_dev_free(ngram_stage_,    RAD_MEM_HOST_PINNED);
     if (ngram_wl_stage_) rad_dev_free(ngram_wl_stage_, RAD_MEM_HOST_PINNED);
     if (mask_stage_)   rad_dev_free(mask_stage_,   RAD_MEM_HOST_PINNED);
+    if (rej_tok_stage_)   rad_dev_free(rej_tok_stage_,   RAD_MEM_HOST_PINNED);
+    if (rej_q_stage_)     rad_dev_free(rej_q_stage_,     RAD_MEM_HOST_PINNED);
+    if (rej_idx_stage_)   rad_dev_free(rej_idx_stage_,   RAD_MEM_HOST_PINNED);
+    if (rej_probs_stage_) rad_dev_free(rej_probs_stage_, RAD_MEM_HOST_PINNED);
+    rej_tok_stage_   = nullptr;
+    rej_q_stage_     = nullptr;
+    rej_idx_stage_   = nullptr;
+    rej_probs_stage_ = nullptr;
     if (couple_stage_) rad_dev_free(couple_stage_, RAD_MEM_HOST_PINNED);
     couple_stage_ = nullptr;
     if (trav_stage_) rad_dev_free(trav_stage_, RAD_MEM_HOST_PINNED);
@@ -704,6 +741,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_ngram_ = false;
     any_ngram_wl_ = false;
     any_couple_ = false;
+    any_reject_ = false;
+    any_reject_probs_ = false;
+    any_reject_idx_ = false;
+    std::vector<RejectRow> rej_rows;
+    rej_rows.swap(reject_rows_);
     cur_stage_ = params_stage_;
     lp_rows_.clear();
     /* The evidence snapshot this build owns; build_greedy never touches it. */
@@ -1093,6 +1135,72 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         if (walk) RAD_TRY(gr->rollback());
     }
 
+    if (!rej_rows.empty() && n_seq_ > 0 && has_reject()) {
+        for (int64_t r = 0; r < n_seq_; ++r) {
+            rej_tok_stage_[r] = -1;
+            rej_q_stage_[r]   = 0.0f;
+        }
+        bool need_probs = false;
+        bool need_idx = false;
+        bool need_aligned_probs = false;
+        for (const RejectRow& rr : rej_rows) {
+            if (rr.row < 0 || rr.row >= n_seq_) continue;
+            if (rr.draft_tok < 0 || !std::isfinite(rr.draft_q) || !(rr.draft_q > 0.0f)) continue;
+            if (rr.draft_idx != nullptr) {
+                if (!rr.draft_probs || rr.draft_k <= 0 || rr.draft_k > cfg_.max_candidates)
+                    return RAD_E_INVAL;
+                need_idx = true;
+                need_probs = true;
+            } else if (rr.draft_probs != nullptr) {
+                need_aligned_probs = true;
+                need_probs = true;
+            }
+        }
+        /* Do not mix token-ID-indexed shortlists and pre-aligned candidate-order probs in one launch. */
+        if (need_idx && need_aligned_probs) return RAD_E_INVAL;
+        if (need_probs) {
+            std::memset(rej_probs_stage_, 0,
+                        (size_t)n_seq_ * (size_t)cfg_.max_candidates * sizeof(float));
+        }
+        if (need_idx) {
+            const int64_t total = n_seq_ * cfg_.max_candidates;
+            for (int64_t k = 0; k < total; ++k) rej_idx_stage_[k] = -1;
+        }
+        for (const RejectRow& rr : rej_rows) {
+            if (rr.row < 0 || rr.row >= n_seq_) continue;
+            if (rr.draft_tok < 0 || !std::isfinite(rr.draft_q) || !(rr.draft_q > 0.0f)) continue;
+            /* Exactness guard: without full q(y), only deterministic proposals (q(x) >= 1) are
+             * exact. Stochastic rows lacking draft_probs stay at draft_tok=-1 -> exact target draw. */
+            if (!rr.draft_probs && rr.draft_q < 1.0f) continue;
+            rej_tok_stage_[rr.row] = rr.draft_tok;
+            rej_q_stage_[rr.row]   = std::min(rr.draft_q, 1.0f);
+            if (need_idx) {
+                const size_t base = (size_t)rr.row * (size_t)cfg_.max_candidates;
+                for (int64_t k = 0; k < cfg_.max_candidates; ++k) {
+                    rej_idx_stage_[base + (size_t)k]   = -1;
+                    rej_probs_stage_[base + (size_t)k] = 0.0f;
+                }
+                if (rr.draft_idx && rr.draft_probs) {
+                    std::memcpy(rej_idx_stage_ + base, rr.draft_idx,
+                                (size_t)rr.draft_k * sizeof(int32_t));
+                    std::memcpy(rej_probs_stage_ + base, rr.draft_probs,
+                                (size_t)rr.draft_k * sizeof(float));
+                }
+            } else if (need_probs) {
+                const size_t base = (size_t)rr.row * (size_t)cfg_.max_candidates;
+                std::memset(rej_probs_stage_ + base, 0,
+                            (size_t)cfg_.max_candidates * sizeof(float));
+                if (rr.draft_probs) {
+                    std::memcpy(rej_probs_stage_ + base, rr.draft_probs,
+                                (size_t)cfg_.max_candidates * sizeof(float));
+                }
+            }
+            any_reject_ = true;
+        }
+        any_reject_probs_ = any_reject_ && need_probs;
+        any_reject_idx_   = any_reject_ && need_idx;
+    }
+
     /* Whole build time, which is what the rank threads wait for at the barrier. */
     if ((int)log_level() >= (int)Log::Debug) {
         build_us_ += std::chrono::duration<double, std::micro>(
@@ -1156,6 +1264,10 @@ int Sampler::build_greedy(int64_t n) {
     any_ngram_ = false;
     any_ngram_wl_ = false;
     any_couple_ = false;
+    any_reject_ = false;
+    any_reject_probs_ = false;
+    any_reject_idx_ = false;
+    reject_rows_.clear();
     cur_stage_ = greedy_stage_;
     /* Nothing a step's build staged is written here: a drafter's pass is built right after the
      * step's chain was issued, whose uploads read the pinned staging only when the stream reaches
@@ -1262,6 +1374,19 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (any_couple_ && trav_)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_trav_), trav_stage_,
                                  n_seq_ * 2 * (int64_t)sizeof(int32_t), s));
+    const bool use_reject = any_reject_ && any_chain && has_reject();
+    if (use_reject) {
+        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_rej_tok_), rej_tok_stage_,
+                                 n_seq_ * (int64_t)sizeof(int32_t), s));
+        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_rej_q_), rej_q_stage_,
+                                 n_seq_ * (int64_t)sizeof(float), s));
+        if (any_reject_probs_)
+            RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_rej_probs_), rej_probs_stage_,
+                                     n_seq_ * cfg_.max_candidates * (int64_t)sizeof(float), s));
+        if (any_reject_idx_)
+            RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_rej_idx_), rej_idx_stage_,
+                                     n_seq_ * cfg_.max_candidates * (int64_t)sizeof(int32_t), s));
+    }
 
     const RadOperand o_logits = opd_rows(logits, n_seq_);
     const RadOperand o_params = opd_rows(buf_params_, n_seq_);
@@ -1357,6 +1482,17 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(issue(op_temp_late_, { o_cv, opd_rows(buf_params_late_, n_seq_) }));
 
     RAD_TRY(issue(op_pick_, { o_ci, o_cv, o_params, o_tok }));
+    /* Overwrite-only post-op behind sample_pick: rows with a valid rejection proposal replace
+     * their token via exact min(1, p/q) + residual resampling; non-speculative, bonus, greedy,
+     * and exactness-guarded rows leave sample_pick's token untouched (co-batch invariant). */
+    if (use_reject) {
+        RAD_TRY(issue(op_reject_, { o_ci, o_cv, o_params,
+                                    opd_rows(buf_rej_tok_, n_seq_),
+                                    opd_rows(buf_rej_q_, n_seq_),
+                                    any_reject_probs_ ? opd_rows(buf_rej_probs_, n_seq_) : opd_none(),
+                                    any_reject_idx_   ? opd_rows(buf_rej_idx_, n_seq_)   : opd_none(),
+                                    o_tok }));
+    }
     /* After the pick, over the same plane: a coupled row replaces the pick's token and an unbound
      * row keeps it. The issued step is recorded for the evidence line. */
     if (any_couple_) {

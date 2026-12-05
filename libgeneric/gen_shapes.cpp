@@ -494,6 +494,12 @@ extern "C" int gen_shape_sample_pick(const RadParam* p, int n_p, int operand, Ra
     GEN_RET(opd_idx(M, nc, nc), opd(kF32, M, nc), opd_sample_params(M), opd(kI32, M));
 }
 
+extern "C" int gen_shape_sample_reject(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), nc = PI("n_cand");
+    GEN_RET(opd_idx(M, nc, nc), opd(kF32, M, nc), opd_sample_params(M),
+            opd_idx(M, 0, nc), opd(kF32, M), opd(kF32, M, nc), opd_idx(M, nc, nc), opd(kI32, M));
+}
+
 extern "C" int gen_shape_layernorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), n = PI("n");
     const uint32_t D = DT("dtype");

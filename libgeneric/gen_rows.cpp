@@ -456,6 +456,12 @@ ROW_DEV_NOTUNE("sample_pick_f32", "sample_pick", "sample",
     "i32 cand_id, f32 cand_val, RadSampleParams, i32 tokens out",
     GEN_PRIO_ONLY, cSampleCand, gen_rad_sample_pick, nullptr, nullptr, nullptr, gen_shape_sample_pick, nullptr),
 
+ROW_DEV_NOTUNE("sample_reject_f32", "sample_reject", "sample",
+    "exact stochastic rejection sampling with min(1, p/q) acceptance and (p - q)_+ residual",
+    "n_cand in [1, 4096]; optional draft_probs and token-ID-indexed draft_idx",
+    "i32 cand_id, f32 cand_val, RadSampleParams, i32 draft_tok, f32 draft_q, f32 draft_probs?, i32 draft_idx?, i32 tokens out",
+    GEN_PRIO_ONLY, cSampleCand, gen_rad_sample_reject, nullptr, nullptr, nullptr, gen_shape_sample_reject, nullptr),
+
 ROW_DEV_NOTUNE("sample_merge_topk_f32", "sample_merge_topk", "sample",
     "vocab-parallel merge of gathered (u32 global id, f32 logit) pairs into sorted top-k candidates",
     "n_cand in [1, 4096]; chained at M <= 64",
