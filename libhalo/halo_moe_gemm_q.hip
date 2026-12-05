@@ -122,7 +122,8 @@
 #include <cstring>
 #include <type_traits>
 
-int halo_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain);   /* halo_moe_gemv.hip */
+int halo_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain);           /* halo_moe_gemv.hip */
+int halo_moe_i8a8_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls); /* halo_moe_gemv.hip */
 
 namespace {
 
@@ -1501,6 +1502,11 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         if constexpr (W4 == 2)
             if (form == 0 && g_moe_down_dec_pin == 0 && ncls == 2) {
                 const int grc = halo_moe_w4nl_gemv(a, stream, chain);
+                if (grc != RAD_E_UNSUPPORTED) return grc;
+            }
+        if constexpr (W4 == 5)
+            if (form == 0 && g_moe_down_dec_pin == 0) {
+                const int grc = halo_moe_i8a8_gemv(a, stream, chain, ncls);
                 if (grc != RAD_E_UNSUPPORTED) return grc;
             }
         /* The sorted operand's decode kernel: one block a run tile, G column tiles of output. */
