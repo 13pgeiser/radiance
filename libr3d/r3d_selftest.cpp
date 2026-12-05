@@ -7023,9 +7023,11 @@ static void check_kv_i4r() {
         t[3].shape[0] = nb; t[3].shape[1] = kvh; t[3].shape[2] = bs; t[3].shape[3] = rowb;
         t[3].stride[0] = kvh * bs * rowb; t[3].stride[1] = bs * rowb; t[3].stride[2] = rowb;
         t[3].stride[3] = 1;
+        /* i6r takes the chained form (no engine record here, so its wait and completion are
+         * no-ops), i4r the plain one: both kernels of the row are held to the codec. */
         const RadParam p[] = { pi("M", T), pi("head_dim", hd), pi("n_head_kv", kvh),
-                               pi("block_size", bs), ps("kv_dtype", dts) };
-        const int rc = launch_nosync(store, t, 4, p, 5);
+                               pi("block_size", bs), ps("kv_dtype", dts), pi("chain", bits == 6) };
+        const int rc = launch_nosync(store, t, 4, p, 6);
         hipDeviceSynchronize();
         char what[96];
         std::snprintf(what, sizeof(what), "kv_store_%s head_dim %lld (%s)", dts, hd, rad_kv_i4r_rot_name(rot));
@@ -7124,8 +7126,9 @@ static void check_kv_i4r() {
                     const RadParam pr[] = { pi("M", M), pi("head_dim", hd), pi("n_head", nq),
                                             pi("n_head_kv", nkv), pi("rot", rt), ps("q_dtype", "bf16"),
                                             st_pf("eps", 1e-6), st_pf("wadd", 1.0),
-                                            pi("block_size", bs), ps("kv_dtype", dts) };
-                    rcs[one] = one ? launch_nosync(fused, t, 12, pr, 10) : launch_nosync(pro, t, 9, pr, 8);
+                                            pi("block_size", bs), ps("kv_dtype", dts),
+                                            pi("chain", bits == 6) };   /* i6r: the chained form */
+                    rcs[one] = one ? launch_nosync(fused, t, 12, pr, 11) : launch_nosync(pro, t, 9, pr, 8);
                     hipDeviceSynchronize();
                     ok_[one].assign((size_t)(M * kw), 0);
                     oq[one].assign((size_t)(M * nq * hd), 0);
@@ -7178,12 +7181,18 @@ static void check_kv_i4r() {
         skip("RADIANCE_KV_I4R_ROTATE=%s: the attention rows serve only the default", rad_kv_i4r_rot_name(rot));
         return;
     }
-    struct CaseR { const char* row; int bits; long long q_len; };
+    auto gqfn = (Launch)dlsym(g_h, "r3d_rad_gate_had_quant_i8g");
+    if (!gqfn) { fail("r3d_rad_gate_had_quant_i8g is missing"); return; }
+    /* `ghq`: the gated row on the same inputs plus a gate, against the plain row then
+     * gate_had_quant_i8g over its out; every output byte must agree. */
+    struct CaseR { const char* row; int bits; long long q_len; const char* ghq = nullptr; };
     static const CaseR cases[] = {
-        { "attn_decode_h256_gqa6_bs4_i4r", 4, 1 },  { "attn_decode_h256_gqa6_bs4_i4r", 4, 4 },
-        { "attn_decode_h256_gqa6_bs4_i4r", 4, 10 },
-        { "attn_decode_h256_gqa6_bs4_i6r", 6, 1 },  { "attn_decode_h256_gqa6_bs4_i6r", 6, 4 },
-        { "attn_decode_h256_gqa6_bs4_i6r", 6, 10 },
+        { "attn_decode_h256_gqa6_bs4_i4r", 4, 1, "attn_decode_ghq_h256_gqa6_bs4_i4r" },
+        { "attn_decode_h256_gqa6_bs4_i4r", 4, 4, "attn_decode_ghq_h256_gqa6_bs4_i4r" },
+        { "attn_decode_h256_gqa6_bs4_i4r", 4, 10, "attn_decode_ghq_h256_gqa6_bs4_i4r" },
+        { "attn_decode_h256_gqa6_bs4_i6r", 6, 1, "attn_decode_ghq_h256_gqa6_bs4_i6r" },
+        { "attn_decode_h256_gqa6_bs4_i6r", 6, 4, "attn_decode_ghq_h256_gqa6_bs4_i6r" },
+        { "attn_decode_h256_gqa6_bs4_i6r", 6, 10, "attn_decode_ghq_h256_gqa6_bs4_i6r" },
         /* q_len 12 over context 2500 is a short chunk over a long context: the split-KV path. */
         { "attn_prefill_h256_gqa6_bs4_i4r", 4, 12 }, { "attn_prefill_h256_gqa6_bs4_i4r", 4, 33 },
         { "attn_prefill_h256_gqa6_bs4_i4r", 4, 70 },
@@ -7195,6 +7204,12 @@ static void check_kv_i4r() {
         for (int i = 0; i < rows(); ++i)
             if (row_at(i) && !std::strcmp(row_at(i)->name, cs.row)) k = row_at(i);
         if (!k || !k->launch) { fail("%s is missing", cs.row); continue; }
+        const RadKernelInfo* kg = nullptr;
+        if (cs.ghq) {
+            for (int i = 0; i < rows() && !kg; ++i)
+                if (row_at(i) && !std::strcmp(row_at(i)->name, cs.ghq)) kg = row_at(i);
+            if (!kg || !kg->launch) { fail("%s is missing", cs.ghq); continue; }
+        }
         const int bits = cs.bits;
         const char* dts = bits == 6 ? "i6r" : "i4r";
         const long long hd = 256, gqa = 6, nkv = 2, nh = nkv * gqa, bs = 4, ql = cs.q_len,
@@ -7257,12 +7272,13 @@ static void check_kv_i4r() {
                                         pi("block_size", bs), pi("causal", 1), pi("window", 0),
                                         pi("n_head", nh), pi("max_seqs", 1), pi("max_ctx", nb * bs),
                                         ps("q_dtype", "bf16"), ps("kv_dtype", dts),
-                                        RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale } };
+                                        RadParam{ "scale", RAD_P_F64, 0, 0, nullptr, (double)scale },
+                                        pi("chain", ctx > 100) };   /* the long context: chained form */
             char what[128];
             RadArgs pa{ nullptr, 0, p.data(), (int)p.size(), nullptr, 0, nullptr, 0, 1 };
             const long long bytes = k->scratch ? (long long)k->scratch(&pa) : 0;
-            std::snprintf(what, sizeof(what), "%s, q_len %lld, context %lld%s", cs.row, ql, ctx,
-                          bytes > 0 ? ", split-KV" : "");
+            std::snprintf(what, sizeof(what), "%s, q_len %lld, context %lld%s%s", cs.row, ql, ctx,
+                          bytes > 0 ? ", split-KV" : "", ctx > 100 ? ", chained" : "");
             if (bytes < 0 || (bytes == 0 && std::strncmp(cs.row, "attn_prefill_", 13))) {
                 fail("%s: the scratch hook gives %lld bytes from the params alone", what, bytes);
                 continue;
@@ -7290,6 +7306,62 @@ static void check_kv_i4r() {
             auto q2 = StDevScope::get_vec<uint16_t>(t[0].data, q.size());
             if (q2 != q) { fail("%s: the launch wrote the query", what); continue; }
             compare(what, ref, got, 5e-3);
+            if (kg) {
+                const long long grows = ql * nh, ng = hd / 128;
+                std::vector<uint16_t> gate((size_t)(grows * hd));
+                for (auto& x : gate) x = f32_to_bf16(draw(4.0f));
+                void* dgate = dv.put_vec(gate);
+                void* dq8 = dv.put(nullptr, (size_t)(grows * hd));
+                void* dsc = dv.put(nullptr, (size_t)(grows * ng) * 4);
+                void* gout = dv.put(nullptr, q.size() * 2);
+                void* cq8 = dv.put(nullptr, (size_t)(grows * hd));
+                void* csc = dv.put(nullptr, (size_t)(grows * ng) * 4);
+                void* cout = dv.put(nullptr, q.size() * 2);
+                RadTensor gt[11] = {};
+                for (int o = 0; o < 8; ++o) gt[o] = t[o];
+                gt[7].data = gout;
+                gt[8] = dense(dgate, RAD_BF16, grows, hd);
+                gt[9] = dense(dq8, RAD_I8, grows, hd);
+                gt[10] = dense(dsc, RAD_F32, grows, ng);
+                std::vector<RadParam> gp = p;
+                gp.push_back(pi("group", 128));
+                gp.push_back(ps("act", "sigmoid"));
+                RadArgs ga{ gt, 11, gp.data(), (int)gp.size(), nullptr, 0, nullptr, 0, 1 };
+                ga.scratch = dv.put(nullptr, (size_t)bytes);
+                ga.scratch_bytes = bytes;
+                const int rc2 = kg->launch(&ga, nullptr);
+                hipDeviceSynchronize();
+                int rc3 = -1;
+                if (rc2 == 0) {
+                    RadTensor ct[5] = { gt[8], dense(t[7].data, RAD_BF16, grows, hd),
+                                        dense(cq8, RAD_I8, grows, hd), dense(csc, RAD_F32, grows, ng),
+                                        dense(cout, RAD_BF16, grows, hd) };
+                    std::vector<RadParam> cp = { pi("M", grows), pi("n", hd), pi("group", 128),
+                                                 ps("dtype", "bf16"), ps("act", "sigmoid") };
+                    rc3 = launch_sync(gqfn, ct, 5, cp);
+                }
+                if (rc2 != 0 || rc3 != 0) {
+                    fail("%s, q_len %lld, context %lld: the %s launch returned %d", cs.ghq, ql, ctx,
+                         rc2 ? "gated" : "chain", rc2 ? rc2 : rc3);
+                } else {
+                    auto bd = [&](void* a0, void* a1, size_t n) {
+                        std::vector<uint8_t> h0(n), h1(n);
+                        hipMemcpy(h0.data(), a0, n, hipMemcpyDeviceToHost);
+                        hipMemcpy(h1.data(), a1, n, hipMemcpyDeviceToHost);
+                        long long d = 0;
+                        for (size_t i = 0; i < n; ++i) d += h0[i] != h1[i];
+                        return d;
+                    };
+                    const long long d0 = bd(gout, cout, (size_t)(grows * hd) * 2);
+                    const long long d1 = bd(dq8, cq8, (size_t)(grows * hd));
+                    const long long d2 = bd(dsc, csc, (size_t)(grows * ng) * 4);
+                    if (d0 || d1 || d2)
+                        fail("%s, q_len %lld, context %lld: %lld out, %lld code and %lld scale bytes differ",
+                             cs.ghq, ql, ctx, d0, d1, d2);
+                    else ok("%s, q_len %lld, context %lld: out/q8/scale byte-identical to the plain row then gate_had_quant_i8g",
+                            cs.ghq, ql, ctx);
+                }
+            }
         }
     }
 #endif

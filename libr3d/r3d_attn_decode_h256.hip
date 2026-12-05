@@ -1071,12 +1071,12 @@ void r3dh_r4dchain_attn_splitkv_combine_vec(const HaloArgs a, int splits, int ti
                                                                        HaloGateQuant{});
     r3dh_chain_done();
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1>
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
 void r3dh_attn_splitkv_combine_vec_gq_kernel(const HaloArgs a, int splits, int tile,
                                              const HaloGateQuant gq)
 {
-    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ>(a, splits, tile, gq);
+    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ, ROT>(a, splits, tile, gq);
 }
 
 // Merge. PF16=1 reads normalised f16 partials and folds l into the weight; PF16=0 reads
@@ -1250,12 +1250,12 @@ void r3dh_r4dchain_attn_splitkv_combine(const HaloArgs a, int splits, int tile)
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, ROT>(a, splits, tile, HaloGateQuant{});
     r3dh_chain_done();
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1>
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
 void r3dh_attn_splitkv_combine_gq_kernel(const HaloArgs a, int splits, int tile,
                                          const HaloGateQuant gq)
 {
-    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ>(a, splits, tile, gq);
+    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ, ROT>(a, splits, tile, gq);
 }
 
 // The gated merges are instantiated by the bs4 and gqa12 units that include this body and by this
@@ -1499,32 +1499,31 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     const int jobs3  = r3dh_q_total(*a) * a->q_heads;
     const bool vec   = splits <= 64 && jobs3 >= VECMIN;
     const int blocks = (jobs3 + JPB - 1) / JPB;
-    // A rotated cache's partials are un-rotated in the merge (ROT); the gated merges have no
-    // rotated form here, so a rotated row never passes `gq`.
+    // A rotated cache's partials are un-rotated in the merge (ROT), in f32 before the row is
+    // rounded, so a gated merge's gate and quantiser see the model's basis as they do over i8.
     constexpr int ROT = (OPT & O_I4R) ? 1 : 0;
-    if (ROT && gq) return -3;
     if (gq && gq->rot) {
         /* GQ 3: the rotated int8 quantiser (attn_paged_gate_had_quant) */
         if (vec)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 3>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 3, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
         else
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 3>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 3, ROT>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, TILE, *gq);
     } else if (gq) {
         if (vec && gq->i8)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 2>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 2, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
         else if (vec)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 1>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 1, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
         else if (gq->i8)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 2>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 2, ROT>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, TILE, *gq);
         else
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 1>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 1, ROT>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, TILE, *gq);
     } else if (vec && a->chain) {
@@ -1784,6 +1783,35 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs* a, RadStream 
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+/* attn_paged_gate_had_quant over the rotated caches at h256 / gqa 6 / 4-token pages: the rotated
+ * decode above, its merge un-rotating each row and then finishing it with the gate and
+ * gate_had_quant_i8g's codes, as the i8 ghq rows do. */
+template <int BITS>
+static int decode_ghq_rot(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT>(
+        a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
+        &r, (hipStream_t)s, &gq);
+}
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i4r_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa6_i4r_scratch(a);
+}
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa6_i6r_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa6_i6r_scratch(a);
+}
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa6_i4r(const RadArgs* a, RadStream s) {
+    return decode_ghq_rot<4>(a, s);
+}
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa6_i6r(const RadArgs* a, RadStream s) {
+    return decode_ghq_rot<6>(a, s);
 }
 
 /* ---- Gemma 4's sliding-window layers: head_dim 256, 2 queries per KV head, paged block 16, window a launch

@@ -1157,6 +1157,16 @@ static const RadConstraint cAttnDecodeGhqH256G6I8[] = {
     C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+static const RadConstraint cAttnDecodeGhqH256G6Bs4I4r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
+static const RadConstraint cAttnDecodeGhqH256G6Bs4I6r[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
+    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
+};
 static const RadConstraint cAttnDecodeGhqH256G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -2432,6 +2442,18 @@ ROW_DEV_NOTUNE("attn_decode_h128_gqa4_i8", "attn_paged", "attn",
     R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G4I8, r3d_rad_attn_decode_h128_gqa4_i8, r3d_rad_attn_decode_h128_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
 
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_i4r", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_i4r's geometry; gate_had_quant_i8g over the merged (token, head) rows, after the merge un-rotates them: sigmoid only, group 128",
+    "bf16 query, i4r kv cache (4-bit K and V rotated, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGhqH256G6Bs4I4r, r3d_rad_attn_decode_ghq_h256_gqa6_i4r, r3d_rad_attn_decode_ghq_h256_gqa6_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_i6r", "attn_paged_gate_had_quant", "attn",
+    "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+    "attn_decode_h256_gqa6_bs4_i6r's geometry; gate_had_quant_i8g over the merged (token, head) rows, after the merge un-rotates them: sigmoid only, group 128",
+    "bf16 query, i6r kv cache (6-bit K and V rotated, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R3D_PRIO_ATTN_DECODE, cAttnDecodeGhqH256G6Bs4I6r, r3d_rad_attn_decode_ghq_h256_gqa6_i6r, r3d_rad_attn_decode_ghq_h256_gqa6_i6r_scratch, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_i8", "attn_paged_gate_had_quant", "attn",
     "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
     "attn_decode_h256_gqa6_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
@@ -2993,6 +3015,12 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa2_bf16kv", "attn_decode_h256_gqa2_i8",
         "attn_decode_h256_gqa6_bf16kv", "attn_decode_h256_gqa6_i8",
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
+        /* ...and over the rotated caches, 4-token pages (r3d_attn_decode_h256.hip; their gated
+         * forms stay plain, as the i8 ones do) */
+        "attn_decode_h256_gqa6_bs4_i4r", "attn_decode_h256_gqa6_bs4_i6r",
+        /* the rotated caches' stores, plain and folded into the prologue (r3d_kv_store_i4r.hip) */
+        "kv_store_i4r", "kv_store_i6r",
+        "qk_norm_rope_gate_kv_store_i4r", "qk_norm_rope_gate_kv_store_i6r",
         "attn_decode_h128_gqa4_bf16kv", "attn_decode_h128_gqa4_i8",
         "attn_qrow_decode_h256_gqa2_bf16kv", "attn_qrow_decode_h256_gqa2_i8",
         /* the h512 qrow window at row counts <= 64 (r3dh_attn_window.hip) */

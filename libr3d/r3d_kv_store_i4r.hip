@@ -2,8 +2,8 @@
  * abi/rad_kv_i4r.h) on gfx11: a (token, head)'s K and V rotated (signed Hadamard) and quantised to
  * 4- or 6-bit midrise codes with one f16 scale each, written to the paged cache.
  *
- * libr4d/r4d_model_bf16.hip's kv_store_i4r (the plain store), ported onto libr3d's
- * wave helpers through r3d_kv_i4r.h (plain launches only: no chained form). Two waves a (token, head): wave 0 K, wave 1 V, each lane
+ * libr4d/r4d_model_bf16.hip's kv_store_i4r, ported onto libr3d's
+ * wave helpers through r3d_kv_i4r.h, with its chained form. Two waves a (token, head): wave 0 K, wave 1 V, each lane
  * holding head_dim / 32 contiguous elements. The bytes are libref's (rad_kvr_quant), byte for byte;
  * r3d_selftest holds them to that. The streamed form (kv_store_streamed_i4r, the host KV tier) is
  * not ported here. Head_dim 64, 128 or 256. */
@@ -50,9 +50,13 @@ __device__ __forceinline__ void kv_store_i4r_body(
     uint32_t kv_heads, uint32_t block_size, uint32_t blocks,                                     \
     uint32_t k_ld, uint32_t v_ld, float nrm, int rot
 #define R3D_KVR_ARGS k, v, slot, kv, kv_heads, block_size, blocks, k_ld, v_ld, nrm, rot
-template <int HD, int BITS>
+// CH `r4dchain` is the chained form (r3dh_chain.h): the body is a __device__ function, so every
+// block reaches r3dh_chain_done once whatever it stores.
+template <int HD, int BITS, class CH>
 __global__ __launch_bounds__(64) void r3d_kv_store_i4r_kernel(R3D_KVR_PARAMS) {
+    if (CH::on) r3dh_chain_wait();
     kv_store_i4r_body<HD, BITS>(R3D_KVR_ARGS);
+    if (CH::on) r3dh_chain_done();
 }
 #undef R3D_KVR_ARGS
 #undef R3D_KVR_PARAMS
@@ -94,9 +98,13 @@ extern "C" int r3d_rad_kv_store_i4r(const RadArgs* a, RadStream stream) {
     /* The host's 1 / sqrtf(head_dim), so the device multiplies by the same f32 (rad_kv_i4r_norm). */
     const float nrm = 1.0f / sqrtf((float)head_dim);
     const int rot = rad_kv_i4r_rot_mask();
-    hipStream_t st = (hipStream_t)stream;   /* never chained: the row is not in rad_kernel_chain */
+    hipStream_t st = (hipStream_t)stream;
+    /* the chained form at decode heights only (r3dh_chain_small's rule) */
+    const bool chain = r3dh_geti_or(a, "chain", 0) != 0 && T <= 64;
 #define R3D_KVR_L(KER, HD, B)                                                                    \
-    hipLaunchKernelGGL((KER<HD, B>), dim3((uint32_t)T, (uint32_t)kv_heads), dim3(64), 0, st,     \
+    if (chain) R3D_KVR_E(KER, HD, B, r4dchain); else R3D_KVR_E(KER, HD, B, HaloUnchained)
+#define R3D_KVR_E(KER, HD, B, CH)                                                                \
+    hipLaunchKernelGGL((KER<HD, B, CH>), dim3((uint32_t)T, (uint32_t)kv_heads), dim3(64), 0, st, \
                        (const uint16_t*)r3dh_p(k), (const uint16_t*)r3dh_p(v),                   \
                        (const int32_t*)r3dh_p(sm), (uint8_t*)r3dh_wp(kv),                        \
                        (uint32_t)kv_heads, (uint32_t)block_size, (uint32_t)n_blocks,             \
@@ -108,6 +116,7 @@ extern "C" int r3d_rad_kv_store_i4r(const RadArgs* a, RadStream stream) {
     else if (head_dim == 128) R3D_KVR_HD(128);
     else R3D_KVR_HD(256);
 #undef R3D_KVR_HD
+#undef R3D_KVR_E
 #undef R3D_KVR_L
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -115,8 +124,8 @@ extern "C" int r3d_rad_kv_store_i4r(const RadArgs* a, RadStream stream) {
 /* ---- qk_norm_rope_gate_kv_store over the rotated caches -------------------------------------
  *
  * The gated-attention prologue (split [q|gate], QK RMS norm, partial NeoX RoPE, gate copy) and the
- * rotated store in one launch, as libr4d/r4d_qk_norm_rope_gate.hip's I4R / I6R forms do (plain
- * launches only: no chained or streamed form). The prologue is libgeneric's
+ * rotated store in one launch, as libr4d/r4d_qk_norm_rope_gate.hip's I4R / I6R forms do (with
+ * the chained form; no streamed form here). The prologue is libgeneric's
  * gen_qk_norm_rope_gate_body, the one gfx11 runs for the other caches, transcribed: one block a
  * (token, head), 256 threads, one element a lane, the sum of squares a wave32 xor butterfly then the
  * eight wave partials in ascending order, the norm rounded to bf16 before the rotation. So q, k and
@@ -139,7 +148,7 @@ struct QkKvrStore {
     long cs_rows, int nq, int nkv, int rot, float eps, float wadd, int qg_pitch, int k_pitch,     \
     int cs_f32, int pos_i64, int w_f32, QkKvrStore kvs
 template <int HD, int BITS>
-__global__ __launch_bounds__(256) void r3d_qk_norm_rope_gate_kv_i4r_kernel(R3D_QKR_PARAMS) {
+__device__ __forceinline__ void r3d_qk_norm_rope_gate_kv_i4r_body(R3D_QKR_PARAMS) {
     constexpr int THR = 256;
     __shared__ float lds[THR / 32];
     const int tok = blockIdx.x, h = blockIdx.y;
@@ -220,6 +229,14 @@ __global__ __launch_bounds__(256) void r3d_qk_norm_rope_gate_kv_i4r_kernel(R3D_Q
         }
     }
 }
+template <int HD, int BITS, class CH>
+__global__ __launch_bounds__(256) void r3d_qk_norm_rope_gate_kv_i4r_kernel(R3D_QKR_PARAMS) {
+    if (CH::on) r3dh_chain_wait();
+    r3d_qk_norm_rope_gate_kv_i4r_body<HD, BITS>(QG, K, QO, KO, GO, WQ, WK, CS, POS, cs_rows, nq, nkv,
+                                                rot, eps, wadd, qg_pitch, k_pitch, cs_f32, pos_i64,
+                                                w_f32, kvs);
+    if (CH::on) r3dh_chain_done();
+}
 #undef R3D_QKR_PARAMS
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
        QK_V, QK_SLOT, QK_CACHE };
@@ -287,9 +304,13 @@ extern "C" int r3d_rad_qk_norm_rope_gate_kv_store_i4r(const RadArgs* args, RadSt
     const float eps  = (float)r3dh_getf(args, "eps", 1e-6);
     const float wadd = (float)r3dh_getf(args, "wadd", 0.0);
     const int cs_f32 = cs->dtype == RAD_F32, pos_i64 = po->dtype == RAD_I64, w_f32 = wk->dtype == RAD_F32;
-    hipStream_t st = (hipStream_t)stream;   /* never chained: the row is not in rad_kernel_chain */
+    hipStream_t st = (hipStream_t)stream;
+    /* the chained form at decode heights only (r3dh_chain_small's rule) */
+    const bool chain = r3dh_geti_or(args, "chain", 0) != 0 && M <= 64;
 #define R3D_QKR_L(HD, B)                                                                          \
-    hipLaunchKernelGGL((r3d_qk_norm_rope_gate_kv_i4r_kernel<HD, B>), dim3((uint32_t)M, (uint32_t)(nq + nkv)), \
+    if (chain) R3D_QKR_E(HD, B, r4dchain); else R3D_QKR_E(HD, B, HaloUnchained)
+#define R3D_QKR_E(HD, B, CH)                                                                      \
+    hipLaunchKernelGGL((r3d_qk_norm_rope_gate_kv_i4r_kernel<HD, B, CH>), dim3((uint32_t)M, (uint32_t)(nq + nkv)), \
                        dim3(256), 0, st, (const uint16_t*)r3dh_p(qg), (const uint16_t*)r3dh_p(k),   \
                        (uint16_t*)r3dh_wp(qo), (uint16_t*)r3dh_wp(ko), (uint16_t*)r3dh_wp(go),     \
                        r3dh_p(wq), r3dh_p(wk), r3dh_p(cs), r3dh_p(po), (long)cs_rows, (int)nq,     \
@@ -300,6 +321,7 @@ extern "C" int r3d_rad_qk_norm_rope_gate_kv_store_i4r(const RadArgs* args, RadSt
     else if (hd == 128) R3D_QKR_HD(128);
     else R3D_QKR_HD(256);
 #undef R3D_QKR_HD
+#undef R3D_QKR_E
 #undef R3D_QKR_L
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
