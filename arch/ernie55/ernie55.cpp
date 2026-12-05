@@ -39,6 +39,8 @@
 #include "chat.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 
@@ -1019,7 +1021,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
-    out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* Chained launches are opt-in (RADIANCE_ERNIE_CHAIN=1), as deepseek41 has them: on 2x R9700 at
+     * tp 2 with the collectives through pinned host memory (--p2p off) and expert_tiered placement,
+     * chaining deadlocks within a few decode steps -- one rank waits in r4d_ar_oneshot_2rank_exact
+     * while the other's full queue stops at a slot whose header was never published -- with or
+     * without the DSpark drafter, and does not without chaining. 2.5.0 never chained this model. */
+    if (const char* s = std::getenv("RADIANCE_ERNIE_CHAIN"); s && !std::strcmp(s, "1"))
+        out->chain_pays = RAD_CHAIN_ALWAYS;
     /* The trunk this plugin can shard: layers 1..n split their shared expert's intermediate AND
      * fc2 (`ffn_latent_out`) on identical 256-wide latent column slices (IQ8R: a code a weight and
      * a u8 scale per 256 of K), fold the local partials together and pay one exact 4096-wide bf16
