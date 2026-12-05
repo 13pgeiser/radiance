@@ -495,6 +495,7 @@ int64_t r4d_rad_mtp_enter_scratch(const RadArgs*);
 int     r4d_rad_hc_read        (const RadArgs*, RadStream);
 int64_t r4d_rad_hc_read_scratch(const RadArgs*);
 int     r4d_rad_hc_write       (const RadArgs*, RadStream);
+int     r4d_rad_hc_write_read  (const RadArgs*, RadStream);
 
 /* -- all-reduce (r4d_ar_entry.hip) -- */
 int  r4d_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
@@ -874,6 +875,7 @@ int r4d_shape_mhc_post(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_hc_write_read  (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_mul_weight     (const RadParam*, int, int operand, RadOpdDesc*);

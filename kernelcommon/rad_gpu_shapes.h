@@ -547,6 +547,18 @@ extern "C" int RAD_SHAPES_FN(shape_hc_read)(const RadParam* p, int n_p, int oper
     RAD_SHAPE_PICK(l);
 }
 
+/* hc_read's eleven operands (h and x in-out) and the previous write's gains. */
+extern "C" int RAD_SHAPES_FN(shape_hc_write_read)(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    if (operand == 11) {
+        const int64_t M = pi(p, n_p, "M"), hc = pi(p, n_p, "hc");
+        if (M <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+        const RadOpdDesc l[] = { in_unit(opd(dt_act(p, n_p, "dtype"), M, hc)) };
+        return pick(out, 0, l, 1);
+    }
+    return RAD_SHAPES_FN(shape_hc_read)(p, n_p, operand, out);
+}
+
 /* add and mul share an operand list. Only the elementwise form is described, the one every caller
  * issues; the broadcast form (`b` of exactly n elements against M rows) is a second geometry. */
 extern "C" int RAD_SHAPES_FN(shape_binary)(const RadParam* p, int n_p, int operand,

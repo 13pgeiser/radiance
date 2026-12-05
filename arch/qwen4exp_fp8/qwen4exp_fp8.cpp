@@ -194,6 +194,9 @@ struct Model {
     rad_buf b_h = 0;
     ActQ  a_x{};
     rad_buf b_inj = 0;
+    /* The feed-forward connections' gains, apart from the mixers' (b_inj), so a read that folds in
+     * the previous write (hc_write_read) reads one and writes the other. */
+    rad_buf b_inj2 = 0;
 
     /* the attention block's own activations, shared across the 12 attention layers */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_rope_cs = 0, b_gate = 0;
@@ -296,6 +299,13 @@ struct Model {
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
 };
+
+/* hc_write_read's rows: decode and verify steps (several sequences at depth 3 included). */
+constexpr int64_t kHcWreadRows = 16;
+static bool hc_wread_on() {
+    const char* e = getenv("RADIANCE_HC_WRITE_READ");
+    return !(e && e[0] == '0');
+}
 
 static Model g_model[MAX_SLOTS];
 
@@ -1082,6 +1092,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_x.q8_rot = true;
     }
     m.b_inj = decl_b(b, nm.f("hc_inj"), g.act_dtype, {T, m.hccfg.hc});
+    m.b_inj2 = decl_b(b, nm.f("hc_inj2"), g.act_dtype, {T, m.hccfg.hc});
 
     m.b_qg     = decl_b(b, nm.f("attn_qg"),  g.act_dtype, {T, g.n_head, 2 * g.head_dim});
     m.b_k      = decl_b(b, nm.f("attn_k"),   g.act_dtype, {T, kv_dim});
@@ -1425,6 +1436,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 pre, (long long)l);
         RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
                                         m.hccfg, hw, mixs));
+        /* The previous layer's feed-forward write folded into this read (hc_write_read) at decode
+         * heights. RADIANCE_HC_WRITE_READ=0 keeps the pair. */
+        if (l > 0 && hc_wread_on())
+            RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, m.b_inj2, kHcWreadRows));
 
         /* `Src::norm = nullptr` is the blocks' "input already normed and quantised" mode, and
          * `add_out = false` stops them adding into the stream; the connection's write half does
@@ -1522,11 +1537,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * the shared arm takes, so the routed arm declares no quantiser of its own. */
         HyperConn::Config fcfg = m.hccfg;
         HyperConn::Wire   fw   = hw;
+        fw.inj = m.b_inj2;
         if (m.moecfg.expert_rot && !m.trunk_rot) {
             fcfg.rotate = 1; fw.rq = m.a_hr.cq(); fw.rs = m.a_hr.cs();
         }
         RAD_ARCH_TRY(lay.hc_ffn.declare(b, nm, g, nm.f("blk.%lld.ffn_hc", (long long)l),
                                         fcfg, fw, ffns));
+        if (hc_wread_on())
+            RAD_ARCH_TRY(lay.hc_ffn.declare_wread(b, m.b_inj, kHcWreadRows));
 
         MoeQ::Src ms{};
         ms.cfg              = m.moecfg;
@@ -2115,12 +2133,27 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     /* The pass's first full-attention layer with an indexer makes what every such layer shares of
      * its step (QsaIndexer::step, `first`). */
     bool qsa_first = true;
+    /* A write held back to ride the next connection's read (hc_write_read); issued on its own
+     * wherever anything between would read the stream. */
+    const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
+    const HyperConn* pend = nullptr;
+    auto wflush = [&] { if (pend) { pend->write(c, T, 0, T); pend = nullptr; } };
+    auto wdefer = [&](const HyperConn& hcn) {
+        wflush();
+        if (wfuse && !hcn.takes_ar(T)) pend = &hcn;
+        else hcn.write(c, T, 0, T);
+    };
+    auto rd = [&](const HyperConn& hcn) {
+        if (pend && hcn.wread_takes(*pend, T, batch->ckpt_cut)) { hcn.wread(c, T); pend = nullptr; return; }
+        wflush();
+        hcn.read_pieces(c, T, batch->ckpt_cut);
+    };
     for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
         const Layer& l = m.layers[(size_t)li];
         /* Before the attention connection reads the stream, which is where the reference puts it. */
-        if (li == m.ple_layer) m.ple.step(c, batch);
+        if (li == m.ple_layer) { wflush(); m.ple.step(c, batch); }
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */
-        l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
+        rd(l.hc_mix);
         if (li > 0) issue_taps(c, m, li - 1, T);
         /* The calibration taps read the codes the mixer's GEMMs read: its input before it runs,
          * its output projection's input before the feed-forward's connection reuses the pair. */
@@ -2154,15 +2187,17 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
             prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                     : l.op_pf_router,
                             l.mlp.w_router, T);
-        l.hc_mix.write(c, T, 0, T);
-        dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
-        l.hc_ffn.read_pieces(c, T, batch->ckpt_cut);
+        wdefer(l.hc_mix);
+        if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
+        rd(l.hc_ffn);
         l.mlp.step(c, batch);
-        l.hc_ffn.write(c, T, 0, T);
+        wdefer(l.hc_ffn);
         /* The request's control vector, on the stream the write just finished. */
+        if (l.proj.steered()) wflush();
         l.proj.step(c, batch, 0, T);
-        dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
+        if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
+    wflush();
     m.calib.after_step(c, T);
 }
 
