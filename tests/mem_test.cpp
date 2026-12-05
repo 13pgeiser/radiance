@@ -8271,6 +8271,8 @@ TEST(sweep_dead_leaves_a_shared_prefix_and_a_live_sequence_alone) {
     auto next = b;                                     /* b's next turn: one block more */
     next.insert(next.end(), 16, 5);
     CHECK_EQ(x.f.pc.lookup(next, {}).n_linear_tokens, 320);   /* b and the shared head intact */
+    /* Undeferred dead row a (resume == 0) is dropped rather than lingering as a zombie. */
+    CHECK_EQ(x.t.sessions().size(), 1u);
 
     /* A live sequence's blocks are not given up, whatever the snapshots say. */
     TierFixture y(/*with_linear=*/true, /*ckpt_slots=*/8);
@@ -8282,9 +8284,11 @@ TEST(sweep_dead_leaves_a_shared_prefix_and_a_live_sequence_alone) {
     CHECK_EQ(y.f.pc.size(), 19ll);
 }
 
-/* Intact chat / windowed conversations whose deepest snapshot sits below the tip must neither
- * have their cached tail reclaimed nor make repeat sweeps scan shared prefixes quadratically. */
-TEST(sweep_dead_preserves_intact_chat_with_snapshot_below_tip) {
+/* Intact hybrid conversations whose deepest snapshot sits below the tip have unusable
+ * post-checkpoint tail blocks (admit_one clamps reuse to n_linear_tokens): reclaim unshared tail
+ * blocks in the linear pass and cut each row to its snapshot so subsequent sweeps skip in O(1),
+ * while preserving the shared checkpointed prefix and any blocks shared with another session. */
+TEST(sweep_dead_reclaims_intact_chat_tail_and_cuts_to_snapshot) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
 
@@ -8301,16 +8305,143 @@ TEST(sweep_dead_preserves_intact_chat_with_snapshot_below_tip) {
     x.f.kv.free_sequence(3);
 
     CHECK_EQ(x.f.pc.evict_lru(1), 1);
-    CHECK_EQ(x.f.pc.sweep_dead(), 19);
+    /* victim (19) + chat_a unique tail (10) + chat_b unique tail (10) = 39 dead blocks reclaimed. */
+    CHECK_EQ(x.f.pc.sweep_dead(), 39);
     CHECK_EQ(x.f.pc.stats().ckpt_dead, 1ll);
-    CHECK_EQ(x.f.pc.size(), 30ll);   /* chat_a (20 blocks) + chat_b unique suffix (10 blocks) */
+    CHECK_EQ(x.f.pc.size(), 10ll);   /* shared checkpointed prefix [0, 160) stays intact */
 
     const auto rows = x.t.sessions();
     REQUIRE_EQ(rows.size(), 2u);
-    for (const auto& row : rows) CHECK_EQ(row.n_tokens, 320);
+    for (const auto& row : rows) CHECK_EQ(row.n_tokens, 160);
     CHECK_EQ(x.f.pc.lookup(chat_a, {}).n_linear_tokens, 160);
     CHECK_EQ(x.f.pc.lookup(chat_b, {}).n_linear_tokens, 160);
     CHECK_EQ(x.f.pc.sweep_dead(), 0);
+}
+
+/* Interior-block eviction (tip present with valid tip snapshot, middle block missing): forward
+ * `reach` walk catches the gap, retires unreachable snapshots past `reach`, reclaims both
+ * unreachable blocks in (reach, n) and unusable blocks in [resume, reach), and cuts the row. */
+TEST(sweep_dead_catches_interior_block_eviction) {
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+    const auto a = tok_run(38000, 320);                /* 20 blocks */
+    publish_hybrid(x, 1, a, { 80, 160, 320 });         /* checkpoints at blocks 5, 10, 20 */
+    x.f.kv.free_sequence(1);
+    x.f.pc.drop_offdevice(chain_of(a)[7]);             /* interior gap at block 7 */
+    CHECK_EQ(x.f.pc.size(), 19ll);
+
+    /* Blocks 8..19 (12 unreachable past gap) + blocks 5..6 (2 past resume=5) = 14 reclaimed. */
+    CHECK_EQ(x.f.pc.sweep_dead(), 14);
+    CHECK_EQ(x.f.pc.stats().ckpt_dead, 2ll);           /* snapshots at 160 and 320 retired */
+    CHECK_EQ(x.f.pc.size(), 5ll);
+    const CacheHit h = x.f.pc.lookup(a, {});
+    CHECK_EQ(h.n_attn_tokens, 80);
+    CHECK_EQ(h.n_linear_tokens, 80);
+    REQUIRE_EQ(x.t.sessions().size(), 1u);
+    CHECK_EQ(x.t.sessions()[0].n_tokens, 80);
+    CHECK_EQ(x.f.pc.sweep_dead(), 0);
+}
+
+/* Intact tail reclamation respects shared prefixes (owners > 1), live sequences, held waiting
+ * requests, and in-flight host-to-device promotions. */
+TEST(sweep_dead_intact_tail_respects_shared_live_held_and_promoting_blocks) {
+    /* (A) Shared prefix past A's snapshot is owned by sound session B (owners == 2). */
+    {
+        TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
+        x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+        auto a = tok_run(39000, 320);                  /* 20 blocks, snapshot at 160 */
+        auto b = a;
+        for (size_t i = 240; i < b.size(); ++i) b[i] += 19; /* shares blocks 0..14 with a */
+        publish_hybrid(x, 1, a, { 160 });
+        x.f.kv.free_sequence(1);
+        publish_hybrid(x, 2, b, { 320 });              /* sound row needing blocks 0..19 */
+        x.f.kv.free_sequence(2);
+
+        CHECK_EQ(x.f.pc.sweep_dead(), 5);              /* only a's unique blocks 15..19 */
+        CHECK_EQ(x.f.pc.size(), 20ll);
+        auto next_b = b;
+        next_b.insert(next_b.end(), 16, 3);
+        CHECK_EQ(x.f.pc.lookup(next_b, {}).n_linear_tokens, 320);
+        CHECK_EQ(x.f.pc.lookup(a, {}).n_linear_tokens, 160);
+    }
+
+    /* (B) Live sequence and held waiting request protect tail blocks until released. */
+    {
+        TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
+        x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+        const auto live_p = tok_run(39500, 320);
+        publish_hybrid(x, 1, live_p, { 160 });         /* sequence 1 remains live */
+
+        const auto held_p = tok_run(39900, 320);
+        publish_hybrid(x, 2, held_p, { 160 });
+        x.f.kv.free_sequence(2);
+        auto held_q = held_p;
+        held_q.insert(held_q.end(), 16, 9);
+        x.f.pc.hold(99, held_q, {});
+
+        CHECK_EQ(x.f.pc.sweep_dead(), 0);
+        CHECK_EQ(x.f.pc.size(), 40ll);
+
+        x.f.pc.release(99);
+        CHECK_EQ(x.f.pc.sweep_dead(), 10);
+        CHECK_EQ(x.f.pc.size(), 30ll);
+        CHECK_EQ(x.f.pc.lookup(held_p, {}).n_linear_tokens, 160);
+    }
+
+    /* (C) Mid-promotion off-device entry is never forgotten or erased by sweep_dead(). */
+    {
+        TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/4);
+        const auto p = tok_run(40300, 64);             /* 3 blocks (48 tokens) + tail */
+        publish(x.f, 1, p, 48);
+        x.f.kv.free_sequence(1);
+        copy_now(x.t);
+        CHECK_EQ(x.f.pc.drop_clean(), 3);
+
+        const auto ch = chain_of(p);
+        TierJob j1;
+        REQUIRE(x.t.plan_promote(ch[1], &j1));
+        x.f.pc.drop_offdevice(ch[2]);                  /* reach = 2, resume = 0 */
+        CHECK_EQ(x.f.pc.sweep_dead(), 0);
+        CHECK(!x.t.doomed(ch[1]));
+    }
+
+    /* (D) Uncommitted reserved checkpoint in [resume, reach) stops reclamation at that block. */
+    {
+        TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
+        x.f.pc.set_policy(std::make_unique<KeepAll>());
+        const auto rsv = tok_run(40600, 160);          /* 10 blocks, no committed checkpoint */
+        publish_hybrid(x, 1, rsv, {});
+        x.f.kv.free_sequence(1);
+        const auto ch = chain_of(rsv);
+        int32_t slot = -1;
+        CHECK_OK(x.f.pc.reserve_checkpoint(1, 160, ch[9], &slot));
+        CHECK_EQ(x.f.pc.sweep_dead(), 0);
+        CHECK_EQ(x.f.pc.size(), 10ll);
+    }
+
+    /* (E) Two rows sharing a dead tail past both snapshots must NOT mutually pin each other. */
+    {
+        TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
+        x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+        auto a = tok_run(41200, 320);                  /* 20 blocks, snapshot at 160 */
+        auto b = a;
+        for (size_t i = 240; i < b.size(); ++i) b[i] += 23; /* shares dead blocks 10..14 */
+        publish_hybrid(x, 1, a, { 160 });
+        x.f.kv.free_sequence(1);
+        publish_hybrid(x, 2, b, { 160 });
+        x.f.kv.free_sequence(2);
+
+        CHECK_EQ(x.f.pc.sweep_dead(), 15);
+        CHECK_EQ(x.f.pc.size(), 10ll);
+        const auto rows = x.t.sessions();
+        REQUIRE_EQ(rows.size(), 2u);
+        for (const auto& r : rows) CHECK_EQ(r.n_tokens, 160);
+        CHECK_EQ(x.f.pc.sweep_dead(), 0);
+    }
 }
 
 /* Two conversations of 0.6 of the pool each, as the scheduler leaves them: A published and copied
