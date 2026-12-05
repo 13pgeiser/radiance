@@ -1697,8 +1697,23 @@ uint64_t& seen_age(uint32_t ev) {
 int host_wait(hsa_signal_t sig) {
     if (hsa_signal_load_scacquire(sig) != 0) {
         if (!interrupts(sig)) {
-            device_set_error("a host wait on a signal that raises no interrupt");
-            return RAD_E_DEVICE;
+            /* An interrupt signal the runtime made without a KFD event. ROCr hands these out
+             * silently once the process's 4096 signal events (KFD_SIGNAL_EVENT_LIMIT) are taken,
+             * as rocprofiler-sdk's eager 4096-signal pool does at its first intercepted queue
+             * (until rocm-systems 369f81458c). There is nothing to wait on in the driver, so this
+             * wait polls, with the same fault check and stall dump. Only such a process pays. */
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true, std::memory_order_relaxed))
+                RAD_WARN("device: the runtime made a signal without a KFD event (the process's "
+                         "event slots are taken, e.g. by a profiler); host waits on them poll");
+            Stall st("a synchronisation (polled: the signal has no KFD event)");
+            while (hsa_signal_load_scacquire(sig) != 0) {
+                if (G().faulted.load(std::memory_order_acquire)) return RAD_E_DEVICE;
+                st.check();
+                const timespec ts{0, 20000};
+                nanosleep(&ts, nullptr);
+            }
+            return RAD_OK;
         }
         Stall st("a synchronisation");
         kfd_event_data ev[2] = {};
@@ -2239,7 +2254,8 @@ Sig* sig_get(bool irq) {
     g->irq = irq;
     const hsa_status_t st = irq ? hsa_signal_create(0, 0, nullptr, &g->h)
                                 : hsa_amd_signal_create(0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &g->h);
-    if (st != HSA_STATUS_SUCCESS || (irq && !interrupts(g->h))) return nullptr;
+    /* An interrupt signal without a KFD event is kept: host_wait polls it (see there). */
+    if (st != HSA_STATUS_SUCCESS) return nullptr;
     p.by_handle[g->h.handle] = g.get();
     return g.release();
 }
