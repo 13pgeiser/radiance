@@ -2131,6 +2131,23 @@ static const RadConstraint cGemmW4A8Prefill[] = {
     C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
     C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8"),
 };
+/* Fused DFlash2 prepare conv + 128-wide FWHT + int8 activation quantisation (group 128 or 256)
+ * and finish conv + in-place residual add + RMSNorm (r4d_dflash_conv_fused.hip). */
+static const RadConstraint cDflashConvHadQuantI8g[] = {
+    C_GE("T", 1), C_LE("T", 65535),
+    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
+    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDflashConvAddRmsNorm[] = {
+    C_GE("T", 1), C_LE("T", 65535),
+    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_GE("group_size", 1), C_LE("group_size", 256),
+    C_IN("dtype", "bf16"),
+};
 
 /* =================================================================================== tunables
  *
@@ -4676,6 +4693,20 @@ ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
     "bf16 in, int8 out in PLAIN ROW-MAJOR order with an f32 scale of amax/127 per (row, 256 columns); the factor of 128 is left to the weight's stored scale",
     R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_had_quant_act_i8g),
 
+ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
+    "fused DFlash2 prepare conv, 128-wide FWHT and symmetric int8 activation quantisation",
+    "T 1..65535, hidden_size a multiple of 128, taps 2 or 4, pow2 group_size 4..128, quant group 128 or 256",
+    "bf16 x / delta / base in, int8 codes and f32 per-group scales out; byte-identical to dflash_conv followed by had_quant_act_i8g",
+    R4D_PRIO_ONLY, cDflashConvHadQuantI8g, r4d_rad_dflash_conv_had_quant_i8g, nullptr, nullptr,
+    nullptr, r4d_shape_dflash_conv_had_quant_i8g),
+
+ROW_DEV_NOTUNE("dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflash",
+    "fused DFlash2 finish conv, in-place residual add and RMSNorm",
+    "T 1..65535, hidden_size a multiple of 32, taps 2 or 4, pow2 group_size 1..256, disjoint src / x / y",
+    "bf16 src / delta / base in, bf16 x inout, f32 or bf16 w in, bf16 y out; byte-identical to dflash_conv followed by add_rmsnorm",
+    R4D_PRIO_ONLY, cDflashConvAddRmsNorm, r4d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr,
+    nullptr, r4d_shape_dflash_conv_add_rmsnorm),
+
 /* QSA (docs/QSA.md). The work list: one workgroup per potential block. */
 
 /* One workgroup per token; most exit on the second compare. */
@@ -5467,6 +5498,7 @@ extern "C" int rad_kernel_chain(int i) {
          * convolution and the verify-height reductions */
                 "gemm_fp8a8_nt_m16", "gemm_i8a8_nt_m16", "quant_act_fp8", "quant_act_fp8_g32", "rmsnorm_bf16",
                 "add_rmsnorm_bf16",
+                "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
         "gemm_i8a8_multi_m16",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,

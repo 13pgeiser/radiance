@@ -98,4 +98,47 @@ extern "C" int r4d_shape_attn_combine(const RadParam* p, int n_p, int operand, R
                                 opd((uint32_t)RAD_BF16, M, h, d) };
     R4D_PICK(list);
 }
+
+/* Fused DFlash2 prepare conv + 128-wide FWHT + i8g quantisation:
+ * x [T, H], delta [T, taps*NG], base [taps, H], q [T, H] i8, scale [T, H/group] f32. */
+extern "C" int r4d_shape_dflash_conv_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    const int64_t T    = pi(p, n_p, "T");
+    const int64_t H    = pi(p, n_p, "hidden_size");
+    const int64_t taps = pi(p, n_p, "taps");
+    const int64_t NG   = pi(p, n_p, "NG");
+    const int64_t grp  = pi(p, n_p, "group", 128);
+    if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0 || grp <= 0 || (H % grp) != 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc list[] = {
+        opd(D, T, H),
+        opd(D, T, taps * NG),
+        opd(D, taps, H),
+        opd((uint32_t)RAD_I8, T, H),
+        opd((uint32_t)RAD_F32, T, H / grp),
+    };
+    R4D_PICK(list);
+}
+
+/* Fused DFlash2 finish conv + in-place residual add + RMSNorm:
+ * src [T, H], delta [T, taps*NG], base [taps, H], x [T, H], w [H] f32, y [T, H]. */
+extern "C" int r4d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t T    = pi(p, n_p, "T");
+    const int64_t H    = pi(p, n_p, "hidden_size");
+    const int64_t taps = pi(p, n_p, "taps");
+    const int64_t NG   = pi(p, n_p, "NG");
+    if (T <= 0 || H <= 0 || taps <= 0 || NG <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc list[] = {
+        opd(D, T, H),
+        opd(D, T, taps * NG),
+        opd(D, taps, H),
+        opd(D, T, H),
+        opd((uint32_t)RAD_F32, H),
+        opd(D, T, H),
+    };
+    R4D_PICK(list);
+}
 #undef R4D_PICK

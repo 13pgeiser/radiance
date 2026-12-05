@@ -16896,6 +16896,297 @@ static void add_rmsnorm_numeric(const Plugin& pl) {
         }
 }
 
+/* ---- dflash_conv_had_quant_i8g, against dflash_conv + had_quant_act_i8g --------------------- */
+static void dflash_conv_had_quant_i8g_numeric(const Plugin& pl) {
+    const RadKernelInfo* cv  = find(pl, "dflash_conv_t2_g16_bf16");
+    const RadKernelInfo* q1  = find(pl, "had_quant_act_i8g");
+    const RadKernelInfo* q2  = find(pl, "had_quant_act_iq8r");
+    const RadKernelInfo* fz  = find(pl, "dflash_conv_had_quant_i8g_bf16");
+    if (!cv || !q1 || !q2 || !fz) {
+        ok("dflash_conv_had_quant_i8g vs dflash_conv + had_quant_act_i8g", false, "rows absent");
+        return;
+    }
+
+    struct Case { int64_t T, H, bsz; };
+    for (const Case& c : { Case{16, 256, 8}, Case{32, 4096, 16}, Case{64, 5120, 16} }) {
+        const int64_t taps = 2, group = 16, NG = c.H / group, dpitch = 2 * taps * NG;
+        std::vector<uint16_t> hx((size_t)(c.T * c.H)), hd((size_t)(c.T * dpitch)),
+                              hb((size_t)(taps * c.H));
+        for (int64_t t = 0; t < c.T; ++t)
+            for (int64_t h = 0; h < c.H; ++h)
+                hx[(size_t)(t * c.H + h)] = h_to_bf16(0.031f * (float)((t * 29 + h * 13) % 71) - 1.1f);
+        for (int64_t t = 0; t < c.T; ++t)
+            for (int64_t j = 0; j < dpitch; ++j)
+                hd[(size_t)(t * dpitch + j)] = h_to_bf16(0.017f * (float)((t * 11 + j * 19) % 37) - 0.3f);
+        for (int64_t k = 0; k < taps; ++k)
+            for (int64_t h = 0; h < c.H; ++h)
+                hb[(size_t)(k * c.H + h)] = h_to_bf16(0.023f * (float)((k * 41 + h * 7) % 53) - 0.6f);
+
+        void* dx = dput(hx), *dd = dput(hd), *db = dput(hb);
+        void* dh2 = dalloc((size_t)(c.T * c.H) * 2);
+        if (!dx || !dd || !db || !dh2) {
+            ok("dflash_conv_had_quant_i8g alloc", false, "hipMalloc failed");
+            return;
+        }
+        for (const int64_t qgrp : { (int64_t)128, (int64_t)256 }) {
+            const int64_t nkb = c.H / qgrp;
+            const RadKernelInfo* qr = qgrp == 256 ? q2 : q1;
+            void* dq0 = dalloc((size_t)(c.T * c.H));
+            void* ds0 = dalloc((size_t)(c.T * nkb) * 4);
+            if (!dq0 || !ds0) { ok("dflash_conv_had_quant_i8g alloc", false, "hipMalloc failed"); return; }
+            int rc = launch_row(cv,
+                { T(dx, RAD_BF16, { c.T, c.H }), T(dd, RAD_BF16, { c.T, dpitch }),
+                  T(db, RAD_BF16, { taps, c.H }), T(dh2, RAD_BF16, { c.T, c.H }) },
+                { PI("T", c.T), PI("hidden_size", c.H), PI("taps", taps), PI("group_size", group),
+                  PI("NG", NG), PI("block_size", c.bsz), PS("dtype", "bf16") });
+            if (rc == RAD_OK)
+                rc = launch_row(qr,
+                    { T(dh2, RAD_BF16, { c.T, c.H }), T(dq0, RAD_I8, { c.T, c.H }),
+                      T(ds0, RAD_F32, { c.T, nkb }) },
+                    { PI("M", c.T), PI("n", c.H), PI("group", qgrp), PS("dtype", "bf16") });
+            std::vector<int8_t> hq0((size_t)(c.T * c.H)), hq1((size_t)(c.T * c.H));
+            std::vector<uint32_t> hs0((size_t)(c.T * nkb)), hs1((size_t)(c.T * nkb));
+            if (rc == RAD_OK) {
+                dget_into(dq0, hq0);
+                dget_into(ds0, hs0);
+            }
+            for (const int ch : { 0, 1 }) {
+                void* dq1 = dalloc((size_t)(c.T * c.H));
+                void* ds1 = dalloc((size_t)(c.T * nkb) * 4);
+                if (!dq1 || !ds1) { ok("dflash_conv_had_quant_i8g alloc", false, "hipMalloc failed"); return; }
+                std::vector<RadParam> ps = {
+                    PI("T", c.T), PI("hidden_size", c.H), PI("taps", taps),
+                    PI("group_size", group), PI("NG", NG), PI("block_size", c.bsz),
+                    PI("group", qgrp), PS("dtype", "bf16"),
+                };
+                if (ch) ps.push_back(PI("chain", 1));
+                int frc = rc == RAD_OK ? launch_row(fz,
+                    { T(dx, RAD_BF16, { c.T, c.H }), T(dd, RAD_BF16, { c.T, dpitch }),
+                      T(db, RAD_BF16, { taps, c.H }), T(dq1, RAD_I8, { c.T, c.H }),
+                      T(ds1, RAD_F32, { c.T, nkb }) }, ps) : rc;
+                const std::string what = "dflash_conv_had_quant_i8g T=" + std::to_string(c.T) +
+                    " H=" + std::to_string(c.H) + " g=" + std::to_string(qgrp) +
+                    (ch ? " chain=1" : " chain=0");
+                if (frc != RAD_OK) { ok(what.c_str(), false, "rc=" + std::to_string(frc)); continue; }
+                dget_into(dq1, hq1);
+                dget_into(ds1, hs1);
+                size_t ndq = 0, nds = 0, nz = 0;
+                for (size_t i = 0; i < hq0.size(); ++i) { ndq += hq0[i] != hq1[i]; nz += hq1[i] != 0; }
+                for (size_t i = 0; i < hs0.size(); ++i) nds += hs0[i] != hs1[i];
+                ok((what + " is byte-identical to dflash_conv + had_quant_act_i8g").c_str(),
+                   ndq == 0 && nds == 0 && nz > 0,
+                   "q differs " + std::to_string(ndq) + ", scale differs " + std::to_string(nds));
+            }
+        }
+    }
+
+    /* taps=4 host reference check (group_size=4 and 128) plus aliasing refusal. */
+    for (const int64_t group : { (int64_t)4, (int64_t)128 }) {
+        const int64_t nt = 16, H = 256, taps = 4, bsz = 8, qgrp = 128, NG = H / group, nkb = H / qgrp;
+        std::vector<uint16_t> hx((size_t)(nt * H)), hd((size_t)(nt * taps * NG)),
+                              hb((size_t)(taps * H));
+        for (int64_t t = 0; t < nt; ++t)
+            for (int64_t h = 0; h < H; ++h)
+                hx[(size_t)(t * H + h)] = h_to_bf16((float)(((t * 5 + h * 3) % 17) - 8) * 0.25f);
+        for (int64_t t = 0; t < nt; ++t)
+            for (int64_t j = 0; j < taps * NG; ++j)
+                hd[(size_t)(t * taps * NG + j)] = h_to_bf16((float)(((t * 3 + j * 7) % 9) - 4) * 0.125f);
+        for (int64_t k = 0; k < taps; ++k)
+            for (int64_t h = 0; h < H; ++h)
+                hb[(size_t)(k * H + h)] = h_to_bf16((float)(((k * 11 + h) % 13) - 6) * 0.25f);
+
+        std::vector<int8_t> want_q((size_t)(nt * H));
+        std::vector<float>  want_s((size_t)(nt * nkb));
+        for (int64_t t = 0; t < nt; ++t) {
+            std::vector<float> row((size_t)H);
+            for (int64_t h = 0; h < H; ++h) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < taps; ++k) {
+                    if ((t & (bsz - 1)) < k) continue;
+                    const float coef = h_bf16(hb[(size_t)(k * H + h)]) +
+                                       h_bf16(hd[(size_t)(t * taps * NG + k * NG + h / group)]);
+                    acc += coef * h_bf16(hx[(size_t)((t - k) * H + h)]);
+                }
+                row[(size_t)h] = h_bf16(h_to_bf16(acc));
+            }
+            for (int64_t kb = 0; kb < nkb; ++kb) {
+                float v[128];
+                for (int i = 0; i < 128; ++i) v[i] = row[(size_t)(kb * 128 + i)];
+                for (int step = 1; step < 128; step <<= 1)
+                    for (int i = 0; i < 128; i += step * 2)
+                        for (int j = 0; j < step; ++j) {
+                            const float a = v[i + j], b = v[i + j + step];
+                            v[i + j] = a + b;
+                            v[i + j + step] = a - b;
+                        }
+                float m = 0.0f;
+                for (int i = 0; i < 128; ++i) m = std::max(m, std::fabs(v[i]));
+                const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+                want_s[(size_t)(t * nkb + kb)] = sc;
+                const float inv = 1.0f / sc;
+                for (int i = 0; i < 128; ++i)
+                    want_q[(size_t)(t * H + kb * 128 + i)] =
+                        (int8_t)(int)std::rintf(std::min(std::max(v[i] * inv, -127.0f), 127.0f));
+            }
+        }
+        void* dx = dput(hx), *dd = dput(hd), *db = dput(hb);
+        void* dq = dalloc((size_t)(nt * H)), *ds = dalloc((size_t)(nt * nkb) * 4);
+        int rc = launch_row(fz,
+            { T(dx, RAD_BF16, { nt, H }), T(dd, RAD_BF16, { nt, taps * NG }),
+              T(db, RAD_BF16, { taps, H }), T(dq, RAD_I8, { nt, H }),
+              T(ds, RAD_F32, { nt, nkb }) },
+            { PI("T", nt), PI("hidden_size", H), PI("taps", taps), PI("group_size", group),
+              PI("NG", NG), PI("block_size", bsz), PI("group", qgrp), PS("dtype", "bf16"),
+              PI("chain", 1) });
+        std::vector<int8_t> got_q((size_t)(nt * H));
+        std::vector<float>  got_s((size_t)(nt * nkb));
+        if (rc == RAD_OK) { dget_into(dq, got_q); dget_into(ds, got_s); }
+        size_t ndq = 0, nds = 0;
+        for (size_t i = 0; i < want_q.size(); ++i) ndq += want_q[i] != got_q[i];
+        for (size_t i = 0; i < want_s.size(); ++i) nds += std::memcmp(&want_s[i], &got_s[i], 4) != 0;
+        const std::string what = "dflash_conv_had_quant_i8g taps=4 group_size=" + std::to_string(group);
+        ok(what.c_str(), rc == RAD_OK && ndq == 0 && nds == 0,
+           "rc=" + std::to_string(rc) + " q differs " + std::to_string(ndq) +
+           ", scale differs " + std::to_string(nds));
+        if (group == 4) {
+            const int arc = launch_row(fz,
+                { T(dx, RAD_BF16, { nt, H }), T(dd, RAD_BF16, { nt, taps * NG }),
+                  T(db, RAD_BF16, { taps, H }), T(dx, RAD_I8, { nt, H }),
+                  T(ds, RAD_F32, { nt, nkb }) },
+                { PI("T", nt), PI("hidden_size", H), PI("taps", taps), PI("group_size", group),
+                  PI("NG", NG), PI("block_size", bsz), PI("group", qgrp), PS("dtype", "bf16") });
+            ok("dflash_conv_had_quant_i8g refuses aliased x/q", arc == RAD_E_INVAL,
+               "rc=" + std::to_string(arc));
+        }
+    }
+}
+
+/* ---- dflash_conv_add_rmsnorm, against dflash_conv + add_rmsnorm ----------------------------- */
+static void dflash_conv_add_rmsnorm_numeric(const Plugin& pl) {
+    const RadKernelInfo* cv = find(pl, "dflash_conv_t2_g16_bf16");
+    const RadKernelInfo* an = find(pl, "add_rmsnorm_bf16");
+    const RadKernelInfo* fz = find(pl, "dflash_conv_add_rmsnorm_bf16");
+    if (!cv || !an || !fz) {
+        ok("dflash_conv_add_rmsnorm vs dflash_conv + add_rmsnorm", false, "rows absent");
+        return;
+    }
+
+    struct Case { int64_t T, H, bsz; };
+    for (const Case& c : { Case{16, 5376, 8}, Case{40, 5376, 8}, Case{160, 4096, 16} }) {
+        const int64_t taps = 2, group = 16, NG = c.H / group, dpitch = 2 * taps * NG;
+        std::vector<uint16_t> hs((size_t)(c.T * c.H)), hd((size_t)(c.T * dpitch)),
+                              hb((size_t)(taps * c.H)), hx((size_t)(c.T * c.H)),
+                              hwb((size_t)c.H);
+        std::vector<float> hwf((size_t)c.H);
+        for (int64_t t = 0; t < c.T; ++t)
+            for (int64_t h = 0; h < c.H; ++h) {
+                hs[(size_t)(t * c.H + h)] = h_to_bf16(0.029f * (float)((t * 31 + h * 17) % 73) - 1.1f);
+                hx[(size_t)(t * c.H + h)] = h_to_bf16(0.019f * (float)((t * 13 + h * 23) % 61) - 0.5f);
+            }
+        for (int64_t t = 0; t < c.T; ++t)
+            for (int64_t j = 0; j < dpitch; ++j)
+                hd[(size_t)(t * dpitch + j)] = h_to_bf16(0.013f * (float)((t * 7 + j * 11) % 31) - 0.2f);
+        for (int64_t k = 0; k < taps; ++k)
+            for (int64_t h = 0; h < c.H; ++h)
+                hb[(size_t)(k * c.H + h)] = h_to_bf16(0.021f * (float)((k * 37 + h * 5) % 47) - 0.5f);
+        for (int64_t h = 0; h < c.H; ++h) {
+            hwf[(size_t)h] = 0.7f + 0.0031f * (float)((h * 19) % 53);
+            hwb[(size_t)h] = h_to_bf16(hwf[(size_t)h]);
+        }
+
+        const size_t nb = (size_t)(c.T * c.H) * 2;
+        void* dsrc = dput(hs), *dd = dput(hd), *db = dput(hb);
+        void* dh2 = dalloc(nb), *dw = dalloc((size_t)c.H * 4);
+        if (!dsrc || !dd || !db || !dh2 || !dw) {
+            ok("dflash_conv_add_rmsnorm alloc", false, "hipMalloc failed");
+            return;
+        }
+
+        for (int form = 0; form < 3; ++form) {
+            const bool f32    = form != 1;
+            const double wadd = form == 2 ? 1.0 : 0.0;
+            const double mult = form == 2 ? 0.25 : 1.0;
+            const double eps  = 1e-6;
+            const uint32_t wdt = f32 ? RAD_F32 : RAD_BF16;
+            if (f32) st_memcpy(dw, hwf.data(), (size_t)c.H * 4, hipMemcpyHostToDevice);
+            else     st_memcpy(dw, hwb.data(), (size_t)c.H * 2, hipMemcpyHostToDevice);
+
+            void* dx0 = dalloc(nb), *dy0 = dalloc(nb);
+            if (!dx0 || !dy0) { ok("dflash_conv_add_rmsnorm alloc", false, "hipMalloc failed"); return; }
+            st_memcpy(dx0, hx.data(), nb, hipMemcpyHostToDevice);
+            int rc = launch_row(cv,
+                { T(dsrc, RAD_BF16, { c.T, c.H }), T(dd, RAD_BF16, { c.T, dpitch }),
+                  T(db, RAD_BF16, { taps, c.H }), T(dh2, RAD_BF16, { c.T, c.H }) },
+                { PI("T", c.T), PI("hidden_size", c.H), PI("taps", taps), PI("group_size", group),
+                  PI("NG", NG), PI("block_size", c.bsz), PS("dtype", "bf16") });
+            if (rc == RAD_OK)
+                rc = launch_row(an,
+                    { T(dx0, RAD_BF16, { c.T, c.H }), T(dh2, RAD_BF16, { c.T, c.H }),
+                      T(dw, wdt, { c.H }), T(dy0, RAD_BF16, { c.T, c.H }) },
+                    { PI("M", c.T), PI("n", c.H), PF("eps", eps), PS("dtype", "bf16"),
+                      PF("wadd", wadd), PF("mult", mult) });
+            std::vector<uint16_t> ux0((size_t)(c.T * c.H)), uy0((size_t)(c.T * c.H));
+            if (rc == RAD_OK) { dget_into(dx0, ux0); dget_into(dy0, uy0); }
+
+            for (const int ch : { 0, 1 }) {
+                void* dx1 = dalloc(nb), *dy1 = dalloc(nb);
+                if (!dx1 || !dy1) { ok("dflash_conv_add_rmsnorm alloc", false, "hipMalloc failed"); return; }
+                st_memcpy(dx1, hx.data(), nb, hipMemcpyHostToDevice);
+                std::vector<RadParam> ps = {
+                    PI("T", c.T), PI("hidden_size", c.H), PI("taps", taps),
+                    PI("group_size", group), PI("NG", NG), PI("block_size", c.bsz),
+                    PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd), PF("mult", mult),
+                };
+                if (ch) ps.push_back(PI("chain", 1));
+                int frc = rc == RAD_OK ? launch_row(fz,
+                    { T(dsrc, RAD_BF16, { c.T, c.H }), T(dd, RAD_BF16, { c.T, dpitch }),
+                      T(db, RAD_BF16, { taps, c.H }), T(dx1, RAD_BF16, { c.T, c.H }),
+                      T(dw, wdt, { c.H }), T(dy1, RAD_BF16, { c.T, c.H }) }, ps) : rc;
+                const std::string what = "dflash_conv_add_rmsnorm T=" + std::to_string(c.T) +
+                    " H=" + std::to_string(c.H) + (f32 ? " f32" : " bf16") +
+                    (form == 2 ? " wadd/mult" : "") + (ch ? " chain=1" : " chain=0");
+                if (frc != RAD_OK) { ok(what.c_str(), false, "rc=" + std::to_string(frc)); continue; }
+                std::vector<uint16_t> ux1((size_t)(c.T * c.H)), uy1((size_t)(c.T * c.H));
+                dget_into(dx1, ux1);
+                dget_into(dy1, uy1);
+                size_t ndx = 0, ndy = 0, moved = 0;
+                for (size_t i = 0; i < ux0.size(); ++i) {
+                    ndx += ux0[i] != ux1[i];
+                    ndy += uy0[i] != uy1[i];
+                    moved += ux1[i] != hx[i];
+                }
+                ok((what + " is byte-identical to dflash_conv + add_rmsnorm").c_str(),
+                   ndx == 0 && ndy == 0 && moved > 0,
+                   "x differs " + std::to_string(ndx) + ", y differs " + std::to_string(ndy));
+            }
+        }
+    }
+
+    /* Alias refusal check: src == x, src == y, x == y must all return RAD_E_INVAL. */
+    {
+        const int64_t nt = 8, H = 256, taps = 2, group = 16, NG = H / group, bsz = 8;
+        void* b0 = dalloc((size_t)(nt * H) * 2), *b1 = dalloc((size_t)(nt * H) * 2);
+        void* dd = dalloc((size_t)(nt * taps * NG) * 2), *db = dalloc((size_t)(taps * H) * 2);
+        void* dw = dalloc((size_t)H * 4);
+        std::vector<RadParam> ps = {
+            PI("T", nt), PI("hidden_size", H), PI("taps", taps), PI("group_size", group),
+            PI("NG", NG), PI("block_size", bsz), PF("eps", 1e-6), PS("dtype", "bf16"),
+        };
+        const int rc_sx = launch_row(fz, { T(b0, RAD_BF16, { nt, H }), T(dd, RAD_BF16, { nt, taps * NG }),
+                                           T(db, RAD_BF16, { taps, H }), T(b0, RAD_BF16, { nt, H }),
+                                           T(dw, RAD_F32, { H }), T(b1, RAD_BF16, { nt, H }) }, ps);
+        const int rc_sy = launch_row(fz, { T(b0, RAD_BF16, { nt, H }), T(dd, RAD_BF16, { nt, taps * NG }),
+                                           T(db, RAD_BF16, { taps, H }), T(b1, RAD_BF16, { nt, H }),
+                                           T(dw, RAD_F32, { H }), T(b0, RAD_BF16, { nt, H }) }, ps);
+        const int rc_xy = launch_row(fz, { T(b0, RAD_BF16, { nt, H }), T(dd, RAD_BF16, { nt, taps * NG }),
+                                           T(db, RAD_BF16, { taps, H }), T(b1, RAD_BF16, { nt, H }),
+                                           T(dw, RAD_F32, { H }), T(b1, RAD_BF16, { nt, H }) }, ps);
+        ok("dflash_conv_add_rmsnorm refuses aliased src/x/y",
+           rc_sx == RAD_E_INVAL && rc_sy == RAD_E_INVAL && rc_xy == RAD_E_INVAL,
+           "rcs=" + std::to_string(rc_sx) + "," + std::to_string(rc_sy) + "," + std::to_string(rc_xy));
+    }
+}
+
 /* ---- rmsnorm_quant_i8, against the chain it replaces ------------------------------------------
  *
  * Byte-identical, as the fp8 fusions above, in the three forms a sandwich-norm model issues: the
@@ -39093,6 +39384,14 @@ static void device_phase(const Plugin& pl) {
     if (sel("add_rmsnorm_bf16")) {
         if (!g_case) std::printf("\nadd_rmsnorm, against add then rmsnorm\n");
         add_rmsnorm_numeric(pl);
+    }
+    if (sel("dflash_conv_had_quant_i8g_bf16")) {
+        if (!g_case) std::printf("\ndflash_conv_had_quant_i8g, against dflash_conv + had_quant_act_i8g\n");
+        dflash_conv_had_quant_i8g_numeric(pl);
+    }
+    if (sel("dflash_conv_add_rmsnorm_bf16")) {
+        if (!g_case) std::printf("\ndflash_conv_add_rmsnorm, against dflash_conv + add_rmsnorm\n");
+        dflash_conv_add_rmsnorm_numeric(pl);
     }
 
     /* The MTP head's fc is K=10240; the DFlash2 drafter's is 25600, the largest K any shape asks

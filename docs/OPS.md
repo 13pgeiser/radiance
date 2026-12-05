@@ -482,6 +482,8 @@ MTP, DFlash2, DSpark, LiliCorr and maximal-coupling (`plugin/spechub`) speculati
 | `dflash_select` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens` |
 | `dflash_tree` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `nodes` `temp`:f64/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens`, `parents` |
 | `dflash_conv` | `T` `hidden_size` `taps` `group_size` `NG` `block_size` `dtype` | `x`, `delta`, `base`w → `out` |
+| `dflash_conv_had_quant_i8g` | `T`(range) `hidden_size` `taps` `group_size` `NG` `block_size` `group` `dtype` | `x`, `delta`, `base`w → `q`, `scale` |
+| `dflash_conv_add_rmsnorm` | `T`(range) `hidden_size` `taps` `group_size` `NG` `block_size` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `src`, `delta`, `base`w, `x`:inout, `w`w → `y` |
 | `add_rmsnorm` | `M`(range) `n` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`:inout, `a`, `w`w → `y` |
 | `lili_cand` | `M`(range) `k` `world` `steps` `n` `dtype` `eps`:f64/opt `row_k`/opt | `stats`, `pas`, `ln_w`w, `ln_b`w, `up_w`w, `up_b`w, `slot`w, `rank`w → `cand`, `feat`, `base` |
 | `lili_attn` | `M`(range) `steps` `k` `n_head` `head_dim` `dtype` `scale`:f64/opt | `qkv`, `rel`w, `same`w → `out` |

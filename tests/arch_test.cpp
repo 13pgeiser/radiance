@@ -10097,9 +10097,10 @@ TEST(gemma4_31b_dflash2_block16_tree_runs_its_short_block) {
 }
 
 /* DFlash2's query pass issues each residual add with the norm after it, as one add_rmsnorm where it
- * resolves: after every attention (the feed-forward norm) and every feed-forward (the next layer's
- * attention norm, after the last the final norm), ten on the 31B's five layers, no add left and
- * one plain norm (layer 0's, after the embedding). With add_rmsnorm refused, the pairs. */
+ * resolves and dflash_conv_add_rmsnorm is absent: after every attention (the feed-forward norm) and
+ * every feed-forward (the next layer's attention norm, after the last the final norm), ten on the
+ * 31B's five layers, no add left and one plain norm (layer 0's, after the embedding). With
+ * add_rmsnorm also refused, the pairs. */
 TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
     G431Df2 f;
     const RadModelMeta meta = f.meta();
@@ -10107,6 +10108,7 @@ TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
     for (int off = 0; off < 2; ++off) {
         RadBuilder b;
         g431df2_encs(b, true);
+        b.refuse.insert("dflash_conv_add_rmsnorm");
         if (off) b.refuse.insert("add_rmsnorm");
         RadBuildCtx ctx = build_ctx(0, 4);
         ctx.max_tok = 2048;
@@ -10119,6 +10121,72 @@ TEST(gemma4_31b_dflash2_folds_each_residual_add_into_the_next_norm) {
         CHECK_EQ(count_issued(ops, "add_rmsnorm"), off ? 0 : 2 * L);
         CHECK_EQ(count_issued(ops, "add"), off ? 2 * L : 0);
         CHECK_EQ(count_issued(ops, "rmsnorm"), off ? 2 * L + 1 : 1);
+    }
+}
+
+/* DFlash2's query pass fuses prepare dflash_conv with had_quant_act_i8g (dflash_conv_had_quant_i8g)
+ * and finish dflash_conv with add_rmsnorm (dflash_conv_add_rmsnorm) where the active library serves
+ * them, across both full and short blocks, and falls back cleanly when either or both are absent. */
+TEST(gemma4_31b_dflash2_fuses_conv_with_had_quant_and_add_rmsnorm) {
+    G431Df2 f;
+    const RadModelMeta meta = f.meta();
+    const int L = 5;
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool have_q  = (mode & 1) == 0;
+        const bool have_an = (mode & 2) == 0;
+        RadBuilder b;
+        g431df2_encs(b, true);
+        if (!have_q)  b.undeclared.insert("dflash_conv_had_quant_i8g");
+        if (!have_an) b.refuse.insert("dflash_conv_add_rmsnorm");
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_tok = 2048;
+        ctx.max_spec = 7;
+        REQUIRE_EQ(gemma4_bf16::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        const auto qry = query_pass(b, 1, 8, 7);
+        const auto v = run_passes(b, gemma4_bf16::step, { qry.get() }, 0, 4);
+        REQUIRE(steps_ok(v));
+        const std::vector<std::string> ops = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(ops, "dflash_conv_had_quant_i8g"), have_q ? 2 * L : 0);
+        CHECK_EQ(count_issued(ops, "dflash_conv_add_rmsnorm"), have_an ? 2 * L : 0);
+        CHECK_EQ(count_issued(ops, "dflash_conv"), (have_q ? 0 : 2 * L) + (have_an ? 0 : 2 * L));
+        CHECK_EQ(count_issued(ops, "add_rmsnorm"), have_an ? 0 : 2 * L);
+        CHECK_EQ(count_issued(ops, "add"), 0);
+        CHECK_EQ(count_issued(ops, "rmsnorm"), 1);
+        CHECK_EQ(count_issued(ops, "had_quant_act_i8g"), have_q ? L : 3 * L);
+    }
+
+    /* Short block (block_lo = 8 beside block = 16): both fused ops issue at the pass's block_size. */
+    G431Df2 f16;
+    for (size_t i = 0; i < f16.keys.size(); ++i)
+        if (!std::strcmp(f16.keys[i], "draft.block_size")) f16.vals[i] = "16";
+    const RadModelMeta meta16 = f16.meta();
+    RadBuilder b;
+    g431df2_encs(b, true);
+    RadBuildCtx ctx = build_ctx(0, 4);
+    ctx.max_tok = 2048;
+    ctx.max_spec = 15;
+    ctx.draft_tree = 1;
+    REQUIRE_EQ(gemma4_bf16::declare(&b, &meta16, &ctx), RAD_OK);
+    REQUIRE_EQ(b.drafter_short, 8);
+    for (int64_t rows : { (int64_t)16, (int64_t)8 }) {
+        const auto qry = query_pass(b, 2, rows, rows - 1);
+        const auto v = run_passes(b, gemma4_bf16::step, { qry.get() }, 0, 4);
+        REQUIRE(steps_ok(v));
+        int n_q = 0, n_an = 0;
+        for (const RecIssue& is : v[0]->issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) continue;
+            if (o->op == "dflash_conv_had_quant_i8g") {
+                CHECK_EQ(pint(o, "block_size"), rows);
+                ++n_q;
+            } else if (o->op == "dflash_conv_add_rmsnorm") {
+                CHECK_EQ(pint(o, "block_size"), rows);
+                ++n_an;
+            }
+        }
+        CHECK_EQ(n_q, 2 * L);
+        CHECK_EQ(n_an, 2 * L);
     }
 }
 
@@ -14530,13 +14598,13 @@ struct ArchCases {
             nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x15af38f61e9d5b4aull);
+            qwen35_fp8::step, 7, {}, 0x0f455fbdea7e1396ull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0xa9e383dbf3c24fa9ull);
+            qwen35_w8a8::step, 7, {}, 0x26d9b1f231804181ull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x1167ab2341e22d4full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xf04e20e56eba3757ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);

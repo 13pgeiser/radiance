@@ -162,6 +162,7 @@ set(R4D_UNITS
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"
   "r4d_fused_quant|"
+  "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
   "r4d_qsa_score_bf16|"
   "r4d_model_bf16|"
