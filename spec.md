@@ -949,8 +949,11 @@ before the copy), waits on these events acquire at system scope (`RAD_EVENT_ACQU
 a retire after a landed copy issues one system-scope acquire on each compute lane before the
 kernels that read it. Pageable and file-tier stages and the prefill stager stay on the stream. A
 batch the engine does not take (no prefetch DMA queue, another ride pending, a tape recording, a
-DMA queue 512 lists behind) runs on the compute stream as under `1`, and the first such batch is
-logged; a fallback copy that cannot be queued either ends the process for a restart. Drains before
+DMA queue 512 lists behind, a ring without room for a list, refused before anything is written)
+runs on the compute stream as under `1`, and the first such batch is logged. A move whose event
+was already given a word completes it behind the fallback copy (`rad_event_dma_complete`), so the
+word returns to the signal pool; a fallback copy that cannot be queued either ends the process for
+a restart, as does a retire's acquire that cannot be queued. Drains before
 memory leaves the card (unload, park, teardown) make the compute stream wait for the copies in
 flight first. On the same GLM test, `dma` runs at 142 to 144 tok/s at 4 streams before and after
 a swap, and greedy single-stream output is byte-identical to the separate stream.

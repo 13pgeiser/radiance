@@ -278,12 +278,15 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
     arm.n = 1;
     arm.dst[0] = (void**)(void*)word;
     arm.val[0] = (void*)(uintptr_t)1;
-    if (wtab_patch(arm, c->stream()) < 0) return false;
+    /* The word reads pending from rad_event_dma on: a list that will not write its 0 leaves it
+     * completed in stream order instead, or it would stay out of the signal pool for good. */
+    auto abandon = [&] { (void)rad_event_dma_complete(g_pipe.done, c->stream()); return false; };
+    if (wtab_patch(arm, c->stream()) < 0) return abandon();
     /* No yield: the compute stream waits on this copy, so yielding the link to a hold whose release
      * is behind that wait would deadlock (docs/KV-STREAMING.md §6.1). */
     if (rad_xp_list(c->device(), mark, (int)s.len.size(), s.src.data(), s.dst.data(), s.len.data(),
                     word, 0, RAD_XP_NO_YIELD) != RAD_OK)
-        return false;
+        return abandon();
     g_pipe.inflight = layer;
     g_pipe.group = group;
     g_pipe.mark = mark;

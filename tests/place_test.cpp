@@ -1414,7 +1414,7 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream s = nullptr;
     CHECK_OK(rad_stream_create(&s, 0));
-    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.bind_compute_stream(s, 0));
     FileStager fs;
     CHECK_OK(fs.init(f.prog, p, &m));
     CHECK(fs.enabled());
@@ -1602,7 +1602,7 @@ TEST(the_file_stager_reads_a_layer_with_the_counts_its_own_router_wrote) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream s = nullptr;
     CHECK_OK(rad_stream_create(&s, 0));
-    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.bind_compute_stream(s, 0));
     SharedCounts counts(4);
     /* What the last pass's last router left: both file-tier experts of every layer routed. */
     counts.route({0, 1, 0, 1});
@@ -1800,7 +1800,7 @@ TEST(a_full_pool_gives_back_its_coldest_unit_and_the_stager_reads_it_again) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream s = nullptr;
     CHECK_OK(rad_stream_create(&s, 0));
-    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.bind_compute_stream(s, 0));
     HeatEngine h;
     CHECK_OK(h.init(p, HeatParams{}));
     REQUIRE(h.enabled());
@@ -1929,7 +1929,7 @@ TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream s = nullptr;
     CHECK_OK(rad_stream_create(&s, 0));
-    CHECK_OK(m.bind_compute_stream(s));
+    CHECK_OK(m.bind_compute_stream(s, 0));
     HeatEngine h;
     CHECK_OK(h.init(p, HeatParams{}));
     REQUIRE(h.enabled());
@@ -2010,7 +2010,7 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
 
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     const int32_t hot = hf.unit_of_expert(4);
     const rad_weight hw = hf.plan.units[(size_t)hot].weights.front();
@@ -2020,6 +2020,10 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
      * the promoted slot through the card, where a copy that bypasses the L2 (RADIANCE_MOVER_SHARE
      * =dma) would leave the slot's previous bytes visible without its acquire. */
     REQUIRE(h.tier(hot) == Tier::HostPinned);
+    /* place_test_card_share_dma must exercise the DMA path, not its fallback. */
+    if (const char* v = std::getenv("RADIANCE_MOVER_SHARE");
+        v && std::strcmp(v, "dma") == 0 && !rad::device_is_host() && rad_xp_supported(0))
+        CHECK(m.dma_active());
     constexpr int64_t kCheck = 64 << 10;
     std::vector<uint8_t> want((size_t)kCheck);
     for (int64_t i = 0; i < kCheck; ++i) want[(size_t)i] = (uint8_t)(i * 31 + 7);
@@ -2082,6 +2086,45 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
 
     (void)m.detach_compute();
     rad_stream_destroy(compute);
+}
+
+/* Teardown with copies still in flight: the mover is detached right after it issues a dispatch's
+ * swaps, before any has landed, as an engine teardown or rank rebuild would find it. The detach
+ * must drain them (under RADIANCE_MOVER_SHARE=dma, copies no stream carries) before the compute
+ * stream goes, and the memory they write is then freed with nothing left to land in it. */
+TEST(a_mover_detached_with_copies_in_flight_drains_them_first) {
+    for (int round = 0; round < 4; ++round) {
+        HeatFixture hf;
+        HeatEngine h;
+        HeatParams hp;
+        CHECK_OK(h.init(hf.plan, hp));
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
+        RadStream compute = nullptr;
+        CHECK_OK(rad_stream_create(&compute, 0));
+        CHECK_OK(m.bind_compute_stream(compute, 0));
+        ComputeWork work;
+        const int32_t ids[4] = {4, 5, 6, 7};
+        const int32_t counts[4] = {10, 10, 10, 10};
+        bool issued = false;
+        for (int d = 0; d < 64 && !issued; ++d) {
+            CHECK_OK(m.begin_dispatch(d, &h));
+            work.run(compute);
+            h.observe_ids(0, ids, counts, 4);
+            std::vector<Swap> sw;
+            CHECK_OK(h.step(&sw));
+            for (const Swap& s : sw) m.issue(s, &h);
+            if (!sw.empty()) {
+                CHECK_OK(m.begin_dispatch(d + 1, &h));   /* sends the swaps' copies */
+                issued = true;
+            }
+        }
+        CHECK(issued);
+        CHECK_OK(m.detach_compute());
+        CHECK(m.transfer_stream() == nullptr || !Mover::shares_compute_stream());
+        rad_stream_destroy(compute);
+    }
 }
 
 namespace {
@@ -2149,7 +2192,7 @@ struct LoanRig {
         if (adaptive) mc.turnover_floor = floor;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
-        RAD_TRY(m.bind_compute_stream(compute));
+        RAD_TRY(m.bind_compute_stream(compute, 0));
         RAD_TRY(m.lend_from(Mover::kLendKV, loan.strips));
         planned = resident_count(h, hf.plan);
         return RAD_OK;
@@ -2758,7 +2801,7 @@ TEST(mover_prefetches_staged_units_against_the_declared_order) {
     CHECK_OK(m.init(f.prog, p, mc));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     /* Each staged unit's pool address before staging. Staging republishes it into a slab slot,
      * so a changed pointer shows a unit landed without exposing the mover's slot table. */
@@ -2825,7 +2868,7 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
     CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     std::vector<int32_t> units, pooled;
     for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) {
@@ -2936,7 +2979,7 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     CHECK_OK(m.init(f.prog, plan, mc));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     auto pooled_of = [&](const std::vector<rad_weight>& ws) {
         std::vector<rad_weight> p;
@@ -3087,7 +3130,7 @@ TEST(the_stager_ring_laps_without_overwriting_a_published_layer) {
     CHECK_OK(m.init(f.prog, plan, mc));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     std::vector<std::vector<rad_weight>> pw(kL);
     int64_t most = 0;
@@ -3211,7 +3254,7 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     CHECK_OK(m.init(f.prog, plan, mc));
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
 
     std::vector<std::vector<rad_weight>> pw(kL);
     int64_t most = 0;
@@ -4479,7 +4522,7 @@ TEST(a_cold_fill_spreads_the_loan_over_the_layers) {
     REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
     RadStream compute = nullptr;
     REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
-    CHECK_OK(m.bind_compute_stream(compute));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
     Loan loan;
     CHECK_OK(m.lend_from(Mover::kLendKV, loan.strips));
     const std::vector<int> before = residents_per_layer(plan, 4);
@@ -4602,7 +4645,7 @@ TEST(a_mover_gives_back_every_event_and_device_byte) {
             REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
             RadStream compute = nullptr;
             REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
-            CHECK_OK(m.bind_compute_stream(compute));
+            CHECK_OK(m.bind_compute_stream(compute, 0));
             CHECK(rad_dev_live_events() > events0);
             ComputeWork work;
             for (int d = 0; d < 20; ++d) {
