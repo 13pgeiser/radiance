@@ -143,6 +143,7 @@ Dense, quantised, trellis (`exl3i`), GGML and batched matrix multiplications.
 | `lora_shrink_w` | `M`(range) `K` `R` `S` `group`/opt `dtype` | `a`, `a_scale`?, `slot`, `lora_a`w → `t` (lora_shrink over a weight the model declares, [S*R, K]) |
 | `lora_expand_w` | `M`(range) `N` `R` `S` `dtype` | `t`, `slot`, `lora_b`w, `scale`, `y`:inout (lora_expand over a weight the model declares, [S*N, R]) |
 | `lora_w` | `M`(range) `K` `N` `R` `S` `group`/opt `dtype` | `a`, `a_scale`?, `slot`, `lora_a`w, `lora_b`w, `scale`, `y`:inout (lora_shrink_w then lora_expand_w in one op, t internal; `dtype` is a's and y's) |
+| `lora_w_multi` | `M`(range) `K` `R` `S` `sites` `N0` `N1` `N2`/opt `N3`/opt `group`/opt `dtype` | `a`, `a_scale`?, `slot`, then for each of `sites` (2 to 4) sites `lora_a<i>`w, `lora_b<i>`w, `scale<i>`, `y<i>`:inout (lora_w for sibling sites over one a in one op; each y is its own lora_w's) |
 | `kv_len_trim` | `trim` `max_seqs` | `seqused`, `tail` → `out` |
 | `prefetch` | `bytes` `blocks`/opt | `w`w |
 

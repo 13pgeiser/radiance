@@ -640,7 +640,7 @@ struct FusedArgs {
 };
 
 template <int YDT, bool VX, bool VA, bool V>
-__device__ __forceinline__ void lora_w_body(const FusedArgs& F) {
+__device__ __forceinline__ void lora_w_body(const FusedArgs& F, int bx) {
     __shared__ float red[2][kShWaves][kShJT * kShMT];   /* [group][shrink wave][j][m] */
     __shared__ float tl[kExMT][kShJT];                   /* the tile's t [row][j] */
     __shared__ float bs[kExJC][kExNT];
@@ -649,7 +649,7 @@ __device__ __forceinline__ void lora_w_body(const FusedArgs& F) {
     const ShrinkArgs& A = F.sa;
     const ExpandArgs& E = F.ea;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const long long n0 = (long long)blockIdx.x * kExNT;
+    const long long n0 = (long long)bx * kExNT;        /* bx: the block's column tile */
     const int m0 = (int)blockIdx.y * kExMT;
 
     int my = -1;
@@ -790,8 +790,92 @@ __device__ __forceinline__ void lora_w_body(const FusedArgs& F) {
 template <int YDT, bool VX, bool VA, bool V, class CH = R4dUnchained>
 __global__ __launch_bounds__(kExThreads) void lora_w_kernel(FusedArgs F) {
     if (CH::on) r4d_chain_wait();
-    lora_w_body<YDT, VX, VA, V>(F);
+    lora_w_body<YDT, VX, VA, V>(F, (int)blockIdx.x);
     if (CH::on) r4d_chain_done();
+}
+
+/* lora_w_multi: up to kMultiMax lora_w sites over one `a` in one launch, for sibling sites a layer
+ * issues back to back. The grid's x is the sites' column tiles end to end (site i owns blocks
+ * [off[i], off[i + 1])), its y the row tiles. Each block runs lora_w_body for its site with its
+ * column tile there, on the FusedArgs that site's own launch would get in every field the body
+ * reads, so every y byte is that site's lora_w's. VX, VA and V only choose 16-byte loads of the
+ * same values; the launch takes them when every site can.
+ *
+ * The arguments are what the sites share once and, a site, the four pointers and nine ints the
+ * body reads (strides and N as int, checked on the host): kMultiMax whole FusedArgs would not fit
+ * the AQL backend's 768-byte argument slot (core/device/aql.cpp kKargMax), which also holds the
+ * 256 bytes of hidden arguments the compiler adds. lora_w_body's reads and multi_site_args below
+ * go together. */
+enum { kMultiMax = 4, kKargSlot = 768, kKargHidden = 256 };
+struct MultiSite {
+    const uint16_t* la;
+    const uint16_t* lb;
+    const float*    sc;
+    void*           y;
+    int             la_s1, la_s2, lb_s1, lb_s2, sc_rs, sc_cs, y_rs, y_cs, N;
+};
+struct MultiArgs {
+    const void*     a;
+    const int32_t*  slot;
+    long long       a_rs, a_cs, slot_st;
+    int             K, R, S, M, ks, spb, nsteps, n;
+    int             off[kMultiMax + 1];
+    MultiSite       s[kMultiMax];
+};
+static_assert(sizeof(MultiArgs) + kKargHidden <= kKargSlot,
+              "lora_w_multi's arguments must fit the AQL backend's kernel argument slot");
+
+/* Site i's FusedArgs, every field lora_w_body reads (the rest zero: S is 1, so no adapter strides). */
+__device__ __forceinline__ FusedArgs multi_site_args(const MultiArgs& G, int i) {
+    const MultiSite& m = G.s[i];
+    FusedArgs F{};
+    F.sa.a = G.a; F.sa.a_rs = G.a_rs; F.sa.a_cs = G.a_cs;
+    F.sa.slot = G.slot; F.sa.slot_st = G.slot_st;
+    F.sa.la = m.la; F.sa.la_s1 = m.la_s1; F.sa.la_s2 = m.la_s2;
+    F.sa.K = G.K; F.sa.R = G.R; F.sa.S = G.S;
+    F.ea.slot = G.slot; F.ea.slot_st = G.slot_st;
+    F.ea.lb = m.lb; F.ea.lb_s1 = m.lb_s1; F.ea.lb_s2 = m.lb_s2;
+    F.ea.sc = m.sc; F.ea.sc_rs = m.sc_rs; F.ea.sc_cs = m.sc_cs;
+    F.ea.y = m.y; F.ea.y_rs = m.y_rs; F.ea.y_cs = m.y_cs;
+    F.ea.N = m.N; F.ea.R = G.R; F.ea.S = G.S;
+    F.M = G.M; F.ks = G.ks; F.spb = G.spb; F.nsteps = G.nsteps;
+    return F;
+}
+
+template <int YDT, bool VX, bool VA, bool V, class CH = R4dUnchained>
+__global__ __launch_bounds__(kExThreads) void lora_w_multi_kernel(MultiArgs G) {
+    if (CH::on) r4d_chain_wait();
+    const int bx = (int)blockIdx.x;
+    int i = 0;
+    while (i + 1 < G.n && bx >= G.off[i + 1]) ++i;     /* block-uniform */
+    const FusedArgs F = multi_site_args(G, i);
+    lora_w_body<YDT, VX, VA, V>(F, bx - G.off[i]);
+    if (CH::on) r4d_chain_done();
+}
+
+/* Host: site i's FusedArgs (lora_w_operands) into G. Site 0 sets what the sites share; a later
+ * site must agree with it (one a, one slot, so one shrink plan), and its strides and N must fit
+ * MultiSite's ints. */
+static bool multi_put(MultiArgs* G, int i, const FusedArgs& F) {
+    const ShrinkArgs& p = F.sa;
+    const ExpandArgs& e = F.ea;
+    if (i == 0) {
+        G->a = p.a; G->a_rs = p.a_rs; G->a_cs = p.a_cs; G->slot = e.slot; G->slot_st = e.slot_st;
+        G->K = p.K; G->R = p.R; G->S = p.S;
+        G->M = F.M; G->ks = F.ks; G->spb = F.spb; G->nsteps = F.nsteps;
+    } else if (p.a != G->a || p.a_rs != G->a_rs || p.a_cs != G->a_cs || e.slot != G->slot ||
+               e.slot_st != G->slot_st || p.K != G->K || p.R != G->R || p.S != G->S ||
+               F.M != G->M || F.ks != G->ks || F.spb != G->spb || F.nsteps != G->nsteps) {
+        return false;
+    }
+    const long long v[9] = { p.la_s1, p.la_s2, e.lb_s1, e.lb_s2, e.sc_rs, e.sc_cs, e.y_rs, e.y_cs, e.N };
+    for (long long x : v)
+        if (x < -2147483647LL - 1 || x > 2147483647LL) return false;
+    MultiSite& m = G->s[i];
+    m.la = p.la; m.lb = e.lb; m.sc = e.sc; m.y = e.y;
+    m.la_s1 = (int)v[0]; m.la_s2 = (int)v[1]; m.lb_s1 = (int)v[2]; m.lb_s2 = (int)v[3];
+    m.sc_rs = (int)v[4]; m.sc_cs = (int)v[5]; m.y_rs = (int)v[6]; m.y_cs = (int)v[7]; m.N = (int)v[8];
+    return true;
 }
 
 /* lora_expand_mm: the same delta on the WMMA, t rounded to bf16, for the passes whose rows are
@@ -1286,6 +1370,32 @@ static void launch_lora_w_v(const FusedArgs& F, dim3 grid, bool vx, bool va, boo
     }
 }
 
+template <bool VX, bool VA, bool V>
+static void launch_lora_w_multi(const MultiArgs& G, dim3 grid, bool chain, RadStream stream) {
+    (void)stream;
+    if (chain) {
+        R4D_KLAUNCH(R4D_KNAME(lora_w_multi_kernel<kBF16, VX, VA, V, r4dchain>), grid,
+                    dim3(kExThreads), (hipStream_t)stream, G);
+    } else {
+        R4D_KLAUNCH(R4D_KNAME(lora_w_multi_kernel<kBF16, VX, VA, V>), grid, dim3(kExThreads),
+                    (hipStream_t)stream, G);
+    }
+}
+static void launch_lora_w_multi_v(const MultiArgs& G, dim3 grid, bool vx, bool va, bool v,
+                                  bool chain, RadStream stream) {
+    if (v) {
+        if (vx && va)  launch_lora_w_multi<true, true, true>(G, grid, chain, stream);
+        else if (vx)   launch_lora_w_multi<true, false, true>(G, grid, chain, stream);
+        else if (va)   launch_lora_w_multi<false, true, true>(G, grid, chain, stream);
+        else           launch_lora_w_multi<false, false, true>(G, grid, chain, stream);
+    } else {
+        if (vx && va)  launch_lora_w_multi<true, true, false>(G, grid, chain, stream);
+        else if (vx)   launch_lora_w_multi<true, false, false>(G, grid, chain, stream);
+        else if (va)   launch_lora_w_multi<false, true, false>(G, grid, chain, stream);
+        else           launch_lora_w_multi<false, false, false>(G, grid, chain, stream);
+    }
+}
+
 template <int YDT, bool V>
 static void launch_expand_mm(const ExpandTArgs& P, dim3 grid, RadStream stream) {
     (void)stream;
@@ -1414,10 +1524,12 @@ int r4d_rad_lora_expand_tiled(const RadArgs* a, RadStream stream) {
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-/* lora_w (operands: a, a_scale?, slot, lora_a, lora_b, scale, y inout): the two parsers above over
- * views of the operands, with `t` an [M, R] f32 view the kernel never touches (its rows live in
- * LDS). The rows are y's. */
-int r4d_rad_lora_w_fused(const RadArgs* a, RadStream stream) {
+/* lora_w's operands (a, a_scale?, slot, lora_a, lora_b, scale, y inout) into F: the two parsers
+ * above over views of them, with `t` an [M, R] f32 view the kernel never touches (its rows live in
+ * LDS). The rows are y's; rt and nt are the grid's row and column tiles, vx, va and v whether a,
+ * lora_a and lora_b take the 16-byte loads. */
+static int lora_w_operands(const RadArgs* a, r4d_lora::FusedArgs* out, int64_t* rt_out,
+                           int64_t* nt_out, bool* vx_out, bool* va_out, bool* v_out) {
     using namespace r4d_lora;
     if (!a || a->n_t < 7) return RAD_E_INVAL;
     const RadTensor* Y = rad_arg_in(a, 6);
@@ -1451,12 +1563,66 @@ int r4d_rad_lora_w_fused(const RadArgs* a, RadStream stream) {
     const ShrinkArgs& P = F.sa;
     const ExpandArgs& Q = F.ea;
     const uintptr_t xa = (uintptr_t)P.a, pa = (uintptr_t)P.la;
-    const bool vx = P.a_cs == 1 && xa % 16 == 0 && P.a_rs % 8 == 0;
-    const bool va = P.la_s2 == 1 && pa % 16 == 0 && P.la_s1 % 8 == 0 && P.la_s0 % 8 == 0;
-    const bool v = Q.lb_s2 == 1 && (uintptr_t)Q.lb % 16 == 0 && Q.lb_s1 % 8 == 0 &&
-                   Q.lb_s0 % 8 == 0 && Q.R % 8 == 0;
-    const bool ch = rad_args_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    *vx_out = P.a_cs == 1 && xa % 16 == 0 && P.a_rs % 8 == 0;
+    *va_out = P.la_s2 == 1 && pa % 16 == 0 && P.la_s1 % 8 == 0 && P.la_s0 % 8 == 0;
+    *v_out = Q.lb_s2 == 1 && (uintptr_t)Q.lb % 16 == 0 && Q.lb_s1 % 8 == 0 &&
+             Q.lb_s0 % 8 == 0 && Q.R % 8 == 0;
+    *out = F;
+    *rt_out = rt;
+    *nt_out = nt;
+    return RAD_OK;
+}
+
+/* lora_w: lora_w_operands, then one launch. */
+int r4d_rad_lora_w_fused(const RadArgs* a, RadStream stream) {
+    using namespace r4d_lora;
+    FusedArgs F{};
+    int64_t rt = 0, nt = 0;
+    bool vx = false, va = false, v = false;
+    const int rc = lora_w_operands(a, &F, &rt, &nt, &vx, &va, &v);
+    if (rc != RAD_OK) return rc;
+    const bool ch = rad_args_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(F.M);
     launch_lora_w_v(F, dim3((unsigned)nt, (unsigned)rt, 1u), vx, va, v, ch, stream);
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* lora_w_multi (operands: a, a_scale?, slot, then lora_a, lora_b, scale and y for each of `sites`
+ * sites): each site read as lora_w with N its N<i>, then one launch over all of them. */
+int r4d_rad_lora_w_multi(const RadArgs* a, RadStream stream) {
+    using namespace r4d_lora;
+    static const char* const kN[kMultiMax] = { "N0", "N1", "N2", "N3" };
+    enum { kMaxP = 64 };
+    if (!a || a->n_p < 0 || a->n_p + 1 > kMaxP) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "sites", 0);
+    if (n < 2 || n > kMultiMax || a->n_t < 3 + 4 * n) return RAD_E_INVAL;
+    RadParam pp[kMaxP];
+    for (int i = 0; i < a->n_p; ++i) pp[i] = a->p[i];
+    MultiArgs G{};
+    G.n = (int)n;
+    int64_t rt = 0, off = 0;
+    bool vx = true, va = true, v = true;
+    for (int i = 0; i < (int)n; ++i) {
+        pp[a->n_p] = RAD_INT("N", rad_args_geti_or(a, kN[i], 0));
+        const RadTensor t7[7] = { a->t[0], a->t[1], a->t[2], a->t[3 + 4 * i], a->t[4 + 4 * i],
+                                  a->t[5 + 4 * i], a->t[6 + 4 * i] };
+        RadArgs as_ = *a;
+        as_.t = t7; as_.n_t = 7;
+        as_.p = pp; as_.n_p = a->n_p + 1;
+        int64_t rti = 0, nti = 0;
+        bool fx = false, fa = false, fv = false;
+        FusedArgs F{};
+        const int rc = lora_w_operands(&as_, &F, &rti, &nti, &fx, &fa, &fv);
+        if (rc != RAD_OK) return rc;
+        if (!multi_put(&G, i, F)) return RAD_E_SHAPE;
+        rt = rti;
+        vx = vx && fx; va = va && fa; v = v && fv;
+        G.off[i] = (int)off;
+        off += nti;
+        if (off > 0x7fffffff) return RAD_E_SHAPE;
+    }
+    G.off[n] = (int)off;
+    const bool ch = rad_args_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(G.M);
+    launch_lora_w_multi_v(G, dim3((unsigned)off, (unsigned)rt, 1u), vx, va, v, ch, stream);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

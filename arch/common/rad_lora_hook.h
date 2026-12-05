@@ -54,6 +54,18 @@ inline bool lora_fuse_on() {
     return on;
 }
 
+/* RADIANCE_LORA_MULTI=1 (read once a process): sibling sites, the ones a block issues back to back
+ * over the same x, also declare lora_w_multi, their lora_w in one launch with each site's bytes,
+ * and issue it for steps of up to kLoraFuseRows rows. Unset, nothing changes. */
+constexpr int kLoraMultiMax = 4;
+inline bool lora_multi_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_LORA_MULTI");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    return on;
+}
+
 /* This rank's slice of a factor: whole, the even shard (of each of `np` row parts), or container
  * spans [lo, hi) of `n` parts each `tot` long (rad_weight_shard_span(_parts)). */
 struct LoraCut {
@@ -135,6 +147,107 @@ inline void lora_issue(RadCtx* c, const LoraHook& H, const LoraSite& s, RadOpera
     }
     RAD_ISSUE_N(c, s.shrink, rows, x, RAD_NONE, slot, RAD_W(s.a), brows(H.t, rows));
     RAD_ISSUE_N(c, s.expand, rows, brows(H.t, rows), slot, RAD_W(s.b), bcol(H.scale, 0, s.N, 1), y);
+}
+
+/* lora_w_multi over n (2..kLoraMultiMax) sites that read x [rows, K]: site i's N, lora_a, lora_b
+ * and the buffer it adds into at N[i], A[i], B[i], Y[i]. Optional (RADIANCE_LORA_MULTI): the null
+ * handle when off or when no row serves it, and its sites are then issued apart. */
+inline rad_op lora_multi_declare(RadBuilder* b, const char* dtype, int64_t rows, int64_t K, int64_t R,
+                                 int n, const int64_t* N, const rad_weight* A, const rad_weight* B,
+                                 rad_buf x, rad_buf slot, rad_buf scale, const rad_buf* Y) {
+    static const char* const kN[kLoraMultiMax] = { "N0", "N1", "N2", "N3" };
+    if (!lora_multi_on() || n < 2 || n > kLoraMultiMax) return RAD_NULL_HANDLE;
+    RadParam p[6 + kLoraMultiMax];
+    rad_weight w[2 * kLoraMultiMax];
+    int np = 0;
+    p[np++] = RAD_RANGE("M", 1, rows < kLoraFuseRows ? rows : kLoraFuseRows);
+    p[np++] = RAD_INT("K", K);
+    p[np++] = RAD_INT("R", R);
+    p[np++] = RAD_INT("S", 1);
+    p[np++] = RAD_INT("sites", n);
+    for (int i = 0; i < n; ++i) {
+        p[np++] = RAD_INT(kN[i], N[i]);
+        w[2 * i] = A[i];
+        w[2 * i + 1] = B[i];
+    }
+    p[np++] = RAD_STR("dtype", dtype);
+    const rad_op h = rad_decl_op(b, "lora_w_multi", p, np, w, 2 * n);
+    if (h == RAD_NULL_HANDLE) return h;
+    rad_buf rs[3 + kLoraMultiMax], ws[kLoraMultiMax];
+    int nr = 0, nw = 0;
+    rs[nr++] = x;
+    rs[nr++] = slot;
+    rs[nr++] = scale;
+    for (int i = 0; i < n; ++i) {                /* sites may add into one buffer's columns */
+        bool seen = false;
+        for (int j = 0; j < nw; ++j) seen = seen || ws[j] == Y[i];
+        if (!seen) { rs[nr++] = Y[i]; ws[nw++] = Y[i]; }
+    }
+    rad_op_reads(b, h, rs, nr);
+    rad_op_writes(b, h, ws, nw);
+    return h;
+}
+
+/* One lora_w_multi issue over `rows` rows: site i's lora_a, lora_b, scale and y view at A[i],
+ * B[i], SC[i], Y[i]; the absent sites' operands are none. */
+inline void lora_multi_issue(RadCtx* c, rad_op op, int64_t rows, int n, RadOperand x, RadOperand slot,
+                             const rad_weight* A, const rad_weight* B, const RadOperand* SC,
+                             const RadOperand* Y) {
+    RadOperand o[3 + 4 * kLoraMultiMax];
+    int k = 0;
+    o[k++] = x;
+    o[k++] = RAD_NONE;
+    o[k++] = slot;
+    for (int i = 0; i < kLoraMultiMax; ++i) {
+        o[k++] = i < n ? RAD_W(A[i]) : RAD_NONE;
+        o[k++] = i < n ? RAD_W(B[i]) : RAD_NONE;
+        o[k++] = i < n ? SC[i] : RAD_NONE;
+        o[k++] = i < n ? Y[i] : RAD_NONE;
+    }
+    rad_issue(c, op, o, k, rows);
+}
+
+/* Sibling sites s (lora_declare'd, all reading x) as one lora_w_multi, y the buffers they add
+ * into; the null handle when off or when this rank holds none of one of them. */
+inline rad_op lora_declare_multi(RadBuilder* b, const Geom& g, const LoraHook& H,
+                                 std::initializer_list<const LoraSite*> s, int64_t K, rad_buf x,
+                                 std::initializer_list<rad_buf> y, int64_t rows) {
+    if (!lora_multi_on() || !H.active() || s.size() != y.size() || s.size() < 2 ||
+        s.size() > (size_t)kLoraMultiMax)
+        return RAD_NULL_HANDLE;
+    int64_t N[kLoraMultiMax];
+    rad_weight A[kLoraMultiMax], B[kLoraMultiMax];
+    rad_buf Y[kLoraMultiMax];
+    int n = 0;
+    auto yi = y.begin();
+    for (const LoraSite* p : s) {
+        if (!p->shrink) return RAD_NULL_HANDLE;
+        N[n] = p->N; A[n] = p->a; B[n] = p->b; Y[n] = *yi++;
+        ++n;
+    }
+    return lora_multi_declare(b, g.dtype, rows, K, H.r, n, N, A, B, x, H.slot, H.scale, Y);
+}
+
+/* The sites s over `rows` rows, the same ones and in the same order lora_declare_multi saw: one
+ * lora_w_multi for steps of up to kLoraFuseRows rows, else each site's own lora_issue in order.
+ * x and the y views as lora_issue's. */
+inline void lora_issue_multi(RadCtx* c, const LoraHook& H, rad_op op,
+                             std::initializer_list<const LoraSite*> s, RadOperand x,
+                             std::initializer_list<RadOperand> y, int64_t r0, int64_t rows) {
+    if (!H.on) return;
+    auto yi = y.begin();
+    if (op != RAD_NULL_HANDLE && rows <= kLoraFuseRows) {
+        rad_weight A[kLoraMultiMax], B[kLoraMultiMax];
+        RadOperand SC[kLoraMultiMax], Y[kLoraMultiMax];
+        int n = 0;
+        for (const LoraSite* p : s) {
+            A[n] = p->a; B[n] = p->b; SC[n] = bcol(H.scale, 0, p->N, 1); Y[n] = *yi++;
+            ++n;
+        }
+        lora_multi_issue(c, op, rows, n, x, brow_slice(H.slot, r0, rows, 1), A, B, SC, Y);
+        return;
+    }
+    for (const LoraSite* p : s) lora_issue(c, H, *p, x, *yi++, r0, rows);
 }
 
 }  /* namespace arch */

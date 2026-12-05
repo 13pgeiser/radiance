@@ -526,6 +526,8 @@ SIMPLE("ref_lora_expand_w", "lora_expand_w", "gemm", "lora_expand over a declare
        "as ref_lora_expand", ref_lora_expand_w),
 SIMPLE("ref_lora_w", "lora_w", "gemm", "lora_shrink_w then lora_expand_w, t internal",
        "as ref_lora_shrink and ref_lora_expand, one dtype for a and y", ref_lora_w),
+SIMPLE("ref_lora_w_multi", "lora_w_multi", "gemm", "ref_lora_w once a site, in order",
+       "as ref_lora_w", ref_lora_w_multi),
 SIMPLE("ref_lora_expand_mm", "lora_expand_mm", "gemm",
        "y += scale * (bf16(t) B[slot]^T) per row, base rows untouched",
        "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y", ref_lora_expand_mm),

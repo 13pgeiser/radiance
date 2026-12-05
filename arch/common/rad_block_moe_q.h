@@ -583,6 +583,7 @@ struct MoeQ {
     LoraSite ls_router{};
     rad_op op_lsh[3] = {}, op_lex[3] = {};   /* w1, w3, w2 */
     rad_op op_lw[3] = {};                    /* the same as lora_w (RADIANCE_LORA_FUSE), or none */
+    rad_op op_lwm = 0;                       /* w1 and w3 as one lora_w_multi (RADIANCE_LORA_MULTI) */
     int  declare_shared_lora(RadBuilder* b);
     void shared_lora(RadCtx* c, int site, int64_t r0, int64_t rows) const;
     rad_op op_ar = 0, op_add = 0;
@@ -2008,8 +2009,18 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
     else
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
     if (sh_lora_on && op_lsh[0]) {
-        shared_lora(c_, 0, r0, rows);
-        shared_lora(c_, 1, r0, rows);
+        if (op_lwm && rows <= kLoraFuseRows) {
+            const int64_t nff = c.n_ff_shared;
+            const rad_weight A[2] = { sh_lora.a1, sh_lora.a3 }, B[2] = { sh_lora.b1, sh_lora.b3 };
+            const RadOperand SC[2] = { RAD_B(sh_lora.scale), RAD_B(sh_lora.scale) };
+            const RadOperand Y[2] = { bcol_at(w.sgu, r0, 2 * nff, 0, nff, rows),
+                                      bcol_at(w.sgu, r0, 2 * nff, nff, nff, rows) };
+            lora_multi_issue(c_, op_lwm, rows, 2, brow_slice(w.h.x, r0, rows, g.n_embd),
+                             brow_slice(sh_lora.slot, r0, rows, 1), A, B, SC, Y);
+        } else {
+            shared_lora(c_, 0, r0, rows);
+            shared_lora(c_, 1, r0, rows);
+        }
     }
 }
 
@@ -2054,6 +2065,9 @@ inline int MoeQ::declare_shared_lora(RadBuilder* b) {
                                RAD_WEIGHTS(A[i], B[i])),
                            { X[i], L.slot, L.scale, Y[i] }, { Y[i] });
     }
+    /* Optional too: w1 and w3 read w.h.x and are issued back to back. */
+    op_lwm = lora_multi_declare(b, g.dtype, c.rows, g.n_embd, L.r, 2, N, A, B, w.h.x, L.slot,
+                                L.scale, Y);
     return RAD_OK;
 }
 

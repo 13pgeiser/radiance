@@ -190,6 +190,7 @@ struct GdnQ {
      * taken. */
     LoraHook lora{};
     LoraSite ls_qkv{}, ls_z{}, ls_a{}, ls_b{}, ls_out{};
+    rad_op   lm_in = 0;      /* qkv, z, a and b as one lora_w_multi (RADIANCE_LORA_MULTI), or none */
     /* Set before declare for plain bf16 / bf16x12 trunks: fuses qkv|a|b into ssm_in, keeps z in
      * ssm_z, declares weights via decl_linear_bf16, and uses exact-wire ar_rmsnorm. */
     bool       bf16_pack = false;
@@ -426,6 +427,9 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                   g.max_tok, &ls_a));
         RAD_ARCH_TRY(lora_declare(b, g, lora, l, "b", g.n_embd, cfg.n_head_v, whole, ab, w.h.x, w.ab,
                                   g.max_tok, &ls_b));
+        /* Optional: the four read w.h.x and are issued back to back. */
+        lm_in = lora_declare_multi(b, g, lora, { &ls_qkv, &ls_z, &ls_a, &ls_b }, g.n_embd, w.h.x,
+                                   { w.in.x, w.in.x, w.ab, w.ab }, g.max_tok);
     }
 
     /* ---- the chunked path. As in the bf16 block, except `a` and `b_gate` are views of `ab`. */
@@ -712,10 +716,9 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     }
     if (lora.on) {
         const RadOperand x = brows(w.h.x, T);
-        lora_issue(c, lora, ls_qkv, x, bcol(w.in.x, 0, conv_dim, T), 0, T);
-        lora_issue(c, lora, ls_z, x, bcol(w.in.x, conv_dim, v_dim, T), 0, T);
-        lora_issue(c, lora, ls_a, x, bcol(w.ab, 0, H, T), 0, T);
-        lora_issue(c, lora, ls_b, x, bcol(w.ab, H, H, T), 0, T);
+        lora_issue_multi(c, lora, lm_in, { &ls_qkv, &ls_z, &ls_a, &ls_b }, x,
+                         { bcol(w.in.x, 0, conv_dim, T), bcol(w.in.x, conv_dim, v_dim, T),
+                           bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T) }, 0, T);
     }
 
     /* Each path runs over its own run of sequences. The step is sorted decode-first: decode rows

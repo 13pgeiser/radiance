@@ -32300,7 +32300,120 @@ static void lora_fused_case(const Plugin& pl, int M, int K, int N, int R, uint32
            first == y.size() ? -1LL : (long long)first));
 }
 
+/* ---- lora_w_multi_fused against lora_w_fused once a site, on one a and one slot array (S = 1 as
+ * above): every site's y, column slice neighbours included, must be its own lora_w's byte for
+ * byte. Sites differ in N (under one column tile, off it, several tiles); shapes cover one and two
+ * row tiles, K splits from 1 up and R off the 8-wide loads. With `skew` site 1's lora_a sits one
+ * element off the 16-byte loads while site 0's is on them, so the launch takes the scalar loads
+ * for every site. */
+static void lora_multi_case(const Plugin& pl, int M, int K, int R, std::vector<int> Ns, bool skew,
+                            uint32_t seed) {
+    static const char* const kN[4] = { "N0", "N1", "N2", "N3" };
+    const RadKernelInfo* rf = find(pl, "lora_w_fused");
+    const RadKernelInfo* rm = find(pl, "lora_w_multi_fused");
+    std::string what = fmt("lora_w_multi_fused = lora_w_fused a site M %d K %d R %d%s N", M, K, R,
+                           skew ? " skewed" : "");
+    for (int N : Ns) what += fmt(" %d", N);
+    if (!rf || !rm) { ok(what.c_str(), false, "row absent"); return; }
+    const int n = (int)Ns.size();
+    std::vector<LoraProb> P;
+    for (int i = 0; i < n; ++i) {
+        P.push_back(lora_make(M, K, Ns[(size_t)i], R, false, RAD_BF16, seed + 0x101u * (uint32_t)i));
+        P.back().S = 1;
+    }
+    for (int32_t& s : P[0].slot) if (s >= 0 && s < 4) s = 0;
+    const int groups = (K + P[0].group - 1) / P[0].group;
+    void* d_a = dalloc(P[0].a.size()), *d_sl = dalloc(P[0].slot.size() * 4);
+    if (!d_a || !d_sl) { ok(what.c_str(), false, "hipMalloc"); dfree_all(); return; }
+    st_memcpy(d_a, P[0].a.data(), P[0].a.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_sl, P[0].slot.data(), P[0].slot.size() * 4, hipMemcpyHostToDevice);
+    RadTensor ta = T(d_a, RAD_BF16, { M, K });
+    ta.stride[0] = P[0].lda;
+    const RadTensor tas = T(nullptr, RAD_F32, { M, groups }), tsl = T(d_sl, RAD_I32, { M });
+    std::vector<RadTensor> la, lb, sc, y1, y2;
+    std::vector<void*> h1, h2;                   /* y's allocations: the sites alone, the launch */
+    for (int i = 0; i < n; ++i) {
+        const LoraProb& Q = P[(size_t)i];
+        const size_t sk = skew && i == 1 ? 1 : 0;
+        uint16_t* d_la = (uint16_t*)dalloc((Q.la.size() + 8) * 2);
+        void* d_lb = dalloc(Q.lb.size() * 2), *d_sc = dalloc(Q.sc.size() * 4);
+        void* d_y1 = dalloc(Q.y0.size()), *d_y2 = dalloc(Q.y0.size());
+        if (!d_la || !d_lb || !d_sc || !d_y1 || !d_y2) {
+            ok(what.c_str(), false, "hipMalloc");
+            dfree_all();
+            return;
+        }
+        st_memcpy(d_la + sk, Q.la.data(), Q.la.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_lb, Q.lb.data(), Q.lb.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_sc, Q.sc.data(), Q.sc.size() * 4, hipMemcpyHostToDevice);
+        st_memcpy(d_y1, Q.y0.data(), Q.y0.size(), hipMemcpyHostToDevice);
+        st_memcpy(d_y2, Q.y0.data(), Q.y0.size(), hipMemcpyHostToDevice);
+        la.push_back(T(d_la + sk, RAD_BF16, { 1, R, K }));
+        lb.push_back(T(d_lb, RAD_BF16, { 1, Q.N, R }));
+        sc.push_back(T(d_sc, RAD_F32, { 1, Q.N }));
+        RadTensor t1 = T((uint8_t*)d_y1 + (size_t)Q.yoff * 2, RAD_BF16, { M, Q.N });
+        RadTensor t2 = T((uint8_t*)d_y2 + (size_t)Q.yoff * 2, RAD_BF16, { M, Q.N });
+        t1.stride[0] = Q.ldy;
+        t2.stride[0] = Q.ldy;
+        y1.push_back(t1);
+        y2.push_back(t2);
+        h1.push_back(d_y1);
+        h2.push_back(d_y2);
+    }
+    int rc1 = 0;
+    for (int i = 0; i < n && !rc1; ++i) {
+        std::vector<RadTensor> tt = { ta, tas, tsl, la[(size_t)i], lb[(size_t)i], sc[(size_t)i],
+                                      y1[(size_t)i] };
+        std::vector<RadParam> pp = { PI("M", M), PI("K", K), PI("N", Ns[(size_t)i]), PI("R", R),
+                                     PI("S", 1), PI("group", 0), PS("dtype", "bf16") };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = tt.data(); a.n_t = (int)tt.size(); a.p = pp.data(); a.n_p = (int)pp.size();
+        a.world_size = 1;
+        rc1 = rf->launch(&a, nullptr);
+    }
+    std::vector<RadTensor> tt = { ta, tas, tsl };
+    std::vector<RadParam> pp = { PI("M", M), PI("K", K), PI("R", R), PI("S", 1), PI("sites", n),
+                                 PI("group", 0), PS("dtype", "bf16") };
+    for (int i = 0; i < n; ++i) {
+        tt.insert(tt.end(), { la[(size_t)i], lb[(size_t)i], sc[(size_t)i], y2[(size_t)i] });
+        pp.push_back(PI(kN[i], Ns[(size_t)i]));
+    }
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = tt.data(); a.n_t = (int)tt.size(); a.p = pp.data(); a.n_p = (int)pp.size();
+    a.world_size = 1;
+    const int rc2 = rm->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    int64_t bad = 0;
+    bool moved = false;
+    for (int i = 0; i < n; ++i) {
+        const LoraProb& Q = P[(size_t)i];
+        std::vector<uint8_t> b1(Q.y0.size()), b2(Q.y0.size());
+        st_memcpy(b1.data(), h1[(size_t)i], b1.size(), hipMemcpyDeviceToHost);
+        st_memcpy(b2.data(), h2[(size_t)i], b2.size(), hipMemcpyDeviceToHost);
+        for (size_t k = 0; k < b1.size(); ++k) bad += b1[k] != b2[k];
+        moved = moved || b2 != Q.y0;
+    }
+    dfree_all();
+    int64_t live = 0;
+    for (int32_t s : P[0].slot) live += s == 0;
+    ok(what.c_str(), !rc1 && !rc2 && !bad && moved == (live > 0),
+       fmt("rc %d/%d, %lld adapter rows, %lld y bytes differ from the sites alone", rc1, rc2,
+           (long long)live, (long long)bad));
+}
+
 static void lora_case(const Plugin& pl) {
+    if (sel("lora_w_multi_fused")) {
+        lora_multi_case(pl, 1, 2560, 16, { 4096, 1024, 16, 16 }, false, 0x3101u);
+        lora_multi_case(pl, 4, 2560, 16, { 2048, 256, 256 }, false, 0x3102u);
+        lora_multi_case(pl, 5, 2560, 16, { 640, 640 }, true, 0x3103u);
+        lora_multi_case(pl, 17, 2048, 16, { 1000, 300, 129 }, true, 0x3104u);
+        lora_multi_case(pl, 32, 1001, 12, { 300, 128 }, false, 0x3105u);
+        lora_multi_case(pl, 37, 512, 8, { 640, 640, 640, 640 }, false, 0x3106u);
+        lora_multi_case(pl, 3, 6144, 16, { 16, 16 }, false, 0x3107u);
+        lora_multi_case(pl, 2, 17408, 16, { 2560, 2560 }, true, 0x3108u);
+    }
     if (sel("lora_w_fused")) {
         lora_fused_case(pl, 1, 2048, 4096, 16, 0x3001u);
         lora_fused_case(pl, 4, 2048, 2560, 16, 0x3002u);

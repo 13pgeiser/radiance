@@ -1381,6 +1381,11 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
 static const RadConstraint cLoraW[] = {
     C_GE("R", 1), C_LE("R", 16), C_GE("S", 1), C_LE("S", 1), C_IN("dtype", "bf16"),
 };
+/* lora_w_multi's: lora_w's, for two to four sites. */
+static const RadConstraint cLoraWMulti[] = {
+    C_GE("R", 1), C_LE("R", 16), C_GE("S", 1), C_LE("S", 1), C_IN("dtype", "bf16"),
+    C_GE("sites", 2), C_LE("sites", 4),
+};
 
 /* ---- the routed mixture of experts ----------------------------------------------------------
  *
@@ -4900,6 +4905,11 @@ ROW_DEV_NOTUNE("lora_w_fused", "lora_w", "gemm",
     "S = 1, R <= 16, any M, K and N; row and column strides of a and y honoured",
     "bf16 a and y; bf16 lora_a and lora_b; i32 slot; f32 scale",
     R4D_PRIO_LORA_TILED, cLoraW, r4d_rad_lora_w_fused),
+ROW_DEV_NOTUNE("lora_w_multi_fused", "lora_w_multi", "gemm",
+    "lora_w_fused for two to four sibling sites over one a in one launch: the grid's columns are the sites' column tiles end to end, and each block runs lora_w_fused's body for its site's tile, so every site's bytes are its own lora_w_fused's",
+    "S = 1, R <= 16, 2 to 4 sites, any M, K and N<i>; row and column strides of a and each y honoured",
+    "bf16 a and y; bf16 lora_a and lora_b; i32 slot; f32 scale",
+    R4D_PRIO_LORA_TILED, cLoraWMulti, r4d_rad_lora_w_multi),
 /* The generators' expand (lora_expand_mm): the same delta on the WMMA, for passes of many rows of
  * one adapter, where the exact row's scalar sum is most of the adapter's cost. */
 ROW_DEV_NOTUNE("lora_expand_mm_wmma", "lora_expand_mm", "gemm",
@@ -5445,7 +5455,7 @@ extern "C" int rad_kernel_chain(int i) {
     if (r4d_lora_chain_on()) {
         static const char* const kLora[] = {
             "lora_shrink_wmma", "lora_shrink_wmma_q", "lora_expand_tiled",
-            "lora_shrink_w_wmma", "lora_expand_w_tiled", "lora_w_fused",
+            "lora_shrink_w_wmma", "lora_expand_w_tiled", "lora_w_fused", "lora_w_multi_fused",
         };
         for (const char* p : kLora)
             if (std::strcmp(k->name, p) == 0) return 2;

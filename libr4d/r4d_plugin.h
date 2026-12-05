@@ -260,6 +260,7 @@ int64_t r4d_rad_lora_shrink_wmma_scratch(const RadArgs*);
 int     r4d_rad_lora_expand_tiled       (const RadArgs*, RadStream);
 int     r4d_rad_lora_expand_mm          (const RadArgs*, RadStream);
 int     r4d_rad_lora_w_fused            (const RadArgs*, RadStream);   /* lora_w, the pair in one */
+int     r4d_rad_lora_w_multi            (const RadArgs*, RadStream);   /* lora_w_multi, sibling sites in one */
 int     r4d_rad_attn_vit              (const RadArgs*, RadStream);
 int     r4d_rad_attn_dense            (const RadArgs*, RadStream);
 /* Unlimited-OCR's SAM tower: windowed tiles with decomposed relative position

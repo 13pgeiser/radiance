@@ -1348,6 +1348,31 @@ SHAPE_FN(lora_w) {
     return o.finish("lora_w", operand, out);
 }
 
+/* lora_w_multi: lora_w's a, a_scale and slot, then lora_a, lora_b, scale and y for each site. */
+SHAPE_FN(lora_w_multi) {
+    static const char* const kN[4] = { "N0", "N1", "N2", "N3" };
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), K = G("K"), R = G("R"), S = G("S"), n = G("sites");
+    int64_t group = G("group");
+    const bool coded = D == (uint32_t)RAD_F8E4M3 || D == (uint32_t)RAD_F8E5M2 ||
+                       D == (uint32_t)RAD_I8;
+    if (coded && group <= 0) group = 128;
+    Opd o;
+    o.t(D, { M, K });                                           /* a */
+    if (coded) o.f32({ M, (K + group - 1) / group });           /* a_scale */
+    else o.skip();                                              /* a_scale */
+    o.idx({ M }, M > 1 ? S + 1 : S);                            /* slot */
+    for (int i = 0; i < 4; ++i) {
+        if (i < n) {
+            const int64_t N = G(kN[i]);
+            o.bf16({ S, R, K }).bf16({ S, N, R }).f32({ S, N }).t(D, { M, N });
+        } else {
+            for (int j = 0; j < 4; ++j) o.skip();
+        }
+    }
+    return o.finish("lora_w_multi", operand, out);
+}
+
 /* ================================================================== attention
  *
  * The paged layout (ref_ops.h):

@@ -219,3 +219,24 @@ AVX_KERNEL(lora_w) {
     const int rc = AVX_FN(avx_lora_shrink)(&as_, stream);
     return rc != RAD_OK ? rc : expand_impl(&ae, false);
 }
+
+/* lora_w_multi (operands: a, a_scale?, slot, then lora_a, lora_b, scale and y for each of `sites`
+ * sites): this file's lora_w once a site, in order, as libref's. */
+AVX_KERNEL(lora_w_multi) {
+    static const char* const kN[4] = { "N0", "N1", "N2", "N3" };
+    const int64_t n = p_int(a, "sites", 0);
+    if (n < 2 || n > 4 || a->n_t < 3 + 4 * n) return RAD_E_INVAL;
+    std::vector<RadParam> pp(a->p, a->p + a->n_p);
+    pp.push_back(RAD_INT("N", 0));
+    for (int64_t i = 0; i < n; ++i) {
+        pp.back() = RAD_INT("N", p_int(a, kN[i], 0));
+        const RadTensor t7[7] = { a->t[0], a->t[1], a->t[2], a->t[3 + 4 * i], a->t[4 + 4 * i],
+                                  a->t[5 + 4 * i], a->t[6 + 4 * i] };
+        RadArgs as_ = *a;
+        as_.t = t7; as_.n_t = 7;
+        as_.p = pp.data(); as_.n_p = (int)pp.size();
+        const int rc = AVX_FN(avx_lora_w)(&as_, stream);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}

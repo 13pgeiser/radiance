@@ -260,6 +260,7 @@ struct AttnGatedQ {
      * none. */
     LoraHook lora{};
     LoraSite ls_q{}, ls_k{}, ls_v{}, ls_o{};
+    rad_op   lm_qkv = 0;     /* q, k and v as one lora_w_multi (RADIANCE_LORA_MULTI), or none */
 
     /* Set before declare for plain bf16 / bf16x12 trunks: declares weights and ops in the bf16
      * block's order via decl_linear_bf16 and uses exact-wire ar_rmsnorm. */
@@ -472,6 +473,9 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                   g.max_tok, &ls_k));
         RAD_ARCH_TRY(lora_declare(b, g, lora, l, "v", g.n_embd, kv_dim, LoraCut{}, kc, w.h.x, w.v,
                                   g.max_tok, &ls_v));
+        /* Optional: the three read w.h.x and the whole-step path issues them back to back. */
+        lm_qkv = lora_declare_multi(b, g, lora, { &ls_q, &ls_k, &ls_v }, g.n_embd, w.h.x,
+                                    { w.qg, w.k, w.v }, g.max_tok);
     }
 
     /* The fused prologue (qk norms + rope + q|gate split) is a probe; the four unfused ops below
@@ -923,9 +927,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     }
     if (lora.on) {
         const RadOperand x = brows(w.h.x, T);
-        lora_issue(c, lora, ls_q, x, brows(w.qg, T), 0, T);
-        lora_issue(c, lora, ls_k, x, brows(w.k, T), 0, T);
-        lora_issue(c, lora, ls_v, x, brows(w.v, T), 0, T);
+        lora_issue_multi(c, lora, lm_qkv, { &ls_q, &ls_k, &ls_v }, x,
+                         { brows(w.qg, T), brows(w.k, T), brows(w.v, T) }, 0, T);
     }
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);
