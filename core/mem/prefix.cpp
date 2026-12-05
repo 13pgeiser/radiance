@@ -1239,6 +1239,9 @@ int64_t PrefixCache::retain(uint64_t session) {
         if (handed(a.second) || reserved(a.second)) { kept.push_back(a.second); continue; }
         auto e = ck_by_prefix_.find(a.second);
         if (e == ck_by_prefix_.end()) continue;
+        /* Keep slots pinned by an in-progress off-lock prefix-cache save so retention does not
+         * drop snapshots whose memory cannot be reclaimed until the write finishes. */
+        if (kv_ && kv_->checkpoint_pinned(e->second.slot)) { kept.push_back(a.second); continue; }
         /* And one a lookup resumed from since the session's tip was written. The policy places
          * its ladder from the tip, but a later turn that resumed below the tip has left this
          * chain there (a rewritten last message), and its next turn most likely resumes there
@@ -1275,6 +1278,11 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     }
     auto existing = ck_by_prefix_.find(prefix);
     if (existing != ck_by_prefix_.end()) {
+        /* Never overwrite a slot in-place while an off-lock prefix-cache save is reading it. */
+        if (kv_->checkpoint_pinned(existing->second.slot)) {
+            ++stats_.ckpt_refused;
+            return RAD_E_FULL;
+        }
         existing->second.used = ++clock_;
         existing->second.used_ns = rad_mono_ns();
         /* Another session's snapshot, this step's save target: retention run by a later
@@ -1302,7 +1310,9 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
              * the anchor every turn resumes from is used each turn. */
             const Ckpt* victim = nullptr;
             for (const auto& kvp : ck_by_prefix_) {
-                if (handed(kvp.first) || reserved(kvp.first)) continue;
+                if (handed(kvp.first) || reserved(kvp.first) ||
+                    kv_->checkpoint_pinned(kvp.second.slot))
+                    continue;
                 if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
             }
             if (!victim) {

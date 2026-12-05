@@ -1771,6 +1771,10 @@ bool KVManager::checkpoint_held(int32_t slot) const {
     return ck_store_ && ck_store_->in_use(slot) && !ck_store_->write_failed(slot);
 }
 
+bool KVManager::checkpoint_pinned(int32_t slot) const {
+    return ck_store_ && ck_store_->is_pinned(slot);
+}
+
 void* KVManager::checkpoint_ptr(int32_t slot) const {
     if (!ck_store_) return nullptr;
     char* p = (char*)ck_store_->at(slot);

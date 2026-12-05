@@ -7856,23 +7856,25 @@ TEST(admin_prefix_cache_save) {
         CHECK_EQ(j["bytes"].get<int64_t>(), 65536);
     }
 
-    /* Explicit path (and optional model field) passes through. */
+    /* Optional model field (and explicit null path) saves to the configured path. */
     {
         const HttpResponse r = f.post("/admin/prefix-cache/save",
-                                      R"({"model":"test","path":"/tmp/on-demand.pcs"})");
+                                      R"({"model":"test","path":null})");
         CHECK_EQ(r.status, 200);
-        CHECK_EQ(last_path, "/tmp/on-demand.pcs");
+        CHECK_EQ(last_path, "");
         const json j = json::parse(r.body);
-        CHECK_EQ(j["path"].get<std::string>(), "/tmp/on-demand.pcs");
+        CHECK_EQ(j["path"].get<std::string>(), "/var/cache/default.pcs");
     }
 
-    /* Bad body and non-string path return 400. */
+    /* Client-supplied path is rejected with 400 so HTTP callers cannot overwrite arbitrary files. */
     {
+        CHECK_EQ(f.post("/admin/prefix-cache/save",
+                        R"({"model":"test","path":"/tmp/on-demand.pcs"})").status, 400);
         CHECK_EQ(f.post("/admin/prefix-cache/save", "not-json").status, 400);
         CHECK_EQ(f.post("/admin/prefix-cache/save", R"({"path":123})").status, 400);
     }
 
-    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_IO -> 500. */
+    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_STATE -> 429, RAD_E_IO -> 500. */
     {
         next_rc = RAD_E_INVAL;
         next_why = "no path given";
@@ -7880,6 +7882,9 @@ TEST(admin_prefix_cache_save) {
         next_rc = RAD_E_UNSUPPORTED;
         next_why = "no host tier";
         CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 501);
+        next_rc = RAD_E_STATE;
+        next_why = "already saving";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 429);
         next_rc = RAD_E_IO;
         next_why = "disk full";
         CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 500);

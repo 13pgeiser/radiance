@@ -8689,6 +8689,114 @@ TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
     CHECK_EQ(z.f.pc.load(path, "id-1", z.f.ck.mem_arena(), &st), RAD_E_NOTFOUND);
 }
 
+TEST(prefix_file_off_lock_save_pins_slots_and_load_hardening) {
+    const std::string path = "/tmp/rad_pcs_hardening_" + std::to_string(::getpid());
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(36000, 320);
+    publish_hybrid(x, 1, a, { 320 });
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    for (int32_t s = 0; s < x.t.arena().capacity(); ++s)
+        std::memset(x.t.arena().at(s), 0x5a, (size_t)x.t.arena().slot_bytes());
+    for (int32_t s = 0; s < x.f.ck.capacity(); ++s)
+        std::memset(x.f.ck.at(s), 0x7c, (size_t)x.f.ck.slot_bytes());
+
+    /* Two-phase save: prepare_save pins slots so a concurrent reserve_checkpoint refuses in-place
+     * overwrite of pinned snapshots and clear() defers recycling until finish_save(), keeping the
+     * bytes written by write_save() intact. */
+    PrefixCache::SaveSnapshot snap;
+    CHECK_OK(x.f.pc.prepare_save("id-pin", x.f.ck.mem_arena(), &snap));
+    {
+        int32_t dup_slot = -1;
+        CHECK_EQ(x.f.pc.reserve_checkpoint(2, 320, snap.cks[0].prefix, &dup_slot), RAD_E_FULL);
+    }
+    x.f.pc.clear();
+    /* Slots remain pinned (in use in bitmap) until finish_save() releases them, while logical
+     * in_use() reports false for deferred-free slots. */
+    CHECK_EQ(x.t.arena().used_slots(), 20ll);
+    CHECK_EQ(x.f.ck.used_slots(), 1ll);
+    CHECK(!x.f.ck.in_use(snap.cks[0].ck_slot));
+
+    PrefixCache::FileStats st;
+    CHECK_OK(PrefixCache::write_save(path, snap, &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    x.f.pc.finish_save(&snap, x.f.ck.mem_arena());
+    /* Deferred frees completed cleanly on unpin. */
+    CHECK_EQ(x.t.arena().used_slots(), 0ll);
+    CHECK_EQ(x.f.ck.used_slots(), 0ll);
+
+    /* A group-writable file is rejected WITHOUT being unlinked. */
+    CHECK_EQ(::chmod(path.c_str(), 0660), 0);
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    CHECK_EQ(y.f.pc.load(path, "id-pin", y.f.ck.mem_arena(), &st), RAD_E_FORMAT);
+    CHECK_EQ(::access(path.c_str(), F_OK), 0);
+
+    /* Restore mode 0600; verify loading with no host tier also leaves the file intact. */
+    CHECK_EQ(::chmod(path.c_str(), 0600), 0);
+    {
+        Fixture no_host;
+        CHECK_OK(no_host.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_EQ(no_host.pc.load(path, "id-pin", no_host.ck.mem_arena(), &st), RAD_E_FORMAT);
+        CHECK_EQ(::access(path.c_str(), F_OK), 0);
+    }
+
+    /* Normal load succeeds and recovers the exact pinned bytes written off-lock. */
+    CHECK_OK(y.f.pc.load(path, "id-pin", y.f.ck.mem_arena(), &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    for (int32_t s = 0; s < 20; ++s)
+        CHECK(all_bytes(y.t.arena().at(s), y.t.arena().slot_bytes(), 0x5a));
+    CHECK(all_bytes(y.f.ck.at(0), y.f.ck.slot_bytes(), 0x7c));
+
+    /* Malformed file with n_ck > 0 and ck_store == nullptr returns RAD_E_FORMAT without crashing,
+     * and a forged n_chain = (1ULL << 32) on a small file returns RAD_E_FORMAT without OOM. */
+    {
+        TierFixture z;
+        CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        const int64_t slot_b = z.t.arena().slot_bytes();
+        const int64_t blk = z.f.pc.block_size();
+        const std::string id_no_ck = "id-bad; slot " + std::to_string(slot_b) +
+                                     ", snapshot 0, block " + std::to_string(blk);
+        const auto write_raw = [&](const std::string& p, const std::string& id,
+                                   uint64_t n_ent, uint64_t n_ck, uint64_t n_rows,
+                                   bool add_huge_chain) {
+            std::remove(p.c_str());
+            FILE* f = std::fopen(p.c_str(), "wb");
+            REQUIRE(f != nullptr);
+            CHECK_EQ(::chmod(p.c_str(), 0600), 0);
+            const uint32_t len = (uint32_t)id.size();
+            std::fwrite(&len, sizeof len, 1, f);
+            std::fwrite(id.data(), 1, id.size(), f);
+            std::fwrite(&n_ent, sizeof n_ent, 1, f);
+            std::fwrite(&n_ck, sizeof n_ck, 1, f);
+            std::fwrite(&n_rows, sizeof n_rows, 1, f);
+            if (add_huge_chain) {
+                uint64_t sid = 1, first = 0, last = 0, n_chain = 1ull << 32;
+                int64_t n_tok = 16;
+                uint32_t label_len = 0;
+                std::fwrite(&sid, sizeof sid, 1, f);
+                std::fwrite(&n_tok, sizeof n_tok, 1, f);
+                std::fwrite(&first, sizeof first, 1, f);
+                std::fwrite(&last, sizeof last, 1, f);
+                std::fwrite(&label_len, sizeof label_len, 1, f);
+                std::fwrite(&n_chain, sizeof n_chain, 1, f);
+            }
+            uint64_t sum = 0;
+            std::fwrite(&sum, sizeof sum, 1, f);
+            std::fclose(f);
+        };
+        /* n_ck > 0 with ck_store == nullptr */
+        write_raw(path, id_no_ck, 0, 1, 0, false);
+        CHECK_EQ(z.f.pc.load(path, "id-bad", nullptr, &st), RAD_E_FORMAT);
+        /* n_chain = 2^32 in a tiny file (would allocate 64 GiB if unchecked) */
+        write_raw(path, id_no_ck, 0, 0, 1, true);
+        CHECK_EQ(z.f.pc.load(path, "id-bad", nullptr, &st), RAD_E_FORMAT);
+    }
+}
+
 TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());

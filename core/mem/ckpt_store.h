@@ -99,6 +99,8 @@ public:
     bool    write_failed(int32_t slot) const;
     /* True when `slot` has an active acquire_restore()..finish_restore() handle pinning it. */
     bool    has_active_restore(int32_t slot) const;
+    /* True when a memory-mode slot is pinned for an off-lock prefix-cache save. */
+    bool    is_pinned(int32_t slot) const { return !disk_mode_ && arena_.is_pinned(slot); }
 
     /* Memory-mode direct pointer (nullptr in disk mode). */
     void*   at(int32_t slot) const { return disk_mode_ ? nullptr : arena_.at(slot); }

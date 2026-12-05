@@ -499,6 +499,48 @@ public:
     struct FileStats {
         int64_t entries = 0, snapshots = 0, sessions = 0, bytes = 0;
     };
+    /* A pinned, self-contained view of the host tier and memory snapshot store for off-lock disk
+     * writes: prepare_save() snapshots metadata and pins every referenced slot under the caller's
+     * lock, write_save() writes/fsyncs/renames without holding any cache or scheduler lock, and
+     * finish_save() unpins the slots under the caller's lock. */
+    struct SaveSnapshot {
+        struct Ent {
+            BlockHash key;
+            uint64_t age_ns = 0;
+            int64_t depth = 0;
+            uint8_t n_children = 0;
+            std::vector<int32_t> tokens;
+            int32_t host_slot = -1;
+            const void* data = nullptr;
+        };
+        struct Ck {
+            BlockHash prefix;
+            uint64_t session = 0;
+            int64_t pos = 0;
+            uint64_t age_ns = 0;
+            int32_t ck_slot = -1;
+            const void* data = nullptr;
+        };
+        struct Row {
+            uint64_t id = 0;
+            int64_t n_tokens = 0;
+            uint64_t first_age_ns = 0;
+            uint64_t last_age_ns = 0;
+            std::string label;
+            std::vector<BlockHash> chain;
+        };
+        std::string id;
+        int64_t block_size = 0;
+        int64_t slot_bytes = 0;
+        int64_t ck_bytes = 0;
+        std::vector<Ent> ents;
+        std::vector<Ck> cks;
+        std::vector<Row> rows;
+    };
+    int prepare_save(const std::string& identity, HostArena* ck_store, SaveSnapshot* out,
+                     const std::unordered_set<int32_t>* skip_ck_slots = nullptr) const;
+    static int write_save(const std::string& path, const SaveSnapshot& snap, FileStats* out);
+    void finish_save(SaveSnapshot* snap, HostArena* ck_store) const;
     int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
              FileStats* out) const;
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,

@@ -1132,6 +1132,9 @@ private:
         int64_t     bytes     = 0;
     };
     int save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why);
+    /* Serialises concurrent HTTP /admin/prefix-cache/save calls outside sched_.hold() so two
+     * writers never collide on the same .tmp file while inference continues uninterrupted. */
+    std::mutex prefix_save_mu_;
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover

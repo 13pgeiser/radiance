@@ -637,27 +637,25 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
                           "it from elsewhere"),
             req.peer);
 
-    std::string path;
     if (!req.body.empty()) {
         bool over = false, deep = false;
         const json body = parse_json_bounded(req.body, 0, &over, &deep);
         if (over || deep || body.is_discarded() || !body.is_object()) {
             return error_response(
-                err_bad("body", "body must be a JSON object (optional `path` and `model` fields)"),
+                err_bad("body", "body must be a JSON object (optional `model` field)"),
                 req.peer);
         }
         if (const auto it = body.find("path"); it != body.end() && !it->is_null()) {
-            if (!it->is_string())
-                return error_response(err_bad("path", "`path` must be a string"), req.peer);
-            path = it->get<std::string>();
-            if (path.find('\0') != std::string::npos)
-                return error_response(err_bad("path", "`path` contains a NUL byte"), req.peer);
+            return error_response(
+                err_bad("path", "client-supplied `path` is not allowed; configure "
+                                "--prefix-cache-save on the server"),
+                req.peer);
         }
     }
 
     Deps::PrefixCacheSaveResult res;
     std::string why;
-    const int rc = deps_.save_prefix_cache(path, &res, &why);
+    const int rc = deps_.save_prefix_cache(std::string(), &res, &why);
     if (rc == RAD_E_UNSUPPORTED)
         return error_response(
             err_not_implemented(why.empty() ? "prefix cache save requires a host tier "
@@ -666,8 +664,11 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
             req.peer);
     if (rc == RAD_E_INVAL)
         return error_response(
-            err_bad("path", why.empty() ? "no path given and --prefix-cache-save is not configured"
-                                        : why),
+            err_bad("path", why.empty() ? "--prefix-cache-save is not configured" : why),
+            req.peer);
+    if (rc == RAD_E_STATE)
+        return error_response(
+            err_overloaded(why.empty() ? "a prefix cache save is already in progress" : why),
             req.peer);
     if (rc < 0)
         return error_response(

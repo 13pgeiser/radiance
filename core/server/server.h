@@ -68,11 +68,11 @@ struct Deps {
      * whose every request would fail. Absent, the device never counts as stuck. */
     std::function<int64_t()> stuck_ms;
 
-    /* On-demand prefix-cache dump (`POST /admin/prefix-cache/save`, #655). `path` is optional:
-     * empty saves to the configured `--prefix-cache-save` path. Returns RAD_OK on success (filling
-     * `out`), RAD_E_UNSUPPORTED without a host prefix tier or `.rad` container, RAD_E_INVAL when
-     * neither `path` nor `--prefix-cache-save` is set, or RAD_E_IO on write failure (reason in
-     * `why`). */
+    /* On-demand prefix-cache dump (`POST /admin/prefix-cache/save`, #655). Always saves to the
+     * operator-configured `--prefix-cache-save` path (`path` must be empty; client-supplied paths
+     * are refused). Returns RAD_OK on success (filling `out`), RAD_E_UNSUPPORTED without a host
+     * prefix tier or `.rad` container, RAD_E_INVAL when `--prefix-cache-save` is not set or a
+     * non-empty `path` is supplied, or RAD_E_IO on write failure (reason in `why`). */
     struct PrefixCacheSaveResult {
         std::string path;
         int64_t     entries   = 0;

@@ -3087,12 +3087,15 @@ std::string Engine::prefix_file_identity() const {
     std::string id = fmt("radiance %s; model %s %lld bytes, changed %lld.%09lld", RAD_VERSION, real,
                          (long long)st.st_size, (long long)st.st_mtim.tv_sec,
                          (long long)st.st_mtim.tv_nsec);
-    id += fmt("; %s %s; tp %d; kv %s, state %s; interval %lld", meta_.name ? meta_.name : "",
-              meta_.quant ? meta_.quant : "", cfg_.tp, cfg_.kv_cache_dtype.c_str(),
-              cfg_.state_cache_dtype.c_str(), (long long)geo_.checkpoint_interval);
+    id += fmt("; %s %s; tp %d; kv %s, state %s, ckpt %s, rope %s; interval %lld",
+              meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "", cfg_.tp,
+              cfg_.kv_cache_dtype.c_str(), cfg_.state_cache_dtype.c_str(),
+              cfg_.checkpoint_dtype.c_str(), cfg_.rope_scaling.c_str(),
+              (long long)geo_.checkpoint_interval);
     for (const KVGroupPlan& p : ranks_[0]->kv.plans())
-        id += fmt("; %s kind %d block %lld bytes %lld state %lld layers %lld", p.name.c_str(),
-                  p.kind, (long long)p.block_size, (long long)p.bytes_per_block,
+        id += fmt("; %s kind %d dtype %u ck %u block %lld bytes %lld state %lld layers %lld",
+                  p.name.c_str(), p.kind, (unsigned)p.dtype, (unsigned)p.ck_dtype,
+                  (long long)p.block_size, (long long)p.bytes_per_block,
                   (long long)p.bytes_per_state, (long long)p.n_layers);
     return id;
 }
@@ -3133,6 +3136,7 @@ void Engine::prefix_file_save() {
     if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
     const std::string id = prefix_file_identity();
     if (id.empty()) return;
+    std::lock_guard<std::mutex> save_lk(prefix_save_mu_);
     const uint64_t t0 = rad_mono_ns();
     if (rad_dev_set(ranks_[0]->device) < 0) return;
     const auto lk = sched_.hold();
@@ -3147,12 +3151,18 @@ void Engine::prefix_file_save() {
                  "saves nothing");
 }
 
-/* On-demand save from an HTTP thread (POST /admin/prefix-cache/save, #655). Saves what is already
- * in the host tier under the scheduler's lock without touching the step loop's device copy pump. */
+/* On-demand save from an HTTP thread (POST /admin/prefix-cache/save, #655). Writes strictly to
+ * the operator-configured --prefix-cache-save path; snapshots metadata and pins host/checkpoint
+ * slots under a brief sched_.hold(), then performs disk I/O and fsync outside the scheduler lock
+ * so multi-GB saves do not stall inference. */
 int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why) {
-    const std::string target = path.empty() ? cfg_.prefix_cache_save : path;
+    if (!path.empty()) {
+        if (why) *why = "client-supplied path is not permitted; configure --prefix-cache-save";
+        return RAD_E_INVAL;
+    }
+    const std::string& target = cfg_.prefix_cache_save;
     if (target.empty()) {
-        if (why) *why = "no path given and --prefix-cache-save is not configured";
+        if (why) *why = "--prefix-cache-save is not configured";
         return RAD_E_INVAL;
     }
     if (ranks_.empty()) {
@@ -3164,14 +3174,36 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         if (why) *why = "prefix cache save requires a .rad container to identify the model";
         return RAD_E_UNSUPPORTED;
     }
+    std::unique_lock<std::mutex> save_lk(prefix_save_mu_, std::try_to_lock);
+    if (!save_lk.owns_lock()) {
+        if (why) *why = "a prefix cache save is already in progress";
+        return RAD_E_STATE;
+    }
     const uint64_t t0 = rad_mono_ns();
+    PrefixCache::SaveSnapshot snap;
     PrefixCache::FileStats st;
     int rc = RAD_OK;
     int64_t block = 0;
     {
         const auto lk = sched_.hold();
         block = ranks_[0]->prefix.block_size();
-        rc = ranks_[0]->prefix.save(target, id, ck_store_.mem_arena(), &st);
+        /* Skip any P2P snapshot whose async D2H copy is still in flight so we never touch device
+         * sync APIs from an HTTP thread or write partial snapshot bytes. */
+        std::unordered_set<int32_t> pending_ck;
+        for (const auto& kv : p2p_snap_pending_) pending_ck.insert(kv.first);
+        rc = ranks_[0]->prefix.prepare_save(
+            id, ck_store_.mem_arena(), &snap, pending_ck.empty() ? nullptr : &pending_ck);
+    }
+    if (rc == RAD_OK) {
+        struct UnpinGuard {
+            Engine* eng;
+            PrefixCache::SaveSnapshot* snap;
+            ~UnpinGuard() {
+                const auto lk = eng->sched_.hold();
+                eng->ranks_[0]->prefix.finish_save(snap, eng->ck_store_.mem_arena());
+            }
+        } unpin{ this, &snap };
+        rc = PrefixCache::write_save(target, snap, &st);
     }
     if (rc == RAD_E_UNSUPPORTED) {
         if (why) *why = "prefix cache save requires a host tier (--prefix-cache-mib)";
