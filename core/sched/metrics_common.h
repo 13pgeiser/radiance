@@ -71,6 +71,14 @@ struct SchedMetricsCommon {
     int64_t encode_patches = 0;
     int64_t encode_ns = 0;
     int64_t encode_pending = 0;
+    /* Media items whose encoding was skipped because their entire token span fell within a KV
+     * prefix-cache hit at admission. */
+    int64_t encode_prefix_skipped = 0;
+    /* Cross-request multimodal encoder output cache (mm::EncoderCache). */
+    int64_t encode_cache_hits = 0;
+    int64_t encode_cache_misses = 0;
+    int64_t encode_cache_evictions = 0;
+    int64_t encode_cache_bytes = 0;
 
     /* The step under way: its phase (RAD_PHASE_*, -1 when none) and how long it has run. */
     int     step_open_phase = -1;

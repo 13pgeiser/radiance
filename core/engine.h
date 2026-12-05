@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/hostarena.h"
+#include "mm/encoder_cache.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -508,6 +509,10 @@ private:
      * would let the cache use the raw interval while the scheduler uses the rounded one. */
     ChunkGeometry                 geo_;
 
+    /* Cross-request multimodal encoder output cache (spec §11). Declared before `sched_` so the
+     * scheduler (which holds a non-owning pointer to it) is always destroyed first. */
+    mm::EncoderCache              enc_cache_;
+
     /* One scheduler for every rank: one decision per step, one batch, shared by pointer. */
     Scheduler                     sched_;
     std::unique_ptr<IKVManager>   kv_iface_;
@@ -923,7 +928,7 @@ private:
     int  block_steps_ = 0;
     /* Encoder driver (spec §11, core/engine_mm.cpp): encodes every media item the scheduler waits
      * on, in passes of whole segments, and reads it back into the item. Runs between steps, never
-     * inside one. */
+     * inside one. `enc_cache_` caches encoded embeddings across requests and turns by content key. */
     int  run_encodes();
     int32_t enc_step_ = 0;
     void drain_completed();

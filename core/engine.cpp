@@ -291,6 +291,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     xflex_restore_.clear();
     (void)xflex_settle();
     if (cfg_.prefix_cache) (void)sched_.reset_prefix_cache();
+    else enc_cache_.clear();
     const auto t2 = clk::now();
     const int rc = page_out();
     got->quiet_s = secs(t0, t1);
@@ -2919,8 +2920,14 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         img_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
-    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    } else {
+        RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        const size_t enc_cache_bytes = cfg_.mm_encoder_cache_mib > 0
+                                           ? (size_t)cfg_.mm_encoder_cache_mib << 20
+                                           : 0;
+        enc_cache_.set_max_bytes(enc_cache_bytes);
+        sched_.set_encoder_cache(enc_cache_bytes > 0 ? &enc_cache_ : nullptr);
+    }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over

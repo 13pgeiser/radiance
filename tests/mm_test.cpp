@@ -18,6 +18,7 @@
  */
 #include "rad_test.h"
 #include "rad_types.h"
+#include "mm/encoder_cache.h"
 #include "mm/imaging.h"
 #include "mm/media.h"
 #include "mm/mp4.h"
@@ -39,6 +40,7 @@
 #include "../arch/common/rad_resample.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +51,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -2900,6 +2903,217 @@ TEST(deepseek41_typed_span_n_rows_matches_layout_run) {
         CHECK_EQ(r.n, (int32_t)span);
         CHECK(r.row0 + r.n <= it->n_rows());
     }
+}
+
+/* ================================================================== encoder output LRU cache */
+namespace {
+
+mm::Item make_cache_item(int32_t rows, int64_t patch_dim, uint16_t fill, bool prekey) {
+    mm::Item it;
+    it.kind = mm::Kind::Image;
+    it.grid_t = 1;
+    it.grid_h = rows;
+    it.grid_w = 1;
+    it.n_seg = 1;
+    it.seg_rows = rows;
+    it.rows_h = rows;
+    it.rows_w = 1;
+    it.n_patch = rows;
+    it.patch_dim = patch_dim;
+    it.pixels.assign((size_t)(rows * patch_dim), fill);
+    if (prekey) {
+        it.key_hi = 0x1000000000000000ull ^ (uint64_t)fill;
+        it.key_lo = 0x2000000000000000ull ^ ((uint64_t)fill * 0x9e3779b97f4a7c15ull);
+    }
+    return it;
+}
+
+RadEncoderDecl make_enc_decl(int64_t n_embd, int32_t n_aux = 0) {
+    RadEncoderDecl enc{};
+    enc.modalities = RAD_MM_IMAGE;
+    enc.patch_dim = 8;
+    enc.merge = 1;
+    enc.max_patches = 1024;
+    enc.n_embd = n_embd;
+    enc.n_aux = n_aux;
+    return enc;
+}
+
+}  /* namespace */
+
+TEST(encoder_cache_hit_miss_bit_parity_and_key_discrimination) {
+    mm::EncoderCache cache(1 << 20);
+    const RadEncoderDecl enc = make_enc_decl(/*n_embd=*/16, /*n_aux=*/2);
+
+    /* (A) Raw-pixel key (key_hi==0, key_lo==0): single-bit pixel flip produces a distinct key. */
+    mm::Item a = make_cache_item(8, 8, 0x1234, /*prekey=*/false);
+    mm::Item a_copy = make_cache_item(8, 8, 0x1234, /*prekey=*/false);
+    mm::Item a_flip = make_cache_item(8, 8, 0x1234, /*prekey=*/false);
+    a_flip.pixels[17] ^= 1u;
+
+    const mm::EncoderCacheKey ka = mm::EncoderCache::make_key(a, enc, "vision");
+    const mm::EncoderCacheKey ka_copy = mm::EncoderCache::make_key(a_copy, enc, "vision");
+    const mm::EncoderCacheKey ka_flip = mm::EncoderCache::make_key(a_flip, enc, "vision");
+    REQUIRE(ka.valid_key());
+    CHECK(ka == ka_copy);
+    CHECK(!(ka == ka_flip));
+
+    /* Miss before insert. */
+    mm::Item dst;
+    CHECK(!cache.contains(ka));
+    CHECK(!cache.lookup(ka, &dst));
+    CHECK_EQ(cache.stats().misses, (int64_t)1);
+
+    /* Insert with exact bf16 patterns across base + 2 aux planes and verify bit-exact hit. */
+    std::vector<uint16_t> embd(8 * 16);
+    std::vector<std::vector<uint16_t>> aux(2, std::vector<uint16_t>(8 * 16));
+    for (size_t i = 0; i < embd.size(); ++i) {
+        embd[i] = (uint16_t)(0x3c00u + (i & 0xffu));
+        aux[0][i] = (uint16_t)(0x4000u + (i & 0xffu));
+        aux[1][i] = (uint16_t)(0x4400u + (i & 0xffu));
+    }
+    REQUIRE(cache.insert(ka, embd, aux));
+    CHECK(cache.contains(ka_copy));
+    CHECK(!cache.contains(ka_flip));
+    REQUIRE(cache.lookup(ka_copy, &dst));
+    CHECK(dst.embd == embd);
+    CHECK(dst.aux_embd == aux);
+    CHECK(!cache.lookup(ka_flip, &dst));
+
+    /* (B) Key discrimination on modality, geometry, and encoder config. */
+    mm::Item vid = a;
+    vid.kind = mm::Kind::Video;
+    CHECK(!(mm::EncoderCache::make_key(vid, enc, "vision") == ka));
+
+    RadEncoderDecl enc_other = enc;
+    enc_other.bidirectional = 1;
+    CHECK(!(mm::EncoderCache::make_key(a, enc_other, "vision") == ka));
+    CHECK(!(mm::EncoderCache::make_key(a, enc, "vision_v2") == ka));
+
+    /* (C) Typed span layout: embd size follows expand.size() * n_embd. */
+    RadEncoderDecl typed_enc = make_enc_decl(/*n_embd=*/8, /*n_aux=*/0);
+    mm::Item t = make_cache_item(4, 8, 0x5555, /*prekey=*/true);
+    t.expand.assign(7, 999);
+    t.types = { 0, 1, 1, 2, 1, 1, 3 };
+    const mm::EncoderCacheKey kt = mm::EncoderCache::make_key(t, typed_enc, "ds_vision");
+    REQUIRE(kt.valid_key());
+    CHECK_EQ(kt.expected_embd_elems, (int64_t)(7 * 8));
+    std::vector<uint16_t> tembd(7 * 8, 0x3f80u);
+    REQUIRE(cache.insert(kt, tembd, {}));
+    mm::Item tdst;
+    REQUIRE(cache.lookup(kt, &tdst));
+    CHECK(tdst.embd == tembd);
+
+    /* Mutating a type tag changes the key. */
+    mm::Item t2 = t;
+    t2.types[3] = 1;
+    CHECK(!(mm::EncoderCache::make_key(t2, typed_enc, "ds_vision") == kt));
+
+    /* (D) Empty unkeyed item is uncacheable, and overflowing encoder dimensions are rejected. */
+    mm::Item empty;
+    CHECK(!mm::EncoderCache::make_key(empty, enc, "vision").valid_key());
+    RadEncoderDecl ovf = enc;
+    ovf.n_embd = (1LL << 62) + 1;
+    ovf.n_aux = 1;
+    CHECK(!mm::EncoderCache::make_key(a, ovf, "vision").valid_key());
+}
+
+TEST(encoder_cache_lru_byte_budget_eviction_and_oversized_guard) {
+    /* Each entry: 64 rows * 8 embd * 2 bytes = 1024 bytes. Budget holds exactly 2 entries. */
+    const size_t kEntryBytes = 64 * 8 * sizeof(uint16_t);
+    mm::EncoderCache cache(2 * kEntryBytes);
+    const RadEncoderDecl enc = make_enc_decl(/*n_embd=*/8, /*n_aux=*/0);
+
+    auto make_k = [&](uint16_t tag) {
+        mm::Item it = make_cache_item(64, 8, tag, /*prekey=*/true);
+        return mm::EncoderCache::make_key(it, enc, "vision");
+    };
+    const mm::EncoderCacheKey ka = make_k(1), kb = make_k(2), kc = make_k(3);
+    std::vector<uint16_t> ea(64 * 8, 1), eb(64 * 8, 2), ec(64 * 8, 3);
+
+    REQUIRE(cache.insert(ka, ea, {}));
+    REQUIRE(cache.insert(kb, eb, {}));
+    CHECK_EQ(cache.stats().entries, (int64_t)2);
+    CHECK_EQ(cache.stats().used_bytes, 2 * kEntryBytes);
+    CHECK_EQ(cache.stats().evictions, (int64_t)0);
+
+    /* Touch A so B becomes the LRU victim. */
+    mm::Item out;
+    REQUIRE(cache.lookup(ka, &out));
+    CHECK(out.embd == ea);
+
+    /* Inserting C evicts B, keeping A and C. */
+    REQUIRE(cache.insert(kc, ec, {}));
+    CHECK_EQ(cache.stats().entries, (int64_t)2);
+    CHECK_EQ(cache.stats().used_bytes, 2 * kEntryBytes);
+    CHECK_EQ(cache.stats().evictions, (int64_t)1);
+    CHECK_EQ(cache.stats().evicted_bytes, kEntryBytes);
+    CHECK(!cache.lookup(kb, &out));
+    REQUIRE(cache.lookup(ka, &out));
+    CHECK(out.embd == ea);
+    REQUIRE(cache.lookup(kc, &out));
+    CHECK(out.embd == ec);
+
+    /* Oversized item (> max_bytes) is rejected without evicting existing entries. */
+    mm::Item big = make_cache_item(256, 8, 99, /*prekey=*/true);
+    const mm::EncoderCacheKey kbig = mm::EncoderCache::make_key(big, enc, "vision");
+    std::vector<uint16_t> ebig(256 * 8, 99);
+    CHECK(!cache.insert(kbig, ebig, {}));
+    CHECK_EQ(cache.stats().entries, (int64_t)2);
+    CHECK(cache.lookup(ka, &out));
+    CHECK(cache.lookup(kc, &out));
+
+    /* Shrinking budget evicts LRU (ka, since kc was touched last). */
+    cache.set_max_bytes(kEntryBytes);
+    CHECK_EQ(cache.stats().entries, (int64_t)1);
+    CHECK_EQ(cache.stats().used_bytes, kEntryBytes);
+    CHECK(!cache.lookup(ka, &out));
+    CHECK(cache.lookup(kc, &out));
+
+    /* Disabling (0 bytes) clears cache and rejects inserts. */
+    cache.set_max_bytes(0);
+    CHECK_EQ(cache.stats().entries, (int64_t)0);
+    CHECK_EQ(cache.stats().used_bytes, (size_t)0);
+    CHECK(!cache.insert(ka, ea, {}));
+    CHECK(!cache.lookup(kc, &out));
+}
+
+TEST(encoder_cache_thread_safety_under_concurrent_eviction) {
+    const size_t kEntryBytes = 32 * 8 * sizeof(uint16_t);
+    mm::EncoderCache cache(4 * kEntryBytes);
+    const RadEncoderDecl enc = make_enc_decl(/*n_embd=*/8, /*n_aux=*/1);
+
+    constexpr int kKeys = 12;
+    std::vector<mm::EncoderCacheKey> keys;
+    std::vector<std::vector<uint16_t>> embds;
+    for (int i = 0; i < kKeys; ++i) {
+        mm::Item it = make_cache_item(32, 8, (uint16_t)(100 + i), /*prekey=*/true);
+        keys.push_back(mm::EncoderCache::make_key(it, enc, "vision"));
+        embds.emplace_back(32 * 8, (uint16_t)(0x2000u + i));
+    }
+
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t] {
+            mm::Item dst;
+            for (int iter = 0; iter < 400; ++iter) {
+                const int idx = (t * 7 + iter) % kKeys;
+                if ((iter + t) % 3 == 0) {
+                    std::vector<std::vector<uint16_t>> aux = { embds[(size_t)idx] };
+                    cache.insert(keys[(size_t)idx], embds[(size_t)idx], aux);
+                } else if (cache.lookup(keys[(size_t)idx], &dst)) {
+                    if (dst.embd != embds[(size_t)idx] || dst.aux_embd.size() != 1u ||
+                        dst.aux_embd[0] != embds[(size_t)idx]) {
+                        bad.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK(cache.stats().used_bytes <= 4 * kEntryBytes);
 }
 
 RAD_TEST_MAIN()

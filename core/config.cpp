@@ -1183,6 +1183,22 @@ const std::vector<ConfigOpt>& config_opts() {
                 "pixels). Default `auto`: 16384 when the container carries a vision tower (0 in a build\n"
                 "without a media decoder, which would refuse every media part). 0 serves text\n"
                 "only and keeps the tower off the card", &Config::mm_max_patches, 0, INT64_MAX),
+        opt_int("--mm-encoder-cache-mib", "MIB",
+                "host-RAM LRU cache budget in MiB for encoded multimodal embeddings reused across\n"
+                "requests and turns (default 256; 0 disables)",
+                &Config::mm_encoder_cache_mib, 0, 1LL << 20,
+                [](const Config& c) {
+                    return c.mm_encoder_cache_mib == 0 ? std::string("off")
+                                                       : num_s(c.mm_encoder_cache_mib) + " MiB";
+                }),
+        opt_int_z("--mm-max-encoder-items-per-step", "N",
+                "maximum media items encoded in one between-step gap so multi-image prompts\n"
+                "interleave with concurrent decodes (default 4; 0 = unbounded)",
+                &Config::mm_max_encoder_items_per_step, 0, INT64_MAX, "unbounded"),
+        opt_int_z("--mm-max-encoder-tokens-per-step", "N",
+                "maximum encoder output tokens encoded in one between-step gap (default 4096;\n"
+                "0 = unbounded; an oversized single item still runs alone)",
+                &Config::mm_max_encoder_tokens_per_step, 0, INT64_MAX, "unbounded"),
         opt_int_z("--image-gen-max-pixels", "N",
                 "an image generator's largest image, in pixels (1048576: 1024 x 1024).\n"
                 "                              Default: the model's. Its per-image buffers, and the activation\n"

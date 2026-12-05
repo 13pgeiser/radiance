@@ -1325,6 +1325,16 @@ struct Config {
      * when the container carries a vision tower and 0 when it does not. 0 serves text only and
      * keeps a tower the container carries off the card. */
     int64_t mm_max_patches = -1;
+    /* --mm-encoder-cache-mib: host-RAM LRU cache budget (MiB) for encoded vision/audio embeddings
+     * reused across requests and turns by content key; 0 disables the cache. */
+    int64_t mm_encoder_cache_mib = 256;
+    /* --mm-max-encoder-items-per-step: maximum media items encoded per between-step gap so
+     * multi-image prompts interleave with concurrent decode steps (0 = unbounded). At least one
+     * live item is always admitted per gap for forward progress. */
+    int64_t mm_max_encoder_items_per_step = 4;
+    /* --mm-max-encoder-tokens-per-step: maximum encoder output tokens (rows) encoded per
+     * between-step gap (0 = unbounded). An oversized single item is still admitted alone. */
+    int64_t mm_max_encoder_tokens_per_step = 4096;
     /* An image generator's bounds (RadBuildCtx::gen_max_pixels, gen_max_refs): the largest image it
      * makes, in pixels, and the reference pictures a request. 0: the model's own. A smaller image
      * shrinks the buffers the generator sizes for it, the activation arena with them. */

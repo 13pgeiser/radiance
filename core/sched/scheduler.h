@@ -23,11 +23,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 
 namespace rad {
+
+namespace mm { class EncoderCache; }
 
 /* The scheduler's own per-request state. Request (rad_core.h) is shared across components and
  * frozen; state only the scheduler needs lives here. */
@@ -148,6 +151,7 @@ struct SchedReq {
      * owed. Counted once, when admission succeeds; counting each retry of a request that does not
      * fit would inflate the prompt and hit totals. */
     int32_t  hit_attn = 0;
+    int32_t  draft_refill_given_back = 0;
     bool     hit_owed = false;
     /* Why that hit was cut, for the counters (SchedMetrics::hit_cut_*): to nothing, or to a
      * snapshot more than an interval below it. */
@@ -342,6 +346,13 @@ public:
     /* The end of the run take_encodes began: its items and patches are added to the counters
      * with the time since it began (SchedMetrics::encode_items). */
     void     encodes_done(int64_t items, int64_t patches);
+    /* Cross-request multimodal encoder output cache (Engine-owned, optional). When bound,
+     * media_ready populates repeated items directly from the host LRU cache without waiting for
+     * an encoder pass. */
+    void     set_encoder_cache(mm::EncoderCache* cache) {
+        std::lock_guard<std::mutex> lk(mu_);
+        enc_cache_ = cache;
+    }
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
     const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc) {
@@ -634,6 +645,7 @@ private:
     bool          admission_reclaim_pending_ = false; /* eviction hit its per-step work bound */
     bool          idle_refuse_ = false;       /* idle engine: this refusal will not clear by waiting */
     bool          room_wait_ = false;         /* the refusal is the fresh prefill's room gate */
+    bool          media_wait_ = false;        /* the refusal is waiting on unencoded media */
     /* Whether this step's prefill may span (ChunkGeometry::span): set by step() for the step it
      * plans, true only for a prefill alone in its step, and read by plan_chunk. True outside a
      * step, so plan_chunk called directly answers for a span. */
@@ -827,11 +839,33 @@ private:
     /* Requests whose release waits on something that still refers to them (a deferred reap or a
      * deferred free). A count, so the sweeps cost nothing on the steps where there are none. */
     int      n_deferred_ = 0;
-    /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
-     * each at most once (Item::queued). mu_ held. */
-    std::vector<std::shared_ptr<mm::Item>> enc_want_;
-    /* Are all of this request's items encoded? The ones that are not are queued for the encoder. */
-    bool media_ready(SchedReq& s);
+    /* Items a waiting request needs encoded, in FIFO order; each queued at most once
+     * (Item::queued) and tagged with its owning request id so cancellation purges unstarted work
+     * immediately. mu_ held. */
+    struct EncWant {
+        uint64_t                  req_id = 0;
+        std::shared_ptr<mm::Item> item;
+    };
+    std::deque<EncWant> enc_want_;
+    mm::EncoderCache* enc_cache_ = nullptr;
+    /* Drop any queued-but-not-yet-taken encoder items owned by `req_id`. mu_ held. */
+    void purge_encodes_for_locked(uint64_t req_id);
+    /* Token cost of one item against Config::mm_max_encoder_tokens_per_step. */
+    static int64_t item_encoder_tokens(const mm::Item& it);
+    /* Are all of this request's items covering tokens at or past `n_computed` encoded? Unencoded
+     * items whose entire span lies in [0, n_computed) are skipped; remaining unencoded items are
+     * queued for the encoder. */
+    bool media_ready(SchedReq& s, int64_t n_computed = 0);
+    /* True when any unencoded item of `s` is already sitting in the encoder queue. */
+    bool media_waiting_queued(const SchedReq& s) const;
+    /* True when `r.media` carries at least one unencoded item whose laid-out span can be covered
+     * by a prefix hit (ends before the prompt's final logit token). */
+    static bool media_has_skippable_span(const Request& r);
+    /* True when item `item_idx` has at least one laid-out run and every run ends <= `n_computed`. */
+    static bool media_item_covered(const mm::PromptMedia& pm, size_t item_idx, int64_t n_computed);
+    /* Credited reusable prefix length for a preempted request (shared by preempted_can_prefill,
+     * admit_one media readiness, and overdue preemption skip checks). */
+    int64_t preempted_prefix_hit(const SchedReq& s) const;
 
     /* Set by shutdown(); add() refuses from then on. */
     bool     closed_ = false;

@@ -15,6 +15,7 @@
  */
 #include "engine_priv.h"
 
+#include "mm/encoder_cache.h"
 #include "mm/processor.h"
 
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 
 namespace rad {
 
@@ -76,18 +78,50 @@ int Engine::run_encodes() {
             name.compare(name.size() - want.size(), want.size(), want) != 0) return false;
         return name.size() == want.size() || name[name.size() - want.size() - 1] == '.';
     };
-    /* What this run encodes, for the counters: an item another run already encoded is not. The
-     * run ends on every return, a failed one included, or the encoder would read busy forever. */
+    /* What this run encodes, for the counters: an item another run already encoded or served from
+     * the cross-request encoder cache is not. The run ends on every return, a failed one included,
+     * or the encoder would read busy forever. */
     int64_t n_items = 0, n_patches = 0;
     struct RunEnd {
         Scheduler& s; const int64_t& items; const int64_t& patches;
         ~RunEnd() { s.encodes_done(items, patches); }
     } run_end{sched_, n_items, n_patches};
+
+    /* Consult the cross-request encoder cache first and deduplicate identical uncached items
+     * within this batch so the vision/audio tower runs at most once per unique content key. */
+    struct PendingEncode {
+        mm::Item*           item = nullptr;
+        mm::EncoderCacheKey key{};
+    };
+    std::vector<PendingEncode> pending;
+    std::vector<std::pair<mm::Item*, mm::Item*>> same_batch_dups;
+    std::unordered_map<mm::EncoderCacheKey, mm::Item*, mm::EncoderCacheKeyHash> batch_seen;
+    int64_t n_cache_hits = 0;
+
     for (auto& ip : items) {
-        if (ip->encoded) continue;
+        if (!ip || ip->encoded) continue;
+        const bool audio = ip->kind == mm::Kind::Audio;
+        const RadEncoderDecl& e = audio ? prog.audio_encoder : prog.encoder;
+        const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
+        const mm::EncoderCacheKey key = mm::EncoderCache::make_key(*ip, e, enc_name);
+        if (key.valid_key() && enc_cache_.lookup(key, ip.get(), /*count_miss=*/false)) {
+            ip->encoded = true;
+            ip->pixels.clear();
+            ip->pixels.shrink_to_fit();
+            ++n_cache_hits;
+            if (dump_dir && *dump_dir) dump(*ip, ".bf16", ip->embd.data(), ip->embd.size());
+            continue;
+        }
+        if (key.valid_key()) {
+            auto seen = batch_seen.find(key);
+            if (seen != batch_seen.end()) {
+                same_batch_dups.emplace_back(ip.get(), seen->second);
+                continue;
+            }
+            batch_seen.emplace(key, ip.get());
+        }
         ++n_items;
         n_patches += ip->patch_at(ip->n_seg);
-        const RadEncoderDecl& e = ip->kind == mm::Kind::Audio ? prog.audio_encoder : prog.encoder;
         if (ip->n_rows() < 0 || e.n_embd <= 0 || e.n_aux < 0 ||
             e.n_aux > RAD_ENCODER_MAX_AUX ||
             ip->n_rows() > INT64_MAX / e.n_embd / (int64_t)sizeof(uint16_t) / (1 + e.n_aux))
@@ -97,6 +131,13 @@ int Engine::run_encodes() {
         ip->aux_embd.resize((size_t)e.n_aux);
         for (auto& plane : ip->aux_embd) plane.assign(elements, 0);
         if (dump_dir && *dump_dir) dump(*ip, ".pix.bf16", ip->pixels.data(), ip->pixels.size());
+        pending.push_back(PendingEncode{ ip.get(), key });
+    }
+    if (pending.empty()) {
+        if (n_cache_hits > 0)
+            RAD_DEBUG("encoder: %lld item(s) served from encoder cache (0 GPU passes)",
+                      (long long)n_cache_hits);
+        return RAD_OK;
     }
 
     /* Passes per encoder: audio through the audio encoder, pictures and video through the vision
@@ -106,8 +147,8 @@ int Engine::run_encodes() {
         const RadEncoderDecl& enc = audio ? prog.audio_encoder : prog.encoder;
         const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
         std::vector<mm::Item*> mine;
-        for (auto& ip : items)
-            if (!ip->encoded && (ip->kind == mm::Kind::Audio) == audio) mine.push_back(ip.get());
+        for (const PendingEncode& pe : pending)
+            if ((pe.item->kind == mm::Kind::Audio) == audio) mine.push_back(pe.item);
         if (mine.empty()) continue;
         if (enc.modalities == 0) {
             RAD_ERR("encoder: a %s item reached the encoder and this program declares no %s "
@@ -325,17 +366,26 @@ int Engine::run_encodes() {
         }
     }
 
-    for (auto& ip : items) {
-        mm::Item& it = *ip;
-        if (it.encoded) continue;
+    for (const PendingEncode& pe : pending) {
+        mm::Item& it = *pe.item;
+        if (pe.key.valid_key()) (void)enc_cache_.insert(pe.key, it.embd, it.aux_embd);
         it.encoded = true;
         it.pixels.clear();
         it.pixels.shrink_to_fit();
         if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
     }
+    for (const auto& [dup, canon] : same_batch_dups) {
+        dup->embd = canon->embd;
+        dup->aux_embd = canon->aux_embd;
+        dup->encoded = true;
+        dup->pixels.clear();
+        dup->pixels.shrink_to_fit();
+        if (dump_dir && *dump_dir) dump(*dup, ".bf16", dup->embd.data(), dup->embd.size());
+    }
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
-    RAD_DEBUG("encoder: %zu item(s) encoded in %.1f ms", items.size(), ms);
+    RAD_DEBUG("encoder: %lld item(s) encoded (%lld cache hit(s), %zu batch dup(s)) in %.1f ms",
+              (long long)n_items, (long long)n_cache_hits, same_batch_dups.size(), ms);
     return RAD_OK;
 }
 
