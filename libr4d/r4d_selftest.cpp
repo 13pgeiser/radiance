@@ -560,6 +560,22 @@ static void cross_check(const Plugin& pl) {
         ok("the MXFP4 rows rank gemv / gemv_wide over decode, decode_shortk over gemv_wide, decode over tiled",
            gv > 0 && gw > 0 && dc > 0 && sk > 0 && tl > 0 && gv > dc && gw > dc && sk > gw && dc > tl);
     }
+#ifndef RAD_SELFTEST_HALO
+    /* rad_plugin_freed must ignore null, empty and negative ranges before pointer arithmetic, and
+     * skip device calls when no keyed block matches. */
+    {
+        RadPluginFreedFn freed = nullptr;
+        if (sym(pl.h, "rad_plugin_freed", &freed)) {
+            char buf[64];
+            freed(nullptr, 0);
+            freed(nullptr, 1024);
+            freed(buf, 0);
+            freed(buf, -64);
+            freed(buf, (int64_t)sizeof(buf));
+            ok("rad_plugin_freed tolerates null, empty, negative and unmatched ranges", true);
+        }
+    }
+#endif
     std::printf("\n");
 }
 

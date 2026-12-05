@@ -999,13 +999,14 @@ static void shrink_freed(const char* lo, const char* hi) {
             }
         }
     }
+    if (gone.empty()) return;
     int was = 0;
-    (void)hipGetDevice(&was);
+    const bool had = hipGetDevice(&was) == hipSuccess;
     for (auto& [dev, p] : gone) {
         (void)hipSetDevice(dev);
         (void)hipFree(p);
     }
-    (void)hipSetDevice(was);
+    if (had) (void)hipSetDevice(was);
 }
 [[maybe_unused]] static const int g_shrink_reg = r4d::on_freed(shrink_freed);
 
