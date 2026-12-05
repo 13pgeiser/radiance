@@ -10158,7 +10158,7 @@ TEST(gemma4_31b_dflash2_query_pass_prefetches_beside_its_all_reduces) {
                 CHECK_EQ(c.issues[i].lane, pf_lane);
                 size_t g = i;   /* the GEMM before this read (and any read issued with it) */
                 while (g > 0 && ops[g - 1] == "prefetch") --g;
-                CHECK(g > 0 && ops[g - 1] == "gemm_nt_q" &&
+                CHECK(g > 0 && (ops[g - 1] == "gemm_nt_q" || ops[g - 1] == "gemm_nt_q_multi") &&
                       ordered(c, g - 1, i));
                 CHECK(i + 1 < ops.size() &&
                       (ops[i + 1] == "all_reduce" || ops[i + 1] == "qkv_norm_rope_kv_store" ||
@@ -14530,13 +14530,13 @@ struct ArchCases {
             nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x15af38f61e9d5b4aull);
+            qwen35_fp8::step, 7, {}, 0xf635dff76cc2fd82ull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0xa9e383dbf3c24fa9ull);
+            qwen35_w8a8::step, 7, {}, 0x17b6a09112fcf5ddull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x1167ab2341e22d4full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x1718e43bc3215977ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
@@ -17853,4 +17853,249 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
     }
 
     restore_env();
+}
+
+/* DFlash2's context pass fuses hidden_norm and its activation quantiser into one
+ * rmsnorm_had_quant_i8g (rotated int8) or rmsnorm_quant_fp8 (fp8/MXFP4) launch where served,
+ * omitting out_bf16 because w.c is unread past this point. When the fused op is absent or refused,
+ * the context pass falls back to separate rmsnorm and quantiser launches and asks for no
+ * undeclared op. */
+TEST(dflash2_fuses_context_norm_quant_and_falls_back_when_unserved) {
+    /* Rotated int8 drafter on an fp8 trunk: rmsnorm_had_quant_i8g vs rmsnorm + had_quant_act_i8g. */
+    {
+        MetaKV df = with_dflash2(q35fp8_meta());
+        const RadEncoding r8 = fwht_enc(RAD_I8);
+        for (int mode = 0; mode < 3; ++mode) {
+            RadBuilder b;
+            b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
+            if (mode == 1) b.refuse.insert("rmsnorm_had_quant_i8g");
+            if (mode == 2) b.undeclared.insert("rmsnorm_had_quant_i8g");
+            RadBuildCtx ctx = spec_ctx(0, 1, 7);
+            REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+            CHECK(b.asked_undeclared.empty());
+            const auto ver = kit(b, { 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> ops = issued_ops(b, *v[1]);
+            if (mode == 0) {
+                CHECK_EQ(count_issued(ops, "rmsnorm_had_quant_i8g"), 1);
+                CHECK_EQ(count_issued(ops, "had_quant_act_i8g"), 1);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 0);
+                const auto f = issues_of(b, *v[1], "rmsnorm_had_quant_i8g");
+                REQUIRE_EQ(f.size(), (size_t)1);
+                REQUIRE_EQ(f[0]->opd.size(), (size_t)6);
+                CHECK_EQ((int)f[0]->opd[1].kind, (int)RAD_OPK_NONE);
+                CHECK_EQ((int)f[0]->opd[5].kind, (int)RAD_OPK_NONE);
+            } else {
+                CHECK_EQ(count_issued(ops, "rmsnorm_had_quant_i8g"), 0);
+                CHECK_EQ(count_issued(ops, "had_quant_act_i8g"), 2);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 1);
+            }
+        }
+    }
+
+    /* Block-fp8 drafter on a bf16 trunk: rmsnorm_quant_fp8 vs rmsnorm + quant_act_fp8. */
+    {
+        MetaKV df = with_dflash2(MetaKV(qwen35_meta()));
+        for (int mode = 0; mode < 3; ++mode) {
+            RadBuilder b;
+            if (mode == 1) b.refuse.insert("rmsnorm_quant_fp8");
+            if (mode == 2) b.undeclared.insert("rmsnorm_quant_fp8");
+            RadBuildCtx ctx = spec_ctx(0, 1, 7);
+            REQUIRE_EQ(qwen35_bf16::declare(&b, df.meta(), &ctx), RAD_OK);
+            CHECK(b.asked_undeclared.empty());
+            const auto ver = kit(b, { 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto v = run_passes(b, qwen35_bf16::step, { ver.get(), ctxp.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> ops = issued_ops(b, *v[1]);
+            if (mode == 0) {
+                CHECK_EQ(count_issued(ops, "rmsnorm_quant_fp8"), 1);
+                CHECK_EQ(count_issued(ops, "quant_act_fp8"), 1);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 0);
+            } else {
+                CHECK_EQ(count_issued(ops, "rmsnorm_quant_fp8"), 0);
+                CHECK_EQ(count_issued(ops, "quant_act_fp8"), 2);
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 1);
+            }
+        }
+    }
+}
+
+/* DFlash2 fuses plain rotated int8 (i8a8h, group 128) context K+V and query Q+K+V projections
+ * through gemm_nt_q_multi for M <= 16, and falls back to individual gemm_nt_q launches for
+ * M > 16, non-i8a8h weights, or when gemm_nt_q_multi is absent or refused. */
+TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
+    MetaKV df = with_dflash2(q35fp8_meta());
+    const RadEncoding r8 = fwht_enc(RAD_I8);
+    const int L = 2;
+
+    /* Plain rotated i8a8h: multi-GEMM at M <= 16 (boundary M == 16), fallback at M > 16. */
+    {
+        RadBuilder b;
+        b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.max_seqs = 4;
+        REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 2 * L);
+
+        /* M = 16 (two 8-row sequences): fused on both context and query passes. */
+        {
+            const auto ver = kit(b, { 8, 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto qry = query_pass(b, 2, 8, 7);
+            const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get(), qry.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> cops = issued_ops(b, *v[1]);
+            const std::vector<std::string> qops = issued_ops(b, *v[2]);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), L);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1);          /* fc only */
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), L);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 3 * L + 1);  /* o, gate_up, down + draft_head */
+        }
+
+        /* M = 24 (three 8-row sequences): exceeds kMultiMaxM (16), falls back on both passes. */
+        {
+            const auto ver = kit(b, { 8, 8, 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto qry = query_pass(b, 3, 8, 7);
+            const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get(), qry.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> cops = issued_ops(b, *v[1]);
+            const std::vector<std::string> qops = issued_ops(b, *v[2]);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), 0);
+            CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1 + 2 * L);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), 0);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 6 * L + 1);
+        }
+    }
+
+    /* Non-i8a8h drafter (default block-fp8): never probes gemm_nt_q_multi. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+    }
+
+    /* Absent or refused gemm_nt_q_multi: clean fallback without asking for an undeclared op. */
+    for (int mode = 0; mode < 2; ++mode) {
+        RadBuilder b;
+        b.encs = { { "dflash.fc.", r8 }, { "dflash.blk.", r8 } };
+        if (mode == 0) b.undeclared.insert("gemm_nt_q_multi");
+        else b.refuse.insert("gemm_nt_q_multi");
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, df.meta(), &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        if (mode == 0) CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+        const auto ver = kit(b, { 8 }, {});
+        const auto ctxp = context_pass(b, *ver);
+        const auto qry = query_pass(b, 1, 8, 7);
+        const auto v = run_passes(b, qwen35_fp8::step, { ver.get(), ctxp.get(), qry.get() });
+        CHECK_PASSES(b, v);
+        CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q"), 1 + 2 * L);
+        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 6 * L + 1);
+    }
+}
+
+/* AttnGatedQ fuses plain rotated int8 (i8a8h, group 128) QG+K+V projections through
+ * gemm_nt_q_multi for M <= 16, and falls back to individual gemm_nt_q launches for M > 16,
+ * non-i8a8h weights, active LoRA targets on q/k/v, or when gemm_nt_q_multi is absent or refused. */
+TEST(attn_gated_q_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
+    const int kFull = 2;                     /* full-attention layers in the 8-layer qwen35 fixture */
+    const int kTrunkGemms = 2 * 4 + 6 * 2 + 8 * 2;
+
+    /* Plain rotated i8a8h (qwen35_w8a8): fused at M <= 16 (boundary 16), fallback at M > 16. */
+    {
+        MetaKV mk = q35w8a8_meta();
+        RadBuilder b;
+        w8a8_encs(&b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.max_seqs = 4;
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), kFull + 1);
+
+        const auto k16 = kit(b, { 8, 8 }, {});
+        const auto v16 = run_passes(b, qwen35_w8a8::step, { k16.get() });
+        CHECK_PASSES(b, v16);
+        const std::vector<std::string> ops16 = issued_ops(b, *v16[0]);
+        CHECK_EQ(count_issued(ops16, "gemm_nt_q_multi"), kFull);
+        CHECK_EQ(count_issued(ops16, "gemm_nt_q"), kTrunkGemms - 3 * kFull);
+
+        const auto k20 = kit(b, {}, { 20 });
+        const auto v20 = run_passes(b, qwen35_w8a8::step, { k20.get() });
+        CHECK_PASSES(b, v20);
+        const std::vector<std::string> ops20 = issued_ops(b, *v20[0]);
+        CHECK_EQ(count_issued(ops20, "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(ops20, "gemm_nt_q"), kTrunkGemms);
+    }
+
+    /* Runtime LoRA on q_proj, k_proj or v_proj disables the multi-GEMM; o_proj leaves it intact. */
+    for (const char* tgt : { "q_proj", "k_proj", "v_proj", "o_proj" }) {
+        MetaKV mk = q35w8a8_meta();
+        RadBuilder b;
+        w8a8_encs(&b);
+        b.lora_targets = { tgt };
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const bool blocks_qkv = std::strcmp(tgt, "o_proj") != 0;
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), blocks_qkv ? 0 : kFull);
+        const auto k4 = kit(b, { 1, 1, 1, 1 }, {});
+        const auto v4 = run_passes(b, qwen35_w8a8::step, { k4.get() });
+        CHECK_PASSES(b, v4);
+        CHECK_EQ(count_issued(issued_ops(b, *v4[0]), "gemm_nt_q_multi"), blocks_qkv ? 0 : kFull);
+    }
+
+    /* Non-i8a8h trunks: block-fp8 (qwen35_fp8) and unrotated i8a8 / rotated i4 (qwen4exp) do not
+     * fuse; rotated plain i8 (qwen4exp) fuses at M <= 16 and falls back at M > 16. */
+    {
+        MetaKV mk = q35fp8_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+    }
+    {
+        MetaKV mk = q4_small();
+        const RadModelMeta& meta = *mk.meta();
+        const RadEncoding w4 = fwht_enc(RAD_I4);
+        const RadEncoding r8 = fwht_enc(RAD_I8);
+        const RadEncoding i8_unrot = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        for (int kind = 0; kind < 3; ++kind) {
+            RadBuilder b;
+            b.encs = { { "ffn_gate_up_exps", w4 }, { "ffn_down_exps", w4 } };
+            add_q4_trunk_encs(b, kind == 0 ? r8 : kind == 1 ? i8_unrot : w4);
+            RadBuildCtx ctx = q4_ctx(0, 1);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            const bool fused = kind == 0;
+            CHECK_EQ(count_op(b, "gemm_nt_q_multi"), fused ? kFull + 1 : 0);
+            const auto k8 = kit(b, { 4, 4 }, {});
+            const auto k32 = kit(b, {}, { 32 });
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k8.get(), k32.get() });
+            CHECK_PASSES(b, v);
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q_multi"), fused ? kFull : 0);
+            CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 0);
+        }
+    }
+
+    /* Absent or refused gemm_nt_q_multi: clean fallback without asking for an undeclared op. */
+    for (int mode = 0; mode < 2; ++mode) {
+        MetaKV mk = q35w8a8_meta();
+        RadBuilder b;
+        w8a8_encs(&b);
+        if (mode == 0) b.undeclared.insert("gemm_nt_q_multi");
+        else b.refuse.insert("gemm_nt_q_multi");
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(b.asked_undeclared.empty());
+        if (mode == 0) CHECK_EQ(count_op(b, "gemm_nt_q_multi"), 0);
+        const auto k8 = kit(b, { 1, 1, 1, 1, 1, 1, 1, 1 }, {});
+        const auto v8 = run_passes(b, qwen35_w8a8::step, { k8.get() });
+        CHECK_PASSES(b, v8);
+        CHECK_EQ(count_issued(issued_ops(b, *v8[0]), "gemm_nt_q_multi"), 0);
+        CHECK_EQ(count_issued(issued_ops(b, *v8[0]), "gemm_nt_q"), kTrunkGemms);
+    }
 }
