@@ -582,6 +582,7 @@ struct MoeQ {
     LoraHook lora{};
     LoraSite ls_router{};
     rad_op op_lsh[3] = {}, op_lex[3] = {};   /* w1, w3, w2 */
+    rad_op op_lw[3] = {};                    /* the same as lora_w (RADIANCE_LORA_FUSE), or none */
     int  declare_shared_lora(RadBuilder* b);
     void shared_lora(RadCtx* c, int site, int64_t r0, int64_t rows) const;
     rad_op op_ar = 0, op_add = 0;
@@ -2044,6 +2045,14 @@ inline int MoeQ::declare_shared_lora(RadBuilder* b) {
                             "lora_shrink_w / lora_expand_w\n", layer);
             return RAD_E_UNSUPPORTED;
         }
+        /* Optional, as rad_lora_hook.h's sites: no row for it leaves the pair. */
+        if (lora_fuse_on())
+            op_lw[i] = rw(b, RAD_OP(b, "lora_w",
+                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows < kLoraFuseRows ? c.rows : kLoraFuseRows),
+                                          RAD_INT("K", K[i]), RAD_INT("N", N[i]), RAD_INT("R", L.r),
+                                          RAD_INT("S", 1), RAD_STR("dtype", g.dtype)),
+                               RAD_WEIGHTS(A[i], B[i])),
+                           { X[i], L.slot, L.scale, Y[i] }, { Y[i] });
     }
     return RAD_OK;
 }
@@ -2056,6 +2065,11 @@ inline void MoeQ::shared_lora(RadCtx* c_, int i, int64_t r0, int64_t rows) const
                                : brow_slice(w.sout, r0, rows, g.n_embd);
     const rad_weight A[3] = { sh_lora.a1, sh_lora.a3, sh_lora.a2 };
     const rad_weight B[3] = { sh_lora.b1, sh_lora.b3, sh_lora.b2 };
+    if (op_lw[i] && rows <= kLoraFuseRows) {
+        RAD_ISSUE_N(c_, op_lw[i], rows, brow_slice(i < 2 ? w.h.x : w.sff.x, r0, rows, K), RAD_NONE,
+                    slot, RAD_W(A[i]), RAD_W(B[i]), RAD_B(sh_lora.scale), y);
+        return;
+    }
     RAD_ISSUE_N(c_, op_lsh[i], rows, brow_slice(i < 2 ? w.h.x : w.sff.x, r0, rows, K), RAD_NONE,
                 slot, RAD_W(A[i]), t);
     RAD_ISSUE_N(c_, op_lex[i], rows, t, slot, RAD_W(B[i]), RAD_B(sh_lora.scale), y);

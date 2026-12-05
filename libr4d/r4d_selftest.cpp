@@ -32242,7 +32242,78 @@ static void lora_base_case(const Plugin& pl, const char* sname, const char* enam
            y == P.y0 ? "untouched" : "CHANGED"));
 }
 
+/* ---- lora_w_fused against the pair it fuses, lora_shrink_wmma then lora_expand_tiled, on the same
+ * operands (S = 1: the cyclic slots' adapters all become adapter 0, their base spellings stay):
+ * y, column slice neighbours included, must be the pair's byte for byte. Shapes cover one and both
+ * 16-row halves of a tile, several tiles, K splits from 1 to 24, N off the 128-column tile, R off
+ * the 8-wide loads, and rows and pools that are not 16-byte aligned. */
+static void lora_fused_case(const Plugin& pl, int M, int K, int N, int R, uint32_t seed) {
+    const RadKernelInfo* rs = find(pl, "lora_shrink_wmma");
+    const RadKernelInfo* re = find(pl, "lora_expand_tiled");
+    const RadKernelInfo* rf = find(pl, "lora_w_fused");
+    const std::string what = fmt("lora_w_fused = lora_shrink_wmma + lora_expand_tiled M %d K %d N %d R %d",
+                                 M, K, N, R);
+    if (!rs || !re || !rf) { ok(what.c_str(), false, "row absent"); return; }
+    LoraProb P = lora_make(M, K, N, R, false, RAD_BF16, seed);
+    P.S = 1;
+    for (int32_t& s : P.slot) if (s >= 0 && s < 4) s = 0;
+    std::vector<float> t;
+    std::vector<uint8_t> ypair;
+    int r1 = 0, r2 = 0;
+    if (!lora_run(rs, re, P, &t, &ypair, &r1, &r2)) { ok(what.c_str(), false, "hipMalloc"); return; }
+
+    const int groups = (K + P.group - 1) / P.group;
+    void* d_a = dalloc(P.a.size()), *d_sl = dalloc(P.slot.size() * 4);
+    void* d_la = dalloc(P.la.size() * 2), *d_lb = dalloc(P.lb.size() * 2);
+    void* d_sc = dalloc(P.sc.size() * 4), *d_y = dalloc(P.y0.size());
+    if (!d_a || !d_sl || !d_la || !d_lb || !d_sc || !d_y) { ok(what.c_str(), false, "hipMalloc"); return; }
+    st_memcpy(d_a, P.a.data(), P.a.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_sl, P.slot.data(), P.slot.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_la, P.la.data(), P.la.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_lb, P.lb.data(), P.lb.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_sc, P.sc.data(), P.sc.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_y, P.y0.data(), P.y0.size(), hipMemcpyHostToDevice);
+    RadTensor ta = T(d_a, RAD_BF16, { M, K });
+    ta.stride[0] = P.lda;
+    RadTensor ty = T((uint8_t*)d_y + (size_t)P.yoff * 2, RAD_BF16, { M, N });
+    ty.stride[0] = P.ldy;
+    std::vector<RadTensor> tt = { ta, T(nullptr, RAD_F32, { M, groups }), T(d_sl, RAD_I32, { M }),
+                                  T(d_la, RAD_BF16, { 1, R, K }), T(d_lb, RAD_BF16, { 1, N, R }),
+                                  T(d_sc, RAD_F32, { 1, N }), ty };
+    std::vector<RadParam> pp = { PI("M", M), PI("K", K), PI("N", N), PI("R", R), PI("S", 1),
+                                 PI("group", 0), PS("dtype", "bf16") };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = tt.data(); a.n_t = (int)tt.size(); a.p = pp.data(); a.n_p = (int)pp.size();
+    a.world_size = 1;
+    const int rc = rf->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    std::vector<uint8_t> y(P.y0.size());
+    st_memcpy(y.data(), d_y, y.size(), hipMemcpyDeviceToHost);
+    dfree_all();
+    size_t first = y.size();
+    for (size_t i = 0; i < y.size() && first == y.size(); ++i) if (y[i] != ypair[i]) first = i;
+    int64_t live = 0;
+    for (int32_t s : P.slot) live += s == 0;
+    ok(what.c_str(), !r1 && !r2 && !rc && first == y.size() && ((y != P.y0) == (live > 0)),
+       fmt("rc %d/%d/%d, %lld adapter rows, first differing byte %lld", r1, r2, rc, (long long)live,
+           first == y.size() ? -1LL : (long long)first));
+}
+
 static void lora_case(const Plugin& pl) {
+    if (sel("lora_w_fused")) {
+        lora_fused_case(pl, 1, 2048, 4096, 16, 0x3001u);
+        lora_fused_case(pl, 4, 2048, 2560, 16, 0x3002u);
+        lora_fused_case(pl, 8, 1024, 2048, 16, 0x3003u);
+        lora_fused_case(pl, 16, 4096, 512, 16, 0x3004u);
+        lora_fused_case(pl, 17, 2048, 1000, 16, 0x3005u);
+        lora_fused_case(pl, 32, 2048, 2048, 16, 0x3006u);
+        lora_fused_case(pl, 37, 512, 640, 16, 0x3007u);
+        lora_fused_case(pl, 3, 1001, 300, 12, 0x3008u);
+        lora_fused_case(pl, 5, 6144, 2048, 8, 0x3009u);
+        lora_fused_case(pl, 4, 17408, 2560, 16, 0x300au);
+        lora_fused_case(pl, 2, 64, 128, 16, 0x300bu);
+    }
     const bool sc_s = sel("lora_shrink_scalar"), sc_e = sel("lora_expand_scalar");
     const bool tw = sel("lora_shrink_wmma"), tq = sel("lora_shrink_wmma_q");
     const bool te = sel("lora_expand_tiled");

@@ -1332,6 +1332,22 @@ int ref_lora_expand_w_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
     return ref_lora_expand_shape(p, n_p, operand, out);
 }
 
+/* lora_w: lora_shrink's a, a_scale, slot and lora_a, then lora_expand's lora_b, scale and y. */
+SHAPE_FN(lora_w) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), K = G("K"), N = G("N"), R = G("R"), S = G("S");
+    int64_t group = G("group");
+    const bool coded = D == (uint32_t)RAD_F8E4M3 || D == (uint32_t)RAD_F8E5M2 ||
+                       D == (uint32_t)RAD_I8;
+    if (coded && group <= 0) group = 128;
+    Opd o;
+    o.t(D, { M, K });                                           /* a */
+    if (coded) o.f32({ M, (K + group - 1) / group });           /* a_scale */
+    else o.skip();                                              /* a_scale */
+    o.idx({ M }, M > 1 ? S + 1 : S).bf16({ S, R, K }).bf16({ S, N, R }).f32({ S, N }).t(D, { M, N });
+    return o.finish("lora_w", operand, out);
+}
+
 /* ================================================================== attention
  *
  * The paged layout (ref_ops.h):

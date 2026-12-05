@@ -339,6 +339,8 @@ SIMPLE("avx_lora_shrink_w", "lora_shrink_w", "gemm", "avx_lora_shrink over a dec
        "as avx_lora_shrink", L(lora_shrink)),
 SIMPLE("avx_lora_expand_w", "lora_expand_w", "gemm", "avx_lora_expand over a declared weight",
        "as avx_lora_expand", L(lora_expand)),
+SIMPLE("avx_lora_w", "lora_w", "gemm", "avx_lora_shrink then avx_lora_expand, t internal",
+       "as avx_lora_shrink and avx_lora_expand, one dtype for a and y", L(lora_w)),
 SIMPLE("avx_lora_expand_mm", "lora_expand_mm", "gemm",
        "y += scale * (bf16(t) B[slot]^T) per row, base rows untouched",
        "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y", L(lora_expand_mm)),

@@ -2595,7 +2595,7 @@ TEST(op_vocabulary) {
         "dequant", "dequant_w4",
         "gemm_nt", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias", "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
-        "lora_shrink", "lora_expand", "lora_expand_mm", "lora_shrink_w", "lora_expand_w",
+        "lora_shrink", "lora_expand", "lora_expand_mm", "lora_shrink_w", "lora_expand_w", "lora_w",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
         "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
@@ -13338,6 +13338,7 @@ std::vector<Geo> geometries() {
         G("lora_expand_mm", "M", 3, a.i("M", R).i("N", 20).i("R", 8).i("S", 2).s("dtype", "f32")),
         G("lora_shrink_w", "M", 3, a.i("M", R).i("K", 40).i("R", 8).i("S", 2).s("dtype", "f32")),
         G("lora_expand_w", "M", 3, a.i("M", R).i("N", 20).i("R", 8).i("S", 2).s("dtype", "f32")),
+        G("lora_w", "M", 3, a.i("M", R).i("K", 40).i("N", 20).i("R", 8).i("S", 2).s("dtype", "f32")),
         G("attn_paged", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2).i("block_size", 4)
                                     .i("causal", 1).i("window", 0).s("q_dtype", "f32")
                                     .s("kv_dtype", "f32").i("n_head", 4).i("ctx", 9)),

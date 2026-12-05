@@ -181,6 +181,7 @@ REF_OP_DECL(ref_embed_lookup_q);
 REF_OP_DECL(ref_logits_gemm);
 REF_OP_DECL(ref_lora_shrink_w);   /* lora_a a weight operand */
 REF_OP_DECL(ref_lora_expand_w);   /* lora_b a weight operand */
+REF_OP_DECL(ref_lora_w);          /* the pair in one op, t internal */
 
 /* ---- attention */
 REF_OP_DECL(ref_attn_paged);

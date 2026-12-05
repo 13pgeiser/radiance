@@ -21,6 +21,7 @@
 #include "rad_arch.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace rad {
@@ -37,8 +38,21 @@ struct LoraHook {
 struct LoraSite {
     rad_weight a = 0, b = 0;
     rad_op     shrink = 0, expand = 0;
+    rad_op     fused = 0;            /* lora_w, the pair in one launch (RADIANCE_LORA_FUSE) */
     int64_t    N = 0;
 };
+
+/* RADIANCE_LORA_FUSE=1 (read once a process): each site also declares lora_w, the shrink and
+ * expand in one launch with the pair's bytes, and issues it for steps of up to kLoraFuseRows rows,
+ * where its blocks' repeated shrink costs less than the second launch. Unset, nothing changes. */
+constexpr int64_t kLoraFuseRows = 32;
+inline bool lora_fuse_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_LORA_FUSE");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    return on;
+}
 
 /* This rank's slice of a factor: whole, the even shard (of each of `np` row parts), or container
  * spans [lo, hi) of `n` parts each `tot` long (rad_weight_shard_span(_parts)). */
@@ -97,6 +111,14 @@ inline int lora_declare(RadBuilder* b, const Geom& g, const LoraHook& H, int lay
                         "lora_expand_w\n", layer, site);
         return RAD_E_UNSUPPORTED;
     }
+    /* Optional: no row for it (another backend, another dtype) leaves the pair. */
+    if (lora_fuse_on())
+        s->fused = rw(b, RAD_OP(b, "lora_w",
+                                RAD_PARAMS(RAD_RANGE("M", 1, rows < kLoraFuseRows ? rows : kLoraFuseRows),
+                                           RAD_INT("K", K), RAD_INT("N", N), RAD_INT("R", H.r),
+                                           RAD_INT("S", 1), RAD_STR("dtype", g.dtype)),
+                                RAD_WEIGHTS(s->a, s->b)),
+                      { x, H.slot, H.scale, y }, { y });
     return RAD_OK;
 }
 
@@ -106,6 +128,11 @@ inline void lora_issue(RadCtx* c, const LoraHook& H, const LoraSite& s, RadOpera
                        int64_t r0, int64_t rows) {
     if (!H.on || !s.shrink) return;
     const RadOperand slot = brow_slice(H.slot, r0, rows, 1);
+    if (s.fused && rows <= kLoraFuseRows) {
+        RAD_ISSUE_N(c, s.fused, rows, x, RAD_NONE, slot, RAD_W(s.a), RAD_W(s.b),
+                    bcol(H.scale, 0, s.N, 1), y);
+        return;
+    }
     RAD_ISSUE_N(c, s.shrink, rows, x, RAD_NONE, slot, RAD_W(s.a), brows(H.t, rows));
     RAD_ISSUE_N(c, s.expand, rows, brows(H.t, rows), slot, RAD_W(s.b), bcol(H.scale, 0, s.N, 1), y);
 }

@@ -25,6 +25,8 @@
 #include "ref_gemm.h"
 #include "ref_ops.h"
 
+#include <vector>
+
 using namespace ref;
 
 namespace {
@@ -150,3 +152,26 @@ int ref_lora_expand_mm(const RadArgs* a, RadStream) { return lora_expand_impl(a,
 /* The weight-operand forms: the operand's role differs, its bytes do not. */
 int ref_lora_shrink_w(const RadArgs* a, RadStream s) { return ref_lora_shrink(a, s); }
 int ref_lora_expand_w(const RadArgs* a, RadStream s) { return lora_expand_impl(a, false); }
+
+/* lora_w, the pair in one op (operands: a, a_scale?, slot, lora_a, lora_b, scale, y inout): the
+ * shrink into an f32 t of y's rows, then the expand over it. */
+int ref_lora_w(const RadArgs* a, RadStream s) {
+    if (a->n_t < 7 || !rad_arg_in(a, 0) || !rad_arg_in(a, 2) || !rad_arg_in(a, 3) ||
+        !rad_arg_in(a, 4) || !rad_arg_in(a, 5) || !rad_arg_in(a, 6))
+        return RAD_E_INVAL;
+    const int64_t N = p_int(a, "N", 0), R = p_int(a, "R", 0);
+    if (N <= 0 || R <= 0) return RAD_E_SHAPE;
+    const int64_t M = band_rows(numel(&a->t[6]) / N, p_int(a, "M", 0));
+    if (M <= 0) return RAD_E_SHAPE;
+    std::vector<float> t((size_t)(M * R), 0.0f);
+    RadTensor T{};
+    T.data = t.data(); T.dtype = RAD_F32; T.rank = 2;
+    T.shape[0] = M; T.shape[1] = R; T.stride[0] = R; T.stride[1] = 1;
+    const RadTensor ts5[5] = { a->t[0], a->t[1], a->t[2], a->t[3], T };
+    const RadTensor te5[5] = { T, a->t[2], a->t[4], a->t[5], a->t[6] };
+    RadArgs as_ = *a, ae = *a;
+    as_.t = ts5; as_.n_t = 5;
+    ae.t = te5; ae.n_t = 5;
+    const int rc = ref_lora_shrink(&as_, s);
+    return rc != RAD_OK ? rc : lora_expand_impl(&ae, false);
+}

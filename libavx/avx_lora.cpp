@@ -16,6 +16,8 @@
 #include "avx_common.h"
 #include "avx_vec.h"
 
+#include <vector>
+
 using namespace avx;
 
 namespace {
@@ -194,3 +196,26 @@ AVX_KERNEL(lora_expand) { return expand_impl(a, false); }
 
 /* lora_expand with t rounded to bf16 (docs/OPS.md). */
 AVX_KERNEL(lora_expand_mm) { return expand_impl(a, true); }
+
+/* lora_w, the pair in one op (operands: a, a_scale?, slot, lora_a, lora_b, scale, y inout): this
+ * file's shrink into an f32 t of y's rows, then its expand over it, as libref's. */
+AVX_KERNEL(lora_w) {
+    if (a->n_t < 7 || !rad_arg_in(a, 0) || !rad_arg_in(a, 2) || !rad_arg_in(a, 3) ||
+        !rad_arg_in(a, 4) || !rad_arg_in(a, 5) || !rad_arg_in(a, 6))
+        return RAD_E_INVAL;
+    const int64_t N = p_int(a, "N", 0), R = p_int(a, "R", 0);
+    if (N <= 0 || R <= 0) return RAD_E_SHAPE;
+    const int64_t M = band_rows(numel(&a->t[6]) / N, p_int(a, "M", 0));
+    if (M <= 0) return RAD_E_SHAPE;
+    std::vector<float> t((size_t)(M * R), 0.0f);
+    RadTensor T{};
+    T.data = t.data(); T.dtype = RAD_F32; T.rank = 2;
+    T.shape[0] = M; T.shape[1] = R; T.stride[0] = R; T.stride[1] = 1;
+    const RadTensor ts5[5] = { a->t[0], a->t[1], a->t[2], a->t[3], T };
+    const RadTensor te5[5] = { T, a->t[2], a->t[4], a->t[5], a->t[6] };
+    RadArgs as_ = *a, ae = *a;
+    as_.t = ts5; as_.n_t = 5;
+    ae.t = te5; ae.n_t = 5;
+    const int rc = AVX_FN(avx_lora_shrink)(&as_, stream);
+    return rc != RAD_OK ? rc : expand_impl(&ae, false);
+}

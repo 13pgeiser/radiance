@@ -1377,6 +1377,10 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
     C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
     C_IN("dtype", "fp8_e4m3 fp8_e5m2 i8"), C_GE("group", 32), C_DIV("group", 32),
 };
+/* lora_w's fused row: one adapter, R within one shrink j tile, bf16 a and y (the looped adapters'). */
+static const RadConstraint cLoraW[] = {
+    C_GE("R", 1), C_LE("R", 16), C_GE("S", 1), C_LE("S", 1), C_IN("dtype", "bf16"),
+};
 
 /* ---- the routed mixture of experts ----------------------------------------------------------
  *
@@ -4891,6 +4895,11 @@ ROW_DEV_NOTUNE("lora_shrink_w_wmma", "lora_shrink_w", "gemm", "lora_shrink_wmma 
 ROW_DEV_NOTUNE("lora_expand_w_tiled", "lora_expand_w", "gemm", "lora_expand_tiled over a declared weight",
     "as lora_expand_tiled", "as lora_expand_tiled",
     R4D_PRIO_LORA_TILED, cLoraExpand, r4d_rad_lora_expand_tiled),
+ROW_DEV_NOTUNE("lora_w_fused", "lora_w", "gemm",
+    "lora_shrink_w_wmma then lora_expand_w_tiled in one launch: each 32-row x 128-column tile makes its rows' t in LDS with the shrink row's WMMA chains, wave sums and K split in their order, then runs the tiled expand over it, so its bytes are that pair's",
+    "S = 1, R <= 16, any M, K and N; row and column strides of a and y honoured",
+    "bf16 a and y; bf16 lora_a and lora_b; i32 slot; f32 scale",
+    R4D_PRIO_LORA_TILED, cLoraW, r4d_rad_lora_w_fused),
 /* The generators' expand (lora_expand_mm): the same delta on the WMMA, for passes of many rows of
  * one adapter, where the exact row's scalar sum is most of the adapter's cost. */
 ROW_DEV_NOTUNE("lora_expand_mm_wmma", "lora_expand_mm", "gemm",
@@ -5436,7 +5445,7 @@ extern "C" int rad_kernel_chain(int i) {
     if (r4d_lora_chain_on()) {
         static const char* const kLora[] = {
             "lora_shrink_wmma", "lora_shrink_wmma_q", "lora_expand_tiled",
-            "lora_shrink_w_wmma", "lora_expand_w_tiled",
+            "lora_shrink_w_wmma", "lora_expand_w_tiled", "lora_w_fused",
         };
         for (const char* p : kLora)
             if (std::strcmp(k->name, p) == 0) return 2;

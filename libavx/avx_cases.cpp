@@ -416,6 +416,9 @@ std::vector<Case> build_cases() {
             for (const char* op : { "lora_expand", "lora_expand_mm", "lora_expand_w" })
                 add(op, { HI("M", M), HI("N", 645), HI("R", 48), HI("S", 4), HS("dtype", dt) }, 0,
                     2.0 * M * 645 * 48);
+        for (const char* dt : { "f32", "bf16" })
+            add("lora_w", { HI("M", M), HI("K", 1000), HI("N", 645), HI("R", 48), HI("S", 4),
+                            HS("dtype", dt) }, 0, 2.0 * M * 48 * (1000 + 645));
     }
     for (const char* dt : { "f32", "bf16" }) {
         add("embed_lookup",   { HI("M", 9), HI("n_embd", 128), HI("n_vocab", 64), HS("dtype", dt),
