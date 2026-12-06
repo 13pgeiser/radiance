@@ -1050,4 +1050,80 @@ TEST(qwen_edit_plus_relaxes_ref_bound_stages_enc_segs_and_avoids_double_shift) {
     CHECK(s1[1] == 0.0f);
 }
 
+/* When vit_ref_area > 0 (e.g. qwen-image-edit-plus, store_rows = txt_cap + max_refs * ref_cap),
+ * Driver::submit() must refuse prompts exceeding the text slice and single references exceeding
+ * ref_tokens_max(d) instead of letting step_cond() call rad_step_fail() and kill gen_loop(). */
+TEST(qwen_edit_plus_rejects_oversized_text_and_reference_tokens) {
+    Program prog;
+    prog.generator = decl_base();
+    auto& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.slot_rows = 1;
+    d.max_tokens = 4096;
+    d.max_refs = 3;
+    d.ref_area = 1024 * 1024;
+    d.vit_ref_area = 384 * 384;
+    const int64_t ref_cap = (d.ref_area + 255) / 256 * 11 / 10 + 64;  /* 4569 */
+    const int64_t txt_cap = 1792;
+    d.cond_rows = txt_cap + d.max_refs * ref_cap;                     /* 15499 */
+    d.pixel_channels = 3;
+    prog.gen_str.tmpl_image = "Picture {n}: {image}";
+    prog.ctx.max_tok = 16384;
+    prog.ctx.max_seqs = 2;
+
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), RAD_OK);
+
+    /* 1. Prompt text > txt_cap (1793 > 1792) even though total < cond_rows (15499). */
+    {
+        auto req = std::make_unique<gen::Request>();
+        req->width = 512;
+        req->height = 512;
+        req->steps = 4;
+        req->pos.n_drop = 4;
+        req->pos.tokens.assign((size_t)(req->pos.n_drop + txt_cap + 1), 7);
+        req->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        CHECK_EQ(drv.submit(std::move(req), &why), RAD_E_INVAL);
+    }
+
+    /* 2. Single extreme-aspect reference (12960x96 -> 4860 > 4569 ref tokens). */
+    {
+        auto req = std::make_unique<gen::Request>();
+        req->width = 512;
+        req->height = 512;
+        req->steps = 4;
+        req->pos.tokens = { 1, 2, 3, 4 };
+        req->pos.n_drop = 1;
+        gen::Pixels ref;
+        ref.w = 12960;
+        ref.h = 96;
+        ref.ch = 3;
+        ref.bf16.assign((size_t)(ref.w * ref.h * 3), 0);
+        req->refs.push_back(std::move(ref));
+        req->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        CHECK_EQ(drv.submit(std::move(req), &why), RAD_E_INVAL);
+    }
+
+    /* 3. Prompt at exact txt_cap (1792) with a valid 1024x1024 ref (4096 <= 4569) succeeds. */
+    {
+        auto req = std::make_unique<gen::Request>();
+        req->width = 512;
+        req->height = 512;
+        req->steps = 4;
+        req->pos.n_drop = 4;
+        req->pos.tokens.assign((size_t)(req->pos.n_drop + txt_cap), 7);
+        gen::Pixels ref;
+        ref.w = 1024;
+        ref.h = 1024;
+        ref.ch = 3;
+        ref.bf16.assign((size_t)(ref.w * ref.h * 3), 0);
+        req->refs.push_back(std::move(ref));
+        req->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        CHECK_EQ(drv.submit(std::move(req), &why), RAD_OK);
+    }
+}
+
 RAD_TEST_MAIN()

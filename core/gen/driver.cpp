@@ -222,14 +222,19 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         return no("the outfill reference does not fit its destination");
     int64_t ref_tok_sum = 0;
     int64_t px = 0;
+    const int64_t max_ref_tok = ref_tokens_max(d);
     for (const Pixels& p : r->refs) {
+        const int64_t ref_tok = (p.w > 0 && p.h > 0)
+                                    ? (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale)
+                                    : 0;
         if (grounded_joint_ &&
             (p.w <= 0 || p.h <= 0 || p.w % d.latent_scale || p.h % d.latent_scale ||
              (d.vit_ref_area <= 0 && (p.w > r->width || p.h > r->height)) ||
+             (d.vit_ref_area > 0 && ref_tok > max_ref_tok) ||
              (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels))
             return no("the reference picture does not fit the latent grid");
         px += (int64_t)p.w * p.h;
-        ref_tok_sum += (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale);
+        ref_tok_sum += ref_tok;
     }
     for (const Branch* b : { &r->pos, &r->neg }) {
         if (b == &r->neg && !r->has_neg) continue;
@@ -239,9 +244,12 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                       std::to_string(d.aux_max_tokens));
         if (grounded_joint_) {
             const int64_t txt_tok = (int64_t)b->tokens.size() - b->n_drop;
+            const int64_t txt_cap = decl_.cond_rows -
+                                    decl_.max_refs * (d.vit_ref_area > 0 ? max_ref_tok : decl_.max_tokens);
             const bool over = d.vit_ref_area > 0
-                                  ? (txt_tok + ref_tok_sum > decl_.cond_rows)
-                                  : (txt_tok > decl_.cond_rows - decl_.max_refs * decl_.max_tokens);
+                                  ? (txt_tok <= 0 || txt_tok + ref_tok_sum > decl_.cond_rows ||
+                                     (txt_cap > 0 && txt_tok > txt_cap))
+                                  : (txt_tok > txt_cap);
             if (over) return no("the prompt with its pictures exceeds the conditioning token limit");
         }
         if ((int64_t)b->tokens.size() > max_tok_)
