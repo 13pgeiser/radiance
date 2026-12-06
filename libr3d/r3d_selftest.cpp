@@ -2272,6 +2272,7 @@ static int build_w4nl_case(Case& c, const RadOpSchema* s, const W4nlSpec& sp, W4
         t.shape[0] = r; t.shape[1] = cc; t.stride[1] = 1; t.stride[0] = cc;
     };
     std::vector<std::vector<uint8_t>> wj((size_t)NE), sj((size_t)NE);
+    uint32_t wdt = R3DH_DT_MOEW4;   /* the codes plane's dtype, as the hook laid it out */
     for (long long e = 0; e < NE; ++e) {
         RadTensor pw[2], ps2[2];
         plane(pw[0], H.codes[e].data(), RAD_U4, N, K);
@@ -2283,6 +2284,7 @@ static int build_w4nl_case(Case& c, const RadOpSchema* s, const W4nlSpec& sp, W4
             lay(c.p, c.n_p, 3, &enc, sel_s, ps2, 2, &ls) != RAD_OK || lw.bytes <= 0 || ls.bytes <= 0) {
             fail("moe_gemm_w4nl: the layout hook refused"); return 1;
         }
+        wdt = (uint32_t)lw.dtype;
         wj[e].assign((size_t)lw.bytes, 0);
         sj[e].assign((size_t)ls.bytes, 0);
         if (rel(c.p, c.n_p, 2, &enc, sel_w, pw, 2, wj[e].data(), lw.bytes) != RAD_OK ||
@@ -2314,7 +2316,7 @@ static int build_w4nl_case(Case& c, const RadOpSchema* s, const W4nlSpec& sp, W4
             for (long long x = 0; x < n; ++x)
                 std::memcpy(flat.data() + (size_t)x * eb, all[2 * x + par].data(), eb);
             t.data = put(flat.data(), flat.size());
-            t.stride[0] = (long long)(eb * 8) / (dt == R3DH_DT_MOEW4 ? 4 : 8);   /* elements */
+            t.stride[0] = (long long)(eb * 8) / ((dt == R3DH_DT_MOEW4 || dt == R3DH_DT_MOEW4K) ? 4 : 8);   /* elements */
             return t;
         }
         std::vector<void*> ptr;
@@ -2343,11 +2345,11 @@ static int build_w4nl_case(Case& c, const RadOpSchema* s, const W4nlSpec& sp, W4
     // The contract's order: a, a_scale, w, w_scale, sorted_tok, expert_offset, w_odd, w_odd_scale, y, split.
     c.t[0] = dense2(H.a.data(), H.a.size(), RAD_I8, AR, K);
     c.t[1] = dense2(H.asc.data(), H.asc.size() * 4, RAD_F32, AR, K / AG);
-    c.t[2] = tabt(wj, 0, R3DH_DT_MOEW4, ne0, N, K);
+    c.t[2] = tabt(wj, 0, wdt, ne0, N, K);
     c.t[3] = tabt(sj, 0, RAD_F8E4M3, ne0, N, NG);
     c.t[4] = vec1(H.sorted.data(), (size_t)T * 4, RAD_I32, T);
     c.t[5] = vec1(H.off.data(), (size_t)(NE + 1) * 4, RAD_I32, NE + 1);
-    c.t[6] = tabt(wj, 1, R3DH_DT_MOEW4, ne1, N, K);
+    c.t[6] = tabt(wj, 1, wdt, ne1, N, K);
     c.t[7] = tabt(sj, 1, RAD_F8E4M3, ne1, N, NG);
     c.t[8] = dense2(hy.data(), hy.size() * 2, RAD_BF16, T, N);
     c.t[9] = RadTensor{};   // split absent
@@ -8344,6 +8346,8 @@ static void check_moe_w4nl_numerics() {
         (void)hipDeviceSynchronize();
         const long long T = sp.M * sp.TK, N = sp.N, K = sp.K, G = sp.G, AG = sp.AG, NG = K / G;
         auto y = StDevScope::get_vec<uint16_t>(c.t[8].data, (size_t)(T * N));
+        uint64_t hsh = 1469598103934665603ull;
+        for (uint16_t v : y) hsh = (hsh ^ v) * 1099511628211ull;
         if (rc != RAD_OK) {
             fail("%s: the launch returned %d", what, rc);
         } else {
@@ -8371,10 +8375,11 @@ static void check_moe_w4nl_numerics() {
             }
             const long long tot = T * N;
             if (worse == 0 && exact * 100 >= tot * 99)
-                ok("%s: %lld/%lld bit-identical, %lld one ulp off", what, exact, tot, off1);
+                ok("%s: %lld/%lld bit-identical, %lld one ulp off y fnv %016llx", what, exact, tot, off1,
+                   (unsigned long long)hsh);
             else
-                fail("%s: %lld/%lld bit-identical, %lld one ulp off, %lld worse", what, exact, tot,
-                     off1, worse);
+                fail("%s: %lld/%lld bit-identical, %lld one ulp off, %lld worse y fnv %016llx", what, exact,
+                     tot, off1, worse, (unsigned long long)hsh);
         }
         for (void* d : c.dev) (void)hipFree(d);
     }

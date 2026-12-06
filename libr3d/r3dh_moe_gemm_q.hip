@@ -178,6 +178,7 @@ struct MoeCls {
     const void* const* w;
     const void* const* s;
     uint32_t w_s0, s_s0, n, k, w_ld, s_ld;
+    uint32_t kbs;   /* bytes between a row's consecutive 64 B kb chunks */
 };
 
 /* The code table, shared by all classes (r3dh_args.h's kW4IntPerm / kW4nlPerm / kW5nlMagPerm). */
@@ -189,6 +190,11 @@ __device__ __forceinline__ const uint8_t* moeq_wtab_at(const void* const* tab, s
                                                        uint32_t e) {
     if (stride0 == 0) return (const uint8_t*)tab[e];
     return (const uint8_t*)tab + (size_t)e * stride0;
+}
+
+/* The byte of a row's code plane at b; kbs = 64 is the row-major plane, N*64 the k-major one. */
+__device__ __forceinline__ size_t moeq_wb(uint32_t kbs, uint32_t b) {
+    return (size_t)(b >> 6) * kbs + (b & 63u);
 }
 
 /* The LDS tile's row pitch in bytes, for a 2-byte element and a 32-byte-per-lane fragment read:
@@ -788,7 +794,7 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
 #pragma unroll
                 for (uint32_t p = 0; p < kBP; ++p) {
                     if constexpr (W4 && W4 != 5) {
-                        const v4u b0 = *(moeq_g4)(bsrc[p] + ((cc + sk) >> 1));
+                        const v4u b0 = *(moeq_g4)(bsrc[p] + moeq_wb(C.kbs, (cc + sk) >> 1));
 #pragma unroll
                         for (int x = 0; x < 4; ++x) bpre[sl][p].d[x] = b0[x];
                         if constexpr (W4 == 4)
@@ -1340,7 +1346,9 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                       long long k, MoeCls* c) -> int {
         long long w_ld = 0, ws_ld = 0;
         size_t w_s0 = 0, s_s0 = 0;
+        const bool kt = (W4 == 2 || W4 == 3) && w && w->dtype == (uint32_t)R3DH_DT_MOEW4K;
         int rc = wtab_of(w, W4 == 5 ? (uint32_t)RAD_I8 : W4 == 4 ? (uint32_t)R3DH_DT_MOEW5
+                            : kt ? (uint32_t)R3DH_DT_MOEW4K
                             : W4 ? (uint32_t)R3DH_DT_MOEW4 : (uint32_t)RAD_F8E4M3,
                          W4 == 4 ? 5 : (W4 && W4 != 5) ? 4 : 8, cnt, n, k, &c->w, &w_s0, &w_ld);
         if (rc != RAD_OK) return rc;
@@ -1370,6 +1378,8 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                          &s_s0, &ws_ld);
             if (rc != RAD_OK) return rc;
         }
+        c->kbs = 64u;
+        if (kt) { w_ld = 64; c->kbs = (uint32_t)(n * 64); }
         /* A stacked entry is one expert's plane, far below 4 GiB; a pointer table is 0. */
         if (w_s0 > 0xFFFFFFFFull || s_s0 > 0xFFFFFFFFull) return R3DH_NO(RAD_E_STRIDE);
         c->w_s0 = (uint32_t)w_s0;
@@ -1775,7 +1785,7 @@ __device__ __forceinline__ void moe_down_dec_kernel_body(
             const uint8_t* wr = Wp + (size_t)(wn0 + r) * w_ld;
             if constexpr (W4 && W4 != 5) {
                 if (ok) {
-                    const v4u b0 = *(const v4u*)(wr + ((cc + sk) >> 1));
+                    const v4u b0 = *(const v4u*)(wr + moeq_wb(C.kbs, (cc + sk) >> 1));
                     for (int x = 0; x < 4; ++x) bpre[p].d[x] = b0[x];
                 } else {
                     for (int x = 0; x < 4; ++x) bpre[p].d[x] = 0u;
