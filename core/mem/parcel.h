@@ -93,6 +93,7 @@ struct ParcelLayout {
     struct SnapGroup {
         int32_t kind = 0;               /* RAD_KV_LINEAR, RAD_KV_CONV, or RAD_KV_WINDOW */
         int32_t group_idx = -1;         /* KVManager plan index (or -1 if unspecified) */
+        uint32_t ck_dtype = 0;          /* stored checkpoint element dtype (0 = unspecified) */
         int64_t n_layers = 0;
         int64_t conv_width = 0;         /* RAD_KV_CONV: kernel width */
         int64_t conv_slots = 0;         /* RAD_KV_CONV: rolling window entries (width-1 + n_spec) */

@@ -10270,6 +10270,182 @@ TEST(p2p_snapshot_ring_and_sliced_save_restore) {
     rad_stream_destroy(st);
 }
 
+TEST(p2p_parcel_sliced_snapshot_narrowed_checkpoint_dtype) {
+    /* Verify narrowed --checkpoint-dtype (RAD_BF16 and RAD_F16) across heterogeneous TP=1 -> TP=2
+     * snapshot slicing: checkpoint_save_to_p2p_sliced must narrow live f32 state to ck_dtype using
+     * live source offsets, match CPU checkpoint_save_to_raw + slice_parcel_snapshot byte-for-byte,
+     * and never overflow into adjacent P2P slab slots. */
+    for (const char* ck_name : { "bf16", "f16" }) {
+        const uint32_t ck_dt = std::strcmp(ck_name, "bf16") == 0 ? (uint32_t)RAD_BF16 : (uint32_t)RAD_F16;
+        RadStream st = nullptr;
+        REQUIRE_OK(rad_stream_create(&st, 0));
+
+        std::vector<KVGroupInfo> groups;
+        groups.push_back(null_group());
+        {
+            KVGroupInfo k;
+            k.name = "lin";
+            k.decl.kind = RAD_KV_LINEAR;
+            k.decl.dtype = RAD_F32;
+            k.decl.n_head_kv = 4;
+            k.decl.state_dim[0] = 4;
+            k.decl.state_dim[1] = 4;
+            k.layers = { 0, 1 };
+            groups.push_back(k);
+        }
+        {
+            KVGroupInfo k;
+            k.name = "conv";
+            k.decl.kind = RAD_KV_CONV;
+            k.decl.dtype = RAD_F32;
+            k.decl.n_head_kv = 16;   /* [Q=4, K=4, V=8] */
+            k.decl.head_dim = 1;
+            k.decl.conv_width = 4;   /* conv_slots = 3 */
+            k.layers = { 0, 1 };
+            groups.push_back(k);
+        }
+        const int32_t id_lin = 1, id_conv = 2;
+        Config cfg = small_config();
+        cfg.max_seqs = 2;
+        cfg.max_ctx = 64;
+        cfg.n_spec = 0;
+        cfg.checkpoint_dtype = ck_name;
+        Pools pools;
+        REQUIRE_OK(configure_pools(pools, cfg));
+        KVManager pre_kv;
+        REQUIRE_OK(pre_kv.configure(groups, cfg, pools.kv()));
+        REQUIRE_OK(pre_kv.add_sequence(1));
+        REQUIRE_OK(pre_kv.ensure(1, 16));
+
+        std::vector<int32_t> slots(pre_kv.plans().size(), -1);
+        slots[(size_t)id_lin]  = pre_kv.state_slot(1, id_lin);
+        slots[(size_t)id_conv] = pre_kv.state_slot(1, id_conv);
+        REQUIRE(slots[(size_t)id_lin] >= 0 && slots[(size_t)id_conv] >= 0);
+
+        const KVGroupPlan* pl_lin  = pre_kv.plan(id_lin);
+        const KVGroupPlan* pl_conv = pre_kv.plan(id_conv);
+        const int64_t live_lin_lb  = pl_lin->layer_bytes_per_state();      /* 256 */
+        const int64_t live_conv_lb = pl_conv->layer_bytes_per_state();     /* 192 */
+        const int64_t ck_lin_lb    = pl_lin->ck_layer_bytes_per_state();   /* 128 */
+        const int64_t ck_conv_lb   = pl_conv->ck_layer_bytes_per_state();  /* 96  */
+        CHECK_EQ(live_lin_lb, 256ll);
+        CHECK_EQ(live_conv_lb, 192ll);
+        CHECK_EQ(ck_lin_lb, 128ll);
+        CHECK_EQ(ck_conv_lb, 96ll);
+
+        std::vector<float> lin_src((size_t)(2 * live_lin_lb / 4));
+        for (size_t i = 0; i < lin_src.size(); ++i)
+            lin_src[i] = (float)((int)(i % 37) - 18) * 0.25f;
+        std::vector<float> conv_src((size_t)(2 * live_conv_lb / 4));
+        for (size_t i = 0; i < conv_src.size(); ++i)
+            conv_src[i] = (float)((int)(i % 29) - 14) * 0.5f;
+        for (int l = 0; l < 2; ++l) {
+            REQUIRE_OK(rad_memcpy_async(pre_kv.state_ptr(id_lin, l, slots[(size_t)id_lin]),
+                                        lin_src.data() + l * (live_lin_lb / 4), live_lin_lb, st));
+            REQUIRE_OK(rad_memcpy_async(pre_kv.state_ptr(id_conv, l, slots[(size_t)id_conv]),
+                                        conv_src.data() + l * (live_conv_lb / 4), live_conv_lb, st));
+        }
+        REQUIRE_OK(rad_stream_sync(st));
+
+        const int64_t ck_eb       = rad_dtype_bytes(ck_dt, 1); /* 2 */
+        const int64_t dec_lin_lb  = ck_lin_lb / 2;             /* 64 */
+        const int64_t dec_conv_lb = 8 * 5 * ck_eb;             /* 80 */
+        const int64_t pre_snap_b  = 2 * ck_lin_lb + 2 * ck_conv_lb;
+        const int64_t dec_rk_b    = 2 * dec_lin_lb + 2 * dec_conv_lb;
+        CHECK_EQ(pre_kv.checkpoint_bytes(), pre_snap_b);
+
+        ParcelLayout pre;
+        pre.tp = 1;
+        pre.slot_bytes = 512;
+        pre.block_tokens = 16;
+        pre.snap_bytes = pre_snap_b;
+        pre.rank_ck_off = { 0 };
+        pre.rank_ck_bytes = { pre_snap_b };
+        pre.sig = 0x11;
+        pre.base_sig = 0x22;
+        pre.container_sig = 0x33;
+        {
+            ParcelLayout::SnapGroup sg;
+            sg.kind = RAD_KV_LINEAR;
+            sg.ck_dtype = ck_dt;
+            sg.n_layers = 2;
+            sg.total_layer_bytes = ck_lin_lb;
+            sg.rank_off = { 0 };
+            sg.rank_layer_bytes = { ck_lin_lb };
+            pre.snap_groups.push_back(sg);
+
+            ParcelLayout::SnapGroup cg;
+            cg.kind = RAD_KV_CONV;
+            cg.ck_dtype = ck_dt;
+            cg.n_layers = 2;
+            cg.conv_width = 4;
+            cg.conv_slots = 3;
+            cg.elem_bytes = ck_eb;
+            cg.total_layer_bytes = ck_conv_lb;
+            cg.rank_off = { 2 * ck_lin_lb };
+            cg.rank_layer_bytes = { ck_conv_lb };
+            pre.snap_groups.push_back(cg);
+        }
+
+        ParcelLayout dec = pre;
+        dec.tp = 2;
+        dec.snap_bytes = 2 * dec_rk_b;
+        dec.rank_ck_off = { 0, dec_rk_b };
+        dec.rank_ck_bytes = { dec_rk_b, dec_rk_b };
+        dec.snap_groups[0].rank_off = { 0, 0 };
+        dec.snap_groups[0].rank_layer_bytes = { dec_lin_lb, dec_lin_lb };
+        dec.snap_groups[1].conv_slots = 5;
+        dec.snap_groups[1].total_layer_bytes = 2 * dec_conv_lb;
+        dec.snap_groups[1].conv_parts = { 2, 2, 4 };
+        dec.snap_groups[1].rank_off = { 2 * dec_lin_lb, 2 * dec_lin_lb };
+        dec.snap_groups[1].rank_layer_bytes = { dec_conv_lb, dec_conv_lb };
+        REQUIRE(pre.can_slice_to(dec));
+        /* Mismatched ck_dtype (bf16 vs f16) must be refused even when byte widths match. */
+        {
+            ParcelLayout bad_dt = dec;
+            bad_dt.snap_groups[0].ck_dtype = (ck_dt == RAD_BF16) ? (uint32_t)RAD_F16 : (uint32_t)RAD_BF16;
+            CHECK(!pre.can_slice_to(bad_dt));
+        }
+
+        /* CPU reference: checkpoint_save_to_raw narrows f32 -> ck_dt into pinned host memory,
+         * then slice_parcel_snapshot slices TP=1 -> TP=2. */
+        void* pre_host_p = rad_dev_alloc(pre_snap_b, RAD_MEM_HOST_PINNED);
+        REQUIRE(pre_host_p != nullptr);
+        std::memset(pre_host_p, 0xCC, (size_t)pre_snap_b);
+        REQUIRE_OK(pre_kv.checkpoint_save_to_raw(slots.data(), (int)slots.size(), pre_host_p, st));
+        REQUIRE_OK(rad_stream_sync(st));
+        std::vector<uint8_t> dec_ref((size_t)dec.snap_bytes, 0xEE);
+        slice_parcel_snapshot(dec_ref.data(), dec, pre_host_p, pre);
+        rad_dev_free(pre_host_p, RAD_MEM_HOST_PINNED);
+
+        /* P2P slab with 2 slots: fill s1 with canary 0x5A to catch any OOB overflow from s0. */
+        auto p2p = std::make_shared<P2PParcelArena>();
+        REQUIRE_OK(p2p->open({ 0, 0 }, { 256, 256 }, 1024));
+        REQUIRE_OK(p2p->open_snaps({ dec_rk_b, dec_rk_b }, 2, { st, st }));
+        const int32_t s0 = p2p->alloc_snap();
+        const int32_t s1 = p2p->alloc_snap();
+        std::vector<uint8_t> canary((size_t)dec_rk_b, 0x5A);
+        for (int r = 0; r < 2; ++r)
+            REQUIRE_OK(rad_memcpy_async(p2p->snap_at(r, s1), canary.data(), dec_rk_b, st));
+        REQUIRE_OK(rad_stream_sync(st));
+
+        REQUIRE_OK(pre_kv.checkpoint_save_to_p2p_sliced(slots.data(), (int)slots.size(), /*pre_rank=*/0,
+                                                       pre, dec, *p2p, s0, st));
+        REQUIRE_OK(rad_stream_sync(st));
+        for (int r = 0; r < 2; ++r) {
+            std::vector<uint8_t> got((size_t)dec_rk_b, 0xAA);
+            std::vector<uint8_t> got_s1((size_t)dec_rk_b, 0x00);
+            REQUIRE_OK(rad_memcpy_async(got.data(), p2p->snap_at(r, s0), dec_rk_b, st));
+            REQUIRE_OK(rad_memcpy_async(got_s1.data(), p2p->snap_at(r, s1), dec_rk_b, st));
+            REQUIRE_OK(rad_stream_sync(st));
+            CHECK_EQ(std::memcmp(got.data(), dec_ref.data() + dec.rank_ck_off[(size_t)r],
+                                 (size_t)dec_rk_b), 0);
+            CHECK_EQ(std::memcmp(got_s1.data(), canary.data(), (size_t)dec_rk_b), 0);
+        }
+        rad_stream_destroy(st);
+    }
+}
+
 TEST(parcel_general_m_to_n_heterogeneous_tp_slicing) {
     /* Verify arbitrary M -> N heterogeneous TP slicing:
      *   - TP=2 -> TP=3 (uneven 4-head split [2, 2] -> [2, 1, 1] with explicit rank_layer_off)
