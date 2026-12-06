@@ -1177,6 +1177,10 @@ extern "C" int gen_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
     else if (mode && !std::strcmp(mode, "imrope")) md = 4;
     else if (mode && !std::strcmp(mode, "axial")) md = 5;
     else if (mode && std::strcmp(mode, "neox")) return GEN_NO(RAD_E_UNSUPPORTED);
+    /* imrope over one position a row ([M], or [1, M]): its three components are that position,
+     * so it is neox on imrope's one ladder, as libref reduces it (a text-only pass through
+     * Qwen3-VL: Krea 2's, Qwen-Image's and FLUX.3's text encoders). */
+    if (md == 4 && pos && (pos->rank < 2 || pos->shape[0] == 1)) md = 0;
     /* Any head_dim in the section modes (qk_norm_rope_any_kernel); the others need multiples of 32. */
     if (rot > 0 && md < 2 && hd % 32) return GEN_NO(RAD_E_SHAPE);
     QkBlocks blk{};

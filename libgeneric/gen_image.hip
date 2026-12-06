@@ -524,24 +524,51 @@ __device__ __forceinline__ float kd_den(const KdConst& k, bool v_pred, float x, 
     return v_pred ? x * k.cskip - o * k.cout : x - k.s * o;
 }
 
-__global__ __launch_bounds__(kT) void kd_input_kernel(
+/* kd_input runs as libref visits the entries: in order, each first-step entry drawing its lane's
+ * noise, then writing its own rows of y and its pair's. Entries run as blocks at once, so where
+ * two entries' writes meet (a lane two first-step entries draw, rows an entry and the one paired
+ * to it both write) the last entry in order must win, not whichever block stored last. */
+
+/* Pass 1: a first-step entry's lane becomes its seed's stream times sqrt(1 + sigma^2), unless a
+ * later first-step entry draws the same lane. */
+__global__ __launch_bounds__(kT) void kd_init_kernel(
     const float* __restrict__ sg, const int* __restrict__ pair, const int* __restrict__ lane,
     const int* __restrict__ flags, const uint32_t* __restrict__ seed, const int* __restrict__ cu,
-    float* __restrict__ st, uint16_t* __restrict__ y, int n, int stride, int st_ld, int y_ld) {
+    float* __restrict__ st, int n, int stride, int st_ld, int n_seq) {
     const int e = blockIdx.y;
-    const int pr = pair[e];
-    if (pr == -2) return;
-    const int b0 = cu[e];
-    const int64_t len = cu[e + 1] - b0;
+    if (pair[e] == -2 || !(flags[e] & 1)) return;
+    for (int f = e + 1; f < n_seq; ++f)
+        if (pair[f] != -2 && (flags[f] & 1) && lane[f] == lane[e]) return;
+    const int64_t len = cu[e + 1] - cu[e];
     const int64_t i = (int64_t)blockIdx.x * kT + threadIdx.x;
     if (i >= len * n) return;
     const int64_t k = i / n, c = i % n;
     const float s = sg[e];
-    float* xp = st + ((size_t)lane[e] * stride + k) * st_ld + c;
-    if (flags[e] & 1) *xp = rad_philox_normal(seed_of(seed, e), (uint64_t)i) * sqrtf(1.0f + s * s);
-    const uint16_t v = f32_to_bf16(*xp * (1.0f / sqrtf(s * s + 1.0f)));
-    y[(size_t)(b0 + k) * y_ld + c] = v;
-    if (pr >= 0) y[(size_t)(cu[pr] + k) * y_ld + c] = v;
+    st[((size_t)lane[e] * stride + k) * st_ld + c] =
+        rad_philox_normal(seed_of(seed, e), (uint64_t)i) * sqrtf(1.0f + s * s);
+}
+
+/* Pass 2: entry d's rows of y hold the last writer w of {d, every e paired to d}: w's lane over
+ * sqrt(sigma_w^2 + 1). */
+__global__ __launch_bounds__(kT) void kd_input_kernel(
+    const float* __restrict__ sg, const int* __restrict__ pair, const int* __restrict__ lane,
+    const int* __restrict__ cu, const float* __restrict__ st, uint16_t* __restrict__ y, int n,
+    int stride, int st_ld, int y_ld, int n_seq) {
+    const int d = blockIdx.y;
+    int w = -1;
+    for (int e = 0; e < n_seq; ++e) {
+        const int pr = pair[e];
+        if (pr != -2 && (e == d || pr == d)) w = e;
+    }
+    if (w < 0) return;
+    const int64_t len = cu[w + 1] - cu[w];
+    if (cu[d + 1] - cu[d] < len) return;
+    const int64_t i = (int64_t)blockIdx.x * kT + threadIdx.x;
+    if (i >= len * n) return;
+    const int64_t k = i / n, c = i % n;
+    const float s = sg[w];
+    const float x = st[((size_t)lane[w] * stride + k) * st_ld + c];
+    y[(size_t)(cu[d] + k) * y_ld + c] = f32_to_bf16(x * (1.0f / sqrtf(s * s + 1.0f)));
 }
 
 __global__ __launch_bounds__(kT) void kd_step_kernel(
@@ -725,7 +752,19 @@ __global__ __launch_bounds__(kT) void gelu_quick_kernel(const T* __restrict__ x,
     for (int c = threadIdx.x; c < n; c += kT) {
         const float v = ca_ld(x, (size_t)r * x_ld + c);
         const float a = ca_rd(y, 1.702f * v);
-        const float s = ca_rd(y, 1.0f / (1.0f + expf(-a)));
+        /* LLVM 22's AMDGPU code generation miscompiles expf(-a) when `a` was just rounded to
+         * bf16 (the bf16 round trip, then the negation): at -O2 and above it returned
+         * x * sigmoid(-a) = x - gelu_quick(x) for about half the elements, on gfx908 and gfx1032
+         * alike. The IR is right (LLVM 22's IR through LLVM 23's llc is correct), so it is the
+         * backend; LLVM 23 fixes it. 0 - a dodges the fold, and gives the same value for every
+         * a, since exp(+0) == exp(-0). LLVM 19-21 are untested (they cannot read the LLVM 22
+         * device libraries), so every compiler before 23 takes the workaround. */
+#if defined(__clang_major__) && __clang_major__ < 23
+        const float na = 0.0f - a;
+#else
+        const float na = -a;
+#endif
+        const float s = ca_rd(y, 1.0f / (1.0f + expf(na)));
         ca_st(y, (int64_t)r * y_ld + c, v * s);
     }
 }
@@ -1241,10 +1280,16 @@ extern "C" int gen_rad_kd_input(const RadArgs* a, RadStream s) {
     if (sl < 0 || yl < 0) return GEN_NO(RAD_E_STRIDE);
     IMG_NEED(check_seq_scalars(n, stride, cu, seed, &n_seq, { sg, pair, lane, fl }));
     if (rs < stride) return GEN_NO(RAD_E_SHAPE);
-    return gen_emit(s, kd_input_kernel, dim3(blocks_for(stride * n), (unsigned)n_seq), dim3(kT), 0,
-                    (const float*)sg->data, (const int*)pair->data, (const int*)lane->data,
-                    (const int*)fl->data, (const uint32_t*)seed->data, (const int*)cu->data,
-                    (float*)st->data, (uint16_t*)y->data, (int)n, (int)stride, (int)sl, (int)yl);
+    const dim3 grid(blocks_for(stride * n), (unsigned)n_seq);
+    const int rc = gen_emit(s, kd_init_kernel, grid, dim3(kT), 0, (const float*)sg->data,
+                            (const int*)pair->data, (const int*)lane->data, (const int*)fl->data,
+                            (const uint32_t*)seed->data, (const int*)cu->data, (float*)st->data,
+                            (int)n, (int)stride, (int)sl, (int)n_seq);
+    if (rc != RAD_OK) return rc;
+    return gen_emit(s, kd_input_kernel, grid, dim3(kT), 0, (const float*)sg->data,
+                    (const int*)pair->data, (const int*)lane->data, (const int*)cu->data,
+                    (const float*)st->data, (uint16_t*)y->data, (int)n, (int)stride, (int)sl,
+                    (int)yl, (int)n_seq);
 }
 
 extern "C" int gen_rad_kd_step(const RadArgs* a, RadStream s) {
