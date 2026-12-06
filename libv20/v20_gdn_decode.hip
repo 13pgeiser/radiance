@@ -1823,7 +1823,6 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream stream, bool had
     const int sidx_cols = (sidx->rank >= 2) ? (int)sidx->shape[1] : 1;
     if (anc && sidx_cols < 6) return V20_NO(RAD_E_SHAPE);
     if (anc && (long long)kRuMarkOff + 1 > st_head) return V20_NO(RAD_E_SHAPE);
-    if (anc && v20_geti_or(a, "q_len", 0) > kRuTmax) return V20_NO(RAD_E_UNSUPPORTED);
 
     long long oq_pitch = 0, os_ld = 0;
     if (oq) {
@@ -1988,7 +1987,6 @@ extern "C" int v20_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream) 
     const int sidx_cols = sidx ? ((sidx->rank >= 2) ? (int)sidx->shape[1] : 1) : 1;
     if (anc && (!sidx || sidx_cols < 6)) return V20_NO(RAD_E_SHAPE);
     if (anc && (long long)kRuMarkOff + 1 > st_head) return V20_NO(RAD_E_SHAPE);
-    if (anc && v20_geti_or(a, "q_len", 0) > kRuTmax) return V20_NO(RAD_E_UNSUPPORTED);
 
     if ((oq != nullptr) != (os != nullptr)) return V20_NO(RAD_E_INVAL);
     const bool has_norm = (z != nullptr || nw != nullptr);
