@@ -12,6 +12,7 @@
  * or the least recently used one no request holds, and later ones find it there. */
 #include "engine_priv.h"
 #include "engine_hostmem.h"
+#include "lora/library.h"
 #include "lora/lora.h"
 #include "rad_plugin.h"
 
@@ -21,9 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <dirent.h>
 #include <fstream>
-#include <filesystem>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
@@ -62,62 +61,9 @@ int read_targets(const std::string& dir, std::set<std::string>* out, std::string
     return RAD_OK;
 }
 
-/* A generator's adapter name: a file stem under --lora-dir, possibly in a subdirectory, never
- * leaving it. */
-bool valid_name(const std::string& n) {
-    if (n.empty() || n.size() > 200 || n[0] == '/' || n[0] == '.') return false;
-    if (n.find("..") != std::string::npos || n.find("//") != std::string::npos) return false;
-    for (char c : n)
-        if (!(std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '/' ||
-              c == ' ' || c == '(' || c == ')' || c == '+' || c == ','))
-            return false;
-    return true;
-}
-
 bool is_file(const std::string& p) {
     struct stat sb{};
     return stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
-}
-
-/* Discovered adapters must stay inside the configured local library. */
-std::string discovered_path(const std::string& dir, const std::string& name) {
-    if (dir.empty() || !valid_name(name)) return {};
-    std::error_code ec;
-    const auto root = std::filesystem::canonical(dir, ec);
-    if (ec) return {};
-    const auto file = std::filesystem::canonical(root / (name + ".safetensors"), ec);
-    if (ec || !std::filesystem::is_regular_file(file, ec)) return {};
-    const auto relative = file.lexically_relative(root);
-    if (relative.empty() || *relative.begin() == "..") return {};
-    return file.string();
-}
-
-std::set<std::string> discovered_adapters(const std::string& directory) {
-    std::set<std::string> n;
-    if (!directory.empty()) {
-        /* Two levels: the directory and its subdirectories, as a UI's lora folder is laid out. */
-        std::vector<std::string> dirs{ "" };
-        for (size_t i = 0; i < dirs.size(); ++i) {
-            const std::string rel = dirs[i];
-            DIR* d = opendir((directory + "/" + rel).c_str());
-            if (!d) continue;
-            while (dirent* e = readdir(d)) {
-                const std::string fn = e->d_name;
-                if (fn.empty() || fn[0] == '.') continue;
-                const std::string p = rel + fn;
-                struct stat sb{};
-                if (stat((directory + "/" + p).c_str(), &sb) != 0) continue;
-                if (S_ISDIR(sb.st_mode)) { if (rel.empty()) dirs.push_back(p + "/"); continue; }
-                const size_t k = fn.size();
-                if (k > 12 && fn.compare(k - 12, 12, ".safetensors") == 0) {
-                    const std::string stem = p.substr(0, p.size() - 12);
-                    if (!discovered_path(directory, stem).empty()) n.insert(stem);
-                }
-            }
-            closedir(d);
-        }
-    }
-    return n;
 }
 
 /* '|' is excluded from adapter names and never appears in a printed strength. */
@@ -249,7 +195,7 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     if (name.empty()) { *err = "an adapter needs a name"; return RAD_E_INVAL; }
     if (lora_gen_) {
         /* A generator's adapter goes into the library; a slot takes it when a request asks. */
-        if (!valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
+        if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
         {
             std::lock_guard<std::mutex> lk2(lora_lib_mu_);
             if (lora_lib_.count(name)) { *err = "an adapter named '" + name + "' is already loaded"; return RAD_E_INVAL; }
@@ -458,7 +404,7 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
     {
         std::lock_guard<std::mutex> lk(lora_lib_mu_);
         if (unloaded_gen_adapters_.count(name) ||
-            (!lora_lib_.erase(name) && discovered_path(cfg_.lora.dir, name).empty())) {
+            (!lora_lib_.erase(name) && lora::discovered_path(cfg_.lora.dir, name).empty())) {
             *err = "no adapter named '" + name + "' is loaded";
             return RAD_E_NOTFOUND;
         }
@@ -655,7 +601,7 @@ int Engine::resolve_gen_adapter(const std::string& name, AdapterEntry* entry, st
         *entry = it->second;
         return RAD_OK;
     }
-    const std::string path = discovered_path(cfg_.lora.dir, name);
+    const std::string path = lora::discovered_path(cfg_.lora.dir, name);
     FileRevision revision;
     if (read_file_revision(path, &revision) < 0) {
         *err = "no local adapter named '" + name + "'";
@@ -685,7 +631,7 @@ int Engine::snapshot_gen_adapter(const std::string& path,
 }
 
 std::vector<std::string> Engine::gen_lora_names() const {
-    auto n = discovered_adapters(cfg_.lora.dir);
+    auto n = lora::discovered_adapters(cfg_.lora.dir);
     const std::lock_guard lock(lora_lib_mu_);
     for (const auto& [name, entry] : lora_lib_)
         if (!entry.revision) n.insert(name);
