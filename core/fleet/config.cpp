@@ -62,11 +62,13 @@ const Replaced kReplaced[] = {
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
 const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
-/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
- * (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards" };
+/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool, cards and
+ * plugin-options (read_model_keys). */
+const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards",
+                                        "plugin-options" };
 
-const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
+const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups",
+                                 "plugin-options" };
 
 template <size_t N>
 bool in(const char* const (&set)[N], const std::string& k) {
@@ -160,6 +162,7 @@ private:
     std::vector<std::string> shared_args_;              /* server flags, in file order */
     std::vector<std::string> memory_args_;              /* memory flags, in file order */
     std::map<std::string, std::string> shared_given_;   /* flag (with dashes) -> YAML path */
+    PluginOptionSettings               server_plugin_options_;   /* the top-level plugin-options: */
 
     std::string where(Node n) const {
         const ryml::Location loc = n.location(parser_);
@@ -349,6 +352,7 @@ private:
     int read_scheduler(const Item& sec, FleetConfig* out);
     int read_cards(const Item& sec, FleetConfig* out);
     int read_groups(const Item& sec, FleetConfig* out);
+    int read_plugin_options(const Item& sec, bool per_model, PluginOptionSettings* out);
     int read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>* out);
     int read_fleet_key(const Item& it, ModelEntry* e);
     /* A `models:` entry that names a `pool:` (docs/MULTIMODEL.md §8.5). */
@@ -481,6 +485,29 @@ int Reader::read_cards(const Item& sec, FleetConfig* out) {
     return RAD_OK;
 }
 
+/* `plugin-options:`, at the top level or in a model: plugin name -> option key -> a single value.
+ * Which plugins and keys exist is not known here; they are checked against the plugins' own
+ * declarations once those are loaded (plugin/options.h), so each value keeps its text and line. */
+int Reader::read_plugin_options(const Item& sec, bool per_model, PluginOptionSettings* out) {
+    std::vector<Item> plugins;
+    if (int s = children(sec.node, sec.path, &plugins); s < 0) return s;
+    for (const Item& p : plugins) {
+        std::vector<Item> keys;
+        if (!p.node.is_map())
+            return fail(p.node, p.path + " takes a mapping of option keys, as {int8-verify: auto}");
+        if (int s = children(p.node, p.path, &keys); s < 0) return s;
+        for (const Item& k : keys) {
+            PluginOptionSetting set;
+            if (int s = scalar_text(k, &set.value); s < 0) return s;
+            set.where = where(k.node);
+            set.path = k.path;
+            set.per_model = per_model;
+            (*out)[p.key][k.key] = std::move(set);
+        }
+    }
+    return RAD_OK;
+}
+
 int Reader::read_groups(const Item& sec, FleetConfig* out) {
     std::vector<Item> items;
     if (int s = children(sec.node, sec.path, &items); s < 0) return s;
@@ -523,6 +550,10 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
             if (is_defaults && k == "cards")
                 return fail(it.node, "cards under defaults would pin every model; the top-level "
                                      "cards: names the cards the fleet uses");
+            if (is_defaults && k == "plugin-options")
+                return fail(it.node, "plugin-options under defaults has no meaning; the top-level "
+                                     "plugin-options: is the server-wide level every model starts "
+                                     "from");
             continue;
         }
         std::string m = misplaced(k, "model");
@@ -595,6 +626,14 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         return RAD_OK;
     }
     if (k == "pin") return boolean(it, &e->pin);
+    if (k == "plugin-options") {
+        /* Laid over the server-wide level, option by option (build_model starts from it). */
+        PluginOptionSettings own;
+        if (int s = read_plugin_options(it, true, &own); s < 0) return s;
+        for (auto& [plugin, keys] : own)
+            for (auto& [key, set] : keys) e->cfg.plugin_options[plugin][key] = std::move(set);
+        return RAD_OK;
+    }
     if (k == "cards") {
         e->cards.clear();
         if (scalar(it.node) && str(it.node.val()) == "all") return RAD_OK;
@@ -706,6 +745,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
 /* `keys` is the defaults with the model's own keys over them. */
 int Reader::build_model(const std::string& name, Node at, const std::vector<Item>& keys, ModelEntry* e) {
     e->name = name;
+    e->cfg.plugin_options = server_plugin_options_;
     std::vector<const Item*> options;
     for (const Item& it : keys) {
         if (!in(kModelFleetKeys, it.key)) options.push_back(&it);
@@ -752,6 +792,7 @@ int Reader::build_model(const std::string& name, Node at, const std::vector<Item
         if (g != given.end() && src == "command line") src = g->second;
     }
     e->args = std::move(args);
+    cfg.plugin_options = std::move(e->cfg.plugin_options);
     e->cfg = std::move(cfg);
     return RAD_OK;
 }
@@ -774,6 +815,7 @@ int Reader::run(FleetConfig* out) {
         else if (k == "scheduler") s = read_scheduler(it, out);
         else if (k == "cards")     s = read_cards(it, out);
         else if (k == "groups")    s = read_groups(it, out);
+        else if (k == "plugin-options") s = read_plugin_options(it, false, &server_plugin_options_);
         else if (k == "defaults")  defaults = &it;
         else if (k == "models")    models = &it;
         else if (k.starts_with("x-")) continue;
@@ -1045,6 +1087,8 @@ void print_reference(FILE* to) {
         "  stuck-exit: DURATION                 a device stuck this long ends the process (60s; 0 never)\n"
         "  warm-up: true|false                  fill free VRAM, then host RAM, with models at start (true)\n"
         "  max-in-flight: N                     live concurrency cap (<= max-num-seqs; tunable via admin API)\n"
+        "\nplugin-options:                        settings the plugins declare (rad-info --plugins lists them),\n"
+        "  PLUGIN: {KEY: VALUE, ...}            server-wide; a model's own plugin-options override them\n"
         "\ndefaults:                              any model key, merged under every model\n"
         "\nmodels:\n"
         "  NAME:                                the model id requests name\n"
@@ -1056,6 +1100,7 @@ void print_reference(FILE* to) {
         "    priority: N                        higher keeps VRAM and takes flex from lower\n"
         "    pin: true|false                    never leaves VRAM\n"
         "    cards: all | [N, ...]              the cards this model may be placed on (all)\n"
+        "    plugin-options: {PLUGIN: {KEY: VALUE, ...}}  plugin settings for this model, over the server-wide ones\n"
         "    ttl: DURATION                      park after this long without requests\n"
         "    flex: true|false | {kv: {min-tokens, max-tokens, weight}, experts: {min-mib, max-mib}}\n"
         "    park: ram|disk|unload | {vram: none|statics|MIB, ram: required|allowed|never, restore: auto|full|live}\n");

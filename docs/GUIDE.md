@@ -97,6 +97,11 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey` | `false` | **Trusted LAN only.** With no API key, opens the keyless loopback-only routes (dashboard, admin, LoRA/control-vector loads, diagnostics, session deletes) to any client that can reach the port; requests with a foreign `Origin` are still refused. A startup error together with `api-key`/`api-key-env`; every start logs a `WARNING` block |
 | `live` | `false` | Live terminal status view |
 
+#### Top level
+| Key | Default | Purpose |
+|---|---|---|
+| `plugin-options` | none | Settings the plugins declare, `{plugin: {key: value}}`, server-wide; a model's own `plugin-options` override them (see [Plugin options](#plugin-options)) |
+
 #### `memory:` and `cards:`
 | Key | Default | Purpose |
 |---|---|---|
@@ -148,6 +153,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `handoff-min-tokens` | `1024` | Minimum uncached prefix length eligible for disaggregated prefill handoff |
 | `handoff-mixed-quant` | `false` | Allow pairing distinct weight quantizations of the same base model on the decode end ([`docs/DISAGG.md`](DISAGG.md)) |
 | `rope-scaling` | container | Runtime YaRN override: `yarn:FACTOR[:ORIG]` ([`docs/YARN.md`](YARN.md)) |
+| `plugin-options` | none | Plugin settings for this model, over the server-wide ones (see [Plugin options](#plugin-options)) |
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
@@ -158,6 +164,40 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
 | `debug-graph`, `debug-selection`, `debug-placement` | `false` | Print resolved graph/kernels/placement and exit |
 | `autodiagnose` | `false` | Run automated self-verification (greedy determinism, op-repeat, op-oracle vs `libref`, prefix cache) and exit ([`docs/DIAGNOSE.md`](DIAGNOSE.md)) |
+
+### Plugin options
+
+A plugin can declare settings of its own (a kernel library's experimental switch, an architecture's
+optional path); they are set in the YAML file and nowhere else, with no flags and no environment
+variables. Settings live under `plugin-options:`, keyed by plugin name and then option key, at the
+top level (server-wide) and inside a `models:` entry (that model only):
+
+```yaml
+plugin-options:                 # server-wide: every model
+  exl3i:
+    int8-verify: auto
+
+models:
+  qwen3.8-27b:
+    model: /srv/models/rad/qwen3.8-27b-exl3.rad
+    plugin-options:
+      exl3i: { int8-verify: "on" }   # this model only; other exl3i options keep the server-wide value
+```
+
+Each option resolves to the first of: the model's own value, the server-wide value, the plugin's
+declared default (a plugin may declare `auto` as a value and decide what it means). `defaults:` takes
+no `plugin-options`; the top-level one is the level every model starts from. A model gets its own
+values: two models served by one process may set one plugin differently.
+
+`rad-info --plugins` lists every plugin with its options, their type, allowed values, default and a
+line of help. `radiance --config radiance.yaml --check` reads the plugins (without opening them)
+and refuses an unknown plugin, an unknown key or a value of the wrong type, naming the file and line
+and the closest known name; it then prints each model's resolved options and where each value came
+from. The same check runs before the server starts, on `POST /admin/reload`, and when a model's
+engine starts. A change to a model's options reloads that model, like any other change to its
+keys. A plugin that is installed but declines the machine (a library for another card) is accepted by the
+check and its options are ignored with a warning when the engine starts. A file that sets no plugin
+option reads no plugin.
 
 ---
 

@@ -11,6 +11,10 @@
  *   models:     one entry per model, keyed by its id; an entry with `pool:` and no `model:` file
  *               is a virtual id that routes requests among the listed models
  *   groups:     together / exclusive co-residency rules
+ *   plugin-options:  settings the plugins declare, by plugin and key, server-wide; a model's own
+ *               `plugin-options:` overlays them option by option (plugin/options.h). Not flags: a
+ *               model's Config::plugin_options holds the merged text, checked against the plugins
+ *               later (check_plugin_options)
  *
  * Top-level keys that start with `x-` are ignored, so a file can keep anchors there and merge them
  * into models with `<<: *name`.

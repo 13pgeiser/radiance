@@ -54,6 +54,8 @@ models:
     flex: true            # allow KV pool to flex when sharing cards
     max-num-seqs: 16
     max-model-len: 131072
+    plugin-options:       # settings plugins declare (docs/GUIDE.md); over a top-level plugin-options
+      exl3i: { int8-verify: "on" }
 
   minicpm:
     model: /models/minicpm5-2b-iq8r.rad

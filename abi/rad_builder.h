@@ -49,6 +49,16 @@ typedef struct RadModelMeta {
     int         n_kv;
     const char* const* kv_key;
     const char* const* kv_val;
+
+    /* ---- appended in ABI 49 (plugin options) */
+    /* The architecture plugin's own options for this model, resolved (rad_abi.h, "plugin
+     * options"): one entry per option the plugin declares, key without a prefix, value typed as
+     * the declaration says. Read with rad_param_geti / gets / getf (rad_plugin.h). Null / 0 for a
+     * plugin that declares none and for a caller that resolves none (the tools).
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    const RadParam* options;
+    int             n_options;
 } RadModelMeta;
 
 long long   rad_meta_geti(const RadModelMeta* m, const char* key, long long dflt);

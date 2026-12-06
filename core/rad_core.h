@@ -7,6 +7,7 @@
 #pragma once
 #include "rad_internal.h"
 #include "lora/config.h"
+#include "plugin/options.h"
 
 #include <map>
 #include <memory>
@@ -1613,6 +1614,11 @@ struct Config {
      * line" or the supplying environment variable. Absent means default or resolved at startup;
      * the startup report (core/diag/diag.h) prints this beside every value. */
     std::map<std::string, std::string> given;
+
+    /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
+     * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the
+     * command-line tools, whose plugins then run on their declared defaults. */
+    PluginOptionSettings plugin_options;
 };
 
 }  /* namespace rad */

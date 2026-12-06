@@ -17,7 +17,8 @@ name. `ctest -L oot` (`tests/oot_plugins.sh`) rebuilds them out of tree against 
 same result.
 
 §1-§9 cover kernel libraries, §10 a library for a new card, §11 and §12 architectures and
-quantisers, and §13 building, installing and the search path.
+quantisers, §13 building, installing and the search path, and §14 options an operator can set on
+any kind of plugin.
 
 ---
 
@@ -535,3 +536,46 @@ matching nothing is warned about by name. Separate entries with commas or colons
 `$RADIANCE_KERNELS` follow this one rule, and an empty `$RADIANCE_KERNELS` counts as unset. A kernel library the list does not
 name is not loaded, so name every library you want, including the host library (`libavx`) and the
 reference (`libref`). With no list every library found loads, a reference library (§1) last.
+
+---
+
+## 14. Plugin options
+
+A plugin that wants a setting from the operator declares it, and the operator sets it in
+`radiance.yaml` under `plugin-options:` (docs/GUIDE.md): no flag, no environment variable, one
+visible answer per model. Any kind of plugin may; export both functions or neither:
+
+```c
+#include "rad_abi.h"
+
+static const char* const kVerify[] = { "auto", "on", "off" };
+static const RadOptionSpec kOptions[] = {
+    { "int8-verify", RAD_OPT_ENUM, "auto", kVerify, 3, "run the int8 verify pass: auto picks by model" },
+    { "block-rows",  RAD_OPT_INT,  "64",   NULL,    0, "rows per block" },
+};
+int                  rad_plugin_option_count(void) { return 2; }
+const RadOptionSpec* rad_plugin_option_at(int i)   { return i >= 0 && i < 2 ? &kOptions[i] : NULL; }
+```
+
+A key is lower case letters, digits and `-`. `type` is `RAD_OPT_BOOL` (`true`/`false`), `RAD_OPT_INT`,
+`RAD_OPT_FLOAT`, `RAD_OPT_ENUM` (`values` lists the allowed text) or `RAD_OPT_STRING`; `deflt` is the
+value as the file would spell it and must be a valid value, or the loader refuses the plugin. The
+plugin's name in the file is its `RadPluginInfo::name`. `rad-info --plugins` prints the table.
+
+Values arrive resolved (the model's, else the server-wide one, else `deflt`) and typed, for every
+declared option, so the code does not repeat the defaults:
+
+- **an architecture plugin** reads `meta->options` / `meta->n_options` in `rad_arch_probe`,
+  `rad_arch_declare` and the other hooks that take the `RadModelMeta`:
+  `rad_param_geti(meta->options, meta->n_options, "block-rows", 64)` (`rad_plugin.h`; bool is an
+  int 0 or 1, float is read with `rad_param_getf`, enum and string with `rad_param_gets`);
+- **a kernel plugin** gets them in `init`, beside the geometry, with the key prefixed by
+  `RAD_OPTION_PARAM_PREFIX`: `rad_param_gets(p, n_p, "option.int8-verify", "auto")`. An engine
+  initialises each of its kernel instances with its own model's values; keep what you read in the
+  instance, not in a global, since one process may serve two models that differ. A tool that runs
+  no model (`rad-kbench`, `rad-tune`) delivers the defaults.
+- **a quantiser plugin** may declare options (`rad-info --plugins` lists them and `--check` validates
+  them), but this ABI delivers them to no quantiser entry point yet.
+
+A setting that changes what the model computes should be an option, not an environment variable,
+and the plugin should say what it did with `auto` when it logs.

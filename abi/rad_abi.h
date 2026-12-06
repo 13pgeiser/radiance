@@ -18,8 +18,9 @@ extern "C" {
  * the number. Every kind of plugin reports it, and a plugin that does not report exactly this
  * version is refused at load with both versions printed. Each also exports the layout's fingerprint
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
- * (e.g. rad_plugin_reference) is not a change of shape: a plugin without it gets the default. */
-#define RAD_ABI_VERSION 48u
+ * (e.g. rad_plugin_reference, rad_plugin_option_count) is not a change of shape: a plugin without it
+ * gets the default. */
+#define RAD_ABI_VERSION 49u
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
 
@@ -44,6 +45,61 @@ typedef struct RadPluginInfo {
 uint32_t             rad_plugin_abi_version(void);
 uint64_t             rad_plugin_abi_layout(void);
 const RadPluginInfo* rad_plugin_info(void);
+
+/* ================================================================== plugin options */
+/* A plugin declares the settings an operator may give it in radiance.yaml (`plugin-options:`, at
+ * the top level or inside a `models:` entry, keyed by the plugin's RadPluginInfo::name). Every
+ * kind of plugin may declare them; a plugin that exports neither function below declares none and
+ * a file that configures it is refused.
+ *
+ * The core validates the file against these declarations at `--check` and at startup, and resolves
+ * each option: the model's own value, else the server-wide one, else `deflt`. A plugin that wants
+ * an automatic default declares an enum with `auto` as a value and decides what it means itself.
+ *
+ * Delivery is per model, because one process holds one copy of every plugin and may serve several
+ * models with different values:
+ *   - an architecture plugin reads its own options from RadModelMeta::options, in every hook that
+ *     takes the meta (rad_arch_probe, rad_arch_declare, rad_arch_chat_format, ...);
+ *   - a kernel plugin reads its own options in `init`, as parameters named
+ *     RAD_OPTION_PARAM_PREFIX + key beside the frozen geometry (`option.int8-verify`), once per
+ *     resolved instance, as `tp_group` arrives. Every instance of one engine sees the same values;
+ *   - every declared option is delivered, resolved to its default when the file does not name it,
+ *     so a plugin need not repeat its defaults in code; read them with rad_param_geti / gets /
+ *     getf (rad_plugin.h). A tool that runs no model (rad-kbench, rad-tune) delivers the defaults.
+ *
+ * A value is delivered typed: bool and int as RAD_P_INT (bool 0 or 1), float as RAD_P_F64, enum
+ * and string as RAD_P_STR. */
+enum {
+    RAD_OPT_BOOL   = 1,    /* true | false */
+    RAD_OPT_INT    = 2,    /* a whole number */
+    RAD_OPT_FLOAT  = 3,    /* a number */
+    RAD_OPT_ENUM   = 4,    /* one of `values` */
+    RAD_OPT_STRING = 5     /* any text */
+};
+
+typedef struct RadOptionSpec {
+    /* The YAML key: lower case letters, digits and '-', starting with a letter or digit, unique
+     * within the plugin. */
+    const char* key;
+    int         type;       /* one of RAD_OPT_* */
+    /* The value when nothing sets it, written as it would be in the file ("auto", "true", "8",
+     * "0.5"). It must be a valid value of this option: the loader refuses a plugin whose is not. */
+    const char* deflt;
+    /* RAD_OPT_ENUM: the allowed values, at least one; deflt is one of them. Null / 0 for every
+     * other type. */
+    const char* const* values;
+    int         n_values;
+    const char* help;       /* one line, printed by rad-info --plugins */
+} RadOptionSpec;
+
+/* Optional. The plugin's options, in the order rad-info prints them. Symbol names:
+ * `rad_plugin_option_count` and `rad_plugin_option_at`; a plugin exporting one exports both. The
+ * tables are read at load and copied. */
+typedef int                  (*RadPluginOptionCountFn)(void);
+typedef const RadOptionSpec* (*RadPluginOptionAtFn)(int i);
+
+/* The parameter-name prefix of a kernel plugin's options in `init`. */
+#define RAD_OPTION_PARAM_PREFIX "option."
 
 /* ================================================================== execution domain */
 /* A CPU kernel is an ordinary kernel with domain RAD_DOMAIN_HOST, resolved through the same

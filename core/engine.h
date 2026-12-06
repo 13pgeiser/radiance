@@ -462,6 +462,9 @@ private:
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,
      * selection table and kernel instances. Made by load_plugins; plugins_.registry points at it. */
     std::unique_ptr<Registry> reg_;
+    /* This model's resolved plugin options (plugin/options.h): meta_.options points into them, so
+     * they are kept as long as the engine. */
+    std::shared_ptr<const ResolvedPluginOptions> plugin_options_;
     /* The first of this engine's instance slots (RadBuildCtx::slot_base), held from load_plugins
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;

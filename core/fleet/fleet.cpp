@@ -2757,6 +2757,8 @@ std::string Fleet::reload() {
     if (fleet::load(fc_.path, &nf) != RAD_OK) return "the file does not load (see the log)";
     if (const std::string u = unsupported(nf); !u.empty())
         return "this build does not act on " + u + " yet";
+    if (check_plugin_options(nf, false) != RAD_OK)
+        return "plugin-options do not match what the plugins declare (see the log)";
     const Config& a = fc_.models.front().cfg;
     const Config& b = nf.models.front().cfg;
     if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
@@ -2830,7 +2832,8 @@ std::string Fleet::reload() {
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
-        if (m->entry.args != e.args || m->entry.cards != e.cards) {
+        if (m->entry.args != e.args || m->entry.cards != e.cards ||
+            !same_option_values(m->entry.cfg.plugin_options, e.cfg.plugin_options)) {
             if (!unload(*m, fc_.drain_timeout_ms, "its configuration changed"))
                 return "model " + m->entry.name + ": device fence prevents reconfiguration";
             RAD_INFO("model %s: reconfigured", e.name.c_str());

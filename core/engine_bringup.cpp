@@ -1096,6 +1096,32 @@ int Engine::load_plugins() {
         slot_base_ = base;
         reg_->set_tp_group(base);
     }
+    /* This model's plugin options (rad_abi.h): checked against what the loaded plugins declare
+     * (the fleet has done so from the file, before loading; an engine started on its own has not),
+     * each plugin getting its own. An architecture plugin reads them from the meta, a kernel's
+     * init from its parameters (Registry::init_instance). */
+    {
+        std::vector<PluginOptionSchema> declared;
+        for (const Plugin& pl : reg_->plugins()) declared.push_back({ pl.name, pl.options });
+        /* A plugin the file names that this machine does not load (it declined the card at open)
+         * passed the fleet's check, which reads declarations without opening anything; it has
+         * nothing here to receive its options, so they are set aside rather than refused. */
+        PluginOptionSettings mine;
+        for (const auto& [plugin, keys] : cfg_.plugin_options) {
+            if (reg_->plugin(plugin)) mine[plugin] = keys;
+            else RAD_WARN("plugin-options for '%s' are not applied: that plugin is not loaded here",
+                          plugin.c_str());
+        }
+        auto resolved = std::make_shared<ResolvedPluginOptions>();
+        RAD_TRY(resolve_plugin_options(declared, mine, resolved.get()));
+        for (const std::string& l : describe_plugin_options(*resolved))
+            RAD_INFO("plugin options: %s", l.c_str());
+        reg_->set_plugin_options(resolved);
+        plugin_options_ = resolved;
+        const Geometry* own = resolved->params(plugins_.arch_plugin);
+        meta_.options   = own ? own->params() : nullptr;
+        meta_.n_options = own ? own->n_params() : 0;
+    }
     /* Whether this engine serves bounded all-reduce scratch is the model's answer, not a key: the
      * block that builds the rows knows whether its pool is worth bounding
      * (RadArchProbe::ar_slots_bounded), and a model that says nothing - every model whose rows have

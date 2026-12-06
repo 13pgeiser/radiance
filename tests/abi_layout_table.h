@@ -1,4 +1,4 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 48 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 49 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
@@ -580,7 +580,7 @@
 { "RadLayout", "shape", 16, 48 },
 { "RadLayout", "align", 64, 8 },
 { "RadLayout", "bytes", 72, 8 },
-{ "RadModelMeta", "", 0, 144 },
+{ "RadModelMeta", "", 0, 160 },
 { "RadModelMeta", "arch_id", 0, 8 },
 { "RadModelMeta", "name", 8, 8 },
 { "RadModelMeta", "quant", 16, 8 },
@@ -601,6 +601,8 @@
 { "RadModelMeta", "n_kv", 124, 4 },
 { "RadModelMeta", "kv_key", 128, 8 },
 { "RadModelMeta", "kv_val", 136, 8 },
+{ "RadModelMeta", "options", 144, 8 },
+{ "RadModelMeta", "n_options", 152, 4 },
 { "RadNameMap", "", 0, 184 },
 { "RadNameMap", "declared", 0, 8 },
 { "RadNameMap", "mode", 8, 4 },
@@ -637,6 +639,13 @@
 { "RadOperandSpec", "name", 0, 8 },
 { "RadOperandSpec", "role", 8, 4 },
 { "RadOperandSpec", "optional", 12, 4 },
+{ "RadOptionSpec", "", 0, 48 },
+{ "RadOptionSpec", "key", 0, 8 },
+{ "RadOptionSpec", "type", 8, 4 },
+{ "RadOptionSpec", "deflt", 16, 8 },
+{ "RadOptionSpec", "values", 24, 8 },
+{ "RadOptionSpec", "n_values", 32, 4 },
+{ "RadOptionSpec", "help", 40, 8 },
 { "RadParam", "", 0, 48 },
 { "RadParam", "key", 0, 8 },
 { "RadParam", "kind", 8, 4 },
