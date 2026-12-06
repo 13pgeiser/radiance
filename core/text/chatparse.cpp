@@ -479,10 +479,10 @@ public:
         std::string_view v(buf_);
         if (!head_) {
             if (lead_) v = strip_leading_newline(v);
-            if (trail_) v = strip_trailing_newline(v);
+            if (trail_ && !partial) v = strip_trailing_newline(v);
             if (cdata_) unwrap_cdata(v, partial);
         } else {
-            if (trail_) v = strip_trailing_newline(v);
+            if (trail_ && !partial) v = strip_trailing_newline(v);
             if (opened_) strip_cdata_close(v, partial);
         }
         emit(v.data(), v.size(), out);
@@ -740,7 +740,7 @@ struct ReplyFormat::Impl {
      * call end: a text value's suffix closes the value only where what follows fits the call
      * (St::ValClose), so a value may hold its own suffix. */
     bool look_close = false;
-    Dfa think, think_breaks, text, arg_name, value, junk, arg_name_loose, value_loose;
+    Dfa think, think_breaks, text, arg_name, value, junk, arg_name_loose, value_loose, cdata_end;
     size_t longest = 0;       /* the longest delimiter */
 
     /* Object family. `object`: a call's arguments are one object. `ns_object`: the object's own
@@ -893,6 +893,7 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         }
         m.value.build({ f.arg_value_suffix });
         m.value_loose.build({ m.value_core });
+        m.cdata_end.build({ std::string(kCdClose) });
         split_ws(f.call_close, &m.cc_core, &trail);
         auto apart = [](const std::string& a, const std::string& b) {
             return a.find(b) == std::string::npos && b.find(a) == std::string::npos;
@@ -1326,6 +1327,8 @@ enum class St : uint8_t {
     Body,         /* inside a call: whitespace, then an argument or the call's end */
     BodyLit,      /* arg_prefix or call_end */
     ArgName,      /* an argument name, to its end */
+    ValStart,
+    ValCdata,
     ValText,      /* a string (or raw) value, to arg_value_suffix */
     ValClose,     /* after that suffix: does the call go on, or was it the value's text? */
     ValJson,      /* a JSON-typed value */
@@ -2359,7 +2362,10 @@ struct ReplyStream::Impl {
     }
 
     void begin_value_out(ValueOut::Mode m, bool json = false) {
-        val.begin(m, cdata(), lead_newline(), F.f.value_newlines, scratch, json);
+        const std::string& suffix = value_suffix();
+        const bool trailing = F.f.value_newlines &&
+            (suffix.empty() || (suffix.front() != '\n' && suffix.compare(0, 2, "\r\n") != 0));
+        val.begin(m, cdata(), lead_newline(), trailing, scratch, json);
     }
 
     void start_text_value(ValueOut::Mode m) {
@@ -2368,7 +2374,8 @@ struct ReplyStream::Impl {
         flush_scratch();
         ds = 0;
         hold.clear();
-        st = St::ValText;
+        lhold.clear();
+        st = cdata() && F.f.value_newlines ? St::ValStart : St::ValText;
     }
 
     /* A text value is complete: its ends are trimmed and the string closed. */
@@ -2793,6 +2800,39 @@ struct ReplyStream::Impl {
             json_tag = hit == 1;
             if (name_lt) { end_loose_call_at_arg(hit >= 0); return p; }
             if (hit >= 0) { name += name_end(); begin_value(); }
+            return p;
+
+        case St::ValStart: {
+            lhold.push_back(*p);
+            std::string_view candidate(lhold);
+            if (lead_newline()) {
+                if (candidate == "\r") return p + 1;
+                candidate = strip_leading_newline(candidate);
+            }
+            if (candidate.size() <= kCdOpen.size() &&
+                kCdOpen.compare(0, candidate.size(), candidate) == 0) {
+                if (candidate.size() == kCdOpen.size()) {
+                    val.add(lhold.data(), lhold.size(), scratch);
+                    lhold.clear();
+                    st = St::ValCdata;
+                }
+            } else {
+                st = St::ValText;
+                refeed.append(lhold);
+                lhold.clear();
+            }
+            return p + 1;
+        }
+
+        case St::ValCdata:
+            p = scan(F.cdata_end, p, e, &hit, [this](const char* bytes, size_t count) {
+                val.add(bytes, count, scratch);
+                flush_scratch();
+            });
+            if (hit >= 0) {
+                val.add(kCdClose.data(), kCdClose.size(), scratch);
+                st = St::ValText;
+            }
             return p;
 
         case St::ValText:
@@ -3760,6 +3800,17 @@ struct ReplyStream::Impl {
         }
         case St::ArgName:
             finish_arg_name();
+            break;
+        case St::ValStart:
+            val.add(lhold.data(), lhold.size(), scratch);
+            lhold.clear();
+            val.finish(true, scratch);
+            flush_scratch();
+            break;
+        case St::ValCdata:
+            val.add(hold.data(), hold.size(), scratch);
+            val.finish(true, scratch);
+            flush_scratch();
             break;
         case St::ValText:
             /* A partly-matched suffix at the end means the value itself was complete. */

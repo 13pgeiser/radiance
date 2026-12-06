@@ -1098,7 +1098,16 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             if (!choices.empty() && f.object_args()) {
                 add_object_rules(b, f);
             } else if (!choices.empty()) {
-                b.add_rule("until-suffix", until_pattern({ f.arg_value_suffix }));
+                std::string value = until_pattern({ f.arg_value_suffix });
+                if (f.string_value == ChatValue::Cdata && f.value_newlines) {
+                    const bool separator = f.value_newlines &&
+                        f.arg_value_suffix.front() != '\n' &&
+                        f.arg_value_suffix.compare(0, 2, "\r\n") != 0;
+                    value = "(\"<![CDATA[\" " + until_pattern({ "]]>" }) +
+                            " \"]]>\"" + (separator ? " (\"\\r\\n\" | \"\\n\")?" : "") +
+                            ") | (" + value + ")";
+                }
+                b.add_rule("until-suffix", value);
                 /* A text value may hold its own suffix: a file written through a tool can quote
                  * the format (a chat template, a parser's tests, XML with the same tag). The
                  * grammar admits both readings of each suffix, so the model is never steered out

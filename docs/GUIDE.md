@@ -216,6 +216,46 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 ]}
 ```
 
+**Exact text in tagged tool arguments:**
+
+The Qwen4 fixes retain the native template and raw string convention; they do
+not automatically wrap arguments, inject instructions, or change Pi's tools.
+They preserve unambiguous content, including newlines in unfinished values and
+values whose separator was already consumed by the delimiter. They do not infer
+missing newlines or reinterpret ambiguous complete call markup inside raw text.
+JSON-typed arguments such as an edit array already delimit their strings with
+JSON quoting; embedded tool tags inside those strings must remain content.
+
+If a Qwen-style reply uses the existing optional `<![CDATA[...]]>` wrapper,
+the parser treats tags inside that section as text and preserves newlines
+before `]]>`. This is supported, not required. Constrained decoding
+admits this form with either setting of `parallel_tool_calls`. For example, this
+argument carries `hello` followed by one newline:
+
+```xml
+<parameter=content>
+<![CDATA[hello
+]]>
+</parameter>
+```
+
+The section ends at the first `]]>`; do not use this form for a value containing
+that sequence. Raw values still follow the template's separator convention: a
+newline immediately before `</parameter>` is formatting, so the model must emit
+an additional newline to represent one in the value. An ambiguous raw closing
+tag cannot be recovered reliably by the parser. This does not correct a model
+that fails to emit the requested content.
+
+Run `python3 scripts/probe_tool_calls.py --base-url http://HOST:PORT --model MODEL`
+to check exact argument values in streamed and non-streamed responses. The probe
+uses curl, records requests and responses in `/tmp/radiance-tool-probe.json`, and
+never executes returned tools. A failed exact-value comparison can originate in
+generation or parsing; compare raw model output before assigning the cause.
+Add `--raw` to record a separate unconstrained completion using the server's
+own tokenized chat prompt. This is a diagnostic comparison, not a replay of the
+same generation: chat tool-choice constraints and completion stopping behavior
+can differ. The report includes the rendered prompt and raw completion.
+
 **Image generation:**
 ```sh
 curl -s localhost:8000/v1/images/generations -H 'Content-Type: application/json' \
