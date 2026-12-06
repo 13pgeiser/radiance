@@ -731,12 +731,16 @@ extern "C" int rad_plugin_open(void)
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) continue;
-        char key[64];
-        unsigned long long v = 0;
-        while (std::fscanf(f, "%63s %llu", key, &v) == 2)
-            if (!std::strcmp(key, "gfx_target_version") && v == 90008ull)
-                gfx908 = true;
+        char line[128];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long v = 0;
+            if (std::sscanf(line, "gfx_target_version %llu", &v) == 1) {
+                if (v == 90008ull) gfx908 = true;
+                break;
+            }
+        }
         std::fclose(f);
+        if (gfx908) break;
     }
     closedir(d);
     return gfx908 ? RAD_OK : RAD_E_UNSUPPORTED;

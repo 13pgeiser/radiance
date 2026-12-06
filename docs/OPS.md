@@ -26,7 +26,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `rmsnorm_add` | `M`(range) `n` `eps`:f64 `dtype` `wadd`:f64/opt | `x`, `residual`, `w`w → `y`, `residual_out` |
 | `hc_enter` | `M`(range) `n` `hc` `dtype` | `x` → `h` |
 | `mhc_pre` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x`, `post`, `comb` |
-| `mhc_pre_rmsnorm_had_quant_i8g` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `norm_eps`:f64/opt `group` `wadd`:f64 `dtype` | `h`, `fn`w, `scale`w, `base`w, `gain`w → `x`, `post`, `comb`, `q`, `q_scale`, `out_bf16`? |
+| `mhc_pre_rmsnorm_had_quant_i8g` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `norm_eps`:f64/opt `group` `wadd`:f64 `dtype` | `h`, `fn`w, `scale`w, `base`w, `gain`w → `x` (scratch for projection partials; not populated with collapsed `x`), `post`, `comb`, `q`, `q_scale`, `out_bf16`? |
 | `mhc_pre_partial` | `M`(range) `n` `hc` `chunk` `first` `chunks` `dtype` | `h`, `fn`w → `part` |
 | `mhc_pre_finish` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `chunk` `eps_outside`/opt `dtype` | `part`, `h`, `scale`w, `base`w → `x`, `post`, `comb` |
 | `mhc_post` | `M`(range) `n` `hc` `dtype` | `x`, `h`, `post`, `comb` → `out` |

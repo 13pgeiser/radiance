@@ -423,7 +423,7 @@ extern "C" int cdna_rad_gated_quant_fp8(const RadArgs* a, RadStream stream)
     if (act_s && *act_s) {
         if      (!std::strcmp(act_s, "silu"))    act = 0;
         else if (!std::strcmp(act_s, "sigmoid")) act = 1;
-        else return CDNA_NO(RAD_E_INVAL);
+        else return CDNA_NO(RAD_E_UNSUPPORTED);
     }
 
     const long long n     = cdna_geti_or(a, "n", cdna_dim(Q, (int)Q->rank - 1));
@@ -502,12 +502,15 @@ extern "C" int cdna_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_DTYPE);
     if (Out && Out->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
 
+    if (cdna_getf_or(a, "gate_cap", 0.0) != 0.0 || cdna_getf_or(a, "up_cap", 0.0) != 0.0)
+        return CDNA_NO(RAD_E_UNSUPPORTED);
+
     const char* act_s = cdna_gets(a, "act");
     int act = 0;
     if (act_s && *act_s) {
         if      (!std::strcmp(act_s, "silu"))    act = 0;
         else if (!std::strcmp(act_s, "sigmoid")) act = 1;
-        else return CDNA_NO(RAD_E_INVAL);
+        else return CDNA_NO(RAD_E_UNSUPPORTED);
     }
 
     const long long n     = cdna_geti_or(a, "n", cdna_dim(Q, (int)Q->rank - 1));

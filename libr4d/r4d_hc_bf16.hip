@@ -1436,8 +1436,10 @@ __device__ __forceinline__ void hc_role_wait(unsigned int* __restrict__ sync, un
     }
     __syncthreads();
     /* Every wave, not only thread 0's: a workgroup's waves can sit on both CUs of a WGP, each
-     * with its own vector cache, and `d` must be read past it. */
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+     * with its own vector cache, and `d` must be read past it. Invalidate the scalar data cache
+     * as well: at RG == 1, Role-B's `scalein[r * kHcMax + c]` load is wave-uniform and eligible
+     * for `s_load_b32`, which would otherwise read stale scratch from an earlier layer. */
+    r4d_chain_acquire(true);
 }
 
 /* ============================================================== hc_read, kernels B and B2 as one
@@ -5481,9 +5483,10 @@ static inline long long hc_part_bytes(long long M, long long lr, long long HN) {
         const long long b   = ks * M * ncol * 4;
         if (b > worst) worst = b;
     }
-    /* Ensure decode form G/S partials fit when M <= 16. */
-    const long long hcg_nt = (lr + kHcGTile - 1) / kHcGTile;
-    const long long hcg_b  = (hcg_nt + 1) * (long long)kHcMax * (M < 16 ? M : 16) * kHcGTile * 4;
+    /* Ensure decode form G (1..8) and form S (9..16, hcg_rg = 16) partials fit. */
+    const long long hcg_nt   = (lr + kHcGTile - 1) / kHcGTile;
+    const long long hcg_rows = (M > 8) ? 16 : M;
+    const long long hcg_b    = (hcg_nt + 1) * (long long)kHcMax * hcg_rows * kHcGTile * 4;
     if (hcg_b > worst) worst = hcg_b;
     return worst;
 }
