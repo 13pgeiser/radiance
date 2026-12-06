@@ -1126,7 +1126,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.slot_base  = slot_base_;
     bc.world_size = cfg_.tp;
     bc.max_tok    = max_tok;
-    bc.max_seqs   = cfg_.max_seqs;
+    bc.max_seqs   = cfg_.effective_slot_seqs();
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
     bc.draft_head_off = cfg_.spec_ngram > 0 ? 1 : 0;
@@ -2104,7 +2104,7 @@ void Engine::probe_arena_levels() {
         return;
     }
     int64_t lo = 1;
-    const int64_t rows_min = cfg_.max_seqs * (1 + std::max(cfg_.n_spec, 0));
+    const int64_t rows_min = cfg_.effective_slot_seqs() * (1 + std::max(cfg_.n_spec, 0));
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
     std::vector<int64_t> want;

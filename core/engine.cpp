@@ -1021,7 +1021,7 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
             return RAD_E_INVAL;
         }
     }
-    sc.max_seqs      = cfg_.max_seqs;
+    sc.max_seqs      = cfg_.effective_slot_seqs();
     sc.max_spec      = cfg_.n_spec;
     /* The real step bound, not the sizing declare's level: the sampler's planes must be the same
      * buffers in every declare of the program (plan_level compares them), and a step can sample
@@ -1041,9 +1041,9 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     RadBufDecl d{};
     d.dtype    = RAD_I32;
     d.rank     = 1;
-    d.shape[0] = cfg_.max_seqs * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
+    d.shape[0] = cfg_.effective_slot_seqs() * (cfg_.n_spec > 0 ? cfg_.n_spec + 1 : 1);
     if (cfg_.max_tok > 0)
-        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, cfg_.max_seqs));
+        d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, cfg_.effective_slot_seqs()));
     d.kind     = RAD_BUF_PERSIST;
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
     return tok ? RAD_OK : RAD_E_STATE;
@@ -3468,8 +3468,15 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         img_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
-    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    } else {
+        /* Decouple lightweight decode slot ceiling (--max-ttc-seqs) from the conservative
+         * KV reservation ceiling (--max-num-seqs): TTC branches share the prompt's KV pages
+         * via copy-on-write prefix caching, so the scheduler may hold more active decode slots
+         * than full independent context reservations. */
+        Config sched_cfg = cfg_;
+        sched_cfg.max_seqs = cfg_.effective_slot_seqs();
+        RAD_TRY(sched_.init(ranks_[0]->program, sched_cfg, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
@@ -3505,7 +3512,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
     loop_status_.store(RAD_OK, std::memory_order_release);
-    done_.reserve((size_t)cfg_.max_seqs);
+    done_.reserve((size_t)cfg_.effective_slot_seqs());
 
     rank_threads_.clear();
     producers_stopped_.store(false, std::memory_order_release);
@@ -5599,7 +5606,9 @@ int Engine::run_server() {
     o.local_hosts = cfg_.allow_hosts;
     o.keyless_remote_access = cfg_.keyless_remote_access;
     o.trusted_proxies = cfg_.trusted_proxies;
-    o.max_seqs = cfg_.max_seqs;
+    o.max_seqs     = cfg_.effective_slot_seqs();
+    o.max_ttc_seqs = cfg_.effective_max_ttc_seqs();
+    o.ttc          = cfg_.ttc;
     /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
      * floor of 8 keeps a small batch from refusing what it would queue. */
     o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
