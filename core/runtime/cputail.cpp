@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <x86intrin.h>   /* _mm_monitorx / _mm_mwaitx: clang declares them here, not in immintrin.h */
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
