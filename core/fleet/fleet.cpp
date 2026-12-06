@@ -651,6 +651,9 @@ private:
         int64_t            load_timeout_ms = 0;
     };
     const OperatorView op_;
+    /* Startup-immutable (reload refuses card-headroom-mib changes), read locklessly from engines
+     * and background threads so `fc_ = std::move(nf)` in reload() cannot race on it. */
+    const std::map<int, int64_t> card_headroom_mib_;
     mutable std::mutex view_mu_;
     View               view_;
     View   view() const { std::lock_guard<std::mutex> lk(view_mu_); return view_; }
@@ -694,6 +697,7 @@ Fleet::Fleet(FleetConfig fc)
     : fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
            fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
+      card_headroom_mib_(fc_.card_headroom_mib),
       front_(transport_options(fc_), fc_.keepalive_ms) {
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
@@ -798,8 +802,8 @@ static int64_t fleet_mem_total_bytes() {
  * headroom every card keeps (or 1/8 of system RAM on integrated GPUs, matching single-engine
  * vram_budget's host reserve on unified memory). */
 int64_t Fleet::headroom_on(int card) const {
-    const auto it = fc_.card_headroom_mib.find(card);
-    if (it != fc_.card_headroom_mib.end()) return it->second * kMiB;
+    const auto it = card_headroom_mib_.find(card);
+    if (it != card_headroom_mib_.end()) return it->second * kMiB;
     int64_t h = headroom_;
     if (dev_integrated(card)) {
         const int64_t mem = fleet_mem_total_bytes();
@@ -872,10 +876,17 @@ std::vector<Resident> Fleet::residents(const Model* except) {
     for (const Group& g : fc_.groups) {
         if (g.kind != Group::Kind::Together) continue;
         std::vector<size_t> at;
-        for (size_t i = 0; i < v.size(); ++i)
-            if (std::find(g.members.begin(), g.members.end(), models_[v[i].id]->entry.name) !=
-                g.members.end())
-                at.push_back(i);
+        for (size_t i = 0; i < v.size(); ++i) {
+            bool match = false;
+            for (size_t id : unit_ids(v[i])) {
+                if (std::find(g.members.begin(), g.members.end(), models_[id]->entry.name) !=
+                    g.members.end()) {
+                    match = true;
+                    break;
+                }
+            }
+            if (match) at.push_back(i);
+        }
         if (at.size() < 2) continue;
         Resident u = v[at[0]];
         u.members.clear();
@@ -890,6 +901,7 @@ std::vector<Resident> Fleet::residents(const Model* except) {
             u.priority = std::max(u.priority, r.priority);
             u.pin = u.pin || r.pin;
             u.busy = u.busy || r.busy;
+            u.keep = u.keep || r.keep;
             u.parked = u.parked && r.parked;
             u.idle_s = std::min(u.idle_s, r.idle_s);
             if (i != at[0]) u.restore_s += r.restore_s;
@@ -2290,7 +2302,7 @@ void Fleet::load_op(Model& m) {
     const auto t0 = std::chrono::steady_clock::now();
     front_.loading(name);
     Config cfg = m.entry.cfg;
-    cfg.card_headroom_mib = fc_.card_headroom_mib;
+    cfg.card_headroom_mib = card_headroom_mib_;
     if (cfg.proceed_incompatible) Engine::print_unsupported_banner();
     if (!resolve_hf_model(cfg)) {
         fail(m, "its repository could not be fetched (see the log)");

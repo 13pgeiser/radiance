@@ -2636,4 +2636,39 @@ TEST(interleaved_tape_play_and_live_copies_stay_ordered_past_ring_laps) {
     CHECK_EQ(bad, 0);
 }
 
+TEST(rad_memset_async_rejects_negative_bytes) {
+    Stream st;
+    REQUIRE(st.s);
+    DevBuf<uint8_t> dst(256, RAD_MEM_DEVICE);
+    REQUIRE(dst);
+    CHECK_EQ(rad_memset_async(dst, 0x55, -16, st.s), RAD_E_INVAL);
+    CHECK_EQ(rad_memset_async(dst, 0x55, -1, st.s), RAD_E_INVAL);
+    CHECK_OK(rad_memset_async(dst, 0x55, 0, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+}
+
+TEST(event_sync_concurrent_with_rerecord_never_hangs) {
+    Stream st;
+    REQUIRE(st.s);
+    DevBuf<uint8_t> dst(4096, RAD_MEM_DEVICE);
+    REQUIRE(dst);
+    RadEvent ev = nullptr;
+    REQUIRE_EQ(rad_event_create(&ev), RAD_OK);
+    std::atomic<bool> stop{ false };
+    std::thread syncer([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)rad_event_sync(ev);
+        }
+    });
+    for (int i = 0; i < 200; ++i) {
+        CHECK_OK(rad_memset_async(dst, i & 0xff, 4096, st.s));
+        CHECK_OK(rad_event_record(ev, st.s));
+        if ((i & 7) == 7) CHECK_OK(rad_event_sync(ev));
+    }
+    CHECK_OK(rad_stream_sync(st.s));
+    stop.store(true, std::memory_order_release);
+    syncer.join();
+    rad_event_destroy(ev);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

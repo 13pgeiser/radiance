@@ -630,8 +630,13 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 Job& j = *disk[k];
                 const int64_t n = j.p.pg->len(j.p.i);
                 if (j.patch) {
+                    std::string path;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        path = j.p.pg->file;
+                    }
                     for (const auto& [o, m] : j.runs)
-                        if (file_io(j.p.pg->file, true, (char*)j.buf + o, j.p.pg->off(j.p.i) + o, m) < 0)
+                        if (file_io(path, true, (char*)j.buf + o, j.p.pg->off(j.p.i) + o, m) < 0)
                             err.store(RAD_E_IO);
                     continue;
                 }
@@ -644,11 +649,13 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                         continue;
                     }
                 }
-                if (j.p.pg->file.empty()) {
+                std::string path;
+                {
                     std::lock_guard<std::mutex> lk(g_mu);
                     if (j.p.pg->file.empty()) j.p.pg->file = new_file(req.dir);
+                    path = j.p.pg->file;
                 }
-                if (file_io(j.p.pg->file, true, j.buf, j.p.pg->off(j.p.i), n) < 0)
+                if (file_io(path, true, j.buf, j.p.pg->off(j.p.i), n) < 0)
                     err.store(RAD_E_IO);
             }
             scratch_give(want, kChunk);
@@ -1221,14 +1228,21 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
         if (!s) return RAD_E_DEVICE;
         return rad_memcpy_async(p.pg->shadow + p.pg->off(p.i), p.base + p.pg->off(p.i), p.pg->len(p.i), s);
     };
-    for (const Pick& p : picks)
+    bool any_copy = false;
+    for (const Pick& p : picks) {
         if ((rc = copy(p)) < 0) break;
-    if (rc >= 0) rc = st.sync_all();
+        any_copy = true;
+    }
+    if (any_copy) {
+        if (st.sync_all() < 0)
+            fatal("parking: promote copy streams did not drain; refusing to unmap destinations");
+    }
     if (rc < 0) { unmap_rest(0); return rc; }
     int64_t moved = 0;
     size_t swapped = 0;
     const int qrc = quiet([&]() -> int {
         bool again = false;
+        int cr = RAD_OK;
         for (const Pick& p : picks) {
             bool stale;
             {
@@ -1236,12 +1250,15 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
                 stale = p.pg->ch[p.i].gen != p.gen;
             }
             if (stale) {
-                if (const int r = copy(p); r < 0) return r;
+                if (const int r = copy(p); r < 0) { cr = r; break; }
                 again = true;
             }
         }
-        if (again)
-            if (const int r = st.sync_all(); r < 0) return r;
+        if (again) {
+            if (st.sync_all() < 0)
+                fatal("parking: promote recopy streams did not drain; refusing to unmap destinations");
+        }
+        if (cr < 0) return cr;
         for (; swapped < picks.size(); ++swapped) {
             const Pick& p = picks[swapped];
             rad_dev_set(p.pg->device);
