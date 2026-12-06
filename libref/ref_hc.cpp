@@ -256,6 +256,39 @@ int ref_hc_write(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ hc_write_read */
+/* The previous connection's write fused in front of this read: h[s] += inj_prev[s] * x (x holding the
+ * previous block's output on entry), then hc_read of the updated h. Operand 11 is inj_prev; the rest
+ * are hc_read's. The oracle is the unfused pair, in order. */
+int ref_hc_write_read(const RadArgs* a, RadStream s) {
+    if (a->n_t < 12 || !rad_arg_in(a, 0) || !rad_arg_in(a, 5) || !rad_arg_in(a, 11)) return RAD_E_INVAL;
+    const RadTensor* h   = &a->t[0];
+    const RadTensor* y   = &a->t[5];
+    const RadTensor* inj = &a->t[11];
+    if (a->n_t > 6 && a->t[6].data && a->t[6].data == inj->data) return RAD_E_INVAL;
+
+    const int64_t n  = p_int(a, "n", 0);
+    const int64_t hc = p_int(a, "hc", 0);
+    if (n <= 0 || hc <= 1) return RAD_E_SHAPE;
+    const int64_t hn = hc * n;
+    const int64_t rows = numel(h) / hn;
+    if (rows <= 0 || numel(y) < rows * n || numel(inj) < rows * hc) return RAD_E_SHAPE;
+
+    REF_PAR_FOR(rows * hn)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
+        const int64_t ys = laststride(y), hs = laststride(h), is = laststride(inj);
+        for (int64_t c = 0; c < hc; ++c) {
+            const float gain = ldt(inj, ib + c * is);
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t j = hb + (c * n + i) * hs;
+                stt(h, j, ldt(h, j) + gain * ldt(y, yb + i * ys));
+            }
+        }
+    }
+    return ref_hc_read(a, s);
+}
+
 /* ------------------------------------------------------------------ hc_project */
 /* The control vector's projection: h[row, s*n + i] -= scale * (h . v) * v, for each of the hc
  * streams s, on the rows whose `on` flag is 1.

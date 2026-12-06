@@ -2458,7 +2458,7 @@ TEST(op_vocabulary) {
         "gelu_umt5",
         "attn_dense_ref",
 
-        "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
+        "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_write_read", "hc_project",
         "mtp_enter",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
@@ -9706,6 +9706,48 @@ TEST(hc_write_adds_into_the_unnormed_stream) {
     for (int i = 0; i < 8; ++i) CHECK_EQ(h.at(i), want[i]);
 }
 
+/* hc_write_read is hc_write then hc_read: the same h' (written back) and the same read outputs, and
+ * it refuses the previous gains when they are this read's own. */
+TEST(hc_write_read_is_the_write_then_the_read) {
+    const HcCase c;
+    const int64_t hn = c.hc * c.n;
+    std::vector<float> y, g;
+    for (int64_t i = 0; i < c.rows * c.n; ++i) y.push_back(0.125f * (float)((i * 7) % 11) - 0.5f);
+    for (int64_t i = 0; i < c.rows * c.hc; ++i) g.push_back(0.25f + 0.5f * (float)(i % 3));
+    T w(RAD_F32, {hn}); w.f(c.w);
+    T dn(RAD_F32, {c.lr, hn}); dn.f(c.down);
+    T up(RAD_F32, {hn, c.lr}); up.f(c.up);
+    T iw(RAD_F32, {c.hc, hn}); iw.f(c.injw);
+    /* The pair. */
+    T h1(RAD_F32, {c.rows, hn}); h1.f(c.h);
+    T y1(RAD_F32, {c.rows, c.n}); y1.f(y);
+    T g1(RAD_F32, {c.rows, c.hc}); g1.f(g);
+    T inj1(RAD_F32, {c.rows, c.hc});
+    A wa; wa.t(y1).t(g1).t(h1).i("M", c.rows).i("n", c.n).i("hc", c.hc).s("dtype", "f32");
+    CHECK_OK(run("hc_write", wa));
+    A ra; ra.t(h1).t(w).t(dn).t(up).t(iw).t(y1).t(inj1).tnull().tnull().tnull().tnull()
+           .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+           .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK_OK(run("hc_read", ra));
+    /* The fused op over the same inputs. */
+    T h2(RAD_F32, {c.rows, hn}); h2.f(c.h);
+    T y2(RAD_F32, {c.rows, c.n}); y2.f(y);
+    T g2(RAD_F32, {c.rows, c.hc}); g2.f(g);
+    T inj2(RAD_F32, {c.rows, c.hc});
+    A fa; fa.t(h2).t(w).t(dn).t(up).t(iw).t(y2).t(inj2).tnull().tnull().tnull().tnull().t(g2)
+           .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+           .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK_OK(run("hc_write_read", fa));
+    for (int64_t i = 0; i < c.rows * hn; ++i) CHECK_EQ(h2.at(i), h1.at(i));
+    for (int64_t i = 0; i < c.rows * c.n; ++i) CHECK_EQ(y2.at(i), y1.at(i));
+    for (int64_t i = 0; i < c.rows * c.hc; ++i) CHECK_EQ(inj2.at(i), inj1.at(i));
+    /* inj_prev aliasing this read's own gains is refused. */
+    A bad; bad.t(h2).t(w).t(dn).t(up).t(iw).t(y2).t(inj2).tnull().tnull().tnull().tnull().t(inj2)
+              .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+              .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK(run("hc_write_read", bad) != RAD_OK);
+}
+
 /* hc_project removes each stream's component along the layer's unit direction, and leaves a row
  * whose switch is 0 untouched. The second half is the property the feature leans on: a request that
  * did not ask for the vector computes exactly what it computes with no vector loaded. */
@@ -13662,6 +13704,8 @@ std::vector<Geo> geometries() {
         G("hc_read", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("lowrank", 2).d("eps", 1e-6)
                              .s("dtype", "f32").i("group", 4).i("rotate", 1)),
         G("hc_write", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).s("dtype", "f32")),
+        G("hc_write_read", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("lowrank", 2).d("eps", 1e-6)
+                                   .s("dtype", "f32").i("group", 4).i("rotate", 1)),
         G("hc_project", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("scale", 1.0).s("dtype", "f32")),
         G("mtp_enter", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
         G("grid_embed", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),

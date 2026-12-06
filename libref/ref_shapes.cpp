@@ -365,6 +365,16 @@ SHAPE_FN(hc_read) {
     return o.finish("hc_read", operand, out);
 }
 
+/* hc_read's eleven operands and the previous write's gains, drawn in (0, 1) as a gate output is. */
+SHAPE_FN(hc_write_read) {
+    if (operand == 11) {
+        const int64_t M = G("M"), hc = G("hc");
+        return Opd().skip(11).t_fill(act_dt(p, n_p), { M, hc }, (uint32_t)RAD_FILL_SIGMOID, 0)
+            .finish("hc_write_read", operand, out);
+    }
+    return ref_hc_read_shape(p, n_p, operand, out);
+}
+
 SHAPE_FN(hc_enter) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M  = G("M"), n = G("n"), hc = G("hc");
