@@ -118,14 +118,21 @@ __global__ __launch_bounds__(kT) void gate_add_kernel(
 
 // ---------------------------------------------------------------------------- table_add
 // y[r, l n + c] = x[r, c] + t[l, c], f32 sum rounded once: one workgroup a (row, table row).
+/* The table bf16 or f32 (an f32 bias, as libref adds it: f32 sum, one rounding). */
+template <typename TT>
 __global__ __launch_bounds__(kT) void table_add_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ t, uint16_t* __restrict__ y,
+    const uint16_t* __restrict__ x, const TT* __restrict__ t, uint16_t* __restrict__ y,
     int n, int L, int x_ld, int y_ld) {
     const int r = blockIdx.x / L, l = blockIdx.x % L;
     for (int i = threadIdx.x * 8; i < n; i += kT * 8) {
         float a[8], b[8];
         ld8(x + (size_t)r * x_ld + i, a);
-        ld8(t + (size_t)l * n + i, b);
+        if constexpr (sizeof(TT) == 2) {
+            ld8(t + (size_t)l * n + i, b);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) b[j] = t[(size_t)l * n + i + j];
+        }
         #pragma unroll
         for (int j = 0; j < 8; ++j) a[j] += b[j];
         st8(y + (size_t)r * y_ld + (size_t)l * n + i, a);
@@ -651,9 +658,10 @@ __global__ __launch_bounds__(kT) void chan_stats_any_kernel(
     }
 }
 
-template <typename T>
+/* x and y each bf16 or f32, as libref's: the product or difference rounds to y's dtype. */
+template <typename TX, typename TY>
 __global__ __launch_bounds__(kT) void chan_affine_kernel(
-    const T* __restrict__ x, T* __restrict__ y, int64_t total, int n, int x_ld, int inv, int rnd,
+    const TX* __restrict__ x, TY* __restrict__ y, int64_t total, int n, int x_ld, int inv, int rnd,
     ChanLists l) {
     const int64_t i = (int64_t)blockIdx.x * kT + threadIdx.x;
     if (i >= total) return;
@@ -1035,14 +1043,19 @@ extern "C" int gen_rad_gate_add(const RadArgs* a, RadStream s) {
 extern "C" int gen_rad_table_add(const RadArgs* a, RadStream s) {
     const RadTensor *x = gen_opt(a, 0), *t = gen_opt(a, 1), *y = gen_opt(a, 2);
     if (!x || !t || !y) return GEN_NO(RAD_E_INVAL);
-    if (!is_bf16(x) || !is_bf16(t) || !is_bf16(y)) return GEN_NO(RAD_E_DTYPE);
+    const bool tf = t->dtype == RAD_F32;
+    if (!is_bf16(x) || (!tf && !is_bf16(t)) || !is_bf16(y)) return GEN_NO(RAD_E_DTYPE);
     const long long n = gen_geti_or(a, "n", 0), L = gen_geti_or(a, "L", 0);
     long long rx = 0, xl = 0, ry = 0, yl = 0;
     if (L <= 0 || !rows8(x, n, &rx, &xl) || !rows8(y, n * L, &ry, &yl) || !gen_contig(t) ||
         ((uintptr_t)t->data & 15))
         return GEN_NO(RAD_E_STRIDE);
     if (ry <= 0 || rx < ry || gen_numel(t) < L * n) return GEN_NO(RAD_E_SHAPE);
-    return gen_emit(s, table_add_kernel, dim3((unsigned)(ry * L)), dim3(kT), 0,
+    if (tf)
+        return gen_emit(s, table_add_kernel<float>, dim3((unsigned)(ry * L)), dim3(kT), 0,
+                        (const uint16_t*)x->data, (const float*)t->data, (uint16_t*)y->data,
+                        (int)n, (int)L, (int)xl, (int)yl);
+    return gen_emit(s, table_add_kernel<uint16_t>, dim3((unsigned)(ry * L)), dim3(kT), 0,
                     (const uint16_t*)x->data, (const uint16_t*)t->data, (uint16_t*)y->data,
                     (int)n, (int)L, (int)xl, (int)yl);
 }
@@ -1327,8 +1340,9 @@ extern "C" int gen_rad_kd_step(const RadArgs* a, RadStream s) {
 extern "C" int gen_rad_chan_affine(const RadArgs* a, RadStream s) {
     const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
     if (!x || !y) return GEN_NO(RAD_E_INVAL);
-    const bool f32 = y->dtype == RAD_F32;
-    if (x->dtype != y->dtype || (!f32 && !is_bf16(y))) return GEN_NO(RAD_E_DTYPE);
+    /* x and y each bf16 or f32 (an image filter's bf16 tile into f32 and back). */
+    const bool xf = x->dtype == RAD_F32, yf = y->dtype == RAD_F32;
+    if ((!xf && !is_bf16(x)) || (!yf && !is_bf16(y))) return GEN_NO(RAD_E_DTYPE);
     const long long n = gen_geti_or(a, "n", 0), rnd = gen_geti_or(a, "round", 1);
     if (rnd < 0 || rnd > 1) return GEN_NO(RAD_E_INVAL);
     long long rx = 0;
@@ -1344,12 +1358,32 @@ extern "C" int gen_rad_chan_affine(const RadArgs* a, RadStream s) {
     if (!inv && mode && std::strcmp(mode, "fma")) return GEN_NO(RAD_E_INVAL);
     const long long total = gen_numel(y);
     if (total <= 0 || total % n || rx * n < total) return GEN_NO(RAD_E_SHAPE);
-    return f32 ? gen_emit(s, chan_affine_kernel<float>, dim3(blocks_for(total)), dim3(kT), 0,
-                          (const float*)x->data, (float*)y->data, (int64_t)total, (int)n, (int)xl,
-                          inv, (int)rnd, l)
-               : gen_emit(s, chan_affine_kernel<uint16_t>, dim3(blocks_for(total)), dim3(kT), 0,
-                          (const uint16_t*)x->data, (uint16_t*)y->data, (int64_t)total, (int)n,
-                          (int)xl, inv, (int)rnd, l);
+#define GEN_CA(TX, TY)                                                                             \
+    gen_emit(s, chan_affine_kernel<TX, TY>, dim3(blocks_for(total)), dim3(kT), 0,                  \
+             (const TX*)x->data, (TY*)y->data, (int64_t)total, (int)n, (int)xl, inv, (int)rnd, l)
+    const int rc = xf ? (yf ? GEN_CA(float, float) : GEN_CA(float, uint16_t))
+                      : (yf ? GEN_CA(uint16_t, float) : GEN_CA(uint16_t, uint16_t));
+#undef GEN_CA
+    return rc;
+}
+
+/* im2col_nhwc for any other dtype pair (bf16 or f32 x and y; an image filter's first convolution
+ * reads its f32 tile): a thread an element of y, column (ci k + i) k + j, as libref's. */
+template <typename TX, typename TY>
+__global__ __launch_bounds__(kT) void im2col_flt_kernel(
+    const TX* __restrict__ x, TY* __restrict__ y, int64_t total, int Hv, int Wv, int cin, int Wo,
+    int k, int stride, int up, int pt, int pl, int64_t x_ld, int64_t y_ld) {
+    const int64_t t = (int64_t)blockIdx.x * kT + threadIdx.x;
+    if (t >= total) return;
+    const int KK = cin * k * k;
+    const int64_t p = t / KK;
+    const int col = (int)(t - p * KK);
+    const int ci = col / (k * k), ij = col - ci * k * k, i = ij / k, j = ij - i * k;
+    const int64_t oy = p / Wo, ox = p - oy * Wo;
+    const int64_t iy = oy * stride + i - pt, ix = ox * stride + j - pl;
+    const bool in = iy >= 0 && iy < Hv && ix >= 0 && ix < Wv;
+    const float v = in ? ca_ld(x, (size_t)((iy / up) * x_ld + (ix / up) * cin + ci)) : 0.0f;
+    ca_st(y, p * y_ld + col, v);
 }
 
 template <int VW>
@@ -1360,15 +1394,18 @@ static auto* im2col_pick(long long k) {
 extern "C" int gen_rad_im2col_nhwc(const RadArgs* a, RadStream s) {
     const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
     if (!x || !y) return GEN_NO(RAD_E_INVAL);
-    if (!is_bf16(x) || !is_bf16(y)) return GEN_NO(RAD_E_DTYPE);
+    const bool xf = x->dtype == RAD_F32, yf = y->dtype == RAD_F32;
+    if ((!xf && !is_bf16(x)) || (!yf && !is_bf16(y))) return GEN_NO(RAD_E_DTYPE);
     const long long cin = gen_geti_or(a, "cin", 0), k = gen_geti_or(a, "k", 0);
     const long long stride = gen_geti_or(a, "stride", 1), up = gen_geti_or(a, "up", 1);
     const char* pad = gen_gets(a, "pad");
     const bool down = pad && !std::strcmp(pad, "down");
     const bool causal = pad && !std::strcmp(pad, "causal");
     if (pad && !down && !causal && std::strcmp(pad, "same")) return GEN_NO(RAD_E_INVAL);
-    if (cin <= 0 || k <= 0 || k > 7 || stride <= 0 || stride > 2 || up <= 0 || up > 2)
-        return GEN_NO(RAD_E_SHAPE);
+    if (cin <= 0 || k <= 0 || stride <= 0 || up <= 0) return GEN_NO(RAD_E_SHAPE);
+    /* The LDS-tiled bf16 kernel takes k <= 7, stride and up 1 or 2; the rest, and f32 operands,
+     * take im2col_flt_kernel (RealPLKSR's 17 x 17 kernels). */
+    const bool flt = xf || yf || k > 7 || stride > 2 || up > 2;
     long long Hin = 0, Win = 0;
     if (!image_of(x, cin, &Hin, &Win, true)) return GEN_NO(RAD_E_SHAPE);
     const long long Hv = Hin * up, Wv = Win * up;
@@ -1381,6 +1418,19 @@ extern "C" int gen_rad_im2col_nhwc(const RadArgs* a, RadStream s) {
     if (y_ld < 0 || y->stride[y->rank - 1] != 1) return GEN_NO(RAD_E_STRIDE);
     if (Ho <= 0 || Wo <= 0 || rows != Ho * Wo || Ho > 65535 || Ho * Wo * y_ld >= (1ll << 40))
         return GEN_NO(RAD_E_SHAPE);
+    if (flt) {
+        if (x->stride[x->rank - 1] != 1) return GEN_NO(RAD_E_STRIDE);
+        const int64_t total = Ho * Wo * KK;
+#define GEN_IC(TX, TY)                                                                             \
+        gen_emit(s, im2col_flt_kernel<TX, TY>, dim3(blocks_for(total)), dim3(kT), 0,               \
+                 (const TX*)x->data, (TY*)y->data, total, (int)Hv, (int)Wv, (int)cin, (int)Wo,     \
+                 (int)k, (int)stride, (int)up, (int)pt, (int)pl, (int64_t)x->stride[0],          \
+                 (int64_t)y_ld)
+        const int rc = xf ? (yf ? GEN_IC(float, float) : GEN_IC(float, uint16_t))
+                          : (yf ? GEN_IC(uint16_t, float) : GEN_IC(uint16_t, uint16_t));
+#undef GEN_IC
+        return rc;
+    }
     const long long tail = cin % IC_CC ? cin % IC_CC : IC_CC;
     const int vec = cin % 8 == 0 && x->stride[0] % 8 == 0 && !((uintptr_t)x->data & 15);
     auto fits = [&](long long vw) {
