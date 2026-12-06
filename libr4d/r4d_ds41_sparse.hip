@@ -39,6 +39,8 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 extern __shared__ __align__(16) unsigned char r4d_ds41_sparse_dyn[];
 
@@ -2021,6 +2023,18 @@ int attn_dec_go(RadStream stream, const DsAttnArgs& s) {
     return R4D_EMIT(stream, (ds41_attn_dec_kernel<HG, NT, DPT, P, PVD, LF8, CH>), grid, dim3(NT), (uint32_t)lds, s);
 }
 
+/* RADIANCE_DS41_ATTN_WIDE=1: the E4M3 latent's tiled forms at 1024 threads. At one row of 32 heads
+ * the 512-thread form scores 20 key blocks on 16 waves (two rounds, the second a quarter full) and
+ * walks PV in 8-key tiles, a barrier each; the wide twin scores in one round and halves the tiles.
+ * shortcut: an environment gate, default off until measured in every step that takes these forms. */
+static bool ds41_attn_wide() {
+    static const bool on = [] {
+        const char* s = std::getenv("RADIANCE_DS41_ATTN_WIDE");
+        return s && !std::strcmp(s, "1");
+    }();
+    return on;
+}
+
 /* The decode band's kernel. The form by how many (row, head) pairs the pass has, any choice giving
  * the same bits: a smaller head group for fewer pairs, a larger one as the pairs grow, each faster
  * at its band than the scalar kernel (by several times at one row). On an LDS refusal (long rows),
@@ -2032,10 +2046,11 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
     int c = hr <= 32 ? 0 : (hr <= 64 ? 1 : (hr <= 128 ? 2 : (hr <= 256 ? 3 : 4)));
     static const int next[8] = { -1, 0, 1, 2, 5, 6, 1, -1 };
     /* An E4M3 latent takes the tiled PV forms only (its loads stay branch-free there), one head
-     * group size a band. */
+     * group size a band; with ds41_attn_wide their 1024-thread twins (8-11), each falling back to
+     * its own group's 512-thread form on an LDS refusal. */
     static const int tiled[5] = { 7, 6, 5, 4, 4 };
-    static const int next8[8] = { -1, -1, -1, -1, 5, 6, 7, -1 };
-    if (LF8) c = tiled[c];
+    static const int next8[12] = { -1, -1, -1, -1, 5, 6, 7, -1, 4, 5, 6, 7 };
+    if (LF8) c = tiled[c] + (ds41_attn_wide() ? 4 : 0);
     while (c >= 0) {
         int rc = RAD_E_UNSUPPORTED;
         if constexpr (LF8) {
@@ -2044,6 +2059,10 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
                 case 5: rc = attn_dec_go<4, 512, 2, false, true, CH>(stream, s); break;
                 case 6: rc = attn_dec_go<2, 512, 2, false, true, CH>(stream, s); break;
                 case 7: rc = attn_dec_go<1, 512, 2, false, true, CH>(stream, s); break;
+                case 8: rc = attn_dec_go<8, 1024, 2, false, true, CH>(stream, s); break;
+                case 9: rc = attn_dec_go<4, 1024, 2, false, true, CH>(stream, s); break;
+                case 10: rc = attn_dec_go<2, 1024, 2, false, true, CH>(stream, s); break;
+                case 11: rc = attn_dec_go<1, 1024, 2, false, true, CH>(stream, s); break;
                 default: break;
             }
         } else {
