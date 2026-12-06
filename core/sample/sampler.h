@@ -83,7 +83,7 @@
 #include "grammar.h"
 #include "host_ref.h"
 #include "multilingual_guard.h"
-#include "../../kernelcommon/mguard_wire.h"
+#include "mguard_wire.h"
 #include "vocab_view.h"
 
 #include <memory>
@@ -220,12 +220,19 @@ public:
     /* Opt-in --multilingual-guard helpers (allocated only when SamplerConfig::multilingual_guard
      * is true; zero overhead when false). */
     int64_t staged_rows() const { return n_seq_; }
+    /* Whether `row` in the last build_step() is actively constrained by a grammar mask (true for
+     * eager grammars and for lazy grammars once triggered; false during unconstrained prose). */
+    bool row_grammar_constrained(int64_t row) const {
+        return row >= 0 && (size_t)row < row_grammar_active_.size() &&
+               row_grammar_active_[(size_t)row] != 0u;
+    }
     bool has_mguard_probe() const {
         return mguard_ && op_topk_ != RAD_NULL_HANDLE &&
-               (!vocab_parallel() || (op_allgather_ != RAD_NULL_HANDLE && op_merge_ != RAD_NULL_HANDLE)) &&
-               mguard_params_stage_ != nullptr && mguard_ci_stage_ != nullptr &&
-               mguard_cv_stage_ != nullptr;
+               (!vocab_parallel() || (op_allgather_ != RAD_NULL_HANDLE && op_merge_ != RAD_NULL_HANDLE));
     }
+    /* Ensure CPU-fallback probe staging buffers are pinned on demand (skipped during stage_alloc()
+     * on the zero-sync GPU path to avoid pinning unused host memory). */
+    int ensure_mguard_probe_stage();
     /* Whether the zero-sync GPU multilingual guard ops (`sample_mguard_gate` + `sample_mguard_apply`),
      * top-K (+ allgather/merge under TP), device buffers, and pinned staging all resolved. */
     bool has_mguard_gpu() const {
@@ -247,8 +254,16 @@ public:
     int run_mguard_gpu(RadCtx* c, rad_buf hidden, rad_buf logits, int64_t n_rows,
                        const RadMguardRowDesc* row_desc,
                        const int32_t* commit_pairs, int64_t n_commit);
-    /* Probe global raw top-`k` `(token_id, raw_logit)` pairs for rows with `row_active[m] != 0`
-     * ahead of `Sampler::run` (CPU fallback path). */
+    /* Two-phase CPU-fallback top-K probe so multi-rank TP can synchronize pre-collective status
+     * across ranks BEFORE entering `op_allgather_` + `rad_stream_sync()`, eliminating collective
+     * deadlock if any rank fails in local staging or `op_topk_`. */
+    int probe_raw_topk_stage(RadCtx* c, rad_buf logits, int64_t n_rows,
+                             const uint8_t* row_active, int32_t k,
+                             bool* out_any_active = nullptr);
+    int probe_raw_topk_finish(RadCtx* c, int64_t n_rows,
+                              const uint8_t* row_active, int32_t k,
+                              int32_t* out_ids, float* out_vals);
+    /* Convenience single-call wrapper (runs stage + finish; safe for world_size == 1 or tests). */
     int probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
                        const uint8_t* row_active, int32_t k,
                        int32_t* out_ids, float* out_vals);
@@ -426,6 +441,7 @@ private:
     float*              mguard_cv_stage_       = nullptr;
     RadMguardRowDesc*   mguard_row_desc_stage_ = nullptr;
     int32_t*            mguard_commit_stage_   = nullptr;
+    std::vector<uint8_t> row_grammar_active_;
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;

@@ -1340,19 +1340,19 @@ void Engine::rank_loop(int index) {
                 if (bst >= 0) {
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
-                    /* Opt-in Zero-KL Gated Rank-2 Margin Multilingual Guard (0 overhead when off). */
+                    /* Opt-in Zero-KL Gated Rank-2 Margin Multilingual Guard (0 overhead when off).
+                     * Runs ahead of Sampler::run() on raw unscaled logits (logit_scale = 1.0f);
+                     * Guard 1 suspends rows actively constrained by a grammar mask. */
                     if (s >= 0 && b->draft_pass == 0 && mguard_.loaded() && !score_only_)
                         s = issue_multilingual_guard(r, b);
-                    else if (s < 0 && b->draft_pass == 0 && mguard_.loaded() &&
-                             !mguard_step_seqs_.empty())
+                    else if (s < 0 && b->draft_pass == 0 && mguard_.loaded() && !score_only_)
                         abort_multilingual_guard_tp(s);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
                     }
-                } else if (b->draft_pass == 0 && mguard_.loaded() &&
-                           !mguard_step_seqs_.empty()) {
+                } else if (b->draft_pass == 0 && mguard_.loaded() && !score_only_ && !embedding_) {
                     abort_multilingual_guard_tp(bst);
                 }
             }
@@ -1391,9 +1391,6 @@ int Engine::prepare_release(const RadBatch* b) {
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
     if (!pipelining_) return RAD_OK;
-    /* CPU fallback multilingual guard requires mid-step D2H sync so skip issue-ahead;
-     * the default zero-sync GPU guard path keeps full issue-ahead pipelining active. */
-    if (mguard_.loaded() && !mguard_gpu_active_) return RAD_OK;
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
         return RAD_OK;
@@ -1459,8 +1456,12 @@ int Engine::step_loop() {
     int idle = 0;
     std::vector<uint64_t> cancel;
     /* Not in KL mode: its scored rows are copied out of the logits buffer after collection, and a
-     * pass issued ahead would overwrite them. */
+     * pass issued ahead would overwrite them. Also off on the CPU-fallback multilingual guard path
+     * (which needs a mid-step D2H sync); folding it here ensures `if (tree_ && !pipelining_)`
+     * rejects tree drafters cleanly and `issue_serial_drafter()` skips the pipelined advance. The
+     * default zero-sync GPU multilingual guard keeps full issue-ahead pipelining active. */
     pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
+                  !(mguard_.loaded() && !mguard_gpu_active_) &&
                   (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
     early_ids_ = !cfg_.kld() && !embedding_;
     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
@@ -1578,7 +1579,10 @@ int Engine::step_loop() {
         }
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
-        stage_multilingual_guard_rows(plan, so);
+        /* Arm CPU-fallback TP rendezvous before releasing rank threads so any rank failing
+         * run_step() can abort peers cleanly before build_cv_ opens. */
+        if (mguard_.loaded() && !mguard_gpu_active_ && so.n_rows > 0 && !score_only_ && !embedding_)
+            mguard_tp_.begin_step(ranks_.size());
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -1624,6 +1628,10 @@ int Engine::step_loop() {
             }
             if (t_on) phase_mark(PH_BUILD);
         }
+        /* Stage multilingual guard rows AFTER Sampler::build_step() so Guard 1 can observe each
+         * row's live lazy-grammar constraint state (`row_grammar_constrained`) before build_cv_
+         * wakes the rank threads for issue_multilingual_guard(). */
+        stage_multilingual_guard_rows(plan, so);
         return RAD_OK;
         };
 
@@ -3278,14 +3286,12 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
             if (!entry.fence_init) {
                 entry.fence_init = true;
                 entry.rspan = r->sp.reasoning;
-                if (entry.rspan.known() && !entry.rspan.starts_open && entry.rspan.open >= 0) {
-                    /* Detect once on admission whether the prompt's final thinking tag left the
-                     * reasoning block open (O(prompt) once per sequence, O(1) on decode steps). */
-                    for (size_t pi = r->prompt.size(); pi > 0; --pi) {
-                        const int32_t pt = r->prompt[pi - 1];
-                        if (pt == entry.rspan.close) break;
-                        if (pt == entry.rspan.open) { entry.rspan.starts_open = true; break; }
-                    }
+                if (entry.rspan.known() && !entry.rspan.starts_open && entry.rspan.open >= 0 &&
+                    !r->prompt.empty() && r->prompt.back() == entry.rspan.open) {
+                    /* O(1) trailing check for raw prompts ending directly with `<think>`;
+                     * chat templates already populate `r->sp.reasoning.starts_open`. Never scan
+                     * earlier user turns, which may mention `<think>` literally in prose. */
+                    entry.rspan.starts_open = true;
                 }
                 if (entry.rspan.known()) {
                     entry.think.start(entry.rspan);
@@ -3311,9 +3317,19 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                     const bool now_in = entry.think.inside();
                     entry.was_in_think = now_in;
                     if (prev_in && !now_in) {
-                        /* Leaving </think>: reset fence state cleanly so an unclosed fence
-                         * inside reasoning never leaks into the final answer. */
+                        /* Leaving </think>: always reset fence state so an unclosed fence inside
+                         * <think> never leaks into the answer. Reset EMA/active-group state ONLY
+                         * when </think> is the final newly committed token (non-speculative or
+                         * rejected-draft bonus token); if </think> was an accepted draft token
+                         * earlier in this batch, the subsequent row(s) on Step N already snapped
+                         * and committed post-</think> EMA, so resetting again would wipe them. */
                         entry.fence = MguardFenceState{};
+                        if (entry.fence_seen + 1 == r->output.size()) {
+                            entry.state.ema_initialized = false;
+                            entry.state.active_group    = -1;
+                            std::memset(entry.state.ema_scores, 0, sizeof(entry.state.ema_scores));
+                            entry.gpu_needs_reset = true;
+                        }
                         continue;
                     }
                 }
@@ -3328,9 +3344,17 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
         ms.n_pos     = std::min<int32_t>(1 + std::max<int32_t>(0, e.n_spec),
                                          RAD_SCHED_MAX_SPEC + 1);
         ms.is_tree   = plan.spec_is_tree;
-        /* Guard 1: active JSON/GBNF/tool schema -> exact 0.0f auto-zero. */
-        ms.guard1_suspended = !r->sp.grammar.empty() ||
-                              r->sp.grammar_program != nullptr;
+        /* Guard 1: active JSON/GBNF/tool schema -> exact 0.0f auto-zero.
+         * Eager grammars suspend statically; lazy grammars (e.g. OpenAI tool-calling replies)
+         * only suspend rows where the grammar is actively constraining (`row_grammar_constrained`),
+         * keeping unconstrained prose guarded while suspending tool-call JSON. */
+        const bool eager_grammar =
+            (!r->sp.grammar.empty() || r->sp.grammar_program != nullptr) && !r->sp.grammar_lazy;
+        for (int32_t j = 0; j < ms.n_pos; ++j) {
+            const bool lazy_constr = !ranks_.empty() &&
+                ranks_[0]->sampler.row_grammar_constrained(ms.first_row + j);
+            ms.row_guard1[j] = (eager_grammar || lazy_constr) ? 1u : 0u;
+        }
         ms.committed_state  = entry.state;
 
         /* Draft tokens are already published to e.draft / r->draft by set_draft() + promote_next()
@@ -3378,6 +3402,7 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                         in_think[j] = now_in;
                         if (prev_in && !now_in) {
                             fence[j] = MguardFenceState{};
+                            ms.row_reset_ema[j] = 1u;
                             reset_on_close = true;
                         }
                     }
@@ -3434,11 +3459,12 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                     }
                     rd.top_k = k_gpu;
                     uint32_t fl = 0u;
-                    if (ms.guard1_suspended ||
+                    if (ms.row_guard1[j] != 0u ||
                         (mguard_cfg_.enable_code_tool_guard && ms.row_guard2[j] != 0u)) {
                         fl |= kRadMguardFlagSuspended;
                     }
-                    if (j == 0 && entry.gpu_needs_reset) fl |= kRadMguardFlagResetState;
+                    if ((j == 0 && entry.gpu_needs_reset) || ms.row_reset_ema[j] != 0u)
+                        fl |= kRadMguardFlagResetState;
                     if (mguard_cfg_.enable_prompt_relax) fl |= kRadMguardFlagPromptRelax;
                     if (j == 0 && ms.n_pos == 1)         fl |= kRadMguardFlagCommitInplace;
                     rd.flags = fl;
@@ -3451,8 +3477,6 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                 mguard_commit_host_.push_back(kv.first);
                 mguard_commit_host_.push_back(kv.second);
             }
-        } else {
-            mguard_tp_.begin_step(ranks_.size());
         }
     }
 }
@@ -3613,7 +3637,12 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
                         const int32_t p = ms.is_tree ? ms.draft_parent[d] : d;
                         row_states[j] = (p >= 0 && p < j) ? row_states[p] : row_states[0];
                     }
-                    row_states[j].set_schema_suspended(ms.guard1_suspended);
+                    if (ms.row_reset_ema[j] != 0u) {
+                        row_states[j].ema_initialized = false;
+                        row_states[j].active_group    = -1;
+                        std::memset(row_states[j].ema_scores, 0, sizeof(row_states[j].ema_scores));
+                    }
+                    row_states[j].set_schema_suspended(ms.row_guard1[j] != 0u);
                     row_states[j].set_external_suspended(ms.row_guard2[j] != 0);
 
                     int32_t k_act = -1;
@@ -3649,9 +3678,16 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
 
     r.mguard_cand_ids.assign((size_t)n_rows * (size_t)k, -1);
     r.mguard_cand_vals.assign((size_t)n_rows * (size_t)k, -INFINITY);
-    RAD_TRY(r.sampler.probe_raw_topk(&r.ctx, r.program.logits_buf, n_rows,
-                                     mguard_shared_row_active_.data(), k,
-                                     r.mguard_cand_ids.data(), r.mguard_cand_vals.data()));
+    bool any_probe_active = false;
+    int pst = r.sampler.probe_raw_topk_stage(&r.ctx, r.program.logits_buf, n_rows,
+                                             mguard_shared_row_active_.data(), k,
+                                             &any_probe_active);
+    if (multi_rank) pst = mguard_tp_.sync_before_collective(pst);
+    if (pst < 0) return pst;
+    if (!any_probe_active) return RAD_OK;
+    RAD_TRY(r.sampler.probe_raw_topk_finish(&r.ctx, n_rows,
+                                            mguard_shared_row_active_.data(), k,
+                                            r.mguard_cand_ids.data(), r.mguard_cand_vals.data()));
 
     const SamplerConfig& scfg = r.sampler.config();
     const int64_t voff  = scfg.vocab_off;
@@ -3677,7 +3713,10 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
     if (r.mguard_bias_vals.empty()) return RAD_OK;
 
     const int64_t n_entries = (int64_t)r.mguard_bias_vals.size();
-    /* CPU fallback finite-only pinned host RMW on this rank's logits shard. */
+    /* CPU fallback finite-only pinned host write on this rank's logits shard:
+     * probe_raw_topk_finish() just read the exact finite pre-bias logits into `r.mguard_cand_vals`,
+     * so we compute `cur + delta` directly without a second D2H round-trip + stream sync, then
+     * sort and coalesce contiguous column runs into minimal H2D `rad_memcpy_async` packets. */
     const RadStream cst = r.ctx.stream();
     char* const logits = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
     if (!logits || width <= 0) return RAD_E_STATE;
@@ -3693,24 +3732,37 @@ int Engine::issue_multilingual_guard(Rank& r, const RadBatch* /*b*/) {
         r.mguard_rmw_h   = buf;
         r.mguard_rmw_cap = ncap;
     }
+
+    struct WriteItem { int64_t elem; float val; };
+    std::vector<WriteItem> writes;
+    writes.reserve((size_t)n_entries);
     for (int64_t j = 0; j < n_entries; ++j) {
         const int32_t row = r.mguard_bias_pairs[(size_t)(2 * j)];
         const int32_t col = r.mguard_bias_pairs[(size_t)(2 * j + 1)];
-        const int64_t elem = (int64_t)row * width + (int64_t)col;
-        RAD_TRY(rad_memcpy_async(&r.mguard_rmw_h[j], logits + elem * (int64_t)sizeof(float),
-                                 sizeof(float), cst));
+        const float   d   = r.mguard_bias_vals[(size_t)j];
+        if (!std::isfinite(d) || row < 0 || row >= n_rows || col < 0 || col >= width) continue;
+        const int32_t gid = (int32_t)(voff + (int64_t)col);
+        const int32_t* rids  = r.mguard_cand_ids.data() + (size_t)row * (size_t)k;
+        const float*   rvals = r.mguard_cand_vals.data() + (size_t)row * (size_t)k;
+        float cur = std::nanf("");
+        for (int32_t c = 0; c < k; ++c) {
+            if (rids[c] == gid) { cur = rvals[c]; break; }
+        }
+        if (!std::isfinite(cur)) continue;
+        writes.push_back({ (int64_t)row * width + (int64_t)col, cur + d });
     }
-    RAD_TRY(rad_stream_sync(cst));
-    for (int64_t j = 0; j < n_entries; ++j) {
-        const float cur = r.mguard_rmw_h[j];
-        const float d   = r.mguard_bias_vals[(size_t)j];
-        if (!std::isfinite(cur) || !std::isfinite(d)) continue;
-        r.mguard_rmw_h[j] = cur + d;
-        const int32_t row = r.mguard_bias_pairs[(size_t)(2 * j)];
-        const int32_t col = r.mguard_bias_pairs[(size_t)(2 * j + 1)];
-        const int64_t elem = (int64_t)row * width + (int64_t)col;
-        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t)sizeof(float), &r.mguard_rmw_h[j],
-                                 sizeof(float), cst));
+    if (writes.empty()) return RAD_OK;
+    std::sort(writes.begin(), writes.end(),
+              [](const WriteItem& a, const WriteItem& b) { return a.elem < b.elem; });
+    const size_t nw = writes.size();
+    for (size_t j = 0; j < nw; ++j) r.mguard_rmw_h[j] = writes[j].val;
+    for (size_t j = 0; j < nw; ) {
+        size_t end = j + 1;
+        while (end < nw && writes[end].elem == writes[end - 1].elem + 1) ++end;
+        const int64_t count = (int64_t)(end - j);
+        RAD_TRY(rad_memcpy_async(logits + writes[j].elem * (int64_t)sizeof(float),
+                                 &r.mguard_rmw_h[j], count * (int64_t)sizeof(float), cst));
+        j = end;
     }
     return RAD_OK;
 }
@@ -3792,7 +3844,12 @@ void Engine::multilingual_guard_commit_step(const StepPlan& plan, const StepOut&
             const int32_t row  = ms.first_row + ridx;
             if (row < 0 || row >= r0.mguard_step_rows) continue;
             const float* sc = r0.mguard_step_scores.data() + (size_t)row * (size_t)K;
-            st.set_schema_suspended(ms.guard1_suspended);
+            if (ms.row_reset_ema[ridx] != 0u) {
+                st.ema_initialized = false;
+                st.active_group    = -1;
+                std::memset(st.ema_scores, 0, sizeof(st.ema_scores));
+            }
+            st.set_schema_suspended(ms.row_guard1[ridx] != 0u);
             st.set_external_suspended(ms.row_guard2[ridx] != 0);
             int32_t k_act = -1;
             float   g     = 0.0f;

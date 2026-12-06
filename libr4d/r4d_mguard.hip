@@ -26,7 +26,9 @@
 #include "rad_sample.h"
 #include "mguard_wire.h"
 
+#include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace {
@@ -37,7 +39,12 @@ static constexpr uint32_t kApplyThreads  = 64u;
 static constexpr uint32_t kGateTileD     = 1024u;
 static constexpr uint32_t kWave32        = 32u;
 
-static constexpr uint32_t kSpWords = (uint32_t)(sizeof(RadSampleParams) / 4u);
+static constexpr uint32_t kSpWords     = (uint32_t)(sizeof(RadSampleParams) / 4u);
+static constexpr uint32_t kSpFlagsWord = (uint32_t)(offsetof(RadSampleParams, flags) / 4u);
+static constexpr uint32_t kSpTopKWord  = (uint32_t)(offsetof(RadSampleParams, top_k) / 4u);
+static_assert(sizeof(RadSampleParams) % 4u == 0u, "RadSampleParams size must be 4-byte multiple");
+static_assert(offsetof(RadSampleParams, flags) % 4u == 0u, "flags must be 4-byte aligned");
+static_assert(offsetof(RadSampleParams, top_k) % 4u == 0u, "top_k must be 4-byte aligned");
 
 static inline bool mg_chain(const RadArgs* a, long rows) {
     return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
@@ -45,12 +52,8 @@ static inline bool mg_chain(const RadArgs* a, long rows) {
 
 static inline int mg_rc(int rc) { return rc == RAD_OK ? RAD_OK : R4D_NO(RAD_E_DEVICE); }
 
-__device__ __forceinline__ float mg_wave32_sum(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down(v, off, kWave32);
-    }
-    return v;
+static inline bool mg_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
 }
 
 __device__ __forceinline__ bool mg_cfg_valid_gate(const RadMguardCfg& c, uint32_t K) {
@@ -75,7 +78,7 @@ __device__ __forceinline__ bool mg_cfg_valid_apply(const RadMguardCfg& c) {
     if (!(c.logit_scale > 0.0f)) return false;
     if (c.n_groups == 0u || c.n_groups > (uint32_t)kRadMguardMaxGroups) return false;
     if (c.n_classes == 0u || c.n_classes > (uint32_t)kRadMguardMaxClasses) return false;
-    if (c.n_vocab == 0u) return false;
+    if (c.n_vocab == 0u || c.n_vocab > (uint32_t)INT32_MAX) return false;
     return true;
 }
 
@@ -90,6 +93,13 @@ __device__ __forceinline__ void r4d_mguard_commit_run(
     const int32_t dst = commit[(size_t)idx * commit_ld + 0u];
     const int32_t src = commit[(size_t)idx * commit_ld + 1u];
     if (dst < 0 || (uint32_t)dst >= max_seqs || src < 0 || (uint32_t)src >= max_rows) return;
+    /* Last-write-wins deduplication if duplicate dst slots appear (race-free, matches CPU).
+     * Only let a later valid commit (src in range) supersede this entry. */
+    for (uint32_t k = idx + 1u; k < n_commit; ++k) {
+        const int32_t ks = commit[(size_t)k * commit_ld + 1u];
+        if (commit[(size_t)k * commit_ld + 0u] == dst &&
+            ks >= 0 && (uint32_t)ks < max_rows) return;
+    }
     const uint32_t* __restrict__ sp = row_state + (size_t)(uint32_t)src * (uint32_t)kRadMguardStateWords;
     uint32_t*       __restrict__ dp = seq_state + (size_t)(uint32_t)dst * (uint32_t)kRadMguardStateWords;
     for (uint32_t w = threadIdx.x; w < (uint32_t)kRadMguardStateWords; w += kCommitThreads) {
@@ -135,14 +145,40 @@ __device__ __forceinline__ void r4d_mguard_gate_run(
     if (m >= M) return;
 
     const RadMguardRowDesc& d0 = row_desc[m];
-    if (d0.parent_row >= 0) return; /* Speculative child handled chronologically by its root block. */
+    if (d0.parent_row >= 0) {
+        /* Check whether any preceding root row covers `m` without crossing another root.
+         * If covered, that root block owns `m`; if orphan, zero `row_gate[m]` & `sample_params[m]`
+         * so stale RAD_BUF_PERSIST values never leak. */
+        bool covered = false;
+        for (int32_t p = (int32_t)m - 1; p >= 0; --p) {
+            if (row_desc[p].parent_row < 0) {
+                const uint32_t pn = (row_desc[p].n_pos > 1) ? (uint32_t)row_desc[p].n_pos : 1u;
+                covered = ((uint32_t)p + pn > m);
+                break;
+            }
+        }
+        if (covered) return;
+        if (tid == 0u) {
+            row_gate[m].k_act = -1;
+            row_gate[m].g     = 0.0f;
+        }
+        uint32_t* sp_row = sample_params_u32 + (size_t)m * kSpWords;
+        for (uint32_t w = tid; w < kSpWords; w += kGateThreads) sp_row[w] = 0u;
+        __syncthreads();
+        if (tid == 0u) {
+            sp_row[kSpFlagsWord] = RAD_SP_GREEDY;
+            sp_row[kSpTopKWord]  = 0u;
+        }
+        return;
+    }
 
-    /* Unguarded row fast path: emit inactive gate + RAD_SP_GREEDY params across all n_pos rows. */
+    /* Unguarded row fast path: emit inactive gate + RAD_SP_GREEDY params across owned span. */
     if (d0.seq_slot < 0 || (uint32_t)d0.seq_slot >= max_seqs) {
         uint32_t n_un = (d0.n_pos > 1) ? (uint32_t)d0.n_pos : 1u;
         if (m + n_un > M) n_un = M - m;
         for (uint32_t j = 0u; j < n_un; ++j) {
             const uint32_t r = m + j;
+            if (j > 0u && row_desc[r].parent_row < 0) break;
             if (tid == 0u) {
                 row_gate[r].k_act = -1;
                 row_gate[r].g     = 0.0f;
@@ -151,9 +187,8 @@ __device__ __forceinline__ void r4d_mguard_gate_run(
             for (uint32_t w = tid; w < kSpWords; w += kGateThreads) sp_row[w] = 0u;
             __syncthreads();
             if (tid == 0u) {
-                RadSampleParams* sp = reinterpret_cast<RadSampleParams*>(sp_row);
-                sp->flags = RAD_SP_GREEDY;
-                sp->top_k = 0;
+                sp_row[kSpFlagsWord] = RAD_SP_GREEDY;
+                sp_row[kSpTopKWord]  = 0u;
             }
             __syncthreads();
         }
@@ -172,6 +207,7 @@ __device__ __forceinline__ void r4d_mguard_gate_run(
     for (uint32_t j = 0u; j < n_pos; ++j) {
         const uint32_t r = m + j;
         const RadMguardRowDesc& dr = row_desc[r];
+        if (j > 0u && dr.parent_row < 0) break;
 
         if (tid < (uint32_t)kRadMguardMaxGroups) s_scores[tid] = 0.0f;
         __syncthreads();
@@ -205,14 +241,14 @@ __device__ __forceinline__ void r4d_mguard_gate_run(
                     for (uint32_t i = lane; i < tile_n; i += kWave32)
                         acc += ar[i] * s_h[i];
                 }
-                acc = mg_wave32_sum(acc);
+                acc = r4d_wave_sum(acc);
                 if (lane == 0u) s_scores[k] += acc;
             }
             __syncthreads();
         }
 
-        /* Load parent state into shared memory. */
-        if (j == 0u && (dr.flags & kRadMguardFlagResetState) != 0u) {
+        /* Load parent state into shared memory (honor ResetState on any row, e.g. </think> exit). */
+        if ((dr.flags & kRadMguardFlagResetState) != 0u) {
             if (tid < (uint32_t)kRadMguardMaxGroups) s_ema[tid] = 0.0f;
             if (tid == 0u) { s_ema_init = 0u; s_act_grp = -1; }
         } else {
@@ -266,17 +302,20 @@ __device__ __forceinline__ void r4d_mguard_gate_run(
                     }
                     int32_t act = s_act_grp;
                     if (act >= (int32_t)K) act = -1;
-                    if (act < 0) {
-                        if (v_best >= cfg.tau_on) act = k_best;
-                    } else {
+                    if (act >= 0) {
                         const float v_cur = s_ema[act];
-                        if (k_best != act &&
-                            v_best >= cfg.tau_on &&
-                            v_best > v_cur + cfg.switch_hysteresis) {
-                            act = k_best;
-                        } else if (v_cur < cfg.tau_off) {
+                        const bool dead = (cfg.tau_on == cfg.tau_off)
+                                              ? (v_cur <= cfg.tau_off) : (v_cur < cfg.tau_off);
+                        if (dead) {
                             act = -1;
+                        } else if (k_best != act &&
+                                   v_best >= cfg.tau_on &&
+                                   v_best > v_cur + cfg.switch_hysteresis) {
+                            act = k_best;
                         }
+                    }
+                    if (act < 0) {
+                        if (v_best >= cfg.tau_on && v_best > cfg.tau_off) act = k_best;
                     }
                     s_act_grp = act;
                     if (act >= 0) {
@@ -319,16 +358,15 @@ __device__ __forceinline__ void r4d_mguard_gate_run(
         if (tid == 0u) {
             row_gate[r].k_act = s_k_act;
             row_gate[r].g     = s_g_out;
-            RadSampleParams* sp = reinterpret_cast<RadSampleParams*>(sp_row);
             if (s_k_act >= 0 && s_g_out > 0.0f) {
                 int32_t tk = dr.top_k;
                 if (tk < 1) tk = 1;
                 if (tk > kRadMguardMaxTopK) tk = kRadMguardMaxTopK;
-                sp->flags = 0u;
-                sp->top_k = tk;
+                sp_row[kSpFlagsWord] = 0u;
+                sp_row[kSpTopKWord]  = (uint32_t)tk;
             } else {
-                sp->flags = RAD_SP_GREEDY;
-                sp->top_k = 0;
+                sp_row[kSpFlagsWord] = RAD_SP_GREEDY;
+                sp_row[kSpTopKWord]  = 0u;
             }
         }
         __syncthreads();
@@ -398,8 +436,10 @@ __device__ __forceinline__ void r4d_mguard_apply_run(
 
     const RadMguardRowDesc& dr = row_desc[m];
     const bool prelax = (dr.flags & kRadMguardFlagPromptRelax) != 0u;
-    uint32_t k_lim = (dr.top_k > 0 && dr.top_k <= kRadMguardMaxTopK)
-                         ? (uint32_t)dr.top_k : (uint32_t)kRadMguardMaxTopK;
+    int32_t tk = dr.top_k;
+    if (tk < 1) tk = 1;
+    if (tk > kRadMguardMaxTopK) tk = kRadMguardMaxTopK;
+    const uint32_t k_lim  = (uint32_t)tk;
     const uint32_t scan_n = (n_cand < k_lim) ? n_cand : k_lim;
 
     const int32_t* ci_row = cand_idx + (size_t)m * ci_ld;
@@ -441,6 +481,15 @@ __device__ __forceinline__ void r4d_mguard_apply_run(
     __syncthreads();
 
     if (tid == 0u && s_bad == 0) {
+        /* First-occurrence deduplication of s_id[0..scan_n): prevents 2x penalty and guarantees
+         * zero parallel write races on lg_row[lcol] in the apply loop below. */
+        for (uint32_t j = 1u; j < scan_n; ++j) {
+            const int32_t id = s_id[j];
+            if (id < 0) continue;
+            for (uint32_t p = 0u; p < j; ++p) {
+                if (s_id[p] == id) { s_id[j] = -1; break; }
+            }
+        }
         int32_t top1_j = -1;
         float   z_top  = -INFINITY;
         for (uint32_t j = 0u; j < scan_n; ++j) {
@@ -577,13 +626,17 @@ extern "C" int r4d_rad_sample_mguard_gate(const RadArgs* a, RadStream s) {
 
     const long long D = r4d_geti_or(a, "d_model", hid->rank >= 2 ? hid->shape[hid->rank - 1] : 0);
     const long long K = r4d_geti_or(a, "n_groups", aproj->rank >= 2 ? aproj->shape[0] : 0);
-    if (D <= 0 || K <= 0 || K > kRadMguardMaxGroups) return R4D_NO(RAD_E_SHAPE);
+    if (D <= 0 || K <= 0 || K > kRadMguardMaxGroups || !mg_u32_ok(D)) return R4D_NO(RAD_E_SHAPE);
+    if (hid->rank < 2 || hid->shape[hid->rank - 1] != D) return R4D_NO(RAD_E_SHAPE);
+    if (aproj->rank < 2 || aproj->shape[aproj->rank - 1] != D) return R4D_NO(RAD_E_SHAPE);
 
     long long M = 0, Ka = 0;
     const long long h_ld = r4d_rows_pitch(hid, D, &M);
     const long long a_ld = r4d_rows_pitch(aproj, D, &Ka);
-    if (h_ld < 0 || a_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || Ka < K) return R4D_NO(RAD_E_SHAPE);
+    if (h_ld < 0 || a_ld < 0 || (M > 1 && h_ld < D) || (Ka > 1 && a_ld < D))
+        return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || Ka < K || M > (long long)INT32_MAX || !mg_u32_ok(h_ld) || !mg_u32_ok(a_ld))
+        return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(tcfg) < kRadMguardCfgWords ||
         r4d_numel(rdesc) < M * kRadMguardRowDescWords ||
         r4d_numel(rgate) < M * kRadMguardGateWords ||
@@ -592,7 +645,8 @@ extern "C" int r4d_rad_sample_mguard_gate(const RadArgs* a, RadStream s) {
 
     const long long max_seqs = r4d_numel(sstat) / kRadMguardStateWords;
     const long long max_rows = r4d_numel(rstat) / kRadMguardStateWords;
-    if (max_seqs <= 0 || max_rows < M) return R4D_NO(RAD_E_SHAPE);
+    if (max_seqs <= 0 || max_rows < M || !mg_u32_ok(max_seqs) || !mg_u32_ok(max_rows))
+        return R4D_NO(RAD_E_SHAPE);
 
     const bool ch = mg_chain(a, (long)M);
 
@@ -600,7 +654,8 @@ extern "C" int r4d_rad_sample_mguard_gate(const RadArgs* a, RadStream s) {
         if (comm->rank != 2 || comm->shape[1] != 2) return R4D_NO(RAD_E_SHAPE);
         long long C = 0;
         const long long c_ld = r4d_rows_pitch(comm, 2, &C);
-        if (c_ld < 0) return R4D_NO(RAD_E_STRIDE);
+        if (c_ld < 0 || (C > 1 && c_ld < 2)) return R4D_NO(RAD_E_STRIDE);
+        if (C > (long long)INT32_MAX || !mg_u32_ok(c_ld)) return R4D_NO(RAD_E_SHAPE);
         if (C > 0) {
             const bool ch_c = ch && r4d_chain_rows_ok(C);
             const int rc = r4d_emit(
@@ -655,18 +710,29 @@ extern "C" int r4d_rad_sample_mguard_apply(const RadArgs* a, RadStream s) {
     const long long n_vocab = r4d_geti_or(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
     const long long n_cand  = r4d_geti_or(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
     const long long voff    = r4d_geti_or(a, "vocab_off", 0);
-    if (n_vocab <= 0 || n_cand <= 0 || voff < 0) return R4D_NO(RAD_E_SHAPE);
+    if (n_vocab <= 0 || n_cand <= 0 || voff < 0 || !mg_u32_ok(n_vocab) || !mg_u32_ok(n_cand))
+        return R4D_NO(RAD_E_SHAPE);
+    if (lg->rank < 2 || lg->shape[lg->rank - 1] != n_vocab) return R4D_NO(RAD_E_SHAPE);
+    if (ci->rank < 2 || ci->shape[ci->rank - 1] != n_cand) return R4D_NO(RAD_E_SHAPE);
+    if (cv->rank < 2 || cv->shape[cv->rank - 1] != n_cand) return R4D_NO(RAD_E_SHAPE);
 
     long long M = 0, Mi = 0, Mv = 0, U_rows = 0;
     const long long lg_ld = r4d_rows_pitch(lg, n_vocab, &M);
     const long long ci_ld = r4d_rows_pitch(ci, n_cand, &Mi);
     const long long cv_ld = r4d_rows_pitch(cv, n_cand, &Mv);
-    if (lg_ld < 0 || ci_ld < 0 || cv_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (M <= 0 || Mi < M || Mv < M) return R4D_NO(RAD_E_SHAPE);
+    if (lg_ld < 0 || ci_ld < 0 || cv_ld < 0 ||
+        (M > 1 && lg_ld < n_vocab) || (Mi > 1 && ci_ld < n_cand) || (Mv > 1 && cv_ld < n_cand))
+        return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mi < M || Mv < M || M > (long long)INT32_MAX ||
+        !mg_u32_ok(lg_ld) || !mg_u32_ok(ci_ld) || !mg_u32_ok(cv_ld))
+        return R4D_NO(RAD_E_SHAPE);
 
     const long long lut_cols = (clut->rank >= 2) ? clut->shape[clut->rank - 1] : 0;
     const long long lut_ld   = (lut_cols > 0) ? r4d_rows_pitch(clut, lut_cols, &U_rows) : -1;
-    if (lut_ld < 0 || U_rows <= 0) return R4D_NO(RAD_E_STRIDE);
+    if (lut_ld < 0 || U_rows <= 0 || (U_rows > 1 && lut_ld < lut_cols))
+        return R4D_NO(RAD_E_STRIDE);
+    if (!mg_u32_ok(lut_ld) || !mg_u32_ok(U_rows) || !mg_u32_ok(lut_cols))
+        return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(rgate) < M * kRadMguardGateWords ||
         r4d_numel(rdesc) < M * kRadMguardRowDescWords ||
         r4d_numel(tcfg) < kRadMguardCfgWords ||
@@ -674,7 +740,7 @@ extern "C" int r4d_rad_sample_mguard_apply(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
 
     const long long tc_cap = r4d_numel(tcls);
-    if (tc_cap <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (tc_cap <= 0 || !mg_u32_ok(tc_cap)) return R4D_NO(RAD_E_SHAPE);
 
     const bool ch = mg_chain(a, (long)M);
     return mg_rc(r4d_emit(

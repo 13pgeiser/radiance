@@ -27,6 +27,51 @@ namespace rad {
 /* ------------------------------------------------------------------ the card's step state */
 /* Every rank's zeroed StepSlots and sorted end-of-generation ids, and the pinned host copy of rank
  * 0's slots the step reads back. Allocated once at start, so the step path never allocates. */
+bool mguard_tp_gpu_exact_ok(int tp_wire_exact, const Program& prog) {
+    if (!tp_wire_exact) return false;
+    auto ascii_lower = [](std::string_view s) {
+        std::string out(s.size(), '\0');
+        for (size_t i = 0; i < s.size(); ++i) {
+            const unsigned char c = (unsigned char)s[i];
+            out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+        }
+        return out;
+    };
+    for (size_t o = 1; o < prog.ops.size(); ++o) {
+        const OpInfo& oi = prog.ops[o];
+        const bool is_ar = (oi.op == "all_reduce" || oi.op.starts_with("ar_"));
+        if (!is_ar) continue;
+        long long exact_v = 1;
+        if (oi.base.get_i("exact", &exact_v) && exact_v == 0) return false;
+        long long wire_v = 0;
+        if (oi.base.get_i("wire", &wire_v) && wire_v != 0) return false;
+        for (const Band& b : oi.bands) {
+            for (int d = 0; d < RAD_N_DOMAINS; ++d) {
+                const Resolved& r = b.dom[d];
+                if (!r || !r.row || !r.row->info || !r.row->info->name) continue;
+                const std::string nm = ascii_lower(r.row->info->name);
+                if (nm.find("wht") != std::string::npos ||
+                    nm.find("ti8") != std::string::npos ||
+                    nm.find("rccl") != std::string::npos ||
+                    nm.find("nccl") != std::string::npos ||
+                    nm.find("ring") != std::string::npos ||
+                    nm.find("tree") != std::string::npos)
+                    return false;
+                if (oi.op == "all_reduce") {
+                    const bool known_det_exact =
+                        (nm.find("exact") != std::string::npos) ||
+                        (nm == "ref_all_reduce") ||
+                        (nm == "avx_all_reduce") ||
+                        (nm == "v20_all_reduce_bf16") ||
+                        (nm == "v20_all_reduce_bf16_host");
+                    if (!known_det_exact) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int Engine::step_state_init() {
     std::vector<int32_t> eog;
     if (vocab_) eog = vocab_->eog();
@@ -234,33 +279,45 @@ int Engine::step_state_init() {
     mguard_row_desc_host_.clear();
     mguard_commit_host_.clear();
     if (mguard_.loaded() && !ranks_.empty()) {
-        bool probe_ok = true;
-        bool gpu_ok   = true;
+        auto hidden_buf_valid = [&](const Rank& rk) -> bool {
+            const rad_buf hb = rk.program.logits_hidden_buf;
+            if (hb == RAD_NULL_HANDLE || (size_t)hb >= rk.program.buffers.size()) return false;
+            const BufferInfo& bi = rk.program.buffers[hb];
+            return bi.decl.rank == 2 && bi.decl.shape[0] > 0 &&
+                   bi.decl.shape[1] == (int64_t)mguard_.d_model() &&
+                   (bi.decl.dtype == RAD_BF16 || bi.decl.dtype == RAD_F16 ||
+                    bi.decl.dtype == RAD_F32);
+        };
+
+        bool r0_hidden_ok = hidden_buf_valid(*ranks_[0]);
+        bool probe_ok     = true;
+        bool gpu_ok       = true;
+        bool tp_exact_ok  = true;
         for (const auto& rk : ranks_) {
             if (!rk->sampler.has_mguard_probe() || rk->sampler.mguard_k() <= 0) {
                 probe_ok = false;
             }
             /* Under multi-rank TP, Sampler::has_mguard_gpu() requires vocab_parallel() so every
-             * step's Sampler collective causally fences follower H2D staging copies before reuse. */
+             * step's Sampler collective causally fences follower H2D staging copies before reuse,
+             * AND `mguard_tp_gpu_exact_ok()` enforces bitwise-identical `hidden` across ranks
+             * (`--tp-wire exact` + deterministic ascending-rank-order exact all-reduce) so 1-ULP
+             * cross-rank differences can never split hysteresis latching across ranks. */
             if (!rk->sampler.has_mguard_gpu() || rk->sampler.mguard_k() <= 0 ||
-                rk->program.logits_hidden_buf == RAD_NULL_HANDLE ||
-                (size_t)rk->program.logits_hidden_buf >= rk->program.buffers.size()) {
+                !hidden_buf_valid(*rk)) {
                 gpu_ok = false;
-            } else {
-                const BufferInfo& bi = rk->program.buffers[rk->program.logits_hidden_buf];
-                if (bi.decl.rank != 2 || bi.decl.shape[1] != (int64_t)mguard_.d_model() ||
-                    (bi.decl.dtype != RAD_BF16 && bi.decl.dtype != RAD_F16 &&
-                     bi.decl.dtype != RAD_F32)) {
-                    gpu_ok = false;
-                }
+            }
+            if (ranks_.size() > 1 && !mguard_tp_gpu_exact_ok(cfg_.tp_wire_exact, rk->program)) {
+                tp_exact_ok = false;
+                gpu_ok = false;
             }
         }
         const char* env_gpu = std::getenv("RADIANCE_MLGUARD_GPU");
         const bool want_gpu = !(env_gpu && env_gpu[0] == '0' && env_gpu[1] == '\0');
 
-        if (ranks_[0]->program.logits_hidden_buf == RAD_NULL_HANDLE) {
-            RAD_WARN("multilingual guard: architecture plugin declared no pre-lm_head hidden "
-                     "buffer; disabling guard so issue-ahead pipelining stays active");
+        if (!r0_hidden_ok) {
+            RAD_WARN("multilingual guard: pre-lm_head hidden buffer missing, out-of-range, or "
+                     "incompatible with guard d_model=%d; disabling guard so issue-ahead "
+                     "pipelining stays active", mguard_.d_model());
             mguard_.clear();
             mguard_fence_vocab_.reset();
         } else if (want_gpu && gpu_ok) {
@@ -330,13 +387,20 @@ int Engine::step_state_init() {
                 rk->mguard_cand_vals.reserve(n_rows_cap * k_cap);
                 rk->mguard_bias_pairs.reserve(n_rows_cap * k_cap * 2);
                 rk->mguard_bias_vals.reserve(n_rows_cap * k_cap);
-                /* Preallocate per-rank pinned RMW buffer at startup to avoid hot-path allocation
-                 * or asymmetric TP OOM mid-step. */
+                /* Preallocate per-rank pinned probe & RMW buffers at startup to avoid hot-path
+                 * allocation or asymmetric TP OOM mid-step. */
                 if (rad_dev_set(rk->device) < 0) {
                     RAD_ERR("multilingual guard: rank %d could not bind device %d",
                             rk->index, rk->device);
                     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                     return RAD_E_DEVICE;
+                }
+                const int ps = rk->sampler.ensure_mguard_probe_stage();
+                if (ps < 0) {
+                    RAD_ERR("multilingual guard: rank %d could not pin CPU probe staging: %s",
+                            rk->index, rad_strerror(ps));
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return ps;
                 }
                 const int64_t rmw_cap = std::max<int64_t>((int64_t)(n_rows_cap * k_cap), 64);
                 rk->mguard_rmw_h = static_cast<float*>(
@@ -351,7 +415,9 @@ int Engine::step_state_init() {
             }
             if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
             RAD_INFO("multilingual guard: using CPU fallback path (%s)",
-                     !want_gpu ? "RADIANCE_MLGUARD_GPU=0" : "GPU guard op unavailable on backend");
+                     !want_gpu      ? "RADIANCE_MLGUARD_GPU=0"
+                     : !tp_exact_ok ? "TP>1 requires --tp-wire exact with deterministic exact all-reduce"
+                                    : "GPU guard op unavailable on backend");
         }
     }
     return RAD_OK;

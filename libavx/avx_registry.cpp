@@ -17,7 +17,7 @@
  */
 #include "avx_isa.h"
 #include "rad_op_schemas.h"
-#include "../kernelcommon/mguard_schemas.h"
+#include "mguard_schemas.h"
 #include "avx_planes.h"
 #include "avx_rows.h"
 

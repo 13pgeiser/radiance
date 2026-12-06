@@ -55,7 +55,9 @@ static const RadOpSchema kMguardExtraSchemas[] = {
         (int)(sizeof(kMguardSo_mguard_apply) / sizeof(kMguardSo_mguard_apply[0])),
         "Zero-sync GPU Multilingual Vocab Guard Stage 2: Rank-2 True-Native-Script Competitive "
         "Margin tie-breaker over top-K global candidates, applying strictly non-positive finite "
-        "penalties in place to this rank's logits shard."
+        "penalties in place to this rank's logits shard. Precondition: cand_idx/cand_val hold "
+        "top-K descending candidates (as emitted by sample_topk/sample_merge_topk); only the "
+        "first min(n_cand, clamp(row_desc.top_k, 1, 256)) unique entries are evaluated."
     },
     {
         "sample_mguard_gate",

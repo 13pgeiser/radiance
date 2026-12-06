@@ -31,7 +31,7 @@
 #include "ref_ops.h"
 
 #include "rad_sample.h"
-#include "../kernelcommon/mguard_wire.h"
+#include "mguard_wire.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -841,6 +841,8 @@ int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
     const int64_t D = p_int(a, "d_model", hid->rank >= 2 ? hid->shape[hid->rank - 1] : 0);
     const int64_t K = p_int(a, "n_groups", aproj->rank >= 2 ? aproj->shape[0] : 0);
     if (D <= 0 || K <= 0 || K > kRadMguardMaxGroups) return RAD_E_SHAPE;
+    if (hid->rank < 2 || hid->shape[hid->rank - 1] != D) return RAD_E_SHAPE;
+    if (aproj->rank < 2 || aproj->shape[aproj->rank - 1] != D) return RAD_E_SHAPE;
     if ((numel(hid) % D) != 0) return RAD_E_SHAPE;
     const int64_t M = numel(hid) / D;
     if (M <= 0 || numel(aproj) < K * D) return RAD_E_SHAPE;
@@ -866,9 +868,9 @@ int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
             const int64_t dst = ld_int(comm->dtype, comm->data, cb);
             const int64_t src = ld_int(comm->dtype, comm->data, cb + cs);
             if (dst < 0 || dst >= max_seqs || src < 0 || src >= max_rows) continue;
-            std::memcpy(seq_u32 + (size_t)dst * kRadMguardStateWords,
-                        row_u32 + (size_t)src * kRadMguardStateWords,
-                        (size_t)kRadMguardStateWords * sizeof(uint32_t));
+            std::memmove(seq_u32 + (size_t)dst * kRadMguardStateWords,
+                         row_u32 + (size_t)src * kRadMguardStateWords,
+                         (size_t)kRadMguardStateWords * sizeof(uint32_t));
         }
     }
 
@@ -876,28 +878,43 @@ int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
     std::memcpy(&cfg, tcfg->data, sizeof(cfg));
     const bool cfg_ok = mguard_cfg_valid_gate(cfg, K);
 
-    const auto* desc_arr = static_cast<const RadMguardRowDesc*>(rdesc->data);
-    auto*       gate_arr = static_cast<RadMguardGate*>(rgate->data);
-    auto*       sp_arr   = static_cast<RadSampleParams*>(sprm->data);
+    /* Read/write via byte offsets + memcpy so 4-byte-aligned RAD_U32/RAD_I32 buffers never cause
+     * misaligned struct pointer UB (RadSampleParams requires 8-byte alignment). */
+    const auto* desc_bytes = static_cast<const uint8_t*>(rdesc->data);
+    auto*       gate_bytes = static_cast<uint8_t*>(rgate->data);
+    auto*       sp_bytes   = static_cast<uint8_t*>(sprm->data);
+    auto load_desc = [&](int64_t r) {
+        RadMguardRowDesc d{};
+        std::memcpy(&d, desc_bytes + (size_t)r * sizeof(RadMguardRowDesc), sizeof(d));
+        return d;
+    };
+    auto store_gate = [&](int64_t r, const RadMguardGate& g) {
+        std::memcpy(gate_bytes + (size_t)r * sizeof(RadMguardGate), &g, sizeof(g));
+    };
+    auto store_sp = [&](int64_t r, const RadSampleParams& sp) {
+        std::memcpy(sp_bytes + (size_t)r * sizeof(RadSampleParams), &sp, sizeof(sp));
+    };
+
+    /* Pre-initialize every row to inactive/greedy so orphan child rows (parent_row >= 0 with no
+     * covering root) never leak stale RAD_BUF_PERSIST values. */
+    {
+        const RadMguardGate idle_gate{ -1, 0.0f };
+        RadSampleParams idle_sp{};
+        idle_sp.flags = RAD_SP_GREEDY;
+        idle_sp.top_k = 0;
+        for (int64_t r = 0; r < M; ++r) {
+            store_gate(r, idle_gate);
+            store_sp(r, idle_sp);
+        }
+    }
 
     const int64_t hs = laststride(hid);
     const int64_t as = laststride(aproj);
 
     for (int64_t m = 0; m < M; ++m) {
-        const RadMguardRowDesc& d0 = desc_arr[m];
-        if (d0.parent_row >= 0) continue; /* speculative child handled by its root */
-
-        if (d0.seq_slot < 0 || d0.seq_slot >= max_seqs) {
-            int32_t n_un = (d0.n_pos > 1) ? d0.n_pos : 1;
-            if (m + (int64_t)n_un > M) n_un = (int32_t)(M - m);
-            for (int32_t j = 0; j < n_un; ++j) {
-                const int64_t r = m + (int64_t)j;
-                gate_arr[r] = RadMguardGate{ -1, 0.0f };
-                std::memset(&sp_arr[r], 0, sizeof(RadSampleParams));
-                sp_arr[r].flags = RAD_SP_GREEDY;
-            }
-            continue;
-        }
+        const RadMguardRowDesc d0 = load_desc(m);
+        if (d0.parent_row >= 0) continue; /* speculative child handled by its root (or left idle if orphan) */
+        if (d0.seq_slot < 0 || d0.seq_slot >= max_seqs) continue;
 
         int32_t n_pos = d0.n_pos;
         if (n_pos < 1) n_pos = 1;
@@ -905,7 +922,8 @@ int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
 
         for (int32_t j = 0; j < n_pos; ++j) {
             const int64_t r = m + (int64_t)j;
-            const RadMguardRowDesc& dr = desc_arr[r];
+            const RadMguardRowDesc dr = load_desc(r);
+            if (j > 0 && dr.parent_row < 0) break; /* never invade a subsequent root's span */
 
             float scores[kRadMguardMaxGroups];
             bool  all_finite = true;
@@ -924,13 +942,13 @@ int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
             uint32_t ema_init = 0u;
             int32_t  act_grp  = -1;
 
-            if (j == 0) {
-                if ((dr.flags & kRadMguardFlagResetState) == 0u) {
-                    const uint32_t* st = seq_u32 + (size_t)d0.seq_slot * kRadMguardStateWords;
-                    for (int64_t k = 0; k < K; ++k) ema[k] = rad_mg_u32_to_f32(st[k]);
-                    ema_init = st[kRadMguardStateInitOff];
-                    act_grp  = (int32_t)st[kRadMguardStateGroupOff];
-                }
+            if ((dr.flags & kRadMguardFlagResetState) != 0u) {
+                /* Fresh cold-start EMA (new sequence or post-</think> boundary). */
+            } else if (j == 0) {
+                const uint32_t* st = seq_u32 + (size_t)d0.seq_slot * kRadMguardStateWords;
+                for (int64_t k = 0; k < K; ++k) ema[k] = rad_mg_u32_to_f32(st[k]);
+                ema_init = st[kRadMguardStateInitOff];
+                act_grp  = (int32_t)st[kRadMguardStateGroupOff];
             } else {
                 const int64_t p = (dr.parent_row >= m && dr.parent_row < r) ? dr.parent_row : m;
                 const uint32_t* st = row_u32 + (size_t)p * kRadMguardStateWords;
@@ -963,17 +981,20 @@ int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
                         }
                     }
                     if (act_grp >= (int32_t)K) act_grp = -1;
-                    if (act_grp < 0) {
-                        if (v_best >= cfg.tau_on) act_grp = k_best;
-                    } else {
+                    if (act_grp >= 0) {
                         const float v_cur = ema[act_grp];
-                        if (k_best != act_grp &&
-                            v_best >= cfg.tau_on &&
-                            v_best > v_cur + cfg.switch_hysteresis) {
-                            act_grp = k_best;
-                        } else if (v_cur < cfg.tau_off) {
+                        const bool dead = (cfg.tau_on == cfg.tau_off)
+                                              ? (v_cur <= cfg.tau_off) : (v_cur < cfg.tau_off);
+                        if (dead) {
                             act_grp = -1;
+                        } else if (k_best != act_grp &&
+                                   v_best >= cfg.tau_on &&
+                                   v_best > v_cur + cfg.switch_hysteresis) {
+                            act_grp = k_best;
                         }
+                    }
+                    if (act_grp < 0) {
+                        if (v_best >= cfg.tau_on && v_best > cfg.tau_off) act_grp = k_best;
                     }
                     if (act_grp >= 0) {
                         const float sw = std::max(cfg.scale_width, 1e-6f);
@@ -995,19 +1016,20 @@ int ref_sample_mguard_gate(const RadArgs* a, RadStream) {
             dst_r[67] = 0u;
 
             if (j == 0 && n_pos == 1 && (dr.flags & kRadMguardFlagCommitInplace) != 0u) {
-                std::memcpy(seq_u32 + (size_t)d0.seq_slot * kRadMguardStateWords,
-                            dst_r, (size_t)kRadMguardStateWords * sizeof(uint32_t));
+                std::memmove(seq_u32 + (size_t)d0.seq_slot * kRadMguardStateWords,
+                             dst_r, (size_t)kRadMguardStateWords * sizeof(uint32_t));
             }
 
-            gate_arr[r] = RadMguardGate{ k_act, g_out };
-            std::memset(&sp_arr[r], 0, sizeof(RadSampleParams));
+            store_gate(r, RadMguardGate{ k_act, g_out });
+            RadSampleParams sp{};
             if (k_act >= 0 && g_out > 0.0f) {
-                sp_arr[r].flags = 0u;
-                sp_arr[r].top_k = std::clamp(dr.top_k, 1, kRadMguardMaxTopK);
+                sp.flags = 0u;
+                sp.top_k = std::clamp(dr.top_k, 1, kRadMguardMaxTopK);
             } else {
-                sp_arr[r].flags = RAD_SP_GREEDY;
-                sp_arr[r].top_k = 0;
+                sp.flags = RAD_SP_GREEDY;
+                sp.top_k = 0;
             }
+            store_sp(r, sp);
         }
     }
     return RAD_OK;
@@ -1043,6 +1065,9 @@ int ref_sample_mguard_apply(const RadArgs* a, RadStream) {
     const int64_t n_cand  = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
     const int64_t voff    = p_int(a, "vocab_off", 0);
     if (n_vocab <= 0 || n_cand <= 0 || voff < 0) return RAD_E_SHAPE;
+    if (lg->rank < 2 || lg->shape[lg->rank - 1] != n_vocab) return RAD_E_SHAPE;
+    if (ci->rank < 2 || ci->shape[ci->rank - 1] != n_cand) return RAD_E_SHAPE;
+    if (cv->rank < 2 || cv->shape[cv->rank - 1] != n_cand) return RAD_E_SHAPE;
     if ((numel(lg) % n_vocab) != 0) return RAD_E_SHAPE;
     const int64_t M = numel(lg) / n_vocab;
     if (M <= 0 || numel(ci) < M * n_cand || numel(cv) < M * n_cand) return RAD_E_SHAPE;
@@ -1053,6 +1078,7 @@ int ref_sample_mguard_apply(const RadArgs* a, RadStream) {
 
     RadMguardCfg cfg{};
     std::memcpy(&cfg, tcfg->data, sizeof(cfg));
+    if (cfg.n_vocab > (uint32_t)INT32_MAX) return RAD_E_SHAPE;
     if (!mguard_cfg_valid_apply(cfg)) return RAD_OK;
 
     const int32_t K = (int32_t)cfg.n_groups;
@@ -1060,13 +1086,13 @@ int ref_sample_mguard_apply(const RadArgs* a, RadStream) {
     const int32_t V = (int32_t)cfg.n_vocab;
     const int64_t lut_cols = (clut->rank >= 2) ? clut->shape[clut->rank - 1] : 0;
     const int64_t lut_rows = (lut_cols > 0) ? (numel(clut) / lut_cols) : 0;
-    if (numel(tcls) < (int64_t)V || lut_cols < (int64_t)K || lut_rows < (int64_t)U)
+    if (numel(tcls) < (int64_t)cfg.n_vocab || lut_cols < (int64_t)K || lut_rows < (int64_t)U)
         return RAD_E_SHAPE;
 
-    const auto* gate_arr = static_cast<const RadMguardGate*>(rgate->data);
-    const auto* desc_arr = static_cast<const RadMguardRowDesc*>(rdesc->data);
-    const auto* tc_ptr   = static_cast<const uint8_t*>(tcls->data);
-    const auto* cs_ptr   = static_cast<const uint8_t*>(cscr->data);
+    const auto* gate_bytes = static_cast<const uint8_t*>(rgate->data);
+    const auto* desc_bytes = static_cast<const uint8_t*>(rdesc->data);
+    const auto* tc_ptr     = static_cast<const uint8_t*>(tcls->data);
+    const auto* cs_ptr     = static_cast<const uint8_t*>(cscr->data);
 
     const int64_t ls  = laststride(lg);
     const int64_t is  = laststride(ci);
@@ -1074,14 +1100,15 @@ int ref_sample_mguard_apply(const RadArgs* a, RadStream) {
     const int64_t lus = laststride(clut);
 
     for (int64_t m = 0; m < M; ++m) {
-        const RadMguardGate gt = gate_arr[m];
+        RadMguardGate gt{};
+        std::memcpy(&gt, gate_bytes + (size_t)m * sizeof(RadMguardGate), sizeof(gt));
         if (gt.k_act < 0 || gt.k_act >= K || !(gt.g > 0.0f) || !std::isfinite(gt.g))
             continue;
 
-        const RadMguardRowDesc& dr = desc_arr[m];
+        RadMguardRowDesc dr{};
+        std::memcpy(&dr, desc_bytes + (size_t)m * sizeof(RadMguardRowDesc), sizeof(dr));
         const bool prelax = (dr.flags & kRadMguardFlagPromptRelax) != 0u;
-        const int32_t k_lim = (dr.top_k > 0 && dr.top_k <= kRadMguardMaxTopK)
-                                  ? dr.top_k : kRadMguardMaxTopK;
+        const int32_t k_lim = std::clamp(dr.top_k, 1, kRadMguardMaxTopK);
         const int32_t scan_n = (int32_t)std::min<int64_t>(n_cand, k_lim);
 
         const int64_t ib = rowoff(ci, m, n_cand);
@@ -1100,6 +1127,11 @@ int ref_sample_mguard_apply(const RadArgs* a, RadStream) {
             const int32_t id = (int32_t)ld_int(ci->dtype, ci->data, ib + j * is);
             const float   v  = ldt(cv, vb + j * vs);
             if (id < 0 || id >= V || !std::isfinite(v)) continue;
+            bool dup = false;
+            for (int32_t p = 0; p < cnt; ++p) {
+                if (ids[p] == id) { dup = true; break; }
+            }
+            if (dup) continue;
             const float rz = v * cfg.logit_scale;
             if (!std::isfinite(rz)) { bad_rz = true; break; }
             const uint8_t cls = tc_ptr[id];

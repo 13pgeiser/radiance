@@ -122,10 +122,13 @@ set_target_properties(rad_abi PROPERTIES EXPORT_NAME abi)
 # CMAKE_INSTALL_FULL_DATADIR, not a literal "share", so it follows the plugin install destination.
 set(RAD_DEFAULT_HOME "${CMAKE_INSTALL_FULL_DATADIR}/radiance" CACHE STRING "default $RADIANCE_HOME")
 target_include_directories(rad_abi INTERFACE
-  # abi/, not the repo root, so a plugin sees only the ABI headers, never core/ or arch/.
+  # abi/ plus kernelcommon/mguard/ (extension op wire/schema headers installed alongside abi/),
+  # not the repo root, so a plugin sees only the installed SDK headers, never core/ or arch/.
   # Generator expressions because the target is exported, and install(EXPORT) rejects a source
-  # path. Plugins write `#include "rad_abi.h"` both in-tree and installed.
+  # path. Plugins write `#include "rad_abi.h"` and `#include "mguard_wire.h"` both in-tree and
+  # installed.
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/abi>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/mguard>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/radiance>)
 target_compile_definitions(rad_abi INTERFACE RAD_DEFAULT_HOME="${RAD_DEFAULT_HOME}")
 
@@ -374,6 +377,9 @@ endif()
 # installed by arch/CMakeLists.txt. Under include/radiance/ to avoid clashes in shared prefixes such
 # as /usr; the include spelling is unchanged because the target's include path is radiance/ itself.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/abi/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
+        FILES_MATCHING PATTERN "*.h")
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/mguard/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
         FILES_MATCHING PATTERN "*.h")
 

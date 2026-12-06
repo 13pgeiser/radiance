@@ -473,19 +473,24 @@ int Sampler::stage_alloc() {
     ngram_wl_stage_ = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     mask_stage_   = (uint32_t*)rad_dev_alloc(rows * mask_words_ * 4, RAD_MEM_HOST_PINNED);
     if (mguard_) {
-        mguard_params_stage_ = (DeviceSampleParams*)rad_dev_alloc(
-            rows * (int64_t)sizeof(DeviceSampleParams), RAD_MEM_HOST_PINNED);
-        mguard_ci_stage_ = (int32_t*)rad_dev_alloc(
-            rows * mguard_k_ * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
-        mguard_cv_stage_ = (float*)rad_dev_alloc(
-            rows * mguard_k_ * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
         if (mguard_gpu_ready_) {
+            /* Zero-sync GPU path never uses CPU-fallback probe buffers; pin only GPU staging here.
+             * CPU-fallback buffers are pinned lazily via ensure_mguard_probe_stage() only if the
+             * engine actually selects CPU fallback (e.g. RADIANCE_MLGUARD_GPU=0 or non-exact TP). */
             mguard_row_desc_stage_ = (RadMguardRowDesc*)rad_dev_alloc(
                 rows * (int64_t)sizeof(RadMguardRowDesc), RAD_MEM_HOST_PINNED);
             mguard_commit_stage_ = (int32_t*)rad_dev_alloc(
                 mguard_seq_cap_ * 2 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        } else {
+            mguard_params_stage_ = (DeviceSampleParams*)rad_dev_alloc(
+                rows * (int64_t)sizeof(DeviceSampleParams), RAD_MEM_HOST_PINNED);
+            mguard_ci_stage_ = (int32_t*)rad_dev_alloc(
+                rows * mguard_k_ * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+            mguard_cv_stage_ = (float*)rad_dev_alloc(
+                rows * mguard_k_ * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
         }
     }
+    row_grammar_active_.assign((size_t)rows, 0u);
     /* The coupled rows, pinned: uploaded every coupled step, and a pageable source would turn the
      * async copy into a staged one with a host bounce (spec §8). */
     if (couple_)
@@ -510,8 +515,9 @@ int Sampler::stage_alloc() {
 
     if (!params_stage_ || !greedy_stage_ || !late_stage_ || !hist_stage_ || !brk_stage_ ||
         !ngram_stage_ || !ngram_wl_stage_ || !mask_stage_ ||
-        (mguard_ && (!mguard_params_stage_ || !mguard_ci_stage_ || !mguard_cv_stage_ ||
-                     (mguard_gpu_ready_ && (!mguard_row_desc_stage_ || !mguard_commit_stage_)))) ||
+        (mguard_ && (mguard_gpu_ready_
+                         ? (!mguard_row_desc_stage_ || !mguard_commit_stage_)
+                         : (!mguard_params_stage_ || !mguard_ci_stage_ || !mguard_cv_stage_))) ||
         (couple_ && !couple_stage_) || (trav_ && !trav_stage_)) {
         RAD_ERR("sampler: could not pin %s of staging",
                 humanb(rows * (3 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 +
@@ -807,6 +813,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_ngram_wl_ = false;
     any_couple_ = false;
     cur_stage_ = params_stage_;
+    if (row_grammar_active_.size() < (size_t)cap) row_grammar_active_.resize((size_t)cap, 0u);
+    std::fill(row_grammar_active_.begin(), row_grammar_active_.end(), 0u);
     lp_rows_.clear();
     /* The evidence snapshot this build owns; build_greedy never touches it. */
     couple_build_.step = step;
@@ -1102,6 +1110,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
 
             if (gr && !dead && !row_dead && gr->constrains()) {
+                row_grammar_active_[(size_t)row] = 1u;
                 uint32_t* dst = mask_stage_ + row * mask_words_;
                 int s;
                 /* Mask cost, reported at Debug per 256 masks (mean and worst). It runs on the
@@ -1279,15 +1288,37 @@ int Sampler::build_greedy(int64_t n) {
 }
 
 
-int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
-                            const uint8_t* row_active, int32_t k,
-                            int32_t* out_ids, float* out_vals) {
+int Sampler::ensure_mguard_probe_stage() {
+    if (!declared_ || !mguard_) return RAD_E_STATE;
+    if (mguard_params_stage_ && mguard_ci_stage_ && mguard_cv_stage_) return RAD_OK;
+    const int64_t rows = rows_for(cfg_);
+    if (!mguard_params_stage_) {
+        mguard_params_stage_ = (DeviceSampleParams*)rad_dev_alloc(
+            rows * (int64_t)sizeof(DeviceSampleParams), RAD_MEM_HOST_PINNED);
+    }
+    if (!mguard_ci_stage_) {
+        mguard_ci_stage_ = (int32_t*)rad_dev_alloc(
+            rows * mguard_k_ * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+    }
+    if (!mguard_cv_stage_) {
+        mguard_cv_stage_ = (float*)rad_dev_alloc(
+            rows * mguard_k_ * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED);
+    }
+    if (!mguard_params_stage_ || !mguard_ci_stage_ || !mguard_cv_stage_) return RAD_E_NOMEM;
+    return RAD_OK;
+}
+
+int Sampler::probe_raw_topk_stage(RadCtx* c, rad_buf logits, int64_t n_rows,
+                                  const uint8_t* row_active, int32_t k,
+                                  bool* out_any_active) {
+    if (out_any_active) *out_any_active = false;
     if (!declared_) return RAD_E_STATE;
-    if (!c || !logits || n_rows <= 0 || !row_active || !out_ids || !out_vals || k <= 0)
+    if (!c || !logits || n_rows <= 0 || !row_active || k <= 0)
         return RAD_E_INVAL;
     if (!has_mguard_probe()) return RAD_E_NOKERNEL;
     const int64_t max_rows = rows_for(cfg_);
     if (n_rows > max_rows || (int64_t)k > mguard_k_) return RAD_E_INVAL;
+    RAD_TRY(ensure_mguard_probe_stage());
 
     bool any_active = false;
     const bool vp = vocab_parallel();
@@ -1298,18 +1329,20 @@ int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
             p.flags = 0;
             p.top_k = k;
             any_active = true;
-        } else if (vp) {
-            p.flags = 0;
-            p.top_k = 1;
         } else {
+            /* Mark inactive rows RAD_SP_GREEDY so sample_topk and sample_merge_topk take their
+             * fast exit without scanning the full local vocabulary shard. */
             p.flags = RAD_SP_GREEDY;
             p.top_k = 0;
         }
     }
+    if (out_any_active) *out_any_active = any_active;
     if (!any_active) return RAD_OK;
 
     const RadStream s = rad_stream(c);
-    RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_), mguard_params_stage_,
+    void* p_prm = rad_buf_ptr(c, buf_params_);
+    if (!p_prm) return RAD_E_STATE;
+    RAD_TRY(rad_memcpy_async(p_prm, mguard_params_stage_,
                              n_rows * (int64_t)sizeof(DeviceSampleParams), s));
 
     const RadOperand o_logits = opd_rows(logits, n_rows);
@@ -1319,16 +1352,34 @@ int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
 
     if (vp) {
         const RadOperand o_p = opd_rows(buf_pairs_, n_rows);
-        const RadOperand o_g = opd_rows(buf_gather_, n_rows);
         RadOperand v_topk[5] = { o_logits, o_params, o_ci, o_cv, o_p };
         RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
+    } else {
+        RadOperand v_topk[5] = { o_logits, o_params, o_ci, o_cv, opd_none() };
+        RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
+    }
+    return RAD_OK;
+}
+
+int Sampler::probe_raw_topk_finish(RadCtx* c, int64_t n_rows,
+                                   const uint8_t* row_active, int32_t k,
+                                   int32_t* out_ids, float* out_vals) {
+    if (!declared_) return RAD_E_STATE;
+    if (!c || n_rows <= 0 || !row_active || !out_ids || !out_vals || k <= 0)
+        return RAD_E_INVAL;
+    if (!has_mguard_probe() || !mguard_ci_stage_ || !mguard_cv_stage_) return RAD_E_STATE;
+
+    const RadStream s = rad_stream(c);
+    if (vocab_parallel()) {
+        const RadOperand o_params = opd_rows(buf_params_, n_rows);
+        const RadOperand o_ci     = opd_rows(buf_cand_i_, n_rows);
+        const RadOperand o_cv     = opd_rows(buf_cand_v_, n_rows);
+        const RadOperand o_p      = opd_rows(buf_pairs_, n_rows);
+        const RadOperand o_g      = opd_rows(buf_gather_, n_rows);
         RadOperand v_ag[2] = { o_p, o_g };
         RAD_TRY(rad_issue(c, op_allgather_, v_ag, 2, n_rows));
         RadOperand v_mg[4] = { o_g, o_params, o_ci, o_cv };
         RAD_TRY(rad_issue(c, op_merge_, v_mg, 4, n_rows));
-    } else {
-        RadOperand v_topk[5] = { o_logits, o_params, o_ci, o_cv, opd_none() };
-        RAD_TRY(rad_issue(c, op_topk_, v_topk, 5, n_rows));
     }
 
     const char* ci_ptr = static_cast<const char*>(rad_buf_ptr(c, buf_cand_i_));
@@ -1355,6 +1406,16 @@ int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
                     (size_t)k * sizeof(float));
     }
     return RAD_OK;
+}
+
+int Sampler::probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
+                            const uint8_t* row_active, int32_t k,
+                            int32_t* out_ids, float* out_vals) {
+    if (!out_ids || !out_vals) return RAD_E_INVAL;
+    bool any_active = false;
+    RAD_TRY(probe_raw_topk_stage(c, logits, n_rows, row_active, k, &any_active));
+    if (!any_active) return RAD_OK;
+    return probe_raw_topk_finish(c, n_rows, row_active, k, out_ids, out_vals);
 }
 
 int Sampler::upload_mguard_tables(RadCtx* c, const MultilingualGuard& guard,
@@ -1412,9 +1473,10 @@ int Sampler::upload_mguard_tables(RadCtx* c, const MultilingualGuard& guard,
 }
 
 /* Execute the Zero-Sync GPU Multilingual Guard on the compute stream.
- * Under multi-rank TP, every rank runs Stage 1 (`sample_mguard_gate`) independently on its
- * deterministic rank-ordered all-reduced residual `hidden`, ensuring identical `row_gate` and
- * `sample_params` on every rank without any host rendezvous. */
+ * Under multi-rank TP, Engine::step_state_init() enables this path ONLY when `--tp-wire exact`
+ * and deterministic ascending-rank-order exact all-reduce guarantee bitwise-identical `hidden`
+ * across ranks, ensuring identical `row_gate` and `sample_params` on every rank without any
+ * host rendezvous (non-exact / non-deterministic TP cleanly falls back to the CPU path). */
 int Sampler::run_mguard_gpu(RadCtx* c, rad_buf hidden, rad_buf logits, int64_t n_rows,
                             const RadMguardRowDesc* row_desc,
                             const int32_t* commit_pairs, int64_t n_commit) {

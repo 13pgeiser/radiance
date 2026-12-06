@@ -1,8 +1,8 @@
 /* mguard_wire.h -- Shared POD wire formats for the Zero-Sync GPU Multilingual Vocab Guard.
  *
- * Lives in kernelcommon/ (zero ABI changes; RAD_ABI_VERSION stays 48u). Included by core/sample/,
- * libref/, libavx/, libr4d/, and libgeneric/ so host staging and every backend kernel
- * agree byte-for-byte on every buffer layout.
+ * Lives in kernelcommon/mguard/ (installed alongside abi/ headers; RAD_ABI_VERSION stays 48u).
+ * Included by core/sample/, libref/, libavx/, libr4d/, and libgeneric/ so host staging and every
+ * backend kernel agree byte-for-byte on every buffer layout, both in-tree and out-of-tree.
  *
  * Credit: Guard model derived from `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` (Apache 2.0).
  */
@@ -74,6 +74,9 @@ static_assert(sizeof(RadMguardCfg) == (size_t)kRadMguardCfgWords * 4u,
               "RadMguardCfg size mismatch");
 static_assert(sizeof(RadMguardGate) == (size_t)kRadMguardGateWords * 4u,
               "RadMguardGate size mismatch");
+static_assert(alignof(RadMguardRowDesc) == 4u && alignof(RadMguardCfg) == 4u &&
+              alignof(RadMguardGate) == 4u,
+              "mguard wire POD structs must have 4-byte alignment matching RAD_U32/RAD_I32");
 #endif
 
 #if defined(__HIPCC__)

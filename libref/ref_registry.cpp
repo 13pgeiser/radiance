@@ -25,7 +25,7 @@
  */
 #include "ref_common.h"
 #include "rad_op_schemas.h"
-#include "../kernelcommon/mguard_schemas.h"
+#include "mguard_schemas.h"
 #include "ref_ops.h"
 #include "rad_host_planes.h"
 #include "rad_abi_layout.h"

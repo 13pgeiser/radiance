@@ -962,7 +962,7 @@ const std::vector<ConfigOpt>& config_opts() {
                     c->multilingual_guard = v;
                     return true;
                 },
-                [](const Config& c) { return c.multilingual_guard; }),
+                [](const Config& c) { return or_none(c.multilingual_guard, "none: disabled"); }),
         opt_flag("--deterministic",
                 "pin placement to the plan the loader made, so the resident\n"
                 "                                    set cannot change under the heat engine. The sampler is\n"

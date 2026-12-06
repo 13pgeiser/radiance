@@ -12,6 +12,7 @@
 #include "kvstream/bringup.h"
 #include "lora/lora.h"
 #include "../device/device.h"
+#include "mguard_schemas.h"
 
 #include <algorithm>
 #include <atomic>
@@ -714,10 +715,12 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
      * op (naming the near miss), unknown or repeated key, type mismatch, empty range, and the
      * one-ranged-parameter rule. Its message is written for plugin authors and passed through
      * unchanged. */
-    /* Optional extension ops declared outside abi/rad_op_schemas.h (e.g. sample_mguard_gate /
-     * sample_mguard_apply) may have no schema registered when only older/minimal plugins are
-     * loaded; decline cleanly instead of failing validate() when optional == true. */
-    if (optional && !reg_.schema(opname)) return RAD_NULL_HANDLE;
+    /* Known optional extension ops declared outside abi/rad_op_schemas.h (sample_mguard_gate /
+     * sample_mguard_apply) may have no schema registered when only minimal/older plugins are
+     * loaded; decline only those cleanly so typos in all other rad_decl_op_optional() calls still
+     * run reg_.validate() and emit near-miss diagnostics. */
+    if (optional && !reg_.schema(opname) && mguard_extra_schema_find(opname) != nullptr)
+        return RAD_NULL_HANDLE;
 
     std::string verr;
     const int v = reg_.validate(opname, p, n_p, &verr);
@@ -2782,37 +2785,87 @@ void Builder::finish_buffer_liveness() {
     }
 
     /* Opt-in --multilingual-guard: discover the trunk's final pre-lm_head hidden buffer before
-     * liveness assignment so its arena slot is never aliased before Sampler::run. Zero impact
-     * when keep_logits_hidden_ is false (the default). */
+     * liveness assignment so its arena slot is never aliased before Sampler::run. Walks backward
+     * up to 4 hops through logits-width post-projection ops (e.g. gemm_nt bf16 -> cast f32,
+     * softcap, scale) to locate the [M, n_embd] activation feeding lm_head. Zero impact when
+     * keep_logits_hidden_ is false (the default). */
     prog_.logits_hidden_buf = RAD_NULL_HANDLE;
     if (keep_logits_hidden_ && prog_.logits_buf != RAD_NULL_HANDLE &&
         (size_t)prog_.logits_buf < nb) {
         const RadBufDecl& ld = prog_.buffers[prog_.logits_buf].decl;
         const int64_t logit_rows = ld.rank >= 2 ? ld.shape[0] : -1;
+        const int64_t logit_cols = ld.rank >= 2 ? ld.shape[ld.rank - 1] : -1;
         auto is_valid_hidden = [&](rad_buf r) -> bool {
-            if (r == RAD_NULL_HANDLE || (size_t)r >= nb) return false;
+            if (r == RAD_NULL_HANDLE || (size_t)r >= nb || r == prog_.logits_buf) return false;
             const RadBufDecl& rd = prog_.buffers[r].decl;
             return rd.kind != RAD_BUF_DERIVED && rd.rank == 2 && rd.shape[1] == prog_.meta.n_embd &&
                    (logit_rows <= 0 || rd.shape[0] == logit_rows) &&
                    (rd.dtype == RAD_BF16 || rd.dtype == RAD_F32 || rd.dtype == RAD_F16);
         };
+        auto is_logit_stage_buf = [&](rad_buf r) -> bool {
+            if (r == RAD_NULL_HANDLE || (size_t)r >= nb) return false;
+            const RadBufDecl& rd = prog_.buffers[r].decl;
+            return rd.kind != RAD_BUF_DERIVED && rd.rank == 2 &&
+                   (logit_rows <= 0 || rd.shape[0] == logit_rows) &&
+                   logit_cols > 0 && rd.shape[1] == logit_cols;
+        };
         rad_buf hbuf = RAD_NULL_HANDLE;
         if (is_valid_hidden(prog_.score_hidden)) {
             hbuf = prog_.score_hidden;
         } else {
-            for (size_t o = 1; o < prog_.ops.size() && o < op_bufs_.size(); ++o) {
-                bool writes_logits = false;
-                for (rad_buf w : op_bufs_[o].writes) {
-                    if (w == prog_.logits_buf) { writes_logits = true; break; }
-                }
-                if (!writes_logits) continue;
-                for (rad_buf r : op_bufs_[o].reads) {
-                    if (is_valid_hidden(r)) {
-                        hbuf = r;
-                        break;
+            struct WalkNode { rad_buf buf; int depth; };
+            std::vector<WalkNode> queue;
+            std::vector<uint8_t>  visited(nb, 0);
+            queue.push_back({ prog_.logits_buf, 0 });
+            visited[prog_.logits_buf] = 1;
+            const size_t n_ops = std::min(prog_.ops.size(), op_bufs_.size());
+            for (size_t qi = 0; qi < queue.size() && hbuf == RAD_NULL_HANDLE; ++qi) {
+                const rad_buf cur = queue[qi].buf;
+                const int depth = queue[qi].depth;
+                /* Walk ops in forward declaration order so the trunk's lm_head (or its first
+                 * logits-width post-projection stage feeding `cur`, e.g. gemm_nt -> cast) always
+                 * wins over later-declared MTP drafter ops that reuse `prog_.logits_buf`. Ignore
+                 * 0-read ops (e.g. fill) and in-place post-ops (e.g. logit_softcap(cur -> cur)). */
+                for (size_t o = 1; o < n_ops && hbuf == RAD_NULL_HANDLE; ++o) {
+                    bool writes_cur = false;
+                    for (rad_buf w : op_bufs_[o].writes) {
+                        if (w == cur) { writes_cur = true; break; }
+                    }
+                    if (!writes_cur) continue;
+                    const std::string& oname = prog_.ops[o].op;
+                    const bool is_post_unary =
+                        (oname == "cast" || oname == "scale" || oname == "mul_scalar" ||
+                         oname == "softcap" || oname == "logit_softcap" || oname == "copy");
+                    if (!is_post_unary) {
+                        for (rad_buf r : op_bufs_[o].reads) {
+                            if (r != cur && is_valid_hidden(r)) {
+                                hbuf = r;
+                                break;
+                            }
+                        }
+                        if (hbuf != RAD_NULL_HANDLE) break;
+                    }
+                    bool enqueued_stage = false;
+                    if (depth < 4) {
+                        for (rad_buf r : op_bufs_[o].reads) {
+                            if (r != RAD_NULL_HANDLE && r != cur && (size_t)r < nb &&
+                                !visited[r] && is_logit_stage_buf(r)) {
+                                visited[r] = 1;
+                                queue.push_back({ r, depth + 1 });
+                                enqueued_stage = true;
+                            }
+                        }
+                    }
+                    if (enqueued_stage) break;
+                    if (is_post_unary) {
+                        for (rad_buf r : op_bufs_[o].reads) {
+                            if (r != cur && is_valid_hidden(r)) {
+                                hbuf = r;
+                                break;
+                            }
+                        }
                     }
                 }
-                if (hbuf != RAD_NULL_HANDLE) break;
             }
         }
         prog_.logits_hidden_buf = hbuf;

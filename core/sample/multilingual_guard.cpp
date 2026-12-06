@@ -247,8 +247,9 @@ inline void heap_sift_up(CandItem* h, int32_t i) {
     }
 }
 
-/* Select up to `k` best finite candidates from `(cand_ids, cand_logits, n_cand)` into `out[0..k)`
- * with zero heap allocations. */
+/* Select up to `k` best unique finite candidates from `(cand_ids, cand_logits, n_cand)` into
+ * `out[0..k)` with zero heap allocations. Duplicate token ids keep their first occurrence,
+ * matching `sample_mguard_apply` and `sample_penalties`. */
 int32_t select_top_candidates(const int32_t* cand_ids, const float* cand_logits,
                               int32_t n_cand, int32_t n_vocab, int32_t k,
                               CandItem* out) {
@@ -257,6 +258,11 @@ int32_t select_top_candidates(const int32_t* cand_ids, const float* cand_logits,
         const int32_t id = cand_ids[i];
         const float   v  = cand_logits[i];
         if (id < 0 || id >= n_vocab || !std::isfinite(v)) continue;
+        bool dup = false;
+        for (int32_t j = 0; j < m; ++j) {
+            if (out[j].id == id) { dup = true; break; }
+        }
+        if (dup) continue;
         const CandItem item{ i, id, v };
         if (m < k) {
             out[m] = item;
@@ -426,11 +432,7 @@ void MultilingualGuardState::reset() {
     in_code_fence          = false;
     in_tool_call           = false;
     external_suspended     = false;
-    bt_run                 = 0;
-    tilde_run              = 0;
-    fence_char             = 0;
-    tool_open_pos          = 0;
-    tool_close_pos         = 0;
+    fence_state            = MguardFenceState{};
     std::memset(prompt_relaxed_mask, 0, sizeof(prompt_relaxed_mask));
     steps_total            = 0;
     steps_active           = 0;
@@ -441,69 +443,9 @@ void MultilingualGuardState::reset() {
 }
 
 void MultilingualGuardState::observe_generated_text(std::string_view chunk) {
-    static constexpr std::string_view kOpenTag  = "<tool_call>";
-    static constexpr std::string_view kCloseTag = "</tool_call>";
-
-    for (unsigned char ch : chunk) {
-        if (in_tool_call) {
-            if (ch == (unsigned char)kCloseTag[tool_close_pos]) {
-                ++tool_close_pos;
-                if (tool_close_pos == kCloseTag.size()) {
-                    in_tool_call   = false;
-                    tool_close_pos = 0;
-                    tool_open_pos  = 0;
-                }
-            } else {
-                tool_close_pos = (ch == '<') ? 1 : 0;
-            }
-            continue;
-        }
-
-        /* Track `<tool_call>` open tag outside fenced code blocks. */
-        if (!in_code_fence) {
-            if (ch == (unsigned char)kOpenTag[tool_open_pos]) {
-                ++tool_open_pos;
-                if (tool_open_pos == kOpenTag.size()) {
-                    in_tool_call   = true;
-                    tool_open_pos  = 0;
-                    tool_close_pos = 0;
-                    bt_run         = 0;
-                    tilde_run      = 0;
-                    continue;
-                }
-            } else {
-                tool_open_pos = (ch == '<') ? 1 : 0;
-            }
-        }
-
-        /* Track ``` and ~~~ code-fence toggles across arbitrary chunk boundaries. */
-        if (ch == '`') {
-            tilde_run = 0;
-            if (!in_code_fence || fence_char == '`') {
-                ++bt_run;
-                if (bt_run == 3) {
-                    in_code_fence = !in_code_fence;
-                    fence_char    = in_code_fence ? '`' : 0;
-                    bt_run        = 0;
-                    tool_open_pos = 0;
-                }
-            }
-        } else if (ch == '~') {
-            bt_run = 0;
-            if (!in_code_fence || fence_char == '~') {
-                ++tilde_run;
-                if (tilde_run == 3) {
-                    in_code_fence = !in_code_fence;
-                    fence_char    = in_code_fence ? '~' : 0;
-                    tilde_run     = 0;
-                    tool_open_pos = 0;
-                }
-            }
-        } else {
-            bt_run    = 0;
-            tilde_run = 0;
-        }
-    }
+    fence_state.feed_text(chunk, /*match_open_text=*/true, /*match_close_text=*/true);
+    in_code_fence = fence_state.in_code_fence;
+    in_tool_call  = fence_state.in_tool_xml;
 }
 
 void MultilingualGuardState::init_prompt_relax(const MultilingualGuard& guard,
@@ -731,6 +673,25 @@ int MultilingualGuard::load_memory(const void* data, size_t size,
         cis[c]  = (mn < 0.0f)   ? 1u : 0u;
         cna[c]  = (mn <= -3.5f) ? 1u : 0u;
     }
+    /* Fallback for K == 1 artifacts: if the single group penalizes at least one foreign class
+     * yet has zero unpenalized classes with cis[c] == 1 (because mn == 0.0f across K == 1),
+     * promote its unpenalized classes so the competitive-margin check has a valid native class
+     * instead of abstaining 100%. Scoped to K == 1 so multi-group artifacts never mutate neutral
+     * class 0 globally across other groups. */
+    if (K == 1u) {
+        bool has_pen = false;
+        bool has_nat = false;
+        for (uint32_t c = 0; c < U; ++c) {
+            const float v = lut_f32[c];
+            if (v < 0.0f) has_pen = true;
+            else if (cis[c] != 0u) has_nat = true;
+        }
+        if (has_pen && !has_nat) {
+            for (uint32_t c = 0; c < U; ++c) {
+                if (lut_f32[c] == 0.0f) cis[c] = 1u;
+            }
+        }
+    }
 
     loaded_      = true;
     path_        = label;
@@ -848,17 +809,19 @@ void MultilingualGuard::step_gate_scores(const MultilingualGuardConfig& cfg,
     }
 
     if (state.active_group >= K) state.active_group = -1;
-    if (state.active_group < 0) {
-        if (v_best >= cfg.tau_on) state.active_group = k_best;
-    } else {
+    if (state.active_group >= 0) {
         const float v_cur = state.ema_scores[state.active_group];
-        if (k_best != state.active_group &&
-            v_best >= cfg.tau_on &&
-            v_best > v_cur + cfg.switch_hysteresis) {
-            state.active_group = k_best;
-        } else if (v_cur < cfg.tau_off) {
+        const bool dead = (cfg.tau_on == cfg.tau_off) ? (v_cur <= cfg.tau_off) : (v_cur < cfg.tau_off);
+        if (dead) {
             state.active_group = -1;
+        } else if (k_best != state.active_group &&
+                   v_best >= cfg.tau_on &&
+                   v_best > v_cur + cfg.switch_hysteresis) {
+            state.active_group = k_best;
         }
+    }
+    if (state.active_group < 0) {
+        if (v_best >= cfg.tau_on && v_best > cfg.tau_off) state.active_group = k_best;
     }
 
     if (state.active_group < 0) return;
