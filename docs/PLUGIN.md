@@ -447,6 +447,16 @@ as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
   language is forced and named, and where the transcript starts in the reply. That is all
   `/v1/audio/transcriptions` knows about a model, so a new speech model is a plugin, not a server
   change. Like `rad_arch_chat_format`, the struct grows only at its end, behind its `struct_size`.
+- **Weights the checkpoint lacks.** An architecture can declare weights its release does not hold,
+  such as an adapter trained later. They ship as a weight sidecar of additions rather than a
+  rewritten container: `rad-sidecar model.rad -o extra.rad --add extra.safetensors` writes each
+  plain bf16 / f16 / f32 tensor under its own name (`blk.N.` names on layer N), and the model's
+  `weight-sidecar:` serves it (`docs/TOOLS.md`). Declare them like any other weight: a name is
+  looked up in the sidecar first, then the container, and the declared shape must match. Probe
+  with `rad_weight_encoding`, which answers `RAD_E_NOTFOUND` when neither file holds the name, to
+  serve without them or to say what is missing. An addition is never an expert's entry. A sidecar
+  of additions alone is not bound to the container it was written from, so it can serve every
+  container of the model with the same architecture id; one that also replaces entries is bound.
 
 ---
 
