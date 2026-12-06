@@ -16,6 +16,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <thread>
@@ -7895,6 +7897,419 @@ TEST(admin_prefix_cache_save) {
         q.peer = "192.0.2.10";
         const HttpResponse r = f.srv->router().dispatch(q);
         CHECK_EQ(r.status, 403);
+    }
+}
+
+TEST(oai_reasoner_deferred_grammar_chat_and_fallback) {
+    const std::string qwen_think_tmpl =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant\n"
+        "{%- if enable_thinking is defined and not enable_thinking -%}"
+        "<think>\n\n</think>\n\n"
+        "{%- else -%}"
+        "<think>\n"
+        "{%- endif -%}"
+        "{%- endif -%}";
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = qwen_think_tmpl;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    vv.add("<think>");
+    vv.add("</think>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    struct SingleThinkTok : ITokenizer {
+        int32_t eos() const override { return 1; }
+        int32_t bos() const override { return -1; }
+        std::vector<int32_t> encode(const std::string& text, bool, bool) const override {
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < text.size();) {
+                if (text.compare(i, 7, "<think>") == 0)  { out.push_back(3); i += 7; continue; }
+                if (text.compare(i, 8, "</think>") == 0) { out.push_back(4); i += 8; continue; }
+                out.push_back(4 + (int32_t)(unsigned char)text[i]);
+                ++i;
+            }
+            return out;
+        }
+        std::string decode(const std::vector<int32_t>& ids) const override {
+            std::string s;
+            for (int32_t id : ids) {
+                if (id == 3) s += "<think>";
+                else if (id == 4) s += "</think>";
+                else if (id > 4 && id < 4 + 128) s.push_back((char)(id - 4));
+            }
+            return s;
+        }
+        std::string token_bytes(int32_t id) const override { return decode({ id }); }
+        std::string reply_bytes(int32_t id) const override { return id <= 4 ? "" : decode({ id }); }
+        VocabInfo vocab_info() const override {
+            VocabInfo i;
+            i.n_tokens = 4 + 127;
+            i.bos = -1;
+            i.eos = 1;
+            i.add_bos = false;
+            return i;
+        }
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::unique_ptr<IDetokenizer>(new FakeDetok());
+        }
+    };
+
+    Fixture f;
+    server::ChatTemplateBridge chat;
+    REQUIRE_EQ(chat.init(vocab), RAD_OK);
+    server::GrammarBridge gram(&vv);
+    SingleThinkTok stok;
+
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat;
+    deps.grammar = &gram;
+    deps.tok     = &stok;
+
+    /* 1. Single-token </think> with response_format: json_schema + program cache reuse. */
+    const std::string rf_body = R"({
+        "model":"test-model",
+        "messages":[{"role":"user","content":"Return JSON"}],
+        "response_format":{"type":"json_schema","json_schema":{
+            "name":"ans","schema":{"type":"object","properties":{"v":{"type":"integer"}},"required":["v"]}
+        }}
+    })";
+    OaiRequest r1, r2;
+    ApiError err;
+    REQUIRE_EQ(parse_chat_request(rf_body, deps, f.limits(), &r1, &err), RAD_OK);
+    CHECK(r1.sp.grammar_defer_think);
+    CHECK(r1.sp.grammar_prefix.empty());
+    CHECK_EQ(r1.sp.reasoning.close, 4);
+    CHECK(r1.sp.reasoning.starts_open);
+    REQUIRE(r1.sp.grammar_program != nullptr);
+
+    REQUIRE_EQ(parse_chat_request(rf_body, deps, f.limits(), &r2, &err), RAD_OK);
+    CHECK(r2.sp.grammar_defer_think);
+    CHECK(r2.sp.grammar_program.get() == r1.sp.grammar_program.get());
+
+    /* --defer-think-grammar off forces eager mode cleanly. */
+    {
+        OaiLimits lim_off = f.limits();
+        lim_off.defer_think_grammar = false;
+        OaiRequest r_off;
+        REQUIRE_EQ(parse_chat_request(rf_body, deps, lim_off, &r_off, &err), RAD_OK);
+        CHECK(!r_off.sp.grammar_defer_think);
+        CHECK(!r_off.sp.grammar_prefix.empty());
+    }
+
+    for (const std::string& good_ans : { std::string(R"({"v":7})"),
+                                         std::string("\n\n" R"({"v":7})"),
+                                         std::string("\n```json\n{\"v\":7}\n```") }) {
+        GrammarSpec sp;
+        sp.kind        = GrammarKind::Gbnf;
+        sp.text        = r1.sp.grammar;
+        sp.defer_think = r1.sp.grammar_defer_think;
+        sp.think_span  = r1.sp.reasoning;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(sp, vv, &gb, &gerr), RAD_OK);
+        const uint64_t w0 = gb->masks_walked();
+        CHECK(!gb->constrains());
+        for (int32_t t : stok.encode("long arbitrary thought {not json}\n", false, true)) {
+            CHECK(!gb->constrains());
+            REQUIRE_EQ(gb->accept_token(t), RAD_OK);
+        }
+        CHECK_EQ(gb->masks_walked(), w0);
+        REQUIRE_EQ(gb->accept_token(4), RAD_OK);
+        CHECK(gb->constrains());
+        for (int32_t t : stok.encode(good_ans, false, true))
+            REQUIRE_EQ(gb->accept_token(t), RAD_OK);
+        CHECK(gb->complete());
+    }
+
+    /* 2. Multi-token BPE </think> (FakeTokenizer encodes "</think>" into 8 byte tokens). */
+    {
+        OaiDeps mt_deps = deps;
+        mt_deps.tok     = &f.tok;
+        OaiRequest rmt;
+        REQUIRE_EQ(parse_chat_request(rf_body, mt_deps, f.limits(), &rmt, &err), RAD_OK);
+        CHECK(rmt.sp.grammar_defer_think);
+        CHECK_EQ(rmt.sp.reasoning.close, -1);
+        CHECK_EQ((int)rmt.sp.reasoning.close_len, 8);
+        CHECK(rmt.sp.reasoning.has_close_seq());
+        CHECK(rmt.sp.reasoning.starts_open);
+    }
+
+    /* 3. enable_thinking: false -> immediate activation at token 0, ZERO deferral. */
+    {
+        const std::string nothink_body = R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Return JSON"}],
+            "enable_thinking":false,
+            "response_format":{"type":"json_object"}
+        })";
+        OaiRequest rnt;
+        REQUIRE_EQ(parse_chat_request(nothink_body, deps, f.limits(), &rnt, &err), RAD_OK);
+        CHECK(!rnt.sp.grammar_defer_think);
+        CHECK(!rnt.sp.reasoning.starts_open);
+    }
+
+    /* 4. Fallback when think_close exceeds 16 tokens re-renders eager safely. */
+    {
+        Fixture f_fb;
+        struct DeferFakeChat : FakeChatTemplate {
+            mutable int calls = 0;
+            int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
+                      ChatRender* out, std::string* why) const override {
+                ++calls;
+                const int st = FakeChatTemplate::apply(messages, tools, opt, out, why);
+                if (st < 0) return st;
+                out->grammar_defer_think = opt.allow_defer_think && !out->grammar.empty();
+                return RAD_OK;
+            }
+        } dfc;
+        dfc.think_open                = "<think>";
+        dfc.think_close               = "01234567890123456789";
+        dfc.think_starts_open         = true;
+        dfc.reports_generation_prompt = true;
+
+        OaiDeps fb_deps = f_fb.odeps();
+        fb_deps.chat    = &dfc;
+        OaiRequest rfb;
+        REQUIRE_EQ(parse_chat_request(
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})",
+            fb_deps, f_fb.limits(), &rfb, &err), RAD_OK);
+        CHECK_EQ(dfc.calls, 2);
+        CHECK(!dfc.last_opt.allow_defer_think);
+        CHECK(!rfb.sp.grammar_defer_think);
+        CHECK(!rfb.sp.reasoning.has_close_seq());
+    }
+}
+
+TEST(oai_defer_think_tool_required_qwen_xml) {
+    const std::string tmpl_path = std::string(RAD_CHAT_FIXTURES) + "/qwen3.8/chat_template.jinja";
+    std::ifstream ifs(tmpl_path);
+    REQUIRE(ifs.good());
+    const std::string qwen_jinja((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+    REQUIRE(!qwen_jinja.empty());
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>",
+                  "<tool_call>", "</tool_call>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL,
+                  RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = qwen_jinja;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    vv.add("<think>");
+    vv.add("</think>");
+    vv.add("<tool_call>");
+    vv.add("</tool_call>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    struct QwenTok : ITokenizer {
+        int32_t eos() const override { return 1; }
+        int32_t bos() const override { return -1; }
+        std::vector<int32_t> encode(const std::string& text, bool, bool) const override {
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < text.size();) {
+                if (text.compare(i, 7, "<think>") == 0)       { out.push_back(3); i += 7;  continue; }
+                if (text.compare(i, 8, "</think>") == 0)      { out.push_back(4); i += 8;  continue; }
+                if (text.compare(i, 11, "<tool_call>") == 0)  { out.push_back(5); i += 11; continue; }
+                if (text.compare(i, 12, "</tool_call>") == 0) { out.push_back(6); i += 12; continue; }
+                out.push_back(6 + (int32_t)(unsigned char)text[i]);
+                ++i;
+            }
+            return out;
+        }
+        std::string decode(const std::vector<int32_t>& ids) const override {
+            std::string s;
+            for (int32_t id : ids) {
+                if (id == 3) s += "<think>";
+                else if (id == 4) s += "</think>";
+                else if (id == 5) s += "<tool_call>";
+                else if (id == 6) s += "</tool_call>";
+                else if (id > 6 && id < 6 + 128) s.push_back((char)(id - 6));
+            }
+            return s;
+        }
+        std::string token_bytes(int32_t id) const override { return decode({ id }); }
+        std::string reply_bytes(int32_t id) const override { return id <= 6 ? "" : decode({ id }); }
+        VocabInfo vocab_info() const override {
+            VocabInfo i;
+            i.n_tokens = 6 + 127;
+            i.bos = -1;
+            i.eos = 1;
+            i.add_bos = false;
+            return i;
+        }
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::unique_ptr<IDetokenizer>(new FakeDetok());
+        }
+    };
+
+    Fixture f;
+    server::ChatTemplateBridge chat;
+    REQUIRE_EQ(chat.init(vocab), RAD_OK);
+    REQUIRE(chat.supports_tools());
+    server::GrammarBridge gram(&vv);
+    QwenTok qtok;
+
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat;
+    deps.grammar = &gram;
+    deps.tok     = &qtok;
+
+    const std::string tools_json = R"([
+        {"type":"function","function":{"name":"get_weather","description":"Weather",
+         "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        {"type":"function","function":{"name":"get_time","description":"Time",
+         "parameters":{"type":"object","properties":{}}}}
+    ])";
+
+    const std::string req_body =
+        R"({"model":"test-model","messages":[{"role":"user","content":"Weather in Paris?"}],)"
+        R"("tools":)" + tools_json + R"(,"tool_choice":"required"})";
+    OaiRequest r1, r2;
+    ApiError err;
+    REQUIRE_EQ(parse_chat_request(req_body, deps, f.limits(), &r1, &err), RAD_OK);
+    CHECK(r1.sp.grammar_defer_think);
+    CHECK(!r1.sp.grammar_lazy);
+    CHECK(r1.sp.grammar_prefix.empty());
+    CHECK(r1.sp.grammar_defer_think_breaks == (std::vector<std::string>{ "<tool_call>\n" }));
+    CHECK_EQ(r1.sp.reasoning.close, 4);
+    CHECK(r1.sp.reasoning.starts_open);
+    REQUIRE(r1.sp.grammar_program != nullptr);
+
+    REQUIRE_EQ(parse_chat_request(req_body, deps, f.limits(), &r2, &err), RAD_OK);
+    CHECK(r2.sp.grammar_defer_think);
+    CHECK(r2.sp.grammar_defer_think_breaks == r1.sp.grammar_defer_think_breaks);
+    CHECK(r2.sp.grammar_program.get() == r1.sp.grammar_program.get());
+
+    /* Differential bit-identical mask parity vs eager render */
+    {
+        ChatRenderOptions opt_eag;
+        opt_eag.allow_defer_think = false;
+        opt_eag.tool_choice       = "required";
+        ChatRender eager_render;
+        std::string rwhy;
+        const json msgs = json::array({ json{ { "role", "user" }, { "content", "Weather in Paris?" } } });
+        const json tools = json::parse(tools_json);
+        REQUIRE_EQ(chat.apply(msgs, tools, opt_eag, &eager_render, &rwhy), RAD_OK);
+        CHECK(!eager_render.grammar_defer_think);
+        CHECK(eager_render.grammar_defer_think_breaks.empty());
+
+        const int64_t n_words = grammar_mask_words(vv.n_tokens());
+        auto diff_check = [&](const std::string& reply, bool expect_eog, bool check_zero_all) {
+            GrammarSpec sd, se;
+            sd.kind         = GrammarKind::Gbnf;
+            sd.text         = r1.sp.grammar;
+            sd.defer_think  = true;
+            sd.think_span   = r1.sp.reasoning;
+            sd.think_breaks = r1.sp.grammar_defer_think_breaks;
+            se.kind         = GrammarKind::Gbnf;
+            se.text         = eager_render.grammar;
+            se.prefix       = eager_render.generation_prompt;
+            std::unique_ptr<GrammarBackend> gd, ge;
+            std::string gerr;
+            REQUIRE_EQ(grammar_create(sd, vv, &gd, &gerr), RAD_OK);
+            REQUIRE_EQ(grammar_create(se, vv, &ge, &gerr), RAD_OK);
+
+            const uint64_t w0 = gd->masks_walked();
+            uint64_t think_steps_skipped = 0;
+            std::vector<int32_t> toks = qtok.encode(reply, false, true);
+            std::vector<uint32_t> md((size_t)n_words, 0u), me((size_t)n_words, 0u);
+            for (size_t i = 0; i <= toks.size(); ++i) {
+                CHECK_EQ(gd->complete(), ge->complete());
+                if (gd->deferring_think()) {
+                    CHECK(!gd->constrains());
+                    ++think_steps_skipped;
+                }
+                REQUIRE_EQ(gd->fill_mask(md.data(), n_words), RAD_OK);
+                REQUIRE_EQ(ge->fill_mask(me.data(), n_words), RAD_OK);
+                if (gd->deferring_think() || check_zero_all) CHECK_EQ(gd->masks_walked(), w0);
+                if (gd->deferring_think() && !gd->complete()) {
+                    md[(size_t)(1 >> 5)] &= ~(1u << (uint32_t)(1 & 31));
+                }
+                CHECK(md == me);
+                if (i < toks.size()) {
+                    REQUIRE_EQ(gd->accept_token(toks[i]), RAD_OK);
+                    REQUIRE_EQ(ge->accept_token(toks[i]), RAD_OK);
+                }
+            }
+            CHECK(think_steps_skipped > 10);
+            CHECK_EQ(gd->accept_token(1) == RAD_OK, expect_eog);
+            CHECK_EQ(ge->accept_token(1) == RAD_OK, expect_eog);
+        };
+
+        diff_check("Long chain of thought before calling weather tool.\n</think>\n\n"
+                   "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                   "</function>\n</tool_call>", true, false);
+        diff_check("Direct break without closing think.<tool_call>\n<function=get_weather>\n"
+                   "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>", true, true);
+        diff_check("Prose <tool_call>\n mention inside thought.\n</think>\n\n"
+                   "<tool_call>\n<function=get_time>\n</function>\n</tool_call>", true, false);
+    }
+
+    /* Named tool_choice */
+    {
+        const std::string named_body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"Weather?"}],)"
+            R"("tools":)" + tools_json +
+            R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}}})";
+        OaiRequest rn;
+        REQUIRE_EQ(parse_chat_request(named_body, deps, f.limits(), &rn, &err), RAD_OK);
+        CHECK(rn.sp.grammar_defer_think);
+        CHECK(rn.sp.grammar_defer_think_breaks == (std::vector<std::string>{ "<tool_call>\n" }));
+    }
+
+    /* tool_choice: "auto" stays lazy; enable_thinking: false & reasoning_effort: "none" stay eager */
+    {
+        const std::string auto_body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],)"
+            R"("tools":)" + tools_json + R"(,"tool_choice":"auto"})";
+        OaiRequest ra;
+        REQUIRE_EQ(parse_chat_request(auto_body, deps, f.limits(), &ra, &err), RAD_OK);
+        CHECK(ra.sp.grammar_lazy);
+        CHECK(!ra.sp.grammar_defer_think);
+        CHECK(ra.sp.grammar_defer_think_breaks.empty());
+    }
+    for (const std::string& extra : { std::string(R"(,"enable_thinking":false)"),
+                                      std::string(R"(,"reasoning_effort":"none")") }) {
+        const std::string body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],)"
+            R"("tools":)" + tools_json + R"(,"tool_choice":"required")" + extra + "}";
+        OaiRequest rnt;
+        REQUIRE_EQ(parse_chat_request(body, deps, f.limits(), &rnt, &err), RAD_OK);
+        CHECK(!rnt.sp.grammar_defer_think);
+        CHECK(rnt.sp.grammar_defer_think_breaks.empty());
+        CHECK(!rnt.sp.reasoning.starts_open);
     }
 }
 

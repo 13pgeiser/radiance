@@ -25,6 +25,7 @@
 #include "chatdiff.h"
 #include "rad_builder.h"
 #include "sample/gbnf.h"
+#include "sample/grammar.h"
 #include "sample/vocab_view.h"
 #include "server/adapters.h"
 #include "server/json_partial.h"
@@ -3040,6 +3041,234 @@ TEST(reply_stream_finish_is_idempotent_and_ignores_post_finish_feed) {
     CHECK_EQ(s->message().content, snap.content);
     CHECK_EQ(s->message().calls.size(), snap.calls.size());
     CHECK_EQ(s->message().calls[0].arguments, snap.calls[0].arguments);
+}
+
+TEST(chat_format_grammar_defer_think_tool_required_and_breaks) {
+    /* Verify `chat_format_grammar(..., req.defer_think = true)` enables lossless `<think>`
+     * deferral on `tool_choice: "required"` and named `tool_choice` across Qwen4 XML, Hermes,
+     * DeepSeek section-wrapped, and Gemma4 formats (all of which set `reasoning_breaks`), while
+     * preserving 100% bit-identical differential mask parity vs eager `reasoning_expr`. */
+    static const SimpleVocab vocab = [] {
+        SimpleVocab v;
+        v.add("<|im_end|>", /*eog=*/true);
+        v.add("<think>");
+        v.add("</think>");
+        v.add("<tool_call>");
+        v.add("</tool_call>");
+        for (int c = 1; c < 128; ++c) v.add(std::string(1, (char)c));
+        return v;
+    }();
+    constexpr int32_t kEos = 0, kOpen = 1, kClose = 2, kTcOpen = 3, kTcClose = 4;
+    auto enc = [&](const std::string& s) -> std::vector<int32_t> {
+        std::vector<int32_t> out;
+        for (size_t i = 0; i < s.size();) {
+            if (s.compare(i, 7, "<think>") == 0)       { out.push_back(kOpen);    i += 7;  continue; }
+            if (s.compare(i, 8, "</think>") == 0)      { out.push_back(kClose);   i += 8;  continue; }
+            if (s.compare(i, 11, "<tool_call>") == 0)  { out.push_back(kTcOpen);  i += 11; continue; }
+            if (s.compare(i, 12, "</tool_call>") == 0) { out.push_back(kTcClose); i += 12; continue; }
+            out.push_back(5 + (int32_t)(unsigned char)s[i] - 1);
+            ++i;
+        }
+        return out;
+    };
+
+    ChatFormat qwen;
+    qwen.name             = "qwen4-xml";
+    qwen.reasoning_open   = "<think>\n";
+    qwen.reasoning_close  = "\n</think>\n\n";
+    qwen.reasoning_breaks = { "<tool_call>\n" };
+    qwen.call_open        = "<tool_call>\n";
+    qwen.call_close       = "</tool_call>";
+    qwen.name_prefix      = "<function=";
+    qwen.name_suffix      = ">\n";
+    qwen.call_end         = "</function>\n";
+    qwen.arg_prefix       = "<parameter=";
+    qwen.arg_name_suffix  = ">\n";
+    qwen.arg_value_suffix = "</parameter>\n";
+    qwen.triggers         = { "<tool_call>\n" };
+    std::string why;
+    REQUIRE_EQ(chat_format_check(qwen, &why), RAD_OK);
+
+    const json tools = json::parse(R"([
+        {"type":"function","function":{"name":"get_weather","description":"Weather",
+         "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        {"type":"function","function":{"name":"get_time","description":"Time",
+         "parameters":{"type":"object","properties":{}}}}
+    ])");
+    const std::string gp = "<|im_start|>assistant\n<think>\n";
+
+    for (const std::string& only : { std::string(""), std::string("get_weather") }) {
+        ChatGrammarRequest rq_def, rq_eag;
+        rq_def.tools             = &tools;
+        rq_def.generation_prompt = gp;
+        rq_def.require_call      = true;
+        rq_def.only_tool         = only;
+        rq_def.defer_think       = true;
+        rq_eag                   = rq_def;
+        rq_eag.defer_think       = false;
+
+        ChatGrammar g_def, g_eag;
+        REQUIRE_EQ(chat_format_grammar(qwen, rq_def, &g_def, &why), RAD_OK);
+        REQUIRE_EQ(chat_format_grammar(qwen, rq_eag, &g_eag, &why), RAD_OK);
+        CHECK(g_def.defer_think);
+        CHECK(!g_def.lazy);
+        CHECK(g_def.defer_think_breaks == qwen.reasoning_breaks);
+        CHECK(!g_eag.defer_think);
+        CHECK(g_eag.defer_think_breaks.empty());
+
+        ReasoningSpan span;
+        span.open        = kOpen;
+        span.close       = kClose;
+        span.starts_open = true;
+        span.set_close_seq(&kClose, 1);
+
+        const int64_t n_words = grammar_mask_words(vocab.n_tokens());
+        auto verify_seq = [&](const std::string& reply, bool expect_eog_ok,
+                              bool expect_zero_walks_whole) {
+            GrammarSpec sd, se;
+            sd.kind         = GrammarKind::Gbnf;
+            sd.text         = g_def.text;
+            sd.defer_think  = true;
+            sd.think_span   = span;
+            sd.think_breaks = g_def.defer_think_breaks;
+            se.kind         = GrammarKind::Gbnf;
+            se.text         = g_eag.text;
+            se.prefix       = gp;
+            std::unique_ptr<GrammarBackend> gd, ge;
+            std::string ge_err;
+            REQUIRE_EQ(grammar_create(sd, vocab, &gd, &ge_err), RAD_OK);
+            REQUIRE_EQ(grammar_create(se, vocab, &ge, &ge_err), RAD_OK);
+
+            const uint64_t w0 = gd->masks_walked();
+            std::vector<int32_t> toks = enc(reply);
+            std::vector<uint32_t> md((size_t)n_words, 0u), me((size_t)n_words, 0u);
+            for (size_t i = 0; i <= toks.size(); ++i) {
+                CHECK_EQ(gd->complete(), ge->complete());
+                REQUIRE_EQ(gd->fill_mask(md.data(), n_words), RAD_OK);
+                REQUIRE_EQ(ge->fill_mask(me.data(), n_words), RAD_OK);
+                if (gd->deferring_think() || expect_zero_walks_whole) {
+                    CHECK_EQ(gd->masks_walked(), w0);
+                }
+                if (gd->deferring_think() && !gd->complete()) {
+                    md[(size_t)(kEos >> 5)] &= ~(1u << (uint32_t)(kEos & 31));
+                }
+                CHECK(md == me);
+                if (i < toks.size()) {
+                    REQUIRE_EQ(gd->accept_token(toks[i]), RAD_OK);
+                    REQUIRE_EQ(ge->accept_token(toks[i]), RAD_OK);
+                }
+            }
+            CHECK_EQ(gd->complete(), expect_eog_ok);
+            CHECK_EQ(gd->accept_token(kEos) == RAD_OK, expect_eog_ok);
+            CHECK_EQ(ge->accept_token(kEos) == RAD_OK, expect_eog_ok);
+        };
+
+        verify_seq("Plan carefully.\n</think>\n\n"
+                   "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                   "</function>\n</tool_call>",
+                   true, false);
+        verify_seq("Skipping close.<tool_call>\n<function=get_weather>\n"
+                   "<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>",
+                   true, true);
+        verify_seq("Will use <tool_call>\n after verifying.\n</think>\n\n"
+                   "<tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n"
+                   "</function>\n</tool_call>",
+                   true, false);
+        verify_seq("Still thinking about tools...", false, true);
+        if (only == "get_weather") {
+            verify_seq("Direct wrong tool:<tool_call>\n<function=get_time>\n</function>\n</tool_call>",
+                       false, true);
+        }
+    }
+
+    /* Hermes, DeepSeek (section-wrapped), and Gemma4 all defer cleanly on required tool calls. */
+    {
+        ChatFormat hm;
+        hm.name                = "object-call";
+        hm.reasoning_open      = "<think>\n";
+        hm.reasoning_close     = "</think>\n";
+        hm.reasoning_breaks    = { "<tool_call>\n" };
+        hm.reasoning_in_prompt = ChatThink::FromPrompt;
+        hm.call_open           = "<tool_call>\n";
+        hm.call_close          = "</tool_call>";
+        hm.name_prefix         = "<function=";
+        hm.name_suffix         = ">";
+        hm.call_end            = "</function>";
+        hm.args_form           = ChatArgs::Object;
+        hm.triggers            = { "<tool_call>\n" };
+        REQUIRE_EQ(chat_format_check(hm, &why), RAD_OK);
+        ChatFormat ds, g4;
+        REQUIRE_EQ(chat_format_from_abi(rad::arch::deepseek41_chat_format(), &ds, &why), RAD_OK);
+        REQUIRE_EQ(chat_format_from_abi(rad::arch::gemma4_chat_format(), &g4, &why), RAD_OK);
+        for (const ChatFormat* fp : { &hm, &ds, &g4 }) {
+            ChatGrammarRequest rq;
+            rq.tools             = &tools;
+            rq.generation_prompt = fp->reasoning_open;
+            rq.require_call      = true;
+            rq.defer_think       = true;
+            ChatGrammar g;
+            REQUIRE_EQ(chat_format_grammar(*fp, rq, &g, &why), RAD_OK);
+            CHECK(g.defer_think);
+            CHECK(g.defer_think_breaks == fp->reasoning_breaks);
+        }
+    }
+
+    /* Safety guards: Harmony, extract_reasoning=false, response_format+tools with breaks,
+     * generation_prompt already containing a break or partial close, and tool_start missing from
+     * breaks stay eager. */
+    {
+        ChatFormat harm;
+        harm.name      = "harmony";
+        harm.args_form = ChatArgs::Harmony;
+        ChatGrammarRequest rq;
+        rq.tools        = &tools;
+        rq.require_call = true;
+        rq.defer_think  = true;
+        ChatGrammar g;
+        REQUIRE_EQ(chat_format_grammar(harm, rq, &g, &why), RAD_OK);
+        CHECK(!g.defer_think);
+        CHECK(g.defer_think_breaks.empty());
+
+        rq.extract_reasoning = false;
+        rq.generation_prompt = gp;
+        REQUIRE_EQ(chat_format_grammar(qwen, rq, &g, &why), RAD_OK);
+        CHECK(!g.defer_think);
+
+        const json schema = { { "type", "object" }, { "properties", { { "x", { { "type", "integer" } } } } } };
+        ChatGrammarRequest rq_rf;
+        rq_rf.tools             = &tools;
+        rq_rf.json_schema       = &schema;
+        rq_rf.generation_prompt = gp;
+        rq_rf.defer_think       = true;
+        REQUIRE_EQ(chat_format_grammar(qwen, rq_rf, &g, &why), RAD_OK);
+        CHECK(!g.defer_think);
+
+        for (const std::string& bad_gp : {
+                 std::string("<|im_start|>assistant\n<think>\n<tool_call>\n"),
+                 std::string("<|im_start|>assistant\n<think>\n<tool_call>"),
+                 std::string("<|im_start|>assistant\n<think>\n</thin"),
+                 std::string("<|im_start|>assistant\n") }) {
+            ChatGrammarRequest rq_gp;
+            rq_gp.tools             = &tools;
+            rq_gp.generation_prompt = bad_gp;
+            rq_gp.require_call      = true;
+            rq_gp.defer_think       = true;
+            REQUIRE_EQ(chat_format_grammar(qwen, rq_gp, &g, &why), RAD_OK);
+            CHECK(!g.defer_think);
+            CHECK(g.defer_think_breaks.empty());
+        }
+
+        ChatFormat sec_mismatch;
+        REQUIRE_EQ(chat_format_from_abi(rad::arch::deepseek41_chat_format(), &sec_mismatch, &why), RAD_OK);
+        sec_mismatch.reasoning_breaks = { sec_mismatch.name_prefix };
+        ChatGrammarRequest rq_sm;
+        rq_sm.tools             = &tools;
+        rq_sm.generation_prompt = sec_mismatch.reasoning_open;
+        rq_sm.require_call      = true;
+        rq_sm.defer_think       = true;
+        REQUIRE_EQ(chat_format_grammar(sec_mismatch, rq_sm, &g, &why), RAD_OK);
+        CHECK(!g.defer_think);
+    }
 }
 
 RAD_TEST_MAIN()

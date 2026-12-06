@@ -46,6 +46,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.supports_logprobs = opt_.supports_logprobs;
     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
     lim_.default_thinking_budget = opt_.default_thinking_budget;
+    lim_.defer_think_grammar = opt_.defer_think_grammar;
     lim_.default_sampling = opt_.default_sampling;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;

@@ -662,7 +662,9 @@ public:
         out->input_spans       = std::move(p.input_spans);
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
-        out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
+        out->preserved_tokens    = declared_ ? chat_format_markers(f) : p.preserved_tokens;
+        out->grammar_defer_think = false;
+        out->grammar_defer_think_breaks.clear();
         out->grammar_triggers.clear();
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the
@@ -685,50 +687,27 @@ public:
             field(opt.tool_choice);
             field(opt.tool_name);
             field(opt.reasoning_format);
-            built_key += opt.parallel_tool_calls ? '\x01' : '\x00';
+            built_key += opt.parallel_tool_calls    ? '\x01' : '\x00';
+            built_key += opt.enable_thinking        ? '\x01' : '\x00';
+            built_key += opt.allow_defer_think      ? '\x01' : '\x00';
+            built_key += opt.add_generation_prompt  ? '\x01' : '\x00';
+            built_key += opt.continue_final.empty() ? '\x01' : '\x00';
             std::lock_guard<std::mutex> lk(built_mu_);
             const auto it = built_.find(built_key);
             if (it != built_.end()) {
                 const BuiltCall& b = it->second;
-                out->grammar           = b.grammar;
-                out->grammar_lazy      = b.grammar_lazy;
-                out->grammar_triggers  = b.triggers;
-                out->parser            = b.parser;
-                out->think_open        = b.think_open;
-                out->think_close       = b.think_close;
-                out->think_frame       = b.think_frame;
-                out->think_starts_open = b.think_starts_open;
+                out->grammar                    = b.grammar;
+                out->grammar_lazy               = b.grammar_lazy;
+                out->grammar_defer_think        = b.grammar_defer_think;
+                out->grammar_defer_think_breaks = b.grammar_defer_think_breaks;
+                out->grammar_triggers           = b.triggers;
+                out->parser                     = b.parser;
+                out->think_open                 = b.think_open;
+                out->think_close                = b.think_close;
+                out->think_frame                = b.think_frame;
+                out->think_starts_open          = b.think_starts_open;
                 return RAD_OK;
             }
-        }
-
-        if (calls || doc) {
-            /* The grammar, and the words that trigger it, come from the reply format: the same
-             * description the parser reads the reply back with. */
-            const Json schema = doc ? Json::parse(opt.json_schema, nullptr, false) : Json();
-            ChatGrammarRequest gq;
-            gq.tools               = calls ? &tools : nullptr;
-            gq.json_schema         = doc && schema.is_object() ? &schema : nullptr;
-            gq.generation_prompt   = p.generation_prompt;
-            gq.parallel_tool_calls = opt.parallel_tool_calls;
-            gq.extract_reasoning   = opt.reasoning_format != "none";
-            gq.require_call        = calls && opt.tool_choice == "required";
-            gq.only_tool           = opt.tool_name;
-            ChatGrammar g;
-            std::string gerr;
-            if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
-                if (why) *why = "the grammar for this request could not be built: " + gerr;
-                return RAD_E_INVAL;
-            }
-            out->grammar      = std::move(g.text);
-            out->grammar_lazy = g.lazy;
-            for (const std::string& w : g.trigger_words)
-                out->grammar_triggers.push_back({ kTriggerWord, w });
-        } else {
-            out->grammar      = std::move(p.grammar);
-            out->grammar_lazy = p.grammar_lazy;
-            for (const auto& t : p.grammar_triggers)
-                out->grammar_triggers.push_back({ t.type, t.value });
         }
 
         ReplyOptions ro;
@@ -746,6 +725,48 @@ public:
             return ps;
         }
         const ReasoningMarkers rm = rp->reasoning();
+        /* Defer grammar masking until `</think>` completes whenever the generation prompt leaves
+         * the reply open inside a reasoning block (requiring an explicit opener and generation
+         * prompt, and skipping assistant prefills and prompts that already contain the closer). */
+        const bool can_defer_think =
+            opt.allow_defer_think && opt.enable_thinking && opt.add_generation_prompt &&
+            opt.reasoning_format != "none" && opt.continue_final.empty() &&
+            f.has_reasoning() && rm.starts_open && !rm.open.empty() && !rm.close.empty() &&
+            p.generation_prompt.find(rm.close) == std::string::npos;
+
+        if (calls || doc) {
+            /* The grammar, and the words that trigger it, come from the reply format: the same
+             * description the parser reads the reply back with. */
+            const Json schema = doc ? Json::parse(opt.json_schema, nullptr, false) : Json();
+            ChatGrammarRequest gq;
+            gq.tools               = calls ? &tools : nullptr;
+            gq.json_schema         = doc && schema.is_object() ? &schema : nullptr;
+            gq.generation_prompt   = p.generation_prompt;
+            gq.parallel_tool_calls = opt.parallel_tool_calls;
+            gq.extract_reasoning   = opt.reasoning_format != "none";
+            gq.require_call        = calls && opt.tool_choice == "required";
+            gq.only_tool           = opt.tool_name;
+            gq.defer_think         = can_defer_think;
+            ChatGrammar g;
+            std::string gerr;
+            if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
+                if (why) *why = "the grammar for this request could not be built: " + gerr;
+                return RAD_E_INVAL;
+            }
+            out->grammar                    = std::move(g.text);
+            out->grammar_lazy               = g.lazy;
+            out->grammar_defer_think        = g.defer_think;
+            out->grammar_defer_think_breaks = std::move(g.defer_think_breaks);
+            for (const std::string& w : g.trigger_words)
+                out->grammar_triggers.push_back({ kTriggerWord, w });
+        } else {
+            out->grammar             = std::move(p.grammar);
+            out->grammar_lazy        = p.grammar_lazy;
+            out->grammar_defer_think = false;
+            for (const auto& t : p.grammar_triggers)
+                out->grammar_triggers.push_back({ t.type, t.value });
+        }
+
         out->think_open        = rm.open;
         out->think_close       = rm.close;
         out->think_frame       = rm.frame;
@@ -753,14 +774,16 @@ public:
         out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
         if (!built_key.empty()) {
             BuiltCall b;
-            b.grammar           = out->grammar;
-            b.grammar_lazy      = out->grammar_lazy;
-            b.triggers          = out->grammar_triggers;
-            b.parser            = out->parser;
-            b.think_open        = out->think_open;
-            b.think_close       = out->think_close;
-            b.think_frame       = out->think_frame;
-            b.think_starts_open = out->think_starts_open;
+            b.grammar                    = out->grammar;
+            b.grammar_lazy               = out->grammar_lazy;
+            b.grammar_defer_think        = out->grammar_defer_think;
+            b.grammar_defer_think_breaks = out->grammar_defer_think_breaks;
+            b.triggers                   = out->grammar_triggers;
+            b.parser                     = out->parser;
+            b.think_open                 = out->think_open;
+            b.think_close                = out->think_close;
+            b.think_frame                = out->think_frame;
+            b.think_starts_open          = out->think_starts_open;
             std::lock_guard<std::mutex> lk(built_mu_);
             if (built_.size() >= 32) built_.clear();
             built_.emplace(std::move(built_key), std::move(b));
@@ -777,6 +800,8 @@ private:
     struct BuiltCall {
         std::string grammar;
         bool grammar_lazy = false;
+        bool grammar_defer_think = false;
+        std::vector<std::string> grammar_defer_think_breaks;
         std::vector<SamplingParams::GrammarTrigger> triggers;
         std::shared_ptr<IReplyParser> parser;
         std::string think_open, think_close, think_frame;

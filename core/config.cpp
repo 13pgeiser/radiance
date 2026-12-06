@@ -1358,6 +1358,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    limit. Needs a reasoning block that ends in one token, as </think> is",
                 &Config::thinking_token_budget, 0, INT32_MAX,
                 [](const Config& c) { return c.thinking_token_budget < 0 ? std::string("none") : num_s(c.thinking_token_budget); }),
+        opt_bool("--defer-think-grammar", "MODE",
+                "on (default) | off -- keep constrained-decoding grammars (response_format,\n"
+                "                                    tool_choice required/named) dormant during <think>...</think> (zero\n"
+                "                                    GBNF mask walks while reasoning, O(1) EOG suppression, bit-exact\n"
+                "                                    parity with eager masking); off forces eager masking from token 0",
+                &Config::defer_think_grammar, "on", "off"),
         opt_samp_of("--typical-p", "F",
                 "default typical_p, (0, 1]. This flag and the eleven below set the default\n"
                 "                                    for requests that do not name the field; a request that names it wins",

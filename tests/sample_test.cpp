@@ -3690,4 +3690,475 @@ TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
     CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
 }
 
+TEST(deferred_think_grammar_sampler_speculation_prompt_states_and_force_close) {
+    SimpleVocab v;
+    const int32_t t_eos      = v.add("<eos>", /*eog=*/true);
+    const int32_t t_open     = v.add("<think>");
+    const int32_t t_close    = v.add("</think>");
+    const int32_t t_prose    = v.add("reasoning");
+    const int32_t t_bad      = v.add("BAD");
+    const int32_t t_lbrace   = v.add("{");
+    const int32_t t_key      = v.add("\"a\":");
+    const int32_t t_one      = v.add("1");
+    const int32_t t_rbrace   = v.add("}");
+    const int32_t t_nl       = v.add("\n");
+    const int64_t n_vocab    = v.n_tokens();
+
+    const std::string gbnf = "root ::= \"{\" \"\\\"a\\\":\" \"1\" \"}\"\n";
+    std::shared_ptr<const GbnfProgram> prog;
+    std::string err;
+    REQUIRE_EQ(gbnf_compile(gbnf, "root", &v, &prog, &err), RAD_OK);
+    REQUIRE(prog != nullptr);
+
+    HostChain ch(n_vocab, /*max_seqs=*/4, /*max_spec=*/6);
+    NEED_CHAIN(ch)
+    ch.s.attach_vocab(&v);
+
+    auto bit_set = [&](int64_t row, int32_t tok) -> bool {
+        const uint32_t* m = ch.s.staged_mask(row);
+        return (m[tok >> 5] & (1u << (uint32_t)(tok & 31))) != 0u;
+    };
+
+    std::vector<uint32_t> eager_root_mask((size_t)ch.s.mask_words(), 0u);
+    {
+        SamplingParams sp_e = greedy_params();
+        sp_e.grammar         = gbnf;
+        sp_e.grammar_program = prog;
+        Request re = make_req(100, { t_prose }, sp_e);
+        REQUIRE_EQ(ch.s.begin_request(re.id, sp_e, &err, &re.prompt), RAD_OK);
+        REQUIRE_EQ(ch.s.build_step({ &re }), RAD_OK);
+        int64_t n = 0;
+        const DeviceSampleParams* ps = ch.s.staged_params(&n);
+        REQUIRE_EQ(n, (int64_t)1);
+        CHECK((ps[0].flags & RAD_SP_MASK) != 0);
+        const uint32_t* m = ch.s.staged_mask(0);
+        eager_root_mask.assign(m, m + ch.s.mask_words());
+        ch.s.end_request(re.id);
+    }
+
+    /* 1. Single-token </think> + chain & tree speculation + zero grammar_mask_fills() in <think>. */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar               = gbnf;
+        sp.grammar_program       = prog;
+        sp.grammar_defer_think   = true;
+        sp.reasoning.open        = t_open;
+        sp.reasoning.close       = t_close;
+        sp.reasoning.starts_open = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(1, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        CHECK(ch.s.allows_speculation(r.id));
+        CHECK(ch.s.speculation_fixed(r.id));
+
+        const uint64_t fills0 = ch.s.grammar_mask_fills();
+        for (int s = 0; s < 4; ++s) {
+            REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+            int64_t n = 0;
+            const DeviceSampleParams* ps = ch.s.staged_params(&n);
+            REQUIRE_EQ(n, (int64_t)1);
+            CHECK((ps[0].flags & RAD_SP_MASK) != 0);
+            CHECK(!bit_set(0, t_eos));
+            CHECK(bit_set(0, t_prose) && bit_set(0, t_bad) && bit_set(0, t_close));
+            REQUIRE_EQ(ch.s.accept_token(r.id, t_prose), RAD_OK);
+            r.output.push_back(t_prose);
+        }
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+
+        int32_t chain_draft[4] = { t_prose, t_close, t_lbrace, t_bad };
+        r.draft   = chain_draft;
+        r.n_draft = 4;
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0 + 2);
+        {
+            int64_t n = 0;
+            const DeviceSampleParams* ps = ch.s.staged_params(&n);
+            REQUIRE_EQ(n, (int64_t)5);
+            CHECK(!bit_set(0, t_eos) && bit_set(0, t_prose) && bit_set(0, t_close));
+            CHECK(!bit_set(1, t_eos) && bit_set(1, t_prose) && bit_set(1, t_close));
+            CHECK((ps[2].flags & RAD_SP_MASK) != 0);
+            CHECK((ps[3].flags & RAD_SP_MASK) != 0);
+            CHECK((ps[4].flags & RAD_SP_MASK) == 0);
+            const uint32_t* m2 = ch.s.staged_mask(2);
+            for (int64_t w = 0; w < ch.s.mask_words(); ++w)
+                CHECK_EQ(m2[w], eager_root_mask[(size_t)w]);
+            CHECK(bit_set(2, t_lbrace) && !bit_set(2, t_prose));
+            CHECK(bit_set(3, t_key)    && !bit_set(3, t_lbrace));
+        }
+
+        r.draft   = nullptr;
+        r.n_draft = 0;
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_prose), RAD_OK);
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_prose), RAD_OK);
+        r.output.push_back(t_prose);
+        r.output.push_back(t_prose);
+        const uint64_t fills_after_reject = ch.s.grammar_mask_fills();
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills_after_reject);
+        CHECK(!bit_set(0, t_eos) && bit_set(0, t_prose) && bit_set(0, t_close));
+
+        int32_t tree_draft[4] = { t_prose, t_close, t_lbrace, t_prose };
+        int32_t tree_par[4]   = { 0, 0, 2, 1 };
+        r.draft        = tree_draft;
+        r.draft_parent = tree_par;
+        r.n_draft      = 4;
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills_after_reject + 2);
+        {
+            int64_t n = 0;
+            const DeviceSampleParams* ps = ch.s.staged_params(&n);
+            REQUIRE_EQ(n, (int64_t)5);
+            CHECK(!bit_set(0, t_eos) && bit_set(0, t_prose));
+            CHECK(!bit_set(1, t_eos) && bit_set(1, t_prose));
+            CHECK((ps[2].flags & RAD_SP_MASK) != 0);
+            CHECK(bit_set(2, t_lbrace) && !bit_set(2, t_prose));
+            CHECK((ps[3].flags & RAD_SP_MASK) != 0);
+            CHECK(bit_set(3, t_key) && !bit_set(3, t_lbrace));
+            CHECK(!bit_set(4, t_eos) && bit_set(4, t_prose));
+        }
+        r.draft        = nullptr;
+        r.draft_parent = nullptr;
+        r.n_draft      = 0;
+
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_close), RAD_OK);
+        r.output.push_back(t_close);
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        {
+            int64_t n = 0;
+            const DeviceSampleParams* ps = ch.s.staged_params(&n);
+            CHECK((ps[0].flags & RAD_SP_MASK) != 0);
+            const uint32_t* m0 = ch.s.staged_mask(0);
+            for (int64_t w = 0; w < ch.s.mask_words(); ++w)
+                CHECK_EQ(m0[w], eager_root_mask[(size_t)w]);
+        }
+        for (int32_t tok : { t_lbrace, t_key, t_one, t_rbrace, t_eos })
+            REQUIRE_EQ(ch.s.accept_token(r.id, tok), RAD_OK);
+        ch.s.end_request(r.id);
+    }
+
+    /* 2. Prompt tail states: already closed / off / unclosed <think>. */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar               = gbnf;
+        sp.grammar_program       = prog;
+        sp.grammar_defer_think   = true;
+        sp.reasoning.open        = t_open;
+        sp.reasoning.close       = t_close;
+        sp.reasoning.starts_open = false;
+        sp.reasoning.set_open_seq(&t_open, 1);
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r_closed = make_req(2, { t_open, t_nl, t_nl, t_close, t_nl, t_nl }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r_closed.id, sp, &err, &r_closed.prompt), RAD_OK);
+        REQUIRE_EQ(ch.s.build_step({ &r_closed }), RAD_OK);
+        CHECK(bit_set(0, t_lbrace) && !bit_set(0, t_prose));
+        ch.s.end_request(r_closed.id);
+
+        Request r_off = make_req(3, { t_prose }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r_off.id, sp, &err, &r_off.prompt), RAD_OK);
+        REQUIRE_EQ(ch.s.build_step({ &r_off }), RAD_OK);
+        CHECK(bit_set(0, t_lbrace) && !bit_set(0, t_prose));
+        ch.s.end_request(r_off.id);
+
+        Request r_open = make_req(4, { t_prose, t_open, t_nl }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r_open.id, sp, &err, &r_open.prompt), RAD_OK);
+        const uint64_t f0 = ch.s.grammar_mask_fills();
+        REQUIRE_EQ(ch.s.build_step({ &r_open }), RAD_OK);
+        CHECK_EQ(ch.s.grammar_mask_fills(), f0);
+        CHECK(!bit_set(0, t_eos) && bit_set(0, t_prose) && bit_set(0, t_close));
+        REQUIRE_EQ(ch.s.accept_token(r_open.id, t_close), RAD_OK);
+        REQUIRE_EQ(ch.s.build_step({ &r_open }), RAD_OK);
+        CHECK_EQ(ch.s.grammar_mask_fills(), f0 + 1);
+        CHECK(bit_set(0, t_lbrace) && !bit_set(0, t_prose));
+        ch.s.end_request(r_open.id);
+    }
+
+    /* 3. thinking_budget force_close + deferred grammar activation on the very next token. */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar               = gbnf;
+        sp.grammar_program       = prog;
+        sp.grammar_defer_think   = true;
+        sp.reasoning.open        = t_open;
+        sp.reasoning.close       = t_close;
+        sp.reasoning.starts_open = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+        sp.thinking_budget       = 2;
+
+        Request r = make_req(5, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+
+        std::vector<float> lg((size_t)n_vocab, -5.0f);
+        lg[(size_t)t_prose] = 10.0f;
+        std::vector<int32_t> tok;
+
+        const uint64_t f0 = ch.s.grammar_mask_fills();
+        for (int i = 0; i < 2; ++i) {
+            CHECK_OK(ch.step({ &r }, lg, &tok));
+            CHECK_EQ(tok[0], t_prose);
+            REQUIRE_EQ(ch.s.accept_token(r.id, tok[0]), RAD_OK);
+            r.output.push_back(tok[0]);
+        }
+        CHECK_EQ(ch.s.grammar_mask_fills(), f0);
+
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        CHECK_EQ(tok[0], t_close);
+        CHECK_EQ(ch.s.grammar_mask_fills(), f0);
+        REQUIRE_EQ(ch.s.accept_token(r.id, tok[0]), RAD_OK);
+        r.output.push_back(tok[0]);
+
+        for (int32_t want : { t_lbrace, t_key, t_one, t_rbrace }) {
+            CHECK_OK(ch.step({ &r }, lg, &tok));
+            CHECK_EQ(tok[0], want);
+            REQUIRE_EQ(ch.s.accept_token(r.id, tok[0]), RAD_OK);
+            r.output.push_back(tok[0]);
+        }
+        CHECK_EQ(ch.s.grammar_mask_fills(), f0 + 4);
+        ch.s.end_request(r.id);
+    }
+
+    /* 4. Tree-speculative verify row past `</think>` does not inherit dormant EOG suppression. */
+    {
+        const std::string ws_end_gbnf = "root ::= \"{\" \"\\\"a\\\":\" \"1\" \"}\" \"\\n\"?\n";
+        SamplingParams sp = greedy_params();
+        sp.grammar               = ws_end_gbnf;
+        sp.grammar_defer_think   = true;
+        sp.reasoning.open        = t_open;
+        sp.reasoning.close       = t_close;
+        sp.reasoning.starts_open = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(7, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        const int32_t tdraft[5] = { t_close, t_lbrace, t_key, t_one, t_rbrace };
+        const int32_t tpar[5]   = { 0, 1, 2, 3, 4 };
+        r.draft        = tdraft;
+        r.draft_parent = tpar;
+        r.n_draft      = 5;
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        CHECK(!bit_set(0, t_eos));
+        CHECK(bit_set(1, t_lbrace) && !bit_set(1, t_eos));
+        CHECK(bit_set(5, t_eos) && bit_set(5, t_nl));
+        ch.s.end_request(r.id);
+    }
+
+    /* 5. Lazy grammar + grammar_defer_think keeps thinking_budget force_close working. */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar               = gbnf;
+        sp.grammar_lazy          = true;
+        sp.grammar_triggers      = { SamplingParams::GrammarTrigger{ 0, "{" } };
+        sp.grammar_defer_think   = true;
+        sp.reasoning.open        = t_open;
+        sp.reasoning.close       = t_close;
+        sp.reasoning.starts_open = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+        sp.thinking_budget       = 1;
+
+        Request r = make_req(8, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        std::vector<float> lg((size_t)n_vocab, -5.0f);
+        lg[(size_t)t_prose] = 10.0f;
+        std::vector<int32_t> tok;
+
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        CHECK_EQ(tok[0], t_prose);
+        REQUIRE_EQ(ch.s.accept_token(r.id, tok[0]), RAD_OK);
+        r.output.push_back(tok[0]);
+
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        CHECK_EQ(tok[0], t_close);
+        ch.s.end_request(r.id);
+    }
+}
+
+TEST(deferred_think_tool_required_breaks_sampler_speculation_and_budget) {
+    SimpleVocab v;
+    const int32_t t_eos      = v.add("<|im_end|>", /*eog=*/true);
+    const int32_t t_open     = v.add("<think>");
+    const int32_t t_close    = v.add("</think>");
+    const int32_t t_prose    = v.add("thinking");
+    const int32_t t_tc_open  = v.add("<tool_call>");
+    const int32_t t_nl       = v.add("\n");
+    const int32_t t_fn       = v.add("<function=ping>\n</function>\n");
+    const int32_t t_tc_close = v.add("</tool_call>");
+    const int64_t n_vocab    = v.n_tokens();
+
+    const std::string gbnf =
+        "root ::= \"\\n\"? \"<tool_call>\\n\" \"<function=ping>\\n</function>\\n\" \"</tool_call>\"\n";
+    std::shared_ptr<const GbnfProgram> prog;
+    std::string err;
+    REQUIRE_EQ(gbnf_compile(gbnf, "root", &v, &prog, &err), RAD_OK);
+
+    HostChain ch(n_vocab, /*max_seqs=*/4, /*max_spec=*/6);
+    NEED_CHAIN(ch)
+    ch.s.attach_vocab(&v);
+
+    auto bit_set = [&](int64_t row, int32_t tok) -> bool {
+        int64_t n = 0;
+        const DeviceSampleParams* ps = ch.s.staged_params(&n);
+        if (row >= n || (ps[row].flags & RAD_SP_MASK) == 0) return true;
+        const uint32_t* m = ch.s.staged_mask(row);
+        return (m[tok >> 5] & (1u << (uint32_t)(tok & 31))) != 0u;
+    };
+
+    /* 1. Tree-speculative verify covering direct `<tool_call>\n` break completion vs sibling. */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = gbnf;
+        sp.grammar_program            = prog;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(201, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        const uint64_t fills0 = ch.s.grammar_mask_fills();
+
+        const int32_t tdraft[5] = { t_tc_open, t_nl, t_fn, t_tc_close, t_prose };
+        const int32_t tpar[5]   = { 0, 1, 2, 3, 0 };
+        r.draft        = tdraft;
+        r.draft_parent = tpar;
+        r.n_draft      = 5;
+
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+        CHECK(!bit_set(0, t_eos));
+        CHECK(!bit_set(1, t_eos));
+        CHECK(!bit_set(2, t_eos));
+        CHECK(!bit_set(3, t_eos));
+        CHECK(bit_set(4, t_eos));
+        CHECK(!bit_set(5, t_eos));
+
+        r.draft = nullptr;
+        r.draft_parent = nullptr;
+        r.n_draft = 0;
+        std::vector<float> lg_eog((size_t)n_vocab, -5.0f);
+        lg_eog[(size_t)t_eos]   = 20.0f;
+        lg_eog[(size_t)t_prose] = 10.0f;
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &r }, lg_eog, &tok));
+        CHECK_EQ(tok[0], t_prose);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+        for (int32_t t : { t_prose, t_tc_open, t_nl, t_fn }) {
+            REQUIRE_EQ(ch.s.accept_token(r.id, t), RAD_OK);
+            r.output.push_back(t);
+            CHECK_OK(ch.step({ &r }, lg_eog, &tok));
+            CHECK_EQ(tok[0], t_prose);
+        }
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_tc_close), RAD_OK);
+        r.output.push_back(t_tc_close);
+        CHECK_OK(ch.step({ &r }, lg_eog, &tok));
+        CHECK_EQ(tok[0], t_eos);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+        ch.s.end_request(r.id);
+    }
+
+    /* 2. Prose `<tool_call>\n` inside `<think>` + `thinking_budget` `force_close`. */
+    {
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = gbnf;
+        sp.grammar_program            = prog;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+        sp.thinking_budget            = 3;
+
+        Request r = make_req(202, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        const uint64_t fills0 = ch.s.grammar_mask_fills();
+
+        for (int32_t t : { t_tc_open, t_nl, t_prose }) {
+            REQUIRE_EQ(ch.s.accept_token(r.id, t), RAD_OK);
+            r.output.push_back(t);
+        }
+
+        std::vector<float> lg((size_t)n_vocab, -5.0f);
+        lg[(size_t)t_prose] = 20.0f;
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        CHECK_EQ(tok[0], t_close);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0);
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_close), RAD_OK);
+        r.output.push_back(t_close);
+
+        lg[(size_t)t_nl] = -10.0f;
+        lg[(size_t)t_tc_open] = 1.0f;
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        CHECK_EQ(tok[0], t_tc_open);
+        CHECK_EQ(ch.s.grammar_mask_fills(), fills0 + 1);
+        ch.s.end_request(r.id);
+    }
+
+    /* 3. Dead dual-alive grammar fails the request rather than decode unconstrained. */
+    {
+        const std::string param_gbnf =
+            "root ::= \"\\n\"? \"<tool_call>\\n\" \"<function=ping>\\n</function>\\n\" "
+            "([^\\n])* \"</tool_call>\"\n";
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = param_gbnf;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(203, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        for (int32_t t : { t_tc_open, t_nl, t_fn, t_close, t_prose }) {
+            REQUIRE_EQ(ch.s.accept_token(r.id, t), RAD_OK);
+            r.output.push_back(t);
+        }
+        CHECK_EQ(ch.s.accept_token(r.id, t_nl), RAD_E_STATE);
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        const std::vector<uint64_t> failed = ch.s.take_failed();
+        REQUIRE_EQ(failed.size(), (size_t)1);
+        CHECK_EQ(failed[0], r.id);
+        ch.s.end_request(r.id);
+    }
+
+    /* 4. Fatal `RAD_E_FULL` on `BreakState::Alive` poisons wrapper and fails request cleanly. */
+    {
+        const std::string blowup_gbnf =
+            "root ::= \"\\n\"? \"<tool_call>\\n\" rep\n"
+            "rep ::= \"<function=ping>\\n</function>\\n\" rep \"x\" | "
+            "\"<function=ping>\\n</function>\\n\" rep \"y\" | \"</tool_call>\"\n";
+        SamplingParams sp = greedy_params();
+        sp.grammar                    = blowup_gbnf;
+        sp.grammar_defer_think        = true;
+        sp.grammar_defer_think_breaks = { "<tool_call>\n" };
+        sp.reasoning.open             = t_open;
+        sp.reasoning.close            = t_close;
+        sp.reasoning.starts_open      = true;
+        sp.reasoning.set_close_seq(&t_close, 1);
+
+        Request r = make_req(204, { t_open }, sp);
+        REQUIRE_EQ(ch.s.begin_request(r.id, sp, &err, &r.prompt), RAD_OK);
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_tc_open), RAD_OK);
+        REQUIRE_EQ(ch.s.accept_token(r.id, t_nl), RAD_OK);
+        r.output.push_back(t_tc_open);
+        r.output.push_back(t_nl);
+
+        int last_st = RAD_OK;
+        for (int i = 0; i < 20 && last_st == RAD_OK; ++i) {
+            last_st = ch.s.accept_token(r.id, t_fn);
+            r.output.push_back(t_fn);
+        }
+        REQUIRE_EQ(last_st, RAD_E_FULL);
+        REQUIRE_EQ(ch.s.build_step({ &r }), RAD_OK);
+        const std::vector<uint64_t> failed = ch.s.take_failed();
+        REQUIRE_EQ(failed.size(), (size_t)1);
+        CHECK_EQ(failed[0], r.id);
+        ch.s.end_request(r.id);
+    }
+}
+
 RAD_TEST_MAIN()

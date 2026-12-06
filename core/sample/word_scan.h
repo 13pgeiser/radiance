@@ -41,8 +41,9 @@ public:
      * An empty set builds a scanner that never matches. */
     int build(const std::vector<std::string>& words, std::string* err);
 
-    bool     empty()   const { return max_len_ == 0; }
-    uint32_t max_len() const { return max_len_; }
+    bool     empty()      const { return max_len_ == 0; }
+    uint32_t max_len()    const { return max_len_; }
+    uint32_t num_states() const { return (uint32_t)out_len_.size(); }
 
     /* Advance over `n` bytes. Returns the stream offset at which the leftmost occurrence that
      * completes within these bytes begins, or npos when none completes. */

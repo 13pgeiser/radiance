@@ -9,6 +9,7 @@
 #include "sched/scheduler.h"
 #include "sched/advance_impl.h"
 #include "sched/derive.h"
+#include "sample/grammar.h"
 #include "server/sink.h"
 
 #include <algorithm>
@@ -11759,4 +11760,121 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     CHECK_EQ((int)f.sch.find(good)->state, (int)ReqState::Running);
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
+}
+
+/* A <think>-deferred reasoner grammar keeps speculation enabled across the </think> boundary
+ * (speculation_fixed == true) and preserves its phase + trigger state across preemption-by-recompute. */
+TEST(deferred_think_grammar_preserves_speculation_and_survives_preemption_recompute) {
+    SimpleVocab v;
+    const int32_t t_eos    = v.add("<eos>", /*eog=*/true);
+    const int32_t t_open   = v.add("<think>");
+    const int32_t t_close  = v.add("</think>");
+    const int32_t t_prose  = v.add("step");
+    const int32_t t_lbrace = v.add("{");
+    const int32_t t_rbrace = v.add("}");
+    (void)t_eos;
+
+    const std::string gbnf = "root ::= \"{\" \"}\"\n";
+    GrammarSpec spec;
+    spec.kind                   = GrammarKind::Gbnf;
+    spec.text                   = gbnf;
+    spec.defer_think            = true;
+    spec.think_span.open        = t_open;
+    spec.think_span.close       = t_close;
+    spec.think_span.starts_open = true;
+    spec.think_span.set_close_seq(&t_close, 1);
+
+    std::unique_ptr<GrammarBackend> gr;
+    std::string gerr;
+    REQUIRE_EQ(grammar_create(spec, v, &gr, &gerr), RAD_OK);
+    CHECK(!gr->constrains());
+    CHECK(gr->can_speculate());
+
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64, /*max_tok=*/512);
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.n_spec          = 3;
+    f.cfg.max_seqs        = 2;
+    CHECK_OK(f.start());
+
+    auto rb = f.request(128, 32);
+    rb->priority               = 0;
+    rb->sp.grammar             = gbnf;
+    rb->sp.grammar_defer_think = true;
+    rb->sp.reasoning           = spec.think_span;
+    rb->may_speculate          = true;
+    rb->speculation_fixed      = gr->can_speculate();
+    const uint64_t bid = f.add(std::move(rb));
+    const uint64_t aid = f.submit(287, 8, /*priority=*/5);
+
+    REQUIRE(f.sch.step() != nullptr);
+    {
+        const auto& pl = f.sch.plan().e;
+        std::vector<int32_t> toks(pl.size(), t_prose);
+        std::vector<int32_t> acc(pl.size(), 0);
+        std::vector<uint8_t> eos(pl.size(), 0);
+        Scheduler::StepResult res{};
+        res.n_seq      = (int)pl.size();
+        res.n_accepted = acc.data();
+        res.token      = toks.data();
+        res.eos        = eos.data();
+        CHECK_OK(f.sch.commit(res));
+        CHECK_OK(gr->accept_token(t_prose));
+    }
+    CHECK(!gr->constrains());
+
+    bool preempted = false;
+    for (int i = 0; i < 12; ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain(t_prose);
+        if (f.sch.find(bid)->state == ReqState::Preempted) preempted = true;
+        if (f.sch.find(aid)->state == ReqState::Finished &&
+            f.sch.find(bid)->state == ReqState::Running)
+            break;
+    }
+    CHECK(preempted);
+    REQUIRE_EQ((int)f.sch.find(bid)->state, (int)ReqState::Running);
+
+    const Request* rb_after = f.sch.find(bid);
+    REQUIRE(rb_after != nullptr);
+    CHECK(rb_after->sp.grammar_defer_think);
+    CHECK(rb_after->sp.reasoning.starts_open);
+    CHECK(rb_after->sp.reasoning.has_close_seq());
+    CHECK(rb_after->may_speculate);
+    CHECK(rb_after->speculation_fixed);
+
+    int32_t drafts[3] = { t_prose, t_close, t_lbrace };
+    CHECK_OK(f.sch.set_draft(bid, drafts, 3));
+    const RadBatch* b_spec = f.sch.step();
+    REQUIRE(b_spec != nullptr);
+    const auto& pl = f.sch.plan().e;
+    REQUIRE_EQ(pl.size(), (size_t)1);
+    CHECK_EQ(pl[0].seq, bid);
+    CHECK_EQ(pl[0].n_spec, 3);
+
+    const uint64_t w0 = gr->masks_walked();
+    REQUIRE_EQ(gr->push_state(), RAD_OK);
+    CHECK(!gr->constrains());
+    REQUIRE_EQ(gr->accept_token(drafts[0]), RAD_OK);
+    CHECK(!gr->constrains());
+    REQUIRE_EQ(gr->accept_token(drafts[1]), RAD_OK);
+    CHECK(gr->constrains());
+    REQUIRE_EQ(gr->accept_token(drafts[2]), RAD_OK);
+    REQUIRE_EQ(gr->rollback(), RAD_OK);
+    CHECK(!gr->constrains());
+    CHECK_EQ(gr->masks_walked(), w0);
+
+    int32_t acc = 3;
+    int32_t tok = t_rbrace;
+    uint8_t eos = 0;
+    Scheduler::StepResult res{};
+    res.n_seq      = 1;
+    res.n_accepted = &acc;
+    res.token      = &tok;
+    res.eos        = &eos;
+    CHECK_OK(f.sch.commit(res));
+    for (int32_t t : { t_prose, t_close, t_lbrace, t_rbrace })
+        CHECK_OK(gr->accept_token(t));
+    CHECK(gr->constrains());
+    CHECK(gr->complete());
 }

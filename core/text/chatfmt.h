@@ -221,12 +221,24 @@ struct ChatGrammarRequest {
      * then calls, nothing after), and `only_tool` when set restricts calls to that function. */
     bool        require_call = false;
     std::string only_tool;
+    /* <think>-deferred mode: when true (and the prompt already left the reply inside the
+     * reasoning block), emit ONLY the post-`</think>` suffix of the grammar (skipping
+     * `generation_prompt` and `reasoning_expr`) and set `ChatGrammar::defer_think = true`, so
+     * `DeferredThinkGrammar` skips GBNF `fill_mask()` walks during `<think>...</think>` while
+     * `Sampler::build_step()` suppresses EOG tokens in O(1). Default false preserves byte-exact
+     * parity with the whole-reply grammar. */
+    bool        defer_think = false;
 };
 
 struct ChatGrammar {
     std::string text;                     /* empty when the request is unconstrained */
     bool        lazy = false;
+    bool        defer_think = false;      /* true when `text` starts immediately after `</think>` */
     std::vector<std::string> trigger_words;
+    /* Reasoning-break openers (e.g. `<tool_call>\n`) active when `defer_think` is true on a
+     * required tool call, so `DeferredThinkGrammar` mirrors eager `reasoning_expr`'s unclosed
+     * break branch with zero GBNF mask walks during `<think>`. */
+    std::vector<std::string> defer_think_breaks;
 };
 
 /* A tool the grammar and the reply parser both read, {"type":"function","function":{...}}; both

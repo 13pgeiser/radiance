@@ -251,6 +251,8 @@ struct OaiLimits {
      * leaves no answer. Applied only to a request that names no budget, and only where the
      * reply's reasoning block can be counted. */
     int64_t     default_thinking_budget = -1;
+    /* --defer-think-grammar: allow `<think>`-deferred reasoner grammar (default on). */
+    bool        defer_think_grammar = true;
 
     /* The sampler a request that sends no sampler fields is served with, field by field.
      *

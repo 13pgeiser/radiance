@@ -738,6 +738,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
         { "--reasoning-effort-map", { "high=xhigh" } }, { "--thinking-token-budget", { "128" } },
+        { "--defer-think-grammar", { "off" } },
         { "--typical-p", { "0.9" } }, { "--presence-penalty", { "0.5" } },
         { "--frequency-penalty", { "0.5" } }, { "--repetition-penalty", { "1.1" } },
         { "--repeat-last-n", { "64" } }, { "--dry-multiplier", { "0.8" } },
@@ -2176,6 +2177,16 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+TEST(defer_think_grammar_config_flag) {
+    Config c;
+    CHECK(c.defer_think_grammar);
+    CHECK_EQ(parse({ "--defer-think-grammar", "off" }, &c), RAD_OK);
+    CHECK(!c.defer_think_grammar);
+    CHECK_EQ(parse({ "--defer-think-grammar", "on" }, &c), RAD_OK);
+    CHECK(c.defer_think_grammar);
+    CHECK_EQ(parse_fresh({ "--defer-think-grammar", "maybe" }), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

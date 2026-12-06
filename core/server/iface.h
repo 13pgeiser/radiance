@@ -339,6 +339,10 @@ struct ChatRenderOptions {
     std::map<std::string, std::string> template_kwargs;
     /* Startup probes, where a refusal is an answer, not an error: do not log it. */
     bool        quiet = false;
+    /* Allow `<think>`-deferred reasoner grammar generation when the prompt starts inside a
+     * reasoning block. Default false so only callers that validate `ReasoningSpan` and clear
+     * `grammar_prefix` (e.g. `parse_chat_request`) opt in. */
+    bool        allow_defer_think = false;
 };
 
 /* A render's result. A tool-calling template produces more than a prompt: the grammar that keeps
@@ -352,6 +356,8 @@ struct ChatRender {
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
+    bool        grammar_defer_think = false; /* true when `grammar` activates after `</think>` */
+    std::vector<std::string> grammar_defer_think_breaks; /* reasoning breaks active in `<think>` */
     std::vector<SamplingParams::GrammarTrigger> grammar_triggers;
     std::vector<std::string> additional_stops;
 

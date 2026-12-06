@@ -188,8 +188,9 @@ public:
      * and the request cannot continue. */
     int accept_token(int32_t token);
 
-    /* Advance over a raw string, for replaying a prompt prefix into the grammar. */
-    int accept_str(const std::string& piece);
+    /* Advance over a raw string, for replaying a prompt prefix or boundary-glued suffix into the
+     * grammar. When `quiet` is true (e.g. speculative/probe checks), rejections log at Debug. */
+    int accept_str(const std::string& piece, bool quiet = false);
 
     /* Fill a token bitmask, bit set = admissible; `n_words` >= ceil(n_tokens/32). RAD_E_STATE if
      * no token is admissible (a dead grammar), RAD_E_FULL / RAD_E_NOMEM if the mask outgrew its
@@ -219,6 +220,10 @@ public:
      * draft token may fire the trigger mid-window. Nestable; the sampler uses one level. */
     void push_state();
     int  rollback();
+
+    /* Shallow-share the immutable compiled program and copy only the mutable parser state (no
+     * recompilation). Undo history (`saved_`) starts empty on the clone. */
+    std::unique_ptr<GbnfGrammar> clone() const;
 
 private:
     /* A token that may still hold the start of a trigger word: its id and the stream offset of its
@@ -296,6 +301,10 @@ GbnfProgramInfo gbnf_program_info(const GbnfProgram& p);
 /* Build the vocabulary index every grammar's plan is compiled against, if not built yet. Call
  * once at startup, or the first grammar to arrive pays for it. */
 int gbnf_prepare_vocab(const VocabView* vocab, GbnfVocabInfo* info);
+
+/* Stable 64-bit content fingerprint of a vocabulary (token count, pieces, and EOG flags), cached
+ * once on `vocab->gbnf_cache`. Returns 0 for a null vocabulary. */
+uint64_t gbnf_vocab_fingerprint(const VocabView* vocab);
 
 /* Words a bitmask needs for this vocabulary: 19 KiB at 151K tokens (spec §13). */
 inline int64_t bitmask_words(int64_t n_vocab) { return (n_vocab + 31) / 32; }

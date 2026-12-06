@@ -1574,7 +1574,7 @@ int Engine::step_loop() {
                 for (auto& rk : ranks_) {
                     if (rk->sampler.has_request(rq->id)) continue;
                     std::string err;
-                    if (rk->sampler.begin_request(rq->id, rq->sp, &err) < 0) {
+                    if (rk->sampler.begin_request(rq->id, rq->sp, &err, &rq->prompt) < 0) {
                         RAD_ERR("sampler: request %llu could not be started: %s; cancelling it",
                                 (unsigned long long)rq->id, err.c_str());
                         failed = true;
@@ -5617,6 +5617,7 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
+    o.defer_think_grammar = cfg_.defer_think_grammar;
     if (!gen_) {
         /* The four sampler defaults a file can state: the served value and, per field, its
          * source. A generator samples by its own rules and serves no text requests. */

@@ -944,8 +944,59 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     if (!has_rf && !(has_tools && !f.triggers.empty())) return RAD_OK;
 
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
+    const std::string& tool_start = !f.section_open.empty() ? f.section_open : opener;
     std::vector<std::string> breaks;
     if (has_tools && req.extract_reasoning && f.has_reasoning()) breaks = f.reasoning_breaks;
+    const std::string close_core = trim_ws(f.reasoning_close);
+    auto has_boundary_overlap = [](std::string_view a, std::string_view b) -> bool {
+        const size_t max_k = std::min(a.size(), b.size());
+        for (size_t k = 1; k <= max_k; ++k) {
+            if (a.compare(a.size() - k, k, b.data(), k) == 0) return true;
+        }
+        return false;
+    };
+    auto breaks_deferrable = [&]() -> bool {
+        if (breaks.empty()) return true;
+        /* Only defer non-empty `reasoning_breaks` for required tool calls when the break set is
+         * solely `tool_start` (the exact start of `tool-call`), begins with a non-whitespace byte,
+         * and does not overlap `close_core` (so `DeferredThinkGrammar` mirrors eager
+         * `reasoning_expr` with exact parity and never leaves a non-`tool_start` break unmasked). */
+        if (!req.require_call || has_rf) return false;
+        if (tool_start.empty() || breaks.size() != 1 || breaks[0] != tool_start) return false;
+        const std::string& b = breaks[0];
+        if (b.empty() || is_ws((unsigned char)b[0])) return false;
+        if (!close_core.empty() &&
+            (confusable(close_core, b) || has_boundary_overlap(b, close_core) ||
+             has_boundary_overlap(close_core, b))) {
+            return false;
+        }
+        return true;
+    };
+    auto gp_tail_clean = [&]() -> bool {
+        if (req.generation_prompt.empty()) return false;
+        const size_t at = req.generation_prompt.find(f.reasoning_open);
+        /* When `generation_prompt` is present, eager `whole_reply()` only enters `<think>` if
+         * `f.reasoning_open` appears in `generation_prompt`. */
+        if (at == std::string::npos) return false;
+        const std::string_view tail =
+            std::string_view(req.generation_prompt).substr(at + f.reasoning_open.size());
+        if (!close_core.empty() &&
+            (tail.find(close_core) != std::string_view::npos ||
+             has_boundary_overlap(tail, close_core))) {
+            return false;
+        }
+        for (const std::string& b : breaks) {
+            if (!b.empty() &&
+                (tail.find(b) != std::string_view::npos || has_boundary_overlap(tail, b))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool defer = req.defer_think && f.has_reasoning() && req.extract_reasoning &&
+                       !trim_ws(f.reasoning_open).empty() && !close_core.empty() &&
+                       (has_rf || req.require_call) &&
+                       breaks_deferrable() && gp_tail_clean();
 
     try {
         out->text = build_grammar([&](const common_grammar_builder& b) {
@@ -961,8 +1012,22 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             }
 
             /* A grammar that is the whole reply starts where the generation prompt does, so the
-             * prompt's assistant prefix and the reasoning block come first. */
+             * prompt's assistant prefix and the reasoning block come first. In `<think>`-deferred
+             * mode (`defer == true`), `DeferredThinkGrammar` leaves the reasoning block completely
+             * unconstrained until the closing marker completes, so the inner grammar begins
+             * immediately after the core closing tag (preserving its optional trailing whitespace
+             * and `space` for exact post-`</think>` language parity). */
             auto whole_reply = [&]() {
+                if (defer) {
+                    std::vector<G> root;
+                    size_t end_core = f.reasoning_close.size();
+                    while (end_core > 0 && is_ws((unsigned char)f.reasoning_close[end_core - 1]))
+                        --end_core;
+                    for (size_t i = end_core; i < f.reasoning_close.size(); ++i)
+                        root.push_back(opt(lit(std::string(1, f.reasoning_close[i]))));
+                    root.push_back(space());
+                    return root;
+                }
                 std::string gp = req.generation_prompt;
                 if (f.has_reasoning() && !f.reasoning_open.empty()) {
                     const size_t at = gp.find(f.reasoning_open);
@@ -1126,7 +1191,9 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         if (why) *why = e.what();
         return RAD_E_INVAL;
     }
-    out->lazy = !has_rf && !req.require_call;
+    out->lazy        = !has_rf && !req.require_call;
+    out->defer_think = defer;
+    if (defer && !breaks.empty()) out->defer_think_breaks = breaks;
     if (out->lazy) out->trigger_words = f.triggers;
     return RAD_OK;
 }

@@ -10,6 +10,7 @@
  * implement it without changes above it. GBNF is the only backend, so there is no registry.
  */
 #pragma once
+#include "../rad_core.h"
 #include "../rad_internal.h"
 #include "vocab_view.h"
 
@@ -42,6 +43,18 @@ struct GrammarSpec {
      * would force the model to emit it again. Empty for a caller-supplied grammar, which
      * describes only the reply. */
     std::string              prefix;
+
+    /* Optional <think>-deferred reasoner trigger (inspired by SGLang's ReasonerGrammarBackend):
+     * When `defer_think` is true, `!think_start_active`, and `think_span` starts inside `<think>`
+     * with a known closing token or multi-token BPE sequence, `grammar_create` wraps the backend
+     * in a dormant state (zero GBNF bitmask computation during `<think>`) until the closing
+     * sequence completes, then activates immediately on the next token without recompiling.
+     * Optional `think_breaks` carries reasoning-break openers (e.g. `<tool_call>\n`) that may
+     * exit an unclosed `<think>` directly into a required tool-call grammar. */
+    bool                     defer_think        = false;
+    bool                     think_start_active = false;
+    ReasoningSpan            think_span{};
+    std::vector<std::string> think_breaks;
 };
 
 class GrammarBackend {
@@ -53,6 +66,10 @@ public:
      * RAD_E_FULL or RAD_E_NOMEM means the parse outgrew the backend's bounds; the backend is then
      * dead and its next fill_mask fails. */
     virtual int accept_token(int32_t token) = 0;
+
+    /* Optional: advance over raw UTF-8 bytes (used when a boundary-glued closing token such as
+     * `>\n\n` carries trailing post-`</think>` bytes that belong to the constrained suffix). */
+    virtual int accept_str(const std::string&, bool /*quiet*/ = false) { return RAD_E_UNSUPPORTED; }
 
     /* Fill `bitmask` ([n_words] words, bit set = admissible). RAD_E_STATE if nothing is
      * admissible, RAD_E_FULL or RAD_E_NOMEM if the state is past the backend's bounds; each fails
@@ -72,6 +89,12 @@ public:
      * unconstrained sequence instead of applying an all-ones mask. */
     virtual bool constrains() const = 0;
 
+    /* True while a `<think>`-deferred grammar is still inside `<think>...</think>` waiting for
+     * its closing marker. Lets `Sampler::build_step()` suppress EOG tokens in O(1) without calling
+     * `fill_mask()`, matching eager grammar's guarantee that constrained requests never terminate
+     * prematurely with empty content inside `<think>`. */
+    virtual bool deferring_think() const { return false; }
+
     /* ---------------------------------------------------------- speculation
 
      * A constrained sequence speculates by walking the window and rewinding. The mask for draft
@@ -85,6 +108,12 @@ public:
     /* Push the current state. Nestable; `rollback` pops the most recent. */
     virtual int push_state() { return RAD_E_UNSUPPORTED; }
     virtual int rollback()   { return RAD_E_UNSUPPORTED; }
+
+    /* Optional deep copy of the backend state (sharing immutable compiled programs), used by
+     * `DeferredThinkGrammar` to track a direct reasoning-break branch independently of the
+     * pristine post-`</think>` inner state. */
+    virtual bool can_clone() const { return false; }
+    virtual std::unique_ptr<GrammarBackend> clone() const { return nullptr; }
 };
 
 /* Words a mask needs for a vocabulary of this size. */
@@ -95,9 +124,28 @@ int64_t grammar_mask_words(int64_t n_vocab);
 int grammar_from_json_schema(const std::string& schema_json, const std::string& root,
                              std::string* out_gbnf, std::string* err);
 
-/* Build the grammar backend (always GBNF). Returns RAD_OK, or a negative status with a
- * human-readable reason in *err. */
+/* Build the grammar backend (always GBNF, optionally wrapped with `<think>`-deferred triggering
+ * when `spec.defer_think` is set and `!spec.lazy`). `vocab` must outlive the returned backend.
+ * Returns RAD_OK, or a negative status with a human-readable reason in *err. */
 int grammar_create(const GrammarSpec& spec, const VocabView& vocab,
                    std::unique_ptr<GrammarBackend>* out, std::string* err);
+
+/* Wrap an existing GrammarBackend in a lossless `<think>`-deferred reasoner trigger wrapper
+ * (inspired by SGLang's `reasoner_grammar_backend.py`; clean-room C++ implementation).
+ *
+ * While inside `<think>` (when `!start_active && span.has_close_seq() && span.starts_open &&
+ * inner->constrains()`), `deferring_think()` is true and `fill_mask()` performs zero GBNF walks
+ * (while `Sampler::build_step()` suppresses EOG in O(1) whenever `!complete()`). Single-token
+ * (`close_len == 1`) closes match strictly on `span.close` with `constrains() == false`
+ * throughout `<think>`. Multi-token BPE (`close_len > 1`, requiring non-null `vocab`) tracks the
+ * byte stream via `WordScanner`, pre-indexes glued closing tokens per DFA state across the
+ * vocabulary to ban any tail rejected by `inner` in O(1), and replays accepted glued tails into
+ * `inner` on activation. Optional `breaks` (e.g. `<tool_call>\n` under `tool_choice: "required"`)
+ * mirror eager `reasoning_expr`'s unclosed break branch via a lazy clone of `inner`. When
+ * non-null, `vocab` must outlive the returned `GrammarBackend`. */
+std::unique_ptr<GrammarBackend> make_deferred_think_grammar(
+    std::unique_ptr<GrammarBackend> inner, const ReasoningSpan& span,
+    int64_t n_vocab, bool start_active = false, const VocabView* vocab = nullptr,
+    std::vector<std::string> breaks = {});
 
 }  /* namespace rad */
