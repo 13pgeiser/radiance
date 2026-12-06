@@ -131,6 +131,18 @@ int r3d_shape_hc_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     R3D_PICK(list);
 }
 
+/* hc_write_read (rad_gpu_shapes.h's shape_hc_write_read): hc_read's eleven operands, h and x in-out,
+ * and the previous write's gains, drawn in (0, 1) as an inject output is. */
+int r3d_shape_hc_write_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand == 11) {
+        const int64_t M = gi(p, n_p, "M", 0), hc = gi(p, n_p, "hc", 0);
+        if (M <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+        const RadOpdDesc list[] = { in_unit(opd(act_dt(p, n_p), M, hc)) };
+        return pick(out, 0, list, 1);
+    }
+    return r3d_shape_hc_read(p, n_p, operand, out);
+}
+
 /* The MTP head's entry (rad_gpu_shapes.h's shape_mtp_enter): both gains f32, the two square fc
  * matrices in the activation dtype. */
 int r3d_shape_mtp_enter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

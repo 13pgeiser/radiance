@@ -322,10 +322,12 @@ int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s);
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_hc_read         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r3d_shape_hc_write_read   (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mtp_enter       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 /* hc_read and mtp_enter, ported from libhalo (r3dh_hc_read.hip, r3dh_mtp_enter.hip), and their
  * E4M3 weight hooks (r3dh_hc_layout.cpp). */
 int     r3d_rad_hc_read            (const RadArgs* a, RadStream s);
+int     r3d_rad_hc_write_read      (const RadArgs* a, RadStream s);
 int64_t r3d_rad_hc_read_scratch    (const RadArgs* a);
 int     r3d_rad_mtp_enter          (const RadArgs* a, RadStream s);
 int64_t r3d_rad_mtp_enter_scratch  (const RadArgs* a);

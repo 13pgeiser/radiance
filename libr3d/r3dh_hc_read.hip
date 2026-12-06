@@ -557,11 +557,16 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
  * hcf_stats_kernel's thread over the stream (the same chunks, sums and wave order). Every load --
  * the row's chunks, their gains and inject weights -- is issued before the first barrier. The
  * inject dots are closed here, over the streams in order, and written as the gate. */
+/* hc_write_read: with `wy`, the previous connection's write h[c] += wg[c] * wy (hc_write's arithmetic
+ * and rounding, r3dh_hc_bf16.hip) is applied to each chunk as it is loaded; h' feeds the sums and N
+ * and is stored back over h, each element by the thread that read it. */
 template <int HC, bool BF>
 __device__ __forceinline__ void hcf_normdec_kernel_body(
     const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
     const uint16_t* __restrict__ injw, float* __restrict__ sc, uint16_t* __restrict__ Nf,
-    uint16_t* __restrict__ inj, long irow, int n, float eps) {
+    uint16_t* __restrict__ inj, long irow, int n, float eps,
+    const uint16_t* __restrict__ wy = nullptr, long wyrow = 0,
+    const uint16_t* __restrict__ wg = nullptr, long wgrow = 0) {
     constexpr int HN_CH = 2;                       /* chunks a thread: n / 8 <= 512 */
     __shared__ float red[HC][8];
     __shared__ float ired[HC][HC][8];
@@ -583,6 +588,27 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
         if (injw)
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) iv[j][cc] = *(const uint4*)(injw + (long)cc * HN + k0);
+    }
+    if (wy) {
+        const float g = bf2f(wg[(long)m * wgrow + c]);
+        uint16_t* hw = const_cast<uint16_t*>(hr);
+#pragma unroll
+        for (int j = 0; j < HN_CH; ++j) {
+            const int i = v + 256 * j;
+            if (i >= nch) break;
+            const uint4 yv = *(const uint4*)(wy + (long)m * wyrow + i * 8);
+            const uint32_t hh[4] = { hv[j].x, hv[j].y, hv[j].z, hv[j].w };
+            const uint32_t yy[4] = { yv.x, yv.y, yv.z, yv.w };
+            uint32_t o[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t lo = f2bf(bf2f((unsigned short)(hh[e] & 0xffffu)) + g * bf2f((unsigned short)(yy[e] & 0xffffu)));
+                const uint32_t hi = f2bf(bf2f((unsigned short)(hh[e] >> 16)) + g * bf2f((unsigned short)(yy[e] >> 16)));
+                o[e] = lo | (hi << 16);
+            }
+            hv[j] = make_uint4(o[0], o[1], o[2], o[3]);
+            *(uint4*)(hw + i * 8) = hv[j];
+        }
     }
     float ss = 0.0f;
 #pragma unroll
@@ -662,12 +688,15 @@ __global__ __launch_bounds__(HC * 256)
 void hcf_normdec_kernel(
     const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
     const uint16_t* __restrict__ injw, float* __restrict__ sc, uint16_t* __restrict__ Nf,
-    uint16_t* __restrict__ inj, long irow, int n, float eps, unsigned* __restrict__ cnt = nullptr) {
+    uint16_t* __restrict__ inj, long irow, int n, float eps, unsigned* __restrict__ cnt = nullptr,
+    const uint16_t* __restrict__ wy = nullptr, long wyrow = 0,
+    const uint16_t* __restrict__ wg = nullptr, long wgrow = 0) {
     if (CH::on) r3dh_chain_wait();
     /* The wide upmix's arrival counters, one a 128-column group: zeroed here, a launch ahead. */
     if (cnt && blockIdx.x == 0)
         for (int i = threadIdx.x; i < n / 128; i += blockDim.x) cnt[i] = 0u;
-    hcf_normdec_kernel_body<HC, BF>(h, hrow, gain, wadd, injw, sc, Nf, inj, irow, n, eps);
+    hcf_normdec_kernel_body<HC, BF>(h, hrow, gain, wadd, injw, sc, Nf, inj, irow, n, eps, wy, wyrow,
+                                    wg, wgrow);
     if (CH::on) r3dh_chain_done();
 }
 
@@ -1806,6 +1835,64 @@ int hc_plan(const RadArgs* a, const RadTensor* down, HcPlan* p) {
 
 }  // namespace
 
+/* hc_write_read (libr4d's row of that name): the previous connection's write, h[c] += inj_prev[c] * x
+ * with x still holding the previous block's output, folded into this read. The decode form folds
+ * it into hcf_normdec_kernel's loads; every other form runs hcf_write_kernel in front, which does
+ * hc_write_kernel's arithmetic (r3dh_hc_bf16.hip), so either way h' is the unfused pair's bytes. The
+ * op entry hands the write down for the extent of its launches (HcfWriteScope). */
+struct HcfWrite {
+    const uint16_t* y; long yrow;
+    const uint16_t* g; long grow;
+    bool done;
+};
+static thread_local HcfWrite* g_hcf_wr = nullptr;
+struct HcfWriteScope {
+    explicit HcfWriteScope(HcfWrite* w) { g_hcf_wr = w; }
+    ~HcfWriteScope() { g_hcf_wr = nullptr; }
+    HcfWriteScope(const HcfWriteScope&) = delete;
+    HcfWriteScope& operator=(const HcfWriteScope&) = delete;
+};
+
+template <class CH>
+__global__ __launch_bounds__(256)
+void hcf_write_kernel(const uint16_t* __restrict__ y, const uint16_t* __restrict__ inj,
+                      uint16_t* __restrict__ h, long rows, long n, int hc, long yrow, long irow,
+                      long hrow) {
+    if (CH::on) r3dh_chain_wait();
+    const long r = blockIdx.y;
+    if (r < rows) {
+        __shared__ float s_g[8];
+        if ((int)threadIdx.x < hc) s_g[threadIdx.x] = bf2f(inj[r * irow + threadIdx.x]);
+        __syncthreads();
+        const uint16_t* yp = y + r * yrow;
+        uint16_t*       hp = h + r * hrow;
+        for (long i = (long)blockIdx.x * 256 + threadIdx.x; i < n; i += (long)gridDim.x * 256) {
+            const float v = bf2f(yp[i]);
+            for (int c = 0; c < hc; ++c) {
+                uint16_t* q = hp + (long)c * n + i;
+                *q = f2bf(bf2f(*q) + s_g[c] * v);
+            }
+        }
+    }
+    if (CH::on) r3dh_chain_done();
+}
+
+/* The pending write, if the launch about to read h has not taken it: issued on its own. */
+static int hcf_write_front(RadStream s, uint16_t* h, long long rows, long long n, long long hc,
+                           long long hrow, bool chain) {
+    HcfWrite* w = g_hcf_wr;
+    if (!w || w->done) return RAD_OK;
+    w->done = true;
+    const dim3 grid((unsigned)((n + 255) / 256), (unsigned)rows);
+    if (chain)
+        hcf_write_kernel<r4dchain><<<grid, 256, 0, (hipStream_t)s>>>(w->y, w->g, h, rows, n, (int)hc,
+                                                                    w->yrow, w->grow, hrow);
+    else
+        hcf_write_kernel<HaloUnchained><<<grid, 256, 0, (hipStream_t)s>>>(w->y, w->g, h, rows, n,
+                                                                         (int)hc, w->yrow, w->grow, hrow);
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
+}
+
 extern "C" int64_t r3d_rad_hc_read_scratch(const RadArgs* a) {
     if (!a) return 0;
     const RadTensor* down = a->n_t > HCR_DOWN ? &a->t[HCR_DOWN] : nullptr;
@@ -1909,6 +1996,25 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     const int i8 = (q && q->dtype == RAD_I8) ? 1 : 0;
     uint16_t* Dd = (uint16_t*)(P + (long)(dec ? S : hc) * pslice);
 
+    /* hc_write_read: the decode form below takes the write into hcf_normdec_kernel (its y loads are
+     * 16-byte); any other form has it issued in front. */
+    {
+        const int sps_ = (int)(HN / kHcfSub / S);
+        const bool dec1_ = rows <= kHcfDec1Rows && (sps_ == 4 || sps_ == 5) && n / 8 <= 512 &&
+                           (ip != nullptr) == (injp != nullptr);
+        HcfWrite* wr = g_hcf_wr;
+        if (wr && !wr->done && !(dec && dec1_ && al(x->data, 16) && xrow % 8 == 0)) {
+            const int wrc = hcf_write_front(s, (uint16_t*)r3dh_p(h), rows, n, hc, hrow,
+                                            r3dh_geti_or(a, "chain", 0) != 0 && rows <= 64);
+            if (wrc != RAD_OK) return wrc;
+        }
+    }
+    HcfWrite* const wfold = g_hcf_wr && !g_hcf_wr->done ? g_hcf_wr : nullptr;
+    if (wfold) wfold->done = true;
+    const uint16_t* wyp = wfold ? wfold->y : nullptr;
+    const uint16_t* wgp = wfold ? wfold->g : nullptr;
+    const long wyrow = wfold ? wfold->yrow : 0, wgrow = wfold ? wfold->grow : 0;
+
     if (!dec) {
         /* W_up decoded once to a scaled f16 plane for the up kernel. W_down stays coded: its
          * fragments decoded from LDS measured faster than f16 ones read from the plane in L2
@@ -1972,11 +2078,11 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
 #define HCF_DNGV_S(MR_, CH_) do { if (sps == 5) HCF_DNGV(MR_, 10, CH_); else HCF_DNGV(MR_, 8, CH_); } while (0)
             if (chain) {
                 hcf_normdec_kernel<4, r4dchain, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
+                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt, wyp, wyrow, wgp, wgrow);
                 if (rows == 1) HCF_DNGV_S(1, r4dchain); else HCF_DNGV_S(4, r4dchain);
             } else {
                 hcf_normdec_kernel<4, HaloUnchained, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
+                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt, wyp, wyrow, wgp, wgrow);
                 if (rows == 1) HCF_DNGV_S(1, HaloUnchained); else HCF_DNGV_S(4, HaloUnchained);
             }
 #undef HCF_DNGV_S
@@ -1987,11 +2093,11 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
             Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
         if (chain) {
             hcf_normdec_kernel<4, r4dchain, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
+                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt, wyp, wyrow, wgp, wgrow);
             if (sps == 5) HCF_DEC1(5, r4dchain); else HCF_DEC1(4, r4dchain);
         } else {
             hcf_normdec_kernel<4, HaloUnchained, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
+                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt, wyp, wyrow, wgp, wgrow);
             if (sps == 5) HCF_DEC1(5, HaloUnchained); else HCF_DEC1(4, HaloUnchained);
         }
 #undef HCF_DEC1
@@ -2136,6 +2242,11 @@ extern "C" int r3d_rad_hc_read(const RadArgs* a, RadStream s) {
         const int frc = hcf_launch(a, s, p, eps, wadd);
         if (frc != 1) return frc;
     }
+    {
+        const int wrc = hcf_write_front(s, (uint16_t*)r3dh_p(h), rows, n, hc, hrow,
+                                        r3dh_geti_or(a, "chain", 0) != 0 && rows <= 64);
+        if (wrc != RAD_OK) return wrc;
+    }
     /* The general path below reads h as contiguous rows, in its own scratch layout. */
     if (hrow != HN) return R3DH_NO(RAD_E_STRIDE);
     if (!a->scratch || (size_t)a->scratch_bytes < p.bytes) return R3DH_NO(RAD_E_SCRATCH);
@@ -2197,4 +2308,32 @@ extern "C" int r3d_rad_hc_read(const RadArgs* a, RadStream s) {
         rq ? (uint8_t*)r3dh_p(rq) : nullptr, rs ? (float*)r3dh_p(rs) : nullptr,
         n, HN, (int)hc, xrow, qrow, srow, (q && q->dtype == RAD_I8) ? 1 : 0);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* hc_write_read: hc_read's eleven operands, then the previous connection's gains (inj_prev, [M, hc]
+ * bf16), with x holding the previous block's output on entry (rad_block_hc.h's declare_wread). */
+enum { HCR_INJP = HCR_RS + 1 };
+extern "C" int r3d_rad_hc_write_read(const RadArgs* a, RadStream s) {
+    const RadTensor* injp = r3dh_opt(a, HCR_INJP);
+    const RadTensor* h    = r3dh_opt(a, HCR_H);
+    const RadTensor* x    = r3dh_opt(a, HCR_X);
+    const RadTensor* inj  = r3dh_opt(a, HCR_INJ);
+    if (!injp || !h || !x) return R3DH_NO(RAD_E_INVAL);
+    if (injp->dtype != RAD_BF16 || x->dtype != RAD_BF16) return R3DH_NO(RAD_E_DTYPE);
+    /* This connection's own gains are written by the read: they must not be the ones the write uses. */
+    if (inj && r3dh_p(inj) == r3dh_p(injp)) return R3DH_NO(RAD_E_INVAL);
+    if (r3dh_p(x) == r3dh_p(h)) return R3DH_NO(RAD_E_INVAL);
+    const long long hc = r3dh_geti_or(a, "hc", 0), n = r3dh_geti_or(a, "n", 0);
+    if (hc < 1 || hc > 8 || n <= 0) return R3DH_NO(RAD_E_SHAPE);
+    long long rows = 0, pr = 0, xr = 0;
+    if (r3dh_rows_pitch(h, hc * n, &rows) < 0) return R3DH_NO(RAD_E_STRIDE);
+    const long long iprow = r3dh_rows_pitch(injp, hc, &pr);
+    const long long xrow  = r3dh_rows_pitch(x, n, &xr);
+    if (iprow < 0 || xrow < 0 || pr < rows || xr < rows) return R3DH_NO(RAD_E_STRIDE);
+    HcfWrite w{ (const uint16_t*)r3dh_p(x), (long)xrow, (const uint16_t*)r3dh_p(injp), (long)iprow, false };
+    HcfWriteScope scope(&w);
+    const int rc = r3d_rad_hc_read(a, s);
+    /* Every path issues the write (folded or in front) before it reads h; one that returned before
+     * any launch did not, and its error stands. */
+    return rc;
 }
