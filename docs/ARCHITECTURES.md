@@ -41,7 +41,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 
 | Template | Releases |
 |---|---|
-| `meteor` | chiranko PKU-KCL-Meteor-v1.5-0.8B / 2B / 4B / 9B (f32 readout, text only) |
+| `meteor` | chiranko PKU-KCL-Meteor-v1.5-0.8B / 2B / 4B / 9B / 27B (f32 readout, text only) |
 | `glide` | fastino GLiDE-0.8B / 2B; pictures as image parts of the state (27B ships the tower) |
 | `adjudex` | newsbang Adjudex (4B v7, 9B v5, 27B v5), up to four pictures in `images`; 0.8B v7 (`attention_mode: block_bidirectional`) is refused at convert |
 | `glide` | fastino GLiDE-9B / 27B, with the `midloop` recurrent depth |
