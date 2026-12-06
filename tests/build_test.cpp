@@ -2751,6 +2751,8 @@ TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
     col.shape[1] = 2048;
     CHECK_EQ(bad.weight_alias(bw, "bad_col", &col, 0), 0u);
     CHECK_EQ(bad.weight_alias(bw, "bad_oob", &ad, 3000), 0u);
+    /* A row offset whose sum with the row count wraps int64 is still outside the base. */
+    CHECK_EQ(bad.weight_alias(bw, "bad_wrap", &ad, INT64_MAX - 512), 0u);
     RadWeightDecl parts = wd;
     parts.shard = RAD_SHARD_ROW;
     parts.n_row_parts = 2;

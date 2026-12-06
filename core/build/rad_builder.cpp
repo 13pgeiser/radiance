@@ -300,7 +300,7 @@ rad_weight Builder::weight_alias(rad_weight base, const char* name, const RadWei
             return err(RAD_E_SHAPE, "weight '%s': trailing extent %u mismatches base '%s'",
                        n.c_str(), k, bw.name.c_str());
     int64_t numel = decl_numel(d->rank, d->shape);
-    if (numel == 0 || row_off < 0 || row_off + d->shape[0] > bw.decl.shape[0])
+    if (numel == 0 || row_off < 0 || row_off > bw.decl.shape[0] - d->shape[0])
         return err(RAD_E_SHAPE, "weight '%s': row span [%lld, +%lld) outside base '%s' (%lld rows)",
                    n.c_str(), (long long)row_off, (long long)d->shape[0], bw.name.c_str(),
                    (long long)bw.decl.shape[0]);
