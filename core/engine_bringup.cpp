@@ -5761,6 +5761,7 @@ int Engine::configure_kv() {
                         for (const KVGroupPlan& p : ranks_[i]->kv.plans()) {
                             if (!p.stateful() && !p.win_snap) continue;
                             mix_i((int64_t)p.kind);
+                            mix_i((int64_t)p.ck_dtype);
                             mix_i(p.n_layers);
                             mix_i(p.conv_slots);
                             mix_i(p.bytes_per_state);
@@ -5990,6 +5991,7 @@ int Engine::configure_kv() {
                             ParcelLayout::SnapGroup sg;
                             sg.kind = RAD_KV_WINDOW;
                             sg.group_idx = (int32_t)g;
+                            sg.ck_dtype = p0.ck_dtype;
                             sg.n_layers = p0.n_layers;
                             sg.window_blocks = p0.window_blocks;
                             sg.drafter = p0.drafter;

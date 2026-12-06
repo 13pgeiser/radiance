@@ -10400,11 +10400,15 @@ TEST(p2p_parcel_sliced_snapshot_narrowed_checkpoint_dtype) {
         dec.snap_groups[1].rank_off = { 2 * dec_lin_lb, 2 * dec_lin_lb };
         dec.snap_groups[1].rank_layer_bytes = { dec_conv_lb, dec_conv_lb };
         REQUIRE(pre.can_slice_to(dec));
-        /* Mismatched ck_dtype (bf16 vs f16) must be refused even when byte widths match. */
+        /* Mismatched ck_dtype (bf16 vs f16) must be refused even when byte widths match,
+         * both for heterogeneous slicing (can_slice_to) and same-TP exact matching (geom_matches /
+         * compatible_with). */
         {
             ParcelLayout bad_dt = dec;
             bad_dt.snap_groups[0].ck_dtype = (ck_dt == RAD_BF16) ? (uint32_t)RAD_F16 : (uint32_t)RAD_BF16;
             CHECK(!pre.can_slice_to(bad_dt));
+            CHECK(!dec.geom_matches(bad_dt));
+            CHECK(!dec.compatible_with(bad_dt));
         }
 
         /* CPU reference: checkpoint_save_to_raw narrows f32 -> ck_dt into pinned host memory,

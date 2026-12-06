@@ -1853,6 +1853,7 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
         if (!st || p.n_layers <= 0) return RAD_E_STATE;
         const int64_t nl = p.n_layers, spitch = p.layer_stride();
         const bool narrow = (p.ck_dtype != 0 && p.ck_dtype != p.dtype);
+        if (pg.ck_dtype != 0 && pg.ck_dtype != p.ck_dtype) return RAD_E_STATE;
         const int64_t live_eb = rad_dtype_bytes(p.dtype, 1);
         const int64_t ck_eb = narrow ? rad_dtype_bytes(p.ck_dtype, 1) : live_eb;
         if (narrow && (live_eb <= 0 || ck_eb <= 0)) return RAD_E_STATE;
@@ -1907,7 +1908,8 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
                 dst += dg.rank_off[(size_t)sp.dec_rank];
                 const int64_t db = dg.rank_layer_bytes[(size_t)sp.dec_rank];
                 if (narrow) {
-                    if (sp.pre_off % ck_eb != 0 || sp.len % ck_eb != 0) return RAD_E_STATE;
+                    if (sp.pre_off % ck_eb != 0 || sp.dec_off % ck_eb != 0 || sp.len % ck_eb != 0)
+                        return RAD_E_STATE;
                     const int64_t src_off = (sp.pre_off / ck_eb) * live_eb;
                     const int64_t n_elem  = sp.len / ck_eb;
                     RAD_TRY(rad_memcpy_2d_cvt_async(dst + sp.dec_off, db, (int)p.ck_dtype,

@@ -146,8 +146,13 @@ struct ParcelLayout {
     std::vector<SnapGroup>  snap_groups;
 
     bool geom_matches(const ParcelLayout& o) const {
-        return slot_bytes == o.slot_bytes && block_tokens == o.block_tokens &&
-               snap_bytes == o.snap_bytes && sig == o.sig;
+        if (slot_bytes != o.slot_bytes || block_tokens != o.block_tokens ||
+            snap_bytes != o.snap_bytes || sig != o.sig)
+            return false;
+        if (snap_groups.size() != o.snap_groups.size()) return false;
+        for (size_t i = 0; i < snap_groups.size(); ++i)
+            if (snap_groups[i].ck_dtype != o.snap_groups[i].ck_dtype) return false;
+        return true;
     }
     /* True when paged KV shards match 1:1 per rank (same TP, same per-rank layout). */
     bool paged_exact_match(const ParcelLayout& dec) const;
