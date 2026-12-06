@@ -290,9 +290,11 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   const bool empty = (T <= 0);
   if (empty && !ANC) return;
   const int nacc = naccept ? naccept[n] : 1;
-  // Bound T and nacc before touching LDS (STG) or anchor factor slots (RU_TMAX = 16).
-  if (STG && !empty && T > RU_TMAX) return;
+  // Bound T and nacc before touching conv LDS (CVT) or anchor factor slots (RU_TMAX = 16).
+  if (CV && !empty && T > (TREE ? RU_TMAX : RU_CVT)) return;
   if (ANC && ((!empty && T > RU_TMAX) || nacc < 0 || nacc > RU_TMAX)) return;
+  // Staged L2-norm LDS (spart[64], sscl[32]) holds at most RU_TMAX tokens; fall back inline above.
+  const bool use_stg = STG && T <= RU_TMAX;
 
   const int tid = threadIdx.x;
   const int row = (tid >> 1) + (VS > 1 ? blockIdx.z * NR : 0), half = tid & 1, k0 = half * RU_HK;
@@ -592,7 +594,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 
   const float alog = __expf(a_log_h);
 
-  if (STG) {
+  if (use_stg) {
     // One lane per (token, half) computes the same sums each v row computes on the STG=0 path.
     if (tid < 2 * T) {
       const int ut = tid >> 1, uk0 = (tid & 1) * RU_HK;
@@ -854,7 +856,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 
     // l2 norms: 64 in-lane terms, then one exchange with the lane holding the other half
     float qs, ks;
-    if (STG) {
+    if (use_stg) {
       qs = sscl[t * 2]; ks = sscl[t * 2 + 1];
     } else {
       float sq = 0.0f, sk = 0.0f;
@@ -1152,7 +1154,7 @@ static int ru_update_launch(
     const void* ssm_state_indices, long indices_stride, const void* num_accepted,
     const void* z_gate, long z_pitch, const void* norm_weight, float norm_eps, int norm_act,
     int N, int H, int Hg, int K, int V, float scale, float softplus_thr, int state_fp16,
-    void* stream, int oq_i8, bool anc, bool stg_ok = true)
+    void* stream, int oq_i8, bool anc)
 {
   if (K != RU_K || V != RU_V) return -1;
   if (H % Hg) return -2;
@@ -1210,8 +1212,8 @@ static int ru_update_launch(
   // (indices_stride tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
   if (anc && indices_stride < 6) return -4;
-  if (anc && (long)RU_TMAX * RU_FSTR > state_head_stride) return -3;
-  if (ab_is_bf16 && !nm0 && vs == 1 && stg_ok && indices_stride <= RU_TMAX) {
+  if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > state_head_stride) return -3;
+  if (ab_is_bf16 && !nm0 && vs == 1 && indices_stride <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
   do { if (nt) RU_LAUNCH(1, 0, 1, 1, ANCC, 1, SDTC);                                          \
        else    RU_LAUNCH(1, 0, 1, 0, ANCC, 1, SDTC); } while (0)
@@ -1277,7 +1279,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     RadStream stream, int oq_i8, bool anc, bool w_f32,
                                     bool chain) {
   if (anc && sidx_stride < 6) return RAD_E_SHAPE;
-  if (anc && (long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long slots_written = anc ? 1 : sidx_stride;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
@@ -1328,7 +1330,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                                          int Hg, float scale, float thr, int state_fp16,
                                          RadStream stream, int oq_i8, bool chain) {
   if (sidx_stride < 6) return RAD_E_SHAPE;
-  if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if ((long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long flood = (long)N * st_slot * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
@@ -1418,12 +1420,6 @@ extern "C" int r4d_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
 
     const int anc = ru_state_form(a);
     if (anc < 0) return R4D_NO(RAD_E_UNSUPPORTED);
-    const long long q_len = r4d_geti_or(a, "q_len", 0);
-    if (anc && (q_len > RU_TMAX || (q_len <= 0 && N == 1 && q->shape[0] > RU_TMAX)))
-        return R4D_NO(RAD_E_UNSUPPORTED);
-    const bool stg_ok = anc ? ((q_len > 0 && q_len <= RU_TMAX) ||
-                               (q_len <= 0 && N == 1 && q->shape[0] <= RU_TMAX))
-                            : (q_len <= 0 || q_len <= RU_TMAX);
 
     const float scale = (float)r4d_getf(a, "scale", 1.0);
     const float thr   = (float)r4d_getf(a, "softplus_thr", 20.0);
@@ -1475,7 +1471,7 @@ extern "C" int r4d_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
         nacc ? nacc->data : nullptr, z ? z->data : nullptr, (long)z_row,
         nw ? nw->data : nullptr,
         neps, nact, N, (int)H, (int)Hg, (int)K, (int)V, scale, thr, sfp16, s,
-        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0, stg_ok));
+        oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0));
 }
 
 
