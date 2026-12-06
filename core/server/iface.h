@@ -668,6 +668,9 @@ struct ImageGenInfo {
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
     uint32_t cond_opts = 0;
+
+    /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+    int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
 };
 
 class IImageGen {

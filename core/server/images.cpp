@@ -491,7 +491,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                  (double)last.w / (double)last.h, mult, &r.w, &r.h);
         /* Rounding the aspect-preserving size to the nearest grid can cross a tight
          * deployment limit. Trim the longer side by grid units so auto remains usable. */
-        const int64_t max_pixels = info.max_tokens * info.latent_scale * info.latent_scale;
+        const int64_t max_pixels = info.max_output_pixels();
         if ((int64_t)r.w * r.h > max_pixels) {
             int32_t& longer = r.w >= r.h ? r.w : r.h;
             const int32_t shorter = std::min(r.w, r.h);
@@ -510,7 +510,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if ((r.w / ls) * (r.h / ls) > info.max_tokens)
         return error_response(err_bad("size", std::to_string(r.w) + "x" + std::to_string(r.h) +
                                                   " is larger than this model makes (" +
-                                                  std::to_string(info.max_tokens * ls * ls) +
+                                                  std::to_string(info.max_output_pixels()) +
                                                   " pixels)"), req.peer);
     if (!r.seed_given) {
         /* 53 bits: the seed is returned for reuse, and JavaScript reads JSON numbers as doubles,

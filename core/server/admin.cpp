@@ -416,6 +416,12 @@ json Server::capabilities() const {
     caps["logprobs"]  = opt_.supports_logprobs;
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
+    if (deps_.images) {
+        const ImageGenInfo& info = deps_.images->info();
+        caps["image_max_ref_images"] = info.max_refs;
+        caps["image_max_output_pixels"] = info.max_output_pixels();
+        caps["image_size_multiple"] = info.size_multiple;
+    }
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;
