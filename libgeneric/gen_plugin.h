@@ -205,6 +205,8 @@ int gen_shape_gemm_nt(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 /* --- gen_sample_stages_f32.hip --- */
 int gen_rad_sample_temp(const RadArgs* a, RadStream s);
 int gen_rad_sample_mask(const RadArgs* a, RadStream s);
+int gen_rad_sample_mguard_gate(const RadArgs* a, RadStream s);
+int gen_rad_sample_mguard_apply(const RadArgs* a, RadStream s);
 int gen_rad_sample_penalties(const RadArgs* a, RadStream s);
 int gen_rad_sample_dry(const RadArgs* a, RadStream s);
 int gen_rad_sample_argmax(const RadArgs* a, RadStream s);

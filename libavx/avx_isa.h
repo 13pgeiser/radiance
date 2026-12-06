@@ -182,6 +182,7 @@ int         avx_par_force(int threads);
     X(sample_penalties)     X(sample_dry)           X(sample_temp)          X(sample_topk)        \
     X(sample_topp)          X(sample_minp)          X(sample_typical)       X(sample_xtc)         \
     X(sample_merge_topk)    X(sample_mask)          X(sample_pick)          X(sample_argmax)      \
+    X(sample_mguard_gate)   X(sample_mguard_apply)                                                \
     X(sample_ngram_ban)     X(sample_logprobs)      X(dflash_select)        X(dflash_conv)          \
     X(dflash_tree)          X(attn_paged_tree)      X(attn_paged_anchor_window)                   \
     X(dflash_markov_greedy) X(dflash_markov_greedy_f32)

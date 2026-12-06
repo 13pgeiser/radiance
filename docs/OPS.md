@@ -422,6 +422,8 @@ Temperature/top-k/top-p/min-p filtering, GBNF grammar masking, penalties and mul
 | `sample_topp` | `M`(range) `n_cand` | `cand_idx`:inout, `cand_val`:inout, `params` |
 | `sample_minp` | `M`(range) `n_cand` | `cand_idx`:inout, `cand_val`:inout, `params` |
 | `sample_mask` | `M`(range) `n_vocab` | `logits`:inout, `params`, `bitmask` |
+| `sample_mguard_gate` | `M`(range) `d_model` `n_groups` | `hidden`, `a_proj`, `cfg`, `row_desc`, `seq_state`:inout, `row_state`:inout → `row_gate`, `sample_params`; `commit`? |
+| `sample_mguard_apply` | `M`(range) `n_vocab` `n_cand` `vocab_off`/opt | `logits`:inout, `cand_idx`, `cand_val`, `row_gate`, `row_desc`, `cfg`, `token_class`, `class_lut`, `class_is_script` |
 | `sample_pick` | `M`(range) `n_cand` | `cand_idx`, `cand_val`, `params` → `token` |
 | `sample_argmax` | `M`(range) `n_vocab` | `logits`, `params` → `token` |
 | `sample_merge_topk` | `M`(range) `n_cand` | `gathered`, `params` → `cand_idx`, `cand_val` |

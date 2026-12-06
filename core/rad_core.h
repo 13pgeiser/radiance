@@ -410,6 +410,10 @@ public:
      * encoder-only or embedding-only plugin does; the engine refuses to serve such a program at
      * startup. */
     rad_buf logits_buf = 0;
+    /* Opt-in --multilingual-guard: the trunk's final pre-lm_head hidden buffer (rank-2
+     * [n_out, n_embd]), kept live to last_op only when Builder::set_keep_logits_hidden(true)
+     * is requested. Zero by default (no arena impact). */
+    rad_buf logits_hidden_buf = 0;
     /* Scored steps (rad_declare_scores): the final-normed hidden rows and the bf16 head table.
      * Zero when the plugin declared none. */
     rad_buf    score_hidden = 0;
@@ -1137,6 +1141,9 @@ struct Config {
      * the vector by name sees no extra entry. A client that can only choose a model sends nothing
      * else, and a gateway can allow or refuse the name. Needs --control-vector off or on. */
     std::string control_vector_variant;
+    /* --multilingual-guard PATH: opt-in Zero-KL Gated Rank-2 Margin multilingual vocab guard
+     * (.bin v1 artifact). Empty by default (zero overhead, zero allocations). */
+    std::string multilingual_guard;
     int64_t checkpoint_interval = 2048;   /* linear-state checkpoints (spec §7.3) */
     /* Checkpoint intervals one step may carry of a prefill alone in its step, from an interval
      * boundary past the first (--prefill-span; 1 splits at every interval). The step's rows stay

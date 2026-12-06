@@ -22,6 +22,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_sample_ngram_f32.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_sample_chain_f32.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_sample_stages_f32.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_mguard_f32.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_kv_len_trim.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_ssd.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdn_gated_rmsnorm_h128_bf16.hip

@@ -188,6 +188,10 @@ public:
      * output for the delta, is declined as it is declared and the plugin emits the unfused chain it
      * has for a library without the fused kernel. Null: nothing is declined. */
     void set_lora_targets(const std::set<std::string>* t) { lora_targets_ = t; }
+    /* Opt-in --multilingual-guard: record the trunk's final pre-lm_head hidden buffer in
+     * Program::logits_hidden_buf and extend its arena liveness to last_op so Engine can read it
+     * ahead of Sampler::run. Off by default (zero arena impact). */
+    void set_keep_logits_hidden(bool on) { keep_logits_hidden_ = on; }
     /* The read and write sets an op declared (rad_op_reads / rad_op_writes): the LoRA declare reads
      * the dtypes of a targeted GEMM's activation and output from them. */
     const std::vector<rad_buf>& op_read_set (rad_op h) const { return op_bufs_[h].reads; }
@@ -240,6 +244,7 @@ private:
     struct OpBufUse { std::vector<rad_buf> reads, writes; };
     std::vector<OpBufUse> op_bufs_;
     const std::set<std::string>* lora_targets_ = nullptr;
+    bool keep_logits_hidden_ = false;
 
     /* Buffers touched from the second lane (rad_buf_concurrent). Their declared op range does not
      * bound when their bytes are in use, so they are live for the whole program. */

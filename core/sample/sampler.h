@@ -82,6 +82,8 @@
 #include "../rad_core.h"
 #include "grammar.h"
 #include "host_ref.h"
+#include "multilingual_guard.h"
+#include "../../kernelcommon/mguard_wire.h"
 #include "vocab_view.h"
 
 #include <memory>
@@ -133,6 +135,13 @@ struct SamplerConfig {
     /* --draft-verify traversal: `mtp_trav_verify` replaces the row-wise verify behind the pick
      * (needs draft_coupling) and a per-row topology plane rides with the state plane. */
     bool    draft_verify_traversal = false;
+    /* --multilingual-guard: allocate dedicated top-K probe and optional zero-sync GPU guard
+     * ops/buffers. Off by default (zero allocations, zero overhead). */
+    bool    multilingual_guard           = false;
+    int32_t multilingual_guard_top_k     = 64;
+    int32_t multilingual_guard_d_model   = 0;
+    int32_t multilingual_guard_n_groups  = 0;
+    int32_t multilingual_guard_n_classes = 0;
 };
 
 /* ================================================================== the driver */
@@ -208,6 +217,41 @@ public:
      * `logits` is [n_seq, n_vocab_local]; `out_tokens` receives [n_seq] token ids. Under tensor
      * parallel the candidate merge (`sample_merge_topk`, or `row_topk_merge` fused with the
      * top-k) runs between the top-k and the cuts; full logits are never gathered. */
+    /* Opt-in --multilingual-guard helpers (allocated only when SamplerConfig::multilingual_guard
+     * is true; zero overhead when false). */
+    int64_t staged_rows() const { return n_seq_; }
+    bool has_mguard_probe() const {
+        return mguard_ && op_topk_ != RAD_NULL_HANDLE &&
+               (!vocab_parallel() || (op_allgather_ != RAD_NULL_HANDLE && op_merge_ != RAD_NULL_HANDLE)) &&
+               mguard_params_stage_ != nullptr && mguard_ci_stage_ != nullptr &&
+               mguard_cv_stage_ != nullptr;
+    }
+    /* Whether the zero-sync GPU multilingual guard ops (`sample_mguard_gate` + `sample_mguard_apply`),
+     * top-K (+ allgather/merge under TP), device buffers, and pinned staging all resolved. */
+    bool has_mguard_gpu() const {
+        return mguard_gpu_ready_ && op_mguard_gate_ != RAD_NULL_HANDLE &&
+               op_mguard_apply_ != RAD_NULL_HANDLE && op_topk_ != RAD_NULL_HANDLE &&
+               (cfg_.world_size <= 1 ||
+                (vocab_parallel() && op_allgather_ != RAD_NULL_HANDLE &&
+                 op_merge_ != RAD_NULL_HANDLE)) &&
+               mguard_row_desc_stage_ != nullptr && mguard_commit_stage_ != nullptr;
+    }
+    int64_t mguard_k() const { return mguard_k_; }
+    int64_t mguard_gpu_seq_cap() const { return mguard_seq_cap_; }
+    /* Upload the read-only guard payload (`A_proj` BF16, `token_class` U8, `class_lut` F32,
+     * `class_is_script` U8, `RadMguardCfg` U32) and zero-init device state buffers ONCE at startup. */
+    int upload_mguard_tables(RadCtx* c, const MultilingualGuard& guard,
+                             const MultilingualGuardConfig& cfg);
+    /* Execute the complete Zero-Sync GPU Multilingual Guard on the compute stream (ZERO D2H copies,
+     * ZERO `rad_stream_sync()`, ZERO CPU TP rendezvous). */
+    int run_mguard_gpu(RadCtx* c, rad_buf hidden, rad_buf logits, int64_t n_rows,
+                       const RadMguardRowDesc* row_desc,
+                       const int32_t* commit_pairs, int64_t n_commit);
+    /* Probe global raw top-`k` `(token_id, raw_logit)` pairs for rows with `row_active[m] != 0`
+     * ahead of `Sampler::run` (CPU fallback path). */
+    int probe_raw_topk(RadCtx* c, rad_buf logits, int64_t n_rows,
+                       const uint8_t* row_active, int32_t k,
+                       int32_t* out_ids, float* out_vals);
     int run(RadCtx* c, rad_buf logits, rad_buf out_tokens);
 
     /* The emitted token's logprobs, once the step the last build_step staged has completed.
@@ -357,6 +401,31 @@ private:
     int32_t*            ngram_stage_  = nullptr;   /* [rows][2]: n-gram length, window */
     uint32_t*           ngram_wl_stage_ = nullptr; /* [rows][mask_words] exemption bitmask */
     uint32_t*           mask_stage_   = nullptr;
+
+    /* Opt-in --multilingual-guard staging (only allocated when cfg_.multilingual_guard is true). */
+    bool                mguard_                = false;
+    bool                mguard_gpu_ready_      = false;
+    int64_t             mguard_k_              = 0;
+    int64_t             mguard_seq_cap_        = 0;
+    rad_op              op_mguard_gate_        = RAD_NULL_HANDLE;
+    rad_op              op_mguard_apply_       = RAD_NULL_HANDLE;
+    /* Zero-sync GPU guard device buffers (declared only when optional ops both resolved). */
+    rad_buf             buf_mg_a_              = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_tc_             = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_lut_            = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_cls_script_     = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_cfg_            = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_row_desc_       = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_seq_state_      = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_row_state_      = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_gate_           = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_params_         = RAD_NULL_HANDLE;
+    rad_buf             buf_mg_commit_         = RAD_NULL_HANDLE;
+    DeviceSampleParams* mguard_params_stage_   = nullptr;
+    int32_t*            mguard_ci_stage_       = nullptr;
+    float*              mguard_cv_stage_       = nullptr;
+    RadMguardRowDesc*   mguard_row_desc_stage_ = nullptr;
+    int32_t*            mguard_commit_stage_   = nullptr;
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;

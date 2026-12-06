@@ -202,6 +202,8 @@ set(R4D_UNITS
   # The DSpark Markov walk over the whole vocabulary, a step on a vocabulary shard (dspark_walk_step); declared by
   # deepseek41 only with the `dspark-walk` setting on.
   "r4d_ds41_walk|"
+  # Zero-Sync GPU Multilingual Vocab Guard (sample_mguard_gate, sample_mguard_apply; chained-safe).
+  "r4d_mguard|"
 )
 
 set(R4D_SRC "")

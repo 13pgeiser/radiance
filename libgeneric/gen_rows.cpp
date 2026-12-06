@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include "rad_abi_layout.h"
 #include "rad_op_schemas.h"
+#include "mguard_schemas.h"
 #include "rad_plugin.h"
 #include "rad_row_macros.h"
 
@@ -17,6 +18,8 @@ static constexpr int GEN_PRIO_ONLY = 100;
 
 static const RadConstraint cSampleVoc[]      = { C_GE("n_vocab", 1) };
 static const RadConstraint cSampleCand[]     = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
+static const RadConstraint cSampleMguardGate[]  = { C_GE("d_model", 1), C_GE("n_groups", 1), C_LE("n_groups", 64) };
+static const RadConstraint cSampleMguardApply[] = { C_GE("n_vocab", 1), C_GE("n_cand", 1), C_LE("n_cand", 4096) };
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 static const RadConstraint cEncoderNorm[]    = { C_IN("dtype", "f32"), C_GE("n", 1), C_LE("n", 4096) };
 static const RadConstraint cEncoderAttn[]    = {
@@ -476,6 +479,18 @@ ROW_DEV_NOTUNE("sample_mask_f32", "sample_mask", "sample",
     D_7,
     "f32 logits, RadSampleParams, i32 bitmask",
     GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_mask, nullptr, nullptr, nullptr, gen_shape_sample_mask, nullptr),
+
+ROW_DEV_NOTUNE("sample_mguard_gate_f32", "sample_mguard_gate", "sample",
+    "zero-sync multilingual vocab guard stage 1: optional deferred commit, hidden projection, EMA/hysteresis gating and sample params",
+    "any M and d_model, n_groups in [1, 64]; chained at M <= 32",
+    "bf16/f16/f32 hidden, bf16/f32 a_proj, u32 cfg/desc/state/gate/params, optional i32 commit",
+    GEN_PRIO_ONLY, cSampleMguardGate, gen_rad_sample_mguard_gate, nullptr, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("sample_mguard_apply_f32", "sample_mguard_apply", "sample",
+    "zero-sync multilingual vocab guard stage 2: rank-2 competitive margin tie-breaker on this rank's logits shard",
+    "any M and n_vocab, n_cand in [1, 4096]; chained at M <= 32",
+    "f32 logits/cand_val/lut, i32 cand_idx, u32 gate/desc/cfg, u8 token_class/class_is_script",
+    GEN_PRIO_ONLY, cSampleMguardApply, gen_rad_sample_mguard_apply, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("sample_topk_f32", "sample_topk", "sample",
     "exact radix top-k over a logits row with bitonic sort descending, optional vocab-parallel pairs",
@@ -2091,9 +2106,9 @@ static const RadPluginInfo kInfo = {
     GEN_BUILD_TARGET,
 };
 
-static const RadKernelSchemaSubset& gen_schemas(void) {
-    static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kRows, NELEM(kRows));
+static const MguardKernelSchemaSubset& gen_schemas(void) {
+    static const MguardKernelSchemaSubset sub =
+        mguard_build_kernel_schema_subset(kRows, NELEM(kRows));
     return sub;
 }
 
@@ -2107,7 +2122,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
 }
 extern "C" int rad_kernel_schema_count(void) { return gen_schemas().count; }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
-    const RadKernelSchemaSubset& sub = gen_schemas();
+    const MguardKernelSchemaSubset& sub = gen_schemas();
     return (i >= 0 && i < sub.count) ? sub.items[i] : nullptr;
 }
 
@@ -2138,6 +2153,8 @@ extern "C" int rad_kernel_chain(int i) {
         "sample_topk_f32",
         "sample_merge_topk_f32",
         "sample_pick_f32",
+        "sample_mguard_gate_f32",
+        "sample_mguard_apply_f32",
         "qsa_select_i32",
         "rowtopk_bf16",
         "rowtopk_merge",

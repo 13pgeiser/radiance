@@ -24,6 +24,7 @@
 
 #include "r4d_plugin.h"
 #include "rad_op_schemas.h"
+#include "mguard_schemas.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
 
@@ -2442,6 +2443,8 @@ static const RadConstraint cGemmBias[]  = { C_GE("M", 1), C_DIV("K", 8), C_IN("d
 /* The f32 GEMM reads its rows a float at a time: any K. */
 static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
 static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
+static const RadConstraint cSampleMguardGate[] = { C_GE("d_model", 1), C_GE("n_groups", 1), C_LE("n_groups", 64) };
+static const RadConstraint cSampleMguardApply[] = { C_GE("n_vocab", 1), C_GE("n_cand", 1), C_LE("n_cand", 4096) };
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmWmma[] = { C_GE("M", 17), C_LE("M", 64), C_DIV("n_embd", 16),
@@ -5162,6 +5165,18 @@ ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",
     "bf16 voxels, weight and residual, bf16 or f32 bias, fp32 accumulate",
     R4D_PRIO_ONLY, cConv3d, r4d_rad_conv3d_ndhwc, nullptr, r4d_rad_layout_conv3d_tap, r4d_rad_relayout_conv3d_tap, nullptr, r4d_rad_unrelayout_conv3d_tap),
 
+
+ROW_DEV_NOTUNE("sample_mguard_gate_r4d", "sample_mguard_gate", "sample",
+    "zero-sync multilingual vocab guard stage 1: optional deferred commit, hidden projection, EMA/hysteresis gating and sample params",
+    "any M and d_model, n_groups in [1, 64]; chained at M <= 32",
+    "bf16/f16/f32 hidden, bf16/f32 a_proj, u32 cfg/desc/state/gate/params, optional i32 commit",
+    R4D_PRIO_ONLY, cSampleMguardGate, r4d_rad_sample_mguard_gate),
+
+ROW_DEV_NOTUNE("sample_mguard_apply_r4d", "sample_mguard_apply", "sample",
+    "zero-sync multilingual vocab guard stage 2: rank-2 competitive margin tie-breaker on this rank's logits shard",
+    "any M and n_vocab, n_cand in [1, 4096]; chained at M <= 32",
+    "f32 logits/cand_val/lut, i32 cand_idx, u32 gate/desc/cfg, u8 token_class/class_is_script",
+    R4D_PRIO_ONLY, cSampleMguardApply, r4d_rad_sample_mguard_apply),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
@@ -5267,16 +5282,16 @@ extern "C" int rad_plugin_open(void) {
     return card && !gfx12 ? RAD_E_UNSUPPORTED : RAD_OK;
 }
 
-static const RadKernelSchemaSubset& plugin_schemas(void) {
-    static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
+static const MguardKernelSchemaSubset& plugin_schemas(void) {
+    static const MguardKernelSchemaSubset sub =
+        mguard_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
     return plugin_schemas().count;
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
-    const RadKernelSchemaSubset& sub = plugin_schemas();
+    const MguardKernelSchemaSubset& sub = plugin_schemas();
     if (i < 0 || i >= sub.count) return nullptr;
     return sub.items[i];
 }
@@ -5492,6 +5507,7 @@ extern "C" int rad_kernel_chain(int i) {
          * merge, the pick) and its all-gather, and DFlash2's draft head, row top-k, merge and
          * selector */
         "sample_temp_f32", "sample_topk_f32", "sample_merge_topk_f32", "sample_pick_f32",
+        "sample_mguard_gate_r4d", "sample_mguard_apply_r4d",
         "ar_gather_4rank", "gemm_w8a8_nt_m64", "rowtopk_bf16", "rowtopk_merge",
         /* the weight read beside a collective (its blocks add before reading, r4d_prefetch.hip) */
         "prefetch",

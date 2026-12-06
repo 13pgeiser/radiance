@@ -25,6 +25,7 @@
  */
 #include "ref_common.h"
 #include "rad_op_schemas.h"
+#include "../kernelcommon/mguard_schemas.h"
 #include "ref_ops.h"
 #include "rad_host_planes.h"
 #include "rad_abi_layout.h"
@@ -85,6 +86,7 @@ static bool ref_joined_weight(const RadTensor& t, int role) {
 static int ref_check_dtypes(const char* op, const RadArgs* a) {
     if (!a) return RAD_E_INVAL;
     const RadOpSchema* sc = rad_op_schema_find(op);
+    if (!sc) sc = mguard_extra_schema_find(op);
     if (!sc) return RAD_E_NOKERNEL;
     const int n = a->n_t < sc->n_operands ? a->n_t : sc->n_operands;
     for (int i = 0; i < n; ++i) {
@@ -749,6 +751,14 @@ SIMPLE("ref_sample_minp", "sample_minp", "sample", "min-p narrowing in place", D
        ref_sample_minp),
 SIMPLE("ref_sample_mask", "sample_mask", "sample", "grammar bitmask application", DT_FLOAT,
        ref_sample_mask),
+SIMPLE("ref_sample_mguard_gate", "sample_mguard_gate", "sample",
+       "multilingual vocab guard stage 1: hidden projection, EMA/hysteresis gating and params",
+       "bf16/f16/f32 hidden, bf16/f32 a_proj, u32 cfg/desc/state/gate/params, optional i32 commit",
+       ref_sample_mguard_gate),
+SIMPLE("ref_sample_mguard_apply", "sample_mguard_apply", "sample",
+       "multilingual vocab guard stage 2: rank-2 competitive margin tie-breaker on logits shard",
+       "f32 logits/cand_val/lut, i32 cand_idx, u32 gate/desc/cfg, u8 token_class/class_is_script",
+       ref_sample_mguard_apply),
 SIMPLE("ref_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        ref_sample_pick),
 SIMPLE("ref_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, ref_sample_argmax),
@@ -948,16 +958,16 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
  * library by name. */
 extern "C" int rad_plugin_reference(void) { return 1; }
 
-static const RadKernelSchemaSubset& plugin_schemas(void) {
-    static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
+static const MguardKernelSchemaSubset& plugin_schemas(void) {
+    static const MguardKernelSchemaSubset sub =
+        mguard_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
     return plugin_schemas().count;
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
-    const RadKernelSchemaSubset& sub = plugin_schemas();
+    const MguardKernelSchemaSubset& sub = plugin_schemas();
     if (i < 0 || i >= sub.count) return nullptr;
     return sub.items[i];
 }

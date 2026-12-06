@@ -96,6 +96,18 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+    /* Opt-in --multilingual-guard CPU fallback staging (allocated only when CPU fallback is
+     * active; zero bytes on the default zero-sync GPU path or when --multilingual-guard is off). */
+    void*                mguard_h_stage = nullptr;
+    int64_t              mguard_h_cap_bytes = 0;
+    float*               mguard_rmw_h = nullptr;
+    int64_t              mguard_rmw_cap = 0;
+    int64_t              mguard_step_rows = 0;
+    std::vector<float>   mguard_step_scores;
+    std::vector<int32_t> mguard_cand_ids;
+    std::vector<float>   mguard_cand_vals;
+    std::vector<int32_t> mguard_bias_pairs;
+    std::vector<float>   mguard_bias_vals;
 };
 
 /* The tiers' work in flight (Engine::tier_tick): one copy batch per rank's transfer stream at a

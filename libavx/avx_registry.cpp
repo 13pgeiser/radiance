@@ -17,6 +17,7 @@
  */
 #include "avx_isa.h"
 #include "rad_op_schemas.h"
+#include "../kernelcommon/mguard_schemas.h"
 #include "avx_planes.h"
 #include "avx_rows.h"
 
@@ -770,6 +771,14 @@ SIMPLE("avx_sample_merge_topk", "sample_merge_topk", "sample", "vocab-parallel c
        DT_FLOAT, L(sample_merge_topk)),
 SIMPLE("avx_sample_mask", "sample_mask", "sample", "grammar bitmask application", DT_FLOAT,
        L(sample_mask)),
+SIMPLE("avx_sample_mguard_gate", "sample_mguard_gate", "sample",
+       "multilingual vocab guard stage 1: hidden projection and EMA/hysteresis gating",
+       "bf16/f16/f32 hidden, bf16/f32 a_proj, u32 cfg/desc/state/gate/params, optional i32 commit",
+       L(sample_mguard_gate)),
+SIMPLE("avx_sample_mguard_apply", "sample_mguard_apply", "sample",
+       "multilingual vocab guard stage 2: rank-2 competitive margin tie-breaker on logits shard",
+       "f32 logits/cand_val/lut, i32 cand_idx, u32 gate/desc/cfg, u8 token_class/class_is_script",
+       L(sample_mguard_apply)),
 SIMPLE("avx_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        L(sample_pick)),
 SIMPLE("avx_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, L(sample_argmax)),
@@ -812,16 +821,16 @@ extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 
-static const RadKernelSchemaSubset& plugin_schemas(void) {
-    static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
+static const MguardKernelSchemaSubset& plugin_schemas(void) {
+    static const MguardKernelSchemaSubset sub =
+        mguard_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
     return plugin_schemas().count;
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
-    const RadKernelSchemaSubset& sub = plugin_schemas();
+    const MguardKernelSchemaSubset& sub = plugin_schemas();
     if (i < 0 || i >= sub.count) return nullptr;
     return sub.items[i];
 }

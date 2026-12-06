@@ -2515,7 +2515,8 @@ TEST(op_vocabulary) {
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
-        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
+        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
+        "sample_mguard_gate", "sample_mguard_apply", "sample_pick",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
@@ -13949,6 +13950,8 @@ std::vector<Geo> geometries() {
         G("sample_typical", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_xtc", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_mask", "M", 2, a.i("M", R).i("n_vocab", 64)),
+        G("sample_mguard_gate", "M", 2, a.i("M", R).i("d_model", 16).i("n_groups", 4)),
+        G("sample_mguard_apply", "M", 2, a.i("M", R).i("n_vocab", 64).i("n_cand", 16)),
         G("sample_pick", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_merge_topk", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_argmax", "M", 2, a.i("M", R).i("n_vocab", 64)),
@@ -14149,7 +14152,10 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "lili_cand") ||
            /* Whole raster grids with segment boundaries: the window_order cases here and in
             * avx_check_hand.cpp build them. */
-           !std::strcmp(op, "window_order");
+           !std::strcmp(op, "window_order") ||
+           /* Multilingual guard POD wire buffers (RadMguardCfg/RowDesc/Gate) tested in
+            * multilingual_guard_test. */
+           !std::strcmp(op, "sample_mguard_gate") || !std::strcmp(op, "sample_mguard_apply");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }

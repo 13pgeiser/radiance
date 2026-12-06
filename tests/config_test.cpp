@@ -734,6 +734,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--control-vector", { "off" } },
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
+        { "--multilingual-guard", { "/g/qwen4_multilingual_guard_v1.bin" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
@@ -971,6 +972,34 @@ TEST(the_control_vector_variant_needs_a_vector_and_a_plain_name_of_its_own) {
     refused({ "--control-vector", "off", "--control-vector-variant", "" });
     refused({ "--control-vector", "off", "--lora", "uncensored=/ad/u",
               "--control-vector-variant", "uncensored" });
+}
+
+TEST(multilingual_guard_flag_is_opt_in_and_rejects_empty_path) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.multilingual_guard.empty());
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--multilingual-guard", "/tmp/qwen4_multilingual_guard_v1.bin" }, &c),
+                 RAD_OK);
+        CHECK_EQ(c.multilingual_guard, std::string("/tmp/qwen4_multilingual_guard_v1.bin"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--multilingual-guard", "" }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--multilingual-guard"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--multilingual-guard" }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--multilingual-guard"));
+    }
 }
 
 /* Slots are off unless asked for. Asked for, they turn the feature on with the default off,

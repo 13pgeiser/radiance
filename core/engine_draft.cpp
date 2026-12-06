@@ -223,6 +223,115 @@ int Engine::step_state_init() {
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    mguard_gpu_active_ = false;
+    mguard_gpu_step_issued_ = false;
+    mguard_slot_exhaust_warned_ = false;
+    mguard_gpu_seq_cap_ = 0;
+    mguard_free_slots_.clear();
+    mguard_pending_commits_.clear();
+    mguard_row_desc_host_.clear();
+    mguard_commit_host_.clear();
+    if (mguard_.loaded() && !ranks_.empty()) {
+        bool probe_ok = true;
+        bool gpu_ok   = true;
+        for (const auto& rk : ranks_) {
+            if (!rk->sampler.has_mguard_probe() || rk->sampler.mguard_k() <= 0) {
+                probe_ok = false;
+            }
+            /* Under multi-rank TP, Sampler::has_mguard_gpu() requires vocab_parallel() so every
+             * step's Sampler collective causally fences follower H2D staging copies before reuse. */
+            if (!rk->sampler.has_mguard_gpu() || rk->sampler.mguard_k() <= 0 ||
+                rk->program.logits_hidden_buf == RAD_NULL_HANDLE ||
+                (size_t)rk->program.logits_hidden_buf >= rk->program.buffers.size()) {
+                gpu_ok = false;
+            } else {
+                const BufferInfo& bi = rk->program.buffers[rk->program.logits_hidden_buf];
+                if (bi.decl.rank != 2 || bi.decl.shape[1] != (int64_t)mguard_.d_model() ||
+                    (bi.decl.dtype != RAD_BF16 && bi.decl.dtype != RAD_F16 &&
+                     bi.decl.dtype != RAD_F32)) {
+                    gpu_ok = false;
+                }
+            }
+        }
+        const char* env_gpu = std::getenv("RADIANCE_MLGUARD_GPU");
+        const bool want_gpu = !(env_gpu && env_gpu[0] == '0' && env_gpu[1] == '\0');
+
+        if (ranks_[0]->program.logits_hidden_buf == RAD_NULL_HANDLE) {
+            RAD_WARN("multilingual guard: architecture plugin declared no pre-lm_head hidden "
+                     "buffer; disabling guard so issue-ahead pipelining stays active");
+            mguard_.clear();
+            mguard_fence_vocab_.reset();
+        } else if (want_gpu && gpu_ok) {
+            for (auto& rk : ranks_) {
+                if (rad_dev_set(rk->device) < 0) {
+                    RAD_ERR("multilingual guard: rank %d could not bind device %d",
+                            rk->index, rk->device);
+                    return RAD_E_DEVICE;
+                }
+                const int up_st = rk->sampler.upload_mguard_tables(&rk->ctx, mguard_, mguard_cfg_);
+                if (up_st < 0) {
+                    RAD_ERR("multilingual guard: rank %d failed to upload GPU guard tables: %s",
+                            rk->index, rad_strerror(up_st));
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return up_st;
+                }
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+
+            mguard_gpu_active_  = true;
+            mguard_gpu_seq_cap_ = ranks_[0]->sampler.mguard_gpu_seq_cap();
+            mguard_free_slots_.reserve((size_t)mguard_gpu_seq_cap_);
+            for (int64_t s = mguard_gpu_seq_cap_ - 1; s >= 0; --s)
+                mguard_free_slots_.push_back((int32_t)s);
+            const BufferInfo& bi = ranks_[0]->program.buffers[ranks_[0]->program.logits_hidden_buf];
+            const size_t n_rows_cap = (size_t)std::max<int64_t>(bi.decl.shape[0], 1);
+            mguard_row_desc_host_.reserve(n_rows_cap);
+            mguard_pending_commits_.reserve((size_t)mguard_gpu_seq_cap_);
+            mguard_commit_host_.reserve((size_t)mguard_gpu_seq_cap_ * 2u);
+            RAD_INFO("multilingual guard: zero-sync GPU path active on %zu rank(s) "
+                     "(%s tables, %lld seq slots, top_k=%lld, issue-ahead pipelining enabled)",
+                     ranks_.size(), humanb((int64_t)mguard_.file_bytes()).c_str(),
+                     (long long)mguard_gpu_seq_cap_,
+                     (long long)ranks_[0]->sampler.mguard_k());
+        } else if (!probe_ok) {
+            RAD_WARN("multilingual guard: sampler top-K probe op unavailable on one or more ranks; "
+                     "disabling guard so issue-ahead pipelining stays active");
+            mguard_.clear();
+            mguard_fence_vocab_.reset();
+        } else {
+            Rank& r0 = *ranks_[0];
+            if (rad_dev_set(r0.device) < 0) {
+                RAD_ERR("multilingual guard: rank 0 could not bind device %d", r0.device);
+                return RAD_E_DEVICE;
+            }
+            const BufferInfo& bi = r0.program.buffers[r0.program.logits_hidden_buf];
+            const int64_t elem_b = (bi.decl.dtype == RAD_F32) ? 4 : 2;
+            const int64_t rows   = std::max<int64_t>(bi.decl.shape[0], 1);
+            const int64_t bytes  = rows * (int64_t)mguard_.d_model() * elem_b;
+            r0.mguard_h_stage = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
+            if (!r0.mguard_h_stage) {
+                RAD_ERR("multilingual guard: rank 0 could not pin %s for hidden readback",
+                        humanb(bytes).c_str());
+                return RAD_E_NOMEM;
+            }
+            r0.mguard_h_cap_bytes = bytes;
+
+            const size_t n_rows_cap = (size_t)rows;
+            const size_t k_cap = (size_t)std::clamp(mguard_cfg_.top_k, 1, kMultilingualGuardMaxTopK);
+            mguard_shared_row_active_.reserve(n_rows_cap);
+            mguard_shared_row_group_.reserve(n_rows_cap);
+            mguard_shared_row_gate_.reserve(n_rows_cap);
+            r0.mguard_step_scores.reserve(n_rows_cap * (size_t)mguard_.n_groups());
+            for (auto& rk : ranks_) {
+                rk->mguard_cand_ids.reserve(n_rows_cap * k_cap);
+                rk->mguard_cand_vals.reserve(n_rows_cap * k_cap);
+                rk->mguard_bias_pairs.reserve(n_rows_cap * k_cap * 2);
+                rk->mguard_bias_vals.reserve(n_rows_cap * k_cap);
+            }
+            RAD_INFO("multilingual guard: using CPU fallback path (%s)",
+                     !want_gpu ? "RADIANCE_MLGUARD_GPU=0" : "GPU guard op unavailable on backend");
+        }
+    }
     return RAD_OK;
 }
 
@@ -233,6 +342,16 @@ void Engine::step_state_fini() {
         if (rk->eog) rad_dev_free(rk->eog, RAD_MEM_DEVICE);
         rk->step_slots = nullptr;
         rk->eog = nullptr;
+        if (rk->mguard_h_stage) {
+            rad_dev_free(rk->mguard_h_stage, RAD_MEM_HOST_PINNED);
+            rk->mguard_h_stage = nullptr;
+            rk->mguard_h_cap_bytes = 0;
+        }
+        if (rk->mguard_rmw_h) {
+            rad_dev_free(rk->mguard_rmw_h, RAD_MEM_HOST_PINNED);
+            rk->mguard_rmw_h = nullptr;
+            rk->mguard_rmw_cap = 0;
+        }
     }
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;
