@@ -695,6 +695,59 @@ static const RadOperandSpec kRadSo_hy4_oMlaExpandGateQuant[] = { RAD_SO_IN("x"),
 static const RadOperandSpec kRadSo_hy4_oMlaKvSplit[] = { RAD_SO_IN("kvb"), RAD_SO_IN("k_rope"), RAD_SO_OUT("k"), RAD_SO_OUT("v") };
 static const RadOperandSpec kRadSo_hy4_oQuantFp8[]  = { RAD_SO_IN("x"), RAD_SO_OUT("q"), RAD_SO_OUT("scale") };
 
+static const RadParamSpec kRadSp_hy4r4d_pQsaNormWorkPoolTail[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("ratio"), RAD_SP_I("ring"), RAD_SP_I("seqs"),
+    RAD_SP_I("rotary_dim"), RAD_SP_F("eps"), RAD_SP_F("theta"), RAD_SP_S("mode"), RAD_SP_SO("sections"),
+    RAD_SP_IO("block_size"), RAD_SP_S("dtype"),
+    { "work", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
+    RAD_SP_F("key_eps"),
+};
+static const RadParamSpec kRadSp_hy4r4d_pQsaWorkPoolTail[] = {
+    RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("ratio"), RAD_SP_I("ring"), RAD_SP_I("seqs"),
+    RAD_SP_I("rotary_dim"), RAD_SP_F("eps"), RAD_SP_F("theta"), RAD_SP_S("mode"), RAD_SP_SO("sections"),
+    RAD_SP_IO("block_size"), RAD_SP_S("dtype"),
+    /* A capacity: the launch is as wide as `page` (r4d_qsa_work_bf16.hip); past the real count an
+     * item reports page -1. */
+    { "work", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
+};
+static const RadOperandSpec kRadSo_hy4r4d_oQsaNormWorkPoolTail[] = {
+    { "k",        RAD_OPD_IN,     0 },
+    { "pos",      RAD_OPD_IN,     0 },
+    { "cu",       RAD_OPD_IN,     0 },
+    { "state",    RAD_OPD_INOUT,  0 },
+    { "sidx",     RAD_OPD_IN,     0 },
+    { "bt",       RAD_OPD_IN,     0 },
+    { "wv",       RAD_OPD_WEIGHT, 0 },
+    { "wg",       RAD_OPD_WEIGHT, 0 },
+    { "ape",      RAD_OPD_WEIGHT, 0 },
+    { "gain",     RAD_OPD_WEIGHT, 0 },
+    { "rope",     RAD_OPD_IN,     1 },
+    { "page",     RAD_OPD_OUT,    0 },
+    { "bpos",     RAD_OPD_OUT,    0 },
+    { "nc",       RAD_OPD_OUT,    0 },
+    { "cache",    RAD_OPD_INOUT,  1 },
+    { "key_gain", RAD_OPD_WEIGHT, 0 },
+};
+static const RadOperandSpec kRadSo_hy4r4d_oQsaWorkPoolTail[] = {
+    { "k",     RAD_OPD_IN,     0 },
+    { "pos",   RAD_OPD_IN,     0 },
+    { "cu",    RAD_OPD_IN,     0 },
+    /* INOUT: the gather reads the rows of the tokens before this chunk, the store writes the
+     * rows of the ones that close nothing. */
+    { "state", RAD_OPD_INOUT,  0 },
+    { "sidx",  RAD_OPD_IN,     0 },
+    { "bt",    RAD_OPD_IN,     0 },
+    { "wv",    RAD_OPD_WEIGHT, 0 },
+    { "wg",    RAD_OPD_WEIGHT, 0 },
+    { "ape",   RAD_OPD_WEIGHT, 0 },
+    { "gain",  RAD_OPD_WEIGHT, 0 },
+    { "rope",  RAD_OPD_IN,     1 },
+    { "page",  RAD_OPD_OUT,    0 },
+    { "bpos",  RAD_OPD_OUT,    0 },
+    { "nc",    RAD_OPD_OUT,    0 },
+    { "cache", RAD_OPD_INOUT,  1 },
+};
+
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
@@ -982,10 +1035,14 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "qkv_norm_rope_kv_store", RAD_SCH_ARR(kRadSp_172), RAD_SCH_ARR(kRadSo_190), "qkv_norm_rope, then kv_store of the finished k and v heads into the paged cache, in one launch." },
     { "qr_l2_clip", RAD_SCH_ARR(kRadSp_173), RAD_SCH_ARR(kRadSo_191), "Inkling 2 device-only fusion: Q and R per-group l2_clip (with optional position tau) in one launch." },
     { "qsa_block_key", RAD_SCH_ARR(kRadSp_174), RAD_SCH_ARR(kRadSo_192), "QSA's compressed key, one vector per `ratio` rows of k: the block's mean accumulated in f32 and rounded to k's dtype, RMS-normed with gain (wadd + w), then NeoX-rotated over `rotary_dim` at the block's position -- `pos[b]` (with `mode` mrope/imrope and `sections`, a [>= M, 3] list's three components) or `pos0 + b*ratio` -- with YaRN's blend and magnitude when given. `page[b]`, when given, is the output row; a negative entry writes nothing." },
+    { "qsa_norm_work_pool_tail", RAD_SCH_ARR(kRadSp_hy4r4d_pQsaNormWorkPoolTail), RAD_SCH_ARR(kRadSo_hy4r4d_oQsaNormWorkPoolTail), "rmsnorm on `k` (`key_gain`, `key_eps`) folded into qsa_work_pool_tail, storing both " "short and long sequence tails (via last-block arrival when grid > 1) for all M and " "writing bf16 group keys to `cache`." },
+    { "qsa_norm_work_pool_tail_fp8", RAD_SCH_ARR(kRadSp_hy4r4d_pQsaNormWorkPoolTail), RAD_SCH_ARR(kRadSo_hy4r4d_oQsaNormWorkPoolTail), "qsa_norm_work_pool_tail writing packed E4M3 group keys ([pages, 1, 4, 34] u8) to " "`cache` (idx_pool_gated_fp8)." },
+    { "qsa_norm_work_pool_tail_i8", RAD_SCH_ARR(kRadSp_hy4r4d_pQsaNormWorkPoolTail), RAD_SCH_ARR(kRadSo_hy4r4d_oQsaNormWorkPoolTail), "qsa_norm_work_pool_tail writing packed INT8 group keys ([pages, 1, 4, 34] u8) to " "`cache` (idx_pool_gated_i8)." },
     { "qsa_score", RAD_SCH_ARR(kRadSp_175), RAD_SCH_ARR(kRadSo_193), "score[m][b] = (sum over heads of relu(q[m][h] . bk[bt[seq(m)][b]])) / sqrt(n) for the sequence's first min(nc, width) blocks; the relu is per (block, head) and the sum over heads, and a negative page id scores -inf. Columns past the bound are not written." },
     { "qsa_select", RAD_SCH_ARR(kRadSp_176), RAD_SCH_ARR(kRadSo_194), "The topk highest-scoring complete blocks a query has passed, as page ids: ties to the lower block index, the blocks above the threshold first and the tied ones after, then the partial page when (pos + 1) % ratio != 0, then -1 to topk + 1. nsel counts the entries and seqused is the attention's length over them." },
     { "qsa_tail_store", RAD_SCH_ARR(kRadSp_177), RAD_SCH_ARR(kRadSo_195), "state[sidx[s][0]][pos[t] % ring] = k[t] for the last `ring` tokens of each sequence; the other rows of the tail keep what they held." },
     { "qsa_work", RAD_SCH_ARR(kRadSp_178), RAD_SCH_ARR(kRadSo_196), "The blocks completing in this batch: per block its `ratio` raw keys (this step's rows, or the tail's at q % ring) staged contiguously, its block-key page and its first-token position; slots past the count get page -1. nc is each sequence's complete-block count." },
+    { "qsa_work_pool_tail", RAD_SCH_ARR(kRadSp_hy4r4d_pQsaWorkPoolTail), RAD_SCH_ARR(kRadSo_hy4r4d_oQsaWorkPoolTail), "qsa_work, idx_pool_gated and qsa_tail_store over one step in one launch, for the exact (bf16) key path." },
     { "quant_act_fp8", RAD_SCH_ARR(kRadSp_179), RAD_SCH_ARR(kRadSo_58), "Symmetric E4M3 per group of `group` contiguous elements: scale = amax / 448 (a DEQUANT multiplier, the same sense as a checkpoint's weight_scale_inv), q = clamp(x / scale, +-448), scale shaped [M, ceil(n/group)] in f32. An all-zero group gets scale 1, not scale 0: the GEMM multiplies this scale by the weight's block scale, and a zero here would erase that one. Rows are dim 0, so a rank-3 activation is one row per token and not one per head." },
     { "quant_act_i8", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_197), "Symmetric int8 with ONE SCALE PER ROW, max(amax, 1e-8) / 127, and codes x / scale rounded to nearest even, stored in the STEP ORDER the int8 WMMA reads (the middle two dwords of every 16-byte step exchanged; n a multiple of 16). The activation of the w4a8, w8a8 and w2a8 GEMMs. `asum`, if passed, gets each row's code sums per `group` columns, group-major [n/group][ceil(M/16)*16]; rows past M are not written." },
     { "quant_act_i8g", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_58), "quant_act_fp8 at int8 codes: per `group` contiguous elements a scale amax / 127 (1 for an all-zero group) and codes rounded to nearest even, row-major, scale [M, ceil(n/group)]. The activation of the i8a8 GEMMs." },

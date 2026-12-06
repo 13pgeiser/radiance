@@ -202,6 +202,18 @@ set(R4D_UNITS
   # The DSpark Markov walk over the whole vocabulary, a step on a vocabulary shard (dspark_walk_step); declared by
   # deepseek41 only with the `dspark-walk` setting on.
   "r4d_ds41_walk|"
+  # Hy4Flash RDNA4 kernels
+  "r4d_mla_sink|"
+  "r4d_mla_kv_bf16|"
+  "r4d_attn_kv_sink_h256|"
+  "r4d_idx_pool_gated_f32|"
+  "r4d_idx_score_bf16|"
+  "r4d_qsa_work_pool_tail_bf16|"
+  "r4d_engram_bf16|"
+  "r4d_ihc_bf16|"
+  "r4d_dfly|"
+  "r4d_idx_util|"
+  "r4d_ar_ihc_junction|"
 )
 
 set(R4D_SRC "")

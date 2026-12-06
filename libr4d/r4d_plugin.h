@@ -1031,6 +1031,60 @@ int r4d_rad_attn_dense_ref_h128(const RadArgs*, RadStream);
 #include "r4d_ds41_ggml.h"
 #include "r4d_ds41_walk.h"
 
+
+/* Hy4Flash RDNA4 entry points and shape hooks */
+int r4d_rad_engram_ids(const RadArgs*, RadStream);
+int r4d_rad_engram_ids_multi(const RadArgs*, RadStream);
+int r4d_rad_engram_norm(const RadArgs*, RadStream);
+int r4d_rad_engram_gate(const RadArgs*, RadStream);
+int r4d_rad_engram_gate_ihc_attn(const RadArgs*, RadStream);
+int r4d_rad_ihc_pre(const RadArgs*, RadStream);
+int r4d_rad_ihc_post(const RadArgs*, RadStream);
+int r4d_rad_gate_mul(const RadArgs*, RadStream);
+int r4d_rad_rmsnorm_ihc_junction(const RadArgs*, RadStream);
+int r4d_ar_ihc_junction_2rank(const RadArgs*, RadStream);
+int r4d_ar_ihc_junction_4rank(const RadArgs*, RadStream);
+int r4d_rad_idx_pool_gated(const RadArgs*, RadStream);
+int r4d_rad_idx_pool_gated_fp8(const RadArgs*, RadStream);
+int r4d_rad_idx_pool_gated_i8(const RadArgs*, RadStream);
+int r4d_rad_idx_score(const RadArgs*, RadStream);
+int r4d_rad_iota(const RadArgs*, RadStream);
+int r4d_rad_sub_i32(const RadArgs*, RadStream);
+int r4d_rad_qsa_work_pool_tail(const RadArgs*, RadStream);
+int r4d_rad_qsa_norm_work_pool_tail(const RadArgs*, RadStream);
+int r4d_rad_qsa_norm_work_pool_tail_fp8(const RadArgs*, RadStream);
+int r4d_rad_qsa_norm_work_pool_tail_i8(const RadArgs*, RadStream);
+int r4d_rad_mla_project_kv(const RadArgs*, RadStream);
+int r4d_rad_mla_expand_gate(const RadArgs*, RadStream);
+int r4d_rad_mla_expand_gate_had_quant_i8g(const RadArgs*, RadStream);
+int r4d_rad_mla_kv_split(const RadArgs*, RadStream);
+int r4d_rad_mla_attn_paged_sink(const RadArgs*, RadStream);
+int64_t r4d_rad_mla_attn_paged_sink_scratch(const RadArgs*);
+int64_t r4d_rad_mla_attn_sel_sink_scratch(const RadArgs*);
+int r4d_rad_mla_attn_sel_sink(const RadArgs*, RadStream);
+int r4d_rad_attn_kv_sink_h256(const RadArgs*, RadStream);
+int r4d_rad_dfly_sel(const RadArgs*, RadStream);
+int r4d_shape_attn_kv_sink(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_dfly_sel(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_engram_gate(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_engram_gate_ihc_attn(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_engram_ids(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_engram_ids_multi(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_engram_norm(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_gate_mul(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_ihc_post(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_ihc_pre(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_mla_attn_paged_sink(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_mla_attn_sel_sink(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_mla_expand_gate(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_mla_expand_gate_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_mla_kv_split(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_mla_project_kv(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_qsa_norm_work_pool_tail(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_qsa_norm_work_pool_tail_fp8(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_qsa_work_pool_tail(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_rmsnorm_ihc_junction(const RadParam*, int, int, RadOpdDesc*);
+
 }  /* extern "C" */
 
 #endif /* RAD_R4D_PLUGIN_H */
