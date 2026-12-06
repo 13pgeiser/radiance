@@ -492,6 +492,10 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
     defs["reasoning_effort_map"] = std::move(emap);
     defs["thinking_token_budget"] = opt_.default_thinking_budget < 0
                                         ? json(nullptr) : json(opt_.default_thinking_budget);
+    json budgets = json::object();
+    for (const auto& [effort, r] : lim_.reasoning_effort_budgets)
+        budgets[effort] = { { "min_tokens", r.min_tokens }, { "max_tokens", r.max_tokens } };
+    defs["reasoning_effort_budgets"] = std::move(budgets);
     json kw = json::object();
     for (const auto& [k, v] : opt_.default_template_kwargs) {
         json parsed = json::parse(v, nullptr, false);

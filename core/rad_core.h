@@ -663,6 +663,12 @@ struct ReasoningSpan {
     bool known() const { return close >= 0; }
 };
 
+/* Bounds on a reasoning block's body. A negative maximum is unbounded. */
+struct ThinkingTokenRange {
+    int32_t min_tokens = 0;
+    int32_t max_tokens = -1;
+};
+
 /* A reply's position relative to its ReasoningSpan, advanced one emitted token at a time. Shared
  * by the server's count and the sampler's budget so both agree where the block ends. */
 struct ReasoningCount {
@@ -735,10 +741,11 @@ struct SamplingParams {
     std::string grammar;             /* GBNF, or "" */
     std::vector<std::string> dry_seq_breakers;
 
-    /* The reasoning block and its body's token limit (-1 = none). At the limit the sampler masks
-     * every position still inside the block to `reasoning.close`, so the answer follows (vLLM's
-     * `thinking_token_budget`). A budget needs a known span; the server refuses one otherwise. */
+    /* Bounds on the reasoning block's body. Before the minimum the close token is suppressed; at
+     * the maximum the sampler masks every position still inside the block to `reasoning.close`.
+     * Bounds need a known span; the server refuses them otherwise. */
     ReasoningSpan reasoning;
+    int32_t       thinking_min_tokens = 0;
     int32_t       thinking_budget = -1;
 
     /* A lazy grammar constrains nothing until a trigger fires. That is the only way to enforce a
@@ -1452,8 +1459,10 @@ struct Config {
     /* --reasoning-effort-map FROM=TO,...: an effort a request sends, replaced before the template
      * sees it. */
     std::map<std::string, std::string> reasoning_effort_map;
-    /* --thinking-token-budget: the chat endpoint's default `thinking_token_budget`, -1 for none. */
+    /* --thinking-token-budget: the chat endpoint's default maximum, -1 for none. */
     int64_t     thinking_token_budget = -1;
+    /* --reasoning-effort-budgets: body-token ranges selected after reasoning-effort-map. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
     int         port = 8000;
     /* --api-key: the bearer key every request but the probes and the dashboard page must carry.
      * Empty serves without one. */

@@ -145,6 +145,9 @@ TEST(structured_values_are_spelled_for_their_flag) {
                   "    chat-template-kwargs: {enable_thinking: false, style: \"terse\"}\n"
                   "    lora: {sql: /a/sql, chat: /a/chat}\n"
                   "    reasoning-effort-map: {minimal: low}\n"
+                  "    reasoning-effort-budgets:\n"
+                  "      low: {min-tokens: 32, max-tokens: 256}\n"
+                  "      high: {min-tokens: 128}\n"
                   "    temp: 0.7\n", &fc), RAD_OK);
     const Config& c = fc.models[0].cfg;
     CHECK(c.weights_disk_tier);
@@ -154,6 +157,10 @@ TEST(structured_values_are_spelled_for_their_flag) {
     REQUIRE_EQ(c.lora.adapters.size(), 2u);
     CHECK_EQ(c.lora.adapters[0].first, "sql");
     CHECK_EQ(c.reasoning_effort_map.at("minimal"), "low");
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").min_tokens, 32);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").max_tokens, 256);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").min_tokens, 128);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").max_tokens, -1);
     CHECK(c.sample_temp > 0.69f && c.sample_temp < 0.71f);
 }
 

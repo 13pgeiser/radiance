@@ -737,7 +737,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
-        { "--reasoning-effort-map", { "high=xhigh" } }, { "--thinking-token-budget", { "128" } },
+        { "--reasoning-effort-map", { "high=xhigh" } },
+        { "--reasoning-effort-budgets", { R"({"low":{"min-tokens":32,"max-tokens":256}})" } },
+        { "--thinking-token-budget", { "128" } },
         { "--typical-p", { "0.9" } }, { "--presence-penalty", { "0.5" } },
         { "--frequency-penalty", { "0.5" } }, { "--repetition-penalty", { "1.1" } },
         { "--repeat-last-n", { "64" } }, { "--dry-multiplier", { "0.8" } },
@@ -1834,6 +1836,24 @@ TEST(a_template_variable_the_server_owns_or_cannot_read_is_refused) {
                            "--reasoning-effort", "none" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--reasoning-effort", "low",
                            "--chat-template-kwargs", R"({"custom": 1})" }), RAD_OK);
+}
+
+TEST(reasoning_effort_budgets_parse_ranges_and_refuse_invalid_objects) {
+    Config c;
+    CHECK_EQ(parse({ "--reasoning-effort-budgets",
+                     R"({"low":{"min-tokens":32,"max-tokens":256},"high":{"min-tokens":128}})" },
+                   &c), RAD_OK);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").min_tokens, 32);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").max_tokens, 256);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").min_tokens, 128);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").max_tokens, -1);
+
+    for (const char* bad : {
+             R"([])", R"({"low":1})", R"({"low":{"minimum":1}})",
+             R"({"low":{"min-tokens":-1}})", R"({"low":{"max-tokens":-2}})",
+             R"({"low":{"max-tokens":18446744073709551615}})",
+             R"({"low":{"min-tokens":9,"max-tokens":8}})" })
+        CHECK_EQ(parse_fresh({ "--reasoning-effort-budgets", bad }), RAD_E_INVAL);
 }
 
 TEST(the_transport_flags_reach_their_fields_and_hold_their_floors) {

@@ -206,6 +206,8 @@ struct ServerOptions {
     /* Deployment default for `thinking_token_budget`, -1 for none. See
      * OaiLimits::default_thinking_budget. */
     int64_t     default_thinking_budget = -1;
+    /* Per-effective-effort minimum and maximum reasoning body tokens. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
     /* Sampling for a request that sends no sampler fields; only the sampler knobs are read. See
      * OaiLimits::default_sampling. */
     SamplingParams default_sampling;

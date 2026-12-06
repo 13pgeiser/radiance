@@ -1386,6 +1386,7 @@ TEST(a_mapped_effort_reaches_the_template_as_the_deployments_word) {
         d.chat = &f.tmpl;
         ServerOptions o;
         o.reasoning_effort_map = m;
+        o.reasoning_effort_budgets["xhigh"] = ThinkingTokenRange{ 8, 64 };
         Server srv(d, o);
         const json j = json::parse(srv.router().call("GET", "/server_info").body);
         CHECK_EQ(j["request_defaults"]["reasoning_effort_map"].size(), m.size());
@@ -2174,6 +2175,48 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
 /* The deployment's budget applies to a request that names none, loses to one that does, and is
  * not applied where the block cannot be counted (it could not be held there). The startup check
  * says why a model cannot take it at all. */
+TEST(effort_ranges_follow_the_mapped_effort_and_requests_override_each_bound) {
+    Fixture f;
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    OaiLimits lim = f.limits();
+    lim.default_max_tokens = 1024;
+    lim.reasoning_effort_map = { { "medium", "high" } };
+    lim.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 64, 512 };
+
+    OaiRequest mapped = chat_with(f, lim, R"("reasoning_effort":"medium")");
+    CHECK_EQ(mapped.sp.thinking_min_tokens, 64);
+    CHECK_EQ(mapped.sp.thinking_budget, 512);
+
+    OaiRequest each = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"min_tokens":96,"max_tokens":384})");
+    CHECK_EQ(each.sp.thinking_min_tokens, 96);
+    CHECK_EQ(each.sp.thinking_budget, 384);
+
+    OaiRequest max_only = chat_with(f, lim,
+        R"("reasoning_effort":"medium","thinking_token_budget":256)");
+    CHECK_EQ(max_only.sp.thinking_min_tokens, 64);
+    CHECK_EQ(max_only.sp.thinking_budget, 256);
+
+    OaiRequest unlimited = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"max_tokens":-1})");
+    CHECK_EQ(unlimited.sp.thinking_min_tokens, 64);
+    CHECK_EQ(unlimited.sp.thinking_budget, -1);
+
+    OaiRequest r;
+    ApiError e;
+    const std::string bad = R"({"messages":[{"role":"user","content":"hi"}],
+                                  "reasoning_effort":"medium",
+                                  "reasoning":{"min_tokens":513}})";
+    CHECK_EQ(parse_chat_request(bad, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+
+    const std::string short_output =
+        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","max_tokens":65})";
+    CHECK_EQ(parse_chat_request(short_output, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+}
+
 TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     Fixture f;
     f.tmpl.think_close = "|";
@@ -2203,6 +2246,16 @@ TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     g.tmpl.think_close = "|";
     g.tmpl.think_starts_open = true;
     CHECK(s.check_thinking_budget().empty());
+
+    o.default_thinking_budget = -1;
+    o.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 8, 64 };
+    Server ranged(d, o);
+    CHECK(ranged.check_thinking_budget().empty());
+    const json info = json::parse(ranged.router().call("GET", "/server_info").body);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["min_tokens"], 8);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["max_tokens"], 64);
+    g.tmpl.think_close.clear();
+    CHECK(ranged.check_thinking_budget().find("effort 'high'") != std::string::npos);
 }
 
 /* ================================================================== timings */

@@ -548,6 +548,63 @@ bool parse_reasoning_effort_map(const char*, const char* v, Config* c, ParseCtx*
     return true;
 }
 
+bool parse_reasoning_effort_budgets(const char*, const char* v, Config* c, ParseCtx*) {
+    const Json j = Json::parse(v, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        RAD_ERR("--reasoning-effort-budgets takes a JSON object");
+        return false;
+    }
+    std::map<std::string, ThinkingTokenRange> parsed;
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (it.key().empty() || !it.value().is_object()) {
+            RAD_ERR("--reasoning-effort-budgets: '%s' must name an object", it.key().c_str());
+            return false;
+        }
+        ThinkingTokenRange r;
+        for (auto b = it.value().begin(); b != it.value().end(); ++b) {
+            if (b.key() != "min-tokens" && b.key() != "max-tokens") {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' is not min-tokens or max-tokens",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            if (!b.value().is_number_integer()) {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' takes a whole number",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            if (b.value().is_number_unsigned() && b.value().get<uint64_t>() > INT32_MAX) {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' is out of range",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            const int64_t n = b.value().get<int64_t>();
+            if ((b.key() == "min-tokens" && (n < 0 || n > INT32_MAX)) ||
+                (b.key() == "max-tokens" && (n < -1 || n > INT32_MAX))) {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' is out of range",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            if (b.key() == "min-tokens") r.min_tokens = (int32_t)n;
+            else                          r.max_tokens = (int32_t)n;
+        }
+        if (r.max_tokens >= 0 && r.min_tokens > r.max_tokens) {
+            RAD_ERR("--reasoning-effort-budgets: '%s' has min-tokens %d above max-tokens %d",
+                    it.key().c_str(), r.min_tokens, r.max_tokens);
+            return false;
+        }
+        parsed[it.key()] = r;
+    }
+    c->reasoning_effort_budgets = std::move(parsed);
+    return true;
+}
+
+std::string reasoning_effort_budgets_json(const Config& c) {
+    Json j = Json::object();
+    for (const auto& [effort, r] : c.reasoning_effort_budgets)
+        j[effort] = { { "min-tokens", r.min_tokens }, { "max-tokens", r.max_tokens } };
+    return j.empty() ? std::string("none") : j.dump();
+}
+
 bool parse_dry_breakers(const char*, const char* v, Config* c, ParseCtx*) {
     const Json j = Json::parse(v, nullptr, false);
     bool strings = j.is_array();
@@ -1351,6 +1408,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    startup; none and minimal turn thinking off, or are passed where the\n"
                 "                                    template has levels by those names. Repeatable",
                 parse_reasoning_effort_map, [](const Config& c) { return joined(c.reasoning_effort_map, "="); }),
+        opt_custom("--reasoning-effort-budgets", "JSON",
+                "per-effective-effort reasoning body bounds as a JSON object; each effort takes\n"
+                "                                    min-tokens (omitted: 0) and max-tokens (omitted: -1, unlimited). The effort\n"
+                "                                    map is applied first; request reasoning.min_tokens/max_tokens override",
+                parse_reasoning_effort_budgets, reasoning_effort_budgets_json),
         opt_int("--thinking-token-budget", "N",
                 "default `thinking_token_budget` for chat requests that do not set one: at\n"
                 "                                    N reasoning tokens the reasoning block is closed and the answer follows,\n"

@@ -5617,6 +5617,7 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
+    o.reasoning_effort_budgets = cfg_.reasoning_effort_budgets;
     if (!gen_) {
         /* The four sampler defaults a file can state: the served value and, per field, its
          * source. A generator samples by its own rules and serves no text requests. */
@@ -6373,11 +6374,10 @@ int Engine::run_server() {
             return RAD_E_INVAL;
         }
     }
-    /* A thinking budget the model cannot hold stops startup; it would silently apply to no
+    /* Thinking bounds the model cannot hold stop startup; they would silently apply to no
      * request. */
     if (const std::string why = srv.check_thinking_budget(); !why.empty()) {
-        RAD_ERR("--thinking-token-budget %lld: %s", (long long)cfg_.thinking_token_budget,
-                why.c_str());
+        RAD_ERR("thinking token bounds: %s", why.c_str());
         return RAD_E_INVAL;
     }
     if (!cfg_.report_once) print_startup_report(RAD_OK);

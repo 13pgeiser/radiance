@@ -46,6 +46,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.supports_logprobs = opt_.supports_logprobs;
     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
     lim_.default_thinking_budget = opt_.default_thinking_budget;
+    lim_.reasoning_effort_budgets = opt_.reasoning_effort_budgets;
     lim_.default_sampling = opt_.default_sampling;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;
@@ -368,6 +369,7 @@ std::string Server::check_reasoning_effort_map() const {
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();
     l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
     l.probe = true;
     for (const auto& [from, to] : lim_.reasoning_effort_map) {
         const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
@@ -381,13 +383,34 @@ std::string Server::check_reasoning_effort_map() const {
 }
 
 std::string Server::check_thinking_budget() const {
-    if (!deps_.chat || lim_.default_thinking_budget < 0) return std::string();
-    const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
-                             R"("thinking_token_budget":)" +
-                             std::to_string(lim_.default_thinking_budget) + "}";
-    OaiRequest r;
-    ApiError e;
-    return parse_chat_request(body, odeps_, lim_, &r, &e) < 0 ? e.message : std::string();
+    if (!deps_.chat) return std::string();
+    auto check = [&](const std::string& body, const OaiLimits& l) {
+        OaiRequest r;
+        ApiError e;
+        return parse_chat_request(body, odeps_, l, &r, &e) < 0 ? e.message : std::string();
+    };
+    if (lim_.default_thinking_budget >= 0) {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
+            R"("thinking_token_budget":)" + std::to_string(lim_.default_thinking_budget) + "}";
+        if (std::string why = check(body, lim_); !why.empty()) return why;
+    }
+    OaiLimits l = lim_;
+    l.default_reasoning_effort.clear();
+    l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
+    for (const auto& [effort, range] : lim_.reasoning_effort_budgets) {
+        /* Enough for a possible frame, opener, closer and answer around the body. */
+        const int64_t output = (int64_t)range.min_tokens + 4;
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":)" +
+            std::to_string(output) + R"(,"reasoning_effort":)" + json(effort).dump() +
+            R"(,"reasoning":{"min_tokens":)" + std::to_string(range.min_tokens) +
+            R"(,"max_tokens":)" + std::to_string(range.max_tokens) + "}}";
+        if (std::string why = check(body, l); !why.empty())
+            return "effort '" + effort + "': " + why;
+    }
+    return std::string();
 }
 
 void Server::stop() {
