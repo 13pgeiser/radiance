@@ -869,6 +869,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
                                              cfg_.n_vocab)) {
                         couple_stage_[row] = c;
+                        couple_stage_[row].blk = 0;
+                        couple_stage_[row].pad_ = 0;
                         if (cfg_.draft_verify_block && !tpar) {
                             if (k == 0) { blk_row0 = row; blk_len = 0; }
                             if (blk_row0 >= 0 && k == blk_len) {
