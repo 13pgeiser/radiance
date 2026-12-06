@@ -76,6 +76,8 @@ An optional `capabilities:` mapping on a model supplies static fields to `/v1/mo
 
 With `server.capabilities-cache: FILE`, each model's capabilities from its last open are written to that file and describe its cold card after a restart, below a declared `capabilities:` mapping. An entry is used only while the model's configuration, cards and file size and modification time are unchanged, so a model needs one load after it is added or changed. Put the file on storage that outlives the process.
 
+A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens.
+
 ### Key Fleet Features
 
 - **Virtual Pool IDs (`pool:`):** A `models:` entry that lists `pool: [id, id]` and names no `model:` file is a virtual id: a request naming it rides whichever member is resident — joining a load in flight, or loading the list's first member when none is — so a consumer that does not care which member answers never starts a swap. Members keep their own names; the scheduler never loads or parks the virtual id.

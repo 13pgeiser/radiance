@@ -42,6 +42,7 @@
  * object, and so its stream, holds a lease), so a server is never destroyed under a stream.
  */
 #pragma once
+#include "lora/config.h"
 #include "server/http.h"
 
 #include <array>
@@ -52,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -100,10 +102,11 @@ public:
      * currently routes to. Members are looked up when a request routes, so they may be added
      * after the virtual name; the list may also clear again (a reload that turned the name back
      * into a model passes empty members), in the same lock hold as the registration.
-     * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
+     * `cvec_names`: it has control-vector slots, so a request waking it may name one.
+     * `lora`: its adapter configuration, so GET /v1/loras answers while it is not open. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
-             const std::string& declared_caps = {});
+             const std::string& declared_caps = {}, const LoraConfig& lora = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -112,10 +115,10 @@ public:
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
-    /* The model's aliases, wait, health requirement and slots change (hot reload). */
+    /* The model's aliases, wait, health requirement, slots and adapters change (hot reload). */
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
                 bool required, bool cvec_names = false, const std::string& declared_caps = {},
-                bool reconfigured = false);
+                bool reconfigured = false, const LoraConfig& lora = {});
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -222,6 +225,9 @@ public:
     /* A read the dashboard polls. It reports on a model and is no reason to bring one back, so it
      * is refused while that model is not open, where a request for work would wait for it. */
     static bool dashboard_read(const HttpRequest& q);
+    /* GET /v1/loras for a generator that is not open, from its adapter files; none when the
+     * model is open, takes no adapters, or is not yet known to be a generator. */
+    std::optional<HttpResponse> cold_loras(const std::string& model);
     /* The per-model routes whose handlers answer the local operator keyless (the lora admin,
      * /diagnostics, /reset_prefix_cache, DELETE /sessions, /admin/control-vector). A refused
      * request that woke its model first churned the fleet for nothing -- wake, HF fetch,
@@ -258,6 +264,7 @@ private:
         const std::string& card_caps() const {
             return !caps.empty() ? caps : !declared_caps.empty() ? declared_caps : cached_caps;
         }
+        LoraConfig               lora;              /* --lora, --lora-dir: listed while not open */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;

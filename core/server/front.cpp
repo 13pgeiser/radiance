@@ -1,5 +1,6 @@
 /* front.cpp -- the listener in front of every model's server (front.h, docs/MULTIMODEL.md §5). */
 #include "server/front.h"
+#include "lora/library.h"
 #include "server/server.h"
 #include "rad_internal.h"
 
@@ -10,6 +11,7 @@
 #include <ctime>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace rad {
 namespace server {
@@ -262,7 +264,7 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
                 bool required, const std::vector<std::string>& members, bool cvec_names,
-                const std::string& declared_caps) {
+                const std::string& declared_caps, const LoraConfig& lora) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -276,6 +278,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->members = members;
             p->cvec_names = cvec_names;
             p->declared_caps = declared_caps;
+            p->lora = lora;
             changed_.notify_all();
             return;
         }
@@ -287,12 +290,13 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->members = members;
     e->cvec_names = cvec_names;
     e->declared_caps = declared_caps;
+    e->lora = lora;
     entries_.push_back(std::move(e));
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
                    int64_t wait_ms, bool required, bool cvec_names,
-                   const std::string& declared_caps, bool reconfigured) {
+                   const std::string& declared_caps, bool reconfigured, const LoraConfig& lora) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -301,6 +305,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->required = required;
             p->cvec_names = cvec_names;
             p->declared_caps = declared_caps;
+            p->lora = lora;
             if (reconfigured) p->caps.clear();
         }
 }
@@ -767,6 +772,30 @@ bool Front::dashboard_read(const HttpRequest& q) {
            p == "/server_info" || p == "/admin/control-vector" || p == "/admin/control-vectors";
 }
 
+std::optional<HttpResponse> Front::cold_loras(const std::string& model) {
+    LoraConfig lora;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Entry* r = routed_locked(resolve(model));
+        if (!r || r->state == State::Open || !r->lora.enabled()) return std::nullopt;
+        /* A loaded text model answers 404 here: only a generator lists adapters, and that is
+         * known once the model has opened or the fleet file declares it. */
+        const json caps = json::parse(r->card_caps().empty() ? "{}" : r->card_caps(), nullptr, false);
+        bool generator = false;
+        for (const char* k : {"image_generation", "video_generation", "audio_generation", "shape_generation"})
+            generator = generator || (caps.is_object() && caps.value(k, false));
+        if (!generator) return std::nullopt;
+        lora = r->lora;
+    }
+    /* What Engine::gen_lora_names answers after a fresh load: the files under --lora-dir and the
+     * adapters --lora names. Runtime loads and unloads (/v1/load_lora_adapter) are not seen. */
+    std::set<std::string> names = lora::discovered_adapters(lora.dir);
+    for (const auto& [name, path] : lora.adapters) names.insert(name);
+    json data = json::array();
+    for (const std::string& n : names) data.push_back({{"id", n}, {"object", "lora"}});
+    return HttpResponse::json_body(200, json{{"object", "list"}, {"data", std::move(data)}}.dump());
+}
+
 /* A re-tune or deletion of a control vector. Uploads die with the model, so a model that is not
  * open holds nothing of the caller's to change, and loading it to find that out would be paid for
  * nothing. An upload (POST on the collection) does bring it back. */
@@ -912,6 +941,8 @@ HttpResponse Front::forward(HttpRequest q) {
         if (Handler kept = kept_job(q)) return kept(q);
         return refuse(q.path, 404, "not_found_error", "no model holds " + q.path);
     }
+    if (q.method == "GET" && path_canonical(q.path) == "/v1/loras")
+        if (std::optional<HttpResponse> listed = cold_loras(model)) return std::move(*listed);
     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
      * keep one that nobody asks anything of from going idle. */
     const bool cvec_change = control_vector_change(q);

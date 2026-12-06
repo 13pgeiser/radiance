@@ -14,6 +14,8 @@
 #include "server/front.h"
 
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <ctime>
 #include <algorithm>
 #include <mutex>
@@ -175,6 +177,51 @@ TEST(guarded_routes_are_the_local_operator_ones) {
      * trailing slash is not such a shape: the router collapses it to the guarded bare route. */
     q.method = "DELETE"; q.path = "/sessions/";            CHECK(f.guarded_route(q));
     q.path = "/sessions/a/b";                              CHECK(!f.guarded_route(q));
+}
+
+TEST(a_generator_lists_its_adapter_files_without_waking) {
+    const std::string dir = radtest::make_tmp_dir("front_loras");
+    std::filesystem::create_directories(dir + "/style");
+    for (const char* f : {"/detail.safetensors", "/style/ink.safetensors", "/notes.txt"})
+        std::ofstream(dir + f) << "x";
+    LoraConfig lora;
+    lora.dir = dir;
+    lora.adapters = {{"named", "/elsewhere/named.safetensors"}};
+    Fixture model(Fixture::Tweak{[](ServerOptions& options, Deps&) {
+        options.gen_lora_names = [] { return std::vector<std::string>{"open"}; };
+    }});
+    Front front(TransportOptions{}, 0);
+    front.add("painter", {}, 20, false, {}, false, R"({"image_generation":true})", lora);
+    front.add("writer", {}, 20, false, {}, false, R"({"chat":true})", lora);
+    int demanded = 0;
+    front.set_demand([&](const std::string&) { ++demanded; });
+    const auto list = [&front](const std::string& model) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = "/v1/loras";
+        q.query["model"] = model;
+        return front.forward(std::move(q));
+    };
+    for (bool parked : {false, true}) {
+        front.set_parked("painter", parked);
+        const auto cold = list("painter");
+        REQUIRE_EQ(cold.status, 200);
+        const json data = json::parse(cold.body)["data"];
+        REQUIRE_EQ(data.size(), (size_t)3);
+        CHECK_EQ(data[0]["id"], "detail");
+        CHECK_EQ(data[1]["id"], "named");
+        CHECK_EQ(data[2]["id"], "style/ink");
+        CHECK_EQ(data[0]["object"], "lora");
+    }
+    CHECK_EQ(demanded, 0);
+    /* A model not known to generate is asked, as a loaded one would answer for itself. */
+    list("writer");
+    CHECK(demanded > 0);
+    front.set_parked("painter", false);
+    front.attach("painter", {}, model.srv.get());
+    const auto open = list("painter");
+    REQUIRE_EQ(open.status, 200);
+    CHECK_EQ(json::parse(open.body)["data"][0]["id"], "open");
 }
 
 TEST(slot_changes_do_not_bring_a_model_back_but_an_upload_does) {
