@@ -874,7 +874,7 @@ public:
         int st = RAD_OK;
         if (s.inner_pushed) st = inner_->rollback();
         if (s.break_pushed) {
-            const int bst = break_inner_->rollback();
+            const int bst = break_inner_ ? break_inner_->rollback() : RAD_E_STATE;
             if (st == RAD_OK) st = bst;
         } else if (!s.had_break_inner) {
             break_inner_.reset();
@@ -917,20 +917,36 @@ private:
         return st;
     }
 
+    /* Materialize lazy `inner_` snapshots for every trailing unpushed frame in `saved_`: all
+     * contiguous frames at the top with `!inner_pushed` were captured at the exact same current
+     * `inner_` state (no mutation occurred since the earliest of them), so pushing once per frame
+     * gives every nesting depth >= 2 its own dedicated snapshot on `inner_`'s undo stack and stays
+     * rollback-safe even if a mid-loop `push_state()` fails with `RAD_E_NOMEM`. */
     int ensure_inner_pushed() {
-        if (!saved_.empty() && !saved_.back().inner_pushed) {
+        size_t first = saved_.size();
+        while (first > 0 && !saved_[first - 1].inner_pushed) --first;
+        for (size_t i = first; i < saved_.size(); ++i) {
             const int ps = inner_->push_state();
             if (ps < 0) return ps;
-            saved_.back().inner_pushed = true;
+            saved_[i].inner_pushed = true;
         }
         return RAD_OK;
     }
 
+    /* Same invariant for `break_inner_`, stopping at the newest ancestor that predated
+     * `break_inner_` creation (`!had_break_inner`) because rolling back to that frame resets
+     * `break_inner_` rather than rolling it back. */
     int ensure_break_pushed() {
-        if (!saved_.empty() && saved_.back().had_break_inner && !saved_.back().break_pushed) {
+        if (!break_inner_) return RAD_E_STATE;
+        size_t first = saved_.size();
+        while (first > 0 && saved_[first - 1].had_break_inner &&
+               !saved_[first - 1].break_pushed) {
+            --first;
+        }
+        for (size_t i = first; i < saved_.size(); ++i) {
             const int ps = break_inner_->push_state();
             if (ps < 0) return ps;
-            saved_.back().break_pushed = true;
+            saved_[i].break_pushed = true;
         }
         return RAD_OK;
     }

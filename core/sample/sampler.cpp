@@ -808,7 +808,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const int32_t* tpar = r->draft_parent;
         const bool walk = gr && n_pos > 1 && !tpar;
         const bool walk_tree = gr && n_pos > 1 && tpar;
-        if (walk) gr->push_state();
+        if (walk) RAD_TRY(gr->push_state());
         bool dead = false;
 
         /* The reasoning budget is walked over the window like the grammar: position k is

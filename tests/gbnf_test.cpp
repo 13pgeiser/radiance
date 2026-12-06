@@ -2865,4 +2865,442 @@ TEST(deferred_think_grammar_reasoning_breaks_tool_required_parity) {
     }
 }
 
+TEST(deferred_think_grammar_nested_push_rollback_invariants) {
+    SimpleVocab v;
+    const int32_t t_eos        = v.add("<|im_end|>", /*eog=*/true);
+    const int32_t t_open       = v.add("<think>");
+    const int32_t t_close      = v.add("</think>");
+    const int32_t t_mt0        = v.add("</");
+    const int32_t t_mt1        = v.add("think");
+    const int32_t t_mt2        = v.add(">");
+    const int32_t t_mt2_nl2    = v.add(">\n\n");
+    const int32_t t_gt_dot     = v.add(">.");
+    const int32_t t_merged     = v.add(".</think>{");
+    const int32_t t_prose      = v.add("reasoning ");
+    const int32_t t_bad        = v.add("INVALID");
+    const int32_t t_tc_open    = v.add("<tool_call>");
+    const int32_t t_tc_close   = v.add("</tool_call>");
+    const int32_t t_fn_get     = v.add("<function=get_weather>\n");
+    const int32_t t_fn_bad     = v.add("<function=other_tool>\n");
+    const int32_t t_fn_end     = v.add("</function>\n");
+    const int32_t t_p_open     = v.add("<parameter=city>\n");
+    const int32_t t_p_end      = v.add("</parameter>\n");
+    int32_t ch_tok[128] = {};
+    for (int c = 1; c < 128; ++c) ch_tok[c] = v.add(std::string(1, (char)c));
+
+    const int64_t n_words = grammar_mask_words(v.n_tokens());
+    auto has_bit = [](const std::vector<uint32_t>& m, int32_t id) -> bool {
+        return (m[(size_t)(id >> 5)] & (1u << (uint32_t)(id & 31))) != 0u;
+    };
+    std::vector<uint32_t> mask((size_t)n_words, 0u);
+    std::vector<uint32_t> eager_mask((size_t)n_words, 0u);
+    std::string err;
+
+    /* 1. Single-token `</think>`: depth 2 & 3 nested push_state/rollback (dormant->dormant->mutate
+     *    AND active-in-frame-0->nested-frame-1->nested-frame-2). */
+    {
+        const std::string json_gbnf = "root ::= \"{\" \"\\\"ok\\\":\" \"true\" \"}\"\n";
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        GrammarSpec sd;
+        sd.kind        = GrammarKind::Gbnf;
+        sd.text        = json_gbnf;
+        sd.defer_think = true;
+        sd.think_span  = span;
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        const uint64_t w0 = gd->masks_walked();
+
+        /* Dormant frame 0 -> dormant frame 1 -> dormant frame 2 -> activate & mutate in frame 2. */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_close), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['{']), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['"']), RAD_OK);
+        CHECK(!gd->deferring_think());
+        CHECK(gd->constrains());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 2 -> frame 1 still dormant */
+        CHECK(gd->deferring_think());
+        CHECK(!gd->constrains());
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK_EQ(gd->masks_walked(), w0);
+
+        /* Mutate in frame 1 -> pop frame 1 -> frame 0 still dormant. */
+        REQUIRE_EQ(gd->accept_token(t_close), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['{']), RAD_OK);
+        CHECK(!gd->deferring_think());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 1 */
+        CHECK(gd->deferring_think());
+        CHECK(!gd->constrains());
+
+        /* Activate in frame 0 -> nested frame 1 -> nested frame 2 -> unwind step-by-step. */
+        REQUIRE_EQ(gd->accept_token(t_close), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['{']), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 1 at "{" */
+        for (char c : std::string("\"ok\":")) REQUIRE_EQ(gd->accept_token(ch_tok[(int)c]), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 2 at "{\"ok\":" */
+        for (char c : std::string("true}")) REQUIRE_EQ(gd->accept_token(ch_tok[(int)c]), RAD_OK);
+        CHECK(gd->complete());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 2 -> back to "{\"ok\":" */
+        CHECK(!gd->complete());
+        CHECK(gd->constrains());
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK(has_bit(mask, ch_tok['t']));
+        CHECK(!has_bit(mask, ch_tok['"']));
+        CHECK(!has_bit(mask, ch_tok['{']));
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 1 -> back to "{" */
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK(has_bit(mask, ch_tok['"']));
+        CHECK(!has_bit(mask, ch_tok['t']));
+        CHECK(!has_bit(mask, ch_tok['{']));
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 0 -> dormant restored */
+        CHECK(gd->deferring_think());
+        CHECK(!gd->constrains());
+
+        /* Real commit matches eager grammar bit-for-bit. */
+        GrammarSpec se;
+        se.kind = GrammarKind::Gbnf;
+        se.text = json_gbnf;
+        std::unique_ptr<GrammarBackend> ge;
+        REQUIRE_EQ(grammar_create(se, v, &ge, &err), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_close), RAD_OK);
+        for (char c : std::string("{\"ok\":true}")) {
+            REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+            REQUIRE_EQ(ge->fill_mask(eager_mask.data(), n_words), RAD_OK);
+            CHECK(mask == eager_mask);
+            REQUIRE_EQ(gd->accept_token(ch_tok[(int)c]), RAD_OK);
+            REQUIRE_EQ(ge->accept_token(ch_tok[(int)c]), RAD_OK);
+        }
+        CHECK(gd->complete());
+    }
+
+    /* 2. Multi-token glued-tail `</think>`: depth 2 & 3 nested push/rollback preserves `scan_`
+     *    partial match and glued-tail `inner_` replay cleanly. */
+    {
+        const std::string ws_gbnf = "root ::= \"\\n\"? \"\\n\"? \"{\" \"\\\"ok\\\":\" \"true\" \"}\"\n";
+        ReasoningSpan span;
+        span.starts_open = true;
+        const int32_t cseq[3] = { t_mt0, t_mt1, t_mt2 };
+        span.set_close_seq(cseq, 3, /*update_single=*/false);
+
+        GrammarSpec sd;
+        sd.kind        = GrammarKind::Gbnf;
+        sd.text        = ws_gbnf;
+        sd.defer_think = true;
+        sd.think_span  = span;
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        const uint64_t w0 = gd->masks_walked();
+
+        /* Dormant frame 0 -> dormant frame 1 -> glued merged token `.</think>{` in frame 1. */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_merged), RAD_OK);
+        CHECK(!gd->deferring_think());
+        REQUIRE_EQ(gd->accept_token(ch_tok['"']), RAD_OK);
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 1 */
+        CHECK(gd->deferring_think());
+        CHECK_EQ(gd->masks_walked(), w0);
+
+        /* Frame 0 accepts `</` + `think`, nested frame 1 accepts `>\n\n` + `{`, nested frame 1b
+         * resets `scan_` via prose, and unwinding restores exact `scan_` ban state at each level. */
+        REQUIRE_EQ(gd->accept_token(t_mt0), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(t_mt1), RAD_OK);
+        CHECK(gd->deferring_think());
+        CHECK(gd->constrains());
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK_EQ(gd->masks_walked(), w0);
+        CHECK(!has_bit(mask, t_gt_dot));
+        CHECK(has_bit(mask, t_mt2_nl2));
+
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 1 at `</think` */
+        REQUIRE_EQ(gd->accept_token(t_mt2_nl2), RAD_OK);
+        CHECK(!gd->deferring_think());
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 2: rejected `\n` killed inner_ cleanly */
+        CHECK(gd->accept_token(ch_tok['\n']) < 0);  /* both optional \n already consumed */
+        REQUIRE_EQ(gd->rollback(), RAD_OK);    /* pop frame 2 -> post-`>\n\n` restored */
+        REQUIRE_EQ(gd->accept_token(ch_tok['{']), RAD_OK);
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* back to `</think` */
+        CHECK(gd->deferring_think());
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK_EQ(gd->masks_walked(), w0);
+        CHECK(!has_bit(mask, t_gt_dot));
+        CHECK(has_bit(mask, t_mt2_nl2));
+
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 1b resets `scan_` */
+        REQUIRE_EQ(gd->accept_token(t_bad), RAD_OK);
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK(has_bit(mask, t_gt_dot));
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* back to `</think` */
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK(!has_bit(mask, t_gt_dot));
+
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 0 -> root `scan_` */
+        CHECK(gd->deferring_think());
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        CHECK_EQ(gd->masks_walked(), w0);
+        CHECK(has_bit(mask, t_gt_dot));
+
+        /* Real glued activation after all rollbacks matches eager bit-for-bit. */
+        REQUIRE_EQ(gd->accept_token(t_merged), RAD_OK);
+        GrammarSpec se;
+        se.kind = GrammarKind::Gbnf;
+        se.text = ws_gbnf;
+        std::unique_ptr<GrammarBackend> ge;
+        REQUIRE_EQ(grammar_create(se, v, &ge, &err), RAD_OK);
+        REQUIRE_EQ(ge->accept_str("{"), RAD_OK);
+        REQUIRE_EQ(gd->fill_mask(mask.data(), n_words), RAD_OK);
+        REQUIRE_EQ(ge->fill_mask(eager_mask.data(), n_words), RAD_OK);
+        CHECK(mask == eager_mask);
+    }
+
+    /* 3. `think_breaks` `<tool_call>\n`: depth 2 & 3 nested push/rollback both from `Watching`
+     *    and from committed `BreakState::Alive`. */
+    {
+        const std::string tool_gbnf =
+            "root ::= \"\\n\"? \"<tool_call>\\n\" \"<function=get_weather>\\n\" "
+            "\"<parameter=city>\\n\" [A-Za-z]+ \"</parameter>\\n\" \"</function>\\n\" "
+            "\"</tool_call>\"\n";
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        GrammarSpec sd;
+        sd.kind         = GrammarKind::Gbnf;
+        sd.text         = tool_gbnf;
+        sd.defer_think  = true;
+        sd.think_span   = span;
+        sd.think_breaks = { "<tool_call>\n" };
+        std::unique_ptr<GrammarBackend> gd;
+        REQUIRE_EQ(grammar_create(sd, v, &gd, &err), RAD_OK);
+        const uint64_t w0 = gd->masks_walked();
+
+        /* (a) Dormant Watching frame 0 -> frame 1 -> fire break & mutate in frame 1 -> rollback ->
+         *     fire break in frame 0 -> nested frame 1b -> nested frame 2b -> unwind all 3. */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 0 (Watching) */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 1 (Watching) */
+        for (int32_t t : { t_tc_open, ch_tok['\n'], t_fn_get, t_p_open, ch_tok['A'], t_p_end,
+                           t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 1 -> back to Watching */
+        CHECK(!gd->complete());
+        CHECK(gd->deferring_think());
+        CHECK_EQ(gd->accept_token(t_eos), RAD_E_STATE);
+
+        REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['\n']), RAD_OK);  /* break_inner_ created in frame 0 */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 1b (had_break_inner=true) */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 2b (had_break_inner=true) */
+        REQUIRE_EQ(gd->accept_token(t_fn_bad), RAD_OK);  /* kills break_inner_ in frame 2b */
+        REQUIRE_EQ(gd->accept_token(t_close), RAD_OK);   /* enters inner_ in frame 2b */
+        CHECK(!gd->deferring_think());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 2b -> Alive restored */
+        CHECK(gd->deferring_think());
+        for (int32_t t : { t_fn_get, t_p_open, ch_tok['B'], t_p_end, t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 1b -> back to post-<tool_call>\n */
+        CHECK(!gd->complete());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 0 -> Watching restored */
+        CHECK(gd->deferring_think());
+        CHECK_EQ(gd->masks_walked(), w0);
+
+        /* (b) Committed `BreakState::Alive` -> frame 0 (unmutated) -> frame 1 (mutates/kills) ->
+         *     rollback frame 1 -> mutate in frame 0 -> rollback frame 0 -> real completion. */
+        REQUIRE_EQ(gd->accept_token(t_tc_open), RAD_OK);
+        REQUIRE_EQ(gd->accept_token(ch_tok['\n']), RAD_OK);
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 0 (had_break_inner=true, unmutated) */
+        REQUIRE_EQ(gd->push_state(), RAD_OK);  /* frame 1 (had_break_inner=true, unmutated) */
+        REQUIRE_EQ(gd->accept_token(t_fn_bad), RAD_OK);  /* kills break_inner_ in frame 1 */
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 1 -> Alive restored */
+        for (int32_t t : { t_fn_get, t_p_open, ch_tok['C'], t_p_end, t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        REQUIRE_EQ(gd->rollback(), RAD_OK);  /* pop frame 0 -> back to post-<tool_call>\n */
+        CHECK(!gd->complete());
+        CHECK_EQ(gd->accept_token(t_eos), RAD_E_STATE);
+        for (int32_t t : { t_fn_get, t_p_open, ch_tok['D'], t_p_end, t_fn_end, t_tc_close })
+            REQUIRE_EQ(gd->accept_token(t), RAD_OK);
+        CHECK(gd->complete());
+        CHECK_EQ(gd->accept_token(t_eos), RAD_OK);
+        CHECK_EQ(gd->masks_walked(), w0);
+
+        /* (c) Nested depth 2 & 3 across dual-alive state (`active_ && inner_alive_ &&
+         *     break_active_alive_`): both `ensure_inner_pushed()` and `ensure_break_pushed()`
+         *     operate together, killing either branch in nested frames and restoring the exact
+         *     dual-alive mask union on rollback. */
+        {
+            const std::string dual_gbnf =
+                "root ::= \"\\n\"? \"<tool_call>\\n\" \"<function=get_weather>\\n\" "
+                "\"<parameter=city>\\n\" ([^\\n])* \"</parameter>\\n\" \"</function>\\n\" "
+                "\"</tool_call>\"\n";
+            GrammarSpec s2 = sd;
+            s2.text = dual_gbnf;
+            std::unique_ptr<GrammarBackend> g2;
+            REQUIRE_EQ(grammar_create(s2, v, &g2, &err), RAD_OK);
+
+            /* Commit `<tool_call>\n<function=get_weather>\n<parameter=city>\n` (`Alive`). */
+            for (int32_t t : { t_tc_open, ch_tok['\n'], t_fn_get, t_p_open })
+                REQUIRE_EQ(g2->accept_token(t), RAD_OK);
+            /* Enter dual-alive by accepting `</think>` inside the unclosed parameter body! */
+            REQUIRE_EQ(g2->accept_token(t_close), RAD_OK);
+            CHECK(!g2->deferring_think());
+            CHECK(g2->constrains());
+            CHECK(!g2->complete());
+            REQUIRE_EQ(g2->fill_mask(mask.data(), n_words), RAD_OK);
+            CHECK(has_bit(mask, t_tc_open));  /* admitted by `inner_` */
+            CHECK(has_bit(mask, t_p_end));    /* admitted by `break_inner_` */
+            const std::vector<uint32_t> dual_mask_ref = mask;
+
+            /* Depth-3 nesting with unmutated frame 0 & frame 1, mutating both in frame 2. */
+            REQUIRE_EQ(g2->push_state(), RAD_OK);  /* frame 0 (dual-alive) */
+            REQUIRE_EQ(g2->push_state(), RAD_OK);  /* frame 1 (dual-alive) */
+            REQUIRE_EQ(g2->push_state(), RAD_OK);  /* frame 2 (dual-alive) */
+            /* `ch_tok['x']` kills `inner_` while `break_inner_` continues to completion. */
+            for (int32_t t : { ch_tok['x'], t_p_end, t_fn_end, t_tc_close })
+                REQUIRE_EQ(g2->accept_token(t), RAD_OK);
+            CHECK(g2->complete());
+            CHECK_EQ(g2->accept_token(t_eos), RAD_OK);
+            REQUIRE_EQ(g2->rollback(), RAD_OK);    /* pop frame 2 -> dual-alive restored */
+            CHECK(!g2->complete());
+            REQUIRE_EQ(g2->fill_mask(mask.data(), n_words), RAD_OK);
+            CHECK(mask == dual_mask_ref);
+
+            /* In frame 1: `ch_tok['\n']` kills `break_inner_` while `inner_` survives & finishes. */
+            for (int32_t t : { ch_tok['\n'], t_tc_open, ch_tok['\n'], t_fn_get, t_p_open,
+                               ch_tok['Z'], t_p_end, t_fn_end, t_tc_close })
+                REQUIRE_EQ(g2->accept_token(t), RAD_OK);
+            CHECK(g2->complete());
+            REQUIRE_EQ(g2->rollback(), RAD_OK);    /* pop frame 1 -> dual-alive restored */
+            CHECK(!g2->complete());
+            REQUIRE_EQ(g2->fill_mask(mask.data(), n_words), RAD_OK);
+            CHECK(mask == dual_mask_ref);
+
+            /* In frame 0: kill BOTH branches (`\n` kills `break_inner_`, then `t_bad` kills `inner_`)
+             * -> rollback frame 0 restores exact dual-alive union. */
+            REQUIRE_EQ(g2->accept_token(ch_tok['\n']), RAD_OK);
+            CHECK_EQ(g2->accept_token(t_bad), RAD_E_STATE);
+            CHECK(g2->constrains());
+            REQUIRE_EQ(g2->rollback(), RAD_OK);    /* pop frame 0 -> committed dual-alive */
+            CHECK(!g2->complete());
+            REQUIRE_EQ(g2->fill_mask(mask.data(), n_words), RAD_OK);
+            CHECK(mask == dual_mask_ref);
+        }
+    }
+
+    /* 4. Mid-loop `RAD_E_NOMEM` inside nested `ensure_inner_pushed()` & `ensure_break_pushed()`
+     *    keeps push/rollback counts strictly balanced and never mutates the underlying backend. */
+    {
+        struct PushCounters {
+            int pushes    = 0;
+            int rollbacks = 0;
+            int depth     = 0;
+            int accepts   = 0;
+            int fail_on   = -1;
+        };
+        struct CountingMock : GrammarBackend {
+            std::shared_ptr<PushCounters> c;
+            std::shared_ptr<PushCounters> clone_c;
+            CountingMock(std::shared_ptr<PushCounters> cnt,
+                         std::shared_ptr<PushCounters> cl = nullptr)
+                : c(std::move(cnt)), clone_c(std::move(cl)) {}
+            int accept_token(int32_t) override { ++c->accepts; return RAD_OK; }
+            int accept_str(const std::string&, bool = false) override { return RAD_OK; }
+            int fill_mask(uint32_t* m, int64_t n) const override {
+                std::fill(m, m + n, 0xFFFFFFFFu);
+                return RAD_OK;
+            }
+            bool complete() const override { return false; }
+            bool constrains() const override { return true; }
+            bool can_speculate() const override { return true; }
+            int  push_state() override {
+                if (c->fail_on > 0 && c->pushes + 1 == c->fail_on) return RAD_E_NOMEM;
+                ++c->pushes;
+                ++c->depth;
+                return RAD_OK;
+            }
+            int rollback() override {
+                if (c->depth <= 0) return RAD_E_STATE;
+                ++c->rollbacks;
+                --c->depth;
+                return RAD_OK;
+            }
+            bool can_clone() const override { return clone_c != nullptr; }
+            std::unique_ptr<GrammarBackend> clone() const override {
+                return std::make_unique<CountingMock>(clone_c, clone_c);
+            }
+        };
+
+        ReasoningSpan span;
+        span.open        = t_open;
+        span.close       = t_close;
+        span.starts_open = true;
+        span.set_close_seq(&t_close, 1);
+
+        /* (a) `ensure_inner_pushed()` fails on 2nd of 3 frames, then partial unwind resumes in
+         *     frame 1 cleanly after OOM clears. */
+        auto ic = std::make_shared<PushCounters>();
+        ic->fail_on = 2;
+        auto gi = make_deferred_think_grammar(std::make_unique<CountingMock>(ic), span,
+                                              v.n_tokens(), false, &v);
+        REQUIRE_EQ(gi->push_state(), RAD_OK);
+        REQUIRE_EQ(gi->push_state(), RAD_OK);
+        REQUIRE_EQ(gi->push_state(), RAD_OK);
+        REQUIRE_EQ(gi->accept_token(t_close), RAD_OK);
+        CHECK_EQ(gi->accept_token(t_prose), RAD_E_NOMEM);
+        CHECK_EQ(ic->accepts, 0);
+        CHECK_EQ(ic->depth, 1);  /* only frame 0 pushed before frame 1 failed */
+        REQUIRE_EQ(gi->rollback(), RAD_OK);  /* pop frame 2 -> frame 1 unpushed, frame 0 pushed */
+        ic->fail_on = -1;
+        REQUIRE_EQ(gi->accept_token(t_close), RAD_OK);
+        REQUIRE_EQ(gi->accept_token(t_prose), RAD_OK);
+        CHECK_EQ(ic->accepts, 1);
+        CHECK_EQ(ic->depth, 2);
+        REQUIRE_EQ(gi->rollback(), RAD_OK);  /* pop frame 1 */
+        REQUIRE_EQ(gi->rollback(), RAD_OK);  /* pop frame 0 */
+        CHECK_EQ(ic->depth, 0);
+        CHECK_EQ(ic->pushes, ic->rollbacks);
+        CHECK(gi->deferring_think());
+        CHECK(!gi->constrains());
+
+        /* (b) `ensure_break_pushed()` fails on 2nd of 3 frames when `break_inner_` is committed,
+         *     then partial unwind resumes in frame 1 and post-unwind `break_inner_` remains live. */
+        auto ic2 = std::make_shared<PushCounters>();
+        auto bc  = std::make_shared<PushCounters>();
+        bc->fail_on = 2;
+        auto gb = make_deferred_think_grammar(std::make_unique<CountingMock>(ic2, bc), span,
+                                              v.n_tokens(), false, &v, { "<tool_call>\n" });
+        REQUIRE_EQ(gb->accept_token(t_tc_open), RAD_OK);
+        REQUIRE_EQ(gb->accept_token(ch_tok['\n']), RAD_OK);
+        REQUIRE_EQ(gb->push_state(), RAD_OK);
+        REQUIRE_EQ(gb->push_state(), RAD_OK);
+        REQUIRE_EQ(gb->push_state(), RAD_OK);
+        CHECK_EQ(gb->accept_token(t_prose), RAD_E_NOMEM);
+        CHECK_EQ(bc->accepts, 0);
+        CHECK_EQ(bc->depth, 1);
+        REQUIRE_EQ(gb->rollback(), RAD_OK);  /* pop frame 2 -> resume in frame 1 */
+        bc->fail_on = -1;
+        REQUIRE_EQ(gb->accept_token(t_prose), RAD_OK);
+        CHECK_EQ(bc->accepts, 1);
+        CHECK_EQ(bc->depth, 2);
+        REQUIRE_EQ(gb->rollback(), RAD_OK);  /* pop frame 1 */
+        REQUIRE_EQ(gb->rollback(), RAD_OK);  /* pop frame 0 */
+        CHECK_EQ(bc->depth, 0);
+        CHECK_EQ(bc->pushes, bc->rollbacks);
+        CHECK(gb->deferring_think());
+        CHECK(!gb->constrains());
+        /* Committed `break_inner_` is still alive and accepts tokens after full unwind. */
+        REQUIRE_EQ(gb->accept_token(t_prose), RAD_OK);
+        CHECK_EQ(bc->accepts, 2);
+    }
+}
+
 RAD_TEST_MAIN()
