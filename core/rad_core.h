@@ -1128,6 +1128,13 @@ struct Config {
     /* --control-vector was given: without it, --control-vector-slots turns the feature on with
      * the default off. */
     bool control_vector_given = false;
+    /* --control-vector-file PATH: this model's control vector at this exact file, instead of the
+     * one discovery finds for the container (sidecar, model dir, $RADIANCE_HOME/vectors). Empty --
+     * the default -- keeps discovery, so a deployment that sets nothing loads what it loaded
+     * before. A path that does not load is refused at startup: the operator named it. Needs
+     * --control-vector off or on; given alone the feature turns on with the default off, the way
+     * --control-vector-slots does. */
+    std::string control_vector_file;
     /* --control-vector-slots: 0 is the one vector found at startup; N holds N vectors on each
      * card, uploaded and replaced while serving (core/cvec.h, CvecSlots). */
     int control_vector_slots = 0;

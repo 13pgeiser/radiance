@@ -152,6 +152,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
 | `control-vector` | off | Additive steering vector file(s); up to 2 stacked slots |
+| `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links |
@@ -171,7 +172,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 - **Disaggregated Prefill:** With spare cards, run two engines of the same container inside one fleet — one computing prompts (`handoff-pool-mib`) and one decoding (`prefill-model`), both with `prefix-cache-mib` set — to isolate decode latency from concurrent long-prompt prefills. Set `flex: {kv: {min-tokens: N}}` on both models to pre-back KV capacity and avoid on-demand growth during handoff ([`docs/DISAGG.md`](DISAGG.md)).
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
 - **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
-- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`.
+- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`. `control-vector-file` names one model's exact GGUF instead of the file discovery finds (sidecar, model dir, `$RADIANCE_HOME/vectors`), so two models of one arch id can each carry their own.
 
 ---
 

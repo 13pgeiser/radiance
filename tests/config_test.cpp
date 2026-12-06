@@ -732,6 +732,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },
+        { "--control-vector-file", { "/v/mine.gguf" } },
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
@@ -1017,6 +1018,39 @@ TEST(control_vector_slots_imply_off_and_refuse_disabled) {
         });
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--control-vector-slots"));
+    }
+}
+
+/* The file names the vector instead of discovery: empty -- the default -- keeps the discovered
+ * one, a path turns the feature on with the default off, and an explicit `disabled` contradicts
+ * it the way it does for slots. */
+TEST(control_vector_file_names_the_vector_and_implies_off) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.control_vector_file.empty());
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-file", "/v/mine.gguf" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("off"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector", "on", "--control-vector-file", "/v/mine.gguf" }, &c),
+                 RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("on"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse({ "--control-vector", "disabled", "--control-vector-file", "/v/mine.gguf" }, &c);
+        });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-file"));
     }
 }
 

@@ -929,6 +929,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    asks for the vector is refused",
                 &Config::control_vector, { "off", "on", "disabled" },
                 "off, on or disabled", &Config::control_vector_given),
+        opt_str("--control-vector-file", "PATH",
+                "this model's control vector at this exact file, instead\n"
+                "                                    of the one discovery finds for the container (sidecar, model dir,\n"
+                "                                    $RADIANCE_HOME/vectors). Empty -- the default -- keeps discovery,\n"
+                "                                    so a deployment that sets nothing loads the vector it loaded before.\n"
+                "                                    Implies --control-vector off; say on for the request default. A file\n"
+                "                                    that does not load is refused at startup",
+                &Config::control_vector_file, "discovery"),
         opt_int_z("--control-vector-slots", "N",
                 "hold N control vectors (1..64; 0, the default: one, found\n"
                 "                                    at startup), uploaded, re-tuned and deleted while serving\n"
@@ -1805,6 +1813,15 @@ int config_parse(int argc, char** argv, Config* c) {
             RAD_ERR("--control-vector-slots %d with --control-vector disabled: disabled loads "
                     "nothing, so there would be no slots; say off or on, or leave the flag out",
                     c->control_vector_slots);
+            return RAD_E_INVAL;
+        }
+        c->control_vector = "off";
+    }
+    if (!c->control_vector_file.empty() && c->control_vector == "disabled") {
+        if (c->control_vector_given) {
+            RAD_ERR("--control-vector-file with --control-vector disabled: disabled loads "
+                    "nothing, so the file would be ignored; say off or on, or leave --control-vector "
+                    "out");
             return RAD_E_INVAL;
         }
         c->control_vector = "off";

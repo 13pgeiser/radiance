@@ -442,6 +442,18 @@ TEST(a_control_vector_variant_under_defaults_reaches_every_model) {
              "defaults.control-vector-variant");
 }
 
+/* One model names its vector file and another discovers: the key is per model like any other, and
+ * a named file turns that model's feature on with the default off while its sibling stays off. */
+TEST(control_vector_file_is_per_model) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a:\n    model: /m/a.rad\n    control-vector-file: /v/a.gguf\n"
+                   "  b:\n    model: /m/b.rad\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.control_vector_file, "/v/a.gguf");
+    CHECK_EQ(fc.models[0].cfg.control_vector, "off");
+    CHECK(fc.models[1].cfg.control_vector_file.empty());
+    CHECK_EQ(fc.models[1].cfg.control_vector, "disabled");
+}
+
 TEST(anchors_and_merge_keys) {
     fleet::FleetConfig fc;
     /* Top-level keys starting with x- are ignored, so they can hold anchors. */

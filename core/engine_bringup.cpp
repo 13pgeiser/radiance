@@ -1757,7 +1757,9 @@ int Engine::declare() {
 
     /* Control vectors are resolved before any rank declares, because the plugin reads the
      * direction table from RadBuildCtx. Only `--control-vector off|on` loads one; without it
-     * nothing is looked for and the graph declares no projection op. With it, a plugin that does
+     * nothing is looked for and the graph declares no projection op. An explicit
+     * `--control-vector-file` names the file instead of discovery, and a named file that does
+     * not load is refused rather than fallen back from. With the feature on, a plugin that does
      * not apply control vectors (RadArchProbe::control_vector_ok), no file found, or a file that
      * does not fit this model is refused: the operator asked for the feature. The operation's
      * parameters come from the package's own JSON. The flag's value is the request default. */
@@ -1774,7 +1776,11 @@ int Engine::declare() {
         }
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         std::string proj_path, tried;
-        (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+        if (!cfg_.control_vector_file.empty()) {
+            proj_path = cfg_.control_vector_file;
+        } else {
+            (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+        }
         std::string why;
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
