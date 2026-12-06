@@ -121,6 +121,7 @@ public:
     rad_op      decl_op      (const char* op, const RadParam* p, int n_p,
                               const rad_weight* w, int n_w, bool optional = false);
     int         op_resolved  (rad_op h) const;
+    int         op_dropped   ();
     int         op_declared  (const char* op) const;
     int         decl_name_map(const RadNameMap* m);
     int         declare_logits(rad_buf b);

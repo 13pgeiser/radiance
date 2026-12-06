@@ -830,6 +830,14 @@ inline rad_op mulw_op(RadBuilder* b, int64_t rows, int64_t n, rad_weight w, rad_
               { x }, { y });
 }
 
+/* A fused op the plugin can do without: `h` as declared when it resolved, else 0, with the
+ * unresolved op marked dropped (rad_op_dropped). */
+inline rad_op optional_op(RadBuilder* b, rad_op h) {
+    if (h != RAD_NULL_HANDLE && rad_op_resolved(b, h)) return h;
+    rad_op_dropped(b);
+    return RAD_NULL_HANDLE;
+}
+
 /* y = x * w^T over `rows` rows, bf16: `gemm_nt` of an [N, K] weight, and `gemm_nt_bias` with a
  * bias vector added in the epilogue. */
 inline rad_op gemm_op(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w, rad_buf x,
@@ -1003,6 +1011,7 @@ struct Geom {
      * w_bf16 is. */
     bool    w_i8h = false;
     int64_t w_i8_group = 128;
+    bool    chain_q8 = false;
     /* ERNIE-5.5's int8 trunk: the scale group (256) of the IQ8R linears its container stores. The
      * plugin reads it from one linear's encoding before declaring the shared activations, which
      * carry rotated int8 codes (ActQ::declare_trunk). */

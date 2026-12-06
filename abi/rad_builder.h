@@ -722,6 +722,8 @@ int rad_op_resolved(RadBuilder* b, rad_op h);
  * kernel is not (rad_op_resolved). A plugin asks this first for a fused op only an optional
  * library defines, and emits the chain when the answer is 0. Additive export. */
 int rad_op_declared(RadBuilder* b, const char* op);
+/* Mark the last unresolved rad_decl_op as dropped (plugin declared its fallback). Additive export. */
+int rad_op_dropped(RadBuilder* b);
 
 /* ================================================================== checkpoint name map */
 /* The plugin owns the map from checkpoint tensor names to declared weight names, including

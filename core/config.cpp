@@ -2022,3 +2022,7 @@ std::vector<std::string> config_option_names() {
 }  /* namespace diag */
 
 }  /* namespace rad */
+
+extern "C" int rad_ngram_layer_resolved(int /*layer*/) {
+    return RAD_TABLE_PLACE_DISK;
+}

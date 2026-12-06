@@ -1152,7 +1152,7 @@ struct LinearQ {
     /* Rows [r0, r0 + rows) of the input into the same rows of `y`, or from row `y0` of `y` when
      * that is set: a rank's run of a step's rows written to a buffer sized for the run. */
     void step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0 = 0,
-              int64_t rows = 0, int64_t y0 = -1) const;
+              int64_t rows = 0, int64_t y0 = -1, bool codes_ready = false) const;
     /* A span per stacked row part (rad_weight_shard_span_parts), in weight rows; the scale plane
      * gets the same spans in its rows. Call after declare(). With a 1/128 plane every span and
      * total must be whole scale blocks. */
@@ -2037,7 +2037,7 @@ inline int LinearQ::declare_alias(RadBuilder* b, Names& nm, const Geom& g, const
  * asymmetric integer and mxfp4 grids) are passed as RAD_NONE when unused, since the runtime checks
  * the operand count against the schema (core/runtime/issue.cpp). */
 inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0,
-                            int64_t rows, int64_t y0) const {
+                            int64_t rows, int64_t y0, bool codes_ready) const {
     if (rows <= 0) rows = T - r0;
     const int64_t yr = y0 < 0 ? r0 : y0;
     auto in_slice = [&](rad_buf h, int64_t div) {
@@ -2057,7 +2057,7 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         return;
     }
     if (i8) {
-        if (op_q)
+        if (op_q && !codes_ready)
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),
                         brow_slice(a.s8, r0, rows, K / a.g8));
         RAD_ISSUE_N(c, op, rows, in_slice(a.q8, 1), in_slice(a.s8, a.g8),
@@ -2283,6 +2283,14 @@ inline rad_op decl_gated_fold(RadBuilder* b, int64_t rows, int64_t N, int64_t K,
                          reads, writes);
     if (op) *gated_rows = hi;
     return op;
+}
+
+inline bool gated_fold_iqr_ok(const LinearQ& gu, const ActQ& in, const ActQ& out,
+                              bool in_fed) {
+    if (!gu.iqr) return false;
+    if (!out.q8 || !out.s8 || !out.q8_fed || !out.q8_rot || out.g8 != RAD_SCALE_GROUP) return false;
+    if (!in.q8 || !in.s8 || in.g8 != out.g8) return false;
+    return in_fed ? (in.q8_fed && in.q8_rot) : true;
 }
 
 /* The same fold over an OCP-MXFP4 [2n, K] gate_up weight (`gemm_nt_q_gated_mx`: codes, the E8M0

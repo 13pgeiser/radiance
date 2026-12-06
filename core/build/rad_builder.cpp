@@ -953,6 +953,12 @@ int Builder::op_resolved(rad_op h) const {
     return 1;
 }
 
+int Builder::op_dropped() {
+    if (prog_.ops.size() <= 1) return RAD_E_STATE;
+    prog_.ops.back().optional_declined = true;
+    return RAD_OK;
+}
+
 int Builder::op_reads(rad_op h, const rad_buf* b, int n) {
     if (h == 0 || h >= prog_.ops.size()) return RAD_E_INVAL;
     for (int i = 0; i < n; ++i) {
@@ -2970,6 +2976,11 @@ int rad_op_resolved(RadBuilder* b, rad_op h) {
 int rad_op_declared(RadBuilder* b, const char* op) {
     if (!b) return 0;
     return B(b)->op_declared(op);
+}
+
+int rad_op_dropped(RadBuilder* b) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->op_dropped();
 }
 
 int rad_op_reads(RadBuilder* b, rad_op h, const rad_buf* bufs, int n) {
