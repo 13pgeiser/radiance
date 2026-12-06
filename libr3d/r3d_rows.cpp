@@ -1201,6 +1201,16 @@ static const RadConstraint cMinistralRope128[] = { C_EQ("head_dim", 128), C_IN("
 static const RadConstraint cQkNormRope[] = {
     C_LE("head_dim", 1024), C_DIV("head_dim", 2),
 };
+/* qk_norm_rope on libr3d's per-head neox kernel: mode neox, head_dim a multiple of 32 up to 1024,
+ * rotary_dim a multiple of 64 (rotary_dim / 2 a multiple of 32) up to 1024. Calls that omit mode
+ * or rotary_dim, or carry gptj/blocks/axial, stay on libgeneric. Bounded to decode heights: the
+ * per-head grid recomputes sin/cos per head, so it wins through M=64 (12.1 vs 13.5 us at
+ * head_dim 256) and loses beyond it (19.6 vs 14.1 us at M=128); longer prefixes stay on libgeneric. */
+static const RadConstraint cQkNormRopeNeox[] = {
+    C_IN("mode", "neox"), C_GE("head_dim", 32), C_LE("head_dim", 1024),
+    C_DIV("head_dim", 32), C_GE("rotary_dim", 64), C_LE("rotary_dim", 1024),
+    C_DIV("rotary_dim", 64), C_GE("M", 1), C_LE("M", 64),
+};
 static const RadConstraint cAttnDenseH128[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
 };
@@ -1678,6 +1688,15 @@ ROW_DEV_NOTUNE("quant_act_i8g_bf16", "quant_act_i8g", "quant",
 
 
 /* qk_norm_rope_gate{,_kv_store_{bf16,i8}} live in libgeneric/gen_qk_norm_rope_gate.hip. */
+
+/* qk_norm_rope (r3d_qk_norm_rope.hip): libgeneric's neox body on a per-head grid, one block a
+ * (token, head) instead of one block walking the token's heads. Same reductions, same order, so
+ * the bytes are libgeneric's. */
+ROW_DEV_NOTUNE("qk_norm_rope_bf16", "qk_norm_rope", "attn",
+    "per-head RMS norm of q and k (and optionally v, unit gain) with NeoX rotary, in place",
+    "head_dim a multiple of 32 up to 1024; rotary_dim a multiple of 64 up to head_dim; M at most 64 (decode heights; longer prefixes stay on libgeneric); one block a (token, head)",
+    "bf16 qkv, bf16 or f32 gains, i32 or f32 positions, f32 arithmetic, the norm rounded before the rotation",
+    R3D_PRIO_ONLY, cQkNormRopeNeox, r3d_rad_qk_norm_rope),
 
 
 /* Reads its weight's stored bytes; libr3d stores weights in order. */

@@ -4308,6 +4308,116 @@ static void check_rope_table_numerics() {
 #endif
 }
 
+/* ---- qk_norm_rope, the per-head kernel against libref, by value --------------------------------
+ * The row is libgeneric's neox body on a per-head grid. On 2.6.0 there is no libr3d unfused chain
+ * for it (rmsnorm and rope live in libgeneric), so the oracle is libref.so's own qk_norm_rope row,
+ * the same reference the row loop checks every row against. Gemma 4's shapes at 256 and 512
+ * (v_norm 1) sit beside the smaller bands and the partial-rotary band. */
+static void check_qk_norm_rope_head_numerics() {
+    std::printf("== qk_norm_rope: the per-head kernel against libref, by value\n");
+#ifndef RAD_HAVE_HIP
+    skip("built without HIP: qk_norm_rope is not run");
+#else
+    using namespace moenum;
+    const RadKernelInfo* k = nullptr;
+    for (int i = 0; i < rows() && !k; ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, "qk_norm_rope_bf16")) k = r;
+    }
+    if (!k || !k->launch) { fail("qk_norm_rope_bf16 or its launch is missing"); return; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
+    std::string path(g_plugin);
+    const size_t slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "libref.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) { skip("no reference library at %s (%s)", path.c_str(), dlerror()); return; }
+    auto rc = (int (*)(void))dlsym(h, "rad_kernel_count");
+    auto ra = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+    const RadKernelInfo* rk = nullptr;
+    for (int i = 0; rc && ra && i < rc() && !rk; ++i) {
+        const RadKernelInfo* q = ra(i);
+        if (q && q->op && !std::strcmp(q->op, "qk_norm_rope") && q->launch) rk = q;
+    }
+    if (!rk) { skip("the reference declares no qk_norm_rope launch"); dlclose(h); return; }
+
+    const long long M = 5;
+    uint32_t st = 0x9E37u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u;
+                       return ((st >> 8) & 0xffffu) / 65536.0f - 0.5f; };
+    auto pf = [](const char* key, double v) { return RadParam{ key, RAD_P_F64, 0, 0, nullptr, v }; };
+
+    struct Case { long long hd, rot, nh, nkv; int vn; bool bf16w; };
+    const Case cases[] = {
+        {  64,  64,  4, 2, 0, false }, { 128, 128,  4, 2, 0, true  },
+        { 256, 256, 16, 8, 1, false }, { 512, 512, 16, 8, 1, false },
+        { 256, 128, 16, 8, 0, false }, { 512, 128, 16, 8, 0, false },
+    };
+    const int ncase = (int)(sizeof(cases) / sizeof(cases[0]));
+    int ncmp = 0, nfail = 0;
+    for (const Case& c : cases) {
+        const long long width = (c.nh + 2 * c.nkv) * c.hd;
+        std::vector<uint16_t> x((size_t)(M * width));
+        for (auto& v : x) v = f32_to_bf16(rnd() * 6.0f);
+        std::vector<float> wf((size_t)c.hd);
+        std::vector<uint16_t> wb((size_t)c.hd);
+        for (long long i = 0; i < c.hd; ++i) {
+            wf[(size_t)i] = rnd();
+            wb[(size_t)i] = f32_to_bf16(rnd());
+        }
+        std::vector<int32_t> posv((size_t)M);
+        for (long long m = 0; m < M; ++m) posv[(size_t)m] = (int32_t)(m * 37);
+
+        char what[160];
+        std::snprintf(what, sizeof what,
+                      "qk_norm_rope head_dim %lld rotary_dim %lld v_norm %d %s gain",
+                      c.hd, c.rot, c.vn, c.bf16w ? "bf16" : "f32");
+        Dev dv;
+        void* qa = dv.put(x.data(), x.size() * 2);
+        void* qb = dv.put(x.data(), x.size() * 2);
+        void* pd = dv.put(posv.data(), posv.size() * 4);
+        void* gd = c.bf16w ? dv.put(wb.data(), wb.size() * 2)
+                           : dv.put(wf.data(), wf.size() * 4);
+        const uint32_t gdt = c.bf16w ? RAD_BF16 : RAD_F32;
+        const std::vector<RadParam> pp = {
+            pi("M", M), pi("head_dim", c.hd), pi("n_head", c.nh), pi("n_head_kv", c.nkv),
+            pi("rotary_dim", c.rot), pi("v_norm", c.vn), ps("mode", "neox"),
+            pf("theta", 10000.0), pf("eps", 1e-6), pf("scale", 1.0), pf("wadd", 0.0),
+        };
+        auto call = [&](const RadKernelInfo* row, void* qd) -> int {
+            RadTensor t[4] = {};
+            t[0] = dense(qd, RAD_BF16, M, width);
+            t[1] = vec(pd, RAD_I32, M);
+            t[2] = vec(gd, gdt, c.hd);
+            t[3] = vec(gd, gdt, c.hd);
+            RadArgs a{ t, 4, pp.data(), (int)pp.size(), nullptr, 0, nullptr, 0, 1 };
+            return row->launch(&a, nullptr);
+        };
+        const int rc0 = call(k, qa);
+        const int rc1 = call(rk, qb);
+        hipDeviceSynchronize();
+        if (rc0 || rc1) { fail("%s: launches returned %d, %d", what, rc0, rc1); ++nfail; continue; }
+
+        std::vector<uint16_t> ha(x.size()), hb(x.size());
+        hipMemcpy(ha.data(), qa, x.size() * 2, hipMemcpyDeviceToHost);
+        hipMemcpy(hb.data(), qb, x.size() * 2, hipMemcpyDeviceToHost);
+        std::vector<double> ref;
+        std::vector<uint16_t> y;
+        ref.reserve(x.size());
+        y.reserve(x.size());
+        for (size_t i = 0; i < x.size(); ++i) { ref.push_back(bf16_to_f32(hb[i])); y.push_back(ha[i]); }
+        compare(what, ref, y, 2e-3);
+        long long nd = 0;
+        for (size_t i = 0; i < x.size(); ++i) nd += ha[i] != hb[i];
+        if (nd == 0) { ok("%s: byte-exact against libref", what); ++ncmp; }
+        else std::printf("   (%s: %lld of %zu bf16 values differ; tolerance-limited)\n", what,
+                         nd, x.size());
+    }
+    if (nfail) fail("qk_norm_rope: %d of %d cases failed", nfail, ncase);
+    else ok("qk_norm_rope: %d geometries, %d byte-exact", ncase, ncmp);
+#endif
+}
+
 /* ---- qk_norm_rope_gate, byte for byte against the unfused chain ------------------------------
  * The oracle is libr3d's own rmsnorm row on the device (the gain is `w + wadd`, f32) for the q and k
  * heads, then the rotation on the host from the norm's bf16 output and the same f32 cos/sin table
@@ -8794,6 +8904,7 @@ int main(int argc, char** argv) {
         check_gated_had_g128_numerics();
         check_had_quant_head_shaped();
         check_qk_norm_rope_gate_numerics();
+        check_qk_norm_rope_head_numerics();
         check_gdn_conv_recurrent_had_numerics();
         check_gdn_conv_recurrent_tree_numerics();
         check_gdn_conv_recurrent_had_tree_numerics();
