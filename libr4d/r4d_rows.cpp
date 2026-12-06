@@ -1177,6 +1177,9 @@ static const RadConstraint cAttnDenseH256G2[] = {
 static const RadConstraint cAttnDenseH256G4[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 4), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cAttnDenseH256G6[] = {
+    C_EQ("head_dim", 256), C_EQ("gqa", 6), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH256G8[] = {
     C_EQ("head_dim", 256), C_DIV("gqa", 8), C_IN("dtype", "bf16"),
 };
@@ -4035,6 +4038,12 @@ ROW_DEV_NOTUNE("attn_dense_h256_gqa4_bf16", "attn_dense", "attn",
     "head_dim 256, four query heads a KV head in one workgroup, the key range cut to the window",
     D_6,
     R4D_PRIO_ONLY, cAttnDenseH256G4, r4d_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h256_gqa6_bf16", "attn_dense", "attn",
+    D_5,
+    "head_dim 256, six query heads a KV head in one workgroup (Qwen3.5 27B's 24 over 4, 12 over 2 at --tp 2), the key range cut to the window",
+    D_6,
+    R4D_PRIO_ONLY, cAttnDenseH256G6, r4d_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h256_gqa8_bf16", "attn_dense", "attn",
     D_5,

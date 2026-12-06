@@ -11087,7 +11087,7 @@ void attn_fused_qkv_case(const Plugin& pl, const char* name, int64_t hd, int64_t
             const int64_t kh = h / (nh / nkv);
             for (int64_t i = b0; i < b1; ++i) {
                 const int64_t jb = window ? std::max(b0, i - window + 1) : b0;
-                const int64_t je = causal ? i + 1 : std::min(b1, i + wr);
+                const int64_t je = causal ? i + 1 : window ? std::min(b1, i + wr) : b1;
                 std::vector<double> sc((size_t)(je - jb));
                 double mx = -1e300;
                 for (int64_t j = jb; j < je; ++j) {
@@ -36575,6 +36575,7 @@ static void device_phase(const Plugin& pl) {
         for (const G& g : { G{ "attn_dense_h64_bf16", 64, 4, 4 },
                             G{ "attn_dense_h256_gqa2_bf16", 256, 4, 2 },
                             G{ "attn_dense_h256_gqa4_bf16", 256, 4, 1 },
+                            G{ "attn_dense_h256_gqa6_bf16", 256, 6, 1 },
                             G{ "attn_dense_h512_gqa4_bf16", 512, 4, 1 } }) {
             if (!sel(g.name)) continue;
             FIND_ROW_OR_CONT(r, pl, g.name);
@@ -38316,6 +38317,19 @@ static void device_phase(const Plugin& pl) {
     if (sel("attn_dense_h256_gqa4_bf16")) {
         au::attn_window_right_cases(pl, "attn_dense_h256_gqa4_bf16", 4, 1, 256, 257);
         au::attn_window_right_cases(pl, "attn_dense_h256_gqa4_bf16", 4, 1, 9, 0);
+    }
+    /* gqa 6 (Qwen3.5 27B): the whole-prompt bidirectional read the decision readout models use, at the
+     * model's 24 / 4 heads and at --tp 2's 12 / 2, over two segments whose ends are not a 48-row
+     * query block's; and a window either side. */
+    if (sel("attn_dense_h256_gqa6_bf16")) {
+        for (const int64_t nh : { (int64_t)24, (int64_t)12 }) {
+            const int64_t nkv = nh / 6;
+            au::attn_fused_qkv_case(pl, "attn_dense_h256_gqa6_bf16", 256, nh, nkv, false, 0, 0, 0.0625f, 290,
+                                    { 0, 290, 330 },
+                                    fmt("attn_dense_h256_gqa6_bf16 %lld / %lld heads whole segments",
+                                        (long long)nh, (long long)nkv));
+            au::attn_window_right_cases(pl, "attn_dense_h256_gqa6_bf16", nh, nkv, 9, 5);
+        }
     }
     if (sel("attn_dense_h256_gqa2_bf16")) {
         au::attn_window_right_cases(pl, "attn_dense_h256_gqa2_bf16", 4, 2, 9, 5);
