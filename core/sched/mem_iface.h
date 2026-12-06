@@ -578,14 +578,19 @@ struct PCBinding final : IPrefixCache {
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
         media_keys(r, &mm_, salt_id);
+        /* Without an output block table this is a read-only gate check (Scheduler::recompute_room);
+         * do not pin checkpoints in handed_, mutate stats/LRU, or take over another session's
+         * snapshots for a request that may not be admitted. */
+        if (!out) return m->probe_hit(r.prompt, mm_, cap);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
 
     CacheHit probe(const Request& r, int64_t* off_device) const override {
         media_keys(r, &mm_, salt_id);
-        /* Session 0: a probe takes no conversation's snapshots over. */
-        const CacheHit h = m->lookup(r.prompt, mm_, nullptr, nullptr, 0);
+        /* Read-only: waiting-queue scoring must not pin checkpoints in handed_, mutate stats,
+         * or advance LRU/resumed clocks. */
+        const CacheHit h = m->probe_hit(r.prompt, mm_);
         *off_device = restore_fn
             ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
         return h;

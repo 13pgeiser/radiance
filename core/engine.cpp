@@ -2185,6 +2185,14 @@ int Engine::save_checkpoints() {
             for (const StepEntry& e : plan.e) {
                 if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
                 if (ckpt_save_skip_) continue;     /* marked by the caller; nothing copied */
+                /* A request cancelled while the step was in flight (including a disk checkpoint
+                 * restore failure that skipped restoring its recurrent state) still holds its live
+                 * state slots until commit() runs; do not overwrite the checkpoint slot with
+                 * unrestored or cancelled state. */
+                if (!e.req || e.req->state != ReqState::Running) {
+                    sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                    continue;
+                }
                 if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
                 /* The window behind the checkpoint position. This step's chunk reaches it, and
                  * a window slides only from a step's first query, so a miss in a trunk group is a
@@ -5432,7 +5440,7 @@ int Engine::run_server() {
                 if (ranks_.empty() || !ranks_[0]->prefix.enabled() || prompt.empty()) return 0;
                 static const std::vector<MMContentKey> kNoMedia;
                 const auto lk = sched_.hold();
-                const CacheHit hit = ranks_[0]->prefix.lookup(prompt, kNoMedia);
+                const CacheHit hit = ranks_[0]->prefix.probe_hit(prompt, kNoMedia);
                 return ranks_[0]->kv.checkpoint_bytes() > 0 ? hit.n_linear_tokens : hit.n_attn_tokens;
             };
         }

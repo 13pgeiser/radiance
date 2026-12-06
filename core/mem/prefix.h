@@ -284,6 +284,13 @@ public:
                     std::vector<std::vector<int32_t>>* blocks_out = nullptr,
                     const HitCap* cap = nullptr, uint64_t session = 0) const;
 
+    /* Read-only equivalent of lookup(): returns the on-device CacheHit (attention prefix, deepest
+     * checkpoint, and branch point) without pinning checkpoints in handed_, mutating LRU/tiers or
+     * lookup stats, or taking over session snapshots. */
+    CacheHit probe_hit(const std::vector<int32_t>& tokens,
+                       const std::vector<MMContentKey>& mm,
+                       const HitCap* cap = nullptr) const;
+
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
     int insert(uint64_t session,

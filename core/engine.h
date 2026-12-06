@@ -168,7 +168,7 @@ public:
     static constexpr int64_t kRefillStaging = (int64_t)2 << 30;
     static constexpr int64_t kRefillHost = (int64_t)4 << 30;
     /* What release_host_spare gave back and unpark will pin again. */
-    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_cap_ : 0; }
+    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_pinned_ : 0; }
     /* Runs `fn` on the step loop between steps, with nothing of the engine's in flight on any rank
      * (every stream drained), and returns its result; for mapping changes under a serving engine.
      * RAD_E_STATE when the engine stops first. From any thread but the step loop's. */

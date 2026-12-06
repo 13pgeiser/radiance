@@ -10437,3 +10437,46 @@ TEST(prefix_cache_drop_vram_preserves_host_tiered_entries_and_checkpoints) {
         CHECK_EQ(f.ck.used_slots(), 0);
     }
 }
+
+/* Read-only prefix probes (PCBinding::probe and null-blocks PCBinding::lookup used by
+ * Scheduler::score_waiting / recompute_room and disagg handoff routing) must return the same
+ * CacheHit as lookup() without pinning checkpoints in handed_ or mutating lookup/checkpoint stats. */
+TEST(prefix_cache_probe_does_not_pin_handed_checkpoints_or_mutate_stats) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
+    const auto a = tok_run(6161, 16 * 9);
+    publish(f, 1, a, 16 * 8);
+    const std::vector<BlockHash> hs = chain_of(a);
+    const int32_t s1 = ckpt_at(f, 1, hs, 64);
+    REQUIRE(s1 >= 0);
+
+    PCBinding<PrefixCache> b(&f.pc);
+    const Request req = turn(2, a, {});
+
+    f.pc.begin_step();
+    const PrefixCache::Stats before = f.pc.stats();
+    int64_t off = -1;
+    const CacheHit hp = b.probe(req, &off);
+    CHECK_EQ(off, 0ll);
+    CHECK_EQ(hp.n_attn_tokens, 128);
+    CHECK_EQ(hp.n_linear_tokens, 64);
+    CHECK_EQ(hp.checkpoint_slot, s1);
+
+    /* Read-only null-out lookup (recompute_room gate) must also leave stats and handed_ untouched. */
+    const CacheHit hl = b.lookup(req, nullptr, nullptr);
+    CHECK_EQ(hl.n_attn_tokens, 128);
+    CHECK_EQ(hl.n_linear_tokens, 64);
+    CHECK_EQ(hl.checkpoint_slot, s1);
+
+    const PrefixCache::Stats after = f.pc.stats();
+    CHECK_EQ(after.lookups, before.lookups);
+    CHECK_EQ(after.block_hits, before.block_hits);
+    CHECK_EQ(after.block_misses, before.block_misses);
+    CHECK_EQ(after.ckpt_hits, before.ckpt_hits);
+    CHECK_EQ(after.ckpt_misses, before.ckpt_misses);
+
+    /* Because neither probe handed out s1, a checkpoint reservation in the same step must still
+     * be able to evict s1 rather than failing with RAD_E_FULL. */
+    int32_t s2 = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(3, 64, hs[7], &s2));
+    CHECK(s2 >= 0);
+}

@@ -478,6 +478,60 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     return hit;
 }
 
+CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
+                                const std::vector<MMContentKey>& mm,
+                                const HitCap* cap) const {
+    CacheHit hit;
+    if (!enabled_ || tokens.empty()) return hit;
+
+    const int64_t n_full = (int64_t)tokens.size() / block_size_;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+
+    int64_t matched = 0;
+    bool departed = false;
+    const Entry* last_entry = nullptr;
+    for (; matched < n_full; ++matched) {
+        auto it = map_.find(hs[(size_t)matched]);
+        if (it == map_.end()) { departed = true; break; }
+        if (!it->second.in_lru) break;
+        if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
+        last_entry = &it->second;
+    }
+
+    if (departed && matched > 0 && last_entry && last_entry->n_children >= 2)
+        hit.branch_at = (int32_t)(matched * block_size_);
+
+    if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
+
+    auto reusable = [&](int64_t m) -> int64_t {
+        if (!has_linear_) return m * block_size_;
+        const auto b = deepest_ckpt(hs, m * block_size_);
+        return b == ck_by_prefix_.end() ? 0 : b->second.pos;
+    };
+    if (cap && matched > cap->tokens / block_size_) {
+        const int64_t whole = reusable(matched);
+        if (whole > cap->tokens) {
+            const int64_t m = cap->tokens > 0 ? cap->tokens / block_size_ : 0;
+            const int64_t lost = whole - reusable(m);
+            if (lost <= cap->max_give_back) {
+                matched = m;
+                hit.given_back = (int32_t)lost;
+            }
+        }
+    }
+
+    hit.n_attn_tokens = (int32_t)(matched * block_size_);
+    if (!has_linear_) {
+        hit.n_linear_tokens = hit.n_attn_tokens;
+        return hit;
+    }
+    const auto best = deepest_ckpt(hs, hit.n_attn_tokens);
+    if (best == ck_by_prefix_.end()) return hit;
+    hit.n_linear_tokens = (int32_t)best->second.pos;
+    hit.checkpoint_slot = best->second.slot;
+    return hit;
+}
+
 bool PrefixCache::retain_entry(const std::vector<std::vector<int32_t>>& bt, int64_t b,
                                std::vector<int32_t>* out) {
     out->assign(entry_groups_.size(), -1);
