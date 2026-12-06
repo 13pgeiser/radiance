@@ -22,6 +22,21 @@ extern "C" {
 #define RAD_ABI_VERSION 48u
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
+/* Maximum rank (directions per layer) a control vector package may carry. */
+#define RAD_CONTROL_VECTOR_MAX_RANK 32
+/* Maximum independent per-token soft-ramp gates (CAST v2/v3) carried by a single package. */
+#define RAD_CONTROL_VECTOR_MAX_TOKEN_GATES 8
+/* Rolling-window PID history ring length (64 max_spec + 1 committed slot) for CAST v3. */
+#define RAD_CONTROL_VECTOR_PID_HIST 65
+
+/* Steering injection modes for CAST v3 `hc_cast_add` and `hc_token_gate_add`. */
+enum {
+    RAD_STEER_ADDITIVE          = 0,
+    RAD_STEER_NORM_PRESERVING   = 1,
+    RAD_STEER_CLAMPED_NORM_PROJ = 2, /* absolute target_proj t* */
+    RAD_STEER_CLAMPED_NORM_COS  = 3, /* relative target_cos c*: t* = c* * ||h_s||_2 */
+    RAD_STEER_GEODESIC_COS      = 4  /* exact geodesic cosine rotation in span(h_s, v_s) */
+};
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
