@@ -930,12 +930,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::control_vector, { "off", "on", "disabled" },
                 "off, on or disabled", &Config::control_vector_given),
         opt_str("--control-vector-file", "PATH",
-                "this model's control vector at this exact file, instead\n"
+                "load a model's control vector at this exact file, instead\n"
                 "                                    of the one discovery finds for the container (sidecar, model dir,\n"
-                "                                    $RADIANCE_HOME/vectors). Empty -- the default -- keeps discovery,\n"
-                "                                    so a deployment that sets nothing loads the vector it loaded before.\n"
-                "                                    Implies --control-vector off; say on for the request default. A file\n"
-                "                                    that does not load is refused at startup",
+                "                                    $RADIANCE_HOME/vectors). An empty value reverts to auto-discovery.\n"
+                "                                    A file that does not load is refused at startup",
                 &Config::control_vector_file, "discovery"),
         opt_int_z("--control-vector-slots", "N",
                 "hold N control vectors (1..64; 0, the default: one, found\n"
