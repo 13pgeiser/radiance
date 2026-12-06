@@ -93,6 +93,7 @@
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_vit.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -1186,6 +1187,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, m.n_main, 0,
                                    std::max<int64_t>(g.n_ff, g.n_embd)));
 #endif
+    bool first_gdn_done = false;
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -1239,6 +1241,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             /* Lane 1 carries no collectives here (rad_block_gdn_q.h, ab_lane). */
             lay.gdn.ab_lane = true;
+            lay.gdn.first_gdn = !first_gdn_done;
+            first_gdn_done = true;
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, gc, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
         }
@@ -1966,10 +1970,19 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * has no junction to wait behind, the IQ8R trunk measured 49.57 / 47.94 without a drafter and
      * 56.13 / 54.23 with DFlash2.
      *
-     * Not the routed build: its grouped GEMMs, router and gather have no chained form, and
-     * Qwen3.6-35B-A3B on two R9700s measured a decode step of 10.27 / 11.77 / 12.35 ms at 1, 4 and
-     * 8 sequences with them against 10.25 / 11.58 / 12.25 without. */
+     * Not the routed build: libr4d serves no chained form for its grouped GEMMs, router and
+     * gather, and Qwen3.6-35B-A3B on two R9700s measured a decode step of 10.27 / 11.77 / 12.35 ms
+     * at 1, 4 and 8 sequences with them against 10.25 / 11.58 / 12.25 without. (libr3d's routed
+     * rows do have chained forms now; they stay opt-in below.) */
     out->chain_pays = RAD_CHAIN_ALWAYS;
+#endif
+#if QWEN35_MOE
+    /* The routed build chains on gfx1100 (libr3d: moe_gemm_w4nl and
+     * moe_router_gemm_topk_scatter_upto64 resolve `chain`): qwen3.5-35B-A3B on one RX 7900 XTX
+     * decode 6.95 -> 6.14 ms/step. R9700 (libr4d) measured it 1-2% slower chained, so it is
+     * opt-in until more boxes confirm. */
+    if (const char* s = std::getenv("RADIANCE_QWEN35_MOE_CHAIN"))
+        if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
 #endif
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "DFlash2")) {

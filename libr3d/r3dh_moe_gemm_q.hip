@@ -1425,8 +1425,9 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     const int form = g_moe_prefill_form;
     if ((form == 0 && moeq_decode_band(T, n_expert)) || form == 2) {
         /* The decode band's launches have chained forms (r3dh_chain.h); the prefill forms have
-         * none, as libr4d's. */
-        const bool chain = false;   // libr3d: no chained launches (a spin-wait on the queue counter)
+         * none, as libr4d's. The row requests chaining where the engine resolved it with `chain`
+         * (the engine's chain_pays decision) and the step is at decode height (T <= 64). */
+        const bool chain = r3dh_geti_or(a, "chain", 0) != 0 && T <= 64;
         /* At most four rows an expert under w4nl64a8i8h, the GEMV (r3dh_moe_gemv.hip), which
          * stages no 16-row tile for each row. */
         if constexpr (W4 == 2)
