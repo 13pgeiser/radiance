@@ -5647,7 +5647,8 @@ extern "C" int rad_kernel_chain(int i) {
          * experts (moe_gemm_ggml_qk256_gemv, _qk32_gemv), though their launch has chained forms:
          * with them chained one stream on 3x R9700 at tp 3 lost what the rest gained (50.1 against
          * 52.4 tokens a second, 54.0 against 54.8 under RADIANCE_R4D_MOE_LIVE), their blocks
-         * launched ahead slowing the kernels in front. */
+         * launched ahead slowing the kernels in front. RADIANCE_DS41_CHAIN_MOE=N lists them for steps
+         * of up to N tokens (below). */
         "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
         "logits_gemm_ggml_qk32_gemv", "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32",
         /* the elementwise rows of a layer and of the pass's ends */
@@ -5665,6 +5666,18 @@ extern "C" int rad_kernel_chain(int i) {
     if (ds41)
         for (const char* p : kChainedDs41)
             if (std::strcmp(k->name, p) == 0) return 2;
+    /* RADIANCE_DS41_CHAIN_MOE=N, with RADIANCE_DS41_CHAIN: the routed experts too, at steps of up to
+     * N tokens (the launch checks the count, r4d_ds41_ggml.hip). Plain, each of a MoE layer's two
+     * expert GEMMs and the chained launch behind it wait for the queue to drain (about 3 us each on
+     * an R9700); a chained launch keeps that wait only behind a plain one.
+     * shortcut: an environment gate, measured on one box (3x R9700, tp 3). */
+    static const bool ds41_moe = [] {
+        const char* s = std::getenv("RADIANCE_DS41_CHAIN_MOE");
+        return s && std::atoi(s) > 0;
+    }();
+    if (ds41 && ds41_moe &&
+        (!std::strcmp(k->name, "moe_gemm_ggml_qk256_gemv") || !std::strcmp(k->name, "moe_gemm_ggml_qk32_gemv")))
+        return 2;
     return 0;
 }
 
