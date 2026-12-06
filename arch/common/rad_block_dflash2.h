@@ -778,11 +778,13 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * issued, so the block asks within libr4d's span for the fold (head_dim 256 to 512 in
          * steps of 256, bf16 rows, either cache). Qwen3.8's DFlash2 drafter (head_dim 128) keeps
          * the chain. */
-        const bool h128_ok = g.head_dim == 128 &&
-                             (!std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8"));
-        const bool fold_shape = (h128_ok ||
-                                 (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
-                                !std::strcmp(g.dtype, "bf16");
+        const bool kv_bf16_i8 =
+            !std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8");
+        const bool kv_256_ok = kv_bf16_i8 || !std::strcmp(g.kv_dtype, "fp8_e4m3");
+        const bool h128_ok = g.head_dim == 128 && kv_bf16_i8;
+        const bool h256_ok =
+            g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0 && kv_256_ok;
+        const bool fold_shape = (h128_ok || h256_ok) && !std::strcmp(g.dtype, "bf16");
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const int64_t bsz = rad_kv_block_size(b, kv);

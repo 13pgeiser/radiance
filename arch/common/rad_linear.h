@@ -644,7 +644,7 @@ inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) cons
         return;
     }
 
-    RAD_ISSUE_N(c, pick(rows), rows, brow_slice(src, r0, rows, n),
+    RAD_ISSUE_N(c, takes_ar(T) ? pick(rows) : op, rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
                 brow_slice(hi8 ? a.s8 : a.s, r0, rows, n / (hi8 ? a.g8 : (int64_t)RAD_SCALE_GROUP)),

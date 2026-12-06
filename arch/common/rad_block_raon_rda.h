@@ -256,6 +256,8 @@ struct RaonRda {
             }
             tmp = decl_b(b, nm.f("%s.bf16", base), RAD_BF16, { g.max_tok, n_out });
             if (!tmp) return RAD_E_INVAL;
+            /* wn was already registered via map_copy above; skip LinearQ's duplicate map_linear. */
+            lin.mapped = true;
             RAD_ARCH_TRY(
                 lin.declare(b, nm, g, base, n_out, n_in, RAD_SHARD_ROW, group, { src }, in, tmp));
             op_cast = cast_op(b, g.max_tok, n_out, "bf16", "f32", tmp, y);

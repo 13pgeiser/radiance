@@ -17869,10 +17869,26 @@ TEST(dflash2_head128_fp8_kv_declares_no_unserved_qkv_norm_rope_kv_store) {
             pstr(&o, "kv_dtype") == "fp8_e4m3")
             ++folds_128_fp8;
     CHECK_EQ(folds_128_fp8, 0);
+
+    /* head_dim=256 with rotated i4r KV cache also has no qkv_norm_rope_kv_store kernel. */
+    {
+        MetaKV mk2 = with_dflash2(q35fp8_meta());
+        RadBuilder b2;
+        RadBuildCtx ctx2 = spec_ctx(0, 1, 7);
+        ctx2.kv_dtype = RAD_I4R;
+        REQUIRE_EQ(qwen35_fp8::declare(&b2, mk2.meta(), &ctx2), RAD_OK);
+        int folds_i4r = 0;
+        for (const auto& o : b2.ops)
+            if (o.op == "qkv_norm_rope_kv_store" && pstr(&o, "kv_dtype") == "i4r")
+                ++folds_i4r;
+        CHECK_EQ(folds_i4r, 0);
+    }
 }
 
 /* RaonRda's beta and delta buffers are RAD_F32 (consumed by rda_v_scale and f32->bf16 cast).
- * Projecting them via bf16 gemm_nt corrupts F32 buffers on RDNA3/Halo and fails on CDNA/Vega20. */
+ * Projecting them via bf16 gemm_nt corrupts F32 buffers on RDNA3/Halo and fails on CDNA/Vega20.
+ * When beta/delta weights are quantized, LinearQ projects to BF16 temp + cast without duplicate
+ * map_copy registration. */
 TEST(raon_rda_projects_f32_beta_and_delta_with_gemm_nt_f32) {
     RadModelMeta meta = raon1_meta();
     RadBuilder b;
@@ -17898,6 +17914,36 @@ TEST(raon_rda_projects_f32_beta_and_delta_with_gemm_nt_f32) {
     }
     CHECK_EQ(beta_op, std::string("gemm_nt_f32"));
     CHECK_EQ(delta_op, std::string("gemm_nt_f32"));
+
+    /* Quantized F32Proj (e.g. rotated int8 with N=32, K=256): LinearQ + cast fallback must
+     * declare cleanly without duplicate RAD_MAP_COPY registration and cast bf16 -> f32 into y. */
+    {
+        RadBuilder bq;
+        RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        rad_enc_copy_str(iq8r.transform, "fwht128");
+        bq.encs = { { "blk.0.attn_beta.weight", iq8r }, { "", rad_enc_plain(RAD_BF16) } };
+        rad::arch::Names nm;
+        rad::arch::Geom g{};
+        g.n_embd = 256;
+        g.max_tok = 32;
+        g.dtype = "bf16";
+        rad::arch::ActQ in{};
+        in.x = rad::arch::decl_b(&bq, "in_x", RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(in.declare_qs(&bq, nm, g, "in_x", g.n_embd, 0, true, false), RAD_OK);
+        rad_buf y = rad::arch::decl_b(&bq, "blk.0.beta", RAD_F32, { g.max_tok, 32 });
+        rad::arch::RaonRda::F32Proj proj{};
+        REQUIRE_EQ(proj.declare(&bq, nm, g, "blk.0.attn_beta", 32, g.n_embd,
+                                rad::arch::grp_layer(0), "model.layers.0.self_attn.b_proj.weight",
+                                in, y), RAD_OK);
+        CHECK_EQ(bq.maps.size(), (size_t)1);
+        std::string bq_op;
+        for (const auto& o : bq.ops) {
+            for (rad_buf w : o.writes) {
+                if (w == y) bq_op = o.op;
+            }
+        }
+        CHECK_EQ(bq_op, std::string("cast"));
+    }
 }
 
 /* Plain-BF16 NormQuant at TP=2 only declares exact-wire ar_rmsnorm (never compressed wht6).
