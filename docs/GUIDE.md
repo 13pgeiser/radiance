@@ -270,6 +270,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
   - `RADIANCE_HC_QUANT_E4M3=1`: opt-in load-time BF16-to-E4M3 quantisation for hyper-connection `hc_read` weights.
   - `RADIANCE_HC_WRITE_READ=0`: disable the fused `hc_write_read` hyper-connection op in `qwen4exp_fp8` (enabled by default).
+  - `RADIANCE_LORA_EXPAND_ROW`: `1` runs runtime LoRA's `lora_expand_tiled` at up to 8 rows (decode, a verify step) in a few-row form, one thread a column, when the rank is at most 256 and the adapter's B is dense; byte-identical to the tiled form (read once per process; unset keeps the tiled form).
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.
 - **Troubleshooting:**
   - *Unresolved ops at startup:* Check `RADIANCE_HOME`, run `rad-info --plugins`, and verify your GPU target matches a built kernel library (`libr4d` for `gfx12`, `libhalo`/`libr3d` for `gfx11`, `libv20` for `gfx906`, `libcdna` for `gfx908`, with `libgeneric` behind them).

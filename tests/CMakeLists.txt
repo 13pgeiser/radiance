@@ -996,6 +996,11 @@ if(R4D_EMU_BUILT)
   # rounding, and that test needs it.
   set_tests_properties(r4d_emu_lora r4d_emu_kda PROPERTIES
                        ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
+  # The same cases with lora_expand_tiled's few-row form (RADIANCE_LORA_EXPAND_ROW=1): every expand of
+  # up to 8 rows takes it, held to libref's bytes, to the scalar row and to the same row inside a batch.
+  add_test(NAME r4d_emu_lora_row COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_lora)
+  set_tests_properties(r4d_emu_lora_row PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT}
+                       ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home;RADIANCE_LORA_EXPAND_ROW=1")
   # A seeded random sweep, mostly prefill shapes on the WMMA kernel, which the emulator runs at
   # about 2 s a case: `slow`. `r4d_emu_attn sweep 200` is a longer run by hand, a superset of it.
   add_test(NAME r4d_emu_attn_sweep COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn sweep 40)
