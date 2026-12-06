@@ -603,4 +603,42 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
     return r.depth < 1 ? 1 : r.depth;
 }
 
+/* A coupled block drafter's verify cut for one row under RADIANCE_DF2_LAWLESS (Engine::
+ * issue_block_drafter): the block made `mx` drafts in one pass, and the row verifies the prefix the
+ * stop rule keeps -- rounds 1 .. mn always, round r > mn while the product of rounds 1 .. r - 1's
+ * statistic is at least `stop` (draft_depth_of at lag 0). `st` is the row's round-1 state, round r's
+ * at st[(r - 1) * pitch].
+ *
+ * A round with no law (draft_depth_stat < 0: a greedy row's every round, or a shortlist the
+ * proposer could not make Q of) ends the walk, and the row verifies max(k, min(lawless, mx)), k the
+ * rounds kept before it (at least mn). RadianceDARTree verified min(lawless, mx) alone (lawless 4);
+ * 2.6.0 verifies mx. For a greedy row the three agree in law: the verify emits the target's argmax
+ * whatever the cut. The max keeps a sampled row exact: round r's law is a function of
+ * x_1 .. x_{r-1}, so cutting below r - 1 there would drop x_{r-1} by its own token, the shape this
+ * header's "why exact" rules out; keeping r - 1 (or more) decides only x_{r-1}'s children, and
+ * from x_{r-1}'s own path. */
+inline int draft_depth_block_cut(const RadMtpCoupleState* st, int64_t pitch, int mn, int mx,
+                                 int stat, double stop, int lawless) {
+    if (mx < 1) return 0;
+    if (mn > mx) mn = mx;
+    if (mn < 1) mn = 1;
+    const int law = lawless < mx ? lawless : mx;
+    double conf = 1.0;
+    int    k    = mn;
+    for (int r = 1; r <= mx; ++r) {
+        const double q = draft_depth_stat(st[(int64_t)(r - 1) * pitch], r, stat);
+        if (q < 0.0) {
+            const int kept = r - 1 > mn ? r - 1 : mn;   /* == k once r > mn */
+            return kept > law ? kept : law;
+        }
+        if (r <= mn || conf >= stop) {
+            k = r;
+            conf *= q;
+        } else {
+            break;
+        }
+    }
+    return k;
+}
+
 }  /* namespace rad */

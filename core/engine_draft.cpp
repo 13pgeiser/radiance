@@ -158,6 +158,26 @@ int Engine::step_state_init() {
         depth_cfg_.stat = cfg_.draft_depth_stat;
         depth_cfg_.stop = cfg_.draft_depth_stop;
         depth_cfg_.lawless = std::min(3, depth_cfg_.max);
+        /* RADIANCE_DF2_LAWLESS=<n>, n in 1 .. RAD_MTP_COUPLE_MAX_ROUNDS: a coupled block drafter's
+         * row with no law (every greedy row) verifies n of its drafts, not all of them
+         * (draft_depth_block_cut; RadianceDARTree's cap with n = 4). Unset: 2.6.0's cut. */
+        df2_lawless_ = 0;
+        if (const char* e = std::getenv("RADIANCE_DF2_LAWLESS"); e && *e) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (!end || *end || v < 1 || v > (long)RAD_MTP_COUPLE_MAX_ROUNDS) {
+                RAD_ERR("RADIANCE_DF2_LAWLESS='%s': give the drafts a row with no law verifies, "
+                        "1..%d", e, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+                return RAD_E_INVAL;
+            }
+            if (drafter_.kind == RAD_DRAFT_BLOCK && !tree_) {
+                df2_lawless_ = (int)v;
+                depth_cfg_.lawless = std::min((int)v, depth_cfg_.max);
+            } else {
+                RAD_WARN("RADIANCE_DF2_LAWLESS is for a coupled block drafter with no tree; "
+                         "this drafter ignores it");
+            }
+        }
         /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
          * calibration that keeps them. */
         if (cfg_.draft_depth_load) {
@@ -1187,6 +1207,14 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         RAD_TRY(rad_event_sync(depth_ev_[0]));
         const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
         const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        /* RADIANCE_DF2_LAWLESS: the cut of draft_depth_block_cut (step_state_init). */
+        if (df2_lawless_ > 0) {
+            for (int i = 0; i < n; ++i)
+                depth_of_[(size_t)i] = draft_depth_block_cut(couple_readback_ + i, couple_rows_, mn,
+                                                             mx, depth_cfg_.stat, depth_cfg_.stop,
+                                                             df2_lawless_);
+            return RAD_OK;
+        }
         for (int i = 0; i < n; ++i) {
             double conf = 1.0;
             int k_eff = mn;

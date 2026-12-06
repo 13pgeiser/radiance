@@ -949,6 +949,10 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* RADIANCE_DF2_LAWLESS=<n> on a coupled block drafter: issue_block_drafter cuts each row's
+     * verify by draft_depth_block_cut (a row with no law verifies n), RadianceDARTree's cap. 0 (unset):
+     * 2.6.0's inline cut, where such a row verifies every draft the block made. */
+    int                        df2_lawless_ = 0;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
