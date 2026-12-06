@@ -1892,6 +1892,8 @@ void set_profiling_enabled(bool on) {
     }
 }
 
+bool profiling_enabled() { return g_cp_profiler.load(std::memory_order_acquire); }
+
 static void set_next_fence(uint8_t f) { t_next_fence = f; }
 
 }  // namespace aql
@@ -5389,6 +5391,7 @@ namespace rad {
 namespace aql {
 /* A build without the AQL backend hands out no ride and launches no chain. */
 void set_profiling_enabled(bool) {}
+bool profiling_enabled() { return false; }
 bool ride_reusable(void*) { return false; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }

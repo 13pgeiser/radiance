@@ -18,6 +18,7 @@
 #include "format/tunecache.h"
 #include "build/rad_build.h"
 #include "device/device.h"
+#include "device/aql.h"
 #include "device/directio.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
@@ -1254,6 +1255,9 @@ static int64_t measure_mem_bw(int device) {
     RadStream s = 0;
     RadEvent e0 = 0, e1 = 0;
     int64_t bw = 0;
+    /* The two events' timestamps need CP profiling, which is off by default; on just for this copy. */
+    const bool was_profiling = aql::profiling_enabled();
+    aql::set_profiling_enabled(true);
     if (src && dst && rad_stream_create(&s, 0) >= 0 && rad_event_create(&e0) >= 0 &&
         rad_event_create(&e1) >= 0) {
         rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
@@ -1269,6 +1273,7 @@ static int64_t measure_mem_bw(int device) {
     if (e1) rad_event_destroy(e1);
     if (e0) rad_event_destroy(e0);
     if (s) rad_stream_destroy(s);
+    aql::set_profiling_enabled(was_profiling);
     if (dst) rad_dev_free(dst, RAD_MEM_DEVICE);
     if (src) rad_dev_free(src, RAD_MEM_DEVICE);
     return bw;
