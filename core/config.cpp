@@ -937,19 +937,6 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    Implies --control-vector off. Uploads are not kept across\n"
                 "                                    a restart or an unload",
                 &Config::control_vector_slots, 0, kCvecMaxSlots, "0 (one vector, found at startup)"),
-        opt_custom("--multilingual-guard", "PATH",
-                "opt-in Zero-KL Gated Rank-2 Margin multilingual vocab guard\n"
-                "                                    artifact (.bin, Q4MG0001). Empty (the default) disables\n"
-                "                                    the guard with zero overhead and zero allocations",
-                [](const char*, const char* v, Config* c, ParseCtx*) {
-                    if (!v || !*v) {
-                        RAD_ERR("--multilingual-guard requires a non-empty file path");
-                        return false;
-                    }
-                    c->multilingual_guard = v;
-                    return true;
-                },
-                [](const Config& c) { return c.multilingual_guard; }),
         opt_custom("--control-vector-variant", "NAME",
                 "list MODEL:NAME, a name of this model whose\n"
                 "                                    requests run with the control vector on; the model's\n"
@@ -963,6 +950,19 @@ const std::vector<ConfigOpt>& config_opts() {
                     c->control_vector_variant = v; return true;
                 },
                 [](const Config& c) { return or_none(c.control_vector_variant, "none: no variant listed"); }),
+        opt_custom("--multilingual-guard", "PATH",
+                "opt-in Zero-KL Gated Rank-2 Margin multilingual vocab guard\n"
+                "                                    artifact (.bin, Q4MG0001). Empty (the default) disables\n"
+                "                                    the guard with zero overhead and zero allocations",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (!v || !*v) {
+                        RAD_ERR("--multilingual-guard requires a non-empty file path");
+                        return false;
+                    }
+                    c->multilingual_guard = v;
+                    return true;
+                },
+                [](const Config& c) { return c.multilingual_guard; }),
         opt_flag("--deterministic",
                 "pin placement to the plan the loader made, so the resident\n"
                 "                                    set cannot change under the heat engine. The sampler is\n"

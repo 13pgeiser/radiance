@@ -714,6 +714,9 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
      * op (naming the near miss), unknown or repeated key, type mismatch, empty range, and the
      * one-ranged-parameter rule. Its message is written for plugin authors and passed through
      * unchanged. */
+    /* Optional extension ops declared outside abi/rad_op_schemas.h (e.g. sample_mguard_gate /
+     * sample_mguard_apply) may have no schema registered when only older/minimal plugins are
+     * loaded; decline cleanly instead of failing validate() when optional == true. */
     if (optional && !reg_.schema(opname)) return RAD_NULL_HANDLE;
 
     std::string verr;
@@ -2789,7 +2792,7 @@ void Builder::finish_buffer_liveness() {
         auto is_valid_hidden = [&](rad_buf r) -> bool {
             if (r == RAD_NULL_HANDLE || (size_t)r >= nb) return false;
             const RadBufDecl& rd = prog_.buffers[r].decl;
-            return rd.rank == 2 && rd.shape[1] == prog_.meta.n_embd &&
+            return rd.kind != RAD_BUF_DERIVED && rd.rank == 2 && rd.shape[1] == prog_.meta.n_embd &&
                    (logit_rows <= 0 || rd.shape[0] == logit_rows) &&
                    (rd.dtype == RAD_BF16 || rd.dtype == RAD_F32 || rd.dtype == RAD_F16);
         };

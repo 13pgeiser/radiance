@@ -1301,19 +1301,20 @@ void Engine::rank_loop(int index) {
 
         const RadBatch* b = step_batch_.load(std::memory_order_acquire);
         if (b) {
+            const int what = issue_what_.load(std::memory_order_acquire);
             /* This rank's view of the step, pointing at this card's staging. Its upload was issued
              * on this rank's stream, so no cross-rank fence is needed. */
             const RadBatch* mine = gen_ ? gen_->batch_for(index) : sched_.batch_for(index);
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
-                if (b->draft_pass == 0 && mguard_.loaded() && !mguard_step_seqs_.empty())
+                if (b->draft_pass == 0 && b->n_out > 0 && what != kIssueModel &&
+                    mguard_.loaded() && !score_only_ && !embedding_)
                     abort_multilingual_guard_tp(RAD_E_STATE);
                 barrier_->arrive_and_wait();
                 continue;
             }
             b = mine;
-            const int what = issue_what_.load(std::memory_order_acquire);
             /* --expert-stats files each pass's step kind for the drain, which reads it a step or
              * more later. An encoder pass is not a step of the token stream. */
             if (xstats_ && what != kIssueSampler && b->enc == 0)
@@ -1322,7 +1323,8 @@ void Engine::rank_loop(int index) {
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
-                if (b->draft_pass == 0 && mguard_.loaded() && !mguard_step_seqs_.empty())
+                if (b->draft_pass == 0 && b->n_out > 0 && what != kIssueModel &&
+                    mguard_.loaded() && !score_only_ && !embedding_)
                     abort_multilingual_guard_tp(s);
             } else if (b->n_out > 0 && what != kIssueModel) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
@@ -3241,6 +3243,7 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
             entry.state.reset();
             entry.fence = MguardFenceState{};
             entry.think = ReasoningCount{};
+            entry.rspan = ReasoningSpan{};
             entry.fence_seen = 0;
             entry.fence_init = false;
             entry.has_think = false;
@@ -3271,21 +3274,21 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
          * permanently suspends the answer after `</think>`. */
         const bool use_fence = mguard_cfg_.enable_code_tool_guard && mguard_fence_vocab_ &&
                                !mguard_fence_vocab_->flags.empty();
-        ReasoningSpan rspan{};
         if (use_fence) {
-            rspan = r->sp.reasoning;
-            if (rspan.known() && !rspan.starts_open && rspan.open >= 0) {
-                /* Detect a prompt whose final thinking tag left the block open. */
-                for (size_t pi = r->prompt.size(); pi > 0; --pi) {
-                    const int32_t pt = r->prompt[pi - 1];
-                    if (pt == rspan.close) break;
-                    if (pt == rspan.open) { rspan.starts_open = true; break; }
-                }
-            }
             if (!entry.fence_init) {
                 entry.fence_init = true;
-                if (rspan.known()) {
-                    entry.think.start(rspan);
+                entry.rspan = r->sp.reasoning;
+                if (entry.rspan.known() && !entry.rspan.starts_open && entry.rspan.open >= 0) {
+                    /* Detect once on admission whether the prompt's final thinking tag left the
+                     * reasoning block open (O(prompt) once per sequence, O(1) on decode steps). */
+                    for (size_t pi = r->prompt.size(); pi > 0; --pi) {
+                        const int32_t pt = r->prompt[pi - 1];
+                        if (pt == entry.rspan.close) break;
+                        if (pt == entry.rspan.open) { entry.rspan.starts_open = true; break; }
+                    }
+                }
+                if (entry.rspan.known()) {
+                    entry.think.start(entry.rspan);
                     entry.has_think = true;
                     entry.was_in_think = entry.think.inside();
                 }
@@ -3296,7 +3299,7 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                 entry.fence_seen = 0;
                 if (entry.has_think) {
                     entry.think = ReasoningCount{};
-                    entry.think.start(rspan);
+                    entry.think.start(entry.rspan);
                     entry.was_in_think = entry.think.inside();
                 }
             }
@@ -3304,7 +3307,7 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                 const int32_t tok = r->output[entry.fence_seen];
                 if (entry.has_think) {
                     const bool prev_in = entry.was_in_think;
-                    entry.think.push(rspan, tok);
+                    entry.think.push(entry.rspan, tok);
                     const bool now_in = entry.think.inside();
                     entry.was_in_think = now_in;
                     if (prev_in && !now_in) {
@@ -3370,7 +3373,7 @@ void Engine::stage_multilingual_guard_rows(const StepPlan& plan, const StepOut& 
                     bool reset_on_close = false;
                     if (entry.has_think) {
                         const bool prev_in = in_think[j];
-                        think_row[j].push(rspan, dtok);
+                        think_row[j].push(entry.rspan, dtok);
                         const bool now_in = think_row[j].inside();
                         in_think[j] = now_in;
                         if (prev_in && !now_in) {
@@ -3736,9 +3739,10 @@ void Engine::multilingual_guard_commit_step(const StepPlan& plan, const StepOut&
             if (ms.n_pos <= 1) continue; /* n_pos == 1 already committed in-place on GPU! */
 
             const int32_t acc = (i < so.accepted.size()) ? std::max<int32_t>(0, so.accepted[i]) : 0;
-            const int32_t* path = (!so.path.empty() && ms.is_tree)
-                                      ? so.path.data() + i * RAD_SCHED_MAX_SPEC
-                                      : nullptr;
+            const int32_t* path =
+                (ms.is_tree && (i + 1) * (size_t)RAD_SCHED_MAX_SPEC <= so.path.size())
+                    ? so.path.data() + i * RAD_SCHED_MAX_SPEC
+                    : nullptr;
             int32_t last_ridx = 0;
             int32_t n_comm = 1;
             for (int32_t j = 0; j < acc && n_comm < ms.n_pos; ++j) {
@@ -3768,9 +3772,10 @@ void Engine::multilingual_guard_commit_step(const StepPlan& plan, const StepOut&
         if (it == mguard_states_.end()) continue;
 
         const int32_t acc = (i < so.accepted.size()) ? std::max<int32_t>(0, so.accepted[i]) : 0;
-        const int32_t* path = (!so.path.empty() && ms.is_tree)
-                                  ? so.path.data() + i * RAD_SCHED_MAX_SPEC
-                                  : nullptr;
+        const int32_t* path =
+            (ms.is_tree && (i + 1) * (size_t)RAD_SCHED_MAX_SPEC <= so.path.size())
+                ? so.path.data() + i * RAD_SCHED_MAX_SPEC
+                : nullptr;
 
         /* Committed rows in chronological order: root row 0, then each accepted draft's row. */
         int32_t committed_ridx[RAD_SCHED_MAX_SPEC + 1];

@@ -227,6 +227,8 @@ int Engine::step_state_init() {
     mguard_gpu_step_issued_ = false;
     mguard_slot_exhaust_warned_ = false;
     mguard_gpu_seq_cap_ = 0;
+    mguard_states_.clear();
+    mguard_step_seqs_.clear();
     mguard_free_slots_.clear();
     mguard_pending_commits_.clear();
     mguard_row_desc_host_.clear();
@@ -266,6 +268,7 @@ int Engine::step_state_init() {
                 if (rad_dev_set(rk->device) < 0) {
                     RAD_ERR("multilingual guard: rank %d could not bind device %d",
                             rk->index, rk->device);
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                     return RAD_E_DEVICE;
                 }
                 const int up_st = rk->sampler.upload_mguard_tables(&rk->ctx, mguard_, mguard_cfg_);
@@ -327,7 +330,26 @@ int Engine::step_state_init() {
                 rk->mguard_cand_vals.reserve(n_rows_cap * k_cap);
                 rk->mguard_bias_pairs.reserve(n_rows_cap * k_cap * 2);
                 rk->mguard_bias_vals.reserve(n_rows_cap * k_cap);
+                /* Preallocate per-rank pinned RMW buffer at startup to avoid hot-path allocation
+                 * or asymmetric TP OOM mid-step. */
+                if (rad_dev_set(rk->device) < 0) {
+                    RAD_ERR("multilingual guard: rank %d could not bind device %d",
+                            rk->index, rk->device);
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return RAD_E_DEVICE;
+                }
+                const int64_t rmw_cap = std::max<int64_t>((int64_t)(n_rows_cap * k_cap), 64);
+                rk->mguard_rmw_h = static_cast<float*>(
+                    rad_dev_alloc(rmw_cap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+                if (!rk->mguard_rmw_h) {
+                    RAD_ERR("multilingual guard: rank %d could not pin %s for logits RMW",
+                            rk->index, humanb(rmw_cap * (int64_t)sizeof(float)).c_str());
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    return RAD_E_NOMEM;
+                }
+                rk->mguard_rmw_cap = rmw_cap;
             }
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
             RAD_INFO("multilingual guard: using CPU fallback path (%s)",
                      !want_gpu ? "RADIANCE_MLGUARD_GPU=0" : "GPU guard op unavailable on backend");
         }
@@ -353,6 +375,10 @@ void Engine::step_state_fini() {
             rk->mguard_rmw_cap = 0;
         }
     }
+    mguard_states_.clear();
+    mguard_step_seqs_.clear();
+    mguard_free_slots_.clear();
+    mguard_pending_commits_.clear();
     if (slots_host_) rad_dev_free(slots_host_, RAD_MEM_HOST_PINNED);
     slots_host_ = nullptr;
     if (couple_draw_stage_) rad_dev_free(couple_draw_stage_, RAD_MEM_HOST_PINNED);

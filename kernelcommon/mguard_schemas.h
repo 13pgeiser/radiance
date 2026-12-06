@@ -5,6 +5,10 @@
  */
 #pragma once
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include "rad_op_schemas.h"
 
 static const RadParamSpec kMguardSp_mguard_gate[] = {

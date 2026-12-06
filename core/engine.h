@@ -1291,6 +1291,7 @@ private:
         MultilingualGuardState state{};
         MguardFenceState       fence{};
         ReasoningCount         think{};
+        ReasoningSpan          rspan{};
         size_t                 fence_seen      = 0;
         bool                   fence_init      = false;
         bool                   has_think       = false;
