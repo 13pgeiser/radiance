@@ -1182,7 +1182,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
      * declare only (the direction table never changes); the per-request switch rides the derived
      * mask, not this struct. */
     if (cvec_.loaded() && rank >= 0 && rank < (int) cvec_views_.size() &&
-        cvec_views_[(size_t) rank].dir)
+        (cvec_views_[(size_t) rank].dir || cvec_views_[(size_t) rank].tgate_tbl))
         bc.cvec = &cvec_views_[(size_t) rank];
     return bc;
 }
@@ -1798,6 +1798,11 @@ int Engine::declare() {
          * request that could carry the field. */
         const bool default_on = cfg_.control_vector == "on";
         cvec_default_.store(default_on);
+        if (cvec_.is_cast() || cvec_.has_token_gates()) {
+            cvec_set_cast_mode(&cvec_cast_, true, cvec_.cast_think_after, cvec_.is_cast());
+        } else {
+            cvec_set_cast_mode(&cvec_cast_, false);
+        }
         if (cvec_slots_) {
             const bool filled = cvec_slots_->has(kCvecDefaultSlot);
             RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",
@@ -1822,6 +1827,7 @@ int Engine::declare() {
         }
     } else {
         cvec_default_.store(false);
+        cvec_set_cast_mode(&cvec_cast_, false);
     }
 
     /* --expert-profile, read before the declare: the planner ranks residency by it, and a plugin

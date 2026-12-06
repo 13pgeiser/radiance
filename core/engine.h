@@ -30,6 +30,7 @@
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
+#include "sched/derive.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
@@ -785,6 +786,14 @@ private:
     int64_t              score_embd_ = 0;
     int  stage_scored_rows(const StepPlan& plan, const StepOut& so, std::vector<uint64_t>& cancel);
     int  issue_scored_rows(Rank& r);
+    /* Zero-KV `</think>` sampler logit-bias exit (disabled unless configured in cvec JSON). */
+    struct ThinkExitRow {
+        int32_t row   = 0;
+        int32_t tok   = -1;
+        float   boost = 0.0f;
+    };
+    void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_think_exit_rows(Rank& r);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -1225,6 +1234,9 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    CvecCastState                  cvec_cast_;
+    std::vector<ThinkExitRow>      think_exit_rows_;
+    int32_t                        think_exit_default_tok_ = -1;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;

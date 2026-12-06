@@ -1326,6 +1326,8 @@ void Engine::rank_loop(int index) {
                 if (bst >= 0) {
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                    if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
+                        s = issue_think_exit_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
@@ -1552,6 +1554,7 @@ int Engine::step_loop() {
         }
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
+        stage_think_exit_rows(plan, so);
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -1816,6 +1819,43 @@ int Engine::step_loop() {
 
         /* Buffer probe after the trunk step; drafters dump after their own passes. */
         dump_buffers(ranks_[0]->ctx, b->step);
+
+        if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route) {
+            auto routed = cvec_take_cast_route_slots(&cvec_cast_, b->step);
+            if (!routed.empty()) {
+                const int64_t ms = cvec_views_[0].cast_max_slots;
+                std::vector<int32_t> h_routes((size_t)ms, -99);
+                std::vector<float> h_trace;
+                bool has_trace = false;
+                if (cvec_views_[0].cast_route_trace) {
+                    h_trace.assign((size_t)(ms * 6), 0.0f);
+                    has_trace = rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
+                                                 ms * 6 * 4, ranks_[0]->ctx.stream()) >= 0;
+                }
+                if (rad_memcpy_async(h_routes.data(), cvec_views_[0].cast_seq_route, ms * 4,
+                                     ranks_[0]->ctx.stream()) >= 0 &&
+                    rad_stream_sync(ranks_[0]->ctx.stream()) >= 0) {
+                    for (int32_t sl : routed) {
+                        const int32_t rt = (sl >= 0 && sl < ms) ? h_routes[(size_t)sl] : -99;
+                        const char* rname = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
+                                                ? cvec_.cast_route_names[(size_t)rt].c_str()
+                                                : (rt == -1 ? "abstained" : "?");
+                        if (has_trace && sl >= 0 && sl < ms) {
+                            const float* tr = &h_trace[(size_t)sl * 6];
+                            fprintf(stderr,
+                                    "[CAST] latched slot=%d -> route=%d (%s) step=%d "
+                                    "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d\n",
+                                    (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
+                                    (int)tr[5]);
+                        } else {
+                            fprintf(stderr, "[CAST] latched slot=%d -> route=%d (%s) step=%d\n",
+                                    (int)sl, (int)rt, rname, b->step);
+                        }
+                        fflush(stderr);
+                    }
+                }
+            }
+        }
 
         /* --profile-ops also prints during the run. Counters are cumulative, so each dump covers
          * the run so far. Every 32 steps by default (RADIANCE_PROFILE_EVERY): per-op timing
@@ -2443,6 +2483,107 @@ int Engine::issue_scored_rows(Rank& r) {
         RAD_TRY(rad_memcpy_async(r.score_host + (int64_t)k * width,
                                  logits + (int64_t)score_rows_[k].first * width * 4,
                                  width * 4, r.ctx.stream()));
+    return RAD_OK;
+}
+
+/* Zero-KV `</think>` sampler logit-bias exit: computes per-row boosts from strictly committed
+ * tokens while ranks are parked. Disabled by default -> immediate return with zero overhead. */
+void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
+    think_exit_rows_.clear();
+    if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
+
+    auto prompt_closed = [](const Request* r) -> bool {
+        if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
+        const int32_t close_tok = r->sp.reasoning.close;
+        const size_t n = r->prompt.size();
+        const size_t start = n > 16 ? n - 16 : 0;
+        for (size_t i = start; i < n; ++i)
+            if (r->prompt[i] == close_tok) return true;
+        return false;
+    };
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || !r->sp.use_control_vector || !r->sp.reasoning.known() || prompt_closed(r)) continue;
+
+        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(cfg_.reasoning_effort);
+        if (!cfg.enabled) continue;
+
+        const int32_t close_tok = (cfg.think_close_token >= 0)
+                                      ? cfg.think_close_token
+                                      : (r->sp.reasoning.close >= 0 ? r->sp.reasoning.close
+                                                                    : think_exit_default_tok_);
+        if (close_tok < 0 || close_tok >= meta_.n_vocab) continue;
+
+        ReasoningCount base_rc;
+        base_rc.start(r->sp.reasoning);
+        for (size_t oi = 0; oi < r->output.size(); ++oi) {
+            base_rc.push(r->sp.reasoning, r->output[oi]);
+            if (base_rc.st == ReasoningCount::Done) break;
+        }
+        if (base_rc.st == ReasoningCount::Done) continue;
+
+        const int32_t n_rows = e.is_prefill ? 1 : (1 + e.n_spec);
+        for (int32_t k = 0; k < n_rows; ++k) {
+            ReasoningCount cur = base_rc;
+            int64_t draft_depth = 0;
+            if (!e.is_prefill && k > 0 && e.draft && (k - 1) < e.n_draft) {
+                for (int32_t d = 0; d < k && d < e.n_draft; ++d) {
+                    cur.push(r->sp.reasoning, e.draft[(size_t) d]);
+                    ++draft_depth;
+                    if (cur.st == ReasoningCount::Done) break;
+                }
+            }
+            const bool in_think = (cur.st == ReasoningCount::Think) ||
+                                  (cur.st == ReasoningCount::Lead && r->output.empty() && k == 0 &&
+                                   r->sp.reasoning.starts_open);
+            if (!in_think) continue;
+            const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
+            const int64_t t_gen   = (int64_t) r->output.size() + draft_depth;
+            const float boost = cast_think_exit_boost(cfg, true, t_think, 0.0f, 1.0f,
+                                                      t_gen, (int64_t) r->max_tokens);
+            if (boost > 0.0f)
+                think_exit_rows_.push_back(ThinkExitRow{ so.first_row[i] + k, close_tok, boost });
+        }
+    }
+}
+
+int Engine::issue_think_exit_rows(Rank& r) {
+    if (think_exit_rows_.empty()) return RAD_OK;
+    const SamplerConfig& scfg = r.sampler.config();
+    const int64_t width = scfg.n_vocab_local;
+    const int64_t voff  = scfg.vocab_off;
+    char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
+    if (!logits || width <= 0) return RAD_E_STATE;
+
+    std::vector<size_t> active;
+    active.reserve(think_exit_rows_.size());
+    for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
+        const int64_t tok = think_exit_rows_[i].tok;
+        if (tok >= voff && tok < voff + width && think_exit_rows_[i].boost > 0.0f)
+            active.push_back(i);
+    }
+    if (active.empty()) return RAD_OK;
+
+    const RadStream st = r.ctx.stream();
+    std::vector<float> vals(active.size(), 0.0f);
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
+                                 sizeof(float), st));
+    }
+    RAD_TRY(rad_stream_sync(st));
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        if (!std::isfinite(vals[j])) continue;
+        vals[j] += tr.boost;
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
+                                 sizeof(float), st));
+    }
     return RAD_OK;
 }
 
@@ -3468,8 +3609,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         img_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
+    } else {
     RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    sched_.set_cvec_cast(&cvec_cast_);
+    }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
@@ -4910,6 +5053,82 @@ std::string Engine::cvec_json() const {
             }
         }
         o["mode"]    = control_vector_mode_name(mode);
+        auto steer_mode_name = [](int32_t m) -> const char* {
+            switch (m) {
+                case RAD_STEER_NORM_PRESERVING:   return "norm_preserving";
+                case RAD_STEER_CLAMPED_NORM_PROJ:
+                case RAD_STEER_CLAMPED_NORM_COS:  return "clamped_norm_preserving";
+                case RAD_STEER_GEODESIC_COS:      return "geodesic_cosine_clamp";
+                default:                          return "additive";
+            }
+        };
+        if (cvec_.is_cast()) {
+            Json cj;
+            cj["router_layer"] = cvec_.cast_router_layer;
+            cj["n_routes"]     = cvec_.cast_n_routes;
+            cj["n_experts"]    = cvec_.cast_n_experts;
+            cj["think_after"]  = cvec_.cast_think_after;
+            cj["min_margin"]   = cvec_.cast_min_margin;
+            cj["ood_rank"]     = cvec_.cast_ood_rank;
+            cj["ood_max_dist"] = cvec_.cast_ood_max_dist;
+            cj["ood_whiten_mode"] = cvec_.cast_ood_whiten_mode == 2 ? "diag_mahalanobis"
+                                  : cvec_.cast_ood_whiten_mode == 1 ? "diag_inv_std"
+                                                                    : "none";
+            if (!cvec_.cast_expert_mode.empty()) {
+                Json em = Json::array();
+                for (int32_t m : cvec_.cast_expert_mode) em.push_back(steer_mode_name(m));
+                cj["expert_inject_mode"] = std::move(em);
+            }
+            o["cast"] = std::move(cj);
+        }
+        if (cvec_.has_token_gates()) {
+            Json tg;
+            tg["gate_layer"]  = cvec_.tgate_gate_layer;
+            tg["layer_range"] = Json::array({ cvec_.tgate_first, cvec_.tgate_last });
+            tg["n_gates"]     = cvec_.tgate_n_gates;
+            tg["scale"]       = cvec_.tgate_scale;
+            tg["gate_names"]  = cvec_.tgate_names;
+            tg["has_pid"]     = cvec_.tgate_has_pid != 0;
+            Json gs = Json::array();
+            for (int64_t g = 0; g < cvec_.tgate_n_gates; ++g) {
+                Json gj;
+                gj["name"] = (size_t) g < cvec_.tgate_names.size() ? cvec_.tgate_names[(size_t) g] : "";
+                gj["gate_layer"] = (size_t) g < cvec_.tgate_gate_layers.size()
+                                       ? cvec_.tgate_gate_layers[(size_t) g]
+                                       : cvec_.tgate_gate_layer;
+                const int32_t gf = (size_t) g < cvec_.tgate_gate_first.size()
+                                       ? cvec_.tgate_gate_first[(size_t) g] : cvec_.tgate_first;
+                const int32_t gl = (size_t) g < cvec_.tgate_gate_last.size()
+                                       ? cvec_.tgate_gate_last[(size_t) g] : cvec_.tgate_last;
+                gj["layer_range"] = Json::array({ gf, gl });
+                const int32_t sm = (size_t) g < cvec_.tgate_steer_mode.size()
+                                       ? cvec_.tgate_steer_mode[(size_t) g] : RAD_STEER_ADDITIVE;
+                gj["inject_mode"] = steer_mode_name(sm);
+                if (cvec_.tgate_has_pid != 0 && (size_t) (g * 5 + 4) < cvec_.tgate_pid_cfg.size()) {
+                    gj["pid"] = {
+                        {"kp", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 0)]},
+                        {"ki", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 1)]},
+                        {"kd", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 2)]},
+                        {"gamma", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 3)]},
+                        {"i_max", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 4)]}
+                    };
+                }
+                gs.push_back(std::move(gj));
+            }
+            tg["gates"] = std::move(gs);
+            o["token_gates"] = std::move(tg);
+        }
+        if (cvec_.has_think_exit()) {
+            Json te;
+            te["enabled"]               = cvec_.cast_think_exit.enabled;
+            te["min_think_tokens"]      = cvec_.cast_think_exit.min_think_tokens;
+            te["max_think_tokens"]      = cvec_.cast_think_exit.max_think_tokens;
+            te["reserve_output_tokens"] = cvec_.cast_think_exit.reserve_output_tokens;
+            te["ramp_tokens"]           = cvec_.cast_think_exit.ramp_tokens;
+            te["bias_start"]            = cvec_.cast_think_exit.bias_start;
+            te["bias_max"]              = cvec_.cast_think_exit.bias_max;
+            o["think_exit"] = std::move(te);
+        }
     }
     return o.dump();
 }

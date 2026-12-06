@@ -42,12 +42,14 @@ struct Slab {
         BT    = USED + kGroups * kSeq,          /* [kGroups][kSeq][kPitch] */
         FIRST = BT + kGroups * kSeq * kPitch,   /* [kGroups][kSeq] */
         PAR   = FIRST + kGroups * kSeq,         /* [kTok] spec_parent, when a test stages trees */
-        END   = PAR + kTok
+        CVEC_INIT = PAR + kTok,                 /* [kSeq] AdvCvecInit */
+        END   = CVEC_INIT + ((int)sizeof(AdvCvecInit) / 4) * kSeq
     };
     alignas(16) int32_t w[END] = {};
     StepSlot st[kSeq];
     int32_t  src[3 * kTok] = {};
     int32_t  eog[8] = {};
+    int32_t  proj_on[kTok] = {};
     AdvanceArgs a;
 
     /* `n_groups` groups: group 0 paged with `block` tokens a block, group 1 (when present) a
@@ -105,6 +107,14 @@ struct Slab {
         for (int32_t t : ids) eog[n++] = t;
         std::sort(eog, eog + n);
         a.n_eog = n;
+    }
+    void enable_cvec() {
+        a.cvec_init_off = (int64_t)CVEC_INIT * 4;
+        a.proj_on = proj_on;
+    }
+    void set_cvec_init(int i, const AdvCvecInit& init) {
+        std::memcpy(reinterpret_cast<char*>(w) + CVEC_INIT * 4 + i * (int)sizeof(AdvCvecInit),
+                    &init, sizeof(AdvCvecInit));
     }
     void run() { for (int i = 0; i < a.n_seq; ++i) adv_row(a, i); }
 };
@@ -944,5 +954,179 @@ TEST(the_compaction_moves_the_accepted_path_in_paged_conv_and_anchor_pools) {
             }
         }
 }
+
+TEST(adv_cvec_phase_and_reset_exact_across_issue_ahead_and_tree_verify) {
+    constexpr int32_t kOpen = 100, kClose = 101;
+    auto flag = [](int32_t slot, int32_t reset, int32_t phase) -> int32_t {
+        return (1 << 20) | ((slot & 0xFFF) << 8) | reset | phase;
+    };
+
+    /* 1. Case 1A: Prefill -> first decode (0x10 reset at pos == prompt_len) -> acc=0 near think_after=24. */
+    StepSlot slot0{};
+    {
+        Slab acc(ADV_ACCEPT);
+        acc.enable_cvec();
+        AdvCvecInit ci{};
+        ci.active = 1; ci.is_prefill = 1; ci.slot = 3; ci.prompt_len = 20;
+        ci.think_after = 24; ci.open = kOpen; ci.close = kClose; ci.known = 1;
+        ci.rc_st = 1; /* starts_open = true -> Think */
+        ci.rc_body = 0;
+        acc.set_cvec_init(0, ci);
+        acc.row(0, /*dev=*/false, /*k=*/0, /*n=*/20, /*ctx=*/0, /*card=*/0, /*rtok=*/19, /*rout=*/0, /*aux=*/0);
+        acc.w[Slab::TOK + 19] = 999;
+        acc.src[0] = 500; /* first generated token */
+        acc.run();
+        slot0 = acc.st[0];
+        CHECK_EQ(slot0.ctx, 20);
+        CHECK_EQ(slot0.cvec_active, 1);
+        CHECK_EQ(slot0.cvec_rc_st, 1);
+        CHECK_EQ(slot0.cvec_rc_body, 0); /* prefill did NOT push tok[19] */
+    }
+    /* First decode issued ahead: pos=20 gets 0x10 reset, pos=21 gets 0. */
+    {
+        Slab tr(ADV_TRUNK);
+        tr.enable_cvec();
+        tr.st[0] = slot0;
+        tr.st[0].tok[1] = 501;
+        tr.st[0].ntree = 0;
+        tr.row(0, /*dev=*/true, /*k=*/0, /*n=*/2, /*ctx=*/22, /*card=*/0, /*rtok=*/0, /*rout=*/-1, /*aux=*/0);
+        tr.run();
+        CHECK_EQ(tr.proj_on[0], flag(3, 0x10, 2));
+        CHECK_EQ(tr.proj_on[1], flag(3, 0,    2));
+    }
+    /* Advance to body=19 at ctx=39, then run a 6-row verify where acc=0 (drafts rejected). */
+    {
+        Slab acc(ADV_ACCEPT);
+        acc.enable_cvec();
+        acc.st[0] = slot0;
+        acc.st[0].cvec_rc_body = 19;
+        acc.row(0, /*dev=*/true, /*k=*/0, /*n=*/6, /*ctx=*/39, /*card=*/0, /*rtok=*/0, /*rout=*/0, /*aux=*/5);
+        for (int j = 0; j < 6; ++j) acc.w[Slab::TOK + j] = 200 + j;
+        acc.src[0] = 301; /* mismatch -> acc=0 */
+        acc.run();
+        slot0 = acc.st[0];
+        CHECK_EQ(slot0.ctx, 40);
+        CHECK_EQ(slot0.cvec_rc_st, 1);
+        CHECK_EQ(slot0.cvec_rc_body, 20); /* only tok[0]=200 committed, NOT rejected 201..205 */
+        CHECK_EQ(slot0.tok[0], 301);
+    }
+    /* Next ADV_TRUNK verifies 6 rows at pos=40..45 (body becomes 21..26): 40..42 -> phase=2, 43..45 -> phase=3. */
+    {
+        Slab tr(ADV_TRUNK);
+        tr.enable_cvec();
+        tr.st[0] = slot0;
+        for (int j = 1; j < 6; ++j) tr.st[0].tok[j] = 400 + j;
+        tr.st[0].ntree = 0;
+        tr.row(0, /*dev=*/true, /*k=*/0, /*n=*/6, /*ctx=*/46, /*card=*/0, /*rtok=*/0, /*rout=*/-1, /*aux=*/0);
+        tr.run();
+        CHECK_EQ(tr.proj_on[0], flag(3, 0, 2)); /* pos=40, body=21 < 24 */
+        CHECK_EQ(tr.proj_on[1], flag(3, 0, 2)); /* pos=41, body=22 < 24 */
+        CHECK_EQ(tr.proj_on[2], flag(3, 0, 2)); /* pos=42, body=23 < 24 */
+        CHECK_EQ(tr.proj_on[3], flag(3, 0, 3)); /* pos=43, body=24 >= 24 */
+        CHECK_EQ(tr.proj_on[4], flag(3, 0, 3)); /* pos=44, body=25 >= 24 */
+        CHECK_EQ(tr.proj_on[5], flag(3, 0, 3)); /* pos=45, body=26 >= 24 */
+    }
+
+    /* 2. Case 1B: </think> sampled freshly as y[acc] -> next ADV_TRUNK immediately writes phase=4 (0 lag). */
+    {
+        Slab acc(ADV_ACCEPT);
+        acc.enable_cvec();
+        acc.st[0] = slot0;
+        acc.row(0, /*dev=*/true, /*k=*/0, /*n=*/3, /*ctx=*/40, /*card=*/0, /*rtok=*/0, /*rout=*/0, /*aux=*/2);
+        acc.w[Slab::TOK + 0] = 301;
+        acc.w[Slab::TOK + 1] = 401;
+        acc.w[Slab::TOK + 2] = 402;
+        acc.src[0] = 401;    /* draft 0 accepted */
+        acc.src[1] = kClose; /* fresh target sample y[1] == </think> */
+        acc.run();
+        CHECK_EQ(acc.st[0].cvec_rc_st, 1); /* still Think before tok[0]=kClose is embedded */
+        CHECK_EQ(acc.st[0].tok[0], kClose);
+
+        Slab tr(ADV_TRUNK);
+        tr.enable_cvec();
+        tr.st[0] = acc.st[0];
+        tr.st[0].tok[1] = 601;
+        tr.st[0].ntree = 0;
+        tr.row(0, /*dev=*/true, /*k=*/0, /*n=*/2, /*ctx=*/44, /*card=*/0, /*rtok=*/0, /*rout=*/-1, /*aux=*/0);
+        tr.run();
+        CHECK_EQ(tr.proj_on[0], flag(3, 0, 4));
+        CHECK_EQ(tr.proj_on[1], flag(3, 0, 4));
+    }
+
+    /* 3. Case 1B-draft: Tree verify with two sibling branches (branch 1 closes </think>, branch 2 stays Think). */
+    {
+        Slab tr(ADV_TRUNK);
+        tr.enable_cvec();
+        tr.a.parent_off = Slab::PAR * 4;
+        tr.st[0] = slot0; /* Think, body=20 */
+        tr.st[0].tok[0] = 700;
+        tr.st[0].tok[1] = kClose; /* node 1: parent 0 (closes) */
+        tr.st[0].tok[2] = 702;    /* node 2: parent 0 (stays Think) */
+        tr.st[0].tok[3] = 703;    /* node 3: parent 1 (child of kClose -> OUTPUT) */
+        tr.st[0].tok[4] = 704;    /* node 4: parent 2 (child of 702 -> THINK_EARLY) */
+        tr.st[0].par[0] = 0; tr.st[0].par[1] = 0; tr.st[0].par[2] = 1; tr.st[0].par[3] = 2;
+        tr.st[0].ntree = 4;
+        tr.row(0, /*dev=*/true, /*k=*/0, /*n=*/5, /*ctx=*/45, /*card=*/0, /*rtok=*/0, /*rout=*/-1, /*aux=*/0);
+        tr.run();
+        CHECK_EQ(tr.proj_on[0], flag(3, 0, 2));
+        CHECK_EQ(tr.proj_on[1], flag(3, 0, 4));
+        CHECK_EQ(tr.proj_on[2], flag(3, 0, 2));
+        CHECK_EQ(tr.proj_on[3], flag(3, 0, 4));
+        CHECK_EQ(tr.proj_on[4], flag(3, 0, 2));
+
+        /* ADV_ACCEPT picking branch 1 -> Done; picking branch 2 -> Think. */
+        Slab a1(ADV_ACCEPT);
+        a1.enable_cvec();
+        a1.a.parent_off = Slab::PAR * 4;
+        a1.st[0] = tr.st[0];
+        a1.row(0, /*dev=*/true, /*k=*/0, /*n=*/5, /*ctx=*/40, /*card=*/0, /*rtok=*/0, /*rout=*/0, /*aux=*/4);
+        for (int j = 0; j < 5; ++j) {
+            a1.w[Slab::TOK + j] = tr.st[0].tok[j];
+            a1.w[Slab::PAR + j] = (j == 0) ? -1 : tr.st[0].par[j - 1];
+        }
+        a1.src[0] = kClose; a1.src[1] = 999; /* accepts node 1 (kClose) */
+        a1.run();
+        CHECK_EQ(a1.st[0].cvec_rc_st, 2); /* Done */
+
+        Slab a2(ADV_ACCEPT);
+        a2.enable_cvec();
+        a2.a.parent_off = Slab::PAR * 4;
+        a2.st[0] = tr.st[0];
+        a2.row(0, /*dev=*/true, /*k=*/0, /*n=*/5, /*ctx=*/40, /*card=*/0, /*rtok=*/0, /*rout=*/0, /*aux=*/4);
+        for (int j = 0; j < 5; ++j) {
+            a2.w[Slab::TOK + j] = tr.st[0].tok[j];
+            a2.w[Slab::PAR + j] = (j == 0) ? -1 : tr.st[0].par[j - 1];
+        }
+        a2.src[0] = 702; a2.src[2] = 999; /* accepts node 2 (702) */
+        a2.run();
+        CHECK_EQ(a2.st[0].cvec_rc_st, 1); /* Think */
+        CHECK_EQ(a2.st[0].cvec_rc_body, 22);
+    }
+
+    /* 4. Stock slot isolation: reused slot with init.active == 0 clears cvec_active & zeros proj_on. */
+    {
+        Slab acc(ADV_ACCEPT);
+        acc.enable_cvec();
+        acc.st[0] = slot0; /* previously cvec_active=1 */
+        AdvCvecInit stock{}; /* active=0 */
+        acc.set_cvec_init(0, stock);
+        acc.row(0, /*dev=*/false, /*k=*/0, /*n=*/10, /*ctx=*/0, /*card=*/0, /*rtok=*/9, /*rout=*/0, /*aux=*/0);
+        acc.src[0] = 888;
+        acc.run();
+        CHECK_EQ(acc.st[0].cvec_active, 0);
+
+        Slab tr(ADV_TRUNK);
+        tr.enable_cvec();
+        tr.st[0] = acc.st[0];
+        tr.st[0].ntree = 0;
+        tr.proj_on[0] = 12345;
+        tr.proj_on[1] = 12345;
+        tr.row(0, /*dev=*/true, /*k=*/0, /*n=*/2, /*ctx=*/12, /*card=*/0, /*rtok=*/0, /*rout=*/-1, /*aux=*/0);
+        tr.run();
+        CHECK_EQ(tr.proj_on[0], 0);
+        CHECK_EQ(tr.proj_on[1], 0);
+    }
+}
+
 
 RAD_TEST_MAIN()

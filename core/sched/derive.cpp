@@ -4,6 +4,9 @@
 
 #include "rad_core.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -93,7 +96,228 @@ static int d_state_chunk_seq(const DeriveInput& in, int32_t* out, int64_t cap, i
  *
  * All zeros is the ordinary model, byte for byte: the op skips a zero row without writing, so a
  * request that did not ask for the vector computes what it computes with no vector loaded. */
+void cvec_set_cast_mode(CvecCastState* st, bool enabled, int64_t think_after, bool has_router) {
+    if (!st) return;
+    st->enabled     = enabled;
+    st->think_after = std::max<int64_t>(0, think_after);
+    st->has_router  = has_router;
+    st->route_slots.clear();
+}
+
+std::vector<int32_t> cvec_take_cast_route_slots(CvecCastState* st, int32_t step) {
+    std::vector<int32_t> out;
+    if (!st) return out;
+    auto push_unique = [&](int32_t slot) {
+        if (std::find(out.begin(), out.end(), slot) == out.end()) out.push_back(slot);
+    };
+    if (step < 0) {
+        for (const auto& e : st->route_slots) push_unique(e.slot);
+        st->route_slots.clear();
+        return out;
+    }
+    std::vector<CvecCastState::RouteSlotEntry> kept;
+    for (const auto& e : st->route_slots) {
+        if (e.step == step) push_unique(e.slot);
+        else kept.push_back(e);
+    }
+    st->route_slots.swap(kept);
+    return out;
+}
+
+CvecGate cvec_gate_from_env(const CvecCastState* st) {
+    static const CvecGate env_g = []() {
+        CvecGate out;
+        if (const char* e = std::getenv("RADIANCE_CVEC_THINK_ONLY"))
+            out.think_only = *e && std::strcmp(e, "0") != 0;
+        if (const char* e = std::getenv("RADIANCE_CVEC_OUTPUT_ONLY"))
+            out.output_only = *e && std::strcmp(e, "0") != 0;
+        if (const char* e = std::getenv("RADIANCE_CVEC_PREFILL_LAST_ONLY"))
+            out.prefill_last_only = *e && std::strcmp(e, "0") != 0;
+        if (const char* e = std::getenv("RADIANCE_CVEC_THINK_AFTER"))
+            if (*e) out.think_after = std::max<int64_t>(0, std::strtoll(e, nullptr, 10));
+        if (const char* e = std::getenv("RADIANCE_CVEC_THINK_RAMP"))
+            if (*e) out.think_ramp = std::max<int64_t>(0, std::strtoll(e, nullptr, 10));
+        return out;
+    }();
+    CvecGate g = env_g;
+    if (st) {
+        g.cast_mode        = st->enabled;
+        g.cast_think_after = std::max<int64_t>(0, st->think_after);
+        g.cast_has_router  = st->has_router;
+    }
+    return g;
+}
+
+static ReasoningCount::State cvec_think_state(const Request* r, int64_t* body_out,
+                                              int64_t max_output_tokens = INT64_MAX) {
+    ReasoningCount rc;
+    rc.start(r->sp.reasoning);
+    const int64_t n = std::min<int64_t>((int64_t) r->output.size(),
+                                        std::max<int64_t>(0, max_output_tokens));
+    for (int64_t i = 0; i < n; ++i) {
+        rc.push(r->sp.reasoning, r->output[(size_t) i]);
+        if (rc.st == ReasoningCount::Done) break;
+    }
+    if (body_out) *body_out = rc.body;
+    return rc.st;
+}
+
+bool cvec_req_active(const Request* r, const CvecGate& g) {
+    if (!r || !r->sp.use_control_vector) return false;
+    if (g.cast_mode) return true;
+    if (g.output_only) {
+        if (!r->sp.reasoning.known()) return true;
+        return cvec_think_state(r, nullptr) == ReasoningCount::Done;
+    }
+    if ((!g.think_only && g.think_after <= 0 && g.think_ramp <= 0) || !r->sp.reasoning.known())
+        return true;
+    int64_t body = 0;
+    const auto st = cvec_think_state(r, &body);
+    if (st == ReasoningCount::Done) return false;
+    if (g.think_after > 0 && body < g.think_after) return false;
+    return true;
+}
+
+bool cvec_token_active(const Request* r, int64_t pos, const CvecGate& g) {
+    if (!r) return false;
+    const int64_t prompt_len = (int64_t) r->prompt.size();
+    if (g.cast_mode) return g.cast_has_router ? (pos >= prompt_len - 1) : (pos >= prompt_len);
+    if (g.output_only && pos < prompt_len) return false;
+    if ((g.think_after > 0 || g.think_ramp > 0) && r->sp.reasoning.known() && pos < prompt_len)
+        return false;
+    if (g.prefill_last_only && pos < prompt_len - 1) return false;
+    return true;
+}
+
+int32_t cvec_row_flag(const Request* r, int64_t pos, const CvecGate& g) {
+    if (!cvec_token_active(r, pos, g)) return 0;
+    if (g.cast_mode) {
+        const int64_t prompt_len = (int64_t) r->prompt.size();
+        if (pos == prompt_len - 1) return g.cast_has_router ? 1 : 0;
+        if (!r->sp.reasoning.known()) return 4;
+        int64_t body = 0;
+        const int64_t max_out = std::max<int64_t>(0, pos - prompt_len + 1);
+        if (cvec_think_state(r, &body, max_out) == ReasoningCount::Done) return 4;
+        const int64_t committed_last = prompt_len + (int64_t) r->output.size() - 1;
+        const int64_t extra = std::max<int64_t>(0, pos - committed_last);
+        return ((body + extra) < g.cast_think_after) ? 2 : 3;
+    }
+    if (g.output_only || g.think_ramp <= 0 || !r->sp.reasoning.known()) return 1;
+    int64_t body = 0;
+    const int64_t prompt_len = (int64_t) r->prompt.size();
+    const int64_t max_out = std::max<int64_t>(0, pos - prompt_len + 1);
+    if (cvec_think_state(r, &body, max_out) == ReasoningCount::Done) return 0;
+    const int64_t committed_last = prompt_len + (int64_t) r->output.size() - 1;
+    const int64_t extra = std::max<int64_t>(0, pos - committed_last);
+    const int64_t into = (body + extra) - g.think_after;
+    if (into < 0) return 0;
+    if (into >= g.think_ramp) return 1;
+    const double frac = (double) (into + 1) / (double) (g.think_ramp + 1);
+    const int32_t milli = (int32_t) std::clamp<long long>(std::llround(frac * 10000.0), 1LL, 9999LL);
+    return -milli;
+}
+
+bool cvec_entry_has_active_rows(const StepEntry& e, const CvecGate& g) {
+    if (!e.req || e.n_tokens <= 0 || !cvec_req_active(e.req, g)) return false;
+    const int64_t end_pos = (int64_t) e.ctx_len + (int64_t) e.n_tokens - 1;
+    return cvec_token_active(e.req, end_pos, g);
+}
+
+void cvec_fill_init(const StepEntry& e, const CvecGate& g, AdvCvecInit* out) {
+    static_assert((int)ReasoningCount::Lead == 0 && (int)ReasoningCount::Think == 1 &&
+                  (int)ReasoningCount::Done == 2, "ReasoningCount::State values must match adv_rc_push");
+    *out = AdvCvecInit{};
+    if (!g.cast_mode || !cvec_req_active(e.req, g)) return;
+    const Request* r = e.req;
+    out->active      = 1;
+    out->is_prefill  = e.is_prefill ? 1 : 0;
+    out->slot        = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : 0);
+    out->prompt_len  = (int32_t)r->prompt.size();
+    out->think_after = (int32_t)g.cast_think_after;
+    out->open        = r->sp.reasoning.open;
+    out->close       = r->sp.reasoning.close;
+    out->known       = r->sp.reasoning.known() ? 1 : 0;
+    ReasoningCount rc;
+    rc.start(r->sp.reasoning);
+    const int64_t end_pos = e.is_prefill ? ((int64_t)e.ctx_len + (int64_t)e.n_tokens)
+                                         : (int64_t)e.ctx_len;
+    int64_t upto = std::max<int64_t>(0, end_pos - (int64_t)r->prompt.size());
+    upto = std::min<int64_t>(upto, (int64_t)r->output.size());
+    for (int64_t j = 0; j < upto; ++j) {
+        rc.push(r->sp.reasoning, r->output[(size_t)j]);
+        if (rc.st == ReasoningCount::Done) break;
+    }
+    out->rc_st   = (int32_t)rc.st;
+    out->rc_body = (int32_t)rc.body;
+}
+
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+    const CvecGate g = cvec_gate_from_env(in.cvec_cast);
+    if (g.cast_mode) {
+        if (in.n_tok > cap) return RAD_E_FULL;
+        std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
+        for (int64_t i = 0; i < in.n_seq; ++i) {
+            const StepEntry& e = in.plan->e[(size_t) i];
+            if (!cvec_req_active(e.req, g)) continue;
+            const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
+            const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : 0);
+            const bool host_cast_decode = !e.is_prefill && !e.dev &&
+                                          e.req && e.req->sp.reasoning.known();
+            ReasoningCount rc;
+            int64_t prompt_len = 0;
+            if (host_cast_decode) {
+                prompt_len = (int64_t) e.req->prompt.size();
+                rc.start(e.req->sp.reasoning);
+                const int64_t pre_out = std::min<int64_t>(
+                    (int64_t) e.req->output.size(),
+                    std::max<int64_t>(0, (int64_t) e.ctx_len - prompt_len));
+                for (int64_t j = 0; j < pre_out; ++j) {
+                    rc.push(e.req->sp.reasoning, e.req->output[(size_t) j]);
+                    if (rc.st == ReasoningCount::Done) break;
+                }
+            }
+            for (int64_t k = b; k < end && k < in.n_tok; ++k) {
+                const int64_t pos = (int64_t) e.ctx_len + (k - b);
+                int32_t f = 0;
+                if (host_cast_decode) {
+                    if (!cvec_token_active(e.req, pos, g)) {
+                        f = 0;
+                    } else if (pos == prompt_len - 1) {
+                        f = g.cast_has_router ? 1 : 0;
+                    } else {
+                        const int64_t out_idx = pos - prompt_len;
+                        if (out_idx >= 0 && out_idx < (int64_t) e.req->output.size()) {
+                            rc.push(e.req->sp.reasoning, e.req->output[(size_t) out_idx]);
+                        } else if (out_idx >= (int64_t) e.req->output.size()) {
+                            const int64_t draft_idx = out_idx - (int64_t) e.req->output.size();
+                            if (e.draft && draft_idx >= 0 && draft_idx < e.n_draft) {
+                                rc.push(e.req->sp.reasoning, e.draft[(size_t) draft_idx]);
+                            } else if (rc.st == ReasoningCount::Think) {
+                                ++rc.tokens;
+                                ++rc.body;
+                            }
+                        }
+                        f = (rc.st == ReasoningCount::Done) ? 4
+                          : (rc.body < g.cast_think_after ? 2 : 3);
+                    }
+                } else {
+                    f = cvec_row_flag(e.req, pos, g);
+                }
+                if (f > 0) {
+                    const int32_t reset   = (e.req && pos == (int64_t) e.req->prompt.size()) ? 0x10 : 0;
+                    const int32_t prefill = e.is_prefill ? 0x20 : 0;
+                    out[k] = (1 << 20) | ((slot & 0xFFF) << 8) | prefill | reset | (f & 0xF);
+                    if (g.cast_has_router && f == 1 && in.cvec_cast && in.plan && in.plan->draft_pass == 0)
+                        in.cvec_cast->route_slots.push_back({ in.step, slot });
+                } else {
+                    out[k] = 0;
+                }
+            }
+        }
+        *n_out = in.n_tok;
+        return RAD_OK;
+    }
+
     bool has_second = false;
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];

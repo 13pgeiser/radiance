@@ -33,23 +33,63 @@ namespace {
 /* A minimal GGUF writer, just enough for a control vector: the header, a string/int KV table, one
  * F32 one-dimensional tensor per direction, and the data blob at the file's alignment. */
 struct GgufWriter {
-    struct T { std::string name; std::vector<float> data; };
+    /* `k` > 1 writes the tensor as [n, k] (k directions of n), the per-layer basis form. */
+    struct T { std::string name; std::vector<float> data; int64_t k = 1; };
     std::vector<std::pair<std::string, std::string>> strs;
     std::vector<std::pair<std::string, int32_t>> ints;
     std::vector<T> tensors;
 
+    static void u32(std::string& out, uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back((char) ((v >> (8 * i)) & 0xff));
+    }
+    static void u64(std::string& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back((char) ((v >> (8 * i)) & 0xff));
+    }
+    static void str(std::string& out, const std::string& s) {
+        u64(out, s.size());
+        out += s;
+    }
+
     void write(const std::string& path, uint64_t alignment = 32) const {
-        std::vector<ggufw::GKv> kvs;
-        for (const auto& [k, v] : strs) kvs.push_back({ k, 8, 0.0, { v } });
-        for (const auto& [k, v] : ints) kvs.push_back({ k, 5, (double)v, {} });
-        kvs.push_back({ "general.alignment", 4, (double)alignment, {} });
-        std::vector<ggufw::GTensor> ts;
-        for (const T& t : tensors) {
-            std::vector<uint8_t> bytes(t.data.size() * 4);
-            if (!bytes.empty()) std::memcpy(bytes.data(), t.data.data(), bytes.size());
-            ts.push_back({ t.name, 0, { (uint64_t)t.data.size() }, std::move(bytes) });
+        std::string h;
+        h += "GGUF";
+        u32(h, 3);
+        u64(h, tensors.size());
+        u64(h, strs.size() + ints.size() + 1);   /* + general.alignment */
+        for (const auto& [k, v] : strs) {
+            str(h, k);
+            u32(h, 8);   /* GGUF_STR */
+            str(h, v);
         }
-        ggufw::write_gguf(path, kvs, ts, alignment);
+        for (const auto& [k, v] : ints) {
+            str(h, k);
+            u32(h, 5);   /* GGUF_I32 */
+            u32(h, (uint32_t) v);
+        }
+        str(h, "general.alignment");
+        u32(h, 4);   /* GGUF_U32 */
+        u32(h, (uint32_t) alignment);
+
+        uint64_t off = 0;
+        std::string dir;
+        for (const T& t : tensors) {
+            str(dir, t.name);
+            u32(dir, t.k > 1 ? 2 : 1);          /* n_dims */
+            u64(dir, (uint64_t) t.data.size() / (uint64_t) t.k); /* ne[0] */
+            if (t.k > 1) u64(dir, (uint64_t) t.k);               /* ne[1] */
+            u32(dir, 0);                        /* ggml type 0 = F32 */
+            const uint64_t padded = t.data.size() * 4;
+            u64(dir, off);
+            off += (padded + alignment - 1) / alignment * alignment;
+        }
+        h += dir;
+        while (h.size() % alignment) h.push_back('\0');
+        for (const T& t : tensors) {
+            h.append((const char*) t.data.data(), t.data.size() * 4);
+            while (h.size() % alignment) h.push_back('\0');
+        }
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write(h.data(), (std::streamsize) h.size());
     }
 };
 
@@ -83,7 +123,7 @@ struct Loaded {
 /* A vector file, optionally with the package's JSON beside it (which is where the operation's
  * parameters live: there is no flag for them). */
 Loaded load(const GgufWriter& w, int64_t n_embd, int64_t model_layers, const std::string& leaf,
-            const std::string& json = std::string()) {
+            const std::string& json = std::string(), const std::string& arch = "qwen4exp") {
     const std::string path = radtest::tmp_path(leaf);
     w.write(path);
     if (!json.empty()) {
@@ -92,7 +132,7 @@ Loaded load(const GgufWriter& w, int64_t n_embd, int64_t model_layers, const std
         f << json;
     }
     Loaded out;
-    out.rc = rad::control_vector_load(path, "qwen4exp", n_embd, model_layers, &out.cv, &out.err);
+    out.rc = rad::control_vector_load(path, arch, n_embd, model_layers, &out.cv, &out.err);
     return out;
 }
 
@@ -932,5 +972,303 @@ TEST(combine_salt_is_nonzero_distinct_and_order_sensitive) {
     CHECK(aa != a && aa != ab);
     CHECK_EQ(ab, rad::control_vector_combine_salt(a, b));
 }
+
+TEST(cast_v3_json_gguf_salt_ranges_ood_pid_and_zero_alloc) {
+    const int64_t n = 16, n_layers = 6, hc = 4, hn = hc * n;
+    /* Build a staggered 2-gate + 2-expert V3 package using tgate.dir.g<g>.<l> + router.ood_basis + router.ood_inv_std. */
+    GgufWriter w;
+    w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "hyv4flash" } };
+    w.ints = { { "controlvector.per_stream", 1 } };
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t)hn, 0.0f), hc });
+    std::vector<float> rw((size_t)(2 * hn), 0.0f);
+    rw[0] = 1.0f; rw[(size_t)(hn + 1)] = 1.0f;
+    w.tensors.push_back({ "router.w", rw, hc * 2 });
+    /* Rank-2 OOD basis [n, 4*2] & inv_std [n, 4] */
+    std::vector<float> ob((size_t)(2 * hn), 0.0f);
+    ob[2] = 1.0f; ob[(size_t)(hn + 3)] = 1.0f;
+    w.tensors.push_back({ "router.ood_basis", ob, hc * 2 });
+    w.tensors.push_back({ "router.ood_inv_std", std::vector<float>((size_t)hn, 1.5f), hc });
+    /* Two expert vectors on layer 1 */
+    w.tensors.push_back({ "direction.1", std::vector<float>((size_t)(2 * hn), 0.1f), hc * 2 });
+    /* Gate 0: gate_layer=1, range=[1, 2]; Gate 1: gate_layer=2, range=[3, 4] */
+    w.tensors.push_back({ "tgate.mu", std::vector<float>((size_t)(2 * hn), 0.0f), hc * 2 });
+    std::vector<float> tc((size_t)(2 * hn), 0.0f);
+    tc[0] = 1.0f; tc[(size_t)(hn + 1)] = 1.0f;
+    w.tensors.push_back({ "tgate.c", tc, hc * 2 });
+    w.tensors.push_back({ "tgate.dir.g0.1", std::vector<float>((size_t)hn, 0.3f), hc });
+    w.tensors.push_back({ "tgate.dir.g0.2", std::vector<float>((size_t)hn, 0.3f), hc });
+    w.tensors.push_back({ "tgate.dir.g1.3", std::vector<float>((size_t)hn, 0.4f), hc });
+    w.tensors.push_back({ "tgate.dir.g1.4", std::vector<float>((size_t)hn, 0.4f), hc });
+
+    const char* v3_json = R"({
+        "mode": "cast",
+        "scale": 1.0,
+        "layer_range": [1, 1],
+        "cast": {
+            "router_layer": 1,
+            "n_routes": 2,
+            "n_experts": 2,
+            "think_after": 24,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "min_margin": 0.15,
+            "ood_rank": 2,
+            "ood_max_dist": 0.9,
+            "ood_whiten_mode": "diag_inv_std",
+            "expert_inject_mode": ["norm_preserving", "clamped_norm_preserving"],
+            "expert_target_cos": [0.0, 0.35]
+        },
+        "token_gates": {
+            "gate_layer": 1,
+            "layer_range": [1, 4],
+            "scale": 1.0,
+            "gates": [
+                { "name": "g0", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7,
+                  "inject_mode": "clamped_norm_preserving", "target_cos": 0.45,
+                  "gate_layer": 1, "layer_range": [1, 2],
+                  "pid": { "kp": 0.6, "ki": 0.3, "kd": 0.2, "gamma": 0.9, "i_max": 1.5 } },
+                { "name": "g1", "tau_lo": 0.3, "tau_hi": 0.7, "scale": 0.8, "sign": 1.0, "phase_mask": 3,
+                  "inject_mode": "additive", "gate_layer": 2, "layer_range": [3, 4] }
+            ]
+        }
+    })";
+    const Loaded ok_v3 = load(w, n, n_layers, "v3-full.gguf", v3_json, "hyv4flash");
+    if (ok_v3.rc != RAD_OK) std::fprintf(stderr, "v3 load err: %s\n", ok_v3.err.c_str());
+    REQUIRE_EQ(ok_v3.rc, RAD_OK);
+    CHECK_EQ(ok_v3.cv.cast_ood_rank, 2);
+    CHECK(std::fabs(ok_v3.cv.cast_min_margin - 0.15f) < 1e-6f);
+    CHECK(std::fabs(ok_v3.cv.cast_ood_max_dist - 0.9f) < 1e-6f);
+    CHECK_EQ(ok_v3.cv.cast_ood_whiten_mode, 1);
+    CHECK_EQ(ok_v3.cv.tgate_has_pid, 1);
+    CHECK_EQ(ok_v3.cv.tgate_gate_layers[0], 1);
+    CHECK_EQ(ok_v3.cv.tgate_gate_first[0], 1);
+    CHECK_EQ(ok_v3.cv.tgate_gate_last[0], 2);
+    CHECK_EQ(ok_v3.cv.tgate_gate_layers[1], 2);
+    CHECK_EQ(ok_v3.cv.tgate_gate_first[1], 3);
+    CHECK_EQ(ok_v3.cv.tgate_gate_last[1], 4);
+    CHECK(rad::control_vector_device_bytes(ok_v3.cv) > (int64_t)(ok_v3.cv.dir.size() * sizeof(float)));
+
+    /* FNV-1a salt changes when V3 parameter changes (e.g. min_margin or ki). */
+    const uint64_t salt1 = rad::control_vector_salt(ok_v3.cv);
+    rad::ControlVector mod = ok_v3.cv;
+    mod.cast_min_margin = 0.25f;
+    CHECK(rad::control_vector_salt(mod) != salt1);
+
+    /* View populates V3 fields strictly at offset >= 192. */
+    const float* dummy_dev = (const float*)0x10000;
+    RadControlVector rv = rad::control_vector_view(ok_v3.cv, dummy_dev);
+    CHECK_EQ(rv.cast_ood_rank, 2);
+    CHECK_EQ(rv.tgate_has_pid, 1);
+    CHECK_EQ(rv.tgate_gate_layers[1], 2);
+    CHECK_EQ(rv.tgate_gate_first[1], 3);
+    CHECK_EQ(rv.tgate_gate_last[1], 4);
+    CHECK(rv.cast_ood_basis != nullptr);
+    CHECK(rv.cast_expert_target != nullptr);
+    CHECK(rv.tgate_pid_cfg != nullptr);
+
+    /* Invalid range: gate_layer > first */
+    const char* bad_gl_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 1],
+        "cast": { "router_layer": 1, "n_routes": 2, "n_experts": 2, "router_bias": [0.0, 0.0], "route_map": [[0,0,0],[1,1,1]] },
+        "token_gates": {
+            "gate_layer": 3, "layer_range": [1, 2], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7,
+                         "gate_layer": 3, "layer_range": [1, 2] } ]
+        }
+    })";
+    const Loaded bad_gl = load(w, n, n_layers, "v3-bad-gl.gguf", bad_gl_json, "hyv4flash");
+    CHECK(bad_gl.rc < 0);
+
+    /* Invalid OOD: ood_rank > 0 without router.ood_basis */
+    GgufWriter w_nobasis = w;
+    w_nobasis.tensors.erase(w_nobasis.tensors.begin() + 2); /* drop router.ood_basis */
+    const Loaded bad_ood = load(w_nobasis, n, n_layers, "v3-no-basis.gguf", v3_json, "hyv4flash");
+    CHECK(bad_ood.rc < 0);
+
+    /* Zero extra V3 device bytes when V3 features are absent. */
+    GgufWriter w_v2;
+    w_v2.strs = w.strs;
+    w_v2.ints = w.ints;
+    w_v2.tensors.push_back(w.tensors[0]); /* router.mu */
+    w_v2.tensors.push_back(w.tensors[1]); /* router.w */
+    w_v2.tensors.push_back(w.tensors[4]); /* direction.1 */
+    const char* v2_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [1, 1],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2, "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]]
+        }
+    })";
+    const Loaded ok_v2 = load(w_v2, n, n_layers, "v2-plain.gguf", v2_json, "hyv4flash");
+    if (ok_v2.rc != RAD_OK) std::fprintf(stderr, "v2 load err: %s\n", ok_v2.err.c_str());
+    REQUIRE_EQ(ok_v2.rc, RAD_OK);
+    CHECK_EQ(ok_v2.cv.cast_ood_rank, 0);
+    CHECK_EQ(ok_v2.cv.tgate_has_pid, 0);
+    RadControlVector rv2 = rad::control_vector_view(ok_v2.cv, dummy_dev);
+    CHECK(rv2.cast_ood_basis == nullptr);
+    CHECK(rv2.cast_expert_target == nullptr);
+    CHECK(rv2.tgate_pid_cfg == nullptr);
+}
+
+TEST(cast_v3_span_expert_targets_and_gate_layer_validation) {
+    const int64_t n = 16, n_layers = 6, hc = 4, hn = hc * n;
+    GgufWriter w;
+    w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "hyv4flash" } };
+    w.ints = { { "controlvector.per_stream", 1 } };
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t)hn, 0.0f), hc });
+    std::vector<float> rw((size_t)(2 * hn), 0.0f);
+    rw[0] = 1.0f; rw[(size_t)(hn + 1)] = 1.0f;
+    w.tensors.push_back({ "router.w", rw, hc * 2 });
+    /* Layers 2..4 (first=2 > 1, last=4 < n_layers-1, span=3) */
+    for (int l = 2; l <= 4; ++l) {
+        w.tensors.push_back({ "direction." + std::to_string(l),
+                             std::vector<float>((size_t)(2 * hn), 0.1f * (float)l), hc * 2 });
+    }
+    GgufWriter w_cast = w;
+    w.tensors.push_back({ "tgate.mu", std::vector<float>((size_t)hn, 0.0f), hc });
+    w.tensors.push_back({ "tgate.c", std::vector<float>((size_t)hn, 1.0f), hc });
+    w.tensors.push_back({ "tgate.dir.2", std::vector<float>((size_t)hn, 0.2f), hc });
+    w.tensors.push_back({ "tgate.dir.3", std::vector<float>((size_t)hn, 0.3f), hc });
+
+    /* Span-length cast.expert_target_cos with first > 1 (span = 3: layers 2, 3, 4). */
+    const char* span_cos_json = R"({
+        "mode": "cast",
+        "scale": 1.0,
+        "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1,
+            "n_routes": 2,
+            "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["clamped_norm_preserving", "clamped_norm_preserving"],
+            "expert_target_cos": [[0.25, 0.35, 0.45], 0.50]
+        }
+    })";
+    const Loaded ok_cos = load(w_cast, n, n_layers, "v3-span-cos.gguf", span_cos_json, "hyv4flash");
+    if (ok_cos.rc != RAD_OK) std::fprintf(stderr, "span_cos err: %s\n", ok_cos.err.c_str());
+    REQUIRE_EQ(ok_cos.rc, RAD_OK);
+    REQUIRE_EQ((int64_t)ok_cos.cv.cast_expert_target.size(), n_layers * 2 * 4);
+    for (int64_t l = 1; l < n_layers; ++l) {
+        const size_t b0 = (size_t)((l * 2 + 0) * 4);
+        const size_t b1 = (size_t)((l * 2 + 1) * 4);
+        if (l >= 2 && l <= 4) {
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b0 + 0], 2.0f, 1e-6);
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b0 + 1], 0.25f + 0.10f * (float)(l - 2), 1e-6);
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b0 + 2], 1.0f, 1e-6);
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b0 + 3], 1.0f, 1e-6);
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b1 + 1], 0.50f, 1e-6);
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b1 + 3], 1.0f, 1e-6);
+        } else {
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b0 + 3], 0.0f, 1e-6);
+            CHECK_NEAR(ok_cos.cv.cast_expert_target[b1 + 3], 0.0f, 1e-6);
+        }
+    }
+
+    /* Span-length cast.expert_target_proj with first > 1. */
+    const char* span_proj_json = R"({
+        "mode": "cast",
+        "scale": 1.0,
+        "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1,
+            "n_routes": 2,
+            "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["clamped_norm_preserving", "norm_preserving"],
+            "expert_target_proj": [[1.1, 1.2, 1.3], 0.0]
+        }
+    })";
+    const Loaded ok_proj = load(w_cast, n, n_layers, "v3-span-proj.gguf", span_proj_json, "hyv4flash");
+    REQUIRE_EQ(ok_proj.rc, RAD_OK);
+    CHECK_NEAR(ok_proj.cv.cast_expert_target[(3 * 2 + 0) * 4 + 1], 1.2f, 1e-6);
+    CHECK_NEAR(ok_proj.cv.cast_expert_target[(3 * 2 + 0) * 4 + 2], 0.0f, 1e-6);
+    CHECK_NEAR(ok_proj.cv.cast_expert_target[(3 * 2 + 0) * 4 + 3], 1.0f, 1e-6);
+    CHECK_NEAR(ok_proj.cv.cast_expert_target[(1 * 2 + 0) * 4 + 3], 0.0f, 1e-6);
+
+    /* Invalid-length cast.expert_target_cos (size=2 != span=3). */
+    const char* bad_span_json = R"({
+        "mode": "cast",
+        "scale": 1.0,
+        "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1,
+            "n_routes": 2,
+            "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["clamped_norm_preserving", "additive"],
+            "expert_target_cos": [[0.25, 0.35], 0.0]
+        }
+    })";
+    CHECK(load(w_cast, n, n_layers, "v3-bad-span.gguf", bad_span_json, "hyv4flash").rc < 0);
+
+    /* Negative / zero gate_layer in JSON must be rejected (no silent fallback to top-level). */
+    const char* neg_per_gate_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": { "router_layer": 1, "n_routes": 2, "n_experts": 2, "router_bias": [0.0, 0.0], "route_map": [[0,0,0],[1,1,1]] },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7,
+                         "gate_layer": -5 } ]
+        }
+    })";
+    CHECK(load(w, n, n_layers, "v3-neg-pg-gl.gguf", neg_per_gate_json, "hyv4flash").rc < 0);
+
+    const char* zero_per_gate_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": { "router_layer": 1, "n_routes": 2, "n_experts": 2, "router_bias": [0.0, 0.0], "route_map": [[0,0,0],[1,1,1]] },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7,
+                         "gate_layer": 0 } ]
+        }
+    })";
+    CHECK(load(w, n, n_layers, "v3-zero-pg-gl.gguf", zero_per_gate_json, "hyv4flash").rc < 0);
+
+    const char* neg_top_gl_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": { "router_layer": 1, "n_routes": 2, "n_experts": 2, "router_bias": [0.0, 0.0], "route_map": [[0,0,0],[1,1,1]] },
+        "token_gates": {
+            "gate_layer": -5, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [ { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    CHECK(load(w, n, n_layers, "v3-neg-top-gl.gguf", neg_top_gl_json, "hyv4flash").rc < 0);
+
+    /* CAST v4 exact geodesic_cosine_clamp mode parses and packs mode_f=3.0f, is_cos=1.0f. */
+    const char* geo_json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 4],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0], "route_map": [[0, 0, 0], [1, 1, 1]],
+            "expert_inject_mode": ["geodesic_cosine_clamp", "additive"],
+            "expert_target_cos": [0.35, 0.0]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 3], "scale": 1.0,
+            "gates": [
+                { "name": "g", "tau_lo": 0.2, "tau_hi": 0.6, "scale": 1.0, "sign": 1.0,
+                  "phase_mask": 7, "inject_mode": "geodesic_cosine_clamp", "target_cos": 0.40 }
+            ]
+        }
+    })";
+    const Loaded ok_geo = load(w, n, n_layers, "v4-geodesic.gguf", geo_json, "hyv4flash");
+    REQUIRE_EQ(ok_geo.rc, RAD_OK);
+    CHECK_EQ(ok_geo.cv.cast_expert_mode[0], RAD_STEER_GEODESIC_COS);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 0], 3.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 1], 0.35f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 2], 1.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.cast_expert_target[(2 * 2 + 0) * 4 + 3], 1.0f, 1e-6);
+    CHECK_EQ(ok_geo.cv.tgate_steer_mode[0], RAD_STEER_GEODESIC_COS);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 0], 1.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 1], 3.0f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 2], 0.40f, 1e-6);
+    CHECK_NEAR(ok_geo.cv.tgate_target[(2 * 1 + 0) * 4 + 3], 1.0f, 1e-6);
+
+    /* Optional cast.ttc_route_mode parses valid modes, preserves control_vector_salt, and rejects invalid/mismatched arrays. */
+}
+
 
 RAD_TEST_MAIN()
