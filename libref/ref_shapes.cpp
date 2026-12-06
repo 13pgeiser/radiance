@@ -489,8 +489,105 @@ SHAPE_FN(hc_write) {
 
 SHAPE_FN(hc_project) {
     const uint32_t D = act_dt(p, n_p);
-    const int64_t M  = G("M"), n = G("n"), hc = G("hc");
-    return Opd().t(D, { M, hc * n }).f32({ n }).i32({ M }).finish("hc_project", operand, out);
+    const int64_t M  = G("M"), n = G("n"), hc = G("hc"), vsep = GD("vsep", 0);
+    Opd o;
+    o.t(D, { M, hc * n });
+    if (vsep != 0) o.f32({ hc, n });
+    else           o.f32({ n });
+    return o.i32({ M }).finish("hc_project", operand, out);
+}
+
+SHAPE_FN(hc_add) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc"), vsep = GD("vsep", 0);
+    Opd o;
+    o.t(D, { M, hc * n });
+    if (vsep != 0) o.f32({ hc, n });
+    else           o.f32({ n });
+    return o.i32({ M }).finish("hc_add", operand, out);
+}
+
+SHAPE_FN(hc_cast_route) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc");
+    const int64_t nr = G("n_routes"), ms = G("max_slots"), ood_rank = GD("ood_rank", 0);
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.f32({ (1 + nr) * hc * n + nr });
+    o.t_idx({ M }, 1, 0, 0);
+    o.t_idx({ ms }, nr, -1, 0);
+    if (ood_rank > 0) o.f32({ ood_rank, hc * n });
+    else o.skip();
+    o.skip();
+    o.skip();
+    return o.finish("hc_cast_route", operand, out);
+}
+
+SHAPE_FN(hc_cast_add) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc");
+    const int64_t nr = G("n_routes"), ne = G("n_experts"), ms = G("max_slots");
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.f32({ ne * hc, n });
+    o.t_idx({ M }, 1, 0, 0);
+    o.t_idx({ ms }, nr, -1, 0);
+    o.t_idx({ nr * 3 }, ne, -1, 0);
+    o.skip();
+    return o.finish("hc_cast_add", operand, out);
+}
+
+SHAPE_FN(hc_token_gate_eval) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc"), ng = G("n_gates");
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.f32({ 2 * ng * hc * n });
+    o.f32({ ng, 5 });
+    o.t_idx({ M }, 1, 0, 0);
+    o.f32({ M, ng });
+    return o.finish("hc_token_gate_eval", operand, out);
+}
+
+SHAPE_FN(hc_token_gate_pid) {
+    const int64_t M = G("M"), ng = G("n_gates"), ms = G("max_slots"), ph = GD("pid_hist", 65);
+    Opd o;
+    o.f32({ M, ng });
+    o.f32({ ng, 5 });
+    o.f32({ ng, 5 });
+    o.t_idx({ M }, 1, 0, 0);
+    o.t_idx({ 2 }, M, -1, (uint32_t) RAD_OPD_F_IDX_CU);
+    o.t_idx({ 1 }, ph, 1, 0);
+    o.f32({ ms, ng, ph, 2 });
+    return o.finish("hc_token_gate_pid", operand, out);
+}
+
+SHAPE_FN(hc_token_gate_add) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc"), ng = G("n_gates");
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.f32({ ng * hc, n });
+    o.f32({ M, ng });
+    o.skip();
+    return o.finish("hc_token_gate_add", operand, out);
+}
+
+SHAPE_FN(hc_cast_tgate_add) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), hc = G("hc");
+    const int64_t nr = G("n_routes"), ne = G("n_experts"), ms = G("max_slots"), ng = G("n_gates");
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.f32({ ne * hc, n });
+    o.t_idx({ M }, 1, 0, 0);
+    o.t_idx({ ms }, nr, -1, 0);
+    o.t_idx({ nr * 3 }, ne, -1, 0);
+    o.f32({ ng * hc, n });
+    o.f32({ M, ng });
+    o.skip();
+    o.skip();
+    return o.finish("hc_cast_tgate_add", operand, out);
 }
 
 SHAPE_FN(raon_mhc_route) {

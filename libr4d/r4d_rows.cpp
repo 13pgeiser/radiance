@@ -132,6 +132,21 @@ int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, voi
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cHcTokenGate[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcTokenGatePid[] = {
+    C_GE("M", 1), C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_GE("max_slots", 1), C_GE("pid_hist", 1),
+};
+static const RadConstraint cHcCastTgateAdd[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8),
+    C_GE("n_routes", 1), C_GE("n_experts", 1), C_GE("max_slots", 1),
+    C_GE("n_gates", 1), C_LE("n_gates", RAD_CONTROL_VECTOR_MAX_TOKEN_GATES),
+    C_IN("dtype", "bf16"),
+};
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
  * consumer wants bf16. Both default on, as every trunk connection uses both. */
@@ -4127,6 +4142,48 @@ ROW_DEV_NOTUNE("hc_project_bf16", "hc_project", "norm",
     "any M, any n, hc 1..8",
     "bf16 stream, f32 direction, i32 switch",
     R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_project, nullptr, nullptr, nullptr, r4d_shape_hc_project, nullptr, nullptr, RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
+
+ROW_DEV_NOTUNE("hc_add_bf16", "hc_add", "norm",
+    "additive control vector: h[s] += scale * v_s over hc streams",
+    "any M, any n, hc 1..8",
+    "bf16 stream, f32 direction, i32 switch",
+    R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_add, nullptr, nullptr, nullptr, r4d_shape_hc_add),
+
+ROW_DEV_NOTUNE("hc_cast_route_bf16", "hc_cast_route", "norm",
+    "sequence-latched CAST activation router with optional OOD abstention",
+    "any M, any n, hc 1..8",
+    "bf16 stream, f32 router table, i32 switch/seq_route",
+    R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_cast_route, nullptr, nullptr, nullptr, r4d_shape_hc_cast_route),
+
+ROW_DEV_NOTUNE("hc_cast_add_bf16", "hc_cast_add", "norm",
+    "sequence-latched CAST expert steering",
+    "any M, any n, hc 1..8",
+    "bf16 stream, f32 expert directions, i32 metadata",
+    R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_cast_add, nullptr, nullptr, nullptr, r4d_shape_hc_cast_add),
+
+ROW_DEV_NOTUNE("hc_token_gate_eval_bf16", "hc_token_gate_eval", "norm",
+    "CAST v2/v3 per-token multi-gate cosine soft-ramp evaluator",
+    "any M, any n, hc 1..8, n_gates 1..8",
+    "bf16 stream, f32 gate table/cfg/out, i32 switch",
+    R4D_PRIO_ONLY, cHcTokenGate, r4d_rad_hc_token_gate_eval, nullptr, nullptr, nullptr, r4d_shape_hc_token_gate_eval),
+
+ROW_DEV_NOTUNE("hc_token_gate_pid_f32", "hc_token_gate_pid", "norm",
+    "CAST v3 rollback-exact rolling-window leaky-PID controller",
+    "any M, n_gates 1..8",
+    "f32 row_gates/pid_cfg/gcfg/pid_state, i32 on/cu/num_accepted",
+    R4D_PRIO_ONLY, cHcTokenGatePid, r4d_rad_hc_token_gate_pid, nullptr, nullptr, nullptr, r4d_shape_hc_token_gate_pid),
+
+ROW_DEV_NOTUNE("hc_token_gate_add_bf16", "hc_token_gate_add", "norm",
+    "CAST v2/v3 per-token multi-gate steering",
+    "any M, any n, hc 1..8, n_gates 1..8",
+    "bf16 stream, f32 directions/gates/gsteer",
+    R4D_PRIO_ONLY, cHcTokenGate, r4d_rad_hc_token_gate_add, nullptr, nullptr, nullptr, r4d_shape_hc_token_gate_add),
+
+ROW_DEV_NOTUNE("hc_cast_tgate_add_bf16", "hc_cast_tgate_add", "norm",
+    "fused CAST sequence-latched + per-token multi-gate steering",
+    "any M, any n, hc 1..8, n_gates 1..8",
+    "bf16 stream, f32 directions/gates/cfgs, i32 metadata",
+    R4D_PRIO_ONLY, cHcCastTgateAdd, r4d_rad_hc_cast_tgate_add, nullptr, nullptr, nullptr, r4d_shape_hc_cast_tgate_add),
 
 ROW_DEV_NOTUNE("mtp_enter_bf16", "mtp_enter", "norm",
     "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
