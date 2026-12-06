@@ -1246,7 +1246,10 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     return RAD_OK;
 }
 
-/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). */
+/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). The best of
+ * kTimed copies: an idle card's memory clock ramps over the first few, and one copy finishes
+ * before it does. A headless 7900 XTX idling at 96 MHz times 315, then 382, then 703 GB/s on
+ * three back-to-back copies; the display card, already at its top state, times ~717 on each. */
 static int64_t measure_mem_bw(int device) {
     const int64_t bytes = 256LL << 20;
     if (rad_dev_set(device) < 0) return 0;
@@ -1262,12 +1265,17 @@ static int64_t measure_mem_bw(int device) {
         rad_event_create(&e1) >= 0) {
         rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
         if (rad_stream_sync(s) >= 0) {
-            rad_event_record(e0, s);
-            rad_memcpy_async(dst, src, bytes, s);
-            rad_event_record(e1, s);
-            float ms = 0.f;
-            if (rad_event_sync(e1) >= 0 && rad_event_elapsed_ms(e0, e1, &ms) >= 0 && ms > 0.f)
-                bw = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
+            constexpr int kTimed = 5;
+            for (int i = 0; i < kTimed; ++i) {
+                rad_event_record(e0, s);
+                rad_memcpy_async(dst, src, bytes, s);
+                rad_event_record(e1, s);
+                float ms = 0.f;
+                if (rad_event_sync(e1) < 0 || rad_event_elapsed_ms(e0, e1, &ms) < 0 || ms <= 0.f)
+                    break;
+                const int64_t b = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
+                if (b > bw) bw = b;
+            }
         }
     }
     if (e1) rad_event_destroy(e1);
