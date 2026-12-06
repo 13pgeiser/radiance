@@ -42,6 +42,7 @@
 #include "r4d_ar_wide.h"
 #include "r4d_ar_shards.h"
 #include "r4d_ar_arc.h"     // the chunk codec (r4d_arc_enc / r4d_arc_dec), shared with the two-rank fused writes
+#include "r4d_ar_hc.h"      // r4d_ar_hc_write_word: the gated residual write, for the fused four-rank form
 #include "r4d_chain.h"
 #include <stdexcept>
 #include <string>
@@ -417,6 +418,205 @@ __global__ void r4dchain_ar_twoshot_coded(R4D_ARTC_PARAMS) {
 #undef R4D_ARTC_ARGS
 #undef R4D_ARTC_PARAMS
 
+// ---- the four-rank fused write as a two-shot: r4d_ar_hc_write_twoshot_4rank
+//
+// r4d_ar_hc_write_4rank (r4d_ar_oneshot_Nrank_exact.hip) is the one-shot with the gated residual
+// write as its epilogue; each rank sends 3x the message, which is why the architecture issues it
+// only at decode and verify heights. These are the two-shots above with the same epilogue, for the
+// steps past those heights: each rank sends 1.5x the message (plain) or about 1.15x (coded).
+//
+// The epilogue runs where a reduced word is stored into y: in the reduce, on this rank's own shard,
+// and in the assemble, on every peer's. Every word of y is stored exactly once, by one thread, so
+// every word of h behind it is written once. The stored word is the fold the plain kernels store
+// (fp32, ascending rank, one rounding; the coded form decodes the same bf16 values before folding),
+// which equals the one-shot's ar_vsum, so y and h come out byte-identical to the one-shot fused
+// write, and so to the four-rank exact all-reduce followed by hc_write.
+//
+// In place, as the two-shots: a thread uses the same word offsets in all three steps, so a word of
+// y is overwritten only by the thread that pushed it. A word never straddles a row (n is a multiple
+// of eight) and shards are whole words, so the thread storing a word owns the 8 x hc stream
+// elements behind it. Up to the epilogue each kernel is its plain twin step for step (seq take,
+// flag values 2s-1 and 2s, (parity, source) slots, regions A and B), so either shares an instance
+// with every other wide-family launch.
+__device__ __forceinline__ void r4d_ar_hc_ts_epi(const unsigned short* __restrict__ inj,
+                                                 unsigned short* __restrict__ h, int gw, int wpr,
+                                                 int n, int hc, long irow, long hrow,
+                                                 const int4& v) {
+  const int row = gw / wpr, i0 = (gw - row * wpr) * 8;
+  r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                       reinterpret_cast<const unsigned short*>(&v));
+}
+
+// Plain wire, any shard table (even or per-link weighted), lockstep, one piece, bf16.
+template <int WS>
+__global__ void r4d_ar_hc_write_twoshot_kernel(
+    int4* __restrict__ y4, R4DArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, R4DArShardOff<WS> sh,
+    const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n, int hc,
+    long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
+  constexpr int NPEERS = WS - 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int v0 = 2u * s_seq - 1u;
+  const int parity = (int)s_slot;
+  const int sh_max = sh.sh_max;
+  const int wpr = n >> 3;
+
+  const int w = (sh_max + nb - 1) / nb;
+  const int w0 = b * w;
+  int w1 = w0 + w; if (w1 > sh_max) w1 = sh_max;
+
+  int4* pa[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    pa[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+  const int4* src[WS];
+#pragma unroll
+  for (int r = 0; r < WS; ++r)
+    src[r] = (r == rank) ? (const int4*)(y4 + (size_t)sh.off[rank])
+                         : (my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16);
+
+  // phase 1: my contribution to each peer-owned shard -> the owner's region A for me
+  for (int i = 0; i < NPEERS; ++i) {
+    const int owner = peers.rank[i];
+    const int len = sh.off[owner + 1] - sh.off[owner];
+    const int4* s1 = y4 + (size_t)sh.off[owner];
+    const int lim = w1 < len ? w1 : len;
+    for (int k = w0 + tid; k < lim; k += nt) pa[i][k] = s1[k];
+  }
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0, drain, acq, pub);
+
+  // reduce my shard, push it to every peer's region B, store it and write h behind it
+  {
+    const int off = sh.off[rank], len = sh.off[rank + 1] - off;
+    const int lim = w1 < len ? w1 : len;
+    for (int k = w0 + tid; k < lim; k += nt) {
+      float acc[8];
+#pragma unroll
+      for (int l = 0; l < 8; ++l) acc[l] = 0.0f;
+#pragma unroll
+      for (int r = 0; r < WS; ++r) {
+        const int4 v = src[r][k];
+        const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&v);
+#pragma unroll
+        for (int l = 0; l < 8; ++l) acc[l] += r4d_ar_to_f(pv[l]);
+      }
+      int4 o;
+      __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+#pragma unroll
+      for (int l = 0; l < 8; ++l) r4d_ar_from_f(acc[l], po[l]);
+#pragma unroll
+      for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;  // region B first: it is the link
+      y4[(size_t)off + k] = o;
+      r4d_ar_hc_ts_epi(inj, h, off + k, wpr, n, hc, irow, hrow, o);
+    }
+  }
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, v0 + 1u, drain, acq, pub);
+  // every remote store of this launch has retired and every peer's has landed: the rest is local
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+
+  // assemble every peer-owned shard from my region B, writing h behind each word
+  for (int p = 0; p < NPEERS; ++p) {
+    const int owner = peers.rank[p];
+    const int off = sh.off[owner], len = sh.off[owner + 1] - off;
+    const int4* srcB = my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16 + sh_max;
+    const int lim = w1 < len ? w1 : len;
+    for (int k = w0 + tid; k < lim; k += nt) {
+      const int4 v = srcB[k];
+      y4[(size_t)off + k] = v;
+      r4d_ar_hc_ts_epi(inj, h, off + k, wpr, n, hc, irow, hrow, v);
+    }
+  }
+}
+
+// Coded wire (r4d_ar_twoshot_coded_body's codec and layout), the even split only.
+template <int WS>
+__global__ void r4d_ar_hc_write_twoshot_coded_kernel(
+    int4* __restrict__ y4, R4DArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int n16,
+    const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n, int hc,
+    long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
+  constexpr int NPEERS = WS - 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int parity = (int)s_slot;
+  const int SL = n16 / WS;
+  const int wpr = n >> 3;
+  int w = (SL + nb - 1) / nb;
+  w = (w + 31) & ~31;
+  const int w0 = b * w;
+  int w1 = w0 + w; if (w1 > SL) w1 = SL;
+  const size_t RB = r4d_arc_region_bytes(SL);
+  const int lane = tid & 31;
+
+  for (int p = 0; p < NPEERS; ++p) {
+    const int owner = peers.rank[p];
+    const int4* src = y4 + (size_t)owner * SL;
+    R4dArcRegion dst[1] = {r4d_arc_region(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16, SL)};
+    for (int k = w0 + tid; k - lane < w1; k += nt) {
+      const bool valid = k < w1;
+      const int4 v = valid ? src[k] : make_int4(0, 0, 0, 0);
+      r4d_arc_put<1>(dst, k - lane, r4d_arc_enc(v, valid), v, valid);
+    }
+  }
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
+
+  R4dArcRegion srcA[WS], dstB[NPEERS];
+#pragma unroll
+  for (int r = 0; r < WS; ++r)
+    srcA[r] = r4d_arc_region(my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16, SL);
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    dstB[p] = r4d_arc_region((const char*)(peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16) + RB, SL);
+  int4* own = y4 + (size_t)rank * SL;
+  for (int k = w0 + tid; k - lane < w1; k += nt) {
+    const bool valid = k < w1;
+    const int k0 = k - lane;
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+      const int4 v = (r == rank) ? (valid ? own[k] : make_int4(0, 0, 0, 0)) : r4d_arc_get(srcA[r], k0, valid);
+      const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&v);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc[j] += (float)pv[j];
+    }
+    int4 o;
+    __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) po[j] = (__hip_bfloat16)acc[j];
+    r4d_arc_put<NPEERS>(dstB, k0, r4d_arc_enc(o, valid), o, valid);
+    if (valid) {
+      own[k] = o;
+      r4d_ar_hc_ts_epi(inj, h, rank * SL + k, wpr, n, hc, irow, hrow, o);
+    }
+  }
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+
+  for (int p = 0; p < NPEERS; ++p) {
+    const int owner = peers.rank[p];
+    const R4dArcRegion src = r4d_arc_region((const char*)(my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16) + RB, SL);
+    int4* dst = y4 + (size_t)owner * SL;
+    for (int k = w0 + tid; k - lane < w1; k += nt) {
+      const bool valid = k < w1;
+      const int4 v = r4d_arc_get(src, k - lane, valid);
+      if (valid) {
+        dst[k] = v;
+        r4d_ar_hc_ts_epi(inj, h, owner * SL + k, wpr, n, hc, irow, hrow, v);
+      }
+    }
+  }
+}
+
 // --- host side ---
 template <int WS>
 static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, long my_scratch,
@@ -620,6 +820,100 @@ void r4d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
       (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (int4*)out,
       (unsigned int*)seq_ctrs, (int)n16, (int)slot_stride16, (int)rank, (int)drain, (int)acq,
       (int)pub, (long long*)gate, (unsigned int*)gate_ctr);
+}
+
+/* The fused four-rank write as a two-shot (r4d_ar_hc_write_twoshot_kernel and its coded twin).
+ * `coded` asks for the coded wire, which the caller has already checked fits
+ * (r4d_ar_twoshot_coded_ok, no shard weights); the plain wire takes the shard table. */
+void r4d_ar_hc_write_twoshot_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                   long peer_flags0, long peer_flags1, long peer_flags2,
+                                   long my_scratch, long my_flags, long seq_ctrs,
+                                   long slot_stride16, long y, long inj, long h, long M, long n,
+                                   long hc, long irow, long hrow, long rank, long stream,
+                                   long nblocks, long nthreads, long drain, long acq, long pub,
+                                   long gate, long gate_ctr, const int* shard_weights,
+                                   long coded) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = WS - 1;
+  if (rank < 0 || rank >= WS)
+    throw std::runtime_error("ar_hc_write (two-shot): rank " + std::to_string(rank) +
+                             " out of range for four ranks");
+  if (M <= 0 || n <= 0 || n % 8)
+    throw std::runtime_error("ar_hc_write (two-shot): n must be a positive multiple of 8");
+  if (hc < 1 || hc > R4D_ARHC_MAX || hrow % 8)
+    throw std::runtime_error("ar_hc_write (two-shot): the streams must be whole 16B words");
+  const long n_elem = M * n;
+  if (n_elem > R4D_AR_TWOSHOT_WIDE_MAX_ELEMS)
+    throw std::runtime_error("ar_hc_write (two-shot): message past the two-shot band");
+  const long n16 = n_elem / 8;
+
+  R4DArWidePeers<int4, NPEERS> peers{};
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i])
+      throw std::runtime_error("ar_hc_write (two-shot): null peer scratch/flag pointer at index " +
+                               std::to_string(i));
+    peers.scratch[i] = (int4*)ps[i];
+    peers.flags[i] = (unsigned int*)pf[i];
+    peers.rank[i] = (i < (int)rank) ? i : i + 1;
+  }
+
+  int nb = (int)nblocks;
+  if (nb < 1) nb = R4D_AR_NB_DESIGN;
+  if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+  int nt = (int)nthreads;
+
+  R4DArShardOff<WS> sh{};
+  if (coded) {
+    if (shard_weights || !r4d_ar_twoshot_coded_ok(n_elem, 0, WS, slot_stride16))
+      throw std::runtime_error("ar_hc_write (two-shot, coded): message or slot outside the coded "
+                               "form, or weighted shards");
+    const long SL = n16 / WS;
+    if (nb > SL / 32) nb = (int)(SL / 32);
+    if (nt < 256) nt = 256;
+    if (nt > 1024) nt = 1024;
+    nt &= ~31;
+  } else {
+    if (!shard_weights && n16 < WS)
+      throw std::runtime_error("ar_hc_write (two-shot): shorter than one word a rank");
+    long off[WS + 1];
+    const long sh_max = r4d_ar_shard_table(n16, WS, shard_weights, off);
+    if (sh_max <= 0 || 2 * sh_max > slot_stride16)
+      throw std::runtime_error("ar_hc_write (two-shot): shard (" + std::to_string(sh_max) +
+                               " 16B words) needs 2x inside the per-source slot stride (" +
+                               std::to_string(slot_stride16) + ")");
+    for (int s = 0; s <= WS; ++s) sh.off[s] = (int)off[s];
+    sh.sh_max = (int)sh_max;
+    if (nb > sh_max) nb = (int)sh_max;
+    if (nt < 64) nt = 64;
+    if (nt > 1024) nt = 1024;
+  }
+
+  const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
+  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  r4d_ar_check_extent(my_scratch, slot_bytes, "ar_hc_write (two-shot)", "my_scratch");
+  r4d_ar_check_extent(my_flags, flag_bytes, "ar_hc_write (two-shot)", "my_flags");
+  r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "ar_hc_write (two-shot)", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r4d_ar_check_extent(ps[i], slot_bytes, "ar_hc_write (two-shot)", "peer scratch");
+    r4d_ar_check_extent(pf[i], flag_bytes, "ar_hc_write (two-shot)", "peer flags");
+  }
+
+  hipStream_t st = (hipStream_t)stream;
+  if (coded)
+    r4d_ar_hc_write_twoshot_coded_kernel<WS><<<nb, nt, 0, st>>>(
+        (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,
+        (unsigned int*)seq_ctrs, (int)n16, (const unsigned short*)inj, (unsigned short*)h, (int)n,
+        (int)hc, irow, hrow, (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub,
+        (long long*)gate, (unsigned int*)gate_ctr);
+  else
+    r4d_ar_hc_write_twoshot_kernel<WS><<<nb, nt, 0, st>>>(
+        (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,
+        (unsigned int*)seq_ctrs, sh, (const unsigned short*)inj, (unsigned short*)h, (int)n,
+        (int)hc, irow, hrow, (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub,
+        (long long*)gate, (unsigned int*)gate_ctr);
 }
 
 void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,

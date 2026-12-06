@@ -1448,6 +1448,43 @@ static long ar_coded(const RadArgs* a, const ArInst* in, long words16) {
     if (pin >= 0) return pin != 0;
     return (long long)words16 * 16 >= ar_coded_min_bytes();
 }
+
+/* ---- four-rank switches (docs/branches/qwen4-v250-port.md). Both are off unless asked for,
+ * so a stock deployment runs exactly the kernels it ran before; neither changes a byte of output.
+ *
+ * R4D_AR4_CODED=1: a four-rank exact two-shot that has the card to itself (not the `overlap` 1
+ * lane, which codes already) sends the coded wire from AR_CODED_MIN_BYTES, the floor the
+ * two-rank fused writes use. That covers the two-shot row, the one-shot row's hand-off from
+ * `ts_min`, and the fused write's two-shot (rad_ar_hc_write_4rank). Unmeasured at four ranks on
+ * the serial path: the coded form's numbers (996 against 1383 us for a 1024-row slice) were taken
+ * beside a GEMM.
+ *
+ * R4D_AR4_HC_TS=<rows>: from this many rows the four-rank fused write (ar_hc_write_4rank) runs as
+ * a two-shot instead of the one-shot. The architecture declares that row past the decode and verify
+ * heights only under RADIANCE_TP4_FUSED_WRITE (arch/common/rad_linear.h); without this switch the
+ * wider steps would take the one-shot, which sends 3x the message a rank.
+ *
+ * Read once a process: every rank of a group runs in this process and decides the same way. The
+ * launch parameters `coded` and `hc_ts`, which no declaration carries, pin one launch for
+ * r4d_selftest's arms. */
+static long ar4_env_long(const char* name) {
+    const char* e = std::getenv(name);
+    return e && *e ? std::atol(e) : 0L;
+}
+static bool ar4_coded_serial(const RadArgs* a, const ArInst* in, long numel, const int* weights) {
+    if (weights || in->host || in->dtype != 0) return false;
+    if (!RAD_AR_FN(ar_twoshot_coded_ok)(numel, in->dtype, 4, in->slot16)) return false;
+    const long long pin = RAD_AR_FN(geti_or)(a, "coded", -1);
+    if (pin >= 0) return pin != 0;
+    static const bool on = ar4_env_long("R4D_AR4_CODED") > 0;
+    return on && (long long)numel * 2 >= ar_coded_min_bytes();
+}
+static long ar4_hc_ts_rows(const RadArgs* a) {
+    const long long pin = RAD_AR_FN(geti_or)(a, "hc_ts", -1);
+    if (pin >= 0) return (long)pin;
+    static const long rows = ar4_env_long("R4D_AR4_HC_TS");
+    return rows > 0 ? rows : 0L;
+}
 #endif
 
 extern "C" int RAD_AR_FN(rad_ar_oneshot_2rank_wht6)(const RadArgs* a, RadStream s) {
@@ -1585,6 +1622,19 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
             if (nb > in->max_blocks) nb = in->max_blocks;
             const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
 #if RAD_AR_EXTENDED
+            if (ar4_coded_serial(a, in, n, weights)) {
+                traffic_twoshot(in, n, nullptr, kTrCoded, 122, 160);
+                RAD_AR_TRY("ar_oneshot_4rank_exact (two-shot, coded)",
+                    RAD_AR_FN(ar_twoshot_4rank_exact_coded)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                                     in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                                     in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                                     inp, out, n, in->rank, (long)(uintptr_t)s,
+                                                     nb, RAD_AR_SYM(AR_CODED_THREADS), c.drain, c.acq, c.pub,
+                                                     early, early ? in->gate_ctr : 0L,
+                                                     ar_chain(a, n)));
+                if (early) return RAD_LINK_ENDED;
+                continue;
+            }
             traffic_twoshot(in, n, weights, kTrTwoShot);
 #endif
             RAD_AR_TRY_BEGIN
@@ -1730,6 +1780,21 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         }
         const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
 #if RAD_AR_EXTENDED
+        /* Off the lane, the coded wire only where asked for (ar4_coded_serial), on the plain
+         * launch's grid at 1024 threads (the codec's wave rule). Per window in 2.6.0. */
+        if (!lane && ar4_coded_serial(a, in, n, weights)) {
+            traffic_twoshot(in, n, nullptr, kTrCoded, 122, 160);
+            RAD_AR_TRY("ar_twoshot_4rank_exact (coded, serial)",
+                RAD_AR_FN(ar_twoshot_4rank_exact_coded)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                                 in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                                 in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                                 inp, out, n, in->rank, (long)(uintptr_t)s,
+                                                 c.nblocks, RAD_AR_SYM(AR_CODED_THREADS), c.drain, c.acq,
+                                                 c.pub, early, early ? in->gate_ctr : 0L,
+                                                 ar_chain(a, n)));
+            if (early) return RAD_LINK_ENDED;
+            continue;
+        }
         traffic_twoshot(in, n, weights, kTrTwoShot);
 #endif
         RAD_AR_TRY_BEGIN
@@ -2793,6 +2858,21 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+#if RAD_AR_EXTENDED
+/* The four-rank fused writes' chained form (r4d_chain.h): where the row resolved with `chain` and
+ * the step is one a chained launch serves (r4d_chain_rows_ok, 32 rows). R4D_AR4_HC_CHAIN=0 keeps
+ * them plain under a chaining engine, the stock 2.5.0 behaviour, for an A/B; read once, so every
+ * rank decides the same. Unchained, each of a TP4 step's 2 x layers fused writes is a packet the
+ * processor holds until the kernel in front has finished. */
+static long ar4_hc_chain(const RadArgs* a, long long M) {
+    static const bool off = [] {
+        const char* e = std::getenv("R4D_AR4_HC_CHAIN");
+        return e && *e && std::atoi(e) == 0;
+    }();
+    return !off && RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && RAD_AR_FN(chain_rows_ok)(M) ? 1L : 0L;
+}
+#endif
+
 /* Four ranks, exact wire only: r4d_rad_ar_hc_write_4rank with the gather in front, on an instance
  * from r4d_rad_ar_hc_wide_init. Issued only on steps whose write takes the exact fused form
  * (the architecture's ar_exact_write_takes) and whose gather is a single pass. The block count
@@ -2830,7 +2910,11 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write_4rank)(const RadArgs* a, RadStre
             (long)g.ew_ld, (long)g.sh_ld, (long)g.sg_ld, (long)g.top_k, (long)g.sig,
             (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq,
             cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
+#if RAD_AR_EXTENDED
+            early ? in->gate_ctr : 0L, ar4_hc_chain(a, g.M), in->host ? 0L : 1L));
+#else
             early ? in->gate_ctr : 0L));
+#endif
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -2951,7 +3035,12 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
  * send as a two-shot costs more traffic here.
  *
  * Block count follows the plain one-shot's rule (nb_for over the whole message under nb_cap);
- * words, flags and slot match the one-shot's, so the two can share an instance. */
+ * words, flags and slot match the one-shot's, so the two can share an instance.
+ *
+ * libr4d only: over P2P the one-shot takes its register form where R4D_AR4_REG (or
+ * r4d_ar4_form_pin) switches it on and the grid gives a thread one word
+ * (r4d_ar_oneshot_Nrank_exact.hip); the gather row does the same. Both chain (ar4_hc_chain) at up
+ * to 32 rows. */
 extern "C" int RAD_AR_FN(rad_ar_hc_write_4rank)(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
@@ -2966,12 +3055,50 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write_4rank)(const RadArgs* a, RadStream s) {
     RAD_AR_CFG_T cfgv;
     RAD_AR_FN(cfg_ar)(a, &cfgv);
     const long words16 = (long)(w.M * w.n * 2 / 16);
-    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
-    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     /* The two-rank fused write's release, at width: the reduce and the write behind the
      * handshake are local VRAM traffic, so the kernel ends the hold once the pushes land. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
 
+#if RAD_AR_EXTENDED
+    /* From `hc_ts` rows (ar4_hc_ts_rows; 0 = never, the stock behaviour) the same write as a
+     * two-shot, where its shards fit the slot: the even split, or the link weights ar4_settle
+     * found. Coded where ar4_coded_serial says so. Its grid is the plain two-shot's rule over the
+     * shard (ar_setup's), since that is the traffic it carries. Byte-identical to the one-shot
+     * below either way (r4d_ar_twoshot_Nrank_exact.hip). */
+    const long hc_ts = ar4_hc_ts_rows(a);
+    const long numel = (long)(w.M * w.n);
+    if (hc_ts > 0 && w.M >= hc_ts && numel <= RAD_AR_SYM(AR_TWOSHOT_WIDE_MAX_ELEMS)) {
+        const int* weights = ar8_weights_for(in, numel);
+        long off[RAD_AR_SYM(MAX_RANKS) + 1];
+        const long sh_max = (weights || (words16 >= 4 && words16 % 4 == 0))
+                                ? RAD_AR_FN(ar_shard_table)(words16, 4, weights, off) : 0;
+        if (sh_max > 0 && 2 * sh_max <= in->slot16) {
+            const bool coded = ar4_coded_serial(a, in, numel, weights);
+            const int cap = in->nb_cap > 24 ? 24 : in->nb_cap;
+            int nb = cfgv.nblocks > 0 ? cfgv.nblocks
+                   : sh_max <= kTsDecodeShard ? nb_for_shard(sh_max, cap) : nb_for(sh_max, cap);
+            if (nb > in->max_blocks) nb = in->max_blocks;
+            traffic_uncounted_rank();
+            RAD_AR_TRY("ar_hc_write_4rank (two-shot)",
+                RAD_AR_FN(ar_hc_write_twoshot_4rank)(in->peer_scratch[0], in->peer_scratch[1],
+                                              in->peer_scratch[2], in->peer_flags[0],
+                                              in->peer_flags[1], in->peer_flags[2],
+                                              in->my_scratch, in->my_flags, in->my_seq,
+                                              in->slot16, RAD_AR_FN(addr)(w.y), RAD_AR_FN(addr)(w.inj),
+                                              RAD_AR_FN(addr)(w.h), (long)w.M, (long)w.n, (long)w.hc,
+                                              (long)w.irow, (long)w.hrow, (long)in->rank,
+                                              (long)(uintptr_t)s, nb,
+                                              coded ? RAD_AR_SYM(AR_CODED_THREADS) : cfgv.nthreads,
+                                              cfgv.drain, cfgv.acq, cfgv.pub, early,
+                                              early ? in->gate_ctr : 0L,
+                                              coded ? nullptr : weights, coded ? 1L : 0L));
+            return early ? RAD_LINK_ENDED : RAD_OK;
+        }
+    }
+#endif
+
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
 #if RAD_AR_EXTENDED
     traffic_uncounted_rank();
 #endif
@@ -2983,7 +3110,12 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write_4rank)(const RadArgs* a, RadStream s) {
                               (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
                               (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
                               cfgv.drain, cfgv.acq, cfgv.pub, early,
+#if RAD_AR_EXTENDED
+                              early ? in->gate_ctr : 0L, ar4_hc_chain(a, w.M),
+                              in->host ? 0L : 1L));
+#else
                               early ? in->gate_ctr : 0L));
+#endif
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 #if RAD_AR_EXTENDED

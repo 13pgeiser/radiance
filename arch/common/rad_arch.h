@@ -962,6 +962,11 @@ struct Geom {
     /* Messages below this many bytes use the exact all-reduce even with a lossy wire. Passed as
      * `all_reduce`'s `min_bytes`; 0 leaves the default to the kernel plugin. */
     int64_t wire_min_bytes = 0;
+    /* Four ranks only: rows the exact fused write (ar_hc_write) is declared for past the decode and
+     * verify heights (ar_exact_write_rows). 0, the default, keeps the stock bound. A plugin sets it
+     * before declaring its blocks, from RADIANCE_TP4_FUSED_WRITE (qwen4exp_fp8), so every block
+     * and the write it feeds ask the same bound. The MoE gather keeps the stock one. */
+    int64_t ar4_write_rows = 0;
     float   eps        = 1e-6f;
     /* GemmaRMSNorm's `1 +`. Qwen3.5, Qwen3-Next and Gemma normalise with `x_hat * (1 + w)` and
      * store `w` near 0.1, so reading it as a plain gain shrinks every normed activation 5-10x. An

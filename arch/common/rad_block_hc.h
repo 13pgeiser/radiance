@@ -373,11 +373,11 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     if (g.world != 2 && g.world != 4) return RAD_OK;
     const bool shared = src.sh && src.sg;
     gsrc = src;
-    /* Up to one pass's rows, capped at the write's own bound (ar_exact_write_rows): prefill chunks
-     * at two ranks, decode and verify steps at four. The kernel reads its slots from an LDS table
-     * at decode and from an inverse table at a chunk. */
+    /* Up to one pass's rows, capped at the gather's bound (ar_gather_write_rows, the write's stock
+     * one): prefill chunks at two ranks, decode and verify steps at four. The kernel reads its
+     * slots from an LDS table at decode and from an inverse table at a chunk. */
     int64_t rows = src.rows;
-    const int64_t ar_rows = ar_exact_write_rows(g);
+    const int64_t ar_rows = ar_gather_write_rows(g);
     if (rows > ar_rows) rows = ar_rows;
     if (rows < 1) return RAD_OK;
     const rad_buf rd[8] = { src.ye, src.ew, src.sorted, w.x.x, w.inj, w.h, src.sh, src.sg };

@@ -1097,6 +1097,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                            : "a calibration run takes its statistics a pass at a "
                                              "time");
     }
+    /* RADIANCE_TP4_FUSED_WRITE=<rows>: at four ranks the gated residual's exact fused write takes
+     * the all-reduce of steps up to this many rows, not only decode and verify steps
+     * (ar_exact_write_rows; libr4d runs those wider steps as a two-shot under R4D_AR4_HC_TS).
+     * Under a span the bound stops at a pass: a wider step stays pipelined, its layers issuing
+     * their own all-reduce a piece at a time beside the next piece (pipelined() asks issues_ar),
+     * which the fused write would switch off. Unset or 0: the stock bound. Set after pipe_on, which
+     * asks the stock bound, and before any block is declared, so every block and its write agree;
+     * the shape probe takes the same path from the same span_on. */
+    if (g.world == 4) {
+        static const long long want = [] {
+            const char* e = std::getenv("RADIANCE_TP4_FUSED_WRITE");
+            return e && *e ? std::atoll(e) : 0LL;
+        }();
+        if (want > 0) {
+            int64_t rows = want < g.max_tok ? (int64_t)want : g.max_tok;
+            if (m.span_on && rows > m.piece_rows) rows = m.piece_rows;
+            g.ar4_write_rows = rows;
+            if (g.rank == 0 && !ctx->shape_probe)
+                rad_note(b, "RADIANCE_TP4_FUSED_WRITE: the fused write takes steps up to %lld rows "
+                            "(stock %lld)", (long long)ar_exact_write_rows(g),
+                         (long long)ar_wide_write_rows(g));
+        }
+    }
     /* Every op of a pass is per row, but the grouped trellis GEMM takes a run of one or two rows
      * through its dot path and a longer one through its tiles, which agree only within f32
      * rounding before the bf16 store: the step's longer runs move rows between the two, so the

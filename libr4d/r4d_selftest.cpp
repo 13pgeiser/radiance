@@ -166,6 +166,7 @@ struct Plugin {
     void (*pin_late_push)(int) = nullptr;
     void (*pin_ar_stages)(int) = nullptr;
     void (*pin_ar_form)(int) = nullptr;
+    void (*pin_ar4_form)(int) = nullptr;
     int (*record)(const void**, int) = nullptr;
     void (*ar8_settings)(const R4DAr8Settings*) = nullptr;
     /* The two gates on a bounded all-reduce slot, read from the plugin rather than restated here:
@@ -285,6 +286,7 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "r4d_ar_late_push_pin", &pl->pin_late_push);
     okall &= sym(pl->h, "r4d_ar_coded_stages_pin", &pl->pin_ar_stages);
     okall &= sym(pl->h, "r4d_ar_form_pin", &pl->pin_ar_form);
+    okall &= sym(pl->h, "r4d_ar4_form_pin", &pl->pin_ar4_form);
     okall &= sym(pl->h, "r4d_record_dispatches", &pl->record);
     okall &= sym(pl->h, "r4d_ar8_test_settings", &pl->ar8_settings);
     okall &= sym(pl->h, "r4d_ar_init_windows", &pl->ar_init_windows);
@@ -31727,14 +31729,25 @@ static bool ar_coded_fits(const char* dtype, int64_t n, int64_t most) {
     const int64_t region = (shadow + 16 * SL + 255) & ~(int64_t)255;
     return 2 * region <= ((most * 2 + 15) & ~(int64_t)15);
 }
-static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+/* `overlap` 0: the same forms off the lane, where `coded` pins the serial coded wire
+ * (rad_ar_entry.h, ar4_coded_serial; R4D_AR4_CODED in a serving engine). On the one-shot row
+ * that is its two-shot hand-off from `ts_min` (32768 elements), so its sizes stay in the one-shot
+ * band and include one under the hand-off, which stays the one-shot whatever `coded` says. */
+static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                          int overlap = 1) {
     FIND_ROW_OR_RETURN(row, pl, name);
     if ((int)devs.size() < 4) { skip(name, "needs 4 gfx1201 cards"); return; }
     if (!ar_peer_path_ok(devs, 4) && !std::string(name).ends_with("_host")) { skip(name, "no peer path between the cards (device.p2p)"); return; }
     struct Run { bool coded; int pat; const char* dtype; std::vector<int64_t> sizes; int oop; };
+    const bool oneshot = std::strstr(name, "oneshot") != nullptr;
     /* 1024: one wave a shard; 1055744: 1031 waves, an odd split over the blocks; 524352: bf16
      * outside the coded form; 46137344: the feed-forward reduce at an 8192-token chunk. */
-    const std::vector<Run> runs = {
+    const std::vector<Run> runs = oneshot ? std::vector<Run>{
+        { false, 0, "bf16", { 262144, 65536, 1024, 524288 }, 1 },
+        { true,  0, "bf16", { 262144, 1024, 65536, 524288, 98304, 262144 }, 3 },
+        { true,  1, "bf16", { 524288, 65536, 1024, 262144 }, 2 },
+        { true,  0, "fp32", { 131072 }, 0 },
+    } : std::vector<Run>{
         { false, 0, "bf16", { 4194304, 524352, 1055744, 20971520 }, 1 },
         { true,  0, "bf16", { 4194304, 1024, 524352, 1055744, 20971520, 4194304 }, 3 },
         { true,  1, "bf16", { 4194304, 1024, 1055744, 46137344, 4194304 }, 2 },
@@ -31748,13 +31761,13 @@ static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const 
             t[(size_t)r].world = 4;
             t[(size_t)r].dtype = run.dtype; t[(size_t)r].sizes = run.sizes;
             t[(size_t)r].out_of_place = run.oop;
-            t[(size_t)r].overlap = 1;
+            t[(size_t)r].overlap = overlap;
             t[(size_t)r].coded_pattern = run.pat;
             t[(size_t)r].coded = run.coded ? 1 : 0;
             th.emplace_back(ar_pattern_worker, &t[(size_t)r]);
         }
         for (std::thread& x : th) x.join();
-        const std::string what = std::string(name) + " " + run.dtype +
+        const std::string what = std::string(name) + (overlap ? " " : " serial ") + run.dtype +
                                  (run.coded ? ", coded 1" : ", coded 0") +
                                  (run.pat ? ", the coded form's pattern" : "");
         bool up = true, ran = true;
@@ -31786,7 +31799,8 @@ static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const 
                             ++bad;
                         }
                 }
-                const bool coded = run.coded && ar_coded_fits(run.dtype, n, most);
+                const bool coded = run.coded && ar_coded_fits(run.dtype, n, most) &&
+                                   (!oneshot || n >= 32768);
                 const std::string label =
                     what + " numel " + std::to_string(n) + " (" + (coded ? "coded" : "plain") +
                     ((int)k == run.oop ? ", out of place" : ", in place") +
@@ -32140,6 +32154,10 @@ struct ArHc {
     void* inst = nullptr;
     int rounds = 1;                            /* launches on the one instance, y handed in again */
     std::vector<int> coded_seq;                /* launch r's `coded` is [r % size]; empty: none */
+    std::vector<int> hc_ts_seq;                /* launch r's `hc_ts` (four-rank two-shot from that
+                                                * many rows, 0 the one-shot); empty: none */
+    std::vector<int> chain_seq;                /* launch r's `chain` (the chained form, r4d_chain.h;
+                                                * outside the engine it runs as the plain one) */
     int rc_init = RAD_E_STATE, rc_launch = RAD_OK;
     std::vector<uint16_t> y_in, inj, h0;       /* what we hand the kernel */
     std::vector<uint16_t> ye, ew, sh, sg;      /* the gather's inputs */
@@ -32218,6 +32236,10 @@ static void ar_hc_worker(ArHc* t) {
                 std::vector<RadParam> lp = ps;
                 if (!t->coded_seq.empty())
                     lp.push_back(PI("coded", t->coded_seq[(size_t)round % t->coded_seq.size()]));
+                if (!t->hc_ts_seq.empty())
+                    lp.push_back(PI("hc_ts", t->hc_ts_seq[(size_t)round % t->hc_ts_seq.size()]));
+                if (!t->chain_seq.empty())
+                    lp.push_back(PI("chain", t->chain_seq[(size_t)round % t->chain_seq.size()]));
                 a.p = lp.data(); a.n_p = (int)lp.size();
                 t->rc_launch = t->row->launch(&a, nullptr);
                 st_stream_sync(nullptr);
@@ -32535,6 +32557,126 @@ static void ar_hc_forms_case(const Plugin& pl, const std::vector<int>& devs, con
     }
 }
 
+/* The four-rank fused writes' decode forms (r4d_ar_oneshot_Nrank_exact.hip) against the stock
+ * plain kernels: the chained form (the `chain` parameter; outside the engine there is no record,
+ * so it runs its body as the plain one does, which is what this holds), the register form
+ * (r4d_ar4_form_pin 1: one word a thread, the operands read ahead, each peer's link woken, the
+ * LDS-only handshake), and the register form chained. Rows 1..16 at Qwen4-35B-A3B's residual
+ * (n 2048, four streams; 16 rows is the most the default grid of four blocks of 1024 threads gives
+ * one word a thread) and rows 1..12 at Qwen3.8-Flash-Next's (n 2560), plus one shape past the
+ * register form's bound (it must fall back to the plain kernels and agree as well). Six launches
+ * back to back on one instance, so both slot parities and the counters' carry-over are walked;
+ * the chained arms alternate `chain` 1 and 0 a launch, so chained and plain launches follow one
+ * another on the instance. Every rank's y and h after the last compared byte for byte with the
+ * stock arm, whose bytes ar_hc_write_case holds against the host oracle. The gather is checked
+ * with and without the shared arm, on its LDS table (no scratch). */
+static void ar_hc4_forms_case(const Plugin& pl, const std::vector<int>& devs, const char* name,
+                              bool want_gather) {
+    const RadKernelInfo* row = find(pl, name);
+    const std::string nm = std::string(name) + " decode forms";
+    if (!row) { ok(nm.c_str(), false, "row absent"); return; }
+    if ((int)devs.size() < 4) { skip(nm.c_str(), "needs 4 gfx1201 cards"); return; }
+    if (!ar_peer_path_ok(devs, 4)) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
+    if (!pl.pin_ar4_form) { skip(nm.c_str(), "no r4d_ar4_form_pin"); return; }
+    struct Shape { int64_t M, n; };
+    std::vector<Shape> shapes;
+    for (int64_t M : { 1, 2, 3, 4, 5, 8, 12, 16 }) shapes.push_back({ M, 2048 });
+    for (int64_t M : { 1, 4, 8, 12 }) shapes.push_back({ M, 2560 });
+    shapes.push_back({ 32, 2048 });   /* 8192 words over five blocks: past the register form */
+    struct Arm { const char* act; };
+    const std::vector<Arm> arms = want_gather ? std::vector<Arm>{ { nullptr }, { "none" } }
+                                              : std::vector<Arm>{ { nullptr } };
+    /* form 0: stock (plain, unchained); 1: plain, chained; 2: register; 3: register, chained. */
+    static const char* const kForm[] = { "stock", "chained", "register form",
+                                         "register form, chained" };
+    const int W = 4;
+    for (const Arm& arm : arms)
+    for (const Shape& sh : shapes) {
+        const int64_t M = sh.M, n = sh.n, hc = 4, k = want_gather ? 8 : 0, T = M * k;
+        std::vector<int32_t> sorted((size_t)T, -1);
+        if (want_gather) {
+            std::vector<int32_t> ex((size_t)T);
+            uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)M * 1315423911ull) ^ (uint64_t)n;
+            auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+            for (int64_t i = 0; i < T; ++i) {
+                const uint64_t v = rnd();
+                ex[(size_t)i] = (v % 31 == 0) ? -1 : (int32_t)((v >> 8) % 64);
+            }
+            int64_t pos = 0;
+            for (int32_t e = 0; e < 64; ++e)
+                for (int64_t i = 0; i < T; ++i)
+                    if (ex[(size_t)i] == e) sorted[(size_t)pos++] = (int32_t)i;
+        }
+        std::vector<std::vector<ArHc>> runs;
+        bool up = true, ran = true;
+        for (int form = 0; form < 4 && up && ran; ++form) {
+            pl.pin_ar4_form(form >= 2 ? 1 : 0);
+            std::vector<ArHc> t((size_t)W);
+            std::vector<std::thread> th;
+            for (int r = 0; r < W; ++r) {
+                ArHc& x = t[(size_t)r];
+                x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = W;
+                x.M = M; x.n = n; x.hc = hc; x.top_k = k; x.act = arm.act; x.rounds = 6;
+                if (form == 1 || form == 3) x.chain_seq = { 1, 0, 1, 1, 0, 1 };
+                x.y_in.resize((size_t)(M * n));
+                x.inj.resize((size_t)(M * hc));
+                x.h0.resize((size_t)(M * hc * n));
+                uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)(r + 1) * 0x9E3779B97F4A7C15ull) ^
+                              ((uint64_t)M * 1315423911ull) ^ (uint64_t)n;
+                auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+                for (auto& v : x.y_in) v = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 512.0f);
+                /* The gains and the streams are replicated across ranks, as the engine holds them. */
+                uint64_t rc = 0x2545F4914F6CDD1Dull ^ (uint64_t)M ^ ((uint64_t)n << 20);
+                auto rndc = [&]() { rc ^= rc << 13; rc ^= rc >> 7; rc ^= rc << 17; return rc; };
+                for (auto& v : x.inj) v = h_to_bf16(((int64_t)(rndc() % 2001) - 1000) / 4000.0f);
+                for (auto& v : x.h0) v = h_to_bf16(((int64_t)(rndc() % 4001) - 2000) / 512.0f);
+                if (want_gather) {
+                    x.sorted = sorted;
+                    x.ye.resize((size_t)(T * n));
+                    x.ew.resize((size_t)T);
+                    for (auto& v : x.ye) v = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 512.0f);
+                    for (auto& v : x.ew) v = h_to_bf16((float)(rndc() % 1000 + 1) / 1024.0f);
+                    if (arm.act) {
+                        x.sh.resize((size_t)(M * n));
+                        x.sg.resize((size_t)M);
+                        for (auto& v : x.sh) v = h_to_bf16(((int64_t)(rnd() % 4001) - 2000) / 256.0f);
+                        for (auto& v : x.sg) v = h_to_bf16(((int64_t)(rndc() % 801) - 400) / 100.0f);
+                    }
+                }
+                th.emplace_back(ar_hc_worker, &x);
+            }
+            for (std::thread& x : th) x.join();
+            for (const ArHc& x : t) { up = up && x.rc_init == RAD_OK; ran = ran && x.rc_launch == RAD_OK; }
+            if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+            runs.push_back(std::move(t));
+        }
+        pl.pin_ar4_form(-1);
+        const std::string at = fmt(" M=%lld n=%lld hc=%lld%s", (long long)M, (long long)n,
+                                   (long long)hc, want_gather ? (arm.act ? ", top_k 8, shared arm"
+                                                                         : ", top_k 8") : "");
+        ok((nm + at + ": every form launches").c_str(), up && ran && runs.size() == 4);
+        if (!up || !ran || runs.size() != 4) continue;
+        for (size_t f = 1; f < 4; ++f) {
+            int64_t bad = 0, nz = 0;
+            for (int r = 0; r < W; ++r) {
+                const ArHc& a = runs[0][(size_t)r];
+                const ArHc& b = runs[f][(size_t)r];
+                for (size_t i = 0; i < a.y_out.size(); ++i) bad += a.y_out[i] != b.y_out[i];
+                for (size_t i = 0; i < a.h_out.size(); ++i) { bad += a.h_out[i] != b.h_out[i]; nz += b.h_out[i] != 0; }
+            }
+            /* Every rank's y agrees as well (the fold is symmetric), and something was written. */
+            int64_t skew = 0;
+            for (int r = 1; r < W; ++r)
+                for (size_t i = 0; i < runs[f][0].y_out.size(); ++i)
+                    skew += runs[f][0].y_out[i] != runs[f][(size_t)r].y_out[i];
+            ok((nm + at + ", " + kForm[f] + ": byte-identical to stock after six launches").c_str(),
+               bad == 0 && skew == 0 && nz > M * hc * n,
+               fmt("%lld bytes differ from stock, %lld between the ranks", (long long)bad,
+                   (long long)skew));
+        }
+    }
+}
+
 /* The coded form of the two fused writes (r4d_ar_hc_write_coded_kernel: the push at ~12.1 bits a
  * bf16 value, the chunk codec of the four-rank coded two-shot) against the plain kernels, through
  * the `coded` launch parameter, from one row to a prefill chunk twice the usual size. Six launches
@@ -32707,6 +32849,94 @@ static void ar_hc_coded_case(const Plugin& pl, const std::vector<int>& devs, con
                 skew += runs[f][0].y_out[i] != runs[f][1].y_out[i];
             ok((nm + at + ", " + kWhat[f]).c_str(), bad == 0 && skew == 0 && nz > M * hc * n,
                fmt("%lld bytes differ from the plain kernels, %lld between the ranks", (long long)bad,
+                   (long long)skew));
+        }
+    }
+}
+
+/* The four-rank fused write as a two-shot (r4d_ar_hc_write_twoshot_4rank, plain and coded; the
+ * `hc_ts` launch parameter picks it, R4D_AR4_HC_TS in a serving engine) against the one-shot fused
+ * write, which ar_hc_write_case holds to the host oracle. Six launches on one instance a run, so
+ * both slot parities and the counters' carry-over are walked. Arms: 0 the one-shot; 1 the plain
+ * two-shot; 2 the coded two-shot (plain where the message is not whole waves a rank); 3 the three
+ * forms mixed on one instance, so each lands on a slot another left. Every arm must leave the same
+ * y and h bytes on every rank. Shapes: Flash-Next's residual (n 2560, four streams) from a decode
+ * row to a 2048-row chunk, then messages the two-shot declines (fewer words than ranks, words not
+ * divisible by four), which keep the one-shot under `hc_ts` and must agree too. */
+static void ar_hc_twoshot4_case(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    const std::string nm = std::string(name) + " two-shot forms";
+    if (!row) { ok(nm.c_str(), false, "row absent"); return; }
+    if ((int)devs.size() < 4) { skip(nm.c_str(), "needs 4 gfx1201 cards"); return; }
+    if (!ar_peer_path_ok(devs, 4)) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
+    struct Shape { int64_t M, n, hc; int pat; const char* note; };
+    std::vector<Shape> shapes;
+    for (int64_t M : { 1, 3, 8, 13, 64, 100, 256, 1024, 2048 })
+        shapes.push_back({ M, 2560, 4, (int)(M % 3), "" });
+    shapes.push_back({ 77, 256, 2, 2, "" });
+    shapes.push_back({ 1000, 1024, 8, 1, "" });
+    shapes.push_back({ 6, 64, 2, 0, " (not whole waves: plain two-shot)" });
+    shapes.push_back({ 1, 8, 2, 1, " (one word: the one-shot)" });
+    shapes.push_back({ 33, 1000, 4, 1, " (4125 words: the one-shot)" });
+    static const char* const kPat[] = { "uniform", "rough", "paths" };
+    static const std::vector<int> kTs[]    = { { 0 }, { 1 }, { 1 }, { 0, 1, 1, 0, 1, 1 } };
+    static const std::vector<int> kCoded[] = { { 0 }, { 0 }, { 1 }, { 0, 0, 1, 1, 1, 0 } };
+    static const char* const kWhat[] = { "", "plain two-shot: byte-identical to the one-shot after six launches",
+                                         "coded two-shot: byte-identical to the one-shot after six launches",
+                                         "one-shot, plain and coded mixed on one instance: byte-identical too" };
+    constexpr int kArms = 4;
+    for (const Shape& sh : shapes) {
+        const int64_t M = sh.M, n = sh.n, hc = sh.hc;
+        std::vector<ArHc> proto(4);
+        for (int r = 0; r < 4; ++r) {
+            ArHc& x = proto[(size_t)r];
+            x.row = row; x.rank = r; x.dev = devs[(size_t)r]; x.world = 4;
+            x.M = M; x.n = n; x.hc = hc; x.top_k = 0; x.rounds = 6;
+            x.y_in.resize((size_t)(M * n));
+            x.inj.resize((size_t)(M * hc));
+            x.h0.resize((size_t)(M * hc * n));
+            uint64_t rs = 0x9E3779B97F4A7C15ull ^ ((uint64_t)(r + 1) * 0x9E3779B97F4A7C15ull) ^
+                          ((uint64_t)M * 1315423911ull) ^ ((uint64_t)n * 2654435761ull);
+            auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+            for (int64_t i = 0; i < M * n; ++i)
+                x.y_in[(size_t)i] = ar_hc_coded_bits(sh.pat, r, i, rnd());
+            /* The gains and the streams are replicated across ranks, as the engine holds them. */
+            uint64_t rc = 0x2545F4914F6CDD1Dull ^ (uint64_t)M ^ ((uint64_t)n << 20);
+            auto rndc = [&]() { rc ^= rc << 13; rc ^= rc >> 7; rc ^= rc << 17; return rc; };
+            for (auto& v : x.inj) v = h_to_bf16(((int64_t)(rndc() % 2001) - 1000) / 4000.0f);
+            for (auto& v : x.h0) v = h_to_bf16(((int64_t)(rndc() % 4001) - 2000) / 512.0f);
+        }
+        std::vector<std::vector<ArHc>> runs;
+        bool up = true, ran = true;
+        for (int arm = 0; arm < kArms && up && ran; ++arm) {
+            std::vector<ArHc> t = proto;
+            std::vector<std::thread> th;
+            for (ArHc& x : t) {
+                x.hc_ts_seq = kTs[arm];
+                x.coded_seq = kCoded[arm];
+                th.emplace_back(ar_hc_worker, &x);
+            }
+            for (std::thread& x : th) x.join();
+            for (const ArHc& x : t) { up = up && x.rc_init == RAD_OK; ran = ran && x.rc_launch == RAD_OK; }
+            if (row->fini) for (ArHc& x : t) if (x.inst) row->fini(x.inst);
+            for (ArHc& x : t) { std::vector<uint16_t>().swap(x.h0); std::vector<uint16_t>().swap(x.y_in); }
+            runs.push_back(std::move(t));
+        }
+        const std::string at = fmt(" M=%lld n=%lld hc=%lld %s%s", (long long)M, (long long)n,
+                                   (long long)hc, kPat[sh.pat], sh.note);
+        ok((nm + at + ": every arm launches").c_str(), up && ran && runs.size() == (size_t)kArms);
+        if (!up || !ran || runs.size() != (size_t)kArms) continue;
+        for (size_t f = 1; f < (size_t)kArms; ++f) {
+            int64_t bad = 0, nz = 0, skew = 0;
+            for (int r = 0; r < 4; ++r) {
+                const ArHc& a = runs[0][(size_t)r];
+                const ArHc& b = runs[f][(size_t)r];
+                for (size_t i = 0; i < a.y_out.size(); ++i) bad += a.y_out[i] != b.y_out[i];
+                for (size_t i = 0; i < a.h_out.size(); ++i) { bad += a.h_out[i] != b.h_out[i]; nz += b.h_out[i] != 0; }
+                for (size_t i = 0; r && i < b.y_out.size(); ++i) skew += b.y_out[i] != runs[f][0].y_out[i];
+            }
+            ok((nm + at + ", " + kWhat[f]).c_str(), bad == 0 && skew == 0 && nz > M * hc * n,
+               fmt("%lld elements differ from the one-shot, %lld between the ranks", (long long)bad,
                    (long long)skew));
         }
     }
@@ -39218,6 +39448,14 @@ static void device_phase(const Plugin& pl) {
         std::printf("  %s\n", n);
         ar_lane_forms(pl, devs, n);
     }
+    /* The same forms off the lane: the serial coded wire (R4D_AR4_CODED) on the two-shot row and
+     * on the one-shot row's two-shot hand-off. Device rows only: a host instance never codes. */
+    for (const char* n : { "ar_twoshot_4rank_exact", "ar_oneshot_4rank_exact" }) {
+        if (!sel(n)) continue;
+        if (!g_case) std::printf("\ncross-rank, serial coded wire\n");
+        std::printf("  %s\n", n);
+        ar_lane_forms(pl, devs, n, 0);
+    }
     /* The fused write rows at both widths and both gathers. The `_host` twins take the same
      * calls; they differ only in where the mailbox lives. */
     for (const char* base : { "ar_hc_write", "ar_gather_hc_write",
@@ -39233,6 +39471,13 @@ static void device_phase(const Plugin& pl) {
                 ar_hc_forms_case(pl, devs, n.c_str(), std::strstr(base, "gather") != nullptr);
                 ar_hc_coded_case(pl, devs, n.c_str(), std::strstr(base, "gather") != nullptr);
             }
+            /* The four-rank write's two-shot forms (R4D_AR4_HC_TS); the host twin runs them plain. */
+            if (!std::strcmp(base, "ar_hc_write_4rank"))
+                ar_hc_twoshot4_case(pl, devs, n.c_str());
+            /* The four-rank decode forms (chained, register); device rows only, since the entry
+             * keeps a host mailbox on the plain kernels. */
+            if (std::strstr(base, "4rank") && n == base)
+                ar_hc4_forms_case(pl, devs, n.c_str(), std::strstr(base, "gather") != nullptr);
         }
     }
     /* The wide rows at every width are dispatched above and skip themselves, naming the width

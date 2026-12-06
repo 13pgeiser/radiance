@@ -4198,6 +4198,36 @@ TEST(flashnext_tp4_replicates_kv_heads_and_splits_expert_widths) {
                 CHECK(rad::arch::ar_exact_write_takes(g2, T) == rad::arch::ar_wire_is_exact(g2, T));
         }
     }
+    /* g.ar4_write_rows (RADIANCE_TP4_FUSED_WRITE in qwen4exp_fp8) widens the four-rank fused
+     * write past the decode and verify rows, at most to max_tok, never narrows it, and leaves the
+     * fused gather's bound and every other width alone. The lossy wire still keeps a message it
+     * would send compressed. */
+    {
+        rad::arch::Geom g4{};
+        g4.world = 4; g4.n_embd = 2560; g4.wire_exact = 1; g4.wire_min_bytes = 128 * 1024;
+        g4.max_tok = 2048; g4.max_seqs = 8; g4.max_spec = 3;
+        g4.ar4_write_rows = 512;
+        CHECK_EQ(rad::arch::ar_wide_write_rows(g4), (int64_t)32);
+        CHECK_EQ(rad::arch::ar_exact_write_rows(g4), (int64_t)512);
+        CHECK_EQ(rad::arch::ar_gather_write_rows(g4), (int64_t)32);
+        CHECK(rad::arch::ar_exact_write_takes(g4, 33));
+        CHECK(rad::arch::ar_exact_write_takes(g4, 512));
+        CHECK(!rad::arch::ar_exact_write_takes(g4, 513));
+        g4.ar4_write_rows = 16;                             /* under the stock bound: stock */
+        CHECK_EQ(rad::arch::ar_exact_write_rows(g4), (int64_t)32);
+        g4.ar4_write_rows = 1 << 20;                        /* past max_tok: max_tok */
+        CHECK_EQ(rad::arch::ar_exact_write_rows(g4), g4.max_tok);
+        CHECK(rad::arch::ar_exact_write_takes(g4, 2048));
+        g4.wire_exact = 0;
+        CHECK(!rad::arch::ar_exact_write_takes(g4, 512));   /* 2.5 MiB goes on the ti8 wire */
+        rad::arch::Geom g2 = g4;
+        g2.world = 2;
+        CHECK_EQ(rad::arch::ar_exact_write_rows(g2), g2.max_tok);
+        CHECK_EQ(rad::arch::ar_gather_write_rows(g2), g2.max_tok);
+        rad::arch::Geom g8 = g4;
+        g8.world = 8;
+        CHECK_EQ(rad::arch::ar_exact_write_rows(g8), (int64_t)0);
+    }
     /* The four-rank fused gather takes the fused write's steps, within one MoE pass. Only the
      * exact bound exists at four (the rotated form is never declared, so `rows6` is 0), and a step
      * the write declines keeps its plain gather. At two ranks ar_wire_is_exact picks the bound. */

@@ -312,8 +312,23 @@ inline int64_t ar_wide_write_rows(const Geom& g) {
 }
 
 /* Rows the exact fused write is declared for: every step at two ranks, decode and verify steps at
- * four (ar_wide_write_rows), none otherwise. */
+ * four (ar_wide_write_rows), none otherwise. At four a plugin may widen it with g.ar4_write_rows
+ * (at most max_tok); the steps past the decode heights then go through the write's two-shot form
+ * where libr4d's R4D_AR4_HC_TS selects it (docs/branches/qwen4-v250-port.md). */
 inline int64_t ar_exact_write_rows(const Geom& g) {
+    if (g.world == 2) return g.max_tok;
+    if (g.world == 4) {
+        const int64_t wide = ar_wide_write_rows(g);
+        if (g.ar4_write_rows <= wide) return wide;
+        return g.ar4_write_rows < g.max_tok ? g.ar4_write_rows : g.max_tok;
+    }
+    return 0;
+}
+
+/* Rows the fused MoE gather (ar_gather_hc_write) is declared for: the stock bound whatever
+ * ar4_write_rows says. The gather's sum is the message, and a two-shot form would need the whole
+ * gathered output before any shard goes out, so it has no wide form yet. */
+inline int64_t ar_gather_write_rows(const Geom& g) {
     if (g.world == 2) return g.max_tok;
     if (g.world == 4) return ar_wide_write_rows(g);
     return 0;
@@ -321,16 +336,16 @@ inline int64_t ar_exact_write_rows(const Geom& g) {
 
 /* Whether a four-rank step takes the fused write (ar_hc_write, exact one-shot only). Both must hold:
  *
- *   rows      T <= ar_wide_write_rows (decode and verify steps). Larger steps keep the separate
- *             `all_reduce`, whose size bands choose one-shot or two-shot. This is a cost bound,
- *             not a correctness one.
+ *   rows      T <= ar_exact_write_rows (decode and verify steps, unless g.ar4_write_rows widens
+ *             it). Larger steps keep the separate `all_reduce`, whose size bands choose one-shot
+ *             or two-shot. This is a cost bound, not a correctness one.
  *   exact     --tp-wire exact, or a message the four-rank lossy row sends exact anyway
  *             (not a multiple of kArWideWireTile, or under `min_bytes`).
  *
  * ar_wire_is_exact stays false off two ranks: the embedding's collective uses it to ask whether
  * layer 0's fused norm absorbs the reduction, and at four ranks none does. */
 inline bool ar_wide_write_exact(const Geom& g, int64_t T) {
-    if (g.world != 4 || T < 1 || T > ar_wide_write_rows(g)) return false;
+    if (g.world != 4 || T < 1 || T > ar_exact_write_rows(g)) return false;
     const int64_t numel = T * g.n_embd;
     if (numel <= 0) return false;
     if (g.wire_exact) return true;

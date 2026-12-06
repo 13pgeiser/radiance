@@ -5508,6 +5508,10 @@ extern "C" int rad_kernel_chain(int i) {
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
         "ar_hc_write", "ar_gather_hc_write",
+        /* ...and the four-rank exact pair (r4d_ar_oneshot_Nrank_exact.hip), at up to 32 rows: their
+         * one-shot and register forms chain, the two-shot form (R4D_AR4_HC_TS) and the gather's
+         * inverse-table form stay plain; R4D_AR4_HC_CHAIN=0 keeps all of them plain */
+        "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
         /* the routed GEMM's other formats at decode heights (r4d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
         "moe_gemm_w4a8", "moe_gemm_w4a8_mod4",
