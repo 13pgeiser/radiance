@@ -80,13 +80,15 @@ struct CtState {
     int32_t  ti_tok[kCtMaxSlots], ti_row[kCtMaxSlots], ti_job[kCtMaxSlots];
     int      n_tail = 0;
 
-    /* Scratch: the pass's activation rows prepared for VNNI, the gate_up output, the down input. */
-    std::vector<uint8_t>  a_abs;       /* [kCtMaxRows][kCtMaxEmbd] */
-    std::vector<uint64_t> a_neg;       /* [kCtMaxRows][kCtMaxEmbd / 64] */
+    /* Scratch: the pass's activation rows prepared for VNNI (signed codes + per-lane 128*sum(a)
+     * bias so unsigned-biased weights (w ^ 0x80) never overflow int8_t(-128)), the gate_up output,
+     * and the down input. */
+    std::vector<int8_t>   a_q;         /* [kCtMaxRows][kCtMaxEmbd] */
+    std::vector<int32_t>  a_bias;      /* [kCtMaxRows][kCtMaxEmbd / 8] (16 lanes per 128-block) */
     std::vector<float>    a_sc;        /* [kCtMaxRows][kCtMaxEmbd / 128] */
     std::vector<float>    gbuf;        /* [kCtMaxSlots][2 * kCtMaxFf] */
-    std::vector<uint8_t>  q_abs;       /* [kCtMaxSlots][kCtMaxFf] */
-    std::vector<uint64_t> q_neg;       /* [kCtMaxSlots][kCtMaxFf / 64] */
+    std::vector<int8_t>   q_q;         /* [kCtMaxSlots][kCtMaxFf] */
+    std::vector<int32_t>  q_bias;      /* [kCtMaxSlots][kCtMaxFf / 8] */
     std::vector<float>    q_sc;        /* [kCtMaxSlots][kCtMaxFf / 128] */
 
     /* Counters, thread 0's. */

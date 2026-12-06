@@ -131,12 +131,12 @@ struct Pool {
         x.plane = plane.data();
         x.hst = &st;
         x.layers.resize(kCtMaxLayers);
-        x.a_abs.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
-        x.a_neg.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 64), 0);
+        x.a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
+        x.a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
         x.a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
         x.gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-        x.q_abs.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-        x.q_neg.assign((size_t)kCtMaxSlots * (kCtMaxFf / 64), 0);
+        x.q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
+        x.q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
         x.q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
         x.last_log_ns = rad_mono_ns();
         x.eng_idle.store(0);   /* as after Ctx::ct_kick: thread 0 polls */
@@ -301,6 +301,31 @@ TEST(an_idle_pool_sleeps_and_a_kick_wakes_it) {
     CHECK(rel < 1e-2);
     CHECK(p.x.t0_sleeps >= 1);
     CHECK(ms < 500.0);
+}
+
+/* Regression test: weights equal to int8_t(-128) (valid under libquant clamp=full) paired with
+ * negative activations must not overflow 8-bit signed negation and flip the product sign. */
+TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
+    if (!have_vnni()) SKIP("the host has no AVX-512 VNNI");
+    const int64_t E = 256;
+    std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
+    /* Populate gate_up and down weights heavily with -128 (0x80) and activations with negative codes. */
+    for (Expert& e : ex) {
+        for (size_t i = 0; i < e.gu.size(); ++i) e.gu[i] = (i % 3 == 0) ? (int8_t)-128 : code();
+        for (size_t i = 0; i < e.dn.size(); ++i) e.dn[i] = (i % 3 == 0) ? (int8_t)-128 : code();
+    }
+    Pool p(2);
+    const int layer = 2;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = p.x.layers[(size_t)layer].wmax = 128;
+    p.start();
+    Pass ps = make_pass(4, 2, E, 128, 2);
+    for (size_t i = 0; i < ps.aq.size(); ++i)
+        ps.aq[i] = (i % 2 == 0) ? (int8_t)-128 : (int8_t)-64;
+    double rel = 1;
+    run_pass(p, ps, ex, layer, 1, &rel);
+    p.stop();
+    std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
+    CHECK(rel < 1e-2);
 }
 
 RAD_TEST_MAIN()

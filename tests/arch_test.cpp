@@ -17854,3 +17854,46 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
 
     restore_env();
 }
+
+/* Mixed int8 gate_up (fmt == 10) + IQR trellis down (fmt == 11) both share served8 = "i8a8h",
+ * so MoeQ::ct_ok must check fmt[0] == 10 && fmt[1] == 10 rather than strcmp(served8, "i8a8h"). */
+TEST(moe_cpu_tail_rejects_mixed_i8_gate_up_and_trellis_down) {
+    RadModelMeta meta = raon1_meta();
+    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8.transform, "fwht128");
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&tq));
+
+    /* Pure rotated int8 on both projections: CPU tail is allowed. */
+    {
+        RadBuilder b;
+        b.refuse = { "moe_gather_inv" };
+        b.encs = { { "ffn_gate_up_exps", i8 }, { "ffn_down_exps", i8 }, { "moe.experts", i8 },
+                   { "", rad_enc_plain(RAD_BF16) } };
+        b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(raon1mini::models[0]->layers[1].moe.ct_ok);
+    }
+
+    /* Mixed rotated int8 gate_up + IQR trellis down: CPU tail must be disabled. */
+    {
+        RadBuilder b;
+        b.refuse = { "moe_gather_inv" };
+        b.encs = { { "ffn_gate_up_exps", i8 }, { "ffn_down_exps", tq }, { "moe.experts", i8 },
+                   { "", rad_enc_plain(RAD_BF16) } };
+        b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1152 } } };
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(!raon1mini::models[0]->layers[1].moe.ct_ok);
+    }
+}

@@ -1302,8 +1302,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         a8 ? kMoeFmts[fmt[0]].served8 : kMoeFmts[fmt[0]].served,
         a8 && !down_codebook_fp8 ? kMoeFmts[fmt[1]].served8 : kMoeFmts[fmt[1]].served
     };
-    ct_ok = a8 && edtype[0] && edtype[1] && !std::strcmp(edtype[0], "i8a8h") &&
-            !std::strcmp(edtype[1], "i8a8h");
+    /* Only plain rotated int8 (fmt == 10) for BOTH gate_up and down is served by the CPU tail;
+     * IQR trellis (fmt == 11) also uses served8 = "i8a8h" and must never bind to CPU tail. */
+    ct_ok = a8 && fmt[0] == 10 && fmt[1] == 10;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit) -> int {

@@ -105,36 +105,47 @@ void fwht128(float* v) {
             }
 }
 
-/* |codes| and the sign masks of one row of n int8 codes (n % 64 == 0). */
-__attribute__((target("avx512f,avx512bw"))) void prep_row(const int8_t* q, int n, uint8_t* abs,
-                                                          uint64_t* neg) {
-    for (int i = 0; i < n; i += 64) {
-        const __m512i v = _mm512_loadu_si512((const void*)(q + i));
-        _mm512_storeu_si512((void*)(abs + i), _mm512_abs_epi8(v));
-        neg[i / 64] = (uint64_t)_mm512_movepi8_mask(v);
+/* Signed activation codes and per-lane 128*sum(a) bias for each 128-element block (n % 128 == 0).
+ * Biasing weights to unsigned (w ^ 0x80) and subtracting this per-lane bias avoids int8_t(-128)
+ * negation overflow when a < 0 and w == -128 (clamp=full). */
+__attribute__((target("avx512f,avx512bw,avx512vnni"))) void prep_row(const int8_t* q, int n,
+                                                                     int8_t* dst_q,
+                                                                     int32_t* bias) {
+    const __m512i z = _mm512_setzero_si512();
+    const __m512i c128 = _mm512_set1_epi8((char)0x80);
+    for (int i = 0; i < n; i += 128) {
+        const __m512i a0 = _mm512_loadu_si512((const void*)(q + i));
+        const __m512i a1 = _mm512_loadu_si512((const void*)(q + i + 64));
+        _mm512_storeu_si512((void*)(dst_q + i), a0);
+        _mm512_storeu_si512((void*)(dst_q + i + 64), a1);
+        __m512i bsum = _mm512_dpbusd_epi32(z, c128, a0);
+        bsum = _mm512_dpbusd_epi32(bsum, c128, a1);
+        _mm512_storeu_si512((void*)(bias + (i / 128) * 16), bsum);
     }
 }
 
 /* out[r] = sum over nb 128-blocks of dot(a_r, w) * asc_r[b >> ash] * wsc[b], for R rows. The int8
- * product is |a| (u8) against w with a's sign applied (VNNI's u8 x s8). */
+ * product uses unsigned-biased weights (w ^ 0x80) against signed a_r (VNNI u8 x s8) minus the
+ * precomputed per-lane 128*sum(a_r), exact across the full [-128, 127] x [-128, 127] range. */
 template <int R>
 __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void dot_rows(
-    const int8_t* w, const uint16_t* ws, int nb, const uint8_t* const* ab, const uint64_t* const* ng,
-    const float* const* asc, int ash, float* out) {
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* abias, const float* const* asc, int ash, float* out) {
     __m512 f[R];
     for (int r = 0; r < R; ++r) f[r] = _mm512_setzero_ps();
     const __m512i z = _mm512_setzero_si512();
+    const __m512i c80 = _mm512_set1_epi8((char)0x80);
     for (int b = 0; b < nb; ++b) {
-        const __m512i w0 = _mm512_loadu_si512((const void*)(w + b * 128));
-        const __m512i w1 = _mm512_loadu_si512((const void*)(w + b * 128 + 64));
+        const __m512i w0 = _mm512_xor_si512(_mm512_loadu_si512((const void*)(w + b * 128)), c80);
+        const __m512i w1 = _mm512_xor_si512(_mm512_loadu_si512((const void*)(w + b * 128 + 64)), c80);
         const float wsc = rad_bf16_to_f32(ws[b]);
         for (int r = 0; r < R; ++r) {
-            const __m512i a0 = _mm512_loadu_si512((const void*)(ab[r] + b * 128));
-            const __m512i a1 = _mm512_loadu_si512((const void*)(ab[r] + b * 128 + 64));
-            const __m512i s0 = _mm512_mask_sub_epi8(w0, (__mmask64)ng[r][2 * b], z, w0);
-            const __m512i s1 = _mm512_mask_sub_epi8(w1, (__mmask64)ng[r][2 * b + 1], z, w1);
-            __m512i acc = _mm512_dpbusd_epi32(z, a0, s0);
-            acc = _mm512_dpbusd_epi32(acc, a1, s1);
+            const __m512i a0 = _mm512_loadu_si512((const void*)(aq[r] + b * 128));
+            const __m512i a1 = _mm512_loadu_si512((const void*)(aq[r] + b * 128 + 64));
+            const __m512i bs = _mm512_loadu_si512((const void*)(abias[r] + b * 16));
+            __m512i acc = _mm512_dpbusd_epi32(z, w0, a0);
+            acc = _mm512_dpbusd_epi32(acc, w1, a1);
+            acc = _mm512_sub_epi32(acc, bs);
             f[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_set1_ps(asc[r][b >> ash] * wsc),
                                    f[r]);
         }
@@ -144,14 +155,14 @@ __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void dot_rows(
 
 /* dot_rows over any number of rows, four at a time. */
 __attribute__((target("avx512f,avx512bw,avx512vnni"))) void dot_any(
-    const int8_t* w, const uint16_t* ws, int nb, const uint8_t* const* ab, const uint64_t* const* ng,
-    const float* const* asc, int ash, int nr, float* out) {
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* abias, const float* const* asc, int ash, int nr, float* out) {
     int r = 0;
-    for (; r + 4 <= nr; r += 4) dot_rows<4>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r);
+    for (; r + 4 <= nr; r += 4) dot_rows<4>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r);
     switch (nr - r) {
-    case 3: dot_rows<3>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r); break;
-    case 2: dot_rows<2>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r); break;
-    case 1: dot_rows<1>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r); break;
+    case 3: dot_rows<3>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 2: dot_rows<2>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 1: dot_rows<1>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
     default: break;
     }
 }
@@ -234,12 +245,12 @@ void ct_worker(CtState& x, int id) {
             x.item0[0][x.n_jobs] = ia;
             x.item0[2][x.n_jobs] = ic;
             x.n_tail = ti;
-            /* The activation rows, once: |codes|, signs and scales. */
+            /* The activation rows, once: signed codes, per-lane bias, and scales. */
             const int nas = x.n_embd / x.a_group;
             for (int r = 0; r < x.rows; ++r) {
                 prep_row(x.box->aq + (size_t)r * x.n_embd, x.n_embd,
-                         x.a_abs.data() + (size_t)r * kCtMaxEmbd,
-                         x.a_neg.data() + (size_t)r * (kCtMaxEmbd / 64));
+                         x.a_q.data() + (size_t)r * kCtMaxEmbd,
+                         x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
                 for (int s = 0; s < nas; ++s)
                     x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = x.box->as[(size_t)r * nas + s];
             }
@@ -285,13 +296,13 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[0][j]) * kGuChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kGuChunk, 2 * fc);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const uint8_t* ab[kCtMaxSlots];
-            const uint64_t* ng[kCtMaxSlots];
+            const int8_t* aq[kCtMaxSlots];
+            const int32_t* abias[kCtMaxSlots];
             const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int t = x.ti_tok[x.job_ti[j] + r];
-                ab[r] = x.a_abs.data() + (size_t)t * kCtMaxEmbd;
-                ng[r] = x.a_neg.data() + (size_t)t * (kCtMaxEmbd / 64);
+                aq[r] = x.a_q.data() + (size_t)t * kCtMaxEmbd;
+                abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
                 asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
             }
             const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
@@ -299,7 +310,7 @@ void ct_worker(CtState& x, int id) {
             const int nb = n_embd / 128;
             float out[kCtMaxSlots];
             for (int64_t n = n0; n < n1; ++n) {
-                dot_any(W + n * n_embd, S + n * nb, nb, ab, ng, asc, ash, nr, out);
+                dot_any(W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
                 const int64_t col = (n / fc) * wmax + (n % fc);
                 for (int r = 0; r < nr; ++r)
                     x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
@@ -332,8 +343,8 @@ void ct_worker(CtState& x, int id) {
                 }
                 x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
             }
-            prep_row(q, (int)fc, x.q_abs.data() + (size_t)ti * kCtMaxFf,
-                     x.q_neg.data() + (size_t)ti * (kCtMaxFf / 64));
+            prep_row(q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
+                     x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
         }
         barrier();
 
@@ -349,20 +360,20 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[2][j]) * kDnChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kDnChunk, n_embd);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const uint8_t* ab[kCtMaxSlots];
-            const uint64_t* ng[kCtMaxSlots];
+            const int8_t* aq[kCtMaxSlots];
+            const int32_t* abias[kCtMaxSlots];
             const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int ti = x.job_ti[j] + r;
-                ab[r] = x.q_abs.data() + (size_t)ti * kCtMaxFf;
-                ng[r] = x.q_neg.data() + (size_t)ti * (kCtMaxFf / 64);
+                aq[r] = x.q_q.data() + (size_t)ti * kCtMaxFf;
+                abias[r] = x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8);
                 asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
             }
             const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
             const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
             float out[kCtMaxSlots];
             for (int64_t n = n0; n < n1; ++n) {
-                dot_any(W + n * fc, S + n * nb, nb, ab, ng, asc, 0, nr, out);
+                dot_any(W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
                 for (int r = 0; r < nr; ++r)
                     x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] = rad_f32_to_bf16(out[r]);
             }
@@ -454,12 +465,12 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
-    x->a_abs.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
-    x->a_neg.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 64), 0);
+    x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
+    x->a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
     x->a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
     x->gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-    x->q_abs.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-    x->q_neg.assign((size_t)kCtMaxSlots * (kCtMaxFf / 64), 0);
+    x->q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
+    x->q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
     x->q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
     x->last_log_ns = rad_mono_ns();
     CtState* xs = x.get();
@@ -514,17 +525,41 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
     bool all = true;
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};
-        bool usable = true;
+        int32_t part_slots[4] = { -1, -1, -1, -1 };
+        const int64_t fc = d.wq[e & 1];
+        bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr;
         for (int k = 0; k < 4 && usable; ++k) {
             const rad_weight w = d.parts[e * 4 + k];
-            if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) { usable = false; break; }
+            if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0 ||
+                (size_t)w >= program_->weights.size()) {
+                usable = false;
+                break;
+            }
+            /* Only plain row-major int8 codes + bf16 1x128 scales (no relayout / bit-packed
+             * trellis / f32 scales) are readable by ct_worker and ct_fallback_job. */
+            const WeightInfo& wi = program_->weights[(size_t)w];
+            const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+            const int64_t want_b = (k == 0) ? (2 * fc * d.n_embd)
+                                 : (k == 1) ? (2 * fc * (d.n_embd / 128) * 2)
+                                 : (k == 2) ? (d.n_embd * fc)
+                                            : (d.n_embd * (fc / 128) * 2);
+            const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+            if (!wi.layout_tag.empty() || wi.decl.dtype != want_dt || got_b != want_b) {
+                usable = false;
+                break;
+            }
             const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
             if (m.next >= 0) { usable = false; break; }
             const WeightTable& t = wtabs_[(size_t)m.slot];
             if (!t.dev || !t.checked) { all = false; usable = false; break; }
             ent[k] = (void**)t.dev + m.entry;
+            part_slots[k] = m.slot;
+        }
+        if (usable) {
             std::vector<int32_t>& sl = x.layers[(size_t)layer].slots;
-            if (std::find(sl.begin(), sl.end(), m.slot) == sl.end()) sl.push_back(m.slot);
+            for (int k = 0; k < 4; ++k)
+                if (part_slots[k] >= 0 && std::find(sl.begin(), sl.end(), part_slots[k]) == sl.end())
+                    sl.push_back(part_slots[k]);
         }
         for (int k = 0; k < 4; ++k)
             __atomic_store_n(&map[e * 4 + k], usable ? (void*)ent[k] : nullptr, __ATOMIC_RELAXED);
