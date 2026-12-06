@@ -601,6 +601,11 @@ AVX_KERNEL(had_quant_act_i8g) {
     return had_quant_q8(a, 127.0f, 128);
 }
 
+AVX_KERNEL(had_quant_act_fp8) {
+    if (p_int(a, "group", 0) != 128) return RAD_E_SHAPE;
+    return had_quant_q8(a, 448.0f);
+}
+
 /* ---------------------------------------------------------------- the Gram accumulator
  *
  * h[k1][k2] += sum over rows of x[m][k1] * x[m][k2], where x is the dequantised E4M3 input, or a

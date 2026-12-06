@@ -441,6 +441,33 @@ REF_OP_DECL(ref_dsa_token_score);
 REF_OP_DECL(ref_dsa_token_select);
 REF_OP_DECL(ref_mla_attn_sparse);
 
+/* Hy4Flash ops */
+REF_OP_DECL(ref_attn_kv_sink);
+REF_OP_DECL(ref_dfly_sel);
+REF_OP_DECL(ref_dsa_query_i8);
+REF_OP_DECL(ref_engram_gate);
+REF_OP_DECL(ref_engram_gate_ihc_attn);
+REF_OP_DECL(ref_engram_ids);
+REF_OP_DECL(ref_engram_ids_multi);
+REF_OP_DECL(ref_engram_norm);
+REF_OP_DECL(ref_gate_mul);
+REF_OP_DECL(ref_grid_embed_sf);
+REF_OP_DECL(ref_had_quant_act_fp8);
+REF_OP_DECL(ref_idx_pool_gated);
+REF_OP_DECL(ref_idx_pool_gated_fp8);
+REF_OP_DECL(ref_idx_pool_gated_i8);
+REF_OP_DECL(ref_idx_score);
+REF_OP_DECL(ref_ihc_post);
+REF_OP_DECL(ref_ihc_pre);
+REF_OP_DECL(ref_mla_attn_paged_sink);
+REF_OP_DECL(ref_mla_attn_sel_sink);
+REF_OP_DECL(ref_mla_expand_gate);
+REF_OP_DECL(ref_mla_expand_gate_had_quant_i8g);
+REF_OP_DECL(ref_mla_kv_split);
+REF_OP_DECL(ref_mla_project_kv);
+REF_OP_DECL(ref_rmsnorm_ihc_junction);
+REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
+
 #undef REF_OP_DECL
 
 }  /* extern "C" */

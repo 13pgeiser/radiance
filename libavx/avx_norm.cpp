@@ -526,6 +526,54 @@ AVX_KERNEL(grid_embed_cpe) { return grid_embed_bilinear(a, true); }
 /* grid_embed_hw: each axis onto the grid's own extent (Inkling 2's position embedding). */
 AVX_KERNEL(grid_embed_hw) { return grid_embed_bilinear(a, false); }
 
+/* ------------------------------------------------------------------ grid_embed_sf */
+static void sf_taps(int64_t at, int64_t size, int64_t side, double offset, int64_t t[2],
+                    float w[2]) {
+    if (size < 1) size = 1;
+    at = at < 0 ? 0 : (at >= size ? size - 1 : at);
+    const float inv = size == side ? 1.0f : (float)(1.0 / (((double)size + offset) / (double)side));
+    float src = inv * ((float)at + 0.5f) - 0.5f;
+    if (src < 0.0f) src = 0.0f;
+    int64_t i0 = (int64_t)src;
+    if (i0 > side - 1) i0 = side - 1;
+    t[0] = i0;
+    t[1] = i0 < side - 1 ? i0 + 1 : i0;
+    float l = src - (float)i0;
+    l = l < 0.0f ? 0.0f : (l > 1.0f ? 1.0f : l);
+    w[1] = l;
+    w[0] = 1.0f - l;
+}
+
+AVX_KERNEL(grid_embed_sf) {
+    GridEmbedCtx c;
+    if (int rc = grid_embed_init(a, &c)) return rc;
+    const RadParam* po = p_find(a, "offset");
+    const double offset = !po ? 0.0 : po->kind == RAD_P_F64 ? po->dval
+                        : po->kind == RAD_P_INT ? (double)po->ival : 0.0;
+    if (!std::isfinite(offset) || offset <= -1.0) return RAD_E_INVAL;
+
+    AVX_PARALLEL_FOR_IF(c.rows * c.n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < c.rows; ++r) {
+        int64_t g[4];
+        for (int k = 0; k < 4; ++k) g[k] = ldi(c.crd, k * c.cs + r * c.ms);
+        int64_t th[2], tw[2];
+        float wh[2], ww[2];
+        sf_taps(g[0], g[2], c.side, offset, th, wh);
+        sf_taps(g[1], g[3], c.side, offset, tw, ww);
+        const int64_t xb = rowoff(c.x, r, c.n), xs = laststride(c.x);
+        auto at = [&](int64_t y, int64_t col, int64_t i) {
+            return ldt(c.tab, rowoff(c.tab, y * c.side + col, c.n) + i * c.ts);
+        };
+        for (int64_t i = 0; i < c.n; ++i) {
+            const float r0 = ww[0] * at(th[0], tw[0], i) + ww[1] * at(th[0], tw[1], i);
+            const float r1 = ww[0] * at(th[1], tw[0], i) + ww[1] * at(th[1], tw[1], i);
+            const float pe = round_act(c.x->dtype, wh[0] * r0 + wh[1] * r1);
+            stt(c.x, xb + i * xs, ldt(c.x, xb + i * xs) + pe);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ posemb_resample */
 /* The table resampled to a T_h x T_w grid as its own table (libref's posemb_resample), operation
  * for operation: per axis the coordinate S * (i + 0.5) / T - 0.5 clamped into [0, S - 1], taps
