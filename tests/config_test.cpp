@@ -748,7 +748,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-n", { "4" } }, { "--max-queued-requests", { "4096" } },
         { "--max-stop-strings", { "8" } }, { "--max-stop-bytes", { "256" } },
         { "--chat-template-kwargs", { "{\"enable_thinking\": false}" } },
-        { "--reasoning-format", { "none" } }, { "--http-threads", { "4" } },
+        { "--reasoning-format", { "none" } },
+        { "--loop-breaker", { "on" } },
+        { "--loop-breaker-c2-exit", {} },
+        { "--http-threads", { "4" } },
         { "--read-timeout", { "10" } }, { "--write-timeout", { "10" } },
         { "--keep-alive-timeout", { "2" } }, { "--max-body-mib", { "64" } },
         { "--retry-after", { "2" } }, { "--image-min-pixels", { "1024" } },
@@ -975,6 +978,47 @@ TEST(the_control_vector_variant_needs_a_vector_and_a_plain_name_of_its_own) {
 
 /* Slots are off unless asked for. Asked for, they turn the feature on with the default off,
  * need no --control-vector beside them, and contradict an explicit `disabled`. */
+TEST(loop_breaker_flags_are_opt_in_and_validate_mode) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("off"));
+        CHECK(!c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--loop-breaker", "on" }, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("on"));
+        CHECK(!c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--loop-breaker", "c1" }, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("c1"));
+        CHECK(!c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--loop-breaker", "on", "--loop-breaker-c2-exit" }, &c), RAD_OK);
+        CHECK_EQ(c.loop_breaker, std::string("on"));
+        CHECK(c.loop_breaker_c2_exit);
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--loop-breaker", "bogus" }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--loop-breaker"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--loop-breaker" }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--loop-breaker"));
+    }
+}
+
 TEST(control_vector_slots_imply_off_and_refuse_disabled) {
     {
         Config c;

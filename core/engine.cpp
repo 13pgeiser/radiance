@@ -923,6 +923,7 @@ Engine::~Engine() {
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
+    for (auto& r : ranks_) if (r->loop_bias_h) rad_dev_free(r->loop_bias_h, RAD_MEM_HOST_PINNED);
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
      * residency histogram shows whether the global ranking starved a layer, which a hit rate
      * cannot. */
@@ -1032,6 +1033,9 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     sc.draft_coupling = cfg_.draft_coupling;
     sc.draft_verify_block = cfg_.draft_verify_block;
     sc.draft_verify_traversal = cfg_.draft_verify_traversal;
+    if (loop_breaker_mode_ != LoopBreakerMode::Off) {
+        sc.logit_bias_per_row = (int64_t)LoopBreakerSeqState::kMaxBiasesPerRow;
+    }
     RAD_TRY(smp.declare(b, sc));
 
     /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
@@ -1326,6 +1330,9 @@ void Engine::rank_loop(int index) {
                 if (bst >= 0) {
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                    /* Opt-in pure-CPU loop-breaker sparse logit bias (empty when off -> 0 overhead). */
+                    if (s >= 0 && b->draft_pass == 0 && !loop_breaker_rows_.empty())
+                        s = issue_loop_breaker_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
@@ -1371,6 +1378,9 @@ int Engine::issue_ahead(const RadBatch** out) {
     /* A flex release or a quiet window waits for a step boundary with nothing in flight. */
     if (flex_pending_.load(std::memory_order_acquire) || quiet_pending_.load(std::memory_order_acquire))
         return RAD_OK;
+    /* Pause issue-ahead only while a sequence is actively under loop-breaker intervention so the
+     * next step sees fresh post-commit biases (idle/healthy steps stay at full pipelining). */
+    if (loop_breaker_any_active_) return RAD_OK;
     for (int i = 0; i < serial_rows_ && serial_done_ > 0; ++i)
         /* --draft-depth adaptive: the row's own chain (Engine::depth_row_nodes); else the rounds
          * every row ran. */
@@ -1552,6 +1562,7 @@ int Engine::step_loop() {
         }
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
+        stage_loop_breaker_rows(plan, so);
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -1861,6 +1872,7 @@ int Engine::step_loop() {
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
+        loop_breaker_commit_step(plan, so, res);
         /* The step has drained, so its counters are readable. A chunk that produced no row did not
          * wait, so its copy is read on a later step; a finished prompt or request always produced
          * a row. */
@@ -3193,6 +3205,310 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ pure-CPU loop-breaker */
+
+void Engine::stage_loop_breaker_rows(const StepPlan& plan, const StepOut& so) {
+    loop_breaker_rows_.clear();
+    loop_breaker_any_active_ = false;
+    if (loop_breaker_mode_ == LoopBreakerMode::Off || !loop_breaker_vocab_ ||
+        so.n_rows <= 0 || score_only_ || embedding_) {
+        return;
+    }
+
+    LoopBreakerBias row_buf[LoopBreakerSeqState::kMaxBiasesPerRow];
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || r->state != ReqState::Running) continue;
+
+        auto [it, inserted] = loop_breaker_states_.try_emplace(e.seq);
+        LoopBreakerSeqEntry& entry = it->second;
+        if (!entry.initialized || entry.req_id != r->id) {
+            entry.req_id = r->id;
+            const bool effort_off = (r->reasoning_effort == "none" || r->reasoning_effort == "off");
+            const bool req_had_span = r->sp.reasoning.has_close_seq();
+            ReasoningSpan rspan = r->sp.reasoning;
+            if (!req_had_span && loop_breaker_default_span_.has_close_seq()) {
+                rspan = loop_breaker_default_span_;
+            } else if (req_had_span && rspan.effective_open_len() <= 0 &&
+                       loop_breaker_default_span_.effective_open_len() > 0) {
+                rspan.copy_open_from(loop_breaker_default_span_, /*update_single=*/true);
+            }
+            if (meta_.n_vocab > 0 && rspan.has_close_seq()) {
+                const int clen = rspan.effective_close_len();
+                for (int ci = 0; ci < clen; ++ci) {
+                    const int32_t t = rspan.effective_close_tok(ci);
+                    if (t < 0 || (int64_t)t >= meta_.n_vocab) {
+                        rspan = ReasoningSpan{};
+                        break;
+                    }
+                }
+            }
+            if (!effort_off && rspan.has_close_seq() &&
+                !reasoning_prompt_closed_think(r->prompt, rspan)) {
+                /* Trust chat-template `starts_open` when the request already carried a span
+                 * (so literal `<think>` in a user message under `enable_thinking=false` never
+                 * flips `starts_open` on); inspect the raw prompt tail only for raw completions. */
+                if (!req_had_span && !rspan.starts_open &&
+                    reasoning_prompt_starts_open(r->prompt, rspan)) {
+                    rspan.starts_open = true;
+                }
+                entry.span = rspan;
+                entry.think.start(entry.span, /*allow_multitoken=*/true);
+                entry.has_think    = true;
+                entry.was_in_think = entry.think.inside();
+                entry.ctrl.reset(entry.was_in_think);
+            } else {
+                entry.span         = ReasoningSpan{};
+                entry.think        = ReasoningCount{};
+                entry.has_think    = false;
+                entry.was_in_think = false;
+                entry.ctrl.reset(false);
+            }
+            entry.output_seen = 0;
+            entry.initialized = true;
+        }
+
+        if (!entry.has_think) continue;
+
+        /* Defensive reset if output ever shrank (e.g. sequence recycle / rollback). */
+        if (entry.output_seen > r->output.size()) {
+            entry.think.start(entry.span, /*allow_multitoken=*/true);
+            entry.was_in_think = entry.think.inside();
+            entry.ctrl.reset(entry.was_in_think);
+            entry.output_seen = 0;
+        }
+
+        /* Commit-only incremental ingestion over strictly committed generated tokens
+         * `r->output[output_seen .. end)`: never feeds prompt tokens, never double-feeds
+         * on preemption re-prefill, and never ingests rejected speculative draft tokens. */
+        for (; entry.output_seen < r->output.size(); ++entry.output_seen) {
+            const int32_t tok = r->output[entry.output_seen];
+            const bool prev_in = entry.was_in_think;
+            entry.think.push(entry.span, tok);
+            const bool now_in = entry.think.inside();
+            entry.was_in_think = now_in;
+            if (prev_in && !now_in) {
+                entry.ctrl.on_leave_think();
+                continue;
+            }
+            if (!prev_in || !now_in || tok < 0) continue;
+            const LoopBreakerStepEvents ev = entry.ctrl.commit_token(
+                static_cast<uint32_t>(tok), /*in_think_now=*/true,
+                *loop_breaker_vocab_, loop_breaker_cfg_);
+            if (ev.c1_stage1_entered) lb_c1_stage1_.fetch_add(1, std::memory_order_relaxed);
+            if (ev.c1_stage2_entered) lb_c1_stage2_.fetch_add(1, std::memory_order_relaxed);
+            if (ev.c2_nudge_entered)  lb_c2_nudge_.fetch_add(1, std::memory_order_relaxed);
+            if (ev.c2_stage2_entered) lb_c2_stage2_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        if (entry.ctrl.active()) loop_breaker_any_active_ = true;
+
+        /* Strict `!e.is_prefill` + `<think>`-only gate: never emit biases during prefill or
+         * preemption re-prefill, and never emit biases outside `<think>`. */
+        if (e.is_prefill || !entry.was_in_think || !entry.ctrl.active()) continue;
+
+        const int32_t n_pos = std::min<int32_t>(1 + std::max<int32_t>(0, e.n_spec),
+                                                RAD_SCHED_MAX_SPEC + 1);
+        const bool use_host_draft = !e.dev;
+        const int32_t* draft_toks = use_host_draft ? (e.draft ? e.draft : r->draft) : nullptr;
+        const int32_t  raw_dlen   = use_host_draft ? (e.draft ? e.n_draft : r->n_draft) : 0;
+        const int32_t  draft_len  = std::min<int32_t>(raw_dlen, std::max<int32_t>(0, n_pos - 1));
+        const int32_t* draft_par  = (use_host_draft && plan.spec_is_tree)
+                                        ? (e.draft ? e.draft_parent : r->draft_parent)
+                                        : nullptr;
+
+        ReasoningCount think_row[RAD_SCHED_MAX_SPEC + 1];
+        uint32_t       depth_row[RAD_SCHED_MAX_SPEC + 1];
+        think_row[0] = entry.think;
+        depth_row[0] = 0;
+
+        /* When speculative drafts live on device (`e.dev`) or host draft tokens are unavailable,
+         * only bias row 0 (committed state) so unobserved draft rows never leak past `</think>`. */
+        const int32_t j_lim = (use_host_draft && draft_toks) ? (1 + draft_len) : 1;
+        for (int32_t j = 1; j < j_lim; ++j) {
+            const int32_t d  = j - 1;
+            const int32_t p  = (plan.spec_is_tree && draft_par && draft_par[d] >= 0 &&
+                                draft_par[d] <= d)
+                                   ? draft_par[d]
+                                   : d;
+            const int32_t pi = (p >= 0 && p < j) ? p : 0;
+            think_row[j] = think_row[pi];
+            depth_row[j] = depth_row[pi] + 1u;
+            think_row[j].push(entry.span, draft_toks[d]);
+        }
+
+        for (int32_t j = 0; j < j_lim; ++j) {
+            if (!think_row[j].inside()) continue;
+            const uint32_t nb = entry.ctrl.plan_row_biases(
+                /*in_think_now=*/true, entry.span, think_row[j].close_matched, depth_row[j],
+                *loop_breaker_vocab_, loop_breaker_cfg_,
+                row_buf, LoopBreakerSeqState::kMaxBiasesPerRow);
+            const int32_t row = so.first_row[i] + j;
+            for (uint32_t k = 0; k < nb; ++k) {
+                loop_breaker_rows_.push_back(LoopBreakerRow{ row, row_buf[k].tok, row_buf[k].bias });
+            }
+        }
+    }
+}
+
+/* Apply staged sparse logit biases on the owning vocabulary shard right before Sampler::run.
+ * Fast path: async H2D + `sample_logit_bias` on device with ZERO `rad_stream_sync`.
+ * Fallback path (when `sample_logit_bias` did not resolve on a single-rank/host backend):
+ * pinned host RMW guarded by `std::isfinite`. */
+int Engine::issue_loop_breaker_rows(Rank& r) {
+    if (loop_breaker_rows_.empty()) return RAD_OK;
+    const SamplerConfig& scfg = r.sampler.config();
+    const int64_t width = scfg.n_vocab_local;
+    const int64_t voff  = scfg.vocab_off;
+    const int64_t n_rows = r.sampler.n_rows();
+    char* const logits = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
+    if (!logits || width <= 0) return RAD_E_STATE;
+
+    auto& active = r.logit_bias_scratch;
+    active.clear();
+    for (const LoopBreakerRow& lb : loop_breaker_rows_) {
+        if (lb.row >= 0 && lb.row < n_rows && lb.tok >= voff && lb.tok < voff + width &&
+            lb.bias != 0.0f && std::isfinite(lb.bias)) {
+            active.push_back(Rank::ShardBias{ lb.row, (int32_t)(lb.tok - voff), lb.tok, lb.bias });
+        }
+    }
+    if (active.empty()) return RAD_OK;
+
+    /* Deduplicate identical (row, col) entries by summing finite deltas so neither device nor
+     * host-RMW fallback touches the same logit cell twice in one step. */
+    if (active.size() > 1) {
+        std::sort(active.begin(), active.end(),
+                  [](const Rank::ShardBias& a, const Rank::ShardBias& b) {
+                      if (a.row != b.row) return a.row < b.row;
+                      return a.col < b.col;
+                  });
+        size_t w = 0;
+        for (size_t i = 0; i < active.size(); ++i) {
+            if (w > 0 && active[w - 1].row == active[i].row &&
+                active[w - 1].col == active[i].col) {
+                active[w - 1].delta += active[i].delta;
+            } else {
+                active[w++] = active[i];
+            }
+        }
+        size_t keep = 0;
+        for (size_t i = 0; i < w; ++i) {
+            if (std::isfinite(active[i].delta) && active[i].delta != 0.0f) {
+                active[keep++] = active[i];
+            }
+        }
+        active.resize(keep);
+        if (active.empty()) return RAD_OK;
+    }
+
+    if (r.sampler.has_logit_bias()) {
+        const int64_t cap = r.sampler.bias_cap();
+        if ((int64_t)active.size() > cap) {
+            /* Prioritize positive `</think>` exit boosts first, then largest magnitude penalties,
+             * so the zero-sync GPU path is never bypassed into a blocking stream sync. */
+            std::partial_sort(active.begin(), active.begin() + (ptrdiff_t)cap, active.end(),
+                              [](const Rank::ShardBias& a, const Rank::ShardBias& b) {
+                                  const bool ap = a.delta > 0.0f;
+                                  const bool bp = b.delta > 0.0f;
+                                  if (ap != bp) return ap;
+                                  const float am = std::fabs(a.delta);
+                                  const float bm = std::fabs(b.delta);
+                                  if (am != bm) return am > bm;
+                                  if (a.row != b.row) return a.row < b.row;
+                                  return a.col < b.col;
+                              });
+            active.resize((size_t)cap);
+        }
+        const int64_t need = (int64_t)active.size();
+        auto& pairs = r.logit_bias_pairs;
+        auto& vals  = r.logit_bias_vals;
+        pairs.resize((size_t)need * 2);
+        vals.resize((size_t)need);
+        for (size_t j = 0; j < active.size(); ++j) {
+            const Rank::ShardBias& sb = active[j];
+            pairs[2 * j]     = sb.row;
+            pairs[2 * j + 1] = sb.col;
+            vals[j]          = sb.delta;
+        }
+        return r.sampler.apply_logit_bias(&r.ctx, r.program.logits_buf, n_rows,
+                                          pairs.data(), vals.data(), need);
+    }
+
+    /* Fallback when sample_logit_bias op did not resolve (single-rank or host backend):
+     * guard against peer-rank failure under TP before touching rad_stream_sync. */
+    if (ranks_.size() > 1) {
+        const int peer_st = step_status_.load(std::memory_order_acquire);
+        if (peer_st < 0) return peer_st;
+    }
+    const RadStream st = r.ctx.stream();
+    const int64_t need = (int64_t)active.size();
+    if (need > r.loop_bias_cap) {
+        const int64_t ncap = std::max<int64_t>(need, std::max<int64_t>(64, r.loop_bias_cap * 2));
+        float* buf = static_cast<float*>(
+            rad_dev_alloc(ncap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+        if (!buf) return RAD_E_NOMEM;
+        if (r.loop_bias_h) {
+            /* Drain any prior async H2D copy reading the old pinned buffer before freeing it. */
+            const int sync_st = rad_stream_sync(st);
+            if (sync_st < 0) {
+                rad_dev_free(buf, RAD_MEM_HOST_PINNED);
+                return sync_st;
+            }
+            rad_dev_free(r.loop_bias_h, RAD_MEM_HOST_PINNED);
+        }
+        r.loop_bias_h = buf;
+        r.loop_bias_cap = ncap;
+    }
+
+    for (size_t j = 0; j < active.size(); ++j) {
+        const Rank::ShardBias& sb = active[j];
+        const int64_t elem = (int64_t)sb.row * width + (int64_t)sb.col;
+        RAD_TRY(rad_memcpy_async(&r.loop_bias_h[j], logits + elem * (int64_t)sizeof(float),
+                                 sizeof(float), st));
+    }
+    RAD_TRY(rad_stream_sync(st));
+
+    for (size_t j = 0; j < active.size(); ++j) {
+        const Rank::ShardBias& sb = active[j];
+        const float cur = r.loop_bias_h[j];
+        if (!std::isfinite(cur) || !std::isfinite(sb.delta) || sb.delta == 0.0f) continue;
+        const float v = cur + sb.delta;
+        if (!std::isfinite(v)) continue;
+        r.loop_bias_h[j] = v;
+        const int64_t elem = (int64_t)sb.row * width + (int64_t)sb.col;
+        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t)sizeof(float), &r.loop_bias_h[j],
+                                 sizeof(float), st));
+    }
+    return RAD_OK;
+}
+
+void Engine::loop_breaker_commit_step(const StepPlan& /*plan*/, const StepOut& /*so*/,
+                                      const Scheduler::StepResult& res) {
+    if (loop_breaker_mode_ == LoopBreakerMode::Off) return;
+    if (loop_breaker_states_.empty()) {
+        loop_breaker_any_active_ = false;
+        return;
+    }
+    /* Sequence erasure is owned solely by `drain_completed()` so an issued-ahead step carrying
+     * a finishing sequence never recreates/replays its state. Only refresh `any_active_` here. */
+    if (res.n_finished > 0) {
+        bool any_active = false;
+        for (const auto& kv : loop_breaker_states_) {
+            uint64_t comm_out = 0;
+            bool comm_live = true;
+            if (sched_.committed_seq(kv.first, &comm_out, &comm_live) && comm_live &&
+                kv.second.ctrl.active()) {
+                any_active = true;
+                break;
+            }
+        }
+        loop_breaker_any_active_ = any_active;
+    }
+}
+
 /* Drop the sampler's per-request state for requests that reached a terminal state. The server
  * drains their text through the sink and calls reap(), which releases the Request; only the HTTP
  * thread knows when it has stopped writing. */
@@ -3200,7 +3516,19 @@ void Engine::drain_completed() {
     /* Taken, not read: HTTP cancels append to the list, and nothing else consumes it, so each id
      * is seen exactly once. */
     sched_.take_completed(&done_);
-    for (uint64_t id : done_) for (auto& rk : ranks_) rk->sampler.end_request(id);
+    bool erased_lb = false;
+    for (uint64_t id : done_) {
+        if (!loop_breaker_states_.empty() && loop_breaker_states_.erase(id) > 0)
+            erased_lb = true;
+        for (auto& rk : ranks_) rk->sampler.end_request(id);
+    }
+    if (erased_lb && loop_breaker_any_active_) {
+        bool any_active = false;
+        for (const auto& kv : loop_breaker_states_) {
+            if (kv.second.ctrl.active()) { any_active = true; break; }
+        }
+        loop_breaker_any_active_ = any_active;
+    }
 }
 
 /* Zero freshly assigned recurrent slots before the step that reads them. The manager records the
@@ -3762,6 +4090,18 @@ Engine::HandoffStats Engine::handoff_stats() const {
         s.p2p_ring_free_slots = p2p_parcel_arena_->free_slots_count();
     }
     if (parcel_pool_) s.pool = parcel_pool_->stats();
+    return s;
+}
+
+Engine::LoopBreakerStats Engine::loop_breaker_stats() const {
+    LoopBreakerStats s;
+    s.enabled   = (loop_breaker_mode_ != LoopBreakerMode::Off);
+    s.mode      = loop_breaker_mode_name(loop_breaker_mode_);
+    s.c2_exit   = loop_breaker_cfg_.c2_exit_enabled;
+    s.c1_stage1 = lb_c1_stage1_.load(std::memory_order_relaxed);
+    s.c1_stage2 = lb_c1_stage2_.load(std::memory_order_relaxed);
+    s.c2_nudge  = lb_c2_nudge_.load(std::memory_order_relaxed);
+    s.c2_stage2 = lb_c2_stage2_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -4943,6 +5283,13 @@ std::string Engine::engine_info() const {
                                     { "resolved", table_placement_name(cfg_.tower_resolved) } };
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
+    {
+        Json lb;
+        lb["enabled"] = (loop_breaker_mode_ != LoopBreakerMode::Off);
+        lb["mode"]    = loop_breaker_mode_name(loop_breaker_mode_);
+        lb["c2_exit"] = loop_breaker_cfg_.c2_exit_enabled;
+        e["loop_breaker"] = std::move(lb);
+    }
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
     if (!cfg_.checkpoint_dir.empty()) {
         e["checkpoint_dir"]     = cfg_.checkpoint_dir;
@@ -5441,6 +5788,18 @@ int Engine::run_server() {
     d.grammar = &grammar_bridge;
     d.live  = snap;
     d.stuck_ms = [] { return dev_stuck_ms(); };
+    d.loop_breaker_stats = [this] {
+        const LoopBreakerStats s = loop_breaker_stats();
+        server::LoopBreakerCounters c;
+        c.on        = s.enabled;
+        c.mode      = s.mode;
+        c.c2_exit   = s.c2_exit;
+        c.c1_stage1 = s.c1_stage1;
+        c.c1_stage2 = s.c1_stage2;
+        c.c2_nudge  = s.c2_nudge;
+        c.c2_stage2 = s.c2_stage2;
+        return c;
+    };
     d.save_prefix_cache = [this](const std::string& path,
                                  server::Deps::PrefixCacheSaveResult* out,
                                  std::string* why) -> int {

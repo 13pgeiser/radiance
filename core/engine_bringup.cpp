@@ -34,6 +34,7 @@
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
+#include "text/chatfmt.h"
 #include "text/token_view.h"
 #include "text/tokenizer.h"
 
@@ -1822,6 +1823,96 @@ int Engine::declare() {
         }
     } else {
         cvec_default_.store(false);
+    }
+
+    /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker (`--loop-breaker off|on|c1`, default OFF).
+     * Builds the process-wide uint8_t[n_vocab] cue table ONCE at load (~242 KiB CPU RAM,
+     * 0 B GPU VRAM). When OFF, skips all allocation and stays 100% bit-identical stock. */
+    loop_breaker_mode_ = LoopBreakerMode::Off;
+    loop_breaker_cfg_  = CpuLoopConfig{};
+    loop_breaker_default_span_ = ReasoningSpan{};
+    loop_breaker_vocab_.reset();
+    loop_breaker_any_active_ = false;
+    lb_c1_stage1_.store(0, std::memory_order_relaxed);
+    lb_c1_stage2_.store(0, std::memory_order_relaxed);
+    lb_c2_nudge_.store(0, std::memory_order_relaxed);
+    lb_c2_stage2_.store(0, std::memory_order_relaxed);
+    {
+        LoopBreakerMode mode = LoopBreakerMode::Off;
+        if (!loop_breaker_mode_parse(cfg_.loop_breaker.c_str(), &mode)) {
+            RAD_ERR("--loop-breaker: invalid mode '%s' (expected off, on, or c1)",
+                    cfg_.loop_breaker.c_str());
+            return RAD_E_INVAL;
+        }
+        loop_breaker_mode_ = mode;
+        loop_breaker_cfg_.mode = mode;
+        if (cfg_.loop_breaker_c2_exit && mode != LoopBreakerMode::On) {
+            RAD_WARN("loop breaker: --loop-breaker-c2-exit has no effect with --loop-breaker %s "
+                     "(Arm C2 is only active under --loop-breaker on)",
+                     loop_breaker_mode_name(mode));
+        }
+        loop_breaker_cfg_.c2_exit_enabled = cfg_.loop_breaker_c2_exit && (mode == LoopBreakerMode::On);
+        loop_breaker_cfg_.sanitize();
+    }
+    if (loop_breaker_mode_ != LoopBreakerMode::Off) {
+        /* Resolve default reasoning tags ONLY when the model/template genuinely declares
+         * reasoning tags (or exposes dedicated `<think>`/`</think>` control tokens). */
+        if (vocab_) {
+            std::string open_tag;
+            std::string close_tag;
+            const RadChatFormat* dfmt = rad_tools_chat_format(plugins_, meta_);
+            if (dfmt) {
+                if (dfmt->reasoning_open && *dfmt->reasoning_open)
+                    open_tag = dfmt->reasoning_open;
+                if (dfmt->reasoning_close && *dfmt->reasoning_close)
+                    close_tag = dfmt->reasoning_close;
+            } else if (!vocab_->chat_template().empty()) {
+                ChatFormat tf{};
+                std::string tr, tw;
+                const std::string bos = vocab_->bos() >= 0 ? vocab_->text(vocab_->bos()) : "";
+                const std::string eos = vocab_->eos() >= 0 ? vocab_->text(vocab_->eos()) : "";
+                if (chat_format_from_template(vocab_->chat_template(), bos, eos, &tf, &tr, &tw) == RAD_OK) {
+                    if (!tf.reasoning_open.empty()) open_tag = tf.reasoning_open;
+                    if (!tf.reasoning_close.empty()) close_tag = tf.reasoning_close;
+                }
+            }
+            if (!close_tag.empty()) {
+                if (open_tag.empty()) open_tag = "<think>";
+                resolve_think_sequences(vocab_, open_tag, close_tag, &loop_breaker_default_span_);
+            } else if (vocab_->find("<think>") >= 0 && vocab_->find("</think>") >= 0 &&
+                       vocab_->type(vocab_->find("<think>")) == RAD_TT_CONTROL &&
+                       vocab_->type(vocab_->find("</think>")) == RAD_TT_CONTROL) {
+                resolve_think_sequences(vocab_, "<think>", "</think>", &loop_breaker_default_span_);
+            }
+        }
+        if (vocab_) {
+            const uint32_t open_id = (loop_breaker_default_span_.effective_open_len() == 1 &&
+                                      loop_breaker_default_span_.effective_open_tok(0) >= 0)
+                                         ? static_cast<uint32_t>(loop_breaker_default_span_.effective_open_tok(0))
+                                         : LoopBreakerVocab::kNoToken;
+            const uint32_t close_id = (loop_breaker_default_span_.effective_close_len() == 1 &&
+                                       loop_breaker_default_span_.effective_close_tok(0) >= 0)
+                                          ? static_cast<uint32_t>(loop_breaker_default_span_.effective_close_tok(0))
+                                          : LoopBreakerVocab::kNoToken;
+            loop_breaker_vocab_ = LoopBreakerVocab::build_from_vocab(vocab_, open_id, close_id);
+        }
+        if (!loop_breaker_vocab_) {
+            RAD_WARN("loop breaker: no tokenizer vocabulary available; disabling --loop-breaker");
+            loop_breaker_mode_ = LoopBreakerMode::Off;
+            loop_breaker_cfg_.mode = LoopBreakerMode::Off;
+            loop_breaker_cfg_.c2_exit_enabled = false;
+        } else {
+            RAD_INFO("loop breaker: mode=%s c2_exit=%s vocab=%zu (%zu KiB CPU RAM, 0 B/seq VRAM, "
+                     "%zu C2 nudge tokens, default </think> len=%d)",
+                     loop_breaker_mode_name(loop_breaker_mode_),
+                     loop_breaker_cfg_.c2_exit_enabled ? "on" : "off",
+                     loop_breaker_vocab_->cls.size(),
+                     (loop_breaker_vocab_->cls.size() + 1023u) / 1024u,
+                     loop_breaker_vocab_->c2_nudge_tokens.size(),
+                     loop_breaker_default_span_.effective_close_len());
+            decide("loop breaker", loop_breaker_mode_name(loop_breaker_mode_),
+                   "opt-in --loop-breaker (zero-VRAM pure-CPU C1+C2 <think>-scoped loop breaker)");
+        }
     }
 
     /* --expert-profile, read before the declare: the planner ranks residency by it, and a plugin

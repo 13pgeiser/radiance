@@ -2606,6 +2606,14 @@ SHAPE_FN(sample_mask) {
     return o.i32({ M, (nv + 31) / 32 }).finish("sample_mask", operand, out);
 }
 
+SHAPE_FN(sample_logit_bias) {
+    int64_t M = 0, nv = 0;
+    if (sample_vocab(p, n_p, &M, &nv) < 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.f32({ M, nv }).idx({ M, 2 }, M < nv ? M : nv).f32({ M });
+    return o.finish("sample_logit_bias", operand, out);
+}
+
 SHAPE_FN(sample_argmax) {
     int64_t M = 0, nv = 0;
     Opd o;

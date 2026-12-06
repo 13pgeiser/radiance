@@ -53,6 +53,7 @@
  *                                                                          -> logits (inout)
  *   sample_temp        M(range) n_vocab   logits, params                  -> logits (inout)
  *   sample_mask        M(range) n_vocab   logits, params, bitmask         -> logits (inout)
+ *   sample_logit_bias  M(range) n_vocab   logits, entries, values         -> logits (inout)
  *   sample_topk        M(range) n_vocab vocab_off?   logits, params       -> cand_idx, cand_val,
  *                                                                             pairs?
  *   sample_argmax      M(range) n_vocab   logits, params                  -> token
@@ -133,6 +134,9 @@ struct SamplerConfig {
     /* --draft-verify traversal: `mtp_trav_verify` replaces the row-wise verify behind the pick
      * (needs draft_coupling) and a per-row topology plane rides with the state plane. */
     bool    draft_verify_traversal = false;
+    /* Opt-in --loop-breaker: sparse logit-bias capacity multiplier per row (0 = off, zero
+     * allocations; >0 enables `sample_logit_bias` staging capped at 16384 entries). */
+    int64_t logit_bias_per_row     = 0;
 };
 
 /* ================================================================== the driver */
@@ -209,6 +213,18 @@ public:
      * parallel the candidate merge (`sample_merge_topk`, or `row_topk_merge` fused with the
      * top-k) runs between the top-k and the cuts; full logits are never gathered. */
     int run(RadCtx* c, rad_buf logits, rad_buf out_tokens);
+
+    /* Whether the device `sample_logit_bias` op and its staging resolved (zero-sync sparse bias). */
+    bool    has_logit_bias() const {
+        return op_logit_bias_ != RAD_NULL_HANDLE && buf_bias_idx_ != RAD_NULL_HANDLE &&
+               buf_bias_val_ != RAD_NULL_HANDLE && bias_cap_ > 0;
+    }
+    int64_t bias_cap() const { return bias_cap_; }
+    int64_t n_rows() const { return n_seq_; }
+    /* Apply `n_entries` sparse finite-only additive logit biases `row_col_pairs[2*j] = {row, col}`,
+     * `vals[j] = delta` into `logits` ([n_rows, n_vocab_local]) async on the compute stream. */
+    int apply_logit_bias(RadCtx* c, rad_buf logits, int64_t n_rows,
+                         const int32_t* row_col_pairs, const float* vals, int64_t n_entries);
 
     /* The emitted token's logprobs, once the step the last build_step staged has completed.
      * `row` must have been staged with SamplingParams::n_probs >= 0 and `token` is what was
@@ -299,6 +315,7 @@ private:
     rad_op op_temp_      = RAD_NULL_HANDLE;
     rad_op op_temp_late_ = RAD_NULL_HANDLE;   /* sample_temp over the candidates (temp_last) */
     rad_op op_mask_      = RAD_NULL_HANDLE;
+    rad_op op_logit_bias_ = RAD_NULL_HANDLE;
     rad_op op_topk_      = RAD_NULL_HANDLE;
     rad_op op_topp_      = RAD_NULL_HANDLE;
     rad_op op_minp_      = RAD_NULL_HANDLE;
@@ -326,6 +343,8 @@ private:
      * exempts that column from the ban. Uploaded with the ban, only when a staged row has one. */
     rad_buf buf_ngram_wl_ = RAD_NULL_HANDLE;
     rad_buf buf_mask_    = RAD_NULL_HANDLE;
+    rad_buf buf_bias_idx_ = RAD_NULL_HANDLE;
+    rad_buf buf_bias_val_ = RAD_NULL_HANDLE;
     rad_buf buf_cand_i_  = RAD_NULL_HANDLE;
     rad_buf buf_cand_v_  = RAD_NULL_HANDLE;
     rad_buf buf_gather_  = RAD_NULL_HANDLE;
@@ -357,6 +376,9 @@ private:
     int32_t*            ngram_stage_  = nullptr;   /* [rows][2]: n-gram length, window */
     uint32_t*           ngram_wl_stage_ = nullptr; /* [rows][mask_words] exemption bitmask */
     uint32_t*           mask_stage_   = nullptr;
+    int32_t*            bias_idx_stage_ = nullptr;
+    float*              bias_val_stage_ = nullptr;
+    int64_t             bias_cap_       = 0;
 
     int64_t mask_words_ = 0;      /* words for this rank's shard; what the mask op indexes */
     int64_t n_seq_      = 0;

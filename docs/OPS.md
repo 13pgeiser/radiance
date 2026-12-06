@@ -422,6 +422,7 @@ Temperature/top-k/top-p/min-p filtering, GBNF grammar masking, penalties and mul
 | `sample_topp` | `M`(range) `n_cand` | `cand_idx`:inout, `cand_val`:inout, `params` |
 | `sample_minp` | `M`(range) `n_cand` | `cand_idx`:inout, `cand_val`:inout, `params` |
 | `sample_mask` | `M`(range) `n_vocab` | `logits`:inout, `params`, `bitmask` |
+| `sample_logit_bias` | `M`(range) `n_vocab` | `logits`:inout, `entries`, `values` |
 | `sample_pick` | `M`(range) `n_cand` | `cand_idx`, `cand_val`, `params` → `token` |
 | `sample_argmax` | `M`(range) `n_vocab` | `logits`, `params` → `token` |
 | `sample_merge_topk` | `M`(range) `n_cand` | `gathered`, `params` → `cand_idx`, `cand_val` |

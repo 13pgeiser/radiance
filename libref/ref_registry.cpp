@@ -82,9 +82,28 @@ static bool ref_joined_weight(const RadTensor& t, int role) {
  * st_dt cannot store (an output): those return zero and drop the store, which would make a call
  * on an unsupported format return RAD_OK with a wrong answer. A joined weight is left to its
  * kernel, which refuses the planes it does not compute. */
+static const RadParamSpec kSampleLogitBiasParams[] = {
+    { "M",       RAD_P_INT, RAD_REQUIRED, 0 },
+    { "n_vocab", RAD_P_INT, RAD_REQUIRED, 0 },
+};
+static const RadOperandSpec kSampleLogitBiasOperands[] = {
+    { "logits",  RAD_OPD_INOUT, 0 },
+    { "entries", RAD_OPD_IN,    0 },
+    { "values",  RAD_OPD_IN,    0 },
+};
+static const RadOpSchema kSampleLogitBiasSchema = {
+    "sample_logit_bias",
+    kSampleLogitBiasParams,   (int)(sizeof(kSampleLogitBiasParams)   / sizeof(kSampleLogitBiasParams[0])),
+    kSampleLogitBiasOperands, (int)(sizeof(kSampleLogitBiasOperands) / sizeof(kSampleLogitBiasOperands[0])),
+    "Sparse finite-only additive logit bias: for each j < K, if logits[row, col] and values[j] "
+    "are finite and their sum is finite, adds values[j] to logits[row, col] in place."
+};
+
 static int ref_check_dtypes(const char* op, const RadArgs* a) {
     if (!a) return RAD_E_INVAL;
     const RadOpSchema* sc = rad_op_schema_find(op);
+    if (!sc && op && std::strcmp(op, kSampleLogitBiasSchema.op) == 0)
+        sc = &kSampleLogitBiasSchema;
     if (!sc) return RAD_E_NOKERNEL;
     const int n = a->n_t < sc->n_operands ? a->n_t : sc->n_operands;
     for (int i = 0; i < n; ++i) {
@@ -928,6 +947,10 @@ ROW_GGML("ref_embed_lookup_ggml", "embed_lookup_ggml", "vocab",
 SIMPLE("ref_rmsnorm_rows", "rmsnorm_rows", "norm", "rmsnorm under its row-form name", DT_FLOAT,
        ref_rmsnorm),
 SIMPLE("ref_rope_rows", "rope_rows", "attn", "rope under its row-form name", DT_FLOAT, ref_rope),
+/* Plugin-local schema op kept last so rad_build_kernel_schema_subset() covers all preceding rows
+ * without modifying abi/rad_op_schemas.h. */
+SIMPLE("ref_sample_logit_bias", "sample_logit_bias", "sample",
+       "sparse finite-only additive logit bias", DT_FLOAT, ref_sample_logit_bias),
 };
 
 /* ================================================================== plugin exports */
@@ -950,15 +973,16 @@ extern "C" int rad_plugin_reference(void) { return 1; }
 
 static const RadKernelSchemaSubset& plugin_schemas(void) {
     static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])));
+        rad_build_kernel_schema_subset(kKernels, (int)(sizeof(kKernels) / sizeof(kKernels[0])) - 1);
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
-    return plugin_schemas().count;
+    return plugin_schemas().count + 1;
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const RadKernelSchemaSubset& sub = plugin_schemas();
-    if (i < 0 || i >= sub.count) return nullptr;
+    if (i == sub.count) return &kSampleLogitBiasSchema;
+    if (i < 0 || i > sub.count) return nullptr;
     return sub.items[i];
 }
 extern "C" int rad_kernel_count(void) {

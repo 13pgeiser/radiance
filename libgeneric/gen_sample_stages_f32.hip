@@ -181,6 +181,37 @@ __global__ __launch_bounds__(kThreads) void mask_kernel(
         if (!((mrow[i >> 5] >> (i & 31)) & 1u)) row[i] = -INFINITY;
 }
 
+// ---------------------------------------------------------------------------- sample_logit_bias
+__global__ __launch_bounds__(kThreads) void logit_bias_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ entries, const float* __restrict__ values,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld, uint32_t K, uint32_t en_ld) {
+    const uint32_t j = blockIdx.x * kThreads + threadIdx.x;
+    if (j >= K) return;
+    const int32_t row = entries[(size_t)j * en_ld];
+    const int32_t col = entries[(size_t)j * en_ld + 1];
+    if (row < 0 || (uint32_t)row >= M || col < 0 || (uint32_t)col >= n_vocab) return;
+    for (uint32_t prev = 0; prev < j; ++prev) {
+        if (entries[(size_t)prev * en_ld] == row && entries[(size_t)prev * en_ld + 1] == col)
+            return;
+    }
+    float* dst = lg + (size_t)row * lg_ld + (uint32_t)col;
+    float v = *dst;
+    if (!isfinite(v)) return;
+    bool changed = false;
+    for (uint32_t next = j; next < K; ++next) {
+        if (entries[(size_t)next * en_ld] == row && entries[(size_t)next * en_ld + 1] == col) {
+            const float b = values[next];
+            if (isfinite(b) && b != 0.0f) {
+                const float cand = v + b;
+                if (!isfinite(cand)) continue;
+                v = cand;
+                changed = true;
+            }
+        }
+    }
+    if (changed) *dst = v;
+}
+
 // ---------------------------------------------------------------------------- sample_penalties
 // ref_sample_penalties, in llama.cpp's order:
 //
@@ -1522,4 +1553,27 @@ extern "C" int gen_rad_sample_merge_topk(const RadArgs* a, RadStream s) {
     return gen_sample_merge_topk_f32(gen_addr(gt), gen_addr(pr), gen_addr(ci), gen_addr(cv),
                                      (int)M, (int)n_in, (int)n_cand, (int)per_row, (int)ci_ld,
                                      (int)cv_ld, (long)(uintptr_t)s, ch);
+}
+
+extern "C" int gen_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    GEN_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* en = gen_opt(a, 1);
+    const RadTensor* vl = gen_opt(a, 2);
+    if (!en || !vl) return GEN_NO(RAD_E_INVAL);
+    if (en->dtype != RAD_I32) return GEN_NO(RAD_E_DTYPE);
+    GEN_NEED(dt_f32(vl));
+    if (!gen_contig(vl)) return GEN_NO(RAD_E_STRIDE);
+    if (en->rank != 2 || en->shape[1] != 2) return GEN_NO(RAD_E_SHAPE);
+    long long K = 0;
+    const long long en_ld = gen_rows_pitch(en, 2, &K);
+    if (en_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (K != en->shape[0] || K < 0 || gen_numel(vl) < K) return GEN_NO(RAD_E_SHAPE);
+    if (K == 0) return RAD_OK;
+    const uint32_t gx = ((uint32_t)K + kThreads - 1u) / kThreads;
+    return stage_rc(gen_emit(s, logit_bias_kernel, dim3(gx), dim3(kThreads), 0,
+                             (float*)lg->data, (const int32_t*)en->data, (const float*)vl->data,
+                             (uint32_t)M, (uint32_t)nv, (uint32_t)ld, (uint32_t)K,
+                             (uint32_t)en_ld));
 }

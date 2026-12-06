@@ -52,6 +52,17 @@ struct HandoffCounters {
     int64_t p2p_ring_cap_slots = 0, p2p_ring_free_slots = 0;
 };
 
+/* Opt-in Zero-VRAM Pure-CPU Loop-Breaker counters (`--loop-breaker on|c1`). */
+struct LoopBreakerCounters {
+    bool        on        = false;
+    std::string mode      = "off";
+    bool        c2_exit   = false;
+    int64_t     c1_stage1 = 0;
+    int64_t     c1_stage2 = 0;
+    int64_t     c2_nudge  = 0;
+    int64_t     c2_stage2 = 0;
+};
+
 /* ------------------------------------------------------------------ primitives */
 
 class Counter {
@@ -133,6 +144,9 @@ public:
     /* Disaggregated prefill's counters, pulled from the engine at scrape time; never called on a
      * model that takes no part, whose exposition then has none of the series. */
     void sample_handoff(const HandoffCounters& h);
+    /* Opt-in pure-CPU loop-breaker counters, pulled at scrape time. Rendered only when enabled
+     * (`lb.on`) or any counter is nonzero. */
+    void sample_loop_breaker(const LoopBreakerCounters& lb);
 
     /* Prometheus text exposition format, version 0.0.4. */
     std::string render() const;
@@ -170,6 +184,7 @@ private:
      * difference). Concurrent scrapes would both add the same difference, so they are serialised. */
     mutable std::mutex sample_mu_;
     HandoffCounters handoff_;
+    LoopBreakerCounters loop_breaker_;
 
     Counter c_prompt_tokens_, c_generation_tokens_, c_preemptions_, c_preempt_forced_;
     /* Engine steps. With speculation a step emits 1 + the accepted drafts, so tokens/s does not

@@ -89,6 +89,20 @@ struct Engine::Rank {
      * memory ahead of the sampler. Grown to the most rows a step has scored. */
     float*    score_host = nullptr;
     int64_t   score_rows_cap = 0;
+    /* Opt-in pure-CPU loop-breaker per-rank sparse logit-bias scratch (zero allocations when OFF).
+     * `loop_bias_h` is only allocated on the rare fallback path when `sample_logit_bias` did not
+     * resolve on this rank. */
+    struct ShardBias {
+        int32_t row   = 0;
+        int32_t col   = 0;
+        int32_t tok   = -1;
+        float   delta = 0.0f;
+    };
+    std::vector<ShardBias> logit_bias_scratch;
+    std::vector<int32_t>   logit_bias_pairs;
+    std::vector<float>     logit_bias_vals;
+    float*                 loop_bias_h   = nullptr;
+    int64_t                loop_bias_cap = 0;
     rad_buf   tok_buf = 0;      /* where the chain writes the sampled ids */
     /* The card's step state (sched/advance.h): one StepSlot per scheduler slot, and the sorted
      * end-of-generation ids acceptance stops at. Every rank keeps its own and computes the same

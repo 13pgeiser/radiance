@@ -223,6 +223,30 @@ int Engine::step_state_init() {
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    if (loop_breaker_mode_ != LoopBreakerMode::Off && !ranks_.empty()) {
+        bool all_bias_ok = true;
+        for (const auto& rk : ranks_) {
+            if (!rk->sampler.has_logit_bias()) {
+                all_bias_ok = false;
+                break;
+            }
+        }
+        if (ranks_.size() > 1 && !all_bias_ok) {
+            RAD_WARN("loop breaker: sample_logit_bias op unavailable on one or more TP ranks; "
+                     "disabling --loop-breaker to avoid mid-step host sync under TP");
+            loop_breaker_mode_ = LoopBreakerMode::Off;
+            loop_breaker_cfg_.mode = LoopBreakerMode::Off;
+            loop_breaker_cfg_.c2_exit_enabled = false;
+            loop_breaker_vocab_.reset();
+        } else {
+            for (auto& rk : ranks_) {
+                const size_t cap = (size_t)std::max<int64_t>(rk->sampler.bias_cap(), 64);
+                rk->logit_bias_scratch.reserve(cap);
+                rk->logit_bias_pairs.reserve(cap * 2);
+                rk->logit_bias_vals.reserve(cap);
+            }
+        }
+    }
     return RAD_OK;
 }
 

@@ -143,6 +143,11 @@ void Metrics::sample_handoff(const HandoffCounters& h) {
     handoff_ = h;
 }
 
+void Metrics::sample_loop_breaker(const LoopBreakerCounters& lb) {
+    std::lock_guard<std::mutex> lk(sample_mu_);
+    loop_breaker_ = lb;
+}
+
 void Metrics::sample(const SchedMetrics& m) {
     std::lock_guard<std::mutex> lk(sample_mu_);
     g_running_.set((double)m.running);
@@ -805,6 +810,30 @@ std::string Metrics::render() const {
            + num(c_http_4xx_.get()) + '\n';
     w.out += "radiance:http_responses_total" + L.substr(0, L.size() - 1) + ",class=\"5xx\"} "
            + num(c_http_5xx_.get()) + '\n';
+
+    {
+        LoopBreakerCounters lb;
+        {
+            std::lock_guard<std::mutex> lk(sample_mu_);
+            lb = loop_breaker_;
+        }
+        if (lb.on || lb.c1_stage1 > 0 || lb.c1_stage2 > 0 || lb.c2_nudge > 0 || lb.c2_stage2 > 0) {
+            w.counter("radiance:loop_breaker_c1_stage1_total",
+                      "Opt-in CPU loop-breaker Tier-1 (C1 cyclic) Stage-1 escape activations.",
+                      L, (double)lb.c1_stage1);
+            w.counter("radiance:loop_breaker_c1_stage2_total",
+                      "Opt-in CPU loop-breaker Tier-1 (C1 cyclic) Stage-2 soft </think> ramp escalations.",
+                      L, (double)lb.c1_stage2);
+            w.counter("radiance:loop_breaker_c2_nudge_total",
+                      "Opt-in CPU loop-breaker Tier-2 (C2 hesitation spiral) Stage-1 gentle nudge activations.",
+                      L, (double)lb.c2_nudge);
+            if (lb.c2_exit || lb.c2_stage2 > 0) {
+                w.counter("radiance:loop_breaker_c2_stage2_total",
+                          "Opt-in CPU loop-breaker Tier-2 (C2 sustained spiral) opt-in Stage-2 soft </think> ramp escalations.",
+                          L, (double)lb.c2_stage2);
+            }
+        }
+    }
 
     return w.out;
 }

@@ -134,6 +134,8 @@ struct OaiRequest {
     /* The reasoning block's closer when the reply starts inside the block, else "": the stop
      * strings then apply only after it (IDetokenizer::defer_stops_until). */
     std::string stops_after;
+    /* Effective reasoning effort ("none"/"off" when thinking is disabled; empty when unset). */
+    std::string reasoning_effort;
     /* Generate past end-of-text, to max_tokens. See Request::ignore_eos. */
     bool        ignore_eos = false;
     int             priority = 0;

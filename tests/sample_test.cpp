@@ -1451,7 +1451,8 @@ struct HostChain {
 
     HostChain(int64_t n_vocab, int64_t max_seqs, int max_spec, const VocabView* vocab = nullptr,
               int64_t max_candidates = 8, const char* second_plugin = nullptr,
-              bool draft_coupling = false, bool verify_block = false, bool verify_traversal = false)
+              bool draft_coupling = false, bool verify_block = false, bool verify_traversal = false,
+              int64_t logit_bias_per_row = 0)
         : nv(n_vocab) {
         /* libref alone: it is the implementation under test, and a directory scan would also
          * pick up whatever else was built beside it. */
@@ -1497,6 +1498,7 @@ struct HostChain {
         cfg.draft_coupling = draft_coupling;
         cfg.draft_verify_block = verify_block;
         cfg.draft_verify_traversal = verify_traversal;
+        cfg.logit_bias_per_row = logit_bias_per_row;
         if (s.declare(&b, cfg) < 0) return;
         if (b.finish() < 0) return;
         prog = std::move(b.program());
@@ -3688,6 +3690,51 @@ TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
     CHECK_EQ(accept_cut_at_eog(e2, 3, is_eog), 2);
     CHECK_EQ(accept_cut_at_eog(e3, 3, is_eog), 3);
     CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
+}
+
+TEST(sample_logit_bias_is_opt_in_and_preserves_non_finite_logits) {
+    /* Default SamplerConfig leaves logit_bias_per_row == 0 -> zero buffers/ops allocated. */
+    {
+        HostChain ch_off(16, 2, 0);
+        NEED_CHAIN(ch_off)
+        CHECK(!ch_off.s.has_logit_bias());
+        CHECK_EQ(ch_off.s.bias_cap(), (int64_t)0);
+    }
+
+    /* Opt-in logit_bias_per_row > 0 resolves sample_logit_bias on libref and applies finite
+     * additive deltas in place while leaving -inf and NaN untouched and ignoring out-of-range
+     * indices cleanly. */
+    HostChain ch(8, 2, 0, nullptr, 8, nullptr, false, false, false, /*logit_bias_per_row=*/8);
+    NEED_CHAIN(ch)
+    CHECK(ch.s.has_logit_bias());
+    CHECK_EQ(ch.s.bias_cap(), (int64_t)16);
+
+    float* lg = static_cast<float*>(ch.ctx.buf_ptr(ch.logits));
+    REQUIRE(lg != nullptr);
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const float qnan    =  std::numeric_limits<float>::quiet_NaN();
+    for (int i = 0; i < 16; ++i) lg[i] = 1.0f;
+    lg[2]  = neg_inf;
+    lg[3]  = qnan;
+    lg[11] = 5.0f;
+
+    const int32_t pairs[] = {
+        0, 1,   /* finite +3.5 -> 4.5 */
+        0, 2,   /* -inf +10.0  -> stays -inf */
+        0, 3,   /* NaN  +5.0   -> stays NaN */
+        1, 3,   /* row 1 col 3: 5.0 - 2.25 -> 2.75 */
+        9, 0,   /* out-of-range row -> ignored */
+        0, 99,  /* out-of-range col -> ignored */
+    };
+    const float vals[] = { 3.5f, 10.0f, 5.0f, -2.25f, 9.0f, 9.0f };
+    CHECK_OK(ch.s.apply_logit_bias(&ch.ctx, ch.logits, /*n_rows=*/2, pairs, vals, 6));
+    CHECK_OK(rad_stream_sync(ch.ctx.stream()));
+
+    CHECK_NEAR(lg[0],  1.0f, 1e-6f);
+    CHECK_NEAR(lg[1],  4.5f, 1e-6f);
+    CHECK(std::isinf(lg[2]) && lg[2] < 0.0f);
+    CHECK(std::isnan(lg[3]));
+    CHECK_NEAR(lg[11], 2.75f, 1e-6f);
 }
 
 RAD_TEST_MAIN()

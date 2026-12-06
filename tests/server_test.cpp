@@ -7898,4 +7898,52 @@ TEST(admin_prefix_cache_save) {
     }
 }
 
+TEST(loop_breaker_telemetry_exposes_server_info_and_prometheus_counters) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    LoopBreakerCounters st{};
+    st.on        = true;
+    st.mode      = "on";
+    st.c2_exit   = true;
+    st.c1_stage1 = 7;
+    st.c1_stage2 = 2;
+    st.c2_nudge  = 5;
+    st.c2_stage2 = 1;
+    d.loop_breaker_stats = [&] { return st; };
+
+    ServerOptions o;
+    o.model_id    = "test-model";
+    o.engine_info = R"({"arch":"testarch","loop_breaker":{"enabled":true,"mode":"on","c2_exit":true}})";
+    Server srv(d, o);
+
+    const HttpResponse info_r = srv.router().call("GET", "/server_info");
+    CHECK_EQ(info_r.status, 200);
+    const json info = json::parse(info_r.body);
+    REQUIRE(info.contains("loop_breaker"));
+    CHECK_EQ(info["loop_breaker"].value("enabled", false), true);
+    CHECK_EQ(info["loop_breaker"].value("mode", std::string()), std::string("on"));
+    CHECK_EQ(info["loop_breaker"].value("c2_exit", false), true);
+    CHECK_EQ(info["loop_breaker"].value("c1_stage1_total", (int64_t)-1), (int64_t)7);
+    CHECK_EQ(info["loop_breaker"].value("c1_stage2_total", (int64_t)-1), (int64_t)2);
+    CHECK_EQ(info["loop_breaker"].value("c2_nudge_total",  (int64_t)-1), (int64_t)5);
+    CHECK_EQ(info["loop_breaker"].value("c2_stage2_total", (int64_t)-1), (int64_t)1);
+    REQUIRE(info.contains("engine"));
+    CHECK_EQ(info["engine"]["loop_breaker"].value("c1_stage2_total", (int64_t)-1), (int64_t)2);
+
+    const HttpResponse met_r = srv.router().call("GET", "/metrics");
+    CHECK_EQ(met_r.status, 200);
+    CHECK(has(met_r.body, "radiance:loop_breaker_c1_stage1_total"));
+    CHECK(has(met_r.body, "radiance:loop_breaker_c1_stage2_total"));
+    CHECK(has(met_r.body, "radiance:loop_breaker_c2_nudge_total"));
+    CHECK(has(met_r.body, "radiance:loop_breaker_c2_stage2_total"));
+    CHECK(has(met_r.body, "loop_breaker_c1_stage1_total{model_name=\"test-model\",engine=\"0\"} 7"));
+    CHECK(has(met_r.body, "loop_breaker_c1_stage2_total{model_name=\"test-model\",engine=\"0\"} 2"));
+    CHECK(has(met_r.body, "loop_breaker_c2_nudge_total{model_name=\"test-model\",engine=\"0\"} 5"));
+    CHECK(has(met_r.body, "loop_breaker_c2_stage2_total{model_name=\"test-model\",engine=\"0\"} 1"));
+    sched.join_all();
+}
+
 RAD_TEST_MAIN()

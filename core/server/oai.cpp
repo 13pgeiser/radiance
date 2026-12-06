@@ -1925,6 +1925,14 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
                 const std::vector<int32_t> f = d.tok->encode(render.think_frame, false, true);
                 if (f.size() == 1 && f[0] != span.open && f[0] != span.close) span.frame = f[0];
             }
+        } else if (c.size() > 1 && c.size() <= (size_t)kReasoningMaxSeq) {
+            /* Multi-token BPE/SPM closer: leave span.close == -1 so single-token thinking_budget
+             * and usage contracts are unchanged while streaming `<think>` trackers (e.g. opt-in
+             * --loop-breaker) can match the full close/open token sequences. */
+            span.set_close_seq(c.data(), (int)c.size(), /*update_single=*/true);
+            if (!o.empty() && o.size() <= (size_t)kReasoningMaxSeq)
+                span.set_open_seq(o.data(), (int)o.size(), /*update_single=*/true);
+            span.starts_open = render.think_starts_open;
         }
     }
     sp->reasoning = span;
@@ -2381,6 +2389,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     opt.json_schema = schema_json;
 
     RAD_TRY(parse_thinking(b, lim, &opt, err));
+    if (!opt.enable_thinking) {
+        out->reasoning_effort = "off";
+    } else if (auto it = opt.template_kwargs.find("reasoning_effort");
+               it != opt.template_kwargs.end()) {
+        const json parsed = json::parse(it->second, nullptr, false);
+        if (parsed.is_string()) out->reasoning_effort = parsed.get<std::string>();
+    }
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;

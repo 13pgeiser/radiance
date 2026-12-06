@@ -2069,6 +2069,14 @@ ROW_DEV_NOTUNE("join_add_scale_bf16", "join_add_scale", "norm",
     "n <= 6144, any M, row pitches honoured",
     "bf16 activations, f32 gains, bf16 scalar",
     GEN_PRIO_ONLY, cNormJoin, gen_rad_join_add_scale_bf16),
+
+/* Plugin-local schema op kept last so rad_build_kernel_schema_subset() covers all preceding rows
+ * without modifying abi/rad_op_schemas.h. */
+ROW_DEV_NOTUNE("sample_logit_bias_f32", "sample_logit_bias", "sample",
+    "sparse finite-only additive logit bias applied to logits in place",
+    D_7,
+    "f32 logits, i32 entries [K,2], f32 values [K]",
+    GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_logit_bias, nullptr, nullptr, nullptr, gen_shape_sample_logit_bias, nullptr),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV
@@ -2091,9 +2099,26 @@ static const RadPluginInfo kInfo = {
     GEN_BUILD_TARGET,
 };
 
+static const RadParamSpec kSampleLogitBiasParams[] = {
+    { "M",       RAD_P_INT, RAD_REQUIRED, 0 },
+    { "n_vocab", RAD_P_INT, RAD_REQUIRED, 0 },
+};
+static const RadOperandSpec kSampleLogitBiasOperands[] = {
+    { "logits",  RAD_OPD_INOUT, 0 },
+    { "entries", RAD_OPD_IN,    0 },
+    { "values",  RAD_OPD_IN,    0 },
+};
+static const RadOpSchema kSampleLogitBiasSchema = {
+    "sample_logit_bias",
+    kSampleLogitBiasParams,   (int)(sizeof(kSampleLogitBiasParams)   / sizeof(kSampleLogitBiasParams[0])),
+    kSampleLogitBiasOperands, (int)(sizeof(kSampleLogitBiasOperands) / sizeof(kSampleLogitBiasOperands[0])),
+    "Sparse finite-only additive logit bias: for each j < K, if logits[row, col] and values[j] "
+    "are finite and their sum is finite, adds values[j] to logits[row, col] in place."
+};
+
 static const RadKernelSchemaSubset& gen_schemas(void) {
     static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kRows, NELEM(kRows));
+        rad_build_kernel_schema_subset(kRows, NELEM(kRows) - 1);
     return sub;
 }
 
@@ -2105,9 +2130,10 @@ extern "C" int rad_kernel_count(void) { return NELEM(kRows); }
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     return (i >= 0 && i < NELEM(kRows)) ? &kRows[i] : nullptr;
 }
-extern "C" int rad_kernel_schema_count(void) { return gen_schemas().count; }
+extern "C" int rad_kernel_schema_count(void) { return gen_schemas().count + 1; }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const RadKernelSchemaSubset& sub = gen_schemas();
+    if (i == sub.count) return &kSampleLogitBiasSchema;
     return (i >= 0 && i < sub.count) ? sub.items[i] : nullptr;
 }
 

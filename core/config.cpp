@@ -1432,6 +1432,15 @@ const std::vector<ConfigOpt>& config_opts() {
                 "auto (default): a reasoning block comes back as reasoning_content.\n"
                 "                                    none: it stays inline in content",
                 &Config::reasoning_format, { "auto", "none" }, "auto or none"),
+        opt_str_enum("--loop-breaker", "MODE",
+                "off (default) | on | c1: opt-in zero-VRAM pure-CPU <think>-scoped\n"
+                "                                    loop breaker. on runs Arm C1 (cyclic repetition) + Arm C2\n"
+                "                                    (hesitation-density spiral); c1 runs Arm C1 only",
+                &Config::loop_breaker, { "off", "on", "c1" }, "off, on or c1"),
+        opt_flag("--loop-breaker-c2-exit",
+                "opt-in Stage-2 soft </think> ramp for sustained Arm C2 spirals\n"
+                "                                    (default off: Arm C2 applies gentle hesitation nudges only)",
+                &Config::loop_breaker_c2_exit),
 
         opt_int_z("--http-threads", "N", "HTTP workers kept while idle (default: one per core, at least 4)",
                 &Config::http_threads, 4, INT32_MAX, "auto (one a hardware thread, at least 4)"),

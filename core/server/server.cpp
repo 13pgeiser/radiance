@@ -647,6 +647,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
             rq.history_end = r.prompts[p].history_end;
+            rq.reasoning_effort = r.reasoning_effort;
             rq.session_label = r.session_label;
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
@@ -2705,6 +2706,7 @@ HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
 HttpResponse Server::handle_metrics(const HttpRequest&) {
     if (deps_.sched) metrics_.sample(deps_.sched->metrics());
     if (deps_.handoff.stats) metrics_.sample_handoff(deps_.handoff.stats());
+    if (deps_.loop_breaker_stats) metrics_.sample_loop_breaker(deps_.loop_breaker_stats());
     metrics_.set_queue_depth(in_flight_.load(std::memory_order_relaxed));
     HttpResponse r;
     r.status = 200;

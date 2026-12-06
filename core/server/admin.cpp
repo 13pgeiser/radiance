@@ -523,6 +523,21 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
             o["engine"] = std::move(e);
         }
     }
+    if (deps_.loop_breaker_stats) {
+        const LoopBreakerCounters lb = deps_.loop_breaker_stats();
+        json lbj;
+        lbj["enabled"]         = lb.on;
+        lbj["mode"]            = lb.mode;
+        lbj["c2_exit"]         = lb.c2_exit;
+        lbj["c1_stage1_total"] = lb.c1_stage1;
+        lbj["c1_stage2_total"] = lb.c1_stage2;
+        lbj["c2_nudge_total"]  = lb.c2_nudge;
+        lbj["c2_stage2_total"] = lb.c2_stage2;
+        if (o.contains("engine") && o["engine"].is_object()) {
+            o["engine"]["loop_breaker"] = lbj;
+        }
+        o["loop_breaker"] = std::move(lbj);
+    }
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(o));
 }

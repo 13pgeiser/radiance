@@ -205,6 +205,7 @@ int gen_shape_gemm_nt(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 /* --- gen_sample_stages_f32.hip --- */
 int gen_rad_sample_temp(const RadArgs* a, RadStream s);
 int gen_rad_sample_mask(const RadArgs* a, RadStream s);
+int gen_rad_sample_logit_bias(const RadArgs* a, RadStream s);
 int gen_rad_sample_penalties(const RadArgs* a, RadStream s);
 int gen_rad_sample_dry(const RadArgs* a, RadStream s);
 int gen_rad_sample_argmax(const RadArgs* a, RadStream s);
@@ -220,6 +221,7 @@ int gen_shape_sample_penalties(const RadParam* p, int n_p, int operand, RadOpdDe
 int gen_shape_sample_dry(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_temp(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_mask(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_sample_logit_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_argmax(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_sample_logprobs(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
