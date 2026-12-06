@@ -79,6 +79,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T));
     m.mrows.step(c, batch, m.b_x, T);
+    /* At two ranks the vocabulary-sharded embedding's reduction, where layer 0's norm does not
+     * fold it (the trunk's step issues it likewise). */
+    if (m.op_embed_ar && !ar_wire_is_exact(m.g, T))
+        RAD_ISSUE_N(c, m.op_embed_ar, T * m.g.n_embd, brows(m.b_x, T), RAD_NONE);
     /* The rope table the fused attention prologue reads, on the steps it serves (as the trunk's
      * step fills it). */
     if (m.op_rope_cs && T <= qk_fuse_rows(m.g) && !rope_mixed(batch))

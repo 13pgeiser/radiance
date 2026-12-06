@@ -168,8 +168,12 @@ struct ReadoutHead {
             return RAD_E_INVAL;
         }
         f32 = !std::strcmp(dt, "f32");
-        if (g.world != 1) {
-            std::fprintf(stderr, "radiance: readout: a decision model runs on one card (--tp 1)\n");
+        /* The trunk leaves the residual stream whole on every rank after its last layer (the final
+         * feed-forward keeps its add), so at two ranks each rank runs the final norm and the
+         * 255-row readout over the same rows and rank 0's pooled row is the answer. */
+        if (g.world > 2) {
+            std::fprintf(stderr, "radiance: readout: a decision model runs on one or two cards "
+                                 "(--tp 1 or --tp 2), not %d\n", g.world);
             return RAD_E_UNSUPPORTED;
         }
         /* readout.safetensors' one tensor, `weight`, added to the checkpoint at convert. */

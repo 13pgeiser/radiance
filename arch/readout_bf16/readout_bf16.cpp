@@ -51,6 +51,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     opt.whole_prompts = true;
     opt.lm_head = false;
     opt.vision_gated = true;
+    opt.n_whole_x = loop.whole_x(opt.whole_x, (int)(sizeof opt.whole_x / sizeof opt.whole_x[0]));
+    if (opt.n_whole_x < 0) return RAD_E_INVAL;
     RAD_ARCH_TRY(qwen35_bf16::declare_trunk(b, meta, ctx, opt));
     qwen35_bf16::Model& m = qwen35_bf16::g_model[rad_build_slot(ctx)];
     ReadoutHead& h = g_head[rad_build_slot(ctx)];
@@ -76,6 +78,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T));
     m.mrows.step(c, batch, m.b_x, T);
+    /* At two ranks the vocabulary-sharded embedding's reduction (the trunk's step issues it here). */
+    if (m.op_embed_ar)
+        RAD_ISSUE_N(c, m.op_embed_ar, T * m.g.n_embd, brows(m.b_x, T), RAD_NONE);
     g_loop[rad_slot(c)].run(c, (int64_t)m.layers.size(), T, m.b_x, [&](int64_t li) {
         const qwen35_bf16::Layer& l = m.layers[(size_t)li];
         if (l.full) l.attn.step(c, batch);
