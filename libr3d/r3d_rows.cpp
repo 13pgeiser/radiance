@@ -1305,12 +1305,17 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
 };
 
 #ifdef R3D_EXPERT_IQR
+/* One below moe_gemm_iqr, which serves the same geometries: these rows decode each weight where
+ * it is read (a wave a 16x16 tile, state() + mad() a byte in the K loop), and with the experts in
+ * an expert_tiered host pool every one of those reads crosses the link. At a tie they won as the
+ * rows declared first, and Qwen3.8-Flash-Next's gate_up ran 20-25x slower than on its
+ * n_expert = 510 layers, which miss them (issue #906). They stay as the fallback. */
 template<size_t Count>
 static constexpr RadKernelInfo iqr_gate(const char* name, const RadConstraint (&constraints)[Count]) {
        return {name, "moe_gemm_q", "moe", "Routed IQR gate and up projections in sorted slot order",
               "even/odd expert tables; each half padded to the wider class; dropped rows zeroed",
               "token i8 and f32 group scales; trellis u4, MAD16 and row/column f32 scales; bf16 result",
-              RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, constraints, Count, nullptr, 0, nullptr, nullptr, nullptr,
+              RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY - 1, constraints, Count, nullptr, 0, nullptr, nullptr, nullptr,
               r3dh_moe_iqr_launch, nullptr, r3dh_moe_iqr_layout, r3dh_moe_iqr_relayout,
               r3dh_moe_iqr_shape, r3dh_moe_iqr_unrelayout};
 }
