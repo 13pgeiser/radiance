@@ -85,9 +85,13 @@ set(R3D_UNITS
   "r3d_attn_prefill_h256|"
   # Dense non-causal vision attention at head_dim 72, libhalo's WMMA kernel (r3dh_ headers).
   "r3dh_attn_vit_h72|"
-  # libhalo's windowed paged attention (scalar split-KV and wave-matrix), head_dim 256 / gqa 2 and
-  # 512 / gqa 8, bf16 and int8 caches.
+  # libhalo's windowed paged attention (scalar split-KV and wave-matrix): the windowed rows plus
+  # the sink and anchor families, head_dim 64..512 at the geometries libr3d's rows ask, bf16 and
+  # int8 caches.
   "r3dh_attn_window|"
+  # libhalo's relative-position attention (attn_paged_rel): split-KV decode, packed WMMA verify,
+  # WMMA prefill and the generic fallback, head_dim 128 at gqa 1..8, bf16 and int8 caches.
+  "r3dh_attn_rel|"
   # Absorbed MLA: the per-head projections (absorb/expand through the shared latent weight).
   "r3d_mla_project|"
   # Dense causal latent attention over a paged [latent | rope] cache: a wave a (row, head), the
