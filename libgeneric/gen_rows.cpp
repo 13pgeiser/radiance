@@ -1766,7 +1766,7 @@ ROW_DEV_NOTUNE("moe_bias_add_bf16", "moe_bias_add", "moe",
 
 ROW_DEV_NOTUNE("swiglu_clamped_bf16", "swiglu_clamped", "elem",
     "asymmetrically clipped SwiGLU",
-    "positive finite limit; pitched rows",
+    "positive finite limit; pitched rows; chained at M <= 32 with RADIANCE_SWIGLU_CHAIN=1",
     "bf16 in and out, fp32 arithmetic",
     GEN_PRIO_ONLY, cAttnUmt5, gen_rad_swiglu_clamped, nullptr, nullptr, nullptr, gen_shape_silu_mul),
 
@@ -2114,6 +2114,14 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
 extern "C" int rad_kernel_chain(int i) {
     if (i < 0 || i >= NELEM(kRows)) return 0;
     const char* n = kRows[i].name;
+    /* RADIANCE_SWIGLU_CHAIN=1: swiglu_clamped_bf16 chains (swiglu_clamped_kernel<r4dchain>). DeepSeek
+     * V4.1 issues it twice a MoE layer, between the routed experts' GEMMs and beside the shared arm.
+     * shortcut: an environment gate, move the row into kChained once every plugin issuing it is measured. */
+    static const bool swiglu = [] {
+        const char* s = std::getenv("RADIANCE_SWIGLU_CHAIN");
+        return s && !strcmp(s, "1");
+    }();
+    if (swiglu && !strcmp(n, "swiglu_clamped_bf16")) return 2;
     static const char* const kChained[] = {
         "ple_gate_bf16",
         "ngram_ids_i32",
