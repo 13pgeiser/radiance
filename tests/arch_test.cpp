@@ -10795,6 +10795,131 @@ TEST(qwen35_fp8_declares_its_mtp_head_after_the_trunk) {
     CHECK(!v[0]->step_fail.empty());
 }
 
+/* When mtp.fc.weight is block-FP8 under a native-FP8 trunk, MtpBlockQ must quantise the
+ * concatenated pre-norm output (`w.c`) into `{mtp_fc.q, mtp_fc.s}` via quant_act_fp8 before
+ * lin_fc's gemm_nt_q reads them. */
+TEST(mtp_block_q_quantises_fp8_fc_input_before_gemm) {
+    using namespace rad::arch;
+    RadBuilder b;
+    b.encs = { { "mtp.fc.weight", rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128) } };
+    Names nm;
+    Geom g{};
+    g.n_embd = 256;
+    g.n_head = 2;
+    g.n_head_kv = 1;
+    g.head_dim = 128;
+    g.n_ff = 512;
+    g.n_vocab = 256;
+    g.max_tok = 16;
+    g.max_seqs = 4;
+    g.max_ctx = 64;
+    g.max_spec = 3;
+    g.max_logit_rows = 4;
+    g.rank = 0;
+    g.world = 1;
+    g.eps = 1e-6;
+    g.wadd = 1.0;
+    g.theta = 10000.0f;
+    g.dtype = "bf16";
+    g.native_fp = true;
+
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.n_head_kv = 1;
+    kd.head_dim = 128;
+    kd.dtype = RAD_BF16;
+    const rad_kvgroup kv = rad_decl_kv_group(&b, "kv_full", &kd);
+    REQUIRE(kv != 0);
+    REQUIRE_EQ(rad_bind_layer_kv(&b, 0, kv), RAD_OK);
+
+    const rad_weight w_tok = decl_w(&b, "token_embd.weight", RAD_BF16, { g.n_vocab, g.n_embd },
+                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    const rad_weight w_lm  = decl_w(&b, "output.weight", RAD_BF16, { g.n_vocab, g.n_embd },
+                                    RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+
+    ActQ a_h{}, a_attn{}, a_ffn{};
+    a_h.x    = decl_b(&b, "h",      RAD_BF16, { g.max_tok, g.n_embd });
+    a_attn.x = decl_b(&b, "attn_o", RAD_BF16, { g.max_tok, g.q_dim() });
+    a_ffn.x  = decl_b(&b, "ffn_h",  RAD_BF16, { g.max_tok, g.n_ff });
+    REQUIRE_EQ(a_h.declare_qs(&b, nm, g, "h", g.n_embd), RAD_OK);
+    REQUIRE_EQ(a_attn.declare_qs(&b, nm, g, "attn_o", g.q_dim()), RAD_OK);
+    REQUIRE_EQ(a_ffn.declare_qs(&b, nm, g, "ffn_h", g.n_ff), RAD_OK);
+
+    MtpQ::Wire tw{};
+    tw.src    = a_h.x;
+    tw.hout   = decl_b(&b, "mtp_h",  RAD_BF16, { g.max_tok, g.n_embd });
+    tw.e      = decl_b(&b, "mtp_e",  RAD_BF16, { g.max_tok, g.n_embd });
+    tw.c      = decl_b(&b, "mtp_c",  RAD_BF16, { g.max_tok, 2 * g.n_embd });
+    tw.x      = decl_b(&b, "mtp_x",  RAD_BF16, { g.max_tok, g.n_embd });
+    tw.logits = decl_b(&b, "logits", RAD_F32,  { g.max_logit_rows, g.n_vocab });
+
+    tw.attn.x    = tw.x;
+    tw.attn.h    = a_h;
+    tw.attn.qg   = decl_b(&b, "attn_qg", RAD_BF16, { g.max_tok, 2 * g.q_dim() });
+    tw.attn.k    = decl_b(&b, "attn_k",  RAD_BF16, { g.max_tok, g.kv_dim() });
+    tw.attn.v    = decl_b(&b, "attn_v",  RAD_BF16, { g.max_tok, g.kv_dim() });
+    tw.attn.q    = decl_b(&b, "attn_q",  RAD_BF16, { g.max_tok, g.q_dim() });
+    tw.attn.attn = a_attn;
+
+    tw.mlp.x       = tw.x;
+    tw.mlp.h       = a_h;
+    tw.mlp.gate_up = decl_b(&b, "ffn_gu", RAD_BF16, { g.max_tok, 2 * g.n_ff });
+    tw.mlp.ffn     = a_ffn;
+
+    MtpQ::Src ts{};
+    ts.fc                 = "mtp.fc.weight";
+    ts.norm               = "mtp.norm.weight";
+    ts.pre_norm_hidden    = "mtp.pre_fc_norm_hidden.weight";
+    ts.pre_norm_embedding = "mtp.pre_fc_norm_embedding.weight";
+    ts.attn.norm          = "mtp.layers.0.input_layernorm.weight";
+    ts.attn.qg            = "mtp.layers.0.self_attn.q_proj.weight";
+    ts.attn.k             = "mtp.layers.0.self_attn.k_proj.weight";
+    ts.attn.v             = "mtp.layers.0.self_attn.v_proj.weight";
+    ts.attn.q_norm        = "mtp.layers.0.self_attn.q_norm.weight";
+    ts.attn.k_norm        = "mtp.layers.0.self_attn.k_norm.weight";
+    ts.attn.o             = "mtp.layers.0.self_attn.o_proj.weight";
+    ts.mlp.norm           = "mtp.layers.0.post_attention_layernorm.weight";
+    ts.mlp.gate           = "mtp.layers.0.mlp.gate_proj.weight";
+    ts.mlp.up             = "mtp.layers.0.mlp.up_proj.weight";
+    ts.mlp.down           = "mtp.layers.0.mlp.down_proj.weight";
+
+    MtpQ mtp{};
+    REQUIRE_EQ(mtp.declare(&b, nm, g, 0, kv, 64, w_tok, w_lm, 1.0f, tw, ts), RAD_OK);
+
+    const rad_buf q_buf = (rad_buf)buf_named(b, "mtp_fc.q");
+    const rad_buf s_buf = (rad_buf)buf_named(b, "mtp_fc.s");
+    REQUIRE(q_buf != 0 && s_buf != 0);
+
+    size_t quant_idx = (size_t)-1, fc_idx = (size_t)-1;
+    for (size_t i = 0; i < b.ops.size(); ++i) {
+        const RecOp& o = b.ops[i];
+        if (o.op == "quant_act_fp8" && in(o.reads, tw.c) && in(o.writes, q_buf) && in(o.writes, s_buf))
+            quant_idx = i;
+        if (o.op == "gemm_nt_q" && in(o.reads, q_buf) && in(o.reads, s_buf) && in(o.writes, tw.x))
+            fc_idx = i;
+    }
+    REQUIRE(quant_idx != (size_t)-1);
+    REQUIRE(fc_idx != (size_t)-1);
+    CHECK(quant_idx < fc_idx);
+
+    /* Step round 2 and verify quant_act_fp8 is issued before gemm_nt_q over {mtp_fc.q, mtp_fc.s}. */
+    const auto r2 = round_pass(b, 4, 2);
+    RadCtx c{};
+    c.b = &b;
+    mtp.step(&c, &r2->b);
+    CHECK(c.step_fail.empty());
+    size_t q_issue = (size_t)-1, fc_issue = (size_t)-1;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        const RecOp* o = b.op_of(c.issues[i].op);
+        if (!o) continue;
+        if (o->op == "quant_act_fp8" && in(o->reads, tw.c) && in(o->writes, q_buf)) q_issue = i;
+        if (o->op == "gemm_nt_q" && in(o->reads, q_buf) && in(o->writes, tw.x)) fc_issue = i;
+    }
+    REQUIRE(q_issue != (size_t)-1);
+    REQUIRE(fc_issue != (size_t)-1);
+    CHECK(q_issue < fc_issue);
+}
+
 /* DFlash2 replaces the MTP head when the container carries one: a block drafter whose block is
  * one longer than the depth, a power of two (its convolution masks positions with block - 1),
  * reading trunk taps copied out after layers 1, 3 and 5. */
