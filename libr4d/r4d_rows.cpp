@@ -2605,12 +2605,15 @@ extern "C" int r4d_rad_gemm_nt_multi(const RadArgs* a, RadStream s) {
         const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
         const int src = (int)rad_args_geti_or(a, key, 0);
         if (src < 0 || src > 1 || !in[src]) return RAD_E_INVAL;
-        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", N[i]), RAD_INT("K", K),
+        /* `M` is the op's declared range; the rows this call carries are the activation's, which
+         * gemm_ops reads too. Choosing on the range would give a decode step the tiled kernel. */
+        const int64_t rows = in[src]->rank >= 2 ? in[src]->shape[0] : M;
+        const RadParam ps[] = { RAD_INT("M", rows), RAD_INT("N", N[i]), RAD_INT("K", K),
                                 RAD_STR("dtype", "bf16") };
         const RadTensor ts[] = { *in[src], *rad_arg_in(a, 1 + i), *rad_arg_in(a, 4 + i) };
         RadArgs sub = *a;
         sub.t = ts; sub.n_t = 3; sub.p = ps; sub.n_p = (int)(sizeof ps / sizeof ps[0]);
-        const bool tiled = M > 64 && N[i] >= 128 && K % 64 == 0;
+        const bool tiled = rows > 64 && N[i] >= 128 && K % 64 == 0;
         const int rc = tiled ? r4d_rad_gemm_bf16_tiled(&sub, s) : r4d_rad_gemm_bf16_m64(&sub, s);
         if (rc < 0) return rc;
     }
