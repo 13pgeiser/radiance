@@ -17854,3 +17854,160 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
 
     restore_env();
 }
+
+/* DFlash2 head_dim=128 has no qkv_norm_rope_kv_store kernel for fp8_e4m3 KV cache; declaring it
+ * via RAD_OP poisons Program::misses and refuses startup. Keep the 128-dim fold for bf16/i8 only. */
+TEST(dflash2_head128_fp8_kv_declares_no_unserved_qkv_norm_rope_kv_store) {
+    MetaKV mk = with_dflash2(q35fp8_meta());
+    RadBuilder b;
+    RadBuildCtx ctx = spec_ctx(0, 1, 7);
+    ctx.kv_dtype = RAD_F8E4M3;
+    REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    int folds_128_fp8 = 0;
+    for (const auto& o : b.ops)
+        if (o.op == "qkv_norm_rope_kv_store" && pint(&o, "head_dim") == 128 &&
+            pstr(&o, "kv_dtype") == "fp8_e4m3")
+            ++folds_128_fp8;
+    CHECK_EQ(folds_128_fp8, 0);
+}
+
+/* RaonRda's beta and delta buffers are RAD_F32 (consumed by rda_v_scale and f32->bf16 cast).
+ * Projecting them via bf16 gemm_nt corrupts F32 buffers on RDNA3/Halo and fails on CDNA/Vega20. */
+TEST(raon_rda_projects_f32_beta_and_delta_with_gemm_nt_f32) {
+    RadModelMeta meta = raon1_meta();
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    b.shapes = { { "model.layers.1.moe.experts.0.down_proj.weight", { 2560, 1088 } },
+                 { "model.layers.1.moe.shared_experts.down_proj.weight", { 2560, 1088 } } };
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
+    const RecBuf* beta = find_b(b, "blk.0.beta");
+    const RecBuf* delta = find_b(b, "blk.0.rda_delta");
+    REQUIRE(beta != nullptr && delta != nullptr);
+    CHECK_EQ(beta->d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(delta->d.dtype, (uint32_t)RAD_F32);
+    std::string beta_op, delta_op;
+    for (const auto& o : b.ops) {
+        for (rad_buf w : o.writes) {
+            if (w >= 1 && (size_t)w <= b.bufs.size()) {
+                const std::string& nm = b.bufs[(size_t)(w - 1)].name;
+                if (nm == "blk.0.beta") beta_op = o.op;
+                if (nm == "blk.0.rda_delta") delta_op = o.op;
+            }
+        }
+    }
+    CHECK_EQ(beta_op, std::string("gemm_nt_f32"));
+    CHECK_EQ(delta_op, std::string("gemm_nt_f32"));
+}
+
+/* Plain-BF16 NormQuant at TP=2 only declares exact-wire ar_rmsnorm (never compressed wht6).
+ * 1) op_arn must declare a.x in its write set so the arena keeps a.x live.
+ * 2) Under --tp-wire wht6 (wire_exact == false) with T above the wire threshold, AttnQ/MoeQ must
+ *    still issue their own all_reduce so the collective is not silently dropped by both sides. */
+TEST(plain_bf16_norm_quant_tp2_wht6_keeps_all_reduce_and_op_arn_writes) {
+    RadBuilder b;
+    b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+    rad::arch::Names nm;
+    rad::arch::Geom g{};
+    g.n_embd = 3072;
+    g.n_head = 24;
+    g.n_head_kv = 4;
+    g.n_head_all = 48;
+    g.n_head_kv_all = 8;
+    g.head_dim = 64;
+    g.n_ff = 3072;
+    g.n_vocab = 1024;
+    g.max_tok = 128;
+    g.max_ctx = 512;
+    g.max_seqs = 4;
+    g.eps = 1e-5f;
+    g.theta = 1e6f;
+    g.rope_scale = 1.0f;
+    g.world = 2;
+    g.rank = 0;
+    g.attn_world = 2;
+    g.w_bf16 = true;
+    g.wire_exact = false;
+    g.wire_min_bytes = 128 * 1024; /* T=64 -> 64*3072*2 = 384 KiB >= 128 KiB -> non-exact wire */
+
+    const rad_buf x = rad::arch::decl_b(&b, "x", RAD_BF16, { g.max_tok, g.n_embd });
+    rad::arch::ActQ h{};
+    h.x = rad::arch::decl_b(&b, "h", RAD_BF16, { g.max_tok, g.n_embd });
+    const rad_buf q = rad::arch::decl_b(&b, "q", RAD_BF16, { g.max_tok, g.q_dim() });
+    const rad_buf k = rad::arch::decl_b(&b, "k", RAD_BF16, { g.max_tok, g.kv_dim() });
+    const rad_buf v = rad::arch::decl_b(&b, "v", RAD_BF16, { g.max_tok, g.kv_dim() });
+    rad::arch::ActQ attn_out{};
+    attn_out.x = rad::arch::decl_b(&b, "attn_out", RAD_BF16, { g.max_tok, g.q_dim() });
+
+    /* 1. NormQuant plain op_arn must include a.x in writes even when src != a.x. */
+    const rad_buf h_in = rad::arch::decl_b(&b, "h_in", RAD_BF16, { g.max_tok, g.n_embd });
+    const rad_weight nw = rad::arch::decl_w(&b, "blk.0.ffn_norm.weight", RAD_F32, { g.n_embd },
+                                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                                            rad::arch::grp_layer(0));
+    rad::arch::NormQuant nq{};
+    REQUIRE_EQ(nq.declare(&b, g, nw, h_in, h, g.n_embd, x, 0, rad::arch::kArAny), RAD_OK);
+    REQUIRE(nq.op_arn != 0);
+    const RecOp* arn = b.op_of(nq.op_arn);
+    REQUIRE(arn != nullptr);
+    bool writes_ax = false;
+    for (rad_buf wb : arn->writes)
+        if (wb == h.x) writes_ax = true;
+    CHECK(writes_ax);
+
+    /* 2. AttnQ with plain h and ar_out=true must issue all_reduce at T=64 under wht6. */
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.dtype = RAD_BF16;
+    kd.n_head_kv = g.n_head_kv;
+    kd.head_dim = g.head_dim;
+    const rad_kvgroup kv = rad_decl_kv_group(&b, "kv", &kd);
+    REQUIRE(kv != 0);
+    rad::arch::AttnQ attn{};
+    rad::arch::AttnQ::Wire aw{};
+    aw.x = x; aw.h = h; aw.q = q; aw.k = k; aw.v = v; aw.attn = attn_out;
+    rad::arch::AttnQ::Src as{};
+    as.norm = "n"; as.q = "q"; as.k = "k"; as.v = "v"; as.o = "o";
+    REQUIRE_EQ(attn.declare(&b, nm, g, 0, kv, g.head_dim, aw, as,
+                            false, false, rad::arch::kArNone, true), RAD_OK);
+    REQUIRE(attn.op_ar != 0);
+
+    static int32_t pos[64]{};
+    static int32_t cu[2] = { 0, 64 };
+    static int32_t used[1] = { 64 };
+    static int32_t slots[64]{};
+    static int32_t tbl[4]{};
+    RadKVGroupBatch kvb{};
+    kvb.group = kv;
+    kvb.slot_mapping = slots;
+    kvb.block_table = tbl;
+    kvb.block_table_pitch = 4;
+    kvb.seqused = used;
+    RadBatch batch{};
+    batch.n_tok = 64;
+    batch.n_seq = 1;
+    batch.max_q_len = 64;
+    batch.positions = pos;
+    batch.cu_seqlens = cu;
+    batch.n_kv_groups = 1;
+    batch.kv = &kvb;
+    RadCtx c{ .b = &b, .batch = &batch, .rank = 0, .world = 2 };
+    attn.step(&c, &batch);
+    nq.step(&c, 64);
+    int ar_count = 0;
+    for (const auto& iss : c.issues) {
+        const RecOp* o = b.op_of(iss.op);
+        if (o && (o->op == "all_reduce" || o->op == "ar_rmsnorm")) ++ar_count;
+    }
+    CHECK_EQ(ar_count, 1);
+
+    /* 3. Multi-pass tail slice (T=64, rows=8 < 22): AttnQ issued all_reduce at T=64, so
+     *    NormQuant::step(c, T=64, r0=56, rows=8) must NOT double-reduce with ar_rmsnorm! */
+    RadCtx c_tail{ .b = &b, .batch = &batch, .rank = 0, .world = 2 };
+    nq.step(&c_tail, 64, 56, 8);
+    int tail_arn = 0;
+    for (const auto& iss : c_tail.issues) {
+        const RecOp* o = b.op_of(iss.op);
+        if (o && o->op == "ar_rmsnorm") ++tail_arn;
+    }
+    CHECK_EQ(tail_arn, 0);
+}
