@@ -260,7 +260,17 @@ static int attn_paged_prefill(const PagedCtx& p) {
     for (int64_t u = 0; u < n_seq * kv_heads * nqb; ++u) {
         const int64_t qb = u % nqb, kh = (u / nqb) % kv_heads, s = u / (nqb * kv_heads);
         const int64_t ctx = ldi(su, offlin(su, s));
-        if (ctx <= 0) continue;
+        const int64_t i0 = qb * QB, i1 = (i0 + QB < q_len) ? i0 + QB : q_len;
+        if (ctx <= 0) {
+            for (int64_t g = 0; g < gqa; ++g) {
+                const int64_t h = kh * gqa + g;
+                for (int64_t i = i0; i < i1; ++i) {
+                    const int64_t ob = (s * q_len + i) * os.rs + h * os.hs;
+                    for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * os.ds, 0.0f);
+                }
+            }
+            continue;
+        }
         const float kds = kdes ? ldt(kdes, s * kv_heads + kh) : 1.0f;
         const float vds = vdes ? ldt(vdes, s * kv_heads + kh) : 1.0f;
         /* K/V panels plus one row frame, from a single scratch call. */
@@ -294,7 +304,6 @@ static int attn_paged_prefill(const PagedCtx& p) {
             for (int64_t d = 0; d < head_dim; ++d) Vp[(size_t)j * head_dim + d] = vr[d];
             nkeys = j + 1;
         }
-        const int64_t i0 = qb * QB, i1 = (i0 + QB < q_len) ? i0 + QB : q_len;
         /* One gqa row at a time. Loading each key row once for all gqa dots measured no faster
          * on long queries: the nest is compute-bound, not bound by panel traffic. */
         for (int64_t g = 0; g < gqa; ++g) {
@@ -1305,7 +1314,8 @@ AVX_KERNEL(kv_store) {
         return RAD_E_SHAPE;
 
     const int64_t M = numel(sm);
-    if (M <= 0 || numel(k) < M * kv_heads * head_dim) return RAD_E_SHAPE;
+    if (M <= 0 || numel(k) < M * kv_heads * head_dim || numel(v) < M * kv_heads * head_dim)
+        return RAD_E_SHAPE;
     const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
     const int rbits = rad_kvr_bits(kv->dtype);
     const bool i4r = rbits != 0;

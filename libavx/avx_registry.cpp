@@ -28,6 +28,7 @@
 #include <cstring>
 
 static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
+static const RadConstraint cWorld1[]     = { RAD_CLE("world_size", 1) };
 
 /* ================================================================== the kernel table
  *
@@ -529,11 +530,12 @@ SIMPLE("avx_rda_v_scale", "rda_v_scale", "rda",
        L(rda_v_scale)),
 
 /* No init/fini on the collectives: unlike libref's (ref_collective_init sets up a cross-rank
- * rendezvous), these serve world_size 1 only, where both are copies (see avx_misc.cpp). */
-SIMPLE("avx_all_reduce", "all_reduce", "ar", "sum across ranks; world_size 1 only", DT_FLOAT,
-       L(all_reduce)),
-SIMPLE("avx_all_gather", "all_gather", "ar", "gather every rank's shard; world_size 1 only",
-       DT_FLOAT, L(all_gather)),
+ * rendezvous), these serve world_size 1 only, where both are copies (see avx_misc.cpp). Constrain
+ * world_size <= 1 so world_size > 1 host graphs select libref's cross-rank collectives instead. */
+ROW("avx_all_reduce", "all_reduce", "ar", "sum across ranks; world_size 1 only", DT_FLOAT,
+    cWorld1, 1, L(all_reduce)),
+ROW("avx_all_gather", "all_gather", "ar", "gather every rank's shard; world_size 1 only",
+    DT_FLOAT, cWorld1, 1, L(all_gather)),
 
 SIMPLE("avx_ln_mod", "ln_mod", "norm", "gainless layer norm times (1 + an entry's scale row)",
        DT_FLOAT, L(ln_mod)),
