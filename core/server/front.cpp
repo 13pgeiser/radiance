@@ -261,7 +261,8 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 }
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, const std::vector<std::string>& members, bool cvec_names) {
+                bool required, const std::vector<std::string>& members, bool cvec_names,
+                int64_t max_model_len) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -273,6 +274,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->required = required;
             p->members = members;
             p->cvec_names = cvec_names;
+            p->max_model_len = max_model_len;
             changed_.notify_all();
             return;
         }
@@ -283,11 +285,12 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->required = required;
     e->members = members;
     e->cvec_names = cvec_names;
+    e->max_model_len = max_model_len;
     entries_.push_back(std::move(e));
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
-                   int64_t wait_ms, bool required, bool cvec_names) {
+                   int64_t wait_ms, bool required, bool cvec_names, int64_t max_model_len) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -295,6 +298,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->wait_ms = wait_ms;
             p->required = required;
             p->cvec_names = cvec_names;
+            p->max_model_len = max_model_len;
         }
 }
 
@@ -1105,6 +1109,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
                              {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                if (rt && rt->max_model_len > 0) card["max_model_len"] = rt->max_model_len;
                 if (isv) {
                     card["virtual"] = true;
                     if (rt) card["routes_to"] = rt->name;
@@ -1135,19 +1140,22 @@ HttpResponse Front::models(const HttpRequest& q) {
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes; };
+                 State st; bool virt = false; std::string routes; int64_t ctx = 0; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& p : entries_) {
             if (p->removed) continue;
             Row r{p.get(), nullptr, p->name, p->aliases, p->state};
+            r.ctx = p->max_model_len;
             if (!p->members.empty()) {
                 /* A virtual name's card describes the member it currently routes to. */
                 r.virt = true;
+                r.ctx = 0;
                 if (Entry* t = routed_locked(p.get())) {
                     r.st = t->state;
                     r.routes = t->name;
+                    r.ctx = t->max_model_len;
                 } else
                     r.st = State::Cold;
             } else if (p->state == State::Open)
@@ -1184,6 +1192,9 @@ HttpResponse Front::models(const HttpRequest& q) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
                 card["state"] = state_name(row.st);
+                /* The open engine's own card says what it serves; without one, the configured
+                 * context stands in, so a client can size a session without loading the model. */
+                if (row.ctx > 0 && !card.contains("max_model_len")) card["max_model_len"] = row.ctx;
                 if (row.virt) {
                     card["virtual"] = true;
                     if (!row.routes.empty()) card["routes_to"] = row.routes;

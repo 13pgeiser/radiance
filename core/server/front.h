@@ -100,9 +100,12 @@ public:
      * currently routes to. Members are looked up when a request routes, so they may be added
      * after the virtual name; the list may also clear again (a reload that turned the name back
      * into a model passes empty members), in the same lock hold as the registration.
-     * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
+     * `cvec_names`: it has control-vector slots, so a request waking it may name one.
+     * `max_model_len`: its configured context, which its card reports while no engine can
+     * (0: not configured, and the card says nothing until the model opens). */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false);
+             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
+             int64_t max_model_len = 0);
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -111,9 +114,9 @@ public:
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
-    /* The model's aliases, wait, health requirement and slots change (hot reload). */
+    /* The model's aliases, wait, health requirement, slots and context change (hot reload). */
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, bool cvec_names = false);
+                bool required, bool cvec_names = false, int64_t max_model_len = 0);
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -247,6 +250,7 @@ private:
         bool                     required = false;
         bool                     removed = false;
         bool                     cvec_names = false;
+        int64_t                  max_model_len = 0; /* --max-model-len, shown while no engine is open */
         int64_t                  leases = 0;
         int64_t                  quiet_leases = 0;
         int64_t                  waiting = 0;

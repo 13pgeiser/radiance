@@ -391,6 +391,58 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
     CHECK_EQ(after_work.leases, 0);
 }
 
+/* A model's configured context is on its card before it loads, so a client sizes a session
+ * without waking it; an open engine's own card still says what it serves. */
+TEST(a_card_reports_the_configured_context_without_an_engine) {
+    Fixture chat(Fixture::Tweak{[](ServerOptions& o, Deps&) {
+        o.model_id = "chat";
+        o.max_ctx = 32768;
+    }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
+    front.add("chat", {}, 100, false, {}, false, 65536);
+    front.add("long", {"long-alias"}, 100, false, {}, false, 131072);
+    front.add("trained", {}, 100, false);
+    front.add("pool", {}, 100, false, {"long", "trained"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    auto listed = [&](const char* id) {
+        const auto r = client.Get("/v1/models");
+        CHECK(r && r->status == 200);
+        if (!r || r->status != 200) return json::object();
+        const json data = json::parse(r->body)["data"];
+        const json* card = find_card(data, id);
+        CHECK(card != nullptr);
+        return card ? *card : json::object();
+    };
+    auto single = [&](const char* id) {
+        const auto r = client.Get(std::string("/v1/models/") + id);
+        CHECK(r && r->status == 200);
+        return r && r->status == 200 ? json::parse(r->body) : json::object();
+    };
+    for (const char* id : { "long", "long-alias", "pool" }) {
+        CHECK_EQ(listed(id).value("max_model_len", 0), 131072);
+        CHECK_EQ(single(id).value("max_model_len", 0), 131072);
+    }
+    CHECK(!listed("trained").contains("max_model_len"));
+    CHECK(!single("trained").contains("max_model_len"));
+    CHECK_EQ(listed("chat").value("max_model_len", 0), 65536);
+
+    front.set_parked("long", true);
+    CHECK_EQ(listed("long").value("state", ""), "parked");
+    CHECK_EQ(single("long").value("max_model_len", 0), 131072);
+    front.update("long", {"long-alias"}, 100, false, false, 8192);
+    CHECK_EQ(listed("long").value("max_model_len", 0), 8192);
+
+    front.attach("chat", {}, chat.srv.get());
+    CHECK_EQ(listed("chat").value("max_model_len", 0), 32768);
+    CHECK_EQ(single("chat").value("max_model_len", 0), 32768);
+    CHECK(demanded.empty());
+}
+
 /* A virtual id (§8.5) is not a model: it routes to whichever member answers, refuses reads
  * without waking one, and its card describes the member it routes to. */
 TEST(a_virtual_id_routes_to_the_resident_member) {
