@@ -662,8 +662,11 @@ __global__ __launch_bounds__(HC * 256)
 void hcf_normdec_kernel(
     const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
     const uint16_t* __restrict__ injw, float* __restrict__ sc, uint16_t* __restrict__ Nf,
-    uint16_t* __restrict__ inj, long irow, int n, float eps) {
+    uint16_t* __restrict__ inj, long irow, int n, float eps, unsigned* __restrict__ cnt = nullptr) {
     if (CH::on) r3dh_chain_wait();
+    /* The wide upmix's arrival counters, one a 128-column group: zeroed here, a launch ahead. */
+    if (cnt && blockIdx.x == 0)
+        for (int i = threadIdx.x; i < n / 128; i += blockDim.x) cnt[i] = 0u;
     hcf_normdec_kernel_body<HC, BF>(h, hrow, gain, wadd, injw, sc, Nf, inj, irow, n, eps);
     if (CH::on) r3dh_chain_done();
 }
@@ -1077,6 +1080,145 @@ void hcf_upmix_gemv_kernel(
     if (CH::on) r3dh_chain_wait();
     hcf_upmix_gemv_body<MR>(P, pslice, pw, ns, up, uld, h, hrow, gain, wadd, sc, x, xrow,
                             q, qs, qrow, srow, rq, rs, rqrow, rsrow, rows, n, i8);
+    if (CH::on) r3dh_chain_done();
+}
+
+/* The same product spread over the card (gfx110x): hcf_upmix_gemv_kernel puts a 128-column
+ * group's 512 gate rows in one 1024-thread block, sixteen blocks at n 2048, so on a 96-CU part
+ * each CU issues 32 waves of fp8 decode and dot2 back to back (14 against 3 us a call measured,
+ * the W_up reads not the bound). Here kWideSub blocks of four waves share a group: each forms d
+ * from the partials, takes sixteen columns of the four streams, and writes its gates; the last
+ * block to arrive (one atomic a block, counters zeroed by hcf_normdec_kernel) runs the group's
+ * mix epilogue, which needs all 128 columns for its group-128 scales. */
+constexpr int kWideSub = 8;
+template <int MR>
+__device__ __forceinline__ void hcf_upmix_wide_body(
+    const float* __restrict__ P, long pslice, int pw, int ns,
+    const uint8_t* __restrict__ up, long uld,
+    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
+    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, long xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    uint16_t* __restrict__ G, unsigned* __restrict__ cnt, int rows, int n, int i8) {
+    constexpr int HC = 4, LR = 256, HC128 = HC * 128;
+    constexpr float inv_hc = 0.25f;
+    __shared__ __attribute__((aligned(16))) uint4 s_d[MR][LR / 8];
+    __shared__ __attribute__((aligned(16))) uint16_t sg[MR][HC128];
+    __shared__ unsigned s_last;
+
+    const int sub = blockIdx.x, g = blockIdx.y, ngrp = n / 128;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int g_id = lane >> 3, p = lane & 7;
+    const int col_g = sub * 16 + wave * 4 + g_id;
+
+    float vp[8];
+    const bool do_d = tid < rows * 32;
+    if (do_d) {
+        const int m = tid >> 5, jj = (tid & 31) * 8;
+        const float* pp = P + (long)m * pw + jj;
+        float4 p0[8], p1[8];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const bool ok = s < ns;
+            const long off = (long)(ok ? s : 0) * pslice;
+            p0[s] = ok ? r3dh_ldg((const float4*)(pp + off)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            p1[s] = ok ? r3dh_ldg((const float4*)(pp + off + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        vp[0] = vp[1] = vp[2] = vp[3] = vp[4] = vp[5] = vp[6] = vp[7] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            vp[0] += p0[s].x; vp[1] += p0[s].y; vp[2] += p0[s].z; vp[3] += p0[s].w;
+            vp[4] += p1[s].x; vp[5] += p1[s].y; vp[6] += p1[s].z; vp[7] += p1[s].w;
+        }
+        for (int s = 8; s < ns; ++s) {
+            const float4 t0 = r3dh_ldg((const float4*)(pp + (long)s * pslice));
+            const float4 t1 = r3dh_ldg((const float4*)(pp + (long)s * pslice + 4));
+            vp[0] += t0.x; vp[1] += t0.y; vp[2] += t0.z; vp[3] += t0.w;
+            vp[4] += t1.x; vp[5] += t1.y; vp[6] += t1.z; vp[7] += t1.w;
+        }
+    }
+
+    hcf_v4u w0[HC], w1[HC];
+    float wsc[HC];
+#pragma unroll
+    for (int k = 0; k < HC; ++k) {
+        const int c = (k + g) & 3;
+        const uint8_t* rp = up + ((long)c * n + (long)g * 128 + col_g) * uld;
+        w0[k] = r3dh_ldg((const hcf_v4u*)(rp + p * 32));
+        w1[k] = r3dh_ldg((const hcf_v4u*)(rp + p * 32 + 16));
+        wsc[k] = r3dh_ldg((const float*)(rp + LR) + (p >> 1));
+    }
+
+    if (do_d) {
+        const int m = tid >> 5, idx8 = tid & 31;
+        auto silu_f16 = [&](float u) -> uint32_t {
+            u *= inv_hc;
+            u = u * hcf_sigmoid(u);
+            return hcf_pk<false>(bf16_to_f32(f32_to_bf16(u)), 0.0f) & 0xffffu;
+        };
+        s_d[m][idx8] = make_uint4(
+            silu_f16(vp[0]) | (silu_f16(vp[1]) << 16),
+            silu_f16(vp[2]) | (silu_f16(vp[3]) << 16),
+            silu_f16(vp[4]) | (silu_f16(vp[5]) << 16),
+            silu_f16(vp[6]) | (silu_f16(vp[7]) << 16));
+    }
+    lds_barrier();
+
+#pragma unroll
+    for (int k = 0; k < HC; ++k) {
+        const int c = (k + g) & 3;
+        uint32_t b0[8], b1[8];
+        hcf_codes16(make_uint4(w0[k][0], w0[k][1], w0[k][2], w0[k][3]), b0);
+        hcf_codes16(make_uint4(w1[k][0], w1[k][1], w1[k][2], w1[k][3]), b1);
+        const float scf = wsc[k] * 256.0f;
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            if (m >= rows) break;
+            float sum = hcf_fdot2_8(b0, s_d[m][p * 4 + 0], s_d[m][p * 4 + 1], 0.0f);
+            sum = hcf_fdot2_8(b1, s_d[m][p * 4 + 2], s_d[m][p * 4 + 3], sum);
+            sum *= scf;
+            sum += r3dh_xor_lane<4>(sum);
+            sum += r3dh_xor_lane<2>(sum);
+            sum += r3dh_xor_lane<1>(sum);
+            if (p == 0) G[((long)m * ngrp + g) * HC128 + c * 128 + col_g] = f32_to_bf16(hcf_sigmoid(sum));
+        }
+    }
+
+    /* Arrive: the gates out to L2 first, then one atomic a block. */
+    __threadfence();
+    __syncthreads();
+    if (tid == 0)
+        s_last = (atomicAdd(cnt + g, 1u) == (unsigned)(kWideSub - 1)) ? 1u : 0u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+
+    /* The last block reads the group's gates through L2 (the other blocks' stores never reached
+     * this CU's caches; the loads bypass them regardless) and runs the epilogue. */
+    for (int i = tid; i < rows * (HC128 / 2); i += blockDim.x) {
+        const int m = i / (HC128 / 2), j = i - m * (HC128 / 2);
+        const uint32_t* src = (const uint32_t*)(G + ((long)m * ngrp + g) * HC128) + j;
+        ((uint32_t*)sg[m])[j] = __hip_atomic_load(src, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    lds_barrier();
+    if (wave < rows)
+        hcf_mix_epilogue<HC>(sg[wave], h, hrow, gain, wadd, sc, x, xrow, q, qs, qrow, srow,
+                             rq, rs, rqrow, rsrow, wave, g, n, lane, i8);
+}
+
+template <int MR, class CH = HaloUnchained>
+__global__ __launch_bounds__(128)
+void hcf_upmix_wide_kernel(
+    const float* __restrict__ P, long pslice, int pw, int ns,
+    const uint8_t* __restrict__ up, long uld,
+    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
+    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, long xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    uint16_t* __restrict__ G, unsigned* __restrict__ cnt, int rows, int n, int i8) {
+    if (CH::on) r3dh_chain_wait();
+    hcf_upmix_wide_body<MR>(P, pslice, pw, ns, up, uld, h, hrow, gain, wadd, sc, x, xrow,
+                            q, qs, qrow, srow, rq, rs, rqrow, rsrow, G, cnt, rows, n, i8);
     if (CH::on) r3dh_chain_done();
 }
 
@@ -1812,6 +1954,10 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     const bool dec1 = rows <= kHcfDec1Rows && (sps == 4 || sps == 5) && n / 8 <= 512 &&
                       (ip != nullptr) == (injp != nullptr);
     uint16_t* Nf = (uint16_t*)Wup;
+    /* The wide upmix's gates and arrival counters, in N's rows past the four it uses (the region
+     * holds kHcfDec1Rows). */
+    uint16_t* wG = Nf + 4 * HN;
+    unsigned* wcnt = (unsigned*)(Nf + 8 * HN);
     /* The decode form's three launches have chained forms (r3dh_chain.h), where the row resolved
      * with `chain`. */
     const bool chain = r3dh_geti_or(a, "chain", 0) != 0;
@@ -1826,11 +1972,11 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
 #define HCF_DNGV_S(MR_, CH_) do { if (sps == 5) HCF_DNGV(MR_, 10, CH_); else HCF_DNGV(MR_, 8, CH_); } while (0)
             if (chain) {
                 hcf_normdec_kernel<4, r4dchain, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
+                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
                 if (rows == 1) HCF_DNGV_S(1, r4dchain); else HCF_DNGV_S(4, r4dchain);
             } else {
                 hcf_normdec_kernel<4, HaloUnchained, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
+                    hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
                 if (rows == 1) HCF_DNGV_S(1, HaloUnchained); else HCF_DNGV_S(4, HaloUnchained);
             }
 #undef HCF_DNGV_S
@@ -1841,11 +1987,11 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
             Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
         if (chain) {
             hcf_normdec_kernel<4, r4dchain, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
+                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
             if (sps == 5) HCF_DEC1(5, r4dchain); else HCF_DEC1(4, r4dchain);
         } else {
             hcf_normdec_kernel<4, HaloUnchained, BF><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
+                hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps, wcnt);
             if (sps == 5) HCF_DEC1(5, HaloUnchained); else HCF_DEC1(4, HaloUnchained);
         }
 #undef HCF_DEC1
@@ -1893,9 +2039,9 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     if (!BF && dec1) {
         if constexpr (LR == 256) {
             if (rows <= 4 && ((uintptr_t)upp % 16 == 0) && (uld % 16 == 0)) {
-#define HCF_UPGV(MR_, CH_) hcf_upmix_gemv_kernel<MR_, CH_><<<ugrid, 1024, 0, st>>>( \
+#define HCF_UPGV(MR_, CH_) hcf_upmix_wide_kernel<MR_, CH_><<<dim3(kWideSub, (unsigned)(n / 128)), 128, 0, st>>>( \
                     P, pslice, pw, ns_eff, upp, uld, hp, hrow, wp, wadd, scs, xp, xrow, \
-                    qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8)
+                    qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, wG, wcnt, (int)rows, (int)n, i8)
                 if (chain) {
                     if (rows == 1) HCF_UPGV(1, r4dchain); else HCF_UPGV(4, r4dchain);
                 } else {
