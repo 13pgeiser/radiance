@@ -4333,19 +4333,22 @@ unsigned int* hc_mix_ctr(RadStream s) {
      * can be inside an all-reduce whose other half the peer rank has yet to issue, so a peer's
      * first call must not wait behind this card's (see split_ctr). */
     static std::mutex m[16];
+    constexpr int kSlots = 64;
     struct Slot { std::atomic<RadStream> key{nullptr}; std::atomic<unsigned int*> ctr{nullptr}; };
-    static Slot slot[16][4];
+    static Slot slot[16][kSlots];
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return nullptr;
-    for (int i = 0; i < 4; ++i)
-        if (slot[dev][i].key.load(std::memory_order_acquire) == s)
-            return slot[dev][i].ctr.load(std::memory_order_acquire);
+    for (int i = 0; i < kSlots; ++i) {
+        unsigned int* const p = slot[dev][i].ctr.load(std::memory_order_acquire);
+        if (p && slot[dev][i].key.load(std::memory_order_relaxed) == s) return p;
+    }
     std::lock_guard<std::mutex> lk(m[dev]);
-    for (int i = 0; i < 4; ++i)
-        if (slot[dev][i].key.load(std::memory_order_relaxed) == s)
-            return slot[dev][i].ctr.load(std::memory_order_relaxed);
+    for (int i = 0; i < kSlots; ++i) {
+        unsigned int* const p = slot[dev][i].ctr.load(std::memory_order_relaxed);
+        if (p && slot[dev][i].key.load(std::memory_order_relaxed) == s) return p;
+    }
     int fi = -1;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < kSlots; ++i)
         if (slot[dev][i].ctr.load(std::memory_order_relaxed) == nullptr) { fi = i; break; }
     if (fi < 0) return nullptr;
     void* p = nullptr;
@@ -4359,8 +4362,8 @@ unsigned int* hc_mix_ctr(RadStream s) {
         (void)hipFree(p);
         return nullptr;
     }
-    slot[dev][fi].ctr.store((unsigned int*)p, std::memory_order_relaxed);
-    slot[dev][fi].key.store(s, std::memory_order_release);
+    slot[dev][fi].key.store(s, std::memory_order_relaxed);
+    slot[dev][fi].ctr.store((unsigned int*)p, std::memory_order_release);
     return (unsigned int*)p;
 }
 
