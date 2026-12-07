@@ -322,6 +322,7 @@ Router selection, token/expert dispatch, grouped GEMMs, scatter/gather and heat 
 | `moe_scatter` | `M`(range) `n_expert` `top_k` `expert_base`/opt `protect`:str/opt | `expert_ids` → `sorted_tok`, `expert_offset`, `expert_count` |
 | `router_topk_scatter` | `M`(range) `n_expert` `n_local`/opt `top_k` `norm` `dtype` `expert_base`/opt `protect`:str/opt | `logits` → `expert_ids`, `expert_w`, `sorted_tok`, `expert_offset`, `expert_count` |
 | `router_gemm_topk_scatter` | `M`(range) `K` `n_expert` `n_local`/opt `top_k` `norm` `dtype` `expert_base`/opt `protect`:str/opt | `a`, `b`w, `gate_b`w? → `logits`, `expert_ids`, `expert_w`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`? |
+| `router_gemm_lora_topk_scatter` | `M` `K` `n_expert` `n_local`/opt `top_k` `norm` `R` `dtype` `expert_base`/opt `protect`:str/opt | `a`, `b`w, `gate_b`w?, `lora_mid`, `lora_b`w → `logits`, `expert_ids`, `expert_w`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`? |
 | `moe_gemm` | `M`(range) `N` `K` `n_expert` `top_k` `a_order` `dtype` | `a`, `w`wt, `sorted_tok`, `expert_offset` → `y` |
 | `moe_gemm_ggml` | `M`(range) `N` `K` `n_expert` `top_k` `a_order` `type` `dtype` | `a`, `w`wt, `sorted_tok`, `expert_offset` → `y` |
 | `router_sigmoid_topk` | `M`(range) `n_expert` `top_k` `norm` `route_scale`:f64 `dtype` | `logits`, `bias`w → `ids`, `weights` |
@@ -490,6 +491,16 @@ MTP, DFlash2, DSpark, LiliCorr and maximal-coupling (`plugin/spechub`) speculati
 | `attn_res_mix` | `M`(range) `n` `n_state` `n_query` `dtype` `eps`:f64 | `states`?, `cur`, `addend`?, `query`w, `w`w? → `y` |
 | `loop_ctl` | `M`(range) `n` `rank` `eps`:f64 `dtype` | `x`, `msg`, `w_down`w, `w_gain`w, `w_forget`w → `y` |
 | `loop_ctl_blend` | `M`(range) `n` `dtype` | `x`, `msg`, `gp`, `fp` → `y` |
+| `loop_v3_mixer_apply` | `M` `N` `K` `dtype` | `mid`, `w`w, `in_y`, `scale`w → `out_y` |
+| `loop_v3_lora_b_add` | `M` `N` `K` `dtype` | `mid`, `w`w, `in_y` → `out_y` |
+| `loop_v3_lora_b3_add` | `M` `N0` `N1` `N2` `K` `dtype` | `mid0`, `w0`w, `in0`, `mid1`, `w1`w, `in1`, `mid2`, `w2`w, `in2` → `out0`, `out1`, `out2` |
+| `loop_v3_lora_b2_add` | `M` `N0` `N1` `K` `dtype` | `mid0`, `w0`w, `in0`, `mid1`, `w1`w, `in1` → `out0`, `out1` |
+| `loop_v3_lora_ab_add` | `M` `N` `K` `dtype` | `x`, `wa`w, `wb`w, `in_y` → `out_y` |
+| `loop_v3_lora_a3` | `M` `N0` `N1` `N2` `K` `dtype` | `x`, `w0`w, `w1`w, `w2`w → `y0`, `y1`, `y2` |
+| `loop_v3_lora_a2` | `M` `N0` `N1` `K` `dtype` | `x`, `w0`w, `w1`w → `y0`, `y1` |
+| `loop_v3_grouped_rmsnorm` | `M` `hc` `d` `eps`:f64 `dtype` | `x`, `norm_w`w → `y` |
+| `loop_v3_entry_prep` | `M` `hc` `d` `eps`:f64 `rms_match_ns`/opt `dtype` | `anchor`, `s_prev`, `norm_a`w, `norm_s`w, `tanh_gs`w → `na`, `ns`, `base_mix` |
+| `loop_v3_entry_a_sum` | `M` `N` `K` `dtype` | `x0`, `w0`w, `x1`, `w1`w → `y` |
 | `plane_copy` | `M`(range) `n` `dtype` | `src`, `ref` → `dst` |
 | `sconv_res_add` | `M`(range) `n` `width` `heads` `dtype` | `x`, `w`w, `conv_state`:inout, `cu`, `dyn`?, `cache_idx`?, `has_init`?, `num_accepted`? → `y`, `add_resid` |
 | `kv_clip_norm_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `threshold`:f64 `eps`:f64 `kv_dtype` | `k`, `v`, `slot_mapping`, `kv_cache`:inout |

@@ -785,6 +785,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--diagnose-prefill", { "1024,4096", "--diagnose", "/d" } },
         { "--diagnose-corpus", { "/c.jsonl", "--diagnose", "/d" } },
         { "--diagnose-baseline", { "/b.json", "--diagnose", "/d" } },
+        { "--loop-adapter", { "/adapters/loop.safetensors" } },
     };
     return v;
 }

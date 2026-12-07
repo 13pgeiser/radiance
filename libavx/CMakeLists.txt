@@ -69,6 +69,7 @@ set(AVX_KERNEL_SRC
   avx_audio.cpp
   avx_lili.cpp
   avx_attn_res.cpp
+  avx_loop_v3.cpp
 )
 
 # The flag sets, written out because each states which instructions the object may contain.

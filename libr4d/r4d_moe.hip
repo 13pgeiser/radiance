@@ -3673,13 +3673,15 @@ struct RgGeom {
 };
 
 /* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
-template <uint32_t MAXOWN, uint32_t NW, class CH>
+template <uint32_t MAXOWN, uint32_t NW, class CH, bool HAS_LORA = false>
 __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
     const uint16_t* __restrict__ Wg, uint16_t* lg, uint16_t* __restrict__ gate,
     int32_t* __restrict__ ids, uint16_t* __restrict__ w, int32_t* __restrict__ sorted,
     int32_t* __restrict__ off, int32_t* __restrict__ cnt, unsigned int* __restrict__ ctr,
-    RgGeom g, Protect prot) {
+    RgGeom g, Protect prot,
+    const uint16_t* __restrict__ lora_mid = nullptr,
+    const uint16_t* __restrict__ lora_b = nullptr, int lora_r = 0) {
     /* The GEMM's partial tiles, then (last block only, after two barriers) the sort's LDS; the
      * shim sizes it for the larger. */
     if (CH::on) r4d_chain_wait();
@@ -3716,7 +3718,19 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
         const int m = m0 + (int)(8u * (l >> 4) + (o >> 5));
         if (n < N && m < (int)g.M) {
             if (gb) ((__hip_bfloat16*)gate)[m] = (__hip_bfloat16)v;
-            else    ((__hip_bfloat16*)lg)[(size_t)m * g.lg_ld + (size_t)n] = (__hip_bfloat16)v;
+            else if constexpr (HAS_LORA) {
+                float lv = 0.f;
+                const uint16_t* mp = lora_mid + (size_t)m * (size_t)lora_r;
+                const uint16_t* bp = lora_b   + (size_t)n * (size_t)lora_r;
+                for (int r = 0; r < lora_r; ++r)
+                    lv += bf16_to_f32(mp[r]) * bf16_to_f32(bp[r]);
+                const uint16_t vb_u = f32_to_bf16(v);
+                const uint16_t lb_u = f32_to_bf16(lv);
+                lg[(size_t)m * g.lg_ld + (size_t)n] =
+                    f32_to_bf16(bf16_to_f32(vb_u) + bf16_to_f32(lb_u));
+            } else {
+                ((__hip_bfloat16*)lg)[(size_t)m * g.lg_ld + (size_t)n] = (__hip_bfloat16)v;
+            }
         }
     }
 
@@ -3823,23 +3837,30 @@ extern "C" void r4d_rad_router_gemm_topk_scatter_fini(void* inst) {
     delete in;
 }
 
-/* Operands: a, b (the router), gate_b? -> logits, expert_ids, expert_w, sorted_tok,
- * expert_offset, expert_count, gate?. The two optional ones come together or not at all. The
- * replaced shims' checks are all made here, plus the row bound. */
-extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stream) {
+template <bool HAS_LORA>
+static int launch_router_gemm_topk_scatter_impl(const RadArgs* a, RadStream stream) {
     int emit_rc = RAD_OK;
+    const int off_out = HAS_LORA ? 2 : 0;
     const RadTensor* x      = r4d_opt(a, 0);
     const RadTensor* wr     = r4d_opt(a, 1);
     const RadTensor* wg     = r4d_opt(a, 2);
-    const RadTensor* lg     = r4d_opt(a, 3);
-    const RadTensor* ids    = r4d_opt(a, 4);
-    const RadTensor* w      = r4d_opt(a, 5);
-    const RadTensor* sorted = r4d_opt(a, 6);
-    const RadTensor* off    = r4d_opt(a, 7);
-    const RadTensor* cnt    = r4d_opt(a, 8);
-    const RadTensor* gate   = r4d_opt(a, 9);
+    const RadTensor* lmid   = HAS_LORA ? r4d_opt(a, 3) : nullptr;
+    const RadTensor* lwb    = HAS_LORA ? r4d_opt(a, 4) : nullptr;
+    const RadTensor* lg     = r4d_opt(a, 3 + off_out);
+    const RadTensor* ids    = r4d_opt(a, 4 + off_out);
+    const RadTensor* w      = r4d_opt(a, 5 + off_out);
+    const RadTensor* sorted = r4d_opt(a, 6 + off_out);
+    const RadTensor* off    = r4d_opt(a, 7 + off_out);
+    const RadTensor* cnt    = r4d_opt(a, 8 + off_out);
+    const RadTensor* gate   = r4d_opt(a, 9 + off_out);
     if (!x || !wr || !lg || !ids || !w || !sorted || !off || !cnt) return R4D_NO(RAD_E_INVAL);
     if ((wg != nullptr) != (gate != nullptr)) return R4D_NO(RAD_E_INVAL);
+    const long long lora_r = HAS_LORA ? r4d_geti_or(a, "R", 0) : 0;
+    if constexpr (HAS_LORA) {
+        if (!lmid || !lwb || !lmid->data || !lwb->data) return R4D_NO(RAD_E_INVAL);
+        if (lora_r <= 0 || lora_r > 64) return R4D_NO(RAD_E_SHAPE);
+        if (lmid->dtype != RAD_BF16 || lwb->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    }
 
     const long long n_expert = r4d_geti_or(a, "n_expert", 0);
     const long long n_local  = r4d_geti_or(a, "n_local", n_expert);
@@ -3870,6 +3891,11 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(wr->data, 16) ||
         (wg && !r4d_aligned(wg->data, 16))) return R4D_NO(RAD_E_ALIGN);
     if (r4d_numel(wr) < n_expert * K || (wg && r4d_numel(wg) < K)) return R4D_NO(RAD_E_SHAPE);
+    if constexpr (HAS_LORA) {
+        if (!r4d_contig(lmid) || !r4d_contig(lwb)) return R4D_NO(RAD_E_STRIDE);
+        if (r4d_numel(lmid) < M * lora_r || r4d_numel(lwb) < n_expert * lora_r)
+            return R4D_NO(RAD_E_SHAPE);
+    }
     if (!r4d_contig(lg) || r4d_numel(lg) < M * n_expert) return R4D_NO(RAD_E_STRIDE);
     if (gate && (!r4d_contig(gate) || r4d_numel(gate) < M)) return R4D_NO(RAD_E_STRIDE);
 
@@ -3920,13 +3946,16 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
 
 #define R4D_RG_E(OWN, NWV, CH_)                                                                 \
-    emit_rc = R4D_EMIT(stream, (router_gemm_topk_scatter_kernel<OWN, NWV, CH_>), grid,          \
+    emit_rc = R4D_EMIT(stream, (router_gemm_topk_scatter_kernel<OWN, NWV, CH_, HAS_LORA>), grid,\
                        dim3((NWV) * kWave), lds,                                                \
                        (const uint16_t*)x->data, (const uint16_t*)wr->data,                     \
                        wg ? (const uint16_t*)wg->data : (const uint16_t*)nullptr,               \
                        (uint16_t*)lg->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,  \
                        (int32_t*)ids->data, (uint16_t*)w->data, (int32_t*)sorted->data,         \
-                       (int32_t*)off->data, (int32_t*)cnt->data, ctr, g, prot)
+                       (int32_t*)off->data, (int32_t*)cnt->data, ctr, g, prot,                  \
+                       HAS_LORA ? (const uint16_t*)lmid->data : (const uint16_t*)nullptr,       \
+                       HAS_LORA ? (const uint16_t*)lwb->data : (const uint16_t*)nullptr,        \
+                       (int)lora_r)
 #define R4D_RG_L(OWN, NWV)                                                                      \
     do { if (chain) R4D_RG_E(OWN, NWV, r4dchain); else R4D_RG_E(OWN, NWV, R4dUnchained); } while (0)
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
@@ -3944,4 +3973,12 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     if (emit_rc != RAD_OK) return emit_rc;
     R4D_MOE_CHK();
     return RAD_OK;
+}
+
+extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stream) {
+    return launch_router_gemm_topk_scatter_impl<false>(a, stream);
+}
+
+extern "C" int r4d_rad_router_gemm_lora_topk_scatter(const RadArgs* a, RadStream stream) {
+    return launch_router_gemm_topk_scatter_impl<true>(a, stream);
 }

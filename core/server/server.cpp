@@ -32,6 +32,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
         metrics_.set_cache_config(opt_.kv_cache_dtype, opt_.kv_block_size, opt_.prefix_cache,
                                   opt_.prefix_cache_mib);
     lim_.model_id = opt_.model_id;
+    lim_.has_loop_adapter = deps_.has_loop_adapter;
     lim_.version = opt_.version;
     lim_.max_ctx = opt_.max_ctx;
     lim_.default_max_tokens = opt_.default_max_tokens;
@@ -596,10 +597,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
     const size_t first = gens->size();
     for (size_t p = 0; p < r.prompts.size(); ++p) {
         /* Disaggregated prefill: the prompt's head is computed on the prefill model first, and
-         * every choice of it starts from the same parcel. Plain text only: an adapter or a
-         * control vector changes what a block holds, and the prefill end ran neither. */
+         * every choice of it starts from the same parcel. Plain text only: an adapter, control
+         * vector, or T>1 loop pass changes what a block holds, and the prefill end ran none. */
         std::shared_ptr<KVParcel> parcel;
-        if (lora_slot < 0 && !projection_on) parcel = handoff_prefill(r, p, gone);
+        if (lora_slot < 0 && !projection_on && r.loop_passes <= 1) parcel = handoff_prefill(r, p, gone);
         if (stopping_.load() || (gone && *gone && (*gone)())) {
             gens->resize(first);
             *err = err_overloaded(kLeaving);
@@ -620,6 +621,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             if (!r.stops_after.empty()) g.detok->defer_stops_until(r.stops_after);
 
             Request rq;
+            rq.loop_passes = (r.loop_passes > 1) ? 2 : 1;
             rq.prompt = r.prompts[p].tokens;
             rq.sp = r.sp;
             rq.sp.use_control_vector = projection_on;

@@ -276,6 +276,7 @@ ApiError err_internal(const std::string& why) {
 namespace {
 
 const char* kAcceptedCommon[] = {
+    "loop_passes",
     "model", "stream", "stream_options", "usage", "n", "seed", "stop", "max_tokens",
     "max_completion_tokens", "max_output_tokens", "max_new_tokens", "n_predict",
     "temperature", "top_p", "top_k", "min_p", "typical_p", "typ_p",
@@ -492,6 +493,23 @@ void begin_request(OaiRequest* out, Endpoint ep, const char* id_prefix, const Oa
 bool read_model(const json& b, const OaiLimits& lim, OaiRequest* out, ApiError* err) {
     if (!opt_str(b, "model", &out->model, err)) return false;
     if (out->model.empty()) out->model = lim.model_id;
+    return true;
+}
+
+bool read_loop_passes(const json& b, const OaiLimits& lim, OaiRequest* out, ApiError* err) {
+    auto it = b.find("loop_passes");
+    if (it == b.end()) return true;
+    if (!it->is_number_integer() || (*it != 1 && *it != 2)) {
+        *err = err_bad("", "loop_passes must be 1 or 2");
+        return false;
+    }
+    const int32_t v = it->get<int32_t>();
+    if (v == 2 && !lim.has_loop_adapter) {
+        *err = err_bad("", "loop_passes=2 requires --loop-adapter");
+        return false;
+    }
+    out->loop_passes_given = true;
+    out->loop_passes = v;
     return true;
 }
 
@@ -2088,6 +2106,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (!lim.version.empty()) out->system_fingerprint = "radiance-" + lim.version;
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;
 
+    if (!read_loop_passes(b, lim, out, err)) return RAD_E_INVAL;
+
     RAD_TRY(parse_sampling(b, lim, out, err));
     std::string schema_json;
     RAD_TRY(parse_output_format(b, d, out, err, &schema_json));
@@ -2381,6 +2401,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     opt.json_schema = schema_json;
 
     RAD_TRY(parse_thinking(b, lim, &opt, err));
+    if (!out->loop_passes_given) {
+        auto it = opt.template_kwargs.find("reasoning_effort");
+        out->loop_passes = lim.has_loop_adapter && it != opt.template_kwargs.end() &&
+                           it->second == json("xhigh").dump() ? 2 : 1;
+    }
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
@@ -2515,6 +2540,9 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
     begin_request(out, Endpoint::Completion, "cmpl-", lim);
     if (!lim.version.empty()) out->system_fingerprint = "radiance-" + lim.version;
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;
+
+    if (!read_loop_passes(b, lim, out, err)) return RAD_E_INVAL;
+    if (!out->loop_passes_given) out->loop_passes = 1;
 
     RAD_TRY(parse_sampling(b, lim, out, err));
     RAD_TRY(parse_output_format(b, d, out, err));

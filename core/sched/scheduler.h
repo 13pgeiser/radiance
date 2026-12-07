@@ -938,6 +938,7 @@ private:
     std::vector<std::vector<int32_t>> pub_blocks_;
 
     StepPlan plan_;
+    int32_t last_loop_passes_ = 1;
     StepPlan plan_next_;
     bool     next_open_ = false;
     /* Is a step the card may still be running holding this request? */

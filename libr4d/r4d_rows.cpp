@@ -1338,6 +1338,11 @@ static const RadConstraint cNormJoinRoute[] = {
     C_GE("n", 128), C_LE("n", 6144), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
 };
 /* The depth is states plus cur, at most 16 values in the kernel's LDS (r4d_attn_res.hip). */
+static const RadConstraint cLoopV3Group[] = { C_GE("hc", 1), C_GE("d", 1), C_IN("dtype", "bf16") };
+static const RadConstraint cLoopV3N[] = { C_GE("N", 1), C_GE("K", 16), C_DIV("K", 16), C_IN("dtype", "bf16") };
+static const RadConstraint cLoopV3A2[] = { C_GE("N0", 1), C_GE("N1", 1), C_GE("K", 16), C_DIV("K", 16), C_IN("dtype", "bf16") };
+static const RadConstraint cLoopV3A3[] = { C_GE("N0", 1), C_GE("N1", 1), C_GE("N2", 1), C_GE("K", 16), C_DIV("K", 16), C_IN("dtype", "bf16") };
+static const RadConstraint cLoopV3AB[] = { C_LE("M", 16), C_GE("N", 1), C_GE("K", 64), C_DIV("K", 64), C_IN("dtype", "bf16") };
 static const RadConstraint cLoopCtl[] = {
     C_GE("M", 1), C_LE("M", 16), C_GE("n", 1), C_LE("n", 8192),
     C_GE("rank", 1), C_LE("rank", 256), C_IN("dtype", "bf16"),
@@ -4970,6 +4975,17 @@ R4D_ROT_QK_ROWS(i6r, I6r, "6")
  * bit for bit on the host. pair_argmax is described as libref describes it. */
 /* LiLiCorr's correlator: a few microseconds of a draft step each (r4d_lili.hip). */
 
+ROW_DEV_NOTUNE("loop_v3_entry_a_sum_bf16", "loop_v3_entry_a_sum", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3N, r4d_rad_loop_v3_entry_a_sum, nullptr, nullptr, nullptr, r4d_shape_loop_v3_entry_a_sum),
+ROW_DEV_NOTUNE("loop_v3_entry_prep_bf16", "loop_v3_entry_prep", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3Group, r4d_rad_loop_v3_entry_prep, nullptr, nullptr, nullptr, r4d_shape_loop_v3_entry_prep),
+ROW_DEV_NOTUNE("loop_v3_grouped_rmsnorm_bf16", "loop_v3_grouped_rmsnorm", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3Group, r4d_rad_loop_v3_grouped_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_loop_v3_grouped_rmsnorm),
+ROW_DEV_NOTUNE("loop_v3_lora_a2_bf16", "loop_v3_lora_a2", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3A2, r4d_rad_loop_v3_lora_a2, nullptr, nullptr, nullptr, r4d_shape_loop_v3_lora_a2),
+ROW_DEV_NOTUNE("loop_v3_lora_a3_bf16", "loop_v3_lora_a3", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3A3, r4d_rad_loop_v3_lora_a3, nullptr, nullptr, nullptr, r4d_shape_loop_v3_lora_a3),
+ROW_DEV_NOTUNE("loop_v3_lora_ab_add_bf16", "loop_v3_lora_ab_add", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3AB, r4d_rad_loop_v3_lora_ab_add, nullptr, nullptr, nullptr, r4d_shape_loop_v3_lora_ab_add),
+ROW_DEV_NOTUNE("loop_v3_lora_b2_add_bf16", "loop_v3_lora_b2_add", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3A2, r4d_rad_loop_v3_lora_b2_add, nullptr, nullptr, nullptr, r4d_shape_loop_v3_lora_b2_add),
+ROW_DEV_NOTUNE("loop_v3_lora_b3_add_bf16", "loop_v3_lora_b3_add", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3A3, r4d_rad_loop_v3_lora_b3_add, nullptr, nullptr, nullptr, r4d_shape_loop_v3_lora_b3_add),
+ROW_DEV_NOTUNE("loop_v3_lora_b_add_bf16", "loop_v3_lora_b_add", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3N, r4d_rad_loop_v3_lora_b_add, nullptr, nullptr, nullptr, r4d_shape_loop_v3_lora_b_add),
+ROW_DEV_NOTUNE("loop_v3_mixer_apply_bf16", "loop_v3_mixer_apply", "gemm", "Loop v3 operation", "bf16", "bf16", R4D_PRIO_ONLY, cLoopV3N, r4d_rad_loop_v3_mixer_apply, nullptr, nullptr, nullptr, r4d_shape_loop_v3_mixer_apply),
+ROW_DEV("router_gemm_lora_topk_scatter_bf16", "router_gemm_lora_topk_scatter", "moe", "Router with LoRA", "M <= 64", "bf16", R4D_PRIO_ONLY, cRouterGemmTopkScatter, NOTUNE, r4d_rad_router_gemm_topk_scatter_init, r4d_rad_router_gemm_topk_scatter_fini, r4d_rad_router_gemm_lora_topk_scatter, nullptr, nullptr, nullptr, r4d_shape_router_gemm_lora_topk_scatter),
 ROW_DEV_NOTUNE("loop_ctl_bf16", "loop_ctl", "elem",
     "Inkling 2 fused controller: two weightless RMS norms, down projection into f32 scratch, gain and forget projections, tanh and gated blend",
     "M <= 16, n <= 8192, rank <= 256; two chained launches",
@@ -5586,7 +5602,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_rel_h128_gqa8_bf16kv", "attn_rel_h128_gqa8_i8kv",
         "gemm_nt_f32_bf16",
         "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
-        "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
+        "loop_v3_entry_a_sum_bf16", "loop_v3_entry_prep_bf16", "loop_v3_grouped_rmsnorm_bf16", "loop_v3_lora_a2_bf16", "loop_v3_lora_a3_bf16", "loop_v3_lora_ab_add_bf16", "loop_v3_lora_b2_add_bf16", "loop_v3_lora_b3_add_bf16", "loop_v3_lora_b_add_bf16", "loop_v3_mixer_apply_bf16", "router_gemm_lora_topk_scatter_bf16", "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         "vha_postmix_bf16", "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",

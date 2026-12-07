@@ -135,14 +135,15 @@ struct QsaIndexer {
      * buffers are the model's, live across its layers, and nothing else writes them). The default
      * makes it at every layer. */
     void step(RadCtx* c, const ActQ& in, const RadBatch* batch,
-              const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true) const;
+              const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true,
+              int kv_layer = -1) const;
     /* Stores the pass's block keys and tail exactly as step() does, with no query, score or
      * selection (see AttnGatedQ::store_kv). */
-    void store(RadCtx* c, const ActQ& in, const RadBatch* batch) const;
+    void store(RadCtx* c, const ActQ& in, const RadBatch* batch, int kv_layer = -1) const;
     /* `part` 0 issues all of it; 1, 2 and 3 its three stages apart and in that order (the work
      * list, the block keys, the tail store), for a caller that issues them behind another block's
      * launches (deferrable, below). */
-    bool store_keys(RadCtx* c, const RadBatch* batch, int part = 0) const;
+    bool store_keys(RadCtx* c, const RadBatch* batch, int part = 0, int kv_layer = -1) const;
     /* Whether this step's keys and tail may be issued behind the attention block's launches
      * instead of in front of them (SideOps, rad_arch.h): nothing reads a selection of this
      * layer's (`use` as step() resolves it), so the attention reads nothing the three ops write.
@@ -160,8 +161,8 @@ struct QsaIndexer {
     void step_proj(RadCtx* c, const ActQ& in, const RadBatch* batch) const {
         proj.step(c, in, w.qk, batch->n_tok);
     }
-    void step_part(RadCtx* c, const RadBatch* batch, int part) const {
-        (void)store_keys(c, batch, part);
+    void step_part(RadCtx* c, const RadBatch* batch, int part, int kv_layer = -1) const {
+        (void)store_keys(c, batch, part, kv_layer);
     }
 };
 
@@ -306,7 +307,8 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 /* Stores the block keys of the blocks the pass completes and the tail of raw keys after them,
  * from the projection's raw-key head. False when the step has no batch for the indexer's
  * groups. */
-inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) const {
+inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part, int kv_layer) const {
+    const int kl = kv_layer >= 0 ? kv_layer : layer;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t nw = (c.heads + 1) * c.head_dim;
     const int64_t koff = c.heads * c.head_dim;   /* the raw-key head, after the query heads */
@@ -333,7 +335,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
                     bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
                     praw(batch->positions, RAD_I32, T),
                     praw(batch->cu_seqlens, RAD_I32, S + 1),
-                    kv_cache(c.kv_tail, layer),
+                    kv_cache(c.kv_tail, kl),
                     praw2(tlb->state_index, RAD_I32, S, tw),
                     praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
                     mc ? praw2(batch->rope_pos, RAD_I32, 3, T) : RAD_NONE,
@@ -344,7 +346,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
         RAD_ISSUE_N(c_, op_bkey, work,
                     brows(w.stage, work * c.ratio), RAD_W(w_kn),
                     brows(w.page, work), bpos,
-                    kv_cache(kv_bk, layer));
+                    kv_cache(kv_bk, kl));
     if (part == 2) return true;
     if (S == 1 && batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu) {
         /* A checkpoint inside the step (RadBatch::ckpt_cut): the ring over the rows before it,
@@ -356,28 +358,29 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
                         bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->ckpt_cu + p, RAD_I32, 2),
-                        kv_cache(c.kv_tail, layer),
+                        kv_cache(c.kv_tail, kl),
                         praw2(tlb->state_index, RAD_I32, S, tw));
-            if (p == 0) rad_ckpt_snap(c_, c.kv_tail, layer);
+            if (p == 0) rad_ckpt_snap(c_, c.kv_tail, kl);
         }
     } else
         RAD_ISSUE_N(c_, op_tail, T,
                     bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
                     praw(batch->positions, RAD_I32, T),
                     praw(batch->cu_seqlens, RAD_I32, S + 1),
-                    kv_cache(c.kv_tail, layer),
+                    kv_cache(c.kv_tail, kl),
                     praw2(tlb->state_index, RAD_I32, S, tw));
     return true;
 }
 
-inline void QsaIndexer::store(RadCtx* c_, const ActQ& in, const RadBatch* batch) const {
+inline void QsaIndexer::store(RadCtx* c_, const ActQ& in, const RadBatch* batch, int kv_layer) const {
     if (!on()) return;
     proj.step(c_, in, w.qk, batch->n_tok);
-    (void)store_keys(c_, batch);
+    (void)store_keys(c_, batch, 0, kv_layer);
 }
 
 inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
-                             const int32_t* win_cu, int use, bool first) const {
+                             const int32_t* win_cu, int use, bool first, int kv_layer) const {
+    const int kl = kv_layer >= 0 ? kv_layer : layer;
     if (!on()) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t qw = c.heads * c.head_dim;
@@ -424,7 +427,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
      * whatever the attention reads: later steps score the block keys and build on the tail. */
     const RadKVGroupBatch* bkb = kv_batch(batch, kv_bk);
     const RadKVGroupBatch* atb = kv_batch(batch, c.kv_attn);
-    if (!atb || !store_keys(c_, batch)) return;
+    if (!atb || !store_keys(c_, batch, 0, kl)) return;
 
     /* Score and select per query: both ops take `cu`, the block table stays per sequence, and `m`
      * is a query row, so each query of a prefill chunk selects from the shared history, as the
@@ -465,7 +468,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
         }
         for (int64_t w0 = 0;;) {
             RAD_ISSUE_N(c_, op_score, PR,
-                        brow_slice(w.q, w0, PR, qw), kv_cache(kv_bk, layer),
+                        brow_slice(w.q, w0, PR, qw), kv_cache(kv_bk, kl),
                         praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
                         praw(win_cu, RAD_I32, 2), brows(w.nc, S),
                         bcol_at(w.score, 0, c.max_blocks, 0, live, PR));
@@ -482,7 +485,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
         return;
     }
     RAD_ISSUE_N(c_, op_score, T,
-                brows(w.q, T), kv_cache(kv_bk, layer),
+                brows(w.q, T), kv_cache(kv_bk, kl),
                 praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
                 praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.nc, S),
                 bcol_at(w.score, 0, c.max_blocks, 0, live, T));

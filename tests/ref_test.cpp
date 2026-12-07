@@ -2584,6 +2584,11 @@ TEST(op_vocabulary) {
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
         /* GPT-OSS: alpha-scaled clamped SwiGLU with +1 up offset, and per-expert MoE bias. */
         "swiglu_oss", "moe_bias_add",
+        /* Loop v3 ops. */
+        "loop_v3_entry_a_sum", "loop_v3_entry_prep", "loop_v3_grouped_rmsnorm",
+        "loop_v3_lora_a2", "loop_v3_lora_a3", "loop_v3_lora_ab_add",
+        "loop_v3_lora_b2_add", "loop_v3_lora_b3_add", "loop_v3_lora_b_add",
+        "loop_v3_mixer_apply", "router_gemm_lora_topk_scatter",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -14134,6 +14139,17 @@ std::vector<Geo> geometries() {
         G("tile_crop", "M", 7, a.i("M", R).i("C", 3).s("dtype", "f32")),
         G("tile_stitch", "M", 100, a.i("M", R).i("tile", 4).i("stride", 3).i("scale", 2).i("p", 2)
                                    .i("C", 3).s("dtype", "f32")),
+        G("loop_v3_entry_a_sum", "M", 3, a.i("M", R).i("N", 8).i("K", 16).s("dtype", "bf16")),
+        G("loop_v3_entry_prep", "M", 3, a.i("M", R).i("hc", 2).i("d", 8).d("eps", 1e-6).i("rms_match_ns", 0).s("dtype", "bf16")),
+        G("loop_v3_grouped_rmsnorm", "M", 3, a.i("M", R).i("hc", 2).i("d", 8).d("eps", 1e-6).s("dtype", "bf16")),
+        G("loop_v3_lora_a2", "M", 3, a.i("M", R).i("N0", 8).i("N1", 8).i("K", 16).s("dtype", "bf16")),
+        G("loop_v3_lora_a3", "M", 3, a.i("M", R).i("N0", 8).i("N1", 8).i("N2", 8).i("K", 16).s("dtype", "bf16")),
+        G("loop_v3_lora_ab_add", "M", 3, a.i("M", R).i("N", 8).i("K", 16).s("dtype", "bf16")),
+        G("loop_v3_lora_b2_add", "M", 3, a.i("M", R).i("N0", 8).i("N1", 8).i("K", 16).s("dtype", "bf16")),
+        G("loop_v3_lora_b3_add", "M", 3, a.i("M", R).i("N0", 8).i("N1", 8).i("N2", 8).i("K", 16).s("dtype", "bf16")),
+        G("loop_v3_lora_b_add", "M", 3, a.i("M", R).i("N", 8).i("K", 16).s("dtype", "bf16")),
+        G("loop_v3_mixer_apply", "M", 3, a.i("M", R).i("N", 8).i("K", 16).s("dtype", "bf16")),
+        G("router_gemm_lora_topk_scatter", "M", 3, a.i("M", R).i("K", 16).i("n_expert", 8).i("top_k", 2).i("norm", 1).i("R", 4).s("dtype", "bf16")),
     };
 }
 #undef G

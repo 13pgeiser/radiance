@@ -798,6 +798,17 @@ int Checkpoint::add_shard(const std::string& p, const std::string& prefix,
     return RAD_OK;
 }
 
+int Checkpoint::open_safetensors_sidecar(const std::string& path) {
+    path_ = path;
+    RAD_TRY(add_shard(path));
+    meta_.finish();
+    return RAD_OK;
+}
+
+std::string Checkpoint::sidecar_metadata() const {
+    return shards_.empty() ? std::string() : shards_[0]->metadata();
+}
+
 namespace {
 
 /* Whether an index may name `f` as a shard. The index is data the checkpoint supplies, and its

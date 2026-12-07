@@ -39,6 +39,7 @@ namespace rad {
 namespace server {
 
 struct Deps {
+    bool has_loop_adapter = false;
     IScheduler*       sched   = nullptr;   /* required */
     /* Counts the jobs running with no open request (a video, an async shape), which the holder of
      * this model's memory must see: they would otherwise look like an idle model. May be null. */

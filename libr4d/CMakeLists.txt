@@ -185,6 +185,7 @@ set(R4D_UNITS
   "r4d_moe|"
   # Inkling 2 loop controller and plane-copy fusions (device-only).
   "r4d_inkling|"
+  "r4d_loop_v3|"
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,
   # logits_gemm_ggml and embed_lookup_ggml.
   "r4d_ds41_ggml|"

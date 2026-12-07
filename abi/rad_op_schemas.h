@@ -598,6 +598,29 @@ static const RadOperandSpec kRadSo_293[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache
 static const RadOperandSpec kRadSo_294[] = { RAD_SO_IO("q"), RAD_SO_IN("positions"), RAD_SO_WGT("q_w") };
 static const RadOperandSpec kRadSo_295[] = { RAD_SO_IO("h"), RAD_SO_WGT("w"), RAD_SO_WGT("mix_down"), RAD_SO_WGT("mix_up"), RAD_SO_WGTO("inject_w"), RAD_SO_IO("x"), RAD_SO_OUTO("inj"), RAD_SO_OUTO("q"), RAD_SO_OUTO("scale"), RAD_SO_OUTO("rq"), RAD_SO_OUTO("rscale"), RAD_SO_IN("inj_prev") };
 
+static const RadParamSpec kRadSp_loop_v3_entry_a_sum[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_entry_a_sum[] = { RAD_SO_IN("x0"), RAD_SO_WGT("w0"), RAD_SO_IN("x1"), RAD_SO_WGT("w1"), RAD_SO_OUT("y") };
+static const RadParamSpec kRadSp_loop_v3_entry_prep[] = { RAD_SP_I("M"), RAD_SP_I("hc"), RAD_SP_I("d"), RAD_SP_F("eps"), RAD_SP_IO("rms_match_ns"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_entry_prep[] = { RAD_SO_IN("anchor"), RAD_SO_IN("s_prev"), RAD_SO_WGT("norm_a"), RAD_SO_WGT("norm_s"), RAD_SO_WGT("tanh_gs"), RAD_SO_OUT("na"), RAD_SO_OUT("ns"), RAD_SO_OUT("base_mix") };
+static const RadParamSpec kRadSp_loop_v3_grouped_rmsnorm[] = { RAD_SP_I("M"), RAD_SP_I("hc"), RAD_SP_I("d"), RAD_SP_F("eps"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_grouped_rmsnorm[] = { RAD_SO_IN("x"), RAD_SO_WGT("norm_w"), RAD_SO_OUT("y") };
+static const RadParamSpec kRadSp_loop_v3_lora_a2[] = { RAD_SP_I("M"), RAD_SP_I("N0"), RAD_SP_I("N1"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_lora_a2[] = { RAD_SO_IN("x"), RAD_SO_WGT("w0"), RAD_SO_WGT("w1"), RAD_SO_OUT("y0"), RAD_SO_OUT("y1") };
+static const RadParamSpec kRadSp_loop_v3_lora_a3[] = { RAD_SP_I("M"), RAD_SP_I("N0"), RAD_SP_I("N1"), RAD_SP_I("N2"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_lora_a3[] = { RAD_SO_IN("x"), RAD_SO_WGT("w0"), RAD_SO_WGT("w1"), RAD_SO_WGT("w2"), RAD_SO_OUT("y0"), RAD_SO_OUT("y1"), RAD_SO_OUT("y2") };
+static const RadParamSpec kRadSp_loop_v3_lora_ab_add[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_lora_ab_add[] = { RAD_SO_IN("x"), RAD_SO_WGT("wa"), RAD_SO_WGT("wb"), RAD_SO_IN("in_y"), RAD_SO_OUT("out_y") };
+static const RadParamSpec kRadSp_loop_v3_lora_b2_add[] = { RAD_SP_I("M"), RAD_SP_I("N0"), RAD_SP_I("N1"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_lora_b2_add[] = { RAD_SO_IN("mid0"), RAD_SO_WGT("w0"), RAD_SO_IN("in0"), RAD_SO_IN("mid1"), RAD_SO_WGT("w1"), RAD_SO_IN("in1"), RAD_SO_OUT("out0"), RAD_SO_OUT("out1") };
+static const RadParamSpec kRadSp_loop_v3_lora_b3_add[] = { RAD_SP_I("M"), RAD_SP_I("N0"), RAD_SP_I("N1"), RAD_SP_I("N2"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_lora_b3_add[] = { RAD_SO_IN("mid0"), RAD_SO_WGT("w0"), RAD_SO_IN("in0"), RAD_SO_IN("mid1"), RAD_SO_WGT("w1"), RAD_SO_IN("in1"), RAD_SO_IN("mid2"), RAD_SO_WGT("w2"), RAD_SO_IN("in2"), RAD_SO_OUT("out0"), RAD_SO_OUT("out1"), RAD_SO_OUT("out2") };
+static const RadParamSpec kRadSp_loop_v3_lora_b_add[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_lora_b_add[] = { RAD_SO_IN("mid"), RAD_SO_WGT("w"), RAD_SO_IN("in_y"), RAD_SO_OUT("out_y") };
+static const RadParamSpec kRadSp_loop_v3_mixer_apply[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadOperandSpec kRadSo_loop_v3_mixer_apply[] = { RAD_SO_IN("mid"), RAD_SO_WGT("w"), RAD_SO_IN("in_y"), RAD_SO_WGT("scale"), RAD_SO_OUT("out_y") };
+static const RadParamSpec kRadSp_router_gemm_lora_topk_scatter[] = { RAD_SP_I("M"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_IO("n_local"), RAD_SP_I("top_k"), RAD_SP_I("norm"), RAD_SP_I("R"), RAD_SP_S("dtype"), RAD_SP_IO("expert_base"), RAD_SP_SO("protect") };
+static const RadOperandSpec kRadSo_router_gemm_lora_topk_scatter[] = { RAD_SO_IN("a"), RAD_SO_WGT("b"), RAD_SO_WGTO("gate_b"), RAD_SO_IN("lora_mid"), RAD_SO_WGT("lora_b"), RAD_SO_OUT("logits"), RAD_SO_OUT("expert_ids"), RAD_SO_OUT("expert_w"), RAD_SO_OUT("sorted_tok"), RAD_SO_OUT("expert_offset"), RAD_SO_OUT("expert_count"), RAD_SO_OUTO("gate") };
+
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
@@ -794,6 +817,16 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "logits_gemm_vocab", RAD_SCH_ARR(kRadSp_131), RAD_SCH_ARR(kRadSo_143), "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of the vocabulary's rows: class i is a weight of rows<i> rows on this rank (w<i> its codes, s<i> its scales) and ids<i> the global vocabulary id of each, whose logit it writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. The classes cover the rank's share of the vocabulary once; ascending ids within a class keep the stores together. vrow[n_vocab] is the inverse, each of the rank's ids' class width in the top four bits and its row in the class's whole tensor below, which must fall in this rank's rows (vocab_offset / n_vocab is the rank)." },
     { "loop_ctl", RAD_SCH_ARR(kRadSp_132), RAD_SCH_ARR(kRadSo_144), "Inkling 2 core controller fused: weightless rmsnorm of x and msg, down projection, gain/forget projections, tanh and gated blend (1 - tanh(fp)) * x + tanh(gp) * msg." },
     { "loop_ctl_blend", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_145), "Inkling 2 core controller tail: (1 - tanh(fp)) * x + tanh(gp) * msg." },
+    { "loop_v3_entry_a_sum", RAD_SCH_ARR(kRadSp_loop_v3_entry_a_sum), RAD_SCH_ARR(kRadSo_loop_v3_entry_a_sum), "Loop v3 fused operation." },
+    { "loop_v3_entry_prep", RAD_SCH_ARR(kRadSp_loop_v3_entry_prep), RAD_SCH_ARR(kRadSo_loop_v3_entry_prep), "Loop v3 fused operation." },
+    { "loop_v3_grouped_rmsnorm", RAD_SCH_ARR(kRadSp_loop_v3_grouped_rmsnorm), RAD_SCH_ARR(kRadSo_loop_v3_grouped_rmsnorm), "Loop v3 fused operation." },
+    { "loop_v3_lora_a2", RAD_SCH_ARR(kRadSp_loop_v3_lora_a2), RAD_SCH_ARR(kRadSo_loop_v3_lora_a2), "Loop v3 fused operation." },
+    { "loop_v3_lora_a3", RAD_SCH_ARR(kRadSp_loop_v3_lora_a3), RAD_SCH_ARR(kRadSo_loop_v3_lora_a3), "Loop v3 fused operation." },
+    { "loop_v3_lora_ab_add", RAD_SCH_ARR(kRadSp_loop_v3_lora_ab_add), RAD_SCH_ARR(kRadSo_loop_v3_lora_ab_add), "Loop v3 fused operation." },
+    { "loop_v3_lora_b2_add", RAD_SCH_ARR(kRadSp_loop_v3_lora_b2_add), RAD_SCH_ARR(kRadSo_loop_v3_lora_b2_add), "Loop v3 fused operation." },
+    { "loop_v3_lora_b3_add", RAD_SCH_ARR(kRadSp_loop_v3_lora_b3_add), RAD_SCH_ARR(kRadSo_loop_v3_lora_b3_add), "Loop v3 fused operation." },
+    { "loop_v3_lora_b_add", RAD_SCH_ARR(kRadSp_loop_v3_lora_b_add), RAD_SCH_ARR(kRadSo_loop_v3_lora_b_add), "Loop v3 fused operation." },
+    { "loop_v3_mixer_apply", RAD_SCH_ARR(kRadSp_loop_v3_mixer_apply), RAD_SCH_ARR(kRadSo_loop_v3_mixer_apply), "Loop v3 fused operation." },
     { "lora_expand", RAD_SCH_ARR(kRadSp_133), RAD_SCH_ARR(kRadSo_146), "y[m, n] = y[m, n] + scale[s, n] * sum_j t[m, j] * lora_b[s, n, j] for each row m whose s = slot[m] is in [0, S), f32 accumulate, j ascending, one rounding to y's dtype. A base row's `y` is neither read nor written, so it stays bit for bit what the GEMM wrote (not y + 0: that turns -0 into +0)." },
     { "lora_expand_mm", RAD_SCH_ARR(kRadSp_133), RAD_SCH_ARR(kRadSo_146), "lora_expand with t rounded to bf16 and the sum over j in any order: y[m, n] = y[m, n] + scale[s, n] * sum_j bf16(t[m, j]) * lora_b[s, n, j], f32 accumulate, one rounding to y's dtype. A base row's `y` is neither read nor written. A row's bytes may depend on M: the generators' expand, whose passes are many rows of one adapter." },
     { "lora_shrink", RAD_SCH_ARR(kRadSp_134), RAD_SCH_ARR(kRadSo_147), "t[m, j] = sum_k x(m, k) * lora_a[s, j, k] for each row m whose s = slot[m] is in [0, S), f32 accumulate, k ascending; x(m, k) is the value gemm_nt_q uses for that element of `a` (a code times its group's scale from `a_scale`, a float as it is). A row outside [0, S) is a base row and its `t` row is not written. A row's bytes do not depend on M or on any other row." },
@@ -904,6 +937,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "rope_table", RAD_SCH_ARR(kRadSp_191), RAD_SCH_ARR(kRadSo_209), "cos/sin for the positions a step names, at each position's own row of a [max_ctx, rot] plane: rot values a row, cos for the first half and sin for the second. The angles are `rope`'s exactly. A row no position names is not written; a negative position writes nothing." },
     { "router_ernie_topk", RAD_SCH_ARR(kRadSp_192), RAD_SCH_ARR(kRadSo_210), "ERNIE-5.5 dual-sigmoid split-feature routing with correction bias, normalization, and per-expert F32 scales." },
     { "router_ernie_topk_scatter", RAD_SCH_ARR(kRadSp_259), RAD_SCH_ARR(kRadSo_291), "`router_ernie_topk` then `moe_scatter` over its ids, in one launch; with `inverse` the sort is `moe_scatter_inv`. Bounded by the sort's single-workgroup form: M * top_k <= 1024." },
+    { "router_gemm_lora_topk_scatter", RAD_SCH_ARR(kRadSp_router_gemm_lora_topk_scatter), RAD_SCH_ARR(kRadSo_router_gemm_lora_topk_scatter), "Loop v3 fused operation." },
     { "router_gemm_topk_scatter", RAD_SCH_ARR(kRadSp_193), RAD_SCH_ARR(kRadSo_211), "`gemm_nt` of `a` against the router `b`, then `router_topk_scatter` over those logits, and with `gate_b`/`gate` present the shared expert's `gemm_nt` at N = 1 over the same `a`. As with the pair, the reference IS the launches: the gate weight and output come together or not at all, and the operand count says which." },
     { "router_scored_topk", RAD_SCH_ARR(kRadSp_194), RAD_SCH_ARR(kRadSo_212), "router_sigmoid_topk with the score function a required name: sigmoid, sqrtsoftplus (sqrt(softplus(logit)), softplus linear above 20) or softmax over all n_expert logits." },
     { "router_scored_topk_vl", RAD_SCH_ARR(kRadSp_194), RAD_SCH_ARR(kRadSo_213), "router_scored_topk with two correction biases: rows with mask 1 (an image span) select by score + bias_vl, other rows by score + bias; weights are the unbiased scores either way." },

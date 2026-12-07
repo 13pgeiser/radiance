@@ -170,6 +170,7 @@ static const char* src_l(Names& nm, bool gguf, const char* pre, long long l,
 struct Model {
     Names          nm{""};
     Geom           g{};
+    Qwen4LoopV3    loop{};
     /* The checkpoint is llama.cpp's GGUF spelling (`blk.<l>.*`, `token_embd`, ...), not the
      * Hugging Face names a recipe-built container uses. */
     bool           gguf = false;
@@ -588,6 +589,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
                            /*attn_world_ok=*/true));
     Geom& g = m.g;
+    const bool loop_loaded = rad_meta_geti(meta, "loop.adapter_loaded", 0) != 0 ||
+        rad_meta_geti(meta, "loop.version", 0) != 0;
+    if (loop_loaded) RAD_ARCH_TRY(Qwen4LoopV3::init_from_meta(meta, &m.loop.cfg));
 
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` (`Qwen3NextRMSNorm.forward` is
      * `_norm(x.float()) * (1.0 + weight.float())`, weight initialised to zeros); the delta net's
@@ -1437,6 +1441,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
         lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = pipe_overlap;
+        const bool loop_layer = loop_loaded && l >= m.loop.cfg.core_start &&
+                                l < std::min<int64_t>(g.n_layer, m.loop.cfg.core_end + m.loop.cfg.coda_count);
+        lay.attn.force_o_bf16_x = loop_layer;
+        lay.gdn.force_out_bf16_x = loop_layer;
+        lay.mlp.force_sh_bf16_x = loop_layer;
 
         /* PLE comes first, before the attention connection reads the stream: the reference adds
          * it into `hidden_states` at the top of the decoder layer, so the following gated residual
@@ -1721,6 +1730,44 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(m.calib.site(b, g, l, o_stem, o_lin, ao.x, ko, ko * g.world));
             }
         }
+    }
+
+    if (loop_loaded) {
+        const int base_v = (int)g.n_layer + 1;
+        for (int i = 0; i < m.loop.cfg.core_end - m.loop.cfg.core_start; ++i) {
+            const int li = m.loop.cfg.core_start + i;
+            if (li >= g.n_layer) return RAD_E_INVAL;
+            if (m.layers[li].full) {
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, base_v + i, m.kv_full));
+                if (m.kv_qsa_bkey) RAD_ARCH_TRY(rad_bind_layer_kv(b, base_v + i, m.kv_qsa_bkey));
+                if (m.qsacfg.kv_tail) RAD_ARCH_TRY(rad_bind_layer_kv(b, base_v + i, m.qsacfg.kv_tail));
+            } else {
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, base_v + i, m.kv_state));
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, base_v + i, m.kv_conv));
+            }
+        }
+        Qwen4LoopV3::AttnLoopShard as{};
+        as.attn_zero = g.attn_zero;
+        const bool asp = g.attn_world != g.world, ksp = g.world > g.n_head_kv_all || asp;
+        if (asp) { as.qg_lo = g.attn_rank * 2 * q_dim; as.qg_hi = (g.attn_rank + 1) * 2 * q_dim;
+                   as.o_lo = g.attn_rank * q_dim; as.o_hi = (g.attn_rank + 1) * q_dim; }
+        if (ksp) { as.kv_lo = g.kv_off; as.kv_hi = g.kv_off + kv_dim; }
+        Qwen4LoopV3::GdnLoopShard gs{};
+        gs.uneven = m.gcfg.uneven();
+        if (gs.uneven) { gs.kl = m.gcfg.k_first * m.gcfg.head_k; gs.vl = m.gcfg.v_first * m.gcfg.head_v;
+            gs.ka = m.gcfg.n_head_k_all * m.gcfg.head_k; gs.va = m.gcfg.n_head_v_all * m.gcfg.head_v;
+            gs.v_first = m.gcfg.v_first; gs.n_head_v_all = m.gcfg.n_head_v_all; }
+        Qwen4LoopV3::MoeLoopShard ms{};
+        ms.n_ff_shared = m.moecfg.n_ff_shared; ms.shared_lo = m.moecfg.shared_lo; ms.shared_hi = m.moecfg.shared_hi;
+        ms.n_ff_shared_all = meta_int2(meta, "qwen4exp.expert_shared_feed_forward_length", "shared_expert_intermediate_size", 0);
+        RAD_ARCH_TRY(m.loop.declare(b, nm, g, m.hccfg.hc, m.gcfg.k_dim(), v_dim, m.gcfg.n_head_v,
+            q_dim, kv_dim, m.moecfg.n_expert_all, m.moecfg.n_ff_shared, m.moecfg.rows, interval, as, gs, ms,
+            m.b_h, m.a_x.x, m.a_in.x, m.b_ab, m.a_go.x, m.b_qg, m.b_k, m.b_v, m.a_attn.x,
+            m.b_rlogits, m.b_sgu, m.a_sff.x, m.b_sout));
+        for (size_t i = 0; i < m.loop.pass1.size(); ++i)
+            RAD_ARCH_TRY(m.layers[m.loop.cfg.core_start + i].mlp.declare_router_lora_fused(b, m.loop.pass1[i].moe));
+        for (size_t i = 0; i < m.loop.coda.size(); ++i)
+            RAD_ARCH_TRY(m.layers[m.loop.cfg.core_end + i].mlp.declare_router_lora_fused(b, m.loop.coda[i].moe));
     }
 
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
@@ -2234,6 +2281,12 @@ struct QsaSide {
 
 /* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
  * other where step_pipelined's conditions do not hold. */
+static bool step_loop_enabled(const RadBatch* b) {
+    if (b->loop_passes > 0) return b->loop_passes >= 2;
+    const char* force = std::getenv("RADIANCE_QWEN4_LOOP_FORCE");
+    return force && *force && std::strcmp(force, "0") != 0;
+}
+
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
@@ -2270,6 +2323,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         wflush();
         hcn.read_pieces(c, T, batch->ckpt_cut);
     };
+    if (!m.loop.on || !step_loop_enabled(batch)) {
     for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
         const Layer& l = m.layers[(size_t)li];
         /* Before the attention connection reads the stream, which is where the reference puts it. */
@@ -2318,6 +2372,55 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (l.proj.steered()) wflush();
         l.proj.step(c, batch, 0, T);
         if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
+    }
+    } else {
+        const auto run_layer = [&](int64_t li, int kv_layer, const LayerLoopLora* ll, int proj_phase) {
+            const Layer& l = m.layers[(size_t)li];
+            if (li == m.ple_layer) { wflush(); m.ple.step(c, batch); }
+            rd(l.hc_mix);
+            if (li > 0) issue_taps(c, m, li - 1, T);
+            if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
+            if (l.full) {
+                const int use = l.attn.qsa_use(batch);
+                l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first, kv_layer);
+                l.attn.step(c, batch, true, nullptr, nullptr, kv_layer, ll ? &ll->attn : nullptr);
+                if (l.qsa.on()) qsa_first = false;
+            } else l.gdn.step(c, batch, true, nullptr, kv_layer, ll ? &ll->gdn : nullptr);
+            if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
+            if (batch->phase == RAD_PHASE_DECODE)
+                prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v : l.op_pf_router, l.mlp.w_router, T);
+            wdefer(l.hc_mix);
+            if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
+            rd(l.hc_ffn);
+            l.mlp.step(c, batch, false, ll ? &ll->moe : nullptr);
+            wdefer(l.hc_ffn);
+            if (proj_phase != 0) {
+                if (l.proj.steered()) wflush();
+                l.proj.step(c, batch, 0, T);
+            }
+            if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
+        };
+        const auto& cfg = m.loop.cfg;
+        for (int li = 0; li < cfg.core_start; ++li) run_layer(li, -1, nullptr, -1);
+        wflush(); m.loop.save_anchor(c, m.b_h, T);
+        for (int li = cfg.core_start; li < cfg.core_end; ++li) {
+            const int mk = m.loop.mixer_index(li);
+            if (cfg.mixer_mode == Qwen4LoopV3::kMixerTaps && mk >= 0) { wflush(); m.loop.save_tap(c, mk, m.b_h, T); }
+            run_layer(li, -1, nullptr, 0);
+        }
+        wflush();
+        if (cfg.mixer_mode == Qwen4LoopV3::kMixerMPrev) m.loop.save_mprev(c, m.b_h, T);
+        m.loop.step_entry(c, m.b_h, T);
+        for (int li = cfg.core_start; li < cfg.core_end; ++li) {
+            const int mk = m.loop.mixer_index(li);
+            if (mk >= 0) { wflush(); m.loop.step_mixer(c, mk, m.b_h, T); }
+            const int i = li - cfg.core_start;
+            run_layer(li, (int)g.n_layer + 1 + i, &m.loop.pass1[i], 1);
+        }
+        for (int li = cfg.core_end; li < (int)m.layers.size(); ++li) {
+            const size_t i = (size_t)(li - cfg.core_end);
+            run_layer(li, -1, i < m.loop.coda.size() ? &m.loop.coda[i] : nullptr, -1);
+        }
     }
     wflush();
     m.calib.after_step(c, T);
@@ -2370,7 +2473,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
-    if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
+    if (!(m.loop.on && step_loop_enabled(batch)) && pipelined(m, T)) step_pipelined(c, batch, m, pcu);
     else                 step_serial(c, batch, m, pcu);
 
     m.mixer.read_pieces(c, T);
@@ -2403,6 +2506,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
      * request crosses the bound. `sel` is 2 within the bound and 0 past it or where it is
      * unknown, which is where the blocks fall back to the rounded bound the core keys. */
     uint64_t sel = 0;
+    const uint64_t lp = (m.loop.on && batch->draft_pass == 0 && step_loop_enabled(batch)) ? 4ull : 0ull;
     if (used_max_h && batch->kv && m.kv_full && m.qsacfg.budget > 0 && m.qsacfg.ratio > 0)
         for (int i = 0; i < batch->n_kv_groups; ++i)
             if (batch->kv[i].group == m.kv_full) {
@@ -2413,7 +2517,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     /* A decode pass, a speculative verify or an MTP draft included, issues every launch at the
      * step's keyed context bound (RadArgs::kv_used_max_h), never the live maximum, so the core's
      * key holds its geometry. */
-    if (batch->phase == RAD_PHASE_DECODE) return 1 | sel;
+    if (batch->phase == RAD_PHASE_DECODE) return 1 | sel | lp;
     /* Mixed batches split the query rows into decode and prefill subsets before attention, which
      * read the live maximum. The whole-batch host summary cannot key those subset geometries
      * exactly, nor a drafter's or a verify's rows inside a prefill pass. */
@@ -2425,7 +2529,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
         if (layer.attn.kv_block != 4) return 0;
         has_full_attention = true;
     }
-    if (!has_full_attention) return 1 | sel;
+    if (!has_full_attention) return 1 | sel | lp;
     /* gqa 4 and 8 are Qwen4-35B-A3B's (TP4, TP1/2): their 4-token-page prefill launches the same
      * NWARPS * 16 / gqa query block as 6 and 12 (r4d_attn_paged_gqa8.hip), so the key below holds. */
     if (m.g.head_dim != 256 ||
@@ -2457,7 +2561,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     const uint64_t grid = rad_prefill_grid_key(q_len, bq, splits, kv_heads, num_seqs, nwarps * 32);
     /* 0 stays "unknown"; the side of the bound rides in a bit the grid key's mix does not leave
      * meaningful, so two sides are two keys. */
-    return grid ? ((grid << 2) | 1 | sel) : 0;
+    return grid ? ((grid << 3) | 1 | sel | lp) : 0;
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {

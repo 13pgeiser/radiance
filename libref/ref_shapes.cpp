@@ -3665,3 +3665,101 @@ SHAPE_FN(router_scored_topk_vl) {
     return Opd().t(D, { M, ne }).f32({ ne }).f32({ ne }).i32({ M })
         .idx({ M, k }, ne).t(D, { M, k }).finish("router_scored_topk_vl", operand, out);
 }
+
+SHAPE_FN(loop_v3_entry_a_sum) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N = G("N");
+    if (M <= 0 || K <= 0 || N <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { N,K }).t(D, { M,K }).t(D, { N,K }).t(D, { M,N }).finish("loop_v3_entry_a_sum", operand, out);
+}
+SHAPE_FN(loop_v3_entry_prep) {
+    const int64_t M = G("M");
+    const int64_t hc = G("hc");
+    const int64_t d = G("d");
+    if (M <= 0 || hc <= 0 || d <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,hc*d }).t(D, { M,hc*d }).t(RAD_F32, { hc*d }).t(RAD_F32, { hc*d }).t(RAD_F32, { hc*d }).t(D, { M,hc*d }).t(D, { M,hc*d }).t(D, { M,hc*d }).finish("loop_v3_entry_prep", operand, out);
+}
+SHAPE_FN(loop_v3_grouped_rmsnorm) {
+    const int64_t M = G("M");
+    const int64_t hc = G("hc");
+    const int64_t d = G("d");
+    if (M <= 0 || hc <= 0 || d <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,hc*d }).t(RAD_F32, { hc*d }).t(D, { M,hc*d }).finish("loop_v3_grouped_rmsnorm", operand, out);
+}
+SHAPE_FN(loop_v3_lora_a2) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N0 = G("N0");
+    const int64_t N1 = G("N1");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { N0,K }).t(D, { N1,K }).t(D, { M,N0 }).t(D, { M,N1 }).finish("loop_v3_lora_a2", operand, out);
+}
+SHAPE_FN(loop_v3_lora_a3) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N0 = G("N0");
+    const int64_t N1 = G("N1");
+    const int64_t N2 = G("N2");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0 || N2 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { N0,K }).t(D, { N1,K }).t(D, { N2,K }).t(D, { M,N0 }).t(D, { M,N1 }).t(D, { M,N2 }).finish("loop_v3_lora_a3", operand, out);
+}
+SHAPE_FN(loop_v3_lora_ab_add) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N = G("N");
+    if (M <= 0 || K <= 0 || N <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { 16,K }).t(D, { N,16 }).t(D, { M,N }).t(D, { M,N }).finish("loop_v3_lora_ab_add", operand, out);
+}
+SHAPE_FN(loop_v3_lora_b2_add) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N0 = G("N0");
+    const int64_t N1 = G("N1");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { N0,K }).t(D, { M,N0 }).t(D, { M,K }).t(D, { N1,K }).t(D, { M,N1 }).t(D, { M,N0 }).t(D, { M,N1 }).finish("loop_v3_lora_b2_add", operand, out);
+}
+SHAPE_FN(loop_v3_lora_b3_add) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N0 = G("N0");
+    const int64_t N1 = G("N1");
+    const int64_t N2 = G("N2");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0 || N2 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { N0,K }).t(D, { M,N0 }).t(D, { M,K }).t(D, { N1,K }).t(D, { M,N1 }).t(D, { M,K }).t(D, { N2,K }).t(D, { M,N2 }).t(D, { M,N0 }).t(D, { M,N1 }).t(D, { M,N2 }).finish("loop_v3_lora_b3_add", operand, out);
+}
+SHAPE_FN(loop_v3_lora_b_add) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N = G("N");
+    if (M <= 0 || K <= 0 || N <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { N,K }).t(D, { M,N }).t(D, { M,N }).finish("loop_v3_lora_b_add", operand, out);
+}
+SHAPE_FN(loop_v3_mixer_apply) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t N = G("N");
+    if (M <= 0 || K <= 0 || N <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { N,K }).t(D, { M,N }).t(RAD_F32, { N }).t(D, { M,N }).finish("loop_v3_mixer_apply", operand, out);
+}
+SHAPE_FN(router_gemm_lora_topk_scatter) {
+    const int64_t M = G("M");
+    const int64_t K = G("K");
+    const int64_t n_expert = G("n_expert");
+    const int64_t top_k = G("top_k");
+    const int64_t R = G("R");
+    const int64_t n_local = GD("n_local", n_expert);
+    if (M <= 0 || K <= 0 || n_expert <= 0 || top_k <= 0 || R <= 0 || top_k > n_expert || n_local <= 0 || n_local > n_expert) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M,K }).t(D, { n_expert,K }).t(D, { 1,K }).t(D, { M,R }).t(D, { n_expert,R }).t(D, { M,n_expert }).t(RAD_I32, { M,top_k }).t(D, { M,top_k }).t(RAD_I32, { M*top_k }).t(RAD_I32, { n_local+1 }).t(RAD_I32, { n_local }).t(D, { M,1 }).finish("router_gemm_lora_topk_scatter", operand, out);
+}

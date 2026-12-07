@@ -389,6 +389,8 @@ typedef struct RadBatch {
      * Count is zero without such an encoder; pointers are null without media rows. */
     int32_t        n_mm_aux;
     const void*    mm_aux[RAD_ENCODER_MAX_AUX];
+    /* 0 or 1: single pass; 2: recurrent loop pass with an adapter loaded. */
+    int32_t        loop_passes;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

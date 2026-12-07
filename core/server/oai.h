@@ -80,6 +80,8 @@ struct PromptInput {
 };
 
 struct OaiRequest {
+    int32_t loop_passes = 0;
+    bool loop_passes_given = false;
     Endpoint    endpoint = Endpoint::Chat;
     std::string model;
     std::string id;               /* "chatcmpl-..." / "cmpl-..." */
@@ -195,6 +197,7 @@ constexpr size_t kMaxDecisionQuestions = 64;
 
 /* What the server needs to know about itself to validate a request. */
 struct OaiLimits {
+    bool has_loop_adapter = false;
     std::string model_id = "radiance";
     std::string version;                  /* the build, for `system_fingerprint` */
     int64_t     max_ctx = 0;              /* 0 = unknown, no length check */

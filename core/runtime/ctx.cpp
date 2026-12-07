@@ -1034,7 +1034,7 @@ int Ctx::lane_join(int from, int to) {
  * never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 544,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1088,6 +1088,7 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     ptr(b->lora_slot);
     /* Zero issues no projection op (RadBatch::control_vector). */
     mix((uint64_t)b->control_vector);
+    mix((uint64_t)(b->loop_passes > 1 ? b->loop_passes : 1));
     for (int g = 0; g < b->n_kv_groups; ++g) {
         const RadKVGroupBatch& k = b->kv[g];
         mix((uint64_t)k.group);  ptr(k.slot_mapping); ptr(k.block_table);

@@ -3339,6 +3339,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
      * without it, or the other way round. Zero with no vector loaded, and then every chain hashes
      * exactly as it did before the feature existed. */
     static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->salt_id = cvec_salt_;
+    static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->loop_salt_id = loop_salt_;
     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
      * admission lookup without knowing about tiers, so it is a callable rather than an include in
      * core/sched.
@@ -3361,7 +3362,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
              * table serves every rank, so what rank 0's cache gives up is room on every rank. */
             RestoreResult res = RestoreResult::Whole;
             const std::vector<BlockHash> want = b->restore_plan(
-                req, cvec_salt_for(req.sp.use_control_vector), whole_only, &res);
+                req, cvec_salt_for(req.sp.use_control_vector), whole_only, &res, loop_salt_);
             if (want.empty()) return res;
             /* The whole chain in one restore. With 4-token blocks a long conversation is tens of
              * thousands of entries; batched, it is one launch per (group, layer) per staging batch
@@ -5390,6 +5391,7 @@ int Engine::run_server() {
     };
 
     server::Deps d{};
+    d.has_loop_adapter = has_loop_adapter();
     d.sched = &sched_bridge;
     d.background = &background_jobs_;
     d.front = front_;

@@ -48,6 +48,7 @@
 #define RAD_BLOCK_MOE_Q_H
 
 #include "rad_linear.h"
+#include "rad_loop_lora.h"
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
 
@@ -645,7 +646,7 @@ struct MoeQ {
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
-    void step(RadCtx* c, const RadBatch* batch, bool ext_scatter = false) const;
+    void step(RadCtx* c, const RadBatch* batch, bool ext_scatter = false, const MoeLoopLora* lora = nullptr) const;
     /* A checkpoint inside the step (RadBatch::ckpt_cut): its token on the card, for the routed
      * GEMMs' `split` operand, while step() issues a step that is one pass; null otherwise. Each
      * expert's rows before the checkpoint are then a run of their own, as a step ending there
@@ -663,13 +664,14 @@ struct MoeQ {
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
     void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr,
-                   bool ext_scatter = false) const;
+                   bool ext_scatter = false, const MoeLoopLora* lora = nullptr) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
-              const Beside* beside = nullptr, bool ext_scatter = false) const;
+              const Beside* beside = nullptr, bool ext_scatter = false, const MoeLoopLora* lora = nullptr) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
+    int declare_router_lora_fused(RadBuilder* b, MoeLoopLora& lora) const;
     bool issues_ar(int64_t T, int64_t rows) const {
         if (ar_out && T <= ar_out_rows) return false;
         return op_ar && !ar_taken(g, ar_out_take != kArOutNorm ? T : rows, ar_out, ar_out_take);
@@ -681,9 +683,10 @@ struct MoeQ {
                     brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
     }
     /* Set before declare: the `overlap` issue_ar's collective is declared at, 0 for none. */
+    bool   force_sh_bf16_x = false;
     int    ar_overlap = 0;
     rad_op op_ar_ov = 0;
-    void shared_up(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool gate_done = false) const;
+    void shared_up(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool gate_done = false, const MoeLoopLora* lora = nullptr) const;
 };
 
 inline int MoeQ::format_of(const RadEncoding& e) {
@@ -1803,7 +1806,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.q8));
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.s8));
         }
-        if (!w.sff.q || sh_limit>0 || (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8)))
+        const bool want_sh_x = force_sh_bf16_x || (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8));
+        if (!w.sff.q || sh_limit>0 || want_sh_x)
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sout));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sgate));
@@ -1832,7 +1836,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if ((c.situ || c.shared_situ) && c.situ_gate_cap > 0) gq_sh.situ_beta = c.situ_gate_cap;
         if ((c.situ || c.shared_situ) && c.situ_up_cap > 0) gq_sh.situ_linear_beta = c.situ_up_cap;
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
-                                   sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
+                                   want_sh_x,
                                    false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
@@ -2059,7 +2063,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 /* The shared arm's first stage: its one-column gate and its gate_up over the normed input. Its
  * buffers are step-tall, so the pass offset applies as in an MlpQ slice. */
 inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
-                              bool gate_done) const {
+                              bool gate_done, const MoeLoopLora* lora) const {
     /* `gate_done`: the fused router already wrote this pass's gate. A separate FP32 combine
      * reads no ones plane. An ungated folded gather does, unless the caller prepared the whole
      * step's ones plane once (shared_one_external). */
@@ -2070,14 +2074,16 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
     }
-    if (op_sh_gated && rows <= sh_gated_rows)
+    if (op_sh_gated && rows <= sh_gated_rows && !(lora && lora->sh_gu.active()))
         RAD_ISSUE_N(c_, op_sh_gated, rows, brow_slice(w.h.cq(), r0, rows, g.n_embd),
                     brow_slice(w.h.cs(), r0, rows, g.n_embd / RAD_SCALE_GROUP), RAD_W(sh_gate_up.w),
                     RAD_W(sh_gate_up.ws), brow_slice(w.sff.cq(), r0, rows, c.n_ff_shared),
                     brow_slice(w.sff.cs(), r0, rows, c.n_ff_shared / RAD_SCALE_GROUP),
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
-    else
+    else {
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
+        if (lora) lora->sh_gu.step_b_add(c_, w.sgu, T, r0, rows);
+    }
 }
 
 /* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
@@ -2087,7 +2093,7 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                          const Beside* beside, bool ext_scatter) const {
+                          const Beside* beside, bool ext_scatter, const MoeLoopLora* lora) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -2120,7 +2126,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                                              : brows(w.ecnt, ne);
     /* The fused router when it resolved and the pass fits: router, topk + scatter and (with
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
-    const bool rfused = op_router_fused && rows <= router_fused_rows;
+    const bool rfused = op_router_fused && rows <= router_fused_rows && !(lora && lora->router.active());
+    const bool lrfused = lora && lora->op_router_fused && rows <= lora->router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
     const bool sh_router = shared && T <= sh_router_rows && c.sigmoid_router && !sfused &&
                            !(glm_router.masked() && vl_mask_);
@@ -2144,6 +2151,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             glm_router.step(c_, r0, rows, r0);
     } else if (c.ext_router) {
         /* the caller wrote ids and ew for the whole step */
+    } else if (lrfused) {
+        lora->step_a_rs(c_, w.h.x, T, r0, rows);
+        RAD_ISSUE_N(c_, lora->op_router_fused, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_W(w_router), lora->router_fused_gate ? RAD_W(w_sgate) : RAD_NONE,
+                    brows(lora->router.b_mid, rows), RAD_W(lora->router.w_b),
+                    brow_slice(w.logits, r0, rows, ne_all), brow_slice(w.ids, r0, rows, k),
+                    brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows*k), brows(w.eoff, ne+1), ecnt,
+                    lora->router_fused_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE);
     } else if (rfused)
         RAD_ISSUE_N(c_, op_router_fused, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_W(w_router), router_fused_gate ? RAD_W(w_sgate) : RAD_NONE,
@@ -2157,8 +2172,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     else
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
+    if (lora && !lrfused && !c.sigmoid_router && !c.ext_router) {
+        lora->step_a_rs(c_, w.h.x, T, r0, rows);
+        lora->router.step_b_add(c_, w.logits, T, r0, rows);
+    }
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
-    if (rfused || sfused) {
+    if (rfused || sfused || lrfused) {
         /* the fused router wrote all five */
     } else if (c.ext_router && ext_scatter) {
         /* the caller already wrote ids, ew, sorted, eoff and ecnt */
@@ -2202,7 +2221,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
     if (sh_first && !sh_router)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  (rfused && router_fused_gate) || (lrfused && lora->router_fused_gate) || (sfused && sigmoid_scatter_gate), lora);
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
@@ -2250,10 +2269,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brows(w.eoff, ne + 1));
     if (shared && !sh_first && !sh_router)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  (rfused && router_fused_gate) || (lrfused && lora->router_fused_gate) || (sfused && sigmoid_scatter_gate), lora);
     if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
     gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
-    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (shared && (!(op_sh_gated && rows <= sh_gated_rows) || (lora && lora->sh_gu.active()))) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a
@@ -2266,7 +2285,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * excluded from sharing (declare), so the order is free. Qwen3.8-Flash-Next at tp 2 with
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
-    if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (sh_dn_first) { sh_down.step(c_, w.sff, w.sout, T, r0, rows); if (lora) lora->sh_dn.step(c_, w.sff.x, w.sout, T, r0, rows); }
     if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
@@ -2310,7 +2329,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
-    if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (shared && !sh_dn_first) { sh_down.step(c_, w.sff, w.sout, T, r0, rows); if (lora) lora->sh_dn.step(c_, w.sff.x, w.sout, T, r0, rows); }
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {
@@ -2433,7 +2452,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
     calib_dne.add(staging);
 }
 
-inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) const {
+inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter, const MoeLoopLora* lora) const {
     vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
@@ -2444,7 +2463,7 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
             for (int64_t r0 = a; r0 < b; r0 += c.rows)
-                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows);
+                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows, true, nullptr, ext_scatter, lora);
         }
         route_report(c_);
         return;
@@ -2452,7 +2471,7 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
     split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T, nullptr, ext_scatter);
+    step_rows(c_, T, nullptr, ext_scatter, lora);
     split_tok = nullptr;
 }
 
@@ -2461,12 +2480,34 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
     step_rows(c_, batch->n_tok, &beside);
 }
 
-inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
+inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter, const MoeLoopLora* lora) const {
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
-        pass(c_, T, r0, n, true, beside, ext_scatter);
+        pass(c_, T, r0, n, true, beside, ext_scatter, lora);
     }
     route_report(c_);
+}
+
+inline int MoeQ::declare_router_lora_fused(RadBuilder* b, MoeLoopLora& lora) const {
+    if (!op_router_fused || !lora.router.active() || !prot.empty() || w_router_bias || c.sigmoid_router || c.ext_router) return RAD_OK;
+    if (!rad_op_declared(b, "router_gemm_lora_topk_scatter")) return RAD_OK;
+    const bool gate = router_fused_gate;
+    const RadParam fp[] = { RAD_RANGE("M", 1, router_fused_rows), RAD_INT("K", g.n_embd),
+        RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
+        RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk), RAD_INT("R", lora.router.r),
+        RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base) };
+    const rad_weight fw_g[] = { w_router, w_sgate, lora.router.w_b };
+    const rad_weight fw_ng[] = { w_router, lora.router.w_b };
+    lora.op_router_fused = rad_decl_op(b, "router_gemm_lora_topk_scatter", fp, (int)(sizeof(fp)/sizeof(fp[0])), gate ? fw_g : fw_ng, gate ? 3 : 2);
+    if (lora.op_router_fused) {
+        const rad_buf rd[] = { w.h.x, lora.router.b_mid };
+        const rad_buf wr[] = { w.logits, w.ids, w.ew, w.sorted, w.eoff, w.ecnt, w.sgate };
+        RAD_ARCH_TRY(rad_op_reads(b, lora.op_router_fused, rd, 2));
+        RAD_ARCH_TRY(rad_op_writes(b, lora.op_router_fused, wr, gate ? 7 : 6));
+        lora.router_fused_rows = router_fused_rows;
+        lora.router_fused_gate = gate;
+    }
+    return RAD_OK;
 }
 
 inline void MoeQ::route_report(RadCtx* c_) const {

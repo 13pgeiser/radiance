@@ -99,3 +99,160 @@ extern "C" int r4d_shape_attn_combine(const RadParam* p, int n_p, int operand, R
     R4D_PICK(list);
 }
 #undef R4D_PICK
+
+extern "C" int r4d_shape_router_gemm_lora_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                       RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t K  = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    const int64_t R  = pi(p, n_p, "R");
+    if (ne <= 0 || ne > 512 || k <= 0 || k > ne || K <= 0 || R <= 0 || R > 64)
+        return RAD_E_UNSUPPORTED;
+    if (M <= 0 || M > 64 || M * k > 1024) return RAD_E_UNSUPPORTED;
+    const int64_t nl = pi(p, n_p, "n_local", ne);
+    if (nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, K),
+        opd(D, ne, K),
+        opd(D, 1, K),
+        opd(D, M, R),
+        opd(D, ne, R),
+        opd(D, M, ne),
+        opd((uint32_t)RAD_I32, M, k),
+        opd(D, M, k),
+        opd((uint32_t)RAD_I32, M * k),
+        opd((uint32_t)RAD_I32, nl + 1),
+        opd((uint32_t)RAD_I32, nl),
+        opd(D, M, 1),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_entry_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), hc = pi(p, n_p, "hc"), d = pi(p, n_p, "d");
+    if (M <= 0 || hc <= 0 || d <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t n = hc * d;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),
+        opd(dt, M, n),
+        opd(RAD_F32, n),
+        opd(RAD_F32, n),
+        opd(RAD_F32, n),
+        opd(dt, M, n),
+        opd(dt, M, n),
+        opd(dt, M, n),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_grouped_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), hc = pi(p, n_p, "hc"), d = pi(p, n_p, "d");
+    if (M <= 0 || hc <= 0 || d <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t n = hc * d;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, n),
+        opd(RAD_F32, n),
+        opd(dt, M, n),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_lora_b_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K),
+        opd(dt, N, K),
+        opd(dt, M, N),
+        opd(dt, M, N),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_mixer_apply(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K),
+        opd(dt, N, K),
+        opd(dt, M, N),
+        opd(RAD_F32, N),
+        opd(dt, M, N),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_lora_a2(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), K = pi(p, n_p, "K");
+    const int64_t N0 = pi(p, n_p, "N0"), N1 = pi(p, n_p, "N1");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K),
+        opd(dt, N0, K),
+        opd(dt, N1, K),
+        opd(dt, M, N0),
+        opd(dt, M, N1),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_lora_a3(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), K = pi(p, n_p, "K");
+    const int64_t N0 = pi(p, n_p, "N0"), N1 = pi(p, n_p, "N1"), N2 = pi(p, n_p, "N2");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0 || N2 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K),
+        opd(dt, N0, K),
+        opd(dt, N1, K),
+        opd(dt, N2, K),
+        opd(dt, M, N0),
+        opd(dt, M, N1),
+        opd(dt, M, N2),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_lora_b2_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), K = pi(p, n_p, "K");
+    const int64_t N0 = pi(p, n_p, "N0"), N1 = pi(p, n_p, "N1");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K), opd(dt, N0, K), opd(dt, M, N0),
+        opd(dt, M, K), opd(dt, N1, K), opd(dt, M, N1),
+        opd(dt, M, N0), opd(dt, M, N1),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_lora_b3_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), K = pi(p, n_p, "K");
+    const int64_t N0 = pi(p, n_p, "N0"), N1 = pi(p, n_p, "N1"), N2 = pi(p, n_p, "N2");
+    if (M <= 0 || K <= 0 || N0 <= 0 || N1 <= 0 || N2 <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K), opd(dt, N0, K), opd(dt, M, N0),
+        opd(dt, M, K), opd(dt, N1, K), opd(dt, M, N1),
+        opd(dt, M, K), opd(dt, N2, K), opd(dt, M, N2),
+        opd(dt, M, N0), opd(dt, M, N1), opd(dt, M, N2),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_lora_ab_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K), opd(dt, 16, K), opd(dt, N, 16), opd(dt, M, N), opd(dt, M, N),
+    };
+    RAD_SHAPE_PICK(l);
+}
+extern "C" int r4d_shape_loop_v3_entry_a_sum(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(dt, M, K), opd(dt, N, K), opd(dt, M, K), opd(dt, N, K), opd(dt, M, N),
+    };
+    RAD_SHAPE_PICK(l);
+}

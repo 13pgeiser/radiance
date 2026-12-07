@@ -800,6 +800,7 @@ struct KVParcel;   /* core/mem/parcel.h */
 
 struct Request {
     uint64_t             id = 0;
+    int32_t              loop_passes = 1;
     /* The runtime LoRA adapter this request runs with (core/lora/): its slot in the adapter pools,
      * -1 for the base model, and the uid of the load that slot held at admission. The prefix cache
      * keys on the uid, so a reload under the same name starts cold. */
@@ -1587,6 +1588,7 @@ struct Config {
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;
+    std::string loop_adapter;
     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
      * share, keeping them resident: heat never demotes them. 0 is off. */
     float   expert_pin_top = 0.0f;

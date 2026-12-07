@@ -1473,6 +1473,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.n_kv_groups = (int)o.kv[r].size();
         B.kv = o.kv[r].data();
         B.draft_pass = plan.draft_pass;
+        B.loop_passes = plan.draft_pass ? 1 : (plan.loop_passes > 1 ? plan.loop_passes : 1);
         B.n_spec = plan.n_spec;
         /* Passed whenever the deployment speculates, not only on steps that drafted: a step
          * without drafts may follow one that had drafts, and the linear kernels need its accepted

@@ -20,6 +20,7 @@
 #include "device/device.h"
 #include "device/directio.h"
 #include "format/radfile.h"
+#include "util/json.h"
 #include "format/rope_override.h"
 #include "format/share.h"
 #include "format/table_copy.h"
@@ -824,16 +825,99 @@ bool is_container(const std::string& path) {
 }  /* namespace */
 
 WeightSourceFn Engine::sources() const {
-    /* --weight-sidecar: a sidecar's entry answers before the container's of the same name. */
-    if (file_ && side_) {
-        const WeightSourceFn side = rad_container_sources(*side_), main = rad_container_sources(*file_);
-        return [side, main](const std::string& name, const Program& prog, WeightSource* out) {
-            const int st = side(name, prog, out);
-            return st == RAD_E_NOTFOUND ? main(name, prog, out) : st;
-        };
+    const WeightSourceFn side = side_ ? rad_container_sources(*side_) : WeightSourceFn{};
+    const WeightSourceFn main = file_ ? rad_container_sources(*file_) :
+                                ckpt_src_ ? ckpt_src_->fn() : WeightSourceFn{};
+    const WeightSourceFn loop = loop_src_ ? loop_src_->fn() : WeightSourceFn{};
+    return [side, main, loop](const std::string& name, const Program& prog, WeightSource* out) -> int {
+        for (const auto* source : {&side, &main, &loop}) {
+            if (!*source) continue;
+            const int st = (*source)(name, prog, out);
+            if (st != RAD_E_NOTFOUND) return st;
+        }
+        return RAD_E_NOTFOUND;
+    };
+}
+
+int Engine::open_loop_sidecar() {
+    loop_ckpt_.reset();
+    loop_src_.reset();
+    loop_salt_ = 0;
+    std::string path = cfg_.loop_adapter;
+    if (path.empty() && !front_) {
+        const char* env = std::getenv("RADIANCE_QWEN4_LOOP_CKPT");
+        if (env && *env) path = env;
     }
-    if (file_) return rad_container_sources(*file_);
-    return ckpt_src_ ? ckpt_src_->fn() : WeightSourceFn{};
+    if (path.empty()) return RAD_OK;
+
+    auto ckpt = std::make_unique<Checkpoint>();
+    RAD_TRY(ckpt->open_safetensors_sidecar(path));
+    const std::string metadata = ckpt->sidecar_metadata();
+    Json object = Json::object();
+    if (!metadata.empty()) {
+        bool over = false, deep = false;
+        object = Json::parse_container(metadata, &over, &deep);
+        if (over || deep || object.is_discarded() || !object.is_object()) {
+            RAD_ERR("loop adapter %s: invalid metadata object", path.c_str());
+            return RAD_E_FORMAT;
+        }
+    }
+    if (meta_kv_k_.size() != (size_t)meta_.n_kv || meta_kv_v_.size() != (size_t)meta_.n_kv) {
+        std::vector<std::string> keys, vals;
+        for (int i = 0; i < meta_.n_kv; ++i) {
+            keys.emplace_back(meta_.kv_key[i]);
+            vals.emplace_back(meta_.kv_val[i]);
+        }
+        meta_kv_k_ = std::move(keys);
+        meta_kv_v_ = std::move(vals);
+    }
+    auto set_meta = [&](const std::string& key, const std::string& val) {
+        for (size_t i = 0; i < meta_kv_k_.size(); ++i) {
+            if (meta_kv_k_[i] == key) { meta_kv_v_[i] = val; return; }
+        }
+        meta_kv_k_.push_back(key);
+        meta_kv_v_.push_back(val);
+    };
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        if (it.value().is_string() && it.key().rfind("loop.", 0) == 0)
+            set_meta(it.key(), it.value().get<std::string>());
+    }
+    set_meta("loop.adapter_loaded", "1");
+    meta_kv_kp_.clear(); meta_kv_vp_.clear();
+    for (auto& key : meta_kv_k_) meta_kv_kp_.push_back(key.c_str());
+    for (auto& val : meta_kv_v_) meta_kv_vp_.push_back(val.c_str());
+    meta_.n_kv = (int)meta_kv_kp_.size();
+    meta_.kv_key = meta_kv_kp_.data();
+    meta_.kv_val = meta_kv_vp_.data();
+
+    uint64_t hash = 14695981039346656037ull;
+    auto bytes = [&](const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) { hash ^= p[i]; hash *= 1099511628211ull; }
+    };
+    auto number = [&](uint64_t n) {
+        for (int i = 0; i < 8; ++i) { const uint8_t b = (uint8_t)(n >> (i * 8)); bytes(&b, 1); }
+    };
+    auto string = [&](const std::string& v) { number(v.size()); bytes(v.data(), v.size()); };
+    string("RAD_LOOP_ADAPTER_V1");
+    uint64_t size = 0;
+    std::vector<const SrcTensor*> tensors;
+    for (const auto& t : ckpt->tensors()) { size += (uint64_t)t.bytes; tensors.push_back(&t); }
+    number(size);
+    string(metadata);
+    std::sort(tensors.begin(), tensors.end(), [](const SrcTensor* a, const SrcTensor* b) {
+        return a->name < b->name;
+    });
+    for (const auto* t : tensors) {
+        string(t->name); number(t->rad_dtype); number(t->shape.size());
+        for (int64_t dim : t->shape) number((uint64_t)dim);
+        number((uint64_t)t->bytes);
+        if (t->data && t->bytes > 0) bytes(t->data, (size_t)t->bytes);
+    }
+    loop_salt_ = hash ? hash : 1;
+    loop_ckpt_ = std::move(ckpt);
+    loop_src_ = std::make_unique<CheckpointSources>(*loop_ckpt_);
+    return RAD_OK;
 }
 
 /* --weight-sidecar FILE, a container rad-sidecar wrote from the model's container: each of its
@@ -919,7 +1003,8 @@ int Engine::open_weight_sidecar() {
 int Engine::read_metadata() {
     if (!is_container(cfg_.model)) {
         RAD_TRY(read_checkpoint_metadata());
-        return open_weight_sidecar();   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
+        RAD_TRY(open_weight_sidecar());
+        return open_loop_sidecar();
     }
     file_ = std::make_unique<RadFile>();
     RAD_TRY(file_->open(cfg_.model.c_str()));
@@ -987,7 +1072,8 @@ int Engine::read_metadata() {
              meta_.name && *meta_.name ? meta_.name : "(unnamed)",
              meta_.arch_id, meta_.quant && *meta_.quant ? meta_.quant : "bf16",
              (long long)meta_.n_layers, (long long)meta_.n_ctx_train);
-    return open_weight_sidecar();   /* --weight-sidecar; empty = RAD_OK, nothing opened */
+    RAD_TRY(open_weight_sidecar());
+    return open_loop_sidecar();
 }
 
 /* A checkpoint served directly (spec §4.3): config.json or the GGUF header is the metadata, read
@@ -4640,7 +4726,8 @@ int Engine::load_weights() {
              * its planes are staged like a checkpoint's, read by the workers, not the sweep. */
             const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
             const RadFileEntry* e = se ? nullptr : file_ ? file_->find(w.source) : nullptr;
-            const CkptWeight* cw = ckpt_src_ ? ckpt_src_->find(w.source) : nullptr;
+            const CkptWeight* cw = !se && !e && ckpt_src_ ? ckpt_src_->find(w.source) : nullptr;
+            if (!se && !e && !cw && loop_src_) cw = loop_src_->find(w.source);
             if (!e && !cw && !se) {
                 if (w.decl.optional) continue;
                 const std::string why = ckpt_src_ ? ckpt_src_->missing(w.source) : std::string();
@@ -4968,7 +5055,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                            const std::function<int()>& before_writes,
                            RefillDestination destination) {
     if (spans.empty()) return RAD_OK;
-    if (!file_) {
+    if (!file_ && !ckpt_src_ && !loop_src_) {
         RAD_ERR("restore: %zu stretch(es) of weights to refill and no container to refill them from",
                 spans.size());
         return RAD_E_STATE;
@@ -5008,21 +5095,25 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             if (!at || !touches(at, w.stored_bytes)) continue;
             /* --weight-sidecar: a weight the sidecar stood in for at load is refilled from the sidecar too. */
             const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
-            const RadFileEntry* e = se ? nullptr : file_->find(w.source);
-            if (!e && !se) {
+            const RadFileEntry* e = !se && file_ ? file_->find(w.source) : nullptr;
+            const CkptWeight* lcw = !se && !e && ckpt_src_ ? ckpt_src_->find(w.source) : nullptr;
+            if (!se && !e && !lcw && loop_src_) lcw = loop_src_->find(w.source);
+            if (!e && !se && !lcw) {
                 RAD_ERR("restore: '%s' is in memory paged back empty and its source '%s' is not in %s",
                         w.name.c_str(), w.source.c_str(), cfg_.model.c_str());
                 return RAD_E_NOTFOUND;
             }
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
-            if (weight_share(w, se ? side_->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
-                             se ? se->shape : e->shape, cfg_.tp, r->index, sh, &why) != RAD_OK) {
+            if (weight_share(w, se ? side_->encoding(*se) : e ? file_->encoding(*e) : lcw->enc,
+                             se ? se->rank : e ? e->rank : lcw->rank,
+                             se ? se->shape : e ? e->shape : lcw->shape,
+                             cfg_.tp, r->index, sh, &why) != RAD_OK) {
                 RAD_ERR("restore: rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
                 return RAD_E_SHAPE;
             }
-            if (se) {
+            if (se || lcw) {
                 /* Staged as load_weights stages it, its worker copying the share out of the
                  * sidecar's mapping, and clipped to this refill's stretches like any staged weight;
                  * delivered after the sweep, which reads only the container. */
@@ -5038,10 +5129,16 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 std::vector<int> sel(w.sel, w.sel + w.n_sel);
                 std::vector<int64_t> offs(sw.plane_off, sw.plane_off + w.n_sel);
                 const std::string name = w.name;
-                const RadFile* sf = side_.get();
-                sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
-                    return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
-                };
+                if (se) {
+                    const RadFile* sf = side_.get();
+                    sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
+                        return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
+                    };
+                } else {
+                    sw.fill = [lcw, shares, sel, offs, name](uint8_t* in) -> int {
+                        return fill_from_checkpoint(*lcw, shares, sel, offs, name, in);
+                    };
+                }
                 staged.push_back(std::move(sw));
                 ++n_weights;
                 continue;

@@ -78,6 +78,7 @@ struct StepEntry {
 };
 
 struct StepPlan {
+    int32_t loop_passes = 1;
     std::vector<StepEntry> e;
     int64_t n_tok = 0;
     int     phase = RAD_PHASE_DECODE;
@@ -99,6 +100,7 @@ struct StepPlan {
 
     void reset() {
         e.clear();
+        loop_passes = 1;
         n_tok = 0; phase = RAD_PHASE_DECODE; draft_pass = 0; tok_shift = 0; n_spec = 0;
         spec_is_tree = false; max_q_len = 0; max_ctx_len = 0; n_seq_decode = 0; n_tok_decode = 0;
     }

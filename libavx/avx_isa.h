@@ -184,7 +184,12 @@ int         avx_par_force(int threads);
     X(sample_merge_topk)    X(sample_mask)          X(sample_pick)          X(sample_argmax)      \
     X(sample_ngram_ban)     X(sample_logprobs)      X(dflash_select)        X(dflash_conv)          \
     X(dflash_tree)          X(attn_paged_tree)      X(attn_paged_anchor_window)                   \
-    X(dflash_markov_greedy) X(dflash_markov_greedy_f32)
+    X(dflash_markov_greedy) X(dflash_markov_greedy_f32)                                          \
+    /* ---- loop v3 */                                                                            \
+    X(loop_v3_entry_a_sum)  X(loop_v3_entry_prep)    X(loop_v3_grouped_rmsnorm)                   \
+    X(loop_v3_lora_a2)      X(loop_v3_lora_a3)       X(loop_v3_lora_ab_add)                       \
+    X(loop_v3_lora_b2_add)  X(loop_v3_lora_b3_add)   X(loop_v3_lora_b_add)                        \
+    X(loop_v3_mixer_apply)  X(router_gemm_lora_topk_scatter)
 
 /* One ISA level's table: one member per op, in AVX_OP_LIST order. A missing definition is a link
  * error from that level's avx_table.cpp object. */

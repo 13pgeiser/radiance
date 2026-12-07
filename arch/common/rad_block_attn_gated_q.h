@@ -20,6 +20,7 @@
 #define RAD_BLOCK_ATTN_GATED_Q_H
 
 #include "rad_linear.h"
+#include "rad_loop_lora.h"
 
 #include <cstring>
 
@@ -188,11 +189,11 @@ struct AttnGatedQ {
     void store_kv(RadCtx* c, const RadBatch* batch) const;
     /* The layer's cache store, before its resolve and attention: `kv_store`, or for a streamed
      * group the stage wait and `kv_store_streamed`. */
-    void store_cache(RadCtx* c, const RadKVGroupBatch* kvb, const int32_t* slot, int64_t T) const;
+    void store_cache(RadCtx* c, const RadKVGroupBatch* kvb, const int32_t* slot, int64_t T, int kv_layer = -1) const;
     /* A staged pass reads the pool at block-id identity, while the streamed store writes only
      * where the residency map names a ring slot (none before the group's first decode). This
      * stores the same bytes at identity, after the mirror writer. */
-    void store_stage_identity(RadCtx* c, const int32_t* slot, int64_t T) const;
+    void store_stage_identity(RadCtx* c, const int32_t* slot, int64_t T, int kv_layer = -1) const;
 
     /* The block's tail, declared last by every rank: the all-reduce and the trailing add. */
     int  declare_out(RadBuilder* b, bool add_out);
@@ -202,13 +203,15 @@ struct AttnGatedQ {
      * the gate where the gate is a launch of its own. Null, and on the paths that return early,
      * nothing is asked of it. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
-              ArPieces* pieces = nullptr, const SideOps* side = nullptr) const;
+              ArPieces* pieces = nullptr, const SideOps* side = nullptr, int kv_layer = -1,
+              const AttnLoopLora* lora = nullptr) const;
     bool issues_ar(int64_t T) const { return op_ar && !ar_taken(g, T, ar_out, ar_out_take); }
     void issue_ar(RadCtx* c, int64_t r0, int64_t rows) const {
         RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
                     brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
     }
     /* Set before declare: the `overlap` issue_ar's collective is declared at, 0 for none. */
+    bool   force_o_bf16_x = false;
     int    ar_overlap = 0;
     rad_op op_ar_ov = 0;
 
@@ -660,7 +663,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * has no merge. Rotated int8 codes (ActQ::q8_rot) take attn_paged_gate_had_quant, the merge
      * with gate_had_quant_i8g's quantiser. */
     const char* attn_gq = w.attn.q8_rot ? "attn_paged_gate_had_quant" : "attn_paged_gate_quant";
-    if (op_attn && qsa_sel && qsa_sequ && !g.w_bf16 && w.attn.cg() == RAD_SCALE_GROUP &&
+    if (!force_o_bf16_x && op_attn && qsa_sel && qsa_sequ && !g.w_bf16 && w.attn.cg() == RAD_SCALE_GROUP &&
         rad_op_declared(b, attn_gq)) {
         op_attn_gq = RAD_OP(b, attn_gq,
                             RAD_PARAMS(RAD_INT("q_len", 1), RAD_INT("head_dim", g.head_dim),
@@ -739,32 +742,34 @@ inline int AttnGatedQ::declare_out(RadBuilder* b, bool add_out) {
     return RAD_OK;
 }
 
-inline void AttnGatedQ::store_stage_identity(RadCtx* c, const int32_t* slot, int64_t T) const {
+inline void AttnGatedQ::store_stage_identity(RadCtx* c, const int32_t* slot, int64_t T, int kv_layer) const {
+    const int kl = kv_layer >= 0 ? kv_layer : layer;
     RAD_ISSUE_N(c, op_kv_store, T, brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T),
-                kv_cache(kv, layer));
+                kv_cache(kv, kl));
 }
 
 inline void AttnGatedQ::store_cache(RadCtx* c, const RadKVGroupBatch* kvb,
-                                      const int32_t* slot, int64_t T) const {
+                                      const int32_t* slot, int64_t T, int kv_layer) const {
+    const int kl = kv_layer >= 0 ? kv_layer : layer;
     if (!kvb || !kvb->stream) {
         RAD_ISSUE(c, op_kv_store,
-                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, kl));
         return;
     }
     /* A streamed group writes its host mirror, and the ring slot only where the block is resident
      * (docs/OPS.md "kv_store_streamed"). kv_store alone would treat a block id as a ring slot, so
      * a build without the streamed store fails the step. */
-    const bool staged = kv_stage_wait(c, kv, kvb, layer);
-    const KVStreamLayer L = kv_stream_layer(c, kv, layer, kvb);
+    const bool staged = kv_stage_wait(c, kv, kvb, kl);
+    const KVStreamLayer L = kv_stream_layer(c, kv, kl, kvb);
     if (!op_kv_stream || !L.host || L.blocks <= 0) {
         rad_step_fail(c, "kv streaming: this layer's KV group streams but the build has no "
                          "kv_store_streamed row to write its host mirror with");
         return;
     }
     RAD_ISSUE(c, op_kv_stream,
-              brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
+              brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, kl),
               praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes));
-    if (staged) store_stage_identity(c, slot, T);
+    if (staged) store_stage_identity(c, slot, T, kl);
 }
 
 inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
@@ -796,7 +801,8 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
 }
 
 inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
-                               ArPieces* pieces, const SideOps* side) const {
+                               ArPieces* pieces, const SideOps* side, int kv_layer, const AttnLoopLora* lora) const {
+    const int kl = kv_layer >= 0 ? kv_layer : layer;
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -822,6 +828,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             qg.step(c, w.h, w.qg, T, r0, n);
             kp.step(c, w.h, w.k,  T, r0, n);
             vp.step(c, w.h, w.v,  T, r0, n);
+            if (lora && !g.attn_zero) { lora->step_a_qkv(c, w.h.x, T, r0, n); lora->step_b_qkv(c, w.qg, w.k, w.v, T, r0, n); }
             RAD_ISSUE_N(c, op_q_norm, n * g.n_head,
                         bcol_at(w.qg, r0, qgw, 0, hd, n), RAD_W(w_q_norm),
                         brow_slice(w.q, r0, n, qw));
@@ -832,9 +839,9 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_rope_k, n, brow_slice(w.k, r0, n, kvw), praw(pos, RAD_I32, n));
             RAD_ISSUE_N(c, op_kv_store, n,
                         brow_slice(w.k, r0, n, kvw), brow_slice(w.v, r0, n, kvw),
-                        praw(slot + r0, RAD_I32, n), kv_cache(kv, layer));
+                        praw(slot + r0, RAD_I32, n), kv_cache(kv, kl));
             RAD_ISSUE_N(c, op_attn, n,
-                        brows(w.q, T), kv_cache(kv, layer), praw2(table, RAD_I32, 1, tpitch),
+                        brows(w.q, T), kv_cache(kv, kl), praw2(table, RAD_I32, 1, tpitch),
                         praw(p == 0 ? batch->positions + R : used, RAD_I32, 1),
                         RAD_NONE, RAD_NONE, praw(pieces->cu + p, RAD_I32, 2),
                         brows(w.attn.x, T));
@@ -844,6 +851,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         brow_slice(w.attn.cs(), r0, n, qw / w.attn.cg()),
                         brow_slice(w.attn.x, r0, n, qw));
             o.step(c, w.attn, w.h.x, T, r0, n);
+            if (lora && !g.attn_zero) lora->o.step(c, w.attn.x, w.h.x, T, r0, n);
             if (p == 0) pieces->hand(r0, n);
         }
         return;
@@ -892,6 +900,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         kp.step(c, w.h, w.k,  T);
         vp.step(c, w.h, w.v,  T);
     }
+    if (lora && !g.attn_zero) { lora->step_a_qkv(c, w.h.x, T); lora->step_b_qkv(c, w.qg, w.k, w.v, T); }
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);
 
@@ -905,24 +914,24 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const bool streamed = kvb && kvb->stream;
     const bool fused_kv = op_fused_kv && fuse_ok && !streamed;
     const KVStreamLayer L = streamed && op_fused_stream && fuse_ok
-                                ? kv_stream_layer(c, kv, layer, kvb) : KVStreamLayer{};
+                                ? kv_stream_layer(c, kv, kl, kvb) : KVStreamLayer{};
     const bool folded_stream = L.host && L.blocks > 0;
     if (folded_stream) {
         /* The prologue is the store, so the stage copy must land before it (kv_stage_wait). */
-        const bool staged = kv_stage_wait(c, kv, kvb, layer);
+        const bool staged = kv_stage_wait(c, kv, kvb, kl);
         RAD_ISSUE_N(c, op_fused_stream, T,
                     brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
                     RAD_W(w_q_norm), RAD_W(w_k_norm),
                     brows(w.q, T), brows(w.k, T), RAD_NONE,
-                    brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
+                    brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, kl),
                     praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes));
-        if (staged) store_stage_identity(c, slot, T);
+        if (staged) store_stage_identity(c, slot, T, kl);
     } else if (fused_kv) {
         RAD_ISSUE_N(c, op_fused_kv, T,
                     brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
                     RAD_W(w_q_norm), RAD_W(w_k_norm),
                     brows(w.q, T), brows(w.k, T), RAD_NONE,
-                    brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+                    brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, kl));
     } else if (op_fused && fuse_ok) {
         RAD_ISSUE_N(c, op_fused, T,
                     brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
@@ -937,7 +946,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
     }
 
-    if (!fused_kv && !folded_stream) store_cache(c, kvb, slot, T);
+    if (!fused_kv && !folded_stream) store_cache(c, kvb, slot, T, kl);
     if (side) side->at(0);
 
     /* Sparse attention issues one row per query. `attn_paged` indexes its block table and length
@@ -961,7 +970,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const int64_t st_blocks =
         (st && st->block_bytes > 0) ? st->host_layer_stride / st->block_bytes : 0;
     const bool ring_addressed = st && st->slots > 0 && st_blocks > 0 && st->slots < st_blocks;
-    const bool ring_bound = ring_addressed && !kv_stage_layer(c, kv, kvb, layer);
+    const bool ring_bound = ring_addressed && !kv_stage_layer(c, kv, kvb, kl);
     const bool    sparse = qsa_sel && qsa_sequ &&
                            (ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
                             reach > qsa_exact_to);
@@ -984,13 +993,13 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * as ring slots, after this layer's store (a block copied in from the mirror must carry this
      * step's tokens) and before the attention. A pass on the stage view leaves `sel` as block ids
      * and never resolves, so a prefill cannot overflow the ring. */
-    const KVStreamLayer res_l = op_resolve ? kv_stream_layer(c, kv, layer, kvb) : KVStreamLayer{};
+    const KVStreamLayer res_l = op_resolve ? kv_stream_layer(c, kv, kl, kvb) : KVStreamLayer{};
     auto resolve_sel = [&](int64_t off, int64_t rows) {
         if (by_table) return;                   /* never a streamed group (qsa_use) */
-        if (kv_stage_layer(c, kv, kvb, layer)) return;
+        if (kv_stage_layer(c, kv, kvb, kl)) return;
         if (!res_l.host || res_l.blocks <= 0 || res_l.slots <= 0 || rows <= 0) return;
         kv_resolve_issue(c, op_resolve, res_l, brow_slice(qsa_sel, off, rows, qsa_topk + 1),
-                         brow_slice(qsa_nsel, off, rows, 1), kv, layer, rows);
+                         brow_slice(qsa_nsel, off, rows, 1), kv, kl, rows);
     };
     /* A piece at a time where the caller takes the all-reduce that way (ArPieces). On the gated
      * sparse path every query row is its own (q_len 1) and the gate rides in the merge, so the
@@ -1007,7 +1016,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 resolve_sel(off, rows);
                 RAD_ISSUE_N(c, op_attn_gq, 1,
                             brow_slice(w.q, off, rows, qw),
-                            kv_cache(kv, layer),
+                            kv_cache(kv, kl),
                             sel_rows(off, rows), sequ_rows(off, rows),
                             RAD_NONE, RAD_NONE, RAD_NONE,
                             brow_slice(w.attn.x, off, rows, qw),
@@ -1016,10 +1025,11 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                             brow_slice(w.attn.cs(), off, rows, qw / w.attn.cg()));
             }
             o.step(c, w.attn, w.h.x, T, p0, pn);
+            if (lora && !g.attn_zero) lora->o.step(c, w.attn.x, w.h.x, T, p0, pn);
             if (p0 + pn < T) pieces->hand(p0, pn);
         }
         /* Every attention launch of this layer is issued: start the next layer's stage copy. */
-        if (kvb && kvb->stream) kv_stage_next(c, kv, layer);
+        if (kvb && kvb->stream) kv_stage_next(c, kv, kl);
         return;
     }
     if (gated) {
@@ -1030,7 +1040,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             resolve_sel(off, rows);
             RAD_ISSUE_N(c, op_attn_gq, 1,
                         brow_slice(w.q, off, rows, qw),
-                        kv_cache(kv, layer),
+                        kv_cache(kv, kl),
                         sel_rows(off, rows), sequ_rows(off, rows),
                         RAD_NONE, RAD_NONE, RAD_NONE,
                         brow_slice(w.attn.x, off, rows, qw),
@@ -1046,7 +1056,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             resolve_sel(off, rows);
             RAD_ISSUE_N(c, op_attn, 1,
                         brow_slice(w.q, off, rows, qw),
-                        kv_cache(kv, layer),
+                        kv_cache(kv, kl),
                         sel_rows(off, rows), sequ_rows(off, rows),
                         RAD_NONE, RAD_NONE, RAD_NONE,
                         brow_slice(w.attn.x, off, rows, qw));
@@ -1059,7 +1069,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             rad_step_fail(c, "kv streaming: a pass on the streamed group's ring has no selection "
                              "to resolve, so its block ids are not pool addresses");
         } else if (kvb && kvb->stream) {
-            (void)kv_stage_layer(c, kv, kvb, layer);
+            (void)kv_stage_layer(c, kv, kvb, kl);
         }
         /* A mixed step issues its attention once per band, as the GDN blocks do: one launch at
          * the chunk's band would walk every decode sequence's whole context with one query-tiled
@@ -1089,7 +1099,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                                ? batch->max_q_len_decode : batch->max_q_len;
         auto tree_rows = [&]() {
             RAD_ISSUE_N(c, op_attn_tree, qd,
-                        brows(w.q, DT), kv_cache(kv, layer),
+                        brows(w.q, DT), kv_cache(kv, kl),
                         praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
                         RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
                         brows(w.attn.x, DT), praw(batch->spec_parent, RAD_I32, DT));
@@ -1102,14 +1112,14 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             if (tree_step) tree_rows();
             else if (op_attn_gq_dense) {
                 RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len_decode,
-                            brows(w.q, DT), kv_cache(kv, layer),
+                            brows(w.q, DT), kv_cache(kv, kl),
                             praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
                             RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
                             brows(w.attn.x, DT),
                             bcol(w.qg, g.head_dim, g.head_dim, DT),
                             brows(w.attn.cq(), DT), brows(w.attn.cs(), DT));
                 RAD_ISSUE_N(c, op_attn_gq_dense, g.max_tok,
-                            brows(w.q, T), kv_cache(kv, layer),
+                            brows(w.q, T), kv_cache(kv, kl),
                             praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
                             praw(used ? used + D : nullptr, RAD_I32, P),
                             RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
@@ -1119,12 +1129,12 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 dense_gated = true;
             } else {
                 RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
-                            brows(w.q, DT), kv_cache(kv, layer),
+                            brows(w.q, DT), kv_cache(kv, kl),
                             praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
                             RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
                             brows(w.attn.x, DT));
                 RAD_ISSUE_N(c, op_attn, g.max_tok,
-                            brows(w.q, T), kv_cache(kv, layer),
+                            brows(w.q, T), kv_cache(kv, kl),
                             praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
                             praw(used ? used + D : nullptr, RAD_I32, P),
                             RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
@@ -1132,7 +1142,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             }
             if (tree_step) {
                 RAD_ISSUE_N(c, op_attn, g.max_tok,
-                            brows(w.q, T), kv_cache(kv, layer),
+                            brows(w.q, T), kv_cache(kv, kl),
                             praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
                             praw(used ? used + D : nullptr, RAD_I32, P),
                             RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
@@ -1140,7 +1150,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             }
         } else if (!tree_step && op_attn_gq_dense) {
             RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len,
-                        brows(w.q, T), kv_cache(kv, layer),
+                        brows(w.q, T), kv_cache(kv, kl),
                         praw2(table, RAD_I32, batch->n_seq, pitch),
                         praw(used, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
@@ -1151,7 +1161,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             dense_gated = true;
         } else {
             RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                        brows(w.q, T), kv_cache(kv, layer),
+                        brows(w.q, T), kv_cache(kv, kl),
                         praw2(table, RAD_I32, batch->n_seq, pitch),
                         praw(used, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
@@ -1164,7 +1174,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
 
     /* Every attention launch of this layer is issued: start the next layer's stage copy, which
      * crosses the link under the out projection and the next layer's projections. */
-    if (kvb && kvb->stream) kv_stage_next(c, kv, layer);
+    if (kvb && kvb->stream) kv_stage_next(c, kv, kl);
     if (side) side->at(1);
     if (gated || dense_gated) {
         /* the attention gated and quantised in its epilogue/merge */
@@ -1185,6 +1195,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, o.op, brows(w.attn.x, T), RAD_W(o.w), brows(w.h.x, T));
     else
         o.step(c, w.attn, w.h.x, T);
+    if (lora && !g.attn_zero) lora->o.step(c, w.attn.x, w.h.x, T);
     if (op_pf) prefetch_beside(c, op_pf, pf_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
     if (own_ar && op_ar &&
         !(bf16_pack ? (ar_out && ar_wire_is_exact(g, T)) : ar_taken(g, T, ar_out, ar_out_take)))

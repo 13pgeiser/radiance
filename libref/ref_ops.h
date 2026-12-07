@@ -60,6 +60,17 @@ extern "C" {
     int fn(const RadArgs*, RadStream);                                                            \
     REF_SHAPE_FN(fn)
 
+REF_OP_DECL(ref_loop_v3_entry_a_sum);
+REF_OP_DECL(ref_loop_v3_entry_prep);
+REF_OP_DECL(ref_loop_v3_grouped_rmsnorm);
+REF_OP_DECL(ref_loop_v3_lora_a2);
+REF_OP_DECL(ref_loop_v3_lora_a3);
+REF_OP_DECL(ref_loop_v3_lora_ab_add);
+REF_OP_DECL(ref_loop_v3_lora_b2_add);
+REF_OP_DECL(ref_loop_v3_lora_b3_add);
+REF_OP_DECL(ref_loop_v3_lora_b_add);
+REF_OP_DECL(ref_loop_v3_mixer_apply);
+REF_OP_DECL(ref_router_gemm_lora_topk_scatter);
 /* ---- elementwise and norms */
 REF_OP_DECL(ref_rmsnorm);
 REF_OP_DECL(ref_rmsnorm_p);

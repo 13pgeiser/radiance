@@ -141,6 +141,8 @@ public:
     /* A .gguf, a .safetensors, a model.safetensors.index.json, or the directory holding one,
      * plus the metadata beside it. */
     int open(const std::string& path);
+    int open_safetensors_sidecar(const std::string& path);
+    std::string sidecar_metadata() const;
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
      * tensors and config.json keys under `draft.`. */

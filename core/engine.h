@@ -86,6 +86,8 @@ public:
     /* Steps 1..6. Returns negative after printing what failed and why; missing kernels are
      * reported as a full list. */
     int start();
+    bool has_loop_adapter() const { return loop_ckpt_ != nullptr; }
+    uint64_t loop_salt() const { return loop_salt_; }
 
     /* Step 7. Blocks until the server is asked to stop. A device fault is not recoverable
      * in-process, so it exits non-zero rather than serving from a wedged queue (spec §17).
@@ -444,6 +446,10 @@ private:
     std::unique_ptr<RadFile> file_;
     std::unique_ptr<Checkpoint> ckpt_;
     std::unique_ptr<CheckpointSources> ckpt_src_;
+    std::unique_ptr<Checkpoint> loop_ckpt_;
+    std::unique_ptr<CheckpointSources> loop_src_;
+    uint64_t loop_salt_ = 0;
+    int open_loop_sidecar();
     /* --weight-sidecar FILE: a second, small container
      * (written by rad-sidecar) whose entries replace the container's entries of the same name and
      * logical shape in another encoding: declare sees the sidecar's encoding, the load reads its

@@ -1534,6 +1534,32 @@ std::vector<Case> build_cases() {
                         HI("block", 2) });
     add("token_map", { HI("M", 9), HI("n_vocab", 50) });
 
+    /* ---- loop v3 */
+    add("loop_v3_entry_a_sum", { HI("M", 5), HI("N", 8), HI("K", 16), HS("dtype", "bf16") });
+    for (int match : { 0, 1 })
+        add("loop_v3_entry_prep", { HI("M", 5), HI("hc", 2), HI("d", 8), HF("eps", 1e-6),
+                                    HI("rms_match_ns", match), HS("dtype", "bf16") });
+    add("loop_v3_grouped_rmsnorm", { HI("M", 5), HI("hc", 2), HI("d", 8), HF("eps", 1e-6),
+                                     HS("dtype", "bf16") });
+    add("loop_v3_lora_a2", { HI("M", 5), HI("N0", 8), HI("N1", 12), HI("K", 16),
+                             HS("dtype", "bf16") });
+    add("loop_v3_lora_a3", { HI("M", 5), HI("N0", 8), HI("N1", 12), HI("N2", 6), HI("K", 16),
+                             HS("dtype", "bf16") });
+    add("loop_v3_lora_ab_add", { HI("M", 5), HI("N", 8), HI("K", 16), HS("dtype", "bf16") });
+    add("loop_v3_lora_b2_add", { HI("M", 5), HI("N0", 8), HI("N1", 12), HI("K", 16),
+                                 HS("dtype", "bf16") });
+    add("loop_v3_lora_b3_add", { HI("M", 5), HI("N0", 8), HI("N1", 12), HI("N2", 6), HI("K", 16),
+                                 HS("dtype", "bf16") });
+    add("loop_v3_lora_b_add", { HI("M", 5), HI("N", 8), HI("K", 16), HS("dtype", "bf16") });
+    add("loop_v3_mixer_apply", { HI("M", 5), HI("N", 8), HI("K", 16), HS("dtype", "bf16") });
+    add("router_gemm_lora_topk_scatter", { HI("M", 5), HI("K", 16), HI("n_expert", 8),
+                                           HI("top_k", 2), HI("norm", 1), HI("R", 4),
+                                           HS("dtype", "bf16") });
+    add("router_gemm_lora_topk_scatter", { HI("M", 5), HI("K", 16), HI("n_expert", 8),
+                                           HI("n_local", 4), HI("top_k", 2), HI("norm", 0),
+                                           HI("expert_base", 2), HI("R", 4),
+                                           HS("dtype", "bf16") });
+
     /* The row-form names: every case of the base op again under the name. */
     {
         const char* const forms[][2] = { { "rmsnorm", "rmsnorm_rows" }, { "rope", "rope_rows" } };

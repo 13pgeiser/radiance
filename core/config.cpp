@@ -1603,6 +1603,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 "a second container whose entries replace the model container's\n"
                 "of the same name and logical shape, in another encoding\n"
                 "(rad-sidecar writes one). Empty (default): none", &Config::weight_sidecar, "none"),
+        opt_str("--loop-adapter", "FILE",
+                "safetensors loop adapter. Empty (default): none", &Config::loop_adapter, "none"),
         opt_str("--expert-profile", "FILE",
                 "rank the expert plane by this radiance-expert-stats JSON's `decode`\n"
                 "                                    counts instead of the container's activation profile, which is\n"

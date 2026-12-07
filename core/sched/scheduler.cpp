@@ -635,6 +635,8 @@ void Scheduler::wake() {
 
 int Scheduler::add_locked(std::unique_ptr<Request> r) {
     if (!r) return RAD_E_INVAL;
+    if (r->loop_passes == 0) r->loop_passes = 1;
+    if (r->loop_passes != 1 && r->loop_passes != 2) return RAD_E_INVAL;
     if (r->prompt.empty()) return RAD_E_INVAL;
     if (by_id_.count(r->id)) return RAD_E_DUPLICATE;
     /* An embedding input runs in one step or not at all (Request::embed); one longer than a step
@@ -2809,6 +2811,35 @@ const RadBatch* Scheduler::step(int* status) {
         if (!lone) budget = geo_.shared_tok;
     }
 
+    const auto norm_lp = [](int32_t v) -> int32_t { return v > 1 ? 2 : 1; };
+    bool has_lp1 = false, has_lp2 = false;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (s.exporting) continue;
+        if (norm_lp(s.req->loop_passes) == 1) has_lp1 = true;
+        else has_lp2 = true;
+    }
+    bool wait_lp1 = false, wait_lp2 = false;
+    if ((int64_t)running_.size() < admit_cap && !free_cards_.empty() && !hold_prefill) {
+        for (int32_t slot : waiting_) {
+            SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req || (s.req->media && !media_ready(s))) continue;
+            if (norm_lp(s.req->loop_passes) == 1) wait_lp1 = true;
+            else wait_lp2 = true;
+        }
+    }
+    const bool avail_lp1 = has_lp1 || wait_lp1;
+    const bool avail_lp2 = has_lp2 || wait_lp2;
+    int32_t step_lp = 0;
+    if (span_slot >= 0) step_lp = norm_lp(reqs_[(size_t)span_slot]->req->loop_passes);
+    else if (avail_lp1 && avail_lp2) step_lp = last_loop_passes_ == 1 ? 2 : 1;
+    else if (has_lp1) step_lp = 1;
+    else if (has_lp2) step_lp = 2;
+    int64_t matching_waiters = 0;
+    for (int32_t slot : waiting_)
+        if (step_lp == 0 || norm_lp(reqs_[(size_t)slot]->req->loop_passes) == step_lp)
+            ++matching_waiters;
+
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its
      * decode rows and the chunked path over its prefill rows, so a verifying row rolls back as in
      * a pure decode step. Run through the chunked path (which has no num_accepted operand), its
@@ -2830,6 +2861,8 @@ const RadBatch* Scheduler::step(int* status) {
         for (int32_t slot : running_) {
             /* Those a spanned step leaves out take no share of it. */
             if (span_slot >= 0 && slot != span_slot) continue;
+            if (reqs_[(size_t)slot]->exporting ||
+                (step_lp > 0 && norm_lp(reqs_[(size_t)slot]->req->loop_passes) != step_lp)) continue;
             const Request& rr = *reqs_[(size_t)slot]->req;
             const int64_t tg = reqs_[(size_t)slot]->seq_len();
             const bool pf = (rr.n_computed < (int64_t)rr.prompt.size()) || (rr.n_computed + 1 < tg);
@@ -2839,8 +2872,8 @@ const RadBatch* Scheduler::step(int* status) {
     const int64_t admit_room = std::min<int64_t>(
         (int64_t)free_cards_.size(), std::max<int64_t>(0, admit_cap - (int64_t)running_.size()));
     const int64_t mixed_target_waits = mixed_target_active_
-        ? std::min<int64_t>((int64_t)waiting_.size(), admit_room) : 0;
-    const bool admit_waits = share_step && !waiting_.empty() && !free_cards_.empty() &&
+        ? std::min<int64_t>(matching_waiters, admit_room) : 0;
+    const bool admit_waits = share_step && matching_waiters > 0 && !free_cards_.empty() &&
                              (int64_t)running_.size() < admit_cap;
     /* The first prefill chunk held back this step (its index in plan_.e before the sort) and what
      * it would have taken: whatever the work it made room for did not use goes back to it. */
@@ -2874,6 +2907,7 @@ const RadBatch* Scheduler::step(int* status) {
         Request& r = *s.req;
         /* Its prompt is computed and the engine is copying it out: no row until that ends. */
         if (s.exporting) { ++i; continue; }
+        if (norm_lp(r.loop_passes) != step_lp) { ++i; continue; }
 
         const int64_t target = s.seq_len();
         const bool prefill = (r.n_computed < (int64_t)r.prompt.size()) ||
@@ -3141,6 +3175,7 @@ const RadBatch* Scheduler::step(int* status) {
             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
+            if (step_lp != 0 && norm_lp(s.req->loop_passes) != step_lp) { ++at; continue; }
             /* Generation reserves one position after the prompt. An embedding consumes just
              * the prompt, so its exact context boundary fits without a generation slot.
              * close_request removes a refused input from waiting_, so `at` names the next one. */
@@ -3156,11 +3191,16 @@ const RadBatch* Scheduler::step(int* status) {
             /* Media first: a request whose items are not encoded keeps its place and the next is
              * asked; the engine encodes before the next step (encodes_pending). */
             if (s.req->media && !media_ready(s)) { ++at; continue; }
+            const int32_t admit_lp = step_lp ? step_lp : norm_lp(s.req->loop_passes);
+            int64_t later_matching = 0;
+            for (size_t j = at + 1; j < waiting_.size(); ++j)
+                if (norm_lp(reqs_[(size_t)waiting_[j]]->req->loop_passes) == admit_lp)
+                    ++later_matching;
             /* Leave one share for the next queued request when there is one and a slot for it
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
             const int64_t areserve =
-                share_step && !s.req->embed && at + 1 < waiting_.size() &&
+                share_step && !s.req->embed && later_matching > 0 &&
                 (int64_t)running_.size() + 1 < admit_cap &&
                 (int64_t)plan_.e.size() + 1 < admit_cap && free_cards_.size() > 1
                     ? share_tok : 0;
@@ -3170,7 +3210,7 @@ const RadBatch* Scheduler::step(int* status) {
             admission_reclaim_pending_ = false;
             const int64_t mixed_target_shares = mixed_target_active_
                 ? std::min<int64_t>(
-                    (int64_t)waiting_.size() - (int64_t)at - 1,
+                    later_matching,
                     std::min<int64_t>(
                         admit_cap - (int64_t)plan_.e.size() - 1,
                         (int64_t)free_cards_.size() - 1))
@@ -3282,6 +3322,7 @@ const RadBatch* Scheduler::step(int* status) {
                 reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
             s.entry = (int32_t)plan_.e.size();
             plan_.e.push_back(e);
+            if (step_lp == 0) step_lp = norm_lp(r.loop_passes);
             plan_.n_tok += s.sched_tokens;
             if (mixed_target_active_) {
                 mixed_target_prefill_planned_ += s.sched_tokens;
@@ -3336,7 +3377,13 @@ const RadBatch* Scheduler::step(int* status) {
         if (e.n_tokens < capped_full) ++m_.prefill_chunks_capped;
     }
 
-    if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; return nullptr; }
+    plan_.loop_passes = step_lp > 0 ? step_lp : 1;
+    if (plan_.e.empty()) {
+        interleave_left_ = 0; held_prefill_ = 0;
+        if ((step_lp == 1 && avail_lp2) || (step_lp == 2 && avail_lp1)) last_loop_passes_ = step_lp;
+        return nullptr;
+    }
+    last_loop_passes_ = plan_.loop_passes;
 
     /* Decode rows first, so each half is contiguous. The running loop walks `running_` in
      * priority order, interleaving the two kinds; sorted, a block can issue the recurrent path
@@ -3635,6 +3682,10 @@ const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
     /* An admission is a decision about the pool and the queue that the full step makes. */
     if (!waiting_.empty()) return nullptr;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.exporting && s.req && s.req->loop_passes != plan_.loop_passes) return nullptr;
+    }
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
      * behind decode steps issued ahead. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
@@ -3659,6 +3710,7 @@ const RadBatch* Scheduler::step_next_locked() {
     }
 
     plan_next_.reset();
+    plan_next_.loop_passes = plan_.loop_passes;
     plan_next_.spec_is_tree = tree_;
     for (const StepEntry& e : plan_.e) {
         if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
