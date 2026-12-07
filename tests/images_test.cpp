@@ -120,6 +120,19 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     CHECK(!json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"].value("image_transparent", true));
     CHECK(!caps.value("grammar", true));
     CHECK(!caps.value("video", true));
+    CHECK(!caps.value("loras", true));
+}
+
+/* A generator started with adapters says so on its card. */
+TEST(an_image_model_with_adapters_states_loras_on_its_card) {
+    FakeImageGen image;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.images = &image;
+        o.image_model = true;
+        o.gen_lora_acquire = [](const auto&, int32_t*, std::shared_ptr<void>*, std::string*,
+                                std::string*) { return RAD_OK; };
+    }});
+    CHECK(json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("loras", false));
 }
 
 /* ================================================================== the request handed over */

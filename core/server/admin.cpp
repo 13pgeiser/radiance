@@ -414,6 +414,8 @@ json Server::capabilities() const {
     caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
     caps["logprobs"]  = opt_.supports_logprobs;
+    /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
+    caps["loras"]     = opt_.gen_lora_acquire != nullptr;
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     if (deps_.images) {
