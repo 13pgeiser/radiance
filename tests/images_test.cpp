@@ -107,6 +107,9 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
     CHECK(caps.value("image_generation", false));
     CHECK(caps.value("image_edit", false));
+    CHECK(caps.value("image_transparent", false));
+    s.img.inf.pixel_channels = 3;
+    CHECK(!json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"].value("image_transparent", true));
     CHECK(!caps.value("grammar", true));
     CHECK(!caps.value("video", true));
 }
