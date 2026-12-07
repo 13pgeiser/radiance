@@ -56,6 +56,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -159,6 +160,10 @@ __global__ __launch_bounds__(kCrThr) void gdn_conv_recurrent_kernel(
     const int bos  = *(const int32_t*)(cu + n);
     const int qlen = *(const int32_t*)(cu + n + 1) - bos;
     if (qlen <= 0) return;
+    /* The launcher bounds every run by the band's ceiling, which is what sWin and sCV are staged
+     * for; a `cu` that says otherwise is a caller past it, and staging that run would walk out of
+     * LDS. Nothing is written for the sequence rather than corrupting a neighbour's window. */
+    if (qlen > kCrTMax) return;
 
     /* The convolution's window: num_accepted - 1 is the token the last accepted one left. A
      * sequence with no slot (`conv_idx` negative) has no history to advance, and the recurrent
@@ -473,7 +478,14 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
         return R2D_NO(RAD_E_UNSUPPORTED);
     if (r2d_geti_or(a, "conv_width", kCrW) != kCrW) return R2D_NO(RAD_E_UNSUPPORTED);
 
-    /* The step's height: the fused window and the convolution are staged in LDS per token. */
+    /* The step's height. `q_len` is the BAND's ceiling, not this call's token count: a decode step
+     * inside a `q_len` 1..8 band carries one row per sequence, so the scheduler issues the op at
+     * q_len 1 while the resolved geometry -- and the buffers, which are sized for the band -- still
+     * say 8. What the step really is, the operands say: `o`'s rows are its tokens in all and `cu`
+     * its runs, so no run can be taller than T - (n_seq - 1). Only extents that must merely be big
+     * enough are measured against that bound; the ceiling stays where it belongs, as the LDS
+     * budget's bound (the window and the convolution are staged per token), because a band is a
+     * promise about every call inside it. */
     const long long q_len = r2d_geti_or(a, "q_len", 0);
     if (q_len <= 0 || q_len > kCrTMax) return R2D_NO(RAD_E_UNSUPPORTED);
 
@@ -483,6 +495,16 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
     const long long Hv = O->shape[1];
     if (T <= 0 || Hv <= 0 || r2d_row_pitch(O) < 0) return R2D_NO(RAD_E_SHAPE);
     const long long o_ts = O->stride[0], o_hs = O->stride[1];
+
+    /* The sequences come from `cu` alone, as on gdn_conv_update, which reads the same tensor on the
+     * same step. Read here because `cu` is also what says how tall the step is. */
+    if (CU->dtype != RAD_I32 || CU->rank < 1 || CU->stride[CU->rank - 1] != 1 ||
+        CU->shape[CU->rank - 1] < 2)
+        return R2D_NO(RAD_E_SHAPE);
+    const long long n_seq = CU->shape[CU->rank - 1] - 1;
+    if (n_seq > T) return R2D_NO(RAD_E_SHAPE);
+    const long long hmax = std::min<long long>(q_len, T - (n_seq - 1));
+    if (hmax > kCrTMax) return R2D_NO(RAD_E_UNSUPPORTED);
 
     /* Head geometry from `o` ([tokens, Hv, head_v]) and `x` ([q | k | v] columns, 2 Hg head_k +
      * Hv head_v wide), the two tensors that state it. */
@@ -517,11 +539,12 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
     if (CST->dtype != RAD_BF16) return R2D_NO(RAD_E_DTYPE);
     if (CST->rank != 3 || CST->stride[2] != 1) return R2D_NO(RAD_E_STRIDE);
     if (CST->shape[1] != conv_dim) return R2D_NO(RAD_E_SHAPE);
-    /* Deep enough for both ends of the rolling window: the write leaves token q_len - 1 at
-     * q_len + conv_width - 3, and the next step's read starts at most q_len - 1 entries in (a
-     * num_accepted of q_len). A shorter cache is a caller bug, not something to clamp. */
+    /* Deep enough for both ends of the rolling window: the write leaves the run's last token at
+     * h + conv_width - 3 for a run of h, and the next step's read starts at most h - 1 entries in
+     * (a num_accepted of h). Measured against this step's height, so a cache sized for the band
+     * serves a one-row decode. A shorter cache is a caller bug, not something to clamp. */
     const long long cs_len = CST->shape[2];
-    if (cs_len < q_len + kCrW - 2) return R2D_NO(RAD_E_SHAPE);
+    if (cs_len < hmax + kCrW - 2) return R2D_NO(RAD_E_SHAPE);
     if (CID->dtype != RAD_I32 || CID->rank < 1 || CID->stride[CID->rank - 1] != 1)
         return R2D_NO(RAD_E_DTYPE);
 
@@ -566,12 +589,6 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
     const long long dt_s = DT->stride[DT->rank - 1];
     const long long nw_s = NW->stride[NW->rank - 1];
 
-    /* The sequences come from `cu` alone, as on gdn_conv_update, which reads the same tensor on the
-     * same step. */
-    if (CU->dtype != RAD_I32 || CU->rank < 1 || CU->stride[CU->rank - 1] != 1 ||
-        CU->shape[CU->rank - 1] < 2)
-        return R2D_NO(RAD_E_SHAPE);
-    const long long n_seq = CU->shape[CU->rank - 1] - 1;
     if ((long long)r2d_numel(CID) < n_seq) return R2D_NO(RAD_E_SHAPE);
     if (NA && (NA->dtype != RAD_I32 || r2d_numel(NA) < n_seq)) return R2D_NO(RAD_E_SHAPE);
     if (had == 2 && n_seq * (Hv / 2) > kCrPairCap) return R2D_NO(RAD_E_UNSUPPORTED);
@@ -591,6 +608,9 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
     sidx_p = SI->rank >= 2 ? SI->stride[SI->rank - 2] : 1;
     if (SI->rank >= 2 && SI->shape[SI->rank - 2] < n_seq) return R2D_NO(RAD_E_SHAPE);
     if (SI->rank < 2 && n_seq > 1) return R2D_NO(RAD_E_SHAPE);
+    /* One entry a row of a run: a table shorter than the tallest run would give two rows the same
+     * state slot and one of them would be lost. */
+    if (sw < hmax) return R2D_NO(RAD_E_SHAPE);
 
     /* The epilogue's two outputs: one scale a (token, value head) for `group` 128, one a pair for
      * 256, and the codes laid out as [tokens, n_head_v * head_v]. */
