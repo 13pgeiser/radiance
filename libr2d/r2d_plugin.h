@@ -44,6 +44,10 @@ int r2d_rad_moe_scatter(const RadArgs*, RadStream);
 int64_t r2d_rad_moe_scatter_scratch(const RadArgs*);
 int r2d_shape_moe_scatter(const RadParam*, int, int, RadOpdDesc*);
 
+/* --- the router, its top-k and its sort as one op (r2d_router.hip) --- */
+int r2d_rad_router_gemm_topk_scatter(const RadArgs*, RadStream);
+int r2d_shape_router_gemm_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
+
 /* --- lm head (r2d_logits.hip, r2d_logits_i8.hip, r2d_layout_i8.cpp) --- */
 int r2d_rad_logits_gemm(const RadArgs*, RadStream);
 int r2d_shape_logits_gemm(const RadParam*, int, int, RadOpdDesc*);

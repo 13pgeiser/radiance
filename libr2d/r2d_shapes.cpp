@@ -203,6 +203,25 @@ int r2d_shape_moe_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     R2D_PICK(list);
 }
 
+/* router_gemm_topk_scatter's: the router's [n_expert, K] weight, the shared arm's [1, K] one and
+ * its [M, 1] output in the slots the schema gives them, then the router's [M, n_expert] logits and
+ * the pair's five outputs, with the sort's three sized by THIS RANK'S SLICE (`n_local`, absent
+ * meaning the slice is the router) -- exactly libref's list, so one fixture covers every library's
+ * row. The gate is always described: the operand count is what says whether a call hands one, and
+ * a case recorded from this list has ten operands, the counted form. */
+int r2d_shape_router_gemm_topk_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M  = gi(p, n_p, "M", 0), K = gi(p, n_p, "K", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0), k = gi(p, n_p, "top_k", 0);
+    const int64_t nl = gi(p, n_p, "n_local", ne);
+    if (M <= 0 || K <= 0 || ne <= 0 || k <= 0 || nl <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, K), opd(D, ne, K), opd(D, 1, K), opd(D, M, ne),
+                                opd((uint32_t)RAD_I32, M, k), opd(D, M, k),
+                                opd((uint32_t)RAD_I32, M * k), opd((uint32_t)RAD_I32, nl + 1),
+                                opd((uint32_t)RAD_I32, nl), opd(D, M, 1) };
+    R2D_PICK(list);
+}
+
 /* moe_gather's: one row of `y_expert` a sorted slot, one row of route weights a token (top_k
  * entries of it), the flattened slot table, the shared pair and the output. `sorted_tok` is a
  * reading of a permutation -- a repeat would let two rows claim one (token, slot) -- so it is drawn
@@ -220,8 +239,7 @@ int r2d_shape_moe_gather(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 /* logits_gemm's: the activation rows, the head, f32 logits. The head is described at its logical
  * shape at the activation dtype -- what a container's int8 head decodes to -- which is what libref
  * describes too, so both rows of the op share one description and one fixture covers the op
- * whichever head it was recorded from. */
-int r2d_shape_logits_gemm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+ * whichever head it was recorded from. */int r2d_shape_logits_gemm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
     const int64_t ne = gi(p, n_p, "n_embd", 0);

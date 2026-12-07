@@ -133,6 +133,26 @@ static const RadConstraint cMoeScatter[] = {
     C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
 };
 
+/* The router fused with its top-k and the sort: the router's GEMM, the shared arm's one-column gate
+ * when its weight and output are handed, then the selection and the sort. The bounds are what the
+ * kernel is built for, not a taste:
+ *   - M <= 64, the four 16-row groups the launch sizes its accumulators from; above it the
+ *     architecture issues the router's gemm_nt and router_topk_scatter separately, which is also
+ *     how a prefill chunk past the sort's single workgroup gets its own three-pass sort.
+ *   - top_k <= 32, one winner parked on each lane of a wave, and M * top_k <= 2048 slots, which the
+ *     entry point refuses above: every slot is ranked in one workgroup, since a selection's slots
+ *     cannot be tiled apart from the selection that produced them. Together with the bounds above
+ *     the product cannot exceed it.
+ *   - n_expert <= 512: a lane holds ceil(n_expert / 32) logits in registers and the sort keeps
+ *     n_expert + 1 counters in LDS (r2d_moe_sort.h), the same ceiling the row above states.
+ * K, `n_local`, `expert_base` and `protect` are open: a K tail is staged as zeros, the slice is a
+ * count below the router's own, and a list of up to eight protected experts sorts last. */
+static const RadConstraint cRouterGemmTopkScatter[] = {
+    C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_LE("M", 64), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+};
+
 /* The gated delta net's chunked prefill, at the geometry Qwen3.5's linear layers declare. */
 static const RadConstraint cGdnKkt[]  = { C_EQ("head_k", 128), C_EQ("chunk", 64) };
 static const RadConstraint cGdnScan[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
@@ -410,6 +430,25 @@ static const RadKernelInfo kKernels[] = {
                    R2D_PRIO, cMoeScatter,
                    r2d_rad_moe_scatter, r2d_rad_moe_scatter_scratch, nullptr, nullptr,
                    r2d_shape_moe_scatter),
+
+    /* The router as one op. Its logits are the bits gemm_nt writes -- one lane a weight row,
+     * ascending k, one rounding an add -- because everything downstream of them is a decision, and
+     * its selection and sort are the same device code as the pair's: the sort is the row above's,
+     * shared through r2d_moe_sort.h. Where it differs is the geometry the router itself wants: a
+     * lane a weight row with the token rows in registers, and the shared arm's gate (one output
+     * column) the other way round, a lane a token. */
+    ROW_DEV_NOTUNE("r2d_router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
+                   "RDNA2 wave32 router as one op: the router's bf16 GEMM streaming the weight "
+                   "once per lane over ascending k, the shared expert's one-column gate, then the "
+                   "softmax top-k and the stable counting sort in one workgroup",
+                   "dtype=bf16, M <= 64 (four 16-row groups), n_expert <= 512, top_k <= 32 and "
+                   "M * top_k <= 2048, any K and slice; gate_b/gate together or not at all",
+                   "bf16 a and router weight, optional bf16 gate weight -> bf16 logits, i32 "
+                   "expert_ids, bf16 expert_w, i32 sorted_tok, expert_offset, expert_count, "
+                   "optional bf16 gate; libref's logits bits and ids, its weights to an ulp",
+                   R2D_PRIO, cRouterGemmTopkScatter,
+                   r2d_rad_router_gemm_topk_scatter, nullptr, nullptr, nullptr,
+                   r2d_shape_router_gemm_topk_scatter),
 
     ROW_DEV_NOTUNE("r2d_logits_gemm_bf16", "logits_gemm", "head",
                    "RDNA2 wave32 lm head: one wave a vocabulary row, the head's bytes read once, "

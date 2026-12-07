@@ -5,25 +5,23 @@
  *   sorted_tok, from the live slot count to M * top_k, holds -1 for the slots whose expert this
  *   call does not own.
  *
- * What the op demands beyond the counts is an ORDER: inside one expert's run the rows come in the
- * pair order, so a grouped GEMM reads the same rows in the same places on every launch, and the
- * integers have to be libref's exactly rather than approximately. An atomic that reserved a row as
- * slots arrived would decide that order by arrival. So no atomic here decides a place: the
- * histogram's atomics only count, and the placement atomics only group slots into their expert's
- * run. A slot's row is then recomputed from the slot indices themselves -- how many of that
- * expert's slots have a lower index -- which is a pure function of `expert_ids`.
+ * The sort itself is r2d_moe_sort.h's: router_gemm_topk_scatter ends in the same counting sort over
+ * the slots its selection produced, so the algorithm -- and the rule that no atomic decides a
+ * place -- lives in one header both rows include rather than in two copies that could drift. What
+ * is here is the shape: this row's slot list is `expert_ids`, read three times, and the arms below.
  *
  * Two arms, split on the slot count T = M * top_k, which the geometry fixes (no parameter picks
  * an arm, so nothing about the op's cost hinges on a hidden bound):
  *
  *   T <= 2048, one launch. One workgroup sorts the lot in LDS: the run list (2048 i32, 8 KiB), the
  *   histogram, the offsets and the write cursors (3 x 513 i32, 6 KiB) -- 14 KiB of the CU's 64, so
- *   the arm leaves room for whatever else the CU is running. Its critical path is a barrier chain
- *   on one CU, not work spread over 40, so what it costs is the per-slot work: one LDS atomic, one
- *   run write, and a scan of the expert's run, which a router bounds by M since a row picks an
- *   expert at most once. The arm below pays two more dispatch floors for the grid's parallelism, so
- *   the split is where one CU's serial work stops being the cheaper side of that trade; every
- *   decode step is far below it (M = 1 at top_k 8 is T = 8).
+ *   the arm leaves room for whatever else the CU is running, which is r2d_moe_sort.h's SortTables
+ *   and nothing else. Its critical path is a barrier chain on one CU, not work spread over 40, so
+ *   what it costs is the per-slot work: one LDS atomic, one run write, and a scan of the expert's
+ *   run, which a router bounds by M since a row picks an expert at most once. The arm below pays two
+ *   more dispatch floors for the grid's parallelism, so the split is where one CU's serial work
+ *   stops being the cheaper side of that trade; every decode step is far below it (M = 1 at top_k 8
+ *   is T = 8).
  *
  *   T > 2048, three launches over kTile = 256-slot tiles. Two things bound the arm above: the run
  *   list is 4 bytes a slot, so the CU's 64 KiB of LDS holds 16384 slots and nothing else, and the
@@ -35,28 +33,22 @@
  *   earlier slots of that expert, found by scanning the tile's places in LDS. The recorded model's
  *   largest geometry is M = 512 at top_k 8: T = 4096, 16 tiles, 16 slots an expert.
  *
- * `protect`, the optional comma list of local experts a layer serves with a second grouped GEMM:
- * they sort after all the others, in the listed order, so one GEMM reads [0, n - p) of the offsets
- * and the other the rest. An expert's place in the sort is therefore its local index minus the
- * protected experts below it, or n - p + its index in the list; eight are accepted, the ceiling
- * of the LDS tables this unit keeps. Everything downstream here works in those places, which are
- * the indices the offsets, the counts and the weight tables use.
+ * Both arms work in the PLACES r2d_moe_sort.h defines -- a local expert's index once the protected
+ * experts are moved last -- because that is what the offsets, the counts and the weight tables
+ * downstream are indexed by. Each arm turns `expert_ids` into them itself, with the header's
+ * local_expert and place_of, so nothing here reads a place it did not compute.
  */
 #include "r2d_args.h"
 #include "r2d_common.h"
+#include "r2d_moe_sort.h"
 #include "r2d_plugin.h"
 
 namespace {
 
-/* The slice ceiling, and the row's: n_expert + 1 counts, n_expert cursors and a 32-expert step of
- * the prefix are what the sort keeps per expert, so 512 is 6 KiB of LDS and covers every routed
- * model this library is asked for (Qwen3.6's 256, Flash-Next's 512). */
-constexpr int kMaxExpert  = 512;
-constexpr int kMaxProtect = 8;
+using namespace r2d_sort;
 
-/* The one-workgroup arm: slots it sorts, and its workgroup. Eight waves is what a single CU runs
- * in one go here; more would only lengthen the barrier chain. */
-constexpr int kSmallSlots   = 2048;
+/* The one-workgroup arm's workgroup: eight waves is what a single CU runs in one go here; more
+ * would only lengthen the barrier chain. Its slot count is r2d_moe_sort.h's kSmallSlots. */
 constexpr int kSmallThreads = 256;
 
 /* The tiled arm: slots a block owns, and how many tiles' columns the scan loads at once (one at a
@@ -64,117 +56,19 @@ constexpr int kSmallThreads = 256;
 constexpr int kTile      = 256;
 constexpr int kScanBatch = 8;
 
-/* Protected experts, as the kernel takes them: the count and the local indices, ascending. */
-struct Protect {
-    int32_t n;
-    int32_t e[kMaxProtect];
-};
-
-/* A slot's local expert, or -1 for a slot the routing sent to another rank's slice. Unsigned
- * subtraction, so an id below the slice lands well above n_expert instead of overflowing: the
- * reference subtracts in 64 bits and calls the same ids dropped. */
-__device__ __forceinline__ int32_t local_expert(int32_t id, int32_t base, int32_t n_expert) {
-    const uint32_t d = (uint32_t)id - (uint32_t)base;
-    return d < (uint32_t)n_expert ? (int32_t)d : -1;
-}
-
-/* Local expert `e`'s place in the sort. */
-__device__ __forceinline__ int32_t place_of(int32_t e, int32_t n_expert, const Protect& p) {
-    int32_t below = 0;
-    for (int32_t j = 0; j < p.n; ++j) {
-        if (p.e[j] == e) return n_expert - p.n + j;
-        below += (p.e[j] < e);
-    }
-    return e - below;
-}
-
-/* Inclusive prefix over a wave32's lanes. RDNA2 has no cross-lane add and its DPP row shifts stay
- * inside 16-lane rows (r2d_common.h), so the five shfl_up steps are the scan; the lanes a step
- * shifts in from outside the wave keep their own value, hence the guard. */
-__device__ __forceinline__ int32_t wave_incl_scan(int32_t x, int32_t lane) {
-#pragma unroll
-    for (int32_t d = 1; d < kWave; d <<= 1) {
-        const int32_t y = (int32_t)__shfl_up(x, (unsigned)d, kWave);
-        if (lane >= d) x += y;
-    }
-    return x;
-}
-
 /* ================================================================== one workgroup, one launch */
-
-struct SmallLds {
-    int32_t run[kSmallSlots];      /* the slots grouped by expert, one run each */
-    int32_t cnt[kMaxExpert];       /* the histogram, then the count each expert keeps */
-    int32_t off[kMaxExpert + 1];   /* the exclusive prefix over the places; [n_expert] live slots */
-    int32_t cur[kMaxExpert];       /* the placement cursors: off's copy, advanced by the atomics */
-};
 
 __global__ __launch_bounds__(kSmallThreads) void scatter_small_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, int32_t T, int32_t n_expert, int32_t base, Protect prot) {
-    __shared__ SmallLds l;
-    const int32_t tid = (int32_t)threadIdx.x, lane = tid % kWave, wave = tid / kWave;
-
-    for (int32_t e = tid; e < n_expert; e += kSmallThreads) l.cnt[e] = 0;
-    __syncthreads();
-    for (int32_t i = tid; i < T; i += kSmallThreads) {
+    __shared__ SortTables<kSmallSlots> l;
+    /* A slot's place, read where the sort needs it: the same pure function of `expert_ids` the
+     * tiled arm below computes in its own kernels. */
+    auto slot = [&](int32_t i) -> int32_t {
         const int32_t e = local_expert(ids[i], base, n_expert);
-        if (e >= 0) atomicAdd(&l.cnt[place_of(e, n_expert, prot)], 1);
-    }
-    __syncthreads();
-
-    /* The offsets, one wave over 32 places a step with the running total carried between steps.
-     * The same pass leaves each expert's count and its cursor behind and writes the two tables out;
-     * none of the four depends on the order the histogram's atomics ran in. */
-    if (wave == 0) {
-        int32_t carry = 0;
-        for (int32_t b = 0; b < n_expert; b += kWave) {
-            const int32_t e = b + lane;
-            const int32_t v = (e < n_expert) ? l.cnt[e] : 0;
-            const int32_t x = wave_incl_scan(v, lane);
-            const int32_t o = carry + x - v;                   /* inclusive -> exclusive */
-            if (e < n_expert) {
-                l.off[e] = o;
-                l.cur[e] = o;
-                off[e]   = o;
-                cnt[e]   = v;
-            }
-            carry += __shfl(x, kWave - 1, kWave);               /* this step's total */
-        }
-        if (lane == 0) {
-            l.off[n_expert] = carry;
-            off[n_expert]   = carry;
-        }
-    }
-    __syncthreads();
-
-    /* Group: each slot takes whichever row of its expert's run the cursor hands out. */
-    for (int32_t i = tid; i < T; i += kSmallThreads) {
-        const int32_t e = local_expert(ids[i], base, n_expert);
-        if (e < 0) continue;
-        const int32_t at = atomicAdd(&l.cur[place_of(e, n_expert, prot)], 1);
-        l.run[at] = i;
-    }
-    __syncthreads();
-
-    /* The tail -- positions from the live count to T -- is what no slot of this slice claimed, and
-     * it holds -1. A slot's index and its row are different index spaces: under expert parallelism
-     * half the routing is dropped while the live slots keep indices running past the live count, so
-     * neither of the two loops below may be guarded by the other's bound. */
-    const int32_t live = l.off[n_expert];
-    for (int32_t i = live + tid; i < T; i += kSmallThreads) sorted[i] = -1;
-
-    /* Order: a slot's row is its expert's offset plus the number of that run's slots with a lower
-     * index, so the run is in pair order whatever order the atomics grouped it in. */
-    for (int32_t i = tid; i < T; i += kSmallThreads) {
-        const int32_t e = local_expert(ids[i], base, n_expert);
-        if (e < 0) continue;
-        const int32_t p = place_of(e, n_expert, prot);
-        const int32_t o = l.off[p], n = l.cnt[p];
-        int32_t rank = 0;
-        for (int32_t k = 0; k < n; ++k) rank += (l.run[o + k] < i);
-        sorted[o + rank] = i;
-    }
+        return e < 0 ? -1 : place_of(e, n_expert, prot);
+    };
+    scatter_small_sort<kSmallSlots, kSmallThreads>(sorted, off, cnt, T, n_expert, l, slot);
 }
 
 /* ================================================================== tiles, three launches */
@@ -291,29 +185,6 @@ int scatter_dims(const RadArgs* a, long long* T, long long* n_expert) {
     /* Slots and tile bases are i32 in the kernels, and a tile overruns the last slot by kTile - 1:
      * an extent past this is a geometry the op cannot express, not one this library declines. */
     if (*T > 0x7fffffffLL - kTile) return R2D_NO(RAD_E_SHAPE);
-    return RAD_OK;
-}
-
-/* `protect`: a comma list of local expert indices, strictly ascending inside the slice, at most
- * kMaxProtect of them. Absent or empty is none. A list this cannot serve is refused rather than
- * sorted wrong: libref accepts a longer one, and serving it would mean widening the eight-entry
- * struct every kernel here carries, not a caller's option. */
-int protect_of(const RadArgs* a, long long n_expert, Protect* p) {
-    *p = Protect{};
-    const char* s = r2d_gets(a, "protect");
-    if (!s) return RAD_OK;
-    long long prev = -1;
-    while (*s) {
-        char* end = nullptr;
-        const long long v = std::strtoll(s, &end, 10);
-        if (end == s || v <= prev || v >= n_expert || p->n >= kMaxProtect)
-            return R2D_NO(RAD_E_SHAPE);
-        p->e[p->n++] = (int32_t)v;
-        prev = v;
-        s = end;
-        if (*s == ',') ++s;
-        else if (*s) return R2D_NO(RAD_E_SHAPE);
-    }
     return RAD_OK;
 }
 
