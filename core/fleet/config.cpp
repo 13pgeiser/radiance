@@ -38,8 +38,9 @@ constexpr int64_t kMaxMib = INT64_MAX / (1 << 20);
 /* Options that configure the process rather than a model. They travel in every engine's flag list
  * while one process holds one listener (§5.1), so each engine reads the same values. */
 const char* const kServerKeys[] = {
-    "host", "port", "api-key", "api-key-env", "allow-host", "trusted-proxy", "http-threads",
-    "read-timeout", "write-timeout", "keep-alive-timeout", "max-body-mib", "retry-after", "no-cors",
+    "host", "port", "api-key", "api-key-env", "dashboard-lite", "allow-host", "trusted-proxy",
+    "http-threads", "read-timeout", "write-timeout", "keep-alive-timeout", "max-body-mib",
+    "retry-after", "no-cors",
     "DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey",
     "live", "radiance-home", "kernels", "download-dir", "proceed-with-incompatible-configuration",
     "debug-accept-reference-kernels",
