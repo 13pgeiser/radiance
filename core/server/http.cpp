@@ -726,6 +726,10 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     const std::string api_key = o.api_key;
     const bool cors = o.cors;
+    /* Dashboard lite: with the switch on and a key set, the gate lets GET /history past the 401
+     * so the route's handler can answer a caller with no key (or a wrong one) with the redacted
+     * "limited" view. It is the one route the key does not gate; every other keeps its 401. */
+    const bool lite_history = o.dashboard_lite && !api_key.empty();
     const std::vector<std::string> trusted = o.trusted_proxies;
     /* The two addresses every bridged request carries: the socket as the kernel saw it, and
      * the caller the vouched chain names. Only the first is ever read for authority. The
@@ -767,7 +771,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     };
 
     /* What a request must pass before its body is read, so a refused one never has it buffered. */
-    auto gate = [api_key, cors, key_ok, who](const httplib::Request& hreq,
+    auto gate = [api_key, cors, key_ok, who, lite_history](const httplib::Request& hreq,
                                              httplib::Response& hres) -> bool {
         if (cors) {
             hres.set_header("Access-Control-Allow-Origin", "*");
@@ -787,7 +791,10 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const bool reads  = m == "GET" || m == "HEAD";
         const bool probe  = p == "/health" || p == "/v1/health" || p == "/" || p == "/dashboard";
         const bool exempt = (reads && (probe || p == "/ping")) || (p == "/ping" && m == "POST");
-        if (!api_key.empty() && !exempt) {
+        /* Dashboard lite: /history alone answers a caller with no key -- or a wrong one -- with
+         * the redacted view its handler builds. The method follows the route's own: reads only. */
+        const bool lite = lite_history && reads && p == "/history";
+        if (!api_key.empty() && !exempt && !lite) {
             if (!key_ok(hreq)) {
                 /* Logged in Server::error_response's format; the gate answers before the router. */
                 RAD_INFO("req refused from %s -> 401 authentication_error: invalid api key",
