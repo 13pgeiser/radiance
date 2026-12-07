@@ -1489,6 +1489,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- buffers. The two classes have different row widths, so they keep their own rows. */
     m.b_x  = decl_b(b, nm.f("x"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     m.b_h  = decl_b(b, nm.f("h"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_qs    = decl_b(b, nm.f("attn_qs"),   g.act_dtype, {g.max_tok, m.cs.q_dim()});
     m.b_ks    = decl_b(b, nm.f("attn_ks"),   g.act_dtype, {g.max_tok, m.cs.kv_dim()});
@@ -1738,7 +1739,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Per-layer control vector, after the layer scalar (and PLE branch if present). */
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
+                                      m.b_proj_on, m.b_x, 1, 0, row_gates));
 
         /* The tap: a row copy of the layer's output (after the scalar, HF's hidden_states[l + 1])
          * into the column slice the tap owns. It is declared here, in the layer it is issued

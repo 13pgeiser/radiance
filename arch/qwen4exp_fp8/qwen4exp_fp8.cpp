@@ -1372,6 +1372,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The control vector's per-token switch, when this deployment found one (HcProject). All zeros
      * is the stock model, so a request that does not ask for the vector is unaffected. */
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
 
     /* ---- the layers.
      *
@@ -1695,9 +1696,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
         }
 
-        /* The control vector's projection for this layer, if the vector steers it. */
+        /* The control vector's projection / CAST v3 steering for this layer. */
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, ctx->cvec,
-                                      proj_on, m.b_h, m.hccfg.hc));
+                                      proj_on, m.b_h, m.hccfg.hc, 0, row_gates));
 
         if (m.calib.records(l)) {
             /* Named by the container's weights, which is how a quantiser asks for a Hessian. */

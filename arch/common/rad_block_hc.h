@@ -482,127 +482,12 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
                                                 scale_groups(g.n_embd)) : RAD_NONE);
 }
 
-/* ================================================================== the control-vector projection
+/* ================================================================== control-vector steering
  *
- * A control vector is one unit direction per layer (a `controlvector` GGUF, core/cvec.h). For a
- * request that takes it, a steered layer's wide stream loses its component along that layer's
- * direction right after the feed-forward's write:
- *
- *     h[s] -= scale * (h[s] . v) * v        for each of the hc streams s
- *
- * This is llama.cpp's `--cvec-mode project`. The dot is per stream, not on the stream mean, as
- * llama.cpp's `mul_mat(v, cur)` over the [n_embd, hc, tokens] view reduces dim 0 alone.
- *
- * The switch is per request: `on` is a derived buffer of one int32 per row
- * (core/sched/derive.cpp, `projection_on_rows`), so a step that mixes a projected conversation
- * with a stock one projects only the rows that asked. The kernel neither reads nor writes a zero
- * row, and a pass with no row on issues nothing (RadBatch::control_vector). `scale` is the norm
- * the file stored for the layer times the package's own scale.
- *
- * One instance per layer; `declare` emits an op only where the vector steers, so a deployment
- * without a vector declares no op and no buffer. */
-struct HcProject {
-    rad_op       op = 0;          /* 0: this layer is not steered (or there is no vector) */
-    const float* dir = nullptr;    /* this layer's row of the device direction table */
-    rad_buf      on = 0;           /* [2, max_tok] int32: pass 1 + optional pass 2 per-row switches */
-    rad_buf      h = 0;            /* the model's wide stream */
-    int64_t      n = 0, hc = 0, max_tok = 0;
-    int          ps = 0;
-
-    bool steered() const { return op != 0; }
-
-    /* The per-token switch, declared once per model as a derived buffer. 0 when the deployment has
-     * no vector (or one of another width), which leaves every layer unsteered.
-     * Two rows [2, max_tok] allow stacking a second control-vector slot per request (e.g. project
-     * refusal followed by additive style) without changing kernels or ABI; when no request in the
-     * step stacks a second vector, only row 0 is filled and only pass 1 is issued. */
-    static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
-                                const RadControlVector* cv) {
-        if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
-        if (!cv || (!cv->dir && !cv->tgate_tbl) || cv->n_layers <= 0) return 0;
-        if (cv->n_embd != g.n_embd) {
-            fprintf(stderr, "radiance: %s: the control vector is %lld wide and this model's "
-                            "residual streams are %lld; not steering it\n",
-                    name, (long long) cv->n_embd, (long long) g.n_embd);
-            return 0;
-        }
-        RadBufDecl d{};
-        d.dtype    = RAD_I32;
-        d.rank     = 2;
-        d.shape[0] = 2;
-        d.shape[1] = g.max_tok;
-        d.kind     = RAD_BUF_DERIVED;
-        d.domain   = RAD_DOMAIN_DEVICE;
-        d.derive   = "projection_on_rows";
-        return rad_decl_buffer(b, name, &d);
-    }
-
-    /* `layer`'s projection, when the vector steers it. Called for every layer; the unsteered ones
-     * (outside the file, outside the range, or no vector at all) declare nothing. `hc_streams` 1
-     * is legal: the stream may be a plain bf16 residual (inkling2's) rather than a gated one,
-     * and the kernel's per-stream loop is the identity at one stream. */
-    int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
-                const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams,
-                int64_t k = 0) {
-        if (!b || !mask || !stream || !cv || !cv->dir || hc_streams < 1) return RAD_OK;
-        if (layer <= 0 || layer >= cv->n_layers || layer >= g.n_layer) return RAD_OK;
-        const int64_t rank = cv->rank > 0 ? cv->rank : 1;
-        const int64_t per  = cv->per_stream ? hc_streams : 1;
-        if (rank % per != 0) {
-            fprintf(stderr, "radiance: %s: a per-stream control vector of %lld rows a layer does "
-                            "not split into %lld streams\n",
-                    name, (long long) rank, (long long) hc_streams);
-            return RAD_E_INVAL;
-        }
-        if (k < 0 || k >= rank / per) return RAD_OK;
-        const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
-        if (scale == 0.0f) return RAD_OK;
-
-        n       = g.n_embd;
-        hc      = hc_streams;
-        max_tok = g.max_tok;
-        on      = mask;
-        h       = stream;
-        ps      = cv->per_stream ? 1 : 0;
-        dir     = cv->dir + (size_t) ((layer * rank) + (k * per)) * (size_t) n;
-
-        const char* op_name =
-            (cv->mode == RAD_CVEC_MODE_ADD && (cv->per_stream || rank > 1)) ? "hc_add" : "hc_project";
-        op = rw(b, RAD_OP(b, op_name,
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
-                              RAD_INT("vsep", ps ? n : 0),
-                              RAD_F64("scale", (double) scale), RAD_STR("dtype", g.dtype)),
-                   RAD_NOWEIGHTS),
-               {h, mask}, {h});
-        if (!op) {
-            fprintf(stderr, "radiance: %s: hc_project resolves to no kernel at n %lld, hc %lld -- "
-                            "this rank cannot serve the control vector\n",
-                    name, (long long) n, (long long) hc);
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
-    }
-
-    /* Rows [r0, r0 + rows) of the stream. The whole step is r0 = 0; the pipelined step issues one
-     * call per piece, in the same place in the graph. `RadBatch::control_vector` is a 2-bit mask:
-     * bit 0 issues pass 1 (row 0 of `on`), bit 1 issues pass 2 (row 1 of `on`, at `max_tok`). */
-    void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
-        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
-        if (batch->control_vector & 1) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, ps ? n * hc : n),
-                        praw(mask + r0, RAD_I32, rows));
-        }
-        if (batch->control_vector & 2) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, ps ? n * hc : n),
-                        praw(mask + max_tok + r0, RAD_I32, rows));
-        }
-    }
-};
+ * Legacy Project / Add steering (`hc_project` / `hc_add`) and CAST v3 sequence-latched + per-token
+ * gated steering (`HcCastRoute`, `HcCastAdd`, `HcTokenGate*`, `HcCastTgateAdd`) are unified under
+ * `HcProject` below so every architecture plugin supporting `RadArchProbe::control_vector_ok`
+ * dispatches all modes through one declaration and step site. */
 
 /* Sequence-latched CAST router (run ONCE per step at `cv->cast_router_layer`, e.g. L18).
  * Reads `h` on rows where `(on[r] & 0xF) == 1` (last prefill token), computes centered-normalized
@@ -800,7 +685,7 @@ struct HcTokenGateEval {
         if (!cv->tgate_tbl || !cv->tgate_cfg) return RAD_OK;
         const int32_t eval_mask = eval_mask_for_layer(cv, layer);
         if (eval_mask == 0) return RAD_OK;
-        if (hc_streams <= 1 || cv->tgate_n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+        if (hc_streams < 1 || cv->tgate_n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
             return RAD_E_INVAL;
         n          = g.n_embd;
         hc         = hc_streams;
@@ -944,7 +829,7 @@ struct HcTokenGateAdd {
                 const RadControlVector* cv, rad_buf stream, rad_buf rg_buf, int64_t hc_streams) {
         if (!b || !stream || !rg_buf || !eligible(g, layer, cv)) return RAD_OK;
         const int32_t gate_mask = gate_mask_for_layer(cv, layer);
-        if (hc_streams <= 1 || cv->tgate_n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+        if (hc_streams < 1 || cv->tgate_n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
             return RAD_E_INVAL;
 
         n         = g.n_embd;
@@ -1004,7 +889,7 @@ struct HcCastTgateAdd {
         if (!HcCastAdd::eligible(g, layer, cv) || !HcTokenGateAdd::eligible(g, layer, cv))
             return RAD_OK;
         const int32_t gate_mask = HcTokenGateAdd::gate_mask_for_layer(cv, layer);
-        if (hc_streams <= 1 || cv->tgate_n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+        if (hc_streams < 1 || cv->tgate_n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
             return RAD_E_INVAL;
 
         n         = g.n_embd;
@@ -1058,6 +943,164 @@ struct HcCastTgateAdd {
                     brow_slice(row_gates, r0, rows, n_gates),
                     ecfg ? praw(ecfg, RAD_F32, n_experts * 4) : RAD_NONE,
                     gsteer ? praw(gsteer, RAD_F32, n_gates * 4) : RAD_NONE);
+    }
+};
+
+/* Unified per-layer control-vector dispatcher (legacy Project/Add + CAST v3 router/steering/gates). */
+struct HcProject {
+    rad_op          op = 0;          /* legacy hc_project / hc_add op */
+    const float*    dir = nullptr;
+    rad_buf         on = 0;
+    rad_buf         h = 0;
+    int64_t         n = 0, hc = 0, max_tok = 0;
+    int             ps = 0;
+    HcCastRoute     cast_route{};
+    HcTokenGateEval tgate_eval{};
+    HcTokenGatePid  tgate_pid{};
+    HcCastTgateAdd  cast_tgate_add{};
+    HcCastAdd       cast_add{};
+    HcTokenGateAdd  tgate_add{};
+
+    bool steered() const {
+        return op != 0 || cast_route.op != 0 || tgate_eval.op != 0 || tgate_pid.op != 0 ||
+               cast_tgate_add.op != 0 || cast_add.op != 0 || tgate_add.op != 0;
+    }
+
+    static bool layer_active(const RadControlVector* cv, int64_t layer) {
+        if (!cv || layer <= 0 || layer >= cv->n_layers) return false;
+        if (cv->scales && cv->scales[(size_t) layer] != 0.0f) return true;
+        if (cv->mode == RAD_CVEC_MODE_CAST && cv->cast_n_routes > 0 &&
+            layer == cv->cast_router_layer)
+            return true;
+        if (HcTokenGateEval::eval_mask_for_layer(cv, layer) != 0) return true;
+        if (HcTokenGateAdd::gate_mask_for_layer(cv, layer) != 0) return true;
+        return false;
+    }
+
+    static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
+                                const RadControlVector* cv) {
+        if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
+        if (!cv || (!cv->dir && !cv->tgate_tbl) || cv->n_layers <= 0) return 0;
+        if (cv->n_embd != g.n_embd) {
+            fprintf(stderr, "radiance: %s: the control vector is %lld wide and this model's "
+                            "residual streams are %lld; not steering it\n",
+                    name, (long long) cv->n_embd, (long long) g.n_embd);
+            return 0;
+        }
+        RadBufDecl d{};
+        d.dtype    = RAD_I32;
+        d.rank     = 2;
+        d.shape[0] = 2;
+        d.shape[1] = g.max_tok;
+        d.kind     = RAD_BUF_DERIVED;
+        d.domain   = RAD_DOMAIN_DEVICE;
+        d.derive   = "projection_on_rows";
+        return rad_decl_buffer(b, name, &d);
+    }
+
+    static rad_buf declare_row_gates(RadBuilder* b, const char* name, const Geom& g,
+                                     const RadControlVector* cv) {
+        return HcTokenGateEval::declare_row_gates(b, name, g, cv);
+    }
+
+    int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
+                const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams,
+                int64_t k = 0, rad_buf row_gates = 0) {
+        if (!b || !mask || !stream || !cv || hc_streams < 1) return RAD_OK;
+        if (layer <= 0 || layer >= cv->n_layers || layer >= g.n_layer) return RAD_OK;
+
+        if (cv->mode == RAD_CVEC_MODE_CAST) {
+            if (k != 0) return RAD_OK;
+            RAD_ARCH_TRY(cast_route.declare(b, name, g, layer, cv, mask, stream, hc_streams));
+            if (row_gates) {
+                RAD_ARCH_TRY(tgate_eval.declare(b, name, g, layer, cv, mask, stream, row_gates,
+                                                hc_streams));
+                RAD_ARCH_TRY(tgate_pid.declare(b, name, g, layer, cv, mask, row_gates));
+            }
+            const bool can_cast  = HcCastAdd::eligible(g, layer, cv);
+            const bool can_tgate = row_gates && HcTokenGateAdd::eligible(g, layer, cv);
+            if (can_cast && can_tgate) {
+                RAD_ARCH_TRY(cast_tgate_add.declare(b, name, g, layer, cv, mask, stream,
+                                                    row_gates, hc_streams));
+            } else {
+                if (can_cast)
+                    RAD_ARCH_TRY(cast_add.declare(b, name, g, layer, cv, mask, stream, hc_streams));
+                if (can_tgate)
+                    RAD_ARCH_TRY(tgate_add.declare(b, name, g, layer, cv, stream, row_gates,
+                                                   hc_streams));
+            }
+            return RAD_OK;
+        }
+
+        /* Non-CAST mode with optional standalone per-token gates. */
+        if (k == 0 && row_gates && cv->tgate_n_gates > 0) {
+            RAD_ARCH_TRY(tgate_eval.declare(b, name, g, layer, cv, mask, stream, row_gates,
+                                            hc_streams));
+            RAD_ARCH_TRY(tgate_pid.declare(b, name, g, layer, cv, mask, row_gates));
+            RAD_ARCH_TRY(tgate_add.declare(b, name, g, layer, cv, stream, row_gates, hc_streams));
+        }
+
+        if (!cv->dir) return RAD_OK;
+        const int64_t rank = cv->rank > 0 ? cv->rank : 1;
+        const int64_t per  = cv->per_stream ? hc_streams : 1;
+        if (rank % per != 0) {
+            fprintf(stderr, "radiance: %s: a per-stream control vector of %lld rows a layer does "
+                            "not split into %lld streams\n",
+                    name, (long long) rank, (long long) hc_streams);
+            return RAD_E_INVAL;
+        }
+        if (k < 0 || k >= rank / per) return RAD_OK;
+        const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
+        if (scale == 0.0f) return RAD_OK;
+
+        n       = g.n_embd;
+        hc      = hc_streams;
+        max_tok = g.max_tok;
+        on      = mask;
+        h       = stream;
+        ps      = cv->per_stream ? 1 : 0;
+        dir     = cv->dir + (size_t) ((layer * rank) + (k * per)) * (size_t) n;
+
+        const char* op_name =
+            (cv->mode == RAD_CVEC_MODE_ADD && (cv->per_stream || rank > 1)) ? "hc_add" : "hc_project";
+        op = rw(b, RAD_OP(b, op_name,
+                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
+                              RAD_INT("vsep", ps ? n : 0),
+                              RAD_F64("scale", (double) scale), RAD_STR("dtype", g.dtype)),
+                   RAD_NOWEIGHTS),
+               {h, mask}, {h});
+        if (!op) {
+            fprintf(stderr, "radiance: %s: hc_project resolves to no kernel at n %lld, hc %lld -- "
+                            "this rank cannot serve the control vector\n",
+                    name, (long long) n, (long long) hc);
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
+        if (!batch || !batch->control_vector) return;
+        cast_route.step(c_, batch, r0, rows);
+        tgate_eval.step(c_, batch, r0, rows);
+        if (tgate_pid.active() && r0 == 0 && rows == batch->n_tok)
+            tgate_pid.step(c_, batch, r0, rows);
+        cast_tgate_add.step(c_, batch, r0, rows);
+        cast_add.step(c_, batch, r0, rows);
+        tgate_add.step(c_, batch, r0, rows);
+        if (!op) return;
+        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        if (batch->control_vector & 1) {
+            RAD_ISSUE_N(c_, op, rows,
+                        brow_slice(h, r0, rows, hc * n),
+                        praw(dir, RAD_F32, ps ? n * hc : n),
+                        praw(mask + r0, RAD_I32, rows));
+        }
+        if (batch->control_vector & 2) {
+            RAD_ISSUE_N(c_, op, rows,
+                        brow_slice(h, r0, rows, hc * n),
+                        praw(dir, RAD_F32, ps ? n * hc : n),
+                        praw(mask + max_tok + r0, RAD_I32, rows));
+        }
     }
 };
 

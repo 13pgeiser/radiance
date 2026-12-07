@@ -959,6 +959,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                std::max({ g.n_embd, q_dim * g.world, v_dim * g.world,
                                           g.n_ff * g.world })));
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     const bool fold_ar = g.world == 2 && rad_op_declared(b, "ar_rmsnorm") && !m.calib.on &&
                          !m.b_proj_on;
     m.layers.resize((size_t)m.n_main);
@@ -1025,7 +1026,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, fold_ar, !fold_ar || f.mlp_add,
                                      fold_ar ? kArAny : kArNone, fold_ar && f.mlp_ar_out));
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
+                                      m.b_proj_on, m.b_x, 1, 0, row_gates));
         if (m.calib.records(l)) {
             const std::string L = std::string(pre) + "." + std::to_string(l);
             lay.cs_mlp = (int)m.calib.sites.size();
@@ -1098,6 +1099,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
 #if !QWEN35_MOE
     /* The pipelined prefill (step_pipelined), at two ranks wherever a step can be wide enough.
      * Its second lane needs a narrow `overlap` all-reduce beside the GEMMs; two ranks is the only
@@ -1198,11 +1200,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
 
         LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
-        if (m.b_proj_on && ctx->cvec && ctx->cvec->scales) {
-            const bool steered = l > 0 && l < ctx->cvec->n_layers &&
-                                 ctx->cvec->scales[(size_t)l] != 0.0f;
-            const bool prev_steered = l > 1 && (l - 1) < ctx->cvec->n_layers &&
-                                      ctx->cvec->scales[(size_t)(l - 1)] != 0.0f;
+        if (m.b_proj_on && ctx->cvec) {
+            const bool steered      = HcProject::layer_active(ctx->cvec, l);
+            const bool prev_steered = HcProject::layer_active(ctx->cvec, l - 1);
             if (prev_steered) { f.mix_fold = false; f.mix_ar_in = kArNone; }
             if (steered)      { f.mlp_add  = true;  f.mlp_ar_out = false; }
         }
@@ -1265,7 +1265,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
+                                      m.b_proj_on, m.b_x, 1, 0, row_gates));
 #if !QWEN35_MOE
         if (m.calib.records(l)) {
             /* The codes each int8 GEMM reads, in the domain its weight is stored in (i8_rot). */
