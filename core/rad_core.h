@@ -1468,6 +1468,11 @@ struct Config {
      * switch: the keyless "loopback only" guards stop asking for a loopback socket and a loopback
      * Host (the foreign-Origin refusal stays). Refused together with an API key. */
     bool keyless_remote_access = false;
+    /* --dashboard-lite (RADIANCE_DASHBOARD_LITE): with an API key configured, a request that
+     * offers no key -- or a wrong one -- is served the dashboard's redacted "limited" view of
+     * /history instead of a 401, tagged "limited": true. Nothing else opens. Meaningless without
+     * an API key: a keyless server's dashboard answers by its own rules. */
+    bool dashboard_lite = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for the caller behind them
      * through X-Forwarded-For. The vouched address names who the log and audit talk about --
      * it grants nothing: loopback, the Host name and the key stay the guards' whole world. */
