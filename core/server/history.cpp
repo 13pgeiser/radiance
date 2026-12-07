@@ -490,26 +490,100 @@ std::string with_live(const json& o, const std::string& live) {
     b += '}';
     return b;
 }
+
+/* A copy of `o` holding only the named members: the limited view's whitelist, so a field the
+ * server grew tomorrow does not leak to a caller with no key by being in the object. */
+template <class Keys = std::initializer_list<const char*>> json keep(const json& o, const Keys& keys) {
+    json r = json::object();
+    for (const char* k : keys)
+        if (o.is_object() && o.contains(k)) r[k] = o[k];
+    return r;
+}
+
+/* The live /stats object as the limited view may show it (fleet.cpp's /history): the figures the
+ * Overview and Performance pages draw, without the identities of what ran under them -- no
+ * session ids, no adapter names, no control-vector state. The running requests stay, as counts
+ * and rates: that is the page's "what is it doing now". */
+void redact_stats(json& s) {
+    s.erase("control_vector");
+    s.erase("loras");
+    if (s.contains("requests") && s["requests"].is_array())
+        for (json& r : s["requests"])
+            if (r.is_object()) {
+                r.erase("session_id");
+                r.erase("lora");
+            }
+}
+
+/* The live /admin/fleet object as the limited view may show it: which models exist, what state
+ * they are in and how much memory they hold -- nothing that names a path on this machine
+ * (`file`), quotes the deployment's shape (`capabilities`, `groups`, the host budget) or carries
+ * free text about an error. */
+void redact_fleet(json& f) {
+    static const std::vector<const char*> kModelKeys = {
+        "id", "parent", "adapter", "state", "aliases", "priority", "pinned", "tp",
+        "in_flight", "waiting", "cards", "vram_bytes_per_card", "vram_bytes_by_card",
+        "host_bytes", "loads", "unloads", "parks", "restores" };
+    static const std::vector<const char*> kCardKeys = {
+        "card", "name", "vram_bytes", "free_bytes", "busy", "power_w", "temp_c" };
+    json r = keep(f, { "version", "uptime_s", "models", "cards" });
+    if (const json* ms = member(f, "models"); ms && ms->is_array()) {
+        json out = json::array();
+        for (const json& m : *ms) out.push_back(keep(m, kModelKeys));
+        r["models"] = std::move(out);
+    }
+    if (const json* cs = member(f, "cards"); cs && cs->is_array()) {
+        json out = json::array();
+        for (const json& c : *cs) out.push_back(keep(c, kCardKeys));
+        r["cards"] = std::move(out);
+    }
+    f = std::move(r);
+}
 }  // namespace
 
-std::string History::model_body(const std::string& id, double since) const {
+std::string History::model_body(const std::string& id, double since, bool lite) const {
     asked_ns_.store(steady_ns(), std::memory_order_relaxed);
-    const json o = model_since(id, since);
+    json o = model_since(id, since);
     std::string live;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (auto it = models_.find(id); it != models_.end()) live = it->second.latest;
     }
+    if (lite) {
+        /* No finished requests: the hour of what ran is the operator's; the live figures above
+         * are what a stranger may watch. */
+        o.erase("requests");
+        o["limited"] = true;
+        if (!live.empty()) {
+            json s = json::parse(live, nullptr, false);
+            if (s.is_discarded()) live.clear();
+            else {
+                redact_stats(s);
+                live = s.dump();
+            }
+        }
+    }
     return with_live(o, live);
 }
 
-std::string History::fleet_body(double since) const {
+std::string History::fleet_body(double since, bool lite) const {
     asked_ns_.store(steady_ns(), std::memory_order_relaxed);
-    const json o = fleet_since(since);
+    json o = fleet_since(since);
     std::string live;
     {
         std::lock_guard<std::mutex> lk(mu_);
         live = fleet_live_;
+    }
+    if (lite) {
+        o["limited"] = true;
+        if (!live.empty()) {
+            json f = json::parse(live, nullptr, false);
+            if (f.is_discarded()) live.clear();
+            else {
+                redact_fleet(f);
+                live = f.dump();
+            }
+        }
     }
     return with_live(o, live);
 }
