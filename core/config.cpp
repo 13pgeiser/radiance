@@ -1279,6 +1279,13 @@ const std::vector<ConfigOpt>& config_opts() {
                     return std::string(c.keyless_remote_access
                         ? "ON: the keyless loopback-only routes answer any client without an Origin"
                         : "not given: those routes answer the machine itself only"); }),
+        opt_bool("--dashboard-lite", "MODE",
+                "on (default off): with an --api-key, answer\n"
+                "                                    /history (the dashboard's feed) to a request that offers no key,\n"
+                "                                    or a wrong one, with a redacted \"limited\" view -- model states,\n"
+                "                                    VRAM and throughput only; every other route keeps its 401.\n"
+                "                                    RADIANCE_DASHBOARD_LITE sets it from the environment",
+                &Config::dashboard_lite, "true", "false"),
         opt_custom("--trusted-proxy", "CIDR",
                 "a network whose sockets may name the client behind them via\n"
                 "                                    X-Forwarded-For, for the log; vouching changes attribution,\n"
@@ -1744,6 +1751,24 @@ int config_parse(int argc, char** argv, Config* c) {
             c->given["--kernels"] = "environment (RADIANCE_KERNELS)";
         }
     }
+    /* Dashboard Lite is a deployment switch: RADIANCE_DASHBOARD_LITE in the environment (the
+     * compose .env, the RADIANCE_KERNELS pattern) sets it where no flag states it. A boolean word
+     * only -- anything else is refused rather than guessed, like every other value here. */
+    if (!c->dashboard_lite && !c->given.count("--dashboard-lite")) {
+        const char* e = getenv("RADIANCE_DASHBOARD_LITE");
+        if (e && *e) {
+            std::string v;
+            for (const char* p = e; *p; ++p) v += (char)std::tolower((unsigned char)*p);
+            if      (v == "1" || v == "true"  || v == "yes" || v == "on")  c->dashboard_lite = true;
+            else if (v == "0" || v == "false" || v == "no"  || v == "off") { /* off: the default */ }
+            else {
+                RAD_ERR("RADIANCE_DASHBOARD_LITE takes 1, true, yes, on, 0, false, no or off, "
+                        "not '%s'", e);
+                return RAD_E_INVAL;
+            }
+            if (c->dashboard_lite) c->given["--dashboard-lite"] = "environment (RADIANCE_DASHBOARD_LITE)";
+        }
+    }
     if (c->model.empty()) {
         RAD_ERR("--model is required");
         return RAD_E_INVAL;
@@ -1765,6 +1790,13 @@ int config_parse(int argc, char** argv, Config* c) {
                 "sense with no API key; remove one of them", g_keyless_remote_flag);
         return RAD_E_INVAL;
     }
+    /* Dashboard Lite is the inverse: it opens one read of a keyed server's dashboard to callers
+     * with no key. With no key there is nothing to redact away -- a keyless server's dashboard
+     * answers by its own rules -- so the switch would promise something it does not do. */
+    if (c->dashboard_lite && c->api_key.empty())
+        RAD_WARN("--dashboard-lite does nothing without an API key: a keyless server's dashboard "
+                 "answers by its own rules (see the DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING "
+                 "flag); the limited view needs a key to be limited against");
 
     /* Prompt lookup alone: the window is its K, stated once. */
     if (c->spec_ngram_min > c->spec_ngram_max) {
