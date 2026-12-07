@@ -492,12 +492,15 @@ struct Model {
      * key GEMM stays at m.work (its split rule depends on the rows). */
     bool work_rows = false;
     /* RADIANCE_DS41_ENGRAM_SPLIT=1: over several ranks each Engram projection is row-sharded (a rank
-     * computes its 1/world of the (hc + 1) * D output columns, e_cols of them) and a row-interleaved
+     * computes its block of the (hc + 1) * D output columns, e_n of them) and a row-interleaved
      * all_gather lays the blocks out as the full [T, (hc + 1) * D] (ekv). Each column is the same dot
      * product on the same kernel, and the gather moves bytes, so every value is the replicated one's.
-     * 0 where the switch is off or the width does not split. */
+     * Every rank's block is e_cols wide. Where the ranks do not split the width into whole 16-byte
+     * words (three ranks), e_cols rounds up to 16 columns, the last rank computes the e_n < e_cols
+     * columns left, and each row of ekv ends in world * e_cols - (hc + 1) * D columns nothing reads.
+     * e_cols is 0 where the switch is off. */
     bool engram_split = false;
-    int64_t e_cols = 0;
+    int64_t e_cols = 0, e_n = 0;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
      * which changes a byte of the output. Unset or 0, the program is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
@@ -1067,14 +1070,20 @@ static int buffers(RadBuilder* b, Model& m) {
         m.emb = decl_b(b, nm.f("engram_rows"), RAD_BF16, { T, c.ple_heads * c.ple_dim },
                        RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         m.embd = bf("engram_rows_dev", { T, c.ple_heads * c.ple_dim });
-        m.ekv = bf("engram_kv", { T, (c.hc + 1) * D });
-        /* The gather interleaves whole 16-byte words a row. */
-        m.e_cols = 0;
-        if (m.engram_split && m.g.world > 1 && ((c.hc + 1) * D) % m.g.world == 0 &&
-            ((c.hc + 1) * D / m.g.world * 2) % 16 == 0) {
-            m.e_cols = (c.hc + 1) * D / m.g.world;
-            m.ekv_part = bf("engram_kv_part", { T, m.e_cols });
+        /* The gather interleaves the same count of whole 16-byte words from each rank, a row. */
+        const int64_t E = (c.hc + 1) * D, W = m.g.world;
+        m.e_cols = m.e_n = 0;
+        if (m.engram_split && W > 1) {
+            /* Rounded up, in 16s: a dense IQR GEMM takes rows in 16s. */
+            const int64_t cols = E % W == 0 && (E / W * 2) % 16 == 0 ? E / W
+                                                                      : ((E + W - 1) / W + 15) / 16 * 16;
+            if (E - (W - 1) * cols > 0) {
+                m.e_cols = cols;
+                m.e_n = std::min(cols, E - m.g.rank * cols);
+            }
         }
+        m.ekv = bf("engram_kv", { T, m.e_cols ? W * m.e_cols : E });
+        if (m.e_cols) m.ekv_part = bf("engram_kv_part", { T, m.e_cols });
     }
     /* The routed FFN's wires (rad_block_moe_q.h), bf16 throughout. */
     /* bf16 linears: each ActQ carries only its activation (`x`); the plugin norms the FFN input
@@ -1247,8 +1256,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                          RAD_SHARD_NONE, grp);
         if (m.e_cols) {
             const int64_t lo = m.g.rank * m.e_cols;
-            L.e_kv = lw(b, m, nm.f("blk.%d.engram_kv.weight", l), m.e_cols, H * c.ple_dim, grp, RAD_SHARD_ROW,
-                        lo, lo + m.e_cols);
+            L.e_kv = lw(b, m, nm.f("blk.%d.engram_kv.weight", l), m.e_n, H * c.ple_dim, grp, RAD_SHARD_ROW,
+                        lo, lo + m.e_n);
         } else {
             L.e_kv = lw(b, m, nm.f("blk.%d.engram_kv.weight", l), (c.hc + 1) * D, H * c.ple_dim, grp);
         }
@@ -1304,7 +1313,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                         RAD_STR("to", "bf16") },
                       {}, { m.emb }, { m.embd });
         if (m.e_cols) {
-            L.e_gemm = linear(b, m, T, L.e_kv, m.e_cols, H * c.ple_dim, m.embd, m.ekv_part);
+            L.e_gemm = linear(b, m, T, L.e_kv, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
             L.e_gath = op(b, "all_gather",
                           { RAD_INT("world_size", m.g.world), RAD_RANGE("numel", m.e_cols, T * m.e_cols),
                             RAD_STR("dtype", "bf16"), RAD_INT("row", m.e_cols) },
@@ -2673,7 +2682,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(m.emb, T));
             RAD_ISSUE_N(x, L.e_copy, T, brows(m.emb, T), brows(m.embd, T));
             if (L.e_gath) {
-                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(m.ekv_part, T));
+                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv,
+                          m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, T) : brows(m.ekv_part, T));
                 RAD_ISSUE_N(x, L.e_gath, T * m.e_cols, brows(m.ekv_part, T), brows(m.ekv, T));
             } else {
                 lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(m.ekv, T));
