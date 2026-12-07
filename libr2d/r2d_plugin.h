@@ -40,8 +40,16 @@ int r2d_rad_moe_scatter(const RadArgs*, RadStream);
 int64_t r2d_rad_moe_scatter_scratch(const RadArgs*);
 int r2d_shape_moe_scatter(const RadParam*, int, int, RadOpdDesc*);
 
-/* --- lm head (r2d_logits.hip) --- */
+/* --- lm head (r2d_logits.hip, r2d_logits_i8.hip, r2d_layout_i8.cpp) --- */
 int r2d_rad_logits_gemm(const RadArgs*, RadStream);
+int r2d_shape_logits_gemm(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_logits_gemm_i8(const RadArgs*, RadStream);
+int r2d_layout_i8_head(const RadParam*, int, int, const RadEncoding*, const int*,
+                       const RadTensor*, int, RadLayout*);
+int r2d_relayout_i8_head(const RadParam*, int, int, const RadEncoding*, const int*,
+                         const RadTensor*, int, void*, int64_t);
+int r2d_unrelayout_i8_head(const RadParam*, int, int, const RadEncoding*, const int*, const void*,
+                           int64_t, const RadTensor*, int);
 
 /* --- the routed mixture of experts (r2d_moe_gather.hip) --- */
 int r2d_rad_moe_gather(const RadArgs*, RadStream);

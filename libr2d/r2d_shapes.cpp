@@ -195,4 +195,17 @@ int r2d_shape_moe_gather(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R2D_PICK(list);
 }
 
+/* logits_gemm's: the activation rows, the head, f32 logits. The head is described at its logical
+ * shape at the activation dtype -- what a container's int8 head decodes to -- which is what libref
+ * describes too, so both rows of the op share one description and one fixture covers the op
+ * whichever head it was recorded from. */
+int r2d_shape_logits_gemm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    const int64_t ne = gi(p, n_p, "n_embd", 0);
+    if (M <= 0 || nv <= 0 || ne <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, ne), opd(D, nv, ne), opd((uint32_t)RAD_F32, M, nv) };
+    R2D_PICK(list);
+}
+
 } /* extern "C" */

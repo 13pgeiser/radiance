@@ -130,6 +130,17 @@ static const RadConstraint cGdnScan[] = { C_EQ("head_k", 128), C_EQ("head_v", 12
  * and this library leaves to the row that serves it. */
 static const RadConstraint cLogitsBf16[] = { C_IN("dtype", "bf16"), C_LE("n_embd", 2048),
                                              C_GE("n_vocab", 1) };
+/* The same op over the int8 head an IQ8R container stores for `output.weight`: int8 codes with a
+ * bf16 scale per (row, 128 of K), read in the row-tail arrangement r2d_layout_i8.cpp asks for
+ * rather than widened to bf16. `n_embd` starts where the row above ends, so a geometry selects
+ * exactly one of the two: the bf16 row keeps every shape it serves today, and a wider head -- the
+ * 1024.6 MB one a 4096-wide container holds, which the row above cannot stage and nothing on
+ * RDNA2 served -- comes here instead of to libgeneric. The 128 is the scale block a stored int8
+ * head is quantised at, so a width that is not whole blocks has no stored form here. What the
+ * constraint pair cannot say -- that the head is int8 and not bf16 -- the layout hook answers at
+ * selection: a bf16 head in this band is refused, and falls to libgeneric as it did before. */
+static const RadConstraint cLogitsI8[] = { C_IN("dtype", "bf16"), C_GE("n_embd", 2049),
+                                           C_DIV("n_embd", 128), C_GE("n_vocab", 1) };
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
                                                C_IN("state_form", "per_candidate") };
 
@@ -385,6 +396,17 @@ static const RadKernelInfo kKernels[] = {
                    R2D_PRIO, cGatedHadQuantI8g,
                    r2d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
                    r2d_shape_gate_had_quant_i8g),
+    ROW_DEV_NOTUNE("r2d_logits_gemm_i8", "logits_gemm", "head",
+                   "RDNA2 wave32 lm head over an int8 head: one wave a vocabulary row streaming "
+                   "its codes sixteen at a time, a bf16 scale per 128 columns applied to that "
+                   "group's sum, the activation rows staged once a block in LDS, f32 logits",
+                   "dtype=bf16, n_embd a multiple of 128 and above 2048, any M and n_vocab; the "
+                   "head stored as i8 codes with a bf16 scale per (row, 128 of K) in each row's "
+                   "tail",
+                   "bf16 hout, i8 lm_head (r4d.i8lm.r128) -> f32 logits",
+                   R2D_PRIO, cLogitsI8,
+                   r2d_rad_logits_gemm_i8, nullptr, r2d_layout_i8_head, r2d_relayout_i8_head,
+                   r2d_shape_logits_gemm, r2d_unrelayout_i8_head),
 };
 
 /* ================================================================== plugin exports */
