@@ -12,6 +12,14 @@ extern "C" {
 int r2d_rad_gemm_bf16(const RadArgs*, RadStream);
 int r2d_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 
+/* --- the w8a8 trunk GEMM (r2d_gemm_i8a8h.hip, r2d_layout.cpp) --- */
+int r2d_rad_gemm_i8a8h(const RadArgs*, RadStream);
+int r2d_shape_gemm_i8a8h(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_layout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
+                        const RadTensor*, int, RadLayout*);
+int r2d_rad_relayout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
+                          const RadTensor*, int, void*, int64_t);
+
 /* --- the biased GEMM the vision tower is built from (r2d_gemm_bias_bf16.hip) --- */
 int r2d_rad_gemm_nt_bias(const RadArgs*, RadStream);
 int r2d_shape_gemm_nt_bias(const RadParam*, int, int, RadOpdDesc*);

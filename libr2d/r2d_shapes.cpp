@@ -59,6 +59,25 @@ int r2d_shape_gemm_nt_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* 
     R2D_PICK(list);
 }
 
+/* gemm_nt_q at i8a8h / group 256 (IQ8R): int8 codes both sides, one f32 a (row, group) for the
+ * activation and one bf16 a (row, group) for the weight -- the stored level the layout joins at load
+ * -- then the bf16 output. `a_sum` and `b_ref` are absent: they belong to the zero-point and mxfp4
+ * grids, which this row does not read. */
+int r2d_shape_gemm_i8a8h(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    const int64_t group = gi(p, n_p, "group", 256);
+    if (M <= 0 || N <= 0 || K <= 0 || group <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = (K + group - 1) / group;
+    const RadOpdDesc list[] = { opd((uint32_t)RAD_I8, M, K),     /* a */
+                                opd((uint32_t)RAD_F32, M, ng),    /* a_scale */
+                                opd((uint32_t)RAD_I8, N, K),      /* b */
+                                opd((uint32_t)RAD_BF16, N, ng),   /* b_scale */
+                                opd((uint32_t)RAD_BF16, M, N),    /* y */
+                                opd_none(),                       /* a_sum */
+                                opd_none() };                     /* b_ref */
+    R2D_PICK(list);
+}
+
 /* attn_paged over a bf16 cache: q, kv_cache, block_table, seqused, no descales, out. The same
  * eight operands libr3d's and libr4d's hooks describe, so one fixture covers both. */
 int r2d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

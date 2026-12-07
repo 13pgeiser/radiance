@@ -34,6 +34,24 @@ static const RadConstraint cGemmBf16[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
 };
 
+/* gemm_nt_q at dtype i8a8h, group 256: IQ8R, the w8a8 trunk GEMM. A rotated int8 activation (one f32
+ * scale a (token, 256 of K)) against rotated int8 weight codes (one bf16 a (row, 256 of K), the
+ * product of the stored u8 and bf16 levels, joined at load by r2d_layout.cpp). Both arms need K
+ * whole 256-groups -- a group is one fold of the accumulator chain and the bound that makes its
+ * int32 sub-sum an f32 libref holds exactly -- and nothing else about the geometry: M and N are free,
+ * since a partial tile is a store bound and the scale streams are read per row and column.
+ *
+ * The dtype is shared with forms this row does not serve: the same rotation at group 128 (one bf16
+ * level), the i4/i5/i6 and tcq families kept at their codes' width, and the unrotated i8a8 grid. The
+ * group and K constraints keep the 128-column ones out; the entry point refuses a call whose operands
+ * are not IQ8R's for its own band, and libgeneric serves the rest. */
+static const RadConstraint cGemmIq8r[] = {
+    C_IN("dtype", "i8a8h"),
+    C_EQ("group", 256),
+    C_DIV("K", 256),
+    C_GE("M", 1), C_GE("N", 1),
+};
+
 /* gemm_nt_bias, the op a vision tower is made of: the same tile with the bias, the activation and
  * the residual in the store. Both activations the schema names are instantiated, and the bias
  * stream may be the checkpoint's bf16 or a converted container's f32, so nothing about the op is
@@ -133,6 +151,17 @@ static const RadKernelInfo kKernels[] = {
                    /* launch, scratch, layout, relayout, opd_shape (ROW_DEV_NOTUNE supplies the
                     * tunable axes and init/fini) */
                    r2d_rad_gemm_bf16, nullptr, nullptr, nullptr, r2d_shape_gemm_bf16),
+
+    ROW_DEV_NOTUNE("r2d_gemm_i8a8h", "gemm_nt_q", "gemm",
+                   "RDNA2 wave32 w8a8 trunk GEMM at IQ8R's group: int8 codes both sides, "
+                   "v_dot4_i32_i8 sub-sums per 256 of K folded once with the two scales in libref's "
+                   "order; a weight-row streaming decode arm to 16 rows and the 64x64 tile above",
+                   "dtype=i8a8h, group=256, K a multiple of 256, any M and N",
+                   "i8 a and i8 b codes, f32 a_scale per (row, 256 of K), bf16 b_scale per (row, "
+                   "256 of K) -> bf16 y; libref's bytes in both arms",
+                   R2D_PRIO, cGemmIq8r,
+                   r2d_rad_gemm_i8a8h, nullptr, r2d_rad_layout_iq8r, r2d_rad_relayout_iq8r,
+                   r2d_shape_gemm_i8a8h, nullptr),
 
     ROW_DEV_NOTUNE("r2d_gemm_bias_bf16", "gemm_nt_bias", "gemm",
                    "RDNA2 wave32 biased bf16 GEMM: the 64x64 tile of r2d_tile64.h, with the "
