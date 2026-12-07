@@ -95,6 +95,22 @@ TEST(keyless_remote_access_key) {
                   "models:\n  a: {model: /m/a.rad}\n"));
 }
 
+/* server.dashboard-lite: reaches every model's Config. It is the inverse of the keyless switch --
+ * it means something beside an API key -- so it is accepted with one; a word that is not true or
+ * false is refused by name. */
+TEST(dashboard_lite_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("server:\n  dashboard-lite: true\n  api-key: k\nmodels:\n  a: {model: /m/a.rad}\n", &fc),
+             RAD_OK);
+    for (const fleet::ModelEntry& m : fc.models) {
+        CHECK(m.cfg.dashboard_lite);
+        CHECK_EQ(m.cfg.given.at("--dashboard-lite"), "server.dashboard-lite");
+    }
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.models.front().cfg.dashboard_lite);
+    CHECK(refused("server:\n  dashboard-lite: maybe\nmodels:\n  a: {model: /m/a.rad}\n"));
+}
+
 /* memory.queue-reserve: the hardware queues a card keeps ready, for a fleet whose entries claim
  * whole cards (docs/MULTIMODEL.md §7.1). Its bound is the device's ceiling on queues a card holds
  * ahead of its streams, so 24 is the last accepted number and 25 is refused by name. */
