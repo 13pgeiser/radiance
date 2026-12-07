@@ -943,8 +943,8 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
             if (layer < 1 || layer >= n_model_layers)
                 return fail("control vector " + path + ": " + t.name +
                             " is outside this model's " + std::to_string(n_model_layers) + " layers");
-            if (t.n_dims != 2 || t.ne[0] != n_embd || t.ne[1] != 4)
-                return fail("control vector " + path + ": " + t.name + " must be [n_embd, 4]");
+            if (t.n_dims != 2 || t.ne[0] != n_embd || (t.ne[1] != 1 && t.ne[1] != 4))
+                return fail("control vector " + path + ": " + t.name + " must be [n_embd, hc] (hc=1 or 4)");
             if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
                 return fail("control vector " + path + ": " + t.name +
                             " is not F32 -- only an f32 direction is read");
@@ -1099,8 +1099,6 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
                 return fail("control vector " + path + ": cast n_routes and n_experts must be in 1..8");
             if (rlayer < 1 || rlayer >= n_model_layers)
                 return fail("control vector " + path + ": cast router_layer out of range");
-            if (file_rank != 4 * n_experts)
-                return fail("control vector " + path + ": cast rank must equal 4 * n_experts");
             if ((int64_t) pj.cast_bias.size() != n_routes || (int64_t) pj.cast_rmap.size() != n_routes * 3)
                 return fail("control vector " + path + ": cast router_bias / route_map size mismatch");
 
@@ -1108,18 +1106,24 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
             const GgufTensor* t_w  = f.tensor("router.w");
             if (!t_mu || !t_w)
                 return fail("control vector " + path + ": cast mode requires 'router.mu' and 'router.w' tensors");
-            if (t_mu->n_dims != 2 || t_mu->ne[0] != n_embd || t_mu->ne[1] != 4 ||
-                gguf_to_rad_dtype(t_mu->ggml_type) != RAD_F32)
-                return fail("control vector " + path + ": router.mu must be F32 [n_embd, 4]");
-            if (t_w->n_dims != 2 || t_w->ne[0] != n_embd || t_w->ne[1] != 4 * n_routes ||
+            const int64_t cast_hc = (t_mu->n_dims == 2) ? t_mu->ne[1] : 1;
+            const bool mu_ok =
+                ((t_mu->n_dims == 2 && t_mu->ne[0] == n_embd && (cast_hc == 1 || cast_hc == 4)) ||
+                 (t_mu->n_dims == 1 && t_mu->ne[0] == n_embd)) &&
+                gguf_to_rad_dtype(t_mu->ggml_type) == RAD_F32;
+            if (!mu_ok)
+                return fail("control vector " + path + ": router.mu must be F32 [n_embd, hc] (hc=1 or 4)");
+            if (file_rank != cast_hc * n_experts)
+                return fail("control vector " + path + ": cast rank must equal hc * n_experts");
+            if (t_w->n_dims != 2 || t_w->ne[0] != n_embd || t_w->ne[1] != cast_hc * n_routes ||
                 gguf_to_rad_dtype(t_w->ggml_type) != RAD_F32)
-                return fail("control vector " + path + ": router.w must be F32 [n_embd, 4*n_routes]");
+                return fail("control vector " + path + ": router.w must be F32 [n_embd, hc*n_routes]");
             const float* mu_p = (const float*) f.tensor_data(*t_mu);
             const float* w_p  = (const float*) f.tensor_data(*t_w);
             if (!mu_p || !w_p)
                 return fail("control vector " + path + ": router tensors lie outside the file");
 
-            const int64_t hn = 4 * n_embd;
+            const int64_t hn = cast_hc * n_embd;
             out->cast_router.resize((size_t) ((1 + n_routes) * hn + n_routes));
             for (int64_t i = 0; i < hn; ++i) {
                 if (!std::isfinite(mu_p[i])) return fail("control vector " + path + ": non-finite router.mu");
@@ -1212,10 +1216,10 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
                 return fail("control vector " + path + ": specify only one of router.ood_whiten or router.ood_inv_std");
             const GgufTensor* t_inv = t_wh ? t_wh : t_is;
             if (t_ood) {
-                if (t_ood->n_dims != 2 || t_ood->ne[0] != n_embd || t_ood->ne[1] < 4 ||
-                    (t_ood->ne[1] % 4) != 0 || gguf_to_rad_dtype(t_ood->ggml_type) != RAD_F32)
-                    return fail("control vector " + path + ": router.ood_basis must be F32 [n_embd, 4*R]");
-                const int64_t r_file = t_ood->ne[1] / 4;
+                if (t_ood->n_dims != 2 || t_ood->ne[0] != n_embd || t_ood->ne[1] < cast_hc ||
+                    (t_ood->ne[1] % cast_hc) != 0 || gguf_to_rad_dtype(t_ood->ggml_type) != RAD_F32)
+                    return fail("control vector " + path + ": router.ood_basis must be F32 [n_embd, hc*R]");
+                const int64_t r_file = t_ood->ne[1] / cast_hc;
                 if (pj.cast_ood_rank > 0 && pj.cast_ood_rank != r_file)
                     return fail("control vector " + path + ": cast.ood_rank (" +
                                 std::to_string(pj.cast_ood_rank) + ") does not match router.ood_basis rank (" +
@@ -1233,11 +1237,11 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
                 return fail("control vector " + path + ": cast.ood_rank > 0 requires 'router.ood_basis' tensor");
             }
             if (t_inv) {
-                const bool ok_2d = (t_inv->n_dims == 2 && t_inv->ne[0] == n_embd && t_inv->ne[1] == 4);
+                const bool ok_2d = (t_inv->n_dims == 2 && t_inv->ne[0] == n_embd && t_inv->ne[1] == cast_hc);
                 const bool ok_1d = (t_inv->n_dims == 1 && t_inv->ne[0] == hn);
                 if ((!ok_2d && !ok_1d) || gguf_to_rad_dtype(t_inv->ggml_type) != RAD_F32)
                     return fail("control vector " + path + ": " + t_inv->name +
-                                " must be F32 [n_embd, 4] or [4*n_embd]");
+                                " must be F32 [n_embd, hc] or [hc*n_embd]");
                 const float* wp = (const float*) f.tensor_data(*t_inv);
                 if (!wp) return fail("control vector " + path + ": " + t_inv->name + " lies outside the file");
                 out->cast_ood_whiten.resize((size_t) hn);
@@ -1387,18 +1391,21 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
         const GgufTensor* t_c  = f.tensor("tgate.c");
         if (!t_mu || !t_c)
             return fail("control vector " + path + ": token_gates requires 'tgate.mu' and 'tgate.c' tensors");
-        if (t_mu->n_dims != 2 || t_mu->ne[0] != n_embd || t_mu->ne[1] != 4 * n_gates ||
+        if (t_mu->n_dims != 2 || t_mu->ne[0] != n_embd || (t_mu->ne[1] % n_gates) != 0 ||
             gguf_to_rad_dtype(t_mu->ggml_type) != RAD_F32)
-            return fail("control vector " + path + ": tgate.mu must be F32 [n_embd, 4*n_gates]");
-        if (t_c->n_dims != 2 || t_c->ne[0] != n_embd || t_c->ne[1] != 4 * n_gates ||
+            return fail("control vector " + path + ": tgate.mu must be F32 [n_embd, hc*n_gates]");
+        const int64_t tgate_hc = t_mu->ne[1] / n_gates;
+        if (tgate_hc != 1 && tgate_hc != 4)
+            return fail("control vector " + path + ": tgate.mu stream count must be 1 or 4");
+        if (t_c->n_dims != 2 || t_c->ne[0] != n_embd || t_c->ne[1] != tgate_hc * n_gates ||
             gguf_to_rad_dtype(t_c->ggml_type) != RAD_F32)
-            return fail("control vector " + path + ": tgate.c must be F32 [n_embd, 4*n_gates]");
+            return fail("control vector " + path + ": tgate.c must be F32 [n_embd, hc*n_gates]");
         const float* mu_p = (const float*) f.tensor_data(*t_mu);
         const float* c_p  = (const float*) f.tensor_data(*t_c);
         if (!mu_p || !c_p)
             return fail("control vector " + path + ": tgate.mu / tgate.c lie outside the file");
 
-        const int64_t hn = 4 * n_embd;
+        const int64_t hn = tgate_hc * n_embd;
         out->tgate_tbl.resize((size_t) (2 * n_gates * hn));
         double worst_c_norm = 0.0;
         for (int64_t g = 0; g < n_gates; ++g) {
@@ -1518,10 +1525,10 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
             const GgufTensor* td = f.tensor("tgate.dir." + std::to_string(l));
             const float* combined_src = nullptr;
             if (td) {
-                if (td->n_dims != 2 || td->ne[0] != n_embd || td->ne[1] != 4 * n_gates ||
+                if (td->n_dims != 2 || td->ne[0] != n_embd || td->ne[1] != tgate_hc * n_gates ||
                     gguf_to_rad_dtype(td->ggml_type) != RAD_F32)
                     return fail("control vector " + path + ": " + td->name +
-                                " must be F32 [n_embd, 4*n_gates]");
+                                " must be F32 [n_embd, hc*n_gates]");
                 combined_src = (const float*) f.tensor_data(*td);
                 if (!combined_src)
                     return fail("control vector " + path + ": " + td->name + " lies outside the file");
@@ -1532,10 +1539,10 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
                 const float* src = nullptr;
                 std::string tname;
                 if (pg) {
-                    if (pg->n_dims != 2 || pg->ne[0] != n_embd || pg->ne[1] != 4 ||
+                    if (pg->n_dims != 2 || pg->ne[0] != n_embd || pg->ne[1] != tgate_hc ||
                         gguf_to_rad_dtype(pg->ggml_type) != RAD_F32)
                         return fail("control vector " + path + ": " + pg->name +
-                                    " must be F32 [n_embd, 4]");
+                                    " must be F32 [n_embd, hc]");
                     src = (const float*) f.tensor_data(*pg);
                     tname = pg->name;
                     if (!src)
