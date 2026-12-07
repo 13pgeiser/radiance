@@ -2,7 +2,7 @@
 // it loads the server's hour once, then asks five times a second for what came after its last sample and
 // appends it. Views read a scope through useScope and redraw when its version moves.
 import { useSyncExternalStore } from "react"
-import { HttpError, api, withModel, type FinishedRequest, type Fleet, type HistoryBody, type Stats } from "./api"
+import { HttpError, api, view, withModel, type FinishedRequest, type Fleet, type HistoryBody, type Stats } from "./api"
 
 const KEEP_S = 3600
 // The server samples five times a second while a page asks (once a second otherwise), so each
@@ -91,6 +91,7 @@ export class Scope<Live> {
       const since = this.series.end
       const sep = this.path.includes("?") ? "&" : "?"
       const b = await api<HistoryBody<Live>>(this.path + (since ? sep + "since=" + since : ""))
+      view.set(!!b.limited)
       this.series.append(b.t, b.c)
       if (b.requests?.length) {
         const have = new Set(this.finished.slice(-64).map((r) => r.id + ":" + r.at))
