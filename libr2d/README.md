@@ -33,7 +33,13 @@ tile is loaded by the lanes that read it, behind a barrier.
 | op | row | geometry |
 |---|---|---|
 | `gemm_nt` | `r2d_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K` |
+| `gemm_nt_bias` | `r2d_gemm_bias_bf16` | `dtype=bf16`, `act` none/`gelu`/`gelu_tanh`, bf16 or f32 bias, any `M`, `N`, `K`, `res` may be `y` |
 | `attn_paged` | `r2d_attn_paged_h64` / `_h128` / `_h256` | `q_dtype=bf16`, `kv_dtype=bf16`, head 64/128/256, any `gqa`, `block_size`, `q_len`; causal, sliding window, ragged `cu_seqlens` |
+| `attn_dense` | `r2d_attn_dense_h64` / `_h128` / `_h256` | `dtype=bf16`, head 64/128/256, any `gqa` and ragged `cu_seqlens`; causal, `window`, `window_right`, `block`, `cu_div` as bounds |
+| `logits_gemm` | `r2d_logits_gemm_bf16` | `dtype=bf16`, `n_embd <= 2048`, any `M` and `n_vocab` |
+| `gdn_kkt_solve` | `r2d_gdn_kkt_solve_k128_c64` | head_k 128, chunk 64 |
+| `gdn_chunk_scan` | `r2d_gdn_chunk_scan_k128_v128_c64` | head_k 128, head_v 128, chunk 64, f32 or f16 state |
+| `gdn_recurrent_update` | `r2d_gdn_recurrent_update_k128_v128_bf16` | head_k 128, head_v 128, `state_form=per_candidate` |
 
 `r2d_gemm_bf16` has two arms behind one row, because a GEMM sees one row at decode and thousands in
 a prefill chunk:
@@ -47,11 +53,22 @@ a prefill chunk:
   low five bits for the 8 rows a lane group reads -- so neither fetch replays. One lane does 256
   MACs for 48 LDS dwords.
 
-Numerics are libref's: f32 MACs in ascending k, one rounding an add, no FMA contraction
-(`rad_hipify` compiles these units `-ffp-contract=off`) and no reassociation, with bf16 widened by a
-16-bit shift. `rad-kbench` therefore compares an libr2d answer bit for bit rather than inside a
-tolerance, and `libr2d` scores 1.4e-4 relative L2 on `data/kernels.rkb` against the oracle -- the
-residual is the output's own bf16 narrowing.
+`r2d_gemm_bias_bf16` is the same tile over a different store, and it is what a vision tower is
+made of: every linear of a Qwen-VL block is `gemm_nt_bias`, and the residual is usually the
+output's own buffer. The store rounds where the unfused chain of three tensors rounds -- the
+biased product, then the activation of that stored value, then the residual add -- and it runs in
+the thread that owns the element, after the whole product is in its registers, which is what makes
+`res` aliasing `y` safe. The activations are OCML's `erff`/`tanhf` where libref evaluates both in
+double and rounds once, so a `gelu` stage can differ from libref by a bf16 step on an element
+sitting near a rounding boundary; `act=none` and the residual add are exact.
+
+Numerics are libref's: f32 MACs, one rounding an add, no FMA contraction (`rad_hipify` compiles
+these units `-ffp-contract=off`) and no reassociation, with bf16 widened by a 16-bit shift. The
+tiled arm carries each output through the whole K in one lane, in ascending k, so its answer is
+libref's bit for bit -- `rad-kbench` measures 0.000e+00 on every `gemm_nt` and `gemm_nt_bias` case
+it records. The decode arm splits K over eight lanes and sums the eight partials in a lane tree,
+which is a different order of the same arithmetic: 4e-5 relative L2 at `M <= 16`, with up to one
+bf16 step on an element that order moves across a rounding boundary.
 
 `r2d_attn_paged` is one wave a (query row, query head): the lanes split the head into
 head_dim / 32 elements each, so a key is one dword a lane group and the dot is one wave butterfly.
@@ -59,22 +76,27 @@ The key loop is a single pass -- running max, running sum, and the value accumul
 `exp(m_old - m_new)` -- so each KV byte is read once, which is what a decode is bound by, and the
 mask is applied as bounds (`jlo`, `jhi`), never per key.
 
+`r2d_attn_dense` is the same row shape as the paged kernel -- one wave a (query row, query head),
+lanes splitting the head, the mask as bounds -- because a tower is a handful of layers run once per
+picture. It reads its keys once per query row, which is the shape it would stop being for a real
+image: at 4096 patches (a 1024 x 1024 image) an encoder layer's attention costs 63 ms on gfx1031
+against 4.7 TFLOP/s of GEMM in the same layer, 80% of the pass, because 100 MB of K and V are
+streamed per layer rather than amortized over a query tile. A flash-style kernel that held a block
+of query rows would amortize them; that is the row this one grows into.
+
 ## What is not here (yet)
 
-Everything else: the KV store, the norms, the fused quantisers, the MoE GEMMs, the sampler, and the
-gated delta net's chunked prefill (`gdn_kkt_solve`, `gdn_chunk_scan`) that a hybrid model such as
-Qwen3.5 needs before it starts. Those ops come from `libgeneric`, which the loader ranks immediately behind this library
-(`rad_plugin_uses_generic` -> 1), so a model serves on RDNA2 today with this row and libgeneric's
-rows, and the next rows added here replace one generic kernel at a time. The order they are worth
-adding, measured with `rad-kbench --bench` on a gfx1031:
+The KV store, the norms, the fused quantisers, the MoE GEMMs and the sampler come from
+`libgeneric`, which the loader ranks immediately behind this library
+(`rad_plugin_uses_generic` -> 1). With those rows and the ones above, a Qwen3.5 container serves
+end to end on RDNA2 -- trunk, lm head and vision tower -- and the next rows added here replace one
+generic kernel at a time. Measured on a gfx1031, the ones worth adding next:
 
-1. `gdn_kkt_solve` and `gdn_chunk_scan` -- the chunked delta-rule prefill of a hybrid
-   linear-attention model, at head_k 128, head_v 128, chunk 64 (libv20's algorithm, wave64 ->
-   wave32);
-2. `attn_dense` at head_dim 64, non-causal bf16 -- the vision tower's attention, which libgeneric
-   serves only at f32/256;
-3. `gemm_nt_q` at `i8a8`/`i8a8h` -- the quantised trunk of every IQR container, the same tile with
-   `v_dot4_i32_i8` in place of the f32 MACs (4 MACs a lane a cycle).
+1. `attn_dense` as a query-tiled (flash) kernel, which is the encoder's bottleneck as above;
+2. `gemm_nt_q` at `i8a8`/`i8a8h` -- the quantised trunk of every IQR container, the same tile with
+   `v_dot4_i32_i8` in place of the f32 MACs (4 MACs a lane a cycle);
+3. `rmsnorm`, `layernorm`, `rope` and `grid_embed` -- libgeneric serves them on the card today, one
+   row each, and a row here would only be faster.
 
 ## Building
 

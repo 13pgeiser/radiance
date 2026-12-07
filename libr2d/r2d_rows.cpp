@@ -34,6 +34,16 @@ static const RadConstraint cGemmBf16[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
 };
 
+/* gemm_nt_bias, the op a vision tower is made of: the same tile with the bias, the activation and
+ * the residual in the store. Both activations the schema names are instantiated, and the bias
+ * stream may be the checkpoint's bf16 or a converted container's f32, so nothing about the op is
+ * left to the host. `K` is unconstrained: a K tail is staged as zeros. */
+static const RadConstraint cGemmBiasBf16[] = {
+    C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_IN("act", "none gelu gelu_tanh"),
+};
+
 /* Paged attention over a bf16 cache, one row a head width: the lanes split the head into
  * head_dim / 32 elements each, so 64, 128 and 256 are the three the kernel is instantiated for and
  * a card is never handed a height it would have to refuse at launch. */
@@ -83,6 +93,16 @@ static const RadKernelInfo kKernels[] = {
                    /* launch, scratch, layout, relayout, opd_shape (ROW_DEV_NOTUNE supplies the
                     * tunable axes and init/fini) */
                    r2d_rad_gemm_bf16, nullptr, nullptr, nullptr, r2d_shape_gemm_bf16),
+
+    ROW_DEV_NOTUNE("r2d_gemm_bias_bf16", "gemm_nt_bias", "gemm",
+                   "RDNA2 wave32 biased bf16 GEMM: the 64x64 tile of r2d_tile64.h, with the "
+                   "bias, the activation (exact or tanh GELU) and the residual in the store, each "
+                   "step rounded as a separate tensor would be",
+                   "dtype=bf16, act none/gelu/gelu_tanh, bf16 or f32 bias, any M, N, K; `res` may "
+                   "be the output itself",
+                   "bf16 a, b, res and y, bf16 or f32 bias -> bf16 y",
+                   R2D_PRIO, cGemmBiasBf16,
+                   r2d_rad_gemm_nt_bias, nullptr, nullptr, nullptr, r2d_shape_gemm_nt_bias),
 
     ROW_DEV_NOTUNE("r2d_attn_paged_h64", "attn_paged", "attn",
                    "RDNA2 wave32 paged attention, head 64: one wave a (row, head), online softmax, "

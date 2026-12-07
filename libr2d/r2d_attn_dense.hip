@@ -10,6 +10,11 @@
  *   cu  [n_seq + 1]                   i32, each segment's rows are [cu[s], cu[s + 1])
  *   out [tokens, q_heads,  head_dim]  bf16
  *
+ * The pitches are the op's declaration, not heads * head_dim: a vision tower hands q, k and v as
+ * three column slices of one fused qkv plane (r2d_plane3), so a row is `3 * heads * head_dim` long
+ * and a head 64 elements inside it. `out` is a plane of its own in every layout the engine
+ * produces, which the same helper reads.
+ *
  * One wave handles one (query row, query head): the lanes split the head, EPL = head_dim / 32
  * elements each, so a key is one wave reduction and the key range is a single streaming pass with
  * an online softmax. The mask is applied as bounds rather than per key, exactly as libref computes
@@ -52,7 +57,7 @@ __global__ __launch_bounds__(256) void attn_dense_kernel(
     const uint16_t* __restrict__ v, const int32_t* __restrict__ cus,
     uint16_t* __restrict__ out, int rows, int q_heads, int kv_heads, int gqa, int hd,
     int causal, int window, int wright, int block, int cdiv, float scale,
-    int n_seq, int q_len) {
+    int n_seq, int q_len, int q_hs, int q_ts, int kv_hs, int kv_ts, int o_hs, int o_ts) {
     constexpr int kEpl = EPL;
     const int lane = (int)threadIdx.x & (kWave - 1);
     const int wave = (int)threadIdx.x / kWave;
@@ -98,7 +103,7 @@ __global__ __launch_bounds__(256) void attn_dense_kernel(
     if (jlo < b0) jlo = b0;
     if (jhi > b1) jhi = b1;
 
-    uint16_t* op = out + (long long)tok * q_heads * hd + (long long)h * hd + lane * kEpl;
+    uint16_t* op = out + (long long)tok * o_ts + (long long)h * o_hs + lane * kEpl;
     if (jhi <= jlo) {
 #pragma unroll
         for (int d = 0; d < kEpl; ++d) op[d] = 0;
@@ -106,16 +111,16 @@ __global__ __launch_bounds__(256) void attn_dense_kernel(
     }
 
     float qv[kEpl];
-    dense_load<EPL>(q + (long long)tok * q_heads * hd + (long long)h * hd + lane * kEpl, qv);
+    dense_load<EPL>(q + (long long)tok * q_ts + (long long)h * q_hs + lane * kEpl, qv);
 
     float acc[kEpl];
 #pragma unroll
     for (int d = 0; d < kEpl; ++d) acc[d] = 0.0f;
 
     float m = -INFINITY, l = 0.0f;
-    const long long k_step = (long long)kv_heads * hd;
-    const long long v_step = (long long)kv_heads * hd;
-    const long long kh_off = (long long)kh * hd + lane * kEpl;
+    const long long k_step = (long long)kv_ts;
+    const long long v_step = (long long)kv_ts;
+    const long long kh_off = (long long)kh * kv_hs + lane * kEpl;
 
     for (long long j = jlo; j < jhi; ++j) {
         const uint16_t* kp = k + j * k_step + kh_off;
@@ -175,15 +180,23 @@ extern "C" int r2d_rad_attn_dense(const RadArgs* a, RadStream stream) {
     if (gqa < 1 || window < 0 || wright < 0 || block < 0 || cdiv < 1) return R2D_NO(RAD_E_SHAPE);
     if (wright > 0 && (causal || window == 0)) return R2D_NO(RAD_E_SHAPE);
 
-    long long rows = 0, qh = 0, rows_k = 0, kvh = 0, rows_v = 0, kvhv = 0, rows_o = 0, oh = 0;
-    if (!r2d_view3(Q, hd, &rows, &qh)) return R2D_NO(RAD_E_SHAPE);
-    if (!r2d_view3(K, hd, &rows_k, &kvh)) return R2D_NO(RAD_E_SHAPE);
-    if (!r2d_view3(V, hd, &rows_v, &kvhv)) return R2D_NO(RAD_E_SHAPE);
-    if (!r2d_view3(O, hd, &rows_o, &oh)) return R2D_NO(RAD_E_SHAPE);
+    /* A tower hands q, k and v as three column slices of one fused qkv plane, so the head and
+     * token pitches are the op's declaration rather than heads * head_dim (r2d_plane3). The dword
+     * loads need an even element offset in every one of them. */
+    long long rows = 0, qh = 0, q_hs = 0, q_ts = 0;
+    long long rows_k = 0, kvh = 0, k_hs = 0, k_ts = 0;
+    long long rows_v = 0, kvhv = 0, v_hs = 0, v_ts = 0;
+    long long rows_o = 0, oh = 0, o_hs = 0, o_ts = 0;
+    if (!r2d_plane3(Q, hd, &rows, &qh, &q_hs, &q_ts)) return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_plane3(K, hd, &rows_k, &kvh, &k_hs, &k_ts)) return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_plane3(V, hd, &rows_v, &kvhv, &v_hs, &v_ts)) return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_plane3(O, hd, &rows_o, &oh, &o_hs, &o_ts)) return R2D_NO(RAD_E_SHAPE);
     if (kvh != kvhv || rows_k != rows || rows_v != rows || rows_o != rows || oh != qh)
         return R2D_NO(RAD_E_SHAPE);
     if (rows <= 0 || qh <= 0 || kvh <= 0 || qh % gqa != 0 || qh / gqa != kvh)
         return R2D_NO(RAD_E_SHAPE);
+    if ((hd | q_hs | q_ts | k_hs | k_ts | v_hs | v_ts | o_hs | o_ts) & 1)
+        return R2D_NO(RAD_E_STRIDE);
 
     long long n_seq = 1, q_len = rows;
     if (CU) {
@@ -208,7 +221,8 @@ extern "C" int r2d_rad_attn_dense(const RadArgs* a, RadStream stream) {
             (const uint16_t*)Q->data, (const uint16_t*)K->data, (const uint16_t*)V->data,          \
             CU ? (const int32_t*)CU->data : nullptr, (uint16_t*)O->data, (int)rows, (int)qh,       \
             (int)kvh, (int)gqa, (int)hd, (int)causal, (int)window, (int)wright, (int)block,        \
-            (int)cdiv, scale, (int)n_seq, (int)q_len);                                            \
+            (int)cdiv, scale, (int)n_seq, (int)q_len, (int)q_hs, (int)q_ts, (int)k_hs, (int)k_ts,  \
+            (int)o_hs, (int)o_ts);                                                                \
     } while (0)
 
     if (hd == 64)       R2D_DENSE(2);

@@ -47,6 +47,18 @@ int r2d_shape_gemm_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     R2D_PICK(list);
 }
 
+/* gemm_nt_bias's: a, b, bias, res, y, as in the schema and in libr3d's and libr4d's hooks of the
+ * same op, so one fixture covers all three. The bias is drawn at the activation dtype: that is
+ * what a checkpoint's own tower ships, and a converted f32 one is the same values widened. */
+int r2d_shape_gemm_nt_bias(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, K), opd(D, N, K), opd(D, N), opd(D, M, N),
+                                opd(D, M, N) };
+    R2D_PICK(list);
+}
+
 /* attn_paged over a bf16 cache: q, kv_cache, block_table, seqused, no descales, out. The same
  * eight operands libr3d's and libr4d's hooks describe, so one fixture covers both. */
 int r2d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
