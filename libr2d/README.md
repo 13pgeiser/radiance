@@ -33,14 +33,28 @@ tile is loaded by the lanes that read it, behind a barrier.
 | op | row | geometry |
 |---|---|---|
 | `gemm_nt` | `r2d_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K` |
+| `gemm_nt_q` | `r2d_gemm_i8a8h` | `dtype=i8a8h`, `group=256`, `K % 256 == 0`, any `M`, `N`; int8 codes both sides, one f32 scale per (row, 256) for the activation and one bf16 a row for the weight |
 | `gemm_nt_bias` | `r2d_gemm_bias_bf16` | `dtype=bf16`, `act` none/`gelu`/`gelu_tanh`, bf16 or f32 bias, any `M`, `N`, `K`, `res` may be `y` |
 | `attn_paged` | `r2d_attn_paged_h64` / `_h128` / `_h256` | `q_dtype=bf16`, `kv_dtype=bf16`, head 64/128/256, any `gqa`, `block_size`, `q_len`; causal, sliding window, ragged `cu_seqlens` |
-| `attn_dense` | `r2d_attn_dense_q64` | `dtype=bf16`, head 64, `causal=0`, any `gqa` and ragged `cu_seqlens`; one thread a query row, the key rows amortized over the wave's 32 rows |
+| `attn_dense` | `r2d_attn_dense_q64` / `_q72` | `dtype=bf16`, head 64 or 72, `causal=0`, any `gqa` and ragged `cu_seqlens`; one thread a query row, the key rows amortized over the wave's 32 rows |
 | `attn_dense` | `r2d_attn_dense_h64` / `_h128` / `_h256` | `dtype=bf16`, head 64/128/256, any `gqa` and ragged `cu_seqlens`; causal, `window`, `window_right`, `block`, `cu_div` as bounds |
+| `sam_attn` | `r2d_sam_attn_bf16` | `dtype=bf16`, head 64, any `n_head` and grid; windowed-within, global grid-wide, decomposed relative position resampled on read |
 | `logits_gemm` | `r2d_logits_gemm_bf16` | `dtype=bf16`, `n_embd <= 2048`, any `M` and `n_vocab` |
+| `logits_gemm` | `r2d_logits_gemm_i8` | `dtype=bf16`, `n_embd >= 2049` and a multiple of 128, any `M`; the head stored as int8 codes with a bf16 scale per (row, 128) |
+| `rmsnorm_had_quant_i8g` | `r2d_rmsnorm_had_quant_i8g` | `group=256`, `n % 256 == 0`, `dtype=bf16`; optional residual and unrotated bf16 output |
+| `had_quant_act_i8g` | `r2d_had_quant_act_i8g` / `_g128` | `group=256` / `group=128`, `dtype=bf16` |
+| `gated_had_quant_i8g` | `r2d_gated_had_quant_i8g` | `group=256`, `act` `silu`/`sigmoid`, `dtype=bf16` |
+| `gate_had_quant_i8g` | `r2d_gate_had_quant_i8g` | `group=256`, `act` `silu`/`sigmoid`, `dtype=bf16` |
 | `gdn_kkt_solve` | `r2d_gdn_kkt_solve_k128_c64` | head_k 128, chunk 64 |
 | `gdn_chunk_scan` | `r2d_gdn_chunk_scan_k128_v128_c64` | head_k 128, head_v 128, chunk 64, f32 or f16 state |
 | `gdn_recurrent_update` | `r2d_gdn_recurrent_update_k128_v128_bf16` | head_k 128, head_v 128, `state_form=per_candidate` |
+| `gdn_conv_recurrent_update` | `r2d_gdn_conv_recurrent_update_k128_v128_bf16` | head_k 128, head_v 128, `conv_width=4`, `q_len <= 8`, `state_form=per_candidate` |
+| `gdn_conv_recurrent_update_had` | `r2d_gdn_conv_recurrent_update_had_k128_v128_g256` / `_k128_v128` | the same step with the rotated int8 epilogue, one scale a pair of heads at `group=256` or a head at 128 |
+| `moe_scatter` | `r2d_moe_scatter_i32` | any `M`, `top_k`, `n_expert <= 512`, `expert_base` any slice, `protect` up to eight experts |
+| `moe_gather` | `r2d_moe_gather_bf16` | `dtype=bf16`, any `M`, `n`, `top_k <= 64`; the sum over a token's slots in ascending slot order |
+| `moe_gemm` | `r2d_moe_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K`, `n_expert <= 65536`, both `a_order` readings |
+| `router_gemm_topk_scatter` | `r2d_router_gemm_topk_scatter_bf16` | `dtype=bf16`, `M <= 64`, `n_expert <= 512`, `top_k <= 32`; the router product, the selection and the sort as one op |
+
 
 `r2d_gemm_bf16` has two arms behind one row, because a GEMM sees one row at decode and thousands in
 a prefill chunk:
@@ -95,16 +109,18 @@ back because a wave of 32 rows is under a SIMD's worth of work.
 
 ## What is not here (yet)
 
-The KV store, the norms, the fused quantisers, the MoE GEMMs and the sampler come from
-`libgeneric`, which the loader ranks immediately behind this library
-(`rad_plugin_uses_generic` -> 1). With those rows and the ones above, a Qwen3.5 container serves
-end to end on RDNA2 -- trunk, lm head and vision tower -- and the next rows added here replace one
-generic kernel at a time. Measured on a gfx1031, the ones worth adding next:
+The KV store, the plain norms, the rope and the sampler still come from `libgeneric`, which the
+loader ranks immediately behind this library (`rad_plugin_uses_generic` -> 1). With the rows above
+and those, three containers serve end to end on a gfx1031 -- Qwen3.5-0.8B (bf16 trunk and tower),
+Qwen3.5-9B as a rotated int8 container (i8a8h trunk, int8 head, 27-block tower at head 72) and
+Unlimited-OCR (bf16 Llama-MoE with its router and its SAM tower) -- with no op left on the host and
+nothing left in the container's mapping. What is still worth a row:
 
-1. `gemm_nt_q` at `i8a8`/`i8a8h` -- the quantised trunk of every IQR container, the same tile with
-   `v_dot4_i32_i8` in place of the f32 MACs (4 MACs a lane a cycle);
-3. `rmsnorm`, `layernorm`, `rope` and `grid_embed` -- libgeneric serves them on the card today, one
-   row each, and a row here would only be faster.
+1. `rmsnorm`, `layernorm`, `rope` and `grid_embed` -- libgeneric serves them on the card today, one
+   row each, and a row here would only be faster;
+2. the per-row (`*_i8`) quantiser twins, which the routed and drafter arms declare;
+3. `gdn_recurrent_update` and its `_had` form at `state_form=anchor`, the form a speculative decode
+   needs; nothing on this machine serves it, so a drafter cannot run on RDNA2 yet.
 
 ## Building
 
