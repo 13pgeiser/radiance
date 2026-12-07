@@ -16,6 +16,17 @@ int r2d_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_attn_paged(const RadArgs*, RadStream);
 int r2d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 
+/* --- dense attention (r2d_attn_dense.hip) --- */
+int r2d_rad_attn_dense(const RadArgs*, RadStream);
+
+/* --- lm head (r2d_logits.hip) --- */
+int r2d_rad_logits_gemm(const RadArgs*, RadStream);
+
+/* --- gated delta net (r2d_gdn.hip, r2d_gdn_recurrent.hip) --- */
+int r2d_rad_gdn_kkt_solve(const RadArgs*, RadStream);
+int r2d_rad_gdn_chunk_scan(const RadArgs*, RadStream);
+int r2d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
+
 #ifdef __cplusplus
 }
 #endif

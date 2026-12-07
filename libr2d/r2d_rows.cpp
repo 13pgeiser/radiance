@@ -47,6 +47,31 @@ R2D_ATTN_CONS(128);
 R2D_ATTN_CONS(256);
 #undef R2D_ATTN_CONS
 
+/* Dense attention: the same three head widths, the query and the cache at the op's one `dtype`.
+ * No row of this op constrains M: a recorded geometry may carry it as the declared range, and a
+ * constraint on a parameter the geometry does not resolve as a value does not hold. */
+#define R2D_DENSE_CONS(HD)                                                                       \
+    static const RadConstraint cAttnDense##HD[] = {                                              \
+        C_IN("dtype", "bf16"), C_EQ("head_dim", HD), C_GE("gqa", 1),                             \
+    }
+R2D_DENSE_CONS(64);
+R2D_DENSE_CONS(128);
+R2D_DENSE_CONS(256);
+#undef R2D_DENSE_CONS
+
+/* The gated delta net's chunked prefill, at the geometry Qwen3.5's linear layers declare. */
+static const RadConstraint cGdnKkt[]  = { C_EQ("head_k", 128), C_EQ("chunk", 64) };
+static const RadConstraint cGdnScan[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
+                                          C_EQ("chunk", 64) };
+
+/* The lm head. `n_embd` is bounded by the width of the activation row a block stages in LDS; the
+ * `anchor` state form is a second contract with its own replay layout, which libref declines too
+ * and this library leaves to the row that serves it. */
+static const RadConstraint cLogitsBf16[] = { C_IN("dtype", "bf16"), C_LE("n_embd", 2048),
+                                             C_GE("n_vocab", 1) };
+static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
+                                               C_IN("state_form", "per_candidate") };
+
 /* ================================================================== rows */
 
 static const RadKernelInfo kKernels[] = {
@@ -80,6 +105,61 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 q, bf16 paged kv, i32 block table and seqused -> bf16 out",
                    R2D_PRIO, cAttnPaged256,
                    r2d_rad_attn_paged, nullptr, nullptr, nullptr, r2d_shape_attn_paged),
+
+    ROW_DEV_NOTUNE("r2d_attn_dense_h64", "attn_dense", "attn",
+                   "RDNA2 wave32 dense varlen attention, head 64: one wave a (row, head), causal, "
+                   "window, block and ragged cu_seqlens as bounds",
+                   "dtype=bf16, head_dim=64, any gqa/lengths",
+                   "bf16 q, k, v, i32 cu_seqlens -> bf16 out",
+                   R2D_PRIO, cAttnDense64,
+                   r2d_rad_attn_dense),
+
+    ROW_DEV_NOTUNE("r2d_attn_dense_h128", "attn_dense", "attn",
+                   "RDNA2 wave32 dense varlen attention, head 128",
+                   "dtype=bf16, head_dim=128, any gqa/lengths",
+                   "bf16 q, k, v, i32 cu_seqlens -> bf16 out",
+                   R2D_PRIO, cAttnDense128,
+                   r2d_rad_attn_dense),
+
+    ROW_DEV_NOTUNE("r2d_attn_dense_h256", "attn_dense", "attn",
+                   "RDNA2 wave32 dense varlen attention, head 256",
+                   "dtype=bf16, head_dim=256, any gqa/lengths",
+                   "bf16 q, k, v, i32 cu_seqlens -> bf16 out",
+                   R2D_PRIO, cAttnDense256,
+                   r2d_rad_attn_dense),
+
+    ROW_DEV_NOTUNE("r2d_gdn_kkt_solve_k128_c64", "gdn_kkt_solve", "gdn",
+                   "RDNA2 wave32 gdn chunk preamble: blocked 16 -> 32 -> 64 f32 inverse, "
+                   "varlen via cu",
+                   "head_k 128, chunk 64, any value-head ratio",
+                   "bf16 k, f32 beta and gate -> bf16 A",
+                   R2D_PRIO, cGdnKkt,
+                   r2d_rad_gdn_kkt_solve),
+
+    ROW_DEV_NOTUNE("r2d_gdn_chunk_scan_k128_v128_c64", "gdn_chunk_scan", "gdn",
+                   "RDNA2 wave32 gated delta net chunked scan, the state in registers (f32 or f16 "
+                   "cache)",
+                   "head_k 128, head_v 128, chunk 64, varlen via cu, optional h0/ht/state_idx",
+                   "bf16 q/k/v/o and A, f32 gate and beta -> bf16 o, optional state",
+                   R2D_PRIO, cGdnScan,
+                   r2d_rad_gdn_chunk_scan),
+
+    ROW_DEV_NOTUNE("r2d_gdn_recurrent_update_k128_v128_bf16", "gdn_recurrent_update", "gdn",
+                   "RDNA2 wave32 gdn decode recurrence: the 128x128 state in registers, the gated "
+                   "RMS norm folded in, per_candidate slots",
+                   "head_k 128, head_v 128, state_form per_candidate, f32 or f16 state, any "
+                   "q_len and head ratio",
+                   "bf16 q/k/v/o and z, f32 a/b/A_log/dt_bias/norm_w -> bf16 o, in-place state",
+                   R2D_PRIO, cGdnRecurrent,
+                   r2d_rad_gdn_recurrent_update),
+
+    ROW_DEV_NOTUNE("r2d_logits_gemm_bf16", "logits_gemm", "head",
+                   "RDNA2 wave32 lm head: one wave a vocabulary row, the head's bytes read once, "
+                   "f32 logits",
+                   "dtype=bf16, n_embd <= 2048, any M and n_vocab",
+                   "bf16 hout and head -> f32 logits",
+                   R2D_PRIO, cLogitsBf16,
+                   r2d_rad_logits_gemm),
 };
 
 /* ================================================================== plugin exports */

@@ -63,6 +63,161 @@ static inline long long r2d_rows_pitch(const RadTensor* t, long long n, long lon
     return trail == n ? r2d_row_pitch(t) : -1;
 }
 
+/* ================================================================== dense operand views
+ *
+ * The GDN and dense-attention kernels index (token, head, element) arithmetically, so an operand
+ * they read has to be dense in that order: element stride 1, head stride `width`, token stride
+ * heads * width. These helpers check exactly that and return the extents, which refuses an exotic
+ * layout instead of reading it at the wrong offsets. Leading unit extents are dropped, so a
+ * [1, T, H, D] view of the same memory is accepted.
+ */
+
+/* [tokens, heads, width], also accepted flattened as [tokens, heads * width]. Only padding above
+ * three extents is dropped: a leading 1 there is a batch of one, while a leading 1 *of* the three
+ * is a single token with `heads` heads, and the two read the same bytes differently. */
+static inline int r2d_view3(const RadTensor* t, long long width, long long* tokens,
+                            long long* heads) {
+    if (!t || t->rank < 1 || width <= 0) return 0;
+    int r0 = 0;
+    while ((int)t->rank - r0 > 3 && t->shape[r0] == 1) ++r0;
+    const int rk = (int)t->rank - r0;
+    const long long n = t->shape[r0];
+    if (n <= 0) return 0;
+    if (rk == 1) {
+        if (t->stride[r0] != 1 || n % width != 0) return 0;
+        *tokens = 1;
+        *heads  = n / width;
+        return *heads > 0;
+    }
+    if (rk == 2) {
+        const long long w = t->shape[r0 + 1];
+        if (w <= 0 || w % width != 0 || t->stride[r0 + 1] != 1 || t->stride[r0] != w) return 0;
+        *tokens = n;
+        *heads  = w / width;
+        return 1;
+    }
+    if (rk != 3) return 0;
+    const long long h = t->shape[r0 + 1];
+    if (h <= 0 || t->shape[r0 + 2] != width) return 0;
+    if (t->stride[r0 + 2] != 1 || t->stride[r0 + 1] != width || t->stride[r0] != h * width)
+        return 0;
+    *tokens = n;
+    *heads  = h;
+    return 1;
+}
+
+/* [tokens, width] (a per-token scalar series: beta, the gate), also accepted as one row. */
+static inline int r2d_view2(const RadTensor* t, long long* tokens, long long* width) {
+    if (!t || t->rank < 1) return 0;
+    int r0 = 0;
+    while (r0 < (int)t->rank - 1 && t->shape[r0] == 1) ++r0;
+    const int rk = (int)t->rank - r0;
+    if (rk == 1) {
+        if (t->stride[r0] != 1 || t->shape[r0] <= 0) return 0;
+        *tokens = 1;
+        *width  = t->shape[r0];
+        return 1;
+    }
+    if (rk != 2) return 0;
+    const long long n = t->shape[r0], w = t->shape[r0 + 1];
+    if (n <= 0 || w <= 0 || t->stride[r0 + 1] != 1 || t->stride[r0] != w) return 0;
+    *tokens = n;
+    *width  = w;
+    return 1;
+}
+
+/* [tokens, heads, width] at whatever pitches: element stride 1 and the last extent exactly
+ * `width`, which is what a kernel indexing (token, head, element) needs; the head and token
+ * pitches come back as declared, so a head that is a column slice of a fused projection is
+ * accepted. A flattened [tokens, heads * width] is the same bytes with a head pitch of `width`. */
+static inline int r2d_plane3(const RadTensor* t, long long width, long long* tokens,
+                             long long* heads, long long* hstride, long long* tstride) {
+    if (!t || t->rank < 1 || width <= 0) return 0;
+    int r0 = 0;
+    while ((int)t->rank - r0 > 3 && t->shape[r0] == 1) ++r0;
+    const int rk = (int)t->rank - r0;
+    const int last = (int)t->rank - 1;
+    if (rk == 1) {
+        const long long w = t->shape[last];
+        if (w <= 0 || w % width != 0 || t->stride[last] != 1) return 0;
+        *tokens  = 1;
+        *heads   = w / width;
+        *hstride = width;
+        *tstride = 0;
+        return 1;
+    }
+    if (rk == 2) {
+        const long long w = t->shape[last];
+        if (w <= 0 || w % width != 0 || t->stride[last] != 1) return 0;
+        if (t->shape[r0] <= 0) return 0;
+        *tokens  = t->shape[r0];
+        *heads   = w / width;
+        *hstride = width;
+        *tstride = t->stride[r0];
+        return 1;
+    }
+    if (rk != 3) return 0;
+    if (t->shape[last] != width || t->stride[last] != 1) return 0;
+    if (t->shape[r0] <= 0 || t->shape[r0 + 1] <= 0) return 0;
+    *tokens  = t->shape[r0];
+    *heads   = t->shape[r0 + 1];
+    *hstride = t->stride[r0 + 1];
+    *tstride = t->stride[r0];
+    return 1;
+}
+
+/* [tokens, width] at whatever row pitch (the gated delta net reads its decay and beta as columns
+ * of a fused projection). */
+static inline int r2d_pitch2(const RadTensor* t, long long* tokens, long long* width,
+                             long long* pitch) {
+    if (!t || t->rank < 1) return 0;
+    int r0 = 0;
+    while (r0 < (int)t->rank - 1 && t->shape[r0] == 1) ++r0;
+    const int rk = (int)t->rank - r0;
+    const int last = (int)t->rank - 1;
+    if (rk == 1) {
+        if (t->shape[last] <= 0 || t->stride[last] != 1) return 0;
+        *tokens = 1;
+        *width  = t->shape[last];
+        *pitch  = 0;
+        return 1;
+    }
+    if (rk != 2) return 0;
+    if (t->shape[r0] <= 0 || t->shape[last] <= 0 || t->stride[last] != 1) return 0;
+    *tokens = t->shape[r0];
+    *width  = t->shape[last];
+    *pitch  = t->stride[r0];
+    return 1;
+}
+
+/* The recurrent state, [N, heads, head_v, head_k] at its own slot and head strides (a pool may
+ * pad either). A per-sequence slot is meaningless when the batch is one sequence, so the
+ * rank-3 / rank-2 spellings of that case are accepted with a zero slot stride. */
+static inline int r2d_state_strides(const RadTensor* t, long long K, long long N, long long H,
+                                    long long* slot, long long* head) {
+    if (!t || t->rank < 2) return 0;
+    int r0 = 0;
+    while (r0 < (int)t->rank - 1 && t->shape[r0] == 1) ++r0;
+    const int rk = (int)t->rank - r0;
+    if (t->stride[t->rank - 1] != 1 || t->stride[t->rank - 2] != K) return 0;
+    if (rk >= 4) {
+        if (t->shape[r0] < N || t->shape[r0 + 1] < H || t->shape[r0 + 2] <= 0) return 0;
+        *slot = t->stride[r0];
+        *head = t->stride[r0 + 1];
+        return 1;
+    }
+    if (N != 1) return 0;
+    *slot = 0;
+    if (rk == 3) {
+        if (t->shape[r0] < H) return 0;
+        *head = t->stride[r0];
+        return 1;
+    }
+    if (H != 1) return 0;
+    *head = 0;
+    return 1;
+}
+
 static inline int r2d_aligned(const void* p, unsigned bytes) {
     return p ? (((uintptr_t)p & (uintptr_t)(bytes - 1)) == 0) : 1;
 }

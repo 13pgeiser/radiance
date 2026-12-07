@@ -167,36 +167,39 @@ extern "C" int r2d_rad_attn_paged(const RadArgs* a, RadStream stream) {
         return R2D_NO(RAD_E_INVAL);
     if (Q->dtype != RAD_BF16 || KV->dtype != RAD_BF16 || O->dtype != RAD_BF16)
         return R2D_NO(RAD_E_DTYPE);
-    if (Q->rank != 3 || KV->rank != 4 || O->rank != 3) return R2D_NO(RAD_E_SHAPE);
     /* Per-(sequence, head) descales: the bf16 cache carries none. */
     if ((KD && KD->data) || (VD && VD->data)) return R2D_NO(RAD_E_UNSUPPORTED);
 
-    const long long hd = r2d_geti_or(a, "head_dim", Q->shape[2]);
+    const long long hd = r2d_geti_or(a, "head_dim", r2d_dim(Q, (int)Q->rank - 1));
     const long long gqa = r2d_geti_or(a, "gqa", 1);
     const long long causal = r2d_geti_or(a, "causal", 1);
     const long long window = r2d_geti_or(a, "window", 0);
     if (hd != 64 && hd != 128 && hd != 256) return R2D_NO(RAD_E_UNSUPPORTED);
     if (gqa < 1) return R2D_NO(RAD_E_SHAPE);
 
-    const long long q_heads = Q->shape[1];
-    const long long kv_heads = KV->shape[1];
-    const long long block_size = KV->shape[2];
-    if (block_size < 1 || kv_heads < 1) return R2D_NO(RAD_E_SHAPE);
-    if (q_heads != gqa * kv_heads) return R2D_NO(RAD_E_SHAPE);
-    if (KV->shape[3] < 2 * hd || KV->stride[3] != 1) return R2D_NO(RAD_E_SHAPE);
+    /* q and out are [rows, q_heads, head_dim] at whatever pitches: the engine hands a step's query
+     * as the buffer's own view, which carries unit extents and its row pitch. */
+    long long rows = 0, q_heads = 0, q_hs = 0, q_rs = 0;
+    long long orows = 0, o_heads = 0, o_hs = 0, o_rs = 0;
+    if (!r2d_plane3(Q, hd, &rows, &q_heads, &q_hs, &q_rs)) return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_plane3(O, hd, &orows, &o_heads, &o_hs, &o_rs)) return R2D_NO(RAD_E_SHAPE);
+    if (orows != rows || o_heads != q_heads || rows < 1) return R2D_NO(RAD_E_SHAPE);
+
+    /* The cache is [blocks, kv_heads, block_size, 2 * head_dim]: K at [0, hd) of each row, V at
+     * [hd, 2hd), with the element dimension contiguous. */
+    const int kn = (int)KV->rank;
+    if (kn < 3 || q_heads % gqa != 0) return R2D_NO(RAD_E_SHAPE);
+    const long long kv_heads = KV->shape[kn - 3];
+    const long long block_size = KV->shape[kn - 2];
+    if (block_size < 1 || kv_heads < 1 || q_heads != gqa * kv_heads) return R2D_NO(RAD_E_SHAPE);
+    if (KV->shape[kn - 1] < 2 * hd || KV->stride[kn - 1] != 1) return R2D_NO(RAD_E_SHAPE);
+    const long long kv_sh = KV->stride[kn - 3];
+    const long long kv_so = KV->stride[kn - 2];
+    long long kv_sb = kv_heads * block_size * 2 * hd;
+    if (kn >= 4) kv_sb = KV->stride[kn - 4];
 
     const long long n_seq = r2d_numel(SU);
     if (n_seq < 1) return R2D_NO(RAD_E_SHAPE);
-    const long long rows = (long long)r2d_numel(Q) / (q_heads * hd);
-    if (rows < 1) return R2D_NO(RAD_E_SHAPE);
-
-    long long qrows = 0, orows = 0;
-    const long long q_rs = r2d_rows_pitch(Q, q_heads * hd, &qrows);
-    const long long o_rs = r2d_rows_pitch(O, q_heads * hd, &orows);
-    if (q_rs < q_heads * hd || o_rs < q_heads * hd) return R2D_NO(RAD_E_STRIDE);
-    /* q and out are [rows, heads, hd] contiguous in the head dimension, which is what the lanes
-     * read and write. */
-    const long long q_hs = hd, o_hs = hd;
 
     const long long bt_rs = BT->rank >= 2 ? BT->stride[BT->rank - 2] : 0;
     const long long bt_cs = BT->rank >= 2 ? BT->stride[BT->rank - 1] : 1;
@@ -229,7 +232,7 @@ extern "C" int r2d_rad_attn_paged(const RadArgs* a, RadStream stream) {
             (const int32_t*)SU->data, (const int32_t*)((CU && CU->data) ? CU->data : nullptr),     \
             (uint16_t*)O->data, (int)rows, (int)q_heads, (int)kv_heads, (int)gqa, (int)hd,         \
             (int)block_size, (int)causal, (int)window, scale, (int)n_seq, (int)q_len, jcap,        \
-            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, KV->stride[0], KV->stride[1], KV->stride[2]);    \
+            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, kv_sb, kv_sh, kv_so);                            \
     } while (0)
 
     if (hd == 64)       R2D_ATTN(2);
