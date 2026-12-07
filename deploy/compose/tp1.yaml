@@ -40,6 +40,9 @@ services:
     # starts.
     environment:
       RADIANCE_API_KEY: ${RADIANCE_API_KEY:?set RADIANCE_API_KEY in .env}
+      # true serves the dashboard's limited view to a viewer with no key (docs/GUIDE.md):
+      # /history answers them redacted, tagged "limited"; every other route keeps its 401.
+      RADIANCE_DASHBOARD_LITE: ${RADIANCE_DASHBOARD_LITE:-false}
       # The card the fleet runs on, by index.
       ROCR_VISIBLE_DEVICES: "${RADIANCE_GPU:-0}"
     # Docker's default seccomp profile refuses io_uring (used for the n-gram table's reads from the
