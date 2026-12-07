@@ -63,6 +63,9 @@ TEST(an_images_request_that_cannot_be_served_names_its_field) {
     Images s;
     s.img.inf.fixed_schedule = true;
     s.img.inf.fixed_steps = 8;
+    const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK_EQ(caps.value("image_fixed_steps", -1), 8);
+    CHECK(!caps.contains("image_default_steps") && !caps.contains("image_max_steps"));
     struct Case { json body; const char* param; };
     const Case cases[] = {
         { { { "prompt", "x" }, { "wobble", 1 } }, "wobble" },
@@ -107,6 +110,11 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
     CHECK(caps.value("image_generation", false));
     CHECK(caps.value("image_edit", false));
+    CHECK(!caps.value("image_negative_prompt", true));
+    CHECK(!caps.contains("image_default_guidance"));
+    CHECK_EQ(caps.value("image_default_steps", -1), 20);
+    CHECK_EQ(caps.value("image_max_steps", -1), 200);
+    CHECK(!caps.contains("image_fixed_steps"));
     CHECK(caps.value("image_transparent", false));
     s.img.inf.pixel_channels = 3;
     CHECK(!json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"].value("image_transparent", true));
@@ -334,6 +342,9 @@ TEST(guidance_follows_the_model_cards_terms_and_its_default_negative) {
     s.img.inf.has_default_negative = true;
     s.img.inf.default_negative = "";
     s.img.inf.pixel_channels = 3;
+    const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK(caps.value("image_negative_prompt", false));
+    CHECK_EQ(caps.value("image_default_guidance", -1.0), 4.5);
     s.gen({ { "prompt", "a fox" } });
     REQUIRE(!s.img.got.empty());
     CHECK(s.last().has_neg);

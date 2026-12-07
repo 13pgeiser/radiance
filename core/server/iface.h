@@ -668,6 +668,11 @@ struct ImageGenInfo {
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
     uint32_t cond_opts = 0;
+
+    /* The guidance scale that turns guidance off, in the card's terms. */
+    double cfg_off() const { return cfg_original ? 0.0 : 1.0; }
+    /* The most steps a request may name. */
+    static constexpr int64_t max_steps = 200;
 };
 
 class IImageGen {

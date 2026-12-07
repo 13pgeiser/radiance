@@ -297,8 +297,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     }
     /* The step count: the request's, or what its quality asks for, or the model's. */
     int64_t steps = 0;
-    if (num("num_inference_steps", 1, 200, &steps) < 0)
-        return error_response(err_bad("num_inference_steps", "expected an integer in 1..200"),
+    if (num("num_inference_steps", 1, ImageGenInfo::max_steps, &steps) < 0)
+        return error_response(err_bad("num_inference_steps",
+                                      "expected an integer in 1.." +
+                                          std::to_string(ImageGenInfo::max_steps)),
                               req.peer);
     if (info.fixed_schedule) {
         if (steps != 0 && steps != info.fixed_steps)
@@ -383,9 +385,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     }
     if (str("negative_prompt", &r.negative) < 0)
         return error_response(err_bad("negative_prompt", "expected a string"), req.peer);
-    /* The scale in the model card's terms: off at 0 for a card that states it as
-     * cond + s (cond - uncond), at 1 for uncond + s (cond - uncond). */
-    const double cfg_off = info.cfg_original ? 0.0 : 1.0;
+    const double cfg_off = info.cfg_off();
     const char* cfg_key = body.contains("guidance_scale") && !body["guidance_scale"].is_null()
                               ? "guidance_scale" : "true_cfg_scale";
     const bool cfg_given = body.contains(cfg_key) && !body[cfg_key].is_null();

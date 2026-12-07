@@ -419,6 +419,17 @@ json Server::capabilities() const {
     if (deps_.images) {
         const ImageGenInfo& info = deps_.images->info();
         caps["image_transparent"] = info.pixel_channels >= 4;
+        /* A negative prompt counts only under guidance: true when the model runs guided by
+         * default (its card's scale past the off value). A request may still raise the scale. */
+        const bool guided = info.default_cfg > info.cfg_off();
+        caps["image_negative_prompt"] = guided;
+        if (guided) caps["image_default_guidance"] = info.default_cfg;
+        if (info.fixed_schedule) {
+            caps["image_fixed_steps"] = info.fixed_steps;
+        } else {
+            caps["image_default_steps"] = info.default_steps;
+            caps["image_max_steps"] = ImageGenInfo::max_steps;
+        }
     }
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
