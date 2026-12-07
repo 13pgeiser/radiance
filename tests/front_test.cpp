@@ -715,6 +715,41 @@ TEST(an_adapter_named_through_a_virtual_id_is_counted_on_the_member) {
     CHECK_EQ(front.adapter_leases("qwen", "sql"), 0);   /* every lease was given back */
 }
 
+/* Dashboard lite (--dashboard-lite): with a key set, the gate lets GET /history past the 401 for
+ * a caller with no key -- or a wrong one -- so the route can answer it with the limited view; the
+ * route's own answer, not the gate's refusal, is what they get. Every other route keeps its 401,
+ * and with the switch off /history is behind the key like everything else. */
+TEST(dashboard_lite_lets_only_history_past_the_key_gate) {
+    TransportOptions o = loopback_opts("k");
+    o.dashboard_lite = true;
+    LoopbackFront lf(o);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    auto r1 = client.Get("/history");
+    REQUIRE(r1 != nullptr);
+    CHECK(r1->status != 401);
+    auto r2 = client.Get("/history", httplib::Headers{ { "Authorization", "Bearer wrong" } });
+    REQUIRE(r2 != nullptr);
+    CHECK(r2->status != 401);
+    /* The key holder rides through too. */
+    auto r3 = client.Get("/history", httplib::Headers{ { "Authorization", "Bearer k" } });
+    REQUIRE(r3 != nullptr);
+    CHECK(r3->status != 401);
+    /* A route the gate still owns keeps its 401 for the same callers. */
+    auto r4 = client.Get("/stats");
+    REQUIRE(r4 != nullptr);
+    CHECK_EQ(r4->status, 401);
+    auto r5 = client.Get("/stats", httplib::Headers{ { "Authorization", "Bearer wrong" } });
+    REQUIRE(r5 != nullptr);
+    CHECK_EQ(r5->status, 401);
+
+    LoopbackFront lf2(loopback_opts("k"));   /* the switch off: today's behavior */
+    REQUIRE(lf2.start());
+    auto r6 = lf2.client(2).Get("/history");
+    REQUIRE(r6 != nullptr);
+    CHECK_EQ(r6->status, 401);
+}
+
 TEST(health_error_detail_is_gated_behind_operator_rule) {
     LoopbackFront lf(loopback_opts("k"));
     Front& front = lf.front;
