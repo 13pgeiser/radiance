@@ -317,7 +317,8 @@ private:
     std::string misplaced(const std::string& key, const std::string& level) const {
         for (const Replaced& r : kReplaced)
             if (key == r.flag) return key + " is not a key: " + r.instead;
-        if (level != "server" && (in(kServerKeys, key) || key == "log")) return key + " belongs under server:";
+        if (level != "server" && (in(kServerKeys, key) || key == "log" || key == "capabilities-cache"))
+            return key + " belongs under server:";
         if (level != "memory" && level != "model" && in(kMemoryFlagKeys, key))
             return key + " belongs under memory: or a model";
         if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "card-headroom-mib" ||
@@ -373,9 +374,14 @@ int Reader::read_server(const Item& sec, FleetConfig* out) {
             out->log_set = true;
             continue;
         }
+        if (k == "capabilities-cache") {
+            if (int s = scalar_text(it, &out->capabilities_cache); s < 0) return s;
+            continue;
+        }
         if (!in(kServerKeys, k)) {
             std::vector<std::string> valid = as_vector(kServerKeys);
             valid.push_back("log");
+            valid.push_back("capabilities-cache");
             return refuse_key(it, "server", "server", valid);
         }
         if (int s = flag_args(it, &shared_args_); s < 0) return s;
@@ -1030,7 +1036,9 @@ void print_reference(FILE* to) {
         "\n"
         "The file's levels, and the keys each takes:\n\n"
         "server:\n"
-        "  log: info|debug|trace                the log level\n");
+        "  log: info|debug|trace                the log level\n"
+        "  capabilities-cache: FILE             what each model did when it last opened, so a\n"
+        "                                       restart can describe it before it loads again\n");
     print_keys(to, server, "  ");
     fprintf(to,
         "\ncards: all | [N, ...]                  the cards models may use\n"

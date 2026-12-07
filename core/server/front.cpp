@@ -380,8 +380,14 @@ void Front::fail(const std::string& name, const std::string& why, int64_t retry_
     changed_.notify_all();
 }
 
-void Front::attach(const std::string& name, const std::vector<std::string>& aliases, Server* s) {
+void Front::seed_caps(const std::string& name, const std::string& caps) {
     std::lock_guard<std::mutex> lk(mu_);
+    for (auto& p : entries_)
+        if (p->name == name && !p->removed) p->cached_caps = caps;
+}
+
+void Front::attach(const std::string& name, const std::vector<std::string>& aliases, Server* s) {
+    std::unique_lock<std::mutex> lk(mu_);
     Entry* e = nullptr;
     for (auto& p : entries_)
         if (p->name == name && !p->removed) e = p.get();
@@ -397,6 +403,9 @@ void Front::attach(const std::string& name, const std::vector<std::string>& alia
     e->why.clear();
     e->last_used_ns = rad_mono_ns();
     changed_.notify_all();
+    const std::string learnt = s ? e->caps : std::string();
+    lk.unlock();
+    if (!learnt.empty() && caps_learnt_) caps_learnt_(name, learnt);
 }
 
 bool Front::detach(const std::string& name, int wait_ms) {

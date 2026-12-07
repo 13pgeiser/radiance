@@ -1,6 +1,7 @@
 /* fleet/fleet.cpp -- the models of one configuration, served by one process (fleet/fleet.h). */
 #include "fleet/fleet.h"
 #include "fleet/broker.h"
+#include "fleet/caps_cache.h"
 #include "fleet/policy.h"
 #include "engine.h"
 #include "engine_hostmem.h"
@@ -651,6 +652,8 @@ private:
         int64_t            load_timeout_ms = 0;
     };
     const OperatorView op_;
+    /* What each model did when it last opened, across restarts (server.capabilities-cache). */
+    CapsCache          caps_cache_;
     mutable std::mutex view_mu_;
     View               view_;
     View   view() const { std::lock_guard<std::mutex> lk(view_mu_); return view_; }
@@ -694,6 +697,7 @@ Fleet::Fleet(FleetConfig fc)
     : fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
            fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
+      caps_cache_(fc_.capabilities_cache),
       front_(transport_options(fc_), fc_.keepalive_ms) {
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
@@ -2827,6 +2831,7 @@ std::string Fleet::reload() {
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
                        e.cfg.control_vector_slots > 0, e.capabilities);
+            front_.seed_caps(e.name, caps_cache_.recall(e));
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
@@ -2844,6 +2849,7 @@ std::string Fleet::reload() {
         }
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
                       e.cfg.control_vector_slots > 0, e.capabilities, reconfigured);
+        front_.seed_caps(e.name, caps_cache_.recall(e));
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals)
@@ -3538,6 +3544,7 @@ int Fleet::run() {
         const bool required = e.pin || fc_.models.size() == 1;
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
                    e.cfg.control_vector_slots > 0, e.capabilities);
+        front_.seed_caps(e.name, caps_cache_.recall(e));
         if (required) preload.push_back(e.name);
     }
     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
@@ -3545,6 +3552,9 @@ int Fleet::run() {
     for (const VirtualEntry& v : fc_.virtuals)
         front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members);
     front_.set_demand([this](const std::string& n) { demand(n); });
+    front_.set_caps_learnt([this](const std::string& n, const std::string& caps) {
+        caps_cache_.remember(n, caps);
+    });
     /* The guarded routes wake models only for callers their own handlers would admit: the same
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */
     front_.set_operator_rule([this](const server::HttpRequest& q) { return operator_ok(q); });

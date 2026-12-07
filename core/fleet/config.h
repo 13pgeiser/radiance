@@ -109,6 +109,9 @@ struct FleetConfig {
      * stands. */
     Log  log = Log::Info;
     bool log_set = false;
+    /* server.capabilities-cache: a file keeping each model's capabilities from its last open
+     * (fleet/caps_cache.h); empty keeps none. */
+    std::string capabilities_cache;
 
     /* cards: empty means every card. */
     std::vector<int> cards;

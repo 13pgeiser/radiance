@@ -124,9 +124,18 @@ public:
      * text; both from the fleet. */
     void set_describe(std::function<std::string(const std::string&)> f) { describe_ = std::move(f); }
     void set_metrics(std::function<std::string()> f) { fleet_metrics_ = std::move(f); }
+    /* Told each time a model opens with what it does, after the Front's lock is released; the
+     * fleet keeps it so a restart can describe the model before it loads again. */
+    void set_caps_learnt(std::function<void(const std::string&, const std::string&)> f) {
+        caps_learnt_ = std::move(f);
+    }
+    /* What the model did when it last opened in an earlier process with the same configuration
+     * and file; below the fleet file's declaration and the live answer. Empty forgets it. */
+    void seed_caps(const std::string& name, const std::string& caps);
 
     /* What the model does (Server::capabilities_json), from when it last opened: it stays known
-     * after unload. Before the first load, return any capabilities declared in the fleet file. */
+     * after unload. Before the first load, return any capabilities declared in the fleet file,
+     * else those remembered from an earlier process (seed_caps). */
     std::string capabilities(const std::string& name) const;
 
     /* The fleet is loading it. */
@@ -245,7 +254,10 @@ private:
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
         std::string              declared_caps;     /* capabilities configured before first load */
-        const std::string& card_caps() const { return caps.empty() ? declared_caps : caps; }
+        std::string              cached_caps;       /* remembered from an earlier process */
+        const std::string& card_caps() const {
+            return !caps.empty() ? caps : !declared_caps.empty() ? declared_caps : cached_caps;
+        }
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;
@@ -319,6 +331,7 @@ private:
     HttpTransport         transport_;
     std::atomic<bool>     stopping_{false};
     std::function<void(const std::string&)>        demand_;
+    std::function<void(const std::string&, const std::string&)> caps_learnt_;
     std::function<bool(const HttpRequest&)>        operator_rule_;
     std::function<std::string(const std::string&)> describe_;
     std::function<std::string()>                   fleet_metrics_;
