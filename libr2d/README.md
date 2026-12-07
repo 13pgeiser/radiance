@@ -35,6 +35,7 @@ tile is loaded by the lanes that read it, behind a barrier.
 | `gemm_nt` | `r2d_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K` |
 | `gemm_nt_bias` | `r2d_gemm_bias_bf16` | `dtype=bf16`, `act` none/`gelu`/`gelu_tanh`, bf16 or f32 bias, any `M`, `N`, `K`, `res` may be `y` |
 | `attn_paged` | `r2d_attn_paged_h64` / `_h128` / `_h256` | `q_dtype=bf16`, `kv_dtype=bf16`, head 64/128/256, any `gqa`, `block_size`, `q_len`; causal, sliding window, ragged `cu_seqlens` |
+| `attn_dense` | `r2d_attn_dense_q64` | `dtype=bf16`, head 64, `causal=0`, any `gqa` and ragged `cu_seqlens`; one thread a query row, the key rows amortized over the wave's 32 rows |
 | `attn_dense` | `r2d_attn_dense_h64` / `_h128` / `_h256` | `dtype=bf16`, head 64/128/256, any `gqa` and ragged `cu_seqlens`; causal, `window`, `window_right`, `block`, `cu_div` as bounds |
 | `logits_gemm` | `r2d_logits_gemm_bf16` | `dtype=bf16`, `n_embd <= 2048`, any `M` and `n_vocab` |
 | `gdn_kkt_solve` | `r2d_gdn_kkt_solve_k128_c64` | head_k 128, chunk 64 |
@@ -76,13 +77,21 @@ The key loop is a single pass -- running max, running sum, and the value accumul
 `exp(m_old - m_new)` -- so each KV byte is read once, which is what a decode is bound by, and the
 mask is applied as bounds (`jlo`, `jhi`), never per key.
 
-`r2d_attn_dense` is the same row shape as the paged kernel -- one wave a (query row, query head),
-lanes splitting the head, the mask as bounds -- because a tower is a handful of layers run once per
-picture. It reads its keys once per query row, which is the shape it would stop being for a real
-image: at 4096 patches (a 1024 x 1024 image) an encoder layer's attention costs 63 ms on gfx1031
-against 4.7 TFLOP/s of GEMM in the same layer, 80% of the pass, because 100 MB of K and V are
-streamed per layer rather than amortized over a query tile. A flash-style kernel that held a block
-of query rows would amortize them; that is the row this one grows into.
+Dense attention comes in two shapes, and which one a geometry gets is the `causal` flag.
+
+`r2d_attn_dense_h64`/`_h128`/`_h256` is the paged kernel's shape -- one wave a (query row, query
+head), the lanes splitting the head, the mask as bounds -- which suits a causal layer, where the
+key range differs per row and a wave's rows are the ones that fit that bound. It reads its keys
+once per query row, so at 4096 patches (a 1024 x 1024 image) an encoder layer's attention costs
+63 ms against 4.7 TFLOP/s of GEMM in the same layer: 80% of the pass, streaming 100 MB of K and V.
+
+`r2d_attn_dense_q64` turns that around for the non-causal geometry a tower issues: one *thread*
+owns one query row and its head's whole 64 elements live in registers (q, the f32 accumulator, the
+running max and sum), so the lanes of a wave are 32 consecutive rows of one head, all at the same
+key. A key row is then one broadcast load for the whole wave instead of 32 reads, and the dot is a
+serial f32 chain in the lane with no cross-lane reduction. It is 3.6x the wave-a-row kernel at 4096
+patches (17.7 ms a layer, 2.9 TFLOP/s) and 2x at 1200; below ~1000 rows the wave-a-row shape wins
+back because a wave of 32 rows is under a SIMD's worth of work.
 
 ## What is not here (yet)
 
@@ -92,8 +101,7 @@ The KV store, the norms, the fused quantisers, the MoE GEMMs and the sampler com
 end to end on RDNA2 -- trunk, lm head and vision tower -- and the next rows added here replace one
 generic kernel at a time. Measured on a gfx1031, the ones worth adding next:
 
-1. `attn_dense` as a query-tiled (flash) kernel, which is the encoder's bottleneck as above;
-2. `gemm_nt_q` at `i8a8`/`i8a8h` -- the quantised trunk of every IQR container, the same tile with
+1. `gemm_nt_q` at `i8a8`/`i8a8h` -- the quantised trunk of every IQR container, the same tile with
    `v_dot4_i32_i8` in place of the f32 MACs (4 MACs a lane a cycle);
 3. `rmsnorm`, `layernorm`, `rope` and `grid_embed` -- libgeneric serves them on the card today, one
    row each, and a row here would only be faster.

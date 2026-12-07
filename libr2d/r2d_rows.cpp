@@ -57,6 +57,16 @@ R2D_ATTN_CONS(128);
 R2D_ATTN_CONS(256);
 #undef R2D_ATTN_CONS
 
+/* Dense attention, query-tiled: one thread a query row and the head in its registers, so the
+ * lanes of a wave walk the same key at once and a key row is one broadcast load instead of 32
+ * reads. Only the non-causal geometry claims it -- that is the shape whose lanes share a key range
+ * (a vision tower's), and a causal one keeps the wave-a-row kernel below, whose bounds are uniform.
+ * Everything else about the op (head 64, any gqa, pitched operands, ragged cu_seqlens) is the same
+ * predicate the row below states. */
+static const RadConstraint cAttnDenseQ64[] = {
+    C_IN("dtype", "bf16"), C_EQ("head_dim", 64), C_GE("gqa", 1), C_EQ("causal", 0),
+};
+
 /* Dense attention: the same three head widths, the query and the cache at the op's one `dtype`.
  * No row of this op constrains M: a recorded geometry may carry it as the declared range, and a
  * constraint on a parameter the geometry does not resolve as a value does not hold. */
@@ -125,6 +135,16 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 q, bf16 paged kv, i32 block table and seqused -> bf16 out",
                    R2D_PRIO, cAttnPaged256,
                    r2d_rad_attn_paged, nullptr, nullptr, nullptr, r2d_shape_attn_paged),
+
+    ROW_DEV_NOTUNE("r2d_attn_dense_q64", "attn_dense", "attn",
+                   "RDNA2 wave32 query-tiled dense attention, head 64, non-causal: a thread a "
+                   "query row with q and the accumulator in registers, so a key row is one "
+                   "broadcast load for the wave's 32 rows",
+                   "dtype=bf16, head_dim=64, causal=0, any gqa and ragged lengths; window, "
+                   "window_right and block as per-row bounds",
+                   "bf16 q, k, v, i32 cu_seqlens -> bf16 out",
+                   R2D_PRIO + 10, cAttnDenseQ64,
+                   r2d_rad_attn_dense_q),
 
     ROW_DEV_NOTUNE("r2d_attn_dense_h64", "attn_dense", "attn",
                    "RDNA2 wave32 dense varlen attention, head 64: one wave a (row, head), causal, "

@@ -20,8 +20,9 @@ int r2d_shape_gemm_nt_bias(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_attn_paged(const RadArgs*, RadStream);
 int r2d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 
-/* --- dense attention (r2d_attn_dense.hip) --- */
+/* --- dense attention (r2d_attn_dense.hip, r2d_attn_dense_q.hip) --- */
 int r2d_rad_attn_dense(const RadArgs*, RadStream);
+int r2d_rad_attn_dense_q(const RadArgs*, RadStream);
 
 /* --- lm head (r2d_logits.hip) --- */
 int r2d_rad_logits_gemm(const RadArgs*, RadStream);
