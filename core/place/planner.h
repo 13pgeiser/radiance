@@ -28,6 +28,8 @@
 #include "../rad_core.h"
 #include "rad_format.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -458,9 +460,23 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes);
  * only by `embed_lookup_planes` (its planes read in place, each plane its own view) is one too.
  * Shared by the budget resolver and the planner. */
 bool read_only_by(const Program& prog, rad_weight w, const char* op);
+/* RADIANCE_EMBED_GGML_TABLE=1: a table only `embed_lookup_ggml` reads (a GGML-coded token embedding,
+ * DeepSeek V4.1's, vocab-sharded with one lookup a rank) is a token embedding too, so --embedding-placement
+ * ram holds it in the pinned host pool and the lookup reads its step's rows in place; its VRAM goes to the
+ * KV cache and the experts. The kernel reads the same bytes wherever they sit. Unset, such a table stays
+ * on the card, as before.
+ * shortcut: an environment variable; the plain test once it has been measured on more models. */
+inline bool embed_ggml_tables() {
+    static const bool on = [] {
+        const char* s = std::getenv("RADIANCE_EMBED_GGML_TABLE");
+        return s && !std::strcmp(s, "1");
+    }();
+    return on;
+}
 inline bool is_embedding_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup") || read_only_by(prog, w, "embed_tq") ||
-           read_only_by(prog, w, "embed_exl3i");
+           read_only_by(prog, w, "embed_exl3i") ||
+           (embed_ggml_tables() && read_only_by(prog, w, "embed_lookup_ggml"));
 }
 inline bool is_ngram_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup_q") || read_only_by(prog, w, "embed_lookup_planes");
