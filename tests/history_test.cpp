@@ -430,4 +430,72 @@ TEST(a_body_carries_the_latest_sample_s_object_as_live) {
     CHECK(json::parse(h.model_body("unknown", 0))["live"].is_null());
 }
 
+/* Dashboard lite (fleet.cpp's /history for a caller with no API key): the body is tagged
+ * "limited", the finished requests are dropped, and the live object loses the identities of what
+ * ran under it. The full body keeps every one of them. */
+TEST(the_limited_model_body_tags_itself_and_drops_what_a_stranger_may_not_see) {
+    History h;
+    const json s = json::parse(R"({"started_at":7,"decode_tps":120.5,"prefill_tps":900,
+        "running":1,"in_flight":1,"requests":[
+          {"id":3,"state":"done","prompt":10,"cached":0,"output":5,"ctx":15,
+           "ttft_s":0.1,"tps":50.0,"session_id":"sess-9","lora":"sql"},
+          {"id":4,"state":"decode","prompt":2,"cached":0,"output":7,"ctx":9,
+           "session_id":"sess-9","lora":"sql"}],
+        "loras":[{"name":"sql","requests":1}],"control_vector":{"default":true}})");
+    h.model_sample("m", s, 10.0, s.dump());
+
+    json full = json::parse(h.model_body("m", 0));
+    CHECK(!full.contains("limited"));
+    CHECK_EQ((int)full["requests"].size(), 1);   /* the finished one, with its identities */
+    CHECK_EQ(full["requests"][0].value("session_id", json()).dump(), R"("sess-9")");
+    CHECK_EQ(full["live"]["loras"][0]["name"].get<std::string>(), std::string("sql"));
+    CHECK(full["live"].contains("control_vector"));
+
+    json lite = json::parse(h.model_body("m", 0, true));
+    CHECK(lite["limited"].get<bool>());
+    CHECK(!lite.contains("requests"));            /* no finished-request history */
+    CHECK_EQ((int)lite["live"]["requests"].size(), 2); /* the rows stay, redacted */
+    CHECK(!lite["live"]["requests"][0].contains("session_id"));
+    CHECK(!lite["live"]["requests"][0].contains("lora"));
+    CHECK(!lite["live"].contains("loras"));
+    CHECK(!lite["live"].contains("control_vector"));
+    CHECK_EQ(lite["live"]["decode_tps"].get<double>(), 120.5); /* the figures stay */
+    CHECK_EQ(lite["live"]["prefill_tps"].get<double>(), 900.0);
+}
+
+/* The fleet's live object: states and bytes stay, the path on this machine, the deployment's
+ * shape and free text about an error go. */
+TEST(the_limited_fleet_body_keeps_states_and_bytes_and_drops_paths_and_shape) {
+    History h;
+    const json f = json::parse(R"({"version":"1.2.3","uptime_s":99,
+        "models":[{"id":"qwen","state":"resident","file":"/models/qwen.rad",
+                   "capabilities":{"chat":true},"in_flight":2,"waiting":0,
+                   "vram_bytes_by_card":{"0":123},"error":"a path /etc/secret leaked"}],
+        "cards":[{"card":0,"name":"gfx1151","vram_bytes":1000,"free_bytes":20,
+                  "power_w":30,"temp_c":45,"queues":3}],
+        "groups":[{"name":"g","kind":"k","members":["qwen"]}],
+        "host":{"held_bytes":7}})");
+    h.fleet_sample(f, 10.0, f.dump());
+
+    json full = json::parse(h.fleet_body(0));
+    CHECK(!full.contains("limited"));
+    CHECK_EQ(full["live"]["models"][0]["file"].get<std::string>(), std::string("/models/qwen.rad"));
+
+    json lite = json::parse(h.fleet_body(0, true));
+    CHECK(lite["limited"].get<bool>());
+    const json& m = lite["live"]["models"][0];
+    CHECK_EQ(m["id"].get<std::string>(), std::string("qwen"));
+    CHECK_EQ(m["state"].get<std::string>(), std::string("resident"));
+    CHECK_EQ(m["in_flight"].get<double>(), 2.0);
+    CHECK(m.contains("vram_bytes_by_card"));
+    CHECK(!m.contains("file"));
+    CHECK(!m.contains("capabilities"));
+    CHECK(!m.contains("error"));
+    CHECK(!lite["live"].contains("groups"));
+    CHECK(!lite["live"].contains("host"));
+    CHECK_EQ(lite["live"]["version"].get<std::string>(), std::string("1.2.3"));
+    CHECK_EQ(lite["live"]["cards"][0]["vram_bytes"].get<double>(), 1000.0);
+    CHECK(!lite["live"]["cards"][0].contains("queues"));
+}
+
 RAD_TEST_MAIN()
