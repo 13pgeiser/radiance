@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { auth, type FleetModel } from "@/lib/api"
+import { auth, view, type FleetModel } from "@/lib/api"
 import { useFetched } from "@/lib/fetched"
 import { fDur } from "@/lib/format"
 import { fleet, useScope } from "@/lib/store"
@@ -24,6 +24,8 @@ export default function App() {
   const range = useRange()
   const theme = useTheme()
   const f = scope.live
+  const [, bumpView] = useState(0)
+  useEffect(() => view.subscribe(() => bumpView((n) => n + 1)), [])
   // A server without a key shows its fleet to its own machine only. From elsewhere the page is
   // the model the server answers with by default, as /server_info names it.
   const { data: info, error: infoError } = useFetched<ServerInfo>(scope.refused ? "server_info" : null)
@@ -94,6 +96,13 @@ export default function App() {
               <Button variant="ghost" size="icon-sm" aria-label="Switch theme" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun /> : <Moon />}</Button>
             </div>
           </header>
+          {view.limited && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b bg-muted/50 px-4 py-1.5 text-xs text-muted-foreground md:px-5">
+              <span className="rounded border px-1.5 py-0.5 font-medium text-foreground">Limited</span>
+              <span>Limited view — live metrics only; sessions, request history and details need the API key.</span>
+              <Button variant="link" size="sm" className="h-auto px-1" onClick={() => auth.ask()}>Enter API key</Button>
+            </div>
+          )}
           <main className="min-w-0">
             {shown !== null ? <ModelPage key={shown} id={shown} tab={route.tab} model={model} />
               : scope.refused ? (
