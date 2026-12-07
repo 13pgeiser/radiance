@@ -1808,6 +1808,10 @@ int main(int argc, char** argv) {
     /* All tables are complete, so seal: the blob is then written in its final place rather than
      * spilled and copied at the end (RadWriter::seal). An extended container already writes in
      * place. */
+    /* The count of calibrated weights that found no Hessian is only known after the write, but
+     * a key added after seal() changes the layout and finish() discards the container. Reserve
+     * it here and set its value below. */
+    if (!in_place) w.meta_i("radiance.rtn-without-calib", 0);
     if (!in_place && w.seal() < 0) { w.abort(); return 1; }
 
     std::atomic<int64_t> written{0}, reused{reused_inplace}, n_reused{n_inplace};
@@ -2108,7 +2112,14 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < (size_t)got && rtn_names.size() < sizeof nm / sizeof nm[0]; ++i)
             rtn_names.emplace_back(nm[i]);
     }
-    if (rtn_missing) w.meta_i("radiance.rtn-without-calib", rtn_missing);
+    if (rtn_missing) {
+        if (in_place) w.meta_i("radiance.rtn-without-calib", rtn_missing);
+        else if (w.meta_set_i("radiance.rtn-without-calib", rtn_missing) < 0) {
+            RAD_ERR("radiance.rtn-without-calib was not reserved before seal()");
+            w.abort();
+            return 1;
+        }
+    }
 
     const auto tf = std::chrono::steady_clock::now();
     if (w.finish() < 0) return 1;

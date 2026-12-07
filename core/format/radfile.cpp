@@ -945,6 +945,14 @@ void RadWriter::meta_s(std::string_view k, std::string_view v) {
     RadFileKV kv{}; kv.key = intern(k); kv.type = RAD_P_STR; kv.v.s = intern(v); meta_.push_back(kv);
 }
 
+int RadWriter::meta_set_i(std::string_view k, int64_t v) {
+    const auto it = strmap_.find(std::string(k));
+    if (it == strmap_.end()) return RAD_E_INVAL;
+    for (RadFileKV& kv : meta_)
+        if (kv.key == it->second && kv.type == RAD_P_INT) { kv.v.i = v; return RAD_OK; }
+    return RAD_E_INVAL;
+}
+
 void RadWriter::add_profile(int32_t layer, int32_t expert, float share) {
     if (sealed_) late_ = true;
     RadFileProfile p{}; p.layer = layer; p.expert = expert; p.share = share;

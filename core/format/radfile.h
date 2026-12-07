@@ -234,6 +234,9 @@ public:
     void meta_i(std::string_view k, int64_t v);
     void meta_f(std::string_view k, double v);
     void meta_s(std::string_view k, std::string_view v);
+    /* Sets an int key that meta_i() already added. It changes no table's size, so it is allowed
+     * after seal(); returns RAD_E_INVAL when the key was never added. */
+    int  meta_set_i(std::string_view k, int64_t v);
 
     struct Weight {
         std::string name;                /* the logical weight's name */
