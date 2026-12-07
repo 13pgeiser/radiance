@@ -906,8 +906,9 @@ std::string rec_str(const AllocRec& r, uintptr_t a) {
                humanb(r.bytes).c_str(), r.base, humanb((int64_t)(a - r.base)).c_str());
 }
 
-/* Where address `a` lies: inside a live range, inside a freed one (newest first; a reallocated
- * range also holds it live), or in neither, with the live ranges on either side. Called with
+/* Where address `a` lies: inside a live range, inside a live paged reservation, inside a freed
+ * range (newest first), or in none of them, with the live ranges on either side. Live wins: the
+ * runtime hands a freed range's addresses to later allocations and reservations. Called with
  * g_alloc_mu held. */
 std::string where_is(uintptr_t a) {
     auto it = g_live.upper_bound(a);
@@ -915,12 +916,12 @@ std::string where_is(uintptr_t a) {
         const AllocRec& r = std::prev(it)->second;
         if (a < r.base + (uintptr_t)r.bytes) return "inside live " + rec_str(r, a);
     }
+    if (const std::string paged = dev_fault_where((const void*)a); !paged.empty()) return "in " + paged;
     const uint64_t now = mono_ns();
     for (auto f = g_freed.rbegin(); f != g_freed.rend(); ++f)
         if (a >= f->base && a < f->base + (uintptr_t)f->bytes)
             return fmt("inside FREED %s, freed %.1f s ago", rec_str(*f, a).c_str(),
                        (double)(now - f->freed_ns) * 1e-9);
-    if (const std::string paged = dev_fault_where((const void*)a); !paged.empty()) return "in " + paged;
     std::string s = "in no range this process holds or recently freed";
     if (it != g_live.begin()) {
         const AllocRec& r = std::prev(it)->second;
