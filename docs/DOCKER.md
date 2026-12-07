@@ -188,7 +188,9 @@ docker compose -f tp2.yaml down       # stop
 `tp1.yaml` takes the same commands. The two files listen on the same port, so run one at a time:
 `down` one before `up` on the other. The server runs as the host user given in `.env`. `/health`,
 `/v1/health`, `/ping` and the dashboard page answer without the API key, and the health check
-fetches `/health` with busybox's `wget`.
+fetches `/health` with busybox's `wget`. With `RADIANCE_DASHBOARD_LITE=true` in `.env`, the
+dashboard page also answers a viewer with no key: `/history`, the feed it draws, comes back as a
+redacted "limited" view (model states, VRAM, throughput) and every other route keeps its 401.
 
 A container serving MiniMax-H3 also serves ComfyUI's Radiance MiniMax node
 (`integrations/comfyui/ComfyUI-Radiance-MiniMax`), a client of `/v1/videos`. With
