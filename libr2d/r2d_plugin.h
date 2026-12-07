@@ -24,6 +24,11 @@ int r2d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_attn_dense(const RadArgs*, RadStream);
 int r2d_rad_attn_dense_q(const RadArgs*, RadStream);
 
+/* --- the routed slots' stable counting sort (r2d_moe_scatter.hip) --- */
+int r2d_rad_moe_scatter(const RadArgs*, RadStream);
+int64_t r2d_rad_moe_scatter_scratch(const RadArgs*);
+int r2d_shape_moe_scatter(const RadParam*, int, int, RadOpdDesc*);
+
 /* --- lm head (r2d_logits.hip) --- */
 int r2d_rad_logits_gemm(const RadArgs*, RadStream);
 

@@ -79,6 +79,15 @@ R2D_DENSE_CONS(128);
 R2D_DENSE_CONS(256);
 #undef R2D_DENSE_CONS
 
+/* moe_scatter, the stable counting sort of the routing slots. What it claims is the slice the LDS
+ * histograms and cursors serve, n_expert <= 512, and any token count and routing width: T =
+ * M * top_k picks the arm inside the launch (one workgroup up to 2048 slots, three tiled launches
+ * above), so no band here turns on a product the constraint language cannot state. The token count
+ * is bounded only by the i32 slot indices the op is defined on. */
+static const RadConstraint cMoeScatter[] = {
+    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+};
+
 /* The gated delta net's chunked prefill, at the geometry Qwen3.5's linear layers declare. */
 static const RadConstraint cGdnKkt[]  = { C_EQ("head_k", 128), C_EQ("chunk", 64) };
 static const RadConstraint cGdnScan[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
@@ -192,6 +201,17 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 q/k/v/o and z, f32 a/b/A_log/dt_bias/norm_w -> bf16 o, in-place state",
                    R2D_PRIO, cGdnRecurrent,
                    r2d_rad_gdn_recurrent_update),
+
+    ROW_DEV_NOTUNE("r2d_moe_scatter_i32", "moe_scatter", "moe",
+                   "RDNA2 wave32 stable counting sort of the routing slots by expert: one "
+                   "workgroup in LDS up to 2048 slots, three tiled launches above, and no atomic "
+                   "deciding a slot's row",
+                   "any M and top_k, n_expert <= 512, expert_base any non-negative slice, protect "
+                   "up to eight local experts",
+                   "i32 expert_ids -> i32 sorted_tok, expert_offset, expert_count",
+                   R2D_PRIO, cMoeScatter,
+                   r2d_rad_moe_scatter, r2d_rad_moe_scatter_scratch, nullptr, nullptr,
+                   r2d_shape_moe_scatter),
 
     ROW_DEV_NOTUNE("r2d_logits_gemm_bf16", "logits_gemm", "head",
                    "RDNA2 wave32 lm head: one wave a vocabulary row, the head's bytes read once, "

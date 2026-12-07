@@ -91,4 +91,17 @@ int r2d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R2D_PICK(list);
 }
 
+/* moe_scatter's: the routing in, the same slots sorted by expert out, then the offsets and the
+ * counts, as libref's hook describes them so that one fixture covers every library's row. The ids
+ * draw over the whole router, [0, n_expert), which exercises the sort rather than the dropping of
+ * the slots that went to another rank. */
+int r2d_shape_moe_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_expert", 0);
+    const int64_t k = gi(p, n_p, "top_k", 0);
+    if (M <= 0 || ne <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd_idx(M, k, ne), opd((uint32_t)RAD_I32, M * k),
+                                opd((uint32_t)RAD_I32, ne + 1), opd((uint32_t)RAD_I32, ne) };
+    R2D_PICK(list);
+}
+
 } /* extern "C" */
