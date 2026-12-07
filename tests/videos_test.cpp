@@ -285,6 +285,24 @@ TEST(the_generator_gets_the_size_the_chunks_and_the_steps) {
     v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
 }
 
+TEST(video_cards_distinguish_first_frame_inputs_from_keyframes) {
+    Videos v;
+    auto& info = v.gen.inf;
+    info.max_ref_images = 0;
+    for (const bool image_cond : {false, true}) {
+        for (const bool keyframes : {false, true}) {
+            info.image_cond = image_cond;
+            info.max_enc_side = keyframes ? 256 : 0;
+            const auto models = v.f->get("/v1/models");
+            REQUIRE_EQ(models.status, 200);
+            const auto caps = json::parse(models.body)["data"][0]["capabilities"];
+            CHECK_EQ(caps["video_image_cond"], image_cond);
+            CHECK_EQ(caps["video_keyframes"], keyframes);
+            CHECK_EQ(caps["video_max_ref_images"], 0);
+        }
+    }
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;

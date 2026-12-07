@@ -263,7 +263,8 @@ int validate_refs(std::vector<gen::VideoRefMedia>& refs, const VideoGenInfo& inf
 }  /* namespace */
 
 /* A video model's capabilities on /v1/models and /server_info: the counts validate_refs applies,
- * its frame limits and cadence, whether it takes a song guide, the samplers and the shifts. */
+ * its frame limits and cadence, image and keyframe inputs, whether it takes a song guide, the
+ * samplers and the shifts. */
 void Server::video_caps(json& caps, const IVideoGen* gen) {
     const VideoGenInfo& info = gen->info();
     caps["video_min_frames"]     = frame_count(info, info.min_chunks);
@@ -272,6 +273,8 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_fps_num"]        = info.fps_num;
     caps["video_fps_den"]        = info.fps_den;
     caps["video_max_text"]       = info.max_text;
+    caps["video_image_cond"]     = info.image_cond;
+    caps["video_keyframes"]      = info.max_enc_side > 0;
     caps["video_max_ref_images"] = std::min(kMaxRefImages, (int32_t)info.max_ref_images);
     caps["video_max_ref_videos"] = std::min(kMaxRefVideos, (int32_t)info.max_ref_videos);
     caps["video_max_ref_audios"] = std::min(kMaxRefAudios, (int32_t)info.max_ref_audios);
