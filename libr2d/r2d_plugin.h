@@ -35,6 +35,10 @@ int r2d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_attn_dense(const RadArgs*, RadStream);
 int r2d_rad_attn_dense_q(const RadArgs*, RadStream);
 
+/* --- the SAM tower's windowed attention with decomposed relative position (r2d_sam_attn.hip) --- */
+int r2d_rad_sam_attn(const RadArgs*, RadStream);
+int r2d_shape_sam_attn(const RadParam*, int, int, RadOpdDesc*);
+
 /* --- the routed slots' stable counting sort (r2d_moe_scatter.hip) --- */
 int r2d_rad_moe_scatter(const RadArgs*, RadStream);
 int64_t r2d_rad_moe_scatter_scratch(const RadArgs*);

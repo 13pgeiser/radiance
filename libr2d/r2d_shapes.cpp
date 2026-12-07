@@ -274,4 +274,27 @@ int r2d_shape_gdn_conv_recurrent_had(const RadParam* p, int n_p, int operand, Ra
     R2D_PICK(list);
 }
 
+/* sam_attn's: a row of n_head * head_dim, one raster grid_h x grid_w segment a cu entry, and the
+ * two rel_pos tables. Their length is 2*tile-1 with the tile the window, or the grid axis for a
+ * global layer -- the length a geometry needs, which the op resamples along dim 0 when the
+ * container's table is the checkpoint's 127 rows. `n_seq` is the batch's shape, as in libref's
+ * hook of the same op, so one description covers both libraries. */
+int r2d_shape_sam_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
+    const int64_t nh = gi(p, n_p, "n_head", 0);
+    const int64_t gh = gi(p, n_p, "grid_h", 0), gw = gi(p, n_p, "grid_w", 0);
+    const int64_t win = gi(p, n_p, "window", 0);
+    if (M <= 0 || hd <= 0 || nh <= 0 || gh <= 0 || gw <= 0 || win < 0) return RAD_E_UNSUPPORTED;
+    int64_t S = gi(p, n_p, "n_seq", 1);
+    if (S < 1) S = 1;
+    const int64_t W = nh * hd;
+    const int64_t th = win > 0 ? win : gh, tw = win > 0 ? win : gw;
+    const int64_t tab = 2 * (th > tw ? th : tw) - 1;
+    const RadOpdDesc list[] = { opd(D, M, W), opd(D, M, W), opd(D, M, W),
+                                opd_idx(S + 1, M, -1, (uint32_t)RAD_OPD_F_IDX_CU),
+                                opd(D, M, W), opd(D, tab, hd), opd(D, tab, hd) };
+    R2D_PICK(list);
+}
+
 } /* extern "C" */

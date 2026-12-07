@@ -111,6 +111,19 @@ R2D_DENSE_CONS(128);
 R2D_DENSE_CONS(256);
 #undef R2D_DENSE_CONS
 
+/* Unlimited-OCR's SAM tower attention: the windowed 14x14 blocks and the whole-grid ones, both
+ * at the tower's 12 x 64 heads. The means the kernel indexes by are all that is claimed here --
+ * a grid any size, a window (or 0 for one tile over the segment) any width, a segment count from
+ * `cu_seqlens`, operands at their own row pitch (the tower's q/k/v are the three column slices of
+ * one fused projection) and a rel_pos table of any row count, resampled along dim 0 on read when
+ * a geometry's tile needs another length (the 127-row global tables at a 40 grid are 79). The
+ * width is a template constant and only 64 is instantiated, so another head is left to whatever
+ * serves it rather than read past the registers. */
+static const RadConstraint cSamAttn[] = {
+    C_IN("dtype", "bf16"), C_EQ("head_dim", 64), C_GE("n_head", 1), C_GE("grid_h", 1),
+    C_GE("grid_w", 1), C_GE("window", 0),
+};
+
 /* moe_scatter, the stable counting sort of the routing slots. What it claims is the slice the LDS
  * histograms and cursors serve, n_expert <= 512, and any token count and routing width: T =
  * M * top_k picks the arm inside the launch (one workgroup up to 2048 slots, three tiled launches
@@ -299,6 +312,21 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 q, k, v, i32 cu_seqlens -> bf16 out",
                    R2D_PRIO, cAttnDense256,
                    r2d_rad_attn_dense),
+
+    ROW_DEV_NOTUNE("r2d_sam_attn_bf16", "sam_attn", "attn",
+                   "RDNA2 wave32 SAM tower attention, head 64: one block a (segment, head, tile, "
+                   "row chunk) so a key row is one address for the whole wave, one thread a query "
+                   "row with q and its f32 accumulator in registers, the keys walked in chords of "
+                   "eight columns so a column's relative-position dot serves the whole tile",
+                   "dtype=bf16, head_dim=64, any grid_h/grid_w, any window (0 is one tile over "
+                   "the segment), any segment count via cu_seqlens, q/k/v/out at their own row "
+                   "pitch, rel_pos tables of any row count >= 1 (one that is not 2*tile-1 rows is "
+                   "linear-resampled on read, get_rel_pos)",
+                   "bf16 q, k, v and rel_pos_h/rel_pos_w, i32 cu_seqlens -> bf16 out; the two "
+                   "table terms added to scale*q.k in libref's order, one-pass online softmax in "
+                   "f32 with exp2, one bf16 rounding at the store",
+                   R2D_PRIO, cSamAttn,
+                   r2d_rad_sam_attn, nullptr, nullptr, nullptr, r2d_shape_sam_attn),
 
     ROW_DEV_NOTUNE("r2d_gdn_kkt_solve_k128_c64", "gdn_kkt_solve", "gdn",
                    "RDNA2 wave32 gdn chunk preamble: blocked 16 -> 32 -> 64 f32 inverse, "
