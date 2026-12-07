@@ -1826,8 +1826,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         RAD_WEIGHTS(m.w_lm_head)),
                     {m.b_hout}, {m.b_logits});
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
-    /* op_logits reads a_x.x directly when op_gather is bypassed on identity decode steps. */
-    RAD_ARCH_TRY(rad_op_reads(b, m.op_logits, &m.a_x.x, 1));
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
      *
@@ -2401,17 +2399,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
     else                 step_serial(c, batch, m, pcu);
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
-     * DFlash2 tap reads the final layer. Skip output_hc when no rows are sampled, gather the
-     * wide stream first on sparse chunks (0 < n_out < T), and bypass the post-mixer gather on
-     * identity decode/verify steps where out_ids is [0, T). */
+     * DFlash2 tap reads the final layer. Skip output_hc when no rows are sampled and gather the
+     * wide stream first on sparse chunks (0 < n_out < T). Always populate m.b_hout (the declared
+     * read buffer of op_logits, tracked as prog_.logits_hidden_buf) whenever n_out > 0. */
     const bool sparse_tail =
         !m.has_tail_tap && m.op_gather_h && batch->n_out > 0 && batch->n_out < T;
     const bool skip_mixer = !m.has_tail_tap && batch->n_out <= 0;
-    const bool tail_identity =
-        batch->n_out == T && !batch->score_only &&
-        (T == 1 || batch->phase == RAD_PHASE_DECODE);
 
-    rad_buf logits_in = m.b_hout;
     if (sparse_tail) {
         const int64_t HN = m.hccfg.hc * g.n_embd;
         RAD_ISSUE_N(c, m.op_gather_h, batch->n_out,
@@ -2433,19 +2427,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (m.has_tail_tap && !m.layers.empty())
             issue_taps(c, m, (int64_t)m.layers.size() - 1, T);
         if (batch->n_out > 0) {
-            if (tail_identity) {
-                logits_in = m.a_x.x;
-            } else {
-                RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                            brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
-                            brows(m.b_hout, batch->n_out));
-            }
+            RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                        brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(m.b_hout, batch->n_out));
         }
     }
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(logits_in, batch->n_out), RAD_W(m.w_lm_head),
+                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
     }
 }

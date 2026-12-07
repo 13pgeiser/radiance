@@ -14542,10 +14542,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x2d0e4aa75199cb6full);
+            qwen4exp_fp8::step, 3, {}, 0x60e9138ed6604ae8ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0x87c1a5dc400bdfccull);
+            nullptr, 3, { "ar_hc_write" }, 0x27fa185f9d405869ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14557,7 +14557,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x2d0e4aa75199cb6full);
+            qwen4exp_fp8::step, 3, {}, 0x60e9138ed6604ae8ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -15780,11 +15780,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0xd905e3fa36f33348ull, 0xe77702acd822908full },
-        { "qwen4exp_fp8", 2, 0, 0x7acb43d844e60f50ull, 0xb7042465aec4b7daull },
-        { "qwen4exp_fp8", 2, 1, 0xee3ce6365babc2e3ull, 0x248a3b7077e50802ull },
-        { "qwen4exp_fp8", 4, 0, 0x6d6937131571c8eaull, 0x159173f8eed1f43aull },
-        { "qwen4exp_fp8", 4, 3, 0x32d29f96801ac604ull, 0xcbe121612e96cc20ull },
+        { "qwen4exp_fp8", 1, 0, 0x1f0f0f4dd9fbafafull, 0xcadb9a35a32bbd33ull },
+        { "qwen4exp_fp8", 2, 0, 0xb63726cf49faeed1ull, 0xd9d99699849c92c2ull },
+        { "qwen4exp_fp8", 2, 1, 0x0a28aedee19b9dc6ull, 0x9481dc4c5dae2802ull },
+        { "qwen4exp_fp8", 4, 0, 0xc2432e88424f2763ull, 0x240d2074c7f9c412ull },
+        { "qwen4exp_fp8", 4, 3, 0x10224babf3d8ce25ull, 0xf3c56a6fdeb22050ull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
@@ -17856,10 +17856,10 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
 }
 
 /* Qwen4-Exp's output_hc collapses only the rows that produce logits when no DFlash2 tap reads
- * the final layer: skip output_hc on zero-output prefill chunks, gather the wide stream first on
- * sparse chunks (0 < n_out < T), and bypass the post-mixer gather on identity decode/verify steps
- * (n_out == T, !score_only) while preserving buffer liveness for logits and MTP passes. */
-TEST(qwen4exp_tail_skips_unused_output_hc_and_identity_gather) {
+ * the final layer: skip output_hc on zero-output prefill chunks and gather the wide stream first
+ * on sparse chunks (0 < n_out < T), while always populating m.b_hout before op_logits so
+ * prog_.logits_hidden_buf stays live for core consumers and MTP passes. */
+TEST(qwen4exp_tail_skips_unused_output_hc_and_populates_b_hout) {
     RadModelMeta meta = qwen4exp_meta();
     RadBuilder b;
     declare_qwen4exp(b, meta, 0, 1, 64, 4, 3, 200000);
@@ -17938,8 +17938,8 @@ TEST(qwen4exp_tail_skips_unused_output_hc_and_identity_gather) {
         CHECK_LINT(b, &c_sp, &c_hist, &c_round);
     }
 
-    /* 3. Identity decode/verify step (n_out == T, RAD_PHASE_DECODE) and single-token step:
-     *    bypasses op_gather and passes a_x.x directly to op_logits, lint-clean with MTP. */
+    /* 3. Decode/verify step (n_out == T, RAD_PHASE_DECODE) and single-token step:
+     *    keeps op_gather so m.b_hout stays populated for op_logits and core consumers. */
     {
         auto k = kit(b, { 4, 4 }, {});
         REQUIRE_EQ(k->b.n_tok, (int64_t)8);
@@ -17951,9 +17951,9 @@ TEST(qwen4exp_tail_skips_unused_output_hc_and_identity_gather) {
         CHECK_EQ(t.mix_in, m.b_h);
         CHECK_EQ(t.mix_out, m.a_x.x);
         CHECK_EQ(t.n_gh, 0);
-        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_g, 1);
         CHECK_EQ(t.n_log, 1);
-        CHECK_EQ(t.log_in, m.a_x.x);
+        CHECK_EQ(t.log_in, m.b_hout);
         CHECK_LINT(b, &c_dec);
 
         auto kh = history_pass(b, *k);
@@ -17971,9 +17971,9 @@ TEST(qwen4exp_tail_skips_unused_output_hc_and_identity_gather) {
         CHECK_EQ(t.n_mix, 1);
         CHECK_EQ(t.mix_n, (int64_t)1);
         CHECK_EQ(t.n_gh, 0);
-        CHECK_EQ(t.n_g, 0);
+        CHECK_EQ(t.n_g, 1);
         CHECK_EQ(t.n_log, 1);
-        CHECK_EQ(t.log_in, m.a_x.x);
+        CHECK_EQ(t.log_in, m.b_hout);
         CHECK_LINT(b, &c_one);
     }
 
@@ -18013,7 +18013,7 @@ TEST(qwen4exp_tail_skips_unused_output_hc_and_identity_gather) {
  * on the final layer keeps the full output_hc read and emits the tail tap, and both lint clean
  * through the drafter's context and query passes. */
 TEST(qwen4exp_tail_respects_dflash2_taps_and_lints_clean) {
-    /* 1. Interior taps ("1 3 5" on 8 layers): sparse/skip output_hc and identity bypass active. */
+    /* 1. Interior taps ("1 3 5" on 8 layers): sparse/skip output_hc active; decode keeps op_gather. */
     {
         MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
         RadBuilder b;
@@ -18060,9 +18060,9 @@ TEST(qwen4exp_tail_respects_dflash2_taps_and_lints_clean) {
         }
         CHECK_EQ(n_gh, 0);
         CHECK_EQ(n_mix, 1);
-        CHECK_EQ(n_g, 0);
+        CHECK_EQ(n_g, 1);
         CHECK_EQ(n_tap, 3);
-        CHECK_EQ(log_in, m.a_x.x);
+        CHECK_EQ(log_in, m.b_hout);
     }
 
     /* 2. Tail tap on the final layer ("1 3 7" on 8 layers): preserves full output_hc on prefill
@@ -18121,7 +18121,7 @@ TEST(qwen4exp_tail_respects_dflash2_taps_and_lints_clean) {
             CHECK_EQ(n_g, 1);
         }
 
-        /* Identity decode still emits all 3 taps, bypasses op_gather, and lints with DFlash2. */
+        /* Decode still emits all 3 taps, keeps op_gather into b_hout, and lints with DFlash2. */
         {
             auto k_ver  = kit(b, { 8 }, {});
             auto k_vctx = context_pass(b, *k_ver);
@@ -18139,8 +18139,8 @@ TEST(qwen4exp_tail_respects_dflash2_taps_and_lints_clean) {
             }
             CHECK_EQ(n_mix, 1);
             CHECK_EQ(n_tap, 3);
-            CHECK_EQ(n_g, 0);
-            CHECK_EQ(log_in, m.a_x.x);
+            CHECK_EQ(n_g, 1);
+            CHECK_EQ(log_in, m.b_hout);
         }
     }
 }
