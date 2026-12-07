@@ -19,10 +19,29 @@
  * that is where every lane walks the same key range; a causal one keeps the wave-a-row kernel,
  * where the bounds are uniform and the tail lanes are not idle.
  *
+ * Head 72 -- Qwen3.5-9B's vision tower, the width a lane split cannot serve -- is this same shape
+ * with 72 for 64, because a shape that keeps the head whole in a thread never divides the head by
+ * the wave's width: 72 is not a multiple of 32 and nothing here asks it to be, and no element is
+ * padded, loaded past or masked out at a lane. 72 is nine whole 16-byte reads, so the nine
+ * `row_load` / `row_dot` / `row_axpy` steps cover the head exactly.
+ *
+ * The two designs a lane split would offer for this width both lose here, and by the geometry
+ * rather than by taste. Eight lanes a head, nine elements a lane and four heads a wave does put
+ * all 32 lanes to work, but a wave then holds four heads of ONE query row, so the key row serves
+ * that row alone: 1152 bytes of K and V buy 576 multiply-adds there against 4608 here out of 288,
+ * one thirty-second the arithmetic a byte, and the lane's dot becomes eight partial chains that
+ * total in an order libref's does not use. Padding the head to 128 and reusing the four elements
+ * a lane width is worse still: 72 is 18 lanes of four, so 14 of 32 lanes idle and 512 bytes buy
+ * 144 multiply-adds, and the q, k and v reads have to be guarded at the tail as well. A non-causal
+ * tower has every row reading every key, which is exactly the geometry where the head belongs in a
+ * thread and the keys belong to the wave.
+ *
  * Numerics: q and k are widened exactly, the dot is an f32 chain in ascending element order, the
  * softmax is f32 with exp2 (the hardware transcendental) and the log2(e) factor, and only the
  * output is rounded, once. libref takes a max pass and then an exp pass; a one-pass online softmax
- * differs from it in the last bits of the rescale, not in the method.
+ * differs from it in the last bits of the rescale, not in the method. The dot and the value
+ * accumulation themselves are libref's order element for element, at 72 as at 64: the whole width
+ * is in one lane, so no butterfly reorders the sum.
  */
 #include "r2d_args.h"
 #include "r2d_common.h"
@@ -32,8 +51,8 @@ namespace {
 
 constexpr float kLog2e = 1.4426950408889634f;
 
-/* 64 bf16 of a row into 32 dwords: eight 16-byte reads when the pitch allows, 32 four-byte ones
- * otherwise (a head that is a column slice of an odd-width plane). */
+/* A head's bf16 into floats, eight at a time: HD / 8 16-byte reads when the pitch allows, HD / 2
+ * four-byte ones otherwise (a head that is a column slice of an odd-width plane). */
 template <int HD, bool VEC>
 __device__ __forceinline__ void row_load(const uint16_t* __restrict__ p, float* __restrict__ v) {
     if constexpr (VEC) {
@@ -209,8 +228,9 @@ __global__ __launch_bounds__(256) void attn_dense_q_kernel(
 }  /* namespace */
 
 /* attn_dense schema: [q, k, v, cu_seqlens, out]. Same operands, pitches and mask as
- * r2d_rad_attn_dense; this entry is the query-tiled shape, and the row's constraints keep it to
- * the non-causal geometry a tower issues. */
+ * r2d_rad_attn_dense; this entry is the query-tiled shape at the two head widths it is instantiated
+ * for, 64 and a tower's 72, and the row's constraints keep it to the non-causal geometry such a
+ * tower issues. */
 extern "C" int r2d_rad_attn_dense_q(const RadArgs* a, RadStream stream) {
     if (!a) return R2D_NO(RAD_E_INVAL);
     const RadTensor* Q  = r2d_opt(a, 0);
@@ -233,7 +253,9 @@ extern "C" int r2d_rad_attn_dense_q(const RadArgs* a, RadStream stream) {
     const long long wright = r2d_geti_or(a, "window_right", 0);
     const long long block  = r2d_geti_or(a, "block", 0);
     const long long cdiv   = r2d_geti_or(a, "cu_div", 1);
-    if (hd != 64) return R2D_NO(RAD_E_UNSUPPORTED);
+    /* The two widths this shape is instantiated for. Nothing here divides the head, so a width
+     * that is not a multiple of the wave is not a case to pad -- it is simply another width. */
+    if (hd != 64 && hd != 72) return R2D_NO(RAD_E_UNSUPPORTED);
     if (gqa < 1 || window < 0 || wright < 0 || block < 0 || cdiv < 1) return R2D_NO(RAD_E_SHAPE);
     if (wright > 0 && (causal || window == 0)) return R2D_NO(RAD_E_SHAPE);
 
@@ -278,14 +300,18 @@ extern "C" int r2d_rad_attn_dense_q(const RadArgs* a, RadStream stream) {
     const dim3 grid((unsigned)((units + 255) / 256));
     const dim3 blk(256u);
     const hipStream_t st = (hipStream_t)stream;
-#define R2D_DENSE_Q(VECP)                                                                        \
-    attn_dense_q_kernel<64, VECP><<<grid, blk, 0, st>>>(                                         \
+#define R2D_DENSE_Q(HD, VECP)                                                                   \
+    attn_dense_q_kernel<HD, VECP><<<grid, blk, 0, st>>>(                                         \
         (const uint16_t*)Q->data, (const uint16_t*)K->data, (const uint16_t*)V->data,             \
         CU ? (const int32_t*)CU->data : nullptr, (uint16_t*)O->data, (int)rows, (int)qh,          \
         (int)kvh, (int)gqa, (int)hd, (int)causal, (int)window, (int)wright, (int)block,           \
         (int)cdiv, scale, (int)n_seq, (int)q_len, (int)q_hs, (int)q_ts, (int)k_hs, (int)k_ts,     \
         (int)o_hs, (int)o_ts)
-    if (vec) { R2D_DENSE_Q(true); } else { R2D_DENSE_Q(false); }
+    if (hd == 64) {
+        if (vec) { R2D_DENSE_Q(64, true); } else { R2D_DENSE_Q(64, false); }
+    } else {
+        if (vec) { R2D_DENSE_Q(72, true); } else { R2D_DENSE_Q(72, false); }
+    }
 #undef R2D_DENSE_Q
 
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);

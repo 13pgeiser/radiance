@@ -93,10 +93,20 @@ R2D_ATTN_CONS(256);
  * lanes of a wave walk the same key at once and a key row is one broadcast load instead of 32
  * reads. Only the non-causal geometry claims it -- that is the shape whose lanes share a key range
  * (a vision tower's), and a causal one keeps the wave-a-row kernel below, whose bounds are uniform.
- * Everything else about the op (head 64, any gqa, pitched operands, ragged cu_seqlens) is the same
- * predicate the row below states. */
+ * Everything else about the op (any gqa, pitched operands, ragged cu_seqlens) is the same
+ * predicate the row below states.
+ *
+ * Two widths, each claimed by its own row: 64, and 72 for Qwen3.5-9B's vision tower. 72 is the
+ * width the wave-a-row kernel cannot take -- it divides the head by the wave, so a lane holds
+ * head_dim / 32 elements and the width has to be a multiple of 32 -- while this shape divides the
+ * *rows* by the wave and keeps the head whole in a thread, so a width that is not a multiple of 32
+ * is another width and not a case to pad. That is why the 72 row is here rather than beside the
+ * three below. */
 static const RadConstraint cAttnDenseQ64[] = {
     C_IN("dtype", "bf16"), C_EQ("head_dim", 64), C_GE("gqa", 1), C_EQ("causal", 0),
+};
+static const RadConstraint cAttnDenseQ72[] = {
+    C_IN("dtype", "bf16"), C_EQ("head_dim", 72), C_GE("gqa", 1), C_EQ("causal", 0),
 };
 
 /* Dense attention: the same three head widths, the query and the cache at the op's one `dtype`.
@@ -309,6 +319,17 @@ static const RadKernelInfo kKernels[] = {
                    "window_right and block as per-row bounds",
                    "bf16 q, k, v, i32 cu_seqlens -> bf16 out",
                    R2D_PRIO + 10, cAttnDenseQ64,
+                   r2d_rad_attn_dense_q),
+
+    ROW_DEV_NOTUNE("r2d_attn_dense_q72", "attn_dense", "attn",
+                   "RDNA2 wave32 query-tiled dense attention, head 72, non-causal: the width a "
+                   "lane split cannot serve (72 is not a multiple of the wave) held whole in a "
+                   "thread a query row, nine 16-byte reads a key row broadcast to the wave's 32 "
+                   "rows, no padding and no cross-lane reduction",
+                   "dtype=bf16, head_dim=72, causal=0, any gqa and any M (a tower's patch count) "
+                   "with ragged lengths; window, window_right and block as per-row bounds",
+                   "bf16 q, k, v, i32 cu_seqlens -> bf16 out",
+                   R2D_PRIO + 10, cAttnDenseQ72,
                    r2d_rad_attn_dense_q),
 
     ROW_DEV_NOTUNE("r2d_attn_dense_h64", "attn_dense", "attn",
