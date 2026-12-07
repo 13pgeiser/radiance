@@ -104,4 +104,18 @@ int r2d_shape_moe_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     R2D_PICK(list);
 }
 
+/* moe_gather's: one row of `y_expert` a sorted slot, one row of route weights a token (top_k
+ * entries of it), the flattened slot table, the shared pair and the output. `sorted_tok` is a
+ * reading of a permutation -- a repeat would let two rows claim one (token, slot) -- so it is drawn
+ * unique over the same range, exactly as libref describes it. */
+int r2d_shape_moe_gather(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), k = gi(p, n_p, "top_k", 0);
+    if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M * k, n), opd(D, M, k),
+                                opd_idx(M * k, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+                                opd(D, M, n), opd(D, M), opd(D, M, n) };
+    R2D_PICK(list);
+}
+
 } /* extern "C" */

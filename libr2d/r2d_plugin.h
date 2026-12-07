@@ -32,6 +32,10 @@ int r2d_shape_moe_scatter(const RadParam*, int, int, RadOpdDesc*);
 /* --- lm head (r2d_logits.hip) --- */
 int r2d_rad_logits_gemm(const RadArgs*, RadStream);
 
+/* --- the routed mixture of experts (r2d_moe_gather.hip) --- */
+int r2d_rad_moe_gather(const RadArgs*, RadStream);
+int r2d_shape_moe_gather(const RadParam*, int, int, RadOpdDesc*);
+
 /* --- gated delta net (r2d_gdn.hip, r2d_gdn_recurrent.hip) --- */
 int r2d_rad_gdn_kkt_solve(const RadArgs*, RadStream);
 int r2d_rad_gdn_chunk_scan(const RadArgs*, RadStream);

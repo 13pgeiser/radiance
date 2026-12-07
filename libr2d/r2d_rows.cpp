@@ -101,6 +101,13 @@ static const RadConstraint cLogitsBf16[] = { C_IN("dtype", "bf16"), C_LE("n_embd
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
                                                C_IN("state_form", "per_candidate") };
 
+/* The routed mixture of experts' gather, at the dtype the op's operands are declared at. `top_k`
+ * is the ceiling the LDS slot table is sized for -- the kernel rebuilds a chunk of the inverse
+ * permutation per block, so a token's slots have to fit -- and M and n are unbounded. */
+static const RadConstraint cMoeGather[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_LE("top_k", 64),
+};
+
 /* ================================================================== rows */
 
 static const RadKernelInfo kKernels[] = {
@@ -220,6 +227,19 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 hout and head -> f32 logits",
                    R2D_PRIO, cLogitsBf16,
                    r2d_rad_logits_gemm),
+
+    ROW_DEV_NOTUNE("r2d_moe_gather_bf16", "moe_gather", "moe",
+                   "RDNA2 wave32 weighted scatter back to token order: a lane carries each output "
+                   "element through the token's slots in ascending slot order, f32 with one bf16 "
+                   "rounding at the store, no cross-lane reduction; the block rebuilds the slot "
+                   "table from sorted_tok in LDS, so there is no scratch and no prepass",
+                   "dtype=bf16, i32 sorted_tok a permutation of [0, M*top_k) with its tail -1 past "
+                   "the live slots, top_k <= 64, any M and n, act none/sigmoid",
+                   "bf16 y_expert, route weights, shared row and gate -> bf16 y, the shared arm's "
+                   "scaled row rounded before the add as the unfused scale_rows + add rounds it; a "
+                   "route plane kept at f32 is read at its own dtype",
+                   R2D_PRIO, cMoeGather,
+                   r2d_rad_moe_gather, nullptr, nullptr, nullptr, r2d_shape_moe_gather),
 };
 
 /* ================================================================== plugin exports */
