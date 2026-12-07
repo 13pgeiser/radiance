@@ -33,6 +33,7 @@ tile is loaded by the lanes that read it, behind a barrier.
 | op | row | geometry |
 |---|---|---|
 | `gemm_nt` | `r2d_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K` |
+| `attn_paged` | `r2d_attn_paged_h64` / `_h128` / `_h256` | `q_dtype=bf16`, `kv_dtype=bf16`, head 64/128/256, any `gqa`, `block_size`, `q_len`; causal, sliding window, ragged `cu_seqlens` |
 
 `r2d_gemm_bf16` has two arms behind one row, because a GEMM sees one row at decode and thousands in
 a prefill chunk:
@@ -52,19 +53,28 @@ Numerics are libref's: f32 MACs in ascending k, one rounding an add, no FMA cont
 tolerance, and `libr2d` scores 1.4e-4 relative L2 on `data/kernels.rkb` against the oracle -- the
 residual is the output's own bf16 narrowing.
 
+`r2d_attn_paged` is one wave a (query row, query head): the lanes split the head into
+head_dim / 32 elements each, so a key is one dword a lane group and the dot is one wave butterfly.
+The key loop is a single pass -- running max, running sum, and the value accumulator rescaled by
+`exp(m_old - m_new)` -- so each KV byte is read once, which is what a decode is bound by, and the
+mask is applied as bounds (`jlo`, `jhi`), never per key.
+
 ## What is not here (yet)
 
-Everything else: paged attention, the KV store, the norms, the fused quantisers, the MoE GEMMs, the
-sampler. Those ops come from `libgeneric`, which the loader ranks immediately behind this library
+Everything else: the KV store, the norms, the fused quantisers, the MoE GEMMs, the sampler, and the
+gated delta net's chunked prefill (`gdn_kkt_solve`, `gdn_chunk_scan`) that a hybrid model such as
+Qwen3.5 needs before it starts. Those ops come from `libgeneric`, which the loader ranks immediately behind this library
 (`rad_plugin_uses_generic` -> 1), so a model serves on RDNA2 today with this row and libgeneric's
 rows, and the next rows added here replace one generic kernel at a time. The order they are worth
 adding, measured with `rad-kbench --bench` on a gfx1031:
 
-1. `gemm_nt_q` at `i8a8`/`i8a8h` -- the quantised trunk of every IQR container, the same tile with
-   `v_dot4_i32_i8` in place of the f32 MACs (4 MACs a lane a cycle);
-2. `attn_paged` at head_dim 128/256 with the sliding window and the global layer -- LDS-resident K
-   and V tiles, one wave a query tile;
-3. `rmsnorm_*` and `kv_store`, which are bandwidth ops on the critical path of every layer.
+1. `gdn_kkt_solve` and `gdn_chunk_scan` -- the chunked delta-rule prefill of a hybrid
+   linear-attention model, at head_k 128, head_v 128, chunk 64 (libv20's algorithm, wave64 ->
+   wave32);
+2. `attn_dense` at head_dim 64, non-causal bf16 -- the vision tower's attention, which libgeneric
+   serves only at f32/256;
+3. `gemm_nt_q` at `i8a8`/`i8a8h` -- the quantised trunk of every IQR container, the same tile with
+   `v_dot4_i32_i8` in place of the f32 MACs (4 MACs a lane a cycle).
 
 ## Building
 

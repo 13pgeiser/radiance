@@ -1,38 +1,25 @@
 /* r2d_shapes.cpp -- operand shape/fill descriptors for libr2d (pure host C++).
  *
  * Without these, a tool that has to call a kernel cold (rad-kbench) skips it by name instead of
- * filling operands, so every row that has them is a row the library can be checked on.
+ * filling operands, so every row that has them is a row the library can be checked on. The
+ * builders are the shared ones in kernelcommon/rad_gpu_shapes.h, which every device library uses,
+ * so a geometry means the same thing here as in libr3d's and libr4d's hooks.
  */
 #include "r2d_args.h"
 #include "r2d_plugin.h"
+#include "rad_gpu_shapes.h"
 
 #include <cstdint>
 #include <cstring>
 
 namespace {
 
-RadOpdDesc opd(uint32_t dt, int64_t d0, int64_t d1 = 0, int64_t d2 = 0, int64_t d3 = 0) {
-    RadOpdDesc d{};
-    d.dtype     = dt;
-    d.fill      = RAD_FILL_NORMAL;
-    d.idx_const = -1;
-    const int64_t e[4] = { d0, d1, d2, d3 };
-    for (int i = 0; i < 4 && e[i] != 0; ++i) d.shape[d.rank++] = e[i];
-    return d;
-}
+using rad_gpu_shapes::opd;
+using rad_gpu_shapes::opd_idx;
+using rad_gpu_shapes::opd_none;
+using rad_gpu_shapes::pick;
 
-int pick(RadOpdDesc* out, int operand, const RadOpdDesc* list, int n) {
-    if (!out || !list || n <= 0) return RAD_E_INVAL;
-    for (int i = 0; i < n; ++i) {
-        if (list[i].flags & RAD_OPD_F_ABSENT) continue;
-        if (list[i].rank == 0 || list[i].rank > RAD_MAX_RANK) return RAD_E_UNSUPPORTED;
-        for (uint32_t d = 0; d < list[i].rank; ++d)
-            if (list[i].shape[d] <= 0) return RAD_E_UNSUPPORTED;
-    }
-    if (operand < 0 || operand >= n) return RAD_E_SHAPE;
-    *out = list[operand];
-    return RAD_OK;
-}
+#define R2D_PICK(list) return pick(out, operand, (list), (int)(sizeof(list) / sizeof((list)[0])))
 
 int64_t gi(const RadParam* p, int n_p, const char* k, int64_t dflt) {
     return rad_param_getdim(p, n_p, k, dflt);
@@ -55,8 +42,41 @@ extern "C" {
 int r2d_shape_gemm_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0);
+    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc list[] = { opd(D, M, K), opd(D, N, K), opd(D, M, N) };
-    return pick(out, operand, list, (int)(sizeof(list) / sizeof(list[0])));
+    R2D_PICK(list);
+}
+
+/* attn_paged over a bf16 cache: q, kv_cache, block_table, seqused, no descales, out. The same
+ * eight operands libr3d's and libr4d's hooks describe, so one fixture covers both. */
+int r2d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "q_len", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 16);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    int64_t ctx = gi(p, n_p, "ctx", 0);
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+
+    const uint32_t Q  = rad_dtype_parse(gs(p, n_p, "q_dtype"));
+    const uint32_t kv = rad_dtype_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t QT = Q == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : Q;
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? QT : kv;
+
+    const RadOpdDesc list[] = {
+        opd(QT, M, nh, hd),                       /* q */
+        opd(KV, max_blocks, kvh, bs, 2 * hd),     /* kv_cache: K then V in each token's row */
+        opd_idx(1, max_blocks, -1, 0, max_blocks),/* block_table: a page table, ids may repeat */
+        opd_idx(1, 0, ctx),                       /* seqused: a constant, not a draw */
+        opd_none(),                               /* k_descale */
+        opd_none(),                               /* v_descale */
+        opd_none(),                               /* cu_seqlens: the rectangular reading */
+        opd(QT, M, nh, hd)                        /* out */
+    };
+    R2D_PICK(list);
 }
 
 } /* extern "C" */

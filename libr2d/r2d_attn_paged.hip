@@ -1,0 +1,241 @@
+/* r2d_attn_paged.hip -- paged attention on RDNA2 (attn_paged: bf16 query, bf16 KV cache).
+ *
+ * The op every decode step issues, and the one no hardware-neutral library can carry: on a card
+ * without matrix cores an attention row is a wave32 kernel whose per-key work is a head_dim-wide
+ * dot product followed by an online softmax, and whose cost is the KV bytes it reads.
+ *
+ *   q          [rows, q_heads, head_dim]      bf16, row-major, head_dim contiguous
+ *   kv_cache   [blocks, kv_heads, block_size, 2 * head_dim] bf16, K at [0, hd), V at [hd, 2hd)
+ *   block_table[n_seq, max_blocks]            i32, a block id or -1 (unmapped)
+ *   seqused    [n_seq]                        i32, each sequence's context length
+ *   cu_seqlens [n_seq + 1]                    i32, optional: ragged query rows
+ *   out        [rows, q_heads, head_dim]      bf16
+ *
+ * One wave handles one (query row, query head): the lanes split the head, EPL = head_dim / 32
+ * elements each, so a key is one dword load a lane group and the dot is one wave reduction. The
+ * key loop is a single pass -- running max, running sum, and the value accumulator rescaled by
+ * exp(m_old - m_new) -- so each KV byte is read once, which is what a decode is bound by.
+ *
+ * The mask is applied as bounds, not per key: causal and window both cut a contiguous range of key
+ * positions, so the loop runs over [jlo, jhi) and reads nothing it would discard.
+ *
+ * Numerics: q and K are widened exactly (bf16 -> f32 by a shift), the dot is f32 with the lanes'
+ * partial sums combined by a wave butterfly, the softmax is f32 with the reference's exp, and the
+ * output is narrowed once. The reference accumulates the dot in one sequential d order and the
+ * softmax in two passes; the values here differ from it in the last bits, not in the method.
+ */
+#include "r2d_args.h"
+#include "r2d_common.h"
+#include "r2d_plugin.h"
+
+namespace {
+
+/* exp() as libref evaluates it (f32, one rounding): ex2(x * log2 e) on the device. */
+__device__ __forceinline__ float attn_exp(float x) { return __builtin_amdgcn_exp2f(x * 1.4426950408889634f); }
+
+template <int EPL>
+__device__ __forceinline__ void load_bf16_row(const uint16_t* __restrict__ p, float* __restrict__ v) {
+    const uint32_t* q = (const uint32_t*)p;
+#pragma unroll
+    for (int i = 0; i < EPL / 2; ++i) {
+        const uint32_t w = ldg_u32(q + i);
+        v[2 * i]     = bf16w_lo(w);
+        v[2 * i + 1] = bf16w_hi(w);
+    }
+}
+
+/* rows * q_heads work items, 8 waves a block. */
+template <int EPL>
+__global__ __launch_bounds__(256) void attn_paged_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ kv,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ su,
+    const int32_t* __restrict__ cus, uint16_t* __restrict__ out,
+    int rows, int q_heads, int kv_heads, int gqa, int hd,
+    int block_size, int causal, int window, float scale,
+    int n_seq, int q_len, long long jcap,
+    long long q_rs, long long q_hs, long long o_rs, long long o_hs,
+    long long bt_rs, long long bt_cs,
+    long long sb, long long sh, long long so) {
+    constexpr int kEpl = EPL;
+    const int lane = (int)threadIdx.x & (kWave - 1);
+    const int wave = (int)threadIdx.x / kWave;
+    const int unit = (int)blockIdx.x * 8 + wave;
+    if (unit >= rows * q_heads) return;
+
+    const int tok = unit / q_heads;
+    const int h   = unit % q_heads;
+    const int kh  = h / gqa;
+
+    /* The owning sequence and the row's index within its query chunk. */
+    int s = 0, i = 0, qlen = 0;
+    if (cus) {
+        /* n_seq is small (a step's sequences); a linear scan of the cu offsets is what the
+         * scheduler's batches cost. */
+        s = 0;
+        while (s + 1 < n_seq && *(const volatile int32_t*)(cus + s + 1) <= tok) ++s;
+        const int lo = *(const volatile int32_t*)(cus + s);
+        const int hi = *(const volatile int32_t*)(cus + s + 1);
+        i = tok - lo;
+        qlen = hi - lo;
+    } else {
+        s = tok / (q_len > 0 ? q_len : 1);
+        i = tok - s * q_len;
+        qlen = q_len;
+    }
+    if (s >= n_seq) return;
+
+    const long long ctx = (long long)*(const volatile int32_t*)(su + s);
+    const long long pos = ctx - qlen + i;
+
+    /* The visible key range, as bounds. */
+    long long jlo = 0, jhi = ctx < jcap ? ctx : jcap;
+    if (causal && pos + 1 < jhi) jhi = pos + 1;
+    if (window > 0) {
+        const long long lo = pos - window + 1;
+        if (lo > jlo) jlo = lo;
+        if (!causal) {
+            const long long hi = pos + window;
+            if (hi < jhi) jhi = hi;
+        }
+    }
+    if (jhi <= jlo) {
+        /* No visible key: the reference stores zeros. */
+        uint16_t* op = out + (long long)tok * o_rs + (long long)h * o_hs + lane * kEpl;
+#pragma unroll
+        for (int d = 0; d < kEpl; ++d) op[d] = 0;
+        return;
+    }
+
+    /* The query, widened once. */
+    float qv[kEpl];
+    load_bf16_row<EPL>(q + (long long)tok * q_rs + (long long)h * q_hs + lane * kEpl, qv);
+
+    float acc[kEpl];
+#pragma unroll
+    for (int d = 0; d < kEpl; ++d) acc[d] = 0.0f;
+
+    float m = -INFINITY, l = 0.0f;
+    const long long bt_row = (long long)s * bt_rs;
+    const long long kv_tok = (long long)kh * sh + lane * kEpl;
+
+    for (long long j = jlo; j < jhi; ++j) {
+        const int blk = *(const volatile int32_t*)(bt + bt_row + (j / block_size) * bt_cs);
+        if (blk < 0) continue;
+        const long long base = (long long)blk * sb + kv_tok + (j % block_size) * so;
+
+        float kv_[kEpl];
+        load_bf16_row<EPL>(kv + base, kv_);
+        float dot = 0.0f;
+#pragma unroll
+        for (int d = 0; d < kEpl; ++d) dot = dot + qv[d] * kv_[d];
+        dot = r2d_wave_sum(dot) * scale;
+
+        /* Online softmax: rescale the running sum and the accumulator by exp(m - m_new). */
+        const float mn = dot > m ? dot : m;
+        const float a  = attn_exp(m - mn);
+        l = l * a + attn_exp(dot - mn);
+        m = mn;
+        load_bf16_row<EPL>(kv + base + hd, kv_);
+#pragma unroll
+        for (int d = 0; d < kEpl; ++d) acc[d] = acc[d] * a + attn_exp(dot - mn) * kv_[d];
+    }
+
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    uint16_t* op = out + (long long)tok * o_rs + (long long)h * o_hs + lane * kEpl;
+#pragma unroll
+    for (int d = 0; d < kEpl; d += 2) {
+        const uint32_t w = (uint32_t)f32_to_bf16(acc[d] * inv) |
+                           ((uint32_t)f32_to_bf16(acc[d + 1] * inv) << 16);
+        ((uint32_t*)op)[d / 2] = w;
+    }
+}
+
+}  /* namespace */
+
+/* attn_paged schema: [q, kv_cache, block_table, seqused, k_descale?, v_descale?, cu_seqlens?, out]. */
+extern "C" int r2d_rad_attn_paged(const RadArgs* a, RadStream stream) {
+    if (!a) return R2D_NO(RAD_E_INVAL);
+    const RadTensor* Q  = r2d_opt(a, 0);
+    const RadTensor* KV = r2d_opt(a, 1);
+    const RadTensor* BT = r2d_opt(a, 2);
+    const RadTensor* SU = r2d_opt(a, 3);
+    const RadTensor* KD = r2d_opt(a, 4);
+    const RadTensor* VD = r2d_opt(a, 5);
+    const RadTensor* CU = r2d_opt(a, 6);
+    const RadTensor* O  = r2d_opt(a, 7);
+    if (!Q || !KV || !BT || !SU || !O || !Q->data || !KV->data || !BT->data || !SU->data || !O->data)
+        return R2D_NO(RAD_E_INVAL);
+    if (Q->dtype != RAD_BF16 || KV->dtype != RAD_BF16 || O->dtype != RAD_BF16)
+        return R2D_NO(RAD_E_DTYPE);
+    if (Q->rank != 3 || KV->rank != 4 || O->rank != 3) return R2D_NO(RAD_E_SHAPE);
+    /* Per-(sequence, head) descales: the bf16 cache carries none. */
+    if ((KD && KD->data) || (VD && VD->data)) return R2D_NO(RAD_E_UNSUPPORTED);
+
+    const long long hd = r2d_geti_or(a, "head_dim", Q->shape[2]);
+    const long long gqa = r2d_geti_or(a, "gqa", 1);
+    const long long causal = r2d_geti_or(a, "causal", 1);
+    const long long window = r2d_geti_or(a, "window", 0);
+    if (hd != 64 && hd != 128 && hd != 256) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (gqa < 1) return R2D_NO(RAD_E_SHAPE);
+
+    const long long q_heads = Q->shape[1];
+    const long long kv_heads = KV->shape[1];
+    const long long block_size = KV->shape[2];
+    if (block_size < 1 || kv_heads < 1) return R2D_NO(RAD_E_SHAPE);
+    if (q_heads != gqa * kv_heads) return R2D_NO(RAD_E_SHAPE);
+    if (KV->shape[3] < 2 * hd || KV->stride[3] != 1) return R2D_NO(RAD_E_SHAPE);
+
+    const long long n_seq = r2d_numel(SU);
+    if (n_seq < 1) return R2D_NO(RAD_E_SHAPE);
+    const long long rows = (long long)r2d_numel(Q) / (q_heads * hd);
+    if (rows < 1) return R2D_NO(RAD_E_SHAPE);
+
+    long long qrows = 0, orows = 0;
+    const long long q_rs = r2d_rows_pitch(Q, q_heads * hd, &qrows);
+    const long long o_rs = r2d_rows_pitch(O, q_heads * hd, &orows);
+    if (q_rs < q_heads * hd || o_rs < q_heads * hd) return R2D_NO(RAD_E_STRIDE);
+    /* q and out are [rows, heads, hd] contiguous in the head dimension, which is what the lanes
+     * read and write. */
+    const long long q_hs = hd, o_hs = hd;
+
+    const long long bt_rs = BT->rank >= 2 ? BT->stride[BT->rank - 2] : 0;
+    const long long bt_cs = BT->rank >= 2 ? BT->stride[BT->rank - 1] : 1;
+    if (BT->rank < 2) return R2D_NO(RAD_E_SHAPE);
+    const long long max_blocks = BT->shape[BT->rank - 1];
+    const long long jcap = max_blocks * block_size;
+
+    const long long q_len = (CU && CU->data) ? 0 : (rows / n_seq);
+    if (!(CU && CU->data) && (q_len * n_seq != rows)) return R2D_NO(RAD_E_SHAPE);
+    if (CU && CU->data && r2d_numel(CU) != n_seq + 1) return R2D_NO(RAD_E_SHAPE);
+
+    float scale = 1.0f / std::sqrt((float)hd);
+    if (const char* s = r2d_gets(a, "scale")) {
+        const double d = std::strtod(s, nullptr);
+        if (d > 0.0) scale = (float)d;
+    } else {
+        for (int i = 0; i < a->n_p; ++i)
+            if (a->p[i].key && std::strcmp(a->p[i].key, "scale") == 0 && a->p[i].kind == RAD_P_F64)
+                scale = (float)a->p[i].dval;
+    }
+
+    const hipStream_t st = (hipStream_t)stream;
+#define R2D_ATTN(EPL)                                                                             \
+    do {                                                                                          \
+        const int units = (int)(rows * q_heads);                                                   \
+        const dim3 grid((unsigned)((units + 7) / 8));                                              \
+        const dim3 block(256u);                                                                    \
+        attn_paged_kernel<EPL><<<grid, block, 0, st>>>(                                            \
+            (const uint16_t*)Q->data, (const uint16_t*)KV->data, (const int32_t*)BT->data,          \
+            (const int32_t*)SU->data, (const int32_t*)((CU && CU->data) ? CU->data : nullptr),     \
+            (uint16_t*)O->data, (int)rows, (int)q_heads, (int)kv_heads, (int)gqa, (int)hd,         \
+            (int)block_size, (int)causal, (int)window, scale, (int)n_seq, (int)q_len, jcap,        \
+            q_rs, q_hs, o_rs, o_hs, bt_rs, bt_cs, KV->stride[0], KV->stride[1], KV->stride[2]);    \
+    } while (0)
+
+    if (hd == 64)       R2D_ATTN(2);
+    else if (hd == 128) R2D_ATTN(4);
+    else                R2D_ATTN(8);
+#undef R2D_ATTN
+
+    return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+}

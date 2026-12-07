@@ -34,6 +34,19 @@ static const RadConstraint cGemmBf16[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
 };
 
+/* Paged attention over a bf16 cache, one row a head width: the lanes split the head into
+ * head_dim / 32 elements each, so 64, 128 and 256 are the three the kernel is instantiated for and
+ * a card is never handed a height it would have to refuse at launch. */
+#define R2D_ATTN_CONS(HD)                                                                        \
+    static const RadConstraint cAttnPaged##HD[] = {                                              \
+        C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_EQ("head_dim", HD),                  \
+        C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),               \
+    }
+R2D_ATTN_CONS(64);
+R2D_ATTN_CONS(128);
+R2D_ATTN_CONS(256);
+#undef R2D_ATTN_CONS
+
 /* ================================================================== rows */
 
 static const RadKernelInfo kKernels[] = {
@@ -45,6 +58,28 @@ static const RadKernelInfo kKernels[] = {
                    /* launch, scratch, layout, relayout, opd_shape (ROW_DEV_NOTUNE supplies the
                     * tunable axes and init/fini) */
                    r2d_rad_gemm_bf16, nullptr, nullptr, nullptr, r2d_shape_gemm_bf16),
+
+    ROW_DEV_NOTUNE("r2d_attn_paged_h64", "attn_paged", "attn",
+                   "RDNA2 wave32 paged attention, head 64: one wave a (row, head), online softmax, "
+                   "each KV byte read once",
+                   "q_dtype=bf16, kv_dtype=bf16, head_dim=64, any gqa/block_size/q_len",
+                   "bf16 q, bf16 paged kv, i32 block table and seqused -> bf16 out",
+                   R2D_PRIO, cAttnPaged64,
+                   r2d_rad_attn_paged, nullptr, nullptr, nullptr, r2d_shape_attn_paged),
+
+    ROW_DEV_NOTUNE("r2d_attn_paged_h128", "attn_paged", "attn",
+                   "RDNA2 wave32 paged attention, head 128",
+                   "q_dtype=bf16, kv_dtype=bf16, head_dim=128, any gqa/block_size/q_len",
+                   "bf16 q, bf16 paged kv, i32 block table and seqused -> bf16 out",
+                   R2D_PRIO, cAttnPaged128,
+                   r2d_rad_attn_paged, nullptr, nullptr, nullptr, r2d_shape_attn_paged),
+
+    ROW_DEV_NOTUNE("r2d_attn_paged_h256", "attn_paged", "attn",
+                   "RDNA2 wave32 paged attention, head 256 (Gemma 4's sliding width, Qwen3.5's)",
+                   "q_dtype=bf16, kv_dtype=bf16, head_dim=256, any gqa/block_size/q_len",
+                   "bf16 q, bf16 paged kv, i32 block table and seqused -> bf16 out",
+                   R2D_PRIO, cAttnPaged256,
+                   r2d_rad_attn_paged, nullptr, nullptr, nullptr, r2d_shape_attn_paged),
 };
 
 /* ================================================================== plugin exports */
