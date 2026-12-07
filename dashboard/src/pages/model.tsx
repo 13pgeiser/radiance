@@ -2,6 +2,7 @@
 import { Empty, StateBadge } from "@/components/bits"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { FleetModel } from "@/lib/api"
+import { view } from "@/lib/api"
 import { fBytes, fDur } from "@/lib/format"
 import { modelScope, useScope } from "@/lib/store"
 import { hrefOf, type Tab } from "@/lib/ui"
@@ -23,7 +24,10 @@ const DOES: [string, string][] = [["chat", "Chat"], ["tools", "Tools"], ["reason
 export function ModelPage({ id, tab, model }: { id: string; tab: Tab; model: FleetModel | undefined }) {
   const scope = useScope(modelScope(id))
   const [kind, noun] = kindOf(model?.capabilities)
-  const tabs: [Tab, string][] = kind === "chat" ? [["performance", "Performance"], ["requests", "Requests"], ["sessions", "Sessions"], ["details", "Details"]] : [["performance", "Performance"], ["details", "Details"]]
+  /* The limited view (no API key) reads /history alone: sessions, finished requests and the
+   * details' graph and server info stay behind the key, so their tabs are not offered. */
+  const all: [Tab, string][] = kind === "chat" ? [["performance", "Performance"], ["requests", "Requests"], ["sessions", "Sessions"], ["details", "Details"]] : [["performance", "Performance"], ["details", "Details"]]
+  const tabs = view.limited ? all.filter(([t]) => t === "performance" || t === "requests") : all
   const shown = tabs.some(([t]) => t === tab) ? tab : "performance"
   const s = scope.live
   const serving = model?.state === "resident" && !!s
