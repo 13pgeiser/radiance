@@ -55,9 +55,13 @@ public:
     /* The fleet's, without `requests`. */
     json fleet_since(double since) const;
     /* The same as response bodies, with `"live"`: the latest sample's object, null for a model
-     * that is not open. */
-    std::string model_body(const std::string& id, double since) const;
-    std::string fleet_body(double since) const;
+     * that is not open. `lite` is the dashboard's limited view (fleet.cpp's /history, for a caller
+     * with no API key): the body is tagged `"limited": true`, the finished requests are dropped,
+     * and the live object loses what a stranger may not see -- session and adapter identities in a
+     * model's /stats, paths and deployment shape in the fleet's. The samples themselves are the
+     * same either way: they are the charts' figures, and nothing else. */
+    std::string model_body(const std::string& id, double since, bool lite = false) const;
+    std::string fleet_body(double since, bool lite = false) const;
 
     using Row = std::vector<std::pair<std::string, double>>;
     /* The row two consecutive /stats objects of one model yield (`prev` null for the first, `dt`
