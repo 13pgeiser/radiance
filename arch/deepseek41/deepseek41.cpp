@@ -126,11 +126,16 @@ static const char* release_key(const char* k) {
         if (std::strcmp(e.gguf, k) == 0) return e.hf;
     return nullptr;
 }
-/* deepseek41.<k>, else the release's spelling of it; null when neither is there. */
+/* deepseek41.<k>, else the release's spelling of it, else the bare key; null when none is there.
+ *
+ * The bare key matters for a merged container: its free-form metadata is handed over unprefixed, so a
+ * checkpoint that does carry the drafter answered nothing to the two lookups above and the arch dropped
+ * it silently (`dspark.block_size` read as 0 means "no drafter"). */
 static const char* gs(const RadModelMeta* m, const char* k) {
     const char* s = rad_meta_gets(m, key(k).c_str(), nullptr);
     if (!s)
         if (const char* r = release_key(k)) s = rad_meta_gets(m, r, nullptr);
+    if (!s) s = rad_meta_gets(m, k, nullptr);
     return s;
 }
 static int64_t gi(const RadModelMeta* m, const char* k, int64_t d) {
