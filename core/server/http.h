@@ -269,6 +269,9 @@ struct TransportOptions {
     bool        cors = true;
     /* Config::keyless_remote_access: serve() logs the warning block while it is on. */
     bool        keyless_remote_access = false;
+    /* Config::dashboard_lite: with a key set, the gate lets GET /history past the 401 so the
+     * route's handler can answer the caller with the redacted "limited" view. */
+    bool        dashboard_lite = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for their caller through
      * X-Forwarded-For. Empty: no socket vouches for anything and peer always equals raw_peer.
      * Attribution rewrites the logged caller, never an authority -- see HttpRequest::peer. */
